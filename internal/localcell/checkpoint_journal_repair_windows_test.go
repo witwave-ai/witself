@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -51,6 +52,7 @@ func TestRepairCheckpointJournalWindowsBinding(t *testing.T) {
 			defer cancel()
 			log, expect, stages := c.path(repairLog), string(f.prefix)+"{", ""
 			repairSeed(t, c, expect)
+			var release func() error
 			setup := func(err error) { t.Helper(); drillAssert(t, err == nil, "cannot prepare binding fixture") }
 			c.beforeJournalSettlement = func(stage string, held *os.File) {
 				if stages += stage + " "; stage != tc.stage {
@@ -86,11 +88,11 @@ func TestRepairCheckpointJournalWindowsBinding(t *testing.T) {
 					setup(errors.Join(err, windows.CloseHandle(file)))
 					view, err := windows.MapViewOfFile(mapping, windows.FILE_MAP_WRITE, 0, 0, 0)
 					setup(errors.Join(err, windows.CloseHandle(mapping)))
-					t.Cleanup(func() { _ = windows.UnmapViewOfFile(view) })
+					release = func() error { return windows.UnmapViewOfFile(view) }
 				case "read-only":
 					name, err := windows.UTF16PtrFromString(log)
 					setup(errors.Join(err, windows.SetFileAttributes(name, windows.FILE_ATTRIBUTE_READONLY)))
-					t.Cleanup(func() { _ = windows.SetFileAttributes(name, windows.FILE_ATTRIBUTE_NORMAL) })
+					release = func() error { return windows.SetFileAttributes(name, windows.FILE_ATTRIBUTE_NORMAL) }
 				case "junction-dir":
 					setup(os.Rename(c.path("journal"), c.path("journal.saved")))
 					createTestJunction(t, c.path("journal"), c.path("journal.saved"))
@@ -131,6 +133,24 @@ func TestRepairCheckpointJournalWindowsBinding(t *testing.T) {
 				}
 			}
 			c.beforeJournalSettlement("prepare", nil)
+			if release != nil {
+				t.Cleanup(func() {
+					if release != nil {
+						_ = release()
+					}
+				})
+				before := checkpointInspectInventory(t, c)
+				obs, err := c.Inspect(ctx)
+				if err != nil || obs.CheckpointListing != "listed" {
+					t.Fatal("inspect changed native path or sharing behavior")
+				}
+				if !obs.CheckpointJournalRepairSuggested {
+					t.Fatal("inspect predicted a successful Windows repair hold")
+				}
+				if !maps.Equal(before, checkpointInspectInventory(t, c)) {
+					t.Fatal("inspect changed the checkpoint root")
+				}
+			}
 			status, err := c.RepairCheckpointJournal(ctx)
 			drillAssert(t, err != nil, tc.failure)
 			repairDiagnostic(t, err, tc.class, "repair diagnostic class changed")
@@ -141,6 +161,14 @@ func TestRepairCheckpointJournalWindowsBinding(t *testing.T) {
 				return
 			}
 			assertFileBytes(t, log, []byte(expect), "refusal changed journal bytes")
+			if release != nil {
+				setup(release())
+				release = nil
+				c.beforeJournalSettlement = nil
+				if status, err := c.RepairCheckpointJournal(ctx); err != nil || status != CheckpointJournalTailDiscarded {
+					t.Fatal("repair did not recheck the observed cell")
+				}
+			}
 		})
 	}
 }
@@ -198,12 +226,42 @@ func TestRepairCheckpointJournalWindowsHold(t *testing.T) {
 // it. One named by its 8.3 short name is refused as noncanonical, although the
 // released verbs admit it: the departure the design names.
 func TestRepairCheckpointJournalWindowsRootSpelling(t *testing.T) {
-	for _, spelling := range []string{"case", "short"} {
+	for _, spelling := range []string{"own", "case", "short", "subst", "second-letter"} {
 		t.Run(spelling, func(t *testing.T) {
 			f, _ := checkpointFixture(t, "legacy", false)
 			root, prefix := f.cell.cfg.Root, string(f.prefix)
 			repairSeed(t, f.cell, prefix+"{")
 			configured := filepath.Join(filepath.Dir(root), strings.ToUpper(filepath.Base(root)))
+			if spelling == "own" {
+				configured = root
+			}
+			if spelling == "subst" || spelling == "second-letter" {
+				// The owner can supply an existing spelling of the temp directory.
+				// Prove the newly made cell is the same object before using that path.
+				subst := os.Getenv("WITSELF_TEST_CHECKPOINT_SUBST_TEMP")
+				alias := subst
+				if spelling == "second-letter" {
+					alias = os.Getenv("WITSELF_TEST_CHECKPOINT_SECOND_DRIVE_TEMP")
+					if subst != "" && alias != "" && strings.EqualFold(filepath.VolumeName(subst), filepath.VolumeName(alias)) {
+						_, _ = fmt.Fprintf(os.Stderr, "NOT RUN %s: the second drive letter must differ from the substituted drive\n", t.Name())
+						return
+					}
+				}
+				if alias == "" {
+					_, _ = fmt.Fprintf(os.Stderr, "NOT RUN %s: no owner-supplied alternate drive for the test temp directory\n", t.Name())
+					return
+				}
+				rel, err := filepath.Rel(os.TempDir(), root)
+				if err != nil || !filepath.IsLocal(rel) || !filepath.IsAbs(alias) || strings.EqualFold(filepath.VolumeName(alias), filepath.VolumeName(root)) {
+					t.Fatal("cannot prepare root spelling fixture")
+				}
+				configured = filepath.Join(alias, rel)
+				original, err := os.Stat(root)
+				other, aliasErr := os.Stat(configured)
+				if err != nil || aliasErr != nil || !os.SameFile(original, other) {
+					t.Fatal("cannot prepare root spelling fixture")
+				}
+			}
 			if spelling == "short" {
 				long, buffer := root+"-with-a-long-name", make([]uint16, windows.MAX_LONG_PATH)
 				pointer, err := windows.UTF16PtrFromString(long)
@@ -220,14 +278,19 @@ func TestRepairCheckpointJournalWindowsRootSpelling(t *testing.T) {
 			cfg.Root = configured
 			c, err := New(cfg)
 			drillAssert(t, err == nil && filepath.Base(c.cfg.Root) == filepath.Base(configured), "cannot prepare root spelling fixture")
-			_, err = c.Inspect(t.Context())
-			drillAssert(t, err == nil, "released inspection refused the root spelling")
+			obs, err := c.Inspect(t.Context())
+			if err != nil || obs.CheckpointListing != "listed" {
+				t.Fatal("inspect changed native path or sharing behavior")
+			}
+			if !obs.CheckpointJournalRepairSuggested {
+				t.Fatal("inspect predicted a successful Windows repair hold")
+			}
 			progress, err := c.readJournal(t.Context())
 			drillAssert(t, err == nil, "cannot read journal under admitted root spelling")
 			drillAssert(t, c.syncCheckpointJournalPrefix(t.Context(), progress) == nil, "barrier refused an admitted root spelling")
 			status, err := c.RepairCheckpointJournal(t.Context())
 			log := filepath.Join(root, "journal", "operations.jsonl")
-			if spelling == "case" {
+			if spelling == "own" || spelling == "case" {
 				drillAssert(t, err == nil && status == CheckpointJournalTailDiscarded, "repair refused a root the released verbs admit")
 				assertFileBytes(t, log, []byte(prefix), "repair changed a validated byte")
 				return
@@ -235,6 +298,14 @@ func TestRepairCheckpointJournalWindowsRootSpelling(t *testing.T) {
 			repairDiagnostic(t, err, "local_checkpoint_operation_failed", "repair accepted a noncanonical root")
 			drillAssert(t, status == "", "repair reported status on failure")
 			assertFileBytes(t, log, []byte(prefix+"{"), "refusal changed journal bytes")
+			cfg.Root = root
+			own, err := New(cfg)
+			if err != nil {
+				t.Fatal("cannot prepare root spelling fixture")
+			}
+			if status, err := own.RepairCheckpointJournal(t.Context()); err != nil || status != CheckpointJournalTailDiscarded {
+				t.Fatal("repair did not recheck the observed cell")
+			}
 		})
 	}
 }
@@ -329,4 +400,112 @@ func (row repairBarrierPath) check(t *testing.T) {
 	}
 	m, err := readManifest(t.Context(), c.cfg.Root)
 	drillAssert(t, err == nil && m != nil && m.Cleanup == nil, "manifest-only cleanup left its checkpoint")
+}
+
+func TestCheckpointInspectJournalHintWindowsPendingPID(t *testing.T) {
+	f, _ := checkpointFixture(t, "legacy", false)
+	c := f.cell
+	repairSeed(t, c, "{")
+	record := signalSafetyChild(t)
+	// Pin the dead process object until both reads complete so its PID cannot be recycled.
+	held, alive, err := openVerifiedWindowsProcess(record, windows.PROCESS_TERMINATE)
+	if err != nil || !alive {
+		t.Fatal("cannot retain partial postmaster witness")
+	}
+	defer func() { _ = windows.CloseHandle(held) }()
+	if windows.TerminateProcess(held, 0) != nil {
+		t.Fatal("cannot simulate postmaster crash")
+	}
+	assertWindowsProcessExited(t, held)
+	record.Root, record.Component, record.LaunchPending = c.cfg.Root, "postgres", true
+	if writeAtomic(c.path("run", "postgres.json"), record, nil) != nil {
+		t.Fatal("cannot publish partial postmaster crash state")
+	}
+	for _, part := range []string{"absent", "partial"} {
+		t.Run(part, func(t *testing.T) {
+			if part == "partial" {
+				if testWriteFile(c.path("pg", "postmaster.pid"), []byte(fmt.Sprint(record.PID)[:1]), 0600) != nil {
+					t.Fatal("cannot publish partial postmaster crash state")
+				}
+			}
+			if pid, err := c.postmaster(t.Context()); err != nil || pid != 0 {
+				t.Fatal("inspect changed native path or sharing behavior")
+			}
+			obs := checkpointInspectState(t, c, "listed")
+			if obs.Processes["postgres"] != (ProcessState{PID: record.PID}) {
+				t.Fatal("inspect changed native path or sharing behavior")
+			}
+			if obs.CheckpointJournalRepairSuggested != (part == "absent") {
+				t.Fatal("inspect lost the observed postmaster file")
+			}
+		})
+	}
+}
+
+func TestLocalCheckpointInspectJournalHintWindows(t *testing.T) {
+	const shared = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	const ioClass = "local_checkpoint_operation_failed"
+	for _, row := range []struct {
+		name, listing, class string
+		access, share        uint32
+	}{
+		{"writer", "listed", ioClass, windows.GENERIC_WRITE, shared},
+		{"appender", "listed", ioClass, windows.FILE_APPEND_DATA, shared},
+		{"reader-denies-write", "listed", ioClass, windows.GENERIC_READ, windows.FILE_SHARE_READ},
+		{"deleter", "", ioClass, windows.DELETE, shared},
+		{"reader-denies-read", "", ioClass, windows.GENERIC_READ, shared &^ windows.FILE_SHARE_READ},
+		{"changed-dacl", "", ioClass, 0, 0}, {"reparse", "", ioClass, 0, 0},
+		{".owner.lock", "busy", "local_cell_locked", 0, 0}, {"run/operation.lock", "busy", "local_cell_locked", 0, 0},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c := locklessDirs(t, locklessRoot(t), "journal", "run")
+			locklessLock(t, c, ".owner.lock", false)
+			locklessLock(t, c, "run/operation.lock", false)
+			log := c.path(repairLog)
+			repairSeed(t, c, "{")
+			before := checkpointInspectInventory(t, c)
+			t.Run("held", func(t *testing.T) {
+				switch row.name {
+				case ".owner.lock", "run/operation.lock":
+					locklessLock(t, c, row.name, true)
+				case "changed-dacl":
+					setTestDACL(t, log, "(A;;FR;;;WD)", false, false)
+					t.Cleanup(func() { setTestDACL(t, log, "", false, false) })
+				case "reparse":
+					link := c.path("fixture-junction")
+					createTestJunction(t, link, c.path("journal"))
+					t.Cleanup(func() { _ = os.Remove(link) })
+				default:
+					name, err := windows.UTF16PtrFromString(log)
+					if err != nil {
+						t.Fatal("cannot prepare the journal sharing fixture")
+					}
+					h, err := windows.CreateFile(name, row.access, row.share, nil, windows.OPEN_EXISTING, 0, 0)
+					if err != nil {
+						t.Fatal("cannot hold the journal")
+					}
+					t.Cleanup(func() { _ = windows.CloseHandle(h) })
+				}
+				obs, err := c.Inspect(t.Context())
+				if obs.CheckpointListing != row.listing || (err != nil) != (row.listing == "") {
+					t.Fatal("inspect changed native path or sharing behavior")
+				}
+				if err != nil && ClassifyCheckpointFailure(err).Class != row.class {
+					t.Fatal("inspect changed a released read refusal")
+				}
+				if obs.CheckpointJournalRepairSuggested != (row.listing == "listed") {
+					t.Fatal("inspect predicted a successful Windows repair hold")
+				}
+				if _, err := c.RepairCheckpointJournal(t.Context()); ClassifyCheckpointFailure(err).Class != row.class {
+					t.Fatal("repair did not recheck the observed cell")
+				}
+			})
+			if !maps.Equal(before, checkpointInspectInventory(t, c)) {
+				t.Fatal("inspect changed the checkpoint root")
+			}
+			if status, err := c.RepairCheckpointJournal(t.Context()); err != nil || status != CheckpointJournalTailDiscarded {
+				t.Fatal("repair did not recheck the observed cell")
+			}
+		})
+	}
 }

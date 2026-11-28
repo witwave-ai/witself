@@ -716,13 +716,15 @@ func (c *Cell) Inspect(ctx context.Context) (Inspection, error) {
 	if err := c.checkpointSummaries(ctx, lock, &result); err != nil {
 		return result, err
 	}
+	var pidFileAbsent, anyAlive bool
 	for _, component := range []string{"postgres", "server", "worker"} {
 		state, err := c.processState(ctx, component)
 		if err != nil {
 			return result, err
 		}
 		if component == "postgres" {
-			pid, err := c.postmaster(ctx)
+			pid, absent, err := c.observePostmaster(ctx)
+			pidFileAbsent = absent
 			if err != nil {
 				state.Matches = false
 			} else if pid == 0 {
@@ -738,7 +740,11 @@ func (c *Cell) Inspect(ctx context.Context) (Inspection, error) {
 			}
 		}
 		result.Processes[component] = state
+		anyAlive = anyAlive || state.Alive
 	}
+	result.CheckpointJournalRepairSuggested = checkpointJournalSettlementSupported && lock != nil && result.CheckpointListing == "listed" &&
+		progress.tornTail && progress.contentOK && !progress.cleanupOnly && (result.Manifest == nil || result.Manifest.Cleanup == nil) &&
+		pidFileAbsent && !anyAlive
 	return result, nil
 }
 
@@ -805,27 +811,34 @@ func (c *Cell) processStateWithRecord(ctx context.Context, component string) (Pr
 }
 
 func (c *Cell) postmaster(ctx context.Context) (int, error) {
+	pid, _, err := c.observePostmaster(ctx)
+	return pid, err
+}
+
+// observePostmaster distinguishes a missing file from a present, partial PID
+// file, which can name no live process on Windows.
+func (c *Cell) observePostmaster(ctx context.Context) (int, bool, error) {
 	invalid := errors.New("invalid PostgreSQL process record")
 	data, err := readRegular(ctx, openPostgresReader, postmasterBounded, c.path("pg", "postmaster.pid"),
 		invalid, invalid, errors.New("cannot read PostgreSQL process record"))
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		return 0, true, nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if pid, handled, err := c.pendingPostmasterPID(data); handled || err != nil {
-		return pid, err
+		return pid, false, err
 	}
 	lines := postmasterLines(data)
 	if len(lines) < 3 || filepath.Clean(lines[1]) != c.path("pg") {
-		return 0, errors.New("PostgreSQL data directory identity mismatch")
+		return 0, false, errors.New("PostgreSQL data directory identity mismatch")
 	}
 	pid, err := strconv.Atoi(lines[0])
 	if err != nil || pid <= 1 {
-		return 0, errors.New("invalid PostgreSQL process identity")
+		return 0, false, errors.New("invalid PostgreSQL process identity")
 	}
-	return pid, nil
+	return pid, false, nil
 }
 
 // postmasterBounded is the size both reads of postmaster.pid accept.

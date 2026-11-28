@@ -1093,7 +1093,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 	const repair = "checkpoint_journal_repair.go:"
 	repairRefs := map[string]int{
 		repair + "RepairCheckpointJournal:checkpointRootHere": 1, repair + "RepairCheckpointJournal:checkpointCold": 1,
-		repair + "settleCheckpointJournal:checkpointLeftover": 1, repair + "checkpointTailCompatible:checkpointLeftover": 1,
+		"files.go:parseJournalFile:checkpointLeftover": 1, repair + "checkpointTailCompatible:checkpointLeftover": 1,
 		repair + "syncHeldCheckpointJournal:syncCheckpointRoot": 2, "checkpoint_journal_binding_unix.go:repairOwnedJournal:checkpointRootHere": 1,
 		"checkpoint_journal_binding_unix.go:syncCheckpointJournalPrefix:checkpointRootHere": 2, "checkpoint_journal_binding_windows.go:repairOwnedJournal:checkpointRootHere": 1,
 	}
@@ -1194,7 +1194,8 @@ func checkpointSourceContract(sources map[string]string) []string {
 					listedUninitialized = len(value.Values) == 0
 				}
 				if identifier, ok := node.(*ast.Ident); ok {
-					if slices.Contains([]string{"RepairCheckpointJournal", "repairOwnedJournal", "settleCheckpointJournal", "beforeJournalSettlement", "runWindowsJournalBarrier", "syncCheckpointJournalPrefix", "syncLifecycleJournalPrefix"}, identifier.Name) {
+					if slices.Contains([]string{"RepairCheckpointJournal", "repairOwnedJournal", "settleCheckpointJournal", "beforeJournalSettlement", "runWindowsJournalBarrier", "syncCheckpointJournalPrefix", "syncLifecycleJournalPrefix",
+						"checkpointTailCompatible", "checkpointJournalSettlementSupported"}, identifier.Name) {
 						repairNames[name+":"+owner+":"+identifier.Name]++
 					}
 					if identifier.Name == "checkpointTreeListed" {
@@ -1462,7 +1463,11 @@ func checkpointSourceContract(sources map[string]string) []string {
 	}
 	// Count declarations as well as calls and method values, across all build tags.
 	failures["journal_repair_callers"] = !maps.Equal(repairNames, map[string]int{
-		repair + "RepairCheckpointJournal:RepairCheckpointJournal": 1, repair + "RepairCheckpointJournal:repairOwnedJournal": 1,
+		repair + "checkpointTailCompatible:checkpointTailCompatible": 1, "files.go:parseJournalFile:checkpointTailCompatible": 1,
+		repair + ":checkpointJournalSettlementSupported": 1, repair + "RepairCheckpointJournal:checkpointJournalSettlementSupported": 1,
+		"lifecycle.go:Inspect:checkpointJournalSettlementSupported": 1, "lifecycle.go:syncLifecycleJournalPrefix:checkpointJournalSettlementSupported": 1,
+		"checkpoint.go:closeCheckpointLeftover:checkpointJournalSettlementSupported": 1,
+		repair + "RepairCheckpointJournal:RepairCheckpointJournal":                   1, repair + "RepairCheckpointJournal:repairOwnedJournal": 1,
 		repair + "settleCheckpointJournal:settleCheckpointJournal": 1, "checkpoint_journal_binding_other.go:repairOwnedJournal:repairOwnedJournal": 1,
 		// A system without a native binding keeps the shared settlement referenced; it calls nothing.
 		"checkpoint_journal_binding_other.go::settleCheckpointJournal":             1,

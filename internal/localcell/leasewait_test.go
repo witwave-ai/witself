@@ -151,7 +151,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).openCheckpointSource", "(*Cell).repairOwnedJournal", "(*Cell).syncCheckpointJournalPrefix", "openCheckpointJournalFile", "openRegularBy", "readRegular", "openRegular", "openRegularWriter", "openServiceRecord", "checkpointComplete",
 	"readMaintenanceFenceJSON", "(*Cell).readMaintenanceFence", "acquireLock", "(*Cell).readJournal", "(*Cell).journal", "(*Cell).journalCause",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
-	"(*Cell).postmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment",
+	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment",
 	"(*Cell).prepareComponentPorts", "(*Cell).prepareComponentPortsFor", "(*Cell).credentialPassword", "(*Cell).validatePrincipalPasswords", "(*Cell).makePrincipalPasswords",
 	"(*Cell).principalDSN", "(*Cell).maintenanceDSN", "(*Cell).lastValueFreeDiagnostic", "(*Cell).admitReinstall", "(*Cell).reinstallAvailable", "(*Cell).finishReinstall",
 	"(*Cell).checkpointOps", "(*Cell).checkpointSummaries", "(*Cell).closeCheckpointFailure", "(*Cell).closeCheckpointLeftover", "(*Cell).listCheckpoints",
@@ -182,6 +182,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"checkpoint_journal_repair.go:(*Cell).RepairCheckpointJournal":           "acquireLock checkpointCold readManifest repairOwnedJournal",
 	"lifecycle.go:(*Cell).syncLifecycleJournalPrefix":                        "syncCheckpointJournalPrefix",
 	"lifecycle.go:(*Cell).begin":                                             "journal readJournal syncLifecycleJournalPrefix",
+	"lifecycle.go:(*Cell).postmaster":                                        "observePostmaster",
 
 	"service_adapter_admission.go:serviceAdapterAdmission":        "serviceAdapterAdmissionForStep",
 	"service_adapter_admission.go:serviceAdapterRemovalAdmission": "serviceAdapterAdmissionForStep",
@@ -383,7 +384,7 @@ var leaseWaitValueUses = map[string]int{
 	"service_control_endpoint.go:(*Cell).readServiceControlEndpointRecord": 1, "service_control_endpoint.go:(*Cell).readServiceControlEndpointWithBoot": 1,
 	"service_descriptor.go:(*Cell).readServiceDescriptorForOwner": 1, "service_descriptor.go:(*Cell).serviceControlSecret": 1,
 	"checkpoint.go:(*Cell).admitCheckpoint": 1, "commands.go:(*Cell).password": 1, "files.go:openRegular": 1,
-	"lifecycle.go:(*Cell).postmaster": 1, "lifecycle.go:(*Cell).recoverPostgresRecord": 1, "reinstall.go:(*Cell).reinstallAvailable": 1, "service_descriptor.go:openServiceRecord": 1}
+	"lifecycle.go:(*Cell).observePostmaster": 1, "lifecycle.go:(*Cell).recoverPostgresRecord": 1, "reinstall.go:(*Cell).reinstallAvailable": 1, "service_descriptor.go:openServiceRecord": 1}
 var leaseWaitReleasedCallers = map[string]int{"lifecycle.go:(*Cell).Status": 1}
 
 // leaseWaitCall is one use of an opener or a released declaration: its site
@@ -1173,6 +1174,9 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		return output
 	}
 	leaseWaitPair(sources, ended, func(failures []string) {
+		if slices.Contains(failures, "lease_wait_live:lifecycle.go:(*Cell).postmaster") {
+			t.Fatal("postmaster must call only observePostmaster with its own context once")
+		}
 		if len(failures) != 0 {
 			t.Fatalf("lease wait source contract failed with keys %v", failures)
 		}

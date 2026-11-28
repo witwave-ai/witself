@@ -239,6 +239,14 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 		maps.Copy(details, counts)
 	}
 	for _, key := range slices.Compact(slices.Sorted(slices.Values(keys))) {
+		if strings.HasSuffix(key, ":(*Cell).observePostmaster") {
+			t.Log(key, details[key])
+			t.Fatal("observePostmaster references differ from the package inventory")
+		}
+		if strings.HasSuffix(key, ":(*Cell).postmaster") {
+			t.Log(key, details[key])
+			t.Fatal("postmaster references differ from the package inventory")
+		}
 		t.Errorf("package references contract key %s%s", key, details[key])
 	}
 }

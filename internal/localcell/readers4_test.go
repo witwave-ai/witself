@@ -152,7 +152,7 @@ func readers4Contract(sources map[string]string) []string {
 				bodies[current] = node.Body.List
 			}
 		case *ast.CallExpr:
-			if declared(named(node.Fun)) == "localcell.readRegular" {
+			if current == "postmaster" || declared(named(node.Fun)) == "localcell.readRegular" {
 				calls[current] = append(calls[current], node)
 			}
 		case *ast.Ident:
@@ -162,7 +162,10 @@ func readers4Contract(sources map[string]string) []string {
 		}
 		return true
 	})
-	reread, first := calls["recoverPostgresRecord"], calls["postmaster"]
+	// The wrapper delegates exactly once, with no second opener hidden in an argument or helper.
+	wrapper := calls["postmaster"]
+	fail("postmaster_delegate", len(wrapper) != 1 || types.ExprString(wrapper[0]) != "c.observePostmaster(ctx)")
+	reread, first := calls["recoverPostgresRecord"], calls["observePostmaster"]
 	fail("reread_call", len(reread) != 1 || len(first) != 1 || len(reread[0].Args) != 7 || len(first[0].Args) != 7 ||
 		types.ExprString(reread[0].Args[0]) != "ctx" || types.ExprString(first[0].Args[0]) != "ctx")
 	if !failed["reread_call"] {
@@ -202,7 +205,14 @@ func TestReaders4LifecycleSourceContract(t *testing.T) {
 		data, readErr := os.ReadFile(name)
 		sources[name], err = strings.ReplaceAll(string(data), "\r\n", "\n"), errors.Join(err, readErr)
 	}
-	if err != nil || len(readers4Contract(sources)) != 0 {
+	if err != nil {
+		t.Fatal("cannot read lifecycle contract sources")
+	}
+	failures := readers4Contract(sources)
+	if slices.Contains(failures, "postmaster_delegate") {
+		t.Fatal("postmaster must delegate the pid read exactly once")
+	}
+	if len(failures) != 0 {
 		t.Fatal("lifecycle source contract refused the tree")
 	}
 	const anchor, path = "\tunreadable := fixedCause(", `c.path("pg", "postmaster.pid")`

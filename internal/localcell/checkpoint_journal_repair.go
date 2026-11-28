@@ -84,11 +84,11 @@ func (c *Cell) settleCheckpointJournal(ctx context.Context, rootDir, journalDir 
 		}
 	}()
 	first := sha256.New()
-	progress, err := parseJournalFile(io.TeeReader(io.LimitReader(f, size), first), checkpointTailCompatible)
+	progress, err := parseJournalFile(io.TeeReader(io.LimitReader(f, size), first))
 	if err != nil {
 		return "", err
 	}
-	if progress.pending != nil && !checkpointLeftover(journalProgress{pending: progress.pending}) {
+	if !progress.contentOK {
 		return "", errCheckpointState
 	}
 	c.journalSettlementBoundary("validated", f)

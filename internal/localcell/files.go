@@ -489,6 +489,7 @@ type journalProgress struct {
 	cleanupOnly    bool // pending came from the manifest, not an open journal operation
 	done           map[string]bool
 	durableBytes   int64
+	contentOK      bool // the parsed prefix and suffix meet checkpoint journal repair's content checks
 	tornTail       bool
 	readFile       os.FileInfo // the read handle's stat; nil (matching no file) when absent or unstatable
 	absent         bool        // openRegular positively observed the name missing
@@ -529,19 +530,21 @@ func (c *Cell) readJournal(ctx context.Context) (journalProgress, error) {
 	}
 	defer func() { _ = f.Close() }()
 	observed, _ := f.Stat()
-	progress, err = parseJournalFile(f, nil)
+	progress, err = parseJournalFile(f)
 	progress.readFile = observed
 	if err == nil && progress.pending == nil {
 		progress.pending, err = c.cleanupInterruption(ctx)
 		progress.cleanupOnly = progress.pending != nil
+		progress.contentOK = err == nil && progress.contentOK
 	}
 	return progress, err
 }
 
-// parseJournalFile validates committed records. A caller may further restrict
-// a crash-shaped tail before it is discarded.
-func parseJournalFile(r io.Reader, acceptTail func(*Interruption, []byte) bool) (journalProgress, error) {
+// parseJournalFile validates committed records and classifies repair eligibility
+// from the same bytes. Incompatible content need not be a parse error.
+func parseJournalFile(r io.Reader) (journalProgress, error) {
 	var progress journalProgress
+	var matchedHeader bool
 	reader := bufio.NewReaderSize(r, 64*1024)
 	for {
 		line, readErr := reader.ReadSlice('\n')
@@ -571,9 +574,7 @@ func parseJournalFile(r io.Reader, acceptTail func(*Interruption, []byte) bool) 
 				(decodeErr != nil || decoder.Decode(new(any)) != io.EOF) {
 				return progress, errors.New("invalid local cell journal; manual recovery required")
 			}
-			if acceptTail != nil && !acceptTail(progress.pending, tail) {
-				return progress, errCheckpointState
-			}
+			matchedHeader = checkpointTailCompatible(progress.pending, tail)
 			progress.tornTail = true
 			break
 		}
@@ -605,6 +606,8 @@ func parseJournalFile(r io.Reader, acceptTail func(*Interruption, []byte) bool) 
 		}
 		progress.durableBytes += int64(len(line))
 	}
+	progress.contentOK = (progress.pending == nil || checkpointLeftover(journalProgress{pending: progress.pending})) &&
+		(!progress.tornTail || matchedHeader)
 	return progress, nil
 }
 

@@ -171,6 +171,10 @@ type Inspection struct {
 	Checkpoints           []CheckpointSummary     `json:"checkpoints,omitempty"`
 	CheckpointListing     string                  `json:"checkpoint_listing"`
 	CheckpointUnknown     int                     `json:"checkpoint_unknown"`
+
+	// CheckpointJournalRepairSuggested is advice from this owned observation.
+	// Repair checks admission and the current journal on its own held handle.
+	CheckpointJournalRepairSuggested bool `json:"-"`
 }
 
 // Status adds bounded, live readiness observations to Inspection.

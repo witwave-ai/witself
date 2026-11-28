@@ -28,6 +28,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenRoot gith
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHold github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHoldPath github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateNameIdentity github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenFlush
 openPrivateFile openPrivateReader openPrivateWriter openPlainReader openPostgresReader readPrivateFile readPostgresFile createPrivateTemp
 openLockFile openRegular openRegularBy openRegularWriter readRegular openServiceRecord openAdmissionRecord openWindowsServiceSnapshot readServiceRecordJSON readManifestJSON readManifestBy readWindowsTaskRecord readJSON readMaintenanceFenceJSON
+(*Cell).observePostmaster (*Cell).postmaster
 syncDirectory (*Cell).openCheckpointSource (*Cell).holdCheckpoint (*Cell).holdRecovery
 (reflect.Value).Call (reflect.Value).CallSlice (reflect.Value).Method (reflect.Value).MethodByName (reflect.Type).Method (reflect.Type).MethodByName
 unsafe.Pointer unsafe.Add unsafe.Slice unsafe.String unsafe.StringData unsafe.SliceData
@@ -311,7 +312,7 @@ launch_windows.go
 	(*Cell).launchWindows os.Open unsafe.Pointer x4 writeAtomic x3
 lifecycle.go
 	import context errors fmt os path/filepath runtime strconv time
-	(*Cell).Inspect acquireLock
+	(*Cell).Inspect (*Cell).observePostmaster acquireLock
 	(*Cell).Install (*Cell).preparePostgresDirectory os.ReadDir x2 writeAtomic
 	(*Cell).Remove (*Cell).finishRemoval x2 (*Cell).journal os.RemoveAll x2 writeAtomic x2
 	(*Cell).Repair (*Cell).discardJournalTail (*Cell).finishRemoval (*Cell).journal writeAtomic
@@ -321,12 +322,14 @@ lifecycle.go
 	(*Cell).finishRemoval os.Remove os.RemoveAll syncDirectory
 	(*Cell).own acquireLock
 	(*Cell).ownExisting acquireLock
-	(*Cell).postmaster openPostgresReader readRegular
+	(*Cell).observePostmaster openPostgresReader readRegular
+	(*Cell).postmaster (*Cell).observePostmaster
 	(*Cell).principalStartOperations (*Cell).startChildPrepared x2 (*Cell).waitReadyWithPortRecovery x2
 	(*Cell).processStateWithRecord readJSON
-	(*Cell).recoverPostgresRecord openPostgresReader readRegular writeAtomic
+	(*Cell).recoverPostgresRecord (*Cell).postmaster openPostgresReader readRegular writeAtomic
 	(*Cell).stopSelected (*Cell).stopChildOutcome
 	(*Cell).stopSelectedLegacy (*Cell).terminateChild
+	(*Cell).verifyAll (*Cell).postmaster
 	(*Cell).verifyStartAccount writeAtomic
 lock.go
 	import context errors fmt os path/filepath
@@ -367,7 +370,7 @@ postgres_token_windows.go
 	windowsPostgresToken (*golang.org/x/sys/windows.LazyProc).Call unsafe.Pointer x4
 postgres_unix.go
 	import context errors strconv strings
-	(*Cell).startPostgres writeAtomic
+	(*Cell).startPostgres (*Cell).postmaster writeAtomic
 postgres_windows.go
 	import bytes context errors os path/filepath strconv strings time
 	(*Cell).pendingPostgresWithoutPID readJSON
@@ -430,7 +433,7 @@ service_boot.go
 	import context errors os strings
 	(*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
 	(*Cell).bindServiceProcessBootWithReader readJSON writeAtomic
-	(*Cell).reconcileOldBoot readJSON removePrivateFile x2 syncDirectory x2
+	(*Cell).reconcileOldBoot (*Cell).postmaster readJSON removePrivateFile x2 syncDirectory x2
 	(*Cell).reconcileServiceBoot (*Cell).reconcileOldBoot readJSON writeAtomic
 	(*Cell).startServicePostgres (*Cell).bindServiceProcessBoot
 service_boot_darwin.go
@@ -461,7 +464,7 @@ service_control_endpoint.go
 	(*Cell).removeOwnedServiceControlEndpointBy openServiceRecord privateDir removeServiceEndpointFile
 service_control_exit.go
 	import bytes context crypto/rand encoding/base32 encoding/json errors fmt io net net/http os runtime strconv strings sync syscall time
-	(*Cell).exitServiceHostForRemoval readJSON
+	(*Cell).exitServiceHostForRemoval (*Cell).postmaster readJSON
 	(*Cell).serveHostExit (*os.File).Write x2
 	(*Cell).serviceHostExitIdentity readServiceRecordJSON
 	(*Cell).serviceHostLeaseHeld openLockFile
@@ -608,6 +611,7 @@ stop_unix.go
 stop_windows.go
 	import context errors golang.org/x/sys/windows os os/exec strconv syscall time
 	(*Cell).terminateChild (*Cell).stopChildOutcome
+	(*Cell).stopPostgres (*Cell).postmaster
 	(*Cell).windowsStopRecord readJSON
 	attachConsoleProc (*golang.org/x/sys/windows.LazyDLL).NewProc golang.org/x/sys/windows.NewLazySystemDLL
 	freeConsoleProc (*golang.org/x/sys/windows.LazyDLL).NewProc golang.org/x/sys/windows.NewLazySystemDLL

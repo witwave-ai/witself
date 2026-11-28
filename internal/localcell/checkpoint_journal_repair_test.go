@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -127,6 +128,9 @@ func TestRepairCheckpointJournalStates(t *testing.T) {
 				obs, err := c.Inspect(t.Context())
 				drillAssert(t, err == nil, "complete journal observation failed")
 				drillAssert(t, !obs.JournalTailIncomplete, "a validated LF-terminated line was shortened")
+				if obs.CheckpointJournalRepairSuggested {
+					t.Fatal("inspect advertised repair without a torn suffix")
+				}
 				rec.nextID = func() (string, error) { return locklessTarget, nil }
 				drillAssert(t, leftoverCreate(t, f)() == nil, "mutation changed the baseline refusal")
 				drillAssert(t, leftoverDelete(t, c, locklessTarget)() == nil, "mutation changed the baseline refusal")
@@ -347,5 +351,120 @@ func TestRepairCheckpointJournalIO(t *testing.T) {
 				assertFileBytes(t, c.path(repairLog), []byte(prefix), "retry lost a validated record")
 			})
 		}
+	}
+}
+
+func checkpointHintTargets(t *testing.T) {
+	const ioClass, layoutClass = "local_checkpoint_operation_failed", "local_cell_layout_refused"
+	type fixture struct {
+		name, readClass, repairClass string
+		count, unknown               int
+		complete                     bool
+	}
+	rows := []fixture{{name: "clean-partial", count: 1}, {name: "clean-unknown", unknown: 1}, {name: "installed"}, {name: "retained"}, {name: "unsafe-id"}, {name: "partial", count: 1}, {name: "complete", count: 1, complete: true}, {name: "unknown", unknown: 1}, {name: "purged"}}
+	if runtime.GOOS != "windows" {
+		rows = append(rows, fixture{name: "readonly", repairClass: ioClass}, fixture{name: "hardlink", repairClass: layoutClass}, fixture{name: "unreadable", readClass: ioClass}, fixture{name: "public-root", readClass: layoutClass}, fixture{name: "foreign-uid", readClass: layoutClass})
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			c, m := unitCell(t)
+			locklessLock(t, c, ".owner.lock", false)
+			clean := strings.HasPrefix(row.name, "clean-")
+			if clean {
+				repairSeed(t, c, "")
+			} else {
+				repairSeed(t, c, "{")
+			}
+			path := c.path(repairLog)
+			var setup error
+			switch row.name {
+			case "retained":
+				m.RemovalRetained = true
+				locklessDirs(t, c, "pg")
+				setup = writeAtomic(c.path("manifest.json"), m, nil)
+			case "unsafe-id":
+				m.InstallationID = "unsafe!"
+				setup = writeAtomic(c.path("manifest.json"), m, nil)
+			case "clean-partial", "partial", "complete":
+				witnessID := ""
+				if row.complete {
+					witnessID = locklessTarget
+				}
+				checkpointPlant(t, c, locklessTarget, witnessID)
+			case "clean-unknown", "unknown":
+				locklessDirs(t, c, "recovery", "recovery/stray")
+			case "purged":
+				setup = os.Remove(c.path("manifest.json"))
+			case "readonly":
+				setup = os.Chmod(path, 0400)
+			case "hardlink":
+				setup = os.Link(path, c.path("other"))
+			case "unreadable":
+				if os.Geteuid() == 0 {
+					t.Skip("NOT RUN: mode 000 is readable as root")
+				}
+				setup = os.Chmod(path, 0)
+			case "public-root":
+				setup = os.Chmod(c.cfg.Root, 0755)
+			case "foreign-uid":
+				setup = os.Chown(c.cfg.Root, os.Geteuid()+1, -1)
+				// A single-UID namespace cannot map the second identity.
+				if errors.Is(setup, os.ErrPermission) || errors.Is(setup, syscall.EINVAL) {
+					t.Skip("NOT RUN: cannot change ownership of the disposable cell root")
+				}
+				if setup == nil {
+					t.Cleanup(func() {
+						if os.Chown(c.cfg.Root, os.Geteuid(), -1) != nil {
+							t.Fatal("cannot restore disposable cell root ownership")
+						}
+					})
+				}
+			}
+			if setup != nil {
+				t.Fatal("cannot prepare journal hint target")
+			}
+			obs, err := c.Inspect(t.Context())
+			if ClassifyCheckpointFailure(err).Class != row.readClass {
+				t.Fatal("inspect changed a released read refusal")
+			}
+			if row.readClass != "" {
+				if obs.CheckpointJournalRepairSuggested {
+					t.Fatal("inspect changed the receipt without an eligible observation")
+				}
+				return
+			}
+			if row.repairClass != "" {
+				if !obs.CheckpointJournalRepairSuggested {
+					t.Fatal("inspect turned journal advice into repair admission")
+				}
+				_, err := c.RepairCheckpointJournal(t.Context())
+				if ClassifyCheckpointFailure(err).Class != row.repairClass {
+					t.Fatal("repair did not recheck the observed cell")
+				}
+			}
+			if clean && obs.CheckpointJournalRepairSuggested {
+				t.Fatal("inspect advertised repair without a torn suffix")
+			}
+			if !clean && !obs.CheckpointJournalRepairSuggested {
+				t.Fatal("inspect tied a journal hint to a checkpoint target")
+			}
+			if obs.CheckpointListing != "listed" {
+				t.Fatal("inspect changed an existing checkpoint listing")
+			}
+			if len(obs.Checkpoints) != row.count {
+				t.Fatal("inspect changed an existing checkpoint listing")
+			}
+			if obs.CheckpointUnknown != row.unknown {
+				t.Fatal("inspect changed an existing checkpoint listing")
+			}
+			if row.count == 1 {
+				if obs.Checkpoints[0].ID != locklessTarget {
+					t.Fatal("inspect changed an existing checkpoint listing")
+				}
+				if obs.Checkpoints[0].Complete != row.complete {
+					t.Fatal("inspect changed an existing checkpoint listing")
+				}
+			}
+		})
 	}
 }
