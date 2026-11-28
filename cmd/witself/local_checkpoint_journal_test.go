@@ -50,6 +50,28 @@ func lcrFixture(t *testing.T, journal *string) string {
 	return root
 }
 
+func TestLocalCheckpointJournalHintDocumentReceipt(t *testing.T) {
+	_, local, _ := strings.Cut(lcHintDocument(t), "\n## `witself local`\n")
+	intro, _, _ := strings.Cut(local, "\n### ")
+	_, block, _ := strings.Cut(intro, "\n```json\n")
+	example, _, ok := strings.Cut(block, "```\n")
+	if !ok {
+		t.Fatal("cannot find the documented checkpoint receipt example")
+	}
+	torn := "{"
+	args := lcReplace(lcArgs("inspect"), "root", lcrFixture(t, &torn))
+	code, receipt, stderr := lcrBinary(t, lcrExecutable(t), args, nil)
+	if code != 0 {
+		t.Fatal("documented example inspect failed")
+	}
+	if stderr != "" {
+		t.Fatal("documented example inspect wrote to stderr")
+	}
+	if example != receipt {
+		t.Fatal("documented example differs from the released inspect receipt")
+	}
+}
+
 // Repeat runs can share one prebuilt command. Each invocation gets an isolated
 // home in lcrBinary; the Go builder retains its toolchain and module cache.
 func lcrExecutable(t *testing.T) string {
@@ -111,6 +133,9 @@ func lcrReceipt(t *testing.T, raw string, code int, status, class string) {
 		lcrCheck(t, failure["reason"] == nil, "repair diagnostic exposed a reason")
 		lcrCheck(t, string(failure["cleanup_incomplete"]) == "false", "repair claimed incomplete cleanup")
 		lcrCheck(t, len(failure) == 2, "repair emitted private material")
+	}
+	if fields["next_action"] != nil || fields["next_command"] != nil {
+		t.Fatal("repair reported inspect advice")
 	}
 	lcrCheck(t, len(fields) == 5, "repair emitted private material")
 }
@@ -295,6 +320,9 @@ func TestLocalCheckpointRepairJournal(t *testing.T) {
 					lcrCheck(t, code == control.code, "mutation changed the baseline refusal")
 					lcrCheck(t, !strings.Contains(raw, `"journal_`), "old CLI unexpectedly exposed a journal field")
 					r := lcaReceipt(t, raw)
+					if strings.Contains(raw, `"next_`) {
+						t.Fatal("a nonhinted receipt changed bytes")
+					}
 					if code == 1 {
 						lcrCheck(t, r.Failure != nil && r.Failure.Class == lcrIO, "mutation changed the baseline refusal")
 					} else {
@@ -367,6 +395,36 @@ func TestLocalCheckpointRepairJournal(t *testing.T) {
 	}
 }
 
+func lcrWriteManifest(t *testing.T, root, id string) {
+	t.Helper()
+	m := localcell.Manifest{LayoutVersion: 1, InstallationID: id, Database: "witself", Role: "localcell", Ports: localcell.Ports{Postgres: 1, ServerAPI: 2, ServerHealth: 3, ServerMetrics: 4, WorkerHealth: 5, WorkerMetrics: 6}, Installed: true, AccountID: "acc_abc", LastVerifiedSchemaVersion: 1}
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal("cannot encode fixture installation")
+	}
+	if lcaPrivateFile(filepath.Join(root, "manifest.json"), body) != nil {
+		t.Fatal("cannot write fixture installation")
+	}
+}
+
+func TestLocalCheckpointJournalHintUnsafeInstallation(t *testing.T) {
+	root := lcrFixture(t, new("{"))
+	lcrWriteManifest(t, root, "not safe")
+	cell, err := localcell.New(localcell.Config{Root: root})
+	if err != nil {
+		t.Fatal("cannot open the unsafe installation fixture")
+	}
+	inspection, err := cell.Inspect(t.Context())
+	if err != nil {
+		t.Fatal("API inspection refused the unsafe installation fixture")
+	}
+	if !inspection.CheckpointJournalRepairSuggested {
+		t.Fatal("API inspection lost the journal evidence for the unsafe installation")
+	}
+	const diag = `"failure":{"class":"local_checkpoint_metadata_unsupported","cleanup_incomplete":false}`
+	lcaRun(t, lcReplace(lcArgs("inspect"), "root", root), localCheckpointOpen, 1, `{"operation":"inspect","outcome":"refused",`+diag+`,"after":{"status":"unavailable",`+diag+`},"verification":"not_performed","notice":"NOTICE"}`)
+}
+
 func lcrBaseline(t *testing.T, call func(*testing.T, []string) (int, string, string)) {
 	for _, kind := range []string{"none", "partial", "complete", "purged"} {
 		t.Run(kind, func(t *testing.T) {
@@ -375,10 +433,7 @@ func lcrBaseline(t *testing.T, call func(*testing.T, []string) (int, string, str
 			root := lcrFixture(t, &torn)
 			prep := func(err error) { t.Helper(); lcrCheck(t, err == nil, "cannot prepare baseline fixture") }
 			if kind != "purged" {
-				m := localcell.Manifest{LayoutVersion: 1, InstallationID: lcIdentity, Database: "witself", Role: "localcell", Ports: localcell.Ports{Postgres: 1, ServerAPI: 2, ServerHealth: 3, ServerMetrics: 4, WorkerHealth: 5, WorkerMetrics: 6}, Installed: true, AccountID: "acc_abc", LastVerifiedSchemaVersion: 1}
-				body, err := json.Marshal(m)
-				prep(err)
-				prep(lcaPrivateFile(filepath.Join(root, "manifest.json"), body))
+				lcrWriteManifest(t, root, lcIdentity)
 			}
 			prep(lcaPrivateDir(filepath.Join(root, "recovery")))
 			if kind == "partial" || kind == "complete" {
@@ -400,10 +455,19 @@ func lcrBaseline(t *testing.T, call func(*testing.T, []string) (int, string, str
 				lcrCheck(t, code == want, "mutation changed the baseline refusal")
 				lcrCheck(t, !strings.Contains(raw, `"journal_`), "old CLI unexpectedly exposed a journal field")
 				lcrCheck(t, stderr == "", "repair emitted private material")
+				if op != "inspect" && strings.Contains(raw, `"next_`) {
+					t.Fatal("a mutation receipt included journal advice")
+				}
 				return lcaReceipt(t, raw)
 			}
 			tree := lcaTree(t, filepath.Dir(root))
 			r := old("inspect", 0)
+			if r.NextAction != "repair_checkpoint_journal" {
+				t.Fatal("inspect omitted the compatible checkpoint tail hint")
+			}
+			if r.NextCommand != localCheckpointRepairCommand {
+				t.Fatal("hint command diverged from the released invocation")
+			}
 			lcrCheck(t, r.Outcome == "succeeded", "listing hid the surviving target")
 			lcrCheck(t, r.After != nil && r.After.Status == "listed", "listing hid the surviving target")
 			if kind == "partial" || kind == "complete" {
@@ -477,4 +541,230 @@ func lcrCreateAfterRepair(t *testing.T, root string, cell *localcell.Cell, call 
 	lcrCheck(t, err == nil, "cannot inspect after admitted create")
 	lcrCheck(t, inspection.Interrupted == nil, "admitted create left a pending operation")
 	lcrCheck(t, len(inspection.Checkpoints) == 1 && inspection.Checkpoints[0].Complete, "admitted create left no complete checkpoint")
+}
+
+const lcHintSuffix = `,"next_action":"repair_checkpoint_journal","next_command":"witself local checkpoint repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH --confirm=discard-tail"`
+
+// Check the old receipt plus its one permitted suffix on both release routes.
+func lcHintInspectWire(t *testing.T, exe, root, class string, hint bool) {
+	t.Helper()
+	want := `{"operation":"inspect","outcome":"succeeded","after":{"status":"listed","count":0,"unknown_count":0}`
+	wantExit := 0
+	if class != "" {
+		failure := `"failure":{"class":"` + class + `","cleanup_incomplete":false}`
+		want = `{"operation":"inspect","outcome":"refused",` + failure + `,"after":{"status":"unavailable",` + failure + `}`
+		wantExit = 1
+	}
+	lcHintInspectReceipt(t, exe, root, want, wantExit, hint)
+}
+
+func lcHintInspectReceipt(t *testing.T, exe, root, want string, wantExit int, hint bool) {
+	t.Helper()
+	args := lcReplace(lcArgs("inspect"), "root", root)
+	want += `,"verification":"not_performed","notice":"` + lcNotice + `"`
+	if hint {
+		want += lcHintSuffix
+	}
+	for _, route := range []string{"binary", "adapter"} {
+		t.Run(route, func(t *testing.T) {
+			var code int
+			var raw, stderr string
+			if route == "binary" {
+				code, raw, stderr = lcrBinary(t, exe, args, nil)
+			} else {
+				var out, errOut bytes.Buffer
+				code = localCheckpointRun(t.Context(), args, localCheckpointOpen, &out, &errOut)
+				raw, stderr = out.String(), errOut.String()
+			}
+			if code != wantExit {
+				t.Fatal("checkpoint exit status changed")
+			}
+			if stderr != "" {
+				t.Fatal("checkpoint stderr changed")
+			}
+			if hint && raw != want+"}\n" {
+				t.Fatal("hinted receipt changed bytes outside the two fields")
+			}
+			if !hint && raw != want+"}\n" {
+				t.Fatal("a nonhinted receipt changed bytes")
+			}
+		})
+	}
+}
+
+func TestLocalCheckpointInspectJournalHintBytes(t *testing.T) {
+	exe := lcrExecutable(t)
+	for _, name := range []string{"unknown-entry", "year-9999"} {
+		t.Run(name, func(t *testing.T) {
+			root := lcrFixture(t, new("{"))
+			lcrWriteManifest(t, root, lcIdentity)
+			recovery := filepath.Join(root, "recovery")
+			if lcaPrivateDir(recovery) != nil {
+				t.Fatal("cannot create the recovery directory for the hinted listing")
+			}
+			fields := `"count":0,"unknown_count":1`
+			if name == "unknown-entry" {
+				if lcaPrivateDir(filepath.Join(recovery, "stray")) != nil {
+					t.Fatal("cannot create the unknown recovery entry")
+				}
+			} else {
+				dir := filepath.Join(recovery, lcID)
+				if lcaPrivateDir(dir) != nil {
+					t.Fatal("cannot create the checkpoint for the last valid year")
+				}
+				if lcaPrivateFile(filepath.Join(dir, "inventory.json"), []byte("{}")) != nil {
+					t.Fatal("cannot write the inventory for the last valid year")
+				}
+				const witness = `{"format":1,"checkpoint_id":"ckpt_abcdefghijklmnop","installation_id":"installation_A","created_at":"9999-01-01T00:00:00Z","bytes":5}`
+				if lcaPrivateFile(filepath.Join(dir, "witness.json"), []byte(witness)) != nil {
+					t.Fatal("cannot write the witness for the last valid year")
+				}
+				fields = `"count":1,"unknown_count":0,"entries":[{"id":"ckpt_abcdefghijklmnop","installation_id":"installation_A","complete":true,"verification":"not_performed"}]`
+			}
+			lcHintInspectReceipt(t, exe, root, `{"operation":"inspect","outcome":"succeeded","after":{"status":"listed","installation_id":"installation_A",`+fields+`}`, 0, true)
+		})
+	}
+	check := func(t *testing.T, data *string, class string, hint bool) {
+		t.Helper()
+		root := lcrFixture(t, data)
+		before := lcaTree(t, root)
+		lcHintInspectWire(t, exe, root, class, hint)
+		if !maps.Equal(before, lcaTree(t, root)) {
+			t.Fatal("inspect changed the checkpoint root")
+		}
+	}
+	begin := strings.Replace(lcrBegin, "checkpoint_delete", "checkpoint", 1)
+	done := strings.Replace(begin, "started", "done", 1)
+	closed := begin + done
+	stop := strings.Replace(begin, "checkpoint", "stop", 1)
+	closedStop := stop + strings.Replace(stop, "started", "done", 1)
+	remove := strings.TrimSuffix(strings.Replace(lcrBegin, `"step":"operation"`, `"step":"remove"`, 1), "\n")
+	long := strings.Split(begin, `"at":`)[0] + `"at":"` + strings.Repeat("x", 60000)
+	fill := strings.Repeat("\x00", 131072)
+	for _, row := range []struct{ name, prefix, record string }{
+		{"first", "", begin}, {"pending", begin, strings.Replace(begin, `"step":"operation"`, `"step":"copy"`, 1)}, {"closed", closed, lcrBegin},
+	} {
+		full, part := strings.TrimSuffix(row.record, "\n"), row.record[:19]
+		for _, tail := range []struct{ name, text string }{
+			{"partial", part}, {"zero", "\x00"}, {"complete", full}, {"fill", fill}, {"partial-fill", part + fill}, {"complete-fill", full + fill},
+		} {
+			t.Run(row.name+"/"+tail.name, func(t *testing.T) { check(t, new(row.prefix+tail.text), "", true) })
+		}
+	}
+	t.Run("absent", func(t *testing.T) { check(t, nil, "", false) })
+	for _, row := range []struct {
+		name, data, class string
+		hint              bool
+	}{
+		{"empty", "", "", false}, {"closed-checkpoint", closed, "", false}, {"pending-checkpoint", begin, "", false}, {"pending-stop", stop, "", false},
+		{"closed-stop", closedStop, "", false}, {"after-stop", closedStop + strings.TrimSuffix(begin, "\n"), "", true},
+		{"delete-remove", lcrBegin + remove, "", true}, {"delete-close", lcrBegin + strings.TrimSuffix(strings.Replace(lcrBegin, "started", "done", 1), "\n"), "", true},
+		{"scalar", "42", "", false}, {"unrelated", `{"other":`, "", false}, {"foreign-header", closed + strings.TrimSuffix(stop, "\n"), "", false},
+		{"foreign-pending", stop + "{", "", false}, {"wrong-operation", begin + remove, "", false},
+		{"revert-stop", begin + strings.Replace(begin, `"step":"operation"`, `"step":"revert_stop"`, 1) + "{", "", false},
+		{"second-begin", begin + strings.TrimSuffix(begin, "\n"), "", false}, {"long-partial", long, "", true}, {"long-complete", long + `"}`, "", true},
+		{"bad-line", "{\n{", lcrIO, false}, {"unknown", strings.Replace(begin, "checkpoint", "other", 1) + "{", lcrIO, false},
+		{"damaged-fill", "{" + fill + "x", lcrIO, false}, {"two-values", begin + "{}{}", lcrIO, false}, {"whitespace", " ", lcrIO, false},
+		{"at-limit", long + strings.Repeat("x", 65536-len(long)), lcrIO, false}, {"over-limit", strings.Repeat("x", 65537), lcrIO, false},
+	} {
+		t.Run(row.name, func(t *testing.T) { check(t, &row.data, row.class, row.hint) })
+	}
+}
+
+func TestLocalCheckpointInspectJournalHintUse(t *testing.T) {
+	exe := lcrExecutable(t)
+	for _, row := range []struct{ name, status, class string }{
+		{"unchanged", "tail_discarded", ""}, {"locked", "", "local_cell_locked"}, {"fence", "", "local_maintenance_fence_active"},
+		{"settled", "clean", ""}, {"absent", "absent", ""}, {"foreign", "", lcrState}, {"corrupt", "", lcrIO},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := lcrFixture(t, new(lcrBegin+"{"))
+			root := filepath.Join(filepath.Dir(dir), "root with spaces")
+			if os.Rename(dir, root) != nil {
+				t.Fatal("cannot prepare the cell root with spaces")
+			}
+			log := filepath.Join(root, lcrLog)
+			tree := lcaTree(t, root)
+			code, raw, stderr := lcrBinary(t, exe, lcReplace(lcArgs("inspect"), "root", root), nil)
+			if code != 0 {
+				t.Fatal("checkpoint exit status changed")
+			}
+			if stderr != "" {
+				t.Fatal("checkpoint stderr changed")
+			}
+			const listed = `{"operation":"inspect","outcome":"succeeded","after":{"status":"listed","count":0,"unknown_count":0},"verification":"not_performed","notice":"` + lcNotice + `"`
+			if raw != listed+lcHintSuffix+"}\n" {
+				t.Fatal("hinted receipt changed bytes outside the two fields")
+			}
+			if !maps.Equal(tree, lcaTree(t, root)) {
+				t.Fatal("inspect changed the checkpoint root")
+			}
+			command := lcaReceipt(t, raw).NextCommand
+			args := strings.Fields(strings.TrimPrefix(command, "witself local checkpoint "))
+			for i := range args {
+				args[i] = strings.ReplaceAll(args[i], "ABSOLUTE_PATH", root)
+			}
+			if !slices.Equal(args, lcrArgs(root)) {
+				t.Fatal("hint command diverged from the released invocation")
+			}
+			var err error
+			var lock *os.File
+			switch row.name {
+			case "locked":
+				f, openErr := os.OpenFile(filepath.Join(root, ".owner.lock"), os.O_RDWR, 0)
+				if openErr != nil {
+					t.Fatal("cannot open the fixture owner lock")
+				}
+				lock = f
+				defer func() { _ = f.Close() }()
+				ok, lockErr := tryIntegrationOperationLock(f)
+				if lockErr != nil {
+					t.Fatal("fixture owner lock failed")
+				}
+				if !ok {
+					t.Fatal("cannot hold the fixture owner lock")
+				}
+			case "fence":
+				err = lcaPrivateFile(filepath.Join(root, "journal", "maintenance.json"), []byte("{}"))
+			case "settled":
+				err = os.Truncate(log, int64(len(lcrBegin)))
+			case "absent", "foreign", "corrupt":
+				if err = os.Remove(log); err == nil && row.name != "absent" {
+					data := map[string]string{"foreign": "42", "corrupt": "{\n{"}[row.name]
+					err = lcaPrivateFile(log, []byte(data))
+				}
+			}
+			if err != nil {
+				t.Fatal("cannot prepare the change after inspection")
+			}
+			if row.name != "locked" {
+				tree = lcaTree(t, root)
+			}
+			code, raw, stderr = lcrBinary(t, exe, args, nil)
+			if lock != nil && unlockIntegrationOperationLock(lock) != nil {
+				t.Fatal("cannot release the fixture owner lock")
+			}
+			wantCode := 0
+			want := `"outcome":"succeeded","verification":"not_performed","notice":"` + lcNotice + `","journal_status":"` + row.status + `"`
+			if row.class != "" {
+				wantCode = 1
+				want = `"outcome":"failed","failure":{"class":"` + row.class + `","cleanup_incomplete":false},"verification":"not_performed","notice":"` + lcNotice + `"`
+			}
+			if code != wantCode {
+				t.Fatal("repair did not recheck the observed cell")
+			}
+			if raw != `{"operation":"repair-journal",`+want+"}\n" {
+				t.Fatal("repair reported a stale journal disposition")
+			}
+			if stderr != "" {
+				t.Fatal("checkpoint stderr changed")
+			}
+			if row.status == "tail_discarded" {
+				tree[log] = strings.TrimSuffix(tree[log], "{")
+			}
+			if !maps.Equal(tree, lcaTree(t, root)) {
+				t.Fatal("repair changed bytes outside the current tail")
+			}
+		})
+	}
 }

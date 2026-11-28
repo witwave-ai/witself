@@ -36,6 +36,8 @@ type lcWireReceipt struct {
 	Presence     string            `json:"presence,omitempty"`
 	Verification string            `json:"verification"`
 	Notice       string            `json:"notice"`
+	NextAction   string            `json:"next_action,omitempty"`
+	NextCommand  string            `json:"next_command,omitempty"`
 }
 type lcWireSnapshot struct {
 	Status         string            `json:"status"`
@@ -141,11 +143,17 @@ func (f *lcFixture) run(t *testing.T, args []string, want int, calls string) lcW
 		t.Fatal("private output escaped")
 	}
 	raw := out.String()
+	if len(args) > 0 && (args[0] == "create" || args[0] == "delete") && strings.Contains(raw, `"next_`) {
+		t.Fatal("a mutation receipt included journal advice")
+	}
 	if strings.Count(raw, "\n") != 1 || !strings.HasSuffix(raw, "\n") || strings.Contains(raw, "\r") {
 		t.Fatal("receipt framing differs")
 	}
 	if f.golden != "" && raw != strings.ReplaceAll(f.golden, "NOTICE", lcNotice)+"\n" {
 		t.Fatal("golden receipt differs")
+	}
+	if !lcaUniqueKeys(json.NewDecoder(strings.NewReader(raw))) {
+		t.Fatal("receipt contains an invalid or repeated key")
 	}
 	var receipt lcWireReceipt
 	decoder := json.NewDecoder(&out)
@@ -318,6 +326,11 @@ func TestLocalCheckpointSelection(t *testing.T) {
 			}
 			if verb == "delete" {
 				f.golden = `{"operation":"delete","outcome":"succeeded","before":{"status":"listed","installation_id":"installation_A","count":0,"unknown_count":0},"after":{"status":"listed","installation_id":"installation_A","count":0,"unknown_count":0},"target":"ckpt_abcdefghijklmnop","presence":"absent","verification":"not_performed","notice":"NOTICE"}`
+			}
+			if verb == "create" || verb == "delete" {
+				o := lcListed()
+				o.repairSuggested = true
+				f.observations = []localCheckpointObservation{o, o}
 			}
 			f.run(t, lcArgs(verb), 0, calls)
 			if f.requests[0].timeout != 30*time.Second {

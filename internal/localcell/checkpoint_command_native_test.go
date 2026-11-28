@@ -31,6 +31,8 @@ type checkpointCommandReceipt struct {
 	Operation, Outcome, Target, Presence, Verification, Notice string
 	Failure                                                    *checkpointCommandFailure
 	Before, After                                              *checkpointCommandSnapshot
+	NextAction                                                 string `json:"next_action,omitempty"`
+	NextCommand                                                string `json:"next_command,omitempty"`
 }
 type checkpointCommandFailure struct {
 	Class, Reason     string

@@ -175,7 +175,7 @@ func lcaReceipt(t *testing.T, raw string) (receipt lcWireReceipt) {
 		t.Fatal("adapter receipt framing differs")
 	}
 	if !lcaUniqueKeys(json.NewDecoder(strings.NewReader(raw))) {
-		t.Fatal("adapter receipt repeats a key")
+		t.Fatal("adapter receipt contains an invalid or repeated key")
 	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -191,7 +191,7 @@ func lcaReceipt(t *testing.T, raw string) (receipt lcWireReceipt) {
 	return receipt
 }
 
-// lcaUniqueKeys reads one JSON value and refuses a key repeated in any object.
+// lcaUniqueKeys rejects repeated keys and spellings encoding/json would case-fold.
 func lcaUniqueKeys(decoder *json.Decoder) bool {
 	token, err := decoder.Token()
 	if err != nil || (token != json.Delim('{') && token != json.Delim('[')) {
@@ -202,7 +202,7 @@ func lcaUniqueKeys(decoder *json.Decoder) bool {
 		if token == json.Delim('{') {
 			key, err := decoder.Token()
 			name, ok := key.(string)
-			if err != nil || !ok || seen[name] {
+			if err != nil || !ok || seen[name] || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz_") != "" {
 				return false
 			}
 			seen[name] = true
@@ -274,7 +274,7 @@ func (f lcImporter) Import(path string) (*types.Package, error) { return f(path)
 // adapter's imports, selector and composite-key names, and handler names.
 var lcHandlerUses = []string{"context.Context", "context.WithTimeout", "encoding/json.NewEncoder", "errors.New", "flag.ContinueOnError", "flag.NewFlagSet", "io.Discard", "io.WriteString", "io.Writer", "path/filepath.IsAbs", "regexp.MustCompile", "strings.Trim", "time.Duration", "time.ParseDuration", "time.Second", "time.Time"}
 var lcAdapterImports = []string{"context", "errors", "io", "os", "os/signal", "strings", "syscall", "github.com/witwave-ai/witself/internal/localcell"}
-var lcAdapterNames = []string{"Binaries", "Bytes", "Checkpoint", "CheckpointID", "CheckpointJournalStatus", "CheckpointListing", "CheckpointOptions", "CheckpointUnknown", "Checkpoints", "Class", "ClassifyCheckpointFailure", "CleanupIncomplete", "Complete", "Config", "ContainsRune", "Context", "CreatedAt", "DeleteCheckpoint", "DeleteCheckpointOptions", "ID", "Inspect", "Inspection", "InstallationID", "Manifest", "New", "PostgresDir", "Reason", "RepairCheckpointJournal", "Root", "Timeout", "Writer", "checkpointID", "entries", "installationID", "installationPresent", "pgbin", "root", "status", "timeout", "unknown"}
+var lcAdapterNames = []string{"Binaries", "Bytes", "Checkpoint", "CheckpointID", "CheckpointJournalRepairSuggested", "CheckpointJournalStatus", "CheckpointListing", "CheckpointOptions", "CheckpointUnknown", "Checkpoints", "Class", "ClassifyCheckpointFailure", "CleanupIncomplete", "Complete", "Config", "ContainsRune", "Context", "CreatedAt", "DeleteCheckpoint", "DeleteCheckpointOptions", "ID", "Inspect", "Inspection", "InstallationID", "Manifest", "New", "PostgresDir", "Reason", "RepairCheckpointJournal", "Root", "Timeout", "Writer", "checkpointID", "entries", "installationID", "installationPresent", "pgbin", "repairSuggested", "root", "status", "timeout", "unknown", "validMetadata"}
 var lcAdapterHandler = []string{"localCheckpointCommand", "localCheckpointParse", "localCheckpointCallbacks", "localCheckpointRequest", "localCheckpointFailure", "localCheckpointObservation", "localCheckpointSummary"}
 
 // The command sources that may import os/signal, closed (LC-S7D2F4B2R G-3).

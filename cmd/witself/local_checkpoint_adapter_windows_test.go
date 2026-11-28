@@ -74,12 +74,14 @@ func lcsEndedBy(state *os.ProcessState, _ string) bool {
 
 func TestLocalCheckpointRepairJournalWindowsSharing(t *testing.T) {
 	bin := lcrExecutable(t)
+	const shared = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 	for _, row := range []struct {
-		name          string
-		access, share uint32
+		name, inspectClass string
+		access, share      uint32
 	}{
-		{"writer", windows.GENERIC_WRITE, windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE},
-		{"reader-denies-write", windows.GENERIC_READ, windows.FILE_SHARE_READ},
+		{"writer", "", windows.GENERIC_WRITE, shared}, {"appender", "", windows.FILE_APPEND_DATA, shared},
+		{"deleter", lcrIO, windows.DELETE, shared}, {"reader-denies-read", lcrIO, windows.GENERIC_READ, shared &^ windows.FILE_SHARE_READ},
+		{"reader-denies-write", "", windows.GENERIC_READ, windows.FILE_SHARE_READ},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			tail := `{"op`
@@ -98,9 +100,11 @@ func TestLocalCheckpointRepairJournalWindowsSharing(t *testing.T) {
 				lcrReceipt(t, raw, code, status, class)
 				lcrCheck(t, stderr == "", "repair emitted private material")
 			}
+			lcHintInspectWire(t, bin, root, row.inspectClass, row.inspectClass == "")
 			run("", lcrIO)
 			lcrCheck(t, file.Close() == nil, "cannot release the journal")
 			lcrCheck(t, maps.Equal(before, lcaTree(t, root)), "refusal wrote journal bytes")
+			lcHintInspectWire(t, bin, root, "", true)
 			run("tail_discarded", "")
 			before[journal] = strings.TrimSuffix(before[journal], tail)
 			lcrCheck(t, maps.Equal(before, lcaTree(t, root)), "repair changed a nonjournal object")

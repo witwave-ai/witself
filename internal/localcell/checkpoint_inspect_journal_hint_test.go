@@ -341,3 +341,17 @@ func checkpointHintSource(t *testing.T) {
 		t.Fatal("inspect forked the repair eligibility predicate")
 	}
 }
+
+// CheckpointHintLiveFixture starts a matched server after the released CLI has inspected the torn cell.
+func CheckpointHintLiveFixture(t *testing.T) (root string, start func()) {
+	t.Helper()
+	c := locklessDirs(t, hintCell(t), "run")
+	repairSeed(t, c, "{")
+	return c.cfg.Root, func() {
+		child := signalSafetyChild(t)
+		child.Root, child.Component = c.cfg.Root, "server"
+		if writeAtomic(c.path("run", "server.json"), child, nil) != nil {
+			t.Fatal("cannot publish the matched live server")
+		}
+	}
+}

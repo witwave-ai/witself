@@ -3,17 +3,20 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/witwave-ai/witself/internal/runtimeconfig"
@@ -29,6 +32,7 @@ type windowsBasicTimes struct {
 // Each row plants one fault at one stage: before the repair, after the root is
 // held, or after the parse with every hold taken. None may cut or report status.
 func TestRepairCheckpointJournalWindowsBinding(t *testing.T) {
+	wire := windowsHintCommand(t)
 	ioClass, layout := "local_checkpoint_operation_failed", "local_cell_layout_refused"
 	for _, tc := range []struct{ name, stage, class, failure string }{
 		{"alias", "prepare", layout, "repair accepted an aliased journal"}, {"owner-alias", "prepare", layout, "repair bypassed the ownership gate"},
@@ -140,6 +144,7 @@ func TestRepairCheckpointJournalWindowsBinding(t *testing.T) {
 					}
 				})
 				before := checkpointInspectInventory(t, c)
+				wire(t, c.cfg.Root, "installed", true)
 				obs, err := c.Inspect(ctx)
 				if err != nil || obs.CheckpointListing != "listed" {
 					t.Fatal("inspect changed native path or sharing behavior")
@@ -164,6 +169,7 @@ func TestRepairCheckpointJournalWindowsBinding(t *testing.T) {
 			if release != nil {
 				setup(release())
 				release = nil
+				wire(t, c.cfg.Root, "installed", true)
 				c.beforeJournalSettlement = nil
 				if status, err := c.RepairCheckpointJournal(ctx); err != nil || status != CheckpointJournalTailDiscarded {
 					t.Fatal("repair did not recheck the observed cell")
@@ -226,6 +232,7 @@ func TestRepairCheckpointJournalWindowsHold(t *testing.T) {
 // it. One named by its 8.3 short name is refused as noncanonical, although the
 // released verbs admit it: the departure the design names.
 func TestRepairCheckpointJournalWindowsRootSpelling(t *testing.T) {
+	wire := windowsHintCommand(t)
 	for _, spelling := range []string{"own", "case", "short", "subst", "second-letter"} {
 		t.Run(spelling, func(t *testing.T) {
 			f, _ := checkpointFixture(t, "legacy", false)
@@ -278,6 +285,7 @@ func TestRepairCheckpointJournalWindowsRootSpelling(t *testing.T) {
 			cfg.Root = configured
 			c, err := New(cfg)
 			drillAssert(t, err == nil && filepath.Base(c.cfg.Root) == filepath.Base(configured), "cannot prepare root spelling fixture")
+			wire(t, configured, "installed", true)
 			obs, err := c.Inspect(t.Context())
 			if err != nil || obs.CheckpointListing != "listed" {
 				t.Fatal("inspect changed native path or sharing behavior")
@@ -299,6 +307,7 @@ func TestRepairCheckpointJournalWindowsRootSpelling(t *testing.T) {
 			drillAssert(t, status == "", "repair reported status on failure")
 			assertFileBytes(t, log, []byte(prefix+"{"), "refusal changed journal bytes")
 			cfg.Root = root
+			wire(t, root, "installed", true)
 			own, err := New(cfg)
 			if err != nil {
 				t.Fatal("cannot prepare root spelling fixture")
@@ -403,6 +412,7 @@ func (row repairBarrierPath) check(t *testing.T) {
 }
 
 func TestCheckpointInspectJournalHintWindowsPendingPID(t *testing.T) {
+	wire := windowsHintCommand(t)
 	f, _ := checkpointFixture(t, "legacy", false)
 	c := f.cell
 	repairSeed(t, c, "{")
@@ -431,6 +441,7 @@ func TestCheckpointInspectJournalHintWindowsPendingPID(t *testing.T) {
 			if pid, err := c.postmaster(t.Context()); err != nil || pid != 0 {
 				t.Fatal("inspect changed native path or sharing behavior")
 			}
+			wire(t, c.cfg.Root, "installed", part == "absent")
 			obs := checkpointInspectState(t, c, "listed")
 			if obs.Processes["postgres"] != (ProcessState{PID: record.PID}) {
 				t.Fatal("inspect changed native path or sharing behavior")
@@ -443,6 +454,7 @@ func TestCheckpointInspectJournalHintWindowsPendingPID(t *testing.T) {
 }
 
 func TestLocalCheckpointInspectJournalHintWindows(t *testing.T) {
+	wire := windowsHintCommand(t)
 	const shared = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 	const ioClass = "local_checkpoint_operation_failed"
 	for _, row := range []struct {
@@ -486,6 +498,7 @@ func TestLocalCheckpointInspectJournalHintWindows(t *testing.T) {
 					}
 					t.Cleanup(func() { _ = windows.CloseHandle(h) })
 				}
+				wire(t, c.cfg.Root, row.listing, row.listing == "listed")
 				obs, err := c.Inspect(t.Context())
 				if obs.CheckpointListing != row.listing || (err != nil) != (row.listing == "") {
 					t.Fatal("inspect changed native path or sharing behavior")
@@ -503,9 +516,77 @@ func TestLocalCheckpointInspectJournalHintWindows(t *testing.T) {
 			if !maps.Equal(before, checkpointInspectInventory(t, c)) {
 				t.Fatal("inspect changed the checkpoint root")
 			}
+			wire(t, c.cfg.Root, "listed", true)
 			if status, err := c.RepairCheckpointJournal(t.Context()); err != nil || status != CheckpointJournalTailDiscarded {
 				t.Fatal("repair did not recheck the observed cell")
 			}
 		})
+	}
+}
+
+// Both executables inspect the same native spelling and live fixture, before
+// releasing the handle or touching the journal. Only the parent is optional.
+func windowsHintCommand(t *testing.T) func(*testing.T, string, string, bool) {
+	t.Helper()
+	exe := os.Getenv("WITSELF_INSTALLED_COMMAND_ACCEPTANCE_BINARY")
+	if exe == "" {
+		exe = filepath.Join(t.TempDir(), "witself.exe")
+		build := exec.CommandContext(t.Context(), "go", "build", "-o", exe, "../../cmd/witself")
+		build.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
+		if build.Run() != nil {
+			t.Fatal("cannot build the Windows checkpoint command")
+		}
+	}
+	parent := os.Getenv("WITSELF_TEST_CHECKPOINT_PARENT_CLI")
+	if !filepath.IsAbs(exe) || (parent != "" && !filepath.IsAbs(parent)) {
+		t.Fatal("expected absolute Windows checkpoint executable paths")
+	}
+	const trailer = `,"verification":"not_performed","notice":"Checkpoint journal history may remain, including after purged-root delete; another purge does not prune it. Older readers may refuse that history; downgrade compatibility is unsupported."`
+	const pair = `,"next_action":"repair_checkpoint_journal","next_command":"witself local checkpoint repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH --confirm=discard-tail"`
+	return func(t *testing.T, root, listing string, hint bool) {
+		t.Helper()
+		var identity string
+		if listing == "installed" {
+			identity = `,"installation_id":"lc_test"`
+		}
+		base := `{"operation":"inspect","outcome":"succeeded","after":{"status":"listed"` + identity + `,"count":0,"unknown_count":0}`
+		wantExit := 0
+		switch listing {
+		case "busy":
+			base, wantExit = `{"operation":"inspect","outcome":"refused","after":{"status":"busy"}`, 1
+		case "":
+			const failure = `"failure":{"class":"local_checkpoint_operation_failed","cleanup_incomplete":false}`
+			base, wantExit = `{"operation":"inspect","outcome":"refused",`+failure+`,"after":{"status":"unavailable",`+failure+`}`, 1
+		}
+		for index, binary := range []string{exe, parent} {
+			if binary == "" {
+				continue
+			}
+			home := t.TempDir()
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			child := exec.CommandContext(ctx, binary, "local", "checkpoint", "inspect", "--checkpoint-mode=cold-v1", "--root="+root)
+			child.Env = []string{"HOME=" + home, "USERPROFILE=" + home, "XDG_CONFIG_HOME=" + home, "WITSELF_HOME=" + home, "DSH_HOME=" + home, "PATH=" + home}
+			var stderr bytes.Buffer
+			child.Stderr = &stderr
+			raw, err := child.Output()
+			cancel()
+			var exit *exec.ExitError
+			if err != nil && !errors.As(err, &exit) {
+				t.Fatal("cannot run the Windows checkpoint command")
+			}
+			if child.ProcessState.ExitCode() != wantExit {
+				t.Fatal("checkpoint exit status changed")
+			}
+			if stderr.Len() != 0 {
+				t.Fatal("checkpoint stderr changed")
+			}
+			want := base + trailer
+			if index == 0 && hint {
+				want += pair
+			}
+			if string(raw) != want+"}\n" {
+				t.Fatal("inspect changed native path or sharing behavior")
+			}
+		}
 	}
 }

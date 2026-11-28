@@ -34,6 +34,7 @@ type localCheckpointSummary struct {
 type localCheckpointObservation struct {
 	status, installationID string
 	installationPresent    bool
+	repairSuggested        bool
 	unknown                int
 	entries                []localCheckpointSummary
 }
@@ -61,6 +62,8 @@ type localCheckpointSnapshot struct {
 	Count          *int                       `json:"count,omitempty"`
 	UnknownCount   *int                       `json:"unknown_count,omitempty"`
 	Entries        []localCheckpointEntry     `json:"entries,omitempty"`
+
+	repairSuggested bool
 }
 type localCheckpointReceipt struct {
 	Operation    string                     `json:"operation"`
@@ -74,7 +77,11 @@ type localCheckpointReceipt struct {
 	Notice       string                     `json:"notice"`
 	// Only successful journal repair reports the disposition of the journal.
 	JournalStatus string `json:"journal_status,omitempty"`
+	NextAction    string `json:"next_action,omitempty"`
+	NextCommand   string `json:"next_command,omitempty"`
 }
+
+const localCheckpointRepairCommand = "witself local checkpoint repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH --confirm=discard-tail"
 
 const localCheckpointNotice = "Checkpoint journal history may remain, including after purged-root delete; another purge does not prune it. Older readers may refuse that history; downgrade compatibility is unsupported."
 
@@ -160,6 +167,14 @@ func localCheckpointSafeFailure(f localCheckpointFailure) *localCheckpointDiagno
 	return d
 }
 
+func (o localCheckpointObservation) validMetadata() bool {
+	valid := o.status == "listed" && o.unknown >= 0 && localCheckpointIdentity(o.installationID) && (o.installationID != "" || !o.installationPresent)
+	for _, e := range o.entries {
+		valid = valid && localCheckpointID.MatchString(e.id) && localCheckpointIdentity(e.installationID) && e.bytes >= 0 && e.created.Year() >= 1 && e.created.Year() <= 9999 && (!e.complete || (e.installationID != "" && !e.created.IsZero()))
+	}
+	return valid
+}
+
 func localCheckpointRead(ctx context.Context, r localCheckpointRequest, cb localCheckpointCallbacks) *localCheckpointSnapshot {
 	s := &localCheckpointSnapshot{Status: "unavailable"}
 	if cb.read == nil {
@@ -175,14 +190,11 @@ func localCheckpointRead(ctx context.Context, r localCheckpointRequest, cb local
 		s.Status = o.status
 		return s
 	}
-	valid := o.status == "listed" && o.unknown >= 0 && localCheckpointIdentity(o.installationID) && (o.installationID != "" || !o.installationPresent)
-	for _, e := range o.entries {
-		valid = valid && localCheckpointID.MatchString(e.id) && localCheckpointIdentity(e.installationID) && e.bytes >= 0 && e.created.Year() >= 1 && e.created.Year() <= 9999 && (!e.complete || (e.installationID != "" && !e.created.IsZero()))
-	}
-	if !valid {
+	if !o.validMetadata() {
 		s.Failure = &localCheckpointDiagnostic{Class: "local_checkpoint_metadata_unsupported"}
 		return s
 	}
+	s.repairSuggested = o.repairSuggested
 	s.Status, s.InstallationID, s.UnknownCount = "listed", o.installationID, &o.unknown
 	n := len(o.entries)
 	s.Count = &n
@@ -239,6 +251,10 @@ func localCheckpointCommand(ctx context.Context, args []string, cb localCheckpoi
 			return finish(1)
 		}
 		receipt.Outcome = "succeeded"
+		if receipt.After.repairSuggested {
+			receipt.NextAction = "repair_checkpoint_journal"
+			receipt.NextCommand = localCheckpointRepairCommand
+		}
 		return finish(0)
 	}
 	receipt.Before = localCheckpointRead(ctx, r, cb)

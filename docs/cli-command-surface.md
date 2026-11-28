@@ -6208,6 +6208,21 @@ receipt never says which entry a call created. `complete` means the writer
 finished, not that the copy was verified or can be restored; nothing here
 verifies, restores, drills or rolls back.
 
+A successful `inspect` can append two top-level strings when it sees a torn
+journal suffix compatible with checkpoint repair. The fields appear together.
+For example, an owned cell with no checkpoint entries can return this line:
+
+```json
+{"operation":"inspect","outcome":"succeeded","after":{"status":"listed","count":0,"unknown_count":0},"verification":"not_performed","notice":"Checkpoint journal history may remain, including after purged-root delete; another purge does not prune it. Older readers may refuse that history; downgrade compatibility is unsupported.","next_action":"repair_checkpoint_journal","next_command":"witself local checkpoint repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH --confirm=discard-tail"}
+```
+
+`next_action` identifies the suggested repair. To run it, substitute the same
+absolute cell root for `ABSOLUTE_PATH` in `next_command`. Quote the root if your
+shell requires it. The command checks ownership, maintenance, cold state and the
+current journal again. It may refuse or find the tail already settled. Strict
+JSON readers must accept the two new fields to read a hinted receipt. All other
+receipts keep their previous bytes.
+
 An `inspect` that lists exits 0 (`succeeded`). A `busy` cell (another operation
 holds it) or an `unowned` one (`recovery/` but no owner lock) is `refused`,
 exit 1, with no `failure`: never a sign that there are no checkpoints. A read
@@ -6284,7 +6299,8 @@ work; the close stops, signals and deletes nothing, and the receipt does not
 show it. A verb refused at admission (such as a `create` at the limit or beside
 an incomplete checkpoint) closes nothing. Any other open operation, a torn
 journal tail, or an operation Repair has begun keeps both verbs refusing with
-`local_checkpoint_state_unsupported`; `inspect` cannot show why. A torn tail,
+`local_checkpoint_state_unsupported`. The repair hint can identify an eligible
+torn tail. Without the hint, `inspect` cannot distinguish these journal causes of refusal. A torn tail,
 from a power loss or disk failure during a journal write (the close's own
 included), can be settled explicitly if eligible.
 

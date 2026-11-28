@@ -78,6 +78,9 @@
 // tail, and a checkpoint record that Repair has begun still refuse both.
 // RepairCheckpointJournal settles an eligible uncommitted suffix with explicit
 // command-line consent. It leaves every committed record and pending operation intact.
+// On an owned listing, Inspect can suggest repair of a compatible torn suffix.
+// A successful checkpoint CLI inspection prints next_action and next_command when Inspect suggests repair.
+// RepairCheckpointJournal checks ownership, maintenance, cold state and the journal again.
 // Windows transient refusals while publishing a copied file or reopening it
 // for re-hashing use the shared 2 s retry budget and 25–200 ms backoff, bounded
 // also by 10 s plus 100 ms per planned file in cumulative requested sleep and

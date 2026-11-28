@@ -83,6 +83,7 @@ func localCheckpointCallbacksFor(mode localCheckpointMode, open func(localCheckp
 		if err != nil {
 			return localCheckpointObservation{}, localCheckpointFailed(err)
 		}
+		o.repairSuggested = inspection.CheckpointJournalRepairSuggested && o.validMetadata()
 		return o, localCheckpointFailure{}
 	}
 	create := func(ctx context.Context, r localCheckpointRequest) localCheckpointFailure {

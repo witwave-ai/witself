@@ -1270,6 +1270,9 @@ retained. This is no M4/M5 completion or supported-offering claim.
 LC-S7D2E0, LC-S7D2E1 and LC-S7D2E2 add cold checkpoints; the released
 `witself local checkpoint create|inspect|delete` reaches them, opt-in per call,
 and [`repair-journal`](../../cli-command-surface.md#settling-a-torn-checkpoint-journal) can discard an eligible suffix with explicit consent.
+A successful `inspect` can return `next_action=repair_checkpoint_journal` and
+`next_command` when it observes a compatible torn journal. Running the command
+checks the cell and its current journal again.
 `Checkpoint` copies the PGDATA, `manifest.json` and
 retained custody (the bootstrap password, plus the six role credentials in a
 selected layout) of the installation named by its exact identity from

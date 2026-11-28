@@ -2108,8 +2108,8 @@ const checkpointAdapterRelease = "localCheckpointRun(ctx, args[1:], localCheckpo
 // package members it may name and the fields, methods and composite keys it
 // may select; other packages' members are the command fence's.
 var checkpointAdapterMembers = []string{"localcell.Binaries", "localcell.CheckpointJournalStatus", "localcell.CheckpointOptions", "localcell.ClassifyCheckpointFailure", "localcell.Config", "localcell.DeleteCheckpointOptions", "localcell.Inspection", "localcell.New",
-	".Binaries", ".Bytes", ".Checkpoint", ".CheckpointID", ".CheckpointListing", ".CheckpointUnknown", ".Checkpoints", ".Class", ".CleanupIncomplete", ".Complete", ".CreatedAt", ".DeleteCheckpoint", ".ID", ".Inspect",
-	".InstallationID", ".Manifest", ".PostgresDir", ".Reason", ".RepairCheckpointJournal", ".Root", ".Timeout", ".checkpointID", ".entries", ".installationID", ".installationPresent", ".pgbin", ".root", ".status", ".timeout", ".unknown"}
+	".Binaries", ".Bytes", ".Checkpoint", ".CheckpointID", ".CheckpointJournalRepairSuggested", ".CheckpointListing", ".CheckpointUnknown", ".Checkpoints", ".Class", ".CleanupIncomplete", ".Complete", ".CreatedAt", ".DeleteCheckpoint", ".ID", ".Inspect",
+	".InstallationID", ".Manifest", ".PostgresDir", ".Reason", ".RepairCheckpointJournal", ".Root", ".Timeout", ".checkpointID", ".entries", ".installationID", ".installationPresent", ".pgbin", ".repairSuggested", ".root", ".status", ".timeout", ".unknown", ".validMetadata"}
 
 // checkpointAdapterFlow checks every declaration of the adapter, not only
 // function bodies, against the reviewed entry points, calls and members. Only

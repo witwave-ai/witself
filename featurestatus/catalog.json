@@ -1645,7 +1645,7 @@
         },
         "entitlement_policy": {
           "state": "conditional",
-          "summary": "Lifecycle and service foundations remain dark. The CLI exposes cold checkpoint create, inspect, delete and repair-journal with a per-call selector and explicit consent for journal repair. Local routes and console trust are implemented. Standalone policy, operator bootstrap and enrollment authority remain product gates.",
+          "summary": "Lifecycle and services remain dark. Cold checkpoint create, inspect, delete and repair-journal require a per-call selector. Inspect can emit next_action and next_command. Repair needs explicit consent. Local routes and console trust exist. Standalone policy, operator bootstrap and enrollment authority remain gates.",
           "evidence": [
             "docs/research/local-cell/implementation-plan.md"
           ]
