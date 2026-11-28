@@ -728,20 +728,25 @@ func leaseWaitExposed(info *types.Info, lit *ast.FuncLit, arguments []ast.Expr) 
 	return exposed
 }
 
-// leaseWaitContract returns every failed key of R6 over the non-test sources,
-// read without build constraints and with CRLF normalised; LC-LEASE-2A adds
-// lease_wait_placeholder and lease_wait_cut, LC-LEASE-2B resolves the first by
-// type on every references system (a call counted once) and reports the
-// second per file too.
-func leaseWaitContract(sources map[string]string) (result []string) {
-	failures, fset, counts, found := map[string]bool{}, token.NewFileSet(), map[string]int{}, map[string]bool{}
-	placeholders, lf, typed, group := map[string]int{}, map[string]string{}, [len(referencesSystems)]map[leaseWaitCall]string{}, sync.WaitGroup{}
-	resolved, failed := [len(referencesSystems)]map[string]bool{}, [len(referencesSystems)]bool{}
-	detached, entries := map[string]int{}, map[string]bool{} // LC-LEASE-2C2's lease_wait_detached
-	values, released, reassigned, carried, read := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
+func leaseWaitNormalize(sources map[string]string) map[string]string {
+	lf := make(map[string]string, len(sources))
 	for name, source := range sources {
 		lf[name] = strings.ReplaceAll(source, "\r\n", "\n")
 	}
+	return lf
+}
+
+// leaseWaitAnalyze checks the sorted raw filenames against the normalized text.
+// It returns every failed R6 key. LC-LEASE-2A adds
+// lease_wait_placeholder and lease_wait_cut, LC-LEASE-2B resolves the first by
+// type on every references system (a call counted once) and reports the
+// second per file too.
+func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
+	failures, fset, counts, found := map[string]bool{}, token.NewFileSet(), map[string]int{}, map[string]bool{}
+	placeholders, typed, group := map[string]int{}, [len(referencesSystems)]map[leaseWaitCall]string{}, sync.WaitGroup{}
+	resolved, failed := [len(referencesSystems)]map[string]bool{}, [len(referencesSystems)]bool{}
+	detached, entries := map[string]int{}, map[string]bool{} // LC-LEASE-2C2's lease_wait_detached
+	values, released, reassigned, carried, read := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 	for index, system := range referencesSystems {
 		group.Go(func() {
 			typed[index], resolved[index], failed[index] = leaseWaitTyped(&referencesWorlds[index], system, lf)
@@ -803,7 +808,7 @@ func leaseWaitContract(sources map[string]string) (result []string) {
 	for _, name := range leaseWaitOpeners {
 		failures["lease_wait_unknown:"+name] = !slices.ContainsFunc(resolved[:], func(names map[string]bool) bool { return names[name] })
 	}
-	for _, name := range slices.Sorted(maps.Keys(sources)) {
+	for _, name := range names {
 		file, err := parser.ParseFile(fset, name, lf[name], parser.ParseComments)
 		if failures["parse:"+name] = err != nil; err != nil {
 			continue
@@ -1033,6 +1038,130 @@ func leaseWaitGate(goos, source string) (first, ok bool) {
 	return ok && constant.BoolVal(value), ok
 }
 
+// leaseWaitPair checks a row with its own ending builder and the real contract.
+func leaseWaitPair(sources map[string]string, ended func(map[string]string, string) map[string]string, check func([]string)) {
+	leaseWaitPairWith(sources, ended, leaseWaitNormalize, leaseWaitAnalyze, check)
+}
+
+func leaseWaitPairWith(sources map[string]string, ended func(map[string]string, string) map[string]string,
+	normalize func(map[string]string) map[string]string, analyze func([]string, map[string]string) []string, check func([]string)) {
+	rawLF, rawCRLF := ended(sources, "\n"), ended(sources, "\r\n")
+	lfNames, crlfNames := slices.Sorted(maps.Keys(rawLF)), slices.Sorted(maps.Keys(rawCRLF))
+	lf, crlf := normalize(rawLF), normalize(rawCRLF)
+	shared := slices.Equal(lfNames, crlfNames) && maps.Equal(lf, crlf)
+	keys := analyze(lfNames, lf)
+	check(keys)
+	if !shared {
+		keys = analyze(crlfNames, crlf)
+	}
+	check(keys)
+}
+
+func TestLeaseWaitContractPair(t *testing.T) {
+	lf := map[string]string{"p.go": "x\n"}
+	crlf := map[string]string{"p.go": "x\r\n"}
+	dropQ := func(sources map[string]string) map[string]string {
+		normalized := leaseWaitNormalize(sources)
+		if strings.Contains(sources["p.go"], "\r\n") {
+			delete(normalized, "q.go")
+		}
+		return normalized
+	}
+	verdictLF := []string{"p.go=x\n"}
+	for _, row := range []struct {
+		name             string
+		rawLF, rawCRLF   map[string]string
+		normalize        func(map[string]string) map[string]string
+		calls            int
+		wantLF, wantCRLF []string
+		countFail        string
+	}{
+		{"equal", lf, crlf, leaseWaitNormalize, 1, verdictLF, verdictLF, "equal normalized sources did not share one analysis"},
+		{"broken_normalizer", lf, crlf, maps.Clone[map[string]string], 2, verdictLF, []string{"p.go=x\r\n"}, "distinct raw endings did not receive separate analyses"},
+		{"one_byte", lf, map[string]string{"p.go": "y\r\n"}, leaseWaitNormalize, 2, verdictLF, []string{"p.go=y\n"}, "a changed byte did not trigger a second analysis"},
+		{"missing_file", lf, map[string]string{}, leaseWaitNormalize, 2, verdictLF, nil, "a missing file did not trigger a second analysis"},
+		{"added_file", lf, map[string]string{"p.go": "x\r\n", "q.go": ""}, leaseWaitNormalize, 2, verdictLF, []string{"p.go=x\n", "q.go="}, "an added file did not trigger a second analysis"},
+		{"renamed_file", lf, map[string]string{"q.go": "x\r\n"}, leaseWaitNormalize, 2, verdictLF, []string{"q.go=x\n"}, "a renamed file did not trigger a second analysis"},
+		{"dropped_file", lf, map[string]string{"p.go": "x\r\n", "q.go": "y\r\n"}, dropQ, 2, verdictLF, []string{"p.go=x\n", "q.go="}, "a dropped raw name did not trigger a second analysis"},
+		{"lf_needs_normalization", crlf, map[string]string{"p.go": "y\r\n"}, leaseWaitNormalize, 2, verdictLF, []string{"p.go=y\n"}, "different normalized endings shared one analysis"},
+		{"swapped_contents", map[string]string{"p.go": "x", "q.go": "y"}, map[string]string{"p.go": "y", "q.go": "x"}, leaseWaitNormalize, 2,
+			[]string{"p.go=x", "q.go=y"}, []string{"p.go=y", "q.go=x"}, "swapped file contents did not trigger a second analysis"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ended := func(sources map[string]string, ending string) map[string]string {
+				if ending == "\n" {
+					return sources
+				}
+				return row.rawCRLF
+			}
+			calls := 0
+			analyze := func(names []string, sources map[string]string) []string {
+				calls++
+				var keys []string
+				for _, name := range names {
+					keys = append(keys, name+"="+sources[name])
+				}
+				clear(sources) // Sharing must be decided before analysis.
+				return keys
+			}
+			var verdicts [][]string
+			leaseWaitPairWith(row.rawLF, ended, row.normalize, analyze, func(keys []string) { verdicts = append(verdicts, keys) })
+			if calls != row.calls {
+				t.Fatal(row.countFail)
+			}
+			if len(verdicts) != 2 {
+				t.Fatal("the pair did not check both endings")
+			}
+			if !slices.Equal(verdicts[0], row.wantLF) {
+				t.Fatal("the LF check did not receive its own verdict")
+			}
+			if !slices.Equal(verdicts[1], row.wantCRLF) {
+				t.Fatal("the CRLF check did not receive its own verdict")
+			}
+		})
+	}
+	t.Run("lf_check_first", func(t *testing.T) {
+		calls, checks := 0, 0
+		defer func() {
+			if recover() != "second analysis" {
+				t.Fatal("the second analysis did not panic")
+			}
+			if checks != 1 {
+				t.Fatal("the LF verdict was not checked before the second analysis")
+			}
+		}()
+		leaseWaitPairWith(lf, referencesEnding, maps.Clone[map[string]string], func(_ []string, _ map[string]string) []string {
+			calls++
+			if calls == 2 {
+				panic("second analysis")
+			}
+			return nil
+		}, func([]string) { checks++ })
+	})
+	t.Run("missing_normalized_source", func(t *testing.T) {
+		if !slices.Contains(leaseWaitAnalyze([]string{"lost.go"}, nil), "parse:lost.go") {
+			t.Fatal("the analysis lost the parse key for a missing normalized source")
+		}
+	})
+	t.Run("normalize_once", func(t *testing.T) {
+		sources := map[string]string{"checkpoint.go": "package localcell\n/*\n" + strings.Join(leaseWaitCutText["checkpoint.go"], "\n") + "*/\n"}
+		ended := func(input map[string]string, ending string) map[string]string {
+			return referencesEnding(input, strings.ReplaceAll(ending, "\r", "\r\r"))
+		}
+		var cut []bool
+		leaseWaitPair(sources, ended, func(keys []string) { cut = append(cut, slices.Contains(keys, "lease_wait_cut:checkpoint.go")) })
+		if len(cut) != 2 {
+			t.Fatal("the bound contract did not check both endings")
+		}
+		if cut[0] {
+			t.Fatal("the LF verdict lost the checkpoint text")
+		}
+		if !cut[1] {
+			t.Fatal("the CRLF verdict accepted checkpoint text normalized twice")
+		}
+	})
+}
+
 // The every-platform contract of the lease wait (R6), with LF and CRLF endings;
 // each row's mutation reports its key with both.
 func TestLeaseWaitSourceContract(t *testing.T) {
@@ -1043,11 +1172,11 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		}
 		return output
 	}
-	for _, ending := range []string{"\n", "\r\n"} {
-		if failures := leaseWaitContract(ended(sources, ending)); len(failures) != 0 {
+	leaseWaitPair(sources, ended, func(failures []string) {
+		if len(failures) != 0 {
 			t.Fatalf("lease wait source contract failed with keys %v", failures)
 		}
-	}
+	})
 	sources = ended(sources, "\n")
 	const reader, writer = "os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)", "os.OpenFile(path, flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, mode)"
 	const tree = "\treturn waitOutLease(ctx, label, func(string) (fs.FileInfo, error) { return privateBeneathLstat(t.recovery, t.name(name), t.want) },\n" +
@@ -1228,11 +1357,11 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 			}
 			mutated := maps.Clone(sources)
 			mutated[row.file] = strings.Replace(sources[row.file], row.before, row.after, 1)
-			for _, ending := range []string{"\n", "\r\n"} {
-				if failures := leaseWaitContract(ended(mutated, ending)); !slices.Contains(failures, row.want) {
+			leaseWaitPair(mutated, ended, func(failures []string) {
+				if !slices.Contains(failures, row.want) {
 					t.Fatalf("lease wait source contract reported keys %v without the row key %s", failures, row.want)
 				}
-			}
+			})
 		})
 	}
 	// P4 by type, on every platform: as darwin builds it the gate is the constant

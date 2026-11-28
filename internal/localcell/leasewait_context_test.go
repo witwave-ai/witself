@@ -63,6 +63,13 @@ func TestLeaseWaitContextSourceContract(t *testing.T) {
 	for name, source := range admissionReadSources(t) {
 		sources[name] = strings.ReplaceAll(source, "\r\n", "\n")
 	}
+	ended := func(input map[string]string, ending string) map[string]string {
+		output := map[string]string{}
+		for name, source := range input {
+			output[name] = strings.ReplaceAll(source, "\n", ending)
+		}
+		return output
+	}
 	const pause = "\t\tpause := time.NewTimer(delay)\n\t\tselect {\n\t\tcase <-leaseWaitDone(ctx):\n\t\t\tpause.Stop()\n\t\t\treturn result, &leaseWaitCut{cause: ctx.Err()}\n\t\tcase <-pause.C:\n\t\t}\n"
 	const cut = "\tif cut := (*leaseWaitCut)(nil); errors.As(err, &cut) {\n\t\treturn nil, cut\n\t}\n"
 	const classified = "\tif err != nil {\n\t\tinfo, err := os.Lstat(path)\n\t\tswitch {\n\t\tcase errors.Is(err, os.ErrNotExist) && absentBelowDirectory(path):\n\t\t\treturn nil, os.ErrNotExist\n" +
@@ -83,15 +90,11 @@ func TestLeaseWaitContextSourceContract(t *testing.T) {
 			}
 			mutated := maps.Clone(sources)
 			mutated[row.file] = strings.Replace(sources[row.file], row.before, row.after, 1)
-			for _, ending := range []string{"\n", "\r\n"} {
-				ended := map[string]string{}
-				for name, source := range mutated {
-					ended[name] = strings.ReplaceAll(source, "\n", ending)
-				}
-				if failures := leaseWaitContract(ended); !slices.Contains(failures, row.want) {
+			leaseWaitPair(mutated, ended, func(failures []string) {
+				if !slices.Contains(failures, row.want) {
 					t.Fatalf("lease wait context contract reported keys %v without the row key", failures)
 				}
-			}
+			})
 		})
 	}
 }

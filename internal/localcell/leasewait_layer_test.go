@@ -623,11 +623,11 @@ func TestLeaseWaitLayerSourceContract(t *testing.T) {
 			}
 			mutated := maps.Clone(sources)
 			mutated[row.file] = strings.Replace(sources[row.file], row.before, row.after, 1)
-			for _, ending := range []string{"\n", "\r\n"} {
-				if failures := leaseWaitContract(referencesEnding(mutated, ending)); row.want == "" && len(failures) != 0 || row.want != "" && !slices.Contains(failures, row.want) {
+			leaseWaitPair(mutated, referencesEnding, func(failures []string) {
+				if row.want == "" && len(failures) != 0 || row.want != "" && !slices.Contains(failures, row.want) {
 					t.Fatalf("lease wait layer contract reported keys %v against the row", failures)
 				}
-			}
+			})
 		})
 	}
 }
