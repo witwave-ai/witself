@@ -181,7 +181,9 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
-    timeout-minutes: 60
+    # The package test step below may take up to 45 minutes; the other steps
+    # of this job have taken about 20.
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -203,12 +205,15 @@ jobs:
       - name: Test Go JSON result checker
         shell: pwsh
         run: node --test scripts/ci-go-test-json-check.test.mjs
+      # The limit is per package. The Local Cell package has taken 15 to 27
+      # minutes on this runner, and a slow runner reached the former limit of
+      # 30 with every finished test passing.
       - name: Test Local Cell packages and require complete results
         shell: pwsh
         run: |
           $goExit = 1
           & {
-            go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=30m
+            go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=45m
             $script:goExit = $LASTEXITCODE
           } | node scripts/ci-go-test-json-check.mjs
           $parserExit = $LASTEXITCODE
@@ -308,11 +313,13 @@ jobs:
       - name: Test Go JSON result checker
         shell: bash
         run: node --test scripts/ci-go-test-json-check.test.mjs
+      # The limit is per package, as in the Windows job. The Intel macOS runner
+      # has taken up to 20 minutes for the Local Cell package.
       - name: Test Local Cell packages and require complete results
         shell: bash
         run: |
           set +e
-          go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=30m | node scripts/ci-go-test-json-check.mjs
+          go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=45m | node scripts/ci-go-test-json-check.mjs
           test_exits=("${PIPESTATUS[@]}")
           set -e
           if (( test_exits[0] != 0 || test_exits[1] != 0 )); then exit 1; fi
