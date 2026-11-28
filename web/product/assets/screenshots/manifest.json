@@ -1,8 +1,8 @@
 {
   "schema": "witself.product-screenshots.v1",
   "fixture": "synthetic-demo-only",
-  "source_digest": "7b9868392a5b11772e713ca37e418c7f17a585473386c1f5981c105bf843f4e3",
-  "captured_at": "2026-11-13T17:23:10.121Z",
+  "source_digest": "284a3d024d02f4b0c7b99b8984e6a88c74e2661860414dd37b8d4cac509fab73",
+  "captured_at": "2026-11-28T23:38:38.007Z",
   "renderer": {
     "browser": "153.0.8010.12",
     "terminal": "xterm 6.0.0",
@@ -12,12 +12,12 @@
     "agent-console.png": {
       "width": 1440,
       "height": 1000,
-      "sha256": "0065bbab276fddc1e747b208b2b0abe3b8d2de9aa531099e764a449ad76fcf80"
+      "sha256": "a7ec4b86ae89c7c5aeac3d7206de2629f9e00484a2b00908816dcb06b5e33467"
     },
     "agent-tui.png": {
       "width": 1196,
       "height": 880,
-      "sha256": "f0261caac2a76256677ed4a77cda7530e992310c662de0ed31871dc1e9029dfe"
+      "sha256": "5c9308199031190a138ea9cfc939293421063686afab4784ba6f85b69d3d9364"
     }
   }
 }
