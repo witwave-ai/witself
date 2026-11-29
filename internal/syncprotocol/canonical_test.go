@@ -75,6 +75,7 @@ func checkDecimalVector(t *testing.T, raw, want string, limits Limits) {
 
 func TestSyncDCanonicalEnvelopeVectors(t *testing.T) {
 	limits := codecVectorLimits()
+	t.Run("SemanticNormalization", testEnvelopeSemanticNormalization)
 	t.Run("StrictShape", func(t *testing.T) {
 		const e0 = `{"basis":{"dependencies":[],"object_generation":"00000000000000000000000000000003","prior":{"kind":"absent"}},` +
 			`"context":{"account_id":"acct-a","actions":[{"action_id":"00000000000000000000000000000001","kind":"preferences.put","occurred_at":"2026-01-02T03:04:05.000006000Z"}],` +
@@ -94,6 +95,7 @@ func TestSyncDCanonicalEnvelopeVectors(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				v, err := ParseTypedJSON([]byte(tc.raw), limits)
 				requireCodecFailure(t, v, err, tc.code)
+				rejectWire(t, tc.raw, string(tc.code))
 			})
 		}
 		t.Run("TypedLiterals", func(t *testing.T) {
@@ -111,9 +113,11 @@ func TestSyncDCanonicalEnvelopeVectors(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					v, err := ParseTypedJSON([]byte(tc.raw), limits)
 					requireCodecFailure(t, v, err, "invalid_json")
+					rejectWire(t, tc.raw, "invalid_json")
 				})
 			}
 		})
+		testEnvelopeStrictShape(t)
 	})
 
 	t.Run("UnicodeAndIdentifiers", func(t *testing.T) {
@@ -148,6 +152,7 @@ func TestSyncDCanonicalEnvelopeVectors(t *testing.T) {
 				requireCodecFailure(t, v, err, "invalid_unicode")
 			})
 		}
+		testEnvelopeIdentifierSpelling(t)
 	})
 
 	t.Run("ExactDecimals", func(t *testing.T) {
@@ -213,6 +218,7 @@ func TestSyncDCanonicalEnvelopeVectors(t *testing.T) {
 				})
 			}
 		})
+		testEnvelopeCounterSpelling(t)
 	})
 
 	t.Run("ArraySetDistinction", func(t *testing.T) {
@@ -471,6 +477,7 @@ func TestSyncDCodecResourceBounds(t *testing.T) {
 		checkTypedVector(t, "10.0e-1000000", "1e-999999", l0)
 	})
 	testDeclaredSetBounds(t, l0)
+	testEnvelopeBounds(t, l0)
 	testInvalidCodecLimits(t, l0)
 	testCodecStagePrecedence(t, l0)
 }
@@ -488,15 +495,18 @@ func testDependencyMemberBytes(t *testing.T, limits Limits) {
 			got, err := CanonicalDeclaredSet(order, limits)
 			requireCanonicalBytes(t, got, err, `[`+operationP+`,`+operationI8+`]`)
 		}
+		testEnvelopeDependencyPermutation(t)
 	})
 	t.Run("duplicate-dependency", func(t *testing.T) {
 		got, err := CanonicalDeclaredSet([]Value{p, i8, p}, limits)
 		requireCodecFailure(t, got, err, "duplicate_field")
+		testEnvelopeDuplicateDependency(t)
 	})
 	t.Run("typed-dependency-distinction", func(t *testing.T) {
 		members := []Value{parseVectorValue(t, operationB, limits), parseVectorValue(t, baselineB, limits)}
 		got, err := CanonicalDeclaredSet(members, limits)
 		requireCanonicalBytes(t, got, err, `[`+baselineB+`,`+operationB+`]`)
+		testEnvelopeTypedDependencyDistinction(t)
 	})
 }
 
@@ -594,6 +604,7 @@ func testInvalidCodecLimits(t *testing.T, l0 Limits) {
 						requireCodecFailure(t, got, err, "invalid_limits")
 						got, err = CanonicalDeclaredSet([]Value{{}}, limits)
 						requireCodecFailure(t, got, err, "invalid_limits")
+						testEnvelopeInvalidLimits(t, limits)
 					})
 				}
 			})
@@ -802,6 +813,7 @@ func TestSyncDTightEmissionBeforeWork(t *testing.T) {
 
 func TestSyncDSealedPayloadDiagnostics(t *testing.T) {
 	t.Run("UnsealedControl", testSealedPayloadDiagnosticControl)
+	testEnvelopeSealedPayloads(t)
 	limits := codecVectorLimits()
 	t.Run("Value", func(t *testing.T) {
 		const (
@@ -1031,7 +1043,7 @@ func testSealedPayloadDiagnosticControl(t *testing.T) {
 }
 
 func TestSyncDSealedPayloadStructure(t *testing.T) {
-	for _, value := range []any{Value{}, Decimal{}, Timestamp{}, Commitment{}, LegacyBaselineAlias{}} {
+	for _, value := range []any{Value{}, Decimal{}, Timestamp{}, Commitment{}, LegacyBaselineAlias{}, Envelope{}, Prior{}, ComputedInput{}} {
 		typ := reflect.TypeOf(value)
 		t.Run(typ.Name(), func(t *testing.T) {
 			if typ.Kind() != reflect.Struct || typ.NumField() != 1 {
@@ -1052,6 +1064,9 @@ func TestSyncDSealedPayloadStructure(t *testing.T) {
 				t.Fatal("zero payload wrapper must have no opener")
 			}
 		})
+	}
+	if reflect.TypeOf(hmacSHA256(nil)).Kind() != reflect.Func {
+		t.Fatal("built-in MAC provider must store its key in a closure")
 	}
 	errType := reflect.TypeOf(CodecError{})
 	if !errType.Comparable() || errType.NumField() != 1 || errType.Field(0).IsExported() ||
