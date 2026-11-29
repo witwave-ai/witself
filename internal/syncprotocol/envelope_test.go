@@ -1620,6 +1620,7 @@ func testEnvelopeSealedPayloads(t *testing.T) {
 			}
 		}
 	})
+	testReceiptSealedPayloads(t, fields.Context)
 }
 
 func diagnosticID(position string, id [16]byte) diagnosticCanary {
@@ -1677,5 +1678,157 @@ func TestSyncDEnvelopeTypedValidation(t *testing.T) {
 		}, false)
 		e, err = NewEnvelope(fields, codecVectorLimits())
 		requireCodecFailure(t, e, err, "invalid_value")
+	})
+}
+
+func testReceiptSealedStructure(t *testing.T) {
+	t.Helper()
+	for _, value := range []any{
+		Reference{}, CausalResult{}, ReuseCausalResult{}, Signature{}, Receipt{}, ReuseRefusal{}, SignedReceipt{}, SignedReuseRefusal{},
+	} {
+		typ := reflect.TypeOf(value)
+		t.Run(typ.Name(), func(t *testing.T) {
+			if typ.Kind() != reflect.Struct || typ.NumField() != 1 {
+				t.Fatal("record wrapper must have exactly one field")
+			}
+			field := typ.Field(0)
+			storage := field.Type
+			if field.IsExported() || storage.Kind() != reflect.Struct || storage.PkgPath() != typ.PkgPath() ||
+				!strings.HasPrefix(storage.Name(), "sealed[") || storage.NumField() != 1 {
+				t.Fatal("record wrapper must hold only the private sealed helper")
+			}
+			open := storage.Field(0)
+			if open.Name != "open" || open.IsExported() || open.Type.Kind() != reflect.Func ||
+				open.Type.NumIn() != 0 || open.Type.NumOut() != 1 || open.Type.IsVariadic() {
+				t.Fatal("sealed record must have only a private zero-argument opener")
+			}
+			if !reflect.ValueOf(value).Field(0).Field(0).IsNil() {
+				t.Fatal("zero record wrapper must have no opener")
+			}
+		})
+	}
+}
+
+func testReceiptSealedPayloads(t *testing.T, context Context) {
+	t.Helper()
+	expected := referenceData{
+		kind: "expected-reference-tag-probe", generation: [16]byte([]byte("expected-gen-idx")),
+		revision: [16]byte([]byte("expected-rev-idx")), operation: [16]byte([]byte("expected-op-idxx")),
+	}
+	observed := referenceData{
+		kind: "observed-reference-tag-probe", generation: [16]byte([]byte("observed-gen-idx")),
+		revision: [16]byte([]byte("observed-rev-idx")), operation: [16]byte([]byte("observed-op-idxx")),
+	}
+	referenceCanaries := []diagnosticCanary{
+		diagnosticText("reference tag", expected.kind), diagnosticID("reference generation", expected.generation),
+		diagnosticID("reference revision", expected.revision), diagnosticID("reference operation", expected.operation),
+	}
+	ref := Reference{seal(expected)}
+	t.Run("Reference", func(t *testing.T) { assertSealedDiagnostics(t, ref, referenceCanaries...) })
+
+	dep := Dependency{Kind: "causal-dependency-kind-probe", ID: [16]byte([]byte("causal-depend-id"))}
+	causal := causalResultData{
+		kind: "causal-variant-probe", generation: [16]byte([]byte("causal-gen-probe")),
+		operation: [16]byte([]byte("causal-op-probe!")), expected: &ref, observed: &Reference{seal(observed)},
+		dependencies: []Dependency{dep},
+	}
+	causalCanaries := append(referenceCanaries,
+		diagnosticText("causal kind", causal.kind), diagnosticID("applied generation", causal.generation),
+		diagnosticID("applied operation", causal.operation), diagnosticText("observed tag", observed.kind),
+		diagnosticID("observed generation", observed.generation), diagnosticID("observed revision", observed.revision),
+		diagnosticID("observed operation", observed.operation), diagnosticText("dependency kind", string(dep.Kind)),
+		diagnosticID("dependency ID", dep.ID))
+	result := CausalResult{seal(causal)}
+	t.Run("CausalResult", func(t *testing.T) { assertSealedDiagnostics(t, result, causalCanaries...) })
+	t.Run("ReuseCausalResult", func(t *testing.T) { assertSealedDiagnostics(t, ReuseResult()) })
+
+	// Exercise both halves of the fixed-size signature's retained data.
+	first := [32]byte([]byte("receipt-signature-leading-canary"))
+	last := [32]byte([]byte("receipt-signature-trailing-probe"))
+	var rawSignature [64]byte
+	copy(rawSignature[:32], first[:])
+	copy(rawSignature[32:], last[:])
+	sig := Signature{seal(rawSignature)}
+	sigCanaries := []diagnosticCanary{
+		diagnosticBlob("signature leading bytes", first), diagnosticBlob("signature trailing bytes", last),
+	}
+	t.Run("Signature", func(t *testing.T) { assertSealedDiagnostics(t, sig, sigCanaries...) })
+	testReceiptAggregateSeals(t, context, result, causalCanaries, sig, sigCanaries)
+}
+
+func testReceiptAggregateSeals(t *testing.T, context Context, causal CausalResult, causalCanaries []diagnosticCanary, sig Signature, sigCanaries []diagnosticCanary) {
+	t.Helper()
+	subject := Subject{
+		EnvelopeVersion: 186178941, SchemaVersion: 186178942, ProtocolVersion: 186178943,
+		Family: "subject-family-canary", Kind: "subject-kind-canary", Context: context,
+	}
+	issuer := Issuer{
+		IssuerID: "issuer-id-canary", SigningKeyID: "issuer-signing-id-probe", AuthorityStream: "issuer-stream-canary",
+		Incarnation:    Incarnation{LifecycleEpoch: 861832709, RestoreMarker: [16]byte([]byte("issuer-restore!!"))},
+		AuthorityEpoch: AuthorityEpoch{Scope: "authority-scope-canary", Epoch: 861832710},
+	}
+	rawInput := [32]byte([]byte("receipt-input-commitment-canary!"))
+	rawResult := [32]byte([]byte("receipt-result-commitment-probe!"))
+	in := receiptAssertion(t, rawInput)
+	out := receiptAssertion(t, rawResult)
+	body := [32]byte([]byte("receipt-canonical-body-canary!!!"))
+	wire := [32]byte([]byte("receipt-transport-bytes-canary!!"))
+	fields := ReceiptFields{
+		ReceiptVersion: 186178944, RecordKind: "ordinary-record-kind-canary", Subject: subject,
+		ComparisonKeyID: "record-comparison-key-canary", InputCommitment: in, Issuer: issuer,
+		AcceptanceOrdinal: 716182341, Status: "ordinary-status-canary", Reason: "ordinary-reason-canary",
+		CausalResult: causal, ResultCommitment: &out,
+	}
+	common := []diagnosticCanary{
+		diagnosticText("subject envelope version", "186178941"), diagnosticText("subject schema version", "186178942"),
+		diagnosticText("subject protocol version", "186178943"), diagnosticText("subject family", subject.Family),
+		diagnosticText("subject kind", subject.Kind), diagnosticText("subject account", string(context.AccountID)),
+		diagnosticText("subject realm", string(context.RealmID)), diagnosticText("subject agent", string(context.AgentID)),
+		diagnosticID("subject operation", context.OperationID), diagnosticText("source capture epoch", "682349175"),
+		diagnosticText("source lifecycle epoch", "718934562"), diagnosticID("source restore marker", context.Incarnation.RestoreMarker),
+		diagnosticText("source installation", string(context.Origin.InstallationID)),
+		diagnosticText("source replica", string(context.Origin.ReplicaID)),
+		diagnosticText("source lineage", string(context.Origin.WriteLineageID)), diagnosticText("source sequence", "891624730"),
+		diagnosticText("actor kind", string(context.Actor.PrincipalKind)), diagnosticText("actor principal", string(context.Actor.PrincipalID)),
+		diagnosticText("actor agent", string(*context.Actor.AgentID)), diagnosticText("actor profile", context.Actor.AccessProfile),
+		diagnosticText("actor policy", string(context.Actor.PolicyRevisionID)),
+		diagnosticText("actor enrollment", string(context.Actor.EnrollmentGenerationID)), diagnosticText("actor grant", string(context.Actor.GrantID)),
+		diagnosticID("action ID", context.Actions[0].ActionID), diagnosticText("action kind", context.Actions[0].Kind),
+		diagnosticText("source instant", context.Actions[0].OccurredAt.open()),
+		diagnosticText("issuer ID", string(issuer.IssuerID)), diagnosticText("signing key label", string(issuer.SigningKeyID)),
+		diagnosticText("authority stream", string(issuer.AuthorityStream)), diagnosticText("issuer lifecycle", "861832709"),
+		diagnosticID("issuer restore marker", issuer.Incarnation.RestoreMarker), diagnosticText("epoch scope", issuer.AuthorityEpoch.Scope),
+		diagnosticText("authority epoch", "861832710"), diagnosticText("comparison key label", string(fields.ComparisonKeyID)),
+		diagnosticBlob("canonical record body", body),
+	}
+	ordinary := append([]diagnosticCanary{}, common...)
+	ordinary = append(ordinary, causalCanaries...)
+	ordinary = append(ordinary, diagnosticText("receipt version", "186178944"), diagnosticText("record kind", fields.RecordKind),
+		diagnosticText("acceptance ordinal", "716182341"), diagnosticText("status", string(fields.Status)),
+		diagnosticText("reason", string(fields.Reason)), diagnosticBytes("input commitment", rawInput),
+		diagnosticBytes("result commitment", rawResult))
+	r := recordData[ReceiptFields]{fields: fields, canonical: body[:]}
+	t.Run("Receipt", func(t *testing.T) { assertSealedDiagnostics(t, Receipt{seal(r)}, ordinary...) })
+	t.Run("SignedReceipt", func(t *testing.T) {
+		signed := signedRecordData[ReceiptFields]{body: r, wire: wire[:], signature: sig}
+		canaries := append(ordinary, diagnosticBlob("canonical transport", wire))
+		assertSealedDiagnostics(t, SignedReceipt{seal(signed)}, append(canaries, sigCanaries...)...)
+	})
+
+	reuseFields := ReuseFields{
+		ReceiptVersion: 186178945, RecordKind: "reuse-record-kind-canary", Subject: subject,
+		ComparisonKeyID: fields.ComparisonKeyID, OriginalInputCommitment: in, ConflictingCommitment: out, Issuer: issuer,
+		AcceptanceOrdinal: 716182342, Status: "reuse-status-canary", Reason: "reuse-reason-canary", CausalResult: ReuseResult(),
+	}
+	reuseCanaries := append(common, diagnosticText("reuse version", "186178945"), diagnosticText("reuse kind", reuseFields.RecordKind),
+		diagnosticText("refusal ordinal", "716182342"), diagnosticText("reuse status", string(reuseFields.Status)),
+		diagnosticText("reuse reason", string(reuseFields.Reason)), diagnosticBytes("original commitment", rawInput),
+		diagnosticBytes("conflicting commitment", rawResult))
+	u := recordData[ReuseFields]{fields: reuseFields, canonical: body[:]}
+	t.Run("ReuseRefusal", func(t *testing.T) { assertSealedDiagnostics(t, ReuseRefusal{seal(u)}, reuseCanaries...) })
+	t.Run("SignedReuseRefusal", func(t *testing.T) {
+		signed := signedRecordData[ReuseFields]{body: u, wire: wire[:], signature: sig}
+		canaries := append(reuseCanaries, diagnosticBlob("canonical transport", wire))
+		assertSealedDiagnostics(t, SignedReuseRefusal{seal(signed)}, append(canaries, sigCanaries...)...)
 	})
 }

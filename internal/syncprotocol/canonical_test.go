@@ -480,6 +480,8 @@ func TestSyncDCodecResourceBounds(t *testing.T) {
 	testEnvelopeBounds(t, l0)
 	testInvalidCodecLimits(t, l0)
 	testCodecStagePrecedence(t, l0)
+	testReceiptTransportBounds(t, l0)
+	testRefusalConstructorBounds(t, l0)
 }
 
 func testDependencyMemberBytes(t *testing.T, limits Limits) {
@@ -605,6 +607,7 @@ func testInvalidCodecLimits(t *testing.T, l0 Limits) {
 						got, err = CanonicalDeclaredSet([]Value{{}}, limits)
 						requireCodecFailure(t, got, err, "invalid_limits")
 						testEnvelopeInvalidLimits(t, limits)
+						testReceiptInvalidLimits(t, limits)
 					})
 				}
 			})
@@ -1043,6 +1046,7 @@ func testSealedPayloadDiagnosticControl(t *testing.T) {
 }
 
 func TestSyncDSealedPayloadStructure(t *testing.T) {
+	testReceiptSealedStructure(t)
 	for _, value := range []any{Value{}, Decimal{}, Timestamp{}, Commitment{}, LegacyBaselineAlias{}, Envelope{}, Prior{}, ComputedInput{}} {
 		typ := reflect.TypeOf(value)
 		t.Run(typ.Name(), func(t *testing.T) {
@@ -1138,4 +1142,308 @@ func TestSyncDCanonicalEdgeRows(t *testing.T) {
 		got, err = CanonicalDeclaredSet([]Value{parseVectorValue(t, `0`, limits)}, shallow)
 		requireCanonicalBytes(t, got, err, `[0]`)
 	})
+}
+
+func testReceiptTransportBounds(t *testing.T, l0 Limits) {
+	t.Helper()
+	r0 := recordBoundOracle(wireR0, swapWire(t, wireR0, `"acceptance_ordinal":"1"`, `"acceptance_ordinal":"10"`), false)
+	u0 := recordBoundOracle(wireU0, swapWire(t, wireU0, `"acceptance_ordinal":"2"`, `"acceptance_ordinal":"20"`), true)
+	checkRecordBoundCounts(t, r0, 1469, 1533, 1579, 110, 6)
+	checkRecordBoundCounts(t, u0, 1400, 1464, 1510, 106, 6)
+	testRecordBoundPaths(t, l0, "", r0, 114, ParseSignedReceipt, ParseReceiptWire)
+	testRecordBoundPaths(t, l0, "Reuse", u0, 110, ParseSignedReuseRefusal, ParseReuseWire)
+
+	t.Run("SplitInputPrecedence", func(t *testing.T) {
+		for _, row := range []struct {
+			inputBytes int
+			code       ErrorCode
+		}{{64, "input_limit"}, {65, "signature_invalid"}} {
+			limits := l0
+			limits.MaxInputBytes = row.inputBytes
+			for _, size := range []int{0, 63, 65} {
+				signature := make([]byte, size)
+				got, err := ParseSignedReceipt([]byte{0xff}, signature, limits)
+				requireCodecFailure(t, got, err, row.code)
+				reuse, err := ParseSignedReuseRefusal([]byte{0xff}, signature, limits)
+				requireCodecFailure(t, reuse, err, row.code)
+			}
+		}
+	})
+
+	t.Run("TransportWrapperMembers", func(t *testing.T) {
+		signature := oracleReceiptSignature("{}", false)
+		wire := oracleReceiptWire("{}", signature)
+		limits := l0
+		limits.MaxContainerMembers = 1
+		got, err := ParseSignedReceipt([]byte("{}"), signature, limits)
+		requireCodecFailure(t, got, err, "member_limit")
+		got, err = ParseReceiptWire([]byte(wire), limits)
+		requireCodecFailure(t, got, err, "member_limit")
+
+		limits.MaxContainerMembers = 2
+		got, err = ParseSignedReceipt([]byte("{}"), signature, limits)
+		requireCodecFailure(t, got, err, "missing_field")
+		got, err = ParseReceiptWire([]byte(wire), limits)
+		requireCodecFailure(t, got, err, "missing_field")
+	})
+}
+
+type recordBoundFixture struct {
+	body, longerBody           string
+	signature, longerSignature []byte
+	wire, longerWire           string
+}
+
+func recordBoundOracle(body, longerBody string, reuse bool) recordBoundFixture {
+	signature := oracleReceiptSignature(body, reuse)
+	longerSignature := oracleReceiptSignature(longerBody, reuse)
+	return recordBoundFixture{
+		body: body, longerBody: longerBody,
+		signature: signature, longerSignature: longerSignature,
+		wire: oracleReceiptWire(body, signature), longerWire: oracleReceiptWire(longerBody, longerSignature),
+	}
+}
+
+func checkRecordBoundCounts(t *testing.T, f recordBoundFixture, bodyBytes, splitBytes, wireBytes, bodyNodes, bodyDepth int) {
+	t.Helper()
+	if len(f.body) != bodyBytes || len(f.longerBody) != bodyBytes+1 ||
+		len(f.signature) != 64 || len(f.longerSignature) != 64 ||
+		len(f.body)+len(f.signature) != splitBytes || len(f.longerBody)+len(f.longerSignature) != splitBytes+1 ||
+		len(f.wire) != wireBytes || len(f.longerWire) != wireBytes+1 || wireBytes-bodyBytes != 110 {
+		t.Fatal("literal record or signature does not match the counted byte budgets")
+	}
+	counts := []struct {
+		literal      string
+		nodes, depth int
+	}{
+		{f.body, bodyNodes, bodyDepth},
+		{f.longerBody, bodyNodes, bodyDepth},
+		{f.wire, bodyNodes + 4, bodyDepth + 1},
+		{f.longerWire, bodyNodes + 4, bodyDepth + 1},
+	}
+	for _, count := range counts {
+		nodes, depth := countLiteralJSONTree(t, count.literal)
+		if nodes != count.nodes || depth != count.depth {
+			t.Fatal("literal record does not match the counted tree budgets")
+		}
+	}
+}
+
+func countLiteralJSONTree(t *testing.T, literal string) (int, int) {
+	t.Helper()
+	var value any
+	if err := json.Unmarshal([]byte(literal), &value); err != nil {
+		t.Fatal("budget oracle is not JSON")
+	}
+	return measureLiteralJSONTree(value)
+}
+
+func measureLiteralJSONTree(value any) (nodes, depth int) {
+	nodes, depth = 1, 1
+	switch value := value.(type) {
+	case map[string]any:
+		nodes += len(value)
+		if len(value) > 0 {
+			depth = 2 // Each key contributes a node at this depth.
+		}
+		for _, child := range value {
+			n, d := measureLiteralJSONTree(child)
+			nodes += n
+			depth = max(depth, 1+d)
+		}
+	case []any:
+		for _, child := range value {
+			n, d := measureLiteralJSONTree(child)
+			nodes += n
+			depth = max(depth, 1+d)
+		}
+	}
+	return nodes, depth
+}
+
+func testRecordBoundPaths[T receiptByteAccessor](t *testing.T, l0 Limits, prefix string, f recordBoundFixture,
+	wireNodes int, parseSplit func([]byte, []byte, Limits) (T, error), parseWire func([]byte, Limits) (T, error),
+) {
+	t.Helper()
+	wireBytes := len(f.wire)
+	for _, path := range []struct {
+		name     string
+		rawBytes int
+		parse    func(string, []byte, string, Limits) (T, error)
+	}{
+		{"Split", len(f.body) + len(f.signature), func(body string, sig []byte, _ string, limits Limits) (T, error) {
+			return parseSplit([]byte(body), sig, limits)
+		}},
+		{"Wire", wireBytes, func(_ string, _ []byte, wire string, limits Limits) (T, error) {
+			return parseWire([]byte(wire), limits)
+		}},
+	} {
+		for _, boundary := range []struct {
+			name       string
+			exact      int
+			growRecord bool
+			set        func(*Limits, int)
+			code       ErrorCode
+		}{
+			{"Input", path.rawBytes, true, func(l *Limits, n int) { l.MaxInputBytes = n }, "input_limit"},
+			{"Canonical", wireBytes, true, func(l *Limits, n int) { l.MaxCanonicalBytes = n }, "canonical_limit"},
+			{"Nodes", wireNodes, false, func(l *Limits, n int) { l.MaxNodes = n }, "node_limit"},
+			{"Depth", 7, false, func(l *Limits, n int) { l.MaxDepth = n }, "depth_limit"},
+			{"SignatureString", 86, false, func(l *Limits, n int) { l.MaxStringBytes = n }, "string_limit"},
+			{"Members", 11, false, func(l *Limits, n int) { l.MaxContainerMembers = n }, "member_limit"},
+		} {
+			t.Run(prefix+path.name+boundary.name, func(t *testing.T) {
+				limits := l0
+				boundary.set(&limits, boundary.exact)
+				got, err := path.parse(f.body, f.signature, f.wire, limits)
+				if err != nil {
+					t.Fatalf("parser refused exact %s bound", boundary.name)
+				}
+				assertReceiptBytes(t, got, f.body, f.signature)
+
+				if boundary.growRecord {
+					got, err = path.parse(f.longerBody, f.longerSignature, f.longerWire, limits)
+				} else {
+					boundary.set(&limits, boundary.exact-1)
+					got, err = path.parse(f.body, f.signature, f.wire, limits)
+				}
+				requireCodecFailure(t, got, err, boundary.code)
+			})
+		}
+
+		t.Run(prefix+path.name+"CanonicalBeforeEquality", func(t *testing.T) {
+			limits := l0
+			limits.MaxCanonicalBytes = wireBytes - 1
+			got, err := path.parse(" "+f.body, f.signature, " "+f.wire, limits)
+			requireCodecFailure(t, got, err, "canonical_limit")
+			limits.MaxCanonicalBytes = wireBytes
+			got, err = path.parse(" "+f.body, f.signature, " "+f.wire, limits)
+			requireCodecFailure(t, got, err, "noncanonical_body")
+		})
+	}
+}
+
+func testRefusalConstructorBounds(t *testing.T, l0 Limits) {
+	t.Helper()
+	t.Run("RefusalSetWidthBeforeTraversal", func(t *testing.T) {
+		limits := l0
+		limits.MaxContainerMembers = 4
+		members := []Dependency{
+			{Kind: "operation", ID: wireID(4)}, {Kind: "operation", ID: wireID(6)},
+			{Kind: "operation", ID: wireID(7)}, {Kind: "operation", ID: wireID(8)},
+		}
+		got, err := RefusalResult(nil, nil, members, limits)
+		if err != nil || got.open == nil {
+			t.Fatal("refusal constructor refused a set exactly at its member limit")
+		}
+		bad := Reference{}
+		members[0].Kind = "invalid"
+		members = append(members, Dependency{Kind: "operation", ID: wireID(9)})
+		got, err = RefusalResult(&bad, nil, members, limits)
+		requireCodecFailure(t, got, err, "member_limit")
+		got, err = RefusalResult(nil, nil, members, limits)
+		requireCodecFailure(t, got, err, "member_limit")
+		members[0].Kind = "operation"
+		got, err = RefusalResult(&bad, nil, members, limits)
+		requireCodecFailure(t, got, err, "member_limit")
+	})
+
+	t.Run("RefusalTreeBudget", func(t *testing.T) {
+		want := `{"dependencies":` + wireDependenciesE1 + `,"expected":{"kind":"absent"},"kind":"refusal","observed":` +
+			`{"kind":"operation","object_generation":"` + wireHex(3) + `","operation_id":"` + wireHex(4) + `"}}`
+		nodes, depth := countLiteralJSONTree(t, want)
+		if len(want) != 331 || nodes != 27 || depth != 4 {
+			t.Fatal("refusal literal does not match its counted bytes, nodes and depth")
+		}
+
+		expected, err := ReferenceFromPrior(wireID(3), AbsentPrior())
+		if err != nil {
+			t.Fatal("fixed absent reference refused")
+		}
+		observed, err := ReferenceFromPrior(wireID(3), OperationPrior(wireID(4)))
+		if err != nil {
+			t.Fatal("fixed operation reference refused")
+		}
+		members := []Dependency{{Kind: "baseline_revision", ID: wireID(6)}, {Kind: "operation", ID: wireID(4)}}
+		for _, boundary := range []struct {
+			name  string
+			exact int
+			set   func(*Limits, int)
+			code  ErrorCode
+		}{
+			{"Canonical", 331, func(l *Limits, n int) { l.MaxCanonicalBytes = n }, "canonical_limit"},
+			{"Nodes", 27, func(l *Limits, n int) { l.MaxNodes = n }, "node_limit"},
+			{"Depth", 4, func(l *Limits, n int) { l.MaxDepth = n }, "depth_limit"},
+		} {
+			t.Run(boundary.name, func(t *testing.T) {
+				limits := l0
+				boundary.set(&limits, boundary.exact)
+				got, err := RefusalResult(&expected, &observed, members, limits)
+				if err != nil {
+					t.Fatalf("refusal constructor refused exact %s bound", boundary.name)
+				}
+				out, err := CanonicalTypedJSON(causalResultValue(got), l0)
+				requireCanonicalBytes(t, out, err, want)
+				boundary.set(&limits, boundary.exact-1)
+				got, err = RefusalResult(&expected, &observed, members, limits)
+				requireCodecFailure(t, got, err, boundary.code)
+			})
+		}
+		limits := l0
+		limits.MaxInputBytes = 1
+		got, err := RefusalResult(&expected, &observed, members, limits)
+		if err != nil {
+			t.Fatal("typed refusal constructor charged a raw input budget")
+		}
+		out, err := CanonicalTypedJSON(causalResultValue(got), l0)
+		requireCanonicalBytes(t, out, err, want)
+	})
+
+	t.Run("RefusalEmpty", func(t *testing.T) {
+		want := receiptRefusalBody(t, "rejected", "unauthorized", receiptEmptyRefusal)
+		for _, members := range [][]Dependency{nil, make([]Dependency, 0)} {
+			causal, err := RefusalResult(nil, nil, members, l0)
+			if err != nil {
+				t.Fatal("empty refusal constructor failed")
+			}
+			fields := receiptFields0(t)
+			fields.Status, fields.Reason, fields.CausalResult, fields.ResultCommitment = "rejected", "unauthorized", causal, nil
+			receipt, err := NewReceipt(fields, l0)
+			if err != nil {
+				t.Fatal("receipt constructor refused empty refusal evidence")
+			}
+			requireCanonicalBytes(t, receipt.open().canonical, nil, want)
+		}
+	})
+
+	t.Run("RefusalStagePrecedence", func(t *testing.T) {
+		dep := Dependency{Kind: "operation", ID: wireID(4)}
+		duplicate := []Dependency{dep, dep}
+		limits := l0
+		limits.MaxCanonicalBytes = 1
+		got, err := RefusalResult(nil, nil, duplicate, limits)
+		requireCodecFailure(t, got, err, "duplicate_field")
+		bad := Reference{}
+		got, err = RefusalResult(&bad, nil, duplicate, limits)
+		requireCodecFailure(t, got, err, "invalid_value")
+	})
+}
+
+func testReceiptInvalidLimits(t *testing.T, limits Limits) {
+	t.Helper()
+	bad := Reference{}
+	causal, err := RefusalResult(&bad, nil, nil, limits)
+	requireCodecFailure(t, causal, err, "invalid_limits")
+	r, err := NewReceipt(ReceiptFields{}, limits)
+	requireCodecFailure(t, r, err, "invalid_limits")
+	u, err := NewReuseRefusal(ReuseFields{}, limits)
+	requireCodecFailure(t, u, err, "invalid_limits")
+	signedReceipt, err := ParseSignedReceipt(nil, nil, limits)
+	requireCodecFailure(t, signedReceipt, err, "invalid_limits")
+	signedReuse, err := ParseSignedReuseRefusal(nil, nil, limits)
+	requireCodecFailure(t, signedReuse, err, "invalid_limits")
+	signedReceipt, err = ParseReceiptWire(nil, limits)
+	requireCodecFailure(t, signedReceipt, err, "invalid_limits")
+	signedReuse, err = ParseReuseWire(nil, limits)
+	requireCodecFailure(t, signedReuse, err, "invalid_limits")
 }

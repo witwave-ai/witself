@@ -476,3 +476,358 @@ func checkComparisonKey(id ComparisonKeyID) error {
 	}
 	return nil
 }
+
+func subjectValue(s Subject) Value {
+	return objectValue(map[string]Value{
+		"context":          contextValue(s.Context),
+		"envelope_version": versionValue(s.EnvelopeVersion),
+		"family":           stringValue(s.Family),
+		"kind":             stringValue(s.Kind),
+		"protocol_version": versionValue(s.ProtocolVersion),
+		"schema_version":   versionValue(s.SchemaVersion),
+	})
+}
+
+func subjectFromWire(v Value) (Subject, error) {
+	obj, err := wireObject(v, "context", "envelope_version", "family", "kind", "protocol_version", "schema_version")
+	s := Subject{
+		Context:         wireField(&err, obj["context"], readContext),
+		EnvelopeVersion: wireField(&err, obj["envelope_version"], wireVersion),
+		Family:          wireField(&err, obj["family"], readFamily),
+		Kind:            wireField(&err, obj["kind"], readPut),
+		ProtocolVersion: wireField(&err, obj["protocol_version"], wireVersion),
+		SchemaVersion:   wireField(&err, obj["schema_version"], wireVersion),
+	}
+	return s, err
+}
+
+func issuerValue(i Issuer) Value {
+	return objectValue(map[string]Value{
+		"authority_epoch": objectValue(map[string]Value{
+			"epoch": counterValue(i.AuthorityEpoch.Epoch), "scope": stringValue(i.AuthorityEpoch.Scope),
+		}),
+		"authority_stream": textValue(i.AuthorityStream),
+		"incarnation":      incarnationValue(i.Incarnation),
+		"issuer_id":        textValue(i.IssuerID),
+		"signing_key_id":   textValue(i.SigningKeyID),
+	})
+}
+
+func issuerFromWire(v Value) (Issuer, error) {
+	obj, err := wireObject(v, "authority_epoch", "authority_stream", "incarnation", "issuer_id", "signing_key_id")
+	i := Issuer{
+		AuthorityEpoch:  wireField(&err, obj["authority_epoch"], authorityEpochFromWire),
+		AuthorityStream: wireField(&err, obj["authority_stream"], label[StreamID]),
+		Incarnation:     wireField(&err, obj["incarnation"], readIncarnation),
+		IssuerID:        wireField(&err, obj["issuer_id"], label[IssuerID]),
+		SigningKeyID:    wireField(&err, obj["signing_key_id"], label[SigningKeyID]),
+	}
+	if err == nil && i.AuthorityEpoch.Epoch != i.Incarnation.LifecycleEpoch {
+		err = CodecError{invalidScope}
+	}
+	return i, err
+}
+
+func authorityEpochFromWire(v Value) (AuthorityEpoch, error) {
+	obj, err := wireObject(v, "epoch", "scope")
+	e := AuthorityEpoch{
+		Epoch: wireField(&err, obj["epoch"], lifecycleCounter),
+		Scope: wireField(&err, obj["scope"], func(v Value) (string, error) {
+			return literal(v, "account", unsupportedCapability)
+		}),
+	}
+	return e, err
+}
+
+func referenceValue(r Reference) Value {
+	data := referenceData{}
+	if r.open != nil {
+		data = r.open()
+	}
+	fields := map[string]Value{"kind": stringValue(data.kind)}
+	switch data.kind {
+	case "baseline":
+		fields["object_generation"] = idValue(data.generation)
+		fields["revision_id"] = idValue(data.revision)
+	case "operation":
+		fields["object_generation"] = idValue(data.generation)
+		fields["operation_id"] = idValue(data.operation)
+	case "deleted":
+		fields["deletion_generation"] = idValue(data.generation)
+		fields["deletion_operation_id"] = idValue(data.operation)
+	}
+	return objectValue(fields)
+}
+
+func referenceFromWire(v Value) (Reference, error) {
+	kind, err := unionKind(v)
+	if err != nil {
+		return Reference{}, err
+	}
+	data := referenceData{kind: kind}
+	switch kind {
+	case "absent":
+		_, err = wireObject(v, "kind")
+	case "baseline":
+		fields, shapeErr := wireObject(v, "kind", "object_generation", "revision_id")
+		err = shapeErr
+		data.generation = wireField(&err, fields["object_generation"], fixedID[GenerationID])
+		data.revision = wireField(&err, fields["revision_id"], fixedID[RevisionID])
+	case "operation":
+		fields, shapeErr := wireObject(v, "kind", "object_generation", "operation_id")
+		err = shapeErr
+		data.generation = wireField(&err, fields["object_generation"], fixedID[GenerationID])
+		data.operation = wireField(&err, fields["operation_id"], fixedID[OperationID])
+	case "deleted":
+		fields, shapeErr := wireObject(v, "deletion_generation", "deletion_operation_id", "kind")
+		err = shapeErr
+		data.generation = wireField(&err, fields["deletion_generation"], fixedID[GenerationID])
+		data.operation = wireField(&err, fields["deletion_operation_id"], fixedID[OperationID])
+	default:
+		err = CodecError{invalidValue}
+	}
+	if err != nil {
+		return Reference{}, err
+	}
+	return Reference{seal(data)}, nil
+}
+
+func causalResultValue(r CausalResult) Value {
+	data := causalResultData{}
+	if r.open != nil {
+		data = r.open()
+	}
+	fields := map[string]Value{"kind": stringValue(data.kind)}
+	switch data.kind {
+	case appliedResultKind:
+		fields["object_generation"] = idValue(data.generation)
+		fields["operation_id"] = idValue(data.operation)
+	case refusalResultKind:
+		fields["dependencies"] = dependenciesValue(data.dependencies)
+		fields["expected"] = optionalValue(data.expected, referenceValue)
+		fields["observed"] = optionalValue(data.observed, referenceValue)
+	}
+	return objectValue(fields)
+}
+
+func causalResultFromWire(v Value) (CausalResult, error) {
+	kind, err := unionKind(v)
+	if err != nil {
+		return CausalResult{}, err
+	}
+	switch kind {
+	case appliedResultKind:
+		fields, err := wireObject(v, "kind", "object_generation", "operation_id")
+		generation := wireField(&err, fields["object_generation"], fixedID[GenerationID])
+		operation := wireField(&err, fields["operation_id"], fixedID[OperationID])
+		if err != nil {
+			return CausalResult{}, err
+		}
+		return AppliedResult(generation, operation), nil
+	case refusalResultKind:
+		fields, err := wireObject(v, "dependencies", "expected", "kind", "observed")
+		data := causalResultData{
+			kind:         kind,
+			dependencies: wireField(&err, fields["dependencies"], readDependencies),
+			expected:     wireField(&err, fields["expected"], nullableReferenceFromWire),
+			observed:     wireField(&err, fields["observed"], nullableReferenceFromWire),
+		}
+		if err != nil {
+			return CausalResult{}, err
+		}
+		return CausalResult{seal(data)}, nil
+	default:
+		return CausalResult{}, CodecError{invalidValue}
+	}
+}
+
+func nullableReferenceFromWire(v Value) (*Reference, error) {
+	return wireNullable(v, referenceFromWire)
+}
+
+func reuseResultValue(r ReuseCausalResult) Value {
+	kind := ""
+	if r.open != nil {
+		kind = reuseReason
+	}
+	return objectValue(map[string]Value{"kind": stringValue(kind)})
+}
+
+func reuseResultFromWire(v Value) (ReuseCausalResult, error) {
+	obj, err := wireObject(v, "kind")
+	if err != nil {
+		return ReuseCausalResult{}, err
+	}
+	if _, err := literal(obj["kind"], reuseReason, invalidValue); err != nil {
+		return ReuseCausalResult{}, err
+	}
+	return ReuseResult(), nil
+}
+
+func commitmentValue(c Commitment) Value {
+	if c.open == nil {
+		return stringValue("")
+	}
+	raw := c.open()
+	return stringValue(rawURL.EncodeToString(raw[:]))
+}
+
+func commitmentFromWire(v Value) (Commitment, error) {
+	raw, err := fixedBase64FromWire(v, 43, invalidValue)
+	if err != nil {
+		return Commitment{}, err
+	}
+	return CommitmentFromBytes(raw)
+}
+
+func fixedBase64FromWire(v Value, encodedWidth int, code codecCode) ([]byte, error) {
+	text, err := wireString(v)
+	if err != nil {
+		return nil, err
+	}
+	if len(text) == encodedWidth {
+		raw, err := rawURL.Strict().DecodeString(text)
+		if err == nil && rawURL.EncodeToString(raw) == text {
+			return raw, nil
+		}
+	}
+	return nil, CodecError{code}
+}
+
+func comparisonKeyFromWire(v Value) (ComparisonKeyID, error) {
+	text, err := wireString(v)
+	key := ComparisonKeyID(text)
+	if err == nil {
+		err = checkComparisonKey(key)
+	}
+	return key, err
+}
+
+func receiptReasonFromWire(v Value) (ReceiptReason, error) {
+	text, err := wireString(v)
+	if err != nil {
+		return "", err
+	}
+	reason := ReceiptReason(text)
+	if statusForReason(reason) == "" {
+		return "", CodecError{invalidValue}
+	}
+	return reason, nil
+}
+
+func receiptStatusFromWire(v Value) (ReceiptStatus, error) {
+	text, err := wireString(v)
+	if err != nil {
+		return "", err
+	}
+	switch text {
+	case "accepted", "rejected", "conflict":
+		return ReceiptStatus(text), nil
+	default:
+		return "", CodecError{invalidValue}
+	}
+}
+
+func receiptValue(f ReceiptFields) Value {
+	return objectValue(map[string]Value{
+		"acceptance_ordinal": counterValue(f.AcceptanceOrdinal),
+		"causal_result":      causalResultValue(f.CausalResult),
+		"comparison_key_id":  textValue(f.ComparisonKeyID),
+		"input_commitment":   commitmentValue(f.InputCommitment),
+		"issuer":             issuerValue(f.Issuer),
+		"reason":             textValue(f.Reason),
+		"receipt_version":    versionValue(f.ReceiptVersion),
+		"record_kind":        stringValue(f.RecordKind),
+		"result_commitment":  optionalValue(f.ResultCommitment, commitmentValue),
+		"status":             textValue(f.Status),
+		"subject":            subjectValue(f.Subject),
+	})
+}
+
+func receiptFromWire(v Value) (ReceiptFields, error) {
+	obj, err := wireObject(v, "acceptance_ordinal", "causal_result", "comparison_key_id", "input_commitment",
+		"issuer", "reason", "receipt_version", "record_kind", "result_commitment", "status", "subject")
+	f := ReceiptFields{
+		AcceptanceOrdinal: wireField(&err, obj["acceptance_ordinal"], captureCounter),
+		CausalResult:      wireField(&err, obj["causal_result"], causalResultFromWire),
+		ComparisonKeyID:   wireField(&err, obj["comparison_key_id"], comparisonKeyFromWire),
+		InputCommitment:   wireField(&err, obj["input_commitment"], commitmentFromWire),
+		Issuer:            wireField(&err, obj["issuer"], issuerFromWire),
+		Reason:            wireField(&err, obj["reason"], receiptReasonFromWire),
+		ReceiptVersion:    wireField(&err, obj["receipt_version"], wireVersion),
+		RecordKind: wireField(&err, obj["record_kind"], func(v Value) (string, error) {
+			return literal(v, ordinaryRecordKind, invalidValue)
+		}),
+		ResultCommitment: wireField(&err, obj["result_commitment"], func(v Value) (*Commitment, error) {
+			return wireNullable(v, commitmentFromWire)
+		}),
+		Status:  wireField(&err, obj["status"], receiptStatusFromWire),
+		Subject: wireField(&err, obj["subject"], subjectFromWire),
+	}
+	if err == nil {
+		err = checkOrdinaryRecord(f)
+	}
+	return f, err
+}
+
+func reuseValue(f ReuseFields) Value {
+	return objectValue(map[string]Value{
+		"acceptance_ordinal":        counterValue(f.AcceptanceOrdinal),
+		"causal_result":             reuseResultValue(f.CausalResult),
+		"comparison_key_id":         textValue(f.ComparisonKeyID),
+		"conflicting_commitment":    commitmentValue(f.ConflictingCommitment),
+		"issuer":                    issuerValue(f.Issuer),
+		"original_input_commitment": commitmentValue(f.OriginalInputCommitment),
+		"reason":                    textValue(f.Reason),
+		"receipt_version":           versionValue(f.ReceiptVersion),
+		"record_kind":               stringValue(f.RecordKind),
+		"status":                    textValue(f.Status),
+		"subject":                   subjectValue(f.Subject),
+	})
+}
+
+func reuseFromWire(v Value) (ReuseFields, error) {
+	obj, err := wireObject(v, "acceptance_ordinal", "causal_result", "comparison_key_id", "conflicting_commitment",
+		"issuer", "original_input_commitment", "reason", "receipt_version", "record_kind", "status", "subject")
+	f := ReuseFields{
+		AcceptanceOrdinal:       wireField(&err, obj["acceptance_ordinal"], captureCounter),
+		CausalResult:            wireField(&err, obj["causal_result"], reuseResultFromWire),
+		ComparisonKeyID:         wireField(&err, obj["comparison_key_id"], comparisonKeyFromWire),
+		ConflictingCommitment:   wireField(&err, obj["conflicting_commitment"], commitmentFromWire),
+		Issuer:                  wireField(&err, obj["issuer"], issuerFromWire),
+		OriginalInputCommitment: wireField(&err, obj["original_input_commitment"], commitmentFromWire),
+		Reason:                  wireField(&err, obj["reason"], receiptReasonFromWire),
+		ReceiptVersion:          wireField(&err, obj["receipt_version"], wireVersion),
+		RecordKind: wireField(&err, obj["record_kind"], func(v Value) (string, error) {
+			return literal(v, reuseRecordKind, invalidValue)
+		}),
+		Status:  wireField(&err, obj["status"], receiptStatusFromWire),
+		Subject: wireField(&err, obj["subject"], subjectFromWire),
+	}
+	if err == nil {
+		err = checkReuseRecord(f)
+	}
+	return f, err
+}
+
+const (
+	signedBodyPrefix      = `{"body":`
+	signedSignaturePrefix = `,"signature":"`
+	signedRecordSuffix    = `"}`
+	signatureTextSize     = 86
+)
+
+func signedRecordFromWire(v Value, readBody func(Value) error) (Signature, error) {
+	obj, err := wireObject(v, "body", "signature")
+	if err != nil {
+		return Signature{}, err
+	}
+	if err := readBody(obj["body"]); err != nil {
+		return Signature{}, err
+	}
+	raw, err := fixedBase64FromWire(obj["signature"], signatureTextSize, signatureInvalid)
+	if err != nil {
+		return Signature{}, err
+	}
+	return Signature{seal([rawSignatureSize]byte(raw))}, nil
+}
