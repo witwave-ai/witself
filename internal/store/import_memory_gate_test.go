@@ -12,11 +12,30 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := regexp.MustCompile(`(?m)^check:[^\n]*\n((?:\t[^\n]*\n|\n)*)`).FindString(string(makefile))
-	const race = "\tgo test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT)\n"
+	text := strings.ReplaceAll(string(makefile), "\r\n", "\n")
+	check := checkRecipe(text, "check")
+	// check runs its Go phase in place, or through scripts/check-gate.py as the
+	// private check-go-phase beside check-infra, as make chooses where it expands
+	// the recipe. Either way the peak test is next; check holds no conditional.
+	const goPhase = "\t+$(if $(CHECK_GATE_SERIAL),$(CHECK_GO_STREAM),python3 scripts/check-gate.py \"$(MAKE)\" check-go-phase check-infra)\n" +
+		"\t$(if $(CHECK_GATE_SERIAL),$(CHECK_GO_RACE))\n"
 	const peak = "\tWITSELF_TEST_REQUIRE_PEAK_MEMORY=1 go test ./internal/store -run '^TestImportPeakMemory$$' -count=1 -v -timeout=15m\n"
-	if !strings.Contains(check, race+peak) {
+	directives := regexp.MustCompile(`(?m)^[^\t\n#].*$`).FindAllString(check, -1)
+	if len(directives) != 1 || !strings.Contains(check, goPhase+peak) {
 		t.Fatal("Makefile check must run the required no-race peak test immediately after its race suite")
+	}
+	// What the Go phase runs: every line naming one of its variables, and every
+	// assignment line naming the race's timeout. A further assignment in any form,
+	// or a changed command, changes these lines.
+	race := "override CHECK_GO_RACE = go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT)"
+	want := append([]string{"override CHECK_GO_STREAM = $(MAKE) check-localcell-stream", race},
+		strings.Split(goPhase+"\t+$(CHECK_GO_STREAM)\n\t$(CHECK_GO_RACE)", "\n")...)
+	named := regexp.MustCompile(`(?m)^.*CHECK_GO_.*$`).FindAllString(text, -1)
+	timeouts := regexp.MustCompile(`(?m)^[^\t#\n]*STORE_TEST_TIMEOUT.*$`).FindAllString(text, -1)
+	if strings.Join(named, "\n") != strings.Join(want, "\n") || len(timeouts) != 2 || timeouts[1] != race ||
+		!regexp.MustCompile(`^STORE_TEST_TIMEOUT \?= [0-9][0-9.hms]*$`).MatchString(timeouts[0]) ||
+		checkRecipe(text, "check-go-phase") != "check-go-phase:\n\t+$(CHECK_GO_STREAM)\n\t$(CHECK_GO_RACE)\n" {
+		t.Fatal("Makefile Go phase must be assigned once and run exactly as check and check-go-phase name it")
 	}
 	const storeStep = "      - name: test store\n"
 	const peakStep = "      - name: test import peak memory (no race)\n" +
@@ -36,4 +55,11 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 			}
 		})
 	}
+}
+
+// checkRecipe returns a target's rule line and recipe, with the conditional
+// lines make reads inside the recipe and without trailing blank lines.
+func checkRecipe(makefile, name string) string {
+	rule := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + `:[^\n]*\n(?:\t[^\n]*\n|\n|(?:ifn?eq|else|endif)\b[^\n]*\n)*`)
+	return strings.TrimRight(rule.FindString(makefile), "\n") + "\n"
 }

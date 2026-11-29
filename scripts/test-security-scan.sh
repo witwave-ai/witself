@@ -340,8 +340,8 @@ abort 'target recipe' unless recipe=="\tbash scripts/security-scan.sh all\n"
 phony=make.lines.grep(/^\.PHONY:/).join.split
 abort 'phony' unless phony.include?('security-scan')
 abort 'recursive scan' if make.lines.grep(/^\t/).any? { |l| l.match?(/\$\(MAKE\)\s+security-scan(?:\s|$)/) }
-%w[check check-infra].each do |target|
-  body=make[/^#{target}:[^\n]*\n((?:\t[^\n]*\n)+)/,1]
+%w[check check-go-phase check-infra].each do |target|
+  body=make[/^#{target}:[^\n]*\n((?:\t[^\n]*\n|(?:ifn?eq|else|endif)\b[^\n]*\n)+)/,1]
   abort target unless body && !body.include?('scripts/security-scan.sh')
   if target=='check-infra'
     abort 'test count' unless body.scan('bash scripts/test-security-scan.sh').length==1

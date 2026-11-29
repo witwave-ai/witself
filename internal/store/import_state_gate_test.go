@@ -12,7 +12,7 @@ func TestImportStateMemoryGateIsWired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := regexp.MustCompile(`(?m)^check:[^\n]*\n((?:\t[^\n]*\n|\n)*)`).FindString(string(makefile))
+	check := checkRecipe(strings.ReplaceAll(string(makefile), "\r\n", "\n"), "check")
 	const peak = "\tWITSELF_TEST_REQUIRE_PEAK_MEMORY=1 go test ./internal/store -run '^TestImportPeakMemory$$' -count=1 -v -timeout=15m\n"
 	const state = "\tWITSELF_TEST_REQUIRE_PEAK_MEMORY=1 go test ./internal/store -run '^(TestImportEntryIndexBytes|TestImportStateMemoryPostgres)$$' -count=1 -v -timeout=40m\n"
 	before, after := strings.Index(check, peak), strings.Index(check, state)

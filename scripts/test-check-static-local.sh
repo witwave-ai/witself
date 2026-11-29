@@ -20,7 +20,8 @@ fail() {
 # Pin the real recipes, not matching commands in comments or other targets.
 check_make_wiring() {
   awk '
-  /^[^ \t#]/ { recipe = "" }
+  # Conditional lines inside a recipe (the overlap of check-gate.py) do not end it.
+  /^[^ \t#]/ && !/^(ifn?eq|else|endif)([ (]|$)/ { recipe = "" }
   /^check:([ \t]|$)/ { recipe = "check"; check_targets++; next }
   /^check-static:([ \t]|$)/ { recipe = "static"; static_targets++; next }
   recipe == "check" && $0 == "\t$(MAKE) check-static" { static_call = NR; static_calls++ }
@@ -31,6 +32,7 @@ check_make_wiring() {
     if (static_lines == 2 && $0 != "\tbash scripts/test-check-static-local.sh") bad = 1
     if (static_lines == 3 && $0 != "\tbash scripts/test-lint-proxy.sh") bad = 1
     if (static_lines == 4 && $0 != "\tbash scripts/test-check-gate.sh") bad = 1
+    if (static_lines == 5 && $0 != "\tbash scripts/test-check-gate-make.sh") bad = 1
   }
   /^\.PHONY:/ {
     sub(/#.*/, "")
@@ -38,15 +40,18 @@ check_make_wiring() {
   }
   END {
     exit !(check_targets == 1 && static_targets == 1 && static_calls == 1 &&
-      docs_calls == 1 && static_call < docs_call && static_lines == 4 && !bad && phony)
+      docs_calls == 1 && static_call < docs_call && static_lines == 5 && !bad && phony)
   }
   ' "$1"
 }
 check_make_wiring "$source_root/Makefile" || fail 'Makefile check-static wiring changed'
-sed '/^	bash scripts\/test-check-gate\.sh$/d' "$source_root/Makefile" >"$work_dir/three-line.mk"
-if check_make_wiring "$work_dir/three-line.mk"; then
-  fail 'three-line check-static recipe escaped wiring check'
-fi
+# Each of the last two lines (the script's process tests, check's make-level tests) is required.
+for script in test-check-gate test-check-gate-make; do
+  sed "/^	bash scripts\\/$script\\.sh\$/d" "$source_root/Makefile" >"$work_dir/four-line.mk"
+  if check_make_wiring "$work_dir/four-line.mk"; then
+    fail "four-line check-static recipe without $script escaped wiring check"
+  fi
+done
 printf 'check-static regression: Makefile wiring passed\n'
 
 # Follow the current YAML structure through jobs, the job, and its steps only.

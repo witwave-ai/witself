@@ -58,11 +58,40 @@ assert(makefile.split('\n').some(line => line.startsWith('.PHONY:') &&
 assert.deepEqual(recipe('check-localcell-stream'), [
   'bash scripts/check-localcell-stream.sh', 'bash scripts/test-check-localcell-stream.sh',
 ]);
-const checkRecipe = recipe('check');
-const calls = checkRecipe.flatMap((line, index) => line === '$(MAKE) check-localcell-stream' ? [index] : []);
-assert.equal(calls.length, 1, 'check must invoke the stream target once');
-assert.match(checkRecipe[calls[0] + 1], /^go test \.\/\.\.\. -race -shuffle=on(?: |$)/,
+// What make runs for check: a selection line gives its first argument where
+// CHECK_GATE_SERIAL is non-empty when make expands the recipe, else its second.
+function shapes(lines) {
+  const result = {overlap: [], serial: []};
+  for (const line of lines) {
+    const select = /^(\+?)\$\(if \$\(CHECK_GATE_SERIAL\),(\$\([A-Z_]+\)(?: [a-z-]+)?)(?:,(.+))?\)$/.exec(line);
+    assert(select || !line.includes('CHECK_GATE'), 'check may name the selection only in its selection lines');
+    result.serial.push(select ? select[1] + select[2] : line);
+    if (!select || select[3]) result.overlap.push(select ? select[1] + select[3] : line);
+  }
+  return result;
+}
+// The Go phase is written once: check runs it in place, or check-gate.py runs
+// the private target holding exactly it beside check-infra.
+function goLine(name) {
+  const found = makefile.split('\n').filter(line => line.startsWith(`override ${name} = `));
+  assert.equal(found.length, 1, `${name} must be defined exactly once`);
+  return found[0].slice(`override ${name} = `.length);
+}
+assert.equal(goLine('CHECK_GO_STREAM'), '$(MAKE) check-localcell-stream', 'the Go phase must start with the stream target');
+assert.match(goLine('CHECK_GO_RACE'), /^go test \.\/\.\.\. -race -shuffle=on(?: |$)/,
   'stream check must immediately precede the full race suite');
+const goPhase = ['+$(CHECK_GO_STREAM)', '$(CHECK_GO_RACE)'];
+assert.deepEqual(recipe('check-go-phase'), goPhase, 'the private target must hold exactly the Go phase');
+assert(makefile.split('\n').some(line => line.startsWith('.PHONY:') &&
+  line.split(/\s+/).includes('check-go-phase')), 'check-go-phase must be phony');
+const check = shapes(recipe('check'));
+const goWords = /CHECK_GO_|check-localcell-stream|check-go-phase|check-gate/;
+assert.deepEqual(check.serial.filter(line => goWords.test(line)), goPhase, 'check must invoke the stream target once');
+const calls = check.serial.flatMap((line, index) => line === goPhase[0] ? [index] : []);
+assert.equal(check.serial[calls[0] + 1], goPhase[1], 'stream check must immediately precede the full race suite');
+const gate = '+python3 scripts/check-gate.py "$(MAKE)" check-go-phase check-infra';
+assert.deepEqual(check.overlap.filter(line => goWords.test(line)), [gate], 'overlap check must call the script once');
+assert.equal(check.overlap.indexOf(gate), calls[0], 'the script must run at the place of the stream check');
 console.log('check-localcell-stream regression: Makefile wiring passed');
 
 const repo = join(workDir, 'repo');

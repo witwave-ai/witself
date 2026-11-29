@@ -26,6 +26,19 @@ function recipe(makefile, name) {
   return result;
 }
 
+// What make runs for a gate recipe: a selection line gives its first argument where
+// CHECK_GATE_SERIAL is non-empty when make expands the recipe, else its second.
+function shapes(lines) {
+  const result = {overlap: [], serial: []};
+  for (const line of lines) {
+    const select = /^(\+?)\$\(if \$\(CHECK_GATE_SERIAL\),(\$\([A-Z_]+\)(?: [a-z-]+)?)(?:,(.+))?\)$/.exec(line);
+    assert(select || !line.includes('CHECK_GATE'), 'a gate recipe may name the selection only in its selection lines');
+    result.serial.push(select ? select[1] + select[2] : line);
+    if (!select || select[3]) result.overlap.push(select ? select[1] + select[3] : line);
+  }
+  return result;
+}
+
 function selectRepository() {
   return selectNodeSelfTests(loadWorkflows(root), {isFile: file => existsSync(join(root, file))});
 }
@@ -191,10 +204,18 @@ test('make reaches the workflow Node self-tests only through check-node-selftest
     'target must be phony');
   assert.deepEqual(recipe(makefile, 'check-node-selftests'), ['bash scripts/check-node-selftests.sh']);
   assert.equal(recipe(makefile, 'check-infra').filter(line => line === '$(MAKE) check-node-selftests').length, 1);
-  assert.equal(recipe(makefile, 'check').filter(line => line === '$(MAKE) check-infra').length, 1);
+  // check reaches check-infra exactly once in either shape: serially as its own
+  // line, or beside the Go phase as the second target of scripts/check-gate.py.
+  const check = shapes(recipe(makefile, 'check'));
+  for (const shape of ['overlap', 'serial']) {
+    assert.equal(check[shape].at(-1), '@echo "check: all gates green"', `${shape} check must end with its green line`);
+  }
+  assert.deepEqual(check.serial.filter(line => /\bcheck-infra\b/.test(line)), ['$(MAKE) check-infra']);
+  assert.deepEqual(check.overlap.filter(line => /\bcheck-infra\b/.test(line)),
+    ['+python3 scripts/check-gate.py "$(MAKE)" check-go-phase check-infra']);
   // A hand-written copy of the workflow list in either gate recipe would drift again.
-  for (const target of ['check', 'check-infra']) {
-    assert.deepEqual(recipe(makefile, target).filter(line => /\bnode\s+--test\b/.test(line)), [], target);
+  for (const lines of [check.overlap, check.serial, recipe(makefile, 'check-go-phase'), recipe(makefile, 'check-infra')]) {
+    assert.deepEqual(lines.filter(line => /\bnode\s+--test\b/.test(line)), []);
   }
 });
 

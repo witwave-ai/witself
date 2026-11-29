@@ -21,6 +21,61 @@ Before the full race suite, `make check` runs `check-localcell-stream` to requir
 CI's complete Local Cell Go test JSON results; missing Node reports `NOT RUN`
 unless `WITSELF_TEST_REQUIRE_NODE=1` makes it fail.
 
+## The order of `make check`
+
+On Linux, `make check` runs `check-infra` beside its Go phase, the Local Cell
+stream check followed by the root race suite. After `go build`, one recipe line
+calls [the gate script](../scripts/check-gate.py) with the private target
+`check-go-phase` and with `check-infra`. The Go phase writes to the log as it
+runs; the output of `check-infra` is held and follows it in the log, whichever
+finished first. The memory proofs, the lints, `govulncheck` and
+`check: all gates green` start only after both sides have ended, with nothing of
+either still running. A failure of either side fails `check`. `make check-local`
+reaches `check` without a job limit, so it takes this path too.
+
+`make check` keeps the serial order, `check-infra` last, on a system that is not
+Linux, without `python3` on the path, with GNU make older than 4, with
+`CHECK_INFRA_SERIAL=1` (on the command line or in the environment; any
+non-empty value), with `MAKE` set in the environment or on the command line,
+under `make -e`, and in the modes `-n`, `-q`, `-t` and `-i`. Make reads the
+system, `python3`, its version and the switch when it reads the Makefile, and
+the modes again when it expands the recipe of `check`, so a mode that another
+makefile, an `--eval` string or a `MAKEFILES` entry adds later also keeps the
+serial order. No flag, and no variable set on the command line or in the
+environment, turns the overlap on where these conditions say off. Make code that
+is evaluated into this Makefile (an `--eval` string, a `MAKEFILES` entry or a
+makefile that includes this one) can change anything in it, as it can redefine
+`check` itself; that holds for the serial recipe as well. With a job limit (`-j` in any form, a load limit or a parent's
+jobserver) the script runs `check-go-phase` and then `check-infra`, one after
+the other, before the memory proofs.
+
+The serial paths keep today's behaviour, including that a step which hands work
+to a child process and exits is not noticed. Beside each other, a side is
+rejected if a process it started is still running ten seconds after its make
+has exited. Either way, a program that ignores its own failed write is not
+noticed, as today, and work handed to a service that is already running is
+outside what the script can see.
+
+Beside each other, the two sides compete for processors and memory, and some
+tests have tight time budgets. Read a red gate before you rerun it. To get the
+serial order, rerun with `CHECK_INFRA_SERIAL=1` (for example
+`CHECK_INFRA_SERIAL=1 make check-local`). A red under the overlap that a serial
+rerun does not show is a finding against the overlap: report it with the name of
+the failing test. Three such findings in a week turn the default back to serial
+until they are understood.
+
+The script's lines start with `check-gate: `. It prints none of the lines a
+gate wrapper counts; only `check: all gates green` certifies a gate.
+
+| Line | Meaning |
+|---|---|
+| `check-gate: check-go-phase Ns, check-infra Ns` | Both sides ran beside each other; their durations in whole seconds. |
+| `check-gate: running serially (switch, job limit or unavailable kernel support)` | A job limit or missing kernel support: the two targets ran one after the other. |
+| `check-gate: stopping check-infra after check-go-phase failed` | The Go phase failed; `check-infra` was stopped and its output so far follows. |
+| `check-gate: TARGET left pid PID (NAME)` | That side left a process running past its ten seconds; the side is rejected. |
+| `check-gate: runner fault` | The script itself failed (status 125); the gate is red. |
+| `check-gate: usage: MAKE FIRST SECOND`, `check-gate: make execution disabled` | A wrong call or a no-execution mode; the gate is red. |
+
 ## What qualifies
 
 The first version deliberately accepts only one existing catalog cell at a

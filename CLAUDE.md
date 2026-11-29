@@ -32,7 +32,9 @@ base or decide eligibility from a short diff. It selects one of four paths:
   migration-source change selects the full application path automatically.
 - **Everything else:** run `make check`, including `check-infra`, with required
   PostgreSQL and Node tests. Prepare the isolated database and locked Worker
-  dependencies described below before running this path.
+  dependencies described below before running this path. On Linux `check-infra`
+  runs beside the Go phase and its output follows the Go phase in the log;
+  `CHECK_INFRA_SERIAL=1` keeps the serial order (see the rollout gate guide).
 
 These are standing, machine-checked local rules; no per-push exception is needed
 when the selected gate passes. If release evidence or artifact verification is

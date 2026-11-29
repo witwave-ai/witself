@@ -130,7 +130,7 @@ MEMORY_RELEVANCE_COMMIT   ?= $(shell git rev-parse HEAD)
 MEMORY_RELEVANCE_PROVIDER ?= local
 MEMORY_RELEVANCE_HARDWARE ?= unspecified
 
-.PHONY: help db-up db-down db-reset serve login test test-integration test-memory-cloud-conformance test-memory-load-quality test-memory-curation-load test-memory-recall-load test-memory-archive-load test-memory-concurrency-load test-memory-relevance dashboard-acceptance rehearse-migrations feature-status plan-contract gitops-cell-values build check check-local check-localcell-stream check-node-selftests check-static check-go-mod-tidy govulncheck security-scan check-infra check-cell-secrets check-postgres-backup-image check-postgres-image-mirror check-product-site check-docs
+.PHONY: help db-up db-down db-reset serve login test test-integration test-memory-cloud-conformance test-memory-load-quality test-memory-curation-load test-memory-recall-load test-memory-archive-load test-memory-concurrency-load test-memory-relevance dashboard-acceptance rehearse-migrations feature-status plan-contract gitops-cell-values build check check-go-phase check-local check-localcell-stream check-node-selftests check-static check-go-mod-tidy govulncheck security-scan check-infra check-cell-secrets check-postgres-backup-image check-postgres-image-mirror check-product-site check-docs
 
 help: ## List targets
 	@grep -hE '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:[^#]*## /\t/' | sort
@@ -396,6 +396,7 @@ check-static: ## Run local ShellCheck/actionlint and their hermetic regression c
 	bash scripts/test-check-static-local.sh
 	bash scripts/test-lint-proxy.sh
 	bash scripts/test-check-gate.sh
+	bash scripts/test-check-gate-make.sh
 
 check-docs: ## Check audited research documents and any affected index contract
 	node --test scripts/check-docs.test.mjs scripts/run-docs-check.test.mjs
@@ -403,6 +404,37 @@ check-docs: ## Check audited research documents and any affected index contract
 
 check-product-site: ## Check brochure output, indexing, screenshots, and deployment without publishing
 	node web/product/check.mjs
+
+# check runs check-infra beside its Go phase through scripts/check-gate.py where
+# that script can supervise both sides: on Linux, with python3 on the path and
+# GNU make 4 or newer, CHECK_INFRA_SERIAL unset or empty, MAKE make's own, and
+# none of the modes -n, -q, -t or -i. Anywhere else check runs the serial recipe,
+# check-infra last. The system, python3, make's version and the switch are read
+# when make reads this file. The modes, which a later makefile, --eval string or
+# MAKEFILES entry can still add, are read again when check's recipe is expanded,
+# and the flag variables and MAKE count only with the origin make gives them.
+# No flag, and no variable set on the command line or in the environment, turns
+# the overlap on where these say off. Make code evaluated into this file (an
+# --eval string, a MAKEFILES entry, a makefile that includes this one) can change
+# anything here, as it can redefine check itself.
+override CHECK_GATE_FLAGS = $(firstword -$(MAKEFLAGS))$(filter-out --% -I% -j% -l% -O%,$(firstword $(MFLAGS)))
+override CHECK_GATE_ORIGINS = $(subst $() ,-,$(origin MAKEFLAGS):$(origin MFLAGS):$(origin MAKE_VERSION):$(origin MAKE))
+override CHECK_GATE_NOW = $(strip $(if $(filter file:environment:default:default,$(CHECK_GATE_ORIGINS)),$(foreach f,n q t i,$(findstring $f,$(CHECK_GATE_FLAGS))),origin))
+override CHECK_GATE_OVERLAP :=
+ifeq ($(strip $(CHECK_INFRA_SERIAL))$(CHECK_GATE_NOW),)
+ifeq ($(filter 0 1 2 3,$(firstword $(subst ., ,$(MAKE_VERSION)) 0)),)
+ifeq ($(shell uname -s 2>/dev/null; command -v python3 >/dev/null 2>&1 && echo python3 || :),Linux python3)
+override CHECK_GATE_OVERLAP := 1
+endif
+endif
+endif
+# Non-empty where check's recipe is expanded: run the serial lines.
+override CHECK_GATE_SERIAL = $(if $(CHECK_GATE_OVERLAP),$(CHECK_GATE_NOW),serial)
+
+# The Go phase of check, written once: the serial recipe runs these two lines in
+# place, and the private target check-go-phase runs exactly them.
+override CHECK_GO_STREAM = $(MAKE) check-localcell-stream
+override CHECK_GO_RACE = go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT)
 
 check: ## Run the full application gate set (see CLAUDE.md for brochure-only scope)
 	bash scripts/check-conflict-markers.sh
@@ -419,8 +451,8 @@ check: ## Run the full application gate set (see CLAUDE.md for brochure-only sco
 	go vet ./...
 	go vet -tags signup_b2_acceptance ./cmd/witself/
 	go build ./...
-	$(MAKE) check-localcell-stream
-	go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT)
+	+$(if $(CHECK_GATE_SERIAL),$(CHECK_GO_STREAM),python3 scripts/check-gate.py "$(MAKE)" check-go-phase check-infra)
+	$(if $(CHECK_GATE_SERIAL),$(CHECK_GO_RACE))
 	WITSELF_TEST_REQUIRE_PEAK_MEMORY=1 go test ./internal/store -run '^TestImportPeakMemory$$' -count=1 -v -timeout=15m
 	WITSELF_TEST_REQUIRE_PEAK_MEMORY=1 go test ./internal/export -run '^TestReadPeakMemory$$' -count=1 -v -timeout=15m
 	WITSELF_TEST_REQUIRE_PEAK_MEMORY=1 go test ./internal/store -run '^(TestImportEntryIndexBytes|TestImportStateMemoryPostgres)$$' -count=1 -v -timeout=40m
@@ -428,8 +460,13 @@ check: ## Run the full application gate set (see CLAUDE.md for brochure-only sco
 	# Keep Windows scope aligned with the golangci-lint step in .github/workflows/ci.yml.
 	GOPROXY="file://$(shell go env GOMODCACHE)/cache/download,$(shell go env GOPROXY)" go run -exec "sh -c 'GOOS=windows GOARCH=amd64 exec \"\$$@\"' sh" github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run ./cmd/... ./internal/localcell/... ./internal/dashboard/... ./internal/listenerdiagnostic/... ./internal/memorycurator/... ./internal/memoryhydration/... ./internal/runtimeconfig/... ./internal/tools/capturemix/... ./internal/tools/localcellharness/...
 	$(MAKE) govulncheck
-	$(MAKE) check-infra
+	$(if $(CHECK_GATE_SERIAL),$(MAKE) check-infra)
 	@echo "check: all gates green"
+
+# Private: the Go phase of check, which scripts/check-gate.py runs beside check-infra.
+check-go-phase:
+	+$(CHECK_GO_STREAM)
+	$(CHECK_GO_RACE)
 
 check-infra: ## Gates for nested Pulumi plus the isolated Cloudflare Workers
 	$(MAKE) check-postgres-image-mirror

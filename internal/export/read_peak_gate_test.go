@@ -12,7 +12,9 @@ func TestReadPeakMemoryGateIsWired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := regexp.MustCompile(`(?m)^check:[^\n]*\n((?:\t[^\n]*\n|\n)*)`).FindString(string(makefile))
+	// The recipe's conditional lines (the overlap of scripts/check-gate.py) stay inside it.
+	check := regexp.MustCompile(`(?m)^check:[^\n]*\n(?:\t[^\n]*\n|\n|(?:ifn?eq|else|endif)\b[^\n]*\n)*`).
+		FindString(strings.ReplaceAll(string(makefile), "\r\n", "\n"))
 	const importPeak = "\tWITSELF_TEST_REQUIRE_PEAK_MEMORY=1 go test ./internal/store -run '^TestImportPeakMemory$$' -count=1 -v -timeout=15m\n"
 	const readPeak = "\tWITSELF_TEST_REQUIRE_PEAK_MEMORY=1 go test ./internal/export -run '^TestReadPeakMemory$$' -count=1 -v -timeout=15m\n"
 	if !strings.Contains(check, importPeak+readPeak) {
