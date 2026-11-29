@@ -154,6 +154,8 @@ stays disabled until its disclosure/control contract is settled. M9 is progressi
 
 #### M0b standalone identity and policy contract
 
+The [standalone identity and policy record](standalone-policy.md) is on main (B1-POLICY, #891). It records the proposed bootstrap and entitlement rules and their open owner decisions.
+
 - Define local installation identity separately from account, realm, agent,
   device, and replica identity; specify local, connected-local and remote-only
   connection routes.
@@ -261,9 +263,9 @@ schemas the eventual enrollment design cannot preserve or migrate.
 
 ### M1 Build an isolated native cell foundation
 
-LC-S1 implements the opt-in runtime configuration, server/worker private listeners, owned archive spool, explicit worker job selection, and database/schema/bootstrap-account readiness bullets; lifecycle, child-environment construction, PostgreSQL ownership and singleton isolation: LC-S2 (merged #824); LC-S2-R1 adds bounded, cancellable migration waits and an opt-in worker job restart policy, superseding those two deferrals in LC-S2. Opt-in process supervision and Unix service adapters subsequently landed in LC-S7A #850 (Linux systemd user) and LC-S7C1 #872 (macOS launchd); Windows task delivery and product acceptance remain open.
+LC-S1 implements the opt-in runtime configuration, server/worker private listeners, owned archive spool, explicit worker job selection, and database/schema/bootstrap-account readiness bullets; lifecycle, child-environment construction, PostgreSQL ownership and singleton isolation: LC-S2 (merged #824); LC-S2-R1 adds bounded, cancellable migration waits and an opt-in worker job restart policy, superseding those two deferrals in LC-S2. Opt-in process supervision and Unix service adapters subsequently landed in LC-S7A #850 (Linux systemd user) and LC-S7C1 #872 (macOS launchd). The Windows foreground host (#873), opt-in child shutdown channel (#887) and per-user logon-task adapter (#907) have also merged dark. Product acceptance remains open.
 
-LC-S2 #824 implements the disposable lifecycle module, exclusive ownership and interruption recovery, PostgreSQL/process identity, explicit child environments, private spool/temp layout, loopback ports and bounded readiness checks. PW1 #830 supplies Windows lifecycle/spool DACL privacy; PW2 #831 supplies child isolation; R1 #839 supplies bounded migration cancellation and worker job restart policy. Five native PostgreSQL 16 lifecycle receipts are retained below. LC-S7B1/B2/B3 #855/#860/#865 add offline component verification, opt-in bootstrap verification and channel handoff foundations, while production signing custody, Windows trust-state persistence, execution binding, clean-machine/update/restore acceptance and a supported product remain open. Reclaiming a crashed cell's stale SysV shared-memory segment on purge remains deferred (a normally stopped cell leaves none). These foundations remain dark; no live installation or activation is claimed.
+LC-S2 #824 implements the disposable lifecycle module, exclusive ownership and interruption recovery, PostgreSQL/process identity, explicit child environments, private spool/temp layout, loopback ports and bounded readiness checks. PW1 #830 supplies Windows lifecycle/spool DACL privacy; PW2 #831 supplies child isolation; R1 #839 supplies bounded migration cancellation and worker job restart policy. Five native PostgreSQL 16 lifecycle receipts are retained below. LC-S7B1/B2/B3 #855/#860/#865 add offline component verification, opt-in bootstrap verification and channel handoff foundations, while production signing custody, Windows trust-state persistence, execution binding, clean-machine/update/restore acceptance and a supported product remain open. Reclaiming a crashed cell's stale SysV shared-memory segment on purge remains deferred (a normally stopped cell leaves none). These foundations remain dark; no live installation or activation is claimed. Windows private-generation preparation, sealing and read-only verification have since merged dark (#930, #939, #943). Public Windows trust-record entry points retain their refusals (#897).
 
 Interrupted PostgreSQL recovery accepts a kernel process creation time from
 60 seconds before through one second after the epoch in `postmaster.pid`.
@@ -345,8 +347,8 @@ or hosted job behavior.
 
 ### M2 Make standalone use complete enough for a canary
 
-LC-S3 implements connection routes, atomic route activation, per-event hook adoption and the hosted-only plan/billing refusal; live MCP re-binding is deferred (restart required).
-LC-S4 implements the console route trust path with independent operator verification and stale-route refusal; standalone operator bootstrap and offline inventory proof remain.
+LC-S3 implements connection routes, atomic route activation, per-event hook adoption and the hosted-only plan/billing refusal (#825). Hermetic tests exercise offline reads through the HTTP API and the routed MCP backend (#895), and local messaging and delegation through CLI and API routes (#896). Live MCP re-binding is deferred (restart required).
+LC-S4 implements the console route trust path with independent operator verification and stale-route refusal (#826). The offline account-console composition has end-to-end proof with the hosted directory blocked (#892). Standalone operator bootstrap, policy implementation and full offline acceptance remain open (#891).
 
 - Add explicit connection routes without changing named hosted-account resolution by
   default. Local resolution must survive a blocked directory/control-plane
@@ -400,7 +402,7 @@ bindings remain denied; enrollment and return later preserve these boundaries.
 
 ### M3 Deliver and update the cell through native installation
 
-Inspected current behavior: embedded migrations require
+The October 23 planning review (#821) found that embedded migrations require
 [no PostgreSQL extension](../../self-hosting.md#L233), and startup checks no
 PostgreSQL version floor; [Compose uses 16](../../../compose.yaml#L17) and the
 [fleet configuration uses 18](../../../infra/pulumi/cmd/witself-infra/main.go#L348).
@@ -467,13 +469,13 @@ Restore is demonstrated, not inferred from successful backup creation.
 
 ### M4 Prove the synchronization mechanics in isolation
 
-Inspected current behavior: no account-wide change stream, replication journal
-or CDC was found. The
+The October 23 planning review (#821) found no account-wide change stream, replication journal
+or CDC. The
 [outbound-email outbox](../../../internal/store/agent_email_outbound.go#L388) and
 [audit stream](../../../internal/store/events.go#L47) are domain-specific and
-cannot be assumed to capture every account change. `account_events` has no row
-images; [dashboard preferences](../../../internal/store/dashboard_preferences.go#L129)
-write without any event. Memory `change_seq` is an owner-lane counter that
+cannot be assumed to capture every account change. At the reviewed October revision `account_events` had no row
+images and dashboard-preference writes emitted no event. On the selected local capture path, #869 converted
+[the preference writer](../../../internal/store/dashboard_preferences.go#L149). Memory `change_seq` is an owner-lane counter that
 [permanent deletion](../../../internal/store/memory_delete.go#L162) does not advance.
 [Transcript retention](../../../internal/store/transcript_retention.go#L611) leaves
 no tombstone and frees the conversation
@@ -841,6 +843,8 @@ Each slice records `ID / scope / acceptance / dependencies (satisfied?) /
 evidence class / activation boundary / recovery limit / owner`. These are proposed
 slices, not implementation authorization; do not turn them into one long branch.
 
+The original first-batch scopes below were recorded in #821; #838 refined the platform-proof scope. LC-S1 and LC-S2 merged opt-in runtime and harness foundations; LC-S3 and LC-S4 exposed explicit routes and the routed console while managed rollout stayed dark (#822, #824, #825, #826). LC-S2-P has native CI evidence on five platform rows (#834, #838, #841), with the Windows PW4 owner receipt still owed. LC-S5A through LC-S5D and the remaining model allocations merged as harness work (#843, #844, #845, #846, #848).
+
 - **LC-S0 contracts** / Scope: M0a and M0b text (this review supplies it);
   residual synthetic fixture inventory and expected outcomes are folded into
   LC-S1's first commit / Acceptance: text complete in this review; fixtures
@@ -873,7 +877,7 @@ slices, not implementation authorization; do not turn them into one long branch.
   proof for the selected OS / Dependencies: LC-S2 and the M0a platform decisions
   (D8 answered 2026-10-24) / Evidence: native / Activation: explicit synthetic harness only /
   Recovery: synthetic data only / Owner: vacant.
-  LC-S2-P PW1 implements protected Windows DACLs, private creation, and local NTFS/reparse path boundaries for lifecycle state and the archive spool. Retained handles fence renames; in-place reparse changes are detected after pathname creation with handle-bound rollback, not prevented (handle-relative creation remains deferred). PW2 #831 subsequently supplied the launch/environment adapter; PW3 #834 supplied native executable fixtures and PostgreSQL lifecycle proof.
+  LC-S2-P PW1 implements protected Windows DACLs, private creation, and local NTFS/reparse path boundaries for lifecycle state and the archive spool. Retained handles fence renames; in-place reparse changes are detected after pathname creation with handle-bound rollback, not prevented. Windows also has a creator that opens or creates one component at a time beneath a held directory handle (#1039, #1043). The dark restore-drill reservation uses it (#1048, #1054). The general PW1 private-file helpers still use guarded pathname operations; handle-relative creation for those helpers remains deferred (#830). PW2 #831 subsequently supplied the launch/environment adapter; PW3 #834 supplied native executable fixtures and PostgreSQL lifecycle proof.
   LC-S2-P PW2 implements suspended Windows launch with atomic Job Object crash cleanup, durable creation-identity fences, isolated console shutdown, and exact trusted child environments; PW3 #834 subsequently supplied PostgreSQL 16 private-child-filesystem compatibility, executable fixtures and the native lifecycle proof.
   LC-S2-P PW3 implements portable executable fixtures, retained harness builds, private PostgreSQL child files, and the pinned PostgreSQL 16 Windows CI proof with required lifecycle scenarios, UTF8/Unicode and process cleanup assertions; intentional Unix test/harness changes use the process temp directory, fail configured-but-incomplete PostgreSQL distributions, require PostgreSQL 16, and retain mode-0700 harness builds until purge; the retained Windows x86_64 CI receipt is recorded in LC-S2-P below; the Windows 11 owner receipt remains PW4. PW0 #829 separately supplies Windows build/vet/unit CI. Slice 164 #836 (`934c79cb`) supplies the attempt-based PostgreSQL capability probe used by Windows acceptance; the earlier maximum-value probe is superseded.
   LC-S2-PL1 adds the required `localcell-unix` matrix alongside `localcell-windows`, running the same PostgreSQL 16 lifecycle proof protocol on Linux x86_64, macOS arm64 and macOS x86_64; each Unix runner builds the complete runtime from the checksum-pinned PGDG 16.10 source package in its temporary directory. LC-S2-PL2 adds Linux arm64 on `ubuntu-24.04-arm` with the same source pin and proof protocol; all five native lifecycle receipts are retained in LC-S2-P below (#834/#838/#841). These receipts do not establish minimum-OS, resource-budget or clean-machine acceptance.
@@ -893,7 +897,7 @@ slices, not implementation authorization; do not turn them into one long branch.
   M0c; operation IDs, capture, incarnation, receipts, accounting, deletion
   knowledge, compound publication; two local stores plus a remote and a move
   target / Acceptance: failure-harness scaffolding is not synchronization /
-  Dependencies: [M0c open items](sync-contract.md#open-items-by-milestone) (pending) /
+  Dependencies: [M0c open items](sync-contract.md#open-items-by-milestone) (the six M4-blocking items closed in #842) /
   Evidence: fixture plus real PostgreSQL /
   Activation: synthetic harness only; no account synchronization / Recovery:
   disposable stores only; no user-data recovery claim / Owner: vacant.
@@ -968,6 +972,33 @@ competing readiness ledger.
 
 ### Living progress record
 
+**As of 2026-11-29, `origin/main` at `629a96752a00` (#1112).** Explicit account routes and the routed console have shipped since v0.0.341 (#825, #826). A CLI built from main provides `witself local checkpoint` with four opt-in verbs, `create`, `inspect`, `delete` and `repair-journal` (#1029, #1103); no release through v0.0.342 contains them. In that build a successful `inspect` can point to `repair-journal` for a repairable tail (#1108).
+
+The count uses one work item per row in [the inventory](#work-items-behind-the-counts).
+Each row belongs to its primary milestone. Several slices or fixes can contribute to one row.
+“On main” counts the stated implementation, design record or retained proof. “Not on main”
+counts the named delivery or acceptance work still owed. A merged foundation can therefore
+sit beside an outstanding acceptance row. Release means a user can invoke the feature
+through a tagged release of the CLI; a command that is only on main is not released. In this record
+"dark" means off by default and outside any managed rollout; some dark pieces can be reached by an
+explicit selection in a tagged build (the server and worker's local runtime selection, the
+installers' verification path). The [CLI command reference](../../cli-command-surface.md) documents the explicit M2 route verbs. The
+[feature catalog](../../feature-status.md) keeps managed rollout dark. M1 shared code also runs
+under the M3 checkpoint commands built from main (#1029, #1061).
+
+| Milestone | On main | Not on main | Any released to users? |
+|---|---:|---:|---|
+| M0 | 3 | 2 | No |
+| M1 | 9 | 2 | No separate lifecycle command |
+| M2 | 5 | 2 | Yes (explicit account routes, since v0.0.341) |
+| M3 | 12 | 5 | No (the opt-in checkpoint commands are on main; no tagged release contains them) |
+| M4 | 5 | 6 | No |
+| M5 | 0 | 4 | No |
+| M6 | 0 | 5 | No |
+| M7 | 0 | 4 | No |
+| M8 | 0 | 3 | No |
+| M9 | 0 | 3 | No |
+
 Record shape: `ID / owner / state / PR or decision / evidence / unresolved gate /
 next action`. States: proposed, in progress, blocked, complete. A merged but
 disabled slice is not an enabled capability. Edit this section only from the
@@ -1005,27 +1036,104 @@ The four original native timing rows were retained in #840 and Linux arm64 in
 
 | ID | Owner | State | PR or decision | Evidence | Unresolved gate | Next action |
 |---|---|---|---|---|---|---|
-| M0 | planning lead | in progress | M0a/M0b text; M0c contract record merged as a reviewed draft (#837); six M4-blocking design items CLOSED in #842 | static review; sync-contract.md with 84 numbered rules including 12 matrix rows and 13 OPEN rows remaining in the consolidated table | founder items O-14 (M8), O-15 (M7), O-17 (M5); CLOSED O-2/O-5/O-7/O-9/O-11/O-12 retain LC-S5/M4 implementation and runtime proof obligations | complete LC-S5 fixtures and M4 proof; resolve remaining OPEN items with their owners |
-| M1 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | in progress | LC-S1 #822, LC-S2 #824, PW0–PW3 #829/#830/#831/#834, PL1/PL2 #838/#841, LC-S2-R1 #839; Unix service foundations LC-S7A #850 and LC-S7C1 #872 | unit, real PostgreSQL, hermetic lifecycle, retained native proofs on five platform rows, executable reviews | Windows task adapter; minimum-OS, budgets, remaining session/isolation receipts and supported product integration | complete remaining platform and product acceptance; retain dark defaults |
-| M2 | Codex GPT-6 Astra (S3/S4 implementer); Fable 5.1 (integration owner) | in progress | LC-S3 #825 (`2e76f0af`, includes `internal/local/route.go` despite its docs-oriented subject); LC-S4 #826 | route/CLI/MCP/hook tests and independent console trust/real API tests retained in S3/S4 below | standalone operator bootstrap and policy; full offline operation/inventory, retrieval, restart and concurrency acceptance; lifecycle integration | complete M2 product gates; merged routes and console trust alone do not complete M2 |
-| M3 | Codex GPT-6 Astra (LC-S7A implementer); Fable 5.1 (integration owner) | in progress | native lifecycle CI receipts recorded: Windows (#834), Linux x86_64, macOS arm64, macOS x86_64 (#838), Linux arm64 (#841); LC-S7A #850 merged (service descriptor, supervisor, desired-state fence, authenticated control, Linux systemd user adapter, explicit foreground host); LC-S7A-R #856 merged (owner reboot-receipt driver, read-only `observe` control action); reboot-and-login receipt recorded 2026-10-30; LC-S7B1 #855, LC-S7B2 #860 and LC-S7B3 #865 merged (component-set trust format v1 with its offline Go verifier; shell, PowerShell and Homebrew bootstrap verifiers; channel-ownership receipts, bounded private payload generations, lifecycle handoff journal and protected activation; all dark, no production root); LC-S7C1 #872 merged (macOS LaunchAgent and native proof wiring); LC-S7C2a1 #873 merged (private Windows control and boot identity) | required `localcell-windows` and `localcell-unix` checks on all five D8 platform rows; the Linux rows now register, restart and remove a real systemd user service with an authenticated write surviving; owner receipt on a disposable Linux arm64 VM (Ubuntu 26.04, systemd 259, PostgreSQL 16.15) at 917a2b99: boot id changed, automatic authenticated readiness after the owning user's login observed without any start call, fresh process identity, write survived, removal retained the data | Windows 11 receipt (PW4, founder VM); minimum-OS and per-platform resource budgets (D8); remaining two-user, reboot/login/logout and sleep/resume receipts; S7-F1 (per-user MSI, winget) and S7-F2 (organization-owned signing custody) answered 2026-10-27, vendor enrollment deferred | Windows task adapter and child shutdown channel; owner session/isolation receipts; LC-S7D supervisor wiring, execution protection and update/restore acceptance; S7-F1 Windows channel and S7-F2 custody enrollment stay founder-keyed |
-| M4 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | in progress | LC-S5A–D #843/#844/#845/#846; LC-S6A #848 completed H03/H05 model allocations; LC-S6B #861, C1 #869 and C2a #875 merged selected-local foundations | S5 retained 42 real-PostgreSQL SyncHarness store tests, model/catalog suites and ten executable Codex reviews; typed capability records, C1 single-executable PostgreSQL evidence and C2a scoped required CI checks; all 69 runtime obligations remain NOT_RUN/SCAFFOLD_ONLY absent separate reviewed promotion | C2b mixed executables/profile; C3 installer role conversion; D application/accounting, E movement, F recovery; native restore and independent witness; F3/D9 | complete LC-S6 runtime-proof and acceptance gates; merged foundations do not close M4 |
+| M0 | planning lead | in progress | M0a/M0b text; M0c contract record merged as a reviewed draft (#837); six M4-blocking design items CLOSED in #842. B1-POLICY records the standalone operation matrix and identity design (#891). | static review; sync-contract.md with 84 numbered rules including 12 matrix rows and 13 OPEN rows remaining in the consolidated table | founder items O-14 (M8), O-15 (M7), O-17 (M5); CLOSED O-2/O-5/O-7/O-9/O-11/O-12 retain LC-S5/M4 implementation and runtime proof obligations | Complete the remaining contract fixtures and the M4 proof. The LC-S5 model and harness merged (#843–#846, #848). Resolve the remaining OPEN items with their owners. |
+| M1 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | in progress | LC-S1 #822, LC-S2 #824, PW0–PW3 #829/#830/#831/#834, PL1/PL2 #838/#841, LC-S2-R1 #839; Unix service foundations LC-S7A #850 and LC-S7C1 #872. Windows control, child shutdown and the logon-task adapter landed (#873, #887, #907). The checked-reader and Linux lease series are in the work-item inventory (#1017, #1035, #1097); the service-endpoint series is counted under M3 (#1075). | unit, real PostgreSQL, hermetic lifecycle, retained native proofs on five platform rows, executable reviews | minimum-OS, budgets, remaining session/isolation receipts and supported product integration | complete remaining platform and product acceptance; retain dark defaults |
+| M2 | Codex GPT-6 Astra (S3/S4 implementer); Fable 5.1 (integration owner) | in progress | LC-S3 #825 (`2e76f0af`, includes `internal/local/route.go` despite its docs-oriented subject); LC-S4 #826. B1-CONSOLE, B1-READ and B1-MESSAGE added offline composition proofs (#892, #895, #896). | route/CLI/MCP/hook tests and independent console trust/real API tests retained in S3/S4 below. The three B1 proofs exercise selected workflows through the routed interfaces (#892, #895, #896). | standalone operator bootstrap and policy; full offline operation/inventory, retrieval, restart and concurrency acceptance; lifecycle integration | complete M2 product gates; merged routes and console trust alone do not complete M2 |
+| M3 | Codex GPT-6 Astra (LC-S7A implementer); Fable 5.1 (integration owner) | in progress | native lifecycle CI receipts recorded: Windows (#834), Linux x86_64, macOS arm64, macOS x86_64 (#838), Linux arm64 (#841); LC-S7A #850 merged (service descriptor, supervisor, desired-state fence, authenticated control, Linux systemd user adapter, explicit foreground host); LC-S7A-R #856 merged (owner reboot-receipt driver, read-only `observe` control action); reboot-and-login receipt recorded 2026-10-30; LC-S7B1 #855, LC-S7B2 #860 and LC-S7B3 #865 merged (component-set trust format v1 with its offline Go verifier; shell, PowerShell and Homebrew bootstrap verifiers; channel-ownership receipts, bounded private payload generations, lifecycle handoff journal and protected activation; all dark, no production root); LC-S7C1 #872 merged (macOS LaunchAgent and native proof wiring); LC-S7C2a1 #873 merged (private Windows control and boot identity). The Windows shutdown channel and dark task adapter landed (#887, #907). LC-S7D wired update-fence enforcement (#946, #947, #954, #956, #962, #963, #965, #975), retained reinstall (#982), and dark drill verification and reservation (#1007, #1054). Main exposes checkpoint create, inspect, delete and journal repair with explicit opt-in (#1029, #1103, #1108); no tagged release contains them. | required `localcell-windows` and `localcell-unix` checks on all five D8 platform rows; the Linux rows now register, restart and remove a real systemd user service with an authenticated write surviving; owner receipt on a disposable Linux arm64 VM (Ubuntu 26.04, systemd 259, PostgreSQL 16.15) at 917a2b99: boot id changed, automatic authenticated readiness after the owning user's login observed without any start call, fresh process identity, write survived, removal retained the data | Windows 11 receipt (PW4, founder VM); minimum-OS and per-platform resource budgets (D8); remaining two-user, reboot/login/logout and sleep/resume receipts; S7-F1 (per-user MSI, winget) and S7-F2 (organization-owned signing custody) answered 2026-10-27, vendor enrollment deferred | Collect the remaining platform, manager and session/isolation receipts (#857, #907). Supervisor integration, execution protection, executable update/restore and clean-machine acceptance remain open (#865, #1007, #1054). The S7-F1 Windows channel and S7-F2 custody enrollment stay founder-keyed. |
+| M4 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | in progress | LC-S5A–D #843/#844/#845/#846; LC-S6A #848 completed H03/H05 model allocations; LC-S6B #861, C1 #869 and C2a #875 merged selected-local foundations. The pinned mixed-executable profile (#901), its five retained capability results (#903) and fresh selected installer principals (#908) landed. | S5 retained 42 real-PostgreSQL SyncHarness store tests, model/catalog suites and ten executable Codex reviews; typed capability records, C1 single-executable PostgreSQL evidence and C2a scoped required CI checks. The [runtime results](../../../internal/syncharness/testdata/runtime_results/results.v1.json) record 26 capability-level PASS and 77 NOT_RUN entries for 69 obligations. The five reviewed mixed-binary results were promoted in #903. No individual capability closes a whole obligation: all 69 runtime obligations remain NOT_RUN/SCAFFOLD_ONLY absent separate reviewed promotion. | Complete capture acceptance, installer receipt and LC-S6C4 conversion/recovery for existing one-role installs (#903, #908). D application/accounting, E movement, F recovery, native restore proof, independent-witness proof, and F3/D9 remain open. | complete LC-S6 runtime-proof and acceptance gates; merged foundations do not close M4 |
 | M5 | vacant | proposed | staged assertions (steps 1–4) | none | M4 barrier proof; destination admission policy | blocked on M4 |
 | M6 | vacant | proposed | none | none | deletion and conflict rules | blocked on M5 |
 | M7 | vacant | proposed | steps 5–6, keys, handoff, return | none | request-wide authority and key-custody contracts | blocked on M5/M6 |
 | M8 | vacant | proposed | none | none | reporting disclosure and controls (founder) | UI states may start early; collection stays off |
 | M9 | vacant | proposed | none | none | all exit gates; transition plan for existing free users (founder) | last |
-| LC-S0 | planning lead; fixtures vacant | in progress | text complete | static | fixtures | LC-S1 |
-| LC-S1 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (disabled) | PR #822 | unit, real PostgreSQL, nine killed mutations, native macOS readiness/version | no live activation | LC-S2 |
-| LC-S2 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (disabled) | PR #824; FLAKE-3 adds fixed lifecycle causes, asymmetric recovery start tolerance, saved-port preflight, Windows stop completion and Linux process-exit observation | unit, mutation, synthetic lifecycle, native real PostgreSQL 4/4 with no shared-memory leak, three executable reviews (19 killed mutations) | no live activation | LC-S3 |
-| FLAKE-11F | Codex (implementer); integration owner | implemented; owner acceptance pending | Start preflights and reallocates only the next component's ports; server/worker address-in-use exits allow one relaunch within the original readiness budget; Install allocation and probe retries are bounded | deterministic fixture port loss, occupied-port preflight, exhaustion, value-free diagnostics and proportional readiness-budget tests | native port-churn acceptance remains owner-run; no live activation | owner gate and host acceptance |
+| LC-S0 | planning lead; fixtures vacant | in progress | text complete | static | fixtures | Complete the residual contract fixtures. LC-S1 merged in #822. |
+| LC-S1 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (disabled) | PR #822 | unit, real PostgreSQL, nine killed mutations, native macOS readiness/version | no live activation | LC-S2 merged (#824). Product activation remains gated. |
+| LC-S2 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (disabled) | PR #824; FLAKE-3 adds fixed lifecycle causes, asymmetric recovery start tolerance, saved-port preflight, Windows stop completion and Linux process-exit observation | unit, mutation, synthetic lifecycle, native real PostgreSQL 4/4 with no shared-memory leak, three executable reviews (19 killed mutations) | no live activation | LC-S3 merged (#825). Product activation remains gated. |
+| FLAKE-11F | Codex (implementer); integration owner | merged (#893); owner acceptance pending | Start preflights and reallocates only the next component's ports; server/worker address-in-use exits allow one relaunch within the original readiness budget; Install allocation and probe retries are bounded | deterministic fixture port loss, occupied-port preflight, exhaustion, value-free diagnostics and proportional readiness-budget tests | native port-churn acceptance remains owner-run; no live activation | owner gate and host acceptance |
 | LC-S2-P | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | in progress | PW0 #829, PW1 #830, PW2 #831, PW3 #834, slice 164 #836 (attempt-based capability probe), PL1 #838, PL2 #841 merged | native real-PostgreSQL 16 lifecycle proofs in CI: Windows x86_64 (5m17s), Linux x86_64 (3m49s), macOS arm64 (4m8s), macOS x86_64 (8m39s), Linux arm64 (4m5s) | Windows 11 acceptance receipt (PW4, founder VM); minimum-OS and per-platform resource budgets (D8) | owner PW4 receipt and platform acceptance |
-| LC-S3 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (disabled) | PR #825 | route/CLI/MCP/hook tests; executable review (9 killed mutations) plus a default-account fix pass | no live activation | LC-S4 |
-| LC-S4 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (disabled) | PR #826 | route/console and real API tests; executable review (10 killed mutations) | no live activation | LC-S2-P (D8), LC-S5 (M0c) |
-| LC-S2-R1 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (disabled) | PR #839 | migration-lock cancellation, worker restart policy and lifecycle readiness tests; five executable reviews (two merge-regression tests added) | no live activation | service adapters |
-| LC-S5 | Codex GPT-6 Astra (implementer); Fable (integration owner) | merged (harness-only): LC-S5A #843, LC-S5B #844, LC-S5C #845, LC-S5D #846; H03/H05 model allocations completed subsequently by LC-S6A #848 | synthetic topology/catalogs/scheduler; typed protocol; local capture/publication/accounting; transition, authority and recovery oracles; trace replay/reducer; H01–H69 manifests | scoped model/vector fixtures and opted-in PostgreSQL miniature transaction, fixture reopen and reducer tests; hosted dependency/byte baselines | [LC-S5-owned inventories and M4 proof](sync-contract.md#open-items-by-milestone); missing production adapters remain SCAFFOLD_ONLY and runtime schedules NOT_RUN | LC-S6 design: M4 owes real writer, movement, mixed-binary, role, restore and independent-witness proofs |
-| LC-S6 | Codex GPT-6 Astra (LC-S6A/B/C1/C2a/C2b/C3 implementer); Fable (integration owner) | LC-S6A merged #848; LC-S6B merged #861 (F1 answered yes 2026-10-27); LC-S6C1 merged #869; LC-S6C2a merged #875 (`be4778ee`, 2026-11-04), adding the local-only principal boundary; LC-S6C2b merged #901 (2026-11-07), adding the pinned predecessor, default-off proof profile and mixed-executable CI entry; C3 implements fresh explicitly selected principal topology, owner acceptance pending; D/E/F remain pending | A separates executable capability evidence from immutable v1 obligations; B adds the selected sync namespace; C1 adds guarded capture and committed-prefix finalization; C2a adds protected admission functions, principal topology refusal and capability revocation drain; C2b separates local rehearsal from disposable mixed-binary evidence; C3 adds separate migration custody and restricted runtime credentials for fresh installations | C1 retains seven single-executable PostgreSQL capability records; C2a required PR checks include scoped disposable-cluster principal/bypass/downgrade evidence; shared-database role experiments remain NOT_RUN, distinct from owner-path results; C2b allocates mixed records for H34/H36/H43 but retains NOT_RUN until all required executable assertions run; C3 allocates one H43 native installer capability, committed NOT_RUN pending all five native child receipts; no obligation promotion | complete mixed-executable capture acceptance; LC-S6C4 conversion and recovery of existing one-role installations; D application/accounting, E movement, F recovery; F3/D9 unresolved | Existing one-role installations remain migration-refused at 0003 (`sync_principals_missing`) and activation-refused (`sync_principal_topology_unverified`); C3 does not adopt or convert them, activate capture, or close broader M4 acceptance; C2a required PR checks do not close broader M4 acceptance; local current processes start after guard installation without the profile, so preinstallation execution and the current-server admitted path remain NOT_RUN |
-| LC-S7 | Codex GPT-6 Astra (LC-S7A/C1 implementer); Fable (integration owner) | LC-S7A merged #850 (nine executable reviews, eight fix passes; the first real Linux CI runs replaced the `GetUnit` lookup with `LoadUnit` and removed `User=` from per-user units); LC-S7A-R #856 merged; reboot-and-login receipt recorded 2026-10-30 (Linux arm64 VM); LC-S7B1 #855, LC-S7B2 #860, LC-S7B3 #865 merged; LC-S7C1 merged #872 (three executable reviews, two fix passes, one Windows CI round: autocrlf rewrote the byte-exact `launchctl print` fixture, cured with `.gitattributes -text`; a darwin diagnostics test asserting darwin separators moved to the `!windows` file); LC-S7C2a1 merged #873 (`e5f0acc1`, 2026-11-05): Windows private named-pipe control and boot-session identity; foreground host proof wired on the Windows row; LC-S7C2a2 merged #887 (eight executable reviews, seven fix passes, three Windows CI rounds; the rebase onto FLAKE-11F ordered the fixture's shutdown-channel install before its launch-attempt accounting): console-free child shutdown channel with command cancellation, escalation policy and authenticated host-exit; the `service_shutdown_channel` proof enrolled on the Windows row; LC-S7C2b adds an explicit per-user Windows logon-task adapter and manager-required receipt gate, pending native query classification | explicit foreground supervisor, Linux systemd user and macOS launchd LaunchAgent adapters; two-phase receipt driver and read-only `observe` control; component-set trust format v1 with offline Go, shell, PowerShell and Homebrew verification and channel-owned payload handoff, all dark | hermetic service ownership, authenticated control, desired-state and old-boot fences; native registration, same-boot restart, persisted write and exact removal proven on both Linux CI rows; C2a1 required PR checks are the merged CI evidence; no new independent native receipt is inferred; sanitized diagnostics on failure; C2a2 portable config, descriptor, drain and host-exit proofs; synthetic Windows channel receipt on the Windows row | C2b typed-query premise and native manager receipt open; two-user/reboot/sleep receipts owed; no minimum-OS or Linux x86_64 reboot acceptance yet; one arm64 VM row does not certify the glibc floor | retain required-check provenance for #873; owner session/isolation evidence remains separate; LC-S7C2b native manager receipt and owner session/isolation receipts; LC-S7D1A private record, journal and maintenance-fence foundations only, no enforcement wired or public update/repair path; D1B enforcement and executable update remain pending; LC-S7D2A retains removed data and custody, and LC-S7D2D adds a dark, explicit same-build retained-data `Reinstall` that mints, migrates and deletes nothing; LC-S7D2E0–E2 add dark cold checkpoints under `recovery/` (`Checkpoint`, exact-identifier `DeleteCheckpoint`, Inspect summaries; at most two kept; unwired to any command) with the native `TestRealLifecycle/Checkpoint` proof required on all five CI rows; checkpoint drill, rollback, restore, forward migration on reinstall, custody-loss recovery and D9 pending |
+| LC-S3 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (explicit route, managed rollout dark) | PR #825 | route/CLI/MCP/hook tests; executable review (9 killed mutations) plus a default-account fix pass | no live activation | LC-S4 merged (#826). Product activation remains gated. |
+| LC-S4 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (explicit route, managed rollout dark) | PR #826 | route/console and real API tests; executable review (10 killed mutations) | no live activation | The D8 decision is recorded (#828). LC-S2-P has five native CI rows (#834, #838, #841), M0c is recorded (#837) and LC-S5 model work merged (#843–#846, #848). The owner gates remain. |
+| LC-S2-R1 | Codex GPT-6 Astra (implementer); Fable 5.1 (integration owner) | merged (disabled) | PR #839 | migration-lock cancellation, worker restart policy and lifecycle readiness tests; five executable reviews (two merge-regression tests added) | no live activation | Native service adapters merged dark (#850, #872, #907). Platform and product acceptance remain open. |
+| LC-S5 | Codex GPT-6 Astra (implementer); Fable (integration owner) | merged (harness-only): LC-S5A #843, LC-S5B #844, LC-S5C #845, LC-S5D #846; H03/H05 model allocations completed subsequently by LC-S6A #848 | synthetic topology/catalogs/scheduler; typed protocol; local capture/publication/accounting; transition, authority and recovery oracles; trace replay/reducer; H01–H69 manifests | scoped model/vector fixtures and opted-in PostgreSQL miniature transaction, fixture reopen and reducer tests; hosted dependency/byte baselines | [LC-S5-owned inventories and M4 proof](sync-contract.md#open-items-by-milestone); missing production adapters remain SCAFFOLD_ONLY and runtime schedules NOT_RUN | Five mixed-executable capability results are retained (#901, #903). Fresh selected principals are implemented (#908). M4 still owes the remaining real writer, movement, mixed-binary, role (including existing-role conversion/recovery), restore and independent-witness proofs. |
+| LC-S6 | Codex GPT-6 Astra (LC-S6A/B/C1/C2a/C2b/C3 implementer); Fable (integration owner) | LC-S6A merged #848; LC-S6B merged #861 (F1 answered yes 2026-10-27); LC-S6C1 merged #869; LC-S6C2a merged #875 (`be4778ee`, 2026-11-04), adding the local-only principal boundary; LC-S6C2b merged #901 (2026-11-07), adding the pinned predecessor, default-off proof profile and mixed-executable CI entry; C3 (#908) implements fresh explicitly selected principal topology, owner acceptance pending; D/E/F remain pending | A separates executable capability evidence from immutable v1 obligations; B adds the selected sync namespace; C1 adds guarded capture and committed-prefix finalization; C2a adds protected admission functions, principal topology refusal and capability revocation drain; C2b separates local rehearsal from disposable mixed-binary evidence; C3 adds separate migration custody and restricted runtime credentials for fresh installations | C1 retains seven single-executable PostgreSQL capability records; C2a required PR checks include scoped disposable-cluster principal/bypass/downgrade evidence; shared-database role experiments remain NOT_RUN, distinct from owner-path results; five C2b H34/H36/H43 mixed-executable results were promoted to identity-bound PASS in #903; C3 allocates one H43 native installer capability, committed NOT_RUN pending all five native child receipts; no obligation promotion | complete mixed-executable capture acceptance; LC-S6C4 conversion and recovery of existing one-role installations; D application/accounting, E movement, F recovery; F3/D9 unresolved | Existing one-role installations remain migration-refused at 0003 (`sync_principals_missing`) and activation-refused (`sync_principal_topology_unverified`); C3 does not adopt or convert them, activate capture, or close broader M4 acceptance; C2a required PR checks do not close broader M4 acceptance; local current processes start after guard installation without the profile, so preinstallation execution and the current-server admitted path remain NOT_RUN |
+| LC-S7 | Codex GPT-6 Astra (LC-S7A/C1 implementer); Fable (integration owner) | LC-S7A merged #850 (nine executable reviews, eight fix passes; the first real Linux CI runs replaced the `GetUnit` lookup with `LoadUnit` and removed `User=` from per-user units); LC-S7A-R #856 merged; reboot-and-login receipt recorded 2026-10-30 (Linux arm64 VM); LC-S7B1 #855, LC-S7B2 #860, LC-S7B3 #865 merged; LC-S7C1 merged #872 (three executable reviews, two fix passes, one Windows CI round: autocrlf rewrote the byte-exact `launchctl print` fixture, cured with `.gitattributes -text`; a darwin diagnostics test asserting darwin separators moved to the `!windows` file); LC-S7C2a1 merged #873 (`e5f0acc1`, 2026-11-05): Windows private named-pipe control and boot-session identity; foreground host proof wired on the Windows row; LC-S7C2a2 merged #887 (eight executable reviews, seven fix passes, three Windows CI rounds; the rebase onto FLAKE-11F ordered the fixture's shutdown-channel install before its launch-attempt accounting): console-free child shutdown channel with command cancellation, escalation policy and authenticated host-exit; the `service_shutdown_channel` proof enrolled on the Windows row; LC-S7C2b adds an explicit per-user Windows logon-task adapter and manager-required receipt gate, pending native query classification. The Windows adapter merged in #907. LC-S7D has merged enforcement and dark restore-drill foundations (#946, #975, #1007, #1054) and wired opt-in checkpoint commands into main (#1029, #1103). | explicit foreground supervisor, Linux systemd user and macOS launchd LaunchAgent adapters; two-phase receipt driver and read-only `observe` control; component-set trust format v1 with offline Go, shell, PowerShell and Homebrew verification and channel-owned payload handoff, all dark | hermetic service ownership, authenticated control, desired-state and old-boot fences; native registration, same-boot restart, persisted write and exact removal proven on both Linux CI rows; C2a1 required PR checks are the merged CI evidence; no new independent native receipt is inferred; sanitized diagnostics on failure; C2a2 portable config, descriptor, drain and host-exit proofs; synthetic Windows channel receipt on the Windows row | C2b typed-query premise and native manager receipt open; two-user/reboot/sleep receipts owed; no minimum-OS or Linux x86_64 reboot acceptance yet; one arm64 VM row does not certify the glibc floor | Retain #873 required-check provenance and collect the separate native manager, owner session and isolation receipts (#907). Dark maintenance-fence checks cover lifecycle, service, host and native adapter admissions (#946, #947, #954, #956, #962, #963, #965, #975, #978). Retained removal and same-build reinstall landed (#977, #982). The cold checkpoint API (at most two kept) has five native proof rows (#988, #989). A CLI built from main exposes create, inspect, delete and repair-journal (#1029, #1103), and its inspect command can name the repair (#1108); no tagged release through v0.0.342 includes them. Restore-drill integrity, listing, deletion and reservation are dark (#1007, #1011, #1013, #1054). The executable restore drill, executable update/restore, restore-verified rollback, forward migration on reinstall, custody-loss recovery and D9 remain open. |
+
+### Work items behind the counts
+
+| Milestone | Named work item | State | Evidence or outstanding gate |
+|---|---|---|---|
+| M0 | Runtime and lifecycle contract text (LC-S0 / M0a) | merged (design) | The first-batch contract and its fixture obligation were separated in #821. Founder decisions are recorded in #828. |
+| M0 | Standalone identity and policy design (M0b) | merged (design) | B1-POLICY maps operation families, bootstrap and offline authority (#891). |
+| M0 | Synchronization contract (M0c) | merged (design) | #837 recorded the contract. M0C2 closed the six M4-blocking design items (#842). |
+| M0 | LC-S0 executable contract fixtures | in progress | LC-S0 records static evidence. The residual fixture work remains open (#821, #842, #891). |
+| M0 | Remaining contract decisions | in progress | M0c closed the six M4-blocking design questions in #842. The numbered open items and their milestone owners remain in the M0 summary and synchronization contract. |
+| M1 | Local runtime selection (LC-S1) | merged (disabled) | Server and worker accept the explicit runtime profile (#822). |
+| M1 | Disposable lifecycle core (LC-S2) | merged (disabled) | Installation, process ownership, inspection, repair and removal landed in #824. |
+| M1 | Migration waits and worker restarts (LC-S2-R1) | merged (disabled) | Cancellation and restart policy landed in #839. |
+| M1 | Platform lifecycle proofs (LC-S2-P) | merged (disabled) | PW0–PW3 added the Windows CI lane, private filesystem, child lifecycle and PostgreSQL proof (#829, #830, #831, #834). PL1–PL2 added the four Unix rows (#838, #841). Later work added native Windows lint (#921), ran the CI result checker locally (#945), expanded failure classification (#1070), reduced package test cost (#966), and adjusted package and job time limits (#960, #1045, #1092, #1096, #1105). |
+| M1 | Port-collision recovery (FLAKE-11F) | merged (disabled) | Bounded reallocation for an address lost between selection and bind landed in #893. |
+| M1 | Checked reads and writes (LC-READERS) | merged | Checked opens cover the manifest and journal, private records, directory operations, readiness, journal append and child logs (#1017, #1020, #1026, #1027, #1030, #1032). #1033 distinguishes a missing file from a non-directory ancestor on Windows. Windows private atomic publications retry transient sharing failures, first in service-lease and boot-record publication and then in the common writer (#912, #983, #984). |
+| M1 | Linux file leases and cancellation (LC-LEASE) | merged | #1061 passed the operation context through checkpoint create, inspect and delete while preserving their independently bounded Linux file-lease wait; repair-journal uses its live operation context for the lock and manifest reads (#1103). Bounded waits reach openers, writes, locks and journals (#1035, #1046, #1049, #1053), checkpoints and record readers (#1061, #1063, #1068, #1073), service operations and PostgreSQL boot binding (#1077, #1078, #1081, #1082, #1084, #1086, #1087, #1091, #1093, #1097). The host answers control requests while work is in flight (#1065). |
+| M1 | Private-file identity and tree validation | merged | LC-IDPIN-1 pins file identity (#950), FLAKE-63 and FLAKE-63B retry concurrent tree walks (#1051, #1052), and LC-TREEWALK-F1 distinguishes an object that disappeared (#1058). |
+| M1 | Package source contracts (LC-CONTRACT) | merged | The reader, writer and removal inventories and their cost fix landed in #1036, #1047 and #1050. #1104 reduced the cost of the separate lease source contract. |
+| M1 | Owner port-churn acceptance | owner receipt owed | FLAKE-11F has deterministic fixture proof, and #893 reports passing owner-run port-churn rounds on its candidate. The FLAKE-11F progress row still lists formal native acceptance as pending. |
+| M1 | Supported lifecycle integration | in progress | The five CI rows prove the disposable lifecycle (#834, #838, #841). Integrating it into the supported product remains open. The platform and session receipts are counted under M3 (#857, #907). |
+| M2 | Local connection routing (LC-S3) | merged (explicit CLI) | The shipped account route commands show, set or clear a named account's local connection route for CLI, MCP and hook clients (#825). |
+| M2 | Account-console route (LC-S4) | merged (explicit CLI) | The account console can use the explicit route without hosted directory discovery (#826). |
+| M2 | Offline console proof (B1-CONSOLE) | merged (fixture proof) | Hermetic composition exercises the routed console (#892). |
+| M2 | Offline data reads (B1-READ) | merged (fixture proof) | Routed transcript, memory, fact, reference and curation reads have composition tests (#895). |
+| M2 | Offline messaging and delegation (B1-MESSAGE) | merged (fixture proof) | Local message and delegation workflows have composition tests (#896). |
+| M2 | Standalone account bootstrap and policy | proposed | M0b records the design. Complete standalone authority and operator bootstrap remain M2 gates (#891). |
+| M2 | Full offline operation inventory and lifecycle integration | proposed | The B1 proofs cover selected operations. M2 still requires its complete offline inventory, restart and concurrency checks, identity-safe route changes and retrieval comparison. Hooks adopt the route per event and running MCP clients adopt it after restart (#825). |
+| M3 | Native service adapters and control (LC-S7A / LC-S7C) | merged (dark) | systemd and launchd (#850, #872, #899), Windows transport, child shutdown and per-user logon-task adapter (#873, #887, #907). Windows shutdown preserves the lost-acknowledgment deadline (#931). Service control settles a completed ordinary command before replying (#970) and waits up to the response budget for handlers before removing the endpoint, recording an incomplete drain on timeout (#976). |
+| M3 | Component trust, channel ownership and private generations (LC-S7B / LC-S7D0) | merged (dark) | Verifier, bootstraps, receipts and handoff (#855, #860, #865), private Windows trust-record seam and generation preparation, seal and verification (#897, #930, #939, #943). |
+| M3 | Update record and maintenance-fence enforcement (LC-S7D1) | merged (dark) | #941, #949 and #951 define and validate the fence. #946 and #947 cover lifecycle and publication, #952 fixture cleanup, #954 transitions, and #956 and #962 the host and status. #963, #965 and #975 fence native adapter mutations. #978 pins systemd unit removal order under both locks, and #967 restores running intent before the native service proof reinstalls the registration. |
+| M3 | Retained-data removal and reinstall (LC-S7D2A–D) | merged (dark) | Ordinary removal keeps data (#977, #981). On Unix, #980 syncs the parent directory when publishing a new journal or private directory; Windows flushes journal file data and skips the directory sync. Exact same-build reinstall verifies identity before clearing the removal marker (#982). Failed and repaired reinstalls have rollback fixtures (#1009). |
+| M3 | Cold checkpoint storage and proof (LC-S7D2E–F) | merged (used by the CLI on main) | The recovery boundary, inventory, witness, native proof, copy retry and control-runner test landed in #986, #988, #989, #990 and #992. #993 clears stale configuration temporaries that can prevent checkpointing. Inspection, diagnoses, journal settlement and held-root deletion followed (#998, #1001, #1002, #1015, #1018). #1029 wired the API to the CLI. |
+| M3 | Restore-drill verification, record and rollback compatibility (LC-S7D2G) | merged (dark) | Offline integrity and compatibility decisions (#1007), drill listing and held-root deletion (#1011, #1013, #1014, #1023). |
+| M3 | Restore-drill storage admission and reservation (LC-S7D2G4) | merged (dark) | Estimate and volume identity (#1034), Linux allocation proof (#1037), Windows handle-relative creation and reservation primitives (#1039, #1043, #1048), reservation, record and discard (#1054). |
+| M3 | Service-host removal and endpoint identity (LC-HOST-REMOVE-STOP / LC-HOST-ENDPOINT) | merged (dark) | Removal waits for a deferred stop (#1067), and the developer harness waits out a busy host on start, stop and health (#1072). A guarded Windows read (#1074), discovery bound to one listener start (#1075) and one fault for repeated refusals of the same stop (#1076) followed. |
+| M3 | Linux arm64 reboot and login (LC-S7A-R) | owner receipt retained | The driver landed in #856. #857 records the systemd owner run on a disposable arm64 VM. |
+| M3 | Checkpoint create, inspect and delete (LC-S7D2F) | merged (opt-in CLI on main; in no tagged release) | CI command checks, disconnected handler, adapter and signal context (#1003, #1008, #1012, #1016, #1019, #1022). #1029 exposed the three verbs. A refused mutation avoids early lock creation (#1031). |
+| M3 | Checkpoint traversal and receipts (LC-CKPT-WALK / LC-CKPT-RECEIPT) | merged (opt-in CLI on main; in no tagged release) | On Linux and macOS, checkpoint creation verifies its copy through the held recovery directory; checkpoint listing, deletion and failed-create discard also use that directory (#1057, #1060, #1062, #1064, #1066, #1079). An unreadable witness makes inspection refuse instead of guessing (#1038). A failed create preserves its cleanup outcome when a second storage error follows (#1069). |
+| M3 | Checkpoint journal repair and inspect hint (LC-CKPT-TORN-JOURNAL) | merged (opt-in CLI on main; in no tagged release) | Internal repair and append barriers (#1080, #1083, #1085, #1098, #1102). #1103 added repair-journal to the CLI on main. Inspect can identify a repairable tail (#1106, #1108). CI requires the checkpoint command tests (#1111). |
+| M3 | Windows 11 PW4 and native session/isolation receipts | owner receipt owed | #834, #872 and #907 supply native CI evidence. PW4, the remaining reboot/login/logout, two-user and sleep/resume receipts remain owner gates. #857 covers one Linux arm64 VM. |
+| M3 | Minimum OS and platform resource budgets (D8) | owner receipt owed | #828 records the decision. The native CI matrix (#834, #838, #841) does not establish the acceptance floors. |
+| M3 | Native installer channels, signing custody and activation | proposed | The S7-F1/F2 channel and custody decisions are recorded. Their rollout gates remain founder-keyed. Dark verifier, handoff and private Windows generations are on main (#855, #860, #865, #939). |
+| M3 | Coordinated update and rollback execution | proposed | Dark fence enforcement, retained reinstall and the rollback compatibility decision are on main (#946, #975, #982, #1007). Executable update, including forward migration and custody-loss recovery, remains open. |
+| M3 | Restore-drill execution and restore verification | proposed | Main contains internal verification, reservation and discard routines (#1007, #1054); no command executes the drill. Running the drill and proving a restore remain open. |
+| M4 | Sync model and failure harness (LC-S5) | merged (dark) | Scheduler and fixture model, identity and capture, compound publication, deletion, accounting and transition models (#843, #844, #845, #846). #848 completes the model allocations. |
+| M4 | Runtime evidence and sync schema (LC-S6A/B) | merged (explicit server and worker selection; managed sync dark) | Executable evidence records and the separate sync migration namespace landed in #848 and #861. |
+| M4 | Writer capture and principal checks (LC-S6C1/C2a) | merged (dark) | Guard migration and PostgreSQL capability evidence (#869, #875). |
+| M4 | Mixed old/new executable proof (LC-S6C2b) | merged (default-off proof profile; managed sync dark) | The pinned predecessor profile merged in #901. #903 retained five identity-bound capability results. |
+| M4 | Fresh installer principals (LC-S6C3) | merged (dark) | Explicitly selected fresh installations can provision separate principals (#908). The broader M4 gate remains open. |
+| M4 | Fresh installer principal receipt | owner receipt owed | The topology landed in #908. Its installer capability remains NOT_RUN in the committed runtime results. |
+| M4 | Complete writer and capture acceptance | in progress | Five mixed-executable capabilities have retained results (#903). The remaining writer/capture matrix still gates M4. |
+| M4 | Existing one-role conversion and recovery (LC-S6C4) | proposed | The fresh-install path in #908 leaves this gate open. |
+| M4 | Application accounting (LC-S6D) | proposed | Model allocations landed in #845 and #848. Production application accounting proof remains open. |
+| M4 | Movement (LC-S6E) | proposed | The separate schema and guarded capture landed in #861 and #869. M4 still requires its movement proof. |
+| M4 | Recovery and independent restore witness (LC-S6F) | proposed | M4 still requires native restore evidence and F3/D9. The component rollback decision in #1007 serves M3. |
+| M5 | Device enrollment and policy negotiation | proposed | M5 requires least-privilege enrollment and destination policy (#818, #837). |
+| M5 | Capture barrier and capacity admission | proposed | M5 depends on complete M4 writer evidence and both directions of admission (#837, #842). |
+| M5 | Consistent snapshot and resumable bootstrap | proposed | Includes the read replica, both populated bootstrap directions and the transition watermark (#818, #837). |
+| M5 | Request inspection and disconnect/re-enroll | proposed | Includes authority-aware read projection, revocation and expired cursors (#818, #837). |
+| M6 | Transcript writes | proposed | M6 transcript domain row (#765) and synchronization rules (#837). |
+| M6 | Memories and facts | proposed | M6 identity, version and tombstone row (#765) and synchronization rules (#837). |
+| M6 | Message workflows | proposed | M6 compound operation and authority row (#818, #837). |
+| M6 | Curation | proposed | M6 curation authority and lease row (#765) and synchronization rules (#837). |
+| M6 | Avatars and remaining declared domains | proposed | M6 revision, exclusion and deletion row (#765) and synchronization rules (#837). |
+| M7 | Connected message delivery and email authority | proposed | M7 connected authority and hosted-delivery gate (#818, #837). |
+| M7 | Connected secrets and TOTP | proposed | M7 key lifecycle and custody gate (#818, #837). |
+| M7 | Populated-account adoption, join and return to local use | proposed | M7 acceptance includes continuity, planned disconnect and unplanned downgrade (#818, #821). |
+| M7 | Revocation, capacity and accounting | proposed | M7 requires access reconciliation, offline oversized-account behavior and product accounting (#818, #837). |
+| M8 | Reporting disclosure and receiving service | proposed | M8 requires the field and retention decisions and a receiver with an accountable owner (#818, #821). |
+| M8 | Independent bounded reporting | proposed | M8 requires bounded reporting queues and continued local use during reporting failures (#765). |
+| M8 | Status and capability visibility | proposed | M8 specifies status visibility and contextual upgrade information (#765), with dependencies for local and connected states refined in #821. |
+| M9 | Cohort rollout and shadow comparison | proposed | M9 starts with synthetic accounts and explicitly enrolled machines, limits read comparisons to authorized isolated data, and records each cohort's owner, exact versions, enabled operations, evidence location, rollback procedure and next review point (#765). |
+| M9 | Pause, recovery and stop-sync | proposed | M9 requires an exercisable stop and recovery path preserving local access (#765). |
+| M9 | Support and default-change gate | proposed | Includes populated-account transition evidence, supported-platform receipts and the existing free-user transition decision (#818, #821). |
+
+### Evidence from individual slices
 
 LC-S6B implements the first production sync schema in a separate embedded
 `internal/store/sync_migrations/` namespace with its own Goose version table.
@@ -1037,9 +1145,8 @@ The versioned sync extension includes every portable evidence stream, including
 empty streams; live capability/admission/capture state is excluded and cannot
 confer authority after import. Finalization and account purge refuse until E/F
 supply retained floors, successor publication and terminal denial. Budgets are
-explicit and empty by default. LC-S6B merged #861; LC-S6C1 merged #869
-(guards, admission, seal and activation); C2b follows the answered F2/F4
-decisions below. This establishes
+explicit and empty by default. LC-S6B (#861) and LC-S6C1 (#869) merged the schema, guards, admission, seal and activation; C2b's
+later five mixed-executable results cover H34/H36/H43 (#901, #903). The registry work here establishes
 the H47 registry component only, not movement completion, sync activation or
 M4 acceptance.
 
@@ -1055,10 +1162,12 @@ against a capture-active account refuses until D supplies its admitted adapter.
 Hosted and unselected-local behavior remains unchanged. The seven C1 capability
 records are scoped to single-executable PostgreSQL experiments; prepared
 transactions remain NOT_RUN when the server reports `max_prepared_transactions=0`.
-All H obligation statuses remain NOT_RUN/SCAFFOLD_ONLY. C2a subsequently added
-the principal boundary and scoped disposable-cluster CI evidence; C2b's mixed
-executables and capture-proof worker profile, C3's installer conversion and D–F
-remain required before capture or M4 acceptance.
+All H obligation statuses remain NOT_RUN/SCAFFOLD_ONLY. C2a supplied the scoped disposable-cluster principal boundary (#875), C2b supplied
+CI mixed-executable evidence for five allocations (#901, #903), and C3 supplied the
+fresh-install principal topology (#908). Its committed installer capability remains
+NOT_RUN. Before capture or M4 acceptance: complete the remaining worker-capture and
+mixed-executable proof, obtain the five native C3 installer receipts, complete C4 conversion and
+recovery, and prove D application/accounting, E movement and F recovery.
 
 LC-S6C2a adds sync migration 0003 and typed principal preflight, protected
 admission/touch/seal/finalization functions, control-table DML revocation,
@@ -1080,9 +1189,9 @@ close M4. LC-S6C4 owns conversion and recovery of existing one-role installation
 The owner-only test seam retains the C1 regression matrix and permits the
 protected-function path to be checked without making the shared database a
 principal-isolation receipt. Everything remains local-only, explicitly selected,
-default-off and dark. F2/F4 authorize C2b's later immutable predecessor and worker
-proof profile; neither ships here, and all H obligations remain
-NOT_RUN/SCAFFOLD_ONLY.
+default-off and dark. C2a shipped neither feature: C2b implemented F2's pinned predecessor server and worker and
+F4's default-off worker proof profile (#901), and its reviewed CI evidence promoted five capability
+allocations (#903). All H obligations remain NOT_RUN/SCAFFOLD_ONLY.
 
 
 LC-S6C2b pins the immutable sync-schema-1 predecessor `2f1c1943` in the
@@ -1118,8 +1227,9 @@ require `guard_cause_exact`; these per-job qualifications do not claim an
 unobserved exact guard cause. The owner recorded the identity from post-merge
 run 42407817035 (artifact `capture-mixed-evidence`, 2026-11-07) in the repository
 runtime results. The five allocations are PASS with evidence class
-`mixed_binaries`; H34/H36/H43 gain only these capability rows. Acceptance of C
-still needs C3's installer conversion, with D–F separate. This evidence promotion
+`mixed_binaries`; H34/H36/H43 gain only these capability rows. These five allocations leave C3's installer receipt, existing-installation
+conversion, D–F and M4 acceptance open. The selected fresh-install topology itself
+merged in C3 (#908). This evidence promotion
 changed no production behavior.
 
 LC-S7A adds an explicitly selected local foreground host and a per-user Linux
@@ -1135,15 +1245,16 @@ by explicit local `service install`, and extends the same native proof to both
 macOS CI rows: registration, same-boot host restart, authenticated write
 persistence and exact removal. Missing GUI/user-manager capability records
 `NOT_RUN service_manager_unavailable` and exercises foreground persistence.
-Hermetic fakes establish rendering and refusal behavior. The owner follow-up
-for launchd is to consult `print-disabled` before `launchctl enable`: enabling
-leaves a harmless persistent per-label override in the gui domain listing after
+Hermetic fakes establish rendering and refusal behavior. Since #899, launchd
+Apply consults `print-disabled` and enables only an explicitly disabled label; enabling
+can leave a harmless persistent per-label override in the gui domain listing after
 removal. `KeepAlive=false` leaves restart supervision to the
 host; the durable desired-state fence keeps explicit `service stop` stopped.
-Availability after reboot means after the owning user's login. Windows C2a2/C2b,
-two-user, macOS reboot/login, logout, sleep/resume and minimum-OS receipts remain
-owed; this adds no channel installer, resource-budget acceptance or hosted
-default change, and empty `WITSELF_RUNTIME` remains hosted. The separate Linux
+Availability after reboot means after the owning user's login. macOS minimum-OS, logout/login, sleep/resume, reboot, two-user and resource-budget
+receipts remain owed. C2a2 added the Windows child shutdown channel (#887) and C2b
+added its opt-in task adapter (#907). The manager and owner receipts remain
+separate. Hosted startup remains the default with an empty WITSELF_RUNTIME. This
+service proof adds no installer change. The separate Linux
 arm64 owner reboot receipt was recorded 2026-10-30 (M3 row above); see
 [service-reboot-receipt.md](service-reboot-receipt.md).
 
@@ -1163,7 +1274,7 @@ adapter, and two-user/reboot/login/sleep/Fast-Startup and minimum-OS receipts re
 owed. Empty `WITSELF_RUNTIME` remains hosted.
 RECEIPT-1 pins one shutdown receipt per successful stop helper call and two for the synthetic two-host proof, with CI projecting at most four validated receipts per package from a passing native service proof.
 
-| LC-S7 | Codex GPT-6 Astra (B3 implementer); Fable (integration owner) | LC-S7B3 merged #865: channel receipts/adapters, private payload generations, handoff journal, protected activation (dark); two executable coverage reviews and one fix pass (a lexical ownership-overlap check that could claim a case alias of a package-owned path was replaced by observed file identity; 14/14 mutations killed) | [component-set trust v1](component-set-trust.md#channel-ownership-and-payload-handoff) | hermetic ownership, generation and handoff checks; B1/B2 corpus unchanged; native evidence remains separate | LC-S7D supervisor execution protection and update flow; Windows ACL persistence/MSI; production signing custody | LC-S7D supervisor integration; LC-S7C adapters |
+| LC-S7 | Codex GPT-6 Astra (B3 implementer); Fable (integration owner) | LC-S7B3 merged #865: channel receipts/adapters, private payload generations, handoff journal, protected activation (dark); two executable coverage reviews and one fix pass (a lexical ownership-overlap check that could claim a case alias of a package-owned path was replaced by observed file identity; 14/14 mutations killed) | [component-set trust v1](component-set-trust.md#channel-ownership-and-payload-handoff) | hermetic ownership, generation and handoff checks; B1/B2 corpus unchanged; native evidence remains separate | LC-S7D supervisor execution protection and update flow; Windows ACL persistence/MSI; production signing custody | LC-S7A supplied the systemd adapter (#850), and LC-S7C supplied launchd (#872) and the Windows logon-task adapter (#907). Supervisor integration of protected execution and update/restore acceptance remain open. |
 
 LC-S7C2a2 adds a typed local-only child shutdown descriptor and a private pipe
 per child incarnation. A suspended launch publishes the descriptor; the child
@@ -1176,8 +1287,9 @@ result. One 75-second tree budget includes PostgreSQL's ordinary stop. Authentic
 `exit-host` separates acceptance from observed host/lease exit, and removal persists
 stopped intent before requesting it. Windows synthetic tests and the native row
 require `PASS service_shutdown_channel`; native execution is still the owner's CI
-receipt. Hosted startup remains unselected, and C2b task registration plus the
-two-user/reboot/sleep receipts remain outstanding.
+receipt. The dark task-registration adapter merged in C2b (#907). The native manager
+registration receipt and the reboot, startup, sleep and two-user owner receipts
+remain outstanding. Hosted startup remains the default and does not select the Windows child shutdown channel.
 
 LC-S7C2b adds the dark, explicitly selected `windows-logon-task` adapter and a
 `task-host --runtime=local` entry that reopens existing installation authority.
@@ -1197,16 +1309,18 @@ XML and fake-manager proofs are not native acceptance. Reboot/login, A/B users,
 sleep/resume and Windows 11 minimum-OS evidence remain owner receipts.
 
 LC-S7D1A adds private journal-authoritative update-record and maintenance-fence
-foundations only. No enforcement site is wired, no public update or repair path
-reaches these helpers, and no shipped command can start or resume an update.
+foundations only. The fence now governs lifecycle admission (#946), service publication and
+work-enabling transitions (#947, #954), host scheduling and status (#956, #962),
+and native adapter mutations (#963, #965, #975). Executable update, update repair
+and a public update start/resume command remain open.
 There is no supported operation that clears a maintenance fence. Manual deletion
-is never a safe recovery procedure. D1B owns enforcement with legacy-path parity
-proofs; executable update is a later unit. The intent-creation helper is withheld
+is never a safe recovery procedure. D1B supplied enforcement and legacy-path coverage (#946, #954, #962, #975, #978).
+Executable update requires separate proofs. The intent-creation helper is withheld
 because legacy manifests cannot authenticate component-set identity. Retained
 record helpers require pre-existing private intent and matching immutable
-metadata; they do not provide executable recovery. Manifest generation fields
-are deferred to the enforcement unit; both the shipped reader and the predecessor
-reject manifests carrying `active_generation` or `maintenance_generation`.
+metadata; they do not provide executable recovery. D1A deferred the manifest generation fields to the enforcement unit. D1B enforced admissions without adding them, so that part of its assignment remains open. The shipped
+and predecessor readers reject manifests carrying `active_generation` or
+`maintenance_generation`.
 The shipped reader and predecessor also reject journals carrying `update_id` or
 an update operation; a downgrade does not resume an update.
 
@@ -1214,8 +1328,9 @@ The hosted dependency boundary forbids a localcell trust import. Authenticated
 installation/channel identity, a safe complete-stage discard API and migration
 lock/process observations remain prerequisites. ACK/quiesce, migration,
 activation, authenticated health, commit and native update receipts remain
-pending. D2 still owns recovery points, rollback, restore and retained-data
-reinstall; D9 remains pending. These foundations do not claim M4/M5 completion
+pending. D2 still owns rollback and restore; its same-build retained-data reinstall (#982) and
+cold recovery points with explicit checkpoint commands on main (#1029) have landed. D9 remains a
+separate founder decision. These foundations do not claim M4/M5 completion
 or a supported offering.
 
 LC-S7D2A bounds ordinary removal to a verified stop and durable launch refusal.
@@ -1224,15 +1339,17 @@ the entire journal, payload/trust/service recovery material and temporary
 spool/tmp/log files. The omitted-when-false `removal_retained` marker makes Start
 refuse before any journal record, credential read or launch (only its operation
 lock may be created first) and independently refuses service PostgreSQL boot;
-retained roots are not adopted by Install,
-and reinstall remains unsupported. Current journals close runtime cleanup and
+retained roots are not adopted by Install.
+D2A supplied no reinstall; D2D later added the explicit identity-exact, same-build `Reinstall` (#982). Current journals close runtime cleanup and
 the remove operation before the manifest checkpoint clears. Repair settles only
 the surviving obligation, without inventing missing credentials or history,
 replaying purge intent, or duplicating completion after a crash. Only a current
 explicit purge authorizes deletion of the existing owned cleanup targets; no
 extra trust or payload roots are added. Temporary-file retention makes no durable
-pending-work guarantee. Reinstall, executable update, restore, D9 and native
-five-platform acceptance remain pending; this is no M4/M5 completion claim.
+pending-work guarantee. Same-build retained-data reinstall merged in #982, with a native lifecycle proof
+and retained-state tests (#1009). Executable update, native restore, D9
+and the remaining five-platform acceptance evidence are pending. M4 and M5 make no
+completion claim.
 
 LC-S7D2D adds one dark lifecycle operation, `Reinstall`, that readmits exactly
 the installation an ordinary removal retained. The caller names the installation
@@ -1262,12 +1379,13 @@ so the cell is readmitted exactly when that final publication was durable. No
 credential is created, rotated or deleted; nothing is migrated, converted,
 purged or deleted, and each layout stays as it is. A running desired state
 recorded while the cell was removed takes effect after readmission, as after any
-Repair. Forward migration on reinstall, custody-loss recovery, checkpoints,
-rollback, restore and D9 remain pending; until D1 and D2.1 exist, a different
-build refuses with `local_reinstall_version_mismatch` and the data stays
-retained. This is no M4/M5 completion or supported-offering claim.
+Repair. Forward migration on reinstall, restore, rollback and custody-loss recovery remain
+pending; D9 (an independent witness or copy that survives whole-host loss) separately awaits
+the founder's decision. Main wires cold checkpoints into the CLI (#1029) and contains the dark
+verifier and rollback compatibility decision (#1007). Until D1 and D2.1 exist, a different build
+refuses with `local_reinstall_version_mismatch` and the data stays retained. This is no M4/M5 completion or supported-offering claim.
 
-LC-S7D2E0, LC-S7D2E1 and LC-S7D2E2 add cold checkpoints; the released
+LC-S7D2E0, LC-S7D2E1 and LC-S7D2E2 add cold checkpoints; on main
 `witself local checkpoint create|inspect|delete` reaches them, opt-in per call,
 and [`repair-journal`](../../cli-command-surface.md#settling-a-torn-checkpoint-journal) can discard an eligible suffix with explicit consent.
 A successful `inspect` can return `next_action=repair_checkpoint_journal` and
@@ -1289,12 +1407,13 @@ most two complete checkpoints are kept, and a new one starts only when free spac
 is at least 2·S + 1 GiB, where S is the estimated size of the copy and the second
 S reserves the drill's space. Only `DeleteCheckpoint` naming one exact identifier
 deletes a checkpoint; purge, removal, `Reinstall` and Repair keep checkpoints. A
-checkpoint holds all data and every password, survives purge, and stays
-unverified until the D2.1-b2 drill: complete means that the writer finished, not
+checkpoint holds all data and every password, survives purge, and is not proven
+restorable until the D2.1-b2 drill: complete means that the writer finished, not
 that the data was verified. The inventory and witness record digests that a
 later check can use to detect accidental corruption or truncation, not a
-same-user rewrite. Nothing verifies a kept checkpoint yet, and `Inspect` can list
-a damaged one as complete. Windows transient refusals while publishing a
+same-user rewrite. A dark offline verifier can recheck a retained checkpoint (#1007). On main,
+inspect lists witnesses without running that verifier, so a damaged checkpoint
+may still be listed as complete (#1029). Windows transient refusals while publishing a
 copied file or reopening it for re-hashing use the shared 2 s retry budget and
 25–200 ms backoff, bounded also by 10 s plus 100 ms per planned file in cumulative
 requested sleep and by context cancellation. Other failures remain single
@@ -1315,10 +1434,12 @@ passwords, which count toward the limit. W1 uses synthetic files written by a
 restricted-token child with real inherited ACLs; real PostgreSQL files are
 copied on Windows only by the
 native proof. LC-S7D2E2 requires that PostgreSQL 16 proof,
-`TestRealLifecycle/Checkpoint`, on all five CI rows, and the released command's
-proof, `TestRealLifecycle/CheckpointCommand`, is required on all five too. Drill, restore, rollback,
-update wiring and D9 remain pending; this is no M4/M5 completion or
-supported-offering claim.
+`TestRealLifecycle/Checkpoint`, on all five CI rows, and the command's
+proof, `TestRealLifecycle/CheckpointCommand`, is required on all five too. The offline verifier, drill record and rollback compatibility decision (#1007),
+held-root drill listing and deletion (#1011, #1013), and storage admission and
+reservation (#1034, #1037, #1048, #1054) are dark. The executable restore drill,
+rollback, update wiring and D9 remain pending. M4, M5 and the supported offering
+retain their completion gates.
 
 LC-S7B1 supplies the frozen component-set format, offline Go verification,
 fixture vectors and manifest tooling. LC-S7B2 adds explicitly selected shell and
@@ -1329,7 +1450,10 @@ receipts and observe/preflight adapters, four bounded private payload generation
 persisted acquisition authority, a separate lifecycle handoff journal, and an
 activation receipt with a harness-only launch identity check. The previous
 active generation is retained; unknown process visibility refuses retirement.
-Windows private persistence requires a future ACL adapter. A pathname check
+The trust-record I/O seam merged with the public Windows refusals retained (#897).
+Separate dark Windows work prepared private generations and added the root seal,
+fresh verification and read-only sessions (#930, #939, #943). Windows trust-record
+persistence remains open. A pathname check
 does not atomically bind a later execution: LC-S7D still owns supervisor wiring,
 execution protection and update/restore acceptance. No production root, manifest
 publication, release-pipeline change or MSI build is introduced. S7-F1 follow-up
@@ -1414,9 +1538,9 @@ production archive policies and unknown production accounting counts remain
 unreviewed inventory. The disconnected baseline includes nonempty local capture.
 No production caller, migration, endpoint or default is activated, and no
 cross-store apply adapter is installed. All fixture schemas, including W, share
-one host and database failure domain. M4 still owes real writer/role isolation,
-mixed binaries, cross-store apply, native restore, full movement and independent
-witness proofs. All four slices are merged; failure-harness scaffolding is not
+one host and database failure domain. C2b supplied five mixed-binary capability results (#901, #903). M4 still owes the
+remaining real writer-role isolation, mixed-version, native restore, cross-store
+apply, full movement and independent witness proofs. All four slices are merged; failure-harness scaffolding is not
 synchronization and does not close M4.
 
 LC-S6A completes the deferred H03 legacy projection backfill and H05 ordered
@@ -1427,9 +1551,9 @@ distinguish fixture, real PostgreSQL, mixed binaries, native lifecycle and
 independent failure-domain evidence. No obligation's runtime status changes in
 this slice: the v1 scaffold inventory retains `NOT_RUN` and `SCAFFOLD_ONLY`, and
 capability evidence cannot promote those fields without a separate explicit,
-reviewed promotion step. LC-S6A activates no production behavior. B #861, C1 #869 and C2a #875 have
-subsequently merged selected-local foundations; C2b, C3 and D/E/F remain open,
-with the runtime and M4 acceptance gates unchanged.
+reviewed promotion step. LC-S6A activates no production behavior. B (#861), C1 (#869), C2a (#875), C2b (#901, #903) and C3 (#908) have merged as
+selected-local foundations. C3's installer receipt and C4–F remain open. The M4
+runtime acceptance gates are unchanged.
 
 ## Founder decisions (answered)
 
