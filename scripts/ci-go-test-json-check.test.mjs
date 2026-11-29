@@ -2003,6 +2003,28 @@ test('explicit command package requires a complete non-skipped proof', async () 
   }
 });
 
+test('command package names each missing requirement and preserves observed results', () => {
+  const proof = stream([
+    event('start', commandPackage),
+    ...['pass', 'skip', 'fail'].flatMap(action => [
+      event('run', commandPackage, `TestFixture/${action}`), event(action, commandPackage, `TestFixture/${action}`),
+    ]),
+    event('fail', commandPackage),
+  ]);
+  const requirements = ['TestAbsent', 'TestFixture/pass', 'TestFixture/skip', 'TestFixture/fail', 'TestFixture/absent'];
+  assertFixture(script, {input: proof, args: ['--package', commandPackage, '--require', requirements.join(',')],
+    output: `package ${commandPackage} pass=1 skip=1 fail=1\nmissing ${commandPackage} TestAbsent\nmissing ${commandPackage} TestFixture/absent\n` +
+      `fail ${commandPackage} TestFixture/fail\nwhy ${commandPackage} TestFixture/fail :: (unclassified)\nskip ${commandPackage} TestFixture/skip\n`});
+});
+
+test('command package suppresses missing names for malformed requirements', () => {
+  for (const malformed of ['TestPrivate\nprivate-fixture-marker', `Test${'a'.repeat(64)}`, 'TestAbsent']) {
+    assertFixture(script, {input: stream(packageEvents(commandPackage)),
+      args: ['--package', commandPackage, '--require', `TestAbsent,${malformed}`],
+      output: `package ${commandPackage} pass=1 skip=0 fail=0\n`});
+  }
+});
+
 test('command package cannot widen default or native package coverage', async () => {
   const {expectedPackages} = await import('./ci-go-test-json-check.mjs');
   assert.deepEqual(expectedPackages, packages);
@@ -2137,6 +2159,7 @@ for (const [name, row, edits] of [
 // The closed list's second entry. Its literal also sits in an unenrolled test
 // file and in the production file beside it; each row writes the entry itself.
 const adapterFile = 'local_checkpoint_adapter_test.go';
+const windowsAdapterFile = 'local_checkpoint_adapter_windows_test.go';
 const adapterSource = 't.Fatal("adapter fixed assertion"); t.Fatalf("adapter fixed prefix: %s", value); t.Logf("adapter class: %s", value); _ = "adapted"';
 const diagnoseCommand = ['--diagnose', '--package', commandPackage, '--require', 'TestFixture'];
 
@@ -2194,26 +2217,36 @@ test('adapter test file enrollment stays inside the command package', () => {
   });
 });
 
-test('command test file list is closed at two entries', () => {
+test('command package classifies fixed Windows checkpoint adapter failures', () => {
+  for (const reason of [
+    'cannot prepare the witness sharing refusal',
+    'cannot hold the witness without read sharing',
+  ]) {
+    commandCheck(script, commandPackage, reason, reason, {file: windowsAdapterFile});
+  }
+});
+
+test('command test file list is closed at three entries', () => {
   const declarations = readFileSync(script, 'utf8').match(/^const commandTestFiles = [^\r\n]*/gm);
-  assert.deepEqual(declarations, [`const commandTestFiles = Object.freeze(['${commandFile}', '${adapterFile}']);`]);
+  assert.deepEqual(declarations, [`const commandTestFiles = Object.freeze(['${commandFile}', '${adapterFile}', '${windowsAdapterFile}']);`]);
   withAdapterSources((target, directory) => {
-    const third = 'local_checkpoint_third_test.go';
+    const unreviewed = 'local_checkpoint_unreviewed_test.go';
     writeFileSync(join(directory, adapterFile), adapterSource);
-    writeFileSync(join(directory, third), 't.Fatal("third fixed assertion"); t.Fatalf("third fixed prefix: %s", value); t.Logf("third class: %s", value); _ = "thirdword"');
+    writeFileSync(join(directory, unreviewed), 't.Fatal("unreviewed fixed assertion"); t.Fatalf("unreviewed fixed prefix: %s", value); t.Logf("unreviewed class: %s", value); _ = "unreviewed"');
     for (const message of ['command fixed assertion', 'adapter fixed assertion']) commandCheck(target, commandPackage, message, message);
-    commandCheck(target, commandPackage, ['third fixed assertion', 'third fixed prefix: private-marker', 'third class: thirdword'],
-      undefined, {file: third, args: diagnoseCommand});
+    commandCheck(target, commandPackage, ['unreviewed fixed assertion', 'unreviewed fixed prefix: private-marker', 'unreviewed class: unreviewed'],
+      undefined, {file: unreviewed, args: diagnoseCommand});
   });
 });
 
 for (const [name, row, from, to] of [
   ['M1', 'command package diagnostics cover the adapter test file', `, '${adapterFile}'`, ''],
   ['M2', 'command package diagnostics cover the adapter test file', `'${adapterFile}'`, "'local_checkpoint_adapter.go'"],
-  ['M3', 'command test file list is closed at two entries', '? commandTestFiles : readdirSync(directory)',
+  ['M3', 'command test file list is closed at three entries', '? commandTestFiles : readdirSync(directory)',
     "? readdirSync(directory).filter(file => file.endsWith('_test.go')) : readdirSync(directory)"],
   ['M4', 'adapter test file enrollment stays inside the command package', 'storeErrors : errors), ...messages',
     'storeErrors : [...errors, ...assertions.get(commandPackage)]), ...messages'],
+  ['M5', 'command test file list is closed at three entries', `, '${windowsAdapterFile}'`, ''],
 ]) {
   test(`mutation killed: adapter enrollment ${name}`, () => {
     withDiagnosticSources(target => {

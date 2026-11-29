@@ -12,7 +12,7 @@ export const expectedPackages = Object.freeze([
 
 const storePackage = 'github.com/witwave-ai/witself/internal/store';
 const commandPackage = 'github.com/witwave-ai/witself/cmd/witself';
-const commandTestFiles = Object.freeze(['local_checkpoint_command_test.go', 'local_checkpoint_adapter_test.go']);
+const commandTestFiles = Object.freeze(['local_checkpoint_command_test.go', 'local_checkpoint_adapter_test.go', 'local_checkpoint_adapter_windows_test.go']);
 const selectablePackages = Object.freeze([...expectedPackages, storePackage, commandPackage]);
 
 const terminalActions = new Set(['pass', 'skip', 'fail']);
@@ -244,8 +244,9 @@ export async function checkGoTestJSON(input, requiredTests = [], {diagnose = fal
     started: false, summary: null, summaryLine: null, tests: new Map(), why: new Map(), classes: new Map(), diagnostics: new Map(),
     timedOut: new Set(), serviceOutcomes: new Set(), managerStages: [], managerMissing: new Set(), shutdownReceipts: [], elapsed: new Map(), pass: 0, skip: 0, fail: 0,
   }]));
-  let invalid = !packageValid || requiredTests.some(name => typeof name !== 'string' || !testNamePattern.test(name) || /[a-f0-9]{64}/i.test(name)) ||
+  const invalidRequirements = requiredTests.some(name => typeof name !== 'string' || !testNamePattern.test(name) || /[a-f0-9]{64}/i.test(name)) ||
     new Set(requiredTests).size !== requiredTests.length;
+  let invalid = !packageValid || invalidRequirements;
   let failed = false;
   let pending = '';
   let firstInvalidLine = null;
@@ -449,6 +450,11 @@ export async function checkGoTestJSON(input, requiredTests = [], {diagnose = fal
       (state.tests.size === 0 || [...state.tests.values()].some(action => !terminalActions.has(action)) ||
         incompleteProof)) firstInvalidLine = maskedDiagnostic(state.summaryLine, 120);
     lines.push(`package ${name} pass=${state.pass} skip=${state.skip} fail=${state.fail}`);
+    if (name === commandPackage && !invalidRequirements) {
+      for (const testName of requiredTests) {
+        if (!state.tests.has(testName)) lines.push(`missing ${name} ${testName}`);
+      }
+    }
     for (const missing of [...state.managerMissing].sort()) lines.push(`capability ${name} ${serviceProofTest} :: ${missing}`);
     for (const stage of state.managerStages) if (serviceManagerStages.includes(stage)) lines.push(`receipt ${name} ${serviceProofTest} :: PASS service_manager_stage=${stage}`);
     for (const outcome of [...state.serviceOutcomes].sort()) lines.push(`capability ${name} ${serviceProofTest} :: ${outcome}`);

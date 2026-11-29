@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import test from 'node:test';
 import {assertGate} from './ci-product-gate.mjs';
@@ -150,10 +150,473 @@ function assertDocsJob(job) {
   assert.equal(checks[0]['continue-on-error'], undefined);
 }
 
-const checkpointRequired = 'TestLocalCheckpointSelection,TestLocalCheckpointSelection/absent,TestLocalCheckpointSelection/unknown,TestLocalCheckpointSelection/explicit,TestLocalCheckpointArguments,TestLocalCheckpointArguments/relative-root,TestLocalCheckpointArguments/wrong-verb-flag,TestLocalCheckpointArguments/missing-consent,TestLocalCheckpointArguments/exact-id,TestLocalCheckpointOutput,TestLocalCheckpointOutput/raw-error,TestLocalCheckpointOutput/metadata,TestLocalCheckpointOutput/partial-observation,TestLocalCheckpointErrorObservation,TestLocalCheckpointErrorObservation/witness-survives,TestLocalCheckpointErrorObservation/post-busy,TestLocalCheckpointErrorObservation/concurrent-change,TestLocalCheckpointNeverStopsOrRepairs,TestLocalCheckpointNeverStopsOrRepairs/recorder,TestLocalCheckpointNeverStopsOrRepairs/source-contract,TestLocalCheckpointAdapter,TestLocalCheckpointAdapter/disabled-direct,TestLocalCheckpointAdapter/create,TestLocalCheckpointAdapter/inspect,TestLocalCheckpointAdapter/exact-delete,TestLocalCheckpointAdapter/error-after-witness,TestLocalCheckpointAdapter/busy,TestLocalCheckpointAdapter/maintenance,TestLocalCheckpointAdapter/lockless,TestLocalCheckpointAdapter/never-cell-layout,TestLocalCheckpointAdapter/witness,TestLocalCheckpointSignal,TestLocalCheckpointSignal/create,TestLocalCheckpointSignal/delete,TestLocalCheckpointSignal/inspect,TestLocalCheckpointSignal/second-exits,TestLocalCheckpointDispatch,TestLocalCheckpointDispatch/disabled,TestLocalCheckpointDispatch/enabled';
-const checkpointTest = "go test -json ./cmd/witself -run '^TestLocalCheckpoint' -count=1 -timeout=10m";
-const checkpointCheck = `node scripts/ci-go-test-json-check.mjs --package github.com/witwave-ai/witself/cmd/witself --require ${checkpointRequired}`;
 const checkpointStage = 'Test Local Checkpoint command and require complete results';
+const checkpointTest = "go test -json ./cmd/witself -run '^TestLocalCheckpoint' -count=1 -timeout=10m";
+const checkpointPlatforms = {
+  'linux-x64': ['linux', 'amd64'], 'linux-arm64': ['linux', 'arm64'],
+  'macos-intel': ['darwin', 'amd64'], 'macos-arm64': ['darwin', 'arm64'],
+};
+
+function checkpointRows(ci) {
+  const unix = ci.jobs['localcell-unix'].strategy.matrix.include.map(({platform}) => {
+    assert.ok(Object.hasOwn(checkpointPlatforms, platform), `Unknown checkpoint CI platform ${platform}`);
+    return ['localcell-unix', ...checkpointPlatforms[platform]];
+  });
+  return [['localcell-windows', 'windows', 'amd64'], ...unix];
+}
+
+function checkpointRequired(ci, job) {
+  const step = ci.jobs[job].steps.find(step => step.name === checkpointStage);
+  const match = / --require (\S+)(?=\s|$)/u.exec(step?.run);
+  assert.ok(match, `${job} is missing the checkpoint --require argument`);
+  return match[1].split(',');
+}
+
+function checkpointCheck(job) {
+  const required = checkpointRequired(workflows['ci.yml'], job).join(',');
+  return `node scripts/ci-go-test-json-check.mjs --package github.com/witwave-ai/witself/cmd/witself --require ${required}`;
+}
+
+// The changes jobs that run this file set up Node and no Go, so which test
+// files a CI row builds is decided from the sources alone, the way go/build
+// decides it: the file name's system and architecture suffix and the one
+// //go:build line before the package clause. Go's own lists (internal/syslist,
+// Go 1.27) name the systems, the Unix systems and the architectures; a suffix
+// or a term naming one of them constrains a file even where no CI row uses it.
+const goSystems = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'js', 'linux', 'nacl', 'netbsd', 'openbsd', 'plan9', 'solaris', 'wasip1', 'windows', 'zos']);
+const goUnixSystems = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'linux', 'netbsd', 'openbsd', 'solaris']);
+const goArchitectures = new Set(['386', 'amd64', 'amd64p32', 'arm', 'armbe', 'arm64', 'arm64be', 'loong64', 'mips', 'mipsle', 'mips64', 'mips64le', 'mips64p32', 'mips64p32le', 'ppc', 'ppc64', 'ppc64le', 'riscv', 'riscv64', 's390', 's390x', 'sparc', 'sparc64', 'wasm']);
+
+// Go ignores the name from its first dot on and up to its first underscore;
+// then a final _GOOS_GOARCH, _GOOS or _GOARCH (before _test) must match the
+// row, and any other final element (_other, _unix) means nothing.
+function checkpointSuffixBuilds(file, goos, goarch) {
+  const parts = file.split('.')[0].split('_').slice(1);
+  if (parts.at(-1) === 'test') parts.pop();
+  const [system, architecture] = parts.length >= 2 ? parts.slice(-2) : [];
+  if (goSystems.has(system) && goArchitectures.has(architecture)) return system === goos && architecture === goarch;
+  const last = parts.at(-1);
+  if (goSystems.has(last)) return last === goos;
+  return !goArchitectures.has(last) || last === goarch;
+}
+
+// A //go:build line counts only among the blank lines and comments before the
+// package clause. A second one is an error to Go, and a // +build line without
+// one is refused here rather than read.
+function checkpointBuildLine(file, source) {
+  let line;
+  let plusBuild = false;
+  let comment = false;
+  lines: for (let text of source.split('\n')) {
+    text = text.trim();
+    if (!comment && /^\/\/go:build(?:\s|$)/u.test(text)) {
+      assert.ok(line === undefined, `${file} has more than one //go:build line`);
+      line = text.slice('//go:build'.length).trim();
+    }
+    if (!comment && /^\/\/\s*\+build(?:\s|$)/u.test(text)) plusBuild = true;
+    while (text) {
+      if (comment) {
+        const end = text.indexOf('*/');
+        if (end < 0) continue lines;
+        comment = false;
+        text = text.slice(end + 2).trim();
+      } else if (text.startsWith('//')) {
+        continue lines;
+      } else if (text.startsWith('/*')) {
+        comment = true;
+        text = text.slice(2).trim();
+      } else {
+        break lines;
+      }
+    }
+  }
+  assert.ok(line !== undefined || !plusBuild, `${file} has a // +build line, which the checkpoint inventory does not read`);
+  return line;
+}
+
+// go/build/constraint's grammar: || binds loosest, then &&, then !; parentheses
+// group; a double negation is an error; a term is letters, digits, _ and dots.
+// The terms read here are a system, an architecture, unix and cgo, which is
+// true on every row because every runner builds natively with cgo on. Any
+// other term is refused wherever it stands rather than guessed.
+function checkpointBuildExpression(file, text) {
+  const invalid = () => assert.fail(`${file} has a //go:build line the checkpoint inventory cannot parse`);
+  const lexer = /[ \t]*(?:(&&|\|\||[()!])|([\p{L}\p{Nd}_.]+)|([^]))/uy;
+  const tokens = [];
+  for (let match; (match = lexer.exec(text));) {
+    if (match[3] !== undefined) invalid();
+    tokens.push(match[1] ?? {term: match[2]});
+  }
+  const terms = [];
+  let at = 0;
+  function or() {
+    let either = and();
+    while (tokens[at] === '||') {
+      at++;
+      const [left, right] = [either, and()];
+      either = row => left(row) || right(row);
+    }
+    return either;
+  }
+  function and() {
+    let both = not();
+    while (tokens[at] === '&&') {
+      at++;
+      const [left, right] = [both, not()];
+      both = row => left(row) && right(row);
+    }
+    return both;
+  }
+  function not() {
+    if (tokens[at] !== '!') return atom();
+    at++;
+    if (tokens[at] === '!') invalid();
+    const negated = atom();
+    return row => !negated(row);
+  }
+  function atom() {
+    const token = tokens[at++];
+    if (token === '(') {
+      const inner = or();
+      if (tokens[at++] !== ')') invalid();
+      return inner;
+    }
+    if (token?.term === undefined) invalid();
+    terms.push(token.term);
+    return ({goos, goarch}) => checkpointTerm(token.term, goos, goarch);
+  }
+  const expression = or();
+  if (at !== tokens.length) invalid();
+  for (const term of terms) {
+    if (!goSystems.has(term) && !goArchitectures.has(term) && term !== 'unix' && term !== 'cgo') {
+      assert.fail(`${file} uses build term ${term}, which the checkpoint inventory does not evaluate`);
+    }
+  }
+  return expression;
+}
+
+function checkpointTerm(term, goos, goarch) {
+  if (term === 'unix') return goUnixSystems.has(goos);
+  if (term === 'cgo') return true;
+  return term === goos || term === goarch;
+}
+
+function checkpointBuilds(file, source, goos, goarch) {
+  const line = checkpointBuildLine(file, source);
+  const expression = line === undefined ? () => true : checkpointBuildExpression(file, line);
+  return checkpointSuffixBuilds(file, goos, goarch) && expression({goos, goarch});
+}
+
+// Group balanced Go blocks without interpreting braces or declarations inside
+// strings, runes or comments. The command tests register first-level proofs
+// with literal names, string ranges and tables whose first field is the name.
+function checkpointDeclarations(source) {
+  const words = source.match(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|`[^`]*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\p{L}_][\p{L}\p{Nd}_]*|\p{Nd}+|:=|[^\s]/gu)
+    .filter(word => !word.startsWith('//') && !word.startsWith('/*'));
+  const ends = new Map();
+  const stack = [];
+  for (const [i, word] of words.entries()) {
+    if (word === '{' || word === '(' || word === '[') stack.push(i);
+    if (word === '}' || word === ')' || word === ']') ends.set(stack.pop(), i);
+  }
+
+  const reexecuted = new Set();
+  for (let i = 0; i < words.length; i++) {
+    if (words[i] !== 'exec' || words[i + 1] !== '.' || words[i + 3] !== '(') continue;
+    const method = words[i + 2];
+    if (method !== 'Command' && method !== 'CommandContext') continue;
+    let arg = i + 4;
+    if (method === 'CommandContext') {
+      while (arg < ends.get(i + 3) && words[arg] !== ',') arg = (ends.get(arg) ?? arg) + 1;
+      arg++;
+    }
+    if (words.slice(arg, arg + 7).join(' ') !== 'os . Args [ 0 ] ,') continue;
+    const selector = /^"-test\.run=\^(TestLocalCheckpoint[\p{L}\p{Nd}_]*)\$"$/u.exec(words[arg + 7]);
+    if (selector) reexecuted.add(selector[1]);
+  }
+  const names = [];
+  const helperCandidates = new Set();
+  function groups(testName, receiver, start, end, bindings) {
+    for (let i = start; i < end; i++) {
+      if (words.slice(i, i + 3).join(' ') === 'for _ ,' && words.slice(i + 4, i + 8).join(' ') === ':= range [ ]') {
+        const variable = words[i + 3];
+        const type = words[i + 8];
+        const values = type === 'struct' ? ends.get(i + 9) + 1 : i + 9;
+        const rangeEnd = ends.get(values);
+        if ((type === 'string' || type === 'struct') && words[values] === '{' && words[rangeEnd + 1] === '{') {
+          const choices = [];
+          for (let j = values + 1; j < rangeEnd; j++) {
+            if (type === 'struct' && words[j] === '{') {
+              choices.push(words[j + 1]);
+              j = ends.get(j);
+            } else if (type === 'string' && words[j] !== ',') {
+              choices.push(words[j]);
+            }
+          }
+          const field = type === 'struct' ? '.' + words[i + 10] : '';
+          groups(testName, receiver, rangeEnd + 2, ends.get(rangeEnd + 1), {...bindings, [variable + field]: choices});
+          i = ends.get(rangeEnd + 1);
+          continue;
+        }
+      }
+      if (words[i - 1] !== receiver || words.slice(i, i + 3).join(' ') !== '. Run (') continue;
+      const comma = words.indexOf(',', i + 3);
+      let labels = [''];
+      for (const piece of words.slice(i + 3, comma).join('').split('+')) {
+        const choices = bindings[piece] ?? [piece];
+        assert.ok(choices.length && choices.every(value => /^"[\p{L}\p{Nd}_/-]+"$/u.test(value)), `Unsupported checkpoint subtest name in ${testName}`);
+        labels = labels.flatMap(prefix => choices.map(value => prefix + value.slice(1, -1)));
+      }
+      names.push(...labels.map(label => `${testName}/${label}`));
+      i = ends.get(i + 2); // Skip this t.Run call, including any grandchildren.
+    }
+  }
+
+  for (let i = 0; i < words.length; i++) {
+    const name = words[i + 1];
+    if (words[i] !== 'func' || !/^TestLocalCheckpoint[\p{L}\p{Nd}_]*$/u.test(name) || words[i + 2] !== '(') continue;
+    const body = words.indexOf('{', i + 3);
+    // A helper process is excluded only when all three hold: its name ends in
+    // HelperProcess, it takes an unused _ *testing.T (so it can register no
+    // group of its own) and another test re-executes it by name.
+    if (name.endsWith('HelperProcess') && words.slice(i + 3, body).join(' ') === '_ * testing . T )') helperCandidates.add(name);
+    names.push(name);
+    groups(name, words[i + 3], body + 1, ends.get(body), {});
+    i = ends.get(body);
+  }
+  return {names, helperCandidates, reexecuted};
+}
+
+function checkpointNames(declarations) {
+  const reexecuted = new Set(declarations.flatMap(file => [...file.reexecuted]));
+  return declarations.flatMap(file => file.names.filter(name => !(file.helperCandidates.has(name) && reexecuted.has(name))));
+}
+
+function checkpointSource(file, source) {
+  return {file, source, ...checkpointDeclarations(source)};
+}
+
+// The test files Go reads in a directory end in _test.go and begin with
+// neither _ nor a dot. Only a file that spells TestLocalCheckpoint can declare
+// or re-execute a checkpoint test, so no other file's build line is read.
+function checkpointSources(directory) {
+  return readdirSync(directory, {withFileTypes: true})
+    .filter(entry => !entry.isDirectory() && /^[^_.].*_test\.go$/u.test(entry.name))
+    .map(entry => entry.name).sort()
+    .map(file => [file, readFileSync(join(directory, file), 'utf8')])
+    .filter(([, source]) => source.includes('TestLocalCheckpoint'))
+    .map(([file, source]) => checkpointSource(file, source));
+}
+
+function checkpointInventory(files, goos, goarch) {
+  return checkpointNames(files.filter(({file, source}) => checkpointBuilds(file, source, goos, goarch)));
+}
+
+// The result checker refuses a required name outside its testNamePattern or
+// one that carries 64 hex characters (scripts/ci-go-test-json-check.mjs). This
+// is the same rule; a test below holds the two equal.
+const checkerNamePattern = /^(?:Test|Example|Fuzz)[A-Za-z0-9_]*(?:\/[A-Za-z0-9_.,:=+\-[\]#]*)*$/;
+const checkerAccepts = name => checkerNamePattern.test(name) && !/[a-f0-9]{64}/i.test(name);
+const checkpointShown = name => name.replace(/[a-f0-9]{64}/gi, '[hex]');
+
+function assertCheckpointNames(row, required, available) {
+  for (const name of new Set([...available, ...required])) {
+    assert.ok(checkerAccepts(name), `${row} checkpoint test name the result checker refuses: ${checkpointShown(name)}`);
+  }
+  const listed = new Set(required);
+  for (const name of available) assert.ok(listed.has(name), `${row} missing checkpoint requirement ${name}`);
+  for (const name of listed) assert.ok(available.includes(name), `${row} stale checkpoint requirement ${name}`);
+  assert.equal(listed.size, required.length, `${row} duplicate checkpoint requirement`);
+}
+
+// The real check and its row fixtures run through this one loop.
+function assertCheckpointRows(ci, files) {
+  for (const [job, goos, goarch] of checkpointRows(ci)) {
+    assertCheckpointNames(`${job} ${goos}/${goarch}`, checkpointRequired(ci, job), checkpointInventory(files, goos, goarch));
+  }
+}
+
+test('checkpoint command requirements match the Go sources on every CI system', () => {
+  assertCheckpointRows(workflows['ci.yml'], checkpointSources(join(root, 'cmd/witself')));
+});
+
+test('checkpoint inventory selects test files by name suffix and build line as Go does', () => {
+  const rows = checkpointRows(workflows['ci.yml']).map(([, goos, goarch]) => `${goos}/${goarch}`);
+  const [W, LA, LR, DR, DA] = ['windows/amd64', 'linux/amd64', 'linux/arm64', 'darwin/arm64', 'darwin/amd64'];
+  const all = [W, LA, LR, DR, DA];
+  const unix = [LA, LR, DR, DA];
+  assert.deepEqual([...rows].sort(), [...all].sort());
+  const built = (file, source) => rows.filter(row => checkpointBuilds(file, source, ...row.split('/'))).sort();
+  const header = line => `${line}\n\npackage command\n`;
+  const plain = 'package command\n';
+  for (const [file, source, expected] of [
+    ['plain_test.go', plain, all],
+    ['adapter_windows_test.go', plain, [W]],
+    ['adapter_linux_test.go', plain, [LA, LR]],
+    ['adapter_darwin_test.go', plain, [DR, DA]],
+    ['adapter_amd64_test.go', plain, [W, LA, DA]],
+    ['adapter_arm64_test.go', plain, [LR, DR]],
+    ['adapter_darwin_arm64_test.go', plain, [DR]],
+    ['adapter_windows_amd64_test.go', plain, [W]],
+    ['adapter_amd64_linux_test.go', plain, [LA, LR]],
+    ['adapter_freebsd_test.go', plain, []],
+    ['adapter_other_test.go', plain, all],
+    ['adapter_unix_test.go', plain, all],
+    ['windows_test.go', plain, all],
+    ['adapter.v2_windows_test.go', plain, all],
+    ['plain_test.go', header('//go:build windows'), [W]],
+    ['plain_test.go', header('//go:build !windows'), unix],
+    ['plain_test.go', header('//go:build linux && !arm64'), [LA]],
+    ['plain_test.go', header('//go:build unix'), unix],
+    ['plain_test.go', header('//go:build !unix'), [W]],
+    ['plain_test.go', header('//go:build cgo'), all],
+    ['plain_test.go', header('//go:build !cgo'), []],
+    ['plain_test.go', header('//go:build (darwin || windows) && amd64'), [W, DA]],
+    ['plain_test.go', header('//go:build linux || darwin && arm64'), [LA, LR, DR]],
+    ['plain_test.go', header('//go:build !(linux || windows) && cgo'), [DR, DA]],
+    ['plain_test.go', header('//go:build\tfreebsd || arm64'), [LR, DR]],
+    ['adapter_linux_test.go', header('//go:build arm64'), [LR]],
+    ['plain_test.go', header('//go:buildwindows'), all],
+    ['plain_test.go', '// Header.\n\n/* A block\n   comment. */\n//go:build darwin\n\npackage command\n', [DR, DA]],
+    ['plain_test.go', '/* A comment. */ package command\n\n//go:build windows\n', all],
+    ['plain_test.go', 'package command\n\n//go:build windows\n', all],
+    ['plain_test.go', '//go:build windows\r\n\r\npackage command\r\n', [W]],
+  ]) assert.deepEqual(built(file, source), [...expected].sort(), `${file} ${JSON.stringify(source)}`);
+
+  const unparsed = 'plain_test.go has a //go:build line the checkpoint inventory cannot parse';
+  for (const [source, message] of [
+    [header('//go:build ignore'), 'plain_test.go uses build term ignore, which the checkpoint inventory does not evaluate'],
+    [header('//go:build linux || go1.21'), 'plain_test.go uses build term go1.21, which the checkpoint inventory does not evaluate'],
+    [header('//go:build !gc && windows'), 'plain_test.go uses build term gc, which the checkpoint inventory does not evaluate'],
+    [header('//go:build linux &&'), unparsed],
+    [header('//go:build linux & darwin'), unparsed],
+    [header('//go:build !!linux'), unparsed],
+    [header('//go:build (linux'), unparsed],
+    [header('//go:build linux)'), unparsed],
+    [header('//go:build'), unparsed],
+    [header('//go:build linux // a comment'), unparsed],
+    ['//go:build linux\n//go:build darwin\n\npackage command\n', 'plain_test.go has more than one //go:build line'],
+    [header('// +build linux'), 'plain_test.go has a // +build line, which the checkpoint inventory does not read'],
+  ]) {
+    for (const row of rows) {
+      assert.throws(() => checkpointBuilds('plain_test.go', source, ...row.split('/')), {message}, `${JSON.stringify(source)} on ${row}`);
+    }
+  }
+});
+
+test('checkpoint inventory honors build expressions and filename suffixes in new test files', () => {
+  const files = [
+    checkpointSource('new_case_test.go', '//go:build linux && !arm64\n\npackage command\nimport "testing"\nfunc TestLocalCheckpointNew(t *testing.T) {}\n'),
+    checkpointSource('new_windows_test.go', 'package command\nimport "testing"\nfunc TestLocalCheckpointWindows(t *testing.T) {}\n'),
+    checkpointSource('common_test.go', 'package command\n'),
+  ];
+  for (const [goos, goarch, names] of [
+    ['linux', 'amd64', ['TestLocalCheckpointNew']], ['linux', 'arm64', []], ['windows', 'amd64', ['TestLocalCheckpointWindows']],
+  ]) {
+    assertCheckpointNames(`fixture ${goos}/${goarch}`, names, checkpointInventory(files, goos, goarch));
+  }
+});
+
+test('checkpoint requirements are compared on every CI row, not only the first or the Windows row', () => {
+  const files = checkpointSources(join(root, 'cmd/witself'));
+  const plus = (build, name) => [...files, checkpointSource('row_fixture_test.go', `//go:build ${build}\n\npackage command\nimport "testing"\nfunc ${name}(t *testing.T) {}\n`)];
+  assert.throws(() => assertCheckpointRows(workflows['ci.yml'], plus('!windows', 'TestLocalCheckpointUnixRows')),
+    {message: 'localcell-unix linux/amd64 missing checkpoint requirement TestLocalCheckpointUnixRows'}, 'the non-Windows rows are not compared');
+  assert.throws(() => assertCheckpointRows(workflows['ci.yml'], plus('darwin && amd64', 'TestLocalCheckpointIntelRow')),
+    {message: 'localcell-unix darwin/amd64 missing checkpoint requirement TestLocalCheckpointIntelRow'}, 'the macOS Intel row is not compared');
+});
+
+test('checkpoint inventory excludes only explicitly re-executed helper processes', () => {
+  const source = `package command
+func TestLocalCheckpointChildHelperProcess(_ *testing.T) {}
+func TestLocalCheckpointOtherHelperProcess(_ *testing.T) {}
+const decoy = \`exec . Command ( os . Args [ 0 ] , "-test.run=^TestLocalCheckpointOtherHelperProcess$"\`
+func TestLocalCheckpointRéparé(t *testing.T) {}`;
+  const caller = `package command
+func TestLocalCheckpointParent(t *testing.T) {
+  fmt.Sprint(os.Args[0], "-test.run=^TestLocalCheckpointOtherHelperProcess$")
+  exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLocalCheckpointChildHelperProcess$")
+  t.Run("child", namedCallback)
+  t.Run("sibling", func(t *testing.T) {})
+}`;
+  assert.deepEqual(checkpointNames([checkpointDeclarations(source), checkpointDeclarations(caller)]), [
+    'TestLocalCheckpointOtherHelperProcess', 'TestLocalCheckpointRéparé', 'TestLocalCheckpointParent', 'TestLocalCheckpointParent/child', 'TestLocalCheckpointParent/sibling',
+  ]);
+});
+
+test('checkpoint inventory excludes a helper process only when all three conditions hold', () => {
+  const helpers = `package command
+func TestLocalCheckpointChildHelperProcess(_ *testing.T) {}
+func TestLocalCheckpointGroupsHelperProcess(t *testing.T) {
+  t.Run("group", func(t *testing.T) {})
+}
+func TestLocalCheckpointChild(_ *testing.T) {}
+func TestLocalCheckpointLoneHelperProcess(_ *testing.T) {}`;
+  const caller = `package command
+func TestLocalCheckpointParent(t *testing.T) {
+  exec.Command(os.Args[0], "-test.run=^TestLocalCheckpointChildHelperProcess$")
+  exec.Command(os.Args[0], "-test.run=^TestLocalCheckpointGroupsHelperProcess$")
+  exec.Command(os.Args[0], "-test.run=^TestLocalCheckpointChild$")
+}`;
+  // Excluded: ChildHelperProcess meets all three. Required: a re-executed
+  // HelperProcess whose handle is named, with the group it registers (a named
+  // handle can carry proofs); a re-executed test whose name lacks the suffix;
+  // and a HelperProcess with an unused handle that no test re-executes.
+  assert.deepEqual(checkpointNames([checkpointDeclarations(helpers), checkpointDeclarations(caller)]), [
+    'TestLocalCheckpointGroupsHelperProcess', 'TestLocalCheckpointGroupsHelperProcess/group', 'TestLocalCheckpointChild',
+    'TestLocalCheckpointLoneHelperProcess', 'TestLocalCheckpointParent',
+  ]);
+
+  const files = checkpointSources(join(root, 'cmd/witself'));
+  const helper = 'TestLocalCheckpointSignalHelperProcess';
+  assert.ok(files.some(file => file.names.includes(helper) && file.helperCandidates.has(helper)), `${helper} is no longer declared with an unused handle`);
+  assert.ok(files.some(file => file.reexecuted.has(helper)), `${helper} is no longer re-executed by name`);
+  for (const [job, goos, goarch] of checkpointRows(workflows['ci.yml'])) {
+    assert.ok(!checkpointInventory(files, goos, goarch).includes(helper), `${job} ${goos}/${goarch} requires the helper process ${helper}`);
+  }
+});
+
+test('checkpoint names follow the result checker rule for required names', async () => {
+  const checker = readFileSync(join(root, 'scripts/ci-go-test-json-check.mjs'), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(/^const testNamePattern = (\/.+\/[a-z]*);$/m.exec(checker)?.[1], String(checkerNamePattern),
+    'the checkpoint name rule differs from the result checker testNamePattern');
+  assert.ok(checker.includes('!testNamePattern.test(name) || /[a-f0-9]{64}/i.test(name)'),
+    'the result checker no longer refuses a name with 64 hex characters as the checkpoint name rule does');
+
+  const packageName = 'github.com/witwave-ai/witself/cmd/witself';
+  const event = (Action, Test) => JSON.stringify({Action, Package: packageName, ...(Test ? {Test} : {})});
+  const hex = 'f'.repeat(64);
+  const files = checkpointSources(join(root, 'cmd/witself'));
+  const inventory = checkpointRows(workflows['ci.yml']).flatMap(([, goos, goarch]) => checkpointInventory(files, goos, goarch));
+  for (const name of new Set([...inventory,
+    'TestLocalCheckpointRéparé', 'TestLocalCheckpointArguments/réparé', 'TestLocalCheckpointΩ', 'TestLocalCheckpoint٣',
+    'TestLocalCheckpoint Arguments', 'TestLocalCheckpointArguments/a b', 'TestLocalCheckpointArguments/a.b,c:d=e+f-g[h]#i_9',
+    `TestLocalCheckpoint${hex}`, `TestLocalCheckpointArguments/x${hex.toUpperCase()}`, 'ExampleLocalCheckpoint', 'FuzzLocalCheckpoint',
+    'LocalCheckpoint', 'TestLocalCheckpoint-dash', 'TestLocalCheckpointArguments/',
+  ])) {
+    const stream = [event('start'), event('run', name), event('pass', name), event('pass')].join('\n') + '\n';
+    const {valid} = await checkGoTestJSON([stream], [name], {packageName});
+    assert.equal(checkerAccepts(name), valid, `the checkpoint name rule and the result checker disagree on ${checkpointShown(name)}`);
+  }
+
+  const unicode = [
+    checkpointSource('root_test.go', 'package command\nfunc TestLocalCheckpointRéparé(t *testing.T) {}\n'),
+    checkpointSource('group_test.go', 'package command\nfunc TestLocalCheckpointNew(t *testing.T) {\n  t.Run("réparé", func(t *testing.T) {})\n}\n'),
+  ];
+  assert.throws(() => assertCheckpointNames('fixture linux/amd64', [], checkpointInventory(unicode.slice(0, 1), 'linux', 'amd64')),
+    {message: 'fixture linux/amd64 checkpoint test name the result checker refuses: TestLocalCheckpointRéparé'});
+  assert.throws(() => assertCheckpointNames('fixture linux/amd64', ['TestLocalCheckpointNew'], checkpointInventory(unicode.slice(1), 'linux', 'amd64')),
+    {message: 'fixture linux/amd64 checkpoint test name the result checker refuses: TestLocalCheckpointNew/réparé'});
+  assert.throws(() => assertCheckpointNames('unix', [`TestLocalCheckpoint${hex}`], []),
+    {message: 'unix checkpoint test name the result checker refuses: TestLocalCheckpoint[hex]'});
+});
+
+test('checkpoint requirements reject missing and stale names on the affected row', () => {
+  const name = 'TestLocalCheckpointNew';
+  assert.throws(() => assertCheckpointNames('unix', [], [name]), {message: `unix missing checkpoint requirement ${name}`}, 'a missing name is accepted');
+  assert.throws(() => assertCheckpointNames('unix', [name], []), {message: `unix stale checkpoint requirement ${name}`}, 'a stale name is accepted');
+  assert.throws(() => assertCheckpointNames('unix', [name, name], [name]), {message: /^unix duplicate checkpoint requirement\n/}, 'a duplicate name is accepted');
+});
 
 function assertLocalcellWindowsJob(ci) {
   const label = 'localcell-windows';
@@ -195,7 +658,7 @@ function assertLocalcellWindowsJob(ci) {
       '$parserExit = $LASTEXITCODE',
       'if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }',
     ].join('\n'),
-    ['$goExit = 1', '& {', `  ${checkpointTest}`, '  $script:goExit = $LASTEXITCODE', `} | ${checkpointCheck}`, '$parserExit = $LASTEXITCODE', 'if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }'].join('\n'),
+    ['$goExit = 1', '& {', `  ${checkpointTest}`, '  $script:goExit = $LASTEXITCODE', `} | ${checkpointCheck(label)}`, '$parserExit = $LASTEXITCODE', 'if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }'].join('\n'),
     './scripts/ci-postgres16-windows.ps1',
     [
       "$proofJSON = Join-Path $env:RUNNER_TEMP 'lc-pg16\\proof.json'",
@@ -289,7 +752,7 @@ function assertLocalcellUnixJob(ci) {
       'set -e',
       'if (( test_exits[0] != 0 || test_exits[1] != 0 )); then exit 1; fi',
     ].join('\n'),
-    ['set +e', `${checkpointTest} | ${checkpointCheck}`, 'test_exits=("${PIPESTATUS[@]}")', 'set -e', 'if (( test_exits[0] != 0 || test_exits[1] != 0 )); then exit 1; fi'].join('\n'),
+    ['set +e', `${checkpointTest} | ${checkpointCheck(label)}`, 'test_exits=("${PIPESTATUS[@]}")', 'set -e', 'if (( test_exits[0] != 0 || test_exits[1] != 0 )); then exit 1; fi'].join('\n'),
     "bash scripts/ci-postgres16-unix.sh '${{ matrix.platform }}'",
     [
       'proof_json="$RUNNER_TEMP/lc-pg16/proof.json"',
@@ -610,7 +1073,7 @@ for (const stage of ['Test Local Cell packages and require complete results', ch
 
 test('command proof requires every complete result', async () => {
   const packageName = 'github.com/witwave-ai/witself/cmd/witself';
-  const required = checkpointRequired.split(',');
+  const required = checkpointRequired(workflows['ci.yml'], 'localcell-windows');
   const event = (Action, Test) => ({Action, Package: packageName, ...(Test ? {Test} : {})});
   const events = [event('start'), ...required.flatMap(name => [event('run', name), event('pass', name)]), event('pass')];
   const check = rows => checkGoTestJSON([rows.map(row => JSON.stringify(row)).join('\n') + '\n'], required, {packageName});
@@ -1415,7 +1878,7 @@ const mutations = [
     ...[
       ["'^TestLocalCheckpoint'", "'TestLocalCheckpoint'", 'broadens filter'],
       [' --package github.com/witwave-ai/witself/cmd/witself', '', 'omits package'],
-      [`,${checkpointRequired.split(',').at(-1)}`, '', 'omits required command result'],
+      [`,${checkpointRequired(workflows['ci.yml'], label).at(-1)}`, '', 'omits required command result'],
       [' -count=1', '', 'allows cached command proof'],
       [label === 'localcell-windows' ? '$goExit -ne 0 -or ' : 'test_exits[0] != 0 || ', '', 'loses Go exit'],
       [label === 'localcell-windows' ? ' -or $parserExit -ne 0' : ' || test_exits[1] != 0', '', 'loses checker exit'],
