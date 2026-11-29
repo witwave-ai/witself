@@ -395,6 +395,7 @@ check-static: ## Run local ShellCheck/actionlint and their hermetic regression c
 	bash scripts/check-static-local.sh
 	bash scripts/test-check-static-local.sh
 	bash scripts/test-lint-proxy.sh
+	bash scripts/test-check-gate.sh
 
 check-docs: ## Check audited research documents and any affected index contract
 	node --test scripts/check-docs.test.mjs scripts/run-docs-check.test.mjs

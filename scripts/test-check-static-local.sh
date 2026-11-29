@@ -18,7 +18,8 @@ fail() {
 }
 
 # Pin the real recipes, not matching commands in comments or other targets.
-awk '
+check_make_wiring() {
+  awk '
   /^[^ \t#]/ { recipe = "" }
   /^check:([ \t]|$)/ { recipe = "check"; check_targets++; next }
   /^check-static:([ \t]|$)/ { recipe = "static"; static_targets++; next }
@@ -29,6 +30,7 @@ awk '
     if (static_lines == 1 && $0 != "\tbash scripts/check-static-local.sh") bad = 1
     if (static_lines == 2 && $0 != "\tbash scripts/test-check-static-local.sh") bad = 1
     if (static_lines == 3 && $0 != "\tbash scripts/test-lint-proxy.sh") bad = 1
+    if (static_lines == 4 && $0 != "\tbash scripts/test-check-gate.sh") bad = 1
   }
   /^\.PHONY:/ {
     sub(/#.*/, "")
@@ -36,9 +38,15 @@ awk '
   }
   END {
     exit !(check_targets == 1 && static_targets == 1 && static_calls == 1 &&
-      docs_calls == 1 && static_call < docs_call && static_lines == 3 && !bad && phony)
+      docs_calls == 1 && static_call < docs_call && static_lines == 4 && !bad && phony)
   }
-' "$source_root/Makefile" || fail 'Makefile check-static wiring changed'
+  ' "$1"
+}
+check_make_wiring "$source_root/Makefile" || fail 'Makefile check-static wiring changed'
+sed '/^	bash scripts\/test-check-gate\.sh$/d' "$source_root/Makefile" >"$work_dir/three-line.mk"
+if check_make_wiring "$work_dir/three-line.mk"; then
+  fail 'three-line check-static recipe escaped wiring check'
+fi
 printf 'check-static regression: Makefile wiring passed\n'
 
 # Follow the current YAML structure through jobs, the job, and its steps only.
