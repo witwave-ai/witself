@@ -2,6 +2,7 @@ package syncprotocol
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -242,12 +243,30 @@ func TestSyncDReceiptSignatureScope(t *testing.T) {
 		requireReceiptConstructor(t, receiptFields0(t), wireR0)
 		got := requireOrdinaryTransport(t, wireR0, oracleReceiptSignature(wireR0, false))
 		assertReceiptSignatureOracle(t, got, wireR0, false)
+		binding := receiptVectorOrdinaryBinding(t)
+		record := requireReceiptConstructor(t, receiptFields0(t), wireR0)
+		signed := requireSignedOrdinaryVector(t, wireR0, record, binding)
+		historical := assertReceiptVectorVerification(t, verifyOrdinaryVector(signed), receiptVectorIssuer(binding), binding, "", 1)
+		verified := historical.open()
+		if verified.binding != binding || verified.reuse.open != nil {
+			t.Fatal("historical ordinary verification retained a different binding or record kind")
+		}
+		assertReceiptBytes(t, verified.ordinary, wireR0, oracleReceiptSignature(wireR0, false))
+		requireReceiptVectorCheck(t, CheckReceiptOperation(historical, requireReceiptVectorOperation(t, wireE0, binding0())), "")
+		requireReceiptVectorCheck(t, CheckReceiptSubject(historical, receiptVectorSubject(t)), "")
+		requireReceiptVectorCheck(t, CheckReceiptResult(historical, receiptAssertion(t, resultR0)), "")
+		requireReceiptVectorCheck(t, CheckReceiptOutcome(historical, "accepted", "applied"), "")
 	})
 	t.Run("signature-byte", func(t *testing.T) {
 		sig := oracleReceiptSignature(wireR0, false)
 		sig[0] ^= 1
 		requireOrdinaryTransport(t, wireR0, sig)
+		got := parseOrdinaryVector(t, wireR0, sig)
+		binding := receiptVectorOrdinaryBinding(t)
+		assertReceiptVectorVerification(t, verifyOrdinaryVector(got), receiptVectorIssuer(binding), binding, "signature_invalid", 1)
 	})
+	t.Run("wrong-public-key", testReceiptWrongPublicKey)
+	t.Run("signature-binds-fields", testReceiptSignatureBindsFields)
 	t.Run("subject-account", testReceiptSubjectAccount)
 	t.Run("subject-operation", testReceiptSubjectOperation)
 	t.Run("applied-id-versus-subject", testReceiptLocalOperation)
@@ -256,11 +275,13 @@ func TestSyncDReceiptSignatureScope(t *testing.T) {
 		f.Subject.Context.Incarnation.LifecycleEpoch = 1
 		context := swapWire(t, wireContext, `"lifecycle_epoch":"0"`, `"lifecycle_epoch":"1"`)
 		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, wireContext, context))
+		assertReceiptVectorSubjectMismatch(t, swapWire(t, wireR0, wireContext, context))
 	})
 	t.Run("subject-original-restore", func(t *testing.T) {
 		f := receiptFields0(t)
 		f.Subject.Context.Incarnation.RestoreMarker = wireID(34)
 		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, wireHex(2), wireHex(34)))
+		assertReceiptVectorSubjectMismatch(t, swapWire(t, wireR0, wireHex(2), wireHex(34)))
 	})
 	t.Run("subject-other-context", testReceiptOtherContext)
 	t.Run("issuer-binding", testReceiptIssuerBinding)
@@ -269,6 +290,7 @@ func TestSyncDReceiptSignatureScope(t *testing.T) {
 		f := receiptFields0(t)
 		f.ComparisonKeyID = "compare-a-b"
 		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, `"compare-a"`, `"compare-a-b"`))
+		assertReceiptVectorSubjectMismatch(t, swapWire(t, wireR0, `"compare-a"`, `"compare-a-b"`))
 	})
 	t.Run("input-commitment", func(t *testing.T) {
 		f := receiptFields0(t)
@@ -276,6 +298,7 @@ func TestSyncDReceiptSignatureScope(t *testing.T) {
 		assertion[0] ^= 1
 		f.InputCommitment = receiptAssertion(t, assertion)
 		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, receiptAssertionText(inputR0), receiptAssertionText(assertion)))
+		assertReceiptVectorSubjectMismatch(t, swapWire(t, wireR0, receiptAssertionText(inputR0), receiptAssertionText(assertion)))
 	})
 	t.Run("result-commitment", func(t *testing.T) {
 		f := receiptFields0(t)
@@ -283,17 +306,32 @@ func TestSyncDReceiptSignatureScope(t *testing.T) {
 		assertion[0] ^= 1
 		*f.ResultCommitment = receiptAssertion(t, assertion)
 		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, receiptAssertionText(resultR0), receiptAssertionText(assertion)))
+		body := swapWire(t, wireR0, receiptAssertionText(resultR0), receiptAssertionText(assertion))
+		got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+		requireReceiptVectorCheck(t, CheckReceiptOperation(got, requireReceiptVectorOperation(t, wireE0, binding0())), "")
+		requireReceiptVectorCheck(t, CheckReceiptResult(got, receiptAssertion(t, resultR0)), "expectation_mismatch")
 	})
 	t.Run("applied-generation", func(t *testing.T) {
 		f := receiptFields0(t)
 		f.CausalResult = AppliedResult(wireID(35), wireID(1))
 		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, wireHex(3), wireHex(35)))
+		body := swapWire(t, wireR0, wireHex(3), wireHex(35))
+		got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+		requireReceiptVectorCheck(t, CheckReceiptOperation(got, requireReceiptVectorOperation(t, wireE0, binding0())), "expectation_mismatch")
 	})
 	t.Run("expected-outcome", func(t *testing.T) {
 		f := receiptFields0(t)
 		f.Status, f.Reason, f.ResultCommitment = "rejected", "unauthorized", nil
 		f.CausalResult = requireRefusalResult(t, nil, nil, nil)
 		testReceiptOrdinaryVariant(t, f, receiptRefusalBody(t, f.Status, f.Reason, receiptEmptyRefusal))
+		body := receiptRefusalBody(t, f.Status, f.Reason, receiptEmptyRefusal)
+		got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+		requireReceiptVectorCheck(t, CheckReceiptOperation(got, requireReceiptVectorOperation(t, wireE0, binding0())), "")
+		requireReceiptVectorCheck(t, CheckReceiptOutcome(got, "accepted", "applied"), "expectation_mismatch")
+		requireReceiptVectorCheck(t, CheckReceiptResult(got, receiptAssertion(t, resultR0)), "expectation_mismatch")
+		requireReceiptVectorCheck(t, CheckReceiptOutcome(got, "rejected", "unauthorized"), "")
+		requireReceiptVectorCheck(t, CheckReceiptOutcome(got, "rejected", "invalid_envelope"), "expectation_mismatch")
+		requireReceiptVectorCheck(t, CheckReceiptOutcome(got, "accepted", "unauthorized"), "invalid_value")
 	})
 	t.Run("pair-and-shape", testReceiptPairAndShape)
 	t.Run("refusal-references", testReceiptRefusalReferences)
@@ -304,6 +342,9 @@ func TestSyncDReceiptSignatureScope(t *testing.T) {
 		f.Status, f.Reason, f.ResultCommitment = "rejected", "invalid_envelope", nil
 		f.CausalResult = requireRefusalResult(t, nil, nil, nil)
 		testReceiptOrdinaryVariant(t, f, receiptRefusalBody(t, f.Status, f.Reason, receiptEmptyRefusal))
+		body := receiptRefusalBody(t, f.Status, f.Reason, receiptEmptyRefusal)
+		got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+		requireReceiptVectorCheck(t, CheckReceiptSubject(got, receiptVectorSubject(t)), "")
 	})
 	t.Run("closed-record-shapes", testReceiptClosedShapes)
 	t.Run("accepting-field-bounds", testReceiptAcceptingFields)
@@ -314,6 +355,12 @@ func testReceiptOrdinaryVariant(t *testing.T, fields ReceiptFields, body string)
 	requireReceiptConstructor(t, fields, body)
 	got := requireOrdinaryTransport(t, body, oracleReceiptSignature(body, false))
 	assertReceiptSignatureOracle(t, got, body, false)
+	binding := receiptVectorBinding(fields.Subject.Context.AccountID, fields.Issuer, false)
+	record := requireReceiptConstructor(t, fields, body)
+	requireSignedOrdinaryVector(t, body, record, binding)
+	assertReceiptVectorVerification(t, verifyOrdinaryVector(got), receiptVectorIssuer(binding), binding, "", 1)
+	tampered := parseOrdinaryVector(t, body, oracleReceiptSignature(wireR0, false))
+	assertReceiptVectorVerification(t, verifyOrdinaryVector(tampered), receiptVectorIssuer(binding), binding, "signature_invalid", 1)
 }
 
 func testReceiptSubjectAccount(t *testing.T) {
@@ -331,6 +378,9 @@ func testReceiptSubjectAccount(t *testing.T) {
 	body := swapWire(t, edit(wireR0), receiptAssertionText(inputR0), receiptAssertionText(input))
 	body = swapWire(t, body, receiptAssertionText(resultR0), receiptAssertionText(result))
 	testReceiptOrdinaryVariant(t, f, body)
+	got := assertReceiptVectorSubjectMismatch(t, body)
+	foreign := receiptVectorBinding("acct-a-b", f.Issuer, false)
+	assertReceiptVectorVerification(t, verifyOrdinaryVector(got), receiptVectorIssuer(receiptVectorOrdinaryBinding(t)), foreign, "expectation_mismatch", 0)
 }
 
 func testReceiptSubjectOperation(t *testing.T) {
@@ -350,12 +400,22 @@ func testReceiptSubjectOperation(t *testing.T) {
 	body := swapWire(t, edit(wireR0), receiptAssertionText(inputR0), receiptAssertionText(input))
 	body = swapWire(t, body, receiptAssertionText(resultR0), receiptAssertionText(result))
 	testReceiptOrdinaryVariant(t, f, body)
+	assertReceiptVectorSubjectMismatch(t, body)
 
 	f.Status, f.Reason, f.ResultCommitment = "rejected", "unauthorized", nil
 	f.CausalResult = requireRefusalResult(t, nil, nil, nil)
 	body = edit(receiptRefusalBody(t, f.Status, f.Reason, receiptEmptyRefusal))
 	body = swapWire(t, body, receiptAssertionText(inputR0), receiptAssertionText(input))
 	testReceiptOrdinaryVariant(t, f, body)
+	assertReceiptVectorSubjectMismatch(t, body)
+	t.Run("subject-ids-only", func(t *testing.T) {
+		// A historical signature can attest to a locally consistent subject even
+		// when the signed input assertion is not the one that subject would yield.
+		f.InputCommitment = receiptAssertion(t, inputR0)
+		body := edit(receiptRefusalBody(t, f.Status, f.Reason, receiptEmptyRefusal))
+		testReceiptOrdinaryVariant(t, f, body)
+		assertReceiptVectorSubjectMismatch(t, body)
+	})
 }
 
 func testReceiptLocalOperation(t *testing.T) {
@@ -405,6 +465,7 @@ func testReceiptOtherContext(t *testing.T) {
 			test.edit(&f.Subject.Context)
 			context := strings.ReplaceAll(wireContext, test.old, test.new)
 			testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, wireContext, context))
+			assertReceiptVectorSubjectMismatch(t, swapWire(t, wireR0, wireContext, context))
 		})
 	}
 	t.Run("source-time", func(t *testing.T) {
@@ -416,6 +477,7 @@ func testReceiptOtherContext(t *testing.T) {
 		f.Subject.Context.Actions[0].OccurredAt = stamp
 		body := swapWire(t, wireR0, wireTimestamp, "2026-01-02T03:04:05.000006001Z")
 		testReceiptOrdinaryVariant(t, f, body)
+		assertReceiptVectorSubjectMismatch(t, body)
 	})
 }
 
@@ -438,6 +500,13 @@ func testReceiptIssuerBinding(t *testing.T) {
 			test.edit(&f.Issuer)
 			issuer := strings.ReplaceAll(wireIssuer0, test.old, test.new)
 			testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, wireIssuer0, issuer))
+			body := swapWire(t, wireR0, wireIssuer0, issuer)
+			got := parseOrdinaryVector(t, body, oracleReceiptSignature(body, false))
+			original := receiptVectorIssuer(receiptVectorOrdinaryBinding(t))
+			changed := receiptVectorBinding("acct-a", f.Issuer, false)
+			assertReceiptVectorVerification(t, verifyOrdinaryVector(got), original, changed, "expectation_mismatch", 0)
+			held := assertReceiptVectorVerification(t, verifyOrdinaryVector(got), receiptVectorIssuer(changed), changed, "", 1)
+			requireReceiptVectorCheck(t, CheckReceiptCoordinate(held, ExpectedCoordinate{Issuer: original, AcceptanceOrdinal: 1}), "expectation_mismatch")
 		})
 	}
 }
@@ -623,6 +692,15 @@ func testReceiptRefusalReferences(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			causal := requireRefusalResult(t, test.expected, test.observed, test.dependencies)
 			checkReceiptRefusal(t, "conflict", ReceiptReason(test.reason), causal, test.wire, test.code)
+			if test.code == "" {
+				var want ErrorCode
+				if test.name != "mismatch" && test.name != "deletion" {
+					want = "expectation_mismatch"
+				}
+				body := receiptRefusalBody(t, "conflict", ReceiptReason(test.reason), test.wire)
+				got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+				requireReceiptVectorCheck(t, CheckReceiptOperation(got, requireReceiptVectorOperation(t, wireE0, binding0())), want)
+			}
 		})
 	}
 	t.Run("prior-validation-and-projection", testReceiptPriorProjection)
@@ -690,6 +768,16 @@ func testReceiptRefusalDependencies(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			causal := requireRefusalResult(t, test.expected, test.observed, test.dependencies)
 			checkReceiptRefusalInput(t, "conflict", "dependency_unavailable", causal, test.wire, inputE1, test.code)
+			if test.code == "" {
+				var want ErrorCode
+				if test.name != "matching" {
+					want = "expectation_mismatch"
+				}
+				body := receiptRefusalBody(t, "conflict", "dependency_unavailable", test.wire)
+				body = swapWire(t, body, receiptAssertionText(inputR0), receiptAssertionText(inputE1))
+				got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+				requireReceiptVectorCheck(t, CheckReceiptOperation(got, requireReceiptVectorOperation(t, wireE1, binding0())), want)
+			}
 		})
 	}
 	t.Run("duplicate-members", func(t *testing.T) {
@@ -698,6 +786,17 @@ func testReceiptRefusalDependencies(t *testing.T) {
 		dependency := wireDependencyP[1 : len(wireDependencyP)-1]
 		causal := refusalCausalWire(wireBaselineReference, "null", "["+dependency+","+dependency+"]")
 		rejectOrdinaryTransport(t, receiptRefusalBody(t, "conflict", "dependency_unavailable", causal), "duplicate_field")
+	})
+	t.Run("different-baseline-revision", func(t *testing.T) {
+		other := requireReceiptReference(t, g, BaselinePrior(BaselineEvidence{SnapshotID: wireID(5), RevisionID: wireID(38), CaptureEpoch: 1}))
+		causal := requireRefusalResult(t, &other, nil, []Dependency{p})
+		reference := swapWire(t, wireBaselineReference, wireHex(6), wireHex(38))
+		raw := refusalCausalWire(reference, "null", wireDependencyP)
+		checkReceiptRefusalInput(t, "conflict", "dependency_unavailable", causal, raw, inputE1, "")
+		body := receiptRefusalBody(t, "conflict", "dependency_unavailable", raw)
+		body = swapWire(t, body, receiptAssertionText(inputR0), receiptAssertionText(inputE1))
+		got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+		requireReceiptVectorCheck(t, CheckReceiptOperation(got, requireReceiptVectorOperation(t, wireE1, binding0())), "expectation_mismatch")
 	})
 	t.Run("noncanonical-member-order", func(t *testing.T) {
 		first := wireDependencyP[1 : len(wireDependencyP)-1]
@@ -715,6 +814,10 @@ func testReceiptRefusalDependencies(t *testing.T) {
 }
 
 func testReceiptReasonOnly(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		causal := requireRefusalResult(t, nil, nil, nil)
+		checkReceiptRefusal(t, "rejected", "unauthorized", causal, receiptEmptyRefusal, "")
+	})
 	absent := requireReceiptReference(t, wireID(3), AbsentPrior())
 	tests := []struct {
 		name         string
@@ -736,12 +839,28 @@ func testReceiptReasonOnly(t *testing.T) {
 }
 
 func TestSyncDReceiptCoordinateBinding(t *testing.T) {
+	t.Run("ordinary-known", func(t *testing.T) {
+		got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, wireR0, oracleReceiptSignature(wireR0, false)))
+		coordinate := ExpectedCoordinate{Issuer: receiptVectorIssuer(receiptVectorOrdinaryBinding(t)), AcceptanceOrdinal: 1}
+		requireReceiptVectorCheck(t, CheckReceiptCoordinate(got, coordinate), "")
+		foreign := coordinate
+		foreign.Issuer.AccountID = "acct-a-b"
+		requireReceiptVectorCheck(t, CheckReceiptCoordinate(got, foreign), "expectation_mismatch")
+		coordinate.AcceptanceOrdinal = 0
+		requireReceiptVectorCheck(t, CheckReceiptCoordinate(got, coordinate), "invalid_value")
+		coordinate.AcceptanceOrdinal = 1 << 63
+		requireReceiptVectorCheck(t, CheckReceiptCoordinate(got, coordinate), "invalid_value")
+	})
 	t.Run("ordinary-ordinal", func(t *testing.T) {
 		f := receiptFields0(t)
 		f.AcceptanceOrdinal = 2
 		body := swapWire(t, wireR0, `"acceptance_ordinal":"1"`, `"acceptance_ordinal":"2"`)
 		testReceiptOrdinaryVariant(t, f, body)
 		requireOrdinaryTransport(t, body, oracleReceiptSignature(wireR0, false))
+		got := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+		coordinate := ExpectedCoordinate{Issuer: receiptVectorIssuer(receiptVectorOrdinaryBinding(t)), AcceptanceOrdinal: 1}
+		requireReceiptVectorCheck(t, CheckReceiptOperation(got, requireReceiptVectorOperation(t, wireE0, binding0())), "")
+		requireReceiptVectorCheck(t, CheckReceiptCoordinate(got, coordinate), "expectation_mismatch")
 	})
 	t.Run("reuse-known", func(t *testing.T) {
 		requireReuseTransport(t, wireU0, oracleReceiptSignature(wireU0, true))
@@ -750,6 +869,18 @@ func TestSyncDReceiptCoordinateBinding(t *testing.T) {
 		body := swapWire(t, wireU0, `"acceptance_ordinal":"2"`, `"acceptance_ordinal":"1"`)
 		requireReuseConstructor(t, f, body)
 		requireReuseTransport(t, body, oracleReceiptSignature(body, true))
+		binding := receiptVectorReuseBinding(t)
+		coordinate := ExpectedCoordinate{Issuer: receiptVectorIssuer(binding), AcceptanceOrdinal: 2}
+		got := verifiedReuseVector(t, parseReuseVector(t, wireU0, oracleReceiptSignature(wireU0, true)))
+		requireReceiptVectorCheck(t, CheckReuseCoordinate(got, coordinate), "")
+		changed := parseReuseVector(t, body, oracleReceiptSignature(body, true))
+		held := assertReceiptVectorVerification(t, verifyReuseVector(changed), coordinate.Issuer, binding, "", 1)
+		requireReceiptVectorCheck(t, CheckReuseCoordinate(held, coordinate), "expectation_mismatch")
+		coordinate.Issuer.AccountID = "acct-a-b"
+		requireReceiptVectorCheck(t, CheckReuseCoordinate(got, coordinate), "expectation_mismatch")
+		coordinate.Issuer = receiptVectorIssuer(binding)
+		coordinate.Issuer.Issuer.AuthorityStream = "stream-a-b"
+		requireReceiptVectorCheck(t, CheckReuseCoordinate(got, coordinate), "expectation_mismatch")
 	})
 	t.Run("reuse-max-ordinal", func(t *testing.T) {
 		f := reuseFields0(t)
@@ -757,6 +888,54 @@ func TestSyncDReceiptCoordinateBinding(t *testing.T) {
 		body := swapWire(t, wireU0, `"acceptance_ordinal":"2"`, `"acceptance_ordinal":"9223372036854775807"`)
 		requireReuseConstructor(t, f, body)
 		requireReuseTransport(t, body, oracleReceiptSignature(body, true))
+		got := verifiedReuseVector(t, parseReuseVector(t, body, oracleReceiptSignature(body, true)))
+		coordinate := ExpectedCoordinate{Issuer: receiptVectorIssuer(receiptVectorReuseBinding(t)), AcceptanceOrdinal: 1<<63 - 1}
+		requireReceiptVectorCheck(t, CheckReuseCoordinate(got, coordinate), "")
+		coordinate.AcceptanceOrdinal = 1 << 63
+		requireReceiptVectorCheck(t, CheckReuseCoordinate(got, coordinate), "invalid_value")
+	})
+	t.Run("wide-account", func(t *testing.T) {
+		account := AccountID(strings.Repeat("a", 128))
+		edit := func(t *testing.T, raw string) string {
+			return swapWire(t, raw, `"account_id":"acct-a"`, `"account_id":"`+string(account)+`"`)
+		}
+		t.Run("ordinary", func(t *testing.T) {
+			f := receiptFields0(t)
+			f.Subject.Context.AccountID = account
+			binding := receiptVectorBinding(account, f.Issuer, false)
+			signed := requireSignedOrdinaryVector(t, edit(t, wireR0), requireReceiptConstructor(t, f, edit(t, wireR0)), binding)
+			held := assertReceiptVectorVerification(t, verifyOrdinaryVector(signed), receiptVectorIssuer(binding), binding, "", 1)
+			requireReceiptVectorCheck(t, CheckReceiptCoordinate(held, ExpectedCoordinate{Issuer: receiptVectorIssuer(binding), AcceptanceOrdinal: 1}), "")
+		})
+		t.Run("reuse", func(t *testing.T) {
+			f := reuseFields0(t)
+			f.Subject.Context.AccountID = account
+			binding := receiptVectorBinding(account, f.Issuer, true)
+			signed := requireSignedReuseVector(t, edit(t, wireU0), requireReuseConstructor(t, f, edit(t, wireU0)), binding)
+			held := assertReceiptVectorVerification(t, verifyReuseVector(signed), receiptVectorIssuer(binding), binding, "", 1)
+			requireReceiptVectorCheck(t, CheckReuseCoordinate(held, ExpectedCoordinate{Issuer: receiptVectorIssuer(binding), AcceptanceOrdinal: 2}), "")
+		})
+	})
+	t.Run("malformed-expected-issuer", func(t *testing.T) {
+		ordinary := verifiedOrdinaryVector(t, parseOrdinaryVector(t, wireR0, oracleReceiptSignature(wireR0, false)))
+		reuse := verifiedReuseVector(t, parseReuseVector(t, wireU0, oracleReceiptSignature(wireU0, true)))
+		for _, test := range []struct {
+			name   string
+			change func(*ExpectedIssuer)
+		}{
+			{"empty-account", func(i *ExpectedIssuer) { i.AccountID = "" }},
+			{"account-grammar", func(i *ExpectedIssuer) { i.AccountID = "acct a" }},
+			{"signing-key-grammar", func(i *ExpectedIssuer) { i.Issuer.SigningKeyID = "?" }},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				coordinate := ExpectedCoordinate{Issuer: receiptVectorIssuer(receiptVectorOrdinaryBinding(t)), AcceptanceOrdinal: 1}
+				test.change(&coordinate.Issuer)
+				requireReceiptVectorCheck(t, CheckReceiptCoordinate(ordinary, coordinate), "invalid_identifier")
+				coordinate = ExpectedCoordinate{Issuer: receiptVectorIssuer(receiptVectorReuseBinding(t)), AcceptanceOrdinal: 2}
+				test.change(&coordinate.Issuer)
+				requireReceiptVectorCheck(t, CheckReuseCoordinate(reuse, coordinate), "invalid_identifier")
+			})
+		}
 	})
 	t.Run("malformed-ordinal", func(t *testing.T) {
 		f := receiptFields0(t)
@@ -850,6 +1029,10 @@ func testReceiptAcceptingFields(t *testing.T) {
 		f := receiptFields0(t)
 		f.AcceptanceOrdinal = 1<<63 - 1
 		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, `"acceptance_ordinal":"1"`, `"acceptance_ordinal":"9223372036854775807"`))
+		body := swapWire(t, wireR0, `"acceptance_ordinal":"1"`, `"acceptance_ordinal":"9223372036854775807"`)
+		held := verifiedOrdinaryVector(t, parseOrdinaryVector(t, body, oracleReceiptSignature(body, false)))
+		coord := ExpectedCoordinate{Issuer: receiptVectorIssuer(receiptVectorOrdinaryBinding(t)), AcceptanceOrdinal: 1<<63 - 1}
+		requireReceiptVectorCheck(t, CheckReceiptCoordinate(held, coord), "")
 		f.AcceptanceOrdinal++
 		got, err := NewReceipt(f, codecVectorLimits())
 		requireCodecFailure(t, got, err, "invalid_value")
@@ -985,6 +1168,7 @@ func TestSyncDReceiptImmutableBytes(t *testing.T) {
 	t.Run("wire-shape", testReceiptWireShape)
 	t.Run("parser-boundary-errors", testReceiptParserBoundaryErrors)
 	t.Run("commitment-encoding", testReceiptCommitmentEncoding)
+	t.Run("accepted-signature-copy", testReceiptAcceptedSignatureCopy)
 	t.Run("zero-accessors", testReceiptZeroAccessors)
 }
 
@@ -1054,6 +1238,7 @@ func testReceiptFieldGraphs(t *testing.T) {
 			held.fields.ResultCommitment.open() != resultR0 || string(held.canonical) != wireR0 {
 			t.Fatal("ordinary constructor did not own the result commitment and body")
 		}
+		requireSignedOrdinaryVector(t, wireR0, r, receiptVectorOrdinaryBinding(t))
 		sig := oracleReceiptSignature(wireR0, false)
 		got := requireOrdinaryTransport(t, wireR0, sig)
 		out := got.Fields()
@@ -1075,6 +1260,7 @@ func testReceiptFieldGraphs(t *testing.T) {
 		if string(held.canonical) != wireU0 {
 			t.Fatal("reuse constructor did not retain canonical body")
 		}
+		requireSignedReuseVector(t, wireU0, r, receiptVectorReuseBinding(t))
 		sig := oracleReceiptSignature(wireU0, true)
 		got := requireReuseTransport(t, wireU0, sig)
 		out := got.Fields()
@@ -1169,6 +1355,19 @@ func testReceiptSplitSignatureSize(t *testing.T) {
 			for _, width := range []int{63, 65} {
 				t.Run(strconv.Itoa(width), func(t *testing.T) {
 					test.rejectSplit(t, test.body, make([]byte, width), "signature_invalid")
+					full := oracleReceiptSignature(test.body, test.reuse)
+					raw := append(full, 0)[:width]
+					if test.reuse {
+						parsed, err := ParseSignedReuseRefusal([]byte(test.body), raw, codecVectorLimits())
+						requireCodecFailure(t, parsed, err, "signature_invalid")
+						binding := receiptVectorReuseBinding(t)
+						assertReceiptVectorVerification(t, verifyReuseVector(parsed), receiptVectorIssuer(binding), binding, "invalid_value", 0)
+					} else {
+						parsed, err := ParseSignedReceipt([]byte(test.body), raw, codecVectorLimits())
+						requireCodecFailure(t, parsed, err, "signature_invalid")
+						binding := receiptVectorOrdinaryBinding(t)
+						assertReceiptVectorVerification(t, verifyOrdinaryVector(parsed), receiptVectorIssuer(binding), binding, "invalid_value", 0)
+					}
 				})
 			}
 			// A signature of the declared width is structurally valid even with all bytes zero.
@@ -1289,22 +1488,87 @@ func testReceiptZeroAccessors(t *testing.T) {
 	if !reflect.DeepEqual(r.Fields(), ReceiptFields{}) || !reflect.DeepEqual(u.Fields(), ReuseFields{}) {
 		t.Fatal("zero signed wrapper returned nonzero claims")
 	}
+	ordinaryBinding, reuseBinding := receiptVectorOrdinaryBinding(t), receiptVectorReuseBinding(t)
+	ordinaryIssuer, reuseIssuer := receiptVectorIssuer(ordinaryBinding), receiptVectorIssuer(reuseBinding)
+	assertReceiptVectorVerification(t, verifyOrdinaryVector(r), ordinaryIssuer, ordinaryBinding, "invalid_value", 0)
+	assertReceiptVectorVerification(t, verifyReuseVector(u), reuseIssuer, reuseBinding, "invalid_value", 0)
+	ordinaryOperation := requireReceiptVectorOperation(t, wireE0, binding0())
+	reuseOperation := requireReceiptVectorOperation(t, wireE0Dark, binding0())
+	validR := verifiedOrdinaryVector(t, parseOrdinaryVector(t, wireR0, oracleReceiptSignature(wireR0, false)))
+	validU := verifiedReuseVector(t, parseReuseVector(t, wireU0, oracleReceiptSignature(wireU0, true)))
+	expectedSubject, result, original := receiptVectorSubject(t), receiptAssertion(t, resultR0), receiptAssertion(t, inputR0)
+	// Every check takes only a verified value of its own kind: with all other
+	// arguments matching, the zero value and a value verified as the other kind
+	// are refused.
+	for _, test := range []struct {
+		name  string
+		reuse bool
+		check func(HistoricalSignature) error
+	}{
+		{"receipt-operation", false, func(h HistoricalSignature) error { return CheckReceiptOperation(h, ordinaryOperation) }},
+		{"receipt-subject", false, func(h HistoricalSignature) error { return CheckReceiptSubject(h, expectedSubject) }},
+		{"receipt-result", false, func(h HistoricalSignature) error { return CheckReceiptResult(h, result) }},
+		{"receipt-outcome", false, func(h HistoricalSignature) error { return CheckReceiptOutcome(h, "accepted", "applied") }},
+		{"receipt-coordinate", false, func(h HistoricalSignature) error {
+			return CheckReceiptCoordinate(h, ExpectedCoordinate{Issuer: ordinaryIssuer, AcceptanceOrdinal: 1})
+		}},
+		{"reuse-operation", true, func(h HistoricalSignature) error {
+			return CheckReuseOperation(h, reuseOperation, original, "compare-a")
+		}},
+		{"reuse-coordinate", true, func(h HistoricalSignature) error {
+			return CheckReuseCoordinate(h, ExpectedCoordinate{Issuer: reuseIssuer, AcceptanceOrdinal: 2})
+		}},
+	} {
+		t.Run("verified-only/"+test.name, func(t *testing.T) {
+			own, other := validR, validU
+			if test.reuse {
+				own, other = validU, validR
+			}
+			requireReceiptVectorCheck(t, test.check(own), "")
+			requireReceiptVectorCheck(t, test.check(HistoricalSignature{}), "invalid_value")
+			requireReceiptVectorCheck(t, test.check(other), "invalid_value")
+		})
+	}
+	requireReceiptVectorCheck(t, CheckReceiptOperation(validR, ExpectedOperation{}), "invalid_value")
+	requireReceiptVectorCheck(t, CheckReceiptResult(validR, Commitment{}), "invalid_value")
+	requireReceiptVectorCheck(t, CheckReuseOperation(validU, ExpectedOperation{}, receiptAssertion(t, inputR0), "compare-a"), "invalid_value")
+	requireReceiptVectorCheck(t, CheckReuseOperation(validU, reuseOperation, Commitment{}, "compare-a"), "invalid_value")
+	subject := receiptVectorSubject(t)
+	subject.Input = Commitment{}
+	requireReceiptVectorCheck(t, CheckReceiptSubject(validR, subject), "invalid_value")
 }
 
 func TestSyncDReuseRefusalVectors(t *testing.T) {
 	t.Run("oracle-and-check", func(t *testing.T) {
 		rSig := oracleReceiptSignature(wireR0, false)
 		r := requireOrdinaryTransport(t, wireR0, rSig)
+		ordinaryBinding := receiptVectorOrdinaryBinding(t)
+		assertReceiptVectorVerification(t, verifyOrdinaryVector(r), receiptVectorIssuer(ordinaryBinding), ordinaryBinding, "", 1)
 		requireReuseConstructor(t, reuseFields0(t), wireU0)
 		u := requireReuseTransport(t, wireU0, oracleReceiptSignature(wireU0, true))
 		assertReceiptSignatureOracle(t, u, wireU0, true)
+		uRecord := requireReuseConstructor(t, reuseFields0(t), wireU0)
+		reuseBinding := receiptVectorReuseBinding(t)
+		signed := requireSignedReuseVector(t, wireU0, uRecord, reuseBinding)
+		historical := assertReceiptVectorVerification(t, verifyReuseVector(signed), receiptVectorIssuer(reuseBinding), reuseBinding, "", 1)
+		verified := historical.open()
+		if verified.binding != reuseBinding || verified.ordinary.open != nil {
+			t.Fatal("historical reuse verification retained a different binding or record kind")
+		}
+		assertReceiptBytes(t, verified.reuse, wireU0, oracleReceiptSignature(wireU0, true))
+		requireReceiptVectorCheck(t, CheckReuseOperation(historical, requireReceiptVectorOperation(t, wireE0Dark, binding0()), receiptAssertion(t, inputR0), "compare-a"), "")
 		assertReceiptBytes(t, r, wireR0, rSig)
 		assertReceiptSignatureOracle(t, r, wireR0, false)
+		assertReceiptVectorVerification(t, verifyOrdinaryVector(r), receiptVectorIssuer(ordinaryBinding), ordinaryBinding, "", 1)
 	})
 	t.Run("separate-domain", func(t *testing.T) {
 		sig := ed25519.Sign(oracleReceiptSigningKey(true), oracleReceiptMessage(oracleReceiptDomain, wireU0))
 		requireReuseTransport(t, wireU0, sig)
+		binding := receiptVectorReuseBinding(t)
+		assertReceiptVectorVerification(t, verifyReuseVector(parseReuseVector(t, wireU0, sig)), receiptVectorIssuer(binding), binding, "signature_invalid", 1)
+		t.Run("wrong-role-signature", testReceiptWrongRoleSignature)
 	})
+	t.Run("separate-injected-signer", testReceiptSeparateSigner)
 	t.Run("wrong-role-body", func(t *testing.T) {
 		f := receiptFields0(t)
 		f.Status, f.Reason, f.ResultCommitment = "conflict", "operation_id_reuse", nil
@@ -1321,6 +1585,7 @@ func TestSyncDReuseRefusalVectors(t *testing.T) {
 		requireCodecFailure(t, u, err, "invalid_value")
 		rejectReuseTransport(t, swapWire(t, wireU0, receiptAssertionText(inputU0), receiptAssertionText(inputR0)), "invalid_value")
 	})
+	t.Run("expected-reuse-fields", testReceiptExpectedReuse)
 	t.Run("causal-singleton", func(t *testing.T) {
 		f := reuseFields0(t)
 		f.CausalResult = ReuseCausalResult{}
@@ -1329,6 +1594,10 @@ func TestSyncDReuseRefusalVectors(t *testing.T) {
 		rejectReuseTransport(t, swapWire(t, wireU0, `{"kind":"operation_id_reuse"}`, `{"kind":"refusal"}`), "invalid_value")
 	})
 	t.Run("closed-typed-and-wire-fields", testReuseClosedFields)
+	t.Run("bad-sign-provider", testReceiptBadSigner)
+	t.Run("bad-signature", testReceiptSigningInvalidSignature)
+	t.Run("preflight-before-sign", testReceiptSigningPreflight)
+	t.Run("provider-panic", testReceiptProviderPanic)
 }
 
 func testReuseClosedFields(t *testing.T) {
@@ -1398,17 +1667,26 @@ func testReceiptPayloadExcluded(t *testing.T) {
 	body = swapWire(t, body, receiptAssertionText(resultR0), receiptAssertionText(probeResultAssertion))
 	requireReceiptConstructor(t, ordinary, body)
 	got := requireOrdinaryTransport(t, body, oracleReceiptSignature(body, false))
+	signed := requireSignedOrdinaryVector(t, body, requireReceiptConstructor(t, ordinary, body), receiptVectorOrdinaryBinding(t))
 
 	reuse := reuseFields0(t)
 	reuse.OriginalInputCommitment = ordinary.InputCommitment
 	reuseBody := swapWire(t, wireU0, receiptAssertionText(inputR0), receiptAssertionText(probeInput))
 	requireReuseConstructor(t, reuse, reuseBody)
 	gotReuse := requireReuseTransport(t, reuseBody, oracleReceiptSignature(reuseBody, true))
+	signedReuse := requireSignedReuseVector(t, reuseBody, requireReuseConstructor(t, reuse, reuseBody), receiptVectorReuseBinding(t))
 
 	for _, record := range [][]byte{got.BodyBytes(), gotReuse.BodyBytes()} {
 		for _, absent := range []string{"payload_probe_7", `"theme"`, `"document"`} {
 			if bytes.Contains(record, []byte(absent)) {
 				t.Fatal("record body includes a preference payload value or field")
+			}
+		}
+	}
+	for _, record := range [][]byte{signed.BodyBytes(), signedReuse.BodyBytes()} {
+		for _, absent := range []string{"payload_probe_7", `"theme"`, `"document"`} {
+			if bytes.Contains(record, []byte(absent)) {
+				t.Fatal("signed body includes a preference payload value or field")
 			}
 		}
 	}
@@ -1443,6 +1721,11 @@ func testReceiptFixedFormats(t *testing.T) {
 		ef.Context.Actions[0], ef.Payload, ef.Payload.Document, ef.Basis, Dependency{Kind: "operation", ID: wireID(4)},
 		prior.open().baseline, prior, binding0(), computed, PreferenceResult{Context: ef.Context, Payload: ef.Payload},
 	}
+	historicalBinding := receiptVectorOrdinaryBinding(t)
+	issuer := receiptVectorIssuer(historicalBinding)
+	historical := assertReceiptVectorVerification(t, verifyOrdinaryVector(signed), issuer, historicalBinding, "", 1)
+	values = append(values, historicalBinding, issuer, historical, requireReceiptVectorOperation(t, wireE0, binding0()),
+		receiptVectorSubject(t), ExpectedCoordinate{Issuer: issuer, AcceptanceOrdinal: 1})
 	for _, value := range values {
 		typ := reflect.TypeOf(value)
 		t.Run(typ.Name(), func(t *testing.T) {
@@ -1494,10 +1777,614 @@ func testReceiptClosedCodes(t *testing.T) {
 	if errors.Unwrap(compareErr) != nil {
 		t.Fatal("closed comparison error wraps another error")
 	}
+	binding := receiptVectorOrdinaryBinding(t)
+	valid := requireReceiptConstructor(t, receiptFields0(t), wireR0)
+	gotSigned, signErr := SignReceipt(valid, binding, receiptVectorSigner(func([]byte) ([]byte, error) {
+		return nil, probe
+	}), limits)
+	requireCodecFailure(t, gotSigned, signErr, "signing_unavailable")
+	assertReceiptFixedFormat(t, signErr, "signing_unavailable")
+	assertNoProviderError(t, signErr, probe)
+	signed := parseOrdinaryVector(t, wireR0, oracleReceiptSignature(wireR0, false))
+	gotHistorical, trustErr := VerifyReceiptSignature(t.Context(), signed, receiptVectorIssuer(binding), receiptVectorTrust(func(context.Context, ExpectedIssuer) (HistoricalKeyBinding, error) {
+		return HistoricalKeyBinding{}, probe
+	}))
+	requireCodecFailure(t, gotHistorical, trustErr, "trust_unavailable")
+	assertReceiptFixedFormat(t, trustErr, "trust_unavailable")
+	assertNoProviderError(t, trustErr, probe)
+	if errors.Unwrap(signErr) != nil || errors.Unwrap(trustErr) != nil {
+		t.Fatal("closed signing or trust error wraps another error")
+	}
 	for _, err := range []CodecError{{}, {codecCode(255)}} {
 		if err.Code() != "invalid_value" || err.Error() != "invalid_value" {
 			t.Fatal("invalid code did not reduce to the closed default")
 		}
 		assertReceiptFixedFormat(t, err, "invalid_value")
 	}
+}
+
+type receiptVectorSigner func([]byte) ([]byte, error)
+
+func (sign receiptVectorSigner) Sign(message []byte) ([]byte, error) {
+	return sign(message)
+}
+
+type receiptVectorTrust func(context.Context, ExpectedIssuer) (HistoricalKeyBinding, error)
+
+func (trust receiptVectorTrust) HistoricalKey(ctx context.Context, issuer ExpectedIssuer) (HistoricalKeyBinding, error) {
+	return trust(ctx, issuer)
+}
+
+func receiptVectorBinding(account AccountID, issuer Issuer, reuse bool) HistoricalKeyBinding {
+	public := oracleReceiptSigningKey(reuse).Public().(ed25519.PublicKey)
+	return HistoricalKeyBinding{AccountID: account, Issuer: issuer, PublicKey: [32]byte(public)}
+}
+
+func receiptVectorIssuer(binding HistoricalKeyBinding) ExpectedIssuer {
+	return ExpectedIssuer{AccountID: binding.AccountID, Issuer: binding.Issuer}
+}
+
+func receiptVectorOrdinaryBinding(t testing.TB) HistoricalKeyBinding {
+	return receiptVectorBinding("acct-a", receiptFields0(t).Issuer, false)
+}
+
+func receiptVectorReuseBinding(t testing.TB) HistoricalKeyBinding {
+	return receiptVectorBinding("acct-a", reuseFields0(t).Issuer, true)
+}
+
+func requireReceiptVectorOperation(t *testing.T, rawEnvelope string, binding ComparisonBinding) ExpectedOperation {
+	t.Helper()
+	e := requireWire(t, rawEnvelope, rawEnvelope)
+	computed := requireInputOracle(t, e, binding, hmacKey0, rawEnvelope)
+	want, err := ExpectOperation(e, computed)
+	if err != nil || reflect.ValueOf(want).IsZero() {
+		t.Fatal("independently checked comparison did not bind the retained envelope")
+	}
+	return want
+}
+
+func receiptVectorSubject(t *testing.T) ExpectedReceiptSubject {
+	t.Helper()
+	f := receiptFields0(t)
+	return ExpectedReceiptSubject{Subject: f.Subject, KeyID: "compare-a", Input: receiptAssertion(t, inputR0)}
+}
+
+func requireReceiptVectorCheck(t *testing.T, err error, code ErrorCode) {
+	t.Helper()
+	if code == "" {
+		if err != nil {
+			t.Fatal("independent expectation did not match")
+		}
+		return
+	}
+	requireCodecFailure(t, struct{}{}, err, code)
+}
+
+func requireReceiptVectorSigner(t *testing.T, key ed25519.PrivateKey) ReceiptSigner {
+	t.Helper()
+	provider, err := NewEd25519Signer(key)
+	if err != nil || provider == nil {
+		t.Fatal("valid expanded Ed25519 key did not construct a signer")
+	}
+	return provider
+}
+
+func requireSignedOrdinaryVector(t *testing.T, body string, record Receipt, binding HistoricalKeyBinding) SignedReceipt {
+	t.Helper()
+	provider := requireReceiptVectorSigner(t, oracleReceiptSigningKey(false))
+	got, err := SignReceipt(record, binding, provider, codecVectorLimits())
+	if err != nil {
+		t.Fatal("ordinary signing refused a valid body and binding")
+	}
+	assertReceiptBytes(t, got, body, oracleReceiptSignature(body, false))
+	assertReceiptSignatureOracle(t, got, body, false)
+	return got
+}
+
+func requireSignedReuseVector(t *testing.T, body string, record ReuseRefusal, binding HistoricalKeyBinding) SignedReuseRefusal {
+	t.Helper()
+	provider := requireReceiptVectorSigner(t, oracleReceiptSigningKey(true))
+	got, err := SignReuseRefusal(record, binding, provider, codecVectorLimits())
+	if err != nil {
+		var failure CodecError
+		if errors.As(err, &failure) {
+			t.Fatalf("reuse signing refused a valid body and binding with %s", failure.Code())
+		}
+		t.Fatal("reuse signing refused a valid body and binding")
+	}
+	assertReceiptBytes(t, got, body, oracleReceiptSignature(body, true))
+	assertReceiptSignatureOracle(t, got, body, true)
+	return got
+}
+
+type receiptVectorVerify func(context.Context, ExpectedIssuer, ReceiptTrustVerifier) (HistoricalSignature, error)
+
+func verifyOrdinaryVector(got SignedReceipt) receiptVectorVerify {
+	return func(ctx context.Context, expected ExpectedIssuer, trust ReceiptTrustVerifier) (HistoricalSignature, error) {
+		return VerifyReceiptSignature(ctx, got, expected, trust)
+	}
+}
+
+func verifyReuseVector(got SignedReuseRefusal) receiptVectorVerify {
+	return func(ctx context.Context, expected ExpectedIssuer, trust ReceiptTrustVerifier) (HistoricalSignature, error) {
+		return VerifyReuseSignature(ctx, got, expected, trust)
+	}
+}
+
+func assertReceiptVectorVerification(t *testing.T, verify receiptVectorVerify, expected ExpectedIssuer, binding HistoricalKeyBinding, code ErrorCode, wantCalls int) HistoricalSignature {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	provider := receiptVectorTrust(func(gotCtx context.Context, got ExpectedIssuer) (HistoricalKeyBinding, error) {
+		calls++
+		if gotCtx != ctx || got != expected {
+			t.Fatal("trust received a different context or independently selected issuer")
+		}
+		return binding, nil
+	})
+	result, err := verify(ctx, expected, provider)
+	if calls != wantCalls {
+		t.Fatalf("trust calls = %d, want %d", calls, wantCalls)
+	}
+	if code != "" {
+		requireCodecFailure(t, result, err, code)
+		return result
+	}
+	if err != nil || reflect.ValueOf(result).IsZero() {
+		t.Fatal("valid known historical signature was refused")
+	}
+	return result
+}
+
+// verifiedOrdinaryVector verifies an oracle-signed receipt under the oracle key
+// at its own coordinates: the expectation checks take only a verified value.
+func verifiedOrdinaryVector(t *testing.T, got SignedReceipt) HistoricalSignature {
+	t.Helper()
+	f := got.Fields()
+	binding := receiptVectorBinding(f.Subject.Context.AccountID, f.Issuer, false)
+	return assertReceiptVectorVerification(t, verifyOrdinaryVector(got), receiptVectorIssuer(binding), binding, "", 1)
+}
+
+// verifiedReuseVector verifies an oracle-signed reuse refusal in the same way.
+func verifiedReuseVector(t *testing.T, got SignedReuseRefusal) HistoricalSignature {
+	t.Helper()
+	f := got.Fields()
+	binding := receiptVectorBinding(f.Subject.Context.AccountID, f.Issuer, true)
+	return assertReceiptVectorVerification(t, verifyReuseVector(got), receiptVectorIssuer(binding), binding, "", 1)
+}
+
+func parseOrdinaryVector(t *testing.T, body string, signature []byte) SignedReceipt {
+	t.Helper()
+	got, err := ParseSignedReceipt([]byte(body), signature, codecVectorLimits())
+	if err != nil {
+		t.Fatal("fixture did not reach ordinary signature checks")
+	}
+	return got
+}
+
+func parseReuseVector(t *testing.T, body string, signature []byte) SignedReuseRefusal {
+	t.Helper()
+	got, err := ParseSignedReuseRefusal([]byte(body), signature, codecVectorLimits())
+	if err != nil {
+		t.Fatal("fixture did not reach reuse signature checks")
+	}
+	return got
+}
+
+func assertReceiptVectorSubjectMismatch(t *testing.T, body string) SignedReceipt {
+	t.Helper()
+	got := parseOrdinaryVector(t, body, oracleReceiptSignature(body, false))
+	held := verifiedOrdinaryVector(t, got)
+	requireReceiptVectorCheck(t, CheckReceiptOperation(held, requireReceiptVectorOperation(t, wireE0, binding0())), "expectation_mismatch")
+	requireReceiptVectorCheck(t, CheckReceiptSubject(held, receiptVectorSubject(t)), "expectation_mismatch")
+	return got
+}
+
+func testReceiptWrongPublicKey(t *testing.T) {
+	ordinary := parseOrdinaryVector(t, wireR0, oracleReceiptSignature(wireR0, false))
+	binding := receiptVectorBinding("acct-a", receiptFields0(t).Issuer, true)
+	assertReceiptVectorVerification(t, verifyOrdinaryVector(ordinary), receiptVectorIssuer(binding), binding, "signature_invalid", 1)
+}
+
+func testReceiptSignatureBindsFields(t *testing.T) {
+	// The other independently signed variants also reject the unchanged R0
+	// signature. These two isolate the fields named in the framing mutation.
+	t.Run("stream", func(t *testing.T) {
+		f := receiptFields0(t)
+		f.Issuer.AuthorityStream = "stream-a-b"
+		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, `"stream-a"`, `"stream-a-b"`))
+	})
+	t.Run("ordinal", func(t *testing.T) {
+		f := receiptFields0(t)
+		f.AcceptanceOrdinal = 2
+		testReceiptOrdinaryVariant(t, f, swapWire(t, wireR0, `"acceptance_ordinal":"1"`, `"acceptance_ordinal":"2"`))
+	})
+}
+
+func testReceiptWrongRoleSignature(t *testing.T) {
+	ordinarySignature := oracleReceiptSignature(wireR0, false)
+	foreign := parseReuseVector(t, wireU0, ordinarySignature)
+	// Select the public key that really signed the ordinary record. This keeps
+	// the wrong record/domain as the only reason mathematical verification fails.
+	binding := receiptVectorBinding("acct-a", reuseFields0(t).Issuer, false)
+	assertReceiptVectorVerification(t, verifyReuseVector(foreign), receiptVectorIssuer(binding), binding, "signature_invalid", 1)
+}
+
+type receiptVectorSigningCall func(HistoricalKeyBinding, ReceiptSigner, Limits) (receiptByteAccessor, error)
+
+type receiptVectorSigningPath struct {
+	body, domain string
+	reuse        bool
+	binding      HistoricalKeyBinding
+	sign, zero   receiptVectorSigningCall
+}
+
+func eachReceiptVectorSigningPath(t *testing.T, run func(*testing.T, receiptVectorSigningPath)) {
+	t.Helper()
+	t.Run("ordinary", func(t *testing.T) {
+		bind := func(r Receipt) receiptVectorSigningCall {
+			return func(binding HistoricalKeyBinding, signer ReceiptSigner, limits Limits) (receiptByteAccessor, error) {
+				return SignReceipt(r, binding, signer, limits)
+			}
+		}
+		path := receiptVectorSigningPath{
+			body: wireR0, domain: oracleReceiptDomain, binding: receiptVectorOrdinaryBinding(t),
+			sign: bind(requireReceiptConstructor(t, receiptFields0(t), wireR0)), zero: bind(Receipt{}),
+		}
+		run(t, path)
+	})
+	t.Run("reuse", func(t *testing.T) {
+		bind := func(r ReuseRefusal) receiptVectorSigningCall {
+			return func(binding HistoricalKeyBinding, signer ReceiptSigner, limits Limits) (receiptByteAccessor, error) {
+				return SignReuseRefusal(r, binding, signer, limits)
+			}
+		}
+		path := receiptVectorSigningPath{
+			body: wireU0, domain: oracleReuseDomain, reuse: true, binding: receiptVectorReuseBinding(t),
+			sign: bind(requireReuseConstructor(t, reuseFields0(t), wireU0)), zero: bind(ReuseRefusal{}),
+		}
+		run(t, path)
+	})
+}
+
+func requireReceiptSigningFailure(t *testing.T, got receiptByteAccessor, err error, want ErrorCode) {
+	t.Helper()
+	requireReceiptVectorCheck(t, err, want)
+	if got == nil || !reflect.ValueOf(got).IsZero() {
+		t.Fatal("signing failure did not return the zero record")
+	}
+}
+
+func testReceiptAcceptedSignatureCopy(t *testing.T) {
+	eachReceiptVectorSigningPath(t, func(t *testing.T, path receiptVectorSigningPath) {
+		want := oracleReceiptSignature(path.body, path.reuse)
+		frame := oracleReceiptMessage(path.domain, path.body)
+		t.Run("sign-original", func(t *testing.T) {
+			var retainedMessage, retainedSignature []byte
+			calls := 0
+			provider := receiptVectorSigner(func(message []byte) ([]byte, error) {
+				calls++
+				if !bytes.Equal(message, frame) {
+					t.Fatal("signer did not receive the exact independent message")
+				}
+				retainedMessage = message
+				retainedSignature = ed25519.Sign(oracleReceiptSigningKey(path.reuse), message)
+				message[0] ^= 1
+				return retainedSignature, nil
+			})
+			got, err := path.sign(path.binding, provider, codecVectorLimits())
+			if calls != 1 || err != nil {
+				t.Fatal("signature over original bytes failed after mutation of the throwaway argument")
+			}
+			clear(retainedMessage)
+			clear(retainedSignature)
+			assertReceiptBytes(t, got, path.body, want)
+		})
+		t.Run("sign-mutated", func(t *testing.T) {
+			calls := 0
+			provider := receiptVectorSigner(func(message []byte) ([]byte, error) {
+				calls++
+				if !bytes.Equal(message, frame) {
+					t.Fatal("signer did not receive the exact independent message")
+				}
+				message[len(message)-1] ^= 1
+				return ed25519.Sign(oracleReceiptSigningKey(path.reuse), message), nil
+			})
+			got, err := path.sign(path.binding, provider, codecVectorLimits())
+			if calls != 1 {
+				t.Fatal("signer must be invoked once for a shape-valid record")
+			}
+			requireReceiptSigningFailure(t, got, err, "signature_invalid")
+		})
+	})
+}
+
+func testReceiptSeparateSigner(t *testing.T) {
+	record := requireReuseConstructor(t, reuseFields0(t), wireU0)
+	binding := receiptVectorReuseBinding(t)
+	frame := oracleReceiptMessage(oracleReuseDomain, wireU0)
+	for _, wrong := range []bool{false, true} {
+		name := "reuse"
+		if wrong {
+			name = "ordinary"
+		}
+		t.Run(name, func(t *testing.T) {
+			key := oracleReceiptSigningKey(!wrong)
+			calls := 0
+			provider := receiptVectorSigner(func(message []byte) ([]byte, error) {
+				calls++
+				if !bytes.Equal(message, frame) {
+					t.Fatal("injected signer got a different reuse frame")
+				}
+				return ed25519.Sign(key, message), nil
+			})
+			got, err := SignReuseRefusal(record, binding, provider, codecVectorLimits())
+			if calls != 1 {
+				t.Fatal("well-formed reuse binding must invoke signer exactly once")
+			}
+			if wrong {
+				requireCodecFailure(t, got, err, "signature_invalid")
+				return
+			}
+			if err != nil {
+				t.Fatal("selected correct reuse signer was refused")
+			}
+			assertReceiptBytes(t, got, wireU0, oracleReceiptSignature(wireU0, true))
+		})
+	}
+}
+
+func testReceiptExpectedReuse(t *testing.T) {
+	got := verifiedReuseVector(t, parseReuseVector(t, wireU0, oracleReceiptSignature(wireU0, true)))
+	dark := requireReceiptVectorOperation(t, wireE0Dark, binding0())
+	original := receiptAssertion(t, inputR0)
+	changedOriginal := inputR0
+	changedOriginal[0] ^= 1
+	t.Run("original-input", func(t *testing.T) {
+		assertion := receiptAssertion(t, changedOriginal)
+		requireReceiptVectorCheck(t, CheckReuseOperation(got, dark, assertion, "compare-a"), "expectation_mismatch")
+	})
+	t.Run("original-key", func(t *testing.T) {
+		requireReceiptVectorCheck(t, CheckReuseOperation(got, dark, original, "compare-a-b"), "expectation_mismatch")
+	})
+	t.Run("body-key", func(t *testing.T) {
+		changed := swapWire(t, wireU0, `"compare-a"`, `"compare-a-b"`)
+		binding := receiptVectorReuseBinding(t)
+		signed := parseReuseVector(t, changed, oracleReceiptSignature(changed, true))
+		held := assertReceiptVectorVerification(t, verifyReuseVector(signed), receiptVectorIssuer(binding), binding, "", 1)
+		requireReceiptVectorCheck(t, CheckReuseOperation(held, dark, original, "compare-a"), "expectation_mismatch")
+	})
+	t.Run("computed-key", func(t *testing.T) {
+		e := requireWire(t, wireE0Dark, wireE0Dark)
+		binding := binding0()
+		binding.KeyID = "compare-a-b"
+		// The controlled comparison assertion isolates binding identity from the
+		// conflicting assertion comparison, which is tested independently below.
+		p := hmacSHA256(func([]byte) ([32]byte, error) { return inputU0, nil })
+		computed, err := ComputeInput(e, binding, p, codecVectorLimits())
+		if err != nil {
+			t.Fatal("controlled conflicting assertion could not be computed")
+		}
+		operation, err := ExpectOperation(e, computed)
+		if err != nil {
+			t.Fatal("controlled conflicting assertion could not be paired")
+		}
+		requireReceiptVectorCheck(t, CheckReuseOperation(got, operation, original, "compare-a"), "expectation_mismatch")
+	})
+	t.Run("conflicting-input", func(t *testing.T) {
+		auto := requireReceiptVectorOperation(t, wireE0, binding0())
+		requireReceiptVectorCheck(t, CheckReuseOperation(got, auto, original, "compare-a"), "expectation_mismatch")
+	})
+	t.Run("different-account-operation", func(t *testing.T) {
+		changed := swapWire(t, wireE0Dark, `"account_id":"acct-a"`, `"account_id":"acct-a-b"`)
+		changed = strings.ReplaceAll(changed, strconv.Quote(wireHex(1)), strconv.Quote(wireHex(33)))
+		binding := ComparisonBinding{AccountID: "acct-a-b", OperationID: wireID(33), KeyID: "compare-a"}
+		operation := requireReceiptVectorOperation(t, changed, binding)
+		requireReceiptVectorCheck(t, CheckReuseOperation(got, operation, original, "compare-a"), "expectation_mismatch")
+	})
+	t.Run("subject-sequence", func(t *testing.T) {
+		edit := func(raw string) string {
+			return swapWire(t, raw, `"origin_sequence":"0"`, `"origin_sequence":"1"`)
+		}
+		withSequence := edit(wireU0)
+		commitment := oracleMAC(hmacKey0, oracleFrame("witself.sync.input.v1", binding0(), edit(wireE0Dark)))
+		changed := swapWire(t, withSequence, receiptAssertionText(inputU0), receiptAssertionText(commitment))
+		binding := receiptVectorReuseBinding(t)
+		f := reuseFields0(t)
+		f.Subject.Context.Origin.OriginSequence = 1
+		f.ConflictingCommitment = receiptAssertion(t, commitment)
+		signed := requireSignedReuseVector(t, changed, requireReuseConstructor(t, f, changed), binding)
+		held := assertReceiptVectorVerification(t, verifyReuseVector(signed), receiptVectorIssuer(binding), binding, "", 1)
+		requireReceiptVectorCheck(t, CheckReuseOperation(held, dark, original, "compare-a"), "expectation_mismatch")
+
+		// Neither the conflicting assertion nor the stable original scope can
+		// excuse another context carrying a correctly signed subject.
+		stale := parseReuseVector(t, withSequence, oracleReceiptSignature(withSequence, true))
+		heldStale := assertReceiptVectorVerification(t, verifyReuseVector(stale), receiptVectorIssuer(binding), binding, "", 1)
+		requireReceiptVectorCheck(t, CheckReuseOperation(heldStale, dark, original, "compare-a"), "expectation_mismatch")
+	})
+}
+
+func testReceiptBadSigner(t *testing.T) {
+	eachReceiptVectorSigningPath(t, func(t *testing.T, path receiptVectorSigningPath) {
+		var typedNil receiptVectorSigner
+		for _, tc := range []struct {
+			name   string
+			signer ReceiptSigner
+		}{{"nil", nil}, {"typed-nil", typedNil}} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := path.sign(path.binding, tc.signer, codecVectorLimits())
+				requireReceiptSigningFailure(t, got, err, "signing_unavailable")
+			})
+		}
+		t.Run("provider-error", func(t *testing.T) {
+			probe := errors.New("signing-provider-receipt-probe")
+			calls := 0
+			// A returned valid width and bytes cannot mask a provider error.
+			provider := receiptVectorSigner(func([]byte) ([]byte, error) {
+				calls++
+				return oracleReceiptSignature(path.body, path.reuse), probe
+			})
+			got, err := path.sign(path.binding, provider, codecVectorLimits())
+			if calls != 1 {
+				t.Fatal("failing signer was invoked a different number of times")
+			}
+			requireReceiptSigningFailure(t, got, err, "signing_unavailable")
+			assertReceiptFixedFormat(t, err, "signing_unavailable")
+			assertNoProviderError(t, err, probe)
+		})
+	})
+}
+
+func testReceiptSigningInvalidSignature(t *testing.T) {
+	eachReceiptVectorSigningPath(t, func(t *testing.T, path receiptVectorSigningPath) {
+		valid := oracleReceiptSignature(path.body, path.reuse)
+		bad := bytes.Clone(valid)
+		bad[0] ^= 1
+		for _, test := range []struct {
+			name      string
+			signature []byte
+		}{
+			{"short", valid[:63]},
+			{"long", append(bytes.Clone(valid), 0)},
+			{"invalid", bad},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				calls := 0
+				provider := receiptVectorSigner(func([]byte) ([]byte, error) {
+					calls++
+					return test.signature, nil
+				})
+				got, err := path.sign(path.binding, provider, codecVectorLimits())
+				if calls != 1 {
+					t.Fatal("provider signature was checked without exactly one call")
+				}
+				requireReceiptSigningFailure(t, got, err, "signature_invalid")
+			})
+		}
+	})
+	t.Run("expanded-key", func(t *testing.T) {
+		key := oracleReceiptSigningKey(false)
+		bad := bytes.Clone(key)
+		bad[len(bad)-1] ^= 1
+		for _, test := range []struct {
+			name string
+			key  ed25519.PrivateKey
+		}{
+			{"short", key[:63]},
+			{"long", append(bytes.Clone(key), 0)},
+			{"corrupted", bad},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				got, err := NewEd25519Signer(test.key)
+				requireCodecFailure(t, got, err, "invalid_value")
+			})
+		}
+		t.Run("owned", func(t *testing.T) {
+			provider := requireReceiptVectorSigner(t, key)
+			clear(key)
+			frame := oracleReceiptMessage(oracleReceiptDomain, wireR0)
+			got, err := provider.Sign(frame)
+			if err != nil || !bytes.Equal(got, oracleReceiptSignature(wireR0, false)) {
+				t.Fatal("signer no longer owned a valid independent key after caller mutation")
+			}
+		})
+	})
+}
+
+func testReceiptSigningPreflight(t *testing.T) {
+	eachReceiptVectorSigningPath(t, func(t *testing.T, path receiptVectorSigningPath) {
+		type testCase struct {
+			name    string
+			sign    receiptVectorSigningCall
+			binding HistoricalKeyBinding
+			limits  Limits
+			want    ErrorCode
+		}
+		limits := codecVectorLimits()
+		wrongAccount, wrongIssuer, staleEpoch, malformedAccount := path.binding, path.binding, path.binding, path.binding
+		wrongAccount.AccountID = "acct-a-b"
+		malformedAccount.AccountID = "acct a"
+		wrongIssuer.Issuer.IssuerID = "issuer-a-b"
+		staleEpoch.Issuer.Incarnation.LifecycleEpoch = 1
+		staleEpoch.Issuer.AuthorityEpoch.Epoch = 1
+		short := limits
+		short.MaxCanonicalBytes = len(path.body) + 109
+		invalid := limits
+		invalid.MaxNodes = 0
+		for _, tc := range []testCase{
+			{"account", path.sign, wrongAccount, limits, "invalid_scope"},
+			{"issuer", path.sign, wrongIssuer, limits, "invalid_scope"},
+			{"stale-epoch", path.sign, staleEpoch, limits, "invalid_scope"},
+			{"malformed-account", path.sign, malformedAccount, limits, "invalid_identifier"},
+			{"zero-body", path.zero, path.binding, limits, "invalid_value"},
+			{"zero-body-before-scope", path.zero, wrongIssuer, limits, "invalid_value"},
+			{"limits-before-body", path.zero, path.binding, invalid, "invalid_limits"},
+			{"transport-budget", path.sign, path.binding, short, "canonical_limit"},
+			{"transport-before-scope", path.sign, wrongIssuer, short, "canonical_limit"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				calls := 0
+				provider := receiptVectorSigner(func([]byte) ([]byte, error) {
+					calls++
+					return nil, nil
+				})
+				got, err := tc.sign(tc.binding, provider, tc.limits)
+				if calls != 0 {
+					t.Fatalf("signer called %d times before refusal, want zero", calls)
+				}
+				requireReceiptSigningFailure(t, got, err, tc.want)
+			})
+		}
+	})
+}
+
+func testReceiptProviderPanic(t *testing.T) {
+	type providerPanic struct{ marker int }
+	sentinel := &providerPanic{marker: 1}
+	expectPanic := func(t *testing.T, call func(*int)) {
+		t.Helper()
+		calls := 0
+		defer func() {
+			if recover() != sentinel {
+				t.Fatal("injected provider panic did not propagate unchanged")
+			}
+			if calls != 1 {
+				t.Fatal("panicking provider must be called exactly once")
+			}
+		}()
+		call(&calls)
+	}
+	t.Run("signer", func(t *testing.T) {
+		eachReceiptVectorSigningPath(t, func(t *testing.T, path receiptVectorSigningPath) {
+			expectPanic(t, func(calls *int) {
+				_, _ = path.sign(path.binding, receiptVectorSigner(func([]byte) ([]byte, error) {
+					(*calls)++
+					panic(sentinel)
+				}), codecVectorLimits())
+			})
+		})
+	})
+	t.Run("trust", func(t *testing.T) {
+		ordinary := parseOrdinaryVector(t, wireR0, oracleReceiptSignature(wireR0, false))
+		reuse := parseReuseVector(t, wireU0, oracleReceiptSignature(wireU0, true))
+		for _, test := range []struct {
+			name    string
+			verify  receiptVectorVerify
+			binding HistoricalKeyBinding
+		}{
+			{"ordinary", verifyOrdinaryVector(ordinary), receiptVectorOrdinaryBinding(t)},
+			{"reuse", verifyReuseVector(reuse), receiptVectorReuseBinding(t)},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				expectPanic(t, func(calls *int) {
+					_, _ = test.verify(t.Context(), receiptVectorIssuer(test.binding), receiptVectorTrust(func(context.Context, ExpectedIssuer) (HistoricalKeyBinding, error) {
+						(*calls)++
+						panic(sentinel)
+					}))
+				})
+			})
+		}
+	})
 }

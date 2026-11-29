@@ -2,6 +2,7 @@ package syncprotocol
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
@@ -481,6 +482,7 @@ func TestSyncDCodecResourceBounds(t *testing.T) {
 	testInvalidCodecLimits(t, l0)
 	testCodecStagePrecedence(t, l0)
 	testReceiptTransportBounds(t, l0)
+	t.Run("SignTransportBudget", testSignTransportBudget)
 	testRefusalConstructorBounds(t, l0)
 }
 
@@ -608,6 +610,7 @@ func testInvalidCodecLimits(t *testing.T, l0 Limits) {
 						requireCodecFailure(t, got, err, "invalid_limits")
 						testEnvelopeInvalidLimits(t, limits)
 						testReceiptInvalidLimits(t, limits)
+						testSigningInvalidLimits(t, limits)
 					})
 				}
 			})
@@ -1072,6 +1075,9 @@ func TestSyncDSealedPayloadStructure(t *testing.T) {
 	if reflect.TypeOf(hmacSHA256(nil)).Kind() != reflect.Func {
 		t.Fatal("built-in MAC provider must store its key in a closure")
 	}
+	if reflect.TypeOf(ed25519Signer(nil)).Kind() != reflect.Func {
+		t.Fatal("built-in signer must store its key in a closure")
+	}
 	errType := reflect.TypeOf(CodecError{})
 	if !errType.Comparable() || errType.NumField() != 1 || errType.Field(0).IsExported() ||
 		(errType.Field(0).Type.Kind() != reflect.Uint8 && errType.Field(0).Type.Kind() != reflect.Int8) {
@@ -1320,6 +1326,101 @@ func testRecordBoundPaths[T receiptByteAccessor](t *testing.T, l0 Limits, prefix
 			got, err = path.parse(" "+f.body, f.signature, " "+f.wire, limits)
 			requireCodecFailure(t, got, err, "noncanonical_body")
 		})
+	}
+}
+
+func testSignTransportBudget(t *testing.T) {
+	l0 := codecVectorLimits()
+	rf := receiptFields0(t)
+	uf := reuseFields0(t)
+	r, err := NewReceipt(rf, l0)
+	if err != nil {
+		t.Fatal("could not construct ordinary signing budget fixture")
+	}
+	u, err := NewReuseRefusal(uf, l0)
+	if err != nil {
+		t.Fatal("could not construct reuse signing budget fixture")
+	}
+	t.Run("Ordinary", func(t *testing.T) {
+		binding := receiptVectorBinding(rf.Subject.Context.AccountID, rf.Issuer, false)
+		testProspectiveSignLimits(t, wireR0, false, 1579, 114, func(signer ReceiptSigner, limits Limits) (SignedReceipt, error) {
+			return SignReceipt(r, binding, signer, limits)
+		})
+	})
+	t.Run("Reuse", func(t *testing.T) {
+		binding := receiptVectorBinding(uf.Subject.Context.AccountID, uf.Issuer, true)
+		testProspectiveSignLimits(t, wireU0, true, 1510, 110, func(signer ReceiptSigner, limits Limits) (SignedReuseRefusal, error) {
+			return SignReuseRefusal(u, binding, signer, limits)
+		})
+	})
+}
+
+func testProspectiveSignLimits[T receiptByteAccessor](t *testing.T, body string, reuse bool, wireBytes, wireNodes int,
+	sign func(ReceiptSigner, Limits) (T, error),
+) {
+	t.Helper()
+	domain := oracleReceiptDomain
+	if reuse {
+		domain = oracleReuseDomain
+	}
+	signature := oracleReceiptSignature(body, reuse)
+	wantMessage := oracleReceiptMessage(domain, body)
+	for _, boundary := range []struct {
+		name  string
+		exact int
+		set   func(*Limits, int)
+		code  ErrorCode
+	}{
+		{"Canonical", wireBytes, func(l *Limits, n int) { l.MaxCanonicalBytes = n }, "canonical_limit"},
+		{"Nodes", wireNodes, func(l *Limits, n int) { l.MaxNodes = n }, "node_limit"},
+		{"Depth", 7, func(l *Limits, n int) { l.MaxDepth = n }, "depth_limit"},
+		{"SignatureString", 86, func(l *Limits, n int) { l.MaxStringBytes = n }, "string_limit"},
+		{"Members", 11, func(l *Limits, n int) { l.MaxContainerMembers = n }, "member_limit"},
+		{"NoRawInputCharge", 1, func(l *Limits, n int) { l.MaxInputBytes = n }, ""},
+	} {
+		t.Run(boundary.name, func(t *testing.T) {
+			calls := 0
+			signer := receiptVectorSigner(func(message []byte) ([]byte, error) {
+				calls++
+				if !bytes.Equal(message, wantMessage) {
+					t.Fatal("signer received a different prospective record message")
+				}
+				return ed25519.Sign(oracleReceiptSigningKey(reuse), message), nil
+			})
+			limits := codecVectorLimits()
+			boundary.set(&limits, boundary.exact)
+			got, err := sign(signer, limits)
+			if err != nil || calls != 1 {
+				t.Fatal("exact signing limit must succeed with one signer call")
+			}
+			assertReceiptBytes(t, got, body, signature)
+			if boundary.code == "" {
+				return
+			}
+			calls = 0
+			boundary.set(&limits, boundary.exact-1)
+			got, err = sign(signer, limits)
+			requireCodecFailure(t, got, err, boundary.code)
+			if calls != 0 {
+				t.Fatal("exceeded signing limit must be checked before the signer")
+			}
+		})
+	}
+}
+
+func testSigningInvalidLimits(t *testing.T, limits Limits) {
+	t.Helper()
+	calls := 0
+	signer := receiptVectorSigner(func([]byte) ([]byte, error) {
+		calls++
+		return nil, errors.New("signer called before invalid limits")
+	})
+	r, err := SignReceipt(Receipt{}, HistoricalKeyBinding{}, signer, limits)
+	requireCodecFailure(t, r, err, "invalid_limits")
+	u, err := SignReuseRefusal(ReuseRefusal{}, HistoricalKeyBinding{}, signer, limits)
+	requireCodecFailure(t, u, err, "invalid_limits")
+	if calls != 0 {
+		t.Fatal("invalid limits must be checked before the signer")
 	}
 }
 

@@ -2,6 +2,7 @@ package syncprotocol
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -1081,6 +1082,17 @@ func TestSyncDComparisonCustody(t *testing.T) {
 		if digest == oracleMAC(hmacKey0, oracleFrame("witself.sync.input.v1", binding, wireE0)) {
 			t.Fatal("input and result oracle commitments must differ")
 		}
+		r, err := ParseSignedReceipt([]byte(wireR0), oracleReceiptSignature(wireR0, false), codecVectorLimits())
+		if err != nil || CheckReceiptResult(verifiedOrdinaryVector(t, r), got) != nil {
+			t.Fatal("computed result must match the independently signed result assertion")
+		}
+		inputAsResult := swapWire(t, wireR0, `"result_commitment":"`+receiptAssertionText(resultR0)+`"`,
+			`"result_commitment":"`+receiptAssertionText(inputR0)+`"`)
+		r, err = ParseSignedReceipt([]byte(inputAsResult), oracleReceiptSignature(inputAsResult, false), codecVectorLimits())
+		if err != nil {
+			t.Fatal("receipt with independent input commitment as its result must parse")
+		}
+		requireCodecFailure(t, struct{}{}, CheckReceiptResult(verifiedOrdinaryVector(t, r), got), "expectation_mismatch")
 	})
 	t.Run("no-provider", func(t *testing.T) {
 		sentinel := errors.New("synthetic-provider-error-canary")
@@ -1141,6 +1153,17 @@ func TestSyncDComparisonCustody(t *testing.T) {
 			string(ordinary.canonical) != wireE0 || string(changed.canonical) != dark {
 			t.Fatal("computed inputs did not retain their exact envelope and binding")
 		}
+		pair, err := ExpectOperation(e0, ComputedInput{seal(ordinary)})
+		if err != nil || pair.open == nil {
+			t.Fatal("matching envelope and computed input must form an expectation")
+		}
+		other := requireWire(t, dark, dark)
+		pair, err = ExpectOperation(other, ComputedInput{seal(changed)})
+		if err != nil || pair.open == nil {
+			t.Fatal("matching changed envelope and computed input must form an expectation")
+		}
+		pair, err = ExpectOperation(e0, ComputedInput{seal(changed)})
+		requireCodecFailure(t, pair, err, "invalid_scope")
 	})
 	t.Run("zero-wrapper", func(t *testing.T) {
 		checkInputRefusal(t, Envelope{}, binding, "invalid_value")
@@ -1152,6 +1175,10 @@ func TestSyncDComparisonCustody(t *testing.T) {
 		if (ComputedInput{}).Commitment().open != nil {
 			t.Fatal("zero computed input accessor fabricated a commitment")
 		}
+		pair, err := ExpectOperation(e0, ComputedInput{})
+		requireCodecFailure(t, pair, err, "invalid_value")
+		pair, err = ExpectOperation(Envelope{}, c)
+		requireCodecFailure(t, pair, err, "invalid_value")
 	})
 	t.Run("budgets-before-provider", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -1333,6 +1360,10 @@ func TestSyncDLegacyMalformedIdentity(t *testing.T) {
 		reserved.KeyID = "local-capture-v1"
 		checkInputRefusal(t, requireWire(t, wireE0, wireE0), reserved, "legacy_unsupported")
 		checkResultRefusal(t, result, reserved, "legacy_unsupported")
+		const currentKey = `"comparison_key_id":"compare-a"`
+		const reservedKey = `"comparison_key_id":"local-capture-v1"`
+		rejectOrdinaryTransport(t, swapWire(t, wireR0, currentKey, reservedKey), "legacy_unsupported")
+		rejectReuseTransport(t, swapWire(t, wireU0, currentKey, reservedKey), "legacy_unsupported")
 	})
 	t.Run("unidentified", func(t *testing.T) {
 		rejectWire(t, "{}", "missing_field")
@@ -1349,6 +1380,25 @@ func TestSyncDLegacyMalformedIdentity(t *testing.T) {
 		}
 		equal, err := EqualInput(ComputedInput{}, ComputedInput{})
 		requireCodecFailure(t, equal, err, "invalid_value")
+		pair, err := ExpectOperation(zero, ComputedInput{})
+		requireCodecFailure(t, pair, err, "invalid_value")
+
+		calls := 0
+		signer := receiptVectorSigner(func([]byte) ([]byte, error) {
+			calls++
+			return nil, errors.New("zero record reached the signer")
+		})
+		ordinary := receiptFields0(t)
+		ordinaryBinding := receiptVectorBinding(ordinary.Subject.Context.AccountID, ordinary.Issuer, false)
+		signed, err := SignReceipt(Receipt{}, ordinaryBinding, signer, codecVectorLimits())
+		requireCodecFailure(t, signed, err, "invalid_value")
+		reuse := reuseFields0(t)
+		reuseBinding := receiptVectorBinding(reuse.Subject.Context.AccountID, reuse.Issuer, true)
+		refusal, err := SignReuseRefusal(ReuseRefusal{}, reuseBinding, signer, codecVectorLimits())
+		requireCodecFailure(t, refusal, err, "invalid_value")
+		if calls != 0 {
+			t.Fatal("zero unsigned record must not reach the signer")
+		}
 
 		missing := swapWire(t, wireE0, `,"occurred_at":"`+wireTimestamp+`"`, "")
 		rejectWire(t, missing, "missing_field")
@@ -1575,6 +1625,9 @@ func testEnvelopeSealedPayloads(t *testing.T) {
 			diagnosticText("preference schema", fields.Payload.Document.Schema), diagnosticText("theme", fields.Payload.Document.Theme),
 			diagnosticBlob("canonical bytes", canonical))
 		assertSealedDiagnostics(t, Envelope{seal(envelopeData{fields: fields, canonical: canonical[:]})}, canaries...)
+		t.Run("ExpectedOperation", func(t *testing.T) {
+			testExpectedOperationSeal(t, Envelope{seal(envelopeData{fields: fields, canonical: canonical[:]})}, canaries)
+		})
 	})
 	t.Run("ComputedInput", func(t *testing.T) {
 		digest := [32]byte([]byte("comparison-mac-diagnostic-canary"))
@@ -1599,6 +1652,16 @@ func testEnvelopeSealedPayloads(t *testing.T) {
 		}
 		assertSealedDiagnostics(t, p, diagnosticBytes("captured key", marker))
 	})
+	t.Run("Ed25519Signer", func(t *testing.T) {
+		seed := [32]byte([]byte("built-in-ed25519-seed-canary!!!!"))
+		key := ed25519.NewKeyFromSeed(seed[:])
+		p, err := NewEd25519Signer(key)
+		if err != nil {
+			t.Fatal("signer probe construction failed")
+		}
+		public := [32]byte(key[32:])
+		assertSealedDiagnostics(t, p, diagnosticBytes("captured seed", seed), diagnosticBytes("captured public half", public))
+	})
 	t.Run("format-every-aggregate", func(t *testing.T) {
 		for _, value := range []any{
 			fields, fields.Context, fields.Context.Incarnation, fields.Context.Origin, fields.Context.Actor, fields.Context.Actions[0],
@@ -1621,6 +1684,25 @@ func testEnvelopeSealedPayloads(t *testing.T) {
 		}
 	})
 	testReceiptSealedPayloads(t, fields.Context)
+}
+
+func testExpectedOperationSeal(t *testing.T, envelope Envelope, envelopeCanaries []diagnosticCanary) {
+	t.Helper()
+	canonical := [32]byte([]byte("expected-op-input-bytes-canary!!"))
+	rawInput := [32]byte([]byte("expected-op-commitment-canary!!!"))
+	binding := ComparisonBinding{
+		AccountID: "expected-op-input-account-canary", OperationID: [16]byte([]byte("expected-op-idx!")),
+		KeyID: "expected-op-input-key-canary",
+	}
+	input := ComputedInput{seal(computedInputData{
+		binding: binding, commitment: receiptAssertion(t, rawInput), canonical: canonical[:],
+	})}
+	canaries := append([]diagnosticCanary{}, envelopeCanaries...)
+	canaries = append(canaries,
+		diagnosticBlob("expected input canonical bytes", canonical), diagnosticBytes("expected input commitment", rawInput),
+		diagnosticText("expected input account", string(binding.AccountID)), diagnosticID("expected input operation", binding.OperationID),
+		diagnosticText("expected input key ID", string(binding.KeyID)))
+	assertSealedDiagnostics(t, ExpectedOperation{seal(expectedOperationData{envelope: envelope, input: input})}, canaries...)
 }
 
 func diagnosticID(position string, id [16]byte) diagnosticCanary {
@@ -1685,6 +1767,7 @@ func testReceiptSealedStructure(t *testing.T) {
 	t.Helper()
 	for _, value := range []any{
 		Reference{}, CausalResult{}, ReuseCausalResult{}, Signature{}, Receipt{}, ReuseRefusal{}, SignedReceipt{}, SignedReuseRefusal{},
+		HistoricalSignature{}, ExpectedOperation{},
 	} {
 		typ := reflect.TypeOf(value)
 		t.Run(typ.Name(), func(t *testing.T) {
@@ -1813,6 +1896,9 @@ func testReceiptAggregateSeals(t *testing.T, context Context, causal CausalResul
 		signed := signedRecordData[ReceiptFields]{body: r, wire: wire[:], signature: sig}
 		canaries := append(ordinary, diagnosticBlob("canonical transport", wire))
 		assertSealedDiagnostics(t, SignedReceipt{seal(signed)}, append(canaries, sigCanaries...)...)
+		t.Run("HistoricalSignature", func(t *testing.T) {
+			testHistoricalSignatureSeal(t, SignedReceipt{seal(signed)}, SignedReuseRefusal{}, append(canaries, sigCanaries...))
+		})
 	})
 
 	reuseFields := ReuseFields{
@@ -1830,5 +1916,29 @@ func testReceiptAggregateSeals(t *testing.T, context Context, causal CausalResul
 		signed := signedRecordData[ReuseFields]{body: u, wire: wire[:], signature: sig}
 		canaries := append(reuseCanaries, diagnosticBlob("canonical transport", wire))
 		assertSealedDiagnostics(t, SignedReuseRefusal{seal(signed)}, append(canaries, sigCanaries...)...)
+		t.Run("HistoricalSignature", func(t *testing.T) {
+			testHistoricalSignatureSeal(t, SignedReceipt{}, SignedReuseRefusal{seal(signed)}, append(canaries, sigCanaries...))
+		})
 	})
+}
+
+func testHistoricalSignatureSeal(t *testing.T, ordinary SignedReceipt, reuse SignedReuseRefusal, recordCanaries []diagnosticCanary) {
+	t.Helper()
+	binding := HistoricalKeyBinding{
+		AccountID: "historical-account-canary",
+		Issuer: Issuer{
+			IssuerID: "historical-issuer-canary", SigningKeyID: "historical-signing-key-canary", AuthorityStream: "historical-stream-canary",
+			Incarnation:    Incarnation{LifecycleEpoch: 916283741, RestoreMarker: [16]byte([]byte("history-marker!!"))},
+			AuthorityEpoch: AuthorityEpoch{Scope: "historical-epoch-scope-canary", Epoch: 916283742},
+		},
+		PublicKey: [32]byte([]byte("historical-pubkey-canary!!!!!!!!")),
+	}
+	canaries := append([]diagnosticCanary{}, recordCanaries...)
+	canaries = append(canaries,
+		diagnosticText("historical account", string(binding.AccountID)), diagnosticText("historical issuer", string(binding.Issuer.IssuerID)),
+		diagnosticText("historical signing key ID", string(binding.Issuer.SigningKeyID)), diagnosticText("historical stream", string(binding.Issuer.AuthorityStream)),
+		diagnosticText("historical lifecycle", "916283741"), diagnosticID("historical restore marker", binding.Issuer.Incarnation.RestoreMarker),
+		diagnosticText("historical epoch scope", binding.Issuer.AuthorityEpoch.Scope), diagnosticText("historical epoch", "916283742"),
+		diagnosticBytes("historical public key", binding.PublicKey))
+	assertSealedDiagnostics(t, HistoricalSignature{seal(historicalSignatureData{ordinary: ordinary, reuse: reuse, binding: binding})}, canaries...)
 }
