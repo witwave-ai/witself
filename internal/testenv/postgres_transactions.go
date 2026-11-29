@@ -394,11 +394,7 @@ func registerPostgresTransactionGuard(t testing.TB, dsn string) {
 	}
 }
 
-func postgresOpenTransactions(ctx context.Context, observer *pgx.Conn) ([]postgresTransactionActivity, error) {
-	// PostgreSQL may clear xact_start after abort. Retain query_start as the
-	// fallback for unmanaged connections, but prefer explicit generations below:
-	// a rejected query can move query_start without a new transaction.
-	rows, err := observer.Query(ctx, `SELECT pid,backend_start,coalesce(xact_start,query_start,backend_start),
+const postgresOpenTransactionsSQL = `SELECT a.pid,backend_start,coalesce(xact_start,query_start,backend_start),
 		CASE state WHEN 'active' THEN 'active'
 		WHEN 'idle in transaction' THEN 'idle in transaction'
 		WHEN 'idle in transaction (aborted)' THEN 'idle in transaction (aborted)'
@@ -407,10 +403,25 @@ func postgresOpenTransactions(ctx context.Context, observer *pgx.Conn) ([]postgr
 		WHEN clock_timestamp()-xact_start < interval '1 second' THEN 'under-1s'
 		WHEN clock_timestamp()-xact_start < interval '1 minute' THEN '1s-to-1m'
 		ELSE 'at-least-1m' END
-		FROM pg_stat_activity WHERE datname=current_database()
-		AND backend_type='client backend' AND pid<>pg_backend_pid()
+		FROM pg_stat_activity a
+		WHERE datname=current_database()
+		AND backend_type='client backend' AND a.pid<>pg_backend_pid()
 		AND application_name=$1
-		AND (xact_start IS NOT NULL OR state IN ('idle in transaction','idle in transaction (aborted)')) ORDER BY pid`, postgresTransactionProcessTag())
+		-- PostgreSQL's own short transactions on an idle backend (invalidations, notifications) lock no relation.
+		-- A held describe locks its table until sync. Predicate locks retained after a serializable commit do not count.
+		-- An idle client transaction without a qualifying user-table lock goes unreported,
+		-- even when it holds a catalog lock or a snapshot.
+		AND (state IS DISTINCT FROM 'idle' OR EXISTS (
+			SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'relation'
+			AND l.granted AND l.relation >= 16384 AND l.mode <> 'SIReadLock'
+		))
+		AND (xact_start IS NOT NULL OR state IN ('idle in transaction','idle in transaction (aborted)')) ORDER BY a.pid`
+
+func postgresOpenTransactions(ctx context.Context, observer *pgx.Conn) ([]postgresTransactionActivity, error) {
+	// PostgreSQL may clear xact_start after abort. Retain query_start as the
+	// fallback for unmanaged connections, but prefer explicit generations below:
+	// a rejected query can move query_start without a new transaction.
+	rows, err := observer.Query(ctx, postgresOpenTransactionsSQL, postgresTransactionProcessTag())
 	if err != nil {
 		return nil, err
 	}
