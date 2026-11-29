@@ -5,6 +5,29 @@
 // are refused as "duplicate start: a subtest of <Top> (event n)". A fuzz
 // result reported under a different spelling is refused as
 // "result without start: a subtest of <Top> (event n)". Names are used as emitted.
+// TestMain and init must leave stdout to the test names during listing. The
+// runner shows the output and refuses to run tests if listing fails or prints
+// malformed names. Failed test output uses test2json's replacement characters
+// for invalid UTF-8. Panic, timeout and race observations come from output and
+// exit status, which tests can deliberately reproduce.
+// The -exec runner keeps the worker in the inherited process group and
+// session. A terminal signal to the foreground group therefore reaches the
+// worker both from the terminal and again from the runner's direct relay.
+// The runner makes the same guarantees about test descendants as plain go test.
+//
+// The runner routes using go.mod on disk and refuses -modfile in GOFLAGS.
+// An alternate module file passed on the cmd/go command line is invisible to
+// the runner and outside its contract. The gate's ledger check catches a bypass.
+//
+// With no -converter path supplied, preparing test2json in a cold build
+// cache costs time from the run's deadline. If fallback resolution ends at the
+// deadline, processes started by the Go tool may continue until they exit.
+// The gate supplies -converter and skips fallback resolution.
+//
+// An exact coverage line printed by a test before the real report supplies
+// the value checked against the profile. A mismatch fails the run.
+// The runner ignores other text after "coverage: " when reading coverage,
+// and cmd/go displays it.
 package main
 
 import (
@@ -211,5 +234,9 @@ func runCLI(args []string, stderr io.Writer, readFile func(string) ([]byte, erro
 }
 
 func main() {
-	os.Exit(runCLI(os.Args[1:], os.Stderr, os.ReadFile))
+	args := os.Args[1:]
+	if len(args) != 0 && args[0] == "compare" {
+		os.Exit(runCLI(args, os.Stderr, os.ReadFile))
+	}
+	os.Exit(runExec(args))
 }

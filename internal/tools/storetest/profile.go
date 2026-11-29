@@ -102,13 +102,7 @@ func coveragePercentage(statements, covered uint64) string {
 // CheckCoverage checks the worker's profile against the denominator and its reported percentage.
 // The reported percentage has no percent sign, or is [no statements] for an empty denominator.
 func CheckCoverage(worker, denominator Profile, mode, workerPercentage string) error {
-	if !coverageMode(mode) || !coverageMode(worker.Mode) {
-		return failf("coverage: invalid mode line")
-	}
-	if worker.Mode != mode {
-		return failf("coverage: mode %s, want %s", worker.Mode, mode)
-	}
-	if err := matchingCoverage(worker, denominator); err != nil {
+	if err := checkCoverageStructure(worker, denominator, mode); err != nil {
 		return err
 	}
 	statements, covered := worker.Totals()
@@ -123,6 +117,16 @@ func CheckCoverage(worker, denominator Profile, mode, workerPercentage string) e
 		return failf("coverage: computed %s%% differs from worker %s%%", computed, workerPercentage)
 	}
 	return nil
+}
+
+func checkCoverageStructure(worker, denominator Profile, mode string) error {
+	if !coverageMode(mode) || !coverageMode(worker.Mode) {
+		return failf("coverage: invalid mode line")
+	}
+	if worker.Mode != mode {
+		return failf("coverage: mode %s, want %s", worker.Mode, mode)
+	}
+	return matchingCoverage(worker, denominator)
 }
 
 func matchingCoverage(worker, denominator Profile) error {

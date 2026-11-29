@@ -254,6 +254,7 @@ const (
 	inDigits
 	wantSpace
 	rawLine
+	continuationIndent
 	sourceLine
 )
 
@@ -277,7 +278,7 @@ func (loc *sourceLocation) scan(text string) int {
 		case leadingSpaces:
 			switch {
 			case b == ' ' && loc.indent == 7:
-				loc.state = rawLine
+				loc.state = continuationIndent // Still raw for accounting.
 				return i + 1
 			case b == ' ':
 				loc.indent++
