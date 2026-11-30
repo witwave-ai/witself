@@ -52,8 +52,8 @@ func TestExecDrainsWorkerAfterTERM(t *testing.T) {
 		result := run.result(t, fatal)
 		_, receiptErr := os.Stat(filepath.Join(coord, "term-complete"))
 		if !result.packageStatus(1, hostileImport) || receiptErr != nil ||
-			(!routed && !strings.Contains(result.output, "fixture finished after SIGTERM\n")) ||
-			(routed && !strings.Contains(result.output, "store-runner: FAIL interrupted by terminated; 1 results missing")) {
+			!strings.Contains(result.output, "fixture finished after SIGTERM\n") ||
+			(routed && !strings.Contains(result.output, "store-runner: FAIL interrupted by terminated; 0 results missing")) {
 			result.log(t, "signal result")
 			t.Fatal(fatal)
 		}

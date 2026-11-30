@@ -27,7 +27,7 @@ func TestExecPassthroughDoesOnlyRoutingBeforeExec(t *testing.T) {
 			return true
 		}
 		switch execContractCallName(call) {
-		case "routeArgs", "packageAtWorkingDirectory", "execFailure":
+		case "routeArgs", "packageAtWorkingDirectory", "hasModfileFlag", "os.Getenv", "execFailure", "failf":
 			return true
 		default:
 			t.Fatal("unrouted execution did work before replacing the process")

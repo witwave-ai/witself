@@ -40,6 +40,8 @@ func TestExecReplayLineClasses(t *testing.T) {
 			[]Event{line("first raw line\n    " + strings.Repeat("mapped", linePrefixLimit)), line(":12:"), line(" message\n   "), line("     continuation\nlast raw line\n")}},
 		{"fragmented_raw", "pass", "    not a source location\n        still raw\n", "a fragmented raw line was treated as a source location or continuation",
 			[]Event{line("    not a source"), line(" location\n        still raw\n")}},
+		{"cross_test_fragment", "pass", "    file:12: hello\n", "a fragment from another test hid a raw line prefix",
+			[]Event{line("    file"), {Action: "output", Test: "TestOther", Output: ":12: hello\n"}, {Action: "pass", Test: "TestOther"}}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			renderer, err := newFailureRenderer(t.TempDir())

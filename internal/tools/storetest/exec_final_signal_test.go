@@ -54,10 +54,9 @@ func TestExecFinalLookPassesWithoutSignal(t *testing.T) {
 }
 
 // A signal sent to the process itself may still be pending in the kernel when
-// signal.Stop restores the default disposition; it then ends the process, which
-// is the allowed outcome after the look (T69). So the probe runs in a child:
-// either the look reports the signal or the signal ends the child. The one
-// forbidden outcome is a clean exit, a signal that was lost.
+// signal.Stop restores the inherited disposition. This probe runs in a child
+// with the terminating SIGTERM disposition. The look can report a signal
+// received before notification stops, or SIGTERM can end the child afterward.
 func TestExecStopAndLookNeverLosesSignal(t *testing.T) {
 	if os.Getenv("STORE_FIXTURE_STOP_AND_LOOK") == "1" {
 		runtime.GOMAXPROCS(1)

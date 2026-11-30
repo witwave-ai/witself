@@ -30,13 +30,15 @@ type processResult struct {
 }
 
 type process struct {
-	control *runControl
-	child   *os.Process
-	done    <-chan processResult
-	output  []*processPipe
-	mu      sync.Mutex
-	silence time.Duration
-	waiting outputWait
+	control             *runControl
+	child               *os.Process
+	done                <-chan processResult
+	drain               <-chan struct{}
+	output              []*processPipe
+	deadlineDuringDrain bool
+	mu                  sync.Mutex
+	silence             time.Duration
+	waiting             outputWait
 }
 
 type processPipe struct {
@@ -123,7 +125,7 @@ func (p *process) writing(start bool) {
 
 // startProcess passes only descriptors to the child. The process wait and the
 // output drains have independent clocks. A nil stderr sink combines streams.
-func startProcess(cmd *exec.Cmd, control *runControl, stdout, stderr io.Writer) (*process, error) {
+func startProcess(cmd *exec.Cmd, control *runControl, stdout, stderr io.Writer, relaySignals bool) (*process, error) {
 	var pipes []*processPipe
 	for _, sink := range []io.Writer{stdout, stderr} {
 		if sink == nil {
@@ -144,6 +146,10 @@ func startProcess(cmd *exec.Cmd, control *runControl, stdout, stderr io.Writer) 
 	started := make(chan error, 1)
 	done := make(chan processResult, 1)
 	child := &process{control: control, done: done, output: pipes}
+	child.drain = control.output.Done()
+	if !relaySignals {
+		child.drain = control.conversion.Done()
+	}
 	go func() {
 		// Linux sends the parent-death signal when this thread exits.
 		runtime.LockOSThread()
@@ -154,7 +160,7 @@ func startProcess(cmd *exec.Cmd, control *runControl, stdout, stderr io.Writer) 
 		if err == nil {
 			err = cmd.Start()
 			if err == nil {
-				control.active[cmd.Process] = struct{}{}
+				control.active[cmd.Process] = relaySignals
 			}
 		}
 		control.mu.Unlock()
@@ -221,6 +227,10 @@ func (p *process) wait(deadline time.Time, silence time.Duration) processResult 
 		result = p.stop()
 		result.expired = true
 	}
+	var drainTimer <-chan time.Time
+	if p.deadlineDuringDrain && !result.expired {
+		drainTimer = timer
+	}
 	for _, out := range p.output {
 		if result.expired {
 			_ = out.reader.Close()
@@ -228,11 +238,19 @@ func (p *process) wait(deadline time.Time, silence time.Duration) processResult 
 		var err error
 		select {
 		case err = <-out.done:
-		case <-p.control.output.Done():
+		case <-p.drain:
+			_ = out.reader.Close()
+			err = <-out.done
+		case <-drainTimer:
+			result.expired = true
 			_ = out.reader.Close()
 			err = <-out.done
 		}
 		result.ioFailed = result.ioFailed || err != nil
+	}
+	// The last drain and its deadline may both be ready in the select.
+	if p.deadlineDuringDrain && !deadline.IsZero() && !time.Now().Before(deadline) {
+		result.expired = true
 	}
 	return result
 }

@@ -87,7 +87,7 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 	}
 	converterCmd := exec.Command(r.converter, "-p", r.pkg)
 	converterCmd.Stdin = reader
-	converter, err := startProcess(converterCmd, r.runControl, &events, io.Discard)
+	converter, err := startProcess(converterCmd, r.runControl, &events, io.Discard, false)
 	if err != nil {
 		return failf("converter: cannot start")
 	}
@@ -100,6 +100,13 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 		output.forward = r.stdout
 	}
 	result, wall, runErr := r.executeWorker(cmd, &output)
+	interrupted := r.ctx.Err() != nil
+	replayContext := r.ctx
+	if interrupted {
+		// The worker was interrupted. Render its final output until the
+		// output cutoff. A new signal during normal replay still stops it.
+		replayContext = r.output
+	}
 	closing := closingLine(r.pkg, result.status, wall)
 	if runErr == nil {
 		r.rows = append(r.rows, workerRow{worker, wall, result.status})
@@ -120,7 +127,11 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 	r.record(accountErr)
 	r.record(workerFailure(result, &events, output.outputErr))
 	if events.renderer != nil {
-		r.record(events.renderer.render(r.ctx, r.stdout, closing))
+		if interrupted && result.status != 0 {
+			// Show the worker's package failure before the interruption diagnostic.
+			closing = ""
+		}
+		r.record(events.renderer.render(replayContext, r.stdout, closing))
 	}
 	if r.flags.CoverProfile != "" && r.ctx.Err() == nil {
 		r.record(r.checkWorkerProfile(profile, denominator, events.percentage, result.status != 0))
@@ -130,7 +141,7 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 
 func (r *routedRun) executeWorker(cmd *exec.Cmd, out *workerOutput) (processResult, time.Duration, error) {
 	started := time.Now()
-	child, err := startProcess(cmd, r.runControl, out, nil)
+	child, err := startProcess(cmd, r.runControl, out, nil, true)
 	if err != nil {
 		return processResult{}, 0, failf("worker: cannot start test binary")
 	}

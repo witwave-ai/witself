@@ -23,6 +23,7 @@ func TestMain(m *testing.M) {
 		os.Exit(holdOutputPipe())
 	}
 	f2BeforeMain()
+	f5PreflightSignal()
 	if os.Getenv("STORE_FIXTURE_SCENARIO") == "unusable-coverdir" && !preflight() {
 		// Plant the obstruction only in the go test command's private TMPDIR.
 		root := os.TempDir()
@@ -77,6 +78,10 @@ func TestFixture(t *testing.T) {
 		finishAfterTERM(t)
 	case "f3-direct-term":
 		f3ObserveDirectTERM(t)
+	case "f5-quit":
+		f5SleepForQUIT(t)
+	case "f5-term":
+		f5FailAfterTERM(t)
 	case "timeout-trace":
 		makeTimeoutTrace()
 	case "rss-small":

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExecShowsListPanicBeforeRefusal(t *testing.T) {
@@ -256,6 +257,81 @@ PATH="$STORE_FIXTURE_GO_SHIM:$PATH" exec "$@"
 		strings.TrimSpace(string(readProcessFile(t, status, fatal))) != "1" {
 		t.Fatal(fatal)
 	}
+	f.checkScratch(t, fatal)
+}
+
+const resolverDrainTimeout = 2 * f2Delay / 5
+
+func installOutputHoldingResolver(t *testing.T, f *processFixture, converter, fatal string) string {
+	t.Helper()
+	const hold = 2 * resolverDrainTimeout
+	receipt := filepath.Join(t.TempDir(), "resolver-child")
+	f.env = append(f.env, "STORE_FIXTURE_CONVERTER="+converter, "STORE_FIXTURE_RESOLVER_CHILD="+receipt,
+		"STORE_FIXTURE_RESOLVE_HOLD="+strconv.FormatFloat(hold.Seconds(), 'f', -1, 64))
+	installFixtureGoShim(t, f, fatal, `#!/bin/sh
+if [ "$1" = tool ] && [ "$2" = -n ] && [ "$3" = test2json ]; then
+	/bin/sleep "$STORE_FIXTURE_RESOLVE_HOLD" &
+	printf '%s\n' "$!" > "$STORE_FIXTURE_RESOLVER_CHILD" || exit 23
+	printf '%s\n' "$STORE_FIXTURE_CONVERTER"
+	exit 0
+fi
+exec "$STORE_FIXTURE_REAL_GO" "$@"
+`)
+	t.Cleanup(func() {
+		data, err := os.ReadFile(receipt)
+		if os.IsNotExist(err) {
+			return
+		}
+		pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || parseErr != nil || pid <= 1 {
+			t.Fatal(fatal)
+		}
+		awaitHostile(t, 2*hold, func() bool { return workerDead(pid) }, fatal)
+	})
+	return receipt
+}
+
+func TestExecConverterResolutionDeadlineIncludesPipeDrain(t *testing.T) {
+	const fatal = "the exited resolver's held output did not return the converter refusal at its deadline"
+	f := newProcessFixture(t)
+	flags := []string{"-timeout=" + resolverDrainTimeout.String()}
+	if plain := f.goTest(false, fixtureStore, flags...); !plain.packageStatus(0, fixtureRoute) {
+		plain.log(t, "plain")
+		t.Fatal(fatal)
+	}
+	status := f.recordRunnerStatus(t)
+	receipt := installOutputHoldingResolver(t, f, fixtureConverter(t, fatal), fatal)
+	invocations := t.TempDir()
+	f.recordIn(invocations)
+	routed := f.goTest(true, fixtureStore, flags...)
+	finished := time.Now()
+	started, probeErr := os.Stat(receipt)
+	entries, dirErr := os.ReadDir(invocations)
+	if probeErr != nil || dirErr != nil || len(entries) != 0 || !routed.packageStatus(1, fixtureRoute) ||
+		!strings.Contains(routed.output, "store-runner: FAIL converter: cannot resolve test2json\n") ||
+		strings.Contains(routed.output, "store-runner: FAIL list:") ||
+		string(readProcessFile(t, status, fatal)) != "1\n" {
+		routed.log(t, "fallback")
+		t.Fatal(fatal)
+	}
+	if elapsed := finished.Sub(started.ModTime()); elapsed < resolverDrainTimeout/2 || elapsed >= 3*resolverDrainTimeout/2 {
+		t.Logf("resolution took %s with fixture timeout %s", elapsed, resolverDrainTimeout)
+		t.Fatal(fatal)
+	}
+	f.checkScratch(t, fatal)
+}
+
+func TestExecExplicitConverterBypassesOutputHoldingResolver(t *testing.T) {
+	const fatal = "explicit converter did not bypass the resolver that left its output open"
+	f := newProcessFixture(t)
+	converter := fixtureConverter(t, fatal)
+	receipt := installOutputHoldingResolver(t, f, converter, fatal)
+	f.execOptions = []string{"-route", f.route, "-converter", converter}
+	f.pair(t, 0, 0, fatal, "-timeout="+resolverDrainTimeout.String())
+	if _, err := os.Stat(receipt); !os.IsNotExist(err) {
+		t.Fatal(fatal)
+	}
+	requireRoutedModuleLedger(t, f, fatal)
 	f.checkScratch(t, fatal)
 }
 

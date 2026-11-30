@@ -265,7 +265,8 @@ func (f *replayFilter) replay(ctx context.Context, out *replayOutput, file *os.F
 			f.hidden = kind == sourceLine || kind == continuationIndent && f.hidden
 		}
 		if !f.hidden && ctx.Err() == nil {
-			// The converter's active test does not establish ownership of raw bytes.
+			// Keep lines classified as raw. A failing test's print can still
+			// be classified as a log of the converter's active test.
 			if err := out.write("", text[:len(text)-len(rest)]); err != nil {
 				return err
 			}

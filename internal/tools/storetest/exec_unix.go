@@ -25,6 +25,9 @@ func runExec(args []string) int {
 	if err != nil {
 		return execFailure(2, err)
 	}
+	if hasModfileFlag(os.Getenv("GOFLAGS")) {
+		return execFailure(2, failf("module: -modfile is unsupported in GOFLAGS"))
+	}
 	pkg, err := packageAtWorkingDirectory()
 	if err != nil {
 		return execFailure(2, err)
@@ -32,9 +35,6 @@ func runExec(args []string) int {
 	if pkg != target {
 		_ = syscall.Exec(binary[0], binary, os.Environ())
 		return execFailure(2, failf("cannot exec test binary"))
-	}
-	if hasModfileFlag(os.Getenv("GOFLAGS")) {
-		return execFailure(2, failf("module: -modfile is unsupported in GOFLAGS"))
 	}
 	return runRouted(pkg, converter, binary)
 }
@@ -236,8 +236,10 @@ func (r *routedRun) child(phase string, inherited []string, args ...string) (*ex
 func (r *routedRun) resolveConverter() error {
 	cmd := exec.Command("go", "tool", "-n", "test2json")
 	var pathOutput boundedListing
-	child, err := startProcess(cmd, r.runControl, &pathOutput, io.Discard)
+	child, err := startProcess(cmd, r.runControl, &pathOutput, io.Discard, true)
 	if err == nil {
+		// The fallback budget includes output held open by the Go tool's descendants.
+		child.deadlineDuringDrain = true
 		result := child.wait(r.deadline, r.delay)
 		if result.status == 0 && !result.expired && !result.ioFailed && !pathOutput.oversized {
 			path := strings.TrimSuffix(pathOutput.buffer.String(), "\n")
@@ -273,7 +275,7 @@ func (r *routedRun) listTests() (err error) {
 		}
 	}()
 	var listing boundedListing
-	child, err := startProcess(cmd, r.runControl, io.MultiWriter(&stdout, &listing), &stderr)
+	child, err := startProcess(cmd, r.runControl, io.MultiWriter(&stdout, &listing), &stderr, true)
 	if err != nil {
 		return failf("list: cannot start test binary")
 	}
@@ -303,7 +305,7 @@ func (r *routedRun) denominator() (_ Profile, err error) {
 			output.show(r.stderr)
 		}
 	}()
-	child, err := startProcess(cmd, r.runControl, &output, nil)
+	child, err := startProcess(cmd, r.runControl, &output, nil, true)
 	if err != nil {
 		return Profile{}, failf("coverage: cannot start denominator run")
 	}

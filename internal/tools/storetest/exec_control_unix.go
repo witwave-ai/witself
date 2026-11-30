@@ -18,13 +18,13 @@ type signalCause struct{ signal os.Signal }
 func (e signalCause) Error() string { return "interrupted" }
 
 type runControl struct {
-	ctx, output context.Context
-	cancel      context.CancelCauseFunc
-	abandon     context.CancelFunc
-	delay       time.Duration
-	mu          sync.Mutex
-	active      map[*os.Process]struct{}
-	timer       *time.Timer
+	ctx, output, conversion context.Context
+	cancel                  context.CancelCauseFunc
+	abandon, endConversion  context.CancelFunc
+	delay                   time.Duration
+	mu                      sync.Mutex
+	active                  map[*os.Process]bool // true if the child receives relayed signals
+	timer, converterTimer   *time.Timer
 }
 
 func interruptionContext(delay time.Duration) (*runControl, func() os.Signal) {
@@ -32,9 +32,11 @@ func interruptionContext(delay time.Duration) (*runControl, func() os.Signal) {
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	ctx, cancel := context.WithCancelCause(context.Background())
 	output, abandon := context.WithCancel(context.Background())
+	conversion, endConversion := context.WithCancel(context.Background())
 	control := &runControl{
-		ctx: ctx, output: output, cancel: cancel, abandon: abandon,
-		delay: delay, active: make(map[*os.Process]struct{}),
+		ctx: ctx, output: output, conversion: conversion,
+		cancel: cancel, abandon: abandon, endConversion: endConversion,
+		delay: delay, active: make(map[*os.Process]bool),
 	}
 	stop := make(chan struct{})
 	stopped := make(chan struct{})
@@ -54,8 +56,8 @@ func interruptionContext(delay time.Duration) (*runControl, func() os.Signal) {
 		}
 	}()
 	return control, sync.OnceValue(func() os.Signal {
-		// Join the receiver, then let signal.Stop finish delivering signals
-		// before looking at first and the channel.
+		// Join the receiver, then stop notification and restore inherited
+		// dispositions before reading any signal received before the cutoff.
 		close(stop)
 		<-stopped
 		signal.Stop(signals)
@@ -84,6 +86,7 @@ func (c *runControl) stopTimer() {
 	defer c.mu.Unlock()
 	if c.timer != nil {
 		c.timer.Stop()
+		c.converterTimer.Stop()
 	}
 }
 
@@ -92,20 +95,32 @@ func (c *runControl) interrupt(sig syscall.Signal, cause error) {
 	defer c.mu.Unlock()
 	if c.ctx.Err() == nil {
 		c.cancel(cause)
-		c.timer = time.AfterFunc(c.delay/2, c.kill)
+		c.timer = time.AfterFunc(c.delay/2, func() {
+			c.kill(true)
+			c.abandon()
+		})
+		// Give the converter time to finish at EOF after forced worker shutdown.
+		// Reserve the last quarter of the delay for reaping and cleanup.
+		c.converterTimer = time.AfterFunc(3*c.delay/4, func() {
+			c.kill(false)
+			c.endConversion()
+		})
 	}
-	for child := range c.active {
-		_ = child.Signal(sig)
+	for child, relay := range c.active {
+		if relay {
+			_ = child.Signal(sig)
+		}
 	}
 }
 
-func (c *runControl) kill() {
+func (c *runControl) kill(relaySignals bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for child := range c.active {
-		_ = child.Kill()
+	for child, relay := range c.active {
+		if relay == relaySignals {
+			_ = child.Kill()
+		}
 	}
-	c.abandon()
 }
 
 func (c *runControl) remove(child *os.Process) {

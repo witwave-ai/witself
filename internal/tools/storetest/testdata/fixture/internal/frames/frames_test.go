@@ -14,7 +14,8 @@ var (
 )
 
 func TestFrameLeft(t *testing.T) {
-	switch os.Getenv("STORE_FIXTURE_SCENARIO") {
+	scenario := os.Getenv("STORE_FIXTURE_SCENARIO")
+	switch scenario {
 	case "parallel-frames":
 		t.Parallel()
 		t.Log("fixture left first")
@@ -38,6 +39,19 @@ func TestFrameLeft(t *testing.T) {
 		t.Log("fixture failing log source\nfixture failing log continuation one\nfixture failing log continuation two")
 		t.Fail()
 		close(leftAgain)
+	case "literal-marker-limit":
+		fmt.Print("fixture marker left\x16fixture marker right\n")
+		t.Error("fixture marker failure")
+	case "parallel-raw-continuation-limit", "parallel-raw-location-limit":
+		t.Parallel()
+		<-passPrinted
+		if scenario == "parallel-raw-continuation-limit" {
+			fmt.Println("        fixture ambiguous raw line")
+		} else {
+			fmt.Println("    fixture.go:1: fixture ambiguous raw line")
+		}
+		close(leftAgain)
+		t.Error("fixture ambiguous print failure")
 	case "subtest-frames":
 		t.Run("passes", func(t *testing.T) { t.Log("fixture passing subtest output") })
 		t.Run("skips", func(t *testing.T) { t.Skip("fixture skipped subtest output") })
@@ -97,6 +111,11 @@ func TestFramePass(t *testing.T) {
 		<-leftPrinted
 		t.Log("fixture passing log source\nfixture passing log continuation one\nfixture passing log continuation two")
 		fmt.Println("fixture passing parallel plain print")
+		close(passPrinted)
+		<-leftAgain
+	case "parallel-raw-continuation-limit", "parallel-raw-location-limit":
+		t.Parallel()
+		t.Log("fixture passing log source\nfixture passing log continuation")
 		close(passPrinted)
 		<-leftAgain
 	}

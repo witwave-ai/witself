@@ -28,6 +28,17 @@
 // the value checked against the profile. A mismatch fails the run.
 // The runner ignores other text after "coverage: " when reading coverage,
 // and cmd/go displays it.
+//
+// The signal cutoff is when notification stops and restores inherited
+// dispositions, so an inherited ignore is honored as in plain go test.
+//
+// The stock converter splits a record at a literal 0x16 byte, which is its
+// marker. The byte is absent from rendered text. JSON bypasses the renderer.
+//
+// The converter attributes raw prints to whichever test it last saw. In a
+// failed parallel run, a failing test's raw line that looks like a log or
+// continuation can be hidden, and a passed test's TB.Output line can be shown.
+// A failed test's name and its own failure message are always shown.
 package main
 
 import (

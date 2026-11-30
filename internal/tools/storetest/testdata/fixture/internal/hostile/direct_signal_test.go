@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -53,4 +54,50 @@ func f3ObserveDirectTERM(t *testing.T) {
 		write(t, "direct-term-complete", "descendant survived")
 	}
 	t.Fail()
+}
+
+func f5SleepForQUIT(t *testing.T) {
+	receipt(t)
+	time.Sleep(fixtureWindow(t))
+	t.Fatal("fixture waited for SIGQUIT")
+}
+
+func f5FailAfterTERM(t *testing.T) {
+	notices := make(chan os.Signal, 1)
+	signal.Notify(notices, syscall.SIGTERM)
+	defer signal.Stop(notices)
+	receipt(t)
+	select {
+	case <-notices:
+		t.Error("fixture failed after SIGTERM")
+	case <-time.After(fixtureWindow(t)):
+		t.Fatal("fixture waited for SIGTERM")
+	}
+}
+
+func f5PreflightSignal() {
+	scenario := os.Getenv("STORE_FIXTURE_SCENARIO")
+	for _, arg := range os.Args[1:] {
+		if (scenario == "f5-list-term" && strings.HasPrefix(arg, "-test.list")) ||
+			(scenario == "f5-denominator-term" && arg == "-test.run=^$") {
+			f5WaitInPreflight()
+		}
+	}
+}
+
+func f5WaitInPreflight() {
+	notices := make(chan os.Signal, 1)
+	signal.Notify(notices, syscall.SIGTERM)
+	window, err := time.ParseDuration(os.Getenv("STORE_FIXTURE_WINDOW"))
+	if err != nil || putFixtureEvidence("ready", strconv.Itoa(os.Getpid())+" "+strconv.Itoa(os.Getppid())) != nil {
+		os.Exit(3)
+	}
+	select {
+	case <-notices:
+		if putFixtureEvidence("preflight-term", "TERM") == nil {
+			os.Exit(1)
+		}
+	case <-time.After(window):
+	}
+	os.Exit(3)
 }
