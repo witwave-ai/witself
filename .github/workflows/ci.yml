@@ -534,7 +534,7 @@ jobs:
           go_exit=0
           go test -json ./internal/store -run 'SyncPrincipal' -count=1 -timeout=25m > "$proof_json" 2>&1 || go_exit=$?
           parser_exit=0
-          node scripts/ci-go-test-json-check.mjs --input "$proof_json" --diagnose --package github.com/witwave-ai/witself/internal/store --require TestSyncPrincipalSeparation,TestSyncPrincipalBypassDenied,TestSyncPrincipalDowngradeDenied,TestSyncPrincipalCapabilityRevocation,TestSyncPrincipalActivationTopology || parser_exit=$?
+          node scripts/ci-go-test-json-check.mjs --input "$proof_json" --diagnose --package github.com/witwave-ai/witself/internal/store --require TestSyncPrincipalSeparation,TestSyncPrincipalBypassDenied,TestSyncPrincipalDowngradeDenied,TestSyncPrincipalCapabilityRevocation,TestSyncPrincipalActivationTopology,TestSyncPrincipalDProcedureContract || parser_exit=$?
           if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi
 
   go-capture-mixed:

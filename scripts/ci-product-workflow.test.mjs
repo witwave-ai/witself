@@ -2042,7 +2042,17 @@ test('capture principal job owns its service and requires every executable princ
   assert.equal(commands[1].run, 'node --test scripts/ci-go-test-json-check.test.mjs');
   assert.equal(commands[2].shell, 'bash');
   assert.match(commands[2].run, /go test -json \.\/internal\/store -run 'SyncPrincipal' -count=1 -timeout=25m/);
-  assert.match(commands[2].run, /--package github\.com\/witwave-ai\/witself\/internal\/store --require TestSyncPrincipalSeparation,TestSyncPrincipalBypassDenied,TestSyncPrincipalDowngradeDenied,TestSyncPrincipalCapabilityRevocation,TestSyncPrincipalActivationTopology/);
+  const checker = commands[2].run
+    .split(/\r?\n/u)
+    .filter((line) => /^\s*node scripts\/ci-go-test-json-check\.mjs\s/u.test(line));
+  assert.match(checker[0] ?? "", /\s--package github\.com\/witwave-ai\/witself\/internal\/store(?:\s|$)/u);
+  const required = checker.flatMap((line) =>
+    [...line.matchAll(/\s--require\s+([\w,]+)(?=\s|$)/gu)].map((match) => match[1]));
+  assert.deepEqual(
+    { invocations: checker.length, required },
+    { invocations: 1, required: ["TestSyncPrincipalSeparation,TestSyncPrincipalBypassDenied,TestSyncPrincipalDowngradeDenied,TestSyncPrincipalCapabilityRevocation,TestSyncPrincipalActivationTopology,TestSyncPrincipalDProcedureContract"] },
+    "sync admission assertion failed at CI/PrincipalRequired/DProcedure",
+  );
   assert.match(commands[2].run, /if \(\( go_exit != 0 \|\| parser_exit != 0 \)\); then exit 1; fi/);
   for (const step of job.steps) {
     assert.equal(step['continue-on-error'], undefined);
