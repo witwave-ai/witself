@@ -75,6 +75,7 @@ func checkDecimalVector(t *testing.T, raw, want string, limits Limits) {
 }
 
 func TestSyncDCanonicalEnvelopeVectors(t *testing.T) {
+	testSyncDAdmissionVectors(t)
 	limits := codecVectorLimits()
 	t.Run("SemanticNormalization", testEnvelopeSemanticNormalization)
 	t.Run("StrictShape", func(t *testing.T) {

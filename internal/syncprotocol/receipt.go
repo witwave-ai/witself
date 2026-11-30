@@ -173,6 +173,20 @@ func RefusalResult(expected, observed *Reference, unavailable []Dependency, limi
 	return result, nil
 }
 
+// CanonicalBytes returns owned canonical bytes of this causal result within limits.
+func (r CausalResult) CanonicalBytes(limits Limits) ([]byte, error) {
+	if err := limits.validate(); err != nil {
+		return nil, err
+	}
+	if r.open == nil {
+		return nil, CodecError{invalidValue}
+	}
+	if len(r.open().dependencies) > limits.MaxContainerMembers {
+		return nil, CodecError{memberLimit}
+	}
+	return CanonicalTypedJSON(causalResultValue(r), limits)
+}
+
 // ReferenceFromPrior projects a valid prior into a value-free reference.
 func ReferenceFromPrior(g GenerationID, p Prior) (Reference, error) {
 	if p.open == nil {

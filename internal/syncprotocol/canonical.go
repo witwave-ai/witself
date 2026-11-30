@@ -160,6 +160,18 @@ func ParseTimestamp(s string) (Timestamp, error) {
 	return NewTimestamp(t)
 }
 
+// Time returns the initialized canonical timestamp as a UTC instant.
+func (t Timestamp) Time() (time.Time, error) {
+	if t.open == nil {
+		return time.Time{}, CodecError{invalidValue}
+	}
+	instant, err := time.Parse(timestampLayout, t.open())
+	if err != nil {
+		return time.Time{}, CodecError{invalidValue}
+	}
+	return instant, nil
+}
+
 // Commitment holds a comparison assertion.
 type Commitment struct{ sealed[[32]byte] }
 
@@ -169,6 +181,14 @@ func CommitmentFromBytes(raw []byte) (Commitment, error) {
 		return Commitment{}, CodecError{invalidValue}
 	}
 	return Commitment{seal([32]byte(raw))}, nil
+}
+
+// Bytes returns an owned copy of the initialized commitment.
+func (c Commitment) Bytes() ([32]byte, error) {
+	if c.open == nil {
+		return [32]byte{}, CodecError{invalidValue}
+	}
+	return c.open(), nil
 }
 
 // LegacyBaselineAlias holds a retained local baseline alias.

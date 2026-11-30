@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"go/ast"
 	"go/format"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -17,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSyncDReceiptNoAuthority(t *testing.T) {
@@ -692,6 +696,15 @@ func CheckReuseOperation(HistoricalSignature, ExpectedOperation, Commitment, Com
 func CheckReceiptSubject(HistoricalSignature, ExpectedReceiptSubject) error
 func CheckReceiptCoordinate(HistoricalSignature, ExpectedCoordinate) error
 func CheckReuseCoordinate(HistoricalSignature, ExpectedCoordinate) error
+func CheckEnvelopeSubject(Envelope, Subject) error
+func CheckEnvelopeBasis(Envelope, PreferenceBasis, Limits) error
+method (Prior) Operation() (OperationID, bool)
+method (Prior) IsAbsent() bool
+method (Timestamp) Time() (time.Time, error)
+method (Commitment) Bytes() ([32]byte, error)
+method (CausalResult) CanonicalBytes(Limits) ([]byte, error)
+func ComputeInvalidInput(Subject, []byte, ComparisonBinding, ComparisonMAC, Limits) (Commitment, error)
+func CheckReuseSubject(HistoricalSignature, ExpectedReceiptSubject, Commitment) error
 method (CodecError) Code() ErrorCode
 method (CodecError) Error() string
 
@@ -1085,7 +1098,7 @@ func checkCodecDecision(t *testing.T, file *ast.File, body *ast.BlockStmt, decis
 	want := codecSyntax(parseCodecDecision(t, decision.body))
 	got, approved := codecDecisionSyntax(file, body)
 	if !approved || got != want {
-		t.Fatalf("%s must make only the specified constant-time decision over the protected bytes", decision.function)
+		t.Fatal("sync admission assertion failed at " + t.Name())
 	}
 	for _, mutant := range decision.mutants {
 		if strings.Count(got, mutant[0]) != 1 {
@@ -1141,6 +1154,39 @@ func codecDecisionSyntax(file *ast.File, body *ast.BlockStmt) (string, bool) {
 }
 
 var codecReceiptDecisions = []codecDecision{
+	{
+		file: "signing.go", function: "CheckReuseSubject",
+		body: `{
+	if h.open == nil {
+		return CodecError{invalidValue}
+	}
+	r := h.open().reuse
+	if r.open == nil {
+		return CodecError{invalidValue}
+	}
+	if originalInput.open == nil || expected.Input.open == nil || len(expected.Subject.Context.Actions) != 1 {
+		return CodecError{invalidValue}
+	}
+	validated, err := subjectFromWire(subjectValue(expected.Subject))
+	if err != nil {
+		return err
+	}
+	if err := checkComparisonKey(expected.KeyID); err != nil {
+		return err
+	}
+	f := r.open().body.fields
+	originalMatch := compareCommitments(f.OriginalInputCommitment, originalInput)
+	conflictingMatch := compareCommitments(f.ConflictingCommitment, expected.Input)
+	if !sameSubject(f.Subject, validated) || f.ComparisonKeyID != expected.KeyID || originalMatch&conflictingMatch != 1 {
+		return CodecError{expectationMismatch}
+	}
+	return nil
+}`,
+		mutants: [][2]string{
+			{"conflictingMatch := compareCommitments(f.ConflictingCommitment, expected.Input)", "if originalMatch != 1 { return CodecError{expectationMismatch} }; conflictingMatch := compareCommitments(f.ConflictingCommitment, expected.Input)"},
+			{"conflictingMatch := compareCommitments(f.ConflictingCommitment, expected.Input)", "conflictingMatch := 0; if f.ConflictingCommitment.open() == expected.Input.open() { conflictingMatch = 1 }"},
+		},
+	},
 	{
 		file: "receipt.go", function: "checkReuseRecord",
 		body: `{
@@ -1321,4 +1367,916 @@ var codecReceiptDecisions = []codecDecision{
 			{"conflictingMatch := compareCommitments(f.ConflictingCommitment, input.commitment)", "if originalMatch != 1 { return CodecError{expectationMismatch} }; conflictingMatch := compareCommitments(f.ConflictingCommitment, input.commitment)"},
 		},
 	},
+}
+
+// syncDVectorMAC is a test callback for inspecting one comparison preimage.
+type syncDVectorMAC func([]byte) ([32]byte, error)
+
+// Sum calls the test callback with the supplied preimage.
+func (f syncDVectorMAC) Sum(b []byte) ([32]byte, error) { return f(b) }
+
+// syncDVectorTrust is a test callback supplying an independently selected historical binding.
+type syncDVectorTrust func(context.Context, ExpectedIssuer) (HistoricalKeyBinding, error)
+
+// HistoricalKey obtains the fixture binding for the independently selected issuer.
+func (f syncDVectorTrust) HistoricalKey(ctx context.Context, expected ExpectedIssuer) (HistoricalKeyBinding, error) {
+	return f(ctx, expected)
+}
+
+// testSyncDAdmissionVectors adds the eight admission vector groups to the canonical envelope parent.
+func testSyncDAdmissionVectors(t *testing.T) {
+	limits := codecVectorLimits()
+	id := func(b byte) [16]byte { return [16]byte(bytes.Repeat([]byte{b}, 16)) }
+	o, g, m, j5 := strings.Repeat("07", 16), strings.Repeat("06", 16), strings.Repeat("08", 16), strings.Repeat("05", 16)
+	contextJSON := `{"account_id":"acct-a","actions":[{"action_id":"` + o + `","kind":"preferences.put","occurred_at":"2026-01-02T03:04:05.123456000Z"}],` +
+		`"actor":{"access_profile":"full","agent_id":"agent-a","enrollment_generation_id":"enroll-a","grant_id":"grant-a","policy_revision_id":"policy-a","principal_id":"agent-a","principal_kind":"agent"},` +
+		`"agent_id":"agent-a","capture_epoch":"1","incarnation":{"lifecycle_epoch":"1","restore_marker":"` + m + `"},"operation_id":"` + o + `",` +
+		`"origin":{"installation_id":"install-a","origin_sequence":"1","replica_id":"replica-a","write_lineage_id":"lineage-a"},"realm_id":"realm-a"}`
+	basisJSON := `{"dependencies":[],"object_generation":"` + g + `","prior":{"kind":"absent"}}`
+	payloadJSON := `{"adapter_version":1,"document":{"schema":"witself.dashboard-prefs.v1","theme":"dark"}}`
+	profiles := `"envelope_version":1,"family":"preferences","kind":"preferences.put"`
+	versions := `"protocol_version":1,"schema_version":1`
+	envelopeJSON := `{"basis":` + basisJSON + `,"context":` + contextJSON + `,` + profiles + `,"payload":` + payloadJSON + `,` + versions + `}`
+	subjectJSON := `{"context":` + contextJSON + `,` + profiles + `,` + versions + `}`
+	resultJSON := `{"context":` + contextJSON + `,"object_generation":"` + g + `","payload":` + payloadJSON + `}`
+	issuerJSON := `{"authority_epoch":{"epoch":"1","scope":"account"},"authority_stream":"stream-a","incarnation":{"lifecycle_epoch":"1","restore_marker":"` + j5 + `"},"issuer_id":"issuer-a","signing_key_id":"sign-a"}`
+	appliedJSON := `{"kind":"preference_revision","object_generation":"` + g + `","operation_id":"` + o + `"}`
+	refusalJSON := `{"dependencies":[],"expected":null,"kind":"refusal","observed":null}`
+
+	assert := func(t *testing.T, ok bool) {
+		t.Helper()
+		if !ok {
+			t.Fatal("sync admission assertion failed at " + t.Name())
+		}
+	}
+	state := func(err error, want ErrorCode) bool {
+		if want == "" {
+			return err == nil
+		}
+		var failure CodecError
+		return errors.As(err, &failure) && failure.Code() == want
+	}
+	subject := func(t *testing.T) Subject {
+		t.Helper()
+		agent := AgentID("agent-a")
+		occurred, err := NewTimestamp(time.Date(2026, 1, 2, 3, 4, 5, 123456000, time.UTC))
+		assert(t, err == nil)
+		return Subject{1, 1, 1, "preferences", "preferences.put", Context{
+			AccountID: "acct-a", RealmID: "realm-a", AgentID: agent, OperationID: id(7),
+			Incarnation: Incarnation{1, id(8)}, CaptureEpoch: 1,
+			Origin:  Origin{"install-a", "replica-a", "lineage-a", 1},
+			Actor:   Actor{"agent", "agent-a", &agent, "full", "policy-a", "enroll-a", "grant-a"},
+			Actions: []Action{{id(7), "preferences.put", occurred}},
+		}}
+	}
+	parseEnvelope := func(t *testing.T, raw string) Envelope {
+		t.Helper()
+		input := []byte(raw)
+		e, err := ParseEnvelope(input, limits)
+		assert(t, err == nil && string(input) == raw)
+		return e
+	}
+	commit := func(t *testing.T, digest [32]byte) Commitment {
+		t.Helper()
+		c, err := CommitmentFromBytes(digest[:])
+		assert(t, err == nil)
+		return c
+	}
+	lp := func(b []byte) []byte {
+		return append(binary.BigEndian.AppendUint64(nil, uint64(len(b))), b...)
+	}
+	preimage := func(domain, key string, payload []byte) []byte {
+		return oracleFrame(domain, ComparisonBinding{"acct-a", id(7), ComparisonKeyID(key)}, string(payload))
+	}
+	mac := func(b []byte) [32]byte {
+		return oracleMAC(bytes.Repeat([]byte{35}, 32), b)
+	}
+	binding := ComparisonBinding{"acct-a", id(7), "cmp-a"}
+	originalDigest := mac(preimage("witself.sync.input.v1", "cmp-a", []byte(envelopeJSON)))
+	lightJSON := strings.Replace(envelopeJSON, `"dark"`, `"light"`, 1)
+	lightDigest := mac(preimage("witself.sync.input.v1", "cmp-a", []byte(lightJSON)))
+	resultDigest := mac(preimage("witself.sync.preference-result.v1", "cmp-a", []byte(resultJSON)))
+	malformedDigest := mac(preimage("witself.sync.invalid-input.v1", "cmp-a", append(lp([]byte(subjectJSON)), lp([]byte("{!"))...)))
+	t.Run("Canonical", func(t *testing.T) {
+		reordered := `{"schema_version":1,"protocol_version":1,"payload":` + payloadJSON + `,"kind":"preferences.put","family":"preferences","envelope_version":1,"context":` + contextJSON + `,"basis":` + basisJSON + `}`
+		for _, tc := range []struct{ name, raw string }{
+			{"Golden", envelopeJSON},
+			{"Reordered", reordered},
+			{"MaximumPayload", strings.Repeat(" ", 65536-len(envelopeJSON)) + envelopeJSON},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(tc.raw)
+				e, err := ParseEnvelope(raw, limits)
+				assert(t, err == nil && string(e.CanonicalBytes()) == envelopeJSON && string(raw) == tc.raw)
+			})
+		}
+	})
+	t.Run("Comparison", func(t *testing.T) {
+		for _, tc := range []struct{ name, raw, key string }{
+			{"Exact", envelopeJSON, "cmp-a"},
+			{"Changed", strings.Replace(envelopeJSON, `"dark"`, `"light"`, 1), "cmp-a"},
+			{"MaximumKeyID", envelopeJSON, strings.Repeat("k", 128)},
+			{"SequenceBound", strings.Replace(envelopeJSON, `"origin_sequence":"1"`, `"origin_sequence":"9223372036854775807"`, 1), "cmp-a"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				compute := func(t *testing.T) (Envelope, ComputedInput, int, error) {
+					e := parseEnvelope(t, tc.raw)
+					b := binding
+					b.KeyID = ComparisonKeyID(tc.key)
+					calls := 0
+					got, err := ComputeInput(e, b, syncDVectorMAC(func(message []byte) ([32]byte, error) {
+						calls++
+						return mac(message), nil
+					}), limits)
+					return e, got, calls, err
+				}
+				t.Run("Bytes", func(t *testing.T) {
+					want := mac(preimage("witself.sync.input.v1", tc.key, []byte(tc.raw)))
+					e, got, _, err := compute(t)
+					sum, readErr := got.Commitment().Bytes()
+					assert(t, err == nil && readErr == nil && sum == want && string(e.CanonicalBytes()) == tc.raw &&
+						(tc.name != "Changed" || want != originalDigest))
+				})
+				t.Run("MACCalls", func(t *testing.T) {
+					_, _, calls, _ := compute(t)
+					assert(t, calls == 1)
+				})
+			})
+		}
+		t.Run("Bytes", func(t *testing.T) {
+			t.Run("Zero", func(t *testing.T) {
+				got, err := (Commitment{}).Bytes()
+				assert(t, got == ([32]byte{}) && state(err, "invalid_value"))
+			})
+			t.Run("Owned", func(t *testing.T) {
+				t.Run("Reread", func(t *testing.T) {
+					source := originalDigest
+					c, err := CommitmentFromBytes(source[:])
+					assert(t, err == nil)
+					first, err := c.Bytes()
+					assert(t, err == nil)
+					first[0] ^= 1
+					again, err := c.Bytes()
+					assert(t, err == nil && again == originalDigest && first != again && source == originalDigest)
+				})
+				t.Run("AllZero", func(t *testing.T) {
+					got, err := commit(t, [32]byte{}).Bytes()
+					assert(t, err == nil && got == ([32]byte{}))
+				})
+			})
+		})
+	})
+	t.Run("Subject", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code ErrorCode
+		}{
+			{"Equal", ""}, {"ActionTime", "expectation_mismatch"}, {"ZeroEnvelope", "invalid_value"}, {"InvalidExpected", "invalid_identifier"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, expected := parseEnvelope(t, envelopeJSON), subject(t)
+				switch tc.name {
+				case "ActionTime":
+					var err error
+					expected.Context.Actions[0].OccurredAt, err = ParseTimestamp("2026-01-02T03:04:05.123456001Z")
+					assert(t, err == nil)
+				case "ZeroEnvelope":
+					e = Envelope{}
+				case "InvalidExpected":
+					expected.Context.AccountID = ""
+				}
+				before := e.CanonicalBytes()
+				action := expected.Context.Actions[0]
+				principal := *expected.Context.Actor.AgentID
+				err := CheckEnvelopeSubject(e, expected)
+				after := expected.Context.Actions[0]
+				assert(t, state(err, tc.code) && bytes.Equal(before, e.CanonicalBytes()) &&
+					action.ActionID == after.ActionID && action.Kind == after.Kind &&
+					action.OccurredAt.open() == after.OccurredAt.open() && principal == *expected.Context.Actor.AgentID)
+			})
+		}
+		t.Run("Time", func(t *testing.T) {
+			t.Run("Zero", func(t *testing.T) {
+				got, err := (Timestamp{}).Time()
+				assert(t, got.IsZero() && got.Location() == time.UTC && state(err, "invalid_value"))
+			})
+			t.Run("CanonicalUTC", func(t *testing.T) {
+				want := time.Date(2026, time.January, 2, 3, 4, 5, 123456000, time.UTC)
+				value, err := NewTimestamp(want.In(time.FixedZone("fixture", -7*60*60)))
+				assert(t, err == nil)
+				got, err := value.Time()
+				assert(t, err == nil && got.Equal(want) && got.Location() == time.UTC)
+			})
+			t.Run("NanosecondPrecision", func(t *testing.T) {
+				want := time.Date(2026, time.January, 2, 3, 4, 5, 123456789, time.UTC)
+				value, err := NewTimestamp(want)
+				assert(t, err == nil)
+				got, err := value.Time()
+				assert(t, err == nil && got.Equal(want))
+			})
+		})
+	})
+	t.Run("Basis", func(t *testing.T) {
+		base := PreferenceBasis{ObjectGeneration: id(6), Prior: AbsentPrior()}
+		op := OperationID(id(9))
+		opDep := []Dependency{{Kind: "operation", ID: id(9)}}
+		baselineDep := []Dependency{{Kind: "baseline_revision", ID: id(9)}}
+		evidence := BaselineEvidence{SnapshotID: id(11), RevisionID: id(9), CaptureEpoch: 1}
+		for _, name := range []string{"Prior", "Generation", "Dependencies", "SnapshotOnly"} {
+			t.Run(name, func(t *testing.T) {
+				left, right := base, base
+				switch name {
+				case "Prior":
+					left.Dependencies, right.Dependencies = opDep, opDep
+					right.Prior = OperationPrior(op)
+				case "Generation":
+					right.ObjectGeneration = id(10)
+				case "Dependencies":
+					right.Dependencies = opDep
+				case "SnapshotOnly":
+					left.Dependencies, right.Dependencies = baselineDep, baselineDep
+					left.Prior = BaselinePrior(evidence)
+					changed := evidence
+					changed.SnapshotID = id(12)
+					right.Prior = BaselinePrior(changed)
+				}
+				fields := parseEnvelope(t, envelopeJSON).Fields()
+				fields.Basis = left
+				e, err := NewEnvelope(fields, limits)
+				assert(t, err == nil)
+				fields.Basis = right
+				_, err = NewEnvelope(fields, limits)
+				assert(t, err == nil)
+				before := e.CanonicalBytes()
+				beforeDeps := slices.Clone(right.Dependencies)
+				assert(t, CheckEnvelopeBasis(e, left, limits) == nil)
+				err = CheckEnvelopeBasis(e, right, limits)
+				assert(t, state(err, "expectation_mismatch") && bytes.Equal(before, e.CanonicalBytes()) &&
+					slices.Equal(beforeDeps, right.Dependencies))
+			})
+		}
+		t.Run("ZeroEnvelope", func(t *testing.T) {
+			assert(t, state(CheckEnvelopeBasis(Envelope{}, base, limits), "invalid_value"))
+		})
+		t.Run("InvalidExpected", func(t *testing.T) {
+			invalid := base
+			invalid.Prior = Prior{}
+			assert(t, state(CheckEnvelopeBasis(parseEnvelope(t, envelopeJSON), invalid, limits), "invalid_value"))
+		})
+		t.Run("InvalidLimits", func(t *testing.T) {
+			assert(t, state(CheckEnvelopeBasis(Envelope{}, base, Limits{}), "invalid_limits"))
+		})
+		t.Run("ReorderedDependencies", func(t *testing.T) {
+			fields := parseEnvelope(t, envelopeJSON).Fields()
+			first, second := Dependency{Kind: "operation", ID: id(9)}, Dependency{Kind: "operation", ID: id(10)}
+			fields.Basis.Dependencies = []Dependency{first, second}
+			e, err := NewEnvelope(fields, limits)
+			assert(t, err == nil)
+
+			expected := base
+			expected.Dependencies = []Dependency{second, first}
+			assert(t, CheckEnvelopeBasis(e, expected, limits) == nil)
+		})
+		t.Run("ExpectedDependencyMemberLimit", func(t *testing.T) {
+			expected := base
+			// Duplicate members distinguish the early member limit from semantic validation.
+			expected.Dependencies = slices.Repeat(opDep, 4)
+			selected := limits
+			selected.MaxContainerMembers = 3
+			e := parseEnvelope(t, envelopeJSON)
+			assert(t, state(CheckEnvelopeBasis(e, expected, selected), "member_limit"))
+		})
+		t.Run("DeclaredSetInputByteLimit", func(t *testing.T) {
+			expected := base
+			expected.Dependencies = opDep
+			selected := limits
+			selected.MaxInputBytes = len("[]")
+			e := parseEnvelope(t, envelopeJSON)
+			assert(t, state(CheckEnvelopeBasis(e, expected, selected), "input_limit"))
+		})
+		t.Run("Accessor", func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				prior Prior
+			}{
+				{"Zero", Prior{}}, {"Absent", AbsentPrior()}, {"Operation", OperationPrior(op)},
+				{"Baseline", BaselinePrior(evidence)}, {"Deleted", DeletedPrior(id(6), op)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Run("Operation", func(t *testing.T) {
+						wantID, wantOK := OperationID{}, tc.name == "Operation"
+						if wantOK {
+							wantID = op
+						}
+						got, ok := tc.prior.Operation()
+						assert(t, got == wantID && ok == wantOK)
+					})
+					t.Run("IsAbsent", func(t *testing.T) {
+						assert(t, tc.prior.IsAbsent() == (tc.name == "Absent"))
+					})
+				})
+			}
+		})
+	})
+	t.Run("Malformed", func(t *testing.T) {
+		const domain = "witself.sync.invalid-input.v1"
+		const m1 = "{!"
+		type action struct {
+			raw, provider string
+			change        func(*Subject, *ComparisonBinding, *Limits)
+		}
+		type outcome struct {
+			commitment Commitment
+			err        error
+			calls      int
+			frame      []byte
+		}
+		run := func(leaf, group *testing.T, a action) outcome {
+			fresh, bound, selected := subject(leaf), binding, limits
+			if a.change != nil {
+				a.change(&fresh, &bound, &selected)
+			}
+			var got outcome
+			var spy ComparisonMAC = syncDVectorMAC(func(frame []byte) ([32]byte, error) {
+				got.calls++
+				got.frame = bytes.Clone(frame)
+				sum := mac(frame)
+				frame[len(frame)-1] ^= 1
+				if a.provider == "error" {
+					return [32]byte{}, errors.New("test comparison failure")
+				}
+				return sum, nil
+			})
+			switch a.provider {
+			case "nil":
+				spy = nil
+			case "typed-nil":
+				spy = (*syncDVectorMAC)(nil)
+			}
+			raw := []byte(a.raw)
+			got.commitment, got.err = ComputeInvalidInput(fresh, raw, bound, spy, selected)
+			group.Cleanup(func() { assert(group, string(raw) == a.raw) })
+			return got
+		}
+
+		t.Run("RawDistinct", func(t *testing.T) {
+			t.Run("Bytes", func(leaf *testing.T) {
+				first := run(leaf, t, action{raw: m1})
+				second := run(leaf, t, action{raw: "{?"})
+				a, ae := first.commitment.Bytes()
+				b, be := second.commitment.Bytes()
+				assert(leaf, first.err == nil && second.err == nil && ae == nil && be == nil && a != b)
+			})
+			t.Run("MACCalls", func(leaf *testing.T) {
+				first := run(leaf, t, action{raw: m1})
+				second := run(leaf, t, action{raw: "{?"})
+				assert(leaf, first.calls == 1 && second.calls == 1)
+			})
+		})
+		t.Run("Domain", func(t *testing.T) {
+			t.Run("Bytes", func(leaf *testing.T) {
+				assert(leaf, bytes.HasPrefix(run(leaf, t, action{raw: m1}).frame, []byte(domain+"\x00")))
+			})
+			t.Run("MACCalls", func(leaf *testing.T) { assert(leaf, run(leaf, t, action{raw: m1}).calls == 1) })
+		})
+		t.Run("Framing", func(t *testing.T) {
+			t.Run("Preimage", func(leaf *testing.T) {
+				want := preimage(domain, "cmp-a", append(lp([]byte(subjectJSON)), lp([]byte(m1))...))
+				assert(leaf, bytes.Equal(run(leaf, t, action{raw: m1}).frame, want))
+			})
+			t.Run("Commitment", func(leaf *testing.T) {
+				got := run(leaf, t, action{raw: m1})
+				sum, err := got.commitment.Bytes()
+				assert(leaf, got.err == nil && err == nil && sum == malformedDigest)
+			})
+			t.Run("MACCalls", func(leaf *testing.T) { assert(leaf, run(leaf, t, action{raw: m1}).calls == 1) })
+		})
+
+		type malformedCase struct {
+			name    string
+			args    action
+			code    ErrorCode
+			calls   int
+			control ErrorCode
+		}
+		runCases := func(t *testing.T, rows []malformedCase) {
+			for _, row := range rows {
+				t.Run(row.name, func(t *testing.T) {
+					if row.control != "" {
+						control := run(t, t, action{raw: row.args.raw, provider: row.args.provider})
+						assert(t, state(control.err, row.control) && control.commitment.open == nil)
+					}
+					t.Run("State", func(leaf *testing.T) {
+						got := run(leaf, t, row.args)
+						if row.code == "" {
+							sum, err := got.commitment.Bytes()
+							assert(leaf, got.err == nil && err == nil && sum == malformedDigest)
+							return
+						}
+						assert(leaf, state(got.err, row.code) && got.commitment.open == nil)
+					})
+					t.Run("MACCalls", func(leaf *testing.T) { assert(leaf, run(leaf, t, row.args).calls == row.calls) })
+				})
+			}
+		}
+		runCases(t, []malformedCase{
+			{"CrossAccount", action{raw: m1, change: func(_ *Subject, b *ComparisonBinding, _ *Limits) { b.AccountID = "acct-b" }}, "expectation_mismatch", 0, ""},
+			{"CrossOperation", action{raw: m1, change: func(_ *Subject, b *ComparisonBinding, _ *Limits) { b.OperationID = id(9) }}, "expectation_mismatch", 0, ""},
+			{"ValidBody", action{raw: envelopeJSON}, "invalid_value", 0, ""},
+			{"Empty", action{raw: ""}, "invalid_value", 0, ""},
+			{"Supported", action{raw: m1}, "", 1, ""},
+			{"NilMAC", action{raw: m1, provider: "nil"}, "comparison_unavailable", 0, ""},
+			{"TypedNilMAC", action{raw: m1, provider: "typed-nil"}, "comparison_unavailable", 0, ""},
+			{"ProviderError", action{raw: m1, provider: "error"}, "comparison_unavailable", 1, ""},
+			{"InvalidKey", action{raw: m1, change: func(_ *Subject, b *ComparisonBinding, _ *Limits) { b.KeyID = "" }}, "invalid_identifier", 0, ""},
+			{"LegacyKey", action{raw: m1, change: func(_ *Subject, b *ComparisonBinding, _ *Limits) { b.KeyID = "local-capture-v1" }}, "legacy_unsupported", 0, ""},
+			{"InvalidSubject", action{raw: m1, change: func(s *Subject, _ *ComparisonBinding, _ *Limits) { s.Context.AccountID = "" }}, "invalid_identifier", 0, ""},
+		})
+		tooDeep := strings.Repeat("[", 40) + "0" + strings.Repeat("]", 40)
+		for _, row := range []struct {
+			name string
+			args action
+			code ErrorCode
+		}{
+			{"MalformedBindingAccount", action{raw: m1, change: func(_ *Subject, b *ComparisonBinding, _ *Limits) {
+				b.AccountID = "acct a"
+			}}, "invalid_identifier"},
+			{"SubjectActionMemberLimit", action{raw: m1, change: func(s *Subject, _ *ComparisonBinding, l *Limits) {
+				s.Context.Actions = slices.Repeat(s.Context.Actions, 10)
+				l.MaxContainerMembers = 9
+			}}, "member_limit"},
+			{"InvalidKeyBeforeParserBudget", action{raw: tooDeep, change: func(_ *Subject, b *ComparisonBinding, _ *Limits) {
+				b.KeyID = ""
+			}}, "invalid_identifier"},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				t.Run("State", func(leaf *testing.T) {
+					assert(leaf, state(run(leaf, t, row.args).err, row.code))
+				})
+				t.Run("MACCalls", func(leaf *testing.T) {
+					assert(leaf, run(leaf, t, row.args).calls == 0)
+				})
+			})
+		}
+		t.Run("InvalidLimits", func(t *testing.T) {
+			zero := func(_ *Subject, _ *ComparisonBinding, l *Limits) { *l = Limits{} }
+			runCases(t, []malformedCase{
+				{"Malformed", action{m1, "nil", zero}, "invalid_limits", 0, "comparison_unavailable"},
+				{"ValidBody", action{raw: envelopeJSON, change: zero}, "invalid_limits", 0, "invalid_value"},
+				{"Empty", action{change: zero}, "invalid_limits", 0, "invalid_value"},
+			})
+		})
+		t.Run("Budget", func(t *testing.T) {
+			array := func(member string, n int) string { return "[" + strings.Repeat(member+",", n-1) + member + "]" }
+			runCases(t, []malformedCase{
+				{"Raw", action{raw: strings.Repeat(" ", 65537)}, "input_limit", 0, ""},
+				{"Semantic", action{raw: tooDeep}, "depth_limit", 0, ""},
+				{"Nodes", action{raw: array(array("0", 540), 8)}, "node_limit", 0, ""},
+				{"Canonical", action{raw: envelopeJSON, change: func(_ *Subject, _ *ComparisonBinding, l *Limits) { l.MaxCanonicalBytes = len(envelopeJSON) - 1 }}, "canonical_limit", 0, ""},
+				{"Members", action{raw: array("0", 1025)}, "member_limit", 0, ""},
+				{"String", action{raw: `"` + strings.Repeat("a", 8193) + `"`}, "string_limit", 0, ""},
+				{"Number", action{raw: strings.Repeat("1", 4097)}, "number_limit", 0, ""},
+				{"Coefficient", action{raw: strings.Repeat("1", 9), change: func(_ *Subject, _ *ComparisonBinding, l *Limits) { l.MaxCoefficientDigits = 8 }}, "number_limit", 0, ""},
+				{"Exponent", action{raw: "1e1000001"}, "exponent_limit", 0, ""},
+			})
+		})
+	})
+	b64 := base64.RawURLEncoding.EncodeToString
+	issuer := Issuer{"issuer-a", "sign-a", "stream-a", Incarnation{1, id(5)}, AuthorityEpoch{"account", 1}}
+	expectedIssuer := ExpectedIssuer{"acct-a", issuer}
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{43}, ed25519.SeedSize))
+	public := key.Public().(ed25519.PublicKey)
+	signBinding := HistoricalKeyBinding{"acct-a", issuer, [32]byte(public)}
+	ordinaryBody := func(causal string, input [32]byte, result, status, reason string) string {
+		return `{"acceptance_ordinal":"1","causal_result":` + causal + `,"comparison_key_id":"cmp-a","input_commitment":"` +
+			b64(input[:]) + `","issuer":` + issuerJSON + `,"reason":"` + reason + `","receipt_version":1,"record_kind":"operation_receipt",` +
+			`"result_commitment":` + result + `,"status":"` + status + `","subject":` + subjectJSON + `}`
+	}
+	appliedBody := ordinaryBody(appliedJSON, originalDigest, `"`+b64(resultDigest[:])+`"`, "accepted", "applied")
+	refusalBody := ordinaryBody(refusalJSON, malformedDigest, "null", "rejected", "invalid_envelope")
+	reuseBody := func(conflicting [32]byte) string {
+		return `{"acceptance_ordinal":"2","causal_result":{"kind":"operation_id_reuse"},"comparison_key_id":"cmp-a","conflicting_commitment":"` +
+			b64(conflicting[:]) + `","issuer":` + issuerJSON + `,"original_input_commitment":"` + b64(originalDigest[:]) +
+			`","reason":"operation_id_reuse","receipt_version":1,"record_kind":"operation_reuse_refusal","status":"conflict","subject":` + subjectJSON + `}`
+	}
+	const receiptDomain = "witself.sync.receipt.v1"
+	const reuseDomain = "witself.sync.reuse-refusal.v1"
+	message := func(domain, body string) []byte { return []byte(domain + "\x00" + body) }
+	wire := func(body string, signature []byte) string {
+		return `{"body":` + body + `,"signature":"` + b64(signature) + `"}`
+	}
+
+	type signedVector interface {
+		BodyBytes() []byte
+		SignatureBytes() []byte
+		WireBytes() []byte
+	}
+	refusal := func(t *testing.T) CausalResult {
+		t.Helper()
+		r, err := RefusalResult(nil, nil, nil, limits)
+		assert(t, err == nil)
+		return r
+	}
+	applied := func(*testing.T) CausalResult { return AppliedResult(id(6), id(7)) }
+	receipt := func(t *testing.T, malformed bool, provider ComparisonMAC) Receipt {
+		t.Helper()
+		s := subject(t)
+		f := ReceiptFields{
+			ReceiptVersion: 1, RecordKind: "operation_receipt", Subject: s, ComparisonKeyID: "cmp-a",
+			Issuer: issuer, AcceptanceOrdinal: 1, Status: "accepted", Reason: "applied",
+			CausalResult: applied(t),
+		}
+		if malformed {
+			raw := []byte("{!")
+			input, err := ComputeInvalidInput(s, raw, binding, provider, limits)
+			assert(t, err == nil && string(raw) == "{!")
+			f.InputCommitment, f.CausalResult = input, refusal(t)
+			f.Status, f.Reason = "rejected", "invalid_envelope"
+		} else {
+			input, err := ComputeInput(parseEnvelope(t, envelopeJSON), binding, provider, limits)
+			assert(t, err == nil)
+			result, err := ComputePreferenceResult(PreferenceResult{
+				Context: s.Context, ObjectGeneration: id(6),
+				Payload: PreferencePayload{1, PreferenceDocument{"witself.dashboard-prefs.v1", "dark"}},
+			}, binding, provider, limits)
+			assert(t, err == nil)
+			f.InputCommitment, f.ResultCommitment = input.Commitment(), &result
+		}
+		r, err := NewReceipt(f, limits)
+		assert(t, err == nil)
+		return r
+	}
+	reuse := func(t *testing.T, provider ComparisonMAC) ReuseRefusal {
+		t.Helper()
+		original, err := ComputeInput(parseEnvelope(t, envelopeJSON), binding, provider, limits)
+		assert(t, err == nil)
+		conflicting, err := ComputeInput(parseEnvelope(t, lightJSON), binding, provider, limits)
+		assert(t, err == nil)
+		r, err := NewReuseRefusal(ReuseFields{1, "operation_reuse_refusal", subject(t), "cmp-a",
+			original.Commitment(), conflicting.Commitment(), issuer, 2, "conflict", "operation_id_reuse", ReuseResult()}, limits)
+		assert(t, err == nil)
+		return r
+	}
+	project := func(t *testing.T, domain, body string, malformed bool, projections map[string]func(signedVector) bool) {
+		t.Helper()
+		wantMessage := message(domain, body)
+		wantSignature := ed25519.Sign(key, wantMessage)
+		projections["Body"] = func(s signedVector) bool { return string(s.BodyBytes()) == body }
+		projections["Signature"] = func(s signedVector) bool { return bytes.Equal(s.SignatureBytes(), wantSignature) }
+		projections["Wire"] = func(s signedVector) bool { return string(s.WireBytes()) == wire(body, wantSignature) }
+		for _, name := range slices.Sorted(maps.Keys(projections)) {
+			t.Run(name, func(t *testing.T) {
+				for _, observation := range []string{"Bytes", "SignCalls", "MACCalls", "TrustCalls", "Verifies"} {
+					if observation == "Verifies" && name != "Signature" {
+						continue
+					}
+					t.Run(observation, func(t *testing.T) {
+						var signCalls, macCalls, trustCalls int
+						provider := syncDVectorMAC(func(b []byte) ([32]byte, error) { macCalls++; return mac(b), nil })
+						trust := syncDVectorTrust(func(_ context.Context, requested ExpectedIssuer) (HistoricalKeyBinding, error) {
+							trustCalls++
+							assert(t, requested == expectedIssuer)
+							return signBinding, nil
+						})
+						bound, err := trust.HistoricalKey(t.Context(), expectedIssuer)
+						assert(t, err == nil)
+						signer, err := NewEd25519Signer(key)
+						assert(t, err == nil)
+						sign := receiptVectorSigner(func(b []byte) ([]byte, error) {
+							signCalls++
+							return signer.Sign(b)
+						})
+						var s signedVector
+						if domain == reuseDomain {
+							r := reuse(t, provider)
+							macCalls, trustCalls = 0, 0
+							s, err = SignReuseRefusal(r, bound, sign, limits)
+						} else {
+							r := receipt(t, malformed, provider)
+							macCalls, trustCalls = 0, 0
+							s, err = SignReceipt(r, bound, sign, limits)
+						}
+						switch observation {
+						case "Bytes":
+							assert(t, err == nil && projections[name](s))
+						case "SignCalls":
+							assert(t, signCalls == 1)
+						case "MACCalls":
+							assert(t, macCalls == 0)
+						case "TrustCalls":
+							assert(t, trustCalls == 0)
+						case "Verifies":
+							assert(t, err == nil && ed25519.Verify(public, wantMessage, s.SignatureBytes()))
+						}
+					})
+				}
+			})
+		}
+	}
+
+	t.Run("ReceiptBytes", func(t *testing.T) {
+		project(t, receiptDomain, appliedBody, false, map[string]func(signedVector) bool{})
+		t.Run("Malformed", func(t *testing.T) {
+			project(t, receiptDomain, refusalBody, true, map[string]func(signedVector) bool{})
+		})
+		t.Run("Causal", func(t *testing.T) {
+			for _, row := range []struct {
+				name  string
+				bound Limits
+				code  ErrorCode
+			}{{"Zero", limits, "invalid_value"}, {"InvalidLimits", Limits{}, "invalid_limits"}} {
+				t.Run(row.name, func(t *testing.T) {
+					got, err := (CausalResult{}).CanonicalBytes(row.bound)
+					assert(t, got == nil && state(err, row.code))
+				})
+			}
+			t.Run("Owned", func(t *testing.T) {
+				for _, row := range []struct {
+					name, want string
+					build      func(*testing.T) CausalResult
+				}{{"Applied", appliedJSON, applied}, {"Refusal", refusalJSON, refusal}} {
+					t.Run(row.name, func(t *testing.T) {
+						t.Run("Bytes", func(t *testing.T) {
+							got, err := row.build(t).CanonicalBytes(limits)
+							assert(t, err == nil && string(got) == row.want)
+						})
+						t.Run("Reread", func(t *testing.T) {
+							r := row.build(t)
+							got, err := r.CanonicalBytes(limits)
+							assert(t, err == nil && len(got) != 0)
+							got[0] ^= 1
+							again, err := r.CanonicalBytes(limits)
+							assert(t, err == nil && string(again) == row.want)
+						})
+					})
+				}
+			})
+		})
+	})
+	t.Run("ReuseBytes", func(t *testing.T) {
+		matches := func(c Commitment, want [32]byte) bool {
+			b, err := c.Bytes()
+			return err == nil && b == want
+		}
+		project(t, reuseDomain, reuseBody(lightDigest), false, map[string]func(signedVector) bool{
+			"OriginalCommitment": func(s signedVector) bool {
+				return matches(s.(SignedReuseRefusal).Fields().OriginalInputCommitment, originalDigest)
+			},
+			"ConflictingCommitment": func(s signedVector) bool {
+				return matches(s.(SignedReuseRefusal).Fields().ConflictingCommitment, lightDigest)
+			},
+		})
+	})
+	t.Run("MalformedReuse", func(t *testing.T) {
+		history := func(t *testing.T, ordinary bool, calls *int) HistoricalSignature {
+			t.Helper()
+			trust := syncDVectorTrust(func(ctx context.Context, requested ExpectedIssuer) (HistoricalKeyBinding, error) {
+				*calls++
+				assert(t, ctx == t.Context() && requested == expectedIssuer)
+				return signBinding, nil
+			})
+			var h HistoricalSignature
+			if ordinary {
+				s, err := ParseReceiptWire([]byte(wire(appliedBody, ed25519.Sign(key, message(receiptDomain, appliedBody)))), limits)
+				assert(t, err == nil)
+				h, err = VerifyReceiptSignature(t.Context(), s, expectedIssuer, trust)
+				assert(t, err == nil)
+			} else {
+				body := reuseBody(malformedDigest)
+				s, err := ParseReuseWire([]byte(wire(body, ed25519.Sign(key, message(reuseDomain, body)))), limits)
+				assert(t, err == nil)
+				h, err = VerifyReuseSignature(t.Context(), s, expectedIssuer, trust)
+				assert(t, err == nil)
+			}
+			assert(t, *calls == 1)
+			*calls = 0
+			return h
+		}
+		guard := func(t *testing.T, statement int, condition string) {
+			t.Helper()
+			for _, decl := range codecProductionFiles(t)["signing.go"].Decls {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "CheckReuseSubject" && len(fn.Body.List) > statement {
+					if branch, ok := fn.Body.List[statement].(*ast.IfStmt); ok {
+						assert(t, codecSyntax(branch.Cond) == condition && codecSyntax(branch.Body) == "{\n\treturn CodecError{invalidValue}\n}")
+						return
+					}
+				}
+			}
+			assert(t, false)
+		}
+		flip := func(t *testing.T, digest [32]byte) Commitment {
+			digest[0] ^= 1
+			return commit(t, digest)
+		}
+		for _, row := range []struct {
+			name string
+			code ErrorCode
+		}{
+			{"Matching", ""}, {"ConflictingDigest", "expectation_mismatch"}, {"OriginalDigest", "expectation_mismatch"},
+			{"Key", "expectation_mismatch"}, {"Subject", "expectation_mismatch"}, {"ZeroVerified", "invalid_value"},
+			{"WrongVerifiedKind", "invalid_value"}, {"ZeroOriginal", "invalid_value"}, {"ZeroConflict", "invalid_value"},
+			{"InvalidExpected", "invalid_identifier"}, {"InvalidKey", "invalid_identifier"},
+			{"NoExpectedAction", "invalid_value"}, {"TwoExpectedActions", "invalid_value"},
+			{"NoExpectedActionBeforeInvalidAccount", "invalid_value"},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				var calls int
+				h := history(t, row.name == "WrongVerifiedKind", &calls)
+				want := ExpectedReceiptSubject{subject(t), "cmp-a", commit(t, malformedDigest)}
+				original := commit(t, originalDigest)
+				switch row.name {
+				case "ConflictingDigest":
+					want.Input = flip(t, malformedDigest)
+				case "OriginalDigest":
+					original = flip(t, originalDigest)
+				case "Key":
+					want.KeyID = "cmp-b"
+				case "Subject":
+					want.Subject.Context.RealmID = "realm-b"
+				case "ZeroVerified":
+					guard(t, 0, "h.open == nil")
+					h = HistoricalSignature{}
+				case "WrongVerifiedKind":
+					guard(t, 2, "r.open == nil")
+				case "ZeroOriginal":
+					original = Commitment{}
+				case "ZeroConflict":
+					want.Input = Commitment{}
+				case "InvalidExpected":
+					want.Subject.Context.AccountID = ""
+				case "InvalidKey":
+					want.KeyID = ""
+				case "NoExpectedAction":
+					want.Subject.Context.Actions = nil
+				case "TwoExpectedActions":
+					want.Subject.Context.Actions = append(want.Subject.Context.Actions, want.Subject.Context.Actions[0])
+				case "NoExpectedActionBeforeInvalidAccount":
+					want.Subject.Context.Actions = nil
+					want.Subject.Context.AccountID = "acct a"
+				}
+				assert(t, state(CheckReuseSubject(h, want, original), row.code))
+			})
+		}
+		t.Run("LegacyKey", func(t *testing.T) {
+			run := func(t *testing.T) (int, error) {
+				t.Helper()
+				var calls int
+				h := history(t, false, &calls)
+				want := ExpectedReceiptSubject{subject(t), "local-capture-v1", commit(t, malformedDigest)}
+				err := CheckReuseSubject(h, want, commit(t, originalDigest))
+				return calls, err
+			}
+			t.Run("State", func(t *testing.T) {
+				_, err := run(t)
+				assert(t, state(err, "legacy_unsupported"))
+			})
+			t.Run("TrustCalls", func(t *testing.T) {
+				calls, _ := run(t)
+				assert(t, calls == 0)
+			})
+		})
+		t.Run("SubjectField", func(t *testing.T) {
+			for _, row := range []struct {
+				name   string
+				change func(*Context)
+			}{
+				{"Account", func(c *Context) { c.AccountID = "acct-b" }},
+				{"Realm", func(c *Context) { c.RealmID = "realm-b" }},
+				{"Agent", func(c *Context) { c.AgentID, c.Actor.PrincipalID = "agent-b", "agent-b"; *c.Actor.AgentID = "agent-b" }},
+				{"Operation", func(c *Context) { c.OperationID, c.Actions[0].ActionID = id(9), id(9) }},
+				{"IncarnationEpoch", func(c *Context) { c.Incarnation.LifecycleEpoch = 2 }},
+				{"RestoreMarker", func(c *Context) { c.Incarnation.RestoreMarker = id(9) }},
+				{"CaptureEpoch", func(c *Context) { c.CaptureEpoch = 2 }},
+				{"Installation", func(c *Context) { c.Origin.InstallationID = "install-b" }},
+				{"Replica", func(c *Context) { c.Origin.ReplicaID = "replica-b" }},
+				{"Lineage", func(c *Context) { c.Origin.WriteLineageID = "lineage-b" }},
+				{"Sequence", func(c *Context) { c.Origin.OriginSequence = 2 }},
+				{"Policy", func(c *Context) { c.Actor.PolicyRevisionID = "policy-b" }},
+				{"Enrollment", func(c *Context) { c.Actor.EnrollmentGenerationID = "enroll-b" }},
+				{"Grant", func(c *Context) { c.Actor.GrantID = "grant-b" }},
+				{"ActionTime", func(c *Context) {
+					c.Actions[0].OccurredAt, _ = NewTimestamp(time.Date(2026, 1, 2, 3, 4, 5, 123456001, time.UTC))
+				}},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					var calls int
+					h := history(t, false, &calls)
+					want := ExpectedReceiptSubject{subject(t), "cmp-a", commit(t, malformedDigest)}
+					row.change(&want.Subject.Context)
+					assert(t, state(CheckReuseSubject(h, want, commit(t, originalDigest)), "expectation_mismatch"))
+				})
+			}
+		})
+	})
+}
+
+// TestSyncDVectorInvocationContract checks the canonical parent reaches the admission vector helper.
+func TestSyncDVectorInvocationContract(t *testing.T) {
+	t.Run("HelperCoverage", func(t *testing.T) {
+		const helper = "testSyncDAdmissionVectors"
+		read := func(name, function string) (groups []string, calls int) {
+			t.Helper()
+			file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+			if err != nil {
+				t.Fatal("sync admission assertion failed at TestSyncDVectorInvocationContract/HelperCoverage")
+			}
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Recv != nil || fn.Name.Name != function {
+					continue
+				}
+				test := fn.Type.Params.List[0].Names[0].Obj
+				for _, stmt := range fn.Body.List {
+					if expr, ok := stmt.(*ast.ExprStmt); ok {
+						if call, ok := expr.X.(*ast.CallExpr); ok && len(call.Args) > 0 {
+							switch target := call.Fun.(type) {
+							case *ast.Ident:
+								if arg, ok := call.Args[0].(*ast.Ident); ok && target.Obj == nil &&
+									target.Name == helper && len(call.Args) == 1 && arg.Obj == test {
+									calls++
+								}
+							case *ast.SelectorExpr:
+								if receiver, ok := target.X.(*ast.Ident); ok && receiver.Obj == test && target.Sel.Name == "Run" {
+									if label, ok := call.Args[0].(*ast.BasicLit); ok {
+										group, _ := strconv.Unquote(label.Value)
+										groups = append(groups, group)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			return groups, calls
+		}
+		old, calls := read("canonical_test.go", "TestSyncDCanonicalEnvelopeVectors")
+		groups, _ := read("signing_test.go", helper)
+		if calls != 1 || !slices.Equal(old, []string{"SemanticNormalization", "StrictShape", "UnicodeAndIdentifiers",
+			"ExactDecimals", "ArraySetDistinction", "OwnershipAndDiagnostics", "ExactScalars"}) ||
+			!slices.Equal(groups, []string{"Canonical", "Comparison", "Subject", "Basis", "Malformed", "ReceiptBytes", "ReuseBytes", "MalformedReuse"}) {
+			t.Fatal("sync admission assertion failed at TestSyncDVectorInvocationContract/HelperCoverage")
+		}
+	})
+}
+
+// TestSyncDAdmissionScopeAndVersion checks each independently varied field at the codec subject predicate.
+func TestSyncDAdmissionScopeAndVersion(t *testing.T) {
+	limits := codecVectorLimits()
+	instant := time.Date(2026, 1, 2, 3, 4, 5, 123456000, time.UTC)
+	timestamp, err := NewTimestamp(instant)
+	changed, changedErr := NewTimestamp(instant.Add(time.Nanosecond))
+	id := func(b byte) [16]byte { return [16]byte(bytes.Repeat([]byte{b}, 16)) }
+	subject := func() Subject {
+		agent := AgentID("agent-a")
+		return Subject{1, 1, 1, "preferences", "preferences.put", Context{
+			AccountID: "acct-a", RealmID: "realm-a", AgentID: agent, OperationID: id(7),
+			Incarnation: Incarnation{1, id(8)}, CaptureEpoch: 1,
+			Origin:  Origin{"install-a", "replica-a", "lineage-a", 1},
+			Actor:   Actor{"agent", "agent-a", &agent, "full", "policy-a", "enroll-a", "grant-a"},
+			Actions: []Action{{id(7), "preferences.put", timestamp}},
+		}}
+	}
+	s := subject()
+	e, envelopeErr := NewEnvelope(EnvelopeFields{1, 1, 1, s.Family, s.Kind, s.Context,
+		PreferenceBasis{id(6), AbsentPrior(), nil},
+		PreferencePayload{1, PreferenceDocument{"witself.dashboard-prefs.v1", "dark"}}}, limits)
+	for _, row := range []struct {
+		name   string
+		change func(*Subject)
+		code   ErrorCode
+	}{
+		{"Realm", func(s *Subject) { s.Context.RealmID = "realm-b" }, "expectation_mismatch"},
+		{"IncarnationEpoch", func(s *Subject) { s.Context.Incarnation.LifecycleEpoch = 2 }, "expectation_mismatch"},
+		{"RestoreMarker", func(s *Subject) { s.Context.Incarnation.RestoreMarker = id(9) }, "expectation_mismatch"},
+		{"CaptureEpoch", func(s *Subject) { s.Context.CaptureEpoch = 2 }, "expectation_mismatch"},
+		{"Installation", func(s *Subject) { s.Context.Origin.InstallationID = "install-b" }, "expectation_mismatch"},
+		{"Replica", func(s *Subject) { s.Context.Origin.ReplicaID = "replica-b" }, "expectation_mismatch"},
+		{"Lineage", func(s *Subject) { s.Context.Origin.WriteLineageID = "lineage-b" }, "expectation_mismatch"},
+		{"Sequence", func(s *Subject) { s.Context.Origin.OriginSequence = 2 }, "expectation_mismatch"},
+		{"Policy", func(s *Subject) { s.Context.Actor.PolicyRevisionID = "policy-b" }, "expectation_mismatch"},
+		{"Enrollment", func(s *Subject) { s.Context.Actor.EnrollmentGenerationID = "enroll-b" }, "expectation_mismatch"},
+		{"Grant", func(s *Subject) { s.Context.Actor.GrantID = "grant-b" }, "expectation_mismatch"},
+		{"ActionTime", func(s *Subject) { s.Context.Actions[0].OccurredAt = changed }, "expectation_mismatch"},
+		{"EnvelopeVersion", func(s *Subject) { s.EnvelopeVersion = 2 }, "unsupported_version"},
+		{"SchemaVersion", func(s *Subject) { s.SchemaVersion = 2 }, "unsupported_version"},
+		{"ProtocolVersion", func(s *Subject) { s.ProtocolVersion = 2 }, "unsupported_version"},
+		{"Family", func(s *Subject) { s.Family = "other" }, "unsupported_capability"},
+		{"Kind", func(s *Subject) { s.Kind = "preferences.delete" }, "unsupported_capability"},
+		{"PrincipalKind", func(s *Subject) { s.Context.Actor.PrincipalKind = "unknown" }, "invalid_value"},
+		{"AccessProfile", func(s *Subject) { s.Context.Actor.AccessProfile = "partial" }, "unsupported_capability"},
+		{"ActionScope", func(s *Subject) { s.Context.Actions[0].ActionID = id(9) }, "invalid_scope"},
+		{"ActorScope", func(s *Subject) { s.Context.Actor.PrincipalID = "agent-b" }, "invalid_scope"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			t.Run("Predicate", func(t *testing.T) {
+				want := subject()
+				row.change(&want)
+				var refusal CodecError
+				if err != nil || changedErr != nil || envelopeErr != nil || CheckEnvelopeSubject(e, subject()) != nil ||
+					!errors.As(CheckEnvelopeSubject(e, want), &refusal) || refusal.Code() != row.code {
+					t.Fatal("sync admission assertion failed at " + t.Name())
+				}
+			})
+		})
+	}
 }

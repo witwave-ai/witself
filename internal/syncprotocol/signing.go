@@ -280,6 +280,21 @@ func envelopeSubject(f EnvelopeFields) Subject {
 	}
 }
 
+// CheckEnvelopeSubject compares the envelope's validated subject with an independently supplied subject.
+func CheckEnvelopeSubject(e Envelope, expected Subject) error {
+	if e.open == nil || len(expected.Context.Actions) != 1 {
+		return CodecError{invalidValue}
+	}
+	validated, err := subjectFromWire(subjectValue(expected))
+	if err != nil {
+		return err
+	}
+	if !sameSubject(envelopeSubject(e.open().fields), validated) {
+		return CodecError{expectationMismatch}
+	}
+	return nil
+}
+
 func sameSubject(a, b Subject) bool {
 	if a.EnvelopeVersion != b.EnvelopeVersion || a.SchemaVersion != b.SchemaVersion || a.ProtocolVersion != b.ProtocolVersion ||
 		a.Family != b.Family || a.Kind != b.Kind {
@@ -414,6 +429,34 @@ func CheckReuseOperation(h HistoricalSignature, expected ExpectedOperation, orig
 	originalMatch := compareCommitments(f.OriginalInputCommitment, originalInput)
 	conflictingMatch := compareCommitments(f.ConflictingCommitment, input.commitment)
 	if originalMatch&conflictingMatch != 1 {
+		return CodecError{expectationMismatch}
+	}
+	return nil
+}
+
+// CheckReuseSubject compares the verified reuse subject, original key and both input commitments with independent expectations.
+func CheckReuseSubject(h HistoricalSignature, expected ExpectedReceiptSubject, originalInput Commitment) error {
+	if h.open == nil {
+		return CodecError{invalidValue}
+	}
+	r := h.open().reuse
+	if r.open == nil {
+		return CodecError{invalidValue}
+	}
+	if originalInput.open == nil || expected.Input.open == nil || len(expected.Subject.Context.Actions) != 1 {
+		return CodecError{invalidValue}
+	}
+	validated, err := subjectFromWire(subjectValue(expected.Subject))
+	if err != nil {
+		return err
+	}
+	if err := checkComparisonKey(expected.KeyID); err != nil {
+		return err
+	}
+	f := r.open().body.fields
+	originalMatch := compareCommitments(f.OriginalInputCommitment, originalInput)
+	conflictingMatch := compareCommitments(f.ConflictingCommitment, expected.Input)
+	if !sameSubject(f.Subject, validated) || f.ComparisonKeyID != expected.KeyID || originalMatch&conflictingMatch != 1 {
 		return CodecError{expectationMismatch}
 	}
 	return nil

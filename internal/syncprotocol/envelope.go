@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -64,7 +65,6 @@ type envelopeData struct {
 }
 
 // Prior holds one original causal predecessor claim.
-// Typed inspection of prior, reference and causal-result variants is unavailable until the admission slice.
 type Prior struct{ sealed[priorData] }
 type priorData struct {
 	kind       string
@@ -252,6 +252,20 @@ func DeletedPrior(g GenerationID, id OperationID) Prior {
 	return Prior{seal(priorData{kind: "deleted", generation: g, operation: id})}
 }
 
+// Operation returns the predecessor ID and true only for an operation prior.
+func (p Prior) Operation() (OperationID, bool) {
+	if p.open != nil {
+		data := p.open()
+		if data.kind == "operation" {
+			return data.operation, true
+		}
+	}
+	return OperationID{}, false
+}
+
+// IsAbsent reports whether the prior explicitly denotes absence.
+func (p Prior) IsAbsent() bool { return p.open != nil && p.open().kind == "absent" }
+
 func readAlias(v Value) (LegacyBaselineAlias, error) {
 	s, err := wireString(v)
 	if err != nil {
@@ -366,6 +380,47 @@ func (e Envelope) CanonicalBytes() []byte {
 	return bytes.Clone(e.open().canonical)
 }
 
+// CheckEnvelopeBasis compares the complete bounded canonical preference basis with an independently supplied basis.
+func CheckEnvelopeBasis(e Envelope, expected PreferenceBasis, limits Limits) error {
+	if err := limits.validate(); err != nil {
+		return err
+	}
+	if e.open == nil {
+		return CodecError{invalidValue}
+	}
+	project := func(b PreferenceBasis) ([]byte, error) {
+		if len(b.Dependencies) > limits.MaxContainerMembers {
+			return nil, CodecError{memberLimit}
+		}
+		dependencies := dependenciesValue(b.Dependencies)
+		fields := map[string]Value{
+			"dependencies": dependencies, "object_generation": idValue(b.ObjectGeneration), "prior": priorValue(b.Prior),
+		}
+		checked, err := readBasis(objectValue(fields))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := CanonicalDeclaredSet(dependencies.open().array, limits); err != nil {
+			return nil, err
+		}
+		fields["dependencies"] = dependenciesValue(checked.Dependencies)
+		fields["prior"] = priorValue(checked.Prior)
+		return CanonicalTypedJSON(objectValue(fields), limits)
+	}
+	want, err := project(expected)
+	if err != nil {
+		return err
+	}
+	actual, err := project(e.open().fields.Basis)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(actual, want) {
+		return CodecError{expectationMismatch}
+	}
+	return nil
+}
+
 // PreferenceFromValidated binds a strictly shaped accepted document to the supplied source instant.
 func PreferenceFromValidated(document []byte, updatedAt time.Time, limits Limits) (PreferencePayload, Timestamp, error) {
 	d, err := decodePreferenceDocument(document, limits)
@@ -464,6 +519,58 @@ func ComputeInput(e Envelope, b ComparisonBinding, p ComparisonMAC, limits Limit
 		return ComputedInput{}, err
 	}
 	return ComputedInput{seal(computedInputData{binding: b, commitment: c, canonical: d.canonical})}, nil
+}
+
+// ComputeInvalidInput binds identifiable malformed bytes to an independently validated subject and comparison key.
+func ComputeInvalidInput(subject Subject, raw []byte, b ComparisonBinding, p ComparisonMAC, limits Limits) (Commitment, error) {
+	if err := limits.validate(); err != nil {
+		return Commitment{}, err
+	}
+	if len(raw) == 0 {
+		return Commitment{}, CodecError{invalidValue}
+	}
+	if len(raw) > limits.MaxInputBytes {
+		return Commitment{}, CodecError{inputLimit}
+	}
+	if len(subject.Context.Actions) > limits.MaxContainerMembers {
+		return Commitment{}, CodecError{memberLimit}
+	}
+	value := subjectValue(subject)
+	checked, err := subjectFromWire(value)
+	if err != nil {
+		return Commitment{}, err
+	}
+	canonical, err := CanonicalTypedJSON(value, limits)
+	if err != nil {
+		return Commitment{}, err
+	}
+	if !validLabel(string(b.AccountID), 128, "_.:-") {
+		return Commitment{}, CodecError{invalidIdentifier}
+	}
+	if b.AccountID != checked.Context.AccountID || b.OperationID != checked.Context.OperationID {
+		return Commitment{}, CodecError{expectationMismatch}
+	}
+	if err := checkComparisonKey(b.KeyID); err != nil {
+		return Commitment{}, err
+	}
+	_, err = ParseEnvelope(raw, limits)
+	if err == nil {
+		return Commitment{}, CodecError{invalidValue}
+	}
+	var codec CodecError
+	if !errors.As(err, &codec) {
+		return Commitment{}, err
+	}
+	switch codec.code {
+	case inputLimit, canonicalLimit, depthLimit, nodeLimit, memberLimit, stringLimit, numberLimit, exponentLimit:
+		return Commitment{}, err
+	}
+	data := make([]byte, 0, 16+len(canonical)+len(raw))
+	data = appendLP(data, canonical)
+	data = appendLP(data, raw)
+	// Construct the MAC scope from the checked independent subject.
+	binding := ComparisonBinding{AccountID: checked.Context.AccountID, OperationID: checked.Context.OperationID, KeyID: b.KeyID}
+	return compareMAC("witself.sync.invalid-input.v1", data, checked.Context, binding, p)
 }
 
 // Commitment returns the computed commitment assertion.
