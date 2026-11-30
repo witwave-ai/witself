@@ -209,8 +209,10 @@ func syncDOpenSourceLiveLeaf(f syncDBindingFixture, name, site string) bool {
 			AND capability IN ('preferences.d.inspect','preferences.d.new','preferences.d.reuse')`, f.account)
 		f.exec("opening source put of another principal could not move the writer right", `UPDATE sync_writer_capabilities SET principal='fixture-peer'
 			WHERE account_id=$1 AND principal=session_user AND capability='preferences.put'`, f.account)
-		f.openRefused(in, "D0001", site)
-		f.controlCount(0, "opening source put of another principal left a control row")
+		// Not inside a savepoint: there the opening is refused after its
+		// insert for another reason (the row belongs to the subtransaction),
+		// and this leaf would pass with the principal condition removed.
+		f.openRejectedTopLevel(in.args(), "D0001", site)
 		return true
 	case "SourceCaptureEpoch":
 		in.incoming["original_capture_epoch"] = "2"
