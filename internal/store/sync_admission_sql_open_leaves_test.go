@@ -41,6 +41,7 @@ func syncDOpenLeaves(runGroup func(string, string, func(syncDBindingFixture, str
 	runGroup("PreferenceOnlyDispatch", "SQL", syncDOpenPreferenceDispatch)
 	runGroup("OpenShapeCensus", syncDOpenShapeCensusNames, syncDOpenShapeCensus)
 	runGroup("OpenLiveCensus", syncDOpenLiveNames, syncDOpenLiveLeaves)
+	runGroup("OpenCensus", syncDOpenCensusNames, syncDOpenCensusLeaves)
 	syncDOpenStandalone(t, db, leaf, "InboundAbsent", syncDOpenInboundLeaves)
 	syncDOpenStandalone(t, db, leaf, "InboundLegacy", syncDOpenInboundLeaves)
 	syncDOpenStandalone(t, db, leaf, "InboundSourceOnly", syncDOpenInboundLeaves)

@@ -275,7 +275,8 @@ func TestSyncDAdmissionSQL(t *testing.T) {
 			got = append(got, path)
 		}
 		slices.Sort(got)
-		want := strings.Fields(syncDFoundationPaths + syncDCensusPaths + syncDElementPaths + syncDOpenPaths + syncDOpenShapeCensusPaths + syncDOpenLivePaths)
+		want := strings.Fields(syncDFoundationPaths + syncDCensusPaths + syncDElementPaths + syncDOpenPaths + syncDOpenShapeCensusPaths + syncDOpenLivePaths +
+			syncDOpenCensusPaths)
 		slices.Sort(want)
 		syncDAssert(t, slices.Equal(got, want), "binding leaf census mismatch")
 	})
