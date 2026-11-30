@@ -434,7 +434,7 @@ override CHECK_GATE_SERIAL = $(if $(CHECK_GATE_OVERLAP),$(CHECK_GATE_NOW),serial
 # The Go phase of check, written once: the serial recipe runs these two lines in
 # place, and the private target check-go-phase runs exactly them.
 override CHECK_GO_STREAM = $(MAKE) check-localcell-stream
-override CHECK_GO_RACE = go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT)
+override CHECK_GO_RACE = exec bash -c 'coverage_dir=; cleanup() { [[ -z $$coverage_dir ]] || rm -rf -- "$$coverage_dir"; }; interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; { trap - INT QUIT; exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out"; } <&0 & wait "$$!"'
 
 check: ## Run the full application gate set (see CLAUDE.md for brochure-only scope)
 	bash scripts/check-conflict-markers.sh

@@ -26,7 +26,13 @@ TAIL = ['lint-root', 'lint-windows', 'govulncheck']
 STANDINS = {'check-docs': 'docs', 'check-cell-secrets': 'cell-secrets',
             'check-postgres-backup-image': 'backup-image', 'check-go-mod-tidy': 'tidy',
             'check-localcell-stream': 'stream', 'govulncheck': 'govulncheck', 'check-infra': 'infra'}
-TODAY = ['\t$(MAKE) check-localcell-stream', '\tgo test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT)',
+TODAY = ['\t$(MAKE) check-localcell-stream',
+         '\texec bash -c \'coverage_dir=; cleanup() { [[ -z $$coverage_dir ]] || rm -rf -- "$$coverage_dir"; }; '
+         'interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; '
+         'trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; '
+         'coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; '
+         '{ trap - INT QUIT; exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic '
+         '-coverprofile="$$coverage_dir/coverage.out"; } <&0 & wait "$$!"\'',
          '\t$(MAKE) check-infra']
 TRACES = ('CHECK_GATE_', 'CHECK_GO_', 'check-go-phase', 'check-gate.py')
 CALL = 'call scripts/check-gate.py make check-go-phase check-infra'
@@ -49,7 +55,7 @@ case ${0##*/} in
     'vet ./...') name=vet ;;
     'vet -tags signup_b2_acceptance ./cmd/witself/') name=vet-tagged ;;
     'build ./...') name=build ;;
-    'test ./... -race -shuffle=on -timeout='*) name=race ;;
+    'test ./... -race -shuffle=on -timeout='*' -covermode=atomic -coverprofile='*) name=race ;;
     'test ./internal/store -run ^TestImportPeakMemory$ '*) name=proof-import ;;
     'test ./internal/export -run ^TestReadPeakMemory$ '*) name=proof-read ;;
     'test ./internal/store -run ^(TestImportEntryIndexBytes|TestImportStateMemoryPostgres)$ '*) name=proof-state ;;
@@ -214,7 +220,7 @@ class Harness:
         (Path(fake) / 'uname').write_text('#!/bin/sh\nprintf "Darwin\\n"\n')
         (Path(fake) / 'uname').chmod(0o755)
         self.not_linux = os.pathsep.join([fake, self.path])
-        tools = {tool: shutil.which(tool, path=real_path) for tool in ('bash', 'make', 'sleep', 'uname')}
+        tools = {tool: shutil.which(tool, path=real_path) for tool in ('bash', 'make', 'mktemp', 'rm', 'sleep', 'uname')}
         if None in tools.values():
             raise Failure('a tool the stand-ins need is missing')
         self.make4 = make_major(tools['make']) >= 4

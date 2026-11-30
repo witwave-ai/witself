@@ -27,7 +27,10 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 	// What the Go phase runs: every line naming one of its variables, and every
 	// assignment line naming the race's timeout. A further assignment in any form,
 	// or a changed command, changes these lines.
-	race := "override CHECK_GO_RACE = go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT)"
+	race := `override CHECK_GO_RACE = exec bash -c 'coverage_dir=; cleanup() { [[ -z $$coverage_dir ]] || rm -rf -- "$$coverage_dir"; }; ` +
+		`interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; ` +
+		`coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; { trap - INT QUIT; exec go test ./... -race -shuffle=on ` +
+		`-timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out"; } <&0 & wait "$$!"'`
 	want := append([]string{"override CHECK_GO_STREAM = $(MAKE) check-localcell-stream", race},
 		strings.Split(goPhase+"\t+$(CHECK_GO_STREAM)\n\t$(CHECK_GO_RACE)", "\n")...)
 	named := regexp.MustCompile(`(?m)^.*CHECK_GO_.*$`).FindAllString(text, -1)

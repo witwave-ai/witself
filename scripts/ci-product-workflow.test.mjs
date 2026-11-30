@@ -24,6 +24,56 @@ const workflows = JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', `
   puts JSON.generate(result)
 `, ...files.map(file => `${root}.github/workflows/${file}`)], {encoding: 'utf8'}));
 
+function goInstrumentation(recipe, label) {
+  const commands = [...recipe.matchAll(/(?:^|[;&])[ \t]*(?:exec[ \t]+)?go[ \t]+test[ \t]+(?=([^\r\n]*))/gm)];
+  assert.equal(commands.length, 1, `${label} must have one main go test command`);
+  const words = commands[0][1].match(/(?:[^\s"';&|\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+|[;&|]/g) ?? [];
+  const args = [];
+  for (const word of words) {
+    if (/^[#;&|]/.test(word)) break;
+    args.push(word.replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'|\\(.)/g,
+      (_, doubleQuoted, singleQuoted, escaped) => doubleQuoted?.replace(/\\([$`"\\])/g, '$1') ?? singleQuoted ?? escaped));
+  }
+
+  const flags = {};
+  const booleans = /^(?:[10tTfF]|true|True|TRUE|false|False|FALSE)$/;
+  let coverage = false;
+  for (let i = 0; i < args.length; i++) {
+    if (/^--$|^--?args$/.test(args[i])) break;
+    const flag = /^--?(?:test\.)?(race|shuffle|cover(?:mode|profile|pkg)?)(?:=(.*))?$/.exec(args[i]);
+    if (!flag) continue;
+    const [, name, inlineValue] = flag;
+    let value = inlineValue;
+    if (name === 'race' || name === 'cover') {
+      if (value === undefined && booleans.test(args[i + 1])) value = args[++i];
+      value ??= 'true';
+      if (booleans.test(value)) value = /^(?:1|t|true)$/i.test(value);
+    } else if (value === undefined) {
+      value = args[++i];
+    }
+    if (name === 'coverprofile' && value && value !== '/dev/null') value = '<path>';
+    if (name.startsWith('cover')) coverage = name !== 'cover' || value === true;
+    flags[name] = value;
+  }
+  return {flags, coverage};
+}
+
+test('gate and CI main Go tests use the same instrumentation flags', () => {
+  // Make folds assignment continuations to a space. The shell removes them.
+  const makefile = readFileSync(join(root, 'Makefile'), 'utf8').replace(/[ \t]*\\\r?\n[ \t]*/g, ' ');
+  const gate = makefile.match(/^override CHECK_GO_RACE = (.*)$/m)?.[1] ?? '';
+  const flags = goInstrumentation(gate, 'Makefile CHECK_GO_RACE');
+  assert.ok(flags.coverage && flags.flags.race === true && flags.flags.shuffle === 'on' &&
+    flags.flags.covermode === 'atomic' && flags.flags.coverprofile === '<path>',
+    'Makefile CHECK_GO_RACE must use race, shuffle, atomic coverage, and a coverage profile');
+  for (const [job, name] of [['go-store', 'test store'], ['go-rest', 'test non-store']]) {
+    const step = workflows['ci.yml'].jobs[job]?.steps.find(step => step.name === name);
+    const recipe = (step?.run ?? '').replace(/\\\r?\n/g, '');
+    const ciFlags = goInstrumentation(recipe, `CI ${job}`);
+    assert.deepEqual(ciFlags, flags, `CI ${job} main Go test instrumentation flags must match Makefile CHECK_GO_RACE`);
+  }
+});
+
 test('database-backed workflow env maps require package databases', () => {
   for (const file of databaseWorkflows) {
     for (const [id, job] of Object.entries(workflows[file].jobs)) {
