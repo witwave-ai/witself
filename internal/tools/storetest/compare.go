@@ -39,7 +39,18 @@
 // The converter attributes raw prints to whichever test it last saw. In a
 // failed parallel run, a failing test's raw line that looks like a log or
 // continuation can be hidden, and a passed test's TB.Output line can be shown.
-// A failed test's name and its own failure message are always shown.
+// In a run that no signal interrupted, a failed test's name and its own
+// failure message are always shown.
+//
+// A run interrupted by a signal ends with status 1 inside the delay and leaves
+// no process and no scratch directory. Output the worker had already produced
+// is shown as far as the shutdown allows: a converter that outlives the end of
+// its input, or a replay longer than the cutoff at three quarters of the delay,
+// can end the run before a captured failure is shown.
+//
+// Without -converter, a resolver that ignores its stop signal is killed half a
+// delay after the resolution deadline, and a holder of the resolver's error
+// stream can make a timely answer be refused.
 package main
 
 import (
