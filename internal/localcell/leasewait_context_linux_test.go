@@ -57,6 +57,15 @@ func leaseContextBroken(l *writerLease) (time.Time, bool) {
 // 200 ms deadline, each open returns a leaseWaitCut of the context's error soon
 // after, never would-block or not-exist, nothing written; context.Background()
 // with the kept holder (ceiling 300 ms) keeps today's refusal at the ceiling.
+const leaseCutDelay = 200 * time.Millisecond
+
+// leaseCutReturnLimit allows for scheduling delays while keeping a prompt cut
+// distinct from waiting out the retry ceiling or sleeping through the first poll
+// when the context was already done.
+func leaseCutReturnLimit(wait time.Duration) time.Duration {
+	return wait / 3
+}
+
 func TestLeaseWaitContext(t *testing.T) {
 	for _, side := range []string{"reader", "writer", "lock", "checkpoint"} {
 		for _, event := range []string{"cancel_during", "cancel_before", "deadline", "background"} {
@@ -67,6 +76,11 @@ func TestLeaseWaitContext(t *testing.T) {
 				if event != "background" {
 					leaseWait.ceiling = 2 * time.Second
 				}
+				if event == "cancel_before" {
+					// Make one unnecessary poll observable even under scheduler load.
+					leaseWait.first = leaseWait.ceiling / 2
+					leaseWait.longest = leaseWait.first
+				}
 				leaseTaken(t, l, name)
 				ctx, cancel := context.WithCancel(context.Background())
 				point, want := make(chan time.Time, 1), context.Canceled
@@ -76,9 +90,9 @@ func TestLeaseWaitContext(t *testing.T) {
 					point <- time.Now()
 					cancel()
 				case "cancel_during":
-					time.AfterFunc(200*time.Millisecond, func() { point <- time.Now(); cancel() })
+					time.AfterFunc(leaseCutDelay, func() { point <- time.Now(); cancel() })
 				case "deadline":
-					ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+					ctx, cancel = context.WithTimeout(context.Background(), leaseCutDelay)
 					t.Cleanup(cancel)
 					deadline, _ := ctx.Deadline()
 					point <- deadline
@@ -115,10 +129,10 @@ func TestLeaseWaitContext(t *testing.T) {
 				if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, os.ErrNotExist) {
 					t.Fatal("a cut wait reads as a lease refusal or an absent file")
 				}
-				if event == "cancel_before" && returned.Sub(started) > leaseWait.first+150*time.Millisecond {
+				if event == "cancel_before" && returned.Sub(started) > leaseCutReturnLimit(leaseWait.first) {
 					t.Fatal("a context done before the call did not end the wait after its first attempt")
 				}
-				if at := <-point; returned.Before(at) || returned.After(at.Add(leaseWait.longest+150*time.Millisecond)) {
+				if at := <-point; returned.Before(at) || returned.Sub(at) > leaseCutReturnLimit(leaseWait.ceiling-leaseCutDelay) {
 					t.Fatal("the wait did not end soon after its context was done")
 				}
 			})

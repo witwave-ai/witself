@@ -172,7 +172,7 @@ func leaseCommandRun(t *testing.T, row leaseCommandRow, background bool) {
 	if background {
 		ctx = context.Background()
 	} else {
-		time.AfterFunc(200*time.Millisecond, func() { point <- time.Now(); cancel() })
+		time.AfterFunc(leaseCutDelay, func() { point <- time.Now(); cancel() })
 	}
 	value, started := any(nil), time.Now()
 	err := readerWatchdog(t, func() (err error) { value, err = row.call(ctx, c, m); return err }, l.release)
@@ -207,7 +207,7 @@ func leaseCommandRun(t *testing.T, row leaseCommandRow, background bool) {
 	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, os.ErrNotExist) {
 		t.Fatal("the command row cut reads as a lease refusal or an absent file")
 	}
-	if at := <-point; returned.Before(at) || returned.After(at.Add(leaseWait.ceiling/2)) {
+	if at := <-point; returned.Before(at) || returned.Sub(at) > leaseCutReturnLimit(leaseWait.ceiling-leaseCutDelay) {
 		t.Fatal("the command row declaration did not return soon after its context was done")
 	}
 	if !row.kept(c, m, before) {

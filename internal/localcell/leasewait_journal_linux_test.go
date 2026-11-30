@@ -145,7 +145,7 @@ func leaseJournalRun(t *testing.T, row leaseJournalRow, background bool) {
 	if background {
 		ctx = context.Background()
 	} else {
-		time.AfterFunc(200*time.Millisecond, func() { point <- time.Now(); cancel() })
+		time.AfterFunc(leaseCutDelay, func() { point <- time.Now(); cancel() })
 	}
 	empty, started := false, time.Now()
 	err = readerWatchdog(t, func() (err error) { empty, err = row.call(ctx, c, m, progress, l); return err }, l.release)
@@ -175,7 +175,7 @@ func leaseJournalRun(t *testing.T, row leaseJournalRow, background bool) {
 	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, os.ErrNotExist) {
 		t.Fatal("the journal layer cut reads as a lease refusal or an absent file")
 	}
-	if at := <-point; returned.Before(at) || returned.After(at.Add(leaseWait.longest+150*time.Millisecond)) {
+	if at := <-point; returned.Before(at) || returned.Sub(at) > leaseCutReturnLimit(leaseWait.ceiling-leaseCutDelay) {
 		t.Fatal("the journal layer did not return soon after its context was done")
 	}
 	if readErr != nil || !row.kept(c, before, err) {

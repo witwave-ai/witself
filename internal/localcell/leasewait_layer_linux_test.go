@@ -99,7 +99,7 @@ func leaseLayerRun(t *testing.T, row leaseLayerRow, background bool) {
 	if background {
 		ctx = context.Background()
 	} else {
-		time.AfterFunc(200*time.Millisecond, func() { point <- time.Now(); cancel() })
+		time.AfterFunc(leaseCutDelay, func() { point <- time.Now(); cancel() })
 	}
 	empty, started := false, time.Now()
 	err := readerWatchdog(t, func() (err error) { empty, err = row.call(ctx, c, name); return err }, l.release)
@@ -136,7 +136,7 @@ func leaseLayerRun(t *testing.T, row leaseLayerRow, background bool) {
 	if row.prefix == "" && err != error(cut) || !strings.HasPrefix(err.Error(), row.prefix) {
 		t.Fatal("the layer did not return its cut as it is or wrapped by its own text")
 	}
-	if at := <-point; returned.Before(at) || returned.After(at.Add(leaseWait.longest+150*time.Millisecond)) {
+	if at := <-point; returned.Before(at) || returned.Sub(at) > leaseCutReturnLimit(leaseWait.ceiling-leaseCutDelay) {
 		t.Fatal("the layer did not return soon after its context was done")
 	}
 }
