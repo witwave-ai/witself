@@ -207,6 +207,393 @@ END
 $body$;
 $ddl$,
 $ddl$
+CREATE FUNCTION @app@.sync_d_open(account text, op bytea, mode text, realm text, agent text,
+                                incoming jsonb, expected jsonb, issuer jsonb)
+RETURNS TABLE(physical_tx bigint, backend_pid integer, disposition text, original jsonb, candidate_sequence bigint)
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
+AS $body$
+DECLARE
+    actual_pid integer := pg_catalog.pg_backend_pid();
+    actual_xid bigint;
+    marker text;
+    c jsonb;
+    right_name text;
+    f @app@.sync_capture%ROWTYPE;
+    w @app@.sync_writer_capabilities%ROWTYPE;
+    grant_row @app@.sync_writer_capabilities%ROWTYPE;
+    source_granted boolean := false;
+    indexed record;
+    next_sequence bigint;
+    effective jsonb := incoming;
+    collision boolean := false;
+    frame text;
+    part text;
+    row_xmin bigint;
+BEGIN
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    IF EXISTS (
+        SELECT FROM pg_catalog.pg_locks AS l
+         WHERE l.pid = actual_pid AND l.locktype = 'advisory' AND l.granted
+           AND l.database = (SELECT d.oid FROM pg_catalog.pg_database AS d
+                               WHERE d.datname = pg_catalog.current_database())
+           AND l.classid = 130984 AND l.objid = actual_pid::oid AND l.objsubid = 2
+    ) THEN
+        actual_xid := pg_catalog.pg_current_xact_id_if_assigned()::text::bigint;
+        marker := '$d/open/' || actual_xid::text || '/' || actual_pid::text;
+        BEGIN
+            SELECT CASE WHEN pg_catalog.left(b.capability, 8) = '$d/open/'
+                        THEN b.manifest_version::jsonb END INTO c
+              FROM @app@.sync_writer_capabilities AS b
+             WHERE b.account_id = account AND b.principal = session_user AND b.capability = marker
+               AND NOT b.enabled AND b.revoked_generation = 0;
+        EXCEPTION WHEN data_exception THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END;
+        IF c IS NULL THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001'; -- spent sentinel
+        ELSE
+            IF c->>'op' IS DISTINCT FROM pg_catalog.encode(op, 'hex')
+               OR c->>'mode' IS DISTINCT FROM mode OR c->>'realm' IS DISTINCT FROM realm
+               OR c->>'agent' IS DISTINCT FROM agent OR c->'incoming' IS DISTINCT FROM incoming
+               OR c->'expected' IS DISTINCT FROM expected
+               OR (CASE WHEN c->>'mode' = 'source' THEN NULL::jsonb ELSE c->'issuer' END) IS DISTINCT FROM issuer THEN
+                RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+            END IF;
+            right_name := CASE mode WHEN 'source' THEN 'preferences.d.source' ELSE 'preferences.d.inspect' END;
+            c := @app@.sync_d_require(account, pg_catalog.decode(c->>'op', 'hex'),
+                                      actual_xid, actual_pid, right_name);
+            RETURN QUERY SELECT actual_xid, actual_pid, c->>'disposition',
+                                NULLIF(c->'original', 'null'::jsonb), (c->>'candidate')::bigint;
+            RETURN;
+        END IF;
+    END IF;
+    IF account IS NULL OR account COLLATE pg_catalog."C" !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+       OR realm IS NULL OR realm COLLATE pg_catalog."C" !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+       OR agent IS NULL OR agent COLLATE pg_catalog."C" !~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+       OR pg_catalog.octet_length(op) IS DISTINCT FROM 16
+       OR mode IS NULL OR mode NOT IN ('inbound', 'source') THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    right_name := CASE mode WHEN 'source' THEN 'preferences.d.source' ELSE 'preferences.d.inspect' END;
+    PERFORM pg_catalog.pg_advisory_xact_lock(@app@.capture_lock_key(account));
+    PERFORM pg_catalog.pg_advisory_xact_lock(130984, actual_pid);
+
+    PERFORM FROM @app@.accounts AS a WHERE a.id = account
+         AND a.closed_at IS NULL AND a.suspended_at IS NULL FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    SELECT f0.* INTO f FROM @app@.sync_capture AS f0
+     WHERE f0.account_id = account AND f0.protocol_version = 1 AND f0.min_writer_schema <= 3
+       AND f0.min_writer_capability = 'preferences.put'
+       AND f0.coverage_state IN ('bootstrapping', 'suspended')
+       AND f0.coverage_manifest_version = 'lc-s6c1-v1'
+       AND f0.coverage_manifest_commitment = pg_catalog.decode('HYeBxqgQAhimWv8Di02nWzNL1xctjh7UJvw3QogyJMY=', 'base64') FOR SHARE;
+    IF NOT FOUND OR NOT EXISTS (
+        SELECT FROM @app@.realms AS r
+        JOIN @app@.agents AS g ON g.realm_id = r.id AND g.id = agent
+        WHERE r.account_id = account AND r.id = realm AND r.deleted_at IS NULL AND g.deleted_at IS NULL
+    ) THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    FOR w IN
+        SELECT w0.* FROM @app@.sync_writer_capabilities AS w0
+         WHERE w0.account_id = account AND w0.principal = session_user
+           AND (w0.capability = right_name OR (mode = 'source' AND w0.capability = 'preferences.put'))
+           AND w0.enabled AND w0.revoked_generation = 0
+           AND w0.capture_epoch = f.capture_epoch AND w0.manifest_version = f.coverage_manifest_version
+         ORDER BY w0.capability COLLATE pg_catalog."C" FOR SHARE
+    LOOP
+        IF w.capability = right_name THEN grant_row := w; ELSE source_granted := true; END IF;
+    END LOOP;
+    IF grant_row.account_id IS NULL OR (mode = 'source' AND NOT source_granted) THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    -- Validate the first-open projection only. This subtransaction ends before INSERT.
+    DECLARE
+      s jsonb;
+      c jsonb;
+      a jsonb;
+      x jsonb;
+      b jsonb;
+      p jsonb;
+      d jsonb;
+      k text;
+      v text;
+      matched boolean;
+      seen jsonb := '[]';
+      label_rx constant text := '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$';
+      id_rx constant text := '^[a-f0-9]{32}$';
+      decimal_rx constant text := '^(0|[1-9][0-9]{0,18})$';
+    BEGIN
+      IF jsonb_typeof(incoming) IS DISTINCT FROM 'object' OR
+         NOT incoming ?& ARRAY['original_lifecycle_epoch','original_restore_marker','original_capture_epoch',
+           'original_installation','original_replica','original_write_lineage','original_sequence'] OR
+         incoming - ARRAY['original_lifecycle_epoch','original_restore_marker','original_capture_epoch',
+           'original_installation','original_replica','original_write_lineage','original_sequence'] <> '{}' OR
+         jsonb_typeof(expected) IS DISTINCT FROM 'object' OR
+         jsonb_typeof(expected->'target_generation') IS DISTINCT FROM 'string' OR
+         (expected->>'target_generation') COLLATE "C" !~ id_rx THEN
+        RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+      END IF;
+      FOR k, v IN SELECT key, value #>> '{}' FROM jsonb_each(incoming) LOOP
+        IF jsonb_typeof(incoming->k) IS DISTINCT FROM 'string' OR
+           (CASE k
+             WHEN 'original_restore_marker' THEN v COLLATE "C" !~ id_rx
+             WHEN 'original_lifecycle_epoch' THEN v COLLATE "C" !~ decimal_rx OR v::numeric > 9007199254740991
+             WHEN 'original_capture_epoch' THEN v COLLATE "C" !~ decimal_rx OR v::numeric NOT BETWEEN 1 AND 9223372036854775807
+             WHEN 'original_sequence' THEN v COLLATE "C" !~ decimal_rx OR v::numeric > 9223372036854775807
+             ELSE v COLLATE "C" !~ label_rx
+           END) THEN
+          RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+        END IF;
+      END LOOP;
+      IF mode = 'source' THEN
+        a := expected->'actor';
+        IF issuer IS NOT NULL OR incoming->>'original_sequence' <> '0' OR
+           expected - ARRAY['kind','actor','target_generation'] <> '{}' OR
+           jsonb_typeof(expected->'kind') IS DISTINCT FROM 'string' OR
+           (expected->>'kind') COLLATE "C" !~ label_rx THEN
+          RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+        END IF;
+        IF expected->>'kind' <> 'preferences.put' THEN
+          RAISE EXCEPTION USING ERRCODE='D0001', MESSAGE='sync admission denied';
+        END IF;
+      ELSE
+        s := expected->'subject';
+        c := s->'context';
+        a := c->'actor';
+        x := c->'actions'->0;
+        b := expected->'basis';
+        IF expected - ARRAY['subject','basis','submitted_generation','target_generation'] <> '{}' OR
+           NOT expected ?& ARRAY['basis','submitted_generation'] OR
+           jsonb_typeof(s) IS DISTINCT FROM 'object' OR
+           s - ARRAY['context','envelope_version','family','kind','protocol_version','schema_version'] <> '{}' OR
+           s->'envelope_version' IS DISTINCT FROM '1'::jsonb OR s->'protocol_version' IS DISTINCT FROM '1'::jsonb OR
+           s->'schema_version' IS DISTINCT FROM '1'::jsonb OR
+           jsonb_typeof(s->'family') IS DISTINCT FROM 'string' OR jsonb_typeof(s->'kind') IS DISTINCT FROM 'string' OR
+           (s->>'family') COLLATE "C" !~ label_rx OR (s->>'kind') COLLATE "C" !~ label_rx OR
+           jsonb_typeof(c) IS DISTINCT FROM 'object' OR
+           c - ARRAY['account_id','realm_id','agent_id','operation_id','incarnation','capture_epoch','origin','actor','actions'] <> '{}' OR
+           c->'account_id' IS DISTINCT FROM to_jsonb(account) OR c->'realm_id' IS DISTINCT FROM to_jsonb(realm) OR
+           c->'agent_id' IS DISTINCT FROM to_jsonb(agent) OR c->'operation_id' IS DISTINCT FROM to_jsonb(encode(op,'hex')) OR
+           c->'capture_epoch' IS DISTINCT FROM incoming->'original_capture_epoch' OR
+           c->'incarnation' IS DISTINCT FROM jsonb_build_object('lifecycle_epoch',incoming->'original_lifecycle_epoch',
+             'restore_marker',incoming->'original_restore_marker') OR
+           c->'origin' IS DISTINCT FROM jsonb_build_object('installation_id',incoming->'original_installation',
+             'replica_id',incoming->'original_replica','write_lineage_id',incoming->'original_write_lineage',
+             'origin_sequence',incoming->'original_sequence') OR
+           jsonb_typeof(c->'actions') IS DISTINCT FROM 'array' OR jsonb_array_length(c->'actions') <> 1 OR
+           jsonb_typeof(x) IS DISTINCT FROM 'object' OR x - ARRAY['action_id','kind','occurred_at'] <> '{}' OR
+           x->'action_id' IS DISTINCT FROM c->'operation_id' OR x->'kind' IS DISTINCT FROM s->'kind' OR
+           jsonb_typeof(x->'occurred_at') IS DISTINCT FROM 'string' OR
+           (x->>'occurred_at') COLLATE "C" !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{9}Z$' OR
+           x->>'occurred_at' IN ('0001-01-01T00:00:00.000000000Z') THEN
+          RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+        END IF;
+        -- Validate the calendar without rounding away nanoseconds in the frozen JSON.
+        PERFORM left(x->>'occurred_at',10)::date;
+        IF (s->>'family',s->>'kind') <> ('preferences','preferences.put') THEN
+          RAISE EXCEPTION USING ERRCODE='D0001', MESSAGE='sync admission denied';
+        END IF;
+        IF jsonb_typeof(issuer) IS DISTINCT FROM 'object' OR
+           NOT issuer ?& ARRAY['issuer_id','issuer_lifecycle_epoch','issuer_restore_marker',
+             'authority_stream','issuer_authority_epoch','signing_key_id'] OR
+           issuer - ARRAY['issuer_id','issuer_lifecycle_epoch','issuer_restore_marker',
+             'authority_stream','issuer_authority_epoch','signing_key_id'] <> '{}' OR
+           jsonb_typeof(issuer->'issuer_lifecycle_epoch') IS DISTINCT FROM 'string' OR
+           (issuer->>'issuer_lifecycle_epoch') COLLATE "C" !~ decimal_rx OR
+           (issuer->>'issuer_lifecycle_epoch')::numeric > 9007199254740991 OR
+           jsonb_typeof(issuer->'issuer_restore_marker') IS DISTINCT FROM 'string' OR
+           (issuer->>'issuer_restore_marker') COLLATE "C" !~ id_rx OR
+           issuer->'issuer_authority_epoch' IS DISTINCT FROM to_jsonb('{"epoch":"' ||
+             (issuer->>'issuer_lifecycle_epoch') || '","scope":"account"}') THEN
+          RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+        END IF;
+        FOREACH k IN ARRAY ARRAY['issuer_id','authority_stream','signing_key_id'] LOOP
+          IF jsonb_typeof(issuer->k) IS DISTINCT FROM 'string' OR (issuer->>k) COLLATE "C" !~ label_rx THEN
+            RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+          END IF;
+        END LOOP;
+        IF expected->'submitted_generation' <> 'null'::jsonb AND
+           (jsonb_typeof(expected->'submitted_generation') IS DISTINCT FROM 'string' OR
+            (expected->>'submitted_generation') COLLATE "C" !~ id_rx) THEN
+          RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+        END IF;
+        IF b <> 'null'::jsonb THEN
+          p := b->'prior';
+          IF jsonb_typeof(b) IS DISTINCT FROM 'object' OR
+             b - ARRAY['object_generation','prior','dependencies'] <> '{}' OR
+             jsonb_typeof(b->'object_generation') IS DISTINCT FROM 'string' OR
+             b->'object_generation' IS DISTINCT FROM expected->'submitted_generation' OR
+             jsonb_typeof(b->'dependencies') IS DISTINCT FROM 'array' OR
+             jsonb_array_length(b->'dependencies') > 1024 OR jsonb_typeof(p) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+          END IF;
+          CASE p->>'kind'
+            WHEN 'absent' THEN
+              IF p <> '{"kind":"absent"}'::jsonb THEN
+                RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+              END IF;
+            WHEN 'baseline' THEN
+              IF p - ARRAY['kind','capture_epoch','legacy_alias','revision_id','snapshot_id'] <> '{}' OR
+                 p->'capture_epoch' IS DISTINCT FROM c->'capture_epoch' OR
+                 jsonb_typeof(p->'revision_id') IS DISTINCT FROM 'string' OR (p->>'revision_id') COLLATE "C" !~ id_rx OR
+                 jsonb_typeof(p->'snapshot_id') IS DISTINCT FROM 'string' OR (p->>'snapshot_id') COLLATE "C" !~ id_rx OR
+                 NOT p ? 'legacy_alias' OR (p->'legacy_alias' <> 'null'::jsonb AND
+                   (jsonb_typeof(p->'legacy_alias') IS DISTINCT FROM 'string' OR
+                    (p->>'legacy_alias') COLLATE "C" !~ '^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$')) THEN
+                RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+              END IF;
+            WHEN 'operation' THEN
+              IF p - ARRAY['kind','operation_id'] <> '{}' OR
+                 jsonb_typeof(p->'operation_id') IS DISTINCT FROM 'string' OR (p->>'operation_id') COLLATE "C" !~ id_rx THEN
+                RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+              END IF;
+            ELSE  -- A deleted prior has no valid v1 basis. D1 sends a JSON null basis.
+              RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+          END CASE;
+          matched := p->>'kind' = 'absent';
+          FOR d IN SELECT value FROM jsonb_array_elements(b->'dependencies') LOOP
+            IF jsonb_typeof(d) IS DISTINCT FROM 'object' OR d - ARRAY['id','kind'] <> '{}' OR
+               jsonb_typeof(d->'id') IS DISTINCT FROM 'string' OR (d->>'id') COLLATE "C" !~ id_rx OR
+               NOT coalesce(d->>'kind' IN ('baseline_revision','operation'),false) OR seen @> jsonb_build_array(d) THEN
+              RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+            END IF;
+            seen := seen || jsonb_build_array(d);
+            IF d->>'kind' = 'baseline_revision' THEN
+              IF p->>'kind' <> 'baseline' OR d->'id' <> p->'revision_id' THEN
+                RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+              END IF;
+              matched := true;
+            ELSE
+              IF d->'id' = c->'operation_id' THEN
+                RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+              END IF;
+              matched := matched OR (p->>'kind' = 'operation' AND d->'id' = p->'operation_id');
+            END IF;
+          END LOOP;
+          IF NOT matched THEN
+            RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+          END IF;
+        END IF;
+      END IF;
+      IF jsonb_typeof(a) IS DISTINCT FROM 'object' OR
+         a - ARRAY['principal_kind','principal_id','agent_id','access_profile','policy_revision_id',
+           'enrollment_generation_id','grant_id'] <> '{}' OR
+         NOT coalesce(a->>'principal_kind' IN ('agent','operator','service'),false) OR
+         a->'agent_id' IS DISTINCT FROM to_jsonb(agent) OR a->'access_profile' IS DISTINCT FROM '"full"'::jsonb OR
+         (a->>'principal_kind' = 'agent' AND a->'principal_id' IS DISTINCT FROM a->'agent_id') THEN
+        RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+      END IF;
+      FOREACH k IN ARRAY ARRAY['principal_id','policy_revision_id','enrollment_generation_id','grant_id'] LOOP
+        IF jsonb_typeof(a->k) IS DISTINCT FROM 'string' OR (a->>k) COLLATE "C" !~ label_rx THEN
+          RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+        END IF;
+      END LOOP;
+    EXCEPTION WHEN data_exception THEN
+      RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
+    END;
+    IF mode = 'source' AND (
+        incoming->>'original_capture_epoch' IS DISTINCT FROM f.capture_epoch::text
+        OR incoming->>'original_lifecycle_epoch' IS DISTINCT FROM f.lifecycle_epoch::text
+        OR incoming->>'original_restore_marker' IS DISTINCT FROM pg_catalog.encode(f.restore_marker, 'hex')) THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    PERFORM pg_catalog.pg_advisory_xact_lock(130981, pg_catalog.hashtext(
+        (pg_catalog.octet_length(pg_catalog.convert_to(account, 'UTF8'))::text || ':' ||
+         account || pg_catalog.encode(op, 'hex')) COLLATE pg_catalog."C"));
+
+    SELECT o.comparison_key_id, o.admission_state, o.receipt_ref, o.operation_kind,
+           o.envelope_version, o.schema_version, o.protocol_version,
+           pg_catalog.jsonb_build_object(
+             'original_lifecycle_epoch', o.original_lifecycle_epoch::text,
+             'original_restore_marker', pg_catalog.encode(o.original_restore_marker, 'hex'),
+             'original_capture_epoch', o.original_capture_epoch::text,
+             'original_installation', o.original_installation, 'original_replica', o.original_replica,
+             'original_write_lineage', o.original_write_lineage, 'original_sequence', o.original_sequence::text) AS origin
+      INTO indexed FROM @app@.sync_operations AS o WHERE o.account_id = account AND o.operation_id = op;
+    IF FOUND THEN
+        IF mode = 'source' THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+        disposition := CASE
+            WHEN indexed.comparison_key_id = 'local-capture-v1' THEN 'legacy'
+            WHEN indexed.admission_state = 'admitted' AND indexed.receipt_ref IS NULL
+                 AND indexed.comparison_key_id COLLATE pg_catalog."C" ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+                 AND indexed.operation_kind = 'preferences.put' AND indexed.envelope_version = 1
+                 AND indexed.schema_version = 1 AND indexed.protocol_version = 1 THEN 'source_only'
+            ELSE 'terminal' END;
+        original := indexed.origin;
+    ELSE
+        disposition := 'absent';
+        IF mode = 'source' THEN
+            SELECT n.last_finalized INTO next_sequence FROM @app@.sync_finalized_counter AS n
+             WHERE n.account_id = account AND n.capture_epoch = f.capture_epoch;
+            next_sequence := COALESCE(next_sequence, 0);
+            IF next_sequence = 9223372036854775807 THEN
+                RAISE EXCEPTION 'sync admission candidate range' USING ERRCODE = 'D0003';
+            END IF;
+            candidate_sequence := next_sequence + 1;
+            disposition := 'source';
+            effective := pg_catalog.jsonb_set(incoming, '{original_sequence}', pg_catalog.to_jsonb(candidate_sequence::text));
+        END IF;
+        frame := '';
+        FOREACH part IN ARRAY ARRAY[account, effective->>'original_installation', effective->>'original_replica',
+            effective->>'original_write_lineage', effective->>'original_sequence'] LOOP
+            frame := frame || pg_catalog.octet_length(pg_catalog.convert_to(part, 'UTF8'))::text || ':' || part;
+        END LOOP;
+        PERFORM pg_catalog.pg_advisory_xact_lock(130982, pg_catalog.hashtext(frame COLLATE pg_catalog."C"));
+        SELECT EXISTS (
+            SELECT FROM @app@.sync_operations AS o
+             WHERE o.account_id = account AND o.operation_id <> op
+               AND o.original_installation = effective->>'original_installation'
+               AND o.original_replica = effective->>'original_replica'
+               AND o.original_write_lineage = effective->>'original_write_lineage'
+               AND o.original_sequence = (effective->>'original_sequence')::bigint
+               AND o.comparison_key_id <> 'local-capture-v1' AND o.operation_kind = 'preferences.put'
+               AND o.comparison_key_id COLLATE pg_catalog."C" ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'
+               AND o.envelope_version = 1 AND o.schema_version = 1 AND o.protocol_version = 1
+               AND ((o.admission_state = 'admitted' AND o.receipt_ref IS NULL)
+                 OR (o.admission_state = 'terminal' AND o.receipt_ref = o.operation_id AND EXISTS (
+                     SELECT FROM @app@.sync_receipts AS e
+                      WHERE e.account_id = o.account_id AND e.operation_id = o.receipt_ref
+                        AND e.status = 'accepted' AND e.reason = 'applied')))
+        ) INTO collision;
+    END IF;
+
+    actual_xid := pg_catalog.pg_current_xact_id()::text::bigint;
+    marker := '$d/open/' || actual_xid::text || '/' || actual_pid::text;
+    c := pg_catalog.jsonb_build_object(
+        'v', 1, 'xid', actual_xid::text, 'pid', actual_pid, 'principal', session_user::text,
+        'mode', mode, 'account', account, 'op', pg_catalog.encode(op, 'hex'), 'realm', realm, 'agent', agent,
+        'fence', pg_catalog.jsonb_build_object(
+            'capture_epoch', f.capture_epoch::text, 'lifecycle_epoch', f.lifecycle_epoch::text,
+            'restore_marker', pg_catalog.encode(f.restore_marker, 'hex'), 'manifest', f.coverage_manifest_version,
+            'commitment', pg_catalog.encode(f.coverage_manifest_commitment, 'hex')),
+        'incoming', incoming, 'expected', expected, 'issuer', issuer, 'effective', effective, 'collision', collision,
+        'disposition', disposition, 'original', original, 'candidate', candidate_sequence::text, 'phase', 'initial');
+    INSERT INTO @app@.sync_writer_capabilities
+        (account_id, principal, capability, manifest_version, revoked_generation, enabled, capture_epoch)
+    VALUES (grant_row.account_id, grant_row.principal, marker, c::text, grant_row.revoked_generation, false, grant_row.capture_epoch)
+    RETURNING xmin::text::bigint INTO row_xmin;
+    IF row_xmin IS DISTINCT FROM actual_xid % 4294967296
+       OR NOT EXISTS (
+           SELECT FROM @app@.sync_writer_capabilities AS b
+            WHERE b.account_id = account AND b.principal = session_user AND b.capability = marker
+              AND NOT b.enabled AND b.revoked_generation = 0 AND b.manifest_version = c::text
+       ) THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    physical_tx := actual_xid;
+    backend_pid := actual_pid;
+    RETURN NEXT;
+END
+$body$;
+$ddl$,
+$ddl$
 CREATE FUNCTION @app@.sync_d_binding_end_fn()
 RETURNS trigger LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
 AS $body$
@@ -345,6 +732,7 @@ $ddl$
     FOREACH item IN ARRAY ARRAY[
         'sync_d_preflight(text,bytea,text,text,text)',
         'sync_d_require(text,bytea,bigint,integer,text)',
+        'sync_d_open(text,bytea,text,text,text,jsonb,jsonb,jsonb)',
         'sync_d_binding_end_fn()'
     ] LOOP
         ddl := pg_catalog.format('%I.%s', app, item);

@@ -174,13 +174,17 @@ WITH routines AS (
     WHERE n.nspname = $1 AND left(p.proname, 7) = 'sync_d_'
 ), checked AS (
     SELECT DISTINCT proname FROM routines p WHERE p.proowner = p.expected_owner
-      AND p.prosecdef AND NOT p.proisstrict AND NOT p.proretset AND p.provolatile = 'v' AND p.proparallel = 'u'
+      AND p.prosecdef AND NOT p.proisstrict AND p.provolatile = 'v' AND p.proparallel = 'u'
+      AND p.proretset = (p.proname = 'sync_d_open')
+      AND (p.proname <> 'sync_d_open' OR pg_get_function_result(p.oid) =
+           'TABLE(physical_tx bigint, backend_pid integer, disposition text, original jsonb, candidate_sequence bigint)')
       AND p.proconfig = ARRAY['search_path=pg_catalog, ' || quote_ident(p.nspname) || ', pg_temp']
       AND p.proacl IS NOT NULL AND has_function_privilege(p.proowner, p.oid, 'EXECUTE')
       AND NOT EXISTS (SELECT FROM aclexplode(p.proacl) x WHERE x.grantee <> p.proowner)
       AND (p.proname::text, oidvectortypes(p.proargtypes), p.prorettype::regtype::text) IN (
           ('sync_d_preflight', 'text, bytea, text, text, text', 'void'),
           ('sync_d_require', 'text, bytea, bigint, integer, text', 'jsonb'),
+          ('sync_d_open', 'text, bytea, text, text, text, jsonb, jsonb, jsonb', 'record'),
           ('sync_d_binding_end_fn', '', 'trigger'))
 ), trig AS (
     SELECT t.* FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
@@ -189,7 +193,7 @@ WITH routines AS (
       AND c.relname = 'sync_writer_capabilities'
 )
 SELECT CASE WHEN $2 THEN
-    (SELECT count(*) FROM routines) = 3 AND (SELECT count(*) FROM checked) = 3
+    (SELECT count(*) FROM routines) = 4 AND (SELECT count(*) FROM checked) = 4
     AND (SELECT count(*) FROM trig) = 1 AND EXISTS (
         SELECT FROM trig t JOIN routines p ON p.oid = t.tgfoid
         WHERE p.proname = 'sync_d_binding_end_fn' AND t.tgtype = 5 AND t.tgconstraint <> 0
@@ -371,7 +375,7 @@ func syncDPrincipalInstallationLeaves(t *testing.T, db *sql.DB, schema, outsider
 		_, err = tx.ExecContext(t.Context(), draft)
 		syncDAssert(t, err == nil, "binding installation refused an installer other than the canonical owner")
 		var owned bool
-		err = tx.QueryRowContext(t.Context(), `SELECT count(*) = 3 AND bool_and(pg_get_userbyid(p.proowner) = 'witself_sync_owner')
+		err = tx.QueryRowContext(t.Context(), `SELECT count(*) = 4 AND bool_and(pg_get_userbyid(p.proowner) = 'witself_sync_owner')
 			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 			WHERE n.nspname = $1 AND left(p.proname, 7) = 'sync_d_'`, schema).Scan(&owned)
 		syncDAssert(t, err == nil && owned, "binding installation by another installer left a routine with another owner")

@@ -118,6 +118,9 @@ func TestSyncWriterInventoryGuardAndLockContract(t *testing.T) {
 	if SyncSchemaVersion() != 3 {
 		t.Fatalf("sync inventory version coordinate: %d", SyncSchemaVersion())
 	}
+	t.Run("PreferenceOnlyDispatch", func(t *testing.T) {
+		t.Run("SQL", syncDOpenInventoryLeaf)
+	})
 }
 
 func TestSyncCaptureMigrationConstraintRemovalIsBounded(t *testing.T) {

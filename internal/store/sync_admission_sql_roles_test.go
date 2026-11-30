@@ -231,8 +231,31 @@ TestSyncPrincipalDProcedureContract/BindSQL/OrdinaryRuntime/Worker
 TestSyncPrincipalDProcedureContract/BindSQL/ACL
 TestSyncPrincipalDProcedureContract/BindSQL/PeerSession/SessionPredicate
 TestSyncPrincipalDProcedureContract/BindSQL/ForeignAccount/AccountPredicate
+TestSyncPrincipalDProcedureContract/BindSQL/AuthorizedOpen/Inbound
+TestSyncPrincipalDProcedureContract/BindSQL/AuthorizedOpen/Repeat
+TestSyncPrincipalDProcedureContract/BindSQL/AuthorizedOpen/Rollback
+TestSyncPrincipalDProcedureContract/BindSQL/SourceOnly/Open
+TestSyncPrincipalDProcedureContract/BindSQL/SourceOnly/NoInspect
+TestSyncPrincipalDProcedureContract/BindSQL/SourceOnly/UsedID
+TestSyncPrincipalDProcedureContract/BindSQL/SourceOnly/OriginalWriterUnderD
+TestSyncPrincipalDProcedureContract/BindSQL/ForeignAccount/SecondOpenOtherOperation
+TestSyncPrincipalDProcedureContract/BindSQL/ForeignAccount/SameAccountOtherOperation
+TestSyncPrincipalDProcedureContract/BindSQL/ForeignAccount/AfterImmediate
+TestSyncPrincipalDProcedureContract/BindSQL/StaleTransaction
+TestSyncPrincipalDProcedureContract/BindSQL/WrongBackend
+TestSyncPrincipalDProcedureContract/BindSQL/RevokedCapability/EnabledPredicate
+TestSyncPrincipalDProcedureContract/BindSQL/RevokedCapability/OriginalCapability
+TestSyncPrincipalDProcedureContract/BindSQL/RevokedCapability/AfterLastRequire
+TestSyncPrincipalDProcedureContract/BindSQL/TempShadow/Proconfig
+TestSyncPrincipalDProcedureContract/BindSQL/DirectEvidenceInsert/Insert
+TestSyncPrincipalDProcedureContract/BindSQL/DirectEvidenceInsert/Update
+TestSyncPrincipalDProcedureContract/BindSQL/DirectEvidenceInsert/Delete
+TestSyncPrincipalDProcedureContract/BindSQL/DirectEvidenceInsert/Copy
+TestSyncPrincipalDProcedureContract/BindSQL/OtherKind/SQLDispatch
 TestSyncPrincipalDProcedureContract/BindSQL/PrivateHelper/Require
 TestSyncPrincipalDProcedureContract/BindSQL/PrivateHelper/Trigger
+TestSyncPrincipalDProcedureContract/BindSQL/PrivateHelper/RequireAfterOpen
+TestSyncPrincipalDProcedureContract/BindSQL/PrivateHelper/TriggerAfterOpen
 TestSyncPrincipalDProcedureContract/BindSQL/Teardown`
 
 func syncDPrincipalFixture(t *testing.T, fixture *testenv.DisposablePostgresCluster, schema string) (*Store, *sql.DB) {
@@ -330,6 +353,14 @@ func syncDPrincipalChecks(t *testing.T, run func(string, func(*testing.T)), fixt
 	defer func() { _ = tx.Rollback() }()
 	syncDSeed(t, tx, "restricted inbound principal fixture", account, realm, agent, inbound)
 	syncDSeed(t, tx, "restricted source principal fixture", otherAccount, otherRealm, otherAgent, source)
+	openRoles := syncDPrincipalOpenFixture{
+		ctx: ctx, schema: schema, owner: ownerConn, writer: dbs[owner],
+		inbound: conns[inbound], source: conns[source], peer: conns[peer],
+		inboundRole: inbound, sourceRole: source,
+		inboundInput: newSyncDOpenInput(account, realm, agent, syncDOp, "inbound"),
+		sourceInput:  newSyncDOpenInput(otherAccount, otherRealm, otherAgent, syncDOp, "source"),
+	}
+	openRoles.seed(t, tx)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO sync_writer_capabilities
 		(account_id,principal,capability,manifest_version,enabled,capture_epoch)
 		SELECT account_id, role, capability, coverage_manifest_version, true, capture_epoch
@@ -366,13 +397,15 @@ func syncDPrincipalChecks(t *testing.T, run func(string, func(*testing.T)), fixt
 	})
 
 	const preflightSignature = "sync_d_preflight(text,bytea,text,text,text)"
+	const openSignature = "sync_d_open(text,bytea,text,text,text,jsonb,jsonb,jsonb)"
 	matrix := func(t *testing.T, armed bool) {
 		for _, role := range roles {
-			for _, sig := range []string{preflightSignature, "sync_d_require(text,bytea,bigint,integer,text)", "sync_d_binding_end_fn()"} {
+			for _, sig := range []string{preflightSignature, openSignature, "sync_d_require(text,bytea,bigint,integer,text)", "sync_d_binding_end_fn()"} {
 				var execute, grant bool
 				err := ownerConn.QueryRowContext(ctx, `SELECT has_function_privilege($1::name,$2::text,'EXECUTE'),
 					has_function_privilege($1::name,$2::text,'EXECUTE WITH GRANT OPTION')`, role, schema+"."+sig).Scan(&execute, &grant)
-				allowed := role == owner || (armed && sig == preflightSignature && (role == inbound || role == source || role == peer))
+				callable := sig == preflightSignature || sig == openSignature
+				allowed := role == owner || (armed && callable && (role == inbound || role == source || role == peer))
 				syncDAssert(t, err == nil, "bind sql function privilege lookup failed")
 				syncDAssert(t, execute == allowed, "bind sql effective function execute privilege differs")
 				syncDAssert(t, grant == (role == owner), "bind sql effective function execute grant option differs")
@@ -403,11 +436,13 @@ func syncDPrincipalChecks(t *testing.T, run func(string, func(*testing.T)), fixt
 	run("PublicExecute/EffectiveACL", func(t *testing.T) {
 		matrix(t, false)
 		preflight(t, outsider, account, realm, agent, "42501", "bind sql outsider preflight was not denied execute")
+		openRoles.refused(t, conns[outsider], openRoles.inboundInput, "42501", "bind sql outsider open was not denied execute")
 		unchanged(t)
 	})
 	for name, role := range map[string]string{"Server": server, "Worker": worker} {
 		run("OrdinaryRuntime/"+name, func(t *testing.T) {
 			preflight(t, role, account, realm, agent, "42501", "bind sql ordinary runtime preflight was not denied execute")
+			openRoles.refused(t, conns[role], openRoles.inboundInput, "42501", "bind sql ordinary runtime open was not denied execute")
 			tx, err := conns[role].BeginTx(ctx, nil)
 			syncDAssert(t, err == nil, "bind sql ordinary runtime transaction did not begin")
 			defer func() { _ = tx.Rollback() }()
@@ -417,19 +452,23 @@ func syncDPrincipalChecks(t *testing.T, run func(string, func(*testing.T)), fixt
 			unchanged(t)
 		})
 	}
-	_, err = ownerConn.ExecContext(ctx, "GRANT EXECUTE ON FUNCTION "+schema+"."+preflightSignature+" TO "+strings.Join(extra[:3], ","))
+	_, err = ownerConn.ExecContext(ctx, "GRANT EXECUTE ON FUNCTION "+schema+"."+preflightSignature+
+		", "+schema+"."+openSignature+" TO "+strings.Join(extra[:3], ","))
 	if err != nil {
-		t.Fatal("bind sql preflight execute grant failed")
+		t.Fatal("bind sql public callable execute grants failed")
 	}
 	run("ACL", func(t *testing.T) { matrix(t, true) })
 	run("PeerSession/SessionPredicate", func(t *testing.T) {
 		preflight(t, peer, account, realm, agent, "D0001", "bind sql peer session preflight refusal differs")
+		openRoles.refused(t, conns[peer], openRoles.inboundInput, "D0001", "bind sql peer session open refusal differs")
 		preflight(t, inbound, account, realm, agent, "", "bind sql entitled session could not execute preflight beside the peer")
 		unchanged(t)
 	})
 	run("ForeignAccount/AccountPredicate", func(t *testing.T) {
 		preflight(t, inbound, otherAccount, realm, agent, "D0001", "bind sql foreign account with own target refusal differs")
 		preflight(t, inbound, otherAccount, otherRealm, otherAgent, "D0001", "bind sql foreign account with its own target refusal differs")
+		foreign := newSyncDOpenInput(otherAccount, otherRealm, otherAgent, syncDOp, "inbound")
+		openRoles.refused(t, conns[inbound], foreign, "D0001", "bind sql foreign account open refusal differs")
 		preflight(t, inbound, account, realm, agent, "", "bind sql entitled session could not execute preflight beside the foreign account")
 		unchanged(t)
 	})
@@ -458,6 +497,7 @@ func syncDPrincipalChecks(t *testing.T, run func(string, func(*testing.T)), fixt
 			unchanged(t)
 		})
 	}
+	openRoles.leaves(run)
 	return func() bool {
 		ok := true
 		for role, conn := range conns {
@@ -473,9 +513,14 @@ func syncDPrincipalPostimage(owner *sql.Conn) (string, error) {
 	err := owner.QueryRowContext(context.Background(), `SELECT jsonb_build_array(
 		(SELECT jsonb_agg(w ORDER BY account_id,principal,capability) FROM sync_writer_capabilities w),
 		(SELECT jsonb_agg(c ORDER BY account_id) FROM sync_capture c),
-		(SELECT count(*) FROM agent_dashboard_preferences), (SELECT count(*) FROM sync_operations),
-		(SELECT count(*) FROM sync_finalized_counter), (SELECT count(*) FROM sync_acceptance_counter),
-		(SELECT count(*) FROM sync_tx_admissions), (SELECT count(*) FROM sync_publication_outbox),
-		(SELECT count(*) FROM sync_receipts), (SELECT count(*) FROM sync_reuse_refusals))::text`).Scan(&result)
+		(SELECT jsonb_agg(to_jsonb(p) ORDER BY to_jsonb(p)) FROM agent_dashboard_preferences p),
+		(SELECT jsonb_agg(to_jsonb(o) ORDER BY to_jsonb(o)) FROM sync_operations o),
+		(SELECT jsonb_agg(to_jsonb(f) ORDER BY to_jsonb(f)) FROM sync_finalized_counter f),
+		(SELECT jsonb_agg(to_jsonb(a) ORDER BY to_jsonb(a)) FROM sync_acceptance_counter a),
+		(SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM sync_tx_admissions t),
+		(SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM sync_tx_touches t),
+		(SELECT jsonb_agg(to_jsonb(p) ORDER BY to_jsonb(p)) FROM sync_publication_outbox p),
+		(SELECT jsonb_agg(to_jsonb(e) ORDER BY to_jsonb(e)) FROM sync_receipts e),
+		(SELECT jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)) FROM sync_reuse_refusals r))::text`).Scan(&result)
 	return result, err
 }

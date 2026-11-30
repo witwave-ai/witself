@@ -62,9 +62,10 @@ type syncDBindingFixture struct {
 	account, realm, agent string
 	// site labels a peer fixture, so a helper reached from the main fixture
 	// and from its peer in one leaf reports distinct fatal texts (A34).
-	site string
-	xid  int64
-	pid  int
+	site     string
+	realOpen bool
+	xid      int64
+	pid      int
 }
 
 func (f syncDBindingFixture) text(failure string) string {
@@ -100,6 +101,10 @@ func (f *syncDBindingFixture) bind(mode string) {
 
 func (f *syncDBindingFixture) bindWithIssuer(mode, op string, issuer any) {
 	f.t.Helper()
+	if f.realOpen {
+		f.bindThroughOpen(mode, op, issuer)
+		return
+	}
 	f.physical()
 	f.exec("binding sentinel lock failed", "SELECT pg_advisory_xact_lock(130984,pg_backend_pid())")
 	f.insertControl(mode, op, issuer, "", "{}")
@@ -207,7 +212,7 @@ func TestSyncDAdmissionSQL(t *testing.T) {
 			t.Run(group, func(t *testing.T) {
 				for _, name := range strings.Fields(names) {
 					leaf(t, name, func(t *testing.T) {
-						account := "fixture." + group + "." + name
+						account := "fixture." + strings.ReplaceAll(group, "/", ".") + "." + name
 						conn, err := db.Conn(ctx)
 						syncDAssert(t, err == nil, "fixture database connection unavailable")
 						defer func() { _ = conn.Close() }()
@@ -241,40 +246,36 @@ func TestSyncDAdmissionSQL(t *testing.T) {
 		}
 		runGroup("Preflight", "Authorized Denied WrongManifest MalformedAddress UnderOtherBinding "+syncDPreflightAdditions+" "+syncDCensusPreflightAdditions, syncDPreflightLeaves)
 		runGroup("Require", "BeforeOpen QualifiedInspect QualifiedNew QualifiedReuse QualifiedSource Unknown Null NeitherModeSource SourceCannotInspect NewNeedsInspect ReuseNeedsInspect MissingNew MissingReuse SourceNeedsOriginal MissingInspect LostTarget ChangedFence SourceCannotNew SourceCannotReuse DenialBeforeIntegrity "+syncDCensusRequireAdditions, syncDRequireLeaves)
-		runGroup("StaleHeader", "Xid PID Operation", func(f syncDBindingFixture, name string) string {
-			f.bind("inbound")
-			prior := f.phase("initial", "preferences.d.inspect", "stale header binding before the probe")
-			op, xid, pid := syncDOp, f.xid, f.pid
-			switch name {
-			case "Xid":
-				xid--
-			case "PID":
-				peer, err := db.Conn(ctx)
-				syncDAssert(f.t, err == nil, "peer database connection unavailable")
-				defer func() { _ = peer.Close() }()
-				syncDAssert(f.t, peer.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid) == nil && pid != f.pid, "peer backend is unavailable or equals the transaction backend")
-			case "Operation":
-				op = syncDPeerOp
+		runGroup("StaleHeader", "Xid PID Operation", syncDStaleHeaderLeaf)
+		runGroup("Phase", "Initial Unknown ObservedClean StagedCommit ReservedCommit UnknownCommit ExactRepeat "+syncDElementPhaseAdditions, func(f syncDBindingFixture, name string) string {
+			if name == "ExactRepeat" {
+				return syncDOpenPhaseLeaves(f, name)
 			}
-			f.statement(func() *sql.Row { return f.required(op, xid, pid, "preferences.d.inspect") }, "D0001", "stale transaction header did not return D0001")
-			syncDAssert(f.t, f.phase("initial", "preferences.d.inspect", "stale header binding after the probe") == prior, "stale header probe changed the valid binding")
-			return ""
+			return syncDPhaseLeaves(f, name)
 		})
-		runGroup("Phase", "Initial Unknown ObservedClean StagedCommit ReservedCommit UnknownCommit "+syncDElementPhaseAdditions, syncDPhaseLeaves)
-		runGroup("Cleanup", "Commit Rollback Immediate Missing Tampered PreheldSentinel ImmediateAfterDone TwoControlRows "+syncDCensusCleanupAdditions+" "+syncDElementCleanupAdditions, syncDCleanupLeaves)
-		runGroup("Ledger", "CapsulePhysicalDiscriminator", func(f syncDBindingFixture, _ string) string {
+		runGroup("Cleanup", "Commit Rollback Immediate Missing Tampered PreheldSentinel ImmediateAfterDone TwoControlRows LaterSavepoint InitiallyImmediate "+syncDCensusCleanupAdditions+" "+syncDElementCleanupAdditions, func(f syncDBindingFixture, name string) string {
+			if name == "LaterSavepoint" || name == "InitiallyImmediate" {
+				return syncDOpenCleanupLeaves(f, name)
+			}
+			return syncDCleanupLeaves(f, name)
+		})
+		runGroup("Ledger", "CapsulePhysicalDiscriminator ExactBackendKey", func(f syncDBindingFixture, name string) string {
+			if name == "ExactBackendKey" {
+				return syncDOpenLedgerLeaves(f, name)
+			}
 			f.bind("inbound")
 			f.patch("capsule physical discriminator patch failed", fmt.Sprintf(`{"pid":%d}`, f.pid+1))
 			f.statement(func() *sql.Row { return f.required(syncDOp, f.xid, f.pid, "preferences.d.inspect") }, "D0001", "capsule physical discriminator mismatch did not return D0001")
 			return ""
 		})
 		runGroup("Closure", "SourceClosureShape SourceUnsealed SourceWrongMember SourceWrongPosition SourceExtraMember SourceWrongBackend SourceReplay SourceMissingAdmission SourceWrongOrder InboundHealthy InboundRefusalHealthy InboundMissingReceipt InboundMissingOutbox InboundWrongOrdinal InboundWrongDescriptor InboundWrongPrefix InboundWrongReceipt ReuseHealthy ReuseMissingRefusal ReuseWrongPrefix ReuseMissingOutbox "+syncDClosureAdditions+" "+syncDCensusClosureAdditions, syncDClosureLeaves)
+		syncDOpenLeaves(runGroup, t, db, leaf)
 		var got []string
 		for path := range visited {
 			got = append(got, path)
 		}
 		slices.Sort(got)
-		want := strings.Fields(syncDFoundationPaths + syncDCensusPaths + syncDElementPaths)
+		want := strings.Fields(syncDFoundationPaths + syncDCensusPaths + syncDElementPaths + syncDOpenPaths + syncDOpenShapeCensusPaths + syncDOpenLivePaths)
 		slices.Sort(want)
 		syncDAssert(t, slices.Equal(got, want), "binding leaf census mismatch")
 	})

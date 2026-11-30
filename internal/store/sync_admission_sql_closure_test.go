@@ -173,7 +173,10 @@ func (f syncDBindingFixture) inboundClosure(name, op string) []syncDOutboxMember
 	if name == "InboundWrongReceipt" {
 		op = syncDPeerOp
 	}
-	f.operation("inbound bound operation insert failed", op, "terminal", 9)
+	existingReceipt := f.realOpen && strings.HasPrefix(name, "Reuse")
+	if !existingReceipt {
+		f.operation("inbound bound operation insert failed", op, "terminal", 9)
+	}
 	status, reason := "accepted", "applied"
 	if name == "InboundRefusalHealthy" {
 		status, reason = "rejected", "invalid_envelope"
@@ -188,7 +191,7 @@ func (f syncDBindingFixture) inboundClosure(name, op string) []syncDOutboxMember
 	if name == "InboundReceiptOrdinal" || name == "InboundReceiptAccount" {
 		receiptOrdinal = 2
 	}
-	if name != "InboundMissingReceipt" {
+	if name != "InboundMissingReceipt" && !existingReceipt {
 		f.insertReceipt("ordinary receipt", op, status, reason, receiptStream, receiptOrdinal, ordinary)
 	}
 	storageAccount := f.account
@@ -393,6 +396,11 @@ type syncDCodecRecord struct {
 
 func (f syncDBindingFixture) codecRecord(site, op, status, reason string, input, conflict []byte) syncDCodecRecord {
 	f.t.Helper()
+	return f.codecRecordWithOrigin(site, op, status, reason, input, conflict, f.openInput("inbound").incoming)
+}
+
+func (f syncDBindingFixture) codecRecordWithOrigin(site, op, status, reason string, input, conflict []byte, origin syncDOpenObject) syncDCodecRecord {
+	f.t.Helper()
 	opID, restore := op, syncDMarker
 	const actionTime = "2026-01-01T00:00:00.000000000Z"
 	subject := map[string]any{
@@ -400,11 +408,11 @@ func (f syncDBindingFixture) codecRecord(site, op, status, reason string, input,
 		"family": "preferences", "kind": "preferences.put",
 		"context": map[string]any{
 			"account_id": f.account, "realm_id": f.realm, "agent_id": f.agent,
-			"operation_id": opID, "capture_epoch": "1",
-			"incarnation": map[string]string{"lifecycle_epoch": "0", "restore_marker": restore},
-			"origin": map[string]string{
-				"installation_id": "installation", "replica_id": "replica",
-				"write_lineage_id": "lineage", "origin_sequence": "9",
+			"operation_id": opID, "capture_epoch": origin["original_capture_epoch"],
+			"incarnation": map[string]any{"lifecycle_epoch": origin["original_lifecycle_epoch"], "restore_marker": origin["original_restore_marker"]},
+			"origin": map[string]any{
+				"installation_id": origin["original_installation"], "replica_id": origin["original_replica"],
+				"write_lineage_id": origin["original_write_lineage"], "origin_sequence": origin["original_sequence"],
 			},
 			"actor": map[string]string{
 				"principal_kind": "agent", "principal_id": f.agent, "agent_id": f.agent,
