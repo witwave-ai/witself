@@ -82,6 +82,9 @@ func TestFixture(t *testing.T) {
 		f5SleepForQUIT(t)
 	case "f5-term":
 		f5FailAfterTERM(t)
+	case "f6-term-held-pipe":
+		startPipeHolder(t)
+		f5FailAfterTERM(t)
 	case "timeout-trace":
 		makeTimeoutTrace()
 	case "rss-small":
@@ -116,6 +119,8 @@ func TestFixture(t *testing.T) {
 		writeReplayOutput(t)
 	case "f3-close-prefix":
 		t.Fail()
+	case "f6-failed-converter-drain", "f6-failed-replay":
+		f6FailBeforeSignal(t)
 	}
 }
 

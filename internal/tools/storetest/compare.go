@@ -15,9 +15,10 @@
 // worker both from the terminal and again from the runner's direct relay.
 // The runner makes the same guarantees about test descendants as plain go test.
 //
-// The runner routes using go.mod on disk and refuses -modfile in GOFLAGS.
-// An alternate module file passed on the cmd/go command line is invisible to
-// the runner and outside its contract. The gate's ledger check catches a bypass.
+// The runner routes using go.mod on disk and refuses -modfile in the process's
+// own GOFLAGS. Alternate module files set through the Go configuration file or
+// the cmd/go command line are invisible to the runner. The gate's ledger check
+// catches an alternate module that bypasses the runner.
 //
 // With no -converter path supplied, preparing test2json in a cold build
 // cache costs time from the run's deadline. If fallback resolution ends at the

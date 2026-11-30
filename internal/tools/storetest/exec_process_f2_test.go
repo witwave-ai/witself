@@ -137,7 +137,7 @@ func TestExecZeroTimeoutHasNoSilenceDeadline(t *testing.T) {
 	}
 }
 
-func trackFixturePipeHolder(t *testing.T, coord, fatal string) {
+func trackFixturePipeHolder(t *testing.T, coord, fatal string) int {
 	t.Helper()
 	var pid int
 	awaitHostile(t, 8*f2Delay, func() bool {
@@ -152,6 +152,7 @@ func trackFixturePipeHolder(t *testing.T, coord, fatal string) {
 		return true
 	}, fatal)
 	fixturePIDs{worker: pid}.cleanupWorker(t)
+	return pid
 }
 
 func awaitFixtureEvidence(t *testing.T, coord, name, want, fatal string) {

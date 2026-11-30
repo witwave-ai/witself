@@ -100,13 +100,6 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 		output.forward = r.stdout
 	}
 	result, wall, runErr := r.executeWorker(cmd, &output)
-	interrupted := r.ctx.Err() != nil
-	replayContext := r.ctx
-	if interrupted {
-		// The worker was interrupted. Render its final output until the
-		// output cutoff. A new signal during normal replay still stops it.
-		replayContext = r.output
-	}
 	closing := closingLine(r.pkg, result.status, wall)
 	if runErr == nil {
 		r.rows = append(r.rows, workerRow{worker, wall, result.status})
@@ -127,8 +120,13 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 	r.record(accountErr)
 	r.record(workerFailure(result, &events, output.outputErr))
 	if events.renderer != nil {
-		if interrupted && result.status != 0 {
-			// Show the worker's package failure before the interruption diagnostic.
+		replayContext := r.ctx
+		if result.status != 0 {
+			replayContext = r.output
+		}
+		if r.ctx.Err() != nil && result.status != 0 {
+			// A failed worker's package footer can precede the interruption diagnostic,
+			// and cmd/go adds its own.
 			closing = ""
 		}
 		r.record(events.renderer.render(replayContext, r.stdout, closing))

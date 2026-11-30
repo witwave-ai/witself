@@ -146,7 +146,7 @@ func startProcess(cmd *exec.Cmd, control *runControl, stdout, stderr io.Writer, 
 	started := make(chan error, 1)
 	done := make(chan processResult, 1)
 	child := &process{control: control, done: done, output: pipes}
-	child.drain = control.output.Done()
+	child.drain = control.workerDrain
 	if !relaySignals {
 		child.drain = control.conversion.Done()
 	}

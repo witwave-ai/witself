@@ -19,6 +19,7 @@ func (e signalCause) Error() string { return "interrupted" }
 
 type runControl struct {
 	ctx, output, conversion context.Context
+	workerDrain             chan struct{}
 	cancel                  context.CancelCauseFunc
 	abandon, endConversion  context.CancelFunc
 	delay                   time.Duration
@@ -34,7 +35,7 @@ func interruptionContext(delay time.Duration) (*runControl, func() os.Signal) {
 	output, abandon := context.WithCancel(context.Background())
 	conversion, endConversion := context.WithCancel(context.Background())
 	control := &runControl{
-		ctx: ctx, output: output, conversion: conversion,
+		ctx: ctx, output: output, conversion: conversion, workerDrain: make(chan struct{}),
 		cancel: cancel, abandon: abandon, endConversion: endConversion,
 		delay: delay, active: make(map[*os.Process]bool),
 	}
@@ -97,13 +98,14 @@ func (c *runControl) interrupt(sig syscall.Signal, cause error) {
 		c.cancel(cause)
 		c.timer = time.AfterFunc(c.delay/2, func() {
 			c.kill(true)
-			c.abandon()
+			close(c.workerDrain)
 		})
 		// Give the converter time to finish at EOF after forced worker shutdown.
 		// Reserve the last quarter of the delay for reaping and cleanup.
 		c.converterTimer = time.AfterFunc(3*c.delay/4, func() {
 			c.kill(false)
 			c.endConversion()
+			c.abandon()
 		})
 	}
 	for child, relay := range c.active {

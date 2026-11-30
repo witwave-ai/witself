@@ -38,7 +38,8 @@ func startPipeHolder(t *testing.T) {
 		t.Fatal("fixture could not start the pipe holder")
 	}
 	exitPipe = writer
-	if strings.HasPrefix(os.Getenv("STORE_FIXTURE_SCENARIO"), "f2-") {
+	scenario := os.Getenv("STORE_FIXTURE_SCENARIO")
+	if strings.HasPrefix(scenario, "f2-") || scenario == "f6-term-held-pipe" {
 		write(t, "pipe-holder", strconv.Itoa(cmd.Process.Pid))
 	}
 	if err := cmd.Process.Release(); err != nil {

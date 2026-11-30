@@ -23,6 +23,12 @@ func main() { os.Exit(run()) }
 func run() int {
 	mode := os.Getenv("STORE_FIXTURE_PROXY_MODE")
 	coord := os.Getenv("STORE_FIXTURE_COORD")
+	if mode == "converter-drain" {
+		if err := bufferConverter(coord); err != nil {
+			return 3
+		}
+		return 0
+	}
 	if len(os.Args) < 2 {
 		return 3
 	}
@@ -53,6 +59,8 @@ func run() int {
 		err = pauseRead(reader, coord, padding)
 	case "replay":
 		interrupted, err = interruptReplay(reader, coord, cmd.Process)
+	case "failed-replay":
+		err = slowFailedReplay(reader, coord)
 	case "close":
 		var first []byte
 		first, err = readFirstLine(bufio.NewReaderSize(reader, firstLineLimit))
@@ -148,6 +156,89 @@ func interruptReplay(reader *os.File, coord string, runner *os.Process) (time.Ti
 	}
 	_, err = io.Copy(os.Stdout, buffered)
 	return started, err
+}
+
+func bufferConverter(coord string) error {
+	input, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	pid := strconv.Itoa(os.Getpid())
+	if _, err := waitForReplayRelease(coord, "converter-input-ended", pid); err != nil {
+		return err
+	}
+	cmd := exec.Command(os.Getenv("STORE_FIXTURE_REAL_CONVERTER"), os.Args[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(input), os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+func slowFailedReplay(reader *os.File, coord string) error {
+	buffered := bufio.NewReaderSize(reader, firstLineLimit)
+	var marker bool
+	for range 4 {
+		line, err := readFirstLine(buffered)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stdout.Write(line); err != nil {
+			return err
+		}
+		if string(line) == "fixture failed replay has begun\n" {
+			marker = true
+			break
+		}
+	}
+	if !marker {
+		return errors.New("missing failed replay marker")
+	}
+	delay, err := waitForReplayRelease(coord, "failed-replay-started", "ready")
+	if err != nil {
+		return err
+	}
+	var chunk [4096]byte
+	for {
+		n, err := buffered.Read(chunk[:])
+		if n != 0 {
+			if _, err := os.Stdout.Write(chunk[:n]); err != nil {
+				return err
+			}
+			time.Sleep(delay / 4096)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func waitForReplayRelease(coord, marker, value string) (time.Duration, error) {
+	delay, err := time.ParseDuration(os.Getenv("STORE_FIXTURE_PROXY_DELAY"))
+	if err != nil {
+		return 0, err
+	}
+	ready := filepath.Join(coord, marker)
+	if err := os.WriteFile(ready+".tmp", []byte(value), 0600); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(ready+".tmp", ready); err != nil {
+		return 0, err
+	}
+	dead := time.NewTimer(2 * delay)
+	defer dead.Stop()
+	tick := time.NewTicker(delay / 500)
+	defer tick.Stop()
+	for {
+		if _, err := os.Stat(filepath.Join(coord, "release-failed-replay")); !os.IsNotExist(err) {
+			return delay, err
+		}
+		select {
+		case <-dead.C:
+			return 0, errors.New("failed replay release did not arrive")
+		case <-tick.C:
+		}
+	}
 }
 
 func slowRead(reader *os.File, path string) error {

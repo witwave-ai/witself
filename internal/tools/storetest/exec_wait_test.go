@@ -3,7 +3,9 @@
 package main
 
 import (
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -17,6 +19,41 @@ const (
 	waitFixtureTimeout = time.Minute
 	waitFixtureDelay   = waitFixtureTimeout / 10
 )
+
+func TestExecConverterResolutionDeadlineWinsReadyResults(t *testing.T) {
+	const fatal = "process and pipes ready together let an expired resolver answer through"
+	control, settle := interruptionContext(waitFixtureDelay)
+	defer control.stopTimer()
+	defer settle()
+	resolver, err := startProcess(exec.Command("/bin/sh", "-c", "exit 0"), control, io.Discard, io.Discard, true)
+	if err != nil {
+		t.Fatal(fatal)
+	}
+	result := <-resolver.done
+	if result != (processResult{}) {
+		t.Fatal(fatal)
+	}
+	for _, pipe := range resolver.output {
+		if <-pipe.done != nil {
+			t.Fatal(fatal)
+		}
+	}
+
+	done := make(chan processResult, 1)
+	resolver.done = done
+	resolver.deadlineDuringDrain = true
+	// Make the real completion results ready at the cutoff repeatedly, so
+	// select choosing the timer cannot mask a missing final deadline check.
+	for range 128 {
+		done <- result
+		for _, pipe := range resolver.output {
+			pipe.done <- nil
+		}
+		if !resolver.wait(time.Now(), 0).expired {
+			t.Fatal(fatal)
+		}
+	}
+}
 
 func TestExecWaitsForInheritedOutputPipe(t *testing.T) {
 	const fatal = "go test -exec lost output held open after the test binary exited"

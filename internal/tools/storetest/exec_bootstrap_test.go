@@ -262,18 +262,24 @@ PATH="$STORE_FIXTURE_GO_SHIM:$PATH" exec "$@"
 
 const resolverDrainTimeout = 2 * f2Delay / 5
 
-func installOutputHoldingResolver(t *testing.T, f *processFixture, converter, fatal string) string {
+func installOutputHoldingResolver(t *testing.T, f *processFixture, converter string, stderrOnly bool, exitCode int, fatal string) string {
 	t.Helper()
 	const hold = 2 * resolverDrainTimeout
 	receipt := filepath.Join(t.TempDir(), "resolver-child")
 	f.env = append(f.env, "STORE_FIXTURE_CONVERTER="+converter, "STORE_FIXTURE_RESOLVER_CHILD="+receipt,
-		"STORE_FIXTURE_RESOLVE_HOLD="+strconv.FormatFloat(hold.Seconds(), 'f', -1, 64))
+		"STORE_FIXTURE_RESOLVE_HOLD="+strconv.FormatFloat(hold.Seconds(), 'f', -1, 64),
+		"STORE_FIXTURE_RESOLVER_STDERR_ONLY="+strconv.FormatBool(stderrOnly),
+		"STORE_FIXTURE_RESOLVER_EXIT="+strconv.Itoa(exitCode))
 	installFixtureGoShim(t, f, fatal, `#!/bin/sh
 if [ "$1" = tool ] && [ "$2" = -n ] && [ "$3" = test2json ]; then
-	/bin/sleep "$STORE_FIXTURE_RESOLVE_HOLD" &
+	if [ "$STORE_FIXTURE_RESOLVER_STDERR_ONLY" = true ]; then
+		/bin/sleep "$STORE_FIXTURE_RESOLVE_HOLD" >/dev/null &
+	else
+		/bin/sleep "$STORE_FIXTURE_RESOLVE_HOLD" &
+	fi
 	printf '%s\n' "$!" > "$STORE_FIXTURE_RESOLVER_CHILD" || exit 23
 	printf '%s\n' "$STORE_FIXTURE_CONVERTER"
-	exit 0
+	exit "$STORE_FIXTURE_RESOLVER_EXIT"
 fi
 exec "$STORE_FIXTURE_REAL_GO" "$@"
 `)
@@ -293,6 +299,21 @@ exec "$STORE_FIXTURE_REAL_GO" "$@"
 
 func TestExecConverterResolutionDeadlineIncludesPipeDrain(t *testing.T) {
 	const fatal = "the exited resolver's held output did not return the converter refusal at its deadline"
+	checkResolverDrainDeadline(t, false, 0, fatal)
+}
+
+func TestExecConverterResolutionDeadlineIncludesStderrDrain(t *testing.T) {
+	const fatal = "the resolver's held stderr outlasted its resolution deadline"
+	checkResolverDrainDeadline(t, true, 0, fatal)
+}
+
+func TestExecConverterResolutionDeadlineIncludesFailedResolverDrain(t *testing.T) {
+	const fatal = "the failed resolver's held output outlasted its resolution deadline"
+	checkResolverDrainDeadline(t, false, 7, fatal)
+}
+
+func checkResolverDrainDeadline(t *testing.T, stderrOnly bool, exitCode int, fatal string) {
+	t.Helper()
 	f := newProcessFixture(t)
 	flags := []string{"-timeout=" + resolverDrainTimeout.String()}
 	if plain := f.goTest(false, fixtureStore, flags...); !plain.packageStatus(0, fixtureRoute) {
@@ -300,7 +321,7 @@ func TestExecConverterResolutionDeadlineIncludesPipeDrain(t *testing.T) {
 		t.Fatal(fatal)
 	}
 	status := f.recordRunnerStatus(t)
-	receipt := installOutputHoldingResolver(t, f, fixtureConverter(t, fatal), fatal)
+	receipt := installOutputHoldingResolver(t, f, fixtureConverter(t, fatal), stderrOnly, exitCode, fatal)
 	invocations := t.TempDir()
 	f.recordIn(invocations)
 	routed := f.goTest(true, fixtureStore, flags...)
@@ -325,7 +346,7 @@ func TestExecExplicitConverterBypassesOutputHoldingResolver(t *testing.T) {
 	const fatal = "explicit converter did not bypass the resolver that left its output open"
 	f := newProcessFixture(t)
 	converter := fixtureConverter(t, fatal)
-	receipt := installOutputHoldingResolver(t, f, converter, fatal)
+	receipt := installOutputHoldingResolver(t, f, converter, false, 0, fatal)
 	f.execOptions = []string{"-route", f.route, "-converter", converter}
 	f.pair(t, 0, 0, fatal, "-timeout="+resolverDrainTimeout.String())
 	if _, err := os.Stat(receipt); !os.IsNotExist(err) {

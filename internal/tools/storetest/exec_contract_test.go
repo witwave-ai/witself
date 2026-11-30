@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -17,23 +18,65 @@ import (
 
 func TestExecPassthroughDoesOnlyRoutingBeforeExec(t *testing.T) {
 	entry := execContractFunction(t, "exec_unix.go", "runExec")
-	replace := execContractCall(entry.Body, "syscall.Exec")
-	if replace == token.NoPos {
+	replace := execContractFirstCall(entry.Body, "syscall.Exec")
+	if replace == nil {
 		t.Fatal("unrouted execution must replace the runner process")
 	}
+	var goflagsLookup *ast.CallExpr
 	ast.Inspect(entry.Body, func(node ast.Node) bool {
 		call, ok := node.(*ast.CallExpr)
-		if !ok || call.Pos() >= replace {
+		if !ok || call.Pos() >= replace.End() {
 			return true
 		}
 		switch execContractCallName(call) {
-		case "routeArgs", "packageAtWorkingDirectory", "hasModfileFlag", "os.Getenv", "execFailure", "failf":
+		case "routeArgs", "packageAtWorkingDirectory", "execFailure", "failf":
 			return true
-		default:
-			t.Fatal("unrouted execution did work before replacing the process")
-			return false
+		case "hasModfileFlag":
+			if goflagsLookup == nil {
+				goflagsLookup = execContractGOFLAGSLookup(call)
+				if goflagsLookup != nil {
+					return true
+				}
+			}
+		case "os.Getenv":
+			if call == goflagsLookup {
+				return true
+			}
+		case "syscall.Exec":
+			if call == replace {
+				return true
+			}
+		case "os.Environ":
+			// Exec passes the inherited environment to the replacement process.
+			if len(replace.Args) == 3 && call == replace.Args[2] && len(call.Args) == 0 {
+				return true
+			}
 		}
+		t.Fatal("unrouted execution did work before replacing the process")
+		return false
 	})
+	if goflagsLookup == nil {
+		t.Fatal("unrouted execution must check GOFLAGS before replacing the process")
+	}
+}
+
+func execContractGOFLAGSLookup(check *ast.CallExpr) *ast.CallExpr {
+	if len(check.Args) != 1 {
+		return nil
+	}
+	lookup, ok := check.Args[0].(*ast.CallExpr)
+	if !ok || execContractCallName(lookup) != "os.Getenv" || len(lookup.Args) != 1 {
+		return nil
+	}
+	argument, ok := lookup.Args[0].(*ast.BasicLit)
+	if !ok {
+		return nil
+	}
+	value, err := strconv.Unquote(argument.Value)
+	if err != nil || value != "GOFLAGS" {
+		return nil
+	}
+	return lookup
 }
 
 func TestExecParentDeathThreadScope(t *testing.T) {
@@ -229,10 +272,21 @@ func execContractFunction(t *testing.T, path, name string) *ast.FuncDecl {
 }
 
 func execContractCall(node ast.Node, name string) token.Pos {
-	var first token.Pos
+	if call := execContractFirstCall(node, name); call != nil {
+		return call.Pos()
+	}
+	return token.NoPos
+}
+
+func execContractFirstCall(node ast.Node, name string) *ast.CallExpr {
+	var first *ast.CallExpr
 	ast.Inspect(node, func(node ast.Node) bool {
-		if call, ok := node.(*ast.CallExpr); ok && first == token.NoPos && execContractCallName(call) == name {
-			first = call.Pos()
+		if first != nil {
+			return false
+		}
+		if call, ok := node.(*ast.CallExpr); ok && execContractCallName(call) == name {
+			first = call
+			return false
 		}
 		return true
 	})
