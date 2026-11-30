@@ -91,6 +91,12 @@ var syncDOpenShapeFieldGroups = []struct {
 		{"Envelope", "envelope_version", 2},
 		{"Protocol", "protocol_version", 2},
 		{"Schema", "schema_version", 2},
+		{"EnvelopeDecimal", "envelope_version", json.Number("1.0")},
+		{"EnvelopeString", "envelope_version", "1"},
+		{"ProtocolDecimal", "protocol_version", json.Number("1.0")},
+		{"ProtocolString", "protocol_version", "1"},
+		{"SchemaDecimal", "schema_version", json.Number("1.0")},
+		{"SchemaString", "schema_version", "1"},
 		{"FamilyNonString", "family", 1},
 		{"FamilyLabel", "family", " bad"},
 		{"ContextNonObject", "context", []any{}},
@@ -262,6 +268,12 @@ func syncDOpenShapeCombinations(f syncDBindingFixture, input syncDOpenInput, nam
 	case "ActorPrincipalLabel", "ActorPrincipalType":
 		input.actor()["principal_kind"] = "operator"
 		input.actor()["principal_id"] = map[string]any{"ActorPrincipalLabel": " bad", "ActorPrincipalType": 111}[name]
+	case "ActorPrincipalOperator", "ActorPrincipalService":
+		input.actor()["principal_kind"] = map[string]string{"ActorPrincipalOperator": "operator", "ActorPrincipalService": "service"}[name]
+		input.actor()["principal_id"] = "different"
+	case "ActorBoundOtherAgent":
+		input.actor()["agent_id"] = "fixture-other-agent"
+		input.actor()["principal_id"] = "fixture-other-agent"
 	case "ActorServiceWrongAgent":
 		input.actor()["principal_kind"] = "service"
 		input.actor()["principal_id"] = "separate-service"
@@ -310,9 +322,6 @@ func syncDOpenShapeHealthyCombinations(f syncDBindingFixture, input syncDOpenInp
 		syncDOpenShapeBasis(&input, "operation")
 	case "DependencyAbsentHealthy":
 		syncDOpenShapeBasis(&input, "optional")
-	case "ActorOperatorHealthy", "ActorServiceHealthy":
-		input.actor()["principal_kind"] = map[string]string{"ActorOperatorHealthy": "operator", "ActorServiceHealthy": "service"}[name]
-		input.actor()["principal_id"] = "different"
 	case "ActorAgentHealthy":
 		// Preserve the input's canonical agent principal projection.
 	case "PriorBaselineAliasHealthy":
@@ -361,6 +370,12 @@ SubjectExtra
 SubjectEnvelope
 SubjectProtocol
 SubjectSchema
+SubjectEnvelopeDecimal
+SubjectEnvelopeString
+SubjectProtocolDecimal
+SubjectProtocolString
+SubjectSchemaDecimal
+SubjectSchemaString
 SubjectFamilyNonString
 SubjectFamilyLabel
 SubjectContextNonObject
@@ -445,6 +460,9 @@ IssuerLifecycleRange
 ActorPrincipalLabel
 ActorPrincipalType
 ActorServiceWrongAgent
+ActorPrincipalOperator
+ActorPrincipalService
+ActorBoundOtherAgent
 BasisWrongType
 BasisGenerationBothNull
 BasisDependenciesRange
@@ -456,8 +474,6 @@ DependencyWrongTypeForBaseline
 DependencyBaselineHealthy
 DependencyOperationHealthy
 DependencyAbsentHealthy
-ActorOperatorHealthy
-ActorServiceHealthy
 ActorAgentHealthy
 PriorBaselineAliasHealthy
 `
@@ -496,6 +512,12 @@ TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectExtra
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectEnvelope
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectProtocol
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectSchema
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectEnvelopeDecimal
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectEnvelopeString
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectProtocolDecimal
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectProtocolString
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectSchemaDecimal
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectSchemaString
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectFamilyNonString
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectFamilyLabel
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/SubjectContextNonObject
@@ -580,6 +602,9 @@ TestSyncDAdmissionSQL/Bind/OpenShapeCensus/IssuerLifecycleRange
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorPrincipalLabel
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorPrincipalType
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorServiceWrongAgent
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorPrincipalOperator
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorPrincipalService
+TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorBoundOtherAgent
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/BasisWrongType
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/BasisGenerationBothNull
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/BasisDependenciesRange
@@ -591,8 +616,6 @@ TestSyncDAdmissionSQL/Bind/OpenShapeCensus/DependencyWrongTypeForBaseline
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/DependencyBaselineHealthy
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/DependencyOperationHealthy
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/DependencyAbsentHealthy
-TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorOperatorHealthy
-TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorServiceHealthy
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/ActorAgentHealthy
 TestSyncDAdmissionSQL/Bind/OpenShapeCensus/PriorBaselineAliasHealthy
 `

@@ -13,7 +13,7 @@ func syncDOpenLeaves(runGroup func(string, string, func(syncDBindingFixture, str
 	runGroup("InboundIndependentGenerations", "Different Mismatch ZeroSequence", syncDOpenGenerationLeaves)
 	runGroup("SourceCandidate", "Missing Present Overflow AlreadyUsed AlreadyUsedLegacy JsonNullIssuer DeniedOriginalGrant", syncDOpenSourceLeaves)
 	runGroup("Shape", "OpenDeniedOverShape InboundExtra SourceExtra SourceMissingActor InboundMissingIssuer MarkerWidth EpochRange CounterSyntax CrossedSubjectOperation ActionOperation ActionKind ActorAgent Timestamp IssuerAuthority SourceActorKind SourceSequence WrongBinding Isolation SourceUnsupportedKind", syncDOpenShapeLeaves)
-	runGroup("MutatedOpen", "Account Operation Mode Realm Agent Origin Expected Issuer SourceSequence IssuerNullness AfterImmediate", syncDOpenMutatedLeaves)
+	runGroup("MutatedOpen", "Account Operation Mode ModeNull ModeUnknown Realm Agent Origin Expected Issuer SourceSequence IssuerNullness AfterImmediate", syncDOpenMutatedLeaves)
 	runGroup("SourceOriginWait", "Commit Rollback", func(f syncDBindingFixture, name string) string { return syncDOpenWaitLeaves(f, "source", "gate", name) })
 	runGroup("InboundOriginWait", "Commit Rollback", func(f syncDBindingFixture, name string) string {
 		return syncDOpenWaitLeaves(f, "inbound", "gate", name)
@@ -141,6 +141,8 @@ TestSyncDAdmissionSQL/Bind/Shape/SourceUnsupportedKind
 TestSyncDAdmissionSQL/Bind/MutatedOpen/Account
 TestSyncDAdmissionSQL/Bind/MutatedOpen/Operation
 TestSyncDAdmissionSQL/Bind/MutatedOpen/Mode
+TestSyncDAdmissionSQL/Bind/MutatedOpen/ModeNull
+TestSyncDAdmissionSQL/Bind/MutatedOpen/ModeUnknown
 TestSyncDAdmissionSQL/Bind/MutatedOpen/Realm
 TestSyncDAdmissionSQL/Bind/MutatedOpen/Agent
 TestSyncDAdmissionSQL/Bind/MutatedOpen/Origin

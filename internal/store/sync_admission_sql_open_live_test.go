@@ -12,7 +12,7 @@ const syncDOpenLiveNames = "NullAccount NullRealm NullAgent NullOperation Malfor
 	"MalformedAccount MalformedRealm MalformedAgent ClosedAccount SuspendedAccount MinWriterSchema MinWriterCapability " +
 	"CaptureManifest CaptureCommitment DeletedRealm DeletedAgent ForeignRealm WrongRealm ForeignAgent UnknownAgent " +
 	"RightRevoked RightWrongEpoch RightWrongManifest RightWrongPrincipal RightForeignAccount RightWrongKind " +
-	"SourceRightDisabled SourceCaptureEpoch SourceLifecycleEpoch SourceRestoreMarker CounterForeignEpoch CounterForeignAccount " +
+	"SourceRightDisabled SourcePutOtherPrincipal SourceCaptureEpoch SourceLifecycleEpoch SourceRestoreMarker CounterForeignEpoch CounterForeignAccount " +
 	"CaptureSuspended CaptureForeignAccount ClosedAccountDecoy OrdinaryRowBesideBinding InvalidCapsuleJson OneKeySentinel " +
 	"WrongSentinelClass WrongSentinelObject OtherBackendSentinel IndexedMalformedLabel OccupiedMalformedLabel OccupiedWrongKind " +
 	"OccupiedStaged OccupiedAdmittedWithReference OccupiedTerminalWithoutReceipt"
@@ -47,6 +47,7 @@ TestSyncDAdmissionSQL/Bind/OpenLiveCensus/RightWrongPrincipal
 TestSyncDAdmissionSQL/Bind/OpenLiveCensus/RightForeignAccount
 TestSyncDAdmissionSQL/Bind/OpenLiveCensus/RightWrongKind
 TestSyncDAdmissionSQL/Bind/OpenLiveCensus/SourceRightDisabled
+TestSyncDAdmissionSQL/Bind/OpenLiveCensus/SourcePutOtherPrincipal
 TestSyncDAdmissionSQL/Bind/OpenLiveCensus/SourceCaptureEpoch
 TestSyncDAdmissionSQL/Bind/OpenLiveCensus/SourceLifecycleEpoch
 TestSyncDAdmissionSQL/Bind/OpenLiveCensus/SourceRestoreMarker
@@ -200,6 +201,17 @@ func syncDOpenAuthLeaf(f syncDBindingFixture, in syncDOpenInput, name, site stri
 func syncDOpenSourceLiveLeaf(f syncDBindingFixture, name, site string) bool {
 	in := f.openInput("source")
 	switch name {
+	case "SourcePutOtherPrincipal":
+		// A44 (M2): the session keeps only the source right, and another
+		// principal holds the original writer right at the same fence.
+		f.exec("opening source put of another principal could not drop the other rights", `DELETE FROM sync_writer_capabilities
+			WHERE account_id=$1 AND principal=session_user
+			AND capability IN ('preferences.d.inspect','preferences.d.new','preferences.d.reuse')`, f.account)
+		f.exec("opening source put of another principal could not move the writer right", `UPDATE sync_writer_capabilities SET principal='fixture-peer'
+			WHERE account_id=$1 AND principal=session_user AND capability='preferences.put'`, f.account)
+		f.openRefused(in, "D0001", site)
+		f.controlCount(0, "opening source put of another principal left a control row")
+		return true
 	case "SourceCaptureEpoch":
 		in.incoming["original_capture_epoch"] = "2"
 	case "SourceLifecycleEpoch":

@@ -3,17 +3,23 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // syncDOpenCensusNames are the leaves the census of sync_d_open added
-// (LC-S6D-S0B-OPEN1-CC, rulings A33 and A40). Each passes on the unchanged
-// draft and fails when one conjunct, list element or row lock of the opening
-// routine is removed; the census table names the mutant each one holds.
+// (LC-S6D-S0B-OPEN1-CC, rulings A33 and A40; TimestampStringsOff by A45).
+// Each passes on the draft and fails when one conjunct, list element or row
+// lock of the opening routine is removed or reverted; the census table names
+// the mutant each one holds.
 const syncDOpenCensusNames = "SourceNullIncoming InboundForeignOrigin ContextIncarnationLifecycle " +
 	"ContextIncarnationRestore ContextOriginInstallation ContextOriginReplica ContextOriginLineage " +
 	"ContextOriginSequence RepeatRetained ReentryCapabilityDecoy ReentryPrincipalDecoy ReentryAccountDecoy " +
-	"IndexForeignAccount CollisionForeignReceipt CollisionOtherReceipt RowLocks"
+	"IndexForeignAccount CollisionForeignReceipt CollisionOtherReceipt RowLocks TimestampStringsOff"
 
 const syncDOpenCensusPaths = `
 TestSyncDAdmissionSQL/Bind/OpenCensus/SourceNullIncoming
@@ -32,6 +38,7 @@ TestSyncDAdmissionSQL/Bind/OpenCensus/IndexForeignAccount
 TestSyncDAdmissionSQL/Bind/OpenCensus/CollisionForeignReceipt
 TestSyncDAdmissionSQL/Bind/OpenCensus/CollisionOtherReceipt
 TestSyncDAdmissionSQL/Bind/OpenCensus/RowLocks
+TestSyncDAdmissionSQL/Bind/OpenCensus/TimestampStringsOff
 `
 
 // syncDOpenCensusContext changes exactly one member of the inbound subject's
@@ -113,6 +120,8 @@ func syncDOpenCensusLeaves(f syncDBindingFixture, name string) string {
 		syncDOpenCensusReceiptCollision(f, name)
 	case "RowLocks":
 		syncDOpenCensusRowLocks(f)
+	case "TimestampStringsOff":
+		syncDOpenCensusStringsOff(f)
 	default:
 		return "unknown opening census leaf"
 	}
@@ -210,4 +219,57 @@ func syncDOpenCensusRowLocks(f syncDBindingFixture) {
 		err := f.db.QueryRowContext(ctx, probe.statement, f.account).Scan(&one)
 		syncDAssert(f.t, (probe.locked && syncTestSQLState(err) == "55P03") || (!probe.locked && err == nil && one == 1), probe.failure)
 	}
+}
+
+var errSyncDOpenCensusDriver = errors.New("opening census connection has the wrong driver")
+
+// syncDOpenCensusStringsOff holds the timestamp grammar's dot (A45, n2). A
+// PL/pgSQL expression is parsed when a backend first runs it, under that
+// session's standard_conforming_strings, and the plan is kept for the life of
+// the backend. So the leaf opens a new pool, whose first connection is a backend
+// that has never run sync_d_open, and turns the setting off before the first
+// call. With the dot written as a backslash escape, that parse reads it as any
+// character; written as a bracket expression it stays a literal dot.
+func syncDOpenCensusStringsOff(f syncDBindingFixture) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := f.db.Conn(ctx)
+	syncDAssert(f.t, err == nil, "opening census strings-off configuration connection unavailable")
+	var config *pgx.ConnConfig
+	err = conn.Raw(func(driverConn any) error {
+		pgxConn, ok := driverConn.(*stdlib.Conn)
+		if !ok {
+			return errSyncDOpenCensusDriver
+		}
+		config = pgxConn.Conn().Config()
+		return nil
+	})
+	_ = conn.Close()
+	syncDAssert(f.t, err == nil && config != nil, "opening census strings-off connection configuration unavailable")
+	fresh := stdlib.OpenDB(*config)
+	defer func() { _ = fresh.Close() }()
+	fresh.SetMaxOpenConns(1)
+	tx, err := fresh.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	syncDAssert(f.t, err == nil, "opening census strings-off transaction did not begin")
+	defer func() { _ = tx.Rollback() }()
+	account := f.account + ".fresh"
+	g := syncDBindingFixture{t: f.t, tx: tx, db: fresh, account: account, realm: account + ".realm", agent: account + ".agent"}
+	// The seed runs first, so only sync_d_open and what it calls are parsed
+	// with the setting off.
+	syncDSeed(f.t, tx, "opening census strings-off", g.account, g.realm, g.agent, "")
+	g.exec("opening census strings-off setting failed", "SET LOCAL standard_conforming_strings = off")
+	var setting string
+	var freshPID, leafPID int
+	err = tx.QueryRowContext(ctx, "SELECT current_setting('standard_conforming_strings'), pg_backend_pid()").Scan(&setting, &freshPID)
+	syncDAssert(f.t, err == nil && setting == "off", "opening census strings-off session did not turn the setting off")
+	err = f.tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&leafPID)
+	syncDAssert(f.t, err == nil && leafPID != freshPID, "opening census strings-off session reused the leaf's backend")
+	in := g.openInput("inbound")
+	in.action()["occurred_at"] = "2026-01-01T00:00:00X000000000Z"
+	g.openRefused(in, "D0003", "opening census strings-off character in place of the timestamp dot")
+	g.controlCount(0, "opening census strings-off character in place of the timestamp dot left a control row")
+	in.action()["occurred_at"] = "2026-01-01T00:00:00.000000000Z"
+	got := g.openAccepted(in, "opening census strings-off valid timestamp")
+	g.assertOpenProjection(got, "absent", nil, 0, "opening census strings-off valid timestamp")
+	g.assertOpenCapsule(in, got, false, "opening census strings-off valid timestamp capsule")
 }

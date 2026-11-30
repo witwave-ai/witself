@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs only preflight, require and the completion trigger.
+-- This piece installs preflight, require, the opening routine and the completion trigger.
 -- +goose Up
 -- +goose StatementBegin
 DO $install$
@@ -371,8 +371,8 @@ BEGIN
            NOT expected ?& ARRAY['basis','submitted_generation'] OR
            jsonb_typeof(s) IS DISTINCT FROM 'object' OR
            s - ARRAY['context','envelope_version','family','kind','protocol_version','schema_version'] <> '{}' OR
-           s->'envelope_version' IS DISTINCT FROM '1'::jsonb OR s->'protocol_version' IS DISTINCT FROM '1'::jsonb OR
-           s->'schema_version' IS DISTINCT FROM '1'::jsonb OR
+           (s->'envelope_version')::text IS DISTINCT FROM '1' OR (s->'protocol_version')::text IS DISTINCT FROM '1' OR
+           (s->'schema_version')::text IS DISTINCT FROM '1' OR
            jsonb_typeof(s->'family') IS DISTINCT FROM 'string' OR jsonb_typeof(s->'kind') IS DISTINCT FROM 'string' OR
            (s->>'family') COLLATE "C" !~ label_rx OR (s->>'kind') COLLATE "C" !~ label_rx OR
            jsonb_typeof(c) IS DISTINCT FROM 'object' OR
@@ -389,7 +389,7 @@ BEGIN
            jsonb_typeof(x) IS DISTINCT FROM 'object' OR x - ARRAY['action_id','kind','occurred_at'] <> '{}' OR
            x->'action_id' IS DISTINCT FROM c->'operation_id' OR x->'kind' IS DISTINCT FROM s->'kind' OR
            jsonb_typeof(x->'occurred_at') IS DISTINCT FROM 'string' OR
-           (x->>'occurred_at') COLLATE "C" !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{9}Z$' OR
+           (x->>'occurred_at') COLLATE "C" !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{9}Z$' OR
            x->>'occurred_at' IN ('0001-01-01T00:00:00.000000000Z') THEN
           RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';
         END IF;
@@ -483,7 +483,7 @@ BEGIN
       IF jsonb_typeof(a) IS DISTINCT FROM 'object' OR
          a - ARRAY['principal_kind','principal_id','agent_id','access_profile','policy_revision_id',
            'enrollment_generation_id','grant_id'] <> '{}' OR
-         NOT coalesce(a->>'principal_kind' IN ('agent','operator','service'),false) OR
+         NOT coalesce(a->>'principal_kind' = 'agent',false) OR
          a->'agent_id' IS DISTINCT FROM to_jsonb(agent) OR a->'access_profile' IS DISTINCT FROM '"full"'::jsonb OR
          (a->>'principal_kind' = 'agent' AND a->'principal_id' IS DISTINCT FROM a->'agent_id') THEN
         RAISE EXCEPTION USING ERRCODE='D0003', MESSAGE='sync admission shape';

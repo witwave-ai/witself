@@ -57,6 +57,9 @@ func syncDOpenMutatedLeaves(f syncDBindingFixture, name string) string {
 		altered.op = syncDPeerOp
 	case "Mode":
 		altered.mode = "source"
+	case "ModeUnknown":
+		// A44 (M1): an unknown mode maps to the inspect need, which the inbound capsule satisfies.
+		altered.mode = "x"
 	case "Realm":
 		altered.realm = f.realm + ".changed"
 	case "Agent":
@@ -73,6 +76,10 @@ func syncDOpenMutatedLeaves(f syncDBindingFixture, name string) string {
 	args := altered.args()
 	if name == "IssuerNullness" {
 		args[7] = "null"
+	}
+	if name == "ModeNull" {
+		// A44 (M1): an SQL null mode also maps to the inspect need.
+		args[2] = nil
 	}
 	before := f.openHeldAdvisories("changed-input opening initial lock set unavailable")
 	f.openRefusedArgs(args, "D0001", "changed inputs on the open physical transaction")
