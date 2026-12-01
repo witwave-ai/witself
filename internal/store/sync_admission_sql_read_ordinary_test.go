@@ -293,23 +293,27 @@ func syncDReadOrdinaryLeaves(f syncDBindingFixture, name string) string {
 		f.statement(func() *sql.Row { return f.syncDReadCall(nil) }, "D0002",
 			"OpAdmissionStaged: staged admission_state did not raise D0002")
 	case "OpReceiptRefNull":
-		// Drop the two CHECK constraints that pin receipt_ref alongside
-		// admission_state='terminal', insert the operation at
-		// admission_state='terminal' with receipt_ref NULL. The sync_d_read
-		// guard `op_row.receipt_ref <> op` fires because NULL IS DISTINCT
-		// FROM op is TRUE. No receipt row is needed for this leaf.
+		// A67: only the `op_row.receipt_ref IS DISTINCT FROM op` NULL-safe
+		// guard decides this test. Drop the two CHECKs that pair receipt_ref
+		// with admission_state='terminal' and with receipt_ref=operation_id,
+		// seed the full terminal fixture (operation, verifier history,
+		// receipt, outbox) so every downstream check succeeds, then null the
+		// operation's receipt_ref. With the guard in place, `NULL IS
+		// DISTINCT FROM op` is TRUE and the IF raises D0002. With the guard
+		// removed (verified by the census as R11), the downstream SELECT rec
+		// succeeds, the cross-check passes, the outbox walks, the read
+		// completes — the test fails with its own text.
 		f.bind("inbound")
 		f.exec("OpReceiptRefNull: terminal CHECK drop failed",
 			"ALTER TABLE sync_operations DROP CONSTRAINT sync_operations_check")
 		f.exec("OpReceiptRefNull: receipt_ref CHECK drop failed",
 			"ALTER TABLE sync_operations DROP CONSTRAINT sync_operations_check1")
-		f.exec("OpReceiptRefNull: fixture operation seed failed",
-			`INSERT INTO sync_operations(account_id,operation_id,original_lifecycle_epoch,original_restore_marker,
-			 original_capture_epoch,original_installation,original_replica,original_write_lineage,original_sequence,
-			 operation_kind,envelope_version,schema_version,protocol_version,comparison_key_id,input_commitment,admission_state,receipt_ref)
-			 VALUES ($1,decode($2,'hex'),0,decode($3,'hex'),1,'installation','replica','lineage',9,
-			 'preferences.put',1,1,1,'fixture-comparison',decode(repeat('cc',32),'hex'),'terminal',NULL)`,
-			f.account, syncDOp, syncDMarker)
+		f.seedTerminalOrdinary("OpReceiptRefNull", 1, syncDReadOrdinal1Previous)
+		f.exec("OpReceiptRefNull: sync_operations trigger disable failed",
+			"ALTER TABLE sync_operations DISABLE TRIGGER sync_evidence_immutable")
+		f.exec("OpReceiptRefNull: receipt_ref null failed",
+			`UPDATE sync_operations SET receipt_ref=NULL
+			 WHERE account_id=$1 AND operation_id=decode($2,'hex')`, f.account, syncDOp)
 		f.statement(func() *sql.Row { return f.syncDReadCall(nil) }, "D0002",
 			"OpReceiptRefNull: null receipt_ref did not raise D0002")
 	case "ReceiptMissing":

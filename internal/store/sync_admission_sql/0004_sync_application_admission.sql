@@ -610,7 +610,12 @@ DECLARE
     member_digest text;
     branch_byte text;
     closed boolean;
-    mutable_keys text[] := ARRAY['phase', 'observed', 'history', 'staged', 'reservation'];
+    -- A68: `read_last` (written by sync_d_read in piece 3) and `read_miss`
+    -- (written by sync_d_read in piece 4's reuse branch) are in the mutable
+    -- keys list so a binding that has read can still end: the completion
+    -- trigger's identity guard compares the capsule with its initial form
+    -- stripped of these keys, and a changed immutable key is still refused.
+    mutable_keys text[] := ARRAY['phase', 'observed', 'history', 'staged', 'reservation', 'read_last', 'read_miss'];
 BEGIN
     initial_capsule := NEW.manifest_version::jsonb;
     SELECT b.manifest_version::jsonb INTO c FROM @app@.sync_writer_capabilities AS b
@@ -1008,7 +1013,12 @@ BEGIN
     END IF;
     SELECT o.* INTO op_row FROM @app@.sync_operations AS o
      WHERE o.account_id = account AND o.operation_id = op FOR SHARE;
-    IF NOT FOUND OR op_row.admission_state <> 'terminal' OR op_row.receipt_ref <> op THEN
+    -- A67: receipt_ref is nullable (sync_migrations/0001_sync_schema.sql:40,47);
+    -- `<>` would return NULL for a NULL receipt_ref and IF treats NULL as
+    -- false. IS DISTINCT FROM makes the guard NULL-safe so a terminal row
+    -- with a NULL receipt_ref is caught by this statement.
+    IF NOT FOUND OR op_row.admission_state <> 'terminal'
+       OR op_row.receipt_ref IS DISTINCT FROM op THEN
         RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
     END IF;
     SELECT e.* INTO rec FROM @app@.sync_receipts AS e
@@ -1057,6 +1067,38 @@ BEGIN
     IF outbox.through_ordinal < 1 THEN
         RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
     END IF;
+    -- A66: record `read_last` as soon as the routine has the receipt, the
+    -- pinned verifier row and the one outbox member — before the chain walk
+    -- and the descriptor/commitment comparison. A refused read later in
+    -- this statement rolls the UPDATE back through PL/pgSQL's implicit
+    -- subtransaction of this routine's EXCEPTION block, so the recorded
+    -- locator never outlives a read that failed. Writing read_last before
+    -- the chain walk lets a first read of a receipt on an earlier (not the
+    -- open issuer's) stream succeed: sync_d_check_prefix's own stream
+    -- guard then accepts the recorded read_last.authority_stream.
+    -- A56(3)/A61: the shape is the exact one sync_d_check_prefix's piece-2
+    -- shape guard accepts. A cast to jsonb is applied to
+    -- rec.issuer_authority_epoch because sync_receipts holds it as text
+    -- (sync_migrations/0001_sync_schema.sql:88); the guard requires
+    -- jsonb_typeof(... issuer_authority_epoch) = 'object'.
+    UPDATE @app@.sync_writer_capabilities AS b SET manifest_version =
+        (b.manifest_version::jsonb || pg_catalog.jsonb_build_object(
+            'read_last', pg_catalog.jsonb_build_object(
+                'branch', branch,
+                'issuer_id', rec.issuer_id,
+                'authority_stream', rec.authority_stream,
+                'signing_key_id', rec.signing_key_id,
+                'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
+                'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
+                'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb,
+                'comparison_key_id', storedcompkey,
+                'ordinal', outbox.through_ordinal::text)))::text
+     WHERE b.account_id = account AND b.principal = session_user
+       AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
+       AND NOT b.enabled AND b.revoked_generation = 0;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
     IF outbox.through_ordinal = 1 THEN
         expect_prefix := pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex');
     ELSE
@@ -1079,29 +1121,6 @@ BEGIN
     IF outbox.prefix_members IS DISTINCT FROM descriptor
        OR outbox.prefix_commitment IS DISTINCT FROM computed_prefix THEN
         RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
-    END IF;
-    -- A56(3)/A61: the recorded read_last is written in the exact shape that
-    -- sync_d_check_prefix's piece-2 shape guard accepts. A cast to jsonb is
-    -- applied to rec.issuer_authority_epoch because sync_receipts holds it as
-    -- text in the real schema (sync_migrations/0001_sync_schema.sql:88); the
-    -- guard requires jsonb_typeof(... issuer_authority_epoch) = 'object'.
-    UPDATE @app@.sync_writer_capabilities AS b SET manifest_version =
-        (b.manifest_version::jsonb || pg_catalog.jsonb_build_object(
-            'read_last', pg_catalog.jsonb_build_object(
-                'branch', branch,
-                'issuer_id', rec.issuer_id,
-                'authority_stream', rec.authority_stream,
-                'signing_key_id', rec.signing_key_id,
-                'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
-                'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
-                'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb,
-                'comparison_key_id', storedcompkey,
-                'ordinal', outbox.through_ordinal::text)))::text
-     WHERE b.account_id = account AND b.principal = session_user
-       AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
-       AND NOT b.enabled AND b.revoked_generation = 0;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
     END IF;
     RETURN QUERY SELECT true::boolean, storedcompkey, rec.input_commitment,
         storedbody, storedsig,
