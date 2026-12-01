@@ -374,6 +374,7 @@ func (r *routedRun) finish(look func() os.Signal) int {
 
 func (r *routedRun) fileLedger(summary string) string {
 	var text strings.Builder
+	fmt.Fprintf(&text, "package %s\n", r.pkg)
 	text.WriteString(summary)
 	for _, name := range r.benchmarks {
 		fmt.Fprintf(&text, "benchmark %s: not run\n", safeName(name))

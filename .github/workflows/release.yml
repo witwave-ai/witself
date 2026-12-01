@@ -203,15 +203,26 @@ jobs:
         # migrations behind one advisory lock. Keep a bounded margin for
         # the lock queue even though this suite now has its own runner.
         env:
+          WITSELF_STORE_TEST_LEDGER: ${{ runner.temp }}/go-test-store-ledger.txt
           WITSELF_TEST_REQUIRE_DATABASE: "1"
           WITSELF_TEST_REQUIRE_NODE: "1"
         run: |
+          if ! go build -o "$RUNNER_TEMP/storetest" ./internal/tools/storetest >/dev/null 2>&1; then
+            echo 'store-runner: FAIL build failed' >&2
+            exit 1
+          fi
+          if ! converter="$(go tool -n test2json 2>/dev/null)" || [[ "$converter" != /* || ! -f "$converter" || ! -x "$converter" ]]; then
+            echo 'store-runner: FAIL test2json resolution failed' >&2
+            exit 1
+          fi
           go test ./internal/store/... \
             -race \
             -shuffle=on \
             -timeout=45m \
             -covermode=atomic \
-            -coverprofile="$RUNNER_TEMP/go-coverage-store.out"
+            -coverprofile="$RUNNER_TEMP/go-coverage-store.out" \
+            -exec "\"$RUNNER_TEMP/storetest\" -converter \"$converter\"" || exit $?
+          bash scripts/check-store-ledger.sh "$WITSELF_STORE_TEST_LEDGER"
           go tool cover -func="$RUNNER_TEMP/go-coverage-store.out"
 
       - name: test import peak memory (no race)
@@ -234,7 +245,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: go-coverage-store
-          path: ${{ runner.temp }}/go-coverage-store.out
+          path: |
+            ${{ runner.temp }}/go-coverage-store.out
+            ${{ runner.temp }}/go-test-store-ledger.txt
           if-no-files-found: error
 
   go-infra:

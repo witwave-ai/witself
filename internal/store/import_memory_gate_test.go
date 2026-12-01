@@ -29,8 +29,15 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 	// or a changed command, changes these lines.
 	race := `override CHECK_GO_RACE = exec bash -c 'coverage_dir=; cleanup() { [[ -z $$coverage_dir ]] || rm -rf -- "$$coverage_dir"; }; ` +
 		`interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; ` +
-		`coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; { trap - INT QUIT; exec go test ./... -race -shuffle=on ` +
-		`-timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out"; } <&0 & wait "$$!"'`
+		`coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; ` +
+		`{ trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 || ` +
+		`{ printf "%s\n" "store-runner: FAIL build failed" >&2; exit 1; }; ` +
+		`converter=$$(go tool -n test2json 2>/dev/null); if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; then ` +
+		`printf "%s\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; ` +
+		`export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; ` +
+		`exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out" ` +
+		`-exec "\"$$coverage_dir/storetest\" -converter \"$$converter\""; } <&0 & wait "$$!" || exit $$?; ` +
+		`bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"'`
 	want := append([]string{"override CHECK_GO_STREAM = $(MAKE) check-localcell-stream", race},
 		strings.Split(goPhase+"\t+$(CHECK_GO_STREAM)\n\t$(CHECK_GO_RACE)", "\n")...)
 	named := regexp.MustCompile(`(?m)^.*CHECK_GO_.*$`).FindAllString(text, -1)

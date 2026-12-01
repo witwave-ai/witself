@@ -31,8 +31,16 @@ TODAY = ['\t$(MAKE) check-localcell-stream',
          'interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; '
          'trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; '
          'coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; '
-         '{ trap - INT QUIT; exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic '
-         '-coverprofile="$$coverage_dir/coverage.out"; } <&0 & wait "$$!"\'',
+         '{ trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 '
+         '|| { printf "%s\\n" "store-runner: FAIL build failed" >&2; exit 1; }; '
+         'converter=$$(go tool -n test2json 2>/dev/null); '
+         'if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; '
+         'then printf "%s\\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; '
+         'export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; '
+         'exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic '
+         '-coverprofile="$$coverage_dir/coverage.out" '
+         '-exec "\\"$$coverage_dir/storetest\\" -converter \\"$$converter\\""; } <&0 & wait "$$!" || exit $$?; '
+         'bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"\'',
          '\t$(MAKE) check-infra']
 TRACES = ('CHECK_GATE_', 'CHECK_GO_', 'check-go-phase', 'check-gate.py')
 CALL = 'call scripts/check-gate.py make check-go-phase check-infra'
@@ -55,6 +63,8 @@ case ${0##*/} in
     'vet ./...') name=vet ;;
     'vet -tags signup_b2_acceptance ./cmd/witself/') name=vet-tagged ;;
     'build ./...') name=build ;;
+    'build -o '*'/storetest ./internal/tools/storetest') exit 0 ;;
+    'tool -n test2json') printf '%s\n' "$0"; exit 0 ;;
     'test ./... -race -shuffle=on -timeout='*' -covermode=atomic -coverprofile='*) name=race ;;
     'test ./internal/store -run ^TestImportPeakMemory$ '*) name=proof-import ;;
     'test ./internal/export -run ^TestReadPeakMemory$ '*) name=proof-read ;;
@@ -200,6 +210,7 @@ class Harness:
         scripts.update((name, name) for name in static)
         for name, short in scripts.items():
             (self.tree / 'scripts' / f'{name}.sh').write_text(f'exec {shlex.quote(str(self.standin))} {short}\n')
+        (self.tree / 'scripts' / 'check-store-ledger.sh').write_text('exit 0\n')
         self.prefix = ['conflict-markers', 'test-conflict-markers'] + static + [
             'docs', 'cell-secrets', 'backup-image', 'tidy', 'gofmt', 'vet', 'vet-tagged', 'build']
         self.candidate = '\n'.join(stand_in(lines, str(self.standin)))

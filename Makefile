@@ -434,7 +434,7 @@ override CHECK_GATE_SERIAL = $(if $(CHECK_GATE_OVERLAP),$(CHECK_GATE_NOW),serial
 # The Go phase of check, written once: the serial recipe runs these two lines in
 # place, and the private target check-go-phase runs exactly them.
 override CHECK_GO_STREAM = $(MAKE) check-localcell-stream
-override CHECK_GO_RACE = exec bash -c 'coverage_dir=; cleanup() { [[ -z $$coverage_dir ]] || rm -rf -- "$$coverage_dir"; }; interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; { trap - INT QUIT; exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out"; } <&0 & wait "$$!"'
+override CHECK_GO_RACE = exec bash -c 'coverage_dir=; cleanup() { [[ -z $$coverage_dir ]] || rm -rf -- "$$coverage_dir"; }; interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; { trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 || { printf "%s\n" "store-runner: FAIL build failed" >&2; exit 1; }; converter=$$(go tool -n test2json 2>/dev/null); if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; then printf "%s\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out" -exec "\"$$coverage_dir/storetest\" -converter \"$$converter\""; } <&0 & wait "$$!" || exit $$?; bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"'
 
 check: ## Run the full application gate set (see CLAUDE.md for brochure-only scope)
 	bash scripts/check-conflict-markers.sh
@@ -501,6 +501,7 @@ check-infra: ## Gates for nested Pulumi plus the isolated Cloudflare Workers
 	bash scripts/test-run-store-integration.sh
 	bash scripts/test-memory-load-quality-workflow.sh
 	bash scripts/test-provider-contract-workflow.sh
+	bash scripts/test-check-store-ledger.sh
 	$(MAKE) check-node-selftests
 	bash scripts/test-workflow-runner-labels.sh
 	bash scripts/test-security-scan.sh

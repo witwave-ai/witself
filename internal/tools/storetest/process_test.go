@@ -524,6 +524,9 @@ func TestExecLedger(t *testing.T) {
 	f := newProcessFixture(t)
 	routed := f.pair(t, 0, 0, "ledger run changed package status", "-json", "-shuffle=47")
 	data := string(readProcessFile(t, f.ledger, "runner did not publish the ledger file"))
+	if !strings.HasPrefix(data, "package "+fixtureRoute+"\n") {
+		t.Fatal("file ledger did not begin with the package header")
+	}
 	for _, text := range []string{
 		"store-runner: listed=4 pass=2 skip=2 fail=0 subtests=1 subtest-pass=1 subtest-skip=0 subtest-fail=0",
 		"seed=47", "worker-wall=", "TestDelta: NOT RUN fixture_optional\n",
@@ -543,6 +546,18 @@ func TestExecLedger(t *testing.T) {
 	workerRow := regexp.MustCompile(`(?m)^worker 0: wall=[^ ]+ exit=0 names=TestAlpha,TestBravo,TestDelta,TestEcho$`)
 	if !workerRow.MatchString(data) {
 		t.Fatal("ledger omitted the worker names, wall time or exit status")
+	}
+}
+
+func TestExecLedgerNamesExplicitRoute(t *testing.T) {
+	f := newProcessFixture(t)
+	f.route = "example.com/storefixture/internal/one"
+	const fatal = "file ledger did not name the explicit route only in the file"
+	routed := f.goTest(true, fixtureOne, "-json")
+	data := readProcessFile(t, f.ledger, fatal)
+	header := "package " + f.route + "\n"
+	if !routed.packageStatus(0, f.route) || !bytes.HasPrefix(data, []byte(header)) || routed.hasOutput(header) {
+		t.Fatal(fatal)
 	}
 }
 

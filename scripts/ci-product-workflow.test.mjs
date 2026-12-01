@@ -74,6 +74,39 @@ test('gate and CI main Go tests use the same instrumentation flags', () => {
   }
 });
 
+test('CI and release store tests require accounting and keep store out of the non-store tests', () => {
+  const ledger = '${{ runner.temp }}/go-test-store-ledger.txt';
+  const coverage = '${{ runner.temp }}/go-coverage-store.out';
+  const runner = String.raw` -exec "\"$RUNNER_TEMP/storetest\" -converter \"$converter\""`;
+  const ledgerCheck = 'bash scripts/check-store-ledger.sh "$WITSELF_STORE_TEST_LEDGER"';
+  const nonStoreSelection = 'go list ./... | grep -vE \'/internal/store(/|$)\' > "$RUNNER_TEMP/go-test-packages.txt"';
+
+  for (const file of ['ci.yml', 'release.yml']) {
+    const job = workflows[file].jobs['go-store'];
+    const step = job?.steps.find(step => step.name === 'test store');
+    const label = `${file} go-store`;
+    const run = step?.run ?? '';
+    assert.ok(run.includes('go build -o "$RUNNER_TEMP/storetest" ./internal/tools/storetest'),
+      `${label} must build the store runner`);
+    assert.ok(run.includes('converter="$(go tool -n test2json 2>/dev/null)"'),
+      `${label} must resolve test2json before running the store tests`);
+    const lines = run.replace(/\\\r?\n[ \t]*/g, '').split(/\r?\n/);
+    const testIndex = lines.findIndex(line => line.startsWith('go test ./internal/store/... '));
+    const command = lines[testIndex] ?? '';
+    assert.ok(command.includes(' -exec '), `${label} must use -exec for the store tests`);
+    assert.ok(command.includes(' -converter '), `${label} must pass -converter to the store runner`);
+    assert.ok(command.includes(runner), `${label} must use the built runner and resolved converter`);
+    assert.ok(step.env?.WITSELF_STORE_TEST_LEDGER === ledger, `${label} must set the store ledger variable`);
+    assert.ok(lines[testIndex + 1] === ledgerCheck, `${label} must check the store ledger after the tests`);
+
+    const upload = job.steps.find(step => step.name === 'Upload Go store coverage');
+    const paths = upload?.with?.path?.trim().split(/\r?\n/) ?? [];
+    assert.ok(paths.includes(ledger) && paths.includes(coverage), `${label} must upload the coverage and ledger`);
+    const rest = workflows[file].jobs['go-rest']?.steps.find(step => step.name === 'test non-store');
+    assert.ok(rest?.run.includes(nonStoreSelection), `${file} go-rest must exclude the store package`);
+  }
+});
+
 test('database-backed workflow env maps require package databases', () => {
   for (const file of databaseWorkflows) {
     for (const [id, job] of Object.entries(workflows[file].jobs)) {
