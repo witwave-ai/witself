@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -79,6 +81,66 @@ func TestStorePlanMedianWeight(t *testing.T) {
 			checkStoreNames(t, "slot 1 using the nonexclusive median", plan.slot(1).names(), "TestMMissing", "TestAMid")
 		})
 	}
+}
+
+func TestStorePlanFallbackWeight(t *testing.T) {
+	const captureMixMatrixWeight = 12000
+	for _, tc := range []struct {
+		name  string
+		known []int
+		want  int
+	}{
+		{name: "odd", known: []int{2000, captureMixMatrixWeight, 6000}, want: 6000},
+		{name: "even", known: []int{2000, captureMixMatrixWeight, 4000, 6000}, want: 5000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fallbackStoreWeight(tc.known); got != tc.want {
+				t.Errorf("fallback weight = %d ms, want %d ms", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("pinned", func(t *testing.T) {
+		names := []string{"TestCaptureMixMatrix", "TestALight", "TestMMissing", "TestZMeasured"}
+		weights := map[string]int{
+			"TestCaptureMixMatrix": captureMixMatrixWeight,
+			"TestALight":           2000,
+			"TestZMeasured":        6000,
+		}
+		pin := inventoryEntry{name: "TestCaptureMixMatrix"}
+		plan := requireStorePlan(t, names, 2, nil, pin, weights)
+		checkStoreNames(t, "slot 1 using the median that includes the pin's weight",
+			plan.slot(1).names(), "TestMMissing", "TestZMeasured")
+	})
+}
+
+func TestStorePlanWeightListsAreImmutable(t *testing.T) {
+	names := []string{"TestMeasured", "TestMissing"}
+	weights := map[string]int{"TestMeasured": 1000, "TestUnlisted": 2000}
+	plan := requireStorePlan(t, names, 2, nil, inventoryEntry{}, weights)
+	missing, ignored := plan.missingWeights(), plan.ignoredWeights()
+	checkStoreNames(t, "missing weights", missing, "TestMissing")
+	checkStoreNames(t, "ignored weights", ignored, "TestUnlisted")
+	if t.Failed() {
+		return
+	}
+	missing[0] = "TestChangedMissing"
+	ignored[0] = "TestChangedIgnored"
+	checkStoreNames(t, "missing weights after editing the returned slice", plan.missingWeights(), "TestMissing")
+	checkStoreNames(t, "ignored weights after editing the returned slice", plan.ignoredWeights(), "TestUnlisted")
+}
+
+func TestStorePlanRejectsSlotWeightOverflow(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("slot weight overflow fixture requires 64-bit int weights")
+	}
+	names := []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestF"}
+	weights := make(map[string]int, len(names))
+	for _, name := range names {
+		weights[name] = math.MaxInt
+	}
+	_, err := buildStorePlan(names, 2, nil, inventoryEntry{}, weights)
+	wantError(t, err, "store-runner: FAIL invalid worker plan: slot 0 weight overflow")
 }
 
 func TestStorePlanMeasuredWeightFloor(t *testing.T) {
