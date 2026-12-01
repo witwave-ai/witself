@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs preflight, require, the opening routine, the context routine and the completion trigger.
+-- This piece installs preflight, require, the opening routine, the context routine, the prefix helper and the completion trigger.
 -- +goose Up
 -- +goose StatementBegin
 DO $install$
@@ -858,6 +858,112 @@ EXCEPTION WHEN data_exception THEN
     RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
 END
 $body$;
+$ddl$,
+$ddl$
+CREATE FUNCTION @app@.sync_d_check_prefix(account text, op bytea, physical_tx bigint,
+                                          backend_pid integer, stream text, at_ordinal bigint)
+RETURNS bytea LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
+AS $body$
+DECLARE
+    c jsonb; cur bigint := 1;
+    prev_prefix bytea := pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex');
+    member @app@.sync_publication_outbox%ROWTYPE;
+    expected_prefix bytea; descriptor_prev bytea; bound_stream text;
+BEGIN
+    c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+    -- A56(3): sync_d_check_prefix reads the capsule's mutable key `read_last`,
+    -- which has no writer until piece 3 (sync_d_read). Refuse a value that is
+    -- not of the exact shape the writer will produce, with the integrity
+    -- SQLSTATE of this cut family (D0003). The guard is nested so the leftmost
+    -- branch (type = object) runs alone before any operator that would raise
+    -- on a scalar (e.g. `jsonb - text[]`): PL/pgSQL short-circuits OR today,
+    -- but the nesting makes that true regardless of planner choice. Each
+    -- scalar kind (string, number, boolean, null, array) is explicitly
+    -- surfaced as D0003 by its own test leaf.
+    IF (c->'read_last') IS NOT NULL THEN
+        IF pg_catalog.jsonb_typeof(c->'read_last') IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        IF NOT ((c->'read_last') ?& ARRAY['branch', 'issuer_id', 'authority_stream', 'signing_key_id',
+                                           'issuer_lifecycle_epoch', 'issuer_restore_marker',
+                                           'issuer_authority_epoch', 'comparison_key_id', 'ordinal'])
+           OR (c->'read_last') - ARRAY['branch', 'issuer_id', 'authority_stream', 'signing_key_id',
+                                        'issuer_lifecycle_epoch', 'issuer_restore_marker',
+                                        'issuer_authority_epoch', 'comparison_key_id', 'ordinal']
+                <> '{}'::jsonb
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,branch}') IS DISTINCT FROM 'string'
+           OR (c#>>'{read_last,branch}') NOT IN ('ordinary', 'reuse')
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,issuer_id}') IS DISTINCT FROM 'string'
+           OR (c#>>'{read_last,issuer_id}') = ''
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,authority_stream}') IS DISTINCT FROM 'string'
+           OR (c#>>'{read_last,authority_stream}') = ''
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,signing_key_id}') IS DISTINCT FROM 'string'
+           OR (c#>>'{read_last,signing_key_id}') = ''
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,issuer_lifecycle_epoch}') IS DISTINCT FROM 'string'
+           OR (c#>>'{read_last,issuer_lifecycle_epoch}') COLLATE pg_catalog."C" !~ '^(0|[1-9][0-9]{0,18})$'
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,issuer_restore_marker}') IS DISTINCT FROM 'string'
+           OR (c#>>'{read_last,issuer_restore_marker}') COLLATE pg_catalog."C" !~ '^[0-9a-f]{32}$'
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,issuer_authority_epoch}') IS DISTINCT FROM 'object'
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,comparison_key_id}') IS DISTINCT FROM 'string'
+           OR (c#>>'{read_last,comparison_key_id}') = ''
+           OR pg_catalog.jsonb_typeof(c#>'{read_last,ordinal}') IS DISTINCT FROM 'string'
+           OR (c#>>'{read_last,ordinal}') COLLATE pg_catalog."C" !~ '^[1-9][0-9]{0,18}$' THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+    END IF;
+    bound_stream := NULL;
+    IF (c->'read_last') IS NOT NULL THEN
+        bound_stream := c#>>'{read_last,authority_stream}';
+    END IF;
+    -- A51/A56: stream must be either the open issuer's stream OR the
+    -- read_last stream. This is a check of locally held links at the
+    -- statement's snapshot, never a proof of durability.
+    -- The outbox rows are not row-locked: the predecessor tail is pinned
+    -- by the one receipt FK the member row depends on, and the stream-
+    -- binding check restricts the walk to the reachable streams.
+    IF stream IS NULL
+       OR NOT (stream = (c#>>'{issuer,authority_stream}')
+            OR (bound_stream IS NOT NULL AND stream = bound_stream)) THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    IF at_ordinal IS NULL OR at_ordinal < 0 THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    IF at_ordinal = 0 THEN
+        RETURN prev_prefix;
+    END IF;
+    WHILE cur <= at_ordinal LOOP
+        SELECT p.* INTO member FROM @app@.sync_publication_outbox AS p
+         WHERE p.account_id = account AND p.issuer_stream = stream
+           AND p.through_ordinal = cur;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+        END IF;
+        IF pg_catalog.octet_length(member.prefix_members) < 32 + 2 + 16 + 32 + 32 THEN
+            RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+        END IF;
+        descriptor_prev := pg_catalog.substr(member.prefix_members, 3, 32);
+        IF descriptor_prev IS DISTINCT FROM prev_prefix THEN
+            RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+        END IF;
+        expected_prefix := pg_catalog.sha256(
+            pg_catalog.convert_to('witself.sync.receipt-prefix.v1', 'UTF8') || pg_catalog.decode('00', 'hex')
+            || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(account, 'UTF8'))::bigint)
+            || pg_catalog.convert_to(account, 'UTF8')
+            || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(stream, 'UTF8'))::bigint)
+            || pg_catalog.convert_to(stream, 'UTF8')
+            || pg_catalog.int8send(cur) || member.prefix_members);
+        IF expected_prefix IS DISTINCT FROM member.prefix_commitment THEN
+            RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+        END IF;
+        prev_prefix := member.prefix_commitment;
+        cur := cur + 1;
+    END LOOP;
+    RETURN prev_prefix;
+EXCEPTION WHEN data_exception THEN
+    RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+END
+$body$;
 $ddl$
     ] LOOP
         EXECUTE pg_catalog.replace(ddl, '@app@', pg_catalog.quote_ident(app));
@@ -867,6 +973,7 @@ $ddl$
         'sync_d_require(text,bytea,bigint,integer,text)',
         'sync_d_open(text,bytea,text,text,text,jsonb,jsonb,jsonb)',
         'sync_d_context(text,bytea,bigint,integer,text,text)',
+        'sync_d_check_prefix(text,bytea,bigint,integer,text,bigint)',
         'sync_d_binding_end_fn()'
     ] LOOP
         ddl := pg_catalog.format('%I.%s', app, item);

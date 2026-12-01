@@ -131,15 +131,59 @@ func syncDReadParent(t *testing.T) {
 		})
 	}
 	runGroup("Context", syncDReadContextNames, syncDReadContextLeaves)
+	runGroup("Prefix", syncDReadPrefixNames, syncDReadPrefixLeaves)
 	var got []string
 	for path := range visited {
 		got = append(got, path)
 	}
 	slices.Sort(got)
-	want := strings.Fields(syncDReadFoundationPaths)
+	want := strings.Fields(syncDReadFoundationPaths + syncDReadPrefixPathsForReadParent)
 	slices.Sort(want)
 	syncDAssert(t, slices.Equal(got, want), "sync_d_context leaf census mismatch")
 }
+
+// syncDReadPrefixPathsForReadParent is the prefix-only subset of
+// syncDReadPrefixPaths: it drops the single Bind/SecondAccountSameTx leaf that
+// belongs under Bind, not Read. Keeping the two subsets side by side means
+// the Read parent census and the Bind parent census each match their own
+// visited sets.
+const syncDReadPrefixPathsForReadParent = `
+TestSyncDAdmissionSQL/Read/Prefix/Zero
+TestSyncDAdmissionSQL/Read/Prefix/ZeroWithoutReadLast
+TestSyncDAdmissionSQL/Read/Prefix/TailAtOrdinalTwo
+TestSyncDAdmissionSQL/Read/Prefix/BrokenLink
+TestSyncDAdmissionSQL/Read/Prefix/MissingRowInTail
+TestSyncDAdmissionSQL/Read/Prefix/StoredDigestMismatch
+TestSyncDAdmissionSQL/Read/Prefix/ShortPrefixMembers
+TestSyncDAdmissionSQL/Read/Prefix/UsesStoredDigestNotMembers
+TestSyncDAdmissionSQL/Read/Prefix/UnboundStream
+TestSyncDAdmissionSQL/Read/Prefix/NullStream
+TestSyncDAdmissionSQL/Read/Prefix/NullOrdinal
+TestSyncDAdmissionSQL/Read/Prefix/NegativeOrdinal
+TestSyncDAdmissionSQL/Read/Prefix/OutboxOtherAccount
+TestSyncDAdmissionSQL/Read/Prefix/OutboxOtherStream
+TestSyncDAdmissionSQL/Read/Prefix/OutboxOtherOrdinal
+TestSyncDAdmissionSQL/Read/Prefix/BoundByReadLast
+TestSyncDAdmissionSQL/Read/Prefix/BoundByIssuerWithoutReadLast
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastNonObject
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastExtraKey
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastMissingBranch
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastMissingAuthorityStream
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastBranchUnknown
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastBranchNonString
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastIssuerIdEmpty
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastAuthorityStreamEmpty
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastSigningKeyEmpty
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastLifecycleBadGrammar
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastLifecycleTypeDigits
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastRestoreMarkerBadHex
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastRestoreMarkerTypeDigits
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastAuthorityEpochNonObject
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastComparisonKeyEmpty
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastOrdinalBadGrammar
+TestSyncDAdmissionSQL/Read/Prefix/ReadLastOrdinalTypeDigits
+TestSyncDAdmissionSQL/Read/Prefix/CastFailure
+TestSyncDAdmissionSQL/Read/Prefix/NoRequire`
 
 // syncDReadContextNames lists every Context leaf by its short name. Every
 // listed name has exactly one case in syncDReadContextLeaves below; the

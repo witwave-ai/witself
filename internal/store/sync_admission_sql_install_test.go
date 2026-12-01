@@ -180,6 +180,7 @@ WITH routines AS (
            'TABLE(physical_tx bigint, backend_pid integer, disposition text, original jsonb, candidate_sequence bigint)')
       AND (p.proname <> 'sync_d_context' OR pg_get_function_result(p.oid) =
            'TABLE(original_present boolean, issuer_present boolean)')
+      AND (p.proname <> 'sync_d_check_prefix' OR pg_get_function_result(p.oid) = 'bytea')
       AND p.proconfig = ARRAY['search_path=pg_catalog, ' || quote_ident(p.nspname) || ', pg_temp']
       AND p.proacl IS NOT NULL AND has_function_privilege(p.proowner, p.oid, 'EXECUTE')
       AND NOT EXISTS (SELECT FROM aclexplode(p.proacl) x WHERE x.grantee <> p.proowner)
@@ -188,6 +189,7 @@ WITH routines AS (
           ('sync_d_require', 'text, bytea, bigint, integer, text', 'jsonb'),
           ('sync_d_open', 'text, bytea, text, text, text, jsonb, jsonb, jsonb', 'record'),
           ('sync_d_context', 'text, bytea, bigint, integer, text, text', 'record'),
+          ('sync_d_check_prefix', 'text, bytea, bigint, integer, text, bigint', 'bytea'),
           ('sync_d_binding_end_fn', '', 'trigger'))
 ), trig AS (
     SELECT t.* FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
@@ -196,7 +198,7 @@ WITH routines AS (
       AND c.relname = 'sync_writer_capabilities'
 )
 SELECT CASE WHEN $2 THEN
-    (SELECT count(*) FROM routines) = 5 AND (SELECT count(*) FROM checked) = 5
+    (SELECT count(*) FROM routines) = 6 AND (SELECT count(*) FROM checked) = 6
     AND (SELECT count(*) FROM trig) = 1 AND EXISTS (
         SELECT FROM trig t JOIN routines p ON p.oid = t.tgfoid
         WHERE p.proname = 'sync_d_binding_end_fn' AND t.tgtype = 5 AND t.tgconstraint <> 0
@@ -378,7 +380,7 @@ func syncDPrincipalInstallationLeaves(t *testing.T, db *sql.DB, schema, outsider
 		_, err = tx.ExecContext(t.Context(), draft)
 		syncDAssert(t, err == nil, "binding installation refused an installer other than the canonical owner")
 		var owned bool
-		err = tx.QueryRowContext(t.Context(), `SELECT count(*) = 5 AND bool_and(pg_get_userbyid(p.proowner) = 'witself_sync_owner')
+		err = tx.QueryRowContext(t.Context(), `SELECT count(*) = 6 AND bool_and(pg_get_userbyid(p.proowner) = 'witself_sync_owner')
 			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 			WHERE n.nspname = $1 AND left(p.proname, 7) = 'sync_d_'`, schema).Scan(&owned)
 		syncDAssert(t, err == nil && owned, "binding installation by another installer left a routine with another owner")

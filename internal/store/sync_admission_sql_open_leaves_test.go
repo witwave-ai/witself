@@ -51,6 +51,7 @@ func syncDOpenLeaves(runGroup func(string, string, func(syncDBindingFixture, str
 	syncDOpenStandalone(t, db, leaf, "FirstOpenUnderSavepoint", syncDOpenSavepointLeaves)
 	syncDOpenStandalone(t, db, leaf, "RollbackToStillOpen", syncDOpenSavepointLeaves)
 	syncDOpenStandalone(t, db, leaf, "ReleaseThenOpen", syncDOpenSavepointLeaves)
+	syncDOpenStandalone(t, db, leaf, "SecondAccountSameTx", syncDBindSecondAccountSameTx)
 }
 
 func syncDOpenStandalone(t *testing.T, db *sql.DB, leaf func(*testing.T, string, func(*testing.T)), name string,
@@ -242,4 +243,5 @@ TestSyncDAdmissionSQL/Bind/RepeatSource
 TestSyncDAdmissionSQL/Bind/FirstOpenUnderSavepoint
 TestSyncDAdmissionSQL/Bind/RollbackToStillOpen
 TestSyncDAdmissionSQL/Bind/ReleaseThenOpen
+TestSyncDAdmissionSQL/Bind/SecondAccountSameTx
 `
