@@ -114,6 +114,26 @@ func TestStorePlanFallbackWeight(t *testing.T) {
 	})
 }
 
+func TestStorePlanUnmeasuredPinUsesMedianWeight(t *testing.T) {
+	names := []string{"TestPin", "TestA", "TestB", "TestC"}
+	weights := map[string]int{"TestA": 2000, "TestB": 1500, "TestC": 1000}
+	planned := requireStorePlan(t, names, 2, nil, inventoryEntry{name: "TestPin"}, weights)
+	checkStoreNames(t, "slot 0 with an unmeasured pin", planned.slot(0).names(), "TestPin", "TestB")
+}
+
+func TestStorePlanFallbackWeightMinimumIsOneSecond(t *testing.T) {
+	if got := fallbackStoreWeight([]int{1500, 0}); got != 1000 {
+		t.Errorf("fallback for weights 1500 and 0 = %d ms, want 1000 ms", got)
+	}
+}
+
+func TestStorePlanEvenMedianAvoidsOverflow(t *testing.T) {
+	names := []string{"TestA", "TestB", "TestC"}
+	weights := map[string]int{"TestB": math.MaxInt - 1, "TestC": math.MaxInt - 1}
+	planned := requireStorePlan(t, names, 2, nil, inventoryEntry{}, weights)
+	checkStoreNames(t, "slot 0 with large median inputs", planned.slot(0).names(), "TestA", "TestC")
+}
+
 func TestStorePlanWeightListsAreImmutable(t *testing.T) {
 	names := []string{"TestMeasured", "TestMissing"}
 	weights := map[string]int{"TestMeasured": 1000, "TestUnlisted": 2000}
@@ -183,6 +203,17 @@ func TestStorePlanInvalid(t *testing.T) {
 			wantError(t, err, "store-runner: FAIL "+tc.want)
 		})
 	}
+}
+
+func TestStorePlanRejectsNegativeWorkerCount(t *testing.T) {
+	const want = "store-runner: FAIL invalid worker count"
+	defer func() {
+		if failure := recover(); failure != nil {
+			t.Errorf("plan with -1 workers panicked: %v, want error %q", failure, want)
+		}
+	}()
+	_, err := plan([]string{"TestA"}, -1)
+	wantError(t, err, want)
 }
 
 func TestStorePlanSingleWorker(t *testing.T) {

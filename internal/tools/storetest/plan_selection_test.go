@@ -41,6 +41,21 @@ func TestStorePlanUsesEmbeddedWeights(t *testing.T) {
 	})
 }
 
+func TestStorePlanReturnsEmbeddedWeightsError(t *testing.T) {
+	names := storeTestNames(t)
+	original := storeWeightsData
+	t.Cleanup(func() { storeWeightsData = original })
+	storeWeightsData = "TestMalformed\tnonnumeric\n"
+
+	const want = "store-runner: FAIL invalid measured weight on line 1"
+	for workers := 2; workers <= 4; workers++ {
+		planned, err := plan(names, workers)
+		if err == nil || err.Error() != want || planned.workers() != 0 {
+			t.Errorf("plan with %d workers returned %d slots and error %v, want zero slots and error %q", workers, planned.workers(), err, want)
+		}
+	}
+}
+
 func TestStorePlanCompilesEverySlot(t *testing.T) {
 	names := []string{"TestA", "TestAB", "TestB", "FuzzVector", "ExampleOne", "TestC", "TestD", "TestE"}
 	for _, workers := range []int{3, 4} {
