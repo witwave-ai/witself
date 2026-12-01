@@ -56,13 +56,20 @@ TestSyncDAdmissionSQL/Read/Context/IssuerLifecycleNull
 TestSyncDAdmissionSQL/Read/Context/IssuerMarkerNull
 TestSyncDAdmissionSQL/Read/Context/MalformedTarget
 TestSyncDAdmissionSQL/Read/Context/ModePeekMissing
+TestSyncDAdmissionSQL/Read/Context/ModePeekRevokedFilter
 TestSyncDAdmissionSQL/Read/Context/OriginalAbsent
 TestSyncDAdmissionSQL/Read/Context/ReadMissComparisonKeyNonString
+TestSyncDAdmissionSQL/Read/Context/ReadMissConflictBadHex
+TestSyncDAdmissionSQL/Read/Context/ReadMissConflictShortHex
+TestSyncDAdmissionSQL/Read/Context/ReadMissConflictTypeDigits64
 TestSyncDAdmissionSQL/Read/Context/ReadMissCorrupt
 TestSyncDAdmissionSQL/Read/Context/ReadMissExtraKey
 TestSyncDAdmissionSQL/Read/Context/ReadMissMissingKey
 TestSyncDAdmissionSQL/Read/Context/ReadMissNonObject
 TestSyncDAdmissionSQL/Read/Context/ReadMissNonString
+TestSyncDAdmissionSQL/Read/Context/ReadMissOriginalInputBadHex
+TestSyncDAdmissionSQL/Read/Context/ReadMissOriginalInputShortHex
+TestSyncDAdmissionSQL/Read/Context/ReadMissOriginalInputTypeDigits64
 TestSyncDAdmissionSQL/Read/Context/SourceIssuerTrue
 TestSyncDAdmissionSQL/Read/Context/SourceOriginalPresent
 TestSyncDAdmissionSQL/Read/Context/TerminalNoMissDenied
@@ -137,7 +144,7 @@ func syncDReadParent(t *testing.T) {
 // syncDReadContextNames lists every Context leaf by its short name. Every
 // listed name has exactly one case in syncDReadContextLeaves below; the
 // expected-visited set above matches this list joined under Context/.
-const syncDReadContextNames = `Absent AccountSpecificPeek AmbiguousOriginal AmbiguousIssuer BothPresent BranchAbsentNew BranchPhaseInitial BranchTerminalReuse CastFailure DispositionTerminalOnly DispositionUnknown EnabledFilter ForeignPrincipalPeek IncarnationAccountFilter IncarnationLifecycleFilter IncarnationRestoreMarker IncomingLifecycleNull IncomingMarkerNull IssuerIncarnationAccount IssuerIncarnationLifecycle IssuerIncarnationMarker IssuerLifecycleNull IssuerMarkerNull MalformedTarget ModePeekMissing OriginalAbsent ReadMissComparisonKeyNonString ReadMissCorrupt ReadMissExtraKey ReadMissMissingKey ReadMissNonObject ReadMissNonString SourceIssuerTrue SourceOriginalPresent TerminalNoMissDenied TerminalWithPhaseObserved WrongAgent WrongRealm`
+const syncDReadContextNames = `Absent AccountSpecificPeek AmbiguousOriginal AmbiguousIssuer BothPresent BranchAbsentNew BranchPhaseInitial BranchTerminalReuse CastFailure DispositionTerminalOnly DispositionUnknown EnabledFilter ForeignPrincipalPeek IncarnationAccountFilter IncarnationLifecycleFilter IncarnationRestoreMarker IncomingLifecycleNull IncomingMarkerNull IssuerIncarnationAccount IssuerIncarnationLifecycle IssuerIncarnationMarker IssuerLifecycleNull IssuerMarkerNull MalformedTarget ModePeekMissing ModePeekRevokedFilter OriginalAbsent ReadMissComparisonKeyNonString ReadMissConflictBadHex ReadMissConflictShortHex ReadMissConflictTypeDigits64 ReadMissCorrupt ReadMissExtraKey ReadMissMissingKey ReadMissNonObject ReadMissNonString ReadMissOriginalInputBadHex ReadMissOriginalInputShortHex ReadMissOriginalInputTypeDigits64 SourceIssuerTrue SourceOriginalPresent TerminalNoMissDenied TerminalWithPhaseObserved WrongAgent WrongRealm`
 
 // matchingIncoming patches the capsule's incoming object to point at the
 // fixture's seeded incarnation (lifecycle_epoch=0, restore_marker=syncDMarker),
@@ -514,69 +521,21 @@ func syncDReadContextLeaves(f syncDBindingFixture, name string) string {
 		f.nonMatchingIncoming("AccountSpecificPeek: incoming patch failed")
 		f.syncDContextExpect(f.realm, f.agent, false, true, "sync_d_context AccountSpecificPeek")
 		return ""
-	case "ReadMissCorrupt":
-		// read_miss present but comparison_key_id is the empty string (an
-		// identifier the writer never produces). The integrity SQLSTATE
-		// D0003 of this cut family refuses it per A56(3). incoming is
-		// well-formed so the capsule-incoming D0003 guard stays quiet and
-		// the kill pins to the read_miss shape site alone.
+	case "ModePeekRevokedFilter":
+		// A58/A59 (B4): the mode peek's `b.revoked_generation = 0` filter.
+		// Role-free run with revoked_generation = 1 on our own control row:
+		// the peek refuses mode=NULL → D0001. Removing the peek filter
+		// alone leaves sync_d_require's own `AND b.revoked_generation = 0`
+		// at :181 and sync_d_preflight's at :133 to refuse, so the Fix
+		// pass 2 chain probe (run separately in the manifest) confirms
+		// the full chain. See the chain-probe script in point 2.
 		f.bind("inbound")
-		f.nonMatchingIncoming("ReadMissCorrupt: incoming patch failed")
-		f.patch("ReadMissCorrupt: disposition patch failed", `{"disposition":"terminal"}`)
-		f.patch("ReadMissCorrupt: corrupt read_miss patch failed",
-			`{"read_miss":{"conflict":"`+strings.Repeat("ab", 32)+
-				`","original_input":"`+strings.Repeat("cd", 32)+
-				`","comparison_key_id":""}}`)
-		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0003",
-			"ReadMissCorrupt: empty comparison_key_id did not raise D0003")
-		return ""
-	case "ReadMissMissingKey":
-		// read_miss missing the comparison_key_id: A56(3) refuses D0003.
-		f.bind("inbound")
-		f.nonMatchingIncoming("ReadMissMissingKey: incoming patch failed")
-		f.patch("ReadMissMissingKey: disposition patch failed", `{"disposition":"terminal"}`)
-		f.patch("ReadMissMissingKey: missing-key read_miss patch failed",
-			`{"read_miss":{"conflict":"`+strings.Repeat("ab", 32)+
-				`","original_input":"`+strings.Repeat("cd", 32)+`"}}`)
-		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0003",
-			"ReadMissMissingKey: missing comparison_key_id did not raise D0003")
-		return ""
-	case "ReadMissExtraKey":
-		// read_miss has an extra unknown key: A56(3) refuses D0003.
-		f.bind("inbound")
-		f.nonMatchingIncoming("ReadMissExtraKey: incoming patch failed")
-		f.patch("ReadMissExtraKey: disposition patch failed", `{"disposition":"terminal"}`)
-		f.patch("ReadMissExtraKey: extra-key read_miss patch failed",
-			`{"read_miss":{"conflict":"`+strings.Repeat("ab", 32)+
-				`","original_input":"`+strings.Repeat("cd", 32)+
-				`","comparison_key_id":"ck-v1","extra":"x"}}`)
-		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0003",
-			"ReadMissExtraKey: extra key did not raise D0003")
-		return ""
-	case "ReadMissNonString":
-		// conflict is a number, not a string: A56(3) refuses D0003.
-		f.bind("inbound")
-		f.nonMatchingIncoming("ReadMissNonString: incoming patch failed")
-		f.patch("ReadMissNonString: disposition patch failed", `{"disposition":"terminal"}`)
-		f.patch("ReadMissNonString: non-string read_miss patch failed",
-			`{"read_miss":{"conflict":1,"original_input":"`+strings.Repeat("cd", 32)+
-				`","comparison_key_id":"ck-v1"}}`)
-		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0003",
-			"ReadMissNonString: non-string conflict did not raise D0003")
-		return ""
-	case "ReadMissComparisonKeyNonString":
-		// comparison_key_id is a number, not a string: the string-type
-		// guard catches it, pinning the C11 mutant site that the other
-		// read_miss leaves do not uniquely cover.
-		f.bind("inbound")
-		f.nonMatchingIncoming("ReadMissComparisonKeyNonString: incoming patch failed")
-		f.patch("ReadMissComparisonKeyNonString: disposition patch failed", `{"disposition":"terminal"}`)
-		f.patch("ReadMissComparisonKeyNonString: non-string ck_id read_miss patch failed",
-			`{"read_miss":{"conflict":"`+strings.Repeat("ab", 32)+
-				`","original_input":"`+strings.Repeat("cd", 32)+
-				`","comparison_key_id":7}}`)
-		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0003",
-			"ReadMissComparisonKeyNonString: non-string comparison_key_id did not raise D0003")
+		f.nonMatchingIncoming("ModePeekRevokedFilter: incoming patch failed")
+		f.exec("ModePeekRevokedFilter: revoked_generation bump failed",
+			`UPDATE sync_writer_capabilities SET revoked_generation = 1
+			 WHERE account_id = $1 AND principal = session_user AND capability LIKE '$d/open/%'`, f.account)
+		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0001",
+			"ModePeekRevokedFilter: revoked control row did not refuse")
 		return ""
 	case "EnabledFilter":
 		// The mode peek filters NOT b.enabled; if the control row is enabled
@@ -638,15 +597,6 @@ func syncDReadContextLeaves(f syncDBindingFixture, name string) string {
 		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0001",
 			"DispositionTerminalOnly: absent+initial with read_miss did not require preferences.d.new")
 		return ""
-	case "ReadMissNonObject":
-		// read_miss is a bare JSON string, not an object: the
-		// jsonb_typeof-object check raises D0003. Pins C07b.
-		f.bind("inbound")
-		f.nonMatchingIncoming("ReadMissNonObject: incoming patch failed")
-		f.patch("ReadMissNonObject: read_miss patch failed", `{"read_miss":"nope"}`)
-		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0003",
-			"ReadMissNonObject: non-object read_miss did not raise D0003")
-		return ""
 	case "CastFailure":
 		// Patch incoming.original_restore_marker to a non-hex string. The
 		// decode('..', 'hex') inside sync_d_context raises a data_exception,
@@ -669,6 +619,9 @@ func syncDReadContextLeaves(f syncDBindingFixture, name string) string {
 		f.statement(func() *sql.Row { return f.syncDContextCall(f.realm, f.agent) }, "D0001",
 			"ModePeekMissing: absent control row did not refuse")
 		return ""
+	}
+	if handled, want := syncDReadContextReadMissLeaves(f, name); handled {
+		return want
 	}
 	f.t.Fatal("unknown sync_d_context leaf: " + name)
 	return ""

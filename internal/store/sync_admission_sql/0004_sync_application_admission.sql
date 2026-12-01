@@ -814,6 +814,13 @@ BEGIN
     inc_lifecycle := (c#>>'{incoming,original_lifecycle_epoch}')::bigint;
     inc_marker := pg_catalog.decode(c#>>'{incoming,original_restore_marker}', 'hex');
 
+    -- A57: no row lock on sync_incarnations. The rows are immutable evidence:
+    -- the table's own triggers refuse UPDATE/DELETE and TRUNCATE (A57 cites
+    -- `sync_evidence_immutable` and `sync_evidence_no_truncate` on this table
+    -- at sync_migrations/0001_sync_schema.sql:294-297), and the one production
+    -- writer only inserts, so a "present" answer stays true for the length of
+    -- the binding and an "absent" answer can only become "present" after this
+    -- routine has already led to a refusal; the routine errs towards refusal.
     SELECT pg_catalog.count(*) INTO count_inc FROM @app@.sync_incarnations AS i
      WHERE i.account_id = account AND i.lifecycle_epoch = inc_lifecycle
        AND i.restore_marker = inc_marker;
