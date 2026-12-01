@@ -90,17 +90,20 @@ func TestExecReplayWorkerJSON(t *testing.T) {
 	const right = `{ "Action" : "output" , "Output" : "{\"Action\":\"pass\"}\n\u0016" }`
 	const pass = `{"Action":"output","OutputType":"frame","Output":"PASS\n"}` + "\n"
 	const afterCover = `{"Action":"output","Output":" in example.test/diagnostic\n"}` + "\n"
+	const partial = `{"Action":"output","Output":"diagnostic prefix: "}` + "\n"
 	const malformed = `{"Action":"output","Output":"coverage: worker diagnostic\n"}`
 	const timedCover = `{"Action":"output","Test":"TestLeft","Output":"coverage: 18.0% of statements\n"}` + "\n"
 	const timedPanic = `{"Action":"output","Test":"TestLeft","Output":"panic: test timed out after 1ns\n"}` + "\n"
 	const otherPanic = `{"Action":"output","Test":"TestOther","Output":"panic: test timed out after 1ns\n"}` + "\n"
+	const goroutine = `{"Action":"output","Test":"TestLeft","Output":"goroutine 8 [running]:\n"}` + "\n"
+	const alarm = `{"Action":"output","Test":"TestLeft","Output":"testing.(*M).startAlarm.func1()\n"}` + "\n"
 	long := `{"Action":"output","Output":"` + strings.Repeat("Z", 80<<10) + `"}` + "\n"
 	workers := []workerTranscript{replayFixtureWorker(t, "parallel", 2, true),
 		replayFixtureWorker(t, "exclusive", 0, true), replayFixtureWorker(t, "parallel", 0, true)}
-	input := [][]string{{long, timedCover, timedPanic, timedCover, otherPanic, timedCover, notice, timedPanic, right},
-		{seed, notice, seed, run, timedCover, timedPanic, seed, closeRecord, cover, fail,
+	input := [][]string{{long, timedCover, otherPanic, timedCover, notice, timedPanic, timedCover, timedPanic, goroutine, alarm, right},
+		{partial, seed, seed, notice, seed, run, timedCover, timedPanic, goroutine, alarm, seed, closeRecord, cover, fail, cover, afterCover,
 			`{"Action":"output","Output":"coverage: 17."}` + "\n", `{"Action":"output","Output":"0% of statements\n"}` + "\n",
-			afterCover, cover, closeRecord, end}, {pass, malformed}}
+			closeRecord, end}, {pass, cover, fail, partial, cover, malformed}}
 	streams := make([]eventStream, len(workers))
 	for i, worker := range workers {
 		streams[i] = eventStream{accounting: NewAccounting("replay", nil, 0), renderer: worker.renderer}
@@ -121,8 +124,8 @@ func TestExecReplayWorkerJSON(t *testing.T) {
 	if err := replayWorkers(t.Context(), &replay, workers, true); err != nil {
 		t.Fatal(err)
 	}
-	want := seed + notice + run + timedCover + timedPanic + seed + closeRecord + cover + fail + afterCover + cover + end +
-		pass + malformed + "\n" + long + timedPanic + timedCover + otherPanic + timedCover + notice + timedPanic + right
+	want := partial + seed + notice + seed + run + timedCover + timedPanic + goroutine + alarm + seed + closeRecord + cover + fail + cover + afterCover + end +
+		pass + cover + fail + partial + cover + malformed + "\n" + long + timedCover + otherPanic + timedCover + notice + timedPanic + timedPanic + goroutine + alarm + right
 	if replay.String() != want {
 		t.Fatal("JSON replay bytes differ from the expected transcript")
 	}
@@ -160,8 +163,8 @@ func TestExecReplayWorkerText(t *testing.T) {
 			{Action: "output", Test: "TestLeft/child", Output: "        child failure\n"},
 			{Action: "fail", Test: "TestLeft/child"}, {Action: "fail", Test: "TestLeft"},
 			{Action: "output", OutputType: "frame", Output: "FAIL\n"},
+			{Action: "output", Output: "coverage: 17.0% of statements in example.test/diagnostic\n"},
 			{Action: "output", Output: "coverage: 17."}, {Action: "output", Output: "0% of statements\n"},
-			{Action: "output", Output: "coverage: 17.0% of statements\n"},
 			{Action: "output", OutputType: "frame", Output: "FAIL\treplay\t0.010s\n"}, {Action: "fail"}},
 	}
 	for i := range len(input[1]) {
@@ -179,7 +182,7 @@ func TestExecReplayWorkerText(t *testing.T) {
 	want := reset + "exclusive package\n\x16=== RUN   TestLeft\n\x16=== RUN   TestLeft/child\n\x16=== NAME  TestLeft\n" +
 		"    fixture.go:2: visible failing log\n" + fake + "controls \x1b\x16\x1b\x0f\x1b\x0e\x1b\x1b\n\x16=== NAME  TestLeft/child\nchild raw\n" +
 		reset + "exclusive package mid-test\n\x16=== NAME  TestLeft\n" +
-		long + "\n" + frames + "        child failure\n\x16FAIL\ncoverage: 17.0% of statements\n" + reset +
+		long + "\n" + frames + "        child failure\n\x16FAIL\ncoverage: 17.0% of statements in example.test/diagnostic\n" + reset +
 		"parallel package\n\x16=== NAME  TestLeft\nparallel raw\nparallel tail" + reset
 	if replay.String() != want {
 		t.Fatal("text replay bytes differ from the expected transcript")

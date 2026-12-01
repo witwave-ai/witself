@@ -37,6 +37,8 @@
 //
 // The stock converter splits a record at a literal 0x16 byte, which is its
 // marker. The byte is absent from rendered text. JSON bypasses the renderer.
+// Multi-worker replay cannot distinguish a byte-identical line in the position
+// of a genuine worker frame from the genuine frame itself.
 //
 // The converter attributes raw prints to whichever test it last saw. In a
 // failed parallel run, a failing test's raw line that looks like a log or

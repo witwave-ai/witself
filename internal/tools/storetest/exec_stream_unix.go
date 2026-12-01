@@ -171,9 +171,12 @@ type failureRenderer struct {
 	cover                                 bool
 	startedTests                          bool
 	seedRecord, coverageAfter             int
+	lastOutputTest                        string
+	partialOutput                         bool
 	covered, timeoutCover, coverCandidate replayRecords
 	coverTest, coverText                  string
 	coverComplete                         bool
+	timeoutStack, timeoutAlarm            bool
 	exitStatus                            int
 }
 
@@ -219,16 +222,22 @@ func (r *failureRenderer) observeRecord(event Event, raw []byte) {
 }
 
 func (r *failureRenderer) observeFrames(event Event) {
+	lineStart := !r.partialOutput || r.lastOutputTest != event.Test
+	if event.Output != "" {
+		r.lastOutputTest = event.Test
+		r.partialOutput = !strings.HasSuffix(event.Output, "\n")
+	}
 	if event.Test == "" && event.OutputType == "frame" && (event.Output == "PASS\n" || event.Output == "FAIL\n") {
 		r.coverageAfter = r.records
+		r.covered = replayRecords{}
 		r.startedTests = true
 	}
 	if event.OutputType != "" {
 		return
 	}
-	// Testing emits its seed after package init and before any tests. Its
-	// coverage report is the first output after testing's marked result.
-	if event.Test == "" && !r.startedTests && r.seed != "" && event.Output == r.seed {
+	// Keep the first matching seed provisionally until the worker shows
+	// that it ran tests (or emits a result for a run matching no tests).
+	if lineStart && event.Test == "" && !r.startedTests && r.seedRecord == 0 && r.seed != "" && event.Output == r.seed {
 		r.seedRecord = r.records
 	}
 	if !r.cover {
@@ -236,12 +245,13 @@ func (r *failureRenderer) observeFrames(event Event) {
 	}
 	candidate := &r.coverCandidate
 	adjacent := candidate.first != 0 && candidate.last == r.records-1 && r.coverTest == event.Test
+	r.observeTimeoutTrace(event.Output)
 	if adjacent && r.coverComplete && coverageReceipt(r.coverText) != "" && strings.HasPrefix(event.Output, "panic: test timed out after ") {
 		// testing's alarm calls m.after before panicking, while the test owns output.
 		r.timeoutCover = *candidate
 	}
 	if !adjacent || r.coverComplete {
-		if !strings.HasPrefix(event.Output, "coverage: ") {
+		if !lineStart || !strings.HasPrefix(event.Output, "coverage: ") {
 			return
 		}
 		*candidate, r.coverText, r.coverTest = replayRecords{first: r.records}, "", event.Test
@@ -250,14 +260,35 @@ func (r *failureRenderer) observeFrames(event Event) {
 	r.coverText += part[:min(len(part), 80-len(r.coverText))]
 	candidate.last = r.records
 	r.coverComplete = complete
-	if complete && coverageReceipt(r.coverText) != "" && event.Test == "" && r.coverageAfter != 0 && candidate.first == r.coverageAfter+1 {
+	if complete && coverageReceipt(r.coverText) != "" && event.Test == "" && r.coverageAfter != 0 && candidate.first > r.coverageAfter {
 		r.covered = *candidate
+	}
+}
+
+func (r *failureRenderer) observeTimeoutTrace(text string) {
+	if strings.HasPrefix(text, "panic: ") {
+		r.timeoutCover = replayRecords{}
+		r.timeoutStack, r.timeoutAlarm = false, false
+	}
+	if r.timeoutCover.first == 0 || r.timeoutAlarm {
+		return
+	}
+	// The timeout headline is ordinary output. Confirm that the panic
+	// came from testing's alarm in the first goroutine of the traceback.
+	if strings.HasPrefix(text, "goroutine ") && strings.HasSuffix(text, "]:\n") {
+		if r.timeoutStack {
+			r.timeoutCover = replayRecords{}
+		}
+		r.timeoutStack = true
+	} else if r.timeoutStack && text == "testing.(*M).startAlarm.func1()\n" {
+		r.timeoutAlarm = true
 	}
 }
 
 func (r *failureRenderer) privateRecord(record int, event Event, closing string, multi bool) bool {
 	return record == r.closingRecord && event.Test == "" && event.OutputType == r.closingKind && event.Output == closing ||
-		multi && (record == r.seedRecord || r.covered.contains(record) || r.exitStatus == 2 && r.timeoutCover.contains(record))
+		multi && (r.startedTests && record == r.seedRecord || r.covered.contains(record) ||
+			r.exitStatus == 2 && r.timeoutAlarm && r.timeoutCover.contains(record))
 }
 
 func (r *failureRenderer) render(ctx context.Context, out io.Writer, closing string) error {
