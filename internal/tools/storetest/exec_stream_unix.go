@@ -37,6 +37,7 @@ func (listing *boundedListing) Write(data []byte) (int, error) {
 
 type eventStream struct {
 	accounting                   *Accounting
+	observed                     observations
 	renderer                     *failureRenderer
 	record                       []byte
 	line                         int
@@ -75,6 +76,7 @@ func (s *eventStream) accept(raw []byte) {
 		return
 	}
 	// Feed the converter's event directly to the core, before any rendering.
+	s.observed.add(event)
 	_ = s.accounting.Add(event)
 	if s.renderer != nil {
 		s.renderer.observe(event)

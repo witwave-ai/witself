@@ -103,7 +103,7 @@ func execFailure(status int, err error) int {
 }
 
 type workerPlan struct {
-	index int
+	workerLocation
 	names []string
 }
 
@@ -123,6 +123,8 @@ type routedRun struct {
 	scratch           string
 	seed              int64
 	names, benchmarks []string
+	assignment        storePlan
+	observations      []workerObservations
 	rows              []workerRow
 	ledger            Ledger
 	workerProfile     Profile
@@ -202,7 +204,8 @@ func (r *routedRun) run() error {
 	if err != nil {
 		return err
 	}
-	r.record(r.runWorker(workerPlan{index: 0, names: assignment.slot(0).names()}, denominator))
+	r.assignment = assignment
+	r.record(r.runWorker(workerPlan{workerLocation{"parallel", 0}, assignment.slot(0).names()}, denominator))
 	return nil
 }
 
@@ -342,8 +345,10 @@ func (r *routedRun) finish(look func() os.Signal) int {
 	}
 	statements, covered := r.workerProfile.Totals()
 	text := FormatLedger(r.ledger, r.seed, wall, len(r.workerProfile.Blocks), statements, covered)
+	fileText, accountingErr := r.fileLedger(text)
+	r.record(accountingErr)
 	if path := os.Getenv("WITSELF_STORE_TEST_LEDGER"); path != "" {
-		if err := publishAtomic(path, []byte(r.fileLedger(text))); err != nil {
+		if err := publishAtomic(path, []byte(fileText)); err != nil {
 			r.record(failf("ledger: cannot publish file"))
 		}
 	}
@@ -368,7 +373,7 @@ func (r *routedRun) finish(look func() os.Signal) int {
 	return status
 }
 
-func (r *routedRun) fileLedger(summary string) string {
+func (r *routedRun) fileLedger(summary string) (string, error) {
 	var text strings.Builder
 	fmt.Fprintf(&text, "package %s\n", r.pkg)
 	text.WriteString(summary)
@@ -385,5 +390,6 @@ func (r *routedRun) fileLedger(summary string) string {
 		}
 		text.WriteByte('\n')
 	}
-	return text.String()
+	err := writeAccounting(&text, r.names, r.assignment, r.observations, len(r.errs) == 0)
+	return text.String(), err
 }

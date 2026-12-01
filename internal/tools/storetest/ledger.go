@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -413,4 +414,116 @@ func FormatLedger(ledger Ledger, seed int64, wall time.Duration, blocks int, sta
 		}
 	}
 	return out.String()
+}
+
+type workerLocation struct {
+	phase string
+	index int
+}
+
+type testObservation struct {
+	starts, terminals int
+	status            string
+}
+
+type observations map[string]testObservation
+
+func (o *observations) add(event Event) {
+	if event.Test == "" || strings.Contains(event.Test, "/") || buildEvent(event.Action) {
+		return
+	}
+	if *o == nil {
+		*o = make(observations)
+	}
+	result := (*o)[event.Test]
+	if result.status == "" {
+		result.status = "-"
+	}
+	switch {
+	case event.Action == "run":
+		result.starts++
+	case terminalAction(event.Action):
+		result.terminals++
+		result.status = event.Action
+	}
+	(*o)[event.Test] = result
+}
+
+type workerObservations struct {
+	workerLocation
+	tests observations
+}
+
+// writeAccounting keeps each source's rows intact even when the join fails.
+func writeAccounting(out *strings.Builder, listed []string, plan storePlan, workers []workerObservations, valid bool) error {
+	names := make(map[string]bool, len(listed))
+	labels := make(map[string]bool, len(listed))
+	assigned := make(map[string]workerLocation, len(listed))
+	seen := make(map[string]bool, len(listed))
+	var failure error
+	note := func(reason string) {
+		if failure == nil {
+			failure = failf("accounting: %s", reason)
+		}
+	}
+	for _, name := range listed {
+		label := safeName(name)
+		fmt.Fprintf(out, "listed %s\n", label)
+		if labels[label] {
+			note("duplicate listed name")
+		}
+		labels[label], names[name] = true, true
+	}
+	assign := func(location workerLocation, slot testSlot) {
+		for _, name := range slot.names() {
+			fmt.Fprintf(out, "assigned %s %d %s\n", location.phase, location.index, safeName(name))
+			if !names[name] {
+				note("unlisted assignment")
+			}
+			if _, exists := assigned[name]; exists {
+				note("duplicate assignment")
+			}
+			assigned[name] = location
+		}
+	}
+	exclusive := 0
+	if first := plan.exclusive(); len(first.names()) != 0 {
+		exclusive = 1
+		assign(workerLocation{"exclusive", 0}, first)
+	}
+	for index := range plan.workers() {
+		assign(workerLocation{"parallel", index}, plan.slot(index))
+	}
+	for _, worker := range workers {
+		for _, name := range slices.Sorted(maps.Keys(worker.tests)) {
+			result := worker.tests[name]
+			fmt.Fprintf(out, "observed %s %d %s %d %d %s\n", worker.phase, worker.index, safeName(name), result.starts, result.terminals, result.status)
+			location, exists := assigned[name]
+			switch {
+			case !exists:
+				note("unexpected observation")
+			case seen[name]:
+				note("duplicate observation")
+			case location != worker.workerLocation:
+				note("wrong worker")
+			case result.starts != 1:
+				note("start count is not one")
+			case result.terminals != 1:
+				note("terminal count is not one")
+			}
+			seen[name] = true
+		}
+	}
+	for _, name := range listed {
+		if _, exists := assigned[name]; !exists {
+			note("missing assignment")
+		} else if !seen[name] {
+			note("missing observation")
+		}
+	}
+	if failure == nil && valid && len(listed) != 0 {
+		fmt.Fprintf(out, "store-runner-accounting: listed=%d started=%d completed=%d duplicate=0 missing=0 unexpected=0 wrong-worker=0 parallel-workers=%d exclusive-workers=%d\n",
+			len(listed), len(seen), len(seen), plan.workers(), exclusive)
+	}
+	return failure
 }

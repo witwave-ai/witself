@@ -110,6 +110,7 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 	_ = writer.Close()
 	converted := converter.wait(time.Now().Add(r.delay), r.delay)
 	r.record(converterFailure(converted, output.pipeErr))
+	r.observations = append(r.observations, workerObservations{worker.workerLocation, events.observed})
 	if runErr != nil {
 		return runErr
 	}
