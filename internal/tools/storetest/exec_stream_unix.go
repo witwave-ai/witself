@@ -19,6 +19,12 @@ import (
 	"time"
 )
 
+// The replay writes these only where workers run, so they live with the Unix build.
+const replayName = "=== NAME  \n"
+
+// test2json has already unescaped these bytes in ordinary output events.
+var replayEscapes = strings.NewReplacer("\x1b", "\x1b\x1b", "\x16", "\x1b\x16", "\x0f", "\x1b\x0f", "\x0e", "\x1b\x0e")
+
 // test2json fragments long lines before emitting JSON. Bound reads even if a
 // replacement converter emits an invalid record without a newline.
 const maxRecord = 1 << 20
