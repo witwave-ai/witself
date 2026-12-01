@@ -198,15 +198,11 @@ func (r *routedRun) run() error {
 		}
 	}
 
-	var workers []workerPlan
-	for i, names := range plan(r.names, 1, nil) {
-		workers = append(workers, workerPlan{index: i, names: names})
+	assignment, err := plan(r.names, 1)
+	if err != nil {
+		return err
 	}
-	for _, phase := range [][]workerPlan{workers} {
-		for _, worker := range phase {
-			r.record(r.runWorker(worker, denominator))
-		}
-	}
+	r.record(r.runWorker(workerPlan{index: 0, names: assignment.slot(0).names()}, denominator))
 	return nil
 }
 

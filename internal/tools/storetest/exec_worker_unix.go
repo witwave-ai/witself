@@ -14,15 +14,13 @@ import (
 	"time"
 )
 
-const maxWorkerPattern = 64 << 10
-
 func workerSelection(names, all []string) (string, error) {
 	if slices.Equal(names, all) {
 		return "", nil
 	}
-	pattern := RunPattern(names)
-	if len(pattern) > maxWorkerPattern {
-		return "", failf("worker: selection exceeds size limit")
+	pattern, err := boundedRunPattern(names)
+	if err != nil {
+		return "", err
 	}
 	return "-test.run=" + pattern, nil
 }

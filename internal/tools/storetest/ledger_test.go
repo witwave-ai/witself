@@ -233,7 +233,7 @@ func TestTenThousandNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pattern := RunPattern(plan(names, 1, nil)[0])
+	pattern := RunPattern(names)
 	if len(pattern) != total*10+3 {
 		t.Fatalf("one alternative per name: pattern length = %d", len(pattern))
 	}

@@ -144,13 +144,9 @@ func TestUnsupportedFlagErrorRedactsDirectValue(t *testing.T) {
 	wantError(t, &UnsupportedFlagError{"-test.extra"}, "store-runner: FAIL unsupported test flag <unknown>")
 }
 
-func TestRunPatternAndPlan(t *testing.T) {
+func TestRunPattern(t *testing.T) {
 	names := []string{"TestA", "Fuzz.x+[v]$"}
-	workers := plan(names, 1, map[string]time.Duration{"TestA": time.Second})
-	if len(workers) != 1 || !slices.Equal(workers[0], names) {
-		t.Fatalf("single-worker plan = %v, want original ordering", workers)
-	}
-	pattern := RunPattern(workers[0])
+	pattern := RunPattern(names)
 	const want = `^(TestA|Fuzz\.x\+\[v\]\$)$`
 	if pattern != want {
 		t.Fatalf("run pattern = %q, want %q", pattern, want)
@@ -158,15 +154,5 @@ func TestRunPatternAndPlan(t *testing.T) {
 	matcher := regexp.MustCompile(pattern)
 	if !matcher.MatchString(names[1]) || matcher.MatchString("prefixTestA") || matcher.MatchString("TestAExtra") {
 		t.Fatal("run pattern did not select exactly the listed names")
-	}
-	workers[0][0] = "TestOther"
-	if !strings.HasPrefix(names[0], "TestA") {
-		t.Fatal("worker plan mutated its input")
-	}
-	if plan(names, 2, nil) != nil {
-		t.Fatal("multi-worker planning is not implemented")
-	}
-	if plan(names, 0, nil) != nil {
-		t.Fatal("zero-worker planning must refuse")
 	}
 }

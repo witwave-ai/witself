@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -160,12 +159,4 @@ func RunPattern(names []string) string {
 	}
 	pattern.WriteString(")$")
 	return pattern.String()
-}
-
-// plan preserves list order for the single worker. Parallel assignment is a later slice.
-func plan(names []string, workers int, _ map[string]time.Duration) [][]string {
-	if workers != 1 {
-		return nil
-	}
-	return [][]string{slices.Clone(names)}
 }
