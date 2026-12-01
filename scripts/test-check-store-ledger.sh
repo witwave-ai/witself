@@ -70,8 +70,9 @@ check two-workers-and-exclusive 0 'store-ledger: PASS'
 # Each edit begins with a complete, passing ledger.
 alter() {
   local name=$1 failure=$2 before=$3 after=${4:-}
-  awk -v before="$before" -v after="$after" '
-    $0 == before { if (after != "") print after; changed++; next }
+  # The texts go through the environment: an awk -v assignment cannot carry a newline in every awk.
+  before="$before" after="$after" awk '
+    $0 == ENVIRON["before"] { if (ENVIRON["after"] != "") print ENVIRON["after"]; changed++; next }
     { print }
     END { if (changed != 1) exit 1 }
   ' "$work_dir/valid" > "$ledger" || exit 1
