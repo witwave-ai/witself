@@ -67,6 +67,26 @@ printf '%s\n' "$package" "$summary" \
 cp -- "$work_dir/valid" "$ledger" || exit 1
 check two-workers-and-exclusive 0 'store-ledger: PASS'
 
+check_byte_edit() {
+  local name=$1 before=$2 after=$3 line
+  while IFS= read -r line; do
+    if [[ "$line" == "$before" ]]; then
+      printf '%b\n' "$after" || exit 1
+    else
+      printf '%s\n' "$line" || exit 1
+    fi
+  done < "$work_dir/valid" > "$ledger" || exit 1
+  check "$name" 1 'store-ledger: FAIL invalid bytes'
+}
+
+check_byte_edit nul-name 'listed TestB' 'listed TestB\0000Extra'
+check_byte_edit nul-start-count 'observed parallel 1 TestC 1 1 skip' 'observed parallel 1 TestC 1\00002 1 skip'
+check_byte_edit nul-terminal-count 'observed parallel 1 TestC 1 1 skip' 'observed parallel 1 TestC 1 1\00002 skip'
+check_byte_edit nul-status 'observed parallel 1 TestC 1 1 skip' 'observed parallel 1 TestC 1 1 skip\0000junk'
+check_byte_edit carriage-return 'observed parallel 1 TestC 1 1 skip' 'observed parallel 1 TestC 1 1 skip\r'
+awk '{ printf "%s\r\n", $0 }' "$work_dir/valid" > "$ledger" || exit 1
+check crlf 1 'store-ledger: FAIL invalid bytes'
+
 # Each edit begins with a complete, passing ledger.
 alter() {
   local name=$1 failure=$2 before=$3 after=${4:-}
@@ -107,6 +127,9 @@ alter wrong-phase 'wrong worker' 'observed exclusive 0 TestA 1 1 pass' 'observed
 awk '/^(assigned|observed) parallel 1 / { sub(/parallel 1 /, "parallel 2 ") } { print }' \
   "$work_dir/valid" > "$ledger" || exit 1
 check worker-gap 1 'store-ledger: FAIL invalid worker slots'
+awk '/^(assigned|observed) parallel 0 / { sub(/parallel 0 /, "parallel -1 ") } { print }' \
+  "$work_dir/valid" > "$ledger" || exit 1
+check negative-parallel-slot 1 'store-ledger: FAIL invalid accounting row'
 
 alter no-start 'start count is not one' 'observed parallel 1 TestC 1 1 skip' 'observed parallel 1 TestC 0 1 skip'
 alter two-starts 'start count is not one' 'observed parallel 1 TestC 1 1 skip' 'observed parallel 1 TestC 2 1 skip'

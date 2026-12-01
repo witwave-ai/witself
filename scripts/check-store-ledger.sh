@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Verifies the assigned and observed rows without reading the legacy worker N: line.
 
 fail() {
   printf 'store-ledger: FAIL %s\n' "$1" >&2
@@ -7,6 +8,8 @@ fail() {
 
 ledger=${1:-}
 [[ $# == 1 && -f "$ledger" && -r "$ledger" ]] || fail absent
+LC_ALL=C tr -cd '\000\015' < "$ledger" | cmp -s - /dev/null || fail 'invalid bytes'
+[[ ${PIPESTATUS[0]} == 0 ]] || fail absent
 
 # fileLedger adds the package header before the summary from FormatLedger.
 failure=$(LC_ALL=C awk '

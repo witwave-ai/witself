@@ -84,6 +84,39 @@ func TestLedgerAccountingRefusals(t *testing.T) {
 	}
 }
 
+func TestLedgerAccountingJoinsRawNames(t *testing.T) {
+	listed := "Test" + strings.Repeat("A", 64)
+	observed := "Test" + strings.Repeat("B", 64)
+	plan := storePlan{slots: []testSlot{{assigned: []string{listed}}}}
+	workers := []workerObservations{{workerLocation{"parallel", 0}, observations{observed: {1, 1, "pass"}}}}
+	var text strings.Builder
+	err := writeAccounting(&text, []string{listed}, plan, workers, true)
+	const diagnostic = "store-runner: FAIL accounting: unexpected observation"
+	if err == nil || err.Error() != diagnostic {
+		t.Errorf("got %v, want %q", err, diagnostic)
+	}
+	const rows = "listed <name>\nassigned parallel 0 <name>\nobserved parallel 0 <name> 1 1 pass\n"
+	if text.String() != rows {
+		t.Errorf("ledger must contain %q and no receipt", rows)
+	}
+}
+
+func TestLedgerAccountingWrongWorkerRows(t *testing.T) {
+	plan := storePlan{slots: []testSlot{{assigned: []string{"TestOne"}}}}
+	workers := []workerObservations{{workerLocation{"exclusive", 0}, observations{"TestOne": {1, 1, "pass"}}}}
+	var text strings.Builder
+	err := writeAccounting(&text, []string{"TestOne"}, plan, workers, true)
+	const diagnostic = "store-runner: FAIL accounting: wrong worker"
+	if err == nil || err.Error() != diagnostic {
+		t.Fatalf("got %v, want %q", err, diagnostic)
+	}
+	for _, row := range []string{"assigned parallel 0 TestOne\n", "observed exclusive 0 TestOne 1 1 pass\n"} {
+		if !strings.Contains(text.String(), "\n"+row) {
+			t.Errorf("ledger missing %q, got %q", row, text.String())
+		}
+	}
+}
+
 func TestLedgerObservationsIncludeNamedOutput(t *testing.T) {
 	var recorded observations
 	recorded.add(Event{Action: "output", Test: "TestOne"})

@@ -5,6 +5,8 @@
 // are refused as "duplicate start: a subtest of <Top> (event n)". A fuzz
 // result reported under a different spelling is refused as
 // "result without start: a subtest of <Top> (event n)". Names are used as emitted.
+// Two listed names with the same printed ledger label are refused with
+// "store-runner: FAIL accounting: duplicate listed name".
 // TestMain and init must leave stdout to the test names during listing. The
 // runner shows the output and refuses to run tests if listing fails or prints
 // malformed names. Failed test output uses test2json's replacement characters

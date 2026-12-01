@@ -4,6 +4,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -64,6 +66,54 @@ store-runner-accounting: listed=4 started=4 completed=4 duplicate=0 missing=0 un
 `
 	if !strings.HasSuffix(data, end) {
 		t.Fatal("ledger did not certify complete lifecycles on ordinary test failure")
+	}
+}
+
+func TestExecAccountingRejectsDuplicateListedLabels(t *testing.T) {
+	f := newProcessFixture(t)
+	f.route = "example.com/storefixture/internal/one"
+	nameA := "Test" + strings.Repeat("A", 64)
+	nameB := "Test" + strings.Repeat("B", 64)
+	const source = "package one\nimport \"testing\"\nfunc %s(*testing.T) {}\nfunc %s(*testing.T) {}\n"
+	if err := os.WriteFile(filepath.Join(f.root, fixtureOne, "collision_test.go"), []byte(fmt.Sprintf(source, nameA, nameB)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	routed := f.goTest(true, fixtureOne)
+	const diagnostic = "store-runner: FAIL accounting: duplicate listed name"
+	if !routed.packageStatus(1, f.route) || !strings.Contains("\n"+routed.output, "\n"+diagnostic+"\n") {
+		t.Fatalf("routed run did not fail with %q", diagnostic)
+	}
+	data := string(readProcessFile(t, f.ledger, "refused run did not publish its partial ledger"))
+	if !strings.Contains(data, "\nlisted <name>\nlisted <name>\n") || strings.Contains(data, "\nstore-runner-accounting:") {
+		t.Fatal("ledger must list both colliding labels without a receipt")
+	}
+}
+
+func TestExecAccountingCountsParallelLifecycle(t *testing.T) {
+	f := newProcessFixture(t)
+	f.route = "example.com/storefixture/internal/one"
+	const source = "package one\nimport \"testing\"\nfunc TestParallel(t *testing.T) { t.Parallel() }\n"
+	if err := os.WriteFile(filepath.Join(f.root, fixtureOne, "parallel_test.go"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	routed := f.goTest(true, fixtureOne, "-json")
+	data := string(readProcessFile(t, f.ledger, "parallel test did not publish its ledger"))
+	const row = "observed parallel 0 TestParallel 1 1 pass"
+	if !strings.Contains(data, "\n"+row+"\n") {
+		for line := range strings.SplitSeq(data, "\n") {
+			if strings.HasPrefix(line, "observed parallel 0 TestParallel ") {
+				t.Fatalf("got %q, want %q", line, row)
+			}
+		}
+		t.Fatalf("ledger missing %q", row)
+	}
+	for _, action := range []string{"run", "pause", "cont", "pass"} {
+		if !routed.hasEvent(action, f.route, "TestParallel") {
+			t.Errorf("parallel test missing the %q event", action)
+		}
+	}
+	if !routed.packageStatus(0, f.route) {
+		t.Fatal("parallel test run failed")
 	}
 }
 
