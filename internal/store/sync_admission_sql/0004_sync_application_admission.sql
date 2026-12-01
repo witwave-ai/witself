@@ -916,11 +916,15 @@ BEGIN
         bound_stream := c#>>'{read_last,authority_stream}';
     END IF;
     -- A51/A56: stream must be either the open issuer's stream OR the
-    -- read_last stream. This is a check of locally held links at the
-    -- statement's snapshot, never a proof of durability.
-    -- The outbox rows are not row-locked: the predecessor tail is pinned
-    -- by the one receipt FK the member row depends on, and the stream-
-    -- binding check restricts the walk to the reachable streams.
+    -- read_last stream.
+    -- A62: no row lock on sync_publication_outbox. The rows are immutable
+    -- evidence: witself_sync_publication_transition at
+    -- sync_migrations/0001_sync_schema.sql:347-359 refuses DELETE and refuses
+    -- UPDATE of every column the helper reads, permitting only one state
+    -- transition (pending to pinned, witness_proof_ref set non-null), and
+    -- witself_sync_immutable_evidence refuses TRUNCATE on the table at
+    -- :363-364. This is a check of locally held links at the statement's
+    -- snapshot, never a proof of durability.
     IF stream IS NULL
        OR NOT (stream = (c#>>'{issuer,authority_stream}')
             OR (bound_stream IS NOT NULL AND stream = bound_stream)) THEN

@@ -142,6 +142,56 @@ func syncDReadPrefixReadLastLeaves(f syncDBindingFixture, name string) (handled 
 		f.statement(func() *sql.Row { return f.syncDCheckPrefixCall("fixture-stream", 0) }, "D0003",
 			"ReadLastOrdinalTypeDigits: non-string ordinal did not raise D0003")
 		return true, ""
+	case "ReadLastSigningKeyTypeDigits":
+		// B1 (RC): the signing_key_id typeof-string check has no other guard
+		// on that field in the helper (the only other check is `= ''`, which
+		// `c#>>'{...}'` on a non-string scalar passes because PostgreSQL's
+		// `#>>` returns the scalar's text form, non-empty for a number).
+		// A JSON number (7) therefore refuses only at the typeof-string
+		// guard. A JSON boolean (true/false) and a JSON object are the
+		// same: only the type check catches them. A JSON null is caught
+		// too, because `jsonb_typeof(c#>'...') = 'null'` is DISTINCT FROM
+		// 'string' and `c#>>` on it is NULL (not '').
+		f.bind("inbound")
+		f.patch("ReadLastSigningKeyTypeDigits: read_last patch failed",
+			readLastWithOverride("", map[string]string{"signing_key_id": "7"}, ""))
+		f.statement(func() *sql.Row { return f.syncDCheckPrefixCall("fixture-stream", 0) }, "D0003",
+			"ReadLastSigningKeyTypeDigits: non-string signing_key_id did not raise D0003")
+		return true, ""
+	case "ReadLastComparisonKeyTypeDigits":
+		// B2 (RC): same reasoning as B1 for comparison_key_id. Any non-string
+		// scalar (number, boolean) or composite (object, array) whose text
+		// form is non-empty passes the `= ''` check and is refused only by
+		// the typeof-string guard.
+		f.bind("inbound")
+		f.patch("ReadLastComparisonKeyTypeDigits: read_last patch failed",
+			readLastWithOverride("", map[string]string{"comparison_key_id": "7"}, ""))
+		f.statement(func() *sql.Row { return f.syncDCheckPrefixCall("fixture-stream", 0) }, "D0003",
+			"ReadLastComparisonKeyTypeDigits: non-string comparison_key_id did not raise D0003")
+		return true, ""
+	case "ReadLastRestoreMarkerUppercase":
+		// N1 (RC): the restore_marker regex uses the lowercase-only
+		// character class `[0-9a-f]` so a 32-character uppercase hex
+		// string refuses at the grammar check. Pins the regex's case
+		// sensitivity in addition to its length.
+		f.bind("inbound")
+		f.patch("ReadLastRestoreMarkerUppercase: read_last patch failed",
+			readLastWithOverride("", map[string]string{"issuer_restore_marker": `"` + strings.Repeat("AB", 16) + `"`}, ""))
+		f.statement(func() *sql.Row { return f.syncDCheckPrefixCall("fixture-stream", 0) }, "D0003",
+			"ReadLastRestoreMarkerUppercase: uppercase hex restore_marker did not raise D0003")
+		return true, ""
+	case "ReadLastLifecycleTrailingNewline":
+		// N1 (RC): the lifecycle grammar `^(0|[1-9][0-9]{0,18})$` with
+		// `COLLATE pg_catalog."C"` uses the `$` anchor for end-of-string,
+		// not end-of-line; a decimal field with a trailing newline refuses
+		// at the grammar check. Pins the grammar's end-of-string anchoring
+		// independent of the session's regex_match_type setting.
+		f.bind("inbound")
+		f.patch("ReadLastLifecycleTrailingNewline: read_last patch failed",
+			readLastWithOverride("", map[string]string{"issuer_lifecycle_epoch": `"1234\n"`}, ""))
+		f.statement(func() *sql.Row { return f.syncDCheckPrefixCall("fixture-stream", 0) }, "D0003",
+			"ReadLastLifecycleTrailingNewline: trailing-newline lifecycle did not raise D0003")
+		return true, ""
 	}
 	return false, ""
 }
