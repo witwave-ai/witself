@@ -15,14 +15,14 @@ import (
 // Every listed name has exactly one case in the switch; the expected-visited
 // set syncDReadOrdinaryPathsForReadParent matches this list joined under
 // Ordinary/.
-const syncDReadOrdinaryNames = `TerminalHealthy ConflictNotNullRefused ModeSource ModeNull OpMissing OpAdmissionAdmitted OpAdmissionStaged OpReceiptRefNull ReceiptMissing ReceiptCompareKeyMismatch ReceiptInputCommitmentMismatch ReceiptOriginLifecycleMismatch ReceiptOriginRestoreMarkerMismatch ReceiptOriginCaptureEpochMismatch ReceiptOriginInstallationMismatch ReceiptOriginReplicaMismatch ReceiptOriginWriteLineageMismatch ReceiptOriginSequenceMismatch ReceiptCanonicalBodyEmpty ReceiptSignedBytesShort OutboxMissing OutboxDuplicate OutboxWithWitness OutboxWrongKind OutboxWrongState OutboxWrongBranchByte OutboxOtherAccount OutboxOtherOperation OutboxOtherStream PrefixMembersFlipped PrefixCommitmentFlipped TailRequiredAtTwo CapsuleLostOnUpdate NoRequire RecordsReadLast CastFailure`
+const syncDReadOrdinaryNames = `TerminalHealthy ConflictIsReuseRead ModeSource ModeNull OpMissing OpAdmissionAdmitted OpAdmissionStaged OpReceiptRefNull ReceiptMissing ReceiptCompareKeyMismatch ReceiptInputCommitmentMismatch ReceiptOriginLifecycleMismatch ReceiptOriginRestoreMarkerMismatch ReceiptOriginCaptureEpochMismatch ReceiptOriginInstallationMismatch ReceiptOriginReplicaMismatch ReceiptOriginWriteLineageMismatch ReceiptOriginSequenceMismatch ReceiptCanonicalBodyEmpty ReceiptSignedBytesShort OutboxMissing OutboxDuplicate OutboxWithWitness OutboxWrongKind OutboxWrongState OutboxWrongBranchByte OutboxOtherAccount OutboxOtherOperation OutboxOtherStream PrefixMembersFlipped PrefixCommitmentFlipped TailRequiredAtTwo CapsuleLostOnUpdate NoRequire RecordsReadLast CastFailure`
 
 // syncDReadOrdinaryPathsForReadParent is the visited-leaf subset under
 // TestSyncDAdmissionSQL/Read/Ordinary that this piece installs. Each short
 // name in syncDReadOrdinaryNames appears here exactly once.
 const syncDReadOrdinaryPathsForReadParent = `
 TestSyncDAdmissionSQL/Read/Ordinary/TerminalHealthy
-TestSyncDAdmissionSQL/Read/Ordinary/ConflictNotNullRefused
+TestSyncDAdmissionSQL/Read/Ordinary/ConflictIsReuseRead
 TestSyncDAdmissionSQL/Read/Ordinary/ModeSource
 TestSyncDAdmissionSQL/Read/Ordinary/ModeNull
 TestSyncDAdmissionSQL/Read/Ordinary/OpMissing
@@ -243,17 +243,23 @@ func syncDReadOrdinaryLeaves(f syncDBindingFixture, name string) string {
 		f.bind("inbound")
 		f.seedTerminalOrdinary("TerminalHealthy", 1, syncDReadOrdinal1Previous)
 		f.syncDReadExpectHealthy(1, syncDReadOrdinal1Previous, "TerminalHealthy")
-	case "ConflictNotNullRefused":
-		// A65: piece 3 refuses any non-NULL conflict with D0001 in one statement.
-		// Piece 4 will replace that line with the reuse branch.
+	case "ConflictIsReuseRead":
+		// A65: piece 3 refused any non-NULL conflict with D0001; piece 4
+		// replaced that statement by the reuse branch. On this fixture (no
+		// refusal stored) a 32-byte conflict is the reuse read's miss, and the
+		// ordinary read in the same binding afterwards answers as before.
 		f.bind("inbound")
-		f.seedTerminalOrdinary("ConflictNotNullRefused", 1, syncDReadOrdinal1Previous)
+		f.seedTerminalOrdinary("ConflictIsReuseRead", 1, syncDReadOrdinal1Previous)
 		conflict := make([]byte, 32)
 		for i := range conflict {
 			conflict[i] = 0xab
 		}
-		f.statement(func() *sql.Row { return f.syncDReadCall(conflict) }, "D0001",
-			"ConflictNotNullRefused: non-NULL conflict did not refuse D0001")
+		var found bool
+		err := f.syncDReadCall(conflict).Scan(&found, new(sql.NullString), new([]byte), new([]byte), new([]byte),
+			new([]byte), new(sql.NullInt64), new(sql.NullTime), new(sql.NullTime), new([]byte), new([]byte),
+			new(sql.NullString), new(sql.NullString), new([]byte), new([]byte))
+		syncDAssert(f.t, err == nil && !found, "ConflictIsReuseRead: a 32-byte conflict did not answer the reuse miss")
+		f.syncDReadExpectHealthy(1, syncDReadOrdinal1Previous, "ConflictIsReuseRead")
 	case "ModeSource":
 		// mode != 'inbound' is refused D0001 before the operation lookup.
 		f.bind("source")

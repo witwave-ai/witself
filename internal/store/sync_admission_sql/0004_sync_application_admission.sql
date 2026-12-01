@@ -996,7 +996,9 @@ DECLARE
     c jsonb;
     op_row @app@.sync_operations%ROWTYPE;
     rec @app@.sync_receipts%ROWTYPE;
+    ref @app@.sync_reuse_refusals%ROWTYPE;
     outbox @app@.sync_publication_outbox%ROWTYPE;
+    is_reuse boolean := (conflict IS NOT NULL);
     branch text;
     branch_byte text;
     member_digest text;
@@ -1024,11 +1026,12 @@ BEGIN
     IF c->>'phase' IS DISTINCT FROM 'initial' THEN
         RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
     END IF;
-    -- A65: piece 3 installs only the ordinary branch; a call with a non-NULL
-    -- conflict is refused with D0001 in one statement. Piece 4 replaces this
-    -- line with the reuse branch (reuse-row lookup, conflict-equal guard,
-    -- miss-recording UPDATE and reuse-row shape check).
-    IF conflict IS NOT NULL THEN
+    -- A65: a call with a conflict digest is the reuse read (piece 4): the read
+    -- of a stored refusal for a caller whose input differs from the one the
+    -- operation was admitted with. It needs the inspect right only, the one
+    -- sync_d_require checked above. A conflict digest is exactly 32 bytes; any
+    -- other length is the caller's error.
+    IF is_reuse AND pg_catalog.octet_length(conflict) IS DISTINCT FROM 32 THEN
         RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
     END IF;
     SELECT o.* INTO op_row FROM @app@.sync_operations AS o
@@ -1043,6 +1046,8 @@ BEGIN
     END IF;
     SELECT e.* INTO rec FROM @app@.sync_receipts AS e
      WHERE e.account_id = account AND e.operation_id = op FOR SHARE;
+    -- The ordinary branch's statements keep piece 3's text and indentation.
+    IF NOT is_reuse THEN
     IF NOT FOUND
        OR rec.comparison_key_id IS DISTINCT FROM op_row.comparison_key_id
        OR rec.input_commitment IS DISTINCT FROM op_row.input_commitment
@@ -1063,6 +1068,61 @@ BEGIN
     storedbody := rec.canonical_body;
     storedsig := rec.signed_bytes;
     storedcompkey := rec.comparison_key_id;
+    ELSE
+        -- The reuse branch (A65, piece 4). The stored refusal is keyed by the
+        -- operation's retained comparison key and the caller's conflict
+        -- digest; the terminal receipt supplies both the key and the
+        -- original input, so it must agree with the operation on them.
+        IF NOT FOUND
+           OR rec.comparison_key_id IS DISTINCT FROM op_row.comparison_key_id
+           OR rec.input_commitment IS DISTINCT FROM op_row.input_commitment THEN
+            RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+        END IF;
+        -- A conflict equal to the original input is not a reuse: the caller
+        -- passes SQL NULL for the ordinary read. `conflict` is non-NULL in
+        -- this branch and `rec.input_commitment` is NOT NULL on a found row
+        -- (sync_migrations/0001_sync_schema.sql:91), so `=` cannot meet NULL.
+        IF conflict = rec.input_commitment THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+        SELECT u.* INTO ref FROM @app@.sync_reuse_refusals AS u
+         WHERE u.account_id = account AND u.operation_id = op
+           AND u.comparison_key_id = rec.comparison_key_id
+           AND u.conflicting_commitment = conflict FOR SHARE;
+        IF NOT FOUND THEN
+            -- A miss: no refusal is stored for this conflict. Record it for
+            -- sync_d_context's reuse dispatch (its read_miss guard accepts
+            -- exactly these three keys) and answer found = false with every
+            -- other column NULL. A miss takes no verifier lock.
+            UPDATE @app@.sync_writer_capabilities AS b SET manifest_version =
+                (b.manifest_version::jsonb || pg_catalog.jsonb_build_object(
+                    'read_miss', pg_catalog.jsonb_build_object(
+                        'conflict', pg_catalog.encode(conflict, 'hex'),
+                        'original_input', pg_catalog.encode(rec.input_commitment, 'hex'),
+                        'comparison_key_id', rec.comparison_key_id)))::text
+             WHERE b.account_id = account AND b.principal = session_user
+               AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
+               AND NOT b.enabled AND b.revoked_generation = 0;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+            END IF;
+            RETURN QUERY SELECT false::boolean, NULL::text, NULL::bytea, NULL::bytea,
+                NULL::bytea, NULL::jsonb, NULL::bigint, NULL::timestamptz,
+                NULL::timestamptz, NULL::bytea, NULL::bytea, NULL::text, NULL::text,
+                NULL::bytea, NULL::bytea;
+            RETURN;
+        END IF;
+        IF pg_catalog.octet_length(ref.canonical_body) = 0
+           OR pg_catalog.octet_length(ref.signed_bytes) <> 64 THEN
+            RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+        END IF;
+        branch := 'reuse';
+        branch_byte := '01';
+        member_digest := pg_catalog.encode(ref.conflicting_commitment, 'hex');
+        storedbody := ref.canonical_body;
+        storedsig := ref.signed_bytes;
+        storedcompkey := ref.comparison_key_id;
+    END IF;
     -- A54: the historical-verifier pin L3h is taken here, before the outbox is
     -- read. The second-session FOR UPDATE NOWAIT test (ReadLocks/VerifierHistory)
     -- proves the row is held for share while the reader's transaction is open
@@ -1071,11 +1131,16 @@ BEGIN
      WHERE v.account_id = account AND v.issuer_id = rec.issuer_id
        AND v.authority_stream = rec.authority_stream
        AND v.signing_key_id = rec.signing_key_id FOR SHARE;
+    -- An operation has one ordinary member but may have one reuse member per
+    -- distinct stored refusal; a reuse read selects the member of its own
+    -- refusal by the digest at bytes 51 to 82 of the descriptor. The added
+    -- disjunct `NOT is_reuse` keeps the ordinary read's selection unchanged.
     SELECT pg_catalog.count(*) INTO count_outbox FROM @app@.sync_publication_outbox AS p
      WHERE p.account_id = account AND p.operation_id = op
        AND p.issuer_stream = rec.authority_stream
        AND p.proof_kind = 'receipt' AND p.state = 'pending' AND p.witness_proof_ref IS NULL
-       AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex');
+       AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex')
+       AND (NOT is_reuse OR pg_catalog.substr(p.prefix_members, 51, 32) = ref.conflicting_commitment);
     IF count_outbox <> 1 THEN
         RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
     END IF;
@@ -1083,7 +1148,8 @@ BEGIN
      WHERE p.account_id = account AND p.operation_id = op
        AND p.issuer_stream = rec.authority_stream
        AND p.proof_kind = 'receipt' AND p.state = 'pending' AND p.witness_proof_ref IS NULL
-       AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex');
+       AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex')
+       AND (NOT is_reuse OR pg_catalog.substr(p.prefix_members, 51, 32) = ref.conflicting_commitment);
     IF outbox.through_ordinal < 1 THEN
         RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
     END IF;
@@ -1144,6 +1210,7 @@ BEGIN
        OR outbox.prefix_commitment IS DISTINCT FROM computed_prefix THEN
         RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
     END IF;
+    IF branch = 'ordinary' THEN
     RETURN QUERY SELECT true::boolean, storedcompkey, rec.input_commitment,
         storedbody, storedsig,
         pg_catalog.jsonb_build_object(
@@ -1155,6 +1222,25 @@ BEGIN
         outbox.through_ordinal, rec.settled_at, rec.retain_until,
         outbox.prefix_members, outbox.prefix_commitment,
         rec.status, rec.reason, rec.result_commitment, rec.causal_result;
+    ELSE
+        -- The stored refusal: its own key, body, signature and retention;
+        -- the original input of the operation; the issuer locator of the
+        -- terminal receipt (the refusal row carries none, and its outbox
+        -- member is on that receipt's stream); the fixed outcome of a reuse
+        -- refusal, conflict/operation_id_reuse, with no settlement, result
+        -- or causal bytes of its own.
+        RETURN QUERY SELECT true::boolean, storedcompkey, rec.input_commitment,
+            storedbody, storedsig,
+            pg_catalog.jsonb_build_object(
+                'issuer_id', rec.issuer_id, 'authority_stream', rec.authority_stream,
+                'signing_key_id', rec.signing_key_id,
+                'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
+                'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
+                'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb),
+            outbox.through_ordinal, NULL::timestamptz, ref.retain_until,
+            outbox.prefix_members, outbox.prefix_commitment,
+            'conflict'::text, 'operation_id_reuse'::text, NULL::bytea, NULL::bytea;
+    END IF;
     RETURN;
 EXCEPTION WHEN data_exception THEN
     RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
