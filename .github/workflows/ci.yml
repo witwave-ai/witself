@@ -235,8 +235,8 @@ jobs:
         shell: pwsh
         env:
           WITSELF_LOCALCELL_PGBIN: ${{ runner.temp }}\lc-pg16\pgsql\bin
-          TEMP: ${{ runner.temp }}\lc-pg16\testtmp
-          TMP: ${{ runner.temp }}\lc-pg16\testtmp
+          TEMP: ${{ env.WITSELF_LC_PROOF_TEMP }}
+          TMP: ${{ env.WITSELF_LC_PROOF_TEMP }}
         run: |
           $proofJSON = Join-Path $env:RUNNER_TEMP 'lc-pg16\proof.json'
           go test -json ./internal/localcell -run '^TestRealLifecycle$' -count=1 -timeout=25m > $proofJSON 2>&1
@@ -249,8 +249,8 @@ jobs:
         env:
           WITSELF_LOCALCELL_SERVICE_ADAPTER: windows-logon-task
           WITSELF_LOCALCELL_PGBIN: ${{ runner.temp }}\lc-pg16\pgsql\bin
-          TEMP: ${{ runner.temp }}\lc-pg16\testtmp
-          TMP: ${{ runner.temp }}\lc-pg16\testtmp
+          TEMP: ${{ env.WITSELF_LC_PROOF_TEMP }}
+          TMP: ${{ env.WITSELF_LC_PROOF_TEMP }}
         run: |
           $proofJSON = Join-Path $env:RUNNER_TEMP 'lc-pg16\service-proof.json'
           go test -json ./internal/localcell -run '^TestNativeServiceLifecycle$' -count=1 -timeout=15m > $proofJSON 2>&1

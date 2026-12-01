@@ -781,8 +781,8 @@ function assertLocalcellWindowsJob(ci) {
   assert.equal(serviceProof.run, `${expectedRuns[7]}\n`, `${label}: service proof run text is byte-exact`);
   assert.deepEqual(proof.env, {
     WITSELF_LOCALCELL_PGBIN: '${{ runner.temp }}\\lc-pg16\\pgsql\\bin',
-    TEMP: '${{ runner.temp }}\\lc-pg16\\testtmp',
-    TMP: '${{ runner.temp }}\\lc-pg16\\testtmp',
+    TEMP: '${{ env.WITSELF_LC_PROOF_TEMP }}',
+    TMP: '${{ env.WITSELF_LC_PROOF_TEMP }}',
   });
   assert.deepEqual(serviceProof.env, {...proof.env, WITSELF_LOCALCELL_SERVICE_ADAPTER: 'windows-logon-task'}, `${label}: Windows service proof explicitly selects the per-user manager`);
   assert.equal(serviceProof.run.trimEnd().split('\n').at(-1),
@@ -1253,14 +1253,32 @@ function assertPostgresProvisionContract(source) {
     "if ($actualDigest -cne $pin.sha256)",
     "'^pgsql/(bin|lib|share)/'", "@('bin', 'lib', 'share')",
     "@('initdb', 'pg_ctl', 'postgres', 'psql', 'createdb', 'pg_controldata')",
-    "New-Item -ItemType Directory -Path (Join-Path $proofRoot 'testtmp')",
+    "$proofTemp = Join-Path $env:SystemDrive 'lc-pg16-tmp'",
+    "Write-ProofPathFacts -Label 'runner_temp' -Path $env:RUNNER_TEMP",
+    "Write-ProofPathFacts -Label 'chosen' -Path $proofTemp",
+    "[Console]::Error.WriteLine(\"proof_path_facts label=$Label path=$Path drive_type=$($info.DriveType) filesystem=$($info.DriveFormat)\")",
+    "[Console]::Error.WriteLine(\"proof_path_facts_ancestor label=$Label path=$ancestor reparse=$reparse\")",
+    "[Console]::Error.WriteLine(\"proof_path_facts label=$Label unavailable\")",
+    "throw 'PostgreSQL proof temp directory already exists'",
+    "New-Item -ItemType Directory -Path $proofTemp",
+    '"WITSELF_LC_PROOF_TEMP=$proofTemp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8',
     "$version -notmatch '\\(PostgreSQL\\) 16\\.[0-9]+'",
     "$LASTEXITCODE -ne 0", "$archive.Dispose()",
     "Remove-Item -LiteralPath $proofRoot -Recurse -Force",
+    "Remove-Item -LiteralPath $proofTemp -Recurse -Force",
     "throw 'PostgreSQL proof cleanup failed'",
+    "throw 'PostgreSQL proof temp cleanup failed'",
   ]) assert(source.includes(guard), `PostgreSQL provisioning guard missing: ${guard}`);
-  assert(!/WITSELF_LOCALCELL_PGBIN|GITHUB_ENV|Write-(?:Output|Host).*\$(?:pin|actualDigest)|register|Start-Service/.test(source),
-    'Provisioning cannot activate lifecycle, persist environment, disclose digest, or install a service');
+  assert(!/WITSELF_LOCALCELL_PGBIN|Write-(?:Output|Host).*\$(?:pin|actualDigest)|register|Start-Service/.test(source),
+    'Provisioning cannot activate lifecycle, disclose digest, or install a service');
+  // The only lifecycle-visible environment the provisioner may publish is the
+  // chosen proof-temp path; every other GITHUB_ENV write is refused.
+  const envWrites = [...source.matchAll(/Out-File[^\n]*\$env:GITHUB_ENV|>>\s*\$env:GITHUB_ENV/g)];
+  assert.equal(envWrites.length, 1, 'Provisioning publishes exactly one environment variable');
+  const envWriteLines = source.split('\n').filter(line => /\$env:GITHUB_ENV/.test(line));
+  assert.equal(envWriteLines.length, 1, 'Provisioning references GITHUB_ENV on exactly one line');
+  assert.match(envWriteLines[0], /"WITSELF_LC_PROOF_TEMP=\$proofTemp" \| Out-File -FilePath \$env:GITHUB_ENV -Append -Encoding utf8/,
+    'Provisioning publishes only the proof-temp variable through GITHUB_ENV');
   assert(readFileSync(new URL('./test-powershell-static-analysis.ps1', import.meta.url), 'utf8')
     .includes("'scripts\\ci-postgres16-windows.ps1'"), 'Provisioning script must be analyzed');
 }
@@ -1294,6 +1312,8 @@ test('PowerShell mocked checksum mismatch terminates before archive access', t =
   const source = postgresProvision.replace(archiveCall, '(Open-ProofArchive)');
   const harness = `
     $env:RUNNER_TEMP = [IO.Path]::GetTempPath()
+    $env:SystemDrive = 'C:'
+    $env:GITHUB_ENV = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'github-env-mock')
     function Join-Path { param($Path, $ChildPath) 'proof-fixture' }
     function Get-Content {
       param($LiteralPath, [switch]$Raw)
@@ -1301,6 +1321,10 @@ test('PowerShell mocked checksum mismatch terminates before archive access', t =
     }
     function Test-Path { param($LiteralPath) $false }
     function New-Item { param($ItemType, $Path) }
+    function Out-File {
+      param([Parameter(ValueFromPipeline=$true)]$InputObject, $FilePath, [switch]$Append, $Encoding)
+      process { [Console]::Out.WriteLine('contract:env') }
+    }
     function Invoke-WebRequest {
       param([switch]$UseBasicParsing, $Uri, $OutFile)
       [Console]::Out.WriteLine('contract:download')
@@ -1333,8 +1357,10 @@ test('PowerShell mocked checksum mismatch terminates before archive access', t =
   // Never include child output or values in diagnostics, even on a failing mock.
   assert(result.error === undefined, 'Mocked PowerShell contract must launch');
   assert(result.status === 1, 'Checksum mismatch must terminate the mocked PowerShell script');
-  assert(result.stdout.replaceAll('\r\n', '\n').trim() === 'contract:download\ncontract:hash',
-    'Mismatch must follow download and hashing without archive access');
+  // The order on stdout pins that the proof-temp variable is published to
+  // GITHUB_ENV before the archive is downloaded and hashed; no archive opens.
+  assert(result.stdout.replaceAll('\r\n', '\n').trim() === 'contract:env\ncontract:download\ncontract:hash',
+    'Variable publication must precede download and hashing without archive access');
 });
 
 test('Windows PowerShell service proof preserves both exits and projects only complete boot fields', t => {
@@ -1412,12 +1438,30 @@ for (const [name, guard] of [
   ['drop executable major preflight', "$version -notmatch '\\(PostgreSQL\\) 16\\.[0-9]+'"],
   ['ignore executable native exit', '$LASTEXITCODE -ne 0'],
   ['remove extracted tree cleanup', 'Remove-Item -LiteralPath $proofRoot -Recurse -Force'],
+  ['remove proof-temp directory cleanup', 'Remove-Item -LiteralPath $proofTemp -Recurse -Force'],
+  ['drop proof-temp root selection', "$proofTemp = Join-Path $env:SystemDrive 'lc-pg16-tmp'"],
+  ['drop runner temp facts print', "Write-ProofPathFacts -Label 'runner_temp' -Path $env:RUNNER_TEMP"],
+  ['drop chosen temp facts print', "Write-ProofPathFacts -Label 'chosen' -Path $proofTemp"],
+  ['drop already-exists refusal', "throw 'PostgreSQL proof temp directory already exists'"],
+  ['drop ancestor fact line form', "[Console]::Error.WriteLine(\"proof_path_facts_ancestor label=$Label path=$ancestor reparse=$reparse\")"],
+  ['drop fact-unavailable fallback', "[Console]::Error.WriteLine(\"proof_path_facts label=$Label unavailable\")"],
+  ['drop proof-temp creation', 'New-Item -ItemType Directory -Path $proofTemp'],
+  ['drop proof-temp env publication',
+    '"WITSELF_LC_PROOF_TEMP=$proofTemp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'],
+  ['drop proof-temp cleanup-failed refusal', "throw 'PostgreSQL proof temp cleanup failed'"],
 ]) {
   test(`rejects PostgreSQL provisioning mutation: ${name}`, () => {
     assert(postgresProvision.includes(guard), 'Mutation must target a real guard');
     assert.throws(() => assertPostgresProvisionContract(postgresProvision.replace(guard, 'REMOVED')));
   });
 }
+
+test('rejects PostgreSQL provisioning mutation: smuggle a second GITHUB_ENV write', () => {
+  const smuggled = postgresProvision.replace(
+    '"WITSELF_LC_PROOF_TEMP=$proofTemp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8',
+    '"WITSELF_LC_PROOF_TEMP=$proofTemp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8\n"OTHER=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8');
+  assert.throws(() => assertPostgresProvisionContract(smuggled));
+});
 
 // Evaluate only the small expression grammar used by deployment and concurrency.
 // Never eval workflow source: mutation tests must not execute changed code.
