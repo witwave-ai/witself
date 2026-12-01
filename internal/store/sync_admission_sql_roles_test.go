@@ -214,6 +214,7 @@ func TestSyncPrincipalDProcedureContract(t *testing.T) {
 	}
 	t.Run("ReadSQL", syncDReadSQLContextRoleParent)
 	t.Run("ReadSQLPrefix", syncDReadSQLPrefixRoleParent)
+	t.Run("ReadSQLOrdinary", syncDReadSQLOrdinaryRoleParent)
 }
 
 // syncDPrincipalLeafPaths lists the restricted-role leaves of the BindSQL parent.

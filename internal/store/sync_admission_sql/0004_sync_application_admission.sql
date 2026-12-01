@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs preflight, require, the opening routine, the context routine, the prefix helper and the completion trigger.
+-- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read and the completion trigger.
 -- +goose Up
 -- +goose StatementBegin
 DO $install$
@@ -968,6 +968,157 @@ EXCEPTION WHEN data_exception THEN
     RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
 END
 $body$;
+$ddl$,
+$ddl$
+CREATE FUNCTION @app@.sync_d_read(account text, op bytea, physical_tx bigint,
+                                  backend_pid integer, conflict bytea)
+RETURNS TABLE(found boolean, op_key text, op_input bytea, body bytea,
+              signature bytea, history jsonb, ordinal bigint, settled_at timestamptz,
+              retain_until timestamptz, prefix_members bytea, prefix_commitment bytea,
+              receipt_status text, receipt_reason text, result_commitment bytea,
+              causal_result bytea)
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
+AS $body$
+DECLARE
+    c jsonb;
+    op_row @app@.sync_operations%ROWTYPE;
+    rec @app@.sync_receipts%ROWTYPE;
+    outbox @app@.sync_publication_outbox%ROWTYPE;
+    branch text;
+    branch_byte text;
+    member_digest text;
+    expect_prefix bytea;
+    descriptor bytea;
+    computed_prefix bytea;
+    storedbody bytea;
+    storedsig bytea;
+    storedcompkey text;
+    count_outbox bigint;
+BEGIN
+    c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+    IF c->>'mode' IS DISTINCT FROM 'inbound' THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    -- A65: piece 3 installs only the ordinary branch; a call with a non-NULL
+    -- conflict is refused with D0001 in one statement. Piece 4 replaces this
+    -- line with the reuse branch (reuse-row lookup, conflict-equal guard,
+    -- miss-recording UPDATE and reuse-row shape check).
+    IF conflict IS NOT NULL THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    SELECT o.* INTO op_row FROM @app@.sync_operations AS o
+     WHERE o.account_id = account AND o.operation_id = op FOR SHARE;
+    IF NOT FOUND OR op_row.admission_state <> 'terminal' OR op_row.receipt_ref <> op THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    SELECT e.* INTO rec FROM @app@.sync_receipts AS e
+     WHERE e.account_id = account AND e.operation_id = op FOR SHARE;
+    IF NOT FOUND
+       OR rec.comparison_key_id IS DISTINCT FROM op_row.comparison_key_id
+       OR rec.input_commitment IS DISTINCT FROM op_row.input_commitment
+       OR rec.original_lifecycle_epoch IS DISTINCT FROM op_row.original_lifecycle_epoch
+       OR rec.original_restore_marker IS DISTINCT FROM op_row.original_restore_marker
+       OR rec.original_capture_epoch IS DISTINCT FROM op_row.original_capture_epoch
+       OR rec.original_installation IS DISTINCT FROM op_row.original_installation
+       OR rec.original_replica IS DISTINCT FROM op_row.original_replica
+       OR rec.original_write_lineage IS DISTINCT FROM op_row.original_write_lineage
+       OR rec.original_sequence IS DISTINCT FROM op_row.original_sequence
+       OR pg_catalog.octet_length(rec.canonical_body) = 0
+       OR pg_catalog.octet_length(rec.signed_bytes) <> 64 THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    branch := 'ordinary';
+    branch_byte := '00';
+    member_digest := pg_catalog.encode(rec.input_commitment, 'hex');
+    storedbody := rec.canonical_body;
+    storedsig := rec.signed_bytes;
+    storedcompkey := rec.comparison_key_id;
+    -- A54: the historical-verifier pin L3h is taken here, before the outbox is
+    -- read. The second-session FOR UPDATE NOWAIT test (ReadLocks/VerifierHistory)
+    -- proves the row is held for share while the reader's transaction is open
+    -- and released after it ends.
+    PERFORM FROM @app@.sync_verifier_history AS v
+     WHERE v.account_id = account AND v.issuer_id = rec.issuer_id
+       AND v.authority_stream = rec.authority_stream
+       AND v.signing_key_id = rec.signing_key_id FOR SHARE;
+    SELECT pg_catalog.count(*) INTO count_outbox FROM @app@.sync_publication_outbox AS p
+     WHERE p.account_id = account AND p.operation_id = op
+       AND p.issuer_stream = rec.authority_stream
+       AND p.proof_kind = 'receipt' AND p.state = 'pending' AND p.witness_proof_ref IS NULL
+       AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex');
+    IF count_outbox <> 1 THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    SELECT p.* INTO outbox FROM @app@.sync_publication_outbox AS p
+     WHERE p.account_id = account AND p.operation_id = op
+       AND p.issuer_stream = rec.authority_stream
+       AND p.proof_kind = 'receipt' AND p.state = 'pending' AND p.witness_proof_ref IS NULL
+       AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex');
+    IF outbox.through_ordinal < 1 THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    IF outbox.through_ordinal = 1 THEN
+        expect_prefix := pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex');
+    ELSE
+        expect_prefix := @app@.sync_d_check_prefix(account, op, physical_tx, backend_pid,
+                                                   rec.authority_stream, outbox.through_ordinal - 1);
+    END IF;
+    descriptor := pg_catalog.decode('01' || branch_byte, 'hex') || expect_prefix
+        || op || pg_catalog.decode(member_digest, 'hex')
+        || pg_catalog.sha256(pg_catalog.convert_to('{"body":', 'UTF8') || storedbody
+            || pg_catalog.convert_to(',"signature":"' ||
+               pg_catalog.rtrim(pg_catalog.translate(pg_catalog.encode(storedsig, 'base64'),
+                   E'+/\n', '-_'), '=') || '"}', 'UTF8'));
+    computed_prefix := pg_catalog.sha256(
+        pg_catalog.convert_to('witself.sync.receipt-prefix.v1', 'UTF8') || pg_catalog.decode('00', 'hex')
+        || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(account, 'UTF8'))::bigint)
+        || pg_catalog.convert_to(account, 'UTF8')
+        || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(rec.authority_stream, 'UTF8'))::bigint)
+        || pg_catalog.convert_to(rec.authority_stream, 'UTF8')
+        || pg_catalog.int8send(outbox.through_ordinal) || descriptor);
+    IF outbox.prefix_members IS DISTINCT FROM descriptor
+       OR outbox.prefix_commitment IS DISTINCT FROM computed_prefix THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    -- A56(3)/A61: the recorded read_last is written in the exact shape that
+    -- sync_d_check_prefix's piece-2 shape guard accepts. A cast to jsonb is
+    -- applied to rec.issuer_authority_epoch because sync_receipts holds it as
+    -- text in the real schema (sync_migrations/0001_sync_schema.sql:88); the
+    -- guard requires jsonb_typeof(... issuer_authority_epoch) = 'object'.
+    UPDATE @app@.sync_writer_capabilities AS b SET manifest_version =
+        (b.manifest_version::jsonb || pg_catalog.jsonb_build_object(
+            'read_last', pg_catalog.jsonb_build_object(
+                'branch', branch,
+                'issuer_id', rec.issuer_id,
+                'authority_stream', rec.authority_stream,
+                'signing_key_id', rec.signing_key_id,
+                'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
+                'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
+                'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb,
+                'comparison_key_id', storedcompkey,
+                'ordinal', outbox.through_ordinal::text)))::text
+     WHERE b.account_id = account AND b.principal = session_user
+       AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
+       AND NOT b.enabled AND b.revoked_generation = 0;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    RETURN QUERY SELECT true::boolean, storedcompkey, rec.input_commitment,
+        storedbody, storedsig,
+        pg_catalog.jsonb_build_object(
+            'issuer_id', rec.issuer_id, 'authority_stream', rec.authority_stream,
+            'signing_key_id', rec.signing_key_id,
+            'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
+            'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
+            'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb),
+        outbox.through_ordinal, rec.settled_at, rec.retain_until,
+        outbox.prefix_members, outbox.prefix_commitment,
+        rec.status, rec.reason, rec.result_commitment, rec.causal_result;
+    RETURN;
+EXCEPTION WHEN data_exception THEN
+    RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+END
+$body$;
 $ddl$
     ] LOOP
         EXECUTE pg_catalog.replace(ddl, '@app@', pg_catalog.quote_ident(app));
@@ -978,6 +1129,7 @@ $ddl$
         'sync_d_open(text,bytea,text,text,text,jsonb,jsonb,jsonb)',
         'sync_d_context(text,bytea,bigint,integer,text,text)',
         'sync_d_check_prefix(text,bytea,bigint,integer,text,bigint)',
+        'sync_d_read(text,bytea,bigint,integer,bytea)',
         'sync_d_binding_end_fn()'
     ] LOOP
         ddl := pg_catalog.format('%I.%s', app, item);

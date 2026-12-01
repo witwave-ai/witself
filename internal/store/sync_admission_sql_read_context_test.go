@@ -132,12 +132,15 @@ func syncDReadParent(t *testing.T) {
 	}
 	runGroup("Context", syncDReadContextNames, syncDReadContextLeaves)
 	runGroup("Prefix", syncDReadPrefixNames, syncDReadPrefixLeaves)
+	runGroup("Ordinary", syncDReadOrdinaryNames, syncDReadOrdinaryLeaves)
+	syncDReadOrdinaryLockLeaves(t, db, leaf)
 	var got []string
 	for path := range visited {
 		got = append(got, path)
 	}
 	slices.Sort(got)
-	want := strings.Fields(syncDReadFoundationPaths + syncDReadPrefixPathsForReadParent)
+	want := strings.Fields(syncDReadFoundationPaths + syncDReadPrefixPathsForReadParent +
+		syncDReadOrdinaryPathsForReadParent + syncDReadOrdinaryLockPaths)
 	slices.Sort(want)
 	syncDAssert(t, slices.Equal(got, want), "sync_d_context leaf census mismatch")
 }
