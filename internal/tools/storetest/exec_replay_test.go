@@ -197,6 +197,24 @@ func TestExecAbnormalCoverageStillRequiresMatchingStructure(t *testing.T) {
 	}
 }
 
+func TestExecPublishesLegacyDuplicateSpanOrder(t *testing.T) {
+	const first, second = "p/a.go:1.1,2.1 1 1\n", "p/a.go:1.1,2.1 2 1\n"
+	const want = "mode: atomic\n" + second + first
+	denominator := testProfile(t, "mode: atomic\n"+first+second)
+	dir := t.TempDir()
+	workerPath, published := filepath.Join(dir, "worker.out"), filepath.Join(dir, "published.out")
+	if err := os.WriteFile(workerPath, []byte(want), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := routedRun{flags: TestFlags{CoverProfile: published}}
+	if err := run.checkWorkerProfile(workerPath, denominator, "100.0", false); err != nil {
+		t.Fatalf("legacy worker profile rejected: %v", err)
+	}
+	if got := readProcessFile(t, published, "worker profile missing"); string(got) != want {
+		t.Fatalf("published profile = %q; want %q", got, want)
+	}
+}
+
 func TestExecConverterRecordCeilingIsOneMiB(t *testing.T) {
 	const fatal = "converter record limit differed from one MiB"
 	const oneMiB = 1024 * 1024

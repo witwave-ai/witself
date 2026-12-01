@@ -195,16 +195,53 @@ func coverageStructure(a, b coverageSummary) (missing, extra string, order bool,
 	return missing, extra, !slices.Equal(a.order, b.order), weight
 }
 
-// MergeProfiles returns the sole worker profile verbatim.
-func MergeProfiles(profiles []Profile) ([]byte, error) {
-	switch len(profiles) {
-	case 0:
+type workerCoverage struct {
+	id      string
+	profile Profile
+}
+
+// MergeProfiles matches blocks positionally, including repeated spans, and
+// returns a sole worker's original bytes after validation.
+func MergeProfiles(denominator Profile, workers []workerCoverage) ([]byte, error) {
+	if len(workers) == 0 {
 		return nil, failf("coverage: no worker profiles")
-	case 1:
-		return bytes.Clone(profiles[0].raw), nil
-	default:
-		return nil, failf("coverage: merging worker profiles is not built")
 	}
+	counts := make([]uint64, len(denominator.Blocks))
+	for _, worker := range workers {
+		profile := worker.profile
+		if len(profile.raw) == 0 {
+			return nil, failf("coverage: missing profile for worker %s", worker.id)
+		}
+		if profile.Mode != denominator.Mode {
+			return nil, failf("coverage: profile mode differs for worker %s", worker.id)
+		}
+		if !slices.EqualFunc(profile.Blocks, denominator.Blocks, func(a, b CoverageBlock) bool {
+			return a.Span == b.Span && a.Statements == b.Statements
+		}) {
+			return nil, failf("coverage: profile structure differs for worker %s", worker.id)
+		}
+		if len(workers) == 1 {
+			return bytes.Clone(profile.raw), nil
+		}
+		for i, block := range profile.Blocks {
+			if denominator.Mode == "set" {
+				if block.Count != 0 {
+					counts[i] = 1
+				}
+				continue
+			}
+			if block.Count > math.MaxInt64-counts[i] {
+				return nil, failf("coverage: profile count overflow for worker %s at block %d", worker.id, i+1)
+			}
+			counts[i] += block.Count
+		}
+	}
+	var merged bytes.Buffer
+	fmt.Fprintf(&merged, "mode: %s\n", denominator.Mode)
+	for i, block := range denominator.Blocks {
+		fmt.Fprintf(&merged, "%s %d %d\n", block.Span, block.Statements, counts[i])
+	}
+	return merged.Bytes(), nil
 }
 
 func safeSpan(span string) string {

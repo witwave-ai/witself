@@ -128,7 +128,7 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 			// and cmd/go adds its own.
 			closing = ""
 		}
-		r.record(events.renderer.render(replayContext, r.stdout, closing))
+		r.record(replayWorkers(replayContext, r.stdout, []workerTranscript{{worker.workerLocation, events.renderer, closing}}, false))
 	}
 	if r.flags.CoverProfile != "" && r.ctx.Err() == nil {
 		r.record(r.checkWorkerProfile(profile, denominator, events.percentage, result.status != 0))
@@ -194,7 +194,13 @@ func (r *routedRun) checkWorkerProfile(path string, denominator Profile, percent
 		return err
 	}
 	r.workerProfile = profile
-	if err := publishAtomic(r.flags.CoverProfile, profile.raw); err != nil {
+	// The legacy receipt check above admits Go's duplicate-span permutations.
+	// This profile already passed that check. No other profile is being aligned.
+	merged, err := MergeProfiles(profile, []workerCoverage{{id: "0", profile: profile}})
+	if err != nil {
+		return err
+	}
+	if err := publishAtomic(r.flags.CoverProfile, merged); err != nil {
 		return failf("coverage: cannot publish profile")
 	}
 	return nil

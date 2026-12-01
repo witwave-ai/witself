@@ -113,7 +113,7 @@ func TestParseProfileLongRow(t *testing.T) {
 	if len(profile.Blocks) != 3 || profile.Blocks[1] != (CoverageBlock{span, 1, 4}) || profile.Blocks[2] != (CoverageBlock{coverSecond, 1, 0}) {
 		t.Fatal("lost or misparsed a long profile row or the following row")
 	}
-	got, err := MergeProfiles([]Profile{profile})
+	got, err := MergeProfiles(profile, []workerCoverage{{"0", profile}})
 	if err != nil || string(got) != raw {
 		t.Fatal("one-profile merge lost the original bytes of the long row")
 	}
@@ -153,7 +153,7 @@ func TestRecordedDuplicateCoverage(t *testing.T) {
 	if err := CheckCoverage(worker, denominator, "atomic", "100.0"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := MergeProfiles([]Profile{worker}); err != nil || string(got) != workerText {
+	if got, err := MergeProfiles(denominator, []workerCoverage{{"0", worker}}); err != nil || string(got) != workerText {
 		t.Fatal("one-profile merge lost the recorded bytes")
 	}
 }
@@ -219,7 +219,8 @@ func TestMergeProfilesIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw[0] = '!'
-	got, err := MergeProfiles([]Profile{profile})
+	workers := []workerCoverage{{"0", profile}}
+	got, err := MergeProfiles(profile, workers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,22 +228,112 @@ func TestMergeProfilesIdentity(t *testing.T) {
 		t.Fatal("one-profile merge lost byte identity")
 	}
 	got[0] = '!'
-	got, err = MergeProfiles([]Profile{profile})
+	got, err = MergeProfiles(profile, workers)
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatal("one-profile merge allowed its output to change the stored profile")
 	}
 }
 
 func TestMergeProfilesErrors(t *testing.T) {
-	_, err := MergeProfiles(nil)
+	_, err := MergeProfiles(Profile{}, nil)
 	wantCoverageError(t, err, "coverage: no worker profiles")
+	denominator := testProfile(t, "mode: atomic\n")
+	got, err := MergeProfiles(denominator, []workerCoverage{{"0", denominator}, {"1", denominator}})
+	if err != nil || string(got) != "mode: atomic\n" {
+		t.Fatalf("empty merged profile = %q, %v; want mode header only", got, err)
+	}
 }
 
-func TestMergeProfilesRefusesSeveral(t *testing.T) {
-	profile := testProfile(t, coverModeLine+coverFirstHit)
-	got, err := MergeProfiles([]Profile{profile, profile})
-	wantCoverageError(t, err, "coverage: merging worker profiles is not built")
-	if got != nil {
-		t.Fatal("refused merge returned profile bytes")
+func TestMergeProfilesPositions(t *testing.T) {
+	const first, other, third, last = "p/a.go:1.1,2.1", "p/b.go:3.1,4.1", "p/c.go:5.1,6.1", "p/d.go:7.1,8.1"
+	wantCount := [3]string{
+		first + " 2 3\n" + other + " 1 0\n" + first + " 3 6\n" + third + " 1 0\n" + last + " 1 0\n",
+		first + " 2 11\n" + other + " 1 0\n" + first + " 3 6\n" + third + " 1 5\n" + last + " 1 0\n",
+		first + " 2 15\n" + other + " 1 0\n" + first + " 3 7\n" + third + " 1 5\n" + last + " 1 2\n",
+	}
+	for _, tc := range []struct {
+		mode string
+		want [3]string
+	}{
+		{"count", wantCount},
+		{"atomic", wantCount},
+		{"set", [3]string{
+			first + " 2 1\n" + other + " 1 0\n" + first + " 3 1\n" + third + " 1 0\n" + last + " 1 0\n",
+			first + " 2 1\n" + other + " 1 0\n" + first + " 3 1\n" + third + " 1 1\n" + last + " 1 0\n",
+			first + " 2 1\n" + other + " 1 0\n" + first + " 3 1\n" + third + " 1 1\n" + last + " 1 1\n",
+		}},
+	} {
+		header := "mode: " + tc.mode + "\n"
+		denominator := testProfile(t, header+first+" 2 0\n"+other+" 1 1\n"+first+" 3 0\n"+third+" 1 0\n"+last+" 1 0\n")
+		workers := []workerCoverage{
+			{"exclusive", testProfile(t, header+first+" 2 1\n"+other+" 1 0\n"+first+" 3 0\n"+third+" 1 0\n"+last+" 1 0\n")},
+			{"0", testProfile(t, header+first+" 2 2\n"+other+" 1 0\n"+first+" 3 6\n"+third+" 1 0\n"+last+" 1 0\n")},
+			{"1", testProfile(t, header+first+" 2 8\n"+other+" 1 0\n"+first+" 3 0\n"+third+" 1 5\n"+last+" 1 0\n")},
+			{"2", testProfile(t, header+first+" 2 4\n"+other+" 1 0\n"+first+" 3 1\n"+third+" 1 0\n"+last+" 1 2\n")},
+		}
+		for i, name := range []string{"two", "three", "four"} {
+			t.Run(tc.mode+"/"+name, func(t *testing.T) {
+				got, err := MergeProfiles(denominator, workers[:i+2])
+				if err != nil || string(got) != header+tc.want[i] {
+					t.Fatalf("merged bytes = %q, %v; want %q", got, err, header+tc.want[i])
+				}
+			})
+		}
+	}
+}
+
+func TestMergeProfilesRejectsWorker(t *testing.T) {
+	const first, second, dup = "p/a.go:1.1,2.1 1 1\n", "p/b.go:3.1,4.1 3 2\n", "p/a.go:1.1,2.1 2 3\n"
+	denominator := testProfile(t, coverModeLine+first+second+dup)
+	for _, tc := range []struct {
+		name, raw, problem string
+	}{
+		{"missing_block", coverModeLine + first + second, "structure differs"},
+		{"extra_block", coverModeLine + first + second + dup + dup, "structure differs"},
+		{"different_file", coverModeLine + first + "p/c.go:3.1,4.1 3 2\n" + dup, "structure differs"},
+		{"different_span", coverModeLine + first + "p/b.go:3.1,5.1 3 2\n" + dup, "structure differs"},
+		{"reordered_blocks", coverModeLine + second + first + dup, "structure differs"},
+		{"reordered_duplicates", coverModeLine + dup + second + first, "structure differs"},
+		{"different_weight", coverModeLine + first + second + "p/a.go:1.1,2.1 4 3\n", "structure differs"},
+		{"mixed_modes", "mode: count\n" + first + second + dup, "mode differs"},
+		{"missing_profile", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var worker Profile
+			want := "coverage: missing profile for worker 17"
+			if tc.raw != "" {
+				worker = testProfile(t, tc.raw)
+				want = "coverage: profile " + tc.problem + " for worker 17"
+			}
+			workers := []workerCoverage{{"0", denominator}, {"17", worker}}
+			for _, set := range [][]workerCoverage{workers, workers[1:]} {
+				_, err := MergeProfiles(denominator, set)
+				wantCoverageError(t, err, want)
+			}
+		})
+	}
+}
+
+func TestMergeProfilesSignedLimit(t *testing.T) {
+	const block = "p/a.go:1.1,2.1 1 "
+	for _, mode := range []string{"count", "atomic"} {
+		header := "mode: " + mode + "\n"
+		denominator := testProfile(t, header+block+"0\n")
+		workers := []workerCoverage{
+			{"exclusive", testProfile(t, header+block+"9223372036854775806\n")},
+			{"0", testProfile(t, header+block+"1\n")},
+			{"1", testProfile(t, header+block+"1\n")},
+		}
+		t.Run(mode+"/limit", func(t *testing.T) {
+			got, err := MergeProfiles(denominator, workers[:2])
+			want := header + block + "9223372036854775807\n"
+			if err != nil || string(got) != want {
+				t.Fatalf("merged bytes = %q, %v; want %q", got, err, want)
+			}
+		})
+		t.Run(mode+"/overflow", func(t *testing.T) {
+			_, err := MergeProfiles(denominator, workers)
+			wantCoverageError(t, err, "coverage: profile count overflow for worker 1 at block 1")
+		})
 	}
 }

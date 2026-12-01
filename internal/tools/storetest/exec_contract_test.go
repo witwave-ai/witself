@@ -119,7 +119,7 @@ func TestExecAccountsOriginalEventBeforeRendering(t *testing.T) {
 	accept := execContractFunction(t, "exec_stream_unix.go", "accept")
 	decode := execContractCall(accept.Body, "ParseEvent")
 	account := execContractCall(accept.Body, "Add")
-	render := execContractCall(accept.Body, "observe")
+	render := execContractCall(accept.Body, "observeRecord")
 	if decode == token.NoPos || account == token.NoPos || render == token.NoPos || decode >= account || account >= render {
 		t.Fatal("runner must account for the converter event before rendering it")
 	}

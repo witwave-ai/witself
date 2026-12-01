@@ -11,6 +11,11 @@ import (
 	"unicode/utf8"
 )
 
+const replayName = "=== NAME  \n"
+
+// test2json has already unescaped these bytes in ordinary output events.
+var replayEscapes = strings.NewReplacer("\x1b", "\x1b\x1b", "\x16", "\x1b\x16", "\x0f", "\x1b\x0f", "\x0e", "\x1b\x0e")
+
 const (
 	linePrefixLimit       = 64 << 10
 	diagnosticPrefixLimit = 1 << 10

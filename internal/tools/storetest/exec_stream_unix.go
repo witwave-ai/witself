@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -61,6 +63,9 @@ func (s *eventStream) Write(data []byte) (int, error) {
 		if !newline {
 			break
 		}
+		if s.renderer != nil && s.renderer.jsonMode {
+			s.record = append(s.record, '\n')
+		}
 		s.accept(s.record)
 		s.record = s.record[:0]
 		data = rest
@@ -79,7 +84,7 @@ func (s *eventStream) accept(raw []byte) {
 	s.observed.add(event)
 	_ = s.accounting.Add(event)
 	if s.renderer != nil {
-		s.renderer.observe(event)
+		s.renderer.observeRecord(event, raw)
 	}
 	if event.Action != "output" {
 		return
@@ -108,23 +113,32 @@ func (s *eventStream) coverageLine(line, _ string) {
 	// cmd/go takes the first regexp match of coverage: (.*)\n anywhere in
 	// the output. The runner takes the first whole line with a valid value
 	// and checks that value against the worker profile.
+	if s.percentage == "" {
+		s.percentage = coverageReceipt(line)
+	}
+}
+
+func coverageReceipt(line string) string {
 	value, ok := strings.CutPrefix(line, "coverage: ")
-	if !ok || s.percentage != "" {
-		return
+	if !ok {
+		return ""
 	}
 	if value == "[no statements]" {
-		s.percentage = value
-		return
+		return value
 	}
 	number, suffix, ok := strings.Cut(value, "% of statements")
 	if ok && coveragePercent.MatchString(number) && (suffix == "" || strings.HasPrefix(suffix, " in ") && len(suffix) > len(" in ")) {
-		s.percentage = number
+		return number
 	}
+	return ""
 }
 
 func (s *eventStream) finish(status int, shuffled bool) (Ledger, error) {
 	if s.err == nil && len(s.record) > 0 {
 		s.accept(s.record)
+	}
+	if s.renderer != nil {
+		s.renderer.exitStatus = status
 	}
 	s.packageRace = s.packageRace || s.coverageTest == "" &&
 		string(s.coverageLines.pending.prefix) == "WARNING: DATA RACE"
@@ -144,18 +158,31 @@ func (s *eventStream) finish(status int, shuffled bool) (Ledger, error) {
 // failureRenderer spools events to disk to retain output order while waiting
 // for the terminal status of each test. Raw output is always replayed.
 type failureRenderer struct {
-	file           *os.File
-	encoder        *json.Encoder
-	status         map[string]string
-	err            error
-	records        int
-	closingRecord  int
-	closingKind    string
-	previousOutput bool
+	file                                  *os.File
+	encoder                               *json.Encoder
+	status                                map[string]string
+	err                                   error
+	records                               int
+	closingRecord                         int
+	closingKind                           string
+	previousOutput                        bool
+	jsonMode                              bool
+	seed                                  string
+	cover                                 bool
+	startedTests                          bool
+	seedRecord, coverageAfter             int
+	covered, timeoutCover, coverCandidate replayRecords
+	coverTest, coverText                  string
+	coverComplete                         bool
+	exitStatus                            int
 }
 
+type replayRecords struct{ first, last int }
+
+func (r replayRecords) contains(record int) bool { return r.first <= record && record <= r.last }
+
 func newFailureRenderer(dir string) (*failureRenderer, error) {
-	file, err := os.Create(filepath.Join(dir, "output.json"))
+	file, err := os.CreateTemp(dir, "output-*.json")
 	if err != nil {
 		return nil, failf("output: cannot create spool")
 	}
@@ -163,6 +190,10 @@ func newFailureRenderer(dir string) (*failureRenderer, error) {
 }
 
 func (r *failureRenderer) observe(event Event) {
+	r.observeRecord(event, nil)
+}
+
+func (r *failureRenderer) observeRecord(event Event, raw []byte) {
 	switch {
 	case terminalAction(event.Action) && event.Test != "":
 		r.status[event.Test] = event.Action
@@ -174,64 +205,183 @@ func (r *failureRenderer) observe(event Event) {
 			r.closingKind = "frame"
 		}
 	case event.Action == "output" && r.err == nil:
-		r.err = r.encoder.Encode(event)
 		r.records++
+		r.observeFrames(event)
+		if !r.jsonMode {
+			r.err = r.encoder.Encode(event)
+		}
 	}
+	if r.jsonMode && r.err == nil {
+		_, r.err = r.file.Write(raw)
+	}
+	r.startedTests = r.startedTests || event.Test != ""
 	r.previousOutput = event.Action == "output"
 }
 
+func (r *failureRenderer) observeFrames(event Event) {
+	if event.Test == "" && event.OutputType == "frame" && (event.Output == "PASS\n" || event.Output == "FAIL\n") {
+		r.coverageAfter = r.records
+		r.startedTests = true
+	}
+	if event.OutputType != "" {
+		return
+	}
+	// Testing emits its seed after package init and before any tests. Its
+	// coverage report is the first output after testing's marked result.
+	if event.Test == "" && !r.startedTests && r.seed != "" && event.Output == r.seed {
+		r.seedRecord = r.records
+	}
+	if !r.cover {
+		return
+	}
+	candidate := &r.coverCandidate
+	adjacent := candidate.first != 0 && candidate.last == r.records-1 && r.coverTest == event.Test
+	if adjacent && r.coverComplete && coverageReceipt(r.coverText) != "" && strings.HasPrefix(event.Output, "panic: test timed out after ") {
+		// testing's alarm calls m.after before panicking, while the test owns output.
+		r.timeoutCover = *candidate
+	}
+	if !adjacent || r.coverComplete {
+		if !strings.HasPrefix(event.Output, "coverage: ") {
+			return
+		}
+		*candidate, r.coverText, r.coverTest = replayRecords{first: r.records}, "", event.Test
+	}
+	part, complete := strings.CutSuffix(event.Output, "\n")
+	r.coverText += part[:min(len(part), 80-len(r.coverText))]
+	candidate.last = r.records
+	r.coverComplete = complete
+	if complete && coverageReceipt(r.coverText) != "" && event.Test == "" && r.coverageAfter != 0 && candidate.first == r.coverageAfter+1 {
+		r.covered = *candidate
+	}
+}
+
+func (r *failureRenderer) privateRecord(record int, event Event, closing string, multi bool) bool {
+	return record == r.closingRecord && event.Test == "" && event.OutputType == r.closingKind && event.Output == closing ||
+		multi && (record == r.seedRecord || r.covered.contains(record) || r.exitStatus == 2 && r.timeoutCover.contains(record))
+}
+
 func (r *failureRenderer) render(ctx context.Context, out io.Writer, closing string) error {
+	return r.renderSpool(ctx, &replayOutput{out: out, atLineStart: true}, closing)
+}
+
+func (r *failureRenderer) renderSpool(ctx context.Context, output *replayOutput, closing string) error {
 	if r.err != nil {
 		return failf("output: cannot write spool")
 	}
 	if _, err := r.file.Seek(0, io.SeekStart); err != nil {
 		return failf("output: cannot read spool")
 	}
-	decoder := json.NewDecoder(bufio.NewReader(r.file))
-	output := replayOutput{out: out, atLineStart: true}
+	reader := bufio.NewReader(r.file)
 	var filter replayFilter
-	for record := 1; ; record++ {
-		if ctx.Err() != nil {
-			return nil // The run reports the interruption after cleanup.
+	var offset int64
+	for line, record := 1, 0; ctx.Err() == nil; line++ {
+		raw, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return failf("output: cannot read spool")
 		}
-		var event Event
-		err := decoder.Decode(&event)
-		if errors.Is(err, io.EOF) {
-			return nil
+		if raw == "" {
+			break
 		}
+		offset += int64(len(raw))
+		event, err := ParseEvent([]byte(raw), line)
 		if err != nil {
 			return failf("output: cannot read spool")
 		}
+		if event.Action == "output" {
+			record++
+			if (output.marked || !r.jsonMode) && r.privateRecord(record, event, closing, output.marked) {
+				continue
+			}
+		}
+		if r.jsonMode {
+			if !output.atLineStart {
+				raw = "\n" + raw
+			}
+			if err := writeReplayText(output.out, raw); err != nil {
+				return err
+			}
+			output.atLineStart = strings.HasSuffix(raw, "\n")
+			continue
+		}
 		status := r.status[event.Test]
-		isClosing := record == r.closingRecord && event.Test == "" &&
-			event.OutputType == r.closingKind && event.Output == closing
 		if event.Test != filter.test || event.OutputType == "frame" {
 			filter = replayFilter{test: event.Test}
 		}
-		if isClosing {
-			continue
-		}
 		if status == "pass" || status == "skip" {
 			if event.OutputType != "frame" {
-				if err := filter.replay(ctx, &output, r.file, decoder.InputOffset(), event.Output); err != nil {
+				if err := filter.replay(ctx, output, r.file, offset, event.Output); err != nil {
 					return err
 				}
 			}
 			continue
 		}
-		if err := output.write(event.Test, event.Output); err != nil {
+		if err := output.write(event.Test, event.Output, event.OutputType == "frame"); err != nil {
 			return err
 		}
 	}
+	return nil // The run reports any interruption after cleanup.
+}
+
+type workerTranscript struct {
+	workerLocation
+	renderer *failureRenderer
+	closing  string
+}
+
+// replayWorkers receives completed private spools. In JSON mode they contain
+// the converter's original event bytes, including fields accounting ignores.
+func replayWorkers(ctx context.Context, out io.Writer, workers []workerTranscript, jsonMode bool) error {
+	if len(workers) == 1 && !jsonMode {
+		return workers[0].renderer.render(ctx, out, workers[0].closing)
+	}
+	workers = slices.SortedFunc(slices.Values(workers), func(a, b workerTranscript) int {
+		return cmp.Or(cmp.Compare(a.phase, b.phase), cmp.Compare(a.index, b.index)) // exclusive precedes parallel
+	})
+	output := replayOutput{out: out, marked: len(workers) > 1, atLineStart: true}
+	for _, worker := range workers {
+		if ctx.Err() != nil {
+			break
+		}
+		err := worker.renderer.renderSpool(ctx, &output, worker.closing)
+		if !jsonMode && err == nil && ctx.Err() == nil {
+			err = output.writeFrame("", replayName)
+		}
+		if err != nil {
+			reason := strings.TrimPrefix(err.Error(), "store-runner: FAIL output: ")
+			return failf("worker %s/%d output: %s", worker.phase, worker.index, reason)
+		}
+	}
+	return nil
 }
 
 type replayOutput struct {
 	out         io.Writer
 	previous    string
 	atLineStart bool
+	marked      bool
+	started     bool
 }
 
-func (w *replayOutput) write(test, text string) error {
+func (w *replayOutput) writeFrame(test, text string) error {
+	w.previous, w.started = test, true
+	return writeReplayText(w.out, "\x16"+strings.TrimPrefix(text, "\x16"))
+}
+
+func (w *replayOutput) write(test, text string, frame bool) error {
+	if w.marked {
+		if frame {
+			return w.writeFrame(test, text)
+		}
+		if text == "" {
+			return nil
+		}
+		if !w.started || test != w.previous {
+			if err := w.writeFrame(test, "=== NAME  "+test+"\n"); err != nil {
+				return err
+			}
+		}
+		return writeReplayText(w.out, replayEscapes.Replace(text))
+	}
 	line := strings.ReplaceAll(text, "\x16", "")
 	if test != "" && test != w.previous {
 		prefix := "=== NAME  " + test + "\n"
@@ -240,12 +390,19 @@ func (w *replayOutput) write(test, text string) error {
 		}
 		line = prefix + line
 	}
-	if _, err := io.WriteString(w.out, line); err != nil {
-		return failf("output: cannot write test output")
+	if err := writeReplayText(w.out, line); err != nil {
+		return err
 	}
 	if line != "" {
 		w.previous = test
 		w.atLineStart = strings.HasSuffix(line, "\n")
+	}
+	return nil
+}
+
+func writeReplayText(out io.Writer, text string) error {
+	if _, err := io.WriteString(out, text); err != nil {
+		return failf("output: cannot write test output")
 	}
 	return nil
 }
@@ -269,7 +426,11 @@ func (f *replayFilter) replay(ctx context.Context, out *replayOutput, file *os.F
 		if !f.hidden && ctx.Err() == nil {
 			// Keep lines classified as raw. A failing test's print can still
 			// be classified as a log of the converter's active test.
-			if err := out.write("", text[:len(text)-len(rest)]); err != nil {
+			test := ""
+			if out.marked {
+				test = f.test
+			}
+			if err := out.write(test, text[:len(text)-len(rest)], false); err != nil {
 				return err
 			}
 		}
