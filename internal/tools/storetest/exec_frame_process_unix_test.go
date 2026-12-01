@@ -63,9 +63,12 @@ func TestExecReplayRealPrivateFrames(t *testing.T) {
 					t.Fatalf("worker %d before replay: got %q, want %q", i, got, tc.before)
 				}
 			}
-			for _, mode := range []string{"text", "json"} {
-				t.Run(mode, func(t *testing.T) {
-					jsonMode := mode == "json"
+			for _, mode := range []struct {
+				name string
+				kind replayMode
+			}{{"plain", replayText}, {"marked", replayMarked}, {"json", replayJSON}} {
+				t.Run(mode.name, func(t *testing.T) {
+					jsonMode := mode.kind == replayJSON
 					var workers []workerTranscript
 					for i, transcript := range transcripts {
 						worker := replayFixtureWorker(t, "parallel", i, jsonMode)
@@ -81,14 +84,25 @@ func TestExecReplayRealPrivateFrames(t *testing.T) {
 						workers = append(workers, worker)
 					}
 					var replay bytes.Buffer
-					if err := replayWorkers(t.Context(), &replay, workers, jsonMode); err != nil {
+					if err := replayWorkers(t.Context(), &replay, workers, mode.kind); err != nil {
 						t.Fatal(err)
 					}
 					data := replay.Bytes()
-					if !jsonMode {
+					if mode.kind == replayMarked {
 						data = convertReplayFrameFixture(t, converter, data)
 					}
-					if got, want := replayFrameDiagnostics(t, data), tc.after+tc.after; got != want {
+					var got string
+					if mode.kind == replayText {
+						checkFanoutTextControls(t, data)
+						for _, line := range strings.SplitAfter(replay.String(), "\n") {
+							if replayFrameDiagnostic(line) {
+								got += line
+							}
+						}
+					} else {
+						got = replayFrameDiagnostics(t, data)
+					}
+					if want := tc.after + tc.after; got != want {
 						t.Fatalf("replayed diagnostics: got %q, want %q", got, want)
 					}
 				})
@@ -141,13 +155,7 @@ func replayFrameDiagnostics(t *testing.T, data []byte) string {
 		if event.Action != "output" {
 			continue
 		}
-		switch {
-		case strings.HasPrefix(event.Output, "-test.shuffle "),
-			strings.HasPrefix(event.Output, "coverage: "),
-			strings.HasPrefix(event.Output, "panic: "),
-			event.Output == "interposed package diagnostic\n",
-			event.Output == "seed relay separator\n",
-			event.Output == "identical receipt separator\n":
+		if replayFrameDiagnostic(event.Output) {
 			output.WriteString(event.Output)
 		}
 	}
@@ -155,4 +163,13 @@ func replayFrameDiagnostics(t *testing.T, data []byte) string {
 		t.Fatalf("read replay frame fixture events: %v", err)
 	}
 	return output.String()
+}
+
+func replayFrameDiagnostic(line string) bool {
+	return strings.HasPrefix(line, "-test.shuffle ") ||
+		strings.HasPrefix(line, "coverage: ") ||
+		strings.HasPrefix(line, "panic: ") ||
+		line == "interposed package diagnostic\n" ||
+		line == "seed relay separator\n" ||
+		line == "identical receipt separator\n"
 }

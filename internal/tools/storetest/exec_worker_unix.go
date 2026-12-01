@@ -42,7 +42,7 @@ func (r *routedRun) workerCommand(worker workerPlan) (*exec.Cmd, string, error) 
 	if r.flags.PanicOnExit0 {
 		args = append(args, "-test.paniconexit0")
 	}
-	if r.flags.Shuffle != "" || r.workers > 1 {
+	if r.flags.Shuffle != "" {
 		args = append(args, "-test.shuffle="+strconv.FormatInt(r.seed, 10))
 	}
 	if r.flags.Count != 0 {
@@ -104,7 +104,8 @@ func (r *routedRun) runWorker(worker workerPlan) (execution workerExecution) {
 	defer func() { _ = reader.Close() }()
 	defer func() { _ = writer.Close() }()
 	events := eventStream{accounting: NewAccounting(r.pkg, worker.names, r.seed)}
-	if r.flags.Shuffle == "" && r.workers <= 1 {
+	shuffled := r.flags.Shuffle != ""
+	if !shuffled {
 		events.accounting.seedText = ""
 	}
 	if !r.flags.Test2JSON || r.workers > 1 {
@@ -118,7 +119,9 @@ func (r *routedRun) runWorker(worker workerPlan) (execution workerExecution) {
 			events.renderer.batch = true
 			events.renderer.allOutput = r.flags.Test2JSON
 			events.renderer.cover = r.flags.CoverProfile != ""
-			events.renderer.seed = "-test.shuffle " + strconv.FormatInt(r.seed, 10) + "\n"
+			if shuffled {
+				events.renderer.seed = events.accounting.seedText + "\n"
+			}
 		}
 	}
 	converterCmd := exec.Command(r.converter, "-p", r.pkg)
@@ -157,7 +160,7 @@ func (r *routedRun) runWorker(worker workerPlan) (execution workerExecution) {
 		return execution
 	}
 	var accountErr error
-	execution.ledger, accountErr = events.finish(result.status, r.flags.Shuffle != "" || r.workers > 1)
+	execution.ledger, accountErr = events.finish(result.status, shuffled)
 	execution.err = errors.Join(execution.err, accountErr, workerFailure(result, &events, output.outputErr))
 	execution.transcript.closing = closing
 	execution.profile, execution.percentage = profile, events.percentage

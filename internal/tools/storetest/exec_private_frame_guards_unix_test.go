@@ -105,7 +105,7 @@ func feedReplayGuardTranscript(t *testing.T, worker workerTranscript, input stri
 func assertGuardReplayBytes(t *testing.T, workers []workerTranscript, want string) {
 	t.Helper()
 	var replay strings.Builder
-	if err := replayWorkers(t.Context(), &replay, workers, true); err != nil {
+	if err := replayWorkers(t.Context(), &replay, workers, replayJSON); err != nil {
 		t.Fatal(err)
 	}
 	if got := replay.String(); got != want {

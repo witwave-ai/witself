@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"strings"
@@ -37,7 +38,7 @@ func (r *routedRun) runSingleWorker(denominator Profile) {
 				transcript.closing = ""
 			}
 		}
-		r.record(replayWorkers(replayContext, r.stdout, []workerTranscript{transcript}, false))
+		r.record(transcript.renderer.render(replayContext, r.stdout, transcript.closing))
 	}
 	if r.flags.CoverProfile != "" && r.ctx.Err() == nil {
 		r.record(r.checkWorkerProfile(execution.profile, denominator, execution.percentage, execution.row.status != 0))
@@ -105,7 +106,7 @@ func (r *routedRun) runFanout(denominator Profile) {
 	if r.flags.CoverProfile != "" && r.ctx.Err() == nil {
 		r.record(r.mergeWorkerCoverage(denominator, coverage))
 	}
-	r.replayFanout(transcripts)
+	r.replayFanout(r.stdout, transcripts)
 }
 
 func (r *routedRun) recordUnstarted(worker workerPlan, cause error) {
@@ -164,15 +165,21 @@ func (r *routedRun) mergeWorkerCoverage(denominator Profile, coverage []workerCo
 	return r.publishWorkerProfile(merged)
 }
 
-func (r *routedRun) replayFanout(transcripts []workerTranscript) {
+func (r *routedRun) replayFanout(out io.Writer, transcripts []workerTranscript) {
 	if len(transcripts) == 0 {
 		return
 	}
-	if _, err := fmt.Fprintf(r.stdout, "-test.shuffle %d\n", r.seed); err != nil {
-		r.record(failf("output: cannot forward seed"))
-		return
+	if r.flags.Shuffle != "" {
+		if _, err := fmt.Fprintf(out, "-test.shuffle %d\n", r.seed); err != nil {
+			r.record(failf("output: cannot forward seed"))
+			return
+		}
 	}
-	r.record(replayWorkers(r.output, r.stdout, transcripts, false))
+	mode, mark := replayText, ""
+	if r.flags.Test2JSON {
+		mode, mark = replayMarked, "\x16"
+	}
+	r.record(replayWorkers(r.output, out, transcripts, mode))
 	status := "PASS"
 	for _, row := range r.rows {
 		if row.status != 0 {
@@ -182,7 +189,7 @@ func (r *routedRun) replayFanout(transcripts []workerTranscript) {
 	if len(r.errs) != 0 || r.ctx.Err() != nil {
 		status = "FAIL"
 	}
-	if _, err := fmt.Fprintf(r.stdout, "\x16%s\n", status); err != nil {
+	if _, err := fmt.Fprintf(out, "%s%s\n", mark, status); err != nil {
 		r.record(failf("output: cannot forward test result"))
 		return
 	}
@@ -191,7 +198,7 @@ func (r *routedRun) replayFanout(transcripts []workerTranscript) {
 		if statements, _ := r.workerProfile.Totals(); statements == 0 {
 			receipt = "coverage: [no statements]\n"
 		}
-		if _, err := fmt.Fprint(r.stdout, receipt); err != nil {
+		if _, err := fmt.Fprint(out, receipt); err != nil {
 			r.record(failf("output: cannot forward coverage receipt"))
 		}
 	}

@@ -20,6 +20,7 @@ import (
 var role string
 var first, failed = true, false
 var scenario = os.Getenv("FANOUT_SCENARIO")
+var testOrder []string
 
 func receiptFile(name string) string {
 	return filepath.Join(os.Getenv("FANOUT_RECEIPTS"), name)
@@ -115,6 +116,9 @@ func TestMain(m *testing.M) {
 		}
 	}
 	status := m.Run()
+	if scenario == "shuffle-order" && len(testOrder) != 0 {
+		mustWrite(role+".order", []byte(strings.Join(testOrder, "\n")+"\n"))
+	}
 	if role == "parallel-1" && scenario == "missing-profile" ||
 		role == "exclusive" && scenario == "missing-exclusive-profile" {
 		if err := os.Remove(value("coverprofile")); err != nil {
@@ -159,8 +163,14 @@ func TestMain(m *testing.M) {
 
 func fanoutTest(t *testing.T) {
 	hit()
+	if scenario == "shuffle-order" {
+		testOrder = append(testOrder, t.Name())
+	}
 	if first {
 		first = false
+		if scenario == "wire-controls" && role == "parallel-1" {
+			_, _ = t.Output().Write([]byte("fixture controls: \x01\x0e\x0f\n"))
+		}
 		t.Log("fixture output " + role)
 		if role == "parallel-1" && scenario == "kill-slot" {
 			mustWrite("worker-death", []byte("SIGKILL"))
@@ -170,7 +180,7 @@ func fanoutTest(t *testing.T) {
 	}
 	shouldFail := role == "exclusive" && (scenario == "fail-exclusive" || scenario == "exit-exclusive-zero") ||
 		role == "parallel-1" && (scenario == "fail-slot" || scenario == "two-statuses") ||
-		role == "parallel-0" && scenario == "two-statuses"
+		role == "parallel-0" && scenario == "two-statuses" || role == "one" && scenario == "fail-single"
 	if shouldFail && !failed && t.Name() != "TestFanoutSkip" {
 		failed = true
 		if scenario == "fail-slot" {

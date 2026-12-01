@@ -121,7 +121,7 @@ func TestExecReplayWorkerJSON(t *testing.T) {
 		_, _ = streams[i].finish(status, false) // Output transcripts use deliberately incomplete accounting.
 	}
 	var replay strings.Builder
-	if err := replayWorkers(t.Context(), &replay, workers, true); err != nil {
+	if err := replayWorkers(t.Context(), &replay, workers, replayJSON); err != nil {
 		t.Fatal(err)
 	}
 	want := partial + seed + notice + seed + run + timedCover + timedPanic + goroutine + alarm + seed + closeRecord + cover + fail + cover + afterCover + end +
@@ -175,7 +175,7 @@ func TestExecReplayWorkerText(t *testing.T) {
 		}
 	}
 	var replay strings.Builder
-	if err := replayWorkers(t.Context(), &replay, workers, false); err != nil {
+	if err := replayWorkers(t.Context(), &replay, workers, replayMarked); err != nil {
 		t.Fatal(err)
 	}
 	const reset = "\x16=== NAME  \n"
@@ -212,7 +212,7 @@ func TestExecReplayWorkerText(t *testing.T) {
 	reader, writer := io.Pipe()
 	_ = reader.Close()
 	t.Cleanup(func() { _ = writer.Close() })
-	if err := replayWorkers(t.Context(), writer, workers, false); err == nil || err.Error() != "store-runner: FAIL worker exclusive/0 output: cannot write test output" {
+	if err := replayWorkers(t.Context(), writer, workers, replayMarked); err == nil || err.Error() != "store-runner: FAIL worker exclusive/0 output: cannot write test output" {
 		t.Fatalf("missing worker and reason in write failure: %v", err)
 	}
 }

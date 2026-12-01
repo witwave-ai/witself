@@ -339,7 +339,7 @@ func (r *failureRenderer) renderSpool(ctx context.Context, output *replayOutput,
 		}
 		if event.Action == "output" {
 			record++
-			if (output.marked || !r.jsonMode) && r.privateRecord(record, event, closing, output.marked) {
+			if (output.batch || !r.jsonMode) && r.privateRecord(record, event, closing, output.batch) {
 				continue
 			}
 		}
@@ -384,27 +384,38 @@ type workerTranscript struct {
 	closing  string
 }
 
-// replayWorkers receives completed private spools. In JSON mode they contain
+type replayMode uint8
+
+const (
+	replayText replayMode = iota
+	replayMarked
+	replayJSON
+)
+
+// replayWorkers receives completed private spools. In replayJSON they contain
 // the converter's original event bytes, including fields accounting ignores.
-func replayWorkers(ctx context.Context, out io.Writer, workers []workerTranscript, jsonMode bool) error {
+func replayWorkers(ctx context.Context, out io.Writer, workers []workerTranscript, mode replayMode) error {
 	batch := len(workers) > 1 || len(workers) == 1 && workers[0].renderer.batch
-	if len(workers) == 1 && !jsonMode && !batch {
+	if len(workers) == 1 && mode == replayText && !batch {
 		return workers[0].renderer.render(ctx, out, workers[0].closing)
 	}
 	workers = slices.SortedFunc(slices.Values(workers), func(a, b workerTranscript) int {
 		return cmp.Or(cmp.Compare(a.phase, b.phase), cmp.Compare(a.index, b.index)) // exclusive precedes parallel
 	})
-	output := replayOutput{out: out, marked: batch, atLineStart: true}
+	output := replayOutput{out: out, batch: batch, marked: batch && mode == replayMarked, atLineStart: true}
 	for _, worker := range workers {
 		if ctx.Err() != nil {
 			break
 		}
 		err := worker.renderer.renderSpool(ctx, &output, worker.closing)
-		if !jsonMode && err == nil && ctx.Err() == nil {
+		if mode == replayMarked && err == nil && ctx.Err() == nil {
 			err = output.endEvents()
 			if err == nil && (!worker.renderer.batch || output.previous != "") {
 				err = output.writeFrame("", replayName)
 			}
+		}
+		if mode == replayText && batch && err == nil && ctx.Err() == nil {
+			err = output.endTextWorker()
 		}
 		if err != nil {
 			reason := strings.TrimPrefix(err.Error(), "store-runner: FAIL output: ")
@@ -419,6 +430,7 @@ type replayOutput struct {
 	previous     string
 	atLineStart  bool
 	marked       bool
+	batch        bool
 	inError      bool
 	errorNewline bool
 	started      bool
@@ -489,8 +501,11 @@ func (w *replayOutput) write(test, text string, frame bool) error {
 		}
 		return writeReplayText(w.out, replayEscapes.Replace(text))
 	}
-	line := strings.ReplaceAll(text, "\x16", "")
-	if test != "" && test != w.previous {
+	line := text
+	if !w.batch {
+		line = strings.ReplaceAll(text, "\x16", "")
+	}
+	if test != w.previous && (w.batch || test != "") {
 		prefix := "=== NAME  " + test + "\n"
 		if !w.atLineStart {
 			prefix = "\n" + prefix
@@ -503,6 +518,16 @@ func (w *replayOutput) write(test, text string, frame bool) error {
 	if line != "" {
 		w.previous = test
 		w.atLineStart = strings.HasSuffix(line, "\n")
+	}
+	return nil
+}
+
+func (w *replayOutput) endTextWorker() error {
+	if w.previous != "" {
+		return w.write("", "", false)
+	}
+	if !w.atLineStart {
+		return w.write("", "\n", false)
 	}
 	return nil
 }
@@ -534,7 +559,7 @@ func (f *replayFilter) replay(ctx context.Context, out *replayOutput, file *os.F
 			// Keep lines classified as raw. A failing test's print can still
 			// be classified as a log of the converter's active test.
 			test := ""
-			if out.marked {
+			if out.batch {
 				test = f.test
 			}
 			if err := out.write(test, text[:len(text)-len(rest)], false); err != nil {

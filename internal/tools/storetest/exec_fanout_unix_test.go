@@ -5,9 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	_ "embed"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -58,15 +55,21 @@ func newFanoutFixture(t *testing.T) *fanoutFixture {
 		fmt.Fprintf(&source, "func %s(t *testing.T) { fanoutTest(t) }\n", name)
 	}
 	writeExecModule(t, filepath.Join(dir, "store_test.go"), source.String())
+	buildFanoutFixture(t, f, "-covermode=count")
+	return f
+}
+
+func buildFanoutFixture(t *testing.T, f *fanoutFixture, flags ...string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), processLimit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, fixtureGo(), "test", "-vet=off", "-c", "-covermode=count", "-o", f.binary)
-	cmd.Dir = dir
+	args := append([]string{"test", "-vet=off", "-c", "-o", f.binary}, flags...)
+	cmd := exec.CommandContext(ctx, fixtureGo(), args...)
+	cmd.Dir = f.dir
 	cmd.Env = append(cmd.Environ(), "GOFLAGS=-mod=readonly", "GOPROXY=off", "GOTOOLCHAIN=local", "GOWORK=off")
 	if data, err := cmd.CombinedOutput(); err != nil {
 		t.Fatal("build fan-out fixture:", hexValue.ReplaceAllString(string(data), "<hex>"))
 	}
-	return f
 }
 
 func fanoutRunner(t *testing.T) string {
@@ -131,7 +134,10 @@ exec "$FANOUT_CONVERTER" "$@"
 		}
 	}
 	argv := append([]string{"-route", storePackage, "-converter", converter}, options...)
-	argv = append(argv, r.binary, "-test.timeout="+r.timeout, "-test.shuffle="+r.shuffle, "-test.coverprofile="+r.profile)
+	argv = append(argv, r.binary, "-test.timeout="+r.timeout, "-test.coverprofile="+r.profile)
+	if r.shuffle != "" {
+		argv = append(argv, "-test.shuffle="+r.shuffle)
+	}
 	if r.json {
 		argv = append(argv, "-test.v=test2json")
 	}
@@ -173,7 +179,7 @@ func (r *fanoutRun) receipt(t *testing.T, role string) map[string]string {
 	return got
 }
 
-func (r *fanoutRun) run(t *testing.T, cmd *exec.Cmd, status int) string {
+func (r *fanoutRun) run(t *testing.T, cmd *exec.Cmd, status int, diagnostics ...string) string {
 	t.Helper()
 	var out []byte
 	var err error
@@ -189,6 +195,7 @@ func (r *fanoutRun) run(t *testing.T, cmd *exec.Cmd, status int) string {
 	} else {
 		out, err = cmd.CombinedOutput()
 	}
+	requireFanoutText(t, string(out), diagnostics...)
 	if got := completedProcess(out, err); got.status != status {
 		got.log(t, "fan-out")
 		t.Fatalf("fan-out exit=%d, want %d", got.status, status)
@@ -281,7 +288,7 @@ func TestExecFanoutPass(t *testing.T) {
 				}
 				if !jsonMode {
 					seed := r.receipt(t, "exclusive")["seed"]
-					want := "-test.shuffle " + seed + "\n\x16PASS\ncoverage: 100.0% of statements\n"
+					want := "-test.shuffle " + seed + "\nPASS\ncoverage: 100.0% of statements\n"
 					if out != want {
 						fixtureResult{output: out}.log(t, "fan-out")
 						t.Fatal("successful text fan-out output differed from its single seed and coverage receipts")
@@ -323,7 +330,8 @@ func checkFanoutReceipts(t *testing.T, r *fanoutRun, inherited []string, ledger 
 	var exclusiveTimeout time.Duration
 	lastWorker := -1
 	for i, role := range roles {
-		row := r.receipt(t, role)
+		database := []string{"fixture_primary", "fixture_primary", "fixture_primary", "fixture_primary", "fixture_secondary", "fixture_tertiary", "fixture_fourth"}[i]
+		row := requireFanoutWorkerEnvironment(t, r, inherited, role, database)
 		if _, err := os.Stat(filepath.Join(r.dir, "receipts", role+".duplicate")); !os.IsNotExist(err) {
 			t.Fatalf("%s launched more than once", role)
 		}
@@ -336,18 +344,6 @@ func checkFanoutReceipts(t *testing.T, r *fanoutRun, inherited []string, ledger 
 				t.Fatalf("%s did not receive its own profile path", role)
 			}
 			profiles[row["profile"]] = true
-		}
-		database := []string{"fixture_primary", "fixture_primary", "fixture_primary", "fixture_primary", "fixture_secondary", "fixture_tertiary", "fixture_fourth"}[i]
-		wantEnv := slices.Clone(inherited)
-		for j, entry := range wantEnv {
-			if strings.HasPrefix(entry, "WITSELF_TEST_DATABASE_URL=") {
-				wantEnv[j] = strings.Replace(entry, "dbname=fixture_primary", "dbname="+database, 1)
-			}
-		}
-		slices.Sort(wantEnv)
-		digest := sha256.Sum256([]byte(strings.Join(wantEnv, "\x00")))
-		if row["environment"] != base64.StdEncoding.EncodeToString(digest[:]) {
-			t.Fatalf("%s environment differs beyond its assigned database", role)
 		}
 		if i < 2 {
 			continue
@@ -611,12 +607,21 @@ func awaitFanoutFile(t *testing.T, r *fanoutRun, role string) {
 func TestExecFanoutSoleWorkerIdentity(t *testing.T) {
 	f := newFanoutFixture(t)
 	clocks := regexp.MustCompile(`((?:worker-wall=|wall=|\(|\t))[0-9]+(?:\.[0-9]+)?(?:ms|µs|ns|s)\b`)
-	for _, jsonMode := range []bool{false, true} {
-		t.Run(fmt.Sprintf("JSON=%t", jsonMode), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, scenario string
+		marked         bool
+		status         int
+	}{
+		{"text_pass", "pass", false, 0},
+		{"text_fail", "fail-single", false, 1},
+		{"marked_pass", "pass", true, 0},
+		{"marked_fail", "fail-single", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var baseline [3]string
 			for i, variant := range []string{"default", "explicit-one", "parent"} {
 				r := newFanoutRun(t, f)
-				r.workers, r.json = 1, jsonMode
+				r.workers, r.json, r.scenario = 1, tc.marked, tc.scenario
 				var args []string
 				if variant == "explicit-one" {
 					args = []string{"-workers", "1"}
@@ -630,8 +635,11 @@ func TestExecFanoutSoleWorkerIdentity(t *testing.T) {
 					fixture.runner = parent
 					r.fanoutFixture = &fixture
 				}
-				out := r.run(t, r.command(t, args...), 0)
-				ledger := r.checkLedger(t, "store-ledger: PASS\n")
+				out := r.run(t, r.command(t, args...), tc.status)
+				ledger := string(readProcessFile(t, r.ledger, "one-worker ledger missing"))
+				if tc.status == 0 {
+					r.checkLedger(t, "store-ledger: PASS\n")
+				}
 				// Keep each clock's context so masking cannot conceal reordered or missing frames.
 				mask := func(text string) string { return clocks.ReplaceAllString(text, "${1}<clock>") }
 				got := [3]string{mask(out), mask(ledger), string(readProcessFile(t, r.profile, "one-worker profile missing"))}
