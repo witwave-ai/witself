@@ -212,6 +212,7 @@ func TestSyncPrincipalDProcedureContract(t *testing.T) {
 	if !completed {
 		t.Fatal("bind sql procedure contract did not complete")
 	}
+	t.Run("ReadSQL", syncDReadSQLContextRoleParent)
 }
 
 // syncDPrincipalLeafPaths lists the restricted-role leaves of the BindSQL parent.

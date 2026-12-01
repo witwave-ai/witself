@@ -280,6 +280,7 @@ func TestSyncDAdmissionSQL(t *testing.T) {
 		slices.Sort(want)
 		syncDAssert(t, slices.Equal(got, want), "binding leaf census mismatch")
 	})
+	t.Run("Read", syncDReadParent)
 }
 
 func syncDPreflightLeaves(f syncDBindingFixture, name string) string {

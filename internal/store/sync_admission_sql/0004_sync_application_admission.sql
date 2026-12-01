@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs preflight, require, the opening routine and the completion trigger.
+-- This piece installs preflight, require, the opening routine, the context routine and the completion trigger.
 -- +goose Up
 -- +goose StatementBegin
 DO $install$
@@ -725,6 +725,132 @@ EXCEPTION WHEN data_exception THEN
     RAISE EXCEPTION 'sync admission incomplete' USING ERRCODE = 'D0003';
 END
 $body$;
+$ddl$,
+$ddl$
+CREATE FUNCTION @app@.sync_d_context(account text, op bytea, physical_tx bigint,
+                                     backend_pid integer, realm text, agent text)
+RETURNS TABLE(original_present boolean, issuer_present boolean)
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
+AS $body$
+DECLARE
+    c jsonb; need text; mode text;
+    original_present_v boolean; issuer_present_v boolean;
+    inc_lifecycle bigint; inc_marker bytea;
+    iss_lifecycle bigint; iss_marker bytea;
+    count_inc bigint; count_iss bigint;
+BEGIN
+    IF realm IS NULL OR agent IS NULL THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    -- Peek at the capsule's bound mode without calling sync_d_require (which
+    -- is scoped to a single mode's right). The row is the only one with the
+    -- reserved prefix for this backend; sync_d_require rechecks it for real.
+    SELECT (b.manifest_version::jsonb)->>'mode' INTO mode
+      FROM @app@.sync_writer_capabilities AS b
+     WHERE b.account_id = account AND b.principal = session_user
+       AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
+       AND NOT b.enabled AND b.revoked_generation = 0;
+    IF mode IS NULL THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    IF mode = 'source' THEN
+        c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.source');
+        need := 'preferences.d.source';
+    ELSE
+        c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+        -- A56(3): sync_d_context reads the capsule's mutable key `read_miss`,
+        -- which has no writer until piece 2 (sync_d_read). Refuse a value that
+        -- is not of the exact shape the writer will produce (two 32-byte hex
+        -- digest strings and a non-empty comparison_key_id string) with the
+        -- integrity SQLSTATE of this cut family (D0003). The guard is nested
+        -- so the leftmost branch (type = object) runs alone before any
+        -- operator that would raise on a scalar (e.g. `jsonb - text[]`): PL/
+        -- pgSQL short-circuits OR today, but the nesting makes that true
+        -- regardless of planner choice. Each scalar kind (string, number,
+        -- boolean, null, array) is explicitly surfaced as D0003 by its own
+        -- test leaf.
+        IF (c->'read_miss') IS NOT NULL THEN
+            IF pg_catalog.jsonb_typeof(c->'read_miss') IS DISTINCT FROM 'object' THEN
+                RAISE EXCEPTION 'sync admission read miss corrupt' USING ERRCODE = 'D0003';
+            END IF;
+            IF NOT ((c->'read_miss') ?& ARRAY['conflict', 'original_input', 'comparison_key_id'])
+               OR (c->'read_miss') - ARRAY['conflict', 'original_input', 'comparison_key_id'] <> '{}'::jsonb
+               OR pg_catalog.jsonb_typeof(c#>'{read_miss,conflict}') IS DISTINCT FROM 'string'
+               OR pg_catalog.jsonb_typeof(c#>'{read_miss,original_input}') IS DISTINCT FROM 'string'
+               OR pg_catalog.jsonb_typeof(c#>'{read_miss,comparison_key_id}') IS DISTINCT FROM 'string'
+               OR (c#>>'{read_miss,conflict}') COLLATE pg_catalog."C" !~ '^[0-9a-f]{64}$'
+               OR (c#>>'{read_miss,original_input}') COLLATE pg_catalog."C" !~ '^[0-9a-f]{64}$'
+               OR (c#>>'{read_miss,comparison_key_id}') = '' THEN
+                RAISE EXCEPTION 'sync admission read miss corrupt' USING ERRCODE = 'D0003';
+            END IF;
+        END IF;
+        IF c->>'disposition' = 'absent' AND c->>'phase' = 'initial' THEN
+            need := 'preferences.d.new';
+        ELSIF c->>'disposition' = 'terminal' AND c->>'phase' = 'initial'
+              AND (c->'read_miss') IS NOT NULL THEN
+            need := 'preferences.d.reuse';
+        ELSE
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+    END IF;
+    IF c->>'realm' IS DISTINCT FROM realm OR c->>'agent' IS DISTINCT FROM agent THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    IF need <> 'preferences.d.source' THEN
+        c := @app@.sync_d_require(account, op, physical_tx, backend_pid, need);
+    END IF;
+
+    -- sync_d_open writes both keys of `incoming.original_*` for inbound AND
+    -- source capsules; a null or absent value at read time means the capsule
+    -- was tampered with in this transaction (the trigger refuses to commit
+    -- such a capsule, but the read happens before commit). Surface it as a
+    -- cut-family integrity refusal (D0003) rather than silently answering
+    -- `(false, …)` from a count query that finds nothing.
+    IF (c#>>'{incoming,original_lifecycle_epoch}') IS NULL
+       OR (c#>>'{incoming,original_restore_marker}') IS NULL THEN
+        RAISE EXCEPTION 'sync admission capsule incoming corrupt' USING ERRCODE = 'D0003';
+    END IF;
+
+    inc_lifecycle := (c#>>'{incoming,original_lifecycle_epoch}')::bigint;
+    inc_marker := pg_catalog.decode(c#>>'{incoming,original_restore_marker}', 'hex');
+
+    SELECT pg_catalog.count(*) INTO count_inc FROM @app@.sync_incarnations AS i
+     WHERE i.account_id = account AND i.lifecycle_epoch = inc_lifecycle
+       AND i.restore_marker = inc_marker;
+    IF count_inc > 1 THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
+    original_present_v := (count_inc = 1);
+
+    IF mode = 'source' THEN
+        issuer_present_v := true;
+    ELSE
+        -- sync_d_open requires the issuer sub-object for inbound bindings, so
+        -- a null/absent issuer key at read time is the same tampered-capsule
+        -- shape handled above; surface it as D0003 rather than counting zero.
+        IF (c#>>'{issuer,issuer_lifecycle_epoch}') IS NULL
+           OR (c#>>'{issuer,issuer_restore_marker}') IS NULL THEN
+            RAISE EXCEPTION 'sync admission capsule issuer corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        iss_lifecycle := (c#>>'{issuer,issuer_lifecycle_epoch}')::bigint;
+        iss_marker := pg_catalog.decode(c#>>'{issuer,issuer_restore_marker}', 'hex');
+        SELECT pg_catalog.count(*) INTO count_iss FROM @app@.sync_incarnations AS i
+         WHERE i.account_id = account AND i.lifecycle_epoch = iss_lifecycle
+           AND i.restore_marker = iss_marker;
+        IF count_iss > 1 THEN
+            RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+        END IF;
+        issuer_present_v := (count_iss = 1);
+    END IF;
+
+    original_present := original_present_v;
+    issuer_present := issuer_present_v;
+    RETURN NEXT;
+    RETURN;
+EXCEPTION WHEN data_exception THEN
+    RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+END
+$body$;
 $ddl$
     ] LOOP
         EXECUTE pg_catalog.replace(ddl, '@app@', pg_catalog.quote_ident(app));
@@ -733,6 +859,7 @@ $ddl$
         'sync_d_preflight(text,bytea,text,text,text)',
         'sync_d_require(text,bytea,bigint,integer,text)',
         'sync_d_open(text,bytea,text,text,text,jsonb,jsonb,jsonb)',
+        'sync_d_context(text,bytea,bigint,integer,text,text)',
         'sync_d_binding_end_fn()'
     ] LOOP
         ddl := pg_catalog.format('%I.%s', app, item);
