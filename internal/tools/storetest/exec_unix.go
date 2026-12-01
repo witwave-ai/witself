@@ -21,7 +21,7 @@ import (
 const storePackage = "github.com/witwave-ai/witself/internal/store"
 
 func runExec(args []string) int {
-	target, converter, binary, err := routeArgs(args)
+	options, binary, err := routeArgs(args)
 	if err != nil {
 		return execFailure(2, err)
 	}
@@ -32,11 +32,11 @@ func runExec(args []string) int {
 	if err != nil {
 		return execFailure(2, err)
 	}
-	if pkg != target {
+	if pkg != options.target {
 		_ = syscall.Exec(binary[0], binary, os.Environ())
 		return execFailure(2, failf("cannot exec test binary"))
 	}
-	return runRouted(pkg, converter, binary)
+	return runRouted(options, binary)
 }
 
 func hasModfileFlag(flags string) bool {
@@ -63,30 +63,58 @@ func hasModfileFlag(flags string) bool {
 	return false
 }
 
-func routeArgs(args []string) (target, converter string, binary []string, err error) {
+type routeOptions struct {
+	target, converter, allocation string
+	workers                       int
+}
+
+func routeArgs(args []string) (routeOptions, []string, error) {
 	const usage = "usage: [-route import-path] [-converter absolute-path] test-binary [test-flags]"
-	target = storePackage
-	for len(args) > 0 && (args[0] == "-route" || args[0] == "-converter") {
-		if len(args) < 3 {
-			return "", "", nil, failf(usage)
-		}
-		if args[0] == "-route" {
-			if args[1] == "" {
-				return "", "", nil, failf(usage)
+	options := routeOptions{target: storePackage}
+	for len(args) > 0 {
+		switch args[0] {
+		case "-route":
+			if len(args) < 3 || args[1] == "" {
+				return routeOptions{}, nil, failf(usage)
 			}
-			target = args[1]
-		} else {
+			options.target = args[1]
+		case "-converter":
+			if len(args) < 3 {
+				return routeOptions{}, nil, failf(usage)
+			}
 			if !executableConverter(args[1]) {
-				return "", "", nil, failf("converter: path must be an absolute executable regular file")
+				return routeOptions{}, nil, failf("converter: path must be an absolute executable regular file")
 			}
-			converter = args[1]
+			options.converter = args[1]
+		case "-workers":
+			if len(args) < 2 {
+				return routeOptions{}, nil, failf("invalid worker count")
+			}
+			count, err := strconv.ParseUint(args[1], 10, 8)
+			if err != nil || count < 1 || count > 4 {
+				return routeOptions{}, nil, failf("invalid worker count")
+			}
+			options.workers = int(count)
+		case "-allocation":
+			if len(args) < 2 || !filepath.IsAbs(args[1]) {
+				return routeOptions{}, nil, failf("allocation: path must be absolute")
+			}
+			options.allocation = args[1]
+		default:
+			if options.workers == 0 {
+				options.workers = 1
+			}
+			if options.workers == 1 && options.allocation != "" {
+				return routeOptions{}, nil, failf("allocation is only supported with more than one worker")
+			}
+			if options.workers > 1 && options.allocation == "" {
+				return routeOptions{}, nil, failf("allocation is required for several workers")
+			}
+			return options, args, nil
 		}
 		args = args[2:]
 	}
-	if len(args) == 0 {
-		return "", "", nil, failf(usage)
-	}
-	return target, converter, args, nil
+	return routeOptions{}, nil, failf(usage)
 }
 
 func executableConverter(path string) bool {
@@ -104,7 +132,8 @@ func execFailure(status int, err error) int {
 
 type workerPlan struct {
 	workerLocation
-	names []string
+	names     []string
+	selection string
 }
 
 type workerRow struct {
@@ -122,6 +151,8 @@ type routedRun struct {
 	deadline          time.Time
 	scratch           string
 	seed              int64
+	workers           int
+	workerEnvs        [][]string
 	names, benchmarks []string
 	assignment        storePlan
 	observations      []workerObservations
@@ -131,18 +162,28 @@ type routedRun struct {
 	errs              []error
 }
 
-func runRouted(pkg, converter string, binary []string) int {
+func runRouted(options routeOptions, binary []string) int {
 	started := time.Now()
 	flags, err := ParseFlags(binary[1:])
 	if err != nil {
 		return execFailure(2, err)
+	}
+	var workerEnvs [][]string
+	if options.workers > 1 {
+		workerEnvs, err = allocationEnvironments(options)
+		if err != nil {
+			return execFailure(2, err)
+		}
 	}
 	control, look := interruptionContext(testDelay(flags.Timeout))
 	defer func() {
 		look()
 		control.stopTimer()
 	}()
-	run := routedRun{runControl: control, pkg: pkg, converter: converter, binary: binary[0], flags: flags}
+	run := routedRun{
+		runControl: control, pkg: options.target, converter: options.converter, binary: binary[0], flags: flags,
+		workers: options.workers, workerEnvs: workerEnvs,
+	}
 	run.stdout, err = newConsumerOutput(os.Stdout, control)
 	if err != nil {
 		return execFailure(1, failf("output: cannot open standard output"))
@@ -200,16 +241,23 @@ func (r *routedRun) run() error {
 		}
 	}
 
-	assignment, err := plan(r.names, 1)
+	assignment, err := plan(r.names, r.workers)
 	if err != nil {
 		return err
 	}
 	r.assignment = assignment
-	r.record(r.runWorker(workerPlan{workerLocation{"parallel", 0}, assignment.slot(0).names()}, denominator))
+	if r.workers > 1 {
+		r.runFanout(denominator)
+		return nil
+	}
+	r.runSingleWorker(denominator)
 	return nil
 }
 
-func workerEnv(_ int) []string {
+func (r *routedRun) workerEnv(worker workerLocation) []string {
+	if worker.phase == "parallel" && worker.index > 0 {
+		return r.workerEnvs[worker.index]
+	}
 	return os.Environ()
 }
 
@@ -355,7 +403,9 @@ func (r *routedRun) finish(look func() os.Signal) int {
 	if sig := look(); sig != nil {
 		missing := len(r.names) - r.ledger.Top.pass - r.ledger.Top.skip - r.ledger.Top.fail
 		r.record(failf("interrupted by %s; %d results missing", sig, missing))
-		status = 1
+		if r.workers <= 1 {
+			status = 1
+		}
 	}
 	failures := errors.Join(r.errs...)
 	if failures != nil && status == 0 {
@@ -367,7 +417,7 @@ func (r *routedRun) finish(look func() os.Signal) int {
 	if r.flags.Test2JSON || status != 0 {
 		_, _ = fmt.Fprint(r.stdout, text)
 	}
-	if r.ctx.Err() != nil {
+	if r.ctx.Err() != nil && (r.workers <= 1 || status == 0) {
 		return 1
 	}
 	return status
@@ -381,7 +431,11 @@ func (r *routedRun) fileLedger(summary string) (string, error) {
 		fmt.Fprintf(&text, "benchmark %s: not run\n", safeName(name))
 	}
 	for _, row := range r.rows {
-		fmt.Fprintf(&text, "worker %d: wall=%s exit=%d names=", row.index, row.wall, row.status)
+		if r.workers > 1 {
+			fmt.Fprintf(&text, "worker %s %d: wall=%s exit=%d names=", row.phase, row.index, row.wall, row.status)
+		} else {
+			fmt.Fprintf(&text, "worker %d: wall=%s exit=%d names=", row.index, row.wall, row.status)
+		}
 		for i, name := range row.names {
 			if i != 0 {
 				text.WriteByte(',')
@@ -390,6 +444,10 @@ func (r *routedRun) fileLedger(summary string) (string, error) {
 		}
 		text.WriteByte('\n')
 	}
-	err := writeAccounting(&text, r.names, r.assignment, r.observations, len(r.errs) == 0)
+	valid := len(r.errs) == 0
+	if r.workers > 1 {
+		valid = valid && r.ledger.Top.fail+r.ledger.Sub.fail == 0 && r.ctx.Err() == nil
+	}
+	err := writeAccounting(&text, r.names, r.assignment, r.observations, valid)
 	return text.String(), err
 }

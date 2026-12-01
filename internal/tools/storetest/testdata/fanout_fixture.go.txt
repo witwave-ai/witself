@@ -1,0 +1,189 @@
+package store
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+var role string
+var first, failed = true, false
+var scenario = os.Getenv("FANOUT_SCENARIO")
+
+func receiptFile(name string) string {
+	return filepath.Join(os.Getenv("FANOUT_RECEIPTS"), name)
+}
+
+func mustWrite(name string, data []byte) {
+	file, err := os.OpenFile(receiptFile(name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = os.WriteFile(receiptFile(name+".duplicate"), []byte("duplicate"), 0600)
+		fmt.Println("fixture could not create receipt", name)
+		os.Exit(91)
+	}
+	_, err = file.Write(data)
+	if err != nil || file.Close() != nil {
+		os.Exit(92)
+	}
+}
+
+func await(name string) {
+	end := time.Now().Add(5 * time.Second)
+	for {
+		if info, err := os.Stat(receiptFile(name)); err == nil && info.Size() > 0 {
+			return
+		}
+		if time.Now().After(end) {
+			fmt.Println("fixture did not see", name)
+			os.Exit(93)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	value := func(name string) string { return flag.Lookup("test." + name).Value.String() }
+	selection := value("run")
+	workers, _ := strconv.Atoi(os.Getenv("FANOUT_WORKERS"))
+	dsn := os.Getenv("WITSELF_TEST_DATABASE_URL")
+	switch {
+	case value("list") != "":
+		role = "list"
+	case selection == "^$":
+		role = "denominator"
+	case selection == "":
+		role = "one"
+	case strings.Contains(selection, exclusiveWitness):
+		role = "exclusive"
+	case strings.Contains(dsn, "dbname=fixture_secondary"):
+		role = "parallel-1"
+	case strings.Contains(dsn, "dbname=fixture_tertiary"):
+		role = "parallel-2"
+	case strings.Contains(dsn, "dbname=fixture_fourth"):
+		role = "parallel-3"
+	default:
+		role = "parallel-0"
+	}
+	var received chan os.Signal
+	if scenario == "interrupt" && strings.HasPrefix(role, "parallel-") ||
+		scenario == "interrupt-exclusive" && role == "exclusive" {
+		received = make(chan os.Signal, 1)
+		signal.Notify(received, syscall.SIGTERM)
+	}
+	sorted := slices.Sorted(slices.Values(os.Environ()))
+	sorted = slices.DeleteFunc(sorted, func(entry string) bool { return strings.HasPrefix(entry, "GOCOVERDIR=") })
+	digest := sha256.Sum256([]byte(strings.Join(sorted, "\x00")))
+	data, err := json.Marshal(map[string]string{
+		"pid": strconv.Itoa(os.Getpid()), "selection": selection, "seed": value("shuffle"),
+		"timeout": value("timeout"), "profile": value("coverprofile"), "coverdir": os.Getenv("GOCOVERDIR"),
+		"flagdir": value("gocoverdir"), "environment": base64.StdEncoding.EncodeToString(digest[:]),
+	})
+	if err != nil {
+		os.Exit(94)
+	}
+	mustWrite(role, data)
+	if strings.HasPrefix(role, "parallel-") {
+		raw, err := os.ReadFile(receiptFile("exclusive.done"))
+		pid, _ := strconv.Atoi(string(raw))
+		if err != nil || pid == 0 || syscall.Kill(pid, 0) != syscall.ESRCH {
+			fmt.Println("parallel slot started before exclusive process was reaped")
+			os.Exit(95)
+		}
+		for slot := range workers {
+			await(fmt.Sprintf("parallel-%d", slot))
+		}
+	}
+	if received != nil {
+		select {
+		case <-received:
+			mustWrite(role+".signal", []byte("TERM"))
+			os.Exit(96)
+		case <-time.After(10 * time.Second):
+			os.Exit(98)
+		}
+	}
+	status := m.Run()
+	if role == "parallel-1" && scenario == "missing-profile" ||
+		role == "exclusive" && scenario == "missing-exclusive-profile" {
+		if err := os.Remove(value("coverprofile")); err != nil {
+			os.Exit(97)
+		}
+	}
+	if role == "parallel-1" && scenario == "wrong-receipt" {
+		fmt.Println("coverage: 0.0% of statements")
+	}
+	if role == "denominator" && scenario == "exclusive-start-refusal" {
+		if err := os.Chmod(os.Args[0], 0600); err != nil {
+			os.Exit(99)
+		}
+	}
+	switch {
+	case role == "parallel-0" && scenario == "kill-slot":
+		await("worker-death")
+		time.Sleep(120 * time.Millisecond)
+	case role == "exclusive" && scenario == "deadline":
+		time.Sleep(1200 * time.Millisecond)
+	case role == "exclusive":
+		time.Sleep(80 * time.Millisecond)
+	case role == "parallel-0" && scenario != "kill-slot":
+		for slot := 1; slot < workers; slot++ {
+			await(fmt.Sprintf("parallel-%d.done", slot))
+		}
+	}
+	mustWrite(role+".done", []byte(strconv.Itoa(os.Getpid())))
+	if role == "exclusive" && scenario == "exit-exclusive-zero" {
+		status = 0
+	}
+	if scenario == "two-statuses" {
+		switch role {
+		case "parallel-0":
+			status = 17
+		case "parallel-1":
+			status = 23
+		}
+	}
+	os.Exit(status)
+}
+
+func fanoutTest(t *testing.T) {
+	hit()
+	if first {
+		first = false
+		t.Log("fixture output " + role)
+		if role == "parallel-1" && scenario == "kill-slot" {
+			mustWrite("worker-death", []byte("SIGKILL"))
+			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			select {}
+		}
+	}
+	shouldFail := role == "exclusive" && (scenario == "fail-exclusive" || scenario == "exit-exclusive-zero") ||
+		role == "parallel-1" && (scenario == "fail-slot" || scenario == "two-statuses") ||
+		role == "parallel-0" && scenario == "two-statuses"
+	if shouldFail && !failed && t.Name() != "TestFanoutSkip" {
+		failed = true
+		if scenario == "fail-slot" {
+			t.Run("failing", func(t *testing.T) { t.Error("fixture failure", role) })
+		} else {
+			t.Error("fixture failure", role)
+		}
+	}
+	if t.Name() == "TestFanoutA" {
+		t.Run("child", func(t *testing.T) { hit() })
+		t.Run("skipped", func(t *testing.T) { t.Skip("NOT RUN fanout-child") })
+	}
+	if t.Name() == "TestFanoutSkip" {
+		t.Skip("NOT RUN fanout-top")
+	}
+}

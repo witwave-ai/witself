@@ -173,6 +173,7 @@ type failureRenderer struct {
 	closingKind                           string
 	previousOutput                        bool
 	jsonMode                              bool
+	batch, allOutput                      bool
 	seed                                  string
 	cover                                 bool
 	startedTests                          bool
@@ -181,6 +182,7 @@ type failureRenderer struct {
 	partialOutput                         bool
 	covered, timeoutCover, coverCandidate replayRecords
 	coverTest, coverText                  string
+	percentage, timeoutPercentage         string
 	coverComplete                         bool
 	timeoutStack, timeoutAlarm            bool
 	exitStatus                            int
@@ -236,6 +238,7 @@ func (r *failureRenderer) observeFrames(event Event) {
 	if event.Test == "" && event.OutputType == "frame" && (event.Output == "PASS\n" || event.Output == "FAIL\n") {
 		r.coverageAfter = r.records
 		r.covered = replayRecords{}
+		r.percentage = ""
 		r.startedTests = true
 	}
 	if event.OutputType != "" {
@@ -255,6 +258,7 @@ func (r *failureRenderer) observeFrames(event Event) {
 	if adjacent && r.coverComplete && coverageReceipt(r.coverText) != "" && strings.HasPrefix(event.Output, "panic: test timed out after ") {
 		// testing's alarm calls m.after before panicking, while the test owns output.
 		r.timeoutCover = *candidate
+		r.timeoutPercentage = coverageReceipt(r.coverText)
 	}
 	if !adjacent || r.coverComplete {
 		if !lineStart || !strings.HasPrefix(event.Output, "coverage: ") {
@@ -266,8 +270,9 @@ func (r *failureRenderer) observeFrames(event Event) {
 	r.coverText += part[:min(len(part), 80-len(r.coverText))]
 	candidate.last = r.records
 	r.coverComplete = complete
-	if complete && coverageReceipt(r.coverText) != "" && event.Test == "" && r.coverageAfter != 0 && candidate.first > r.coverageAfter {
+	if percentage := coverageReceipt(r.coverText); complete && percentage != "" && event.Test == "" && r.coverageAfter != 0 && candidate.first > r.coverageAfter {
 		r.covered = *candidate
+		r.percentage = percentage
 	}
 }
 
@@ -293,8 +298,16 @@ func (r *failureRenderer) observeTimeoutTrace(text string) {
 
 func (r *failureRenderer) privateRecord(record int, event Event, closing string, multi bool) bool {
 	return record == r.closingRecord && event.Test == "" && event.OutputType == r.closingKind && event.Output == closing ||
+		r.batch && record == r.coverageAfter ||
 		multi && (r.startedTests && record == r.seedRecord || r.covered.contains(record) ||
 			r.exitStatus == 2 && r.timeoutAlarm && r.timeoutCover.contains(record))
+}
+
+func (r *failureRenderer) workerPercentage(exit int) string {
+	if r.percentage == "" && exit == 2 && r.timeoutAlarm {
+		return r.timeoutPercentage
+	}
+	return r.percentage
 }
 
 func (r *failureRenderer) render(ctx context.Context, out io.Writer, closing string) error {
@@ -340,6 +353,12 @@ func (r *failureRenderer) renderSpool(ctx context.Context, output *replayOutput,
 			output.atLineStart = strings.HasSuffix(raw, "\n")
 			continue
 		}
+		if r.allOutput {
+			if err := output.writeEvent(event); err != nil {
+				return err
+			}
+			continue
+		}
 		status := r.status[event.Test]
 		if event.Test != filter.test || event.OutputType == "frame" {
 			filter = replayFilter{test: event.Test}
@@ -368,20 +387,24 @@ type workerTranscript struct {
 // replayWorkers receives completed private spools. In JSON mode they contain
 // the converter's original event bytes, including fields accounting ignores.
 func replayWorkers(ctx context.Context, out io.Writer, workers []workerTranscript, jsonMode bool) error {
-	if len(workers) == 1 && !jsonMode {
+	batch := len(workers) > 1 || len(workers) == 1 && workers[0].renderer.batch
+	if len(workers) == 1 && !jsonMode && !batch {
 		return workers[0].renderer.render(ctx, out, workers[0].closing)
 	}
 	workers = slices.SortedFunc(slices.Values(workers), func(a, b workerTranscript) int {
 		return cmp.Or(cmp.Compare(a.phase, b.phase), cmp.Compare(a.index, b.index)) // exclusive precedes parallel
 	})
-	output := replayOutput{out: out, marked: len(workers) > 1, atLineStart: true}
+	output := replayOutput{out: out, marked: batch, atLineStart: true}
 	for _, worker := range workers {
 		if ctx.Err() != nil {
 			break
 		}
 		err := worker.renderer.renderSpool(ctx, &output, worker.closing)
 		if !jsonMode && err == nil && ctx.Err() == nil {
-			err = output.writeFrame("", replayName)
+			err = output.endEvents()
+			if err == nil && (!worker.renderer.batch || output.previous != "") {
+				err = output.writeFrame("", replayName)
+			}
 		}
 		if err != nil {
 			reason := strings.TrimPrefix(err.Error(), "store-runner: FAIL output: ")
@@ -392,11 +415,58 @@ func replayWorkers(ctx context.Context, out io.Writer, workers []workerTranscrip
 }
 
 type replayOutput struct {
-	out         io.Writer
-	previous    string
-	atLineStart bool
-	marked      bool
-	started     bool
+	out          io.Writer
+	previous     string
+	atLineStart  bool
+	marked       bool
+	inError      bool
+	errorNewline bool
+	started      bool
+}
+
+// cmd/go's outer JSON converter reads marked test output. Recreate its
+// framing from the private events, including multi-line testing errors.
+func (w *replayOutput) writeEvent(event Event) error {
+	if w.inError && event.OutputType != "error-continue" {
+		if err := w.endEvents(); err != nil {
+			return err
+		}
+	}
+	switch event.OutputType {
+	case "error", "error-continue":
+		if w.errorNewline {
+			if err := writeReplayText(w.out, "\n"); err != nil {
+				return err
+			}
+		}
+		var prefix string
+		if event.OutputType == "error" {
+			if !w.started || event.Test != w.previous {
+				if err := w.writeFrame(event.Test, "=== NAME  "+event.Test+"\n"); err != nil {
+					return err
+				}
+			}
+			prefix = "\x0f"
+		}
+		w.inError = true
+		var text string
+		text, w.errorNewline = strings.CutSuffix(event.Output, "\n")
+		return writeReplayText(w.out, prefix+replayEscapes.Replace(text))
+	default:
+		return w.write(event.Test, event.Output, event.OutputType == "frame")
+	}
+}
+
+func (w *replayOutput) endEvents() error {
+	if !w.inError {
+		return nil
+	}
+	w.inError = false
+	if w.errorNewline {
+		w.errorNewline = false
+		return writeReplayText(w.out, "\x0e\n")
+	}
+	return writeReplayText(w.out, "\x0e")
 }
 
 func (w *replayOutput) writeFrame(test, text string) error {

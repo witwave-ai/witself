@@ -125,7 +125,7 @@ func (p *process) writing(start bool) {
 
 // startProcess passes only descriptors to the child. The process wait and the
 // output drains have independent clocks. A nil stderr sink combines streams.
-func startProcess(cmd *exec.Cmd, control *runControl, stdout, stderr io.Writer, relaySignals bool) (*process, error) {
+func startProcess(cmd *exec.Cmd, control *runControl, stdout, stderr io.Writer, relaySignals bool, prepare ...func() error) (*process, error) {
 	var pipes []*processPipe
 	for _, sink := range []io.Writer{stdout, stderr} {
 		if sink == nil {
@@ -157,6 +157,9 @@ func startProcess(cmd *exec.Cmd, control *runControl, stdout, stderr io.Writer, 
 		protectWorker(cmd)
 		control.mu.Lock()
 		err := control.ctx.Err()
+		if err == nil && len(prepare) != 0 && prepare[0] != nil {
+			err = prepare[0]()
+		}
 		if err == nil {
 			err = cmd.Start()
 			if err == nil {

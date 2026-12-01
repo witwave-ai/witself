@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,9 +28,13 @@ func workerSelection(names, all []string) (string, error) {
 
 func (r *routedRun) workerCommand(worker workerPlan) (*exec.Cmd, string, error) {
 	args := []string{"-test.v=test2json"}
-	selection, err := workerSelection(worker.names, r.names)
-	if err != nil {
-		return nil, "", err
+	selection := worker.selection
+	if r.workers <= 1 {
+		var err error
+		selection, err = workerSelection(worker.names, r.names)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	if selection != "" {
 		args = append(args, selection)
@@ -37,7 +42,7 @@ func (r *routedRun) workerCommand(worker workerPlan) (*exec.Cmd, string, error) 
 	if r.flags.PanicOnExit0 {
 		args = append(args, "-test.paniconexit0")
 	}
-	if r.flags.Shuffle != "" {
+	if r.flags.Shuffle != "" || r.workers > 1 {
 		args = append(args, "-test.shuffle="+strconv.FormatInt(r.seed, 10))
 	}
 	if r.flags.Count != 0 {
@@ -47,60 +52,96 @@ func (r *routedRun) workerCommand(worker workerPlan) (*exec.Cmd, string, error) 
 	if !r.deadline.IsZero() {
 		remaining := time.Until(r.deadline)
 		if remaining <= 0 {
-			return nil, "", failf("worker: deadline exceeded")
+			return nil, "", r.workerDeadline(worker.workerLocation)
 		}
 		timeout = remaining.String()
 	}
 	args = append(args, "-test.timeout="+timeout)
 	phase := "worker-" + strconv.Itoa(worker.index)
+	if r.workers > 1 {
+		phase = "worker-" + worker.phase + "-" + strconv.Itoa(worker.index)
+	}
 	profile := filepath.Join(r.scratch, phase+".cover")
 	if r.flags.CoverProfile != "" {
 		args = append(args, "-test.coverprofile="+profile)
 	}
-	cmd, _, err := r.child(phase, workerEnv(worker.index), args...)
+	cmd, _, err := r.child(phase, r.workerEnv(worker.workerLocation), args...)
+	if err != nil && r.workers > 1 && !r.deadline.IsZero() && time.Until(r.deadline) <= 0 && r.ctx.Err() == nil {
+		err = r.workerDeadline(worker.workerLocation)
+	}
 	return cmd, profile, err
 }
 
-func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
+func (r *routedRun) workerDeadline(worker workerLocation) error {
+	if r.workers <= 1 {
+		return failf("worker: deadline exceeded")
+	}
+	return failf("deadline exhausted before worker %s/%d started", worker.phase, worker.index)
+}
+
+type workerExecution struct {
+	row          workerRow
+	observations workerObservations
+	transcript   workerTranscript
+	ledger       Ledger
+	profile      string
+	percentage   string
+	err          error
+	unstarted    error
+}
+
+func (r *routedRun) runWorker(worker workerPlan) (execution workerExecution) {
 	cmd, profile, err := r.workerCommand(worker)
 	if err != nil {
-		return err
+		execution.unstarted = err
+		return execution
 	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
-		return failf("converter: cannot create pipe")
+		execution.unstarted = failf("converter: cannot create pipe")
+		return execution
 	}
 	defer func() { _ = reader.Close() }()
 	defer func() { _ = writer.Close() }()
 	events := eventStream{accounting: NewAccounting(r.pkg, worker.names, r.seed)}
-	if r.flags.Shuffle == "" {
+	if r.flags.Shuffle == "" && r.workers <= 1 {
 		events.accounting.seedText = ""
 	}
-	if !r.flags.Test2JSON {
+	if !r.flags.Test2JSON || r.workers > 1 {
 		events.renderer, err = newFailureRenderer(r.scratch)
 		if err != nil {
-			return err
+			execution.unstarted = err
+			return execution
 		}
-		defer func() { _ = events.renderer.file.Close() }()
+		execution.transcript = workerTranscript{workerLocation: worker.workerLocation, renderer: events.renderer}
+		if r.workers > 1 {
+			events.renderer.batch = true
+			events.renderer.allOutput = r.flags.Test2JSON
+			events.renderer.cover = r.flags.CoverProfile != ""
+			events.renderer.seed = "-test.shuffle " + strconv.FormatInt(r.seed, 10) + "\n"
+		}
 	}
 	converterCmd := exec.Command(r.converter, "-p", r.pkg)
 	converterCmd.Stdin = reader
 	converter, err := startProcess(converterCmd, r.runControl, &events, io.Discard, false)
 	if err != nil {
-		return failf("converter: cannot start")
+		execution.unstarted = failf("converter: cannot start")
+		if r.workers > 1 && errors.Is(err, context.Canceled) {
+			execution.unstarted = err
+		}
+		return execution
 	}
 	_ = reader.Close()
-
 	stopWrite := context.AfterFunc(r.output, func() { _ = writer.Close() })
 	defer stopWrite()
 	output := workerOutput{converter: writer, lastByte: '\n', delay: r.delay}
-	if r.flags.Test2JSON {
+	if r.flags.Test2JSON && r.workers <= 1 {
 		output.forward = r.stdout
 	}
-	result, wall, runErr := r.executeWorker(cmd, &output)
+	result, wall, runErr := r.executeWorker(worker.workerLocation, cmd, &output)
 	closing := closingLine(r.pkg, result.status, wall)
 	if runErr == nil {
-		r.rows = append(r.rows, workerRow{worker, wall, result.status})
+		execution.row = workerRow{worker, wall, result.status}
 		if output.lastByte != '\n' {
 			// Keep our summary separate from the worker's unchanged bytes.
 			_, _ = output.Write([]byte{'\n'})
@@ -109,37 +150,48 @@ func (r *routedRun) runWorker(worker workerPlan, denominator Profile) error {
 	}
 	_ = writer.Close()
 	converted := converter.wait(time.Now().Add(r.delay), r.delay)
-	r.record(converterFailure(converted, output.pipeErr))
-	r.observations = append(r.observations, workerObservations{worker.workerLocation, events.observed})
+	execution.err = converterFailure(converted, output.pipeErr)
+	execution.observations = workerObservations{worker.workerLocation, events.observed}
 	if runErr != nil {
-		return runErr
+		execution.unstarted = runErr
+		return execution
 	}
-	ledger, accountErr := events.finish(result.status, r.flags.Shuffle != "")
-	r.ledger = ledger
-	r.record(accountErr)
-	r.record(workerFailure(result, &events, output.outputErr))
-	if events.renderer != nil {
-		replayContext := r.ctx
-		if result.status != 0 {
-			replayContext = r.output
-		}
-		if r.ctx.Err() != nil && result.status != 0 {
-			// A failed worker's package footer can precede the interruption diagnostic,
-			// and cmd/go adds its own.
-			closing = ""
-		}
-		r.record(replayWorkers(replayContext, r.stdout, []workerTranscript{{worker.workerLocation, events.renderer, closing}}, false))
+	var accountErr error
+	execution.ledger, accountErr = events.finish(result.status, r.flags.Shuffle != "" || r.workers > 1)
+	execution.err = errors.Join(execution.err, accountErr, workerFailure(result, &events, output.outputErr))
+	execution.transcript.closing = closing
+	execution.profile, execution.percentage = profile, events.percentage
+	if r.workers > 1 {
+		execution.percentage = events.renderer.workerPercentage(result.status)
 	}
-	if r.flags.CoverProfile != "" && r.ctx.Err() == nil {
-		r.record(r.checkWorkerProfile(profile, denominator, events.percentage, result.status != 0))
-	}
-	return nil
+	return execution
 }
 
-func (r *routedRun) executeWorker(cmd *exec.Cmd, out *workerOutput) (processResult, time.Duration, error) {
+func (r *routedRun) executeWorker(worker workerLocation, cmd *exec.Cmd, out *workerOutput) (processResult, time.Duration, error) {
+	var prepare func() error
+	var deadlineErr error
+	if r.workers > 1 && !r.deadline.IsZero() {
+		deadlineErr = r.workerDeadline(worker)
+		prepare = func() error {
+			remaining := time.Until(r.deadline)
+			if remaining <= 0 {
+				return deadlineErr
+			}
+			for index, arg := range cmd.Args {
+				if strings.HasPrefix(arg, "-test.timeout=") {
+					cmd.Args[index] = "-test.timeout=" + remaining.String()
+					break
+				}
+			}
+			return nil
+		}
+	}
 	started := time.Now()
-	child, err := startProcess(cmd, r.runControl, out, nil, true)
+	child, err := startProcess(cmd, r.runControl, out, nil, true, prepare)
 	if err != nil {
+		if err == deadlineErr || r.workers > 1 && errors.Is(err, context.Canceled) {
+			return processResult{}, 0, err
+		}
 		return processResult{}, 0, failf("worker: cannot start test binary")
 	}
 	// The test binary owns its timeout; cmd/go can still interrupt the runner.
@@ -181,25 +233,34 @@ func workerFailure(result processResult, stream *eventStream, outputErr error) e
 }
 
 func (r *routedRun) checkWorkerProfile(path string, denominator Profile, percentage string, abnormal bool) error {
-	profile, err := readProfile(path, "worker")
+	profile, err := validatedWorkerProfile(path, denominator, percentage, abnormal)
 	if err != nil {
 		return err
+	}
+	r.workerProfile = profile
+	// A single worker publishes its original bytes, including for a valid
+	// abnormal profile. The denominator was checked above.
+	merged, err := MergeProfiles(profile, []workerCoverage{{id: "0", profile: profile}})
+	if err != nil {
+		return err
+	}
+	return r.publishWorkerProfile(merged)
+}
+
+func validatedWorkerProfile(path string, denominator Profile, percentage string, abnormal bool) (Profile, error) {
+	profile, err := readProfile(path, "worker")
+	if err != nil {
+		return Profile{}, err
 	}
 	if abnormal && percentage == "" {
 		err = checkCoverageStructure(profile, denominator, denominator.Mode)
 	} else {
 		err = CheckCoverage(profile, denominator, denominator.Mode, percentage)
 	}
-	if err != nil {
-		return err
-	}
-	r.workerProfile = profile
-	// The legacy receipt check above admits Go's duplicate-span permutations.
-	// This profile already passed that check. No other profile is being aligned.
-	merged, err := MergeProfiles(profile, []workerCoverage{{id: "0", profile: profile}})
-	if err != nil {
-		return err
-	}
+	return profile, err
+}
+
+func (r *routedRun) publishWorkerProfile(merged []byte) error {
 	if err := publishAtomic(r.flags.CoverProfile, merged); err != nil {
 		return failf("coverage: cannot publish profile")
 	}
