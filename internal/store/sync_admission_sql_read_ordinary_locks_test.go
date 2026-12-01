@@ -91,6 +91,10 @@ func syncDReadOrdinaryLockLeaf(t *testing.T, db *sql.DB, name, relation, where s
 	other, err := db.Conn(ctx)
 	syncDAssert(t, err == nil, "read ordinary lock "+name+": second-session connection unavailable")
 	defer func() { _ = other.Close() }()
+	// A72: pin the lock's mode and not only its presence. A FOR SHARE lock
+	// refuses both FOR UPDATE NOWAIT and FOR NO KEY UPDATE NOWAIT; a mere
+	// FOR KEY SHARE lock (a different mode) would refuse FOR UPDATE NOWAIT
+	// but accept FOR NO KEY UPDATE NOWAIT. Asking both pins the mode.
 	otherTx, err := other.BeginTx(ctx, nil)
 	syncDAssert(t, err == nil, "read ordinary lock "+name+": second-session transaction did not begin")
 	_, blockedErr := otherTx.ExecContext(ctx,
@@ -98,7 +102,14 @@ func syncDReadOrdinaryLockLeaf(t *testing.T, db *sql.DB, name, relation, where s
 	syncDAssert(t, syncTestSQLState(blockedErr) == "55P03",
 		"read ordinary lock "+name+": FOR UPDATE NOWAIT did not refuse 55P03 while reader was open")
 	_ = otherTx.Rollback()
-	// Reader's transaction ends: the second-session statement now succeeds
+	otherNoKeyTx, err := other.BeginTx(ctx, nil)
+	syncDAssert(t, err == nil, "read ordinary lock "+name+": second-session no-key transaction did not begin")
+	_, blockedNoKeyErr := otherNoKeyTx.ExecContext(ctx,
+		"SELECT 1 FROM "+relation+" WHERE "+where+" FOR NO KEY UPDATE NOWAIT", account)
+	syncDAssert(t, syncTestSQLState(blockedNoKeyErr) == "55P03",
+		"read ordinary lock "+name+": FOR NO KEY UPDATE NOWAIT did not refuse 55P03 while reader was open")
+	_ = otherNoKeyTx.Rollback()
+	// Reader's transaction ends: the second-session statements now succeed
 	// (no wait; NOWAIT succeeds immediately when no conflicting lock is held).
 	syncDAssert(t, readerTx.Rollback() == nil, "read ordinary lock "+name+": reader rollback failed")
 	afterTx, err := other.BeginTx(ctx, nil)
@@ -108,6 +119,13 @@ func syncDReadOrdinaryLockLeaf(t *testing.T, db *sql.DB, name, relation, where s
 	syncDAssert(t, afterErr == nil,
 		"read ordinary lock "+name+": FOR UPDATE NOWAIT did not succeed after reader closed")
 	_ = afterTx.Rollback()
+	afterNoKeyTx, err := other.BeginTx(ctx, nil)
+	syncDAssert(t, err == nil, "read ordinary lock "+name+": second-session no-key reattach transaction did not begin")
+	_, afterNoKeyErr := afterNoKeyTx.ExecContext(ctx,
+		"SELECT 1 FROM "+relation+" WHERE "+where+" FOR NO KEY UPDATE NOWAIT", account)
+	syncDAssert(t, afterNoKeyErr == nil,
+		"read ordinary lock "+name+": FOR NO KEY UPDATE NOWAIT did not succeed after reader closed")
+	_ = afterNoKeyTx.Rollback()
 }
 
 // syncDReadOrdinaryLockOrderLeaf carries the sheet-required order "L3h pin

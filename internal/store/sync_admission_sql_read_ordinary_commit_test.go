@@ -16,7 +16,6 @@ const syncDReadOrdinaryCommitPaths = `
 TestSyncDAdmissionSQL/Read/OrdinaryCommit/CompletesWithReadLast
 TestSyncDAdmissionSQL/Read/OrdinaryCommit/CompletesImmediateAfterRead
 TestSyncDAdmissionSQL/Read/OrdinaryCommit/ImmutableKeyChangeRefusedAfterRead
-TestSyncDAdmissionSQL/Read/OrdinaryCommit/MutableReadLastAdditionAccepted
 TestSyncDAdmissionSQL/Read/OrdinaryCommit/MutableReadMissAdditionAccepted`
 
 // syncDReadOrdinaryCommitLeaves registers A68 leaves. Each leaf opens an
@@ -27,7 +26,7 @@ TestSyncDAdmissionSQL/Read/OrdinaryCommit/MutableReadMissAdditionAccepted`
 func syncDReadOrdinaryCommitLeaves(t *testing.T, db *sql.DB, leaf func(*testing.T, string, func(*testing.T))) {
 	t.Helper()
 	t.Run("OrdinaryCommit", func(t *testing.T) {
-		for _, name := range strings.Fields("CompletesWithReadLast CompletesImmediateAfterRead ImmutableKeyChangeRefusedAfterRead MutableReadLastAdditionAccepted MutableReadMissAdditionAccepted") {
+		for _, name := range strings.Fields("CompletesWithReadLast CompletesImmediateAfterRead ImmutableKeyChangeRefusedAfterRead MutableReadMissAdditionAccepted") {
 			leaf(t, name, func(t *testing.T) { syncDReadOrdinaryCommitLeaf(t, db, name) })
 		}
 	})
@@ -51,7 +50,7 @@ func syncDReadOrdinaryCommitLeaf(t *testing.T, db *sql.DB, name string) {
 	f.bind("inbound")
 	f.seedTerminalOrdinary(name, 1, syncDReadOrdinal1Previous)
 	switch name {
-	case "CompletesWithReadLast", "MutableReadLastAdditionAccepted":
+	case "CompletesWithReadLast":
 		// A68 primary: perform an ordinary read (writes read_last) then
 		// commit. The deferred sync_d_binding_end constraint trigger is
 		// still registered; mutable_keys includes `read_last` so the
@@ -124,7 +123,7 @@ func syncDReadOrdinaryCommitLeaf(t *testing.T, db *sql.DB, name string) {
 	syncDAssert(t, err == nil, "ordinary commit "+name+": committed-count probe failed")
 	var want string
 	switch name {
-	case "CompletesWithReadLast", "CompletesImmediateAfterRead", "MutableReadLastAdditionAccepted", "MutableReadMissAdditionAccepted":
+	case "CompletesWithReadLast", "CompletesImmediateAfterRead", "MutableReadMissAdditionAccepted":
 		want = "0/1/0/0/0/0/1/1/0/0"
 	default:
 		want = "0/0/0/0/0/0/0/0/0/0"

@@ -21,10 +21,9 @@ const syncDReadOrdinaryHistoryPaths = `
 TestSyncDAdmissionSQL/Read/OrdinaryHistory/HistoricalOrdinal1
 TestSyncDAdmissionSQL/Read/OrdinaryHistory/HistoricalOrdinal2
 TestSyncDAdmissionSQL/Read/OrdinaryHistory/HistoricalOrdinal3
-TestSyncDAdmissionSQL/Read/OrdinaryHistory/RefusedLeavesNoReadLast
-TestSyncDAdmissionSQL/Read/OrdinaryHistory/CorrectChainBeforeIt`
+TestSyncDAdmissionSQL/Read/OrdinaryHistory/RefusedLeavesNoReadLast`
 
-const syncDReadOrdinaryHistoryNames = `HistoricalOrdinal1 HistoricalOrdinal2 HistoricalOrdinal3 RefusedLeavesNoReadLast CorrectChainBeforeIt`
+const syncDReadOrdinaryHistoryNames = `HistoricalOrdinal1 HistoricalOrdinal2 HistoricalOrdinal3 RefusedLeavesNoReadLast`
 
 // prefixMembersFor builds the 114-byte prefix_members for an outbox row at a
 // given coordinate: previous is the previous-prefix bytes, op is the 16-byte
@@ -234,12 +233,13 @@ func syncDReadOrdinaryHistoryLeaves(f syncDBindingFixture, name string) string {
 		syncDAssert(f.t, found && gotOrdinal == 3,
 			"HistoricalOrdinal3: historical read at ordinal 3 did not succeed")
 	case "RefusedLeavesNoReadLast":
-		// A66 soundness: a refusal after the record aborts the statement, so
-		// the recorded locator never outlives a read that failed. The flow:
-		// seed a historical chain whose terminal row has a FLIPPED
-		// prefix_commitment, take a SAVEPOINT, call sync_d_read (refused
-		// D0002 at the descriptor/commitment comparison), roll back to the
-		// SAVEPOINT, confirm the capsule has no `read_last` key.
+		// What this leaf shows: the end state after a refused read. Seed a
+		// historical chain whose terminal row has a FLIPPED
+		// prefix_commitment; take a SAVEPOINT; call sync_d_read (refused
+		// D0002); ROLLBACK TO the SAVEPOINT; assert the binding's capsule
+		// carries no `read_last` key. Nothing about the order of record
+		// and walk is asserted — only the observable end state, and only
+		// via the caller's own savepoint rollback.
 		f.bind("inbound")
 		f.seedHistoricalChain("RefusedLeavesNoReadLast", 1)
 		// Flip the terminal prefix_commitment with the publication trigger
@@ -274,27 +274,6 @@ func syncDReadOrdinaryHistoryLeaves(f syncDBindingFixture, name string) string {
 			"RefusedLeavesNoReadLast: refused read left a read_last key in the binding")
 		f.exec("RefusedLeavesNoReadLast: savepoint release failed",
 			"RELEASE SAVEPOINT sync_d_read_probe")
-	case "CorrectChainBeforeIt":
-		// A66 proof: with a correct chain of 2 outbox rows before the
-		// terminal (ordinal 3) ordinary read on the historical stream,
-		// sync_d_check_prefix walks ordinals 1 and 2 using the recorded
-		// read_last.authority_stream and the chain validates fully.
-		f.bind("inbound")
-		f.seedHistoricalChain("CorrectChainBeforeIt", 3)
-		var found bool
-		var dummy1 string
-		var dummy2, dummy3, dummy4 []byte
-		var history []byte
-		var gotOrdinal int64
-		var dummy5, dummy6 interface{}
-		var prefixMembers, prefixCommitment []byte
-		var dummy7, dummy8 string
-		var dummy9, dummy10 []byte
-		err := f.syncDReadCall(nil).Scan(&found, &dummy1, &dummy2, &dummy3, &dummy4, &history,
-			&gotOrdinal, &dummy5, &dummy6, &prefixMembers, &prefixCommitment,
-			&dummy7, &dummy8, &dummy9, &dummy10)
-		syncDAssert(f.t, err == nil && found && gotOrdinal == 3,
-			"CorrectChainBeforeIt: correct chain did not validate to the terminal ordinal")
 	}
 	return ""
 }

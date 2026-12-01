@@ -1004,6 +1004,18 @@ BEGIN
     IF c->>'mode' IS DISTINCT FROM 'inbound' THEN
         RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
     END IF;
+    -- A70: `sync_d_read` is an entry of phase `initial` only, as the
+    -- contract's "Closed phase transitions" names (every read entry's
+    -- phases are enumerated and the read of stored evidence is `initial`
+    -- only). The check stands directly after the mode check, before any
+    -- row is read or locked. NULL-safe via IS DISTINCT FROM: the
+    -- capsule's phase is a non-null string on every well-formed
+    -- admission (sync_d_binding_end_fn's identity guard requires it);
+    -- the matching D0001 is the one sync_d_context on main returns for a
+    -- later phase.
+    IF c->>'phase' IS DISTINCT FROM 'initial' THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
     -- A65: piece 3 installs only the ordinary branch; a call with a non-NULL
     -- conflict is refused with D0001 in one statement. Piece 4 replaces this
     -- line with the reuse branch (reuse-row lookup, conflict-equal guard,
@@ -1069,13 +1081,15 @@ BEGIN
     END IF;
     -- A66: record `read_last` as soon as the routine has the receipt, the
     -- pinned verifier row and the one outbox member — before the chain walk
-    -- and the descriptor/commitment comparison. A refused read later in
-    -- this statement rolls the UPDATE back through PL/pgSQL's implicit
-    -- subtransaction of this routine's EXCEPTION block, so the recorded
-    -- locator never outlives a read that failed. Writing read_last before
-    -- the chain walk lets a first read of a receipt on an earlier (not the
-    -- open issuer's) stream succeed: sync_d_check_prefix's own stream
-    -- guard then accepts the recorded read_last.authority_stream.
+    -- and the descriptor/commitment comparison. A refusal later in this
+    -- statement aborts it (RAISE EXCEPTION rolls back the server-side
+    -- statement); what undoes this UPDATE is the caller's rollback — of its
+    -- transaction or to a prior SAVEPOINT, which the `RefusedLeavesNoReadLast`
+    -- leaf uses — so the recorded locator never outlives a read that failed
+    -- from the caller's perspective. Writing read_last before the chain walk
+    -- lets a first read of a receipt on an earlier (not the open issuer's)
+    -- stream succeed: sync_d_check_prefix's own stream guard then accepts
+    -- the recorded read_last.authority_stream.
     -- A56(3)/A61: the shape is the exact one sync_d_check_prefix's piece-2
     -- shape guard accepts. A cast to jsonb is applied to
     -- rec.issuer_authority_epoch because sync_receipts holds it as text
