@@ -16,7 +16,9 @@ failure=$(LC_ALL=C awk '
   }
   NR == 2 {
     reason = "tests missing"
-    if ($0 ~ /^store-runner: listed=[0-9]+ pass=[0-9]+ skip=[0-9]+ fail=[0-9]+( |$)/) {
+    # Nine digits at most: larger counts would not compare exactly as awk numbers.
+    if ($0 ~ /^store-runner: listed=[0-9]+ pass=[0-9]+ skip=[0-9]+ fail=[0-9]+( |$)/ &&
+        length($2) <= 16 && length($3) <= 14 && length($4) <= 14 && length($5) <= 14) {
       listed = substr($2, 8) + 0
       accounted = substr($3, 6) + substr($4, 6) + substr($5, 6)
       if (listed == 0) reason = "empty"

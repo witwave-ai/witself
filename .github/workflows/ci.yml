@@ -695,6 +695,7 @@ jobs:
           WITSELF_TEST_REQUIRE_DATABASE: "1"
           WITSELF_TEST_REQUIRE_NODE: "1"
         run: |
+          rm -f -- "$WITSELF_STORE_TEST_LEDGER"
           if ! go build -o "$RUNNER_TEMP/storetest" ./internal/tools/storetest >/dev/null 2>&1; then
             echo 'store-runner: FAIL build failed' >&2
             exit 1

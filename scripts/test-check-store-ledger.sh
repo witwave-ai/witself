@@ -41,4 +41,10 @@ printf '%s\n' "$package" \
   'TestSkip: (no reason)' 'worker 0: wall=1s exit=1 names=TestPass,TestSkip,TestFail' > "$ledger" || exit 1
 check 0 'store-ledger: PASS'
 
-printf 'store-ledger regression: PASS (7 cases)\n'
+printf '%s\n' "$package" 'store-runner: listed=9007199254740993 pass=9007199254740992 skip=0 fail=0' > "$ledger" || exit 1
+check 1 'store-ledger: FAIL tests missing'
+printf '%s\n' "$package" 'store-runner: listed=1000000000 pass=1000000000 skip=0 fail=0' > "$ledger" || exit 1
+check 1 'store-ledger: FAIL tests missing'
+printf '%s\n' "$package" 'store-runner: listed=999999999 pass=999999998 skip=1 fail=0' > "$ledger" || exit 1
+check 0 'store-ledger: PASS'
+printf 'store-ledger regression: PASS (10 cases)\n'

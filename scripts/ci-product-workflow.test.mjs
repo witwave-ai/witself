@@ -91,6 +91,8 @@ test('CI and release store tests require accounting and keep store out of the no
     assert.ok(run.includes('converter="$(go tool -n test2json 2>/dev/null)"'),
       `${label} must resolve test2json before running the store tests`);
     const lines = run.replace(/\\\r?\n[ \t]*/g, '').split(/\r?\n/);
+    assert.ok(lines[0] === 'rm -f -- "$WITSELF_STORE_TEST_LEDGER"',
+      `${label} must remove an earlier ledger before anything else`);
     const testIndex = lines.findIndex(line => line.startsWith('go test ./internal/store/... '));
     const command = lines[testIndex] ?? '';
     assert.ok(command.includes(' -exec '), `${label} must use -exec for the store tests`);
