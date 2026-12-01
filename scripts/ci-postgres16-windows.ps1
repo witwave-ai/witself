@@ -44,7 +44,7 @@ if ($pin.major -ne 16 -or $pin.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
 # Facts are diagnostics only: they go to the error stream, never influence the
 # exit code, and are each wrapped in try/catch so an unreadable drive or path
 # emits one fixed replacement line rather than aborting the proof.
-function Write-ProofPathFacts {
+function Write-ProofPathFact {
     param([string]$Label, [string]$Path)
     try {
         $root = [IO.Path]::GetPathRoot($Path)
@@ -66,8 +66,8 @@ function Write-ProofPathFacts {
     }
 }
 
-Write-ProofPathFacts -Label 'runner_temp' -Path $env:RUNNER_TEMP
-Write-ProofPathFacts -Label 'chosen' -Path $proofTemp
+Write-ProofPathFact -Label 'runner_temp' -Path $env:RUNNER_TEMP
+Write-ProofPathFact -Label 'chosen' -Path $proofTemp
 
 if (Test-Path -LiteralPath $proofRoot) {
     throw 'PostgreSQL proof temp tree already exists'
