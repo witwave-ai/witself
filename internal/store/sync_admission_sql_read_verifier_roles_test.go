@@ -260,8 +260,43 @@ func syncDReadSQLVerifierRoleParent(t *testing.T) {
 		return tx, xid, pid
 	}
 
+	// The owner's change of the capsule (A70): no routine of this cut moves a
+	// phase, and the binding row exists only in the login's own transaction, so
+	// a fixture function the owner owns, in a fixture schema outside the
+	// draft's namespace, sets the phase of the caller's own binding there.
+	fixture := schema + "_fixture"
+	for _, statement := range []string{
+		"CREATE SCHEMA " + fixture + " AUTHORIZATION " + pgx.Identifier{owner}.Sanitize(),
+		"GRANT USAGE ON SCHEMA " + fixture + " TO " + inbound,
+	} {
+		if _, err := admin.ExecContext(ctx, statement); err != nil {
+			t.Fatal("read sql verifier owner phase fixture schema failed")
+		}
+	}
+	for _, statement := range []string{
+		`CREATE FUNCTION ` + fixture + `.owner_phase(acct text, phase text) RETURNS void
+			LANGUAGE sql SECURITY DEFINER SET search_path TO pg_catalog, ` + schema + `, pg_temp AS $phase$
+			UPDATE ` + schema + `.sync_writer_capabilities
+			   SET manifest_version = (manifest_version::jsonb || jsonb_build_object('phase', phase))::text
+			 WHERE account_id = acct AND principal = session_user AND NOT enabled
+			   AND capability LIKE '$d/open/%' $phase$`,
+		"REVOKE ALL ON FUNCTION " + fixture + ".owner_phase(text,text) FROM PUBLIC",
+		"GRANT EXECUTE ON FUNCTION " + fixture + ".owner_phase(text,text) TO " + inbound,
+	} {
+		if _, err := ownerConn.ExecContext(ctx, statement); err != nil {
+			t.Fatal("read sql verifier owner phase fixture function failed")
+		}
+	}
+	observed := func(t *testing.T, tx *sql.Tx, acct, site string) {
+		t.Helper()
+		_, err := tx.ExecContext(ctx, "SELECT "+fixture+".owner_phase($1,'observed')", acct)
+		syncDAssert(t, err == nil, site+": the owner's change of the capsule to observed failed")
+	}
+
 	run("Verifier/IssueAuthorized", func(t *testing.T) {
 		tx, xid, pid := bound(t, inbound, account, "inbound", "read sql verifier issue authorized")
+		// The owner's change of the capsule reaches observed; no routine of this cut moves a phase (A70).
+		observed(t, tx, account, "read sql verifier issue authorized")
 		var got string
 		err := tx.QueryRowContext(ctx, verifierCall, account, syncDOp, xid, pid, "issue", issuer).Scan(&got)
 		syncDAssert(t, err == nil && got == "1:true/"+syncDVerifierKey,
@@ -296,6 +331,8 @@ func syncDReadSQLVerifierRoleParent(t *testing.T) {
 		// The third account holds no row; the rows of the other two accounts for
 		// the same locator must not answer for it.
 		tx, xid, pid := bound(t, inbound, thirdAccount, "inbound", "read sql verifier foreign row")
+		// The owner's change of the capsule reaches observed; no routine of this cut moves a phase (A70).
+		observed(t, tx, thirdAccount, "read sql verifier foreign row")
 		var got string
 		err := tx.QueryRowContext(ctx, verifierCall, thirdAccount, syncDOp, xid, pid, "issue", issuer).Scan(&got)
 		syncDAssert(t, err == nil && got == "1:false/-", "read sql verifier another account's stored row answered the lookup")

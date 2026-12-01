@@ -16,12 +16,16 @@ const (
 	syncDVerifierFound   = "1:true/" + syncDVerifierKey + "/2026-01-01 00:00:00/-"
 	syncDVerifierRetired = "1:true/" + syncDVerifierKey + "/2026-01-01 00:00:00/2026-03-01 00:00:00"
 	syncDVerifierAbsent  = "1:false/-/-/-"
+	// syncDVerifierOnly is a key no other row of the fixture or of a committed
+	// leaf holds, so an answer from any row but the bound one is visible (A53).
+	syncDVerifierOnly      = "7777777777777777777777777777777777777777777777777777777777777777"
+	syncDVerifierOnlyFound = "1:true/" + syncDVerifierOnly + "/2026-01-01 00:00:00/-"
 )
 
 // syncDReadVerifierNames lists every Verifier leaf by its short name; the
 // paths below are the same set, written out, so a leaf that stops running is
 // a census mismatch of the Read parent.
-const syncDReadVerifierNames = `Issue IssuePhaseObserved IssuePhaseStaged IssuePhaseReserved IssuePhaseDone IssueReuse IssueReuseNeedsMiss IssueReuseRequiresReuse IssueRequiresNew IssueDispositionLegacy IssueLegacyWithMiss IssueSourceMode HistorySourceMode UnknownUsage NullUsage HistoryAfterReadFound HistoryAfterReadRetired HistoryBranchReuse HistoryInspectOnly HistoryRequiresInspect HistoryWithoutRead NoHistoryRow OtherOperation ExtraExpectedKey ExpectedScalar ExpectedNull IssueMismatchesOpenIssuerId IssueMismatchesOpenAuthorityStream IssueMismatchesOpenSigningKey IssueMismatchesOpenLifecycle IssueMismatchesOpenRestoreMarker IssueMismatchesOpenAuthorityEpoch HistoryMismatchesReadIssuerId HistoryMismatchesReadAuthorityStream HistoryMismatchesReadSigningKey HistoryMismatchesReadLifecycle HistoryMismatchesReadRestoreMarker HistoryMismatchesReadAuthorityEpoch ExpectedMissingIssuerId ExpectedMissingAuthorityStream ExpectedMissingSigningKey ExpectedMissingLifecycle ExpectedMissingRestoreMarker ExpectedMissingAuthorityEpoch MissingIncarnation IncarnationOtherMarker IncarnationOtherAccount HistoryAfterReadBadMaterial AmbiguousHistory CastFailure VerifierOtherAccount VerifierOtherIssuer VerifierOtherStream VerifierOtherKey ReadMissNonObject ReadMissArrayOfKeys ReadMissMissingConflict ReadMissMissingOriginalInput ReadMissMissingComparisonKey ReadMissExtraKey ReadMissConflictTypeDigits64 ReadMissOriginalInputTypeDigits64 ReadMissComparisonKeyNonString ReadMissConflictBadHex ReadMissConflictShortHex ReadMissOriginalInputBadHex ReadMissOriginalInputShortHex ReadMissComparisonKeyEmpty ReadLastMissingBranch ReadLastMissingIssuerId ReadLastMissingAuthorityStream ReadLastMissingSigningKey ReadLastMissingLifecycle ReadLastMissingRestoreMarker ReadLastMissingAuthorityEpoch ReadLastMissingComparisonKey ReadLastMissingOrdinal ReadLastBranchUnknown ReadLastBranchNonString ReadLastIssuerIdEmpty ReadLastIssuerIdTypeDigits ReadLastAuthorityStreamEmpty ReadLastAuthorityStreamTypeDigits ReadLastSigningKeyEmpty ReadLastSigningKeyTypeDigits ReadLastLifecycleBadGrammar ReadLastLifecycleTypeDigits ReadLastRestoreMarkerBadHex ReadLastRestoreMarkerShortHex ReadLastRestoreMarkerTypeDigits ReadLastAuthorityEpochNonObject ReadLastComparisonKeyEmpty ReadLastComparisonKeyTypeDigits ReadLastOrdinalBadGrammar ReadLastOrdinalTypeDigits ReadLastExtraKey ReadLastNonObject ReadLastArrayOfKeys`
+const syncDReadVerifierNames = `Issue IssuePhaseObserved IssuePhaseStaged IssuePhaseReserved IssuePhaseDone IssueReuse IssueReuseNeedsMiss IssueReuseRequiresReuse IssueRequiresNew IssueDispositionLegacy IssueLegacyWithMiss IssueSourceMode HistorySourceMode UnknownUsage NullUsage HistoryAfterReadFound HistoryAfterReadRetired HistoryBranchReuse HistoryInspectOnly HistoryRequiresInspect HistoryWithoutRead NoHistoryRow OtherOperation ExtraExpectedKey ExpectedScalar ExpectedNull IssueMismatchesOpenIssuerId IssueMismatchesOpenAuthorityStream IssueMismatchesOpenSigningKey IssueMismatchesOpenLifecycle IssueMismatchesOpenRestoreMarker IssueMismatchesOpenAuthorityEpoch HistoryMismatchesReadIssuerId HistoryMismatchesReadAuthorityStream HistoryMismatchesReadSigningKey HistoryMismatchesReadLifecycle HistoryMismatchesReadRestoreMarker HistoryMismatchesReadAuthorityEpoch ExpectedMissingIssuerId ExpectedMissingAuthorityStream ExpectedMissingSigningKey ExpectedMissingLifecycle ExpectedMissingRestoreMarker ExpectedMissingAuthorityEpoch MissingIncarnation IncarnationOtherMarker IncarnationOtherAccount HistoryAfterReadBadMaterial AmbiguousHistory CastFailure VerifierOtherAccount VerifierOtherIssuer VerifierOtherStream VerifierOtherKey ReadMissNonObject ReadMissArrayOfKeys ReadMissMissingConflict ReadMissMissingOriginalInput ReadMissMissingComparisonKey ReadMissExtraKey ReadMissConflictTypeDigits64 ReadMissOriginalInputTypeDigits64 ReadMissComparisonKeyNonString ReadMissConflictBadHex ReadMissConflictShortHex ReadMissOriginalInputBadHex ReadMissOriginalInputShortHex ReadMissComparisonKeyEmpty ReadLastMissingBranch ReadLastMissingIssuerId ReadLastMissingAuthorityStream ReadLastMissingSigningKey ReadLastMissingLifecycle ReadLastMissingRestoreMarker ReadLastMissingAuthorityEpoch ReadLastMissingComparisonKey ReadLastMissingOrdinal ReadLastBranchUnknown ReadLastBranchNonString ReadLastIssuerIdEmpty ReadLastIssuerIdTypeDigits ReadLastAuthorityStreamEmpty ReadLastAuthorityStreamTypeDigits ReadLastSigningKeyEmpty ReadLastSigningKeyTypeDigits ReadLastLifecycleBadGrammar ReadLastLifecycleTypeDigits ReadLastRestoreMarkerBadHex ReadLastRestoreMarkerShortHex ReadLastRestoreMarkerTypeDigits ReadLastAuthorityEpochNonObject ReadLastComparisonKeyEmpty ReadLastComparisonKeyTypeDigits ReadLastOrdinalBadGrammar ReadLastOrdinalTypeDigits ReadLastExtraKey ReadLastNonObject ReadLastArrayOfKeys IssuePhaseInitial IssuePhaseNull HistoryPhaseObserved HistoryPhaseStaged HistoryPhaseReserved HistoryPhaseDone HistoryPhaseNull ReadLastLifecycleAtBound ReadLastLifecycleAboveBound ReadLastOrdinalAtBound ReadLastOrdinalAboveBound ReadMissConflictLongHex ReadMissOriginalInputLongHex ReadLastRestoreMarkerLongHex ReadLastLifecycleLongDigits ReadLastOrdinalLongDigits ReadLastOrdinalLeadingZero ReadLastOrdinalTrailingNewline HistoryAfterReadLongMaterial IssuerTamperedCast HistoryRealRead HistoryRealReadOtherIssuerId HistoryRealReadOtherAuthorityStream HistoryRealReadOtherSigningKey HistoryRealReadOtherLifecycle HistoryRealReadOtherRestoreMarker HistoryRealReadOtherAuthorityEpoch`
 
 // syncDReadVerifierLockNames lists the VerifierLocks leaves.
 const syncDReadVerifierLockNames = `VerifierRowIssue VerifierRowHistory IncarnationUnlocked`
@@ -126,6 +130,33 @@ TestSyncDAdmissionSQL/Read/Verifier/ReadLastOrdinalTypeDigits
 TestSyncDAdmissionSQL/Read/Verifier/ReadLastExtraKey
 TestSyncDAdmissionSQL/Read/Verifier/ReadLastNonObject
 TestSyncDAdmissionSQL/Read/Verifier/ReadLastArrayOfKeys
+TestSyncDAdmissionSQL/Read/Verifier/IssuePhaseInitial
+TestSyncDAdmissionSQL/Read/Verifier/IssuePhaseNull
+TestSyncDAdmissionSQL/Read/Verifier/HistoryPhaseObserved
+TestSyncDAdmissionSQL/Read/Verifier/HistoryPhaseStaged
+TestSyncDAdmissionSQL/Read/Verifier/HistoryPhaseReserved
+TestSyncDAdmissionSQL/Read/Verifier/HistoryPhaseDone
+TestSyncDAdmissionSQL/Read/Verifier/HistoryPhaseNull
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastLifecycleAtBound
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastLifecycleAboveBound
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastOrdinalAtBound
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastOrdinalAboveBound
+TestSyncDAdmissionSQL/Read/Verifier/ReadMissConflictLongHex
+TestSyncDAdmissionSQL/Read/Verifier/ReadMissOriginalInputLongHex
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastRestoreMarkerLongHex
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastLifecycleLongDigits
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastOrdinalLongDigits
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastOrdinalLeadingZero
+TestSyncDAdmissionSQL/Read/Verifier/ReadLastOrdinalTrailingNewline
+TestSyncDAdmissionSQL/Read/Verifier/HistoryAfterReadLongMaterial
+TestSyncDAdmissionSQL/Read/Verifier/IssuerTamperedCast
+TestSyncDAdmissionSQL/Read/Verifier/HistoryRealRead
+TestSyncDAdmissionSQL/Read/Verifier/HistoryRealReadOtherIssuerId
+TestSyncDAdmissionSQL/Read/Verifier/HistoryRealReadOtherAuthorityStream
+TestSyncDAdmissionSQL/Read/Verifier/HistoryRealReadOtherSigningKey
+TestSyncDAdmissionSQL/Read/Verifier/HistoryRealReadOtherLifecycle
+TestSyncDAdmissionSQL/Read/Verifier/HistoryRealReadOtherRestoreMarker
+TestSyncDAdmissionSQL/Read/Verifier/HistoryRealReadOtherAuthorityEpoch
 TestSyncDAdmissionSQL/Read/VerifierLocks/VerifierRowIssue
 TestSyncDAdmissionSQL/Read/VerifierLocks/VerifierRowHistory
 TestSyncDAdmissionSQL/Read/VerifierLocks/IncarnationUnlocked`
@@ -197,11 +228,14 @@ func (f syncDBindingFixture) verifierSeed(failure, account, issuer, stream, key,
 			CASE WHEN $6 THEN '2026-03-01T00:00:00Z'::timestamptz END)`, account, issuer, stream, key, public, retired)
 }
 
-// issueReady binds an inbound admission with the default open issuer and
+// issueReady binds an inbound admission with the default open issuer, moves
+// the capsule to `observed` (the only phase of the issuance lookup, A70), and
 // stores that issuer's verifier row.
 func (f *syncDBindingFixture) issueReady(name string) {
 	f.t.Helper()
 	f.bind("inbound")
+	// The owner's change of the capsule reaches observed; no routine of this cut moves a phase (A70).
+	f.patch(name+": observed phase patch failed", `{"phase":"observed"}`)
 	f.verifierSeed(name+": issuer verifier row seed failed", f.account, "fixture-issuer", "fixture-stream", "fixture-key", syncDVerifierKey, false)
 }
 
@@ -262,24 +296,23 @@ func syncDReadVerifierFieldLeaves(f syncDBindingFixture, name string) bool {
 
 // syncDReadVerifierLeaves runs every leaf of TestSyncDAdmissionSQL/Read/Verifier.
 func syncDReadVerifierLeaves(f syncDBindingFixture, name string) string {
-	if syncDReadVerifierFieldLeaves(f, name) || syncDReadVerifierGuardLeaves(f, name) {
+	if syncDReadVerifierFieldLeaves(f, name) || syncDReadVerifierGuardLeaves(f, name) || syncDReadVerifierPhaseLeaves(f, name) {
 		return ""
 	}
 	issuer := syncDVerifierJSON(syncDVerifierIssuer())
 	locator := syncDVerifierJSON(syncDVerifierLocator())
 	switch name {
 	case "Issue":
+		// The owner's change of the capsule reaches observed (issueReady); no routine of this cut moves a phase.
 		f.issueReady(name)
 		f.verifierExpect("issue", issuer, syncDVerifierFound, "Issue: open issuer lookup did not return its stored row")
-	case "IssuePhaseObserved", "IssuePhaseStaged":
+	case "IssuePhaseObserved":
+		// The owner writes observed explicitly here, the one phase the issuance lookup accepts (A70).
 		f.issueReady(name)
-		f.patch(name+": phase patch failed", `{"phase":"`+strings.ToLower(strings.TrimPrefix(name, "IssuePhase"))+`"}`)
-		f.verifierExpect("issue", issuer, syncDVerifierFound, name+": issuance lookup before the reserve did not return its stored row")
-	case "IssuePhaseReserved", "IssuePhaseDone":
-		f.issueReady(name)
-		f.patch(name+": phase patch failed", `{"phase":"`+strings.ToLower(strings.TrimPrefix(name, "IssuePhase"))+`"}`)
-		f.verifierRefused("issue", issuer, "D0001", name+": issuance lookup after the reserve was not refused D0001")
+		f.patch(name+": phase patch failed", `{"phase":"observed"}`)
+		f.verifierExpect("issue", issuer, syncDVerifierFound, name+": issuance lookup in observed did not return its stored row")
 	case "IssueReuse":
+		// The owner's change of the capsule reaches observed (issueReady); no routine of this cut moves a phase.
 		f.issueReady(name)
 		f.patch("IssueReuse: disposition patch failed", `{"disposition":"terminal"}`)
 		f.patch("IssueReuse: read_miss patch failed", syncDVerifierReadMiss())
@@ -309,6 +342,8 @@ func syncDReadVerifierLeaves(f syncDBindingFixture, name string) string {
 		f.verifierRefused("issue", issuer, "D0001", "IssueLegacyWithMiss: legacy disposition with a recorded miss was not refused D0001")
 	case "IssueSourceMode":
 		f.bind("source")
+		// The owner's change of the capsule reaches observed, so only the mode can refuse (A70).
+		f.patch(name+": observed phase patch failed", `{"phase":"observed"}`)
 		f.verifierSeed(name+": verifier row seed failed", f.account, "fixture-issuer", "fixture-stream", "fixture-key", syncDVerifierKey, false)
 		f.verifierRefused("issue", issuer, "D0001", "IssueSourceMode: a source binding was not refused D0001")
 	case "HistorySourceMode":
@@ -416,15 +451,20 @@ func syncDReadVerifierEvidenceLeaves(f syncDBindingFixture, name string) string 
 		f.verifierSeed("AmbiguousHistory: second row seed failed", f.account, "fixture-issuer", "fixture-rls", "fixture-key", syncDVerifierSibling, false)
 		f.verifierRefused("history", syncDVerifierJSON(locator), "D0002", "AmbiguousHistory: two stored rows for one locator were not refused D0002")
 	case "CastFailure":
-		// 19 digits match the read_last grammar but overflow bigint.
+		// 19 digits match the read_last grammar but overflow bigint; the bound of
+		// the writer's column refuses them before any cast (A71).
 		const huge = "9999999999999999999"
 		f.historyReady(name, readLastWithOverride("", map[string]string{"issuer_lifecycle_epoch": `"` + huge + `"`}, ""))
-		f.verifierRefused("history", syncDVerifierWith(locator, "issuer_lifecycle_epoch", huge), "D0002",
-			"CastFailure: an out-of-range lifecycle epoch was not refused D0002")
+		f.verifierRefused("history", syncDVerifierWith(locator, "issuer_lifecycle_epoch", huge), "D0003",
+			"CastFailure: an out-of-range lifecycle epoch was not refused D0003")
 	case "VerifierOtherAccount", "VerifierOtherIssuer", "VerifierOtherStream", "VerifierOtherKey":
 		// A sibling row that differs in one key is stored first and sorts first,
-		// then the bound row; only the bound row may count or be returned.
+		// then the bound row; only the bound row may count or be returned. The
+		// bound row's key is held by no other row, committed rows of earlier
+		// leaves included, so a row of another account cannot pass for it.
 		f.bind("inbound")
+		// The owner's change of the capsule reaches observed; no routine of this cut moves a phase (A70).
+		f.patch(name+": observed phase patch failed", `{"phase":"observed"}`)
 		account, issuer, stream, key := f.account, "fixture-issuer", "fixture-stream", "fixture-key"
 		switch name {
 		case "VerifierOtherAccount":
@@ -438,8 +478,8 @@ func syncDReadVerifierEvidenceLeaves(f syncDBindingFixture, name string) string 
 			key = "a-key"
 		}
 		f.verifierSeed(name+": sibling row seed failed", account, issuer, stream, key, syncDVerifierSibling, false)
-		f.verifierSeed(name+": bound row seed failed", f.account, "fixture-issuer", "fixture-stream", "fixture-key", syncDVerifierKey, false)
-		f.verifierExpect("issue", syncDVerifierJSON(syncDVerifierIssuer()), syncDVerifierFound,
+		f.verifierSeed(name+": bound row seed failed", f.account, "fixture-issuer", "fixture-stream", "fixture-key", syncDVerifierOnly, false)
+		f.verifierExpect("issue", syncDVerifierJSON(syncDVerifierIssuer()), syncDVerifierOnlyFound,
 			name+": a sibling row decided the lookup")
 	default:
 		f.t.Fatal("unknown verifier leaf " + name)

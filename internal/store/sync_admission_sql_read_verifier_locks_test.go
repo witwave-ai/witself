@@ -10,8 +10,10 @@ import (
 // The rows must be committed so a second session can see them, so each leaf
 // commits its own account (".committed") and binds it in a reader transaction
 // on its own connection; the leaf's own account stays untouched. A second
-// session that the test owns asks for the same row FOR UPDATE NOWAIT while the
-// reader is open and after it ends; NOWAIT bounds the wait, no sleep is the proof.
+// session that the test owns asks for the same row twice, FOR UPDATE NOWAIT and
+// FOR NO KEY UPDATE NOWAIT, while the reader is open and after it ends (A72): a
+// share lock refuses both, a key-share lock grants the second, so the mode is
+// pinned and not only the presence. NOWAIT bounds the wait, no sleep is the proof.
 func syncDReadVerifierLockLeaves(f syncDBindingFixture, name string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -42,6 +44,8 @@ func syncDReadVerifierLockLeaves(f syncDBindingFixture, name string) string {
 		r.patch("read_last patch failed", readLastGood())
 		r.verifierExpect("history", syncDVerifierJSON(syncDVerifierLocator()), syncDVerifierFound, "history lookup did not return its stored row")
 	} else {
+		// The owner's change of the capsule reaches observed, where the issuance lookup holds its lock (A70).
+		r.patch("observed phase patch failed", `{"phase":"observed"}`)
 		r.verifierExpect("issue", syncDVerifierJSON(syncDVerifierIssuer()), syncDVerifierFound, "issuance lookup did not return its stored row")
 	}
 
@@ -53,21 +57,28 @@ func syncDReadVerifierLockLeaves(f syncDBindingFixture, name string) string {
 		return err
 	}
 	const verifierRow = `SELECT FROM sync_verifier_history WHERE account_id=$1 AND issuer_id='fixture-issuer'
-		AND authority_stream=$2 AND signing_key_id='fixture-key' FOR UPDATE NOWAIT`
+		AND authority_stream=$2 AND signing_key_id='fixture-key' `
 	const incarnationRow = `SELECT FROM sync_incarnations WHERE account_id=$1 AND lifecycle_epoch=0
-		AND restore_marker=decode($2,'hex') FOR UPDATE NOWAIT`
+		AND restore_marker=decode($2,'hex') `
+	const forUpdate, forNoKeyUpdate = "FOR UPDATE NOWAIT", "FOR NO KEY UPDATE NOWAIT"
 	switch name {
 	case "VerifierRowIssue", "VerifierRowHistory":
-		syncDAssert(f.t, syncTestSQLState(peer(verifierRow, account, stream)) == "55P03",
-			name+": the verifier row was not held FOR SHARE while the reader was open")
+		syncDAssert(f.t, syncTestSQLState(peer(verifierRow+forUpdate, account, stream)) == "55P03",
+			name+": the verifier row was not refused FOR UPDATE while the reader was open")
+		syncDAssert(f.t, syncTestSQLState(peer(verifierRow+forNoKeyUpdate, account, stream)) == "55P03",
+			name+": the verifier row was not refused FOR NO KEY UPDATE while the reader was open")
 		syncDAssert(f.t, reader.Rollback() == nil, name+": reader transaction did not end")
-		syncDAssert(f.t, peer(verifierRow, account, stream) == nil,
-			name+": the verifier row stayed locked after the reader ended")
+		syncDAssert(f.t, peer(verifierRow+forUpdate, account, stream) == nil,
+			name+": the verifier row was not granted FOR UPDATE after the reader ended")
+		syncDAssert(f.t, peer(verifierRow+forNoKeyUpdate, account, stream) == nil,
+			name+": the verifier row was not granted FOR NO KEY UPDATE after the reader ended")
 	case "IncarnationUnlocked":
 		// A57: the lookup takes no lock on the incarnation, and the row cannot
 		// change under the open binding: its own triggers refuse UPDATE and DELETE.
-		syncDAssert(f.t, peer(incarnationRow, account, syncDMarker) == nil,
-			"IncarnationUnlocked: the lookup unexpectedly locked the incarnation row")
+		syncDAssert(f.t, peer(incarnationRow+forUpdate, account, syncDMarker) == nil,
+			"IncarnationUnlocked: the lookup unexpectedly locked the incarnation row against FOR UPDATE")
+		syncDAssert(f.t, peer(incarnationRow+forNoKeyUpdate, account, syncDMarker) == nil,
+			"IncarnationUnlocked: the lookup unexpectedly locked the incarnation row against FOR NO KEY UPDATE")
 		syncDAssert(f.t, syncTestSQLState(peer(`UPDATE sync_incarnations SET state=state
 			WHERE account_id=$1 AND lifecycle_epoch=0`, account)) == "23514",
 			"IncarnationUnlocked: the incarnation row could be updated under an open binding")

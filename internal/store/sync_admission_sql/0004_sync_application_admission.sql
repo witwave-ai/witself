@@ -915,6 +915,14 @@ BEGIN
            OR (c#>>'{read_last,ordinal}') COLLATE pg_catalog."C" !~ '^[1-9][0-9]{0,18}$' THEN
             RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
         END IF;
+        -- A71: the numbers are bounded at what sync_d_read can write, as in
+        -- sync_d_verifier's guard: the lifecycle epoch at 9007199254740991
+        -- (sync_migrations/0001_sync_schema.sql:85), the ordinal at the bigint
+        -- maximum of through_ordinal (:199). The grammar admits only digits.
+        IF (c#>>'{read_last,issuer_lifecycle_epoch}')::numeric > 9007199254740991
+           OR (c#>>'{read_last,ordinal}')::numeric > 9223372036854775807 THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
     END IF;
     bound_stream := NULL;
     IF (c->'read_last') IS NOT NULL THEN
@@ -1171,12 +1179,20 @@ BEGIN
         RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
     END IF;
     c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+    -- A70: each entry has closed phases, checked after the mode check and before
+    -- any row is read or locked, with the denial SQLSTATE. The historical lookup
+    -- is an entry of `initial` only (sync_d_require refused a source binding).
+    IF usage = 'history' AND c->>'phase' IS DISTINCT FROM 'initial' THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
     IF usage = 'issue' THEN
         IF c->>'mode' = 'source' THEN
             RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
         END IF;
-        -- A56(1): no issuance lookup in a phase after the reserve.
-        IF c->>'phase' NOT IN ('initial', 'observed', 'staged') THEN
+        -- A70 (correcting A56(1)): the issuance lookup is an entry of `observed`
+        -- only; `initial`, `staged`, `reserved` and `done` are refused. The
+        -- settlement cut widens it to `reserved` with its own test.
+        IF c->>'phase' IS DISTINCT FROM 'observed' THEN
             RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
         END IF;
         -- A56(3): the reuse arm reads `read_miss`, so a value that is not of the
@@ -1250,6 +1266,16 @@ BEGIN
            OR (last_v->>'comparison_key_id') = ''
            OR pg_catalog.jsonb_typeof(last_v->'ordinal') IS DISTINCT FROM 'string'
            OR (last_v->>'ordinal') COLLATE pg_catalog."C" !~ '^[1-9][0-9]{0,18}$' THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        -- A71: a number is bounded at what its writer, sync_d_read, can write:
+        -- the lifecycle epoch from sync_receipts.issuer_lifecycle_epoch (CHECK
+        -- 0..9007199254740991, sync_migrations/0001_sync_schema.sql:85), the
+        -- ordinal from sync_publication_outbox.through_ordinal (bigint with
+        -- CHECK > 0, :199). The grammar above admits only digits, so on this
+        -- arm neither cast here nor the bigint cast below can fail.
+        IF (last_v->>'issuer_lifecycle_epoch')::numeric > 9007199254740991
+           OR (last_v->>'ordinal')::numeric > 9223372036854775807 THEN
             RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
         END IF;
         -- The locator keys as JSON values, so the authority epoch stays the

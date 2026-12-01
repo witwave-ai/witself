@@ -48,6 +48,11 @@ var syncDVerifierReadMissCases = map[string]syncDVerifierReadMissCase{
 		"ReadMissOriginalInputShortHex: a 63-character original_input was not refused D0003"},
 	"ReadMissComparisonKeyEmpty": {syncDVerifierMiss(syncDVerifierConflict, syncDVerifierOriginal, `""`),
 		"ReadMissComparisonKeyEmpty: an empty comparison_key_id was not refused D0003"},
+	// A72: each anchored grammar gets one value one character too long, of its own class.
+	"ReadMissConflictLongHex": {syncDVerifierMiss(`"`+strings.Repeat("ab", 32)+`a"`, syncDVerifierOriginal, `"ck-v1"`),
+		"ReadMissConflictLongHex: a 65-character conflict was not refused D0003"},
+	"ReadMissOriginalInputLongHex": {syncDVerifierMiss(syncDVerifierConflict, `"`+strings.Repeat("cd", 32)+`c"`, `"ck-v1"`),
+		"ReadMissOriginalInputLongHex: a 65-character original_input was not refused D0003"},
 }
 
 // syncDVerifierReadLastCase is one malformed read_last for the history arm: a
@@ -88,6 +93,18 @@ var syncDVerifierReadLastCases = map[string]syncDVerifierReadLastCase{
 	"ReadLastExtraKey":                {"", `,"extra":"x"`, "ReadLastExtraKey: read_last with an extra key was not refused D0003"},
 	"ReadLastNonObject":               {"", "", "ReadLastNonObject: a non-object read_last was not refused D0003"},
 	"ReadLastArrayOfKeys":             {"", "", "ReadLastArrayOfKeys: a read_last array of its key names was not refused D0003"},
+	// A72: one character too long for each anchored grammar. Twenty digits are
+	// refused by the grammar and by the bound alike (A71), so the ordinal's two
+	// anchors are pinned by a leading zero and a trailing newline as well.
+	"ReadLastRestoreMarkerLongHex": {"issuer_restore_marker", `"` + strings.Repeat("22", 16) + `2"`,
+		"ReadLastRestoreMarkerLongHex: a 33-character restore marker was not refused D0003"},
+	"ReadLastLifecycleLongDigits": {"issuer_lifecycle_epoch", `"10000000000000000000"`,
+		"ReadLastLifecycleLongDigits: a 20-digit lifecycle was not refused D0003"},
+	"ReadLastOrdinalLongDigits": {"ordinal", `"10000000000000000000"`,
+		"ReadLastOrdinalLongDigits: a 20-digit ordinal was not refused D0003"},
+	"ReadLastOrdinalLeadingZero": {"ordinal", `"01"`, "ReadLastOrdinalLeadingZero: a leading-zero ordinal was not refused D0003"},
+	"ReadLastOrdinalTrailingNewline": {"ordinal", `"1\n"`,
+		"ReadLastOrdinalTrailingNewline: a trailing-newline ordinal was not refused D0003"},
 }
 
 // syncDReadVerifierGuardLeaves runs the leaves where the test, as owner,
@@ -95,6 +112,7 @@ var syncDVerifierReadLastCases = map[string]syncDVerifierReadLastCase{
 // The verifier row of the locator is stored, so a missing guard answers found.
 func syncDReadVerifierGuardLeaves(f syncDBindingFixture, name string) bool {
 	if miss, ok := syncDVerifierReadMissCases[name]; ok {
+		// The owner's change of the capsule reaches observed (issueReady); no routine of this cut moves a phase.
 		f.issueReady(name)
 		f.patch(name+": disposition patch failed", `{"disposition":"terminal"}`)
 		f.patch(name+": read_miss patch failed", miss.readMiss)

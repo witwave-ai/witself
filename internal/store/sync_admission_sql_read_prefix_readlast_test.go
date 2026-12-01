@@ -192,6 +192,31 @@ func syncDReadPrefixReadLastLeaves(f syncDBindingFixture, name string) (handled 
 		f.statement(func() *sql.Row { return f.syncDCheckPrefixCall("fixture-stream", 0) }, "D0003",
 			"ReadLastLifecycleTrailingNewline: trailing-newline lifecycle did not raise D0003")
 		return true, ""
+	case "ReadLastLifecycleAtBound", "ReadLastOrdinalAtBound":
+		// A71: the largest value the writer, sync_d_read, can write is well formed.
+		key, value := "issuer_lifecycle_epoch", syncDVerifierLifecycleBound
+		if name == "ReadLastOrdinalAtBound" {
+			key, value = "ordinal", syncDVerifierOrdinalBound
+		}
+		f.bind("inbound")
+		f.patch(name+": read_last patch failed", readLastWithOverride("", map[string]string{key: `"` + value + `"`}, ""))
+		f.syncDCheckPrefixExpect("fixture-stream", 0, syncDPrefixZeros, name+": a value at its writer's bound was refused")
+		return true, ""
+	case "ReadLastLifecycleAboveBound", "ReadLastOrdinalAboveBound", "ReadLastLifecycleBeyondBigint":
+		// A71: above what the writer can write is malformed, D0003, also where a
+		// bigint could not hold the value (the comparison is numeric, no cast fails).
+		key, value := "issuer_lifecycle_epoch", "9007199254740992"
+		switch name {
+		case "ReadLastOrdinalAboveBound":
+			key, value = "ordinal", "9223372036854775808"
+		case "ReadLastLifecycleBeyondBigint":
+			value = "9999999999999999999"
+		}
+		f.bind("inbound")
+		f.patch(name+": read_last patch failed", readLastWithOverride("", map[string]string{key: `"` + value + `"`}, ""))
+		f.statement(func() *sql.Row { return f.syncDCheckPrefixCall("fixture-stream", 0) }, "D0003",
+			name+": a value above its writer's bound did not raise D0003")
+		return true, ""
 	}
 	return false, ""
 }
