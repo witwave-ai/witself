@@ -383,13 +383,15 @@ func syncDObserveBaseLeaves(f syncDBindingFixture, name string) {
 		f.observeCollision(f.observeArgs(purpose), name+": a collision was not answered (collision, NULL, NULL)")
 		f.expectObserved(purpose, name)
 		syncDAssert(f.t, f.capsuleRest(name+" after") == before, name+": the observe changed a capsule key other than phase and observed")
-	case "SourceNonCollision", "InboundNonCollision":
-		mode, purpose := "inbound", "ordinary"
-		if name == "SourceNonCollision" {
-			mode, purpose = "source", "source"
-		}
-		f.observeOpen(mode, false, name)
-		f.observeRefused(f.observeArgs(purpose), "D0001", syncDObsNoPrior, name+": a non-collision was answered by this piece")
+	case "SourceNonCollision":
+		f.observeOpen("source", false, name)
+		f.observeRefused(f.observeArgs("source"), "D0001", syncDObsNoPrior, name+": a non-collision was answered by this piece")
+	case "InboundNonCollision":
+		// Piece OBS2 (A93): an ordinary observation that is no collision is
+		// answered; here no preference row and the absent prior: absent.
+		f.observeOpen("inbound", false, name)
+		f.observeAnswer(f.observeArgs("ordinary"), "absent", name+": a non-collision of an absent target was not answered absent")
+		f.expectRecord("ordinary", "absent", name)
 	case "RealmDeletedPreflight", "AgentDeletedPreflight", "RealmMovedPreflight":
 		// The opened target stops being live (or of this account) inside the
 		// binding: sync_d_preflight, called by sync_d_require, refuses it

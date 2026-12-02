@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup, the observe routine (its collision arm) and the completion trigger.
+-- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup, the observe routine (its collision arm, and the answers absent and unavailable of an inbound ordinary observation) and the completion trigger.
 -- After the installation block it adds the refusal row's own issuer locator and coordinate (A79), as plain statements.
 -- +goose Up
 -- +goose StatementBegin
@@ -1007,16 +1007,25 @@ DECLARE
     orig_mark bytea;
     iss_lif bigint;
     iss_mark bytea;
+    basis jsonb;
+    pref_found boolean;
     decimal_rx constant text := '^(0|[1-9][0-9]{0,18})$';
     hex32_rx constant text := '^[0-9a-f]{32}$';
     label_rx constant text := '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$';
 BEGIN
-    -- Piece OBS1 of the observe cut (A81): the purposes `source` and
-    -- `ordinary` are installed for a collision only, and the routine answers no
-    -- status but `collision`; every other arm is refused in one statement
-    -- until a later piece installs it. Every refusal up to the lock of the
-    -- live agent takes no row lock (A82, A86, A87). A collision is the frozen
-    -- predicate sync_d_open recorded; SQL authenticates nothing here (A2).
+    -- Pieces OBS1 and OBS2 of the observe cut (A81, A93): the purposes
+    -- `source` and `ordinary` answer `collision` for a collision; an inbound
+    -- `ordinary` observation that is no collision answers `absent` when the
+    -- target's preference row is absent under the locks and the frozen basis
+    -- says absent, and `unavailable` in every other case (a present target
+    -- whatever the basis says: the answer `operation` waits for the piece of
+    -- the Stage cut that first writes a protected touch, A93). A `source`
+    -- observation that is no collision and the purpose `target_only` are
+    -- refused in one statement until a later piece installs them. Every
+    -- refusal up to the lock of the live agent takes no row lock (A82, A86,
+    -- A87). A collision is the frozen predicate sync_d_open recorded, and
+    -- `absent` and `unavailable` say only what the stored rows show; SQL
+    -- authenticates nothing here (A2).
     IF purpose IS NULL OR purpose NOT IN ('ordinary', 'target_only', 'source') THEN
         RAISE EXCEPTION 'sync admission denied: observe purpose rejected' USING ERRCODE = 'D0001';
     END IF;
@@ -1081,11 +1090,13 @@ BEGIN
     -- opening above (its purpose against the bound mode, its target against
     -- the opened one: D0001, before the record is read). The record is then
     -- read back only as this routine writes it, else D0003 whatever the call
-    -- asks: beside the phase `observed`, in its exact shape, of the opened
-    -- target, of the one purpose the binding's mode admits, and over a
-    -- capsule that froze a collision. Only then is it compared with the call
-    -- (D0001), and the same T and purpose again is answered from it, with no
-    -- lock and no write.
+    -- asks: beside the phase `observed`, in its exact shape (a status among
+    -- `collision`, `absent` and `unavailable`, A93), of the opened target, of
+    -- the one purpose the binding's mode admits (a source binding records only
+    -- `collision`), `collision` exactly over a capsule that froze a collision,
+    -- and `absent` only over a frozen basis that says absent. Only then is it
+    -- compared with the call (D0001), and the same T and purpose again is
+    -- answered from it, with no lock and no write.
     bound_observed := c->'observed';
     IF bound_observed IS NOT NULL THEN
         IF c->>'phase' IS DISTINCT FROM 'observed'
@@ -1097,24 +1108,39 @@ BEGIN
            OR pg_catalog.jsonb_typeof(bound_observed->'realm') IS DISTINCT FROM 'string'
            OR pg_catalog.jsonb_typeof(bound_observed->'agent') IS DISTINCT FROM 'string'
            OR pg_catalog.jsonb_typeof(bound_observed->'purpose') IS DISTINCT FROM 'string'
+           OR pg_catalog.jsonb_typeof(bound_observed->'status') IS DISTINCT FROM 'string'
            OR (bound_observed->>'purpose') NOT IN ('ordinary', 'source')
-           OR (bound_observed->>'status') IS DISTINCT FROM 'collision' THEN
+           OR (bound_observed->>'status') NOT IN ('collision', 'absent', 'unavailable') THEN
             RAISE EXCEPTION 'sync admission capsule observed corrupt' USING ERRCODE = 'D0003';
         END IF;
         -- A90: the record is written only for the opened target and for the
         -- purpose of the binding's mode (`source` for a source binding,
-        -- `ordinary` for an inbound one in this piece); any other is a record
-        -- its writer cannot have written.
+        -- `ordinary` for an inbound one in this piece); a source binding
+        -- records no status but `collision` (A93). Any other is a record its
+        -- writer cannot have written.
         IF (bound_observed->>'realm') IS DISTINCT FROM (c->>'realm')
            OR (bound_observed->>'agent') IS DISTINCT FROM (c->>'agent')
            OR (bound_observed->>'purpose') IS DISTINCT FROM
-              (CASE WHEN mode = 'source' THEN 'source' ELSE 'ordinary' END) THEN
+              (CASE WHEN mode = 'source' THEN 'source' ELSE 'ordinary' END)
+           OR (mode = 'source' AND (bound_observed->>'status') IS DISTINCT FROM 'collision') THEN
             RAISE EXCEPTION 'sync admission capsule observed outside opening' USING ERRCODE = 'D0003';
         END IF;
-        -- A90 (the look's N4): the record says collision only over a capsule
-        -- whose frozen bit (top level, A85 (4)) is the JSON true.
-        IF c->'collision' IS DISTINCT FROM 'true'::jsonb THEN
+        -- A90 (the look's N4) and A93, both directions: the record says
+        -- collision exactly over a capsule whose frozen bit (top level,
+        -- A85 (4)) is the JSON true, and any other status exactly over one
+        -- whose bit is the JSON false.
+        IF (bound_observed->>'status') = 'collision' THEN
+            IF c->'collision' IS DISTINCT FROM 'true'::jsonb THEN
+                RAISE EXCEPTION 'sync admission capsule observed without collision' USING ERRCODE = 'D0003';
+            END IF;
+        ELSIF c->'collision' IS DISTINCT FROM 'false'::jsonb THEN
             RAISE EXCEPTION 'sync admission capsule observed without collision' USING ERRCODE = 'D0003';
+        END IF;
+        -- A93: `absent` is recorded only over a frozen basis whose prior is the
+        -- one value sync_d_open freezes for an absent prior (0004:437-440).
+        IF (bound_observed->>'status') = 'absent'
+           AND c#>'{expected,basis,prior}' IS DISTINCT FROM '{"kind":"absent"}'::jsonb THEN
+            RAISE EXCEPTION 'sync admission capsule observed without absent basis' USING ERRCODE = 'D0003';
         END IF;
         -- A82: another target or purpose than the record's is the caller's.
         -- In this piece no call reaches this (the checks above make the call's
@@ -1169,6 +1195,22 @@ BEGIN
            OR (c#>>'{issuer,signing_key_id}') COLLATE pg_catalog."C" !~ label_rx THEN
             RAISE EXCEPTION 'sync admission capsule issuer corrupt' USING ERRCODE = 'D0003';
         END IF;
+        -- A83, A93: an ordinary observation that is no collision reads the
+        -- frozen basis's prior. sync_d_open freezes for an inbound binding a
+        -- basis that is the JSON null or an object whose prior has the kind
+        -- absent (exactly {"kind":"absent"}), baseline or operation
+        -- (0004:421-482); any other is not of its writer's shape.
+        IF NOT is_collision THEN
+            basis := c#>'{expected,basis}';
+            IF basis IS NULL
+               OR (basis <> 'null'::jsonb
+                   AND (pg_catalog.jsonb_typeof(basis#>'{prior,kind}') IS DISTINCT FROM 'string'
+                        OR (basis#>>'{prior,kind}') NOT IN ('absent', 'baseline', 'operation')
+                        OR ((basis#>>'{prior,kind}') = 'absent'
+                            AND basis->'prior' <> '{"kind":"absent"}'::jsonb))) THEN
+                RAISE EXCEPTION 'sync admission capsule basis corrupt' USING ERRCODE = 'D0003';
+            END IF;
+        END IF;
     END IF;
     -- L4 (A85 (1)): the live agent, then its preference row, on the collision
     -- path too. The contract's L4 locks the joined live, in-scope agent
@@ -1195,9 +1237,16 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'sync admission denied: observe target not live' USING ERRCODE = 'D0001';
     END IF;
+    -- The preference row FOR UPDATE when it exists. Its absence is fenced by
+    -- the agent's row held FOR UPDATE above: an insert of the row checks its
+    -- foreign key to the agent FOR KEY SHARE, which waits for this
+    -- transaction (A93; the contract's L4: "the agent lock fences absence").
+    -- This statement runs after the agent's lock, so it sees a row another
+    -- session committed while the call waited.
     PERFORM 1 FROM @app@.agent_dashboard_preferences AS p
      WHERE p.account_id = account AND p.realm_id = realm AND p.agent_id = agent
      FOR UPDATE;
+    pref_found := FOUND;
     -- L4b (A85 (1), (2)): the existing original incarnation; for an inbound
     -- binding also the issuing incarnation, the two in the order of their
     -- full primary key and once when they are one row, then the issuing
@@ -1237,13 +1286,20 @@ BEGIN
            AND v.signing_key_id = c#>>'{issuer,signing_key_id}'
          FOR SHARE;
     END IF;
-    -- A81: the collision arm. The prior observation (absent, operation or
-    -- unavailable), for `source` as for `ordinary`, is the next piece's.
+    -- A81, A93: the collision arm; a source observation that is no collision
+    -- belongs to the Source and Stage cuts; an inbound ordinary one is
+    -- `absent` when the preference row is absent under the locks and the
+    -- frozen prior is the absent one, and `unavailable` otherwise (an answer,
+    -- not a refusal; a present target is `unavailable` whatever the basis).
     IF is_collision THEN
         status_out := 'collision';
-    ELSE
+    ELSIF mode = 'source' THEN
         RAISE EXCEPTION 'sync admission denied: observe prior observation not installed'
             USING ERRCODE = 'D0001';
+    ELSIF NOT pref_found AND basis->'prior' = '{"kind":"absent"}'::jsonb THEN
+        status_out := 'absent';
+    ELSE
+        status_out := 'unavailable';
     END IF;
     UPDATE @app@.sync_writer_capabilities AS b
        SET manifest_version = (c

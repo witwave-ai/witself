@@ -194,6 +194,12 @@ func syncDObserveRecordLeaves(f syncDBindingFixture, name string) {
 		f.patchPath(name+": record patch failed", "{observed}", map[string]string{"RecordNotObject": `"collision"`, "RecordNull": "null"}[name])
 	case "RecordExtraKey":
 		f.patchPath(name+": record patch failed", "{observed,extra}", `"x"`)
+	case "RecordStatusAbsent":
+		// Piece OBS2 (A93): `absent` is a status this routine writes, but not
+		// over a capsule that froze a collision.
+		f.patchPath(name+": record patch failed", "{observed,status}", `"absent"`)
+		f.observeRefused(f.observeArgs(purpose), "D0003", syncDObsNoCollision, name+": a record this routine does not write was not refused D0003")
+		return
 	case "RecordMissingRealm", "RecordMissingAgent", "RecordMissingPurpose", "RecordStatusMissing":
 		key := map[string]string{"RecordMissingRealm": "realm", "RecordMissingAgent": "agent", "RecordMissingPurpose": "purpose",
 			"RecordStatusMissing": "status"}[name]
@@ -202,7 +208,7 @@ func syncDObserveRecordLeaves(f syncDBindingFixture, name string) {
 		patch := map[string][2]string{
 			"RecordRealmNumber": {"realm", "5"}, "RecordRealmNull": {"realm", "null"}, "RecordAgentNumber": {"agent", "5"},
 			"RecordPurposeNull": {"purpose", "null"}, "RecordPurposeTargetOnly": {"purpose", `"target_only"`},
-			"RecordPurposeUnknown": {"purpose", `"weird"`}, "RecordStatusAbsent": {"status", `"absent"`},
+			"RecordPurposeUnknown":  {"purpose", `"weird"`},
 			"RecordStatusOperation": {"status", `"operation"`}, "RecordStatusNumber": {"status", "5"},
 			"RecordStatusNull": {"status", "null"},
 		}[name]
