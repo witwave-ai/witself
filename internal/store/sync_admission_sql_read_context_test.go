@@ -140,6 +140,7 @@ func syncDReadParent(t *testing.T) {
 	runGroup("ReuseOrder", syncDReadReuseOrderNames, syncDReadReuseOrderLeaves)
 	runGroup("ReadGuards", syncDReadGuardNames, syncDReadGuardLeaves)
 	runGroup("ReuseLocator", syncDReadReuseLocatorNames, syncDReadReuseLocatorLeaves)
+	runGroup("ReadEpoch", syncDReadEpochNames, syncDReadEpochLeaves)
 	syncDReadOrdinaryLockLeaves(t, db, leaf)
 	syncDReadOrdinaryCommitLeaves(t, db, leaf)
 	syncDReadOrdinaryBytesLeaves(t, db, leaf)
@@ -147,6 +148,7 @@ func syncDReadParent(t *testing.T) {
 	runGroup("VerifierLocks", syncDReadVerifierLockNames, syncDReadVerifierLockLeaves)
 	syncDReadReuseLockLeaves(t, db, leaf)
 	syncDReadReuseCommitLeaves(t, db, leaf)
+	syncDReadEpochLockLeaves(t, db, leaf)
 	var got []string
 	for path := range visited {
 		got = append(got, path)
@@ -158,7 +160,7 @@ func syncDReadParent(t *testing.T) {
 		syncDReadOrdinaryCommitPaths + syncDReadOrdinaryBytesPaths +
 		syncDReadVerifierPaths +
 		syncDReadReusePaths + syncDReadReuseRecordPaths + syncDReadReuseLockPaths + syncDReadReuseCommitPaths +
-		syncDReadReuseOrderPaths + syncDReadGuardPaths + syncDReadReuseLocatorPaths)
+		syncDReadReuseOrderPaths + syncDReadGuardPaths + syncDReadReuseLocatorPaths + syncDReadEpochPaths)
 	slices.Sort(want)
 	syncDAssert(t, slices.Equal(got, want), "sync_d_context leaf census mismatch")
 }

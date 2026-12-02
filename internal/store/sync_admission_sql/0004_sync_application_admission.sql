@@ -1142,9 +1142,11 @@ BEGIN
                AND pg_catalog.substr(m.prefix_members, 51, 32) = conflict) THEN
             RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
         END IF;
-    ELSIF rm IS NOT NULL OR (rl->>'branch') = 'reuse' THEN
+    ELSIF rm IS NOT NULL OR (rl->>'branch') IS NOT DISTINCT FROM 'reuse' THEN
         -- (3) No ordinary read after a reuse read (a recorded miss or a hit):
-        -- a second ordinary read would reopen rule (2).
+        -- a second ordinary read would reopen rule (2). `rl` is NULL before
+        -- the binding's first read, so the branch is compared NULL-safely
+        -- (A67): no record is not a reuse read.
         RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
     END IF;
     SELECT o.* INTO op_row FROM @app@.sync_operations AS o
@@ -1252,6 +1254,22 @@ BEGIN
         loc_issuer_restore_marker := ref.issuer_restore_marker;
         loc_issuer_authority_epoch := ref.issuer_authority_epoch;
     END IF;
+    -- A80: the locator's authority epoch is exactly the text sync_d_open
+    -- admits for an issuer of the locator's own lifecycle epoch, and the
+    -- completion trigger holds every row a binding writes to that text; any
+    -- other text is contradictory stored evidence, at every ordinal: one
+    -- that is not JSON, JSON that is not an object, the object respelled,
+    -- another epoch or another scope. Compared as text; the comparison is
+    -- NULL-safe (A67): a NULL on either side is not true, so it refuses.
+    -- This is the first statement both branches share, where each has its
+    -- locator (the receipt's, or the refusal row's own: A79), and it comes
+    -- before any value of the locator is used: the verifier pin, the member,
+    -- read_last and the walk. The casts to jsonb below then cannot fail and
+    -- always yield an object.
+    IF (loc_issuer_authority_epoch = ('{"epoch":"' || loc_issuer_lifecycle_epoch::text || '","scope":"account"}'))
+       IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
+    END IF;
     -- A54: the historical-verifier pin L3h is taken here, before the outbox is
     -- read. The second-session FOR UPDATE NOWAIT test (ReadLocks/VerifierHistory)
     -- proves the row is held for share while the reader's transaction is open
@@ -1302,7 +1320,8 @@ BEGIN
     -- shape guard accepts. A cast to jsonb is applied to the locator's
     -- authority epoch because sync_receipts and sync_reuse_refusals hold it as
     -- text (sync_migrations/0001_sync_schema.sql:88, and A79's column); the
-    -- guard requires jsonb_typeof(... issuer_authority_epoch) = 'object'.
+    -- guard requires jsonb_typeof(... issuer_authority_epoch) = 'object', and
+    -- the A80 condition above has admitted only the one object text.
     UPDATE @app@.sync_writer_capabilities AS b SET manifest_version =
         (b.manifest_version::jsonb || pg_catalog.jsonb_build_object(
             'read_last', pg_catalog.jsonb_build_object(
@@ -1591,9 +1610,9 @@ $install$;
 
 -- A79: a stored refusal carries its own issuer locator and coordinate, the
 -- seven columns sync_receipts has for its issuer
--- (sync_migrations/0001_sync_schema.sql:84-90 and :99), with the receipts'
+-- (sync_migrations/0001_sync_schema.sql:84-89 and :96), with the receipts'
 -- checks, the receipts' two foreign keys (incarnation, verifier history) and the
--- receipts' uniqueness of the coordinate (:103, :108-111). They stand here as
+-- receipts' uniqueness of the coordinate (:103, :110-113). They stand here as
 -- plain statements, after the installation checks above, because this file is
 -- what becomes the next sync migration. The table is empty wherever the sync
 -- schema is applied: no migrated routine writes it, and every role but its

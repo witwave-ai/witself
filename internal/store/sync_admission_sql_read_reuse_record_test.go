@@ -60,8 +60,10 @@ func syncDReadReuseRecordLeaves(f syncDBindingFixture, name string) string {
 		// issuer's; the reuse read there at ordinal two to four walks the
 		// chain through sync_d_check_prefix, whose stream guard accepts it
 		// through the read_last of the ordinary read before it (A76) and of
-		// the reuse read itself. The refusal's member stands on the
-		// receipt's stream: the reading at its own stream (A77) is not built.
+		// the reuse read itself. Here the refusal row names the receipt's
+		// stream and issuer, so its member stands on the receipt's stream;
+		// a refusal at its own stream and issuer (A79) is read by the leaves
+		// of ReuseLocator.
 		ordinal := map[string]int64{"HistoricalOrdinal2": 2, "HistoricalOrdinal3": 3, "HistoricalOrdinal4": 4}[name]
 		f.bind("inbound")
 		members, commit := f.seedReuse(name, syncDReuseSeed{stream: syncDReadHistoricalStream, ordinal: ordinal})

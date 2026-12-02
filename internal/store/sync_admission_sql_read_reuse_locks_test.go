@@ -17,7 +17,10 @@ import (
 // changes the binding row while the record waits for it. Every reuse read
 // follows the binding's ordinary read (A76), which locks the operation, the
 // receipt and the receipt issuer's verifier row for share until the
-// transaction ends: a reuse read cannot release them.
+// transaction ends: a reuse read cannot release them. The order leaves are
+// the exception: OrderRefusedBeforeLocks makes no read before its refused
+// one, and the four Rule… leaves (A80, the look's N-order) carry records the
+// test writes as owner, so that a second session can hold the operation row.
 const syncDReadReuseLockPaths = `
 TestSyncDAdmissionSQL/Read/ReuseLocks/Operation
 TestSyncDAdmissionSQL/Read/ReuseLocks/Receipts
@@ -25,12 +28,17 @@ TestSyncDAdmissionSQL/Read/ReuseLocks/Refusal
 TestSyncDAdmissionSQL/Read/ReuseLocks/VerifierHistory
 TestSyncDAdmissionSQL/Read/ReuseLocks/MissLocks
 TestSyncDAdmissionSQL/Read/ReuseLocks/OrderRefusedBeforeLocks
+TestSyncDAdmissionSQL/Read/ReuseLocks/Rule2MissRefusedBeforeLocks
+TestSyncDAdmissionSQL/Read/ReuseLocks/Rule2HitRefusedBeforeLocks
+TestSyncDAdmissionSQL/Read/ReuseLocks/Rule3AfterMissRefusedBeforeLocks
+TestSyncDAdmissionSQL/Read/ReuseLocks/Rule3AfterHitRefusedBeforeLocks
 TestSyncDAdmissionSQL/Read/ReuseMissRace/Delete
 TestSyncDAdmissionSQL/Read/ReuseMissRace/Revoke
 TestSyncDAdmissionSQL/Read/ReuseMissRace/Enable
 TestSyncDAdmissionSQL/Read/ReuseMissRace/Principal
 TestSyncDAdmissionSQL/Read/ReuseMissRace/Capability
-TestSyncDAdmissionSQL/Read/ReuseMissRace/Account`
+TestSyncDAdmissionSQL/Read/ReuseMissRace/Account
+TestSyncDAdmissionSQL/Read/ReuseMissRace/CapsuleNotJSON`
 
 // syncDReuseLockRows names the row a second session asks for, per leaf.
 var syncDReuseLockRows = map[string]struct{ relation, where string }{
@@ -50,10 +58,14 @@ func syncDReadReuseLockLeaves(t *testing.T, db *sql.DB, leaf func(*testing.T, st
 			leaf(t, name, func(t *testing.T) { syncDReadReuseLockLeaf(t, db, name) })
 		}
 		leaf(t, "OrderRefusedBeforeLocks", func(t *testing.T) { syncDReadReuseOrderLockLeaf(t, db) })
+		for _, name := range []string{"Rule2MissRefusedBeforeLocks", "Rule2HitRefusedBeforeLocks",
+			"Rule3AfterMissRefusedBeforeLocks", "Rule3AfterHitRefusedBeforeLocks"} {
+			leaf(t, name, func(t *testing.T) { syncDReadReuseOrderRuleLockLeaf(t, db, name) })
+		}
 		leaf(t, "RefusalVerifierHistory", func(t *testing.T) { syncDReadReuseRefusalLockLeaf(t, db) })
 	})
 	t.Run("ReuseMissRace", func(t *testing.T) {
-		for _, name := range []string{"Delete", "Revoke", "Enable", "Principal", "Capability", "Account"} {
+		for _, name := range []string{"Delete", "Revoke", "Enable", "Principal", "Capability", "Account", "CapsuleNotJSON"} {
 			leaf(t, name, func(t *testing.T) { syncDReadReuseRaceLeaf(t, db, name) })
 		}
 	})
@@ -260,6 +272,10 @@ func syncDReadReuseRaceLeaf(t *testing.T, db *sql.DB, name string) {
 		"Principal":  "UPDATE sync_writer_capabilities SET principal='fixture-other-login'",
 		"Capability": "UPDATE sync_writer_capabilities SET capability=capability || '/moved'",
 		"Account":    "UPDATE sync_writer_capabilities SET account_id=account_id || '.moved'",
+		// What sync_d_read's data_exception clause still catches after A80:
+		// the record's cast of a capsule another session changed, as owner,
+		// to text that is not JSON while the record waited for the row.
+		"CapsuleNotJSON": "UPDATE sync_writer_capabilities SET manifest_version='not json'",
 	}[name]
 	var changerPID int
 	err = changeTx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&changerPID)
@@ -290,6 +306,11 @@ func syncDReadReuseRaceLeaf(t *testing.T, db *sql.DB, name string) {
 	case err = <-done:
 	case <-ctx.Done():
 		t.Fatal(site + ": the reader did not finish after the change committed")
+	}
+	if name == "CapsuleNotJSON" {
+		syncDAssert(t, syncTestSQLState(err) == "D0002",
+			site+": the miss record's cast of a capsule changed to text that is not JSON was not answered D0002 by the exception clause")
+		return
 	}
 	syncDAssert(t, syncTestSQLState(err) == "D0001", site+": the miss record wrote to a changed binding instead of refusing D0001")
 }

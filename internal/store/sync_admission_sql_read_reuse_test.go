@@ -50,6 +50,9 @@ type syncDReuseSeed struct {
 	ordinal   int64
 	body, sig []byte
 	refusal   syncDRefusalAt
+	// receiptEpoch is the receipt's stored authority-epoch text; empty
+	// stores the text its writer writes for lifecycle epoch 0 (A80).
+	receiptEpoch string
 }
 
 // syncDRefusalAt is the issuer locator and coordinate a refusal row stores
@@ -106,6 +109,9 @@ func (f syncDBindingFixture) seedReuse(failure string, s syncDReuseSeed) ([]byte
 	if s.body == nil {
 		s.body, s.sig = syncDReuseBody, syncDReuseSig
 	}
+	if s.receiptEpoch == "" {
+		s.receiptEpoch = `{"epoch":"0","scope":"account"}`
+	}
 	f.operation(failure+": terminal operation seed failed", syncDOp, "terminal", 9)
 	f.exec(failure+": verifier history seed failed",
 		`INSERT INTO sync_verifier_history(account_id,issuer_id,authority_stream,signing_key_id,public_key,valid_from)
@@ -118,11 +124,11 @@ func (f syncDBindingFixture) seedReuse(failure string, s syncDReuseSeed) ([]byte
 		 acceptance_ordinal,comparison_key_id,input_commitment,result_commitment,status,reason,causal_result,
 		 signing_key_id,canonical_body,signed_bytes,settled_at,retain_until)
 		 VALUES ($1,decode($2,'hex'),0,decode($3,'hex'),1,'installation','replica','lineage',9,
-			'fixture-issuer',0,decode($3,'hex'),$4,'{"epoch":"0","scope":"account"}',1,
+			'fixture-issuer',0,decode($3,'hex'),$4,$7,1,
 			'fixture-comparison',decode($5,'hex'),decode(repeat('ef',32),'hex'),'accepted','applied',decode('00','hex'),
 			'fixture-key',decode('99','hex'),decode(repeat('aa',64),'hex'),
 			$6::timestamptz,$6::timestamptz+interval '37 days')`,
-		f.account, syncDOp, syncDMarker, s.stream, syncDReuseInput, syncDStoredTime)
+		f.account, syncDOp, syncDMarker, s.stream, syncDReuseInput, syncDStoredTime, s.receiptEpoch)
 	f.exec(failure+": receipt_ref FK validation failed", "SET CONSTRAINTS sync_operation_receipt_ref IMMEDIATE")
 	op := mustHex(syncDOp)
 	previous := f.seedReuseMember(failure+": ordinary member", s.stream, 1,

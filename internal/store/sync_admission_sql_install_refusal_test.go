@@ -36,7 +36,8 @@ const syncDRefusalShapeV3 = `account_id text NOT NULL, operation_id bytea NOT NU
 // lifecycle epoch, the restore marker and the ordinal, the receipts' two
 // foreign keys and the receipts' uniqueness of the coordinate (each
 // definition equal to the receipts' own, sync_migrations/0001_sync_schema.sql:
-// 85-90, :103, :108-111).
+// 84-89 and :96 for the columns, :85, :86 and :89 for the checks, :103 for the
+// uniqueness, :110-113 for the foreign keys).
 const syncDRefusalShapeDraft = `account_id text NOT NULL, operation_id bytea NOT NULL, comparison_key_id text NOT NULL, ` +
 	`conflicting_commitment bytea NOT NULL, canonical_body bytea NOT NULL, signed_bytes bytea NOT NULL, ` +
 	`retain_until timestamp with time zone NOT NULL, issuer_id text NOT NULL, issuer_lifecycle_epoch bigint NOT NULL, ` +
@@ -132,6 +133,8 @@ TestSyncDAdmissionSQL/Bind/Closure/ReuseRefusalIssuerLifecycle
 TestSyncDAdmissionSQL/Bind/Closure/ReuseRefusalIssuerRestore
 TestSyncDAdmissionSQL/Bind/Closure/ReuseRefusalIssuerAuthorityEpoch
 TestSyncDAdmissionSQL/Bind/Closure/ReuseRefusalSigningKey
+TestSyncDAdmissionSQL/Bind/Closure/ReuseRefusalIssuerAuthorityEpochRespelled
+TestSyncDAdmissionSQL/Bind/Closure/InboundReceiptIssuerAuthorityEpochRespelled
 `
 
 // syncDRefusalClosureAdditions are the completion leaves of A79: a refusal row
@@ -140,7 +143,14 @@ TestSyncDAdmissionSQL/Bind/Closure/ReuseRefusalSigningKey
 // issuer leaves change the bound issuer (closureIssuerOverride), as their
 // receipt counterparts do; the stream and ordinal leaves change the row.
 const syncDRefusalClosureAdditions = "ReuseRefusalStream ReuseRefusalOrdinal ReuseRefusalIssuerID ReuseRefusalIssuerLifecycle " +
-	"ReuseRefusalIssuerRestore ReuseRefusalIssuerAuthorityEpoch ReuseRefusalSigningKey"
+	"ReuseRefusalIssuerRestore ReuseRefusalIssuerAuthorityEpoch ReuseRefusalSigningKey " + syncDEpochClosureAdditions
+
+// syncDEpochClosureAdditions are the completion leaves of A80 (the look's
+// N-trigger-json): a refusal row, and a receipt, written in the binding whose
+// authority epoch is the bound issuer's object respelled (its keys in the
+// other order) leave the binding incomplete, because the trigger compares the
+// epoch as text, the text sync_d_open admits.
+const syncDEpochClosureAdditions = "ReuseRefusalIssuerAuthorityEpochRespelled InboundReceiptIssuerAuthorityEpochRespelled"
 
 // closureRefusalAt is the locator the closure fixture's refusal row stores: the
 // bound issuer of the default binding at the reserved coordinate
@@ -156,6 +166,10 @@ func (f syncDBindingFixture) closureRefusalAt(name string) syncDRefusalAt {
 			VALUES ($1,'fixture-issuer','fixture-other-stream','fixture-key',decode(repeat('55',32),'hex'),'2026-01-01')`, f.account)
 	case "ReuseRefusalOrdinal":
 		at.ordinal = 3
+	case "ReuseRefusalIssuerAuthorityEpochRespelled":
+		// A80 (N-trigger-json): the bound issuer's object with its keys in
+		// the other order; equal as JSON, not as text.
+		at.epoch = `{"scope":"account","epoch":"0"}`
 	}
 	return at
 }
