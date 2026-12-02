@@ -29,13 +29,15 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 	// or a changed command, changes these lines.
 	race := `override CHECK_GO_RACE = exec bash -c 'coverage_dir=; ` +
 		`cleanup() { if [[ -z $$coverage_dir ]]; then return 0; fi; ` +
-		`if [[ -x $$coverage_dir/storealloc ]] && ! (trap "" INT TERM; exec "$$coverage_dir/storealloc" drop -dir "$$coverage_dir"); then printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; fi; rm -rf -- "$$coverage_dir"; return 0; }; ` +
+		`if [[ -x $$coverage_dir/storealloc ]] && ! (trap "" INT TERM HUP; exec "$$coverage_dir/storealloc" drop -dir "$$coverage_dir"); then printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; fi; rm -rf -- "$$coverage_dir"; return 0; }; ` +
+		`ended() { local i=0; while [[ -n $$! ]] && kill -0 "$$!" 2>/dev/null; do if [[ $$i -ge 50 ]]; then return 1; fi; sleep 0.1; i=$$((i + 1)); done; return 0; }; ` +
+		`release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return; fi; printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; }; ` +
 		`reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; }; ` +
-		`finish() { status=$$?; trap - EXIT; interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; cleanup || { if [[ $$status -eq 0 ]]; then status=1; fi; }; if [[ -n $$interruption ]]; then reraise "$$interruption"; fi; exit "$$status"; }; ` +
-		`interrupted() { trap - EXIT; trap "" INT TERM; if [[ -n $$! ]]; then if [[ $$(jobs -p) == "$$!" ]]; then kill -s INT -- "-$$!" 2>/dev/null; fi; wait "$$!"; fi; cleanup; reraise "$$1"; }; ` +
-		`trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; ` +
+		`finish() { status=$$?; trap - EXIT; interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; trap "interruption=HUP" HUP; release || { if [[ $$status -eq 0 ]]; then status=1; fi; }; if [[ -n $$interruption ]]; then reraise "$$interruption"; fi; exit "$$status"; }; ` +
+		`interrupted() { trap - EXIT; trap "" INT TERM HUP; release; reraise "$$1"; }; ` +
+		`trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; trap "interrupted HUP" HUP; ` +
 		`coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; ` +
-		`set -m; { trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 || { printf "%s\n" "store-runner: FAIL build failed" >&2; exit 1; }; ` +
+		`{ trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 || { printf "%s\n" "store-runner: FAIL build failed" >&2; exit 1; }; ` +
 		`go build -o "$$coverage_dir/storealloc" ./internal/tools/storealloc >/dev/null 2>&1 || { printf "%s\n" "store-allocation: FAIL build failed" >&2; exit 1; }; ` +
 		`converter=$$(go tool -n test2json 2>/dev/null); ` +
 		`if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; then printf "%s\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; ` +
@@ -43,7 +45,7 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 		`allocation_args=; if [[ -f $$coverage_dir/allocation ]]; then allocation_args=" -allocation \"$$coverage_dir/allocation\""; fi; ` +
 		`export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; ` +
 		`exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out" ` +
-		`-exec "\"$$coverage_dir/storetest\" -converter \"$$converter\" -workers \"$(STORE_TEST_WORKERS)\"$$allocation_args"; } <&0 & set +m; wait "$$!" || exit $$?; ` +
+		`-exec "\"$$coverage_dir/storetest\" -converter \"$$converter\" -workers \"$(STORE_TEST_WORKERS)\"$$allocation_args"; } <&0 & wait "$$!" || exit $$?; ` +
 		`bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"'`
 	want := append([]string{"override CHECK_GO_STREAM = $(MAKE) check-localcell-stream", race},
 		strings.Split(goPhase+"\t+$(CHECK_GO_STREAM)\n\t$(CHECK_GO_RACE)", "\n")...)

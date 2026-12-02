@@ -29,19 +29,22 @@ STANDINS = {'check-docs': 'docs', 'check-cell-secrets': 'cell-secrets',
 TODAY = ['\t$(MAKE) check-localcell-stream',
          "\texec bash -c 'coverage_dir=; "
          'cleanup() { if [[ -z $$coverage_dir ]]; then return 0; fi; '
-         'if [[ -x $$coverage_dir/storealloc ]] && ! (trap "" INT TERM; exec "$$coverage_dir/storealloc" drop -dir "$$coverage_dir"); '
+         'if [[ -x $$coverage_dir/storealloc ]] && ! (trap "" INT TERM HUP; exec "$$coverage_dir/storealloc" drop -dir "$$coverage_dir"); '
          'then printf "store-allocation: cleanup kept %s\\n" "$$coverage_dir" >&2; return 1; fi; '
          'rm -rf -- "$$coverage_dir"; return 0; }; '
+         'ended() { local i=0; while [[ -n $$! ]] && kill -0 "$$!" 2>/dev/null; do '
+         'if [[ $$i -ge 50 ]]; then return 1; fi; sleep 0.1; i=$$((i + 1)); done; return 0; }; '
+         'release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return; fi; '
+         'printf "store-allocation: cleanup kept %s\\n" "$$coverage_dir" >&2; return 1; }; '
          'reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; }; '
          'finish() { status=$$?; trap - EXIT; '
-         'interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; '
-         'cleanup || { if [[ $$status -eq 0 ]]; then status=1; fi; }; '
+         'interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; trap "interruption=HUP" HUP; '
+         'release || { if [[ $$status -eq 0 ]]; then status=1; fi; }; '
          'if [[ -n $$interruption ]]; then reraise "$$interruption"; fi; exit "$$status"; }; '
-         'interrupted() { trap - EXIT; trap "" INT TERM; '
-         'if [[ -n $$! ]]; then if [[ $$(jobs -p) == "$$!" ]]; then kill -s INT -- "-$$!" 2>/dev/null; fi; wait "$$!"; fi; cleanup; reraise "$$1"; }; '
-         'trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; '
+         'interrupted() { trap - EXIT; trap "" INT TERM HUP; release; reraise "$$1"; }; '
+         'trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; trap "interrupted HUP" HUP; '
          'coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; '
-         'set -m; { trap - INT QUIT; '
+         '{ trap - INT QUIT; '
          'go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 '
          '|| { printf "%s\\n" "store-runner: FAIL build failed" >&2; exit 1; }; '
          'go build -o "$$coverage_dir/storealloc" ./internal/tools/storealloc >/dev/null 2>&1 '
@@ -54,7 +57,7 @@ TODAY = ['\t$(MAKE) check-localcell-stream',
          'export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; '
          'exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic '
          '-coverprofile="$$coverage_dir/coverage.out" '
-         '-exec "\\"$$coverage_dir/storetest\\" -converter \\"$$converter\\" -workers \\"$(STORE_TEST_WORKERS)\\"$$allocation_args"; } <&0 & set +m; wait "$$!" || exit $$?; '
+         '-exec "\\"$$coverage_dir/storetest\\" -converter \\"$$converter\\" -workers \\"$(STORE_TEST_WORKERS)\\"$$allocation_args"; } <&0 & wait "$$!" || exit $$?; '
          'bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"\'',
          '\t$(MAKE) check-infra']
 TRACES = ('CHECK_GATE_', 'CHECK_GO_', 'check-go-phase', 'check-gate.py')
@@ -80,7 +83,8 @@ case ${0##*/} in
     'build ./...') name=build ;;
     'build -o '*'/storetest ./internal/tools/storetest') exit 0 ;;
     'build -o '*'/storealloc ./internal/tools/storealloc')
-      printf '#!/bin/sh\nexit 0\n' >"$3"; chmod +x "$3"; exit $? ;;
+      printf '#!/bin/sh\nprintf "storealloc %%s\\n" "$1" >>"$CHECK_GATE_MAKE_TEST_DIR/events"\n' >"$3"
+      chmod +x "$3"; exit $? ;;
     'tool -n test2json') printf '%s\n' "$0"; exit 0 ;;
     'test ./... -race -shuffle=on -timeout='*' -covermode=atomic -coverprofile='*) name=race ;;
     'test ./internal/store -run ^TestImportPeakMemory$ '*) name=proof-import ;;
@@ -102,6 +106,7 @@ wait_for() {
 }
 printf 'start %s\n' "$name" >>"$d/events"
 : >"$d/$name.started"
+if [ -n "${STANDIN_HOLDER-}" ] && [ "$name" = race ]; then exec "$CHECK_GATE_MAKE_TEST_PYTHON" -I "$STANDIN_HOLDER" "$d"; fi
 if [ -n "${STANDIN_BARRIER-}" ]; then
   case $name in race) wait_for infra.started ;; infra) wait_for race.started ;; esac
   case $name in race|infra) printf 'barrier %s\n' "$name" >>"$d/events" ;; esac
@@ -114,6 +119,37 @@ esac
 [ "$name" = gofmt ] || printf '%s ran\n' "$name"  # check reads gofmt's output as the unformatted files.
 : >"$d/$name.ended"
 printf 'end %s\n' "$name" >>"$d/events"
+'''
+HOLDER = r'''# The held test job: records its process group and any signal that reaches it.
+import os
+import signal
+import sys
+import time
+
+d = sys.argv[1]
+
+
+def record(line):
+    with open(os.path.join(d, 'events'), 'a') as events:
+        events.write(line + '\n')
+
+
+def stop(number, _frame):
+    record('signal race ' + signal.Signals(number).name[3:])
+    time.sleep(0.3)  # As go test waits for its runner to stop: a cleanup that does not wait comes first.
+    record('end race')
+    os._exit(128 + number)
+
+
+for number in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM):
+    signal.signal(number, stop)  # Installed even where the signal was ignored on entry, as Go's Notify is.
+record('group race %d' % os.getpgrp())
+open(os.path.join(d, 'race.held'), 'w').close()
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline and not os.path.exists(os.path.join(d, 'release')):
+    time.sleep(0.02)
+record('end race')
+print('race ran')
 '''
 
 
@@ -220,6 +256,8 @@ class Harness:
         (self.tree / 'scripts').mkdir(parents=True)
         self.standin.write_text(STANDIN)
         self.standin.chmod(0o755)
+        self.holder = scratch / 'holder.py'
+        self.holder.write_text(HOLDER)
         shutil.copy2(ROOT / 'scripts' / 'check-gate.py', self.tree / 'scripts' / 'check-gate.py')
         lines = (ROOT / 'Makefile').read_text(encoding='utf-8').replace('\r\n', '\n').split('\n')
         if lines.count('STORE_TEST_WORKERS ?= 1') != 1:
@@ -311,6 +349,93 @@ class Harness:
         if left:
             raise Failure(f'a process outlived make {" ".join(args)}')
         return process.returncode, output.read_bytes(), (self.events / 'events').read_text()
+
+    def signalled(self, args, action, ignore_int=False, wait=4.0):
+        """One candidate run whose race step holds; then the action: ('release',), or a signal to the
+        run's process group, ('group', number). Returns whether make ended within wait seconds,
+        its status, output and events, its pid, and what of its session was left after it."""
+        shutil.rmtree(self.events, ignore_errors=True)
+        self.events.mkdir()
+        (self.events / 'events').write_bytes(b'')
+        (self.tree / 'Makefile').write_text(self.candidate, encoding='utf-8')
+        env = {'PATH': self.path, 'LC_ALL': 'C', 'TMPDIR': str(self.events),
+               'CHECK_GATE_MAKE_TEST_DIR': str(self.events), 'CHECK_GATE_MAKE_TEST_PYTHON': sys.executable,
+               'STANDIN_HOLDER': str(self.holder)}
+        output = self.events / 'output'
+        ignore = (lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)) if ignore_int else None
+        SIGNALS['hold'] = True
+        try:
+            with open(output, 'ab') as sink:
+                self.current = subprocess.Popen(['make'] + args, cwd=self.tree, env=env, stdin=subprocess.DEVNULL,
+                                                stdout=sink, stderr=sink, start_new_session=True,
+                                                preexec_fn=ignore)
+        finally:
+            SIGNALS['hold'] = False
+        if SIGNALS['pending']:
+            raise Interrupted(SIGNALS['pending'])
+        process = self.current
+
+        def exited():  # Without reaping, as in run: the leader's numbers stay ours.
+            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+        try:
+            deadline = time.monotonic() + 60
+            while not (self.events / 'race.held').exists():
+                if exited() or time.monotonic() > deadline:
+                    raise Failure(f'the held test job did not start (make {" ".join(args)})')
+                time.sleep(0.02)
+            if action[0] == 'release':
+                (self.events / 'release').write_bytes(b'')
+            else:
+                os.killpg(process.pid, action[1])
+            acted = time.monotonic()
+            while not exited() and time.monotonic() < acted + wait:
+                time.sleep(0.02)
+            ended = exited()
+            left = []
+            settle = time.monotonic() + 1  # What a signalled run leaves is looked at for a second after it.
+            while time.monotonic() < settle:
+                left = [pid for pid, _, _ in session_members(process.pid) if pid != process.pid]
+                if not left:
+                    break
+                time.sleep(0.02)
+        finally:
+            stop_session(process)
+            self.current = None
+        return ended, process.returncode, output.read_bytes(), (self.events / 'events').read_text(), process.pid, left
+
+
+def session_members(sid):
+    """(pid, parent, name) of every live process of a session: a job in a group of its own included."""
+    members = []
+    for entry in os.listdir('/proc'):
+        if entry.isdigit():
+            try:
+                stat = Path(f'/proc/{entry}/stat').read_bytes()
+            except OSError:
+                continue
+            head, tail = stat.rsplit(b')', 1)
+            fields = tail.split()
+            if int(fields[3]) == sid and fields[0] != b'Z':
+                members.append((int(entry), int(fields[1]), head.split(b'(', 1)[1].decode('utf-8', 'replace')))
+    return members
+
+
+def stop_session(process):
+    """Stop what is left of one signalled run, its own session only, and reap its make."""
+    for _ in range(100):
+        rest = [pid for pid, _, _ in session_members(process.pid) if pid != process.pid]
+        if not rest:
+            break
+        for pid in rest:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+    if process.returncode is None:
+        if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+            process.kill()
+        process.wait()
 
 
 def with_kill(process):
@@ -541,6 +666,41 @@ def serial_cases(h, skipped):
              path=h.old_make, whole=True)
 
 
+def signal_cases(h):
+    """What the second look at the allocator piece found (STORE-TIME-2E-RC2), without a terminal: the test
+    job stays in the run's process group, so the group's signals reach it, and the cleanup follows its end."""
+    failures = []
+
+    def row(case, condition, text):
+        if not condition:
+            failures.append(f'{text} ({case})')
+    args = ['check-go-phase']
+    case = 'the held test job released'
+    ended, status, _, events, pid, left = h.signalled(args, ('release',))
+    groups = [name for kind, name in parse(events) if kind == 'group']
+    row(case, ended and status == 0 and groups == [f'race {pid}'] and not left,
+        "the test job did not run in the process group of make and the recipe shell")
+    case = "SIGHUP to the run's process group, two workers"  # With one worker nothing is allocated or waited for.
+    ended, status, _, events, _, left = h.signalled(args + ['STORE_TEST_WORKERS=2'], ('group', signal.SIGHUP))
+    steps = parse(events)
+    ends = [i for i, step in enumerate(steps) if step == ('end', 'race')]
+    drops = [i for i, step in enumerate(steps) if step == ('storealloc', 'drop')]
+    # A line with the allocator drops once, after the job's end; one without it never drops.
+    dropped = len(drops) == 1 and ends and drops[0] > ends[0] if ('storealloc', 'create') in steps else not drops
+    row(case, ended and status != 0 and ('signal', 'race HUP') in steps and not left and dropped,
+        "a hang-up of the run's group did not end the test job before the cleanup")
+    case = "SIGQUIT to the run's process group"
+    ended, status, _, events, _, left = h.signalled(args, ('group', signal.SIGQUIT))
+    row(case, ended and status != 0 and ('signal', 'race QUIT') in parse(events) and not left,
+        "a quit signal to the run's group did not reach the test job")
+    case = "SIGINT to the run's process group, make started with SIGINT ignored"
+    ended, status, _, events, _, left = h.signalled(args, ('group', signal.SIGINT), ignore_int=True)
+    row(case, ended and status != 0 and ('signal', 'race INT') in parse(events) and not left,
+        'an interrupt of a run started with SIGINT ignored did not reach the test job')
+    if failures:
+        raise Failure('; '.join(failures))
+
+
 def skip(skipped, what):
     if what not in skipped:
         skipped.append(what)
@@ -557,6 +717,10 @@ def main():
             overlap_cases(harness)
         else:
             skipped.insert(0, 'overlap cases')
+        if sys.platform.startswith('linux'):  # The rows read /proc.
+            signal_cases(harness)
+        else:
+            skip(skipped, 'signal cases')
         print('check-gate make test: complete' + (f' (not run here: {", ".join(skipped)})' if skipped else ''))
         status = 0
     except Failure as error:
