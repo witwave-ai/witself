@@ -1009,6 +1009,8 @@ DECLARE
     storedsig bytea;
     storedcompkey text;
     count_outbox bigint;
+    rl jsonb;
+    rm jsonb;
 BEGIN
     c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
     IF c->>'mode' IS DISTINCT FROM 'inbound' THEN
@@ -1032,6 +1034,100 @@ BEGIN
     -- sync_d_require checked above. A conflict digest is exactly 32 bytes; any
     -- other length is the caller's error.
     IF is_reuse AND pg_catalog.octet_length(conflict) IS DISTINCT FROM 32 THEN
+        RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+    END IF;
+    -- A56(3), A71: this routine reads its own two records from here on (A76),
+    -- so it refuses a value that is not of the exact shape it writes with the
+    -- integrity SQLSTATE, condition for condition as the other readers do:
+    -- `read_last` as sync_d_check_prefix and sync_d_verifier check it,
+    -- `read_miss` as sync_d_context checks it. The guards read no row.
+    rl := c->'read_last';
+    rm := c->'read_miss';
+    IF rl IS NOT NULL THEN
+        IF pg_catalog.jsonb_typeof(rl) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        IF NOT (rl ?& ARRAY['branch', 'issuer_id', 'authority_stream', 'signing_key_id',
+                            'issuer_lifecycle_epoch', 'issuer_restore_marker',
+                            'issuer_authority_epoch', 'comparison_key_id', 'ordinal'])
+           OR rl - ARRAY['branch', 'issuer_id', 'authority_stream', 'signing_key_id',
+                         'issuer_lifecycle_epoch', 'issuer_restore_marker',
+                         'issuer_authority_epoch', 'comparison_key_id', 'ordinal'] <> '{}'::jsonb
+           OR pg_catalog.jsonb_typeof(rl->'branch') IS DISTINCT FROM 'string'
+           OR (rl->>'branch') NOT IN ('ordinary', 'reuse')
+           OR pg_catalog.jsonb_typeof(rl->'issuer_id') IS DISTINCT FROM 'string'
+           OR (rl->>'issuer_id') = ''
+           OR pg_catalog.jsonb_typeof(rl->'authority_stream') IS DISTINCT FROM 'string'
+           OR (rl->>'authority_stream') = ''
+           OR pg_catalog.jsonb_typeof(rl->'signing_key_id') IS DISTINCT FROM 'string'
+           OR (rl->>'signing_key_id') = ''
+           OR pg_catalog.jsonb_typeof(rl->'issuer_lifecycle_epoch') IS DISTINCT FROM 'string'
+           OR (rl->>'issuer_lifecycle_epoch') COLLATE pg_catalog."C" !~ '^(0|[1-9][0-9]{0,18})$'
+           OR pg_catalog.jsonb_typeof(rl->'issuer_restore_marker') IS DISTINCT FROM 'string'
+           OR (rl->>'issuer_restore_marker') COLLATE pg_catalog."C" !~ '^[0-9a-f]{32}$'
+           OR pg_catalog.jsonb_typeof(rl->'issuer_authority_epoch') IS DISTINCT FROM 'object'
+           OR pg_catalog.jsonb_typeof(rl->'comparison_key_id') IS DISTINCT FROM 'string'
+           OR (rl->>'comparison_key_id') = ''
+           OR pg_catalog.jsonb_typeof(rl->'ordinal') IS DISTINCT FROM 'string'
+           OR (rl->>'ordinal') COLLATE pg_catalog."C" !~ '^[1-9][0-9]{0,18}$' THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        -- A71: the bounds of what this routine writes: the lifecycle epoch of
+        -- sync_receipts (sync_migrations/0001_sync_schema.sql:85) and the
+        -- bigint ordinal of the outbox (:199); the grammar admits digits only.
+        IF (rl->>'issuer_lifecycle_epoch')::numeric > 9007199254740991
+           OR (rl->>'ordinal')::numeric > 9223372036854775807 THEN
+            RAISE EXCEPTION 'sync admission read last corrupt' USING ERRCODE = 'D0003';
+        END IF;
+    END IF;
+    IF rm IS NOT NULL THEN
+        IF pg_catalog.jsonb_typeof(rm) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'sync admission read miss corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        IF NOT (rm ?& ARRAY['conflict', 'original_input', 'comparison_key_id'])
+           OR rm - ARRAY['conflict', 'original_input', 'comparison_key_id'] <> '{}'::jsonb
+           OR pg_catalog.jsonb_typeof(rm->'conflict') IS DISTINCT FROM 'string'
+           OR pg_catalog.jsonb_typeof(rm->'original_input') IS DISTINCT FROM 'string'
+           OR pg_catalog.jsonb_typeof(rm->'comparison_key_id') IS DISTINCT FROM 'string'
+           OR (rm->>'conflict') COLLATE pg_catalog."C" !~ '^[0-9a-f]{64}$'
+           OR (rm->>'original_input') COLLATE pg_catalog."C" !~ '^[0-9a-f]{64}$'
+           OR (rm->>'comparison_key_id') = '' THEN
+            RAISE EXCEPTION 'sync admission read miss corrupt' USING ERRCODE = 'D0003';
+        END IF;
+    END IF;
+    -- A76: a binding makes its reads in the contract's order: "an inspect read
+    -- of the scoped ordinary and then, after verifying that original, the one
+    -- distinct reuse digest"; "reads do not authorize ... another distinct
+    -- conflict". Each rule refuses with the denial SQLSTATE before the
+    -- operation, receipt, refusal or verifier row is read or locked. SQL
+    -- records that an ordinary read succeeded, never that the original was
+    -- verified between the two reads: that stays with the store process (A2).
+    IF is_reuse THEN
+        -- (1) `read_last` is written only by a successful ordinary read of the
+        -- bound operation or by a reuse hit, which can only follow one.
+        IF rl IS NULL THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+        -- (2) One distinct reuse digest per binding: a recorded miss of
+        -- another digest refuses, and so does a recorded hit of another
+        -- digest. A hit's record names the coordinate of the refusal's own
+        -- outbox member, whose descriptor carries the digest at bytes 51 to
+        -- 82; that one member is read by its key without a lock, the outbox
+        -- rows being immutable evidence (A62) that the hit already read.
+        IF rm IS NOT NULL AND (rm->>'conflict') IS DISTINCT FROM pg_catalog.encode(conflict, 'hex') THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+        IF (rl->>'branch') = 'reuse' AND NOT EXISTS (
+            SELECT FROM @app@.sync_publication_outbox AS m
+             WHERE m.account_id = account
+               AND m.issuer_stream = (rl->>'authority_stream')
+               AND m.through_ordinal = (rl->>'ordinal')::bigint
+               AND pg_catalog.substr(m.prefix_members, 51, 32) = conflict) THEN
+            RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
+        END IF;
+    ELSIF rm IS NOT NULL OR (rl->>'branch') = 'reuse' THEN
+        -- (3) No ordinary read after a reuse read (a recorded miss or a hit):
+        -- a second ordinary read would reopen rule (2).
         RAISE EXCEPTION 'sync admission denied' USING ERRCODE = 'D0001';
     END IF;
     SELECT o.* INTO op_row FROM @app@.sync_operations AS o

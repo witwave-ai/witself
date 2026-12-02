@@ -11,16 +11,20 @@ import (
 // syncDReadReuseLockPaths are the two-session leaves of the reuse branch
 // (A54, A65, A72): every row a reuse hit locks is refused to a second
 // session's FOR UPDATE NOWAIT and FOR NO KEY UPDATE NOWAIT while the reader's
-// transaction is open and granted after it ends; a miss locks the operation
-// and the receipt but no verifier row (the contract: a miss takes no verifier
-// lock); and the miss record's own guards are decided by a second session
-// that changes the binding row while the record waits for it.
+// transaction is open and granted after it ends; after a miss the operation
+// and the receipt are held and the stored refusal of another digest is free;
+// and the miss record's own guards are decided by a second session that
+// changes the binding row while the record waits for it. Every reuse read
+// follows the binding's ordinary read (A76), which locks the operation, the
+// receipt and the receipt issuer's verifier row for share until the
+// transaction ends: a reuse read cannot release them.
 const syncDReadReuseLockPaths = `
 TestSyncDAdmissionSQL/Read/ReuseLocks/Operation
 TestSyncDAdmissionSQL/Read/ReuseLocks/Receipts
 TestSyncDAdmissionSQL/Read/ReuseLocks/Refusal
 TestSyncDAdmissionSQL/Read/ReuseLocks/VerifierHistory
 TestSyncDAdmissionSQL/Read/ReuseLocks/MissLocks
+TestSyncDAdmissionSQL/Read/ReuseLocks/OrderRefusedBeforeLocks
 TestSyncDAdmissionSQL/Read/ReuseMissRace/Delete
 TestSyncDAdmissionSQL/Read/ReuseMissRace/Revoke
 TestSyncDAdmissionSQL/Read/ReuseMissRace/Enable
@@ -45,6 +49,7 @@ func syncDReadReuseLockLeaves(t *testing.T, db *sql.DB, leaf func(*testing.T, st
 		for _, name := range []string{"Operation", "Receipts", "Refusal", "VerifierHistory", "MissLocks"} {
 			leaf(t, name, func(t *testing.T) { syncDReadReuseLockLeaf(t, db, name) })
 		}
+		leaf(t, "OrderRefusedBeforeLocks", func(t *testing.T) { syncDReadReuseOrderLockLeaf(t, db) })
 	})
 	t.Run("ReuseMissRace", func(t *testing.T) {
 		for _, name := range []string{"Delete", "Revoke", "Enable", "Principal", "Capability", "Account"} {
@@ -64,6 +69,26 @@ func syncDReuseCommitted(ctx context.Context, t *testing.T, db *sql.DB, account,
 	f := syncDBindingFixture{t: t, tx: tx, db: db, account: account, realm: account + ".realm", agent: account + ".agent"}
 	f.seedReuse(site, syncDReuseSeed{})
 	syncDAssert(t, tx.Commit() == nil, site+": seed commit failed")
+}
+
+// syncDReuseRecordedOrdinary makes the real ordinary read of the committed
+// reuse fixture in a transaction of its own, which it rolls back, and returns
+// the read_last that read recorded, after comparing it whole with the literal.
+func syncDReuseRecordedOrdinary(ctx context.Context, t *testing.T, db *sql.DB, account, site string) string {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	syncDAssert(t, err == nil, site+": ordinary-read transaction did not begin")
+	defer func() { _ = tx.Rollback() }()
+	f := syncDBindingFixture{t: t, tx: tx, db: db, account: account, realm: account + ".realm", agent: account + ".agent"}
+	f.bind("inbound")
+	f.ordinaryFirst(site + " recorded")
+	present, exact := f.capsuleKey("read_last", syncDReuseOrdinaryReadLast, site+" recorded")
+	syncDAssert(t, present && exact, site+": the ordinary read did not record exactly the ordinary locator")
+	var recorded string
+	err = tx.QueryRowContext(ctx, `SELECT (manifest_version::jsonb -> 'read_last')::text FROM sync_writer_capabilities
+		WHERE account_id=$1 AND principal=session_user AND NOT enabled AND capability LIKE '$d/open/%'`, account).Scan(&recorded)
+	syncDAssert(t, err == nil && recorded != "", site+": the recorded read_last could not be read back")
+	return recorded
 }
 
 // syncDReuseAsk runs one NOWAIT request of a second session in its own
@@ -102,6 +127,7 @@ func syncDReadReuseLockLeaf(t *testing.T, db *sql.DB, name string) {
 	defer func() { _ = readerTx.Rollback() }()
 	rf := syncDBindingFixture{t: t, tx: readerTx, db: db, account: account, realm: account + ".realm", agent: account + ".agent"}
 	rf.bind("inbound")
+	rf.ordinaryFirst(site)
 	conflict, wantFound := syncDReuseConflict, true
 	if name == "MissLocks" {
 		conflict, wantFound = syncDReuseMissing, false
@@ -117,12 +143,14 @@ func syncDReadReuseLockLeaf(t *testing.T, db *sql.DB, name string) {
 		{name, "FOR NO KEY UPDATE NOWAIT", "55P03", ""},
 	}
 	if name == "MissLocks" {
-		// The miss locked the operation and the receipt; it took no lock on
-		// the verifier row or on the stored refusal of another digest.
+		// After the miss the operation and the receipt are held; the stored
+		// refusal of another digest is free. The verifier row is held too,
+		// by the ordinary read before the miss (A76): within one binding a
+		// miss's own verifier lock cannot be told apart from that one.
 		asks = []ask{
 			{"Operation", "FOR NO KEY UPDATE NOWAIT", "55P03", ""},
 			{"Receipts", "FOR NO KEY UPDATE NOWAIT", "55P03", ""},
-			{"VerifierHistory", "FOR UPDATE NOWAIT", "", ""},
+			{"VerifierHistory", "FOR UPDATE NOWAIT", "55P03", ""},
 			{"Refusal", "FOR UPDATE NOWAIT", "", ""},
 		}
 	}
@@ -139,13 +167,57 @@ func syncDReadReuseLockLeaf(t *testing.T, db *sql.DB, name string) {
 	}
 }
 
+// syncDReadReuseOrderLockLeaf pins A76's "before any row is read or locked"
+// for rule (1): a second session holds the operation row FOR UPDATE, and a
+// reuse read in a binding that made no ordinary read is refused D0001 at
+// once. A read that asked for the operation row first would wait for it and
+// end at the reader's lock timeout with 55P03 instead; the timeout bounds the
+// wait, and the SQLSTATE, not a sleep, is the proof.
+func syncDReadReuseOrderLockLeaf(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	site := "reuse order lock"
+	account := "fixture.Read.ReuseLocks.OrderRefusedBeforeLocks"
+	syncDReuseCommitted(ctx, t, db, account, site)
+	holder, err := db.Conn(ctx)
+	syncDAssert(t, err == nil, site+": holding connection unavailable")
+	defer func() { _ = holder.Close() }()
+	holdTx, err := holder.BeginTx(ctx, nil)
+	syncDAssert(t, err == nil, site+": holding transaction did not begin")
+	defer func() { _ = holdTx.Rollback() }()
+	row := syncDReuseLockRows["Operation"]
+	var held int
+	err = holdTx.QueryRowContext(ctx, "SELECT count(*) FROM (SELECT 1 FROM "+row.relation+" WHERE "+row.where+" FOR UPDATE) AS held",
+		account).Scan(&held)
+	syncDAssert(t, err == nil && held == 1, site+": the second session could not hold the operation row")
+	reader, err := db.Conn(ctx)
+	syncDAssert(t, err == nil, site+": reader connection unavailable")
+	defer func() { _ = reader.Close() }()
+	readerTx, err := reader.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	syncDAssert(t, err == nil, site+": reader transaction did not begin")
+	defer func() { _ = readerTx.Rollback() }()
+	rf := syncDBindingFixture{t: t, tx: readerTx, db: db, account: account, realm: account + ".realm", agent: account + ".agent"}
+	rf.bind("inbound")
+	rf.exec(site+": lock timeout failed", "SET LOCAL lock_timeout = '2s'")
+	for _, conflict := range []string{syncDReuseConflict, syncDReuseMissing} {
+		rf.statement(func() *sql.Row { return rf.syncDReadProbe(conflict) }, "D0001",
+			site+": a reuse read before any ordinary read was not refused D0001 before the operation lock")
+	}
+}
+
 // syncDReadReuseRaceLeaf decides the guards of the miss record by a second
 // session. The binding row is committed by an owner session for the reader's
 // own transaction and backend, so a third session can change it: it changes
 // the row and holds it while the reader's miss record waits for the row, then
 // commits. The record re-reads the changed row, no longer finds the binding,
 // and the read is refused D0001; a record without the guard that the change
-// defeats would write the miss and answer found false.
+// defeats would write the miss and answer found false. The miss must follow
+// an ordinary read (A76), but the reader cannot make it in its own
+// transaction: that read's record would hold the binding row and the third
+// session could not change it. So the committed binding row carries the
+// read_last a real ordinary read of this fixture recorded, taken from that
+// read in a transaction of its own and compared whole with the literal.
 func syncDReadReuseRaceLeaf(t *testing.T, db *sql.DB, name string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -153,6 +225,7 @@ func syncDReadReuseRaceLeaf(t *testing.T, db *sql.DB, name string) {
 	site := "reuse miss race " + name
 	account := "fixture.Read.ReuseMissRace." + name
 	syncDReuseCommitted(ctx, t, db, account, site)
+	recorded := syncDReuseRecordedOrdinary(ctx, t, db, account, site)
 	_, err := db.ExecContext(ctx, "INSERT INTO accounts (id) VALUES ($1)", account+".moved")
 	syncDAssert(t, err == nil, site+": second account seed failed")
 	reader, err := db.Conn(ctx)
@@ -170,7 +243,7 @@ func syncDReadReuseRaceLeaf(t *testing.T, db *sql.DB, name string) {
 	of := rf
 	of.tx, of.site = ownerTx, "owner"
 	of.exec(site+": completion trigger disable failed", "ALTER TABLE sync_writer_capabilities DISABLE TRIGGER sync_d_binding_end")
-	of.insertControl("inbound", syncDOp, nil, "", "{}")
+	of.insertControl("inbound", syncDOp, nil, "", `{"read_last":`+recorded+`}`)
 	of.exec(site+": completion trigger enable failed", "ALTER TABLE sync_writer_capabilities ENABLE TRIGGER sync_d_binding_end")
 	syncDAssert(t, ownerTx.Commit() == nil, site+": owner commit of the binding row failed")
 	changer, err := db.Conn(ctx)

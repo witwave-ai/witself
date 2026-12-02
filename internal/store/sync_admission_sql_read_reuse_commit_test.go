@@ -10,13 +10,15 @@ import (
 )
 
 // syncDReadReuseCommitPaths are the A68 leaves for the reuse branch: a
-// binding that did a reuse hit and a reuse miss ends with the real writer's
-// records in its capsule, at commit and with the constraint set immediate,
-// and a changed immutable key is still refused after a reuse read. The A69
-// leaf pins one reuse member's bytes with literals.
+// binding that made its ordinary read and then a reuse miss (both records in
+// its capsule), or then a reuse hit, ends with the real writer's records, at
+// commit and with the constraint set immediate, and a changed immutable key
+// is still refused after a reuse read. The A69 leaf pins one reuse member's
+// bytes with literals. A binding reads one distinct reuse digest (A76).
 const syncDReadReuseCommitPaths = `
-TestSyncDAdmissionSQL/Read/ReuseCommit/CompletesAfterHitAndMiss
-TestSyncDAdmissionSQL/Read/ReuseCommit/CompletesImmediateAfterHitAndMiss
+TestSyncDAdmissionSQL/Read/ReuseCommit/CompletesAfterOrdinaryAndMiss
+TestSyncDAdmissionSQL/Read/ReuseCommit/CompletesImmediateAfterOrdinaryAndMiss
+TestSyncDAdmissionSQL/Read/ReuseCommit/CompletesAfterOrdinaryAndHit
 TestSyncDAdmissionSQL/Read/ReuseCommit/ImmutableKeyChangeRefusedAfterReuse
 TestSyncDAdmissionSQL/Read/ReuseCommit/FixedHexLiteral`
 
@@ -24,7 +26,7 @@ TestSyncDAdmissionSQL/Read/ReuseCommit/FixedHexLiteral`
 func syncDReadReuseCommitLeaves(t *testing.T, db *sql.DB, leaf func(*testing.T, string, func(*testing.T))) {
 	t.Helper()
 	t.Run("ReuseCommit", func(t *testing.T) {
-		for _, name := range strings.Fields("CompletesAfterHitAndMiss CompletesImmediateAfterHitAndMiss ImmutableKeyChangeRefusedAfterReuse FixedHexLiteral") {
+		for _, name := range strings.Fields("CompletesAfterOrdinaryAndMiss CompletesImmediateAfterOrdinaryAndMiss CompletesAfterOrdinaryAndHit ImmutableKeyChangeRefusedAfterReuse FixedHexLiteral") {
 			leaf(t, name, func(t *testing.T) { syncDReadReuseCommitLeaf(t, db, name) })
 		}
 	})
@@ -51,23 +53,27 @@ func syncDReadReuseCommitLeaf(t *testing.T, db *sql.DB, name string) {
 	f.bind("inbound")
 	want := "0/1/0/0/0/0/1/2/1/0"
 	switch name {
-	case "CompletesAfterHitAndMiss", "CompletesImmediateAfterHitAndMiss":
+	case "CompletesAfterOrdinaryAndMiss", "CompletesImmediateAfterOrdinaryAndMiss", "CompletesAfterOrdinaryAndHit":
 		f.seedReuse(name, syncDReuseSeed{})
-		r, err := f.syncDReadScan(syncDReuseConflict)
-		syncDAssert(t, err == nil && r.found, name+": the reuse hit did not answer found")
-		r, err = f.syncDReadScan(syncDReuseMissing)
-		syncDAssert(t, err == nil && !r.found, name+": the reuse miss did not answer found false")
-		lastPresent, _ := f.capsuleKey("read_last", "{}", name+" last")
-		missPresent, _ := f.capsuleKey("read_miss", "{}", name+" miss")
-		syncDAssert(t, lastPresent && missPresent, name+": the binding does not carry both records before it ends")
-		if name == "CompletesImmediateAfterHitAndMiss" {
+		f.ordinaryFirst(name)
+		if name == "CompletesAfterOrdinaryAndHit" {
+			r, err := f.syncDReadScan(syncDReuseConflict)
+			syncDAssert(t, err == nil && r.found, name+": the reuse hit did not answer found")
+			f.expectRecords(syncDReuseReadLast, "", name+" before the end")
+		} else {
+			r, err := f.syncDReadScan(syncDReuseMissing)
+			syncDAssert(t, err == nil && !r.found, name+": the reuse miss did not answer found false")
+			f.expectRecords(syncDReuseOrdinaryReadLast, syncDReuseReadMiss, name+" before the end")
+		}
+		if name == "CompletesImmediateAfterOrdinaryAndMiss" {
 			_, err = tx.ExecContext(ctx, "SET CONSTRAINTS sync_d_binding_end IMMEDIATE")
-			syncDAssert(t, err == nil, name+": the immediate completion refused a binding that did a reuse hit and miss")
+			syncDAssert(t, err == nil, name+": the immediate completion refused a binding that read the ordinary record and a miss")
 			f.controlCount(0, name+": the immediate completion did not remove the binding")
 		}
-		syncDAssert(t, tx.Commit() == nil, name+": commit refused a binding that did a reuse hit and miss")
+		syncDAssert(t, tx.Commit() == nil, name+": commit refused a binding that made its reads")
 	case "ImmutableKeyChangeRefusedAfterReuse":
 		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		r, err := f.syncDReadScan(syncDReuseMissing)
 		syncDAssert(t, err == nil && !r.found, name+": the reuse miss did not answer found false")
 		f.patch(name+": realm tamper failed", `{"realm":"fixture.Read.ReuseCommit.tampered"}`)
@@ -88,6 +94,7 @@ func syncDReadReuseCommitLeaf(t *testing.T, db *sql.DB, name string) {
 			sig[i] = byte(0xfb + i%3)
 		}
 		f.seedReuse(name, syncDReuseSeed{stream: "fixture-bytes-stream", body: body, sig: sig})
+		f.ordinaryFirst(name)
 		r, err := f.syncDReadScan(syncDReuseConflict)
 		syncDAssert(t, err == nil && r.found, "reuse bytes FixedHexLiteral: the reuse read did not answer found")
 		literalMembers := mustHex("0101" +

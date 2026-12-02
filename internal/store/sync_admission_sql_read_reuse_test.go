@@ -37,7 +37,10 @@ var (
 
 // syncDReuseSeed configures seedReuse. Zero values select the defaults: the
 // receipt on syncDReadFixtureStream, the reuse member at ordinal 2 after the
-// ordinary member at ordinal 1, and the default refusal bytes.
+// ordinary member at ordinal 1, and the default refusal bytes. The ordinal is
+// at least 2: the ordinary member always stands at ordinal 1 of the receipt's
+// stream, so that the binding's ordinary read, which every reuse read follows
+// (A76), succeeds on every fixture.
 type syncDReuseSeed struct {
 	stream    string
 	ordinal   int64
@@ -45,10 +48,10 @@ type syncDReuseSeed struct {
 }
 
 // seedReuse seeds a terminal operation whose receipt carries a result
-// commitment, the receipt's verifier history, the ordinary member at ordinal 1
-// when the reuse member is later, one earlier refusal and its member at every
-// ordinal between, and the refusal for syncDReuseConflict with its member at
-// the configured ordinal. It returns that member's descriptor and commitment.
+// commitment, the receipt's verifier history, the ordinary member at ordinal 1,
+// one earlier refusal and its member at every ordinal between, and the refusal
+// for syncDReuseConflict with its member at the configured ordinal. It returns
+// that member's descriptor and commitment.
 func (f syncDBindingFixture) seedReuse(failure string, s syncDReuseSeed) ([]byte, []byte) {
 	f.t.Helper()
 	if s.stream == "" {
@@ -57,6 +60,7 @@ func (f syncDBindingFixture) seedReuse(failure string, s syncDReuseSeed) ([]byte
 	if s.ordinal == 0 {
 		s.ordinal = 2
 	}
+	syncDAssert(f.t, s.ordinal >= 2, f.text(failure+": a refusal's member cannot stand at ordinal 1, where the ordinary member is"))
 	if s.body == nil {
 		s.body, s.sig = syncDReuseBody, syncDReuseSig
 	}
@@ -79,14 +83,9 @@ func (f syncDBindingFixture) seedReuse(failure string, s syncDReuseSeed) ([]byte
 		f.account, syncDOp, syncDMarker, s.stream, syncDReuseInput, syncDStoredTime)
 	f.exec(failure+": receipt_ref FK validation failed", "SET CONSTRAINTS sync_operation_receipt_ref IMMEDIATE")
 	op := mustHex(syncDOp)
-	previous := make([]byte, 32)
-	n := int64(1)
-	if s.ordinal > 1 {
-		members := prefixMembersFor(previous, op, mustHex(syncDReuseInput), []byte{0x99}, bytes.Repeat([]byte{0xaa}, 64), false)
-		previous = f.seedReuseMember(failure+": ordinary member", s.stream, 1, members)
-		n = 2
-	}
-	for ; n < s.ordinal; n++ {
+	previous := f.seedReuseMember(failure+": ordinary member", s.stream, 1,
+		prefixMembersFor(make([]byte, 32), op, mustHex(syncDReuseInput), []byte{0x99}, bytes.Repeat([]byte{0xaa}, 64), false))
+	for n := int64(2); n < s.ordinal; n++ {
 		digest, body, sig := syncDReuseEarlier(n)
 		f.seedRefusal(failure+": earlier refusal", "fixture-comparison", digest, body, sig)
 		previous = f.seedReuseMember(failure+": earlier refusal member", s.stream, n,
@@ -225,14 +224,13 @@ const syncDReuseReadLast = `{"branch":"reuse","issuer_id":"fixture-issuer","auth
 	`"signing_key_id":"fixture-key","issuer_lifecycle_epoch":"0","issuer_restore_marker":"` + syncDMarker + `",` +
 	`"issuer_authority_epoch":{"epoch":"0","scope":"account"},"comparison_key_id":"fixture-comparison","ordinal":"2"}`
 
-const syncDReadReuseNames = `Healthy HitRecordsReadLast MissRecordsReadMiss MissTwiceRecordsLatest MissRefusalOtherAccount MissRefusalOtherOperation MissRefusalOtherComparisonKey ConflictEqualsOriginal ConflictShort ConflictLong ConflictEmpty OpMissing ReceiptMissing ReceiptComparisonKeyMismatch ReceiptInputMismatch RefusalBodyEmpty RefusalSignatureShort MemberMissing MemberOtherDigest TwoRefusalsReadLater TwoRefusalsReadEarlier NoInspect InspectOnlySuffices`
+const syncDReadReuseNames = `Healthy HitRecordsReadLast MissRecordsReadMiss MissRefusalOtherAccount MissRefusalOtherOperation MissRefusalOtherComparisonKey ConflictEqualsOriginal ConflictShort ConflictLong ConflictEmpty OpNotTerminal ReceiptMissing ReceiptComparisonKeyMismatch ReceiptInputMismatch RefusalBodyEmpty RefusalSignatureShort MemberMissing MemberOtherDigest TwoRefusalsReadLater TwoRefusalsReadEarlier NoInspect InspectOnlySuffices`
 
 // syncDReadReusePaths lists the role-free reuse leaves of syncDReadReuseNames.
 const syncDReadReusePaths = `
 TestSyncDAdmissionSQL/Read/Reuse/Healthy
 TestSyncDAdmissionSQL/Read/Reuse/HitRecordsReadLast
 TestSyncDAdmissionSQL/Read/Reuse/MissRecordsReadMiss
-TestSyncDAdmissionSQL/Read/Reuse/MissTwiceRecordsLatest
 TestSyncDAdmissionSQL/Read/Reuse/MissRefusalOtherAccount
 TestSyncDAdmissionSQL/Read/Reuse/MissRefusalOtherOperation
 TestSyncDAdmissionSQL/Read/Reuse/MissRefusalOtherComparisonKey
@@ -240,7 +238,7 @@ TestSyncDAdmissionSQL/Read/Reuse/ConflictEqualsOriginal
 TestSyncDAdmissionSQL/Read/Reuse/ConflictShort
 TestSyncDAdmissionSQL/Read/Reuse/ConflictLong
 TestSyncDAdmissionSQL/Read/Reuse/ConflictEmpty
-TestSyncDAdmissionSQL/Read/Reuse/OpMissing
+TestSyncDAdmissionSQL/Read/Reuse/OpNotTerminal
 TestSyncDAdmissionSQL/Read/Reuse/ReceiptMissing
 TestSyncDAdmissionSQL/Read/Reuse/ReceiptComparisonKeyMismatch
 TestSyncDAdmissionSQL/Read/Reuse/ReceiptInputMismatch
@@ -254,17 +252,21 @@ TestSyncDAdmissionSQL/Read/Reuse/NoInspect
 TestSyncDAdmissionSQL/Read/Reuse/InspectOnlySuffices`
 
 // syncDReadReuseLeaves runs TestSyncDAdmissionSQL/Read/Reuse. Each call site
-// owns its fatal text (A34); the parent rolls every leaf back.
+// owns its fatal text (A34); the parent rolls every leaf back. Every reuse read
+// follows the binding's successful ordinary read on an intact fixture (A76);
+// a leaf that needs a contradictory state builds it after that read.
 func syncDReadReuseLeaves(f syncDBindingFixture, name string) string {
 	f.bind("inbound")
 	switch name {
 	case "Healthy":
 		members, commit := f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		r, err := f.syncDReadScan(syncDReuseConflict)
 		syncDAssert(f.t, err == nil, "Healthy: reuse read returned an error")
 		f.expectReuseHit(r, 2, syncDReadFixtureStream, syncDReuseBody, syncDReuseSig, members, commit, name)
 	case "HitRecordsReadLast":
 		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		_, err := f.syncDReadScan(syncDReuseConflict)
 		syncDAssert(f.t, err == nil, "HitRecordsReadLast: reuse read returned an error")
 		present, exact := f.capsuleKey("read_last", syncDReuseReadLast, name)
@@ -276,22 +278,14 @@ func syncDReadReuseLeaves(f syncDBindingFixture, name string) string {
 		// another digest, which only the conflicting-commitment filter of
 		// the refusal lookup tells apart.
 		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		r, err := f.syncDReadScan(syncDReuseMissing)
 		syncDAssert(f.t, err == nil, "MissRecordsReadMiss: reuse miss returned an error")
 		f.expectReuseMiss(r, name)
 		present, exact := f.capsuleKey("read_miss", syncDReuseReadMiss, name)
 		syncDAssert(f.t, present && exact, "MissRecordsReadMiss: read_miss is not exactly what a miss of this digest records")
-		present, _ = f.capsuleKey("read_last", "{}", name+" last")
-		syncDAssert(f.t, !present, "MissRecordsReadMiss: a miss recorded read_last")
-	case "MissTwiceRecordsLatest":
-		f.seedReuse(name, syncDReuseSeed{})
-		first := strings.Repeat("e1", 32)
-		r, err := f.syncDReadScan(first)
-		syncDAssert(f.t, err == nil && !r.found, "MissTwiceRecordsLatest: first miss did not answer found false")
-		r, err = f.syncDReadScan(syncDReuseMissing)
-		syncDAssert(f.t, err == nil && !r.found, "MissTwiceRecordsLatest: second miss did not answer found false")
-		_, exact := f.capsuleKey("read_miss", syncDReuseReadMiss, name)
-		syncDAssert(f.t, exact, "MissTwiceRecordsLatest: read_miss is not the latest miss")
+		present, exact = f.capsuleKey("read_last", syncDReuseOrdinaryReadLast, name+" last")
+		syncDAssert(f.t, present && exact, "MissRecordsReadMiss: a miss changed the ordinary read's read_last")
 	case "MissRefusalOtherAccount":
 		// Another account stores a refusal of the same operation, key and
 		// digest; only the refusal lookup's account filter keeps it out.
@@ -323,29 +317,47 @@ func syncDReadReuseLeaves(f syncDBindingFixture, name string) string {
 		f.seedRefusal(name, "fixture-comparison", mustHex(syncDReuseInput), syncDReuseBody, syncDReuseSig)
 		f.seedReuseMember(name+": input member", syncDReadFixtureStream, 3,
 			prefixMembersFor(previous, mustHex(syncDOp), mustHex(syncDReuseInput), syncDReuseBody, syncDReuseSig, true))
+		f.ordinaryFirst(name)
 		f.statement(func() *sql.Row { return f.syncDReadProbe(syncDReuseInput) }, "D0001",
 			"ConflictEqualsOriginal: a conflict equal to the original input was not refused D0001")
 	case "ConflictShort", "ConflictLong", "ConflictEmpty":
+		// After the ordinary read, so that only the length check refuses.
 		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		conflict := map[string]string{"ConflictShort": strings.Repeat("dd", 31), "ConflictLong": strings.Repeat("dd", 33),
 			"ConflictEmpty": ""}[name]
 		f.statement(func() *sql.Row {
 			return f.tx.QueryRowContext(context.Background(), "SELECT found FROM sync_d_read($1,decode($2,'hex'),$3,$4,decode($5,'hex'))",
 				f.account, syncDOp, f.xid, f.pid, conflict)
 		}, "D0001", name+": a conflict digest that is not 32 bytes was not refused D0001")
-	case "OpMissing":
+	case "OpNotTerminal":
+		// A missing operation cannot follow a successful ordinary read (A76),
+		// so the owner moves the operation back to admitted after that read:
+		// the reuse read's own operation check refuses.
+		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
+		f.exec(name+": operation trigger disable failed", "ALTER TABLE sync_operations DISABLE TRIGGER sync_evidence_immutable")
+		f.exec(name+": operation state change failed", `UPDATE sync_operations SET admission_state='admitted', receipt_ref=NULL
+			WHERE account_id=$1 AND operation_id=decode($2,'hex')`, f.account, syncDOp)
 		f.statement(func() *sql.Row { return f.syncDReadProbe(syncDReuseConflict) }, "D0002",
-			"OpMissing: a reuse read of a missing operation did not raise D0002")
+			"OpNotTerminal: a reuse read of an operation that is not terminal did not raise D0002")
 	case "ReceiptMissing":
-		// The operation is terminal and a refusal is stored, but no receipt:
-		// the deferred receipt_ref FK is never checked in the rolled-back leaf.
+		// The receipt is deleted by the owner after the ordinary read, with
+		// the outbox's foreign key to it dropped and the operation's deferred
+		// reference never checked in the rolled-back leaf.
+		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		f.exec("ReceiptMissing: constraint deferral failed", "SET CONSTRAINTS ALL DEFERRED")
-		f.operation("ReceiptMissing: terminal operation seed failed", syncDOp, "terminal", 9)
-		f.seedRefusal(name, "fixture-comparison", mustHex(syncDReuseConflict), syncDReuseBody, syncDReuseSig)
+		f.dropForeignKey("ReceiptMissing: outbox FK drop failed", "sync_publication_outbox",
+			"REFERENCES sync_receipts(account_id, operation_id)")
+		f.exec("ReceiptMissing: receipt trigger disable failed", "ALTER TABLE sync_receipts DISABLE TRIGGER sync_evidence_immutable")
+		f.exec("ReceiptMissing: receipt delete failed", `DELETE FROM sync_receipts WHERE account_id=$1 AND operation_id=decode($2,'hex')`,
+			f.account, syncDOp)
 		f.statement(func() *sql.Row { return f.syncDReadProbe(syncDReuseConflict) }, "D0002",
 			"ReceiptMissing: a reuse read without a receipt did not raise D0002")
 	case "ReceiptComparisonKeyMismatch", "ReceiptInputMismatch":
 		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		f.dropForeignKey(name+": receipt FK drop failed", "sync_receipts",
 			"REFERENCES sync_operations(account_id, operation_id, comparison_key_id, input_commitment)")
 		f.exec(name+": receipt trigger disable failed", "ALTER TABLE sync_receipts DISABLE TRIGGER sync_evidence_immutable")
@@ -374,10 +386,12 @@ func syncDReadReuseLeaves(f syncDBindingFixture, name string) string {
 		}
 		f.exec(name+": refusal CHECK drop failed", "ALTER TABLE sync_reuse_refusals DROP CONSTRAINT "+constraint)
 		f.seedReuse(name, syncDReuseSeed{body: body, sig: sig})
+		f.ordinaryFirst(name)
 		f.statement(func() *sql.Row { return f.syncDReadProbe(syncDReuseConflict) }, "D0002",
 			name+": a refusal of the wrong length did not raise D0002")
 	case "MemberMissing", "MemberOtherDigest":
 		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		f.exec(name+": outbox trigger disable failed", "ALTER TABLE sync_publication_outbox DISABLE TRIGGER sync_evidence_immutable")
 		f.exec(name+": refusal member delete failed", `DELETE FROM sync_publication_outbox
 			WHERE account_id=$1 AND issuer_stream=$2 AND through_ordinal=2`, f.account, syncDReadFixtureStream)
@@ -394,11 +408,13 @@ func syncDReadReuseLeaves(f syncDBindingFixture, name string) string {
 		// Two refusals of one operation: the earlier one's member at 2, this
 		// one's at 3. The read selects its own member and walks the chain.
 		members, commit := f.seedReuse(name, syncDReuseSeed{ordinal: 3})
+		f.ordinaryFirst(name)
 		r, err := f.syncDReadScan(syncDReuseConflict)
 		syncDAssert(f.t, err == nil, "TwoRefusalsReadLater: reuse read returned an error")
 		f.expectReuseHit(r, 3, syncDReadFixtureStream, syncDReuseBody, syncDReuseSig, members, commit, name)
 	case "TwoRefusalsReadEarlier":
 		f.seedReuse(name, syncDReuseSeed{ordinal: 3})
+		f.ordinaryFirst(name)
 		digest, body, sig := syncDReuseEarlier(2)
 		ordinary := prefixMembersFor(make([]byte, 32), mustHex(syncDOp), mustHex(syncDReuseInput), []byte{0x99}, bytes.Repeat([]byte{0xaa}, 64), false)
 		members := prefixMembersFor(prefixCommitFor(f.account, syncDReadFixtureStream, 1, ordinary), mustHex(syncDOp), digest, body, sig, true)
@@ -407,19 +423,27 @@ func syncDReadReuseLeaves(f syncDBindingFixture, name string) string {
 		f.expectReuseHit(r, 2, syncDReadFixtureStream, body, sig, members,
 			prefixCommitFor(f.account, syncDReadFixtureStream, 2, members), name)
 	case "NoInspect":
+		// The right is withdrawn after the ordinary read, so that only the
+		// reuse read's own require refuses.
 		f.seedReuse(name, syncDReuseSeed{})
+		f.ordinaryFirst(name)
 		f.capability("preferences.d.inspect")
 		f.statement(func() *sql.Row { return f.syncDReadProbe(syncDReuseConflict) }, "D0001",
 			"NoInspect: a reuse read without the inspect right was not refused D0001")
 	case "InspectOnlySuffices":
 		// The reuse read needs the inspect right only: with new and reuse
-		// disabled a miss and a hit both answer.
+		// disabled a miss and a hit both answer. One binding reads one
+		// distinct digest (A76), so the miss is rolled back to a savepoint
+		// before the hit.
 		members, commit := f.seedReuse(name, syncDReuseSeed{})
 		f.capability("preferences.d.new")
 		f.capability("preferences.d.reuse")
+		f.ordinaryFirst(name)
+		f.exec(name+": savepoint failed", "SAVEPOINT sync_d_inspect_only")
 		r, err := f.syncDReadScan(syncDReuseMissing)
 		syncDAssert(f.t, err == nil, "InspectOnlySuffices: miss under inspect only returned an error")
 		f.expectReuseMiss(r, name+" miss")
+		f.exec(name+": savepoint rollback failed", "ROLLBACK TO SAVEPOINT sync_d_inspect_only")
 		r, err = f.syncDReadScan(syncDReuseConflict)
 		syncDAssert(f.t, err == nil, "InspectOnlySuffices: hit under inspect only returned an error")
 		f.expectReuseHit(r, 2, syncDReadFixtureStream, syncDReuseBody, syncDReuseSig, members, commit, name+" hit")
@@ -439,6 +463,7 @@ func (f syncDBindingFixture) syncDReadProbe(conflictHex string) *sql.Row {
 // and asserts the miss and its record.
 func (f syncDBindingFixture) expectMissAt(name string) {
 	f.t.Helper()
+	f.ordinaryFirst(name)
 	r, err := f.syncDReadScan(syncDReuseMissing)
 	syncDAssert(f.t, err == nil, f.text(name+": reuse read returned an error"))
 	f.expectReuseMiss(r, name)

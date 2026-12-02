@@ -15,8 +15,10 @@ import (
 
 // syncDReadSQLReuseRoleLeafPaths is the role-dependent leaf set of the reuse
 // branch of sync_d_read (piece 4, READ4): real logins, real openings, the
-// owner as the only writer of evidence.
+// owner as the only writer of evidence. Every reuse read follows the
+// binding's ordinary read (A76), and one without it is refused.
 const syncDReadSQLReuseRoleLeafPaths = `
+TestSyncPrincipalDProcedureContract/ReadSQLReuse/Order/ReuseBeforeOrdinary
 TestSyncPrincipalDProcedureContract/ReadSQLReuse/AuthorizedReuse/Hit
 TestSyncPrincipalDProcedureContract/ReadSQLReuse/AuthorizedReuse/MissThenContext
 TestSyncPrincipalDProcedureContract/ReadSQLReuse/InspectOnly/HitAndMiss
@@ -209,6 +211,22 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 			acct, syncDOp, xid, pid, conflict).Scan(&found, &status, &reason)
 		return found, status.String, reason.String, err
 	}
+	ordinary := func(tx *sql.Tx, acct string, xid int64, pid int) (bool, error) {
+		var found bool
+		err := tx.QueryRowContext(ctx, "SELECT found FROM "+schema+".sync_d_read($1,decode($2,'hex'),$3,$4,NULL)",
+			acct, syncDOp, xid, pid).Scan(&found)
+		return found, err
+	}
+
+	run("Order/ReuseBeforeOrdinary", func(t *testing.T) {
+		tx, err := conns[inbound].BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		syncDAssert(t, err == nil, "read sql reuse order transaction did not begin")
+		defer func() { _ = tx.Rollback() }()
+		xid, pid, err := open(tx, "inbound", account, realm, agent)
+		syncDAssert(t, err == nil, "read sql reuse order open failed")
+		_, _, _, err = read(tx, account, xid, pid, syncDReuseConflict)
+		syncDAssert(t, syncTestSQLState(err) == "D0001", "read sql reuse read before the ordinary read was not refused D0001")
+	})
 
 	run("AuthorizedReuse/Hit", func(t *testing.T) {
 		tx, err := conns[inbound].BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -216,6 +234,8 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 		defer func() { _ = tx.Rollback() }()
 		xid, pid, err := open(tx, "inbound", account, realm, agent)
 		syncDAssert(t, err == nil, "read sql reuse authorized hit open failed")
+		found, err := ordinary(tx, account, xid, pid)
+		syncDAssert(t, err == nil && found, "read sql reuse authorized hit's ordinary read did not answer found")
 		found, status, reason, err := read(tx, account, xid, pid, syncDReuseConflict)
 		syncDAssert(t, err == nil && found && status == "conflict" && reason == "operation_id_reuse",
 			"read sql reuse authorized login did not read the stored refusal")
@@ -227,7 +247,9 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 		defer func() { _ = tx.Rollback() }()
 		xid, pid, err := open(tx, "inbound", account, realm, agent)
 		syncDAssert(t, err == nil, "read sql reuse authorized miss open failed")
-		found, _, _, err := read(tx, account, xid, pid, syncDReuseMissing)
+		found, err := ordinary(tx, account, xid, pid)
+		syncDAssert(t, err == nil && found, "read sql reuse authorized miss's ordinary read did not answer found")
+		found, _, _, err = read(tx, account, xid, pid, syncDReuseMissing)
 		syncDAssert(t, err == nil && !found, "read sql reuse authorized login's miss did not answer found false")
 		var original, issuer bool
 		err = tx.QueryRowContext(ctx, "SELECT original_present, issuer_present FROM "+schema+
@@ -238,7 +260,8 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 	run("InspectOnly/HitAndMiss", func(t *testing.T) {
 		// The reuse read needs the inspect right only: with the login's new
 		// and reuse rights disabled by the owner before the opening, a hit
-		// and a miss both answer.
+		// and a miss both answer, each after the ordinary read; the miss is
+		// rolled back to a savepoint before the hit (one digest per binding).
 		const toggle = `UPDATE sync_writer_capabilities SET enabled=$3 WHERE account_id=$1 AND principal=$2
 			AND capability IN ('preferences.d.new','preferences.d.reuse')`
 		_, err := ownerConn.ExecContext(ctx, toggle, account, inbound, false)
@@ -249,8 +272,14 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 		defer func() { _ = tx.Rollback() }()
 		xid, pid, err := open(tx, "inbound", account, realm, agent)
 		syncDAssert(t, err == nil, "read sql reuse inspect-only open failed")
-		found, _, _, err := read(tx, account, xid, pid, syncDReuseMissing)
+		found, err := ordinary(tx, account, xid, pid)
+		syncDAssert(t, err == nil && found, "read sql reuse inspect-only login's ordinary read did not answer found")
+		_, err = tx.ExecContext(ctx, "SAVEPOINT reuse_inspect_only")
+		syncDAssert(t, err == nil, "read sql reuse inspect-only savepoint failed")
+		found, _, _, err = read(tx, account, xid, pid, syncDReuseMissing)
 		syncDAssert(t, err == nil && !found, "read sql reuse inspect-only login's miss did not answer found false")
+		_, err = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT reuse_inspect_only")
+		syncDAssert(t, err == nil, "read sql reuse inspect-only savepoint rollback failed")
 		found, status, reason, err := read(tx, account, xid, pid, syncDReuseConflict)
 		syncDAssert(t, err == nil && found && status == "conflict" && reason == "operation_id_reuse",
 			"read sql reuse inspect-only login did not read the stored refusal")
@@ -272,6 +301,10 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 		defer func() { _ = tx.Rollback() }()
 		xid, pid, err := open(tx, "inbound", account, realm, agent)
 		syncDAssert(t, err == nil, "read sql reuse foreign-account open failed")
+		// The binding's own ordinary read first, so that A76's rule (1) cannot
+		// be what refuses the read of the other account.
+		found, err := ordinary(tx, account, xid, pid)
+		syncDAssert(t, err == nil && found, "read sql reuse foreign-account ordinary read did not answer found")
 		_, _, _, err = read(tx, otherAccount, xid, pid, syncDReuseConflict)
 		syncDAssert(t, syncTestSQLState(err) == "D0001", "read sql reuse read of another account was not refused D0001")
 	})

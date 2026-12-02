@@ -246,10 +246,12 @@ func syncDReadOrdinaryLeaves(f syncDBindingFixture, name string) string {
 	case "ConflictIsReuseRead":
 		// A65: piece 3 refused any non-NULL conflict with D0001; piece 4
 		// replaced that statement by the reuse branch. On this fixture (no
-		// refusal stored) a 32-byte conflict is the reuse read's miss, and the
-		// ordinary read in the same binding afterwards answers as before.
+		// refusal stored) a 32-byte conflict after the ordinary read is the
+		// reuse read's miss (A76: the reuse read follows the ordinary read,
+		// and no ordinary read follows a reuse read).
 		f.bind("inbound")
 		f.seedTerminalOrdinary("ConflictIsReuseRead", 1, syncDReadOrdinal1Previous)
+		f.syncDReadExpectHealthy(1, syncDReadOrdinal1Previous, "ConflictIsReuseRead")
 		conflict := make([]byte, 32)
 		for i := range conflict {
 			conflict[i] = 0xab
@@ -259,7 +261,6 @@ func syncDReadOrdinaryLeaves(f syncDBindingFixture, name string) string {
 			new([]byte), new(sql.NullInt64), new(sql.NullTime), new(sql.NullTime), new([]byte), new([]byte),
 			new(sql.NullString), new(sql.NullString), new([]byte), new([]byte))
 		syncDAssert(f.t, err == nil && !found, "ConflictIsReuseRead: a 32-byte conflict did not answer the reuse miss")
-		f.syncDReadExpectHealthy(1, syncDReadOrdinal1Previous, "ConflictIsReuseRead")
 	case "ModeSource":
 		// mode != 'inbound' is refused D0001 before the operation lookup.
 		f.bind("source")
