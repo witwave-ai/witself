@@ -98,7 +98,12 @@ func TestSyncCaptureInheritedHorizonSnapshot(t *testing.T) {
 	})
 }
 
-func testSyncCaptureForeignHorizonSnapshot(t *testing.T, fixtureDatabase string) {
+// connectSyncCaptureForeignDatabase opens a connection to a second database of
+// the configured server and closes it when the test ends. It lives in a
+// function of its own because its short connect deadline has nothing to do
+// with the fixture's migration, which the caller runs afterwards.
+func connectSyncCaptureForeignDatabase(t *testing.T, fixtureDatabase string) *pgx.Conn {
+	t.Helper()
 	// The package harness normally uses a separate database from its configured
 	// base. Runs that use the base directly can name an existing sibling.
 	config, err := pgx.ParseConfig(os.Getenv("WITSELF_TEST_DATABASE_URL"))
@@ -127,13 +132,18 @@ func testSyncCaptureForeignHorizonSnapshot(t *testing.T, fixtureDatabase string)
 		}
 		t.Skip("capture fixture could not connect to the second PostgreSQL database")
 	}
-	defer func() {
+	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := conn.Close(ctx); err != nil {
 			t.Error("capture fixture could not close the second PostgreSQL connection")
 		}
-	}()
+	})
+	return conn
+}
+
+func testSyncCaptureForeignHorizonSnapshot(t *testing.T, fixtureDatabase string) {
+	conn := connectSyncCaptureForeignDatabase(t, fixtureDatabase)
 
 	var older pgx.Tx
 	st, p, _ := seedSyncCaptureFixture(t, func(*Store) {
