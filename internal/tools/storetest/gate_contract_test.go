@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,13 +68,13 @@ func TestStoreRunnerGateContract(t *testing.T) {
 	if drop < 0 || drop >= strings.Index(recipe, `rm -rf -- "$$coverage_dir"`) ||
 		!strings.Contains(recipe, `trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; trap "interrupted HUP" HUP;`) ||
 		!strings.Contains(recipe, `ended() { local i=0; while [[ -n $$! ]] && kill -0 "$$!" 2>/dev/null; do`) ||
-		!strings.Contains(recipe, `release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return; fi;`) ||
+		!strings.Contains(recipe, `release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return $$?; fi; printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; };`) ||
 		!strings.Contains(recipe, `trap "interruption=HUP" HUP; release || {`) ||
 		!strings.Contains(recipe, `interrupted() { trap - EXIT; trap "" INT TERM HUP; release; reraise "$$1"; };`) {
 		t.Fatal("CHECK_GO_RACE must drop the allocation after waiting and before removing the temporary directory")
 	}
-	if use := jobControl(recipe); use != "" {
-		t.Fatalf("CHECK_GO_RACE must keep the test job in the recipe shell's process group, without job control or a signal to a process group (found %q)", use)
+	if text, found := recipeBreaks(recipe); text != "" {
+		t.Fatalf("%s (found %q)", text, found)
 	}
 	if !strings.Contains(recipe, `export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; exec go test`) {
 		t.Fatal("CHECK_GO_RACE must set WITSELF_STORE_TEST_LEDGER for go test")
@@ -94,35 +95,210 @@ func TestStoreRunnerGateContract(t *testing.T) {
 	}
 }
 
-// jobControl returns the first use in a recipe of job control (set -m or +m, alone or in a
-// cluster of options, the monitor option, setsid) or of a kill whose target is a process
-// group (an operand that begins with "-", or 0), and "" when there is none. A test job in a
-// group of its own no longer receives a terminal's or a group's signals (STORE-TIME-2E-RC2).
-func jobControl(recipe string) string {
-	if use := regexp.MustCompile(`\bset\s+[-+][A-Za-z]*m\b|\bmonitor\b|\bsetsid\b|\bkillpg\b`).FindString(recipe); use != "" {
-		return use
+// TestStoreRunnerGateContractStatements feeds the contract's statements the line as it is, which they
+// accept, and one text per evasion, each refused with the statement's own text: every form the third
+// look at the allocator piece found the search before them accepted (STORE-TIME-2E-RC3), the forms it
+// refused, a bare return, a third kill, a changed operand of each kill, and each listed word.
+func TestStoreRunnerGateContractStatements(t *testing.T) {
+	makefile, err := os.ReadFile(filepath.Join("..", "..", "..", "Makefile"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, at := range regexp.MustCompile(`\bkill\b`).FindAllStringIndex(recipe, -1) {
-		command := recipe[at[0]:]
-		if end := strings.IndexAny(command, ";&|)}\n"); end >= 0 {
-			command = command[:end]
+	var line string
+	for _, candidate := range strings.Split(strings.ReplaceAll(string(makefile), "\r\n", "\n"), "\n") {
+		if value, ok := strings.CutPrefix(candidate, "override CHECK_GO_RACE = "); ok {
+			if line != "" {
+				t.Fatal("CHECK_GO_RACE must be assigned once")
+			}
+			line = value
 		}
-		fields := strings.Fields(command)[1:]
-		unquote := func(i int) string { return strings.Trim(fields[i], `"'`) }
-		i := 0
-		if i < len(fields) && (unquote(i) == "-s" || unquote(i) == "-n") {
-			i += 2
-		} else if i < len(fields) && strings.HasPrefix(unquote(i), "-") && unquote(i) != "--" {
-			i++
+	}
+	const after = "exec bash -c 'coverage_dir=; " // Where a statement of its own is inserted.
+	for _, row := range []struct {
+		name     string
+		old, new string // A replacement of old, which occurs once, by new; without old, new is inserted after after.
+		want     string
+	}{
+		{name: "the line as it is"},
+
+		{name: "bash -m", old: after, new: "exec bash -m -c 'coverage_dir=; ", want: recipeInvocation},
+		{name: "bash -mc", old: after, new: "exec bash -mc 'coverage_dir=; ", want: recipeInvocation},
+		{name: "bash -i", old: after, new: "exec bash -i -c 'coverage_dir=; ", want: recipeInvocation},
+		{name: "bash -c -m", old: after, new: "exec bash -c -m 'coverage_dir=; ", want: recipeInvocation},
+		{name: "bash -o monitor", old: after, new: "exec bash -o monitor -c 'coverage_dir=; ", want: recipeInvocation},
+		{name: "sh instead of bash", old: after, new: "exec sh -c 'coverage_dir=; ", want: recipeInvocation},
+		{name: "a nested bash -m", new: `bash -m -c "go version"; `, want: recipeInvocation},
+		{name: "the ledger run by bash -m", old: "; bash scripts/check-store-ledger.sh ", new: "; bash -m scripts/check-store-ledger.sh ", want: recipeInvocation},
+
+		{name: "kill to the job's group", new: `kill -INT -"$$!"; `, want: recipeKills},
+		{name: "kill -s to the job's group", new: `kill -s INT -- -"$$!"; `, want: recipeKills},
+		{name: "kill to the shell's group by 0", new: `kill -TERM 0; `, want: recipeKills},
+		{name: "kill after &&", new: `true && kill -INT -"$$!"; `, want: recipeKills},
+		{name: "kill in a substitution", new: `x=$$(kill -INT -"$$!"); `, want: recipeKills},
+		{name: "kill in a trap", new: `trap "kill -INT -- -$$!" USR1; `, want: recipeKills},
+		{name: "kill to a computed group", new: `kill -INT $$((-$$!)); `, want: recipeKills},
+		{name: "kill to a group held in a variable", new: `pg=-$$!; kill -INT "$$pg"; `, want: recipeKills},
+		{name: "kill to the shell's own group", new: `kill -INT -- -$$$$; `, want: recipeKills},
+		{name: "/bin/kill to the job's group", new: `/bin/kill -INT -- -"$$!"; `, want: recipeKills},
+		{name: "a third kill -0", new: `kill -0 "$$!"; `, want: recipeKills},
+		{name: "a third re-raise", new: `kill -s "$$1" "$$$$"; `, want: recipeKills},
+		{name: "a third kill to the job alone", new: `kill -INT "$$!"; `, want: recipeKills},
+		{name: "a third kill in the probe's own text", new: `true && kill -0 "$$!" 2>/dev/null; `, want: recipeKills},
+		{name: "kill -0 to the job's group", old: `kill -0 "$$!" 2>/dev/null`, new: `kill -0 -"$$!" 2>/dev/null`, want: recipeKills},
+		{name: "kill -0 to the shell's group", old: `kill -0 "$$!" 2>/dev/null`, new: `kill -0 0 2>/dev/null`, want: recipeKills},
+		{name: "kill -0 by /bin/kill", old: `&& kill -0 "$$!"`, new: `&& /bin/kill -0 "$$!"`, want: recipeKills},
+		{name: "the re-raise to the shell's group", old: `kill -s "$$1" "$$$$"`, new: `kill -s "$$1" -- -"$$$$"`, want: recipeKills},
+		{name: "the re-raise to the job", old: `kill -s "$$1" "$$$$"`, new: `kill -s "$$1" "$$!"`, want: recipeKills},
+		{name: "the re-raise removed", old: `kill -s "$$1" "$$$$"; `, new: "", want: recipeKills},
+
+		{name: "set -m", new: "set -m; ", want: recipeNone},
+		{name: "set +m", new: "set +m; ", want: recipeNone},
+		{name: "set -bm", new: "set -bm; ", want: recipeNone},
+		{name: "set -mb", new: "set -mb; ", want: recipeNone},
+		{name: "set -B -m", new: "set -B -m; ", want: recipeNone},
+		{name: "set -e -m", new: "set -e -m; ", want: recipeNone},
+		{name: "set +B -m", new: "set +B -m; ", want: recipeNone},
+		{name: "set -o monitor", new: "set -o monitor; ", want: recipeNone},
+		{name: "set -e", new: "set -e; ", want: recipeNone},
+		{name: "shopt", new: "shopt -s checkjobs; ", want: recipeNone},
+		{name: "setsid", new: "setsid true; ", want: recipeNone},
+		{name: "pkill -g", new: `pkill -INT -g "$$$$"; `, want: recipeNone},
+		{name: "killall -g", new: "killall -INT -g go; ", want: recipeNone},
+		{name: "killpg", new: `killpg INT "$$!"; `, want: recipeNone},
+		{name: "jobs", new: "jobs -p; ", want: recipeNone},
+		{name: "fg", new: "fg; ", want: recipeNone},
+		{name: "bg", new: "bg; ", want: recipeNone},
+		{name: "disown", new: "disown -a; ", want: recipeNone},
+		{name: "nohup", new: "nohup true; ", want: recipeNone},
+		{name: "monitor", new: "SHELLOPTS=monitor; ", want: recipeNone},
+
+		{name: "release's bare return", old: "then cleanup; return $$?; fi;", new: "then cleanup; return; fi;", want: recipeStatuses},
+		{name: "a bare return before a brace", old: "return 0; }; ended()", new: "return; }; ended()", want: recipeStatuses},
+		{name: "a return of a variable", old: "then cleanup; return $$?; fi;", new: "then cleanup; return $$status; fi;", want: recipeStatuses},
+		{name: "a bare exit", old: `exit "$$status"; }`, new: "exit; }", want: recipeStatuses},
+		{name: "a bare return of its own", new: "return; ", want: recipeStatuses},
+		{name: "reraise ends with its kill", old: `kill -s "$$1" "$$$$"; exit 1; }`, new: `kill -s "$$1" "$$$$"; }`, want: recipeStatuses},
+		{name: "release ends with cleanup", old: `"$$coverage_dir" >&2; return 1; }; reraise()`, new: `"$$coverage_dir" >&2; cleanup; }; reraise()`, want: recipeStatuses},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			recipe := line
+			switch {
+			case row.old != "":
+				if strings.Count(recipe, row.old) != 1 {
+					t.Fatalf("the row's text %q must occur once in the line", row.old)
+				}
+				recipe = strings.Replace(recipe, row.old, row.new, 1)
+			case row.new != "":
+				recipe = strings.Replace(recipe, after, after+row.new, 1)
+			}
+			if recipe == line && row.name != "the line as it is" {
+				t.Fatal("the row must change the line")
+			}
+			text, found := recipeBreaks(recipe)
+			if text != row.want {
+				t.Fatalf("got %q (found %q), want %q", text, found, row.want)
+			}
+			if row.want != "" && found == "" {
+				t.Fatal("a refusal must name what it found")
+			}
+			t.Logf("%s (found %q)", text, found)
+		})
+	}
+}
+
+// The statements of what the gate's recipe holds (ruling T110), each with its own fatal text: a list
+// of what the line may hold, not a search for what it may not. The test job stays in the recipe
+// shell's process group, where a terminal's and a group's signals reach it (STORE-TIME-2E-RC2), and
+// no status is left to a bare return or exit, which in a function run by a trap takes the status of
+// the last command before the trap (STORE-TIME-2E-RC3).
+const (
+	recipeInvocation = "CHECK_GO_RACE must be run by exec bash -c with no other option, and run bash otherwise only as bash scripts/check-store-ledger.sh"
+	recipeKills      = `CHECK_GO_RACE must hold exactly two kill commands: the test of the job, kill -0 "$$!" 2>/dev/null, and the re-raise on the shell's own process, kill -s "$$1" "$$$$"`
+	recipeNone       = "CHECK_GO_RACE must hold none of set with an option, shopt, setsid, pkill, killall, killpg, jobs, fg, bg, disown, nohup or monitor"
+	recipeStatuses   = `CHECK_GO_RACE must give every return and exit an explicit status (return 0, return 1, return $$?, exit 1, exit $$? or exit "$$status") and end every function with one or with reraise`
+)
+
+var (
+	recipeBash      = regexp.MustCompile(`\bbash\b`)
+	recipeKill      = regexp.MustCompile(`\bkill\b`)
+	recipeForbidden = regexp.MustCompile(`\bset\s+[-+]|\b(?:shopt|setsid|pkill|killall|killpg|jobs|fg|bg|disown|nohup|monitor)\b`)
+	recipeStatus    = regexp.MustCompile(`\b(?:return|exit)\b`)
+	recipeFunction  = regexp.MustCompile(`\b\w+\(\) \{ `)
+	recipeEnd       = regexp.MustCompile(`(?:return (?:0|1|\$\$\?)|exit (?:1|\$\$\?|"\$\$status")|reraise "\$\$\w+"); $`)
+)
+
+// recipeBreaks returns the fatal text of the first of the statements above that a recipe breaks, in
+// their order, with the command that breaks it; "" and "" when it holds them all.
+func recipeBreaks(recipe string) (text, found string) {
+	const run, ledger = "exec bash -c '", "; bash scripts/check-store-ledger.sh "
+	if !strings.HasPrefix(recipe, run) {
+		return recipeInvocation, statement(recipe, 0)
+	}
+	bashes := recipeBash.FindAllStringIndex(recipe, -1)
+	for _, at := range bashes {
+		if at[0] != len("exec ") && !strings.HasPrefix(recipe[max(at[0]-2, 0):], ledger) {
+			return recipeInvocation, statement(recipe, at[0])
 		}
-		if i < len(fields) && unquote(i) == "--" {
-			i++
+	}
+	if len(bashes) != 2 || strings.Count(recipe, ledger) != 1 {
+		return recipeInvocation, fmt.Sprintf("bash %d times", len(bashes))
+	}
+
+	const probe, reraise = `&& kill -0 "$$!" 2>/dev/null;`, `; kill -s "$$1" "$$$$";`
+	kills := recipeKill.FindAllStringIndex(recipe, -1)
+	for _, at := range kills {
+		if !strings.HasPrefix(recipe[max(at[0]-3, 0):], probe) && !strings.HasPrefix(recipe[max(at[0]-2, 0):], reraise) {
+			return recipeKills, statement(recipe, at[0])
 		}
-		for ; i < len(fields); i++ {
-			if operand := unquote(i); strings.HasPrefix(operand, "-") || operand == "0" {
-				return command
+	}
+	if len(kills) != 2 || strings.Count(recipe, probe) != 1 || strings.Count(recipe, reraise) != 1 {
+		return recipeKills, fmt.Sprintf("kill %d times", len(kills))
+	}
+
+	if at := recipeForbidden.FindStringIndex(recipe); at != nil {
+		return recipeNone, statement(recipe, at[0])
+	}
+
+	for _, at := range recipeStatus.FindAllStringIndex(recipe, -1) {
+		explicit := false
+		for _, form := range []string{"return 0;", "return 1;", "return $$?;", "exit 1;", "exit $$?;", `exit "$$status";`} {
+			explicit = explicit || strings.HasPrefix(recipe[at[0]:], form)
+		}
+		if !explicit {
+			return recipeStatuses, statement(recipe, at[0])
+		}
+	}
+	for _, at := range recipeFunction.FindAllStringIndex(recipe, -1) {
+		depth, end := 0, -1
+		for i := at[1] - 2; i < len(recipe) && end < 0; i++ {
+			switch recipe[i] {
+			case '{':
+				depth++
+			case '}':
+				if depth--; depth == 0 {
+					end = i
+				}
 			}
 		}
+		if end < 0 {
+			return recipeStatuses, statement(recipe, at[0])
+		}
+		if body := recipe[at[1]:end]; !recipeEnd.MatchString(body) {
+			body = strings.TrimSuffix(strings.TrimSpace(body), ";")
+			if last := strings.LastIndex(body, "; "); last >= 0 {
+				body = body[last+2:]
+			}
+			return recipeStatuses, recipe[at[0]:at[1]-3] + " ends with " + body
+		}
 	}
-	return ""
+	return "", ""
+}
+
+// statement returns the command of a recipe that starts at an index, up to the next ";".
+func statement(recipe string, at int) string {
+	command, _, _ := strings.Cut(recipe[at:], ";")
+	if len(command) > 72 {
+		command = command[:72] + "…"
+	}
+	return command
 }

@@ -34,9 +34,9 @@ TODAY = ['\t$(MAKE) check-localcell-stream',
          'rm -rf -- "$$coverage_dir"; return 0; }; '
          'ended() { local i=0; while [[ -n $$! ]] && kill -0 "$$!" 2>/dev/null; do '
          'if [[ $$i -ge 50 ]]; then return 1; fi; sleep 0.1; i=$$((i + 1)); done; return 0; }; '
-         'release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return; fi; '
+         'release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return $$?; fi; '
          'printf "store-allocation: cleanup kept %s\\n" "$$coverage_dir" >&2; return 1; }; '
-         'reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; }; '
+         'reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; exit 1; }; '
          'finish() { status=$$?; trap - EXIT; '
          'interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; trap "interruption=HUP" HUP; '
          'release || { if [[ $$status -eq 0 ]]; then status=1; fi; }; '
@@ -82,9 +82,8 @@ case ${0##*/} in
     'vet -tags signup_b2_acceptance ./cmd/witself/') name=vet-tagged ;;
     'build ./...') name=build ;;
     'build -o '*'/storetest ./internal/tools/storetest') exit 0 ;;
-    'build -o '*'/storealloc ./internal/tools/storealloc')
-      printf '#!/bin/sh\nprintf "storealloc %%s\\n" "$1" >>"$CHECK_GATE_MAKE_TEST_DIR/events"\n' >"$3"
-      chmod +x "$3"; exit $? ;;
+    'build -o '*'/storealloc ./internal/tools/storealloc')  # A copy of this script, by builtins alone.
+      while IFS= read -r line; do printf '%s\n' "$line"; done <"$0" >"$3" && chmod +x "$3"; exit $? ;;
     'tool -n test2json') printf '%s\n' "$0"; exit 0 ;;
     'test ./... -race -shuffle=on -timeout='*' -covermode=atomic -coverprofile='*) name=race ;;
     'test ./internal/store -run ^TestImportPeakMemory$ '*) name=proof-import ;;
@@ -94,6 +93,22 @@ case ${0##*/} in
     'run github.com/golangci/golangci-lint/'*) name=lint-root ;;
     *) printf 'unknown go %s\n' "$*" >>"$d/events"; exit 99 ;;
   esac ;;
+  storealloc)  # The allocator: records each call and its directory; fails or holds a call when asked to.
+    printf 'storealloc %s\n' "$1" >>"$d/events"
+    printf '%s\n' "$3" >"$d/allocation.dir"
+    if [ "${STANDIN_ALLOC_FAIL-}" = "$1" ] || [ ! -d "$3" ]; then  # The receipt lives in the directory.
+      printf 'store-allocation: FAIL stand-in %s\n' "$1" >&2; exit 1
+    fi
+    if [ "${STANDIN_ALLOC_HOLD-}" = "$1" ]; then
+      : >"$d/storealloc.held"
+      i=0
+      while [ ! -e "$d/storealloc.release" ]; do
+        i=$((i + 1))
+        if [ "$i" -gt 600 ]; then exit 97; fi
+        sleep 0.05
+      done
+    fi
+    printf 'storealloc-end %s\n' "$1" >>"$d/events"; exit 0 ;;
   *) name=$1 ;;
 esac
 wait_for() {
@@ -150,6 +165,8 @@ while time.monotonic() < deadline and not os.path.exists(os.path.join(d, 'releas
     time.sleep(0.02)
 record('end race')
 print('race ran')
+release = os.path.join(d, 'release')
+sys.exit(int(open(release).read() or 0) if os.path.exists(release) else 0)
 '''
 
 
@@ -401,7 +418,97 @@ class Harness:
         finally:
             stop_session(process)
             self.current = None
+            kept_directory(self.events)
         return ended, process.returncode, output.read_bytes(), (self.events / 'events').read_text(), process.pid, left
+
+    def allocated(self, workers, action, extra=None, wait=15.0):
+        """One candidate run with the allocator's stand-in, whose race step holds unless the allocation
+        fails before it; then the action: None waits for the end, ('release', status) ends the test job
+        with that status, ('shell', number) signals the recipe's shell alone while the job runs on, and
+        ('drop', number) ends the job and signals the run's process group while the allocator's drop
+        holds. Returns whether make ended within wait seconds of the action, its status, output and
+        events, the seconds from the action to its end, the allocation's directory and whether it was
+        left in place, and what of its session was left after it. A kept directory is removed here."""
+        shutil.rmtree(self.events, ignore_errors=True)
+        self.events.mkdir()
+        (self.events / 'events').write_bytes(b'')
+        (self.tree / 'Makefile').write_text(self.candidate, encoding='utf-8')
+        env = {'PATH': self.path, 'LC_ALL': 'C', 'TMPDIR': str(self.events),
+               'CHECK_GATE_MAKE_TEST_DIR': str(self.events), 'CHECK_GATE_MAKE_TEST_PYTHON': sys.executable,
+               'STANDIN_HOLDER': str(self.holder)}
+        env.update(extra or {})
+        output = self.events / 'output'
+        SIGNALS['hold'] = True
+        try:
+            with open(output, 'ab') as sink:
+                self.current = subprocess.Popen(['make', 'check-go-phase', f'STORE_TEST_WORKERS={workers}'],
+                                                cwd=self.tree, env=env, stdin=subprocess.DEVNULL, stdout=sink,
+                                                stderr=sink, start_new_session=True)
+        finally:
+            SIGNALS['hold'] = False
+        if SIGNALS['pending']:
+            raise Interrupted(SIGNALS['pending'])
+        process = self.current
+
+        def exited():  # Without reaping, as in run: the leader's numbers stay ours.
+            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+
+        def until(name):
+            deadline = time.monotonic() + 60
+            while not (self.events / name).exists():
+                if exited() or time.monotonic() > deadline:
+                    raise Failure(f'{name} did not appear (make check-go-phase on {workers} workers)')
+                time.sleep(0.02)
+
+        def release(status):  # Renamed into place, so that the held job never reads it half written.
+            (self.events / 'release.part').write_text(str(status))
+            os.rename(self.events / 'release.part', self.events / 'release')
+        try:
+            if action is not None:
+                until('race.held')
+            if action is None:
+                pass
+            elif action[0] == 'release':
+                release(action[1])
+            elif action[0] == 'shell':
+                shells = [pid for pid, parent, name in session_members(process.pid)
+                          if parent == process.pid and name == 'bash']
+                if len(shells) != 1:
+                    raise Failure(f'the recipe shell was not found ({len(shells)} candidates)')
+                os.kill(shells[0], action[1])
+            else:
+                release(0)
+                until('storealloc.held')
+                os.killpg(process.pid, action[1])
+                time.sleep(0.3)  # The drop holds on past the signal, which reaches make and the shell first.
+                (self.events / 'storealloc.release').write_bytes(b'')
+            acted = time.monotonic()
+            while not exited() and time.monotonic() < acted + wait:
+                time.sleep(0.02)
+            ended, took = exited(), time.monotonic() - acted
+            left = []
+            settle = time.monotonic() + 1
+            while time.monotonic() < settle:
+                left = [pid for pid, _, _ in session_members(process.pid) if pid != process.pid]
+                if not left:
+                    break
+                time.sleep(0.02)
+        finally:
+            stop_session(process)
+            self.current = None
+            directory, kept = kept_directory(self.events)
+        return (ended, process.returncode, output.read_bytes().decode('utf-8', 'replace'),
+                (self.events / 'events').read_text(), took, directory, kept, left)
+
+
+def kept_directory(events):
+    """The allocation's directory the stand-in was given, and whether the run left it; a left one is removed."""
+    named = events / 'allocation.dir'
+    directory = Path(named.read_text().strip()) if named.exists() else None
+    kept = directory is not None and directory.is_dir()
+    if kept and directory.name.startswith('witself-check-go.'):
+        shutil.rmtree(directory, ignore_errors=True)
+    return directory, kept
 
 
 def session_members(sid):
@@ -701,6 +808,106 @@ def signal_cases(h):
         raise Failure('; '.join(failures))
 
 
+def allocation_cases(h):
+    """The several-workers logic of the recipe pinned by behaviour (ruling T110), with the allocator's
+    stand-in on two workers: the drop runs after the test job has ended and before the directory is
+    removed; a failed drop or create fails the gate; a signal to the shell alone while the job runs on
+    keeps the allocation after about five seconds and never drops under the job; a signal to the run's
+    group while the drop runs does not stop it. One row holds the one-worker recipe to its old cleanup."""
+    failures = []
+
+    def row(case, condition, text):
+        if not condition:
+            failures.append(f'{text} ({case})')
+
+    def kept_line(output, directory=None):  # A line of its own: make echoes the recipe, which holds its text.
+        if directory is None:
+            return re.search(r'^store-allocation: cleanup kept ', output, re.M) is not None
+        return f'\nstore-allocation: cleanup kept {directory}\n' in '\n' + output
+
+    def order(steps, first, then):  # Both happened, the first before the second.
+        return first in steps and then in steps and steps.index(first) < steps.index(then)
+    created, dropped, ended_race = ('storealloc', 'create'), ('storealloc', 'drop'), ('end', 'race')
+    gone = ('storealloc-end', 'drop')
+
+    case = 'two workers, a normal end'
+    ended, status, output, events, _, directory, kept, left = h.allocated(2, ('release', 0))
+    steps = parse(events)
+    row(case, ended and status == 0 and order(steps, created, ('start', 'race')) and
+        order(steps, ended_race, dropped) and gone in steps and directory is not None and not kept and
+        not kept_line(output) and not left,
+        'a normal end did not drop after the test job had ended and before the directory was removed')
+
+    case = 'two workers, a failing test'
+    ended, status, output, events, _, directory, kept, left = h.allocated(2, ('release', 3))
+    steps = parse(events)
+    row(case, ended and status != 0 and re.search(r'\] Error 3$', output, re.M) and
+        order(steps, ended_race, dropped) and gone in steps and directory is not None and not kept and
+        not kept_line(output) and not left,
+        "a failing test did not drop after the test job had ended, or its status was not the recipe's")
+
+    case = 'two workers, the drop fails after a normal end'
+    ended, status, output, events, _, directory, kept, left = h.allocated(2, ('release', 0),
+                                                                          {'STANDIN_ALLOC_FAIL': 'drop'})
+    steps = parse(events)
+    row(case, ended and status != 0 and re.search(r'\] Error 1$', output, re.M) and
+        order(steps, ended_race, dropped) and gone not in steps and kept and kept_line(output, directory) and
+        not left,
+        'a failed drop after a normal end did not fail the gate with the kept line and the directory kept')
+
+    case = 'two workers, the drop fails after a failing test'
+    ended, status, output, events, _, directory, kept, left = h.allocated(2, ('release', 3),
+                                                                          {'STANDIN_ALLOC_FAIL': 'drop'})
+    steps = parse(events)
+    row(case, ended and status != 0 and re.search(r'\] Error 3$', output, re.M) and
+        order(steps, ended_race, dropped) and gone not in steps and kept and kept_line(output, directory) and
+        not left,
+        "a failed drop after a failing test did not keep the test's status, the kept line and the directory")
+
+    case = 'two workers, the create fails'
+    ended, status, output, events, _, directory, kept, left = h.allocated(2, None, {'STANDIN_ALLOC_FAIL': 'create'})
+    steps = parse(events)
+    row(case, ended and status != 0 and created in steps and ('start', 'race') not in steps and
+        '\nstore-allocation: FAIL stand-in create\n' in '\n' + output and gone in steps and not kept and not left,
+        'a failed create did not fail the gate before any test ran and drop what it had reserved')
+
+    # The shell alone: the job runs on, so the recipe waits for it a bounded time, then keeps the allocation.
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1):
+        name = signal.Signals(number).name
+        case = f'two workers, {name} to the recipe shell alone while the test job runs on'
+        ended, status, output, events, took, directory, kept, left = h.allocated(2, ('shell', number))
+        steps = parse(events)
+        if number == signal.SIGUSR1:  # Not trapped: bash runs the exit trap, then dies of it.
+            text = ('a signal the recipe does not trap, sent to the shell alone while the job ran on, '
+                    'did not keep the allocation in the exit trap without a drop')
+        else:
+            text = ('a signal to the shell alone while the job ran on did not keep the allocation with its '
+                    "line, without a drop, and end with the signal's status")
+        row(case, ended and status != 0 and signal.strsignal(number) in output and dropped not in steps and
+            ended_race not in steps and kept and kept_line(output, directory) and left, text)
+        row(case, ended and 4.0 <= took < 10.0,
+            f'the recipe did not give up on the running test job after about five seconds '
+            f'({"after %.1f s" % took if ended else "not within %d s" % 15})')
+
+    case = "two workers, a signal to the run's process group while the drop runs"
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        name = signal.Signals(number).name
+        ended, status, output, events, _, directory, kept, left = h.allocated(2, ('drop', number),
+                                                                              {'STANDIN_ALLOC_HOLD': 'drop'})
+        steps = parse(events)
+        row(f'{case}: {name}', ended and status != 0 and order(steps, ended_race, dropped) and gone in steps and
+            directory is not None and not kept and not kept_line(output) and not left,
+            f"{name} to the run's group while the drop ran stopped the drop")
+
+    case = 'one worker, SIGINT to the recipe shell alone while the test job runs on'
+    ended, status, output, events, took, directory, kept, left = h.allocated(1, ('shell', signal.SIGINT))
+    row(case, ended and took < 3.0 and status != 0 and signal.strsignal(signal.SIGINT) in output and
+        directory is not None and not kept and not kept_line(output) and left,
+        'with one worker a signal to the shell alone did not remove the directory at once, as before the allocator')
+    if failures:
+        raise Failure('; '.join(failures))
+
+
 def skip(skipped, what):
     if what not in skipped:
         skipped.append(what)
@@ -718,9 +925,17 @@ def main():
         else:
             skipped.insert(0, 'overlap cases')
         if sys.platform.startswith('linux'):  # The rows read /proc.
-            signal_cases(harness)
+            failures = []
+            for cases in (signal_cases, allocation_cases):  # Both run, so that a failure names every row.
+                try:
+                    cases(harness)
+                except Failure as error:
+                    failures.append(str(error))
+            if failures:
+                raise Failure('; '.join(failures))
         else:
             skip(skipped, 'signal cases')
+            skip(skipped, 'allocation cases')
         print('check-gate make test: complete' + (f' (not run here: {", ".join(skipped)})' if skipped else ''))
         status = 0
     except Failure as error:

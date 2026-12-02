@@ -31,8 +31,8 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 		`cleanup() { if [[ -z $$coverage_dir ]]; then return 0; fi; ` +
 		`if [[ -x $$coverage_dir/storealloc ]] && ! (trap "" INT TERM HUP; exec "$$coverage_dir/storealloc" drop -dir "$$coverage_dir"); then printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; fi; rm -rf -- "$$coverage_dir"; return 0; }; ` +
 		`ended() { local i=0; while [[ -n $$! ]] && kill -0 "$$!" 2>/dev/null; do if [[ $$i -ge 50 ]]; then return 1; fi; sleep 0.1; i=$$((i + 1)); done; return 0; }; ` +
-		`release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return; fi; printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; }; ` +
-		`reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; }; ` +
+		`release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return $$?; fi; printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; }; ` +
+		`reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; exit 1; }; ` +
 		`finish() { status=$$?; trap - EXIT; interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; trap "interruption=HUP" HUP; release || { if [[ $$status -eq 0 ]]; then status=1; fi; }; if [[ -n $$interruption ]]; then reraise "$$interruption"; fi; exit "$$status"; }; ` +
 		`interrupted() { trap - EXIT; trap "" INT TERM HUP; release; reraise "$$1"; }; ` +
 		`trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; trap "interrupted HUP" HUP; ` +
