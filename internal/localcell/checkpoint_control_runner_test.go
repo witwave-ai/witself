@@ -372,10 +372,18 @@ func TestCheckpointControlRunner(t *testing.T) {
 		// The command timeout can beat the stand-in to its block marker.
 		// Such an attempt checks the error text but cannot prove the runner
 		// killed a blocked stand-in, so retry with a fresh fixture and more time.
+		// A discarded attempt is still held to what one attempt was held to
+		// before: a stand-in of it that shows within the bound must be gone.
+		type discarded struct {
+			dir     string
+			started time.Time
+		}
+		var earlier []discarded
 		timeout := max(5*launch, 200*time.Millisecond)
 		for attempt := 1; ; attempt++ {
 			c := controlFixture(t, controlScript{Block: true, Poll: poll}).cell
 			c.cfg.Timeout = timeout
+			started := time.Now()
 			_, err := c.checkpointControl(t.Context())
 			if err == nil || err.Error() != "PostgreSQL command timed out" {
 				t.Fatal("blocked runner fixed text differs")
@@ -383,15 +391,57 @@ func TestCheckpointControlRunner(t *testing.T) {
 			_, markerErr := os.Stat(filepath.Join(c.cfg.Binaries.PostgresDir, "blocked-1"))
 			if markerErr == nil {
 				controlRecords(t, c, 1, bound, poll, false)
+				for _, d := range earlier {
+					controlDiscarded(t, d.dir, d.started.Add(bound), bound, poll)
+				}
 				t.Logf("blocked stand-in timed out on attempt %d (timeout=%s)", attempt, timeout)
 				return
 			}
 			if !errors.Is(markerErr, os.ErrNotExist) || timeout == bound {
 				t.Fatal("blocked stand-in did not launch")
 			}
+			earlier = append(earlier, discarded{c.cfg.Binaries.PostgresDir, started})
 			timeout = min(2*timeout, bound)
 		}
 	})
+}
+
+// controlDiscarded checks an attempt whose command timed out before its
+// stand-in had blocked. The runner has returned, so a stand-in it started is
+// gone: one that recorded itself must not be alive, and one that has not
+// shown yet gets until the given time to show, which is how long a single
+// attempt used to wait for it.
+func controlDiscarded(t *testing.T, dir string, until time.Time, bound, poll time.Duration) {
+	t.Helper()
+	for {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal("cannot count stand-in calls")
+		}
+		claims := 0
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "call-") {
+				claims++
+			}
+		}
+		if claims > 1 {
+			t.Fatal("stand-in run count differs")
+		}
+		var r controlRecord
+		if readJSON(t.Context(), filepath.Join(dir, "record-1"), &r) == nil {
+			if !controlWait(bound, poll, func() bool {
+				identity, alive, err := processIdentity(r.PID)
+				return err == nil && (!alive || identity != r.Identity)
+			}) {
+				t.Fatal("stand-in process remained alive")
+			}
+			return
+		}
+		if !time.Now().Before(until) {
+			return
+		}
+		time.Sleep(poll)
+	}
 }
 
 func mustControlDeadline(t *testing.T) time.Time {
