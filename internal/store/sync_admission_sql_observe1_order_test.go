@@ -28,7 +28,10 @@ TestSyncDAdmissionSQL/Observe/Refused/Terminal
 TestSyncDAdmissionSQL/Observe/Refused/DispositionCorrupt
 TestSyncDAdmissionSQL/Observe/Refused/OtherTarget
 TestSyncDAdmissionSQL/Observe/Refused/PhaseClosed
-TestSyncDAdmissionSQL/Observe/Refused/RecordMismatch
+TestSyncDAdmissionSQL/Observe/Refused/RecordOutsideOpening
+TestSyncDAdmissionSQL/Observe/Refused/RecordWithoutCollision
+TestSyncDAdmissionSQL/Observe/Refused/AfterObserveOtherTarget
+TestSyncDAdmissionSQL/Observe/Refused/AfterObserveOtherPurpose
 TestSyncDAdmissionSQL/Observe/Refused/RecordCorrupt
 TestSyncDAdmissionSQL/Observe/Refused/IncomingCorrupt
 TestSyncDAdmissionSQL/Observe/Refused/CollisionCorrupt
@@ -52,7 +55,7 @@ TestSyncDAdmissionSQL/Observe/Sequence/MarkerIssuerFirst
 TestSyncDAdmissionSQL/Observe/Sequence/LifecycleOrigFirst
 TestSyncDAdmissionSQL/Observe/Sequence/LifecycleIssuerFirst`
 
-const syncDObserveRefusedNames = `Purpose TargetMissing ModeMismatch TargetOnly Terminal DispositionCorrupt OtherTarget PhaseClosed RecordMismatch RecordCorrupt IncomingCorrupt CollisionCorrupt IssuerCorrupt ReentryTakesNoLock Unbound ModeUnknown InboundSourcePurpose NoNewRight NoInspectRight NotJSON RecordInInitialPhase ObservedWithoutRecord SourceDispositionCorrupt`
+const syncDObserveRefusedNames = `Purpose TargetMissing ModeMismatch TargetOnly Terminal DispositionCorrupt OtherTarget PhaseClosed RecordOutsideOpening RecordWithoutCollision AfterObserveOtherTarget AfterObserveOtherPurpose RecordCorrupt IncomingCorrupt CollisionCorrupt IssuerCorrupt ReentryTakesNoLock Unbound ModeUnknown InboundSourcePurpose NoNewRight NoInspectRight NotJSON RecordInInitialPhase ObservedWithoutRecord SourceDispositionCorrupt`
 
 // syncDObserveRecordOf is a well-formed record of the leaf's opened target.
 func syncDObserveRecordOf(f syncDBindingFixture, realm, purpose string) string {
@@ -84,7 +87,7 @@ func syncDObserveRefusedLeaf(t *testing.T, db *sql.DB, name string) {
 	account := "fixture.Observe.Refused." + name
 	syncDObserveCommitted(ctx, t, db, account, site)
 	held := syncDObserveAgentRow
-	if name == "OtherTarget" {
+	if name == "OtherTarget" || name == "AfterObserveOtherTarget" {
 		held = syncDObserveRow{"second agent", "agents", "id=$1 || '.agent.second'"}
 	}
 	mode, purpose := "inbound", "ordinary"
@@ -144,9 +147,21 @@ func syncDObserveRefusedLeaf(t *testing.T, db *sql.DB, name string) {
 	case "PhaseClosed":
 		f.patch(site+": phase patch failed", `{"phase":"staged"}`)
 		message = syncDObsPhaseClosed
-	case "RecordMismatch":
+	case "RecordOutsideOpening":
+		// A90: a record of another realm than the opened one is D0003.
 		f.patch(site+": record patch failed", syncDObserveRecordOf(f, "other-realm", "ordinary"))
-		message = syncDObsMismatch
+		state, message = "D0003", syncDObsOutside
+	case "RecordWithoutCollision":
+		f.patch(site+": record patch failed", syncDObserveRecordOf(f, f.realm, "ordinary"))
+		f.patchPath(site+": collision patch failed", "{collision}", "false")
+		state, message = "D0003", syncDObsNoCollision
+	case "AfterObserveOtherTarget":
+		// A82: another target after an observe (the record is well formed).
+		f.patch(site+": record patch failed", syncDObserveRecordOf(f, f.realm, "ordinary"))
+		a.agent, message = f.agent+".second", syncDObsNotOpened
+	case "AfterObserveOtherPurpose":
+		f.patch(site+": record patch failed", syncDObserveRecordOf(f, f.realm, "ordinary"))
+		a.purpose, message = "source", syncDObsMismatchIn
 	case "RecordCorrupt":
 		f.patch(site+": record patch failed", `{"phase":"observed","observed":{"realm":5}}`)
 		state, message = "D0003", syncDObsRecord

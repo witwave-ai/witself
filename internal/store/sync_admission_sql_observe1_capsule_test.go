@@ -57,7 +57,6 @@ func syncDObserveDispositionLeaves(f syncDBindingFixture, name string) {
 			"InboundSourceOnly": "source_only"}[name]
 		syncDAssert(f.t, got.disposition == want, name+": the opening did not record the expected disposition")
 		f.observeRefused(f.observeArgs("ordinary"), "D0001", syncDObsNotNew, name+": an ordinary observe of an existing operation was not refused")
-		f.expectUnobserved(name)
 	case "InboundUnknown", "InboundNull", "InboundMissing", "InboundNumber", "InboundSourceValue":
 		f.observeOpen("inbound", true, name)
 		if name == "InboundMissing" {
@@ -84,20 +83,31 @@ func syncDObserveDispositionLeaves(f syncDBindingFixture, name string) {
 	}
 }
 
-const syncDObserveRecordNames = `ReentrySource ReentryInbound MismatchRealm MismatchAgent MismatchPurpose RecordInInitialPhase PhaseObservedWithoutRecord RecordNotObject RecordNull RecordExtraKey RecordMissingRealm RecordRealmNumber RecordRealmNull RecordAgentNumber RecordPurposeNull RecordPurposeTargetOnly RecordPurposeUnknown RecordStatusAbsent RecordStatusOperation RecordStatusMissing RecordStatusNumber RecordStatusNull`
+const syncDObserveRecordNames = `ReentrySource ReentryInbound RecordOtherRealm RecordOtherAgent RecordPurposeOfSource SourceRecordPurposeOfInbound RecordOtherRealmCalled CollisionFalse CollisionString CollisionMissing AfterObserveOtherAgent AfterObserveSourcePurpose AfterObserveTargetOnly SourceAfterObserveOrdinary RecordInInitialPhase PhaseObservedWithoutRecord RecordNotObject RecordNull RecordExtraKey RecordMissingRealm RecordMissingAgent RecordMissingPurpose RecordRealmNumber RecordRealmNull RecordAgentNumber RecordPurposeNull RecordPurposeTargetOnly RecordPurposeUnknown RecordStatusAbsent RecordStatusOperation RecordStatusMissing RecordStatusNumber RecordStatusNull`
 
 const syncDObserveRecordPaths = `
 TestSyncDAdmissionSQL/Observe/Record/ReentrySource
 TestSyncDAdmissionSQL/Observe/Record/ReentryInbound
-TestSyncDAdmissionSQL/Observe/Record/MismatchRealm
-TestSyncDAdmissionSQL/Observe/Record/MismatchAgent
-TestSyncDAdmissionSQL/Observe/Record/MismatchPurpose
+TestSyncDAdmissionSQL/Observe/Record/RecordOtherRealm
+TestSyncDAdmissionSQL/Observe/Record/RecordOtherAgent
+TestSyncDAdmissionSQL/Observe/Record/RecordPurposeOfSource
+TestSyncDAdmissionSQL/Observe/Record/SourceRecordPurposeOfInbound
+TestSyncDAdmissionSQL/Observe/Record/RecordOtherRealmCalled
+TestSyncDAdmissionSQL/Observe/Record/CollisionFalse
+TestSyncDAdmissionSQL/Observe/Record/CollisionString
+TestSyncDAdmissionSQL/Observe/Record/CollisionMissing
+TestSyncDAdmissionSQL/Observe/Record/AfterObserveOtherAgent
+TestSyncDAdmissionSQL/Observe/Record/AfterObserveSourcePurpose
+TestSyncDAdmissionSQL/Observe/Record/AfterObserveTargetOnly
+TestSyncDAdmissionSQL/Observe/Record/SourceAfterObserveOrdinary
 TestSyncDAdmissionSQL/Observe/Record/RecordInInitialPhase
 TestSyncDAdmissionSQL/Observe/Record/PhaseObservedWithoutRecord
 TestSyncDAdmissionSQL/Observe/Record/RecordNotObject
 TestSyncDAdmissionSQL/Observe/Record/RecordNull
 TestSyncDAdmissionSQL/Observe/Record/RecordExtraKey
 TestSyncDAdmissionSQL/Observe/Record/RecordMissingRealm
+TestSyncDAdmissionSQL/Observe/Record/RecordMissingAgent
+TestSyncDAdmissionSQL/Observe/Record/RecordMissingPurpose
 TestSyncDAdmissionSQL/Observe/Record/RecordRealmNumber
 TestSyncDAdmissionSQL/Observe/Record/RecordRealmNull
 TestSyncDAdmissionSQL/Observe/Record/RecordAgentNumber
@@ -110,12 +120,15 @@ TestSyncDAdmissionSQL/Observe/Record/RecordStatusMissing
 TestSyncDAdmissionSQL/Observe/Record/RecordStatusNumber
 TestSyncDAdmissionSQL/Observe/Record/RecordStatusNull`
 
-// syncDObserveRecordLeaves: A82 and A85 (3). The first observe writes the
-// record; the same call again is answered from it and changes nothing; a
-// record of another shape is D0003 and another bound target or purpose D0001.
+// syncDObserveRecordLeaves: A82, A85 (3), A90. The first observe writes the
+// record; the same call again is answered from it and changes nothing. A record
+// its writer cannot have written (another shape, another target than the
+// opened one, a purpose the binding's mode does not admit, a capsule that did
+// not freeze a collision) is D0003 whatever the call asks; a call with another
+// target or purpose than the opening's is D0001, decided before the record.
 func syncDObserveRecordLeaves(f syncDBindingFixture, name string) {
 	mode, purpose := "inbound", "ordinary"
-	if name == "ReentrySource" {
+	if name == "ReentrySource" || strings.HasPrefix(name, "Source") {
 		mode, purpose = "source", "source"
 	}
 	f.observeOpen(mode, true, name)
@@ -128,14 +141,48 @@ func syncDObserveRecordLeaves(f syncDBindingFixture, name string) {
 		f.expectObserved(purpose, name+" again")
 		syncDAssert(f.t, f.capsuleRest(name+" after") == before, name+": the repeated observe changed the capsule")
 		return
-	case "MismatchRealm", "MismatchAgent", "MismatchPurpose":
-		key := map[string]string{"MismatchRealm": "realm", "MismatchAgent": "agent", "MismatchPurpose": "purpose"}[name]
-		value := `"other-target"`
-		if key == "purpose" {
-			value = `"source"`
+	case "RecordOtherRealm", "RecordOtherAgent", "RecordPurposeOfSource", "SourceRecordPurposeOfInbound":
+		// The owner rewrites one value of the record; the call is the
+		// opening's own target and purpose.
+		patch := map[string][2]string{"RecordOtherRealm": {"realm", `"other-target"`}, "RecordOtherAgent": {"agent", `"other-target"`},
+			"RecordPurposeOfSource": {"purpose", `"source"`}, "SourceRecordPurposeOfInbound": {"purpose", `"ordinary"`}}[name]
+		f.patchPath(name+": record patch failed", "{observed,"+patch[0]+"}", patch[1])
+		fatal := map[string]string{
+			"RecordOtherRealm":             "a record of a realm other than the opened one",
+			"RecordOtherAgent":             "a record of an agent other than the opened one",
+			"RecordPurposeOfSource":        "an inbound binding's record of the purpose source",
+			"SourceRecordPurposeOfInbound": "a source binding's record of the purpose ordinary",
+		}[name]
+		f.observeRefused(f.observeArgs(purpose), "D0003", syncDObsOutside, name+": "+fatal+" was not refused D0003")
+		return
+	case "RecordOtherRealmCalled":
+		// The call names the rewritten record's realm: it is not the opened
+		// target, which is decided before the record is read.
+		f.patchPath(name+": record patch failed", "{observed,realm}", `"other-target"`)
+		a := f.observeArgs(purpose)
+		a.realm = "other-target"
+		f.observeRefused(a, "D0001", syncDObsNotOpened, name+": a call naming a rewritten record's realm was not refused D0001 as not opened")
+		return
+	case "CollisionFalse", "CollisionString", "CollisionMissing":
+		// A90 on the look's N4: the repeat reads the capsule's frozen bit.
+		if name == "CollisionMissing" {
+			f.patchRemove(name+": collision removal failed", "{collision}")
+		} else {
+			f.patchPath(name+": collision patch failed", "{collision}", map[string]string{"CollisionFalse": "false", "CollisionString": `"true"`}[name])
 		}
-		f.patchPath(name+": record patch failed", "{observed,"+key+"}", value)
-		f.observeRefused(f.observeArgs(purpose), "D0001", syncDObsMismatch, name+": a call that is not the bound target and purpose was not refused D0001")
+		f.observeRefused(f.observeArgs(purpose), "D0003", syncDObsNoCollision, name+": a collision record over a capsule that did not freeze a collision was not refused D0003")
+		return
+	case "AfterObserveOtherAgent":
+		a := f.observeArgs(purpose)
+		a.agent = f.agent + ".other"
+		f.observeRefused(a, "D0001", syncDObsNotOpened, name+": another target after an observe was not refused D0001")
+		return
+	case "AfterObserveSourcePurpose", "AfterObserveTargetOnly", "SourceAfterObserveOrdinary":
+		// The call's purpose is checked against the bound mode before the
+		// record is read (A82, A90).
+		call := map[string][2]string{"AfterObserveSourcePurpose": {"source", syncDObsMismatchIn},
+			"AfterObserveTargetOnly": {"target_only", syncDObsTargetOnly}, "SourceAfterObserveOrdinary": {"ordinary", syncDObsMismatchSrc}}[name]
+		f.observeRefused(f.observeArgs(call[0]), "D0001", call[1], name+": another purpose after an observe was not refused D0001")
 		return
 	case "RecordInInitialPhase":
 		f.patch(name+": phase patch failed", `{"phase":"initial"}`)
@@ -147,10 +194,10 @@ func syncDObserveRecordLeaves(f syncDBindingFixture, name string) {
 		f.patchPath(name+": record patch failed", "{observed}", map[string]string{"RecordNotObject": `"collision"`, "RecordNull": "null"}[name])
 	case "RecordExtraKey":
 		f.patchPath(name+": record patch failed", "{observed,extra}", `"x"`)
-	case "RecordMissingRealm":
-		f.patchRemove(name+": record key removal failed", "{observed,realm}")
-	case "RecordStatusMissing":
-		f.patchRemove(name+": record key removal failed", "{observed,status}")
+	case "RecordMissingRealm", "RecordMissingAgent", "RecordMissingPurpose", "RecordStatusMissing":
+		key := map[string]string{"RecordMissingRealm": "realm", "RecordMissingAgent": "agent", "RecordMissingPurpose": "purpose",
+			"RecordStatusMissing": "status"}[name]
+		f.patchRemove(name+": record key removal failed", "{observed,"+key+"}")
 	default:
 		patch := map[string][2]string{
 			"RecordRealmNumber": {"realm", "5"}, "RecordRealmNull": {"realm", "null"}, "RecordAgentNumber": {"agent", "5"},
@@ -309,5 +356,4 @@ func syncDObserveCapsuleLeaves(f syncDBindingFixture, name string) {
 		return
 	}
 	f.observeRefused(f.observeArgs(purpose), "D0003", tc.message, name+": a capsule member outside its writer's shape was not refused D0003")
-	f.expectUnobserved(name)
 }

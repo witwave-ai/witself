@@ -1077,10 +1077,15 @@ BEGIN
     IF c->>'phase' IS DISTINCT FROM 'initial' AND c->>'phase' IS DISTINCT FROM 'observed' THEN
         RAISE EXCEPTION 'sync admission denied: observe phase closed' USING ERRCODE = 'D0001';
     END IF;
-    -- A82, A85 (3): T is bound once. The record is read back only in the
-    -- exact shape this routine writes, beside the phase `observed`, else
-    -- D0003; the same T and purpose again is answered from it, with no lock
-    -- and no write; another purpose is D0001.
+    -- A82, A85 (3), A90: T is bound once. The call was checked against the
+    -- opening above (its purpose against the bound mode, its target against
+    -- the opened one: D0001, before the record is read). The record is then
+    -- read back only as this routine writes it, else D0003 whatever the call
+    -- asks: beside the phase `observed`, in its exact shape, of the opened
+    -- target, of the one purpose the binding's mode admits, and over a
+    -- capsule that froze a collision. Only then is it compared with the call
+    -- (D0001), and the same T and purpose again is answered from it, with no
+    -- lock and no write.
     bound_observed := c->'observed';
     IF bound_observed IS NOT NULL THEN
         IF c->>'phase' IS DISTINCT FROM 'observed'
@@ -1096,6 +1101,25 @@ BEGIN
            OR (bound_observed->>'status') IS DISTINCT FROM 'collision' THEN
             RAISE EXCEPTION 'sync admission capsule observed corrupt' USING ERRCODE = 'D0003';
         END IF;
+        -- A90: the record is written only for the opened target and for the
+        -- purpose of the binding's mode (`source` for a source binding,
+        -- `ordinary` for an inbound one in this piece); any other is a record
+        -- its writer cannot have written.
+        IF (bound_observed->>'realm') IS DISTINCT FROM (c->>'realm')
+           OR (bound_observed->>'agent') IS DISTINCT FROM (c->>'agent')
+           OR (bound_observed->>'purpose') IS DISTINCT FROM
+              (CASE WHEN mode = 'source' THEN 'source' ELSE 'ordinary' END) THEN
+            RAISE EXCEPTION 'sync admission capsule observed outside opening' USING ERRCODE = 'D0003';
+        END IF;
+        -- A90 (the look's N4): the record says collision only over a capsule
+        -- whose frozen bit (top level, A85 (4)) is the JSON true.
+        IF c->'collision' IS DISTINCT FROM 'true'::jsonb THEN
+            RAISE EXCEPTION 'sync admission capsule observed without collision' USING ERRCODE = 'D0003';
+        END IF;
+        -- A82: another target or purpose than the record's is the caller's.
+        -- In this piece no call reaches this (the checks above make the call's
+        -- target and purpose the record's); it stays for the piece that admits
+        -- a second purpose in one mode (A84).
         IF (bound_observed->>'realm') IS DISTINCT FROM realm
            OR (bound_observed->>'agent') IS DISTINCT FROM agent
            OR (bound_observed->>'purpose') IS DISTINCT FROM purpose THEN
@@ -1147,14 +1171,28 @@ BEGIN
         END IF;
     END IF;
     -- L4 (A85 (1)): the live agent, then its preference row, on the collision
-    -- path too. The agent's row is re-read under the lock, so a target that
-    -- stopped being live while this call waited for it is refused.
+    -- path too. The contract's L4 locks the joined live, in-scope agent
+    -- "FOR UPDATE OF the agent": the realm's row is joined, not held.
     PERFORM 1 FROM @app@.agents AS g
      JOIN @app@.realms AS r ON r.id = g.realm_id
      WHERE g.id = agent AND g.realm_id = realm AND r.account_id = account
        AND g.deleted_at IS NULL AND r.deleted_at IS NULL
      FOR UPDATE OF g;
     IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied: observe target not live' USING ERRCODE = 'D0001';
+    END IF;
+    -- A90, the contract's section 4 ("All reads following a possibly blocking
+    -- lock use a subsequent SQL command ...; never a single lock-and-select
+    -- snapshot"; L4: "Recheck account/realm/agent, life/revocation"): the
+    -- statement above may have waited for the agent's row, and a wait
+    -- re-reads only the locked row; the joined realm stays as it was before
+    -- the wait. A statement of its own reads the target again.
+    IF NOT EXISTS (
+        SELECT FROM @app@.agents AS tg
+        JOIN @app@.realms AS tr ON tr.id = tg.realm_id
+        WHERE tg.id = agent AND tg.realm_id = realm AND tr.account_id = account
+          AND tg.deleted_at IS NULL AND tr.deleted_at IS NULL
+    ) THEN
         RAISE EXCEPTION 'sync admission denied: observe target not live' USING ERRCODE = 'D0001';
     END IF;
     PERFORM 1 FROM @app@.agent_dashboard_preferences AS p

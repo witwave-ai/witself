@@ -14,9 +14,10 @@ import (
 // NOWAIT, FOR NO KEY UPDATE NOWAIT, FOR SHARE NOWAIT and FOR KEY SHARE NOWAIT
 // while the caller's transaction is open, which pins the lock's mode, and
 // again after the caller committed, when every request is granted; rows that
-// differ from a locked one in a single key are granted throughout. Two race
-// leaves show the agent's row re-read under its lock. No leaf waits on a
-// sleep: a wait is a bounded poll of pg_locks.
+// differ from a locked one in a single key are granted throughout. The race
+// leaves change the target by a direct write while the call waits for the
+// agent's row, and show the target read again after the lock (A90). No leaf
+// waits on a sleep: a wait is a bounded poll of pg_locks.
 
 const syncDObserveLockPaths = `
 TestSyncDAdmissionSQL/Observe/Locks/Source
@@ -25,7 +26,12 @@ TestSyncDAdmissionSQL/Observe/Locks/InboundOriginalFirst
 TestSyncDAdmissionSQL/Observe/Locks/InboundIssuerFirst
 TestSyncDAdmissionSQL/Observe/Locks/InboundSameMarker
 TestSyncDAdmissionSQL/Observe/Race/AgentDeleted
-TestSyncDAdmissionSQL/Observe/Race/AgentMoved`
+TestSyncDAdmissionSQL/Observe/Race/AgentMoved
+TestSyncDAdmissionSQL/Observe/Race/RealmDeleted
+TestSyncDAdmissionSQL/Observe/Race/RealmDeletedPreferenceHeld
+TestSyncDAdmissionSQL/Observe/Race/RealmMoved
+TestSyncDAdmissionSQL/Observe/Race/Unchanged
+TestSyncDAdmissionSQL/Observe/Race/Touched`
 
 const (
 	syncDObserveSourceOp = "12121212121212121212121212121212"
@@ -101,8 +107,11 @@ var (
 	syncDObservePrefRow   = syncDObserveRow{"preference", "agent_dashboard_preferences", "agent_id=$1 || '.agent'"}
 	syncDObserveVerifyRow = syncDObserveRow{"verifier", "sync_verifier_history",
 		"account_id=$1 AND issuer_id='fixture-issuer' AND authority_stream='fixture-stream' AND signing_key_id='fixture-key'"}
-	// Rows that differ from a locked one in one key; none may be locked.
+	// Rows that differ from a locked one in one key, and the target's realm,
+	// which L4 joins but does not lock ("FOR UPDATE OF the agent"); none may be
+	// locked.
 	syncDObserveDecoys = []syncDObserveRow{
+		{"realm", "realms", "id=$1 || '.realm'"},
 		{"second agent", "agents", "id=$1 || '.agent.second'"},
 		{"second preference", "agent_dashboard_preferences", "agent_id=$1 || '.agent.second'"},
 		{"other-issuer verifier", "sync_verifier_history", "account_id=$1 AND issuer_id='other-issuer'"},
@@ -168,7 +177,8 @@ func syncDObserveLockLeaves(t *testing.T, db *sql.DB, leaf func(*testing.T, stri
 		}
 	})
 	t.Run("Race", func(t *testing.T) {
-		for _, name := range []string{"AgentDeleted", "AgentMoved"} {
+		for _, name := range []string{"AgentDeleted", "AgentMoved", "RealmDeleted", "RealmDeletedPreferenceHeld", "RealmMoved",
+			"Unchanged", "Touched"} {
 			leaf(t, name, func(t *testing.T) { syncDObserveRaceLeaf(t, db, name) })
 		}
 	})
@@ -295,10 +305,17 @@ func syncDObserveWaiting(ctx context.Context, t *testing.T, db *sql.DB, pid int,
 	}
 }
 
-// syncDObserveRaceLeaf: a second session changes the opened agent's row and
-// holds it; the caller's observe passes sync_d_preflight on the committed row,
-// waits at the agent's lock, and after the change commits re-reads the row
-// under the lock and refuses a target that is no longer the live opened one.
+// syncDObserveRaceLeaf (A90): a second session holds the opened agent's row;
+// the caller's observe passes sync_d_preflight on the committed rows and waits
+// at the agent's lock; while it waits, the second session writes the target
+// directly and commits. A target that is no longer the live opened one is
+// refused D0001 at the target; in RealmDeletedPreferenceHeld a third session
+// holds the preference row (the lock after the agent's) and the refused call
+// must never wait for it, which pins the recheck before that lock. A target
+// that is still live is answered and recorded. The realm's change is the case
+// a single lock-and-select statement cannot see: a wait re-reads only the
+// locked row. (No row is probed after a refusal: the routine's exception block
+// is a subtransaction, so a refusal releases every row it locked.)
 func syncDObserveRaceLeaf(t *testing.T, db *sql.DB, name string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -312,14 +329,17 @@ func syncDObserveRaceLeaf(t *testing.T, db *sql.DB, name string) {
 	changer, err := db.BeginTx(ctx, nil)
 	syncDAssert(t, err == nil, site+": changer transaction did not begin")
 	defer func() { _ = changer.Rollback() }()
-	g := syncDBindingFixture{t: t, tx: changer, account: account}
-	g.observeToggleOriginal(false, site+": changer original right off failed")
-	if name == "AgentDeleted" {
-		g.exec(site+": agent delete failed", "UPDATE agents SET deleted_at=now() WHERE id=$1", f.agent)
-	} else {
-		g.exec(site+": other realm insert failed", "INSERT INTO realms (id,account_id,name) VALUES ($1,$2,$1)", f.realm+".moved", account)
-		g.exec(site+": agent preference delete failed", "DELETE FROM agent_dashboard_preferences WHERE agent_id=$1", f.agent)
-		g.exec(site+": agent move failed", "UPDATE agents SET realm_id=$2 WHERE id=$1", f.agent, f.realm+".moved")
+	var locked int
+	err = changer.QueryRowContext(ctx, "SELECT count(*) FROM (SELECT 1 FROM agents WHERE id=$1 FOR UPDATE) AS h", f.agent).Scan(&locked)
+	syncDAssert(t, err == nil && locked == 1, site+": the changer did not hold the agent's row")
+	holderPid := 0
+	if name == "RealmDeletedPreferenceHeld" {
+		prefHolder, err := db.BeginTx(ctx, nil)
+		syncDAssert(t, err == nil, site+": preference holder transaction did not begin")
+		defer func() { _ = prefHolder.Rollback() }()
+		err = prefHolder.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM (SELECT 1 FROM agent_dashboard_preferences
+			WHERE agent_id=$1 FOR UPDATE) AS h`, f.agent).Scan(&holderPid)
+		syncDAssert(t, err == nil && holderPid != 0, site+": the preference holder did not hold the preference row")
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -327,12 +347,69 @@ func syncDObserveRaceLeaf(t *testing.T, db *sql.DB, name string) {
 		done <- err
 	}()
 	syncDObserveWaiting(ctx, t, db, f.pid, done, site)
+	g := syncDBindingFixture{t: t, tx: changer, account: account, realm: f.realm, agent: f.agent}
+	g.observeToggleOriginal(false, site+": changer original right off failed")
+	switch name {
+	case "AgentDeleted":
+		g.exec(site+": agent delete failed", "UPDATE agents SET deleted_at=now() WHERE id=$1", f.agent)
+	case "AgentMoved":
+		g.exec(site+": other realm insert failed", "INSERT INTO realms (id,account_id,name) VALUES ($1,$2,$1)", f.realm+".moved", account)
+		g.exec(site+": agent preference delete failed", "DELETE FROM agent_dashboard_preferences WHERE agent_id=$1", f.agent)
+		g.exec(site+": agent move failed", "UPDATE agents SET realm_id=$2 WHERE id=$1", f.agent, f.realm+".moved")
+	case "RealmDeleted", "RealmDeletedPreferenceHeld":
+		// A second live realm of the account stays, so only the target's own
+		// realm decides.
+		g.exec(site+": second realm insert failed", "INSERT INTO realms (id,account_id,name) VALUES ($1,$2,$1)", f.realm+".second", account)
+		g.exec(site+": realm delete failed", `UPDATE realms SET deleted_at=now(), email_route_state='retired',
+			email_route_generation=2, email_route_operation_id='fixture-delete' WHERE id=$1`, f.realm)
+	case "RealmMoved":
+		// The realm goes to another account; its preference rows reference
+		// it by (account, realm), so they go first.
+		peer := g.peer(site + " peer")
+		peer.observeToggleOriginal(false, site+": peer original right off failed")
+		g.exec(site+": realm preferences delete failed", "DELETE FROM agent_dashboard_preferences WHERE realm_id=$1", f.realm)
+		g.exec(site+": realm move failed", "UPDATE realms SET account_id=$2 WHERE id=$1", f.realm, peer.account)
+		peer.observeToggleOriginal(true, site+": peer original right on failed")
+	case "Touched":
+		// Both rows get a new version that is still the live opened target.
+		g.exec(site+": agent touch failed", "UPDATE agents SET name=name || '.touched' WHERE id=$1", f.agent)
+		g.exec(site+": realm touch failed", "UPDATE realms SET name=name || '.touched' WHERE id=$1", f.realm)
+	}
+	g.observeToggleOriginal(true, site+": changer original right on failed")
 	syncDAssert(t, changer.Commit() == nil, site+": the change did not commit")
-	select {
-	case err := <-done:
-		code, text := syncDObserveError(err)
-		syncDAssert(t, code == "D0001" && text == syncDObsNotLive, site+": a target changed while the call waited for it was not refused as not live")
-	case <-ctx.Done():
-		t.Fatal(site + ": the call did not return after the change committed")
+	observed := syncDObserveRaceOutcome(ctx, t, db, f.pid, holderPid, done, site)
+	if name == "Unchanged" || name == "Touched" {
+		syncDAssert(t, observed == nil, site+": a target still live after the wait was not answered collision")
+		f.expectObserved("ordinary", site)
+		return
+	}
+	code, text := syncDObserveError(observed)
+	syncDAssert(t, code == "D0001" && text == syncDObsNotLive, site+": a target changed while the call waited for it was not refused as not live")
+}
+
+// syncDObserveRaceOutcome returns the caller's answer once the change has
+// committed. With a holder's backend, it fails as soon as the caller waits for
+// a lock that backend holds (a row lock's wait is on the holder's transaction).
+func syncDObserveRaceOutcome(ctx context.Context, t *testing.T, db *sql.DB, pid, holderPid int, done <-chan error, site string) error {
+	t.Helper()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			t.Fatal(site + ": the call did not return after the change committed")
+		case <-tick.C:
+			if holderPid == 0 {
+				continue
+			}
+			var waits bool
+			err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM pg_locks AS w JOIN pg_locks AS h
+				ON h.locktype = 'transactionid' AND h.transactionid = w.transactionid AND h.granted AND h.pid = $2
+				WHERE w.pid = $1 AND w.locktype = 'transactionid' AND NOT w.granted)`, pid, holderPid).Scan(&waits)
+			syncDAssert(t, err == nil, site+": lock lookup failed")
+			syncDAssert(t, !waits, site+": an observe refused at its target waited for the preference row")
+		}
 	}
 }

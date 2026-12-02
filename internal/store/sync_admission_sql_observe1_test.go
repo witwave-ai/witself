@@ -37,7 +37,8 @@ const (
 	syncDObsPhaseCorrupt = "sync admission capsule phase corrupt"
 	syncDObsPhaseClosed  = "sync admission denied: observe phase closed"
 	syncDObsRecord       = "sync admission capsule observed corrupt"
-	syncDObsMismatch     = "sync admission denied: observe target mismatch"
+	syncDObsOutside      = "sync admission capsule observed outside opening"
+	syncDObsNoCollision  = "sync admission capsule observed without collision"
 	syncDObsIncoming     = "sync admission capsule incoming corrupt"
 	syncDObsCollision    = "sync admission capsule collision corrupt"
 	syncDObsIssuer       = "sync admission capsule issuer corrupt"
@@ -106,7 +107,9 @@ func (f syncDBindingFixture) observeCollision(a syncDObserveArgs, fatal string) 
 }
 
 // observeRefused runs the call inside a savepoint and requires the exact
-// SQLSTATE and message; the binding after it is the binding before it.
+// SQLSTATE and message; the binding after it is the binding before it. A
+// refused statement leaves nothing of its own, so no read of the binding after
+// the rollback is asserted: it could not fail (A88; A90 on the look's N1).
 func (f syncDBindingFixture) observeRefused(a syncDObserveArgs, state, message, fatal string) {
 	f.t.Helper()
 	f.exec(fatal+": probe savepoint failed", "SAVEPOINT sync_d_observe_probe")
@@ -155,15 +158,6 @@ func (f syncDBindingFixture) expectObserved(purpose, fatal string) {
 	syncDAssert(f.t, present && exact, f.text(fatal+": the observed record is not exactly the expected literal"))
 	present, exact = f.capsuleKey("phase", `"observed"`, fatal)
 	syncDAssert(f.t, present && exact, f.text(fatal+": the phase is not observed"))
-}
-
-// expectUnobserved requires the binding to carry no record and phase initial.
-func (f syncDBindingFixture) expectUnobserved(fatal string) {
-	f.t.Helper()
-	present, _ := f.capsuleKey("observed", "{}", fatal)
-	syncDAssert(f.t, !present, f.text(fatal+": a refused observe left a record"))
-	present, exact := f.capsuleKey("phase", `"initial"`, fatal)
-	syncDAssert(f.t, present && exact, f.text(fatal+": a refused observe moved the phase"))
 }
 
 // patchRemove removes one capsule member by path.
@@ -345,7 +339,6 @@ func syncDObserveBaseLeaves(f syncDBindingFixture, name string) {
 	case "TargetOnlyRefused", "TargetOnlyNoCollisionRefused":
 		f.observeOpen("inbound", name == "TargetOnlyRefused", name)
 		f.observeRefused(f.observeArgs("target_only"), "D0001", syncDObsTargetOnly, name+": the purpose target_only was answered by this piece")
-		f.expectUnobserved(name)
 	case "InboundNoInspect", "InboundNoNew":
 		ordinary()
 		f.capability(map[string]string{"InboundNoInspect": "preferences.d.inspect", "InboundNoNew": "preferences.d.new"}[name])
@@ -375,7 +368,6 @@ func syncDObserveBaseLeaves(f syncDBindingFixture, name string) {
 			f.observeToggleOriginal(true, name+": original right on failed")
 		}
 		f.observeRefused(a, "D0001", syncDObsNotOpened, name+": a target other than the opened one was not refused")
-		f.expectUnobserved(name)
 	case "PhaseStaged", "PhaseReserved", "PhaseDone":
 		ordinary()
 		phase := strings.ToLower(strings.TrimPrefix(name, "Phase"))
@@ -398,7 +390,6 @@ func syncDObserveBaseLeaves(f syncDBindingFixture, name string) {
 		}
 		f.observeOpen(mode, false, name)
 		f.observeRefused(f.observeArgs(purpose), "D0001", syncDObsNoPrior, name+": a non-collision was answered by this piece")
-		f.expectUnobserved(name)
 	case "RealmDeletedPreflight", "AgentDeletedPreflight", "RealmMovedPreflight":
 		// The opened target stops being live (or of this account) inside the
 		// binding: sync_d_preflight, called by sync_d_require, refuses it
