@@ -78,7 +78,7 @@ function goLine(name) {
   return found[0].slice(`override ${name} = `.length);
 }
 assert.equal(goLine('CHECK_GO_STREAM'), '$(MAKE) check-localcell-stream', 'the Go phase must start with the stream target');
-assert.match(goLine('CHECK_GO_RACE'), /; exec go test \.\/\.\.\. -race -shuffle=on -timeout=\$\(STORE_TEST_TIMEOUT\) -covermode=atomic -coverprofile="\$\$coverage_dir\/coverage\.out" -exec "\\"\$\$coverage_dir\/storetest\\" -converter \\"\$\$converter\\"";/,
+assert.match(goLine('CHECK_GO_RACE'), /; exec go test \.\/\.\.\. -race -shuffle=on -timeout=\$\(STORE_TEST_TIMEOUT\) -covermode=atomic -coverprofile="\$\$coverage_dir\/coverage\.out" -exec "\\"\$\$coverage_dir\/storetest\\" -converter \\"\$\$converter\\" -workers \\"\$\(STORE_TEST_WORKERS\)\\"\$\$allocation_args";/,
   'stream check must immediately precede the full race suite');
 const goPhase = ['+$(CHECK_GO_STREAM)', '$(CHECK_GO_RACE)'];
 assert.deepEqual(recipe('check-go-phase'), goPhase, 'the private target must hold exactly the Go phase');

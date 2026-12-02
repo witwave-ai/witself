@@ -18,7 +18,11 @@ func TestStoreRunnerGateContract(t *testing.T) {
 	const assignment = "override CHECK_GO_RACE = "
 	var recipe string
 	var assignments int
+	var workerDefaults int
 	for _, line := range strings.Split(strings.ReplaceAll(string(makefile), "\r\n", "\n"), "\n") {
+		if line == "STORE_TEST_WORKERS ?= 1" {
+			workerDefaults++
+		}
 		if value, ok := strings.CutPrefix(line, assignment); ok {
 			recipe = value
 			assignments++
@@ -26,6 +30,9 @@ func TestStoreRunnerGateContract(t *testing.T) {
 	}
 	if assignments != 1 || strings.Count(recipe, "go test ./...") != 1 {
 		t.Fatal("CHECK_GO_RACE must contain exactly one root go test")
+	}
+	if workerDefaults != 1 {
+		t.Fatal("STORE_TEST_WORKERS must default to 1")
 	}
 	_, command, _ := strings.Cut(recipe, "exec go test ./...")
 	command, _, _ = strings.Cut(command, ";")
@@ -37,8 +44,29 @@ func TestStoreRunnerGateContract(t *testing.T) {
 		t.Fatal("CHECK_GO_RACE must build and run storetest with -exec")
 	}
 	if !strings.Contains(recipe, `converter=$$(go tool -n test2json`) ||
-		!strings.Contains(command, ` -converter \"$$converter\""`) {
+		!strings.Contains(command, ` -converter \"$$converter\"`) {
 		t.Fatal("CHECK_GO_RACE must resolve and pass -converter")
+	}
+	build := strings.Index(recipe, `go build -o "$$coverage_dir/storealloc" ./internal/tools/storealloc`)
+	if build < 0 {
+		t.Fatal("CHECK_GO_RACE must build storealloc in the temporary directory")
+	}
+	create := strings.Index(recipe, `"$$coverage_dir/storealloc" create -dir "$$coverage_dir" -workers "$(STORE_TEST_WORKERS)" || exit $$?;`)
+	if create <= build || create >= strings.Index(recipe, "exec go test") {
+		t.Fatal("CHECK_GO_RACE must create the allocation before go test")
+	}
+	if !strings.Contains(command, ` -workers \"$(STORE_TEST_WORKERS)\"`) {
+		t.Fatal("CHECK_GO_RACE must pass -workers to storetest")
+	}
+	if !strings.Contains(recipe, `if [[ -f $$coverage_dir/allocation ]]; then allocation_args=" -allocation \"$$coverage_dir/allocation\""; fi;`) ||
+		!strings.HasSuffix(command, `$$allocation_args"`) {
+		t.Fatal("CHECK_GO_RACE must pass -allocation when the file exists")
+	}
+	drop := strings.Index(recipe, `"$$coverage_dir/storealloc" drop -dir "$$coverage_dir"`)
+	if drop < 0 || drop >= strings.Index(recipe, `rm -rf -- "$$coverage_dir"`) ||
+		!strings.Contains(recipe, `trap finish EXIT;`) ||
+		!strings.Contains(recipe, `wait "$$!"; fi; cleanup; reraise "$$1";`) {
+		t.Fatal("CHECK_GO_RACE must drop the allocation after waiting and before removing the temporary directory")
 	}
 	if !strings.Contains(recipe, `export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; exec go test`) {
 		t.Fatal("CHECK_GO_RACE must set WITSELF_STORE_TEST_LEDGER for go test")

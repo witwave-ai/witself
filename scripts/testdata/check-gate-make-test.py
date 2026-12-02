@@ -27,19 +27,34 @@ STANDINS = {'check-docs': 'docs', 'check-cell-secrets': 'cell-secrets',
             'check-postgres-backup-image': 'backup-image', 'check-go-mod-tidy': 'tidy',
             'check-localcell-stream': 'stream', 'govulncheck': 'govulncheck', 'check-infra': 'infra'}
 TODAY = ['\t$(MAKE) check-localcell-stream',
-         '\texec bash -c \'coverage_dir=; cleanup() { [[ -z $$coverage_dir ]] || rm -rf -- "$$coverage_dir"; }; '
-         'interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; '
-         'trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; '
+         "\texec bash -c 'coverage_dir=; "
+         'cleanup() { if [[ -z $$coverage_dir ]]; then return 0; fi; '
+         'if [[ -x $$coverage_dir/storealloc ]] && ! (trap "" INT TERM; exec "$$coverage_dir/storealloc" drop -dir "$$coverage_dir"); '
+         'then printf "store-allocation: cleanup kept %s\\n" "$$coverage_dir" >&2; return 1; fi; '
+         'rm -rf -- "$$coverage_dir"; return 0; }; '
+         'reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; }; '
+         'finish() { status=$$?; trap - EXIT; '
+         'interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; '
+         'cleanup || { if [[ $$status -eq 0 ]]; then status=1; fi; }; '
+         'if [[ -n $$interruption ]]; then reraise "$$interruption"; fi; exit "$$status"; }; '
+         'interrupted() { trap - EXIT; trap "" INT TERM; '
+         'if [[ -n $$! ]]; then if [[ $$(jobs -p) == "$$!" ]]; then kill -s INT -- "-$$!" 2>/dev/null; fi; wait "$$!"; fi; cleanup; reraise "$$1"; }; '
+         'trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; '
          'coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; '
-         '{ trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 '
+         'set -m; { trap - INT QUIT; '
+         'go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 '
          '|| { printf "%s\\n" "store-runner: FAIL build failed" >&2; exit 1; }; '
+         'go build -o "$$coverage_dir/storealloc" ./internal/tools/storealloc >/dev/null 2>&1 '
+         '|| { printf "%s\\n" "store-allocation: FAIL build failed" >&2; exit 1; }; '
          'converter=$$(go tool -n test2json 2>/dev/null); '
          'if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; '
          'then printf "%s\\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; '
+         '"$$coverage_dir/storealloc" create -dir "$$coverage_dir" -workers "$(STORE_TEST_WORKERS)" || exit $$?; '
+         'allocation_args=; if [[ -f $$coverage_dir/allocation ]]; then allocation_args=" -allocation \\"$$coverage_dir/allocation\\""; fi; '
          'export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; '
          'exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic '
          '-coverprofile="$$coverage_dir/coverage.out" '
-         '-exec "\\"$$coverage_dir/storetest\\" -converter \\"$$converter\\""; } <&0 & wait "$$!" || exit $$?; '
+         '-exec "\\"$$coverage_dir/storetest\\" -converter \\"$$converter\\" -workers \\"$(STORE_TEST_WORKERS)\\"$$allocation_args"; } <&0 & set +m; wait "$$!" || exit $$?; '
          'bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"\'',
          '\t$(MAKE) check-infra']
 TRACES = ('CHECK_GATE_', 'CHECK_GO_', 'check-go-phase', 'check-gate.py')
@@ -64,6 +79,8 @@ case ${0##*/} in
     'vet -tags signup_b2_acceptance ./cmd/witself/') name=vet-tagged ;;
     'build ./...') name=build ;;
     'build -o '*'/storetest ./internal/tools/storetest') exit 0 ;;
+    'build -o '*'/storealloc ./internal/tools/storealloc')
+      printf '#!/bin/sh\nexit 0\n' >"$3"; chmod +x "$3"; exit $? ;;
     'tool -n test2json') printf '%s\n' "$0"; exit 0 ;;
     'test ./... -race -shuffle=on -timeout='*' -covermode=atomic -coverprofile='*) name=race ;;
     'test ./internal/store -run ^TestImportPeakMemory$ '*) name=proof-import ;;
@@ -205,6 +222,8 @@ class Harness:
         self.standin.chmod(0o755)
         shutil.copy2(ROOT / 'scripts' / 'check-gate.py', self.tree / 'scripts' / 'check-gate.py')
         lines = (ROOT / 'Makefile').read_text(encoding='utf-8').replace('\r\n', '\n').split('\n')
+        if lines.count('STORE_TEST_WORKERS ?= 1') != 1:
+            raise Failure('STORE_TEST_WORKERS must default to 1')
         static = static_scripts(lines)
         scripts = {'check-conflict-markers': 'conflict-markers', 'test-conflict-markers': 'test-conflict-markers'}
         scripts.update((name, name) for name in static)
@@ -231,7 +250,7 @@ class Harness:
         (Path(fake) / 'uname').write_text('#!/bin/sh\nprintf "Darwin\\n"\n')
         (Path(fake) / 'uname').chmod(0o755)
         self.not_linux = os.pathsep.join([fake, self.path])
-        tools = {tool: shutil.which(tool, path=real_path) for tool in ('bash', 'make', 'mktemp', 'rm', 'sleep', 'uname')}
+        tools = {tool: shutil.which(tool, path=real_path) for tool in ('bash', 'chmod', 'make', 'mktemp', 'rm', 'sleep', 'uname')}
         if None in tools.values():
             raise Failure('a tool the stand-ins need is missing')
         self.make4 = make_major(tools['make']) >= 4
