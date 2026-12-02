@@ -276,6 +276,15 @@ jobs:
   localcell-unix:
     needs: changes
     if: needs.changes.outputs.application == 'true'
+    # A run's two arm64 macOS jobs (this job's macos-arm64 row and the provider
+    # integration's) take turns: GitHub's arm64 macOS pool has handed a run one
+    # runner at a time, and a job that waits in the runner queue for about
+    # fifteen minutes is cancelled unacquired, which fails a required check
+    # with nothing run. A job that waits for its turn in a concurrency group is
+    # not in that queue. Every other row has a group of its own.
+    concurrency:
+      group: ${{ matrix.platform == 'macos-arm64' && format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) || format('localcell-unix-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.platform) }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -888,6 +897,11 @@ jobs:
     name: provider integration / ${{ matrix.target }}
     needs: changes
     if: needs.changes.outputs.application == 'true'
+    # The macos-arm64 row takes turns with the Local Cell job's arm64 row (see
+    # localcell-unix); every other row has a group of its own.
+    concurrency:
+      group: ${{ matrix.target == 'macos-arm64' && format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) || format('provider-integration-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.target) }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

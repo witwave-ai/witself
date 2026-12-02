@@ -1672,6 +1672,22 @@ function assertWorkflowContracts(sources) {
   // Style and strict audit of the rendered formulae do not depend on the processor; the job stays on
   // macOS, on the pinned pool that hands out runners (the floating arm64 label left it unacquired).
   assert.equal(ci.jobs['homebrew-formula-full']['runs-on'], 'macos-15-intel', 'homebrew-formula-full: Homebrew audit runs on pinned Intel macOS');
+  // A run's two arm64 macOS jobs take turns in one concurrency group (a wait for a turn is not a wait in the
+  // runner queue, where an unacquired job is cancelled); every other matrix row keeps a group of its own.
+  const arm64Turn = "format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt)";
+  assert.deepEqual(ci.jobs['localcell-unix'].concurrency, {
+    group: `\${{ matrix.platform == 'macos-arm64' && ${arm64Turn} || format('localcell-unix-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.platform) }}`,
+    'cancel-in-progress': false,
+  }, 'localcell-unix: the arm64 macOS row takes turns with the provider row; other rows are not serialized');
+  assert.deepEqual(ci.jobs['provider-integration-contract'].concurrency, {
+    group: `\${{ matrix.target == 'macos-arm64' && ${arm64Turn} || format('provider-integration-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.target) }}`,
+    'cancel-in-progress': false,
+  }, 'provider-integration-contract: the arm64 macOS row takes turns with the Local Cell row; other rows are not serialized');
+  for (const [id, job] of Object.entries(ci.jobs)) {
+    if (id !== 'localcell-unix' && id !== 'provider-integration-contract') {
+      assert.equal(job.concurrency, undefined, `${id}: only the two jobs with an arm64 macOS row declare a job concurrency group`);
+    }
+  }
   assert.deepEqual(ci.jobs['provider-integration-contract'].strategy.matrix.include, [
     {target: 'linux-x64', runner: 'ubuntu-24.04'},
     {target: 'linux-arm64', runner: 'ubuntu-24.04-arm'},
@@ -1954,6 +1970,14 @@ const mutations = [
   ['Unix architecture runs on the wrong runner', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.find(row => row.platform === 'macos-arm64').runner = 'macos-15-intel'; }],
   ['Homebrew audit returns to the floating macOS label', data => { data['ci.yml'].jobs['homebrew-formula-full']['runs-on'] = 'macos-latest'; }],
   ['Homebrew audit leaves macOS', data => { data['ci.yml'].jobs['homebrew-formula-full']['runs-on'] = 'ubuntu-24.04'; }],
+  ['arm64 Local Cell row leaves the macOS turn', data => { delete data['ci.yml'].jobs['localcell-unix'].concurrency; }],
+  ['arm64 provider row leaves the macOS turn', data => { delete data['ci.yml'].jobs['provider-integration-contract'].concurrency; }],
+  ['arm64 macOS rows wait in different groups', data => { const c = data['ci.yml'].jobs['provider-integration-contract'].concurrency; c.group = c.group.replace("'macos-arm64-{0}-{1}'", "'macos-arm64-provider-{0}-{1}'"); }],
+  ['arm64 macOS turn is shared across attempts of a run', data => { for (const id of ['localcell-unix', 'provider-integration-contract']) { const c = data['ci.yml'].jobs[id].concurrency; c.group = c.group.replace("format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt)", "format('macos-arm64-{0}', github.run_id)"); } }],
+  ['every Local Cell row waits in the arm64 macOS turn', data => { data['ci.yml'].jobs['localcell-unix'].concurrency.group = "${{ format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) }}"; }],
+  ['every provider row waits in the arm64 macOS turn', data => { data['ci.yml'].jobs['provider-integration-contract'].concurrency.group = "${{ format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) }}"; }],
+  ['arm64 macOS turn cancels the job that is running', data => { data['ci.yml'].jobs['localcell-unix'].concurrency['cancel-in-progress'] = true; }],
+  ['another job joins the arm64 macOS turn', data => { data['ci.yml'].jobs['go-rest'].concurrency = {group: "${{ format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) }}", 'cancel-in-progress': false}; }],
   ['Unix matrix cancels remaining native rows', data => { data['ci.yml'].jobs['localcell-unix'].strategy['fail-fast'] = true; }],
   ['Unix job always runs', data => { data['ci.yml'].jobs['localcell-unix'].if = 'always()'; }],
   ...[
