@@ -116,7 +116,9 @@ func releasedCheckpointCommand(t *testing.T, captured *[]byte) (func(int, ...str
 		defer cancel()
 		cmd := exec.CommandContext(bounded, cli, args...)
 		cmd.Env, cmd.Stdout, cmd.Stderr = append(os.Environ(), homes...), &stdout, &stderr
+		started := time.Now()
 		code, err := 0, cmd.Run()
+		took := time.Since(started)
 		*captured = append(append(*captured, stdout.Bytes()...), stderr.Bytes()...)
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
@@ -125,6 +127,9 @@ func releasedCheckpointCommand(t *testing.T, captured *[]byte) (func(int, ...str
 			t.Fatal("cannot run the released checkpoint command")
 		}
 		if code != want {
+			// Closed words only (see checkpointCommandClass): which refusal it
+			// was, for a failure that only a hosted runner shows.
+			t.Logf("released checkpoint command class: %s", checkpointCommandClass(code, took, stdout.Bytes(), stderr.Len()))
 			t.Fatal("the released checkpoint command exit code differs")
 		}
 		if len(args) < 2 || args[1] != "checkpoint" {
