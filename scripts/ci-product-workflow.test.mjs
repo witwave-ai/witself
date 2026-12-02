@@ -1669,6 +1669,9 @@ function assertWorkflowContracts(sources) {
       assert.equal(expression(job.if), "needs.changes.outputs.application == 'true'", `${id}: positive application classification only`);
     }
   }
+  // Style and strict audit of the rendered formulae do not depend on the processor; the job stays on
+  // macOS, on the pinned pool that hands out runners (the floating arm64 label left it unacquired).
+  assert.equal(ci.jobs['homebrew-formula-full']['runs-on'], 'macos-15-intel', 'homebrew-formula-full: Homebrew audit runs on pinned Intel macOS');
   assert.deepEqual(ci.jobs['provider-integration-contract'].strategy.matrix.include, [
     {target: 'linux-x64', runner: 'ubuntu-24.04'},
     {target: 'linux-arm64', runner: 'ubuntu-24.04-arm'},
@@ -1949,6 +1952,8 @@ const mutations = [
   ['Linux arm64 matrix row removed', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include = data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.filter(row => row.platform !== 'linux-arm64'); }],
   ['Linux arm64 runs on the x64 runner', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.find(row => row.platform === 'linux-arm64').runner = 'ubuntu-24.04'; }],
   ['Unix architecture runs on the wrong runner', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.find(row => row.platform === 'macos-arm64').runner = 'macos-15-intel'; }],
+  ['Homebrew audit returns to the floating macOS label', data => { data['ci.yml'].jobs['homebrew-formula-full']['runs-on'] = 'macos-latest'; }],
+  ['Homebrew audit leaves macOS', data => { data['ci.yml'].jobs['homebrew-formula-full']['runs-on'] = 'ubuntu-24.04'; }],
   ['Unix matrix cancels remaining native rows', data => { data['ci.yml'].jobs['localcell-unix'].strategy['fail-fast'] = true; }],
   ['Unix job always runs', data => { data['ci.yml'].jobs['localcell-unix'].if = 'always()'; }],
   ...[

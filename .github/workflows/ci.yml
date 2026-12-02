@@ -864,7 +864,11 @@ jobs:
   homebrew-formula-full:
     needs: changes
     if: needs.changes.outputs.application == 'true'
-    runs-on: macos-latest
+    # The rendered formulae are checked by Homebrew's style and strict audit,
+    # which do not depend on the processor. The arm64 macOS pool behind
+    # macos-latest repeatedly handed this job no runner at all, which fails
+    # the required check with nothing run; the Intel pool has no such queue.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
