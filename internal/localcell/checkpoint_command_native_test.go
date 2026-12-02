@@ -130,6 +130,7 @@ func releasedCheckpointCommand(t *testing.T, captured *[]byte) (func(int, ...str
 			// Closed words only (see checkpointCommandClass): which refusal it
 			// was, for a failure that only a hosted runner shows.
 			t.Logf("released checkpoint command class: %s", checkpointCommandClass(code, took, stdout.Bytes(), stderr.Len()))
+			t.Logf("released checkpoint observation class: %s", checkpointCommandObservation(stdout.Bytes()))
 			t.Fatal("the released checkpoint command exit code differs")
 		}
 		if len(args) < 2 || args[1] != "checkpoint" {

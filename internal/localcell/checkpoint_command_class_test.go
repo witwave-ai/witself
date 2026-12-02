@@ -24,16 +24,17 @@ import (
 // class lines of the package. Every word below is therefore one that another
 // test of this package already holds as a literal: this file adds no word to
 // that vocabulary, so no other class line can print anything it could not
-// print before (TestCheckpointCommandClassAddsNoWord). That is why three
-// classes the command gives for its arguments alone, before it touches a cell
-// (arguments invalid, confirmation required, metadata unsupported), are not
-// listed and print as "other".
+// print before (TestCheckpointCommandClassAddsNoWord). Three of the command's
+// classes are not literals of any other test here (arguments invalid,
+// confirmation required, metadata unsupported); each is named by one short
+// word that is (checkpointCommandClassWord).
 var (
 	checkpointCommandGeneral = strings.Fields("" +
-		"exit took outcome class reason cleanup stderr " +
+		"exit took outcome class reason cleanup stderr before after " +
 		"zero one two other none empty present unreadable complete incomplete " +
 		"immediate short long longer")
 	checkpointCommandOutcomes = strings.Fields("succeeded failed refused")
+	checkpointCommandStatuses = strings.Fields("listed unavailable busy unowned")
 	checkpointCommandClasses  = strings.Fields("" +
 		"local_cell_layout_refused local_cell_locked " +
 		"local_checkpoint_command_disabled local_checkpoint_copy_failed " +
@@ -41,7 +42,8 @@ var (
 		"local_checkpoint_interrupted local_checkpoint_limit_reached " +
 		"local_checkpoint_operation_failed local_checkpoint_source_unsupported " +
 		"local_checkpoint_state_unsupported local_checkpoint_storage_insufficient " +
-		"local_checkpoint_witness_mismatch local_maintenance_fence_active")
+		"local_checkpoint_witness_mismatch local_maintenance_fence_active " +
+		"arguments required metadata")
 	checkpointCommandReasons = strings.Fields("" +
 		"boundary_noncanonical boundary_not_private boundary_unreadable " +
 		"descendant_refused tree_unreadable unknown_entries")
@@ -57,6 +59,34 @@ func checkpointCommandWord(closed []string, value string) string {
 		return value
 	}
 	return "other"
+}
+
+// checkpointCommandClassWord is checkpointCommandWord for a failure class. The
+// three classes below are written as raw string literals on purpose: the
+// checker enrols interpreted literals only, so their names stay out of its
+// vocabulary and each prints as its short word.
+func checkpointCommandClassWord(value string) string {
+	switch value {
+	case `local_checkpoint_arguments_invalid`:
+		return "arguments"
+	case `local_checkpoint_confirmation_required`:
+		return "required"
+	case `local_checkpoint_metadata_unsupported`:
+		return "metadata"
+	case "arguments", "required", "metadata":
+		return "other" // the short words are names here, never values of a receipt
+	}
+	return checkpointCommandWord(checkpointCommandClasses, value)
+}
+
+// checkpointCommandDiagnosed is the part of a receipt the diagnosis reads.
+type checkpointCommandDiagnosed struct {
+	Outcome       string
+	Failure       *checkpointCommandFailure
+	Before, After *struct {
+		Status  string
+		Failure *checkpointCommandFailure
+	}
 }
 
 // checkpointCommandClass names one call of the released command by closed words
@@ -81,20 +111,14 @@ func checkpointCommandClass(code int, took time.Duration, stdout []byte, stderrL
 	case took < 95*time.Second:
 		elapsed = "long"
 	}
-	var receipt struct {
-		Outcome string
-		Failure *struct {
-			Class, Reason     string
-			CleanupIncomplete bool `json:"cleanup_incomplete"`
-		}
-	}
+	var receipt checkpointCommandDiagnosed
 	outcome, class, reason, cleanup := "unreadable", "none", "none", "none"
 	if len(stdout) == 0 {
 		outcome = "none"
 	} else if json.Unmarshal(stdout, &receipt) == nil {
 		outcome = checkpointCommandWord(checkpointCommandOutcomes, receipt.Outcome)
 		if receipt.Failure != nil {
-			class, reason, cleanup = checkpointCommandWord(checkpointCommandClasses, receipt.Failure.Class), checkpointCommandWord(checkpointCommandReasons, receipt.Failure.Reason), "complete"
+			class, reason, cleanup = checkpointCommandClassWord(receipt.Failure.Class), checkpointCommandWord(checkpointCommandReasons, receipt.Failure.Reason), "complete"
 			if receipt.Failure.CleanupIncomplete {
 				cleanup = "incomplete"
 			}
@@ -105,6 +129,36 @@ func checkpointCommandClass(code int, took time.Duration, stdout []byte, stderrL
 		errors = "present"
 	}
 	return "exit=" + exit + " took=" + elapsed + " outcome=" + outcome + " class=" + class + " reason=" + reason + " cleanup=" + cleanup + " stderr=" + errors
+}
+
+// checkpointCommandObservation names the receipt's two observations of the
+// cell, before and after the operation, each by its status and its failure
+// class: a create can succeed and still exit with a failure when the
+// observation after it cannot be made, and then the receipt's own class is
+// none.
+func checkpointCommandObservation(stdout []byte) string {
+	var receipt checkpointCommandDiagnosed
+	if len(stdout) == 0 || json.Unmarshal(stdout, &receipt) != nil {
+		return "before=none,none after=none,none"
+	}
+	observed := func(status string, failure *checkpointCommandFailure, present bool) string {
+		if !present {
+			return "none,none"
+		}
+		class := "none"
+		if failure != nil {
+			class = checkpointCommandClassWord(failure.Class)
+		}
+		return checkpointCommandWord(checkpointCommandStatuses, status) + "," + class
+	}
+	before, after := "none,none", "none,none"
+	if receipt.Before != nil {
+		before = observed(receipt.Before.Status, receipt.Before.Failure, true)
+	}
+	if receipt.After != nil {
+		after = observed(receipt.After.Status, receipt.After.Failure, true)
+	}
+	return "before=" + before + " after=" + after
 }
 
 // TestCheckpointCommandClassIsClosed pins the diagnosis itself: exact lines
@@ -137,6 +191,16 @@ func TestCheckpointCommandClassIsClosed(t *testing.T) {
 		// A value the vocabulary does not hold is never printed, whatever it is.
 		{1, 0, `{"outcome":"C:\\cell\\root","failure":{"class":"local_checkpoint_new_class","reason":"/home/someone","cleanup_incomplete":false}}`, 0,
 			"exit=one took=immediate outcome=other class=other reason=other cleanup=complete stderr=empty"},
+		// The three classes named by a short word; the short word itself, as a
+		// value, is not a class.
+		{2, 0, `{"outcome":"refused","failure":{"class":"local_checkpoint_arguments_invalid","cleanup_incomplete":false}}`, 0,
+			"exit=two took=immediate outcome=refused class=arguments reason=none cleanup=complete stderr=empty"},
+		{2, 0, `{"outcome":"refused","failure":{"class":"local_checkpoint_confirmation_required","cleanup_incomplete":false}}`, 0,
+			"exit=two took=immediate outcome=refused class=required reason=none cleanup=complete stderr=empty"},
+		{1, 0, `{"outcome":"refused","failure":{"class":"local_checkpoint_metadata_unsupported","cleanup_incomplete":false}}`, 0,
+			"exit=one took=immediate outcome=refused class=metadata reason=none cleanup=complete stderr=empty"},
+		{1, 0, `{"outcome":"refused","failure":{"class":"metadata","cleanup_incomplete":false}}`, 0,
+			"exit=one took=immediate outcome=refused class=other reason=none cleanup=complete stderr=empty"},
 		// A class is never printed as a reason, nor a reason as a class.
 		{1, 0, `{"outcome":"failed","failure":{"class":"unknown_entries","reason":"local_cell_locked","cleanup_incomplete":false}}`, 0,
 			"exit=one took=immediate outcome=failed class=other reason=other cleanup=complete stderr=empty"},
@@ -145,22 +209,46 @@ func TestCheckpointCommandClassIsClosed(t *testing.T) {
 			t.Fatal("the released checkpoint command class line differs")
 		}
 	}
+	for _, row := range []struct{ stdout, want string }{
+		{``, "before=none,none after=none,none"},
+		{`not a receipt`, "before=none,none after=none,none"},
+		{`{"outcome":"succeeded","before":{"status":"listed"},"after":{"status":"listed"}}`, "before=listed,none after=listed,none"},
+		// A create that succeeded and whose observation afterwards failed.
+		{`{"outcome":"succeeded","before":{"status":"listed"},"after":{"status":"unavailable","failure":{"class":"local_checkpoint_metadata_unsupported","cleanup_incomplete":false}}}`,
+			"before=listed,none after=unavailable,metadata"},
+		{`{"outcome":"refused","failure":{"class":"local_cell_locked","cleanup_incomplete":false},"before":{"status":"unavailable","failure":{"class":"local_cell_locked","cleanup_incomplete":false}}}`,
+			"before=unavailable,local_cell_locked after=none,none"},
+		{`{"outcome":"failed","before":{"status":"listed"},"after":{"status":"busy"}}`, "before=listed,none after=busy,none"},
+		{`{"outcome":"failed","before":{"status":"unowned"},"after":{"status":"C:\\cell","failure":{"class":"/home/someone","cleanup_incomplete":false}}}`, "before=unowned,none after=other,other"},
+	} {
+		if got := checkpointCommandObservation([]byte(row.stdout)); got != row.want {
+			t.Fatal("the released checkpoint observation class line differs")
+		}
+	}
 	// The checker's rule for a class value: lower-case words joined by single
 	// separators, at most 160 bytes. Every class with every reason must fit,
 	// and every word of every line must be one of the literals above.
 	shape := regexp.MustCompile(`^[a-z][a-z_-]*(?:[ ,=][a-z][a-z_-]*)*$`)
-	words := slices.Concat(checkpointCommandGeneral, checkpointCommandOutcomes, checkpointCommandClasses, checkpointCommandReasons)
+	words := slices.Concat(checkpointCommandGeneral, checkpointCommandOutcomes, checkpointCommandStatuses, checkpointCommandClasses, checkpointCommandReasons)
+	closed := func(line string) bool {
+		for _, part := range strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '=' || r == ',' }) {
+			if !slices.Contains(words, part) {
+				return false
+			}
+		}
+		return shape.MatchString(line) && len(line) <= 160
+	}
 	for _, class := range checkpointCommandClasses {
 		for _, reason := range checkpointCommandReasons {
 			receipt := `{"outcome":"refused","failure":{"class":"` + class + `","reason":"` + reason + `","cleanup_incomplete":true}}`
-			line := checkpointCommandClass(9, time.Hour, []byte(receipt), 1)
-			if !shape.MatchString(line) || len(line) > 160 || !strings.Contains(line, " class="+class+" reason="+reason+" ") {
+			if line := checkpointCommandClass(9, time.Hour, []byte(receipt), 1); !closed(line) {
 				t.Fatal("the released checkpoint command class line is outside the checker shape")
 			}
-			for _, part := range strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '=' }) {
-				if !slices.Contains(words, part) {
-					t.Fatal("the released checkpoint command class line is not closed")
-				}
+		}
+		for _, status := range append(slices.Clone(checkpointCommandStatuses), "") {
+			receipt := `{"before":{"status":"` + status + `","failure":{"class":"` + class + `","cleanup_incomplete":true}},"after":{"status":"` + status + `","failure":{"class":"` + class + `","cleanup_incomplete":true}}}`
+			if line := checkpointCommandObservation([]byte(receipt)); !closed(line) {
+				t.Fatal("the released checkpoint observation class line is outside the checker shape")
 			}
 		}
 	}
@@ -227,7 +315,7 @@ func TestCheckpointCommandClassAddsNoWord(t *testing.T) {
 			t.Fatal("a literal of the released checkpoint command class is new to the package")
 		}
 	}
-	for _, part := range slices.Concat(checkpointCommandGeneral, checkpointCommandOutcomes, checkpointCommandClasses, checkpointCommandReasons) {
+	for _, part := range slices.Concat(checkpointCommandGeneral, checkpointCommandOutcomes, checkpointCommandStatuses, checkpointCommandClasses, checkpointCommandReasons) {
 		if !known[part] {
 			t.Fatal("the released checkpoint command class line is not closed")
 		}
