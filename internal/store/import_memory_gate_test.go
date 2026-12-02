@@ -27,16 +27,23 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 	// What the Go phase runs: every line naming one of its variables, and every
 	// assignment line naming the race's timeout. A further assignment in any form,
 	// or a changed command, changes these lines.
-	race := `override CHECK_GO_RACE = exec bash -c 'coverage_dir=; cleanup() { [[ -z $$coverage_dir ]] || rm -rf -- "$$coverage_dir"; }; ` +
-		`interrupted() { trap - EXIT "$$1"; cleanup; kill -s "$$1" "$$$$"; }; trap cleanup EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; ` +
+	race := `override CHECK_GO_RACE = exec bash -c 'coverage_dir=; ` +
+		`cleanup() { if [[ -z $$coverage_dir ]]; then return 0; fi; ` +
+		`if [[ -x $$coverage_dir/storealloc ]] && ! (trap "" INT TERM; exec "$$coverage_dir/storealloc" drop -dir "$$coverage_dir"); then printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; fi; rm -rf -- "$$coverage_dir"; return 0; }; ` +
+		`reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; }; ` +
+		`finish() { status=$$?; trap - EXIT; interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; cleanup || { if [[ $$status -eq 0 ]]; then status=1; fi; }; if [[ -n $$interruption ]]; then reraise "$$interruption"; fi; exit "$$status"; }; ` +
+		`interrupted() { trap - EXIT; trap "" INT TERM; if [[ -n $$! ]]; then if [[ $$(jobs -p) == "$$!" ]]; then kill -s INT -- "-$$!" 2>/dev/null; fi; wait "$$!"; fi; cleanup; reraise "$$1"; }; ` +
+		`trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; ` +
 		`coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; ` +
-		`{ trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 || ` +
-		`{ printf "%s\n" "store-runner: FAIL build failed" >&2; exit 1; }; ` +
-		`converter=$$(go tool -n test2json 2>/dev/null); if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; then ` +
-		`printf "%s\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; ` +
+		`set -m; { trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 || { printf "%s\n" "store-runner: FAIL build failed" >&2; exit 1; }; ` +
+		`go build -o "$$coverage_dir/storealloc" ./internal/tools/storealloc >/dev/null 2>&1 || { printf "%s\n" "store-allocation: FAIL build failed" >&2; exit 1; }; ` +
+		`converter=$$(go tool -n test2json 2>/dev/null); ` +
+		`if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; then printf "%s\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; ` +
+		`"$$coverage_dir/storealloc" create -dir "$$coverage_dir" -workers "$(STORE_TEST_WORKERS)" || exit $$?; ` +
+		`allocation_args=; if [[ -f $$coverage_dir/allocation ]]; then allocation_args=" -allocation \"$$coverage_dir/allocation\""; fi; ` +
 		`export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; ` +
 		`exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out" ` +
-		`-exec "\"$$coverage_dir/storetest\" -converter \"$$converter\""; } <&0 & wait "$$!" || exit $$?; ` +
+		`-exec "\"$$coverage_dir/storetest\" -converter \"$$converter\" -workers \"$(STORE_TEST_WORKERS)\"$$allocation_args"; } <&0 & set +m; wait "$$!" || exit $$?; ` +
 		`bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"'`
 	want := append([]string{"override CHECK_GO_STREAM = $(MAKE) check-localcell-stream", race},
 		strings.Split(goPhase+"\t+$(CHECK_GO_STREAM)\n\t$(CHECK_GO_RACE)", "\n")...)
