@@ -221,10 +221,15 @@ func (f syncDBindingFixture) censusReuseClosure(name string) string {
 		branch = "foreign"
 		failure = "reservation of an unknown branch with a complete reuse closure committed instead of returning D0003"
 	}
+	// A79: the row stores the bound issuer and the reserved coordinate, so
+	// that only the leaf's own change refuses.
 	f.exec("reuse refusal insert failed", `INSERT INTO sync_reuse_refusals
-		(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until)
-		VALUES ($1,decode($2,'hex'),'fixture-comparison',$3,$4,$5,'2026-04-01')`,
-		refusalAccount, refusalOp, stored, refusal.BodyBytes(), refusal.SignatureBytes())
+		(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until,
+		 issuer_id,issuer_lifecycle_epoch,issuer_restore_marker,authority_stream,issuer_authority_epoch,signing_key_id,
+		 acceptance_ordinal)
+		VALUES ($1,decode($2,'hex'),'fixture-comparison',$3,$4,$5,'2026-04-01',
+			'fixture-issuer',0,decode($6,'hex'),'fixture-stream','{"epoch":"0","scope":"account"}','fixture-key',2)`,
+		refusalAccount, refusalOp, stored, refusal.BodyBytes(), refusal.SignatureBytes(), syncDMarker)
 	f.outbox("reuse outbox member", op, digest, first.prefix, 2, name, true, refusal.WireBytes(), f.account)
 	f.reserve("reuse reservation patch failed", branch, 2, first.prefix, digest)
 	return failure

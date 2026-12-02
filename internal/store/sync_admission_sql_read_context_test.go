@@ -139,6 +139,7 @@ func syncDReadParent(t *testing.T) {
 	runGroup("ReuseRecord", syncDReadReuseRecordNames, syncDReadReuseRecordLeaves)
 	runGroup("ReuseOrder", syncDReadReuseOrderNames, syncDReadReuseOrderLeaves)
 	runGroup("ReadGuards", syncDReadGuardNames, syncDReadGuardLeaves)
+	runGroup("ReuseLocator", syncDReadReuseLocatorNames, syncDReadReuseLocatorLeaves)
 	syncDReadOrdinaryLockLeaves(t, db, leaf)
 	syncDReadOrdinaryCommitLeaves(t, db, leaf)
 	syncDReadOrdinaryBytesLeaves(t, db, leaf)
@@ -157,7 +158,7 @@ func syncDReadParent(t *testing.T) {
 		syncDReadOrdinaryCommitPaths + syncDReadOrdinaryBytesPaths +
 		syncDReadVerifierPaths +
 		syncDReadReusePaths + syncDReadReuseRecordPaths + syncDReadReuseLockPaths + syncDReadReuseCommitPaths +
-		syncDReadReuseOrderPaths + syncDReadGuardPaths)
+		syncDReadReuseOrderPaths + syncDReadGuardPaths + syncDReadReuseLocatorPaths)
 	slices.Sort(want)
 	syncDAssert(t, slices.Equal(got, want), "sync_d_context leaf census mismatch")
 }

@@ -382,10 +382,14 @@ func syncDPrincipalChecks(t *testing.T, run func(string, func(*testing.T)), fixt
 	if tx.Commit() != nil {
 		t.Fatal("bind sql seed transaction commit failed")
 	}
+	// A79: the draft's one new relation, the unique index of the refusal
+	// row's coordinate, is not a predecessor object, and an index carries no
+	// ACL of its own; every predecessor relation stays in the census.
 	acl := func() (string, error) {
 		var old string
 		err := ownerConn.QueryRowContext(ctx, `SELECT jsonb_build_array(n.nspacl,
-			(SELECT jsonb_object_agg(c.oid::text,c.relacl) FROM pg_class c WHERE c.relnamespace=n.oid),
+			(SELECT jsonb_object_agg(c.oid::text,c.relacl) FROM pg_class c WHERE c.relnamespace=n.oid
+			 AND c.relname <> 'sync_reuse_refusals_coordinate_key'),
 			(SELECT jsonb_object_agg(p.oid::text,p.proacl) FROM pg_proc p
 			 WHERE p.pronamespace=n.oid AND left(p.proname,7)<>'sync_d_'))::text
 			FROM pg_namespace n WHERE n.nspname=$1`, schema).Scan(&old)

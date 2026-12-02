@@ -50,6 +50,7 @@ func syncDReadReuseLockLeaves(t *testing.T, db *sql.DB, leaf func(*testing.T, st
 			leaf(t, name, func(t *testing.T) { syncDReadReuseLockLeaf(t, db, name) })
 		}
 		leaf(t, "OrderRefusedBeforeLocks", func(t *testing.T) { syncDReadReuseOrderLockLeaf(t, db) })
+		leaf(t, "RefusalVerifierHistory", func(t *testing.T) { syncDReadReuseRefusalLockLeaf(t, db) })
 	})
 	t.Run("ReuseMissRace", func(t *testing.T) {
 		for _, name := range []string{"Delete", "Revoke", "Enable", "Principal", "Capability", "Account"} {

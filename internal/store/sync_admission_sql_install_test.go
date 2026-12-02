@@ -36,7 +36,11 @@ func newSyncDAdmissionFixture(t *testing.T) (*sql.DB, string) {
 	return db, schema
 }
 
-// syncDAdmissionUp takes a byte slice of the exact line-delimited Up block.
+// syncDAdmissionUp takes a byte slice of the exact line-delimited Up section:
+// from the line after its StatementBegin to the line before Down, so that it
+// holds the installation block and the plain statements after it (A79: the
+// refusal row's own locator). The StatementEnd line inside it is an SQL
+// comment.
 func syncDAdmissionUp(source []byte) []byte {
 	directives := []string{"-- +goose Up", "-- +goose StatementBegin", "-- +goose StatementEnd",
 		"-- +goose Down", "-- +goose StatementBegin", "-- +goose StatementEnd"}
@@ -50,7 +54,7 @@ func syncDAdmissionUp(source []byte) []byte {
 			switch state {
 			case 1:
 				start = pos + len(line)
-			case 2:
+			case 3:
 				end = pos
 			}
 			state++
@@ -210,7 +214,7 @@ SELECT CASE WHEN $2 THEN
         WHERE p.proname = 'sync_d_binding_end_fn' AND t.tgtype = 5 AND t.tgconstraint <> 0
           AND t.tgdeferrable AND t.tginitdeferred AND t.tgenabled = 'O')
 ELSE NOT EXISTS (SELECT FROM routines) AND NOT EXISTS (SELECT FROM trig) END`, schema, installed).Scan(&ok)
-	return err == nil && ok && syncDAdmissionHistory(ctx, conn, schema)
+	return err == nil && ok && syncDAdmissionHistory(ctx, conn, schema) && assertSyncDRefusalShape(ctx, conn, schema, installed)
 }
 
 func assertSyncDAdmissionTriggerWhen(ctx context.Context, conn syncDAdmissionQueryer, schema string) bool {
@@ -335,6 +339,7 @@ func syncDInstallationLeaves(t *testing.T, db *sql.DB, schema string, run func(*
 			syncDInstallRefusal(t, tx, schema, draft, "42723", before, "binding reinstallation did not report duplicate function")
 		})
 		syncDInstallElementLeaves(t, db, schema, draft, run)
+		syncDInstallRefusalRowLeaf(t, db, schema, draft, run)
 	})
 }
 

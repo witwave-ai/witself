@@ -268,7 +268,7 @@ func TestSyncDAdmissionSQL(t *testing.T) {
 			f.statement(func() *sql.Row { return f.required(syncDOp, f.xid, f.pid, "preferences.d.inspect") }, "D0001", "capsule physical discriminator mismatch did not return D0001")
 			return ""
 		})
-		runGroup("Closure", "SourceClosureShape SourceUnsealed SourceWrongMember SourceWrongPosition SourceExtraMember SourceWrongBackend SourceReplay SourceMissingAdmission SourceWrongOrder InboundHealthy InboundRefusalHealthy InboundMissingReceipt InboundMissingOutbox InboundWrongOrdinal InboundWrongDescriptor InboundWrongPrefix InboundWrongReceipt ReuseHealthy ReuseMissingRefusal ReuseWrongPrefix ReuseMissingOutbox "+syncDClosureAdditions+" "+syncDCensusClosureAdditions, syncDClosureLeaves)
+		runGroup("Closure", "SourceClosureShape SourceUnsealed SourceWrongMember SourceWrongPosition SourceExtraMember SourceWrongBackend SourceReplay SourceMissingAdmission SourceWrongOrder InboundHealthy InboundRefusalHealthy InboundMissingReceipt InboundMissingOutbox InboundWrongOrdinal InboundWrongDescriptor InboundWrongPrefix InboundWrongReceipt ReuseHealthy ReuseMissingRefusal ReuseWrongPrefix ReuseMissingOutbox "+syncDClosureAdditions+" "+syncDCensusClosureAdditions+" "+syncDRefusalClosureAdditions, syncDClosureLeaves)
 		syncDOpenLeaves(runGroup, t, db, leaf)
 		var got []string
 		for path := range visited {
@@ -276,7 +276,7 @@ func TestSyncDAdmissionSQL(t *testing.T) {
 		}
 		slices.Sort(got)
 		want := strings.Fields(syncDFoundationPaths + syncDCensusPaths + syncDElementPaths + syncDOpenPaths + syncDOpenShapeCensusPaths + syncDOpenLivePaths +
-			syncDOpenCensusPaths)
+			syncDOpenCensusPaths + syncDRefusalLocatorBindPaths)
 		slices.Sort(want)
 		syncDAssert(t, slices.Equal(got, want), "binding leaf census mismatch")
 	})

@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -20,6 +22,7 @@ import (
 const syncDReadSQLReuseRoleLeafPaths = `
 TestSyncPrincipalDProcedureContract/ReadSQLReuse/Order/ReuseBeforeOrdinary
 TestSyncPrincipalDProcedureContract/ReadSQLReuse/AuthorizedReuse/Hit
+TestSyncPrincipalDProcedureContract/ReadSQLReuse/AuthorizedReuse/OtherIssuerStreamHit
 TestSyncPrincipalDProcedureContract/ReadSQLReuse/AuthorizedReuse/MissThenContext
 TestSyncPrincipalDProcedureContract/ReadSQLReuse/InspectOnly/HitAndMiss
 TestSyncPrincipalDProcedureContract/ReadSQLReuse/SourceCannotReuse
@@ -185,6 +188,15 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 	syncDSeed(t, seedTx, "read sql reuse source principal fixture", otherAccount, otherRealm, otherAgent, source)
 	owned := syncDBindingFixture{t: t, tx: seedTx, account: account, realm: realm, agent: agent, site: "read sql reuse owner"}
 	owned.seedReuse("read sql reuse owner fixture", syncDReuseSeed{})
+	// A79: a second refusal of the operation, issued by another issuer at
+	// ordinal 1 of that issuer's stream, read under the real login below.
+	otherAt := syncDOtherIssuerAt(1)
+	otherDigest := strings.Repeat("d1", 32)
+	owned.seedOtherIssuer("read sql reuse owner other issuer", otherAt)
+	owned.seedRefusal("read sql reuse owner other refusal", "fixture-comparison", mustHex(otherDigest), []byte{0x71},
+		bytes.Repeat([]byte{0xb1}, 64), otherAt)
+	owned.seedReuseMember("read sql reuse owner other refusal member", otherAt.stream, 1,
+		prefixMembersFor(make([]byte, 32), mustHex(syncDOp), mustHex(otherDigest), []byte{0x71}, bytes.Repeat([]byte{0xb1}, 64), true))
 	syncDAssert(t, seedTx.Commit() == nil, "read sql reuse owner seed transaction did not commit")
 
 	open := func(tx *sql.Tx, mode, acct, rlm, agt string) (int64, int, error) {
@@ -239,6 +251,24 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 		found, status, reason, err := read(tx, account, xid, pid, syncDReuseConflict)
 		syncDAssert(t, err == nil && found && status == "conflict" && reason == "operation_id_reuse",
 			"read sql reuse authorized login did not read the stored refusal")
+	})
+
+	run("AuthorizedReuse/OtherIssuerStreamHit", func(t *testing.T) {
+		// A79: the real login reads a refusal at its own stream with its own
+		// issuer; the history it returns is that row's locator, whole.
+		tx, err := conns[inbound].BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		syncDAssert(t, err == nil, "read sql reuse other issuer hit transaction did not begin")
+		defer func() { _ = tx.Rollback() }()
+		xid, pid, err := open(tx, "inbound", account, realm, agent)
+		syncDAssert(t, err == nil, "read sql reuse other issuer hit open failed")
+		found, err := ordinary(tx, account, xid, pid)
+		syncDAssert(t, err == nil && found, "read sql reuse other issuer hit's ordinary read did not answer found")
+		want, err := json.Marshal(otherAt.history())
+		syncDAssert(t, err == nil, "read sql reuse other issuer locator could not be encoded")
+		var exact bool
+		err = tx.QueryRowContext(ctx, "SELECT found AND history = $6::jsonb AND ordinal = 1 FROM "+schema+
+			".sync_d_read($1,decode($2,'hex'),$3,$4,decode($5,'hex'))", account, syncDOp, xid, pid, otherDigest, string(want)).Scan(&exact)
+		syncDAssert(t, err == nil && exact, "read sql reuse authorized login did not read the other issuer's refusal at its own locator")
 	})
 
 	run("AuthorizedReuse/MissThenContext", func(t *testing.T) {
@@ -322,10 +352,14 @@ func syncDReadSQLReuseRoleParent(t *testing.T) {
 	})
 
 	run("DirectEvidenceInsert/ReuseRefusals", func(t *testing.T) {
+		// Every column is supplied (A79), so only the privilege refuses.
 		_, err := conns[inbound].ExecContext(ctx, "INSERT INTO "+schema+`.sync_reuse_refusals
-			(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until)
+			(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until,
+			 issuer_id,issuer_lifecycle_epoch,issuer_restore_marker,authority_stream,issuer_authority_epoch,signing_key_id,
+			 acceptance_ordinal)
 			VALUES ($1,decode($2,'hex'),'fixture-comparison',decode(repeat('ab',32),'hex'),decode('77','hex'),
-			decode(repeat('bb',64),'hex'),now()+interval '40 days')`, account, syncDOp)
+			decode(repeat('bb',64),'hex'),now()+interval '40 days','fixture-issuer',0,decode($3,'hex'),'fixture-stream',
+			'{"epoch":"0","scope":"account"}','fixture-key',7)`, account, syncDOp, syncDMarker)
 		syncDAssert(t, syncTestSQLState(err) == "42501", "read sql reuse inbound direct sync_reuse_refusals INSERT was not refused 42501")
 	})
 

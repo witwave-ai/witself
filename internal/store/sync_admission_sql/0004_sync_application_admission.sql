@@ -16,6 +16,7 @@
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
 -- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup and the completion trigger.
+-- After the installation block it adds the refusal row's own issuer locator and coordinate (A79), as plain statements.
 -- +goose Up
 -- +goose StatementBegin
 DO $install$
@@ -687,7 +688,15 @@ BEGIN
                       AND o.comparison_key_id = e.comparison_key_id AND o.input_commitment <> e.conflicting_commitment
                  WHERE e.account_id = NEW.account_id AND e.operation_id = bound_op
                    AND e.comparison_key_id = res->>'comparison_key_id'
-                   AND pg_catalog.encode(e.conflicting_commitment, 'hex') = member_digest;
+                   AND pg_catalog.encode(e.conflicting_commitment, 'hex') = member_digest
+                   -- A79: the refusal row's own coordinate is the reservation's
+                   -- and its locator the bound issuer, as for a receipt above.
+                   AND e.authority_stream = res->>'stream' AND e.acceptance_ordinal = (res->>'ordinal')::bigint
+                   AND e.issuer_id = c#>>'{issuer,issuer_id}'
+                   AND e.issuer_lifecycle_epoch::text = c#>>'{issuer,issuer_lifecycle_epoch}'
+                   AND pg_catalog.encode(e.issuer_restore_marker, 'hex') = c#>>'{issuer,issuer_restore_marker}'
+                   AND e.issuer_authority_epoch = c#>>'{issuer,issuer_authority_epoch}'
+                   AND e.signing_key_id = c#>>'{issuer,signing_key_id}';
             ELSE
                 RAISE EXCEPTION 'sync admission incomplete' USING ERRCODE = 'D0003';
             END IF;
@@ -1011,6 +1020,14 @@ DECLARE
     count_outbox bigint;
     rl jsonb;
     rm jsonb;
+    -- A79: the issuer locator the read is about: the terminal receipt's for
+    -- the ordinary read, the stored refusal row's own for the reuse read.
+    loc_issuer_id text;
+    loc_authority_stream text;
+    loc_signing_key_id text;
+    loc_issuer_lifecycle_epoch bigint;
+    loc_issuer_restore_marker bytea;
+    loc_issuer_authority_epoch text;
 BEGIN
     c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
     IF c->>'mode' IS DISTINCT FROM 'inbound' THEN
@@ -1164,6 +1181,12 @@ BEGIN
     storedbody := rec.canonical_body;
     storedsig := rec.signed_bytes;
     storedcompkey := rec.comparison_key_id;
+    loc_issuer_id := rec.issuer_id;
+    loc_authority_stream := rec.authority_stream;
+    loc_signing_key_id := rec.signing_key_id;
+    loc_issuer_lifecycle_epoch := rec.issuer_lifecycle_epoch;
+    loc_issuer_restore_marker := rec.issuer_restore_marker;
+    loc_issuer_authority_epoch := rec.issuer_authority_epoch;
     ELSE
         -- The reuse branch (A65, piece 4). The stored refusal is keyed by the
         -- operation's retained comparison key and the caller's conflict
@@ -1218,34 +1241,49 @@ BEGIN
         storedbody := ref.canonical_body;
         storedsig := ref.signed_bytes;
         storedcompkey := ref.comparison_key_id;
+        -- A79: the refusal is read at its own stream with its own issuer, from
+        -- its own row: the locator and coordinate its writer stored. That
+        -- they agree with what the signed body names is the store process's
+        -- check, not this routine's (A2).
+        loc_issuer_id := ref.issuer_id;
+        loc_authority_stream := ref.authority_stream;
+        loc_signing_key_id := ref.signing_key_id;
+        loc_issuer_lifecycle_epoch := ref.issuer_lifecycle_epoch;
+        loc_issuer_restore_marker := ref.issuer_restore_marker;
+        loc_issuer_authority_epoch := ref.issuer_authority_epoch;
     END IF;
     -- A54: the historical-verifier pin L3h is taken here, before the outbox is
     -- read. The second-session FOR UPDATE NOWAIT test (ReadLocks/VerifierHistory)
     -- proves the row is held for share while the reader's transaction is open
     -- and released after it ends.
     PERFORM FROM @app@.sync_verifier_history AS v
-     WHERE v.account_id = account AND v.issuer_id = rec.issuer_id
-       AND v.authority_stream = rec.authority_stream
-       AND v.signing_key_id = rec.signing_key_id FOR SHARE;
+     WHERE v.account_id = account AND v.issuer_id = loc_issuer_id
+       AND v.authority_stream = loc_authority_stream
+       AND v.signing_key_id = loc_signing_key_id FOR SHARE;
     -- An operation has one ordinary member but may have one reuse member per
-    -- distinct stored refusal; a reuse read selects the member of its own
-    -- refusal by the digest at bytes 51 to 82 of the descriptor. The added
-    -- disjunct `NOT is_reuse` keeps the ordinary read's selection unchanged.
+    -- distinct stored refusal. A reuse read takes the member at its refusal
+    -- row's own coordinate (A79: the row's stream and ordinal), which must be
+    -- of the reuse kind and carry the refusal's digest at bytes 51 to 82 of the
+    -- descriptor; no member there, or another one, is a contradiction. The
+    -- added disjunct `NOT is_reuse` keeps the ordinary read's selection
+    -- unchanged.
     SELECT pg_catalog.count(*) INTO count_outbox FROM @app@.sync_publication_outbox AS p
      WHERE p.account_id = account AND p.operation_id = op
-       AND p.issuer_stream = rec.authority_stream
+       AND p.issuer_stream = loc_authority_stream
        AND p.proof_kind = 'receipt' AND p.state = 'pending' AND p.witness_proof_ref IS NULL
        AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex')
-       AND (NOT is_reuse OR pg_catalog.substr(p.prefix_members, 51, 32) = ref.conflicting_commitment);
+       AND (NOT is_reuse OR (p.through_ordinal = ref.acceptance_ordinal
+            AND pg_catalog.substr(p.prefix_members, 51, 32) = ref.conflicting_commitment));
     IF count_outbox <> 1 THEN
         RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
     END IF;
     SELECT p.* INTO outbox FROM @app@.sync_publication_outbox AS p
      WHERE p.account_id = account AND p.operation_id = op
-       AND p.issuer_stream = rec.authority_stream
+       AND p.issuer_stream = loc_authority_stream
        AND p.proof_kind = 'receipt' AND p.state = 'pending' AND p.witness_proof_ref IS NULL
        AND pg_catalog.substr(p.prefix_members, 1, 2) = pg_catalog.decode('01' || branch_byte, 'hex')
-       AND (NOT is_reuse OR pg_catalog.substr(p.prefix_members, 51, 32) = ref.conflicting_commitment);
+       AND (NOT is_reuse OR (p.through_ordinal = ref.acceptance_ordinal
+            AND pg_catalog.substr(p.prefix_members, 51, 32) = ref.conflicting_commitment));
     IF outbox.through_ordinal < 1 THEN
         RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
     END IF;
@@ -1257,24 +1295,24 @@ BEGIN
     -- transaction or to a prior SAVEPOINT, which the `RefusedLeavesNoReadLast`
     -- leaf uses — so the recorded locator never outlives a read that failed
     -- from the caller's perspective. Writing read_last before the chain walk
-    -- lets a first read of a receipt on an earlier (not the open issuer's)
-    -- stream succeed: sync_d_check_prefix's own stream guard then accepts
-    -- the recorded read_last.authority_stream.
+    -- lets a first read of a receipt, or of a refusal, on a stream that is
+    -- not the open issuer's succeed: sync_d_check_prefix's own stream guard
+    -- then accepts the recorded read_last.authority_stream.
     -- A56(3)/A61: the shape is the exact one sync_d_check_prefix's piece-2
-    -- shape guard accepts. A cast to jsonb is applied to
-    -- rec.issuer_authority_epoch because sync_receipts holds it as text
-    -- (sync_migrations/0001_sync_schema.sql:88); the guard requires
-    -- jsonb_typeof(... issuer_authority_epoch) = 'object'.
+    -- shape guard accepts. A cast to jsonb is applied to the locator's
+    -- authority epoch because sync_receipts and sync_reuse_refusals hold it as
+    -- text (sync_migrations/0001_sync_schema.sql:88, and A79's column); the
+    -- guard requires jsonb_typeof(... issuer_authority_epoch) = 'object'.
     UPDATE @app@.sync_writer_capabilities AS b SET manifest_version =
         (b.manifest_version::jsonb || pg_catalog.jsonb_build_object(
             'read_last', pg_catalog.jsonb_build_object(
                 'branch', branch,
-                'issuer_id', rec.issuer_id,
-                'authority_stream', rec.authority_stream,
-                'signing_key_id', rec.signing_key_id,
-                'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
-                'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
-                'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb,
+                'issuer_id', loc_issuer_id,
+                'authority_stream', loc_authority_stream,
+                'signing_key_id', loc_signing_key_id,
+                'issuer_lifecycle_epoch', loc_issuer_lifecycle_epoch::text,
+                'issuer_restore_marker', pg_catalog.encode(loc_issuer_restore_marker, 'hex'),
+                'issuer_authority_epoch', loc_issuer_authority_epoch::jsonb,
                 'comparison_key_id', storedcompkey,
                 'ordinal', outbox.through_ordinal::text)))::text
      WHERE b.account_id = account AND b.principal = session_user
@@ -1287,7 +1325,7 @@ BEGIN
         expect_prefix := pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex');
     ELSE
         expect_prefix := @app@.sync_d_check_prefix(account, op, physical_tx, backend_pid,
-                                                   rec.authority_stream, outbox.through_ordinal - 1);
+                                                   loc_authority_stream, outbox.through_ordinal - 1);
     END IF;
     descriptor := pg_catalog.decode('01' || branch_byte, 'hex') || expect_prefix
         || op || pg_catalog.decode(member_digest, 'hex')
@@ -1299,8 +1337,8 @@ BEGIN
         pg_catalog.convert_to('witself.sync.receipt-prefix.v1', 'UTF8') || pg_catalog.decode('00', 'hex')
         || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(account, 'UTF8'))::bigint)
         || pg_catalog.convert_to(account, 'UTF8')
-        || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(rec.authority_stream, 'UTF8'))::bigint)
-        || pg_catalog.convert_to(rec.authority_stream, 'UTF8')
+        || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(loc_authority_stream, 'UTF8'))::bigint)
+        || pg_catalog.convert_to(loc_authority_stream, 'UTF8')
         || pg_catalog.int8send(outbox.through_ordinal) || descriptor);
     IF outbox.prefix_members IS DISTINCT FROM descriptor
        OR outbox.prefix_commitment IS DISTINCT FROM computed_prefix THEN
@@ -1320,19 +1358,19 @@ BEGIN
         rec.status, rec.reason, rec.result_commitment, rec.causal_result;
     ELSE
         -- The stored refusal: its own key, body, signature and retention;
-        -- the original input of the operation; the issuer locator of the
-        -- terminal receipt (the refusal row carries none, and its outbox
-        -- member is on that receipt's stream); the fixed outcome of a reuse
-        -- refusal, conflict/operation_id_reuse, with no settlement, result
-        -- or causal bytes of its own.
+        -- the original input of the operation; its own issuer locator, from
+        -- its row (A79), the one recorded above and whose verifier row is
+        -- pinned; the fixed outcome of a reuse refusal,
+        -- conflict/operation_id_reuse, with no settlement, result or causal
+        -- bytes of its own.
         RETURN QUERY SELECT true::boolean, storedcompkey, rec.input_commitment,
             storedbody, storedsig,
             pg_catalog.jsonb_build_object(
-                'issuer_id', rec.issuer_id, 'authority_stream', rec.authority_stream,
-                'signing_key_id', rec.signing_key_id,
-                'issuer_lifecycle_epoch', rec.issuer_lifecycle_epoch::text,
-                'issuer_restore_marker', pg_catalog.encode(rec.issuer_restore_marker, 'hex'),
-                'issuer_authority_epoch', rec.issuer_authority_epoch::jsonb),
+                'issuer_id', ref.issuer_id, 'authority_stream', ref.authority_stream,
+                'signing_key_id', ref.signing_key_id,
+                'issuer_lifecycle_epoch', ref.issuer_lifecycle_epoch::text,
+                'issuer_restore_marker', pg_catalog.encode(ref.issuer_restore_marker, 'hex'),
+                'issuer_authority_epoch', ref.issuer_authority_epoch::jsonb),
             outbox.through_ordinal, NULL::timestamptz, ref.retain_until,
             outbox.prefix_members, outbox.prefix_commitment,
             'conflict'::text, 'operation_id_reuse'::text, NULL::bytea, NULL::bytea;
@@ -1550,6 +1588,36 @@ $ddl$
 END
 $install$;
 -- +goose StatementEnd
+
+-- A79: a stored refusal carries its own issuer locator and coordinate, the
+-- seven columns sync_receipts has for its issuer
+-- (sync_migrations/0001_sync_schema.sql:84-90 and :99), with the receipts'
+-- checks, the receipts' two foreign keys (incarnation, verifier history) and the
+-- receipts' uniqueness of the coordinate (:103, :108-111). They stand here as
+-- plain statements, after the installation checks above, because this file is
+-- what becomes the next sync migration. The table is empty wherever the sync
+-- schema is applied: no migrated routine writes it, and every role but its
+-- owner may only read it (0003_sync_principals.sql:743-744). On a table that
+-- holds a row the first statement fails (NOT NULL without a default) and the
+-- whole installation with it; nothing is guessed or backfilled. The columns
+-- record what the writer stored, the bound issuer and the reserved coordinate
+-- of the binding that wrote the row (the completion trigger compares them);
+-- they do not prove what the signed body names (A2).
+ALTER TABLE sync_reuse_refusals ADD COLUMN issuer_id text NOT NULL;
+ALTER TABLE sync_reuse_refusals ADD COLUMN issuer_lifecycle_epoch bigint NOT NULL CHECK (issuer_lifecycle_epoch BETWEEN 0 AND 9007199254740991);
+ALTER TABLE sync_reuse_refusals ADD COLUMN issuer_restore_marker bytea NOT NULL CHECK (octet_length(issuer_restore_marker) = 16);
+ALTER TABLE sync_reuse_refusals ADD COLUMN authority_stream text NOT NULL;
+ALTER TABLE sync_reuse_refusals ADD COLUMN issuer_authority_epoch text NOT NULL;
+ALTER TABLE sync_reuse_refusals ADD COLUMN signing_key_id text NOT NULL;
+ALTER TABLE sync_reuse_refusals ADD COLUMN acceptance_ordinal bigint NOT NULL CHECK (acceptance_ordinal >= 0);
+ALTER TABLE sync_reuse_refusals ADD CONSTRAINT sync_reuse_refusals_coordinate_key
+    UNIQUE (account_id,issuer_id,authority_stream,issuer_authority_epoch,acceptance_ordinal);
+ALTER TABLE sync_reuse_refusals ADD CONSTRAINT sync_reuse_refusals_incarnation_fkey
+    FOREIGN KEY (account_id,issuer_lifecycle_epoch,issuer_restore_marker)
+    REFERENCES sync_incarnations(account_id,lifecycle_epoch,restore_marker);
+ALTER TABLE sync_reuse_refusals ADD CONSTRAINT sync_reuse_refusals_verifier_fkey
+    FOREIGN KEY (account_id,issuer_id,authority_stream,signing_key_id)
+    REFERENCES sync_verifier_history(account_id,issuer_id,authority_stream,signing_key_id);
 
 -- +goose Down
 -- +goose StatementBegin

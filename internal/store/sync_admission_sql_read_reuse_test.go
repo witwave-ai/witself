@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 )
 
@@ -40,11 +41,47 @@ var (
 // ordinary member at ordinal 1, and the default refusal bytes. The ordinal is
 // at least 2: the ordinary member always stands at ordinal 1 of the receipt's
 // stream, so that the binding's ordinary read, which every reuse read follows
-// (A76), succeeds on every fixture.
+// (A76), succeeds on every fixture. A non-zero refusal places the refusal at
+// its own locator and coordinate instead (A79); stream and ordinal then name
+// the receipt's stream only, and the refusal's member stands at refusal.ordinal
+// of refusal.stream after earlier refusals of the operation on that stream.
 type syncDReuseSeed struct {
 	stream    string
 	ordinal   int64
 	body, sig []byte
+	refusal   syncDRefusalAt
+}
+
+// syncDRefusalAt is the issuer locator and coordinate a refusal row stores
+// (A79): the bound issuer and the reserved coordinate of the binding that
+// wrote it.
+type syncDRefusalAt struct {
+	issuer, stream, key, marker, epoch string
+	lifecycle, ordinal                 int64
+}
+
+// syncDRefusalAtReceipt is the fixture receipt's issuer at ordinal of stream.
+func syncDRefusalAtReceipt(stream string, ordinal int64) syncDRefusalAt {
+	return syncDRefusalAt{issuer: "fixture-issuer", stream: stream, key: "fixture-key", marker: syncDMarker,
+		epoch: `{"epoch":"0","scope":"account"}`, ordinal: ordinal}
+}
+
+// history is the locator as sync_d_read returns it, as a whole value.
+func (at syncDRefusalAt) history() map[string]any {
+	var epoch map[string]any
+	_ = json.Unmarshal([]byte(at.epoch), &epoch)
+	return map[string]any{"issuer_id": at.issuer, "authority_stream": at.stream, "signing_key_id": at.key,
+		"issuer_lifecycle_epoch": strconv.FormatInt(at.lifecycle, 10), "issuer_restore_marker": at.marker,
+		"issuer_authority_epoch": epoch}
+}
+
+// readLast is the read_last a hit of a refusal at this locator records, as a
+// JSON literal.
+func (at syncDRefusalAt) readLast() string {
+	return `{"branch":"reuse","issuer_id":"` + at.issuer + `","authority_stream":"` + at.stream +
+		`","signing_key_id":"` + at.key + `","issuer_lifecycle_epoch":"` + strconv.FormatInt(at.lifecycle, 10) +
+		`","issuer_restore_marker":"` + at.marker + `","issuer_authority_epoch":` + at.epoch +
+		`,"comparison_key_id":"fixture-comparison","ordinal":"` + strconv.FormatInt(at.ordinal, 10) + `"}`
 }
 
 // seedReuse seeds a terminal operation whose receipt carries a result
@@ -60,7 +97,12 @@ func (f syncDBindingFixture) seedReuse(failure string, s syncDReuseSeed) ([]byte
 	if s.ordinal == 0 {
 		s.ordinal = 2
 	}
-	syncDAssert(f.t, s.ordinal >= 2, f.text(failure+": a refusal's member cannot stand at ordinal 1, where the ordinary member is"))
+	at := s.refusal
+	if at.stream == "" {
+		at = syncDRefusalAtReceipt(s.stream, s.ordinal)
+	}
+	syncDAssert(f.t, at.ordinal >= 2 || (at.ordinal == 1 && at.stream != s.stream),
+		f.text(failure+": a refusal's member cannot stand at ordinal 1 of the receipt's stream, where the ordinary member is"))
 	if s.body == nil {
 		s.body, s.sig = syncDReuseBody, syncDReuseSig
 	}
@@ -85,15 +127,21 @@ func (f syncDBindingFixture) seedReuse(failure string, s syncDReuseSeed) ([]byte
 	op := mustHex(syncDOp)
 	previous := f.seedReuseMember(failure+": ordinary member", s.stream, 1,
 		prefixMembersFor(make([]byte, 32), op, mustHex(syncDReuseInput), []byte{0x99}, bytes.Repeat([]byte{0xaa}, 64), false))
-	for n := int64(2); n < s.ordinal; n++ {
+	first := int64(2)
+	if at.stream != s.stream {
+		first, previous = 1, make([]byte, 32)
+	}
+	for n := first; n < at.ordinal; n++ {
 		digest, body, sig := syncDReuseEarlier(n)
-		f.seedRefusal(failure+": earlier refusal", "fixture-comparison", digest, body, sig)
-		previous = f.seedReuseMember(failure+": earlier refusal member", s.stream, n,
+		earlier := at
+		earlier.ordinal = n
+		f.seedRefusal(failure+": earlier refusal", "fixture-comparison", digest, body, sig, earlier)
+		previous = f.seedReuseMember(failure+": earlier refusal member", at.stream, n,
 			prefixMembersFor(previous, op, digest, body, sig, true))
 	}
-	f.seedRefusal(failure+": refusal", "fixture-comparison", mustHex(syncDReuseConflict), s.body, s.sig)
+	f.seedRefusal(failure+": refusal", "fixture-comparison", mustHex(syncDReuseConflict), s.body, s.sig, at)
 	members := prefixMembersFor(previous, op, mustHex(syncDReuseConflict), s.body, s.sig, true)
-	return members, f.seedReuseMember(failure+": refusal member", s.stream, s.ordinal, members)
+	return members, f.seedReuseMember(failure+": refusal member", at.stream, at.ordinal, members)
 }
 
 // syncDReuseEarlier is the digest, body and signature of the earlier refusal
@@ -102,13 +150,22 @@ func syncDReuseEarlier(n int64) ([]byte, []byte, []byte) {
 	return bytes.Repeat([]byte{byte(0xe0 + n)}, 32), []byte{byte(0x60 + n)}, bytes.Repeat([]byte{byte(0xc0 + n)}, 64)
 }
 
-// seedRefusal stores one reuse refusal of syncDOp.
-func (f syncDBindingFixture) seedRefusal(failure, key string, conflict, body, sig []byte) {
+// seedRefusal stores one reuse refusal of syncDOp at its locator and
+// coordinate (A79), and the locator's verifier row unless the leaf seeded it
+// first.
+func (f syncDBindingFixture) seedRefusal(failure, key string, conflict, body, sig []byte, at syncDRefusalAt) {
 	f.t.Helper()
+	f.exec(failure+": refusal verifier history seed failed", `INSERT INTO sync_verifier_history
+		(account_id,issuer_id,authority_stream,signing_key_id,public_key,valid_from)
+		VALUES ($1,$2,$3,$4,decode(repeat('55',32),'hex'),'2026-01-01') ON CONFLICT DO NOTHING`,
+		f.account, at.issuer, at.stream, at.key)
 	f.exec(failure+": refusal insert failed", `INSERT INTO sync_reuse_refusals
-		(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until)
-		VALUES ($1,decode($2,'hex'),$3,$4,$5,$6,$7::timestamptz)`,
-		f.account, syncDOp, key, conflict, body, sig, syncDReuseRetain)
+		(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until,
+		 issuer_id,issuer_lifecycle_epoch,issuer_restore_marker,authority_stream,issuer_authority_epoch,signing_key_id,
+		 acceptance_ordinal)
+		VALUES ($1,decode($2,'hex'),$3,$4,$5,$6,$7::timestamptz,$8,$9,decode($10,'hex'),$11,$12,$13,$14)`,
+		f.account, syncDOp, key, conflict, body, sig, syncDReuseRetain,
+		at.issuer, at.lifecycle, at.marker, at.stream, at.epoch, at.key, at.ordinal)
 }
 
 // seedReuseMember stores one pending receipt member of syncDOp and returns
@@ -152,20 +209,21 @@ func (f syncDBindingFixture) syncDReadScan(conflictHex string) (syncDReadRow, er
 	return r, err
 }
 
-// syncDReuseHistory is the issuer locator a reuse read of the default fixture
-// returns, as a whole value.
-func syncDReuseHistory(stream string) map[string]any {
-	return map[string]any{"issuer_id": "fixture-issuer", "authority_stream": stream, "signing_key_id": "fixture-key",
-		"issuer_lifecycle_epoch": "0", "issuer_restore_marker": syncDMarker,
-		"issuer_authority_epoch": map[string]any{"epoch": "0", "scope": "account"}}
-}
-
-// expectReuseHit asserts every column of a reuse hit against the refusal the
-// fixture stored: its key, the operation's original input, its body and
-// signature, the receipt's issuer locator, its member, no settlement, its
-// retention, conflict/operation_id_reuse, and no result or causal bytes.
+// expectReuseHit asserts a hit of a refusal stored with the receipt's issuer
+// at ordinal of stream (expectReuseHitAt).
 func (f syncDBindingFixture) expectReuseHit(r syncDReadRow, ordinal int64, stream string, body, sig, members, commit []byte, failure string) {
 	f.t.Helper()
+	f.expectReuseHitAt(r, syncDRefusalAtReceipt(stream, ordinal), body, sig, members, commit, failure)
+}
+
+// expectReuseHitAt asserts every column of a reuse hit against the refusal the
+// fixture stored: its key, the operation's original input, its body and
+// signature, its own issuer locator (A79), its member at its coordinate, no
+// settlement, its retention, conflict/operation_id_reuse, and no result or
+// causal bytes.
+func (f syncDBindingFixture) expectReuseHitAt(r syncDReadRow, at syncDRefusalAt, body, sig, members, commit []byte, failure string) {
+	f.t.Helper()
+	ordinal := at.ordinal
 	var history map[string]any
 	syncDAssert(f.t, json.Unmarshal(r.history, &history) == nil, f.text(failure+": history is not a JSON object"))
 	syncDAssert(f.t, r.found, f.text(failure+": found was not true for a stored refusal"))
@@ -173,7 +231,7 @@ func (f syncDBindingFixture) expectReuseHit(r syncDReadRow, ordinal int64, strea
 	syncDAssert(f.t, hex.EncodeToString(r.opInput) == syncDReuseInput, f.text(failure+": op_input differs from the original input"))
 	syncDAssert(f.t, bytes.Equal(r.body, body), f.text(failure+": body differs from the refusal's body"))
 	syncDAssert(f.t, bytes.Equal(r.signature, sig), f.text(failure+": signature differs from the refusal's signature"))
-	syncDAssert(f.t, reflect.DeepEqual(history, syncDReuseHistory(stream)), f.text(failure+": history differs from the receipt's issuer locator"))
+	syncDAssert(f.t, reflect.DeepEqual(history, at.history()), f.text(failure+": history differs from the refusal's own issuer locator"))
 	syncDAssert(f.t, r.ordinal.Valid && r.ordinal.Int64 == ordinal, f.text(failure+": ordinal differs from the refusal's member"))
 	syncDAssert(f.t, !r.settledAt.Valid, f.text(failure+": settled_at is not NULL for a refusal"))
 	syncDAssert(f.t, r.retainUntil.Valid && r.retainUntil.Time.UTC().Format("2006-01-02T15:04:05Z") == syncDReuseRetain,
@@ -219,7 +277,8 @@ const syncDReuseReadMiss = `{"conflict":"` + syncDReuseMissing + `","original_in
 	`","comparison_key_id":"fixture-comparison"}`
 
 // syncDReuseReadLast is the read_last a hit of the default fixture records, as
-// a whole value.
+// a whole value (the refusal row's locator is the receipt's issuer at ordinal 2
+// of the receipt's stream).
 const syncDReuseReadLast = `{"branch":"reuse","issuer_id":"fixture-issuer","authority_stream":"fixture-stream",` +
 	`"signing_key_id":"fixture-key","issuer_lifecycle_epoch":"0","issuer_restore_marker":"` + syncDMarker + `",` +
 	`"issuer_authority_epoch":{"epoch":"0","scope":"account"},"comparison_key_id":"fixture-comparison","ordinal":"2"}`
@@ -294,27 +353,33 @@ func syncDReadReuseLeaves(f syncDBindingFixture, name string) string {
 		peer.account, peer.realm, peer.agent, peer.site = f.account+".peer", f.realm+".peer", f.agent+".peer", "peer"
 		syncDSeed(f.t, f.tx, "MissRefusalOtherAccount peer", peer.account, peer.realm, peer.agent, "")
 		peer.operation("MissRefusalOtherAccount: peer operation seed failed", syncDOp, "admitted", 9)
-		peer.seedRefusal("MissRefusalOtherAccount", "fixture-comparison", mustHex(syncDReuseMissing), syncDReuseBody, syncDReuseSig)
+		peer.seedRefusal("MissRefusalOtherAccount", "fixture-comparison", mustHex(syncDReuseMissing), syncDReuseBody, syncDReuseSig,
+			syncDRefusalAtReceipt(syncDReadFixtureStream, 2))
 		f.expectMissAt(name)
 	case "MissRefusalOtherOperation":
 		f.seedReuse(name, syncDReuseSeed{})
 		f.operation("MissRefusalOtherOperation: peer operation seed failed", syncDPeerOp, "admitted", 10)
 		f.exec("MissRefusalOtherOperation: peer refusal insert failed", `INSERT INTO sync_reuse_refusals
-			(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until)
-			VALUES ($1,decode($2,'hex'),'fixture-comparison',decode($3,'hex'),decode('77','hex'),decode(repeat('bb',64),'hex'),$4::timestamptz)`,
-			f.account, syncDPeerOp, syncDReuseMissing, syncDReuseRetain)
+			(account_id,operation_id,comparison_key_id,conflicting_commitment,canonical_body,signed_bytes,retain_until,
+			 issuer_id,issuer_lifecycle_epoch,issuer_restore_marker,authority_stream,issuer_authority_epoch,signing_key_id,
+			 acceptance_ordinal)
+			VALUES ($1,decode($2,'hex'),'fixture-comparison',decode($3,'hex'),decode('77','hex'),decode(repeat('bb',64),'hex'),$4::timestamptz,
+				'fixture-issuer',0,decode($5,'hex'),$6,'{"epoch":"0","scope":"account"}','fixture-key',5)`,
+			f.account, syncDPeerOp, syncDReuseMissing, syncDReuseRetain, syncDMarker, syncDReadFixtureStream)
 		f.expectMissAt(name)
 	case "MissRefusalOtherComparisonKey":
 		f.seedReuse(name, syncDReuseSeed{})
 		f.dropForeignKey("MissRefusalOtherComparisonKey: refusal FK drop failed", "sync_reuse_refusals",
 			"REFERENCES sync_operations(account_id, operation_id, comparison_key_id)")
-		f.seedRefusal("MissRefusalOtherComparisonKey", "fixture-other-comparison", mustHex(syncDReuseMissing), syncDReuseBody, syncDReuseSig)
+		f.seedRefusal("MissRefusalOtherComparisonKey", "fixture-other-comparison", mustHex(syncDReuseMissing), syncDReuseBody, syncDReuseSig,
+			syncDRefusalAtReceipt(syncDReadFixtureStream, 5))
 		f.expectMissAt(name)
 	case "ConflictEqualsOriginal":
 		// A refusal and its member are stored under the original input
 		// itself, so without the equality guard the read would be a hit.
 		_, previous := f.seedReuse(name, syncDReuseSeed{})
-		f.seedRefusal(name, "fixture-comparison", mustHex(syncDReuseInput), syncDReuseBody, syncDReuseSig)
+		f.seedRefusal(name, "fixture-comparison", mustHex(syncDReuseInput), syncDReuseBody, syncDReuseSig,
+			syncDRefusalAtReceipt(syncDReadFixtureStream, 3))
 		f.seedReuseMember(name+": input member", syncDReadFixtureStream, 3,
 			prefixMembersFor(previous, mustHex(syncDOp), mustHex(syncDReuseInput), syncDReuseBody, syncDReuseSig, true))
 		f.ordinaryFirst(name)
