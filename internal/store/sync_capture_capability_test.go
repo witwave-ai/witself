@@ -31,6 +31,10 @@ func TestSyncCaptureCapabilityEnableFencesOldSnapshots(t *testing.T) {
 				// A snapshot that inherits an older running XID from any database on the
 				// server is a horizon the enable below refuses while it stays open.
 				old := beginSyncCaptureSnapshot(t, st, principal.AccountID, isolation)
+				cancel()
+				// Give the checks their own time after the snapshot wait.
+				ctx, cancelChecks := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancelChecks()
 				defer func() { _ = old.Rollback(ctx) }()
 				var enabled bool
 				if old.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sync_writer_capabilities w

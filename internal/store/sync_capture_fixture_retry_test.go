@@ -16,8 +16,10 @@ import (
 	"github.com/witwave-ai/witself/internal/testenv"
 )
 
+const syncCaptureFixtureRetryCeiling = 60 * time.Second
+
 func syncCaptureFixtureRetryBudget(work time.Duration) time.Duration {
-	return min(60*time.Second, max(2*time.Second, 20*work))
+	return min(syncCaptureFixtureRetryCeiling, max(2*time.Second, 20*work))
 }
 
 type syncCaptureFixtureProbeClass string
@@ -77,7 +79,7 @@ func retrySyncCaptureFixtureAdmission(ctx context.Context, st *Store, account st
 // only two safe observations bracketing a refused admission rule out a cleared horizon.
 func retrySyncCaptureFixtureAttempts(ctx context.Context, seedWork time.Duration, failure string, attempt func(context.Context) (*SyncCaptureActivation, error), probe func(context.Context) syncCaptureFixtureProbeClass, logf func(string, ...any), onRetry ...func(time.Duration, syncCaptureFixtureProbeClass)) (activation *SyncCaptureActivation, resultFailure string) {
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, syncCaptureFixtureRetryCeiling)
 	defer cancel()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -89,7 +91,7 @@ func retrySyncCaptureFixtureAttempts(ctx context.Context, seedWork time.Duration
 		}
 	}()
 	retries := 0
-	budget := 60 * time.Second
+	budget := syncCaptureFixtureRetryCeiling
 	var probeBudget time.Duration
 	for {
 		a, err := attempt(ctx)
