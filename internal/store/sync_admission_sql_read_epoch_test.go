@@ -27,9 +27,11 @@ import (
 // ordinal 1 of the historical stream with lifecycle 0; Ordinary2 the same at
 // ordinal 2 with lifecycle 1; Reuse1 a refusal of another issuer at ordinal 1
 // of its own stream with lifecycle 1; Reuse2 a refusal of the receipt's issuer
-// at ordinal 2 of the receipt's stream with lifecycle 0. Every refused leaf
-// compares the binding's records whole before and after the refused read
-// (probed inside a savepoint); a refused read returns no row.
+// at ordinal 2 of the receipt's stream with lifecycle 0. A refused read
+// returns no row. Each refused leaf also reads the binding's records after
+// the refusal; that reading cannot fail, because the probe's savepoint is
+// rolled back and a refusal aborts its statement in any case: it states what
+// holds, it does not test an order.
 
 // syncDReadEpochKinds are the stored texts of A80's list, and the writer's
 // own text (Canonical).
@@ -48,7 +50,7 @@ var syncDReadEpochNames = func() string {
 			names = append(names, fixture+kind)
 		}
 	}
-	return strings.Join(append(names, "OrdinaryRefusedBeforeRecord", "ReuseRefusedBeforeRecord"), " ")
+	return strings.Join(append(names, "OrdinaryRefusedThenAnswered", "ReuseRefusedThenAnswered"), " ")
 }()
 
 // syncDReadEpochPaths lists the leaves of syncDReadEpochNames under the parent
@@ -174,8 +176,8 @@ func (at syncDRefusalAt) ordinaryReadLast() string {
 func syncDReadEpochLeaves(f syncDBindingFixture, name string) string {
 	f.bind("inbound")
 	switch name {
-	case "OrdinaryRefusedBeforeRecord", "ReuseRefusedBeforeRecord":
-		f.epochRefusedBeforeRecord(name)
+	case "OrdinaryRefusedThenAnswered", "ReuseRefusedThenAnswered":
+		f.epochRefusedThenAnswered(name)
 		return ""
 	}
 	cut := len("Reuse1")
@@ -215,45 +217,34 @@ func syncDReadEpochLeaves(f syncDBindingFixture, name string) string {
 	return ""
 }
 
-// epochRefusedBeforeRecord: for each branch, a locator whose epoch is a JSON
-// array, which a read that recorded first would record and, at ordinal 1,
-// answer found. The binding's whole capsule after the refused read is the one
-// before it; the same read of the writer's own text afterwards records exactly
-// its locator, so the record is the read's own.
-func (f syncDBindingFixture) epochRefusedBeforeRecord(name string) {
+// epochRefusedThenAnswered: for each branch, a locator whose epoch is a JSON
+// array is refused, and the same read of the writer's own text afterwards is
+// answered and records exactly its locator: a refused read does not spoil the
+// binding for the read that follows. The leaf does not show where in the
+// routine the refusal stands: a refused statement leaves no record whatever
+// its order, so no single session can see that. The order is shown by the
+// two-session leaves of EpochLocks.
+func (f syncDBindingFixture) epochRefusedThenAnswered(name string) {
 	f.t.Helper()
-	capsule := func(stage string) string {
-		var text string
-		err := f.tx.QueryRowContext(context.Background(), `SELECT manifest_version FROM sync_writer_capabilities
-			WHERE account_id=$1 AND principal=session_user AND NOT enabled AND capability LIKE '$d/open/%'`, f.account).Scan(&text)
-		syncDAssert(f.t, err == nil, name+": the binding's capsule could not be read "+stage)
-		return text
-	}
-	if name == "OrdinaryRefusedBeforeRecord" {
+	if name == "OrdinaryRefusedThenAnswered" {
 		at := f.seedEpochOrdinary(name, 1)
 		f.storeEpoch(name, "sync_receipts", "JSONArray", at.lifecycle)
-		before := capsule("before the refused read")
 		f.statement(func() *sql.Row { return f.syncDReadCall(nil) }, "D0002",
-			"OrdinaryRefusedBeforeRecord: an ordinary read of a receipt with an array epoch was not refused D0002")
-		syncDAssert(f.t, capsule("after the refused read") == before,
-			"OrdinaryRefusedBeforeRecord: the refused ordinary read left the binding's capsule changed")
+			"OrdinaryRefusedThenAnswered: an ordinary read of a receipt with an array epoch was not refused D0002")
 		f.storeEpoch(name+" restored", "sync_receipts", "Canonical", at.lifecycle)
 		r, err := f.syncDReadScan("")
-		syncDAssert(f.t, err == nil && r.found, "OrdinaryRefusedBeforeRecord: the ordinary read of the restored receipt did not answer found")
+		syncDAssert(f.t, err == nil && r.found, "OrdinaryRefusedThenAnswered: the ordinary read of the restored receipt did not answer found")
 		f.expectRecords(at.ordinaryReadLast(), "", name+" after the read of the restored receipt")
 		return
 	}
 	at, members, commit := f.seedEpochReuse(name, 1)
 	f.ordinaryFirst(name)
 	f.storeEpoch(name, "sync_reuse_refusals", "JSONArray", at.lifecycle)
-	before := capsule("before the refused read")
 	f.statement(func() *sql.Row { return f.syncDReadProbe(syncDReuseConflict) }, "D0002",
-		"ReuseRefusedBeforeRecord: a reuse read of a refusal with an array epoch was not refused D0002")
-	syncDAssert(f.t, capsule("after the refused read") == before,
-		"ReuseRefusedBeforeRecord: the refused reuse read left the binding's capsule changed")
+		"ReuseRefusedThenAnswered: a reuse read of a refusal with an array epoch was not refused D0002")
 	f.storeEpoch(name+" restored", "sync_reuse_refusals", "Canonical", at.lifecycle)
 	r, err := f.syncDReadScan(syncDReuseConflict)
-	syncDAssert(f.t, err == nil, "ReuseRefusedBeforeRecord: the reuse read of the restored refusal returned an error")
+	syncDAssert(f.t, err == nil, "ReuseRefusedThenAnswered: the reuse read of the restored refusal returned an error")
 	f.expectReuseHitAt(r, at, syncDReuseBody, syncDReuseSig, members, commit, name+" restored")
 	f.expectRecords(at.readLast(), "", name+" after the read of the restored refusal")
 }
