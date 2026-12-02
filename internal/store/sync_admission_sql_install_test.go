@@ -179,7 +179,7 @@ WITH routines AS (
 ), checked AS (
     SELECT DISTINCT proname FROM routines p WHERE p.proowner = p.expected_owner
       AND p.prosecdef AND NOT p.proisstrict AND p.provolatile = 'v' AND p.proparallel = 'u'
-      AND p.proretset = (p.proname IN ('sync_d_open', 'sync_d_context', 'sync_d_read', 'sync_d_verifier'))
+      AND p.proretset = (p.proname IN ('sync_d_open', 'sync_d_context', 'sync_d_read', 'sync_d_verifier', 'sync_d_observe'))
       AND (p.proname <> 'sync_d_open' OR pg_get_function_result(p.oid) =
            'TABLE(physical_tx bigint, backend_pid integer, disposition text, original jsonb, candidate_sequence bigint)')
       AND (p.proname <> 'sync_d_context' OR pg_get_function_result(p.oid) =
@@ -189,6 +189,8 @@ WITH routines AS (
            'TABLE(found boolean, op_key text, op_input bytea, body bytea, signature bytea, history jsonb, ordinal bigint, settled_at timestamp with time zone, retain_until timestamp with time zone, prefix_members bytea, prefix_commitment bytea, receipt_status text, receipt_reason text, result_commitment bytea, causal_result bytea)')
       AND (p.proname <> 'sync_d_verifier' OR pg_get_function_result(p.oid) =
            'TABLE(found boolean, public_key bytea, valid_from timestamp with time zone, retired_at timestamp with time zone)')
+      AND (p.proname <> 'sync_d_observe' OR pg_get_function_result(p.oid) =
+           'TABLE(observed text, prior_id bytea, prior_envelope bytea)')
       AND p.proconfig = ARRAY['search_path=pg_catalog, ' || quote_ident(p.nspname) || ', pg_temp']
       AND p.proacl IS NOT NULL AND has_function_privilege(p.proowner, p.oid, 'EXECUTE')
       AND NOT EXISTS (SELECT FROM aclexplode(p.proacl) x WHERE x.grantee <> p.proowner)
@@ -200,6 +202,7 @@ WITH routines AS (
           ('sync_d_check_prefix', 'text, bytea, bigint, integer, text, bigint', 'bytea'),
           ('sync_d_read', 'text, bytea, bigint, integer, bytea', 'record'),
           ('sync_d_verifier', 'text, bytea, bigint, integer, text, jsonb', 'record'),
+          ('sync_d_observe', 'text, bytea, bigint, integer, text, text, text', 'record'),
           ('sync_d_binding_end_fn', '', 'trigger'))
 ), trig AS (
     SELECT t.* FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
@@ -208,7 +211,7 @@ WITH routines AS (
       AND c.relname = 'sync_writer_capabilities'
 )
 SELECT CASE WHEN $2 THEN
-    (SELECT count(*) FROM routines) = 8 AND (SELECT count(*) FROM checked) = 8
+    (SELECT count(*) FROM routines) = 9 AND (SELECT count(*) FROM checked) = 9
     AND (SELECT count(*) FROM trig) = 1 AND EXISTS (
         SELECT FROM trig t JOIN routines p ON p.oid = t.tgfoid
         WHERE p.proname = 'sync_d_binding_end_fn' AND t.tgtype = 5 AND t.tgconstraint <> 0
@@ -391,7 +394,7 @@ func syncDPrincipalInstallationLeaves(t *testing.T, db *sql.DB, schema, outsider
 		_, err = tx.ExecContext(t.Context(), draft)
 		syncDAssert(t, err == nil, "binding installation refused an installer other than the canonical owner")
 		var owned bool
-		err = tx.QueryRowContext(t.Context(), `SELECT count(*) = 8 AND bool_and(pg_get_userbyid(p.proowner) = 'witself_sync_owner')
+		err = tx.QueryRowContext(t.Context(), `SELECT count(*) = 9 AND bool_and(pg_get_userbyid(p.proowner) = 'witself_sync_owner')
 			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 			WHERE n.nspname = $1 AND left(p.proname, 7) = 'sync_d_'`, schema).Scan(&owned)
 		syncDAssert(t, err == nil && owned, "binding installation by another installer left a routine with another owner")

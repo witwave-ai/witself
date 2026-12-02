@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup and the completion trigger.
+-- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup, the observe routine (its collision arm) and the completion trigger.
 -- After the installation block it adds the refusal row's own issuer locator and coordinate (A79), as plain statements.
 -- +goose Up
 -- +goose StatementBegin
@@ -992,6 +992,250 @@ END
 $body$;
 $ddl$,
 $ddl$
+CREATE FUNCTION @app@.sync_d_observe(account text, op bytea, physical_tx bigint,
+                                     backend_pid integer, realm text, agent text, purpose text)
+RETURNS TABLE(observed text, prior_id bytea, prior_envelope bytea)
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
+AS $body$
+DECLARE
+    c jsonb;
+    mode text;
+    bound_observed jsonb;
+    is_collision boolean;
+    status_out text;
+    orig_lif bigint;
+    orig_mark bytea;
+    iss_lif bigint;
+    iss_mark bytea;
+    decimal_rx constant text := '^(0|[1-9][0-9]{0,18})$';
+    hex32_rx constant text := '^[0-9a-f]{32}$';
+    label_rx constant text := '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$';
+BEGIN
+    -- Piece OBS1 of the observe cut (A81): the purposes `source` and
+    -- `ordinary` are installed for a collision only, and the routine answers no
+    -- status but `collision`; every other arm is refused in one statement
+    -- until a later piece installs it. Every refusal up to the lock of the
+    -- live agent takes no row lock (A82, A86, A87). A collision is the frozen
+    -- predicate sync_d_open recorded; SQL authenticates nothing here (A2).
+    IF purpose IS NULL OR purpose NOT IN ('ordinary', 'target_only', 'source') THEN
+        RAISE EXCEPTION 'sync admission denied: observe purpose rejected' USING ERRCODE = 'D0001';
+    END IF;
+    IF realm IS NULL OR agent IS NULL THEN
+        RAISE EXCEPTION 'sync admission denied: observe target missing' USING ERRCODE = 'D0001';
+    END IF;
+    -- The bound mode, peeked as sync_d_context peeks it; sync_d_require then
+    -- checks the row for that mode's own right.
+    SELECT (b.manifest_version::jsonb)->>'mode' INTO mode
+      FROM @app@.sync_writer_capabilities AS b
+     WHERE b.account_id = account AND b.principal = session_user
+       AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
+       AND NOT b.enabled AND b.revoked_generation = 0;
+    IF mode IS NULL THEN
+        RAISE EXCEPTION 'sync admission denied: observe unbound' USING ERRCODE = 'D0001';
+    END IF;
+    IF mode = 'source' THEN
+        IF purpose <> 'source' THEN
+            RAISE EXCEPTION 'sync admission denied: observe mode mismatch source' USING ERRCODE = 'D0001';
+        END IF;
+        c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.source');
+        -- A87: the disposition is read back only as sync_d_open writes it for
+        -- a source binding, `source` (0004:541); anything else is D0003.
+        IF c->>'disposition' IS DISTINCT FROM 'source' THEN
+            RAISE EXCEPTION 'sync admission capsule disposition corrupt' USING ERRCODE = 'D0003';
+        END IF;
+    ELSIF mode = 'inbound' THEN
+        IF purpose = 'source' THEN
+            RAISE EXCEPTION 'sync admission denied: observe mode mismatch inbound' USING ERRCODE = 'D0001';
+        END IF;
+        c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+        IF purpose = 'ordinary' THEN
+            -- A87: an ordinary observe is made for a new operation. The
+            -- disposition is one of the values sync_d_open records for an
+            -- inbound binding (legacy, source_only or terminal at 0004:523-529,
+            -- absent at 0004:532), else D0003; any but `absent` is refused.
+            IF (c->>'disposition') IS NULL
+               OR (c->>'disposition') NOT IN ('absent', 'terminal', 'legacy', 'source_only') THEN
+                RAISE EXCEPTION 'sync admission capsule disposition corrupt' USING ERRCODE = 'D0003';
+            END IF;
+            IF (c->>'disposition') <> 'absent' THEN
+                RAISE EXCEPTION 'sync admission denied: observe operation not new' USING ERRCODE = 'D0001';
+            END IF;
+            c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.new');
+        ELSE
+            RAISE EXCEPTION 'sync admission denied: observe target_only not installed' USING ERRCODE = 'D0001';
+        END IF;
+    ELSE
+        RAISE EXCEPTION 'sync admission denied: observe mode unknown' USING ERRCODE = 'D0001';
+    END IF;
+    -- The contract's "check exact open target": T is the opened realm and agent.
+    IF c->>'realm' IS DISTINCT FROM realm OR c->>'agent' IS DISTINCT FROM agent THEN
+        RAISE EXCEPTION 'sync admission denied: observe target not opened' USING ERRCODE = 'D0001';
+    END IF;
+    IF pg_catalog.jsonb_typeof(c->'phase') IS DISTINCT FROM 'string' THEN
+        RAISE EXCEPTION 'sync admission capsule phase corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF c->>'phase' IS DISTINCT FROM 'initial' AND c->>'phase' IS DISTINCT FROM 'observed' THEN
+        RAISE EXCEPTION 'sync admission denied: observe phase closed' USING ERRCODE = 'D0001';
+    END IF;
+    -- A82, A85 (3): T is bound once. The record is read back only in the
+    -- exact shape this routine writes, beside the phase `observed`, else
+    -- D0003; the same T and purpose again is answered from it, with no lock
+    -- and no write; another purpose is D0001.
+    bound_observed := c->'observed';
+    IF bound_observed IS NOT NULL THEN
+        IF c->>'phase' IS DISTINCT FROM 'observed'
+           OR pg_catalog.jsonb_typeof(bound_observed) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'sync admission capsule observed corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        IF NOT (bound_observed ?& ARRAY['realm', 'agent', 'purpose', 'status'])
+           OR bound_observed - ARRAY['realm', 'agent', 'purpose', 'status'] <> '{}'::jsonb
+           OR pg_catalog.jsonb_typeof(bound_observed->'realm') IS DISTINCT FROM 'string'
+           OR pg_catalog.jsonb_typeof(bound_observed->'agent') IS DISTINCT FROM 'string'
+           OR pg_catalog.jsonb_typeof(bound_observed->'purpose') IS DISTINCT FROM 'string'
+           OR (bound_observed->>'purpose') NOT IN ('ordinary', 'source')
+           OR (bound_observed->>'status') IS DISTINCT FROM 'collision' THEN
+            RAISE EXCEPTION 'sync admission capsule observed corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        IF (bound_observed->>'realm') IS DISTINCT FROM realm
+           OR (bound_observed->>'agent') IS DISTINCT FROM agent
+           OR (bound_observed->>'purpose') IS DISTINCT FROM purpose THEN
+            RAISE EXCEPTION 'sync admission denied: observe target mismatch' USING ERRCODE = 'D0001';
+        END IF;
+        observed := bound_observed->>'status';
+        prior_id := NULL;
+        prior_envelope := NULL;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+    IF c->>'phase' IS DISTINCT FROM 'initial' THEN
+        RAISE EXCEPTION 'sync admission capsule phase corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    -- A83: every member this routine reads is guarded at its writer's bounds
+    -- (sync_d_open, 0004:332-420) before any cast.
+    IF pg_catalog.jsonb_typeof(c->'incoming') IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'sync admission capsule incoming corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF pg_catalog.jsonb_typeof(c->'collision') IS DISTINCT FROM 'boolean' THEN
+        RAISE EXCEPTION 'sync admission capsule collision corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    is_collision := (c->>'collision')::boolean;
+    IF pg_catalog.jsonb_typeof(c#>'{incoming,original_lifecycle_epoch}') IS DISTINCT FROM 'string'
+       OR (c#>>'{incoming,original_lifecycle_epoch}') COLLATE pg_catalog."C" !~ decimal_rx
+       OR (c#>>'{incoming,original_lifecycle_epoch}')::numeric > 9007199254740991 THEN
+        RAISE EXCEPTION 'sync admission capsule incoming corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF pg_catalog.jsonb_typeof(c#>'{incoming,original_restore_marker}') IS DISTINCT FROM 'string'
+       OR (c#>>'{incoming,original_restore_marker}') COLLATE pg_catalog."C" !~ hex32_rx THEN
+        RAISE EXCEPTION 'sync admission capsule incoming corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF mode = 'inbound' THEN
+        IF pg_catalog.jsonb_typeof(c->'issuer') IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'sync admission capsule issuer corrupt' USING ERRCODE = 'D0003';
+        END IF;
+        IF pg_catalog.jsonb_typeof(c#>'{issuer,issuer_lifecycle_epoch}') IS DISTINCT FROM 'string'
+           OR (c#>>'{issuer,issuer_lifecycle_epoch}') COLLATE pg_catalog."C" !~ decimal_rx
+           OR (c#>>'{issuer,issuer_lifecycle_epoch}')::numeric > 9007199254740991
+           OR pg_catalog.jsonb_typeof(c#>'{issuer,issuer_restore_marker}') IS DISTINCT FROM 'string'
+           OR (c#>>'{issuer,issuer_restore_marker}') COLLATE pg_catalog."C" !~ hex32_rx
+           OR pg_catalog.jsonb_typeof(c#>'{issuer,issuer_id}') IS DISTINCT FROM 'string'
+           OR (c#>>'{issuer,issuer_id}') COLLATE pg_catalog."C" !~ label_rx
+           OR pg_catalog.jsonb_typeof(c#>'{issuer,authority_stream}') IS DISTINCT FROM 'string'
+           OR (c#>>'{issuer,authority_stream}') COLLATE pg_catalog."C" !~ label_rx
+           OR pg_catalog.jsonb_typeof(c#>'{issuer,signing_key_id}') IS DISTINCT FROM 'string'
+           OR (c#>>'{issuer,signing_key_id}') COLLATE pg_catalog."C" !~ label_rx THEN
+            RAISE EXCEPTION 'sync admission capsule issuer corrupt' USING ERRCODE = 'D0003';
+        END IF;
+    END IF;
+    -- L4 (A85 (1)): the live agent, then its preference row, on the collision
+    -- path too. The agent's row is re-read under the lock, so a target that
+    -- stopped being live while this call waited for it is refused.
+    PERFORM 1 FROM @app@.agents AS g
+     JOIN @app@.realms AS r ON r.id = g.realm_id
+     WHERE g.id = agent AND g.realm_id = realm AND r.account_id = account
+       AND g.deleted_at IS NULL AND r.deleted_at IS NULL
+     FOR UPDATE OF g;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied: observe target not live' USING ERRCODE = 'D0001';
+    END IF;
+    PERFORM 1 FROM @app@.agent_dashboard_preferences AS p
+     WHERE p.account_id = account AND p.realm_id = realm AND p.agent_id = agent
+     FOR UPDATE;
+    -- L4b (A85 (1), (2)): the existing original incarnation; for an inbound
+    -- binding also the issuing incarnation, the two in the order of their
+    -- full primary key and once when they are one row, then the issuing
+    -- verifier row.
+    IF mode = 'source' THEN
+        PERFORM 1 FROM @app@.sync_incarnations AS i
+         WHERE i.account_id = account
+           AND i.lifecycle_epoch = (c#>>'{incoming,original_lifecycle_epoch}')::bigint
+           AND i.restore_marker = pg_catalog.decode(c#>>'{incoming,original_restore_marker}', 'hex')
+         FOR KEY SHARE;
+    ELSE
+        orig_lif := (c#>>'{incoming,original_lifecycle_epoch}')::bigint;
+        orig_mark := pg_catalog.decode(c#>>'{incoming,original_restore_marker}', 'hex');
+        iss_lif := (c#>>'{issuer,issuer_lifecycle_epoch}')::bigint;
+        iss_mark := pg_catalog.decode(c#>>'{issuer,issuer_restore_marker}', 'hex');
+        IF orig_lif < iss_lif OR (orig_lif = iss_lif AND orig_mark <= iss_mark) THEN
+            PERFORM 1 FROM @app@.sync_incarnations AS i
+             WHERE i.account_id = account AND i.lifecycle_epoch = orig_lif
+               AND i.restore_marker = orig_mark FOR KEY SHARE;
+            IF orig_lif <> iss_lif OR orig_mark <> iss_mark THEN
+                PERFORM 1 FROM @app@.sync_incarnations AS i
+                 WHERE i.account_id = account AND i.lifecycle_epoch = iss_lif
+                   AND i.restore_marker = iss_mark FOR KEY SHARE;
+            END IF;
+        ELSE
+            PERFORM 1 FROM @app@.sync_incarnations AS i
+             WHERE i.account_id = account AND i.lifecycle_epoch = iss_lif
+               AND i.restore_marker = iss_mark FOR KEY SHARE;
+            PERFORM 1 FROM @app@.sync_incarnations AS i
+             WHERE i.account_id = account AND i.lifecycle_epoch = orig_lif
+               AND i.restore_marker = orig_mark FOR KEY SHARE;
+        END IF;
+        PERFORM 1 FROM @app@.sync_verifier_history AS v
+         WHERE v.account_id = account
+           AND v.issuer_id = c#>>'{issuer,issuer_id}'
+           AND v.authority_stream = c#>>'{issuer,authority_stream}'
+           AND v.signing_key_id = c#>>'{issuer,signing_key_id}'
+         FOR SHARE;
+    END IF;
+    -- A81: the collision arm. The prior observation (absent, operation or
+    -- unavailable), for `source` as for `ordinary`, is the next piece's.
+    IF is_collision THEN
+        status_out := 'collision';
+    ELSE
+        RAISE EXCEPTION 'sync admission denied: observe prior observation not installed'
+            USING ERRCODE = 'D0001';
+    END IF;
+    UPDATE @app@.sync_writer_capabilities AS b
+       SET manifest_version = (c
+           || pg_catalog.jsonb_build_object('phase', 'observed',
+                'observed', pg_catalog.jsonb_build_object(
+                    'realm', realm, 'agent', agent,
+                    'purpose', purpose, 'status', status_out))
+           )::text
+     WHERE b.account_id = account AND b.principal = session_user
+       AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
+       AND NOT b.enabled AND b.revoked_generation = 0
+       AND (b.manifest_version::jsonb)->>'phase' = 'initial';
+    -- A84: nothing else writes this row inside this statement of this
+    -- transaction, so the guard below cannot be reached; it stays (A37).
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission capsule gone' USING ERRCODE = 'D0003';
+    END IF;
+    observed := status_out;
+    prior_id := NULL;
+    prior_envelope := NULL;
+    RETURN NEXT;
+    RETURN;
+-- A83: a cast that fails after the guards says the stored binding is broken
+-- (a capsule that is not JSON fails the mode peek's cast): D0003, never D0001.
+EXCEPTION WHEN data_exception THEN
+    RAISE EXCEPTION 'sync admission capsule cast failure' USING ERRCODE = 'D0003';
+END
+$body$;
+$ddl$,
+$ddl$
 CREATE FUNCTION @app@.sync_d_read(account text, op bytea, physical_tx bigint,
                                   backend_pid integer, conflict bytea)
 RETURNS TABLE(found boolean, op_key text, op_input bytea, body bytea,
@@ -1581,6 +1825,7 @@ $ddl$
         'sync_d_check_prefix(text,bytea,bigint,integer,text,bigint)',
         'sync_d_read(text,bytea,bigint,integer,bytea)',
         'sync_d_verifier(text,bytea,bigint,integer,text,jsonb)',
+        'sync_d_observe(text,bytea,bigint,integer,text,text,text)',
         'sync_d_binding_end_fn()'
     ] LOOP
         ddl := pg_catalog.format('%I.%s', app, item);
