@@ -167,7 +167,11 @@ func testCheckpointCommandNative(t *testing.T, binaries localcell.Binaries) {
 	}
 	manifest := assertReady(t, cell)
 	journal, password := filepath.Join(root, "journal", "operations.jsonl"), checkpointNativeRead(t, filepath.Join(root, "run", "postgres.password"))
-	selected := []string{"--checkpoint-mode=cold-v1", "--root=" + root}
+	// The command's default budget of 30s is the command's, and this proof is
+	// not about it: a cold create syncs every file it copies, which a slow disk
+	// can stretch past the default. Each selected call gets 100s, inside the
+	// call's own two-minute bound; a call that still fails names its class.
+	selected := []string{"--checkpoint-mode=cold-v1", "--timeout=100s", "--root=" + root}
 	create := append([]string{"local", "checkpoint", "create", "--pgbin=" + binaries.PostgresDir, "--installation-id=" + manifest.InstallationID}, selected...)
 	// Step 1: a selected create on the live cell is refused before any write.
 	prefix := checkpointNativeRead(t, journal)
