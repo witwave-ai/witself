@@ -58,6 +58,25 @@ func requirePostgresFixture(t *testing.T) postgresFixture {
 		t.Skip("store allocator proof requires a configured test database")
 	}
 	pg := postgresFixture{dsn, connectPostgresFixture(t, dsn)}
+	// These tests use fixed database names. One run at a time may hold them on
+	// a server: the fixture's connection takes a session lock for the test's
+	// length, released when the connection ends, also when the test process is
+	// killed. A second run through the same base database fails here instead
+	// of removing the first one's databases under it. (A session lock belongs
+	// to one database: two runs that reach one server through different base
+	// databases are not kept apart by it, and must not share a server.)
+	var held bool
+	if err := pg.conn.QueryRow(t.Context(), "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", fixtureLockName).Scan(&held); err != nil || !held {
+		t.Fatal("another run of the store allocator proof holds the fixture names on this server")
+	}
+	// A run that was killed never reached its cleanup and left its fixture
+	// databases behind. With the lock held no live run owns them, so they are
+	// removed before this run as they would have been after that one: an
+	// ordinary drop, never forced. Otherwise one killed run would fail every
+	// later run on the same server.
+	if !pg.dropFixtures(t.Context()) {
+		t.Fatal("remove a test-owned fixture database left by an earlier run")
+	}
 	for slot := 1; slot <= 3; slot++ {
 		pg.assertExists(t, baseFixture(slot), false)
 		pg.assertExists(t, derivedFixture(slot), false)
@@ -65,15 +84,30 @@ func requirePostgresFixture(t *testing.T) postgresFixture {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		for slot := 1; slot <= 3; slot++ {
-			for _, name := range []string{baseFixture(slot), derivedFixture(slot)} {
-				if _, err := pg.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()); err != nil {
-					t.Error("remove a test-owned fixture database")
-				}
-			}
+		if !pg.dropFixtures(ctx) {
+			t.Error("remove a test-owned fixture database")
 		}
 	})
 	return pg
+}
+
+// fixtureLockName names the session lock that keeps two runs of these tests
+// from using the fixed fixture names on one server at once. It is not the
+// allocator's own lock.
+const fixtureLockName = "witself store allocator proof fixtures"
+
+// dropFixtures removes the six test-owned fixture databases that exist, each
+// with one ordinary drop, and reports whether every drop succeeded.
+func (pg postgresFixture) dropFixtures(ctx context.Context) bool {
+	ok := true
+	for slot := 1; slot <= 3; slot++ {
+		for _, name := range []string{baseFixture(slot), derivedFixture(slot)} {
+			if _, err := pg.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()); err != nil {
+				ok = false
+			}
+		}
+	}
+	return ok
 }
 
 func (pg postgresFixture) allocator() allocator {
