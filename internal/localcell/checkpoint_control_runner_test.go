@@ -345,40 +345,53 @@ func TestCheckpointControlRunner(t *testing.T) {
 			}
 		})
 	}
-	for _, timeout := range []bool{false, true} {
-		t.Run(map[bool]string{false: "T7_cancelled", true: "T7_timed_out"}[timeout], func(t *testing.T) {
+	t.Run("T7_cancelled", func(t *testing.T) {
+		c := controlFixture(t, controlScript{Block: true, Poll: poll}).cell
+		c.cfg.Timeout = bound
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ready := make(chan bool, 1)
+		go func() {
+			ok := controlWait(bound, poll, func() bool {
+				_, err := os.Stat(filepath.Join(c.cfg.Binaries.PostgresDir, "blocked-1"))
+				return err == nil
+			})
+			cancel()
+			ready <- ok
+		}()
+		_, err := c.checkpointControl(ctx)
+		if !<-ready {
+			t.Fatal("blocked stand-in did not launch")
+		}
+		controlRecords(t, c, 1, bound, poll, false)
+		if err == nil || err.Error() != "PostgreSQL command cancelled" {
+			t.Fatal("blocked runner fixed text differs")
+		}
+	})
+	t.Run("T7_timed_out", func(t *testing.T) {
+		// The command timeout can beat the stand-in to its block marker.
+		// Such an attempt checks the error text but cannot prove the runner
+		// killed a blocked stand-in, so retry with a fresh fixture and more time.
+		timeout := max(5*launch, 200*time.Millisecond)
+		for attempt := 1; ; attempt++ {
 			c := controlFixture(t, controlScript{Block: true, Poll: poll}).cell
-			c.cfg.Timeout = bound
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if timeout {
-				c.cfg.Timeout = max(5*launch, 200*time.Millisecond)
-			}
-			ready := make(chan bool, 1)
-			go func() {
-				ok := controlWait(bound, poll, func() bool {
-					_, err := os.Stat(filepath.Join(c.cfg.Binaries.PostgresDir, "blocked-1"))
-					return err == nil
-				})
-				if !timeout {
-					cancel()
-				}
-				ready <- ok
-			}()
-			_, err := c.checkpointControl(ctx)
-			if !<-ready {
-				t.Fatal("blocked stand-in did not launch")
-			}
-			controlRecords(t, c, 1, bound, poll, false)
-			want := "PostgreSQL command cancelled"
-			if timeout {
-				want = "PostgreSQL command timed out"
-			}
-			if err == nil || err.Error() != want {
+			c.cfg.Timeout = timeout
+			_, err := c.checkpointControl(t.Context())
+			if err == nil || err.Error() != "PostgreSQL command timed out" {
 				t.Fatal("blocked runner fixed text differs")
 			}
-		})
-	}
+			_, markerErr := os.Stat(filepath.Join(c.cfg.Binaries.PostgresDir, "blocked-1"))
+			if markerErr == nil {
+				controlRecords(t, c, 1, bound, poll, false)
+				t.Logf("blocked stand-in timed out on attempt %d (timeout=%s)", attempt, timeout)
+				return
+			}
+			if !errors.Is(markerErr, os.ErrNotExist) || timeout == bound {
+				t.Fatal("blocked stand-in did not launch")
+			}
+			timeout = min(2*timeout, bound)
+		}
+	})
 }
 
 func mustControlDeadline(t *testing.T) time.Time {
