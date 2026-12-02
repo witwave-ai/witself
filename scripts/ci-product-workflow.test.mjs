@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import test from 'node:test';
+import {stripVTControlCharacters} from 'node:util';
 import {assertGate} from './ci-product-gate.mjs';
 import {classifyChanges} from './ci-product-scope.mjs';
 import {checkGoTestJSON} from './ci-go-test-json-check.mjs';
@@ -126,7 +127,7 @@ test('database-backed workflow env maps require package databases', () => {
 });
 
 const wrapperDependencies = {
-  go: ['go-rest', 'go-store', 'go-capture-principals', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-unix', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
+  go: ['go-rest', 'go-store', 'go-capture-principals', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'localcell-unix', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
   'release-config': ['release-config-full'],
   'homebrew-formula': ['homebrew-formula-full'],
   helm: ['helm-full'],
@@ -703,14 +704,13 @@ test('checkpoint requirements reject missing and stale names on the affected row
   assert.throws(() => assertCheckpointNames('unix', [name, name], [name]), {message: /^unix duplicate checkpoint requirement\n/}, 'a duplicate name is accepted');
 });
 
-function assertLocalcellWindowsJob(ci) {
-  const label = 'localcell-windows';
+function localcellWindowsJob(ci, label) {
   assert.equal(ci.env, undefined, `${label}: no inherited workflow environment`);
   const job = ci.jobs[label];
-  assert(job, 'Missing native Windows Local Cell job');
+  assert(job, `Missing Windows Local Cell job: ${label}`);
   needs(job, ['changes'], label);
-  assert.equal(expression(job.if), "needs.changes.outputs.application == 'true'");
-  assert.equal(job['runs-on'], 'windows-latest');
+  assert.equal(expression(job.if), "needs.changes.outputs.application == 'true'", `${label}: positive application classification only`);
+  assert.equal(job['runs-on'], 'windows-latest', `${label}: must use windows-latest`);
   assert.deepEqual(job.permissions, {contents: 'read'});
   assert.equal(job['timeout-minutes'], 80);
   for (const key of ['continue-on-error', 'environment', 'env', 'services', 'secrets', 'strategy', 'defaults']) {
@@ -727,8 +727,30 @@ function assertLocalcellWindowsJob(ci) {
   assert.equal(node.uses, action(ci.jobs.changes, 'actions/setup-node@', 'changes').uses);
   assert.deepEqual(node.with, {'node-version': 22});
   assert.deepEqual(job.steps.slice(0, 3), [checkout, go, node]);
+  for (const step of job.steps) {
+    for (const key of ['continue-on-error', 'working-directory', 'timeout-minutes']) {
+      assert.equal(step[key], undefined, `${label}: ${step.name ?? step.uses} cannot override ${key}`);
+    }
+  }
+  return job;
+}
+
+function assertLocalcellWindowsSteps(job, label, expectedNames, expectedRuns) {
   const checks = job.steps.slice(3);
-  assert.deepEqual(checks.map(step => step.name), ['Build Local Cell packages', 'Vet Local Cell packages', 'Test Go JSON result checker', 'Test Local Cell packages and require complete results', checkpointStage, 'Provision pinned PostgreSQL sixteen', 'Prove native PostgreSQL sixteen lifecycle', 'Prove native service restart or record adapter capability', 'Clean PostgreSQL proof tree']);
+  assert.deepEqual(checks.map(step => step.name), expectedNames, `${label}: exact ordered steps`);
+  assert.deepEqual(checks.map(step => step.run.trim()), expectedRuns,
+    `${label}: execution is narrow, complete, and fails closed`);
+  for (const step of checks) assert.equal(step.shell, 'pwsh');
+  return checks;
+}
+
+function assertLocalcellWindowsUnitJob(ci) {
+  const label = 'localcell-windows';
+  const job = localcellWindowsJob(ci, label);
+  const expectedNames = [
+    'Build Local Cell packages', 'Vet Local Cell packages', 'Test Go JSON result checker',
+    'Test Local Cell packages and require complete results', checkpointStage,
+  ];
   const packages = './cmd/witself ./cmd/witself-server ./cmd/witself-worker ./internal/localcell/... ./internal/tools/localcellharness/... ./internal/runtimeconfig/...';
   const expectedRuns = [
     `go build ${packages}`,
@@ -744,6 +766,26 @@ function assertLocalcellWindowsJob(ci) {
       'if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }',
     ].join('\n'),
     ['$goExit = 1', '& {', `  ${checkpointTest}`, '  $script:goExit = $LASTEXITCODE', `} | ${checkpointCheck(label)}`, '$parserExit = $LASTEXITCODE', 'if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }'].join('\n'),
+  ];
+  assertLocalcellWindowsSteps(job, label, expectedNames, expectedRuns);
+  for (const step of job.steps) {
+    assert.equal(step.if, undefined, `${label}: required steps cannot skip`);
+    assert.equal(step.env, undefined, `${label}: package steps run without PostgreSQL`);
+  }
+}
+
+const windowsNativeModulesStage = 'Prepare Go modules for offline native builds';
+const windowsProvisionStage = 'Provision pinned PostgreSQL sixteen';
+const windowsLifecycleStage = 'Prove native PostgreSQL sixteen lifecycle';
+const windowsServiceStage = 'Prove native service restart or record adapter capability';
+const windowsCleanupStage = 'Clean PostgreSQL proof tree';
+
+function assertLocalcellWindowsNativeJob(ci) {
+  const label = 'localcell-windows-native';
+  const job = localcellWindowsJob(ci, label);
+  const expectedNames = [windowsNativeModulesStage, windowsProvisionStage, windowsLifecycleStage, windowsServiceStage, windowsCleanupStage];
+  const expectedRuns = [
+    'go list -mod=readonly -deps ./cmd/witself ./cmd/witself-server ./cmd/witself-worker ./internal/tools/localcellharness > $null',
     './scripts/ci-postgres16-windows.ps1',
     [
       "$proofJSON = Join-Path $env:RUNNER_TEMP 'lc-pg16\\proof.json'",
@@ -772,13 +814,9 @@ function assertLocalcellWindowsJob(ci) {
     ].join('\n'),
     './scripts/ci-postgres16-windows.ps1 -Cleanup',
   ];
-  assert.deepEqual(checks.map(step => step.run.trim()), expectedRuns,
-    `${label}: unit execution stays unchanged and both native proofs are narrow, complete, and fail closed`);
-  for (const step of checks) assert.equal(step.shell, 'pwsh');
-  const proof = checks[6];
-  const serviceProof = checks[7];
-  const cleanup = checks[8];
-  assert.equal(serviceProof.run, `${expectedRuns[7]}\n`, `${label}: service proof run text is byte-exact`);
+  const [, , proof, serviceProof, cleanup] = assertLocalcellWindowsSteps(job, label, expectedNames, expectedRuns);
+  assert.equal(proof.run, `${expectedRuns[2]}\n`, `${label}: lifecycle proof run text is byte-exact`);
+  assert.equal(serviceProof.run, `${expectedRuns[3]}\n`, `${label}: service proof run text is byte-exact`);
   assert.deepEqual(proof.env, {
     WITSELF_LOCALCELL_PGBIN: '${{ runner.temp }}\\lc-pg16\\pgsql\\bin',
     TEMP: '${{ env.WITSELF_LC_PROOF_TEMP }}',
@@ -790,9 +828,6 @@ function assertLocalcellWindowsJob(ci) {
     `${label}: native and parser exits are evaluated after the diagnostic projection`);
   assert.equal(expression(cleanup.if), 'always()', `${label}: cleanup also runs after failure`);
   for (const step of job.steps) {
-    for (const key of ['continue-on-error', 'working-directory']) {
-      assert.equal(step[key], undefined, `${label}: step cannot override ${key}`);
-    }
     if (step !== cleanup) assert.equal(step.if, undefined, `${label}: required steps cannot skip`);
     if (step !== proof && step !== serviceProof) assert.equal(step.env, undefined, `${label}: only the two native proofs receive PostgreSQL`);
   }
@@ -822,10 +857,15 @@ function assertLocalcellUnixJob(ci) {
   }
   assert(!JSON.stringify(job).includes('secrets.'), `${label}: no secret access`);
   const windows = ci.jobs['localcell-windows'];
+  const windowsNative = ci.jobs['localcell-windows-native'];
   assert.deepEqual(job.steps.slice(0, 3), windows.steps.slice(0, 3), `${label}: same pinned checkout and toolchain`);
   const checks = job.steps.slice(3);
   const packages = './cmd/witself ./cmd/witself-server ./cmd/witself-worker ./internal/localcell/... ./internal/tools/localcellharness/... ./internal/runtimeconfig/...';
-  assert.deepEqual(checks.map(step => step.name), windows.steps.slice(3).map(step => step.name), `${label}: same ordered lifecycle and service proof stages`);
+  const windowsChecks = [
+    ...windows.steps.slice(3),
+    ...windowsNative.steps.slice(3).filter(step => step.name !== windowsNativeModulesStage),
+  ];
+  assert.deepEqual(checks.map(step => step.name), windowsChecks.map(step => step.name), `${label}: same ordered lifecycle and service proof stages`);
   assert.deepEqual(checks.map(step => step.run.trim()), [
     `go build ${packages}`,
     `go vet ${packages}`,
@@ -1364,8 +1404,8 @@ test('PowerShell mocked checksum mismatch terminates before archive access', t =
 });
 
 test('Windows PowerShell service proof preserves both exits and projects only complete boot fields', t => {
-  const script = workflows['ci.yml'].jobs['localcell-windows'].steps
-    .find(step => step.name === 'Prove native service restart or record adapter capability').run;
+  const script = workflows['ci.yml'].jobs['localcell-windows-native'].steps
+    .find(step => step.name === windowsServiceStage).run;
   const bootFields = 'service_boot_identity ntstatus=0x00000000 length=32 guid_nonzero=true';
   const output = `    service_native_diagnostics_test.go:42: ${bootFields}\n`;
   const event = {Action: 'output', Test: 'TestNativeServiceLifecycle', Output: output};
@@ -1628,7 +1668,8 @@ function assertWorkflowContracts(sources) {
   assertMergeRefLookup(ci);
   assertWebsiteCall(ci.jobs.website, 'ci website');
   assertDocsJob(ci.jobs.docs);
-  assertLocalcellWindowsJob(ci);
+  assertLocalcellWindowsUnitJob(ci);
+  assertLocalcellWindowsNativeJob(ci);
   assertLocalcellUnixJob(ci);
   assertCaptureMixedJob(ci);
 
@@ -1802,8 +1843,8 @@ test('main push runs remain independent while newer updates cancel only their ow
   assertCIConcurrency(workflows['ci.yml']);
 });
 
-test('native Windows failures block go while brochure-only and docs-only changes skip Windows', () => {
-  const job = workflows['ci.yml'].jobs['localcell-windows'];
+test('either Windows job blocks go on failure and both skip brochure-only and docs-only changes', () => {
+  const windowsJobs = ['localcell-windows', 'localcell-windows-native'];
   for (const [path, application] of [
     ['web/product/content.mjs', false],
     ['docs/research/local-cell/implementation-plan.md', false],
@@ -1815,7 +1856,6 @@ test('native Windows failures block go while brochure-only and docs-only changes
       oldOID: 'a'.repeat(40), newOID: 'b'.repeat(40),
     }]);
     assert.equal(scope.application, application, path);
-    assert.equal(evaluateExpression(job.if, {'needs.changes.outputs.application': String(scope.application)}), application, path);
     const outputs = Object.fromEntries(Object.entries(scope).filter(([key]) => key !== 'reason').map(([key, value]) => [key, String(value)]));
     const results = {
       changes: {result: 'success', outputs},
@@ -1824,8 +1864,12 @@ test('native Windows failures block go while brochure-only and docs-only changes
       ...Object.fromEntries(wrapperDependencies.go.map(id => [id, {result: application ? 'success' : 'skipped'}])),
     };
     assert.doesNotThrow(() => assertGate(results), path);
-    for (const result of application ? ['failure', 'cancelled', 'skipped', undefined] : ['success', 'failure']) {
-      assert.throws(() => assertGate({...results, 'localcell-windows': {result}}), `${path}: Windows ${result}`);
+    for (const id of windowsJobs) {
+      const job = workflows['ci.yml'].jobs[id];
+      assert.equal(evaluateExpression(job.if, {'needs.changes.outputs.application': String(scope.application)}), application, `${path}: ${id}`);
+      for (const result of application ? ['failure', 'cancelled', 'skipped', undefined] : ['success', 'failure']) {
+        assert.throws(() => assertGate({...results, [id]: {result}}), `${path}: ${id} ${result}`);
+      }
     }
   }
 });
@@ -2046,25 +2090,25 @@ const mutations = [
       step.run = step.run.replace(before, after);
     }]),
   ]),
-  ['Windows proof step removed', data => { const job = data['ci.yml'].jobs['localcell-windows']; job.steps = job.steps.filter(step => step.name !== 'Prove native PostgreSQL sixteen lifecycle'); }],
-  ['Windows proof broadens the run filter', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace("'^TestRealLifecycle$'", "'TestRealLifecycle'"); }],
-  ['Windows proof makes a skip acceptable', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(/ --require [^\n]+/, ''); }],
-  ['Windows proof omits one required child', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(',TestRealLifecycle/WaitsForReadiness', ''); }],
-  ['Windows proof omits installer principals child', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(',TestRealLifecycle/InstallerPrincipals', ''); }],
-  ['Windows proof omits retained reinstall child', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(',TestRealLifecycle/RetainedReinstall', ''); }],
-  ['Windows proof omits checkpoint child', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(',TestRealLifecycle/Checkpoint', ''); }],
-  ['Windows proof omits checkpoint command child', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(',TestRealLifecycle/CheckpointCommand', ''); }],
-  ['Windows proof ignores native exit', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace('$goExit -ne 0 -or ', ''); }],
-  ['Windows proof ignores parser exit', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(' -or $parserExit -ne 0', ''); }],
-  ['Windows proof omits bounded diagnostics', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(' --diagnose', ''); }],
-  ['Windows proof reads stdin instead of its file', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(' --input $proofJSON', ''); }],
-  ['Windows proof leaks output instead of capturing its file', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(' > $proofJSON 2>&1', ''); }],
-  ['Windows proof leaves its file outside the cleanup tree', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace('lc-pg16\\proof.json', 'proof.json'); }],
-  ['Windows proof loses the separate native exit capture', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace('$goExit = $LASTEXITCODE', '$goExit = 0'); }],
-  ['Windows proof loses its Go limit', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native PostgreSQL sixteen lifecycle'); step.run = step.run.replace(' -timeout=25m', ''); }],
+  ['Windows proof step removed', data => { const job = data['ci.yml'].jobs['localcell-windows-native']; job.steps = job.steps.filter(step => step.name !== windowsLifecycleStage); }],
+  ['Windows proof broadens the run filter', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace("'^TestRealLifecycle$'", "'TestRealLifecycle'"); }],
+  ['Windows proof makes a skip acceptable', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(/ --require [^\n]+/, ''); }],
+  ['Windows proof omits one required child', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(',TestRealLifecycle/WaitsForReadiness', ''); }],
+  ['Windows proof omits installer principals child', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(',TestRealLifecycle/InstallerPrincipals', ''); }],
+  ['Windows proof omits retained reinstall child', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(',TestRealLifecycle/RetainedReinstall', ''); }],
+  ['Windows proof omits checkpoint child', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(',TestRealLifecycle/Checkpoint', ''); }],
+  ['Windows proof omits checkpoint command child', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(',TestRealLifecycle/CheckpointCommand', ''); }],
+  ['Windows proof ignores native exit', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace('$goExit -ne 0 -or ', ''); }],
+  ['Windows proof ignores parser exit', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(' -or $parserExit -ne 0', ''); }],
+  ['Windows proof omits bounded diagnostics', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(' --diagnose', ''); }],
+  ['Windows proof reads stdin instead of its file', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(' --input $proofJSON', ''); }],
+  ['Windows proof leaks output instead of capturing its file', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(' > $proofJSON 2>&1', ''); }],
+  ['Windows proof leaves its file outside the cleanup tree', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace('lc-pg16\\proof.json', 'proof.json'); }],
+  ['Windows proof loses the separate native exit capture', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace('$goExit = $LASTEXITCODE', '$goExit = 0'); }],
+  ['Windows proof loses its Go limit', data => { const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsLifecycleStage); step.run = step.run.replace(' -timeout=25m', ''); }],
   ['Windows service proof step removed', data => {
-    const job = data['ci.yml'].jobs['localcell-windows'];
-    job.steps = job.steps.filter(step => step.name !== 'Prove native service restart or record adapter capability');
+    const job = data['ci.yml'].jobs['localcell-windows-native'];
+    job.steps = job.steps.filter(step => step.name !== windowsServiceStage);
   }],
   ...[
     ["'^TestNativeServiceLifecycle$'", "'TestNativeServiceLifecycle'", 'broadens the run filter'],
@@ -2081,31 +2125,31 @@ const mutations = [
     [' guid_nonzero=(?:true|false)', '(?: guid_nonzero=(?:true|false))?', 'allows missing boot GUID presence field'],
     ['Write-Output $Matches[1]', 'Write-Output $_', 'leaks raw event text from projection'],
   ].map(([before, after, name]) => [`Windows service proof ${name}`, data => {
-    const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native service restart or record adapter capability');
+    const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsServiceStage);
     step.run = step.run.replace(before, after);
   }]),
   ['Windows service proof checks exits before projection', data => {
-    const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native service restart or record adapter capability');
+    const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsServiceStage);
     const exitCheck = 'if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }';
     step.run = step.run.replace(exitCheck, '').replace('Get-Content', `${exitCheck}\nGet-Content`);
   }],
   ['Windows service proof loses explicit task selection', data => {
-    delete data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native service restart or record adapter capability').env.WITSELF_LOCALCELL_SERVICE_ADAPTER;
+    delete data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsServiceStage).env.WITSELF_LOCALCELL_SERVICE_ADAPTER;
   }],
   ['Windows service proof loses PostgreSQL environment', data => {
-    delete data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native service restart or record adapter capability').env.WITSELF_LOCALCELL_PGBIN;
+    delete data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsServiceStage).env.WITSELF_LOCALCELL_PGBIN;
   }],
   ['Windows service proof ignores failure', data => {
-    data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native service restart or record adapter capability')['continue-on-error'] = true;
+    data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsServiceStage)['continue-on-error'] = true;
   }],
   ['Windows service proof runs after failed prerequisites', data => {
-    data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Prove native service restart or record adapter capability').if = 'always()';
+    data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsServiceStage).if = 'always()';
   }],
   ['Windows unit step enables proof diagnostics', data => { const step = data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Test Local Cell packages and require complete results'); step.run += ' --diagnose'; }],
-  ['Windows proof cleanup removed', data => { data['ci.yml'].jobs['localcell-windows'].steps.pop(); }],
-  ['Windows proof cleanup only on success', data => { delete data['ci.yml'].jobs['localcell-windows'].steps.at(-1).if; }],
+  ['Windows proof cleanup removed', data => { data['ci.yml'].jobs['localcell-windows-native'].steps.pop(); }],
+  ['Windows proof cleanup only on success', data => { delete data['ci.yml'].jobs['localcell-windows-native'].steps.at(-1).if; }],
   ['Windows PostgreSQL is enabled on the unit step', data => { data['ci.yml'].jobs['localcell-windows'].steps.find(step => step.name === 'Test Local Cell packages and require complete results').env = {WITSELF_LOCALCELL_PGBIN: 'synthetic'}; }],
-  ['Windows proof uploads artifacts', data => { data['ci.yml'].jobs['localcell-windows'].steps.push({uses: 'actions/upload-artifact@' + 'a'.repeat(40)}); }],
+  ['Windows proof uploads artifacts', data => { data['ci.yml'].jobs['localcell-windows-native'].steps.push({uses: 'actions/upload-artifact@' + 'a'.repeat(40)}); }],
   ['Windows inherits PostgreSQL lifecycle configuration', data => { data['ci.yml'].env = {WITSELF_LOCALCELL_PGBIN: 'synthetic'}; }],
   ['missing Windows unit job', data => { delete data['ci.yml'].jobs['localcell-windows']; }],
   ['missing Windows dependency from go', data => { data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'localcell-windows'); }],
@@ -2122,6 +2166,47 @@ const mutations = [
     ['timeout-minutes', 26], ['environment', 'production'], ['env', {WITSELF_LOCALCELL_PGBIN: 'synthetic'}],
   ].map(([key, value]) => [`Windows ${key} boundary changed`, data => { data['ci.yml'].jobs['localcell-windows'][key] = value; }]),
   ['Windows job loses its timeout-minutes', data => { delete data['ci.yml'].jobs['localcell-windows']['timeout-minutes']; }],
+  ['Windows split loses the native job', data => {
+    delete data['ci.yml'].jobs['localcell-windows-native'];
+  }, /^Missing Windows Local Cell job: localcell-windows-native$/],
+  ['Windows split leaves the native job disconnected from go', data => {
+    data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'localcell-windows-native');
+  }, /^go: exact dependency fence[\s\S]*-\s+'localcell-windows-native'/],
+  ['Windows split leaves the package job disconnected from go', data => {
+    data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'localcell-windows');
+  }, /^go: exact dependency fence[\s\S]*-\s+'localcell-windows'/],
+  ['Windows split provisions PostgreSQL in both jobs', data => {
+    const {jobs} = data['ci.yml'];
+    const provision = jobs['localcell-windows-native'].steps.find(step => step.name === windowsProvisionStage);
+    jobs['localcell-windows'].steps.push(provision);
+  }, /^localcell-windows: exact ordered steps[\s\S]*\+\s+'Provision pinned PostgreSQL sixteen'/],
+  ['Windows split provisions PostgreSQL in neither job', data => {
+    const job = data['ci.yml'].jobs['localcell-windows-native'];
+    job.steps = job.steps.filter(step => step.name !== windowsProvisionStage);
+  }, /^localcell-windows-native: exact ordered steps[\s\S]*-\s+'Provision pinned PostgreSQL sixteen'/],
+  ['Windows split gates native cleanup on success', data => {
+    data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsCleanupStage).if = 'success()';
+  }, /^localcell-windows-native: cleanup also runs after failure/],
+  ['Windows split loses the native application condition', data => {
+    delete data['ci.yml'].jobs['localcell-windows-native'].if;
+  }, /^localcell-windows-native: positive application classification only/],
+  ['Windows split changes the native runner label', data => {
+    data['ci.yml'].jobs['localcell-windows-native']['runs-on'] = 'windows-2025';
+  }, /^localcell-windows-native: must use windows-latest/],
+  ['Windows split ignores a native provisioning failure', data => {
+    const step = data['ci.yml'].jobs['localcell-windows-native'].steps.find(step => step.name === windowsProvisionStage);
+    step['continue-on-error'] = true;
+  }, /^localcell-windows-native: Provision pinned PostgreSQL sixteen cannot override continue-on-error/],
+  ['Windows split provisions PostgreSQL after a native proof', data => {
+    const {steps} = data['ci.yml'].jobs['localcell-windows-native'];
+    const provision = steps.findIndex(step => step.name === windowsProvisionStage);
+    const proof = steps.findIndex(step => step.name === windowsLifecycleStage);
+    [steps[provision], steps[proof]] = [steps[proof], steps[provision]];
+  }, /^localcell-windows-native: exact ordered steps[\s\S]*\+\s+'(?:Provision pinned PostgreSQL sixteen|Prove native PostgreSQL sixteen lifecycle)'/],
+  ['Windows split drops offline module preparation', data => {
+    const job = data['ci.yml'].jobs['localcell-windows-native'];
+    job.steps = job.steps.filter(step => step.name !== windowsNativeModulesStage);
+  }, /^localcell-windows-native: exact ordered steps[\s\S]*-\s+'Prepare Go modules for offline native builds'/],
   ['main pushes share a cancellation or queue group', data => { data['ci.yml'].concurrency.group = 'ci-${{ github.ref }}'; }],
   ['concurrency cancellation disabled', data => { data['ci.yml'].concurrency['cancel-in-progress'] = false; }],
   ['missing Go application dependency', data => { data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'go-store'); }],
@@ -2164,12 +2249,15 @@ const mutations = [
   ['publication accepts stale queued commit', data => { data['product-site.yml'].jobs.deploy.steps = data['product-site.yml'].jobs.deploy.steps.filter(step => step.name !== 'Require the current main commit before publication'); }],
 ];
 
-for (const [name, mutate] of mutations) {
+for (const [name, mutate, rejection] of mutations) {
   test(`rejects mutation: ${name}`, () => {
     const changed = structuredClone(workflows);
     mutate(changed);
     assert.notDeepEqual(changed, workflows, 'Mutation must change its intended target');
-    assert.throws(() => assertWorkflowContracts(changed));
+    assert.throws(() => assertWorkflowContracts(changed), rejection && (error => {
+      assert.match(stripVTControlCharacters(error.message), rejection);
+      return true;
+    }));
   });
 }
 

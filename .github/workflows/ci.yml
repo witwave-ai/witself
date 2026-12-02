@@ -84,7 +84,7 @@ jobs:
   go:
     name: go
     if: ${{ always() }}
-    needs: [changes, website, docs, go-rest, go-store, go-capture-principals, go-capture-mixed, go-infra, localcell-windows, localcell-unix, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
+    needs: [changes, website, docs, go-rest, go-store, go-capture-principals, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -174,15 +174,14 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: node scripts/ci-product-gate.mjs
 
-  # Unit coverage, pinned PostgreSQL 16 provisioning, native lifecycle proof, and cleanup.
+  # Windows Local Cell package streams.
   localcell-windows:
     needs: changes
     if: needs.changes.outputs.application == 'true'
     runs-on: windows-latest
     permissions:
       contents: read
-    # The package test step below may take up to 45 minutes; the other steps
-    # of this job have taken about 20.
+    # Keep headroom around the 45-minute per-package limit.
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -228,6 +227,31 @@ jobs:
           } | node scripts/ci-go-test-json-check.mjs --package github.com/witwave-ai/witself/cmd/witself --require TestLocalCheckpointSelection,TestLocalCheckpointSelection/absent,TestLocalCheckpointSelection/unknown,TestLocalCheckpointSelection/explicit,TestLocalCheckpointArguments,TestLocalCheckpointArguments/relative-root,TestLocalCheckpointArguments/wrong-verb-flag,TestLocalCheckpointArguments/missing-consent,TestLocalCheckpointArguments/exact-id,TestLocalCheckpointOutput,TestLocalCheckpointOutput/raw-error,TestLocalCheckpointOutput/metadata,TestLocalCheckpointOutput/partial-observation,TestLocalCheckpointErrorObservation,TestLocalCheckpointErrorObservation/witness-survives,TestLocalCheckpointErrorObservation/post-busy,TestLocalCheckpointErrorObservation/concurrent-change,TestLocalCheckpointNeverStopsOrRepairs,TestLocalCheckpointNeverStopsOrRepairs/recorder,TestLocalCheckpointNeverStopsOrRepairs/source-contract,TestLocalCheckpointAdapter,TestLocalCheckpointAdapter/disabled-direct,TestLocalCheckpointAdapter/create,TestLocalCheckpointAdapter/inspect,TestLocalCheckpointAdapter/exact-delete,TestLocalCheckpointAdapter/error-after-witness,TestLocalCheckpointAdapter/busy,TestLocalCheckpointAdapter/maintenance,TestLocalCheckpointAdapter/lockless,TestLocalCheckpointAdapter/never-cell-layout,TestLocalCheckpointAdapter/witness,TestLocalCheckpointSignal,TestLocalCheckpointSignal/create,TestLocalCheckpointSignal/delete,TestLocalCheckpointSignal/inspect,TestLocalCheckpointSignal/second-exits,TestLocalCheckpointDispatch,TestLocalCheckpointDispatch/disabled,TestLocalCheckpointDispatch/enabled,TestLocalCheckpointSignal/repair-journal,TestLocalCheckpointRepairJournalWindowsSharing,TestLocalCheckpointRepairJournalWindowsSharing/writer,TestLocalCheckpointRepairJournalWindowsSharing/appender,TestLocalCheckpointRepairJournalWindowsSharing/deleter,TestLocalCheckpointRepairJournalWindowsSharing/reader-denies-read,TestLocalCheckpointRepairJournalWindowsSharing/reader-denies-write,TestLocalCheckpointJournalHintProjection,TestLocalCheckpointJournalHintProjection/busy,TestLocalCheckpointJournalHintProjection/unowned,TestLocalCheckpointJournalHintProjection/unsafe-id,TestLocalCheckpointJournalHintProjection/duplicate,TestLocalCheckpointJournalHintProjection/read-error,TestLocalCheckpointJournalHintDocument,TestLocalCheckpointJournalHintKeySpellings,TestLocalCheckpointJournalHintDocumentReceipt,TestLocalCheckpointRepairJournal,TestLocalCheckpointRepairJournal/usage,TestLocalCheckpointRepairJournal/recorder,TestLocalCheckpointRepairJournal/binary,TestLocalCheckpointRepairJournal/adapter,TestLocalCheckpointRepairJournal/stdout/read-only,TestLocalCheckpointRepairJournal/stdout/closed-pipe,TestLocalCheckpointRepairJournal/startup/missing-mode,TestLocalCheckpointRepairJournal/startup/missing-confirm,TestLocalCheckpointRepairJournal/startup/consented,TestLocalCheckpointRepairJournal/startup/inspect,TestLocalCheckpointJournalHintUnsafeInstallation,TestLocalCheckpointInspectJournalHintBytes,TestLocalCheckpointInspectJournalHintBytes/unknown-entry,TestLocalCheckpointInspectJournalHintBytes/year-9999,TestLocalCheckpointInspectJournalHintBytes/first/partial,TestLocalCheckpointInspectJournalHintBytes/first/zero,TestLocalCheckpointInspectJournalHintBytes/first/complete,TestLocalCheckpointInspectJournalHintBytes/first/fill,TestLocalCheckpointInspectJournalHintBytes/first/partial-fill,TestLocalCheckpointInspectJournalHintBytes/first/complete-fill,TestLocalCheckpointInspectJournalHintBytes/pending/partial,TestLocalCheckpointInspectJournalHintBytes/pending/zero,TestLocalCheckpointInspectJournalHintBytes/pending/complete,TestLocalCheckpointInspectJournalHintBytes/pending/fill,TestLocalCheckpointInspectJournalHintBytes/pending/partial-fill,TestLocalCheckpointInspectJournalHintBytes/pending/complete-fill,TestLocalCheckpointInspectJournalHintBytes/closed/partial,TestLocalCheckpointInspectJournalHintBytes/closed/zero,TestLocalCheckpointInspectJournalHintBytes/closed/complete,TestLocalCheckpointInspectJournalHintBytes/closed/fill,TestLocalCheckpointInspectJournalHintBytes/closed/partial-fill,TestLocalCheckpointInspectJournalHintBytes/closed/complete-fill,TestLocalCheckpointInspectJournalHintBytes/absent,TestLocalCheckpointInspectJournalHintBytes/empty,TestLocalCheckpointInspectJournalHintBytes/closed-checkpoint,TestLocalCheckpointInspectJournalHintBytes/pending-checkpoint,TestLocalCheckpointInspectJournalHintBytes/pending-stop,TestLocalCheckpointInspectJournalHintBytes/closed-stop,TestLocalCheckpointInspectJournalHintBytes/after-stop,TestLocalCheckpointInspectJournalHintBytes/delete-remove,TestLocalCheckpointInspectJournalHintBytes/delete-close,TestLocalCheckpointInspectJournalHintBytes/scalar,TestLocalCheckpointInspectJournalHintBytes/unrelated,TestLocalCheckpointInspectJournalHintBytes/foreign-header,TestLocalCheckpointInspectJournalHintBytes/foreign-pending,TestLocalCheckpointInspectJournalHintBytes/wrong-operation,TestLocalCheckpointInspectJournalHintBytes/revert-stop,TestLocalCheckpointInspectJournalHintBytes/second-begin,TestLocalCheckpointInspectJournalHintBytes/long-partial,TestLocalCheckpointInspectJournalHintBytes/long-complete,TestLocalCheckpointInspectJournalHintBytes/bad-line,TestLocalCheckpointInspectJournalHintBytes/unknown,TestLocalCheckpointInspectJournalHintBytes/damaged-fill,TestLocalCheckpointInspectJournalHintBytes/two-values,TestLocalCheckpointInspectJournalHintBytes/whitespace,TestLocalCheckpointInspectJournalHintBytes/at-limit,TestLocalCheckpointInspectJournalHintBytes/over-limit,TestLocalCheckpointInspectJournalHintUse,TestLocalCheckpointInspectJournalHintUse/unchanged,TestLocalCheckpointInspectJournalHintUse/locked,TestLocalCheckpointInspectJournalHintUse/fence,TestLocalCheckpointInspectJournalHintUse/settled,TestLocalCheckpointInspectJournalHintUse/absent,TestLocalCheckpointInspectJournalHintUse/foreign,TestLocalCheckpointInspectJournalHintUse/corrupt
           $parserExit = $LASTEXITCODE
           if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }
+
+  # Windows native PostgreSQL proofs.
+  localcell-windows-native:
+    needs: changes
+    if: needs.changes.outputs.application == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # The native tests build these binaries with GOPROXY=off.
+      - name: Prepare Go modules for offline native builds
+        shell: pwsh
+        run: go list -mod=readonly -deps ./cmd/witself ./cmd/witself-server ./cmd/witself-worker ./internal/tools/localcellharness > $null
       - name: Provision pinned PostgreSQL sixteen
         shell: pwsh
         run: ./scripts/ci-postgres16-windows.ps1
