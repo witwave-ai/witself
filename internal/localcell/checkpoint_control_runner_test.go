@@ -428,7 +428,8 @@ func controlDiscarded(t *testing.T, dir string, until time.Time, bound, poll tim
 			t.Fatal("stand-in run count differs")
 		}
 		var r controlRecord
-		if readJSON(t.Context(), filepath.Join(dir, "record-1"), &r) == nil {
+		record := filepath.Join(dir, "record-1")
+		if readJSON(t.Context(), record, &r) == nil {
 			if !controlWait(bound, poll, func() bool {
 				identity, alive, err := processIdentity(r.PID)
 				return err == nil && (!alive || identity != r.Identity)
@@ -438,6 +439,11 @@ func controlDiscarded(t *testing.T, dir string, until time.Time, bound, poll tim
 			return
 		}
 		if !time.Now().Before(until) {
+			// A record is published whole. One that is there and still
+			// cannot be read names a stand-in that was never checked.
+			if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("stand-in invocation record missing")
+			}
 			return
 		}
 		time.Sleep(poll)
