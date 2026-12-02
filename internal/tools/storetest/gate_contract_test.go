@@ -229,6 +229,12 @@ var (
 
 // recipeBreaks returns the fatal text of the first of the statements above that a recipe breaks, in
 // their order, with the command that breaks it; "" and "" when it holds them all.
+//
+// It reads the line's text, before the shell removes quotes and expands words, so it is no boundary:
+// a word hidden from the text (an empty quote inside it, eval, an expansion) passes it. Its job is to
+// refuse the plain forms an honest edit would write, with a sentence that says why. What the line
+// does is held by the gate's own script test, whose rows fail when the test job leaves the recipe
+// shell's process group however that is spelled, and its bytes by the line's two literal copies.
 func recipeBreaks(recipe string) (text, found string) {
 	const run, ledger = "exec bash -c '", "; bash scripts/check-store-ledger.sh "
 	if !strings.HasPrefix(recipe, run) {
