@@ -72,6 +72,19 @@ scripts/run-gate.sh --log /tmp/check.log check
 To retain the selector's complete verdict, use
 `scripts/run-gate.sh --log /tmp/local-check.log -- make check-local`.
 
+### Store test workers
+
+The local gate runs the store tests on two workers when
+`WITSELF_TEST_DATABASE_URL` is non-empty. The database role must be allowed to
+create databases. The gate creates the second worker's database on the same
+server and drops it after the test job ends. Set `STORE_TEST_WORKERS=1` to run
+one worker without allocating another database. Run only one gate at a time
+per database server.
+
+If the gate prints `store-allocation: cleanup kept <dir>`, wait for the test
+job to end, then run `<dir>/storealloc drop -dir <dir>` to remove the databases
+kept for cleanup.
+
 ## Tests that pass by not running
 
 Three traps in this repository produce a green result that proves nothing:

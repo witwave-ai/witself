@@ -22,7 +22,7 @@ func TestStoreRunnerGateContract(t *testing.T) {
 	var assignments int
 	var workerDefaults int
 	for _, line := range strings.Split(strings.ReplaceAll(string(makefile), "\r\n", "\n"), "\n") {
-		if line == "STORE_TEST_WORKERS ?= 1" {
+		if line == "STORE_TEST_WORKERS ?= $(if $(value WITSELF_TEST_DATABASE_URL),2,1)" {
 			workerDefaults++
 		}
 		if value, ok := strings.CutPrefix(line, assignment); ok {
@@ -34,7 +34,7 @@ func TestStoreRunnerGateContract(t *testing.T) {
 		t.Fatal("CHECK_GO_RACE must contain exactly one root go test")
 	}
 	if workerDefaults != 1 {
-		t.Fatal("STORE_TEST_WORKERS must default to 1")
+		t.Fatal("STORE_TEST_WORKERS must default to 2 with a non-empty test database address and 1 otherwise")
 	}
 	_, command, _ := strings.Cut(recipe, "exec go test ./...")
 	command, _, _ = strings.Cut(command, ";")

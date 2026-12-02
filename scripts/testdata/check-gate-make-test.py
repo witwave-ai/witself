@@ -81,11 +81,18 @@ case ${0##*/} in
     'vet ./...') name=vet ;;
     'vet -tags signup_b2_acceptance ./cmd/witself/') name=vet-tagged ;;
     'build ./...') name=build ;;
-    'build -o '*'/storetest ./internal/tools/storetest') exit 0 ;;
-    'build -o '*'/storealloc ./internal/tools/storealloc')  # A copy of this script, by builtins alone.
+    'build -o '*'/storetest ./internal/tools/storetest'|'build -o '*'/storealloc ./internal/tools/storealloc')
+      if [ "${3##*/}" = storetest ] && [ "${STANDIN_WORKER_PROBE-}" != 1 ]; then exit 0; fi
+      # A copy of this script, by builtins alone.
       while IFS= read -r line; do printf '%s\n' "$line"; done <"$0" >"$3" && chmod +x "$3"; exit $? ;;
     'tool -n test2json') printf '%s\n' "$0"; exit 0 ;;
-    'test ./... -race -shuffle=on -timeout='*' -covermode=atomic -coverprofile='*) name=race ;;
+    'test ./... -race -shuffle=on -timeout='*' -covermode=atomic -coverprofile='*)
+      name=race
+      if [ "${STANDIN_WORKER_PROBE-}" = 1 ]; then
+        while [ "$#" -gt 0 ] && [ "$1" != -exec ]; do shift; done
+        [ "$#" -ge 2 ] || exit 99
+        "$CHECK_GATE_MAKE_TEST_PYTHON" -I -c 'import os, shlex, sys; args = shlex.split(sys.argv[1]); os.execv(args[0], args)' "$2" || exit $?
+      fi ;;
     'test ./internal/store -run ^TestImportPeakMemory$ '*) name=proof-import ;;
     'test ./internal/export -run ^TestReadPeakMemory$ '*) name=proof-read ;;
     'test ./internal/store -run ^(TestImportEntryIndexBytes|TestImportStateMemoryPostgres)$ '*) name=proof-state ;;
@@ -93,11 +100,24 @@ case ${0##*/} in
     'run github.com/golangci/golangci-lint/'*) name=lint-root ;;
     *) printf 'unknown go %s\n' "$*" >>"$d/events"; exit 99 ;;
   esac ;;
+  storetest)
+    printf '%s\n' "$@" >"$d/runner.args"
+    printf '%s' "${WITSELF_TEST_DATABASE_URL-}" >"$d/runner.address"
+    exit 0 ;;
   storealloc)  # The allocator: records each call and its directory; fails or holds a call when asked to.
     printf 'storealloc %s\n' "$1" >>"$d/events"
     printf '%s\n' "$3" >"$d/allocation.dir"
     if [ "${STANDIN_ALLOC_FAIL-}" = "$1" ] || [ ! -d "$3" ]; then  # The receipt lives in the directory.
       printf 'store-allocation: FAIL stand-in %s\n' "$1" >&2; exit 1
+    fi
+    if [ "${STANDIN_WORKER_PROBE-}" = 1 ] && [ "$1" = create ]; then
+      printf '%s\n' "$@" >"$d/create.args"
+      if [ "$5" != 1 ]; then
+        if [ -z "${WITSELF_TEST_DATABASE_URL-}" ]; then
+          printf '%s\n' 'store-allocation: FAIL missing WITSELF_TEST_DATABASE_URL' >&2; exit 1
+        fi
+        : >"$3/allocation"
+      fi
     fi
     if [ "${STANDIN_ALLOC_HOLD-}" = "$1" ]; then
       : >"$d/storealloc.held"
@@ -277,8 +297,8 @@ class Harness:
         self.holder.write_text(HOLDER)
         shutil.copy2(ROOT / 'scripts' / 'check-gate.py', self.tree / 'scripts' / 'check-gate.py')
         lines = (ROOT / 'Makefile').read_text(encoding='utf-8').replace('\r\n', '\n').split('\n')
-        if lines.count('STORE_TEST_WORKERS ?= 1') != 1:
-            raise Failure('STORE_TEST_WORKERS must default to 1')
+        if lines.count('STORE_TEST_WORKERS ?= $(if $(value WITSELF_TEST_DATABASE_URL),2,1)') != 1:
+            raise Failure('STORE_TEST_WORKERS must default to 2 with a non-empty test database address and 1 otherwise')
         static = static_scripts(lines)
         scripts = {'check-conflict-markers': 'conflict-markers', 'test-conflict-markers': 'test-conflict-markers'}
         scripts.update((name, name) for name in static)
@@ -908,6 +928,48 @@ def allocation_cases(h):
         raise Failure('; '.join(failures))
 
 
+def worker_default_cases(h):
+    marker = h.scratch / 'expanded-address'
+    literal_address = f'fixture$# \\ $(shell touch {shlex.quote(str(marker))})'
+    cases = (
+        ('address defaults to two workers', 'fixture-address', [], {}, 2),
+        ('no address defaults to one worker', None, [], {}, 1),
+        ('command-line one overrides the address default', 'fixture-address', ['STORE_TEST_WORKERS=1'], {}, 1),
+        ('environment three overrides the address default', 'fixture-address', [], {'STORE_TEST_WORKERS': '3'}, 3),
+        ('command-line two without an address reaches create', None, ['STORE_TEST_WORKERS=2'], {}, 2),
+        ('literal make syntax in the address still defaults to two', literal_address, [], {}, 2),
+    )
+    for case, address, args, worker_env, workers in cases:
+        extra = dict(worker_env, STANDIN_WORKER_PROBE='1')
+        if address is not None:
+            extra['WITSELF_TEST_DATABASE_URL'] = address
+        status, output, _ = h.run(h.candidate, ['-s', 'check-go-phase', *args], extra)
+        require(not marker.exists(), 'make executed the address text', case)
+
+        create_args = h.events / 'create.args'
+        require(create_args.is_file(), 'the gate did not call the allocator', case)
+        create = create_args.read_text().splitlines()
+        worker_args = ['-workers', str(workers)]
+        require(create[:2] == ['create', '-dir'] and create[3:] == worker_args,
+                f'create did not receive {workers} worker(s)', case)
+        directory = Path(create[2])
+        require(not directory.exists(), 'the gate left the allocation directory behind', case)
+
+        runner_args = h.events / 'runner.args'
+        if address is None and workers > 1:
+            require(status != 0 and not runner_args.exists() and
+                    b'store-allocation: FAIL missing WITSELF_TEST_DATABASE_URL' in output.splitlines(),
+                    'create did not refuse the missing address before the runner started', case)
+        else:
+            require(status == 0 and runner_args.is_file(), 'the gate did not run the store runner successfully', case)
+            allocation_args = ['-allocation', str(directory / 'allocation')] if workers > 1 else []
+            runner = runner_args.read_text().splitlines()
+            require(runner[:1] == ['-converter'] and runner[2:] == worker_args + allocation_args,
+                    f'the runner did not receive {workers} worker(s) and the expected allocation arguments', case)
+            require((h.events / 'runner.address').read_bytes() == (address or '').encode(),
+                    'the test job received a changed database address', case)
+
+
 def skip(skipped, what):
     if what not in skipped:
         skipped.append(what)
@@ -919,6 +981,7 @@ def main():
     try:
         harness = Harness(scratch)
         skipped = []
+        worker_default_cases(harness)
         serial_cases(harness, skipped)
         if sys.platform.startswith('linux') and harness.make4:
             overlap_cases(harness)

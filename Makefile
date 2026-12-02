@@ -24,7 +24,8 @@ REHEARSAL_ARGS ?=
 # Operators may override the timeout for store integration tests and the full
 # root-module test run, where Go applies the limit to every package.
 STORE_TEST_TIMEOUT ?= 30m
-STORE_TEST_WORKERS ?= 1
+# Use two store workers with a non-empty test database address and one otherwise.
+STORE_TEST_WORKERS ?= $(if $(value WITSELF_TEST_DATABASE_URL),2,1)
 
 # Each roll state owns its fixture and homes; serialize with an override if needed.
 WITSELF_ROLL_STATES_JOBS ?= 4
