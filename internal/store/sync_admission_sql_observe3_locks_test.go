@@ -20,11 +20,18 @@ import (
 // (the caller's first lock); under a bounded lock_timeout every refusal this
 // piece places before any lock, and the repeat, come without waiting. No leaf
 // waits on a sleep: a wait is a bounded poll of pg_locks or a lock_timeout.
+// The terminal arm's two shape guards stand before its right (A90, A97): the
+// leaves TerminalWithoutReuse* break the binding by a direct write (the
+// recorded miss, or the frozen collision bit) and turn the right reuse off, and
+// the guard, not the right, decides. Their controls are the siblings
+// ReadMissCorrupt and TerminalCollisionTrue (the same break, with the right)
+// and TerminalWithoutReuse (the same right off, the binding unbroken). They
+// run last, so no earlier census entry's first failing leaf can change.
 
 const (
 	syncDObserve3LockNames    = `Absent AbsentOriginalFirst AbsentIssuerFirst Terminal TerminalOriginalFirst TerminalIssuerFirst`
 	syncDObserve3RaceNames    = `AbsentAgentDeleted AbsentAgentMoved AbsentRealmDeleted AbsentRealmMoved AbsentUnchanged TerminalAgentDeleted TerminalAgentMoved TerminalRealmDeleted TerminalRealmMoved TerminalUnchanged`
-	syncDObserve3RefusedNames = `AbsentWithoutNew AfterOrdinary AfterTargetOnly RecordPairing RepeatAbsent WrongDispositionLegacy WrongDispositionSourceOnly LegacyRecord TerminalUnread TerminalUnreadRecord TerminalWithoutReuse ReadMissCorrupt TerminalCollisionTrue TerminalRecordOrdinary RepeatTerminal AfterTerminalTargetOnly`
+	syncDObserve3RefusedNames = `AbsentWithoutNew AfterOrdinary AfterTargetOnly RecordPairing RepeatAbsent WrongDispositionLegacy WrongDispositionSourceOnly LegacyRecord TerminalUnread TerminalUnreadRecord TerminalWithoutReuse ReadMissCorrupt TerminalCollisionTrue TerminalRecordOrdinary RepeatTerminal AfterTerminalTargetOnly TerminalWithoutReuseReadMissCorrupt TerminalWithoutReuseCollisionTrue`
 	// syncDObserve3Stream is the bound issuer's stream of a terminal caller:
 	// another row than the receipt's verifier row, which sync_d_read holds
 	// FOR SHARE (L3h), so the observe's own verifier lock is seen apart.
@@ -355,10 +362,10 @@ func syncDObserve3RefusedLeaf(t *testing.T, db *sql.DB, name string) {
 	case "LegacyRecord", "TerminalUnreadRecord":
 		f.patch(site+": record patch failed", syncDObserve3RecordOf(f, "target_only", "target_only"))
 		state, message = "D0003", syncDObsOutsideDisp
-	case "ReadMissCorrupt":
+	case "ReadMissCorrupt", "TerminalWithoutReuseReadMissCorrupt":
 		f.patchPath(site+": recorded miss patch failed", "{read_miss,comparison_key_id}", `""`)
 		state, message = "D0003", syncDObsReadMiss
-	case "TerminalCollisionTrue":
+	case "TerminalCollisionTrue", "TerminalWithoutReuseCollisionTrue":
 		f.patchPath(site+": collision patch failed", "{collision}", "true")
 		state, message = "D0003", syncDObsCollision
 	case "TerminalRecordOrdinary":
@@ -366,6 +373,20 @@ func syncDObserve3RefusedLeaf(t *testing.T, db *sql.DB, name string) {
 		state, message = "D0003", syncDObsOutsideDisp
 	default:
 		t.Fatal("unknown observe3 refused leaf: " + name)
+	}
+	if name == "TerminalWithoutReuseReadMissCorrupt" || name == "TerminalWithoutReuseCollisionTrue" {
+		// After the break, the right reuse off the way TerminalWithoutReuse
+		// turns it off (capability, sync_admission_sql_test.go:175); the leaf
+		// reads that it is off on the account's one grant row and that inspect
+		// is on, so it cannot pass for want of a grant.
+		f.capability("preferences.d.reuse")
+		var reuse, reuseOn, inspectOn int
+		err := f.tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE capability='preferences.d.reuse'),
+			count(*) FILTER (WHERE capability='preferences.d.reuse' AND enabled),
+			count(*) FILTER (WHERE capability='preferences.d.inspect' AND enabled)
+			FROM sync_writer_capabilities WHERE account_id=$1`, f.account).Scan(&reuse, &reuseOn, &inspectOn)
+		syncDAssert(t, err == nil && reuse == 1 && reuseOn == 0 && inspectOn == 1,
+			site+": the right reuse is not off on exactly one grant row beside the right inspect")
 	}
 	before2 := f.bindingRow(site + " before")
 	holder, err := db.BeginTx(ctx, nil)
@@ -384,5 +405,14 @@ func syncDObserve3RefusedLeaf(t *testing.T, db *sql.DB, name string) {
 	}
 	_, err = f.observeRows(a)
 	code, text := syncDObserveError(err)
-	syncDAssert(t, code == state && text == message, site+": the refusal was not raised before the first lock")
+	switch name {
+	case "TerminalWithoutReuseReadMissCorrupt":
+		syncDAssert(t, code == state && text == message, "observe3 refused TerminalWithoutReuseReadMissCorrupt: a recorded miss "+
+			"outside its writer's shape, without the right reuse, was not refused D0003 before the right and the first lock")
+	case "TerminalWithoutReuseCollisionTrue":
+		syncDAssert(t, code == state && text == message, "observe3 refused TerminalWithoutReuseCollisionTrue: a terminal binding's "+
+			"frozen collision true, without the right reuse, was not refused D0003 before the right and the first lock")
+	default:
+		syncDAssert(t, code == state && text == message, site+": the refusal was not raised before the first lock")
+	}
 }

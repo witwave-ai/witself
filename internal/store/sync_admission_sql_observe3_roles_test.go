@@ -223,9 +223,14 @@ func syncDObserve3SQLRoleParent(t *testing.T) {
 		return observed, err
 	}
 	const toggle = `UPDATE sync_writer_capabilities SET enabled=$3 WHERE account_id=$1 AND principal=$2 AND capability=$4`
+	// without turns the login's right off on its one grant row, and fails the
+	// leaf when the statement changed no row or more than one, so a leaf that
+	// names a missing right does not pass for want of a grant.
 	without := func(t *testing.T, account, right string) func() {
-		_, err := ownerConn.ExecContext(ctx, toggle, account, inbound, false, right)
+		res, err := ownerConn.ExecContext(ctx, toggle, account, inbound, false, right)
 		syncDAssert(t, err == nil, "observe3 sql owner could not disable "+right)
+		changed, err := res.RowsAffected()
+		syncDAssert(t, err == nil && changed == 1, "observe3 sql owner's disabling of "+right+" did not change exactly one grant row")
 		return func() { _, _ = ownerConn.ExecContext(ctx, toggle, account, inbound, true, right) }
 	}
 	answered := func(t *testing.T, account, site string) {
