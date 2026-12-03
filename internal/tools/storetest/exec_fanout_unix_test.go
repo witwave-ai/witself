@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -41,13 +42,9 @@ func newFanoutFixture(t *testing.T) *fanoutFixture {
 	writeExecModule(t, filepath.Join(dir, "cover.go"), "package store\nvar hits int\nfunc hit() { hits++ }\n")
 	f := &fanoutFixture{
 		runner: fanoutRunner(t), converter: fixtureConverter(t, "resolve fan-out fixture converter"),
-		dir: dir, binary: filepath.Join(root, "store.test"),
-		names: []string{pinnedStoreTest.name, "TestFanoutA", "TestFanoutB", "TestFanoutC", "TestFanoutD",
-			"TestFanoutE", "TestFanoutF", "TestFanoutG", "TestFanoutH", "TestFanoutSkip"},
+		dir: dir, binary: filepath.Join(root, "store.test"), names: fanoutNames(),
 	}
-	for _, entry := range exclusiveStoreTests {
-		f.names = append(f.names, entry.name)
-	}
+	replaceStoreWeights(t, weightTable(f.names))
 	var source strings.Builder
 	source.WriteString(fanoutFixtureSource)
 	fmt.Fprintf(&source, "\nconst exclusiveWitness = %q\n", exclusiveStoreTests[0].name)
@@ -72,12 +69,70 @@ func buildFanoutFixture(t *testing.T, f *fanoutFixture, flags ...string) {
 	}
 }
 
+// fanoutNames lists the fixture's tests: the pinned test, nine of its own and the exclusive tests.
+func fanoutNames() []string {
+	names := []string{pinnedStoreTest.name, "TestFanoutA", "TestFanoutB", "TestFanoutC", "TestFanoutD",
+		"TestFanoutE", "TestFanoutF", "TestFanoutG", "TestFanoutH", "TestFanoutSkip"}
+	for _, entry := range exclusiveStoreTests {
+		names = append(names, entry.name)
+	}
+	return names
+}
+
+var (
+	buildFanoutRunner sync.Once
+	fanoutRunnerPath  string
+	fanoutRunnerError error
+)
+
+// fanoutRunner returns the runner built with the fixture's weight table, which weighs every fixture test
+// the same, so the plan places the fixture's names as the fallback did. The fixture is a store package of
+// its own: under the real table most of its names have no measured weight, and the runner refuses such a
+// plan. A runner given by STORETEST_FANOUT_RUNNER must embed the fixture's table as well.
 func fanoutRunner(t *testing.T) string {
 	t.Helper()
 	if runner := os.Getenv("STORETEST_FANOUT_RUNNER"); runner != "" {
 		return runner
 	}
-	return processRunner(t)
+	processRunner(t) // TestMain removes its build directory, which holds this build too.
+	buildFanoutRunner.Do(func() {
+		fanoutRunnerPath, fanoutRunnerError = buildWeightedRunner(filepath.Join(processRunnerDir, "fanout"), weightTable(fanoutNames()))
+	})
+	if fanoutRunnerError != nil {
+		t.Fatal(fanoutRunnerError)
+	}
+	return fanoutRunnerPath
+}
+
+// buildWeightedRunner builds the runner into dir with its embedded weight table replaced by table.
+func buildWeightedRunner(dir, table string) (string, error) {
+	embedded, err := filepath.Abs("store-weights.tsv")
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	replacement, overlay := filepath.Join(dir, "store-weights.tsv"), filepath.Join(dir, "overlay.json")
+	data, err := json.Marshal(map[string]map[string]string{"Replace": {embedded: replacement}})
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(replacement, []byte(table), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(overlay, data, 0o600); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "storetest")
+	ctx, cancel := context.WithTimeout(context.Background(), processLimit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, fixtureGo(), "build", "-buildvcs=false", "-overlay", overlay, "-o", path, ".")
+	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=readonly", "GOPROXY=off", "GOTOOLCHAIN=local")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build weighted runner: %w\n%s", err, hexValue.ReplaceAll(output, []byte("<hex>")))
+	}
+	return path, nil
 }
 
 func convertFanout(t *testing.T, converter, input string) []byte {
@@ -654,5 +709,25 @@ func TestExecFanoutSoleWorkerIdentity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A decayed weight table stops the runner after the listing and the coverage denominator and before any
+// fixture test starts; the run fails with the guard's line and leaves its scratch directory empty.
+func TestExecFanoutRefusesDecayedWeightTable(t *testing.T) {
+	f := newFanoutFixture(t)
+	runner, err := buildWeightedRunner(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runner = runner
+	r := newFanoutRun(t, f)
+	const refusal = "store-runner: FAIL invalid worker plan: 21 listed names without a measured weight outnumber 0 with one; regenerate internal/tools/storetest/store-weights.tsv\n"
+	r.run(t, r.fanoutCommand(t), 1, refusal, "store-runner: listed=21 pass=0 skip=0 fail=0 subtests=0 ")
+	for _, role := range []string{"list", "denominator", "one", "exclusive", "parallel-0", "parallel-1"} {
+		_, err := os.Stat(filepath.Join(r.dir, "receipts", role))
+		if ran := !errors.Is(err, os.ErrNotExist); ran != (role == "list" || role == "denominator") {
+			t.Errorf("fixture test binary as %s: ran = %v after the refused plan", role, ran)
+		}
 	}
 }

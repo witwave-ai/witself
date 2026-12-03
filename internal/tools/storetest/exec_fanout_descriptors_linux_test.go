@@ -16,6 +16,8 @@ import (
 
 func TestExecFanoutClosesSpoolDescriptors(t *testing.T) {
 	if argv := os.Getenv("FANOUT_DESCRIPTOR_PROBE"); argv != "" {
+		// The probe runs the fan-out fixture's runner in this process, with the fixture's weight table.
+		replaceStoreWeights(t, weightTable(fanoutNames()))
 		checkFanoutSpoolDescriptors(t, argv)
 		return
 	}

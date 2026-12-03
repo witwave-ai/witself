@@ -6,7 +6,10 @@ import (
 	"strings"
 )
 
-const defaultStoreWeight = 1000 // minimum fallback, in milliseconds
+const (
+	defaultStoreWeight = 1000 // minimum fallback, in milliseconds
+	storeWeightsFile   = "internal/tools/storetest/store-weights.tsv"
+)
 
 //go:embed store-weights.tsv
 var storeWeightsData string

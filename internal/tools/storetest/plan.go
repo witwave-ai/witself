@@ -40,7 +40,16 @@ func plan(names []string, workers int) (storePlan, error) {
 	if err != nil {
 		return storePlan{}, err
 	}
-	return buildStorePlan(names, workers, exclusiveStoreTests, pinnedStoreTest, weights)
+	p, err := buildStorePlan(names, workers, exclusiveStoreTests, pinnedStoreTest, weights)
+	if err != nil {
+		return storePlan{}, err
+	}
+	// A table that has decayed balances fallback numbers, not durations: refuse it before any test runs.
+	if missing, weighted := len(p.missing), len(names)-len(p.missing); missing > weighted {
+		return storePlan{}, failf("invalid worker plan: %d listed names without a measured weight outnumber %d with one; regenerate %s",
+			missing, weighted, storeWeightsFile)
+	}
+	return p, nil
 }
 
 func buildStorePlan(names []string, workers int, exclusive []inventoryEntry, pinned inventoryEntry, weights map[string]int) (storePlan, error) {
