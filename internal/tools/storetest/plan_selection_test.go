@@ -20,12 +20,17 @@ func TestStorePlanUsesEmbeddedWeights(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The embedded table is the one the plan used. No exact count is pinned: a renamed or
-		// removed store test leaves a stale line that the next regeneration drops, and plan
-		// itself refuses a table that has decayed (see plan_guard_test.go).
+		// removed store test leaves a stale line that the next regeneration drops.
 		weighted := len(names) - len(p.missingWeights())
 		if weighted == 0 || weighted != len(weights)-len(p.ignoredWeights()) {
 			t.Errorf("listed names with measured weights = %d, table lines = %d, of them not listed = %d",
 				weighted, len(weights), len(p.ignoredWeights()))
+		}
+		// A table that lost lines, or that has not been regenerated for a long time, still plans
+		// (plan refuses only when the unweighted names outnumber the weighted ones), but unevenly.
+		if weighted*5 < len(names)*4 {
+			t.Errorf("%d of %d store tests have a measured weight, fewer than four fifths: regenerate %s as its header says",
+				weighted, len(names), storeWeightsFile)
 		}
 	})
 

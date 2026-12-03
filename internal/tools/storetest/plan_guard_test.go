@@ -43,6 +43,9 @@ func TestStorePlanRefusesDecayedWeightTable(t *testing.T) {
 	pinned, exclusive, others := guardNames()
 	names := slices.Concat(pinned, exclusive, others)
 	const refusal = "store-runner: FAIL invalid worker plan: 13 listed names without a measured weight outnumber 11 with one; regenerate internal/tools/storetest/store-weights.tsv"
+	// Lines of the table whose test is no longer listed: they are ignored, so they neither count
+	// as measured weights nor switch the guard off.
+	stale := []string{"TestGuardStale01", "TestGuardStale02", "TestGuardStale03", "TestGuardStale04", "TestGuardStale05"}
 	// The pinned and the exclusive tests count like any other listed name, weighted or not.
 	for _, tc := range []struct {
 		name     string
@@ -52,6 +55,9 @@ func TestStorePlanRefusesDecayedWeightTable(t *testing.T) {
 		{"one below half", slices.Concat(pinned, exclusive, others[:1]), ""},
 		{"exactly half", others, ""},
 		{"one above half", others[:11], refusal},
+		{"exactly half with stale lines", slices.Concat(others, stale), ""},
+		{"one above half with stale lines", slices.Concat(others[:11], stale), refusal},
+		{"one above half with one stale line", slices.Concat(others[:11], stale[:1]), refusal},
 	} {
 		for workers := 2; workers <= 4; workers++ {
 			t.Run(fmt.Sprintf("%s/%d", tc.name, workers), func(t *testing.T) {
@@ -59,12 +65,12 @@ func TestStorePlanRefusesDecayedWeightTable(t *testing.T) {
 				p, err := plan(names, workers)
 				if tc.want == "" {
 					if err != nil || p.workers() != workers {
-						t.Fatalf("%d of %d names weighted: plan has %d slots and error %v, want %d slots", len(tc.weighted), len(names), p.workers(), err, workers)
+						t.Fatalf("%d table lines for %d names: plan has %d slots and error %v, want %d slots", len(tc.weighted), len(names), p.workers(), err, workers)
 					}
 					return
 				}
 				if err == nil || err.Error() != tc.want || p.workers() != 0 {
-					t.Fatalf("%d of %d names weighted: plan has %d slots and error %v, want no slots and %q", len(tc.weighted), len(names), p.workers(), err, tc.want)
+					t.Fatalf("%d table lines for %d names: plan has %d slots and error %v, want no slots and %q", len(tc.weighted), len(names), p.workers(), err, tc.want)
 				}
 			})
 		}

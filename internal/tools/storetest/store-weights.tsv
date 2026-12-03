@@ -3,7 +3,9 @@
 #   go test -json -race -count=1 -timeout=60m ./internal/store > store.json
 # Tests that skipped in that run have no line and take the planner's fallback. Regenerate every line below
 # from such a stream in one command (jq 1.6 or later), then update this header:
-#   jq -r 'select(.Action == "pass" and .Test != null and (.Test | contains("/") | not)) | "\(.Test)\t\(.Elapsed * 1000 | round)"' store.json | LC_ALL=C sort
+#   jq -rR 'fromjson? | select(.Action == "pass" and .Test != null and (.Test | contains("/") | not)) | "\(.Test)\t\(.Elapsed * 1000 | round)"' store.json | LC_ALL=C sort
+# (-R with fromjson? passes over a line of the stream that is not JSON instead of stopping there.) Check the
+# number of lines against the number of top-level tests that passed before you commit the table.
 FuzzDecodeMemoryCurationPlanDraftNeverPanics	0
 FuzzImportRowDecodeDifferential	50
 FuzzMemoryCurationCanonicalRawJSONNeverPanics	0
