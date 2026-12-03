@@ -136,7 +136,10 @@ func syncDObserveRefusedLeaf(t *testing.T, db *sql.DB, name string) {
 	case "ModeMismatch":
 		message = syncDObsMismatchSrc
 	case "TargetOnly":
-		a.purpose, message = "target_only", syncDObsTargetOnly
+		// Piece OBS3 (A82, A96): target_only after an ordinary observation
+		// (the record is well formed) is the binding's other purpose.
+		f.patch(site+": record patch failed", syncDObserveRecordOf(f, f.realm, "ordinary"))
+		a.purpose, message = "target_only", syncDObsPurposeTaken
 	case "Terminal":
 		message = syncDObsNotNew
 	case "DispositionCorrupt":

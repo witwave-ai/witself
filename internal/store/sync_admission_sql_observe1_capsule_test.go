@@ -180,8 +180,10 @@ func syncDObserveRecordLeaves(f syncDBindingFixture, name string) {
 	case "AfterObserveSourcePurpose", "AfterObserveTargetOnly", "SourceAfterObserveOrdinary":
 		// The call's purpose is checked against the bound mode before the
 		// record is read (A82, A90).
+		// Piece OBS3 (A96): target_only after an ordinary observation is the
+		// other purpose of the binding, refused against the record.
 		call := map[string][2]string{"AfterObserveSourcePurpose": {"source", syncDObsMismatchIn},
-			"AfterObserveTargetOnly": {"target_only", syncDObsTargetOnly}, "SourceAfterObserveOrdinary": {"ordinary", syncDObsMismatchSrc}}[name]
+			"AfterObserveTargetOnly": {"target_only", syncDObsPurposeTaken}, "SourceAfterObserveOrdinary": {"ordinary", syncDObsMismatchSrc}}[name]
 		f.observeRefused(f.observeArgs(call[0]), "D0001", call[1], name+": another purpose after an observe was not refused D0001")
 		return
 	case "RecordInInitialPhase":
@@ -194,6 +196,13 @@ func syncDObserveRecordLeaves(f syncDBindingFixture, name string) {
 		f.patchPath(name+": record patch failed", "{observed}", map[string]string{"RecordNotObject": `"collision"`, "RecordNull": "null"}[name])
 	case "RecordExtraKey":
 		f.patchPath(name+": record patch failed", "{observed,extra}", `"x"`)
+	case "RecordPurposeTargetOnly":
+		// Piece OBS3 (A96): a target_only record of status collision over a
+		// binding that froze a collision is one this routine writes; the
+		// ordinary call is the binding's other purpose.
+		f.patchPath(name+": record patch failed", "{observed,purpose}", `"target_only"`)
+		f.observeRefused(f.observeArgs(purpose), "D0001", syncDObsPurposeTaken, name+": an ordinary call over a target_only record was not refused D0001 as the other purpose")
+		return
 	case "RecordStatusAbsent":
 		// Piece OBS2 (A93): `absent` is a status this routine writes, but not
 		// over a capsule that froze a collision.
@@ -207,8 +216,7 @@ func syncDObserveRecordLeaves(f syncDBindingFixture, name string) {
 	default:
 		patch := map[string][2]string{
 			"RecordRealmNumber": {"realm", "5"}, "RecordRealmNull": {"realm", "null"}, "RecordAgentNumber": {"agent", "5"},
-			"RecordPurposeNull": {"purpose", "null"}, "RecordPurposeTargetOnly": {"purpose", `"target_only"`},
-			"RecordPurposeUnknown":  {"purpose", `"weird"`},
+			"RecordPurposeNull": {"purpose", "null"}, "RecordPurposeUnknown": {"purpose", `"weird"`},
 			"RecordStatusOperation": {"status", `"operation"`}, "RecordStatusNumber": {"status", "5"},
 			"RecordStatusNull": {"status", "null"},
 		}[name]
