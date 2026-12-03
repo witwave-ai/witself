@@ -199,7 +199,7 @@ rows=(
   store_decoys 'a package that only resembles the store is dropped'
   "readonly store_rule='/internal/store(/|\$)'" "readonly store_rule='/internal/store'"
   trust 'internal/localcell/trust or another package below or beside the split-out one is not in rest'
-  '  if [[ "$package" == "$split_package" ]]; then' '  if [[ "$package" == "$split_package"* ]]; then'
+  '  rest+=("$package")' '  [[ "$package" == "$split_package"* ]] || rest+=("$package")'
   absent 'a listing without the split-out package is accepted'
   '(( count == 1 )) ||' '(( count <= 1 )) ||'
   twice 'a listing with the split-out package twice is accepted'
@@ -244,6 +244,14 @@ for ((i = 0; i < ${#rows[@]}; i += 4)); do
   printf '%s%s%s\n' "${original%%"$from"*}" "$to" "${original#*"$from"}" >"$mutant" || exit 1
   if ! bash -n "$mutant" 2>/dev/null; then
     printf 'ci-go-rest-packages regression: FAIL %s: its broken helper is not valid bash\n' "$row" >&2
+    exit 1
+  fi
+  # A row that compares the two sides must fail against its broken copy at its
+  # own comparison: a copy that refuses the full listing would make the row
+  # fail before that comparison runs.
+  # shellcheck disable=SC2016
+  if declare -f "row_$row" | grep -q 'both_sides "\$1"' && ! both_sides "$mutant"; then
+    printf 'ci-go-rest-packages regression: FAIL %s: its broken helper refuses the full listing, so the row cannot fail at its own comparison\n' "$row" >&2
     exit 1
   fi
   if "row_$row" "$mutant"; then
