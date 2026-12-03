@@ -87,7 +87,7 @@ kept for cleanup.
 
 CI's store job (`go-store` in `.github/workflows/ci.yml`) also runs two
 workers through the allocator. The release workflow's store job runs one
-worker and creates no database.
+worker and does not call the allocator.
 
 ## Tests that pass by not running
 
