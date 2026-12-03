@@ -84,7 +84,7 @@ jobs:
   go:
     name: go
     if: ${{ always() }}
-    needs: [changes, website, docs, go-rest, go-store, go-capture-principals, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
+    needs: [changes, website, docs, go-rest, go-rest-localcell, go-store, go-capture-principals, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -458,13 +458,13 @@ jobs:
           WITSELF_TEST_REQUIRE_OPENSSL: "1"
           WITSELF_TEST_REQUIRE_BOOTSTRAP_PARITY: "1"
         run: |
-          # Keep package discovery in a checked pipeline: a failed go list
-          # must fail this gate, not leave a partial package list to test.
-          go list ./... | grep -vE '/internal/store(/|$)' > "$RUNNER_TEMP/go-test-packages.txt"
+          # The helper lists the packages from one checked go list: a failed
+          # listing, an empty side, or the Local Cell package absent or listed
+          # twice fails this gate before any test runs. The Local Cell package
+          # itself runs in go-rest-localcell.
+          bash scripts/ci-go-rest-packages.sh rest > "$RUNNER_TEMP/go-test-packages.txt"
           mapfile -t packages < "$RUNNER_TEMP/go-test-packages.txt"
-          # The limit is per package. The Local Cell package alone takes 19 to
-          # 23 minutes here under the race detector and coverage, and a slow
-          # runner took more than 30.
+          # The limit is per package.
           go test "${packages[@]}" \
             -race \
             -shuffle=on \
@@ -516,6 +516,88 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
           govulncheck ./...
+
+  go-rest-localcell:
+    # The one package internal/localcell, split out of go-rest by whole
+    # package (CI-WALL ruling W5): it takes about twenty minutes alone and
+    # slowed every other package that shared its runner. The packages below
+    # it stay in go-rest. Same condition, runner, service, environment and
+    # flags as go-rest; scripts/ci-go-rest-packages.sh lists both sides.
+    needs: changes
+    if: needs.changes.outputs.application == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    services:
+      # Kept equal to go-rest's service (CI-WALL ruling W5), so the package
+      # runs in the environment it ran in there; its tests read no database
+      # today.
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: witself
+          POSTGRES_PASSWORD: witself
+          POSTGRES_DB: witself
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U witself -d witself"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: build
+        # The package's tests build ./cmd/witself, the server, the worker and
+        # the Local Cell harness with GOPROXY=off, and some within two
+        # minutes. In go-rest the earlier steps (tidy, vet, build) leave every
+        # module in the cache and every package compiled; go-rest's own build
+        # step leaves the same here before the tests run.
+        run: go build ./...
+
+      - name: test Local Cell package
+        shell: bash
+        env:
+          WITSELF_TEST_DATABASE_URL: postgres://witself:witself@localhost:5432/witself?sslmode=disable
+          WITSELF_TEST_REQUIRE_PACKAGE_DATABASE: "1"
+          WITSELF_TEST_REQUIRE_DATABASE: "1"
+          WITSELF_TEST_REQUIRE_NODE: "1"
+          WITSELF_TEST_REQUIRE_OPENSSL: "1"
+          WITSELF_TEST_REQUIRE_BOOTSTRAP_PARITY: "1"
+        run: |
+          # The helper lists the one package from the same checked go list as
+          # go-rest: a failed listing, or the package absent or listed twice,
+          # fails this gate before any test runs.
+          bash scripts/ci-go-rest-packages.sh localcell > "$RUNNER_TEMP/go-test-packages.txt"
+          mapfile -t packages < "$RUNNER_TEMP/go-test-packages.txt"
+          # The limit is per package. The Local Cell package alone takes 19 to
+          # 23 minutes here under the race detector and coverage, and a slow
+          # runner took more than 30.
+          go test "${packages[@]}" \
+            -race \
+            -shuffle=on \
+            -timeout=45m \
+            -covermode=atomic \
+            -coverprofile="$RUNNER_TEMP/go-coverage-rest-localcell.out"
+          go tool cover -func="$RUNNER_TEMP/go-coverage-rest-localcell.out"
+
+      - name: Upload Go Local Cell coverage
+        # yamllint disable-line rule:line-length
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: go-coverage-rest-localcell
+          path: ${{ runner.temp }}/go-coverage-rest-localcell.out
+          if-no-files-found: error
 
   go-capture-principals:
     needs: changes
@@ -1268,6 +1350,10 @@ jobs:
       - name: store integration cleanup offline contract checks
         timeout-minutes: 10
         run: bash scripts/test-run-store-integration.sh
+
+      - name: non-store Go package split offline contract checks
+        timeout-minutes: 10
+        run: bash scripts/test-ci-go-rest-packages.sh
 
       - name: memory load quality workflow contract checks
         run: bash scripts/test-memory-load-quality-workflow.sh

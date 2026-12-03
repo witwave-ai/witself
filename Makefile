@@ -502,6 +502,7 @@ check-infra: ## Gates for nested Pulumi plus the isolated Cloudflare Workers
 	bash scripts/test-release-ops.sh
 	bash scripts/test-rehearse-store-migrations.sh
 	bash scripts/test-run-store-integration.sh
+	bash scripts/test-ci-go-rest-packages.sh
 	bash scripts/test-memory-load-quality-workflow.sh
 	bash scripts/test-provider-contract-workflow.sh
 	bash scripts/test-check-store-ledger.sh

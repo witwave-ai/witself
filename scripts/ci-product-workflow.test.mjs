@@ -25,6 +25,24 @@ const workflows = JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', `
   puts JSON.generate(result)
 `, ...files.map(file => `${root}.github/workflows/${file}`)], {encoding: 'utf8'}));
 
+// CI-WALL-5 (ruling W5): CI's non-store Go tests run in two jobs split by whole
+// package. scripts/ci-go-rest-packages.sh lists both sides from one checked
+// `go list`: go-rest tests every non-store package but internal/localcell, and
+// go-rest-localcell tests that one package with the same flags, environment
+// and service. Release keeps its one go-rest job, which selects inline.
+const releaseNonStoreSelection = 'go list ./... | grep -vE \'/internal/store(/|$)\' > "$RUNNER_TEMP/go-test-packages.txt"';
+const goRestList = '"$RUNNER_TEMP/go-test-packages.txt"';
+const goRestSelection = mode => `bash scripts/ci-go-rest-packages.sh ${mode} > ${goRestList}`;
+const goRestSides = [
+  {job: 'go-rest', step: 'test non-store', mode: 'rest', artifact: 'go-coverage-rest'},
+  {job: 'go-rest-localcell', step: 'test Local Cell package', mode: 'localcell', artifact: 'go-coverage-rest-localcell'},
+];
+const goRestRequirements = ['WITSELF_TEST_REQUIRE_PACKAGE_DATABASE', 'WITSELF_TEST_REQUIRE_DATABASE', 'WITSELF_TEST_REQUIRE_NODE',
+  'WITSELF_TEST_REQUIRE_OPENSSL', 'WITSELF_TEST_REQUIRE_BOOTSTRAP_PARITY'];
+const goRestFlags = ['-race', '-shuffle=on', '-timeout=45m', '-covermode=atomic'];
+const goRestProfile = artifact => `-coverprofile="$RUNNER_TEMP/${artifact}.out"`;
+const goRestSelfTest = 'bash scripts/test-ci-go-rest-packages.sh';
+
 function goInstrumentation(recipe, label) {
   const commands = [...recipe.matchAll(/(?:^|[;&])[ \t]*(?:exec[ \t]+)?go[ \t]+test[ \t]+(?=([^\r\n]*))/gm)];
   assert.equal(commands.length, 1, `${label} must have one main go test command`);
@@ -67,7 +85,7 @@ test('gate and CI main Go tests use the same instrumentation flags', () => {
   assert.ok(flags.coverage && flags.flags.race === true && flags.flags.shuffle === 'on' &&
     flags.flags.covermode === 'atomic' && flags.flags.coverprofile === '<path>',
     'Makefile CHECK_GO_RACE must use race, shuffle, atomic coverage, and a coverage profile');
-  for (const [job, name] of [['go-store', 'test store'], ['go-rest', 'test non-store']]) {
+  for (const [job, name] of [['go-store', 'test store'], ['go-rest', 'test non-store'], ['go-rest-localcell', 'test Local Cell package']]) {
     const step = workflows['ci.yml'].jobs[job]?.steps.find(step => step.name === name);
     const recipe = (step?.run ?? '').replace(/\\\r?\n/g, '');
     const ciFlags = goInstrumentation(recipe, `CI ${job}`);
@@ -80,7 +98,6 @@ test('CI and release store tests require accounting and keep store out of the no
   const coverage = '${{ runner.temp }}/go-coverage-store.out';
   const runner = String.raw` -exec "\"$RUNNER_TEMP/storetest\" -converter \"$converter\""`;
   const ledgerCheck = 'bash scripts/check-store-ledger.sh "$WITSELF_STORE_TEST_LEDGER"';
-  const nonStoreSelection = 'go list ./... | grep -vE \'/internal/store(/|$)\' > "$RUNNER_TEMP/go-test-packages.txt"';
 
   for (const file of ['ci.yml', 'release.yml']) {
     const job = workflows[file].jobs['go-store'];
@@ -105,9 +122,17 @@ test('CI and release store tests require accounting and keep store out of the no
     const upload = job.steps.find(step => step.name === 'Upload Go store coverage');
     const paths = upload?.with?.path?.trim().split(/\r?\n/) ?? [];
     assert.ok(paths.includes(ledger) && paths.includes(coverage), `${label} must upload the coverage and ledger`);
+    // Release selects the non-store packages inline; CI selects them through
+    // scripts/ci-go-rest-packages.sh, which applies the same store rule.
     const rest = workflows[file].jobs['go-rest']?.steps.find(step => step.name === 'test non-store');
-    assert.ok(rest?.run.includes(nonStoreSelection), `${file} go-rest must exclude the store package`);
+    const selection = file === 'release.yml' ? releaseNonStoreSelection : goRestSelection('rest');
+    assert.ok(rest?.run.includes(selection), `${file} go-rest must exclude the store package`);
   }
+  const helper = readFileSync(join(root, 'scripts/ci-go-rest-packages.sh'), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(helper.match(/^readonly store_rule='([^']*)'$/m)?.[1], /grep -vE '([^']*)'/.exec(releaseNonStoreSelection)[1],
+    'CI\'s package helper drops the store packages by the rule release applies inline');
+  assert.equal(helper.match(/^readonly split_package='([^']*)'$/m)?.[1], 'github.com/witwave-ai/witself/internal/localcell',
+    'CI\'s package helper splits out exactly the package internal/localcell');
 });
 
 test('database-backed workflow env maps require package databases', () => {
@@ -127,7 +152,7 @@ test('database-backed workflow env maps require package databases', () => {
 });
 
 const wrapperDependencies = {
-  go: ['go-rest', 'go-store', 'go-capture-principals', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'localcell-unix', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
+  go: ['go-rest', 'go-rest-localcell', 'go-store', 'go-capture-principals', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'localcell-unix', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
   'release-config': ['release-config-full'],
   'homebrew-formula': ['homebrew-formula-full'],
   helm: ['helm-full'],
@@ -1655,6 +1680,124 @@ function assertCaptureMixedJob(ci) {
   assert(!JSON.stringify(job).includes('secrets.'));
 }
 
+// The shell command lines of a run block: continuations joined, runs of blanks
+// made one, comments and empty lines dropped.
+function commandLines(run) {
+  return String(run ?? '').replace(/\\\r?\n[ \t]*/g, ' ').split(/\r?\n/)
+    .map(line => line.replace(/[ \t]+/g, ' ').trim()).filter(line => line && !line.startsWith('#'));
+}
+
+function goRestTestStep(ci, {job: id, step: name}) {
+  const job = ci.jobs[id];
+  assert(job, `Missing non-store Go job: ${id}`);
+  const steps = (job.steps ?? []).filter(step => step.name === name);
+  assert.equal(steps.length, 1, `${id}: exactly one step ${name}`);
+  return steps[0];
+}
+
+function goRestUpload(ci, id) {
+  const uploads = (ci.jobs[id].steps ?? []).filter(step => step.uses?.startsWith('actions/upload-artifact@'));
+  assert.equal(uploads.length, 1, `${id}: one coverage upload`);
+  return uploads[0];
+}
+
+function assertGoRestSide(ci, side) {
+  const {job: id, step: name, mode, artifact} = side;
+  const job = ci.jobs[id];
+  const step = goRestTestStep(ci, side);
+  const label = `${id}: ${name}`;
+  assert.equal(job['continue-on-error'], undefined, `${id}: the job cannot ignore a failure`);
+  assert.equal(step.shell, 'bash', `${label} runs in bash, whose errexit and pipefail fail the step`);
+  assert.equal(step.if, undefined, `${label} cannot be skipped`);
+  assert.equal(step['continue-on-error'], undefined, `${label} cannot ignore a failure`);
+  const lines = commandLines(step.run);
+  assert(!lines.some(line => /\bgo list\b/.test(line)),
+    `${label} lists no packages inline: scripts/ci-go-rest-packages.sh lists both sides, and an inline listing would test the Local Cell package twice`);
+  const selections = lines.filter(line => line.includes('scripts/ci-go-rest-packages.sh'));
+  assert.equal(selections.length, 1, `${label} selects its packages through scripts/ci-go-rest-packages.sh once`);
+  assert(!/\|\||&&|;/.test(selections[0]), `${label}: a command list hides the helper's exit status`);
+  assert(!/[|`]|\$\(|<\(/.test(selections[0]), `${label}: a pipeline or substitution hides the helper's exit status`);
+  assert.equal(/ci-go-rest-packages\.sh (\S+)/.exec(selections[0])?.[1], mode, `${label} selects mode ${mode} of scripts/ci-go-rest-packages.sh`);
+  const tests = lines.filter(line => /^go test\b/.test(line));
+  assert.equal(tests.length, 1, `${label} runs one go test command`);
+  const words = tests[0].split(' ').slice(2);
+  const firstFlag = words.findIndex(word => word.startsWith('-'));
+  assert.deepEqual(words.slice(0, firstFlag < 0 ? words.length : firstFlag), ['"${packages[@]}"'],
+    `${label}: go test takes its packages only from the helper's list`);
+  assert(!words.some(word => /^--?(?:test\.)?(?:run|skip|list)(?:=|$)/.test(word)), `${label}: go test filters no tests`);
+  for (const flag of goRestFlags) assert(words.includes(flag), `${label}: go test passes ${flag}`);
+  assert(words.includes(goRestProfile(artifact)), `${label}: go test writes its coverage profile to $RUNNER_TEMP/${artifact}.out`);
+  assert.deepEqual(lines, [
+    goRestSelection(mode),
+    `mapfile -t packages < ${goRestList}`,
+    ['go test "${packages[@]}"', ...goRestFlags, goRestProfile(artifact)].join(' '),
+    `go tool cover -func="$RUNNER_TEMP/${artifact}.out"`,
+  ], `${label} runs exactly the selection, the list, the tests and the coverage report`);
+  for (const variable of goRestRequirements) assert.equal(step.env?.[variable], '1', `${label} sets ${variable}=1`);
+
+  const upload = goRestUpload(ci, id);
+  assert.equal(upload.with?.['if-no-files-found'], 'error', `${id}: the coverage upload fails on a missing profile`);
+  assert.equal(upload.with?.name, artifact, `${id}: uploads its coverage as ${artifact}`);
+  assert.equal(upload.with?.path, `\${{ runner.temp }}/${artifact}.out`, `${id}: uploads the profile its tests wrote`);
+  assert.equal(upload.if, undefined, `${id}: the coverage upload cannot be skipped`);
+  assert.equal(upload['continue-on-error'], undefined, `${id}: the coverage upload cannot ignore a failure`);
+  assert(job.steps.indexOf(upload) > job.steps.indexOf(step), `${id}: uploads the profile after the tests`);
+  return {job, step};
+}
+
+function assertGoRestSplit(sources) {
+  const ci = sources['ci.yml'];
+  for (const {job: id} of goRestSides) {
+    assert(ci.jobs[id], `Missing non-store Go job: ${id}`);
+    assert(list(ci.jobs.go?.needs).includes(id), `go: the required check needs ${id}`);
+  }
+  const artifacts = goRestSides.map(({job: id}) => goRestUpload(ci, id).with?.name);
+  assert.equal(new Set(artifacts).size, artifacts.length, 'go-rest and go-rest-localcell upload their coverage under distinct artifact names');
+  const [rest, localcell] = goRestSides.map(side => assertGoRestSide(ci, side));
+  const id = 'go-rest-localcell';
+  const words = ({step}) => commandLines(step.run).find(line => line.startsWith('go test ')).replace(/ -coverprofile=\S+/, '');
+  assert.equal(words(localcell), words(rest), 'go-rest and go-rest-localcell run go test with the same flags apart from the profile path');
+  assert.deepEqual(localcell.step.env, rest.step.env, `${id}: the test step has go-rest's test environment`);
+  assert(rest.job.services?.postgres, 'go-rest keeps its database service');
+  assert.deepEqual(localcell.job.services, rest.job.services, `${id}: service block equals go-rest's`);
+  assert.equal(expression(localcell.job.if), "needs.changes.outputs.application == 'true'", `${id}: runs on positive application classification only`);
+  assert.equal(expression(localcell.job.if), expression(rest.job.if), `${id}: condition equals go-rest's`);
+  assert.deepEqual(sorted(list(localcell.job.needs)), sorted(list(rest.job.needs)), `${id}: needs equal go-rest's`);
+  assert.equal(localcell.job['runs-on'], rest.job['runs-on'], `${id}: runner label equals go-rest's`);
+  assert.deepEqual(localcell.job.permissions, rest.job.permissions, `${id}: permissions equal go-rest's`);
+  for (const key of ['env', 'timeout-minutes', 'strategy', 'container', 'defaults', 'environment', 'concurrency']) {
+    assert.deepEqual(localcell.job[key], rest.job[key], `${id}: ${key} as in go-rest`);
+  }
+  for (const prefix of ['actions/checkout@', 'actions/setup-go@', 'actions/setup-node@']) {
+    assert.deepEqual(action(localcell.job, prefix, id), action(rest.job, prefix, 'go-rest'), `${id}: ${prefix} pinned and configured as in go-rest`);
+  }
+  const shape = step => step.name ?? step.uses?.replace(/@.*/, '');
+  assert.deepEqual(localcell.job.steps.map(shape),
+    ['actions/checkout', 'actions/setup-go', 'actions/setup-node', 'build', 'test Local Cell package', 'Upload Go Local Cell coverage'],
+    `${id}: steps are checkout, Go, Node, build, the test and the upload`);
+  // The package's tests build ./cmd/witself and other commands with
+  // GOPROXY=off; go-rest's earlier steps leave every module in the cache.
+  const builds = rest.job.steps.filter(step => step.name === 'build');
+  assert.equal(builds.length, 1, 'go-rest has one build step');
+  assert.deepEqual(localcell.job.steps[3], builds[0], `${id}: builds as go-rest does before its tests, which build commands offline`);
+  for (const step of localcell.job.steps) {
+    assert.equal(step.if, undefined, `${id}: ${shape(step)} cannot be skipped`);
+    assert.equal(step['continue-on-error'], undefined, `${id}: ${shape(step)} cannot ignore a failure`);
+  }
+
+  const selfTests = Object.entries(ci.jobs).flatMap(([job, {steps = []}]) =>
+    steps.filter(step => step.run === goRestSelfTest).map(step => ({job, step})));
+  assert.deepEqual(selfTests.map(({job}) => job), ['helm-full'], 'ci.yml runs the package helper\'s self-test once, in helm-full');
+  assert.equal(selfTests[0].step.if, undefined, 'the package helper\'s self-test cannot be skipped');
+  assert.equal(selfTests[0].step['continue-on-error'], undefined, 'the package helper\'s self-test cannot ignore a failure');
+
+  const release = sources['release.yml'];
+  assert.equal(release.jobs[id], undefined, 'release.yml keeps one go-rest job for the non-store packages');
+  const releaseRest = release.jobs['go-rest']?.steps.find(step => step.name === 'test non-store');
+  assert(releaseRest?.run.includes(releaseNonStoreSelection) && !releaseRest.run.includes('ci-go-rest-packages.sh'),
+    'release.yml go-rest selects the non-store packages inline, the Local Cell package among them');
+}
+
 function assertWorkflowContracts(sources) {
   const ci = sources['ci.yml'];
   const reusable = sources['product-site-checks.yml'];
@@ -1672,6 +1815,7 @@ function assertWorkflowContracts(sources) {
   assertLocalcellWindowsNativeJob(ci);
   assertLocalcellUnixJob(ci);
   assertCaptureMixedJob(ci);
+  assertGoRestSplit(sources);
 
   for (const [id, dependencies] of Object.entries(wrapperDependencies)) {
     const job = ci.jobs[id];
@@ -1874,6 +2018,37 @@ test('either Windows job blocks go on failure and both skip brochure-only and do
   }
 });
 
+test('either non-store Go job blocks go on failure and both skip brochure-only and docs-only changes', () => {
+  for (const [path, application] of [
+    ['web/product/content.mjs', false],
+    ['docs/research/local-cell/implementation-plan.md', false],
+    ['.github/workflows/ci.yml', true],
+    ['scripts/ci-go-rest-packages.sh', true],
+    ['internal/localcell/checkpoint.go', true],
+  ]) {
+    const scope = classifyChanges([{
+      path, status: 'M', oldMode: '100644', newMode: '100644',
+      oldOID: 'a'.repeat(40), newOID: 'b'.repeat(40),
+    }]);
+    assert.equal(scope.application, application, path);
+    const outputs = Object.fromEntries(Object.entries(scope).filter(([key]) => key !== 'reason').map(([key, value]) => [key, String(value)]));
+    const results = {
+      changes: {result: 'success', outputs},
+      docs: {result: scope.docs ? 'success' : 'skipped'},
+      website: {result: scope.website ? 'success' : 'skipped'},
+      ...Object.fromEntries(wrapperDependencies.go.map(id => [id, {result: application ? 'success' : 'skipped'}])),
+    };
+    assert.doesNotThrow(() => assertGate(results), path);
+    for (const {job: id} of goRestSides) {
+      const job = workflows['ci.yml'].jobs[id];
+      assert.equal(evaluateExpression(job.if, {'needs.changes.outputs.application': String(scope.application)}), application, `${path}: ${id}`);
+      for (const result of application ? ['failure', 'cancelled', 'skipped', undefined] : ['success', 'failure']) {
+        assert.throws(() => assertGate({...results, [id]: {result}}), `${path}: ${id} ${result}`);
+      }
+    }
+  }
+});
+
 test('native Unix failures block go while brochure-only and docs-only changes skip Unix', () => {
   const job = workflows['ci.yml'].jobs['localcell-unix'];
   for (const [path, application] of [
@@ -1967,6 +2142,21 @@ test('exact launch shell guard rejects disabled, case-changed, and non-main sett
     assert.equal(result.status, expected, `${ref}: ${enabled}`);
   }
 });
+
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+const goRestStepOf = (data, id) => goRestTestStep(data['ci.yml'], goRestSides.find(side => side.job === id));
+
+// Removes the continuation line holding exactly one word from a run block;
+// when it was the command's last line, the line before it loses its
+// continuation so the command still ends there.
+function dropRunLine(run, word) {
+  const lines = run.split('\n');
+  const index = lines.findIndex(line => line.trim().replace(/[ \t]*\\$/, '') === word);
+  assert(index > 0, `no run line holds ${word}`);
+  const [removed] = lines.splice(index, 1);
+  if (!/\\$/.test(removed)) lines[index - 1] = lines[index - 1].replace(/[ \t]*\\$/, '');
+  return lines.join('\n');
+}
 
 const mutations = [
   ['mixed proof predecessor uses mutable ref', data => { data['ci.yml'].jobs['go-capture-mixed'].steps.find(step => step.with?.path === 'predecessor').with.ref = 'main'; }],
@@ -2207,6 +2397,83 @@ const mutations = [
     const job = data['ci.yml'].jobs['localcell-windows-native'];
     job.steps = job.steps.filter(step => step.name !== windowsNativeModulesStage);
   }, /^localcell-windows-native: exact ordered steps[\s\S]*-\s+'Prepare Go modules for offline native builds'/],
+  // CI-WALL-5: the non-store Go split by whole package (ruling W5).
+  ['non-store split loses go-rest-localcell', data => { delete data['ci.yml'].jobs['go-rest-localcell']; }, /^Missing non-store Go job: go-rest-localcell(?:\n|$)/],
+  ...goRestSides.map(({job: id}) => [`go stops needing ${id}`, data => {
+    data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(dependency => dependency !== id);
+  }, new RegExp(`^go: the required check needs ${escapeRegExp(id)}(?:\\n|$)`)]),
+  ...goRestSides.map(({job: id, step: name, mode}) => {
+    const other = mode === 'rest' ? 'localcell' : 'rest';
+    return [`${id} selects mode ${other}`, data => {
+      const step = goRestStepOf(data, id);
+      step.run = step.run.replace(goRestSelection(mode), goRestSelection(other));
+    }, new RegExp(`^${escapeRegExp(`${id}: ${name} selects mode ${mode} `)}`)];
+  }),
+  ['go-rest back on the inline package listing', data => {
+    const step = goRestStepOf(data, 'go-rest');
+    step.run = step.run.replace(goRestSelection('rest'), releaseNonStoreSelection);
+  }, /^go-rest: test non-store lists no packages inline/],
+  ['go-rest-localcell names its package literally', data => {
+    const step = goRestStepOf(data, 'go-rest-localcell');
+    step.run = step.run.replace('go test "${packages[@]}"', 'go test ./internal/localcell/...');
+  }, /^go-rest-localcell: test Local Cell package: go test takes its packages only from the helper's list(?:\n|$)/],
+  ...goRestSides.flatMap(({job: id, step: name, mode, artifact}) => {
+    const label = escapeRegExp(`${id}: ${name}`);
+    const change = (data, edit) => { const step = goRestStepOf(data, id); step.run = edit(step.run); };
+    return [
+      ...goRestFlags.map(flag => [`${id} drops ${flag}`, data => change(data, run => dropRunLine(run, flag)),
+        new RegExp(`^${label}: go test passes ${escapeRegExp(flag)}(?:\\n|$)`)]),
+      [`${id} drops its coverage profile`, data => change(data, run => dropRunLine(run, goRestProfile(artifact))),
+        new RegExp(`^${label}: go test writes its coverage profile to `)],
+      [`${id} filters its tests with -run`, data => change(data, run => run.replace('go test "${packages[@]}"', 'go test "${packages[@]}" -run TestLocal')),
+        new RegExp(`^${label}: go test filters no tests(?:\\n|$)`)],
+      [`${id} hides the helper's exit status with || true`, data => change(data, run => run.replace(goRestSelection(mode), `${goRestSelection(mode)} || true`)),
+        new RegExp(`^${label}: a command list hides the helper's exit status(?:\\n|$)`)],
+      [`${id} pipes the helper into mapfile`, data => change(data, run => run.replace(`${goRestSelection(mode)}\nmapfile -t packages < ${goRestList}`,
+        `bash scripts/ci-go-rest-packages.sh ${mode} | mapfile -t packages`)),
+        new RegExp(`^${label}: a pipeline or substitution hides the helper's exit status(?:\\n|$)`)],
+      [`${id} uploads without failing on a missing profile`, data => {
+        delete goRestUpload(data['ci.yml'], id).with['if-no-files-found'];
+      }, new RegExp(`^${escapeRegExp(id)}: the coverage upload fails on a missing profile(?:\\n|$)`)],
+    ];
+  }),
+  ...goRestRequirements.map(variable => [`go-rest-localcell loses ${variable}`, data => {
+    delete goRestStepOf(data, 'go-rest-localcell').env[variable];
+  }, new RegExp(`^go-rest-localcell: test Local Cell package sets ${variable}=1(?:\\n|$)`)]),
+  ['go-rest-localcell test environment differs from go-rest', data => {
+    goRestStepOf(data, 'go-rest-localcell').env.WITSELF_TEST_DISPOSABLE_CLUSTER = '1';
+  }, /^go-rest-localcell: the test step has go-rest's test environment(?:\n|$)/],
+  ['go-rest-localcell loses its database service', data => { delete data['ci.yml'].jobs['go-rest-localcell'].services; },
+    /^go-rest-localcell: service block equals go-rest's(?:\n|$)/],
+  ['go-rest-localcell loses its application condition', data => { delete data['ci.yml'].jobs['go-rest-localcell'].if; },
+    /^go-rest-localcell: runs on positive application classification only(?:\n|$)/],
+  ['go-rest-localcell on another runner label', data => { data['ci.yml'].jobs['go-rest-localcell']['runs-on'] = 'ubuntu-24.04-arm'; },
+    /^go-rest-localcell: runner label equals go-rest's(?:\n|$)/],
+  ['go-rest-localcell ignores a job failure', data => { data['ci.yml'].jobs['go-rest-localcell']['continue-on-error'] = true; },
+    /^go-rest-localcell: the job cannot ignore a failure(?:\n|$)/],
+  ['go-rest-localcell ignores a test failure', data => { goRestStepOf(data, 'go-rest-localcell')['continue-on-error'] = true; },
+    /^go-rest-localcell: test Local Cell package cannot ignore a failure(?:\n|$)/],
+  ['go-rest-localcell skips its tests', data => { goRestStepOf(data, 'go-rest-localcell').if = 'false'; },
+    /^go-rest-localcell: test Local Cell package cannot be skipped(?:\n|$)/],
+  ['both non-store coverage uploads under one artifact name', data => { goRestUpload(data['ci.yml'], 'go-rest-localcell').with.name = 'go-coverage-rest'; },
+    /^go-rest and go-rest-localcell upload their coverage under distinct artifact names(?:\n|$)/],
+  ['go-rest-localcell loses its build step', data => {
+    const job = data['ci.yml'].jobs['go-rest-localcell'];
+    job.steps = job.steps.filter(step => step.name !== 'build');
+  }, /^go-rest-localcell: steps are checkout, Go, Node, build, the test and the upload(?:\n|$)/],
+  ['go-rest-localcell gains a job timeout', data => { data['ci.yml'].jobs['go-rest-localcell']['timeout-minutes'] = 30; },
+    /^go-rest-localcell: timeout-minutes as in go-rest(?:\n|$)/],
+  ['go-rest-localcell sets up Go without its cache', data => {
+    data['ci.yml'].jobs['go-rest-localcell'].steps.find(step => step.uses?.startsWith('actions/setup-go@')).with.cache = false;
+  }, /^go-rest-localcell: actions\/setup-go@ pinned and configured as in go-rest(?:\n|$)/],
+  ['package helper self-test leaves CI', data => {
+    const job = data['ci.yml'].jobs['helm-full'];
+    job.steps = job.steps.filter(step => step.run !== goRestSelfTest);
+  }, /^ci\.yml runs the package helper's self-test once, in helm-full(?:\n|$)/],
+  ['release go-rest selects through the CI helper', data => {
+    const step = data['release.yml'].jobs['go-rest'].steps.find(step => step.name === 'test non-store');
+    step.run = step.run.replace(releaseNonStoreSelection, goRestSelection('rest'));
+  }, /^release\.yml go-rest selects the non-store packages inline/],
   ['main pushes share a cancellation or queue group', data => { data['ci.yml'].concurrency.group = 'ci-${{ github.ref }}'; }],
   ['concurrency cancellation disabled', data => { data['ci.yml'].concurrency['cancel-in-progress'] = false; }],
   ['missing Go application dependency', data => { data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'go-store'); }],

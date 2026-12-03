@@ -38,7 +38,7 @@ func TestNativeServiceForegroundCaptureDrainOrdering(t *testing.T) {
 	}
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())
-	// Under go test -cover (CI runs go-rest with -covermode=atomic) the test
+	// Under go test -cover (CI runs go-rest-localcell with -covermode=atomic) the test
 	// binary is coverage-instrumented and go test sets GOCOVERDIR for it; a
 	// re-executed child that does not inherit GOCOVERDIR appends "warning:
 	// GOCOVERDIR not set, no coverage data emitted" to its stderr at exit. The
