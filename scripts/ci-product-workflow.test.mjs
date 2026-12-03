@@ -93,19 +93,208 @@ test('gate and CI main Go tests use the same instrumentation flags', () => {
   }
 });
 
-test('CI and release store tests require accounting and keep store out of the non-store tests', () => {
-  const ledger = '${{ runner.temp }}/go-test-store-ledger.txt';
-  const coverage = '${{ runner.temp }}/go-coverage-store.out';
-  const runner = String.raw` -exec "\"$RUNNER_TEMP/storetest\" -converter \"$converter\""`;
-  const ledgerCheck = 'bash scripts/check-store-ledger.sh "$WITSELF_STORE_TEST_LEDGER"';
+// STORE-TIME-2G (ruling T118): CI's store step runs the store package's tests
+// on two workers through the allocator, pinned command line by command line;
+// release's store step stays at one worker and calls no allocator (T106).
+// Both keep the runner, the converter, the ledger and the coverage upload.
+const storeLedger = '${{ runner.temp }}/go-test-store-ledger.txt';
+const storeCoverage = '${{ runner.temp }}/go-coverage-store.out';
+const storeLedgerCheck = 'bash scripts/check-store-ledger.sh "$WITSELF_STORE_TEST_LEDGER"';
+const storeCover = 'go tool cover -func="$RUNNER_TEMP/go-coverage-store.out"';
+const storeRunnerBuild = 'go build -o "$RUNNER_TEMP/storetest" ./internal/tools/storetest';
+const storeAllocatorBuild = 'if ! go build -o "$RUNNER_TEMP/storealloc" ./internal/tools/storealloc >/dev/null 2>&1; then';
+const releaseStoreRunner = String.raw` -exec "\"$RUNNER_TEMP/storetest\" -converter \"$converter\""`;
+const ciStoreFlags = ['-race', '-shuffle=on', '-timeout=60m', '-covermode=atomic'];
+const ciStoreProfile = '-coverprofile="$RUNNER_TEMP/go-coverage-store.out"';
+const ciStoreDirectory = 'allocation_dir="$(mktemp -d "$RUNNER_TEMP/store-allocation.XXXXXX")" || exit $?';
+const ciStoreCreate = '"$RUNNER_TEMP/storealloc" create -dir "$allocation_dir" -workers 2 || exit $?';
+const ciStoreRunner = String.raw`"\"$RUNNER_TEMP/storetest\" -converter \"$converter\" -workers 2 -allocation \"$allocation_dir/allocation\""`;
+const ciStoreDrop = ['if ! "$RUNNER_TEMP/storealloc" drop -dir "$allocation_dir"; then', "echo 'store-allocation: FAIL drop failed' >&2",
+  'if [[ $test_status -eq 0 ]]; then test_status=1; fi', 'fi'];
+const ciStoreStatusExit = 'if [[ $test_status -ne 0 ]]; then exit "$test_status"; fi';
+const ciStoreLines = [
+  'rm -f -- "$WITSELF_STORE_TEST_LEDGER"',
+  `if ! ${storeRunnerBuild} >/dev/null 2>&1; then`, "echo 'store-runner: FAIL build failed' >&2", 'exit 1', 'fi',
+  storeAllocatorBuild, "echo 'store-allocation: FAIL build failed' >&2", 'exit 1', 'fi',
+  'if ! converter="$(go tool -n test2json 2>/dev/null)" || [[ "$converter" != /* || ! -f "$converter" || ! -x "$converter" ]]; then',
+  "echo 'store-runner: FAIL test2json resolution failed' >&2", 'exit 1', 'fi',
+  ciStoreDirectory,
+  ciStoreCreate,
+  'test_status=0',
+  ['go test ./internal/store/...', ...ciStoreFlags, ciStoreProfile, '-exec', ciStoreRunner, '||', 'test_status=$?'].join(' '),
+  ...ciStoreDrop,
+  ciStoreStatusExit,
+  storeLedgerCheck,
+  storeCover,
+];
+const ciStore = 'ci.yml go-store: test store';
+const storeStepSelfTest = 'bash scripts/test-ci-store-step.sh';
+const releaseStore = 'release.yml go-store: test store';
+const storeText = {
+  skipped: `${ciStore} cannot be skipped`,
+  ignored: `${ciStore} cannot ignore a failure`,
+  allocatorBuild: `${ciStore} builds the allocator from ./internal/tools/storealloc beside the runner, once`,
+  oneTest: `${ciStore} runs one go test command`,
+  oneCreate: `${ciStore} calls the allocator's create once`,
+  oneDrop: `${ciStore} calls the allocator's drop once`,
+  countFromEnvironment: `${ciStore}: the worker count is the literal 2 in the workflow, not read from the environment`,
+  createBeforeTests: `${ciStore} calls create before go test`,
+  createFailure: `${ciStore}: a failed create ends the step before go test`,
+  createCount: `${ciStore}: create allocates for the literal count 2`,
+  createDirectory: `${ciStore}: create works in the directory the step makes new`,
+  newDirectory: `${ciStore} makes the allocation directory new with mktemp -d below $RUNNER_TEMP before create, so that an earlier attempt's allocation cannot be taken`,
+  packages: `${ciStore}: go test runs the store packages`,
+  filters: `${ciStore}: go test filters no tests`,
+  flag: flag => `${ciStore}: go test passes ${flag}`,
+  profile: `${ciStore}: go test writes its coverage profile to $RUNNER_TEMP/go-coverage-store.out`,
+  exec: `${ciStore}: go test runs the store runner through -exec`,
+  runner: `${ciStore}: -exec runs the built store runner`,
+  converter: `${ciStore} must pass -converter to the store runner`,
+  workers: `${ciStore}: the store runner is given -workers`,
+  workerCount: `${ciStore}: the store runner runs the literal count of 2 workers`,
+  allocation: `${ciStore}: the store runner is given -allocation`,
+  allocationFile: `${ciStore}: the store runner reads the allocation file create wrote in create's directory`,
+  runnerArguments: `${ciStore}: the store runner is given only the converter, -workers 2 and the allocation`,
+  testStatus: `${ciStore}: go test keeps its status in test_status, so that drop also runs after failing tests`,
+  dropAfterTests: `${ciStore} calls drop after go test`,
+  dropDirectory: `${ciStore}: drop removes what create allocated, in create's directory`,
+  dropIgnored: `${ciStore}: a failed drop is not ignored`,
+  dropLine: `${ciStore}: a failed drop prints its own line`,
+  dropFails: `${ciStore}: a failed drop fails the step, also after passing tests`,
+  statusExit: `${ciStore}: after drop, failing tests end the step with their own status`,
+  dropBeforeExit: `${ciStore} calls drop before failing tests end the step`,
+  ledger: `${ciStore} checks the store ledger once`,
+  ledgerAfter: `${ciStore} checks the store ledger only after a successful drop and passing tests`,
+  coverLast: `${ciStore} prints the coverage summary last`,
+  lines: `${ciStore} runs exactly the builds, the converter's resolution, create, the tests, drop, the tests' status, the ledger check and the coverage summary`,
+  env: `${ciStore} keeps its environment`,
+  steps: 'ci.yml go-store: steps are checkout, Go, Node, the store tests, the three memory steps and the upload',
+  releaseAllocator: `${releaseStore} calls no allocator: release stays at one worker`,
+  releaseWorkers: `${releaseStore} gives the store runner no worker count and no allocation`,
+  releaseRunner: `${releaseStore} calls the built runner with the resolved converter only`,
+  releaseLedger: `${releaseStore} checks the store ledger right after the tests`,
+  selfTest: 'ci.yml runs the store step\'s self-test once, in helm-full',
+  selfTestRuns: 'ci.yml: the store step\'s self-test cannot be skipped or ignore a failure',
+};
 
+function storeTestStep(sources, file) {
+  const job = sources[file]?.jobs?.['go-store'];
+  assert(job, `${file}: missing go-store`);
+  const steps = (job.steps ?? []).filter(step => step.name === 'test store');
+  assert.equal(steps.length, 1, `${file} go-store: exactly one step test store`);
+  return {job, step: steps[0]};
+}
+
+// Splits one shell command line into words as goInstrumentation does, with
+// each run of ;, & and | one word.
+const shellWords = line => line.match(/(?:[^\s"';&|\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+|[;&|]+/g) ?? [];
+
+// The runner's words inside -exec's double-quoted value, quotes kept.
+function storeRunnerWords(value) {
+  const inner = /^"((?:[^"\\]|\\.)*)"$/.exec(value ?? '')?.[1];
+  return inner === undefined ? [] : inner.replace(/\\(["\\$`])/g, '$1').match(/"[^"]*"|\S+/g) ?? [];
+}
+
+function assertCIStoreStep(ci) {
+  const {job, step} = storeTestStep({'ci.yml': ci}, 'ci.yml');
+  assert.equal(step.if, undefined, storeText.skipped);
+  assert.equal(step['continue-on-error'], undefined, storeText.ignored);
+  const lines = commandLines(step.run);
+  assert.deepEqual(lines.filter(line => line.includes('go build') && line.includes('storealloc')), [storeAllocatorBuild], storeText.allocatorBuild);
+  const tests = lines.flatMap((line, index) => /^go test\b/.test(line) ? [index] : []);
+  assert.equal(tests.length, 1, storeText.oneTest);
+  const testIndex = tests[0];
+  const allocatorCalls = command => lines.flatMap((line, index) => new RegExp(String.raw`storealloc"?\s+${command}\b`).test(line) ? [index] : []);
+  const creates = allocatorCalls('create');
+  const drops = allocatorCalls('drop');
+  assert.equal(creates.length, 1, storeText.oneCreate);
+  assert.equal(drops.length, 1, storeText.oneDrop);
+  const create = lines[creates[0]];
+  const words = shellWords(lines[testIndex]);
+  const execIndex = words.indexOf('-exec');
+  const runner = storeRunnerWords(execIndex < 0 ? undefined : words[execIndex + 1]);
+  const option = name => runner.includes(name) ? runner[runner.indexOf(name) + 1] : undefined;
+  const createCount = /\s-workers\s+(\S+)/.exec(create)?.[1];
+  assert(![createCount, option('-workers')].some(count => count?.includes('$')), storeText.countFromEnvironment);
+
+  // create: before the tests, in the step's new directory, for two workers.
+  assert(creates[0] < testIndex, storeText.createBeforeTests);
+  assert(/ \|\| exit \$\?$/.test(create), storeText.createFailure);
+  assert.equal(createCount, '2', storeText.createCount);
+  const directory = /\s-dir\s+("[^"]*"|[^\s;]+)/.exec(create)?.[1];
+  assert.equal(directory, '"$allocation_dir"', storeText.createDirectory);
+  const assignments = lines.flatMap((line, index) => /^allocation_dir=/.test(line) ? [index] : []);
+  assert(assignments.length === 1 && lines[assignments[0]] === ciStoreDirectory && assignments[0] < creates[0], storeText.newDirectory);
+
+  // The tests: the store packages, the flags, the profile, and the runner on
+  // two workers with create's allocation; their status is kept for later.
+  assert.equal(words.slice(0, 3).join(' '), 'go test ./internal/store/...', storeText.packages);
+  const goWords = words.filter((_, index) => execIndex < 0 || index !== execIndex + 1);
+  assert(!goWords.some(word => /^--?(?:test\.)?(?:run|skip|list)(?:=|$)/.test(word)), storeText.filters);
+  for (const flag of ciStoreFlags) assert(goWords.includes(flag), storeText.flag(flag));
+  assert(goWords.includes(ciStoreProfile), storeText.profile);
+  assert(execIndex > 0, storeText.exec);
+  assert.equal(runner[0], '"$RUNNER_TEMP/storetest"', storeText.runner);
+  assert.equal(option('-converter'), '"$converter"', storeText.converter);
+  assert(runner.includes('-workers'), storeText.workers);
+  assert.equal(option('-workers'), '2', storeText.workerCount);
+  assert(runner.includes('-allocation'), storeText.allocation);
+  assert.equal(option('-allocation'), `"${directory.slice(1, -1)}/allocation"`, storeText.allocationFile);
+  assert.equal(words[execIndex + 1], ciStoreRunner, storeText.runnerArguments);
+  assert.deepEqual(words.slice(execIndex + 2), ['||', 'test_status=$?'], storeText.testStatus);
+
+  // drop: after the tests whether they passed or failed; a failed drop prints
+  // its line and fails the step; then failing tests end it with their status.
+  const drop = drops[0];
+  assert(drop > testIndex, storeText.dropAfterTests);
+  assert.equal(/\s-dir\s+("[^"]*"|[^\s;]+)/.exec(lines[drop])?.[1], directory, storeText.dropDirectory);
+  assert.equal(lines[drop], ciStoreDrop[0], storeText.dropIgnored);
+  assert.equal(lines[drop + 1], ciStoreDrop[1], storeText.dropLine);
+  assert.deepEqual(lines.slice(drop + 2, drop + 4), ciStoreDrop.slice(2), storeText.dropFails);
+  const exits = lines.flatMap((line, index) => line === ciStoreStatusExit ? [index] : []);
+  assert.equal(exits.length, 1, storeText.statusExit);
+  assert(exits[0] > drop + 3, storeText.dropBeforeExit);
+
+  // Only then the ledger check and the coverage summary.
+  const ledgers = lines.flatMap((line, index) => line.includes('scripts/check-store-ledger.sh') ? [index] : []);
+  assert.equal(ledgers.length, 1, storeText.ledger);
+  assert(ledgers[0] > exits[0], storeText.ledgerAfter);
+  assert.equal(lines.at(-1), storeCover, storeText.coverLast);
+  assert.deepEqual(lines, ciStoreLines, storeText.lines);
+  assert.deepEqual(step.env, {WITSELF_STORE_TEST_LEDGER: storeLedger, WITSELF_TEST_REQUIRE_DATABASE: '1', WITSELF_TEST_REQUIRE_NODE: '1'}, storeText.env);
+  const shape = step => step.name ?? step.uses?.replace(/@.*/, '');
+  assert.deepEqual(job.steps.map(shape), ['actions/checkout', 'actions/setup-go', 'actions/setup-node', 'test store',
+    'test import peak memory (no race)', 'test archive reader peak memory (no race)', 'test import state memory (no race)',
+    'Upload Go store coverage'], storeText.steps);
+}
+
+function assertReleaseStoreStep(release) {
+  const {step} = storeTestStep({'release.yml': release}, 'release.yml');
+  const run = step.run ?? '';
+  assert(!run.includes('storealloc'), storeText.releaseAllocator);
+  assert(!/(?:^|\s)-(?:workers|allocation)\b/.test(run), storeText.releaseWorkers);
+  const lines = commandLines(run);
+  const testIndex = lines.findIndex(line => line.startsWith('go test ./internal/store/... '));
+  assert(lines[testIndex]?.includes(releaseStoreRunner), storeText.releaseRunner);
+  assert.equal(lines[testIndex + 1], storeLedgerCheck, storeText.releaseLedger);
+}
+
+function assertStoreSteps(sources) {
+  assertCIStoreStep(sources['ci.yml']);
+  assertReleaseStoreStep(sources['release.yml']);
+  // scripts/test-ci-store-step.sh runs the step's own text with stand-ins.
+  const selfTests = Object.entries(sources['ci.yml'].jobs).flatMap(([job, {steps = []}]) =>
+    steps.filter(step => step.run === storeStepSelfTest).map(step => ({job, step})));
+  assert.deepEqual(selfTests.map(({job}) => job), ['helm-full'], storeText.selfTest);
+  assert(selfTests[0].step.if === undefined && selfTests[0].step['continue-on-error'] === undefined, storeText.selfTestRuns);
+}
+
+test('CI and release store tests require accounting and keep store out of the non-store tests', () => {
   for (const file of ['ci.yml', 'release.yml']) {
-    const job = workflows[file].jobs['go-store'];
-    const step = job?.steps.find(step => step.name === 'test store');
+    const {job, step} = storeTestStep(workflows, file);
     const label = `${file} go-store`;
-    const run = step?.run ?? '';
-    assert.ok(run.includes('go build -o "$RUNNER_TEMP/storetest" ./internal/tools/storetest'),
-      `${label} must build the store runner`);
+    const run = step.run ?? '';
+    assert.ok(run.includes(storeRunnerBuild), `${label} must build the store runner`);
     assert.ok(run.includes('converter="$(go tool -n test2json 2>/dev/null)"'),
       `${label} must resolve test2json before running the store tests`);
     const lines = run.replace(/\\\r?\n[ \t]*/g, '').split(/\r?\n/);
@@ -115,19 +304,21 @@ test('CI and release store tests require accounting and keep store out of the no
     const command = lines[testIndex] ?? '';
     assert.ok(command.includes(' -exec '), `${label} must use -exec for the store tests`);
     assert.ok(command.includes(' -converter '), `${label} must pass -converter to the store runner`);
-    assert.ok(command.includes(runner), `${label} must use the built runner and resolved converter`);
-    assert.ok(step.env?.WITSELF_STORE_TEST_LEDGER === ledger, `${label} must set the store ledger variable`);
-    assert.ok(lines[testIndex + 1] === ledgerCheck, `${label} must check the store ledger after the tests`);
+    assert.ok(step.env?.WITSELF_STORE_TEST_LEDGER === storeLedger, `${label} must set the store ledger variable`);
+    assert.ok(lines.slice(testIndex + 1).includes(storeLedgerCheck), `${label} must check the store ledger after the tests`);
 
     const upload = job.steps.find(step => step.name === 'Upload Go store coverage');
     const paths = upload?.with?.path?.trim().split(/\r?\n/) ?? [];
-    assert.ok(paths.includes(ledger) && paths.includes(coverage), `${label} must upload the coverage and ledger`);
+    assert.ok(paths.includes(storeLedger) && paths.includes(storeCoverage), `${label} must upload the coverage and ledger`);
     // Release selects the non-store packages inline; CI selects them through
     // scripts/ci-go-rest-packages.sh, which applies the same store rule.
     const rest = workflows[file].jobs['go-rest']?.steps.find(step => step.name === 'test non-store');
     const selection = file === 'release.yml' ? releaseNonStoreSelection : goRestSelection('rest');
     assert.ok(rest?.run.includes(selection), `${file} go-rest must exclude the store package`);
   }
+  // Where they differ, they differ as intended (T118): CI runs two workers
+  // through the allocator, release one worker without it.
+  assertStoreSteps(workflows);
   const helper = readFileSync(join(root, 'scripts/ci-go-rest-packages.sh'), 'utf8').replace(/\r\n/g, '\n');
   assert.equal(helper.match(/^readonly store_rule='([^']*)'$/m)?.[1], /grep -vE '([^']*)'/.exec(releaseNonStoreSelection)[1],
     'CI\'s package helper drops the store packages by the rule release applies inline');
@@ -1816,6 +2007,7 @@ function assertWorkflowContracts(sources) {
   assertLocalcellUnixJob(ci);
   assertCaptureMixedJob(ci);
   assertGoRestSplit(sources);
+  assertStoreSteps(sources);
 
   for (const [id, dependencies] of Object.entries(wrapperDependencies)) {
     const job = ci.jobs[id];
@@ -2145,6 +2337,39 @@ test('exact launch shell guard rejects disabled, case-changed, and non-main sett
 
 const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const goRestStepOf = (data, id) => goRestTestStep(data['ci.yml'], goRestSides.find(side => side.job === id));
+const storeStepOf = (data, file) => storeTestStep(data, file).step;
+const storeRejection = text => new RegExp(`^${escapeRegExp(text)}(?:\\n|$)`);
+
+// Replaces the one place `from` names in a store step's run text.
+function editStoreRun(data, file, from, to) {
+  const step = storeStepOf(data, file);
+  assert.equal(step.run.split(from).length, 2, `${file} test store: the edit must name exactly one place: ${from}`);
+  step.run = step.run.replace(from, () => to);
+}
+
+// Replaces `count` lines of CI's store run text, from the one line that holds
+// `first`, by `replacement`.
+function spliceStoreRunLines(data, first, count, replacement) {
+  const step = storeStepOf(data, 'ci.yml');
+  const lines = step.run.split('\n');
+  const holding = lines.flatMap((line, index) => line.includes(first) ? [index] : []);
+  assert.equal(holding.length, 1, `one store run line must hold ${first}`);
+  const removed = lines.splice(holding[0], count, ...replacement);
+  step.run = lines.join('\n');
+  return removed;
+}
+
+// Moves `count` lines of CI's store run text, from the one line that holds
+// `first`, to just after the one line that holds `after`.
+function moveStoreRunLines(data, first, count, after) {
+  const moved = spliceStoreRunLines(data, first, count, []);
+  const step = storeStepOf(data, 'ci.yml');
+  const lines = step.run.split('\n');
+  const holding = lines.flatMap((line, index) => line.includes(after) ? [index] : []);
+  assert.equal(holding.length, 1, `one store run line must hold ${after}`);
+  lines.splice(holding[0] + 1, 0, ...moved);
+  step.run = lines.join('\n');
+}
 
 // Removes the continuation line holding exactly one word from a run block;
 // when it was the command's last line, the line before it loses its
@@ -2474,6 +2699,94 @@ const mutations = [
     const step = data['release.yml'].jobs['go-rest'].steps.find(step => step.name === 'test non-store');
     step.run = step.run.replace(releaseNonStoreSelection, goRestSelection('rest'));
   }, /^release\.yml go-rest selects the non-store packages inline/],
+  // STORE-TIME-2G (ruling T118): CI's store step on two workers through the
+  // allocator, release's on one without it.
+  ['store step loses create', data => { spliceStoreRunLines(data, ciStoreCreate, 1, []); }, storeRejection(storeText.oneCreate)],
+  ['store step calls create after go test', data => { moveStoreRunLines(data, ciStoreCreate, 1, '|| test_status=$?'); },
+    storeRejection(storeText.createBeforeTests)],
+  ['store step creates for three workers', data => { editStoreRun(data, 'ci.yml', '-workers 2 || exit $?', '-workers 3 || exit $?'); },
+    storeRejection(storeText.createCount)],
+  ['store runner without -workers', data => { editStoreRun(data, 'ci.yml', ' -workers 2 -allocation ', ' -allocation '); },
+    storeRejection(storeText.workers)],
+  ['store runner on one worker', data => { editStoreRun(data, 'ci.yml', ' -workers 2 -allocation ', ' -workers 1 -allocation '); },
+    storeRejection(storeText.workerCount)],
+  ['store runner without -allocation', data => { editStoreRun(data, 'ci.yml', String.raw` -allocation \"$allocation_dir/allocation\"`, ''); },
+    storeRejection(storeText.allocation)],
+  ['store runner reads an allocation outside create\'s directory', data => {
+    editStoreRun(data, 'ci.yml', String.raw`\"$allocation_dir/allocation\"`, String.raw`\"$RUNNER_TEMP/allocation\"`);
+  }, storeRejection(storeText.allocationFile)],
+  ['store step loses drop', data => { spliceStoreRunLines(data, ciStoreDrop[0], 4, []); }, storeRejection(storeText.oneDrop)],
+  ['store step drops before go test', data => { moveStoreRunLines(data, ciStoreDrop[0], 4, 'test_status=0'); },
+    storeRejection(storeText.dropAfterTests)],
+  ['store step drops only after passing tests: failing tests end the step', data => {
+    editStoreRun(data, 'ci.yml', '|| test_status=$?', '|| exit $?');
+  }, storeRejection(storeText.testStatus)],
+  ['store step drops only after passing tests: the tests\' status ends the step first', data => {
+    moveStoreRunLines(data, ciStoreDrop[0], 4, ciStoreStatusExit);
+  }, storeRejection(storeText.dropBeforeExit)],
+  ['store step ignores a failed drop', data => {
+    spliceStoreRunLines(data, ciStoreDrop[0], 4, ['"$RUNNER_TEMP/storealloc" drop -dir "$allocation_dir" || true']);
+  }, storeRejection(storeText.dropIgnored)],
+  ['store step loses the failed drop\'s line', data => { editStoreRun(data, 'ci.yml', `${ciStoreDrop[1]}\n`, ':\n'); },
+    storeRejection(storeText.dropLine)],
+  ['store step passes after a failed drop', data => { editStoreRun(data, 'ci.yml', 'then test_status=1; fi', 'then :; fi'); },
+    storeRejection(storeText.dropFails)],
+  ['store step ignores a failed create', data => { editStoreRun(data, 'ci.yml', '-workers 2 || exit $?', '-workers 2 || true'); },
+    storeRejection(storeText.createFailure)],
+  ['store step loses the tests\' status', data => { spliceStoreRunLines(data, ciStoreStatusExit, 1, []); },
+    storeRejection(storeText.statusExit)],
+  ['store step loses the ledger check', data => { spliceStoreRunLines(data, storeLedgerCheck, 1, []); }, storeRejection(storeText.ledger)],
+  ['store step checks the ledger before drop', data => { moveStoreRunLines(data, storeLedgerCheck, 1, '|| test_status=$?'); },
+    storeRejection(storeText.ledgerAfter)],
+  ['store allocator built from another package', data => {
+    editStoreRun(data, 'ci.yml', '"$RUNNER_TEMP/storealloc" ./internal/tools/storealloc', '"$RUNNER_TEMP/storealloc" ./internal/tools/storetest');
+  }, storeRejection(storeText.allocatorBuild)],
+  ...ciStoreFlags.map(flag => [`store tests lose ${flag}`, data => {
+    const step = storeStepOf(data, 'ci.yml');
+    step.run = dropRunLine(step.run, flag);
+  }, storeRejection(storeText.flag(flag))]),
+  ['store tests lose their coverage profile', data => {
+    const step = storeStepOf(data, 'ci.yml');
+    step.run = dropRunLine(step.run, ciStoreProfile);
+  }, storeRejection(storeText.profile)],
+  ['store tests filtered by -run', data => { editStoreRun(data, 'ci.yml', '  -race \\\n', "  -race \\\n  -run '^TestStore' \\\n"); },
+    storeRejection(storeText.filters)],
+  ['store worker count read from the environment', data => {
+    editStoreRun(data, 'ci.yml', '-workers 2 || exit $?', '-workers "$STORE_TEST_WORKERS" || exit $?');
+    editStoreRun(data, 'ci.yml', ' -workers 2 -allocation ', ' -workers $STORE_TEST_WORKERS -allocation ');
+    storeStepOf(data, 'ci.yml').env.STORE_TEST_WORKERS = '2';
+  }, storeRejection(storeText.countFromEnvironment)],
+  ['store step skipped', data => { storeStepOf(data, 'ci.yml').if = 'false'; }, storeRejection(storeText.skipped)],
+  ['store step ignores a failure', data => { storeStepOf(data, 'ci.yml')['continue-on-error'] = true; }, storeRejection(storeText.ignored)],
+  ['store step reuses a fixed allocation directory', data => {
+    editStoreRun(data, 'ci.yml', ciStoreDirectory, 'allocation_dir="$RUNNER_TEMP/store-allocation"; mkdir -p -- "$allocation_dir"');
+  }, storeRejection(storeText.newDirectory)],
+  ['store drop names another directory', data => { editStoreRun(data, 'ci.yml', 'drop -dir "$allocation_dir"', 'drop -dir "$RUNNER_TEMP"'); },
+    storeRejection(storeText.dropDirectory)],
+  ['store step ignores a failed allocator build', data => {
+    editStoreRun(data, 'ci.yml', "echo 'store-allocation: FAIL build failed' >&2\n  exit 1\n", "echo 'store-allocation: FAIL build failed' >&2\n  true\n");
+  }, storeRejection(storeText.lines)],
+  ['store step environment changed', data => { delete storeStepOf(data, 'ci.yml').env.WITSELF_TEST_REQUIRE_NODE; }, storeRejection(storeText.env)],
+  ['store step loses the coverage summary', data => { spliceStoreRunLines(data, storeCover, 1, []); }, storeRejection(storeText.coverLast)],
+  ['go-store gains a step before the memory steps', data => {
+    const steps = data['ci.yml'].jobs['go-store'].steps;
+    steps.splice(steps.findIndex(step => step.name === 'test store') + 1, 0, {name: 'drop leftover databases', run: 'true'});
+  }, storeRejection(storeText.steps)],
+  ['release store step calls the allocator', data => {
+    editStoreRun(data, 'release.yml', 'go test ./internal/store/... \\\n',
+      'go build -o "$RUNNER_TEMP/storealloc" ./internal/tools/storealloc >/dev/null 2>&1 || exit 1\n' +
+      '"$RUNNER_TEMP/storealloc" create -dir "$RUNNER_TEMP" -workers 1 || exit $?\ngo test ./internal/store/... \\\n');
+  }, storeRejection(storeText.releaseAllocator)],
+  ['store step self-test leaves CI', data => {
+    const job = data['ci.yml'].jobs['helm-full'];
+    job.steps = job.steps.filter(step => step.run !== storeStepSelfTest);
+  }, storeRejection(storeText.selfTest)],
+  ['store step self-test skipped', data => {
+    data['ci.yml'].jobs['helm-full'].steps.find(step => step.run === storeStepSelfTest).if = 'false';
+  }, storeRejection(storeText.selfTestRuns)],
+  ['release store runner given a worker count', data => {
+    editStoreRun(data, 'release.yml', String.raw`-converter \"$converter\""`, String.raw`-converter \"$converter\" -workers 2"`);
+  }, storeRejection(storeText.releaseWorkers)],
   ['main pushes share a cancellation or queue group', data => { data['ci.yml'].concurrency.group = 'ci-${{ github.ref }}'; }],
   ['concurrency cancellation disabled', data => { data['ci.yml'].concurrency['cancel-in-progress'] = false; }],
   ['missing Go application dependency', data => { data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'go-store'); }],

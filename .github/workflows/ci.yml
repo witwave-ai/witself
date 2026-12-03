@@ -815,17 +815,33 @@ jobs:
             echo 'store-runner: FAIL build failed' >&2
             exit 1
           fi
+          if ! go build -o "$RUNNER_TEMP/storealloc" ./internal/tools/storealloc >/dev/null 2>&1; then
+            echo 'store-allocation: FAIL build failed' >&2
+            exit 1
+          fi
           if ! converter="$(go tool -n test2json 2>/dev/null)" || [[ "$converter" != /* || ! -f "$converter" || ! -x "$converter" ]]; then
             echo 'store-runner: FAIL test2json resolution failed' >&2
             exit 1
           fi
+          # Two workers (ruling T118): the allocator creates the second
+          # worker's database, in a directory this step makes new, before the
+          # tests and drops it after them, also when they failed. A failed
+          # drop fails the step; failed tests end it with their own status.
+          allocation_dir="$(mktemp -d "$RUNNER_TEMP/store-allocation.XXXXXX")" || exit $?
+          "$RUNNER_TEMP/storealloc" create -dir "$allocation_dir" -workers 2 || exit $?
+          test_status=0
           go test ./internal/store/... \
             -race \
             -shuffle=on \
             -timeout=60m \
             -covermode=atomic \
             -coverprofile="$RUNNER_TEMP/go-coverage-store.out" \
-            -exec "\"$RUNNER_TEMP/storetest\" -converter \"$converter\"" || exit $?
+            -exec "\"$RUNNER_TEMP/storetest\" -converter \"$converter\" -workers 2 -allocation \"$allocation_dir/allocation\"" || test_status=$?
+          if ! "$RUNNER_TEMP/storealloc" drop -dir "$allocation_dir"; then
+            echo 'store-allocation: FAIL drop failed' >&2
+            if [[ $test_status -eq 0 ]]; then test_status=1; fi
+          fi
+          if [[ $test_status -ne 0 ]]; then exit "$test_status"; fi
           bash scripts/check-store-ledger.sh "$WITSELF_STORE_TEST_LEDGER"
           go tool cover -func="$RUNNER_TEMP/go-coverage-store.out"
 
@@ -1354,6 +1370,10 @@ jobs:
       - name: non-store Go package split offline contract checks
         timeout-minutes: 10
         run: bash scripts/test-ci-go-rest-packages.sh
+
+      - name: store step offline contract checks
+        timeout-minutes: 10
+        run: bash scripts/test-ci-store-step.sh
 
       - name: memory load quality workflow contract checks
         run: bash scripts/test-memory-load-quality-workflow.sh

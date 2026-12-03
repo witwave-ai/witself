@@ -85,6 +85,10 @@ If the gate prints `store-allocation: cleanup kept <dir>`, wait for the test
 job to end, then run `<dir>/storealloc drop -dir <dir>` to remove the databases
 kept for cleanup.
 
+CI's store job (`go-store` in `.github/workflows/ci.yml`) also runs two
+workers through the allocator. The release workflow's store job runs one
+worker and creates no database.
+
 ## Tests that pass by not running
 
 Three traps in this repository produce a green result that proves nothing:
