@@ -29,7 +29,6 @@ const (
 	syncDObsUnbound      = "sync admission denied: observe unbound"
 	syncDObsMismatchSrc  = "sync admission denied: observe mode mismatch source"
 	syncDObsMismatchIn   = "sync admission denied: observe mode mismatch inbound"
-	syncDObsTargetOnly   = "sync admission denied: observe target_only not installed"
 	syncDObsDisposition  = "sync admission capsule disposition corrupt"
 	syncDObsNotNew       = "sync admission denied: observe operation not new"
 	syncDObsModeUnknown  = "sync admission denied: observe mode unknown"
@@ -233,7 +232,7 @@ func syncDObserveParent(t *testing.T) {
 	syncDAssert(t, slices.Equal(got, want), "observe leaf census mismatch")
 }
 
-const syncDObserveBaseNames = `PurposeUnknown PurposeEmpty PurposeNull NullRealm NullAgent Unbound PeekOtherAccount PeekEnabled PeekRevoked PeekOtherPrincipal PeekOtherTx PeekOtherPid NotJSON ModeUnknown SourceOrdinaryPurpose SourceTargetOnlyPurpose InboundSourcePurpose TargetOnlyRefused TargetOnlyNoCollisionRefused InboundNoInspect InboundNoNew SourceNoSource SourceNoOriginalRight OtherRealmNotOpened OtherAgentNotOpened PhaseStaged PhaseReserved PhaseDone SourceCollision InboundCollision SourceNonCollision InboundNonCollision RealmDeletedPreflight AgentDeletedPreflight RealmMovedPreflight WritesOwnRowOnly`
+const syncDObserveBaseNames = `PurposeUnknown PurposeEmpty PurposeNull NullRealm NullAgent Unbound PeekOtherAccount PeekEnabled PeekRevoked PeekOtherPrincipal PeekOtherTx PeekOtherPid NotJSON ModeUnknown SourceOrdinaryPurpose SourceTargetOnlyPurpose InboundSourcePurpose TargetOnlyCollision TargetOnlyNoCollision InboundNoInspect InboundNoNew SourceNoSource SourceNoOriginalRight OtherRealmNotOpened OtherAgentNotOpened PhaseStaged PhaseReserved PhaseDone SourceCollision InboundCollision SourceNonCollision InboundNonCollision RealmDeletedPreflight AgentDeletedPreflight RealmMovedPreflight WritesOwnRowOnly`
 
 const syncDObserveBasePaths = `
 TestSyncDAdmissionSQL/Observe/DraftNamespace
@@ -254,8 +253,8 @@ TestSyncDAdmissionSQL/Observe/Base/ModeUnknown
 TestSyncDAdmissionSQL/Observe/Base/SourceOrdinaryPurpose
 TestSyncDAdmissionSQL/Observe/Base/SourceTargetOnlyPurpose
 TestSyncDAdmissionSQL/Observe/Base/InboundSourcePurpose
-TestSyncDAdmissionSQL/Observe/Base/TargetOnlyRefused
-TestSyncDAdmissionSQL/Observe/Base/TargetOnlyNoCollisionRefused
+TestSyncDAdmissionSQL/Observe/Base/TargetOnlyCollision
+TestSyncDAdmissionSQL/Observe/Base/TargetOnlyNoCollision
 TestSyncDAdmissionSQL/Observe/Base/InboundNoInspect
 TestSyncDAdmissionSQL/Observe/Base/InboundNoNew
 TestSyncDAdmissionSQL/Observe/Base/SourceNoSource
@@ -336,9 +335,14 @@ func syncDObserveBaseLeaves(f syncDBindingFixture, name string) {
 	case "InboundSourcePurpose":
 		ordinary()
 		f.observeRefused(f.observeArgs("source"), "D0001", syncDObsMismatchIn, "InboundSourcePurpose: an inbound binding accepted the source purpose")
-	case "TargetOnlyRefused", "TargetOnlyNoCollisionRefused":
-		f.observeOpen("inbound", name == "TargetOnlyRefused", name)
-		f.observeRefused(f.observeArgs("target_only"), "D0001", syncDObsTargetOnly, name+": the purpose target_only was answered by this piece")
+	case "TargetOnlyCollision", "TargetOnlyNoCollision":
+		// Piece OBS3 (A96): the purpose target_only of an absent binding is
+		// answered; the frozen collision bit wins over target_only.
+		collision := name == "TargetOnlyCollision"
+		f.observeOpen("inbound", collision, name)
+		want := map[bool]string{true: "collision", false: "target_only"}[collision]
+		f.observeAnswer(f.observeArgs("target_only"), want, name+": the purpose target_only of an absent binding was not answered "+want)
+		f.expectRecord("target_only", want, name)
 	case "InboundNoInspect", "InboundNoNew":
 		ordinary()
 		f.capability(map[string]string{"InboundNoInspect": "preferences.d.inspect", "InboundNoNew": "preferences.d.new"}[name])

@@ -1013,19 +1013,22 @@ DECLARE
     hex32_rx constant text := '^[0-9a-f]{32}$';
     label_rx constant text := '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$';
 BEGIN
-    -- Pieces OBS1 and OBS2 of the observe cut (A81, A93): the purposes
+    -- Pieces OBS1 to OBS3 of the observe cut (A81, A93, A96): the purposes
     -- `source` and `ordinary` answer `collision` for a collision; an inbound
     -- `ordinary` observation that is no collision answers `absent` when the
     -- target's preference row is absent under the locks and the frozen basis
     -- says absent, and `unavailable` in every other case (a present target
     -- whatever the basis says: the answer `operation` waits for the piece of
-    -- the Stage cut that first writes a protected touch, A93). A `source`
-    -- observation that is no collision and the purpose `target_only` are
-    -- refused in one statement until a later piece installs them. Every
-    -- refusal up to the lock of the live agent takes no row lock (A82, A86,
-    -- A87). A collision is the frozen predicate sync_d_open recorded, and
-    -- `absent` and `unavailable` say only what the stored rows show; SQL
-    -- authenticates nothing here (A2).
+    -- the Stage cut that first writes a protected touch, A93). The purpose
+    -- `target_only` (A96) is made for an inbound binding whose disposition is
+    -- `absent`, with the right new, or `terminal` with a recorded miss of the
+    -- reuse read, with the right reuse; it answers `target_only`, or
+    -- `collision` where the opening froze one. A `source` observation that is
+    -- no collision is refused in one statement until a later cut installs it.
+    -- Every refusal up to the lock of the live agent takes no row lock (A82,
+    -- A86, A87, A96). A collision is the frozen predicate sync_d_open
+    -- recorded, and `absent`, `unavailable` and `target_only` say only what
+    -- the stored rows show; SQL authenticates nothing here (A2).
     IF purpose IS NULL OR purpose NOT IN ('ordinary', 'target_only', 'source') THEN
         RAISE EXCEPTION 'sync admission denied: observe purpose rejected' USING ERRCODE = 'D0001';
     END IF;
@@ -1057,22 +1060,53 @@ BEGIN
             RAISE EXCEPTION 'sync admission denied: observe mode mismatch inbound' USING ERRCODE = 'D0001';
         END IF;
         c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+        -- A87: the disposition is one of the values sync_d_open records for
+        -- an inbound binding (legacy, source_only or terminal at
+        -- 0004:523-529, absent at 0004:532), else D0003, for both purposes.
+        IF (c->>'disposition') IS NULL
+           OR (c->>'disposition') NOT IN ('absent', 'terminal', 'legacy', 'source_only') THEN
+            RAISE EXCEPTION 'sync admission capsule disposition corrupt' USING ERRCODE = 'D0003';
+        END IF;
         IF purpose = 'ordinary' THEN
-            -- A87: an ordinary observe is made for a new operation. The
-            -- disposition is one of the values sync_d_open records for an
-            -- inbound binding (legacy, source_only or terminal at 0004:523-529,
-            -- absent at 0004:532), else D0003; any but `absent` is refused.
-            IF (c->>'disposition') IS NULL
-               OR (c->>'disposition') NOT IN ('absent', 'terminal', 'legacy', 'source_only') THEN
-                RAISE EXCEPTION 'sync admission capsule disposition corrupt' USING ERRCODE = 'D0003';
-            END IF;
+            -- A87: an ordinary observe is made for a new operation; any
+            -- disposition but `absent` is refused.
             IF (c->>'disposition') <> 'absent' THEN
                 RAISE EXCEPTION 'sync admission denied: observe operation not new' USING ERRCODE = 'D0001';
             END IF;
             c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.new');
-        ELSE
-            RAISE EXCEPTION 'sync admission denied: observe target_only not installed' USING ERRCODE = 'D0001';
+        ELSIF (c->>'disposition') = 'absent' THEN
+            -- A96: the purpose target_only of a new operation needs the right new.
+            c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.new');
+        ELSIF (c->>'disposition') = 'terminal' AND (c->'read_miss') IS NOT NULL THEN
+            -- A96, A56(3), A61: of a terminal operation, after a reuse read
+            -- that found no refusal. The recorded miss is read back only in
+            -- the shape its one writer, the reuse branch of sync_d_read
+            -- (0004:1624-1632), writes it: the nine clauses sync_d_context
+            -- holds (0004:786-798), one rule in both routines, else D0003. The
+            -- object test stands alone, so no operator below meets a scalar.
+            IF pg_catalog.jsonb_typeof(c->'read_miss') IS DISTINCT FROM 'object' THEN
+                RAISE EXCEPTION 'sync admission read miss corrupt' USING ERRCODE = 'D0003';
+            END IF;
+            IF NOT ((c->'read_miss') ?& ARRAY['conflict', 'original_input', 'comparison_key_id'])
+               OR (c->'read_miss') - ARRAY['conflict', 'original_input', 'comparison_key_id'] <> '{}'::jsonb
+               OR pg_catalog.jsonb_typeof(c#>'{read_miss,conflict}') IS DISTINCT FROM 'string'
+               OR pg_catalog.jsonb_typeof(c#>'{read_miss,original_input}') IS DISTINCT FROM 'string'
+               OR pg_catalog.jsonb_typeof(c#>'{read_miss,comparison_key_id}') IS DISTINCT FROM 'string'
+               OR (c#>>'{read_miss,conflict}') COLLATE pg_catalog."C" !~ '^[0-9a-f]{64}$'
+               OR (c#>>'{read_miss,original_input}') COLLATE pg_catalog."C" !~ '^[0-9a-f]{64}$'
+               OR (c#>>'{read_miss,comparison_key_id}') = '' THEN
+                RAISE EXCEPTION 'sync admission read miss corrupt' USING ERRCODE = 'D0003';
+            END IF;
+            -- A83: sync_d_open freezes a collision only for an operation it
+            -- did not find (0004:549-565); a terminal binding's bit is false.
+            IF c->'collision' IS DISTINCT FROM 'false'::jsonb THEN
+                RAISE EXCEPTION 'sync admission capsule collision corrupt' USING ERRCODE = 'D0003';
+            END IF;
+            c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.reuse');
         END IF;
+        -- A96: target_only of any other binding (legacy, source_only, or
+        -- terminal without a recorded miss) is refused after the record below
+        -- is read against its writer, and before any lock.
     ELSE
         RAISE EXCEPTION 'sync admission denied: observe mode unknown' USING ERRCODE = 'D0001';
     END IF;
@@ -1086,17 +1120,20 @@ BEGIN
     IF c->>'phase' IS DISTINCT FROM 'initial' AND c->>'phase' IS DISTINCT FROM 'observed' THEN
         RAISE EXCEPTION 'sync admission denied: observe phase closed' USING ERRCODE = 'D0001';
     END IF;
-    -- A82, A85 (3), A90: T is bound once. The call was checked against the
-    -- opening above (its purpose against the bound mode, its target against
-    -- the opened one: D0001, before the record is read). The record is then
-    -- read back only as this routine writes it, else D0003 whatever the call
-    -- asks: beside the phase `observed`, in its exact shape (a status among
-    -- `collision`, `absent` and `unavailable`, A93), of the opened target, of
-    -- the one purpose the binding's mode admits (a source binding records only
-    -- `collision`), `collision` exactly over a capsule that froze a collision,
-    -- and `absent` only over a frozen basis that says absent. Only then is it
-    -- compared with the call (D0001), and the same T and purpose again is
-    -- answered from it, with no lock and no write.
+    -- A82, A85 (3), A90, A96: T is bound once. The call was checked against
+    -- the opening above (its purpose against the bound mode, its target
+    -- against the opened one: D0001, before the record is read). The record
+    -- is then read back only as this routine writes it, else D0003 whatever
+    -- the call asks: beside the phase `observed`, in its exact shape (a status
+    -- among `collision`, `absent`, `unavailable` and `target_only`, A93, A96,
+    -- `target_only` exactly under the purpose `target_only`, whose other
+    -- status is `collision`), of the opened target, of a purpose the binding's
+    -- mode admits (a source binding records only `collision`), `collision`
+    -- exactly over a capsule that froze a collision, `absent` only over a
+    -- frozen basis that says absent, and of a purpose the binding's
+    -- disposition admits. Only then is it compared with the call (D0001), and
+    -- the same T and purpose again is answered from it, with no lock and no
+    -- write.
     bound_observed := c->'observed';
     IF bound_observed IS NOT NULL THEN
         IF c->>'phase' IS DISTINCT FROM 'observed'
@@ -1109,19 +1146,23 @@ BEGIN
            OR pg_catalog.jsonb_typeof(bound_observed->'agent') IS DISTINCT FROM 'string'
            OR pg_catalog.jsonb_typeof(bound_observed->'purpose') IS DISTINCT FROM 'string'
            OR pg_catalog.jsonb_typeof(bound_observed->'status') IS DISTINCT FROM 'string'
-           OR (bound_observed->>'purpose') NOT IN ('ordinary', 'source')
-           OR (bound_observed->>'status') NOT IN ('collision', 'absent', 'unavailable') THEN
+           OR (bound_observed->>'purpose') NOT IN ('ordinary', 'source', 'target_only')
+           OR (bound_observed->>'status') NOT IN ('collision', 'absent', 'unavailable', 'target_only')
+           OR ((bound_observed->>'purpose') = 'target_only'
+               AND (bound_observed->>'status') NOT IN ('target_only', 'collision'))
+           OR ((bound_observed->>'status') = 'target_only'
+               AND (bound_observed->>'purpose') <> 'target_only') THEN
             RAISE EXCEPTION 'sync admission capsule observed corrupt' USING ERRCODE = 'D0003';
         END IF;
-        -- A90: the record is written only for the opened target and for the
-        -- purpose of the binding's mode (`source` for a source binding,
-        -- `ordinary` for an inbound one in this piece); a source binding
+        -- A90, A96: the record is written only for the opened target and for
+        -- a purpose of the binding's mode (`source` for a source binding,
+        -- `ordinary` or `target_only` for an inbound one); a source binding
         -- records no status but `collision` (A93). Any other is a record its
         -- writer cannot have written.
         IF (bound_observed->>'realm') IS DISTINCT FROM (c->>'realm')
            OR (bound_observed->>'agent') IS DISTINCT FROM (c->>'agent')
-           OR (bound_observed->>'purpose') IS DISTINCT FROM
-              (CASE WHEN mode = 'source' THEN 'source' ELSE 'ordinary' END)
+           OR (CASE WHEN mode = 'source' THEN (bound_observed->>'purpose') <> 'source'
+                    ELSE (bound_observed->>'purpose') NOT IN ('ordinary', 'target_only') END)
            OR (mode = 'source' AND (bound_observed->>'status') IS DISTINCT FROM 'collision') THEN
             RAISE EXCEPTION 'sync admission capsule observed outside opening' USING ERRCODE = 'D0003';
         END IF;
@@ -1142,10 +1183,19 @@ BEGIN
            AND c#>'{expected,basis,prior}' IS DISTINCT FROM '{"kind":"absent"}'::jsonb THEN
             RAISE EXCEPTION 'sync admission capsule observed without absent basis' USING ERRCODE = 'D0003';
         END IF;
-        -- A82: another target or purpose than the record's is the caller's.
-        -- In this piece no call reaches this (the checks above make the call's
-        -- target and purpose the record's); it stays for the piece that admits
-        -- a second purpose in one mode (A84).
+        -- A87, A96: `ordinary` is recorded only over the disposition absent,
+        -- `target_only` only over absent or over terminal with a recorded miss.
+        IF ((bound_observed->>'purpose') = 'ordinary' AND (c->>'disposition') <> 'absent')
+           OR ((bound_observed->>'purpose') = 'target_only'
+               AND (c->>'disposition') <> 'absent'
+               AND ((c->>'disposition') <> 'terminal' OR (c->'read_miss') IS NULL)) THEN
+            RAISE EXCEPTION 'sync admission capsule observed outside disposition' USING ERRCODE = 'D0003';
+        END IF;
+        -- A82, A96: another purpose than the record's is the caller's, one
+        -- purpose per binding: an inbound binding that observed with one of
+        -- its two purposes refuses the other. Another target cannot reach
+        -- this (the check above made the call's target the opened one, and
+        -- the record's target is the opened one); it stays (A84).
         IF (bound_observed->>'realm') IS DISTINCT FROM realm
            OR (bound_observed->>'agent') IS DISTINCT FROM agent
            OR (bound_observed->>'purpose') IS DISTINCT FROM purpose THEN
@@ -1159,6 +1209,18 @@ BEGIN
     END IF;
     IF c->>'phase' IS DISTINCT FROM 'initial' THEN
         RAISE EXCEPTION 'sync admission capsule phase corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    -- A96, A89: the purpose target_only of a binding that cannot be observed
+    -- so is the caller's: an existing operation that is not terminal (legacy
+    -- or source_only), in one statement, and a terminal one without a
+    -- recorded miss. Both before any lock.
+    IF purpose = 'target_only' THEN
+        IF (c->>'disposition') NOT IN ('absent', 'terminal') THEN
+            RAISE EXCEPTION 'sync admission denied: observe target_only against wrong disposition' USING ERRCODE = 'D0001';
+        END IF;
+        IF (c->>'disposition') = 'terminal' AND (c->'read_miss') IS NULL THEN
+            RAISE EXCEPTION 'sync admission denied: observe target_only without reuse miss' USING ERRCODE = 'D0001';
+        END IF;
     END IF;
     -- A83: every member this routine reads is guarded at its writer's bounds
     -- (sync_d_open, 0004:332-420) before any cast.
@@ -1199,7 +1261,9 @@ BEGIN
         -- frozen basis's prior. sync_d_open freezes for an inbound binding a
         -- basis that is the JSON null or an object whose prior has the kind
         -- absent (exactly {"kind":"absent"}), baseline or operation
-        -- (0004:421-482); any other is not of its writer's shape.
+        -- (0004:421-482); any other is not of its writer's shape. A target_only
+        -- observation reads no basis; the guard holds for it as well (A96 took
+        -- the sheet's design), and every opening's basis passes it.
         IF NOT is_collision THEN
             basis := c#>'{expected,basis}';
             IF basis IS NULL
@@ -1286,16 +1350,20 @@ BEGIN
            AND v.signing_key_id = c#>>'{issuer,signing_key_id}'
          FOR SHARE;
     END IF;
-    -- A81, A93: the collision arm; a source observation that is no collision
-    -- belongs to the Source and Stage cuts; an inbound ordinary one is
-    -- `absent` when the preference row is absent under the locks and the
-    -- frozen prior is the absent one, and `unavailable` otherwise (an answer,
-    -- not a refusal; a present target is `unavailable` whatever the basis).
+    -- A81, A93, A96: the collision arm, for every purpose; a source
+    -- observation that is no collision belongs to the Source and Stage cuts;
+    -- an inbound target_only one is `target_only` with the two other columns
+    -- NULL; an inbound ordinary one is `absent` when the preference row is
+    -- absent under the locks and the frozen prior is the absent one, and
+    -- `unavailable` otherwise (an answer, not a refusal; a present target is
+    -- `unavailable` whatever the basis).
     IF is_collision THEN
         status_out := 'collision';
     ELSIF mode = 'source' THEN
         RAISE EXCEPTION 'sync admission denied: observe prior observation not installed'
             USING ERRCODE = 'D0001';
+    ELSIF purpose = 'target_only' THEN
+        status_out := 'target_only';
     ELSIF NOT pref_found AND basis->'prior' = '{"kind":"absent"}'::jsonb THEN
         status_out := 'absent';
     ELSE
