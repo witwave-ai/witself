@@ -22,13 +22,59 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// The bounds of the client's own transport and of each request's attempts. A
+// Config field left zero takes the value here. Together they keep one
+// connection that carries nothing from holding a request until its caller's
+// deadline: the control plane's shortest caller allows 90 seconds for a whole
+// batch of requests, and a request whose every attempt meets such a
+// connection gives up after at most
+// DefaultMaxAttempts*DefaultAttemptTimeout + (DefaultMaxAttempts-1)*DefaultRetryPause
+// = 61 seconds.
+const (
+	// DefaultDialTimeout bounds name resolution plus the TCP connect. A
+	// connect to the store's edge takes milliseconds; five seconds still
+	// covers two lost SYNs.
+	DefaultDialTimeout = 5 * time.Second
+	// DefaultTLSHandshakeTimeout bounds the TLS handshake, which normally
+	// takes tens of milliseconds. A handshake that never completes is the
+	// commonest form of a new connection that carries nothing.
+	DefaultTLSHandshakeTimeout = 5 * time.Second
+	// DefaultResponseHeaderTimeout bounds the wait for the response header
+	// once the request has been written. The store answers in well under a
+	// second, a listing page of a thousand keys included.
+	DefaultResponseHeaderTimeout = 10 * time.Second
+	// DefaultAttemptTimeout bounds one attempt from its start until its
+	// response header arrives. It is the sum of the three phase bounds above,
+	// so it only cuts a phase they do not bound: the writing of a request the
+	// peer never reads.
+	DefaultAttemptTimeout = 20 * time.Second
+	// DefaultIdleConnTimeout closes a pooled connection left idle this long.
+	// Connections are reused within one burst of requests, but one left from
+	// a previous burst (the control plane's tick runs every five minutes) is
+	// not trusted to still be alive.
+	DefaultIdleConnTimeout = 30 * time.Second
+	// DefaultMaxAttempts is the number of attempts one request may make.
+	DefaultMaxAttempts = 3
+	// DefaultRetryPause is the pause before each new attempt.
+	DefaultRetryPause = 500 * time.Millisecond
+)
+
+// defaultMaxIdleConnsPerHost keeps a connection per concurrent request for
+// reuse (the control plane runs eight accounts at once), so a burst does not
+// redial for every request: every new connection is a new chance of one that
+// carries nothing.
+const defaultMaxIdleConnsPerHost = 16
 
 // ErrNotFound is returned by Get for a missing key.
 var ErrNotFound = errors.New("blob: not found")
@@ -76,10 +122,30 @@ type Config struct {
 	SecretKey string
 	// Region is the SigV4 region; R2 uses "auto". Defaults to "auto".
 	Region string
-	// HTTPClient defaults to http.DefaultClient.
+	// HTTPClient, when set, is used as given. When nil the client builds its
+	// own: an HTTP/1.1-only transport (HTTP/2 is switched off, so one
+	// connection that carries nothing holds one request rather than every
+	// request multiplexed onto it) with the bounded times below.
 	HTTPClient *http.Client
 	// Now injects a clock for signing tests. Defaults to time.Now.
 	Now func() time.Time
+
+	// DialTimeout, TLSHandshakeTimeout, ResponseHeaderTimeout and
+	// IdleConnTimeout configure the client's own transport and do not apply
+	// to a caller's HTTPClient. Zero means the Default constant of the same
+	// name.
+	DialTimeout           time.Duration
+	TLSHandshakeTimeout   time.Duration
+	ResponseHeaderTimeout time.Duration
+	IdleConnTimeout       time.Duration
+
+	// AttemptTimeout bounds one attempt from its start until its response
+	// header arrives, MaxAttempts bounds the attempts of one request, and
+	// RetryPause is the pause before each new attempt. They apply with any
+	// HTTPClient. Zero means the Default constant of the same name.
+	AttemptTimeout time.Duration
+	MaxAttempts    int
+	RetryPause     time.Duration
 }
 
 // Client is a minimal S3-compatible client bound to one bucket. Safe for
@@ -97,8 +163,17 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Region == "" {
 		cfg.Region = "auto"
 	}
+	cfg.DialTimeout = durationOrDefault(cfg.DialTimeout, DefaultDialTimeout)
+	cfg.TLSHandshakeTimeout = durationOrDefault(cfg.TLSHandshakeTimeout, DefaultTLSHandshakeTimeout)
+	cfg.ResponseHeaderTimeout = durationOrDefault(cfg.ResponseHeaderTimeout, DefaultResponseHeaderTimeout)
+	cfg.IdleConnTimeout = durationOrDefault(cfg.IdleConnTimeout, DefaultIdleConnTimeout)
+	cfg.AttemptTimeout = durationOrDefault(cfg.AttemptTimeout, DefaultAttemptTimeout)
+	cfg.RetryPause = durationOrDefault(cfg.RetryPause, DefaultRetryPause)
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = DefaultMaxAttempts
+	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = http.DefaultClient
+		cfg.HTTPClient = &http.Client{Transport: newTransport(cfg)}
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -108,6 +183,33 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("blob: invalid endpoint %q", cfg.Endpoint)
 	}
 	return &Client{cfg: cfg, base: base}, nil
+}
+
+func durationOrDefault(d, def time.Duration) time.Duration {
+	if d <= 0 {
+		return def
+	}
+	return d
+}
+
+// newTransport builds the client's own transport: an HTTP/1.1 connection pool
+// whose every wait for the peer is bounded. HTTP/2 is switched off by naming
+// HTTP/1 as the transport's only protocol, so no "h2" is offered in the TLS
+// handshake and concurrent requests never share one connection.
+func newTransport(cfg Config) *http.Transport {
+	dialer := &net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   cfg.TLSHandshakeTimeout,
+		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
+		IdleConnTimeout:       cfg.IdleConnTimeout,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   defaultMaxIdleConnsPerHost,
+		Protocols:             protocols,
+	}
 }
 
 // Get fetches the object and its ETag. ErrNotFound for missing keys.
@@ -690,8 +792,25 @@ func httpError(op, key string, resp *http.Response) error {
 	return fmt.Errorf("blob: %s %s: %s: %s", op, key, resp.Status, strings.TrimSpace(string(body)))
 }
 
-// do builds, signs (SigV4), and sends one request. key "" targets the bucket
-// itself (List). Path-style addressing: /<bucket>[/<key>].
+// do builds, signs (SigV4), and sends one request and returns the store's
+// response. key "" targets the bucket itself (List). Path-style addressing:
+// /<bucket>[/<key>].
+//
+// A request makes at most MaxAttempts attempts, all inside ctx, each one
+// built and signed anew, bounded by AttemptTimeout until its response header,
+// and made after RetryPause with the client's idle connections closed, so that
+// it goes out on a new connection. A failed attempt is followed by another
+// only when
+//   - it is known not to have been sent (connEvidence.notSent: the transport
+//     went to get a connection and never obtained one), for every method; or
+//   - the request is a read (GET or HEAD; a listing is a GET) and no response
+//     arrived: no connection, no response header within its bound, or the
+//     connection broken before one.
+//
+// A write that may have been sent is never sent again here: its outcome is
+// unknown, and what to do about it (a conditional write above all) is the
+// caller's decision. A response of any status is the store's answer and is
+// returned as it is. When ctx ends, the request ends at once with ctx's error.
 func (c *Client) do(ctx context.Context, method, key string, query url.Values, body []byte, extraHeaders map[string]string) (*http.Response, error) {
 	u := *c.base
 	u.Path = "/" + c.cfg.Bucket
@@ -702,19 +821,114 @@ func (c *Client) do(ctx context.Context, method, key string, query url.Values, b
 	if query != nil {
 		u.RawQuery = canonicalQuery(query)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("blob: build request: %w", err)
+	target := u.String()
+	op := strings.ToLower(method)
+	read := method == http.MethodGet || method == http.MethodHead
+	for attempt := 1; ; attempt++ {
+		attemptCtx, endAttempt := context.WithCancelCause(ctx)
+		evidence := new(connEvidence)
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(attemptCtx, evidence.trace()), method, target, bytes.NewReader(body))
+		if err != nil {
+			endAttempt(nil)
+			return nil, fmt.Errorf("blob: build request: %w", err)
+		}
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+		c.sign(req, body)
+		bound := time.AfterFunc(c.cfg.AttemptTimeout, func() { endAttempt(errAttemptTimeout) })
+		resp, sendErr := c.cfg.HTTPClient.Do(req)
+		bound.Stop()
+		if sendErr == nil {
+			// The store has answered. The attempt's context lives on until
+			// the caller closes the body. (Should the bound have fired just
+			// as the header arrived, the body read fails loudly.)
+			resp.Body = &attemptBody{ReadCloser: resp.Body, end: endAttempt}
+			return resp, nil
+		}
+		endAttempt(nil)
+		err = fmt.Errorf("blob: %s %s: %w", op, key, sendErr)
+		switch {
+		case ctx.Err() != nil:
+			if cause := context.Cause(ctx); !errors.Is(sendErr, cause) {
+				err = fmt.Errorf("blob: %s %s: %w (attempt %d of %d: %v)", op, key, cause, attempt, c.cfg.MaxAttempts, sendErr)
+			}
+			return nil, err
+		case resp != nil:
+			// Do returns a response with an error only when the store
+			// answered with a redirect that could not be followed.
+			return nil, err
+		case attempt >= c.cfg.MaxAttempts:
+			return nil, err
+		case !read && !evidence.notSent():
+			return nil, err
+		}
+		if pauseErr := pause(ctx, c.cfg.RetryPause); pauseErr != nil {
+			return nil, fmt.Errorf("blob: %s %s: %w (attempt %d of %d: %v)", op, key, pauseErr, attempt, c.cfg.MaxAttempts, sendErr)
+		}
+		c.cfg.HTTPClient.CloseIdleConnections()
 	}
-	for k, v := range extraHeaders {
-		req.Header.Set(k, v)
+}
+
+// errAttemptTimeout ends an attempt that has had no response header within
+// AttemptTimeout. Like a transport timeout, it reports itself as one.
+var errAttemptTimeout error = attemptTimeoutError{}
+
+type attemptTimeoutError struct{}
+
+func (attemptTimeoutError) Error() string {
+	return "blob: no response header within the attempt's time bound"
+}
+
+func (attemptTimeoutError) Timeout() bool { return true }
+
+// connEvidence records what the transport reports, through httptrace, about
+// the connection of one attempt. The standard transport calls GetConn when it
+// starts to get a connection for a request and GotConn once it has one, before
+// it writes any byte of the request on it (net/http's Transport.getConn for
+// HTTP/1, the bundled HTTP/2 transport's RoundTripOpt for HTTP/2).
+type connEvidence struct {
+	getConn atomic.Bool
+	gotConn atomic.Bool
+}
+
+func (e *connEvidence) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GetConn: func(string) { e.getConn.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { e.gotConn.Store(true) },
 	}
-	c.sign(req, body)
-	resp, err := c.cfg.HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("blob: %s %s: %w", strings.ToLower(method), key, err)
+}
+
+// notSent reports that the attempt is known not to have been sent: the
+// transport went to get a connection and never obtained one. Every other
+// failed attempt may have been sent, including one whose transport reported
+// nothing at all (a RoundTripper that does not report trace events).
+func (e *connEvidence) notSent() bool {
+	return e.getConn.Load() && !e.gotConn.Load()
+}
+
+// pause waits d, or returns ctx's error as soon as ctx ends.
+func pause(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-timer.C:
+		return nil
 	}
-	return resp, nil
+}
+
+// attemptBody ends its attempt's context when the caller closes the body.
+type attemptBody struct {
+	io.ReadCloser
+	end context.CancelCauseFunc
+}
+
+func (b *attemptBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.end(nil)
+	return err
 }
 
 // sign applies AWS Signature Version 4 (service "s3", single-chunk payload).
