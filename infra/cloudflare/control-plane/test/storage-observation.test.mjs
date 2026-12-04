@@ -253,35 +253,79 @@ test("storage metadata persistence failure uses the original cursor envelope wit
 const fingerprint = async (cursor) => [...new Uint8Array(await crypto.subtle.digest("SHA-256",
   new TextEncoder().encode(JSON.stringify(cursor))))].map((x) => x.toString(16).padStart(2, "0")).join("");
 
-// A copy of value that counts the reads of its properties: evidence that the
-// code under test evaluated it.
-const counted = (value) => {
-  const seen = { reads: 0 };
+// The timers of this process, taken before any test mocks them.
+const { setTimeout: realSetTimeout, clearTimeout: realClearTimeout } = globalThis;
+
+// A bound on a clock that no test mocks. Where a test freezes the production
+// timers, no deadline of the code under test can end a call, so an operation
+// that never settles is named here instead of being waited for. It guards
+// against a hang and asserts nothing about how long a call takes: the calls
+// it bounds take milliseconds, and it is three orders of magnitude above that.
+const settles = async (promise, what, milliseconds = 20_000) => {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = realSetTimeout(() => reject(new assert.AssertionError({
+        message: `${what} did not settle within ${milliseconds} ms of real time`,
+      })), milliseconds);
+    })]);
+  } finally {
+    realClearTimeout(timer);
+  }
+};
+
+// A copy of value that records, in order, the properties read from it: the
+// evidence of how far the code under test went with it.
+const traced = (value) => {
+  const reads = [];
   return [new Proxy(value, {
     get(target, key, receiver) {
-      seen.reads += 1;
+      reads.push(String(key));
       return Reflect.get(target, key, receiver);
     },
-  }), seen];
+  }), reads];
 };
 
 test("checkpoint construction fallback writes only the cursor envelope", async (t) => {
+  // What this test holds: when construction returns the envelope without a
+  // throw and both observations are valid, nothing is attached to it. The two
+  // guards that do this leave no trace when they hold, and a call that throws
+  // before them writes the same envelope. So the test also refuses to pass
+  // unless its own instruments show that the fallback call went the way of a
+  // control call whose observations were attached: every digest resolved, and
+  // each observation was read exactly as in the control, to its last read.
+  //
   // setTimeout is mocked and never advanced, so neither deadline of
   // writeDeliveryCheckpoint can fire: a slow digest makes this test slower,
-  // never different.
+  // never different. settles() bounds each call on the real clock instead.
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  assert.equal(typeof globalThis.crypto?.subtle?.digest, "function",
+    "this runtime has no web crypto digest: a checkpoint cannot be constructed");
+  const digests = { started: 0, resolved: 0 };
+  const digest = globalThis.crypto.subtle.digest;
+  t.mock.method(globalThis.crypto.subtle, "digest", async function (...args) {
+    digests.started += 1;
+    const result = await digest.apply(this, args);
+    digests.resolved += 1;
+    return result;
+  });
   const counts = { scanned: 1, seeded: 0, apply_pending: 0, failed: 0 };
   const next = "next-page";
 
   // Control: with nothing stored, the same page and the same two observations
   // give a constructed document that carries both. So the observations are
-  // valid at this clock, also when read through a counting copy, and
-  // construction works in this runtime.
+  // valid at this clock, also when read through a recording copy, and the
+  // recorded reads are those of a validation that returned an observation.
   const control = new Directory();
-  await writeDeliveryCheckpoint(control, null, null, next, counts, counted(stripe())[0], counted(fixture())[0]);
+  const [controlStripe, controlStripeReads] = traced(stripe());
+  const [controlStorage, controlStorageReads] = traced(fixture());
+  await settles(writeDeliveryCheckpoint(control, null, null, next, counts, controlStripe, controlStorage),
+    "the control call");
   assert.deepEqual(Object.keys(control.document()).sort(),
     ["cursor", "monitoring", "storage_observation", "stripe_observation", "updated_at"],
     "control: a constructed checkpoint must carry both observations");
+  assert.ok(digests.started > 0 && digests.resolved === digests.started,
+    "control: a digest was rejected or none was computed");
 
   const directory = new Directory();
   const completed = new Date(NOW + 30_000).toISOString();
@@ -295,15 +339,20 @@ test("checkpoint construction fallback writes only the cursor envelope", async (
   // A nonterminal page preserves the previous cycle, which completed after
   // the current clock's acknowledgement time: the new document is rejected
   // and construction returns the envelope, without a throw.
-  const [stripeInput, stripeSeen] = counted(stripe());
-  const [storageInput, storageSeen] = counted(fixture());
-  await writeDeliveryCheckpoint(directory, stored, null, next, counts, stripeInput, storageInput);
+  const [stripeInput, stripeReads] = traced(stripe());
+  const [storageInput, storageReads] = traced(fixture());
+  const before = { ...digests };
+  await settles(writeDeliveryCheckpoint(directory, stored, null, next, counts, stripeInput, storageInput),
+    "the fallback call");
 
-  // The two observations are read only after construction has returned.
-  // Without these reads the envelope below would come from a construction
-  // that threw, which never reaches the two guards this test pins.
-  assert.ok(stripeSeen.reads > 0, "construction did not return: the Stripe observation was never read");
-  assert.ok(storageSeen.reads > 0, "construction did not return: the storage observation was never read");
+  assert.ok(digests.started > before.started,
+    "construction did not run in the fallback call: it computed no digest");
+  assert.equal(digests.resolved - before.resolved, digests.started - before.started,
+    "construction did not return in the fallback call: a digest was rejected");
+  assert.deepEqual(stripeReads, controlStripeReads,
+    "the fallback call did not read the Stripe observation as the control call did: its validation did not complete");
+  assert.deepEqual(storageReads, controlStorageReads,
+    "the fallback call did not read the storage observation as the control call did: its validation did not complete");
   assert.equal(directory.writes.length, 1);
   const written = directory.document();
   assert.equal(Object.hasOwn(written, "stripe_observation"), false, "fallback checkpoint carried the Stripe observation");

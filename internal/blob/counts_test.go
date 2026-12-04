@@ -1,7 +1,6 @@
 package blob_test
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"go/ast"
@@ -591,12 +590,21 @@ func TestCountsWithACallersHTTPClientAreTheSame(t *testing.T) {
 }
 
 // TestCountsLoadsRequestsLast pins, from the source of Counts and so without
-// depending on the scheduler, the order its doc comment promises: Counts
-// loads every counter exactly once and the load of requests is the last one.
-// Its body may hold no branch, loop, deferred or started call and no function
-// literal, so its calls run in the order they are written. Together with
-// TestARequestIsCountedBeforeItsFirstAttempt this is why no snapshot shows
-// more failed requests than started ones.
+// depending on the scheduler, the order its doc comment promises. It admits
+// one shape of body and nothing else:
+//
+//	s := Counts{Field: c.counts.counter.Load(), ...}
+//	s.Field = c.counts.counter.Load() // any number of these
+//	return s
+//
+// Every counter is loaded exactly once, every load goes straight into a field
+// of the snapshot that is set once, and the last load is the one of requests,
+// into Requests. Such a body holds no other call, name, operator, block or
+// branch, so its loads run in the order they are written and nothing reads a
+// counter out of this test's sight. A Counts written another way, however
+// correct, fails here: change this test with it and say why the order still
+// holds. Together with TestARequestIsCountedBeforeItsFirstAttempt this is why
+// no snapshot shows more failed requests than started ones.
 func TestCountsLoadsRequestsLast(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "blob.go", nil, parser.SkipObjectResolution)
@@ -638,58 +646,103 @@ func TestCountsLoadsRequestsLast(t *testing.T) {
 	if body == nil || len(counters) < 2 || !slices.Contains(counters, "requests") {
 		t.Fatalf("blob.go: the counters are %v and the body of (*Client).Counts was found: %t; this test reads both", counters, body != nil)
 	}
-	type load struct {
-		pos  token.Pos
-		name string
-	}
-	var loads []load
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
-			*ast.DeferStmt, *ast.GoStmt, *ast.BranchStmt, *ast.LabeledStmt, *ast.FuncLit:
-			t.Fatalf("%s: Counts holds a %T: its loads must run in the order they are written", fset.Position(n.Pos()), n)
-		case *ast.CallExpr:
-			if name, ok := counterLoad(n, receiver); ok {
-				loads = append(loads, load{n.Pos(), name})
-			}
-		}
-		return true
-	})
-	slices.SortFunc(loads, func(a, b load) int { return cmp.Compare(a.pos, b.pos) })
-	order := make([]string, 0, len(loads))
-	for _, l := range loads {
-		order = append(order, l.name)
-	}
-	if !slices.Equal(slices.Sorted(slices.Values(order)), slices.Sorted(slices.Values(counters))) {
-		t.Fatalf("Counts loads %v; the counters are %v: every counter is loaded exactly once, in Counts itself", order, counters)
-	}
-	if last := order[len(order)-1]; last != "requests" {
-		t.Fatalf("Counts loads %q last (its order is %v): the load of requests must be the last one, so no snapshot shows more failed requests than started ones", last, order)
-	}
-}
 
-// counterLoad reports the counter a call loads, when the call is
-// <receiver>.counts.<counter>.Load().
-func counterLoad(call *ast.CallExpr, receiver string) (string, bool) {
-	if len(call.Args) != 0 {
-		return "", false
+	const shape = "the body of Counts must be: s := Counts{Field: c.counts.counter.Load(), ...}; any number of s.Field = c.counts.counter.Load(); return s"
+	refuse := func(n ast.Node, what string) {
+		t.Helper()
+		t.Fatalf("%s: %s; %s", fset.Position(n.Pos()), what, shape)
 	}
-	fn, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || fn.Sel.Name != "Load" {
-		return "", false
+	// load returns the counter of the expression <receiver>.counts.<counter>.Load().
+	load := func(e ast.Expr) string {
+		t.Helper()
+		call, ok := e.(*ast.CallExpr)
+		if !ok || len(call.Args) != 0 {
+			refuse(e, "a snapshot field is set from something other than a counter's Load()")
+		}
+		fn, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || fn.Sel.Name != "Load" {
+			refuse(e, "a snapshot field is set from something other than a counter's Load()")
+		}
+		counter, ok := fn.X.(*ast.SelectorExpr)
+		if !ok {
+			refuse(e, "a load does not name its counter as <receiver>.counts.<counter>")
+		}
+		holder, ok := counter.X.(*ast.SelectorExpr)
+		if !ok || holder.Sel.Name != "counts" {
+			refuse(e, "a load does not name its counter as <receiver>.counts.<counter>")
+		}
+		if id, ok := holder.X.(*ast.Ident); !ok || id.Name != receiver {
+			refuse(e, "a load does not name its counter as <receiver>.counts.<counter>")
+		}
+		return counter.Sel.Name
 	}
-	counter, ok := fn.X.(*ast.SelectorExpr)
+	type set struct{ field, counter string }
+	var sets []set
+	stmts := body.List
+	if len(stmts) < 2 {
+		refuse(body, "Counts has fewer than two statements")
+	}
+	first, ok := stmts[0].(*ast.AssignStmt)
+	if !ok || first.Tok != token.DEFINE || len(first.Lhs) != 1 || len(first.Rhs) != 1 {
+		refuse(stmts[0], "the first statement does not declare the snapshot")
+	}
+	snapshot, ok := first.Lhs[0].(*ast.Ident)
+	if !ok || snapshot.Name == "_" || snapshot.Name == receiver {
+		refuse(stmts[0], "the first statement does not declare the snapshot")
+	}
+	lit, ok := first.Rhs[0].(*ast.CompositeLit)
 	if !ok {
-		return "", false
+		refuse(first.Rhs[0], "the snapshot is not declared as a Counts literal")
 	}
-	holder, ok := counter.X.(*ast.SelectorExpr)
-	if !ok || holder.Sel.Name != "counts" {
-		return "", false
+	if typ, ok := lit.Type.(*ast.Ident); !ok || typ.Name != "Counts" {
+		refuse(lit, "the snapshot is not declared as a Counts literal")
 	}
-	if id, ok := holder.X.(*ast.Ident); !ok || id.Name != receiver {
-		return "", false
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			refuse(elt, "the Counts literal has an element without a field name")
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			refuse(kv, "the Counts literal has an element without a field name")
+		}
+		sets = append(sets, set{key.Name, load(kv.Value)})
 	}
-	return counter.Sel.Name, true
+	for _, stmt := range stmts[1 : len(stmts)-1] {
+		as, ok := stmt.(*ast.AssignStmt)
+		if !ok || as.Tok != token.ASSIGN || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			refuse(stmt, "a statement between the literal and the return is not one assignment to one snapshot field")
+		}
+		sel, ok := as.Lhs[0].(*ast.SelectorExpr)
+		if !ok {
+			refuse(stmt, "a statement between the literal and the return is not one assignment to one snapshot field")
+		}
+		if x, ok := sel.X.(*ast.Ident); !ok || x.Name != snapshot.Name {
+			refuse(stmt, "a statement between the literal and the return is not one assignment to one snapshot field")
+		}
+		sets = append(sets, set{sel.Sel.Name, load(as.Rhs[0])})
+	}
+	ret, ok := stmts[len(stmts)-1].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		refuse(stmts[len(stmts)-1], "the last statement does not return the snapshot")
+	}
+	if id, ok := ret.Results[0].(*ast.Ident); !ok || id.Name != snapshot.Name {
+		refuse(ret, "the last statement does not return the snapshot")
+	}
+
+	var fields, loaded []string
+	for _, s := range sets {
+		fields, loaded = append(fields, s.field), append(loaded, s.counter)
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(loaded)), slices.Sorted(slices.Values(counters))) {
+		t.Fatalf("Counts loads %v; the counters are %v: every counter is loaded exactly once", loaded, counters)
+	}
+	if distinct := slices.Compact(slices.Sorted(slices.Values(fields))); len(distinct) != len(fields) {
+		t.Fatalf("Counts sets the snapshot fields %v: every field is set exactly once", fields)
+	}
+	if last := sets[len(sets)-1]; last.counter != "requests" || last.field != "Requests" {
+		t.Fatalf("Counts loads %q into %s last (its loads in order: %v): the last load must be the one of requests into Requests, so no snapshot shows more failed requests than started ones", last.counter, last.field, loaded)
+	}
 }
 
 // roundTripperFunc adapts a function to http.RoundTripper.
