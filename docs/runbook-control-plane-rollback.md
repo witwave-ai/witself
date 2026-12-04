@@ -213,6 +213,19 @@ previous clean tagged release still requires all the checks in this runbook.
     **[FOUNDER CHECKPOINT]** Decide whether to hold or revert the tap formula;
     no repository command implements that operation: **[GAP] G4**.
 
+12. **The storage-client observation is optional on both sides.** A container
+    that has it adds the top-level `storage_observation` to the lifecycle tick's
+    acknowledgement. The Worker of an earlier release validates only the
+    acknowledgement's `schema_version` and `plan_lifecycle`, reads
+    `stripe_observation`, and ignores every other top-level field. A
+    container of an earlier release sends none, and a Worker that has it renders
+    no storage line. A checkpoint written with the field stays in KV; the
+    earlier Worker's reader ignores that top-level key, and its next tick
+    writes the checkpoint without it. No ordering between the Worker and the
+    container is needed. A rollback of either side loses only the three
+    `witself_cp_storage_*` series, which no alert uses; see
+    [the metric reference](observability-and-operations.md#synthetic-uptime-probes).
+
 ## Procedure A: redeploy the previous clean release tag (preferred)
 
 **[FOUNDER CHECKPOINT] The operator runs this control-plane rollback only after

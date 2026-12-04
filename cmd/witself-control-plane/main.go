@@ -271,6 +271,7 @@ func setupBilling(ctx context.Context, mux *http.ServeMux) error {
 		AdminAccountExists:   cpserver.BridgeAccountExists(bridgeURL, bridgeToken),
 		LifecycleObserver:    observer,
 		InternalAuthenticate: internalAuthenticate,
+		StorageCounts:        blobClient.Counts,
 	}); err != nil {
 		return err
 	}

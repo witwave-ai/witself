@@ -1,4 +1,5 @@
 import { stripeObservation, stripeObservationLines } from "./stripe-observation.mjs";
+import { storageObservation, storageObservationLines } from "./storage-observation.mjs";
 
 // The cursor remains private. Public projection contains only closed outcomes
 // and observation times, never account ids, cursors, plans or error details.
@@ -108,7 +109,7 @@ async function buildCheckpoint(stored, cursor, next, result, base) {
   return document;
 }
 
-export async function writeDeliveryCheckpoint(directory, stored, cursor, next, result, stripe) {
+export async function writeDeliveryCheckpoint(directory, stored, cursor, next, result, stripe, storage) {
   const base = { cursor: next, updated_at: new Date().toISOString() };
   let document = base;
   try {
@@ -117,6 +118,8 @@ export async function writeDeliveryCheckpoint(directory, stored, cursor, next, r
     document = await deliveryBounded(() => buildCheckpoint(stored, cursor, next, result, base), 1000);
     const observation = stripeObservation(stripe, base.updated_at);
     if (observation && document !== base) document.stripe_observation = observation;
+    const storageObserved = storageObservation(storage, base.updated_at);
+    if (storageObserved && document !== base) document.storage_observation = storageObserved;
   } catch {
     // Monitoring cannot prevent the pre-existing cursor update.
     // Keep the original envelope.
@@ -168,5 +171,6 @@ export async function entitlementDeliveryLines(env) {
     for (const outcome of OUTCOMES) lines.push(`${PREFIX}${name}{outcome="${outcome}"} ${values[outcome]}`);
   }
   lines.push(...stripeObservationLines(document.stripe_observation, document.updated_at));
+  lines.push(...storageObservationLines(document.storage_observation, document.updated_at));
   return lines;
 }

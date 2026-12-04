@@ -1660,6 +1660,38 @@ A failure with no pending bit means delivery could not be established, not that
 an entitlement is healthy. No account identifiers, plan names, cursors, tokens
 or raw error messages appear in these gauges.
 
+The same endpoint exposes three counters of the control plane's registry
+storage client. The lifecycle tick's acknowledgement carries them as the
+optional top-level `storage_observation`, beside `stripe_observation`, and the
+Worker keeps them in the same checkpoint. They are sent with or without a
+payment provider. The counts are process-wide, not per tick: one storage
+client serves every control-plane request that reads or writes the registry
+(the lifecycle tick, account plan and billing reads and changes, operator
+overrides and payment-provider webhooks), and the tick only carries the
+totals. `witself_cp_storage_requests_total` counts requests started;
+a request that got a response of any status counts there only.
+`witself_cp_storage_attempt_retries_total` counts attempts followed by another
+attempt: `reason="not_sent"` when no connection was obtained, so nothing was
+sent, and `reason="no_response"` for any other read that got no response,
+normally one that had a connection.
+`witself_cp_storage_request_failures_total` counts requests that returned no
+response, each under exactly one reason. `exhausted` means every
+attempt (three) failed in a way that is retried. `write_unknown` means a write
+that may have been sent and is not sent again, so the store may or may not
+have applied it. `caller_ended` means the deadline or cancellation of the
+request's own caller ended it: the tick's, or that of whichever other
+control-plane request made the storage request (a client that gave up on a
+plan read, for example). `other` means a response that came with an error (a
+redirect that could not be followed) or a request that could not be built.
+The counters have process lifetime and reset when the container restarts.
+Their only label is `reason`, with exactly these values; no key, address or
+error text appears. An invalid or missing observation renders no storage line
+and changes nothing else on the page or in the tick. A Worker or container of
+an earlier release simply leaves the three families absent. No alert uses
+them yet; see the
+[entitlement monitoring runbook](runbooks.md#entitlement-delivery-monitoring)
+for how to read them.
+
 `last_cycle_accounts` is published only after an intact traversal from the
 start of the directory to its terminal cursor. Earlier failing pages remain in
 that traversal's totals even when later pages are healthy. An empty complete

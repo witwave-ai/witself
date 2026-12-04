@@ -744,7 +744,7 @@ export async function runScheduledPlanLifecycle(env, containerFetch) {
     }
 
     await writeDeliveryCheckpoint(env.DIRECTORY, stored, cursor, page.next_cursor, result,
-      doc.stripe_observation);
+      doc.stripe_observation, doc.storage_observation);
     console.log(
       "plan-lifecycle: scheduled tick " +
       `scanned=${result.scanned} seeded=${result.seeded} ` +
