@@ -5440,6 +5440,32 @@ override a plan, change billing, or bypass a fit check as monitoring remediation
 A later completely measured healthy traversal clears the gap. Its 30-minute
 persistence is aggregate observation persistence, not the age of one account.
 
+When the failed observations come from failed lifecycle ticks, read the control
+plane's storage client counters on the same public page. Compare their
+increases over the window, not their totals: they reset when the container
+restarts.
+
+- `witself_cp_storage_attempt_retries_total` rising while
+  `witself_cp_storage_request_failures_total` stays flat means the client is
+  covering bad connections: a new attempt succeeded. `reason="not_sent"` means
+  connections that never completed (for example a TLS handshake that never
+  finished); `reason="no_response"` means reads that had a connection and got
+  no answer. Their ratio says in which phase connections fail.
+- `witself_cp_storage_request_failures_total{reason="write_unknown"}` means
+  writes failed with an unknown outcome: the store may have applied them, and
+  the client did not send them again. Later ticks re-read the record and
+  reconcile it; do not repeat the write by hand.
+- `witself_cp_storage_request_failures_total{reason="exhausted"}` means the
+  store could not be reached in three attempts: no connection, or for a read
+  no answer, each time. Look at the storage provider's status and the
+  container's outbound path.
+- `caller_ended` means the tick's own deadline ended a request, and `other`
+  means a response that came with an error or a request that could not be built.
+
+Absent storage series mean the observation is missing or invalid, or the
+Worker or container predates it, not that the store is healthy. No alert uses
+these counters yet.
+
 For `WitselfEntitlementDeliveryStuck`, every observed completed traversal has
 retained a failed delivery for six hours, with at least two traversal results
 in the window (the result in force at its start and a completion inside it).

@@ -28,6 +28,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/billing"
 	"github.com/witwave-ai/witself/internal/billing/lifecycle"
+	"github.com/witwave-ai/witself/internal/blob"
 	"github.com/witwave-ai/witself/internal/plans"
 	"github.com/witwave-ai/witself/internal/textsafe"
 )
@@ -115,6 +116,11 @@ type Config struct {
 	// with InternalAuthenticate. Both nil keeps the route absent.
 	LifecycleObserver    *PlanLifecycleObserver
 	InternalAuthenticate InternalAuthFunc
+	// StorageCounts returns the storage client's counts (blob.Client.Counts).
+	// When set, the lifecycle tick's acknowledgement carries them, taken at
+	// the end of the tick, as storage_observation. nil (no storage client)
+	// leaves that field out.
+	StorageCounts func() blob.Counts
 }
 
 // Register mounts the control plane's billing/plan routes onto mux.
@@ -292,6 +298,10 @@ func Register(mux *http.ServeMux, cfg Config) error {
 			if cfg.Providers["stripe"] != nil {
 				response["stripe_observation"] = cfg.LifecycleObserver.StripeSnapshot(
 					time.Now(), cfg.Manager.StripeWebhookReplays())
+			}
+			if cfg.StorageCounts != nil {
+				response["storage_observation"] = NewStorageObservation(
+					cfg.StorageCounts(), time.Now())
 			}
 			writeJSON(w, http.StatusOK, response)
 		})

@@ -1,0 +1,1 @@
+{"schema_version":1,"requests":28,"attempt_retries":{"not_sent":3,"no_response":2},"request_failures":{"exhausted":1,"write_unknown":4,"caller_ended":5,"other":6},"observed_at":"2026-12-04T12:00:00Z"}

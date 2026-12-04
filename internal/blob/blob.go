@@ -151,8 +151,74 @@ type Config struct {
 // Client is a minimal S3-compatible client bound to one bucket. Safe for
 // concurrent use.
 type Client struct {
-	cfg  Config
-	base *url.URL
+	cfg    Config
+	base   *url.URL
+	counts counters
+}
+
+// Counts is a snapshot of a Client's counts of its own decisions, each a total
+// since the Client was made. It holds counts only: no key, address, method or
+// error text. Every request is counted in Requests. A request that got a
+// response of any status is counted there only; a request that returned no
+// response is counted in exactly one of the four Failures counts. Every
+// attempt that was followed by another is counted in exactly one of the two
+// Retries counts.
+type Counts struct {
+	// Requests counts the requests started (one call of Get, GetBounded or
+	// Put, one page of List or ListComplete), whatever became of them.
+	Requests uint64
+	// RetriesNotSent counts attempts followed by another attempt that were
+	// known not to have been sent: no connection was obtained.
+	RetriesNotSent uint64
+	// RetriesNoResponse counts attempts of a read (GET or HEAD) followed by
+	// another attempt that may have been sent and got no response: the
+	// attempt had a connection, or its transport reported nothing about one.
+	RetriesNoResponse uint64
+	// FailuresExhausted counts requests that returned no response because
+	// their attempts were used up: their last attempt would otherwise have
+	// been followed by another.
+	FailuresExhausted uint64
+	// FailuresWriteUnknown counts writes that returned no response after an
+	// attempt that may have been sent, which is not sent again: whether the
+	// store applied the write is unknown.
+	FailuresWriteUnknown uint64
+	// FailuresCallerEnded counts requests that returned no response because
+	// the caller's context ended, during an attempt or the pause before the
+	// next one.
+	FailuresCallerEnded uint64
+	// FailuresOther counts requests that returned no response for any other
+	// reason: a response that came with an error (a redirect that could not
+	// be followed), or a request that could not be built.
+	FailuresOther uint64
+}
+
+// counters are the atomic counts a Counts snapshot is read from.
+type counters struct {
+	requests         atomic.Uint64
+	retryNotSent     atomic.Uint64
+	retryNoResponse  atomic.Uint64
+	failExhausted    atomic.Uint64
+	failWriteUnknown atomic.Uint64
+	failCallerEnded  atomic.Uint64
+	failOther        atomic.Uint64
+}
+
+// Counts returns a snapshot of the client's counts. Each count is read
+// atomically, not all of them at one instant: requests in flight may be
+// counted as started and not yet as retried or failed. The retry and failure
+// counts are read before Requests, so a snapshot never shows more failed
+// requests than started ones.
+func (c *Client) Counts() Counts {
+	s := Counts{
+		RetriesNotSent:       c.counts.retryNotSent.Load(),
+		RetriesNoResponse:    c.counts.retryNoResponse.Load(),
+		FailuresExhausted:    c.counts.failExhausted.Load(),
+		FailuresWriteUnknown: c.counts.failWriteUnknown.Load(),
+		FailuresCallerEnded:  c.counts.failCallerEnded.Load(),
+		FailuresOther:        c.counts.failOther.Load(),
+	}
+	s.Requests = c.counts.requests.Load()
+	return s
 }
 
 // New validates cfg and returns a Client.
@@ -819,7 +885,17 @@ func httpError(op, key string, resp *http.Response) error {
 // unknown, and what to do about it (a conditional write above all) is the
 // caller's decision. A response of any status is the store's answer and is
 // returned as it is. When ctx ends, the request ends at once with ctx's error.
+//
+// Every request is counted as started, and every way it can end without a
+// response is counted under exactly one reason where it ends (see Counts). An
+// attempt is counted as followed by another only once nothing can stop the
+// next attempt any more: after the pause, not when the attempt fails. The
+// counting reads the same connection evidence the decision reads, which is
+// final once Do has returned (net/http's transport calls its hooks on the
+// request's own goroutine before its round trip returns), and it changes no
+// decision, timing, error or message.
 func (c *Client) do(ctx context.Context, method, key string, query url.Values, body []byte, extraHeaders map[string]string) (*http.Response, error) {
+	c.counts.requests.Add(1)
 	u := *c.base
 	u.Path = "/" + c.cfg.Bucket
 	if key != "" {
@@ -838,6 +914,7 @@ func (c *Client) do(ctx context.Context, method, key string, query url.Values, b
 		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(attemptCtx, evidence.trace()), method, target, bytes.NewReader(body))
 		if err != nil {
 			endAttempt(nil)
+			c.counts.failOther.Add(1)
 			return nil, fmt.Errorf("blob: build request: %w", err)
 		}
 		for k, v := range extraHeaders {
@@ -858,6 +935,7 @@ func (c *Client) do(ctx context.Context, method, key string, query url.Values, b
 		err = fmt.Errorf("blob: %s %s: %w", op, key, sendErr)
 		switch {
 		case ctx.Err() != nil:
+			c.counts.failCallerEnded.Add(1)
 			if cause := context.Cause(ctx); !errors.Is(sendErr, cause) {
 				err = fmt.Errorf("blob: %s %s: %w (attempt %d of %d: %v)", op, key, cause, attempt, c.cfg.MaxAttempts, sendErr)
 			}
@@ -865,14 +943,31 @@ func (c *Client) do(ctx context.Context, method, key string, query url.Values, b
 		case resp != nil:
 			// Do returns a response with an error only when the store
 			// answered with a redirect that could not be followed.
+			c.counts.failOther.Add(1)
 			return nil, err
 		case attempt >= c.cfg.MaxAttempts:
+			// A write whose last attempt may have been sent would not have
+			// been sent again in any case: its outcome is what is unknown.
+			if !read && !evidence.notSent() {
+				c.counts.failWriteUnknown.Add(1)
+			} else {
+				c.counts.failExhausted.Add(1)
+			}
 			return nil, err
 		case !read && !evidence.notSent():
+			c.counts.failWriteUnknown.Add(1)
 			return nil, err
 		}
 		if pauseErr := pause(ctx, c.cfg.RetryPause); pauseErr != nil {
+			c.counts.failCallerEnded.Add(1)
 			return nil, fmt.Errorf("blob: %s %s: %w (attempt %d of %d: %v)", op, key, pauseErr, attempt, c.cfg.MaxAttempts, sendErr)
+		}
+		// The next attempt is decided. A write gets here only when it was
+		// not sent; a read, also when it may have been sent.
+		if read && !evidence.notSent() {
+			c.counts.retryNoResponse.Add(1)
+		} else {
+			c.counts.retryNotSent.Add(1)
 		}
 		c.cfg.HTTPClient.CloseIdleConnections()
 	}

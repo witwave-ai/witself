@@ -1596,6 +1596,27 @@ checkpoints and stale acknowledgements; see
 A fresh, valid entitlement checkpoint can still lack its optional Stripe
 snapshot, so these checkpoint alerts do not detect Stripe-only absence.
 
+The same acknowledgement carries a second optional snapshot,
+`storage_observation`, beside `stripe_observation` and never inside it. It
+counts the decisions of the control plane's registry storage client and is sent
+with or without a payment provider. The Worker validates it on its own (exact
+keys, non-negative safe integers, the Stripe snapshot's timestamp rules), keeps
+it in the same checkpoint and projects these series:
+
+| Metric | Meaning |
+| --- | --- |
+| `witself_cp_storage_requests_total` | Process-lifetime requests the storage client started, one per object request or listing page. A request that got a response of any status counts only here. |
+| `witself_cp_storage_attempt_retries_total{reason="not_sent"\|"no_response"}` | Attempts followed by another attempt. `not_sent`: no connection was obtained. `no_response`: a read had a connection and got no response. |
+| `witself_cp_storage_request_failures_total{reason="exhausted"\|"write_unknown"\|"caller_ended"\|"other"}` | Requests that returned no response, each under exactly one reason. `exhausted`: every attempt failed in a retried way. `write_unknown`: a write that may have been sent, not sent again. `caller_ended`: the tick's deadline or cancellation. `other`: a response that came with an error, or a request that could not be built. |
+
+`reason` is the only label, with exactly the six values above. No key, address,
+account or error text appears. An invalid or missing snapshot renders none of
+these lines and changes nothing else on the page or in the tick. A Worker or
+container of an earlier release leaves the three families absent; either side
+may roll first. No alert uses them yet. The
+[entitlement monitoring runbook](runbooks.md#entitlement-delivery-monitoring)
+explains how to read them.
+
 The platform chart gates the `witself-probes` scrape job and its rules behind
 `platform.monitoring.uptimeProbes.enabled`, which defaults to `false`. The
 serving-cell rollout target is `civo-sandbox-use1-serving`; its generated
