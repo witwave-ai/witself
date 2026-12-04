@@ -1599,15 +1599,19 @@ snapshot, so these checkpoint alerts do not detect Stripe-only absence.
 The same acknowledgement carries a second optional snapshot,
 `storage_observation`, beside `stripe_observation` and never inside it. It
 counts the decisions of the control plane's registry storage client and is sent
-with or without a payment provider. The Worker validates it on its own (exact
+with or without a payment provider. The counts are process-wide, not per tick:
+the one client serves every control-plane request that reads or writes the
+registry (the lifecycle tick, account plan and billing reads and changes,
+operator overrides and payment-provider webhooks), and the tick only carries
+the totals. The Worker validates it on its own (exact
 keys, non-negative safe integers, the Stripe snapshot's timestamp rules), keeps
 it in the same checkpoint and projects these series:
 
 | Metric | Meaning |
 | --- | --- |
 | `witself_cp_storage_requests_total` | Process-lifetime requests the storage client started, one per object request or listing page. A request that got a response of any status counts only here. |
-| `witself_cp_storage_attempt_retries_total{reason="not_sent"\|"no_response"}` | Attempts followed by another attempt. `not_sent`: no connection was obtained. `no_response`: a read had a connection and got no response. |
-| `witself_cp_storage_request_failures_total{reason="exhausted"\|"write_unknown"\|"caller_ended"\|"other"}` | Requests that returned no response, each under exactly one reason. `exhausted`: every attempt failed in a retried way. `write_unknown`: a write that may have been sent, not sent again. `caller_ended`: the tick's deadline or cancellation. `other`: a response that came with an error, or a request that could not be built. |
+| `witself_cp_storage_attempt_retries_total{reason="not_sent"\|"no_response"}` | Attempts followed by another attempt. `not_sent`: no connection was obtained. `no_response`: any other read that got no response, normally one that had a connection. |
+| `witself_cp_storage_request_failures_total{reason="exhausted"\|"write_unknown"\|"caller_ended"\|"other"}` | Requests that returned no response, each under exactly one reason. `exhausted`: every attempt failed in a retried way. `write_unknown`: a write that may have been sent, not sent again. `caller_ended`: the deadline or cancellation of the request's own caller, the tick or any other control-plane request that used the registry. `other`: a response that came with an error, or a request that could not be built. |
 
 `reason` is the only label, with exactly the six values above. No key, address,
 account or error text appears. An invalid or missing snapshot renders none of

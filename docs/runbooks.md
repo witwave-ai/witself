@@ -5443,24 +5443,37 @@ persistence is aggregate observation persistence, not the age of one account.
 When the failed observations come from failed lifecycle ticks, read the control
 plane's storage client counters on the same public page. Compare their
 increases over the window, not their totals: they reset when the container
-restarts.
+restarts. They count every storage request of the container, not only the
+tick's: account plan and billing requests, operator overrides and
+payment-provider webhooks use the same client, so an increase is not by
+itself the tick's.
 
 - `witself_cp_storage_attempt_retries_total` rising while
   `witself_cp_storage_request_failures_total` stays flat means the client is
   covering bad connections: a new attempt succeeded. `reason="not_sent"` means
   connections that never completed (for example a TLS handshake that never
-  finished); `reason="no_response"` means reads that had a connection and got
-  no answer. Their ratio says in which phase connections fail.
+  finished); `reason="no_response"` means the other reads that got no answer,
+  normally on a connection they had. Their ratio says in which phase
+  connections fail.
 - `witself_cp_storage_request_failures_total{reason="write_unknown"}` means
   writes failed with an unknown outcome: the store may have applied them, and
-  the client did not send them again. Later ticks re-read the record and
-  reconcile it; do not repeat the write by hand.
+  the client did not send them again. For a write of the tick itself, later
+  ticks re-read the record and reconcile it; do not repeat the write by hand.
+  The counter also includes writes made for other requests. A payment-provider
+  webhook that failed this way was answered with an error, is delivered again
+  by the provider and folds idempotently. An operator override or an account's
+  billing change that failed this way was answered with an error and may or
+  may not be stored: read the record with the existing authorized admin
+  inspection before repeating the change.
 - `witself_cp_storage_request_failures_total{reason="exhausted"}` means the
   store could not be reached in three attempts: no connection, or for a read
   no answer, each time. Look at the storage provider's status and the
   container's outbound path.
-- `caller_ended` means the tick's own deadline ended a request, and `other`
-  means a response that came with an error or a request that could not be built.
+- `caller_ended` means the request's own caller ended it: the tick's deadline,
+  or the deadline or disconnect of another control-plane request that was
+  using the registry (a client that gave up on a plan read, for example).
+  `other` means a response that came with an error or a request that could
+  not be built.
 
 Absent storage series mean the observation is missing or invalid, or the
 Worker or container predates it, not that the store is healthy. No alert uses
