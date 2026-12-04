@@ -1,13 +1,18 @@
 package blob_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -585,10 +590,168 @@ func TestCountsWithACallersHTTPClientAreTheSame(t *testing.T) {
 	}
 }
 
-// TestCountSnapshotsReadFailuresBeforeRequests: Counts reads the failure
-// counts before Requests, so no snapshot shows more failed requests than
-// started ones. Every request here fails before it reaches the transport, so
-// no successful request can hide a snapshot that reads Requests too early.
+// TestCountsLoadsRequestsLast pins, from the source of Counts and so without
+// depending on the scheduler, the order its doc comment promises: Counts
+// loads every counter exactly once and the load of requests is the last one.
+// Its body may hold no branch, loop, deferred or started call and no function
+// literal, so its calls run in the order they are written. Together with
+// TestARequestIsCountedBeforeItsFirstAttempt this is why no snapshot shows
+// more failed requests than started ones.
+func TestCountsLoadsRequestsLast(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "blob.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("parse blob.go: %v", err)
+	}
+	var counters []string
+	var receiver string
+	var body *ast.BlockStmt
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok || ts.Name.Name != "counters" {
+					continue
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if !ok {
+					t.Fatalf("%s: counters is not a struct", fset.Position(ts.Pos()))
+				}
+				for _, field := range st.Fields.List {
+					for _, name := range field.Names {
+						counters = append(counters, name.Name)
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Name.Name != "Counts" || d.Recv == nil || len(d.Recv.List) != 1 || len(d.Recv.List[0].Names) != 1 {
+				continue
+			}
+			if star, ok := d.Recv.List[0].Type.(*ast.StarExpr); ok {
+				if id, ok := star.X.(*ast.Ident); ok && id.Name == "Client" {
+					receiver, body = d.Recv.List[0].Names[0].Name, d.Body
+				}
+			}
+		}
+	}
+	if body == nil || len(counters) < 2 || !slices.Contains(counters, "requests") {
+		t.Fatalf("blob.go: the counters are %v and the body of (*Client).Counts was found: %t; this test reads both", counters, body != nil)
+	}
+	type load struct {
+		pos  token.Pos
+		name string
+	}
+	var loads []load
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
+			*ast.DeferStmt, *ast.GoStmt, *ast.BranchStmt, *ast.LabeledStmt, *ast.FuncLit:
+			t.Fatalf("%s: Counts holds a %T: its loads must run in the order they are written", fset.Position(n.Pos()), n)
+		case *ast.CallExpr:
+			if name, ok := counterLoad(n, receiver); ok {
+				loads = append(loads, load{n.Pos(), name})
+			}
+		}
+		return true
+	})
+	slices.SortFunc(loads, func(a, b load) int { return cmp.Compare(a.pos, b.pos) })
+	order := make([]string, 0, len(loads))
+	for _, l := range loads {
+		order = append(order, l.name)
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(order)), slices.Sorted(slices.Values(counters))) {
+		t.Fatalf("Counts loads %v; the counters are %v: every counter is loaded exactly once, in Counts itself", order, counters)
+	}
+	if last := order[len(order)-1]; last != "requests" {
+		t.Fatalf("Counts loads %q last (its order is %v): the load of requests must be the last one, so no snapshot shows more failed requests than started ones", last, order)
+	}
+}
+
+// counterLoad reports the counter a call loads, when the call is
+// <receiver>.counts.<counter>.Load().
+func counterLoad(call *ast.CallExpr, receiver string) (string, bool) {
+	if len(call.Args) != 0 {
+		return "", false
+	}
+	fn, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || fn.Sel.Name != "Load" {
+		return "", false
+	}
+	counter, ok := fn.X.(*ast.SelectorExpr)
+	if !ok {
+		return "", false
+	}
+	holder, ok := counter.X.(*ast.SelectorExpr)
+	if !ok || holder.Sel.Name != "counts" {
+		return "", false
+	}
+	if id, ok := holder.X.(*ast.Ident); !ok || id.Name != receiver {
+		return "", false
+	}
+	return counter.Sel.Name, true
+}
+
+// roundTripperFunc adapts a function to http.RoundTripper.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestARequestIsCountedBeforeItsFirstAttempt: a request is counted as started
+// before its first attempt reaches the transport, so a failure, which is
+// counted only where a request ends, is never counted before its own request.
+// The transport reads the count during every attempt of one read and of one
+// write.
+func TestARequestIsCountedBeforeItsFirstAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, *blob.Client) error
+	}{
+		{"read", getKey("k")},
+		{"write", putKey("k")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				c    *blob.Client
+				mu   sync.Mutex
+				seen []uint64
+			)
+			c = newTestClient(t, "http://127.0.0.1:1", blob.Config{
+				RetryPause: shortPause,
+				HTTPClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Body != nil {
+						_, _ = io.Copy(io.Discard, r.Body)
+						_ = r.Body.Close()
+					}
+					mu.Lock()
+					seen = append(seen, c.Counts().Requests)
+					mu.Unlock()
+					return nil, errScripted
+				})},
+			})
+			if err := tc.call(t.Context(), c); err == nil {
+				t.Fatal("the request succeeded through a transport that fails every attempt")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) == 0 {
+				t.Fatal("the transport saw no attempt")
+			}
+			for i, n := range seen {
+				if n != 1 {
+					t.Fatalf("attempt %d of the client's first request saw %d requests counted as started, want 1: a request is counted before its first attempt", i+1, n)
+				}
+			}
+		})
+	}
+}
+
+// TestCountSnapshotsReadFailuresBeforeRequests is the behavioural witness of
+// the same rule: while requests that all fail before they reach the transport
+// run on several goroutines, no snapshot shows more failed requests than
+// started ones. It cannot fail on correct code, and it can miss a wrong read
+// order (on one processor it mostly does): the order itself is pinned by
+// TestCountsLoadsRequestsLast.
 func TestCountSnapshotsReadFailuresBeforeRequests(t *testing.T) {
 	c := newScriptedClient(t, &scriptedTransport{})
 	ctx := t.Context()

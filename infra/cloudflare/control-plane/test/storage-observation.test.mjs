@@ -253,10 +253,37 @@ test("storage metadata persistence failure uses the original cursor envelope wit
 const fingerprint = async (cursor) => [...new Uint8Array(await crypto.subtle.digest("SHA-256",
   new TextEncoder().encode(JSON.stringify(cursor))))].map((x) => x.toString(16).padStart(2, "0")).join("");
 
+// A copy of value that counts the reads of its properties: evidence that the
+// code under test evaluated it.
+const counted = (value) => {
+  const seen = { reads: 0 };
+  return [new Proxy(value, {
+    get(target, key, receiver) {
+      seen.reads += 1;
+      return Reflect.get(target, key, receiver);
+    },
+  }), seen];
+};
+
 test("checkpoint construction fallback writes only the cursor envelope", async (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: NOW });
-  const directory = new Directory();
+  // setTimeout is mocked and never advanced, so neither deadline of
+  // writeDeliveryCheckpoint can fire: a slow digest makes this test slower,
+  // never different.
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
   const counts = { scanned: 1, seeded: 0, apply_pending: 0, failed: 0 };
+  const next = "next-page";
+
+  // Control: with nothing stored, the same page and the same two observations
+  // give a constructed document that carries both. So the observations are
+  // valid at this clock, also when read through a counting copy, and
+  // construction works in this runtime.
+  const control = new Directory();
+  await writeDeliveryCheckpoint(control, null, null, next, counts, counted(stripe())[0], counted(fixture())[0]);
+  assert.deepEqual(Object.keys(control.document()).sort(),
+    ["cursor", "monitoring", "storage_observation", "stripe_observation", "updated_at"],
+    "control: a constructed checkpoint must carry both observations");
+
+  const directory = new Directory();
   const completed = new Date(NOW + 30_000).toISOString();
   const stored = {
     cursor: null, updated_at: completed,
@@ -266,10 +293,17 @@ test("checkpoint construction fallback writes only the cursor envelope", async (
     },
   };
   // A nonterminal page preserves the previous cycle, which completed after
-  // the current clock's acknowledgement time.
-  const next = "next-page";
-  await writeDeliveryCheckpoint(directory, stored, null, next, counts, stripe(), fixture());
+  // the current clock's acknowledgement time: the new document is rejected
+  // and construction returns the envelope, without a throw.
+  const [stripeInput, stripeSeen] = counted(stripe());
+  const [storageInput, storageSeen] = counted(fixture());
+  await writeDeliveryCheckpoint(directory, stored, null, next, counts, stripeInput, storageInput);
 
+  // The two observations are read only after construction has returned.
+  // Without these reads the envelope below would come from a construction
+  // that threw, which never reaches the two guards this test pins.
+  assert.ok(stripeSeen.reads > 0, "construction did not return: the Stripe observation was never read");
+  assert.ok(storageSeen.reads > 0, "construction did not return: the storage observation was never read");
   assert.equal(directory.writes.length, 1);
   const written = directory.document();
   assert.equal(Object.hasOwn(written, "stripe_observation"), false, "fallback checkpoint carried the Stripe observation");
