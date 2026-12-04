@@ -585,6 +585,55 @@ func TestCountsWithACallersHTTPClientAreTheSame(t *testing.T) {
 	}
 }
 
+// TestCountSnapshotsReadFailuresBeforeRequests: Counts reads the failure
+// counts before Requests, so no snapshot shows more failed requests than
+// started ones. Every request here fails before it reaches the transport, so
+// no successful request can hide a snapshot that reads Requests too early.
+func TestCountSnapshotsReadFailuresBeforeRequests(t *testing.T) {
+	c := newScriptedClient(t, &scriptedTransport{})
+	ctx := t.Context()
+	const writers = 8
+	started := make(chan struct{}, writers)
+	stop := make(chan struct{})
+	var workers sync.WaitGroup
+	defer func() {
+		close(stop)
+		workers.Wait()
+	}()
+	for range writers {
+		workers.Go(func() {
+			_, _ = c.DoForTest(ctx, "NOT A METHOD", "k", nil)
+			started <- struct{}{}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = c.DoForTest(ctx, "NOT A METHOD", "k", nil)
+				}
+			}
+		})
+	}
+	for range writers {
+		<-started
+	}
+
+	window := time.NewTimer(400 * time.Millisecond)
+	defer window.Stop()
+	for {
+		s := c.Counts()
+		failed := s.FailuresExhausted + s.FailuresWriteUnknown + s.FailuresCallerEnded + s.FailuresOther
+		if failed > s.Requests {
+			t.Fatalf("a snapshot of failing requests only shows %d failed of %d started: Counts must read the failures before Requests", failed, s.Requests)
+		}
+		select {
+		case <-window.C:
+			return
+		default:
+		}
+	}
+}
+
 // TestCountsAreExactUnderConcurrency: many requests of every outcome at once
 // through one client, with snapshots read meanwhile; the final counts are the
 // exact sums. Run it with the race detector.

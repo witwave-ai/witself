@@ -5465,13 +5465,18 @@ itself the tick's.
   billing change that failed this way was answered with an error and may or
   may not be stored: read the record with the existing authorized admin
   inspection before repeating the change.
+  The counter can also rise without a control-plane request failing. This can
+  happen when a re-read confirms a billing-change completion write whose reply
+  was lost, or when the billing code ignores the error of a lease-release
+  write whose outcome is unknown.
 - `witself_cp_storage_request_failures_total{reason="exhausted"}` means the
   store could not be reached in three attempts: no connection, or for a read
   no answer, each time. Look at the storage provider's status and the
   container's outbound path.
-- `caller_ended` means the request's own caller ended it: the tick's deadline,
-  or the deadline or disconnect of another control-plane request that was
-  using the registry (a client that gave up on a plan read, for example).
+- `caller_ended` means the request's own caller ended it: the tick's deadline
+  or the end of the tick request itself, or the deadline or disconnect of
+  another control-plane request that was using the registry (a client that
+  gave up on a plan read, for example).
   `other` means a response that came with an error or a request that could
   not be built.
 

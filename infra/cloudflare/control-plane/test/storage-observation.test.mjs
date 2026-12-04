@@ -253,6 +253,31 @@ test("storage metadata persistence failure uses the original cursor envelope wit
 const fingerprint = async (cursor) => [...new Uint8Array(await crypto.subtle.digest("SHA-256",
   new TextEncoder().encode(JSON.stringify(cursor))))].map((x) => x.toString(16).padStart(2, "0")).join("");
 
+test("checkpoint construction fallback writes only the cursor envelope", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const directory = new Directory();
+  const counts = { scanned: 1, seeded: 0, apply_pending: 0, failed: 0 };
+  const completed = new Date(NOW + 30_000).toISOString();
+  const stored = {
+    cursor: null, updated_at: completed,
+    monitoring: {
+      schema_version: 1, last_ack_at: completed, last_page: counts, cycle: null,
+      last_cycle: { started_at: new Date(NOW).toISOString(), completed_at: completed, pages: 1, counts },
+    },
+  };
+  // A nonterminal page preserves the previous cycle, which completed after
+  // the current clock's acknowledgement time.
+  const next = "next-page";
+  await writeDeliveryCheckpoint(directory, stored, null, next, counts, stripe(), fixture());
+
+  assert.equal(directory.writes.length, 1);
+  const written = directory.document();
+  assert.equal(Object.hasOwn(written, "stripe_observation"), false, "fallback checkpoint carried the Stripe observation");
+  assert.deepEqual(Object.keys(written).sort(), ["cursor", "updated_at"], "fallback checkpoint must contain only cursor and updated_at");
+  assert.equal(written.cursor, next);
+  assert.equal(written.updated_at, new Date(NOW).toISOString());
+});
+
 test("the checkpoint's size bound holds with the largest valid document", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: NOW });
   // The largest checkpoint the writer keeps: a measured cycle one page short
