@@ -1079,28 +1079,37 @@ func TestResponseWithAnErrorIsTheStoresAnswer(t *testing.T) {
 
 // TestAttemptBoundEndsAtTheResponseHeader pins that the attempt bound stops
 // once the response header has arrived: a body that arrives slowly but
-// steadily for several times the bound is read whole, for an object and for a
-// listing.
+// steadily for several times the bound is read whole, for an object, for a
+// listing, and for a write's answer: a lost conditional write whose conflict
+// document arrives slowly is still the precondition error, not a plain HTTP
+// error.
 func TestAttemptBoundEndsAtTheResponseHeader(t *testing.T) {
 	t.Parallel()
 	const (
 		bound  = 200 * time.Millisecond
 		pieces = 10
-		gap    = 70 * time.Millisecond // the body takes 700 ms, three and a half bounds
+		gap    = 70 * time.Millisecond // nine or ten pieces: the body takes 630 to 700 ms, more than three bounds
 	)
 	object := "0123456789abcdefghijklmnopqrstuvwxyz"
+	conflict := `<Error><Code>ConditionalRequestConflict</Code><Message>retry</Message></Error>`
 	listing := listPageXML([]testListedObject{{key: "p/1", etag: "e1", size: "2"}, {key: "p/2", etag: "e2", size: "2"}}, false, "")
 	cases := []struct {
-		name, body, want string
-		call             func(context.Context, *blob.Client) (string, error)
+		name       string
+		status     int
+		body, want string
+		wantErr    error
+		call       func(context.Context, *blob.Client) (string, error)
 	}{
-		{"get", object, object, func(ctx context.Context, c *blob.Client) (string, error) {
+		{"get", http.StatusOK, object, object, nil, func(ctx context.Context, c *blob.Client) (string, error) {
 			data, _, err := c.Get(ctx, "k")
 			return string(data), err
 		}},
-		{"list", listing, "p/1,p/2", func(ctx context.Context, c *blob.Client) (string, error) {
+		{"list", http.StatusOK, listing, "p/1,p/2", nil, func(ctx context.Context, c *blob.Client) (string, error) {
 			keys, err := c.List(ctx, "p/")
 			return strings.Join(keys, ","), err
+		}},
+		{"put", http.StatusConflict, conflict, "", blob.ErrPrecondition, func(ctx context.Context, c *blob.Client) (string, error) {
+			return c.Put(ctx, "k", []byte("v"), blob.Cond{IfNoneMatchAny: true})
 		}},
 	}
 	for _, tc := range cases {
@@ -1110,7 +1119,7 @@ func TestAttemptBoundEndsAtTheResponseHeader(t *testing.T) {
 				w.Header().Set("ETag", `"e1"`)
 				w.Header().Set("Content-Type", "application/xml")
 				w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)))
-				w.WriteHeader(http.StatusOK)
+				w.WriteHeader(tc.status)
 				flusher := w.(http.Flusher)
 				flusher.Flush() // the header now; the body piece by piece
 				size := (len(tc.body) + pieces - 1) / pieces
@@ -1132,8 +1141,8 @@ func TestAttemptBoundEndsAtTheResponseHeader(t *testing.T) {
 			start := time.Now()
 			got, err := tc.call(context.Background(), c)
 			took := time.Since(start)
-			if err != nil || got != tc.want {
-				t.Fatalf("%s = %q, %v after %s; want %q read whole: the attempt bound (%s) must stop at the response header", tc.name, got, err, took, tc.want, bound)
+			if !errors.Is(err, tc.wantErr) || got != tc.want {
+				t.Fatalf("%s = %q, %v after %s; want %q, %v with the answer read whole: the attempt bound (%s) must stop at the response header", tc.name, got, err, took, tc.want, tc.wantErr, bound)
 			}
 			if took < 3*bound {
 				t.Fatalf("the body arrived in %s, not over several attempt bounds (%s)", took, bound)
