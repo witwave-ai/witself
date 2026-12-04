@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -598,20 +599,26 @@ func TestCountsWithACallersHTTPClientAreTheSame(t *testing.T) {
 //	return s
 //
 // Every counter is loaded exactly once, every load goes straight into a field
-// of the snapshot that is set once, and the last load is the one of requests,
+// of the snapshot that is set once, every field is set from its own counter
+// (the table below says which), and the last load is the one of requests,
 // into Requests. Such a body holds no other call, name, operator, block or
 // branch, so its loads run in the order they are written and nothing reads a
 // counter out of this test's sight. A Counts written another way, however
 // correct, fails here: change this test with it and say why the order still
 // holds. Together with TestARequestIsCountedBeforeItsFirstAttempt this is why
 // no snapshot shows more failed requests than started ones.
+//
+// The table is needed for that last sentence. The order alone does not give
+// it: a body of this shape that hands the count of retries to a failure field
+// still loads requests last, and one request with two retries then shows two
+// failures.
 func TestCountsLoadsRequestsLast(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "blob.go", nil, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatalf("parse blob.go: %v", err)
 	}
-	var counters []string
+	var counters, snapshotFields []string
 	var receiver string
 	var body *ast.BlockStmt
 	for _, decl := range file.Decls {
@@ -619,16 +626,23 @@ func TestCountsLoadsRequestsLast(t *testing.T) {
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
 				ts, ok := spec.(*ast.TypeSpec)
-				if !ok || ts.Name.Name != "counters" {
+				if !ok || (ts.Name.Name != "counters" && ts.Name.Name != "Counts") {
 					continue
 				}
 				st, ok := ts.Type.(*ast.StructType)
 				if !ok {
-					t.Fatalf("%s: counters is not a struct", fset.Position(ts.Pos()))
+					t.Fatalf("%s: %s is not a struct", fset.Position(ts.Pos()), ts.Name.Name)
 				}
 				for _, field := range st.Fields.List {
+					if len(field.Names) == 0 {
+						t.Fatalf("%s: %s has an embedded field; this test reads named fields only", fset.Position(field.Pos()), ts.Name.Name)
+					}
 					for _, name := range field.Names {
-						counters = append(counters, name.Name)
+						if ts.Name.Name == "counters" {
+							counters = append(counters, name.Name)
+						} else {
+							snapshotFields = append(snapshotFields, name.Name)
+						}
 					}
 				}
 			}
@@ -645,6 +659,22 @@ func TestCountsLoadsRequestsLast(t *testing.T) {
 	}
 	if body == nil || len(counters) < 2 || !slices.Contains(counters, "requests") {
 		t.Fatalf("blob.go: the counters are %v and the body of (*Client).Counts was found: %t; this test reads both", counters, body != nil)
+	}
+	// belongs says which counter each field of a snapshot is read from.
+	belongs := map[string]string{
+		"Requests":             "requests",
+		"RetriesNotSent":       "retryNotSent",
+		"RetriesNoResponse":    "retryNoResponse",
+		"FailuresExhausted":    "failExhausted",
+		"FailuresWriteUnknown": "failWriteUnknown",
+		"FailuresCallerEnded":  "failCallerEnded",
+		"FailuresOther":        "failOther",
+	}
+	if rows := slices.Sorted(maps.Keys(belongs)); !slices.Equal(rows, slices.Sorted(slices.Values(snapshotFields))) {
+		t.Fatalf("blob.go: the fields of Counts are %v and this test's table has rows for %v: every field of a snapshot has one row that names its counter", snapshotFields, rows)
+	}
+	if rows := slices.Sorted(maps.Values(belongs)); !slices.Equal(rows, slices.Sorted(slices.Values(counters))) {
+		t.Fatalf("blob.go: the counters are %v and this test's table names %v: every counter is the counter of one field of a snapshot", counters, rows)
 	}
 
 	const shape = "the body of Counts must be: s := Counts{Field: c.counts.counter.Load(), ...}; any number of s.Field = c.counts.counter.Load(); return s"
@@ -676,7 +706,10 @@ func TestCountsLoadsRequestsLast(t *testing.T) {
 		}
 		return counter.Sel.Name
 	}
-	type set struct{ field, counter string }
+	type set struct {
+		field, counter string
+		at             token.Pos
+	}
 	var sets []set
 	stmts := body.List
 	if len(stmts) < 2 {
@@ -706,7 +739,7 @@ func TestCountsLoadsRequestsLast(t *testing.T) {
 		if !ok {
 			refuse(kv, "the Counts literal has an element without a field name")
 		}
-		sets = append(sets, set{key.Name, load(kv.Value)})
+		sets = append(sets, set{key.Name, load(kv.Value), kv.Pos()})
 	}
 	for _, stmt := range stmts[1 : len(stmts)-1] {
 		as, ok := stmt.(*ast.AssignStmt)
@@ -720,7 +753,7 @@ func TestCountsLoadsRequestsLast(t *testing.T) {
 		if x, ok := sel.X.(*ast.Ident); !ok || x.Name != snapshot.Name {
 			refuse(stmt, "a statement between the literal and the return is not one assignment to one snapshot field")
 		}
-		sets = append(sets, set{sel.Sel.Name, load(as.Rhs[0])})
+		sets = append(sets, set{sel.Sel.Name, load(as.Rhs[0]), as.Pos()})
 	}
 	ret, ok := stmts[len(stmts)-1].(*ast.ReturnStmt)
 	if !ok || len(ret.Results) != 1 {
@@ -739,6 +772,11 @@ func TestCountsLoadsRequestsLast(t *testing.T) {
 	}
 	if distinct := slices.Compact(slices.Sorted(slices.Values(fields))); len(distinct) != len(fields) {
 		t.Fatalf("Counts sets the snapshot fields %v: every field is set exactly once", fields)
+	}
+	for _, s := range sets {
+		if counter, ok := belongs[s.field]; !ok || counter != s.counter {
+			t.Fatalf("%s: Counts sets %s from the counter %s; its counter is %q: a field set from another field's counter makes a snapshot count one thing as another", fset.Position(s.at), s.field, s.counter, counter)
+		}
 	}
 	if last := sets[len(sets)-1]; last.counter != "requests" || last.field != "Requests" {
 		t.Fatalf("Counts loads %q into %s last (its loads in order: %v): the last load must be the one of requests into Requests, so no snapshot shows more failed requests than started ones", last.counter, last.field, loaded)
