@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -998,5 +999,338 @@ func TestAttemptBoundEndsAWriteThePeerNeverReads(t *testing.T) {
 	}
 	if got := n.getConn.Load(); got != 1 {
 		t.Errorf("attempts = %d, want 1", got)
+	}
+}
+
+// TestResponseWithAnErrorIsTheStoresAnswer pins that a read whose Do returns a
+// response together with an error is not tried again. net/http does that when
+// it gives up on a redirect loop (after ten redirects): the store has answered,
+// so the read makes the requests of one attempt and not three times as many,
+// and fails with the error it failed with before the client made attempts.
+func TestResponseWithAnErrorIsTheStoresAnswer(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, method, key string
+		query             string // the listing's canonical query, "" for an object
+		call              func(context.Context, *blob.Client) error
+	}{
+		{"get", http.MethodGet, "k", "", func(ctx context.Context, c *blob.Client) error {
+			_, _, err := c.Get(ctx, "k")
+			return err
+		}},
+		{"head", http.MethodHead, "k", "", func(ctx context.Context, c *blob.Client) error {
+			resp, err := c.DoForTest(ctx, http.MethodHead, "k", nil)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			return err
+		}},
+		{"list", http.MethodGet, "", "list-type=2&prefix=p%2F", func(ctx context.Context, c *blob.Client) error {
+			_, err := c.List(ctx, "p/")
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Redirect(w, r, r.URL.RequestURI(), http.StatusFound) // to itself, for ever
+			}))
+			t.Cleanup(srv.Close)
+			target := srv.URL + "/b"
+			if tc.key != "" {
+				target += "/" + tc.key
+			}
+			if tc.query != "" {
+				target += "?" + tc.query
+			}
+			c := newTestClient(t, srv.URL, blob.Config{RetryPause: shortPause})
+
+			// One attempt: the client's own HTTP client, called once.
+			req, err := http.NewRequestWithContext(context.Background(), tc.method, target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, oneErr := blob.ConfigForTest(c).HTTPClient.Do(req)
+			if oneErr == nil || resp == nil {
+				t.Fatalf("one attempt = %v, %v; want a response with an error (a redirect loop)", resp, oneErr)
+			}
+			oneAttempt := requests.Swap(0)
+			if oneAttempt < 2 {
+				t.Fatalf("one attempt made %d requests; want a redirect loop", oneAttempt)
+			}
+
+			err = tc.call(context.Background(), c)
+			if got := requests.Load(); got != oneAttempt {
+				t.Errorf("the store saw %d requests, want %d (one attempt's): a response with an error is an answer", got, oneAttempt)
+			}
+			var urlErr *url.Error
+			if !errors.As(err, &urlErr) || urlErr.Err == nil || urlErr.Err.Error() != "stopped after 10 redirects" {
+				t.Fatalf("error = %v, want net/http's redirect-loop error", err)
+			}
+			if want := "blob: " + strings.ToLower(tc.method) + " " + tc.key + ": " + oneErr.Error(); err.Error() != want {
+				t.Errorf("error = %q, want %q: the error of one attempt, as before", err, want)
+			}
+		})
+	}
+}
+
+// TestAttemptBoundEndsAtTheResponseHeader pins that the attempt bound stops
+// once the response header has arrived: a body that arrives slowly but
+// steadily for several times the bound is read whole, for an object and for a
+// listing.
+func TestAttemptBoundEndsAtTheResponseHeader(t *testing.T) {
+	t.Parallel()
+	const (
+		bound  = 200 * time.Millisecond
+		pieces = 10
+		gap    = 70 * time.Millisecond // the body takes 700 ms, three and a half bounds
+	)
+	object := "0123456789abcdefghijklmnopqrstuvwxyz"
+	listing := listPageXML([]testListedObject{{key: "p/1", etag: "e1", size: "2"}, {key: "p/2", etag: "e2", size: "2"}}, false, "")
+	cases := []struct {
+		name, body, want string
+		call             func(context.Context, *blob.Client) (string, error)
+	}{
+		{"get", object, object, func(ctx context.Context, c *blob.Client) (string, error) {
+			data, _, err := c.Get(ctx, "k")
+			return string(data), err
+		}},
+		{"list", listing, "p/1,p/2", func(ctx context.Context, c *blob.Client) (string, error) {
+			keys, err := c.List(ctx, "p/")
+			return strings.Join(keys, ","), err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("ETag", `"e1"`)
+				w.Header().Set("Content-Type", "application/xml")
+				w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)))
+				w.WriteHeader(http.StatusOK)
+				flusher := w.(http.Flusher)
+				flusher.Flush() // the header now; the body piece by piece
+				size := (len(tc.body) + pieces - 1) / pieces
+				for rest := tc.body; rest != ""; {
+					select {
+					case <-time.After(gap):
+					case <-r.Context().Done():
+						return
+					}
+					piece := rest[:min(size, len(rest))]
+					rest = rest[len(piece):]
+					_, _ = io.WriteString(w, piece)
+					flusher.Flush()
+				}
+			}))
+			t.Cleanup(srv.Close)
+			c := newTestClient(t, srv.URL, blob.Config{AttemptTimeout: bound, RetryPause: shortPause})
+
+			start := time.Now()
+			got, err := tc.call(context.Background(), c)
+			took := time.Since(start)
+			if err != nil || got != tc.want {
+				t.Fatalf("%s = %q, %v after %s; want %q read whole: the attempt bound (%s) must stop at the response header", tc.name, got, err, took, tc.want, bound)
+			}
+			if took < 3*bound {
+				t.Fatalf("the body arrived in %s, not over several attempt bounds (%s)", took, bound)
+			}
+		})
+	}
+}
+
+// contextRecorder is a RoundTripper that keeps the context of every request it
+// is given before passing the request on.
+type contextRecorder struct {
+	next http.RoundTripper
+	mu   sync.Mutex
+	ctxs []context.Context
+}
+
+func (r *contextRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	r.ctxs = append(r.ctxs, req.Context())
+	r.mu.Unlock()
+	return r.next.RoundTrip(req)
+}
+
+func (r *contextRecorder) recorded() []context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]context.Context(nil), r.ctxs...)
+}
+
+// TestClosingTheBodyEndsTheAttemptContext pins that an answered attempt's
+// context lives on while the caller reads the body, and ends when the caller
+// closes it, not later with the caller's own context.
+func TestClosingTheBodyEndsTheAttemptContext(t *testing.T) {
+	t.Parallel()
+	store := &fakeStore{}
+	srv, _ := serve(t, store, holdNone, false)
+	caller, cancel := context.WithTimeout(context.Background(), callerDeadline)
+	t.Cleanup(cancel)
+
+	t.Run("response", func(t *testing.T) {
+		c := newTestClient(t, srv.URL, blob.Config{})
+		resp, err := c.DoForTest(caller, http.MethodGet, "k", nil)
+		if err != nil {
+			t.Fatalf("DoForTest: %v", err)
+		}
+		attempt := resp.Request.Context()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil || string(data) != "v1" {
+			t.Fatalf("body = %q, %v", data, err)
+		}
+		if err := attempt.Err(); err != nil {
+			t.Fatalf("the attempt's context ended before the body was closed: %v", err)
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := attempt.Err(); !errors.Is(err, context.Canceled) {
+			t.Errorf("after Close the attempt's context = %v, want ended (context canceled)", err)
+		}
+		if err := caller.Err(); err != nil {
+			t.Fatalf("the caller's context ended: %v", err)
+		}
+	})
+
+	calls := []struct {
+		name string
+		call func(context.Context, *blob.Client) error
+	}{
+		{"get", func(ctx context.Context, c *blob.Client) error { _, _, err := c.Get(ctx, "k"); return err }},
+		{"put", func(ctx context.Context, c *blob.Client) error {
+			_, err := c.Put(ctx, "k", payload, blob.Cond{})
+			return err
+		}},
+		{"list", func(ctx context.Context, c *blob.Client) error { _, err := c.List(ctx, "p/"); return err }},
+	}
+	for _, tc := range calls {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &contextRecorder{next: &http.Transport{}}
+			c := newTestClient(t, srv.URL, blob.Config{HTTPClient: &http.Client{Transport: rec}})
+			if err := tc.call(caller, c); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			ctxs := rec.recorded()
+			if len(ctxs) != 1 {
+				t.Fatalf("%s made %d attempts, want 1", tc.name, len(ctxs))
+			}
+			if err := ctxs[0].Err(); !errors.Is(err, context.Canceled) {
+				t.Errorf("after %s returned its attempt's context = %v, want ended (context canceled)", tc.name, err)
+			}
+			if err := caller.Err(); err != nil {
+				t.Fatalf("the caller's context ended: %v", err)
+			}
+		})
+	}
+}
+
+// TestOwnDialerIsBoundedByDialTimeout pins, on every platform, that the dialer
+// of the client's own transport is bounded by the resolved DialTimeout. The
+// Linux-only TestDialThatIsNeverAnsweredEndsAtDialTimeout shows the transport
+// dials with it.
+func TestOwnDialerIsBoundedByDialTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		set, want time.Duration
+	}{
+		{"default", 0, blob.DefaultDialTimeout},
+		{"configured", 250 * time.Millisecond, 250 * time.Millisecond},
+	} {
+		c := newTestClient(t, "http://127.0.0.1:1", blob.Config{DialTimeout: tc.set})
+		if got := blob.DialerForTest(c).Timeout; got != tc.want {
+			t.Errorf("%s: the own transport's dialer has Timeout %s, want %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestIdlePoolKeepsAConnectionPerConcurrentRequest pins the idle pool's size:
+// after sixteen concurrent requests, sixteen more concurrent requests reuse
+// those connections and the server accepts no new one.
+func TestIdlePoolKeepsAConnectionPerConcurrentRequest(t *testing.T) {
+	t.Parallel()
+	const wave = 16
+	var (
+		accepted atomic.Int32
+		mu       sync.Mutex
+		arrived  int
+	)
+	waves := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		arrived++
+		n := arrived
+		mu.Unlock()
+		gate := waves[min((n-1)/wave, 1)]
+		if n%wave == 0 {
+			close(gate) // every request of this wave holds a connection now
+		}
+		select {
+		case <-gate:
+		case <-time.After(arrivalWait):
+			http.Error(w, "the wave never filled", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("ETag", `"e1"`)
+		_, _ = io.WriteString(w, "v1")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	c := newTestClient(t, srv.URL, blob.Config{RetryPause: shortPause})
+
+	// The transport puts a connection back into the pool after the caller has
+	// its body; the second wave starts once all sixteen are back (or refused).
+	var returned atomic.Int32
+	allReturned := make(chan struct{})
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		PutIdleConn: func(error) {
+			if returned.Add(1) == wave {
+				close(allReturned)
+			}
+		},
+	})
+	runWave := func(which int) {
+		errs := make([]error, wave)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Go(func() {
+				data, _, err := c.Get(ctx, "k")
+				if err == nil && string(data) != "v1" {
+					err = fmt.Errorf("data %q", data)
+				}
+				errs[i] = err
+			})
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("wave %d, request %d: %v", which, i+1, err)
+			}
+		}
+	}
+
+	runWave(1)
+	if got := accepted.Load(); got != wave {
+		t.Fatalf("the first wave of %d concurrent requests opened %d connections, want %d", wave, got, wave)
+	}
+	select {
+	case <-allReturned:
+	case <-time.After(arrivalWait):
+		t.Fatalf("%d of %d connections came back to the transport", returned.Load(), wave)
+	}
+	runWave(2)
+	if got := accepted.Load(); got != wave {
+		t.Errorf("after a second wave of %d concurrent requests the server accepted %d connections in all, want %d: the idle pool must keep one per concurrent request", wave, got, wave)
 	}
 }

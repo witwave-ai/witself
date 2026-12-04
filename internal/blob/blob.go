@@ -197,7 +197,7 @@ func durationOrDefault(d, def time.Duration) time.Duration {
 // HTTP/1 as the transport's only protocol, so no "h2" is offered in the TLS
 // handshake and concurrent requests never share one connection.
 func newTransport(cfg Config) *http.Transport {
-	dialer := &net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}
+	dialer := newDialer(cfg)
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	return &http.Transport{
@@ -210,6 +210,14 @@ func newTransport(cfg Config) *http.Transport {
 		MaxIdleConnsPerHost:   defaultMaxIdleConnsPerHost,
 		Protocols:             protocols,
 	}
+}
+
+// newDialer builds the dialer of the client's own transport. Its Timeout,
+// DialTimeout, bounds name resolution plus the TCP connect of a new
+// connection, so a dial that is never answered ends well inside the attempt
+// bound and, the request known not to have been sent, is tried again.
+func newDialer(cfg Config) *net.Dialer {
+	return &net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}
 }
 
 // Get fetches the object and its ETag. ErrNotFound for missing keys.

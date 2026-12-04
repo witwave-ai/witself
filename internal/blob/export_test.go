@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"net/http"
 )
 
@@ -20,6 +21,12 @@ func (c *Client) DoForTest(ctx context.Context, method, key string, body []byte)
 // ConfigForTest returns the client's configuration with every default applied.
 func ConfigForTest(c *Client) Config {
 	return c.cfg
+}
+
+// DialerForTest returns a dialer built as the one whose DialContext the
+// client's own transport dials with, from the client's resolved configuration.
+func DialerForTest(c *Client) *net.Dialer {
+	return newDialer(c.cfg)
 }
 
 // TrustForTest makes the client's own transport trust pool's certificates. It
