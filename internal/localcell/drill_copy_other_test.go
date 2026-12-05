@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"testing"
 )
 
@@ -36,4 +37,21 @@ func TestDrillCopyOtherPlatform(t *testing.T) {
 	drillAssert(t, err == nil, "unsupported fixture listing failed")
 	drillAssert(t, len(names) == 0, "unsupported adapter wrote a fixture name")
 	t.Log("copy refused before writes")
+}
+
+// The copy's admission outside Linux and Windows: it refuses unsupported_fs with the fixed text and no cause,
+// returns no held state and leaves the cell's tree as it was (macOS and every other system).
+func TestDrillCopyAdmissionOther(t *testing.T) {
+	v := newCheckpointVerifyCase(t, false)
+	before := checkpointTreeState(t, v.c)
+	state, err := v.c.admitDrillCopy(t.Context(), "drill_aaaaaaaaaaaaaaaa", v.id, "op_copy", 1)
+	if state != nil {
+		_ = state.close()
+	}
+	drillAssert(t, state == nil, "the admission returned held state outside its platforms")
+	var refusal drillCopyError
+	drillAssert(t, errors.As(err, &refusal), "the admission returned no copy refusal outside its platforms")
+	drillAssert(t, refusal.reason == "unsupported_fs", "the admission refused at another step outside its platforms")
+	drillAssert(t, err.Error() == "drill copy refused" && errors.Unwrap(err) == nil, "the admission's refusal has another text or a cause outside its platforms")
+	drillAssert(t, reflect.DeepEqual(before, checkpointTreeState(t, v.c)), "the admission changed the cell's tree outside its platforms")
 }
