@@ -22,7 +22,7 @@ const (
 	referencesAtTail     = "\tf, err := openRegularWriter(ctx, c.path(\"journal\", \"operations.jsonl\"), os.O_WRONLY, 0, torn, torn)\n"
 	referencesAtVars     = "var (\n"
 	referencesAtIdentity = "func processIdentity("
-	referencesAtVerify   = "\tvar data []byte\n\tvar oversized bool\n"
+	referencesAtVerify   = "func verifyCheckpointDocuments(ctx context.Context, budget *checkpointRetryBudget, ops checkpointOperations, dir, id string) (checkpointWitness, checkpointInventory, error) {\n"
 	referencesAtManifest = "\tif err := c.reinstallBoundary(\"operation_manifest\"); err != nil {\n\t\treturn err\n\t}\n"
 	referencesAtDrill    = "\tdefer func() { _ = drill.Close() }()\n"
 	referencesAtControl  = "func startServiceControlServer("
@@ -208,6 +208,9 @@ var packageReferencesRows = []struct {
 		[]string{"ref:drill_copy_windows.go:drillCopyOpen:github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter"}},
 	{"copy_second_metadata", [][4]string{{"drill_copy_linux.go", "before", "\t\tfd, err := unix.Openat", "\t\t_, _ = unix.Openat(dir, last, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)\n"}},
 		[]string{"ref:drill_copy_linux.go:drillCopyOpen:golang.org/x/sys/unix.Openat"}},
+	{"copy_joined_kept", [][4]string{{drillAdmissionFile, "before", drillAdmissionAnchor, "func zzCopyProbe(c *Cell, name string) { _, _ = os.Open(c.recoveryDir() + name) }\n"}}, []string{"ref:drill_copy_admission.go:zzCopyProbe:os.Open"}},
+	{"copy_live_custody", [][4]string{{drillAdmissionFile, "before", drillAdmissionAnchor, "func zzCopyProbe(ctx context.Context, c *Cell) { p, _ := c.credentialPath(credentialBootstrap); _, _ = openPrivateReader(ctx, p) }\n"}}, []string{"ref:drill_copy_admission.go:zzCopyProbe:openPrivateReader"}},
+	{"copy_extra_witness", [][4]string{{drillAdmissionFile, "before", drillAdmissionAnchor, "func zzCopyProbe(ops checkpointOperations) { _, _ = ops.open(checkpointWitnessName) }\n"}}, []string{"ref:drill_copy_admission.go:zzCopyProbe:openPrivateReader"}},
 	{"copy_writer_value", [][4]string{{"drill_copy_windows.go", "before", "func drillCopySingleLink", "var copyWriter = runtimeconfig.WindowsPrivateBeneathWriter\n\n"}},
 		[]string{"ref:drill_copy_windows.go:copyWriter:github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter"}},
 	{"armed_listener_close", [][4]string{{"service_control_unix.go", "after", "\tlistener, err := net.ListenUnix(\"unix\", &net.UnixAddr{Name: path, Net: \"unix\"})\n\tif err != nil {\n\t\treturn nil, errors.New(\"localcell: service_control_unavailable\")\n\t}\n", "\t_ = listener.Close()\n"}},

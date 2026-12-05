@@ -64,15 +64,23 @@ func credentialRole(purpose credentialPurpose) (string, error) {
 	}
 }
 
-func (c *Cell) credentialPath(purpose credentialPurpose) (string, error) {
+func credentialPathParts(purpose credentialPurpose) ([]string, error) {
 	role, err := credentialRole(purpose)
+	if err != nil {
+		return nil, err
+	}
+	if purpose == credentialBootstrap {
+		return []string{"run", "postgres.password"}, nil
+	}
+	return []string{"run", "credentials", role}, nil
+}
+
+func (c *Cell) credentialPath(purpose credentialPurpose) (string, error) {
+	parts, err := credentialPathParts(purpose)
 	if err != nil {
 		return "", err
 	}
-	if purpose == credentialBootstrap {
-		return c.path("run", "postgres.password"), nil
-	}
-	return c.path("run", "credentials", role), nil
+	return c.path(parts...), nil
 }
 
 func (c *Cell) credentialPassword(ctx context.Context, m *Manifest, purpose credentialPurpose) (string, error) {

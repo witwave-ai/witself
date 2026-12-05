@@ -25,7 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
-	"drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
+	drillAdmissionFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -723,6 +723,68 @@ var checkpointSystemSelectors = map[string][]string{"checkpoint_unix.go": {"sysc
 	"checkpoint_tree_unix.go": {"unix.EINVAL", "unix.Stat_t", "unix.Fstatat", "unix.AT_SYMLINK_NOFOLLOW", "unix.S_IFMT", "unix.S_IFDIR", "unix.Unlinkat", "unix.AT_REMOVEDIR",
 		"unix.Close", "unix.ELOOP", "unix.ENOENT", "unix.ENOTDIR", "unix.ENOTEMPTY", "unix.EXDEV", "unix.F_DUPFD_CLOEXEC", "unix.FcntlInt", "unix.Fstat", "unix.S_IFREG"}}
 
+const drillAdmissionFile, drillAdmissionAnchor = "drill_copy_admission.go", "func drillCopyNamedReader("
+
+var drillAdmissionCalls = map[string][]string{
+	"admitDrillCopy": {
+		"c.validateRecovery()", "readManifest(ctx, c.cfg.Root)", "c.openDrillCopyRecovery()", "c.checkpointOps(ctx)",
+		"drillValidID(drillID)", "drillValidID(strings.ToLower(name))", "drillValidCheckpointID(checkpointID)", "drillValidOperationID(op)", "drillParseRecord(data)",
+		`ops.beforeStep("copy_source", "")`, "drillRootNames(recovery)", "drillRootNames(drill)", "drillReserveRoot(recovery, checkpointID)", "drillReserveRoot(recovery, drillID)", "drillReserveRoot(drill, drillReserveClone)",
+		"drillCopyOpenRetry(ctx, drill, drillRootRecordName, false, budget, ops)", "drillCopySingleLink(s.recordFile)", "drillCopyOpenRetry(ctx, drill, drillReserveAllowance, false, budget, ops)",
+		"verifyCheckpointDocumentsFrom(ctx, checkpointID, read)", "checkpointVerifyShape(inventory, witness, budget)",
+		"drillCopyReadManifest(ctx, read, inventory.Entries[manifestEntry], witness)", "drillCopyCheckTree(ctx, source, planned, true)", "drillCopyCheckTree(ctx, clone, planned, false)",
+	},
+	"openDrillCopyRecovery":    {`os.OpenRoot(c.recoveryDir() + drillRootHere)`, `recovery.Open(".")`, "c.drillCopyRecoveryStill(held)"},
+	"drillCopyRecoveryStill":   {"os.Lstat(c.recoveryDir())", "drillReserveSame(held, named, err)"},
+	"drillCopyRootStill":       {"drillPlatformOpen(parent, name, true)", `root.Stat(".")`, "drillReserveSame(named, info, err)"},
+	"drillCopyCheckTree":       {"drillReserveRoot(root, name)", "drillRootNames(dir)"},
+	"drillCopyCheckFile":       {"f.Stat()", "drillCopySingleLink(f)", "drillPlatformVerify(f, uint64(size))"},
+	"drillCopyNamedReader":     {"drillCopyOpen(ctx, source, name, false)", "checkpointVerifyRead(ctx, budget, ops, name, consume)"},
+	"drillCopyOpenRetry":       {"retryCheckpointStep(ctx, budget, ops, (func() (err error) literal))", "drillCopyOpen(ctx, root, name, write)"},
+	"drillCopyReadManifest":    {`read("manifest.json", consume)`, "checkpointDecodeManifest(io.TeeReader(limited, hash))", "checkpointManifestMatches(manifest, witness)"},
+	"drillCopyInventoryTree":   {"credentialPathParts(purpose)", "validatePrincipalLayout(&manifest)"},
+	"drillCopyCheckAllocation": {"drillCopyOpenRetry(ctx, root, name, false, budget, ops)"},
+	"drillCopyDigest":          {"checkpointHash(reader)"},
+	"drillCopyFailure":         {"drillReserveReason(err, reason)"},
+}
+
+func drillAdmissionPins(name string, file *ast.File, failures map[string]bool) map[ast.Node]bool {
+	pinned := map[ast.Node]bool{}
+	owners := drillAdmissionCalls
+	if name == "checkpoint_verify.go" {
+		owners = map[string][]string{"checkpointVerifyNamedReader": {"checkpointVerifyRead(ctx, budget, ops, filepath.Join(dir, name), consume)"},
+			"verifyCheckpointDocuments": {"checkpointVerifyNamedReader(ctx, budget, ops, dir)", "verifyCheckpointDocumentsFrom(ctx, id, checkpointVerifyNamedReader(ctx, budget, ops, dir))"},
+			"verifyCheckpoint":          {"checkpointDecodeManifest(r)", "checkpointManifestMatches(manifest, witness)"},
+			"Read":                      {"r.reader.Read(p)"}, "Seek": {"r.reader.Seek(offset, whence)"}}
+	} else if name != drillAdmissionFile {
+		return pinned
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		want := owners[fn.Name.Name]
+		seen := map[string]int{}
+		for node := range ast.Preorder(fn.Body) {
+			if call, ok := node.(*ast.CallExpr); ok {
+				text := types.ExprString(call)
+				seen[text]++
+				if slices.Contains(want, text) && seen[text] == 1 {
+					pinned[call.Fun] = true
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+						pinned[sel.Sel] = true
+					}
+				}
+			}
+		}
+		for _, text := range want {
+			failures["drill_admission_call:"+name+":"+fn.Name.Name+":"+text] = seen[text] != 1
+		}
+	}
+	return pinned
+}
+
 // drillCopyCalls grants calls by file, enclosing declaration and exact text.
 var drillCopyCalls = map[string]map[string]map[string]int{
 	"drill_copy_linux.go": {
@@ -885,7 +947,7 @@ func drillReserveFileTail(file *ast.File, source string, n int) (tail []string) 
 }
 
 // drillRootShared are the drill_root.go declarations another checkpoint file may name.
-var drillRootShared = map[string][]string{"drill_storage.go": {"drillRootHere", "drillRootNames"},
+var drillRootShared = map[string][]string{drillAdmissionFile: {"drillRootHere", "drillRootNames", "drillRootRecordName"}, "drill_storage.go": {"drillRootHere", "drillRootNames"},
 	"drill_reserve.go": {"drillRootHere", "drillRootNames", "drillRootRecordName", "drillRootStage", "drillRootSync", "deleteDrillLocked"}}
 
 // (d) no drill storage file selects a drillStorageWrites name, called or not, but
@@ -983,7 +1045,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 			case *ast.CallExpr:
 				text := types.ExprString(node)
 				opens[node.Fun] = opens[node.Fun] || name == "checkpoint_unix.go" && text == `os.OpenRoot(c.path("pg") + checkpointRootHere)` || rootFile && text == "os.OpenRoot(c.recoveryDir() + checkpointRootHere)" ||
-					(name == "drill_storage.go" || name == "drill_reserve.go") && text == "os.OpenRoot(c.recoveryDir() + drillRootHere)"
+					(name == "drill_storage.go" || name == "drill_reserve.go" || name == drillAdmissionFile) && text == "os.OpenRoot(c.recoveryDir() + drillRootHere)"
 				reserved[node.Fun] = drillReserveCalls[name][text] != 0 // a listed call marks its function for (d)
 				for _, calls := range drillCopyCalls[name] {
 					reserved[node.Fun] = reserved[node.Fun] || calls[text] != 0
@@ -1025,7 +1087,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 		})
 		for _, identifier := range []string{"recovery", "checkpoint"} {
 			failures["checkpoint_root_uses:"+name+":"+identifier] = !rootFile && uses[identifier] != map[string]int{"checkpoint_tree_unix.go:recovery": 36,
-				"checkpoint_tree_windows.go:recovery": 5, "checkpoint_tree_windows.go:checkpoint": 5}[name+":"+identifier] // (g)
+				drillAdmissionFile + ":recovery": 14, "checkpoint_tree_windows.go:recovery": 5, "checkpoint_tree_windows.go:checkpoint": 5}[name+":"+identifier] // (g)
 		}
 	}
 	for _, text := range slices.Concat(slices.Collect(maps.Keys(counted)), slices.Collect(maps.Keys(checkpointRootCalls))) {
@@ -1221,13 +1283,14 @@ func checkpointSourceContract(sources map[string]string) []string {
 	}
 	documentReads := map[string]int{}
 	wantedReads := map[string]int{"witness_read:checkpoint.go:checkpointComplete": 1,
-		"witness_read:checkpoint_verify.go:verifyCheckpointDocuments": 1, "inventory_read:checkpoint_verify.go:verifyCheckpointDocuments": 1}
+		"witness_read:checkpoint_verify.go:verifyCheckpointDocumentsFrom": 1, "inventory_read:checkpoint_verify.go:verifyCheckpointDocumentsFrom": 1}
 	documentReferences, verifierNames, bypasses := map[string]int{}, map[string]int{}, map[string]int{}
 	wantedReferences := map[string]int{
 		"checkpointWitnessName:checkpoint.go:witnessCheckpoint": 1, "checkpointWitnessName:checkpoint_root_windows.go:discardOwnCheckpoint": 1, "checkpointWitnessName:checkpoint_tree_unix.go:discard": 1,
 		"checkpointWitnessName:checkpoint_root_windows.go:unsealCheckpointHeld": 1, "checkpointWitnessName:checkpoint_tree_unix.go:unseal": 1, "checkpointWitnessName:checkpoint.go:checkpointComplete": 1, "checkpointWitnessName:checkpoint_tree_unix.go:witness": 2,
-		"checkpointInventoryName:checkpoint.go:inventoryCheckpoint":            1,
-		"checkpointWitnessName:checkpoint_verify.go:verifyCheckpointDocuments": 1, "checkpointInventoryName:checkpoint_verify.go:verifyCheckpointDocuments": 1,
+		"checkpointInventoryName:checkpoint.go:inventoryCheckpoint":                1,
+		"checkpointWitnessName:checkpoint_verify.go:verifyCheckpointDocumentsFrom": 1, "checkpointInventoryName:checkpoint_verify.go:verifyCheckpointDocumentsFrom": 1,
+		"checkpointWitnessName:drill_copy_admission.go:drillCopyCheckTree": 1, "checkpointInventoryName:drill_copy_admission.go:drillCopyCheckTree": 1,
 		"checkpointWitnessName:checkpoint_verify.go:checkpointVerifyPath": 1, "checkpointInventoryName:checkpoint_verify.go:checkpointVerifyPath": 1,
 		"checkpointWitnessName:checkpoint_verify.go:checkpointVerifyTree": 1, "checkpointInventoryName:checkpoint_verify.go:checkpointVerifyTree": 1,
 	}
@@ -1239,6 +1302,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 	for name, file := range parsed {
 		checkpointFile := slices.Contains(checkpointFiles, name)
 		values, read := checkpointAssignments(file), map[ast.Node]bool{}
+		admission := drillAdmissionPins(name, file, failures)
 		receivers, deferred := map[any]bool{}, map[ast.Node]bool{}
 		if name == "drill_root.go" {
 			receivers, deferred = drillRootReceivers(file, values)
@@ -1345,7 +1409,8 @@ func checkpointSourceContract(sources map[string]string) []string {
 				}
 				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] != "" {
 					origin := declared[identifier.Name]
-					if drillCopyCalls[origin] != nil && drillCopyCalls[name] == nil {
+					copyCapability := name == drillAdmissionFile && owner == "admitDrillCopy" && identifier.Name == "drillCopySupported"
+					if drillCopyCalls[origin] != nil && drillCopyCalls[name] == nil && !admission[node] && !copyCapability {
 						failures["drill_copy_reference:"+name+":"+identifier.Name] = true
 					}
 					if checkpointFile && name != "drill_root.go" && origin == "drill_root.go" && !slices.Contains(drillRootShared[name], identifier.Name) {
@@ -1357,9 +1422,13 @@ func checkpointSourceContract(sources map[string]string) []string {
 					// The reservation is dark: no production file outside it names its declarations (N10).
 					copyWalk := owner == "drillCopyOpen" && (name == "drill_copy_linux.go" && identifier.Name == "drillPlatformAt" ||
 						name == "drill_copy_windows.go" && identifier.Name == "drillPlatformOpen")
-					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && !copyWalk {
+					slotName := name == drillAdmissionFile && slices.Contains([]string{"drillReserveClone", "drillReserveAllowance"}, identifier.Name)
+					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && !copyWalk && !admission[node] && !slotName {
 						failures["drill_reserve_reference:"+name+":"+identifier.Name] = true
 					}
+				}
+				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] == drillAdmissionFile && name != drillAdmissionFile {
+					failures["drill_admission_caller:"+name+":"+identifier.Name] = true
 				}
 				if identifier, ok := node.(*ast.Ident); ok && !checkpointFile && declared[identifier.Name] != "" {
 					// (f) exact references from inspection, test hooks and dark journal repair.
@@ -1518,7 +1587,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 				}
 				// (g) exact document reader inventories, including repeated reads
 				// within an otherwise permitted owner and local path aliases.
-				if slices.Contains([]string{"readJSON", "openRegular", "openPrivateFile", "readPrivateFile", "readPostgresFile", "os.ReadFile", "os.Open", "ops.open", "checkpointVerifyRead"}, function) {
+				if name == "checkpoint_verify.go" && owner == "verifyCheckpointDocumentsFrom" && function == "read" || slices.Contains([]string{"readJSON", "openRegular", "openPrivateFile", "readPrivateFile", "readPostgresFile", "os.ReadFile", "os.Open", "ops.open", "checkpointVerifyRead"}, function) {
 					argument := 0
 					switch function {
 					case "checkpointVerifyRead":
@@ -1537,7 +1606,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 				}
 				cellRootOpen := name == "checkpoint.go" && owner == "recoveryAbsent" && types.ExprString(call) == "os.OpenRoot(c.cfg.Root + checkpointRootHere)"
 				if slices.Contains(checkpointForbiddenOS, function) || (function == "os.OpenRoot" && name != "checkpoint_unix.go" && name != "drill_root.go" && name != "checkpoint_root.go" &&
-					name != "drill_storage.go" && name != "drill_reserve.go" && !cellRootOpen) {
+					name != "drill_storage.go" && name != "drill_reserve.go" && !cellRootOpen && !admission[call.Fun]) {
 					failures["forbidden_call:"+name+":"+function] = true
 				}
 				// (e) a root open is read-only; the PGDATA source's in checkpoint_unix.go
@@ -1655,6 +1724,9 @@ func checkpointSourceContract(sources map[string]string) []string {
 		!slices.Equal(drillReserveFileTail(parsed["drill_reserve.go"], sources["drill_reserve.go"], len(drillReserveFileProof)), drillReserveFileProof)
 	failures["journal_create_count"], failures["witness_name_spelling"], failures["inspect_summaries"] = journalCreates != 1, witnessSpellings != 1, inspectSummaries != 1
 	failures["checkpoint_tree_listed_seam"] = !listedUninitialized || listedReferences != 3
+	failures["drill_admission_held_opener"] = strings.Count(sources[drillAdmissionFile], "ops.open = func(name string) (*os.File, error) { return drillCopyOpen(ctx, source, name, false) }") != 1
+	failures["drill_admission_manifest_digest"] = strings.Count(sources[drillAdmissionFile], "hex.EncodeToString(hash.Sum(nil)) != entry.SHA256") != 1
+	failures["drill_admission_witness_guard"] = strings.Count(sources[drillAdmissionFile], "if err != nil || checkpointVerifyShape(inventory, witness, budget) != nil {") != 1
 	checkpointDrillCopyContract(parsed, sources, failures)
 	checkpointHeldContract(parsed, failures)
 	checkpointWaitingContract(parsed, failures)
@@ -1690,6 +1762,14 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const reserveSame = "// drillReserveSame reports"
 	const createCall = "unix.Openat(dir, last, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)"
 	mutations := []mutation{
+		{"admission_third_open", drillAdmissionFile, drillAdmissionAnchor, "func copyProbe() { _, _ = drillCopyOpen(nil, nil, \"\", false) }\n" + drillAdmissionAnchor, "drill_copy_reference:drill_copy_admission.go:drillCopyOpen"},
+		{"admission_open_value", drillAdmissionFile, drillAdmissionAnchor, "var copyProbe = drillCopyOpen\n" + drillAdmissionAnchor, "drill_copy_reference:drill_copy_admission.go:drillCopyOpen"},
+		{"admission_external_open", "checkpoint.go", tail, "var copyProbe = drillCopyOpen\n" + tail, "drill_copy_reference:checkpoint.go:drillCopyOpen"},
+		{"admission_extra_witness", "checkpoint_verify.go", "func verifyCheckpointDocumentsFrom(", "func copyProbe(read checkpointNamedReader) { _ = read(checkpointWitnessName, nil) }\nfunc verifyCheckpointDocumentsFrom(", "document_reference:checkpointWitnessName:checkpoint_verify.go:copyProbe"},
+		{"admission_manifest_digest", drillAdmissionFile, "hex.EncodeToString(hash.Sum(nil)) != entry.SHA256", "false", "drill_admission_manifest_digest"},
+		{"admission_other_callback", drillAdmissionFile, "verifyCheckpointDocumentsFrom(ctx, checkpointID, read)", "verifyCheckpointDocumentsFrom(ctx, checkpointID, nil)", "drill_admission_call:drill_copy_admission.go:admitDrillCopy:verifyCheckpointDocumentsFrom(ctx, checkpointID, read)"},
+		{"admission_witness_fallback", drillAdmissionFile, "err != nil || checkpointVerifyShape", "err == nil || checkpointVerifyShape", "drill_admission_witness_guard"},
+
 		{"drill_copy_flags", "drill_copy_linux.go", drillCopyFlags, strings.Replace(drillCopyFlags, "unix.O_WRONLY", "unix.O_WRONLY | unix.O_TRUNC", 1), "drill_copy_flags"},
 		{"drill_copy_parent", "drill_copy_linux.go", "var parent unix.Stat_t", "dir = -1\n\t\tvar parent unix.Stat_t", "drill_copy_parent"},
 		{"drill_copy_value", "drill_copy_linux.go", "a, err := anchor.Stat()", "statAnchor := anchor.Stat\n\t\ta, err := statAnchor()", "drill_copy_value:drill_copy_linux.go:anchor.Stat"},

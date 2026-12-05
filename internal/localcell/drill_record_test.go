@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -485,13 +486,31 @@ func drillContract(sources map[string]string) string {
 			continue
 		}
 		found := false
+		pins := map[ast.Node]bool{}
+		if name == drillAdmissionFile {
+			const binding = `record.Binding != (drillBinding{InstallationID: witness.InstallationID, CheckpointID: witness.CheckpointID,
+		InventorySHA256: witness.InventorySHA256, LayoutVersion: witness.LayoutVersion, PrincipalLayoutVersion: witness.PrincipalLayoutVersion,
+		SchemaVersion: witness.SchemaVersion, PostgresMajor: witness.PostgresMajor})`
+			lf := strings.ReplaceAll(sources[name], "\r\n", "\n")
+			if strings.Count(lf, binding) != 1 || strings.Count(lf, "drillMaxBytes+1") != 1 {
+				return "references"
+			}
+			failures := map[string]bool{}
+			pins = drillAdmissionPins(name, other, failures)
+			for key, failed := range failures {
+				if failed && (strings.Contains(key, ":drillValid") || strings.Contains(key, ":drillParseRecord")) {
+					return "references"
+				}
+			}
+		}
 		ast.Inspect(other, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok && f.Scope.Objects[id.Name] != nil {
 				allowedRoot := name == "drill_root.go" && (id.Name == "drillParseRecord" || id.Name == "drillValidID" || id.Name == "drillMaxBytes" || id.Name == "drillRecord") ||
 					name == "drill_storage.go" && id.Name == "drillValidID" ||
 					name == "drill_reserve.go" && (id.Name == "drillRecord" || id.Name == "drillBinding" || id.Name == "drillFormat" || id.Name == "drillValidOperationID" ||
 						id.Name == "drillValidID" || id.Name == "drillParseRecord")
-				found = found || !allowedRoot
+				copyRecord := name == drillAdmissionFile && slices.Contains([]string{"drillRecord", "drillBinding", "drillMaxBytes"}, id.Name)
+				found = found || !allowedRoot && !pins[n] && !copyRecord
 			}
 			return true
 		})
