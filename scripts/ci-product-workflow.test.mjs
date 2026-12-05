@@ -2897,12 +2897,14 @@ const goFlagAllowList = [
 ];
 
 // The two names and the command are matched whole, in any case of the letters A to Z: a letter of any
-// script, a digit or "_" directly before or after makes another word. A line is lowered before it is matched
-// and not matched with the `i` flag, which together with `u` also takes "\u017f" for "s".
+// script, a combining mark, a digit or "_" directly before or after makes another word. Each letter is
+// written in its two ASCII forms and a line is matched as it stands. Lowering a line first turns "\u0130"
+// into "i" and a combining mark, which hid a letter that stood directly before a name, and the `i` flag
+// together with `u` takes "\u017f" for "s".
 const goFlagPatterns = [
-  ['GOFLAGS', /(?<![\p{L}\p{Nd}_])goflags(?![\p{L}\p{Nd}_])/u],
-  ['GOENV', /(?<![\p{L}\p{Nd}_])goenv(?![\p{L}\p{Nd}_])/u],
-  ['go env -w', /(?<![\p{L}\p{Nd}_])go[ \t]+env[ \t]+-w(?![\p{L}\p{Nd}_])/u],
+  ['GOFLAGS', /(?<![\p{L}\p{M}\p{Nd}_])[Gg][Oo][Ff][Ll][Aa][Gg][Ss](?![\p{L}\p{M}\p{Nd}_])/u],
+  ['GOENV', /(?<![\p{L}\p{M}\p{Nd}_])[Gg][Oo][Ee][Nn][Vv](?![\p{L}\p{M}\p{Nd}_])/u],
+  ['go env -w', /(?<![\p{L}\p{M}\p{Nd}_])[Gg][Oo][ \t]+[Ee][Nn][Vv][ \t]+-[Ww](?![\p{L}\p{M}\p{Nd}_])/u],
 ];
 
 function goFlagFindings(path, text, allowList = goFlagAllowList) {
@@ -2910,8 +2912,7 @@ function goFlagFindings(path, text, allowList = goFlagAllowList) {
     if (allowList.some(entry => entry.path === path &&
         (entry.line === null || entry.line === line))) return [];
 
-    const lowered = line.toLowerCase();
-    return goFlagPatterns.filter(([, pattern]) => pattern.test(lowered))
+    return goFlagPatterns.filter(([, pattern]) => pattern.test(line))
       .map(([kind]) => ({path, line: index + 1, kind}));
   });
 }
@@ -2920,67 +2921,117 @@ function goFlagReport(findings) {
   return findings.map(({path, line, kind}) => `${path}:${line}: ${kind}`).join('\n');
 }
 
-// Every regular file below the directories that hold what CI runs, at any depth, and the Makefile. A
-// directory named node_modules is not entered: it holds installed packages, not this repository's own
-// steps, and it exists only where someone has installed them.
-function goFlagScan(base) {
-  const directories = ['.github', 'scripts'];
-  const paths = ['Makefile'];
-  for (const directory of directories) {
-    for (const entry of readdirSync(join(base, directory), {withFileTypes: true})) {
-      const path = `${directory}/${entry.name}`;
-      if (entry.isDirectory() && entry.name !== 'node_modules') directories.push(path);
-      if (entry.isFile()) paths.push(path);
+// What is scanned is what git lists, tracked or staged, below the directories that hold what CI runs, and
+// the Makefile: the files a checkout has. A file that only one machine holds (installed packages, a
+// coverage profile, an editor's backup) is not read, and a new file is read once it is staged.
+function goFlagListed(base) {
+  return execFileSync('git', ['ls-files', '-z', '--', '.github', 'scripts', 'Makefile'], {cwd: base, encoding: 'utf8'})
+    .split('\0').filter(path => path !== '');
+}
+
+// Every listed file is read whole. One that cannot be read fails the scan and is named: a file removed
+// from the working tree and not yet from the index, or a name that is not valid UTF-8.
+function goFlagScan(base, paths) {
+  return paths.flatMap(path => {
+    let text;
+    try {
+      text = readFileSync(join(base, path), 'utf8');
+    } catch (error) {
+      throw new Error(`${path}: git lists this file and it cannot be read (${error.code}): restore it or stage its removal`, {cause: error});
     }
-  }
-  return paths.sort().flatMap(path => goFlagFindings(path, readFileSync(join(base, path), 'utf8')));
+    return goFlagFindings(path, text);
+  });
 }
 
 test('CI files do not set Go flags through the environment', () => {
-  const findings = goFlagScan(root);
+  const paths = goFlagListed(root);
+  assert(paths.includes('scripts/ci-product-workflow.test.mjs'),
+    'git lists no pin below this directory: the scan needs the checkout it runs in');
+  const findings = goFlagScan(root, paths);
   assert.equal(findings.length, 0,
     'Remove each occurrence, or add a reviewed exact-line entry to goFlagAllowList and explain why the step still runs every test.\n' + goFlagReport(findings));
 });
 
-test('the Go flag scan reads every place at any depth and exempts only the pin itself', () => {
+test('the Go flag scan reads and reports every file git lists below the three places', () => {
+  // The list is taken a second time here, apart from goFlagListed, and each listed name gets a file of one
+  // line in an empty directory. A scan that leaves a file out by its name, its place or its depth, or that
+  // reads one without reporting it, loses that file's line; so does a list that is narrower than this one.
+  const pin = 'scripts/ci-product-workflow.test.mjs';
+  const listed = execFileSync('git', ['ls-files', '-z', '--', '.github', 'scripts', 'Makefile'], {cwd: root, encoding: 'utf8'})
+    .split('\0').filter(Boolean);
+  for (const [label, held] of [
+    ['the pin', listed.includes(pin)],
+    ['the Makefile', listed.includes('Makefile')],
+    ['a workflow', listed.some(path => path.startsWith('.github/workflows/'))],
+    ['a file directly below .github', listed.some(path => /^\.github\/[^/]+$/u.test(path))],
+    ['a script below a directory of scripts', listed.some(path => /^scripts\/[^/]+\/[^/]+/u.test(path))],
+  ]) assert(held, `git lists ${label}`);
+
+  assert.deepEqual(goFlagListed(root), listed, 'the scan takes the same list');
+
+  const base = mkdtempSync(join(tmpdir(), 'witself-goflags-'));
+  try {
+    for (const path of listed) {
+      mkdirSync(dirname(join(base, path)), {recursive: true});
+      writeFileSync(join(base, path), 'GOENV\n');
+    }
+    assert.equal(goFlagReport(goFlagScan(base, goFlagListed(root))),
+      listed.filter(path => path !== pin).map(path => `${path}:1: GOENV`).join('\n'));
+  } finally {
+    rmSync(base, {recursive: true, force: true});
+  }
+});
+
+test('the Go flag scan reads each listed file whole and exempts only the pin itself', () => {
   const base = mkdtempSync(join(tmpdir(), 'witself-goflags-'));
   try {
     const files = {
       'Makefile': 'test:\n\tGOFLAGS=-short go test ./...\n',
       '.github/workflows/ci.yml': 'env:\n  GOENV: /tmp/settings\n',
       '.github/actions/setup/action.yml': 'runs:\n  steps:\n    - run: go env -w GOFLAGS=-count=1\n',
-      'scripts/top.sh': 'export GOFLAGS=-short\necho ok\nexport GOENV=/tmp/settings\n',
+      '.github/top.yml': 'env:\n  GOFLAGS: -short\n',
+      // The same kind on two lines of one file, and another kind between them.
+      'scripts/top.sh': 'export GOFLAGS=-short\necho ok\nexport GOENV=/tmp/settings\nGOFLAGS=-count=1 go test ./...\n',
       'scripts/lib/deep/er.sh': '\n\ngoflags=-short\n',
       'scripts/clean.sh': 'go test ./...\n',
       'scripts/ci-product-workflow.test.mjs': 'GOFLAGS GOENV go env -w\n',
       'scripts/lib/ci-product-workflow.test.mjs': 'GOENV\n',
+      // Names a scan might treat apart: installed packages that someone has committed, no extension, a
+      // leading dot on a file and on a directory, a space, an unusual ending.
       'scripts/tool/node_modules/package/index.js': 'process.env.GOFLAGS\n',
-      // What a walk might leave out by the kind of a name: no extension, a leading dot on a file and on a
-      // directory, directory names that tools often skip, depth, a space, an unusual ending.
       'scripts/hooks/run': 'GOENV=off\n',
       'scripts/.hidden.sh': 'go env -w GOPROXY=off\n',
       '.github/.cache/step.yml': 'env:\n  GOFLAGS: -short\n',
       'scripts/vendor/testdata/build/dist/a b.TXT~': 'goenv\n',
-      'docs/elsewhere.md': 'GOFLAGS\n',
     };
     for (const [path, text] of Object.entries(files)) {
       mkdirSync(dirname(join(base, path)), {recursive: true});
       writeFileSync(join(base, path), text);
     }
-    assert.equal(goFlagReport(goFlagScan(base)), [
+    // A file that the list does not name is not read, wherever it lies.
+    writeFileSync(join(base, 'scripts/unlisted.sh'), 'GOFLAGS\n');
+
+    assert.equal(goFlagReport(goFlagScan(base, Object.keys(files).sort())), [
       '.github/.cache/step.yml:2: GOFLAGS',
       '.github/actions/setup/action.yml:3: GOFLAGS',
       '.github/actions/setup/action.yml:3: go env -w',
+      '.github/top.yml:2: GOFLAGS',
       '.github/workflows/ci.yml:2: GOENV',
       'Makefile:2: GOFLAGS',
       'scripts/.hidden.sh:1: go env -w',
       'scripts/hooks/run:1: GOENV',
       'scripts/lib/ci-product-workflow.test.mjs:1: GOENV',
       'scripts/lib/deep/er.sh:3: GOFLAGS',
+      'scripts/tool/node_modules/package/index.js:1: GOFLAGS',
       'scripts/top.sh:1: GOFLAGS',
       'scripts/top.sh:3: GOENV',
+      'scripts/top.sh:4: GOFLAGS',
       'scripts/vendor/testdata/build/dist/a b.TXT~:1: GOENV',
     ].join('\n'));
+
+    assert.throws(() => goFlagScan(base, ['scripts/clean.sh', 'scripts/gone.sh']),
+      {message: 'scripts/gone.sh: git lists this file and it cannot be read (ENOENT): restore it or stage its removal'},
+      'a listed file that cannot be read fails the scan and is named');
   } finally {
     rmSync(base, {recursive: true, force: true});
   }
@@ -3039,6 +3090,9 @@ test('Go flag text matching covers environment spellings and word boundaries', (
     ['shell expansions', 'echo "$GOFLAGS ${GOENV}"', 1, ['GOFLAGS', 'GOENV']],
     ['workflow expression', "if: env.GOFLAGS != ''", 1, ['GOFLAGS']],
     ['command at the end of a line', 'run: /usr/local/go/bin/go env -w', 1, ['go env -w']],
+    ['lower-case file name', 'goenv=/tmp/go-settings', 1, ['GOENV']],
+    ['upper-case command', 'GO ENV -W GOMAXPROCS=2', 1, ['go env -w']],
+    ['a file name and a flag, not the command', 'goenv -w', 1, ['GOENV']],
   ];
   for (const [label, source, line, kinds] of positive) {
     assert.deepEqual(goFlagFindings(path, source), kinds.map(kind => ({path, line, kind})), label);
@@ -3066,15 +3120,32 @@ test('Go flag text matching covers environment spellings and word boundaries', (
     'go env -wé',
     'go env -w_all',
     'go\u00a0env -w',
+    'go env\u00a0-w',
+    'go env-w',
     'go env - w',
+    // A letter whose lower-case form is a letter and a combining mark, and a letter written as one.
+    '\u0130GOFLAGS',
+    '\u0130GOENV',
+    '\u0130go env -w',
+    'GOFLAGS\u0130',
+    'e\u0301GOENV',
+    'GOFLAGS\u0301',
+    'go env -w\u0301',
   ];
   for (const source of negative) {
     assert.deepEqual(goFlagFindings(path, source), [], source);
   }
 
+  // Each gap of the command takes spaces and tabs in any number, whatever the other gap holds.
+  for (const gap of [' ', '  ', '\t', '\t\t', ' \t', '\t ']) {
+    for (const source of [`go${gap}env -w`, `go env${gap}-w`, `go${gap}env${gap}-w`]) {
+      assert.deepEqual(goFlagFindings(path, source), [{path, line: 1, kind: 'go env -w'}], `${JSON.stringify(source)}: the command`);
+    }
+  }
+
   // What stands directly before and after decides whether the text is the whole word.
   for (const [kind, text] of [['GOFLAGS', 'GOFLAGS'], ['GOENV', 'GOENV'], ['go env -w', 'go env -w']]) {
-    for (const part of ['a', 'Z', 'é', 'ж', '5', '٢', '_']) {
+    for (const part of ['a', 'Z', 'é', 'ж', '\u0130', '\u0301', '5', '٢', '_']) {
       for (const source of [`${part}${text}`, `${text}${part}`]) {
         assert.deepEqual(goFlagFindings(path, source), [], `${source}: another word`);
       }
