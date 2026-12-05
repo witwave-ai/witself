@@ -34,22 +34,25 @@ const (
 )
 
 // syncDObserve2Prior splits a two-session leaf's name into the declared prior
-// it opens with (a Basis table entry; none: the absent prior) and the rest. A
-// name that carries a prior kind without a table entry fails here: it would
-// otherwise open with the absent prior and pass as a copy of another leaf.
-func syncDObserve2Prior(t *testing.T, name string) (string, func(*syncDOpenInput)) {
+// it opens with (a Basis table entry; none: the absent prior), the rest, and
+// what the opening must then have frozen: the kind of the basis's prior, or
+// "null" for the JSON null basis. The frozen kind is written here by name and
+// not taken from the table, so syncDObserve2Caller catches an entry that is
+// dropped or mapped to another kind: the leaf would otherwise open with
+// another prior and pass as a copy of another leaf.
+func syncDObserve2Prior(t *testing.T, name string) (string, func(*syncDOpenInput), string) {
 	t.Helper()
-	for _, kind := range []string{"Operation", "Baseline", "NullBasis"} {
-		if rest, ok := strings.CutPrefix(name, kind); ok {
+	for _, declared := range [][2]string{{"Operation", "operation"}, {"Baseline", "baseline"}, {"NullBasis", "null"}} {
+		if rest, ok := strings.CutPrefix(name, declared[0]); ok {
 			for _, s := range syncDObserve2Shapes {
-				if s.name == kind && s.set != nil {
-					return rest, s.set
+				if s.name == declared[0] && s.set != nil {
+					return rest, s.set, declared[1]
 				}
 			}
 			syncDAssert(t, false, "observe2: the basis table has no entry for the declared prior of "+name)
 		}
 	}
-	return name, nil
+	return name, nil, "absent"
 }
 
 // syncDObserve2Durable counts what a binding of the account could keep after
@@ -92,9 +95,9 @@ func syncDObserve2Committed(ctx context.Context, t *testing.T, db *sql.DB, accou
 
 // syncDObserve2Caller opens the caller's inbound binding that froze no
 // collision on its own connection, with the declared prior set changes (nil:
-// the absent prior).
+// the absent prior), and requires the capsule to hold the prior of that kind.
 func syncDObserve2Caller(ctx context.Context, t *testing.T, db *sql.DB, account, site string,
-	set func(*syncDOpenInput)) (syncDBindingFixture, *sql.Conn) {
+	set func(*syncDOpenInput), kind string) (syncDBindingFixture, *sql.Conn) {
 	t.Helper()
 	conn, err := db.Conn(ctx)
 	syncDAssert(t, err == nil, site+": caller connection unavailable")
@@ -102,6 +105,12 @@ func syncDObserve2Caller(ctx context.Context, t *testing.T, db *sql.DB, account,
 	syncDAssert(t, err == nil, site+": caller transaction did not begin")
 	f := syncDBindingFixture{t: t, tx: tx, db: db, account: account, realm: account + ".realm", agent: account + ".agent"}
 	f.observe2Open(set, site)
+	var frozen sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT CASE WHEN manifest_version::jsonb #> '{expected,basis}' = 'null'::jsonb THEN 'null'
+		ELSE manifest_version::jsonb #>> '{expected,basis,prior,kind}' END FROM sync_writer_capabilities
+		WHERE account_id=$1 AND principal=session_user AND NOT enabled AND capability LIKE '$d/open/%'`, account).Scan(&frozen)
+	syncDAssert(t, err == nil, site+": capsule lookup failed")
+	syncDAssert(t, frozen.Valid && frozen.String == kind, site+": the opening did not freeze the prior the leaf declares")
 	return f, conn
 }
 
@@ -163,12 +172,12 @@ func syncDObserve2LockLeaf(t *testing.T, db *sql.DB, name string) {
 	defer cancel()
 	site := "observe2 lock " + name
 	account := "fixture.Observe2.Locks." + name
-	rest, set := syncDObserve2Prior(t, name)
+	rest, set, kind := syncDObserve2Prior(t, name)
 	present := rest == "Present"
 	syncDObserve2Committed(ctx, t, db, account, site, present)
 	durable := syncDObserve2Durable(ctx, t, db, account, site+" before")
 	syncDAssert(t, durable == "0/0/0/0/0/0/2", site+": the committed seed is not the expected one")
-	f, conn := syncDObserve2Caller(ctx, t, db, account, site, set)
+	f, conn := syncDObserve2Caller(ctx, t, db, account, site, set, kind)
 	defer func() { _ = conn.Close() }()
 	defer func() { _ = f.tx.Rollback() }()
 	status := map[bool]string{false: "absent", true: "unavailable"}[present]
@@ -263,10 +272,10 @@ func syncDObserve2RaceLeaf(t *testing.T, db *sql.DB, name string) {
 	defer cancel()
 	site := "observe2 race " + name
 	account := "fixture.Observe2.Race." + name
-	rest, set := syncDObserve2Prior(t, name)
+	rest, set, kind := syncDObserve2Prior(t, name)
 	present := rest == "Deleted" || rest == "HeldPresent"
 	syncDObserve2Committed(ctx, t, db, account, site, present)
-	f, conn := syncDObserve2Caller(ctx, t, db, account, site, set)
+	f, conn := syncDObserve2Caller(ctx, t, db, account, site, set, kind)
 	defer func() { _ = conn.Close() }()
 	defer func() { _ = f.tx.Rollback() }()
 	tx, err := db.BeginTx(ctx, nil)
@@ -334,11 +343,17 @@ func syncDObserve2RefusedLeaf(t *testing.T, db *sql.DB, name string) {
 		purpose = "source"
 		f, conn = syncDObserveCaller(ctx, t, db, account, "source", "", site, nil)
 	} else {
-		var set func(*syncDOpenInput)
-		if name == "RepeatAbsentOverOperationBasis" {
-			_, set = syncDObserve2Prior(t, "Operation")
+		// The frozen kind is read from the leaf's name and the set from the
+		// table, apart: a leaf that loses either one fails the caller's
+		// capsule check instead of running as a copy of an absent-prior leaf.
+		set, kind := (func(*syncDOpenInput))(nil), "absent"
+		if strings.HasSuffix(name, "OverOperationBasis") {
+			kind = "operation"
 		}
-		f, conn = syncDObserve2Caller(ctx, t, db, account, site, set)
+		if name == "RepeatAbsentOverOperationBasis" {
+			_, set, _ = syncDObserve2Prior(t, "Operation")
+		}
+		f, conn = syncDObserve2Caller(ctx, t, db, account, site, set, kind)
 	}
 	defer func() { _ = conn.Close() }()
 	defer func() { _ = f.tx.Rollback() }()
