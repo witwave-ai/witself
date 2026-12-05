@@ -186,6 +186,9 @@ commands.go
 	(*Cell).startChildPrepared (*Cell).bindServiceProcessBoot (*Cell).launchChild (*Cell).logFile
 	ready (*net.UnixListener).Close
 doc.go
+drill_copy.go
+	import context crypto/sha256 encoding/hex io os slices strings
+	drillCopyTransfer (*os.File).Write (*os.File).WriteAt
 drill_copy_admission.go
 	import context crypto/sha256 encoding/hex errors io os path slices strings
 	(*Cell).openDrillCopyRecovery (*os.Root).Open os.OpenRoot
@@ -195,6 +198,9 @@ drill_copy_linux.go
 	drillCopyOpen golang.org/x/sys/unix.Openat x2 os.NewFile x2
 drill_copy_other.go
 	import context os
+drill_copy_record.go
+	import context encoding/json errors os
+	(*Cell).publishDrillCopyRecord (*os.File).Write (*os.Root).Open (*os.Root).Rename
 drill_copy_windows.go
 	import context github.com/witwave-ai/witself/internal/runtimeconfig golang.org/x/sys/windows os
 	drillCopyOpen github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter

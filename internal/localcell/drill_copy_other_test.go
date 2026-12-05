@@ -55,3 +55,16 @@ func TestDrillCopyAdmissionOther(t *testing.T) {
 	drillAssert(t, err.Error() == "drill copy refused" && errors.Unwrap(err) == nil, "the admission's refusal has another text or a cause outside its platforms")
 	drillAssert(t, reflect.DeepEqual(before, checkpointTreeState(t, v.c)), "the admission changed the cell's tree outside its platforms")
 }
+
+func TestDrillCopyRunOther(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	drillAssert(t, err == nil, "unsupported run fixture root open failed")
+	t.Cleanup(func() { _ = root.Close() })
+	drillAssert(t, root.WriteFile("kept", []byte("fixture"), 0o600) == nil, "unsupported run fixture setup failed")
+	before := drillCopyTestTree(t, root)
+	var c Cell
+	result, err := c.runDrillCopy(t.Context(), &drillCopyState{recovery: root})
+	drillAssert(t, result == "", "unsupported run returned a result")
+	drillCopyRefusal(t, err, "unsupported_fs")
+	drillAssert(t, reflect.DeepEqual(before, drillCopyTestTree(t, root)), "unsupported run changed its fixture")
+}

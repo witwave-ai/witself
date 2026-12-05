@@ -25,7 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
-	drillAdmissionFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
+	drillAdmissionFile, drillTransferFile, drillCopyRecordFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -748,6 +748,104 @@ var drillAdmissionCalls = map[string][]string{
 	"drillCopyFailure":         {"drillReserveReason(err, reason)"},
 }
 
+const drillTransferFile, drillCopyRecordFile = "drill_copy.go", "drill_copy_record.go"
+
+const drillCopySupportedGate = `if !drillCopySupported {
+		return "", drillCopyFailure(ctx, nil, "unsupported_fs")
+	}`
+
+// Listed calls are also ordered where a live handle or a publication depends
+// on the preceding effect. Separate branches contribute their written order.
+var drillCopyTransferGrants = map[string]map[string][]string{
+	drillTransferFile: {
+		"drillCopyTransfer": {"sha256.New()", "read(source, chunk, off)", "source.ReadAt(chunk, off)", "write(writer, chunk, off)", "writer.WriteAt(chunk, off)", "hash.Write(chunk)", "source.ReadAt(tail[:], size)"},
+		"copyFile": {
+			"drillCopyOpenRetry(ctx, s.source, entry.Path, false, s.budget, s.ops)", "source.Close()", "source.Stat()",
+			"drillCopyOpenRetry(ctx, s.clone, entry.Path, false, s.budget, s.ops)",
+			"anchor.Close()", "drillCopyCheckFile(ctx, anchor, *entry.Size, true)",
+			"drillCopyOpenRetry(ctx, s.clone, entry.Path, true, s.budget, s.ops, drillCopyWriterOpened)", "writer.Close()", "writer.Stat()",
+			"drillReserveSame(anchor, writerInfo, err)", "drillReserveSame(source, writerInfo, err)", "drillCopySingleLink(writer)",
+			"drillCopySameName(ctx, s.clone, entry.Path, writer)", "anchor.Close()",
+			"drillCopyTransfer(ctx, source, writer, *entry.Size, buffer)", "drillCopyWriterSync(writer)",
+			"drillCopySameName(ctx, s.clone, entry.Path, writer)", "drillCopyWriterClose(writer)",
+		},
+		"runDrillCopy": {
+			"c.checkDrillCopyBindings(ctx, s)", "s.copyFile(ctx, entry, buffer)", "c.checkCopyRecord(ctx, s)",
+			`c.publishDrillCopyRecord(ctx, s, "copied")`, "c.verifyClone(ctx, s)", "c.checkCopyRecord(ctx, s)",
+			`c.publishDrillCopyRecord(ctx, s, "verified")`, "drillCopyContextResult(ctx)",
+		},
+		"verifyClone": {
+			"c.checkDrillCopyBindings(ctx, s)", "drillCopyCheckTree(ctx, s.clone, s.planned, false)", "s.copyMissingCustody(ctx)",
+			"drillCopyOpenRetry(ctx, s.clone, entry.Path, false, s.budget, s.ops)", "drillCopyCheckFile(ctx, leaf, *entry.Size, true)",
+			"drillCopyDigest(ctx, leaf, entry)", "drillCopyCloseChecked(leaf, checked)",
+			"drillCopyOpenRetry(ctx, s.drill, drillReserveAllowance, false, s.budget, s.ops)",
+			"drillCopyCloseChecked(allowance, drillCopyCheckFile(ctx, allowance, int64(s.allowance), true))",
+			"drillCopyCheckFile(ctx, allowance, int64(s.allowance), true)",
+		},
+		"copyMissingCustody": {"drillRootNames(s.clone)", "drillReserveRoot(s.clone, name)", "drillRootNames(dir)", "dir.Close()"},
+	},
+	drillCopyRecordFile: {
+		"drillCopySameName": {"drillCopyOpen(ctx, root, name, false)", "read.Stat()", "drillReserveSame(expected, info, err)", "read.Close()"},
+		"checkCopyRecord":   {"c.checkDrillCopyBindings(ctx, s)", "drillCopySameName(ctx, s.drill, drillRootRecordName, s.recordFile)"},
+		"publishDrillCopyRecord": {
+			"drillAdvance(s.record, s.op, nextState)", "json.Marshal(next)", "c.checkDrillCopyBindings(ctx, s)",
+			"drillPlatformCreate(c, s.recovery, s.drill, s.record.DrillID, drillReservePending)", "staged.Close()",
+			"write(staged, data)", "staged.Write(data)", "drillCopyRecordSync(staged)",
+			"drillCopySameName(ctx, s.drill, drillReservePending, staged)",
+			"drillCopySameName(ctx, s.drill, drillRootRecordName, s.recordFile)", "drillCopyRenameFault(s.drill)",
+			"s.drill.Rename(drillReservePending, drillRootRecordName)",
+			"drillCopyOpen(ctx, s.drill, drillRootRecordName, false)", "published.Stat()", "drillReserveSame(staged, info, err)",
+			"staged.Close()", "drillRootSync(s.drill)", "published.Close()", "s.recordFile.Close()", "published.Close()",
+		},
+	},
+}
+
+func drillCopyTransferPins(name string, file *ast.File, failures map[string]bool) map[ast.Node]bool {
+	pinned := map[ast.Node]bool{}
+	owners := drillCopyTransferGrants[name]
+	if owners == nil {
+		return pinned
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		want := owners[fn.Name.Name]
+		var sequence []string
+		counts, expected := map[string]int{}, map[string]int{}
+		for _, key := range want {
+			expected[key]++
+		}
+		for node := range ast.Preorder(fn.Body) {
+			switch node := node.(type) {
+			case *ast.CallExpr:
+				key := types.ExprString(node)
+				if id, ok := node.Fun.(*ast.Ident); ok && slices.Contains([]string{"drillCopyFailure", "drillCopyCancelled", "drillCopyContextResult"}, id.Name) {
+					pinned[id] = true
+				}
+				if !slices.Contains(want, key) {
+					continue
+				}
+				sequence = append(sequence, key)
+				counts[key]++
+				if counts[key] <= expected[key] {
+					pinned[node.Fun] = true
+					if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+						pinned[sel.Sel] = true
+					}
+				}
+			case *ast.IfStmt:
+				if fn.Name.Name == "runDrillCopy" && types.ExprString(node.Cond) == "!drillCopySupported" {
+					pinned[node.Cond.(*ast.UnaryExpr).X] = true
+				}
+			}
+		}
+		failures["drill_transfer_order:"+name+":"+fn.Name.Name] = !slices.Equal(sequence, want)
+	}
+	return pinned
+}
+
 func drillAdmissionPins(name string, file *ast.File, failures map[string]bool) map[ast.Node]bool {
 	pinned := map[ast.Node]bool{}
 	owners := drillAdmissionCalls
@@ -947,7 +1045,8 @@ func drillReserveFileTail(file *ast.File, source string, n int) (tail []string) 
 }
 
 // drillRootShared are the drill_root.go declarations another checkpoint file may name.
-var drillRootShared = map[string][]string{drillAdmissionFile: {"drillRootHere", "drillRootNames", "drillRootRecordName"}, "drill_storage.go": {"drillRootHere", "drillRootNames"},
+var drillRootShared = map[string][]string{
+	drillTransferFile: {"drillRootStage", "drillRootNames"}, drillCopyRecordFile: {"drillRootStage", "drillRootRecordName", "drillRootSync"}, drillAdmissionFile: {"drillRootHere", "drillRootNames", "drillRootRecordName", "drillRootStage"}, "drill_storage.go": {"drillRootHere", "drillRootNames"},
 	"drill_reserve.go": {"drillRootHere", "drillRootNames", "drillRootRecordName", "drillRootStage", "drillRootSync", "deleteDrillLocked"}}
 
 // (d) no drill storage file selects a drillStorageWrites name, called or not, but
@@ -1031,6 +1130,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 		}
 		rootFile, uses, written := slices.Contains(checkpointRootFiles, name), map[string]int{}, checkpointTreeRecordWrite(name, file)
 		selected, inventoried, opens, reserved := map[*ast.Ident]bool{}, map[ast.Node]bool{}, map[ast.Node]bool{}, map[ast.Node]bool{}
+		copyPins := drillCopyTransferPins(name, file, failures)
 		ast.Inspect(file, func(node ast.Node) bool {
 			switch node := node.(type) {
 			case *ast.FuncDecl:
@@ -1072,7 +1172,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 					failures["checkpoint_root_selector:"+text] = true // (f)
 				}
 				if !rootFile && receiver != "os" && slices.Contains([]string{"Remove", "RemoveAll", "Rename", "Link", "Symlink", "Mkdir", "MkdirAll", "Create",
-					"WriteFile", "Chmod", "Chown", "Lchown", "Chtimes", "Truncate", "Write", "WriteAt", "WriteString"}, node.Sel.Name) && !reserved[node] && node != written {
+					"WriteFile", "Chmod", "Chown", "Lchown", "Chtimes", "Truncate", "Write", "WriteAt", "WriteString"}, node.Sel.Name) && !reserved[node] && !copyPins[node] && node != written {
 					failures["checkpoint_mutating_method:"+name+":"+text] = true // (h)
 				}
 			case *ast.Ident:
@@ -1087,7 +1187,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 		})
 		for _, identifier := range []string{"recovery", "checkpoint"} {
 			failures["checkpoint_root_uses:"+name+":"+identifier] = !rootFile && uses[identifier] != map[string]int{"checkpoint_tree_unix.go:recovery": 36,
-				drillAdmissionFile + ":recovery": 14, "checkpoint_tree_windows.go:recovery": 5, "checkpoint_tree_windows.go:checkpoint": 5}[name+":"+identifier] // (g)
+				drillAdmissionFile + ":recovery": 14, drillCopyRecordFile + ":recovery": 1, "checkpoint_tree_windows.go:recovery": 5, "checkpoint_tree_windows.go:checkpoint": 5}[name+":"+identifier] // (g)
 		}
 	}
 	for _, text := range slices.Concat(slices.Collect(maps.Keys(counted)), slices.Collect(maps.Keys(checkpointRootCalls))) {
@@ -1303,6 +1403,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 		checkpointFile := slices.Contains(checkpointFiles, name)
 		values, read := checkpointAssignments(file), map[ast.Node]bool{}
 		admission := drillAdmissionPins(name, file, failures)
+		maps.Copy(admission, drillCopyTransferPins(name, file, failures))
 		receivers, deferred := map[any]bool{}, map[ast.Node]bool{}
 		if name == "drill_root.go" {
 			receivers, deferred = drillRootReceivers(file, values)
@@ -1423,12 +1524,17 @@ func checkpointSourceContract(sources map[string]string) []string {
 					copyWalk := owner == "drillCopyOpen" && (name == "drill_copy_linux.go" && identifier.Name == "drillPlatformAt" ||
 						name == "drill_copy_windows.go" && identifier.Name == "drillPlatformOpen")
 					slotName := name == drillAdmissionFile && slices.Contains([]string{"drillReserveClone", "drillReserveAllowance"}, identifier.Name)
-					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && !copyWalk && !admission[node] && !slotName {
+					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && !copyWalk && !admission[node] && !slotName && (name != drillTransferFile || identifier.Name != "drillReserveAllowance") && (name != drillCopyRecordFile || identifier.Name != "drillReservePending") {
 						failures["drill_reserve_reference:"+name+":"+identifier.Name] = true
 					}
 				}
-				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] == drillAdmissionFile && name != drillAdmissionFile {
+				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] == drillAdmissionFile && name != drillAdmissionFile && !admission[node] &&
+					(drillCopyTransferGrants[name] == nil || !slices.Contains([]string{"drillCopyState", "drillCopyError"}, identifier.Name)) {
 					failures["drill_admission_caller:"+name+":"+identifier.Name] = true
+				}
+				if identifier, ok := node.(*ast.Ident); ok && drillCopyTransferGrants[declared[identifier.Name]] != nil &&
+					declared[identifier.Name] != name && !admission[node] {
+					failures["drill_transfer_reference:"+name+":"+identifier.Name] = true
 				}
 				if identifier, ok := node.(*ast.Ident); ok && !checkpointFile && declared[identifier.Name] != "" {
 					// (f) exact references from inspection, test hooks and dark journal repair.
@@ -1727,6 +1833,15 @@ func checkpointSourceContract(sources map[string]string) []string {
 	failures["drill_admission_held_opener"] = strings.Count(sources[drillAdmissionFile], "ops.open = func(name string) (*os.File, error) { return drillCopyOpen(ctx, source, name, false) }") != 1
 	failures["drill_admission_manifest_digest"] = strings.Count(sources[drillAdmissionFile], "hex.EncodeToString(hash.Sum(nil)) != entry.SHA256") != 1
 	failures["drill_admission_witness_guard"] = strings.Count(sources[drillAdmissionFile], "if err != nil || checkpointVerifyShape(inventory, witness, budget) != nil {") != 1
+	for file, seams := range map[string][]string{
+		drillTransferFile:   {"drillCopyReadAt; read != nil", "drillCopyWriteAt; write != nil", "s.ops, drillCopyWriterOpened)", "drillCopyWriterSync = (*os.File).Sync", "drillCopyWriterClose = (*os.File).Close"},
+		drillCopyRecordFile: {"drillCopyRecordWrite; write != nil", "drillCopyRecordSync = (*os.File).Sync", "drillCopyRenameFault != nil"},
+	} {
+		for _, seam := range seams {
+			failures["drill_transfer_seam:"+seam] = strings.Count(strings.Join(strings.Fields(sources[file]), " "), seam) != 1
+		}
+	}
+	failures["drill_transfer_support"] = strings.Count(strings.ReplaceAll(sources[drillTransferFile], "\r\n", "\n"), drillCopySupportedGate) != 1
 	checkpointDrillCopyContract(parsed, sources, failures)
 	checkpointHeldContract(parsed, failures)
 	checkpointWaitingContract(parsed, failures)
@@ -1760,8 +1875,28 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const storageTail, platformTail = "func drillStorageAdd(", "func drillPlatformVolume("
 	const reserveTail, allocate = "func drillPlatformAllocate(", "unix.Fallocate(int(f.Fd()), 0, int64(offset), int64(length))"
 	const reserveSame = "// drillReserveSame reports"
+	const transferSite = "if drillReserveSame(source, writerInfo, err) || !drillCopySingleLink(writer) {"
+	const recordSite = "published, reopenErr := drillCopyOpen(ctx, s.drill, drillRootRecordName, false)"
+	const proofSite = "c.verifyClone(ctx, s)"
+	const copiedSite = `c.publishDrillCopyRecord(ctx, s, "copied")`
+	const verifiedSite = `c.publishDrillCopyRecord(ctx, s, "verified")`
+	const leafPhase = "buffer := make([]byte, 128<<10)\n\tfor _, entry := range s.inventory.Entries {\n\t\tif entry.Type == \"file\" {\n\t\t\tif err := s.copyFile(ctx, entry, buffer); err != nil {\n\t\t\t\treturn \"\", err\n\t\t\t}\n\t\t}\n\t}\n\tif err := c.checkCopyRecord(ctx, s); err != nil {\n\t\treturn \"\", err\n\t}"
+	const proofPhase = "if err := " + proofSite + "; err != nil {\n\t\treturn \"\", err\n\t}\n\tc.drillRootStage(\"copy_proved\")\n\tif err := c.checkCopyRecord(ctx, s); err != nil {\n\t\treturn \"\", err\n\t}\n\tif err := " + verifiedSite
 	const createCall = "unix.Openat(dir, last, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)"
 	mutations := []mutation{
+		{"transfer_extra_link_probe", drillTransferFile, transferSite, "_ = drillCopySingleLink(writer)\n\t" + transferSite, "drill_copy_reference:drill_copy.go:drillCopySingleLink"},
+		{"transfer_link_probe_value", drillTransferFile, transferSite, "_ = drillCopySingleLink\n\t" + transferSite, "drill_copy_reference:drill_copy.go:drillCopySingleLink"},
+		{"transfer_link_probe_outside", "checkpoint.go", tail, "func copyProbe() { _ = drillCopySingleLink(nil) }\n" + tail, "drill_copy_reference:checkpoint.go:drillCopySingleLink"},
+		{"record_extra_open", drillCopyRecordFile, recordSite, "_, _ = drillCopyOpen(ctx, s.drill, drillRootRecordName, false)\n\t" + recordSite, "drill_copy_reference:drill_copy_record.go:drillCopyOpen"},
+		{"record_open_value", drillCopyRecordFile, recordSite, "_ = drillCopyOpen\n\t" + recordSite, "drill_copy_reference:drill_copy_record.go:drillCopyOpen"},
+		{"record_open_outside", "checkpoint.go", tail, "func recordProbe() { _, _ = drillCopyOpen(nil, nil, drillRootRecordName, false) }\n" + tail, "drill_copy_reference:checkpoint.go:drillCopyOpen"},
+		{"transfer_writes_source", drillTransferFile, "writer.WriteAt(chunk, off)", "source.WriteAt(chunk, off)", "checkpoint_mutating_method:drill_copy.go:source.WriteAt"},
+		{"record_renames_source", drillCopyRecordFile, "s.drill.Rename(drillReservePending, drillRootRecordName)", "s.source.Rename(drillReservePending, drillRootRecordName)", "checkpoint_mutating_method:drill_copy_record.go:s.source.Rename"},
+		{"transfer_links", drillTransferFile, transferSite, "_ = s.clone.Link(entry.Path, entry.Path)\n\t" + transferSite, "checkpoint_mutating_method:drill_copy.go:s.clone.Link"},
+		{"record_removes", drillCopyRecordFile, recordSite, "_ = s.drill.Remove(drillReservePending)\n\t" + recordSite, "checkpoint_mutating_method:drill_copy_record.go:s.drill.Remove"},
+		{"record_before_leaf", drillTransferFile, leafPhase + "\n\tif err := " + copiedSite + "; err != nil {\n\t\treturn \"\", err\n\t}", "if err := " + copiedSite + "; err != nil {\n\t\treturn \"\", err\n\t}\n\t" + leafPhase, "drill_transfer_order:drill_copy.go:runDrillCopy"},
+		{"record_before_proof", drillTransferFile, proofPhase, strings.NewReplacer(proofSite, verifiedSite, verifiedSite, proofSite).Replace(proofPhase), "drill_transfer_order:drill_copy.go:runDrillCopy"},
+		{"clone_reuses_transfer_proof", drillTransferFile, "drillCopyDigest(ctx, leaf, entry)", "drillCopyContextResult(ctx)", "drill_transfer_order:drill_copy.go:verifyClone"},
 		{"admission_third_open", drillAdmissionFile, drillAdmissionAnchor, "func copyProbe() { _, _ = drillCopyOpen(nil, nil, \"\", false) }\n" + drillAdmissionAnchor, "drill_copy_reference:drill_copy_admission.go:drillCopyOpen"},
 		{"admission_open_value", drillAdmissionFile, drillAdmissionAnchor, "var copyProbe = drillCopyOpen\n" + drillAdmissionAnchor, "drill_copy_reference:drill_copy_admission.go:drillCopyOpen"},
 		{"admission_external_open", "checkpoint.go", tail, "var copyProbe = drillCopyOpen\n" + tail, "drill_copy_reference:checkpoint.go:drillCopyOpen"},

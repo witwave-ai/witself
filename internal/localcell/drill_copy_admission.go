@@ -64,6 +64,7 @@ type drillCopyState struct {
 	allowance                      uint64
 	budget                         *checkpointRetryBudget
 	ops                            checkpointOperations
+	stage                          func(string)
 }
 
 func (s *drillCopyState) close() error {
@@ -107,7 +108,7 @@ func (c *Cell) admitDrillCopy(ctx context.Context, drillID, checkpointID, op str
 	}
 	budget := &checkpointRetryBudget{limit: checkpointRetryFloor}
 	ops := c.checkpointOps(ctx)
-	s := &drillCopyState{recovery: recovery, held: held, budget: budget, ops: ops, op: op, allowance: allowance}
+	s := &drillCopyState{recovery: recovery, held: held, budget: budget, ops: ops, op: op, allowance: allowance, stage: c.drillRootStage}
 	defer func() {
 		if err != nil {
 			_ = s.close()
@@ -277,10 +278,17 @@ func drillCopyNamedReader(ctx context.Context, source *os.Root, budget *checkpoi
 	}
 }
 
-func drillCopyOpenRetry(ctx context.Context, root *os.Root, name string, write bool, budget *checkpointRetryBudget, ops checkpointOperations) (*os.File, error) {
+func drillCopyOpenRetry(ctx context.Context, root *os.Root, name string, write bool, budget *checkpointRetryBudget, ops checkpointOperations, opened ...func(*os.File) error) (*os.File, error) {
 	var file *os.File
 	err := retryCheckpointStep(ctx, budget, ops, func() (err error) {
 		file, err = drillCopyOpen(ctx, root, name, write)
+		if err == nil && len(opened) != 0 && opened[0] != nil {
+			err = opened[0](file)
+			if err != nil {
+				_ = file.Close()
+				file = nil
+			}
+		}
 		return err
 	})
 	if err != nil || ctx.Err() != nil {
