@@ -25,6 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
+	"drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -716,8 +717,126 @@ var checkpointSystemSelectors = map[string][]string{"checkpoint_unix.go": {"sysc
 		"unix.S_IFMT", "unix.S_IFREG", "unix.O_NOCTTY"},
 	"drill_reserve_windows.go": {"windows.Handle", "windows.ERROR_INVALID_NAME", "windows.ERROR_DISK_FULL", "windows.ERROR_HANDLE_DISK_FULL",
 		"windows.ERROR_DISK_QUOTA_EXCEEDED", "windows.ERROR_FILE_TOO_LARGE", "windows.ByHandleFileInformation", "windows.FileStandardInfo"},
+	"drill_copy_linux.go": {"unix.O_PATH", "unix.O_NOFOLLOW", "unix.O_CLOEXEC", "unix.O_RDONLY", "unix.O_NONBLOCK", "unix.O_NOCTTY", "unix.O_WRONLY",
+		"unix.EINVAL", "unix.EXDEV", "unix.Stat_t", "syscall.Stat_t"},
+	"drill_copy_windows.go": {"windows.ByHandleFileInformation"},
 	"checkpoint_tree_unix.go": {"unix.EINVAL", "unix.Stat_t", "unix.Fstatat", "unix.AT_SYMLINK_NOFOLLOW", "unix.S_IFMT", "unix.S_IFDIR", "unix.Unlinkat", "unix.AT_REMOVEDIR",
 		"unix.Close", "unix.ELOOP", "unix.ENOENT", "unix.ENOTDIR", "unix.ENOTEMPTY", "unix.EXDEV", "unix.F_DUPFD_CLOEXEC", "unix.FcntlInt", "unix.Fstat", "unix.S_IFREG"}}
+
+// drillCopyCalls grants calls by file, enclosing declaration and exact text.
+var drillCopyCalls = map[string]map[string]map[string]int{
+	"drill_copy_linux.go": {
+		"drillCopyOpen": {
+			"drillPlatformAt(root, name, (func(dir int, last string) error literal))":   1,
+			"unix.Openat(dir, last, unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC, 0)": 1,
+			"unix.Openat(dir, last, flags, 0)":                                          1, "unix.Fstat(dir, &parent)": 1,
+			`os.NewFile(uintptr(fd), "drill copy anchor")`: 1, `os.NewFile(uintptr(next), "drill copy file")`: 1,
+			"anchor.Stat()": 2, "f.Stat()": 1, "os.SameFile(a, b)": 1,
+			"anchor.Close()": 1, "f.Close()": 1, "ctx.Err()": 2,
+			"waitOutLease(ctx, last, (func(string) (os.FileInfo, error) literal), (func() (int, error) literal))": 1,
+			"drillCopySameDevice(stat, &parent)": 1, "a.Sys()": 1, "a.Mode()": 2, "a.Mode().IsRegular()": 1, "a.Mode().Perm()": 1,
+			"b.Mode()": 1, "b.Mode().Perm()": 1, "uintptr(fd)": 1, "uintptr(next)": 1,
+			"(func() literal)()": 1,
+		},
+		"drillCopySingleLink": {"unix.Fstat(int(f.Fd()), &st)": 1, "int(f.Fd())": 1, "f.Fd()": 1},
+		"drillCopySameDevice": {"uint64(stat.Dev)": 1, "uint64(parent.Dev)": 1},
+	},
+	"drill_copy_windows.go": {
+		"drillCopyOpen":       {"runtimeconfig.WindowsPrivateBeneathWriter(root, name)": 1, "drillPlatformOpen(root, name, false)": 1, "ctx.Err()": 1},
+		"drillCopySingleLink": {"windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info)": 1, "windows.Handle(f.Fd())": 1, "f.Fd()": 1},
+	},
+	"drill_copy_other.go": {"drillCopyOpen": {}, "drillCopySingleLink": {}},
+}
+
+const drillCopyFlags = `flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
+		if write {
+			flags |= unix.O_WRONLY
+		}`
+
+const drillCopyDeviceGate = `if !ok || !drillCopySameDevice(stat, &parent) {
+			return unix.EXDEV
+		}`
+
+func checkpointDrillCopyContract(parsed map[string]*ast.File, sources map[string]string, failures map[string]bool) {
+	for name, owners := range drillCopyCalls {
+		source, file := strings.ReplaceAll(sources[name], "\r\n", "\n"), parsed[name]
+		failures["drill_copy_missing:"+name] = file == nil
+		if file == nil {
+			continue
+		}
+		seen, supported := map[string]bool{}, 0
+		for _, declaration := range file.Decls {
+			function, ok := declaration.(*ast.FuncDecl)
+			if !ok {
+				group := declaration.(*ast.GenDecl)
+				if group.Tok != token.IMPORT {
+					supported++
+					want := "const drillCopySupported = true"
+					if name == "drill_copy_other.go" {
+						want = "const drillCopySupported = false"
+					}
+					failures["drill_copy_global:"+name] = failures["drill_copy_global:"+name] || source[group.Pos()-1:group.End()-1] != want
+				}
+				continue
+			}
+			owner := function.Name.Name
+			allowed, listed := owners[owner]
+			failures["drill_copy_owner:"+name+":"+owner] = !listed || seen[owner]
+			seen[owner] = true
+			if function.Body == nil {
+				failures["drill_copy_body:"+name+":"+owner] = true
+				continue
+			}
+			called, counts, names := map[ast.Node]bool{}, map[string]int{}, map[string]int{}
+			ast.Inspect(function.Body, func(node ast.Node) bool {
+				switch node := node.(type) {
+				case *ast.CallExpr:
+					called[node.Fun] = true
+					counts[types.ExprString(node)]++
+				case *ast.Ident:
+					names[node.Name]++
+					if !called[node] && slices.Contains([]string{"drillPlatformAt", "drillPlatformOpen", "waitOutLease", "drillCopySameDevice"}, node.Name) {
+						failures["drill_copy_value:"+name+":"+node.Name] = true
+					}
+				case *ast.SelectorExpr:
+					text := types.ExprString(node)
+					if !called[node] && !slices.Contains(checkpointSystemSelectors[name], text) &&
+						!slices.Contains([]string{"os.FileInfo", "os.File", "os.Root", "context.Context", "stat.Dev", "parent.Dev", "st.Nlink", "info.NumberOfLinks", "ctx.Err"}, text) {
+						failures["drill_copy_value:"+name+":"+text] = true
+					}
+				}
+				return true
+			})
+			for text, count := range counts {
+				failures["drill_copy_call:"+name+":"+owner+":"+text] = allowed[text] != count
+			}
+			for text := range allowed {
+				failures["drill_copy_call:"+name+":"+owner+":"+text] = allowed[text] != counts[text]
+			}
+			body := source[function.Body.Pos()-1 : function.Body.End()-1]
+			switch name + ":" + owner {
+			case "drill_copy_linux.go:drillCopyOpen":
+				failures["drill_copy_flags"] = names["flags"] != 3 || strings.Count(body, drillCopyFlags) != 1
+				failures["drill_copy_parent"] = names["dir"] != 4 || names["last"] != 4
+				failures["drill_copy_device"] = strings.Count(body, drillCopyDeviceGate) != 1
+			case "drill_copy_linux.go:drillCopySingleLink":
+				failures["drill_copy_linux_links"] = !strings.Contains(body, " == nil && st.Nlink == 1\n}")
+			case "drill_copy_windows.go:drillCopyOpen":
+				failures["drill_copy_windows_parent"] = names["root"] != 2 || names["name"] != 2
+			case "drill_copy_windows.go:drillCopySingleLink":
+				failures["drill_copy_windows_links"] = !strings.Contains(body, " == nil && info.NumberOfLinks == 1\n}")
+			case "drill_copy_other.go:drillCopyOpen":
+				failures["drill_copy_other_open"] = body != "{\n\treturn nil, drillStorageError{reason: \"unsupported_fs\"}\n}"
+			case "drill_copy_other.go:drillCopySingleLink":
+				failures["drill_copy_other_links"] = body != "{ return false }"
+			}
+		}
+		failures["drill_copy_supported:"+name] = supported != 1
+		for owner := range owners {
+			failures["drill_copy_missing:"+name+":"+owner] = !seen[owner]
+		}
+	}
+}
 
 // drillReserveCalls are the reservation files' system, runtimeconfig and name-resolving calls by file, exact
 // text and count: rule (d) admits a system function there only as the function
@@ -844,7 +963,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 		}
 		for _, spec := range file.Imports {
 			if path := checkpointLiteral(spec.Path); spec.Name != nil && (slices.Contains([]string{"os", "syscall", "golang.org/x/sys/unix", "golang.org/x/sys/windows"}, path) ||
-				path == "github.com/witwave-ai/witself/internal/runtimeconfig" && strings.HasPrefix(name, "drill_reserve")) {
+				path == "github.com/witwave-ai/witself/internal/runtimeconfig" && (strings.HasPrefix(name, "drill_reserve") || drillCopyCalls[name] != nil)) {
 				failures["system_import:"+name+":"+path] = true // (d)
 			}
 		}
@@ -866,6 +985,9 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 				opens[node.Fun] = opens[node.Fun] || name == "checkpoint_unix.go" && text == `os.OpenRoot(c.path("pg") + checkpointRootHere)` || rootFile && text == "os.OpenRoot(c.recoveryDir() + checkpointRootHere)" ||
 					(name == "drill_storage.go" || name == "drill_reserve.go") && text == "os.OpenRoot(c.recoveryDir() + drillRootHere)"
 				reserved[node.Fun] = drillReserveCalls[name][text] != 0 // a listed call marks its function for (d)
+				for _, calls := range drillCopyCalls[name] {
+					reserved[node.Fun] = reserved[node.Fun] || calls[text] != 0
+				}
 				if selector, ok := node.Fun.(*ast.SelectorExpr); ok && rootFile && (types.ExprString(selector.X) == "os" || slices.Contains(checkpointRootMethods, selector.Sel.Name)) {
 					counted[text]++
 					inventoried[selector] = checkpointRootCalls[text] != 0
@@ -879,7 +1001,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 					failures["pathname_removal:"+name+":"+node.Sel.Name] = true
 				}
 				failures["forbidden_call:"+name+":"+text] = failures["forbidden_call:"+name+":"+text] || slices.Contains(checkpointForbiddenOS, text) // (c)
-				if (slices.Contains([]string{"syscall", "unix", "windows"}, receiver) || receiver == "runtimeconfig" && strings.HasPrefix(name, "drill_reserve")) &&
+				if (slices.Contains([]string{"syscall", "unix", "windows"}, receiver) || receiver == "runtimeconfig" && (strings.HasPrefix(name, "drill_reserve") || drillCopyCalls[name] != nil)) &&
 					!slices.Contains(checkpointSystemSelectors[name], text) && !reserved[node] {
 					failures["system_call:"+name+":"+text] = true // (d)
 				}
@@ -1223,6 +1345,9 @@ func checkpointSourceContract(sources map[string]string) []string {
 				}
 				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] != "" {
 					origin := declared[identifier.Name]
+					if drillCopyCalls[origin] != nil && drillCopyCalls[name] == nil {
+						failures["drill_copy_reference:"+name+":"+identifier.Name] = true
+					}
 					if checkpointFile && name != "drill_root.go" && origin == "drill_root.go" && !slices.Contains(drillRootShared[name], identifier.Name) {
 						failures["drill_reference:"+name+":"+identifier.Name] = true
 					}
@@ -1230,7 +1355,9 @@ func checkpointSourceContract(sources map[string]string) []string {
 						failures["drill_checkpoint_reference:"+name+":"+identifier.Name] = true
 					}
 					// The reservation is dark: no production file outside it names its declarations (N10).
-					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") {
+					copyWalk := owner == "drillCopyOpen" && (name == "drill_copy_linux.go" && identifier.Name == "drillPlatformAt" ||
+						name == "drill_copy_windows.go" && identifier.Name == "drillPlatformOpen")
+					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && !copyWalk {
 						failures["drill_reserve_reference:"+name+":"+identifier.Name] = true
 					}
 				}
@@ -1528,6 +1655,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 		!slices.Equal(drillReserveFileTail(parsed["drill_reserve.go"], sources["drill_reserve.go"], len(drillReserveFileProof)), drillReserveFileProof)
 	failures["journal_create_count"], failures["witness_name_spelling"], failures["inspect_summaries"] = journalCreates != 1, witnessSpellings != 1, inspectSummaries != 1
 	failures["checkpoint_tree_listed_seam"] = !listedUninitialized || listedReferences != 3
+	checkpointDrillCopyContract(parsed, sources, failures)
 	checkpointHeldContract(parsed, failures)
 	checkpointWaitingContract(parsed, failures)
 	checkpointTreeContract(parsed, failures)
@@ -1562,6 +1690,11 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const reserveSame = "// drillReserveSame reports"
 	const createCall = "unix.Openat(dir, last, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)"
 	mutations := []mutation{
+		{"drill_copy_flags", "drill_copy_linux.go", drillCopyFlags, strings.Replace(drillCopyFlags, "unix.O_WRONLY", "unix.O_WRONLY | unix.O_TRUNC", 1), "drill_copy_flags"},
+		{"drill_copy_parent", "drill_copy_linux.go", "var parent unix.Stat_t", "dir = -1\n\t\tvar parent unix.Stat_t", "drill_copy_parent"},
+		{"drill_copy_value", "drill_copy_linux.go", "a, err := anchor.Stat()", "statAnchor := anchor.Stat\n\t\ta, err := statAnchor()", "drill_copy_value:drill_copy_linux.go:anchor.Stat"},
+		{"drill_copy_wrong_owner", "drill_copy_windows.go", "var info windows.ByHandleFileInformation", "_, _ = runtimeconfig.WindowsPrivateBeneathWriter(nil, \"slot\")\n\tvar info windows.ByHandleFileInformation", "drill_copy_call:drill_copy_windows.go:drillCopySingleLink:runtimeconfig.WindowsPrivateBeneathWriter(nil, \"slot\")"},
+		{"drill_copy_windows_links", "drill_copy_windows.go", "info.NumberOfLinks == 1", "info.NumberOfLinks >= 1", "drill_copy_windows_links"},
 		{"drill_reserve_mutating", "drill_reserve_linux.go", reserveTail, "func drillReserveProbe(r *os.Root) { _ = r.Remove(\"x\") }\n\n" + reserveTail, "checkpoint_mutating_method:drill_reserve_linux.go:r.Remove"},
 		{"drill_reserve_second_create", "drill_reserve_linux.go", reserveTail, "func drillReserveProbe(dir int, last string) { _, _ = " + createCall + " }\n\n" + reserveTail,
 			"drill_reserve_call:drill_reserve_linux.go:unix.Openat(dir, last, unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC, 0o600)"},

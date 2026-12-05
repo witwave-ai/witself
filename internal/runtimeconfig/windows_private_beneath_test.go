@@ -43,7 +43,9 @@ func TestWindowsPrivateBeneathDecision(t *testing.T) {
 // nil seam included), of the seam, of a name-resolving os function, through
 // the held root, and every windows. composite literal with elements.
 var windowsPrivateBeneathCalls = map[string]int{
-	"windowsPrivateBeneath(root, name, create, directory, nil)": 1, "held(index)": 1, "held(len(parts) - 1)": 1,
+	"windowsPrivateBeneath(root, name, create, directory, nil)":               1,
+	"windowsPrivateBeneathAccess(root, name, false, false, true, nil)":        1,
+	"windowsPrivateBeneathAccess(root, name, create, directory, false, held)": 1, "held(index)": 1, "held(len(parts) - 1)": 1,
 	"windows.Handle(directoryHandle.Fd())": 1, "windows.GetFileInformationByHandle(parent, &rootInfo)": 1, "windows.GetFileInformationByHandle(next, &info)": 1,
 	"windows.CloseHandle(next)": 1, "windows.CloseHandle(handle)": 1, "windows.NewNTUnicodeString(name)": 1, "windowsPrivateBeneathParts(name)": 1,
 	"windowsPrivateCleanPath(`C:\\` + part)": 1, "windowsPrivateValidateHandle(handle, directory)": 1, `root.Open(".")`: 1,
@@ -71,8 +73,8 @@ var windowsPrivateBeneathOrder = []string{
 	"if:;err != nil || !windowsPrivateBeneathDirectory(info.FileAttributes, info.VolumeSerialNumber, rootInfo.VolumeSerialNumber)",
 	"call:windowsPrivateBeneathDirectory(info.FileAttributes, info.VolumeSerialNumber, rootInfo.VolumeSerialNumber)", "return:nil, windowsPrivateFailure(err)",
 	"if:;held != nil && held(index) != nil", "call:held(index)", "return:nil, windowsPrivateFailure(nil)",
-	"if:;directory", "if:;create", "if:descriptor, err = windowsPrivateDescriptor();err != nil", "call:windowsPrivateDescriptor()", "return:nil, err",
-	"if:access, disposition = access | windows.DELETE, windows.FILE_CREATE;!directory",
+	"if:;directory", "if:;write", "assign:access = windows.GENERIC_WRITE", "if:;create", "if:descriptor, err = windowsPrivateDescriptor();err != nil", "call:windowsPrivateDescriptor()", "return:nil, err",
+	"if:access, disposition = access | windows.DELETE, windows.FILE_CREATE;!directory", "assign:access = windows.GENERIC_WRITE | windows.DELETE",
 	"call:windowsPrivateAt(parent, parts[len(parts) - 1], access | windows.READ_CONTROL, windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE, disposition, options, descriptor)", "if:;err != nil", "return:nil, err",
 	"if:;held != nil && held(len(parts) - 1) != nil", "call:held(len(parts) - 1)",
 	"if:err = windowsPrivateValidateHandle(handle, directory);err == nil", "call:windowsPrivateValidateHandle(handle, directory)", `return:os.NewFile(uintptr(handle), "private object"), nil`,
@@ -90,7 +92,7 @@ var windowsPrivateBeneathSelectors = map[string]int{
 	"ByHandleFileInformation": 1, "CloseHandle": 2, "DELETE": 2, "ERROR_FILE_EXISTS": 1, "ERROR_INVALID_HANDLE": 1, "FILE_ATTRIBUTE_NORMAL": 1,
 	"FILE_CREATE": 2, "FILE_DIRECTORY_FILE": 2, "FILE_NON_DIRECTORY_FILE": 1, "FILE_OPEN": 2, "FILE_OPEN_REPARSE_POINT": 1, "FILE_READ_ATTRIBUTES": 1,
 	"FILE_SHARE_DELETE": 1, "FILE_SHARE_READ": 2, "FILE_SHARE_WRITE": 2, "FILE_SYNCHRONOUS_IO_NONALERT": 1, "FILE_TRAVERSE": 2, "GENERIC_READ": 1,
-	"GENERIC_WRITE": 1, "GetFileInformationByHandle": 2, "Handle": 3, "IO_STATUS_BLOCK": 1, "InvalidHandle": 5, "NTStatus": 1, "NewNTUnicodeString": 1,
+	"GENERIC_WRITE": 2, "GetFileInformationByHandle": 2, "Handle": 3, "IO_STATUS_BLOCK": 1, "InvalidHandle": 5, "NTStatus": 1, "NewNTUnicodeString": 1,
 	"NtCreateFile": 1, "OBJECT_ATTRIBUTES": 1, "OBJ_CASE_INSENSITIVE": 1, "READ_CONTROL": 1, "SECURITY_DESCRIPTOR": 2, "STATUS_FILE_IS_A_DIRECTORY": 1,
 	"STATUS_OBJECT_NAME_COLLISION": 1, "SYNCHRONIZE": 1,
 }
@@ -128,14 +130,21 @@ func TestWindowsPrivateBeneathSourceContract(t *testing.T) {
 		{"validate_created", "directory); err == nil {", "directory); err == nil || create {", "beneath_statement:if:err = windowsPrivateValidateHandle(handle, directory);err == nil || create"},
 		{"validate_directory", "directory); err == nil {", "directory); err == nil || directory {", "beneath_statement:if:err = windowsPrivateValidateHandle(handle, directory);err == nil || directory"},
 		{"seam_second", "\tif held != nil && held(len(parts)-1) != nil {\n\t\terr = windowsPrivateFailure(nil)\n\t} else if err", "\tif err", "beneath_count:held(len(parts) - 1)"},
+		{"writer_create", "windowsPrivateBeneathAccess(root, name, false, false, true, nil)", "windowsPrivateBeneathAccess(root, name, true, false, true, nil)",
+			"beneath_count:windowsPrivateBeneathAccess(root, name, false, false, true, nil)"},
+		{"writer_privacy", "directory); err == nil {", "directory); err == nil || write {",
+			"beneath_statement:if:err = windowsPrivateValidateHandle(handle, directory);err == nil || write"},
 		{"wrapper_seam", "directory, nil)", "directory, func(int) error { return nil })", "beneath_call:windowsPrivateBeneath(root, name, create, directory, (func(int) error literal))"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			if strings.Count(source, row.old) != 1 {
 				t.Fatal("a mutation must replace exactly one source site")
 			}
-			if keys := windowsPrivateBeneathContract(strings.Replace(source, row.old, row.new, 1)); !slices.Contains(keys, row.key) {
-				t.Fatalf("the beneath walk source contract accepted the mutant: %q", keys)
+			mutated := strings.Replace(source, row.old, row.new, 1)
+			for _, ending := range []string{"\n", "\r\n"} {
+				if keys := windowsPrivateBeneathContract(strings.ReplaceAll(mutated, "\n", ending)); !slices.Contains(keys, row.key) {
+					t.Fatalf("the beneath walk source contract accepted the mutant: %q", keys)
+				}
 			}
 		})
 	}
@@ -180,9 +189,13 @@ func windowsPrivateBeneathContract(source string) []string {
 	// The two functions' guards, results and watched calls, in source order.
 	var order []string
 	for _, declaration := range file.Decls {
-		if function, ok := declaration.(*ast.FuncDecl); ok && function.Body != nil && slices.Contains([]string{"windowsPrivateBeneath", "windowsPrivateAt"}, function.Name.Name) {
+		if function, ok := declaration.(*ast.FuncDecl); ok && function.Body != nil && slices.Contains([]string{"windowsPrivateBeneathAccess", "windowsPrivateAt"}, function.Name.Name) {
 			ast.Inspect(function.Body, func(node ast.Node) bool {
 				switch node := node.(type) {
+				case *ast.AssignStmt:
+					if windowsPrivateBeneathList(node.Lhs) == "access" {
+						order = append(order, "assign:"+windowsPrivateBeneathInit(node))
+					}
 				case *ast.IfStmt:
 					order = append(order, "if:"+windowsPrivateBeneathInit(node.Init)+";"+types.ExprString(node.Cond))
 				case *ast.CaseClause:

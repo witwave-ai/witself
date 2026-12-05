@@ -23,11 +23,22 @@ import (
 // drill record open is excluded (OQ9). The checkpoint tree's open reaches it
 // through the private beneath walk (LC-CKPT-WALK-1C1).
 var leaseWaitSites = []string{"files_other.go:openPrivateReader", "files_other.go:openPrivateWriter", "checkpoint_unix.go:openCheckpointSource", "lock_unix.go:openLockFile",
-	"checkpoint_tree_unix.go:open", "checkpoint_journal_binding_unix.go:openCheckpointJournalFile"}
+	"checkpoint_tree_unix.go:open", "checkpoint_journal_binding_unix.go:openCheckpointJournalFile", leaseWaitDrillCopySite}
 
 // leaseWaitExcluded: the dark drill record open (OQ9); leaseWaitPlain: the one
 // plain open in a file holding a site, pinned to pass its caller's flags only.
 const leaseWaitExcluded, leaseWaitPlain = "drill_root.go:drillRootHeld", "files_other.go:openPrivateFile"
+
+const leaseWaitDrillCopySite = "drill_copy_linux.go:drillCopyOpen"
+
+const leaseWaitDrillCopyOpen = `waitOutLease(ctx, last, func(string) (os.FileInfo, error) {
+			return anchor.Stat()
+		}, func() (int, error) {
+			if err := ctx.Err(); err != nil {
+				return -1, err
+			}
+			return unix.Openat(dir, last, flags, 0)
+		})`
 
 // leaseWaitBody and leaseWaitValues are waitOutLease and leaseWait's value as
 // gofmt prints them, comments aside: calls time.Now(), open(), lstat(path),
@@ -157,7 +168,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).checkpointOps", "(*Cell).checkpointSummaries", "(*Cell).closeCheckpointFailure", "(*Cell).closeCheckpointLeftover", "(*Cell).listCheckpoints",
 	"(*Cell).openCheckpointEntry", "(*Cell).admitDeleteCheckpoint", "openPrincipalCredentialFile", "(*checkpointTree).open", "(*checkpointTree).witness",
 	"readJSON", "readManifest", "readManifestBy", "readServiceRecordJSON", "readManifestJSON", "openAdmissionRecord", "(*Cell).readServiceControlEndpointRecordBy", "(*Cell).serviceControlSecretBy", "(*Cell).cleanupInterruption", "(*Cell).processState", "(*Cell).processStateWithRecord", "serviceAdapterRemovalHostLock", "(*Cell).checkpointCold",
-	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord"})
+	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen"})
 
 // The service entries can call only these lease-aware readers with their own context.
 var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).serviceDescriptorForOwner (*Cell).readServiceDescriptor (*Cell).readServiceDescriptorForOwner
@@ -920,7 +931,14 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 			} else if found[site] = !windows && site != leaseWaitExcluded && (nonblocking || holds || slices.Contains(leaseWaitSites, site)); !found[site] {
 				continue
 			}
+			copyWaits := 0
 			for _, call := range calls {
+				if site == leaseWaitDrillCopySite && types.ExprString(call.Fun) == "waitOutLease" {
+					copyWaits++
+					start, end := fset.PositionFor(call.Pos(), false).Offset, fset.PositionFor(call.End(), false).Offset
+					found[site+":open"] = copyWaits == 1 && len(call.Args) == 4 &&
+						leaseWaitOwnContext(function, call.Args[0]) && lf[name][start:end] == leaseWaitDrillCopyOpen
+				}
 				if selector, ok := call.Fun.(*ast.SelectorExpr); ok && (slices.Contains([]string{"os.Open", "os.OpenFile", "syscall.Open", "unix.Open"}, types.ExprString(selector)) || selector.Sel.Name == "OpenFile") {
 					failures["lease_wait_caller:"+site] = failures["lease_wait_caller:"+site] || !leaseWaitThrough(function, calls, call)
 					found[site+":open"] = true
@@ -1224,6 +1242,9 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"checkpoint_other_lstat", "checkpoint_unix.go", "waitOutLease(ctx, name, root.Lstat,", "waitOutLease(ctx, name, os.Lstat,", "lease_wait_caller:checkpoint_unix.go:openCheckpointSource"},
 		{"lock_direct", "lock_unix.go", "waitOutLease(ctx, path, os.Lstat, func() (int, error) { return syscall.Open(path, flags, 0o600) })", "syscall.Open(path, flags, 0o600)",
 			"lease_wait_caller:lock_unix.go:openLockFile"},
+		{"copy_wait_context", "drill_copy_linux.go", "waitOutLease(ctx, last,", "waitOutLease(context.Background(), last,", "lease_wait_caller:" + leaseWaitDrillCopySite},
+		{"copy_wait_stat", "drill_copy_linux.go", "return anchor.Stat()", "return os.Lstat(last)", "lease_wait_caller:" + leaseWaitDrillCopySite},
+		{"copy_wait_operation_check", "drill_copy_linux.go", leaseWaitDrillCopyOpen, strings.Replace(leaseWaitDrillCopyOpen, "\t\t\tif err := ctx.Err(); err != nil {\n\t\t\t\treturn -1, err\n\t\t\t}\n", "", 1), "lease_wait_caller:" + leaseWaitDrillCopySite},
 		{"tree_open_direct", "checkpoint_tree_unix.go", tree, "\t_ = ctx\n\treturn privateBeneathOpen(t.recovery, t.name(name), t.want, label)", "lease_wait_caller:checkpoint_tree_unix.go:open"},
 		{"new_never_waiting_open", "files.go", "func regularFile(", "func readLeased(path string) (*os.File, error) { return os.OpenFile(path, syscall.O_NONBLOCK, 0) }\nfunc regularFile(",
 			"lease_wait_caller:files.go:readLeased"},
