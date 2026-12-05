@@ -2159,6 +2159,15 @@ BEGIN
            OR source_time IS NULL OR NOT pg_catalog.isfinite(source_time) THEN
             RAISE EXCEPTION 'sync admission shape' USING ERRCODE = 'D0003';
         END IF;
+        -- A111 (RA B1, note 6): the supplied time roundtrips with the staged
+        -- UTC text (SPEC3:686) only from year 0001 to 9999 AD; a time before
+        -- 0001 AD, the zero time (refused as the touch's zero time is) and a
+        -- time from year 10000 are invalid timestamps (D0003).
+        IF source_time < '0001-01-01 00:00:00+00'::timestamptz
+           OR source_time = '0001-01-01 00:00:00+00'::timestamptz
+           OR source_time >= '10000-01-01 00:00:00+00'::timestamptz THEN
+            RAISE EXCEPTION 'sync admission shape' USING ERRCODE = 'D0003';
+        END IF;
         IF pg_catalog.jsonb_typeof(touch) IS DISTINCT FROM 'object'
            OR NOT touch ?& touch_keys OR touch - touch_keys <> '{}'::jsonb
            OR pg_catalog.jsonb_typeof(touch->'agent_id') IS DISTINCT FROM 'string'
@@ -2194,6 +2203,25 @@ BEGIN
        OR touch->'prior_operation_id' IS DISTINCT FROM 'null'::jsonb THEN
         RAISE EXCEPTION 'sync admission denied: stage touch not target' USING ERRCODE = 'D0001';
     END IF;
+    -- S11, the generation (A111 (1)): on the absent arm the generation the
+    -- stage writes is the validated empty-target generation (SPEC3:706), the
+    -- destination generation the opening froze as expected.target_generation
+    -- (SPEC3:700), compared as the JSON string the opening stored; else D0001.
+    IF c#>'{expected,target_generation}'
+       IS DISTINCT FROM pg_catalog.to_jsonb(pg_catalog.encode(generation, 'hex')) THEN
+        RAISE EXCEPTION 'sync admission denied: stage generation not target' USING ERRCODE = 'D0001';
+    END IF;
+    -- S11a (A111 (2)): the absent arm only. Both prior references are absent,
+    -- so the incoming generation the opening froze (submitted_generation, the
+    -- absent basis's object_generation) must be the assigned target generation:
+    -- otherwise the two absent references have no distinct generation-bearing
+    -- representation (SPEC3:625, row 62) and the prior evidence is unavailable
+    -- (D0004, SPEC3:490). Nothing is written. Go refuses this case locally on
+    -- the ordinary path (row 62's 00000); this is the floor under a caller that
+    -- skips that comparison.
+    IF c#>'{expected,submitted_generation}' IS DISTINCT FROM c#>'{expected,target_generation}' THEN
+        RAISE EXCEPTION 'sync admission basis unavailable: stage generations differ' USING ERRCODE = 'D0004';
+    END IF;
     -- S12 (L4, A85 (1), A90): the live agent FOR UPDATE, then the target read
     -- again in a statement of its own. After sync_d_observe the binding's
     -- transaction already holds the agent's row, and sync_d_require has
@@ -2215,12 +2243,14 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'sync admission denied: stage target not live' USING ERRCODE = 'D0001';
     END IF;
-    -- S13: the preference row FOR UPDATE, expecting none (the absent arm).
+    -- S13: the preference row FOR UPDATE, expecting none (the absent arm). A
+    -- row found where absence was observed is the observed prior no longer
+    -- established: D0004 basis_unavailable (SPEC3:558, row 63; A111).
     PERFORM 1 FROM @app@.agent_dashboard_preferences AS p
      WHERE p.account_id = account AND p.realm_id = realm AND p.agent_id = agent
      FOR UPDATE;
     IF FOUND THEN
-        RAISE EXCEPTION 'sync admission denied: stage target present' USING ERRCODE = 'D0001';
+        RAISE EXCEPTION 'sync admission basis unavailable: stage target present' USING ERRCODE = 'D0004';
     END IF;
     -- S14: the live capture at the binding's fence FOR SHARE, as sync_admit
     -- reads it (0003:125-130); sync_d_require checked the same predicates

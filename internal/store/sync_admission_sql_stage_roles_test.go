@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -204,6 +205,7 @@ func syncDStageSQLRoleParent(t *testing.T) {
 		t.Helper()
 		in := newSyncDOpenInput(account, realm, agent, syncDOp, "inbound")
 		in.sequence(syncDObserve2Sequence)
+		syncDStageOpening(nil)(&in)
 		xid, pid, err := open(tx, in)
 		syncDAssert(t, err == nil, site+": open failed")
 		observed, err := observe(tx, xid, pid)
@@ -329,28 +331,54 @@ func syncDStageSQLRoleParent(t *testing.T) {
 	})
 
 	// The application role (the server principal) and the inbound login
-	// write none of the seven relations directly: the six of the sync schema
-	// are not granted (42501); the preference row of a captured account is
-	// refused by the writer guard (0003:86-96).
-	for _, rel := range []struct{ name, insert string }{
-		{"Operation", "INSERT INTO sync_operations (account_id) VALUES ($1)"},
-		{"Payload", "INSERT INTO sync_operation_payloads (account_id) VALUES ($1)"},
-		{"Admission", "INSERT INTO sync_tx_admissions (account_id) VALUES ($1)"},
-		{"Preference", "INSERT INTO agent_dashboard_preferences (agent_id,account_id,realm_id,prefs) VALUES ('" + agent + "',$1,'" + realm + "','{}')"},
-		{"Journal", "INSERT INTO sync_tx_touches (account_id) VALUES ($1)"},
-		{"Bundle", "INSERT INTO sync_bundles (account_id) VALUES ($1)"},
-		{"Member", "INSERT INTO sync_bundle_operations (account_id) VALUES ($1)"},
+	// write none of the seven relations directly (A111, RB B1 and N11): from
+	// the catalog the role holds none of INSERT, UPDATE, DELETE and TRUNCATE
+	// on the relation (for INSERT and UPDATE, on no column either), one
+	// assertion each, and each of the four statements is refused 42501. The
+	// preference relation is the exception for the application role, whose
+	// own relation it is (V3:509 grants it the four): its direct write of a
+	// captured account's row is refused by the writer guard (0003:86-96).
+	for _, rel := range []struct{ name, table, insert string }{
+		{"Operation", "sync_operations", "INSERT INTO %s (account_id) VALUES ($1)"},
+		{"Payload", "sync_operation_payloads", "INSERT INTO %s (account_id) VALUES ($1)"},
+		{"Admission", "sync_tx_admissions", "INSERT INTO %s (account_id) VALUES ($1)"},
+		{"Preference", "agent_dashboard_preferences", "INSERT INTO %s (agent_id,account_id,realm_id,prefs) VALUES ('" + agent + "',$1,'" + realm + "','{}')"},
+		{"Journal", "sync_tx_touches", "INSERT INTO %s (account_id) VALUES ($1)"},
+		{"Bundle", "sync_bundles", "INSERT INTO %s (account_id) VALUES ($1)"},
+		{"Member", "sync_bundle_operations", "INSERT INTO %s (account_id) VALUES ($1)"},
 	} {
 		run("DirectWrite/"+rel.name, func(t *testing.T) {
-			statement := strings.Replace(rel.insert, "INSERT INTO ", "INSERT INTO "+schema+".", 1)
-			_, err := conns[inbound].ExecContext(ctx, statement, account)
-			syncDAssert(t, syncTestSQLState(err) == "42501", "stage sql inbound login wrote the "+rel.name+" relation directly")
-			_, err = conns[server].ExecContext(ctx, statement, account)
-			if rel.name == "Preference" {
-				syncDAssert(t, refused(err, "P0001", syncDStgGuard), "stage sql application role's direct preference write was not refused by the writer guard")
-				return
+			table := schema + "." + rel.table
+			statements := [][2]string{
+				{"INSERT", fmt.Sprintf(rel.insert, table)},
+				{"UPDATE", "UPDATE " + table + " SET account_id = $1 WHERE account_id = $1"},
+				{"DELETE", "DELETE FROM " + table + " WHERE account_id = $1"},
+				{"TRUNCATE", "TRUNCATE " + table},
 			}
-			syncDAssert(t, syncTestSQLState(err) == "42501", "stage sql application role wrote the "+rel.name+" relation directly")
+			for _, role := range []string{inbound, server} {
+				who := map[string]string{inbound: "inbound login", server: "application role"}[role]
+				if role == server && rel.name == "Preference" {
+					_, err := conns[server].ExecContext(ctx, statements[0][1], account)
+					syncDAssert(t, refused(err, "P0001", syncDStgGuard), "stage sql application role's direct preference write was not refused by the writer guard")
+					continue
+				}
+				for _, statement := range statements {
+					var held bool
+					err := ownerConn.QueryRowContext(ctx, "SELECT has_table_privilege($1, $2::regclass, $3)", role, table, statement[0]).Scan(&held)
+					if err == nil && !held && (statement[0] == "INSERT" || statement[0] == "UPDATE") {
+						err = ownerConn.QueryRowContext(ctx, "SELECT has_any_column_privilege($1, $2::regclass, $3)", role, table, statement[0]).Scan(&held)
+					}
+					syncDAssert(t, err == nil && !held, "stage sql "+who+" holds "+statement[0]+" on the "+rel.name+" relation")
+				}
+				for _, statement := range statements {
+					args := []any{account}
+					if statement[0] == "TRUNCATE" {
+						args = nil
+					}
+					_, err := conns[role].ExecContext(ctx, statement[1], args...)
+					syncDAssert(t, syncTestSQLState(err) == "42501", "stage sql "+who+"'s "+statement[0]+" of the "+rel.name+" relation was not refused 42501")
+				}
+			}
 		})
 	}
 

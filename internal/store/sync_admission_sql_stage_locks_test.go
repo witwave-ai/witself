@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -38,15 +39,19 @@ func syncDStageCommitted(ctx context.Context, t *testing.T, db *sql.DB, account,
 // syncDStageCaller opens the caller's inbound binding on its own connection
 // and observes it `absent` through sync_d_observe, or, with patched, has the
 // owner write the record `absent` and the phase observed (no lock held).
+// After the opening it requires the frozen basis's prior to be of kind (as
+// syncDObserve2Caller does; A111, RB N8): the caller states the kind apart
+// from the table its set comes from.
 func syncDStageCaller(ctx context.Context, t *testing.T, db *sql.DB, account, site string, patched bool,
-	set func(*syncDOpenInput)) (syncDBindingFixture, syncDOpenInput, *sql.Conn) {
+	set func(*syncDOpenInput), kind string) (syncDBindingFixture, syncDOpenInput, *sql.Conn) {
 	t.Helper()
 	conn, err := db.Conn(ctx)
 	syncDAssert(t, err == nil, site+": caller connection unavailable")
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	syncDAssert(t, err == nil, site+": caller transaction did not begin")
 	f := syncDBindingFixture{t: t, tx: tx, db: db, account: account, realm: account + ".realm", agent: account + ".agent"}
-	in := f.observe2Open(set, site)
+	in := f.observe2Open(syncDStageOpening(set), site)
+	syncDAssert(t, f.stageBasisFrozen(site).kind == kind, site+": the opening did not freeze the prior the leaf declares")
 	if patched {
 		f.patch(site+": record patch failed", syncDObserve2RecordOf(f, "ordinary", "absent"))
 	} else {
@@ -115,7 +120,7 @@ func syncDStageLockLeaf(t *testing.T, db *sql.DB, name string) {
 	account := "fixture.Stage.Locks." + name
 	syncDStageCommitted(ctx, t, db, account, site)
 	patched := strings.HasPrefix(name, "Patched")
-	f, in, conn := syncDStageCaller(ctx, t, db, account, site, patched, nil)
+	f, in, conn := syncDStageCaller(ctx, t, db, account, site, patched, nil, "absent")
 	defer func() { _ = conn.Close() }()
 	defer func() { _ = f.tx.Rollback() }()
 	probe, err := db.Conn(ctx)
@@ -198,11 +203,12 @@ func syncDStageLockLeaf(t *testing.T, db *sql.DB, name string) {
 		syncDAssert(t, finalized == want && counter == want && prior == want-1,
 			fmt.Sprintf("%s: the stage did not take the position after the counter it read after the wait", site))
 		c := f.capsule(site)
-		syncDAssert(t, syncDStageJSONEqual(string(c["staged"]), fmt.Sprintf(`{"agent":%q,"bundle_id":%q,"comparison_key_id":%q,"finalized":"%d","generation":"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3","input":%q,"realm":%q,"updated_at":%q}`,
+		syncDAssert(t, syncDStageJSONEqual(string(c["staged"]), fmt.Sprintf(`{"agent":%q,"bundle_id":%q,"comparison_key_id":%q,"finalized":"%d","generation":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","input":%q,"realm":%q,"updated_at":%q}`,
 			f.agent, syncDOp, syncDStgKey, want, strings.Repeat("ab", 32), f.realm, syncDStgTime)), site+": the staged record does not name the position taken")
 	case "PatchedPreferenceInsertCommitted":
-		// S13 reads the row after the wait at S12.
-		syncDAssert(t, code == "D0001" && text == syncDStgPresent, site+": the stage did not refuse the preference row committed while it waited")
+		// S13 reads the row after the wait at S12: the observed absence is
+		// no longer established, D0004 (row 63, A111).
+		syncDAssert(t, code == "D0004" && text == syncDStgPresent, site+": the stage did not refuse the preference row committed while it waited")
 		f.exec(site+": caller savepoint rollback failed", "ROLLBACK TO SAVEPOINT sync_d_stage_wait")
 		f.stageNoEvidence(site)
 	case "PatchedPreferenceInsertRolledBack", "PatchedAgentHeldUnchanged":
@@ -230,7 +236,7 @@ func syncDStageCorruptNames() string {
 	return strings.Join([]string{"ValidCallWaits", "DispositionCorrupt", "DispositionNotNew", "TargetNotOpened", "PhaseStaged",
 		"PhaseInitial", "RecordNotObject", "RecordStatusOperation", "RecordPurposeSource", "RecordOtherAgent",
 		"RecordAbsentOverCollision", "RecordUnavailable", "BasisCorrupt", "BasisNotAbsent", "EffectiveCorrupt",
-		"ExpectedPrior", "Shape", "OriginalNotFrozen", "TouchNotTarget"}, " ")
+		"ExpectedPrior", "Shape", "OriginalNotFrozen", "TouchNotTarget", "GenerationNotTarget", "GenerationsDiffer"}, " ")
 }
 
 func syncDStageCorruptLeaf(t *testing.T, db *sql.DB, name string) {
@@ -241,10 +247,20 @@ func syncDStageCorruptLeaf(t *testing.T, db *sql.DB, name string) {
 	account := "fixture.Stage.Corrupt." + name
 	syncDStageCommitted(ctx, t, db, account, site)
 	var set func(*syncDOpenInput)
-	if name == "BasisNotAbsent" {
-		_, set, _ = syncDObserve2Prior(t, "Operation")
+	kind := "absent"
+	switch name {
+	case "BasisNotAbsent":
+		// The leaf declares the operation prior (A111, RB N8 and H2): the
+		// kind syncDObserve2Prior derives by name and the kind the opening
+		// froze are both required to be the operation's, written here.
+		var derived string
+		_, set, derived = syncDObserve2Prior(t, "Operation")
+		syncDAssert(t, derived == "operation", site+": the declared prior is not the operation's")
+		kind = "operation"
+	case "GenerationsDiffer":
+		set = func(in *syncDOpenInput) { in.expected["target_generation"] = syncDOpenTarget }
 	}
-	f, in, conn := syncDStageCaller(ctx, t, db, account, site, true, set)
+	f, in, conn := syncDStageCaller(ctx, t, db, account, site, true, set, kind)
 	defer func() { _ = conn.Close() }()
 	defer func() { _ = f.tx.Rollback() }()
 	a := f.stageArgs(in)
@@ -305,6 +321,17 @@ func syncDStageCorruptLeaf(t *testing.T, db *sql.DB, name string) {
 	case "TouchNotTarget":
 		syncDStageTouch("object_generation", strings.Repeat("c4", 16))(f, &a)
 		state, message = "D0001", syncDStgTouch
+	case "GenerationNotTarget":
+		a.generation = bytes.Repeat([]byte{0xc3}, 16)
+		syncDStageTouch("object_generation", strings.Repeat("c3", 16))(f, &a)
+		state, message = "D0001", syncDStgNotTarget
+	case "GenerationsDiffer":
+		submitted, target := f.stageGenerations(site)
+		syncDAssert(t, submitted == `"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"` && target == `"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"`,
+			site+": the opening did not freeze the two generations the leaf declares")
+		a.generation = bytes.Repeat([]byte{0xb2}, 16)
+		syncDStageTouch("object_generation", syncDOpenTarget)(f, &a)
+		state, message = "D0004", syncDStgDiffer
 	default:
 		t.Fatal("unknown stage corrupt leaf: " + name)
 	}

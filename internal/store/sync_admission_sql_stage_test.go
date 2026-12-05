@@ -43,7 +43,9 @@ const (
 	syncDStgShape       = "sync admission shape"
 	syncDStgOriginal    = "sync admission denied: stage original not frozen"
 	syncDStgTouch       = "sync admission denied: stage touch not target"
-	syncDStgPresent     = "sync admission denied: stage target present"
+	syncDStgPresent     = "sync admission basis unavailable: stage target present"
+	syncDStgNotTarget   = "sync admission denied: stage generation not target"
+	syncDStgDiffer      = "sync admission basis unavailable: stage generations differ"
 	syncDStgIncarnation = "sync admission denied: stage incarnation missing"
 	syncDStgCounter     = "sync admission denied: stage counter missing"
 	syncDStgGuard       = "sync writer not admitted"
@@ -63,10 +65,29 @@ const (
 	syncDStgPriorCount = 5
 )
 
+// syncDStgGeneration is the generation every default stage writes (A111 (1)):
+// the validated empty-target generation, equal to the incoming generation
+// the default opening submits (syncDOpenSubmitted), which syncDStageOpening
+// freezes as the target generation too (A111 (2)).
 var (
 	syncDStgInput      = bytes.Repeat([]byte{0xab}, 32)
-	syncDStgGeneration = bytes.Repeat([]byte{0xc3}, 16)
+	syncDStgGeneration = bytes.Repeat([]byte{0xa1}, 16)
 )
+
+// syncDStageOpening is the change every stage leaf's opening makes before its
+// own shape: the frozen target generation is the stage's generation. The
+// shared default opening (newSyncDOpenInput) submits syncDOpenSubmitted and
+// names syncDOpenTarget as the destination's; the stage's accepted path needs
+// the two equal (S11a) and equal to the generation it writes (S11). A shape
+// may name another target after it.
+func syncDStageOpening(shape func(*syncDOpenInput)) func(*syncDOpenInput) {
+	return func(in *syncDOpenInput) {
+		in.expected["target_generation"] = hex.EncodeToString(syncDStgGeneration)
+		if shape != nil {
+			shape(in)
+		}
+	}
+}
 
 const syncDStageStatement = `SELECT s.document::text, to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
 	FROM sync_d_stage($1,decode($2,'hex'),$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12::jsonb,$13::timestamptz,$14::jsonb) AS s`
@@ -164,18 +185,42 @@ func (f syncDBindingFixture) stageCounter(last int, site string) {
 // through sync_d_observe (`absent`), and seeds the counter.
 func (f *syncDBindingFixture) stageReady(shape func(*syncDOpenInput), site string) syncDOpenInput {
 	f.t.Helper()
-	in := f.observe2Open(shape, site)
+	in := f.observe2Open(syncDStageOpening(shape), site)
 	f.observeAnswer(f.observeArgs("ordinary"), "absent", site+": the observation before the stage was not answered absent")
 	f.stageCounter(syncDStgPriorCount, site)
 	return in
 }
 
-// stageAccepted calls the routine and requires the written document and time.
+// stageAccepted calls the routine and requires the written document and time;
+// then, as a standing assertion (A111, RA B1 and P5 #95), the staged record's
+// time text read back as a timestamptz is the written row's time.
 func (f syncDBindingFixture) stageAccepted(a syncDStageArgs, fatal string) (string, string) {
 	f.t.Helper()
 	document, at, err := f.stageRows(a)
 	syncDAssert(f.t, err == nil, f.text(fatal+": the stage was not accepted"))
+	syncDAssert(f.t, f.stageTimeReadsBack(), f.text(fatal+": the staged time text does not read back as the written row's time"))
 	return document, at
+}
+
+// stageGenerations is the frozen submitted and target generations of the
+// leaf's binding, as JSON.
+func (f syncDBindingFixture) stageGenerations(fatal string) (string, string) {
+	f.t.Helper()
+	var expected map[string]json.RawMessage
+	syncDAssert(f.t, json.Unmarshal(f.capsule(fatal)["expected"], &expected) == nil, f.text(fatal+": the frozen expected member is not an object"))
+	return string(expected["submitted_generation"]), string(expected["target_generation"])
+}
+
+// stageTimeReadsBack reports whether the staged record's updated_at, read back
+// as a timestamptz, is the written preference row's time.
+func (f syncDBindingFixture) stageTimeReadsBack() bool {
+	f.t.Helper()
+	var same bool
+	err := f.tx.QueryRowContext(context.Background(), `SELECT ((b.manifest_version::jsonb) #>> '{staged,updated_at}')::timestamptz = p.updated_at
+		FROM sync_writer_capabilities b JOIN agent_dashboard_preferences p ON p.account_id = b.account_id
+		WHERE b.account_id=$1 AND b.principal=session_user AND NOT b.enabled AND b.capability LIKE '$d/open/%'
+		AND p.realm_id=$2 AND p.agent_id=$3`, f.account, f.realm, f.agent).Scan(&same)
+	return err == nil && same
 }
 
 // syncDStageImageQuery is the image of one account's rows of the seven
@@ -337,9 +382,10 @@ func syncDStageParent(t *testing.T) {
 	syncDStageRunGroup(t, db, leaf, "Target", syncDStageTargetNames, syncDStageTargetLeaves)
 	syncDStageRunGroup(t, db, leaf, "Phase", syncDStagePhaseNames, syncDStagePhaseLeaves)
 	syncDStageRunGroup(t, db, leaf, "Observation", syncDStageObservationNames, syncDStageObservationLeaves)
-	syncDStageRunGroup(t, db, leaf, "Basis", syncDStageBasisNames(), syncDStageBasisLeaves)
-	syncDStageRunGroup(t, db, leaf, "Shape", syncDStageShapeNames(), syncDStageShapeLeaves)
-	syncDStageRunGroup(t, db, leaf, "Consistency", syncDStageConsistencyNames(), syncDStageConsistencyLeaves)
+	syncDStageRunGroup(t, db, leaf, "Basis", syncDStageBasisNames, syncDStageBasisLeaves)
+	syncDStageRunGroup(t, db, leaf, "Shape", syncDStageShapeNames, syncDStageShapeLeaves)
+	syncDStageRunGroup(t, db, leaf, "Consistency", syncDStageConsistencyNames, syncDStageConsistencyLeaves)
+	syncDStageRunGroup(t, db, leaf, "Bounds", syncDStageBoundsNames, syncDStageBoundsLeaves)
 	syncDStageRunGroup(t, db, leaf, "Rows", syncDStageRowsNames, syncDStageRowsLeaves)
 	syncDStageRunGroup(t, db, leaf, "Guard", syncDStageGuardNames, syncDStageGuardLeaves)
 	syncDStageRunGroup(t, db, leaf, "Commit", syncDStageCommitNames, syncDStageCommitLeaves)
@@ -352,6 +398,49 @@ func syncDStageParent(t *testing.T) {
 	want := syncDStagePaths()
 	slices.Sort(want)
 	syncDAssert(t, slices.Equal(got, want), "stage leaf census mismatch")
+	// The census of Shape, Basis and Consistency is written out apart from the
+	// tables its leaves read (A111, RA note 7): a table entry that no census
+	// name runs is an entry no leaf proves.
+	syncDAssert(t, slices.Equal(syncDStageTableNames(), syncDStageCensusTableNames()), "stage table entries are not the census's names")
+}
+
+// syncDStageTableNames are the names the Shape, Consistency and Basis tables
+// hold, sorted; syncDStageCensusTableNames are the census's names that read a
+// table entry, sorted.
+func syncDStageTableNames() []string {
+	var names []string
+	for _, s := range syncDStageShapes {
+		names = append(names, "Shape/"+s.name)
+	}
+	for _, s := range syncDStageConsistency {
+		names = append(names, "Consistency/"+s.name)
+	}
+	for _, s := range syncDObserve2Shapes {
+		if s.name != "Absent" {
+			names = append(names, "Basis/Absent"+s.name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func syncDStageCensusTableNames() []string {
+	var names []string
+	for _, name := range strings.Fields(syncDStageShapeNames) {
+		names = append(names, "Shape/"+name)
+	}
+	for _, name := range strings.Fields(syncDStageConsistencyNames) {
+		if _, special := syncDStageConsistencySpecial[name]; !special {
+			names = append(names, "Consistency/"+name)
+		}
+	}
+	for _, name := range strings.Fields(syncDStageBasisNames) {
+		if _, ok := syncDStageBasisDeclared(name); ok {
+			names = append(names, "Basis/"+name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // syncDStagePaths is the leaf census of the parent, written out by group.
@@ -368,9 +457,10 @@ func syncDStagePaths() []string {
 	add("Target", syncDStageTargetNames)
 	add("Phase", syncDStagePhaseNames)
 	add("Observation", syncDStageObservationNames)
-	add("Basis", syncDStageBasisNames())
-	add("Shape", syncDStageShapeNames())
-	add("Consistency", syncDStageConsistencyNames())
+	add("Basis", syncDStageBasisNames)
+	add("Shape", syncDStageShapeNames)
+	add("Consistency", syncDStageConsistencyNames)
+	add("Bounds", syncDStageBoundsNames)
 	add("Rows", syncDStageRowsNames)
 	add("Guard", syncDStageGuardNames)
 	add("Commit", syncDStageCommitNames)
@@ -379,7 +469,8 @@ func syncDStagePaths() []string {
 	return paths
 }
 
-const syncDStageWrittenNames = `Images Return Capsule SettingUnset SettingHeld BundleIsOperation ReceiptReferenceCheck EnvelopeAtLimit`
+const syncDStageWrittenNames = `Images Return Capsule SettingUnset SettingHeld BundleIsOperation ReceiptReferenceCheck EnvelopeAtLimit
+	TimeFirst TimeLast GenerationIsTarget`
 
 // syncDStagePeer plants a second account beside the leaf's, with one row of
 // each relation the stage writes and its counter, as the owner writes them
@@ -565,6 +656,48 @@ func syncDStageWrittenLeaves(f syncDBindingFixture, name string) {
 		var size int
 		err := f.tx.QueryRowContext(ctx, "SELECT octet_length(canonical_semantic_envelope) FROM sync_operation_payloads WHERE account_id=$1", f.account).Scan(&size)
 		syncDAssert(f.t, err == nil && size == 65536, name+": the payload does not hold the envelope of the maximum length")
+	case "TimeFirst", "TimeLast":
+		// A111 (RA B1): the two ends of the supplied times the stage accepts,
+		// the first microsecond after the zero time and the last microsecond
+		// of year 9999. The row holds the time, the return is it, and the
+		// staged text reads back as it.
+		at := map[string]string{"TimeFirst": "0001-01-01T00:00:00.000001Z", "TimeLast": "9999-12-31T23:59:59.999999Z"}[name]
+		in := f.stageReady(nil, name)
+		a := f.stageArgs(in)
+		a.sourceTime = at
+		_, returned := f.stageAccepted(a, name)
+		syncDAssert(f.t, returned == at, name+": the returned time is not the supplied end time")
+		var row, staged string
+		var readsBack bool
+		err := f.tx.QueryRowContext(ctx, `SELECT to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+			(b.manifest_version::jsonb) #>> '{staged,updated_at}',
+			((b.manifest_version::jsonb) #>> '{staged,updated_at}')::timestamptz = p.updated_at
+			FROM agent_dashboard_preferences p JOIN sync_writer_capabilities b ON b.account_id = p.account_id
+			WHERE p.account_id=$1 AND p.agent_id=$2 AND b.principal=session_user AND NOT b.enabled AND b.capability LIKE '$d/open/%'`,
+			f.account, f.agent).Scan(&row, &staged, &readsBack)
+		syncDAssert(f.t, err == nil && row == at, name+": the written row's time is not the supplied end time")
+		syncDAssert(f.t, staged == at, name+": the staged time text is not the supplied end time")
+		syncDAssert(f.t, readsBack, name+": the staged time text does not read back as the row's time")
+	case "GenerationIsTarget":
+		// A111 (1) and (2): the accepted stage writes the generation the
+		// opening froze as the target, which equals the submitted one; the
+		// three values are stated, and the staged record and the journal's
+		// touch hold the same one.
+		in := f.stageReady(nil, name)
+		c := f.capsule(name + " before")
+		var expected map[string]json.RawMessage
+		syncDAssert(f.t, json.Unmarshal(c["expected"], &expected) == nil, name+": the frozen expected member is not an object")
+		const want = `"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"`
+		syncDAssert(f.t, string(expected["target_generation"]) == want, name+": the frozen target generation is not the leaf's")
+		syncDAssert(f.t, string(expected["submitted_generation"]) == want, name+": the frozen submitted generation is not the leaf's")
+		a := f.stageArgs(in)
+		syncDAssert(f.t, `"`+hex.EncodeToString(a.generation.([]byte))+`"` == want, name+": the supplied generation is not the leaf's")
+		f.stageAccepted(a, name)
+		var staged, touched string
+		err := f.tx.QueryRowContext(ctx, `SELECT (b.manifest_version::jsonb) #>> '{staged,generation}', j.semantic_effect #>> '{touch,object_generation}'
+			FROM sync_writer_capabilities b JOIN sync_tx_touches j ON j.account_id = b.account_id
+			WHERE b.account_id=$1 AND b.principal=session_user AND NOT b.enabled AND b.capability LIKE '$d/open/%'`, f.account).Scan(&staged, &touched)
+		syncDAssert(f.t, err == nil && `"`+staged+`"` == want && `"`+touched+`"` == want, name+": the staged generation is not the frozen target")
 	default:
 		f.t.Fatal("unknown stage written leaf: " + name)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 )
 
@@ -22,21 +23,22 @@ func (f syncDBindingFixture) stageNoEvidence(fatal string) {
 }
 
 const syncDStageRowsNames = `PreferencePresent CounterMissing CounterOtherEpoch CounterAtMaximum IncarnationMissing CaptureGone
-	AgentDeleted RealmDeleted`
+	AgentDeleted RealmDeleted IncarnationOtherMarker`
 
 func syncDStageRowsLeaves(f syncDBindingFixture, name string) {
 	switch name {
 	case "PreferencePresent":
 		// S13: the row written after the observation, in the binding's own
 		// transaction (a second session cannot: Locks/PreferenceFencedByObserve).
+		// The observed absence is no longer established: D0004 (row 63, A111).
 		in := f.stageReady(nil, name)
 		f.preferenceRow(f.agent, name)
-		f.stageRefused(f.stageArgs(in), "D0001", syncDStgPresent, name+": a present preference row was not refused")
+		f.stageRefused(f.stageArgs(in), "D0004", syncDStgPresent, name+": a present preference row was not refused")
 		f.stageNoEvidence(name)
 	case "CounterMissing", "CounterOtherEpoch":
 		// S16 (A102 G8): the counter of the capture epoch is required and
 		// never created.
-		in := f.observe2Open(nil, name)
+		in := f.observe2Open(syncDStageOpening(nil), name)
 		f.observeAnswer(f.observeArgs("ordinary"), "absent", name+": the observation was not answered absent")
 		if name == "CounterOtherEpoch" {
 			f.exec(name+": other epoch counter failed",
@@ -51,7 +53,7 @@ func syncDStageRowsLeaves(f syncDBindingFixture, name string) {
 		// A83: the next position does not fit a bigint; the cast that fails
 		// after the guards is refused by the routine's handler, D0003, and
 		// nothing is written.
-		in := f.observe2Open(nil, name)
+		in := f.observe2Open(syncDStageOpening(nil), name)
 		f.observeAnswer(f.observeArgs("ordinary"), "absent", name+": the observation was not answered absent")
 		f.exec(name+": counter seed failed",
 			"INSERT INTO sync_finalized_counter (account_id,capture_epoch,last_finalized) VALUES ($1,1,9223372036854775807)", f.account)
@@ -66,6 +68,23 @@ func syncDStageRowsLeaves(f syncDBindingFixture, name string) {
 			in.subjectContext()["incarnation"].(syncDOpenObject)["lifecycle_epoch"] = "7"
 		}, name)
 		f.stageRefusedObserved(f.stageArgs(in), "D0001", syncDStgIncarnation, name+": a missing incarnation was not refused")
+	case "IncarnationOtherMarker":
+		// A111 (RA B4): an incarnation of O's lifecycle under another marker
+		// is not O's incarnation; S15 reads both members and refuses it with
+		// its own answer, never the operation's raw foreign-key 23503.
+		in := f.stageReady(func(in *syncDOpenInput) {
+			in.incoming["original_lifecycle_epoch"] = "7"
+			in.subjectContext()["incarnation"].(syncDOpenObject)["lifecycle_epoch"] = "7"
+		}, name)
+		f.exec(name+": other marker incarnation failed", `INSERT INTO sync_incarnations
+			(account_id,lifecycle_epoch,restore_marker,allocation_id,transition_id,authority_installation,state)
+			VALUES ($1,7,decode($2,'hex'),decode(md5('7' || $2),'hex'),decode(md5($2 || '7'),'hex'),'fixture','installed')`,
+			f.account, strings.Repeat("7c", 16))
+		var held int
+		err := f.tx.QueryRowContext(context.Background(), `SELECT count(*) FROM sync_incarnations WHERE account_id=$1 AND lifecycle_epoch=7
+			AND restore_marker <> decode($2,'hex')`, f.account, syncDMarker).Scan(&held)
+		syncDAssert(f.t, err == nil && held == 1, name+": the lifecycle of O has no incarnation under another marker")
+		f.stageRefusedObserved(f.stageArgs(in), "D0001", syncDStgIncarnation, name+": an incarnation under another marker was not refused as missing")
 	case "CaptureGone", "AgentDeleted", "RealmDeleted":
 		// A84: S12 and S14 cannot refuse inside one physical transaction;
 		// sync_d_require's preflight (0004:103-118) refuses first, with the
