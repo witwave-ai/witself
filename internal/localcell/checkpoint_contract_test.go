@@ -1009,20 +1009,42 @@ func checkpointDrillCopySeamContract(parsed map[string]*ast.File, failures map[s
 		}
 		check := func(expr ast.Expr) {
 			ident, ok := ast.Unparen(expr).(*ast.Ident)
-			if ok && slices.Contains(seams, ident.Name) && (ident.Obj == nil || ident.Obj == file.Scope.Lookup(ident.Name)) {
-				// An unresolved identifier can name a package declaration in another file.
+			if ok && slices.Contains(seams, ident.Name) {
 				failures["drill_transfer_seam_assign:"+name+":"+ident.Name] = true
+			}
+		}
+		checkFields := func(lists ...*ast.FieldList) {
+			for _, list := range lists {
+				if list == nil {
+					continue
+				}
+				for _, field := range list.List {
+					for _, ident := range field.Names {
+						check(ident)
+					}
+				}
 			}
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			switch node := node.(type) {
 			case *ast.AssignStmt:
+				// A short declaration can shadow a seam even in its own file.
 				for _, lhs := range node.Lhs {
 					check(lhs)
 				}
 			case *ast.RangeStmt:
 				check(node.Key)
 				check(node.Value)
+			case *ast.ValueSpec:
+				for _, ident := range node.Names {
+					if ident.Obj != file.Scope.Lookup(ident.Name) {
+						check(ident)
+					}
+				}
+			case *ast.FuncDecl:
+				checkFields(node.Recv, node.Type.TypeParams, node.Type.Params, node.Type.Results)
+			case *ast.FuncLit:
+				checkFields(node.Type.Params, node.Type.Results)
 			case *ast.UnaryExpr:
 				if node.Op == token.AND {
 					check(node.X)
@@ -1925,6 +1947,21 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"transfer_seam_set_nil", "checkpoint.go", tail, "func copySeamProbe() { drillCopyReadAt = nil }\n\n" + tail, "drill_transfer_seam_assign:checkpoint.go:drillCopyReadAt"},
 		{"transfer_seam_address", "checkpoint.go", tail, "var copySeamProbe = &(drillRootSync)\n\n" + tail, "drill_transfer_seam_assign:checkpoint.go:drillRootSync"},
 		{"transfer_seam_range", drillCopyRecordFile, recordSite, "for _, drillCopyRecordSync = range []func(*os.File) error{nil} {}\n\t" + recordSite, "drill_transfer_seam_assign:drill_copy_record.go:drillCopyRecordSync"},
+		{"transfer_writer_sync_shadow_short", drillTransferFile, "\t}\n\tif err := drillCopyWriterSync(writer); err != nil {",
+			"\t}\n\tdrillCopyWriterSync := func(*os.File) error { return nil }\n\tif err := drillCopyWriterSync(writer); err != nil {",
+			"drill_transfer_seam_assign:drill_copy.go:drillCopyWriterSync"},
+		{"transfer_record_sync_shadow_short", drillCopyRecordFile, "\t}\n\tif err := drillCopyRecordSync(staged); err != nil {",
+			"\t}\n\tdrillCopyRecordSync := func(*os.File) error { return nil }\n\tif err := drillCopyRecordSync(staged); err != nil {",
+			"drill_transfer_seam_assign:drill_copy_record.go:drillCopyRecordSync"},
+		{"transfer_close_shadow_var", drillTransferFile, "\t}\n\terr = drillCopyWriterClose(writer)",
+			"\t}\n\tvar drillCopyWriterClose = func(*os.File) error { return nil }\n\terr = drillCopyWriterClose(writer)",
+			"drill_transfer_seam_assign:drill_copy.go:drillCopyWriterClose"},
+		{"transfer_read_shadow_parameter", "checkpoint.go", tail,
+			"func copySeamProbe(drillCopyReadAt func(*os.File, []byte, int64) (int, error)) { _ = drillCopyReadAt }\n\n" + tail,
+			"drill_transfer_seam_assign:checkpoint.go:drillCopyReadAt"},
+		{"transfer_root_sync_shadow_result", "checkpoint.go", tail,
+			"func copySeamProbe() (drillRootSync func(*os.Root) error) { return }\n\n" + tail,
+			"drill_transfer_seam_assign:checkpoint.go:drillRootSync"},
 		{"transfer_extra_link_probe", drillTransferFile, transferSite, "_ = drillCopySingleLink(writer)\n\t" + transferSite, "drill_copy_reference:drill_copy.go:drillCopySingleLink"},
 		{"transfer_link_probe_value", drillTransferFile, transferSite, "_ = drillCopySingleLink\n\t" + transferSite, "drill_copy_reference:drill_copy.go:drillCopySingleLink"},
 		{"transfer_link_probe_outside", "checkpoint.go", tail, "func copyProbe() { _ = drillCopySingleLink(nil) }\n" + tail, "drill_copy_reference:checkpoint.go:drillCopySingleLink"},
@@ -2216,7 +2253,7 @@ func TestCheckpointSourceContract(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				input[row.file] = strings.ReplaceAll(strings.Replace(source, row.before, row.after, 1), "\n", ending)
 				if failures := checkpointSourceContract(input); !slices.Contains(failures, row.want) {
-					t.Fatalf("checkpoint contract reported %v, want %s", failures, row.want)
+					t.Errorf("checkpoint contract (%q endings) reported %v, want %s", ending, failures, row.want)
 				}
 			}
 		})

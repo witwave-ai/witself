@@ -9,11 +9,17 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 )
 
-func drillCopyTestReservation(t *testing.T) (*drillReserveRun, *drillCopyState) {
+const drillCopyFixturePayload = "pg/base/1/1259"
+
+func drillCopyTestReservation(t *testing.T, prepare ...func(*drillReserveRun)) (*drillReserveRun, *drillCopyState) {
 	t.Helper()
 	r := drillReserveStart(t)
+	for _, setup := range prepare {
+		setup(r)
+	}
 	allocate := r.allocate
 	r.allocate = func(f *os.File, offset, length uint64) error {
 		drillAssert(t, r.allocated <= 1<<20, "copy fixture allocation crossed its fence")
@@ -70,6 +76,14 @@ func TestDrillCopyWriterOpen(t *testing.T) {
 func TestDrillCopyRunValid(t *testing.T) {
 	r, s := drillCopyTestReservation(t)
 	kept, differed := drillCopyTestTree(t, s.source), 0
+	mtimes := make(map[string]time.Time)
+	for name, entry := range kept {
+		if entry.mode.IsRegular() {
+			info, err := s.source.Stat(name)
+			drillAssert(t, err == nil, "valid copy fixture could not stat a kept file")
+			mtimes[name] = info.ModTime()
+		}
+	}
 	for _, entry := range s.inventory.Entries {
 		if entry.Type != "file" {
 			continue
@@ -98,4 +112,8 @@ func TestDrillCopyRunValid(t *testing.T) {
 		}
 	}
 	drillAssert(t, maps.Equal(kept, drillCopyTestTree(t, s.source)), "valid copy changed the kept checkpoint")
+	for name, before := range mtimes {
+		info, err := s.source.Stat(name)
+		drillAssert(t, err == nil && info.ModTime().Equal(before), "valid copy changed a kept file modification time")
+	}
 }
