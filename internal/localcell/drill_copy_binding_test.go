@@ -65,3 +65,37 @@ func TestDrillCopyWriterOpen(t *testing.T) {
 		})
 	}
 }
+
+// The valid control: one admitted reservation is copied, proved and published twice.
+func TestDrillCopyRunValid(t *testing.T) {
+	r, s := drillCopyTestReservation(t)
+	kept, differed := drillCopyTestTree(t, s.source), 0
+	for _, entry := range s.inventory.Entries {
+		if entry.Type != "file" {
+			continue
+		}
+		slot, err := s.clone.ReadFile(entry.Path)
+		drillAssert(t, err == nil, "valid copy fixture slot read failed")
+		if string(slot) != kept[entry.Path].data {
+			differed++
+		}
+	}
+	drillAssert(t, differed != 0, "valid copy fixture has nothing to copy")
+	result, err := r.c.runDrillCopy(r.ctx, s)
+	if err != nil {
+		drillCopyRefusal(t, err, "")
+	}
+	drillAssert(t, result == checkpointIntegrityVerified, "valid copy returned no verified result")
+	drillAssert(t, s.record.State == "verified", "valid copy did not advance its held record")
+	after := drillCopyTestTree(t, s.drill)
+	record, err := drillParseRecord([]byte(after[drillRootRecordName].data))
+	drillAssert(t, err == nil && record.State == "verified", "valid copy did not publish a verified record")
+	_, staged := after[drillReservePending]
+	drillAssert(t, !staged, "valid copy left its staged record name")
+	for _, entry := range s.inventory.Entries {
+		if entry.Type == "file" {
+			drillAssert(t, after[drillReserveClone+"/"+entry.Path].data == kept[entry.Path].data, "valid copy left a slot that differs from its kept file")
+		}
+	}
+	drillAssert(t, maps.Equal(kept, drillCopyTestTree(t, s.source)), "valid copy changed the kept checkpoint")
+}
