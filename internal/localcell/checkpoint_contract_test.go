@@ -998,6 +998,41 @@ func checkpointDrillCopyContract(parsed map[string]*ast.File, sources map[string
 	}
 }
 
+func checkpointDrillCopySeamContract(parsed map[string]*ast.File, failures map[string]bool) {
+	seams := []string{
+		"drillCopyReadAt", "drillCopyWriteAt", "drillCopyWriterOpened", "drillCopyWriterSync", "drillCopyWriterClose",
+		"drillCopyRecordWrite", "drillCopyRecordSync", "drillCopyRenameFault", "drillRootSync",
+	}
+	for name, file := range parsed {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		check := func(expr ast.Expr) {
+			ident, ok := ast.Unparen(expr).(*ast.Ident)
+			if ok && slices.Contains(seams, ident.Name) && (ident.Obj == nil || ident.Obj == file.Scope.Lookup(ident.Name)) {
+				// An unresolved identifier can name a package declaration in another file.
+				failures["drill_transfer_seam_assign:"+name+":"+ident.Name] = true
+			}
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range node.Lhs {
+					check(lhs)
+				}
+			case *ast.RangeStmt:
+				check(node.Key)
+				check(node.Value)
+			case *ast.UnaryExpr:
+				if node.Op == token.AND {
+					check(node.X)
+				}
+			}
+			return true
+		})
+	}
+}
+
 // drillReserveCalls are the reservation files' system, runtimeconfig and name-resolving calls by file, exact
 // text and count: rule (d) admits a system function there only as the function
 // of a listed call, and a count that differs is drill_reserve_call:<file>:<text>.
@@ -1843,6 +1878,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 	}
 	failures["drill_transfer_support"] = strings.Count(strings.ReplaceAll(sources[drillTransferFile], "\r\n", "\n"), drillCopySupportedGate) != 1
 	checkpointDrillCopyContract(parsed, sources, failures)
+	checkpointDrillCopySeamContract(parsed, failures)
 	checkpointHeldContract(parsed, failures)
 	checkpointWaitingContract(parsed, failures)
 	checkpointTreeContract(parsed, failures)
@@ -1884,6 +1920,11 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const proofPhase = "if err := " + proofSite + "; err != nil {\n\t\treturn \"\", err\n\t}\n\tc.drillRootStage(\"copy_proved\")\n\tif err := c.checkCopyRecord(ctx, s); err != nil {\n\t\treturn \"\", err\n\t}\n\tif err := " + verifiedSite
 	const createCall = "unix.Openat(dir, last, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)"
 	mutations := []mutation{
+		{"transfer_writer_sync_reassigned", drillTransferFile, "buffer := make([]byte, 128<<10)", "drillCopyWriterSync = func(*os.File) error { return nil }\n\tbuffer := make([]byte, 128<<10)", "drill_transfer_seam_assign:drill_copy.go:drillCopyWriterSync"},
+		{"transfer_record_sync_reassigned", drillCopyRecordFile, "next, err := drillAdvance(s.record, s.op, nextState)", "drillCopyRecordSync = func(*os.File) error { return nil }\n\tnext, err := drillAdvance(s.record, s.op, nextState)", "drill_transfer_seam_assign:drill_copy_record.go:drillCopyRecordSync"},
+		{"transfer_seam_set_nil", "checkpoint.go", tail, "func copySeamProbe() { drillCopyReadAt = nil }\n\n" + tail, "drill_transfer_seam_assign:checkpoint.go:drillCopyReadAt"},
+		{"transfer_seam_address", "checkpoint.go", tail, "var copySeamProbe = &(drillRootSync)\n\n" + tail, "drill_transfer_seam_assign:checkpoint.go:drillRootSync"},
+		{"transfer_seam_range", drillCopyRecordFile, recordSite, "for _, drillCopyRecordSync = range []func(*os.File) error{nil} {}\n\t" + recordSite, "drill_transfer_seam_assign:drill_copy_record.go:drillCopyRecordSync"},
 		{"transfer_extra_link_probe", drillTransferFile, transferSite, "_ = drillCopySingleLink(writer)\n\t" + transferSite, "drill_copy_reference:drill_copy.go:drillCopySingleLink"},
 		{"transfer_link_probe_value", drillTransferFile, transferSite, "_ = drillCopySingleLink\n\t" + transferSite, "drill_copy_reference:drill_copy.go:drillCopySingleLink"},
 		{"transfer_link_probe_outside", "checkpoint.go", tail, "func copyProbe() { _ = drillCopySingleLink(nil) }\n" + tail, "drill_copy_reference:checkpoint.go:drillCopySingleLink"},
