@@ -186,6 +186,10 @@ commands.go
 	(*Cell).startChildPrepared (*Cell).bindServiceProcessBoot (*Cell).launchChild (*Cell).logFile
 	ready (*net.UnixListener).Close
 doc.go
+drill_copy_admission.go
+	import context crypto/sha256 encoding/hex errors io os path slices strings
+	(*Cell).openDrillCopyRecovery (*os.Root).Open os.OpenRoot
+	drillCopyNamedReader openPrivateReader
 drill_copy_linux.go
 	import context golang.org/x/sys/unix os syscall
 	drillCopyOpen golang.org/x/sys/unix.Openat x2 os.NewFile x2

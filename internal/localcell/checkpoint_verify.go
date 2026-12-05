@@ -99,7 +99,23 @@ func (c *Cell) verifyCheckpoint(ctx context.Context, lock *operationLock, id str
 	var manifest Manifest
 	var malformed bool
 	err = checkpointVerifyRead(ctx, &budget, ops, filepath.Join(dir, "manifest.json"), func(r *os.File) error {
-		manifest, malformed = Manifest{}, false
+		var err error
+		manifest, malformed, err = checkpointDecodeManifest(r)
+		return err
+	})
+	if err != nil {
+		return "", checkpointVerifyReadError(ctx, checkpointVerifyManifestUnreadable)
+	}
+	if malformed || !checkpointManifestMatches(manifest, witness) {
+		return "", checkpointVerifyError{checkpointVerifyManifestMismatch}
+	}
+	return checkpointIntegrityVerified, nil
+}
+
+func checkpointDecodeManifest(r io.Reader) (Manifest, bool, error) {
+	var manifest Manifest
+	var malformed bool
+	err := func() error {
 		decoder := json.NewDecoder(r)
 		err := decoder.Decode(&manifest)
 		if err == nil {
@@ -131,15 +147,13 @@ func (c *Cell) verifyCheckpoint(ctx context.Context, lock *operationLock, id str
 			return nil
 		}
 		return err
-	})
-	if err != nil {
-		return "", checkpointVerifyReadError(ctx, checkpointVerifyManifestUnreadable)
-	}
-	if malformed || manifest.InstallationID != witness.InstallationID || manifest.LayoutVersion != witness.LayoutVersion ||
-		manifest.PrincipalLayoutVersion != witness.PrincipalLayoutVersion || manifest.LastVerifiedSchemaVersion != witness.SchemaVersion || witness.PostgresMajor != "16" {
-		return "", checkpointVerifyError{checkpointVerifyManifestMismatch}
-	}
-	return checkpointIntegrityVerified, nil
+	}()
+	return manifest, malformed, err
+}
+
+func checkpointManifestMatches(manifest Manifest, witness checkpointWitness) bool {
+	return manifest.InstallationID == witness.InstallationID && manifest.LayoutVersion == witness.LayoutVersion &&
+		manifest.PrincipalLayoutVersion == witness.PrincipalLayoutVersion && manifest.LastVerifiedSchemaVersion == witness.SchemaVersion && witness.PostgresMajor == "16"
 }
 
 // checkpointVerifyRead retries a complete read from offset zero, including
@@ -166,10 +180,22 @@ func checkpointVerifyReadError(ctx context.Context, reason checkpointVerifyReaso
 	return checkpointVerifyError{reason}
 }
 
-func verifyCheckpointDocuments(ctx context.Context, budget *checkpointRetryBudget, ops checkpointOperations, dir, id string) (w checkpointWitness, inventory checkpointInventory, err error) {
+type checkpointNamedReader func(string, func(*os.File) error) error
+
+func checkpointVerifyNamedReader(ctx context.Context, budget *checkpointRetryBudget, ops checkpointOperations, dir string) checkpointNamedReader {
+	return func(name string, consume func(*os.File) error) error {
+		return checkpointVerifyRead(ctx, budget, ops, filepath.Join(dir, name), consume)
+	}
+}
+
+func verifyCheckpointDocuments(ctx context.Context, budget *checkpointRetryBudget, ops checkpointOperations, dir, id string) (checkpointWitness, checkpointInventory, error) {
+	return verifyCheckpointDocumentsFrom(ctx, id, checkpointVerifyNamedReader(ctx, budget, ops, dir))
+}
+
+func verifyCheckpointDocumentsFrom(ctx context.Context, id string, read checkpointNamedReader) (w checkpointWitness, inventory checkpointInventory, err error) {
 	var data []byte
 	var oversized bool
-	err = checkpointVerifyRead(ctx, budget, ops, filepath.Join(dir, checkpointWitnessName), func(r *os.File) error {
+	err = read(checkpointWitnessName, func(r *os.File) error {
 		data, oversized = nil, false
 		var err error
 		info, err := r.Stat()
@@ -198,9 +224,9 @@ func verifyCheckpointDocuments(ctx context.Context, budget *checkpointRetryBudge
 	}
 	var buffer bytes.Buffer
 	var matched bool
-	err = checkpointVerifyRead(ctx, budget, ops, filepath.Join(dir, checkpointInventoryName), func(r *os.File) error {
+	err = read(checkpointInventoryName, func(r *os.File) error {
 		var err error
-		matched, err = checkpointVerifyInventory(r, w.InventorySHA256, &buffer)
+		matched, err = checkpointVerifyInventory(checkpointContextReader{ctx, r}, w.InventorySHA256, &buffer)
 		return err
 	})
 	if err != nil {
@@ -219,6 +245,25 @@ func verifyCheckpointDocuments(ctx context.Context, budget *checkpointRetryBudge
 		return w, inventory, checkpointVerifyError{checkpointVerifyIdentityMismatch}
 	}
 	return w, inventory, nil
+}
+
+type checkpointContextReader struct {
+	ctx    context.Context
+	reader io.ReadSeeker
+}
+
+func (r checkpointContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
+func (r checkpointContextReader) Seek(offset int64, whence int) (int64, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Seek(offset, whence)
 }
 
 func checkpointVerifyInventory(r io.ReadSeeker, expected string, buffer *bytes.Buffer) (bool, error) {

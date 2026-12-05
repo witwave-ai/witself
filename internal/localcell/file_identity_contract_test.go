@@ -393,6 +393,12 @@ func TestFileIdentitySourceContract(t *testing.T) {
 	if !drillCopyIdentityPinned(sources["drill_copy_linux.go"]) {
 		t.Error("drill copy identity must compare two live descriptor observations")
 	}
+	const live = `info, err := root.Stat(".")
+	matched := drillReserveSame(named, info, err)
+	return named.Close() == nil && matched && ctx.Err() == nil`
+	if strings.Count(strings.ReplaceAll(string(sources[drillAdmissionFile]), "\r\n", "\n"), live) != 1 {
+		t.Error("drill admission must compare two live roots before closing the named handle")
+	}
 	_, inventory := fileIdentityInventory(sources, fileIdentityExpected)
 	problems := append(inventory, fileIdentityPinnedSites(sources, fileIdentitySites)...)
 	for _, problem := range problems {
