@@ -168,7 +168,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).checkpointOps", "(*Cell).checkpointSummaries", "(*Cell).closeCheckpointFailure", "(*Cell).closeCheckpointLeftover", "(*Cell).listCheckpoints",
 	"(*Cell).openCheckpointEntry", "(*Cell).admitDeleteCheckpoint", "openPrincipalCredentialFile", "(*checkpointTree).open", "(*checkpointTree).witness",
 	"readJSON", "readManifest", "readManifestBy", "readServiceRecordJSON", "readManifestJSON", "openAdmissionRecord", "(*Cell).readServiceControlEndpointRecordBy", "(*Cell).serviceControlSecretBy", "(*Cell).cleanupInterruption", "(*Cell).processState", "(*Cell).processStateWithRecord", "serviceAdapterRemovalHostLock", "(*Cell).checkpointCold",
-	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "checkpointVerifyRead"})
+	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "drillCopyOpenRetry", "checkpointVerifyRead"})
 
 // The service entries can call only these lease-aware readers with their own context.
 var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).serviceDescriptorForOwner (*Cell).readServiceDescriptor (*Cell).readServiceDescriptorForOwner
@@ -186,11 +186,16 @@ serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionFo
 (*Cell).prepareSelectedHealthCredential (*Cell).verifyStartAccount (*supervisor).load (*supervisor).rememberProcesses`)
 
 var leaseWaitServiceCalls = map[string]string{
-	"drill_copy_admission.go:(*Cell).admitDrillCopy":   "checkpointOps readManifest",
-	"drill_copy_admission.go:drillCopyNamedReader":     "checkpointVerifyRead drillCopyOpen",
-	"drill_copy_admission.go:drillCopyOpenRetry":       "drillCopyOpen",
-	"checkpoint_verify.go:checkpointVerifyNamedReader": "checkpointVerifyRead",
-	"checkpoint_verify.go:(*Cell).verifyCheckpoint":    "checkpointVerifyRead checkpointVerifyRead",
+	"drill_copy.go:(*drillCopyState).copyFile":            "drillCopyOpenRetry drillCopyOpenRetry drillCopyOpenRetry",
+	"drill_copy.go:(*Cell).verifyClone":                   "drillCopyOpenRetry drillCopyOpenRetry",
+	"drill_copy_record.go:drillCopySameName":              "drillCopyOpen",
+	"drill_copy_record.go:(*Cell).publishDrillCopyRecord": "drillCopyOpen",
+	"drill_copy_admission.go:drillCopyCheckAllocation":    "drillCopyOpenRetry",
+	"drill_copy_admission.go:(*Cell).admitDrillCopy":      "checkpointOps drillCopyOpenRetry drillCopyOpenRetry readManifest",
+	"drill_copy_admission.go:drillCopyNamedReader":        "checkpointVerifyRead drillCopyOpen",
+	"drill_copy_admission.go:drillCopyOpenRetry":          "drillCopyOpen",
+	"checkpoint_verify.go:checkpointVerifyNamedReader":    "checkpointVerifyRead",
+	"checkpoint_verify.go:(*Cell).verifyCheckpoint":       "checkpointVerifyRead checkpointVerifyRead",
 
 	// The dark repair has the same per-owner, exact-callee contract as the service entry points.
 	"checkpoint_journal_binding_unix.go:openCheckpointJournalFile":           "waitOutLease",
@@ -1299,6 +1304,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 			"lease_wait_cut:installer_principal_credentials.go"},
 		{"reinstall_cut_unsupported", "reinstall.go", "\tif cut := (*leaseWaitCut)(nil); errors.As(err, &cut) {\n\t\treturn cut\n\t} else if err != nil {\n", "\tif err != nil {\n", "lease_wait_cut:reinstall.go"},
 		{"released_ops_placeholder", "checkpoint.go", ops, strings.Replace(ops, "(ctx,", "(context.Background(),", 1), "lease_wait_detached"},
+		{"copy_writer_context", drillTransferFile, "writer, err := drillCopyOpenRetry(ctx, s.clone,", "writer, err := drillCopyOpenRetry(context.Background(), s.clone,", "lease_wait_live:drill_copy.go:(*drillCopyState).copyFile"},
+		{"copy_record_context", drillCopyRecordFile, "published, reopenErr := drillCopyOpen(ctx, s.drill,", "published, reopenErr := drillCopyOpen(context.Background(), s.drill,", "lease_wait_live:drill_copy_record.go:(*Cell).publishDrillCopyRecord"},
 		{"copy_held_reader_context", drillAdmissionFile, "checkpointVerifyRead(ctx, budget, ops, name, consume)", "checkpointVerifyRead(context.Background(), budget, ops, name, consume)", "lease_wait_live:drill_copy_admission.go:drillCopyNamedReader"},
 		{"released_ops_placeholder_site", "checkpoint.go", ops, strings.Replace(ops, "(ctx,", "(context.Background(),", 1), "lease_wait_placeholder:checkpoint.go:(*Cell).checkpointOps"},
 		{"seam_context_dropped", "installer_principal_credentials.go", "\treturn openPrivateReader(ctx, path)\n}\n", "\treturn openPrivateReader(context.Background(), path)\n}\n",

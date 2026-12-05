@@ -503,6 +503,13 @@ func drillContract(sources map[string]string) string {
 				}
 			}
 		}
+		if name == drillCopyRecordFile || name == drillTransferFile {
+			failures := map[string]bool{}
+			pins = drillCopyTransferPins(name, other, failures)
+			if failures["drill_transfer_order:"+name+":publishDrillCopyRecord"] || failures["drill_transfer_order:"+name+":runDrillCopy"] {
+				return "references"
+			}
+		}
 		ast.Inspect(other, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok && f.Scope.Objects[id.Name] != nil {
 				allowedRoot := name == "drill_root.go" && (id.Name == "drillParseRecord" || id.Name == "drillValidID" || id.Name == "drillMaxBytes" || id.Name == "drillRecord") ||

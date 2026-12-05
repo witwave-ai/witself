@@ -204,6 +204,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:files.go:zzAssertion:(*os.File).Write", "ref:files.go:zzComposite:(*os.File).Write", "ref:files.go:zzCompositeKey:(*os.File).Write", "ref:files.go:zzConversion:(*os.File).Write", "ref:files.go:zzInitializer:(*os.File).Write", "ref:files.go:zzMapKey:(*os.File).Write", "ref:files.go:zzRangeAssign:(*os.File).Write", "ref:files.go:zzTypeSwitch:(*os.File).Write"}},
 	{"alias_through_named_conversion", [][4]string{{"lifecycle.go", "before", referencesAtRecover, "type zzRemoveA func(string) error\n\ntype zzRemoveB func(string) error\n\nvar zzNamedB zzRemoveB\n\nfunc zzConvertRemove() {\n\ta := zzRemoveA(os.Remove)\n\tzzNamedB = zzRemoveB(a)\n}\n\nfunc zzUseNamedB() { _ = zzNamedB(\"zz\") }\n\n"}},
 		[]string{"ref:lifecycle.go:zzConvertRemove:os.Remove", "ref:lifecycle.go:zzUseNamedB:os.Remove"}},
+	{"copy_writer_alias", [][4]string{{drillTransferFile, "before", "func drillCopyTransfer(", "var copyProbe = (*os.File).WriteAt\n"}}, []string{"ref:drill_copy.go:copyProbe:(*os.File).WriteAt"}},
+	{"copy_record_alias", [][4]string{{drillCopyRecordFile, "before", "func drillCopySameName(", "var recordProbe = (*os.Root).Rename\n"}}, []string{"ref:drill_copy_record.go:recordProbe:(*os.Root).Rename"}},
 	{"copy_second_writer", [][4]string{{"drill_copy_windows.go", "after", "\tif write {\n", "\t\t_, _ = runtimeconfig.WindowsPrivateBeneathWriter(root, name)\n"}},
 		[]string{"ref:drill_copy_windows.go:drillCopyOpen:github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter"}},
 	{"copy_second_metadata", [][4]string{{"drill_copy_linux.go", "before", "\t\tfd, err := unix.Openat", "\t\t_, _ = unix.Openat(dir, last, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)\n"}},

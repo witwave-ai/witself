@@ -388,8 +388,18 @@ func drillCopyIdentityPinned(source []byte) bool {
 		strings.Index(lf, drillCopyAnchorIdentity) < strings.Index(lf, drillCopyOpenedIdentity)
 }
 
+const drillCopyLiveRecord = "matched = drillReserveSame(staged, info, err)\n\t}\n\twriterClose := staged.Close()"
+
+func drillCopyRecordLive(source []byte) bool {
+	lf := strings.ReplaceAll(string(source), "\r\n", "\n")
+	return strings.Count(lf, drillCopyLiveRecord) == 1 && strings.Count(lf, "staged.Close()") == 2
+}
+
 func TestFileIdentitySourceContract(t *testing.T) {
 	sources := fileIdentityReadSources(t)
+	if !drillCopyRecordLive(sources[drillCopyRecordFile]) {
+		t.Error("drill publication must compare identity while the staged writer is live")
+	}
 	if !drillCopyIdentityPinned(sources["drill_copy_linux.go"]) {
 		t.Error("drill copy identity must compare two live descriptor observations")
 	}
@@ -407,7 +417,16 @@ func TestFileIdentitySourceContract(t *testing.T) {
 }
 
 func TestFileIdentitySourceContractDrillCopyMutations(t *testing.T) {
-	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["drill_copy_linux.go"]), "\r\n", "\n")
+	sources := fileIdentityReadSources(t)
+	record := strings.ReplaceAll(string(sources[drillCopyRecordFile]), "\r\n", "\n")
+	t.Run("published_after_close", func(t *testing.T) {
+		drillAssert(t, strings.Count(record, drillCopyLiveRecord) == 1, "publication identity mutation did not match one site")
+		mutated := strings.Replace(record, drillCopyLiveRecord, "_ = staged.Close()\n\t\t"+drillCopyLiveRecord, 1)
+		for _, ending := range []string{"\n", "\r\n"} {
+			drillAssert(t, !drillCopyRecordLive([]byte(strings.ReplaceAll(mutated, "\n", ending))), "publication kept the live identity proof after close")
+		}
+	})
+	source := strings.ReplaceAll(string(sources["drill_copy_linux.go"]), "\r\n", "\n")
 	for _, row := range []struct{ name, before, after string }{
 		{"operand", "os.SameFile(a, b)", "os.SameFile(a, a)"},
 		{"after_close", drillCopyOpenedIdentity, strings.Replace(drillCopyOpenedIdentity, "b, err := f.Stat()\n", "b, err := f.Stat()\n\t\t_ = f.Close()\n", 1)},
