@@ -1013,13 +1013,15 @@ DECLARE
     hex32_rx constant text := '^[0-9a-f]{32}$';
     label_rx constant text := '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$';
 BEGIN
-    -- Pieces OBS1 to OBS3 of the observe cut (A81, A93, A96): the purposes
-    -- `source` and `ordinary` answer `collision` for a collision; an inbound
-    -- `ordinary` observation that is no collision answers `absent` when the
-    -- target's preference row is absent under the locks and the frozen basis
-    -- says absent, and `unavailable` in every other case (a present target
-    -- whatever the basis says: the answer `operation` waits for the piece of
-    -- the Stage cut that first writes a protected touch, A93). The purpose
+    -- Pieces OBS1 to OBS3 of the observe cut (A81, A93, A96, A103): the
+    -- purposes `source` and `ordinary` answer `collision` for a collision; an
+    -- inbound `ordinary` observation that is no collision answers `absent`
+    -- when the target's preference row is absent under the locks, whatever
+    -- prior the frozen basis declares (A103: the status is a property of the
+    -- target, the declared basis is Go's to judge), and `unavailable` when the
+    -- row is present, whatever the basis says (the answer `operation`, a
+    -- comparison with the latest protected touch, waits for the Stage cut's
+    -- second piece, A93: its first piece writes such a touch). The purpose
     -- `target_only` (A96) is made for an inbound binding whose disposition is
     -- `absent`, with the right new, or `terminal` with a recorded miss of the
     -- reuse read, with the right reuse; it answers `target_only`, or
@@ -1129,11 +1131,11 @@ BEGIN
     -- `target_only` exactly under the purpose `target_only`, whose other
     -- status is `collision`), of the opened target, of a purpose the binding's
     -- mode admits (a source binding records only `collision`), `collision`
-    -- exactly over a capsule that froze a collision, `absent` only over a
-    -- frozen basis that says absent, and of a purpose the binding's
-    -- disposition admits. Only then is it compared with the call (D0001), and
-    -- the same T and purpose again is answered from it, with no lock and no
-    -- write.
+    -- exactly over a capsule that froze a collision, and of a purpose the
+    -- binding's disposition admits; no basis is read (A103: `absent`, as
+    -- `unavailable`, over every basis the first observation admits). Only then
+    -- is it compared with the call (D0001), and the same T and purpose again
+    -- is answered from it, with no lock and no write.
     bound_observed := c->'observed';
     IF bound_observed IS NOT NULL THEN
         IF c->>'phase' IS DISTINCT FROM 'observed'
@@ -1176,12 +1178,6 @@ BEGIN
             END IF;
         ELSIF c->'collision' IS DISTINCT FROM 'false'::jsonb THEN
             RAISE EXCEPTION 'sync admission capsule observed without collision' USING ERRCODE = 'D0003';
-        END IF;
-        -- A93: `absent` is recorded only over a frozen basis whose prior is the
-        -- one value sync_d_open freezes for an absent prior (0004:437-440).
-        IF (bound_observed->>'status') = 'absent'
-           AND c#>'{expected,basis,prior}' IS DISTINCT FROM '{"kind":"absent"}'::jsonb THEN
-            RAISE EXCEPTION 'sync admission capsule observed without absent basis' USING ERRCODE = 'D0003';
         END IF;
         -- A87, A96: `ordinary` is recorded only over the disposition absent,
         -- `target_only` only over absent or over terminal with a recorded miss.
@@ -1257,11 +1253,14 @@ BEGIN
            OR (c#>>'{issuer,signing_key_id}') COLLATE pg_catalog."C" !~ label_rx THEN
             RAISE EXCEPTION 'sync admission capsule issuer corrupt' USING ERRCODE = 'D0003';
         END IF;
-        -- A83, A93: an ordinary observation that is no collision reads the
-        -- frozen basis's prior. sync_d_open freezes for an inbound binding a
-        -- basis that is the JSON null or an object whose prior has the kind
-        -- absent (exactly {"kind":"absent"}), baseline or operation
-        -- (0004:421-482); any other is not of its writer's shape. A target_only
+        -- A83, A94, A103: the frozen basis of an observation that is no
+        -- collision is read back only in its writer's shapes. sync_d_open
+        -- freezes for an inbound binding a basis that is the JSON null or an
+        -- object whose prior has the kind absent (exactly {"kind":"absent"}),
+        -- baseline or operation (0004:421-482); any other is not of its
+        -- writer's shape. The answer no longer depends on the declared prior
+        -- (A103); the guard stays, so a basis its writer cannot have frozen is
+        -- refused before any lock, whatever the preference row. A target_only
         -- observation reads no basis; the guard holds for it as well (A96 took
         -- the sheet's design), and every opening's basis passes it.
         IF NOT is_collision THEN
@@ -1350,13 +1349,14 @@ BEGIN
            AND v.signing_key_id = c#>>'{issuer,signing_key_id}'
          FOR SHARE;
     END IF;
-    -- A81, A93, A96: the collision arm, for every purpose; a source
+    -- A81, A93, A96, A103: the collision arm, for every purpose; a source
     -- observation that is no collision belongs to the Source and Stage cuts;
     -- an inbound target_only one is `target_only` with the two other columns
     -- NULL; an inbound ordinary one is `absent` when the preference row is
-    -- absent under the locks and the frozen prior is the absent one, and
-    -- `unavailable` otherwise (an answer, not a refusal; a present target is
-    -- `unavailable` whatever the basis).
+    -- absent under the locks, whatever prior the frozen basis declares (the
+    -- status is a property of the target; the declared basis is Go's to
+    -- judge), and `unavailable` when it is present (an answer, not a refusal,
+    -- until the Stage cut's second piece installs `operation`, A93).
     IF is_collision THEN
         status_out := 'collision';
     ELSIF mode = 'source' THEN
@@ -1364,7 +1364,7 @@ BEGIN
             USING ERRCODE = 'D0001';
     ELSIF purpose = 'target_only' THEN
         status_out := 'target_only';
-    ELSIF NOT pref_found AND basis->'prior' = '{"kind":"absent"}'::jsonb THEN
+    ELSIF NOT pref_found THEN
         status_out := 'absent';
     ELSE
         status_out := 'unavailable';

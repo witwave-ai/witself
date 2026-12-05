@@ -13,22 +13,63 @@ import (
 )
 
 // Two-session leaves of the answers `absent` and `unavailable` (A54, A72,
-// A86, A93). Locks: every row lock the new paths take is asked for by a second
-// session in four NOWAIT modes while the caller is open and again after it
-// committed (the completion trigger accepts the binding); the absence of the
-// preference row is fenced by the agent's row: a second session's insert of
-// that row waits while the caller is open and succeeds after it ended. Race:
-// the preference row inserted or deleted while the call waits for the agent's
-// row is seen by the call. Refused: every refusal this piece adds before the
-// first lock, and the repeat, come without waiting for a held agent row. No
-// leaf waits on a sleep: a wait is a bounded poll of pg_locks or a
+// A86, A93, A103). Locks: every row lock the new paths take is asked for by a
+// second session in four NOWAIT modes while the caller is open and again after
+// it committed (the completion trigger accepts the binding, and nothing of it
+// is kept); the absence of the preference row is fenced by the agent's row: a
+// second session's insert of that row waits while the caller is open and
+// succeeds after it ended. Race: the preference row inserted or deleted while
+// the call waits for the agent's row is seen by the call. A leaf whose name
+// begins with a prior kind (Operation, Baseline, NullBasis) opens with that
+// declared prior instead of the absent one: A103 answers `absent` for a
+// missing row whatever the prior. Refused: every refusal this piece adds
+// before the first lock, and the repeat, come without waiting for a held agent
+// row. No leaf waits on a sleep: a wait is a bounded poll of pg_locks or a
 // lock_timeout.
 
 const (
-	syncDObserve2LockNames    = `Absent Present`
-	syncDObserve2RaceNames    = `Inserted Deleted HeldAbsent HeldPresent`
-	syncDObserve2RefusedNames = `BasisCorrupt BasisCorruptRow RecordStatusOperation RecordAbsentOverCollision RecordAbsentWithoutAbsentBasis SourceRecordUnavailable RepeatAbsent RepeatUnavailable NullRealm`
+	syncDObserve2LockNames    = `Absent Present OperationAbsent BaselineAbsent NullBasisAbsent`
+	syncDObserve2RaceNames    = `Inserted Deleted HeldAbsent HeldPresent OperationInserted OperationDeleted OperationHeldAbsent`
+	syncDObserve2RefusedNames = `BasisCorrupt BasisCorruptRow RecordStatusOperation RecordAbsentOverCollision SourceRecordUnavailable RepeatAbsent RepeatUnavailable RepeatAbsentOverOperationBasis NullRealm`
 )
+
+// syncDObserve2Prior splits a two-session leaf's name into the declared prior
+// it opens with (a Basis table entry; none: the absent prior) and the rest. A
+// name that carries a prior kind without a table entry fails here: it would
+// otherwise open with the absent prior and pass as a copy of another leaf.
+func syncDObserve2Prior(t *testing.T, name string) (string, func(*syncDOpenInput)) {
+	t.Helper()
+	for _, kind := range []string{"Operation", "Baseline", "NullBasis"} {
+		if rest, ok := strings.CutPrefix(name, kind); ok {
+			for _, s := range syncDObserve2Shapes {
+				if s.name == kind && s.set != nil {
+					return rest, s.set
+				}
+			}
+			syncDAssert(t, false, "observe2: the basis table has no entry for the declared prior of "+name)
+		}
+	}
+	return name, nil
+}
+
+// syncDObserve2Durable counts what a binding of the account could keep after
+// its commit: the control row, an operation of the bound identifier, receipts,
+// journal touches, bundles, reuse refusals, and every operation of the account
+// (the committed seed's two competitors).
+func syncDObserve2Durable(ctx context.Context, t *testing.T, db *sql.DB, account, site string) string {
+	t.Helper()
+	var got string
+	err := db.QueryRowContext(ctx, `SELECT concat_ws('/',
+		(SELECT count(*) FROM sync_writer_capabilities WHERE account_id=$1 AND capability LIKE '$d/open/%'),
+		(SELECT count(*) FROM sync_operations WHERE account_id=$1 AND operation_id=decode($2,'hex')),
+		(SELECT count(*) FROM sync_receipts WHERE account_id=$1),
+		(SELECT count(*) FROM sync_tx_touches WHERE account_id=$1),
+		(SELECT count(*) FROM sync_bundles WHERE account_id=$1),
+		(SELECT count(*) FROM sync_reuse_refusals WHERE account_id=$1),
+		(SELECT count(*) FROM sync_operations WHERE account_id=$1))`, account, syncDOp).Scan(&got)
+	syncDAssert(t, err == nil, site+": durable row counts unavailable")
+	return got
+}
 
 // syncDObserve2Committed seeds the account as the first piece's lock leaves
 // do; without present, the target's and the second agent's preference rows
@@ -50,15 +91,17 @@ func syncDObserve2Committed(ctx context.Context, t *testing.T, db *sql.DB, accou
 }
 
 // syncDObserve2Caller opens the caller's inbound binding that froze no
-// collision on its own connection.
-func syncDObserve2Caller(ctx context.Context, t *testing.T, db *sql.DB, account, site string) (syncDBindingFixture, *sql.Conn) {
+// collision on its own connection, with the declared prior set changes (nil:
+// the absent prior).
+func syncDObserve2Caller(ctx context.Context, t *testing.T, db *sql.DB, account, site string,
+	set func(*syncDOpenInput)) (syncDBindingFixture, *sql.Conn) {
 	t.Helper()
 	conn, err := db.Conn(ctx)
 	syncDAssert(t, err == nil, site+": caller connection unavailable")
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	syncDAssert(t, err == nil, site+": caller transaction did not begin")
 	f := syncDBindingFixture{t: t, tx: tx, db: db, account: account, realm: account + ".realm", agent: account + ".agent"}
-	f.observe2Open(nil, site)
+	f.observe2Open(set, site)
 	return f, conn
 }
 
@@ -108,24 +151,30 @@ func syncDObserve2LockLeaves(t *testing.T, db *sql.DB, leaf func(*testing.T, str
 	})
 }
 
-// syncDObserve2LockLeaf: the caller observes `absent` (no preference row) or
-// `unavailable` (the row present); a second session asks for every locked row
-// in four modes, for the decoys, and for the absent row by an insert, while
-// the caller is open and after it committed.
+// syncDObserve2LockLeaf: the caller observes `absent` (no preference row,
+// whatever the declared prior, A103) or `unavailable` (the row present), and
+// the same call again is answered from the record; a second session asks for
+// every locked row in four modes, for the decoys, and for the absent row by an
+// insert, while the caller is open and after it committed; the commit is
+// accepted and keeps nothing of the binding.
 func syncDObserve2LockLeaf(t *testing.T, db *sql.DB, name string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	site := "observe2 lock " + name
 	account := "fixture.Observe2.Locks." + name
-	present := name == "Present"
+	rest, set := syncDObserve2Prior(t, name)
+	present := rest == "Present"
 	syncDObserve2Committed(ctx, t, db, account, site, present)
-	f, conn := syncDObserve2Caller(ctx, t, db, account, site)
+	durable := syncDObserve2Durable(ctx, t, db, account, site+" before")
+	syncDAssert(t, durable == "0/0/0/0/0/0/2", site+": the committed seed is not the expected one")
+	f, conn := syncDObserve2Caller(ctx, t, db, account, site, set)
 	defer func() { _ = conn.Close() }()
 	defer func() { _ = f.tx.Rollback() }()
 	status := map[bool]string{false: "absent", true: "unavailable"}[present]
 	f.observeAnswer(f.observeArgs("ordinary"), status, site+": the caller's observation was not answered "+status)
 	f.expectRecord("ordinary", status, site)
+	f.observe2Repeat(f.observeArgs("ordinary"), status, site+": the caller's same observation again was not answered "+status+" from the record")
 	type lockedRow struct {
 		row  syncDObserveRow
 		held string
@@ -165,6 +214,8 @@ func syncDObserve2LockLeaf(t *testing.T, db *sql.DB, name string) {
 	var left int
 	err = db.QueryRowContext(ctx, "SELECT count(*) FROM sync_writer_capabilities WHERE account_id=$1 AND capability LIKE '$d/open/%'", account).Scan(&left)
 	syncDAssert(t, err == nil && left == 0, site+": the completion trigger left the binding's control row")
+	syncDAssert(t, syncDObserve2Durable(ctx, t, db, account, site+" after") == durable,
+		site+": the commit of a binding that observed "+status+" kept an operation, receipt, touch, bundle or refusal")
 	for _, l := range locked {
 		for _, req := range syncDObserveModes {
 			syncDObserveAsk(ctx, t, probe, account, l.row, req, "", site+": "+l.row.name+" asked "+req+" after the caller ended was not granted")
@@ -212,9 +263,10 @@ func syncDObserve2RaceLeaf(t *testing.T, db *sql.DB, name string) {
 	defer cancel()
 	site := "observe2 race " + name
 	account := "fixture.Observe2.Race." + name
-	present := name == "Deleted" || name == "HeldPresent"
+	rest, set := syncDObserve2Prior(t, name)
+	present := rest == "Deleted" || rest == "HeldPresent"
 	syncDObserve2Committed(ctx, t, db, account, site, present)
-	f, conn := syncDObserve2Caller(ctx, t, db, account, site)
+	f, conn := syncDObserve2Caller(ctx, t, db, account, site, set)
 	defer func() { _ = conn.Close() }()
 	defer func() { _ = f.tx.Rollback() }()
 	tx, err := db.BeginTx(ctx, nil)
@@ -235,7 +287,7 @@ func syncDObserve2RaceLeaf(t *testing.T, db *sql.DB, name string) {
 	}()
 	syncDObserve2Waiting(ctx, t, db, f.pid, holderPid, failed, site)
 	g := syncDBindingFixture{t: t, tx: tx, account: account, realm: f.realm, agent: f.agent}
-	switch name {
+	switch rest {
 	case "Inserted":
 		g.preferenceRow(f.agent, site)
 	case "Deleted":
@@ -244,7 +296,7 @@ func syncDObserve2RaceLeaf(t *testing.T, db *sql.DB, name string) {
 		g.observeToggleOriginal(true, site+": changer original right on failed")
 	}
 	syncDAssert(t, tx.Commit() == nil, site+": the change did not commit")
-	want := map[string]string{"Inserted": "unavailable", "Deleted": "absent", "HeldAbsent": "absent", "HeldPresent": "unavailable"}[name]
+	want := map[string]string{"Inserted": "unavailable", "Deleted": "absent", "HeldAbsent": "absent", "HeldPresent": "unavailable"}[rest]
 	select {
 	case r := <-done:
 		syncDAssert(t, r.observed.Valid && r.observed.String == want && r.priorID == nil && r.priorEnvlpe == nil,
@@ -282,7 +334,11 @@ func syncDObserve2RefusedLeaf(t *testing.T, db *sql.DB, name string) {
 		purpose = "source"
 		f, conn = syncDObserveCaller(ctx, t, db, account, "source", "", site, nil)
 	} else {
-		f, conn = syncDObserve2Caller(ctx, t, db, account, site)
+		var set func(*syncDOpenInput)
+		if name == "RepeatAbsentOverOperationBasis" {
+			_, set = syncDObserve2Prior(t, "Operation")
+		}
+		f, conn = syncDObserve2Caller(ctx, t, db, account, site, set)
 	}
 	defer func() { _ = conn.Close() }()
 	defer func() { _ = f.tx.Rollback() }()
@@ -304,10 +360,6 @@ func syncDObserve2RefusedLeaf(t *testing.T, db *sql.DB, name string) {
 		f.patch(site+": record patch failed", syncDObserve2RecordOf(f, "ordinary", "absent"))
 		f.patchPath(site+": collision patch failed", "{collision}", "true")
 		message = syncDObsNoCollision
-	case "RecordAbsentWithoutAbsentBasis":
-		f.patch(site+": record patch failed", syncDObserve2RecordOf(f, "ordinary", "absent"))
-		f.patchPath(site+": prior patch failed", "{expected,basis,prior}", `{"kind":"operation","operation_id":"`+syncDOpenShapePriorID+`"}`)
-		message = syncDObsNoAbsentBasis
 	case "SourceRecordUnavailable":
 		f.patch(site+": record patch failed", syncDObserve2RecordOf(f, "source", "unavailable"))
 		f.patchPath(site+": collision patch failed", "{collision}", "false")
@@ -317,6 +369,13 @@ func syncDObserve2RefusedLeaf(t *testing.T, db *sql.DB, name string) {
 		// lock and without a write; the record is the owner's, in the shape
 		// the routine writes.
 		answer = strings.ToLower(strings.TrimPrefix(name, "Repeat"))
+		f.patch(site+": record patch failed", syncDObserve2RecordOf(f, "ordinary", answer))
+	case "RepeatAbsentOverOperationBasis":
+		// A103 withdrew A94's rule: the binding is opened with a declared
+		// operation prior and the record `absent` is the one a real call
+		// writes over it (Locks/OperationAbsent); the same call again is
+		// answered from the record, without a lock, as RepeatAbsent is.
+		answer = "absent"
 		f.patch(site+": record patch failed", syncDObserve2RecordOf(f, "ordinary", answer))
 	default:
 		t.Fatal("unknown observe2 refused leaf: " + name)

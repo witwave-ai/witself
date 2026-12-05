@@ -5,12 +5,15 @@ import (
 )
 
 // The record of an `absent` or `unavailable` observation, and the frozen basis
-// the first observation reads (A82, A83, A85 (3), A90, A93). A record is read
-// back only in the shape this routine writes it, else D0003 whatever the call
-// asks; the same call again is answered from it and changes nothing. A test
-// reaches a corrupt capsule by the owner's change of it, and says so.
+// the first observation guards (A82, A83, A85 (3), A90, A93, A94, A103). A
+// record is read back only in the shape this routine writes it, else D0003
+// whatever the call asks; the same call again is answered from it and changes
+// nothing. The repeat reads no basis: `absent`, as `unavailable`, is answered
+// from the record over every basis (A103 withdrew A94's rule of `absent` only
+// over the absent prior). A test reaches a corrupt capsule by the owner's
+// change of it, and says so.
 
-const syncDObserve2RecordNames = `AbsentRepeat UnavailableRepeat AbsentStatusOperation UnavailableStatusOperation AbsentStatusTargetOnly AbsentStatusCollision AbsentCollisionTrue UnavailableCollisionTrue AbsentCollisionString AbsentCollisionMissing UnavailableCollisionNull AbsentOverOperationBasis AbsentOverBaselineBasis AbsentOverNullBasis AbsentOverAbsentExtraKey AbsentOverMissingBasis UnavailableOverAbsentBasis UnavailableOverNullBasis SourceRecordUnavailable SourceRecordAbsent AbsentOtherAgentCalled AbsentPhaseNumber`
+const syncDObserve2RecordNames = `AbsentRepeat UnavailableRepeat AbsentStatusOperation UnavailableStatusOperation AbsentStatusTargetOnly AbsentStatusCollision AbsentCollisionTrue UnavailableCollisionTrue AbsentCollisionString AbsentCollisionMissing UnavailableCollisionNull AbsentOverOperationBasis AbsentOverBaselineBasis AbsentOverNullBasis AbsentOverAbsentExtraKey AbsentOverMissingBasis AbsentOverAbsentExtraKeyCommit AbsentOverMissingBasisCommit UnavailableOverAbsentBasis UnavailableOverNullBasis SourceRecordUnavailable SourceRecordAbsent AbsentOtherAgentCalled AbsentPhaseNumber`
 
 // syncDObserve2RecordLeaves: every leaf first observes for real (`absent`
 // without a preference row, `unavailable` with one, or a source collision),
@@ -56,22 +59,49 @@ func syncDObserve2RecordLeaves(f syncDBindingFixture, name string) {
 		f.patchRemove(name+": collision removal failed", "{collision}")
 	case "UnavailableCollisionNull":
 		f.patchPath(name+": collision patch failed", "{collision}", "null")
-	case "AbsentOverOperationBasis", "AbsentOverBaselineBasis", "AbsentOverNullBasis", "AbsentOverAbsentExtraKey":
+	case "AbsentOverOperationBasis", "AbsentOverBaselineBasis", "AbsentOverNullBasis":
+		// A103: a record `absent` is answered from the record over every
+		// basis the first observation's guard admits, as an exact repeat is
+		// (a real call writes it over these priors too: Basis/*NoRow,
+		// Locks/OperationAbsent, BaselineAbsent, NullBasisAbsent).
 		prior := map[string]string{
 			"AbsentOverOperationBasis": `{"kind":"operation","operation_id":"` + syncDOpenShapePriorID + `"}`,
 			"AbsentOverBaselineBasis":  `{"kind":"baseline"}`,
-			"AbsentOverAbsentExtraKey": `{"kind":"absent","operation_id":"` + syncDOpenShapePriorID + `"}`,
 		}[name]
 		if name == "AbsentOverNullBasis" {
 			f.patchPath(name+": basis patch failed", "{expected,basis}", "null")
 		} else {
 			f.patchPath(name+": prior patch failed", "{expected,basis,prior}", prior)
 		}
-		f.observeRefused(again, "D0003", syncDObsNoAbsentBasis, name+": an absent record over a basis that does not say absent was not refused D0003")
+		f.observe2Repeat(again, "absent", name+": an absent record over a basis its writer admits was not answered from the record")
 		return
-	case "AbsentOverMissingBasis":
+	case "AbsentOverAbsentExtraKey", "AbsentOverAbsentExtraKeyCommit":
+		// A103: the repeat reads no basis, so a record `absent` is answered
+		// from the record over this prior, which sync_d_open never freezes
+		// (an absent prior is exactly {"kind":"absent"}, 0004:437-440); the
+		// capsule was changed after the open. Two gatekeepers still refuse
+		// it: the first observation's basis-shape guard, before any lock
+		// (sync_d_observe's A83/A94 guard; BasisShape/AbsentExtraKey), and at
+		// the end the completion trigger's comparison of the capsule with its
+		// initial form (0004:625), shown by the Commit leaf: D0003.
+		f.patchPath(name+": prior patch failed", "{expected,basis,prior}", `{"kind":"absent","operation_id":"`+syncDOpenShapePriorID+`"}`)
+		f.observe2Repeat(again, "absent", name+": an absent record over a prior its writer does not freeze was not answered from the record")
+		if name == "AbsentOverAbsentExtraKeyCommit" {
+			f.observe2CommitRefused(name + ": a capsule whose prior was changed after the open was not refused D0003 at the end")
+		}
+		return
+	case "AbsentOverMissingBasis", "AbsentOverMissingBasisCommit":
+		// A103: as above for a capsule whose basis was removed after the
+		// open (sync_d_open freezes a basis for every inbound binding,
+		// 0004:421-482). The first observation's basis-shape guard refuses
+		// it before any lock (BasisShape/BasisMissing); the completion
+		// trigger's comparison with the initial form (0004:625) refuses it at
+		// the end, shown by the Commit leaf: D0003.
 		f.patchRemove(name+": basis removal failed", "{expected,basis}")
-		f.observeRefused(again, "D0003", syncDObsNoAbsentBasis, name+": an absent record over a capsule without a basis was not refused D0003")
+		f.observe2Repeat(again, "absent", name+": an absent record over a capsule without a basis was not answered from the record")
+		if name == "AbsentOverMissingBasisCommit" {
+			f.observe2CommitRefused(name + ": a capsule whose basis was removed after the open was not refused D0003 at the end")
+		}
 		return
 	case "UnavailableOverAbsentBasis", "UnavailableOverNullBasis":
 		// `unavailable` is written over every basis (a present target).
