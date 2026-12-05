@@ -117,6 +117,12 @@ func TestDrillCopyLinux(t *testing.T) {
 		dir, root := drillCopyLinuxRoot(t)
 		drillCopyLinuxSlot(t, root, "slot", 0)
 		lease := leaseTaken(t, leaseHolder(t, "kept", unix.F_RDLCK), filepath.Join(dir, "slot"))
+		// The wait starts its pause before it asks whether the operation ended.
+		// With the default first pause of one millisecond a stalled goroutine
+		// finds both ready, and the pause may win: the end then comes back
+		// from the next attempt as a plain context error, not as the typed cut.
+		leaseWait.first = leaseWait.ceiling / 2
+		leaseWait.longest = leaseWait.first
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		entered := false
