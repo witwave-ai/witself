@@ -204,6 +204,12 @@ var packageReferencesRows = []struct {
 		[]string{"ref:files.go:zzAssertion:(*os.File).Write", "ref:files.go:zzComposite:(*os.File).Write", "ref:files.go:zzCompositeKey:(*os.File).Write", "ref:files.go:zzConversion:(*os.File).Write", "ref:files.go:zzInitializer:(*os.File).Write", "ref:files.go:zzMapKey:(*os.File).Write", "ref:files.go:zzRangeAssign:(*os.File).Write", "ref:files.go:zzTypeSwitch:(*os.File).Write"}},
 	{"alias_through_named_conversion", [][4]string{{"lifecycle.go", "before", referencesAtRecover, "type zzRemoveA func(string) error\n\ntype zzRemoveB func(string) error\n\nvar zzNamedB zzRemoveB\n\nfunc zzConvertRemove() {\n\ta := zzRemoveA(os.Remove)\n\tzzNamedB = zzRemoveB(a)\n}\n\nfunc zzUseNamedB() { _ = zzNamedB(\"zz\") }\n\n"}},
 		[]string{"ref:lifecycle.go:zzConvertRemove:os.Remove", "ref:lifecycle.go:zzUseNamedB:os.Remove"}},
+	{"copy_second_writer", [][4]string{{"drill_copy_windows.go", "after", "\tif write {\n", "\t\t_, _ = runtimeconfig.WindowsPrivateBeneathWriter(root, name)\n"}},
+		[]string{"ref:drill_copy_windows.go:drillCopyOpen:github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter"}},
+	{"copy_second_metadata", [][4]string{{"drill_copy_linux.go", "before", "\t\tfd, err := unix.Openat", "\t\t_, _ = unix.Openat(dir, last, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)\n"}},
+		[]string{"ref:drill_copy_linux.go:drillCopyOpen:golang.org/x/sys/unix.Openat"}},
+	{"copy_writer_value", [][4]string{{"drill_copy_windows.go", "before", "func drillCopySingleLink", "var copyWriter = runtimeconfig.WindowsPrivateBeneathWriter\n\n"}},
+		[]string{"ref:drill_copy_windows.go:copyWriter:github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter"}},
 	{"armed_listener_close", [][4]string{{"service_control_unix.go", "after", "\tlistener, err := net.ListenUnix(\"unix\", &net.UnixAddr{Name: path, Net: \"unix\"})\n\tif err != nil {\n\t\treturn nil, errors.New(\"localcell: service_control_unavailable\")\n\t}\n", "\t_ = listener.Close()\n"}},
 		[]string{"ref:service_control_unix.go:(*Cell).listenServiceControl:(*net.UnixListener).Close"}},
 }

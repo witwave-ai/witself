@@ -20,6 +20,27 @@ import (
 var beneathCalls = []struct{ create, directory bool }{{true, true}, {true, false}, {false, false}, {false, true}}
 
 func TestWindowsPrivateBeneath(t *testing.T) {
+	t.Run("existing_writer", func(t *testing.T) {
+		_, root := beneathRoot(t)
+		created, err := WindowsPrivateBeneath(root, "slot", true, false)
+		beneathWriterAssert(t, err == nil, "private writer fixture creation failed")
+		beneathWriterAssert(t, created != nil, "private writer fixture returned no handle")
+		defer beneathClose(created)
+		_, err = created.Write([]byte("ab"))
+		beneathWriterAssert(t, err == nil, "private writer fixture seed failed")
+		beneathWriterAssert(t, created.Close() == nil, "private writer fixture close failed")
+		writer, err := WindowsPrivateBeneathWriter(root, "slot")
+		beneathWriterAssert(t, err == nil, "existing private writer refused")
+		beneathWriterAssert(t, writer != nil, "existing private writer returned no handle")
+		defer beneathClose(writer)
+		beneathWriterAssert(t, writer.Name() == "private object", "private writer has wrong fixed label")
+		before, err := writer.Stat()
+		beneathWriterAssert(t, err == nil, "existing private writer stat failed")
+		beneathWriterAssert(t, before.Size() == 2, "existing private writer changed fixture length")
+		_, err = writer.WriteAt([]byte("z"), 1)
+		beneathWriterAssert(t, err == nil, "existing private writer lacks positional write access")
+		t.Log("existing private writer verified")
+	})
 	t.Run("created", func(t *testing.T) {
 		dir, root := beneathRoot(t)
 		// The wrapper passes a nil seam, which the walk must never call.
@@ -561,4 +582,11 @@ func beneathVolume(t *testing.T, dir string) (string, string, string) {
 		drive = "Y"
 	}
 	return rootPath, strings.TrimPrefix(name, `\\?\`), drive + `:\beneath-absent`
+}
+
+func beneathWriterAssert(t *testing.T, condition bool, message string) {
+	t.Helper()
+	if !condition {
+		t.Fatal(message)
+	}
 }

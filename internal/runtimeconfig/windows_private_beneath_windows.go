@@ -37,11 +37,20 @@ func WindowsPrivateBeneath(root *os.Root, name string, create, directory bool) (
 	return windowsPrivateBeneath(root, name, create, directory, nil)
 }
 
+// WindowsPrivateBeneathWriter opens an existing private regular file for writing.
+func WindowsPrivateBeneathWriter(root *os.Root, name string) (*os.File, error) {
+	return windowsPrivateBeneathAccess(root, name, false, false, true, nil)
+}
+
 // held is a native test seam, nil in production: it is called after each
 // component before the last is opened and checked, with that component's
 // index, and after the last is created or opened, before it is validated,
 // with index len(parts)-1. A refusal there is handled as a failed validation.
 func windowsPrivateBeneath(root *os.Root, name string, create, directory bool, held func(int) error) (*os.File, error) {
+	return windowsPrivateBeneathAccess(root, name, create, directory, false, held)
+}
+
+func windowsPrivateBeneathAccess(root *os.Root, name string, create, directory, write bool, held func(int) error) (*os.File, error) {
 	parts, ok := windowsPrivateBeneathParts(name)
 	for _, part := range parts {
 		clean, err := windowsPrivateCleanPath(`C:\` + part)
@@ -80,6 +89,9 @@ func windowsPrivateBeneath(root *os.Root, name string, create, directory bool, h
 	access, disposition, options := uint32(windows.GENERIC_READ), uint32(windows.FILE_OPEN), uint32(windows.FILE_NON_DIRECTORY_FILE)
 	if directory {
 		access, options = windows.FILE_TRAVERSE, windows.FILE_DIRECTORY_FILE
+	}
+	if write {
+		access = windows.GENERIC_WRITE
 	}
 	var descriptor *windows.SECURITY_DESCRIPTOR
 	if create {

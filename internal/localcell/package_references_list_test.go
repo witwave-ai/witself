@@ -23,7 +23,7 @@ golang.org/x/sys/unix.Open golang.org/x/sys/unix.Openat golang.org/x/sys/unix.Op
 golang.org/x/sys/windows.CreateFile golang.org/x/sys/windows.Open
 net/http.Dir net/http.ServeFile net/http.FileServer net/http.FS net/http.ServeFileFS net/http.FileServerFS
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenFile github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenSnapshot github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateValidateSnapshot github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateCreateTemp
-github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresOpen github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresRead
+github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresOpen github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresRead github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenRoot github.com/witwave-ai/witself/internal/runtimeconfig.OpenSpoolRoot
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHold github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHoldPath github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateNameIdentity github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenFlush
 openPrivateFile openPrivateReader openPrivateWriter openPlainReader openPostgresReader readPrivateFile readPostgresFile createPrivateTemp
@@ -186,6 +186,14 @@ commands.go
 	(*Cell).startChildPrepared (*Cell).bindServiceProcessBoot (*Cell).launchChild (*Cell).logFile
 	ready (*net.UnixListener).Close
 doc.go
+drill_copy_linux.go
+	import context golang.org/x/sys/unix os syscall
+	drillCopyOpen golang.org/x/sys/unix.Openat x2 os.NewFile x2
+drill_copy_other.go
+	import context os
+drill_copy_windows.go
+	import context github.com/witwave-ai/witself/internal/runtimeconfig golang.org/x/sys/windows os
+	drillCopyOpen github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter
 drill_record.go
 	import bytes encoding/json errors io strings
 drill_reserve.go
