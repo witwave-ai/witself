@@ -10,19 +10,19 @@ import (
 )
 
 // Piece OBS2 of the observe cut: sync_d_observe answers an inbound `ordinary`
-// observation that is no collision (ruling A93). The preference row of the
-// target absent under the locks and the frozen basis whose prior is the
-// absent one is `absent`; every other case, every present target among them,
-// is `unavailable`: an answer with SQLSTATE 00000, not a refusal. Both are
-// recorded (four keys) and answered again from the record. The answers say
-// what the stored rows show; nothing here authenticates an outcome (A2).
-// Every leaf owns its fatal text (A34).
+// observation that is no collision (rulings A93, A103). The preference row of
+// the target absent under the locks is `absent`, whatever prior the frozen
+// basis declares (A103 widened A93's `absent`, which also asked for the absent
+// prior, and withdrew A94's record rule); a present target is `unavailable`
+// until the Stage cut's second piece installs `operation` (A93): an answer
+// with SQLSTATE 00000, not a refusal. Both are recorded (four keys) and
+// answered again from the record. The answers say what the stored rows show;
+// nothing here authenticates an outcome (A2). Every leaf owns its fatal text
+// (A34).
 
-// The messages this piece adds.
-const (
-	syncDObsNoAbsentBasis = "sync admission capsule observed without absent basis"
-	syncDObsBasis         = "sync admission capsule basis corrupt"
-)
+// The message this piece adds: the frozen basis read back outside its
+// writer's shapes (A83, A94).
+const syncDObsBasis = "sync admission capsule basis corrupt"
 
 // The leaf's sequence of a non-collision opening: no competitor is seeded at
 // it, so sync_d_open freezes collision false.
@@ -34,6 +34,30 @@ func (f syncDBindingFixture) observeAnswer(a syncDObserveArgs, status, fatal str
 	r, err := f.observeRows(a)
 	syncDAssert(f.t, err == nil && r.observed.Valid && r.observed.String == status && r.priorID == nil && r.priorEnvlpe == nil,
 		f.text(fatal))
+}
+
+// observe2Repeat requires the answer (status, NULL, NULL) of a call made again
+// after the record, and no write: the binding's row keeps its place and its
+// text (A82).
+func (f syncDBindingFixture) observe2Repeat(a syncDObserveArgs, status, fatal string) {
+	f.t.Helper()
+	before := f.bindingRow(fatal + " before")
+	f.observeAnswer(a, status, fatal)
+	syncDAssert(f.t, f.bindingRow(fatal+" after") == before, f.text(fatal+": the repeated observation wrote the binding"))
+}
+
+// syncDObsIncomplete is the completion trigger's refusal at the end; a capsule
+// changed after the open meets it at the comparison with its initial form
+// (0004:625).
+const syncDObsIncomplete = "sync admission incomplete"
+
+// observe2CommitRefused commits the leaf's transaction and requires the
+// completion trigger's refusal, D0003 with its exact message. The parent's
+// count of committed rows then shows that nothing of the leaf was kept.
+func (f syncDBindingFixture) observe2CommitRefused(fatal string) {
+	f.t.Helper()
+	code, text := syncDObserveError(f.tx.Commit())
+	syncDAssert(f.t, code == "D0003" && text == syncDObsIncomplete, f.text(fatal))
 }
 
 // expectRecord compares the whole record and the phase with literals (A69).
@@ -89,33 +113,36 @@ func (f *syncDBindingFixture) observe2Open(shape func(*syncDOpenInput), site str
 }
 
 // syncDObserve2Shape is one basis sync_d_open freezes for an inbound binding
-// (0004:421-482): its name, the answer without a preference row, and the
-// change of the default input (whose basis is the absent prior).
+// (0004:421-482): its name, the answer without a preference row and with one,
+// and the change of the default input (whose basis is the absent prior). A103:
+// without the row every kind is `absent` (the status is a property of the
+// target); with it every kind stays `unavailable` until the Stage cut's
+// second piece installs `operation` (A93).
 type syncDObserve2Shape struct {
-	name, noRow string
-	set         func(*syncDOpenInput)
+	name, noRow, row string
+	set              func(*syncDOpenInput)
 }
 
 var syncDObserve2Shapes = []syncDObserve2Shape{
 	// 0004:426: a JSON null basis is not validated further; the submitted
 	// generation stays a string or is the JSON null (0004:421-425).
-	{"NullBasis", "unavailable", func(in *syncDOpenInput) { in.expected["basis"] = nil }},
-	{"NullBasisNullSubmitted", "unavailable", func(in *syncDOpenInput) {
+	{"NullBasis", "absent", "unavailable", func(in *syncDOpenInput) { in.expected["basis"] = nil }},
+	{"NullBasisNullSubmitted", "absent", "unavailable", func(in *syncDOpenInput) {
 		in.expected["basis"], in.expected["submitted_generation"] = nil, nil
 	}},
 	// 0004:437-440 and 0004:459: the absent prior, without and with an
 	// operation dependency (0004:472-476).
-	{"Absent", "absent", nil},
-	{"AbsentWithDependency", "absent", func(in *syncDOpenInput) { syncDOpenShapeBasis(in, "optional") }},
+	{"Absent", "absent", "unavailable", nil},
+	{"AbsentWithDependency", "absent", "unavailable", func(in *syncDOpenInput) { syncDOpenShapeBasis(in, "optional") }},
 	// 0004:441-450 with its revision dependency (0004:467-471), the legacy
 	// alias the JSON null or a string.
-	{"Baseline", "unavailable", func(in *syncDOpenInput) { syncDOpenShapeBasis(in, "baseline") }},
-	{"BaselineAlias", "unavailable", func(in *syncDOpenInput) {
+	{"Baseline", "absent", "unavailable", func(in *syncDOpenInput) { syncDOpenShapeBasis(in, "baseline") }},
+	{"BaselineAlias", "absent", "unavailable", func(in *syncDOpenInput) {
 		_, prior, _ := syncDOpenShapeBasis(in, "baseline")
 		prior["legacy_alias"] = strings.Repeat("A", 43)
 	}},
 	// 0004:451-455 with its operation dependency (0004:476).
-	{"Operation", "unavailable", func(in *syncDOpenInput) { syncDOpenShapeBasis(in, "operation") }},
+	{"Operation", "absent", "unavailable", func(in *syncDOpenInput) { syncDOpenShapeBasis(in, "operation") }},
 }
 
 func syncDObserve2BasisNames() string {
@@ -142,7 +169,7 @@ func syncDObserve2BasisLeaves(f syncDBindingFixture, name string) {
 	want := shape.noRow
 	if row {
 		f.preferenceRow(f.agent, name)
-		want = "unavailable"
+		want = shape.row
 	}
 	before := f.capsuleRest(name + " before")
 	f.observeAnswer(f.observeArgs("ordinary"), want, fmt.Sprintf("%s: the observation was not answered (%s, NULL, NULL)", name, want))
