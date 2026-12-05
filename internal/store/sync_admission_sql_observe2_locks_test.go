@@ -173,6 +173,9 @@ func syncDObserve2LockLeaf(t *testing.T, db *sql.DB, name string) {
 	site := "observe2 lock " + name
 	account := "fixture.Observe2.Locks." + name
 	rest, set, kind := syncDObserve2Prior(t, name)
+	// The name is its declared prior and then one of this leaf's two cases: a
+	// name the helper did not cut would otherwise run as the absent case.
+	syncDAssert(t, rest == "Absent" || rest == "Present", site+": the lock leaf name has no known case after its declared prior")
 	present := rest == "Present"
 	syncDObserve2Committed(ctx, t, db, account, site, present)
 	durable := syncDObserve2Durable(ctx, t, db, account, site+" before")
@@ -273,6 +276,8 @@ func syncDObserve2RaceLeaf(t *testing.T, db *sql.DB, name string) {
 	site := "observe2 race " + name
 	account := "fixture.Observe2.Race." + name
 	rest, set, kind := syncDObserve2Prior(t, name)
+	want, known := map[string]string{"Inserted": "unavailable", "Deleted": "absent", "HeldAbsent": "absent", "HeldPresent": "unavailable"}[rest]
+	syncDAssert(t, known, site+": the race leaf name has no known case after its declared prior")
 	present := rest == "Deleted" || rest == "HeldPresent"
 	syncDObserve2Committed(ctx, t, db, account, site, present)
 	f, conn := syncDObserve2Caller(ctx, t, db, account, site, set, kind)
@@ -305,7 +310,6 @@ func syncDObserve2RaceLeaf(t *testing.T, db *sql.DB, name string) {
 		g.observeToggleOriginal(true, site+": changer original right on failed")
 	}
 	syncDAssert(t, tx.Commit() == nil, site+": the change did not commit")
-	want := map[string]string{"Inserted": "unavailable", "Deleted": "absent", "HeldAbsent": "absent", "HeldPresent": "unavailable"}[rest]
 	select {
 	case r := <-done:
 		syncDAssert(t, r.observed.Valid && r.observed.String == want && r.priorID == nil && r.priorEnvlpe == nil,
