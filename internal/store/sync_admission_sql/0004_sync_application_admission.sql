@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup, the observe routine (its collision arm, and the answers absent and unavailable of an inbound ordinary observation) and the completion trigger.
+-- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup, the observe routine (its collision arm, and the answers absent and unavailable of an inbound ordinary observation), the stage over the observation absent (written and sealed in one call) and the completion trigger.
 -- After the installation block it adds the refusal row's own issuer locator and coordinate (A79), as plain statements.
 -- +goose Up
 -- +goose StatementBegin
@@ -1975,6 +1975,388 @@ EXCEPTION WHEN data_exception THEN
     RAISE EXCEPTION 'sync admission read contradiction' USING ERRCODE = 'D0002';
 END
 $body$;
+$ddl$,
+$ddl$
+CREATE FUNCTION @app@.sync_d_stage(account text, op bytea, physical_tx bigint,
+                                   backend_pid integer, realm text, agent text,
+                                   original jsonb, input bytea, expected_prior bytea,
+                                   generation bytea, envelope bytea,
+                                   source_document jsonb, source_time timestamptz, touch jsonb)
+RETURNS TABLE(document jsonb, updated_at timestamptz)
+LANGUAGE plpgsql VOLATILE PARALLEL UNSAFE SECURITY DEFINER CALLED ON NULL INPUT
+AS $body$
+DECLARE
+    c jsonb;
+    rec jsonb;
+    basis jsonb;
+    cap_epoch bigint;
+    cap_lifecycle bigint;
+    cap_marker bytea;
+    prior_count bigint;
+    actual_tx bigint;
+    previous_setting text;
+    written_document jsonb;
+    written_time timestamptz;
+    k text;
+    v text;
+    origin_keys constant text[] := ARRAY['original_lifecycle_epoch', 'original_restore_marker',
+        'original_capture_epoch', 'original_installation', 'original_replica', 'original_write_lineage',
+        'original_sequence', 'comparison_key_id'];
+    touch_keys constant text[] := ARRAY['agent_id', 'realm_id', 'updated_at', 'object_generation',
+        'prior_operation_id'];
+    decimal_rx constant text := '^(0|[1-9][0-9]{0,18})$';
+    hex32_rx constant text := '^[0-9a-f]{32}$';
+    label_rx constant text := '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$';
+    time_rx constant text := '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{9}Z$';
+BEGIN
+    -- Piece STG1 of the Stage cut (A101, A102, A104, A105): an inbound
+    -- ordinary observation `absent` over the frozen absent basis is staged in
+    -- one call that writes and seals (SPEC3:706, the A row of SPEC3:791 as far
+    -- as this cut reaches): one terminal operation whose receipt reference is
+    -- itself, its payload, one admission of capability preferences.put in the
+    -- group preferences-replay, the preference row with the supplied time, the
+    -- journal row, one replay bundle whose identifier is the operation's, its
+    -- member, and the finalized counter moved by one. The capsule moves from
+    -- observed to staged and keeps references only (SPEC3:686). A staged
+    -- binding does not commit until the reserve and finish cuts exist: the
+    -- deferred receipt reference and the completion trigger refuse it (A102
+    -- G3). SQL authenticates nothing here (A2).
+    -- S1: the right inspect (A102 G2, G9; A105). Clause numbers are the
+    -- sheet's (LC-S6D-S0B-STG1-SHEET-B, S1 to S28) in A105's order; a letter
+    -- marks a clause the sheet did not have.
+    c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.inspect');
+    -- S2: the mode. sync_d_require with inspect has required the mode
+    -- inbound (0004:185), so no input reaches this refusal (A84).
+    IF c->>'mode' IS DISTINCT FROM 'inbound' THEN
+        RAISE EXCEPTION 'sync admission denied: stage mode not inbound' USING ERRCODE = 'D0001';
+    END IF;
+    -- S2a (A105): the disposition as sync_d_observe reads it (0004:1068-1077):
+    -- one of the four values sync_d_open writes for an inbound binding, else
+    -- D0003; a stage is made for a new operation, so any other is D0001.
+    IF (c->>'disposition') IS NULL
+       OR (c->>'disposition') NOT IN ('absent', 'terminal', 'legacy', 'source_only') THEN
+        RAISE EXCEPTION 'sync admission capsule disposition corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF (c->>'disposition') <> 'absent' THEN
+        RAISE EXCEPTION 'sync admission denied: stage operation not new' USING ERRCODE = 'D0001';
+    END IF;
+    -- S4: the right new (A102 G9), before the target and the phase (A105).
+    c := @app@.sync_d_require(account, op, physical_tx, backend_pid, 'preferences.d.new');
+    -- S4a (A105): T is the opened target (the contract's M64).
+    IF c->>'realm' IS DISTINCT FROM realm OR c->>'agent' IS DISTINCT FROM agent THEN
+        RAISE EXCEPTION 'sync admission denied: stage target not opened' USING ERRCODE = 'D0001';
+    END IF;
+    -- S3, after S4 and S4a (A105): the phase (A102 G5, A104). A phase that is not one of the
+    -- five names is refused by sync_d_require (0004:201) before this point,
+    -- so the first test cannot be reached (A84). The phase staged is a
+    -- second mutation; there is no repeat path, the capsule keeps no
+    -- document to answer one from.
+    IF pg_catalog.jsonb_typeof(c->'phase') IS DISTINCT FROM 'string' THEN
+        RAISE EXCEPTION 'sync admission capsule phase corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF (c->>'phase') = 'staged' THEN
+        RAISE EXCEPTION 'sync admission stage repeated' USING ERRCODE = 'D0003';
+    END IF;
+    IF (c->>'phase') <> 'observed' THEN
+        RAISE EXCEPTION 'sync admission denied: stage phase not observed' USING ERRCODE = 'D0001';
+    END IF;
+    -- S5 (A105; A82, A85 (3), A90, A96): the record is read back as its one
+    -- writer, sync_d_observe, writes it for an inbound binding, with the
+    -- clauses that routine applies to its own record (0004:1139-1181): an
+    -- object of exactly four strings, a status of the vocabulary of this lane
+    -- (no `operation`, A93), target_only exactly under the purpose
+    -- target_only, the opened target, a purpose of the inbound mode, and the
+    -- status collision exactly over a capsule that froze a collision. A
+    -- record its writer cannot have written is D0003 whatever the call asks.
+    rec := c->'observed';
+    IF pg_catalog.jsonb_typeof(rec) IS DISTINCT FROM 'object' THEN
+        RAISE EXCEPTION 'sync admission capsule observed corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF NOT (rec ?& ARRAY['realm', 'agent', 'purpose', 'status'])
+       OR rec - ARRAY['realm', 'agent', 'purpose', 'status'] <> '{}'::jsonb
+       OR pg_catalog.jsonb_typeof(rec->'realm') IS DISTINCT FROM 'string'
+       OR pg_catalog.jsonb_typeof(rec->'agent') IS DISTINCT FROM 'string'
+       OR pg_catalog.jsonb_typeof(rec->'purpose') IS DISTINCT FROM 'string'
+       OR pg_catalog.jsonb_typeof(rec->'status') IS DISTINCT FROM 'string'
+       OR (rec->>'purpose') NOT IN ('ordinary', 'source', 'target_only')
+       OR (rec->>'status') NOT IN ('collision', 'absent', 'unavailable', 'target_only')
+       OR ((rec->>'purpose') = 'target_only' AND (rec->>'status') NOT IN ('target_only', 'collision'))
+       OR ((rec->>'status') = 'target_only' AND (rec->>'purpose') <> 'target_only') THEN
+        RAISE EXCEPTION 'sync admission capsule observed corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF (rec->>'realm') IS DISTINCT FROM (c->>'realm') OR (rec->>'agent') IS DISTINCT FROM (c->>'agent')
+       OR (rec->>'purpose') NOT IN ('ordinary', 'target_only') THEN
+        RAISE EXCEPTION 'sync admission capsule observed outside opening' USING ERRCODE = 'D0003';
+    END IF;
+    IF (rec->>'status') = 'collision' THEN
+        IF c->'collision' IS DISTINCT FROM 'true'::jsonb THEN
+            RAISE EXCEPTION 'sync admission capsule observed without collision' USING ERRCODE = 'D0003';
+        END IF;
+    ELSIF c->'collision' IS DISTINCT FROM 'false'::jsonb THEN
+        RAISE EXCEPTION 'sync admission capsule observed without collision' USING ERRCODE = 'D0003';
+    END IF;
+    -- S5 and S6: only the ordinary `absent` record is staged by this piece; a
+    -- well-formed other one (unavailable, collision, target_only) is D0001 in
+    -- one statement. The status absent stands over the frozen bit false (S5),
+    -- so there is no collision.
+    IF (rec->>'status') <> 'absent' OR (rec->>'purpose') <> 'ordinary' THEN
+        RAISE EXCEPTION 'sync admission denied: stage observation not absent' USING ERRCODE = 'D0001';
+    END IF;
+    -- S7 (A83, A94, A102, A104): the frozen basis read back in its writer's
+    -- shapes (sync_d_open, 0004:421-482; observe's guard, 0004:1266-1276,
+    -- with the dependencies this routine reads), else D0003; then the absent
+    -- arm: the absent prior with the empty dependency set, the one supported
+    -- absent basis (SPEC3:625). A record `absent` over an operation, a
+    -- baseline or a null basis (A103) is D0001.
+    basis := c#>'{expected,basis}';
+    IF basis IS NULL
+       OR (basis <> 'null'::jsonb
+           AND (pg_catalog.jsonb_typeof(basis#>'{prior,kind}') IS DISTINCT FROM 'string'
+                OR (basis#>>'{prior,kind}') NOT IN ('absent', 'baseline', 'operation')
+                OR ((basis#>>'{prior,kind}') = 'absent' AND basis->'prior' <> '{"kind":"absent"}'::jsonb)
+                OR pg_catalog.jsonb_typeof(basis->'dependencies') IS DISTINCT FROM 'array')) THEN
+        RAISE EXCEPTION 'sync admission capsule basis corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    IF basis->'prior' IS DISTINCT FROM '{"kind":"absent"}'::jsonb
+       OR basis->'dependencies' IS DISTINCT FROM '[]'::jsonb THEN
+        RAISE EXCEPTION 'sync admission denied: stage basis not absent' USING ERRCODE = 'D0001';
+    END IF;
+    -- S7a (A83): the effective I is the supplied one for an inbound binding
+    -- (sync_d_open, 0004:228; only a source binding changes it, :542).
+    IF pg_catalog.jsonb_typeof(c->'effective') IS DISTINCT FROM 'object'
+       OR c->'effective' IS DISTINCT FROM c->'incoming' THEN
+        RAISE EXCEPTION 'sync admission capsule effective corrupt' USING ERRCODE = 'D0003';
+    END IF;
+    -- S8: "expected_prior NULL only for explicit absence" (SPEC3:706).
+    IF expected_prior IS NOT NULL THEN
+        RAISE EXCEPTION 'sync admission denied: stage expected prior' USING ERRCODE = 'D0001';
+    END IF;
+    -- S9: the shapes of the ABI dictionary (SPEC3:694, :706), D0003.
+    BEGIN
+        IF pg_catalog.jsonb_typeof(original) IS DISTINCT FROM 'object'
+           OR NOT original ?& origin_keys OR original - origin_keys <> '{}'::jsonb THEN
+            RAISE EXCEPTION 'sync admission shape' USING ERRCODE = 'D0003';
+        END IF;
+        FOR k, v IN SELECT e.key, e.value #>> '{}' FROM pg_catalog.jsonb_each(original) AS e LOOP
+            IF pg_catalog.jsonb_typeof(original->k) IS DISTINCT FROM 'string' OR (CASE k
+                WHEN 'original_restore_marker' THEN v COLLATE pg_catalog."C" !~ hex32_rx
+                WHEN 'original_lifecycle_epoch' THEN v COLLATE pg_catalog."C" !~ decimal_rx
+                    OR v::numeric > 9007199254740991
+                WHEN 'original_capture_epoch' THEN v COLLATE pg_catalog."C" !~ decimal_rx
+                    OR v::numeric NOT BETWEEN 1 AND 9223372036854775807
+                WHEN 'original_sequence' THEN v COLLATE pg_catalog."C" !~ decimal_rx
+                    OR v::numeric > 9223372036854775807
+                ELSE v COLLATE pg_catalog."C" !~ label_rx
+            END) THEN
+                RAISE EXCEPTION 'sync admission shape' USING ERRCODE = 'D0003';
+            END IF;
+        END LOOP;
+        IF pg_catalog.octet_length(input) IS DISTINCT FROM 32
+           OR pg_catalog.octet_length(generation) IS DISTINCT FROM 16
+           OR pg_catalog.octet_length(envelope) IS NULL
+           OR pg_catalog.octet_length(envelope) NOT BETWEEN 1 AND 65536
+           OR pg_catalog.jsonb_typeof(source_document) IS DISTINCT FROM 'object'
+           OR source_time IS NULL OR NOT pg_catalog.isfinite(source_time) THEN
+            RAISE EXCEPTION 'sync admission shape' USING ERRCODE = 'D0003';
+        END IF;
+        IF pg_catalog.jsonb_typeof(touch) IS DISTINCT FROM 'object'
+           OR NOT touch ?& touch_keys OR touch - touch_keys <> '{}'::jsonb
+           OR pg_catalog.jsonb_typeof(touch->'agent_id') IS DISTINCT FROM 'string'
+           OR (touch->>'agent_id') COLLATE pg_catalog."C" !~ label_rx
+           OR pg_catalog.jsonb_typeof(touch->'realm_id') IS DISTINCT FROM 'string'
+           OR (touch->>'realm_id') COLLATE pg_catalog."C" !~ label_rx
+           OR pg_catalog.jsonb_typeof(touch->'updated_at') IS DISTINCT FROM 'string'
+           OR (touch->>'updated_at') COLLATE pg_catalog."C" !~ time_rx
+           OR (touch->>'updated_at') = '0001-01-01T00:00:00.000000000Z'
+           OR pg_catalog.jsonb_typeof(touch->'object_generation') IS DISTINCT FROM 'string'
+           OR (touch->>'object_generation') COLLATE pg_catalog."C" !~ hex32_rx
+           OR (touch->'prior_operation_id' <> 'null'::jsonb
+               AND (pg_catalog.jsonb_typeof(touch->'prior_operation_id') IS DISTINCT FROM 'string'
+                    OR (touch->>'prior_operation_id') COLLATE pg_catalog."C" !~ hex32_rx)) THEN
+            RAISE EXCEPTION 'sync admission shape' USING ERRCODE = 'D0003';
+        END IF;
+        -- The calendar, without rounding the nanoseconds of the text away.
+        PERFORM pg_catalog.left(touch->>'updated_at', 10)::date;
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'sync admission shape' USING ERRCODE = 'D0003';
+    END;
+    -- S10 and S11: the projections against the binding (SPEC3:706 "original=O
+    -- matches frozen I", "exact O/input/body/touch structural consistency"),
+    -- D0001: O without its comparison key is the effective I; the touch names
+    -- the target, the supplied generation, and no prior operation (the
+    -- absent arm's expected prior is NULL, S8).
+    IF c->'effective' IS DISTINCT FROM original - 'comparison_key_id' THEN
+        RAISE EXCEPTION 'sync admission denied: stage original not frozen' USING ERRCODE = 'D0001';
+    END IF;
+    IF touch->'agent_id' IS DISTINCT FROM pg_catalog.to_jsonb(agent)
+       OR touch->'realm_id' IS DISTINCT FROM pg_catalog.to_jsonb(realm)
+       OR (touch->>'object_generation') IS DISTINCT FROM pg_catalog.encode(generation, 'hex')
+       OR touch->'prior_operation_id' IS DISTINCT FROM 'null'::jsonb THEN
+        RAISE EXCEPTION 'sync admission denied: stage touch not target' USING ERRCODE = 'D0001';
+    END IF;
+    -- S12 (L4, A85 (1), A90): the live agent FOR UPDATE, then the target read
+    -- again in a statement of its own. After sync_d_observe the binding's
+    -- transaction already holds the agent's row, and sync_d_require has
+    -- checked the target live (0004:113): no input reaches the two refusals
+    -- inside one physical transaction (A84).
+    PERFORM 1 FROM @app@.agents AS g
+      JOIN @app@.realms AS r ON r.id = g.realm_id
+     WHERE g.id = agent AND g.realm_id = realm AND r.account_id = account
+       AND g.deleted_at IS NULL AND r.deleted_at IS NULL
+     FOR UPDATE OF g;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied: stage target not live' USING ERRCODE = 'D0001';
+    END IF;
+    IF NOT EXISTS (
+        SELECT FROM @app@.agents AS tg
+          JOIN @app@.realms AS tr ON tr.id = tg.realm_id
+         WHERE tg.id = agent AND tg.realm_id = realm AND tr.account_id = account
+           AND tg.deleted_at IS NULL AND tr.deleted_at IS NULL
+    ) THEN
+        RAISE EXCEPTION 'sync admission denied: stage target not live' USING ERRCODE = 'D0001';
+    END IF;
+    -- S13: the preference row FOR UPDATE, expecting none (the absent arm).
+    PERFORM 1 FROM @app@.agent_dashboard_preferences AS p
+     WHERE p.account_id = account AND p.realm_id = realm AND p.agent_id = agent
+     FOR UPDATE;
+    IF FOUND THEN
+        RAISE EXCEPTION 'sync admission denied: stage target present' USING ERRCODE = 'D0001';
+    END IF;
+    -- S14: the live capture at the binding's fence FOR SHARE, as sync_admit
+    -- reads it (0003:125-130); sync_d_require checked the same predicates
+    -- (0004:114-118, :139-143) and sync_d_open holds the row FOR SHARE, so
+    -- no input reaches the refusal (A84).
+    SELECT f.capture_epoch, f.lifecycle_epoch, f.restore_marker
+      INTO cap_epoch, cap_lifecycle, cap_marker
+      FROM @app@.sync_capture AS f
+     WHERE f.account_id = account AND f.protocol_version = 1 AND f.min_writer_schema <= 3
+       AND f.min_writer_capability = 'preferences.put'
+       AND f.coverage_state IN ('bootstrapping', 'suspended')
+       AND f.coverage_manifest_version = 'lc-s6c1-v1'
+       AND f.capture_epoch::text = c#>>'{fence,capture_epoch}'
+       AND f.lifecycle_epoch::text = c#>>'{fence,lifecycle_epoch}'
+       AND pg_catalog.encode(f.restore_marker, 'hex') = c#>>'{fence,restore_marker}'
+     FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied: stage capture not live' USING ERRCODE = 'D0001';
+    END IF;
+    -- S15: the operation's incarnation FOR KEY SHARE (L4b).
+    PERFORM 1 FROM @app@.sync_incarnations AS i
+     WHERE i.account_id = account
+       AND i.lifecycle_epoch = (original->>'original_lifecycle_epoch')::bigint
+       AND i.restore_marker = pg_catalog.decode(original->>'original_restore_marker', 'hex')
+     FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied: stage incarnation missing' USING ERRCODE = 'D0001';
+    END IF;
+    -- S16 (A102 G8, V3 seal semantics 0003:302-306): the finalized counter
+    -- FOR UPDATE; a missing row is refused and never created.
+    SELECT n.last_finalized INTO prior_count
+      FROM @app@.sync_finalized_counter AS n
+     WHERE n.account_id = account AND n.capture_epoch = cap_epoch
+     FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission denied: stage counter missing' USING ERRCODE = 'D0001';
+    END IF;
+    actual_tx := pg_catalog.txid_current();
+    previous_setting := pg_catalog.current_setting('witself.sync_tx', true);
+    -- S17 (A101, A102 G4): the operation, terminal with its receipt reference
+    -- itself (0001:46-47); its key the member of the supplied O, its
+    -- commitment the supplied input. The deferred reference to the receipt
+    -- (0001:281-283) is met only by the finish cut.
+    INSERT INTO @app@.sync_operations (account_id, operation_id, original_lifecycle_epoch,
+        original_restore_marker, original_capture_epoch, original_installation, original_replica,
+        original_write_lineage, original_sequence, operation_kind, envelope_version, schema_version,
+        protocol_version, comparison_key_id, input_commitment, admission_state, receipt_ref)
+    VALUES (account, op, (original->>'original_lifecycle_epoch')::bigint,
+        pg_catalog.decode(original->>'original_restore_marker', 'hex'),
+        (original->>'original_capture_epoch')::bigint, original->>'original_installation',
+        original->>'original_replica', original->>'original_write_lineage',
+        (original->>'original_sequence')::bigint, 'preferences.put', 1, 1, 1,
+        original->>'comparison_key_id', input, 'terminal', op);
+    -- S18: the payload.
+    INSERT INTO @app@.sync_operation_payloads (account_id, operation_id, canonical_semantic_envelope)
+    VALUES (account, op, envelope);
+    -- S19 (A102 G1, G7): the same physical admission, as sync_admit makes it
+    -- (0003:230-235), with the operation and the group; the setting admits
+    -- the next write through the guard (0003:86-101).
+    INSERT INTO @app@.sync_tx_admissions (account_id, tx_id, capability, lifecycle_epoch, restore_marker,
+        capture_epoch, database_principal, backend_pid, operation_id, atomic_group)
+    VALUES (account, actual_tx, 'preferences.put', cap_lifecycle, cap_marker, cap_epoch,
+        session_user, pg_catalog.pg_backend_pid(), op, 'preferences-replay');
+    PERFORM pg_catalog.set_config('witself.sync_tx', actual_tx::text, true);
+    -- S20 (A102 G7): the preference row with the supplied document and time;
+    -- the guard's AFTER event appends one actual touch (0003:99-100).
+    INSERT INTO @app@.agent_dashboard_preferences AS p (agent_id, account_id, realm_id, prefs, updated_at)
+    VALUES (agent, account, realm, source_document, source_time)
+    RETURNING p.prefs, p.updated_at INTO written_document, written_time;
+    -- S21: the exact ordered actual coverage. Nothing but the write above
+    -- touches a guarded relation inside this admission, so no input reaches
+    -- the refusal (A84).
+    IF (SELECT a.actual_touches FROM @app@.sync_tx_admissions AS a
+         WHERE a.account_id = account AND a.tx_id = actual_tx)
+       IS DISTINCT FROM '[{"dml":"INSERT","event_id":1,"table_name":"agent_dashboard_preferences"}]'::jsonb THEN
+        RAISE EXCEPTION 'sync admission stage coverage mismatch' USING ERRCODE = 'D0003';
+    END IF;
+    -- S22 (A102 G10, A104): the journal row of that event: the document as
+    -- written and the supplied touch; no dependency on the absent arm (A99).
+    INSERT INTO @app@.sync_tx_touches (account_id, tx_id, touch_id, semantic_effect, dependencies,
+        operation_id, atomic_group, table_name)
+    VALUES (account, actual_tx, 1,
+        pg_catalog.jsonb_build_object('document', written_document, 'touch', touch), '[]'::jsonb,
+        op, 'preferences-replay', 'agent_dashboard_preferences');
+    -- S23 (A102 G6): the replay bundle, its identifier the operation's, at
+    -- the next finalized position, its effects and dependencies those of the
+    -- journal as sync_seal aggregates them (0003:307-313).
+    INSERT INTO @app@.sync_bundles (account_id, bundle_id, tx_id, capture_epoch, lifecycle_epoch,
+        restore_marker, finalized, sealed, origin_class, semantic_effects, dependencies)
+    SELECT account, op, actual_tx, cap_epoch, cap_lifecycle, cap_marker, prior_count + 1, true, 'replay',
+           COALESCE(pg_catalog.jsonb_agg(t.semantic_effect ORDER BY t.touch_id), '[]'::jsonb),
+           COALESCE(pg_catalog.jsonb_agg(t.dependencies ORDER BY t.touch_id), '[]'::jsonb)
+      FROM @app@.sync_tx_touches AS t
+     WHERE t.account_id = account AND t.tx_id = actual_tx;
+    -- S24: the member (0003:314-316).
+    INSERT INTO @app@.sync_bundle_operations (account_id, bundle_id, member_order, operation_id, atomic_group)
+    SELECT t.account_id, op, t.touch_id, t.operation_id, t.atomic_group
+      FROM @app@.sync_tx_touches AS t
+     WHERE t.account_id = account AND t.tx_id = actual_tx;
+    -- S25: the counter moved and the admission sealed (0003:317-320).
+    UPDATE @app@.sync_finalized_counter AS n SET last_finalized = prior_count + 1
+     WHERE n.account_id = account AND n.capture_epoch = cap_epoch;
+    UPDATE @app@.sync_tx_admissions AS a SET sealed = true, prior_finalized = prior_count
+     WHERE a.account_id = account AND a.tx_id = actual_tx AND NOT a.sealed;
+    -- S26 (A101, SPEC3:686): observed to staged by an UPDATE of the exact
+    -- row; the staged record holds references only, never the document.
+    UPDATE @app@.sync_writer_capabilities AS b
+       SET manifest_version = (c || pg_catalog.jsonb_build_object('phase', 'staged',
+           'staged', pg_catalog.jsonb_build_object(
+               'realm', realm, 'agent', agent,
+               'comparison_key_id', original->>'comparison_key_id',
+               'input', pg_catalog.encode(input, 'hex'),
+               'generation', pg_catalog.encode(generation, 'hex'),
+               'bundle_id', pg_catalog.encode(op, 'hex'),
+               'finalized', (prior_count + 1)::text,
+               'updated_at', pg_catalog.to_char(written_time AT TIME ZONE 'UTC',
+                   'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))))::text
+     WHERE b.account_id = account AND b.principal = session_user
+       AND b.capability = ('$d/open/' || physical_tx::text || '/' || backend_pid::text)
+       AND NOT b.enabled AND b.revoked_generation = 0
+       AND (b.manifest_version::jsonb)->>'phase' = 'observed';
+    -- A84: nothing else writes this row inside this call; it stays (A37).
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'sync admission capsule gone' USING ERRCODE = 'D0003';
+    END IF;
+    -- S27: the setting as it was before the call (empty if it was absent).
+    PERFORM pg_catalog.set_config('witself.sync_tx', COALESCE(previous_setting, ''), true);
+    -- S28: the document and the time of the row as written, read from it.
+    RETURN QUERY SELECT p.prefs, p.updated_at FROM @app@.agent_dashboard_preferences AS p
+     WHERE p.agent_id = agent AND p.account_id = account AND p.realm_id = realm;
+    RETURN;
+-- A83: a cast that fails after the guards says the stored binding is broken.
+EXCEPTION WHEN data_exception THEN
+    RAISE EXCEPTION 'sync admission capsule cast failure' USING ERRCODE = 'D0003';
+END
+$body$;
 $ddl$
     ] LOOP
         EXECUTE pg_catalog.replace(ddl, '@app@', pg_catalog.quote_ident(app));
@@ -1988,6 +2370,7 @@ $ddl$
         'sync_d_read(text,bytea,bigint,integer,bytea)',
         'sync_d_verifier(text,bytea,bigint,integer,text,jsonb)',
         'sync_d_observe(text,bytea,bigint,integer,text,text,text)',
+        'sync_d_stage(text,bytea,bigint,integer,text,text,jsonb,bytea,bytea,bytea,bytea,jsonb,timestamptz,jsonb)',
         'sync_d_binding_end_fn()'
     ] LOOP
         ddl := pg_catalog.format('%I.%s', app, item);

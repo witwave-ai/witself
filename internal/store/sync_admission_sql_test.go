@@ -284,6 +284,7 @@ func TestSyncDAdmissionSQL(t *testing.T) {
 	t.Run("Observe", syncDObserveParent)
 	t.Run("Observe2", syncDObserve2Parent)
 	t.Run("Observe3", syncDObserve3Parent)
+	t.Run("Stage", syncDStageParent)
 }
 
 func syncDPreflightLeaves(f syncDBindingFixture, name string) string {

@@ -119,7 +119,21 @@ func TestSyncWriterInventoryGuardAndLockContract(t *testing.T) {
 		t.Fatalf("sync inventory version coordinate: %d", SyncSchemaVersion())
 	}
 	t.Run("PreferenceOnlyDispatch", func(t *testing.T) {
-		t.Run("SQL", syncDOpenInventoryLeaf)
+		var visited []string
+		for _, leaf := range []struct {
+			name string
+			run  func(*testing.T)
+		}{{"SQL", syncDOpenInventoryLeaf}, {"StagedEnvelope", syncDStageInventoryLeaf}} {
+			if t.Run(leaf.name, leaf.run) {
+				visited = append(visited, t.Name()+"/"+leaf.name)
+			}
+		}
+		if !slices.Equal(visited, []string{
+			"TestSyncWriterInventoryGuardAndLockContract/PreferenceOnlyDispatch/SQL",
+			"TestSyncWriterInventoryGuardAndLockContract/PreferenceOnlyDispatch/StagedEnvelope",
+		}) {
+			t.Fatal("sync inventory dispatch leaf census mismatch")
+		}
 	})
 }
 
