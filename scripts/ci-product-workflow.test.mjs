@@ -2953,9 +2953,10 @@ test('CI files do not set Go flags through the environment', () => {
 });
 
 test('the Go flag scan reads and reports every file git lists below the three places', () => {
-  // The list is taken a second time here, apart from goFlagListed, and each listed name gets a file of one
-  // line in an empty directory. A scan that leaves a file out by its name, its place or its depth, or that
-  // reads one without reporting it, loses that file's line; so does a list that is narrower than this one.
+  // The list is taken a second time here, apart from goFlagListed, and each listed name gets a copy of its
+  // file with one more line at its end, in an empty directory. A scan that leaves a file out by its name,
+  // its place, its depth, its size or how it begins, that stops before a file's end, or that reads one
+  // without reporting it, loses that file's line; so does a list that is narrower than this one.
   const pin = 'scripts/ci-product-workflow.test.mjs';
   const listed = execFileSync('git', ['ls-files', '-z', '--', '.github', 'scripts', 'Makefile'], {cwd: root, encoding: 'utf8'})
     .split('\0').filter(Boolean);
@@ -2971,12 +2972,17 @@ test('the Go flag scan reads and reports every file git lists below the three pl
 
   const base = mkdtempSync(join(tmpdir(), 'witself-goflags-'));
   try {
+    const expected = [];
     for (const path of listed) {
+      const text = readFileSync(join(root, path), 'utf8');
+      const copy = `${text === '' || text.endsWith('\n') ? text : `${text}\n`}GOENV\n`;
       mkdirSync(dirname(join(base, path)), {recursive: true});
-      writeFileSync(join(base, path), 'GOENV\n');
+      writeFileSync(join(base, path), copy);
+      if (path !== pin) expected.push(`${path}:${copy.split('\n').length - 1}: GOENV`);
     }
-    assert.equal(goFlagReport(goFlagScan(base, goFlagListed(root))),
-      listed.filter(path => path !== pin).map(path => `${path}:1: GOENV`).join('\n'));
+    // Only the added lines are asked for: a finding the repository itself holds belongs to the test above.
+    const reported = new Set(goFlagReport(goFlagScan(base, goFlagListed(root))).split('\n'));
+    assert.deepEqual(expected.filter(line => !reported.has(line)), [], 'files whose added line was not reported');
   } finally {
     rmSync(base, {recursive: true, force: true});
   }
