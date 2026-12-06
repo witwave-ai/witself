@@ -328,6 +328,12 @@ func (r *runningFixture) result(t *testing.T, fatal string) fixtureResult {
 
 func awaitHostile(t *testing.T, window time.Duration, condition func() bool, fatal string) {
 	t.Helper()
+	if !waitForHostile(window, condition) {
+		t.Fatal(fatal)
+	}
+}
+
+func waitForHostile(window time.Duration, condition func() bool) bool {
 	deadline := time.NewTimer(window)
 	defer deadline.Stop()
 	ticker := time.NewTicker(hostileWindow / 500)
@@ -335,10 +341,11 @@ func awaitHostile(t *testing.T, window time.Duration, condition func() bool, fat
 	for !condition() {
 		select {
 		case <-deadline.C:
-			t.Fatal(fatal)
+			return false
 		case <-ticker.C:
 		}
 	}
+	return true
 }
 
 type fixturePIDs struct{ worker, runner int }

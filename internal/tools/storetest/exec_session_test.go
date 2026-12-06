@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -29,25 +31,30 @@ func TestExecInheritsWorkerGroupAndSession(t *testing.T) {
 	f.env = append(f.env, "STORE_FIXTURE_JOB_RECEIPT="+path)
 	type identity struct{ group, session int }
 	var arms []identity
-	for _, routed := range []bool{false, true} {
-		ctx, cancel := context.WithTimeout(context.Background(), processLimit)
-		cmd := f.command(ctx, routed, jobPackage, f2TimeoutFlag)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: anchor}
-		output, err := cmd.CombinedOutput()
-		cancel()
-		if !completedProcess(output, err).packageStatus(0, jobImport) {
-			t.Fatal(fatal)
+	for _, arm := range []string{"plain", "routed"} {
+		runJobFixture(t, f, arm, anchor)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s worker did not leave a readable identity receipt", arm)
 		}
 		var id identity
-		if _, err := fmt.Sscan(string(readProcessFile(t, path, fatal)), &id.group, &id.session); err != nil ||
-			id.group != anchor || id.session <= 0 || os.Remove(path) != nil {
-			t.Fatal(fatal)
+		if _, err := fmt.Sscan(string(data), &id.group, &id.session); err != nil {
+			t.Fatalf("%s worker did not report both group and session", arm)
+		}
+		if id.group != anchor {
+			t.Fatalf("%s worker did not inherit the observer's process group", arm)
+		}
+		if id.session <= 0 {
+			t.Fatalf("%s worker did not report a positive session", arm)
+		}
+		if os.Remove(path) != nil {
+			t.Fatalf("%s worker identity receipt could not be cleared", arm)
 		}
 		arms = append(arms, id)
-		f.checkScratch(t, fatal)
+		checkJobScratch(t, f, arm)
 	}
 	if arms[0] != arms[1] {
-		t.Fatal(fatal)
+		t.Fatal("routed worker identity differed from plain worker identity")
 	}
 }
 
@@ -56,20 +63,47 @@ func TestExecWorkerGroupSignalReachesParentGroup(t *testing.T) {
 	anchor, observed := startJobObserver(t, fatal)
 	f := newJobFixture(t, "signal")
 	f.env = append(f.env, "STORE_FIXTURE_JOB_GROUP="+strconv.Itoa(anchor))
-	for i, routed := range []bool{false, true} {
-		ctx, cancel := context.WithTimeout(context.Background(), processLimit)
-		cmd := f.command(ctx, routed, jobPackage, f2TimeoutFlag)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: anchor}
-		output, err := cmd.CombinedOutput()
-		cancel()
-		if !completedProcess(output, err).packageStatus(0, jobImport) {
-			t.Fatal(fatal)
-		}
-		awaitHostile(t, f2Delay, func() bool {
+	for i, arm := range []string{"plain", "routed"} {
+		runJobFixture(t, f, arm, anchor)
+		if !waitForHostile(f2Delay, func() bool {
 			data, err := os.ReadFile(observed)
 			return err == nil && string(data) == strings.Repeat("signal\n", i+1)
-		}, fatal)
-		f.checkScratch(t, fatal)
+		}) {
+			t.Fatalf("%s worker group signal did not produce the expected observer receipt", arm)
+		}
+		checkJobScratch(t, f, arm)
+	}
+}
+
+func runJobFixture(t *testing.T, f *processFixture, arm string, anchor int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), processLimit)
+	defer cancel()
+	cmd := f.command(ctx, arm == "routed", jobPackage, f2TimeoutFlag)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: anchor}
+	output, err := cmd.CombinedOutput()
+	result := completedProcess(output, err)
+	if result.status != 0 {
+		if exit, ok := err.(*exec.ExitError); ok {
+			if wait, ok := exit.Sys().(syscall.WaitStatus); ok && wait.Signaled() {
+				name := unix.SignalName(wait.Signal())
+				if name == "" {
+					name = wait.Signal().String()
+				}
+				t.Fatalf("%s child go test was terminated by %s", arm, name)
+			}
+		}
+		t.Fatalf("%s child go test exited with status %d", arm, result.status)
+	}
+	if !result.packageStatus(0, jobImport) {
+		t.Fatalf("%s child go test did not report the fixture package ok", arm)
+	}
+}
+
+func checkJobScratch(t *testing.T, f *processFixture, arm string) {
+	t.Helper()
+	if !f.scratchEmpty() {
+		t.Fatalf("%s scratch directory was unreadable or not empty", arm)
 	}
 }
 
@@ -113,7 +147,7 @@ func TestFixtureJobObserver(t *testing.T) {
 		return
 	}
 	notices := make(chan os.Signal, 1)
-	signal.Notify(notices, syscall.SIGUSR1)
+	signal.Notify(notices, syscall.SIGWINCH)
 	defer signal.Stop(notices)
 	file, err := os.OpenFile(filepath.Join(dir, "observed"), os.O_WRONLY|os.O_CREATE, 0600)
 	if err != nil {
