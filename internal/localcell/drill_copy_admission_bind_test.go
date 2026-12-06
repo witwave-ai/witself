@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -47,14 +48,32 @@ func (r drillCopyAdmissionRun) atRetry(step int, plant func()) func() int {
 	return func() int { return calls }
 }
 
-func drillCopyAdmissionDescriptors(t *testing.T) int {
+func drillCopyAdmissionDescriptors(t *testing.T, root string, first bool) int {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		return 0
 	}
+	const empty = "admission fixture has no cell descriptor"
+	root, err := filepath.EvalSymlinks(root)
+	if first && errors.Is(err, os.ErrNotExist) {
+		t.Fatal(empty)
+	}
+	drillAssert(t, err == nil, "admission fixture could not resolve cell root")
 	entries, err := os.ReadDir("/proc/self/fd")
 	drillAssert(t, err == nil, "admission fixture could not count descriptors")
-	return len(entries)
+	count := 0
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		drillAssert(t, err == nil, "admission fixture could not read descriptor link")
+		if target == root || strings.HasPrefix(target, root+string(filepath.Separator)) {
+			count++
+		}
+	}
+	drillAssert(t, !first || count > 0, empty)
+	return count
 }
 
 func drillCopyAdmissionRefused(t *testing.T, err error, want string) {
@@ -116,7 +135,7 @@ func TestDrillCopyAdmissionBindings(t *testing.T) {
 				before = checkpointTreeState(t, r.c)
 			})
 
-			descriptors := drillCopyAdmissionDescriptors(t)
+			descriptors := drillCopyAdmissionDescriptors(t, r.c.cfg.Root, true)
 			state, err := r.admit()
 			drillCopyAdmissionClose(t, state)
 
@@ -129,7 +148,7 @@ func TestDrillCopyAdmissionBindings(t *testing.T) {
 				drillAssert(t, state == nil, "admission refusal returned held state")
 			}
 			drillAssert(t, maps.Equal(before, checkpointTreeState(t, r.c)), "admission changed the recovery tree")
-			drillAssert(t, descriptors == drillCopyAdmissionDescriptors(t), "admission left a descriptor open")
+			drillAssert(t, descriptors == drillCopyAdmissionDescriptors(t, r.c.cfg.Root, false), "admission left a descriptor open")
 		})
 	}
 }

@@ -17,7 +17,7 @@ func TestDrillCopyAdmissionReadSteps(t *testing.T) {
 	r := drillCopyAdmissionStart(t)
 	before := checkpointTreeState(t, r.c)
 	steps := r.atRetry(0, func() {})
-	descriptors := drillCopyAdmissionDescriptors(t)
+	descriptors := drillCopyAdmissionDescriptors(t, r.c.cfg.Root, true)
 	state, err := r.admit()
 	drillCopyAdmissionClose(t, state)
 
@@ -25,7 +25,7 @@ func TestDrillCopyAdmissionReadSteps(t *testing.T) {
 	drillAssert(t, state != nil, "admission lost valid held state")
 	drillAssert(t, steps() == r.retrySteps(), "admission started a different number of retry steps")
 	drillAssert(t, maps.Equal(before, checkpointTreeState(t, r.c)), "admission changed the recovery tree")
-	drillAssert(t, descriptors == drillCopyAdmissionDescriptors(t), "admission left a descriptor open")
+	drillAssert(t, descriptors == drillCopyAdmissionDescriptors(t, r.c.cfg.Root, false), "admission left a descriptor open")
 }
 
 type drillCopyAdmissionInventoryContext struct {
@@ -81,11 +81,11 @@ func TestDrillCopyAdmissionInventoryCut(t *testing.T) {
 		return err
 	}
 
-	descriptors := drillCopyAdmissionDescriptors(t)
+	descriptors := drillCopyAdmissionDescriptors(t, r.c.cfg.Root, true)
 	_, inventory, err := verifyCheckpointDocumentsFrom(&cut, r.id, read)
 	drillAssert(t, cut.cut > 0 && cut.cut < int64(len(data)) && after == cut.cut, "admission inventory did not stop at the next read")
 	drillAssert(t, err == (checkpointVerifyError{reason: checkpointVerifyCancelled}), "admission inventory read lost operation cancellation")
 	drillAssert(t, len(inventory.Entries) == 0, "admission inventory read returned decoded entries")
 	drillAssert(t, maps.Equal(before, checkpointTreeState(t, r.c)), "admission inventory read changed the recovery tree")
-	drillAssert(t, descriptors == drillCopyAdmissionDescriptors(t), "admission inventory read left a descriptor open")
+	drillAssert(t, descriptors == drillCopyAdmissionDescriptors(t, r.c.cfg.Root, false), "admission inventory read left a descriptor open")
 }

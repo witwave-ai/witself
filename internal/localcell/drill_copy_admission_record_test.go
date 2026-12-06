@@ -39,7 +39,7 @@ func (r drillCopyAdmissionRun) refuse(step int, plant func(), reason string, wan
 		plant()
 		before = checkpointTreeState(r.t, r.c)
 	})
-	descriptors := drillCopyAdmissionDescriptors(r.t)
+	descriptors := drillCopyAdmissionDescriptors(r.t, r.c.cfg.Root, true)
 	state, err := r.admit()
 	drillCopyAdmissionClose(r.t, state)
 
@@ -48,7 +48,7 @@ func (r drillCopyAdmissionRun) refuse(step int, plant func(), reason string, wan
 	drillAssert(r.t, state == nil, "admission refusal returned held state")
 	drillAssert(r.t, wantSteps == 0 || steps() == wantSteps, "admission refusal crossed its expected retry stage")
 	drillAssert(r.t, maps.Equal(before, checkpointTreeState(r.t, r.c)), "admission changed the recovery tree")
-	drillAssert(r.t, descriptors == drillCopyAdmissionDescriptors(r.t), "admission left a descriptor open")
+	drillAssert(r.t, descriptors == drillCopyAdmissionDescriptors(r.t, r.c.cfg.Root, false), "admission left a descriptor open")
 }
 
 func TestDrillCopyAdmissionRecord(t *testing.T) {

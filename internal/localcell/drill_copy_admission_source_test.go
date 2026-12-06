@@ -16,10 +16,10 @@ const drillCopyAdmissionPayload = "pg/base/1/1259"
 func (r drillCopyAdmissionRun) checkReadOnly(call func()) {
 	r.t.Helper()
 	before := checkpointTreeState(r.t, r.c)
-	descriptors := drillCopyAdmissionDescriptors(r.t)
+	descriptors := drillCopyAdmissionDescriptors(r.t, r.c.cfg.Root, true)
 	call()
 	drillAssert(r.t, maps.Equal(before, checkpointTreeState(r.t, r.c)), "admission changed the recovery tree")
-	drillAssert(r.t, descriptors == drillCopyAdmissionDescriptors(r.t), "admission left a descriptor open")
+	drillAssert(r.t, descriptors == drillCopyAdmissionDescriptors(r.t, r.c.cfg.Root, false), "admission left a descriptor open")
 }
 
 func (r drillCopyAdmissionRun) planned() map[string][]string {
