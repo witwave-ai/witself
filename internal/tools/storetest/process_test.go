@@ -181,10 +181,14 @@ func (f *processFixture) goTest(routed bool, pkg string, flags ...string) fixtur
 
 func (f *processFixture) checkScratch(t *testing.T, fatal string) {
 	t.Helper()
-	entries, err := os.ReadDir(f.tmp)
-	if err != nil || len(entries) != 0 {
+	if !f.scratchEmpty() {
 		t.Fatal(fatal)
 	}
+}
+
+func (f *processFixture) scratchEmpty() bool {
+	entries, err := os.ReadDir(f.tmp)
+	return err == nil && len(entries) == 0
 }
 
 func (f *processFixture) scenario(name string) {

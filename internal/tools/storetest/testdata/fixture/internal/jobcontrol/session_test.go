@@ -25,7 +25,8 @@ func TestSession(t *testing.T) {
 		expected, err := strconv.Atoi(os.Getenv("STORE_FIXTURE_JOB_GROUP"))
 		group, groupErr := syscall.Getpgid(0)
 		// Signal only the private group started by the harness.
-		if err != nil || expected <= 1 || groupErr != nil || group != expected || syscall.Kill(-group, syscall.SIGUSR1) != nil {
+		// SIGWINCH is ignored by default, including by a converter still starting.
+		if err != nil || expected <= 1 || groupErr != nil || group != expected || syscall.Kill(-group, syscall.SIGWINCH) != nil {
 			t.Fatal("fixture could not signal its private process group")
 		}
 	case "terminal":
