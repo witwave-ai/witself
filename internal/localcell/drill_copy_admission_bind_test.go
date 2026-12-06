@@ -39,13 +39,18 @@ func (r drillCopyAdmissionRun) retrySteps() int {
 
 func (r drillCopyAdmissionRun) atRetry(step int, plant func()) func() int {
 	calls := 0
-	r.c.checkpointTest = &checkpointOperations{now: func() time.Time {
+	ops := &checkpointOperations{now: func() time.Time {
 		calls++
 		if calls == step {
 			plant()
 		}
 		return time.Now()
 	}}
+	if r.c.checkpointTest != nil {
+		// A row may choose which refusals admission waits out.
+		ops.transient = r.c.checkpointTest.transient
+	}
+	r.c.checkpointTest = ops
 	return func() int { return calls }
 }
 

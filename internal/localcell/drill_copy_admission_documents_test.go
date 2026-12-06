@@ -23,6 +23,11 @@ func TestDrillCopyAdmissionDocuments(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			r := drillCopyAdmissionStart(t)
+			if row.name == "witness_unreadable" {
+				// Windows refuses a directory in a file's place as access denied and waits
+				// that out, reading the clock at every try: one try keeps the stage count.
+				r.c.checkpointTest = &checkpointOperations{transient: func(error) bool { return false }}
+			}
 			witness := filepath.Join(r.dir, checkpointWitnessName)
 			r.refuse(1, func() {
 				switch row.name {
