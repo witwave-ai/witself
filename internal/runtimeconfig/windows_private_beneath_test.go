@@ -209,13 +209,15 @@ func TestWindowsPrivateBeneathSourceContract(t *testing.T) {
 	}
 }
 
-// beneathWriterScan returns, sorted, the key of every non-test Go file below
-// fsys that refers to the writer. Like the go tool it leaves out directories
-// whose name starts with a dot or an underscore, and node_modules, which
-// go.mod ignores at every depth. It parses everything else, testdata and
-// nested modules included, and fails on a file it cannot read or parse.
 const beneathWriterName = "WindowsPrivateBeneathWriter"
 
+// beneathWriterScan returns, sorted, the key of every non-test Go file and
+// every assembly file below fsys that refers to the writer. Like the go tool
+// it leaves out testdata, directories whose name starts with a dot or an
+// underscore, and node_modules, which go.mod ignores at every depth. It
+// parses every other Go file, nested modules included, reports a linkname
+// directive that names the writer, searches an assembly file for the name,
+// and fails on a file it cannot read or parse.
 func beneathWriterScan(t *testing.T, fsys fs.FS) []string {
 	t.Helper()
 	var keys []string
