@@ -143,6 +143,7 @@ func TestDrillCopyCloseFailure(t *testing.T) {
 			drillAssert(t, attempted, "close fault fixture did not close the identified descriptor")
 			if row.name == "published_ended" {
 				drillAssert(t, lastRead.armed, "close fault fixture did not arm the last context read")
+				drillAssert(t, lastRead.reads > 0, "close fault fixture context was not read after arming")
 			}
 			drillSequenceDurable(t, r, root, before, "verified", "", -1, false)
 			owned()
