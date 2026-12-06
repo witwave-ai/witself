@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +53,10 @@ func drillCopyAdmissionDescriptors(t *testing.T, root string, first bool) int {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		return 0
+	}
+	if first {
+		previousGCPercent := debug.SetGCPercent(-1)
+		t.Cleanup(func() { debug.SetGCPercent(previousGCPercent) })
 	}
 	const empty = "admission fixture has no cell descriptor"
 	root, err := filepath.EvalSymlinks(root)
