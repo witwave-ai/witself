@@ -3,11 +3,18 @@
 package localcell
 
 import (
+	"errors"
 	"maps"
 	"os"
 	"runtime"
+	"syscall"
 	"testing"
 )
+
+func drillCopyWindowsRenamePinned(err error) bool {
+	// NTFS can report access denied (5) or sharing violation (32) for an open handle.
+	return errors.Is(err, syscall.Errno(5)) || errors.Is(err, syscall.Errno(32))
+}
 
 func TestDrillCopyBindings(t *testing.T) {
 	for _, row := range []struct {
@@ -26,7 +33,8 @@ func TestDrillCopyBindings(t *testing.T) {
 			r, s := drillCopyTestReservation(t)
 			kept := drillCopyTestTree(t, s.source)
 			want := s.record
-			var reads, writes int
+			var reads, writes, syncs int
+			var flipped bool
 			drillCopySeam(t, &drillCopyWriteAt, func(f *os.File, data []byte, off int64) (int, error) {
 				writes++
 				return f.WriteAt(data, off)
@@ -41,7 +49,7 @@ func TestDrillCopyBindings(t *testing.T) {
 				if pinned = row.moveDrill && runtime.GOOS == "windows"; pinned {
 					// NTFS moves no directory while a handle below it is open, and the
 					// copy holds the clone: there the file system keeps this binding.
-					drillAssert(t, err != nil, "binding fixture moved a drill directory below an open clone")
+					drillAssert(t, drillCopyWindowsRenamePinned(err), "binding fixture did not get a pinned-directory rename refusal")
 					return
 				}
 				drillAssert(t, err == nil, "binding fixture did not move the bound directory")
@@ -59,8 +67,14 @@ func TestDrillCopyBindings(t *testing.T) {
 					reads++
 					if n > 0 && reads == 1 {
 						data[0] ^= 1
+						flipped = true
 					}
 					return n, err
+				})
+				sync := drillCopyWriterSync
+				drillCopySeam(t, &drillCopyWriterSync, func(f *os.File) error {
+					syncs++
+					return sync(f)
 				})
 			}
 
@@ -80,6 +94,8 @@ func TestDrillCopyBindings(t *testing.T) {
 			default:
 				drillAssert(t, r.stages["copy_copied"] == 0, "copy published copied after the transfer digest differed")
 				drillAssert(t, reads > 0 && writes > 0, "digest fixture did not exercise the transfer")
+				drillAssert(t, flipped, "digest fixture did not flip a source byte")
+				drillAssert(t, syncs == 0, "copy synced a slot before checking the transfer digest")
 			}
 			drillAssert(t, result == "", "copy binding refusal returned a result")
 			drillCopyRefusal(t, err, row.reason)

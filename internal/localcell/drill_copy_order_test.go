@@ -43,10 +43,20 @@ func TestDrillCopyOrder(t *testing.T) {
 		{"close_before_copied", func(t *testing.T, r *drillReserveRun, s *drillCopyState) {
 			reserved := s.record
 			var wantCloses, closes int
+			var order []string
 			for _, entry := range s.inventory.Entries {
 				if entry.Type == "file" {
 					wantCloses++
+					order = append(order, "copy_before_writer", "copy_before_write_pair", "copy_file_synced", "copy_file_closed")
 				}
+			}
+			order = append(order, "copy_record_staged", "copy_record_renamed", "copy_copied",
+				"copy_proved", "copy_record_staged", "copy_record_renamed")
+			countStage := r.c.drillRootTest.stage
+			r.c.drillRootTest.stage = func(stage string) {
+				drillAssert(t, len(order) > 0 && order[0] == stage, "order observed a call outside the expected sequence")
+				order = order[1:]
+				countStage(stage)
 			}
 			drillCopySeam(t, &drillCopyWriterClose, func(writer *os.File) error {
 				closes++
@@ -58,6 +68,7 @@ func TestDrillCopyOrder(t *testing.T) {
 				return nil
 			})
 			result, err := r.c.runDrillCopy(r.ctx, s)
+			drillAssert(t, len(order) == 0, "order did not observe every expected call")
 			drillAssert(t, wantCloses > 0 && closes == wantCloses, "order did not check every writer close")
 			drillAssert(t, err == nil && result == checkpointIntegrityVerified, "order control did not complete the copy")
 			reserved.State = "verified"

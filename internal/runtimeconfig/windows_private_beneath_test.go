@@ -1,6 +1,7 @@
 package runtimeconfig
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -112,9 +113,15 @@ func TestWindowsPrivateBeneathSourceContract(t *testing.T) {
 			"internal/runtimeconfig/probe.go": probe, "internal/localcell/drill_copy_windows.go": probe,
 			"tools/probe/main_test.go": probe, ".cache/probe.go": probe, "_build/probe.go": probe,
 			"web/node_modules/probe/probe.go": probe,
+			"tools/testdata/probe.go":         probe,
+			"tools/probe/link.go": {Data: []byte(
+				"package probe\n\n//go:linkname probe example/runtimeconfig.WindowsPrivateBeneathWriter\n",
+			)},
+			"tools/probe/bridge.s": {Data: []byte("CALL runtimeconfig·WindowsPrivateBeneathWriter(SB)\n")},
 		})
 		want := []string{
 			"beneath_writer_caller:infra/pulumi/probe.go", "beneath_writer_caller:plans.go",
+			"beneath_writer_caller:tools/probe/bridge.s", "beneath_writer_caller:tools/probe/link.go",
 			"beneath_writer_caller:tools/probe/main.go", "beneath_writer_reference:probe.go",
 		}
 		if !slices.Equal(got, want) {
@@ -202,11 +209,15 @@ func TestWindowsPrivateBeneathSourceContract(t *testing.T) {
 	}
 }
 
-// beneathWriterScan returns, sorted, the key of every non-test Go file below
-// fsys that refers to the writer. Like the go tool it leaves out directories
-// whose name starts with a dot or an underscore, and node_modules, which
-// go.mod ignores at every depth. It parses everything else, testdata and
-// nested modules included, and fails on a file it cannot read or parse.
+const beneathWriterName = "WindowsPrivateBeneathWriter"
+
+// beneathWriterScan returns, sorted, the key of every non-test Go file and
+// every assembly file below fsys that refers to the writer. Like the go tool
+// it leaves out testdata, directories whose name starts with a dot or an
+// underscore, and node_modules, which go.mod ignores at every depth. It
+// parses every other Go file, nested modules included, reports a linkname
+// directive that names the writer, searches an assembly file for the name,
+// and fails on a file it cannot read or parse.
 func beneathWriterScan(t *testing.T, fsys fs.FS) []string {
 	t.Helper()
 	var keys []string
@@ -215,17 +226,24 @@ func beneathWriterScan(t *testing.T, fsys fs.FS) []string {
 			return err
 		}
 		if base := entry.Name(); entry.IsDir() {
-			if name != "." && (base == "node_modules" || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_")) {
+			if name != "." && (base == "node_modules" || base == "testdata" || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_")) {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+		assembly := strings.HasSuffix(name, ".s")
+		if !assembly && (!strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go")) {
 			return nil
 		}
 		data, err := fs.ReadFile(fsys, name)
 		if err != nil {
 			t.Fatal("cannot read beneath writer reference source")
+		}
+		if assembly {
+			if bytes.Contains(data, []byte(beneathWriterName)) {
+				keys = append(keys, "beneath_writer_caller:"+name)
+			}
+			return nil
 		}
 		if key := beneathWriterReference(t, name, data); key != "" {
 			keys = append(keys, key)
@@ -241,8 +259,7 @@ func beneathWriterScan(t *testing.T, fsys fs.FS) []string {
 
 func beneathWriterReference(t *testing.T, name string, source []byte) string {
 	t.Helper()
-	const writer = "WindowsPrivateBeneathWriter"
-	file, err := parser.ParseFile(token.NewFileSet(), name, source, parser.SkipObjectResolution)
+	file, err := parser.ParseFile(token.NewFileSet(), name, source, parser.SkipObjectResolution|parser.ParseComments)
 	if err != nil {
 		t.Fatal("cannot parse beneath writer reference source")
 	}
@@ -252,15 +269,15 @@ func beneathWriterReference(t *testing.T, name string, source []byte) string {
 	var declaration *ast.Ident
 	if name == "internal/runtimeconfig/windows_private_beneath_windows.go" {
 		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == writer {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == beneathWriterName {
 				declaration = fn.Name
 				break
 			}
 		}
 	}
-	found := false
+	found := name != "internal/runtimeconfig/windows_private_beneath_windows.go" && beneathWriterLinkname(file.Comments)
 	ast.Inspect(file, func(node ast.Node) bool {
-		if ident, ok := node.(*ast.Ident); ok && ident.Name == writer && ident != declaration {
+		if ident, ok := node.(*ast.Ident); ok && ident.Name == beneathWriterName && ident != declaration {
 			found = true
 		}
 		return !found
@@ -272,6 +289,21 @@ func beneathWriterReference(t *testing.T, name string, source []byte) string {
 		return "beneath_writer_reference:" + path.Base(name)
 	}
 	return "beneath_writer_caller:" + name
+}
+
+func beneathWriterLinkname(groups []*ast.CommentGroup) bool {
+	for _, group := range groups {
+		for _, comment := range group.List {
+			fields := strings.Fields(comment.Text)
+			if len(fields) >= 2 && fields[0] == "//go:linkname" &&
+				slices.ContainsFunc(fields[1:], func(field string) bool {
+					return field == beneathWriterName || strings.HasSuffix(field, "."+beneathWriterName)
+				}) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // windowsPrivateBeneathContract returns, sorted, every way source differs from

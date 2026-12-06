@@ -35,5 +35,5 @@ func TestDrillCopyAdmissionSourceObserver(t *testing.T) {
 	drillCopyAdmissionRefused(t, err, "source_unverified")
 	drillAssert(t, state == nil, "admission refusal returned held state")
 	drillAssert(t, maps.Equal(before, checkpointTreeState(t, r.c)), "admission changed the recovery tree")
-	drillAssert(t, descriptors == drillCopyAdmissionDescriptors(t, r.c.cfg.Root, false), "admission left a descriptor open")
+	drillCopyAdmissionCheckDescriptors(t, r.c.cfg.Root, descriptors, "admission left a descriptor open")
 }

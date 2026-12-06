@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/runtimeconfig"
 )
 
 type drillCopyAdmissionRun struct {
@@ -19,9 +21,12 @@ type drillCopyAdmissionRun struct {
 	drillID string
 }
 
-func drillCopyAdmissionStart(t *testing.T) drillCopyAdmissionRun {
+func drillCopyAdmissionStart(t *testing.T, plants ...func(*drillReserveRun)) drillCopyAdmissionRun {
 	t.Helper()
 	r := drillReserveStart(t)
+	for _, plant := range plants {
+		plant(r)
+	}
 	id, err := r.reserve()
 	drillAssert(t, err == nil, "admission fixture reservation failed")
 	return drillCopyAdmissionRun{r, id}
@@ -38,20 +43,36 @@ func (r drillCopyAdmissionRun) retrySteps() int {
 }
 
 func (r drillCopyAdmissionRun) atRetry(step int, plant func()) func() int {
-	calls := 0
-	ops := &checkpointOperations{now: func() time.Time {
-		calls++
-		if calls == step {
-			plant()
-		}
-		return time.Now()
-	}}
+	var ops checkpointOperations
 	if r.c.checkpointTest != nil {
-		// A row may choose which refusals admission waits out.
-		ops.transient = r.c.checkpointTest.transient
+		ops = *r.c.checkpointTest
 	}
-	r.c.checkpointTest = ops
-	return func() int { return calls }
+	now, transient := ops.now, ops.transient
+	if now == nil {
+		now = time.Now
+	}
+	if transient == nil {
+		transient = runtimeconfig.WindowsPrivateTransient
+	}
+	var clocks, retries int
+	stage := func() int { return clocks - retries }
+	ops.transient = func(err error) bool {
+		again := transient(err)
+		if again {
+			retries++
+		}
+		return again
+	}
+	ops.now = func() time.Time {
+		clocks++
+		if stage() == step && plant != nil {
+			plant()
+			plant = nil
+		}
+		return now()
+	}
+	r.c.checkpointTest = &ops
+	return stage
 }
 
 func drillCopyAdmissionDescriptors(t *testing.T, root string, first bool) int {
@@ -84,6 +105,14 @@ func drillCopyAdmissionDescriptors(t *testing.T, root string, first bool) int {
 	}
 	drillAssert(t, !first || count > 0, empty)
 	return count
+}
+
+func drillCopyAdmissionCheckDescriptors(t *testing.T, root string, before int, message string) {
+	t.Helper()
+	after := drillCopyAdmissionDescriptors(t, root, false)
+	if before != after {
+		t.Fatalf("%s (before %d, after %d)", message, before, after)
+	}
 }
 
 func drillCopyAdmissionRefused(t *testing.T, err error, want string) {
@@ -137,7 +166,7 @@ func TestDrillCopyAdmissionBindings(t *testing.T) {
 				drillAssert(t, parent.Close() == nil, "admission fixture could not close rename parent")
 				if pinned {
 					// A handle below these directories keeps the NTFS name pinned.
-					drillAssert(t, err != nil, "admission fixture moved a pinned directory")
+					drillAssert(t, drillCopyWindowsRenamePinned(err), "admission fixture did not get a pinned-directory rename refusal")
 				} else {
 					drillAssert(t, err == nil, "admission fixture could not move held directory")
 					drillAssert(t, testMkdir(moved, 0o700) == nil, "admission fixture could not replace held directory")
@@ -158,7 +187,7 @@ func TestDrillCopyAdmissionBindings(t *testing.T) {
 				drillAssert(t, state == nil, "admission refusal returned held state")
 			}
 			drillAssert(t, maps.Equal(before, checkpointTreeState(t, r.c)), "admission changed the recovery tree")
-			drillAssert(t, descriptors == drillCopyAdmissionDescriptors(t, r.c.cfg.Root, false), "admission left a descriptor open")
+			drillCopyAdmissionCheckDescriptors(t, r.c.cfg.Root, descriptors, "admission left a descriptor open")
 		})
 	}
 }

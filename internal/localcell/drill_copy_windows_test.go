@@ -3,7 +3,9 @@ package localcell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,6 +57,7 @@ func TestDrillCopyWindows(t *testing.T) {
 			drillAssert(t, listErr == nil, "missing fixture listing failed")
 			drillAssert(t, len(names) == 0, "missing fixture name appeared")
 			drillCopyWindowsRefused(t, f, err, "existing writer created a missing file")
+			drillAssert(t, errors.Is(err, fs.ErrNotExist), "missing slot did not return a not-exist error")
 			t.Log("windows missing file refused")
 		}},
 		{"junction", func(t *testing.T, path string, root *os.Root) {

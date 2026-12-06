@@ -4,10 +4,14 @@ package localcell
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -19,7 +23,7 @@ func (r drillCopyAdmissionRun) checkReadOnly(call func()) {
 	descriptors := drillCopyAdmissionDescriptors(r.t, r.c.cfg.Root, true)
 	call()
 	drillAssert(r.t, maps.Equal(before, checkpointTreeState(r.t, r.c)), "admission changed the recovery tree")
-	drillAssert(r.t, descriptors == drillCopyAdmissionDescriptors(r.t, r.c.cfg.Root, false), "admission left a descriptor open")
+	drillCopyAdmissionCheckDescriptors(r.t, r.c.cfg.Root, descriptors, "admission left a descriptor open")
 }
 
 func (r drillCopyAdmissionRun) planned() map[string][]string {
@@ -85,8 +89,8 @@ func (r drillCopyAdmissionRun) checkTree(dir string, planned map[string][]string
 }
 
 func TestDrillCopyAdmissionManifestBytes(t *testing.T) {
-	r := drillCopyAdmissionStart(t)
 	t.Run("manifest_unbound_bytes", func(t *testing.T) {
+		r := drillCopyAdmissionStart(t)
 		data := r.read("manifest.json")
 		key := []byte(`"database"`)
 		start := bytes.Index(data, key)
@@ -109,5 +113,86 @@ func TestDrillCopyAdmissionManifestBytes(t *testing.T) {
 			drillCopyAdmissionRefused(t, err, "source_unverified")
 			drillAssert(t, manifest.InstallationID == "", "admission manifest refusal returned parsed data")
 		})
+	})
+}
+
+func TestDrillCopyAdmissionManifestShape(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		steps int
+	}{{"principal_layout", 4}, {"manifest_malformed", 4}, {"manifest_entry_type", 3}} {
+		t.Run(row.name, func(t *testing.T) {
+			r := drillCopyAdmissionStart(t, func(r *drillReserveRun) {
+				switch row.name {
+				case "principal_layout":
+					var manifest Manifest
+					drillAssert(t, json.Unmarshal(r.read("manifest.json"), &manifest) == nil, "admission fixture could not decode manifest")
+					manifest.PrincipalRoles = []string{"unexpected"}
+					r.document("manifest.json", manifest)
+					r.contentSeal("manifest.json")
+				case "manifest_malformed":
+					r.write("manifest.json", append(r.read("manifest.json"), '!'))
+					r.contentSeal("manifest.json")
+				case "manifest_entry_type":
+					// Keep the readable manifest in place. Admission must reject
+					// the directory entry before using its absent file size.
+					entry := r.entry("manifest.json")
+					r.witness.Bytes -= *entry.Size
+					r.witness.Files--
+					r.witness.Directories++
+					*entry = checkpointInventoryEntry{Path: entry.Path, Type: "dir"}
+					r.inventorySeal()
+				}
+			})
+			if row.name == "manifest_entry_type" {
+				defer func() {
+					if recover() != nil {
+						t.Fatal("admission panicked on the manifest inventory kind")
+					}
+				}()
+			}
+			r.refuse(1, func() {}, "source_unverified", row.steps)
+		})
+	}
+}
+
+func TestDrillCopyAdmissionInventoryNames(t *testing.T) {
+	for _, row := range []struct{ name, leaf string }{
+		{"tblspc_children", "pg/pg_tblspc/child"},
+		{"tblspc_kind", "pg/pg_tblspc"},
+		{"name_supported", "pg/.pending-fixture"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r := drillCopyAdmissionStart(t, func(r *drillReserveRun) {
+				data := []byte("x")
+				size, digest := int64(len(data)), sha256.Sum256(data)
+				entry := checkpointInventoryEntry{Path: row.leaf, Type: "file", Size: &size, SHA256: hex.EncodeToString(digest[:])}
+				if row.name == "tblspc_kind" {
+					drillAssert(t, os.Remove(filepath.Join(r.dir, row.leaf)) == nil, "admission fixture could not remove the tablespace directory")
+					*r.entry(row.leaf) = entry
+					r.witness.Directories--
+				} else {
+					r.inventory.Entries = append(r.inventory.Entries, entry)
+					slices.SortFunc(r.inventory.Entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
+				}
+				r.write(row.leaf, data)
+				r.witness.Files++
+				r.witness.Bytes += size
+				r.inventorySeal()
+			})
+			r.refuse(1, func() {}, "source_unverified", 4)
+		})
+	}
+}
+
+func TestDrillCopyAdmissionLiveManifest(t *testing.T) {
+	r := drillCopyAdmissionStart(t)
+	drillAssert(t, os.Remove(r.c.path("manifest.json")) == nil, "admission fixture could not remove the live manifest")
+	r.checkReadOnly(func() {
+		steps := r.atRetry(0, nil)
+		state, err := r.admit()
+		drillCopyAdmissionClose(t, state)
+		drillCopyAdmissionRefused(t, err, "boundary_refused")
+		drillAssert(t, state == nil && steps() == 0, "live manifest refusal reached a retry step or returned held state")
 	})
 }
