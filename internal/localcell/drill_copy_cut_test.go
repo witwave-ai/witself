@@ -65,6 +65,7 @@ func TestDrillCopyCut(t *testing.T) {
 			}
 			type effects struct {
 				reads, writes, slotSyncs, recordWrites, recordSyncs int
+				opens, closes, renames, directorySyncs, leafWrites  int
 				pending                                             bool
 			}
 			var seen, atCut effects
@@ -113,6 +114,9 @@ func TestDrillCopyCut(t *testing.T) {
 			})
 			drillCopySeam(t, &drillCopyWriteAt, func(f *os.File, data []byte, off int64) (int, error) {
 				seen.writes++
+				if r.stages["copy_file_closed"] == priorCloses {
+					seen.leafWrites++
+				}
 				n, err := f.WriteAt(data, off)
 				if err == nil && off == 0 && r.stages["copy_file_closed"] == priorCloses {
 					switch row.name {
@@ -143,9 +147,23 @@ func TestDrillCopyCut(t *testing.T) {
 				seen.recordSyncs++
 				return syncRecord(f)
 			})
+			closeSlot, syncDir := drillCopyWriterClose, drillRootSync
+			drillCopySeam(t, &drillCopyWriterOpened, func(*os.File) error { seen.opens++; return nil })
+			drillCopySeam(t, &drillCopyWriterClose, func(f *os.File) error {
+				seen.closes++
+				return closeSlot(f)
+			})
+			drillCopySeam(t, &drillCopyRenameFault, func(*os.Root) error { seen.renames++; return nil })
+			drillCopySeam(t, &drillRootSync, func(root *os.Root) error {
+				seen.directorySyncs++
+				return syncDir(root)
+			})
 
 			result, err := r.c.runDrillCopy(ctx, s)
 			drillAssert(t, inner.Err() == context.Canceled, "cut fixture did not end the operation")
+			if row.name == "before_slot_sync" {
+				drillAssert(t, atCut.leafWrites == 1, "copy did not write the leaf exactly once before the slot sync cut")
+			}
 			finalPending := pending()
 			seen.pending = finalPending != nil
 			var wantRecordWrites int

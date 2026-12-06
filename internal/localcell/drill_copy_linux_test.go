@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"testing"
 	"time"
@@ -43,7 +45,12 @@ func TestDrillCopyLinux(t *testing.T) {
 	})
 	t.Run("missing", func(t *testing.T) {
 		_, root := drillCopyLinuxRoot(t)
-		drillCopyLinuxRefused(ctx, t, root, "absent", true, "existing writer created a missing file")
+		f, openErr := drillCopyOpen(ctx, root, "absent", true)
+		if f != nil {
+			_ = f.Close()
+		}
+		drillAssert(t, f == nil, "existing writer created a missing file")
+		drillAssert(t, errors.Is(openErr, fs.ErrNotExist), "missing slot did not return a not-exist error")
 		names, err := drillRootNames(root)
 		drillAssert(t, err == nil && len(names) == 0, "missing fixture name appeared")
 	})
@@ -217,6 +224,8 @@ func TestDrillCopyLinux(t *testing.T) {
 		replacement := drillCopyLinuxSlot(t, root, "replacement", 0)
 		info, err := replacement.Stat()
 		drillAssert(t, err == nil, "cannot identify the replacement fixture")
+		previousGCPercent := debug.SetGCPercent(-1)
+		t.Cleanup(func() { debug.SetGCPercent(previousGCPercent) })
 		before := drillCopyLinuxDescriptors(t, info)
 		drillAssert(t, before > 0, "descriptor census did not see the held replacement")
 		entered := false
@@ -231,6 +240,19 @@ func TestDrillCopyLinux(t *testing.T) {
 		drillAssert(t, !opened, "descriptor replacement returned a writer")
 		drillAssert(t, errors.Is(err, unix.EINVAL), "descriptor replacement was not refused as invalid")
 		drillAssert(t, drillCopyLinuxDescriptors(t, info) == before, "refused replacement left a data descriptor open")
+	})
+	t.Run("group_readable", func(t *testing.T) {
+		dir, root := drillCopyLinuxRoot(t)
+		slot := drillCopyLinuxSlot(t, root, "slot", 0)
+		drillAssert(t, slot.Chmod(0o640) == nil, "cannot make the slot group-readable")
+		lease := leaseTaken(t, leaseHolder(t, "lets_go", unix.F_RDLCK), filepath.Join(dir, "slot"))
+		f, openErr := drillCopyOpen(ctx, root, "slot", true)
+		if f != nil {
+			_ = f.Close()
+		}
+		drillAssert(t, !lease.broken(), "group-readable slot broke the lease before refusal")
+		drillAssert(t, f == nil, "group-readable slot returned a writer")
+		drillAssert(t, errors.Is(openErr, unix.EINVAL), "group-readable slot was not refused as invalid")
 	})
 	t.Run("lease_cut", func(t *testing.T) {
 		dir, root := drillCopyLinuxRoot(t)

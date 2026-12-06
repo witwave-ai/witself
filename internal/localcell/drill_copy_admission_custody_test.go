@@ -70,6 +70,32 @@ func TestDrillCopyAdmissionCustody(t *testing.T) {
 	}
 }
 
+func TestDrillCopyAdmissionCustodyShape(t *testing.T) {
+	for _, name := range []string{"custody_kind", "custody_empty"} {
+		t.Run(name, func(t *testing.T) {
+			r := drillCopyAdmissionStart(t, func(r *drillReserveRun) {
+				parts, err := credentialPathParts(credentialBootstrap)
+				drillAssert(t, err == nil, "admission fixture could not select bootstrap custody")
+				leaf := path.Join(parts...)
+				if name == "custody_empty" {
+					r.write(leaf, nil)
+					r.contentSeal(leaf)
+					return
+				}
+				original := r.entry(leaf)
+				r.witness.Bytes -= *original.Size
+				r.witness.Files--
+				r.witness.Directories++
+				*original = checkpointInventoryEntry{Path: leaf, Type: "dir"}
+				drillAssert(t, os.Remove(r.dir+"/"+leaf) == nil, "admission fixture could not remove bootstrap custody")
+				drillAssert(t, testMkdir(r.dir+"/"+leaf, 0o700) == nil, "admission fixture could not plant a custody directory")
+				r.inventorySeal()
+			})
+			r.refuse(1, func() {}, "missing_custody", 4)
+		})
+	}
+}
+
 func drillCopyAdmissionCheckCustody(t *testing.T, r drillCopyAdmissionRun, state *drillCopyState, selected bool) {
 	t.Helper()
 	purposes := []credentialPurpose{credentialBootstrap}
