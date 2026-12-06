@@ -84,6 +84,32 @@ func TestDrillCopyWindows(t *testing.T) {
 			drillCopyWindowsClass(t, err, "validation")
 			t.Log("windows ACL refused")
 		}},
+		{"read_refusals", func(t *testing.T, path string, root *os.Root) {
+			t.Run("junction", func(t *testing.T) {
+				drillAssert(t, drillPlatformMkdir(nil, root, root, "unused", "private-dir") == nil, "reader junction referent creation failed")
+				drillCopyWindowsSlot(t, root, "private-dir/slot", 0)
+				createTestJunction(t, filepath.Join(path, "junction"), filepath.Join(path, "private-dir"))
+				f, err := drillCopyOpen(ctx, root, "junction/slot", false)
+				if f != nil {
+					defer func() { _ = f.Close() }()
+				}
+				drillAssert(t, f == nil, "junction resolved to a reader")
+				drillAssert(t, err != nil, "reader junction refusal returned no error")
+				drillAssert(t, runtimeconfig.WindowsPrivateFailureClass(err) == "validation", "reader junction refusal bypassed private validation")
+				t.Log("windows reader junction refused")
+			})
+			t.Run("acl", func(t *testing.T) {
+				drillAssert(t, root.WriteFile("inherited", []byte{25}, 0o600) == nil, "reader inherited ACL fixture creation failed")
+				f, err := drillCopyOpen(ctx, root, "inherited", false)
+				if f != nil {
+					defer func() { _ = f.Close() }()
+				}
+				drillAssert(t, f == nil, "reader accepted inherited ACL")
+				drillAssert(t, err != nil, "reader inherited ACL refusal returned no error")
+				drillAssert(t, runtimeconfig.WindowsPrivateFailureClass(err) == "validation", "reader ACL refusal bypassed private validation")
+				t.Log("windows reader ACL refused")
+			})
+		}},
 		{"hardlink_count", func(t *testing.T, path string, root *os.Root) {
 			drillCopyWindowsSlot(t, root, "one", 4096)
 			original := drillCopyWindowsGet(ctx, t, root, "one", false)
