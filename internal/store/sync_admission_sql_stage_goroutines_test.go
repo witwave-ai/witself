@@ -13,10 +13,19 @@ import (
 // started there touches neither t nor a fixture's method nor an assertion
 // helper; it sends its result over a channel, and the test's goroutine
 // reports it with the leaf's own text. go vet does not see an assertion that
-// reaches t.Fatal through syncDAssert, so the files are read here.
+// reaches t.Fatal through syncDAssert, so the files are read here. The
+// reserve's test files (piece FIN1, A112 N8) are read by the same rule.
 func TestSyncDStageGoroutinesReportOnTheTest(t *testing.T) {
 	files, err := filepath.Glob("sync_admission_sql_stage*_test.go")
 	syncDAssert(t, err == nil && len(files) >= 5, "stage goroutines: the stage's test files were not found")
+	reserve, err := filepath.Glob("sync_admission_sql_reserve*_test.go")
+	syncDAssert(t, err == nil && len(reserve) >= 4, "stage goroutines: the reserve's test files were not found")
+	files = append(files, reserve...)
+	inReserve := map[string]bool{}
+	for _, name := range reserve {
+		inReserve[name] = true
+	}
+	reserveGoroutines := 0
 	forbidden := map[string]bool{"syncDAssert": true, "syncDExec": true, "syncDSeed": true}
 	fixtures := map[string]bool{"t": true, "f": true, "g": true, "p": true}
 	goroutines := 0
@@ -30,6 +39,9 @@ func TestSyncDStageGoroutinesReportOnTheTest(t *testing.T) {
 				return true
 			}
 			goroutines++
+			if inReserve[name] {
+				reserveGoroutines++
+			}
 			at := fset.Position(g.Pos()).String()
 			body, ok := g.Call.Fun.(*ast.FuncLit)
 			syncDAssert(t, ok, "stage goroutines: the goroutine at "+at+" is not a function literal")
@@ -56,4 +68,5 @@ func TestSyncDStageGoroutinesReportOnTheTest(t *testing.T) {
 		})
 	}
 	syncDAssert(t, goroutines >= 1, "stage goroutines: no goroutine was found")
+	syncDAssert(t, reserveGoroutines >= 1, "stage goroutines: no goroutine was found in the reserve's test files")
 }
