@@ -168,7 +168,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).checkpointOps", "(*Cell).checkpointSummaries", "(*Cell).closeCheckpointFailure", "(*Cell).closeCheckpointLeftover", "(*Cell).listCheckpoints",
 	"(*Cell).openCheckpointEntry", "(*Cell).admitDeleteCheckpoint", "openPrincipalCredentialFile", "(*checkpointTree).open", "(*checkpointTree).witness",
 	"readJSON", "readManifest", "readManifestBy", "readServiceRecordJSON", "readManifestJSON", "openAdmissionRecord", "(*Cell).readServiceControlEndpointRecordBy", "(*Cell).serviceControlSecretBy", "(*Cell).cleanupInterruption", "(*Cell).processState", "(*Cell).processStateWithRecord", "serviceAdapterRemovalHostLock", "(*Cell).checkpointCold",
-	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "drillCopyOpenRetry", "checkpointVerifyRead"})
+	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "drillCopyOpenRetry", "checkpointVerifyRead",
+	"(*Cell).reserveAndCopyDrillOperation", "(*Cell).reserveDrillLocked", "(*Cell).copyReservedDrillLocked", "(*Cell).admitDrillCopy", "(*Cell).runDrillCopy"})
 
 // The service entries can call only these lease-aware readers with their own context.
 var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).serviceDescriptorForOwner (*Cell).readServiceDescriptor (*Cell).readServiceDescriptorForOwner
@@ -186,16 +187,19 @@ serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionFo
 (*Cell).prepareSelectedHealthCredential (*Cell).verifyStartAccount (*supervisor).load (*supervisor).rememberProcesses`)
 
 var leaseWaitServiceCalls = map[string]string{
-	"drill_copy.go:(*drillCopyState).copyFile":            "drillCopyOpenRetry drillCopyOpenRetry drillCopyOpenRetry",
-	"drill_copy.go:(*Cell).verifyClone":                   "drillCopyOpenRetry drillCopyOpenRetry",
-	"drill_copy_record.go:drillCopySameName":              "drillCopyOpen",
-	"drill_copy_record.go:(*Cell).publishDrillCopyRecord": "drillCopyOpen",
-	"drill_copy_admission.go:drillCopyCheckAllocation":    "drillCopyOpenRetry",
-	"drill_copy_admission.go:(*Cell).admitDrillCopy":      "checkpointOps drillCopyOpenRetry drillCopyOpenRetry readManifest",
-	"drill_copy_admission.go:drillCopyNamedReader":        "checkpointVerifyRead drillCopyOpen",
-	"drill_copy_admission.go:drillCopyOpenRetry":          "drillCopyOpen",
-	"checkpoint_verify.go:checkpointVerifyNamedReader":    "checkpointVerifyRead",
-	"checkpoint_verify.go:(*Cell).verifyCheckpoint":       "checkpointVerifyRead checkpointVerifyRead",
+	drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked":    "reserveAndCopyDrillOperation",
+	drillSequenceFile + ":(*Cell).reserveAndCopyDrillOperation": "copyReservedDrillLocked reserveDrillLocked",
+	drillSequenceFile + ":(*Cell).copyReservedDrillLocked":      "admitDrillCopy runDrillCopy",
+	"drill_copy.go:(*drillCopyState).copyFile":                  "drillCopyOpenRetry drillCopyOpenRetry drillCopyOpenRetry",
+	"drill_copy.go:(*Cell).verifyClone":                         "drillCopyOpenRetry drillCopyOpenRetry",
+	"drill_copy_record.go:drillCopySameName":                    "drillCopyOpen",
+	"drill_copy_record.go:(*Cell).publishDrillCopyRecord":       "drillCopyOpen",
+	"drill_copy_admission.go:drillCopyCheckAllocation":          "drillCopyOpenRetry",
+	"drill_copy_admission.go:(*Cell).admitDrillCopy":            "checkpointOps drillCopyOpenRetry drillCopyOpenRetry readManifest",
+	"drill_copy_admission.go:drillCopyNamedReader":              "checkpointVerifyRead drillCopyOpen",
+	"drill_copy_admission.go:drillCopyOpenRetry":                "drillCopyOpen",
+	"checkpoint_verify.go:checkpointVerifyNamedReader":          "checkpointVerifyRead",
+	"checkpoint_verify.go:(*Cell).verifyCheckpoint":             "checkpointVerifyRead checkpointVerifyRead",
 
 	// The dark repair has the same per-owner, exact-callee contract as the service entry points.
 	"checkpoint_journal_binding_unix.go:openCheckpointJournalFile":           "waitOutLease",
@@ -375,10 +379,10 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 		"// bindOperation is the operation's context that ctx carries, else ctx itself.\nfunc bindOperation(ctx context.Context) context.Context {\n" +
 		"\tif operation, ok := ctx.Value(bindOperationKey{}).(context.Context); ok {\n\t\treturn operation\n\t}\n\treturn ctx\n}\n"}
 
-// LC-LEASE-2E7: the four bindings after a child started each read the carried
-// operation once, as bindOperation of their own context, and nothing else does.
+// The four boot bindings and the dark fresh-copy entry each read the carried
+// operation once with bindOperation of their own context.
 var leaseWaitCarryReaders = []string{"commands.go:(*Cell).startChildPrepared", "lifecycle.go:(*Cell).Start", "reinstall.go:(*Cell).startRetainedPostgres",
-	"service_boot.go:(*Cell).startServicePostgres"}
+	"service_boot.go:(*Cell).startServicePostgres", drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked"}
 var leaseWaitDetachedNames = map[string]int{"files.go:leaseWaitDetachedKey": 1, "files.go:leaseWaitDetached": 2, "files_other.go:leaseWaitDone": 1,
 	"checkpoint.go:(*Cell).Checkpoint": 1, "checkpoint.go:(*Cell).DeleteCheckpoint": 1, "lifecycle.go:(*Cell).Inspect": 1}
 var leaseWaitReleased = []string{"checkpoint.go:(*Cell).Checkpoint", "checkpoint.go:(*Cell).DeleteCheckpoint", "lifecycle.go:(*Cell).Inspect",
@@ -503,7 +507,8 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						calls[leaseWaitCall{name + ":" + owner, fset.PositionFor(call.Pos(), false).Offset, callee.Name()}] = map[bool]string{true: "carry", false: "carry_other"}[len(args) == 2 &&
 							leaseWaitOwnTyped(info, holder, args[1:]) && leaseWaitCarriedInto(info, holder, call)]
 						return true
-					} else if inner, ok := slices.Concat(args, []ast.Expr{nil})[0].(*ast.CallExpr); ok && callee != nil && callee.Name() == "bindServiceProcessBoot" && len(inner.Args) == 1 {
+					} else if inner, ok := slices.Concat(args, []ast.Expr{nil})[0].(*ast.CallExpr); ok && callee != nil && len(inner.Args) == 1 &&
+						(callee.Name() == "bindServiceProcessBoot" || callee.Name() == "reserveAndCopyDrillOperation" && types.ExprString(call.Fun) == "c.reserveAndCopyDrillOperation") {
 						if helper, _ := referencesNamed(info, inner.Fun).(*types.Func); helper != nil && helper.Pkg() == self && helper.Name() == "bindOperation" {
 							args = inner.Args
 							calls[leaseWaitCall{name + ":" + owner, fset.PositionFor(inner.Pos(), false).Offset, helper.Name()}] = "carry_read"
@@ -1368,6 +1373,10 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"boot_postgres_plain", "service_boot.go", `c.bindServiceProcessBoot(bindOperation(ctx), "postgres")`, `c.bindServiceProcessBoot(ctx, "postgres")`, "lease_wait_carry:service_boot.go:(*Cell).startServicePostgres"},
 		{"boot_postgres_detached", "service_boot.go", `c.bindServiceProcessBoot(bindOperation(ctx), "postgres")`, `c.bindServiceProcessBoot(context.Background(), "postgres")`, "lease_wait_placeholder:service_boot.go:(*Cell).startServicePostgres"},
 		{"boot_postgres_helper_detached", "service_boot.go", `bindOperation(ctx), "postgres"`, `bindOperation(context.WithoutCancel(ctx)), "postgres"`, "lease_wait_placeholder:service_boot.go:(*Cell).startServicePostgres"},
+		{"copy_sequence_step_context", drillSequenceFile, drillSequenceOwner, strings.Replace(drillSequenceOwner, "bindOperation(ctx)", "ctx", 1),
+			"lease_wait_carry:" + drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked"},
+		{"copy_sequence_background", drillSequenceFile, drillSequenceOwner, strings.Replace(drillSequenceOwner, "bindOperation(ctx)", "context.Background()", 1),
+			"lease_wait_placeholder:" + drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked"},
 		{"carry_overwritten_start", "lifecycle.go", carry, carry + overwrite, "lease_wait_carry:lifecycle.go:(*Cell).Start"},
 		{"carry_overwritten_reinstall", "reinstall.go", carry, carry + overwrite, "lease_wait_carry:reinstall.go:(*Cell).reinstallLocked"},
 		{"carry_aliased_start", "lifecycle.go", startRun, startAlias, "lease_wait_carry:lifecycle.go:(*Cell).Start"},

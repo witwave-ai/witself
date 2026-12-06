@@ -84,6 +84,7 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader (*Cell).deleteCheckpointLocked (*Cell).inventoryCheckpoint (*Cell).launchChild (*Cell).launchWindows
 (*Cell).logFile (*Cell).startChild (*Cell).startChildContext (*Cell).startChildPrepared (*Cell).stopChildOutcome (*Cell).terminateChild (*Cell).updateStep
 (*Cell).waitReadyWithPortRecovery (*Cell).witnessCheckpoint (*Cell).writeUpdateRecord (*launchdAgentAdapter).cleanupPartial (*systemdUserAdapter).cleanupPartial InstallLocalShutdown
+(*Cell).reserveAndCopyDrillLocked (*Cell).reserveAndCopyDrillOperation (*Cell).copyReservedDrillLocked (*Cell).reserveDrillLocked (*Cell).admitDrillCopy (*Cell).runDrillCopy
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -201,6 +202,11 @@ drill_copy_other.go
 drill_copy_record.go
 	import context encoding/json errors os
 	(*Cell).publishDrillCopyRecord (*os.File).Write (*os.Root).Open (*os.Root).Rename
+drill_copy_sequence.go
+	import context
+	(*Cell).copyReservedDrillLocked (*Cell).admitDrillCopy (*Cell).runDrillCopy
+	(*Cell).reserveAndCopyDrillLocked (*Cell).reserveAndCopyDrillOperation
+	(*Cell).reserveAndCopyDrillOperation (*Cell).copyReservedDrillLocked (*Cell).reserveDrillLocked
 drill_copy_windows.go
 	import context github.com/witwave-ai/witself/internal/runtimeconfig golang.org/x/sys/windows os
 	drillCopyOpen github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter

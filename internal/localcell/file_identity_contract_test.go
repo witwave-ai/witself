@@ -26,6 +26,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"checkpoint_journal_binding_unix.go": {3, 0}, // repair and barrier name bindings, plus the reader-to-barrier file identity.
 	"checkpoint_root.go":                 {2, 0},
 	"drill_copy_linux.go":                {1, 0},
+	drillSequenceFile:                    {0, 0},
 	"drill_reserve.go":                   {1, 0}, // drillReserveSame: the open handle's stat against the caller's (drillReserveRoot: Root.Stat, by handle; the boundary bind: recovery/ read at the comparison itself, as drill_root.go's)
 	"drill_root.go":                      {2, 0},
 	"files.go":                           {1, 0}, // the torn-tail truncate: both sides are handle stats
@@ -87,7 +88,7 @@ func fileIdentityInventory(sources map[string][]byte, expected map[string]fileId
 			}
 			return true
 		})
-		if count.calls != 0 {
+		if count.calls != 0 || name == drillSequenceFile {
 			measured[name] = count
 		}
 	}
