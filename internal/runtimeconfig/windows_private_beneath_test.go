@@ -117,12 +117,17 @@ func TestWindowsPrivateBeneathSourceContract(t *testing.T) {
 			"tools/probe/link.go": {Data: []byte(
 				"package probe\n\n//go:linkname probe example/runtimeconfig.WindowsPrivateBeneathWriter\n",
 			)},
+			"internal/runtimeconfig/windows_private_beneath_windows.go": {Data: []byte(
+				"package runtimeconfig\n\n//go:linkname WindowsPrivateBeneathWriter example/elsewhere.open\n" +
+					"func WindowsPrivateBeneathWriter(root *os.Root, name string) (*os.File, error) { return nil, nil }\n",
+			)},
 			"tools/probe/bridge.s": {Data: []byte("CALL runtimeconfig·WindowsPrivateBeneathWriter(SB)\n")},
 		})
 		want := []string{
 			"beneath_writer_caller:infra/pulumi/probe.go", "beneath_writer_caller:plans.go",
 			"beneath_writer_caller:tools/probe/bridge.s", "beneath_writer_caller:tools/probe/link.go",
 			"beneath_writer_caller:tools/probe/main.go", "beneath_writer_reference:probe.go",
+			"beneath_writer_reference:windows_private_beneath_windows.go",
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("beneath writer scan reported %q, want only %q", got, want)
@@ -275,7 +280,7 @@ func beneathWriterReference(t *testing.T, name string, source []byte) string {
 			}
 		}
 	}
-	found := name != "internal/runtimeconfig/windows_private_beneath_windows.go" && beneathWriterLinkname(file.Comments)
+	found := beneathWriterLinkname(file.Comments)
 	ast.Inspect(file, func(node ast.Node) bool {
 		if ident, ok := node.(*ast.Ident); ok && ident.Name == beneathWriterName && ident != declaration {
 			found = true

@@ -25,7 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
-	drillAdmissionFile, drillTransferFile, drillCopyRecordFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
+	drillAdmissionFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -750,6 +750,93 @@ var drillAdmissionCalls = map[string][]string{
 
 const drillTransferFile, drillCopyRecordFile = "drill_copy.go", "drill_copy_record.go"
 
+const drillSequenceFile = "drill_copy_sequence.go"
+
+const (
+	drillSequenceOwner   = "c.reserveAndCopyDrillOperation(bindOperation(ctx), checkpointID, op, allowance)"
+	drillSequenceReserve = "c.reserveDrillLocked(ctx, checkpointID, op, allowance)"
+	drillSequenceCopy    = "c.copyReservedDrillLocked(ctx, drillID, checkpointID, op, allowance)"
+	drillSequenceAdmit   = "c.admitDrillCopy(ctx, drillID, checkpointID, op, allowance)"
+	drillSequenceRun     = "c.runDrillCopy(ctx, s)"
+)
+
+var drillSequenceDark = map[string]string{
+	"reserveAndCopyDrillLocked": drillSequenceFile, "reserveAndCopyDrillOperation": drillSequenceFile, "copyReservedDrillLocked": drillSequenceFile,
+	"reserveDrillLocked": "drill_reserve.go", "admitDrillCopy": drillAdmissionFile, "runDrillCopy": drillTransferFile,
+}
+
+func drillSequenceLinkname(source string) bool {
+	for line := range strings.SplitSeq(source, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "//go:linkname" {
+			for _, field := range fields[1:] {
+				if drillSequenceDark[field[strings.LastIndexByte(field, '.')+1:]] != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Pin the complete statements as well as the call edges. This keeps the file
+// effect-free and prevents pre-guard calls, retry, and reuse of the closed state.
+func drillCopySequencePins(file *ast.File, failures map[string]bool) map[ast.Node]bool {
+	pins := map[ast.Node]bool{}
+	bodies := map[string]string{
+		"reserveAndCopyDrillLocked": `{ if !drillCopySupported { return "", "", drillCopyError{reason: "unsupported_fs"} }
+			if lock == nil || len(lock.files) == 0 { return "", "", drillCopyError{reason: "lock_required"} }
+			return ` + drillSequenceOwner + ` }`,
+		"reserveAndCopyDrillOperation": `{ if err := ctx.Err(); err != nil { return "", "", drillCopyCancelled(err) }
+			drillID, err := ` + drillSequenceReserve + ` if err != nil { return drillID, "", err }
+			result, err := ` + drillSequenceCopy + ` return drillID, result, err }`,
+		"copyReservedDrillLocked": `{ s, err := ` + drillSequenceAdmit + ` if err != nil { return "", err }
+			result, runErr := ` + drillSequenceRun + ` closeErr := s.close()
+			if runErr != nil { return "", runErr } if closeErr != nil { return "", drillCopyError{reason: "copy_io"} }
+			if err := ctx.Err(); err != nil { return "", drillCopyCancelled(err) } return result, nil }`,
+	}
+	grants := map[string][]string{
+		"reserveAndCopyDrillLocked":    {drillSequenceOwner},
+		"reserveAndCopyDrillOperation": {drillSequenceReserve, drillSequenceCopy},
+		"copyReservedDrillLocked":      {drillSequenceAdmit, drillSequenceRun},
+	}
+	if file == nil {
+		failures["drill_sequence_declarations"] = true
+		return pins
+	}
+	failures["drill_sequence_declarations"] = len(file.Decls) != len(bodies)+1 || len(file.Imports) != 1 ||
+		checkpointLiteral(file.Imports[0].Path) != "context" || file.Imports[0].Name != nil
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		owner := fn.Name.Name
+		var body bytes.Buffer
+		_ = printer.Fprint(&body, token.NewFileSet(), fn.Body)
+		failures["drill_sequence_flow:"+owner] = updateReceiverName(fn) != "Cell" ||
+			strings.Join(strings.Fields(body.String()), " ") != strings.Join(strings.Fields(bodies[owner]), " ")
+		delete(bodies, owner)
+		for node := range ast.Preorder(fn.Body) {
+			switch node := node.(type) {
+			case *ast.CallExpr:
+				if index := slices.Index(grants[owner], types.ExprString(node)); index >= 0 {
+					pins[node.Fun.(*ast.SelectorExpr).Sel] = true
+					grants[owner] = slices.Delete(grants[owner], index, index+1)
+				} else if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "drillCopyCancelled" {
+					pins[id] = true
+				}
+			case *ast.Ident:
+				if node.Name == "drillCopyError" || node.Name == "drillCopySupported" {
+					pins[node] = true
+				}
+			}
+		}
+	}
+	failures["drill_sequence_declarations"] = failures["drill_sequence_declarations"] || len(bodies) != 0
+	return pins
+}
+
 const drillCopySupportedGate = `if !drillCopySupported {
 		return "", drillCopyFailure(ctx, nil, "unsupported_fs")
 	}`
@@ -1414,6 +1501,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 			continue
 		}
 		parsed[name] = file
+		failures["drill_sequence_linkname:"+name] = drillSequenceLinkname(source)
 		// Cell methods and package-level names of the checkpoint files; methods
 		// of checkpoint types are reachable only through those types.
 		ast.Inspect(file, func(node ast.Node) bool {
@@ -1440,7 +1528,8 @@ func checkpointSourceContract(sources map[string]string) []string {
 			return !isFunction
 		})
 	}
-	removals := map[string]int{"checkpoint.go": 0, "lifecycle.go": 0, "drill_root.go": 0}
+	sequencePins := drillCopySequencePins(parsed[drillSequenceFile], failures)
+	removals := map[string]int{"checkpoint.go": 0, "lifecycle.go": 0, "drill_root.go": 0, drillSequenceFile: 0}
 	listedReferences, listedUninitialized := 0, false
 	repairNames := map[string]int{}
 	const repair = "checkpoint_journal_repair.go:"
@@ -1473,6 +1562,9 @@ func checkpointSourceContract(sources map[string]string) []string {
 		values, read := checkpointAssignments(file), map[ast.Node]bool{}
 		admission := drillAdmissionPins(name, file, failures)
 		maps.Copy(admission, drillCopyTransferPins(name, file, failures))
+		if name == drillSequenceFile {
+			maps.Copy(admission, sequencePins)
+		}
 		receivers, deferred := map[any]bool{}, map[ast.Node]bool{}
 		if name == "drill_root.go" {
 			receivers, deferred = drillRootReceivers(file, values)
@@ -1512,8 +1604,10 @@ func checkpointSourceContract(sources map[string]string) []string {
 		})
 		for _, declaration := range file.Decls {
 			owner := ""
+			var declarationName *ast.Ident
 			if fn, ok := declaration.(*ast.FuncDecl); ok {
 				owner = fn.Name.Name
+				declarationName = fn.Name
 				// G13: an init could wire the dark reservation into a package variable another file calls through.
 				failures["drill_reserve_init:"+name] = failures["drill_reserve_init:"+name] || strings.HasPrefix(name, "drill_reserve") && fn.Recv == nil && owner == "init"
 			}
@@ -1550,6 +1644,13 @@ func checkpointSourceContract(sources map[string]string) []string {
 					listedUninitialized = len(value.Values) == 0
 				}
 				if identifier, ok := node.(*ast.Ident); ok {
+					if origin := drillSequenceDark[identifier.Name]; origin != "" && !sequencePins[node] && (name != origin || identifier != declarationName) {
+						key := "drill_copy_reference:"
+						if identifier.Name == "reserveDrillLocked" {
+							key = "drill_reserve_reference:"
+						}
+						failures[key+name+":"+identifier.Name] = true
+					}
 					if slices.Contains([]string{"RepairCheckpointJournal", "repairOwnedJournal", "settleCheckpointJournal", "beforeJournalSettlement", "runWindowsJournalBarrier", "syncCheckpointJournalPrefix", "syncLifecycleJournalPrefix",
 						"checkpointTailCompatible", "checkpointJournalSettlementSupported"}, identifier.Name) {
 						repairNames[name+":"+owner+":"+identifier.Name]++
@@ -1913,6 +2014,18 @@ func checkpointSourceContract(sources map[string]string) []string {
 	failures["drill_transfer_support"] = strings.Count(strings.ReplaceAll(sources[drillTransferFile], "\r\n", "\n"), drillCopySupportedGate) != 1
 	checkpointDrillCopyContract(parsed, sources, failures)
 	checkpointDrillCopySeamContract(parsed, failures)
+	for _, name := range []string{drillTransferFile, drillCopyRecordFile, drillSequenceFile} {
+		if parsed[name] == nil {
+			continue
+		}
+		for node := range ast.Preorder(parsed[name]) {
+			if call, ok := node.(*ast.CallExpr); ok {
+				if selector, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok && selector.Sel.Name == "Sync" {
+					failures["drill_transfer_sync:"+name] = true
+				}
+			}
+		}
+	}
 	checkpointHeldContract(parsed, failures)
 	checkpointWaitingContract(parsed, failures)
 	checkpointTreeContract(parsed, failures)
@@ -1953,7 +2066,28 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const leafPhase = "buffer := make([]byte, 128<<10)\n\tfor _, entry := range s.inventory.Entries {\n\t\tif entry.Type == \"file\" {\n\t\t\tif err := s.copyFile(ctx, entry, buffer); err != nil {\n\t\t\t\treturn \"\", err\n\t\t\t}\n\t\t}\n\t}\n\tif err := c.checkCopyRecord(ctx, s); err != nil {\n\t\treturn \"\", err\n\t}"
 	const proofPhase = "if err := " + proofSite + "; err != nil {\n\t\treturn \"\", err\n\t}\n\tc.drillRootStage(\"copy_proved\")\n\tif err := c.checkCopyRecord(ctx, s); err != nil {\n\t\treturn \"\", err\n\t}\n\tif err := " + verifiedSite
 	const createCall = "unix.Openat(dir, last, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)"
+	const sequenceTail = "return drillID, result, err"
+	const sequenceClose = "closeErr := s.close()"
+	const sequenceGuard = "if err != nil {\n\t\treturn drillID, \"\", err\n\t}\n\tresult, err := " + drillSequenceCopy
 	mutations := []mutation{
+		{"sequence_reserve_extra", drillSequenceFile, sequenceTail, "_, _ = " + drillSequenceReserve + "\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
+		{"sequence_reserve_value", drillSequenceFile, sequenceTail, "_ = c.reserveDrillLocked\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
+		{"sequence_admit_extra", drillSequenceFile, drillSequenceRun, drillSequenceRun + "\n\t_, _ = " + drillSequenceAdmit, "drill_copy_reference:" + drillSequenceFile + ":admitDrillCopy"},
+		{"sequence_admit_value", drillSequenceFile, sequenceClose, "_ = c.admitDrillCopy\n\t" + sequenceClose, "drill_copy_reference:" + drillSequenceFile + ":admitDrillCopy"},
+		{"sequence_admit_outside", "checkpoint.go", tail, "var copyProbe = (*Cell).admitDrillCopy\n" + tail, "drill_copy_reference:checkpoint.go:admitDrillCopy"},
+		{"sequence_run_extra", drillSequenceFile, sequenceClose, "_, _ = " + drillSequenceRun + "\n\t" + sequenceClose, "drill_copy_reference:" + drillSequenceFile + ":runDrillCopy"},
+		{"sequence_run_value", drillSequenceFile, sequenceClose, "_ = c.runDrillCopy\n\t" + sequenceClose, "drill_copy_reference:" + drillSequenceFile + ":runDrillCopy"},
+		{"sequence_run_outside", "checkpoint.go", tail, "var copyProbe = (*Cell).runDrillCopy\n" + tail, "drill_copy_reference:checkpoint.go:runDrillCopy"},
+		{"sequence_state_reused", drillSequenceFile, sequenceClose, sequenceClose + "\n\t_ = s.recordFile", "drill_sequence_flow:copyReservedDrillLocked"},
+		{"sequence_copy_before_guard", drillSequenceFile, sequenceGuard,
+			"result, _ := " + drillSequenceCopy + "\n\tif err != nil {\n\t\treturn drillID, \"\", err\n\t}", "drill_sequence_flow:reserveAndCopyDrillOperation"},
+		{"sequence_copy_value", drillSequenceFile, sequenceTail, "_ = c.copyReservedDrillLocked\n\t" + sequenceTail, "drill_copy_reference:" + drillSequenceFile + ":copyReservedDrillLocked"},
+		{"sequence_entry_outside", "checkpoint.go", tail, "var copyProbe = (*Cell).reserveAndCopyDrillLocked\n" + tail, "drill_copy_reference:checkpoint.go:reserveAndCopyDrillLocked"},
+		{"transfer_direct_sync", drillTransferFile, "\tif hex.EncodeToString(digest[:]) != entry.SHA256 {\n\t\treturn drillCopyFailure(ctx, nil, \"source_changed\")",
+			"\t_ = writer.Sync()\n\tif hex.EncodeToString(digest[:]) != entry.SHA256 {\n\t\treturn drillCopyFailure(ctx, nil, \"source_changed\")", "drill_transfer_sync:" + drillTransferFile},
+		{"record_direct_sync", drillCopyRecordFile, "if err := drillCopyRecordSync(staged); err != nil {",
+			"_ = staged.Sync()\n\tif err := drillCopyRecordSync(staged); err != nil {", "drill_transfer_sync:" + drillCopyRecordFile},
+		{"sequence_direct_sync", drillSequenceFile, sequenceClose, "_ = s.recordFile.Sync()\n\t" + sequenceClose, "drill_transfer_sync:" + drillSequenceFile},
 		{"transfer_writer_sync_reassigned", drillTransferFile, "buffer := make([]byte, 128<<10)", "drillCopyWriterSync = func(*os.File) error { return nil }\n\tbuffer := make([]byte, 128<<10)", "drill_transfer_seam_assign:drill_copy.go:drillCopyWriterSync"},
 		{"transfer_record_sync_reassigned", drillCopyRecordFile, "next, err := drillAdvance(s.record, s.op, nextState)", "drillCopyRecordSync = func(*os.File) error { return nil }\n\tnext, err := drillAdvance(s.record, s.op, nextState)", "drill_transfer_seam_assign:drill_copy_record.go:drillCopyRecordSync"},
 		{"transfer_seam_set_nil", "checkpoint.go", tail, "func copySeamProbe() { drillCopyReadAt = nil }\n\n" + tail, "drill_transfer_seam_assign:checkpoint.go:drillCopyReadAt"},
@@ -2457,7 +2591,8 @@ func checkpointWiringSources(t *testing.T, root string) map[string]string {
 			return nil
 		}
 		data, err := os.ReadFile(name)
-		if bytes.Contains(data, []byte("Checkpoint")) || bytes.Contains(data, []byte("github.com/witwave-ai/witself/internal/localcell")) {
+		if bytes.Contains(data, []byte("Checkpoint")) || bytes.Contains(data, []byte("github.com/witwave-ai/witself/internal/localcell")) ||
+			slices.ContainsFunc(slices.Collect(maps.Keys(drillSequenceDark)), func(name string) bool { return bytes.Contains(data, []byte(name)) }) {
 			sources[rel] = string(data)
 		}
 		return err
@@ -2480,6 +2615,7 @@ func checkpointReleasedCaller(sources map[string]string) []string {
 	}
 	for name, source := range sources {
 		source = strings.ReplaceAll(source, "\r\n", "\n")
+		failures["drill_sequence_linkname:"+name] = drillSequenceLinkname(source)
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, name, source, 0)
 		if err != nil {
@@ -2487,6 +2623,9 @@ func checkpointReleasedCaller(sources map[string]string) []string {
 			continue
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
+			if selector, ok := node.(*ast.SelectorExpr); ok && drillSequenceDark[selector.Sel.Name] != "" {
+				failures["drill_sequence_caller:"+name] = true
+			}
 			ident, ok := node.(*ast.Ident)
 			failures["reference:"+name] = failures["reference:"+name] || name != adapter && ok && (ident.Name == "localCheckpointOpen" || ident.Name == "localCheckpointCallbacksFor")
 			return true
@@ -2656,6 +2795,15 @@ func TestCheckpointReleasedCallerContract(t *testing.T) {
 	})
 	const importing = "package main\n\nimport (\n\t\"context\"\n\n\t\"github.com/witwave-ai/witself/internal/localcell\"\n)\n\nvar _ context.Context\n\n"
 	const call = importing + "func run(ctx context.Context, cell *localcell.Cell) error { return cell.Checkpoint(ctx, localcell.CheckpointOptions{}) }\n"
+	t.Run("dark-copy", func(t *testing.T) {
+		const probe = "cmd/witself/copy_probe.go"
+		const value = "\nvar copyProbe = (*localcell.Cell).reserveAndCopyDrillLocked\n"
+		keys := checkpointReleasedCaller(map[string]string{adapter: sources[adapter] + value})
+		drillAssert(t, slices.Contains(keys, "drill_sequence_caller:"+adapter), "the command adapter could reach the dark copy sequence")
+		const directive = "package main\n//go:linkname copyProbe github.com/witwave-ai/witself/internal/localcell.(*Cell).reserveAndCopyDrillLocked\n"
+		keys = checkpointReleasedCaller(map[string]string{adapter: sources[adapter], probe: directive})
+		drillAssert(t, slices.Contains(keys, "drill_sequence_linkname:"+probe), "a command linkname could reach the dark copy sequence")
+	})
 	const fixture = "cmd/witself-fixture/main.go"
 	rows := []struct {
 		name  string

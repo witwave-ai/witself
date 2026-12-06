@@ -605,6 +605,9 @@ func TestDrillRecordSourceContract(t *testing.T) {
 			s["drill_storage.go"] += "\nfunc drillStorageProbe() { _ = drillAdvance }"
 		}},
 		{"reserve_forbidden_reference", "references", func(s map[string]string) { s["drill_reserve.go"] += "\nfunc drillReserveProbe() { _ = drillAdvance }" }},
+		{"sequence_cannot_resume", "references", func(s map[string]string) {
+			s[drillSequenceFile] = strings.Replace(s[drillSequenceFile], "closeErr := s.close()", "_ = drillResume\n\tcloseErr := s.close()", 1)
+		}},
 		{"uncalled_goroutine", "statements", func(s map[string]string) {
 			s["drill_record.go"] += "\nfunc drillProbe() { _ = func() { go drillOther() } }; func drillOther() {}"
 		}},

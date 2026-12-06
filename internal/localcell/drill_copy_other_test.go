@@ -68,3 +68,19 @@ func TestDrillCopyRunOther(t *testing.T) {
 	drillCopyRefusal(t, err, "unsupported_fs")
 	drillAssert(t, reflect.DeepEqual(before, drillCopyTestTree(t, root)), "unsupported run changed its fixture")
 }
+
+func TestDrillCopyOther(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	drillAssert(t, err == nil, "unsupported sequence fixture root open failed")
+	t.Cleanup(func() { _ = root.Close() })
+	drillAssert(t, root.WriteFile("kept", []byte("fixture"), 0o600) == nil, "unsupported sequence fixture setup failed")
+	before := drillCopyTestTree(t, root)
+	c := &Cell{cfg: Config{Root: dir}}
+	id, result, err := c.reserveAndCopyDrillLocked(t.Context(), nil, "", "", 0)
+	drillAssert(t, id == "", "unsupported sequence returned a drill")
+	drillAssert(t, result == "", "unsupported sequence returned a result")
+	drillCopyRefusal(t, err, "unsupported_fs")
+	drillAssert(t, reflect.DeepEqual(before, drillCopyTestTree(t, root)), "unsupported sequence changed its fixture")
+	t.Log("copy refused before writes")
+}
