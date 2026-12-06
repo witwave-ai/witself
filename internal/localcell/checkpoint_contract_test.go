@@ -1563,6 +1563,13 @@ func checkpointSourceContract(sources map[string]string) []string {
 	storageOpenRoots, storageCalls, storageProcs := 0, map[ast.Node]string{}, []string(nil)
 	reserveOpenRoots, reserveFuns := 0, map[ast.Node]bool{}
 	reserveSteps := []string(nil)
+	syncSeams := map[string]string{"drillCopyWriterSync": drillTransferFile, "drillCopyRecordSync": drillCopyRecordFile}
+	syncNames, syncDefaults := map[string]*ast.Ident{}, map[string]*ast.SelectorExpr{}
+	for seam, name := range syncSeams {
+		if file := parsed[name]; file != nil {
+			syncNames[name], syncDefaults[name] = checkpointDrillSyncDefault(file, seam)
+		}
+	}
 	for name, file := range parsed {
 		checkpointFile := slices.Contains(checkpointFiles, name)
 		values, read := checkpointAssignments(file), map[ast.Node]bool{}
@@ -1595,9 +1602,16 @@ func checkpointSourceContract(sources map[string]string) []string {
 				read[argument] = true
 			}
 		}
+		syncCallees, syncCalls := map[*ast.Ident]int{}, map[string]int{}
 		ast.Inspect(file, func(node ast.Node) bool {
 			if selector, ok := node.(*ast.SelectorExpr); ok {
 				selectorNames[selector.Sel] = true
+			}
+			if call, ok := node.(*ast.CallExpr); ok {
+				if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && syncSeams[id.Name] != "" {
+					syncCalls[id.Name]++
+					syncCallees[id] = syncCalls[id.Name]
+				}
 			}
 			if call, ok := node.(*ast.CallExpr); ok && len(call.Args) == 3 && types.ExprString(call.Args[1]) == "os.O_RDONLY" {
 				readOnlyOpens[call], readOnlyOpens[call.Fun] = true, true
@@ -1650,6 +1664,17 @@ func checkpointSourceContract(sources map[string]string) []string {
 					listedUninitialized = len(value.Values) == 0
 				}
 				if identifier, ok := node.(*ast.Ident); ok {
+					if origin := syncSeams[identifier.Name]; origin != "" {
+						key := "drill_copy_reference:" + name + ":" + identifier.Name
+						// The ordered transfer grants also require the original calls to exist.
+						if call := syncCallees[identifier]; call != 0 {
+							if name != origin || call > 1 {
+								failures[key] = true
+							}
+						} else if identifier != syncNames[name] {
+							failures[key] = true
+						}
+					}
 					if origin := drillSequenceDark[identifier.Name]; origin != "" && !sequencePins[node] && (name != origin || identifier != declarationName) {
 						key := "drill_copy_reference:"
 						if identifier.Name == "reserveDrillLocked" {
@@ -2020,12 +2045,11 @@ func checkpointSourceContract(sources map[string]string) []string {
 	failures["drill_transfer_support"] = strings.Count(strings.ReplaceAll(sources[drillTransferFile], "\r\n", "\n"), drillCopySupportedGate) != 1
 	checkpointDrillCopyContract(parsed, sources, failures)
 	checkpointDrillCopySeamContract(parsed, failures)
-	seamDefaults := map[string]string{drillTransferFile: "drillCopyWriterSync", drillCopyRecordFile: "drillCopyRecordSync"}
 	for _, name := range []string{drillTransferFile, drillCopyRecordFile, drillSequenceFile} {
 		if parsed[name] == nil {
 			continue
 		}
-		defaultSync := checkpointDrillSyncDefault(parsed[name], seamDefaults[name])
+		defaultSync := syncDefaults[name]
 		for node := range ast.Preorder(parsed[name]) {
 			if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "Sync" && selector != defaultSync {
 				failures["drill_transfer_sync:"+name] = true
@@ -2045,9 +2069,9 @@ func checkpointSourceContract(sources map[string]string) []string {
 	return result
 }
 
-// This is the selector in the top-level variable initializer. A reference
-// with the same spelling elsewhere still bypasses the seam.
-func checkpointDrillSyncDefault(file *ast.File, seam string) *ast.SelectorExpr {
+// Return the top-level seam declaration name and its default selector.
+// The same spelling elsewhere does not admit a reference.
+func checkpointDrillSyncDefault(file *ast.File, seam string) (*ast.Ident, *ast.SelectorExpr) {
 	for _, decl := range file.Decls {
 		group, ok := decl.(*ast.GenDecl)
 		if !ok || group.Tok != token.VAR {
@@ -2058,12 +2082,12 @@ func checkpointDrillSyncDefault(file *ast.File, seam string) *ast.SelectorExpr {
 			for i, name := range value.Names {
 				if name.Name == seam && i < len(value.Values) {
 					selector, _ := ast.Unparen(value.Values[i]).(*ast.SelectorExpr)
-					return selector
+					return name, selector
 				}
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func TestCheckpointSourceContract(t *testing.T) {
@@ -2097,6 +2121,8 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const sequenceClose = "closeErr := s.close()"
 	const sequenceGuard = "if err != nil {\n\t\treturn drillID, \"\", err\n\t}\n\tresult, err := " + drillSequenceCopy
 	const transferDigest = "\tif hex.EncodeToString(digest[:]) != entry.SHA256 {\n\t\treturn drillCopyFailure(ctx, nil, \"source_changed\")"
+	const writerSync = "if err := drillCopyWriterSync(writer); err != nil {"
+	const recordSync = "if err := drillCopyRecordSync(staged); err != nil {"
 	mutations := []mutation{
 		{"sequence_reserve_extra", drillSequenceFile, sequenceTail, "_, _ = " + drillSequenceReserve + "\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
 		{"sequence_reserve_value", drillSequenceFile, sequenceTail, "_ = c.reserveDrillLocked\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
@@ -2115,9 +2141,21 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"transfer_direct_sync", drillTransferFile, transferDigest, "\t_ = writer.Sync()\n" + transferDigest, "drill_transfer_sync:" + drillTransferFile},
 		{"transfer_sync_value", drillTransferFile, transferDigest, "\tflush := writer.Sync\n\t_ = flush()\n" + transferDigest, "drill_transfer_sync:" + drillTransferFile},
 		{"transfer_sync_expression", drillTransferFile, transferDigest, "\tflush := (*os.File).Sync\n\t_ = flush(writer)\n" + transferDigest, "drill_transfer_sync:" + drillTransferFile},
-		{"record_direct_sync", drillCopyRecordFile, "if err := drillCopyRecordSync(staged); err != nil {",
-			"_ = staged.Sync()\n\tif err := drillCopyRecordSync(staged); err != nil {", "drill_transfer_sync:" + drillCopyRecordFile},
+		{"record_direct_sync", drillCopyRecordFile, recordSync, "_ = staged.Sync()\n\t" + recordSync, "drill_transfer_sync:" + drillCopyRecordFile},
 		{"sequence_direct_sync", drillSequenceFile, sequenceClose, "_ = s.recordFile.Sync()\n\t" + sequenceClose, "drill_transfer_sync:" + drillSequenceFile},
+		{"transfer_seam_value", drillTransferFile, writerSync, "flush := drillCopyWriterSync\n\tif err := flush(writer); err != nil {",
+			"drill_copy_reference:" + drillTransferFile + ":drillCopyWriterSync"},
+		{"record_seam_value", drillCopyRecordFile, recordSync, "flush := drillCopyRecordSync\n\tif err := flush(staged); err != nil {",
+			"drill_copy_reference:" + drillCopyRecordFile + ":drillCopyRecordSync"},
+		{"transfer_seam_outside", "checkpoint.go", tail, "var copyProbe = drillCopyWriterSync\n" + tail, "drill_copy_reference:checkpoint.go:drillCopyWriterSync"},
+		{"record_seam_outside", "checkpoint.go", tail, "var copyProbe = drillCopyRecordSync\n" + tail, "drill_copy_reference:checkpoint.go:drillCopyRecordSync"},
+		{"transfer_seam_extra", drillTransferFile, writerSync, "_ = drillCopyWriterSync(writer)\n\t" + writerSync,
+			"drill_copy_reference:" + drillTransferFile + ":drillCopyWriterSync"},
+		// The original call stays and the file is the seam's own.
+		{"transfer_seam_kept", drillTransferFile, writerSync, "_ = drillCopyWriterSync\n\t" + writerSync,
+			"drill_copy_reference:" + drillTransferFile + ":drillCopyWriterSync"},
+		{"record_seam_captured", drillCopyRecordFile, "func drillCopySameName(", "var copyProbe = drillCopyRecordSync\n\nfunc drillCopySameName(",
+			"drill_copy_reference:" + drillCopyRecordFile + ":drillCopyRecordSync"},
 		{"transfer_writer_sync_reassigned", drillTransferFile, "buffer := make([]byte, 128<<10)", "drillCopyWriterSync = func(*os.File) error { return nil }\n\tbuffer := make([]byte, 128<<10)", "drill_transfer_seam_assign:drill_copy.go:drillCopyWriterSync"},
 		{"transfer_record_sync_reassigned", drillCopyRecordFile, "next, err := drillAdvance(s.record, s.op, nextState)", "drillCopyRecordSync = func(*os.File) error { return nil }\n\tnext, err := drillAdvance(s.record, s.op, nextState)", "drill_transfer_seam_assign:drill_copy_record.go:drillCopyRecordSync"},
 		{"transfer_seam_set_nil", "checkpoint.go", tail, "func copySeamProbe() { drillCopyReadAt = nil }\n\n" + tail, "drill_transfer_seam_assign:checkpoint.go:drillCopyReadAt"},

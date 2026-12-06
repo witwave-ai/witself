@@ -13,13 +13,14 @@ import (
 )
 
 func TestDrillCopyDescriptors(t *testing.T) {
-	for _, name := range []string{"success", "cut_after_copied", "reservation_refused"} {
+	for _, name := range []string{"success", "cut_after_copied", "ended_after_copy", "reservation_refused"} {
 		t.Run(name, func(t *testing.T) {
 			r, root := drillSequenceStart(t)
 			owned := drillSequenceOwnership(t, r.lock)
 			before := drillSequenceTree(t, root)
 			fds := drillCopyAdmissionDescriptors(t, r.c.cfg.Root, true)
 			ctx, allowance := r.ctx, r.allowance
+			var lastRead *drillSequenceReadContext
 			switch name {
 			case "success":
 			case "cut_after_copied":
@@ -27,10 +28,24 @@ func TestDrillCopyDescriptors(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				defer cancel()
 				r.on["copy_copied"] = cancel
+			case "ended_after_copy":
+				operation, cancel := context.WithCancel(ctx)
+				defer cancel()
+				lastRead = &drillSequenceReadContext{Context: operation, cancel: cancel, endAt: 3}
+				ctx = lastRead
+				sync := drillRootSync
+				drillCopySeam(t, &drillRootSync, func(root *os.Root) error {
+					err := sync(root)
+					if r.stages["copy_record_renamed"] == 2 {
+						drillAssert(t, err == nil, "verified publication fixture directory sync failed")
+						lastRead.armed = true
+					}
+					return err
+				})
 			case "reservation_refused":
 				allowance = 0
 			default:
-				t.Fatal("descriptor row is unknown")
+				drillAssert(t, false, "descriptor row is unknown")
 			}
 			id, result, err := r.c.reserveAndCopyDrillLocked(ctx, r.lock, r.id, r.operation, allowance)
 			switch name {
@@ -40,6 +55,11 @@ func TestDrillCopyDescriptors(t *testing.T) {
 			case "cut_after_copied":
 				drillSequenceDurable(t, r, root, before, "copied", "", -1, false)
 				drillSequenceRefused(t, id, result, err, "cancelled")
+			case "ended_after_copy":
+				drillSequenceDurable(t, r, root, before, "verified", "", -1, false)
+				drillAssert(t, lastRead.armed, "last read fixture did not reach verified directory sync")
+				drillSequenceRefused(t, id, result, err, "cancelled")
+				drillAssert(t, lastRead.reads == lastRead.endAt, "last read fixture ended at the wrong context read")
 			case "reservation_refused":
 				drillAssert(t, maps.Equal(before, drillSequenceTree(t, root)), "descriptor reservation refusal changed recovery")
 				drillAssert(t, id == "", "descriptor reservation refusal returned an identifier")
@@ -47,15 +67,21 @@ func TestDrillCopyDescriptors(t *testing.T) {
 				drillStorageReason(t, err, "allowance_invalid", "descriptor reservation refusal changed its error")
 				drillAssert(t, len(r.stages) == 0, "descriptor reservation refusal reached a stage")
 			default:
-				t.Fatal("descriptor row is unknown")
+				drillAssert(t, false, "descriptor row is unknown")
 			}
 			owned()
+			if name == "ended_after_copy" {
+				after := drillCopyAdmissionDescriptors(t, r.c.cfg.Root, false)
+				drillAssert(t, fds == after, "ended copy did not balance held descriptors")
+				return
+			}
 			drillCopyAdmissionCheckDescriptors(t, r.c.cfg.Root, fds, "fresh copy did not balance held descriptors")
 		})
 	}
 }
 
 func TestDrillCopyCloseFailure(t *testing.T) {
+	const closeFailurePanic = "close fault left the descriptor unsafe for later tests"
 	for _, row := range []struct{ name, reason string }{{"published", "copy_io"}, {"replaced", "record_publish"}} {
 		t.Run(row.name, func(t *testing.T) {
 			r, root := drillSequenceStart(t)
@@ -64,7 +90,7 @@ func TestDrillCopyCloseFailure(t *testing.T) {
 			fds := drillCopyAdmissionDescriptors(t, r.c.cfg.Root, true)
 			name := path.Join(drillSequenceID, drillRootRecordName)
 			var replaced unix.Stat_t
-			var sampled, closed bool
+			var sampled, attempted bool
 			r.stages = drillRootStages(r.c, func(stage string, count int) {
 				if row.name == "replaced" && stage == "copy_record_staged" && count == 2 {
 					replaced = drillSequenceRecordIdentity(t, root, name)
@@ -88,12 +114,17 @@ func TestDrillCopyCloseFailure(t *testing.T) {
 				default:
 					t.Fatal("close fault row is unknown")
 				}
-				drillSequenceCloseRecordFD(t, target)
-				closed = true
+				drillSequenceCloseRecordFD(t, target, &attempted)
 				return nil
 			})
+			// A failed leaf can strand a file object whose finalizer owns the closed number.
+			t.Cleanup(func() {
+				if attempted && t.Failed() {
+					panic(closeFailurePanic)
+				}
+			})
 			id, result, err := r.c.reserveAndCopyDrillLocked(r.ctx, r.lock, r.id, r.operation, r.allowance)
-			drillAssert(t, closed, "close fault fixture did not close the identified descriptor")
+			drillAssert(t, attempted, "close fault fixture did not close the identified descriptor")
 			drillSequenceDurable(t, r, root, before, "verified", "", -1, false)
 			owned()
 			drillCopyAdmissionCheckDescriptors(t, r.c.cfg.Root, fds, "close fault did not balance held descriptors")
@@ -113,7 +144,7 @@ func drillSequenceRecordIdentity(t *testing.T, root *os.Root, name string) unix.
 	return identity
 }
 
-func drillSequenceCloseRecordFD(t *testing.T, identity unix.Stat_t) {
+func drillSequenceCloseRecordFD(t *testing.T, identity unix.Stat_t, attempted *bool) {
 	t.Helper()
 	entries, err := os.ReadDir("/proc/self/fd")
 	drillAssert(t, err == nil, "close fault fixture could not enumerate held descriptors")
@@ -133,6 +164,7 @@ func drillSequenceCloseRecordFD(t *testing.T, identity unix.Stat_t) {
 		}
 	}
 	drillAssert(t, target >= 0, "close fault fixture did not find the held record descriptor")
+	*attempted = true
 	drillAssert(t, unix.Close(target) == nil, "close fault fixture could not close the matched record descriptor")
 }
 
