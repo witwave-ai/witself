@@ -31,7 +31,7 @@ type checkpointVerifyCase struct {
 	witness   checkpointWitness
 }
 
-func newCheckpointVerifyCase(t *testing.T, selected bool) *checkpointVerifyCase {
+func newCheckpointVerifyCase(t *testing.T, selected bool, prepare ...func(*Cell)) *checkpointVerifyCase {
 	t.Helper()
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())
@@ -40,6 +40,9 @@ func newCheckpointVerifyCase(t *testing.T, selected bool) *checkpointVerifyCase 
 		layout = "selected"
 	}
 	f, _ := checkpointFixture(t, layout, false)
+	for _, plant := range prepare {
+		plant(f.cell)
+	}
 	if f.cell.Checkpoint(t.Context(), checkpointOptions(f)) != nil {
 		t.Fatal("cannot prepare sealed fixture")
 	}

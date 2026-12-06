@@ -36,7 +36,11 @@ type drillReserveRun struct {
 
 func drillReserveStart(t *testing.T) *drillReserveRun {
 	t.Helper()
-	v := newCheckpointVerifyCase(t, false)
+	return drillReserveStartWith(t, newCheckpointVerifyCase(t, false))
+}
+
+func drillReserveStartWith(t *testing.T, v *checkpointVerifyCase) *drillReserveRun {
+	t.Helper()
 	_, err := drillStorageOpened(t, v.c.recoveryDir())
 	drillAssert(t, err == nil, map[bool]string{false: "the reservation rows need an ext4 temporary directory",
 		true: "the reservation rows need an NTFS temporary directory"}[runtime.GOOS == "windows"])
