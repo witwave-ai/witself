@@ -70,27 +70,46 @@ func TestDrillCopyDescriptors(t *testing.T) {
 				drillAssert(t, false, "descriptor row is unknown")
 			}
 			owned()
+			message := "fresh copy did not balance held descriptors"
 			if name == "ended_after_copy" {
-				after := drillCopyAdmissionDescriptors(t, r.c.cfg.Root, false)
-				drillAssert(t, fds == after, "ended copy did not balance held descriptors")
-				return
+				message = "ended copy did not balance held descriptors"
 			}
-			drillCopyAdmissionCheckDescriptors(t, r.c.cfg.Root, fds, "fresh copy did not balance held descriptors")
+			drillCopyAdmissionCheckDescriptors(t, r.c.cfg.Root, fds, message)
 		})
 	}
 }
 
 func TestDrillCopyCloseFailure(t *testing.T) {
 	const closeFailurePanic = "close fault left the descriptor unsafe for later tests"
-	for _, row := range []struct{ name, reason string }{{"published", "copy_io"}, {"replaced", "record_publish"}} {
+	for _, row := range []struct{ name, reason string }{
+		{"published", "copy_io"},
+		{"replaced", "record_publish"},
+		{"published_ended", "copy_io"},
+	} {
 		t.Run(row.name, func(t *testing.T) {
+			var attempted bool
+			// A failed or skipped leaf can strand a file object whose finalizer owns the closed number.
+			// Registered first, so it runs last: no later cleanup can end the leaf and drop the panic.
+			t.Cleanup(func() {
+				if attempted && (t.Failed() || t.Skipped()) {
+					panic(closeFailurePanic)
+				}
+			})
 			r, root := drillSequenceStart(t)
 			owned := drillSequenceOwnership(t, r.lock)
 			before := drillSequenceTree(t, root)
 			fds := drillCopyAdmissionDescriptors(t, r.c.cfg.Root, true)
 			name := path.Join(drillSequenceID, drillRootRecordName)
+			ctx := r.ctx
+			var lastRead drillSequenceReadContext
+			if row.name == "published_ended" {
+				operation, cancel := context.WithCancel(ctx)
+				defer cancel()
+				lastRead = drillSequenceReadContext{Context: operation, cancel: cancel, endAt: 3}
+				ctx = &lastRead
+			}
 			var replaced unix.Stat_t
-			var sampled, attempted bool
+			var sampled bool
 			r.stages = drillRootStages(r.c, func(stage string, count int) {
 				if row.name == "replaced" && stage == "copy_record_staged" && count == 2 {
 					replaced = drillSequenceRecordIdentity(t, root, name)
@@ -106,7 +125,7 @@ func TestDrillCopyCloseFailure(t *testing.T) {
 				drillAssert(t, err == nil, "close fault fixture could not sync the verified publication")
 				var target unix.Stat_t
 				switch row.name {
-				case "published":
+				case "published", "published_ended":
 					target = drillSequenceRecordIdentity(t, root, name)
 				case "replaced":
 					drillAssert(t, sampled, "close fault fixture did not inspect the replaced record before rename")
@@ -114,17 +133,17 @@ func TestDrillCopyCloseFailure(t *testing.T) {
 				default:
 					t.Fatal("close fault row is unknown")
 				}
+				if row.name == "published_ended" {
+					lastRead.armed = true
+				}
 				drillSequenceCloseRecordFD(t, target, &attempted)
 				return nil
 			})
-			// A failed leaf can strand a file object whose finalizer owns the closed number.
-			t.Cleanup(func() {
-				if attempted && t.Failed() {
-					panic(closeFailurePanic)
-				}
-			})
-			id, result, err := r.c.reserveAndCopyDrillLocked(r.ctx, r.lock, r.id, r.operation, r.allowance)
+			id, result, err := r.c.reserveAndCopyDrillLocked(ctx, r.lock, r.id, r.operation, r.allowance)
 			drillAssert(t, attempted, "close fault fixture did not close the identified descriptor")
+			if row.name == "published_ended" {
+				drillAssert(t, lastRead.armed, "close fault fixture did not arm the last context read")
+			}
 			drillSequenceDurable(t, r, root, before, "verified", "", -1, false)
 			owned()
 			drillCopyAdmissionCheckDescriptors(t, r.c.cfg.Root, fds, "close fault did not balance held descriptors")
