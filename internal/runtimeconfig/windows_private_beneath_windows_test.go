@@ -4,6 +4,7 @@ package runtimeconfig
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -37,8 +38,17 @@ func TestWindowsPrivateBeneath(t *testing.T) {
 		before, err := writer.Stat()
 		beneathWriterAssert(t, err == nil, "existing private writer stat failed")
 		beneathWriterAssert(t, before.Size() == 2, "existing private writer changed fixture length")
-		_, err = writer.WriteAt([]byte("z"), 1)
+		n, err := writer.WriteAt([]byte("z"), 1)
 		beneathWriterAssert(t, err == nil, "existing private writer lacks positional write access")
+		beneathWriterAssert(t, n == 1, "existing private writer positional write was short")
+		beneathWriterAssert(t, writer.Close() == nil, "existing private writer close failed")
+		reader, err := WindowsPrivateBeneath(root, "slot", false, false)
+		defer beneathClose(reader)
+		beneathWriterAssert(t, err == nil, "positional write read-back open failed")
+		beneathWriterAssert(t, reader != nil, "positional write read-back returned no handle")
+		data, err := io.ReadAll(io.LimitReader(reader, 3))
+		beneathWriterAssert(t, err == nil, "positional write read-back failed")
+		beneathWriterAssert(t, string(data) == "az", "existing private writer did not overwrite at the requested offset")
 		t.Log("existing private writer verified")
 	})
 	t.Run("created", func(t *testing.T) {

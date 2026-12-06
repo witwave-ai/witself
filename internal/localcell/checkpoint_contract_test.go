@@ -917,6 +917,8 @@ const drillCopyDeviceGate = `if !ok || !drillCopySameDevice(stat, &parent) {
 			return unix.EXDEV
 		}`
 
+const drillCopyWindowsWrite = "if write {\n\treturn runtimeconfig.WindowsPrivateBeneathWriter(root, name)\n}"
+
 func checkpointDrillCopyContract(parsed map[string]*ast.File, sources map[string]string, failures map[string]bool) {
 	for name, owners := range drillCopyCalls {
 		source, file := strings.ReplaceAll(sources[name], "\r\n", "\n"), parsed[name]
@@ -983,6 +985,16 @@ func checkpointDrillCopyContract(parsed map[string]*ast.File, sources map[string
 				failures["drill_copy_linux_links"] = !strings.Contains(body, " == nil && st.Nlink == 1\n}")
 			case "drill_copy_windows.go:drillCopyOpen":
 				failures["drill_copy_windows_parent"] = names["root"] != 2 || names["name"] != 2
+				writes := 0
+				for _, stmt := range function.Body.List {
+					if guard, ok := stmt.(*ast.IfStmt); ok {
+						var printed strings.Builder
+						if printer.Fprint(&printed, token.NewFileSet(), guard) == nil && printed.String() == drillCopyWindowsWrite {
+							writes++
+						}
+					}
+				}
+				failures["drill_copy_windows_write"] = writes != 1
 			case "drill_copy_windows.go:drillCopySingleLink":
 				failures["drill_copy_windows_links"] = !strings.Contains(body, " == nil && info.NumberOfLinks == 1\n}")
 			case "drill_copy_other.go:drillCopyOpen":
@@ -1987,6 +1999,9 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"drill_copy_parent", "drill_copy_linux.go", "var parent unix.Stat_t", "dir = -1\n\t\tvar parent unix.Stat_t", "drill_copy_parent"},
 		{"drill_copy_value", "drill_copy_linux.go", "a, err := anchor.Stat()", "statAnchor := anchor.Stat\n\t\ta, err := statAnchor()", "drill_copy_value:drill_copy_linux.go:anchor.Stat"},
 		{"drill_copy_wrong_owner", "drill_copy_windows.go", "var info windows.ByHandleFileInformation", "_, _ = runtimeconfig.WindowsPrivateBeneathWriter(nil, \"slot\")\n\tvar info windows.ByHandleFileInformation", "drill_copy_call:drill_copy_windows.go:drillCopySingleLink:runtimeconfig.WindowsPrivateBeneathWriter(nil, \"slot\")"},
+		{"drill_copy_windows_write", "drill_copy_windows.go",
+			"\tif write {\n\t\treturn runtimeconfig.WindowsPrivateBeneathWriter(root, name)\n\t}",
+			"\tif write {\n\t\tif f, err := runtimeconfig.WindowsPrivateBeneathWriter(root, name); err == nil {\n\t\t\treturn f, nil\n\t\t}\n\t}", "drill_copy_windows_write"},
 		{"drill_copy_windows_links", "drill_copy_windows.go", "info.NumberOfLinks == 1", "info.NumberOfLinks >= 1", "drill_copy_windows_links"},
 		{"drill_reserve_mutating", "drill_reserve_linux.go", reserveTail, "func drillReserveProbe(r *os.Root) { _ = r.Remove(\"x\") }\n\n" + reserveTail, "checkpoint_mutating_method:drill_reserve_linux.go:r.Remove"},
 		{"drill_reserve_second_create", "drill_reserve_linux.go", reserveTail, "func drillReserveProbe(dir int, last string) { _, _ = " + createCall + " }\n\n" + reserveTail,
@@ -2252,6 +2267,13 @@ func TestCheckpointSourceContract(t *testing.T) {
 			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				input[row.file] = strings.ReplaceAll(strings.Replace(source, row.before, row.after, 1), "\n", ending)
+				if row.name == "drill_copy_windows_write" {
+					// A writer refusal falling through to a reader changes only this guard.
+					if failures := checkpointSourceContract(input); !slices.Equal(failures, []string{row.want}) {
+						t.Errorf("checkpoint writer branch contract (%q endings) reported %v, want only %s", ending, failures, row.want)
+					}
+					continue
+				}
 				if failures := checkpointSourceContract(input); !slices.Contains(failures, row.want) {
 					t.Errorf("checkpoint contract (%q endings) reported %v, want %s", ending, failures, row.want)
 				}
