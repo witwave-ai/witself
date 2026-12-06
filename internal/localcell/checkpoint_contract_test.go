@@ -795,6 +795,11 @@ func drillCopySequencePins(file *ast.File, failures map[string]bool) map[ast.Nod
 			if runErr != nil { return "", runErr } if closeErr != nil { return "", drillCopyError{reason: "copy_io"} }
 			if err := ctx.Err(); err != nil { return "", drillCopyCancelled(err) } return result, nil }`,
 	}
+	signatures := map[string]string{
+		"reserveAndCopyDrillLocked":    "func(ctx context.Context, lock *operationLock, checkpointID, op string, allowance uint64) (string, checkpointVerifyResult, error)",
+		"reserveAndCopyDrillOperation": "func(ctx context.Context, checkpointID, op string, allowance uint64) (string, checkpointVerifyResult, error)",
+		"copyReservedDrillLocked":      "func(ctx context.Context, drillID, checkpointID, op string, allowance uint64) (checkpointVerifyResult, error)",
+	}
 	grants := map[string][]string{
 		"reserveAndCopyDrillLocked":    {drillSequenceOwner},
 		"reserveAndCopyDrillOperation": {drillSequenceReserve, drillSequenceCopy},
@@ -812,6 +817,7 @@ func drillCopySequencePins(file *ast.File, failures map[string]bool) map[ast.Nod
 			continue
 		}
 		owner := fn.Name.Name
+		failures["drill_sequence_signature:"+owner] = types.ExprString(fn.Type) != signatures[owner]
 		var body bytes.Buffer
 		_ = printer.Fprint(&body, token.NewFileSet(), fn.Body)
 		failures["drill_sequence_flow:"+owner] = updateReceiverName(fn) != "Cell" ||
@@ -2014,15 +2020,15 @@ func checkpointSourceContract(sources map[string]string) []string {
 	failures["drill_transfer_support"] = strings.Count(strings.ReplaceAll(sources[drillTransferFile], "\r\n", "\n"), drillCopySupportedGate) != 1
 	checkpointDrillCopyContract(parsed, sources, failures)
 	checkpointDrillCopySeamContract(parsed, failures)
+	seamDefaults := map[string]string{drillTransferFile: "drillCopyWriterSync", drillCopyRecordFile: "drillCopyRecordSync"}
 	for _, name := range []string{drillTransferFile, drillCopyRecordFile, drillSequenceFile} {
 		if parsed[name] == nil {
 			continue
 		}
+		defaultSync := checkpointDrillSyncDefault(parsed[name], seamDefaults[name])
 		for node := range ast.Preorder(parsed[name]) {
-			if call, ok := node.(*ast.CallExpr); ok {
-				if selector, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok && selector.Sel.Name == "Sync" {
-					failures["drill_transfer_sync:"+name] = true
-				}
+			if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "Sync" && selector != defaultSync {
+				failures["drill_transfer_sync:"+name] = true
 			}
 		}
 	}
@@ -2037,6 +2043,27 @@ func checkpointSourceContract(sources map[string]string) []string {
 	}
 	slices.Sort(result)
 	return result
+}
+
+// This is the selector in the top-level variable initializer. A reference
+// with the same spelling elsewhere still bypasses the seam.
+func checkpointDrillSyncDefault(file *ast.File, seam string) *ast.SelectorExpr {
+	for _, decl := range file.Decls {
+		group, ok := decl.(*ast.GenDecl)
+		if !ok || group.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range group.Specs {
+			value := spec.(*ast.ValueSpec)
+			for i, name := range value.Names {
+				if name.Name == seam && i < len(value.Values) {
+					selector, _ := ast.Unparen(value.Values[i]).(*ast.SelectorExpr)
+					return selector
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func TestCheckpointSourceContract(t *testing.T) {
@@ -2069,6 +2096,7 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const sequenceTail = "return drillID, result, err"
 	const sequenceClose = "closeErr := s.close()"
 	const sequenceGuard = "if err != nil {\n\t\treturn drillID, \"\", err\n\t}\n\tresult, err := " + drillSequenceCopy
+	const transferDigest = "\tif hex.EncodeToString(digest[:]) != entry.SHA256 {\n\t\treturn drillCopyFailure(ctx, nil, \"source_changed\")"
 	mutations := []mutation{
 		{"sequence_reserve_extra", drillSequenceFile, sequenceTail, "_, _ = " + drillSequenceReserve + "\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
 		{"sequence_reserve_value", drillSequenceFile, sequenceTail, "_ = c.reserveDrillLocked\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
@@ -2079,12 +2107,14 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"sequence_run_value", drillSequenceFile, sequenceClose, "_ = c.runDrillCopy\n\t" + sequenceClose, "drill_copy_reference:" + drillSequenceFile + ":runDrillCopy"},
 		{"sequence_run_outside", "checkpoint.go", tail, "var copyProbe = (*Cell).runDrillCopy\n" + tail, "drill_copy_reference:checkpoint.go:runDrillCopy"},
 		{"sequence_state_reused", drillSequenceFile, sequenceClose, sequenceClose + "\n\t_ = s.recordFile", "drill_sequence_flow:copyReservedDrillLocked"},
+		{"sequence_result_named", drillSequenceFile, "(checkpointVerifyResult, error) {", "(proof checkpointVerifyResult, refusal error) {", "drill_sequence_signature:copyReservedDrillLocked"},
 		{"sequence_copy_before_guard", drillSequenceFile, sequenceGuard,
 			"result, _ := " + drillSequenceCopy + "\n\tif err != nil {\n\t\treturn drillID, \"\", err\n\t}", "drill_sequence_flow:reserveAndCopyDrillOperation"},
 		{"sequence_copy_value", drillSequenceFile, sequenceTail, "_ = c.copyReservedDrillLocked\n\t" + sequenceTail, "drill_copy_reference:" + drillSequenceFile + ":copyReservedDrillLocked"},
 		{"sequence_entry_outside", "checkpoint.go", tail, "var copyProbe = (*Cell).reserveAndCopyDrillLocked\n" + tail, "drill_copy_reference:checkpoint.go:reserveAndCopyDrillLocked"},
-		{"transfer_direct_sync", drillTransferFile, "\tif hex.EncodeToString(digest[:]) != entry.SHA256 {\n\t\treturn drillCopyFailure(ctx, nil, \"source_changed\")",
-			"\t_ = writer.Sync()\n\tif hex.EncodeToString(digest[:]) != entry.SHA256 {\n\t\treturn drillCopyFailure(ctx, nil, \"source_changed\")", "drill_transfer_sync:" + drillTransferFile},
+		{"transfer_direct_sync", drillTransferFile, transferDigest, "\t_ = writer.Sync()\n" + transferDigest, "drill_transfer_sync:" + drillTransferFile},
+		{"transfer_sync_value", drillTransferFile, transferDigest, "\tflush := writer.Sync\n\t_ = flush()\n" + transferDigest, "drill_transfer_sync:" + drillTransferFile},
+		{"transfer_sync_expression", drillTransferFile, transferDigest, "\tflush := (*os.File).Sync\n\t_ = flush(writer)\n" + transferDigest, "drill_transfer_sync:" + drillTransferFile},
 		{"record_direct_sync", drillCopyRecordFile, "if err := drillCopyRecordSync(staged); err != nil {",
 			"_ = staged.Sync()\n\tif err := drillCopyRecordSync(staged); err != nil {", "drill_transfer_sync:" + drillCopyRecordFile},
 		{"sequence_direct_sync", drillSequenceFile, sequenceClose, "_ = s.recordFile.Sync()\n\t" + sequenceClose, "drill_transfer_sync:" + drillSequenceFile},

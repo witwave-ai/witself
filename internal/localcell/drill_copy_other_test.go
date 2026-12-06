@@ -80,6 +80,7 @@ func TestDrillCopyOther(t *testing.T) {
 	id, result, err := c.reserveAndCopyDrillLocked(t.Context(), nil, "", "", 0)
 	drillAssert(t, id == "", "unsupported sequence returned a drill")
 	drillAssert(t, result == "", "unsupported sequence returned a result")
+	drillAssert(t, errors.Unwrap(err) == nil, "unsupported sequence refusal retained a cause")
 	drillCopyRefusal(t, err, "unsupported_fs")
 	drillAssert(t, reflect.DeepEqual(before, drillCopyTestTree(t, root)), "unsupported sequence changed its fixture")
 	t.Log("copy refused before writes")

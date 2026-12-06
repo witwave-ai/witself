@@ -31,6 +31,17 @@ var drillSequenceCuts = map[string]drillSequenceCut{
 	"verified_pending": {"verified_pending", "copied", "verified", -1, false},
 }
 
+func drillSequenceRecord(t *testing.T, r *drillReserveRun, state string) string {
+	t.Helper()
+	w := r.witness
+	expect := drillRecord{Format: drillFormat, DrillID: drillSequenceID, OperationID: r.operation, State: state,
+		Binding: drillBinding{InstallationID: w.InstallationID, CheckpointID: r.id, InventorySHA256: w.InventorySHA256,
+			LayoutVersion: w.LayoutVersion, PrincipalLayoutVersion: w.PrincipalLayoutVersion, SchemaVersion: w.SchemaVersion, PostgresMajor: w.PostgresMajor}}
+	data, err := json.Marshal(expect)
+	drillAssert(t, err == nil, "copy durable record expectation did not encode")
+	return string(data)
+}
+
 func drillSequenceDurable(t *testing.T, r *drillReserveRun, root *os.Root, before map[string]retainedEntry, published, pending string, written int, partial bool) {
 	t.Helper()
 	after := drillSequenceTree(t, root)
@@ -50,13 +61,7 @@ func drillSequenceDurable(t *testing.T, r *drillReserveRun, root *os.Root, befor
 	checkRecord := func(name, state string) {
 		entry := take(name)
 		drillAssert(t, entry.mode.IsRegular(), "copy durable record has the wrong type")
-		w := r.witness
-		expect := drillRecord{Format: drillFormat, DrillID: drillSequenceID, OperationID: r.operation, State: state,
-			Binding: drillBinding{InstallationID: w.InstallationID, CheckpointID: r.id, InventorySHA256: w.InventorySHA256,
-				LayoutVersion: w.LayoutVersion, PrincipalLayoutVersion: w.PrincipalLayoutVersion, SchemaVersion: w.SchemaVersion, PostgresMajor: w.PostgresMajor}}
-		data, err := json.Marshal(expect)
-		drillAssert(t, err == nil, "copy durable record expectation did not encode")
-		drillAssert(t, entry.data == string(data), "copy durable record was not the expected whole record")
+		drillAssert(t, entry.data == drillSequenceRecord(t, r, state), "copy durable record was not the expected whole record")
 	}
 	checkRecord(drillRootRecordName, published)
 	if pending != "" {
