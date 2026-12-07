@@ -136,7 +136,7 @@ func testDrillStartupFinalCut(t *testing.T) {
 	t.Run("final_context_cut", func(t *testing.T) {
 		r, _ := drillStartupFixture(t, nil, nil)
 		before := checkpointTreeState(t, r.c)
-		handles := drillStartupHandleCount(t, r.c)
+		handles := drillStartupHandles(t, r.c)
 		operation, cancel := context.WithCancel(r.ctx)
 		defer cancel()
 		cuts := 0
@@ -152,7 +152,7 @@ func testDrillStartupFinalCut(t *testing.T) {
 		defer drillStartupClose(t, s)
 		refusal, ok := err.(drillCopyError)
 		drillAssert(t, cuts == 2 && s == nil && ok && refusal.reason == "cancelled" &&
-			errors.Is(err, context.Canceled) && drillStartupHandleCount(t, r.c) == handles,
+			errors.Is(err, context.Canceled) && drillStartupHandles(t, r.c) == handles,
 			"startup did not close its held state after the final operation cut")
 		checkpointUnchanged(t, r.c, before)
 	})

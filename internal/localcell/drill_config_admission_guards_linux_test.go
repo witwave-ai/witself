@@ -13,11 +13,6 @@ func testDrillStartupNativeNames(t *testing.T) {
 	testDrillStartupCanonicalNeighbors(t)
 }
 
-func drillStartupHandleCount(t *testing.T, c *Cell) int {
-	t.Helper()
-	return drillStartupHandles(t, c)
-}
-
 func testDrillStartupPrivacy(t *testing.T) {
 	for _, row := range []struct {
 		name, dir, reason, boundary, failure string

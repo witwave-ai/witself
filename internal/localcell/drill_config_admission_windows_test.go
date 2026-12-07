@@ -5,23 +5,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 func init() { drillStartupWindowsRows = testDrillStartupWindows }
 
 func testDrillStartupNativeNames(*testing.T) {}
-
-func drillStartupHandleCount(t *testing.T, _ *Cell) int {
-	t.Helper()
-	var count uint32
-	err := windows.NtQueryInformationProcess(windows.CurrentProcess(), windows.ProcessHandleCount,
-		unsafe.Pointer(&count), uint32(unsafe.Sizeof(count)), nil)
-	drillAssert(t, err == nil && count > 0, "startup fixture could not count open handles")
-	return int(count)
-}
 
 func testDrillStartupWindows(t *testing.T) {
 	t.Run("windows_alias", func(t *testing.T) {
