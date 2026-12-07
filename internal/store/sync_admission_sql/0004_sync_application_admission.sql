@@ -2718,7 +2718,7 @@ BEGIN
     -- R22: the settlement read from the clock exactly once; staged to
     -- reserved by an UPDATE of the exact row, the reservation of references
     -- (SPEC3:686: {branch,stream,ordinal,settled_at,previous_prefix}; the
-    -- key and the first digest the completion trigger compares, 0004:663-673;
+    -- key and the first digest the completion trigger compares, 0004:680-681;
     -- the staged flag and the proposed decision, SPEC3:707).
     settled := pg_catalog.clock_timestamp();
     UPDATE @app@.sync_writer_capabilities AS b

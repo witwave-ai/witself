@@ -172,13 +172,16 @@ const syncDReserveStreamQuery = `SELECT jsonb_build_array(
 	(SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.account_id, x.operation_id), '[]') FROM sync_receipts x WHERE x.account_id = $1))::text`
 
 // reserveImage is the account's image: the eight relations of the stage and
-// the three stream relations, as one text.
+// the three stream relations, as one text. Both parts are read here and each
+// must hold its relations (A115 B7: an image that is empty or holds one
+// part only compares two wrong images); Helpers/ImageSeesPeerWrites shows
+// that a write of either part changes it.
 func (f syncDBindingFixture) reserveImage(account, fatal string) string {
 	f.t.Helper()
-	var stream string
-	err := f.tx.QueryRowContext(context.Background(), syncDReserveStreamQuery, account).Scan(&stream)
-	syncDAssert(f.t, err == nil, f.text(fatal+": stream image unavailable"))
-	return syncDStageImageText(f.stageImage(account, fatal)) + " " + stream
+	stage := f.stageImage(account, fatal)
+	stream := f.reserveStreamImage(account, fatal)
+	syncDAssert(f.t, len(stage) == len(syncDStageRelations), f.text(fatal+": the image has no stage part"))
+	return syncDStageImageText(stage) + " " + stream
 }
 
 // reserveStreamImage is the account's three stream relations as text.
@@ -187,6 +190,8 @@ func (f syncDBindingFixture) reserveStreamImage(account, fatal string) string {
 	var stream string
 	err := f.tx.QueryRowContext(context.Background(), syncDReserveStreamQuery, account).Scan(&stream)
 	syncDAssert(f.t, err == nil, f.text(fatal+": stream image unavailable"))
+	var parts []json.RawMessage
+	syncDAssert(f.t, json.Unmarshal([]byte(stream), &parts) == nil && len(parts) == 3, f.text(fatal+": the stream image does not hold its three relations"))
 	return stream
 }
 
@@ -199,22 +204,27 @@ func (f syncDBindingFixture) reservePhase(fatal string) string {
 }
 
 // reserveRefused runs the call inside a savepoint and requires the exact
-// SQLSTATE and message; then the account's image, the binding's row (its
-// place and its text) and its phase are what they were before the call.
+// SQLSTATE and message, the leaf's literals. A refusal is an error: the
+// statement keeps nothing of its own (A88), and the only call that writes is
+// one that returns, which this check fails. (A115 N16: the comparisons of the
+// account's image, the binding's row and its phase after ROLLBACK TO
+// SAVEPOINT could not fail and are gone; Helpers/RefusalIsTheLiteral shows
+// that another message of the same SQLSTATE fails this check.)
 func (f syncDBindingFixture) reserveRefused(a syncDReserveArgs, state, message, fatal string) {
 	f.t.Helper()
-	image := f.reserveImage(f.account, fatal+" before")
-	binding := f.bindingRow(fatal + " before")
-	phase := f.reservePhase(fatal + " before")
+	f.reserveRefusedTo(a, state, message, fatal, func(refused bool) { syncDAssert(f.t, refused, f.text(fatal)) })
+}
+
+// reserveRefusedTo makes the call inside a savepoint and reports whether it
+// was refused with exactly state and message; the savepoint is then undone.
+func (f syncDBindingFixture) reserveRefusedTo(a syncDReserveArgs, state, message, fatal string, report func(bool)) {
+	f.t.Helper()
 	f.exec(fatal+": probe savepoint failed", "SAVEPOINT sync_d_reserve_probe")
 	out := f.reserveRows(a)
 	code, text := syncDObserveError(out.err)
-	syncDAssert(f.t, code == state && text == message, f.text(fatal))
+	report(code == state && text == message)
 	f.exec(fatal+": probe savepoint rollback failed", "ROLLBACK TO SAVEPOINT sync_d_reserve_probe")
 	f.exec(fatal+": probe savepoint release failed", "RELEASE SAVEPOINT sync_d_reserve_probe")
-	syncDAssert(f.t, f.reserveImage(f.account, fatal+" after") == image, f.text(fatal+": the refused reserve changed the account's rows"))
-	syncDAssert(f.t, f.bindingRow(fatal+" after") == binding, f.text(fatal+": the refused reserve changed the binding"))
-	syncDAssert(f.t, f.reservePhase(fatal+" after") == phase, f.text(fatal+": the refused reserve moved the phase"))
 }
 
 // reserveCounter seeds the account's acceptance counter of a stream.
@@ -252,8 +262,10 @@ func (f syncDBindingFixture) reserveChain(stream string, n int64, site string) [
 }
 
 // syncDReserveRunGroup runs one role-free group: each leaf on its own
-// connection and READ COMMITTED transaction, seeded, and rolled back; then a
-// separate backend finds nothing of the leaf's accounts committed.
+// connection and READ COMMITTED transaction, seeded, and rolled back. (A115
+// N16: the check that a separate backend finds nothing of the leaf's
+// accounts committed ran after this rollback, where nothing can be
+// committed; a leaf that commits asserts the refusal of COMMIT itself.)
 func syncDReserveRunGroup(t *testing.T, db *sql.DB, leaf func(*testing.T, string, func(*testing.T)), group, names string,
 	run func(syncDBindingFixture, string)) {
 	t.Run(group, func(t *testing.T) {
@@ -270,25 +282,9 @@ func syncDReserveRunGroup(t *testing.T, db *sql.DB, leaf func(*testing.T, string
 				f := syncDBindingFixture{t: t, tx: tx, db: db, account: account, realm: account + ".realm", agent: account + ".agent"}
 				syncDSeed(t, tx, "reserve leaf fixture", f.account, f.realm, f.agent, "")
 				run(f, name)
-				_ = tx.Rollback()
-				syncDReserveNothingCommitted(ctx, t, db, account, "reserve leaf")
 			})
 		}
 	})
-}
-
-// syncDReserveNothingCommitted requires that no row of the account (and of
-// its peers, whose names extend it) was kept: the stage's relations and the
-// three stream relations.
-func syncDReserveNothingCommitted(ctx context.Context, t *testing.T, db *sql.DB, account, site string) {
-	t.Helper()
-	syncDStageNothingCommitted(ctx, t, db, account, site)
-	var got string
-	err := db.QueryRowContext(ctx, `SELECT concat_ws('/',
-		(SELECT count(*) FROM sync_acceptance_counter WHERE account_id LIKE $1 || '%'),
-		(SELECT count(*) FROM sync_publication_outbox WHERE account_id LIKE $1 || '%'),
-		(SELECT count(*) FROM sync_receipts WHERE account_id LIKE $1 || '%'))`, account).Scan(&got)
-	syncDAssert(t, err == nil && got == "0/0/0", site+": committed stream row counts mismatch")
 }
 
 // syncDReserveParent runs TestSyncDAdmissionSQL/Reserve.
@@ -313,9 +309,13 @@ func syncDReserveParent(t *testing.T) {
 	syncDReserveRunGroup(t, db, leaf, "Shape", syncDReserveShapeNames, syncDReserveShapeLeaves)
 	syncDReserveRunGroup(t, db, leaf, "Consistency", syncDReserveConsistencyNames, syncDReserveConsistencyLeaves)
 	syncDReserveRunGroup(t, db, leaf, "Exact", syncDReserveExactNames, syncDReserveExactLeaves)
+	syncDReserveConditionLeaves(t, db, leaf)
+	syncDReserveRunGroup(t, db, leaf, "TouchText", syncDReserveTouchTextNames, syncDReserveTouchTextLeaves)
+	syncDReserveRunGroup(t, db, leaf, "Capsule", syncDReserveCapsuleNames, syncDReserveCapsuleLeaves)
 	syncDReserveRunGroup(t, db, leaf, "Stream", syncDReserveStreamNames, syncDReserveStreamLeaves)
 	syncDReserveRunGroup(t, db, leaf, "Commit", syncDReserveCommitNames, syncDReserveCommitLeaves)
 	syncDReserveSessionLeaves(t, db, leaf)
+	syncDReserveRunGroup(t, db, leaf, "Helpers", syncDReserveHelperNames, syncDReserveHelperLeaves)
 	var got []string
 	for path := range visited {
 		got = append(got, path)
@@ -324,29 +324,42 @@ func syncDReserveParent(t *testing.T) {
 	want := strings.Fields(syncDReservePaths)
 	slices.Sort(want)
 	syncDAssert(t, slices.Equal(got, want), "reserve leaf census mismatch")
-	// The Shape and Consistency tables against the census's names, apart
-	// (A106, A111 RA note 7): an entry no census name runs is an entry no
-	// leaf proves, and a census name without an entry runs nothing.
-	syncDAssert(t, slices.Equal(syncDReserveTableNames(), syncDReserveCensusTableNames()), "reserve table entries are not the census's names")
+	// The Shape, Consistency and Condition tables against the census's
+	// names, apart (A106, A111 RA note 7): an entry no census name runs is an
+	// entry no leaf proves, and a census name without an entry runs nothing.
+	// Helpers/TableNamesTwoSources shows that each list is read from its own
+	// source.
+	tables := syncDReserveTableNames(syncDReserveShapes, syncDReserveConsistency, syncDReserveConditions)
+	census := syncDReserveCensusTableNames(syncDReservePaths)
+	syncDAssert(t, len(tables) == syncDReserveTableCount && slices.Equal(tables, census), "reserve table entries are not the census's names")
 }
 
-func syncDReserveTableNames() []string {
+// syncDReserveTableCount is the number of table-run leaves, written out:
+// 41 shapes, 18 consistency checks, 77 conditions of R16.
+const syncDReserveTableCount = 41 + 18 + 77
+
+// syncDReserveTableNames is the names of the given tables' entries.
+func syncDReserveTableNames(shapes, consistency []syncDReserveCase, conditions []syncDReserveCondition) []string {
 	var names []string
-	for _, s := range syncDReserveShapes {
+	for _, s := range shapes {
 		names = append(names, "Shape/"+s.name)
 	}
-	for _, s := range syncDReserveConsistency {
+	for _, s := range consistency {
 		names = append(names, "Consistency/"+s.name)
+	}
+	for _, c := range conditions {
+		names = append(names, "Condition/"+c.name)
 	}
 	slices.Sort(names)
 	return names
 }
 
-func syncDReserveCensusTableNames() []string {
+// syncDReserveCensusTableNames is the table-run leaves of the given census.
+func syncDReserveCensusTableNames(paths string) []string {
 	var names []string
-	for _, path := range strings.Fields(syncDReservePaths) {
+	for _, path := range strings.Fields(paths) {
 		rest := strings.TrimPrefix(path, "TestSyncDAdmissionSQL/Reserve/")
-		if strings.HasPrefix(rest, "Shape/") || strings.HasPrefix(rest, "Consistency/") {
+		if strings.HasPrefix(rest, "Shape/") || strings.HasPrefix(rest, "Consistency/") || strings.HasPrefix(rest, "Condition/") {
 			names = append(names, rest)
 		}
 	}
@@ -355,7 +368,7 @@ func syncDReserveCensusTableNames() []string {
 }
 
 const syncDReserveWrittenNames = `Images Return Capsule StagedUnchanged CounterZero ChainExtends OtherStreamIgnored
-	TouchNanosecondsTruncated ReuseAndSourceOff`
+	TouchNanosecondsTruncated ReuseAndSourceOff SettledUTCInFarZone SettledAfterStatementWait`
 
 func syncDReserveWrittenLeaves(f syncDBindingFixture, name string) {
 	ctx := context.Background()
@@ -466,6 +479,41 @@ func syncDReserveWrittenLeaves(f syncDBindingFixture, name string) {
 		f.capability("preferences.d.reuse")
 		f.capability("preferences.d.source")
 		f.reserveAccepted(f.reserveArgs(in), name+": the reserve without the rights reuse and source")
+	case "SettledUTCInFarZone":
+		// The stored settlement is UTC text whatever the session's zone
+		// (A115 B5): a session a quarter-hour zone away from UTC stores the
+		// returned instant, read back as UTC text.
+		in := f.reserveReady(nil, name)
+		f.exec(name+": session zone failed", "SET LOCAL TimeZone = 'Asia/Kathmandu'")
+		var zone string
+		syncDAssert(f.t, f.tx.QueryRowContext(ctx, "SELECT current_setting('TimeZone')").Scan(&zone) == nil && zone == "Asia/Kathmandu", name+": the session is not in the far zone")
+		out := f.reserveAccepted(f.reserveArgs(in), name)
+		var stored string
+		err := f.tx.QueryRowContext(ctx, `SELECT (manifest_version::jsonb)#>>'{reservation,settled_at}' FROM sync_writer_capabilities
+			WHERE account_id=$1 AND NOT enabled AND capability LIKE '$d/open/%'`, f.account).Scan(&stored)
+		syncDAssert(f.t, err == nil && stored == out.settled, name+": the stored settlement is not the returned instant as UTC text")
+	case "SettledAfterStatementWait":
+		// The settlement is the clock inside the call (A115 B5): one
+		// statement waits a fixed time before it calls, and the stored
+		// settlement is not earlier than that statement's own start plus the
+		// wait. The wait is the only bound.
+		in := f.reserveReady(nil, name)
+		a := f.reserveArgs(in)
+		var started, settled string
+		err := f.tx.QueryRowContext(ctx, `SELECT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+			to_char(r.settled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+			FROM sync_d_reserve($1 || (SELECT '' FROM pg_sleep(0.25)),decode($2,'hex'),$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12::jsonb) AS r`,
+			f.account, a.op, a.xid, a.pid, a.realm, a.agent, a.branch, syncDStageJSON(a.issuer), syncDStageJSON(a.original),
+			a.input, a.conflicting, syncDStageJSON(a.decision)).Scan(&started, &settled)
+		syncDAssert(f.t, err == nil, name+": the reserve after the wait was not accepted")
+		var stored string
+		err = f.tx.QueryRowContext(ctx, `SELECT (manifest_version::jsonb)#>>'{reservation,settled_at}' FROM sync_writer_capabilities
+			WHERE account_id=$1 AND NOT enabled AND capability LIKE '$d/open/%'`, f.account).Scan(&stored)
+		syncDAssert(f.t, err == nil && stored == settled, name+": the stored settlement is not the returned one")
+		from, errFrom := time.Parse("2006-01-02T15:04:05.000000Z", started)
+		at, errAt := time.Parse("2006-01-02T15:04:05.000000Z", stored)
+		syncDAssert(f.t, errFrom == nil && errAt == nil && !at.Before(from.Add(250*time.Millisecond)),
+			name+": the settlement is earlier than the statement's start plus its wait")
 	default:
 		f.t.Fatal("unknown reserve written leaf: " + name)
 	}
@@ -524,6 +572,8 @@ TestSyncDAdmissionSQL/Reserve/Written/ChainExtends
 TestSyncDAdmissionSQL/Reserve/Written/OtherStreamIgnored
 TestSyncDAdmissionSQL/Reserve/Written/TouchNanosecondsTruncated
 TestSyncDAdmissionSQL/Reserve/Written/ReuseAndSourceOff
+TestSyncDAdmissionSQL/Reserve/Written/SettledUTCInFarZone
+TestSyncDAdmissionSQL/Reserve/Written/SettledAfterStatementWait
 TestSyncDAdmissionSQL/Reserve/Rights/InspectOff
 TestSyncDAdmissionSQL/Reserve/Rights/NewOff
 TestSyncDAdmissionSQL/Reserve/Rights/NewOffBeforeTarget
@@ -543,6 +593,7 @@ TestSyncDAdmissionSQL/Reserve/Disposition/LegacyBeforeNew
 TestSyncDAdmissionSQL/Reserve/Target/OtherAgent
 TestSyncDAdmissionSQL/Reserve/Target/OtherRealm
 TestSyncDAdmissionSQL/Reserve/Target/NullAgent
+TestSyncDAdmissionSQL/Reserve/Target/NullRealm
 TestSyncDAdmissionSQL/Reserve/Target/TargetBeforePhase
 TestSyncDAdmissionSQL/Reserve/Phase/Initial
 TestSyncDAdmissionSQL/Reserve/Phase/Observed
@@ -628,6 +679,7 @@ TestSyncDAdmissionSQL/Reserve/Consistency/OriginalOtherKey
 TestSyncDAdmissionSQL/Reserve/Consistency/OriginalOtherReplica
 TestSyncDAdmissionSQL/Reserve/Consistency/InputOther
 TestSyncDAdmissionSQL/Reserve/Consistency/ConflictingPresent
+TestSyncDAdmissionSQL/Reserve/Consistency/ConflictingIsInput
 TestSyncDAdmissionSQL/Reserve/Consistency/DecisionRejected
 TestSyncDAdmissionSQL/Reserve/Consistency/DecisionAcceptedOtherReason
 TestSyncDAdmissionSQL/Reserve/Consistency/DecisionConflictApplied
@@ -657,12 +709,101 @@ TestSyncDAdmissionSQL/Reserve/Exact/PreferenceDocumentChanged
 TestSyncDAdmissionSQL/Reserve/Exact/PreferenceTimeMoved
 TestSyncDAdmissionSQL/Reserve/Exact/TouchTimeAhead
 TestSyncDAdmissionSQL/Reserve/Exact/TouchTimeBehind
+TestSyncDAdmissionSQL/Reserve/Condition/y.account_id=o.account_id
+TestSyncDAdmissionSQL/Reserve/Condition/y.operation_id=o.operation_id
+TestSyncDAdmissionSQL/Reserve/Condition/a.account_id=o.account_id
+TestSyncDAdmissionSQL/Reserve/Condition/a.operation_id=o.operation_id
+TestSyncDAdmissionSQL/Reserve/Condition/t.account_id=a.account_id
+TestSyncDAdmissionSQL/Reserve/Condition/t.tx_id=a.tx_id
+TestSyncDAdmissionSQL/Reserve/Condition/b.account_id=o.account_id
+TestSyncDAdmissionSQL/Reserve/Condition/b.bundle_id=o.operation_id
+TestSyncDAdmissionSQL/Reserve/Condition/m.account_id=b.account_id
+TestSyncDAdmissionSQL/Reserve/Condition/m.bundle_id=b.bundle_id
+TestSyncDAdmissionSQL/Reserve/Condition/n.account_id=a.account_id
+TestSyncDAdmissionSQL/Reserve/Condition/n.capture_epoch=a.capture_epoch
+TestSyncDAdmissionSQL/Reserve/Condition/p.account_id=o.account_id
+TestSyncDAdmissionSQL/Reserve/Condition/o.account_id=account
+TestSyncDAdmissionSQL/Reserve/Condition/o.operation_id=op
+TestSyncDAdmissionSQL/Reserve/Condition/o.admission_state='terminal'
+TestSyncDAdmissionSQL/Reserve/Condition/o.receipt_ref=op
+TestSyncDAdmissionSQL/Reserve/Condition/o.operation_kind='preferences.put'
+TestSyncDAdmissionSQL/Reserve/Condition/o.envelope_version=1
+TestSyncDAdmissionSQL/Reserve/Condition/o.schema_version=1
+TestSyncDAdmissionSQL/Reserve/Condition/o.protocol_version=1
+TestSyncDAdmissionSQL/Reserve/Condition/o.comparison_key_id=st->>'comparison_key_id'
+TestSyncDAdmissionSQL/Reserve/Condition/pg_catalog.encode(o.input_commitment,'hex')=st->>'input'
+TestSyncDAdmissionSQL/Reserve/Condition/o.original_lifecycle_epoch::text=c#>>'{effective,original_lifecycle_epoch}'
+TestSyncDAdmissionSQL/Reserve/Condition/pg_catalog.encode(o.original_restore_marker,'hex')=c#>>'{effective,original_restore_marker}'
+TestSyncDAdmissionSQL/Reserve/Condition/o.original_capture_epoch::text=c#>>'{effective,original_capture_epoch}'
+TestSyncDAdmissionSQL/Reserve/Condition/o.original_installation=c#>>'{effective,original_installation}'
+TestSyncDAdmissionSQL/Reserve/Condition/o.original_replica=c#>>'{effective,original_replica}'
+TestSyncDAdmissionSQL/Reserve/Condition/o.original_write_lineage=c#>>'{effective,original_write_lineage}'
+TestSyncDAdmissionSQL/Reserve/Condition/o.original_sequence::text=c#>>'{effective,original_sequence}'
+TestSyncDAdmissionSQL/Reserve/Condition/y.governed_retirementISNULL
+TestSyncDAdmissionSQL/Reserve/Condition/a.tx_id=physical_tx
+TestSyncDAdmissionSQL/Reserve/Condition/a.capability='preferences.put'
+TestSyncDAdmissionSQL/Reserve/Condition/a.atomic_group='preferences-replay'
+TestSyncDAdmissionSQL/Reserve/Condition/a.sealed
+TestSyncDAdmissionSQL/Reserve/Condition/a.database_principal=session_user
+TestSyncDAdmissionSQL/Reserve/Condition/a.backend_pid=pg_catalog.pg_backend_pid()
+TestSyncDAdmissionSQL/Reserve/Condition/a.capture_epoch::text=c#>>'{fence,capture_epoch}'
+TestSyncDAdmissionSQL/Reserve/Condition/a.lifecycle_epoch::text=c#>>'{fence,lifecycle_epoch}'
+TestSyncDAdmissionSQL/Reserve/Condition/pg_catalog.encode(a.restore_marker,'hex')=c#>>'{fence,restore_marker}'
+TestSyncDAdmissionSQL/Reserve/Condition/a.prior_finalized=(st->>'finalized')::bigint-1
+TestSyncDAdmissionSQL/Reserve/Condition/a.actual_touches='[{"dml":"INSERT","event_id":1,"table_name":"agent_dashboard_preferences"}]'::jsonb
+TestSyncDAdmissionSQL/Reserve/Condition/t.touch_id=1
+TestSyncDAdmissionSQL/Reserve/Condition/t.operation_id=op
+TestSyncDAdmissionSQL/Reserve/Condition/t.atomic_group='preferences-replay'
+TestSyncDAdmissionSQL/Reserve/Condition/t.table_name='agent_dashboard_preferences'
+TestSyncDAdmissionSQL/Reserve/Condition/t.dependencies='[]'::jsonb
+TestSyncDAdmissionSQL/Reserve/Condition/t.semantic_effect?&ARRAY['document','touch']
+TestSyncDAdmissionSQL/Reserve/Condition/t.semantic_effect-ARRAY['document','touch']='{}'::jsonb
+TestSyncDAdmissionSQL/Reserve/Condition/t.semantic_effect->'document'=p.prefs
+TestSyncDAdmissionSQL/Reserve/Condition/(t.semantic_effect->'touch')-'updated_at'=pg_catalog.jsonb_build_object('agent_id',agent,'realm_id',realm,'object_generation',st->>'generation','prior_operation_id',NULL)
+TestSyncDAdmissionSQL/Reserve/Condition/b.tx_id=a.tx_id
+TestSyncDAdmissionSQL/Reserve/Condition/b.sealed
+TestSyncDAdmissionSQL/Reserve/Condition/b.origin_class='replay'
+TestSyncDAdmissionSQL/Reserve/Condition/b.finalized=(st->>'finalized')::bigint
+TestSyncDAdmissionSQL/Reserve/Condition/b.capture_epoch=a.capture_epoch
+TestSyncDAdmissionSQL/Reserve/Condition/b.lifecycle_epoch=a.lifecycle_epoch
+TestSyncDAdmissionSQL/Reserve/Condition/b.restore_marker=a.restore_marker
+TestSyncDAdmissionSQL/Reserve/Condition/b.semantic_effects=pg_catalog.jsonb_build_array(t.semantic_effect)
+TestSyncDAdmissionSQL/Reserve/Condition/b.dependencies='[[]]'::jsonb
+TestSyncDAdmissionSQL/Reserve/Condition/m.member_order=1
+TestSyncDAdmissionSQL/Reserve/Condition/m.operation_id=op
+TestSyncDAdmissionSQL/Reserve/Condition/m.atomic_group='preferences-replay'
+TestSyncDAdmissionSQL/Reserve/Condition/n.last_finalized=(st->>'finalized')::bigint
+TestSyncDAdmissionSQL/Reserve/Condition/p.realm_id=realm
+TestSyncDAdmissionSQL/Reserve/Condition/p.agent_id=agent
+TestSyncDAdmissionSQL/Reserve/Condition/p.updated_at=(st->>'updated_at')::timestamptz
+TestSyncDAdmissionSQL/Reserve/Condition/'agent_id',agent
+TestSyncDAdmissionSQL/Reserve/Condition/'realm_id',realm
+TestSyncDAdmissionSQL/Reserve/Condition/'object_generation',st->>'generation'
+TestSyncDAdmissionSQL/Reserve/Condition/'prior_operation_id',NULL
+TestSyncDAdmissionSQL/Reserve/Condition/(SELECTpg_catalog.count(*)FROM@app@.sync_tx_touchesAStWHEREt.account_id=accountANDt.tx_id=physical_tx)<>1
+TestSyncDAdmissionSQL/Reserve/Condition/(SELECTpg_catalog.count(*)FROM@app@.sync_bundle_operationsASmWHEREm.account_id=accountANDm.bundle_id=op)<>1
+TestSyncDAdmissionSQL/Reserve/Condition/t.account_id=account
+TestSyncDAdmissionSQL/Reserve/Condition/t.tx_id=physical_tx
+TestSyncDAdmissionSQL/Reserve/Condition/m.account_id=account
+TestSyncDAdmissionSQL/Reserve/Condition/m.bundle_id=op
+TestSyncDAdmissionSQL/Reserve/TouchText/SixDigits
+TestSyncDAdmissionSQL/Reserve/TouchText/NineDigitsNoZone
+TestSyncDAdmissionSQL/Reserve/TouchText/NineDigitsPlusZero
+TestSyncDAdmissionSQL/Reserve/TouchText/SpaceForT
+TestSyncDAdmissionSQL/Reserve/TouchText/TenDigits
+TestSyncDAdmissionSQL/Reserve/TouchText/TrailingText
+TestSyncDAdmissionSQL/Reserve/TouchText/OtherZoneSameInstant
+TestSyncDAdmissionSQL/Reserve/Capsule/ObservedMissing
+TestSyncDAdmissionSQL/Reserve/Capsule/IssuerMissing
+TestSyncDAdmissionSQL/Reserve/Capsule/EffectiveMissing
 TestSyncDAdmissionSQL/Reserve/Stream/FrontierBeyond
 TestSyncDAdmissionSQL/Reserve/Stream/OutboxOnAbsentCounter
 TestSyncDAdmissionSQL/Reserve/Stream/PrefixBroken
 TestSyncDAdmissionSQL/Reserve/Stream/PrefixMissing
 TestSyncDAdmissionSQL/Reserve/Stream/CounterAtMaximum
 TestSyncDAdmissionSQL/Reserve/Stream/PeerStreamIgnored
+TestSyncDAdmissionSQL/Reserve/Stream/FrontierBeyondPrefixMissing
+TestSyncDAdmissionSQL/Reserve/Stream/FrontierAtMaximumBeyond
 TestSyncDAdmissionSQL/Reserve/Commit/CommitRefused
 TestSyncDAdmissionSQL/Reserve/Commit/CounterAbsentBeforeCommit
 TestSyncDAdmissionSQL/Reserve/Commit/ReceiptImmediate
@@ -677,4 +818,9 @@ TestSyncDAdmissionSQL/Reserve/Locks/RefusedBranchWhileHeld
 TestSyncDAdmissionSQL/Reserve/Locks/RefusedNotExactWhileHeld
 TestSyncDAdmissionSQL/Reserve/Locks/NewRightTakenBetweenEntries
 TestSyncDAdmissionSQL/Reserve/Locks/StreamLockEndsWithTransaction
+TestSyncDAdmissionSQL/Reserve/Helpers/RefusalIsTheLiteral
+TestSyncDAdmissionSQL/Reserve/Helpers/ImageSeesPeerWrites
+TestSyncDAdmissionSQL/Reserve/Helpers/TableNamesTwoSources
+TestSyncDAdmissionSQL/Reserve/Helpers/FindIsExact
+TestSyncDAdmissionSQL/Reserve/Helpers/ConditionTableIsR16
 `

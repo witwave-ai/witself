@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"testing"
 )
 
 // The refusals of sync_d_reserve, clause by clause in the routine's order
@@ -89,7 +90,7 @@ func syncDReserveDispositionLeaves(f syncDBindingFixture, name string) {
 	f.reserveRefused(a, state, message, name+": the disposition was not refused as expected")
 }
 
-const syncDReserveTargetNames = `OtherAgent OtherRealm NullAgent TargetBeforePhase`
+const syncDReserveTargetNames = `OtherAgent OtherRealm NullAgent NullRealm TargetBeforePhase`
 
 func syncDReserveTargetLeaves(f syncDBindingFixture, name string) {
 	in := f.reserveReady(nil, name)
@@ -101,6 +102,9 @@ func syncDReserveTargetLeaves(f syncDBindingFixture, name string) {
 		a.realm = f.realm + ".other"
 	case "NullAgent":
 		a.agent = nil
+	case "NullRealm":
+		// A115 B3: the realm compared IS DISTINCT FROM, not by equality.
+		a.realm = nil
 	case "TargetBeforePhase":
 		a.realm = f.realm + ".other"
 		f.patch(name+": phase patch failed", `{"phase":"initial"}`)
@@ -364,18 +368,23 @@ const syncDReserveShapeNames = `IssuerNull IssuerJSONNull IssuerArray IssuerKeyM
 	DecisionStatusNumber DecisionStatusGrammar DecisionStatusBoolean DecisionReasonNull DecisionReasonGrammar
 	DecisionCausalString DecisionResultShort DecisionResultUpper DecisionResultNumber DecisionResultDigits`
 
-func syncDReserveFind(cases []syncDReserveCase, name string) (syncDReserveCase, bool) {
+// syncDReserveFind is the exact lookup of one table entry; a name the table
+// does not hold is fatal. Each leaf compares the entry's name with its own
+// (A115 B7): a lookup that answers another entry fails the leaf.
+func syncDReserveFind(t *testing.T, cases []syncDReserveCase, name string) syncDReserveCase {
+	t.Helper()
 	for _, c := range cases {
 		if c.name == name {
-			return c, true
+			return c
 		}
 	}
-	return syncDReserveCase{}, false
+	t.Fatal("unknown reserve table leaf: " + name)
+	return syncDReserveCase{}
 }
 
 func syncDReserveShapeLeaves(f syncDBindingFixture, name string) {
-	c, ok := syncDReserveFind(syncDReserveShapes, name)
-	syncDAssert(f.t, ok, "unknown reserve shape leaf: "+name)
+	c := syncDReserveFind(f.t, syncDReserveShapes, name)
+	syncDAssert(f.t, c.name == name, name+": the shape leaf ran another entry")
 	in := f.reserveReady(nil, name)
 	a := f.reserveArgs(in)
 	c.set(f, &a)
@@ -397,6 +406,9 @@ var syncDReserveConsistency = []syncDReserveCase{
 	{"OriginalOtherReplica", syncDReserveOriginalSet("original_replica", "replica-other")},
 	{"InputOther", func(_ syncDBindingFixture, a *syncDReserveArgs) { a.input = make([]byte, 32) }},
 	{"ConflictingPresent", func(_ syncDBindingFixture, a *syncDReserveArgs) { a.conflicting = make([]byte, 32) }},
+	// A115 B3: the conflicting digest equal to the first digest is still a
+	// conflicting digest on the ordinary branch.
+	{"ConflictingIsInput", func(_ syncDBindingFixture, a *syncDReserveArgs) { a.conflicting = a.input }},
 	{"DecisionRejected", func(_ syncDBindingFixture, a *syncDReserveArgs) {
 		decision := a.decision.(syncDOpenObject)
 		decision["status"], decision["reason"] = "rejected", "invalid_envelope"
@@ -436,14 +448,14 @@ func syncDReserveConsistencyMessage(name string) string {
 }
 
 const syncDReserveConsistencyNames = `IssuerOtherStream IssuerOtherKey IssuerOtherEpoch OriginalOtherSequence
-	OriginalOtherKey OriginalOtherReplica InputOther ConflictingPresent DecisionRejected DecisionAcceptedOtherReason
+	OriginalOtherKey OriginalOtherReplica InputOther ConflictingPresent ConflictingIsInput DecisionRejected DecisionAcceptedOtherReason
 	DecisionConflictApplied DecisionResultNull CausalOtherGeneration CausalOtherOperation CausalOtherKind
 	CausalExtraMember CausalMemberMissing`
 
 func syncDReserveConsistencyLeaves(f syncDBindingFixture, name string) {
-	c, ok := syncDReserveFind(syncDReserveConsistency, name)
+	c := syncDReserveFind(f.t, syncDReserveConsistency, name)
 	message := syncDReserveConsistencyMessage(name)
-	syncDAssert(f.t, ok && message != "", "unknown reserve consistency leaf: "+name)
+	syncDAssert(f.t, c.name == name && message != "", name+": the consistency leaf ran another entry or has no message")
 	in := f.reserveReady(nil, name)
 	a := f.reserveArgs(in)
 	c.set(f, &a)
@@ -549,7 +561,7 @@ func syncDReserveExactLeaves(f syncDBindingFixture, name string) {
 }
 
 const syncDReserveStreamNames = `FrontierBeyond OutboxOnAbsentCounter PrefixBroken PrefixMissing CounterAtMaximum
-	PeerStreamIgnored`
+	PeerStreamIgnored FrontierBeyondPrefixMissing FrontierAtMaximumBeyond`
 
 // syncDReserveStreamLeaves (R19, R20; matrix row 68): a contradictory
 // frontier or prefix is D0002 history_unverified and nothing is written.
@@ -570,6 +582,17 @@ func syncDReserveStreamLeaves(f syncDBindingFixture, name string) {
 		f.reserveCounter(syncDRsvStream, 2, name)
 		f.reserveChain(syncDRsvStream, 1, name)
 		message = syncDRsvPrefix
+	case "FrontierBeyondPrefixMissing":
+		// Wrong for R19 and R20 at once (A115 B6): the counter at 1 with
+		// member 2 and no member 1. The frontier is checked first: R19's
+		// message, never the prefix walk's.
+		f.reserveCounter(syncDRsvStream, 1, name)
+		f.reserveMember(syncDRsvStream, 2, make([]byte, 32), name)
+	case "FrontierAtMaximumBeyond":
+		// The counter one below the maximum with a member at the maximum and
+		// none before it: R19's message again.
+		f.reserveCounter(syncDRsvStream, 9223372036854775806, name)
+		f.reserveMember(syncDRsvStream, 9223372036854775807, make([]byte, 32), name)
 	case "CounterAtMaximum":
 		// No chain of that length exists: the prefix helper refuses at its
 		// first member before the counter's bound is reached (R21, A84).
@@ -592,4 +615,58 @@ func syncDReserveStreamLeaves(f syncDBindingFixture, name string) {
 	}
 	in := f.reserveReady(nil, name)
 	f.reserveRefused(f.reserveArgs(in), state, message, name+": the contradictory stream was not refused D0002")
+}
+
+const syncDReserveTouchTextNames = `SixDigits NineDigitsNoZone NineDigitsPlusZero SpaceForT TenDigits TrailingText
+	OtherZoneSameInstant`
+
+// syncDReserveTouchTextLeaves (R17, A115 B1): the touch's time text outside
+// its writer's grammar (sync_d_stage's touch, nine digits and Z), written by
+// the owner into the journal and the same effect into the bundle's copy, so
+// that R16 holds: D0003 with R17's message. The first six keep the row's
+// microseconds in their first 26 characters; the seventh is the same instant
+// in another zone, whose first 26 characters are another instant.
+func syncDReserveTouchTextLeaves(f syncDBindingFixture, name string) {
+	text := map[string]string{
+		"SixDigits":            "2026-03-04T05:06:07.123456Z",
+		"NineDigitsNoZone":     "2026-03-04T05:06:07.123456000",
+		"NineDigitsPlusZero":   "2026-03-04T05:06:07.123456000+00",
+		"SpaceForT":            "2026-03-04 05:06:07.123456000Z",
+		"TenDigits":            "2026-03-04T05:06:07.1234560000Z",
+		"TrailingText":         "2026-03-04T05:06:07.123456000Zextra",
+		"OtherZoneSameInstant": "2026-03-04T06:06:07.123456000+01:00",
+	}[name]
+	syncDAssert(f.t, text != "", "unknown reserve touch text leaf: "+name)
+	in := f.reserveReady(nil, name)
+	f.exec(name+": touch text patch failed", `UPDATE sync_tx_touches SET semantic_effect=jsonb_set(semantic_effect,'{touch,updated_at}',to_jsonb($3::text))
+		WHERE account_id=$1 AND tx_id=$2 AND touch_id=1`, f.account, f.xid, text)
+	f.exec(name+": bundle guard off failed", "ALTER TABLE sync_bundles DISABLE TRIGGER sync_evidence_immutable")
+	f.exec(name+": bundle copy failed", `UPDATE sync_bundles AS b SET semantic_effects=jsonb_build_array(t.semantic_effect)
+		FROM sync_tx_touches AS t WHERE b.account_id=$1 AND b.bundle_id=decode($2,'hex') AND t.account_id=$1 AND t.tx_id=$3 AND t.touch_id=1`,
+		f.account, syncDOp, f.xid)
+	f.exec(name+": bundle guard on failed", "ALTER TABLE sync_bundles ENABLE TRIGGER sync_evidence_immutable")
+	f.reserveRefused(f.reserveArgs(in), "D0003", syncDRsvTouchTime, name+": the touch text outside its grammar was not refused by R17")
+}
+
+const syncDReserveCapsuleNames = `ObservedMissing IssuerMissing EffectiveMissing`
+
+// syncDReserveCapsuleLeaves (A115 B4): a capsule member the owner removes.
+// The observation is one the reserve parses itself (R8, D0003); the issuer
+// and the effective origin are found missing by a comparison (R11, R12),
+// which answers D0001 as sync_d_require does for the capsule's other members.
+func syncDReserveCapsuleLeaves(f syncDBindingFixture, name string) {
+	in := f.reserveReady(nil, name)
+	switch name {
+	case "ObservedMissing":
+		f.patchRemove(name+": observed removal failed", "{observed}")
+		f.reserveRefused(f.reserveArgs(in), "D0003", syncDRsvStagedBad, name+": the capsule without its observation was not refused D0003")
+	case "IssuerMissing":
+		f.patchRemove(name+": issuer removal failed", "{issuer}")
+		f.reserveRefused(f.reserveArgs(in), "D0001", syncDRsvIssuer, name+": the capsule without its issuer was not refused as not bound")
+	case "EffectiveMissing":
+		f.patchRemove(name+": effective removal failed", "{effective}")
+		f.reserveRefused(f.reserveArgs(in), "D0001", syncDRsvOriginal, name+": the capsule without its effective origin was not refused as not staged")
+	default:
+		f.t.Fatal("unknown reserve capsule leaf: " + name)
+	}
 }

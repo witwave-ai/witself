@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,10 +24,23 @@ import (
 const syncDReserveStreamKey = `SELECT hashtext((octet_length(convert_to($1::text,'UTF8'))::text || ':' || $1::text ||
 	octet_length(convert_to($2::text,'UTF8'))::text || ':' || $2::text) COLLATE "C")`
 
+// syncDReserveLock is one lock object as pg_locks shows it (absent fields
+// -1 or empty).
+type syncDReserveLock struct {
+	locktype                 string
+	classid, objid, objsubid int64
+	transactionid            string
+}
+
+const syncDReserveLockColumns = `locktype, coalesce(classid::bigint,-1), coalesce(objid::bigint,-1),
+	coalesce(objsubid::bigint,-1), coalesce(transactionid::text,'')`
+
 // syncDReserveWaiting polls until the caller's backend waits for a lock the
-// holder's backend holds (the same lock object, any kind); the call must not
-// have returned.
-func syncDReserveWaiting(ctx context.Context, t *testing.T, db *sql.DB, pid, holderPid int, out chan syncDReserveOut, kind, fatal string) {
+// holder's backend holds (the same lock object) and returns that lock as the
+// server shows it; the call must not have returned. The leaf compares it
+// with the lock its holder took and then sees the wait itself (A115 B7): a
+// helper that returns without seeing the wait fails the leaf.
+func syncDReserveWaiting(ctx context.Context, t *testing.T, db *sql.DB, pid, holderPid int, out chan syncDReserveOut, kind, fatal string) syncDReserveLock {
 	t.Helper()
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
@@ -38,17 +52,20 @@ func syncDReserveWaiting(ctx context.Context, t *testing.T, db *sql.DB, pid, hol
 		case <-ctx.Done():
 			t.Fatal(fatal + ": the call did not wait before the deadline")
 		case <-tick.C:
-			var waits bool
-			err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM pg_locks AS w JOIN pg_locks AS h
+			var l syncDReserveLock
+			err := db.QueryRowContext(ctx, `SELECT w.locktype, coalesce(w.classid::bigint,-1), coalesce(w.objid::bigint,-1),
+				coalesce(w.objsubid::bigint,-1), coalesce(w.transactionid::text,'') FROM pg_locks AS w JOIN pg_locks AS h
 				ON h.locktype = w.locktype AND h.database IS NOT DISTINCT FROM w.database
 				AND h.transactionid IS NOT DISTINCT FROM w.transactionid AND h.classid IS NOT DISTINCT FROM w.classid
 				AND h.objid IS NOT DISTINCT FROM w.objid AND h.objsubid IS NOT DISTINCT FROM w.objsubid
 				AND h.granted AND h.pid = $2
-				WHERE w.pid = $1 AND NOT w.granted AND w.locktype = $3)`, pid, holderPid, kind).Scan(&waits)
-			syncDAssert(t, err == nil, fatal+": lock lookup failed")
-			if waits {
-				return
+				WHERE w.pid = $1 AND NOT w.granted AND w.locktype = $3 LIMIT 1`, pid, holderPid, kind).Scan(
+				&l.locktype, &l.classid, &l.objid, &l.objsubid, &l.transactionid)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
 			}
+			syncDAssert(t, err == nil, fatal+": lock lookup failed")
+			return l
 		}
 	}
 }
@@ -123,18 +140,28 @@ func syncDReserveLockLeaf(t *testing.T, db *sql.DB, name string) {
 	g := syncDBindingFixture{t: t, tx: holder, account: account, site: "holder"}
 	kind := "advisory"
 	var member []byte
+	// wantLock is the lock object the holder takes, written apart from the
+	// waiting helper: the stream's advisory lock under the routine's framing
+	// (class 130983, the key as an unsigned object id, two keys), or the
+	// holder's own transaction id as the server shows it.
+	var wantLock syncDReserveLock
 	switch {
 	case strings.HasPrefix(name, "Counter"):
 		// The holder moves the counter to 1 and appends the linked member 1.
 		g.exec(site+": counter hold failed", "UPDATE sync_acceptance_counter SET last_accepted=1 WHERE account_id=$1 AND issuer_stream=$2", account, syncDRsvStream)
 		member = g.reserveMember(syncDRsvStream, 1, make([]byte, 32), site)
 		kind = "transactionid"
+		wantLock = syncDReserveLock{locktype: "transactionid", classid: -1, objid: -1, objsubid: -1}
+		err := db.QueryRowContext(ctx, `SELECT transactionid::text FROM pg_locks WHERE pid=$1 AND locktype='transactionid' AND granted`,
+			holderPid).Scan(&wantLock.transactionid)
+		syncDAssert(t, err == nil && wantLock.transactionid != "", site+": the holder's transaction id unavailable")
 	default:
 		// The holder takes the stream's advisory lock under the routine's
 		// framing, then creates the counter at 1 and appends the linked
 		// member 1, as a finish would.
 		var key int32
 		syncDAssert(t, holder.QueryRowContext(ctx, syncDReserveStreamKey, account, syncDRsvStream).Scan(&key) == nil, site+": stream key unavailable")
+		wantLock = syncDReserveLock{locktype: "advisory", classid: 130983, objid: int64(uint32(key)), objsubid: 2}
 		g.exec(site+": holder stream lock failed", "SELECT pg_advisory_xact_lock(130983, $1)", key)
 		if strings.HasPrefix(name, "Refused") {
 			// The holder also holds the committed counter's row.
@@ -172,7 +199,19 @@ func syncDReserveLockLeaf(t *testing.T, db *sql.DB, name string) {
 	go func() {
 		out <- syncDReserveQuery(ctx, f.tx, a, account)
 	}()
-	syncDReserveWaiting(ctx, t, db, f.pid, holderPid, out, kind, site)
+	got := syncDReserveWaiting(ctx, t, db, f.pid, holderPid, out, kind, site)
+	syncDAssert(t, got == wantLock, site+": the call did not wait for the lock its holder took")
+	// The wait seen by the leaf itself: the holder has not ended, so the
+	// caller still waits for that lock and its call has not returned.
+	var waiting int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks WHERE pid=$1 AND NOT granted AND (`+syncDReserveLockColumns+`)=($2,$3,$4,$5,$6)`,
+		f.pid, wantLock.locktype, wantLock.classid, wantLock.objid, wantLock.objsubid, wantLock.transactionid).Scan(&waiting)
+	syncDAssert(t, err == nil && waiting == 1, site+": the caller does not wait for the holder's lock")
+	select {
+	case <-out:
+		t.Fatal(site + ": the call returned while the holder held its lock")
+	default:
+	}
 	if strings.HasSuffix(name, "RolledBack") {
 		syncDAssert(t, holder.Rollback() == nil, site+": the holder did not roll back")
 	} else {
