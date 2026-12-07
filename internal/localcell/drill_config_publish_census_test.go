@@ -69,7 +69,7 @@ func drillPublishPins(file *ast.File, failures map[string]bool) map[ast.Node]boo
 
 var drillPublishCalls = map[string][]string{
 	"close": {
-		"h.guard.release()", "h.state.close()", "h.lock.Close()",
+		"h.guard.release()", "h.state.close()",
 	},
 	"prepareDrillStartupLocked": {
 		"c.prepareDrillStartupWithSource(stepCtx, lock, drillID, checkpointID, op, allowance, listenDrillCandidate)",

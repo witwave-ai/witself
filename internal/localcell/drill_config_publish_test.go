@@ -51,20 +51,57 @@ func drillPublishFixture(t *testing.T) (*drillReserveRun, *os.Root) {
 func drillPublishRecordUnchanged(t *testing.T, root *os.Root, prior []byte) {
 	t.Helper()
 	after := drillCopyFixtureBytes(t, root, drillRootRecordName)
-	record, err := drillParseRecord(after)
-	next, resumeErr := drillResume(record, record.OperationID)
-	drillAssert(t, slices.Equal(prior, after) && err == nil && resumeErr == nil && next == "continue", "publication changed the verified record or its resume answer")
+	beforeRecord, beforeErr := drillParseRecord(prior)
+	afterRecord, afterErr := drillParseRecord(after)
+	beforeNext, beforeResumeErr := drillResume(beforeRecord, beforeRecord.OperationID)
+	afterNext, afterResumeErr := drillResume(afterRecord, beforeRecord.OperationID)
+	drillAssert(t, slices.Equal(prior, after) && beforeErr == nil && afterErr == nil &&
+		beforeResumeErr == nil && afterResumeErr == nil && beforeNext == afterNext && beforeNext == "continue",
+		"publication changed the verified record or its resume answer")
 }
 
 func testDrillPublish(t *testing.T) {
 	t.Run("guard_census", testDrillPublishGuard)
+	t.Run("before_first_create", func(t *testing.T) { testDrillPublishBeforeCreate(t, true) })
+	t.Run("footprint", testDrillPublishFootprint)
+	t.Run("port_extremes", testDrillPublishPortExtremes)
+	t.Run("record_unchanged", testDrillPublishRecordUnchanged)
+	t.Run("stage_name", testDrillPublishStageName)
+	t.Run("close_errors", testDrillPublishCloseErrors)
 	t.Run("handoff_close", testDrillPublishClose)
 	t.Run("write_bound", testDrillPublishWriteBound)
 	t.Run("read_bounds", testDrillPublishReadBounds)
 	t.Run("profile_private", testDrillPublishPrivate)
+	t.Run("profile_fresh", testDrillPublishFresh)
+	t.Run("profile_checkpoint_unchanged", func(t *testing.T) { testDrillPublishUnchanged(t, false) })
+	t.Run("profile_clone_unchanged", func(t *testing.T) { testDrillPublishUnchanged(t, true) })
+	t.Run("preexisting_stage", func(t *testing.T) { testDrillPublishExisting(t, drillLaunchHBA, drillLaunchIdent, drillLaunchPending) })
+	t.Run("preexisting_final", func(t *testing.T) { testDrillPublishExisting(t, drillLaunchConfig) })
+	t.Run("late_final", testDrillPublishLateFinal)
+	t.Run("stage_swap", testDrillPublishStageSwap)
+	t.Run("stage_links", testDrillPublishStageLinks)
+	t.Run("profile_same_size_bytes", testDrillPublishSameSizeBytes)
+	for _, kind := range []string{"record_moved", "record_changed", "clone_moved", "sibling_moved"} {
+		t.Run(kind, func(t *testing.T) { testDrillPublishRebind(t, kind) })
+	}
+	for _, kind := range []string{"rename_error", "published_reopen", "published_swap", "published_links"} {
+		t.Run(kind, func(t *testing.T) { testDrillPublishCommitEffects(t, kind) })
+	}
+	for _, when := range []string{"before_write", "after_write", "after_rename"} {
+		t.Run("operation_cut_"+when, func(t *testing.T) { testDrillPublishCuts(t, when) })
+	}
+	t.Run("operation_cut_last", func(t *testing.T) {
+		t.Run("publisher", func(t *testing.T) { testDrillPublishCuts(t, "last") })
+		t.Run("entry", testDrillPublishEntryCut)
+	})
+	t.Run("verified_resume", testDrillPublishVerifiedResume)
+	t.Run("resume_complete", func(t *testing.T) { testDrillPublishResume(t, "complete") })
+	t.Run("resume_partial", func(t *testing.T) { testDrillPublishResume(t, "partial") })
+	t.Run("exact_discard", testDrillPublishDiscard)
 }
 
 func testDrillPublishGuard(t *testing.T) {
+	testDrillPublishBeforeCreate(t, false)
 	for _, row := range []struct {
 		name, refusal, expected string
 		calls                   int
@@ -88,6 +125,7 @@ func testDrillPublishGuard(t *testing.T) {
 			source := drillPublishTestSource(r.ctx, t, &given)
 			calls := 0
 			fault := errors.New("fixture operation failed")
+			collisionBytes := []byte("existing private stage bytes")
 			switch row.name {
 			case "admission":
 				lock = nil
@@ -104,8 +142,7 @@ func testDrillPublishGuard(t *testing.T) {
 			case "create":
 				drillConfigSync = func(f *os.File) error {
 					if calls == 0 {
-						file := drillCopyFixtureCreate(t, root, drillLaunchIdent)
-						drillAssert(t, file.Close() == nil, "publication fixture could not close the colliding stage")
+						drillPublishPlant(t, root, drillLaunchIdent, collisionBytes)
 					}
 					calls++
 					return f.Sync()
@@ -130,7 +167,12 @@ func testDrillPublishGuard(t *testing.T) {
 				step = withBindOperation(short, r.ctx)
 				cut()
 			}
-			h, err := r.c.prepareDrillStartupWithSource(step, lock, drillSequenceID, r.id, r.operation, r.allowance, source)
+			h, err := drillPublishPrepare(step, t, r, lock, source)
+			if row.name == "create" {
+				drillAssert(t, calls == 1 && h == nil && err == (drillStartupError{reason: "profile_io"}) &&
+					slices.Equal(collisionBytes, drillCopyFixtureBytes(t, root, drillLaunchIdent)),
+					"publication crossed a colliding private stage writer")
+			}
 			if row.refusal == "" {
 				drillAssert(t, err == nil && h != nil && h.ctx == r.ctx && h.lock == lock && len(given) == 1 && given[0].closes == 0, "publication did not transfer the live guard and lock")
 			}
@@ -161,6 +203,7 @@ func testDrillPublishGuard(t *testing.T) {
 }
 
 func testDrillPublishClose(t *testing.T) {
+	t.Run("lock_lent", testDrillPublishLentLock)
 	var absent *drillStartupHandoff
 	drillAssert(t, absent.close() == (drillStartupError{reason: "profile_io"}), "nil handoff close was not refused")
 	drillAssert(t, (&drillStartupHandoff{}).close() == (drillStartupError{reason: "profile_io"}), "empty handoff close was not refused")
@@ -174,8 +217,42 @@ func testDrillPublishClose(t *testing.T) {
 	drillAssert(t, h.close() == (drillStartupError{reason: "endpoint_unproved"}), "handoff did not retain the listener close failure")
 	_, fileErr := state.recordFile.Stat()
 	_, rootErr := state.clone.Stat(".")
-	drillAssert(t, fileErr != nil && rootErr != nil && len(r.lock.files) == 0, "handoff did not close its state and lock after listener failure")
+	drillAssert(t, fileErr != nil && rootErr != nil && len(r.lock.files) != 0, "handoff did not close its state and keep the lent lock held after listener failure")
 	drillAssert(t, h.close() == (drillStartupError{reason: "profile_io"}) && listener.closes == 1, "second handoff close was not refused")
+}
+
+func testDrillPublishLentLock(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		fail bool
+	}{{"success", false}, {"listener_fails", true}} {
+		t.Run(row.name, func(t *testing.T) {
+			r, _ := drillPublishFixture(t)
+			files := slices.Clone(r.lock.files)
+			held := func(stage string) {
+				t.Helper()
+				if !slices.Equal(r.lock.files, files) || !r.c.drillSourceLockHeld(r.lock) {
+					t.Fatalf("handoff changed the lent lock files after %s", stage)
+				}
+			}
+			listener := drillFixtureListener(65535)
+			listener.fail = row.fail
+			h, err := r.c.prepareDrillStartupWithSource(r.ctx, r.lock, drillSequenceID, r.id, r.operation, r.allowance,
+				func(context.Context) (net.Listener, error) { return listener, nil })
+			drillAssert(t, err == nil && h != nil && h.lock == r.lock, "lent lock fixture did not prepare the handoff")
+			held("preparation")
+			err = h.close()
+			held("first close")
+			if row.fail {
+				drillAssert(t, err == (drillStartupError{reason: "endpoint_unproved"}), "lent lock fixture lost the listener close failure")
+			} else {
+				drillAssert(t, err == nil, "lent lock fixture could not close the handoff")
+			}
+			err = h.close()
+			held("second close")
+			drillAssert(t, err == (drillStartupError{reason: "profile_io"}) && listener.closes == 1, "lent lock fixture did not refuse a second close")
+		})
+	}
 }
 
 func testDrillPublishWriteBound(t *testing.T) {

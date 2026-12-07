@@ -20,7 +20,7 @@ var (
 	drillConfigReopenFault func(*os.Root) error
 )
 
-// drillStartupHandoff owns the source lock, admitted state and selected endpoint.
+// drillStartupHandoff carries the source lock it was lent and owns the admitted state and selected endpoint.
 type drillStartupHandoff struct {
 	ctx     context.Context
 	lock    *operationLock
@@ -40,11 +40,6 @@ func (h *drillStartupHandoff) close() error {
 	}
 	if err := h.state.close(); err != nil && result == nil {
 		result = drillStartupError{reason: "profile_io"}
-	}
-	if h.lock != nil {
-		if err := h.lock.Close(); err != nil && result == nil {
-			result = drillStartupError{reason: "profile_io"}
-		}
 	}
 	*h = drillStartupHandoff{}
 	return result
