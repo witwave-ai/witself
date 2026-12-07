@@ -233,7 +233,7 @@ func drillReadStartupFile(ctx context.Context, s *drillCopyState, entry checkpoi
 	if entry.Type != "file" {
 		return nil, drillStartupRefusal(ctx, "config_unreadable")
 	}
-	if entry.Size != nil && (*entry.Size < 0 || *entry.Size > drillConfigMax) {
+	if entry.Size == nil || *entry.Size < 0 || *entry.Size > drillConfigMax {
 		return nil, drillStartupRefusal(ctx, "config_unreadable")
 	}
 	f, err := drillCopyOpenRetry(ctx, s.clone, entry.Path, false, s.budget, s.ops)

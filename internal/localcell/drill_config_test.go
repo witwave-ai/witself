@@ -34,6 +34,7 @@ func TestDrillIsolation(t *testing.T) {
 	testDrillStartupPortBoundaries(t)
 	testDrillStartupConfigSizes(t)
 	testDrillStartupFinalRecord(t)
+	testDrillStartupSizeless(t)
 }
 
 func testDrillWriterLanguage(t *testing.T) {
