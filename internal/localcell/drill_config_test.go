@@ -16,32 +16,42 @@ func TestDrillIsolation(t *testing.T) {
 	testDrillStartupNames(t)
 	testDrillMainClasses(t)
 	testDrillMainConfig(t)
+	testDrillPolicyOrder(t)
 	testDrillOrdinaryConfig(t)
 	testDrillArguments(t)
 	testDrillFixedProfile(t)
 }
 
 func testDrillWriterLanguage(t *testing.T) {
-	t.Helper()
-	cell := &Cell{cfg: Config{Root: testPrivateRoot(t)}}
-	if runtime.GOOS != "windows" && testMkdir(cell.path("pg"), 0o700) != nil {
-		t.Fatal("cannot make the writer fixture directory")
-	}
-	if cell.preparePostgresDirectory() != nil {
-		t.Fatal("cannot prepare the writer fixture directory")
-	}
-	manifest := Manifest{Ports: Ports{Postgres: 55421}}
 	for _, layout := range []int{0, 1} {
-		manifest.PrincipalLayoutVersion = layout
+		cell := &Cell{cfg: Config{Root: testPrivateRoot(t)}}
+		if runtime.GOOS != "windows" && testMkdir(cell.path("pg"), 0o700) != nil {
+			t.Fatal("cannot make the writer fixture directory")
+		}
+		if cell.preparePostgresDirectory() != nil {
+			t.Fatal("cannot prepare the writer fixture directory")
+		}
+		path := cell.path("pg", "postgresql.conf")
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatal("the writer fixture configuration must be absent before each write")
+		}
+		manifest := Manifest{Ports: Ports{Postgres: 55421}, PrincipalLayoutVersion: layout}
 		if cell.configurePostgres(&manifest) != nil {
 			t.Fatal("cannot write the fixture configuration")
 		}
-		main, err := readPostgresFile(cell.path("pg", "postgresql.conf"))
+		main, err := readPostgresFile(path)
 		if err != nil {
 			t.Fatal("cannot read the fixture configuration")
 		}
 		if drillStartupPolicy([]string{"postgresql.conf"}, main, nil) != nil {
 			t.Fatal("the normal writer and drill policy disagree")
+		}
+		hasWorkerLimit := slices.Contains(strings.Split(string(main), "\n"), "max_logical_replication_workers = 0")
+		if layout == 0 && hasWorkerLimit {
+			t.Fatal("the layout-zero configuration must omit the logical worker limit")
+		}
+		if layout == 1 && !hasWorkerLimit {
+			t.Fatal("the layout-one configuration must include the whole logical worker limit line")
 		}
 	}
 }
@@ -85,6 +95,14 @@ func testDrillAutomaticConfig(t *testing.T) {
 				"auto_conf", "the automatic control or non-ASCII byte must be refused")
 		}
 	})
+	t.Run("auto_comment_tab", func(t *testing.T) {
+		names := []string{"postgresql.auto.conf"}
+		if drillStartupPolicy(names, nil, []byte("# comment\ttext\n")) != nil {
+			t.Fatal("a tab in an automatic comment must be accepted")
+		}
+		assertDrillRefusal(t, drillStartupPolicy(names, nil, []byte("# comment\x0btext\n")),
+			"auto_conf", "a vertical tab in an automatic comment must be refused")
+	})
 }
 
 func testDrillStartupNames(t *testing.T) {
@@ -97,6 +115,7 @@ func testDrillStartupNames(t *testing.T) {
 		{"signal/tablespace_map", "tablespace_map", "signal", "the tablespace map must be refused"},
 		{"postmaster_file", "postmaster.pid", "postmaster", "the postmaster identity file must be refused"},
 		{"startup_alias/trailing", "postgresql.auto.conf. ", "startup_alias", "the trailing alias must be refused"},
+		{"startup_alias/trailing_space", "backup_label ", "startup_alias", "the trailing-space alias must be refused"},
 		{"startup_alias/non_ascii", "pK", "startup_alias", "the non-ASCII leaf must be refused"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -105,6 +124,18 @@ func testDrillStartupNames(t *testing.T) {
 			assertDrillRefusal(t, drillStartupPolicy(names, main, nil), row.reason, row.failure)
 		})
 	}
+	t.Run("startup_alias/trailing_dot", func(t *testing.T) {
+		for _, leaf := range []string{"backup_label.", "postgresql.conf."} {
+			assertDrillRefusal(t, drillStartupPolicy([]string{leaf}, nil, nil), "startup_alias",
+				"the trailing-dot alias must be refused")
+		}
+	})
+	t.Run("startup_alias/control", func(t *testing.T) {
+		for _, leaf := range []string{"name\x00tail", "name\x01tail", "name\x1ftail", "name\x7ftail"} {
+			assertDrillRefusal(t, drillStartupPolicy([]string{leaf}, nil, nil), "startup_alias",
+				"the control byte in a startup leaf must be refused")
+		}
+	})
 	t.Run("startup_alias/case", func(t *testing.T) {
 		main := []byte(drillNormalFixture)
 		for _, leaf := range []string{"Postgresql.conf", "Postgresql.auto.conf", "Pg_hba.conf", "Pg_ident.conf", "Pg_tblspc"} {
@@ -137,7 +168,9 @@ func testDrillMainClasses(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					names := []string{"postgresql.conf"}
-					for _, assignment := range []string{key + "='untrusted'", strings.ToUpper(key) + "\t'untrusted'"} {
+					for _, assignment := range []string{
+						key + " 'x'", key + "\t'x'", key + " = 'x'", key + "='x'", strings.ToUpper(key) + "\t'x'",
+					} {
 						main := []byte(drillNormalFixture + assignment + "\n")
 						assertDrillRefusal(t, drillStartupPolicy(names, main, nil), class.name, class.failure)
 					}
@@ -162,14 +195,18 @@ func testDrillMainConfig(t *testing.T) {
 		{"main_syntax", "a main line without an assignment must be refused", []string{"port 55421"}},
 		{"main_endpoint", "the alternate main endpoint must be refused", []string{
 			"listen_addresses = '*'", "listen_addresses = 'localhost'", "listen_addresses = 127.0.0.1",
+			"listen_addresses = '127.0.0.1,0.0.0.0'", "listen_addresses = '127.0.0.10'",
+			"listen_addresses = '127.0.0.1 '", "listen_addresses = localhost",
 		}},
 		{"main_socket", "the enabled main socket must be refused", []string{"unix_socket_directories = 'elsewhere'"}},
 		{"main_port_overflow", "the out-of-range main port must be refused", []string{"port = 65536"}},
 		{"main_port_zero", "the zero main port must be refused", []string{"port = 0"}},
 		{"main_port_spelling", "noncanonical main ports must be refused", []string{
-			"port = 055421", "port = +55421", "port = -55421",
+			"port = 055421", "port = +55421", "port = -55421", "port = 01024", "port = +1",
 		}},
-		{"main_logging", "the active main logging collector must be refused", []string{"logging_collector = on"}},
+		{"main_logging", "the active main logging collector must be refused", []string{
+			"logging_collector = on", "logging_collector = OFF", "logging_collector = 'off'",
+		}},
 		{"main_log_destination", "the alternate main log destination must be refused", []string{"log_destination = 'csvlog'"}},
 		{"main_scram", "the alternate main encryption method must be refused", []string{"password_encryption = 'md5'"}},
 		{"main_logical_workers", "the positive main logical worker limit must be refused", []string{"max_logical_replication_workers = 1"}},
@@ -182,6 +219,40 @@ func testDrillMainConfig(t *testing.T) {
 			}
 		})
 	}
+	for _, row := range []struct{ name, line, failure string }{
+		{"main_port_min", "port = 1", "the smallest main port must be accepted"},
+		{"main_port_max", "port = 65535", "the largest main port must be accepted"},
+		{"main_port_compact", "port=5432", "the compact main port must be accepted"},
+		{"main_logging_off", "logging_collector = off", "the exact main logging collector off value must be accepted"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if drillStartupPolicy([]string{"postgresql.conf"}, []byte(row.line+"\n"), nil) != nil {
+				t.Fatal(row.failure)
+			}
+		})
+	}
+	t.Run("main_comment_tab", func(t *testing.T) {
+		names := []string{"postgresql.conf"}
+		if drillStartupPolicy(names, []byte("# comment\ttext\n"), nil) != nil {
+			t.Fatal("a tab in a main comment must be accepted")
+		}
+		assertDrillRefusal(t, drillStartupPolicy(names, []byte("# comment\x0btext\n"), nil),
+			"main_config", "a vertical tab in a main comment must be refused")
+	})
+}
+
+func testDrillPolicyOrder(t *testing.T) {
+	t.Helper()
+	main, automatic := []byte("archive_command = 'x'\n"), []byte("port = 55421\n")
+	t.Run("policy_order/name_first", func(t *testing.T) {
+		assertDrillRefusal(t, drillStartupPolicy([]string{"backup_label"}, main, automatic), "signal",
+			"the startup name refusal must precede both configuration refusals")
+	})
+	t.Run("policy_order/automatic_before_main", func(t *testing.T) {
+		names := []string{"postgresql.conf", "postgresql.auto.conf"}
+		assertDrillRefusal(t, drillStartupPolicy(names, main, automatic), "auto_conf",
+			"the automatic configuration refusal must precede the main refusal")
+	})
 }
 
 func testDrillOrdinaryConfig(t *testing.T) {
@@ -308,30 +379,37 @@ func testDrillFixedProfile(t *testing.T) {
 	t.Helper()
 	for _, row := range []struct {
 		name, failure string
-		settings      []string
+		want          []string
 	}{
-		{"loopback", "the profile must use canonical IPv4 loopback", []string{"listen_addresses"}},
-		{"port", "the profile must use the selected port", []string{"port"}},
-		{"socket", "the profile must disable Unix sockets", []string{"unix_socket_directories"}},
+		{"loopback", "the profile must use canonical IPv4 loopback", []string{"listen_addresses='127.0.0.1'"}},
+		{"port", "the profile must use the selected port", []string{"port=55421"}},
+		{"socket", "the profile must disable Unix sockets", []string{"unix_socket_directories=''"}},
 		{"archive", "the profile must disable all archive and standby hooks", []string{
-			"archive_mode", "archive_command", "archive_library", "restore_command", "archive_cleanup_command",
-			"recovery_end_command", "primary_conninfo", "primary_slot_name", "synchronous_standby_names", "hot_standby",
+			"archive_mode=off", "archive_command=''", "archive_library=''", "restore_command=''",
+			"archive_cleanup_command=''", "recovery_end_command=''", "primary_conninfo=''", "primary_slot_name=''",
+			"synchronous_standby_names=''", "hot_standby=off",
 		}},
 		{"preload", "the profile must disable all preload mechanisms", []string{
-			"shared_preload_libraries", "session_preload_libraries", "local_preload_libraries", "dynamic_library_path", "jit",
+			"shared_preload_libraries=''", "session_preload_libraries=''", "local_preload_libraries=''",
+			"dynamic_library_path=''", "jit=off",
 		}},
 		{"workers", "the profile must disable all optional workers", []string{
-			"max_worker_processes", "max_logical_replication_workers", "max_wal_senders", "autovacuum",
+			"max_worker_processes=0", "max_logical_replication_workers=0", "max_wal_senders=0", "autovacuum=off",
 		}},
-		{"tls", "the profile must disable TLS", []string{"ssl"}},
+		{"tls", "the profile must disable TLS", []string{"ssl=off"}},
 		{"log", "the profile must use stderr and omit alternate process files", []string{
-			"external_pid_file", "logging_collector", "log_destination",
+			"external_pid_file=''", "logging_collector=off", "log_destination='stderr'",
 		}},
-		{"marker", "the profile must use only the validated marker", []string{"cluster_name"}},
+		{"marker", "the profile must use only the validated marker", []string{"cluster_name='drill-ABCDEFGHIJKLMNOPQRSTUVWXYZ'"}},
 	} {
 		t.Run("fixed/"+row.name, func(t *testing.T) {
 			profile := testRenderDrillProfile(t)
-			if !slices.Equal(drillSettingLines(string(profile.main), row.settings), drillSettingLines(drillExpectedMain, row.settings)) {
+			keys := make([]string, 0, len(row.want))
+			for _, line := range row.want {
+				key, _, _ := strings.Cut(line, "=")
+				keys = append(keys, key)
+			}
+			if !slices.Equal(drillSettingLines(string(profile.main), keys), row.want) {
 				t.Fatal(row.failure)
 			}
 		})
@@ -361,6 +439,21 @@ func testDrillFixedProfile(t *testing.T) {
 			t.Fatal("the empty launch marker must be refused")
 		}
 	})
+	t.Run("fixed/converted_marker", func(t *testing.T) {
+		for _, marker := range []string{
+			drillFixtureMarker + "'\nssl=on",
+			drillFixtureMarker + "A",
+			strings.ToLower(drillFixtureMarker),
+			"drill-",
+		} {
+			if _, ok := renderDrillProfile(55421, drillMarker(marker)); ok {
+				t.Fatal("an invalid converted launch marker must be refused")
+			}
+		}
+		if _, ok := renderDrillProfile(55421, drillMarker(drillFixtureMarker)); !ok {
+			t.Fatal("a valid converted launch marker must be accepted")
+		}
+	})
 	t.Run("fixed/upper_port", func(t *testing.T) {
 		marker, ok := parseDrillMarker("drill-ABCDEFGHIJKLMNOPQRST234567")
 		if !ok {
@@ -371,24 +464,73 @@ func testDrillFixedProfile(t *testing.T) {
 			t.Fatal("the largest launch port must be rendered unchanged")
 		}
 	})
-	for _, row := range []struct{ name, marker, failure string }{
-		{"marker_prefix", "other-ABCDEFGHIJKLMNOPQRSTUVWXYZ", "the alternate launch marker prefix must be refused"},
-		{"marker_length", "drill-ABCDEFGHIJKLMNOPQRSTUVWXY", "the short launch marker must be refused"},
-		{"marker_alphabet", "drill-ABCDEFGHIJKLMNOPQRSTUVWXY'", "the unsafe launch marker rune must be refused"},
-	} {
-		t.Run("fixed/"+row.name, func(t *testing.T) {
-			if _, ok := parseDrillMarker(row.marker); ok {
-				t.Fatal(row.failure)
+	t.Run("fixed/marker_prefix", func(t *testing.T) {
+		if _, ok := parseDrillMarker("other-ABCDEFGHIJKLMNOPQRSTUVWXYZ"); ok {
+			t.Fatal("the alternate launch marker prefix must be refused")
+		}
+	})
+	t.Run("fixed/marker_length", func(t *testing.T) {
+		for _, length := range []int{0, 25, 26, 27} {
+			if _, ok := parseDrillMarker("drill-" + strings.Repeat("A", length)); ok != (length == 26) {
+				t.Fatal("only a 26-character launch marker suffix must be accepted")
 			}
-		})
-	}
+		}
+	})
+	t.Run("fixed/marker_alphabet", func(t *testing.T) {
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+		const failure = "a non-base32 launch marker byte must be refused"
+		padding := strings.Repeat("A", 25)
+		for value := range 256 {
+			if strings.IndexByte(alphabet, byte(value)) >= 0 {
+				continue
+			}
+			disallowed := string([]byte{byte(value)})
+			for _, suffix := range []string{disallowed + padding, padding + disallowed} {
+				if _, ok := parseDrillMarker("drill-" + suffix); ok {
+					t.Fatal(failure)
+				}
+			}
+		}
+		if _, ok := parseDrillMarker("drill-" + strings.Repeat("A", 24) + "é"); ok {
+			t.Fatal(failure)
+		}
+	})
+	t.Run("fixed/second_marker", func(t *testing.T) {
+		marker, ok := parseDrillMarker("drill-ABCDEFGHIJKLMNOPQRST234567")
+		if !ok {
+			t.Fatal("cannot parse the alternate valid marker fixture")
+		}
+		profile, ok := renderDrillProfile(55421, marker)
+		main := string(profile.main)
+		if !ok || strings.Contains(main, drillFixtureMarker) ||
+			!slices.Equal(drillSettingLines(main, []string{"cluster_name"}), []string{"cluster_name='drill-ABCDEFGHIJKLMNOPQRST234567'"}) {
+			t.Fatal("the second launch marker must appear exactly once without the fixture marker")
+		}
+	})
+	t.Run("fixed/low_port", func(t *testing.T) {
+		marker, ok := parseDrillMarker(drillFixtureMarker)
+		if !ok {
+			t.Fatal("cannot parse the valid profile marker fixture")
+		}
+		for _, row := range []struct {
+			port uint16
+			want string
+		}{
+			{1, "port=1"}, {9, "port=9"}, {80, "port=80"}, {1024, "port=1024"}, {9999, "port=9999"},
+		} {
+			profile, ok := renderDrillProfile(row.port, marker)
+			if !ok || !slices.Equal(drillSettingLines(string(profile.main), []string{"port"}), []string{row.want}) {
+				t.Fatal("the low launch port must appear once as plain decimal")
+			}
+		}
+	})
 }
 
 func drillSettingLines(main string, keys []string) []string {
 	var selected []string
 	for _, line := range strings.Split(main, "\n") {
 		key, _, _ := strings.Cut(line, "=")
-		if slices.Contains(keys, key) {
+		if slices.Contains(keys, strings.ToLower(strings.TrimSpace(key))) {
 			selected = append(selected, line)
 		}
 	}

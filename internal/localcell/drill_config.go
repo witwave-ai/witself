@@ -2,7 +2,6 @@ package localcell
 
 import (
 	"fmt"
-	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,7 +15,7 @@ const (
 	drillLaunchIdent   = "launch.ident"
 )
 
-var drillLoopback = net.IPv4(127, 0, 0, 1).String()
+const drillLoopback = "127.0.0.1"
 
 type drillStartupError struct{ reason string }
 
@@ -169,7 +168,8 @@ type drillProfile struct {
 
 // renderDrillProfile takes the guard-selected port and a parsed marker.
 func renderDrillProfile(port uint16, marker drillMarker) (drillProfile, bool) {
-	if port == 0 || marker == "" {
+	parsed, ok := parseDrillMarker(string(marker))
+	if port == 0 || !ok || parsed != marker {
 		return drillProfile{}, false
 	}
 	main := fmt.Sprintf(`listen_addresses='%s'

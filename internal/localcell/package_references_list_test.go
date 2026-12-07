@@ -188,7 +188,7 @@ commands.go
 	ready (*net.UnixListener).Close
 doc.go
 drill_config.go
-	import fmt net path/filepath strconv strings
+	import fmt path/filepath strconv strings
 drill_copy.go
 	import context crypto/sha256 encoding/hex io os slices strings
 	drillCopyTransfer (*os.File).Write (*os.File).WriteAt
