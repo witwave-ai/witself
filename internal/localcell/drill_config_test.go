@@ -11,6 +11,7 @@ import (
 )
 
 func TestDrillIsolation(t *testing.T) {
+	testDrillHelpers(t)
 	t.Run("writer_language", testDrillWriterLanguage)
 	testDrillAutomaticConfig(t)
 	testDrillStartupNames(t)
@@ -20,6 +21,23 @@ func TestDrillIsolation(t *testing.T) {
 	testDrillOrdinaryConfig(t)
 	testDrillArguments(t)
 	testDrillFixedProfile(t)
+	testDrillCopyRefusesVerified(t)
+	testDrillStartupLocks(t)
+	testDrillStartupContexts(t)
+	testDrillStartupConfigs(t)
+	testDrillStartupSources(t)
+	testDrillStartupRecord(t)
+	testDrillStartupClone(t)
+	testDrillStartupFootprint(t)
+	testDrillStartupPolicyFiles(t)
+	testDrillStartupServiceMetadata(t)
+	testDrillStartupListings(t)
+	testDrillStartupPortBoundaries(t)
+	testDrillStartupConfigSizes(t)
+	testDrillStartupFinalRecord(t)
+	testDrillStartupSizeless(t)
+	testDrillStartupEntryType(t)
+	testDrillStartupAdmissionGuards(t)
 }
 
 func testDrillWriterLanguage(t *testing.T) {
@@ -65,7 +83,7 @@ log_destination = 'stderr'
 max_logical_replication_workers = 0
 `
 
-func assertDrillRefusal(t *testing.T, err error, reason, failure string) {
+func assertDrillRefusal(t testing.TB, err error, reason, failure string) {
 	t.Helper()
 	refusal, ok := err.(drillStartupError)
 	if !ok || refusal.reason != reason || err.Error() != "drill startup refused" {
@@ -131,9 +149,15 @@ func testDrillStartupNames(t *testing.T) {
 		}
 	})
 	t.Run("startup_alias/control", func(t *testing.T) {
-		for _, leaf := range []string{"name\x00tail", "name\x01tail", "name\x1ftail", "name\x7ftail"} {
-			assertDrillRefusal(t, drillStartupPolicy([]string{leaf}, nil, nil), "startup_alias",
-				"the control byte in a startup leaf must be refused")
+		for ch := 0; ch <= 0x20; ch++ {
+			control := string([]byte{byte(ch)})
+			if ch == 0x20 {
+				control = "\x7f"
+			}
+			for _, leaf := range []string{"name" + control + "tail", "backup_label" + control} {
+				assertDrillRefusal(t, drillStartupPolicy([]string{leaf}, nil, nil), "startup_alias",
+					"the control byte in a startup leaf must be refused")
+			}
 		}
 	})
 	t.Run("startup_alias/case", func(t *testing.T) {
@@ -197,6 +221,7 @@ func testDrillMainConfig(t *testing.T) {
 			"listen_addresses = '*'", "listen_addresses = 'localhost'", "listen_addresses = 127.0.0.1",
 			"listen_addresses = '127.0.0.1,0.0.0.0'", "listen_addresses = '127.0.0.10'",
 			"listen_addresses = '127.0.0.1 '", "listen_addresses = localhost",
+			"listen_addresses = '0.0.0.0,127.0.0.1'",
 		}},
 		{"main_socket", "the enabled main socket must be refused", []string{"unix_socket_directories = 'elsewhere'"}},
 		{"main_port_overflow", "the out-of-range main port must be refused", []string{"port = 65536"}},
@@ -465,8 +490,10 @@ func testDrillFixedProfile(t *testing.T) {
 		}
 	})
 	t.Run("fixed/marker_prefix", func(t *testing.T) {
-		if _, ok := parseDrillMarker("other-ABCDEFGHIJKLMNOPQRSTUVWXYZ"); ok {
-			t.Fatal("the alternate launch marker prefix must be refused")
+		for _, text := range []string{"other-ABCDEFGHIJKLMNOPQRSTUVWXYZ", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "drill_ABCDEFGHIJKLMNOPQRSTUVWXYZ"} {
+			if _, ok := parseDrillMarker(text); ok {
+				t.Fatal("the alternate launch marker prefix must be refused")
+			}
 		}
 	})
 	t.Run("fixed/marker_length", func(t *testing.T) {
@@ -529,8 +556,14 @@ func testDrillFixedProfile(t *testing.T) {
 func drillSettingLines(main string, keys []string) []string {
 	var selected []string
 	for _, line := range strings.Split(main, "\n") {
-		key, _, _ := strings.Cut(line, "=")
-		if slices.Contains(keys, strings.ToLower(strings.TrimSpace(key))) {
+		name := strings.TrimLeft(line, " \t\f\v\r")
+		end := strings.IndexFunc(name, func(ch rune) bool {
+			return ch != '_' && ch != '.' && (ch < '0' || ch > '9') && (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z')
+		})
+		if end >= 0 {
+			name = name[:end]
+		}
+		if slices.Contains(keys, strings.ToLower(name)) {
 			selected = append(selected, line)
 		}
 	}

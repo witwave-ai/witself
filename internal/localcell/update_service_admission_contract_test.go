@@ -129,7 +129,52 @@ func ordinaryMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
 	if _, service := maintenanceServiceAdmissionFiles[fn.Name.Name]; service {
 		return maintenanceServiceAdmissionOwner(file, fn)
 	}
+	if fn.Name.Name == "drillMaintenanceAdmission" {
+		return drillMaintenanceAdmissionOwner(file, fn)
+	}
 	return maintenanceAdmissionOwner(file, fn)
+}
+
+func drillMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
+	if file != drillStartupAdmissionFile {
+		return "file"
+	}
+	signature := *fn
+	signature.Doc, signature.Body = nil, nil
+	if admissionNodeText(&signature) != "func (c *Cell) drillMaintenanceAdmission(ctx context.Context) error" {
+		return "signature"
+	}
+	if fn.Body == nil || len(fn.Body.List) == 0 {
+		return "admission_position"
+	}
+	guard, ok := fn.Body.List[0].(*ast.IfStmt)
+	if !ok {
+		return "admission_position"
+	}
+	assign, ok := guard.Init.(*ast.AssignStmt)
+	if !ok || len(assign.Rhs) != 1 {
+		return "admission_shape"
+	}
+	call, ok := assign.Rhs[0].(*ast.CallExpr)
+	if !ok || len(call.Args) != 2 {
+		return "admission_shape"
+	}
+	if admissionNodeText(call.Args[1]) != "0" {
+		return "generation"
+	}
+	if !maintenanceFenceContext(fn, call.Args[0]) {
+		return "context"
+	}
+	if len(guard.Body.List) != 1 || admissionNodeText(guard.Body.List[0]) != "return err" {
+		return "direct_error"
+	}
+	if admissionNodeText(guard) != admissionStatements(maintenanceReleasedAdmissionStatement)[0] {
+		return "admission_shape"
+	}
+	if len(fn.Body.List) != 2 || admissionNodeText(fn.Body.List[1]) != "return nil" {
+		return "success_return"
+	}
+	return ""
 }
 
 // The shared predicate approves only the exact declaration and prefix at index
@@ -292,6 +337,9 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 	failures = append(failures, maintenanceAdapterAdmissionContract(sources["service_windows_task.go"])...)
 	failures = append(failures, maintenanceUnixAdapterAdmissionContract(sources)...)
 	totalReferences := 0
+	drillOwners, drillReferences := 0, 0
+	drillFirstStatement := admissionStatements(`if err := c.drillMaintenanceAdmission(ctx); err != nil { return drillStartupRefusal(ctx, "source_intent") }`)[0]
+	drillCallerPinned := false
 	for name, source := range sources {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
@@ -303,8 +351,13 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 		}
 		fileReferences := 0
 		ast.Inspect(file, func(node ast.Node) bool {
-			if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "maintenanceFenceAllows" {
-				fileReferences++
+			if selector, ok := node.(*ast.SelectorExpr); ok {
+				switch selector.Sel.Name {
+				case "maintenanceFenceAllows":
+					fileReferences++
+				case "drillMaintenanceAdmission":
+					drillReferences++
+				}
 			}
 			return true
 		})
@@ -323,6 +376,8 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			expectedReferences = 1
 		case "checkpoint.go":
 			expectedReferences = 2
+		case drillStartupAdmissionFile:
+			expectedReferences = 1
 		}
 		if fileReferences != expectedReferences {
 			failures = append(failures, name+"_reference_count")
@@ -331,6 +386,20 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			fn, ok := declaration.(*ast.FuncDecl)
 			if !ok {
 				continue
+			}
+			switch fn.Name.Name {
+			case "drillMaintenanceAdmission":
+				drillOwners++
+				if invariant := ordinaryMaintenanceAdmissionOwner(name, fn); invariant != "" {
+					failures = append(failures, fn.Name.Name+"_"+invariant)
+				} else if len(updateOrdinaryAdmissions(name, fn)) != 1 {
+					failures = append(failures, fn.Name.Name+"_literal_zero_direct_error_return")
+				}
+			case "drillSourceIntent":
+				if name == drillStartupAdmissionFile && updateReceiverName(fn) == "Cell" && fn.Body != nil && len(fn.Body.List) > 0 &&
+					admissionNodeText(fn.Body.List[0]) == drillFirstStatement {
+					drillCallerPinned = true
+				}
 			}
 			if _, expected := maintenanceServiceAdmissionFiles[fn.Name.Name]; !expected {
 				continue
@@ -356,8 +425,17 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			}
 		}
 	}
-	if totalReferences != 20 {
+	if totalReferences != 21 {
 		failures = append(failures, "global_count")
+	}
+	if drillOwners != 1 {
+		failures = append(failures, "drillMaintenanceAdmission_owner_count")
+	}
+	if drillReferences != 1 {
+		failures = append(failures, "drillMaintenanceAdmission_caller_count")
+	}
+	if !drillCallerPinned {
+		failures = append(failures, "drillSourceIntent_admission_position")
 	}
 	sort.Strings(failures)
 	return failures
@@ -395,6 +473,68 @@ func serviceAdmissionRequireInvariant(t *testing.T, failures []string, invariant
 	}
 	if !containsAdmissionFailure(failures, invariant) {
 		t.Fatalf("mutant survived named invariant %s: %v", invariant, failures)
+	}
+}
+
+func TestDrillMaintenanceAdmissionContractFixtures(t *testing.T) {
+	const file = drillStartupAdmissionFile
+	const ownerName = "drillMaintenanceAdmission"
+	const guard = "if err := c.maintenanceFenceAllows(ctx, 0); err != nil {"
+	const caller = "if err := c.drillMaintenanceAdmission(ctx); err != nil {"
+	control := admissionReadSources(t)
+	source := strings.ReplaceAll(control[file], "\r\n", "\n")
+	fn := serviceAdmissionFunction(t, file, source, ownerName)
+	owner := source[fn.Pos()-1 : fn.End()-1]
+	for _, ending := range []string{"LF", "CRLF"} {
+		t.Run(ending, func(t *testing.T) {
+			check := func(input map[string]string) []string {
+				if ending == "CRLF" {
+					for name, text := range input {
+						input[name] = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r\n")
+					}
+				}
+				return maintenanceServiceAdmissionContract(input)
+			}
+			if failures := check(serviceAdmissionClone(control)); len(failures) != 0 {
+				t.Fatalf("unchanged control: %v", failures)
+			}
+			t.Run("SecondOwnerOtherFile", func(t *testing.T) {
+				const other = "drill_other_admission.go"
+				input := serviceAdmissionClone(control)
+				input[other] = "package localcell\n" + owner
+				failures := check(input)
+				for _, invariant := range []string{ownerName + "_owner_count", ownerName + "_file", other + "_reference_count", "global_count"} {
+					serviceAdmissionRequireInvariant(t, failures, invariant)
+				}
+			})
+			for _, fixture := range []struct{ name, before, after, invariant string }{
+				{"WrongFile", owner, "", ownerName + "_file"},
+				{"WrongReceiver", "func (c *Cell) " + ownerName, "func (c *Other) " + ownerName, ownerName + "_signature"},
+				{"WrongParameter", ownerName + "(ctx context.Context)", ownerName + "(ctx any)", ownerName + "_signature"},
+				{"NamedResult", ownerName + "(ctx context.Context) error", ownerName + "(ctx context.Context) (result error)", ownerName + "_signature"},
+				{"NonliteralZero", guard, strings.Replace(guard, ", 0)", ", 0x0)", 1), ownerName + "_generation"},
+				{"OtherContext", guard, strings.Replace(guard, "(ctx,", "(context.Background(),", 1), ownerName + "_context"},
+				{"OtherReceiverBinding", guard, strings.Replace(guard, "c.maintenanceFenceAllows", "other.maintenanceFenceAllows", 1), ownerName + "_admission_shape"},
+				{"IndirectError", owner, strings.Replace(owner, "return err", "return nil", 1), ownerName + "_direct_error"},
+				{"SecondFenceReference", owner, strings.Replace(owner, "\treturn nil", "\t_ = c.maintenanceFenceAllows\n\treturn nil", 1), file + "_reference_count"},
+				{"OwnerStatementBeforeAdmission", guard, "_ = ctx\n\t" + guard, ownerName + "_admission_position"},
+				{"OwnerStatementAfterAdmission", owner, strings.Replace(owner, "\treturn nil", "\t_ = ctx\n\treturn nil", 1), ownerName + "_success_return"},
+				{"SecondCaller", owner, owner + "\nfunc (c *Cell) other(ctx context.Context) error { return c.drillMaintenanceAdmission(ctx) }", ownerName + "_caller_count"},
+				{"CallerStatementBeforeAdmission", caller, "_ = ctx\n\t" + caller, "drillSourceIntent_admission_position"},
+			} {
+				t.Run(fixture.name, func(t *testing.T) {
+					if fixture.before == fixture.after || strings.Count(source, fixture.before) != 1 {
+						t.Fatal("mutation did not identify one changed site")
+					}
+					input := serviceAdmissionClone(control)
+					input[file] = strings.Replace(source, fixture.before, fixture.after, 1)
+					if fixture.name == "WrongFile" {
+						input["drill_other_admission.go"] = "package localcell\n" + owner
+					}
+					serviceAdmissionRequireInvariant(t, check(input), fixture.invariant)
+				})
+			}
+		})
 	}
 }
 

@@ -60,6 +60,7 @@ type drillCopyState struct {
 	witness                        checkpointWitness
 	inventory                      checkpointInventory
 	planned                        map[string][]string
+	livePorts, keptPorts           Ports
 	op                             string
 	allowance                      uint64
 	budget                         *checkpointRetryBudget
@@ -88,7 +89,11 @@ func (s *drillCopyState) close() error {
 }
 
 // admitDrillCopy does the read-only preflight under the caller's operation lock.
-func (c *Cell) admitDrillCopy(ctx context.Context, drillID, checkpointID, op string, allowance uint64) (_ *drillCopyState, err error) {
+func (c *Cell) admitDrillCopy(ctx context.Context, drillID, checkpointID, op string, allowance uint64) (*drillCopyState, error) {
+	return c.admitDrillTree(ctx, drillID, checkpointID, op, allowance, false)
+}
+
+func (c *Cell) admitDrillTree(ctx context.Context, drillID, checkpointID, op string, allowance uint64, verified bool) (_ *drillCopyState, err error) {
 	if !drillCopySupported {
 		return nil, drillCopyError{reason: "unsupported_fs"}
 	}
@@ -158,7 +163,11 @@ func (c *Cell) admitDrillCopy(ctx context.Context, drillID, checkpointID, op str
 		record.Binding.CheckpointID != checkpointID || record.OperationID != op {
 		return nil, drillCopyError{reason: "record_binding"}
 	}
-	if record.State != "reserved" || record.Outcome != "" || record.CleanupDue {
+	state := "reserved"
+	if verified {
+		state = "verified"
+	}
+	if record.State != state || record.Outcome != "" || record.CleanupDue {
 		return nil, drillCopyError{reason: "record_state"}
 	}
 	names, err = drillRootNames(drill)
@@ -232,6 +241,7 @@ func (c *Cell) admitDrillCopy(ctx context.Context, drillID, checkpointID, op str
 		return nil, err
 	}
 	s.record, s.witness, s.inventory, s.planned = record, witness, inventory, planned
+	s.livePorts, s.keptPorts = current.Ports, manifest.Ports
 	if err := c.checkDrillCopyBindings(ctx, s); err != nil {
 		return nil, err
 	}
