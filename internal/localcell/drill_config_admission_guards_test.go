@@ -140,10 +140,16 @@ func testDrillStartupFinalCut(t *testing.T) {
 		operation, cancel := context.WithCancel(r.ctx)
 		defer cancel()
 		cuts := 0
+		recordObservations := 0
+		recordObservationsAtCancel := 0
 		ctx := drillStartupProbe{operation, func(stack string) {
+			if strings.Contains(stack, "(*Cell).checkCopyRecord|") {
+				recordObservations++
+			}
 			if strings.HasPrefix(stack, "drillCopyContextResult|(*Cell).admitDrillLaunchLocked|") {
 				cuts++
 				if cuts == 2 {
+					recordObservationsAtCancel = recordObservations
 					cancel()
 				}
 			}
@@ -154,6 +160,8 @@ func testDrillStartupFinalCut(t *testing.T) {
 		drillAssert(t, cuts == 2 && s == nil && ok && refusal.reason == "cancelled" &&
 			errors.Is(err, context.Canceled) && drillStartupHandles(t, r.c) == handles,
 			"startup did not close its held state after the final operation cut")
+		drillAssert(t, recordObservationsAtCancel > 0,
+			"the final operation cut was not after the record comparison")
 		checkpointUnchanged(t, r.c, before)
 	})
 }
