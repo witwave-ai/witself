@@ -113,8 +113,22 @@ func drillPortsUncalled(sources map[string]string) []string {
 			failures = append(failures, "port darkness source does not parse")
 			continue
 		}
+		allowed := map[ast.Node]bool{}
+		if name == drillPublishFile {
+			allowed = drillPublishPins(file, map[string]bool{})
+			if object := file.Scope.Lookup("drillStartupHandoff"); object != nil {
+				if structure, ok := object.Decl.(*ast.TypeSpec).Type.(*ast.StructType); ok {
+					for _, field := range structure.Fields.List {
+						if len(field.Names) == 1 && field.Names[0].Name == "guard" && types.ExprString(field.Type) == "*drillPortGuard" {
+							allowed[field.Type.(*ast.StarExpr).X] = true
+							break
+						}
+					}
+				}
+			}
+		}
 		for node := range ast.Preorder(file) {
-			if id, ok := node.(*ast.Ident); ok {
+			if id, ok := node.(*ast.Ident); ok && !allowed[id] {
 				switch id.Name {
 				case "allocateDrillPort":
 					failures = append(failures, "port allocator has an outside reference")

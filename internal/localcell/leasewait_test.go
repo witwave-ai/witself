@@ -170,6 +170,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"readJSON", "readManifest", "readManifestBy", "readServiceRecordJSON", "readManifestJSON", "openAdmissionRecord", "(*Cell).readServiceControlEndpointRecordBy", "(*Cell).serviceControlSecretBy", "(*Cell).cleanupInterruption", "(*Cell).processState", "(*Cell).processStateWithRecord", "serviceAdapterRemovalHostLock", "(*Cell).checkpointCold",
 	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "drillCopyOpenRetry", "checkpointVerifyRead",
 	"(*Cell).reserveAndCopyDrillOperation", "(*Cell).reserveDrillLocked", "(*Cell).copyReservedDrillLocked", "(*Cell).admitDrillCopy", "(*Cell).runDrillCopy",
+	"(*Cell).prepareDrillStartupWithSource", "(*Cell).admitDrillLaunchLocked", "allocateDrillPort", "(*Cell).publishDrillConfig",
+	"(*Cell).stageDrillConfig", "(*Cell).checkDrillProfileRecord", "drillProfileNamesMatch", "drillCopySameName", "drillReadHeldRecord",
 	"(*Cell).admitDrillTree", "(*Cell).drillSourceIntent", "(*Cell).drillMaintenanceAdmission", "(*Cell).drillSourceCold", "(*Cell).verifyClone", "(*Cell).checkCopyRecord", "drillReadStartup", "drillReadStartupFile"})
 
 // The service entries can call only these lease-aware readers with their own context.
@@ -191,19 +193,26 @@ var leaseWaitServiceCalls = map[string]string{
 	drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked":    "reserveAndCopyDrillOperation",
 	drillSequenceFile + ":(*Cell).reserveAndCopyDrillOperation": "copyReservedDrillLocked reserveDrillLocked",
 	drillSequenceFile + ":(*Cell).copyReservedDrillLocked":      "admitDrillCopy runDrillCopy",
-	"drill_copy.go:(*drillCopyState).copyFile":                  "drillCopyOpenRetry drillCopyOpenRetry drillCopyOpenRetry",
+	"drill_copy.go:(*drillCopyState).copyFile":                  "drillCopyOpenRetry drillCopyOpenRetry drillCopyOpenRetry drillCopySameName drillCopySameName",
 	"drill_copy.go:(*Cell).runDrillCopy":                        "checkCopyRecord checkCopyRecord verifyClone",
 	"drill_copy.go:(*Cell).verifyClone":                         "drillCopyOpenRetry drillCopyOpenRetry",
 	"drill_copy_record.go:drillCopySameName":                    "drillCopyOpen",
-	"drill_copy_record.go:(*Cell).publishDrillCopyRecord":       "drillCopyOpen",
+	"drill_copy_record.go:(*Cell).publishDrillCopyRecord":       "drillCopyOpen drillCopySameName drillCopySameName",
 	"drill_copy_admission.go:drillCopyCheckAllocation":          "drillCopyOpenRetry",
 	"drill_copy_admission.go:(*Cell).admitDrillCopy":            "admitDrillTree",
-	"drill_copy_admission.go:(*Cell).admitDrillTree":            "checkpointOps drillCopyOpenRetry drillCopyOpenRetry readManifest",
+	"drill_copy_admission.go:(*Cell).admitDrillTree":            "checkpointOps drillCopyOpenRetry drillCopyOpenRetry drillReadHeldRecord readManifest",
 	"drill_copy_admission.go:drillCopyNamedReader":              "checkpointVerifyRead drillCopyOpen",
 	"drill_copy_admission.go:drillCopyOpenRetry":                "drillCopyOpen",
 	"checkpoint_verify.go:checkpointVerifyNamedReader":          "checkpointVerifyRead",
 	"checkpoint_verify.go:(*Cell).verifyCheckpoint":             "checkpointVerifyRead checkpointVerifyRead",
 
+	drillPublishFile + ":(*Cell).prepareDrillStartupLocked":       "prepareDrillStartupWithSource",
+	drillPublishFile + ":(*Cell).prepareDrillStartupWithSource":   "admitDrillLaunchLocked allocateDrillPort publishDrillConfig",
+	drillPublishFile + ":(*Cell).publishDrillConfig":              "checkDrillProfileRecord checkDrillProfileRecord drillCopyOpen drillProfileNamesMatch drillProfileNamesMatch stageDrillConfig stageDrillConfig stageDrillConfig",
+	drillPublishFile + ":(*Cell).stageDrillConfig":                "drillCopyOpen drillCopySameName",
+	drillPublishFile + ":(*Cell).checkDrillProfileRecord":         "checkCopyRecord drillReadHeldRecord",
+	drillPublishFile + ":drillProfileNamesMatch":                  "drillCopySameName",
+	drillCopyRecordFile + ":(*Cell).checkCopyRecord":              "drillCopySameName",
 	drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked": "admitDrillTree checkCopyRecord drillReadStartup drillSourceCold drillSourceIntent verifyClone",
 	drillStartupAdmissionFile + ":(*Cell).drillSourceIntent":      "drillMaintenanceAdmission serviceDescriptor",
 	drillStartupAdmissionFile + ":(*Cell).drillSourceCold":        "checkpointCold",
@@ -393,7 +402,8 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 // The boot bindings and the two dark drill entries each read the carried
 // operation once with bindOperation of their own context.
 var leaseWaitCarryReaders = []string{"commands.go:(*Cell).startChildPrepared", "lifecycle.go:(*Cell).Start", "reinstall.go:(*Cell).startRetainedPostgres",
-	"service_boot.go:(*Cell).startServicePostgres", drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked", drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked"}
+	"service_boot.go:(*Cell).startServicePostgres", drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked", drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked",
+	drillPublishFile + ":(*Cell).prepareDrillStartupWithSource"}
 var leaseWaitDetachedNames = map[string]int{"files.go:leaseWaitDetachedKey": 1, "files.go:leaseWaitDetached": 2, "files_other.go:leaseWaitDone": 1,
 	"checkpoint.go:(*Cell).Checkpoint": 1, "checkpoint.go:(*Cell).DeleteCheckpoint": 1, "lifecycle.go:(*Cell).Inspect": 1}
 var leaseWaitReleased = []string{"checkpoint.go:(*Cell).Checkpoint", "checkpoint.go:(*Cell).DeleteCheckpoint", "lifecycle.go:(*Cell).Inspect",
@@ -536,7 +546,9 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						own = leaseWaitBoundContext(info, holder, call, "ctx, cancel := c.deadline(parent)")
 					}
 					switch use.site + "/" + use.target {
-					case drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/admitDrillTree",
+					case drillPublishFile + ":(*Cell).prepareDrillStartupWithSource/allocateDrillPort",
+						drillPublishFile + ":(*Cell).prepareDrillStartupWithSource/publishDrillConfig",
+						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/admitDrillTree",
 						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/checkCopyRecord",
 						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/drillReadStartup",
 						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/drillSourceCold",
