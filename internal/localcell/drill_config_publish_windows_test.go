@@ -32,15 +32,12 @@ func TestDrillStartupWindowsPrimitives(t *testing.T) {
 	})
 	t.Run("relative_publish", func(t *testing.T) {
 		t.Run("sharing", func(t *testing.T) {
-			dir, root := drillReserveWindowsRoot(t)
+			_, root := drillReserveWindowsRoot(t)
 			writer := drillCopyFixtureCreate(t, root, drillLaunchPending)
 			t.Cleanup(func() { _ = writer.Close() })
-			name, err := windows.UTF16PtrFromString(filepath.Join(dir, drillLaunchPending))
-			drillAssert(t, err == nil, "Windows publication fixture has an invalid component")
-			reader, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-			drillAssert(t, err == nil, "Windows publication fixture could not deny delete sharing")
-			moveErr := root.Rename(drillLaunchPending, drillLaunchConfig)
-			drillAssert(t, windows.CloseHandle(reader) == nil && moveErr != nil, "Windows publication moved a file with delete sharing denied")
+			// The private writer keeps delete access, so no handle that denies delete
+			// sharing can exist beside it: a plain open is refused, and the move works.
+			drillWindowsProfileSharing(t, root, drillLaunchPending)
 			drillAssert(t, root.Rename(drillLaunchPending, drillLaunchConfig) == nil, "Windows publication could not move a live private writer")
 			reopened, err := drillCopyOpen(t.Context(), root, drillLaunchConfig, false)
 			drillAssert(t, err == nil, "Windows publication could not reopen its moved private writer")
@@ -134,8 +131,8 @@ func testDrillPublishWindowsLive(t *testing.T, holdName string) {
 		t.Fatal("Windows publication did not complete with all profile handles live at their proofs")
 	}
 	for _, f := range writers {
-		_, err := f.Stat()
-		drillAssert(t, errors.Is(err, os.ErrClosed), "Windows publication retained a staged handle after final proof")
+		// A closed file's Stat does not answer os.ErrClosed on Windows; a second Close does on every system.
+		drillAssert(t, errors.Is(f.Close(), os.ErrClosed), "Windows publication retained a staged handle after final proof")
 	}
 	drillAssert(t, h.close() == nil && listener.closes == 1, "Windows publication did not close its selected guard once")
 	drillPublishRecordUnchanged(t, root, record)

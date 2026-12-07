@@ -318,8 +318,8 @@ func testDrillPublishCloseErrors(t *testing.T) {
 					want := map[string]int{drillLaunchConfig: 1, drillLaunchPending: 1, drillLaunchIdent: 1, drillLaunchHBA: 1}
 					drillAssert(t, maps.Equal(counts, want) && len(handles) == len(want), "publication close did not visit every handle once")
 					for handle, calls := range handles {
-						_, statErr := handle.Stat()
-						drillAssert(t, calls == 1 && errors.Is(statErr, os.ErrClosed), "publication close left a live or repeated handle")
+						// A closed file's Stat does not answer os.ErrClosed on Windows; a second Close does on every system.
+						drillAssert(t, calls == 1 && errors.Is(handle.Close(), os.ErrClosed), "publication close left a live or repeated handle")
 					}
 					drillAssert(t, listener.closes == 1, "close error did not release its candidate once")
 					drillPublishRecordUnchanged(t, root, record)
