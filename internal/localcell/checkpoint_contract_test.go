@@ -25,7 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
-	drillAdmissionFile, drillStartupAdmissionFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
+	drillAdmissionFile, drillStartupAdmissionFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, drillPortsFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -886,6 +886,9 @@ const drillCopySupportedGate = `if !drillCopySupported {
 // Listed calls are also ordered where a live handle or a publication depends
 // on the preceding effect. Separate branches contribute their written order.
 var drillCopyTransferGrants = map[string]map[string][]string{
+	drillPortsFile: {
+		"allocateDrillPort": {"drillCopyContextResult(ctx)", "drillCopyContextResult(ctx)"},
+	},
 	drillTransferFile: {
 		"drillCopyTransfer": {"sha256.New()", "read(source, chunk, off)", "source.ReadAt(chunk, off)", "write(writer, chunk, off)", "writer.WriteAt(chunk, off)", "hash.Write(chunk)", "source.ReadAt(tail[:], size)"},
 		"copyFile": {

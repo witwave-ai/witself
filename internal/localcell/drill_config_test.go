@@ -38,6 +38,16 @@ func TestDrillIsolation(t *testing.T) {
 	testDrillStartupSizeless(t)
 	testDrillStartupEntryType(t)
 	testDrillStartupAdmissionGuards(t)
+	testDrillPortsUncalled(t)
+	testDrillReleaseNil(t)
+	testDrillCloseCensus(t)
+	testDrillSourcePorts(t)
+	testDrillPortBudget(t)
+	testDrillInvalidTuple(t)
+	testDrillPortContexts(t)
+	testDrillEndpointOwners(t)
+	testDrillEndpointEvidence(t)
+	testDrillReleaseOnce(t)
 }
 
 func testDrillWriterLanguage(t *testing.T) {

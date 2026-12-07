@@ -223,6 +223,11 @@ drill_copy_sequence.go
 drill_copy_windows.go
 	import context github.com/witwave-ai/witself/internal/runtimeconfig golang.org/x/sys/windows os
 	drillCopyOpen github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter
+drill_ports.go
+	import context net net/netip
+	(*drillPortGuard).release (*net.UnixListener).Close
+	allocateDrillPort drillStartupRefusal x5
+	listenDrillCandidate (*net.ListenConfig).Listen
 drill_record.go
 	import bytes encoding/json errors io strings
 drill_reserve.go
