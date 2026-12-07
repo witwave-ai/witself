@@ -85,7 +85,7 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).logFile (*Cell).startChild (*Cell).startChildContext (*Cell).startChildPrepared (*Cell).stopChildOutcome (*Cell).terminateChild (*Cell).updateStep
 (*Cell).waitReadyWithPortRecovery (*Cell).witnessCheckpoint (*Cell).writeUpdateRecord (*launchdAgentAdapter).cleanupPartial (*systemdUserAdapter).cleanupPartial InstallLocalShutdown
 (*Cell).reserveAndCopyDrillLocked (*Cell).reserveAndCopyDrillOperation (*Cell).copyReservedDrillLocked (*Cell).reserveDrillLocked (*Cell).admitDrillCopy (*Cell).runDrillCopy
-(*Cell).admitDrillTree (*Cell).admitDrillLaunchLocked (*Cell).verifyClone (*Cell).drillSourceLockHeld (*Cell).drillSourceIntent (*Cell).drillSourceCold
+(*Cell).admitDrillTree (*Cell).admitDrillLaunchLocked (*Cell).verifyClone (*Cell).drillSourceLockHeld (*Cell).drillSourceIntent (*Cell).drillMaintenanceAdmission (*Cell).drillSourceCold
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal
 `)
 
@@ -195,7 +195,7 @@ drill_config_admission.go
 	import context crypto/sha256 encoding/hex io os slices strings
 	(*Cell).admitDrillLaunchLocked (*Cell).admitDrillTree (*Cell).drillSourceCold (*Cell).drillSourceIntent (*Cell).drillSourceLockHeld (*Cell).verifyClone drillReadStartup drillSourcePortsValid x2 drillStartupRefusal x3
 	(*Cell).drillSourceCold drillSourceNameMatches drillStartupRefusal x4 os.ReadDir
-	(*Cell).drillSourceIntent drillSourceNameMatches x3 drillStartupRefusal x10 os.ReadDir x2 privateDir x2
+	(*Cell).drillSourceIntent (*Cell).drillMaintenanceAdmission drillSourceNameMatches x3 drillStartupRefusal x10 os.ReadDir x2 privateDir x2
 	drillReadStartup drillReadStartupFile drillStartupRefusal x2
 	drillReadStartupFile drillStartupRefusal x6
 drill_copy.go

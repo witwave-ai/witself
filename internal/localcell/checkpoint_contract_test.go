@@ -757,7 +757,9 @@ var drillStartupAdmissionCalls = map[string][]string{
 		"drillSourcePortsValid(s.livePorts)", "drillSourcePortsValid(s.keptPorts)", `drillStartupRefusal(ctx, "source_ports")`, "c.verifyClone(ctx, s)",
 		"c.drillSourceCold(ctx)", "drillReadStartup(ctx, s)", "c.checkCopyRecord(ctx, s)", `drillStartupRefusal(ctx, "record_binding")`, "drillCopyContextResult(ctx)"},
 	"drillSourceLockHeld": {"len(lock.files)", `c.path(".owner.lock")`, `c.path("run", "operation.lock")`, "file.Name()"},
-	"drillSourceIntent": {"c.maintenanceFenceAllows(ctx, 0)", `drillStartupRefusal(ctx, "source_intent")`, "privateDir(c.cfg.Root, false)",
+
+	"drillMaintenanceAdmission": {"c.maintenanceFenceAllows(ctx, 0)"},
+	"drillSourceIntent": {"c.drillMaintenanceAdmission(ctx)", `drillStartupRefusal(ctx, "source_intent")`, "privateDir(c.cfg.Root, false)",
 		`drillStartupRefusal(ctx, "source_intent")`, "drillCopyContextResult(ctx)", "os.ReadDir(c.cfg.Root)", `drillStartupRefusal(ctx, "source_intent")`,
 		"drillCopyContextResult(ctx)", `drillSourceNameMatches(entry.Name(), "service")`, "entry.Name()", "entry.Name()", "entry.IsDir()", `drillStartupRefusal(ctx, "source_intent")`,
 		`privateDir(c.path("service"), false)`, `c.path("service")`, `drillStartupRefusal(ctx, "source_intent")`, "drillCopyContextResult(ctx)",

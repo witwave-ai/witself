@@ -427,7 +427,7 @@ func maintenanceFenceContext(fn *ast.FuncDecl, argument ast.Expr) bool {
 		// The admission prelude pins the first statement to c.deadline(parent).
 		id, ok := argument.(*ast.Ident)
 		return ok && id.Name == "ctx" && id.Obj != nil && id.Obj.Decl == fn.Body.List[0]
-	case "Checkpoint", "DeleteCheckpoint", "PrepareService", "RepairService", "reconcileServiceBoot", "setServiceDesiredStateLocked", "serviceMaintenanceObservation":
+	case "Checkpoint", "DeleteCheckpoint", "PrepareService", "RepairService", "reconcileServiceBoot", "setServiceDesiredStateLocked", "serviceMaintenanceObservation", "drillMaintenanceAdmission":
 		return leaseWaitOwnContext(fn, argument) && admissionNodeText(argument) == "ctx"
 	default:
 		return admissionNodeText(argument) == "context.Background()"

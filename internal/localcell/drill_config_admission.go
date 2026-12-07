@@ -77,8 +77,17 @@ func (c *Cell) drillSourceLockHeld(lock *operationLock) bool {
 	return false
 }
 
-func (c *Cell) drillSourceIntent(ctx context.Context) error {
+// drillMaintenanceAdmission is the drill's ordinary maintenance admission.
+// Its caller holds the source's operation lock for the whole startup admission.
+func (c *Cell) drillMaintenanceAdmission(ctx context.Context) error {
 	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Cell) drillSourceIntent(ctx context.Context) error {
+	if err := c.drillMaintenanceAdmission(ctx); err != nil {
 		return drillStartupRefusal(ctx, "source_intent")
 	}
 	if err := privateDir(c.cfg.Root, false); err != nil {

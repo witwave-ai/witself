@@ -170,7 +170,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"readJSON", "readManifest", "readManifestBy", "readServiceRecordJSON", "readManifestJSON", "openAdmissionRecord", "(*Cell).readServiceControlEndpointRecordBy", "(*Cell).serviceControlSecretBy", "(*Cell).cleanupInterruption", "(*Cell).processState", "(*Cell).processStateWithRecord", "serviceAdapterRemovalHostLock", "(*Cell).checkpointCold",
 	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "drillCopyOpenRetry", "checkpointVerifyRead",
 	"(*Cell).reserveAndCopyDrillOperation", "(*Cell).reserveDrillLocked", "(*Cell).copyReservedDrillLocked", "(*Cell).admitDrillCopy", "(*Cell).runDrillCopy",
-	"(*Cell).admitDrillTree", "(*Cell).drillSourceIntent", "(*Cell).drillSourceCold", "(*Cell).verifyClone", "(*Cell).checkCopyRecord", "drillReadStartup", "drillReadStartupFile"})
+	"(*Cell).admitDrillTree", "(*Cell).drillSourceIntent", "(*Cell).drillMaintenanceAdmission", "(*Cell).drillSourceCold", "(*Cell).verifyClone", "(*Cell).checkCopyRecord", "drillReadStartup", "drillReadStartupFile"})
 
 // The service entries can call only these lease-aware readers with their own context.
 var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).serviceDescriptorForOwner (*Cell).readServiceDescriptor (*Cell).readServiceDescriptorForOwner
@@ -205,10 +205,12 @@ var leaseWaitServiceCalls = map[string]string{
 	"checkpoint_verify.go:(*Cell).verifyCheckpoint":             "checkpointVerifyRead checkpointVerifyRead",
 
 	drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked": "admitDrillTree checkCopyRecord drillReadStartup drillSourceCold drillSourceIntent verifyClone",
-	drillStartupAdmissionFile + ":(*Cell).drillSourceIntent":      "maintenanceFenceAllows serviceDescriptor",
+	drillStartupAdmissionFile + ":(*Cell).drillSourceIntent":      "drillMaintenanceAdmission serviceDescriptor",
 	drillStartupAdmissionFile + ":(*Cell).drillSourceCold":        "checkpointCold",
 	drillStartupAdmissionFile + ":drillReadStartup":               "drillReadStartupFile",
 	drillStartupAdmissionFile + ":drillReadStartupFile":           "drillCopyOpenRetry",
+
+	drillStartupAdmissionFile + ":(*Cell).drillMaintenanceAdmission": "maintenanceFenceAllows",
 
 	// The dark repair has the same per-owner, exact-callee contract as the service entry points.
 	"checkpoint_journal_binding_unix.go:openCheckpointJournalFile":           "waitOutLease",
