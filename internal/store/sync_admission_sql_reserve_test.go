@@ -209,10 +209,29 @@ func (f syncDBindingFixture) reservePhase(fatal string) string {
 // one that returns, which this check fails. (A115 N16: the comparisons of the
 // account's image, the binding's row and its phase after ROLLBACK TO
 // SAVEPOINT could not fail and are gone; Helpers/RefusalIsTheLiteral shows
-// that another message of the same SQLSTATE fails this check.)
+// that another message of the same SQLSTATE fails this check.) Every
+// refusal leaf asserts through this wrapper, so the wrapper has a control
+// of its own (A116): Helpers/RefusedFailsItsLeaf calls it with a record in
+// place of the test and requires a failure, with the leaf's own text,
+// exactly when the call was not refused as the leaf states.
 func (f syncDBindingFixture) reserveRefused(a syncDReserveArgs, state, message, fatal string) {
 	f.t.Helper()
-	f.reserveRefusedTo(a, state, message, fatal, func(refused bool) { syncDAssert(f.t, refused, f.text(fatal)) })
+	f.reserveRefusedTo(a, state, message, fatal, func(refused bool) {
+		if !refused {
+			f.reserveFailed(f.text(fatal))
+		}
+	})
+}
+
+// reserveFailed delivers a refusal leaf's failure: to the control's record
+// when the fixture carries one, to the test otherwise.
+func (f syncDBindingFixture) reserveFailed(text string) {
+	f.t.Helper()
+	if f.refusalLog != nil {
+		*f.refusalLog = append(*f.refusalLog, text)
+		return
+	}
+	f.t.Fatal(text)
 }
 
 // reserveRefusedTo makes the call inside a savepoint and reports whether it
@@ -819,6 +838,7 @@ TestSyncDAdmissionSQL/Reserve/Locks/RefusedNotExactWhileHeld
 TestSyncDAdmissionSQL/Reserve/Locks/NewRightTakenBetweenEntries
 TestSyncDAdmissionSQL/Reserve/Locks/StreamLockEndsWithTransaction
 TestSyncDAdmissionSQL/Reserve/Helpers/RefusalIsTheLiteral
+TestSyncDAdmissionSQL/Reserve/Helpers/RefusedFailsItsLeaf
 TestSyncDAdmissionSQL/Reserve/Helpers/ImageSeesPeerWrites
 TestSyncDAdmissionSQL/Reserve/Helpers/TableNamesTwoSources
 TestSyncDAdmissionSQL/Reserve/Helpers/FindIsExact

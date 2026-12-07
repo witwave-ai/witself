@@ -9,7 +9,7 @@ import (
 // each shows that a helper the other leaves trust can fail, so that a wrong
 // helper fails a leaf of its own here.
 
-const syncDReserveHelperNames = `RefusalIsTheLiteral ImageSeesPeerWrites TableNamesTwoSources FindIsExact ConditionTableIsR16`
+const syncDReserveHelperNames = `RefusalIsTheLiteral RefusedFailsItsLeaf ImageSeesPeerWrites TableNamesTwoSources FindIsExact ConditionTableIsR16`
 
 func syncDReserveHelperLeaves(f syncDBindingFixture, name string) {
 	switch name {
@@ -29,6 +29,24 @@ func syncDReserveHelperLeaves(f syncDBindingFixture, name string) {
 		f.reserveRefusedTo(f.reserveArgs(in), "D0001", syncDRsvNotOpened, name, record)
 		syncDAssert(f.t, slices.Equal(got, []bool{true, false, false, false}),
 			name+": the refusal check passed another message, another SQLSTATE or an accepted call")
+	case "RefusedFailsItsLeaf":
+		// The wrapper every refusal leaf asserts through, driven itself: a
+		// fixture that records the failure in place of the test makes the
+		// same four calls. The call refused as stated records nothing; the
+		// other message, the other SQLSTATE and the accepted call each
+		// record their own leaf's text, with the fixture's site.
+		in := f.reserveReady(nil, name)
+		other := f.reserveArgs(in)
+		other.realm = f.realm + ".other"
+		var got []string
+		g := f
+		g.site, g.refusalLog = "wrapper", &got
+		g.reserveRefused(other, "D0001", syncDRsvNotOpened, "as stated")
+		g.reserveRefused(other, "D0001", syncDRsvIssuer, "other message")
+		g.reserveRefused(other, "D0003", syncDRsvNotOpened, "other state")
+		g.reserveRefused(f.reserveArgs(in), "D0001", syncDRsvNotOpened, "accepted")
+		syncDAssert(f.t, slices.Equal(got, []string{"wrapper: other message", "wrapper: other state", "wrapper: accepted"}),
+			name+": the refusal wrapper did not fail exactly the calls that were not refused as stated, each with its own text")
 	case "ImageSeesPeerWrites":
 		// The account image holds the stage's part and the stream's part: a
 		// write of the peer's finalized counter (stage part) and then of its
