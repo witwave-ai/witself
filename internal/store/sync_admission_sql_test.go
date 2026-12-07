@@ -66,6 +66,10 @@ type syncDBindingFixture struct {
 	realOpen bool
 	xid      int64
 	pid      int
+	// refusalLog, when set, receives a refusal leaf's failure text in place
+	// of the test (A116): Helpers/RefusedFailsItsLeaf drives the wrapper
+	// reserveRefused itself with it.
+	refusalLog *[]string
 }
 
 func (f syncDBindingFixture) text(failure string) string {
@@ -285,6 +289,7 @@ func TestSyncDAdmissionSQL(t *testing.T) {
 	t.Run("Observe2", syncDObserve2Parent)
 	t.Run("Observe3", syncDObserve3Parent)
 	t.Run("Stage", syncDStageParent)
+	t.Run("Reserve", syncDReserveParent)
 }
 
 func syncDPreflightLeaves(f syncDBindingFixture, name string) string {
