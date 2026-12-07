@@ -234,6 +234,15 @@ func (f syncDBindingFixture) reserveFailed(text string) {
 	f.t.Fatal(text)
 }
 
+// syncDReserveAsStated is the refusal check's whole decision: the observed
+// SQLSTATE and the observed message are the stated ones, character for
+// character. A routine gives only its own texts, so
+// Helpers/RefusalIsTheLiteral also drives the decision by itself, over
+// observations no call makes (A118).
+func syncDReserveAsStated(code, text, state, message string) bool {
+	return code == state && text == message
+}
+
 // reserveRefusedTo makes the call inside a savepoint and reports whether it
 // was refused with exactly state and message; the savepoint is then undone.
 func (f syncDBindingFixture) reserveRefusedTo(a syncDReserveArgs, state, message, fatal string, report func(bool)) {
@@ -241,7 +250,7 @@ func (f syncDBindingFixture) reserveRefusedTo(a syncDReserveArgs, state, message
 	f.exec(fatal+": probe savepoint failed", "SAVEPOINT sync_d_reserve_probe")
 	out := f.reserveRows(a)
 	code, text := syncDObserveError(out.err)
-	report(code == state && text == message)
+	report(syncDReserveAsStated(code, text, state, message))
 	f.exec(fatal+": probe savepoint rollback failed", "ROLLBACK TO SAVEPOINT sync_d_reserve_probe")
 	f.exec(fatal+": probe savepoint release failed", "RELEASE SAVEPOINT sync_d_reserve_probe")
 }
