@@ -1,9 +1,12 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The control leaves of the reserve's test helpers (A115 B7, A106's class):
@@ -45,6 +48,13 @@ func syncDReserveStated(m string) []string {
 		syncDReserveRefusalMessages...)
 }
 
+// syncDReserveStatedStates are the SQLSTATEs the matrix states (A119): the
+// four of the observed side, then eight texts in a named relation to them
+// (lower case; a space at the front, at the end, on each side), with which
+// no call is refused.
+var syncDReserveStatedStates = []string{"D0001", "D0002", "D0003", "22023",
+	"d0001", "d0002", "d0003", " D0001", "D0002 ", " D0003 ", " 22023", "22023 "}
+
 // syncDReserveStatedRows are the rows of the matrix that are refused as
 // stated, by name (A118): the group, the SQLSTATE and the place of each.
 // A lower-case message is stated three times (itself, its lower case, the
@@ -63,23 +73,35 @@ var syncDReserveStatedRows = []string{
 // (the target, D0001), R9 (the branch, D0003), R19 (a member on a stream
 // without a counter, D0002) and an operation id that is not hexadecimal
 // (22023, the one observed text with an upper-case letter; the matrix reads
-// it by an observation of its own). Each is stated under each of the four
-// SQLSTATEs with each message of syncDReserveStated. A row is refused as
-// stated only when its SQLSTATE and its whole message are the observed
-// refusal's own.
+// it by an observation of its own). Each is stated under each SQLSTATE of
+// syncDReserveStatedStates with each message of syncDReserveStated. A row is
+// refused as stated only when its SQLSTATE and its whole message are the
+// observed refusal's own. Each group first reads its own call's answer and
+// requires the one the group says (A119): a matrix whose accepted call is
+// refused, or whose refusal is another one, fails here.
 func (f syncDBindingFixture) reserveRefusalMatrix(name string, call func(syncDReserveRefusalRow)) (int, []string) {
 	f.t.Helper()
 	syncDAssert(f.t, slices.Equal(syncDReserveStated("aBcd")[:18], []string{"aBcd", "aBc", "Bcd", "aBcdx", "xaBcd", "aBc#", "#Bcd", "ABCD", " aBcd ", "",
-		"aB", "cd", "Bc", " aBcd", "aBcd ", "aB#d", "ABcd", "abcd"}) && len(syncDReserveStated("aBcd")) == 41,
-		name+": the matrix does not state the eighteen relations and the leaves' 23 messages")
+		"aB", "cd", "Bc", " aBcd", "aBcd ", "aB#d", "ABcd", "abcd"}) && len(syncDReserveStated("aBcd")) == 41 &&
+		len(slices.Compact(slices.Sorted(slices.Values(syncDReserveStatedStates)))) == 12,
+		name+": the matrix does not state the eighteen relations, the leaves' 23 messages and twelve different SQLSTATEs")
 	healthy := f.reserveArgs(f.reserveReady(nil, name))
 	target, branch, digit := healthy, healthy, healthy
 	target.realm = f.realm + ".other"
 	branch.branch = "reuse"
 	digit.op = "ZZ"
+	observe := func(a syncDReserveArgs) (string, string) {
+		f.exec(name+": matrix savepoint failed", "SAVEPOINT sync_d_reserve_matrix")
+		code, text := syncDObserveError(f.reserveRows(a).err)
+		f.exec(name+": matrix savepoint rollback failed", "ROLLBACK TO SAVEPOINT sync_d_reserve_matrix")
+		f.exec(name+": matrix savepoint release failed", "RELEASE SAVEPOINT sync_d_reserve_matrix")
+		return code, text
+	}
 	rows, stated := 0, []string(nil)
 	group := func(kind string, a syncDReserveArgs, state, message string, messages []string) {
-		for _, s := range []string{"D0001", "D0002", "D0003", "22023"} {
+		code, text := observe(a)
+		syncDAssert(f.t, code == state && text == message, name+": the matrix's "+kind+" call is not answered as its group says")
+		for _, s := range syncDReserveStatedStates {
 			for i, m := range messages {
 				r := syncDReserveRefusalRow{id: fmt.Sprintf("%s/%s/%02d", kind, s, i), state: s, message: m, args: a,
 					stated: s == state && m == message}
@@ -91,8 +113,10 @@ func (f syncDBindingFixture) reserveRefusalMatrix(name string, call func(syncDRe
 			}
 		}
 	}
-	// The healthy call is accepted: it is refused as nothing.
-	group("accepted", healthy, "", "", append([]string{""}, syncDReserveRefusalMessages...))
+	// The healthy call is accepted: its answer is no server error, which the
+	// observation names "unclassified" with an empty text, and which no row
+	// states.
+	group("accepted", healthy, "unclassified", "", append([]string{""}, syncDReserveRefusalMessages...))
 	// A member on a stream without a counter: from here on the healthy call
 	// is R19's refusal; R6 and R9 refuse before the stream is read.
 	f.reserveChain(syncDRsvStream, 1, name)
@@ -100,10 +124,7 @@ func (f syncDBindingFixture) reserveRefusalMatrix(name string, call func(syncDRe
 	group("branch", branch, "D0003", syncDRsvBranch, syncDReserveStated(syncDRsvBranch))
 	group("stream", healthy, "D0002", syncDRsvFrontier, syncDReserveStated(syncDRsvFrontier))
 	// The fourth refusal's text is the server's own: read it once here.
-	f.exec(name+": matrix savepoint failed", "SAVEPOINT sync_d_reserve_matrix")
-	code, text := syncDObserveError(f.reserveRows(digit).err)
-	f.exec(name+": matrix savepoint rollback failed", "ROLLBACK TO SAVEPOINT sync_d_reserve_matrix")
-	f.exec(name+": matrix savepoint release failed", "RELEASE SAVEPOINT sync_d_reserve_matrix")
+	code, text := observe(digit)
 	syncDAssert(f.t, code == "22023" && len(text) > 4 && text != strings.ToLower(text) && text[:1] != strings.ToUpper(text[:1]),
 		name+": the matrix's fourth refusal is not a 22023 whose text holds an upper-case letter after a lower-case first one")
 	group("digit", digit, "22023", text, syncDReserveStated(text))
@@ -128,8 +149,11 @@ func syncDReserveFirstWrong(got, want []string) string {
 // (A118): over twelve SQLSTATE texts and the eighteen message texts of the
 // matrix's relations, each list pairwise different, observed and stated in
 // every combination, the decision must answer true exactly where the
-// observed SQLSTATE and the observed message are the stated ones. It
-// returns the first case that is wrong, or the empty text.
+// observed SQLSTATE and the observed message are the stated ones. The
+// observed side is a server error made here (A119); an answer that is no
+// server error (none, or another error) is as stated only under the
+// observation's own name for it and the empty text. It returns the first
+// case that is wrong, or the empty text.
 func syncDReserveDecisionWrong() string {
 	states := []string{"D0001", "D0002", "D0003", "22023", "d0001", "D000", "0001", "D00011", "", " D0001", "D0001 ", "unclassified"}
 	texts := syncDReserveStated("aBcd")[:18]
@@ -140,11 +164,21 @@ func syncDReserveDecisionWrong() string {
 	}
 	for i, code := range states {
 		for j, text := range texts {
+			answer := &pgconn.PgError{Code: code, Message: text}
 			for k, state := range states {
 				for l, message := range texts {
-					if syncDReserveAsStated(code, text, state, message) != (i == k && j == l) {
+					if syncDReserveAsStated(answer, state, message) != (i == k && j == l) {
 						return fmt.Sprintf("observed %d/%d stated %d/%d", i, j, k, l)
 					}
+				}
+			}
+		}
+	}
+	for i, answer := range []error{nil, errors.New("D0001")} {
+		for k, state := range states {
+			for l, message := range texts {
+				if syncDReserveAsStated(answer, state, message) != (state == "unclassified" && message == "") {
+					return fmt.Sprintf("no server error %d stated %d/%d", i, k, l)
 				}
 			}
 		}
@@ -168,7 +202,7 @@ func syncDReserveHelperLeaves(f syncDBindingFixture, name string) {
 			})
 			want = append(want, fmt.Sprintf("%s=%t", r.id, r.stated))
 		})
-		syncDAssert(f.t, rows == 752 && len(want) == rows && slices.Equal(stated, syncDReserveStatedRows) && slices.Equal(got, want),
+		syncDAssert(f.t, rows == 2256 && len(want) == rows && slices.Equal(stated, syncDReserveStatedRows) && slices.Equal(got, want),
 			name+": the refusal check passed another message, another SQLSTATE or an accepted call: "+syncDReserveFirstWrong(got, want))
 		wrong := syncDReserveDecisionWrong()
 		syncDAssert(f.t, wrong == "", name+": the refusal decision is not the equality of both SQLSTATEs and both whole messages: "+wrong)
@@ -177,17 +211,19 @@ func syncDReserveHelperLeaves(f syncDBindingFixture, name string) {
 		// the same matrix: a fixture that records the failure in place of
 		// the test makes every call. A call refused as stated records
 		// nothing; every other call records its own row's text, with the
-		// fixture's site, in order; every row is called.
+		// fixture's site, in order; every row is called. The site begins
+		// and the row's text ends with a space: a trimmed failure text is
+		// another text (A119).
 		var got, want []string
 		g := f
-		g.site, g.refusalLog = "wrapper", &got
+		g.site, g.refusalLog = " wrapper", &got
 		rows, stated := f.reserveRefusalMatrix(name, func(r syncDReserveRefusalRow) {
-			g.reserveRefused(r.args, r.state, r.message, r.id)
+			g.reserveRefused(r.args, r.state, r.message, r.id+" ")
 			if !r.stated {
-				want = append(want, "wrapper: "+r.id)
+				want = append(want, " wrapper: "+r.id+" ")
 			}
 		})
-		syncDAssert(f.t, rows == 752 && len(want) == rows-len(stated) && slices.Equal(stated, syncDReserveStatedRows) && slices.Equal(got, want),
+		syncDAssert(f.t, rows == 2256 && len(want) == rows-len(stated) && slices.Equal(stated, syncDReserveStatedRows) && slices.Equal(got, want),
 			name+": the refusal wrapper did not fail exactly the calls that were not refused as stated, each with its own text: "+syncDReserveFirstWrong(got, want))
 	case "ImageSeesPeerWrites":
 		// The account image holds the stage's part and the stream's part: a
