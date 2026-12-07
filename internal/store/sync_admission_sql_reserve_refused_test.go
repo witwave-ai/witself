@@ -146,7 +146,7 @@ func syncDReservePhaseLeaves(f syncDBindingFixture, name string) {
 		// A phase outside the five names: sync_d_require (0004:201).
 		in := f.reserveReady(nil, name)
 		f.patch(name+": phase patch failed", `{"phase":"settled"}`)
-		f.reserveRefused(f.reserveArgs(in), "D0003", "sync admission binding integrity", name+": an unknown phase was not refused by sync_d_require")
+		f.reserveRefused(f.reserveArgs(in), "D0003", syncDStgIntegrity, name+": an unknown phase was not refused by sync_d_require")
 	default:
 		f.t.Fatal("unknown reserve phase leaf: " + name)
 	}
