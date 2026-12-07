@@ -46,7 +46,12 @@ func testDrillStartupWindows(t *testing.T) {
 		entered := false
 		ctx := drillStartupProbe{r.ctx, func(stack string) { entered = entered || strings.Contains(stack, "drillCopyCheckAllocation|") }}
 		s, err := drillStartupAdmit(ctx, r, r.lock)
-		drillAssert(t, !entered && s == nil && err == (drillCopyError{reason: "target_shape"}), "startup crossed the NTFS clone junction")
+		drillStartupClose(t, s)
+		// The whole recovery tree is validated before the clone is looked at:
+		// a junction below it is refused at that boundary, not as a clone shape.
+		drillAssert(t, !entered, "startup reached the allocation proof behind an NTFS clone junction")
+		drillAssert(t, s == nil, "startup returned a state for a clone that holds an NTFS junction")
+		drillAssert(t, err == (drillCopyError{reason: "boundary_refused"}), "startup did not refuse the NTFS clone junction at the recovery boundary")
 		checkpointUnchanged(t, r.c, before)
 		t.Log("drill-windows startup tree reparse refusal passed")
 	})
