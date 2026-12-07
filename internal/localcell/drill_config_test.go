@@ -25,6 +25,15 @@ func TestDrillIsolation(t *testing.T) {
 	testDrillStartupContexts(t)
 	testDrillStartupConfigs(t)
 	testDrillStartupSources(t)
+	testDrillStartupRecord(t)
+	testDrillStartupClone(t)
+	testDrillStartupFootprint(t)
+	testDrillStartupPolicyFiles(t)
+	testDrillStartupServiceMetadata(t)
+	testDrillStartupListings(t)
+	testDrillStartupPortBoundaries(t)
+	testDrillStartupConfigSizes(t)
+	testDrillStartupFinalRecord(t)
 }
 
 func testDrillWriterLanguage(t *testing.T) {
