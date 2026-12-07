@@ -65,6 +65,28 @@ func testDrillEndpointEvidence(t *testing.T) {
 			owned, err := drillCheckEndpoint(drillOwnedEndpoint())
 			drillAssert(t, owned && err == nil, "matching endpoint evidence did not prove ownership")
 		})
+		t.Run("owned_bounds", func(t *testing.T) {
+			for _, row := range []struct {
+				name   string
+				change func(*drillEndpointFixture)
+			}{
+				{"lowest_port", func(o *drillEndpointFixture) {
+					o.endpoint = netip.AddrPortFrom(o.endpoint.Addr(), 1024)
+					o.listenerEndpoint, o.filePort = o.endpoint, o.endpoint.Port()
+				}},
+				{"child_two", func(o *drillEndpointFixture) { o.childPID, o.filePID, o.listenerPID = 2, 2, 2 }},
+				{"first_epoch_one", func(o *drillEndpointFixture) { o.firstEpoch, o.fileEpoch, o.lastEpoch = 1, 2, 3 }},
+				{"epoch_at_first", func(o *drillEndpointFixture) { o.fileEpoch = o.firstEpoch }},
+				{"epoch_at_last", func(o *drillEndpointFixture) { o.fileEpoch = o.lastEpoch }},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					o := drillOwnedEndpoint()
+					row.change(&o)
+					owned, err := drillCheckEndpoint(o)
+					drillAssert(t, owned && err == nil, "matching endpoint evidence did not prove ownership")
+				})
+			}
+		})
 		for _, row := range []struct {
 			name   string
 			change func(*drillEndpointFixture)
@@ -78,7 +100,16 @@ func testDrillEndpointEvidence(t *testing.T) {
 				o.endpoint = netip.AddrPortFrom(o.endpoint.Addr(), 1023)
 				o.listenerEndpoint, o.filePort = o.endpoint, o.endpoint.Port()
 			}},
+			{"expected_port_far", func(o *drillEndpointFixture) {
+				o.endpoint = netip.AddrPortFrom(o.endpoint.Addr(), 80)
+				o.listenerEndpoint, o.filePort = o.endpoint, o.endpoint.Port()
+			}},
+			{"expected_port_zero", func(o *drillEndpointFixture) {
+				o.endpoint = netip.AddrPortFrom(o.endpoint.Addr(), 0)
+				o.listenerEndpoint, o.filePort = o.endpoint, o.endpoint.Port()
+			}},
 			{"child_pid", func(o *drillEndpointFixture) { o.childPID, o.filePID, o.listenerPID = 1, 1, 1 }},
+			{"child_pid_zero", func(o *drillEndpointFixture) { o.fileState, o.childPID = "absent", 0 }},
 			{"child_incarnation", func(o *drillEndpointFixture) {
 				o.childIncarnation, o.beforeIncarnation, o.afterIncarnation = "", "", ""
 			}},
@@ -88,13 +119,20 @@ func testDrillEndpointEvidence(t *testing.T) {
 			{"pid_child", func(o *drillEndpointFixture) { o.filePID++ }},
 			{"pid_dir", func(o *drillEndpointFixture) { o.fileDirectoryMatches = false }},
 			{"epoch_window", func(o *drillEndpointFixture) { o.firstEpoch = 0 }},
+			{"epoch_window_negative", func(o *drillEndpointFixture) { o.firstEpoch, o.fileEpoch, o.lastEpoch = -5, -3, 0 }},
 			{"pid_epoch", func(o *drillEndpointFixture) { o.fileEpoch = o.firstEpoch - 1 }},
+			{"pid_epoch_far", func(o *drillEndpointFixture) { o.fileEpoch = o.firstEpoch - 50 }},
 			{"pid_epoch_high", func(o *drillEndpointFixture) { o.fileEpoch = o.lastEpoch + 1 }},
+			{"pid_epoch_high_far", func(o *drillEndpointFixture) { o.fileEpoch = o.lastEpoch + 50 }},
 			{"pid_port", func(o *drillEndpointFixture) { o.filePort++ }},
 			{"pid_ready", func(o *drillEndpointFixture) { o.fileReady = false }},
 			{"file_state", func(o *drillEndpointFixture) { o.fileState = "invalid" }},
 			{"missing_owner", func(o *drillEndpointFixture) { o.listenerPID = 0 }},
+			{"missing_owner_negative", func(o *drillEndpointFixture) {
+				o.fileState, o.childAlive, o.childBindFailed, o.listenerPID = "absent", false, true, -1
+			}},
 			{"ambiguous", func(o *drillEndpointFixture) { o.listenerCount++ }},
+			{"listener_count_zero", func(o *drillEndpointFixture) { o.listenerCount = 0 }},
 			{"wildcard", func(o *drillEndpointFixture) {
 				o.listenerEndpoint = netip.AddrPortFrom(netip.IPv4Unspecified(), o.listenerEndpoint.Port())
 			}},
@@ -113,6 +151,12 @@ func testDrillEndpointEvidence(t *testing.T) {
 					"unproved endpoint evidence did not refuse")
 			})
 		}
+		t.Run("bind_theft_lowest_owner", func(t *testing.T) {
+			o := drillOwnedEndpoint()
+			o.fileState, o.childAlive, o.childBindFailed, o.listenerPID = "absent", false, true, 1
+			owned, err := drillCheckEndpoint(o)
+			drillAssert(t, !owned && err == (drillStartupError{reason: "bind_theft"}), "competing bind did not return theft")
+		})
 		t.Run("pending", func(t *testing.T) {
 			for _, state := range []string{"partial", "absent"} {
 				t.Run(state, func(t *testing.T) {

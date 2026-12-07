@@ -76,6 +76,7 @@ func testDrillInvalidTuple(t *testing.T) {
 			{"zero_port", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}}},
 			{"low_port", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 1023}},
 			{"overflow", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 65536 + 14000}},
+			{"overflow_boundary", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 65536}},
 		} {
 			t.Run(row.name, func(t *testing.T) {
 				const refused = "candidate tuple was not refused"
@@ -93,6 +94,28 @@ func testDrillInvalidTuple(t *testing.T) {
 				})
 				drillAssert(t, guard == nil && err == (drillStartupError{reason: "endpoint_unproved"}), refused)
 				drillAssert(t, listener.closes == 1, "invalid candidate was not closed once")
+			})
+		}
+	})
+	t.Run("tuple_bounds", func(t *testing.T) {
+		for _, row := range []struct {
+			name string
+			port int
+		}{{"lowest", 1024}, {"highest", 65535}} {
+			t.Run(row.name, func(t *testing.T) {
+				listener := drillFixtureListener(row.port)
+				calls := 0
+				guard, err := allocateDrillPort(t.Context(), Ports{}, Ports{}, func(context.Context) (net.Listener, error) {
+					calls++
+					return listener, nil
+				})
+				drillAssert(t, calls == 1, "boundary candidate requested another bind")
+				drillAssert(t, err == nil && guard != nil, "boundary candidate did not produce a guard")
+				wantPort := listener.Addr().(*net.TCPAddr).AddrPort().Port()
+				drillAssert(t, guard.listener == listener && guard.endpoint.Port() == wantPort,
+					"guard did not retain the boundary candidate")
+				drillAssert(t, listener.closes == 0, "boundary candidate was closed before release")
+				drillAssert(t, guard.release() == nil && listener.closes == 1, "boundary candidate was not released once")
 			})
 		}
 	})
@@ -188,7 +211,21 @@ func testDrillSourcePorts(t *testing.T) {
 		for _, row := range []struct {
 			name string
 			port int
-		}{{"current", live.Postgres}, {"kept", kept.Postgres}, {"non_postgres", live.WorkerMetrics}} {
+		}{
+			{"current", live.Postgres}, {"kept", kept.Postgres}, {"non_postgres", live.WorkerMetrics},
+			{"current_postgres", live.Postgres},
+			{"current_server_api", live.ServerAPI},
+			{"current_server_health", live.ServerHealth},
+			{"current_server_metrics", live.ServerMetrics},
+			{"current_worker_health", live.WorkerHealth},
+			{"current_worker_metrics", live.WorkerMetrics},
+			{"kept_postgres", kept.Postgres},
+			{"kept_server_api", kept.ServerAPI},
+			{"kept_server_health", kept.ServerHealth},
+			{"kept_server_metrics", kept.ServerMetrics},
+			{"kept_worker_health", kept.WorkerHealth},
+			{"kept_worker_metrics", kept.WorkerMetrics},
+		} {
 			t.Run(row.name, func(t *testing.T) {
 				excluded, selected := drillFixtureListener(row.port), drillFixtureListener(14000)
 				calls := 0
