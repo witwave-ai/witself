@@ -121,6 +121,21 @@ func testDrillEndpointEvidence(t *testing.T) {
 					owned, err := drillCheckEndpoint(o)
 					drillAssert(t, !owned && err == nil, "incomplete endpoint evidence was not pending")
 				})
+				// The ordinary wait: the child has not bound yet, so no listener is observed at all.
+				t.Run(state+"_no_listener", func(t *testing.T) {
+					o := drillOwnedEndpoint()
+					o.fileState, o.listenerCount, o.listenerPID, o.listenerEndpoint = state, 0, 0, netip.AddrPort{}
+					owned, err := drillCheckEndpoint(o)
+					drillAssert(t, !owned && err == nil, "incomplete endpoint evidence without a listener was not pending")
+				})
+				// Ruling M26: a listener of another owner does not end the wait. The answer stays pending and is
+				// never "owned"; the refusal comes with the complete evidence, a failed bind or the deadline.
+				t.Run(state+"_other_owner", func(t *testing.T) {
+					o := drillOwnedEndpoint()
+					o.fileState, o.listenerPID = state, 10
+					owned, err := drillCheckEndpoint(o)
+					drillAssert(t, !owned && err == nil, "incomplete endpoint evidence with another listener owner was not pending")
+				})
 			}
 		})
 	})

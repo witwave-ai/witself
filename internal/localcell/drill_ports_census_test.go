@@ -85,6 +85,13 @@ func drillPortsCensus(source string) []string {
 	failures["ports_imports"] = imports != 1 || exactImports != 1
 	failures["ports_guard"] = guards != 1 || exactGuards != 1
 	failures["ports_declarations"] = unexpected != 0 || len(seen) != len(wantCalls) || file.Name.Name != "localcell"
+	// The file's entry in the transfer grants pins its two context reads. The same entry would let the file
+	// name the copy family's state and refusal types: it names neither, its refusals are the startup family's.
+	for node := range ast.Preorder(file) {
+		if id, ok := node.(*ast.Ident); ok && (id.Name == "drillCopyState" || id.Name == "drillCopyError") {
+			failures["ports_names"] = true
+		}
+	}
 	var result []string
 	for key, failed := range failures {
 		if failed {
@@ -165,13 +172,15 @@ func TestDrillPortsSourceCensus(t *testing.T) {
 		{"listen", `config.Listen(ctx, "tcp4", addr(0))`, `config.Listen(ctx, "tcp", addr(0))`, "ports_calls:listenDrillCandidate"},
 		{"options", "var config net.ListenConfig", "var config net.ListenConfig\n\tconfig.Control = nil", "ports_calls:listenDrillCandidate"},
 		{"candidate_order", "range live.all() {\n\t\texcluded[port] = true\n\t}\n\tfor _, port := range kept.all()", "range kept.all() {\n\t\texcluded[port] = true\n\t}\n\tfor _, port := range live.all()", "ports_calls:allocateDrillPort"},
+		{"copy_refusal", "unproved := drillStartupError", "unproved := drillCopyError", "ports_names"},
+		{"copy_state", "type drillPortGuard", "var planted *drillCopyState\n\ntype drillPortGuard", "ports_declarations ports_names"},
 		{"pure", "unproved := drillStartupError", "o.endpoint.Port()\n\tunproved := drillStartupError", "ports_calls:drillCheckEndpoint"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			drillAssert(t, strings.Count(source, row.old) == 1, "port census fixture site changed")
 			fixture := strings.Replace(source, row.old, row.new, 1)
 			for _, ending := range []string{"\n", "\r\n"} {
-				if failures := drillPortsCensus(strings.ReplaceAll(fixture, "\n", ending)); !slices.Equal(failures, []string{row.want}) {
+				if failures := drillPortsCensus(strings.ReplaceAll(fixture, "\n", ending)); !slices.Equal(failures, strings.Fields(row.want)) {
 					t.Fatalf("planted port census change escaped: want %s, got %v", row.want, failures)
 				}
 			}
