@@ -20,6 +20,11 @@ func TestDrillIsolation(t *testing.T) {
 	testDrillOrdinaryConfig(t)
 	testDrillArguments(t)
 	testDrillFixedProfile(t)
+	testDrillCopyRefusesVerified(t)
+	testDrillStartupLocks(t)
+	testDrillStartupContexts(t)
+	testDrillStartupConfigs(t)
+	testDrillStartupSources(t)
 }
 
 func testDrillWriterLanguage(t *testing.T) {

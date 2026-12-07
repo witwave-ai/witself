@@ -25,7 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
-	drillAdmissionFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
+	drillAdmissionFile, drillStartupAdmissionFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -726,7 +726,8 @@ var checkpointSystemSelectors = map[string][]string{"checkpoint_unix.go": {"sysc
 const drillAdmissionFile, drillAdmissionAnchor = "drill_copy_admission.go", "func drillCopyNamedReader("
 
 var drillAdmissionCalls = map[string][]string{
-	"admitDrillCopy": {
+	"admitDrillCopy": {"c.admitDrillTree(ctx, drillID, checkpointID, op, allowance, false)"},
+	"admitDrillTree": {
 		"c.validateRecovery()", "readManifest(ctx, c.cfg.Root)", "c.openDrillCopyRecovery()", "c.checkpointOps(ctx)",
 		"drillValidID(drillID)", "drillValidID(strings.ToLower(name))", "drillValidCheckpointID(checkpointID)", "drillValidOperationID(op)", "drillParseRecord(data)",
 		`ops.beforeStep("copy_source", "")`, "drillRootNames(recovery)", "drillRootNames(drill)", "drillReserveRoot(recovery, checkpointID)", "drillReserveRoot(recovery, drillID)", "drillReserveRoot(drill, drillReserveClone)",
@@ -746,6 +747,39 @@ var drillAdmissionCalls = map[string][]string{
 	"drillCopyCheckAllocation": {"drillCopyOpenRetry(ctx, root, name, false, budget, ops)"},
 	"drillCopyDigest":          {"checkpointHash(reader)"},
 	"drillCopyFailure":         {"drillReserveReason(err, reason)"},
+}
+
+const drillStartupAdmissionFile = "drill_config_admission.go"
+
+var drillStartupAdmissionCalls = map[string][]string{
+	"admitDrillLaunchLocked": {"c.drillSourceLockHeld(lock)", "bindOperation(stepCtx)", "drillCopyContextResult(ctx)", "c.drillSourceIntent(ctx)",
+		"c.admitDrillTree(ctx, drillID, checkpointID, op, allowance, true)", "func() { if err != nil { _ = s.close() } }()", "s.close()", `drillStartupRefusal(ctx, "source_not_cold")`,
+		"drillSourcePortsValid(s.livePorts)", "drillSourcePortsValid(s.keptPorts)", `drillStartupRefusal(ctx, "source_ports")`, "c.verifyClone(ctx, s)",
+		"c.drillSourceCold(ctx)", "drillReadStartup(ctx, s)", "c.checkCopyRecord(ctx, s)", `drillStartupRefusal(ctx, "record_binding")`, "drillCopyContextResult(ctx)"},
+	"drillSourceLockHeld": {"len(lock.files)", `c.path(".owner.lock")`, `c.path("run", "operation.lock")`, "file.Name()"},
+	"drillSourceIntent": {"c.maintenanceFenceAllows(ctx, 0)", `drillStartupRefusal(ctx, "source_intent")`, "privateDir(c.cfg.Root, false)",
+		`drillStartupRefusal(ctx, "source_intent")`, "drillCopyContextResult(ctx)", "os.ReadDir(c.cfg.Root)", `drillStartupRefusal(ctx, "source_intent")`,
+		"drillCopyContextResult(ctx)", `drillSourceNameMatches(entry.Name(), "service")`, "entry.Name()", "entry.Name()", "entry.IsDir()", `drillStartupRefusal(ctx, "source_intent")`,
+		`privateDir(c.path("service"), false)`, `c.path("service")`, `drillStartupRefusal(ctx, "source_intent")`, "drillCopyContextResult(ctx)",
+		`os.ReadDir(c.path("service"))`, `c.path("service")`, `drillStartupRefusal(ctx, "source_intent")`, "drillCopyContextResult(ctx)",
+		`drillSourceNameMatches(entry.Name(), "transition.json")`, "entry.Name()", `drillStartupRefusal(ctx, "source_intent")`,
+		`drillSourceNameMatches(entry.Name(), "descriptor.json")`, "entry.Name()", "entry.Name()", "entry.Type().IsRegular()", "entry.Type()",
+		`drillStartupRefusal(ctx, "source_intent")`, `drillStartupRefusal(ctx, "source_intent")`, "c.serviceDescriptor(ctx)", `drillStartupRefusal(ctx, "source_intent")`, "drillCopyContextResult(ctx)"},
+	"drillSourceNameMatches": {`strings.EqualFold(strings.TrimRight(name, " ."), canonical)`, `strings.TrimRight(name, " .")`},
+	"drillSourcePortsValid":  {},
+	"drillSourceCold": {"drillCopyContextResult(ctx)", "c.checkpointCold(ctx)", `drillStartupRefusal(ctx, "source_not_cold")`, "drillCopyContextResult(ctx)",
+		"c.validatePostgresDirectory()", `drillStartupRefusal(ctx, "source_not_cold")`, "drillCopyContextResult(ctx)", `os.ReadDir(c.path("pg"))`, `c.path("pg")`,
+		`drillStartupRefusal(ctx, "source_not_cold")`, `drillSourceNameMatches(entry.Name(), "postmaster.pid")`, "entry.Name()", `drillStartupRefusal(ctx, "source_not_cold")`, "drillCopyContextResult(ctx)"},
+	"drillReadStartup": {"drillStartupLeaf(name)", "drillStartupRefusal(ctx, reason)", "slices.Contains(names, name)",
+		`slices.BinarySearchFunc(entries, "pg/"+name, func(entry checkpointInventoryEntry, path string) int { return strings.Compare(entry.Path, path) })`,
+		"strings.Compare(entry.Path, path)", `drillStartupRefusal(ctx, "config_unreadable")`, "drillReadStartupFile(ctx, s, entries[index])", "drillStartupPolicy(nil, main, automatic)"},
+	"drillReadStartupFile": {"drillCopyContextResult(ctx)", `drillStartupRefusal(ctx, "config_unreadable")`, `drillStartupRefusal(ctx, "config_unreadable")`,
+		"drillCopyOpenRetry(ctx, s.clone, entry.Path, false, s.budget, s.ops)", `drillStartupRefusal(ctx, "config_unreadable")`,
+		"drillCopyCheckFile(ctx, f, *entry.Size, true)", "f.Close()", `drillStartupRefusal(ctx, "config_unreadable")`,
+		"io.ReadAll(io.LimitReader(checkpointContextReader{ctx, f}, drillConfigMax+1))", "io.LimitReader(checkpointContextReader{ctx, f}, drillConfigMax+1)",
+		"f.Close()", "int64(len(data))", "len(data)", `drillStartupRefusal(ctx, "config_unreadable")`, "sha256.Sum256(data)", "hex.EncodeToString(digest[:])",
+		`drillStartupRefusal(ctx, "config_unreadable")`, "drillCopyContextResult(ctx)"},
+	"drillStartupRefusal": {"drillCopyContextResult(ctx)"},
 }
 
 const drillTransferFile, drillCopyRecordFile = "drill_copy.go", "drill_copy_record.go"
@@ -939,6 +973,33 @@ func drillCopyTransferPins(name string, file *ast.File, failures map[string]bool
 	return pinned
 }
 
+func drillStartupPins(file *ast.File, failures map[string]bool) map[ast.Node]bool {
+	pinned, checked := map[ast.Node]bool{}, map[string]bool{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			group, imports := decl.(*ast.GenDecl)
+			failures["drill_startup_declarations"] = failures["drill_startup_declarations"] || !imports || group.Tok != token.IMPORT
+			continue
+		}
+		want, known := drillStartupAdmissionCalls[fn.Name.Name]
+		var calls []string
+		for node := range ast.Preorder(fn.Body) {
+			if call, ok := node.(*ast.CallExpr); ok {
+				var printed strings.Builder
+				_ = printer.Fprint(&printed, token.NewFileSet(), call)
+				calls = append(calls, strings.Join(strings.Fields(printed.String()), " "))
+				pinned[call.Fun] = true
+				pinned[referencesIdentifier(call.Fun)] = true
+			}
+		}
+		failures["drill_startup_calls:"+fn.Name.Name] = !known || checked[fn.Name.Name] || !slices.Equal(calls, want)
+		checked[fn.Name.Name] = true
+	}
+	failures["drill_startup_declarations"] = failures["drill_startup_declarations"] || len(checked) != len(drillStartupAdmissionCalls)
+	return pinned
+}
+
 func drillAdmissionPins(name string, file *ast.File, failures map[string]bool) map[ast.Node]bool {
 	pinned := map[ast.Node]bool{}
 	owners := drillAdmissionCalls
@@ -947,6 +1008,8 @@ func drillAdmissionPins(name string, file *ast.File, failures map[string]bool) m
 			"verifyCheckpointDocuments": {"checkpointVerifyNamedReader(ctx, budget, ops, dir)", "verifyCheckpointDocumentsFrom(ctx, id, checkpointVerifyNamedReader(ctx, budget, ops, dir))"},
 			"verifyCheckpoint":          {"checkpointDecodeManifest(r)", "checkpointManifestMatches(manifest, witness)"},
 			"Read":                      {"r.reader.Read(p)"}, "Seek": {"r.reader.Seek(offset, whence)"}}
+	} else if name == drillStartupAdmissionFile {
+		return drillStartupPins(file, failures)
 	} else if name != drillAdmissionFile {
 		return pinned
 	}
@@ -1620,6 +1683,14 @@ func checkpointSourceContract(sources map[string]string) []string {
 				(types.ExprString(call.Fun) != "readRegular" || len(call.Args) > 1 && types.ExprString(call.Args[1]) == "openPostgresReader") {
 				markRead(call.Args)
 			}
+			if call, ok := node.(*ast.CallExpr); ok && name == drillStartupAdmissionFile && admission[call.Fun] {
+				switch types.ExprString(call) {
+				case `os.ReadDir(c.path("pg"))`:
+					markRead(call.Args)
+				case `c.path("run", "operation.lock")`:
+					read[call] = true // the exact lock handle name comparison
+				}
+			}
 			return true
 		})
 		for _, declaration := range file.Decls {
@@ -1711,7 +1782,8 @@ func checkpointSourceContract(sources map[string]string) []string {
 				}
 				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] != "" {
 					origin := declared[identifier.Name]
-					copyCapability := name == drillAdmissionFile && owner == "admitDrillCopy" && identifier.Name == "drillCopySupported"
+					copyCapability := (name == drillAdmissionFile && owner == "admitDrillTree" ||
+						name == drillStartupAdmissionFile && owner == "admitDrillLaunchLocked") && identifier.Name == "drillCopySupported"
 					if drillCopyCalls[origin] != nil && drillCopyCalls[name] == nil && !admission[node] && !copyCapability {
 						failures["drill_copy_reference:"+name+":"+identifier.Name] = true
 					}
@@ -1730,6 +1802,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 					}
 				}
 				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] == drillAdmissionFile && name != drillAdmissionFile && !admission[node] &&
+					(name != drillStartupAdmissionFile || !slices.Contains([]string{"drillCopyState", "drillCopyError"}, identifier.Name)) &&
 					(drillCopyTransferGrants[name] == nil || !slices.Contains([]string{"drillCopyState", "drillCopyError"}, identifier.Name)) {
 					failures["drill_admission_caller:"+name+":"+identifier.Name] = true
 				}
@@ -2194,7 +2267,7 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"admission_external_open", "checkpoint.go", tail, "var copyProbe = drillCopyOpen\n" + tail, "drill_copy_reference:checkpoint.go:drillCopyOpen"},
 		{"admission_extra_witness", "checkpoint_verify.go", "func verifyCheckpointDocumentsFrom(", "func copyProbe(read checkpointNamedReader) { _ = read(checkpointWitnessName, nil) }\nfunc verifyCheckpointDocumentsFrom(", "document_reference:checkpointWitnessName:checkpoint_verify.go:copyProbe"},
 		{"admission_manifest_digest", drillAdmissionFile, "hex.EncodeToString(hash.Sum(nil)) != entry.SHA256", "false", "drill_admission_manifest_digest"},
-		{"admission_other_callback", drillAdmissionFile, "verifyCheckpointDocumentsFrom(ctx, checkpointID, read)", "verifyCheckpointDocumentsFrom(ctx, checkpointID, nil)", "drill_admission_call:drill_copy_admission.go:admitDrillCopy:verifyCheckpointDocumentsFrom(ctx, checkpointID, read)"},
+		{"admission_other_callback", drillAdmissionFile, "verifyCheckpointDocumentsFrom(ctx, checkpointID, read)", "verifyCheckpointDocumentsFrom(ctx, checkpointID, nil)", "drill_admission_call:drill_copy_admission.go:admitDrillTree:verifyCheckpointDocumentsFrom(ctx, checkpointID, read)"},
 		{"admission_witness_fallback", drillAdmissionFile, "err != nil || checkpointVerifyShape", "err == nil || checkpointVerifyShape", "drill_admission_witness_guard"},
 
 		{"drill_copy_flags", "drill_copy_linux.go", drillCopyFlags, strings.Replace(drillCopyFlags, "unix.O_WRONLY", "unix.O_WRONLY | unix.O_TRUNC", 1), "drill_copy_flags"},

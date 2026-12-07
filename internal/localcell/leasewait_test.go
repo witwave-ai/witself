@@ -169,7 +169,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).openCheckpointEntry", "(*Cell).admitDeleteCheckpoint", "openPrincipalCredentialFile", "(*checkpointTree).open", "(*checkpointTree).witness",
 	"readJSON", "readManifest", "readManifestBy", "readServiceRecordJSON", "readManifestJSON", "openAdmissionRecord", "(*Cell).readServiceControlEndpointRecordBy", "(*Cell).serviceControlSecretBy", "(*Cell).cleanupInterruption", "(*Cell).processState", "(*Cell).processStateWithRecord", "serviceAdapterRemovalHostLock", "(*Cell).checkpointCold",
 	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "drillCopyOpenRetry", "checkpointVerifyRead",
-	"(*Cell).reserveAndCopyDrillOperation", "(*Cell).reserveDrillLocked", "(*Cell).copyReservedDrillLocked", "(*Cell).admitDrillCopy", "(*Cell).runDrillCopy"})
+	"(*Cell).reserveAndCopyDrillOperation", "(*Cell).reserveDrillLocked", "(*Cell).copyReservedDrillLocked", "(*Cell).admitDrillCopy", "(*Cell).runDrillCopy",
+	"(*Cell).admitDrillTree", "(*Cell).drillSourceIntent", "(*Cell).drillSourceCold", "(*Cell).verifyClone", "(*Cell).checkCopyRecord", "drillReadStartup", "drillReadStartupFile"})
 
 // The service entries can call only these lease-aware readers with their own context.
 var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).serviceDescriptorForOwner (*Cell).readServiceDescriptor (*Cell).readServiceDescriptorForOwner
@@ -191,15 +192,23 @@ var leaseWaitServiceCalls = map[string]string{
 	drillSequenceFile + ":(*Cell).reserveAndCopyDrillOperation": "copyReservedDrillLocked reserveDrillLocked",
 	drillSequenceFile + ":(*Cell).copyReservedDrillLocked":      "admitDrillCopy runDrillCopy",
 	"drill_copy.go:(*drillCopyState).copyFile":                  "drillCopyOpenRetry drillCopyOpenRetry drillCopyOpenRetry",
+	"drill_copy.go:(*Cell).runDrillCopy":                        "checkCopyRecord checkCopyRecord verifyClone",
 	"drill_copy.go:(*Cell).verifyClone":                         "drillCopyOpenRetry drillCopyOpenRetry",
 	"drill_copy_record.go:drillCopySameName":                    "drillCopyOpen",
 	"drill_copy_record.go:(*Cell).publishDrillCopyRecord":       "drillCopyOpen",
 	"drill_copy_admission.go:drillCopyCheckAllocation":          "drillCopyOpenRetry",
-	"drill_copy_admission.go:(*Cell).admitDrillCopy":            "checkpointOps drillCopyOpenRetry drillCopyOpenRetry readManifest",
+	"drill_copy_admission.go:(*Cell).admitDrillCopy":            "admitDrillTree",
+	"drill_copy_admission.go:(*Cell).admitDrillTree":            "checkpointOps drillCopyOpenRetry drillCopyOpenRetry readManifest",
 	"drill_copy_admission.go:drillCopyNamedReader":              "checkpointVerifyRead drillCopyOpen",
 	"drill_copy_admission.go:drillCopyOpenRetry":                "drillCopyOpen",
 	"checkpoint_verify.go:checkpointVerifyNamedReader":          "checkpointVerifyRead",
 	"checkpoint_verify.go:(*Cell).verifyCheckpoint":             "checkpointVerifyRead checkpointVerifyRead",
+
+	drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked": "admitDrillTree checkCopyRecord drillReadStartup drillSourceCold drillSourceIntent verifyClone",
+	drillStartupAdmissionFile + ":(*Cell).drillSourceIntent":      "maintenanceFenceAllows serviceDescriptor",
+	drillStartupAdmissionFile + ":(*Cell).drillSourceCold":        "checkpointCold",
+	drillStartupAdmissionFile + ":drillReadStartup":               "drillReadStartupFile",
+	drillStartupAdmissionFile + ":drillReadStartupFile":           "drillCopyOpenRetry",
 
 	// The dark repair has the same per-owner, exact-callee contract as the service entry points.
 	"checkpoint_journal_binding_unix.go:openCheckpointJournalFile":           "waitOutLease",
@@ -379,10 +388,10 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 		"// bindOperation is the operation's context that ctx carries, else ctx itself.\nfunc bindOperation(ctx context.Context) context.Context {\n" +
 		"\tif operation, ok := ctx.Value(bindOperationKey{}).(context.Context); ok {\n\t\treturn operation\n\t}\n\treturn ctx\n}\n"}
 
-// The four boot bindings and the dark fresh-copy entry each read the carried
+// The boot bindings and the two dark drill entries each read the carried
 // operation once with bindOperation of their own context.
 var leaseWaitCarryReaders = []string{"commands.go:(*Cell).startChildPrepared", "lifecycle.go:(*Cell).Start", "reinstall.go:(*Cell).startRetainedPostgres",
-	"service_boot.go:(*Cell).startServicePostgres", drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked"}
+	"service_boot.go:(*Cell).startServicePostgres", drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked", drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked"}
 var leaseWaitDetachedNames = map[string]int{"files.go:leaseWaitDetachedKey": 1, "files.go:leaseWaitDetached": 2, "files_other.go:leaseWaitDone": 1,
 	"checkpoint.go:(*Cell).Checkpoint": 1, "checkpoint.go:(*Cell).DeleteCheckpoint": 1, "lifecycle.go:(*Cell).Inspect": 1}
 var leaseWaitReleased = []string{"checkpoint.go:(*Cell).Checkpoint", "checkpoint.go:(*Cell).DeleteCheckpoint", "lifecycle.go:(*Cell).Inspect",
@@ -525,6 +534,13 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						own = leaseWaitBoundContext(info, holder, call, "ctx, cancel := c.deadline(parent)")
 					}
 					switch use.site + "/" + use.target {
+					case drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/admitDrillTree",
+						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/checkCopyRecord",
+						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/drillReadStartup",
+						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/drillSourceCold",
+						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/drillSourceIntent",
+						drillStartupAdmissionFile + ":(*Cell).admitDrillLaunchLocked/verifyClone":
+						own = leaseWaitBoundContext(info, holder, call, "ctx := bindOperation(stepCtx)")
 					case "service_control_exit.go:(*Cell).serveHostExit/validateHostExitEnvelope":
 						own = leaseWaitBoundContext(info, holder, call, "admissionCtx, admissionCancel := context.WithTimeout(ctx, serviceHostExitPhaseBudget(ctx, budgets.admission))")
 					case "service_control_exit.go:(*supervisor).finishHostExit/readJournal":
