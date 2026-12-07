@@ -2,6 +2,7 @@ package localcell
 
 import (
 	"context"
+	"math"
 	"net"
 	"net/netip"
 	"testing"
@@ -78,6 +79,7 @@ func testDrillEndpointEvidence(t *testing.T) {
 				{"first_epoch_one", func(o *drillEndpointFixture) { o.firstEpoch, o.fileEpoch, o.lastEpoch = 1, 2, 3 }},
 				{"epoch_at_first", func(o *drillEndpointFixture) { o.fileEpoch = o.firstEpoch }},
 				{"epoch_at_last", func(o *drillEndpointFixture) { o.fileEpoch = o.lastEpoch }},
+				{"epoch_at_max", func(o *drillEndpointFixture) { o.fileEpoch, o.lastEpoch = math.MaxInt64, math.MaxInt64 }},
 			} {
 				t.Run(row.name, func(t *testing.T) {
 					o := drillOwnedEndpoint()
