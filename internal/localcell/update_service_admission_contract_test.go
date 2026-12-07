@@ -498,6 +498,15 @@ func TestDrillMaintenanceAdmissionContractFixtures(t *testing.T) {
 			if failures := check(serviceAdmissionClone(control)); len(failures) != 0 {
 				t.Fatalf("unchanged control: %v", failures)
 			}
+			t.Run("SecondOwnerOtherFile", func(t *testing.T) {
+				const other = "drill_other_admission.go"
+				input := serviceAdmissionClone(control)
+				input[other] = "package localcell\n" + owner
+				failures := check(input)
+				for _, invariant := range []string{ownerName + "_owner_count", ownerName + "_file", other + "_reference_count", "global_count"} {
+					serviceAdmissionRequireInvariant(t, failures, invariant)
+				}
+			})
 			for _, fixture := range []struct{ name, before, after, invariant string }{
 				{"WrongFile", owner, "", ownerName + "_file"},
 				{"WrongReceiver", "func (c *Cell) " + ownerName, "func (c *Other) " + ownerName, ownerName + "_signature"},

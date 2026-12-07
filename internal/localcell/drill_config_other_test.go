@@ -23,6 +23,7 @@ func testDrillStartupListings(*testing.T)        {}
 func testDrillStartupPortBoundaries(*testing.T)  {}
 func testDrillStartupConfigSizes(*testing.T)     {}
 func testDrillStartupFinalRecord(*testing.T)     {}
+func testDrillStartupAdmissionGuards(*testing.T) {}
 
 func TestDrillStartupUnsupported(t *testing.T) {
 	var cell *Cell

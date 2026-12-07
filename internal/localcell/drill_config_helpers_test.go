@@ -44,8 +44,8 @@ func testDrillHelpers(t *testing.T) {
 		}
 	})
 	t.Run("helpers/setting_lines", func(t *testing.T) {
-		main := "ssl=off\nssl on\nssl'on'\n  SSL = off\nsslx=1\n#ssl=off\n"
-		want := []string{"ssl=off", "ssl on", "ssl'on'", "  SSL = off"}
+		main := "ssl=off\nssl on\nssl'on'\n  SSL = off\n\fssl=on\n\vssl=on\n\rssl=on\nsslx=1\n#ssl=off\n"
+		want := []string{"ssl=off", "ssl on", "ssl'on'", "  SSL = off", "\fssl=on", "\vssl=on", "\rssl=on"}
 		if !slices.Equal(drillSettingLines(main, []string{"ssl"}), want) {
 			t.Fatal("the setting selector must see every spelling of an assignment to the key")
 		}

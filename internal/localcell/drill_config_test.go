@@ -36,6 +36,8 @@ func TestDrillIsolation(t *testing.T) {
 	testDrillStartupConfigSizes(t)
 	testDrillStartupFinalRecord(t)
 	testDrillStartupSizeless(t)
+	testDrillStartupEntryType(t)
+	testDrillStartupAdmissionGuards(t)
 }
 
 func testDrillWriterLanguage(t *testing.T) {
@@ -554,7 +556,7 @@ func testDrillFixedProfile(t *testing.T) {
 func drillSettingLines(main string, keys []string) []string {
 	var selected []string
 	for _, line := range strings.Split(main, "\n") {
-		name := strings.TrimLeft(line, " \t")
+		name := strings.TrimLeft(line, " \t\f\v\r")
 		end := strings.IndexFunc(name, func(ch rune) bool {
 			return ch != '_' && ch != '.' && (ch < '0' || ch > '9') && (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z')
 		})
