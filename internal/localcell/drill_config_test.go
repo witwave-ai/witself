@@ -11,6 +11,7 @@ import (
 )
 
 func TestDrillIsolation(t *testing.T) {
+	testDrillPublish(t)
 	testDrillHelpers(t)
 	t.Run("writer_language", testDrillWriterLanguage)
 	testDrillAutomaticConfig(t)

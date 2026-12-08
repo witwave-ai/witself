@@ -151,13 +151,9 @@ func (c *Cell) admitDrillTree(ctx context.Context, drillID, checkpointID, op str
 	if err != nil || !drillCopySingleLink(s.recordFile) {
 		return nil, drillCopyFailure(ctx, err, "record_unreadable")
 	}
-	data, err := io.ReadAll(io.LimitReader(checkpointContextReader{ctx, s.recordFile}, drillMaxBytes+1))
-	if err != nil || ctx.Err() != nil {
-		return nil, drillCopyFailure(ctx, err, "record_unreadable")
-	}
-	record, err := drillParseRecord(data)
+	record, err := drillReadHeldRecord(ctx, s.recordFile)
 	if err != nil {
-		return nil, drillCopyError{reason: "record_unreadable"}
+		return nil, err
 	}
 	if record.DrillID != drillID || record.Binding.InstallationID != current.InstallationID ||
 		record.Binding.CheckpointID != checkpointID || record.OperationID != op {
@@ -246,6 +242,19 @@ func (c *Cell) admitDrillTree(ctx context.Context, drillID, checkpointID, op str
 		return nil, err
 	}
 	return s, nil
+}
+
+func drillReadHeldRecord(ctx context.Context, f *os.File) (drillRecord, error) {
+	reader := io.NewSectionReader(f, 0, drillMaxBytes+1)
+	data, err := io.ReadAll(checkpointContextReader{ctx, reader})
+	if err != nil || ctx.Err() != nil {
+		return drillRecord{}, drillCopyFailure(ctx, err, "record_unreadable")
+	}
+	record, err := drillParseRecord(data)
+	if err != nil {
+		return drillRecord{}, drillCopyError{reason: "record_unreadable"}
+	}
+	return record, nil
 }
 
 func (c *Cell) openDrillCopyRecovery() (*os.Root, *os.File, error) {

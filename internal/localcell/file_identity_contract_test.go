@@ -396,6 +396,31 @@ func drillCopyRecordLive(source []byte) bool {
 	return strings.Count(lf, drillCopyLiveRecord) == 1 && strings.Count(lf, "staged.Close()") == 2
 }
 
+var drillProfileLiveOrder = []struct{ proof, cleanup, early string }{
+	{"drillCopySameName(ctx, s.drill, name, writer)", "defer func() {\n\t\tif staged == nil {\n\t\t\t_ = drillConfigClose(writer)", "writer.Close()"},
+	{"drillReserveSame(staged, info, err)", "defer func() {\n\t\tfor _, f := range [...]*os.File{published, staged, ident, hba} {", "staged.Close()"},
+}
+
+func drillProfileLive(source string, row int) bool {
+	lf := strings.ReplaceAll(source, "\r\n", "\n")
+	pin := drillProfileLiveOrder[row]
+	return strings.Count(lf, pin.proof) == 1 && strings.Count(lf, pin.cleanup) == 1 &&
+		!strings.Contains(lf, pin.early) && strings.Index(lf, pin.cleanup) < strings.Index(lf, pin.proof)
+}
+
+func TestFileIdentitySourceContractDrillProfile(t *testing.T) {
+	lf := strings.ReplaceAll(admissionReadSources(t)[drillPublishFile], "\r\n", "\n")
+	for i, pin := range drillProfileLiveOrder {
+		from := "if !" + pin.proof
+		drillAssert(t, strings.Count(lf, from) == 1, "profile live-order mutation site changed")
+		mutant := strings.Replace(lf, from, "_ = "+pin.early+"\n\t"+from, 1)
+		for _, ending := range []string{"\n", "\r\n"} {
+			drillAssert(t, drillProfileLive(strings.ReplaceAll(lf, "\n", ending), i), "profile lost the proof before the deferred close")
+			drillAssert(t, !drillProfileLive(strings.ReplaceAll(mutant, "\n", ending), i), "profile accepted an early identity close")
+		}
+	}
+}
+
 func TestFileIdentitySourceContract(t *testing.T) {
 	sources := fileIdentityReadSources(t)
 	if !drillCopyRecordLive(sources[drillCopyRecordFile]) {

@@ -180,7 +180,7 @@ func testDrillCloseCensus(t *testing.T) {
 				})
 				switch row.reason {
 				case "":
-					drillAssert(t, err == nil && guard != nil && guard.listener == given[1], "allocator did not hand out the selected candidate")
+					drillAssert(t, err == nil && guard != nil && len(given) == 2 && guard.listener == given[1], "allocator did not hand out the selected candidate")
 				case "cancelled":
 					var cut drillCopyError
 					drillAssert(t, guard == nil && errors.As(err, &cut) && cut.reason == "cancelled" &&

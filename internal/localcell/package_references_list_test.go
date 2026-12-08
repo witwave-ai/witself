@@ -86,6 +86,7 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).waitReadyWithPortRecovery (*Cell).witnessCheckpoint (*Cell).writeUpdateRecord (*launchdAgentAdapter).cleanupPartial (*systemdUserAdapter).cleanupPartial InstallLocalShutdown
 (*Cell).reserveAndCopyDrillLocked (*Cell).reserveAndCopyDrillOperation (*Cell).copyReservedDrillLocked (*Cell).reserveDrillLocked (*Cell).admitDrillCopy (*Cell).runDrillCopy
 (*Cell).admitDrillTree (*Cell).admitDrillLaunchLocked (*Cell).verifyClone (*Cell).drillSourceLockHeld (*Cell).drillSourceIntent (*Cell).drillMaintenanceAdmission (*Cell).drillSourceCold
+(*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource (*Cell).publishDrillConfig (*Cell).stageDrillConfig (*drillPortGuard).release
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal
 `)
 
@@ -198,6 +199,15 @@ drill_config_admission.go
 	(*Cell).drillSourceIntent (*Cell).drillMaintenanceAdmission drillSourceNameMatches x3 drillStartupRefusal x10 os.ReadDir x2 privateDir x2
 	drillReadStartup drillReadStartupFile drillStartupRefusal x2
 	drillReadStartupFile drillStartupRefusal x6
+drill_config_publish.go
+	import context crypto/rand encoding/base32 io net os path/filepath runtime slices
+	(*drillStartupHandoff).close (*drillPortGuard).release
+	(*Cell).checkDrillProfileRecord drillStartupRefusal x2
+	(*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource
+	(*Cell).prepareDrillStartupWithSource (*Cell).admitDrillLaunchLocked (*Cell).publishDrillConfig drillStartupRefusal x4
+	(*Cell).publishDrillConfig (*Cell).stageDrillConfig x3 (*os.Root).Open x2 (*os.Root).Rename drillStartupRefusal x11
+	(*Cell).stageDrillConfig (*os.File).Write drillStartupRefusal x8
+	drillConfigWrite (*os.File).Write
 drill_copy.go
 	import context crypto/sha256 encoding/hex io os slices strings
 	(*Cell).runDrillCopy (*Cell).verifyClone
@@ -226,7 +236,7 @@ drill_copy_windows.go
 drill_ports.go
 	import context net net/netip
 	(*drillPortGuard).release (*net.UnixListener).Close
-	allocateDrillPort drillStartupRefusal x5
+	allocateDrillPort (*drillPortGuard).release x2 drillStartupRefusal x5
 	listenDrillCandidate (*net.ListenConfig).Listen
 drill_record.go
 	import bytes encoding/json errors io strings

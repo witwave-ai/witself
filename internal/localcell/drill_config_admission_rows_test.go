@@ -78,7 +78,7 @@ func testDrillStartupRecordRead(t *testing.T, r *drillReserveRun, root *os.Root,
 		drillAssert(t, root.WriteFile(startupRecord, valid, 0o600) == nil, "startup fixture could not repair the record bytes")
 	}
 	const spare = startupRecord + ".aside"
-	match := "checkpointContextReader.Read|(*Cell).admitDrillTree|"
+	match := "checkpointContextReader.Read|drillReadHeldRecord|(*Cell).admitDrillTree|"
 	firstPass := false
 	attempts := 0
 	if missing {
@@ -101,7 +101,7 @@ func testDrillStartupRecordRead(t *testing.T, r *drillReserveRun, root *os.Root,
 				restore()
 			}
 		}
-		if !missing && attempts != 0 && strings.HasPrefix(stack, "(*Cell).admitDrillTree|") {
+		if !missing && attempts != 0 && strings.HasPrefix(stack, "drillReadHeldRecord|(*Cell).admitDrillTree|") {
 			firstPass = true
 		}
 	}}
