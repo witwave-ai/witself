@@ -2897,10 +2897,10 @@ const goFlagAllowList = [
 ];
 
 // The two names and the command are matched whole, in any case of the letters A to Z: a letter of any
-// script, a combining mark, a digit or "_" directly before or after makes another word. Each letter is
-// written in its two ASCII forms and a line is matched as it stands. Lowering a line first turns "\u0130"
-// into "i" and a combining mark, which hid a letter that stood directly before a name, and the `i` flag
-// together with `u` takes "\u017f" for "s".
+// script, a combining mark, a decimal digit or "_" directly before or after makes another word; any other
+// number, like a superscript two, does not. Each letter is written in its two ASCII forms and a line is
+// matched as it stands. Lowering a line first turns "\u0130" into "i" and a combining mark, which hid a
+// letter that stood directly before a name, and the `i` flag together with `u` takes "\u017f" for "s".
 const goFlagPatterns = [
   ['GOFLAGS', /(?<![\p{L}\p{M}\p{Nd}_])[Gg][Oo][Ff][Ll][Aa][Gg][Ss](?![\p{L}\p{M}\p{Nd}_])/u],
   ['GOENV', /(?<![\p{L}\p{M}\p{Nd}_])[Gg][Oo][Ee][Nn][Vv](?![\p{L}\p{M}\p{Nd}_])/u],
@@ -2908,7 +2908,8 @@ const goFlagPatterns = [
 ];
 
 function goFlagFindings(path, text, allowList = goFlagAllowList) {
-  return text.split(/\r?\n/).flatMap((line, index) => {
+  // A line ends at CRLF, at CR alone or at LF: YAML reads each as a line break.
+  return text.split(/\r\n|\r|\n/).flatMap((line, index) => {
     if (allowList.some(entry => entry.path === path &&
         (entry.line === null || entry.line === line))) return [];
 
@@ -2978,7 +2979,7 @@ test('the Go flag scan reads and reports every file git lists below the three pl
       const copy = `${text === '' || text.endsWith('\n') ? text : `${text}\n`}GOENV\n`;
       mkdirSync(dirname(join(base, path)), {recursive: true});
       writeFileSync(join(base, path), copy);
-      if (path !== pin) expected.push(`${path}:${copy.split('\n').length - 1}: GOENV`);
+      if (path !== pin) expected.push(`${path}:${copy.split(/\r\n|\r|\n/).length - 1}: GOENV`);
     }
     // Only the added lines are asked for: a finding the repository itself holds belongs to the test above.
     const reported = new Set(goFlagReport(goFlagScan(base, goFlagListed(root))).split('\n'));
@@ -3009,6 +3010,11 @@ test('the Go flag scan reads each listed file whole and exempts only the pin its
       'scripts/.hidden.sh': 'go env -w GOPROXY=off\n',
       '.github/.cache/step.yml': 'env:\n  GOFLAGS: -short\n',
       'scripts/vendor/testdata/build/dist/a b.TXT~': 'goenv\n',
+      // The smallest file that can hold a finding: one line of five letters and no line end.
+      'scripts/least': 'GOENV',
+      // Lines that end at CR alone, and at CRLF, are counted like lines that end at LF.
+      '.github/workflows/cr.yml': 'env:\r  GOENV: off\rjobs:\r  GOFLAGS: -short\r',
+      'scripts/crlf.ps1': 'Write-Host ok\r\n$env:GOFLAGS = "-short"\r\n',
     };
     for (const [path, text] of Object.entries(files)) {
       mkdirSync(dirname(join(base, path)), {recursive: true});
@@ -3023,9 +3029,13 @@ test('the Go flag scan reads each listed file whole and exempts only the pin its
       '.github/actions/setup/action.yml:3: go env -w',
       '.github/top.yml:2: GOFLAGS',
       '.github/workflows/ci.yml:2: GOENV',
+      '.github/workflows/cr.yml:2: GOENV',
+      '.github/workflows/cr.yml:4: GOFLAGS',
       'Makefile:2: GOFLAGS',
       'scripts/.hidden.sh:1: go env -w',
+      'scripts/crlf.ps1:2: GOFLAGS',
       'scripts/hooks/run:1: GOENV',
+      'scripts/least:1: GOENV',
       'scripts/lib/ci-product-workflow.test.mjs:1: GOENV',
       'scripts/lib/deep/er.sh:3: GOFLAGS',
       'scripts/tool/node_modules/package/index.js:1: GOFLAGS',
@@ -3058,7 +3068,9 @@ test('a Go flag exemption covers one file whole or one exact line of one file', 
   assert.equal(report('scripts/one.sh', text), 'scripts/one.sh:1: GOENV',
     'an exact line exempts that line and no other line of its file');
   assert.equal(report('scripts/one.sh', text.replaceAll('\n', '\r\n')), 'scripts/one.sh:1: GOENV',
-    'also in a file whose lines end with a carriage return');
+    'also in a file whose lines end with a carriage return and a line feed');
+  assert.equal(report('scripts/one.sh', text.replaceAll('\n', '\r')), 'scripts/one.sh:1: GOENV',
+    'and in one whose lines end with a carriage return alone');
   assert.equal(report('scripts/two.sh', text), 'scripts/two.sh:1: GOENV\nscripts/two.sh:2: GOFLAGS',
     'and not the same text in another file');
   for (const [label, line] of [
@@ -3156,7 +3168,8 @@ test('Go flag text matching covers environment spellings and word boundaries', (
         assert.deepEqual(goFlagFindings(path, source), [], `${source}: another word`);
       }
     }
-    for (const mark of ['$', '{', '}', '.', '-', ':', '=', '"', "'", '/', '(', ')', ';', ' ', '\t', '\ufeff']) {
+    // The last one is a superscript two: a number, and no decimal digit.
+    for (const mark of ['$', '{', '}', '.', '-', ':', '=', '"', "'", '/', '(', ')', ';', ' ', '\t', '\ufeff', '\u00b2']) {
       for (const source of [`${mark}${text}`, `${text}${mark}`]) {
         assert.deepEqual(goFlagFindings(path, source), [{path, line: 1, kind}], `${JSON.stringify(source)}: the whole word`);
       }
