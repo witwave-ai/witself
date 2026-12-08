@@ -35,7 +35,12 @@ func drillPublishTestSource(ctx context.Context, t *testing.T, given *[]*drillCo
 
 func drillPublishFixture(t *testing.T) (*drillReserveRun, *os.Root) {
 	t.Helper()
-	r, recovery := drillStartupFixture(t, nil, nil)
+	return drillPublishFixtureAt(t, nil)
+}
+
+func drillPublishFixtureAt(t *testing.T, plant func(*Cell)) (*drillReserveRun, *os.Root) {
+	t.Helper()
+	r, recovery := drillStartupFixture(t, plant, nil)
 	root, err := recovery.OpenRoot(drillSequenceID)
 	drillAssert(t, err == nil, "publication fixture could not hold the drill")
 	t.Cleanup(func() { _ = root.Close() })
@@ -62,8 +67,14 @@ func drillPublishRecordUnchanged(t *testing.T, root *os.Root, prior []byte) {
 
 func testDrillPublish(t *testing.T) {
 	t.Run("guard_census", testDrillPublishGuard)
-	t.Run("before_first_create", func(t *testing.T) { testDrillPublishBeforeCreate(t, true) })
-	t.Run("footprint", testDrillPublishFootprint)
+	t.Run("before_first_create", func(t *testing.T) {
+		testDrillPublishBeforeCreate(t, true)
+		testDrillPublishBeforeCreatePlatform(t)
+	})
+	t.Run("footprint", func(t *testing.T) {
+		testDrillPublishFootprint(t)
+		t.Run("path_helper", testDrillPublishPathHelper)
+	})
 	t.Run("port_extremes", testDrillPublishPortExtremes)
 	t.Run("record_unchanged", testDrillPublishRecordUnchanged)
 	t.Run("stage_name", testDrillPublishStageName)
@@ -88,11 +99,24 @@ func testDrillPublish(t *testing.T) {
 		t.Run(kind, func(t *testing.T) { testDrillPublishCommitEffects(t, kind) })
 	}
 	for _, when := range []string{"before_write", "after_write", "after_rename"} {
-		t.Run("operation_cut_"+when, func(t *testing.T) { testDrillPublishCuts(t, when) })
+		t.Run("operation_cut_"+when, func(t *testing.T) {
+			testDrillPublishCuts(t, when)
+			if when == "after_write" {
+				t.Run("each_file", testDrillPublishCutEachWrite)
+			}
+		})
 	}
 	t.Run("operation_cut_last", func(t *testing.T) {
-		t.Run("publisher", func(t *testing.T) { testDrillPublishCuts(t, "last") })
-		t.Run("entry", testDrillPublishEntryCut)
+		t.Run("publisher", func(t *testing.T) {
+			testDrillPublishCuts(t, "last")
+			t.Run("cut_in_first_root_sync", testDrillPublishCutInFirstRootSync)
+			t.Run("cut_in_rename_seam", testDrillPublishCutInRename)
+			t.Run("seam_roots", testDrillPublishSeamRoots)
+		})
+		t.Run("entry", func(t *testing.T) {
+			testDrillPublishEntryCut(t)
+			t.Run("cancelled_step", testDrillPublishCancelledStep)
+		})
 	})
 	t.Run("verified_resume", testDrillPublishVerifiedResume)
 	t.Run("resume_complete", func(t *testing.T) { testDrillPublishResume(t, "complete") })
@@ -204,6 +228,7 @@ func testDrillPublishGuard(t *testing.T) {
 
 func testDrillPublishClose(t *testing.T) {
 	t.Run("lock_lent", testDrillPublishLentLock)
+	t.Run("clears_all_fields", testDrillPublishClearsHandoff)
 	var absent *drillStartupHandoff
 	drillAssert(t, absent.close() == (drillStartupError{reason: "profile_io"}), "nil handoff close was not refused")
 	drillAssert(t, (&drillStartupHandoff{}).close() == (drillStartupError{reason: "profile_io"}), "empty handoff close was not refused")
@@ -256,6 +281,7 @@ func testDrillPublishLentLock(t *testing.T) {
 }
 
 func testDrillPublishWriteBound(t *testing.T) {
+	t.Run("full_count_with_error", testDrillPublishFullCountError)
 	for _, row := range []struct {
 		name  string
 		count func(int) int

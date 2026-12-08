@@ -244,6 +244,7 @@ func testDrillPublishPortExtremes(t *testing.T) {
 }
 
 func testDrillPublishStageName(t *testing.T) {
+	t.Run("create_refusal_stops_before_write", testDrillPublishCreateRefusal)
 	for _, name := range []string{drillLaunchConfig, "fixture.unknown"} {
 		t.Run(name, func(t *testing.T) {
 			r, root := drillPublishFixture(t)
@@ -263,6 +264,10 @@ func testDrillPublishStageName(t *testing.T) {
 }
 
 func testDrillPublishCloseErrors(t *testing.T) {
+	t.Run("handoff_without_listener", testDrillPublishReleasedListener)
+	t.Run("failed_state_and_listener", testDrillPublishClosePriority)
+	t.Run("publisher_primary_reason", testDrillPublishPrimaryReason)
+	t.Run("staging_writer_released_on_refusal", testDrillPublishStagingWriterClose)
 	for _, name := range []string{drillLaunchConfig, drillLaunchPending, drillLaunchIdent, drillLaunchHBA} {
 		t.Run(name, func(t *testing.T) {
 			for _, mode := range []string{"close_only", "close_and_cut"} {
@@ -330,6 +335,8 @@ func testDrillPublishCloseErrors(t *testing.T) {
 }
 
 func testDrillPublishRecordUnchanged(t *testing.T) {
+	t.Run("rebound_between_proofs", testDrillPublishRecordBetweenProofs)
+	t.Run("decoded_record_differs", testDrillPublishDecodedRecordDiffers)
 	for _, stage := range []string{"success", "stage", "rename", "published"} {
 		t.Run(stage, func(t *testing.T) {
 			r, root := drillPublishFixture(t)

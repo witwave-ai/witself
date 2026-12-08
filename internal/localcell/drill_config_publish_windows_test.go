@@ -2,6 +2,7 @@ package localcell
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 func TestDrillStartupWindowsPrimitives(t *testing.T) {
 	t.Run("windows_path_bound", func(t *testing.T) {
+		t.Run("entry", testDrillPublishWindowsEntryBound)
 		for _, name := range []string{drillLaunchHBA, drillLaunchIdent, drillLaunchPending, drillLaunchConfig, "pg"} {
 			t.Run(name, func(t *testing.T) {
 				for _, units := range []int{259, 260, 1024} {
@@ -149,4 +151,76 @@ func drillWindowsProfileSharing(t *testing.T, dir *os.Root, name string) {
 		_ = windows.CloseHandle(handle)
 	}
 	drillAssert(t, errors.Is(err, windows.ERROR_SHARING_VIOLATION), "Windows publication did not keep delete access in its private handle")
+}
+
+func testDrillPublishBeforeCreatePlatform(*testing.T) {}
+
+func testDrillPublishStagedReopenPlatform(*testing.T) {}
+
+func drillPublishWindowsBoundFixture(t *testing.T, width int) (*drillReserveRun, string, string) {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	drillAssert(t, err == nil, "Windows entry fixture could not resolve its temporary parent")
+	sample := filepath.Join(base, "c", "recovery", drillSequenceID, drillReserveClone, "pg")
+	padding := width - drillPublishPathUnits(sample) + 1
+	drillAssert(t, padding > 0 && padding < 255, "Windows entry fixture could not pad one bounded component")
+	dest := filepath.Join(base, strings.Repeat("c", padding))
+	profile := filepath.Join(dest, "recovery", drillSequenceID)
+	pg := filepath.Join(profile, drillReserveClone, "pg")
+	drillAssert(t, drillPublishPathUnits(pg) == width &&
+		drillPublishPathUnits(profile) == width-drillPublishPathUnits(filepath.Join("x", drillReserveClone, "pg"))+1 &&
+		drillPublishPathUnits(filepath.Join(profile, drillLaunchPending)) < 260,
+		"Windows entry fixture did not isolate the PGDATA width")
+
+	// Reservation checks every clone path itself. Complete it at the short
+	// location so the later 226-unit case reaches the startup entry's check.
+	r := drillReserveStartWith(t, newCheckpointVerifyCase(t, false))
+	drillReserveNewID = func() (string, error) { return drillSequenceID, nil }
+	id, err := r.reserve()
+	drillAssert(t, err == nil && id == drillSequenceID, "Windows entry fixture could not reserve the short drill")
+	s, err := r.c.admitDrillTree(r.ctx, id, r.id, r.operation, r.allowance, false)
+	drillAssert(t, err == nil && s != nil, "Windows entry fixture could not admit its reserved drill")
+	result, err := r.c.runDrillCopy(r.ctx, s)
+	drillAssert(t, s.close() == nil && err == nil && result == checkpointIntegrityVerified,
+		"Windows entry fixture could not complete and close its short drill")
+	drillAssert(t, r.lock.Close() == nil, "Windows entry fixture could not release the short location's lock")
+	drillPublishMoveCell(t, r.c, dest)
+	r.dir = filepath.Join(r.c.recoveryDir(), r.id)
+	r.lock, err = acquireLock(r.ctx, dest, false)
+	drillAssert(t, err == nil && r.lock != nil, "Windows entry fixture could not lock the padded cell")
+	t.Cleanup(func() { _ = r.lock.Close() })
+	return r, profile, pg
+}
+
+func testDrillPublishWindowsEntryBound(t *testing.T) {
+	t.Run("first_refused", func(t *testing.T) {
+		r, profile, pg := drillPublishWindowsBoundFixture(t, 226)
+		drillAssert(t, drillPublishPathUnits(pg) == 226 && drillPublishPathUnits(filepath.Join(profile, drillLaunchPending)) < 260,
+			"first-refused fixture did not isolate the 226-unit PGDATA path")
+		before := checkpointTreeState(t, r.c)
+		var candidates []*drillCountingListener
+		h, err := drillPublishPrepare(r.ctx, t, r, r.lock, drillPublishTestSource(r.ctx, t, &candidates))
+		assertDrillRefusal(t, err, "path_too_long", "Windows entry did not refuse the first overlong PGDATA path")
+		drillAssert(t, h == nil && len(candidates) == 0, "Windows overlong entry reached the candidate source")
+		drillAssert(t, maps.Equal(before, checkpointTreeState(t, r.c)), "Windows overlong entry changed the cell tree")
+		t.Log("Windows first-refused PGDATA entry passed")
+	})
+	t.Run("last_accepted", func(t *testing.T) {
+		r, profile, pg := drillPublishWindowsBoundFixture(t, 225)
+		drillAssert(t, drillPublishPathUnits(pg) == 225 && drillPublishPathUnits(filepath.Join(profile, drillLaunchPending)) < 260,
+			"last-accepted fixture did not isolate the 225-unit PGDATA path")
+		var candidates []*drillCountingListener
+		h, err := drillPublishPrepare(r.ctx, t, r, r.lock, drillPublishTestSource(r.ctx, t, &candidates))
+		drillAssert(t, err == nil && h != nil && h.state != nil && h.guard != nil && len(candidates) == 1,
+			"Windows entry did not publish at the last accepted PGDATA path")
+		drillAssert(t, h.guard.listener == candidates[0] && candidates[0].closes == 0,
+			"Windows boundary handoff did not hold its selected candidate")
+		info, err := h.state.drill.Stat(drillLaunchConfig)
+		drillAssert(t, err == nil && info.Mode().IsRegular(), "Windows boundary entry did not publish the final file")
+		record := h.state.recordFile
+		drillAssert(t, h.close() == nil && candidates[0].closes == 1,
+			"Windows boundary handoff did not close its selected candidate once")
+		drillAssert(t, errors.Is(record.Close(), os.ErrClosed), "Windows boundary handoff kept its retained record open")
+		t.Log("Windows last-accepted PGDATA entry passed")
+	})
 }

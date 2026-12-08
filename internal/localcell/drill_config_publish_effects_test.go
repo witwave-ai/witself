@@ -119,6 +119,15 @@ func testDrillPublishLateFinal(t *testing.T) {
 }
 
 func testDrillPublishStageSwap(t *testing.T) {
+	t.Run("final_identity_after_reopen", testDrillPublishFinalIdentity)
+	t.Run("proof_reopen_refusal", func(t *testing.T) {
+		t.Run("final", testDrillPublishFinalReopenRefusal)
+		testDrillPublishStagedReopenPlatform(t)
+	})
+	t.Run("own_name_reason", testDrillPublishOwnNameReason)
+	t.Run("actual_rename_error", testDrillPublishActualRenameError)
+	t.Run("earlier_file_before_rename", testDrillPublishEarlierBeforeRename)
+	t.Run("after_rename", testDrillPublishEarlierAfterRename)
 	r, root := drillPublishFixture(t)
 	record := drillCopyFixtureBytes(t, root, drillRootRecordName)
 	s, err := drillStartupAdmit(r.ctx, r, r.lock)
@@ -483,6 +492,7 @@ func testDrillPublishEntryCut(t *testing.T) {
 }
 
 func testDrillPublishStageLinks(t *testing.T) {
+	t.Run("final_extra_link", testDrillPublishFinalLink)
 	r, root := drillPublishFixture(t)
 	record := drillCopyFixtureBytes(t, root, drillRootRecordName)
 	listener := drillFixtureListener(65535)
