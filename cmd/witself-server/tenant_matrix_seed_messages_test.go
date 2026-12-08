@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -91,6 +92,7 @@ func tenantSeedMessageRequests(t *testing.T, rt *tenantRuntime, side tenantSide)
 			continue
 		}
 		for _, probe := range row.Probes {
+			offerSeed := tenantOfferSeed{side: side, prerequisite: probe.Name}
 			action, _, _ := strings.Cut(probe.Name, "-")
 			if probe.Name == "selected-agent-body" {
 				action = "select"
@@ -107,7 +109,7 @@ func tenantSeedMessageRequests(t *testing.T, rt *tenantRuntime, side tenantSide)
 				}
 				tenantSeedMessageHTTP(t, rt, candidateToken, "POST", "/v1/message-requests/"+request.ID+":offer", map[string]any{
 					"body": tenantDomainCanary(v, side, probe.Fresh+".offer.body"),
-				}, &offered)
+				}, &offered, offerSeed)
 				v["seed."+probe.Fresh+".offer.message"] = offered.Offer.Message.ID
 				tenantSeedDeclineOtherCandidates(t, rt, side, coordinatorToken, request.ID)
 				if action != "select" {
@@ -276,7 +278,27 @@ func tenantMessageProbeValues(rt *tenantRuntime, side tenantSide, row tenantRow,
 	}
 }
 
-func tenantSeedMessageHTTP(t *testing.T, rt *tenantRuntime, token, method, path string, body, out any) {
+type tenantOfferSeed struct {
+	side         tenantSide
+	prerequisite string
+}
+
+func (seed tenantOfferSeed) failure(status int) string {
+	side := "unknown"
+	switch seed.side {
+	case sideA, sideB:
+		side = string(seed.side)
+	}
+	prerequisite := "unknown"
+	switch seed.prerequisite {
+	case "select", "selected-agent-body", "claim", "renew", "renew-claim-body",
+		"release", "release-claim-body", "complete", "complete-claim-body":
+		prerequisite = seed.prerequisite
+	}
+	return fmt.Sprintf("tenant message seed POST offer failed with status %d (side=%s prerequisite=%s)", status, side, prerequisite)
+}
+
+func tenantSeedMessageHTTP(t *testing.T, rt *tenantRuntime, token, method, path string, body, out any, offerSeed ...tenantOfferSeed) {
 	t.Helper()
 	raw, err := json.Marshal(body)
 	tenantSeedObjectError(t, "marshal message HTTP seed", err)
@@ -285,6 +307,9 @@ func tenantSeedMessageHTTP(t *testing.T, rt *tenantRuntime, token, method, path 
 		Headers: http.Header{"Content-Type": {"application/json"}},
 	}, token)
 	if response.Status < 200 || response.Status >= 300 {
+		if len(offerSeed) > 0 {
+			t.Fatal(offerSeed[0].failure(response.Status))
+		}
 		// Print only the route action, never a payload, email address or token.
 		parsed, _ := url.Parse(path)
 		segments := strings.Split(parsed.Path, "/")
@@ -297,4 +322,33 @@ func tenantSeedMessageHTTP(t *testing.T, rt *tenantRuntime, token, method, path 
 		t.Fatalf("tenant message seed %s %s failed with status %d", method, action, response.Status)
 	}
 	tenantSeedObjectError(t, "decode message HTTP seed", json.Unmarshal(response.Body, out))
+}
+
+func TestTenantMatrixOfferSeedDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		side         tenantSide
+		prerequisite string
+		status       int
+		want         string
+	}{
+		{"select", sideA, "select", 500, "tenant message seed POST offer failed with status 500 (side=a prerequisite=select)"},
+		{"selected-agent-body", sideA, "selected-agent-body", 500, "tenant message seed POST offer failed with status 500 (side=a prerequisite=selected-agent-body)"},
+		{"claim", sideB, "claim", 500, "tenant message seed POST offer failed with status 500 (side=b prerequisite=claim)"},
+		{"renew", sideB, "renew", 500, "tenant message seed POST offer failed with status 500 (side=b prerequisite=renew)"},
+		{"renew-claim-body", sideB, "renew-claim-body", 500, "tenant message seed POST offer failed with status 500 (side=b prerequisite=renew-claim-body)"},
+		{"release", sideB, "release", 500, "tenant message seed POST offer failed with status 500 (side=b prerequisite=release)"},
+		{"release-claim-body", sideB, "release-claim-body", 500, "tenant message seed POST offer failed with status 500 (side=b prerequisite=release-claim-body)"},
+		{"complete", sideB, "complete", 500, "tenant message seed POST offer failed with status 500 (side=b prerequisite=complete)"},
+		{"complete-claim-body", sideB, "complete-claim-body", 500, "tenant message seed POST offer failed with status 500 (side=b prerequisite=complete-claim-body)"},
+		{"unknown-side", "side-marker", "select", 503, "tenant message seed POST offer failed with status 503 (side=unknown prerequisite=select)"},
+		{"unknown-prerequisite", sideB, "prerequisite-marker", 500, "tenant message seed POST offer failed with status 500 (side=b prerequisite=unknown)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := tenantOfferSeed{side: tc.side, prerequisite: tc.prerequisite}
+			if got := seed.failure(tc.status); got != tc.want {
+				t.Fatalf("offer seed diagnostic did not match %q", tc.want)
+			}
+		})
+	}
 }
