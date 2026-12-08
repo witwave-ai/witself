@@ -188,14 +188,27 @@ func controlRecords(t *testing.T, c *Cell, count int, bound, poll time.Duration,
 	if err != nil {
 		t.Fatal("cannot count stand-in calls")
 	}
-	claims := 0
+	claims, recorded, outputFinished := 0, 0, 0
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "call-") {
+		switch name := entry.Name(); {
+		case strings.HasPrefix(name, "call-"):
 			claims++
+		case strings.HasPrefix(name, "record-"):
+			recorded++
+		case strings.HasPrefix(name, "exit-"):
+			outputFinished++
 		}
 	}
 	if claims != count {
-		t.Fatal("stand-in run count differs")
+		difference := "missing"
+		if claims > count {
+			difference = "extra"
+		}
+		// Claims prove the helper reached dispatch, and exit markers precede
+		// process exit. Missing markers alone cannot prove a launch failure.
+		t.Fatalf("stand-in run count differs (invocations=%s expected=%d claimed=%d recorded=%d output_finished=%d "+
+			"command_timeout=%s exit_status=unavailable context=unavailable output_present=unavailable)",
+			difference, count, claims, recorded, outputFinished, c.cfg.Timeout)
 	}
 	records := make([]controlRecord, count)
 	for i := range records {
@@ -262,9 +275,29 @@ func TestCheckpointControlRunner(t *testing.T) {
 			}
 			var output bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &output, &output
+			started := time.Now()
 			var exit *exec.ExitError
 			if !errors.As(cmd.Run(), &exit) || exit.ExitCode() != 125 || ctx.Err() != nil || output.Len() != 0 {
-				t.Fatal("stand-in dispatch guard did not refuse silently")
+				elapsed := time.Since(started)
+				contextState := "active"
+				switch ctx.Err() {
+				case context.DeadlineExceeded:
+					contextState = "timed_out"
+				case context.Canceled:
+					contextState = "canceled"
+				}
+				exitKind, exitStatus := "unavailable", "unavailable"
+				if state := cmd.ProcessState; state != nil {
+					exitKind = "abnormal"
+					if state.Exited() {
+						exitKind = "normal"
+					}
+					if code := state.ExitCode(); code != -1 {
+						exitStatus = strconv.Itoa(code)
+					}
+				}
+				t.Fatalf("stand-in dispatch guard did not refuse silently (started=%t exit=%s exit_status=%s context=%s output_present=%t elapsed=%s timeout=%s)",
+					cmd.Process != nil, exitKind, exitStatus, contextState, output.Len() != 0, elapsed, bound)
 			}
 		})
 	}
