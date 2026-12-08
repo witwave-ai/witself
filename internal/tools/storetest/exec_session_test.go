@@ -83,20 +83,76 @@ func runJobFixture(t *testing.T, f *processFixture, arm string, anchor int) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: anchor}
 	output, err := cmd.CombinedOutput()
 	result := completedProcess(output, err)
-	if result.status != 0 {
-		if exit, ok := err.(*exec.ExitError); ok {
-			if wait, ok := exit.Sys().(syscall.WaitStatus); ok && wait.Signaled() {
-				name := unix.SignalName(wait.Signal())
-				if name == "" {
-					name = wait.Signal().String()
-				}
-				t.Fatalf("%s child go test was terminated by %s", arm, name)
-			}
-		}
-		t.Fatalf("%s child go test exited with status %d", arm, result.status)
+	if failure := jobCommandFailure(arm, cmd.Process != nil, result.status, err); failure != "" {
+		t.Fatal(failure)
 	}
 	if !result.packageStatus(0, jobImport) {
 		t.Fatalf("%s child go test did not report the fixture package ok", arm)
+	}
+}
+
+func jobCommandFailure(arm string, started bool, status int, err error) string {
+	if err == nil {
+		return ""
+	}
+	if !started {
+		return fmt.Sprintf("%s child go test failed to start", arm)
+	}
+	if exit, ok := err.(*exec.ExitError); ok {
+		if wait, ok := exit.Sys().(syscall.WaitStatus); ok && wait.Signaled() {
+			name := unix.SignalName(wait.Signal())
+			if name == "" {
+				name = wait.Signal().String()
+			}
+			return fmt.Sprintf("%s child go test was terminated by %s", arm, name)
+		}
+		if status >= 0 {
+			return fmt.Sprintf("%s child go test exited with status %d", arm, status)
+		}
+	}
+	return fmt.Sprintf("%s child go test failed while waiting or collecting output", arm)
+}
+
+func TestJobCommandFailure(t *testing.T) {
+	const outputMarker = "job-diagnostic-output-marker"
+	for _, row := range []struct {
+		name string
+		path string
+		args []string
+		want string
+	}{
+		{"start", filepath.Join(t.TempDir(), "absent-executable-marker"), []string{"job-diagnostic-argument-marker"}, "failed to start"},
+		{"exit", "/bin/sh", []string{"-c", `printf '%s\n' "$1"; exit 23`, "fixture", outputMarker}, "exited with status 23"},
+		{"signal", "/bin/sh", []string{"-c", `printf '%s\n' "$1"; kill -TERM "$$"`, "fixture", outputMarker}, "was terminated by SIGTERM"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, arm := range []string{"plain", "routed"} {
+				t.Run(arm, func(t *testing.T) {
+					cmd := exec.Command(row.path, row.args...)
+					cmd.Env = []string{"STORE_FIXTURE_JOB_DIAGNOSTIC=job-diagnostic-environment-marker"}
+					output, err := cmd.CombinedOutput()
+					result := completedProcess(output, err)
+					want := arm + " child go test " + row.want
+					if jobCommandFailure(arm, cmd.Process != nil, result.status, err) != want {
+						// A regressed diagnostic could include fixture paths or values.
+						t.Fatalf("diagnostic did not equal %q", want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestJobCommandWaitOrOutputFailure(t *testing.T) {
+	err := fmt.Errorf("job-diagnostic-error-marker: %w", exec.ErrWaitDelay)
+	result := completedProcess([]byte("job-diagnostic-output-marker"), err)
+	for _, arm := range []string{"plain", "routed"} {
+		t.Run(arm, func(t *testing.T) {
+			want := arm + " child go test failed while waiting or collecting output"
+			if jobCommandFailure(arm, true, result.status, err) != want {
+				t.Fatalf("diagnostic did not equal %q", want)
+			}
+		})
 	}
 }
 
