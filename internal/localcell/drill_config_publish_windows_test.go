@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"os"
@@ -204,6 +205,17 @@ func testDrillPublishWindowsEntryBound(t *testing.T) {
 		drillAssert(t, h == nil && len(candidates) == 0, "Windows overlong entry reached the candidate source")
 		drillAssert(t, maps.Equal(before, checkpointTreeState(t, r.c)), "Windows overlong entry changed the cell tree")
 		t.Log("Windows first-refused PGDATA entry passed")
+	})
+	t.Run("first_refused_step_cut", func(t *testing.T) {
+		r, profile, pg := drillPublishWindowsBoundFixture(t, 226)
+		drillAssert(t, drillPublishPathUnits(pg) == 226 && drillPublishPathUnits(filepath.Join(profile, drillLaunchPending)) < 260,
+			"cut-step fixture did not isolate the 226-unit PGDATA path")
+		short, cut := context.WithCancel(r.ctx)
+		cut()
+		var candidates []*drillCountingListener
+		h, err := drillPublishPrepare(withBindOperation(short, r.ctx), t, r, r.lock, drillPublishTestSource(r.ctx, t, &candidates))
+		assertDrillRefusal(t, err, "path_too_long", "a cut step replaced the Windows path refusal of a live operation")
+		drillAssert(t, h == nil && len(candidates) == 0, "Windows overlong entry with a cut step reached the candidate source")
 	})
 	t.Run("last_accepted", func(t *testing.T) {
 		r, profile, pg := drillPublishWindowsBoundFixture(t, 225)
