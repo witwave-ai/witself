@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/witwave-ai/witself/internal/routeinventory"
 	"github.com/witwave-ai/witself/internal/store"
 	"github.com/witwave-ai/witself/internal/testenv"
@@ -92,7 +94,7 @@ func tenantNewRuntime(t *testing.T) *tenantRuntime {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		if _, err := admin.ExecContext(ctx, `DROP SCHEMA `+tenantQuoteIdentifier(rt.schema)+` CASCADE`); err != nil {
-			t.Errorf("tenant matrix schema cleanup failed: %s", tenantHarnessSafeError(err))
+			t.Errorf("tenant matrix schema cleanup failed: %s", tenantMatrixCleanupDiagnostic(err))
 		}
 		if err := admin.Close(); err != nil {
 			t.Error("tenant matrix admin connection close failed")
@@ -141,6 +143,95 @@ func tenantHarnessSafeError(err error) string {
 		}
 	}
 	return fmt.Sprintf("%T (details suppressed)", err)
+}
+
+var tenantMatrixSQLState = regexp.MustCompile(`^[A-Z0-9]{5}$`)
+
+// Report schema cleanup failures using fixed labels and typed error information.
+func tenantMatrixCleanupDiagnostic(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "55P03":
+			return "PostgreSQL lock not available"
+		case "40P01":
+			return "PostgreSQL deadlock"
+		case "57014":
+			return "PostgreSQL query canceled"
+		}
+		if tenantMatrixSQLState.MatchString(pgErr.Code) {
+			return "PostgreSQL error SQLSTATE " + pgErr.Code
+		}
+		return "unknown PostgreSQL error"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "context deadline exceeded"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "context canceled"
+	}
+	for {
+		// errors.Unwrap follows only single causes, so a join retains its own type.
+		cause := errors.Unwrap(err)
+		if cause == nil {
+			return fmt.Sprintf("other error (%T)", err)
+		}
+		err = cause
+	}
+}
+
+func TestTenantMatrixCleanupDiagnostic(t *testing.T) {
+	const misleadingMessage = "context deadline exceeded; context canceled; deadlock detected; SQLSTATE 55P03; DROP SCHEMA synthetic_private_schema"
+	const wrapperMessage = "query canceled; permission denied at /synthetic/private/path with argument synthetic_private_argument"
+	pgError := func(code string) error {
+		return &pgconn.PgError{
+			Code:       code,
+			Message:    misleadingMessage,
+			Detail:     "synthetic private detail",
+			SchemaName: "synthetic_private_schema",
+		}
+	}
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"lock_not_available", pgError("55P03"), "PostgreSQL lock not available"},
+		{"deadlock", pgError("40P01"), "PostgreSQL deadlock"},
+		{"query_canceled", pgError("57014"), "PostgreSQL query canceled"},
+		{"unknown_lock_class", pgError("55P02"), "PostgreSQL error SQLSTATE 55P02"},
+		{"unknown_rollback_class", pgError("40001"), "PostgreSQL error SQLSTATE 40001"},
+		{"unknown_intervention_class", pgError("57P01"), "PostgreSQL error SQLSTATE 57P01"},
+		{"too_many_connections", pgError("53300"), "PostgreSQL error SQLSTATE 53300"},
+		{"invalid_code_marker", pgError("53300" + misleadingMessage), "unknown PostgreSQL error"},
+		{"short_code", pgError("5330"), "unknown PostgreSQL error"},
+		{"long_code", pgError("533000"), "unknown PostgreSQL error"},
+		{"lowercase_code", pgError("55p02"), "unknown PostgreSQL error"},
+		{"punctuation_in_code", pgError("53-00"), "unknown PostgreSQL error"},
+		{"non_ascii_code", pgError("5330É"), "unknown PostgreSQL error"},
+		{"deadline", context.DeadlineExceeded, "context deadline exceeded"},
+		{"canceled", context.Canceled, "context canceled"},
+		{"unrelated", errors.New(misleadingMessage), "other error (*errors.errorString)"},
+		{"net_op", &net.OpError{Op: misleadingMessage}, "other error (*net.OpError)"},
+		{"joined", errors.Join(errors.New(misleadingMessage), errors.New(wrapperMessage)), "other error (*errors.joinError)"},
+	}
+	for _, test := range tests {
+		wrapped := os.NewSyscallError(wrapperMessage, test.err)
+		for _, input := range []struct {
+			name string
+			err  error
+		}{
+			{"unwrapped", test.err},
+			{"wrapped", wrapped},
+			{"twice_wrapped", os.NewSyscallError(wrapperMessage, wrapped)},
+		} {
+			t.Run(test.name+"/"+input.name, func(t *testing.T) {
+				if tenantMatrixCleanupDiagnostic(input.err) != test.want {
+					t.Fatalf("expected cleanup diagnostic %q (actual output suppressed)", test.want)
+				}
+			})
+		}
+	}
 }
 
 func tenantStartChild(t *testing.T, rt *tenantRuntime) {
