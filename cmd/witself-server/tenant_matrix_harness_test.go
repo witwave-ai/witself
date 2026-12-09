@@ -145,6 +145,8 @@ func tenantHarnessSafeError(err error) string {
 	return fmt.Sprintf("%T (details suppressed)", err)
 }
 
+var tenantMatrixSQLState = regexp.MustCompile(`^[A-Z0-9]{5}$`)
+
 // Report schema cleanup failures using fixed labels and typed error information.
 func tenantMatrixCleanupDiagnostic(err error) string {
 	var pgErr *pgconn.PgError
@@ -156,9 +158,11 @@ func tenantMatrixCleanupDiagnostic(err error) string {
 			return "PostgreSQL deadlock"
 		case "57014":
 			return "PostgreSQL query canceled"
-		default:
-			return "unknown PostgreSQL error"
 		}
+		if tenantMatrixSQLState.MatchString(pgErr.Code) {
+			return "PostgreSQL error SQLSTATE " + pgErr.Code
+		}
+		return "unknown PostgreSQL error"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "context deadline exceeded"
@@ -166,7 +170,14 @@ func tenantMatrixCleanupDiagnostic(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "context canceled"
 	}
-	return "other error"
+	for {
+		// errors.Unwrap follows only single causes, so a join retains its own type.
+		cause := errors.Unwrap(err)
+		if cause == nil {
+			return fmt.Sprintf("other error (%T)", err)
+		}
+		err = cause
+	}
 }
 
 func TestTenantMatrixCleanupDiagnostic(t *testing.T) {
@@ -188,20 +199,31 @@ func TestTenantMatrixCleanupDiagnostic(t *testing.T) {
 		{"lock_not_available", pgError("55P03"), "PostgreSQL lock not available"},
 		{"deadlock", pgError("40P01"), "PostgreSQL deadlock"},
 		{"query_canceled", pgError("57014"), "PostgreSQL query canceled"},
-		{"unknown_lock_class", pgError("55P02"), "unknown PostgreSQL error"},
-		{"unknown_rollback_class", pgError("40001"), "unknown PostgreSQL error"},
-		{"unknown_intervention_class", pgError("57P01"), "unknown PostgreSQL error"},
+		{"unknown_lock_class", pgError("55P02"), "PostgreSQL error SQLSTATE 55P02"},
+		{"unknown_rollback_class", pgError("40001"), "PostgreSQL error SQLSTATE 40001"},
+		{"unknown_intervention_class", pgError("57P01"), "PostgreSQL error SQLSTATE 57P01"},
+		{"too_many_connections", pgError("53300"), "PostgreSQL error SQLSTATE 53300"},
+		{"invalid_code_marker", pgError("53300" + misleadingMessage), "unknown PostgreSQL error"},
+		{"short_code", pgError("5330"), "unknown PostgreSQL error"},
+		{"long_code", pgError("533000"), "unknown PostgreSQL error"},
+		{"lowercase_code", pgError("55p02"), "unknown PostgreSQL error"},
+		{"punctuation_in_code", pgError("53-00"), "unknown PostgreSQL error"},
+		{"non_ascii_code", pgError("5330É"), "unknown PostgreSQL error"},
 		{"deadline", context.DeadlineExceeded, "context deadline exceeded"},
 		{"canceled", context.Canceled, "context canceled"},
-		{"unrelated", errors.New(misleadingMessage), "other error"},
+		{"unrelated", errors.New(misleadingMessage), "other error (*errors.errorString)"},
+		{"net_op", &net.OpError{Op: misleadingMessage}, "other error (*net.OpError)"},
+		{"joined", errors.Join(errors.New(misleadingMessage), errors.New(wrapperMessage)), "other error (*errors.joinError)"},
 	}
 	for _, test := range tests {
+		wrapped := os.NewSyscallError(wrapperMessage, test.err)
 		for _, input := range []struct {
 			name string
 			err  error
 		}{
 			{"unwrapped", test.err},
-			{"wrapped", fmt.Errorf("%s: %w", wrapperMessage, test.err)},
+			{"wrapped", wrapped},
+			{"twice_wrapped", os.NewSyscallError(wrapperMessage, wrapped)},
 		} {
 			t.Run(test.name+"/"+input.name, func(t *testing.T) {
 				if tenantMatrixCleanupDiagnostic(input.err) != test.want {
