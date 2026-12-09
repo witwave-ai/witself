@@ -8,7 +8,7 @@
 # number of lines against the number of top-level tests that passed before you commit the table.
 # Two lines are from later runs of their own (same machine and method, with -shuffle=on -covermode=atomic):
 # TestSyncDStageGoroutinesReportOnTheTest from 2026-12-05 (the head that drafts the stage step of protected
-# admission) and TestSyncDAdmissionSQL from 2026-12-07 (the head that adds the reserve entry's rows).
+# admission) and TestSyncDAdmissionSQL from 2026-12-09 (the head that adds the finish entry's rows).
 FuzzDecodeMemoryCurationPlanDraftNeverPanics	0
 FuzzImportRowDecodeDifferential	50
 FuzzMemoryCurationCanonicalRawJSONNeverPanics	0
@@ -798,7 +798,7 @@ TestSyncCaptureSnapshotSession	7750
 TestSyncCaptureStaleSnapshots	10720
 TestSyncCaptureStatusAndExplicitSuspension	2600
 TestSyncCaptureTruncateStaleSnapshot	10320
-TestSyncDAdmissionSQL	63250
+TestSyncDAdmissionSQL	91620
 TestSyncDStageGoroutinesReportOnTheTest	30
 TestSyncFinalizationAndPurgeRefusePostgres	6000
 TestSyncHarnessAdmissionAuthenticationAndAccountIsolation	9980
