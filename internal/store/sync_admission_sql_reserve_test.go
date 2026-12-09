@@ -214,7 +214,7 @@ func (f syncDBindingFixture) reservePhase(fatal string) string {
 // of its own (A116): Helpers/RefusedFailsItsLeaf calls it with a record in
 // place of the test and requires a failure, with the leaf's own text,
 // exactly when the call was not refused as the leaf states.
-func (f syncDBindingFixture) reserveRefused(a syncDReserveArgs, state, message, fatal string) {
+func (f syncDBindingFixture) reserveRefused(a syncDRefusalCall, state, message, fatal string) {
 	f.t.Helper()
 	f.reserveRefusedTo(a, state, message, fatal, func(refused bool) {
 		if !refused {
@@ -245,13 +245,24 @@ func syncDReserveAsStated(answer error, state, message string) bool {
 	return code == state && text == message
 }
 
+// syncDRefusalCall is one call of an entry under test, the statement a
+// parameter of the refusal wrappers (piece FIN2: the finish's leaves assert
+// through reserveRefused and reserveRefusedTo as the reserve's do). Its
+// answer is the call's error, nil when the entry accepted it.
+type syncDRefusalCall interface {
+	answer(f syncDBindingFixture) error
+}
+
+// answer makes one reserve call.
+func (a syncDReserveArgs) answer(f syncDBindingFixture) error { return f.reserveRows(a).err }
+
 // reserveRefusedTo makes the call inside a savepoint and reports whether it
 // was refused with exactly state and message; the savepoint is then undone.
-func (f syncDBindingFixture) reserveRefusedTo(a syncDReserveArgs, state, message, fatal string, report func(bool)) {
+func (f syncDBindingFixture) reserveRefusedTo(a syncDRefusalCall, state, message, fatal string, report func(bool)) {
 	f.t.Helper()
 	f.exec(fatal+": probe savepoint failed", "SAVEPOINT sync_d_reserve_probe")
-	out := f.reserveRows(a)
-	report(syncDReserveAsStated(out.err, state, message))
+	answer := a.answer(f)
+	report(syncDReserveAsStated(answer, state, message))
 	f.exec(fatal+": probe savepoint rollback failed", "ROLLBACK TO SAVEPOINT sync_d_reserve_probe")
 	f.exec(fatal+": probe savepoint release failed", "RELEASE SAVEPOINT sync_d_reserve_probe")
 }

@@ -1,0 +1,185 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Two sessions around sync_d_finish. The caller's binding is opened,
+// observed, staged and reserved through the real routines on its own
+// connection over a committed seed. The finish takes no lock the reserve
+// does not already hold: the account gate (L1, taken at the open) and the
+// stream lock with the counter's row (L6, taken by the reserve) serialize a
+// second operation of the account, which waits at its open until the first
+// ends. A wait is shown by a bounded poll of pg_locks, never by a sleep.
+
+const syncDFinishLockNames = `NewRightTakenBetweenReserveAndFinish NoNewSerializationLock UncommittedInvisible SecondOperationWaitsAtGate`
+
+func syncDFinishSessionLeaves(t *testing.T, db *sql.DB, leaf syncDFinishLeaf) {
+	t.Helper()
+	t.Run("Locks", func(t *testing.T) {
+		for _, name := range strings.Fields(syncDFinishLockNames) {
+			leaf(t, name, func(t *testing.T) bool {
+				syncDAssert(t, syncDFinishLockLeaf(t, db, name), "finish lock leaf "+name+" did not run its own entry")
+				return true
+			})
+		}
+	})
+}
+
+// syncDFinishLockImage is the caller's granted locks other than its own
+// transaction's ids, one text per lock.
+const syncDFinishLockImage = `SELECT coalesce(array_agg(locktype || '/' || coalesce(relation::regclass::text,
+	classid::text || ':' || objid::text || ':' || objsubid::text) || '/' || mode ORDER BY 1), '{}')
+	FROM pg_locks WHERE pid = pg_backend_pid() AND granted AND locktype NOT IN ('virtualxid', 'transactionid')`
+
+func syncDFinishLocks(ctx context.Context, t *testing.T, tx *sql.Tx, fatal string) []string {
+	t.Helper()
+	var raw string
+	err := tx.QueryRowContext(ctx, "SELECT ("+syncDFinishLockImage+")::text").Scan(&raw)
+	syncDAssert(t, err == nil, fatal+": lock image unavailable")
+	locks := strings.Split(strings.TrimSuffix(strings.TrimPrefix(raw, "{"), "}"), ",")
+	for _, l := range locks {
+		syncDAssert(t, syncDFinishLockForm.MatchString(l), fatal+": the lock image holds "+l+", not a granted lock of the caller")
+	}
+	return locks
+}
+
+func syncDFinishLockLeaf(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	site := "finish lock " + name
+	account := "fixture.Finish.Locks." + name
+	syncDStageCommitted(ctx, t, db, account, site)
+	_, err := db.ExecContext(ctx, `INSERT INTO sync_verifier_history (account_id,issuer_id,authority_stream,signing_key_id,public_key,valid_from)
+		VALUES ($1,'fixture-issuer',$2,'fixture-key',decode($3,'hex'),'2026-01-01T00:00:00Z')`, account, syncDRsvStream, syncDVerifierKey)
+	syncDAssert(t, err == nil, site+": committed verifier row seed failed")
+	second := syncDFinishSecondAgent(ctx, t, db, account, site)
+	f, in, conn := syncDStageCaller(ctx, t, db, account, site, false, nil, "absent")
+	defer func() { _ = conn.Close() }()
+	defer func() { _ = f.tx.Rollback() }()
+	f.stageAccepted(f.stageArgs(in), site+": the caller's stage")
+	out := f.reserveAccepted(f.finishReserveArgs(in, syncDStgInput), site+": the caller's reserve")
+	a, _ := f.finishArgs(in, out)
+	switch name {
+	case "NewRightTakenBetweenReserveAndFinish":
+		// RB N1 (A111): the reserve read the right new and holds no lock on
+		// its row, so a second session takes it away and commits without
+		// waiting (under a bounded lock timeout); the finish reads it again
+		// (N5) and is refused.
+		probe, err := db.BeginTx(ctx, nil)
+		syncDAssert(t, err == nil, site+": the second session did not begin")
+		defer func() { _ = probe.Rollback() }()
+		_, err = probe.ExecContext(ctx, "SET LOCAL lock_timeout = '2s'")
+		syncDAssert(t, err == nil, site+": the second session's lock timeout failed")
+		_, err = probe.ExecContext(ctx, "UPDATE sync_writer_capabilities SET enabled=false WHERE account_id=$1 AND capability='preferences.d.new'", account)
+		syncDAssert(t, err == nil && probe.Commit() == nil, site+": the second session could not take the right new away")
+		f.reserveRefused(a, "D0001", syncDFinDenied, site+": the finish after the right was taken away was not refused")
+		syncDAssert(t, f.reservePhase(site) == "reserved", site+": the refused finish moved the phase")
+		code, text := syncDObserveError(f.tx.Commit())
+		syncDAssert(t, code == "D0003" && text == syncDObsIncomplete, site+": the reserved binding committed after the refused finish")
+	case "NoNewSerializationLock":
+		// The finish adds no advisory lock and no relation lock stronger
+		// than its own writes' (the caller holds the account gate and the
+		// stream lock before and after); the lock images are the server's.
+		before := syncDFinishLocks(ctx, t, f.tx, site+" before")
+		f.finishAccepted(a, site)
+		after := syncDFinishLocks(ctx, t, f.tx, site+" after")
+		var advisoryBefore, advisoryAfter []string
+		for _, l := range before {
+			if strings.HasPrefix(l, "advisory/") {
+				advisoryBefore = append(advisoryBefore, l)
+			}
+		}
+		for _, l := range after {
+			if strings.HasPrefix(l, "advisory/") {
+				advisoryAfter = append(advisoryAfter, l)
+				continue
+			}
+			if slices.Contains(before, l) {
+				continue
+			}
+			mode := l[strings.LastIndex(l, "/")+1:]
+			syncDAssert(t, strings.HasPrefix(l, "relation/") && (mode == "AccessShareLock" || mode == "RowShareLock" || mode == "RowExclusiveLock"),
+				site+": the finish took a lock beyond its writes'")
+		}
+		syncDAssert(t, len(advisoryBefore) >= 2 && slices.Equal(advisoryBefore, advisoryAfter), site+": the finish changed the caller's advisory locks")
+		var stream int
+		err := f.tx.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'
+			AND granted AND classid = 130983 AND objsubid = 2`).Scan(&stream)
+		syncDAssert(t, err == nil && stream == 1, site+": the caller does not hold the stream lock after the finish")
+	case "UncommittedInvisible":
+		// The finish's rows are the caller's until COMMIT; a second session
+		// sees them after it.
+		f.finishAccepted(a, site)
+		const rows = `SELECT (SELECT count(*) FROM sync_receipts WHERE account_id=$1)::text || '/' ||
+			(SELECT count(*) FROM sync_publication_outbox WHERE account_id=$1)::text || '/' ||
+			(SELECT count(*) FROM sync_acceptance_counter WHERE account_id=$1)::text`
+		var seen string
+		syncDAssert(t, db.QueryRowContext(ctx, rows, account).Scan(&seen) == nil && seen == "0/0/0", site+": a second session saw the uncommitted finish")
+		syncDAssert(t, f.tx.Commit() == nil, site+": the finished binding did not commit")
+		syncDAssert(t, db.QueryRowContext(ctx, rows, account).Scan(&seen) == nil && seen == "1/1/1", site+": a second session did not see the committed finish")
+	case "SecondOperationWaitsAtGate":
+		// L1: a second operation of the account (another agent) opens while
+		// the first is finished but not committed; its open waits for the
+		// first's account gate; after the first commits it opens, and its
+		// reserve and finish take ordinal 2 over member 1.
+		f.finishAccepted(a, site)
+		c2, err := db.Conn(ctx)
+		syncDAssert(t, err == nil, site+": second connection unavailable")
+		defer func() { _ = c2.Close() }()
+		tx2, err := c2.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		syncDAssert(t, err == nil, site+": second transaction did not begin")
+		defer func() { _ = tx2.Rollback() }()
+		var pid2 int
+		syncDAssert(t, tx2.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid2) == nil, site+": second backend unavailable")
+		in2 := syncDFinishSecondInput(account, account+".realm", second)
+		args := in2.args()
+		opened := make(chan syncDOpenResult, 1)
+		done := make(chan error, 1)
+		go func() {
+			r, err := scanSyncDOpen(ctx, tx2, args)
+			opened <- r
+			done <- err
+		}()
+		syncDObserveWaiting(ctx, t, db, pid2, done, site+": the second open")
+		var held int
+		err = db.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks AS w JOIN pg_locks AS h ON h.locktype = w.locktype
+			AND h.database IS NOT DISTINCT FROM w.database AND h.classid IS NOT DISTINCT FROM w.classid
+			AND h.objid IS NOT DISTINCT FROM w.objid AND h.objsubid IS NOT DISTINCT FROM w.objsubid AND h.granted AND h.pid = $2
+			WHERE w.pid = $1 AND NOT w.granted AND w.locktype = 'advisory'`, pid2, f.pid).Scan(&held)
+		syncDAssert(t, err == nil && held == 1, site+": the second open does not wait for an advisory lock the caller holds")
+		syncDAssert(t, f.tx.Commit() == nil, site+": the first operation did not commit")
+		var r syncDOpenResult
+		select {
+		case r = <-opened:
+		case <-ctx.Done():
+			t.Fatal(site + ": the second open did not return after the first committed")
+		}
+		syncDAssert(t, <-done == nil && r.disposition == "absent", site+": the second open was not answered absent")
+		g := syncDBindingFixture{t: t, tx: tx2, db: db, account: account, realm: account + ".realm", agent: second, site: "second",
+			xid: r.xid, pid: r.pid}
+		g.finishSecondStage(in2, site)
+		r2 := g.reserveAccepted(g.reserveArgsFor(in2), site+": the second reserve")
+		var first []byte
+		err = db.QueryRowContext(ctx, `SELECT prefix_commitment FROM sync_publication_outbox WHERE account_id=$1 AND issuer_stream=$2
+			AND through_ordinal=1`, account, syncDRsvStream).Scan(&first)
+		syncDAssert(t, err == nil && r2.ordinal == 2 && r2.previous == hex.EncodeToString(first), site+": the second reserve is not ordinal 2 over member 1")
+		b, _ := g.finishArgsFor(in2, r2)
+		g.finishAccepted(b, site+": the second finish")
+		syncDAssert(t, tx2.Commit() == nil, site+": the second operation did not commit")
+		var counter int64
+		err = db.QueryRowContext(ctx, "SELECT last_accepted FROM sync_acceptance_counter WHERE account_id=$1 AND issuer_stream=$2",
+			account, syncDRsvStream).Scan(&counter)
+		syncDAssert(t, err == nil && counter == 2, site+": the two operations did not leave the counter at 2")
+	default:
+		t.Fatal("unknown finish lock leaf: " + name)
+	}
+	return true
+}

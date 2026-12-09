@@ -41,11 +41,17 @@ func syncDReadVerifierPhaseLeaves(f syncDBindingFixture, name string) bool {
 		return true
 	}
 	switch name {
-	case "IssuePhaseInitial", "IssuePhaseStaged", "IssuePhaseReserved", "IssuePhaseDone":
+	case "IssuePhaseInitial", "IssuePhaseStaged", "IssuePhaseDone":
 		// The row is stored and expected is the open issuer, so only the phase can refuse.
 		f.issueReady(name)
 		f.patch(name+": phase patch failed", `{"phase":"`+strings.ToLower(strings.TrimPrefix(name, "IssuePhase"))+`"}`)
-		f.verifierRefused("issue", issuer, "D0001", name+": issuance lookup outside observed was not refused D0001")
+		f.verifierRefused("issue", issuer, "D0001", name+": issuance lookup outside observed and reserved was not refused D0001")
+	case "IssuePhaseReserved":
+		// A114 OC10 (piece FIN2): the finish needs the issuance lookup at
+		// reserved, so it returns the stored row there as at observed.
+		f.issueReady(name)
+		f.patch(name+": phase patch failed", `{"phase":"reserved"}`)
+		f.verifierExpect("issue", issuer, syncDVerifierFound, name+": issuance lookup at reserved did not return its stored row")
 	case "HistoryPhaseObserved", "HistoryPhaseStaged", "HistoryPhaseReserved", "HistoryPhaseDone":
 		// read_last and its row are present, so only the phase can refuse.
 		f.historyReady(name, readLastGood())
