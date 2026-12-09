@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -83,20 +84,117 @@ func runJobFixture(t *testing.T, f *processFixture, arm string, anchor int) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: anchor}
 	output, err := cmd.CombinedOutput()
 	result := completedProcess(output, err)
-	if result.status != 0 {
-		if exit, ok := err.(*exec.ExitError); ok {
-			if wait, ok := exit.Sys().(syscall.WaitStatus); ok && wait.Signaled() {
-				name := unix.SignalName(wait.Signal())
-				if name == "" {
-					name = wait.Signal().String()
-				}
-				t.Fatalf("%s child go test was terminated by %s", arm, name)
-			}
-		}
-		t.Fatalf("%s child go test exited with status %d", arm, result.status)
+	if failure := jobCommandFailure(arm, cmd.Process != nil, result.status, err); failure != "" {
+		t.Fatal(failure)
 	}
 	if !result.packageStatus(0, jobImport) {
 		t.Fatalf("%s child go test did not report the fixture package ok", arm)
+	}
+}
+
+func jobCommandFailure(arm string, started bool, status int, err error) string {
+	if err == nil {
+		return ""
+	}
+	if !started {
+		message := arm + " child go test failed to start"
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			name := unix.ErrnoName(errno)
+			if name == "" {
+				name = strconv.FormatUint(uint64(errno), 10)
+			}
+			return message + " (" + name + ")"
+		}
+		return message
+	}
+	if exit, ok := err.(*exec.ExitError); ok {
+		if wait, ok := exit.Sys().(syscall.WaitStatus); ok && wait.Signaled() {
+			name := unix.SignalName(wait.Signal())
+			if name == "" {
+				name = wait.Signal().String()
+			}
+			return fmt.Sprintf("%s child go test was terminated by %s", arm, name)
+		}
+		if status >= 0 {
+			return fmt.Sprintf("%s child go test exited with status %d", arm, status)
+		}
+	}
+	return fmt.Sprintf("%s child go test failed while waiting or collecting output", arm)
+}
+
+func TestJobCommandFailure(t *testing.T) {
+	const outputMarker = "job-diagnostic-output-marker"
+	for _, row := range []struct {
+		name string
+		path string
+		args []string
+		want string
+	}{
+		{"start", filepath.Join(t.TempDir(), "absent-executable-marker"), []string{"job-diagnostic-argument-marker"}, "failed to start (ENOENT)"},
+		{"exit", "/bin/sh", []string{"-c", `printf '%s\n' "$1"; exit 23`, "fixture", outputMarker}, "exited with status 23"},
+		{"signal", "/bin/sh", []string{"-c", `printf '%s\n' "$1"; kill -TERM "$$"`, "fixture", outputMarker}, "was terminated by SIGTERM"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, arm := range []string{"plain", "routed"} {
+				t.Run(arm, func(t *testing.T) {
+					cmd := exec.Command(row.path, row.args...)
+					cmd.Env = []string{"STORE_FIXTURE_JOB_DIAGNOSTIC=job-diagnostic-environment-marker"}
+					output, err := cmd.CombinedOutput()
+					result := completedProcess(output, err)
+					want := arm + " child go test " + row.want
+					if jobCommandFailure(arm, cmd.Process != nil, result.status, err) != want {
+						// A regressed diagnostic could include fixture paths or values.
+						t.Fatalf("diagnostic did not equal %q", want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestJobCommandCanceledBeforeStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", "exit 0")
+	err := cmd.Run()
+	if cmd.Process != nil || !errors.Is(err, context.Canceled) {
+		t.Fatal("expected cancellation before the child started")
+	}
+	const want = "plain child go test failed to start"
+	if jobCommandFailure("plain", cmd.Process != nil, -1, err) != want {
+		t.Fatalf("diagnostic did not equal %q", want)
+	}
+}
+
+func TestJobCommandStartErrno(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		errno syscall.Errno
+		want  string
+	}{
+		{"known", syscall.ETXTBSY, "routed child go test failed to start (ETXTBSY)"},
+		{"unnamed", syscall.Errno(65535), "routed child go test failed to start (65535)"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			err := fmt.Errorf("fixture: %w", row.errno)
+			if jobCommandFailure("routed", false, -1, err) != row.want {
+				t.Fatalf("diagnostic did not equal %q", row.want)
+			}
+		})
+	}
+}
+
+func TestJobCommandWaitOrOutputFailure(t *testing.T) {
+	err := fmt.Errorf("job-diagnostic-error-marker: %w", exec.ErrWaitDelay)
+	result := completedProcess([]byte("job-diagnostic-output-marker"), err)
+	for _, arm := range []string{"plain", "routed"} {
+		t.Run(arm, func(t *testing.T) {
+			want := arm + " child go test failed while waiting or collecting output"
+			if jobCommandFailure(arm, true, result.status, err) != want {
+				t.Fatalf("diagnostic did not equal %q", want)
+			}
+		})
 	}
 }
 
