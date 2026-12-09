@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -96,7 +97,16 @@ func jobCommandFailure(arm string, started bool, status int, err error) string {
 		return ""
 	}
 	if !started {
-		return fmt.Sprintf("%s child go test failed to start", arm)
+		message := arm + " child go test failed to start"
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			name := unix.ErrnoName(errno)
+			if name == "" {
+				name = strconv.FormatUint(uint64(errno), 10)
+			}
+			return message + " (" + name + ")"
+		}
+		return message
 	}
 	if exit, ok := err.(*exec.ExitError); ok {
 		if wait, ok := exit.Sys().(syscall.WaitStatus); ok && wait.Signaled() {
@@ -121,7 +131,7 @@ func TestJobCommandFailure(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"start", filepath.Join(t.TempDir(), "absent-executable-marker"), []string{"job-diagnostic-argument-marker"}, "failed to start"},
+		{"start", filepath.Join(t.TempDir(), "absent-executable-marker"), []string{"job-diagnostic-argument-marker"}, "failed to start (ENOENT)"},
 		{"exit", "/bin/sh", []string{"-c", `printf '%s\n' "$1"; exit 23`, "fixture", outputMarker}, "exited with status 23"},
 		{"signal", "/bin/sh", []string{"-c", `printf '%s\n' "$1"; kill -TERM "$$"`, "fixture", outputMarker}, "was terminated by SIGTERM"},
 	} {
@@ -138,6 +148,38 @@ func TestJobCommandFailure(t *testing.T) {
 						t.Fatalf("diagnostic did not equal %q", want)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestJobCommandCanceledBeforeStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", "exit 0")
+	err := cmd.Run()
+	if cmd.Process != nil || !errors.Is(err, context.Canceled) {
+		t.Fatal("expected cancellation before the child started")
+	}
+	const want = "plain child go test failed to start"
+	if jobCommandFailure("plain", cmd.Process != nil, -1, err) != want {
+		t.Fatalf("diagnostic did not equal %q", want)
+	}
+}
+
+func TestJobCommandStartErrno(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		errno syscall.Errno
+		want  string
+	}{
+		{"known", syscall.ETXTBSY, "routed child go test failed to start (ETXTBSY)"},
+		{"unnamed", syscall.Errno(65535), "routed child go test failed to start (65535)"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			err := fmt.Errorf("fixture: %w", row.errno)
+			if jobCommandFailure("routed", false, -1, err) != row.want {
+				t.Fatalf("diagnostic did not equal %q", row.want)
 			}
 		})
 	}
