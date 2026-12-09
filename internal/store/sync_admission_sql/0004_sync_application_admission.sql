@@ -2976,7 +2976,7 @@ BEGIN
     BEGIN
         parsed := pg_catalog.convert_from(body, 'UTF8')::jsonb;
         causal_parsed := pg_catalog.convert_from(causal, 'UTF8')::jsonb;
-    EXCEPTION WHEN data_exception THEN
+    EXCEPTION WHEN data_exception OR statement_too_complex THEN
         RAISE EXCEPTION 'sync admission finish body shape' USING ERRCODE = 'D0003';
     END;
     IF pg_catalog.jsonb_typeof(parsed) IS DISTINCT FROM 'object'
@@ -3071,7 +3071,7 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'sync admission finish stage not exact' USING ERRCODE = 'D0003';
     END IF;
-    -- N22 (L6, held since the reserve; SPEC3:479 "Then lock the existing
+    -- N22 (L6, held since the reserve; SPEC3:470 "Then lock the existing
     -- acceptance-counter row FOR UPDATE if present", :708 "previous prefix and
     -- current counter"): the counter, the frontier and the previous member's
     -- link exactly as reserved. The stream's advisory lock and the counter's

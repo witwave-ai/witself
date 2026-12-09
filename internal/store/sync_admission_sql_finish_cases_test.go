@@ -134,21 +134,24 @@ func syncDFinishReservationCases() []syncDFinishCase {
 	r := func(name, path, value string) syncDFinishCase {
 		return syncDFinishCapsule(name, path, value, "D0003", syncDFinReservation)
 	}
-	// both sets a member of the reservation and the same member of another
-	// part of the capsule, so that only the reservation's own grammar can
-	// refuse (an equality with that part then holds). The capsule is read
-	// back (FIN2-F1): a patch that missed its member would leave the
-	// equality to refuse with the same text.
-	both := func(name, other, member, value string) syncDFinishCase {
+	// both sets a member of the reservation and the member of another part
+	// of the capsule that the routine compares it with to one value, so that
+	// only the reservation's own grammar can refuse (an equality with that
+	// part then holds). The two names differ where the parts name the member
+	// differently: the reservation's stream is the issuer's authority_stream
+	// (0004:2787, :2867; FIN2-F3). The capsule is read back at both paths
+	// (FIN2-F1): a patch that missed its member would leave the equality, or
+	// the extra-member check, to refuse with the same text.
+	both := func(name, other, member, reserved, value string) syncDFinishCase {
 		return syncDFinishCase{name: name, state: "D0003", message: syncDFinReservation,
 			change: func(f syncDBindingFixture, _ syncDOpenInput, _ *syncDFinishArgs, _ map[string]any) {
 				f.finishCapsuleSet(name+": capsule patch failed", []string{other, member}, value)
-				f.finishCapsuleSet(name+": reservation patch failed", []string{"reservation", member}, value)
+				f.finishCapsuleSet(name+": reservation patch failed", []string{"reservation", reserved}, value)
 				var holds bool
 				syncDAssert(f.t, f.tx.QueryRowContext(context.Background(), `SELECT manifest_version::jsonb #> $2::text[] = $4::jsonb
 					AND manifest_version::jsonb #> $3::text[] = $4::jsonb FROM sync_writer_capabilities
 					WHERE account_id=$1 AND principal=session_user AND NOT enabled AND capability LIKE '$d/open/%'`,
-					f.account, "{"+other+","+member+"}", "{reservation,"+member+"}", value).Scan(&holds) == nil && holds,
+					f.account, "{"+other+","+member+"}", "{reservation,"+reserved+"}", value).Scan(&holds) == nil && holds,
 					name+": the two patches do not both hold the row's value")
 			}}
 	}
@@ -164,7 +167,10 @@ func syncDFinishReservationCases() []syncDFinishCase {
 		r("ExtraMember", "reservation.witness", "null"),
 		r("BranchReuse", "reservation.branch", `"reuse"`), r("BranchNumber", "reservation.branch", "0"),
 		r("StreamOther", "reservation.stream", `"other-stream"`),
-		both("StreamNumberAsIssuer", "issuer", "authority_stream", "5"),
+		// The reserved stream of another type, the bound issuer's stream the
+		// same value (B1, A124): only N8's type check refuses.
+		both("StreamNumberAsIssuer", "issuer", "authority_stream", "stream", "5"),
+		both("StreamObjectAsIssuer", "issuer", "authority_stream", "stream", `{"stream":"`+syncDRsvStream+`"}`),
 		r("OrdinalNumber", "reservation.ordinal", "1"), r("OrdinalZero", "reservation.ordinal", `"0"`),
 		r("OrdinalLeadingZero", "reservation.ordinal", `"01"`),
 		r("OrdinalTwentyDigits", "reservation.ordinal", `"10000000000000000000"`),
@@ -175,11 +181,11 @@ func syncDFinishReservationCases() []syncDFinishCase {
 		r("PreviousDigitsNumber", "reservation.previous_prefix", syncDFinishDigits64),
 		r("PreviousUpper", "reservation.previous_prefix", `"`+syncDFinishUpper64+`"`),
 		r("PreviousShort", "reservation.previous_prefix", `"`+strings.Repeat("00", 31)+`"`),
-		both("KeyEmptyAsStaged", "staged", "comparison_key_id", `""`),
-		both("KeyNumberAsStaged", "staged", "comparison_key_id", "5"),
+		both("KeyEmptyAsStaged", "staged", "comparison_key_id", "comparison_key_id", `""`),
+		both("KeyNumberAsStaged", "staged", "comparison_key_id", "comparison_key_id", "5"),
 		r("KeyNotStaged", "reservation.comparison_key_id", `"other-key"`),
-		both("InputUpperAsStaged", "staged", "input", `"`+syncDFinishUpper64+`"`),
-		both("InputDigitsNumberAsStaged", "staged", "input", syncDFinishDigits64),
+		both("InputUpperAsStaged", "staged", "input", "input", `"`+syncDFinishUpper64+`"`),
+		both("InputDigitsNumberAsStaged", "staged", "input", "input", syncDFinishDigits64),
 		r("InputNotStaged", "reservation.input", `"`+syncDFinishOther64+`"`),
 		r("ConflictingString", "reservation.conflicting_commitment", `"`+syncDFinishOther64+`"`),
 		r("StagedString", "reservation.staged", `"true"`), r("StagedNull", "reservation.staged", "null"),
@@ -328,7 +334,7 @@ func syncDFinishBodyShapeCases() []syncDFinishCase {
 	m := func(name, path string, value any) syncDFinishCase {
 		return syncDFinishBody(name, path, value, "D0003", syncDFinBodyShape)
 	}
-	return []syncDFinishCase{
+	return append([]syncDFinishCase{
 		// N12: UTF-8 JSON objects, the body of the codec's eleven members.
 		b("BodyNotUTF8", "\xff\xfe"), b("BodyNotJSON", "{"), b("BodyScalar", "1"), b("BodyArray", "[]"),
 		b("BodyNulCharacter", `{"x":"\u0000"}`),
@@ -336,7 +342,67 @@ func syncDFinishBodyShapeCases() []syncDFinishCase {
 		m("BodyRecordKindOther", "record_kind", "reuse_refusal"), m("BodyVersionTwo", "receipt_version", 2),
 		m("BodyVersionString", "receipt_version", "1"),
 		c("CausalNotUTF8", "\xff\xfe"), c("CausalNotJSON", "{"), c("CausalArray", "[]"), c("CausalScalar", "1"),
+	}, syncDFinishNestingCases()...)
+}
+
+// The nestings of B3 (A124): the body or the causal bytes nested past the
+// server's stack limit within their byte bounds, whose parse raises 54001
+// (statement_too_complex), and a valid body with an extra member nested
+// just under the limit, which parses and is refused by its shape. Each is
+// D0003 body shape. Helpers/NestingsMeetTheServersLimit shows on the same
+// server that a bare parse raises 54001 for each value past the limit and
+// parses the one under it.
+const (
+	syncDFinishPastDepth  = 31000
+	syncDFinishUnderDepth = 15000
+)
+
+// syncDFinishNested is a JSON array nested n deep (2n bytes).
+func syncDFinishNested(n int) []byte {
+	return []byte(strings.Repeat("[", n) + strings.Repeat("]", n))
+}
+
+// syncDFinishNestedMember adds the member "extra", nested n deep, to the
+// bytes of a JSON object.
+func syncDFinishNestedMember(object []byte, n int) []byte {
+	out := append([]byte{}, object[:len(object)-1]...)
+	out = append(out, `,"extra":`...)
+	return append(append(out, syncDFinishNested(n)...), '}')
+}
+
+// syncDFinishNesting is one nested value: of the causal bytes or of the
+// body, past the limit or under it, built from the default bytes.
+type syncDFinishNesting struct {
+	name         string
+	causal, past bool
+	build        func(raw []byte) []byte
+}
+
+func syncDFinishNestings() []syncDFinishNesting {
+	whole := func([]byte) []byte { return syncDFinishNested(syncDFinishPastDepth) }
+	past := func(raw []byte) []byte { return syncDFinishNestedMember(raw, syncDFinishPastDepth) }
+	return []syncDFinishNesting{
+		{name: "BodyNestedPastLimit", past: true, build: whole},
+		{name: "CausalNestedPastLimit", causal: true, past: true, build: whole},
+		{name: "BodyMemberNestedUnderLimit", build: func(raw []byte) []byte { return syncDFinishNestedMember(raw, syncDFinishUnderDepth) }},
+		{name: "BodyMemberNestedPastLimit", past: true, build: past},
+		{name: "CausalMemberNestedPastLimit", causal: true, past: true, build: past},
 	}
+}
+
+// syncDFinishNestingCases are the nestings as rows of the BodyShape table.
+func syncDFinishNestingCases() []syncDFinishCase {
+	var cases []syncDFinishCase
+	for _, n := range syncDFinishNestings() {
+		cases = append(cases, syncDFinishArg(n.name, func(a *syncDFinishArgs) {
+			if n.causal {
+				a.causal = n.build(a.causal.([]byte))
+				return
+			}
+			a.body = n.build(a.body.([]byte))
+		}, "D0003", syncDFinBodyShape))
+	}
+	return cases
 }
 
 func syncDFinishConsistencyCases() []syncDFinishCase {

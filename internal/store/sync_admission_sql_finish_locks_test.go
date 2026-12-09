@@ -18,7 +18,8 @@ import (
 // second operation of the account, which waits at its open until the first
 // ends. A wait is shown by a bounded poll of pg_locks, never by a sleep.
 
-const syncDFinishLockNames = `NewRightTakenBetweenReserveAndFinish NoNewSerializationLock UncommittedInvisible SecondOperationWaitsAtGate`
+const syncDFinishLockNames = `NewRightTakenBetweenReserveAndFinish NoNewSerializationLock UncommittedInvisible SecondOperationWaitsAtGate
+	CounterCommittedAfterReserve`
 
 func syncDFinishSessionLeaves(t *testing.T, db *sql.DB, leaf syncDFinishLeaf) {
 	t.Helper()
@@ -153,13 +154,7 @@ func syncDFinishLockLeaf(t *testing.T, db *sql.DB, name string) bool {
 		syncDAssert(t, tx2.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid2) == nil, site+": second backend unavailable")
 		in2 := syncDFinishSecondInput(account, account+".realm", second)
 		args := in2.args()
-		opened := make(chan syncDOpenResult, 1)
-		done := make(chan error, 1)
-		go func() {
-			r, err := scanSyncDOpen(ctx, tx2, args)
-			opened <- r
-			done <- err
-		}()
+		opened, done, _ := syncDFinishOffTheTest(ctx, tx2, args, syncDFinishArgs{}, account)
 		syncDObserveWaiting(ctx, t, db, pid2, done, site+": the second open")
 		var held int
 		err = db.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks AS w JOIN pg_locks AS h ON h.locktype = w.locktype
@@ -190,8 +185,100 @@ func syncDFinishLockLeaf(t *testing.T, db *sql.DB, name string) bool {
 		err = db.QueryRowContext(ctx, "SELECT last_accepted FROM sync_acceptance_counter WHERE account_id=$1 AND issuer_stream=$2",
 			account, syncDRsvStream).Scan(&counter)
 		syncDAssert(t, err == nil && counter == 2, site+": the two operations did not leave the counter at 2")
+	case "CounterCommittedAfterReserve":
+		// N22 (B1, SPEC3:470): the reserve found no counter and chose
+		// ordinal 1; a second session then commits the counter at 0 and holds
+		// an update of its row. The finish locks the row (FOR UPDATE) and so
+		// waits for that session's transaction; once it commits, the finish
+		// reads the counter it left and refuses: the counter is not the
+		// reserved one. It writes nothing; its binding stays reserved.
+		probe, err := db.Conn(ctx)
+		syncDAssert(t, err == nil, site+": probe connection unavailable")
+		defer func() { _ = probe.Close() }()
+		_, err = probe.ExecContext(ctx, "INSERT INTO sync_acceptance_counter (account_id,issuer_stream,last_accepted) VALUES ($1,$2,0)",
+			account, syncDRsvStream)
+		syncDAssert(t, err == nil, site+": the second session did not commit the counter at 0")
+		holder, err := probe.BeginTx(ctx, nil)
+		syncDAssert(t, err == nil, site+": holder transaction did not begin")
+		defer func() { _ = holder.Rollback() }()
+		_, err = holder.ExecContext(ctx, "UPDATE sync_acceptance_counter SET last_accepted=5 WHERE account_id=$1 AND issuer_stream=$2",
+			account, syncDRsvStream)
+		syncDAssert(t, err == nil, site+": the holder did not update the counter")
+		call := syncDFinishWaitedCall{ctx: ctx, db: db, args: a, holder: holder, site: site,
+			want: syncDReserveLock{locktype: "transactionid", classid: -1, objid: -1, objsubid: -1}}
+		syncDAssert(t, holder.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&call.holderPid) == nil, site+": holder backend unavailable")
+		err = db.QueryRowContext(ctx, `SELECT transactionid::text FROM pg_locks WHERE pid=$1 AND locktype='transactionid' AND granted`,
+			call.holderPid).Scan(&call.want.transactionid)
+		syncDAssert(t, err == nil && call.want.transactionid != "", site+": the holder's transaction id unavailable")
+		f.reserveRefused(call, "D0002", syncDFinContradiction, site+": the finish over the counter committed after the reserve was not refused")
+		syncDAssert(t, f.reservePhase(site) == "reserved", site+": the refused finish moved the phase")
+		var counter, written int64
+		err = f.tx.QueryRowContext(ctx, `SELECT (SELECT last_accepted FROM sync_acceptance_counter WHERE account_id=$1 AND issuer_stream=$2),
+			(SELECT count(*) FROM sync_receipts WHERE account_id=$1) + (SELECT count(*) FROM sync_publication_outbox WHERE account_id=$1)`,
+			account, syncDRsvStream).Scan(&counter, &written)
+		syncDAssert(t, err == nil && counter == 5 && written == 0, site+": the refused finish wrote a row or the holder's counter is not seen")
+		code, text := syncDObserveError(f.tx.Commit())
+		syncDAssert(t, code == "D0003" && text == syncDObsIncomplete, site+": the reserved binding committed after the refused finish")
 	default:
 		t.Fatal("unknown finish lock leaf: " + name)
 	}
 	return true
+}
+
+// syncDFinishOffTheTest starts this file's one goroutine (the census
+// syncDGoroutineFiles holds one here): the second open of
+// SecondOperationWaitsAtGate when open is given, the caller's finish of
+// CounterCommittedAfterReserve otherwise. It touches no test and no fixture
+// and sends its answer to the test's goroutine.
+func syncDFinishOffTheTest(ctx context.Context, tx *sql.Tx, open []any, a syncDFinishArgs, account string) (chan syncDOpenResult, chan error, chan syncDReserveOut) {
+	opened, done, finished := make(chan syncDOpenResult, 1), make(chan error, 1), make(chan syncDReserveOut, 1)
+	go func() {
+		if open != nil {
+			r, err := scanSyncDOpen(ctx, tx, open)
+			opened <- r
+			done <- err
+			return
+		}
+		finished <- syncDReserveOut{err: syncDFinishQuery(ctx, tx, a, account)}
+	}()
+	return opened, done, finished
+}
+
+// syncDFinishWaitedCall is the caller's finish while a second session holds
+// the counter's row (syncDRefusalCall): the call is made off the test, seen
+// waiting for the holder's transaction (the lock the holder took, written
+// apart from the waiting helper), and still waiting; the holder then
+// commits, and the answer is the finish's.
+type syncDFinishWaitedCall struct {
+	ctx       context.Context
+	db        *sql.DB
+	args      syncDFinishArgs
+	holder    *sql.Tx
+	holderPid int
+	want      syncDReserveLock
+	site      string
+}
+
+func (c syncDFinishWaitedCall) answer(f syncDBindingFixture) error {
+	f.t.Helper()
+	_, _, finished := syncDFinishOffTheTest(c.ctx, f.tx, nil, c.args, f.account)
+	got := syncDReserveWaiting(c.ctx, f.t, c.db, f.pid, c.holderPid, finished, "transactionid", c.site+": the finish")
+	syncDAssert(f.t, got == c.want, c.site+": the finish did not wait for the transaction of the session holding the counter")
+	var waiting int
+	err := c.db.QueryRowContext(c.ctx, `SELECT count(*) FROM pg_locks WHERE pid=$1 AND NOT granted AND (`+syncDReserveLockColumns+`)=($2,$3,$4,$5,$6)`,
+		f.pid, c.want.locktype, c.want.classid, c.want.objid, c.want.objsubid, c.want.transactionid).Scan(&waiting)
+	syncDAssert(f.t, err == nil && waiting == 1, c.site+": the finish does not wait for the holder's transaction")
+	select {
+	case <-finished:
+		f.t.Fatal(c.site + ": the finish returned while the holder held the counter")
+	default:
+	}
+	syncDAssert(f.t, c.holder.Commit() == nil, c.site+": the holder did not commit")
+	select {
+	case r := <-finished:
+		return r.err
+	case <-c.ctx.Done():
+		f.t.Fatal(c.site + ": the finish did not return after the holder committed")
+	}
+	return nil
 }

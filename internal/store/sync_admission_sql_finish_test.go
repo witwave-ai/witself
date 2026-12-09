@@ -461,7 +461,7 @@ func syncDFinishTableGroup(t *testing.T, db *sql.DB, leaf syncDFinishLeaf, group
 
 const syncDFinishWrittenNames = `Return Receipt Outbox CounterCreated CounterExtends Capsule Images ReuseAndSourceOff
 	SettledOtherOffsetSameInstant SettledUTCInFarZone SettledIsTheReservedOne BodyAtBound CausalAtBound
-	BodyCanonicalFormNotChecked InputURLAlphabet`
+	BodyCanonicalFormNotChecked CausalCanonicalFormNotChecked InputURLAlphabet WritesOwnRowOnly`
 
 func syncDFinishWrittenLeaves(f syncDBindingFixture, name string) bool {
 	ctx := context.Background()
@@ -635,6 +635,21 @@ func syncDFinishWrittenLeaves(f syncDBindingFixture, name string) bool {
 		syncDAssert(f.t, json.Indent(&spaced, syncDFinishJSON(body), "", "  ") == nil, name+": the body did not indent")
 		a.body = spaced.Bytes()
 		f.finishAccepted(a, name+": a body in another layout")
+	case "CausalCanonicalFormNotChecked":
+		// The same limit for the causal bytes (OC-F4; the canonical form is
+		// the codec's): SQL compares the parsed causal object with the
+		// decision's, so causal bytes with their members in another order,
+		// on lines of their own, are admitted and stored as sent.
+		in, out := f.finishReady(nil, name)
+		a, _ := f.finishArgs(in, out)
+		causal := []byte("{\n  \"operation_id\": \"" + syncDOp + "\",\n  \"object_generation\": \"" +
+			hex.EncodeToString(syncDStgGeneration) + "\",\n  \"kind\": \"preference_revision\"\n}")
+		syncDAssert(f.t, !bytes.Equal(causal, a.causal.([]byte)) && bytes.Contains(causal, []byte("\n")), name+": the causal bytes are in the canonical form")
+		a.causal = causal
+		f.finishAccepted(a, name+": causal bytes in another layout")
+		var stored []byte
+		err := f.tx.QueryRowContext(ctx, "SELECT causal_result FROM sync_receipts WHERE account_id=$1", f.account).Scan(&stored)
+		syncDAssert(f.t, err == nil && bytes.Equal(stored, causal), name+": the receipt does not hold the causal bytes as sent")
 	case "InputURLAlphabet":
 		// The first digest staged and reserved here has '+' and '/' in its
 		// standard base64; the body carries its URL form (N20), and the
@@ -652,6 +667,38 @@ func syncDFinishWrittenLeaves(f syncDBindingFixture, name string) bool {
 		var stored []byte
 		err := f.tx.QueryRowContext(ctx, "SELECT input_commitment FROM sync_receipts WHERE account_id=$1", f.account).Scan(&stored)
 		syncDAssert(f.t, err == nil && bytes.Equal(stored, input), name+": the receipt does not hold the raw digest")
+	case "WritesOwnRowOnly":
+		// W4 writes the binding's own row only (B1, A124): after the reserve
+		// three sibling rows at reserved, not enabled and unrevoked, each
+		// differing from the binding's in one key of W4's filter: a peer
+		// account's under the same principal and capability, another
+		// principal's, and another capability of this account and principal.
+		// Each is byte-identical after the accepted finish. The decoys go
+		// before any helper that reads the open capabilities.
+		in, out := f.finishReady(nil, name)
+		peer := f.peer(name + " peer")
+		f.exec(name+": sibling rows insert failed", `INSERT INTO sync_writer_capabilities
+			(account_id,principal,capability,manifest_version,revoked_generation,enabled,capture_epoch)
+			VALUES ($1,session_user,$3,'{"phase":"reserved"}',0,false,1),
+			       ($2,'unrelated-login',$3,'{"phase":"reserved"}',0,false,1),
+			       ($2,session_user,$3 || '0','{"phase":"reserved"}',0,false,1)`, peer.account, f.account, f.marker())
+		const siblings = `SELECT count(*) FILTER (WHERE x.manifest_version = '{"phase":"reserved"}' AND NOT x.enabled AND x.revoked_generation = 0),
+			coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.account_id, x.principal, x.capability), '[]')::text
+			FROM sync_writer_capabilities x WHERE x.account_id IN ($1, $2) AND x.capability LIKE '$d/open/%'
+			AND (x.account_id, x.principal, x.capability) <> ($2, session_user::text, $3)`
+		var planted int
+		var before string
+		err := f.tx.QueryRowContext(ctx, siblings, peer.account, f.account, f.marker()).Scan(&planted, &before)
+		syncDAssert(f.t, err == nil && planted == 3, name+": the three sibling rows are not planted at reserved")
+		a, _ := f.finishArgs(in, out)
+		f.finishAccepted(a, name)
+		var still int
+		var after string
+		err = f.tx.QueryRowContext(ctx, siblings, peer.account, f.account, f.marker()).Scan(&still, &after)
+		syncDAssert(f.t, err == nil && still == 3 && after == before, name+": the finish wrote a sibling binding row")
+		f.exec(name+": decoy removal failed", `DELETE FROM sync_writer_capabilities WHERE account_id IN ($1, $2)
+			AND capability LIKE '$d/open/%' AND (account_id, principal, capability) <> ($2, session_user::text, $3)`, peer.account, f.account, f.marker())
+		syncDAssert(f.t, f.reservePhase(name) == "done", name+": the finish did not move its own binding to done")
 	default:
 		f.t.Fatal("unknown finish written leaf: " + name)
 	}
@@ -974,7 +1021,9 @@ TestSyncDAdmissionSQL/Finish/Written/SettledIsTheReservedOne
 TestSyncDAdmissionSQL/Finish/Written/BodyAtBound
 TestSyncDAdmissionSQL/Finish/Written/CausalAtBound
 TestSyncDAdmissionSQL/Finish/Written/BodyCanonicalFormNotChecked
+TestSyncDAdmissionSQL/Finish/Written/CausalCanonicalFormNotChecked
 TestSyncDAdmissionSQL/Finish/Written/InputURLAlphabet
+TestSyncDAdmissionSQL/Finish/Written/WritesOwnRowOnly
 TestSyncDAdmissionSQL/Finish/Retain/UTCBothFloorsOneInstant
 TestSyncDAdmissionSQL/Finish/Retain/SpringForwardElapsedFloorWins
 TestSyncDAdmissionSQL/Finish/Retain/FallBackCalendarFloorWins
@@ -1038,6 +1087,7 @@ TestSyncDAdmissionSQL/Finish/Reservation/BranchReuse
 TestSyncDAdmissionSQL/Finish/Reservation/BranchNumber
 TestSyncDAdmissionSQL/Finish/Reservation/StreamOther
 TestSyncDAdmissionSQL/Finish/Reservation/StreamNumberAsIssuer
+TestSyncDAdmissionSQL/Finish/Reservation/StreamObjectAsIssuer
 TestSyncDAdmissionSQL/Finish/Reservation/OrdinalNumber
 TestSyncDAdmissionSQL/Finish/Reservation/OrdinalZero
 TestSyncDAdmissionSQL/Finish/Reservation/OrdinalLeadingZero
@@ -1197,6 +1247,11 @@ TestSyncDAdmissionSQL/Finish/BodyShape/CausalNotUTF8
 TestSyncDAdmissionSQL/Finish/BodyShape/CausalNotJSON
 TestSyncDAdmissionSQL/Finish/BodyShape/CausalArray
 TestSyncDAdmissionSQL/Finish/BodyShape/CausalScalar
+TestSyncDAdmissionSQL/Finish/BodyShape/BodyNestedPastLimit
+TestSyncDAdmissionSQL/Finish/BodyShape/CausalNestedPastLimit
+TestSyncDAdmissionSQL/Finish/BodyShape/BodyMemberNestedUnderLimit
+TestSyncDAdmissionSQL/Finish/BodyShape/BodyMemberNestedPastLimit
+TestSyncDAdmissionSQL/Finish/BodyShape/CausalMemberNestedPastLimit
 TestSyncDAdmissionSQL/Finish/Consistency/OutcomeStreamOther
 TestSyncDAdmissionSQL/Finish/Consistency/OutcomeOrdinalOther
 TestSyncDAdmissionSQL/Finish/Consistency/OutcomeAndBodyStreamOther
@@ -1296,6 +1351,7 @@ TestSyncDAdmissionSQL/Finish/Locks/NewRightTakenBetweenReserveAndFinish
 TestSyncDAdmissionSQL/Finish/Locks/NoNewSerializationLock
 TestSyncDAdmissionSQL/Finish/Locks/UncommittedInvisible
 TestSyncDAdmissionSQL/Finish/Locks/SecondOperationWaitsAtGate
+TestSyncDAdmissionSQL/Finish/Locks/CounterCommittedAfterReserve
 TestSyncDAdmissionSQL/Finish/Verifier/IssueAtReserved
 TestSyncDAdmissionSQL/Finish/Verifier/IssueAtReservedWithoutRow
 TestSyncDAdmissionSQL/Finish/Verifier/IssueAtObserved
@@ -1323,4 +1379,5 @@ TestSyncDAdmissionSQL/Finish/Helpers/CapsulePatchKeepsTheCase
 TestSyncDAdmissionSQL/Finish/Helpers/CountersBesideSeeEachChange
 TestSyncDAdmissionSQL/Finish/Helpers/LockCheckFailsAnotherForm
 TestSyncDAdmissionSQL/Finish/Helpers/RowBuildersWriteTheirBytes
+TestSyncDAdmissionSQL/Finish/Helpers/NestingsMeetTheServersLimit
 `

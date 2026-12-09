@@ -137,7 +137,7 @@ func syncDFinishPrefixLeaves(f syncDBindingFixture, name string) bool {
 
 const syncDFinishHelperNames = `QueryNeedsOneEmptyRow DescriptorIsTheMergedOne WireIsTheTriggers SignatureMeetsEveryRemoval
 	ResultMeetsTheURLAlphabet SetAndDrop PlusIsUTC TreeIsACopy BodyIsTheCodecsMembers ObjectSetsAndDrops SetKeepsTheKeys LockFormIsTheCallersGrant CapsulePatchKeepsTheCase CountersBesideSeeEachChange
-	LockCheckFailsAnotherForm RowBuildersWriteTheirBytes`
+	LockCheckFailsAnotherForm RowBuildersWriteTheirBytes NestingsMeetTheServersLimit`
 
 // syncDFinishSwap runs a statement of the leaf's choosing in place of the
 // finish (its arguments dropped), so the row check of syncDFinishQuery can
@@ -339,13 +339,21 @@ func syncDFinishHelperLeaves(f syncDBindingFixture, name string) bool {
 		// raw rows of the body shape set the body or the causal object to
 		// their own bytes, whichever clause refuses them.
 		body, causal := []byte(`{"body":1}`), []byte(`{"causal":2}`)
+		// The nesting rows (B3, A124): the whole value 31000 deep, or the
+		// member "extra" at 31000 or 15000 added to the given object.
+		nested := func(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
 		want := map[string][2][]byte{
 			"BodyAboveBound":   {append(append([]byte{}, body...), bytes.Repeat([]byte(" "), 65427-len(body))...), causal},
 			"CausalAboveBound": {body, append(append([]byte{}, causal...), bytes.Repeat([]byte(" "), 65537-len(causal))...)},
 			"BodyNotUTF8":      {[]byte("\xff\xfe"), causal}, "BodyNotJSON": {[]byte("{"), causal}, "BodyScalar": {[]byte("1"), causal},
 			"BodyArray": {[]byte("[]"), causal}, "BodyNulCharacter": {[]byte(`{"x":"\u0000"}`), causal},
 			"CausalNotUTF8": {body, []byte("\xff\xfe")}, "CausalNotJSON": {body, []byte("{")}, "CausalArray": {body, []byte("[]")},
-			"CausalScalar": {body, []byte("1")},
+			"CausalScalar":                {body, []byte("1")},
+			"BodyNestedPastLimit":         {[]byte(nested(31000)), causal},
+			"CausalNestedPastLimit":       {body, []byte(nested(31000))},
+			"BodyMemberNestedUnderLimit":  {[]byte(`{"body":1,"extra":` + nested(15000) + `}`), causal},
+			"BodyMemberNestedPastLimit":   {[]byte(`{"body":1,"extra":` + nested(31000) + `}`), causal},
+			"CausalMemberNestedPastLimit": {body, []byte(`{"causal":2,"extra":` + nested(31000) + `}`)},
 		}
 		seen := 0
 		for _, c := range append(syncDFinishShapeCases(), syncDFinishBodyShapeCases()...) {
@@ -361,6 +369,35 @@ func syncDFinishHelperLeaves(f syncDBindingFixture, name string) bool {
 			seen++
 		}
 		syncDAssert(f.t, seen == len(want), name+": a bound or raw row of the shape tables is missing")
+	case "NestingsMeetTheServersLimit":
+		// B3's control (A124): on this server a bare parse of each value the
+		// nesting rows send, built from a reserved binding's own default
+		// bytes, raises 54001 (statement_too_complex) where the row is past
+		// the limit and parses where it is under it, within the value's byte
+		// bound; so the rows past the limit reach the parse block's new
+		// condition. The server's stack limit is logged.
+		in, out := f.finishReady(nil, name)
+		a, _ := f.finishArgs(in, out)
+		var depth string
+		syncDAssert(f.t, f.db.QueryRowContext(ctx, "SHOW max_stack_depth").Scan(&depth) == nil, name+": the server's max_stack_depth is unavailable")
+		f.t.Logf("%s: the server's max_stack_depth is %s", name, depth)
+		past := 0
+		for _, n := range syncDFinishNestings() {
+			raw, bound := a.body.([]byte), 65426
+			if n.causal {
+				raw, bound = a.causal.([]byte), 65536
+			}
+			value := n.build(raw)
+			var parsed bool
+			code, _ := syncDObserveError(f.db.QueryRowContext(ctx, "SELECT convert_from($1, 'UTF8')::jsonb IS NOT NULL", value).Scan(&parsed))
+			if n.past {
+				syncDAssert(f.t, len(value) <= bound && code == "54001", name+": the bare parse of "+n.name+" did not raise 54001 within its bound ("+code+")")
+				past++
+				continue
+			}
+			syncDAssert(f.t, len(value) <= bound && code == "unclassified" && parsed, name+": the bare parse of "+n.name+" did not parse ("+code+")")
+		}
+		syncDAssert(f.t, past == 4, name+": the nestings past the limit are not four")
 	default:
 		f.t.Fatal("unknown finish helper leaf: " + name)
 	}

@@ -25,6 +25,7 @@ TestSyncPrincipalDProcedureContract/FinishSQL/Catalog/Attributes
 TestSyncPrincipalDProcedureContract/FinishSQL/Catalog/Privileges
 TestSyncPrincipalDProcedureContract/FinishSQL/Authorized/VerifierAtReserved
 TestSyncPrincipalDProcedureContract/FinishSQL/Authorized/InboundFinishCommits
+TestSyncPrincipalDProcedureContract/FinishSQL/Authorized/InboundNestedPastLimit
 TestSyncPrincipalDProcedureContract/FinishSQL/ReserveOnly/CommitRefused
 TestSyncPrincipalDProcedureContract/FinishSQL/WithoutExecute/Source
 TestSyncPrincipalDProcedureContract/FinishSQL/WithoutExecute/Application
@@ -32,6 +33,7 @@ TestSyncPrincipalDProcedureContract/FinishSQL/InspectWithoutNew/Finish
 TestSyncPrincipalDProcedureContract/FinishSQL/DirectWrite/AcceptanceCounter
 TestSyncPrincipalDProcedureContract/FinishSQL/DirectWrite/Outbox
 TestSyncPrincipalDProcedureContract/FinishSQL/DirectWrite/Receipt
+TestSyncPrincipalDProcedureContract/FinishSQL/DirectWrite/Capsule
 TestSyncPrincipalDProcedureContract/FinishSQL/Memberships/NoWriteByRoleChange
 TestSyncPrincipalDProcedureContract/FinishSQL/Teardown`
 
@@ -342,6 +344,38 @@ func syncDFinishSQLRoleParent(t *testing.T) {
 		return true
 	})
 
+	run("Authorized/InboundNestedPastLimit", func(t *testing.T) bool {
+		// B3 (A124): the inbound login's finish of a reserved binding with
+		// the body or the causal result nested past the server's limit, the
+		// whole value or a member of it, each within its byte bound, is
+		// refused D0003 at the parse block; the refusals leave the binding
+		// and the stream as they were, so the finish with the binding's own
+		// bytes is then accepted at ordinal 1.
+		tx, err := conns[inbound].BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		syncDAssert(t, err == nil, "finish sql inbound nesting transaction did not begin")
+		defer func() { _ = tx.Rollback() }()
+		f, in, out := reserved(t, tx, account, "finish sql inbound nesting")
+		past := 0
+		for _, n := range syncDFinishNestings() {
+			if !n.past {
+				continue
+			}
+			a, _ := f.finishArgs(in, out)
+			if n.causal {
+				a.causal = n.build(a.causal.([]byte))
+			} else {
+				a.body = n.build(a.body.([]byte))
+			}
+			f.reserveRefused(syncDFinishSchemaCall{args: a, schema: schema}, "D0003", syncDFinBodyShape,
+				"finish sql the inbound login's finish with "+n.name+" was not refused D0003")
+			past++
+		}
+		syncDAssert(t, past == 4, "finish sql the inbound login did not send the four values nested past the limit")
+		a, _ := f.finishArgs(in, out)
+		syncDAssert(t, finish(f, a, tx) == nil, "finish sql the inbound login's finish after the nesting refusals was not accepted")
+		return true
+	})
+
 	run("ReserveOnly/CommitRefused", func(t *testing.T) bool {
 		// M102's real reserve-only witness (SPEC3 §9): the inbound login
 		// reserves and commits without a finish; the completion trigger
@@ -393,7 +427,8 @@ func syncDFinishSQLRoleParent(t *testing.T) {
 	})
 
 	// The application role and the inbound login write none of the three
-	// stream relations the finish writes. From the catalog each role holds
+	// stream relations the finish writes, nor the binding's relation, whose
+	// row the finish moves to done (W4; FIN2-F3). From the catalog each role holds
 	// none of INSERT, UPDATE, DELETE and TRUNCATE (for INSERT and UPDATE on
 	// no column either), and each of the four statements is refused 42501;
 	// the assertions are counted, roles times privileges times the two kinds.
@@ -401,6 +436,7 @@ func syncDFinishSQLRoleParent(t *testing.T) {
 		{"AcceptanceCounter", "sync_acceptance_counter", "INSERT INTO %s (account_id,issuer_stream,last_accepted) VALUES ($1,'s',0)"},
 		{"Outbox", "sync_publication_outbox", "INSERT INTO %s (account_id) VALUES ($1)"},
 		{"Receipt", "sync_receipts", "INSERT INTO %s (account_id) VALUES ($1)"},
+		{"Capsule", "sync_writer_capabilities", "INSERT INTO %s (account_id) VALUES ($1)"},
 	} {
 		run("DirectWrite/"+rel.name, func(t *testing.T) bool {
 			table := schema + "." + rel.table
