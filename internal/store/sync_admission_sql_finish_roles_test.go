@@ -432,12 +432,25 @@ func syncDFinishSQLRoleParent(t *testing.T) {
 	// none of INSERT, UPDATE, DELETE and TRUNCATE (for INSERT and UPDATE on
 	// no column either), and each of the four statements is refused 42501;
 	// the assertions are counted, roles times privileges times the two kinds.
-	for _, rel := range []struct{ name, table, insert string }{
+	directWrites := []struct{ name, table, insert string }{
 		{"AcceptanceCounter", "sync_acceptance_counter", "INSERT INTO %s (account_id,issuer_stream,last_accepted) VALUES ($1,'s',0)"},
 		{"Outbox", "sync_publication_outbox", "INSERT INTO %s (account_id) VALUES ($1)"},
 		{"Receipt", "sync_receipts", "INSERT INTO %s (account_id) VALUES ($1)"},
 		{"Capsule", "sync_writer_capabilities", "INSERT INTO %s (account_id) VALUES ($1)"},
-	} {
+	}
+	// Checked once, before any row runs (FIN2-F4): the rows name, one each and
+	// in this order, the counter, the outbox, the receipts and the binding, so
+	// their tables are pairwise different and are exactly the relations the
+	// finish writes. A row given another row's table, or a relation the finish
+	// does not write, fails here: the rows' own leaves can pass with such a
+	// row (the binding's row given the receipts' table passed every leaf).
+	var tables []string
+	for _, rel := range directWrites {
+		tables = append(tables, rel.table)
+	}
+	syncDAssert(t, strings.Join(tables, " ") == "sync_acceptance_counter sync_publication_outbox sync_receipts sync_writer_capabilities",
+		"finish sql the direct-write rows do not name the counter, the outbox, the receipts and the binding, one each")
+	for _, rel := range directWrites {
 		run("DirectWrite/"+rel.name, func(t *testing.T) bool {
 			table := schema + "." + rel.table
 			statements := [][2]string{
