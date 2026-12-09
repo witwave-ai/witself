@@ -44,8 +44,20 @@ func syncDFinishLocks(ctx context.Context, t *testing.T, tx *sql.Tx, fatal strin
 	err := tx.QueryRowContext(ctx, "SELECT ("+syncDFinishLockImage+")::text").Scan(&raw)
 	syncDAssert(t, err == nil, fatal+": lock image unavailable")
 	locks := strings.Split(strings.TrimSuffix(strings.TrimPrefix(raw, "{"), "}"), ",")
+	return syncDBindingFixture{t: t}.finishLocksOfTheForm(locks, fatal)
+}
+
+// finishLocksOfTheForm is the lock image's form check: each element that is
+// not of syncDFinishLockForm is a failure with its own text, delivered by
+// reserveFailed (to the test, or to the record of the control
+// Helpers/LockCheckFailsAnotherForm, which feeds it locks of another form,
+// FIN2-F1); it returns the image.
+func (f syncDBindingFixture) finishLocksOfTheForm(locks []string, fatal string) []string {
+	f.t.Helper()
 	for _, l := range locks {
-		syncDAssert(t, syncDFinishLockForm.MatchString(l), fatal+": the lock image holds "+l+", not a granted lock of the caller")
+		if !syncDFinishLockForm.MatchString(l) {
+			f.reserveFailed(fatal + ": the lock image holds " + l + ", not a granted lock of the caller")
+		}
 	}
 	return locks
 }

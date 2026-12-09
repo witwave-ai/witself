@@ -15,7 +15,7 @@
 --   verified. The proof artifact and the contract say this sentence; no test may be named or worded as if SQL
 --   refused it.
 -- The same-login, same-account call for an operation other than the opened one is a required denial leaf.
--- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup, the observe routine (its collision arm, and the answers absent and unavailable of an inbound ordinary observation), the stage over the observation absent (written and sealed in one call), the reserve of the class A over that stage, and the completion trigger.
+-- This piece installs preflight, require, the opening routine, the context routine, the prefix helper, the ordinary read, the verifier lookup, the observe routine (its collision arm, and the answers absent and unavailable of an inbound ordinary observation), the stage over the observation absent (written and sealed in one call), the reserve of the class A over that stage, the finish of the class A over that reserve, and the completion trigger.
 -- After the installation block it adds the refusal row's own issuer locator and coordinate (A79), as plain statements.
 -- +goose Up
 -- +goose StatementBegin

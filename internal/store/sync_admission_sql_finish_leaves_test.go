@@ -136,7 +136,8 @@ func syncDFinishPrefixLeaves(f syncDBindingFixture, name string) bool {
 }
 
 const syncDFinishHelperNames = `QueryNeedsOneEmptyRow DescriptorIsTheMergedOne WireIsTheTriggers SignatureMeetsEveryRemoval
-	ResultMeetsTheURLAlphabet SetAndDrop PlusIsUTC TreeIsACopy BodyIsTheCodecsMembers ObjectSetsAndDrops SetKeepsTheKeys LockFormIsTheCallersGrant CapsulePatchKeepsTheCase CountersBesideSeeEachChange`
+	ResultMeetsTheURLAlphabet SetAndDrop PlusIsUTC TreeIsACopy BodyIsTheCodecsMembers ObjectSetsAndDrops SetKeepsTheKeys LockFormIsTheCallersGrant CapsulePatchKeepsTheCase CountersBesideSeeEachChange
+	LockCheckFailsAnotherForm RowBuildersWriteTheirBytes`
 
 // syncDFinishSwap runs a statement of the leaf's choosing in place of the
 // finish (its arguments dropped), so the row check of syncDFinishQuery can
@@ -308,6 +309,58 @@ func syncDFinishHelperLeaves(f syncDBindingFixture, name string) bool {
 			f.exec(name+": rollback failed", "ROLLBACK TO SAVEPOINT beside")
 		}
 		syncDAssert(f.t, f.finishCountersBeside(peer, 11), name+": the planted rows were not seen as planted after the changes were undone")
+	case "LockCheckFailsAnotherForm":
+		// The lock image's form check, driven itself with a record in place
+		// of the test (as Helpers/RefusedFailsItsLeaf drives the refusal
+		// wrapper): an image of the caller's granted locks records nothing,
+		// and each element of another form records its own text, with the
+		// image's site, in order; the image is returned as it was given. The
+		// site begins and an element ends with a space: a trimmed text is
+		// another text.
+		var got []string
+		g := f
+		g.refusalLog = &got
+		granted := []string{"relation/sync_receipts/RowExclusiveLock", "advisory/130983:1:2/ExclusiveLock"}
+		back := g.finishLocksOfTheForm(granted, " Image")
+		syncDAssert(f.t, len(got) == 0 && slices.Equal(back, granted), name+": the form check failed a granted lock of the caller or changed the image")
+		other := []string{"relation/sync_receipts/RowExclusiveLock", "transactionid/700/ExclusiveLock", "", "NULL",
+			"advisory/130983:1:2/ExclusiveLock ", "{relation/sync_receipts/RowExclusiveLock"}
+		back = g.finishLocksOfTheForm(other, " Image")
+		want := []string{" Image: the lock image holds transactionid/700/ExclusiveLock, not a granted lock of the caller",
+			" Image: the lock image holds , not a granted lock of the caller", " Image: the lock image holds NULL, not a granted lock of the caller",
+			" Image: the lock image holds advisory/130983:1:2/ExclusiveLock , not a granted lock of the caller",
+			" Image: the lock image holds {relation/sync_receipts/RowExclusiveLock, not a granted lock of the caller"}
+		syncDAssert(f.t, slices.Equal(got, want) && slices.Equal(back, other),
+			name+": the form check did not fail exactly the locks of another form, each with its own text, or changed the image")
+	case "RowBuildersWriteTheirBytes":
+		// The rows whose bytes two clauses of the shape refuse with one text
+		// carry the bytes they name (FIN2-F1): the bound rows pad the body or
+		// the causal object with spaces to one byte past its bound, and the
+		// raw rows of the body shape set the body or the causal object to
+		// their own bytes, whichever clause refuses them.
+		body, causal := []byte(`{"body":1}`), []byte(`{"causal":2}`)
+		want := map[string][2][]byte{
+			"BodyAboveBound":   {append(append([]byte{}, body...), bytes.Repeat([]byte(" "), 65427-len(body))...), causal},
+			"CausalAboveBound": {body, append(append([]byte{}, causal...), bytes.Repeat([]byte(" "), 65537-len(causal))...)},
+			"BodyNotUTF8":      {[]byte("\xff\xfe"), causal}, "BodyNotJSON": {[]byte("{"), causal}, "BodyScalar": {[]byte("1"), causal},
+			"BodyArray": {[]byte("[]"), causal}, "BodyNulCharacter": {[]byte(`{"x":"\u0000"}`), causal},
+			"CausalNotUTF8": {body, []byte("\xff\xfe")}, "CausalNotJSON": {body, []byte("{")}, "CausalArray": {body, []byte("[]")},
+			"CausalScalar": {body, []byte("1")},
+		}
+		seen := 0
+		for _, c := range append(syncDFinishShapeCases(), syncDFinishBodyShapeCases()...) {
+			w, ok := want[c.name]
+			if !ok {
+				continue
+			}
+			a := syncDFinishArgs{body: body, causal: causal}
+			c.change(f, syncDOpenInput{}, &a, nil)
+			gotBody, _ := a.body.([]byte)
+			gotCausal, _ := a.causal.([]byte)
+			syncDAssert(f.t, bytes.Equal(gotBody, w[0]) && bytes.Equal(gotCausal, w[1]), name+": the row "+c.name+" does not carry the bytes it names")
+			seen++
+		}
+		syncDAssert(f.t, seen == len(want), name+": a bound or raw row of the shape tables is missing")
 	default:
 		f.t.Fatal("unknown finish helper leaf: " + name)
 	}

@@ -784,9 +784,7 @@ func syncDFinishCommitLeaves(f syncDBindingFixture, name string) bool {
 		err := f.db.QueryRowContext(ctx, `SELECT prefix_commitment FROM sync_publication_outbox WHERE account_id=$1 AND issuer_stream=$2 AND through_ordinal=1`,
 			f.account, syncDRsvStream).Scan(&first)
 		syncDAssert(f.t, err == nil && len(first) == 32, name+": the first member is unavailable")
-		g, second, conn := syncDFinishSecondCaller(ctx, f, name)
-		defer func() { _ = conn.Close() }()
-		defer func() { _ = g.tx.Rollback() }()
+		g, second := syncDFinishSecondCaller(ctx, f, name)
 		r := g.reserveAccepted(g.reserveArgsFor(second), name+": the second reserve")
 		syncDAssert(f.t, r.ordinal == 2 && r.previous == hex.EncodeToString(first), name+": the second reserve is not ordinal 2 over member 1")
 		b, _ := g.finishArgsFor(second, r)
@@ -798,6 +796,16 @@ func syncDFinishCommitLeaves(f syncDBindingFixture, name string) bool {
 			ON p.account_id=n.account_id AND p.issuer_stream=n.issuer_stream AND p.through_ordinal=2 WHERE n.account_id=$1`, f.account).Scan(&counter, &members)
 		syncDAssert(f.t, err == nil && counter == 2 && len(members) == 114 && bytes.Equal(members[2:34], first),
 			name+": the second commit did not leave the counter at 2 with member 2 linked to member 1")
+		// The second operation is its own (FIN2-F1): staged at its own origin
+		// sequence with its own envelope, which no other read of this leaf sees.
+		var sequence string
+		var payload []byte
+		err = f.db.QueryRowContext(ctx, `SELECT o.original_sequence::text, p.canonical_semantic_envelope FROM sync_operations o
+			JOIN sync_operation_payloads p ON p.account_id=o.account_id AND p.operation_id=o.operation_id
+			WHERE o.account_id=$1 AND o.operation_id=decode($2,'hex')`, f.account, syncDFinishSecondOp).Scan(&sequence, &payload)
+		syncDAssert(f.t, err == nil && sequence == syncDFinishSecondSequence &&
+			string(payload) == strings.ReplaceAll(syncDStgEnvelope, syncDOp, syncDFinishSecondOp),
+			name+": the second operation was not staged with its own origin sequence and envelope")
 	case "FinishThenRollback":
 		// A finish and then ROLLBACK: a separate backend finds none of the
 		// account's rows of the eleven relations and no binding.
@@ -858,20 +866,26 @@ const (
 )
 
 // syncDFinishSecondCaller opens, observes and stages a second operation of
-// the account on another agent of its realm, on its own connection.
-func syncDFinishSecondCaller(ctx context.Context, f syncDBindingFixture, site string) (syncDBindingFixture, syncDOpenInput, *sql.Conn) {
+// the account on another agent of its realm, on its own connection. The
+// connection's close and its transaction's rollback are the leaf's cleanups,
+// registered as each is taken: they run on every exit of the leaf, a failure
+// inside this helper included, so a failed leaf leaves no open transaction
+// behind it (FIN2-F1, as syncDFinishSecondAgent defers its own rollback).
+func syncDFinishSecondCaller(ctx context.Context, f syncDBindingFixture, site string) (syncDBindingFixture, syncDOpenInput) {
 	f.t.Helper()
 	agent := syncDFinishSecondAgent(ctx, f.t, f.db, f.account, site)
 	conn, err := f.db.Conn(ctx)
 	syncDAssert(f.t, err == nil, site+": second connection unavailable")
+	f.t.Cleanup(func() { _ = conn.Close() })
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	syncDAssert(f.t, err == nil, site+": second transaction did not begin")
+	f.t.Cleanup(func() { _ = tx.Rollback() })
 	g := syncDBindingFixture{t: f.t, tx: tx, db: f.db, account: f.account, realm: f.realm, agent: agent, site: "second"}
 	in := syncDFinishSecondInput(f.account, f.realm, agent)
 	got := g.openAccepted(in, site+": the second open")
 	g.xid, g.pid = got.xid, got.pid
 	g.finishSecondStage(in, site)
-	return g, in, conn
+	return g, in
 }
 
 // syncDFinishSecondAgent commits a second agent of the account's realm; the
@@ -1307,4 +1321,6 @@ TestSyncDAdmissionSQL/Finish/Helpers/SetKeepsTheKeys
 TestSyncDAdmissionSQL/Finish/Helpers/LockFormIsTheCallersGrant
 TestSyncDAdmissionSQL/Finish/Helpers/CapsulePatchKeepsTheCase
 TestSyncDAdmissionSQL/Finish/Helpers/CountersBesideSeeEachChange
+TestSyncDAdmissionSQL/Finish/Helpers/LockCheckFailsAnotherForm
+TestSyncDAdmissionSQL/Finish/Helpers/RowBuildersWriteTheirBytes
 `

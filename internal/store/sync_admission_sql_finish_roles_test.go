@@ -45,6 +45,21 @@ func (s syncDFinishSchemaQueryer) QueryContext(ctx context.Context, statement st
 	return s.q.QueryContext(ctx, strings.Replace(statement, "sync_d_finish(", s.schema+".sync_d_finish(", 1), args...)
 }
 
+// syncDFinishSchemaCall is the finish in the leaf's schema as one call of
+// the refusal wrappers, on the fixture's transaction: the role parent's
+// refusal is decided by syncDReserveAsStated and delivered by reserveFailed,
+// through reserveRefused, as every refusal leaf's is (FIN2-F1; their
+// controls are Helpers/RefusalIsTheLiteral and Helpers/RefusedFailsItsLeaf).
+type syncDFinishSchemaCall struct {
+	args   syncDFinishArgs
+	schema string
+}
+
+// answer makes the finish call in the leaf's schema.
+func (c syncDFinishSchemaCall) answer(f syncDBindingFixture) error {
+	return syncDFinishQuery(context.Background(), syncDFinishSchemaQueryer{q: f.tx, schema: c.schema}, c.args, f.account)
+}
+
 // syncDFinishReserveSchemaQueryer calls the reserve in the leaf's schema.
 type syncDFinishReserveSchemaQueryer struct {
 	q      syncDReserveQueryer
@@ -208,12 +223,13 @@ func syncDFinishSQLRoleParent(t *testing.T) {
 	syncDAssert(t, seedTx.Commit() == nil, "finish sql owner seed transaction did not commit")
 
 	// reserved opens, observes `absent`, stages and reserves the inbound
-	// login's binding of an account through the real routines.
+	// login's binding of an account through the real routines. The opening
+	// carries newSyncDOpenInput's default origin sequence; no competitor is
+	// seeded at it, so sync_d_open freezes collision false.
 	reserved := func(t *testing.T, tx *sql.Tx, acct, site string) (syncDBindingFixture, syncDOpenInput, syncDReserveOut) {
 		t.Helper()
 		realm, agent := acct+"-realm", acct+"-agent"
 		in := newSyncDOpenInput(acct, realm, agent, syncDOp, "inbound")
-		in.sequence(syncDObserve2Sequence)
 		syncDStageOpening(nil)(&in)
 		incomingBytes, _ := marshalSyncDOpen(in.incoming)
 		expectedBytes, _ := marshalSyncDOpen(in.expected)
@@ -244,10 +260,6 @@ func syncDFinishSQLRoleParent(t *testing.T) {
 	}
 	finish := func(f syncDBindingFixture, a syncDFinishArgs, q syncDFinishQueryer) error {
 		return syncDFinishQuery(ctx, syncDFinishSchemaQueryer{q: q, schema: schema}, a, f.account)
-	}
-	refused := func(err error, state, message string) bool {
-		code, text := syncDObserveError(err)
-		return code == state && text == message
 	}
 
 	run("Catalog/Attributes", func(t *testing.T) bool {
@@ -376,7 +388,7 @@ func syncDFinishSQLRoleParent(t *testing.T) {
 		syncDAssert(t, err == nil, "finish sql owner could not disable the new right")
 		defer func() { _, _ = ownerConn.ExecContext(ctx, toggle, account, inbound, true) }()
 		a, _ := f.finishArgs(in, out)
-		syncDAssert(t, refused(finish(f, a, tx), "D0001", syncDFinDenied), "finish sql finish without the new right was not refused D0001")
+		f.reserveRefused(syncDFinishSchemaCall{args: a, schema: schema}, "D0001", syncDFinDenied, "finish sql finish without the new right was not refused D0001")
 		return true
 	})
 

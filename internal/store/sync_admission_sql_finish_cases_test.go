@@ -136,12 +136,20 @@ func syncDFinishReservationCases() []syncDFinishCase {
 	}
 	// both sets a member of the reservation and the same member of another
 	// part of the capsule, so that only the reservation's own grammar can
-	// refuse (an equality with that part then holds).
+	// refuse (an equality with that part then holds). The capsule is read
+	// back (FIN2-F1): a patch that missed its member would leave the
+	// equality to refuse with the same text.
 	both := func(name, other, member, value string) syncDFinishCase {
 		return syncDFinishCase{name: name, state: "D0003", message: syncDFinReservation,
 			change: func(f syncDBindingFixture, _ syncDOpenInput, _ *syncDFinishArgs, _ map[string]any) {
 				f.finishCapsuleSet(name+": capsule patch failed", []string{other, member}, value)
 				f.finishCapsuleSet(name+": reservation patch failed", []string{"reservation", member}, value)
+				var holds bool
+				syncDAssert(f.t, f.tx.QueryRowContext(context.Background(), `SELECT manifest_version::jsonb #> $2::text[] = $4::jsonb
+					AND manifest_version::jsonb #> $3::text[] = $4::jsonb FROM sync_writer_capabilities
+					WHERE account_id=$1 AND principal=session_user AND NOT enabled AND capability LIKE '$d/open/%'`,
+					f.account, "{"+other+","+member+"}", "{reservation,"+member+"}", value).Scan(&holds) == nil && holds,
+					name+": the two patches do not both hold the row's value")
 			}}
 	}
 	cases := []syncDFinishCase{
@@ -529,9 +537,18 @@ func syncDFinishGateCases() []syncDFinishGate {
 			f.finishForge(name, "sync_publication_outbox", "UPDATE sync_publication_outbox SET "+set+" WHERE account_id=$1", f.account)
 		}}
 	}
+	// capsule forges one member of the bound capsule and reads it back
+	// (FIN2-F1): a patch at another path would be refused by the identity
+	// guard (0004:625), with the done branch's text, and not by the branch.
 	capsule := func(name, member, valueJSON string) syncDFinishGate {
 		return syncDFinishGate{name: name, forge: func(f syncDBindingFixture, _ syncDFinishArgs) {
 			f.finishCapsuleSet(name+": capsule patch failed", strings.Split(member, "."), valueJSON)
+			var holds bool
+			syncDAssert(f.t, f.tx.QueryRowContext(context.Background(), `SELECT CASE WHEN $3 = '' THEN manifest_version::jsonb #> $2::text[] IS NULL
+				ELSE manifest_version::jsonb #> $2::text[] = nullif($3, '')::jsonb END FROM sync_writer_capabilities
+				WHERE account_id=$1 AND principal=session_user AND NOT enabled AND capability LIKE '$d/open/%'`,
+				f.account, "{"+strings.ReplaceAll(member, ".", ",")+"}", valueJSON).Scan(&holds) == nil && holds,
+				name+": the forged member does not hold the row's value")
 		}}
 	}
 	return []syncDFinishGate{
@@ -566,7 +583,11 @@ func syncDFinishGateCases() []syncDFinishGate {
 }
 
 // syncDFinishGateGroup runs the Gate leaves: accepted finish, forge, COMMIT
-// refused with the trigger's exact refusal.
+// refused with the trigger's exact refusal. Before its forgery each leaf
+// shows, with a text of its own, that its finish was accepted and the
+// binding stands at done (FIN2-F1, as finishTableRefused gives the table
+// leaves): an unfinished binding's COMMIT is refused with the same SQLSTATE
+// and message, so without it a leaf whose finish is gone would pass.
 func syncDFinishGateGroup(t *testing.T, db *sql.DB, leaf syncDFinishLeaf, cases []syncDFinishGate) {
 	byName := map[string]syncDFinishGate{}
 	var names []string
@@ -580,6 +601,7 @@ func syncDFinishGateGroup(t *testing.T, db *sql.DB, leaf syncDFinishLeaf, cases 
 		in, out := f.finishReady(nil, name)
 		a, _ := f.finishArgs(in, out)
 		f.finishAcceptedDone(a, name)
+		syncDAssert(f.t, f.reservePhase(name) == "done", name+": before its forgery the gate's binding does not stand at done")
 		c.forge(f, a)
 		code, text := syncDObserveError(f.tx.Commit())
 		syncDAssert(f.t, code == "D0003" && text == syncDObsIncomplete, name+": the forged finish committed or was refused otherwise")
