@@ -210,6 +210,7 @@ WITH routines AS (
           ('sync_d_observe', 'text, bytea, bigint, integer, text, text, text', 'record'),
           ('sync_d_stage', 'text, bytea, bigint, integer, text, text, jsonb, bytea, bytea, bytea, bytea, jsonb, timestamp with time zone, jsonb', 'record'),
           ('sync_d_reserve', 'text, bytea, bigint, integer, text, text, text, jsonb, jsonb, bytea, bytea, jsonb', 'record'),
+          ('sync_d_finish', 'text, bytea, bigint, integer, text, text, jsonb, jsonb, bytea, bytea, bytea, bytea, timestamp with time zone, bytea, bytea', 'void'),
           ('sync_d_binding_end_fn', '', 'trigger'))
 ), trig AS (
     SELECT t.* FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
@@ -218,7 +219,7 @@ WITH routines AS (
       AND c.relname = 'sync_writer_capabilities'
 )
 SELECT CASE WHEN $2 THEN
-    (SELECT count(*) FROM routines) = 11 AND (SELECT count(*) FROM checked) = 11
+    (SELECT count(*) FROM routines) = 12 AND (SELECT count(*) FROM checked) = 12
     AND (SELECT count(*) FROM trig) = 1 AND EXISTS (
         SELECT FROM trig t JOIN routines p ON p.oid = t.tgfoid
         WHERE p.proname = 'sync_d_binding_end_fn' AND t.tgtype = 5 AND t.tgconstraint <> 0
@@ -401,7 +402,7 @@ func syncDPrincipalInstallationLeaves(t *testing.T, db *sql.DB, schema, outsider
 		_, err = tx.ExecContext(t.Context(), draft)
 		syncDAssert(t, err == nil, "binding installation refused an installer other than the canonical owner")
 		var owned bool
-		err = tx.QueryRowContext(t.Context(), `SELECT count(*) = 11 AND bool_and(pg_get_userbyid(p.proowner) = 'witself_sync_owner')
+		err = tx.QueryRowContext(t.Context(), `SELECT count(*) = 12 AND bool_and(pg_get_userbyid(p.proowner) = 'witself_sync_owner')
 			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 			WHERE n.nspname = $1 AND left(p.proname, 7) = 'sync_d_'`, schema).Scan(&owned)
 		syncDAssert(t, err == nil && owned, "binding installation by another installer left a routine with another owner")
