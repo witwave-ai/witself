@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -188,14 +189,27 @@ func controlRecords(t *testing.T, c *Cell, count int, bound, poll time.Duration,
 	if err != nil {
 		t.Fatal("cannot count stand-in calls")
 	}
-	claims := 0
+	claims, recorded, outputFinished := 0, 0, 0
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "call-") {
+		switch name := entry.Name(); {
+		case strings.HasPrefix(name, "call-"):
 			claims++
+		case strings.HasPrefix(name, "record-"):
+			recorded++
+		case strings.HasPrefix(name, "exit-"):
+			outputFinished++
 		}
 	}
 	if claims != count {
-		t.Fatal("stand-in run count differs")
+		difference := "missing"
+		if claims > count {
+			difference = "extra"
+		}
+		// Claims prove the helper reached dispatch, and exit markers precede
+		// process exit. Missing markers alone cannot prove a launch failure.
+		t.Fatalf("stand-in run count differs (invocations=%s expected=%d claimed=%d recorded=%d output_finished=%d "+
+			"command_timeout=%s)",
+			difference, count, claims, recorded, outputFinished, c.cfg.Timeout)
 	}
 	records := make([]controlRecord, count)
 	for i := range records {
@@ -217,6 +231,82 @@ func controlRecords(t *testing.T, c *Cell, count int, bound, poll time.Duration,
 		}
 	}
 	return records
+}
+
+func controlDispatchGuardFailure(ctx context.Context, cmd *exec.Cmd, bound time.Duration) string {
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	started := time.Now()
+	runErr := cmd.Run()
+	var exit *exec.ExitError
+	if errors.As(runErr, &exit) && exit.ExitCode() == 125 && ctx.Err() == nil && output.Len() == 0 {
+		return ""
+	}
+	elapsed := time.Since(started)
+	contextState := "active"
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		contextState = "timed_out"
+	case context.Canceled:
+		contextState = "canceled"
+	}
+	startDetail := ""
+	if cmd.Process == nil {
+		var errno syscall.Errno
+		startDetail = " start_errno=none"
+		if errors.As(runErr, &errno) {
+			startDetail = " start_errno=" + strconv.FormatUint(uint64(errno), 10)
+		}
+	}
+	exitKind, exitStatus := "unavailable", "unavailable"
+	if state := cmd.ProcessState; state != nil {
+		exitKind = "abnormal"
+		if state.Exited() {
+			exitKind = "normal"
+		}
+		if code := state.ExitCode(); code != -1 {
+			exitStatus = strconv.Itoa(code)
+		}
+	}
+	return fmt.Sprintf("stand-in dispatch guard did not refuse silently (started=%t%s exit=%s exit_status=%s context=%s output_present=%t elapsed=%s timeout=%s)",
+		cmd.Process != nil, startDetail, exitKind, exitStatus, contextState, output.Len() != 0, elapsed, bound)
+}
+
+func TestCheckpointControlRunnerStartErrno(t *testing.T) {
+	for _, row := range []struct {
+		name, wantErrno, wantContext string
+		removeBinary                 bool
+	}{
+		{"absent_program", "2", "active", true},
+		{"canceled_before_launch", "none", "canceled", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c := controlFixture(t).cell
+			binary := filepath.Join(c.cfg.Binaries.PostgresDir, executable("pg_controldata"))
+			bound := time.Until(mustControlDeadline(t))
+			ctx, cancel := context.WithTimeout(t.Context(), bound)
+			defer cancel()
+			cmd, err := c.command(ctx, binary, "-D", c.path("pg"))
+			if err != nil {
+				t.Fatal("cannot construct dispatch guard command")
+			}
+			if row.removeBinary {
+				// Let Windows resolve the executable extension before removing the stand-in.
+				if os.Remove(binary) != nil {
+					t.Fatal("cannot remove stand-in executable")
+				}
+			} else {
+				cancel()
+			}
+			fields := strings.Fields(controlDispatchGuardFailure(ctx, cmd, bound))
+			if cmd.Process != nil || !slices.Contains(fields, "context="+row.wantContext) {
+				t.Fatal("unexpected dispatch guard launch or context state")
+			}
+			if !slices.Contains(fields, "start_errno="+row.wantErrno) {
+				t.Fatalf("dispatch guard diagnostic missing start_errno=%s", row.wantErrno)
+			}
+		})
+	}
 }
 
 func TestCheckpointControlRunner(t *testing.T) {
@@ -260,11 +350,8 @@ func TestCheckpointControlRunner(t *testing.T) {
 			if err != nil {
 				t.Fatal("cannot construct dispatch guard command")
 			}
-			var output bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &output, &output
-			var exit *exec.ExitError
-			if !errors.As(cmd.Run(), &exit) || exit.ExitCode() != 125 || ctx.Err() != nil || output.Len() != 0 {
-				t.Fatal("stand-in dispatch guard did not refuse silently")
+			if failure := controlDispatchGuardFailure(ctx, cmd, bound); failure != "" {
+				t.Fatal(failure)
 			}
 		})
 	}
