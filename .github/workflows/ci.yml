@@ -927,11 +927,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install digest-preserving registry copier
+        timeout-minutes: 5
         # Ubuntu 24.04 ships Skopeo 1.13.3. The helper also rejects < 1.5,
         # which cannot enforce --preserve-digests, if the pinned image changes.
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes skopeo
+          sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+            -o Acquire::Retries=1 update
+          sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+            -o Acquire::Retries=1 install --yes skopeo
       - name: Verify PostgreSQL upstream copies before tagging
         env:
           CI: "true"
