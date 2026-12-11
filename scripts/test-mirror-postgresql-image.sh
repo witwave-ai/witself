@@ -265,8 +265,16 @@ raise 'release mirror must run on the pinned hosted image' unless mirror.fetch('
 raise 'mirror tripwire must run on release runner OS' unless tripwire.fetch('runs-on') == mirror.fetch('runs-on')
 raise 'PR mirror tripwire scope is not exact' unless tripwire['needs'] == 'changes' && tripwire['if'] == "needs.changes.outputs.application == 'true'"
 tripwire_steps = tripwire.fetch('steps')
-install = tripwire_steps.find { |step| step['name'] == 'Install digest-preserving registry copier' }.fetch('run')
-raise 'tripwire does not check runner package installation' unless install.include?('sudo apt-get update') && install.include?('sudo apt-get install --yes skopeo')
+install = tripwire_steps.find { |step| step['name'] == 'Install digest-preserving registry copier' }
+raise 'tripwire install step must have a five-minute timeout' unless install && install['timeout-minutes'] == 5
+raise 'mirror tripwire job must have a twenty-minute timeout' unless tripwire['timeout-minutes'] == 20
+# The run block uses two literal commands with line continuations. Compare every
+# word so an option in a comment or on the other command cannot satisfy the check.
+commands = install.fetch('run').gsub("\\\n", '').lines.map(&:split)
+raise 'tripwire install step must run exactly two apt commands' unless commands.length == 2
+apt = %w[sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1]
+raise 'tripwire apt update must use bounded acquisition and the default update error mode' unless commands[0] == apt + %w[update]
+raise 'tripwire apt install must use bounded acquisition and install skopeo with --yes' unless commands[1] == apt + %w[install --yes skopeo]
 check = tripwire_steps.find { |step| step['name'] == 'Verify PostgreSQL upstream copies before tagging' }
 raise 'tripwire diverges from local check target' unless check.fetch('run').strip == 'make check-postgres-image-mirror'
 raise 'CI tripwire may skip when skopeo is missing' unless check.fetch('env').fetch('CI') == 'true'
