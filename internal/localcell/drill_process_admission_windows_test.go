@@ -3,6 +3,7 @@
 package localcell
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,9 +37,9 @@ func testDrillLaunchWindowsPaths(t *testing.T) {
 	})
 
 	// The refused side uses an existing directory on a disposable local
-	// non-NTFS volume, supplied as WITSELF_TEST_DRILL_NON_NTFS. The owner host
-	// must provide it at a canonical drive path within the UTF-16 reserve.
-	// The otherwise identical kind of directory on local NTFS is accepted.
+	// non-NTFS volume, supplied as WITSELF_TEST_DRILL_NON_NTFS at a canonical
+	// drive path within the UTF-16 reserve. A host without one runs the
+	// accepted side on local NTFS and reports the refused side as not run.
 	t.Run("windows_path_volume", func(t *testing.T) {
 		f := newDrillProcessFixture(t)
 		root := f.r.c.cfg.Root
@@ -48,6 +49,10 @@ func testDrillLaunchWindowsPaths(t *testing.T) {
 		drillAssert(t, held != nil && err == nil, "Windows local NTFS control could not hold PGDATA")
 
 		foreign := os.Getenv("WITSELF_TEST_DRILL_NON_NTFS")
+		if foreign == "" {
+			_, _ = fmt.Fprintf(os.Stderr, "NOT RUN %s: no owner-supplied directory on a local non-NTFS volume\n", t.Name())
+			return
+		}
 		driveRoot := filepath.VolumeName(foreign) + "\\"
 		drillAssert(t, foreign != driveRoot && drillProcessWindowsPath(foreign) && checkpointPathFits(foreign, true),
 			"Windows non-NTFS fixture needs a canonical drive path within the reserve")
