@@ -2,7 +2,8 @@
 
 Run `make check-local` before a push. It refreshes `origin/main`, checks the
 complete branch and all staged, unstaged, and untracked changes, and selects the
-required validation. Research-only changes can now select `documentation`.
+required validation. Research-only changes can select `documentation` when
+they exclude the documents listed in `testCoupledDocs`.
 There is no manual skip flag, approval label, or admin-merge requirement.
 
 ## Initial scope
@@ -14,12 +15,12 @@ mode/type changes, symlinks, unknown paths, and mixed changes select the full
 application gate. Adding another prose area requires reviewing its consumers
 and changing the checked allowlist, which itself requires full validation.
 
-A research document read at run time by a Go test receives documentation
-validation and takes the full application path. This applies to
-`standalone-policy.md` and `sync-contract.md`. Add each newly coupled document to
-`testCoupledDocs` in `scripts/docs-scope.mjs`, which a scan of tracked Go files enforces.
-The scan covers test support as well as tests, because a test may read a document
-through a helper package.
+Research documents in `testCoupledDocs` in `scripts/docs-scope.mjs` receive
+both documentation and application validation. The list includes
+`standalone-policy.md` and `sync-contract.md`. Add newly coupled documents to it.
+The scan finds tracked research documents named in Go string literals in
+helpers and tests. A match establishes a reference and does not prove a read.
+The scan cannot see a path assembled from separate literals.
 
 The extension alone does not establish that a file is ordinary documentation.
 Legal publications, generated feature status, embedded support policy, command
@@ -46,10 +47,11 @@ go test ./featurestatus -run '^TestRunbookDocsIndexes$' -count=1
 ```
 
 This preserves the existing public-runbook index contract. It does not start
-PostgreSQL, but cold Go test compilation can require module downloads. A
-research-only change requires no Go invocation, database, Docker, Pulumi,
-Cloudflare Worker installation, or provider matrix. Missing comparison evidence
-conservatively includes the index contract rather than omitting it.
+PostgreSQL, but cold Go test compilation can require module downloads.
+A positively classified documentation-only change that excludes the index
+and the coupled documents requires no Go invocation, database, Docker,
+Pulumi, Cloudflare Worker installation, or provider matrix. Missing
+comparison evidence includes the index contract.
 
 A valid source-line reference proves that the cited range exists, not that the
 claim is accurate. Reviewers must still check technical claims, distinguish

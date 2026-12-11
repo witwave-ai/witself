@@ -6,8 +6,9 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {REASONS, brochureFiles, classifyEvent, classifyLocal, classifyPaths, classifyChanges, parseChanges, parsePaths} from './ci-product-scope.mjs';
-import {captureDocsSnapshot, collectDocsInputs, isDocsPath, testCoupledDocs} from './docs-scope.mjs';
+import {captureDocsSnapshot, collectDocsInputs, docsIndex as docsIndexPath, isDocsPath, testCoupledDocs} from './docs-scope.mjs';
 import {cleanupGitFixture, configureFixtureGit, fixtureGitArgs} from './test-support/git-fixture.mjs';
+import {findGoDocReferences} from './test-support/go-doc-references.mjs';
 
 const script = fileURLToPath(new URL('./ci-product-scope.mjs', import.meta.url));
 const site = {application: false, website: true, website_only: true, docs: false, docs_only: false, docs_index: false};
@@ -21,7 +22,7 @@ const docsPath = 'docs/research/local-cell/notes.md';
 function scope(actual, expected) {
   assert.deepEqual(Object.fromEntries(Object.keys(expected).map(key => [key, actual[key]])), expected);
 }
-function fixture(t) {
+function fixture(t, researchPath = docsPath) {
   const cwd = mkdtempSync(join(tmpdir(), 'witself-product-scope-'));
   t.after(() => cleanupGitFixture(cwd, t.name));
   const git = (...args) => execFileSync('git', fixtureGitArgs(args), {
@@ -45,17 +46,17 @@ function fixture(t) {
   write('web/product/styles.css', 'base styles\n');
   write('cmd/witself/main.go', 'base application\n');
   write('docs/README.md', '# Docs\n');
-  write(docsPath, '# Research\n');
+  write(researchPath, '# Research\n');
   const base = commit('base');
   return {cwd, git, write, commit, base};
 }
 const push = (before, after) => ({before, after});
 const pull = (base, head) => ({pull_request: {base: {sha: base}, head: {sha: head}}});
 
-function docsMergeFixture(t) {
-  const f = fixture(t);
+function docsMergeFixture(t, researchPath = docsPath) {
+  const f = fixture(t, researchPath);
   f.git('switch', '--quiet', '-c', 'research');
-  f.write(docsPath, '# Branch research\n');
+  f.write(researchPath, '# Branch research\n');
   const head = f.commit('research');
   f.git('switch', '--quiet', 'main');
   f.write('cmd/witself/main.go', 'main advances\n');
@@ -392,6 +393,36 @@ test('coupled_with_plain', t => {
     'coupled_with_plain: mixed research edits must select application and docs');
 });
 
+test('coupled_evidence', t => {
+  const comparisons = path => {
+    const f = docsMergeFixture(t, path);
+    const tree = f.git('rev-parse', `${f.merge}^{tree}`);
+    const reversed = f.git('commit-tree', tree, '-p', f.head, '-p', f.target, '-m', 'reversed parents');
+    const pr = merge => ({pull_request: {...pull(f.target, f.head).pull_request, merge_commit_sha: merge}});
+    const cases = [
+      ['wrong push checkout', 'push', push(f.base, f.head), f.merge, undefined, 'docs-checkout-mismatch'],
+      ['PR without declaration', 'pull_request', pr(), f.merge, undefined, 'merge-ref-unavailable'],
+      ['PR with wrong parents', 'pull_request', pr(), reversed, reversed, 'docs-checkout-mismatch'],
+      ['PR with missing payload object', 'pull_request', pr('f'.repeat(40)), f.merge, f.merge, 'comparison-unavailable'],
+      ['PR with matching declaration', 'pull_request', pr(), f.merge, f.merge],
+      ['PR with matching payload', 'pull_request', pr(f.merge), f.merge],
+    ];
+    return cases.map(([name, kind, event, checkout, declared, reason]) => {
+      f.git('switch', '--quiet', '--detach', checkout);
+      return {name, reason, result: classifyEvent(kind, event, f.cwd, declared)};
+    });
+  };
+  const plain = comparisons(docsPath);
+  for (const path of coupledPaths) {
+    for (const [index, {name, reason, result}] of comparisons(path).entries()) {
+      const ordinary = reason ? {...full, reason} : {...docs, reason: 'research-docs-only'};
+      assert.deepEqual(plain[index].result, ordinary, `coupled_evidence: ordinary document, ${name}`);
+      assert.deepEqual(result, reason ? plain[index].result : coupledScope,
+        `coupled_evidence: coupled documents must retain checkout evidence requirements (${name})`);
+    }
+  }
+});
+
 test('plain_alone', () => {
   assert.deepEqual(classifyChanges([modifiedDoc(docsPath)]), {...docs, reason: 'research-docs-only'},
     'plain_alone: an ordinary research edit must select documentation only');
@@ -411,21 +442,110 @@ test('entries_exist', () => {
     'entries_exist: the frozen list must be sorted, unique, and name eligible files');
 });
 
-test('go_sources_named', () => {
+function goSourceReferences(cwd) {
   const files = parsePaths(execFileSync('git', fixtureGitArgs(['ls-files', '-z', '--',
-    '*.go', ':(exclude).gitops/**', ':(exclude)secrets/**', ':(exclude)*.sops']), {cwd: repositoryRoot}));
-  const references = /docs\/research\/local-cell\/(?:[^./"`\r\n][^/"`\r\n]*\.md(?=["`])|[\w-][\w.-]*\.md(?=\.?(?:\s|$)))/gu;
-  const missing = [];
-  for (const file of files) {
-    const lines = readFileSync(join(repositoryRoot, file), 'utf8').split(/\r?\n/u);
-    for (const [index, line] of lines.entries()) {
-      if (line.trimStart().startsWith('//')) continue;
-      for (const [path] of line.matchAll(references)) {
-        if (!testCoupledDocs.includes(path)) missing.push(`${file}:${index + 1}: ${path}`);
-      }
-    }
-  }
+    '*.go', ':(exclude).gitops/**', ':(exclude)secrets/**', ':(exclude)*.sops']), {cwd}));
+  const documents = collectDocsInputs(cwd).map(input => input.path).filter(path => path !== docsIndexPath);
+  return files.flatMap(file => findGoDocReferences(readFileSync(join(cwd, file), 'utf8'), documents)
+    .map(reference => ({...reference, file})));
+}
+
+function assertListedGoDocs(references) {
+  const missing = references.filter(({path}) => !testCoupledDocs.includes(path))
+    .map(({file, line, path}) => `${file}:${line}: ${path}`);
   assert.deepEqual(missing, [], 'go_sources_named: research documents named in Go sources must be listed');
+}
+
+test('go_sources_named', () => {
+  const references = goSourceReferences(repositoryRoot);
+  assertListedGoDocs(references);
+  assert.ok(references.some(({path}) => testCoupledDocs.includes(path)),
+    'go_sources_named: tracked Go sources must name at least one listed research document');
+});
+
+test('go_sources_helper', t => {
+  const f = fixture(t);
+  const helper = 'internal/example/helper.go';
+  f.write(helper, `package example\nvar guide = "${docsPath}"\n`);
+  f.commit('add research reference in helper');
+  assert.throws(() => assertListedGoDocs(goSourceReferences(f.cwd)),
+    {code: 'ERR_ASSERTION', actual: [`${helper}:2: ${docsPath}`]},
+    'go_sources_helper: a tracked Go helper must report its unlisted research reference');
+});
+
+test('go_literal_probes', async t => {
+  const research = 'docs/research/local-cell/';
+  const unlisted = `${research}component-set-trust.md`;
+  const [policy, sync] = coupledPaths;
+  const leaf = `${research}leaf.md`;
+  const space = `${research}with space.md`;
+  const plain = `${research}plain.md`;
+  const unicode = `${research}café.md`;
+  const documents = [unlisted, policy, sync, leaf, space, plain, unicode];
+  const quoted = text => `var _ = "${text}"`;
+  const raw = text => 'var _ = `' + text + '`';
+  const ref = (path = unlisted, line = 1) => ({path, line});
+  const probes = [
+    [1, quoted(unlisted), [ref()]],
+    [2, raw(unlisted), [ref()]],
+    [3, quoted(unlisted), [ref()]],
+    [4, raw(unlisted), [ref()]],
+    [5, quoted(`../../${unlisted}`), [ref()]],
+    [6, quoted(`${unlisted}: failed`), [ref()]],
+    [7, quoted(`${unlisted}#scope`), [ref()]],
+    [8, quoted(`see (${unlisted})`), [ref()]],
+    [9, quoted(`see ${unlisted}, line 1`), [ref()]],
+    [10, quoted(`open ${unlisted} for details`), [ref()]],
+    [11, quoted(`open ${unlisted}`), [ref()]],
+    [12, quoted(`open ${unlisted}. Then read more.`), [ref()]],
+    [13, `  // See ${unlisted}.`, []],
+    [14, `// ${quoted(unlisted)}`, []],
+    [15, `/* See ${unlisted} */`, []],
+    [16, `/*\n See ${unlisted}.\n */`, []],
+    [17, `var _ = 1 // See ${unlisted}.`, []],
+    [18, `${quoted(unlisted)} // read contract`, [ref()]],
+    [19, quoted(unlisted.replace('.md', '.MD')), []],
+    [20, quoted(`${research}more/note.md`), []],
+    [21, raw(unlisted.replaceAll('/', '\\')), [ref()]],
+    [22, quoted(unlisted.replaceAll('/', '\\\\')), [ref()]],
+    [23, quoted('docs/docs-validation.md'), []],
+    [24, quoted(`other${leaf}`), []],
+    [25, quoted(`testdata/${unlisted}`), []],
+    [26, quoted(sync), [ref(sync)]],
+    [27, raw(policy), [ref(policy)]],
+    [28, quoted(`See ${sync}.`), [ref(sync)]],
+    [29, quoted(`See ${sync} and standalone-policy.md`), [ref(sync)]],
+    [30, `var _ = "docs/research/" + "local-cell/component-set-trust.md"`, []],
+    [31, quoted(space), [ref(space)]],
+    [32, `var _, _ = "${sync}", "${unlisted}"`, [ref(sync), ref()]],
+    [33, [quoted(String.raw`see \"${unlisted}\"`), quoted(String.raw`\u0022${sync}\u0022`)].join('\n'),
+      [ref(), ref(sync, 2)]],
+    [34, raw(`see\n ${unlisted}\n please`), [ref(unlisted, 2)]],
+    [35, quoted(`${research}.hidden.md`), []],
+    [36, raw(`//go:embed ${unlisted}`), [ref()]],
+    [37, `${quoted(unlisted)}\r\n`, [ref()]],
+    [38, `var _, _ = "${unlisted}", 1`, [ref()]],
+    [39, quoted(docsIndexPath), []],
+    [40, quoted(`[contract](${unlisted})`), [ref()]],
+    [41, raw(`go to ${unlisted}#details for more`), [ref()]],
+    [42, quoted(`${plain}.bak`), []],
+    [43, raw(`read ${unlisted}\tnow`), [ref()]],
+    [44, [quoted(String.raw`${unlisted}\n`), quoted(String.raw`\n${sync}`)].join('\n'),
+      [ref(), ref(sync, 2)]],
+    [45, `${quoted(sync)} // See ${unlisted}.`, [ref(sync)]],
+    [46, `/*\n ${quoted(unlisted)}\n */`, []],
+    [47, `var _ = 1 // ${quoted(unlisted)}`, []],
+    [48, `var _ = '"';\n${quoted(unlisted)}`, [ref(unlisted, 2)]],
+    [49, raw(`${unlisted}\r\n${policy}`), [ref(), ref(policy, 2)]],
+    [50, quoted(String.raw`\t\x64\u006f\U00000063s/research/local-cell/caf\xc3\251.md\r`), [ref(unicode)]],
+    [51, quoted(`./${unlisted}`), [ref()]],
+    [52, quoted(`x/../${unlisted}`), []],
+    [53, raw(`..\\..\\${unlisted}`.replaceAll('/', '\\')), [ref()]],
+  ];
+  for (const [number, source, expected] of probes) await t.test(`probe ${number}`, () => {
+    assert.deepEqual(findGoDocReferences(source, documents), expected,
+      `go_literal_probes: Go string references for probe ${number}`);
+  });
 });
 
 test('raw NUL parser requires complete canonical records and both modes', () => {
