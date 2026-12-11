@@ -17,7 +17,9 @@ and changing the checked allowlist, which itself requires full validation.
 A research document read at run time by a Go test receives documentation
 validation and takes the full application path. This applies to
 `standalone-policy.md` and `sync-contract.md`. Add each newly coupled document to
-`testCoupledDocs` in `scripts/docs-scope.mjs`, which a scan of tracked Go tests enforces.
+`testCoupledDocs` in `scripts/docs-scope.mjs`, which a scan of tracked Go files enforces.
+The scan covers test support as well as tests, because a test may read a document
+through a helper package.
 
 The extension alone does not establish that a file is ordinary documentation.
 Legal publications, generated feature status, embedded support policy, command

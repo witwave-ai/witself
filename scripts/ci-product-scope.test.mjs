@@ -411,9 +411,9 @@ test('entries_exist', () => {
     'entries_exist: the frozen list must be sorted, unique, and name eligible files');
 });
 
-test('go_tests_named', () => {
+test('go_sources_named', () => {
   const files = parsePaths(execFileSync('git', fixtureGitArgs(['ls-files', '-z', '--',
-    '*_test.go', ':(exclude).gitops/**', ':(exclude)secrets/**', ':(exclude)*.sops']), {cwd: repositoryRoot}));
+    '*.go', ':(exclude).gitops/**', ':(exclude)secrets/**', ':(exclude)*.sops']), {cwd: repositoryRoot}));
   const references = /docs\/research\/local-cell\/(?:[^./"`\r\n][^/"`\r\n]*\.md(?=["`])|[\w-][\w.-]*\.md(?=\.?(?:\s|$)))/gu;
   const missing = [];
   for (const file of files) {
@@ -425,7 +425,7 @@ test('go_tests_named', () => {
       }
     }
   }
-  assert.deepEqual(missing, [], 'go_tests_named: Go test document references must be listed');
+  assert.deepEqual(missing, [], 'go_sources_named: research documents named in Go sources must be listed');
 });
 
 test('raw NUL parser requires complete canonical records and both modes', () => {
