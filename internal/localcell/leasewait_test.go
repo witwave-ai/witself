@@ -171,7 +171,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "drillCopyOpenRetry", "checkpointVerifyRead",
 	"(*Cell).reserveAndCopyDrillOperation", "(*Cell).reserveDrillLocked", "(*Cell).copyReservedDrillLocked", "(*Cell).admitDrillCopy", "(*Cell).runDrillCopy",
 	"(*Cell).prepareDrillStartupWithSource", "(*Cell).admitDrillLaunchLocked", "allocateDrillPort", "(*Cell).publishDrillConfig",
-	"(*Cell).stageDrillConfig", "(*Cell).checkDrillProfileRecord", "drillProfileNamesMatch", "drillCopySameName", "drillReadHeldRecord",
+	"(*Cell).admitDrillProcess", "(*Cell).stageDrillConfig", "(*Cell).checkDrillProfileRecord", "drillProfileNamesMatch", "drillCopySameName", "drillReadHeldRecord",
 	"(*Cell).admitDrillTree", "(*Cell).drillSourceIntent", "(*Cell).drillMaintenanceAdmission", "(*Cell).drillSourceCold", "(*Cell).verifyClone", "(*Cell).checkCopyRecord", "drillReadStartup", "drillReadStartupFile"})
 
 // The service entries can call only these lease-aware readers with their own context.
@@ -190,6 +190,7 @@ serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionFo
 (*Cell).prepareSelectedHealthCredential (*Cell).verifyStartAccount (*supervisor).load (*supervisor).rememberProcesses`)
 
 var leaseWaitServiceCalls = map[string]string{
+	drillProcessAdmissionFile + ":(*Cell).admitDrillProcess":    "checkDrillCopyBindings checkDrillProfileRecord drillCopyOpen drillCopySameName drillProfileBytesMatch drillSourceCold drillSourceIntent verifyClone",
 	drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked":    "reserveAndCopyDrillOperation",
 	drillSequenceFile + ":(*Cell).reserveAndCopyDrillOperation": "copyReservedDrillLocked reserveDrillLocked",
 	drillSequenceFile + ":(*Cell).copyReservedDrillLocked":      "admitDrillCopy runDrillCopy",
@@ -538,12 +539,17 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 					use, own, receiver := leaseWaitCall{name + ":" + owner, fset.PositionFor(call.Pos(), false).Offset, referencesIdentifier(call.Fun).Name}, leaseWaitOwnTyped(info, holder, args), (*types.Var)(nil)
 					if !seam {
 						receiver = callee.Signature().Recv()
-						if !targets[callee.Origin()] && !released[callee.Origin()] && (receiver == nil || !types.IsInterface(receiver.Type()) || !types.Identical(callee.Type(), methods[callee.Name()])) {
+						processRead := use.site == drillProcessAdmissionFile+":(*Cell).admitDrillProcess" && callee.Pkg() == self &&
+							(callee.Name() == "checkDrillCopyBindings" || callee.Name() == "drillProfileBytesMatch")
+						if !processRead && !targets[callee.Origin()] && !released[callee.Origin()] && (receiver == nil || !types.IsInterface(receiver.Type()) || !types.Identical(callee.Type(), methods[callee.Name()])) {
 							return true
 						}
 					}
 					if use.site == "service_health.go:(*Cell).ServiceHealth" {
 						own = leaseWaitBoundContext(info, holder, call, "ctx, cancel := c.deadline(parent)")
+					}
+					if use.site == drillProcessAdmissionFile+":(*Cell).admitDrillProcess" {
+						own = leaseWaitBoundContext(info, holder, call, "ctx := h.ctx")
 					}
 					switch use.site + "/" + use.target {
 					case drillPublishFile + ":(*Cell).prepareDrillStartupWithSource/allocateDrillPort",

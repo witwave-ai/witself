@@ -149,8 +149,13 @@ func drillPublishUncalled(sources map[string]string) []string {
 			failures = append(failures, "publication darkness source does not parse")
 			continue
 		}
+		pins := map[ast.Node]bool{}
+		if name == drillProcessAdmissionFile {
+			pins = drillProcessPins(name, file, map[string]bool{})
+		}
 		for node := range ast.Preorder(file) {
-			if id, ok := node.(*ast.Ident); ok && slices.Contains(drillPublishDark, id.Name) {
+			if id, ok := node.(*ast.Ident); ok && slices.Contains(drillPublishDark, id.Name) &&
+				(!pins[id] || !slices.Contains([]string{"drillStartupHandoff", "checkDrillProfileRecord", "drillProfileBytesMatch"}, id.Name)) {
 				failures = append(failures, "publication has an outside reference to "+id.Name)
 			}
 		}
@@ -170,6 +175,23 @@ func TestDrillPublishSourceCensus(t *testing.T) {
 				fixture["planted.go"] = "package localcell\nvar _ = " + name
 				want := "publication has an outside reference to " + name
 				drillAssert(t, slices.Equal(drillPublishUncalled(fixture), []string{want}), want)
+			})
+		}
+		const call = "drillProfileBytesMatch(ctx, f, expected)"
+		for _, row := range []struct{ name, file, old, new, reason string }{
+			{"extra", drillProcessAdmissionFile, call, call + " && " + call, "drillProfileBytesMatch"},
+			{"alias", drillProcessAdmissionFile, "ctx := h.ctx", "_ = drillProfileBytesMatch; ctx := h.ctx", "drillProfileBytesMatch"},
+			{"other", drillProcessAdmissionFile, "ctx := h.ctx", "_ = drillProfilePathsFit; ctx := h.ctx", "drillProfilePathsFit"},
+			{"platform", drillProcessLinuxFile, "package localcell", "package localcell", "drillProfileBytesMatch"},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				fixture := maps.Clone(sources)
+				fixture[row.file] = strings.Replace(fixture[row.file], row.old, row.new, 1)
+				if row.name == "platform" {
+					fixture[row.file] += "\nvar _ = drillProfileBytesMatch\n"
+				}
+				want := "publication has an outside reference to " + row.reason
+				drillAssert(t, slices.Contains(drillPublishUncalled(fixture), want), "publication grant accepted "+row.name)
 			})
 		}
 		fixture := maps.Clone(sources)

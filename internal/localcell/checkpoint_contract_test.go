@@ -25,7 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
-	drillAdmissionFile, drillStartupAdmissionFile, drillPublishFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, drillPortsFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
+	drillAdmissionFile, drillStartupAdmissionFile, drillPublishFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, drillPortsFile, drillProcessAdmissionFile, drillProcessLinuxFile, drillProcessWindowsFile, drillProcessOtherFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -707,7 +707,9 @@ func checkpointRootClosed(parsed map[string]*ast.File, file *ast.File, failures 
 
 // checkpointSystemSelectors are the only syscall, unix and windows selectors
 // but the functions of drillReserveCalls' listed calls.
-var checkpointSystemSelectors = map[string][]string{"checkpoint_unix.go": {"syscall.Statfs_t", "syscall.Statfs", "syscall.Stat_t", "syscall.O_NONBLOCK"},
+var checkpointSystemSelectors = map[string][]string{
+	drillProcessLinuxFile:   {"unix.Close", "unix.O_CLOEXEC", "unix.O_DIRECTORY", "unix.O_NOFOLLOW", "unix.O_PATH", "unix.Open", "unix.Openat"},
+	drillProcessWindowsFile: {"windows.GetFinalPathNameByHandle", "windows.Handle", "windows.UTF16ToString"}, "checkpoint_unix.go": {"syscall.Statfs_t", "syscall.Statfs", "syscall.Stat_t", "syscall.O_NONBLOCK"},
 	"checkpoint_windows.go":  {"windows.UTF16PtrFromString", "windows.GetDiskFreeSpaceEx"},
 	"drill_storage_linux.go": {"unix.Statfs_t", "unix.Fstatfs"}, "drill_storage_darwin.go": {"unix.Statfs_t", "unix.Fstatfs"},
 	"drill_storage_windows.go": {"windows.Handle", "windows.NewLazySystemDLL", "windows.ByHandleFileInformation", "windows.GetVolumeInformationByHandle",
@@ -1018,6 +1020,8 @@ func drillAdmissionPins(name string, file *ast.File, failures map[string]bool) m
 		return drillStartupPins(file, failures)
 	} else if name == drillPublishFile {
 		return drillPublishPins(file, failures)
+	} else if drillProcessCensus[name] != nil {
+		return drillProcessPins(name, file, failures)
 	} else if name != drillAdmissionFile {
 		return pinned
 	}
@@ -1280,8 +1284,9 @@ func drillReserveFileTail(file *ast.File, source string, n int) (tail []string) 
 
 // drillRootShared are the drill_root.go declarations another checkpoint file may name.
 var drillRootShared = map[string][]string{
-	drillPublishFile:  {"drillRootRecordName", "drillRootNames", "drillRootSync"},
-	drillTransferFile: {"drillRootStage", "drillRootNames"}, drillCopyRecordFile: {"drillRootStage", "drillRootRecordName", "drillRootSync"}, drillAdmissionFile: {"drillRootHere", "drillRootNames", "drillRootRecordName", "drillRootStage"}, "drill_storage.go": {"drillRootHere", "drillRootNames"},
+	drillProcessAdmissionFile: {"drillRootNames", "drillRootRecordName"},
+	drillPublishFile:          {"drillRootRecordName", "drillRootNames", "drillRootSync"},
+	drillTransferFile:         {"drillRootStage", "drillRootNames"}, drillCopyRecordFile: {"drillRootStage", "drillRootRecordName", "drillRootSync"}, drillAdmissionFile: {"drillRootHere", "drillRootNames", "drillRootRecordName", "drillRootStage"}, "drill_storage.go": {"drillRootHere", "drillRootNames"},
 	"drill_reserve.go": {"drillRootHere", "drillRootNames", "drillRootRecordName", "drillRootStage", "drillRootSync", "deleteDrillLocked"}}
 
 // (d) no drill storage file selects a drillStorageWrites name, called or not, but
@@ -2212,6 +2217,9 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const writerSync = "if err := drillCopyWriterSync(writer); err != nil {"
 	const recordSync = "if err := drillCopyRecordSync(staged); err != nil {"
 	mutations := []mutation{
+		{"process_declaration", drillProcessAdmissionFile, "context.Context", "any", "drill_process_declarations:" + drillProcessAdmissionFile},
+		{"process_context", drillProcessAdmissionFile, "c.drillSourceCold(ctx)", "c.drillSourceCold(h.ctx)", "drill_process_calls:" + drillProcessAdmissionFile + ":admitDrillProcess"},
+		{"process_outside", "lifecycle.go", "func (c *Cell) begin(", "var _ = (*Cell).admitDrillProcess\nfunc (c *Cell) begin(", "reference:lifecycle.go:admitDrillProcess"},
 		{"sequence_reserve_extra", drillSequenceFile, sequenceTail, "_, _ = " + drillSequenceReserve + "\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
 		{"sequence_reserve_value", drillSequenceFile, sequenceTail, "_ = c.reserveDrillLocked\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
 		{"sequence_admit_extra", drillSequenceFile, drillSequenceRun, drillSequenceRun + "\n\t_, _ = " + drillSequenceAdmit, "drill_copy_reference:" + drillSequenceFile + ":admitDrillCopy"},

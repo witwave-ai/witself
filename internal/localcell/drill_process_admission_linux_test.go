@@ -1,0 +1,30 @@
+package localcell
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDrillLaunchAdmissionPaths(t *testing.T) {
+	for _, row := range []string{"relative", "wrong_root", "symlink_root"} {
+		t.Run(row, func(t *testing.T) {
+			f := newDrillProcessFixture(t)
+			root := f.r.c.cfg.Root
+			pg := f.r.c.path("recovery", drillSequenceID, drillReserveClone, "pg")
+			switch row {
+			case "relative":
+				root = filepath.Base(root)
+			case "wrong_root":
+				pg = t.TempDir()
+			case "symlink_root":
+				alias := filepath.Join(t.TempDir(), "alias")
+				drillAssert(t, os.Symlink(root, alias) == nil, "could not plant path alias")
+				pg = filepath.Join(alias, "recovery", drillSequenceID, drillReserveClone, "pg")
+			}
+			held, err := drillPlatformProcessPath(t.Context(), root, pg, f.h.state.clone)
+			_ = held.Close()
+			drillAssert(t, held == nil && err == (drillStartupError{reason: "profile_rebound"}), "process path refusal differed for "+row)
+		})
+	}
+}
