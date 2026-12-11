@@ -96,6 +96,14 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 		ops[i].Key = "ANY /healthx"
 		_, err = Join(HTTP, ops, policy, httpClasses, input.classes)
 		expectFailure(t, "one-byte neighbour", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d", ops[i].Key, site.File, site.Line), err)
+
+		ops, i = copyOperation(t, input, transcriptDetail)
+		if len(ops[i].Sites) != 2 {
+			t.Fatalf("fixture needs two transcript detail sites, has %d", len(ops[i].Sites))
+		}
+		first, second := ops[i].Sites[0], ops[i].Sites[1]
+		_, err = Join(HTTP, ops, policy, httpClasses, editLine(t, input.classes, transcriptDetail+"\t2", ""))
+		expectFailure(t, "unclassified registration with two sites", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d\nalso registered at %s:%d", transcriptDetail, first.File, first.Line, second.File, second.Line), err)
 	})
 	t.Run("stale", func(t *testing.T) {
 		for _, leaf := range []struct{ name, key string }{{"first", healthKey}, {"last", "GET /v1/self"}} {

@@ -17,6 +17,8 @@ func TestInvalidInventoryInput(t *testing.T) {
 	}{
 		{"ungrouped", key, "HTTP assignment outside a group at http.classes:1"},
 		{"assignment row", group + "GET  /example", "malformed HTTP assignment at http.classes:2"},
+		{"leading tab", group + "\t2", "malformed HTTP assignment at http.classes:2"},
+		{"repeated group", group + key + "\n" + group, "duplicate HTTP group \"Example family\" at http.classes:3 (first declared at http.classes:1)"},
 		{"site annotation", group + key + "\t1", "invalid HTTP registration site count at http.classes:2"},
 		{"non numeric annotation", group + key + "\tx", "invalid HTTP registration site count at http.classes:2"},
 		{"noncanonical annotation", group + key + "\t02", "invalid HTTP registration site count at http.classes:2"},
@@ -44,7 +46,7 @@ func TestInvalidInventoryInput(t *testing.T) {
 	})
 	t.Run("missing site", func(t *testing.T) {
 		_, err := Join(HTTP, []Operation{{Key: key}}, policy, httpClasses, []byte(group+key))
-		expectFailure(t, "missing site", "operation inventory: HTTP \"GET /example\" has no registration site in discovery for http.classes:2", err)
+		expectFailure(t, "missing site", "operation inventory: HTTP \"GET /example\" has no registration site in discovery", err)
 	})
 }
 
