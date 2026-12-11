@@ -1,7 +1,6 @@
 package operationinventory
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +21,7 @@ const (
 type httpInput struct {
 	root              string
 	document, classes []byte
+	routes            []routeinventory.Route
 	operations        []Operation
 }
 
@@ -42,7 +42,13 @@ var readHTTPInput = sync.OnceValues(func() (httpInput, error) {
 	if err != nil {
 		return httpInput{}, err
 	}
-	input := httpInput{root: repoRoot, document: document, classes: classes}
+	input := httpInput{root: repoRoot, document: document, classes: classes, routes: routes}
+	input.operations, err = httpOperations(repoRoot, routes)
+	return input, err
+})
+
+func httpOperations(root string, routes []routeinventory.Route) ([]Operation, error) {
+	var operations []Operation
 	for _, route := range routes {
 		method := route.Method
 		if method == "" {
@@ -50,16 +56,20 @@ var readHTTPInput = sync.OnceValues(func() (httpInput, error) {
 		}
 		op := Operation{Key: method + " " + route.Path}
 		for _, site := range route.Sites {
-			file, err := filepath.Rel(repoRoot, site.File)
+			file, err := filepath.Rel(root, site.File)
 			if err != nil {
-				return httpInput{}, err
+				return nil, err
 			}
 			op.Sites = append(op.Sites, Site{File: filepath.ToSlash(file), Line: site.Line})
 		}
-		input.operations = append(input.operations, op)
+		if route.Method == "ANY" {
+			first := op.Sites[0]
+			return nil, fatal("reserved method", "HTTP route declares the reserved method %q at %s:%d", route.Method, first.File, first.Line)
+		}
+		operations = append(operations, op)
 	}
-	return input, nil
-})
+	return operations, nil
+}
 
 func census(t *testing.T) (httpInput, Policy) {
 	t.Helper()
@@ -84,6 +94,33 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 		if len(result) == 0 || len(result) != len(input.operations) {
 			t.Fatalf("HTTP census joined %d of %d discovered operations", len(result), len(input.operations))
 		}
+		assignments, _, err := parseAssignments(HTTP, policy, httpClasses, input.classes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ordinary, open bool
+		for _, got := range result {
+			want, ok := assignments[got.Key]
+			if !ok || got.Clause != want.clause || got.OwnerQuestion != want.question {
+				t.Fatalf("bound policy clause or owner question for %q: got %+v and %q, want %+v and %q", got.Key, got.Clause, got.OwnerQuestion, want.clause, want.question)
+			}
+			ordinary = ordinary || want.clause.Family != ""
+			open = open || want.question != ""
+		}
+		if !ordinary || !open {
+			t.Fatal("fixture needs assignments bound to a policy clause and an owner question")
+		}
+	})
+	t.Run("reserved_method", func(t *testing.T) {
+		routes := slices.Clone(input.routes)
+		i := slices.IndexFunc(routes, func(route routeinventory.Route) bool { return route.Method == "" })
+		if i < 0 {
+			t.Fatal("fixture lacks a methodless route")
+		}
+		first := input.operations[i].Sites[0]
+		routes[i].Method = "ANY"
+		_, err := httpOperations(input.root, routes)
+		expectKind(t, "reserved method", "reserved method", fmt.Sprintf(`operation inventory: HTTP route declares the reserved method "ANY" at %s:%d`, first.File, first.Line), err)
 	})
 	t.Run("unclassified", func(t *testing.T) {
 		ops, i := copyOperation(t, input, healthKey)
@@ -197,9 +234,21 @@ func expectFailure(t *testing.T, assertion, want string, err error) {
 	}
 }
 
+func expectKind(t *testing.T, assertion, kind, want string, err error) {
+	t.Helper()
+	expectFailure(t, assertion, want, err)
+	if got := err.(*Error).Kind; got != kind {
+		t.Fatalf("%s: got error kind %q, want %q", assertion, got, kind)
+	}
+}
+
+func fixtureLines(data []byte) []string {
+	return strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+}
+
 func lineOf(t *testing.T, data []byte, line string) int {
 	t.Helper()
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	lines := fixtureLines(data)
 	i := slices.Index(lines, line)
 	if i == -1 || slices.Contains(lines[i+1:], line) {
 		t.Fatalf("fixture needs exactly one line %q", line)
@@ -209,8 +258,15 @@ func lineOf(t *testing.T, data []byte, line string) int {
 
 func editLine(t *testing.T, data []byte, old, replacement string) []byte {
 	t.Helper()
-	line := lineOf(t, data, old)
-	lines := bytes.Split(bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n")), []byte("\n"))
-	lines[line-1] = []byte(replacement)
-	return bytes.Join(lines, []byte("\n"))
+	return editLineAt(t, data, lineOf(t, data, old), old, replacement)
+}
+
+func editLineAt(t *testing.T, data []byte, line int, old, replacement string) []byte {
+	t.Helper()
+	lines := fixtureLines(data)
+	if line < 1 || line > len(lines) || lines[line-1] != old {
+		t.Fatalf("fixture needs %q at line %d", old, line)
+	}
+	lines[line-1] = replacement
+	return []byte(strings.Join(lines, "\n"))
 }

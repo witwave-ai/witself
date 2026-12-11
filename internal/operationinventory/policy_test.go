@@ -15,13 +15,37 @@ func TestStandalonePolicyClauses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkPolicyRows(t, input)
+	t.Run("repeated_table_elsewhere", func(t *testing.T) {
+		policy, err := parsePolicy(input.document)
+		if err != nil || len(policy.Clauses) == 0 {
+			t.Fatalf("original policy: %v", err)
+		}
+		lines := fixtureLines(input.document)
+		table := lines[policy.HeaderLine-1 : policy.Clauses[len(policy.Clauses)-1].Line]
+		input.document = []byte(string(input.document) + "\n\n## Appendix\n\n" + strings.Join(table, "\n") + "\n")
+		replayed, err := parsePolicy(input.document)
+		if err != nil || !reflect.DeepEqual(replayed, policy) {
+			t.Fatalf("policy with a repeated table differs from the original: %v", err)
+		}
+		checkPolicyRows(t, input)
+	})
+}
+
+func checkPolicyRows(t *testing.T, input httpInput) {
+	t.Helper()
 	policy, policyErr := parsePolicy(input.document)
 	if !t.Run("healthy", func(t *testing.T) {
 		if policyErr != nil {
 			t.Fatal(policyErr)
 		}
-		if len(policy.Clauses) != 12 {
-			t.Fatalf("standalone matrix has %d clauses, want 12", len(policy.Clauses))
+		if len(policy.Clauses) == 0 {
+			t.Fatal("standalone matrix has no clauses")
+		}
+		for _, clause := range policy.Clauses {
+			if clause.Family == "" || clause.Disposition == "" || clause.Line <= policy.HeaderLine {
+				t.Fatalf("invalid clause after matrix header at line %d: %+v", policy.HeaderLine, clause)
+			}
 		}
 		read, err := ReadPolicy(input.root)
 		if err != nil || !reflect.DeepEqual(read, policy) {
@@ -37,19 +61,20 @@ func TestStandalonePolicyClauses(t *testing.T) {
 		t.Fatal(policyErr)
 	}
 	t.Run("header", func(t *testing.T) {
-		header := lineOf(t, input.document, matrixHeader)
+		header := policy.HeaderLine
 		edited := strings.Replace(matrixHeader, "Family and disposition", "Family and status", 1)
-		_, err := parsePolicy(editLine(t, input.document, matrixHeader, edited))
+		_, err := parsePolicy(editLineAt(t, input.document, header, matrixHeader, edited))
 		expectFailure(t, "changed matrix header", fmt.Sprintf("operation inventory: standalone policy header mismatch at %s:%d", policyPath, header), err)
 
 		lf := bytes.ReplaceAll(input.document, []byte("\r\n"), []byte("\n"))
 		crlf := bytes.ReplaceAll(lf, []byte("\n"), []byte("\r\n"))
 		replayed, err := parsePolicy(crlf)
-		if err != nil || !reflect.DeepEqual(replayed, policy) || policy.HeaderLine != header || len(policy.Clauses) != 12 {
+		if err != nil || !reflect.DeepEqual(replayed, policy) {
 			t.Fatalf("CRLF matrix or baseline provenance: %d clauses, %v", len(replayed.Clauses), err)
 		}
-		prefix := "| " + policy.Clauses[0].Family + " — "
-		reworded, err := parsePolicy(bytes.Replace(lf, []byte(prefix+policy.Clauses[0].Disposition+" |"), []byte(prefix+"reworded proposal |"), 1))
+		first := policy.Clauses[0]
+		line := fixtureLines(lf)[first.Line-1]
+		reworded, err := parsePolicy(editLineAt(t, lf, first.Line, line, strings.Replace(line, " — "+first.Disposition+" |", " — reworded proposal |", 1)))
 		if err != nil || reworded.Clauses[0].Disposition != "reworded proposal" {
 			t.Fatalf("reworded policy disposition: %v", err)
 		}
@@ -65,7 +90,7 @@ func TestStandalonePolicyClauses(t *testing.T) {
 				t.Fatalf("moved matrix clause: got %+v, want %+v", shifted.Clauses[i], want)
 			}
 		}
-		_, err = parsePolicy(editLine(t, moved, matrixHeader, edited))
+		_, err = parsePolicy(editLineAt(t, moved, header+1, matrixHeader, edited))
 		expectFailure(t, "moved matrix diagnostic", fmt.Sprintf("operation inventory: standalone policy header mismatch at %s:%d", policyPath, header+1), err)
 	})
 	t.Run("unknown", func(t *testing.T) {

@@ -58,7 +58,7 @@ func parsePolicy(data []byte) (Policy, error) {
 		}
 		return Policy{}, fatal("missing matrix", "standalone policy table missing at %s:%d", policyPath, i+1)
 	}
-	return Policy{}, fatal("missing heading", "standalone policy heading missing at %s:1", policyPath)
+	return Policy{}, fatal("missing heading", "standalone policy heading missing in %s", policyPath)
 }
 
 func parseMatrix(lines []string, header int) (Policy, error) {
