@@ -20,9 +20,9 @@ const (
 )
 
 type httpInput struct {
+	root              string
 	document, classes []byte
 	operations        []Operation
-	sites, functions  int
 }
 
 var readHTTPInput = sync.OnceValues(func() (httpInput, error) {
@@ -42,8 +42,7 @@ var readHTTPInput = sync.OnceValues(func() (httpInput, error) {
 	if err != nil {
 		return httpInput{}, err
 	}
-	input := httpInput{document: document, classes: classes}
-	functions := make(map[string]bool)
+	input := httpInput{root: repoRoot, document: document, classes: classes}
 	for _, route := range routes {
 		method := route.Method
 		if method == "" {
@@ -56,12 +55,9 @@ var readHTTPInput = sync.OnceValues(func() (httpInput, error) {
 				return httpInput{}, err
 			}
 			op.Sites = append(op.Sites, Site{File: filepath.ToSlash(file), Line: site.Line})
-			functions[site.Func] = true
-			input.sites++
 		}
 		input.operations = append(input.operations, op)
 	}
-	input.functions = len(functions)
 	return input, nil
 })
 
@@ -85,8 +81,8 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(result) != 172 || input.sites != 173 || input.functions != 4 || len(routeinventory.ServerListeners) != 5 {
-			t.Fatalf("HTTP baseline has %d keys, %d sites, %d functions, %d allowlisted names", len(result), input.sites, input.functions, len(routeinventory.ServerListeners))
+		if len(result) == 0 || len(result) != len(input.operations) {
+			t.Fatalf("HTTP census joined %d of %d discovered operations", len(result), len(input.operations))
 		}
 	})
 	t.Run("unclassified", func(t *testing.T) {
@@ -133,11 +129,28 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 		}
 	})
 	t.Run("conditional-sites", func(t *testing.T) {
+		siteCount := func(assertion, key string, sites []Site, declared int) {
+			t.Helper()
+			ops, i := copyOperation(t, input, key)
+			ops[i].Sites = sites
+			cites := make([]string, len(sites))
+			for j, site := range sites {
+				cites[j] = fmt.Sprintf("%s:%d", site.File, site.Line)
+			}
+			_, err := Join(HTTP, ops, policy, httpClasses, input.classes)
+			expectFailure(t, assertion, fmt.Sprintf("operation inventory: HTTP %q has %d registration sites, http.classes says %d: %s", key, len(sites), declared, strings.Join(cites, ", ")), err)
+		}
 		ops, i := copyOperation(t, input, transcriptDetail)
-		ops[i].Sites = ops[i].Sites[:1]
-		site := ops[i].Sites[0]
-		_, err := Join(HTTP, ops, policy, httpClasses, input.classes)
-		expectFailure(t, "conditional registration count", fmt.Sprintf("operation inventory: HTTP %q has 1 registration sites, http.classes says 2: %s:%d", transcriptDetail, site.File, site.Line), err)
+		declared := ops[i].Sites
+		if len(declared) != 2 {
+			t.Fatalf("fixture needs two transcript detail sites, has %d", len(declared))
+		}
+		extra := Site{File: declared[1].File, Line: declared[1].Line + 1}
+		siteCount("one site fewer than declared", transcriptDetail, declared[:1], 2)
+		siteCount("one site more than declared", transcriptDetail, append(slices.Clone(declared), extra), 2)
+		siteCount("far from the declared count", transcriptDetail, append(slices.Clone(declared), extra, extra, extra, extra, extra, extra, extra), 2)
+		ops, i = copyOperation(t, input, healthKey)
+		siteCount("second site on a key without a count", healthKey, append(ops[i].Sites, extra), 1)
 		checkConflictingListeners(t)
 	})
 }

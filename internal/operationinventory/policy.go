@@ -29,6 +29,15 @@ type Clause struct {
 	Line        int
 }
 
+// ReadPolicy reads and parses the standalone matrix below a repository root.
+func ReadPolicy(root string) (Policy, error) {
+	data, err := readPolicy(root)
+	if err != nil {
+		return Policy{}, err
+	}
+	return parsePolicy(data)
+}
+
 func readPolicy(root string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(root, filepath.FromSlash(policyPath)))
 }

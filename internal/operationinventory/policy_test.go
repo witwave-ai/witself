@@ -2,7 +2,9 @@ package operationinventory
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,6 +22,13 @@ func TestStandalonePolicyClauses(t *testing.T) {
 		}
 		if len(policy.Clauses) != 12 {
 			t.Fatalf("standalone matrix has %d clauses, want 12", len(policy.Clauses))
+		}
+		read, err := ReadPolicy(input.root)
+		if err != nil || !reflect.DeepEqual(read, policy) {
+			t.Fatalf("exported reader differs from the parsed matrix: %v", err)
+		}
+		if _, err := ReadPolicy(t.TempDir()); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("reader below a root without the document: %v", err)
 		}
 	}) {
 		return
