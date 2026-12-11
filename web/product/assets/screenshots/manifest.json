@@ -1,8 +1,8 @@
 {
   "schema": "witself.product-screenshots.v1",
   "fixture": "synthetic-demo-only",
-  "source_digest": "284a3d024d02f4b0c7b99b8984e6a88c74e2661860414dd37b8d4cac509fab73",
-  "captured_at": "2026-11-28T23:38:38.007Z",
+  "source_digest": "61730cfe6ef354e0db0700e3473f0f86f785c9e46953457dad79267af5dba71e",
+  "captured_at": "2026-12-11T01:41:57.099Z",
   "renderer": {
     "browser": "153.0.8010.12",
     "terminal": "xterm 6.0.0",
@@ -12,7 +12,7 @@
     "agent-console.png": {
       "width": 1440,
       "height": 1000,
-      "sha256": "a7ec4b86ae89c7c5aeac3d7206de2629f9e00484a2b00908816dcb06b5e33467"
+      "sha256": "c1bb1d26167b1eed370abae997225ec251109aeaf7c2644063914fffe35f3a38"
     },
     "agent-tui.png": {
       "width": 1196,
