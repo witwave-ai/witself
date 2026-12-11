@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {REASONS, brochureFiles, classifyEvent, classifyLocal, classifyPaths, classifyChanges, parseChanges, parsePaths} from './ci-product-scope.mjs';
-import {captureDocsSnapshot, collectDocsInputs, isDocsPath} from './docs-scope.mjs';
+import {captureDocsSnapshot, collectDocsInputs, isDocsPath, testCoupledDocs} from './docs-scope.mjs';
 import {cleanupGitFixture, configureFixtureGit, fixtureGitArgs} from './test-support/git-fixture.mjs';
 
 const script = fileURLToPath(new URL('./ci-product-scope.mjs', import.meta.url));
@@ -362,6 +362,70 @@ test('docs allowlist is direct-child Markdown and the exact docs index', () => {
     assert.equal(isDocsPath(path), false, path);
     assert.equal(classifyPaths([path]).docs_only, false, path);
   }
+});
+
+const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
+const coupledPaths = [
+  'docs/research/local-cell/standalone-policy.md',
+  'docs/research/local-cell/sync-contract.md',
+];
+const coupledScope = {...mixedDocs, reason: 'application-or-shared-change'};
+
+function modifiedDoc(path) {
+  return {path, oldMode: '100644', newMode: '100644', oldOID: 'a'.repeat(40), newOID: 'b'.repeat(40), status: 'M'};
+}
+
+test('coupled_alone', () => {
+  const actual = coupledPaths.map(path => ({path, scope: classifyChanges([modifiedDoc(path)])}));
+  const expected = coupledPaths.map(path => ({path, scope: coupledScope}));
+  assert.deepEqual(actual, expected, 'coupled_alone: each coupled document must select application and docs');
+});
+
+test('coupled_with_plain', t => {
+  const f = fixture(t);
+  const [coupledPath] = coupledPaths;
+  f.write(coupledPath, '# Coupled research\n');
+  const base = f.commit('add coupled research');
+  f.write(coupledPath, '# Updated coupled research\n');
+  f.write(docsPath, '# Updated ordinary research\n');
+  assert.deepEqual(classifyLocal(base, f.cwd), coupledScope,
+    'coupled_with_plain: mixed research edits must select application and docs');
+});
+
+test('plain_alone', () => {
+  assert.deepEqual(classifyChanges([modifiedDoc(docsPath)]), {...docs, reason: 'research-docs-only'},
+    'plain_alone: an ordinary research edit must select documentation only');
+});
+
+test('still_validated', () => {
+  const inputs = collectDocsInputs(repositoryRoot).map(input => input.path);
+  assert.deepEqual(coupledPaths.filter(path => isDocsPath(path) && inputs.includes(path)), coupledPaths,
+    'still_validated: both coupled documents must remain eligible inputs to docs validation');
+});
+
+test('entries_exist', () => {
+  const files = testCoupledDocs.filter(path => isDocsPath(path) &&
+    lstatSync(join(repositoryRoot, path), {throwIfNoEntry: false})?.isFile());
+  assert.deepEqual({frozen: Object.isFrozen(testCoupledDocs), files},
+    {frozen: true, files: [...new Set(testCoupledDocs)].sort()},
+    'entries_exist: the frozen list must be sorted, unique, and name eligible files');
+});
+
+test('go_tests_named', () => {
+  const files = parsePaths(execFileSync('git', fixtureGitArgs(['ls-files', '-z', '--',
+    '*_test.go', ':(exclude).gitops/**', ':(exclude)secrets/**', ':(exclude)*.sops']), {cwd: repositoryRoot}));
+  const references = /docs\/research\/local-cell\/(?:[^./"`\r\n][^/"`\r\n]*\.md(?=["`])|[\w-][\w.-]*\.md(?=\.?(?:\s|$)))/gu;
+  const missing = [];
+  for (const file of files) {
+    const lines = readFileSync(join(repositoryRoot, file), 'utf8').split(/\r?\n/u);
+    for (const [index, line] of lines.entries()) {
+      if (line.trimStart().startsWith('//')) continue;
+      for (const [path] of line.matchAll(references)) {
+        if (!testCoupledDocs.includes(path)) missing.push(`${file}:${index + 1}: ${path}`);
+      }
+    }
+  }
+  assert.deepEqual(missing, [], 'go_tests_named: Go test document references must be listed');
 });
 
 test('raw NUL parser requires complete canonical records and both modes', () => {

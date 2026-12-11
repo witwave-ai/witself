@@ -14,6 +14,11 @@ mode/type changes, symlinks, unknown paths, and mixed changes select the full
 application gate. Adding another prose area requires reviewing its consumers
 and changing the checked allowlist, which itself requires full validation.
 
+A research document read at run time by a Go test receives documentation
+validation and takes the full application path. This applies to
+`standalone-policy.md` and `sync-contract.md`. Add each newly coupled document to
+`testCoupledDocs` in `scripts/docs-scope.mjs`, which a scan of tracked Go tests enforces.
+
 The extension alone does not establish that a file is ordinary documentation.
 Legal publications, generated feature status, embedded support policy, command
 contracts, operational runbooks, integration assets, and infrastructure READMEs

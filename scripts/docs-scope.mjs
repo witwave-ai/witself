@@ -7,6 +7,13 @@ import {join, resolve} from 'node:path';
 export const docsIndex = 'docs/README.md';
 export const docsDirectory = 'docs/research/local-cell';
 
+// These documents need both docs validation and application tests.
+// When a Go test starts reading a research document, add its path here.
+export const testCoupledDocs = Object.freeze([
+  'docs/research/local-cell/standalone-policy.md',
+  'docs/research/local-cell/sync-contract.md',
+]);
+
 export function validPath(path) {
   return typeof path === 'string' && path.length > 0 && !path.startsWith('/') &&
     !path.split('/').some(part => part === '..' || part === '.' || !part) &&
@@ -16,6 +23,10 @@ export function validPath(path) {
 export function isDocsPath(path) {
   if (!validPath(path)) return false;
   return path === docsIndex || /^docs\/research\/local-cell\/[^./][^/]*\.md$/u.test(path);
+}
+
+export function isDocsFastLanePath(path) {
+  return isDocsPath(path) && !testCoupledDocs.includes(path);
 }
 
 function regularFile(cwd, path) {

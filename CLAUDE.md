@@ -22,6 +22,10 @@ base or decide eligibility from a short diff. It selects one of four paths:
   index contract without PostgreSQL. Deletions, renames, mode/type changes,
   unknown paths, and mixed changes stay on the full path. The same docs gate
   runs in PR and main CI. See [the docs gate guide](docs/docs-validation.md).
+  Research documents read at run time by Go tests receive documentation checks
+  and take the full application path, with `standalone-policy.md` and
+  `sync-contract.md` recorded in `testCoupledDocs` in `scripts/docs-scope.mjs`,
+  where the scan of tracked Go tests requires each newly coupled document.
 - **Verified release roll only:** `scripts/local-roll-scope.mjs` must accept an
   existing cell's generated application chart version, image tag, and image
   digest as the only changes. `scripts/check-local-roll.mjs` then verifies the
