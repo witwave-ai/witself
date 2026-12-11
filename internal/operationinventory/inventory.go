@@ -65,7 +65,7 @@ func Join(surface Surface, operations []Operation, policy Policy, file string, d
 		}
 		a, ok := assignments[op.Key]
 		if len(cites) == 0 {
-			return nil, fatal("missing site", "%s %q has no registration site in discovery for %s:%d", surface, op.Key, file, max(1, a.line))
+			return nil, fatal("missing site", "%s %q has no registration site in discovery", surface, op.Key)
 		}
 		if first, ok := seen[op.Key]; ok {
 			return nil, fatal("duplicate discovery", "duplicate discovered %s %q at %s (first declared at %s)", surface, op.Key, strings.Join(cites, ", "), strings.Join(first, ", "))
@@ -96,6 +96,7 @@ func parseAssignments(surface Surface, policy Policy, file string, data []byte) 
 	}
 	assignments := make(map[string]assignment)
 	questions := make(map[string]bool)
+	groups := make(map[string]int)
 	var order []string
 	var group assignment
 	var grouped bool
@@ -114,6 +115,10 @@ func parseAssignments(surface Surface, policy Policy, file string, data []byte) 
 			continue
 		case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]"):
 			name := line[1 : len(line)-1]
+			if first, ok := groups[name]; ok {
+				return nil, nil, fatal("duplicate group", "duplicate %s group %q at %s:%d (first declared at %s:%d)", surface, name, file, lineNo, file, first)
+			}
+			groups[name] = lineNo
 			if question, marked := strings.CutPrefix(name, questionPrefix); marked && questions[question] {
 				group = assignment{question: question}
 			} else if clause, ok := clauses[name]; ok {
@@ -128,6 +133,9 @@ func parseAssignments(surface Surface, policy Policy, file string, data []byte) 
 			return nil, nil, fatal("ungrouped", "%s assignment outside a group at %s:%d", surface, file, lineNo)
 		}
 		key, count, annotated := strings.Cut(line, "\t")
+		if !validKey(surface, key) {
+			return nil, nil, fatal("assignment row", "malformed %s assignment at %s:%d", surface, file, lineNo)
+		}
 		group.sites = 1
 		if annotated {
 			sites, err := strconv.Atoi(count)
@@ -135,9 +143,6 @@ func parseAssignments(surface Surface, policy Policy, file string, data []byte) 
 				return nil, nil, fatal("site annotation", "invalid %s registration site count at %s:%d", surface, file, lineNo)
 			}
 			group.sites = sites
-		}
-		if !validKey(surface, key) {
-			return nil, nil, fatal("assignment row", "malformed %s assignment at %s:%d", surface, file, lineNo)
 		}
 		if first, ok := assignments[key]; ok {
 			return nil, nil, fatal("ambiguous", "ambiguous %s %q at %s:%d\nfirst declared at %s:%d", surface, key, file, lineNo, file, first.line)
