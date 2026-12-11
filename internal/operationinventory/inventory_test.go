@@ -17,7 +17,7 @@ func TestInvalidInventoryInput(t *testing.T) {
 	}{
 		{"ungrouped", key, "HTTP assignment outside a group at http.classes:1"},
 		{"assignment row", group + "GET  /example", "malformed HTTP assignment at http.classes:2"},
-		{"leading tab", group + "\t2", "malformed HTTP assignment at http.classes:2"},
+		{"leading tab", group + "\t" + key, "malformed HTTP assignment at http.classes:2"},
 		{"repeated group", group + key + "\n" + group, "duplicate HTTP group \"Example family\" at http.classes:3 (first declared at http.classes:1)"},
 		{"site annotation", group + key + "\t1", "invalid HTTP registration site count at http.classes:2"},
 		{"non numeric annotation", group + key + "\tx", "invalid HTTP registration site count at http.classes:2"},
