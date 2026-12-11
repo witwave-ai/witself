@@ -86,6 +86,7 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).waitReadyWithPortRecovery (*Cell).witnessCheckpoint (*Cell).writeUpdateRecord (*launchdAgentAdapter).cleanupPartial (*systemdUserAdapter).cleanupPartial InstallLocalShutdown
 (*Cell).reserveAndCopyDrillLocked (*Cell).reserveAndCopyDrillOperation (*Cell).copyReservedDrillLocked (*Cell).reserveDrillLocked (*Cell).admitDrillCopy (*Cell).runDrillCopy
 (*Cell).admitDrillTree (*Cell).admitDrillLaunchLocked (*Cell).admitDrillProcess drillPlatformProcessPath (*Cell).verifyClone (*Cell).drillSourceLockHeld (*Cell).drillSourceIntent (*Cell).drillMaintenanceAdmission (*Cell).drillSourceCold
+(*Cell).publishDrillProcessRecord drillProduceArm drillProduceLaunch drillProduceStop
 (*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource (*Cell).publishDrillConfig (*Cell).stageDrillConfig (*drillPortGuard).release
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal drillLaunchArgs
 `)
@@ -244,6 +245,9 @@ drill_process_admission.go
 	import context os path/filepath runtime slices strings
 	(*Cell).admitDrillProcess (*Cell).drillSourceCold (*Cell).drillSourceIntent (*Cell).drillSourceLockHeld (*Cell).verifyClone (*drillPortGuard).release x2 drillLaunchArgs drillPlatformProcessPath drillStartupRefusal x10
 	(*drillProcessPlan).close (*drillPortGuard).release
+drill_process_record.go
+	import context encoding/json
+	(*Cell).publishDrillProcessRecord (*os.File).Write (*os.Root).Open (*os.Root).Rename drillProduceArm drillProduceLaunch drillProduceStop
 drill_process_paths_linux.go
 	import context golang.org/x/sys/unix os path/filepath strings
 	drillPlatformProcessPath golang.org/x/sys/unix.Open golang.org/x/sys/unix.Openat os.NewFile

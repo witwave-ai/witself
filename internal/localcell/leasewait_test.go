@@ -172,6 +172,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).reserveAndCopyDrillOperation", "(*Cell).reserveDrillLocked", "(*Cell).copyReservedDrillLocked", "(*Cell).admitDrillCopy", "(*Cell).runDrillCopy",
 	"(*Cell).prepareDrillStartupWithSource", "(*Cell).admitDrillLaunchLocked", "allocateDrillPort", "(*Cell).publishDrillConfig",
 	"(*Cell).admitDrillProcess", "(*Cell).stageDrillConfig", "(*Cell).checkDrillProfileRecord", "drillProfileNamesMatch", "drillCopySameName", "drillReadHeldRecord",
+	"(*Cell).publishDrillProcessRecord",
 	"(*Cell).admitDrillTree", "(*Cell).drillSourceIntent", "(*Cell).drillMaintenanceAdmission", "(*Cell).drillSourceCold", "(*Cell).verifyClone", "(*Cell).checkCopyRecord", "drillReadStartup", "drillReadStartupFile"})
 
 // The service entries can call only these lease-aware readers with their own context.
@@ -329,6 +330,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_control_windows.go:(*Cell).listenRunServiceControl":                "completeServiceLease publishServiceControlEndpoint serviceListenerDescriptor",
 	"service_control_windows.go:(*Cell).removeServiceControlEndpoint":           "removeOwnedServiceControlEndpoint",
 	"service_control_windows.go:(*Cell).validateServiceControlEndpoint":         "readServiceControlEndpoint",
+
+	drillProcessRecordFile + ":(*Cell).publishDrillProcessRecord": "checkCopyRecord drillCopyOpen drillCopySameName drillCopySameName drillCopySameName drillReadHeldRecord",
 }
 
 // leaseWaitPlaceholders are the non-test calls into leaseWaitOpeners that pass
