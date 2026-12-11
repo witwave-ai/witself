@@ -6,6 +6,8 @@ import (
 	"testing"
 )
 
+func testDrillLaunchWindowsPaths(*testing.T) {}
+
 func TestDrillLaunchAdmissionPaths(t *testing.T) {
 	for _, row := range []string{"relative", "wrong_root", "symlink_root"} {
 		t.Run(row, func(t *testing.T) {
