@@ -1,0 +1,140 @@
+# Canonical names of MCP tool registrations.
+# owner-question U01 — Decide whether avatar read, proposals and lifecycle apply in standalone mode.
+# owner-question U02 — Decide which operations on locally retained email apply in standalone mode.
+# owner-question U03 — Decide the standalone contract for client-supplied vectors.
+# owner-question U06 — Decide whether auxiliary client facilities apply in standalone mode.
+
+[owner-question U06]
+witself.agent.peers
+witself.password.generate
+
+[owner-question U01]
+witself.avatar.activate
+witself.avatar.generation.fail
+witself.avatar.history
+witself.avatar.propose
+witself.avatar.reset
+witself.avatar.rollback
+witself.avatar.show
+witself.avatar.style.show
+witself.avatar.version.show
+
+[owner-question U02]
+witself.email.ack
+witself.email.claim
+witself.email.code.candidates
+witself.email.code.consume
+witself.email.complete
+witself.email.list
+witself.email.listen
+witself.email.read
+witself.email.release
+witself.email.renew
+witself.email.sent.list
+witself.email.sent.show
+
+[Hosted-only billing, email, support and reporting]
+witself.email.address.show
+witself.email.reply
+witself.email.send
+witself.email.status
+
+[Fact assertions/history]
+witself.fact.candidate.get
+witself.fact.confirm
+witself.fact.get
+witself.fact.list
+witself.fact.propose_from_transcript
+witself.fact.propose
+witself.fact.reject
+witself.fact.review
+witself.fact.set
+witself.fact.subject.alias
+witself.fact.subject.list
+witself.fact.subject.set
+witself.fact.upcoming
+
+[Fact permanent deletion]
+witself.fact.delete
+
+[Local status]
+witself.fact.status
+witself.memory.status
+witself.self.show
+
+[Memory capture/recall/evidence]
+witself.memory.adjust
+witself.memory.capture
+witself.memory.evidence.resolve
+witself.memory.forget
+witself.memory.history
+witself.memory.list
+witself.memory.reactivate
+witself.memory.read
+witself.memory.recall
+witself.memory.restore
+witself.memory.supersede
+
+[Client-driven curation]
+witself.memory.curation.abandon
+witself.memory.curation.apply
+witself.memory.curation.cancel
+witself.memory.curation.get
+witself.memory.curation.plan.get
+witself.memory.curation.plan
+witself.memory.curation.preflight
+witself.memory.curation.renew
+witself.memory.curation.request.get
+witself.memory.curation.request
+witself.memory.curation.requests
+witself.memory.curation.rollback
+witself.memory.curation.run.get
+witself.memory.curation.start
+witself.memory.curation.status
+
+[Memory permanent deletion]
+witself.memory.delete
+
+[owner-question U03]
+witself.memory.vector.profile.create
+witself.memory.vector.profile.list
+witself.memory.vector.set
+
+[Ordinary messages/claims]
+witself.message.ack
+witself.message.claim
+witself.message.complete
+witself.message.list
+witself.message.listen
+witself.message.read
+witself.message.release
+witself.message.renew
+witself.message.reply
+witself.message.send
+
+[Request/offer/selection/assignment/result]
+witself.message.request.cancel
+witself.message.request.claim
+witself.message.request.complete
+witself.message.request.decline
+witself.message.request.list
+witself.message.request.offer
+witself.message.request.open
+witself.message.request.release
+witself.message.request.renew
+witself.message.request.select
+witself.message.request.show
+
+[Vault/sealed data]
+witself.secret.create
+witself.secret.delete
+witself.secret.reveal
+witself.secret.search
+witself.secret.show
+witself.secret.status
+witself.totp.code
+
+[Transcripts and references]
+witself.transcript.get
+witself.transcript.list
+witself.transcript.tail
