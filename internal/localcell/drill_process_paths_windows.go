@@ -53,6 +53,7 @@ func drillPlatformProcessPath(ctx context.Context, root, pgDir string, clone *os
 
 func drillProcessWindowsPath(path string) bool {
 	if !filepath.IsAbs(path) || len(path) < 3 || path[1:3] != `:\` ||
+		(path[0] < 'A' || path[0] > 'Z') && (path[0] < 'a' || path[0] > 'z') ||
 		filepath.Clean(path) != path || strings.ContainsAny(path[3:], "/:\x00") {
 		return false
 	}

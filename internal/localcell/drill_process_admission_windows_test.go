@@ -36,6 +36,25 @@ func testDrillLaunchWindowsPaths(t *testing.T) {
 		}
 	})
 
+	t.Run("windows_path_letter", func(t *testing.T) {
+		f := newDrillProcessFixture(t)
+		root := f.r.c.cfg.Root
+		pg := f.r.c.path("recovery", drillSequenceID, drillReserveClone, "pg")
+		held, err := drillPlatformProcessPath(t.Context(), root, pg, f.h.state.clone)
+		_ = held.Close()
+		drillAssert(t, held != nil && err == nil, "Windows letter control could not hold PGDATA")
+
+		const failure = "Windows path refusal differed for letter"
+		for _, letter := range []byte{'@', '[', '`', '{', '1'} {
+			held, err = drillPlatformProcessPath(t.Context(), string(letter)+root[1:], pg, f.h.state.clone)
+			_ = held.Close()
+			drillAssert(t, held == nil && err == refusal, failure)
+		}
+		for _, letter := range []byte{'A', 'Z', 'a', 'z'} {
+			drillAssert(t, drillProcessWindowsPath(string(letter)+root[1:]), failure)
+		}
+	})
+
 	// The refused side uses an existing directory on a disposable local
 	// non-NTFS volume, supplied as WITSELF_TEST_DRILL_NON_NTFS at a canonical
 	// drive path within the UTF-16 reserve. A host without one runs the

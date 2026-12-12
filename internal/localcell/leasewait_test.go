@@ -1348,6 +1348,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"copy_writer_context", drillTransferFile, "writer, err := drillCopyOpenRetry(ctx, s.clone,", "writer, err := drillCopyOpenRetry(context.Background(), s.clone,", "lease_wait_live:drill_copy.go:(*drillCopyState).copyFile"},
 		{"copy_record_context", drillCopyRecordFile, "published, reopenErr := drillCopyOpen(ctx, s.drill,", "published, reopenErr := drillCopyOpen(context.Background(), s.drill,", "lease_wait_live:drill_copy_record.go:(*Cell).publishDrillCopyRecord"},
 		{"copy_held_reader_context", drillAdmissionFile, "checkpointVerifyRead(ctx, budget, ops, name, consume)", "checkpointVerifyRead(context.Background(), budget, ops, name, consume)", "lease_wait_live:drill_copy_admission.go:drillCopyNamedReader"},
+		{"process_opener_outside", "lifecycle.go", "func (c *Cell) begin(", "func (c *Cell) drillProcessOutsideCall() {\n\t_, _ = c.admitDrillProcess(nil, nil, drillStartEvidence{})\n}\n\nfunc (c *Cell) begin(",
+			"lease_wait_placeholder:lifecycle.go:(*Cell).drillProcessOutsideCall"},
 		{"released_ops_placeholder_site", "checkpoint.go", ops, strings.Replace(ops, "(ctx,", "(context.Background(),", 1), "lease_wait_placeholder:checkpoint.go:(*Cell).checkpointOps"},
 		{"seam_context_dropped", "installer_principal_credentials.go", "\treturn openPrivateReader(ctx, path)\n}\n", "\treturn openPrivateReader(context.Background(), path)\n}\n",
 			"lease_wait_placeholder:installer_principal_credentials.go:openPrincipalCredentialFile"},

@@ -745,18 +745,23 @@ func testDrillLaunchProfile(t *testing.T) {
 		t.Run(row, func(t *testing.T) {
 			f := newDrillProcessFixture(t)
 			name := f.r.c.path("recovery", drillSequenceID, drillLaunchConfig)
+			swapped := false
 			switch row {
 			case "profile_leaf":
 				drillAssert(t, os.Rename(f.r.c.path("recovery", drillSequenceID, drillReserveAllowance), name+".other") == nil, "could not rename the profile fixture")
 			case "profile_bytes":
 				checkpointRewrite(t, name)
 			case "profile_foreign":
-				parked, swapped := filepath.Join(t.TempDir(), "parked"), false
+				dir := f.h.state.drill
+				recorded, err := dir.Stat(drillLaunchConfig)
+				drillAssert(t, err == nil, "could not record the profile fixture identity")
 				f.h.ctx = drillStartupProbe{f.op, func(stack string) {
 					if !swapped && strings.HasPrefix(stack, "checkpointContextReader.Read|") && strings.Contains(stack, "drillProfileBytesMatch|") {
 						swapped = true
-						drillAssert(t, os.Rename(name, parked) == nil, "could not replace the held profile fixture")
+						// Admission has opened the original. Check the replacement before its name check.
 						checkpointWrite(t, f.r.c, "recovery/"+drillSequenceID+"/"+drillLaunchConfig, string(f.h.profile.main))
+						current, err := dir.Stat(drillLaunchConfig)
+						drillAssert(t, err == nil && !os.SameFile(recorded, current), "profile fixture identity did not change")
 					}
 				}}
 			case "profile_link":
@@ -768,6 +773,9 @@ func testDrillLaunchProfile(t *testing.T) {
 				f.h.args[1] += ".foreign"
 			}
 			f.admit(t, f.h, f.r.lock, drillStartupError{reason: "profile_rebound"}, "process refusal differed for "+row)
+			if row == "profile_foreign" {
+				drillAssert(t, swapped, "profile fixture did not reach the replacement")
+			}
 		})
 	}
 }
