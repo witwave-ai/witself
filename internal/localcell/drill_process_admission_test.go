@@ -70,7 +70,9 @@ func (f drillProcessFixture) admit(t *testing.T, h *drillStartupHandoff, lock *o
 		drillAssert(t, maps.Equal(tree, checkpointTreeState(t, f.r.c)) && closes == f.listener.closes, failure+" changed custody or disk")
 	}()
 	p, err := f.r.c.admitDrillProcess(h, lock, f.evidence)
-	t.Cleanup(func() { _ = p.close() })
+	if p != nil {
+		t.Cleanup(func() { _ = p.close() })
+	}
 	drillAssert(t, reflect.DeepEqual(err, want) && (p != nil) == (want == nil), failure)
 	return p
 }
@@ -92,7 +94,14 @@ func TestDrillLaunchAdmission(t *testing.T) {
 		drillAssert(t, p.releaseGuard() == nil && p.close() == nil && f.listener.closes == 1 && f.r.c.drillSourceLockHeld(f.r.lock), "control plan did not close its custody exactly once")
 		drillAssert(t, p.close() == invalid, "spent plan accepted another close")
 		for _, file := range []*drillProcessPlan{nil, {}} {
-			drillAssert(t, file.close() == invalid, "empty plan accepted close")
+			func() {
+				defer func() {
+					if recover() != nil {
+						t.Error("empty plan close panicked")
+					}
+				}()
+				drillAssert(t, file.close() == invalid, "empty plan accepted close")
+			}()
 		}
 	})
 	for _, row := range []struct {
@@ -178,6 +187,7 @@ func TestDrillLaunchAdmission(t *testing.T) {
 	testDrillLaunchProfile(t)
 	testDrillLaunchBindings(t)
 	testDrillLaunchWindowsPaths(t)
+	testDrillLaunchLinuxAdmission(t)
 	// A live state and guard need an operation context. Nil refuses before
 	// the first context question. The original context is the accepted side.
 	t.Run("no_context", func(t *testing.T) {
@@ -288,10 +298,10 @@ func testDrillProcessWindowsOfCancellation(t *testing.T) {
 
 func testDrillProcessProfileEdges(t *testing.T) {
 	rebound := drillStartupError{reason: "profile_rebound"}
-	// The byte guard admits exactly drillConfigMax and zero for file
+	// The byte guard admits zero, max-1 and exactly drillConfigMax for file
 	// checking. The first refused size is max+1, and twice max also refuses.
 	t.Run("profile_byte_cap", func(t *testing.T) {
-		for _, size := range []int{0, drillConfigMax, drillConfigMax + 1, 2 * drillConfigMax} {
+		for _, size := range []int{0, drillConfigMax - 1, drillConfigMax, drillConfigMax + 1, 2 * drillConfigMax} {
 			f := newDrillProcessFixture(t)
 			f.h.profile.main = bytes.Repeat([]byte{'x'}, size)
 			name := f.r.c.path("recovery", drillSequenceID, drillLaunchConfig)
@@ -571,9 +581,10 @@ func testDrillProcessEvidenceEdges(t *testing.T) {
 		f.admitBadEvidence(t, "admission refusal differed for evidence_profile_version_mismatch")
 	})
 
-	// Matching version 0 or MaxInt refuses. Matching current version 1 accepts.
+	// Matching version 0, its successor 2, MinInt or MaxInt refuses. Matching
+	// current version 1 accepts.
 	t.Run("evidence_profile_version_current", func(t *testing.T) {
-		for _, version := range []int{0, math.MaxInt} {
+		for _, version := range []int{0, drillProcessProfileVersion + 1, math.MinInt, math.MaxInt} {
 			f := newDrillProcessFixture(t)
 			f.evidence.approved.profileVersion = version
 			f.evidence.measured.profileVersion = version
@@ -737,6 +748,28 @@ func testDrillProcessCleanupErrors(t *testing.T) {
 		err := p.close()
 		drillAssert(t, err == want, "admission refusal differed for cleanup_guard_release_error")
 		drillAssert(t, releases == 1 && f.listener.closes == 1, "guard cleanup did not release custody exactly once")
+	})
+
+	// A release error stays the result when the state close then fails too.
+	// Each error alone is the result in the two rows above.
+	t.Run("cleanup_guard_release_and_state_close", func(t *testing.T) {
+		f := newDrillProcessFixture(t)
+		p := f.admit(t, f.h, f.r.lock, nil, "guard and state cleanup fixture did not acquire a plan")
+		release := p.releaseGuard
+		t.Cleanup(func() {
+			if p.owner == p {
+				p.releaseGuard = release
+			}
+		})
+		want := errors.New("fixture guard release error before a state close error")
+		p.releaseGuard = func() error {
+			drillAssert(t, release() == nil, "guard and state cleanup fixture could not release the listener")
+			return want
+		}
+		drillAssert(t, p.state != nil && p.state.recordFile != nil && p.state.recordFile.Close() == nil,
+			"guard and state cleanup fixture could not preclose the record file")
+		err := p.close()
+		drillAssert(t, err == want && f.listener.closes == 1, "admission refusal differed for cleanup_guard_release_and_state_close")
 	})
 }
 
