@@ -2,15 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"go/scanner"
+	"io/fs"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/witwave-ai/witself/internal/operationinventory"
 	"github.com/witwave-ai/witself/internal/routeinventory"
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
@@ -60,8 +65,12 @@ func TestStandaloneMCPOperations(t *testing.T) {
 			}
 		})
 		t.Run("wire", func(t *testing.T) {
-			for _, runtime := range []string{"", transcriptcapture.RuntimeGrokBuild, transcriptcapture.RuntimeAntigravity} {
-				actual := listings(t, runtime)
+			enumerated := mcpEnumerateRuntimes(t, listings)
+			if err := mcpEnumerationCompare(enumerated); err != nil {
+				t.Fatal(err)
+			}
+			for _, runtime := range slices.Sorted(maps.Keys(enumerated)) {
+				actual := enumerated[runtime]
 				for _, opts := range mcpExpectedOptions() {
 					expected := mcpWireNames(t, runtime, mcpProfileMembers(matrix, opts))
 					if err := mcpWireCompare(runtime, opts, expected, mcpListedNames(actual[opts])); err != nil {
@@ -180,9 +189,6 @@ func mcpInventoryJoin(t *testing.T, source operationinventory.MCPRegistrations, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(joined) == 0 {
-		t.Fatal("MCP classifications are empty")
-	}
 	groups := strings.Split(strings.ReplaceAll(string(classes), "\r\n", "\n"), "\n[")
 	for _, entry := range joined {
 		group := entry.Clause.Family
@@ -198,6 +204,341 @@ func mcpInventoryJoin(t *testing.T, source operationinventory.MCPRegistrations, 
 			t.Errorf("MCP %q was assigned to a different group than %q", entry.Key, group)
 		}
 	}
+	if problems := mcpBindingProblems(joined, mcpAssignmentBindings(classes, policy.Clauses)); len(problems) != 0 {
+		t.Fatalf("MCP assignment binding: %s", strings.Join(problems, "\n"))
+	}
+}
+
+type mcpAssignmentBinding struct {
+	clause   operationinventory.Clause
+	question string
+}
+
+func mcpAssignmentBindings(classes []byte, clauses []operationinventory.Clause) map[string]mcpAssignmentBinding {
+	families := make(map[string]operationinventory.Clause)
+	for _, clause := range clauses {
+		families[clause.Family] = clause
+	}
+	want := make(map[string]mcpAssignmentBinding)
+	var group mcpAssignmentBinding
+	for row := range strings.Lines(string(classes)) {
+		row = strings.TrimSpace(row)
+		switch {
+		case row == "", strings.HasPrefix(row, "#"):
+			continue
+		case strings.HasPrefix(row, "["):
+			name := strings.TrimSuffix(row[1:], "]")
+			if question, ok := strings.CutPrefix(name, "owner-question "); ok {
+				group = mcpAssignmentBinding{question: question}
+			} else {
+				group = mcpAssignmentBinding{clause: families[name]}
+			}
+		default:
+			key, _, _ := strings.Cut(row, "\t")
+			want[key] = group
+		}
+	}
+	return want
+}
+
+func mcpBindingProblems(joined []operationinventory.Classification, want map[string]mcpAssignmentBinding) []string {
+	seen := make(map[string]bool)
+	var problems []string
+	for _, got := range joined {
+		if seen[got.Key] {
+			problems = append(problems, fmt.Sprintf("repeated MCP result key %q", got.Key))
+		}
+		seen[got.Key] = true
+		expected, ok := want[got.Key]
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("foreign MCP result key %q", got.Key))
+		case got.Clause != expected.clause || got.OwnerQuestion != expected.question:
+			problems = append(problems, fmt.Sprintf("MCP binding for %q: got %+v and %q, want %+v and %q",
+				got.Key, got.Clause, got.OwnerQuestion, expected.clause, expected.question))
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(want)) {
+		if !seen[key] {
+			problems = append(problems, fmt.Sprintf("missing MCP result key %q", key))
+		}
+	}
+	return problems
+}
+
+func TestStandaloneMCPBindingWitnesses(t *testing.T) {
+	const status, history, review = "witself.example.status", "witself.example.history", "witself.example.review"
+	classes := []byte("# owner-question U01 — Review scope\r\n\r\n[Status]\r\n" + status + "\t2\r\n" +
+		"[History [retained]]\r\n" + history + "\r\n# Open decision\r\n[owner-question U01]\r\n" + review + "\r\n")
+	clauses := []operationinventory.Clause{
+		{Family: "Status", Disposition: "Local", Line: 12},
+		{Family: "History [retained]", Disposition: "Hosted", Line: 13},
+	}
+	exact := []operationinventory.Classification{
+		{Operation: operationinventory.Operation{Key: status}, Clause: clauses[0]},
+		{Operation: operationinventory.Operation{Key: history}, Clause: clauses[1]},
+		{Operation: operationinventory.Operation{Key: review}, OwnerQuestion: "U01"},
+	}
+	for _, tc := range []struct {
+		name string
+		edit func([]operationinventory.Classification) []operationinventory.Classification
+		want []string
+	}{
+		{name: "exact", edit: func(rows []operationinventory.Classification) []operationinventory.Classification { return rows }},
+		{"family", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			rows[0].Clause.Family = "History [retained]"
+			return rows
+		}, []string{`MCP binding for "witself.example.status": got {Family:History [retained] Disposition:Local Line:12} and "", want {Family:Status Disposition:Local Line:12} and ""`}},
+		{"line", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			rows[0].Clause.Line++
+			return rows
+		}, []string{`MCP binding for "witself.example.status": got {Family:Status Disposition:Local Line:13} and "", want {Family:Status Disposition:Local Line:12} and ""`}},
+		{"disposition", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			rows[0].Clause.Disposition = "Hosted"
+			return rows
+		}, []string{`MCP binding for "witself.example.status": got {Family:Status Disposition:Hosted Line:12} and "", want {Family:Status Disposition:Local Line:12} and ""`}},
+		{"question", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			rows[2].OwnerQuestion = "U02"
+			return rows
+		}, []string{`MCP binding for "witself.example.review": got {Family: Disposition: Line:0} and "U02", want {Family: Disposition: Line:0} and "U01"`}},
+		{"missing", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			return rows[1:]
+		}, []string{`missing MCP result key "witself.example.status"`}},
+		{"empty", func([]operationinventory.Classification) []operationinventory.Classification { return nil }, []string{`missing MCP result key "witself.example.history"`, `missing MCP result key "witself.example.review"`, `missing MCP result key "witself.example.status"`}},
+		{"repeated", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			return append(rows, rows[0])
+		}, []string{`repeated MCP result key "witself.example.status"`}},
+		{"foreign", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			return append(rows, operationinventory.Classification{Operation: operationinventory.Operation{Key: "witself.example.foreign"}})
+		}, []string{`foreign MCP result key "witself.example.foreign"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mcpBindingProblems(tc.edit(slices.Clone(exact)), mcpAssignmentBindings(classes, clauses))
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("MCP binding witness: got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStandaloneMCPDiscovery(t *testing.T) {
+	const lifecycle = `package main
+var example = mcp.AddTool
+func register() {
+	registerMemoryLifecycleMCPTool(server, runtimeName, backend, "forget", handler)
+	registerMemoryLifecycleMCPTool(server, runtimeName, backend, "restore", handler)
+	registerMemoryLifecycleMCPTool(server, runtimeName, backend, "reactivate", handler)
+}
+func registerMemoryLifecycleMCPTool() {
+	mcp.AddTool(server, &mcp.Tool{Name: mcpToolName(runtimeName, "witself.memory."+action)}, handler)
+}
+`
+	const added = `package main
+//line virtual.go:90
+func registerExample() {
+	mcp.AddTool(server, &mcp.Tool{Name: mcpToolName(runtimeName, "witself.example.show")}, handler)
+}
+`
+	expected := map[string]string{
+		"witself.memory.forget": "witself.memory.forget", "witself.memory.restore": "witself.memory.restore",
+		"witself.memory.reactivate": "witself.memory.reactivate",
+	}
+	for _, tc := range []struct{ name, first, second, want string }{
+		{"ordinary", "added.go", "", `["witself.example.show at cmd/witself/added.go:4"]`},
+		{"test-only", "", "added_test.go", ""},
+		{"multiple-sites", "added.go", "second.go", `["witself.example.show at cmd/witself/added.go:4, cmd/witself/second.go:4"]`},
+		{"unreadable", "", "", ""},
+		{"malformed", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "cmd", "witself")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for name, data := range map[string]string{"lifecycle.go": lifecycle, tc.first: added, tc.second: added} {
+				if name != "" {
+					if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.name == "unreadable" {
+				if err := os.Mkdir(filepath.Join(dir, "unreadable.go"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				files, err := operationinventory.ReadMCPSources(root)
+				var pathErr *fs.PathError
+				if !errors.As(err, &pathErr) || filepath.Base(pathErr.Path) != "unreadable.go" || files != nil {
+					t.Fatal("MCP source read assertion: expected a directory read error for unreadable.go and no sources")
+				}
+				return
+			}
+			files := mcpInventoryRead(t, root)
+			if tc.name == "malformed" {
+				path := "cmd/witself/malformed.go"
+				files[path] = []byte("package main\nvar =\n")
+				got, err := operationinventory.DiscoverMCP(files)
+				var parse scanner.ErrorList
+				if !errors.As(err, &parse) || parse[0].Error() != path+":2:5: expected 'IDENT', found '='" || len(got.Operations) != 0 {
+					t.Fatalf("MCP source parse assertion: got %v, want malformed.go:2:5 and no registrations", err)
+				}
+				return
+			}
+			source, err := operationinventory.DiscoverMCP(files)
+			if err != nil {
+				t.Fatalf("MCP registration discovery assertion: %v", err)
+			}
+			err = mcpCensusCompare("canonical", "source against route matrix", "unexpected", mcpSourceNames(source), expected)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("MCP test-only source assertion: %v", err)
+				}
+				return
+			}
+			mcpCensusRequire(t, "canonical", "operation inventory: MCP source against route matrix: missing []; unexpected "+tc.want, err)
+		})
+	}
+}
+
+type mcpRuntimeListings map[string]map[mcpServerOptions]map[string]bool
+
+func mcpEnumerateRuntimes(t *testing.T, list func(*testing.T, string) map[mcpServerOptions]map[string]bool) mcpRuntimeListings {
+	t.Helper()
+	got := make(mcpRuntimeListings)
+	for _, runtime := range []string{"", transcriptcapture.RuntimeGrokBuild, transcriptcapture.RuntimeAntigravity} {
+		got[runtime] = list(t, runtime)
+	}
+	return got
+}
+
+func mcpEnumerationCompare(listings mcpRuntimeListings) error {
+	want := make(map[string]string)
+	got := make(map[string]string)
+	for _, runtime := range []string{"", "antigravity", "grok-build"} {
+		for _, opts := range mcpExpectedOptions() {
+			key := fmt.Sprintf("%s/%s/no-values=%t", runtime, opts.Profile, opts.NoValueTools)
+			want[key] = key
+		}
+	}
+	for runtime, profiles := range listings {
+		for opts := range profiles {
+			key := fmt.Sprintf("%s/%s/no-values=%t", runtime, opts.Profile, opts.NoValueTools)
+			got[key] = key
+		}
+	}
+	return mcpCensusCompare("enumeration", "listed runtime/profile grid", "unexpected", got, want)
+}
+
+func TestStandaloneMCPEnumeration(t *testing.T) {
+	enumerate := func(t *testing.T) mcpRuntimeListings {
+		t.Helper()
+		return mcpEnumerateRuntimes(t, func(t *testing.T, runtime string) map[mcpServerOptions]map[string]bool {
+			profiles, _ := mcpToolMatrixProfiles(t, runtime)
+			return profiles
+		})
+	}
+	t.Run("grid", func(t *testing.T) {
+		listings := enumerate(t)
+		if err := mcpEnumerationCompare(listings); err != nil {
+			t.Fatalf("MCP complete grid assertion: %v", err)
+		}
+		for _, wire := range []struct{ runtime, self, curator string }{
+			{"", "witself.self.show", "witself.memory.curation.status"},
+			{"grok-build", "witself_self_show", "witself_memory_curation_status"},
+			{"antigravity", "witself.self.show", "witself.memory.curation.status"},
+		} {
+			for _, opts := range mcpExpectedOptions() {
+				name := wire.self
+				if opts.Profile == mcpProfileCuratorPreview || opts.Profile == mcpProfileCuratorApply {
+					name = wire.curator
+				}
+				if !listings[wire.runtime][opts][name] {
+					t.Errorf("MCP wire name assertion for %s/%s/no-values=%t: missing %q", wire.runtime, opts.Profile, opts.NoValueTools, name)
+				}
+			}
+		}
+	})
+	t.Run("omitted-profile", func(t *testing.T) {
+		actual := enumerate(t)
+		delete(actual["grok-build"], mcpServerOptions{Profile: "curator-apply", NoValueTools: true})
+		mcpCensusRequire(t, "enumeration", `operation inventory: MCP listed runtime/profile grid: missing ["grok-build/curator-apply/no-values=true"]; unexpected []`, mcpEnumerationCompare(actual))
+	})
+	t.Run("omitted-runtime", func(t *testing.T) {
+		actual := enumerate(t)
+		delete(actual, "antigravity")
+		mcpCensusRequire(t, "enumeration", `operation inventory: MCP listed runtime/profile grid: missing ["antigravity/curator-apply/no-values=false" "antigravity/curator-apply/no-values=true" "antigravity/curator-preview/no-values=false" "antigravity/curator-preview/no-values=true" "antigravity/full/no-values=false" "antigravity/full/no-values=true" "antigravity/read-only/no-values=false" "antigravity/read-only/no-values=true"]; unexpected []`, mcpEnumerationCompare(actual))
+	})
+	for _, tc := range []struct {
+		name, wantError string
+		closed          []string
+	}{
+		{"list", "list MCP profile tools", []string{"client", "server"}},
+		{"connect", "connect MCP matrix client", []string{"server"}},
+		{"server-connect", "connect MCP matrix server", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var closed []string
+			previousTransport := http.DefaultTransport
+			t.Setenv("WITSELF_HOME", t.TempDir())
+			previousHome := os.Getenv("WITSELF_HOME")
+			t.Run("session", func(t *testing.T) {
+				mcpToolMatrixIsolate(t)
+				home := os.Getenv("WITSELF_HOME")
+				server := newWitselfMCPServerForRuntimeOptions(configuredMCPBackend{}, "", mcpServerOptions{})
+				clientPipe, serverPipe := mcp.NewInMemoryTransports()
+				var clientTransport, serverTransport mcp.Transport = clientPipe, serverPipe
+				reject := mcpRejectedConnect(func(ctx context.Context) (mcp.Connection, error) {
+					if ctx != t.Context() {
+						t.Error("MCP connect context assertion: expected the subtest context")
+					}
+					return nil, errors.New("injected connect failure")
+				})
+				switch tc.name {
+				case "connect":
+					clientTransport = reject
+				case "server-connect":
+					serverTransport = reject
+				}
+				server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+					return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+						if method == "tools/list" {
+							return nil, errors.New("injected list failure")
+						}
+						return next(ctx, method, req)
+					}
+				})
+				session, err := mcpToolMatrixConnect(t, server, clientTransport, serverTransport, func(side string, closeSession func() error) {
+					if !errors.Is(t.Context().Err(), context.Canceled) {
+						t.Error("MCP cleanup context assertion: subtest context was still active")
+					}
+					if _, denied := http.DefaultTransport.(mcpToolMatrixRoundTripFunc); !denied || os.Getenv("WITSELF_HOME") != home || home == previousHome {
+						t.Error("MCP cleanup ordering assertion: isolation ended before session close")
+					}
+					_ = closeSession()
+					closed = append(closed, side)
+				})
+				if err == nil {
+					_, err = mcpToolMatrixList(t, session)
+				}
+				if err == nil || err.Error() != tc.wantError {
+					t.Fatalf("MCP failure assertion: got %v, want %q", err, tc.wantError)
+				}
+			})
+			if !slices.Equal(closed, tc.closed) {
+				t.Fatalf("MCP session cleanup assertion: closed %v, want %v", closed, tc.closed)
+			}
+			if http.DefaultTransport != previousTransport || os.Getenv("WITSELF_HOME") != previousHome {
+				t.Fatal("MCP isolation restoration assertion: transport or home was not restored")
+			}
+		})
+	}
+}
+
+type mcpRejectedConnect func(context.Context) (mcp.Connection, error)
+
+func (reject mcpRejectedConnect) Connect(ctx context.Context) (mcp.Connection, error) {
+	return reject(ctx)
 }
 
 func mcpSourceNames(source operationinventory.MCPRegistrations) map[string]string {

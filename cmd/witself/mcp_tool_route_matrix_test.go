@@ -329,20 +329,7 @@ func mcpToolMatrixProfiles(t *testing.T, runtime string) (map[mcpServerOptions]m
 		for _, noValues := range []bool{false, true} {
 			opts := mcpServerOptions{Profile: profile, NoValueTools: noValues}
 			t.Run(fmt.Sprintf("%s/%s/no-values=%t", cmp.Or(runtime, "default"), profile, noValues), func(t *testing.T) {
-				for _, name := range []string{"HOME", "USERPROFILE", "WITSELF_HOME", "DSH_HOME"} {
-					t.Setenv(name, t.TempDir())
-				}
-				t.Cleanup(func() { mcpToolMatrixHomeFiles(t) })
-				connectionRouteTestLocator(t, func(context.Context, string, string) (string, string, error) {
-					t.Error("MCP tools/list attempted directory discovery")
-					return "", "", errors.New("directory discovery denied")
-				})
-				transport := http.DefaultTransport
-				t.Cleanup(func() { http.DefaultTransport = transport })
-				http.DefaultTransport = mcpToolMatrixRoundTripFunc(func(*http.Request) (*http.Response, error) {
-					t.Error("MCP tools/list attempted an HTTP request")
-					return nil, errors.New("HTTP request denied")
-				})
+				mcpToolMatrixIsolate(t)
 				backend := configuredMCPBackend{cfg: transcriptcapture.Config{Runtime: runtime}, curationProfile: profile}
 				session := mcpToolMatrixSession(t, backend, runtime, opts)
 				listings[opts] = mcpToolMatrixToolNames(t, session)
@@ -363,7 +350,34 @@ func mcpToolMatrixProfiles(t *testing.T, runtime string) (map[mcpServerOptions]m
 	return listings, union
 }
 
+func mcpToolMatrixIsolate(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"HOME", "USERPROFILE", "WITSELF_HOME", "DSH_HOME"} {
+		t.Setenv(name, t.TempDir())
+	}
+	t.Cleanup(func() { mcpToolMatrixHomeFiles(t) })
+	connectionRouteTestLocator(t, func(context.Context, string, string) (string, string, error) {
+		t.Error("MCP tools/list attempted directory discovery")
+		return "", "", errors.New("directory discovery denied")
+	})
+	transport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	http.DefaultTransport = mcpToolMatrixRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("MCP tools/list attempted an HTTP request")
+		return nil, errors.New("HTTP request denied")
+	})
+}
+
 func mcpToolMatrixToolNames(t *testing.T, session *mcp.ClientSession) map[string]bool {
+	t.Helper()
+	names, err := mcpToolMatrixList(t, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+func mcpToolMatrixList(t *testing.T, session *mcp.ClientSession) (map[string]bool, error) {
 	t.Helper()
 	names := make(map[string]bool)
 	params := &mcp.ListToolsParams{}
@@ -371,7 +385,7 @@ func mcpToolMatrixToolNames(t *testing.T, session *mcp.ClientSession) map[string
 	for {
 		page, err := session.ListTools(t.Context(), params)
 		if err != nil {
-			t.Fatal("list MCP profile tools")
+			return nil, errors.New("list MCP profile tools")
 		}
 		for _, tool := range page.Tools {
 			if names[tool.Name] {
@@ -391,25 +405,36 @@ func mcpToolMatrixToolNames(t *testing.T, session *mcp.ClientSession) map[string
 	if len(names) == 0 {
 		t.Fatal("MCP profile listed no tools")
 	}
-	return names
+	return names, nil
 }
 
 func mcpToolMatrixSession(t *testing.T, backend configuredMCPBackend, runtime string, opts mcpServerOptions) *mcp.ClientSession {
 	t.Helper()
 	server := newWitselfMCPServerForRuntimeOptions(backend, runtime, opts)
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	session, err := mcpToolMatrixConnect(t, server, clientTransport, serverTransport,
+		func(_ string, closeSession func() error) { _ = closeSession() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+func mcpToolMatrixConnect(t *testing.T, server *mcp.Server, clientTransport, serverTransport mcp.Transport,
+	closeSession func(side string, closeFunc func() error)) (*mcp.ClientSession, error) {
+	t.Helper()
 	ctx := t.Context()
 	serverSession, err := server.Connect(ctx, serverTransport, nil)
 	if err != nil {
-		t.Fatal("connect MCP matrix server")
+		return nil, errors.New("connect MCP matrix server")
 	}
-	t.Cleanup(func() { _ = serverSession.Close() })
+	t.Cleanup(func() { closeSession("server", serverSession.Close) })
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "tenant-matrix", Version: "1"}, nil).Connect(ctx, clientTransport, nil)
 	if err != nil {
-		t.Fatal("connect MCP matrix client")
+		return nil, errors.New("connect MCP matrix client")
 	}
-	t.Cleanup(func() { _ = session.Close() })
-	return session
+	t.Cleanup(func() { closeSession("client", session.Close) })
+	return session, nil
 }
 
 func mcpToolMatrixIdentityRoute(pattern string) bool {
