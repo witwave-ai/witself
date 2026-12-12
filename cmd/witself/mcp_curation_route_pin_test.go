@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"net"
 	"net/http"
@@ -108,6 +110,69 @@ func TestMCPCurationRoutePin(t *testing.T) {
 		fixture.requirePreflight(t, backend, "explicit endpoint", 1, 0, 0)
 	})
 
+	t.Run("account_unavailable", func(t *testing.T) {
+		fixture := newCurationRouteFixture(t)
+		fixture.setRoute(t, 0)
+		backend := fixture.start(t)
+		t.Setenv("WITSELF_HOME", t.TempDir())
+
+		_, _, want := local.ResolveAccount(fixture.cfg.Account)
+		if want == nil {
+			t.Fatal("expected lookup to fail in the empty home")
+		}
+		_, err := backend.GetMemoryCurationPreflight(t.Context())
+		if !reflect.DeepEqual(err, want) || errors.Is(err, errMCPCurationRouteChanged) {
+			t.Error("account unavailable: expected the original lookup error")
+		}
+		fixture.requireRequests(t, "account unavailable", 0, 0, 0)
+	})
+
+	t.Run("file_only", func(t *testing.T) {
+		fixture := newCurationRouteFixture(t)
+		fixture.setRoute(t, 0)
+		path, err := local.AgentTokenPath(fixture.cfg.Account, fixture.cfg.Realm, fixture.cfg.Agent)
+		if err != nil {
+			t.Fatal("could not resolve the fixture credential file")
+		}
+		fixture.cfg.TokenFile = path
+		backend := fixture.start(t)
+		if backend.routeSnapshot || backend.route != nil {
+			t.Error("file only: unexpected route snapshot")
+		}
+		const want = "--token-file needs --endpoint (or use --account/--agent to resolve managed credentials)"
+		_, err = backend.GetMemoryCurationPreflight(t.Context())
+		if err == nil || err.Error() != want {
+			t.Error("file only: expected the existing missing endpoint error")
+		}
+		fixture.requireRequests(t, "file only", 0, 0, 0)
+	})
+
+	t.Run("shared_connection", func(t *testing.T) {
+		for _, row := range []struct {
+			name      string
+			directory int32
+		}{
+			{name: "local"},
+			{name: "hosted", directory: 1},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				fixture := newCurationRouteFixture(t)
+				if row.directory == 0 {
+					fixture.setRoute(t, 0)
+				}
+				backend := fixture.start(t)
+				fixture.setRoute(t, 1)
+				conn, err := backend.connectRoute(t.Context())
+				if err != nil {
+					t.Error("shared connection: expected a connection")
+				} else if _, err := client.GetMemoryCurationPreflight(t.Context(), conn.Endpoint, conn.Token); err != nil {
+					t.Error("shared connection: expected successful preflight")
+				}
+				fixture.requireRequests(t, "shared connection", 1, 0, row.directory)
+			})
+		}
+	})
+
 	t.Run("every_operation", func(t *testing.T) {
 		fixture := newCurationRouteFixture(t)
 		fixture.setRoute(t, 0)
@@ -188,10 +253,145 @@ func TestMCPCurationRoutePin(t *testing.T) {
 	})
 
 	t.Run("one_choice", testMCPCurationSharedConnection)
+	t.Run("connection_boundary", testMCPCurationConnectionBoundary)
 }
 
 func curationOperationError[T any](_ T, err error) error {
 	return err
+}
+
+// The boundary check and the shared connection probes are separate. No committed
+// test writes the route between the comparison and the connection in one call.
+func testMCPCurationConnectionBoundary(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "mcp_memory_curation.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal("could not parse the curation source")
+	}
+	for _, decl := range file.Decls {
+		method, ok := decl.(*ast.FuncDecl)
+		if ok && method.Name.Name == "curationConnection" && method.Recv != nil {
+			checkMCPCurationConnectionBody(t, method)
+			return
+		}
+	}
+	t.Fatal("curation connection method is missing")
+}
+
+func checkMCPCurationConnectionBody(t *testing.T, method *ast.FuncDecl) {
+	fields := method.Recv.List
+	if method.Body == nil || len(fields) != 1 || len(fields[0].Names) != 1 || fields[0].Names[0].Name != "b" {
+		t.Fatal("curation connection: expected a named receiver matching the statement contract")
+	}
+	receiver := fields[0].Names[0].Name
+	checkMCPCurationReceiverWrites(t, method.Body, receiver)
+
+	statements := method.Body.List
+	comparison, preflight := -1, -1
+	for i, stmt := range statements {
+		switch stmt := stmt.(type) {
+		case *ast.IfStmt:
+			if curationSelector(stmt.Cond, receiver, "routeSnapshot") {
+				if comparison != -1 || !curationComparisonEndsGuard(stmt) {
+					t.Fatal("curation connection: route comparison must end the snapshot guard")
+				}
+				comparison = i
+			}
+		case *ast.AssignStmt:
+			if len(stmt.Rhs) == 1 {
+				if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok && curationSelector(call.Fun, "client", "GetMemoryCurationPreflight") {
+					if preflight != -1 {
+						t.Fatal("curation connection: expected one preflight statement")
+					}
+					preflight = i
+				}
+			}
+		}
+	}
+	if comparison == -1 || preflight <= comparison {
+		t.Fatal("curation connection: expected snapshot comparison before preflight")
+	}
+
+	var printed bytes.Buffer
+	// An empty file set erases original layout. Comments were omitted at parse time.
+	positions := token.NewFileSet()
+	for _, stmt := range statements[comparison+1 : preflight] {
+		if err := printer.Fprint(&printed, positions, stmt); err != nil {
+			t.Fatal("could not print a curation connection statement")
+		}
+		printed.WriteByte('\n')
+	}
+	const want = `conn, err := b.connectRoute(ctx)
+if err != nil {
+	return agentConnection{}, client.MemoryCurationPreflight{}, err
+}
+`
+	if printed.String() != want {
+		t.Error("curation connection: expected only the receiver connection and its immediate error guard before preflight")
+	}
+}
+
+func curationComparisonEndsGuard(snapshot *ast.IfStmt) bool {
+	last := len(snapshot.Body.List) - 1
+	if last < 0 || snapshot.Else != nil {
+		return false
+	}
+	comparison, ok := snapshot.Body.List[last].(*ast.IfStmt)
+	if !ok || comparison.Else != nil || len(comparison.Body.List) != 1 {
+		return false
+	}
+	result, ok := comparison.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(result.Results) != 3 {
+		return false
+	}
+	refusal, ok := result.Results[2].(*ast.Ident)
+	return ok && refusal.Name == "errMCPCurationRouteChanged"
+}
+
+func curationSelector(expr ast.Expr, base, field string) bool {
+	selector, ok := expr.(*ast.SelectorExpr)
+	if !ok || selector.Sel.Name != field {
+		return false
+	}
+	ident, ok := selector.X.(*ast.Ident)
+	return ok && ident.Name == base
+}
+
+func checkMCPCurationReceiverWrites(t *testing.T, body *ast.BlockStmt, receiver string) {
+	for node := range ast.Preorder(body) {
+		var targets []ast.Expr
+		switch node := node.(type) {
+		case *ast.AssignStmt:
+			targets = node.Lhs
+		case *ast.IncDecStmt:
+			targets = []ast.Expr{node.X}
+		case *ast.RangeStmt:
+			targets = []ast.Expr{node.Key, node.Value}
+		case *ast.UnaryExpr:
+			if node.Op == token.AND && curationReceiverTarget(node.X, receiver) {
+				t.Error("curation connection: the receiver or its fields must not be addressed")
+			}
+		}
+		for _, target := range targets {
+			if curationReceiverTarget(target, receiver) {
+				t.Error("curation connection: the receiver or its fields must not be assigned")
+			}
+		}
+	}
+}
+
+func curationReceiverTarget(expr ast.Expr, receiver string) bool {
+	switch expr := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return expr.Name == receiver
+	case *ast.SelectorExpr:
+		return curationReceiverTarget(expr.X, receiver)
+	case *ast.IndexExpr:
+		return curationReceiverTarget(expr.X, receiver)
+	case *ast.StarExpr:
+		return curationReceiverTarget(expr.X, receiver)
+	default:
+		return false
+	}
 }
 
 func testMCPCurationSharedConnection(t *testing.T) {
