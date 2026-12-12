@@ -122,7 +122,7 @@ func TestStandaloneCLIOperations(t *testing.T) {
 				t.Fatalf("independent child assignments: %v", err)
 			}
 		})
-		t.Run("joined", func(t *testing.T) {
+		joinedGroups := func(t *testing.T) map[string]string {
 			joined := make(map[string]string)
 			for _, item := range healthy(t) {
 				if _, ok := joined[item.Key]; ok {
@@ -130,6 +130,10 @@ func TestStandaloneCLIOperations(t *testing.T) {
 				}
 				joined[item.Key] = cliJoinedGroup(item)
 			}
+			return joined
+		}
+		t.Run("joined", func(t *testing.T) {
+			joined := joinedGroups(t)
 			if err := cliCheckChildGroups(joined); err != nil {
 				t.Fatalf("joined child bindings: %v", err)
 			}
@@ -150,6 +154,105 @@ func TestStandaloneCLIOperations(t *testing.T) {
 				}
 				if err := cliCheckChildGroups(edited); err == nil || err.Error() != row.want {
 					t.Fatalf("child binding comparison: got %v, want %q", err, row.want)
+				}
+			})
+		}
+		checkCases := func(t *testing.T, base map[string]string) {
+			const sealed = "Vault/sealed data"
+			const auxiliary = "owner-question U06"
+			const local = "Local status"
+			for _, row := range []struct {
+				name, key, group, want string
+			}{
+				{"missing-parent", "password", "", `missing CLI key "password"`},
+				{"missing-child", "secret search", "", `missing CLI key "secret search"`},
+				{"missing-last", "token revoke", "", `missing CLI key "token revoke"`},
+				{"records-to-auxiliary", "secret search", auxiliary, `CLI key "secret search" bound "owner-question U06", want "Vault/sealed data"`},
+				{"records-to-local", "secret search", local, `CLI key "secret search" bound "Local status", want "Vault/sealed data"`},
+				{"generator-to-sealed", "password generate", sealed, `CLI key "password generate" bound "Vault/sealed data", want "owner-question U06"`},
+				{"generator-to-local", "password generate", local, `CLI key "password generate" bound "Local status", want "owner-question U06"`},
+				{"issuer-to-sealed", "token revoke", sealed, `CLI key "token revoke" bound "Vault/sealed data", want "owner-question U06"`},
+				{"issuer-to-local", "token revoke", local, `CLI key "token revoke" bound "Local status", want "owner-question U06"`},
+				{"extra-sibling", "secret preview", sealed, `unexpected CLI key "secret preview"`},
+				{"extra-direct-child", "token preview", auxiliary, `unexpected CLI key "token preview"`},
+				{"extra-deeper", "secret list preview", sealed, `unexpected CLI key "secret list preview"`},
+				{"extra-deeper-auxiliary", "token revoke preview", auxiliary, `unexpected CLI key "token revoke preview"`},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					edited := maps.Clone(base)
+					if row.group == "" {
+						delete(edited, row.key)
+					} else {
+						edited[row.key] = row.group
+					}
+					if err := cliCheckChildGroups(edited); err == nil || err.Error() != row.want {
+						t.Fatalf("child binding comparison: got %v, want %q", err, row.want)
+					}
+				})
+			}
+		}
+		t.Run("assignments-cases", func(t *testing.T) {
+			checkCases(t, groups)
+		})
+		t.Run("joined-cases", func(t *testing.T) {
+			checkCases(t, joinedGroups(t))
+		})
+	})
+	t.Run("edit-source-bytes", func(t *testing.T) {
+		const file = "edit-sample.go"
+		const other = "edit-other.go"
+		const otherSource = "package other\r\n\r\n"
+		const old = "func old() {\n\toldCall()\n}\n"
+		const replacement = "func changed() {\n\tfirst()\n\tsecond()\n}\n"
+		for _, style := range []struct {
+			name, source, substituted, removed string
+		}{
+			{
+				name:        "LF",
+				source:      "package sample\n\nfunc old() {\n\toldCall()\n}\n\nfunc tail() {\n\ttailCall()\n}\n",
+				substituted: "package sample\n\nfunc changed() {\n\tfirst()\n\tsecond()\n}\n\nfunc tail() {\n\ttailCall()\n}\n",
+				removed:     "package sample\n\n\nfunc tail() {\n\ttailCall()\n}\n",
+			},
+			{
+				name:        "CRLF",
+				source:      "package sample\r\n\r\nfunc old() {\r\n\toldCall()\r\n}\r\n\r\nfunc tail() {\r\n\ttailCall()\r\n}\r\n",
+				substituted: "package sample\r\n\r\nfunc changed() {\r\n\tfirst()\r\n\tsecond()\r\n}\r\n\r\nfunc tail() {\r\n\ttailCall()\r\n}\r\n",
+				removed:     "package sample\r\n\r\n\r\nfunc tail() {\r\n\ttailCall()\r\n}\r\n",
+			},
+		} {
+			t.Run(style.name, func(t *testing.T) {
+				originalRead := read
+				t.Cleanup(func() { read = originalRead })
+				read = func(path string) ([]byte, error) {
+					switch path {
+					case file:
+						return []byte(style.source), nil
+					case other:
+						return []byte(otherSource), nil
+					default:
+						return originalRead(path)
+					}
+				}
+				for _, row := range []struct {
+					name, replacement, want string
+				}{
+					{"substitution", replacement, style.substituted},
+					{"removal", "", style.removed},
+				} {
+					t.Run(row.name, func(t *testing.T) {
+						input, line := editSource(t, file, old, row.replacement)
+						if line != 3 {
+							t.Errorf("source edit anchor line: got %d, want 3", line)
+						}
+						got, err := input(file)
+						if err != nil || string(got) != row.want {
+							t.Errorf("source edit bytes: got %q with %v, want %q", got, err, row.want)
+						}
+						unrelated, err := input(other)
+						if err != nil || string(unrelated) != otherSource {
+							t.Errorf("unrelated source bytes: got %q with %v, want %q", unrelated, err, otherSource)
+						}
+					})
 				}
 			})
 		}
@@ -373,7 +476,7 @@ type cliReporter interface {
 	Fatalf(string, ...any)
 }
 
-func cliAssignmentGroups(t *testing.T, data []byte) map[string]string {
+func cliAssignmentGroups(t cliReporter, data []byte) map[string]string {
 	t.Helper()
 	groups := make(map[string]string)
 	var group string
@@ -465,6 +568,28 @@ func (*cliRecording) Helper()                             {}
 func (r *cliRecording) Fatalf(format string, args ...any) { r.failure = fmt.Sprintf(format, args...) }
 
 func TestStandaloneCLIHelperWitnesses(t *testing.T) {
+	t.Run("assignment-rows", func(t *testing.T) {
+		const header = "[Vault/sealed data]\n"
+		for _, row := range []struct {
+			name, rows, want string
+		}{
+			{"distinct", "secret list\nsecret search\n", ""},
+			{"repeated", "secret search\nsecret search\n", `repeated independent CLI assignment "secret search"`},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				var recorded cliRecording
+				groups := cliAssignmentGroups(&recorded, []byte(header+row.rows))
+				if recorded.failure != row.want {
+					t.Fatalf("independent assignment diagnostic: got %q, want %q", recorded.failure, row.want)
+				}
+				if row.want == "" && !maps.Equal(groups, map[string]string{
+					"secret list": "Vault/sealed data", "secret search": "Vault/sealed data",
+				}) {
+					t.Errorf("independent assignment groups: got %v, want both distinct rows in Vault/sealed data", groups)
+				}
+			})
+		}
+	})
 	var got cliRecording
 	for _, source := range []string{"unmatched", "hit\nhit"} {
 		got.failure = ""

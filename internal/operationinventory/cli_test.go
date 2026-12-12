@@ -199,12 +199,23 @@ func TestStandaloneCLIDeclarations(t *testing.T) {
 		})
 	}
 	t.Run("read_error", func(t *testing.T) {
-		want := fmt.Errorf("CLI source unavailable")
-		read := func(string) ([]byte, error) { return []byte("package main"), want }
-		_, viewErr := CLIVerbs(read)
-		_, scanErr := CLIDispatchers(read, []string{file})
-		if viewErr != want || scanErr != want {
-			t.Fatalf("CLI read error: got %v and %v, want %v", viewErr, scanErr, want)
+		for _, row := range []struct {
+			name string
+			data []byte
+		}{
+			{"nil", nil},
+			{"empty", []byte{}},
+			{"partial", []byte("package main")},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				want := fmt.Errorf("CLI source unavailable")
+				read := func(string) ([]byte, error) { return row.data, want }
+				_, viewErr := CLIVerbs(read)
+				_, scanErr := CLIDispatchers(read, []string{file})
+				if viewErr != want || scanErr != want {
+					t.Fatalf("CLI read error: got %v and %v, want %v", viewErr, scanErr, want)
+				}
+			})
 		}
 	})
 	t.Run("parse_error", func(t *testing.T) {
