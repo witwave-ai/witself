@@ -94,17 +94,13 @@ test('gate and CI main Go tests use the same instrumentation flags', () => {
   }
 });
 
-// STORE-TIME-2G (ruling T118): CI's store step runs the store package's tests
-// on two workers through the allocator, pinned command line by command line;
-// release's store step stays at one worker and calls no allocator (T106).
-// Both keep the runner, the converter, the ledger and the coverage upload.
+// CI's store step pins the two-worker recipe that release also uses.
 const storeLedger = '${{ runner.temp }}/go-test-store-ledger.txt';
 const storeCoverage = '${{ runner.temp }}/go-coverage-store.out';
 const storeLedgerCheck = 'bash scripts/check-store-ledger.sh "$WITSELF_STORE_TEST_LEDGER"';
 const storeCover = 'go tool cover -func="$RUNNER_TEMP/go-coverage-store.out"';
 const storeRunnerBuild = 'go build -o "$RUNNER_TEMP/storetest" ./internal/tools/storetest';
 const storeAllocatorBuild = 'if ! go build -o "$RUNNER_TEMP/storealloc" ./internal/tools/storealloc >/dev/null 2>&1; then';
-const releaseStoreRunner = String.raw` -exec "\"$RUNNER_TEMP/storetest\" -converter \"$converter\""`;
 const ciStoreFlags = ['-race', '-shuffle=on', '-timeout=60m', '-covermode=atomic'];
 const ciStoreProfile = '-coverprofile="$RUNNER_TEMP/go-coverage-store.out"';
 const ciStoreDirectory = 'allocation_dir="$(mktemp -d "$RUNNER_TEMP/store-allocation.XXXXXX")" || exit $?';
@@ -170,10 +166,7 @@ const storeText = {
   lines: `${ciStore} runs exactly the builds, the converter's resolution, create, the tests, drop, the tests' status, the ledger check and the coverage summary`,
   env: `${ciStore} keeps its environment`,
   steps: 'ci.yml go-store: steps are checkout, Go, Node, the store tests, the three memory steps and the upload',
-  releaseAllocator: `${releaseStore} calls no allocator: release stays at one worker`,
-  releaseWorkers: `${releaseStore} gives the store runner no worker count and no allocation`,
-  releaseRunner: `${releaseStore} calls the built runner with the resolved converter only`,
-  releaseLedger: `${releaseStore} checks the store ledger right after the tests`,
+  releaseParity: `${releaseStore} must match CI's test store step`,
   selfTest: 'ci.yml runs the store step\'s self-test once, in helm-full',
   selfTestRuns: 'ci.yml: the store step\'s self-test cannot be skipped or ignore a failure',
 };
@@ -269,20 +262,23 @@ function assertCIStoreStep(ci) {
     'Upload Go store coverage'], storeText.steps);
 }
 
-function assertReleaseStoreStep(release) {
-  const {step} = storeTestStep({'release.yml': release}, 'release.yml');
-  const run = step.run ?? '';
-  assert(!run.includes('storealloc'), storeText.releaseAllocator);
-  assert(!/(?:^|\s)-(?:workers|allocation)\b/.test(run), storeText.releaseWorkers);
-  const lines = commandLines(run);
-  const testIndex = lines.findIndex(line => line.startsWith('go test ./internal/store/... '));
-  assert(lines[testIndex]?.includes(releaseStoreRunner), storeText.releaseRunner);
-  assert.equal(lines[testIndex + 1], storeLedgerCheck, storeText.releaseLedger);
+function assertReleaseStoreStep(sources) {
+  const {step: ci} = storeTestStep(sources, 'ci.yml');
+  const {step: release} = storeTestStep(sources, 'release.yml');
+  const lines = ci.run.split('\n');
+  const setup = ciStoreLines.slice(0, ciStoreLines.indexOf(ciStoreDirectory));
+  // The citation sits in a standalone comment after the complete setup commands.
+  const prefix = lines.slice(0, setup.length).map(line => line.replace(/^[ \t]+/, ''));
+  if (JSON.stringify(prefix) === JSON.stringify(setup)) {
+    lines[setup.length] = lines[setup.length].replace(/^# Two workers \(ruling [A-Z]\d+\): the allocator creates the second$/,
+      '# Two workers: the allocator creates the second');
+  }
+  assert(JSON.stringify(release) === JSON.stringify({...ci, run: lines.join('\n')}), storeText.releaseParity);
 }
 
 function assertStoreSteps(sources) {
   assertCIStoreStep(sources['ci.yml']);
-  assertReleaseStoreStep(sources['release.yml']);
+  assertReleaseStoreStep(sources);
   // scripts/test-ci-store-step.sh runs the step's own text with stand-ins.
   const selfTests = Object.entries(sources['ci.yml'].jobs).flatMap(([job, {steps = []}]) =>
     steps.filter(step => step.run === storeStepSelfTest).map(step => ({job, step})));
@@ -317,8 +313,6 @@ test('CI and release store tests require accounting and keep store out of the no
     const selection = file === 'release.yml' ? releaseNonStoreSelection : goRestSelection('rest');
     assert.ok(rest?.run.includes(selection), `${file} go-rest must exclude the store package`);
   }
-  // Where they differ, they differ as intended (T118): CI runs two workers
-  // through the allocator, release one worker without it.
   assertStoreSteps(workflows);
   const helper = readFileSync(join(root, 'scripts/ci-go-rest-packages.sh'), 'utf8').replace(/\r\n/g, '\n');
   assert.equal(helper.match(/^readonly store_rule='([^']*)'$/m)?.[1], /grep -vE '([^']*)'/.exec(releaseNonStoreSelection)[1],
@@ -2700,8 +2694,8 @@ const mutations = [
     const step = data['release.yml'].jobs['go-rest'].steps.find(step => step.name === 'test non-store');
     step.run = step.run.replace(releaseNonStoreSelection, goRestSelection('rest'));
   }, /^release\.yml go-rest selects the non-store packages inline/],
-  // STORE-TIME-2G (ruling T118): CI's store step on two workers through the
-  // allocator, release's on one without it.
+  // CI and release both run the store tests with two workers.
+  // The allocator creates the second worker's database before the tests run.
   ['store step loses create', data => { spliceStoreRunLines(data, ciStoreCreate, 1, []); }, storeRejection(storeText.oneCreate)],
   ['store step calls create after go test', data => { moveStoreRunLines(data, ciStoreCreate, 1, '|| test_status=$?'); },
     storeRejection(storeText.createBeforeTests)],
@@ -2773,11 +2767,16 @@ const mutations = [
     const steps = data['ci.yml'].jobs['go-store'].steps;
     steps.splice(steps.findIndex(step => step.name === 'test store') + 1, 0, {name: 'drop leftover databases', run: 'true'});
   }, storeRejection(storeText.steps)],
-  ['release store step calls the allocator', data => {
-    editStoreRun(data, 'release.yml', 'go test ./internal/store/... \\\n',
-      'go build -o "$RUNNER_TEMP/storealloc" ./internal/tools/storealloc >/dev/null 2>&1 || exit 1\n' +
-      '"$RUNNER_TEMP/storealloc" create -dir "$RUNNER_TEMP" -workers 1 || exit $?\ngo test ./internal/store/... \\\n');
-  }, storeRejection(storeText.releaseAllocator)],
+  ['release store timeout back to 45m', data => {
+    editStoreRun(data, 'release.yml', '-timeout=60m', '-timeout=45m');
+  }, storeRejection(storeText.releaseParity)],
+  ['release store runner loses its worker count', data => {
+    editStoreRun(data, 'release.yml', ' -workers 2 -allocation ', ' -allocation ');
+  }, storeRejection(storeText.releaseParity)],
+  ['release store step loses the allocation drop block', data => {
+    const [open, message, status, close] = ciStoreDrop;
+    editStoreRun(data, 'release.yml', `${open}\n  ${message}\n  ${status}\n${close}\n`, '');
+  }, storeRejection(storeText.releaseParity)],
   ['store step self-test leaves CI', data => {
     const job = data['ci.yml'].jobs['helm-full'];
     job.steps = job.steps.filter(step => step.run !== storeStepSelfTest);
@@ -2785,9 +2784,12 @@ const mutations = [
   ['store step self-test skipped', data => {
     data['ci.yml'].jobs['helm-full'].steps.find(step => step.run === storeStepSelfTest).if = 'false';
   }, storeRejection(storeText.selfTestRuns)],
-  ['release store runner given a worker count', data => {
-    editStoreRun(data, 'release.yml', String.raw`-converter \"$converter\""`, String.raw`-converter \"$converter\" -workers 2"`);
-  }, storeRejection(storeText.releaseWorkers)],
+  ['release store step gains an extra command', data => {
+    editStoreRun(data, 'release.yml', storeLedgerCheck, `echo 'extra store output'\n${storeLedgerCheck}`);
+  }, storeRejection(storeText.releaseParity)],
+  ['release store runner uses 64 workers', data => {
+    editStoreRun(data, 'release.yml', ' -workers 2 -allocation ', ' -workers 64 -allocation ');
+  }, storeRejection(storeText.releaseParity)],
   ['main pushes share a cancellation or queue group', data => { data['ci.yml'].concurrency.group = 'ci-${{ github.ref }}'; }],
   ['concurrency cancellation disabled', data => { data['ci.yml'].concurrency['cancel-in-progress'] = false; }],
   ['missing Go application dependency', data => { data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'go-store'); }],
