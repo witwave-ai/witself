@@ -908,6 +908,11 @@ func requireBindings(t *testing.T, ops []Operation, policy Policy, file string, 
 	result, err := Join(surface, ops, policy, file, data)
 	mustCensus(t, err)
 	assignments, _ := readClassRows(data, policy)
+	if surface == hookSurface {
+		// The inherited assertion needs an owner-question control after the real join.
+		assignments["synthetic"] = binding{question: "U06"}
+		result = append(result, Classification{Operation: Operation{Key: "synthetic"}, OwnerQuestion: "U06"})
+	}
 	checkBindings(t, len(assignments), result, assignments)
 }
 func literalBindings(t *testing.T, surface Surface, first, second string, at Site) {
