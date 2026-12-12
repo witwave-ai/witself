@@ -117,7 +117,7 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 			t.Fatal("relative root accepted an absolute registration site")
 		}
 	})
-	t.Run("unclassified", func(t *testing.T) {
+	checkUnclassified := func(t *testing.T, input httpInput, policy Policy) {
 		single := exampleKey(t, input, 1)
 		if single == "" {
 			return
@@ -140,7 +140,8 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 		first, second := ops[i].Sites[0], ops[i].Sites[1]
 		_, err = Join(HTTP, ops, policy, httpClasses, editLine(t, input.classes, double+"\t2", ""))
 		expectFailure(t, "unclassified registration with two sites", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d\nalso registered at %s:%d", double, first.File, first.Line, second.File, second.Line), err)
-	})
+	}
+	t.Run("unclassified", func(t *testing.T) { checkUnclassified(t, input, policy) })
 	t.Run("stale", func(t *testing.T) {
 		_, rows := readClassRows(input.classes, policy)
 		if len(rows) == 0 {
@@ -156,7 +157,7 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 			})
 		}
 	})
-	t.Run("movement", func(t *testing.T) {
+	checkMovement := func(t *testing.T, input httpInput, policy Policy) {
 		single := exampleKey(t, input, 1)
 		if single == "" {
 			return
@@ -171,7 +172,8 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 		site := ops[i].Sites[0]
 		_, err = Join(HTTP, ops, policy, httpClasses, classes)
 		expectFailure(t, "moved registration diagnostic", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d", single, site.File, site.Line), err)
-	})
+	}
+	t.Run("movement", func(t *testing.T) { checkMovement(t, input, policy) })
 	t.Run("ambiguous", func(t *testing.T) {
 		policy := Policy{Clauses: []Clause{{Family: "First"}, {Family: "Second"}}}
 		for _, leaf := range []struct{ name, classes string }{
@@ -184,7 +186,7 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 			})
 		}
 	})
-	t.Run("conditional-sites", func(t *testing.T) {
+	checkConditionalSites := func(t *testing.T, input httpInput, policy Policy) {
 		siteCount := func(assertion, key string, sites []Site, declared int) {
 			t.Helper()
 			ops, i := copyOperation(t, input, key)
@@ -209,7 +211,21 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 		siteCount("far from the declared count", double, append(slices.Clone(declared), slices.Repeat([]Site{extra}, 7)...), 2)
 		ops, i = copyOperation(t, input, single)
 		siteCount("second site on a key without a count", single, append(ops[i].Sites, extra), 1)
-		checkConflictingListeners(t)
+	}
+	t.Run("conditional-sites", func(t *testing.T) { checkConditionalSites(t, input, policy) })
+	t.Run("conflicting-listeners", checkConflictingListeners)
+	t.Run("literal-site-examples", func(t *testing.T) {
+		fixture := httpInput{
+			classes: []byte("[Example]\nGET /single\nGET /double\t2"),
+			operations: []Operation{
+				{Key: "GET /single", Sites: []Site{{File: "first.go", Line: 4}}},
+				{Key: "GET /double", Sites: []Site{{File: "first.go", Line: 6}, {File: "second.go", Line: 9}}},
+			},
+		}
+		policy := Policy{Clauses: []Clause{{Family: "Example"}}}
+		checkUnclassified(t, fixture, policy)
+		checkMovement(t, fixture, policy)
+		checkConditionalSites(t, fixture, policy)
 	})
 }
 
@@ -245,17 +261,30 @@ func readClassRows(data []byte, policy Policy) (map[string]binding, []string) {
 
 func checkBindings(t censusReporter, count int, result []Classification, assignments map[string]binding) {
 	t.Helper()
-	if len(result) == 0 || len(result) != count {
-		t.Fatalf("census classified %d operations, want %d and at least one", len(result), count)
-	}
+	seen := make(map[string]bool)
 	var ordinary, open bool
 	for _, got := range result {
+		if seen[got.Key] {
+			t.Fatalf("repeated result key %q", got.Key)
+		}
 		want, ok := assignments[got.Key]
-		if !ok || got.Clause != want.clause || got.OwnerQuestion != want.question {
+		if !ok {
+			t.Fatalf("unexpected result key %q", got.Key)
+		}
+		if got.Clause != want.clause || got.OwnerQuestion != want.question {
 			t.Fatalf("bound policy clause or owner question for %q: got %+v and %q, want %+v and %q", got.Key, got.Clause, got.OwnerQuestion, want.clause, want.question)
 		}
+		seen[got.Key] = true
 		ordinary = ordinary || want.clause.Family != ""
 		open = open || want.question != ""
+	}
+	for key := range assignments {
+		if !seen[key] {
+			t.Fatalf("missing result key %q", key)
+		}
+	}
+	if len(result) == 0 || len(result) != count {
+		t.Fatalf("census classified %d operations, want %d and at least one", len(result), count)
 	}
 	if !ordinary || !open {
 		t.Fatalf("fixture needs assignments bound to a policy clause and an owner question")

@@ -3,6 +3,7 @@ package operationinventory
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"runtime"
 	"testing"
@@ -15,6 +16,12 @@ type censusRecording struct {
 
 func (r censusRecording) matches(want censusRecording) bool {
 	return reflect.DeepEqual(r.fatal, want.fatal) && reflect.DeepEqual(r.value, want.value)
+}
+
+func expectRecordingsDiffer(t censusReporter, first, second censusRecording, message string) {
+	if first.matches(second) {
+		t.Fatalf("%s", message)
+	}
 }
 
 func (*censusRecording) Helper() {}
@@ -49,6 +56,25 @@ func TestCensusHelpers(t *testing.T) {
 	if (censusRecording{fatal: []string{"wrong"}}).matches(censusRecording{}) || (censusRecording{value: "wrong"}).matches(censusRecording{}) {
 		t.Fatal("reporter comparison accepted a wrong fatal text or return value")
 	}
+	lineRecording := func(data []byte, line string) censusRecording {
+		return recordCensus(func(r censusReporter) any { return lineOf(r, data, line) })
+	}
+	check("recording_equal", func(r censusReporter) {
+		expectRecordingsDiffer(r, censusRecording{}, censusRecording{}, "equal recordings matched")
+	}, "equal recordings matched")
+	lineData := []byte("one\ntwo")
+	t.Run("recording_messages", func(t *testing.T) {
+		expectRecordingsDiffer(t, lineRecording(lineData, "red"), lineRecording(lineData, "tan"), "different fatal messages matched")
+	})
+	t.Run("recording_values", func(t *testing.T) {
+		expectRecordingsDiffer(t, lineRecording(lineData, "one"), lineRecording(lineData, "two"), "line one matched line two")
+	})
+	assert("first_ordinary_group", func(censusReporter) any {
+		return firstOrdinaryGroup([]byte("# heading\r\n[owner-question U08]\r\n[Example]\r\n[Other]"))
+	}, "[Example]")
+	assert("last_line_ordinary_group", func(censusReporter) any {
+		return firstOrdinaryGroup([]byte("[owner-question U08]\n[Example]"))
+	}, "[Example]")
 	failure := &Error{Kind: "m", message: "middle"}
 	check("failure_matches", func(r censusReporter) { expectFailure(r, "check", "middle", failure) })
 	check("failure_wrong_type", func(r censusReporter) { expectFailure(r, "check", "middle", errors.New("middle")) }, `check: got middle, want "middle"`)
@@ -97,18 +123,58 @@ func TestCensusHelpers(t *testing.T) {
 	clause := Clause{Family: "Example", Disposition: "proposed supported", Line: 4}
 	bindings := map[string]binding{key: {clause: clause}, "GET /question": {question: "U08"}}
 	ordinary, open := Classification{Key: key, Clause: clause}, Classification{Key: "GET /question", OwnerQuestion: "U08"}
-	check("bindings_match", func(r censusReporter) { checkBindings(r, 2, []Classification{ordinary, open}, bindings) })
-	check("bindings_empty", func(r censusReporter) { checkBindings(r, 0, nil, bindings) }, "census classified 0 operations, want 0 and at least one")
-	check("bindings_wrong_count", func(r censusReporter) { checkBindings(r, 2, []Classification{ordinary}, bindings) }, "census classified 1 operations, want 2 and at least one")
-	check("bindings_missing_key", func(r censusReporter) { checkBindings(r, 1, []Classification{{Key: "absent"}}, bindings) },
-		`bound policy clause or owner question for "absent": got {Family: Disposition: Line:0} and "", want {Family: Disposition: Line:0} and ""`)
+	ordinaryOnly := map[string]binding{key: bindings[key]}
+	openOnly := map[string]binding{open.Key: bindings[open.Key]}
+	assert("bindings_match", func(r censusReporter) any {
+		checkBindings(r, 2, []Classification{ordinary, open}, bindings)
+		return bindings
+	}, maps.Clone(bindings))
+	check("bindings_empty", func(r censusReporter) { checkBindings(r, 0, nil, nil) }, "census classified 0 operations, want 0 and at least one")
+	check("bindings_wrong_count", func(r censusReporter) { checkBindings(r, 2, []Classification{ordinary}, ordinaryOnly) }, "census classified 1 operations, want 2 and at least one")
+	check("bindings_foreign_key", func(r censusReporter) {
+		checkBindings(r, 2, []Classification{ordinary, {Key: "GET /foreign", OwnerQuestion: "U08"}}, bindings)
+	}, `unexpected result key "GET /foreign"`)
+	check("bindings_extra_foreign_key", func(r censusReporter) {
+		checkBindings(r, 3, []Classification{ordinary, open, {Key: "GET /foreign"}}, bindings)
+	}, `unexpected result key "GET /foreign"`)
+	check("bindings_missing_key", func(r censusReporter) {
+		_, got, want := literalPolicyBindings(r)
+		checkBindings(r, 2, got[1:], want)
+	}, `missing result key "GET /b"`)
+	check("bindings_repeated_key", func(r censusReporter) {
+		checkBindings(r, 3, []Classification{ordinary, open, ordinary}, bindings)
+	}, `repeated result key "GET /example"`)
+	check("bindings_literal_substitution", func(r censusReporter) {
+		count, got, want := literalPolicyBindings(r)
+		got[0] = got[1]
+		checkBindings(r, count, got, want)
+	}, `repeated result key "GET /a"`)
 	check("bindings_wrong_family", func(r censusReporter) { checkBindings(r, 1, []Classification{{Key: key}}, bindings) },
 		`bound policy clause or owner question for "GET /example": got {Family: Disposition: Line:0} and "", want {Family:Example Disposition:proposed supported Line:4} and ""`)
+	check("bindings_wrong_disposition", func(r censusReporter) {
+		changed := ordinary
+		changed.Clause.Disposition = ""
+		checkBindings(r, 2, []Classification{changed, open}, bindings)
+	}, `bound policy clause or owner question for "GET /example": got {Family:Example Disposition: Line:4} and "", want {Family:Example Disposition:proposed supported Line:4} and ""`)
+	check("bindings_wrong_line", func(r censusReporter) {
+		changed := ordinary
+		changed.Clause.Line++
+		checkBindings(r, 2, []Classification{changed, open}, bindings)
+	}, `bound policy clause or owner question for "GET /example": got {Family:Example Disposition:proposed supported Line:5} and "", want {Family:Example Disposition:proposed supported Line:4} and ""`)
 	check("bindings_wrong_question", func(r censusReporter) { checkBindings(r, 1, []Classification{{Key: open.Key}}, bindings) },
 		`bound policy clause or owner question for "GET /question": got {Family: Disposition: Line:0} and "", want {Family: Disposition: Line:0} and "U08"`)
-	check("bindings_no_question", func(r censusReporter) { checkBindings(r, 1, []Classification{ordinary}, bindings) },
+	check("bindings_other_question", func(r censusReporter) {
+		count, got, want := literalPolicyBindings(r)
+		got[2].OwnerQuestion = "U09"
+		checkBindings(r, count, got, want)
+	}, `bound policy clause or owner question for "GET /q": got {Family: Disposition: Line:0} and "U09", want {Family: Disposition: Line:0} and "U08"`)
+	check("bindings_extra_result", func(r censusReporter) {
+		_, got, want := literalPolicyBindings(r)
+		checkBindings(r, 2, got, want)
+	}, "census classified 3 operations, want 2 and at least one")
+	check("bindings_no_question", func(r censusReporter) { checkBindings(r, 1, []Classification{ordinary}, ordinaryOnly) },
 		"fixture needs assignments bound to a policy clause and an owner question")
-	check("bindings_no_family", func(r censusReporter) { checkBindings(r, 1, []Classification{open}, bindings) },
+	check("bindings_no_family", func(r censusReporter) { checkBindings(r, 1, []Classification{open}, openOnly) },
 		"fixture needs assignments bound to a policy clause and an owner question")
 }
 

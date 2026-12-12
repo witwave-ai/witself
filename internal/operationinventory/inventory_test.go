@@ -51,7 +51,12 @@ func TestJoinRefusals(t *testing.T) {
 }
 
 func TestIndependentPolicyBindings(t *testing.T) {
-	const classes = "# owner-question U08 — pending\n[Alpha]\nGET /a\n[owner-question U08]\nGET /q\n[Beta]\nGET /b"
+	count, got, want := literalPolicyBindings(t)
+	checkBindings(t, count, got, want)
+}
+
+func literalPolicyBindings(t censusReporter) (int, []Classification, map[string]binding) {
+	const classes = "# owner-question U08 — pending\n# owner-question U09 — follow-up\n[Alpha]\nGET /a\n[owner-question U08]\nGET /q\n[Beta]\nGET /b"
 	policy := Policy{Clauses: []Clause{{Family: "Alpha", Disposition: "proposed supported", Line: 4}, {Family: "Beta", Disposition: "proposed blocked", Line: 5}}}
 	ops := []Operation{
 		{Key: "GET /b", Sites: []Site{{File: "example.go", Line: 8}}},
@@ -65,9 +70,9 @@ func TestIndependentPolicyBindings(t *testing.T) {
 	}
 	got, err := Join(HTTP, ops, policy, httpClasses, []byte(classes))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("literal policy bindings: %v", err)
 	}
-	checkBindings(t, len(ops), got, want)
+	return len(ops), got, want
 }
 
 func TestInvalidInventoryInput(t *testing.T) {

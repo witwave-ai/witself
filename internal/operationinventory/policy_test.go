@@ -96,10 +96,19 @@ func checkPolicyRows(t *testing.T, input httpInput) {
 		expectFailure(t, "moved matrix diagnostic", fmt.Sprintf("operation inventory: standalone policy header mismatch at %s:%d", policyPath, header+1), err)
 	})
 	t.Run("unknown", func(t *testing.T) {
-		const group = "[Transcripts and references]"
+		group := firstOrdinaryGroup(input.classes)
 		line := lineOf(t, input.classes, group)
 		edited := editLine(t, input.classes, group, "[Edited standalone clause]")
 		_, err := Join(HTTP, input.operations, policy, httpClasses, edited)
 		expectFailure(t, "unknown assignment clause", fmt.Sprintf("operation inventory: unknown standalone clause \"Edited standalone clause\" in http.classes\ngroup at http.classes:%d", line), err)
 	})
+}
+
+func firstOrdinaryGroup(data []byte) string {
+	for _, line := range fixtureLines(data) {
+		if strings.HasPrefix(line, "[") && !strings.HasPrefix(line, "[owner-question ") {
+			return line
+		}
+	}
+	return ""
 }
