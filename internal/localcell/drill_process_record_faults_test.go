@@ -50,6 +50,13 @@ func drillProcessRebind(t *testing.T, root *os.Root, name string) bool {
 }
 
 func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
+	t.Run("close_observation", func(t *testing.T) {
+		file, err := os.CreateTemp(t.TempDir(), "close-observation")
+		drillAssert(t, err == nil, "close observation could not create the file")
+		drillAssert(t, file.Close() == nil, "close observation could not close the open file")
+		drillAssert(t, errors.Is(file.Close(), os.ErrClosed), "close observation did not report os.ErrClosed for the closed file")
+	})
+
 	arm := drillProcessStep{kind: drillProcessArm, evidence: intent}
 	for _, row := range []struct{ name, failure string }{
 		{"stale_writer", "stale writer accepted"},
@@ -175,8 +182,7 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 					"competing change escaped its reopen stage: "+row.name)
 			}
 			drillAssert(t, s.record == previous && s.recordFile == predecessor, "publication fault adopted a record")
-			_, err = staged.Stat()
-			drillAssert(t, errors.Is(err, os.ErrClosed), "publication fault left the staged writer open")
+			drillAssert(t, errors.Is(staged.Close(), os.ErrClosed), "publication fault left the staged writer open")
 			switch row.name {
 			case "reopen_removed":
 				_, err = s.drill.Lstat(drillRootRecordName)
@@ -464,8 +470,7 @@ func testDrillProcessStagedClose(t *testing.T, intent drillLaunchEvidence) {
 		drillAssert(t, s.record == previous && s.recordFile == predecessor, "staged close failure adopted a record")
 		got, err := drillReadHeldRecord(r.ctx, predecessor)
 		drillAssert(t, err == nil && got == previous, "staged close failure lost the held predecessor")
-		_, err = staged.Stat()
-		drillAssert(t, errors.Is(err, os.ErrClosed), "staged close failure left the writer open")
+		drillAssert(t, errors.Is(staged.Close(), os.ErrClosed), "staged close failure left the writer open")
 		live, err := s.drill.Stat(drillRootRecordName)
 		drillAssert(t, err == nil && os.SameFile(stagedInfo, live) && slices.Equal(drillProcessNames(t, s.drill), names) &&
 			bytes.Equal(drillCopyFixtureBytes(t, s.drill, drillRootRecordName), drillJSON(t, next)),
