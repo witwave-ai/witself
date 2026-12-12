@@ -48,6 +48,10 @@ func (c *drillProcessCut) Err() error {
 }
 
 func testDrillProcessPublication(t *testing.T, intent, claim drillLaunchEvidence) {
+	testDrillProcessFaults(t, intent)
+	testDrillProcessCleanup(t, intent)
+	testDrillProcessRetry(t, intent)
+	testDrillProcessCustody(t, intent)
 	arm := drillProcessStep{kind: drillProcessArm, evidence: intent}
 	launch := drillProcessStep{kind: drillProcessLaunch, evidence: claim}
 	stop := drillProcessStep{kind: drillProcessStop, proof: drillStopProof{drillCleanStop, claim}}
@@ -157,6 +161,7 @@ func testDrillProcessPublication(t *testing.T, intent, claim drillLaunchEvidence
 			r, _ := drillStartupFixture(t, nil, nil)
 			s := drillPublishAdmitted(t, r)
 			names := drillProcessNames(t, s.drill)
+			recoveryNames := drillProcessNames(t, s.recovery)
 			if row != "crash_before_arm" {
 				drillAssert(t, r.c.publishDrillProcessRecord(r.ctx, s, arm) == nil, "process record crash fixture arm refused")
 			}
@@ -189,7 +194,7 @@ func testDrillProcessPublication(t *testing.T, intent, claim drillLaunchEvidence
 			t.Cleanup(func() { _ = drill.Close() })
 			kind, disk := drillRootHeld(drill, id, installation)
 			gotNames := drillProcessNames(t, drill)
-			drillAssert(t, kind == "declared" && disk.Outcome == "" && slices.Equal(names, gotNames), "process record crash retained wrong footprint")
+			drillAssert(t, kind == "declared" && disk.Outcome == "" && (row == "reselect_inert" || slices.Equal(names, gotNames)), "process record crash retained wrong footprint")
 			action, resumeErr := drillResume(disk, disk.OperationID)
 			switch row {
 			case "crash_before_arm":
@@ -202,10 +207,44 @@ func testDrillProcessPublication(t *testing.T, intent, claim drillLaunchEvidence
 				}
 				_, stopErr := drillRecordStopped(disk, disk.OperationID, proof)
 				drillAssert(t, disk.State == "armed" && disk.LaunchEvidence == intent && action == "stop_child" && resumeErr == nil && stopErr != nil, "process record crash inferred absence for "+row)
+				if row == "crash_after_arm" {
+					t.Run("rearm", func(t *testing.T) {
+						got, err := drillArm(disk, disk.OperationID, intent)
+						drillAssert(t, got == (drillRecord{}) && err == (drillError{drillTransitionRefused}), "fresh armed record allowed rearm")
+					})
+					t.Run("outcome", func(t *testing.T) {
+						for _, outcome := range []string{"passed", "failed"} {
+							got, err := drillFinish(disk, disk.OperationID, outcome)
+							drillAssert(t, got == (drillRecord{}) && err == (drillError{drillStopRequired}), "fresh armed record allowed an outcome")
+						}
+					})
+					t.Run("delete", func(t *testing.T) {
+						drillRootRefused(t, r.c, id, "running", "fresh armed record allowed deletion")
+					})
+					for _, proof := range []struct {
+						name string
+						kind drillStopKind
+					}{{"clean_stop", drillCleanStop}, {"no_effect", drillNoEffect}} {
+						t.Run(proof.name, func(t *testing.T) {
+							stopped, err := drillRecordStopped(disk, disk.OperationID, drillStopProof{proof.kind, disk.LaunchEvidence})
+							drillAssert(t, err == nil && stopped.State == "stopped" && stopped.LaunchEvidence == intent,
+								"fresh armed record rejected "+proof.name)
+						})
+					}
+				}
 			case "crash_after_stop":
 				drillAssert(t, disk.State == "launched" && disk.LaunchEvidence == claim && action == "stop_child" && resumeErr == nil, "process record crash adopted pending stop")
 			case "reselect_inert":
 				drillAssert(t, disk.State == "stopped" && disk.LaunchEvidence == claim, "process record reselection lost stopped evidence")
+				recovery, err := os.OpenRoot(r.c.recoveryDir())
+				drillAssert(t, err == nil, "reselection fixture could not reopen recovery")
+				t.Cleanup(func() { _ = recovery.Close() })
+				t.Run("recovery_names", func(t *testing.T) {
+					drillAssert(t, slices.Equal(recoveryNames, drillProcessNames(t, recovery)), "reselection changed recovery names")
+				})
+				t.Run("drill_names", func(t *testing.T) {
+					drillAssert(t, slices.Equal(names, gotNames), "reselection changed drill names")
+				})
 			}
 		})
 	}

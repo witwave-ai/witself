@@ -80,6 +80,10 @@ func TestDrillProcessRecord(t *testing.T) {
 			drillAssert(t, err == nil && action == "stop_child", "armed resume returned continue")
 		}
 	})
+	testDrillProcessWire(t, armed, launched)
+	testDrillProcessRelations(t, verified, armed, launched)
+	testDrillProcessShape(t, armed, launched)
+	testDrillProcessScanner(t, armed, launched)
 	testDrillProcessPublication(t, intent, claim)
 	t.Run("state_relation", func(t *testing.T) {
 		states := []string{"reserved", "copied", "verified", "armed", "launched", "probed", "stopped"}
