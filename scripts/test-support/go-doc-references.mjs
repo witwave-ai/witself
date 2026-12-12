@@ -5,15 +5,23 @@ function searchName(path) {
 }
 
 export function findGoDocReferences(source, documents) {
-  const lines = source.split('\n');
   const references = [];
 
   for (const path of documents) {
     const name = searchName(path);
-    for (const [index, line] of lines.entries()) {
-      if (line.includes(name)) {
-        references.push({path, line: index + 1});
+    let line = 1;
+    let previousIndex = 0;
+    let lastReportedLine = 0;
+    for (let start = 0; start <= source.length;) {
+      const index = source.indexOf(name, start);
+      if (index === -1) break;
+      line += source.slice(previousIndex, index).split('\n').length - 1;
+      if (line !== lastReportedLine) {
+        references.push({path, line});
+        lastReportedLine = line;
       }
+      previousIndex = index;
+      start = index + 1;
     }
   }
   return references;

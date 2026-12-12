@@ -432,7 +432,7 @@ test('plain_alone', () => {
 test('still_validated', () => {
   const inputs = collectDocsInputs(repositoryRoot).map(input => input.path);
   assert.deepEqual(coupledPaths.filter(path => isDocsPath(path) && inputs.includes(path)), coupledPaths,
-    'still_validated: both coupled documents must remain eligible inputs to docs validation');
+    'still_validated: every coupled document must remain an eligible input to docs validation');
 });
 
 test('entries_exist', () => {
@@ -444,8 +444,7 @@ test('entries_exist', () => {
 });
 
 function assertTrackedGoDocs(cwd) {
-  const files = parsePaths(execFileSync('git', fixtureGitArgs(['ls-files', '-z', '--',
-    '*.go', ':(exclude).gitops/**', ':(exclude)secrets/**', ':(exclude)*.sops']), {cwd}));
+  const files = parsePaths(execFileSync('git', fixtureGitArgs(['ls-files', '-z', '--', '*.go']), {cwd}));
   const documents = collectDocsInputs(cwd).map(input => input.path).filter(path => path !== docsIndexPath);
   const references = files.flatMap(file => findGoDocReferences(readFileSync(join(cwd, file), 'utf8'), documents)
     .map(reference => ({...reference, file})));
@@ -461,9 +460,14 @@ test('go_sources_named', () => {
 });
 
 test('go_sources_helper', async t => {
-  for (const file of ['internal/example/helper.go', 'internal/syncharness/helper_test.go']) {
+  for (const [file, path] of [
+    ['internal/example/helper.go', docsPath],
+    ['internal/syncharness/helper_test.go', docsPath],
+    ['cmd/review/check.go', 'docs/research/local-cell/unlisted.md'],
+    ['internal/example/check.go', 'docs/research/local-cell/café.md'],
+  ]) {
     await t.test(file, t => {
-      const f = fixture(t);
+      const f = fixture(t, path);
       f.write(file, 'package example\n// README.md is the docs index.\n');
       f.commit('track a Go source without a research document name');
       assert.throws(() => assertTrackedGoDocs(f.cwd), {
@@ -471,18 +475,34 @@ test('go_sources_helper', async t => {
         message: 'go_sources_named: tracked Go sources must name at least one listed research document',
       }, 'go_sources_helper: the docs index alone must fail the research reference positive control');
 
-      f.write(file, `package example\nvar guide = "${docsPath}"\n`);
+      f.write(file, `package example\n// ${path.split('/').at(-1)}\n`);
       assert.throws(() => assertTrackedGoDocs(f.cwd),
-        {code: 'ERR_ASSERTION', actual: [`${file}:2: ${docsPath}`]},
+        {code: 'ERR_ASSERTION', actual: [`${file}:2: ${path}`]},
         'go_sources_helper: a tracked Go source must report its unlisted research reference');
     });
   }
+  await t.test('the main index next to a listed research document, then a missing tracked Go source', t => {
+    const listed = testCoupledDocs[0];
+    const f = fixture(t, listed);
+    f.write('cmd/review/check.go', `package example\n// docs/README.md and ${listed}\n`);
+    f.commit('track references to the main index and a listed document');
+    assert.doesNotThrow(() => assertTrackedGoDocs(f.cwd),
+      'go_sources_helper: the main index is outside the research reference check');
+    const missing = join(f.cwd, 'cmd/witself/main.go');
+    rmSync(missing);
+    assert.throws(() => assertTrackedGoDocs(f.cwd), {code: 'ENOENT', path: missing},
+      'go_sources_helper: a missing tracked Go source must fail with its path');
+  });
 });
 
 test('go_name_probes', async t => {
   const policy = 'docs/research/local-cell/standalone-policy.md';
   const sync = 'docs/research/local-cell/sync-contract.md';
   const readme = 'docs/research/local-cell/README.md';
+  const apiReadme = 'docs/research/local-cell/API-README.md';
+  const multiline = 'docs/research/local-cell/two\nlines.md';
+  const overlapping = 'docs/research/local-cell/x.md\nx.md';
+  const documents = [policy, sync, readme, apiReadme, multiline, overlapping];
   const policyOnFirstLine = {path: policy, line: 1};
   const probes = [
     ['interpreted string', 'var _ = "standalone-policy.md"', [policyOnFirstLine]],
@@ -505,6 +525,16 @@ test('go_name_probes', async t => {
       [policyOnFirstLine, {path: policy, line: 3}]],
     ['no matching name', '// different-guide.md', []],
     ['the directory README with its directory', 'var _ = "docs/research/local-cell/README.md"', [{path: readme, line: 1}]],
+    ['shortest directory README spelling', '// local-cell/README.md', [{path: readme, line: 1}]],
+    ['a bare name ending in README.md', '// API-README.md', [{path: apiReadme, line: 1}]],
+    ['literal dot in the name', '// sync-contractXmd', []],
+    ['an initial blank line', '\n// sync-contract.md', [{path: sync, line: 2}]],
+    ['a lone carriage return', '// one\r// sync-contract.md', [{path: sync, line: 1}]],
+    ['a name containing LF starts on line two', 'package example\nvar _ = `two\nlines.md`\n',
+      [{path: multiline, line: 2}]],
+    ['a name starts at the first character', 'sync-contract.md', [{path: sync, line: 1}]],
+    ['overlapping occurrences start on different lines', 'x.md\nx.md\nx.md',
+      [{path: overlapping, line: 1}, {path: overlapping, line: 2}]],
     ['a README of another directory', '// README.md, docs/README.md and cell/README.md', []],
     ['stated floor: the directory README by parts', 'var _ = filepath.Join("local-cell", "README.md")', []],
     ['case-sensitive name', '// Standalone-policy.md', []],
@@ -513,9 +543,23 @@ test('go_name_probes', async t => {
   ];
   for (const [name, source, expected] of probes) {
     await t.test(name, () => {
-      assert.deepEqual(findGoDocReferences(source, [policy, sync, readme]), expected, `go_name_probes: ${name}`);
+      assert.deepEqual(findGoDocReferences(source, documents), expected, `go_name_probes: ${name}`);
     });
   }
+  await t.test('empty search name includes the trailing empty line', () => {
+    assert.deepEqual(findGoDocReferences('text\n', ['']), [{path: '', line: 1}, {path: '', line: 2}],
+      'go_name_probes: the last offset also starts a line for an empty name');
+  });
+  await t.test('the search advances after each occurrence', () => {
+    const source = new String('sync-contract.md sync-contract.md');
+    const offsets = new Set();
+    source.indexOf = (name, start) => {
+      assert(!offsets.has(start), 'go_name_probes: the next search must advance past the occurrence');
+      offsets.add(start);
+      return String.prototype.indexOf.call(source, name, start);
+    };
+    assert.deepEqual(findGoDocReferences(source, [sync]), [{path: sync, line: 1}]);
+  });
 });
 
 test('raw NUL parser requires complete canonical records and both modes', () => {

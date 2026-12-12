@@ -49,10 +49,11 @@ go test ./featurestatus -run '^TestRunbookDocsIndexes$' -count=1
 
 This preserves the existing public-runbook index contract. It does not start
 PostgreSQL, but cold Go test compilation can require module downloads.
-A positively classified documentation-only change that excludes the index
-and the coupled documents requires no Go invocation, database, Docker,
-Pulumi, Cloudflare Worker installation, or provider matrix. Missing
-comparison evidence includes the index contract.
+The documentation check needs no database, Docker, Pulumi, Cloudflare Worker
+installation, or provider matrix. The runner makes its own comparison. For pull
+requests, it uses only the event payload and checkout for merge evidence. Its
+only Go invocation is the index contract, which runs when the comparison
+includes the index or classification falls back because it cannot establish the comparison.
 
 A valid source-line reference proves that the cited range exists, not that the
 claim is accurate. Reviewers must still check technical claims, distinguish
@@ -71,12 +72,15 @@ uses the complete PR merge-base comparison or the complete push before/after
 comparison, including both sides of renames. Unavailable or unsupported
 comparison evidence cannot select the fast path.
 
-The six required check names remain unchanged. Each required wrapper must see
-successful classification, successful applicable document validation, and the
-exact expected results of its other dependencies. In the documentation lane,
-application and website work must be intentionally skipped. A missing, failed,
-cancelled, or unexpectedly skipped applicable job cannot yield a successful
-wrapper. Application and mixed changes retain their full applicable checks.
+The six required check names remain unchanged. Each required wrapper requires
+successful classification and checks the supplied job results against the
+selected scope. In the documentation lane, application and website work must
+be intentionally skipped. An applicable job reported as failed, cancelled,
+skipped, or empty fails the wrapper. An omitted application dependency can
+escape detection when other application results are present. The
+`documentation and website lanes preserve required checks, application gates, and deployment boundaries`
+test in `scripts/ci-product-workflow.test.mjs` pins the workflow's dependency
+lists. Application and mixed changes retain their full applicable checks.
 
 Wait for every applicable check to settle at the exact reviewed head, use the
 head-matched squash merge, and verify the exact merged commit. The main push
