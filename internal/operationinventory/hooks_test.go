@@ -224,25 +224,7 @@ func (s sourceTree) ownership(got hookCensus) error {
 }
 
 func (s sourceTree) matcherDialect() error {
-	fn := s.function(hookFile, "eventNeedsToolMatcher")
-	want, have := evidence{}, evidence{}
-	for _, event := range strings.Fields("PreToolUse PermissionRequest PermissionDenied PostToolUse PostToolUseFailure") {
-		want[event] = s.cite(fn)
-	}
-	for _, check := range descendants[*ast.BinaryExpr](fn) {
-		switch {
-		case check.Op == gotoken.LOR:
-		case check.Op == gotoken.EQL && spelling(check.X) == "event":
-			event, err := literal(check.Y)
-			mustCensus(s.t, err)
-			if err := claim(have, hookSurface, event, s.cite(check.Y)); err != nil {
-				return err
-			}
-		default:
-			return fatal("matcher predicate", "unrecognized hook matcher predicate at %s", s.cite(check))
-		}
-	}
-	if err := difference("matcher dialect", "standard hook matcher", want, have); err != nil {
+	if err := s.matcherPredicate(); err != nil {
 		return err
 	}
 	for _, producer := range []struct {
@@ -274,30 +256,86 @@ func (s sourceTree) matcherDialect() error {
 			return fatal("producer shape", "unexpected hook producer shape at %s", s.cite(loop))
 		}
 	}
-	for _, fn := range s.functions("internal/transcriptcapture") {
-		if fn.Recv == nil {
-			at := s.cite(fn)
-			switch fn.Name.Name {
-			case "addWitselfHandlersWithWindowsCommand", "addCursorWitselfHandlers", "removeWitselfHandlers":
-				if at.File == hookFile {
-					continue
-				}
-			case "removeExactOwnedHookSet":
-				if at.File == "internal/transcriptcapture/owned_hooks.go" {
-					continue
-				}
+	return s.additionalHookProducers()
+}
+
+func (s sourceTree) matcherPredicate() error {
+	fn := s.function(hookFile, "eventNeedsToolMatcher")
+	if len(fn.Body.List) != 1 {
+		return fatal("matcher predicate", "unrecognized hook matcher predicate at %s", s.cite(fn))
+	}
+	result, ok := fn.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(result.Results) != 1 {
+		return fatal("matcher predicate", "unrecognized hook matcher predicate at %s", s.cite(fn.Body.List[0]))
+	}
+	have := evidence{}
+	if err := s.matcherOperands(result.Results[0], have); err != nil {
+		return err
+	}
+	want := evidence{}
+	for _, event := range strings.Fields("PreToolUse PermissionRequest PermissionDenied PostToolUse PostToolUseFailure") {
+		want[event] = s.cite(fn)
+	}
+	return difference("matcher dialect", "standard hook matcher", want, have)
+}
+
+func (s sourceTree) matcherOperands(expr ast.Expr, have evidence) error {
+	if check, ok := expr.(*ast.BinaryExpr); ok {
+		switch {
+		case check.Op == gotoken.LOR:
+			if err := s.matcherOperands(check.X, have); err != nil {
+				return err
+			}
+			return s.matcherOperands(check.Y, have)
+		case check.Op == gotoken.EQL && spelling(check.X) == "event":
+			event, err := literal(check.Y)
+			if err == nil {
+				return claim(have, hookSurface, event, s.cite(check.Y))
 			}
 		}
-		if writes := hookWrites(fn); len(writes) != 0 {
-			return fatal("producer site", "unexpected hook producer at %s", s.cite(writes[0]))
+	}
+	return fatal("matcher predicate", "unrecognized hook matcher predicate at %s", s.cite(expr))
+}
+
+func (s sourceTree) additionalHookProducers() error {
+	for _, file := range s.files("internal/transcriptcapture") {
+		for _, decl := range file.Decls {
+			roots := []ast.Node{decl}
+			if s.declaredHookWriter(decl) {
+				// The declared writer accounts for its own writes only.
+				roots = nil
+				for _, nested := range descendants[*ast.FuncLit](decl) {
+					roots = append(roots, nested)
+				}
+			}
+			for _, root := range roots {
+				if writes := hookWrites(root); len(writes) != 0 {
+					return fatal("producer site", "unexpected hook producer at %s", s.cite(writes[0]))
+				}
+			}
 		}
 	}
 	return nil
 }
 
-func hookWrites(fn *ast.FuncDecl) []*ast.AssignStmt {
+func (s sourceTree) declaredHookWriter(decl ast.Decl) bool {
+	fn, ok := decl.(*ast.FuncDecl)
+	if !ok || fn.Recv != nil {
+		return false
+	}
+	switch fn.Name.Name {
+	case "addWitselfHandlersWithWindowsCommand", "addCursorWitselfHandlers", "removeWitselfHandlers":
+		return s.cite(fn).File == hookFile
+	case "removeExactOwnedHookSet":
+		return s.cite(fn).File == "internal/transcriptcapture/owned_hooks.go"
+	default:
+		return false
+	}
+}
+
+func hookWrites(root ast.Node) []*ast.AssignStmt {
 	var writes []*ast.AssignStmt
-	for _, stmt := range descendants[*ast.AssignStmt](fn) {
+	for _, stmt := range descendants[*ast.AssignStmt](root) {
 		if slices.ContainsFunc(stmt.Lhs, func(lhs ast.Expr) bool {
 			return strings.HasPrefix(spelling(lhs), "hooks[")
 		}) {
@@ -405,6 +443,9 @@ func (s sourceTree) cleanupSites() error {
 					declarations[[2]string{at.File, name}] = at
 					if (at.File == inspectFile && name == "inspectDSHBareLegacyHooks") ||
 						(at.File == restoreFile && name == "validateDSHLegacyRestoreDocument") {
+						if err := s.legacyHookAliases(fn, at.File == restoreFile); err != nil {
+							return err
+						}
 						for _, loop := range descendants[*ast.RangeStmt](fn) {
 							if spelling(loop.Value) == "event" {
 								list, _ = loop.X.(*ast.CompositeLit)
@@ -430,6 +471,50 @@ func (s sourceTree) cleanupSites() error {
 		return fatal("stale cleanup exclusion", "stale DSH cleanup exclusion %q (%s) in %s at %s", site.event, site.role, site.function, at)
 	}
 	return nil
+}
+
+func (s sourceTree) legacyHookAliases(fn *ast.FuncDecl, restore bool) error {
+	var refusal error
+	ast.PreorderStack(fn.Body, nil, func(node ast.Node, parents []ast.Node) bool {
+		if refusal != nil {
+			return false
+		}
+		switch use := node.(type) {
+		case *ast.CallExpr:
+			if spelling(use.Fun) == "hookEvents" {
+				refusal = fatal("hook alias", "unsupported hook legacy event list alias at %s", s.cite(use))
+			}
+		case *ast.Ident:
+			if use.Name == "root" && !legacyRootUse(parents, restore) {
+				refusal = fatal("hook alias", "unsupported hook legacy root alias at %s", s.cite(use))
+			}
+		}
+		return refusal == nil
+	})
+	return refusal
+}
+
+func legacyRootUse(parents []ast.Node, restore bool) bool {
+	if slices.ContainsFunc(parents, func(node ast.Node) bool {
+		_, nested := node.(*ast.FuncLit)
+		return nested
+	}) {
+		return false
+	}
+	last := len(parents) - 1
+	switch parent := parents[last].(type) {
+	case *ast.ValueSpec:
+		return restore && sourceForm(parent) == "root map[string]json.RawMessage"
+	case *ast.UnaryExpr:
+		return restore && sourceForm(parents[last-1]) == "json.Unmarshal(snapshot.raw, &root)"
+	case *ast.IndexExpr:
+		form := sourceForm(parents[last-1])
+		if restore {
+			return form == `_, wrapped := root["hooks"]` || form == "value := root[event]"
+		}
+		return form == "value, exists := root[event]"
+	}
+	return false
 }
 
 func (s sourceTree) scanCleanup(decl ast.Decl, file, name string, legacy *ast.CompositeLit, remaining map[cleanupUse]bool) error {
@@ -516,6 +601,13 @@ func hookCleanupWitnesses(tree sourceTree) {
 		"unlisted cleanup site", `unlisted DSH cleanup-only event "SubagentStart" (other role) at `+tree.line(skipped, skipping).String(), sourceTree.cleanupSites)
 	tree.witness("cleanup-sites/stale", capture, returned, `return "DifferentEvent"`,
 		"stale cleanup exclusion", `stale DSH cleanup exclusion "SubagentStart" (return value) in canonicalHookEvent at `+tree.line(capture, canonical).String(), sourceTree.cleanupSites)
+	const stopped = `return "SubagentStop"`
+	tree.witness("cleanup-sites/nested-return", capture, stopped, `return func() string { return "SubagentStop" }()`,
+		"unlisted cleanup site", `unlisted DSH cleanup-only event "SubagentStop" (return value) at `+tree.line(capture, stopped).String(), sourceTree.cleanupSites)
+	const codex = "events = []string{\n\t\t\t\"SessionStart\", \"UserPromptSubmit\", \"Stop\",\n\t\t\t\"SubagentStart\""
+	tree.witness("cleanup-sites/discarded-installer-list", hookFile, codex,
+		"_ = []string{\"SubagentStart\"}\n\t\t"+codex,
+		"unlisted cleanup site", `unlisted DSH cleanup-only event "SubagentStart" (list literal) at `+tree.line(hookFile, codex).String(), sourceTree.cleanupSites)
 	for _, row := range []struct{ name, file, old string }{
 		{"additional-capture-list", inspectFile, "func inspectDSHBareLegacyHooks("},
 		{"additional-cli-list", restoreFile, "func validateDSHLegacyRestoreDocument("},
@@ -573,6 +665,15 @@ func TestStandaloneHookOperations(t *testing.T) {
 	for _, event := range []string{"PreCompact", "FarToolEvent"} {
 		tree.witness("matcher/"+event, hookFile, matcher, matcher+"event == "+fmt.Sprintf("%q", event)+" || ", "matcher dialect", fmt.Sprintf("standard hook matcher unexpected %q at %s", event, matchAt), sourceTree.matcherDialect)
 	}
+	const predicate = `event == "PreToolUse" || event == "PermissionRequest" || event == "PermissionDenied" ||` +
+		"\n\t\t" + `event == "PostToolUse" || event == "PostToolUseFailure"`
+	for _, row := range []struct{ name, wrapper string }{
+		{"negated", "!(%s)"},
+		{"parenthesized", "(%s)"},
+	} {
+		tree.witness("matcher/"+row.name, hookFile, predicate, fmt.Sprintf(row.wrapper, predicate),
+			"matcher predicate", "unrecognized hook matcher predicate at "+tree.line(hookFile, "return "+predicate).String(), sourceTree.matcherDialect)
+	}
 	const note = "\t\t\t\"PostToolUse\", \"PostToolUseFailure\",\n\t\t)\n\t\tif trace {\n\t\t\tevents = append(events, \"Notification\")\n\t\t}"
 	const guard = "\t\tif trace {\n\t\t\tevents = append(events, \"Notification\")\n\t\t}"
 	noteAt := tree.line(hookFile, note)
@@ -586,6 +687,9 @@ func TestStandaloneHookOperations(t *testing.T) {
 	tree.witness("producer_site/additional-producer", hookFile, extraProducer,
 		"func extra(hooks map[string]any) { for _, event := range hookEvents(RuntimeCursor, ModeRaw) { hooks[event] = append([]any{}, nil) } }\n"+extraProducer,
 		"producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
+	tree.witness("producer_site/package-literal", hookFile, extraProducer,
+		"var extra = func(hooks map[string]any) { for _, event := range hookEvents(RuntimeCursor, ModeRaw) { hooks[event] = append([]any{}, nil) } }\n"+extraProducer,
+		"producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
 	const prunerFile, pruner = "internal/transcriptcapture/owned_hooks.go", "func removeExactOwnedHookSet("
 	pruneAt := tree.line(prunerFile, pruner)
 	tree.witness("producer_site/additional-pruning-writer", prunerFile, pruner,
@@ -594,6 +698,16 @@ func TestStandaloneHookOperations(t *testing.T) {
 	tree.witness("producer_site/first-write", hookFile, extraProducer,
 		"func extra(hooks map[string]any) { hooks[\"First\"] = nil\n hooks[\"Second\"] = nil }\n"+extraProducer,
 		"producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
+	for _, row := range []struct{ name, file, declaration string }{
+		{"nested-standard-pruner", hookFile, "func removeWitselfHandlers(hooks map[string]any) {"},
+		{"nested-owned-pruner", prunerFile, "func removeExactOwnedHookSet(hooks map[string]any, opts UserHooksOptions, rejectForeignMarkers bool) (int, error) {"},
+	} {
+		at := tree.line(row.file, row.declaration)
+		at.Line++
+		tree.witness("producer_site/"+row.name, row.file, row.declaration,
+			row.declaration+"\n\t_ = func() { hooks[\"Stop\"] = nil }",
+			"producer site", "unexpected hook producer at "+at.String(), sourceTree.matcherDialect)
+	}
 	t.Run("producer_site/look-alike", func(t *testing.T) {
 		src := tree
 		src.t, src.file, src.old, src.replacement = t, hookFile, extraProducer,
@@ -640,6 +754,19 @@ func TestStandaloneHookOperations(t *testing.T) {
 		change = strings.TrimSuffix(change, " {") + "; for _, event := range events {"
 		tree.witness("hook-alias/"+path.Base(file), file, legacy, change, "hook alias",
 			"unsupported hook legacy event list alias at "+tree.line(file, legacy).String(), sourceTree.cleanupSites)
+	}
+	tree.witness("legacy-alias/inspect-event-list", inspectFile, legacy,
+		"list := hookEvents(RuntimeDSH, ModeRaw); _ = list\n\t"+legacy,
+		"hook alias", "unsupported hook legacy event list alias at "+inspect.String(), sourceTree.cleanupSites)
+	for _, row := range []struct {
+		name string
+		at   Site
+	}{
+		{"inspect-root", inspect},
+		{"restore-root", restore},
+	} {
+		tree.witness("legacy-alias/"+row.name, row.at.File, legacy, "copyRoot := root; _ = copyRoot\n\t"+legacy,
+			"hook alias", "unsupported hook legacy root alias at "+row.at.String(), sourceTree.cleanupSites)
 	}
 	hookCleanupWitnesses(tree)
 	for _, row := range []struct{ name, old, change, marker string }{
