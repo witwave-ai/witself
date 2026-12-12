@@ -36,6 +36,8 @@ type sourceTree struct {
 	*gotoken.FileSet
 	root, file, old, replacement string
 	t                            *testing.T
+	siteNodes                    map[string][]ast.Node
+	parsedBytes                  map[*gotoken.File][]byte
 }
 
 func newSourceTree(t *testing.T) sourceTree {
@@ -55,15 +57,22 @@ func mustCensus(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
-func (s sourceTree) read(file string) *ast.File {
+func (s sourceTree) sourceBytes(file string) []byte {
 	data := censusBytes(s.t, s.root, file)
 	if file == s.file {
 		text := strings.Join(fixtureLines(data), "\n")
 		prefix, suffix := splitSource(s.t, file, text, s.old)
 		data = []byte(prefix + s.replacement + suffix)
 	}
+	return data
+}
+func (s sourceTree) read(file string) *ast.File {
+	data := s.sourceBytes(file)
 	tree, err := parser.ParseFile(s.FileSet, file, data, parser.SkipObjectResolution)
 	mustCensus(s.t, err)
+	if s.parsedBytes != nil {
+		s.parsedBytes[s.File(tree.Pos())] = data
+	}
 	return tree
 }
 func (s sourceTree) cite(n ast.Node) Site {
@@ -152,15 +161,23 @@ func dashboardKey(pattern string, at Site) (string, error) {
 	}
 	return pattern, nil
 }
-func (s sourceTree) functions(dir string) []*ast.FuncDecl {
+func (s sourceTree) files(dir string) []*ast.File {
 	files, err := filepath.Glob(filepath.Join(s.root, dir, "*.go"))
 	mustCensus(s.t, err)
-	var functions []*ast.FuncDecl
+	var parsed []*ast.File
 	for _, file := range files {
 		name := filepath.Base(file)
 		if !strings.HasSuffix(name, "_test.go") {
-			functions = append(functions, descendants[*ast.FuncDecl](s.read(dir+"/"+name))...)
+			parsed = append(parsed, s.read(dir+"/"+name))
 		}
+	}
+	return parsed
+}
+
+func (s sourceTree) functions(dir string) []*ast.FuncDecl {
+	var functions []*ast.FuncDecl
+	for _, file := range s.files(dir) {
+		functions = append(functions, descendants[*ast.FuncDecl](file)...)
 	}
 	return functions
 }
@@ -168,9 +185,12 @@ func (s sourceTree) functions(dir string) []*ast.FuncDecl {
 type accountPath struct {
 	resource, path string
 	at             Site
+	node           *ast.KeyValueExpr
 }
 
 func (s sourceTree) accountPaths() ([]accountPath, error) {
+	// The guards report malformed declarations before indexing or asserting AST nodes.
+	// Removing a guard can cause a panic, which supplies no refusal evidence.
 	file := s.read(accountFile)
 	var specs []*ast.ValueSpec
 	for _, decl := range file.Decls {
@@ -206,7 +226,7 @@ func (s sourceTree) accountPaths() ([]accountPath, error) {
 			if err := claim(seen, dashboardHTTP, resource, at); err != nil {
 				return nil, err
 			}
-			paths = append(paths, accountPath{resource, path, at})
+			paths = append(paths, accountPath{resource, path, at, item})
 		}
 		return paths, nil
 	}
@@ -261,36 +281,54 @@ func declaredIdentifiers(expressions []ast.Expr) []*ast.Ident {
 	}
 	return names
 }
-func (view dashboardView) add(pattern, handler string, sites ...Site) error {
+func (view dashboardView) add(pattern, handler string, sites ...Site) (string, error) {
 	key, err := dashboardKey(pattern, sites[0])
 	if err != nil {
-		return err
+		return "", err
 	}
 	if first, ok := view[key]; ok {
-		return fatal("ambiguous", "ambiguous %s %q at %s\nfirst declared at %s", dashboardHTTP, key, sites[0], first.sites[0])
+		return "", fatal("ambiguous", "ambiguous %s %q at %s\nfirst declared at %s", dashboardHTTP, key, sites[0], first.sites[0])
 	}
 	view[key] = routeEvidence{sites: sites, handler: handler}
-	return nil
+	return key, nil
 }
 func (s sourceTree) dashboardRoutes(view dashboardView) error {
-	for _, fn := range s.functions(dashboardDir) {
-		for _, call := range descendants[*ast.CallExpr](fn) {
-			sel, ok := call.Fun.(*ast.SelectorExpr)
+	for _, file := range s.files(dashboardDir) {
+		var register *ast.FuncDecl
+		direct := make(map[*ast.CallExpr]bool)
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "Register" && fn.Body != nil {
+				register = fn
+				ast.Inspect(fn.Body, func(node ast.Node) bool {
+					if _, nested := node.(*ast.FuncLit); nested {
+						return false
+					}
+					if call, ok := node.(*ast.CallExpr); ok {
+						direct[call] = true
+					}
+					return true
+				})
+			}
+		}
+		for _, call := range descendants[*ast.CallExpr](file) {
+			sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
 			if !ok || (sel.Sel.Name != "Handle" && sel.Sel.Name != "HandleFunc") {
 				continue
 			}
 			at := s.cite(call)
-			if at.File != registerFile || fn.Name.Name != "Register" || spelling(sel.X) != "mux" || len(call.Args) != 2 {
+			if at.File != registerFile || !direct[call] || spelling(sel.X) != "mux" || len(call.Args) != 2 {
 				return fatal("registration site", "unexpected %s registration at %s", dashboardHTTP, at)
 			}
 			pattern, err := literal(call.Args[0])
 			if err == nil {
-				if err := view.add(pattern, handlerName(call.Args[1]), at); err != nil {
+				key, err := view.add(pattern, handlerName(call.Args[1]), at)
+				if err != nil {
 					return err
 				}
+				s.recordSites(key, call)
 				continue
 			}
-			if err := s.expandAccountRoutes(view, fn, call); err != nil {
+			if err := s.expandAccountRoutes(view, register, call); err != nil {
 				return err
 			}
 		}
@@ -330,10 +368,11 @@ func (s sourceTree) expandAccountRoutes(view dashboardView, fn *ast.FuncDecl, ca
 				path += suffix
 			}
 			key := method + path
-			if err := view.add(key, handler, at, item.at); err != nil {
+			if _, err := view.add(key, handler, at, item.at); err != nil {
 				return err
 			}
 			view[key] = routeEvidence{sites: []Site{at, item.at}, handler: handler, resource: item.resource}
+			s.recordSites(key, call, item.node)
 		}
 		return nil
 	}
@@ -359,38 +398,145 @@ func (s sourceTree) dashboardMethods(view dashboardView) error {
 		{"/api/messages/{id}/body", bodyFile, "messageBodyHandler", "GET"},
 	} {
 		fn := s.function(rule.file, rule.handler)
+		registered, ok := view["ANY "+rule.path]
+		if !ok {
+			return fatal("method registration", "dashboard route %q needs a methodless registration for %s at %s", rule.path, rule.handler, s.cite(fn))
+		}
+		if registered.handler != rule.handler {
+			return fatal("method registration", "dashboard route %q registers %s at %s; expected %s at %s",
+				rule.path, registered.handler, registered.sites[0], rule.handler, s.cite(fn))
+		}
+		methods, err := s.requestMethods(fn)
+		if err != nil {
+			return err
+		}
 		want, have := evidence{}, evidence{}
 		for _, method := range strings.Fields(rule.expected) {
 			want[method] = s.cite(fn)
 		}
-		for _, stmt := range descendants[*ast.SwitchStmt](fn) {
-			if spelling(stmt.Tag) == "r.Method" {
-				for _, branch := range descendants[*ast.CaseClause](stmt.Body) {
-					for _, method := range branch.List {
-						have[methodName(method)] = s.cite(method)
-					}
-				}
-			}
-		}
-		for _, expr := range descendants[*ast.BinaryExpr](fn) {
-			if expr.Op == gotoken.NEQ && spelling(expr.X) == "r.Method" {
-				have[methodName(expr.Y)] = s.cite(expr.Y)
-			}
+		for method, node := range methods {
+			have[method] = s.cite(node)
 		}
 		if err := difference("method coverage", "dashboard method coverage for "+rule.path, want, have); err != nil {
 			return err
 		}
 		for _, method := range slices.Sorted(maps.Keys(have)) {
-			if err := view.add(method+" "+rule.path, rule.handler, have[method]); err != nil {
+			key, err := view.add(method+" "+rule.path, registered.handler, have[method])
+			if err != nil {
 				return err
+			}
+			s.recordSites(key, methods[method])
+		}
+	}
+	return nil
+}
+
+func methodConstant(expr ast.Expr) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	return ok && spelling(ast.Unparen(sel.X)) == "http" && strings.HasPrefix(sel.Sel.Name, "Method")
+}
+
+func handlerLiteral(fn *ast.FuncDecl) *ast.FuncLit {
+	if fn.Body != nil && len(fn.Body.List) == 1 {
+		if ret, ok := fn.Body.List[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+			if ctor, ok := ret.Results[0].(*ast.CallExpr); ok && spelling(ctor.Fun) == "http.HandlerFunc" && len(ctor.Args) == 1 {
+				handler, _ := ctor.Args[0].(*ast.FuncLit)
+				return handler
 			}
 		}
 	}
 	return nil
 }
 
+func statementCall(stmt ast.Stmt) *ast.CallExpr {
+	if expr, ok := stmt.(*ast.ExprStmt); ok {
+		call, _ := expr.X.(*ast.CallExpr)
+		return call
+	}
+	return nil
+}
+
+func refusesMethod(body []ast.Stmt) bool {
+	if len(body) < 2 || sourceForm(body[len(body)-1]) != "return" {
+		return false
+	}
+	call := statementCall(body[len(body)-2])
+	return call != nil && spelling(call.Fun) == "writeJSONError" && len(call.Args) == 3 &&
+		spelling(call.Args[0]) == "w" && spelling(call.Args[1]) == "http.StatusMethodNotAllowed"
+}
+
+func (s sourceTree) requestMethods(fn *ast.FuncDecl) (map[string]ast.Expr, error) {
+	handler := handlerLiteral(fn)
+	if handler == nil {
+		return nil, fatal("method shape", "unrecognized dashboard handler constructor at %s", s.cite(fn))
+	}
+	methods := make(map[string]ast.Expr)
+	accepted := make(map[ast.Expr]bool)
+	var unsupported ast.Stmt
+	add := func(expr ast.Expr) {
+		accepted[expr] = true
+		methods[methodName(expr)] = expr
+	}
+	for _, stmt := range handler.Body.List {
+		switch stmt := stmt.(type) {
+		case *ast.SwitchStmt:
+			if stmt.Init == nil && spelling(stmt.Tag) == "r.Method" {
+				accepted[stmt.Tag] = true
+				for _, branch := range stmt.Body.List {
+					for _, method := range branch.(*ast.CaseClause).List {
+						if !methodConstant(method) {
+							return nil, fatal("method shape", "unsupported dashboard method case %s at %s", spelling(method), s.cite(method))
+						}
+						add(method)
+					}
+				}
+			}
+		case *ast.IfStmt:
+			cond, ok := stmt.Cond.(*ast.BinaryExpr)
+			if !ok || stmt.Init != nil || stmt.Else != nil || cond.Op != gotoken.NEQ ||
+				spelling(cond.X) != "r.Method" || !methodConstant(cond.Y) || !refusesMethod(stmt.Body.List) {
+				continue
+			}
+			accepted[cond.X] = true
+			add(cond.Y)
+			for i, step := range stmt.Body.List[:len(stmt.Body.List)-2] {
+				call := statementCall(step)
+				if i != 0 || call == nil || spelling(call.Fun) != "w.Header().Set" || len(call.Args) != 2 || spelling(call.Args[0]) != `"Allow"` {
+					unsupported = step
+					continue
+				}
+				// Literal Allow strings are outside the method census.
+				if !methodConstant(call.Args[1]) {
+					if _, err := literal(call.Args[1]); err != nil {
+						unsupported = step
+					}
+					continue
+				}
+				if spelling(call.Args[1]) != spelling(cond.Y) {
+					return nil, fatal("method shape", "dashboard Allow uses %s; guard uses %s at %s",
+						spelling(call.Args[1]), spelling(cond.Y), s.cite(call.Args[1]))
+				}
+				accepted[call.Args[1]] = true
+			}
+		}
+		if len(accepted) != 0 {
+			break
+		}
+	}
+	for _, sel := range descendants[*ast.SelectorExpr](fn) {
+		if (sel.Sel.Name == "Method" || methodConstant(sel)) && !accepted[sel] {
+			return nil, fatal("method shape", "unsupported dashboard method use %s at %s", spelling(sel), s.cite(sel))
+		}
+	}
+	if unsupported != nil {
+		return nil, fatal("method shape", "unsupported dashboard method refusal at %s", s.cite(unsupported))
+	}
+	return methods, nil
+}
+
 func (s sourceTree) dashboardResources() ([]Operation, error) {
 	declared, bound := evidence{}, evidence{}
+	declarations, labels := make(map[string]ast.Node), make(map[string]ast.Node)
 	for _, group := range descendants[*ast.GenDecl](s.read(readerFile)) {
 		if group.Tok != gotoken.CONST {
 			continue
@@ -404,6 +550,7 @@ func (s sourceTree) dashboardResources() ([]Operation, error) {
 			if resource {
 				for _, id := range value.Names {
 					declared[id.Name] = s.cite(id)
+					declarations[id.Name] = id
 				}
 			}
 		}
@@ -415,6 +562,7 @@ func (s sourceTree) dashboardResources() ([]Operation, error) {
 					if err := claim(bound, dashboardReader, spelling(id), s.cite(id)); err != nil {
 						return nil, err
 					}
+					labels[spelling(id)] = id
 				}
 			}
 		}
@@ -425,6 +573,7 @@ func (s sourceTree) dashboardResources() ([]Operation, error) {
 	var ops []Operation
 	for _, key := range slices.Sorted(maps.Keys(declared)) {
 		ops = append(ops, Operation{key, []Site{declared[key], bound[key]}})
+		s.recordSites(key, declarations[key], labels[key])
 	}
 	return ops, nil
 }
@@ -464,6 +613,7 @@ func (s sourceTree) readerTransport(routes dashboardView, keys map[string]string
 			}
 			action := "Reader." + fn.Name.Name
 			actions = append(actions, Operation{action, []Site{s.cite(fn)}})
+			s.recordSites(action, fn)
 			keys[action] = method + path
 		}
 	}
@@ -538,6 +688,8 @@ func (s sourceTree) readerParity(routes dashboardView, keys map[string]string) e
 		account[item.resource] = item.path
 	}
 	expected, actual := evidence{}, evidence{}
+	// If an edited checker stores routes under the same empty key, the surviving
+	// citation can vary with map order.
 	for key, route := range routes {
 		switch key {
 		case "GET /{$}", "GET /static/", "GET /api/avatar.svg", "GET /api/events", "GET /api/console/viewer", "ANY /",
@@ -675,7 +827,54 @@ func readerClassParity(keys map[string]string, policy Policy, classes []byte) er
 	}
 	return nil
 }
+func checkReaderLinks(ops []Operation, keys, exceptions map[string]string) error {
+	for _, op := range ops {
+		link := keys[op.Key]
+		reason, excepted := exceptions[op.Key]
+		switch {
+		case link == "" && strings.TrimSpace(reason) == "":
+			return fatal("Reader link", "dashboard Reader %s is unlinked at %s", op.Key, op.Sites[0])
+		case link != "" && excepted:
+			return fatal("Reader link", "dashboard Reader %s links to %q at %s; its exception is stale", op.Key, link, op.Sites[0])
+		}
+	}
+	return nil
+}
+
+func (s sourceTree) recordSites(key string, nodes ...ast.Node) {
+	if s.siteNodes != nil {
+		s.siteNodes[key] = nodes
+	}
+}
+
+func (s sourceTree) checkSites(surface Surface, ops []Operation) error {
+	for _, op := range ops {
+		nodes := s.siteNodes[op.Key]
+		if len(nodes) != len(op.Sites) {
+			return fatal("site evidence", "%s %q has sites %v for %d source nodes", surface, op.Key, op.Sites, len(nodes))
+		}
+		seen := make(map[Site]bool)
+		for i, at := range op.Sites {
+			if seen[at] {
+				return fatal("site evidence", "%s %q repeats site %s", surface, op.Key, at)
+			}
+			seen[at] = true
+			pos := nodes[i].Pos()
+			file := s.File(pos)
+			// Count physical lines from the bytes parsed for the declaration,
+			// registration or method, including any source edit.
+			want := Site{file.Name(), 1 + bytes.Count(s.parsedBytes[file][:file.Offset(pos)], []byte("\n"))}
+			if at != want {
+				return fatal("site evidence", "%s %q cites %s; source evidence at %s", surface, op.Key, at, want)
+			}
+		}
+	}
+	return nil
+}
+
 func (s sourceTree) dashboardInput(surface Surface, keys map[string]string) ([]Operation, error) {
+	s.siteNodes = make(map[string][]ast.Node)
+	s.parsedBytes = make(map[*gotoken.File][]byte)
 	routes := dashboardView{}
 	if err := s.dashboardRoutes(routes); err != nil {
 		return nil, err
@@ -688,7 +887,7 @@ func (s sourceTree) dashboardInput(surface Surface, keys map[string]string) ([]O
 		for _, key := range slices.Sorted(maps.Keys(routes)) {
 			ops = append(ops, Operation{key, routes[key].sites})
 		}
-		return ops, nil
+		return ops, s.checkSites(surface, ops)
 	}
 	resources, err := s.dashboardResources()
 	if err != nil {
@@ -698,7 +897,11 @@ func (s sourceTree) dashboardInput(surface Surface, keys map[string]string) ([]O
 	if err == nil {
 		err = s.readerParity(routes, keys)
 	}
-	return append(resources, actions...), err
+	ops := append(resources, actions...)
+	if err == nil {
+		err = s.checkSites(surface, ops)
+	}
+	return ops, err
 }
 func requireBindings(t *testing.T, ops []Operation, policy Policy, file string, data []byte, surface Surface) {
 	t.Helper()
@@ -910,6 +1113,13 @@ func readerClassWitnesses(tree sourceTree, policy Policy, classes []byte) {
 			mustCensus(t, readerClassParity(keys, synthetic, []byte(fixture)))
 		})
 		t.Run("no-key", func(t *testing.T) {
+			at := Site{readerFile, 1}
+			ops := []Operation{{"ResourceUnbound", []Site{at}}}
+			exceptions := map[string]string{"ResourceUnbound": "This synthetic Reader operation has no HTTP route."}
+			mustCensus(t, checkReaderLinks(ops, nil, exceptions))
+			expectKind(t, "unlisted missing link", "Reader link", "operation inventory: dashboard Reader ResourceUnbound is unlinked at "+at.String(), checkReaderLinks(ops, nil, nil))
+			expectKind(t, "stale exception", "Reader link", "operation inventory: dashboard Reader ResourceUnbound links to \"GET /one\" at "+at.String()+"; its exception is stale",
+				checkReaderLinks(ops, map[string]string{"ResourceUnbound": "GET /one"}, exceptions))
 			mustCensus(t, readerClassParity(map[string]string{"ResourceUnbound": ""}, synthetic, []byte(fixture)))
 		})
 		for _, pair := range [][2]string{{"ResourceMissing", "GET /one"}, {"ResourceFirst", "GET /missing"}} {
@@ -964,6 +1174,11 @@ func accountScopeWitnesses(tree sourceTree, check func(sourceTree) error) {
 		t.Run("earlier-local", func(t *testing.T) {
 			src := src
 			src.t, src.file, src.old, src.replacement = t, accountFile, original, local+original
+			mustCensus(t, check(src))
+		})
+		t.Run("earlier-package-prefix", func(t *testing.T) {
+			src := src
+			src.t, src.file, src.old, src.replacement = t, accountFile, declaration, "var accountPathsBackup = map[Resource]string{}\n"+declaration
 			mustCensus(t, check(src))
 		})
 		changed := strings.Replace(original, scan, strings.Replace(scan, "/api/account/clients/scan", "/local/discovery/wrong", 1), 1)
@@ -1158,6 +1373,13 @@ func readerShapeWitnesses(tree sourceTree) {
 				_, err := src.dashboardInput(dashboardReader, make(map[string]string))
 				return err
 			})
+		const themeCall = `r.invoke(ctx, prefsHandler(r.cfg), http.MethodPut, "/api/prefs", "", nil, body)`
+		src.witness("transport-extra-argument", readerFile, themeCall, strings.TrimSuffix(themeCall, ")")+", nil)", "transport mapping",
+			"dashboard Reader.StoreTheme r.invoke argument count 8 at "+src.line(readerFile, themeCall).String()+" (want 7)",
+			func(src sourceTree) error {
+				_, err := src.dashboardInput(dashboardReader, make(map[string]string))
+				return err
+			})
 	})
 }
 
@@ -1187,6 +1409,8 @@ func TestStandaloneDashboardOperations(t *testing.T) {
 			moved := src
 			moved.t, moved.file, moved.old, moved.replacement = t, accountFile, ticket, "\n\t"+ticket
 			mustCensus(t, moved.ticketPattern())
+			_, err := moved.dashboardInput(dashboardHTTP, nil)
+			mustCensus(t, err)
 		})
 		ticketRouteWitnesses(t, src, register)
 		accountRouteWitnesses(src, register)
@@ -1251,6 +1475,8 @@ func TestStandaloneDashboardOperations(t *testing.T) {
 			requireBindings(t, ops, policy, dashboardClass, data, surface)
 			if surface == dashboardReader {
 				t.Run("classification", func(t *testing.T) {
+					// Every current Reader operation has a corresponding HTTP route.
+					mustCensus(t, checkReaderLinks(ops, keys, nil))
 					mustCensus(t, readerClassParity(keys, policy, classes))
 				})
 			}
@@ -1259,9 +1485,43 @@ func TestStandaloneDashboardOperations(t *testing.T) {
 		}
 	}
 	resources := func(src sourceTree) error { _, err := src.dashboardResources(); return err }
-	methods := func(src sourceTree) error { return src.dashboardMethods(dashboardView{}) }
+	methods := func(src sourceTree) error {
+		view := dashboardView{}
+		if err := src.dashboardRoutes(view); err != nil {
+			return err
+		}
+		return src.dashboardMethods(view)
+	}
 	t.Run("resource-bindings", func(t *testing.T) { mustCensus(t, resources(tree)) })
 	t.Run("concrete-methods", func(t *testing.T) { mustCensus(t, methods(tree)) })
+	for _, row := range []struct{ name, path, handler, file string }{
+		{"preferences", "/api/prefs", "prefsHandler", registerFile},
+		{"preview", "/api/messages/{id}/body", "messageBodyHandler", bodyFile},
+	} {
+		registration := fmt.Sprintf("mux.Handle(%q, secure(cfg, session, %s(cfg)))", row.path, row.handler)
+		tree.witness("method-handler/"+row.name, registerFile, registration, strings.Replace(registration, row.handler, "selfHandler", 1), "method registration",
+			fmt.Sprintf("dashboard route %q registers selfHandler at %s; expected %s at %s", row.path, tree.line(registerFile, registration),
+				row.handler, tree.cite(tree.function(row.file, row.handler))), methods)
+	}
+	const dispatch = "switch r.Method {"
+	for _, row := range []struct {
+		name, before, mention string
+		shift                 int
+	}{
+		{"positive", "if r.Method == http.MethodPatch { w.WriteHeader(http.StatusNoContent); return }", "r.Method", 0},
+		{"second-switch", "switch r.Method {}", "r.Method", 1},
+		{"nested-literal", "_ = func() { _ = r.Method }", "r.Method", 0},
+		{"call-argument", "observe(http.MethodPatch)", "http.MethodPatch", 0},
+	} {
+		at := tree.line(registerFile, dispatch)
+		at.Line += row.shift
+		tree.witness("method-shape/"+row.name, registerFile, dispatch, row.before+"\n\t\t"+dispatch, "method shape",
+			fmt.Sprintf("unsupported dashboard method use %s at %s", row.mention, at), methods)
+	}
+	const allow = `w.Header().Set("Allow", http.MethodGet)`
+	t.Run("method-allow-matching", func(t *testing.T) { mustCensus(t, methods(tree)) })
+	tree.witness("method-allow-mismatch", bodyFile, allow, strings.Replace(allow, "MethodGet", "MethodPatch", 1), "method shape",
+		"dashboard Allow uses http.MethodPatch; guard uses http.MethodGet at "+tree.line(bodyFile, allow).String(), methods)
 	const enum = "\tResourceAccountClientsScan\n)"
 	for _, row := range []struct{ leaf, resource string }{{"unbound-resource", "ResourceExtra"}, {"unbound-resource/far", "ResourceFarFromAnyBinding"}} {
 		at := tree.line(readerFile, enum)
@@ -1270,7 +1530,7 @@ func TestStandaloneDashboardOperations(t *testing.T) {
 	t.Run("resource-line-move", func(t *testing.T) {
 		src := tree
 		src.t, src.file, src.old, src.replacement = t, readerFile, enum, "\n"+enum
-		ops, err := src.dashboardResources()
+		ops, err := src.dashboardInput(dashboardReader, make(map[string]string))
 		mustCensus(t, err)
 		at := tree.line(readerFile, enum)
 		at.Line++
@@ -1328,6 +1588,8 @@ func TestStandaloneDashboardOperations(t *testing.T) {
 	for _, row := range []struct{ leaf, file, old, change string }{
 		{"file", readerFile, anchor, "func Register(mux *http.ServeMux) { mux.Handle(\"GET /other\", nil) }\n" + anchor},
 		{"function", registerFile, "func Register(", "func other(mux *http.ServeMux) { mux.HandleFunc(\"GET /other\", nil) }\nfunc Register("},
+		{"initializer", registerFile, "func Register(", "var addPanel = func(mux *http.ServeMux) { mux.HandleFunc(\"GET /api/panel\", themesHandler) }\nfunc Register("},
+		{"nested-literal", registerFile, summaryRoute, "_ = func() { _ = func() { mux.HandleFunc(\"GET /other\", nil) } }\n\t" + summaryRoute},
 		{"receiver", registerFile, summaryRoute, strings.Replace(summaryRoute, "mux.", "other.", 1)},
 		{"arity", registerFile, summaryRoute, "mux.Handle(\"GET /other\", nil, nil)\n\t" + summaryRoute},
 	} {
