@@ -65,19 +65,39 @@ func (s sourceTree) installedHooks() (hookCensus, error) {
 	if sourceForm(fn.Body.List[0]) != "var events []string" {
 		return out, fatal("hook event assignment", "unrecognized installer event assignment at %s", s.cite(fn.Body.List[0]))
 	}
-	for _, stmt := range descendants[*ast.SwitchStmt](fn) {
+	if _, ok := fn.Body.List[1].(*ast.SwitchStmt); !ok {
+		return out, fatal("hook dispatch", "unrecognized installer switch at %s", s.cite(fn.Body.List[1]))
+	}
+	if _, ok := fn.Body.List[3].(*ast.SwitchStmt); !ok {
+		return out, fatal("hook dispatch", "unrecognized installer switch at %s", s.cite(fn.Body.List[3]))
+	}
+	switches := descendants[*ast.SwitchStmt](fn)
+	if len(switches)+len(descendants[*ast.TypeSwitchStmt](fn)) != 2 {
+		return out, fatal("hook dispatch", "unrecognized installer switch count at %s", s.cite(fn))
+	}
+	for index, stmt := range switches {
+		if stmt.Init != nil {
+			return out, fatal("hook dispatch", "unrecognized installer switch initializer at %s", s.cite(stmt))
+		}
 		if spelling(stmt.Tag) != "runtime" {
 			return out, fatal("hook dispatch", "unrecognized installer switch at %s", s.cite(stmt))
 		}
 		for _, branch := range stmt.Body.List {
 			branch := branch.(*ast.CaseClause)
+			if branch.List == nil {
+				if index == 0 || index == 1 &&
+					(len(branch.Body) != 1 || sourceForm(branch.Body[len(branch.Body)-1]) != "return events") {
+					return out, fatal("hook dispatch", "unrecognized installer default at %s", s.cite(branch))
+				}
+				continue
+			}
 			for _, id := range branch.List {
 				runtime := values[spelling(id)]
 				if _, ok := out.runtimes[runtime]; !ok {
 					return out, fatal("hook dispatch", "unsupported installer runtime %q at %s", runtime, s.cite(id))
 				}
 				for _, step := range branch.Body {
-					if err := s.recordHookStep(out, runtime, step, stmt == fn.Body.List[1]); err != nil {
+					if err := s.recordHookStep(out, runtime, step, index == 0); err != nil {
 						return out, err
 					}
 				}
@@ -728,6 +748,27 @@ func TestStandaloneHookOperations(t *testing.T) {
 		tree.witness("producer-dialect/"+row.name, hookFile, row.old, row.change, "producer shape", "unexpected hook producer shape at "+tree.line(hookFile, row.marker).String(), sourceTree.matcherDialect)
 	}
 	installer := func(src sourceTree) error { _, err := src.installedHooks(); return err }
+	hookBytes := tree.sourceBytes(hookFile)
+	switchText := func(stmt ast.Stmt) string {
+		file := tree.File(stmt.Pos())
+		return strings.Join(fixtureLines(hookBytes[file.Offset(stmt.Pos()):file.Offset(stmt.End())]), "\n")
+	}
+	body := tree.function(hookFile, "hookEvents").Body.List
+	first, second := switchText(body[1]), switchText(body[3])
+	const fallback = "default:\n\t\treturn events"
+	firstDefault := tree.line(hookFile, first)
+	firstDefault.Line += strings.Count(first, "\n")
+	for _, row := range []struct{ name, old, change, detail string }{
+		{"default-append", fallback, `default: return append(events, "FarDefaultEvent")`, "default at " + tree.line(hookFile, fallback).String()},
+		{"default-assign", fallback, "default: events = append(events, \"FarDefaultEvent\")\n\t\treturn events", "default at " + tree.line(hookFile, fallback).String()},
+		{"first-default", first, strings.TrimSuffix(first, "\n\t}") + "\n\tdefault: events = []string{\"FarFirstEvent\"}\n\t}", "default at " + firstDefault.String()},
+		{"wrapped-second", second, "{ events = append(events, \"FarWrappedEvent\"); " + second + " }", "switch at " + tree.line(hookFile, second).String()},
+		{"wrapped-first", first, "{ " + first + " }", "switch at " + tree.line(hookFile, first).String()},
+		{"extra-switch", fallback, "default: switch runtime {}; return events", "switch count at " + decl.String()},
+		{"initializer", second, strings.Replace(second, "switch runtime", `switch events = append(events, "FarInitEvent"); runtime`, 1), "switch initializer at " + tree.line(hookFile, second).String()},
+	} {
+		tree.witness("dispatch/"+row.name, hookFile, row.old, row.change, "hook dispatch", "unrecognized installer "+row.detail, installer)
+	}
 	t.Run("hook-alias/unchanged", func(t *testing.T) {
 		src := newSourceTree(t)
 		mustCensus(t, installer(src))
