@@ -674,6 +674,8 @@ func TestStandaloneHookOperations(t *testing.T) {
 		tree.witness("matcher/"+row.name, hookFile, predicate, fmt.Sprintf(row.wrapper, predicate),
 			"matcher predicate", "unrecognized hook matcher predicate at "+tree.line(hookFile, "return "+predicate).String(), sourceTree.matcherDialect)
 	}
+	tree.witness("matcher/conjunction", hookFile, predicate, strings.Replace(predicate, " || ", " && ", 1),
+		"matcher predicate", "unrecognized hook matcher predicate at "+tree.line(hookFile, "return "+predicate).String(), sourceTree.matcherDialect)
 	const note = "\t\t\t\"PostToolUse\", \"PostToolUseFailure\",\n\t\t)\n\t\tif trace {\n\t\t\tevents = append(events, \"Notification\")\n\t\t}"
 	const guard = "\t\tif trace {\n\t\t\tevents = append(events, \"Notification\")\n\t\t}"
 	noteAt := tree.line(hookFile, note)
@@ -695,6 +697,9 @@ func TestStandaloneHookOperations(t *testing.T) {
 	tree.witness("producer_site/additional-pruning-writer", prunerFile, pruner,
 		"func removeWitselfHandlers(hooks map[string]any, event string, kept []any) { if len(kept) == 0 { delete(hooks, event) } else { hooks[event] = kept } }\n"+pruner,
 		"producer site", "unexpected hook producer at "+pruneAt.String(), sourceTree.matcherDialect)
+	tree.witness("producer_site/owned-pruner-in-standard-file", hookFile, extraProducer,
+		"func removeExactOwnedHookSet(hooks map[string]any, event string, kept []any) { if len(kept) == 0 { delete(hooks, event) } else { hooks[event] = kept } }\n"+extraProducer,
+		"producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
 	tree.witness("producer_site/first-write", hookFile, extraProducer,
 		"func extra(hooks map[string]any) { hooks[\"First\"] = nil\n hooks[\"Second\"] = nil }\n"+extraProducer,
 		"producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
