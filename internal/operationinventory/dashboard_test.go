@@ -465,6 +465,30 @@ func refusesMethod(body []ast.Stmt) bool {
 		spelling(call.Args[0]) == "w" && spelling(call.Args[1]) == "http.StatusMethodNotAllowed"
 }
 
+func refusesSwitchMethod(body []ast.Stmt) bool {
+	if len(body) == 0 || len(body) > 2 {
+		return false
+	}
+	call := statementCall(body[len(body)-1])
+	if call != nil && spelling(call.Fun) == "writeJSONError" && len(call.Args) == 3 && !call.Ellipsis.IsValid() && spelling(call.Args[0]) == "w" {
+		if spelling(call.Args[1]) != "http.StatusMethodNotAllowed" {
+			return false
+		}
+	} else {
+		return false
+	}
+	if len(body) == 1 {
+		return true
+	}
+	call = statementCall(body[0])
+	if call == nil || spelling(call.Fun) != "w.Header().Set" || len(call.Args) != 2 || call.Ellipsis.IsValid() || spelling(call.Args[0]) != `"Allow"` {
+		return false
+	}
+	value, ok := call.Args[1].(*ast.BasicLit)
+	_, err := literal(call.Args[1])
+	return ok && value.Kind == gotoken.STRING && err == nil
+}
+
 func (s sourceTree) requestMethods(fn *ast.FuncDecl) (map[string]ast.Expr, error) {
 	handler := handlerLiteral(fn)
 	if handler == nil {
@@ -472,7 +496,9 @@ func (s sourceTree) requestMethods(fn *ast.FuncDecl) (map[string]ast.Expr, error
 	}
 	methods := make(map[string]ast.Expr)
 	accepted := make(map[ast.Expr]bool)
-	var unsupported ast.Stmt
+	var methodTest, unsupported ast.Stmt
+	var fallback *ast.CaseClause
+	defaultCount := 0
 	add := func(expr ast.Expr) {
 		accepted[expr] = true
 		methods[methodName(expr)] = expr
@@ -483,7 +509,12 @@ func (s sourceTree) requestMethods(fn *ast.FuncDecl) (map[string]ast.Expr, error
 			if stmt.Init == nil && spelling(stmt.Tag) == "r.Method" {
 				accepted[stmt.Tag] = true
 				for _, branch := range stmt.Body.List {
-					for _, method := range branch.(*ast.CaseClause).List {
+					clause := branch.(*ast.CaseClause)
+					if len(clause.List) == 0 {
+						fallback = clause
+						defaultCount++
+					}
+					for _, method := range clause.List {
 						if !methodConstant(method) {
 							return nil, fatal("method shape", "unsupported dashboard method case %s at %s", spelling(method), s.cite(method))
 						}
@@ -520,6 +551,7 @@ func (s sourceTree) requestMethods(fn *ast.FuncDecl) (map[string]ast.Expr, error
 			}
 		}
 		if len(accepted) != 0 {
+			methodTest = stmt
 			break
 		}
 	}
@@ -530,6 +562,15 @@ func (s sourceTree) requestMethods(fn *ast.FuncDecl) (map[string]ast.Expr, error
 	}
 	if unsupported != nil {
 		return nil, fatal("method shape", "unsupported dashboard method refusal at %s", s.cite(unsupported))
+	}
+	if methodTest != nil && handler.Body.List[0] != methodTest {
+		return nil, fatal("method shape", "unsupported dashboard method prefix at %s", s.cite(handler.Body.List[0]))
+	}
+	if stmt, ok := methodTest.(*ast.SwitchStmt); ok {
+		if handler.Body.List[len(handler.Body.List)-1] != stmt || defaultCount != 1 ||
+			fallback != nil && !refusesSwitchMethod(fallback.Body) {
+			return nil, fatal("method shape", "unsupported dashboard method refusal at %s", s.cite(stmt))
+		}
 	}
 	return methods, nil
 }
@@ -1581,12 +1622,33 @@ func TestStandaloneDashboardOperations(t *testing.T) {
 		at                        Site
 	}{
 		{"method", "case http.MethodPatch:", "missing \"PUT\"", tree.cite(tree.function(registerFile, "prefsHandler"))},
-		{"method/missing", "default:", "missing \"PUT\"", tree.cite(tree.function(registerFile, "prefsHandler"))},
+		{"method/missing", "", "missing \"PUT\"", tree.cite(tree.function(registerFile, "prefsHandler"))},
 		{"method/extra", "case http.MethodPut, http.MethodPatch:", "unexpected \"PATCH\"", tree.line(registerFile, put)},
 		{"method/far", "case http.MethodPut, http.MethodConnect:", "unexpected \"CONNECT\"", tree.line(registerFile, put)},
 	} {
 		tree.witness(row.leaf, registerFile, put, row.replacement, "method coverage", "dashboard method coverage for /api/prefs "+row.detail+" at "+row.at.String(), methods)
 	}
+	const reply = `writeJSONError(w, http.StatusMethodNotAllowed, "only GET and PUT are supported on /api/prefs")`
+	const defaultClause = "default:\n\t\t\tw.Header().Set(\"Allow\", \"GET, PUT\")\n\t\t\t" + reply
+	const dispatchEnd = defaultClause + "\n\t\t}"
+	refusal := "unsupported dashboard method refusal at " + tree.line(registerFile, dispatch).String()
+	for _, row := range []struct{ name, old, replacement string }{
+		{"body", defaultClause, "default:\n\t\t\twriteJSON(w, map[string]any{})"},
+		{"missing", defaultClause, ""},
+		{"status", reply, strings.Replace(reply, "StatusMethodNotAllowed", "StatusOK", 1)},
+		{"trailing", dispatchEnd, dispatchEnd + "\n\t\twriteJSON(w, nil)"},
+		{"prefix", reply, "_ = r\n\t\t\t" + reply},
+	} {
+		tree.witness("method-fallback/"+row.name, registerFile, row.old, row.replacement, "method shape", refusal, methods)
+	}
+	tree.witness("method-fallback/duplicate", registerFile, put, "default:", "method shape", refusal, func(src sourceTree) error {
+		_, err := src.requestMethods(src.function(registerFile, "prefsHandler"))
+		return err
+	})
+	const beforeDispatch = "w.WriteHeader(http.StatusNoContent)\n\t\t"
+	const guard = "if r.Method != http.MethodGet {"
+	tree.witness("method-fallback/switch-prefix", registerFile, dispatch, beforeDispatch+dispatch, "method shape", "unsupported dashboard method prefix at "+tree.line(registerFile, dispatch).String(), methods)
+	tree.witness("method-fallback/if-prefix", bodyFile, guard, beforeDispatch+guard, "method shape", "unsupported dashboard method prefix at "+tree.line(bodyFile, guard).String(), methods)
 	const anchor = "type Resource uint8"
 	tree.witness("registration_site", readerFile, anchor, "func other(mux *http.ServeMux) { mux.Handle(\"GET /other\", nil) }\n"+anchor, "registration site", "unexpected dashboard HTTP registration at "+tree.line(readerFile, anchor).String(), func(src sourceTree) error { return join(src, classes) })
 	const summaryRoute = `mux.Handle("GET /api/summary",`
