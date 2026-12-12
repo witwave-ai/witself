@@ -96,6 +96,9 @@ export function runDocsChecks({cwd = process.cwd(), env = process.env,
   if (scope.docs_index) {
     run('go', ['test', './featurestatus', '-run', '^TestRunbookDocsIndexes$', '-count=1'], {cwd, env});
   }
+  if (scope.application) {
+    log('docs check: this change also needs the application gate; make check-local selects it');
+  }
   log(`docs check: PASS; index contract ${scope.docs_index ? 'passed' : 'not applicable'}`);
   return {passed: true, index_checked: scope.docs_index};
 }

@@ -1,9 +1,9 @@
 # Validation for research documentation
 
 Run `make check-local` before a push. It refreshes `origin/main`, checks the
-complete branch and all staged, unstaged, and untracked changes, and selects the
-required validation. Research-only changes can select `documentation` when
-they exclude the documents listed in `testCoupledDocs`.
+complete branch, all staged and unstaged changes, and untracked files that are
+not ignored, then selects the required validation. Research-only changes can
+select `documentation` when they exclude the documents listed in `testCoupledDocs`.
 There is no manual skip flag, approval label, or admin-merge requirement.
 
 ## Initial scope
@@ -17,10 +17,11 @@ and changing the checked allowlist, which itself requires full validation.
 
 Research documents in `testCoupledDocs` in `scripts/docs-scope.mjs` receive
 both documentation and application validation. The list includes
-`standalone-policy.md` and `sync-contract.md`. Add newly coupled documents to it.
-The scan finds tracked research documents named in Go string literals in
-helpers and tests. A match establishes a reference and does not prove a read.
-The scan cannot see a path assembled from separate literals.
+`component-set-trust.md`, `standalone-policy.md` and `sync-contract.md`. Add
+newly coupled documents to it. The check searches every tracked Go file for the
+file name of each research document (the directory's README with its directory).
+A name anywhere in code or a comment requires its document on the list. The
+check only finds names that appear as contiguous text in the source.
 
 The extension alone does not establish that a file is ordinary documentation.
 Legal publications, generated feature status, embedded support policy, command

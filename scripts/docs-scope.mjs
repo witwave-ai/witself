@@ -8,8 +8,9 @@ export const docsIndex = 'docs/README.md';
 export const docsDirectory = 'docs/research/local-cell';
 
 // These documents need both docs validation and application tests.
-// When Go code starts reading a research document, add its path here.
+// When a Go source starts naming a research document, add its path here.
 export const testCoupledDocs = Object.freeze([
+  'docs/research/local-cell/component-set-trust.md',
   'docs/research/local-cell/standalone-policy.md',
   'docs/research/local-cell/sync-contract.md',
 ]);

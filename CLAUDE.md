@@ -23,11 +23,13 @@ base or decide eligibility from a short diff. It selects one of four paths:
   index contract without PostgreSQL. Deletions, renames, mode/type changes,
   unknown paths, and mixed changes stay on the full path. The same docs gate
   runs in PR and main CI. See [the docs gate guide](docs/docs-validation.md).
-  The coupled documents `standalone-policy.md` and `sync-contract.md` are listed
-  in `scripts/docs-scope.mjs` and receive both documentation and application checks.
-  The scan finds tracked research documents named in Go string literals in
-  helpers and tests. A match establishes a reference and does not prove a
-  read. The scan cannot see a path assembled from separate literals.
+  The coupled documents `component-set-trust.md`, `standalone-policy.md` and
+  `sync-contract.md` are listed in `scripts/docs-scope.mjs` and receive both
+  documentation and application checks. The check searches every tracked Go
+  file for the file name of each research document (the directory's README
+  with its directory). A name anywhere in code or a comment requires its
+  document on the list. The check only finds names that appear as contiguous
+  text in the source.
 - **Verified release roll only:** `scripts/local-roll-scope.mjs` must accept an
   existing cell's generated application chart version, image tag, and image
   digest as the only changes. `scripts/check-local-roll.mjs` then verifies the

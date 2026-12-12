@@ -367,6 +367,7 @@ test('docs allowlist is direct-child Markdown and the exact docs index', () => {
 
 const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
 const coupledPaths = [
+  'docs/research/local-cell/component-set-trust.md',
   'docs/research/local-cell/standalone-policy.md',
   'docs/research/local-cell/sync-contract.md',
 ];
@@ -442,110 +443,79 @@ test('entries_exist', () => {
     'entries_exist: the frozen list must be sorted, unique, and name eligible files');
 });
 
-function goSourceReferences(cwd) {
+function assertTrackedGoDocs(cwd) {
   const files = parsePaths(execFileSync('git', fixtureGitArgs(['ls-files', '-z', '--',
     '*.go', ':(exclude).gitops/**', ':(exclude)secrets/**', ':(exclude)*.sops']), {cwd}));
   const documents = collectDocsInputs(cwd).map(input => input.path).filter(path => path !== docsIndexPath);
-  return files.flatMap(file => findGoDocReferences(readFileSync(join(cwd, file), 'utf8'), documents)
+  const references = files.flatMap(file => findGoDocReferences(readFileSync(join(cwd, file), 'utf8'), documents)
     .map(reference => ({...reference, file})));
-}
-
-function assertListedGoDocs(references) {
   const missing = references.filter(({path}) => !testCoupledDocs.includes(path))
     .map(({file, line, path}) => `${file}:${line}: ${path}`);
   assert.deepEqual(missing, [], 'go_sources_named: research documents named in Go sources must be listed');
+  assert.ok(references.some(({path}) => testCoupledDocs.includes(path)),
+    'go_sources_named: tracked Go sources must name at least one listed research document');
 }
 
 test('go_sources_named', () => {
-  const references = goSourceReferences(repositoryRoot);
-  assertListedGoDocs(references);
-  assert.ok(references.some(({path}) => testCoupledDocs.includes(path)),
-    'go_sources_named: tracked Go sources must name at least one listed research document');
+  assertTrackedGoDocs(repositoryRoot);
 });
 
-test('go_sources_helper', t => {
-  const f = fixture(t);
-  const helper = 'internal/example/helper.go';
-  f.write(helper, `package example\nvar guide = "${docsPath}"\n`);
-  f.commit('add research reference in helper');
-  assert.throws(() => assertListedGoDocs(goSourceReferences(f.cwd)),
-    {code: 'ERR_ASSERTION', actual: [`${helper}:2: ${docsPath}`]},
-    'go_sources_helper: a tracked Go helper must report its unlisted research reference');
+test('go_sources_helper', async t => {
+  for (const file of ['internal/example/helper.go', 'internal/syncharness/helper_test.go']) {
+    await t.test(file, t => {
+      const f = fixture(t);
+      f.write(file, 'package example\n// README.md is the docs index.\n');
+      f.commit('track a Go source without a research document name');
+      assert.throws(() => assertTrackedGoDocs(f.cwd), {
+        code: 'ERR_ASSERTION',
+        message: 'go_sources_named: tracked Go sources must name at least one listed research document',
+      }, 'go_sources_helper: the docs index alone must fail the research reference positive control');
+
+      f.write(file, `package example\nvar guide = "${docsPath}"\n`);
+      assert.throws(() => assertTrackedGoDocs(f.cwd),
+        {code: 'ERR_ASSERTION', actual: [`${file}:2: ${docsPath}`]},
+        'go_sources_helper: a tracked Go source must report its unlisted research reference');
+    });
+  }
 });
 
-test('go_literal_probes', async t => {
-  const research = 'docs/research/local-cell/';
-  const unlisted = `${research}component-set-trust.md`;
-  const [policy, sync] = coupledPaths;
-  const leaf = `${research}leaf.md`;
-  const space = `${research}with space.md`;
-  const plain = `${research}plain.md`;
-  const unicode = `${research}café.md`;
-  const documents = [unlisted, policy, sync, leaf, space, plain, unicode];
-  const quoted = text => `var _ = "${text}"`;
-  const raw = text => 'var _ = `' + text + '`';
-  const ref = (path = unlisted, line = 1) => ({path, line});
+test('go_name_probes', async t => {
+  const policy = 'docs/research/local-cell/standalone-policy.md';
+  const sync = 'docs/research/local-cell/sync-contract.md';
+  const readme = 'docs/research/local-cell/README.md';
+  const policyOnFirstLine = {path: policy, line: 1};
   const probes = [
-    [1, quoted(unlisted), [ref()]],
-    [2, raw(unlisted), [ref()]],
-    [3, quoted(unlisted), [ref()]],
-    [4, raw(unlisted), [ref()]],
-    [5, quoted(`../../${unlisted}`), [ref()]],
-    [6, quoted(`${unlisted}: failed`), [ref()]],
-    [7, quoted(`${unlisted}#scope`), [ref()]],
-    [8, quoted(`see (${unlisted})`), [ref()]],
-    [9, quoted(`see ${unlisted}, line 1`), [ref()]],
-    [10, quoted(`open ${unlisted} for details`), [ref()]],
-    [11, quoted(`open ${unlisted}`), [ref()]],
-    [12, quoted(`open ${unlisted}. Then read more.`), [ref()]],
-    [13, `  // See ${unlisted}.`, []],
-    [14, `// ${quoted(unlisted)}`, []],
-    [15, `/* See ${unlisted} */`, []],
-    [16, `/*\n See ${unlisted}.\n */`, []],
-    [17, `var _ = 1 // See ${unlisted}.`, []],
-    [18, `${quoted(unlisted)} // read contract`, [ref()]],
-    [19, quoted(unlisted.replace('.md', '.MD')), []],
-    [20, quoted(`${research}more/note.md`), []],
-    [21, raw(unlisted.replaceAll('/', '\\')), [ref()]],
-    [22, quoted(unlisted.replaceAll('/', '\\\\')), [ref()]],
-    [23, quoted('docs/docs-validation.md'), []],
-    [24, quoted(`other${leaf}`), []],
-    [25, quoted(`testdata/${unlisted}`), []],
-    [26, quoted(sync), [ref(sync)]],
-    [27, raw(policy), [ref(policy)]],
-    [28, quoted(`See ${sync}.`), [ref(sync)]],
-    [29, quoted(`See ${sync} and standalone-policy.md`), [ref(sync)]],
-    [30, `var _ = "docs/research/" + "local-cell/component-set-trust.md"`, []],
-    [31, quoted(space), [ref(space)]],
-    [32, `var _, _ = "${sync}", "${unlisted}"`, [ref(sync), ref()]],
-    [33, [quoted(String.raw`see \"${unlisted}\"`), quoted(String.raw`\u0022${sync}\u0022`)].join('\n'),
-      [ref(), ref(sync, 2)]],
-    [34, raw(`see\n ${unlisted}\n please`), [ref(unlisted, 2)]],
-    [35, quoted(`${research}.hidden.md`), []],
-    [36, raw(`//go:embed ${unlisted}`), [ref()]],
-    [37, `${quoted(unlisted)}\r\n`, [ref()]],
-    [38, `var _, _ = "${unlisted}", 1`, [ref()]],
-    [39, quoted(docsIndexPath), []],
-    [40, quoted(`[contract](${unlisted})`), [ref()]],
-    [41, raw(`go to ${unlisted}#details for more`), [ref()]],
-    [42, quoted(`${plain}.bak`), []],
-    [43, raw(`read ${unlisted}\tnow`), [ref()]],
-    [44, [quoted(String.raw`${unlisted}\n`), quoted(String.raw`\n${sync}`)].join('\n'),
-      [ref(), ref(sync, 2)]],
-    [45, `${quoted(sync)} // See ${unlisted}.`, [ref(sync)]],
-    [46, `/*\n ${quoted(unlisted)}\n */`, []],
-    [47, `var _ = 1 // ${quoted(unlisted)}`, []],
-    [48, `var _ = '"';\n${quoted(unlisted)}`, [ref(unlisted, 2)]],
-    [49, raw(`${unlisted}\r\n${policy}`), [ref(), ref(policy, 2)]],
-    [50, quoted(String.raw`\t\x64\u006f\U00000063s/research/local-cell/caf\xc3\251.md\r`), [ref(unicode)]],
-    [51, quoted(`./${unlisted}`), [ref()]],
-    [52, quoted(`x/../${unlisted}`), []],
-    [53, raw(`..\\..\\${unlisted}`.replaceAll('/', '\\')), [ref()]],
+    ['interpreted string', 'var _ = "standalone-policy.md"', [policyOnFirstLine]],
+    ['raw string', 'var _ = `standalone-policy.md`', [policyOnFirstLine]],
+    ['line comment', '// standalone-policy.md', [policyOnFirstLine]],
+    ['block comment reports the line with the name', '/*\nGuide:\nstandalone-policy.md\n*/',
+      [{path: policy, line: 3}]],
+    ['doubled directory separator', 'var _ = "docs//research/local-cell/standalone-policy.md"', [policyOnFirstLine]],
+    ['dot directory prefix', 'var _ = "./docs/standalone-policy.md"', [policyOnFirstLine]],
+    ['parent directory prefixes', 'var _ = "../../docs/standalone-policy.md"', [policyOnFirstLine]],
+    ['backslash path', 'var _ = `docs\\research\\local-cell\\standalone-policy.md`', [policyOnFirstLine]],
+    ['longer name with a prefix', 'var _ = "xstandalone-policy.md"', [policyOnFirstLine]],
+    ['longer name with a suffix', 'var _ = "standalone-policy.md.bak"', [policyOnFirstLine]],
+    ['repeated name counts once on a line', '// standalone-policy.md standalone-policy.md', [policyOnFirstLine]],
+    ['repeated name counts on each line', '// standalone-policy.md\n// standalone-policy.md\n// standalone-policy.md',
+      [policyOnFirstLine, {path: policy, line: 2}, {path: policy, line: 3}]],
+    ['two document names on one line', '// standalone-policy.md sync-contract.md',
+      [policyOnFirstLine, {path: sync, line: 1}]],
+    ['CRLF preserves the LF line numbers', '// standalone-policy.md\r\n\r\n// standalone-policy.md\r\n',
+      [policyOnFirstLine, {path: policy, line: 3}]],
+    ['no matching name', '// different-guide.md', []],
+    ['the directory README with its directory', 'var _ = "docs/research/local-cell/README.md"', [{path: readme, line: 1}]],
+    ['a README of another directory', '// README.md, docs/README.md and cell/README.md', []],
+    ['stated floor: the directory README by parts', 'var _ = filepath.Join("local-cell", "README.md")', []],
+    ['case-sensitive name', '// Standalone-policy.md', []],
+    ['stated floor: name split across literals', 'var _ = "standalone-" + "policy.md"', []],
+    ['stated floor: name written with an escape', 'var _ = "standalone-\\x70olicy.md"', []],
   ];
-  for (const [number, source, expected] of probes) await t.test(`probe ${number}`, () => {
-    assert.deepEqual(findGoDocReferences(source, documents), expected,
-      `go_literal_probes: Go string references for probe ${number}`);
-  });
+  for (const [name, source, expected] of probes) {
+    await t.test(name, () => {
+      assert.deepEqual(findGoDocReferences(source, [policy, sync, readme]), expected, `go_name_probes: ${name}`);
+    });
+  }
 });
 
 test('raw NUL parser requires complete canonical records and both modes', () => {
