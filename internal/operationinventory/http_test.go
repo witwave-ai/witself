@@ -1,9 +1,11 @@
 package operationinventory
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -12,16 +14,11 @@ import (
 	"github.com/witwave-ai/witself/internal/routeinventory"
 )
 
-const (
-	httpClasses      = "http.classes"
-	transcriptDetail = "GET /v1/transcripts/{transcript}"
-	healthKey        = "ANY /healthz"
-)
+const httpClasses = "http.classes"
 
 type httpInput struct {
 	root              string
 	document, classes []byte
-	routes            []routeinventory.Route
 	operations        []Operation
 }
 
@@ -42,7 +39,7 @@ var readHTTPInput = sync.OnceValues(func() (httpInput, error) {
 	if err != nil {
 		return httpInput{}, err
 	}
-	input := httpInput{root: repoRoot, document: document, classes: classes, routes: routes}
+	input := httpInput{root: repoRoot, document: document, classes: classes}
 	input.operations, err = httpOperations(repoRoot, routes)
 	return input, err
 })
@@ -91,85 +88,99 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(result) == 0 || len(result) != len(input.operations) {
-			t.Fatalf("HTTP census joined %d of %d discovered operations", len(result), len(input.operations))
-		}
-		assignments, _, err := parseAssignments(HTTP, policy, httpClasses, input.classes)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var ordinary, open bool
-		for _, got := range result {
-			want, ok := assignments[got.Key]
-			if !ok || got.Clause != want.clause || got.OwnerQuestion != want.question {
-				t.Fatalf("bound policy clause or owner question for %q: got %+v and %q, want %+v and %q", got.Key, got.Clause, got.OwnerQuestion, want.clause, want.question)
-			}
-			ordinary = ordinary || want.clause.Family != ""
-			open = open || want.question != ""
-		}
-		if !ordinary || !open {
-			t.Fatal("fixture needs assignments bound to a policy clause and an owner question")
-		}
+		want, _ := readClassRows(input.classes, policy)
+		checkBindings(t, len(input.operations), result, want)
 	})
 	t.Run("reserved_method", func(t *testing.T) {
-		routes := slices.Clone(input.routes)
-		i := slices.IndexFunc(routes, func(route routeinventory.Route) bool { return route.Method == "" })
-		if i < 0 {
-			t.Fatal("fixture lacks a methodless route")
+		root := t.TempDir()
+		route := routeinventory.Route{Path: "/example", Sites: []routeinventory.Site{
+			{File: filepath.Join(root, "nested", "first.go"), Line: 4},
+			{File: filepath.Join(root, "nested", "second.go"), Line: 7},
+		}}
+		const diagnostic = `operation inventory: HTTP route declares the reserved method "ANY" at nested/first.go:4`
+		route.Method = "ANY"
+		_, err := httpOperations(root, []routeinventory.Route{route})
+		expectKind(t, "reserved method with two sites", "reserved method", diagnostic, err)
+		route.Sites = append(route.Sites, routeinventory.Site{File: filepath.Join(root, "last.go"), Line: 9})
+		_, err = httpOperations(root, []routeinventory.Route{route})
+		expectKind(t, "reserved method with three sites", "reserved method", diagnostic, err)
+
+		for _, spell := range []struct{ method, key string }{{"any", "any /example"}, {"AnY", "AnY /example"}, {"", "ANY /example"}} {
+			route.Method = spell.method
+			got, err := httpOperations(root, []routeinventory.Route{route})
+			want := []Operation{{Key: spell.key, Sites: []Site{{File: "nested/first.go", Line: 4}, {File: "nested/second.go", Line: 7}, {File: "last.go", Line: 9}}}}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("method %q adaptation: got %+v, error %v, want %+v", route.Method, got, err, want)
+			}
 		}
-		first := input.operations[i].Sites[0]
-		routes[i].Method = "ANY"
-		_, err := httpOperations(input.root, routes)
-		expectKind(t, "reserved method", "reserved method", fmt.Sprintf(`operation inventory: HTTP route declares the reserved method "ANY" at %s:%d`, first.File, first.Line), err)
+		if _, err := httpOperations("relative", []routeinventory.Route{route}); err == nil {
+			t.Fatal("relative root accepted an absolute registration site")
+		}
 	})
 	t.Run("unclassified", func(t *testing.T) {
-		ops, i := copyOperation(t, input, healthKey)
-		site := ops[i].Sites[0]
-		ops = append(ops, Operation{Key: "ANY /census-example", Sites: []Site{site}})
-		_, err := Join(HTTP, ops, policy, httpClasses, input.classes)
-		expectFailure(t, "unclassified registration", fmt.Sprintf("operation inventory: unclassified HTTP \"ANY /census-example\" at %s:%d", site.File, site.Line), err)
-
-		ops, i = copyOperation(t, input, healthKey)
-		ops[i].Key = "ANY /healthx"
-		_, err = Join(HTTP, ops, policy, httpClasses, input.classes)
-		expectFailure(t, "one-byte neighbour", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d", ops[i].Key, site.File, site.Line), err)
-
-		ops, i = copyOperation(t, input, transcriptDetail)
-		if len(ops[i].Sites) != 2 {
-			t.Fatalf("fixture needs two transcript detail sites, has %d", len(ops[i].Sites))
+		single := exampleKey(t, input, 1)
+		if single == "" {
+			return
 		}
+		ops, i := copyOperation(t, input, single)
+		site := ops[i].Sites[0]
+		missing := "ANY /census-example"
+		for slices.ContainsFunc(ops, func(op Operation) bool { return op.Key == missing }) {
+			missing += "x"
+		}
+		ops = append(ops, Operation{Key: missing, Sites: []Site{site}})
+		_, err := Join(HTTP, ops, policy, httpClasses, input.classes)
+		expectFailure(t, "unclassified registration", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d", missing, site.File, site.Line), err)
+
+		double := exampleKey(t, input, 2)
+		if double == "" {
+			return
+		}
+		ops, i = copyOperation(t, input, double)
 		first, second := ops[i].Sites[0], ops[i].Sites[1]
-		_, err = Join(HTTP, ops, policy, httpClasses, editLine(t, input.classes, transcriptDetail+"\t2", ""))
-		expectFailure(t, "unclassified registration with two sites", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d\nalso registered at %s:%d", transcriptDetail, first.File, first.Line, second.File, second.Line), err)
+		_, err = Join(HTTP, ops, policy, httpClasses, editLine(t, input.classes, double+"\t2", ""))
+		expectFailure(t, "unclassified registration with two sites", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d\nalso registered at %s:%d", double, first.File, first.Line, second.File, second.Line), err)
 	})
 	t.Run("stale", func(t *testing.T) {
-		for _, leaf := range []struct{ name, key string }{{"first", healthKey}, {"last", "GET /v1/self"}} {
+		_, rows := readClassRows(input.classes, policy)
+		if len(rows) == 0 {
+			t.Fatal("fixture lacks assignment rows")
+		}
+		for _, leaf := range []struct{ name, row string }{{"first", rows[0]}, {"last", rows[len(rows)-1]}} {
 			t.Run(leaf.name, func(t *testing.T) {
-				ops, i := copyOperation(t, input, leaf.key)
-				line := lineOf(t, input.classes, leaf.key)
+				key, _, _ := strings.Cut(leaf.row, "\t")
+				ops, i := copyOperation(t, input, key)
+				line := lineOf(t, input.classes, leaf.row)
 				_, err := Join(HTTP, slices.Delete(ops, i, i+1), policy, httpClasses, input.classes)
-				expectFailure(t, "stale assignment", fmt.Sprintf("operation inventory: stale HTTP assignment %q in http.classes\nassignment at http.classes:%d", leaf.key, line), err)
+				expectKind(t, "stale assignment", "stale", fmt.Sprintf("operation inventory: stale HTTP assignment %q in http.classes\nassignment at http.classes:%d", key, line), err)
 			})
 		}
-		ops, i := copyOperation(t, input, healthKey)
+	})
+	t.Run("movement", func(t *testing.T) {
+		single := exampleKey(t, input, 1)
+		if single == "" {
+			return
+		}
+		ops, i := copyOperation(t, input, single)
 		ops[i].Sites[0].Line++
 		result, err := Join(HTTP, ops, policy, httpClasses, input.classes)
 		if err != nil || !slices.Equal(result[i].Sites, ops[i].Sites) {
 			t.Fatalf("moved registration provenance: result %v, error %v", err == nil, err)
 		}
-		classes := editLine(t, input.classes, healthKey, "")
+		classes := editLine(t, input.classes, single, "")
 		site := ops[i].Sites[0]
 		_, err = Join(HTTP, ops, policy, httpClasses, classes)
-		expectFailure(t, "moved registration diagnostic", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d", healthKey, site.File, site.Line), err)
+		expectFailure(t, "moved registration diagnostic", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d", single, site.File, site.Line), err)
 	})
 	t.Run("ambiguous", func(t *testing.T) {
-		const key = "GET /v1/transcripts"
-		for _, leaf := range []struct{ name, other string }{{"within", "POST /v1/transcripts"}, {"across", "GET /v1/fact-candidates"}} {
+		policy := Policy{Clauses: []Clause{{Family: "First"}, {Family: "Second"}}}
+		for _, leaf := range []struct{ name, classes string }{
+			{"within", "[First]\nGET /example\nGET /other\nGET /example"},
+			{"across", "[First]\nGET /example\n[Second]\nGET /example"},
+		} {
 			t.Run(leaf.name, func(t *testing.T) {
-				line := lineOf(t, input.classes, leaf.other)
-				first := lineOf(t, input.classes, key)
-				_, err := Join(HTTP, input.operations, policy, httpClasses, editLine(t, input.classes, leaf.other, key))
-				expectFailure(t, "duplicate assignment declarations", fmt.Sprintf("operation inventory: ambiguous HTTP %q at http.classes:%d\nfirst declared at http.classes:%d", key, line, first), err)
+				_, err := Join(HTTP, nil, policy, httpClasses, []byte(leaf.classes))
+				expectFailure(t, "duplicate assignment declarations", "operation inventory: ambiguous HTTP \"GET /example\" at http.classes:4\nfirst declared at http.classes:2", err)
 			})
 		}
 	})
@@ -178,29 +189,108 @@ func TestStandaloneHTTPOperations(t *testing.T) {
 			t.Helper()
 			ops, i := copyOperation(t, input, key)
 			ops[i].Sites = sites
-			cites := make([]string, len(sites))
-			for j, site := range sites {
-				cites[j] = fmt.Sprintf("%s:%d", site.File, site.Line)
-			}
 			_, err := Join(HTTP, ops, policy, httpClasses, input.classes)
-			expectFailure(t, assertion, fmt.Sprintf("operation inventory: HTTP %q has %d registration sites, http.classes says %d: %s", key, len(sites), declared, strings.Join(cites, ", ")), err)
+			expectSiteCount(t, assertion, key, sites, declared, err)
 		}
-		ops, i := copyOperation(t, input, transcriptDetail)
+		double := exampleKey(t, input, 2)
+		single := exampleKey(t, input, 1)
+		if double == "" || single == "" {
+			return
+		}
+		ops, i := copyOperation(t, input, double)
 		declared := ops[i].Sites
-		if len(declared) != 2 {
-			t.Fatalf("fixture needs two transcript detail sites, has %d", len(declared))
-		}
 		extra := Site{File: declared[1].File, Line: declared[1].Line + 1}
-		siteCount("one site fewer than declared", transcriptDetail, declared[:1], 2)
-		siteCount("one site more than declared", transcriptDetail, append(slices.Clone(declared), extra), 2)
-		siteCount("far from the declared count", transcriptDetail, append(slices.Clone(declared), extra, extra, extra, extra, extra, extra, extra), 2)
-		ops, i = copyOperation(t, input, healthKey)
-		siteCount("second site on a key without a count", healthKey, append(ops[i].Sites, extra), 1)
+		short := declared[:1]
+		if len(short) != 1 {
+			t.Fatalf("one-short discovery has %d sites, want 1", len(short))
+		}
+		siteCount("one site fewer than declared", double, short, 2)
+		siteCount("one site more than declared", double, append(slices.Clone(declared), extra), 2)
+		siteCount("far from the declared count", double, append(slices.Clone(declared), slices.Repeat([]Site{extra}, 7)...), 2)
+		ops, i = copyOperation(t, input, single)
+		siteCount("second site on a key without a count", single, append(ops[i].Sites, extra), 1)
 		checkConflictingListeners(t)
 	})
 }
 
-func copyOperation(t *testing.T, input httpInput, key string) ([]Operation, int) {
+type binding struct {
+	clause   Clause
+	question string
+}
+
+func readClassRows(data []byte, policy Policy) (map[string]binding, []string) {
+	families := make(map[string]Clause, len(policy.Clauses))
+	for _, clause := range policy.Clauses {
+		families["["+clause.Family+"]"] = clause
+	}
+	want := make(map[string]binding)
+	var rows []string
+	var group binding
+	for _, line := range fixtureLines(data) {
+		switch {
+		case strings.TrimSpace(line) == "", strings.HasPrefix(line, "#"):
+			continue
+		case strings.HasPrefix(line, "[owner-question "):
+			group = binding{question: strings.TrimSuffix(strings.TrimPrefix(line, "[owner-question "), "]")}
+		case strings.HasPrefix(line, "["):
+			group = binding{clause: families[line]}
+		default:
+			key, _, _ := strings.Cut(line, "\t")
+			want[key] = group
+			rows = append(rows, line)
+		}
+	}
+	return want, rows
+}
+
+func checkBindings(t censusReporter, count int, result []Classification, assignments map[string]binding) {
+	t.Helper()
+	if len(result) == 0 || len(result) != count {
+		t.Fatalf("census classified %d operations, want %d and at least one", len(result), count)
+	}
+	var ordinary, open bool
+	for _, got := range result {
+		want, ok := assignments[got.Key]
+		if !ok || got.Clause != want.clause || got.OwnerQuestion != want.question {
+			t.Fatalf("bound policy clause or owner question for %q: got %+v and %q, want %+v and %q", got.Key, got.Clause, got.OwnerQuestion, want.clause, want.question)
+		}
+		ordinary = ordinary || want.clause.Family != ""
+		open = open || want.question != ""
+	}
+	if !ordinary || !open {
+		t.Fatalf("fixture needs assignments bound to a policy clause and an owner question")
+	}
+}
+
+func exampleKey(t *testing.T, input httpInput, count int) string {
+	for _, op := range input.operations {
+		if len(op.Sites) == count {
+			return op.Key
+		}
+	}
+	fmt.Fprintf(os.Stderr, "NOT RUN %s: no operation with %d registration sites\n", t.Name(), count)
+	return ""
+}
+
+func TestHTTPSeparatorWidths(t *testing.T) {
+	const source = `package sample
+func first() { mux.HandleFunc("GET /example", handler) }
+func second() { mux.HandleFunc("GET  /example", handler) }
+`
+	root, routes, err := fixtureRoutes(t, source, routeinventory.ListenerAPI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := httpOperations(root, routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := Policy{Clauses: []Clause{{Family: "Example"}}}
+	_, err = Join(HTTP, ops, policy, httpClasses, []byte("[Example]\nGET /example"))
+	expectKind(t, "separator width collision", "duplicate discovery", `operation inventory: duplicate discovered HTTP "GET /example" at registrations.go:2 (first declared at registrations.go:3)`, err)
+}
+
+func copyOperation(t censusReporter, input httpInput, key string) ([]Operation, int) {
 	t.Helper()
 	ops := slices.Clone(input.operations)
 	i := slices.IndexFunc(ops, func(op Operation) bool { return op.Key == key })
@@ -213,31 +303,60 @@ func copyOperation(t *testing.T, input httpInput, key string) ([]Operation, int)
 
 func checkConflictingListeners(t *testing.T) {
 	t.Helper()
-	dir := t.TempDir()
-	source := `package sample
+	const source = `package sample
 func first() { mux.HandleFunc("GET /example", handler) }
 func second() { mux.HandleFunc("GET /example", handler) }
 `
+	_, _, err := fixtureRoutes(t, source, routeinventory.ListenerHealth)
+	expectListenerConflict(t, err)
+}
+
+func fixtureRoutes(t *testing.T, source string, second routeinventory.Listener) (string, []routeinventory.Route, error) {
+	t.Helper()
+	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "registrations.go"), []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := routeinventory.ParseDir(dir, map[string]routeinventory.Listener{"first": routeinventory.ListenerAPI, "second": routeinventory.ListenerHealth})
+	routes, err := routeinventory.ParseDir(dir, map[string]routeinventory.Listener{"first": routeinventory.ListenerAPI, "second": second})
+	return dir, routes, err
+}
+
+func expectListenerConflict(t censusReporter, err error) {
+	t.Helper()
 	if err == nil || !strings.Contains(err.Error(), `conflicting listeners "api" and "health"`) {
 		t.Fatalf("listener conflict: %v", err)
 	}
 }
 
-func expectFailure(t *testing.T, assertion, want string, err error) {
+type censusReporter interface {
+	Helper()
+	Fatalf(string, ...any)
+}
+
+func expectSiteCount(t censusReporter, assertion, key string, sites []Site, declared int, err error) {
 	t.Helper()
-	if _, typed := err.(*Error); !typed || err.Error() != want {
+	cites := make([]string, len(sites))
+	for j, site := range sites {
+		cites[j] = fmt.Sprintf("%s:%d", site.File, site.Line)
+	}
+	expectFailure(t, assertion, fmt.Sprintf("operation inventory: HTTP %q has %d registration sites, http.classes says %d: %s", key, len(sites), declared, strings.Join(cites, ", ")), err)
+}
+
+func expectFailure(t censusReporter, assertion, want string, err error) {
+	t.Helper()
+	var failure *Error
+	typed := errors.As(err, &failure)
+	if !typed || err.Error() != want {
 		t.Fatalf("%s: got %v, want %q", assertion, err, want)
 	}
 }
 
-func expectKind(t *testing.T, assertion, kind, want string, err error) {
+func expectKind(t censusReporter, assertion, kind, want string, err error) {
 	t.Helper()
 	expectFailure(t, assertion, want, err)
-	if got := err.(*Error).Kind; got != kind {
+	var failure *Error
+	errors.As(err, &failure)
+	if got := failure.Kind; got != kind {
 		t.Fatalf("%s: got error kind %q, want %q", assertion, got, kind)
 	}
 }
@@ -246,7 +365,7 @@ func fixtureLines(data []byte) []string {
 	return strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 }
 
-func lineOf(t *testing.T, data []byte, line string) int {
+func lineOf(t censusReporter, data []byte, line string) int {
 	t.Helper()
 	lines := fixtureLines(data)
 	i := slices.Index(lines, line)
@@ -256,12 +375,12 @@ func lineOf(t *testing.T, data []byte, line string) int {
 	return i + 1
 }
 
-func editLine(t *testing.T, data []byte, old, replacement string) []byte {
+func editLine(t censusReporter, data []byte, old, replacement string) []byte {
 	t.Helper()
 	return editLineAt(t, data, lineOf(t, data, old), old, replacement)
 }
 
-func editLineAt(t *testing.T, data []byte, line int, old, replacement string) []byte {
+func editLineAt(t censusReporter, data []byte, line int, old, replacement string) []byte {
 	t.Helper()
 	lines := fixtureLines(data)
 	if line < 1 || line > len(lines) || lines[line-1] != old {

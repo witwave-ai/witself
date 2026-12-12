@@ -74,7 +74,9 @@ func checkPolicyRows(t *testing.T, input httpInput) {
 		}
 		first := policy.Clauses[0]
 		line := fixtureLines(lf)[first.Line-1]
-		reworded, err := parsePolicy(editLineAt(t, lf, first.Line, line, strings.Replace(line, " — "+first.Disposition+" |", " — reworded proposal |", 1)))
+		cells := strings.SplitN(line, "|", 3)
+		cells[1] = " " + first.Family + " — reworded proposal "
+		reworded, err := parsePolicy(editLineAt(t, lf, first.Line, line, strings.Join(cells, "|")))
 		if err != nil || reworded.Clauses[0].Disposition != "reworded proposal" {
 			t.Fatalf("reworded policy disposition: %v", err)
 		}
@@ -99,15 +101,5 @@ func checkPolicyRows(t *testing.T, input httpInput) {
 		edited := editLine(t, input.classes, group, "[Edited standalone clause]")
 		_, err := Join(HTTP, input.operations, policy, httpClasses, edited)
 		expectFailure(t, "unknown assignment clause", fmt.Sprintf("operation inventory: unknown standalone clause \"Edited standalone clause\" in http.classes\ngroup at http.classes:%d", line), err)
-
-		const openKey = "ANY /sync-readyz"
-		ops, i := copyOperation(t, input, openKey)
-		joined, err := Join(HTTP, ops, policy, httpClasses, input.classes)
-		if err != nil || joined[i].OwnerQuestion != "U04" || joined[i].Clause != (Clause{}) {
-			t.Fatalf("declared owner question did not survive the Join: %v", err)
-		}
-		site := ops[i].Sites[0]
-		_, err = Join(HTTP, ops, policy, httpClasses, editLine(t, input.classes, openKey, ""))
-		expectFailure(t, "question group with missing key", fmt.Sprintf("operation inventory: unclassified HTTP %q at %s:%d", openKey, site.File, site.Line), err)
 	})
 }

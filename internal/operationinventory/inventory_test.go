@@ -2,8 +2,73 @@ package operationinventory
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 )
+
+func TestJoinRefusals(t *testing.T) {
+	const group = "[Example]\n"
+	policy := Policy{Clauses: []Clause{{Family: "Example", Disposition: "proposed supported", Line: 4}}}
+	first := Operation{"GET /first", []Site{{File: "example.go", Line: 8}}}
+	last := Operation{"GET /last", []Site{{File: "example.go", Line: 9}}}
+	three := Operation{first.Key, append(slices.Clone(first.Sites), last.Sites[0], Site{File: "example.go", Line: 10})}
+	const classes = group + "GET /first\nGET /last"
+	for _, row := range []struct {
+		name, classes, kind, want string
+		ops                       []Operation
+	}{
+		{"stale_first", classes, "stale", "stale HTTP assignment \"GET /first\" in http.classes\nassignment at http.classes:2", []Operation{last}},
+		{"stale_last", classes, "stale", "stale HTTP assignment \"GET /last\" in http.classes\nassignment at http.classes:3", []Operation{first}},
+		{"stale_singleton", group + "GET /last", "stale", "stale HTTP assignment \"GET /last\" in http.classes\nassignment at http.classes:2", nil},
+		{"stale_no_discovery", classes, "stale", "stale HTTP assignment \"GET /first\" in http.classes\nassignment at http.classes:2", nil},
+		{"duplicate_same_site", classes, "duplicate discovery", "duplicate discovered HTTP \"GET /first\" at example.go:8 (first declared at example.go:8)", []Operation{first, first, last}},
+		{"duplicate_after_other_key", classes, "duplicate discovery", "duplicate discovered HTTP \"GET /first\" at example.go:8 (first declared at example.go:8)", []Operation{first, last, first}},
+		{"duplicate_unequal_sites", group + "GET /first\t3", "duplicate discovery", "duplicate discovered HTTP \"GET /first\" at example.go:8 (first declared at example.go:8, example.go:9, example.go:10)", []Operation{three, first}},
+		{"unclassified_one_site", group, "unclassified", "unclassified HTTP \"GET /first\" at example.go:8", []Operation{first}},
+		{"unclassified_in_question_group", "# owner-question U04 — pending\n[owner-question U04]\n", "unclassified", "unclassified HTTP \"GET /first\" at example.go:8", []Operation{first}},
+		{"one_byte_neighbour", group + "GET /firsx", "unclassified", "unclassified HTTP \"GET /first\" at example.go:8", []Operation{first}},
+		{"unclassified_three_sites", group, "unclassified", "unclassified HTTP \"GET /first\" at example.go:8\nalso registered at example.go:9\nalso registered at example.go:10", []Operation{three}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			_, err := Join(HTTP, row.ops, policy, httpClasses, []byte(row.classes))
+			expectKind(t, row.name, row.kind, "operation inventory: "+row.want, err)
+		})
+	}
+	for _, row := range []struct {
+		name, assignment string
+		actual, declared int
+	}{
+		{"one_against_three", "GET /first\t3", 1, 3},
+		{"ten_against_one", "GET /first", 10, 1},
+		{"one_against_eight", "GET /first\t8", 1, 8},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sites := slices.Repeat(first.Sites, row.actual)
+			_, err := Join(HTTP, []Operation{{Key: first.Key, Sites: sites}}, policy, httpClasses, []byte(group+row.assignment))
+			expectSiteCount(t, row.name, first.Key, sites, row.declared, err)
+		})
+	}
+}
+
+func TestIndependentPolicyBindings(t *testing.T) {
+	const classes = "# owner-question U08 — pending\n[Alpha]\nGET /a\n[owner-question U08]\nGET /q\n[Beta]\nGET /b"
+	policy := Policy{Clauses: []Clause{{Family: "Alpha", Disposition: "proposed supported", Line: 4}, {Family: "Beta", Disposition: "proposed blocked", Line: 5}}}
+	ops := []Operation{
+		{Key: "GET /b", Sites: []Site{{File: "example.go", Line: 8}}},
+		{Key: "GET /a", Sites: []Site{{File: "example.go", Line: 9}}},
+		{Key: "GET /q", Sites: []Site{{File: "example.go", Line: 10}}},
+	}
+	want := map[string]binding{
+		"GET /a": {clause: Clause{Family: "Alpha", Disposition: "proposed supported", Line: 4}},
+		"GET /b": {clause: Clause{Family: "Beta", Disposition: "proposed blocked", Line: 5}},
+		"GET /q": {question: "U08"},
+	}
+	got, err := Join(HTTP, ops, policy, httpClasses, []byte(classes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBindings(t, len(ops), got, want)
+}
 
 func TestInvalidInventoryInput(t *testing.T) {
 	const family = "Example family"
@@ -47,6 +112,14 @@ func TestInvalidInventoryInput(t *testing.T) {
 		{"missing_closing_bracket", "[" + family + " \n" + key, "ungrouped", ungrouped, HTTP, key},
 		{"unmarked_question", "# owner-question U01 — question\n[U01]\n" + key, "unknown clause", "unknown standalone clause \"U01\" in http.classes\ngroup at http.classes:2", HTTP, key},
 		{"padded_family", "[ " + family + " ]\n" + key, "unknown clause", "unknown standalone clause \" Example family \" in http.classes\ngroup at http.classes:1", HTTP, key},
+		{"left_padded_family", "[ " + family + "]\n" + key, "unknown clause", "unknown standalone clause \" Example family\" in http.classes\ngroup at http.classes:1", HTTP, key},
+		{"right_padded_family", "[" + family + " ]\n" + key, "unknown clause", "unknown standalone clause \"Example family \" in http.classes\ngroup at http.classes:1", HTTP, key},
+		{"signed_site_count", group + key + "\t+2", "site annotation", badCount, HTTP, key},
+		{"lowercase_question", "# owner-question u01 — question\n" + group + key, "question definition", badQuestion + "1", HTTP, key},
+		{"late_question_definition", "# owner-question U09 — first\n# owner-question U08 — another\n" + group + key + "\n\n# owner-question U09 — again", "question definition", badQuestion + "6", HTTP, key},
+		{"late_group", group + key + "\n# owner-question U08 — another\n[owner-question U08]\nGET /other\n" + group, "duplicate group", "duplicate HTTP group \"Example family\" at http.classes:6 (first declared at http.classes:1)", HTTP, key},
+		{"family_then_question", "# owner-question U08 — question\n" + group + key + "\n[owner-question U08]\n" + key, "ambiguous", "ambiguous HTTP \"GET /example\" at http.classes:5\nfirst declared at http.classes:3", HTTP, key},
+		{"question_then_family", "# owner-question U08 — question\n[owner-question U08]\n" + key + "\n" + group + key, "ambiguous", "ambiguous HTTP \"GET /example\" at http.classes:5\nfirst declared at http.classes:3", HTTP, key},
 		{"empty_site_count", group + key + "\t", "site annotation", badCount, HTTP, key},
 		{"zero_site_count", group + key + "\t0", "site annotation", badCount, HTTP, key},
 		{"negative_site_count", group + key + "\t-1", "site annotation", badCount, HTTP, key},
@@ -99,6 +172,11 @@ func TestInvalidPolicyMatrix(t *testing.T) {
 	}{
 		{"missing heading", "", "missing heading", "standalone policy heading missing", 0},
 		{"title_suffix", matrixHeading + " appendix\n" + matrixHeader + "\n" + matrixDelimiter + "\n" + row, "missing heading", "standalone policy heading missing", 0},
+		{"padded_title", " " + matrixHeading + "\t\n" + matrix[len(heading):] + row, "missing heading", "standalone policy heading missing", 0},
+		{"padded_header", heading + " " + matrixHeader + "\t\n" + matrixDelimiter + "\n" + row, "header", "standalone policy header mismatch", 2},
+		{"padded_delimiter", header + " " + matrixDelimiter + "\t\n" + row, "delimiter", "standalone policy delimiter mismatch", 3},
+		{"indented_boundary", heading + "  ## Another section\n" + matrix[len(heading):] + row, "missing matrix", "standalone policy table missing", 1},
+		{"indented_pipe_row", heading + "  | different |\n" + matrixHeader + "\n" + matrixDelimiter + "\n" + row, "header", "standalone policy header mismatch", 2},
 		{"level_one_boundary", heading + "# Another section\n" + matrix[len(heading):] + row, "missing matrix", "standalone policy table missing", 1},
 		{"level_three_boundary", heading + "### A subsection\n" + matrix[len(heading):] + row, "missing matrix", "standalone policy table missing", 1},
 		{"header_suffix", heading + matrixHeader + " trailing\n" + matrixDelimiter + "\n" + row, "header", "standalone policy header mismatch", 2},
@@ -126,6 +204,11 @@ func TestInvalidPolicyMatrix(t *testing.T) {
 		_, err := parsePolicy([]byte(matrix + row + "\n" + row))
 		expectFailure(t, "duplicate clause", "operation inventory: duplicate standalone clause \"Example\" at "+fmt.Sprintf("%s:5 (first declared at %s:4)", policyPath, policyPath), err)
 	})
+	t.Run("nonadjacent_duplicate", func(t *testing.T) {
+		other := "| Other — proposed deferred | actor | gate | conflict | deletion | evidence |"
+		_, err := parsePolicy([]byte(matrix + row + "\n" + other + "\n" + row))
+		expectKind(t, "nonadjacent duplicate clause", "duplicate clause", fmt.Sprintf("operation inventory: duplicate standalone clause %q at %s:6 (first declared at %s:4)", "Example", policyPath, policyPath), err)
+	})
 	t.Run("prose_with_pipe", func(t *testing.T) {
 		got, err := parsePolicy([]byte(matrix + row + "\nAfter the table | in prose"))
 		want := Clause{Family: "Example", Disposition: "proposed supported", Line: 4}
@@ -136,6 +219,12 @@ func TestInvalidPolicyMatrix(t *testing.T) {
 }
 
 func TestValidInventoryInput(t *testing.T) {
+	t.Run("empty_inputs", func(t *testing.T) {
+		got, err := Join(HTTP, nil, Policy{}, httpClasses, nil)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("empty census: got %+v, error %v", got, err)
+		}
+	})
 	const key, group = "GET /example", "[Example family]\n"
 	clause := Clause{Family: "Example family", Disposition: "proposed supported", Line: 3}
 	policy := Policy{Clauses: []Clause{clause}}
