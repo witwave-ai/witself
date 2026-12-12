@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/witwave-ai/witself/internal/client"
+	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
 
@@ -35,8 +37,20 @@ type witselfMCPCurationBackend interface {
 	GetMemoryCurationStatus(context.Context, string) (client.MemoryCurationStatus, error)
 }
 
+var errMCPCurationRouteChanged = errors.New("the account's connection route changed after this client started and the client must be restarted before curating")
+
 func (b configuredMCPBackend) curationConnection(ctx context.Context) (agentConnection, client.MemoryCurationPreflight, error) {
-	conn, err := connectAgent(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile)
+	if b.routeSnapshot {
+		_, account, err := local.ResolveAccount(b.cfg.Account)
+		if err != nil {
+			return agentConnection{}, client.MemoryCurationPreflight{}, err
+		}
+		route := account.Route
+		if (b.route == nil && route != nil) || (b.route != nil && (route == nil || *b.route != *route)) {
+			return agentConnection{}, client.MemoryCurationPreflight{}, errMCPCurationRouteChanged
+		}
+	}
+	conn, err := b.connectRoute(ctx)
 	if err != nil {
 		return agentConnection{}, client.MemoryCurationPreflight{}, err
 	}

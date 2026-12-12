@@ -165,14 +165,15 @@ func (b configuredMCPBackend) connectAndVerify(ctx context.Context, includeFacts
 	})
 }
 
-func (b configuredMCPBackend) connectAndVerifyOptions(ctx context.Context, opts client.SelfOptions) (agentConnection, client.SelfDigest, error) {
-	var conn agentConnection
-	var err error
+func (b configuredMCPBackend) connectRoute(ctx context.Context) (agentConnection, error) {
 	if b.routeSnapshot {
-		conn, err = connectAgentWithRouteSnapshot(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile, connectionLocate, b.route)
-	} else {
-		conn, err = connectAgent(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile)
+		return connectAgentWithRouteSnapshot(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile, connectionLocate, b.route)
 	}
+	return connectAgent(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile)
+}
+
+func (b configuredMCPBackend) connectAndVerifyOptions(ctx context.Context, opts client.SelfOptions) (agentConnection, client.SelfDigest, error) {
+	conn, err := b.connectRoute(ctx)
 	if err != nil {
 		return agentConnection{}, client.SelfDigest{}, err
 	}
