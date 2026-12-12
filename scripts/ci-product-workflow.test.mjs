@@ -970,7 +970,7 @@ function assertLocalcellWindowsUnitJob(ci) {
     [
       '$goExit = 1',
       '& {',
-      '  go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=45m',
+      '  go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=60m',
       '  $script:goExit = $LASTEXITCODE',
       '} | node scripts/ci-go-test-json-check.mjs',
       '$parserExit = $LASTEXITCODE',
