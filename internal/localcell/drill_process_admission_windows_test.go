@@ -102,7 +102,8 @@ func testDrillLaunchWindowsPaths(t *testing.T) {
 			case "pgdata_trailing_dot":
 				spelledPG = clone + `.\pg`
 			case "pgdata_trailing_space":
-				spelledPG = clone + ` \pg`
+				// Win32 drops a trailing space only at the end of the whole path.
+				spelledPG = pg + " "
 			case "pgdata_verbatim_prefix":
 				spelledPG = `\\?\` + pg
 			}
