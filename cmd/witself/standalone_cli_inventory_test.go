@@ -258,6 +258,31 @@ func TestStandaloneCLIOperations(t *testing.T) {
 		}
 	})
 	for _, row := range []struct {
+		name, file, old, replacement, declaration, diagnostic string
+	}{
+		{
+			"switch-selector", "cmd/witself/billing.go", "switch args[0] {", "switch args[1] {",
+			"func billingCmd(args []string) int {",
+			`operation inventory: CLI dispatcher billingCmd found no verbs for prefix "billing" and selector "args[0]" at %s:%d`,
+		},
+		{
+			"missing-scope", "cmd/witself/memory_vector.go", `if args[0] == "profile" {`, `if (args[0] == "profile") {`,
+			"func memoryVector(args []string) int {",
+			`operation inventory: CLI dispatcher memoryVector found no verbs for prefix "memory vector profile" and selector "args[1]" at %s:%d`,
+		},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input, _ := editSource(t, row.file, row.old, row.replacement)
+			source, err := input(row.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			line := cliSourceLine(t, string(source), row.declaration)
+			_, err = operationinventory.CLIVerbs(input)
+			cliFailure(t, "empty manifest row diagnostic", "empty dispatcher row", fmt.Sprintf(row.diagnostic, row.file, line), err)
+		})
+	}
+	for _, row := range []struct {
 		name, file, old, replacement, added, removed string
 	}{
 		{"issuer-add", mainFile, revokeCase, strings.Replace(revokeCase, `"revoke"`, `"revoke", "preview"`, 1), "token preview", ""},
@@ -273,6 +298,17 @@ func TestStandaloneCLIOperations(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			input, line := editSource(t, row.file, row.old, row.replacement)
 			_, err := result(input)
+			if row.name == "generator-remove" {
+				source, readErr := input(row.file)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				declarationLine := cliSourceLine(t, string(source), "func passwordCmd(args []string) int {")
+				cliFailure(t, "empty manifest row diagnostic", "empty dispatcher row", fmt.Sprintf(
+					`operation inventory: CLI dispatcher passwordCmd found no verbs for prefix "password" and selector "args[0]" at %s:%d`,
+					generationFile, declarationLine), err)
+				return
+			}
 			if row.added == "" {
 				data, readErr := read(assignments)
 				if readErr != nil {

@@ -181,9 +181,15 @@ func CLIVerbs(read func(string) ([]byte, error)) ([]Operation, error) {
 		if len(declarations) != 1 {
 			return nil, fatal("dispatcher declaration", "CLI dispatcher %s has %d declarations in %s, want one", entry.function, len(declarations), file)
 		}
-		verbs, err := source.verbs(entry.cliView, declarations[0])
+		declaration := declarations[0]
+		verbs, err := source.verbs(entry.cliView, declaration)
 		if err != nil {
 			return nil, err
+		}
+		if len(verbs) == 0 {
+			site := source.site(declaration.Pos())
+			return nil, fatal("empty dispatcher row", "CLI dispatcher %s found no verbs for prefix %q and selector %q at %s:%d",
+				entry.function, entry.prefix, entry.selector, site.File, site.Line)
 		}
 		result = append(result, verbs...)
 	}
