@@ -132,6 +132,7 @@ var cliViews = []struct {
 	{"main.go", cliView{"operatorCmd", "operator", "args[0]", "", token.ILLEGAL}},
 	{"main.go", cliView{"realmCmd", "realm", "args[0]", "", token.ILLEGAL}},
 	{"main.go", cliView{"selfCmd", "self", "args[0]", "", token.ILLEGAL}},
+	{"main.go", cliView{"tokenCmd", "token", "args[0]", "", token.ILLEGAL}},
 	{"main.go", cliView{"transcriptCmd", "transcript", "args[0]", "", token.ILLEGAL}},
 	{"managed_hooks.go", cliView{"managedHooksCmd", "_managed-hooks", "args[0]", "", token.NEQ}},
 	{"mcp.go", cliView{"mcpCmd", "mcp", "args[0]", "", token.NEQ}},
@@ -146,8 +147,10 @@ var cliViews = []struct {
 	{"message.go", cliView{"messageCmd", "message", "args[0]", "", token.ILLEGAL}},
 	{"message_request.go", cliView{"messageRequestCmd", "message request", "args[0]", "", token.ILLEGAL}},
 	{"message_runner_cleanup.go", cliView{"messageRunnerCmd", "message runner", "args[0]", "", token.NEQ}},
+	{"password.go", cliView{"passwordCmd", "password", "args[0]", "", token.NEQ}},
 	{"plan.go", cliView{"planCmd", "plan", "args[0]", "", token.ILLEGAL}},
 	{"realm_email_alias.go", cliView{"realmEmailAliasCmd", "realm email-alias", "args[0]", "", token.ILLEGAL}},
+	{"secret.go", cliView{"secretCmd", "secret", "args[0]", "", token.ILLEGAL}},
 	{"secret.go", cliView{"vaultCmd", "vault", "args[0]", "", token.NEQ}},
 	{"secret.go", cliView{"vaultCmd", "vault key", "args[1]", "", token.ILLEGAL}},
 	{"totp.go", cliView{"totpCmd", "totp", "args[0]", "", token.ILLEGAL}},
@@ -202,10 +205,7 @@ var cliDispatchExclusions = []cliDispatchID{
 	{"main.go", "main"},                                       // Selects startup behavior before run.
 	{"main.go", "journalRepairInvocation"},                    // Recognizes the repair path during startup.
 	{"main.go", "applyStartupWitselfHome"},                    // Selects a home during startup.
-	{"main.go", "tokenCmd"},                                   // Existing child verbs lack standalone assignments.
 	{"message_runner_cleanup.go", "legacyRunnerServeRuntime"}, // Matches arguments of retired processes.
-	{"password.go", "passwordCmd"},                            // Existing child verb lacks a standalone assignment.
-	{"secret.go", "secretCmd"},                                // Existing child verbs lack standalone assignments.
 }
 
 // CLIDispatchers checks package functions across the cmd/witself Go files.

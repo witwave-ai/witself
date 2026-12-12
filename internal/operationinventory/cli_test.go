@@ -30,17 +30,18 @@ func expectCLIQuestion(t censusReporter, operations []Operation, classes string)
 
 func TestStandaloneCLIBindings(t *testing.T) {
 	const source = `package main
-func run(args []string) { switch args[0] { case "open", "close", "about": } }`
+func run(args []string) { switch args[0] { case "open", "resume", "close": case "about": } }`
 	ops, err := CLIRun(cliTestFile, []byte(source))
 	if err != nil {
 		t.Fatal(err)
 	}
 	policy := Policy{Clauses: []Clause{{Family: "First"}, {Family: "Second"}}}
-	classes := []byte("[First]\nopen\n[Second]\nclose\n" + cliAuxiliary + "about\n")
+	classes := []byte("[First]\nopen\nresume\n[Second]\nclose\n" + cliAuxiliary + "about\n")
 	want := map[string]binding{
-		"open":  {clause: Clause{Family: "First"}},
-		"close": {clause: Clause{Family: "Second"}},
-		"about": {question: "U06"},
+		"open":   {clause: Clause{Family: "First"}},
+		"resume": {clause: Clause{Family: "First"}},
+		"close":  {clause: Clause{Family: "Second"}},
+		"about":  {question: "U06"},
 	}
 	if rows, _ := readClassRows(classes, policy); !reflect.DeepEqual(rows, want) {
 		t.Fatalf("independent CLI rows: got %v, want %v", rows, want)

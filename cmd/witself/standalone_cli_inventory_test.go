@@ -3,8 +3,10 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,12 +18,17 @@ func TestStandaloneCLIOperations(t *testing.T) {
 	const mainFile = "cmd/witself/main.go"
 	const routeFile = "cmd/witself/account_route.go"
 	const checkpointFile = "cmd/witself/local_checkpoint_command.go"
+	const generationFile = "cmd/witself/password.go"
+	const recordsFile = "cmd/witself/secret.go"
 	const assignments = "internal/operationinventory/testdata/cli.classes"
 	const version = `case "version", "--version", "-v":`
 	const export = "\tcase \"export\":\n\t\treturn exportCmd(args[1:])\n"
 	const routeSet = `args[0] != "set"`
 	const checkpointCreate = `op == "create"`
 	const accountFamily = "Account console/access/inventory"
+	const revokeCase = "\tcase \"revoke\":\n\t\treturn tokenRevoke(args[1:])\n"
+	const generateGuard = `if len(args) == 0 || args[0] != "generate" {`
+	const searchCase = "\tcase \"list\", \"search\":\n\t\treturn secretList(args[0], args[1:])\n"
 
 	policy, err := operationinventory.ReadPolicy(root)
 	if err != nil {
@@ -56,8 +63,16 @@ func TestStandaloneCLIOperations(t *testing.T) {
 			t.Fatal(err)
 		}
 		line := cliSourceLine(t, string(source), old)
-		text := strings.ReplaceAll(string(source), "\r\n", "\n")
-		edited := []byte(strings.Replace(text, old, replacement, 1))
+		text := string(source)
+		if strings.Contains(text, "\r\n") {
+			old = strings.ReplaceAll(old, "\n", "\r\n")
+			replacement = strings.ReplaceAll(replacement, "\n", "\r\n")
+		}
+		before, after, found := strings.Cut(text, old)
+		if !found {
+			t.Fatal("source edit did not match original line endings")
+		}
+		edited := []byte(before + replacement + after)
 		return func(path string) ([]byte, error) {
 			if path == file {
 				return edited, nil
@@ -84,23 +99,9 @@ func TestStandaloneCLIOperations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := make(map[string]string)
-		var group string
-		for _, row := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
-			switch {
-			case row == "", strings.HasPrefix(row, "#"):
-			case strings.HasPrefix(row, "["):
-				group = strings.Trim(row, "[]")
-			default:
-				key, _, _ := strings.Cut(row, "\t")
-				want[key] = group
-			}
-		}
+		want := cliAssignmentGroups(t, data)
 		for _, item := range joined {
-			group := item.Clause.Family
-			if item.OwnerQuestion != "" {
-				group += "owner-question " + item.OwnerQuestion
-			}
+			group := cliJoinedGroup(item)
 			if expected, ok := want[item.Key]; !ok || group != expected {
 				t.Fatalf("independent CLI binding for %q: got %q, want %q (assigned: %t)", item.Key, group, expected, ok)
 			}
@@ -110,6 +111,91 @@ func TestStandaloneCLIOperations(t *testing.T) {
 			t.Fatalf("unmatched independent CLI assignments: %v", want)
 		}
 	})
+	t.Run("child-bindings", func(t *testing.T) {
+		data, err := read(assignments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		groups := cliAssignmentGroups(t, data)
+		t.Run("assignments", func(t *testing.T) {
+			if err := cliCheckChildGroups(groups); err != nil {
+				t.Fatalf("independent child assignments: %v", err)
+			}
+		})
+		t.Run("joined", func(t *testing.T) {
+			joined := make(map[string]string)
+			for _, item := range healthy(t) {
+				if _, ok := joined[item.Key]; ok {
+					t.Fatalf("repeated joined CLI key %q", item.Key)
+				}
+				joined[item.Key] = cliJoinedGroup(item)
+			}
+			if err := cliCheckChildGroups(joined); err != nil {
+				t.Fatalf("joined child bindings: %v", err)
+			}
+		})
+		for _, row := range []struct {
+			name, remove, add, group, want string
+		}{
+			{name: "missing", remove: "secret search", want: `missing CLI key "secret search"`},
+			{name: "extra", add: "secret preview", group: "Vault/sealed data", want: `unexpected CLI key "secret preview"`},
+			{name: "wrong-group", add: "secret search", group: "owner-question U06", want: `CLI key "secret search" bound "owner-question U06", want "Vault/sealed data"`},
+			{name: "substitution", remove: "secret search", add: "secret preview", group: "Vault/sealed data", want: `missing CLI key "secret search"`},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				edited := maps.Clone(groups)
+				delete(edited, row.remove)
+				if row.add != "" {
+					edited[row.add] = row.group
+				}
+				if err := cliCheckChildGroups(edited); err == nil || err.Error() != row.want {
+					t.Fatalf("child binding comparison: got %v, want %q", err, row.want)
+				}
+			})
+		}
+	})
+	for _, row := range []struct {
+		name, file, old, replacement, added, removed string
+	}{
+		{"issuer-add", mainFile, revokeCase, strings.Replace(revokeCase, `"revoke"`, `"revoke", "preview"`, 1), "token preview", ""},
+		{"issuer-remove", mainFile, revokeCase, "", "", "token revoke"},
+		{"issuer-rename", mainFile, revokeCase, strings.Replace(revokeCase, `"revoke"`, `"inspect"`, 1), "token inspect", "token revoke"},
+		{"generator-add", generationFile, generateGuard, `if len(args) == 0 || (args[0] != "generate" && args[0] != "preview") {`, "password preview", ""},
+		{"generator-remove", generationFile, generateGuard, `if len(args) == 0 {`, "", "password generate"},
+		{"generator-rename", generationFile, generateGuard, `if len(args) == 0 || args[0] != "inspect" {`, "password inspect", "password generate"},
+		{"records-add", recordsFile, searchCase, strings.Replace(searchCase, `"search"`, `"search", "preview"`, 1), "secret preview", ""},
+		{"records-remove", recordsFile, searchCase, strings.Replace(searchCase, `, "search"`, "", 1), "", "secret search"},
+		{"records-rename", recordsFile, searchCase, strings.Replace(searchCase, `"search"`, `"inspect"`, 1), "secret inspect", "secret search"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input, line := editSource(t, row.file, row.old, row.replacement)
+			_, err := result(input)
+			if row.added == "" {
+				data, readErr := read(assignments)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				assignmentLine := cliSourceLine(t, string(data), "\n"+row.removed+"\n") + 1
+				cliFailure(t, "child removal diagnostic", "stale", fmt.Sprintf("operation inventory: stale CLI assignment %q in %s\nassignment at %s:%d",
+					row.removed, assignments, assignments, assignmentLine), err)
+				return
+			}
+			cliFailure(t, "child addition or rename diagnostic", "unclassified", fmt.Sprintf("operation inventory: unclassified CLI %q at %s:%d",
+				row.added, row.file, line), err)
+			if row.removed != "" {
+				// Join reports the new unclassified key before it checks for stale rows.
+				verbs, readErr := operationinventory.CLIVerbs(input)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				for _, verb := range verbs {
+					if verb.Key == row.removed {
+						t.Fatalf("renamed dispatcher still discovers %q", row.removed)
+					}
+				}
+			}
+		})
+	}
 	t.Run("dispatchers", func(t *testing.T) {
 		const dir = "cmd/witself"
 		entries, err := os.ReadDir(filepath.Join(root, dir))
@@ -285,6 +371,64 @@ func TestStandaloneCLIMarkerCRLF(t *testing.T) {
 type cliReporter interface {
 	Helper()
 	Fatalf(string, ...any)
+}
+
+func cliAssignmentGroups(t *testing.T, data []byte) map[string]string {
+	t.Helper()
+	groups := make(map[string]string)
+	var group string
+	for _, row := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		switch {
+		case strings.TrimSpace(row) == "", strings.HasPrefix(row, "#"):
+		case strings.HasPrefix(row, "["):
+			group = strings.Trim(row, "[]")
+		default:
+			key, _, _ := strings.Cut(row, "\t")
+			if _, ok := groups[key]; ok {
+				t.Fatalf("repeated independent CLI assignment %q", key)
+			}
+			groups[key] = group
+		}
+	}
+	return groups
+}
+
+func cliJoinedGroup(item operationinventory.Classification) string {
+	if item.OwnerQuestion != "" {
+		return item.Clause.Family + "owner-question " + item.OwnerQuestion
+	}
+	return item.Clause.Family
+}
+
+func cliCheckChildGroups(groups map[string]string) error {
+	const sealed = "Vault/sealed data"
+	const auxiliary = "owner-question U06"
+	want := map[string]string{
+		"secret":         sealed,
+		"secret archive": sealed, "secret create": sealed, "secret delete": sealed,
+		"secret list": sealed, "secret restore": sealed, "secret reveal": sealed,
+		"secret search": sealed, "secret show": sealed, "secret status": sealed,
+		"password": auxiliary, "password generate": auxiliary,
+		"token": auxiliary, "token create": auxiliary, "token revoke": auxiliary,
+	}
+	for _, key := range slices.Sorted(maps.Keys(want)) {
+		group, ok := groups[key]
+		if !ok {
+			return fmt.Errorf("missing CLI key %q", key)
+		}
+		if group != want[key] {
+			return fmt.Errorf("CLI key %q bound %q, want %q", key, group, want[key])
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(groups)) {
+		parent, _, _ := strings.Cut(key, " ")
+		if _, scoped := want[parent]; scoped {
+			if _, ok := want[key]; !ok {
+				return fmt.Errorf("unexpected CLI key %q", key)
+			}
+		}
+	}
+	return nil
 }
 
 func cliSourceLine(t cliReporter, source, text string) int {

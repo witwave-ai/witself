@@ -176,6 +176,15 @@ transcript tail
 
 [Vault/sealed data]
 secret
+secret archive
+secret create
+secret delete
+secret list
+secret restore
+secret reveal
+secret search
+secret show
+secret status
 totp
 totp code
 totp show
@@ -328,9 +337,12 @@ email
 help
 legal
 password
+password generate
 plan list
 self card
 token
+token create
+token revoke
 version
 
 [owner-question U07]
