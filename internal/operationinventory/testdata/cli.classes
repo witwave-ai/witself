@@ -1,0 +1,349 @@
+# CLI assignments. Each spelling and verb path has its own registration.
+# owner-question U01 — Avatar availability and lifecycle are unresolved.
+# owner-question U02 — Locally retained email scope and authority are unresolved.
+# owner-question U03 — Vector features and their execution dependencies are unresolved.
+# owner-question U04 — Installer work owns lifecycle, checkpoint maintenance and the native curator service.
+# owner-question U05 — Administration, provisioning and enrollment boundaries are unresolved.
+# owner-question U06 — Auxiliary client surfaces such as help and legal have no standalone matrix clause.
+# owner-question U07 — Local usage and reporting are unresolved. Core operations use no reporting endpoint and standalone cells attempt no outbound reporting.
+
+[Account console/access/inventory]
+account
+account route
+account route clear
+account route set
+account route show
+account status
+agent list
+agent peers
+dashboard
+dashboard serve
+mcp
+mcp serve
+operator list
+realm list
+tui
+
+[Client-driven curation]
+memory curate
+memory curate abandon
+memory curate accepted-plan
+memory curate apply
+memory curate cancel
+memory curate get
+memory curate list
+memory curate plan
+memory curate plan-get
+memory curate renew
+memory curate request
+memory curate requests
+memory curate rollback
+memory curate run
+memory curate show
+memory curate start
+memory curate status
+memory curation
+
+[Fact assertions/history]
+fact
+fact candidate
+fact confirm
+fact get
+fact history
+fact list
+fact propose
+fact reject
+fact review
+fact set
+fact status
+fact subject
+fact subject alias
+fact subject list
+fact subject set
+fact upcoming
+
+[Fact permanent deletion]
+fact delete
+
+[Hosted-only billing, email, support and reporting]
+account support
+account support close
+account support list
+account support open
+account support reply
+account support show
+billing
+billing invoices
+billing payments
+billing portal
+billing setup
+billing show
+email address
+email address show
+email operator
+email operator receive
+email operator receive disable
+email operator receive enable
+email operator receive show
+email operator send
+email operator send disable
+email operator send enable
+email operator send show
+email send
+email status
+email-domain
+email-domain list
+email-domain request
+plan
+plan cancel
+plan downgrade
+plan status
+plan upgrade
+realm email-alias
+realm email-alias list
+realm email-alias request
+
+[Local status]
+self
+self show
+
+[Memory capture/recall/evidence]
+memory
+memory adjust
+memory capture
+memory evidence
+memory evidence resolve
+memory forget
+memory history
+memory list
+memory reactivate
+memory read
+memory recall
+memory restore
+memory show
+memory status
+memory supersede
+
+[Memory permanent deletion]
+memory delete
+
+[Ordinary messages/claims]
+message
+message ack
+message claim
+message complete
+message list
+message listen
+message read
+message release
+message renew
+message reply
+message send
+
+[Request/offer/selection/assignment/result]
+message request
+message request cancel
+message request claim
+message request complete
+message request decline
+message request list
+message request offer
+message request open
+message request release
+message request renew
+message request select
+message request show
+
+[Transcripts and references]
+_managed-hooks
+_managed-hooks inspect-legacy
+_managed-hooks install
+_managed-hooks install-owned
+_managed-hooks plan-owned
+_managed-hooks remove
+_managed-hooks remove-owned
+transcript
+transcript append
+transcript create
+transcript fence
+transcript flush
+transcript hook
+transcript list
+transcript redact
+transcript show
+transcript status
+transcript tail
+
+[Vault/sealed data]
+secret
+secret archive
+secret create
+secret delete
+secret list
+secret restore
+secret reveal
+secret search
+secret show
+secret status
+totp
+totp code
+totp show
+vault
+vault key
+vault key enroll
+vault key enroll approve
+vault key enroll begin
+vault key enroll cancel
+vault key enroll complete
+vault key enroll list
+vault key enroll status
+vault key init
+vault key recovery
+vault key recovery export
+vault key recovery import
+vault key recovery inspect
+vault key rotate
+vault key rotation
+vault key rotation cancel
+vault key rotation status
+vault key status
+
+[owner-question U01]
+avatar
+avatar activate
+avatar generation
+avatar generation fail
+avatar history
+avatar operator
+avatar operator activate
+avatar operator history
+avatar operator policy
+avatar operator propose
+avatar operator quota
+avatar operator reject
+avatar operator reset
+avatar operator rollback
+avatar operator show
+avatar operator style
+avatar operator style show
+avatar operator style version
+avatar operator version
+avatar propose
+avatar reset
+avatar rollback
+avatar show
+avatar style
+avatar style show
+avatar version
+
+[owner-question U02]
+email ack
+email claim
+email code-candidates
+email code-consumed
+email complete
+email list
+email listen
+email read
+email release
+email renew
+email reply
+email sent
+email sent-show
+
+[owner-question U03]
+memory vector
+memory vector profile
+memory vector profile create
+memory vector profile list
+memory vector profile ls
+memory vector profile set
+memory vector put
+memory vector set
+memory vectors
+
+[owner-question U04]
+install
+integration
+integration status
+integrations
+local
+local checkpoint
+local checkpoint create
+local checkpoint delete
+local checkpoint inspect
+local checkpoint repair-journal
+memory acceptance
+memory acceptance prepare
+memory acceptance prompts
+memory acceptance show
+memory acceptance verify
+memory curate auto
+memory curate auto disable
+memory curate auto enable
+memory curate auto run
+memory curate auto service
+memory curate auto service install
+memory curate auto service start
+memory curate auto service status
+memory curate auto service uninstall
+memory curate auto show
+memory curate auto status
+memory curate auto wake
+message runner
+message runner disable
+uninstall
+
+[owner-question U05]
+account adopt
+account change-display-name
+account change-email
+account close
+account create
+account events
+account forget
+account list
+account placement
+account placement reset
+account placement set
+account placement show
+account recover
+account resend-verification
+account resume
+account suspend
+agent
+agent create
+agent delete
+auth
+auth login
+export
+gen-bootstrap-token
+operator
+operator create
+operator delete
+realm
+realm create
+realm delete
+
+[owner-question U06]
+--help
+--version
+-h
+-v
+dashboard open
+dashboard status
+dashboard stop
+email
+help
+legal
+password
+password generate
+plan list
+self card
+token
+token create
+token revoke
+version
+
+[owner-question U07]
+usage

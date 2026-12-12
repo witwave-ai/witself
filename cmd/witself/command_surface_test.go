@@ -1,18 +1,15 @@
 package main
 
 import (
-	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/witwave-ai/witself/internal/operationinventory"
 )
 
 const commandSurfaceDoc = "../../docs/cli-command-surface.md"
@@ -102,10 +99,11 @@ func commandSurfaceInputs(t *testing.T) (string, map[string]string) {
 	for _, binary := range []string{"witself", "witself-admin"} {
 		sources[binary] = read(filepath.Join("..", binary, "main.go"))
 	}
-	return read(commandSurfaceDoc), sources
+	return strings.ReplaceAll(read(commandSurfaceDoc), "\r\n", "\n"), sources
 }
 
 func checkCommandSurfaceMarkers(doc string, sources map[string]string) error {
+	doc = strings.ReplaceAll(doc, "\r\n", "\n")
 	const begin = "<!-- BEGIN COMMAND FAMILY STATUS -->"
 	const end = "<!-- END COMMAND FAMILY STATUS -->"
 	if strings.Count(doc, begin) != 1 || strings.Count(doc, end) != 1 {
@@ -265,55 +263,13 @@ func commandSurfaceHeadingProblems(doc string, families map[string]map[string]st
 // Read only run's switch args[0], not nested verb switches, help strings or
 // comments. Fail closed if the dispatch shape changes so the guard gets updated.
 func commandSurfaceDispatch(source string) (map[string]bool, error) {
-	file, err := parser.ParseFile(token.NewFileSet(), "main.go", source, 0)
+	operations, err := operationinventory.CLIRun("main.go", []byte(source))
 	if err != nil {
 		return nil, err
 	}
-	var dispatch *ast.SwitchStmt
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "run" || fn.Recv != nil || fn.Body == nil {
-			continue
-		}
-		for _, stmt := range fn.Body.List {
-			sw, ok := stmt.(*ast.SwitchStmt)
-			if !ok {
-				continue
-			}
-			index, ok := sw.Tag.(*ast.IndexExpr)
-			if !ok {
-				continue
-			}
-			args, argsOK := index.X.(*ast.Ident)
-			zero, zeroOK := index.Index.(*ast.BasicLit)
-			if !argsOK || args.Name != "args" || !zeroOK || zero.Kind != token.INT || zero.Value != "0" {
-				continue
-			}
-			if dispatch != nil {
-				return nil, errors.New("multiple run dispatch switches")
-			}
-			dispatch = sw
-		}
-	}
-	if dispatch == nil {
-		return nil, errors.New("missing run switch args[0]")
-	}
-	names := make(map[string]bool)
-	for _, stmt := range dispatch.Body.List {
-		for _, expr := range stmt.(*ast.CaseClause).List {
-			literal, ok := expr.(*ast.BasicLit)
-			if !ok || literal.Kind != token.STRING {
-				return nil, errors.New("dispatch case is not a string literal")
-			}
-			name, err := strconv.Unquote(literal.Value)
-			if err != nil || name == "" || names[name] {
-				return nil, fmt.Errorf("invalid or duplicate dispatch spelling %q", literal.Value)
-			}
-			names[name] = true
-		}
-	}
-	if len(names) == 0 {
-		return nil, errors.New("empty run dispatch switch")
+	names := make(map[string]bool, len(operations))
+	for _, operation := range operations {
+		names[operation.Key] = true
 	}
 	return names, nil
 }
