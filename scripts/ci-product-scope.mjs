@@ -4,7 +4,7 @@
 import {appendFileSync, lstatSync, readFileSync, realpathSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {docsIndex, isDocsPath, validPath} from './docs-scope.mjs';
+import {docsIndex, isDocsFastLanePath, isDocsPath, validPath} from './docs-scope.mjs';
 import {checkLocalIntegrity} from './local-roll-scope.mjs';
 import {join} from 'node:path';
 
@@ -94,13 +94,16 @@ export function parseChanges(buffer) {
   return changes;
 }
 
+function allDocsChanges(changes, matchesPath) {
+  return changes.length > 0 && changes.every(change => matchesPath(change.path) && change.newMode === '100644' &&
+    (change.status === 'A' && change.oldMode === '000000' ||
+     change.status === 'M' && change.oldMode === '100644'));
+}
+
 export function classifyChanges(changes) {
   if (!Array.isArray(changes) || changes.length === 0) return full('empty-comparison');
   if (changes.some(change => !validChange(change))) return full('invalid-change-record');
-  const docsOnly = changes.every(change => isDocsPath(change.path) && change.newMode === '100644' &&
-    (change.status === 'A' && change.oldMode === '000000' ||
-     change.status === 'M' && change.oldMode === '100644'));
-  return classify(changes.map(change => change.path), docsOnly);
+  return classify(changes.map(change => change.path), allDocsChanges(changes, isDocsFastLanePath));
 }
 
 function git(args, cwd) {
@@ -176,9 +179,11 @@ export function classifyEvent(eventName, event, cwd = process.cwd(), declaredMer
     } else {
       return full('unsupported-event');
     }
-    const result = classifyChanges(changed(cwd, base, head));
-    if (result.docs_only && !docsCheckoutMatches(eventName, event, head, target, cwd, declaredMerge)) return full('docs-checkout-mismatch');
-    return result;
+    const changes = changed(cwd, base, head);
+    if (allDocsChanges(changes, isDocsPath) && !docsCheckoutMatches(eventName, event, head, target, cwd, declaredMerge)) {
+      return full('docs-checkout-mismatch');
+    }
+    return classifyChanges(changes);
   } catch (error) {
     if (error.message === 'merge-ref-unavailable') return full('merge-ref-unavailable');
     // An unavailable comparison never permits skipping application checks.

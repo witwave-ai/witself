@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {REASONS, brochureFiles, classifyEvent, classifyLocal, classifyPaths, classifyChanges, parseChanges, parsePaths} from './ci-product-scope.mjs';
-import {captureDocsSnapshot, collectDocsInputs, isDocsPath} from './docs-scope.mjs';
+import {captureDocsSnapshot, collectDocsInputs, docsIndex as docsIndexPath, isDocsPath, testCoupledDocs} from './docs-scope.mjs';
 import {cleanupGitFixture, configureFixtureGit, fixtureGitArgs} from './test-support/git-fixture.mjs';
+import {findGoDocReferences} from './test-support/go-doc-references.mjs';
 
 const script = fileURLToPath(new URL('./ci-product-scope.mjs', import.meta.url));
 const site = {application: false, website: true, website_only: true, docs: false, docs_only: false, docs_index: false};
@@ -21,7 +22,7 @@ const docsPath = 'docs/research/local-cell/notes.md';
 function scope(actual, expected) {
   assert.deepEqual(Object.fromEntries(Object.keys(expected).map(key => [key, actual[key]])), expected);
 }
-function fixture(t) {
+function fixture(t, researchPath = docsPath) {
   const cwd = mkdtempSync(join(tmpdir(), 'witself-product-scope-'));
   t.after(() => cleanupGitFixture(cwd, t.name));
   const git = (...args) => execFileSync('git', fixtureGitArgs(args), {
@@ -45,17 +46,17 @@ function fixture(t) {
   write('web/product/styles.css', 'base styles\n');
   write('cmd/witself/main.go', 'base application\n');
   write('docs/README.md', '# Docs\n');
-  write(docsPath, '# Research\n');
+  write(researchPath, '# Research\n');
   const base = commit('base');
   return {cwd, git, write, commit, base};
 }
 const push = (before, after) => ({before, after});
 const pull = (base, head) => ({pull_request: {base: {sha: base}, head: {sha: head}}});
 
-function docsMergeFixture(t) {
-  const f = fixture(t);
+function docsMergeFixture(t, researchPath = docsPath) {
+  const f = fixture(t, researchPath);
   f.git('switch', '--quiet', '-c', 'research');
-  f.write(docsPath, '# Branch research\n');
+  f.write(researchPath, '# Branch research\n');
   const head = f.commit('research');
   f.git('switch', '--quiet', 'main');
   f.write('cmd/witself/main.go', 'main advances\n');
@@ -362,6 +363,226 @@ test('docs allowlist is direct-child Markdown and the exact docs index', () => {
     assert.equal(isDocsPath(path), false, path);
     assert.equal(classifyPaths([path]).docs_only, false, path);
   }
+});
+
+const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
+const coupledPaths = [
+  'docs/research/local-cell/component-set-trust.md',
+  'docs/research/local-cell/standalone-policy.md',
+  'docs/research/local-cell/sync-contract.md',
+];
+const coupledScope = {...mixedDocs, reason: 'application-or-shared-change'};
+
+function modifiedDoc(path) {
+  return {path, oldMode: '100644', newMode: '100644', oldOID: 'a'.repeat(40), newOID: 'b'.repeat(40), status: 'M'};
+}
+
+test('coupled_alone', () => {
+  const actual = coupledPaths.map(path => ({path, scope: classifyChanges([modifiedDoc(path)])}));
+  const expected = coupledPaths.map(path => ({path, scope: coupledScope}));
+  assert.deepEqual(actual, expected, 'coupled_alone: each coupled document must select application and docs');
+});
+
+test('coupled_with_plain', t => {
+  const f = fixture(t);
+  const [coupledPath] = coupledPaths;
+  f.write(coupledPath, '# Coupled research\n');
+  const base = f.commit('add coupled research');
+  f.write(coupledPath, '# Updated coupled research\n');
+  f.write(docsPath, '# Updated ordinary research\n');
+  assert.deepEqual(classifyLocal(base, f.cwd), coupledScope,
+    'coupled_with_plain: mixed research edits must select application and docs');
+});
+
+test('coupled_evidence', t => {
+  const comparisons = path => {
+    const f = docsMergeFixture(t, path);
+    const tree = f.git('rev-parse', `${f.merge}^{tree}`);
+    const reversed = f.git('commit-tree', tree, '-p', f.head, '-p', f.target, '-m', 'reversed parents');
+    const pr = merge => ({pull_request: {...pull(f.target, f.head).pull_request, merge_commit_sha: merge}});
+    const cases = [
+      ['wrong push checkout', 'push', push(f.base, f.head), f.merge, undefined, 'docs-checkout-mismatch'],
+      ['PR without declaration', 'pull_request', pr(), f.merge, undefined, 'merge-ref-unavailable'],
+      ['PR with wrong parents', 'pull_request', pr(), reversed, reversed, 'docs-checkout-mismatch'],
+      ['PR with missing payload object', 'pull_request', pr('f'.repeat(40)), f.merge, f.merge, 'comparison-unavailable'],
+      ['PR with matching declaration', 'pull_request', pr(), f.merge, f.merge],
+      ['PR with matching payload', 'pull_request', pr(f.merge), f.merge],
+    ];
+    return cases.map(([name, kind, event, checkout, declared, reason]) => {
+      f.git('switch', '--quiet', '--detach', checkout);
+      return {name, reason, result: classifyEvent(kind, event, f.cwd, declared)};
+    });
+  };
+  const plain = comparisons(docsPath);
+  for (const path of coupledPaths) {
+    for (const [index, {name, reason, result}] of comparisons(path).entries()) {
+      const ordinary = reason ? {...full, reason} : {...docs, reason: 'research-docs-only'};
+      assert.deepEqual(plain[index].result, ordinary, `coupled_evidence: ordinary document, ${name}`);
+      assert.deepEqual(result, reason ? plain[index].result : coupledScope,
+        `coupled_evidence: coupled documents must retain checkout evidence requirements (${name})`);
+    }
+  }
+});
+
+test('plain_alone', () => {
+  assert.deepEqual(classifyChanges([modifiedDoc(docsPath)]), {...docs, reason: 'research-docs-only'},
+    'plain_alone: an ordinary research edit must select documentation only');
+});
+
+test('still_validated', () => {
+  const inputs = collectDocsInputs(repositoryRoot).map(input => input.path);
+  assert.deepEqual(coupledPaths.filter(path => isDocsPath(path) && inputs.includes(path)), coupledPaths,
+    'still_validated: every coupled document must remain an eligible input to docs validation');
+});
+
+test('entries_exist', () => {
+  const files = testCoupledDocs.filter(path => isDocsPath(path) &&
+    lstatSync(join(repositoryRoot, path), {throwIfNoEntry: false})?.isFile());
+  assert.deepEqual({frozen: Object.isFrozen(testCoupledDocs), files},
+    {frozen: true, files: [...new Set(testCoupledDocs)].sort()},
+    'entries_exist: the frozen list must be sorted, unique, and name eligible files');
+});
+
+function assertTrackedGoDocs(cwd) {
+  const files = parsePaths(execFileSync('git', fixtureGitArgs(['ls-files', '-z', '--', '*.go']), {cwd}));
+  const documents = collectDocsInputs(cwd).map(input => input.path).filter(path => path !== docsIndexPath);
+  const references = files.flatMap(file => findGoDocReferences(readFileSync(join(cwd, file), 'utf8'), documents)
+    .map(reference => ({...reference, file})));
+  const missing = references.filter(({path}) => !testCoupledDocs.includes(path))
+    .map(({file, line, path}) => `${file}:${line}: ${path}`);
+  assert.deepEqual(missing, [], 'go_sources_named: research documents named in Go sources must be listed');
+  assert.ok(references.some(({path}) => testCoupledDocs.includes(path)),
+    'go_sources_named: tracked Go sources must name at least one listed research document');
+}
+
+test('go_sources_named', () => {
+  assertTrackedGoDocs(repositoryRoot);
+});
+
+test('go_sources_helper', async t => {
+  for (const [file, path] of [
+    ['internal/example/helper.go', docsPath],
+    ['internal/syncharness/helper_test.go', docsPath],
+    ['cmd/review/check.go', 'docs/research/local-cell/unlisted.md'],
+    ['internal/example/check.go', 'docs/research/local-cell/café.md'],
+    ['review.go', 'docs/research/local-cell/unlisted.md'],
+    ['internal/testdata/check.go', 'docs/research/local-cell/unlisted.md'],
+  ]) {
+    await t.test(file, t => {
+      const f = fixture(t, path);
+      f.write(file, 'package example\n// README.md is the docs index.\n');
+      f.commit('track a Go source without a research document name');
+      assert.throws(() => assertTrackedGoDocs(f.cwd), {
+        code: 'ERR_ASSERTION',
+        message: 'go_sources_named: tracked Go sources must name at least one listed research document',
+      }, 'go_sources_helper: the docs index alone must fail the research reference positive control');
+
+      f.write(file, `package example\n// ${path.split('/').at(-1)}\n`);
+      assert.throws(() => assertTrackedGoDocs(f.cwd),
+        {code: 'ERR_ASSERTION', actual: [`${file}:2: ${path}`]},
+        'go_sources_helper: a tracked Go source must report its unlisted research reference');
+    });
+  }
+  await t.test('the main index next to a listed research document, then a missing tracked Go source', t => {
+    const listed = testCoupledDocs[0];
+    const f = fixture(t, listed);
+    f.write('cmd/review/check.go', `package example\n// docs/README.md and ${listed}\n`);
+    f.commit('track references to the main index and a listed document');
+    assert.doesNotThrow(() => assertTrackedGoDocs(f.cwd),
+      'go_sources_helper: the main index is outside the research reference check');
+    const missing = join(f.cwd, 'cmd/witself/main.go');
+    rmSync(missing);
+    assert.throws(() => assertTrackedGoDocs(f.cwd), {code: 'ENOENT', path: missing},
+      'go_sources_helper: a missing tracked Go source must fail with its path');
+  });
+  await t.test('a tracked backup and an untracked Go source are outside the row', t => {
+    const listed = testCoupledDocs[0];
+    const f = fixture(t, listed);
+    f.write('docs/research/local-cell/unlisted.md', '# Research\n');
+    f.write('cmd/review/check.go', `package example\n// ${listed}\n`);
+    f.write('cmd/review/check.go.bak', 'package example\n// unlisted.md\n');
+    f.commit('track a listed reference, an unlisted document and a backup that names it');
+    assert.doesNotThrow(() => assertTrackedGoDocs(f.cwd),
+      'go_sources_helper: a tracked backup of a Go source is outside the research reference check');
+    f.write('cmd/review/loose.go', 'package example\n// unlisted.md\n');
+    assert.doesNotThrow(() => assertTrackedGoDocs(f.cwd),
+      'go_sources_helper: an untracked Go source is outside the research reference check');
+  });
+});
+
+test('go_name_probes', async t => {
+  const policy = 'docs/research/local-cell/standalone-policy.md';
+  const sync = 'docs/research/local-cell/sync-contract.md';
+  const readme = 'docs/research/local-cell/README.md';
+  const apiReadme = 'docs/research/local-cell/API-README.md';
+  const multiline = 'docs/research/local-cell/two\nlines.md';
+  const overlapping = 'docs/research/local-cell/x.md\nx.md';
+  const leadingLF = 'docs/research/local-cell/\nfirst.md';
+  const leadingSpace = 'docs/research/local-cell/ note.md';
+  const decomposed = 'docs/research/local-cell/cafe\u0301.md';
+  const documents = [policy, sync, readme, apiReadme, multiline, overlapping, leadingLF, leadingSpace, decomposed];
+  const policyOnFirstLine = {path: policy, line: 1};
+  const probes = [
+    ['interpreted string', 'var _ = "standalone-policy.md"', [policyOnFirstLine]],
+    ['raw string', 'var _ = `standalone-policy.md`', [policyOnFirstLine]],
+    ['line comment', '// standalone-policy.md', [policyOnFirstLine]],
+    ['block comment reports the line with the name', '/*\nGuide:\nstandalone-policy.md\n*/',
+      [{path: policy, line: 3}]],
+    ['doubled directory separator', 'var _ = "docs//research/local-cell/standalone-policy.md"', [policyOnFirstLine]],
+    ['dot directory prefix', 'var _ = "./docs/standalone-policy.md"', [policyOnFirstLine]],
+    ['parent directory prefixes', 'var _ = "../../docs/standalone-policy.md"', [policyOnFirstLine]],
+    ['backslash path', 'var _ = `docs\\research\\local-cell\\standalone-policy.md`', [policyOnFirstLine]],
+    ['longer name with a prefix', 'var _ = "xstandalone-policy.md"', [policyOnFirstLine]],
+    ['longer name with a suffix', 'var _ = "standalone-policy.md.bak"', [policyOnFirstLine]],
+    ['repeated name counts once on a line', '// standalone-policy.md standalone-policy.md', [policyOnFirstLine]],
+    ['repeated name counts on each line', '// standalone-policy.md\n// standalone-policy.md\n// standalone-policy.md',
+      [policyOnFirstLine, {path: policy, line: 2}, {path: policy, line: 3}]],
+    ['two document names on one line', '// standalone-policy.md sync-contract.md',
+      [policyOnFirstLine, {path: sync, line: 1}]],
+    ['CRLF preserves the LF line numbers', '// standalone-policy.md\r\n\r\n// standalone-policy.md\r\n',
+      [policyOnFirstLine, {path: policy, line: 3}]],
+    ['no matching name', '// different-guide.md', []],
+    ['the directory README with its directory', 'var _ = "docs/research/local-cell/README.md"', [{path: readme, line: 1}]],
+    ['shortest directory README spelling', '// local-cell/README.md', [{path: readme, line: 1}]],
+    ['a bare name ending in README.md', '// API-README.md', [{path: apiReadme, line: 1}]],
+    ['literal dot in the name', '// sync-contractXmd', []],
+    ['an initial blank line', '\n// sync-contract.md', [{path: sync, line: 2}]],
+    ['a lone carriage return', '// one\r// sync-contract.md', [{path: sync, line: 1}]],
+    ['two initial blank lines', '\n\n// sync-contract.md', [{path: sync, line: 3}]],
+    ['Unicode line separators start no line', '// \u2028 \u2029 sync-contract.md', [{path: sync, line: 1}]],
+    ['a name beginning with LF is reported where the LF is', 'x\nfirst.md', [{path: leadingLF, line: 1}]],
+    ['a leading space is part of the name', '//note.md', []],
+    ['a decomposed name matches decomposed text', '// cafe\u0301.md', [{path: decomposed, line: 1}]],
+    ['a name containing LF starts on line two', 'package example\nvar _ = `two\nlines.md`\n',
+      [{path: multiline, line: 2}]],
+    ['a name starts at the first character', 'sync-contract.md', [{path: sync, line: 1}]],
+    ['overlapping occurrences start on different lines', 'x.md\nx.md\nx.md',
+      [{path: overlapping, line: 1}, {path: overlapping, line: 2}]],
+    ['a README of another directory', '// README.md, docs/README.md and cell/README.md', []],
+    ['stated floor: the directory README by parts', 'var _ = filepath.Join("local-cell", "README.md")', []],
+    ['case-sensitive name', '// Standalone-policy.md', []],
+    ['stated floor: name split across literals', 'var _ = "standalone-" + "policy.md"', []],
+    ['stated floor: name written with an escape', 'var _ = "standalone-\\x70olicy.md"', []],
+  ];
+  for (const [name, source, expected] of probes) {
+    await t.test(name, () => {
+      assert.deepEqual(findGoDocReferences(source, documents), expected, `go_name_probes: ${name}`);
+    });
+  }
+  await t.test('empty search name includes the trailing empty line', () => {
+    assert.deepEqual(findGoDocReferences('text\n', ['']), [{path: '', line: 1}, {path: '', line: 2}],
+      'go_name_probes: the last offset also starts a line for an empty name');
+  });
+  await t.test('the search advances after each occurrence', () => {
+    const source = new String('sync-contract.md sync-contract.md');
+    const offsets = new Set();
+    source.indexOf = (name, start) => {
+      assert(!offsets.has(start), 'go_name_probes: the next search must advance past the occurrence');
+      offsets.add(start);
+      return String.prototype.indexOf.call(source, name, start);
+    };
+    assert.deepEqual(findGoDocReferences(source, [sync]), [{path: sync, line: 1}]);
+  });
 });
 
 test('raw NUL parser requires complete canonical records and both modes', () => {

@@ -17,11 +17,20 @@ base or decide eligibility from a short diff. It selects one of four paths:
   remains in `scripts/ci-product-scope.mjs`.
 - **Audited research documentation only:** regular, non-executable additions or
   edits directly under `docs/research/local-cell/*.md`, plus `docs/README.md`,
-  run `make check-docs`. The command validates local links, anchors, source-line
-  bounds, and content; an affected main docs index also runs its existing Go
-  index contract without PostgreSQL. Deletions, renames, mode/type changes,
+  can select `make check-docs` when they exclude the documents in `testCoupledDocs`.
+  The command validates local links, anchors, source-line bounds, and content.
+  It selects the existing Go index contract, which needs no PostgreSQL, when its
+  comparison includes the main docs index or cannot be established, and runs it
+  after document and whitespace validation succeed. Deletions, renames, mode/type changes,
   unknown paths, and mixed changes stay on the full path. The same docs gate
   runs in PR and main CI. See [the docs gate guide](docs/docs-validation.md).
+  The coupled documents `component-set-trust.md`, `standalone-policy.md` and
+  `sync-contract.md` are listed in `scripts/docs-scope.mjs` and receive both
+  documentation and application checks. The check searches every tracked Go
+  file for the file name of each research document (the directory's README
+  with its directory). A name anywhere in code or a comment requires its
+  document on the list. The check only finds names that appear as contiguous
+  text in the source.
 - **Verified release roll only:** `scripts/local-roll-scope.mjs` must accept an
   existing cell's generated application chart version, image tag, and image
   digest as the only changes. `scripts/check-local-roll.mjs` then verifies the

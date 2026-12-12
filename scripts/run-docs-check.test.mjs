@@ -23,6 +23,26 @@ test('research-only validation requires no Go process', () => {
   assert.deepEqual(f.calls, []);
 });
 
+test('docs check reports when the application gate is also required', () => {
+  const advisory = "docs check: by this runner's own comparison the change also needs the application gate";
+  const pass = 'docs check: PASS; index contract not applicable';
+  for (const [application, expected, message] of [
+    [true, [advisory, pass], 'application scope must report the application gate before PASS'],
+    [false, [pass], 'documentation-only scope must omit the application gate advisory'],
+  ]) {
+    const f = fixture(false, {classify: () => ({application, docs_only: !application, docs_index: false})});
+    assert.deepEqual(runDocsChecks(f.options), {passed: true, index_checked: false});
+    assert.deepEqual(f.logs, expected, message);
+  }
+  const indexPass = 'docs check: PASS; index contract passed';
+  const mixed = fixture(true, {classify: () => ({application: true, docs_only: false, docs_index: true})});
+  const indexOnly = fixture(true, {classify: () => ({application: false, docs_only: true, docs_index: true})});
+  assert.deepEqual(runDocsChecks(mixed.options), {passed: true, index_checked: true});
+  assert.deepEqual(mixed.logs, [advisory, indexPass], 'application and index scope must report the advisory before PASS');
+  assert.deepEqual(runDocsChecks(indexOnly.options), {passed: true, index_checked: true});
+  assert.deepEqual(indexOnly.logs, [indexPass], 'index-only scope must omit the application gate advisory');
+});
+
 test('index edits invoke the existing authoritative contract with no database setup', () => {
   const f = fixture(true);
   assert.deepEqual(runDocsChecks(f.options), {passed: true, index_checked: true});
