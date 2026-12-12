@@ -19,8 +19,9 @@ base or decide eligibility from a short diff. It selects one of four paths:
   edits directly under `docs/research/local-cell/*.md`, plus `docs/README.md`,
   can select `make check-docs` when they exclude the documents in `testCoupledDocs`.
   The command validates local links, anchors, source-line bounds, and content.
-  It runs the existing Go index contract without PostgreSQL when its comparison
-  includes the main docs index or cannot be established. Deletions, renames, mode/type changes,
+  It selects the existing Go index contract, which needs no PostgreSQL, when its
+  comparison includes the main docs index or cannot be established, and runs it
+  after document and whitespace validation succeed. Deletions, renames, mode/type changes,
   unknown paths, and mixed changes stay on the full path. The same docs gate
   runs in PR and main CI. See [the docs gate guide](docs/docs-validation.md).
   The coupled documents `component-set-trust.md`, `standalone-policy.md` and

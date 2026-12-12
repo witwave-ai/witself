@@ -465,6 +465,8 @@ test('go_sources_helper', async t => {
     ['internal/syncharness/helper_test.go', docsPath],
     ['cmd/review/check.go', 'docs/research/local-cell/unlisted.md'],
     ['internal/example/check.go', 'docs/research/local-cell/café.md'],
+    ['review.go', 'docs/research/local-cell/unlisted.md'],
+    ['internal/testdata/check.go', 'docs/research/local-cell/unlisted.md'],
   ]) {
     await t.test(file, t => {
       const f = fixture(t, path);
@@ -493,6 +495,19 @@ test('go_sources_helper', async t => {
     assert.throws(() => assertTrackedGoDocs(f.cwd), {code: 'ENOENT', path: missing},
       'go_sources_helper: a missing tracked Go source must fail with its path');
   });
+  await t.test('a tracked backup and an untracked Go source are outside the row', t => {
+    const listed = testCoupledDocs[0];
+    const f = fixture(t, listed);
+    f.write('docs/research/local-cell/unlisted.md', '# Research\n');
+    f.write('cmd/review/check.go', `package example\n// ${listed}\n`);
+    f.write('cmd/review/check.go.bak', 'package example\n// unlisted.md\n');
+    f.commit('track a listed reference, an unlisted document and a backup that names it');
+    assert.doesNotThrow(() => assertTrackedGoDocs(f.cwd),
+      'go_sources_helper: a tracked backup of a Go source is outside the research reference check');
+    f.write('cmd/review/loose.go', 'package example\n// unlisted.md\n');
+    assert.doesNotThrow(() => assertTrackedGoDocs(f.cwd),
+      'go_sources_helper: an untracked Go source is outside the research reference check');
+  });
 });
 
 test('go_name_probes', async t => {
@@ -502,7 +517,10 @@ test('go_name_probes', async t => {
   const apiReadme = 'docs/research/local-cell/API-README.md';
   const multiline = 'docs/research/local-cell/two\nlines.md';
   const overlapping = 'docs/research/local-cell/x.md\nx.md';
-  const documents = [policy, sync, readme, apiReadme, multiline, overlapping];
+  const leadingLF = 'docs/research/local-cell/\nfirst.md';
+  const leadingSpace = 'docs/research/local-cell/ note.md';
+  const decomposed = 'docs/research/local-cell/cafe\u0301.md';
+  const documents = [policy, sync, readme, apiReadme, multiline, overlapping, leadingLF, leadingSpace, decomposed];
   const policyOnFirstLine = {path: policy, line: 1};
   const probes = [
     ['interpreted string', 'var _ = "standalone-policy.md"', [policyOnFirstLine]],
@@ -530,6 +548,11 @@ test('go_name_probes', async t => {
     ['literal dot in the name', '// sync-contractXmd', []],
     ['an initial blank line', '\n// sync-contract.md', [{path: sync, line: 2}]],
     ['a lone carriage return', '// one\r// sync-contract.md', [{path: sync, line: 1}]],
+    ['two initial blank lines', '\n\n// sync-contract.md', [{path: sync, line: 3}]],
+    ['Unicode line separators start no line', '// \u2028 \u2029 sync-contract.md', [{path: sync, line: 1}]],
+    ['a name beginning with LF is reported where the LF is', 'x\nfirst.md', [{path: leadingLF, line: 1}]],
+    ['a leading space is part of the name', '//note.md', []],
+    ['a decomposed name matches decomposed text', '// cafe\u0301.md', [{path: decomposed, line: 1}]],
     ['a name containing LF starts on line two', 'package example\nvar _ = `two\nlines.md`\n',
       [{path: multiline, line: 2}]],
     ['a name starts at the first character', 'sync-contract.md', [{path: sync, line: 1}]],

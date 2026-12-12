@@ -52,8 +52,10 @@ PostgreSQL, but cold Go test compilation can require module downloads.
 The documentation check needs no database, Docker, Pulumi, Cloudflare Worker
 installation, or provider matrix. The runner makes its own comparison. For pull
 requests, it uses only the event payload and checkout for merge evidence. Its
-only Go invocation is the index contract, which runs when the comparison
-includes the index or classification falls back because it cannot establish the comparison.
+only Go invocation is the index contract. The runner selects that contract when
+the comparison includes the index or classification falls back because it cannot
+establish the comparison, and invokes it after document and whitespace
+validation succeed.
 
 A valid source-line reference proves that the cited range exists, not that the
 claim is accurate. Reviewers must still check technical claims, distinguish
