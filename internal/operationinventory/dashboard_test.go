@@ -213,6 +213,7 @@ func (s sourceTree) accountPaths() ([]accountPath, error) {
 	return nil, fatal("route shape", "dashboard handler expansion not recognized at %s", s.cite(file))
 }
 
+// Runtime writes to the declared map are outside this static check.
 func (s sourceTree) registerAccountShadow(fn *ast.FuncDecl) error {
 	for node := range ast.Preorder(fn) {
 		var names []*ast.Ident
@@ -445,6 +446,9 @@ func (s sourceTree) readerTransport(routes dashboardView, keys map[string]string
 			if spelling(call.Fun) != "r.invoke" {
 				continue
 			}
+			if len(call.Args) != 7 {
+				return nil, fatal("transport mapping", "dashboard Reader.%s r.invoke argument count %d at %s (want 7)", fn.Name.Name, len(call.Args), s.cite(call))
+			}
 			method := methodName(call.Args[2]) + " "
 			if fn.Name.Name == "Read" {
 				if method != "GET " || spelling(call.Args[1]) != "handler" || spelling(call.Args[3]) != "path" {
@@ -643,6 +647,7 @@ func readerClassParity(keys map[string]string, policy Policy, classes []byte) er
 		}
 	}
 
+	// Exchanging mappings inside one policy group is outside this comparison.
 	group := func(row assignment) string {
 		if row.question != "" {
 			return questionPrefix + row.question
@@ -881,7 +886,18 @@ func readerClassWitnesses(tree sourceTree, policy Policy, classes []byte) {
 			"[Second]\nResourceSecond\nGET /two\n" +
 			"[owner-question U01]\nResourceQuestion\nGET /question\n[owner-question U02]\nGET /other-question\n"
 		synthetic := Policy{Clauses: []Clause{{Family: "First"}, {Family: "Second"}}}
-		// A swap inside one group changes no classification, so this check cannot establish resource identity there.
+		const classified = "[First]\nResourceFirst\nGET /one\n"
+		for _, row := range []struct{ name, input, kind, diagnostic string }{
+			{"projection-error", "Unknown", "assignment key domain", `unknown dashboard assignment domain for "Unknown" at testdata/dashboard.classes:4`},
+			{"reader-parse-error", "ResourcePeer\t1", "site annotation", "invalid dashboard Reader registration site count at testdata/dashboard.classes:4"},
+			{"http-parse-error", "GET /peer\t1", "site annotation", "invalid dashboard HTTP registration site count at testdata/dashboard.classes:4"},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				keys := map[string]string{"ResourceFirst": "GET /one"}
+				err := readerClassParity(keys, synthetic, []byte(classified+row.input+"\n"))
+				expectKind(t, row.name, row.kind, "operation inventory: "+row.diagnostic, err)
+			})
+		}
 		t.Run("cross-group", func(t *testing.T) {
 			keys := map[string]string{"ResourceFirst": "GET /two", "ResourceSecond": "GET /one"}
 			expectKind(t, "swapped groups", "Reader classification",
@@ -976,6 +992,38 @@ func accountScopeWitnesses(tree sourceTree, check func(sourceTree) error) {
 		const signature = "func Register(mux *http.ServeMux, cfg Config)"
 		src.witness("parameter", registerFile, signature, "func Register(mux *http.ServeMux, cfg Config, accountPaths map[Resource]string)",
 			"unsupported shadow", "dashboard registration has unsupported shadow of accountPaths at "+src.line(registerFile, signature).String(), check)
+
+		registerSource := strings.Join(fixtureLines(censusBytes(t, tree.root, registerFile)), "\n")
+		before, after := splitSource(t, registerFile, registerSource, loop)
+		shadow := Site{registerFile, strings.Count(before, "\n") + 2}
+		for _, row := range []struct{ name, declaration string }{
+			{"nested-parameter", "_ = func(\n\t\taccountPaths int,\n\t) {}"},
+			{"named-result", "_ = func() (\n\t\taccountPaths int,\n\t) { return 0 }"},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				for _, ending := range []struct{ name, separator string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
+					t.Run(ending.name, func(t *testing.T) {
+						src := src
+						src.t, src.root = t, t.TempDir()
+						mustCensus(t, os.MkdirAll(filepath.Join(src.root, dashboardDir), 0o700))
+						write := func(file, text string) {
+							data := []byte(strings.ReplaceAll(text, "\n", ending.separator))
+							mustCensus(t, os.WriteFile(filepath.Join(src.root, file), data, 0o600))
+						}
+						for _, file := range []string{accountFile, bodyFile} {
+							write(file, strings.Join(fixtureLines(censusBytes(t, tree.root, file)), "\n"))
+						}
+						withDeclaration := func(declaration string) string {
+							return before + declaration + "\n\t" + loop + after
+						}
+						write(registerFile, withDeclaration(strings.Replace(row.declaration, "accountPaths", "otherPaths", 1)))
+						mustCensus(t, check(src))
+						write(registerFile, withDeclaration(row.declaration))
+						expectKind(t, row.name, "unsupported shadow", "operation inventory: dashboard registration has unsupported shadow of accountPaths at "+shadow.String(), check(src))
+					})
+				}
+			})
+		}
 	})
 }
 
@@ -1102,6 +1150,14 @@ func readerShapeWitnesses(tree sourceTree) {
 					return err
 				})
 		}
+		const actionCall = `r.invoke(ctx, factRevealHandler(r.cfg), http.MethodGet, "/api/fact", "",` + "\n\t\t" +
+			`url.Values{"subject": {subject}, "predicate": {predicate}}, nil)`
+		src.witness("transport-argument-count", readerFile, actionCall, "r.invoke(ctx)", "transport mapping",
+			"dashboard Reader.RevealFact r.invoke argument count 1 at "+src.line(readerFile, actionCall).String()+" (want 7)",
+			func(src sourceTree) error {
+				_, err := src.dashboardInput(dashboardReader, make(map[string]string))
+				return err
+			})
 	})
 }
 
