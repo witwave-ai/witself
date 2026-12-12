@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/witwave-ai/witself/internal/operationinventory"
@@ -37,10 +39,13 @@ func TestStandaloneMCPOperations(t *testing.T) {
 		matrix[row.Tool] = row.Tool
 	}
 	live := make(map[string]map[mcpServerOptions]map[string]bool)
+	visits := make(map[mcpEnumerationVisit]int)
 	listings := func(t *testing.T, runtime string) map[mcpServerOptions]map[string]bool {
 		t.Helper()
 		if live[runtime] == nil {
-			live[runtime], _ = mcpToolMatrixProfiles(t, runtime)
+			live[runtime], _ = mcpToolMatrixProfiles(t, runtime, func(runtime string, opts mcpServerOptions) {
+				visits[mcpEnumerationVisit{runtime, opts}]++
+			})
 		}
 		return live[runtime]
 	}
@@ -58,6 +63,7 @@ func TestStandaloneMCPOperations(t *testing.T) {
 		})
 		t.Run("profile", func(t *testing.T) {
 			actual := listings(t, "")
+			mcpRequireEnumerationVisits(t, visits, "")
 			for _, opts := range mcpExpectedOptions() {
 				if err := mcpProfileCompare(opts, mcpProfileMembers(matrix, opts), mcpListedNames(actual[opts])); err != nil {
 					t.Error(err)
@@ -66,6 +72,7 @@ func TestStandaloneMCPOperations(t *testing.T) {
 		})
 		t.Run("wire", func(t *testing.T) {
 			enumerated := mcpEnumerateRuntimes(t, listings)
+			mcpRequireEnumerationVisits(t, visits, "", "antigravity", "grok-build")
 			if err := mcpEnumerationCompare(enumerated); err != nil {
 				t.Fatal(err)
 			}
@@ -79,6 +86,22 @@ func TestStandaloneMCPOperations(t *testing.T) {
 				}
 			}
 		})
+	})
+	t.Run("grok-spellings", func(t *testing.T) {
+		const runtime = "grok-build"
+		opts := mcpServerOptions{Profile: "full"}
+		projected := mcpWireNames(t, runtime, matrix)
+		want := make(map[string]string)
+		for _, canonical := range slices.Sorted(maps.Keys(matrix)) {
+			wire := strings.ReplaceAll(canonical, ".", "_")
+			want[wire] = canonical
+			if projected[wire] != canonical {
+				t.Errorf("MCP Grok spelling assertion for %q: %q maps to %q", canonical, wire, projected[wire])
+			}
+		}
+		if err := mcpWireCompare(runtime, opts, want, mcpListedNames(listings(t, runtime)[opts])); err != nil {
+			t.Errorf("MCP Grok published spelling assertion: %v", err)
+		}
 	})
 	t.Run("indirect-name", func(t *testing.T) {
 		t.Run("bound", func(t *testing.T) {
@@ -189,7 +212,7 @@ func mcpInventoryJoin(t *testing.T, source operationinventory.MCPRegistrations, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	groups := strings.Split(strings.ReplaceAll(string(classes), "\r\n", "\n"), "\n[")
+	groups := strings.Split("\n"+strings.ReplaceAll(string(classes), "\r\n", "\n"), "\n[")
 	for _, entry := range joined {
 		group := entry.Clause.Family
 		if entry.OwnerQuestion != "" {
@@ -267,7 +290,40 @@ func mcpBindingProblems(joined []operationinventory.Classification, want map[str
 }
 
 func TestStandaloneMCPBindingWitnesses(t *testing.T) {
+	t.Run("first-group", func(t *testing.T) {
+		root, err := routeinventory.RepoRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := mcpInventorySource(t, mcpInventoryRead(t, root))
+		policy, classes := mcpInventoryPolicy(t, root)
+		const heading = "[Local status]\n"
+		before, rest, hasHeading := strings.Cut(strings.ReplaceAll(string(classes), "\r\n", "\n"), "\n"+heading)
+		status, after, hasNext := strings.Cut(rest, "\n[")
+		if !hasHeading || !hasNext {
+			t.Fatal("MCP first-group fixture needs Local status between two sections")
+		}
+		first := heading + status + "\n" + before + "\n[" + after
+		t.Run("lf", func(t *testing.T) {
+			mcpInventoryJoin(t, source, policy, []byte(first))
+		})
+		t.Run("crlf", func(t *testing.T) {
+			mcpInventoryJoin(t, source, policy, []byte(strings.ReplaceAll(first, "\n", "\r\n")))
+		})
+		t.Run("wrong-group", func(t *testing.T) {
+			wrong := "[Local example]\n" + strings.TrimPrefix(first, heading)
+			joined, err := operationinventory.Join(operationinventory.MCP, source.Operations, policy, mcpClassesPath, []byte(wrong))
+			var refusal *operationinventory.Error
+			want := fmt.Sprintf("operation inventory: unknown standalone clause %q in %s\ngroup at %s:1",
+				"Local example", mcpClassesPath, mcpClassesPath)
+			if !errors.As(err, &refusal) || refusal.Kind != "unknown clause" || refusal.Error() != want || len(joined) != 0 {
+				t.Fatalf("MCP first-group refusal: got %v and %d bindings, want %q and no bindings", err, len(joined), want)
+			}
+		})
+	})
+
 	const status, history, review = "witself.example.status", "witself.example.history", "witself.example.review"
+	foreign := operationinventory.Classification{Operation: operationinventory.Operation{Key: "witself.example.foreign"}}
 	classes := []byte("# owner-question U01 — Review scope\r\n\r\n[Status]\r\n" + status + "\t2\r\n" +
 		"[History [retained]]\r\n" + history + "\r\n# Open decision\r\n[owner-question U01]\r\n" + review + "\r\n")
 	clauses := []operationinventory.Clause{
@@ -309,8 +365,17 @@ func TestStandaloneMCPBindingWitnesses(t *testing.T) {
 			return append(rows, rows[0])
 		}, []string{`repeated MCP result key "witself.example.status"`}},
 		{"foreign", func(rows []operationinventory.Classification) []operationinventory.Classification {
-			return append(rows, operationinventory.Classification{Operation: operationinventory.Operation{Key: "witself.example.foreign"}})
+			return append(rows, foreign)
 		}, []string{`foreign MCP result key "witself.example.foreign"`}},
+		{"wrong-count-repeated", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			return append(rows, rows[0], rows[1])
+		}, []string{`repeated MCP result key "witself.example.status"`, `repeated MCP result key "witself.example.history"`}},
+		{"wrong-count-foreign", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			return append(rows, rows[0], foreign)
+		}, []string{`repeated MCP result key "witself.example.status"`, `foreign MCP result key "witself.example.foreign"`}},
+		{"wrong-count-missing", func(rows []operationinventory.Classification) []operationinventory.Classification {
+			return append(rows[1:], rows[1], foreign)
+		}, []string{`repeated MCP result key "witself.example.history"`, `foreign MCP result key "witself.example.foreign"`, `missing MCP result key "witself.example.status"`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := mcpBindingProblems(tc.edit(slices.Clone(exact)), mcpAssignmentBindings(classes, clauses))
@@ -323,7 +388,6 @@ func TestStandaloneMCPBindingWitnesses(t *testing.T) {
 
 func TestStandaloneMCPDiscovery(t *testing.T) {
 	const lifecycle = `package main
-var example = mcp.AddTool
 func register() {
 	registerMemoryLifecycleMCPTool(server, runtimeName, backend, "forget", handler)
 	registerMemoryLifecycleMCPTool(server, runtimeName, backend, "restore", handler)
@@ -349,6 +413,7 @@ func registerExample() {
 		{"multiple-sites", "added.go", "second.go", `["witself.example.show at cmd/witself/added.go:4, cmd/witself/second.go:4"]`},
 		{"unreadable", "", "", ""},
 		{"malformed", "", "", ""},
+		{"bare-selector", "", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -356,7 +421,11 @@ func registerExample() {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			for name, data := range map[string]string{"lifecycle.go": lifecycle, tc.first: added, tc.second: added} {
+			lifecycleSource := lifecycle
+			if tc.name == "bare-selector" {
+				lifecycleSource = strings.Replace(lifecycle, "\n", "\nvar example = mcp.AddTool\n", 1)
+			}
+			for name, data := range map[string]string{"lifecycle.go": lifecycleSource, tc.first: added, tc.second: added} {
 				if name != "" {
 					if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
 						t.Fatal(err)
@@ -386,6 +455,10 @@ func registerExample() {
 				return
 			}
 			source, err := operationinventory.DiscoverMCP(files)
+			if tc.name == "bare-selector" {
+				mcpRegistrationValueRefused(t, source, err, "cmd/witself/lifecycle.go:2")
+				return
+			}
 			if err != nil {
 				t.Fatalf("MCP registration discovery assertion: %v", err)
 			}
@@ -399,9 +472,63 @@ func registerExample() {
 			mcpCensusRequire(t, "canonical", "operation inventory: MCP source against route matrix: missing []; unexpected "+tc.want, err)
 		})
 	}
+	t.Run("function-value", func(t *testing.T) {
+		const call = `(server, &mcp.Tool{Name: mcpToolName(runtimeName, "witself.example.show")}, handler)`
+		for _, tc := range []struct{ name, use string }{
+			{"take", `_ = (mcp.AddTool[Input, Output])`},
+			{"local-duplicate", "again := mcp.AddTool[Input, Output]\nagain" + call},
+			{"pass", `accept(mcp.AddTool[Input, Output])`},
+			{"return", `return mcp.AddTool[Input, Output]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const path = "cmd/witself/example.go"
+				program := "package main\nfunc register() {\nmcp.AddTool" + call + "\n//line virtual.go:90\n" + tc.use + "\n}\n"
+				result, err := operationinventory.DiscoverMCP(map[string][]byte{
+					path: []byte(program), "cmd/witself/lifecycle.go": []byte(lifecycle),
+				})
+				mcpRegistrationValueRefused(t, result, err, path+":5")
+			})
+		}
+	})
+}
+
+func mcpRegistrationValueRefused(t *testing.T, result operationinventory.MCPRegistrations, err error, site string) {
+	t.Helper()
+	var refusal *operationinventory.Error
+	want := "operation inventory: unsupported MCP registration value use at " + site
+	if !errors.As(err, &refusal) || refusal.Kind != "MCP source shape" || refusal.Error() != want ||
+		len(result.Operations) != 0 || len(result.NameSources) != 0 {
+		t.Fatalf("MCP registration value assertion: got %v and %d registrations, want %q and no sites", err, len(result.Operations), want)
+	}
 }
 
 type mcpRuntimeListings map[string]map[mcpServerOptions]map[string]bool
+
+type mcpEnumerationVisit struct {
+	runtime string
+	opts    mcpServerOptions
+}
+
+func mcpRequireEnumerationVisits(t *testing.T, visits map[mcpEnumerationVisit]int, runtimes ...string) {
+	t.Helper()
+	expected := make(map[mcpEnumerationVisit]bool)
+	for _, runtime := range runtimes {
+		for _, profile := range []string{"full", "read-only", "curator-preview", "curator-apply"} {
+			for _, noValues := range []bool{false, true} {
+				visit := mcpEnumerationVisit{runtime, mcpServerOptions{Profile: profile, NoValueTools: noValues}}
+				expected[visit] = true
+				if visits[visit] != 1 {
+					t.Errorf("MCP enumeration visits for %q/%s/no-values=%t: got %d, want 1", runtime, profile, noValues, visits[visit])
+				}
+			}
+		}
+	}
+	for visit, count := range visits {
+		if !expected[visit] {
+			t.Errorf("MCP enumeration visits for %q/%s/no-values=%t: got %d, want 0", visit.runtime, visit.opts.Profile, visit.opts.NoValueTools, count)
+		}
+	}
+}
 
 func mcpEnumerateRuntimes(t *testing.T, list func(*testing.T, string) map[mcpServerOptions]map[string]bool) mcpRuntimeListings {
 	t.Helper()
@@ -434,7 +561,7 @@ func TestStandaloneMCPEnumeration(t *testing.T) {
 	enumerate := func(t *testing.T) mcpRuntimeListings {
 		t.Helper()
 		return mcpEnumerateRuntimes(t, func(t *testing.T, runtime string) map[mcpServerOptions]map[string]bool {
-			profiles, _ := mcpToolMatrixProfiles(t, runtime)
+			profiles, _ := mcpToolMatrixProfiles(t, runtime, nil)
 			return profiles
 		})
 	}
@@ -469,22 +596,58 @@ func TestStandaloneMCPEnumeration(t *testing.T) {
 		delete(actual, "antigravity")
 		mcpCensusRequire(t, "enumeration", `operation inventory: MCP listed runtime/profile grid: missing ["antigravity/curator-apply/no-values=false" "antigravity/curator-apply/no-values=true" "antigravity/curator-preview/no-values=false" "antigravity/curator-preview/no-values=true" "antigravity/full/no-values=false" "antigravity/full/no-values=true" "antigravity/read-only/no-values=false" "antigravity/read-only/no-values=true"]; unexpected []`, mcpEnumerationCompare(actual))
 	})
+	t.Run("foreign-option", func(t *testing.T) {
+		actual := enumerate(t)
+		actual["antigravity"][mcpServerOptions{Profile: "extra"}] = nil
+		mcpCensusRequire(t, "enumeration", `operation inventory: MCP listed runtime/profile grid: missing []; unexpected ["antigravity/extra/no-values=false"]`, mcpEnumerationCompare(actual))
+	})
+	t.Run("ordinary-cleanup", func(t *testing.T) {
+		var session *mcp.ClientSession
+		var closed []string
+		hooks := mcpToolMatrixHooks{wrapClose: mcpObserveCloses(t, &closed)}
+		if !t.Run("session", func(t *testing.T) {
+			mcpToolMatrixIsolate(t)
+			session = mcpToolMatrixSession(t, configuredMCPBackend{}, "", mcpServerOptions{}, hooks)
+			mcpToolMatrixToolNames(t, session)
+		}) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+		if !errors.Is(err, mcp.ErrConnectionClosed) || ctx.Err() != nil {
+			t.Errorf("MCP list after cleanup: got %v, want a closed connection with an active context", err)
+		}
+		if want := []string{"client", "server"}; !slices.Equal(closed, want) {
+			t.Errorf("MCP ordinary close calls: got %v, want %v", closed, want)
+		}
+	})
 	for _, tc := range []struct {
 		name, wantError string
 		closed          []string
+		listRequests    int32
 	}{
-		{"list", "list MCP profile tools", []string{"client", "server"}},
-		{"connect", "connect MCP matrix client", []string{"server"}},
-		{"server-connect", "connect MCP matrix server", nil},
+		{"list", "list MCP profile tools", []string{"client", "server"}, 1},
+		{"connect", "connect MCP matrix client", []string{"server"}, 0},
+		{"server-connect", "connect MCP matrix server", nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var closed []string
+			var callbacks, closed []string
+			wrapClose := mcpObserveCloses(t, &closed)
+			var sent int32
+			var received atomic.Int32
 			previousTransport := http.DefaultTransport
-			t.Setenv("WITSELF_HOME", t.TempDir())
-			previousHome := os.Getenv("WITSELF_HOME")
+			previousHomes := make(map[string]string)
+			for _, name := range []string{"HOME", "USERPROFILE", "WITSELF_HOME", "DSH_HOME"} {
+				previousHomes[name] = t.TempDir()
+				t.Setenv(name, previousHomes[name])
+			}
 			t.Run("session", func(t *testing.T) {
 				mcpToolMatrixIsolate(t)
-				home := os.Getenv("WITSELF_HOME")
+				homes := make(map[string]string)
+				for name := range previousHomes {
+					homes[name] = os.Getenv(name)
+				}
 				server := newWitselfMCPServerForRuntimeOptions(configuredMCPBackend{}, "", mcpServerOptions{})
 				clientPipe, serverPipe := mcp.NewInMemoryTransports()
 				var clientTransport, serverTransport mcp.Transport = clientPipe, serverPipe
@@ -503,20 +666,41 @@ func TestStandaloneMCPEnumeration(t *testing.T) {
 				server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 					return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 						if method == "tools/list" {
+							received.Add(1)
 							return nil, errors.New("injected list failure")
 						}
 						return next(ctx, method, req)
 					}
 				})
-				session, err := mcpToolMatrixConnect(t, server, clientTransport, serverTransport, func(side string, closeSession func() error) {
+				hooks := mcpToolMatrixHooks{
+					wrapClose: wrapClose,
+					outgoing: func(next mcp.MethodHandler) mcp.MethodHandler {
+						return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+							if method == "tools/list" {
+								sent++
+								if ctx != t.Context() || ctx.Err() != nil {
+									t.Error("MCP list context assertion: expected the active subtest context")
+								}
+								mcpRequireIsolatedHomes(t, homes, previousHomes)
+							}
+							return next(ctx, method, req)
+						}
+					},
+				}
+				session, err := mcpToolMatrixConnect(t, server, clientTransport, serverTransport, hooks, func(side string, closeSession func() error) {
 					if !errors.Is(t.Context().Err(), context.Canceled) {
 						t.Error("MCP cleanup context assertion: subtest context was still active")
 					}
-					if _, denied := http.DefaultTransport.(mcpToolMatrixRoundTripFunc); !denied || os.Getenv("WITSELF_HOME") != home || home == previousHome {
-						t.Error("MCP cleanup ordering assertion: isolation ended before session close")
+					if _, denied := http.DefaultTransport.(mcpToolMatrixRoundTripFunc); !denied {
+						t.Error("MCP cleanup ordering assertion: transport isolation ended before session close")
+					}
+					for name, home := range homes {
+						if os.Getenv(name) != home {
+							t.Errorf("MCP cleanup ordering assertion: %s was restored before session close", name)
+						}
 					}
 					_ = closeSession()
-					closed = append(closed, side)
+					callbacks = append(callbacks, side)
 				})
 				if err == nil {
 					_, err = mcpToolMatrixList(t, session)
@@ -525,13 +709,58 @@ func TestStandaloneMCPEnumeration(t *testing.T) {
 					t.Fatalf("MCP failure assertion: got %v, want %q", err, tc.wantError)
 				}
 			})
-			if !slices.Equal(closed, tc.closed) {
-				t.Fatalf("MCP session cleanup assertion: closed %v, want %v", closed, tc.closed)
+			if !slices.Equal(callbacks, tc.closed) {
+				t.Errorf("MCP session cleanup callbacks: got %v, want %v", callbacks, tc.closed)
 			}
-			if http.DefaultTransport != previousTransport || os.Getenv("WITSELF_HOME") != previousHome {
-				t.Fatal("MCP isolation restoration assertion: transport or home was not restored")
+			if !slices.Equal(closed, tc.closed) {
+				t.Errorf("MCP injected close calls: got %v, want %v", closed, tc.closed)
+			}
+			if got := received.Load(); sent != tc.listRequests || got != tc.listRequests {
+				t.Errorf("MCP injected list requests: sent %d and received %d, want %d each", sent, got, tc.listRequests)
+			}
+			if http.DefaultTransport != previousTransport {
+				t.Error("MCP isolation restoration assertion: transport was not restored")
+			}
+			for name, home := range previousHomes {
+				if os.Getenv(name) != home {
+					t.Errorf("MCP isolation restoration assertion: %s was not restored", name)
+				}
 			}
 		})
+	}
+}
+
+func mcpObserveCloses(t *testing.T, closed *[]string) func(string, func() error) func() error {
+	return func(side string, closeSession func() error) func() error {
+		var called bool
+		t.Cleanup(func() {
+			if !called {
+				// Release the in-memory sessions even when the close assertion fails.
+				_ = closeSession()
+			}
+		})
+		return func() error {
+			called = true
+			err := closeSession()
+			if err == nil {
+				*closed = append(*closed, side)
+			}
+			return err
+		}
+	}
+}
+
+func mcpRequireIsolatedHomes(t *testing.T, homes, previous map[string]string) {
+	t.Helper()
+	seen := make(map[string]bool)
+	for name, home := range homes {
+		if home == "" || home == previous[name] || home != os.Getenv(name) || seen[home] {
+			t.Errorf("MCP list home isolation assertion: %s did not use a distinct temporary home", name)
+		}
+		if info, err := os.Stat(home); err != nil || !info.IsDir() {
+			t.Errorf("MCP list home isolation assertion: %s was not a directory", name)
+		}
+		seen[home] = true
 	}
 }
 
@@ -653,11 +882,45 @@ func mcpCensusCompare(kind, scope, extraLabel string, actual, expected map[strin
 		message: fmt.Sprintf("operation inventory: MCP %s: missing %q; %s %q", scope, missing, extraLabel, extra)}
 }
 
-func mcpCensusRequire(t *testing.T, kind, want string, err error) {
+type mcpCensusReporter interface {
+	Helper()
+	Fatalf(string, ...any)
+}
+
+func mcpCensusRequire(t mcpCensusReporter, kind, want string, err error) {
 	t.Helper()
 	var failure *mcpCensusError
 	if !errors.As(err, &failure) || failure.kind != kind || failure.Error() != want {
 		t.Fatalf("MCP %s assertion: got %v, want %q", kind, err, want)
+	}
+}
+
+type mcpCensusRecordingReporter struct {
+	failures []string
+}
+
+func (*mcpCensusRecordingReporter) Helper() {}
+
+func (r *mcpCensusRecordingReporter) Fatalf(format string, args ...any) {
+	r.failures = append(r.failures, fmt.Sprintf(format, args...))
+}
+
+func TestStandaloneMCPRefusalReporter(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, message string
+		want                []string
+	}{
+		{"wrong-kind", "wire", "expected", []string{`MCP canonical assertion: got expected, want "expected"`}},
+		{"wrong-text", "canonical", "different", []string{`MCP canonical assertion: got different, want "expected"`}},
+		{"match", "canonical", "expected", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reporter mcpCensusRecordingReporter
+			mcpCensusRequire(&reporter, "canonical", "expected", &mcpCensusError{kind: tc.kind, message: tc.message})
+			if !slices.Equal(reporter.failures, tc.want) {
+				t.Fatalf("MCP refusal reporter assertion: got %q, want %q", reporter.failures, tc.want)
+			}
+		})
 	}
 }
 

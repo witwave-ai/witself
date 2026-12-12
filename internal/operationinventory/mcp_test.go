@@ -104,6 +104,46 @@ func TestStandaloneMCPBindings(t *testing.T) {
 }
 
 func TestStandaloneMCPComputed(t *testing.T) {
+	t.Run("two-fields", func(t *testing.T) {
+		const path = "cmd/witself/lifecycle.go"
+		const program = `package main
+func register() {
+	registerMemoryLifecycleMCPTool(server, runtimeName, backend, "forget", handler)
+	registerMemoryLifecycleMCPTool(server, runtimeName, backend, "restore", handler)
+	registerMemoryLifecycleMCPTool(server, runtimeName, backend, "reactivate", handler)
+}
+func registerMemoryLifecycleMCPTool() {
+	mcp.AddTool(server, &mcp.Tool{Name: mcpToolName(runtimeName, "witself.memory."+action)}, handler)
+	mcp.AddTool(server, &mcp.Tool{Name: mcpToolName(runtimeName, "witself.memory."+action)}, handler)
+}
+`
+		got, err := DiscoverMCP(map[string][]byte{path: []byte(program)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byKey := make(map[string][]Site)
+		for _, op := range got.Operations {
+			byKey[op.Key] = op.Sites
+		}
+		sites := []Site{{File: path, Line: 8}, {File: path, Line: 9}}
+		for _, action := range []struct {
+			key  string
+			line int
+		}{
+			{"witself.memory.forget", 3},
+			{"witself.memory.restore", 4},
+			{"witself.memory.reactivate", 5},
+		} {
+			if !slices.Equal(byKey[action.key], sites) {
+				t.Errorf("MCP physical computed sites for %q: got %v, want %v", action.key, byKey[action.key], sites)
+			}
+			cites := []Site{{File: path, Line: action.line}}
+			if !slices.Equal(got.NameSources[action.key], cites) {
+				t.Errorf("MCP physical computed invocation for %q: got %v, want %v", action.key, got.NameSources[action.key], cites)
+			}
+		}
+	})
+
 	root, err := routeinventory.RepoRoot()
 	if err != nil {
 		t.Fatal(err)
@@ -201,9 +241,11 @@ func TestStandaloneMCPRegistrationSites(t *testing.T) {
 	if err := scan.file(path, data); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(scan.sources[key], []Site{{File: path, Line: 4}}) {
-		t.Fatalf("MCP binding cite = %v, want %s:4", scan.sources[key], path)
-	}
+	t.Run("binding-provenance", func(t *testing.T) {
+		if !slices.Equal(scan.sources[key], []Site{{File: path, Line: 4}}) {
+			t.Fatalf("MCP binding cite = %v, want %s:4", scan.sources[key], path)
+		}
+	})
 	ops := []Operation{{Key: key, Sites: scan.sites[key]}}
 	clause := Clause{Family: family, Line: 3}
 	policy := Policy{Clauses: []Clause{clause}}
@@ -233,6 +275,8 @@ func TestStandaloneMCPSourceShapes(t *testing.T) {
 	for _, tc := range []struct{ name, call, shape string }{
 		{"method", `server.AddTool(&mcp.Tool{}, handler)`, "registration call"},
 		{"generic", `mcp.AddTool[Input, Output](server, tool, handler)`, "registration call"},
+		{"generic-single", `mcp.AddTool[Input](server, tool, handler)`, "registration call"},
+		{"wrapped-call", `(mcp.AddTool[Input, Output])(server, tool, handler)`, "registration call"},
 		{"registration-short", `mcp.AddTool(server)`, "registration"},
 		{"registration-indirect", `mcp.AddTool(server, tool, handler)`, "registration"},
 		{"registration-address", `mcp.AddTool(server, &tool, handler)`, "registration"},

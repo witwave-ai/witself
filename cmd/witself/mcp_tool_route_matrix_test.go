@@ -50,7 +50,7 @@ func mcpToolMatrixRows() []mcpToolRow {
 
 func TestMCPToolRouteMatrixCoversEveryTool(t *testing.T) {
 	apiRoutes := mcpToolMatrixAPIRoutes(t)
-	_, union := mcpToolMatrixProfiles(t, "")
+	_, union := mcpToolMatrixProfiles(t, "", nil)
 	rows := make(map[string]mcpToolRow)
 	citeRE := regexp.MustCompile(`^[a-zA-Z0-9_./-]+\.go:[1-9][0-9]*$`)
 	identityOwners := map[string]string{
@@ -168,7 +168,7 @@ func TestMCPToolsCallOnlyTheirMatrixRoutes(t *testing.T) {
 	})
 	t.Cleanup(func() { http.DefaultTransport = transport })
 	backend := configuredMCPBackend{cfg: fixture.cfg, curationProfile: mcpProfileFull}
-	session := mcpToolMatrixSession(t, backend, "", mcpServerOptions{Profile: mcpProfileFull})
+	session := mcpToolMatrixSession(t, backend, "", mcpServerOptions{Profile: mcpProfileFull}, mcpToolMatrixHooks{})
 	tools := mcpToolMatrixToolNames(t, session)
 	rows := mcpToolMatrixRows()
 	if len(rows) == 0 {
@@ -320,7 +320,7 @@ func mcpToolMatrixBinding(t *testing.T) mcpToolMatrixFixture {
 	}
 }
 
-func mcpToolMatrixProfiles(t *testing.T, runtime string) (map[mcpServerOptions]map[string]bool, map[string]mcpServerOptions) {
+func mcpToolMatrixProfiles(t *testing.T, runtime string, visit func(string, mcpServerOptions)) (map[mcpServerOptions]map[string]bool, map[string]mcpServerOptions) {
 	t.Helper()
 	listings := make(map[mcpServerOptions]map[string]bool)
 	union := make(map[string]mcpServerOptions)
@@ -331,8 +331,11 @@ func mcpToolMatrixProfiles(t *testing.T, runtime string) (map[mcpServerOptions]m
 			t.Run(fmt.Sprintf("%s/%s/no-values=%t", cmp.Or(runtime, "default"), profile, noValues), func(t *testing.T) {
 				mcpToolMatrixIsolate(t)
 				backend := configuredMCPBackend{cfg: transcriptcapture.Config{Runtime: runtime}, curationProfile: profile}
-				session := mcpToolMatrixSession(t, backend, runtime, opts)
+				session := mcpToolMatrixSession(t, backend, runtime, opts, mcpToolMatrixHooks{})
 				listings[opts] = mcpToolMatrixToolNames(t, session)
+				if visit != nil {
+					visit(runtime, opts)
+				}
 			})
 			profileTools := listings[opts]
 			for name := range profileTools {
@@ -408,11 +411,16 @@ func mcpToolMatrixList(t *testing.T, session *mcp.ClientSession) (map[string]boo
 	return names, nil
 }
 
-func mcpToolMatrixSession(t *testing.T, backend configuredMCPBackend, runtime string, opts mcpServerOptions) *mcp.ClientSession {
+type mcpToolMatrixHooks struct {
+	outgoing  mcp.Middleware
+	wrapClose func(string, func() error) func() error
+}
+
+func mcpToolMatrixSession(t *testing.T, backend configuredMCPBackend, runtime string, opts mcpServerOptions, hooks mcpToolMatrixHooks) *mcp.ClientSession {
 	t.Helper()
 	server := newWitselfMCPServerForRuntimeOptions(backend, runtime, opts)
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	session, err := mcpToolMatrixConnect(t, server, clientTransport, serverTransport,
+	session, err := mcpToolMatrixConnect(t, server, clientTransport, serverTransport, hooks,
 		func(_ string, closeSession func() error) { _ = closeSession() })
 	if err != nil {
 		t.Fatal(err)
@@ -420,20 +428,30 @@ func mcpToolMatrixSession(t *testing.T, backend configuredMCPBackend, runtime st
 	return session
 }
 
-func mcpToolMatrixConnect(t *testing.T, server *mcp.Server, clientTransport, serverTransport mcp.Transport,
+func mcpToolMatrixConnect(t *testing.T, server *mcp.Server, clientTransport, serverTransport mcp.Transport, hooks mcpToolMatrixHooks,
 	closeSession func(side string, closeFunc func() error)) (*mcp.ClientSession, error) {
 	t.Helper()
+	registerClose := func(side string, closeFunc func() error) {
+		if hooks.wrapClose != nil {
+			closeFunc = hooks.wrapClose(side, closeFunc)
+		}
+		t.Cleanup(func() { closeSession(side, closeFunc) })
+	}
 	ctx := t.Context()
 	serverSession, err := server.Connect(ctx, serverTransport, nil)
 	if err != nil {
 		return nil, errors.New("connect MCP matrix server")
 	}
-	t.Cleanup(func() { closeSession("server", serverSession.Close) })
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "tenant-matrix", Version: "1"}, nil).Connect(ctx, clientTransport, nil)
+	registerClose("server", serverSession.Close)
+	client := mcp.NewClient(&mcp.Implementation{Name: "tenant-matrix", Version: "1"}, nil)
+	if hooks.outgoing != nil {
+		client.AddSendingMiddleware(hooks.outgoing)
+	}
+	session, err := client.Connect(ctx, clientTransport, nil)
 	if err != nil {
 		return nil, errors.New("connect MCP matrix client")
 	}
-	t.Cleanup(func() { closeSession("client", session.Close) })
+	registerClose("client", session.Close)
 	return session, nil
 }
 

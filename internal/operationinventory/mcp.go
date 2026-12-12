@@ -85,32 +85,68 @@ func (s *mcpScan) file(path string, data []byte) error {
 		if lifecycle {
 			s.registrar = at(function)
 		}
-		for node := range ast.Preorder(declaration) {
-			call, ok := node.(*ast.CallExpr)
-			if !ok {
-				continue
+		var refusal error
+		ast.PreorderStack(declaration, nil, func(node ast.Node, parents []ast.Node) bool {
+			if refusal != nil {
+				return false
 			}
-			callee := types.ExprString(call.Fun)
-			switch {
-			case callee == "mcp.AddTool":
-				if err := s.registration(at, call, lifecycle); err != nil {
-					return err
+			switch expr := node.(type) {
+			case *ast.SelectorExpr:
+				if expr.Sel.Name == "AddTool" {
+					refusal = s.registrationUse(at, expr, parents, lifecycle)
 				}
-			case strings.HasSuffix(callee, ".AddTool") || strings.Contains(callee, ".AddTool["):
-				return mcpShapeError("registration call", at(call))
-			case callee == mcpLifecycleRegistrar:
-				if len(call.Args) < 4 {
-					return mcpShapeError("lifecycle invocation", at(call))
+			case *ast.CallExpr:
+				if types.ExprString(expr.Fun) != mcpLifecycleRegistrar {
+					break
 				}
-				action, ok := mcpString(call.Args[3])
+				if len(expr.Args) < 4 {
+					refusal = mcpShapeError("lifecycle invocation", at(expr))
+					break
+				}
+				action, ok := mcpString(expr.Args[3])
 				if !ok {
-					return mcpShapeError("lifecycle invocation", at(call))
+					refusal = mcpShapeError("lifecycle invocation", at(expr))
+					break
 				}
-				s.actions[action] = append(s.actions[action], at(call))
+				s.actions[action] = append(s.actions[action], at(expr))
 			}
+			return refusal == nil
+		})
+		if refusal != nil {
+			return refusal
 		}
 	}
 	return nil
+}
+
+func (s *mcpScan) registrationUse(at func(ast.Node) Site, selector *ast.SelectorExpr, parents []ast.Node, lifecycle bool) error {
+	use := ast.Expr(selector)
+	for _, parent := range slices.Backward(parents) {
+		switch expr := parent.(type) {
+		case *ast.CallExpr:
+			if expr.Fun == use {
+				if pkg, ok := selector.X.(*ast.Ident); ok && pkg.Name == "mcp" && use == selector {
+					return s.registration(at, expr, lifecycle)
+				}
+				return mcpShapeError("registration call", at(expr))
+			}
+		case *ast.ParenExpr:
+			use = expr
+			continue
+		case *ast.IndexExpr:
+			if expr.X == use {
+				use = expr
+				continue
+			}
+		case *ast.IndexListExpr:
+			if expr.X == use {
+				use = expr
+				continue
+			}
+		}
+		break
+	}
+	return mcpShapeError("registration value use", at(selector))
 }
 
 func (s *mcpScan) registration(at func(ast.Node) Site, call *ast.CallExpr, lifecycle bool) error {
