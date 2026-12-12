@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base32"
@@ -48,16 +49,8 @@ func mcpToolMatrixRows() []mcpToolRow {
 }
 
 func TestMCPToolRouteMatrixCoversEveryTool(t *testing.T) {
-	t.Setenv("WITSELF_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-	defer mcpToolMatrixHomeFiles(t)
-
 	apiRoutes := mcpToolMatrixAPIRoutes(t)
-	fixture := mcpToolMatrixBinding(t)
-	// Listing tools must not connect to the API. The only endpoint in this
-	// fixture is loopback, and no local installed binding can match its names.
-	fixture.cfg.Endpoint = "http://127.0.0.1:1"
-	union := mcpToolMatrixToolUnion(t, fixture.cfg)
+	_, union := mcpToolMatrixProfiles(t, "")
 	rows := make(map[string]mcpToolRow)
 	citeRE := regexp.MustCompile(`^[a-zA-Z0-9_./-]+\.go:[1-9][0-9]*$`)
 	identityOwners := map[string]string{
@@ -175,7 +168,7 @@ func TestMCPToolsCallOnlyTheirMatrixRoutes(t *testing.T) {
 	})
 	t.Cleanup(func() { http.DefaultTransport = transport })
 	backend := configuredMCPBackend{cfg: fixture.cfg, curationProfile: mcpProfileFull}
-	session := mcpToolMatrixSession(t, backend, mcpServerOptions{Profile: mcpProfileFull})
+	session := mcpToolMatrixSession(t, backend, "", mcpServerOptions{Profile: mcpProfileFull})
 	tools := mcpToolMatrixToolNames(t, session)
 	rows := mcpToolMatrixRows()
 	if len(rows) == 0 {
@@ -327,16 +320,34 @@ func mcpToolMatrixBinding(t *testing.T) mcpToolMatrixFixture {
 	}
 }
 
-func mcpToolMatrixToolUnion(t *testing.T, cfg transcriptcapture.Config) map[string]mcpServerOptions {
+func mcpToolMatrixProfiles(t *testing.T, runtime string) (map[mcpServerOptions]map[string]bool, map[string]mcpServerOptions) {
 	t.Helper()
+	listings := make(map[mcpServerOptions]map[string]bool)
 	union := make(map[string]mcpServerOptions)
 	largest := 0
 	for _, profile := range []string{mcpProfileFull, mcpProfileReadOnly, mcpProfileCuratorPreview, mcpProfileCuratorApply} {
 		for _, noValues := range []bool{false, true} {
 			opts := mcpServerOptions{Profile: profile, NoValueTools: noValues}
-			backend := configuredMCPBackend{cfg: cfg, curationProfile: profile}
-			session := mcpToolMatrixSession(t, backend, opts)
-			profileTools := mcpToolMatrixToolNames(t, session)
+			t.Run(fmt.Sprintf("%s/%s/no-values=%t", cmp.Or(runtime, "default"), profile, noValues), func(t *testing.T) {
+				for _, name := range []string{"HOME", "USERPROFILE", "WITSELF_HOME", "DSH_HOME"} {
+					t.Setenv(name, t.TempDir())
+				}
+				t.Cleanup(func() { mcpToolMatrixHomeFiles(t) })
+				connectionRouteTestLocator(t, func(context.Context, string, string) (string, string, error) {
+					t.Error("MCP tools/list attempted directory discovery")
+					return "", "", errors.New("directory discovery denied")
+				})
+				transport := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = transport })
+				http.DefaultTransport = mcpToolMatrixRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					t.Error("MCP tools/list attempted an HTTP request")
+					return nil, errors.New("HTTP request denied")
+				})
+				backend := configuredMCPBackend{cfg: transcriptcapture.Config{Runtime: runtime}, curationProfile: profile}
+				session := mcpToolMatrixSession(t, backend, runtime, opts)
+				listings[opts] = mcpToolMatrixToolNames(t, session)
+			})
+			profileTools := listings[opts]
 			for name := range profileTools {
 				if _, exists := union[name]; !exists {
 					union[name] = opts
@@ -349,7 +360,7 @@ func mcpToolMatrixToolUnion(t *testing.T, cfg transcriptcapture.Config) map[stri
 	if len(union) == 0 || len(union) < largest {
 		t.Fatal("MCP tool union is empty or smaller than a single profile")
 	}
-	return union
+	return listings, union
 }
 
 func mcpToolMatrixToolNames(t *testing.T, session *mcp.ClientSession) map[string]bool {
@@ -383,16 +394,17 @@ func mcpToolMatrixToolNames(t *testing.T, session *mcp.ClientSession) map[string
 	return names
 }
 
-func mcpToolMatrixSession(t *testing.T, backend configuredMCPBackend, opts mcpServerOptions) *mcp.ClientSession {
+func mcpToolMatrixSession(t *testing.T, backend configuredMCPBackend, runtime string, opts mcpServerOptions) *mcp.ClientSession {
 	t.Helper()
-	server := newWitselfMCPServerForRuntimeOptions(backend, "", opts)
+	server := newWitselfMCPServerForRuntimeOptions(backend, runtime, opts)
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	serverSession, err := server.Connect(context.Background(), serverTransport, nil)
+	ctx := t.Context()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
 	if err != nil {
 		t.Fatal("connect MCP matrix server")
 	}
 	t.Cleanup(func() { _ = serverSession.Close() })
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "tenant-matrix", Version: "1"}, nil).Connect(context.Background(), clientTransport, nil)
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "tenant-matrix", Version: "1"}, nil).Connect(ctx, clientTransport, nil)
 	if err != nil {
 		t.Fatal("connect MCP matrix client")
 	}
