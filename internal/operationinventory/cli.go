@@ -187,6 +187,156 @@ func CLIVerbs(read func(string) ([]byte, error)) ([]Operation, error) {
 	return result, nil
 }
 
+// CLIDispatcher locates a function that dispatches on CLI spellings.
+type CLIDispatcher struct {
+	Function string
+	Site     Site
+}
+
+type cliDispatchID struct{ file, function string }
+
+var cliDispatchExclusions = []cliDispatchID{
+	{"command_usage.go", "commandHelpRequested"},              // Shared help recognition.
+	{"dsh_composed_config.go", "dshExecutableInclude"},        // Recognizes a directive in configuration.
+	{"legal.go", "legalKnownSlug"},                            // Validates the document operand.
+	{"main.go", "main"},                                       // Selects startup behavior before run.
+	{"main.go", "journalRepairInvocation"},                    // Recognizes the repair path during startup.
+	{"main.go", "applyStartupWitselfHome"},                    // Selects a home during startup.
+	{"main.go", "tokenCmd"},                                   // Existing child verbs lack standalone assignments.
+	{"message_runner_cleanup.go", "legacyRunnerServeRuntime"}, // Matches arguments of retired processes.
+	{"password.go", "passwordCmd"},                            // Existing child verb lacks a standalone assignment.
+	{"secret.go", "secretCmd"},                                // Existing child verbs lack standalone assignments.
+}
+
+// CLIDispatchers checks package functions across the cmd/witself Go files.
+// It finds tagged switches and ==/!= comparisons with a nonempty, nonflag
+// string literal and args[integer], a local assigned that expression (possibly
+// via strings.TrimSpace), or the sole string parameter of a bool predicate.
+// It cannot follow calls, other transformations, or variable scopes.
+func CLIDispatchers(read func(string) ([]byte, error), files []string) ([]CLIDispatcher, error) {
+	const dir = "cmd/witself/"
+	var found []CLIDispatcher
+	for _, file := range files {
+		data, err := read(file)
+		if err != nil {
+			return nil, err
+		}
+		source, err := parseCLI(file, data)
+		if err != nil {
+			return nil, err
+		}
+		for _, decl := range source.file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Body != nil && cliDispatches(fn) {
+				found = append(found, CLIDispatcher{fn.Name.Name, source.site(fn.Pos())})
+			}
+		}
+	}
+	listed := []cliDispatchID{{"main.go", "run"}}
+	for _, entry := range cliViews {
+		listed = append(listed, cliDispatchID{entry.file, entry.function})
+	}
+	return found, checkCLIDispatchers(dir, found, listed, cliDispatchExclusions)
+}
+
+func checkCLIDispatchers(dir string, found []CLIDispatcher, listed, exclusions []cliDispatchID) error {
+	var failures []error
+	seen := make(map[cliDispatchID]bool)
+	for _, dispatcher := range found {
+		id := cliDispatchID{strings.TrimPrefix(dispatcher.Site.File, dir), dispatcher.Function}
+		seen[id] = true
+		if !slices.Contains(listed, id) && !slices.Contains(exclusions, id) {
+			failures = append(failures, fatal("unlisted dispatcher", "unlisted CLI dispatcher %s at %s:%d", id.function, dispatcher.Site.File, dispatcher.Site.Line))
+		}
+	}
+	for _, id := range exclusions {
+		switch {
+		case slices.Contains(listed, id):
+			failures = append(failures, fatal("overlapping dispatcher", "CLI dispatcher %s in %s%s is both listed and excluded", id.function, dir, id.file))
+		case !seen[id]:
+			failures = append(failures, fatal("stale dispatcher exclusion", "stale CLI dispatcher exclusion for %s in %s%s", id.function, dir, id.file))
+		}
+	}
+	for _, id := range listed {
+		if !seen[id] {
+			failures = append(failures, fatal("undiscovered dispatcher", "CLI dispatcher %s in %s%s has no recognized dispatch", id.function, dir, id.file))
+			seen[id] = true
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func cliDispatches(fn *ast.FuncDecl) bool {
+	operands := make(map[string]bool)
+	params, results := fn.Type.Params.List, fn.Type.Results
+	if len(params) == 1 && len(params[0].Names) == 1 && cliExpression(params[0].Type) == "string" &&
+		results.NumFields() == 1 && cliExpression(results.List[0].Type) == "bool" {
+		operands[params[0].Names[0].Name] = true
+	}
+	for node := range ast.Preorder(fn.Body) {
+		switch decl := node.(type) {
+		case *ast.AssignStmt:
+			for i, rhs := range decl.Rhs {
+				if i < len(decl.Lhs) && cliArgument(rhs) {
+					if id, ok := ast.Unparen(decl.Lhs[i]).(*ast.Ident); ok {
+						operands[id.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, rhs := range decl.Values {
+				if i < len(decl.Names) && cliArgument(rhs) {
+					operands[decl.Names[i].Name] = true
+				}
+			}
+		}
+	}
+	isSelector := func(expr ast.Expr) bool {
+		expr = ast.Unparen(expr)
+		if id, ok := expr.(*ast.Ident); ok {
+			return operands[id.Name]
+		}
+		return cliArgIndex(expr)
+	}
+	for node := range ast.Preorder(fn.Body) {
+		switch expr := node.(type) {
+		case *ast.SwitchStmt:
+			if isSelector(expr.Tag) && slices.ContainsFunc(cliCases(expr), cliVerbLiteral) {
+				return true
+			}
+		case *ast.BinaryExpr:
+			if (expr.Op == token.EQL || expr.Op == token.NEQ) &&
+				((isSelector(expr.X) && cliVerbLiteral(expr.Y)) || (isSelector(expr.Y) && cliVerbLiteral(expr.X))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cliArgument(expr ast.Expr) bool {
+	expr = ast.Unparen(expr)
+	if call, ok := expr.(*ast.CallExpr); ok && len(call.Args) == 1 && cliExpression(call.Fun) == "strings.TrimSpace" {
+		expr = ast.Unparen(call.Args[0])
+	}
+	return cliArgIndex(expr)
+}
+
+func cliArgIndex(expr ast.Expr) bool {
+	if index, ok := expr.(*ast.IndexExpr); ok && cliExpression(ast.Unparen(index.X)) == "args" {
+		part, ok := ast.Unparen(index.Index).(*ast.BasicLit)
+		return ok && part.Kind == token.INT
+	}
+	return false
+}
+
+func cliVerbLiteral(expr ast.Expr) bool {
+	if lit, ok := ast.Unparen(expr).(*ast.BasicLit); ok && lit.Kind == token.STRING {
+		text, _ := strconv.Unquote(lit.Value)
+		return text != "" && !strings.HasPrefix(text, "-")
+	}
+	return false
+}
+
 func (s cliSource) verbs(view cliView, fn *ast.FuncDecl) ([]Operation, error) {
 	body := fn.Body.List
 	if view.scope != "" {

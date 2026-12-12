@@ -3,6 +3,10 @@ package operationinventory
 import (
 	"fmt"
 	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -11,7 +15,7 @@ const cliTestFile = "cmd/witself/main.go"
 const cliTestClasses = "internal/operationinventory/testdata/cli.classes"
 const cliAuxiliary = "# owner-question U06 — Auxiliary commands.\n[owner-question U06]\n"
 
-func expectCLIQuestion(t *testing.T, operations []Operation, classes string) {
+func expectCLIQuestion(t censusReporter, operations []Operation, classes string) {
 	t.Helper()
 	items, err := Join(CLI, operations, Policy{}, cliTestClasses, []byte(cliAuxiliary+classes))
 	if err != nil || len(items) == 0 {
@@ -21,6 +25,56 @@ func expectCLIQuestion(t *testing.T, operations []Operation, classes string) {
 		if item.OwnerQuestion != "U06" {
 			t.Fatalf("CLI binding: %q bound %q, want U06", item.Key, item.OwnerQuestion)
 		}
+	}
+}
+
+func TestStandaloneCLIBindings(t *testing.T) {
+	const source = `package main
+func run(args []string) { switch args[0] { case "open", "close", "about": } }`
+	ops, err := CLIRun(cliTestFile, []byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := Policy{Clauses: []Clause{{Family: "First"}, {Family: "Second"}}}
+	classes := []byte("[First]\nopen\n[Second]\nclose\n" + cliAuxiliary + "about\n")
+	want := map[string]binding{
+		"open":  {clause: Clause{Family: "First"}},
+		"close": {clause: Clause{Family: "Second"}},
+		"about": {question: "U06"},
+	}
+	if rows, _ := readClassRows(classes, policy); !reflect.DeepEqual(rows, want) {
+		t.Fatalf("independent CLI rows: got %v, want %v", rows, want)
+	}
+	joined, err := Join(CLI, ops, policy, cliTestClasses, classes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBindings(t, len(want), joined, want)
+}
+
+func TestStandaloneCLIQuestionWitnesses(t *testing.T) {
+	const other = "# owner-question U01 — Other.\n[owner-question U01]\n"
+	ops := []Operation{
+		{Key: "first", Sites: []Site{{File: cliTestFile, Line: 1}}},
+		{Key: "last", Sites: []Site{{File: cliTestFile, Line: 2}}},
+	}
+	for _, row := range []struct {
+		name, rows, want string
+		ops              []Operation
+	}{
+		{"empty", "", "CLI binding: got <nil>, want owner question U06", nil},
+		{"join_error", "", "CLI binding: got operation inventory: unclassified CLI", ops},
+		{"wrong_question", "first\n" + other + "last\n", `CLI binding: "last" bound "U01", want U06`, ops},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			got := recordCensus(func(r censusReporter) any {
+				expectCLIQuestion(r, row.ops, row.rows)
+				return nil
+			})
+			if len(got.fatal) != 1 || !strings.HasPrefix(got.fatal[0], row.want) {
+				t.Fatalf("question helper diagnostic: got %v, want %q", got.fatal, row.want)
+			}
+		})
 	}
 }
 
@@ -145,15 +199,169 @@ func TestStandaloneCLIDeclarations(t *testing.T) {
 	}
 	t.Run("read_error", func(t *testing.T) {
 		want := fmt.Errorf("CLI source unavailable")
-		_, err := CLIVerbs(func(string) ([]byte, error) { return nil, want })
-		if err != want {
-			t.Fatalf("CLI read error: got %v, want %v", err, want)
+		read := func(string) ([]byte, error) { return []byte("package main"), want }
+		_, viewErr := CLIVerbs(read)
+		_, scanErr := CLIDispatchers(read, []string{file})
+		if viewErr != want || scanErr != want {
+			t.Fatalf("CLI read error: got %v and %v, want %v", viewErr, scanErr, want)
 		}
 	})
 	t.Run("parse_error", func(t *testing.T) {
-		_, err := CLIVerbs(func(string) ([]byte, error) { return []byte("package"), nil })
-		if err == nil || err.Error() != file+":1:8: expected 'IDENT', found 'EOF'" {
-			t.Fatalf("CLI parse error: got %v", err)
+		read := func(string) ([]byte, error) { return []byte("package"), nil }
+		_, viewErr := CLIVerbs(read)
+		_, scanErr := CLIDispatchers(read, []string{file})
+		want := file + ":1:8: expected 'IDENT', found 'EOF'"
+		if fmt.Sprint(viewErr) != want || fmt.Sprint(scanErr) != want {
+			t.Fatalf("CLI parse error: got %v and %v, want %s", viewErr, scanErr, want)
 		}
 	})
+}
+
+func TestStandaloneCLIDeclarationKinds(t *testing.T) {
+	for _, row := range []struct{ name, other string }{
+		{"variable", "var dispatch int"},
+		{"bodyless", "func dispatch()"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			source, err := parseCLI(cliTestFile, []byte("package main\n"+row.other+"\nfunc dispatch() {}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(source.functions("dispatch")); got != 1 {
+				t.Fatalf("concrete dispatcher declarations: got %d, want one", got)
+			}
+		})
+	}
+}
+
+func TestStandaloneCLISourceCache(t *testing.T) {
+	calls := make(map[string]int)
+	_, err := CLIVerbs(func(file string) ([]byte, error) {
+		calls[file]++
+		return os.ReadFile(filepath.Join("../..", filepath.FromSlash(file)))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, view := range cliViews {
+		file := "cmd/witself/" + view.file
+		if got := calls[file]; got != 1 {
+			t.Fatalf("dispatcher source reads for %s: got %d, want one", file, got)
+		}
+	}
+}
+
+func TestStandaloneCLIViewWitnesses(t *testing.T) {
+	compare := cliView{function: "probe", selector: "op", op: token.EQL}
+	scoped := cliView{function: "probe", selector: "op", scope: "ready"}
+	route := cliView{function: "accountRouteCmd", selector: "args[0]", op: token.NEQ}
+	for _, row := range []struct {
+		name, body string
+		view       cliView
+	}{
+		{"scope_last", `noise(); if ready { switch op { case "show": } }`, scoped},
+		{"scope_unrelated", `{ switch op { case "noise": } }; if ready { switch op { case "show": } }`, scoped},
+		{"phase_statement", `if args[0] != "show" {}; var acct string; if verb == "noise" {}; acct = ""; if verb == "show" {}`, route},
+		{"return_comparison", `return op == "show"`, compare},
+		{"nonbinary_condition", `if ready {}; return op == "show"`, compare},
+		{"wrong_operator", `if op != "noise" {}; return op == "show"`, compare},
+		{"equality_conjunction", `if op == "noise" && op == "other" {}; return op == "show"`, compare},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			source, err := parseCLI(cliTestFile, []byte("package main\nfunc "+row.view.function+"() { "+row.body+" }"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ops, err := source.verbs(row.view, source.functions(row.view.function)[0])
+			if err != nil || !slices.EqualFunc(ops, []string{"show"}, func(op Operation, key string) bool { return op.Key == key }) {
+				t.Fatalf("CLI view keys: got %v and %v, want [show]", ops, err)
+			}
+		})
+	}
+}
+
+func TestStandaloneCLIMirrorErrors(t *testing.T) {
+	for _, row := range []struct {
+		name, accept, act string
+		line              int
+	}{
+		{"acceptance", "computed", `"show"`, 3},
+		{"action", `"show"`, "computed", 4},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			view := cliView{function: "managedHooksCmd", selector: "args[0]", op: token.NEQ}
+			source, err := parseCLI(cliTestFile, []byte("package main\nfunc managedHooksCmd() {\nif args[0] != "+row.accept+" {}\nswitch action { case "+row.act+": }\n}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = source.verbs(view, source.functions(view.function)[0])
+			expectKind(t, "mirror operand error", "dispatcher shape", fmt.Sprintf("operation inventory: CLI dispatcher managedHooksCmd declares a nonliteral verb at %s:%d", cliTestFile, row.line), err)
+		})
+	}
+}
+
+func TestStandaloneCLIDispatchShapes(t *testing.T) {
+	for _, row := range []struct {
+		name, source string
+		want         bool
+	}{
+		{"switch", `() { if ready { switch args[2] { case "--skip", "choice": } } }`, true},
+		{"later_switch", `() { switch args[0] { case "--skip": }; switch args[1] { case "choice": } }`, true},
+		{"equality", `() { if args[0] == "choice" {} }`, true},
+		{"reversed_inequality", `() { if "choice" != args[0] {} }`, true},
+		{"alias", `() { ignored, op := other, args[1]; switch op { case "choice": } }`, true},
+		{"trimmed_alias", `() { op := strings.TrimSpace(args[0]); if op == "choice" {} }`, true},
+		{"initializer", `() { var op = args[0]; if op != "choice" {} }`, true},
+		{"scalar_predicate", `(op string) bool { return op == "choice" }`, true},
+		{"flags", `() { switch args[0] { case "--help": }; if args[1] == "-h" {} }`, false},
+		{"empty", `() { if args[0] == "" {} }`, false},
+		{"other_index", `() { if args[i] == "choice" || args["0"] == "choice" {} }`, false},
+		{"other_operand", `() { if items[0] == "choice" || op == "choice" || args() == "choice" || "choice" == items[0] {} }`, false},
+		{"other_op", `() { if args[0] < "choice" {} }`, false},
+		{"non_string", `() { switch args[0] { case 1, 'x', ready: }; if args[0] == ready || ready == args[0] {} }`, false},
+		{"tagless", `() { switch { case "choice": } }`, false},
+		{"other_initializer", `() { var op = items[0]; if op == "choice" {} }`, false},
+		{"other_assignment", `() { target.op = args[0]; op := items[0]; if op == "choice" {} }`, false},
+		{"other_transform", `() { op := strings.ToLower(args[0]); if op == "choice" {} }`, false},
+		{"other_arity", `() { op := strings.TrimSpace(args[0], args[1]); if op == "choice" {} }`, false},
+		{"unbalanced_assign", `() { op := other, args[0]; if op == "choice" {} }`, false},
+		{"unbalanced_init", `() { var op = other, args[0]; if op == "choice" {} }`, false},
+		{"other_scalar", `(op int) bool { return op == "choice" }`, false},
+		{"other_result", `(op string) int { if op == "choice" {} }`, false},
+		{"multiple_params", `(op, other string) bool { return op == "choice" }`, false},
+		{"multiple_param_fields", `(op string, n int) bool { return op == "choice" }`, false},
+		{"multiple_results", `(op string) (bool, bool) { return op == "choice", false }`, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			source, err := parseCLI(cliTestFile, []byte("package main\nfunc probe"+row.source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cliDispatches(source.functions("probe")[0]); got != row.want {
+				t.Fatalf("dispatch shape discovered = %t, want %t", got, row.want)
+			}
+		})
+	}
+}
+
+func TestStandaloneCLIDispatchRegistry(t *testing.T) {
+	const dir = "cmd/witself/"
+	first := cliDispatchID{"first.go", "entry"}
+	second := cliDispatchID{"second.go", "entry"}
+	discovered := []CLIDispatcher{{"entry", Site{File: dir + "second.go", Line: 3}}}
+	for _, row := range []struct {
+		name       string
+		listed     cliDispatchID
+		exclusions []cliDispatchID
+		kind, want string
+	}{
+		{"unlisted", first, nil, "unlisted dispatcher", "unlisted CLI dispatcher entry at cmd/witself/second.go:3\noperation inventory: CLI dispatcher entry in cmd/witself/first.go has no recognized dispatch"},
+		{"stale", second, []cliDispatchID{first}, "stale dispatcher exclusion", "stale CLI dispatcher exclusion for entry in cmd/witself/first.go"},
+		{"overlap", second, []cliDispatchID{second}, "overlapping dispatcher", "CLI dispatcher entry in cmd/witself/second.go is both listed and excluded"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			err := checkCLIDispatchers(dir, discovered, []cliDispatchID{row.listed}, row.exclusions)
+			expectKind(t, "dispatcher registry", row.kind, "operation inventory: "+row.want, err)
+		})
+	}
 }

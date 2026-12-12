@@ -49,7 +49,7 @@ func TestStandaloneCLIOperations(t *testing.T) {
 		}
 		return operationinventory.Join(operationinventory.CLI, append(top, verbs...), policy, assignments, data)
 	}
-	edit := func(t *testing.T, file, old, replacement string) ([]operationinventory.Classification, int, error) {
+	editSource := func(t *testing.T, file, old, replacement string) (func(string) ([]byte, error), int) {
 		t.Helper()
 		source, err := read(file)
 		if err != nil {
@@ -58,12 +58,16 @@ func TestStandaloneCLIOperations(t *testing.T) {
 		line := cliSourceLine(t, string(source), old)
 		text := strings.ReplaceAll(string(source), "\r\n", "\n")
 		edited := []byte(strings.Replace(text, old, replacement, 1))
-		joined, err := result(func(path string) ([]byte, error) {
+		return func(path string) ([]byte, error) {
 			if path == file {
 				return edited, nil
 			}
 			return read(path)
-		})
+		}, line
+	}
+	edit := func(t *testing.T, file, old, replacement string) ([]operationinventory.Classification, int, error) {
+		input, line := editSource(t, file, old, replacement)
+		joined, err := result(input)
 		return joined, line, err
 	}
 	healthy := func(t *testing.T) []operationinventory.Classification {
@@ -72,14 +76,92 @@ func TestStandaloneCLIOperations(t *testing.T) {
 		if err != nil || len(joined) == 0 {
 			t.Fatalf("healthy CLI inventory: %v", err)
 		}
-		for _, item := range joined {
-			if item.Clause.Family == "" && item.OwnerQuestion == "" {
-				t.Fatalf("%s has no policy binding", item.Key)
-			}
-		}
 		return joined
 	}
-	t.Run("healthy", func(t *testing.T) { healthy(t) })
+	t.Run("healthy", func(t *testing.T) {
+		joined := healthy(t)
+		data, err := read(assignments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := make(map[string]string)
+		var group string
+		for _, row := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+			switch {
+			case row == "", strings.HasPrefix(row, "#"):
+			case strings.HasPrefix(row, "["):
+				group = strings.Trim(row, "[]")
+			default:
+				key, _, _ := strings.Cut(row, "\t")
+				want[key] = group
+			}
+		}
+		for _, item := range joined {
+			group := item.Clause.Family
+			if item.OwnerQuestion != "" {
+				group += "owner-question " + item.OwnerQuestion
+			}
+			if expected, ok := want[item.Key]; !ok || group != expected {
+				t.Fatalf("independent CLI binding for %q: got %q, want %q (assigned: %t)", item.Key, group, expected, ok)
+			}
+			delete(want, item.Key)
+		}
+		if len(want) != 0 {
+			t.Fatalf("unmatched independent CLI assignments: %v", want)
+		}
+	})
+	t.Run("dispatchers", func(t *testing.T) {
+		const dir = "cmd/witself"
+		entries, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var files []string
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+				files = append(files, dir+"/"+name)
+			}
+		}
+		t.Run("healthy", func(t *testing.T) {
+			if _, err := operationinventory.CLIDispatchers(read, files); err != nil {
+				t.Fatalf("registered CLI dispatchers: %v", err)
+			}
+		})
+		for _, row := range []struct {
+			name, file, old, replacement string
+		}{
+			{"switch", mainFile, "func run(", "func preview(args []string) { switch args[0] { case \"first\", \"second\": } }\nfunc run("},
+			{"comparisons", mainFile, "func run(", "func preview(args []string) bool { return args[0] == \"first\" || args[0] != \"second\" }\nfunc run("},
+			{"flag_only", mainFile, "func run(", `func preview(args []string) bool { return args[0] == "--help" }
+func (receiver) previewMethod(args []string) { switch args[0] { case "choice": } }
+func previewBodyless(args []string)
+var previewValue = func(args []string) { switch args[0] { case "choice": } }
+func run(`},
+			{"renamed", "cmd/witself/memory_vector.go", "func memoryVector(", "func preview("},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				input, line := editSource(t, row.file, row.old, row.replacement)
+				_, err := operationinventory.CLIDispatchers(input, files)
+				if row.name == "flag_only" {
+					if err != nil {
+						t.Fatalf("flag-only function: %v", err)
+					}
+					return
+				}
+				want := fmt.Sprintf("operation inventory: unlisted CLI dispatcher preview at %s:%d", row.file, line)
+				cliFailure(t, "dispatcher discovery", "unlisted dispatcher", want, err)
+				if row.name == "renamed" {
+					if strings.Count(err.Error(), "CLI dispatcher memoryVector in "+row.file+" has no recognized dispatch") != 1 {
+						t.Fatalf("renamed dispatcher coverage: %v", err)
+					}
+					_, err = operationinventory.CLIVerbs(input)
+					want := "operation inventory: CLI dispatcher memoryVector has 0 declarations in " + row.file + ", want one"
+					cliFailure(t, "old manifest declaration", "dispatcher declaration", want, err)
+				}
+			})
+		}
+	})
 	t.Run("route", func(t *testing.T) {
 		joined := healthy(t)
 		for _, verb := range []string{"show", "set", "clear"} {
@@ -200,16 +282,21 @@ func TestStandaloneCLIMarkerCRLF(t *testing.T) {
 	}
 }
 
-func cliSourceLine(t *testing.T, source, text string) int {
+type cliReporter interface {
+	Helper()
+	Fatalf(string, ...any)
+}
+
+func cliSourceLine(t cliReporter, source, text string) int {
 	t.Helper()
 	before, after, found := strings.Cut(strings.ReplaceAll(source, "\r\n", "\n"), text)
 	if !found || strings.Contains(after, text) {
-		t.Fatal("source edit must match exactly once")
+		t.Fatalf("source edit must match exactly once")
 	}
 	return strings.Count(before, "\n") + 1
 }
 
-func cliBinding(t *testing.T, joined []operationinventory.Classification, key, family, question string) operationinventory.Site {
+func cliBinding(t cliReporter, joined []operationinventory.Classification, key, family, question string) operationinventory.Site {
 	t.Helper()
 	for _, item := range joined {
 		if item.Key == key && item.Clause.Family == family && item.OwnerQuestion == question {
@@ -220,10 +307,46 @@ func cliBinding(t *testing.T, joined []operationinventory.Classification, key, f
 	return operationinventory.Site{}
 }
 
-func cliFailure(t *testing.T, assertion, kind, want string, err error) {
+func cliFailure(t cliReporter, assertion, kind, want string, err error) {
 	t.Helper()
 	var typed *operationinventory.Error
 	if !errors.As(err, &typed) || typed.Kind != kind || typed.Error() != want {
 		t.Fatalf("%s: want %s %q, got %v", assertion, kind, want, err)
+	}
+}
+
+type cliRecording struct{ failure string }
+
+func (*cliRecording) Helper()                             {}
+func (r *cliRecording) Fatalf(format string, args ...any) { r.failure = fmt.Sprintf(format, args...) }
+
+func TestStandaloneCLIHelperWitnesses(t *testing.T) {
+	var got cliRecording
+	for _, source := range []string{"unmatched", "hit\nhit"} {
+		got.failure = ""
+		cliSourceLine(&got, source, "hit")
+		if got.failure == "" {
+			t.Errorf("source-line helper accepted %q without a unique anchor", source)
+		}
+	}
+	joined := []operationinventory.Classification{{
+		Operation: operationinventory.Operation{Key: "sample", Sites: []operationinventory.Site{{File: "sample.go", Line: 1}}},
+		Clause:    operationinventory.Clause{Family: "family"}, OwnerQuestion: "U06",
+	}}
+	for _, row := range [][3]string{{"other", "family", "U06"}, {"sample", "other", "U06"}, {"sample", "family", "U07"}} {
+		got.failure = ""
+		if site := cliBinding(&got, joined, row[0], row[1], row[2]); got.failure == "" || site != (operationinventory.Site{}) {
+			t.Errorf("binding helper accepted mismatched %q at %v", row, site)
+		}
+	}
+	_, typed := operationinventory.Join(operationinventory.CLI, []operationinventory.Operation{joined[0].Operation}, operationinventory.Policy{}, "sample.classes", nil)
+	for _, err := range []error{errors.New(typed.Error()), typed} {
+		for _, row := range [][2]string{{"other kind", typed.Error()}, {"unclassified", "other text"}} {
+			got.failure = ""
+			cliFailure(&got, "diagnostic", row[0], row[1], err)
+			if got.failure == "" {
+				t.Errorf("diagnostic helper accepted %q from %T", row, err)
+			}
+		}
 	}
 }
