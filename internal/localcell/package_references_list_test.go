@@ -85,9 +85,9 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).logFile (*Cell).startChild (*Cell).startChildContext (*Cell).startChildPrepared (*Cell).stopChildOutcome (*Cell).terminateChild (*Cell).updateStep
 (*Cell).waitReadyWithPortRecovery (*Cell).witnessCheckpoint (*Cell).writeUpdateRecord (*launchdAgentAdapter).cleanupPartial (*systemdUserAdapter).cleanupPartial InstallLocalShutdown
 (*Cell).reserveAndCopyDrillLocked (*Cell).reserveAndCopyDrillOperation (*Cell).copyReservedDrillLocked (*Cell).reserveDrillLocked (*Cell).admitDrillCopy (*Cell).runDrillCopy
-(*Cell).admitDrillTree (*Cell).admitDrillLaunchLocked (*Cell).verifyClone (*Cell).drillSourceLockHeld (*Cell).drillSourceIntent (*Cell).drillMaintenanceAdmission (*Cell).drillSourceCold
+(*Cell).admitDrillTree (*Cell).admitDrillLaunchLocked (*Cell).admitDrillProcess drillPlatformProcessPath (*Cell).verifyClone (*Cell).drillSourceLockHeld (*Cell).drillSourceIntent (*Cell).drillMaintenanceAdmission (*Cell).drillSourceCold
 (*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource (*Cell).publishDrillConfig (*Cell).stageDrillConfig (*drillPortGuard).release
-drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal
+drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal drillLaunchArgs
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -204,7 +204,7 @@ drill_config_publish.go
 	(*drillStartupHandoff).close (*drillPortGuard).release
 	(*Cell).checkDrillProfileRecord drillStartupRefusal x2
 	(*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource
-	(*Cell).prepareDrillStartupWithSource (*Cell).admitDrillLaunchLocked (*Cell).publishDrillConfig drillStartupRefusal x4
+	(*Cell).prepareDrillStartupWithSource (*Cell).admitDrillLaunchLocked (*Cell).publishDrillConfig drillLaunchArgs drillStartupRefusal x4
 	(*Cell).publishDrillConfig (*Cell).stageDrillConfig x3 (*os.Root).Open x2 (*os.Root).Rename drillStartupRefusal x11
 	(*Cell).stageDrillConfig (*os.File).Write drillStartupRefusal x8
 	drillConfigWrite (*os.File).Write
@@ -240,6 +240,18 @@ drill_ports.go
 	listenDrillCandidate (*net.ListenConfig).Listen
 drill_record.go
 	import bytes encoding/json errors io strings
+drill_process_admission.go
+	import context os path/filepath runtime slices strings
+	(*Cell).admitDrillProcess (*Cell).drillSourceCold (*Cell).drillSourceIntent (*Cell).drillSourceLockHeld (*Cell).verifyClone (*drillPortGuard).release x2 drillLaunchArgs drillPlatformProcessPath drillStartupRefusal x10
+	(*drillProcessPlan).close (*drillPortGuard).release
+drill_process_paths_linux.go
+	import context golang.org/x/sys/unix os path/filepath strings
+	drillPlatformProcessPath golang.org/x/sys/unix.Open golang.org/x/sys/unix.Openat os.NewFile
+drill_process_paths_other.go
+	import context os
+drill_process_paths_windows.go
+	import context github.com/witwave-ai/witself/internal/runtimeconfig golang.org/x/sys/windows os path/filepath strings
+	drillPlatformProcessPath github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHoldPath
 drill_reserve.go
 	import context encoding/json errors github.com/witwave-ai/witself/internal/id io/fs os path path/filepath runtime strings
 	(*Cell).drillReserveRecord (*os.File).Write (*os.Root).Remove (*os.Root).Rename

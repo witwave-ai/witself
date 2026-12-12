@@ -256,7 +256,7 @@ func publishAtomic(attempt func() error, h leasePublishHooks) (int, error) {
 	// counts under "". validateRootTree repeats a tree walk (FLAKE-63).
 	want := map[string]map[string]int{
 		"retryPublish":         {"publishAtomic": 1, "retryCheckpointStep": 1, "validateRootTree": 1},
-		"retryCheckpointStep":  {"copyCheckpoint": 1, "inventoryCheckpoint": 1, "checkpointVerifyRead": 1, "drillCopyOpenRetry": 1},
+		"retryCheckpointStep":  {"copyCheckpoint": 1, "inventoryCheckpoint": 1, "checkpointVerifyRead": 1, "drillCopyOpenRetry": 1, "admitDrillProcess": 1},
 		"publishAtomic":        {"writeAtomic": 1, "writeAtomicBytes": 1, "publishServiceLease": 1},
 		"writeAtomicOnce":      {"writeAtomic": 1, "defaults": 1},
 		"writeAtomicBytesOnce": {"writeAtomicOnce": 1, "writeAtomicBytes": 1},
