@@ -35,7 +35,7 @@ func TestMCPCurationRoutePin(t *testing.T) {
 		_, err := backend.GetMemoryCurationPreflight(t.Context())
 		fixture.requireRefusal(t, err, "hosted-to-local change")
 
-		session := mcpToolMatrixSession(t, backend, mcpServerOptions{Profile: mcpProfileFull})
+		session := mcpToolMatrixSession(t, backend, "", mcpServerOptions{Profile: mcpProfileFull}, mcpToolMatrixHooks{})
 		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "witself.memory.curation.preflight"})
 		if err != nil || result == nil || !result.IsError || mcpAlignmentErrorText(result) != curationRouteChangedMessage {
 			t.Error("hosted-to-local change: expected the restart message in the MCP tool error")
