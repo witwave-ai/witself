@@ -394,7 +394,10 @@ func testDrillLaunchWindowsPaths(t *testing.T) {
 	t.Run("windows_path_utf16", func(t *testing.T) {
 		f := newDrillProcessFixture(t)
 		root := f.r.c.cfg.Root
-		parent := testPrivateRoot(t)
+		// A temporary directory may be spelled with a short name. The proof
+		// compares final names, so the fixture resolves its parent first.
+		parent, resolveErr := filepath.EvalSymlinks(testPrivateRoot(t))
+		drillAssert(t, resolveErr == nil, "Windows UTF-16 fixture could not resolve its temporary parent")
 		for _, units := range []int{224, 225, 226, 250} {
 			fixed := len(utf16.Encode([]rune(filepath.Join(parent, "x", "clone", "pg")))) - 1
 			padding := units - fixed
