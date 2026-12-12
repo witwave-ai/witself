@@ -56,6 +56,9 @@ func (s sourceTree) installedHooks() (hookCensus, error) {
 		}
 	}
 	fn := s.function(hookFile, "hookEvents")
+	if err := s.hookAliases(fn, "events"); err != nil {
+		return out, err
+	}
 	if len(fn.Body.List) != 4 || sourceForm(fn.Body.List[2]) != "trace := mode == ModeTrace || mode == ModeRaw" {
 		return out, fatal("hook mode guard", "unrecognized trace mode definition at %s", s.cite(fn))
 	}
@@ -250,6 +253,9 @@ func (s sourceTree) matcherDialect() error {
 		{"addCursorWitselfHandlers", "hookEvents(RuntimeCursor, mode)", "append(handlers, handler)", 0},
 	} {
 		fn := s.function(hookFile, producer.name)
+		if err := s.hookAliases(fn, "hooks"); err != nil {
+			return err
+		}
 		loops, writes := descendants[*ast.RangeStmt](fn), hookWrites(fn)
 		if len(loops) != 1 || len(writes) != 1 {
 			return fatal("producer shape", "unexpected hook producer shape at %s", s.cite(fn))
@@ -299,6 +305,224 @@ func hookWrites(fn *ast.FuncDecl) []*ast.AssignStmt {
 		}
 	}
 	return writes
+}
+
+func (s sourceTree) hookAliases(fn *ast.FuncDecl, name string) error {
+	var refusal error
+	ast.PreorderStack(fn.Body, nil, func(node ast.Node, parents []ast.Node) bool {
+		if refusal != nil {
+			return false
+		}
+		id, ok := node.(*ast.Ident)
+		if !ok || id.Name != name {
+			return true
+		}
+		parent := parents[len(parents)-1]
+		if selector, ok := parent.(*ast.SelectorExpr); ok && selector.Sel == id {
+			return true
+		}
+		captured := slices.ContainsFunc(parents, func(n ast.Node) bool {
+			_, ok := n.(*ast.FuncLit)
+			return ok
+		})
+		if !captured && directHookUse(id, parent, parents[:len(parents)-1]) {
+			return true
+		}
+		refusal = fatal("hook alias", "unsupported hook %s alias at %s", name, s.cite(id))
+		return false
+	})
+	return refusal
+}
+
+func directHookUse(id *ast.Ident, parent ast.Node, ancestors []ast.Node) bool {
+	switch p := parent.(type) {
+	case *ast.ValueSpec:
+		return id.Name == "events" && slices.Contains(p.Names, id)
+	case *ast.AssignStmt:
+		return id.Name == "events" && slices.Contains(p.Lhs, ast.Expr(id))
+	case *ast.ReturnStmt:
+		return id.Name == "events" && len(p.Results) == 1
+	case *ast.CallExpr:
+		if len(p.Args) == 0 || p.Args[0] != id {
+			return false
+		}
+		if id.Name == "hooks" {
+			return spelling(p.Fun) == "addWitselfHandlersWithWindowsCommand" || spelling(p.Fun) == "addCursorWitselfHandlers"
+		}
+		if spelling(p.Fun) == "append" {
+			switch stmt := ancestors[len(ancestors)-1].(type) {
+			case *ast.AssignStmt:
+				return slices.Contains(stmt.Rhs, ast.Expr(p))
+			case *ast.ReturnStmt:
+				return len(stmt.Results) == 1
+			}
+		}
+	case *ast.IndexExpr:
+		if id.Name == "hooks" && p.X == id {
+			switch use := ancestors[len(ancestors)-1].(type) {
+			case *ast.AssignStmt:
+				return slices.Contains(use.Lhs, ast.Expr(p))
+			case *ast.TypeAssertExpr:
+				stmt, ok := ancestors[len(ancestors)-2].(*ast.AssignStmt)
+				if ok {
+					form := sourceForm(stmt)
+					return form == "groups, _ := hooks[event].([]any)" || form == "handlers, _ := hooks[event].([]any)"
+				}
+			}
+		}
+	}
+	return false
+}
+
+type cleanupUse struct {
+	file, function, role, event string
+}
+
+func (s sourceTree) cleanupSites() error {
+	remaining := map[cleanupUse]bool{}
+	var ordered []cleanupUse
+	declarations := map[[2]string]Site{}
+	for _, site := range []cleanupUse{
+		{"internal/transcriptcapture/capture.go", "enqueueHook", "case operand", ""},
+		{"internal/transcriptcapture/skipped.go", "canonicalSkippedHookEvent", "case operand", ""},
+		{"internal/transcriptcapture/capture.go", "setEventContent", "case operand", ""},
+		{"internal/transcriptcapture/capture.go", "canonicalHookEvent", "return value", ""},
+	} {
+		for _, name := range []string{"SubagentStart", "SubagentStop"} {
+			site.event = name
+			remaining[site] = true
+			ordered = append(ordered, site)
+		}
+	}
+	for _, dir := range []string{"internal/transcriptcapture", "cmd/witself"} {
+		for _, file := range s.files(dir) {
+			for _, decl := range file.Decls {
+				at := s.cite(decl)
+				var name string
+				var list *ast.CompositeLit
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
+					name = fn.Name.Name
+					declarations[[2]string{at.File, name}] = at
+					if (at.File == inspectFile && name == "inspectDSHBareLegacyHooks") ||
+						(at.File == restoreFile && name == "validateDSHLegacyRestoreDocument") {
+						for _, loop := range descendants[*ast.RangeStmt](fn) {
+							if spelling(loop.Value) == "event" {
+								list, _ = loop.X.(*ast.CompositeLit)
+								break
+							}
+						}
+					}
+				}
+				if err := s.scanCleanup(decl, at.File, name, list, remaining); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, site := range ordered {
+		if !remaining[site] {
+			continue
+		}
+		at, ok := declarations[[2]string{site.file, site.function}]
+		if !ok {
+			at.File = site.file
+		}
+		return fatal("stale cleanup exclusion", "stale DSH cleanup exclusion %q (%s) in %s at %s", site.event, site.role, site.function, at)
+	}
+	return nil
+}
+
+func (s sourceTree) scanCleanup(decl ast.Decl, file, name string, legacy *ast.CompositeLit, remaining map[cleanupUse]bool) error {
+	var refusal error
+	ast.PreorderStack(decl, nil, func(node ast.Node, parents []ast.Node) bool {
+		if refusal != nil {
+			return false
+		}
+		lit, ok := node.(*ast.BasicLit)
+		if !ok || lit.Kind != gotoken.STRING {
+			return true
+		}
+		event, _ := literal(lit)
+		if event != "SubagentStart" && event != "SubagentStop" {
+			return true
+		}
+		parent := parents[len(parents)-1]
+		if legacy != nil && parent == legacy && spelling(legacy.Type) == "[]string" {
+			return true
+		}
+		if file == hookFile && name == "hookEvents" && installerCleanupEntry(decl.(*ast.FuncDecl), lit, parents) {
+			return true
+		}
+		role := "other role"
+		switch parent.(type) {
+		case *ast.CaseClause:
+			role = "case operand"
+		case *ast.ReturnStmt:
+			role = "return value"
+		case *ast.CompositeLit:
+			role = "list literal"
+		}
+		site := cleanupUse{file, name, role, event}
+		if remaining[site] && !slices.ContainsFunc(parents, func(n ast.Node) bool {
+			_, ok := n.(*ast.FuncLit)
+			return ok
+		}) {
+			delete(remaining, site)
+			return true
+		}
+		if list, ok := parent.(*ast.CompositeLit); ok && spelling(list.Type) == "[]string" &&
+			((file == inspectFile && name == "inspectDSHBareLegacyHooks") ||
+				(file == restoreFile && name == "validateDSHLegacyRestoreDocument")) {
+			refusal = fatal("hook alias", "unsupported hook legacy event list alias at %s", s.cite(list))
+		} else {
+			refusal = fatal("unlisted cleanup site", "unlisted DSH cleanup-only event %q (%s) at %s", event, role, s.cite(lit))
+		}
+		return false
+	})
+	return refusal
+}
+
+func installerCleanupEntry(fn *ast.FuncDecl, lit *ast.BasicLit, parents []ast.Node) bool {
+	if len(fn.Body.List) < 2 || len(parents) < 3 {
+		return false
+	}
+	initial, isSwitch := fn.Body.List[1].(*ast.SwitchStmt)
+	branch, inCase := parents[len(parents)-3].(*ast.CaseClause)
+	stmt, assigned := parents[len(parents)-2].(*ast.AssignStmt)
+	if !isSwitch || !inCase || !slices.Contains(initial.Body.List, ast.Stmt(branch)) ||
+		!assigned || stmt.Tok != gotoken.ASSIGN || len(stmt.Rhs) != 1 || len(stmt.Lhs) != 1 || spelling(stmt.Lhs[0]) != "events" {
+		return false
+	}
+	var runtimes []string
+	for _, id := range branch.List {
+		runtimes = append(runtimes, spelling(id))
+	}
+	return (slices.Equal(runtimes, []string{"RuntimeCodex"}) || slices.Equal(runtimes, []string{"RuntimeClaudeCode", "RuntimeGrokBuild"})) &&
+		slices.Contains(hookEventValues(stmt.Rhs[0], true), ast.Expr(lit))
+}
+
+func hookCleanupWitnesses(tree sourceTree) {
+	const capture, skipped = "internal/transcriptcapture/capture.go", "internal/transcriptcapture/skipped.go"
+	const both = `case "PreToolUse", "PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact":`
+	const skipping = "func canonicalSkippedHookEvent(event string) string {"
+	const canonical = "func canonicalHookEvent(event string) string {"
+	const returned = `return "SubagentStart"`
+	tree.t.Run("cleanup-sites/unchanged", func(t *testing.T) {
+		mustCensus(t, newSourceTree(t).cleanupSites())
+	})
+	tree.witness("cleanup-sites/same-role", capture, both, strings.TrimSuffix(both, ":")+`, "SubagentStart":`,
+		"unlisted cleanup site", `unlisted DSH cleanup-only event "SubagentStart" (case operand) at `+tree.line(capture, both).String(), sourceTree.cleanupSites)
+	tree.witness("cleanup-sites/other-role", skipped, skipping, skipping+` _ = "SubagentStart";`,
+		"unlisted cleanup site", `unlisted DSH cleanup-only event "SubagentStart" (other role) at `+tree.line(skipped, skipping).String(), sourceTree.cleanupSites)
+	tree.witness("cleanup-sites/stale", capture, returned, `return "DifferentEvent"`,
+		"stale cleanup exclusion", `stale DSH cleanup exclusion "SubagentStart" (return value) in canonicalHookEvent at `+tree.line(capture, canonical).String(), sourceTree.cleanupSites)
+	for _, row := range []struct{ name, file, old string }{
+		{"additional-capture-list", inspectFile, "func inspectDSHBareLegacyHooks("},
+		{"additional-cli-list", restoreFile, "func validateDSHLegacyRestoreDocument("},
+	} {
+		tree.witness("cleanup-sites/"+row.name, row.file, row.old, `var extraEvents = []string{"SubagentStop"}`+"\n"+row.old,
+			"unlisted cleanup site", `unlisted DSH cleanup-only event "SubagentStop" (list literal) at `+tree.line(row.file, row.old).String(), sourceTree.cleanupSites)
+	}
 }
 
 func TestStandaloneHookOperations(t *testing.T) {
@@ -359,6 +583,17 @@ func TestStandaloneHookOperations(t *testing.T) {
 	tree.witness("producer_site", hookFile, extraProducer, "func other(hooks map[string]any) { hooks[\"ExtraEvent\"] = nil }\n"+extraProducer, "producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
 	tree.witness("producer_site/second-target", hookFile, extraProducer, "func other(hooks map[string]any) { _, hooks[\"ExtraEvent\"] = 0, nil }\n"+extraProducer, "producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
 	tree.witness("producer_site/same-name-method", hookFile, extraProducer, "func (_ UserHooksOptions) removeWitselfHandlers(hooks map[string]any) { hooks[\"ExtraEvent\"] = nil }\n"+extraProducer, "producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
+	tree.witness("producer_site/additional-producer", hookFile, extraProducer,
+		"func extra(hooks map[string]any) { for _, event := range hookEvents(RuntimeCursor, ModeRaw) { hooks[event] = append([]any{}, nil) } }\n"+extraProducer,
+		"producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
+	const prunerFile, pruner = "internal/transcriptcapture/owned_hooks.go", "func removeExactOwnedHookSet("
+	pruneAt := tree.line(prunerFile, pruner)
+	tree.witness("producer_site/additional-pruning-writer", prunerFile, pruner,
+		"func removeWitselfHandlers(hooks map[string]any, event string, kept []any) { if len(kept) == 0 { delete(hooks, event) } else { hooks[event] = kept } }\n"+pruner,
+		"producer site", "unexpected hook producer at "+pruneAt.String(), sourceTree.matcherDialect)
+	tree.witness("producer_site/first-write", hookFile, extraProducer,
+		"func extra(hooks map[string]any) { hooks[\"First\"] = nil\n hooks[\"Second\"] = nil }\n"+extraProducer,
+		"producer site", "unexpected hook producer at "+decl.String(), sourceTree.matcherDialect)
 	t.Run("producer_site/look-alike", func(t *testing.T) {
 		src := tree
 		src.t, src.file, src.old, src.replacement = t, hookFile, extraProducer,
@@ -374,6 +609,79 @@ func TestStandaloneHookOperations(t *testing.T) {
 		tree.witness("producer-dialect/"+row.name, hookFile, row.old, row.change, "producer shape", "unexpected hook producer shape at "+tree.line(hookFile, row.marker).String(), sourceTree.matcherDialect)
 	}
 	installer := func(src sourceTree) error { _, err := src.installedHooks(); return err }
+	t.Run("hook-alias/unchanged", func(t *testing.T) {
+		src := newSourceTree(t)
+		mustCensus(t, installer(src))
+		mustCensus(t, src.matcherDialect())
+		mustCensus(t, src.ownership(discover(src)))
+	})
+	const producerWrite = "hooks[event] = append(handlers, handler)"
+	const declaration = "var events []string"
+	tree.witness("hook-alias/producer", hookFile, producerWrite, "alias := hooks\n\t\t"+producerWrite,
+		"hook alias", "unsupported hook hooks alias at "+tree.line(hookFile, producerWrite).String(), sourceTree.matcherDialect)
+	tree.witness("hook-alias/installer", hookFile, declaration, declaration+"; alias := events",
+		"hook alias", "unsupported hook events alias at "+tree.line(hookFile, declaration).String(), installer)
+	for _, row := range []struct{ name, old, change, operand string }{
+		{"producer-argument", producerWrite, "expose(hooks); " + producerWrite, "hooks"},
+		{"producer-return", producerWrite, producerWrite + "; return hooks", "hooks"},
+		{"installer-capture", declaration, declaration + "; _ = func() []string { return events }", "events"},
+		{"installer-multi-return", "return events\n\tcase RuntimeGrokBuild:", "return events, nil\n\tcase RuntimeGrokBuild:", "events"},
+		{"installer-callee", "return append(events, \"PreToolUse\", \"PermissionRequest\", \"PostToolUse\")", "return other(events)", "events"},
+	} {
+		check := installer
+		if row.operand == "hooks" {
+			check = sourceTree.matcherDialect
+		}
+		tree.witness("hook-alias/"+row.name, hookFile, row.old, row.change, "hook alias",
+			"unsupported hook "+row.operand+" alias at "+tree.line(hookFile, row.old).String(), check)
+	}
+	for _, file := range []string{inspectFile, restoreFile} {
+		change := strings.Replace(legacy, "for _, event := range ", "events := ", 1)
+		change = strings.TrimSuffix(change, " {") + "; for _, event := range events {"
+		tree.witness("hook-alias/"+path.Base(file), file, legacy, change, "hook alias",
+			"unsupported hook legacy event list alias at "+tree.line(file, legacy).String(), sourceTree.cleanupSites)
+	}
+	hookCleanupWitnesses(tree)
+	for _, row := range []struct{ name, old, change, marker string }{
+		{"extra-range", producerWrite, producerWrite + "\n\t\tfor range []string{} {}", "func addCursorWitselfHandlers("},
+		{"extra-write", producerWrite, producerWrite + "\n\t\t" + producerWrite, "func addCursorWitselfHandlers("},
+		{"range-key", "for _, event := range hookEvents(RuntimeCursor, mode)", "for key, event := range hookEvents(RuntimeCursor, mode)", producerWrite},
+		{"range-value", "for _, event := range hookEvents(RuntimeCursor, mode)", "for _, other := range hookEvents(RuntimeCursor, mode)", producerWrite},
+		{"range-assignment", "for _, event := range hookEvents(RuntimeCursor, mode)", "for _, event = range hookEvents(RuntimeCursor, mode)", producerWrite},
+		{"range-expression", "range hookEvents(RuntimeCursor, mode)", "range otherEvents(RuntimeCursor, mode)", producerWrite},
+		{"nested-write", producerWrite, "if true { " + producerWrite + " }", producerWrite},
+	} {
+		tree.witness("producer-dialect/"+row.name, hookFile, row.old, row.change, "producer shape",
+			"unexpected hook producer shape at "+tree.line(hookFile, row.marker).String(), sourceTree.matcherDialect)
+	}
+	for _, row := range []struct{ name, change, detail string }{
+		{"initial-return", "return events", "assignment"},
+		{"initial-append", "events = append(events, \"EarlyEvent\")", "assignment"},
+		{"nonliteral", "events = []string{foreignEvent}", ""},
+	} {
+		tree.witness("installer-shape/"+row.name, hookFile, dsh, row.change, "hook event assignment",
+			strings.TrimSpace("unrecognized installer event "+row.detail)+" at "+tree.line(hookFile, dsh).String(), installer)
+	}
+	for _, row := range []struct{ name, old, change string }{
+		{"declaration", declaration, "var events []any"},
+		{"append-empty", note, strings.Replace(note, `append(events, "Notification")`, "append(events)", 1)},
+		{"append-foreign", note, strings.Replace(note, `append(events, "Notification")`, `append(other, "Notification")`, 1)},
+		{"append-ellipsis", note, strings.Replace(note, `append(events, "Notification")`, `append(events, "Notification"...)`, 1)},
+	} {
+		at := tree.line(hookFile, row.old)
+		if row.old == note {
+			at.Line += 3
+		}
+		tree.witness("installer-shape/"+row.name, hookFile, row.old, row.change, "hook event assignment",
+			"unrecognized installer event assignment at "+at.String(), installer)
+	}
+	for _, row := range []struct{ name, file, change string }{
+		{"inspect-nonliteral", inspectFile, strings.Replace(legacy, `"SessionStart"`, "foreignEvent", 1)},
+		{"restore-list-type", restoreFile, strings.Replace(legacy, "[]string", "[...]string", 1)},
+	} {
+		tree.witness("legacy-shape/"+row.name, row.file, legacy, row.change, "legacy shape",
+			"DSH cleanup membership cannot be accounted for at "+tree.line(row.file, legacy).String(), ownership)
+	}
 	tree.witness("installer-assignment", hookFile, note, strings.Replace(note, "events = append", "unused = append", 1), "hook event assignment",
 		fmt.Sprintf("unrecognized installer event assignment at %s:%d", hookFile, noteAt.Line+3), installer)
 	tree.witness("installer-assignment/replaces-events", hookFile, note, strings.Replace(note, `append(events, "Notification")`, `[]string{"Notification"}`, 1), "hook event assignment",
