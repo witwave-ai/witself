@@ -1,0 +1,93 @@
+# owner-question U01 — Decide standalone avatar availability.
+# owner-question U02 — Decide the standalone contract for retained email reads.
+# owner-question U06 — Decide standalone availability for views and client facilities absent from the matrix.
+
+[Transcripts and references]
+GET /api/transcripts
+GET /api/transcripts/{id}
+ResourceTranscript	2
+ResourceTranscripts	2
+
+[Fact assertions/history]
+GET /api/fact
+GET /api/facts
+GET /api/facts/{id}/history
+Reader.RevealFact
+ResourceFactHistory	2
+ResourceFacts	2
+
+[Memory capture/recall/evidence]
+GET /api/memories
+GET /api/memories/{id}
+GET /api/memories/{id}/history
+ResourceMemories	2
+ResourceMemory	2
+ResourceMemoryHistory	2
+
+[Ordinary messages/claims]
+ANY /api/messages/{id}/body
+GET /api/messages
+GET /api/messages/{id}/body
+Reader.PreviewMessage
+ResourceMessages	2
+
+[Vault/sealed data]
+GET /api/secrets
+GET /api/secrets/{id}
+ResourceSecret	2
+ResourceSecrets	2
+
+[Account console/access/inventory]
+GET /api/account/access	2
+GET /api/account/clients	2
+GET /api/account/clients/scan	2
+GET /api/account/context	2
+GET /api/account/overview	2
+GET /api/console/viewer
+ResourceAccountAccess	2
+ResourceAccountClients	2
+ResourceAccountClientsScan	2
+ResourceAccountContext	2
+ResourceAccountOverview	2
+
+[Local status]
+GET /api/self
+ResourceSelf	2
+
+[Hosted-only billing, email, support and reporting]
+GET /api/account/billing	2
+GET /api/account/plan	2
+GET /api/account/support	2
+GET /api/account/support/{id}	2
+GET /api/email/address
+GET /api/email/status
+ResourceAccountBilling	2
+ResourceAccountPlan	2
+ResourceAccountSupport	2
+ResourceAccountSupportTicket	2
+ResourceEmailAddress	2
+ResourceEmailStatus	2
+
+[owner-question U01]
+GET /api/avatar.svg
+
+[owner-question U02]
+GET /api/email
+GET /api/email/sent
+ResourceEmailReceived	2
+ResourceEmailSent	2
+
+[owner-question U06]
+ANY /
+ANY /api/prefs
+GET /api/events
+GET /api/prefs
+GET /api/summary
+GET /api/themes
+GET /static/
+GET /{$}
+PUT /api/prefs
+Reader.StoreTheme
+ResourcePreferences	2
+ResourceSummary	2
+ResourceThemes	2
