@@ -84,6 +84,7 @@ func TestDrillProcessRecord(t *testing.T) {
 	testDrillProcessRelations(t, verified, armed, launched)
 	testDrillProcessShape(t, armed, launched)
 	testDrillProcessScanner(t, armed, launched)
+	testDrillProcessDecode(t, armed)
 	testDrillProcessPublication(t, intent, claim)
 	t.Run("state_relation", func(t *testing.T) {
 		states := []string{"reserved", "copied", "verified", "armed", "launched", "probed", "stopped"}

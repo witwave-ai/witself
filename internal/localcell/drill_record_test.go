@@ -53,6 +53,46 @@ func TestDrillRecord(t *testing.T) {
 		return r
 	}
 	mutate := func(f func(*drillRecord)) drillRecord { r := base; f(&r); return r }
+	t.Run("state_index_known", func(t *testing.T) {
+		for want, state := range states {
+			drillAssert(t, drillStateIndex(state) == want, "state index lost the matching entry for "+state)
+		}
+	})
+	t.Run("state_index_unknown", func(t *testing.T) {
+		drillAssert(t, drillStateIndex("unknown") == -1, "state index did not exhaust the table")
+	})
+	t.Run("validate_legacy_zero_evidence", func(t *testing.T) {
+		for _, state := range []string{"reserved", "copied", "verified", "launched", "probed", "stopped"} {
+			r := at(state, "")
+			drillAssert(t, r.LaunchEvidence == (drillLaunchEvidence{}) && drillValidate(r) == nil,
+				"validation refused legacy zero evidence for "+state)
+		}
+	})
+	for _, row := range []struct {
+		name   string
+		edit   func(*drillReceipt)
+		reason drillReason
+	}{
+		{"complete", func(*drillReceipt) {}, ""},
+		{"invalid_binding", func(r *drillReceipt) { r.Binding.LayoutVersion = 0 }, drillBindingInvalid},
+		{"empty_outcome", func(r *drillReceipt) { r.Outcome = "" }, drillTransitionRefused},
+	} {
+		t.Run("parse_receipt_semantics/"+row.name, func(t *testing.T) {
+			want := drillReceipt{Format: base.Format, DrillID: base.DrillID, Binding: base.Binding, Outcome: "passed"}
+			row.edit(&want)
+			wire := drillJSON(t, want)
+			var decoded drillReceipt
+			drillAssert(t, drillDecode(wire, true, &decoded) == nil && decoded == want,
+				"receipt semantics fixture disagreed with wire admission for "+row.name)
+			got, err := drillParseReceipt(wire)
+			if row.reason == "" {
+				drillAssert(t, err == nil && got == want, "complete receipt failed semantic validation")
+			} else {
+				drillAssert(t, got == (drillReceipt{}) && err == (drillError{row.reason}),
+					"receipt semantics returned the wrong decision for "+row.name)
+			}
+		})
+	}
 	t.Run("validator_agreement", func(t *testing.T) {
 		probes := []struct {
 			value               string

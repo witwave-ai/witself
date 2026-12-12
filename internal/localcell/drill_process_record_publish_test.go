@@ -50,11 +50,38 @@ func (c *drillProcessCut) Err() error {
 func testDrillProcessPublication(t *testing.T, intent, claim drillLaunchEvidence) {
 	testDrillProcessFaults(t, intent)
 	testDrillProcessCleanup(t, intent)
+	testDrillProcessStagedClose(t, intent)
+	testDrillProcessPendingCreate(t, intent)
 	testDrillProcessRetry(t, intent)
 	testDrillProcessCustody(t, intent)
 	arm := drillProcessStep{kind: drillProcessArm, evidence: intent}
 	launch := drillProcessStep{kind: drillProcessLaunch, evidence: claim}
 	stop := drillProcessStep{kind: drillProcessStop, proof: drillStopProof{drillCleanStop, claim}}
+	steps := []struct {
+		name, state string
+		step        drillProcessStep
+		evidence    drillLaunchEvidence
+	}{
+		{"arm", "armed", arm, intent},
+		{"launch", "launched", launch, claim},
+		{"stop", "stopped", stop, claim},
+	}
+	for index, row := range steps {
+		t.Run("dispatch/"+row.name, func(t *testing.T) {
+			r, _ := drillStartupFixture(t, nil, nil)
+			s := drillPublishAdmitted(t, r)
+			for _, prior := range steps[:index] {
+				err := r.c.publishDrillProcessRecord(r.ctx, s, prior.step)
+				drillAssert(t, err == nil && s.record.State == prior.state, "dispatch fixture missed preparatory "+prior.name)
+			}
+			want := s.record
+			want.State, want.LaunchEvidence = row.state, row.evidence
+			err := r.c.publishDrillProcessRecord(r.ctx, s, row.step)
+			drillAssert(t, err == nil && s.record == want, "writer did not dispatch the "+row.name+" step")
+			disk, err := drillReadHeldRecord(r.ctx, s.recordFile)
+			drillAssert(t, err == nil && disk == want, "writer did not retain the "+row.name+" step")
+		})
+	}
 	for _, row := range []struct {
 		name, stop string
 		cut, steps int

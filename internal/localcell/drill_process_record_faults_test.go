@@ -57,6 +57,7 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 		{"reopen_changed", "reopened replacement accepted"},
 		{"stale_predecessor", "stale predecessor accepted"},
 		{"reopen_readback", "different readback accepted"},
+		{"reopen_removed", "removed live name did not refuse at reopen"},
 		{"reopen_final_name", "different final name accepted"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -65,10 +66,15 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 			previous, predecessor := s.record, s.recordFile
 			next, err := drillArm(previous, s.op, intent)
 			drillAssert(t, err == nil && next.State == "armed", "publication fault fixture could not arm")
+			competes := row.name == "reopen_changed" || row.name == "reopen_readback" || row.name == "reopen_removed"
+			wantNames := drillProcessNames(t, s.drill)
+			wantBytes := drillJSON(t, next)
 			var staged *os.File
+			var stagedInfo os.FileInfo
 			var changed, unavailable bool
-			var renamed, dirSyncs int
+			var writes, renamed, reopens, readbacks, checks, dirSyncs int
 			drillCopySeam(t, &drillCopyRecordWrite, func(f *os.File, data []byte) (int, error) {
+				writes++
 				staged = f
 				n := drillCopyFixtureWrite(t, f, data)
 				if row.name == "short_write" {
@@ -92,6 +98,16 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 			})
 			r.on["process_record_renamed"] = func() {
 				renamed++
+				if competes {
+					var err error
+					stagedInfo, err = staged.Stat()
+					drillAssert(t, err == nil, "competing change fixture found a closed staged writer")
+					live, err := s.drill.Stat(drillRootRecordName)
+					drillAssert(t, err == nil && os.SameFile(stagedInfo, live) &&
+						slices.Equal(drillProcessNames(t, s.drill), wantNames) &&
+						bytes.Equal(drillCopyFixtureBytes(t, s.drill, drillRootRecordName), wantBytes),
+						"competing change fixture missed the successful writer rename")
+				}
 				switch row.name {
 				case "reopen_changed":
 					rebind(drillRootRecordName)
@@ -104,6 +120,16 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 						"publication fault fixture needs different valid same-width bytes")
 					n, err := staged.WriteAt(data, 0)
 					drillAssert(t, err == nil && n == len(data), "publication fault fixture could not change held bytes")
+					wantBytes = data
+					changed = true
+				case "reopen_removed":
+					err := s.drill.Remove(drillRootRecordName)
+					if runtime.GOOS == "windows" && drillCopyWindowsRenamePinned(err) {
+						fmt.Fprintf(os.Stderr, "NOT RUN %s: filesystem pins the live record name\n", t.Name())
+						unavailable = true
+						return
+					}
+					drillAssert(t, err == nil, "remove fixture could not remove the renamed live record")
 					changed = true
 				}
 			}
@@ -111,9 +137,20 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 				dirSyncs++
 				return nil
 			})
-			ctx := drillProcessObserver{r.ctx, func(caller, _ string) error {
-				if row.name == "reopen_final_name" && strings.HasSuffix(caller, ".drillReadHeldRecord") {
-					rebind(drillRootRecordName)
+			ctx := drillProcessObserver{r.ctx, func(caller, parent string) error {
+				if strings.HasSuffix(parent, ".publishDrillProcessRecord") {
+					if strings.HasSuffix(caller, ".drillCopyOpen") {
+						reopens++
+					}
+					if strings.HasSuffix(caller, ".drillCopyContextResult") {
+						checks++
+					}
+					if strings.HasSuffix(caller, ".drillReadHeldRecord") {
+						readbacks++
+						if row.name == "reopen_final_name" {
+							rebind(drillRootRecordName)
+						}
+					}
 				}
 				return nil
 			}}
@@ -123,8 +160,46 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 			}
 			drillAssert(t, changed, "publication fault fixture missed its injection point")
 			drillAssert(t, err == (drillCopyError{reason: "record_publish"}) && dirSyncs == 0, row.failure)
+			if competes {
+				got, heldErr := drillReadHeldRecord(r.ctx, predecessor)
+				drillAssert(t, heldErr == nil && got == previous, "competing change lost the held predecessor: "+row.name)
+				drillAssert(t, writes == 1 && renamed == 1 && reopens >= 1, "competing change altered writer attempts: "+row.name)
+				wantReadbacks, wantChecks := 0, 6
+				if row.name == "reopen_readback" {
+					wantReadbacks = 1
+				}
+				if row.name == "reopen_removed" {
+					wantChecks = 5
+				}
+				drillAssert(t, readbacks == wantReadbacks && checks == wantChecks,
+					"competing change escaped its reopen stage: "+row.name)
+			}
 			drillAssert(t, s.record == previous && s.recordFile == predecessor, "publication fault adopted a record")
-			drillAssert(t, errors.Is(staged.Close(), os.ErrClosed), "publication fault left the staged writer open")
+			_, err = staged.Stat()
+			drillAssert(t, errors.Is(err, os.ErrClosed), "publication fault left the staged writer open")
+			switch row.name {
+			case "reopen_removed":
+				_, err = s.drill.Lstat(drillRootRecordName)
+				wantNames = slices.DeleteFunc(wantNames, func(name string) bool { return name == drillRootRecordName })
+				drillAssert(t, errors.Is(err, os.ErrNotExist) && slices.Equal(drillProcessNames(t, s.drill), wantNames),
+					"removed live record reappeared or left an unexpected name")
+				return
+			case "reopen_changed", "reopen_readback":
+				live, err := s.drill.Stat(drillRootRecordName)
+				drillAssert(t, err == nil && os.SameFile(stagedInfo, live) == (row.name == "reopen_readback"),
+					"live record identity differed after "+row.name)
+				if row.name == "reopen_changed" {
+					displaced, err := s.drill.Stat("displaced")
+					drillAssert(t, err == nil && os.SameFile(stagedInfo, displaced) &&
+						bytes.Equal(drillCopyFixtureBytes(t, s.drill, "displaced"), wantBytes),
+						"replacement did not preserve the displaced staged object and bytes")
+					wantNames = append(wantNames, "displaced")
+					slices.Sort(wantNames)
+				}
+				drillAssert(t, slices.Equal(drillProcessNames(t, s.drill), wantNames) &&
+					bytes.Equal(drillCopyFixtureBytes(t, s.drill, drillRootRecordName), wantBytes),
+					"live record bytes or directory names differed after "+row.name)
+			}
 			want := previous
 			if strings.HasPrefix(row.name, "reopen_") {
 				want = next
@@ -337,6 +412,109 @@ func testDrillProcessCleanup(t *testing.T, intent drillLaunchEvidence) {
 			}
 		})
 	}
+}
+
+func testDrillProcessStagedClose(t *testing.T, intent drillLaunchEvidence) {
+	t.Run("staged_close_failure", func(t *testing.T) {
+		r, _ := drillStartupFixture(t, nil, nil)
+		s := drillPublishAdmitted(t, r)
+		previous, predecessor := s.record, s.recordFile
+		next, err := drillArm(previous, s.op, intent)
+		drillAssert(t, err == nil, "staged close fixture could not arm")
+		names := drillProcessNames(t, s.drill)
+		var staged *os.File
+		var stagedInfo os.FileInfo
+		var writes, renamed, readbacks, checks, closes, syncs int
+		var readerHeld, observable bool
+		drillCopySeam(t, &drillCopyRecordWrite, func(f *os.File, data []byte) (int, error) {
+			writes++
+			staged = f
+			return f.Write(data)
+		})
+		drillCopySeam(t, &drillRootSync, func(*os.Root) error {
+			syncs++
+			return nil
+		})
+		r.on["process_record_renamed"] = func() { renamed++ }
+		ctx := drillProcessObserver{r.ctx, func(caller, parent string) error {
+			if !strings.HasSuffix(parent, ".publishDrillProcessRecord") {
+				return nil
+			}
+			if strings.HasSuffix(caller, ".drillReadHeldRecord") {
+				readbacks++
+			}
+			if strings.HasSuffix(caller, ".drillCopyContextResult") {
+				checks++
+				if checks == 7 {
+					drillAssert(t, writes == 1 && renamed == 1 && readbacks == 1 && syncs == 0,
+						"staged close fixture missed the checkpoint after readback and the final name proof")
+					var err error
+					stagedInfo, err = staged.Stat()
+					drillAssert(t, err == nil && staged.Close() == nil, "staged close fixture could not close the writer")
+					closes++
+					readerHeld, observable = drillProcessReaderHeld(t, s.drill)
+				}
+			}
+			return nil
+		}}
+		err = r.c.publishDrillProcessRecord(ctx, s, drillProcessStep{kind: drillProcessArm, evidence: intent})
+		drillAssert(t, closes == 1, "staged close fixture did not inject a close failure")
+		drillAssert(t, err == (drillCopyError{reason: "record_publish"}) && checks == 7 && syncs == 0 && renamed == 1,
+			"staged close failure did not stop the writer before directory sync")
+		drillAssert(t, s.record == previous && s.recordFile == predecessor, "staged close failure adopted a record")
+		got, err := drillReadHeldRecord(r.ctx, predecessor)
+		drillAssert(t, err == nil && got == previous, "staged close failure lost the held predecessor")
+		_, err = staged.Stat()
+		drillAssert(t, errors.Is(err, os.ErrClosed), "staged close failure left the writer open")
+		live, err := s.drill.Stat(drillRootRecordName)
+		drillAssert(t, err == nil && os.SameFile(stagedInfo, live) && slices.Equal(drillProcessNames(t, s.drill), names) &&
+			bytes.Equal(drillCopyFixtureBytes(t, s.drill, drillRootRecordName), drillJSON(t, next)),
+			"staged close failure disturbed the renamed record or sibling names")
+		if observable {
+			held, ok := drillProcessReaderHeld(t, s.drill)
+			drillAssert(t, readerHeld && ok && !held, "staged close failure did not release the reopened reader")
+		}
+	})
+}
+
+func testDrillProcessPendingCreate(t *testing.T, intent drillLaunchEvidence) {
+	t.Run("pending_create_failure", func(t *testing.T) {
+		r, _ := drillStartupFixture(t, nil, nil)
+		s := drillPublishAdmitted(t, r)
+		previous, predecessor := s.record, s.recordFile
+		pending := drillCopyFixtureCreate(t, s.drill, drillReservePending)
+		pendingBytes := []byte("existing pending record")
+		drillCopyFixtureWrite(t, pending, pendingBytes)
+		pendingInfo, err := pending.Stat()
+		drillAssert(t, err == nil && pending.Close() == nil, "pending create fixture could not hold the existing object")
+		names := drillProcessNames(t, s.drill)
+		var writes, renamed, syncs, checks int
+		drillCopySeam(t, &drillCopyRecordWrite, func(*os.File, []byte) (int, error) {
+			writes++
+			return 0, os.ErrInvalid
+		})
+		drillCopySeam(t, &drillRootSync, func(*os.Root) error {
+			syncs++
+			return nil
+		})
+		r.on["process_record_renamed"] = func() { renamed++ }
+		ctx := drillProcessObserver{r.ctx, func(caller, parent string) error {
+			if strings.HasSuffix(caller, ".drillCopyContextResult") && strings.HasSuffix(parent, ".publishDrillProcessRecord") {
+				checks++
+			}
+			return nil
+		}}
+		err = r.c.publishDrillProcessRecord(ctx, s, drillProcessStep{kind: drillProcessArm, evidence: intent})
+		drillAssert(t, err == (drillCopyError{reason: "record_publish"}) && checks == 2 && writes == 0 && renamed == 0 && syncs == 0,
+			"exclusive pending create failure did not stop before the write")
+		drillAssert(t, s.record == previous && s.recordFile == predecessor, "pending create failure adopted a record")
+		got, err := drillReadHeldRecord(r.ctx, predecessor)
+		drillAssert(t, err == nil && got == previous, "pending create failure lost the held predecessor")
+		live, err := s.drill.Stat(drillReservePending)
+		drillAssert(t, err == nil && os.SameFile(pendingInfo, live) && slices.Equal(drillProcessNames(t, s.drill), names) &&
+			bytes.Equal(drillCopyFixtureBytes(t, s.drill, drillReservePending), pendingBytes),
+			"pending create failure altered the existing pending object")
+	})
 }
 
 func testDrillProcessCustody(t *testing.T, intent drillLaunchEvidence) {

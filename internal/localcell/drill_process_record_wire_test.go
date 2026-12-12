@@ -15,14 +15,16 @@ func drillProcessWireEdit(t *testing.T, data []byte, before, after string) []byt
 
 func testDrillProcessWire(t *testing.T, armed, launched drillRecord) {
 	wire := drillJSON(t, launched)
-	decoded, err := drillParseRecord(wire)
-	drillAssert(t, err == nil && decoded == launched, "wire fixture did not encode a valid claim")
 	windows := launched
 	windows.LaunchEvidence.Platform = "windows"
 	windows.LaunchEvidence.Incarnation, _, _ = strings.Cut(windows.LaunchEvidence.Incarnation, ":")
 	winWire := drillJSON(t, windows)
-	decoded, err = drillParseRecord(winWire)
-	drillAssert(t, err == nil && decoded == windows, "wire fixture did not encode a valid Windows claim")
+	t.Run("wire_claim_round_trip", func(t *testing.T) {
+		decoded, err := drillParseRecord(wire)
+		drillAssert(t, err == nil && decoded == launched, "wire fixture did not encode a valid claim")
+		decoded, err = drillParseRecord(winWire)
+		drillAssert(t, err == nil && decoded == windows, "wire fixture did not encode a valid Windows claim")
+	})
 	for _, row := range []struct {
 		name, before, after, failure string
 		data                         []byte
@@ -159,7 +161,9 @@ func testDrillProcessScanner(t *testing.T, armed, launched drillRecord) {
 	bindingLast = append(bindingLast, binding...)
 	bindingLast = append(bindingLast, '}')
 	receipt := drillJSON(t, drillReceipt{Format: armed.Format, DrillID: armed.DrillID, Binding: armed.Binding, Outcome: "passed"})
-	receipt = drillProcessWireEdit(t, receipt, `,"cleanup_due":false`, `,"launch_evidence":{},"cleanup_due":false`)
+	receiptField := func(field string) []byte {
+		return drillProcessWireEdit(t, receipt, `,"cleanup_due":false`, field+`,"cleanup_due":false`)
+	}
 	for _, row := range []struct {
 		name, object string
 		data         []byte
@@ -167,8 +171,24 @@ func testDrillProcessScanner(t *testing.T, armed, launched drillRecord) {
 		admitted     bool
 	}{
 		{"optional", "record", legacyWire, "", true},
-		{"receipt_evidence", "receipt", receipt, "", false},
+		{"receipt_operation", "receipt", receiptField(`,"operation_id":"original"`), "", false},
+		{"receipt_state", "receipt", receiptField(`,"state":"stopped"`), "", false},
+		{"receipt_evidence", "receipt", receiptField(`,"launch_evidence":{}`), "", false},
+		{"binding_selector", "binding", drillJSON(t, armed.Binding), "", true},
+		{"evidence_selector", "launch_evidence", drillJSON(t, armed.LaunchEvidence), "", true},
 		{"scalar_at_entry", "record", append([]byte(`{"prefix":0,`), data[1:]...), "", false},
+		{"empty_at_entry", "record", nil, "", false},
+		{"key_read_error", "record", []byte(`{"format":1,tru`), "", false},
+		{"duplicate_key", "record", drillProcessWireEdit(t, data, `"format":1`, `"format":1,"format":1`), "", false},
+		{"unknown_key", "record", drillProcessWireEdit(t, data, `"format":1`, `"format":1,"unexpected":0`), "", false},
+		{"nested_refusal", "record", drillProcessWireEdit(t, data, `"incarnation":""`, `"incarnation":false`), "", false},
+		{"value_read_error", "record", []byte(`{"format":`), "", false},
+		{"wrong_string_type", "record", drillProcessWireEdit(t, data, `"state":"armed"`, `"state":false`), "", false},
+		{"wrong_bool_type", "record", drillProcessWireEdit(t, data, `"cleanup_due":true`, `"cleanup_due":0`), "", false},
+		{"wrong_number_type", "record", drillProcessWireEdit(t, data, `"format":1`, `"format":"1"`), "", false},
+		{"noninteger_number", "record", drillProcessWireEdit(t, data, `"format":1`, `"format":1.5`), "", false},
+		{"truncated_close", "record", data[:len(data)-1], "", false},
+		{"mismatched_close", "record", append(bytes.Clone(data[:len(data)-1]), ']'), "", false},
 		{"missing_scalar", "record", drillProcessWireEdit(t, data, `"cleanup_due":true,`, ""), "", false},
 		{"zero_port", "record", drillProcessWireEdit(t, data, `"port":1024`, `"port":0`), drillLaunchEvidenceInvalid, true},
 		{"valid_port", "record", drillProcessWireEdit(t, drillJSON(t, launched), `"port":1024`, `"port":1025`), "", true},
@@ -185,6 +205,35 @@ func testDrillProcessScanner(t *testing.T, armed, launched drillRecord) {
 			}
 			reason, admitted := drillScanObject(d, row.object)
 			drillAssert(t, reason == row.reason && admitted == row.admitted, "scanner decision differed for "+row.name)
+		})
+	}
+}
+
+func testDrillProcessDecode(t *testing.T, armed drillRecord) {
+	data := drillJSON(t, armed)
+	for _, row := range []struct {
+		name, before, after string
+		reason              drillReason
+	}{
+		{"required_scalar", `"cleanup_due":true,`, "", drillMalformed},
+		{"port_width", `"port":1024`, `"port":65536`, drillMalformed},
+		{"format_before_incomplete", `"format":1,`, `"format":2,`, drillUnknownVersion},
+		{"trailing_value", "", "", drillMalformed},
+	} {
+		t.Run("decode/"+row.name, func(t *testing.T) {
+			wire := data
+			switch row.name {
+			case "trailing_value":
+				wire = append(bytes.Clone(data), []byte(" null")...)
+			case "format_before_incomplete":
+				wire = drillProcessWireEdit(t, data, `"created_low":0,`, "")
+				wire = drillProcessWireEdit(t, wire, row.before, row.after)
+			default:
+				wire = drillProcessWireEdit(t, wire, row.before, row.after)
+			}
+			var dst drillRecord
+			err := drillDecode(wire, false, &dst)
+			drillAssert(t, err == (drillError{row.reason}), "decode reason differed for "+row.name)
 		})
 	}
 }

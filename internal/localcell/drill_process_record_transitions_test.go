@@ -59,12 +59,16 @@ func testDrillProcessRelations(t *testing.T, verified, armed, launched drillReco
 		t.Run("claim_equality/"+row.name, func(t *testing.T) {
 			claim := launched.LaunchEvidence
 			row.edit(&claim)
-			drillAssert(t, claim != launched.LaunchEvidence && drillValidLaunchEvidence(claim),
-				"claim equality fixture did not change one admitted intent field")
+			candidate := launched
+			candidate.LaunchEvidence = claim
+			drillAssert(t, candidate != launched && drillValidate(candidate) == nil,
+				"claim equality fixture did not produce a different valid record")
 			got, err := drillRecordLaunch(armed, armed.OperationID, claim)
 			drillAssert(t, got == (drillRecord{}) && err == (drillError{drillLaunchEvidenceInvalid}), "changed claim accepted for "+row.name)
 		})
 	}
+	testDrillProcessNumericEquality(t, armed, launched)
+	testDrillProcessDecisionGuards(t, verified, armed, launched)
 	t.Run("stale_arm", func(t *testing.T) {
 		got, err := drillArm(verified, verified.OperationID+"-other", armed.LaunchEvidence)
 		drillAssert(t, got == (drillRecord{}) && err == (drillError{drillStaleResume}), "foreign operation armed a record")
@@ -118,5 +122,91 @@ func testDrillProcessRelations(t *testing.T, verified, armed, launched drillReco
 				drillAssert(t, got == (drillRecord{}) && err == (drillError{want}), "outcome preceded stop for "+state+"/"+outcome)
 			})
 		}
+	}
+}
+
+func testDrillProcessDecisionGuards(t *testing.T, verified, armed, launched drillRecord) {
+	t.Run("arm_caller_identity", func(t *testing.T) {
+		got, err := drillArm(verified, "?", armed.LaunchEvidence)
+		drillAssert(t, got == (drillRecord{}) && err == (drillError{drillIdentityInvalid}),
+			"arm did not reject caller identity before operation comparison")
+	})
+	t.Run("arm_verified_outcome", func(t *testing.T) {
+		previous := verified
+		previous.Outcome = "failed"
+		drillAssert(t, drillValidate(previous) == nil, "verified outcome fixture is not an admitted predecessor")
+		got, err := drillArm(previous, previous.OperationID, armed.LaunchEvidence)
+		drillAssert(t, got == (drillRecord{}) && err == (drillError{drillTransitionRefused}),
+			"verified outcome did not refuse arm at its predecessor guard")
+	})
+	t.Run("launch_caller_identity", func(t *testing.T) {
+		got, err := drillRecordLaunch(armed, "?", launched.LaunchEvidence)
+		drillAssert(t, got == (drillRecord{}) && err == (drillError{drillIdentityInvalid}),
+			"launch did not reject caller identity before operation comparison")
+	})
+	t.Run("validate_partial_claim", func(t *testing.T) {
+		partial := launched
+		partial.LaunchEvidence.Incarnation = ""
+		err := drillValidate(partial)
+		drillAssert(t, err == (drillError{drillLaunchEvidenceInvalid}), "validation admitted a partial nonzero claim")
+	})
+	for _, state := range []string{"launched", "probed"} {
+		t.Run("resume_stop_only/"+state, func(t *testing.T) {
+			r := launched
+			r.State = state
+			for _, op := range []string{r.OperationID, r.OperationID + "-other"} {
+				got, err := drillResume(r, op)
+				drillAssert(t, err == nil && got == "stop_child", "resume stopped requiring reconciliation for "+state)
+			}
+		})
+	}
+}
+
+func testDrillProcessNumericEquality(t *testing.T, armed, launched drillRecord) {
+	setPort := func(e *drillLaunchEvidence, v int64) { e.Port = uint16(v) }
+	setLow := func(e *drillLaunchEvidence, v int64) { e.CreatedLow = v }
+	setHigh := func(e *drillLaunchEvidence, v int64) { e.CreatedHigh = v }
+	for _, row := range []struct {
+		name       string
+		set        func(*drillLaunchEvidence, int64)
+		base, want int64
+		high       int64
+	}{
+		{"port_lower", setPort, 1024, 1023, 11},
+		{"port_far_lower", setPort, 1024, 1, 11},
+		{"port_far_higher", setPort, 1024, math.MaxUint16, 11},
+		{"port_equal", setPort, 1024, 1024, 11},
+		{"created_low_lower", setLow, 5, 4, 11},
+		{"created_low_far_lower", setLow, 5, 0, 11},
+		{"created_low_far_higher", setLow, 0, math.MaxInt64, math.MaxInt64},
+		{"created_low_equal", setLow, 5, 5, 11},
+		{"created_high_higher", setHigh, 11, 12, 11},
+		{"created_high_far_lower", setHigh, 11, 1, 11},
+		{"created_high_far_higher", setHigh, 11, math.MaxInt64, 11},
+		{"created_high_equal", setHigh, 11, 11, 11},
+	} {
+		t.Run("claim_numeric/"+row.name, func(t *testing.T) {
+			predecessor := armed
+			predecessor.LaunchEvidence.CreatedHigh = row.high
+			row.set(&predecessor.LaunchEvidence, row.base)
+			equal := launched
+			equal.LaunchEvidence = predecessor.LaunchEvidence
+			equal.LaunchEvidence.PID = launched.LaunchEvidence.PID
+			equal.LaunchEvidence.Incarnation = launched.LaunchEvidence.Incarnation
+			candidate := equal
+			row.set(&candidate.LaunchEvidence, row.want)
+			restored := candidate
+			row.set(&restored.LaunchEvidence, row.base)
+			drillAssert(t, restored == equal && (candidate == equal) == (row.base == row.want) &&
+				drillValidate(predecessor) == nil && drillValidate(equal) == nil && drillValidate(candidate) == nil,
+				"numeric equality fixture differed outside its admitted field: "+row.name)
+			got, err := drillRecordLaunch(predecessor, predecessor.OperationID, candidate.LaunchEvidence)
+			if row.base == row.want {
+				drillAssert(t, err == nil && got == equal, "equal numeric claim was refused: "+row.name)
+			} else {
+				drillAssert(t, got == (drillRecord{}) && err == (drillError{drillLaunchEvidenceInvalid}),
+					"unequal numeric claim was accepted or misclassified: "+row.name)
+			}
+		})
 	}
 }
