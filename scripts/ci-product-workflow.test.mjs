@@ -2694,8 +2694,8 @@ const mutations = [
     const step = data['release.yml'].jobs['go-rest'].steps.find(step => step.name === 'test non-store');
     step.run = step.run.replace(releaseNonStoreSelection, goRestSelection('rest'));
   }, /^release\.yml go-rest selects the non-store packages inline/],
-  // STORE-TIME-2G (ruling T118): CI's store step on two workers through the
-  // allocator, release's on one without it.
+  // CI and release both run the store tests with two workers.
+  // The allocator creates the second worker's database before the tests run.
   ['store step loses create', data => { spliceStoreRunLines(data, ciStoreCreate, 1, []); }, storeRejection(storeText.oneCreate)],
   ['store step calls create after go test', data => { moveStoreRunLines(data, ciStoreCreate, 1, '|| test_status=$?'); },
     storeRejection(storeText.createBeforeTests)],
