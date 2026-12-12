@@ -172,6 +172,18 @@ func TestCensusHelpers(t *testing.T) {
 		_, got, want := literalPolicyBindings(r)
 		checkBindings(r, 2, got, want)
 	}, "census classified 3 operations, want 2 and at least one")
+	check("bindings_repeated_key_count", func(r censusReporter) {
+		count, got, want := literalPolicyBindings(r)
+		checkBindings(r, count, append(got, got[0]), want)
+	}, `repeated result key "GET /b"`)
+	check("bindings_foreign_key_count", func(r censusReporter) {
+		count, got, want := literalPolicyBindings(r)
+		checkBindings(r, count, append(got, Classification{Key: "GET /foreign"}), want)
+	}, `unexpected result key "GET /foreign"`)
+	check("bindings_missing_key_count", func(r censusReporter) {
+		count, got, want := literalPolicyBindings(r)
+		checkBindings(r, count, got[1:], want)
+	}, `missing result key "GET /b"`)
 	check("bindings_no_question", func(r censusReporter) { checkBindings(r, 1, []Classification{ordinary}, ordinaryOnly) },
 		"fixture needs assignments bound to a policy clause and an owner question")
 	check("bindings_no_family", func(r censusReporter) { checkBindings(r, 1, []Classification{open}, openOnly) },
