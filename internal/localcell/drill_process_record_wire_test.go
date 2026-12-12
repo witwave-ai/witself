@@ -218,6 +218,8 @@ func testDrillProcessDecode(t *testing.T, armed drillRecord) {
 		{"required_scalar", `"cleanup_due":true,`, "", drillMalformed},
 		{"port_width", `"port":1024`, `"port":65536`, drillMalformed},
 		{"format_before_incomplete", `"format":1,`, `"format":2,`, drillUnknownVersion},
+		{"format_before_incomplete_lower", `"format":1,`, `"format":0,`, drillUnknownVersion},
+		{"format_before_incomplete_far", `"format":1,`, `"format":99,`, drillUnknownVersion},
 		{"trailing_value", "", "", drillMalformed},
 	} {
 		t.Run("decode/"+row.name, func(t *testing.T) {
@@ -227,6 +229,12 @@ func testDrillProcessDecode(t *testing.T, armed drillRecord) {
 				wire = append(bytes.Clone(data), []byte(" null")...)
 			case "format_before_incomplete":
 				wire = drillProcessWireEdit(t, data, `"created_low":0,`, "")
+				wire = drillProcessWireEdit(t, wire, row.before, row.after)
+			case "format_before_incomplete_lower", "format_before_incomplete_far":
+				wire = drillProcessWireEdit(t, data, `"created_low":0,`, "")
+				var supported drillRecord
+				drillAssert(t, drillDecode(wire, false, &supported) == (drillError{drillLaunchEvidenceInvalid}),
+					"supported format did not report incomplete for "+row.name)
 				wire = drillProcessWireEdit(t, wire, row.before, row.after)
 			default:
 				wire = drillProcessWireEdit(t, wire, row.before, row.after)

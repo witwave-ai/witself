@@ -61,6 +61,7 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 	for _, row := range []struct{ name, failure string }{
 		{"stale_writer", "stale writer accepted"},
 		{"short_write", "short successful write accepted"},
+		{"short_write_far", "far short successful write count 1 accepted"},
 		{"reopen_changed", "reopened replacement accepted"},
 		{"stale_predecessor", "stale predecessor accepted"},
 		{"reopen_readback", "different readback accepted"},
@@ -84,6 +85,12 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 				writes++
 				staged = f
 				n := drillCopyFixtureWrite(t, f, data)
+				if row.name == "short_write_far" {
+					drillAssert(t, len(data) > 2 && n == len(data) && bytes.Equal(data, wantBytes),
+						"far short write fixture did not write the complete record")
+					changed = true
+					return 1, nil
+				}
 				if row.name == "short_write" {
 					changed = true
 					n--
@@ -167,6 +174,9 @@ func testDrillProcessFaults(t *testing.T, intent drillLaunchEvidence) {
 			}
 			drillAssert(t, changed, "publication fault fixture missed its injection point")
 			drillAssert(t, err == (drillCopyError{reason: "record_publish"}) && dirSyncs == 0, row.failure)
+			if row.name == "short_write_far" {
+				drillAssert(t, writes == 1 && renamed == 0, "far short write escaped its write stage")
+			}
 			if competes {
 				got, heldErr := drillReadHeldRecord(r.ctx, predecessor)
 				drillAssert(t, heldErr == nil && got == previous, "competing change lost the held predecessor: "+row.name)

@@ -105,6 +105,52 @@ func testDrillProcessRelations(t *testing.T, verified, armed, launched drillReco
 			drillAssert(t, got == (drillRecord{}) && err == (drillError{drillTransitionRefused}), "unproved stop accepted for "+row.name)
 		})
 	}
+	for _, row := range []struct {
+		name        string
+		previous    drillRecord
+		replacement drillLaunchEvidence
+		copyField   func(dst *drillLaunchEvidence, src drillLaunchEvidence)
+	}{
+		{"marker", armed, drillLaunchEvidence{Marker: "drill-" + strings.Repeat("b", 26)},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.Marker = src.Marker }},
+		{"image_generation", armed, drillLaunchEvidence{ImageGeneration: strings.Repeat("b", 64)},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.ImageGeneration = src.ImageGeneration }},
+		{"platform", armed, drillLaunchEvidence{Platform: "windows"},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.Platform = src.Platform }},
+		{"boot_id", armed, drillLaunchEvidence{BootID: "boot-2"},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.BootID = src.BootID }},
+		{"created_low", armed, drillLaunchEvidence{CreatedLow: 1},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.CreatedLow = src.CreatedLow }},
+		{"created_high", armed, drillLaunchEvidence{CreatedHigh: 12},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.CreatedHigh = src.CreatedHigh }},
+		{"pid", launched, drillLaunchEvidence{PID: 5},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.PID = src.PID }},
+		{"incarnation", launched, drillLaunchEvidence{Incarnation: "0123456789abcdef:12345679"},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.Incarnation = src.Incarnation }},
+		{"port_lower", armed, drillLaunchEvidence{Port: 1023},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.Port = src.Port }},
+		{"port_far", armed, drillLaunchEvidence{Port: 65535},
+			func(dst *drillLaunchEvidence, src drillLaunchEvidence) { dst.Port = src.Port }},
+	} {
+		t.Run("stop_unproved/"+row.name, func(t *testing.T) {
+			previous := row.previous
+			candidate := previous
+			row.copyField(&candidate.LaunchEvidence, row.replacement)
+			restored := candidate
+			row.copyField(&restored.LaunchEvidence, previous.LaunchEvidence)
+			drillAssert(t, candidate != previous && restored == previous && drillValidate(candidate) == nil,
+				"single-field stop proof fixture differed for "+row.name)
+
+			want := previous
+			want.State = "stopped"
+			control, err := drillRecordStopped(previous, previous.OperationID, drillStopProof{drillCleanStop, restored.LaunchEvidence})
+			drillAssert(t, err == nil && control == want, "same-proof stop control differed for "+row.name)
+
+			got, err := drillRecordStopped(previous, previous.OperationID, drillStopProof{drillCleanStop, candidate.LaunchEvidence})
+			drillAssert(t, got == (drillRecord{}) && err == (drillError{drillTransitionRefused}),
+				"single-field stop proof accepted for "+row.name)
+		})
+	}
 	for _, state := range []string{"armed", "launched", "probed"} {
 		for _, outcome := range []string{"passed", "failed"} {
 			t.Run("stop_with_outcome/"+state+"/"+outcome, func(t *testing.T) {
