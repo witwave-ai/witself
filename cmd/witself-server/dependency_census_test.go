@@ -198,15 +198,35 @@ func censusTempRoot(root string) (string, error) {
 	if err != nil {
 		return "", censusFailure("NOT RUN: private_directory")
 	}
-	resolved, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		return "", censusFailure("NOT RUN: private_directory")
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || !info.IsDir() {
+	resolved := censusResolveDirectory(absolute)
+	if resolved == "" {
 		return "", censusFailure("NOT RUN: private_directory")
 	}
 	return resolved, nil
+}
+
+func censusCheckoutRoot(root string) (string, error) {
+	absolute, err := filepath.Abs(root)
+	if err != nil {
+		return "", censusFailure("NOT RUN: module_root")
+	}
+	resolved := censusResolveDirectory(absolute)
+	if resolved == "" {
+		return "", censusFailure("NOT RUN: module_root")
+	}
+	return resolved, nil
+}
+
+func censusResolveDirectory(absolute string) string {
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return ""
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return resolved
 }
 
 func TestUpdateInitializerCensusSelection(t *testing.T) {
@@ -214,9 +234,9 @@ func TestUpdateInitializerCensusSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo, err := filepath.Abs("../..")
+	repo, err := censusCheckoutRoot("../..")
 	if err != nil {
-		t.Fatal("NOT RUN: module_root")
+		t.Fatal(err)
 	}
 	executable, err := exec.LookPath("go")
 	if err != nil || !filepath.IsAbs(executable) {
@@ -268,4 +288,44 @@ func TestUpdateInitializerCensusSelection(t *testing.T) {
 		t.Fatal("temporary_inventory")
 	}
 	t.Logf("temporary_bytes=%d", temporaryBytes)
+}
+
+func TestUpdateInitializerCensusCheckoutRoot(t *testing.T) {
+	switch runtime.GOOS {
+	case "linux", "darwin":
+	default:
+		t.Skip("requires Unix symlink semantics")
+	}
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil || !filepath.IsAbs(parent) {
+		t.Fatal("checkout fixture requires an absolute physical parent")
+	}
+	physical := filepath.Join(parent, "checkout")
+	if err := os.MkdirAll(filepath.Join(physical, "cmd", "witself-server"), 0o700); err != nil {
+		t.Fatal("could not create checkout fixture")
+	}
+	alias := filepath.Join(parent, "alias")
+	if alias == physical {
+		t.Fatal("checkout fixture spellings must differ")
+	}
+	if err := os.Symlink(filepath.Base(physical), alias); err != nil {
+		t.Fatal("could not create checkout alias")
+	}
+	if got, err := censusCheckoutRoot(physical); err != nil || got != physical {
+		t.Fatal("direct checkout did not bind to the physical root")
+	}
+	if got, err := censusCheckoutRoot(alias); err != nil || got != physical {
+		t.Fatal("aliased checkout did not bind to the physical root")
+	}
+	const failure = censusFailure("NOT RUN: module_root")
+	if got, err := censusCheckoutRoot(filepath.Join(parent, "missing")); err != failure || got != "" {
+		t.Fatal("missing checkout did not fail closed as module_root")
+	}
+	file := filepath.Join(parent, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal("could not create checkout file fixture")
+	}
+	if got, err := censusCheckoutRoot(file); err != failure || got != "" {
+		t.Fatal("non-directory checkout did not fail closed as module_root")
+	}
 }
