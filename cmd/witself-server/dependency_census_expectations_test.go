@@ -73,6 +73,11 @@ type censusRegistrarReview struct {
 	seals                        [4]string
 }
 
+type censusRegistrarMembership struct {
+	path, phase string
+	targets     censusTargets
+}
+
 func censusSameSeal(value string) [4]string {
 	return [4]string{value, value, value, value}
 }
@@ -93,10 +98,12 @@ type censusTargetReview struct {
 }
 
 type censusExpectation struct {
-	minor, startup string
-	targets        []censusTargetReview
-	packages       []censusReviewedPackage
-	registrars     []censusRegistrarReview
+	minor, startup     string
+	requiredTargets    censusTargets
+	requiredRegistrars []censusRegistrarMembership
+	targets            []censusTargetReview
+	packages           []censusReviewedPackage
+	registrars         []censusRegistrarReview
 }
 
 type censusFinding struct{ target, pkg, invariant string }
@@ -105,28 +112,62 @@ func (f censusFinding) Error() string {
 	return fmt.Sprintf("target=%s package=%s invariant=%s", f.target, f.pkg, f.invariant)
 }
 
-func (review censusExpectation) targetSet(declared []string) error {
-	covered, flags := make(map[string]bool), censusTargets(0)
-	for _, target := range review.targets {
-		if target.name == "" || covered[target.name] || target.flag == 0 ||
-			target.flag&(target.flag-1) != 0 || flags&target.flag != 0 || target.flag & ^censusAll != 0 {
-			return censusFinding{target.name, censusDistributionScope, "ambiguous_target"}
+// The order also defines the signature slots in each registrar annotation.
+var censusTargetIdentities = [...]struct {
+	name string
+	flag censusTargets
+}{
+	{"linux/amd64", censusLinuxAMD64},
+	{"linux/arm64", censusLinuxARM64},
+	{"darwin/amd64", censusDarwinAMD64},
+	{"darwin/arm64", censusDarwinARM64},
+}
+
+func censusTargetIndex(name string) int {
+	for i, identity := range censusTargetIdentities {
+		if identity.name == name {
+			return i
 		}
-		covered[target.name] = true
-		flags |= target.flag
 	}
-	seen := make(map[string]bool)
-	for _, target := range declared {
-		if !covered[target] {
+	return -1
+}
+
+func (review censusExpectation) targetSet(declared []string) error {
+	if review.requiredTargets == 0 || review.requiredTargets & ^censusAll != 0 {
+		return censusFinding{"<undeclared>", censusDistributionScope, "invalid_target_contract"}
+	}
+	var reviewed censusTargets
+	for _, target := range review.targets {
+		index := censusTargetIndex(target.name)
+		if index < 0 || review.requiredTargets&censusTargetIdentities[index].flag == 0 {
 			return censusFinding{"<undeclared>", censusDistributionScope, "unsupported_target"}
 		}
-		if seen[target] {
-			return censusFinding{target, censusDistributionScope, "duplicate_target"}
+		flag := censusTargetIdentities[index].flag
+		if target.flag != flag || reviewed&flag != 0 {
+			return censusFinding{target.name, censusDistributionScope, "ambiguous_target"}
 		}
-		seen[target] = true
+		reviewed |= flag
 	}
-	for _, target := range review.targets {
-		if !seen[target.name] {
+	var seen censusTargets
+	for _, name := range declared {
+		index := censusTargetIndex(name)
+		if index < 0 || review.requiredTargets&censusTargetIdentities[index].flag == 0 {
+			return censusFinding{"<undeclared>", censusDistributionScope, "unsupported_target"}
+		}
+		flag := censusTargetIdentities[index].flag
+		if seen&flag != 0 {
+			return censusFinding{name, censusDistributionScope, "duplicate_target"}
+		}
+		seen |= flag
+	}
+	for _, target := range censusTargetIdentities {
+		if review.requiredTargets&target.flag == 0 {
+			continue
+		}
+		if reviewed&target.flag == 0 {
+			return censusFinding{target.name, censusDistributionScope, "missing_target_review"}
+		}
+		if seen&target.flag == 0 {
 			return censusFinding{target.name, censusDistributionScope, "missing_target"}
 		}
 	}
@@ -148,7 +189,9 @@ func censusSeal(sites []censusCheckedSite, kind string) string {
 			continue
 		}
 		for _, field := range [...]string{site.Package, site.File, site.Kind, strconv.Itoa(site.Index), site.value} {
-			fmt.Fprintf(sum, "%d:%s", len(field), field)
+			if _, err := fmt.Fprintf(sum, "%d:%s", len(field), field); err != nil {
+				panic("initializer census seal write failed")
+			}
 		}
 	}
 	return hex.EncodeToString(sum.Sum(nil)[:12])
@@ -200,11 +243,108 @@ func censusCheckedSources(target string, row censusReviewedPackage) (censusBasis
 }
 
 func (review censusExpectation) check(target string, graph censusGraph) error {
+	return review.compare(target, graph, nil)
+}
+
+func censusValidSeal(digest string) bool {
+	return len(digest) == 24 && strings.IndexFunc(digest, func(c rune) bool {
+		return !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f')
+	}) == -1
+}
+
+func censusWholeSeals(target censusTargetReview) ([2]censusSealedSites, error) {
+	scopes := [...]string{censusDistributionScope, censusModuleScope}
+	var whole [2]censusSealedSites
+	for _, proof := range target.seals {
+		index := slices.Index(scopes[:], proof.scope)
+		switch {
+		case index < 0:
+			return whole, censusFinding{target.name, censusDistributionScope, "seal_scope"}
+		case proof.kind != "":
+			return whole, censusFinding{target.name, proof.scope, "seal_kind"}
+		case whole[index].scope != "":
+			return whole, censusFinding{target.name, proof.scope, "seal_duplicate"}
+		case !censusValidSeal(proof.digest):
+			return whole, censusFinding{target.name, proof.scope, "seal_digest"}
+		}
+		whole[index] = proof
+	}
+	for i, scope := range scopes {
+		if whole[i].scope == "" {
+			return whole, censusFinding{target.name, scope, "seal_missing"}
+		}
+	}
+	return whole, nil
+}
+
+func (review censusExpectation) checkRegistrarReview(target string) error {
+	required := make(map[string]censusRegistrarMembership)
+	var covered censusTargets
+	for _, member := range review.requiredRegistrars {
+		if !censusPath(member.path) || member.phase != "init" && member.phase != "var" ||
+			member.targets == 0 || member.targets & ^review.requiredTargets != 0 {
+			return censusFinding{target, censusDistributionScope, "invalid_registrar_contract"}
+		}
+		if _, exists := required[member.path]; exists {
+			return censusFinding{target, member.path, "duplicate_registrar_contract"}
+		}
+		required[member.path] = member
+		covered |= member.targets
+	}
+	if covered == 0 || covered != review.requiredTargets {
+		return censusFinding{target, censusDistributionScope, "missing_registrar_contract"}
+	}
+
+	seen := make(map[string]bool)
+	for _, row := range review.registrars {
+		member, exists := required[row.path]
+		switch {
+		case !exists:
+			return censusFinding{target, censusDistributionScope, "review_extra"}
+		case seen[row.path]:
+			return censusFinding{target, member.path, "review_duplicate"}
+		case row.phase != member.phase:
+			return censusFinding{target, member.path, "review_phase"}
+		case row.targets == 0 || row.targets & ^review.requiredTargets != 0 ||
+			row.reference == "" || row.table == "" || row.use == "":
+			return censusFinding{target, member.path, "unsupported_registrar"}
+		case row.targets != member.targets:
+			if row.targets & ^member.targets == 0 {
+				return censusFinding{target, member.path, "review_narrowed"}
+			}
+			return censusFinding{target, member.path, "review_coverage"}
+		}
+		seen[row.path] = true
+		for i, identity := range censusTargetIdentities {
+			if row.targets&identity.flag != 0 && !censusValidSeal(row.seals[i]) {
+				return censusFinding{target, member.path, "registrar_signature"}
+			}
+		}
+	}
+	for _, member := range review.requiredRegistrars {
+		if !seen[member.path] {
+			return censusFinding{target, member.path, "review_missing"}
+		}
+	}
+	return nil
+}
+
+// Diagnostic seals refine synthetic findings. Only the validated whole seals
+// constitute a target review.
+func (review censusExpectation) compare(target string, graph censusGraph, diagnostics []censusSealedSites) error {
+	ordinal := censusTargetIndex(target)
 	index := slices.IndexFunc(review.targets, func(row censusTargetReview) bool { return row.name == target })
-	if index < 0 {
+	if ordinal < 0 || index < 0 {
 		return censusFinding{"<undeclared>", censusDistributionScope, "unsupported_target"}
 	}
 	selected := review.targets[index]
+	if selected.flag != censusTargetIdentities[ordinal].flag {
+		return censusFinding{target, censusDistributionScope, "ambiguous_target"}
+	}
+	whole, err := censusWholeSeals(selected)
+	if err != nil {
+		return err
+	}
 	if graph.Minor != review.minor || review.minor == "" || review.startup == "" {
 		return censusFinding{target, censusDistributionScope, "tool_minor"}
 	}
@@ -271,32 +411,35 @@ func (review censusExpectation) check(target string, graph censusGraph) error {
 	for _, path := range slices.Sorted(maps.Keys(modules)) {
 		if observed[path] != 0 && !approved[path] {
 			label := censusModuleScope
-			if slices.ContainsFunc(selected.seals, func(proof censusSealedSites) bool { return proof.scope == path }) {
+			if slices.ContainsFunc(diagnostics, func(proof censusSealedSites) bool { return proof.scope == path }) {
 				label = path
 			}
 			return censusFinding{target, label, "missing_row"}
 		}
 	}
 
-	registrars := make(map[string]censusTargets)
+	if err := review.checkRegistrarReview(target); err != nil {
+		return err
+	}
 	for _, row := range review.registrars {
-		if row.targets == 0 || row.targets & ^censusAll != 0 || registrars[row.path]&row.targets != 0 ||
-			row.phase != "init" && row.phase != "var" || row.reference == "" || row.table == "" || row.use == "" {
-			return censusFinding{target, row.path, "unsupported_registrar"}
-		}
-		registrars[row.path] |= row.targets
 		if row.targets&selected.flag == 0 {
 			continue
 		}
 		if modules[row.path] || !slices.ContainsFunc(groups[row.path], func(site censusCheckedSite) bool { return site.Kind == row.phase }) {
 			return censusFinding{target, row.path, "registrar_missing"}
 		}
-		ordinal := slices.Index([]censusTargets{censusLinuxAMD64, censusLinuxARM64, censusDarwinAMD64, censusDarwinARM64}, selected.flag)
 		if censusSeal(groups[row.path], row.phase) != row.seals[ordinal] {
 			return censusFinding{target, row.path, "registrar_changed"}
 		}
 	}
-	for _, proof := range selected.seals {
+	if err := censusCompareSeals(target, groups, diagnostics); err != nil {
+		return err
+	}
+	return censusCompareSeals(target, groups, whole[:])
+}
+
+func censusCompareSeals(target string, groups map[string][]censusCheckedSite, seals []censusSealedSites) error {
+	for _, proof := range seals {
 		if censusSeal(groups[proof.scope], proof.kind) != proof.digest {
 			invariant := proof.kind
 			if invariant == "" {
@@ -454,9 +597,38 @@ var censusRegistrarReviews = []censusRegistrarReview{
 	{"sync", censusAll, "init", "pool.go:297 via runtime_registerPoolCleanup", "runtime pool cleanup hook", "Connects pool cleanup used by package-level and request pools to runtime collection.", censusSameSeal("2e8b7f000cc289f278ae9600")},
 }
 
+// This membership contract comes from the reviewed registrar decisions.
+// Annotation evidence and signatures are maintained in censusRegistrarReviews.
+var censusRequiredRegistrars = [22]censusRegistrarMembership{
+	{"archive/tar", "init", censusAll},
+	{"crypto/internal/fips140/aes", "init", censusAll},
+	{"crypto/internal/fips140/aes/gcm", "init", censusAll},
+	{"crypto/internal/fips140/bigmod", "init", censusAll},
+	{"crypto/internal/fips140/sha256", "init", censusAll},
+	{"crypto/internal/fips140/sha3", "init", censusARM64},
+	{"crypto/internal/fips140/sha512", "init", censusAll},
+	{"crypto/md5", "init", censusAll},
+	{"crypto/sha1", "init", censusAll},
+	{"crypto/sha256", "init", censusAll},
+	{"crypto/sha3", "init", censusAll},
+	{"crypto/sha512", "init", censusAll},
+	{"database/sql", "var", censusAll},
+	{"encoding/json", "init", censusAll},
+	{"encoding/json/v2", "init", censusAll},
+	{"internal/godebug", "init", censusAll},
+	{"log", "init", censusAll},
+	{"log/slog", "init", censusAll},
+	{"mime", "init", censusAll},
+	{"net/http", "init", censusAll},
+	{"os/signal", "init", censusAll},
+	{"sync", "init", censusAll},
+}
+
 var censusInitializerReview = censusExpectation{
-	minor:   "1.27",
-	startup: "Go runtime startup is inherent. The launcher must provide a closed environment and private sinks.",
+	minor:              "1.27",
+	startup:            "Go runtime startup is inherent. The launcher must provide a closed environment and private sinks.",
+	requiredTargets:    censusAll,
+	requiredRegistrars: censusRequiredRegistrars[:],
 	targets: []censusTargetReview{
 		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "afdcbfa664f125accac464df"}, {censusModuleScope, "", "b6aea96a17614dbdbf455c20"}}},
 		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "3dd884a3c8d0cd2e86006ea9"}, {censusModuleScope, "", "2f19d5d4adcf31205800965d"}}},
@@ -497,15 +669,19 @@ func censusReviewFixture(t *testing.T, target string) (censusFixture, map[string
 		f.packages = append(f.packages, censusPackage{ImportPath: path, Name: filepath.Base(path),
 			Standard: true, Dir: filepath.Join(f.input.GOROOT, "src", path), GoFiles: []string{"source.go"}})
 	}
-	return f, map[string]string{
+	sources := map[string]string{
 		censusRegistrar:       "package registrar\nvar seen = 1\n",
 		censusFixtureImporter: "package importer\nimport _ \"crypto/sha256\"\n",
 		censusFixtureARM:      "package arm\nvar inert int\n",
-		"embed":               "package embed\n",
+		"embed":               "package embed\nvar ordinary = 1\n",
 		"math":                "package math\n",
 		censusFixtureRegistry: "package sha256\nvar registry = make(map[string]int)\n" + censusFixtureRegistered +
 			"\nfunc register() { registry[\"fixture\"] = 1 }\n",
 	}
+	if target == "linux/amd64" {
+		sources["math"] += "var selection = 1\n"
+	}
+	return f, sources
 }
 
 func censusScanReviewFixture(t *testing.T, fixture censusFixture, source map[string]string) censusGraph {
@@ -564,10 +740,14 @@ func censusFixtureSites(t *testing.T, target string) map[string][]censusCheckedS
 	add(censusRoot, "main.go", "init", 2, "func init() {\n}")
 	add(censusRoot, "asset.txt", "embed_file", 0, "")
 	add(censusRegistrar, "registrar.go", "var", 0, "seen = 1")
+	add("embed", "source.go", "var", 0, "ordinary = 1")
 	add(censusFixtureImporter, "source.go", "import", 0, "crypto/sha256 -> crypto/sha256")
 	add(censusFixtureImporter, "source.go", "blank", 0, "crypto/sha256")
 	add(censusFixtureRegistry, "source.go", "var", 0, "registry = make(map[string]int)")
 	add(censusFixtureRegistry, "source.go", "init", 1, "func init() {\n\tregister()\n}")
+	if target == "linux/amd64" {
+		add("math", "source.go", "var", 0, "selection = 1")
+	}
 	sites, err := censusProjection(graph, target)
 	if err != nil {
 		t.Fatal(err)
@@ -584,9 +764,16 @@ func censusFixtureSites(t *testing.T, target string) map[string][]censusCheckedS
 	return groups
 }
 
-func censusFixtureExpectation(t *testing.T) censusExpectation {
+func censusFixtureExpectation(t *testing.T) (censusExpectation, map[string][]censusSealedSites) {
 	t.Helper()
-	review := censusExpectation{minor: "1.27", startup: "synthetic distribution"}
+	review := censusExpectation{
+		minor: "1.27", startup: "synthetic distribution",
+		requiredTargets: censusLinuxAMD64 | censusLinuxARM64,
+		requiredRegistrars: []censusRegistrarMembership{
+			{censusFixtureRegistry, "init", censusLinuxAMD64 | censusLinuxARM64},
+			{"math", "var", censusLinuxAMD64},
+		},
+	}
 	review.packages = []censusReviewedPackage{
 		{censusRoot, censusAll, []censusSourceReview{
 			{censusEvaluated, censusLocal, "main.go", "initialize item"},
@@ -600,23 +787,30 @@ func censusFixtureExpectation(t *testing.T) censusExpectation {
 		{censusFixtureImporter, censusAll, []censusSourceReview{{censusBlankImporter, censusImport, "source.go", "select a registrar"}}},
 		{censusFixtureARM, censusLinuxARM64, []censusSourceReview{{censusBlankTarget, censusImport, "main.go", "select the ARM64 import"}}},
 	}
+	diagnostics := make(map[string][]censusSealedSites)
 	for i, name := range []string{"linux/amd64", "linux/arm64"} {
 		groups := censusFixtureSites(t, name)
 		target := censusTargetReview{name: name, flag: censusTargets(1 << i)}
+		for _, scope := range []string{censusDistributionScope, censusModuleScope} {
+			target.seals = append(target.seals, censusSealedSites{scope, "", censusSeal(groups[scope], "")})
+		}
 		for _, item := range []struct{ scope, kind string }{
 			{censusRegistrar, "module"}, {censusRoot, "file"}, {censusRoot, "var"},
 			{censusRoot, "embed"}, {censusRoot, "init"}, {censusRoot, "blank"}, {censusRoot, "import"},
-			{censusDistributionScope, ""}, {censusModuleScope, ""},
 		} {
-			target.seals = append(target.seals, censusSealedSites{item.scope, item.kind, censusSeal(groups[item.scope], item.kind)})
+			diagnostics[name] = append(diagnostics[name], censusSealedSites{item.scope, item.kind, censusSeal(groups[item.scope], item.kind)})
 		}
 		review.targets = append(review.targets, target)
 		if i == 0 {
-			review.registrars = []censusRegistrarReview{{censusFixtureRegistry, censusLinuxAMD64 | censusLinuxARM64,
-				"init", "source.go", "fixture table", "fixture registration", censusSameSeal(censusSeal(groups[censusFixtureRegistry], "init"))}}
+			review.registrars = []censusRegistrarReview{
+				{censusFixtureRegistry, censusLinuxAMD64 | censusLinuxARM64, "init",
+					"source.go", "fixture table", "fixture registration", censusSameSeal(censusSeal(groups[censusFixtureRegistry], "init"))},
+				{"math", censusLinuxAMD64, "var", "source.go", "fixture selection", "fixture variable",
+					[4]string{censusSeal(groups["math"], "var")}},
+			}
 		}
 	}
-	return review
+	return review, diagnostics
 }
 
 func TestUpdateInitializerCensusExpectations(t *testing.T) {
@@ -624,30 +818,55 @@ func TestUpdateInitializerCensusExpectations(t *testing.T) {
 	type reviewChange func(*censusExpectation)
 	const host = "linux/amd64"
 	const arm = "linux/arm64"
-	check := func(t *testing.T, target string, editGraph fixtureChange, editReview reviewChange, pkg, rule string) {
+	assertFinding := func(t *testing.T, err error, target, pkg, rule string) {
+		t.Helper()
+		if rule == "" {
+			if err != nil {
+				t.Fatalf("%s: expected acceptance", target)
+			}
+		} else if want := (censusFinding{target, pkg, rule}); err != want {
+			t.Fatalf("expected first finding %s", want)
+		}
+	}
+	exercise := func(t *testing.T, target string, editGraph fixtureChange, editReview reviewChange,
+		verify func(censusExpectation, censusGraph, []censusSealedSites, int)) {
 		t.Helper()
 		fixture, sources := censusReviewFixture(t, target)
-		review := censusFixtureExpectation(t)
+		review, diagnostics := censusFixtureExpectation(t)
 		if err := review.targetSet([]string{host, arm}); err != nil {
 			t.Fatal(err)
 		}
-		if err := review.check(target, censusScanReviewFixture(t, fixture, sources)); err != nil {
+		graph := censusScanReviewFixture(t, fixture, sources)
+		if err := review.check(target, graph); err != nil {
 			t.Fatalf("positive contrast: %v", err)
 		}
+		if err := review.compare(target, graph, diagnostics[target]); err != nil {
+			t.Fatalf("diagnostic positive contrast: %v", err)
+		}
+		originalSites := len(graph.Rows)
 		if editGraph != nil {
 			editGraph(&fixture, sources)
+			graph = censusScanReviewFixture(t, fixture, sources)
 		}
 		if editReview != nil {
 			editReview(&review)
 		}
-		err := review.check(target, censusScanReviewFixture(t, fixture, sources))
-		if rule == "" {
-			if err != nil {
-				t.Fatal(err)
-			}
-		} else if err != (censusFinding{target, pkg, rule}) {
-			t.Fatalf("first finding got %v, want %v", err, censusFinding{target, pkg, rule})
-		}
+		verify(review, graph, diagnostics[target], len(graph.Rows)-originalSites)
+	}
+	check := func(t *testing.T, target string, editGraph fixtureChange, editReview reviewChange, pkg, rule string) {
+		t.Helper()
+		exercise(t, target, editGraph, editReview, func(review censusExpectation, graph censusGraph, diagnostics []censusSealedSites, _ int) {
+			t.Helper()
+			assertFinding(t, review.compare(target, graph, diagnostics), target, pkg, rule)
+			assertFinding(t, review.check(target, graph), target, pkg, rule)
+		})
+	}
+	checkWhole := func(t *testing.T, target string, editGraph fixtureChange, editReview reviewChange, scope, rule string) {
+		t.Helper()
+		exercise(t, target, editGraph, editReview, func(review censusExpectation, graph censusGraph, _ []censusSealedSites, _ int) {
+			t.Helper()
+			assertFinding(t, review.check(target, graph), target, scope, rule)
+		})
 	}
 	t.Run("accepted", func(t *testing.T) {
 		check(t, host, func(f *censusFixture, _ map[string]string) { f.main = strings.ReplaceAll(f.main, "\n", "\r\n") }, nil, "", "")
@@ -666,20 +885,25 @@ func TestUpdateInitializerCensusExpectations(t *testing.T) {
 				t.Fatal("fixture importer must have the blank edge as its only source")
 			}
 		}, "", "")
-		check(t, host, func(f *censusFixture, s map[string]string) {
+		check(t, host, func(_ *censusFixture, s map[string]string) {
 			s[censusFixtureImporter] = strings.Replace(s[censusFixtureImporter], "_ ", "", 1)
 		},
 			nil, censusFixtureImporter, "stale_row")
 	})
 	t.Run("missing", func(t *testing.T) {
-		check(t, host, nil, func(r *censusExpectation) { r.packages = slices.Delete(r.packages, 1, 2) }, censusRegistrar, "missing_row")
+		exercise(t, host, nil, func(r *censusExpectation) { r.packages = slices.Delete(r.packages, 1, 2) },
+			func(review censusExpectation, graph censusGraph, diagnostics []censusSealedSites, _ int) {
+				t.Helper()
+				assertFinding(t, review.compare(host, graph, diagnostics), host, censusRegistrar, "missing_row")
+				assertFinding(t, review.check(host, graph), host, censusModuleScope, "missing_row")
+			})
 	})
 	t.Run("stale", func(t *testing.T) {
 		check(t, host, nil, func(r *censusExpectation) { r.packages[3].targets |= censusLinuxAMD64 }, censusFixtureARM, "stale_row")
 	})
 	t.Run("duplicate", func(t *testing.T) {
 		check(t, host, nil, func(r *censusExpectation) { r.packages = append(r.packages, r.packages[0]) }, censusRoot, "duplicate_row")
-		review := censusFixtureExpectation(t)
+		review, _ := censusFixtureExpectation(t)
 		if err := review.targetSet([]string{host, arm, host}); err != (censusFinding{host, censusDistributionScope, "duplicate_target"}) {
 			t.Fatalf("target coverage: %v", err)
 		}
@@ -689,7 +913,8 @@ func TestUpdateInitializerCensusExpectations(t *testing.T) {
 	})
 	t.Run("no_class", func(t *testing.T) {
 		for _, where := range []struct{ row, source int }{{0, 0}, {0, 1}, {0, 2}, {1, 1}} {
-			path := censusFixtureExpectation(t).packages[where.row].path
+			review, _ := censusFixtureExpectation(t)
+			path := review.packages[where.row].path
 			for _, remove := range []func(*censusSourceReview){
 				func(s *censusSourceReview) { s.effect = 0 },
 				func(s *censusSourceReview) { s.reference = "" },
@@ -717,57 +942,192 @@ func TestUpdateInitializerCensusExpectations(t *testing.T) {
 			s[path] = s[censusRegistrar]
 		}, nil, censusRegistrar, "missing_package")
 	})
-	t.Run("module_change", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) {
+	structural := []struct {
+		name                       string
+		edit                       fixtureChange
+		pkg, invariant             string
+		wholeScope, wholeInvariant string
+	}{
+		{"module_change", func(f *censusFixture, _ map[string]string) {
 			pkg := &f.packages[1]
 			pkg.Module.Version = "v1.0.1"
 			pkg.Module.Dir = filepath.Join(f.input.Cache, censusRegistrar+"@v1.0.1")
 			pkg.Dir = pkg.Module.Dir
-		}, nil, censusRegistrar, "module")
-	})
-	t.Run("file_move", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) { f.packages[0].GoFiles[0] = "moved.go" }, nil, censusRoot, "file")
-	})
-	t.Run("init_added", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) { f.main += "func init() {}\n" }, nil, censusRoot, "init")
-	})
-	t.Run("init_change", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) { f.editMain("func init() {}", "func init() { prepare() }") }, nil, censusRoot, "init")
-	})
-	t.Run("zero_to_initialized", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) { f.editMain("var zero int", "var zero = 0") }, nil, censusRoot, "var")
-	})
-	t.Run("embed_added", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) {
+		}, censusRegistrar, "module", censusModuleScope, "normalized_sites"},
+		{"file_move", func(f *censusFixture, _ map[string]string) { f.packages[0].GoFiles[0] = "moved.go" }, censusRoot, "file", censusModuleScope, "normalized_sites"},
+		{"init_added", func(f *censusFixture, _ map[string]string) { f.main += "func init() {}\n" }, censusRoot, "init", censusModuleScope, "normalized_sites"},
+		{"init_change", func(f *censusFixture, _ map[string]string) { f.editMain("func init() {}", "func init() { prepare() }") }, censusRoot, "init", censusModuleScope, "normalized_sites"},
+		{"zero_to_initialized", func(f *censusFixture, _ map[string]string) { f.editMain("var zero int", "var zero = 0") }, censusRoot, "var", censusModuleScope, "normalized_sites"},
+		{"embed_added", func(f *censusFixture, _ map[string]string) {
 			f.main += "//go:embed extra.txt\nvar extra string\n"
 			pkg := &f.packages[0]
 			pkg.EmbedFiles = append(pkg.EmbedFiles, "extra.txt")
 			pkg.EmbedPatterns = append(pkg.EmbedPatterns, "extra.txt")
-		}, nil, censusRoot, "embed")
-	})
-	t.Run("blank_added", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) { f.editMain("\"math\"", "_ \"math\"") }, nil, censusRoot, "blank")
-	})
-	t.Run("blank_removed", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) { f.editMain("_ \"embed\"", "\"embed\"") }, nil, censusRoot, "blank")
-	})
-	t.Run("remap_change", func(t *testing.T) {
-		check(t, host, func(f *censusFixture, _ map[string]string) {
+		}, censusRoot, "embed", censusModuleScope, "normalized_sites"},
+		{"blank_added", func(f *censusFixture, _ map[string]string) { f.editMain("\"math\"", "_ \"math\"") }, censusRoot, "blank", censusModuleScope, "normalized_sites"},
+		{"blank_removed", func(f *censusFixture, _ map[string]string) { f.editMain("_ \"embed\"", "\"embed\"") }, censusRoot, "blank", censusModuleScope, "normalized_sites"},
+		{"remap_change", func(f *censusFixture, _ map[string]string) {
 			f.editMain("example.com/old", "example.com/legacy")
 			f.packages[0].ImportMap = map[string]string{"example.com/legacy": censusRegistrar}
-		}, nil, censusRoot, "import")
-	})
-	t.Run("registrar_missing", func(t *testing.T) {
-		check(t, host, func(_ *censusFixture, s map[string]string) {
+		}, censusRoot, "import", censusModuleScope, "normalized_sites"},
+		{"registrar_missing", func(_ *censusFixture, s map[string]string) {
 			s[censusFixtureRegistry] = strings.Replace(s[censusFixtureRegistry], censusFixtureRegistered+"\n", "", 1)
-		}, nil, censusFixtureRegistry, "registrar_missing")
-	})
-	t.Run("registrar_changed", func(t *testing.T) {
-		check(t, host, func(_ *censusFixture, s map[string]string) {
+		}, censusFixtureRegistry, "registrar_missing", censusFixtureRegistry, "registrar_missing"},
+		{"registrar_changed", func(_ *censusFixture, s map[string]string) {
 			s[censusFixtureRegistry] = strings.Replace(s[censusFixtureRegistry], censusFixtureRegistered, "func init() {}", 1)
-		}, nil, censusFixtureRegistry, "registrar_changed")
-	})
+		}, censusFixtureRegistry, "registrar_changed", censusFixtureRegistry, "registrar_changed"},
+	}
+	for _, row := range structural {
+		t.Run(row.name, func(t *testing.T) {
+			exercise(t, host, row.edit, nil, func(review censusExpectation, graph censusGraph, diagnostics []censusSealedSites, _ int) {
+				t.Helper()
+				assertFinding(t, review.compare(host, graph, diagnostics), host, row.pkg, row.invariant)
+			})
+		})
+	}
 	t.Run("minor_changed", func(t *testing.T) {
 		check(t, host, func(f *censusFixture, _ map[string]string) { f.input.Minor = "1.28" }, nil, censusDistributionScope, "tool_minor")
+	})
+	t.Run("review_missing", func(t *testing.T) {
+		checkWhole(t, host, nil, func(r *censusExpectation) { r.registrars = r.registrars[1:] },
+			censusFixtureRegistry, "review_missing")
+		checkWhole(t, host, nil, func(r *censusExpectation) { r.requiredRegistrars = nil },
+			censusDistributionScope, "missing_registrar_contract")
+	})
+	t.Run("review_duplicate", func(t *testing.T) {
+		checkWhole(t, host, nil, func(r *censusExpectation) { r.registrars = append(r.registrars, r.registrars[0]) },
+			censusFixtureRegistry, "review_duplicate")
+		checkWhole(t, host, nil, func(r *censusExpectation) {
+			r.requiredRegistrars = append(r.requiredRegistrars, r.requiredRegistrars[0])
+		}, censusFixtureRegistry, "duplicate_registrar_contract")
+	})
+	t.Run("review_narrowed", func(t *testing.T) {
+		for _, target := range []string{host, arm} {
+			checkWhole(t, target, nil, func(r *censusExpectation) { r.registrars[0].targets = censusLinuxAMD64 },
+				censusFixtureRegistry, "review_narrowed")
+		}
+		checkWhole(t, host, nil, func(r *censusExpectation) { r.requiredRegistrars = r.requiredRegistrars[1:] },
+			censusDistributionScope, "missing_registrar_contract")
+	})
+	t.Run("review_coverage", func(t *testing.T) {
+		checkWhole(t, host, nil, func(r *censusExpectation) { r.registrars[1].targets = censusLinuxARM64 },
+			"math", "review_coverage")
+		checkWhole(t, host, nil, func(r *censusExpectation) { r.registrars[1].phase = "init" },
+			"math", "review_phase")
+		checkWhole(t, host, nil, func(r *censusExpectation) {
+			extra := r.registrars[1]
+			extra.path = "embed"
+			r.registrars = append(r.registrars, extra)
+		}, censusDistributionScope, "review_extra")
+		checkWhole(t, host, nil, func(r *censusExpectation) { r.registrars[1].targets |= censusDarwinAMD64 },
+			"math", "unsupported_registrar")
+		for _, erase := range []func(*censusRegistrarReview){
+			func(row *censusRegistrarReview) { row.reference = "" },
+			func(row *censusRegistrarReview) { row.table = "" },
+			func(row *censusRegistrarReview) { row.use = "" },
+		} {
+			checkWhole(t, host, nil, func(r *censusExpectation) { erase(&r.registrars[1]) },
+				"math", "unsupported_registrar")
+		}
+		checkWhole(t, host, nil, func(r *censusExpectation) { r.registrars[0].seals[1] = "" },
+			censusFixtureRegistry, "registrar_signature")
+	})
+	t.Run("seal_missing", func(t *testing.T) {
+		for i, scope := range []string{censusDistributionScope, censusModuleScope} {
+			checkWhole(t, host, nil, func(r *censusExpectation) {
+				r.targets[0].seals = slices.Delete(r.targets[0].seals, i, i+1)
+			}, scope, "seal_missing")
+		}
+	})
+	t.Run("seal_duplicate", func(t *testing.T) {
+		for i, scope := range []string{censusDistributionScope, censusModuleScope} {
+			checkWhole(t, host, nil, func(r *censusExpectation) {
+				r.targets[0].seals = append(r.targets[0].seals, r.targets[0].seals[i])
+			}, scope, "seal_duplicate")
+		}
+	})
+	t.Run("seal_invalid", func(t *testing.T) {
+		for i, scope := range []string{censusDistributionScope, censusModuleScope} {
+			for _, digest := range []string{"", "a", strings.Repeat("g", 24)} {
+				checkWhole(t, host, nil, func(r *censusExpectation) { r.targets[0].seals[i].digest = digest },
+					scope, "seal_digest")
+			}
+			checkWhole(t, host, nil, func(r *censusExpectation) { r.targets[0].seals[i].kind = "init" },
+				scope, "seal_kind")
+			checkWhole(t, host, nil, func(r *censusExpectation) { r.targets[0].seals[i].scope = "embed" },
+				censusDistributionScope, "seal_scope")
+		}
+		checkWhole(t, host, nil, func(r *censusExpectation) {
+			extra := r.targets[0].seals[0]
+			extra.scope = "embed"
+			r.targets[0].seals = append(r.targets[0].seals, extra)
+		}, censusDistributionScope, "seal_scope")
+	})
+	t.Run("target_contract", func(t *testing.T) {
+		checkTargets := func(edit func(*censusExpectation, *[]string), target, rule string) {
+			t.Helper()
+			review := censusInitializerReview
+			review.targets = slices.Clone(review.targets)
+			declared := []string{host, arm, "darwin/amd64", "darwin/arm64"}
+			assertFinding(t, review.targetSet(declared), target, "", "")
+			edit(&review, &declared)
+			assertFinding(t, review.targetSet(declared), target, censusDistributionScope, rule)
+		}
+		checkTargets(func(_ *censusExpectation, declared *[]string) { *declared = (*declared)[:3] },
+			"darwin/arm64", "missing_target")
+		checkTargets(func(r *censusExpectation, _ *[]string) { r.targets = r.targets[:3] },
+			"darwin/arm64", "missing_target_review")
+		checkTargets(func(r *censusExpectation, declared *[]string) {
+			r.targets, *declared = r.targets[:3], (*declared)[:3]
+		}, "darwin/arm64", "missing_target_review")
+		checkTargets(func(r *censusExpectation, _ *[]string) {
+			r.targets[0].flag, r.targets[1].flag = r.targets[1].flag, r.targets[0].flag
+		}, host, "ambiguous_target")
+	})
+	t.Run("production_shape", func(t *testing.T) {
+		for _, target := range []string{host, arm} {
+			checkWhole(t, target, nil, nil, "", "")
+		}
+		for _, row := range structural {
+			exercise(t, host, row.edit, nil, func(review censusExpectation, graph censusGraph, _ []censusSealedSites, delta int) {
+				t.Helper()
+				switch row.name {
+				case "module_change", "file_move", "init_change", "remap_change", "registrar_changed":
+					if delta != 0 {
+						t.Fatalf("%s: expected an equal site count", row.name)
+					}
+				}
+				assertFinding(t, review.check(host, graph), host, row.wholeScope, row.wholeInvariant)
+			})
+		}
+		exercise(t, host, func(_ *censusFixture, s map[string]string) {
+			s["embed"] = strings.Replace(s["embed"], "ordinary = 1", "ordinary = 2", 1)
+		}, nil, func(review censusExpectation, graph censusGraph, _ []censusSealedSites, delta int) {
+			t.Helper()
+			if delta != 0 {
+				t.Fatal("distribution: expected an equal site count")
+			}
+			assertFinding(t, review.check(host, graph), host, censusDistributionScope, "normalized_sites")
+		})
+		exercise(t, host, func(_ *censusFixture, s map[string]string) {
+			s[censusFixtureRegistry] = strings.Replace(s[censusFixtureRegistry], "make(map[string]int)", "make(map[string]int, 1)", 1)
+		}, nil, func(review censusExpectation, graph censusGraph, _ []censusSealedSites, delta int) {
+			t.Helper()
+			if delta != 0 {
+				t.Fatal("distribution: expected an equal site count")
+			}
+			assertFinding(t, review.check(host, graph), host, censusDistributionScope, "normalized_sites")
+		})
+	})
+	t.Run("review_order", func(t *testing.T) {
+		for _, target := range []string{host, arm} {
+			checkWhole(t, target, nil, func(r *censusExpectation) { slices.Reverse(r.registrars) }, "", "")
+			checkWhole(t, target, nil, func(r *censusExpectation) { slices.Reverse(r.requiredRegistrars) }, "", "")
+			checkWhole(t, target, nil, func(r *censusExpectation) {
+				for _, row := range r.targets {
+					slices.Reverse(row.seals)
+				}
+			}, "", "")
+		}
 	})
 }
