@@ -128,6 +128,40 @@ func TestUpdateInitializerCensusTempRoot(t *testing.T) {
 		if err != nil || string(body) != source {
 			t.Fatal("ordinary source under the resolved root could not be read")
 		}
+
+		const outsideFilename = "outside.go"
+		const outsideSource = "package sibling\n"
+		sibling := filepath.Join(parent, "sibling")
+		if err := os.Mkdir(sibling, 0o700); err != nil {
+			t.Fatal("could not create sibling directory")
+		}
+		outsideFile := filepath.Join(sibling, outsideFilename)
+		if err := os.WriteFile(outsideFile, []byte(outsideSource), 0o600); err != nil {
+			t.Fatal("could not create sibling source")
+		}
+		link := filepath.Join(got, "escape")
+		if err := os.Symlink(sibling, link); err != nil {
+			t.Fatal("could not create sibling directory link")
+		}
+		throughLink := filepath.Join(link, outsideFilename)
+		destination, err := filepath.EvalSymlinks(throughLink)
+		if err != nil || destination != outsideFile {
+			t.Fatal("directory link did not resolve to the sibling source")
+		}
+		relative, err := filepath.Rel(root, destination)
+		if err != nil || relative != filepath.Join("..", "sibling", outsideFilename) {
+			t.Fatal("linked source was not outside the physical owned root")
+		}
+		info, err := os.Lstat(destination)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatal("linked destination was not an ordinary source file")
+		}
+		if body, err := os.ReadFile(destination); err != nil || string(body) != outsideSource {
+			t.Fatal("linked destination did not contain the expected source")
+		}
+		if body, err := censusReadSource(throughLink); err != censusFailure("source_read") || body != nil {
+			t.Fatal("source reader did not refuse the sibling directory link")
+		}
 	})
 	t.Run("nested_link", func(t *testing.T) {
 		requireUnixLinks(t)
