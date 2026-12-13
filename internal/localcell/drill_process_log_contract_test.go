@@ -167,6 +167,11 @@ func drillStreamSourceKey(sources map[string]string) string {
 
 func drillStreamWriteKey(body *ast.BlockStmt) string {
 	text := admissionNodeText(body)
+	logClose := strings.Index(text, "s.log.Close()")
+	readerAcquire := strings.Index(text, "s.readerGate <- struct{}{}")
+	if logClose < 0 || readerAcquire < logClose {
+		return "stream_log_close_order"
+	}
 	for _, pin := range [][2]string{
 		{"written, writeErr := s.log.Write(chunk[:requested])", "stream_writer_owner"},
 		{"accepted, failed := drillProcessWriteOutcome(requested, written, writeErr)", "stream_classifier_site"},
@@ -212,6 +217,7 @@ func TestDrillProcessStreamsSourceContract(t *testing.T) {
 		check                         func(map[string]string) string
 	}{
 		{"surface", drillStreamFile, "64 * 1024", "64 * 1024 + 1", "stream_surface:drillProcessLogCap", drillStreamSourceKey},
+		{"log_close_order", drillStreamFile, "result.logCloseFailed = s.log.Close() != nil\n\ts.readerGate <- struct{}{}", "s.readerGate <- struct{}{}\n\tresult.logCloseFailed = s.log.Close() != nil", "stream_log_close_order", drillStreamSourceKey},
 		{"writer_owner", drillStreamFile, write, "write := s.log.Write\n" + strings.Replace(write, "s.log.Write", "write", 1), "stream_writer_owner", drillStreamSourceKey},
 		{"classifier_site", drillStreamFile, classify, "drillProcessWriteOutcome(requested, requested, writeErr)", "stream_classifier_site", drillStreamSourceKey},
 		{"raw_write", drillStreamFile, write, write + "\n_ = written", "stream_raw_write:written", drillStreamSourceKey},

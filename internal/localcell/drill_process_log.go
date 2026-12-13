@@ -78,6 +78,7 @@ func (s *drillProcessStreams) drain() {
 		}
 	}
 
+	result.logCloseFailed = s.log.Close() != nil
 	s.readerGate <- struct{}{}
 	if !s.readerClosed {
 		s.readerCloseFailed = s.reader.Close() != nil
@@ -89,7 +90,6 @@ func (s *drillProcessStreams) drain() {
 	result.readFailed = !result.eof && (!result.cutoff || result.readerCloseFailed || !errors.Is(readErr, os.ErrClosed))
 	<-s.readerGate
 
-	result.logCloseFailed = s.log.Close() != nil
 	s.result = result
 	close(s.done)
 }
