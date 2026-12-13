@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -83,11 +84,71 @@ func TestServiceLaunchdPlistArgumentRoundTrip(t *testing.T) {
 	d := launchdRenderFixture(t)
 	data, err := RenderLaunchdAgentPlist(d)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("launchd plist render failed")
 	}
+	if !slices.Equal(launchdProgramArguments(t, data), append([]string{d.Payload.Host}, d.Payload.Args...)) {
+		t.Fatal("launchd plist arguments did not round-trip")
+	}
+}
+
+func TestServiceLaunchdPlistGenerationInvariant(t *testing.T) {
+	baseline, next := serviceGenerationRenderPair(t, "launchd-agent")
+	want := append([]string{baseline.Payload.Host}, baseline.Payload.Args...)
+	baselinePlist, err := RenderLaunchdAgentPlist(baseline)
+	if err != nil || len(baselinePlist) == 0 {
+		t.Fatal("baseline launchd plist render failed")
+	}
+	nextPlist, err := RenderLaunchdAgentPlist(next)
+	if err != nil || len(nextPlist) == 0 {
+		t.Fatal("alternate launchd plist render failed")
+	}
+	if !bytes.Equal(baselinePlist, nextPlist) {
+		t.Fatal("launchd plist bytes changed with generation")
+	}
+	if !slices.Equal(launchdProgramArguments(t, baselinePlist), want) {
+		t.Fatal("baseline launchd plist arguments changed")
+	}
+	if !slices.Equal(launchdProgramArguments(t, nextPlist), want) {
+		t.Fatal("alternate launchd plist arguments changed")
+	}
+}
+
+func serviceGenerationRenderPair(t *testing.T, adapter string) (ServiceDescriptor, ServiceDescriptor) {
+	t.Helper()
+	const owner = "1001"
+	baseline := launchdRenderFixture(t)
+	baseline.Adapter = adapter
+	baseline.Revision = 1
+	baseline.DesiredState = "running"
+	baseline.ResourceProfile = "unconfigured"
+
+	next := baseline
+	next.Payload.Args = slices.Clone(baseline.Payload.Args)
+	next.Payload.Generation = "generation-next"
+	if err := validateServiceDescriptorOwner(baseline, owner); err != nil {
+		t.Fatal("baseline generation descriptor failed owner validation")
+	}
+	if err := validateServiceDescriptorOwner(next, owner); err != nil {
+		t.Fatal("alternate generation descriptor failed owner validation")
+	}
+	if baseline.Payload.Generation == next.Payload.Generation {
+		t.Fatal("generation descriptors have the same generation")
+	}
+	restored := next
+	restored.Payload.Generation = baseline.Payload.Generation
+	if !reflect.DeepEqual(baseline, restored) {
+		t.Fatal("generation descriptors differ outside generation")
+	}
+	return baseline, next
+}
+
+func launchdProgramArguments(t *testing.T, data []byte) []string {
+	t.Helper()
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	var got []string
 	found := false
+	seenRoot := false
+	depth := 0
 	for {
 		token, err := decoder.Token()
 		if errors.Is(err, io.EOF) {
@@ -96,8 +157,26 @@ func TestServiceLaunchdPlistArgumentRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal("rendered plist is not valid XML")
 		}
+		switch value := token.(type) {
+		case xml.EndElement:
+			depth--
+		case xml.CharData:
+			if depth == 0 && len(bytes.TrimSpace(value)) != 0 {
+				t.Fatal("launchd plist contains text outside its root")
+			}
+		}
 		start, ok := token.(xml.StartElement)
-		if !ok || start.Name.Local != "key" {
+		if !ok {
+			continue
+		}
+		if depth == 0 {
+			if seenRoot || start.Name.Local != "plist" {
+				t.Fatal("launchd plist has an invalid root")
+			}
+			seenRoot = true
+		}
+		if start.Name.Local != "key" {
+			depth++
 			continue
 		}
 		var key string
@@ -113,16 +192,33 @@ func TestServiceLaunchdPlistArgumentRoundTrip(t *testing.T) {
 		found = true
 		var array struct {
 			XMLName xml.Name `xml:"array"`
-			Strings []string `xml:"string"`
+			Text    string   `xml:",chardata"`
+			Entries []struct {
+				XMLName  xml.Name
+				Text     string     `xml:",chardata"`
+				Children []struct{} `xml:",any"`
+			} `xml:",any"`
 		}
 		if err := decoder.Decode(&array); err != nil {
 			t.Fatal("ProgramArguments is not a string array")
 		}
-		got = array.Strings
+		if strings.TrimSpace(array.Text) != "" {
+			t.Fatal("launchd plist ProgramArguments contains text outside strings")
+		}
+		for _, entry := range array.Entries {
+			if entry.XMLName.Local != "string" || len(entry.Children) != 0 {
+				t.Fatal("launchd plist ProgramArguments contains a non-string entry")
+			}
+			got = append(got, entry.Text)
+		}
 	}
-	if !found || !slices.Equal(got, append([]string{d.Payload.Host}, d.Payload.Args...)) {
-		t.Fatal("ProgramArguments failed byte-exact XML round trip")
+	if depth != 0 {
+		t.Fatal("launchd plist has an unclosed element")
 	}
+	if !found {
+		t.Fatal("launchd plist has no ProgramArguments")
+	}
+	return got
 }
 
 func TestServiceLaunchdPlistValidation(t *testing.T) {

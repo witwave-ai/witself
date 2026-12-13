@@ -3,6 +3,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -405,6 +406,24 @@ func TestServiceSystemdUnitArgumentEscaping(t *testing.T) {
 	d.Payload.Args = append(d.Payload.Args, "bad\nExecStart=foreign")
 	if _, err := RenderSystemdUserUnit(d); !errors.Is(err, ErrServiceOwnershipConflict) {
 		t.Fatal("newline injection accepted")
+	}
+}
+
+func TestServiceSystemdUnitGenerationInvariant(t *testing.T) {
+	baseline, next := serviceGenerationRenderPair(t, "systemd-user")
+	baselineUnit, err := RenderSystemdUserUnit(baseline)
+	if err != nil || len(baselineUnit) == 0 {
+		t.Fatal("baseline systemd unit render failed")
+	}
+	nextUnit, err := RenderSystemdUserUnit(next)
+	if err != nil || len(nextUnit) == 0 {
+		t.Fatal("alternate systemd unit render failed")
+	}
+	if !bytes.Equal(baselineUnit, nextUnit) {
+		t.Fatal("systemd unit bytes changed with generation")
+	}
+	if reflect.DeepEqual(windowsTaskImmutable(baseline), windowsTaskImmutable(next)) {
+		t.Fatal("immutable descriptor comparison missed the generation change")
 	}
 }
 
