@@ -99,6 +99,7 @@ type censusTargetReview struct {
 
 type censusExpectation struct {
 	minor, startup     string
+	toolchain          string
 	requiredTargets    censusTargets
 	requiredRegistrars []censusRegistrarMembership
 	targets            []censusTargetReview
@@ -585,6 +586,7 @@ var censusRegistrarReviews = []censusRegistrarReview{
 	{"crypto/sha256", censusAll, "init", "sha256.go:16 via crypto.RegisterHash", "crypto hash constructors", "Populates SHA-224 and SHA-256 for crypto.Hash lookup in signing, X.509 and TLS.", censusSameSeal("0f7069686a727b71b7f4fd9a")},
 	{"crypto/sha3", censusAll, "init", "sha3.go:16 via crypto.RegisterHash", "crypto hash constructors", "Supplies SHA-3 family entries in the same hash table.", censusSameSeal("c5fef1a60cc72fb8854c0456")},
 	{"crypto/sha512", censusAll, "init", "sha512.go:20 via crypto.RegisterHash", "crypto hash constructors", "Supplies SHA-384 and SHA-512 variants for crypto.Hash lookup in X.509 and TLS.", censusSameSeal("6178034a2c7cf573916d8008")},
+	{"crypto/tls", censusAll, "var", "policy.go:22 kexPolicy and policy.go:23 authPolicy", "shared internal/godebug settings cache", "Reads the tlskex and tlsauth process settings during inherent package startup. A lookup miss can first insert the setting into the shared cache. TLS uses the settings to select allowed key exchange and authentication policies.", censusSameSeal("5743e8ec423c4d425b472552")},
 	{"database/sql", censusAll, "var", "sql.go:49", "SQL driver registry", "Allocates the registry before pgx sql.Register. The migration functions later use sql.Open.", censusSameSeal("92ad6d2934264b7622bc0bdd")},
 	{"encoding/json", censusAll, "init", "v2_inject.go:22", "JSON compatibility hooks", "Supplies number and error adapters for the JSON serialization paths.", censusSameSeal("19d82ce3944453b306090475")},
 	{"encoding/json/v2", censusAll, "init", "options.go:274", "JSON option callbacks", "Supplies compatibility option callbacks to common JSON option processing.", censusSameSeal("083f19b8e41c5276cec3ddfa")},
@@ -599,7 +601,7 @@ var censusRegistrarReviews = []censusRegistrarReview{
 
 // This membership contract comes from the reviewed registrar decisions.
 // Annotation evidence and signatures are maintained in censusRegistrarReviews.
-var censusRequiredRegistrars = [22]censusRegistrarMembership{
+var censusRequiredRegistrars = [23]censusRegistrarMembership{
 	{"archive/tar", "init", censusAll},
 	{"crypto/internal/fips140/aes", "init", censusAll},
 	{"crypto/internal/fips140/aes/gcm", "init", censusAll},
@@ -612,6 +614,7 @@ var censusRequiredRegistrars = [22]censusRegistrarMembership{
 	{"crypto/sha256", "init", censusAll},
 	{"crypto/sha3", "init", censusAll},
 	{"crypto/sha512", "init", censusAll},
+	{"crypto/tls", "var", censusAll},
 	{"database/sql", "var", censusAll},
 	{"encoding/json", "init", censusAll},
 	{"encoding/json/v2", "init", censusAll},
@@ -626,14 +629,15 @@ var censusRequiredRegistrars = [22]censusRegistrarMembership{
 
 var censusInitializerReview = censusExpectation{
 	minor:              "1.27",
+	toolchain:          "go1.27.5",
 	startup:            "Go runtime startup is inherent. The launcher must provide a closed environment and private sinks.",
 	requiredTargets:    censusAll,
 	requiredRegistrars: censusRequiredRegistrars[:],
 	targets: []censusTargetReview{
-		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "afdcbfa664f125accac464df"}, {censusModuleScope, "", "b6aea96a17614dbdbf455c20"}}},
-		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "3dd884a3c8d0cd2e86006ea9"}, {censusModuleScope, "", "2f19d5d4adcf31205800965d"}}},
-		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "04e009245a9d3197011eba5f"}, {censusModuleScope, "", "ef57601debe9aad049bdf4b0"}}},
-		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "4532aef00ab6bcd6e08390e8"}, {censusModuleScope, "", "7387102c734047946716febe"}}},
+		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "b6aea96a17614dbdbf455c20"}}},
+		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "2f19d5d4adcf31205800965d"}}},
+		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "ef57601debe9aad049bdf4b0"}}},
+		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "7387102c734047946716febe"}}},
 	},
 	packages:   censusPackageReviews,
 	registrars: censusRegistrarReviews,
@@ -811,6 +815,130 @@ func censusFixtureExpectation(t *testing.T) (censusExpectation, map[string][]cen
 		}
 	}
 	return review, diagnostics
+}
+
+func TestUpdateInitializerCensusToolchain(t *testing.T) {
+	repo, err := censusCheckoutRoot("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := censusCheckoutToolchain(repo); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("checkout go.mod toolchain pin matches the distribution review")
+
+	pinned := censusInitializerReview.toolchain
+	const oldVersion = "go1.27.4"
+	module := "module example.com/toolchain\n\ngo " + strings.TrimPrefix(pinned, "go") + "\n"
+	pin := "toolchain " + pinned + "\n"
+	checkPin := func(t *testing.T, body, want string) {
+		t.Helper()
+		err := censusCheckToolchainPin([]byte(body))
+		if want == "" {
+			if err != nil {
+				t.Fatalf("valid toolchain pin: %v", err)
+			}
+		} else if err == nil || err.Error() != want {
+			t.Fatalf("toolchain pin check = %v, want %s", err, want)
+		}
+	}
+
+	t.Run("running_version", func(t *testing.T) {
+		const host = "linux/amd64"
+		commandOutput := func(running, platform string) string {
+			return "go version " + running + " " + platform + "\n"
+		}
+		check := func(output, compiler, want string) {
+			t.Helper()
+			command := func(args ...string) ([]byte, error) {
+				if !slices.Equal(args, []string{"version"}) {
+					t.Fatalf("tool identity used a command other than version: %d arguments", len(args))
+				}
+				return []byte(output), nil
+			}
+			minor, err := censusTool(command, compiler, host)
+			if want == "" {
+				if err != nil || minor != censusInitializerReview.minor {
+					t.Fatalf("valid running tool = minor %q, error %v", minor, err)
+				}
+			} else if minor != "" || err == nil || err.Error() != want {
+				t.Fatalf("running tool check = minor %q, error %v, want %s", minor, err, want)
+			}
+		}
+		check(commandOutput(pinned, host), pinned, "")
+		wrongVersion := "tool_running_version: running Go command is " + oldVersion +
+			", distribution review requires " + pinned + "; run under the pinned toolchain"
+		check(commandOutput(oldVersion, host), oldVersion, wrongVersion)
+		check(commandOutput(oldVersion, host), pinned, wrongVersion)
+		check(commandOutput(pinned, host), oldVersion, "tool_identity")
+		check(commandOutput(pinned, "linux/arm64"), pinned, "tool_identity")
+		check(commandOutput(pinned, host)+"extra\n", pinned, "tool_identity")
+	})
+	t.Run("pin_version", func(t *testing.T) {
+		checkPin(t, module+pin, "")
+		checkPin(t, module+strings.TrimSuffix(pin, "\n")+" // toolchain "+oldVersion+"\n", "")
+		checkPin(t, module+"toolchain "+oldVersion+"\n",
+			"toolchain_pin_version: go.mod pins "+oldVersion+", distribution review requires "+pinned)
+		checkPin(t, module+"toolchain go1.27\n", "toolchain_pin_invalid: expected one exact Go release in go.mod")
+		checkPin(t, module+"toolchain "+pinned+" extra\n", "toolchain_pin_invalid: expected one exact Go release in go.mod")
+		checkPin(t, module+pin+pin, "toolchain_pin_ambiguous: repeated toolchain directive in go.mod")
+	})
+	t.Run("missing_pin", func(t *testing.T) {
+		checkPin(t, module+pin, "")
+		const missing = "toolchain_pin_missing: no toolchain directive in go.mod"
+		checkPin(t, module, missing)
+		checkPin(t, module+"// "+pin, missing)
+		checkPin(t, module+"require (\n\t"+pin+")\n", missing)
+	})
+	t.Run("seal_changed", func(t *testing.T) {
+		const affected = "linux/amd64"
+		const oldSeal = "afdcbfa664f125accac464df"
+		review := censusInitializerReview
+		review.targets = slices.Clone(review.targets)
+		i := slices.IndexFunc(review.targets, func(row censusTargetReview) bool { return row.name == affected })
+		if i < 0 {
+			t.Fatalf("no review row for %s", affected)
+		}
+		row := &review.targets[i]
+		row.seals = slices.Clone(row.seals)
+		j := slices.IndexFunc(row.seals, func(seal censusSealedSites) bool { return seal.scope == censusDistributionScope })
+		if j < 0 || !censusValidSeal(oldSeal) || oldSeal == row.seals[j].digest {
+			t.Fatalf("wrong replacement digest for %s %s", affected, censusDistributionScope)
+		}
+		row.seals[j].digest = oldSeal
+		if err := review.targetSet(censusReleaseTargets[:]); err != nil {
+			t.Fatal(err)
+		}
+		selection := newCensusSelection(t)
+		for _, target := range censusReleaseTargets {
+			graph := selection.scan(t, target)
+			if err := censusInitializerReview.check(target, graph); err != nil {
+				t.Fatalf("intact production review: %v", err)
+			}
+			var want error
+			if target == affected {
+				want = censusFinding{target, censusDistributionScope, "normalized_sites"}
+			}
+			if err := review.check(target, graph); err != want {
+				t.Fatalf("mixed distribution seals for %s: got %v, want %v", target, err, want)
+			}
+		}
+	})
+	t.Run("target_missing", func(t *testing.T) {
+		review := censusInitializerReview
+		targets := slices.Clone(censusReleaseTargets[:])
+		if err := review.targetSet(targets); err != nil {
+			t.Fatalf("intact production targets: %v", err)
+		}
+		const omitted = "linux/arm64"
+		i := slices.Index(targets, omitted)
+		if i < 0 {
+			t.Fatalf("intact target list lacks %s", omitted)
+		}
+		if got, want := review.targetSet(slices.Delete(targets, i, i+1)), (censusFinding{omitted, censusDistributionScope, "missing_target"}); got != want {
+			t.Fatalf("omitted production target: got %v, want %v", got, want)
+		}
+	})
 }
 
 func TestUpdateInitializerCensusExpectations(t *testing.T) {
@@ -1085,6 +1213,38 @@ func TestUpdateInitializerCensusExpectations(t *testing.T) {
 		}, host, "ambiguous_target")
 	})
 	t.Run("production_shape", func(t *testing.T) {
+		const tlsPackage = "crypto/tls"
+		wantMember := censusRegistrarMembership{tlsPackage, "var", censusAll}
+		members := 0
+		for _, member := range censusInitializerReview.requiredRegistrars {
+			if member.path == tlsPackage {
+				members++
+				if member != wantMember {
+					t.Fatalf("TLS required registrar = %+v, want %+v", member, wantMember)
+				}
+			}
+		}
+		if members != 1 {
+			t.Fatalf("TLS required registrar path occurs %d times, want 1", members)
+		}
+
+		selection := newCensusSelection(t)
+		for _, target := range censusReleaseTargets {
+			graph := selection.scan(t, target)
+			review := censusInitializerReview
+			review.registrars = slices.Clone(review.registrars)
+			assertFinding(t, review.check(target, graph), target, "", "")
+			i := slices.IndexFunc(review.registrars, func(row censusRegistrarReview) bool { return row.path == tlsPackage })
+			if i < 0 {
+				t.Fatalf("intact %s review lacks TLS annotation", target)
+			}
+			annotation := review.registrars[i]
+			review.registrars = slices.Delete(review.registrars, i, i+1)
+			assertFinding(t, review.check(target, graph), target, tlsPackage, "review_missing")
+			review.registrars = slices.Insert(review.registrars, i, annotation)
+			assertFinding(t, review.check(target, graph), target, "", "")
+		}
+
 		for _, target := range []string{host, arm} {
 			checkWhole(t, target, nil, nil, "", "")
 		}

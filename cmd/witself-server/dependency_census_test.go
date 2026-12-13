@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/build"
+	"go/version"
 	"io"
 	"io/fs"
 	"os"
@@ -52,17 +54,69 @@ func censusCommand(t *testing.T, tree, executable, repo, target string) censusGo
 
 var censusVersion = regexp.MustCompile(`^go([1-9][0-9]*\.(0|[1-9][0-9]*))(\.(0|[1-9][0-9]*))?$`)
 
+func censusCheckoutToolchain(repo string) error {
+	manifest, err := os.ReadFile(filepath.Join(repo, "go.mod"))
+	if err != nil {
+		return censusFailure("toolchain_pin_read: could not read checkout go.mod")
+	}
+	return censusCheckToolchainPin(manifest)
+}
+
+func censusCheckToolchainPin(manifest []byte) error {
+	var directive []string
+	inBlock := false
+	for line := range strings.SplitSeq(string(manifest), "\n") {
+		line, _, _ = strings.Cut(line, "//")
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if inBlock {
+			inBlock = len(fields) != 1 || fields[0] != ")"
+			continue
+		}
+		if fields[0] == "toolchain" {
+			if directive != nil {
+				return censusFailure("toolchain_pin_ambiguous: repeated toolchain directive in go.mod")
+			}
+			directive = fields
+		}
+		inBlock = fields[len(fields)-1] == "("
+	}
+	if directive == nil {
+		return censusFailure("toolchain_pin_missing: no toolchain directive in go.mod")
+	}
+	if len(directive) != 2 {
+		return censusFailure("toolchain_pin_invalid: expected one exact Go release in go.mod")
+	}
+	match := censusVersion.FindStringSubmatch(directive[1])
+	if match == nil || match[3] == "" {
+		return censusFailure("toolchain_pin_invalid: expected one exact Go release in go.mod")
+	}
+	if reviewed := censusInitializerReview.toolchain; directive[1] != reviewed {
+		return fmt.Errorf("toolchain_pin_version: go.mod pins %s, distribution review requires %s", directive[1], reviewed)
+	}
+	return nil
+}
+
 func censusTool(goCommand censusGo, compiler, host string) (string, error) {
 	out, err := goCommand("version")
 	if err != nil {
 		return "", censusFailure("NOT RUN: missing_tool")
 	}
-	if fields := strings.Fields(string(out)); len(fields) == 4 && fields[0] == "go" && fields[1] == "version" && fields[2] == compiler && fields[3] == host {
-		if match := censusVersion.FindStringSubmatch(compiler); match != nil {
-			return match[1], nil
-		}
+	fields := strings.Fields(string(out))
+	if len(fields) != 4 || fields[0] != "go" || fields[1] != "version" || !version.IsValid(fields[2]) {
+		return "", censusFailure("tool_identity")
 	}
-	return "", censusFailure("tool_identity")
+	running := fields[2]
+	if reviewed := censusInitializerReview.toolchain; running != reviewed {
+		return "", fmt.Errorf("tool_running_version: running Go command is %s, distribution review requires %s; run under the pinned toolchain", running, reviewed)
+	}
+	match := censusVersion.FindStringSubmatch(compiler)
+	if running != compiler || fields[3] != host || match == nil {
+		return "", censusFailure("tool_identity")
+	}
+	return match[1], nil
 }
 
 type censusModule struct {
@@ -229,13 +283,23 @@ func censusResolveDirectory(absolute string) string {
 	return resolved
 }
 
-func TestUpdateInitializerCensusSelection(t *testing.T) {
+var censusReleaseTargets = [...]string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"}
+
+type censusSelection struct {
+	tree, executable, repo, goroot, host string
+}
+
+func newCensusSelection(t *testing.T) censusSelection {
+	t.Helper()
 	tree, err := censusTempRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	repo, err := censusCheckoutRoot("../..")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := censusCheckoutToolchain(repo); err != nil {
 		t.Fatal(err)
 	}
 	executable, err := exec.LookPath("go")
@@ -258,35 +322,50 @@ func TestUpdateInitializerCensusSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("tool=%s minor=%s archive_files=%d archive_bytes=%d", runtime.Version(), minor, files, bytes)
-	targets := []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"}
-	if err := censusInitializerReview.targetSet(targets); err != nil {
+	return censusSelection{tree: tree, executable: executable, repo: repo, goroot: goroot, host: host}
+}
+
+func (selection censusSelection) scan(t *testing.T, target string) censusGraph {
+	t.Helper()
+	start := time.Now()
+	goCommand := censusCommand(t, selection.tree, selection.executable, selection.repo, target)
+	minor, err := censusTool(goCommand, runtime.Version(), selection.host)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range targets {
+	packages, err := censusList(goCommand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := censusInputs{censusRoot, selection.repo, selection.goroot, filepath.Join(selection.tree, "modules"), target, minor}
+	graph, err := censusScan(input, packages, censusReadSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := make(map[string]int)
+	for site := range graph.Rows {
+		counts[site.Kind]++
+	}
+	t.Logf("packages=%d module_packages=%d files=%d roots=%d edges=%d blank_edges=%d elapsed=%s", len(packages),
+		counts["module"], counts["file"], counts["init"]+counts["var"]+counts["embed"],
+		counts["import"], counts["blank"], time.Since(start).Round(time.Millisecond))
+	return graph
+}
+
+func TestUpdateInitializerCensusSelection(t *testing.T) {
+	selection := newCensusSelection(t)
+	if err := censusInitializerReview.targetSet(censusReleaseTargets[:]); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range censusReleaseTargets {
 		t.Run(target, func(t *testing.T) {
-			start := time.Now()
-			packages, err := censusList(censusCommand(t, tree, executable, repo, target))
-			if err != nil {
+			if err := censusInitializerReview.check(target, selection.scan(t, target)); err != nil {
 				t.Fatal(err)
 			}
-			graph, err := censusScan(censusInputs{censusRoot, repo, goroot, filepath.Join(tree, "modules"), target, minor}, packages, censusReadSource)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := censusInitializerReview.check(target, graph); err != nil {
-				t.Fatal(err)
-			}
-			counts := make(map[string]int)
-			for site := range graph.Rows {
-				counts[site.Kind]++
-			}
-			t.Logf("packages=%d module_packages=%d files=%d roots=%d edges=%d blank_edges=%d elapsed=%s", len(packages),
-				counts["module"], counts["file"], counts["init"]+counts["var"]+counts["embed"],
-				counts["import"], counts["blank"], time.Since(start).Round(time.Millisecond))
 		})
 	}
 	var temporaryBytes int64
-	if err := filepath.Walk(tree, func(_ string, info fs.FileInfo, err error) error {
+	if err := filepath.Walk(selection.tree, func(_ string, info fs.FileInfo, err error) error {
 		if err == nil && info.Mode().IsRegular() {
 			temporaryBytes += info.Size()
 		}
