@@ -245,6 +245,9 @@ drill_process_admission.go
 	import context os path/filepath runtime slices strings
 	(*Cell).admitDrillProcess (*Cell).drillSourceCold (*Cell).drillSourceIntent (*Cell).drillSourceLockHeld (*Cell).verifyClone (*drillPortGuard).release x2 drillLaunchArgs drillPlatformProcessPath drillStartupRefusal x10
 	(*drillProcessPlan).close (*drillPortGuard).release
+drill_process_log.go
+	import context errors io os sync
+	(*drillProcessStreams).drain (*os.File).Write
 drill_process_record.go
 	import context encoding/json
 	(*Cell).publishDrillProcessRecord (*os.File).Write (*os.Root).Open (*os.Root).Rename drillProduceArm drillProduceLaunch drillProduceStop
