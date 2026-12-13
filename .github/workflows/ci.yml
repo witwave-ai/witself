@@ -181,7 +181,7 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
-    # Keep headroom around the 45-minute per-package limit.
+    # Keep headroom around the 60-minute per-package limit.
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -204,15 +204,15 @@ jobs:
       - name: Test Go JSON result checker
         shell: pwsh
         run: node --test scripts/ci-go-test-json-check.test.mjs
-      # The limit is per package. The Local Cell package has taken 15 to 27
-      # minutes on this runner, and a slow runner reached the former limit of
-      # 30 with every finished test passing.
+      # Across 44 final attempts on default-branch pushes (Dec 3 to 12, 2026),
+      # Windows package test step times were 1623.5 s median, 2038 s nearest-rank
+      # p90, and 2261 s maximum. Individual package times were unavailable.
       - name: Test Local Cell packages and require complete results
         shell: pwsh
         run: |
           $goExit = 1
           & {
-            go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=45m
+            go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=60m
             $script:goExit = $LASTEXITCODE
           } | node scripts/ci-go-test-json-check.mjs
           $parserExit = $LASTEXITCODE
