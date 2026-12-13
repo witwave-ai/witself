@@ -2346,3 +2346,127 @@ func DisposableCluster(t testing.TB) {
       output: `package ${packages[0]} pass=0 skip=0 fail=1\nfail ${packages[0]} ${principalTest}\nwhy ${packages[0]} ${principalTest} :: (unclassified)\n`});
   });
 });
+
+const restartPackage = 'github.com/witwave-ai/witself/cmd/witself-server';
+const restartTest = 'TestStandaloneDataProcessRestart';
+const restartChildren = ['transcript-fact', 'memory-delete', 'narrowed-visibility'].map(child => `${restartTest}/${child}`);
+const restartReceipt = "restart owner receipt: two authenticated generations, two acknowledged exits, transcript/fact/memory continuity and store counts";
+
+function restartEvents(location = 96, newline = '\n') {
+  return [
+    event('start', restartPackage),
+    event('run', restartPackage, restartTest),
+    ...restartChildren.flatMap(child => [
+      event('run', restartPackage, child),
+      event('output', restartPackage, child, {Output: `=== RUN   ${child}${newline}`}),
+      event('pass', restartPackage, child),
+    ]),
+    event('output', restartPackage, restartTest, {Output: `    standalone_data_restart_test.go:${location}: ${restartReceipt}${newline}`}),
+    event('pass', restartPackage, restartTest),
+    event('pass', restartPackage),
+  ];
+}
+
+function restartReceiptIndex(events) {
+  return events.findIndex(record => record.Action === 'output' && record.Test === restartTest);
+}
+
+function assertRestartResult(input, reason = null, args = ['--standalone-restart']) {
+  const result = spawnSync(process.execPath, [script, ...args], {input, encoding: 'utf8', timeout: 10000});
+  assert.equal(result.status, reason === null ? 0 : 1, reason ?? 'complete restart proof');
+  assert(result.stderr === '', 'standalone checker must keep stderr private');
+  const expected = reason === null ? 'PASS: standalone restart proof\n' : `FAIL: standalone restart proof (${reason})\n`;
+  assert(result.stdout === expected, reason ?? 'fixed standalone success summary');
+}
+
+function assertRestartRejections(cases) {
+  const baseline = restartEvents();
+  for (const [reason, change] of cases) {
+    assertRestartResult(stream(baseline));
+    const fixture = structuredClone(baseline);
+    const changedInput = change(fixture, restartReceiptIndex(fixture));
+    assertRestartResult(changedInput ?? stream(fixture), reason);
+    assertRestartResult(stream(baseline));
+  }
+}
+
+test('standalone restart accepts the complete receipt across line endings and source moves', () => {
+  assertRestartResult(stream(restartEvents()));
+  assertRestartResult(stream(restartEvents(204)));
+  assertRestartResult(stream(restartEvents(381, '\r\n')).replaceAll('\n', '\r\n'));
+  const build = {Action: 'build-output', ImportPath: restartPackage, Output: 'synthetic build notice\n'};
+  assertRestartResult(stream([build, ...restartEvents()]));
+});
+
+test('standalone restart rejects missing duplicate early and foreign receipts', () => {
+  assertRestartRejections([
+    ['missing receipt', (events, receipt) => { events.splice(receipt, 1); }],
+    ['duplicate receipt', (events, receipt) => { events.splice(receipt, 0, {...events[receipt]}); }],
+    ['early receipt', (events, receipt) => { events.splice(2, 0, ...events.splice(receipt, 1)); }],
+    ['early receipt', (events, receipt) => { events.splice(receipt - 1, 0, ...events.splice(receipt, 1)); }],
+    ['misplaced receipt', (events, receipt) => { delete events[receipt].Test; }],
+    ['misplaced receipt', (events, receipt) => { events[receipt].Test = restartChildren[0]; }],
+    ['misplaced receipt', (events, receipt) => { events.splice(receipt + 1, 0, ...events.splice(receipt, 1)); }],
+    ['unexpected test', (events, receipt) => { events[receipt].Test = 'TestSibling'; }],
+    ['unexpected package', (events, receipt) => { events[receipt].Package = packages[0]; }],
+    ['malformed receipt', (events, receipt) => { events[receipt].Output = `${restartReceipt}\n`; }],
+    ['malformed receipt', (events, receipt) => { events[receipt].Output = events[receipt].Output.replace(restartReceipt, `prefix ${restartReceipt}`); }],
+    ['malformed receipt', (events, receipt) => { events[receipt].Output = events[receipt].Output.replace(restartReceipt, `${restartReceipt} suffix`); }],
+    ['malformed receipt', (events, receipt) => { events[receipt].Output += 'second line\n'; }],
+    ['malformed receipt', (events, receipt) => { events[receipt].Output = events[receipt].Output.replace('standalone_data_restart_test.go', 'unrelated_test.go'); }],
+  ]);
+});
+
+test('standalone restart rejects incomplete failed skipped and extra lifecycles', () => {
+  const rejectedTerminals = [
+    ['fail', 'test failed'],
+    ['skip', 'test skipped'],
+  ].flatMap(([action, reason]) => [4, -2, -1].map(index => [reason, events => { events.at(index).Action = action; }]));
+  assertRestartRejections([
+    ['incomplete lifecycle', events => { events.pop(); }],
+    ['invalid stream', events => stream(events).slice(0, -1)],
+    ['invalid stream', events => stream(events) + '{'],
+    ['invalid stream', events => stream(events) + 'null\n'],
+    ['invalid stream', events => stream(events) + '{' + '\n'],
+    ['invalid stream', events => { delete events[3].Output; }],
+    ['build failed', events => { events.unshift({Action: 'build-fail', ImportPath: restartPackage}); }],
+    ...rejectedTerminals,
+    ['unexpected lifecycle', events => { events.splice(0, 1); }],
+    ['unexpected lifecycle', events => { events.splice(1, 1); }],
+    ['unexpected lifecycle', events => { events.splice(1, 0, {...events[0]}); }],
+    ['unexpected lifecycle', events => { events.splice(2, 0, {...events[1]}); }],
+    ['unexpected lifecycle', events => { events.splice(4, 1); }],
+    ['unexpected lifecycle', events => { [events[2], events[4]] = [events[4], events[2]]; }],
+    ['unexpected lifecycle', events => { events.splice(5, 0, {...events[2]}); }],
+    ['unexpected lifecycle', events => { events.splice(5, 0, {...events[4]}); }],
+    ['unexpected lifecycle', events => { [events[events.length - 1], events[events.length - 2]] = events.slice(-2); }],
+    ['unexpected lifecycle', events => { events.push({...events.at(-1)}); }],
+    ['unexpected test', events => { events[2].Test = `${restartTest}/extra`; }],
+    ['unexpected package', events => { events.unshift(event('start', packages[0])); }],
+  ]);
+});
+
+test('standalone restart preserves existing modes and suppresses raw diagnostics', () => {
+  assertFixture(script, {input: stream(passing), output: summary(), status: 0});
+  assertFixture(script, {args: serviceReceiptArgs, status: 0,
+    input: stream(serviceReceiptEvents(serviceReceipts.map(line => `${line}\n`))),
+    output: serviceReceiptSummary(serviceReceipts)});
+  assertRestartRejections([
+    ['invalid stream', events => 'private synthetic compiler detail\n' + stream(events)],
+    ['unexpected package', events => { events[0].Package = 'private-synthetic-foreign-package'; }],
+    ['unexpected test', events => { events[1].Test = 'TestPrivateSyntheticInput'; }],
+    ['test failed', events => { events.at(-1).Action = 'fail'; events.at(-1).Output = 'private synthetic diagnostic'; }],
+  ]);
+
+  const input = stream(restartEvents());
+  for (const flag of ['--diagnose', '--manager-required', '--package', '--require', '--standalone-restart']) {
+    assertRestartResult(input);
+    const argument = flag === '--package' ? [packages[0]] : flag === '--require' ? [restartTest] : [];
+    const result = spawnSync(process.execPath, [script, '--standalone-restart', flag, ...argument],
+      {input, encoding: 'utf8', timeout: 10000});
+    assert.equal(result.status, 1, 'standalone mode must reject combined and repeated flags');
+    assert(result.stdout === '' && result.stderr === 'FAIL: invalid Go test checker arguments\n' && !result.stderr.includes(restartReceipt),
+      'standalone argument failure must keep input private');
+    assertRestartResult(input);
+  }
+});
