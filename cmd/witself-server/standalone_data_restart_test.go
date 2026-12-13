@@ -477,8 +477,7 @@ func (f standaloneRestartFixture) verifyMemories(ctx context.Context, t *testing
 
 func standaloneMemoryRefused(t *testing.T, err error, message, failure string) {
 	t.Helper()
-	var apiErr *client.APIError
-	if !errors.Is(err, client.ErrConflict) || !errors.As(err, &apiErr) || apiErr.Message != message {
+	if !matchesStandaloneRestartConflict(err, message) {
 		t.Fatal(failure)
 	}
 }
