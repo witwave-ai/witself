@@ -53,6 +53,7 @@ func TestStandaloneDataProcessRestart(t *testing.T) {
 	first := f.start(ctx, t)
 	transcript, facts := f.writeTranscriptFacts(ctx, t, first.api)
 	memories := f.writeMemories(ctx, t, first.api, transcript)
+	f.verifyNarrowedVisibility(ctx, t, first.api, transcript.TranscriptID, standaloneVisibilityFirst)
 
 	state, err := first.process.stop(true)
 	if err != nil || state == nil || !state.Success() || state.Pid() != first.process.process.Pid {
@@ -72,16 +73,7 @@ func TestStandaloneDataProcessRestart(t *testing.T) {
 		memoryDeleteVerified = true
 	})
 	t.Run("narrowed-visibility", func(t *testing.T) {
-		self, err := client.GetSelf(ctx, second.api, f.narrowed, client.SelfOptions{})
-		if err != nil || self.Identity != f.identity {
-			t.Fatal("narrow credential lost its admitted identity")
-		}
-		if _, err := client.GetTranscript(ctx, second.api, f.narrowed, transcript.TranscriptID); !errors.Is(err, client.ErrForbidden) {
-			t.Fatal("narrow credential reached committed transcript content")
-		}
-		if _, err := client.GetFact(ctx, second.api, f.narrowed, "self", standaloneFactPredicate); !errors.Is(err, client.ErrForbidden) {
-			t.Fatal("narrow credential reached committed fact content")
-		}
+		f.verifyNarrowedVisibility(ctx, t, second.api, transcript.TranscriptID, standaloneVisibilitySecond)
 		narrowedVisibilityVerified = true
 	})
 	state, err = second.process.stop(true)
