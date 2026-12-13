@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -324,6 +325,41 @@ func TestHostStartObservation(t *testing.T) {
 		writeHostStartFence(t, f)
 		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
 		assertHostStartRefused(t, "payload writer fence", got, err, ReasonStateIO)
+	})
+	t.Run("channel_revision", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		first := channelTestReceipt(f.root, "shell")
+		first.OwnedPaths = []string{}
+		if err := WriteChannelReceipt(t.Context(), f.root, first); err != nil {
+			t.Fatalf("fixture initial channel receipt refused: %s", reasonOf(err))
+		}
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartAccepted(t, f, got, err)
+
+		next := first
+		next.Revision++
+		var revisions []uint64
+		got, err = observeHostStartWithReaders(t.Context(), f.root, f.generation.Name, f.host, readHostIdentity,
+			func(root string) (ChannelReceipt, error) {
+				receipt, err := ReadChannelReceipt(root)
+				revisions = append(revisions, receipt.Revision)
+				if err == nil && len(revisions) == 1 {
+					if err := WriteChannelReceipt(t.Context(), root, next); err != nil {
+						t.Fatalf("fixture channel revision advance refused: %s", reasonOf(err))
+					}
+				}
+				return receipt, err
+			})
+		assertHostStartRefused(t, "changed channel revision", got, err, ReasonStateInvalid)
+		if len(revisions) != 2 || revisions[0] != first.Revision || revisions[1] != next.Revision {
+			t.Fatal("observation did not sample the two channel revisions in order")
+		}
+		persisted, err := ReadChannelReceipt(f.root)
+		if err != nil || !reflect.DeepEqual(persisted, next) {
+			t.Fatal("fixture did not commit only the channel revision change")
+		}
+		got, err = observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartAccepted(t, f, got, err)
 	})
 }
 

@@ -29,6 +29,10 @@ func observeHostStart(ctx context.Context, root, generation, executable string) 
 }
 
 func observeHostStartWithIdentity(ctx context.Context, root, generation, executable string, readIdentity func(string) (HostIdentity, error)) (hostStartObservation, error) {
+	return observeHostStartWithReaders(ctx, root, generation, executable, readIdentity, ReadChannelReceipt)
+}
+
+func observeHostStartWithReaders(ctx context.Context, root, generation, executable string, readIdentity func(string) (HostIdentity, error), readChannel func(string) (ChannelReceipt, error)) (hostStartObservation, error) {
 	var zero hostStartObservation
 	if ctx.Err() != nil {
 		return zero, ReasonStateIO
@@ -42,7 +46,7 @@ func observeHostStartWithIdentity(ctx context.Context, root, generation, executa
 	if err := checkHostStartFences(root); err != nil {
 		return zero, err
 	}
-	before, err := readHostStartRecords(root, generation)
+	before, err := readHostStartRecords(root, generation, readChannel)
 	if err != nil {
 		return zero, err
 	}
@@ -92,7 +96,7 @@ func observeHostStartWithIdentity(ctx context.Context, root, generation, executa
 	if err != nil || last != first {
 		return zero, ReasonPayloadIdentity
 	}
-	after, err := readHostStartRecords(root, generation)
+	after, err := readHostStartRecords(root, generation, readChannel)
 	if err != nil {
 		return zero, err
 	}
@@ -108,13 +112,13 @@ func observeHostStartWithIdentity(ctx context.Context, root, generation, executa
 	return hostStartObservation{identity: last}, nil
 }
 
-func readHostStartRecords(root, generation string) (hostStartRecords, error) {
+func readHostStartRecords(root, generation string, readChannel func(string) (ChannelReceipt, error)) (hostStartRecords, error) {
 	var records hostStartRecords
-	if err := checkPayloadOwnership(root); err != nil {
+	channel, err := readChannel(root)
+	if err != nil {
 		return records, reasonOf(err)
 	}
-	channel, err := ReadChannelReceipt(root)
-	if err != nil {
+	if err := checkChannelReceiptOwnership(root, channel); err != nil {
 		return records, reasonOf(err)
 	}
 	journal, err := loadHandoff(root)
