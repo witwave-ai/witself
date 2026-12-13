@@ -216,11 +216,13 @@ type restartEnvSite struct {
 	assignment *ast.AssignStmt
 	appendCall *ast.CallExpr
 	command    *ast.CallExpr
+	diagnostic *ast.DeclStmt
 	launch     *ast.CallExpr
 }
 
 // The supported prefix is Helper, the service command declaration, Dir, Env,
-// and the harness launch. Only those statements may reference the command.
+// the uninitialized diagnostic declaration, and the harness launch. The
+// command references are limited to its declaration, Dir, Env, and launch.
 func findRestartEnvSite(source []byte) (restartEnvSite, restartEnvIssue) {
 	missing := restartEnvIssue{"missing_site", "fixture", ""}
 	unknown := restartEnvIssue{"unknown_shape", "fixture", ""}
@@ -318,10 +320,23 @@ func findRestartEnvSite(source []byte) (restartEnvSite, restartEnvIssue) {
 	if issue.class != "" {
 		return restartEnvSite{}, issue
 	}
-	if launchIndex != 4 {
+	if launchIndex != envIndex+2 {
 		return restartEnvSite{}, unknown
 	}
-	return restartEnvSite{envWrite, appendCall, command, launch}, restartEnvIssue{}
+	diagnostic, ok := body[envIndex+1].(*ast.DeclStmt)
+	if !ok {
+		return restartEnvSite{}, unknown
+	}
+	declaration, ok := diagnostic.Decl.(*ast.GenDecl)
+	if !ok || declaration.Tok != token.VAR || declaration.Lparen.IsValid() || len(declaration.Specs) != 1 {
+		return restartEnvSite{}, unknown
+	}
+	spec, ok := declaration.Specs[0].(*ast.ValueSpec)
+	if !ok || len(spec.Names) != 1 || !restartEnvRef(spec.Names[0], "diagnostic") ||
+		!restartEnvRef(spec.Type, "standaloneRestartDiagnostic") || len(spec.Values) != 0 {
+		return restartEnvSite{}, unknown
+	}
+	return restartEnvSite{envWrite, appendCall, command, diagnostic, launch}, restartEnvIssue{}
 }
 
 func checkRestartEnvReferences(body *ast.BlockStmt, bindings ...ast.Expr) restartEnvIssue {
@@ -545,6 +560,22 @@ func TestStandaloneRestartServerEnvironmentContract(t *testing.T) {
 		checkRestartEnvChange(t, clean, func(changed *restartEnvInputs) {
 			addRestartEnvFixtureEntry(t, changed, `"invalid name=synthetic=only"`)
 		}, restartEnvIssue{"malformed_entry", "fixture", ""})
+
+		for _, rendering := range []struct {
+			entry string
+			want  string
+		}{
+			{"LOCALCELL_CONTRACT_NEW=synthetic=only", "unexpected_key launcher LOCALCELL_CONTRACT_NEW"},
+			{"invalid name=synthetic=only", "malformed_entry launcher"},
+		} {
+			requireRestartEnvIssue(t, compareRestartEnvironment(clean), restartEnvIssue{})
+			changed := clean
+			changed.launcher = append(slices.Clone(clean.launcher), rendering.entry)
+			if compareRestartEnvironment(changed).String() != rendering.want {
+				t.Fatal("unexpected launcher diagnostic text")
+			}
+			requireRestartEnvIssue(t, compareRestartEnvironment(clean), restartEnvIssue{})
+		}
 	})
 	t.Run("missing_site", func(t *testing.T) {
 		checkRestartEnvChange(t, clean, func(changed *restartEnvInputs) {
@@ -590,6 +621,20 @@ func TestStandaloneRestartServerEnvironmentContract(t *testing.T) {
 		checkRestartEnvChange(t, clean, func(changed *restartEnvInputs) {
 			changed.harness = append(changed.harness, []byte("\nfunc (")...)
 		}, restartEnvIssue{"parse_error", "fixture", ""})
+		for _, replacement := range []string{
+			"var substituted standaloneRestartDiagnostic",
+			"var diagnostic int",
+			"var diagnostic standaloneRestartDiagnostic = standaloneRestartDiagnostic{}",
+		} {
+			checkRestartEnvChange(t, clean, func(changed *restartEnvInputs) {
+				diagnostic := requireRestartEnvSite(t, changed.server).diagnostic
+				changed.server = editRestartEnvSource(changed.server, diagnostic.Pos(), diagnostic.End(), replacement)
+			}, restartEnvIssue{"unknown_shape", "fixture", ""})
+		}
+		checkRestartEnvChange(t, clean, func(changed *restartEnvInputs) {
+			end := requireRestartEnvSite(t, changed.server).diagnostic.End()
+			changed.server = editRestartEnvSource(changed.server, end, end, "\n\t_ = 0")
+		}, restartEnvIssue{"unknown_shape", "fixture", ""})
 	})
 	t.Run("crlf", func(t *testing.T) {
 		checkRestartEnvChange(t, clean, func(changed *restartEnvInputs) {
