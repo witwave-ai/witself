@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -11,29 +12,53 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
-	updateEntryGoroutine = 1 << iota
-	updateEntryDescriptor
-	updateEntryFile
+	updateEntryControlSetupFailed = iota + 3
+	updateEntryControlCleanupFailed
+	updateEntrySelectionFailed
+	updateEntrySampleFailed
+	updateEntryPostSampleFailed
+	updateEntryWrongStartingTable
+	updateEntryLaunchFailed
+	updateEntryLaunchFixtureFailed
+	updateEntryStartingSampleFailed
+)
 
-	updateEntryMeasured = 64
+const (
+	updateEntryGoroutine  = 1
+	updateEntryDescriptor = 3
+	updateEntryFile       = 9
+	updateEntryMeasured   = 64
+	updateEntryPostSample = updateEntryMeasured + 27
+	updateEntryLaunch     = "--update-entry-launch"
+	updateEntryAmbientFD  = "inherited_descriptor"
+	updateEntryDeclaredFD = "wrong_starting_table"
 )
 
 func init() {
-	runUpdateEntryTestChild = measureUpdateEntryChild
+	runUpdateEntryTestChild = func(mode string) int {
+		if len(os.Args) == 3 && os.Args[1] == updateEntryLaunch {
+			return launchUpdateEntryChild(os.Args[2])
+		}
+		return measureUpdateEntryChild(mode)
+	}
 }
 
 func TestUpdateRestrictedEntryResources(t *testing.T) {
 	for _, row := range []struct {
-		name string
-		mask int
+		name, mode string
+		want       int
 	}{
-		{"clean", 0},
-		{"waiting_goroutine", updateEntryGoroutine},
-		{"open_descriptor", updateEntryDescriptor},
-		{"created_file", updateEntryFile},
+		{"clean", "clean", updateEntryMeasured},
+		{"waiting_goroutine", "waiting_goroutine", updateEntryMeasured + updateEntryGoroutine},
+		{"open_descriptor", "open_descriptor", updateEntryMeasured + updateEntryDescriptor},
+		{"created_file", "created_file", updateEntryMeasured + updateEntryFile},
+		{updateEntryAmbientFD, "clean", updateEntryMeasured},
+		{updateEntryDeclaredFD, "clean", updateEntryWrongStartingTable},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -46,8 +71,19 @@ func TestUpdateRestrictedEntryResources(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			child := exec.CommandContext(ctx, self)
-			child.Env = []string{updateEntryChildSelector + "=" + row.name}
+			child := exec.CommandContext(ctx, self, updateEntryLaunch, row.name)
+			child.Env = []string{updateEntryChildSelector + "=" + row.mode}
+			if testing.CoverMode() != "" {
+				child.Env = append(child.Env, "GOCOVERDIR="+t.TempDir())
+			}
+			if row.name == updateEntryAmbientFD || row.name == updateEntryDeclaredFD {
+				rootFD, err := os.Open(root)
+				if err != nil {
+					t.Fatal("could not open launch fixture descriptor")
+				}
+				defer func() { _ = rootFD.Close() }()
+				child.ExtraFiles = []*os.File{rootFD}
+			}
 			child.Dir = root
 			child.WaitDelay = time.Second
 			var streams bytes.Buffer
@@ -58,12 +94,8 @@ func TestUpdateRestrictedEntryResources(t *testing.T) {
 				t.Fatal("child did not return a joined measurement status")
 			}
 			code := exited.ExitCode()
-			if code < updateEntryMeasured || code > updateEntryMeasured+7 {
-				t.Fatalf("child did not complete measurement and cleanup, status=%d", code)
-			}
-			if mask := code - updateEntryMeasured; mask != row.mask {
-				t.Fatalf("selection sample goroutines=%d descriptors=%d files=%d, want %d, %d, %d",
-					mask&1, mask>>1&1, mask>>2&1, row.mask&1, row.mask>>1&1, row.mask>>2&1)
+			if code != row.want {
+				t.Fatalf("child returned %s, want %s", describeUpdateEntryStatus(code), describeUpdateEntryStatus(row.want))
 			}
 			if streams.Len() != 0 {
 				t.Fatal("measurement child emitted on the standard streams")
@@ -75,26 +107,96 @@ func TestUpdateRestrictedEntryResources(t *testing.T) {
 	}
 }
 
+func describeUpdateEntryStatus(code int) string {
+	failures := map[int]string{
+		updateEntryControlSetupFailed:   "control setup failed",
+		updateEntryControlCleanupFailed: "control cleanup failed",
+		updateEntrySelectionFailed:      "restricted selection failed",
+		updateEntrySampleFailed:         "selection sample failed",
+		updateEntryPostSampleFailed:     "post-control sample failed",
+		updateEntryWrongStartingTable:   "wrong starting descriptor table",
+		updateEntryLaunchFailed:         "private launch failed",
+		updateEntryLaunchFixtureFailed:  "inheritable launch fixture missing",
+		updateEntryStartingSampleFailed: "starting descriptor sample failed",
+	}
+	switch {
+	case code >= updateEntryMeasured && code < updateEntryPostSample:
+		return fmt.Sprintf("status=%d, selection sample %s", code, describeUpdateEntrySample(code-updateEntryMeasured))
+	case code > updateEntryPostSample && code < updateEntryPostSample+27:
+		return fmt.Sprintf("status=%d, post-control residue %s", code, describeUpdateEntrySample(code-updateEntryPostSample))
+	case failures[code] != "":
+		return fmt.Sprintf("status=%d, %s", code, failures[code])
+	default:
+		return fmt.Sprintf("unexpected status=%d", code)
+	}
+}
+
+func describeUpdateEntrySample(sample int) string {
+	return fmt.Sprintf("goroutines=%d descriptors=%d files=%d (2 means at least 2)",
+		sample%3, sample/updateEntryDescriptor%3, sample/updateEntryFile)
+}
+
+func launchUpdateEntryChild(row string) int {
+	// os/exec maps the explicit fixture to fd 3.
+	// Check its identity and inheritance before excluding or delivering it.
+	first := uint(3)
+	if row == updateEntryAmbientFD || row == updateEntryDeclaredFD {
+		var fixture, root unix.Stat_t
+		flags, err := unix.FcntlInt(3, unix.F_GETFD, 0)
+		if err != nil || flags&unix.FD_CLOEXEC != 0 ||
+			unix.Fstat(3, &fixture) != nil || unix.Stat(".", &root) != nil ||
+			fixture.Dev != root.Dev || fixture.Ino != root.Ino {
+			return updateEntryLaunchFixtureFailed
+		}
+		if row == updateEntryDeclaredFD {
+			first++
+		}
+	}
+	// Apply close-on-exec to the entire undesignated range in this thread's
+	// private table. Exec on the same thread retains the PID and wait boundary.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := unix.CloseRange(first, ^uint(0), unix.CLOSE_RANGE_UNSHARE|unix.CLOSE_RANGE_CLOEXEC); err != nil {
+		return updateEntryLaunchFailed
+	}
+	_ = syscall.Exec("/proc/self/exe", os.Args[:1], os.Environ())
+	return updateEntryLaunchFailed
+}
+
 func measureUpdateEntryChild(mode string) int {
+	fds, standard, err := sampleUpdateEntryDescriptors()
+	if err != nil {
+		return updateEntryStartingSampleFailed
+	}
+	if fds != 3 || !standard {
+		return updateEntryWrongStartingTable
+	}
 	cleanup, err := prepareUpdateEntryControl(mode)
 	if err != nil {
-		return 3
+		return updateEntryControlSetupFailed
 	}
 	var sample int
 	var measured, ordinary bool
 	status := runServerEntry(func() *updateEntryRequest {
 		sample, err = sampleUpdateEntryResources()
-		measured = err == nil
+		measured = true
 		return nil
 	}, func() int { ordinary = true; return 2 })
 	if cleanup() != nil {
-		return 4
+		return updateEntryControlCleanupFailed
 	}
 	if !measured || ordinary || status != 1 {
-		return 5
+		return updateEntrySelectionFailed
 	}
-	if clean, err := sampleUpdateEntryResources(); err != nil || clean != 0 {
-		return 6
+	if err != nil {
+		return updateEntrySampleFailed
+	}
+	after, err := sampleUpdateEntryResources()
+	if err != nil {
+		return updateEntryPostSampleFailed
+	}
+	if after != 0 {
+		return updateEntryPostSample + after
 	}
 	// This status is a test observation, separate from private answer delivery.
 	return updateEntryMeasured + sample
@@ -144,33 +246,42 @@ func sampleUpdateEntryResources() (int, error) {
 	// NumGoroutine excludes runtime system goroutines. The current goroutine
 	// is main, running TestMain before m.Run.
 	g := runtime.NumGoroutine() - 1
-	fds, enumerator, err := readUpdateEntryDirectory("/proc/self/fd")
+	fds, standard, err := sampleUpdateEntryDescriptors()
 	if err != nil {
 		return 0, err
 	}
-	// os/exec installs only the three standard streams. The enumerator must
-	// see itself and is explicitly removed from the observation.
-	for _, required := range []int{0, 1, 2, enumerator} {
-		key := strconv.Itoa(required)
-		if _, ok := fds[key]; !ok {
-			return 0, errors.New("inherited or enumeration descriptor missing")
-		}
-		delete(fds, key)
-	}
-	for name := range fds {
-		fd, err := strconv.Atoi(name)
-		if err != nil || fd < 3 || strconv.Itoa(fd) != name {
-			return 0, errors.New("invalid descriptor sample")
-		}
+	if !standard || g < 0 {
+		return 0, errors.New("invalid inherited stream or goroutine sample")
 	}
 	entries, _, err := readUpdateEntryDirectory(".")
 	if err != nil {
 		return 0, err
 	}
-	if g < 0 || g > 1 || len(fds) > 1 || len(entries) > 1 {
-		return 0, errors.New("resource sample outside test status range")
+	return min(g, 2)*updateEntryGoroutine + min(fds-3, 2)*updateEntryDescriptor + min(len(entries), 2)*updateEntryFile, nil
+}
+
+func sampleUpdateEntryDescriptors() (int, bool, error) {
+	fds, enumerator, err := readUpdateEntryDirectory("/proc/self/fd")
+	if err != nil {
+		return 0, false, err
 	}
-	return g*updateEntryGoroutine + len(fds)*updateEntryDescriptor + len(entries)*updateEntryFile, nil
+	// os/exec installs only the three standard streams. The enumerator must
+	// see itself and is explicitly removed from the observation.
+	key := strconv.Itoa(enumerator)
+	if _, ok := fds[key]; !ok {
+		return 0, false, errors.New("enumeration descriptor missing")
+	}
+	delete(fds, key)
+	for name := range fds {
+		fd, err := strconv.Atoi(name)
+		if err != nil || fd < 0 || strconv.Itoa(fd) != name {
+			return 0, false, errors.New("invalid descriptor sample")
+		}
+	}
+	_, stdin := fds["0"]
+	_, stdout := fds["1"]
+	_, stderr := fds["2"]
+	return len(fds), stdin && stdout && stderr, nil
 }
 
 func readUpdateEntryDirectory(path string) (map[string]struct{}, int, error) {
