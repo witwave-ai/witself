@@ -3211,6 +3211,8 @@ const standaloneBuilds = [
   'go build -buildvcs=true -o "$proof_dir/witself-server" ./cmd/witself-server > "$proof_dir/service-build.log" 2>&1 || exit 1',
   'go build -buildvcs=true -o "$proof_dir/witself" ./cmd/witself > "$proof_dir/cli-build.log" 2>&1 || exit 1',
 ];
+const standaloneBuildInspection = '  go version -m "$1" > "$proof_dir/build-info.log" 2>&1 || return 1';
+const standaloneCleanBuildMarker = '        modifications == 1 && modified == "vcs.modified=false" &&';
 const standaloneTestCommand = 'WITSELF_TEST_STANDALONE_RESTART_BIN_DIR="$proof_dir" go test -json ./cmd/witself-server -count=1 -timeout=6m -run \'^TestStandaloneDataProcessRestart$\' > "$proof_dir/proof.json" 2>&1';
 const standaloneCheckerCommand = 'node scripts/ci-go-test-json-check.mjs --standalone-restart --input "$proof_dir/proof.json" > "$proof_dir/checker.log" 2>&1';
 
@@ -3261,6 +3263,32 @@ function assertStandaloneBuilds(ci) {
     lines.includes('verify_binary "$proof_dir/witself" github.com/witwave-ai/witself/cmd/witself || exit 1') &&
     run.includes('awk -v module_path="$2" -v revision="$checkout_head"'),
   'standalone independent binary verification');
+
+  const verifierStart = lines.indexOf('verify_binary() {');
+  const verifierEnd = lines.indexOf('}', verifierStart + 1);
+  assert(verifierStart >= 0 && verifierStart === lines.lastIndexOf('verify_binary() {') &&
+    verifierEnd > verifierStart, 'standalone binary metadata verifier definition');
+  const verifier = lines.slice(verifierStart, verifierEnd + 1);
+  assert(verifier.includes(standaloneBuildInspection), 'standalone exact binary metadata inspection');
+  assert(verifier.includes(standaloneCleanBuildMarker), 'standalone single clean binary modification marker');
+  assert(isDeepStrictEqual(verifier, [
+    'verify_binary() {',
+    '  [ -f "$1" ] && [ -x "$1" ] && [ ! -L "$1" ] || return 1',
+    standaloneBuildInspection,
+    '  awk -v module_path="$2" -v revision="$checkout_head" \'',
+    '    $1 == "path" { paths++; path = $2 }',
+    '    $1 == "build" && $2 ~ /^vcs[.]revision=/ { revisions++; built = $2 }',
+    '    $1 == "build" && $2 ~ /^vcs[.]modified=/ { modifications++; modified = $2 }',
+    '    $1 == "build" && $2 ~ /^GOOS=/ { systems++; target_os = $2 }',
+    '    $1 == "build" && $2 ~ /^GOARCH=/ { architectures++; architecture = $2 }',
+    '    END {',
+    '      exit !(paths == 1 && path == module_path && revisions == 1 && built == "vcs.revision=" revision &&',
+    standaloneCleanBuildMarker,
+    '        systems == 1 && target_os == "GOOS=linux" && architectures == 1 && architecture == "GOARCH=amd64")',
+    '    }',
+    '  \' "$proof_dir/build-info.log" >/dev/null 2>&1',
+    '}',
+  ]), 'standalone binary metadata verifier conditions');
 }
 
 function assertStandaloneScope(ci) {
@@ -3339,12 +3367,25 @@ go() {
       if [ "$fixture" = dirty-after-build ]; then fixture_dirty=yes; fi ;;
     version)
       local binary revision="$GITHUB_SHA"
-      binary=$(basename -- "$3") || return 1
+      [ "$#" -eq 3 ] && [ "$2" = -m ] || return 1
+      case "$3" in
+        "$proof_dir/witself-server") binary=witself-server ;;
+        "$proof_dir/witself") binary=witself ;;
+        *) return 1 ;;
+      esac
       case "$fixture:$binary" in
         stale-pair:*|stale-server:witself-server|stale-cli:witself) revision=stale-revision ;;
       esac
-      printf 'path\tgithub.com/witwave-ai/witself/cmd/%s\n' "$binary"
-      printf 'build\tvcs.revision=%s\nbuild\tvcs.modified=false\nbuild\tGOOS=linux\nbuild\tGOARCH=amd64\n' "$revision" ;;
+      printf 'path\tgithub.com/witwave-ai/witself/cmd/%s\n' "$binary" || return 1
+      printf '\tbuild\tvcs.revision=%s\n' "$revision" || return 1
+      case "$fixture" in
+        "modified:$binary") printf '\tbuild\tvcs.modified=true\n' || return 1 ;;
+        "missing:$binary") ;;
+        "duplicate:$binary") printf '\tbuild\tvcs.modified=false\n\tbuild\tvcs.modified=false\n' || return 1 ;;
+        *) printf '\tbuild\tvcs.modified=false\n' || return 1 ;;
+      esac
+      printf '\tbuild\tGOOS=linux\n\tbuild\tGOARCH=amd64\n' || return 1
+      : > "$RUNNER_TEMP/metadata-$binary" ;;
     test)
       [ -d "$WITSELF_TEST_STANDALONE_RESTART_BIN_DIR" ] || return 1
       : > "$RUNNER_TEMP/test-called"
@@ -3363,7 +3404,7 @@ rm() {
 }
 `;
 
-function assertStandaloneShell(fixture, {status, proofRan = true, cleaned = true}) {
+function assertStandaloneShell(fixture, {status, proofRan = true, cleaned = true, metadataBinaries}) {
   const directory = mkdtempSync(join(tmpdir(), 'standalone-workflow-'));
   try {
     const checkout = join(directory, 'checkout');
@@ -3377,6 +3418,10 @@ function assertStandaloneShell(fixture, {status, proofRan = true, cleaned = true
     assert(result.stdout === expected && result.stderr === '', 'standalone fixed workflow summary');
     assert.equal(existsSync(join(runner, 'test-called')), proofRan, 'standalone test reached');
     assert.equal(existsSync(join(runner, 'checker-called')), proofRan, 'standalone checker reached');
+    if (metadataBinaries) {
+      const inspected = ['witself-server', 'witself'].filter(binary => existsSync(join(runner, 'metadata-' + binary)));
+      assert(isDeepStrictEqual(inspected, metadataBinaries), 'standalone expected binary metadata emitted');
+    }
     assert.equal(readdirSync(runner).every(name => !name.startsWith('witself-standalone-restart.')), cleaned,
       'standalone proof directory cleanup');
   } finally {
@@ -3437,9 +3482,17 @@ test('standalone restart job requires two clean builds at checkout HEAD', () => 
     ['standalone two checkout builds', ci => changeStandaloneRun(ci, 'go build -buildvcs=true', 'go build -buildvcs=false')],
     ['standalone independent binary verification', ci => changeStandaloneRun(ci, 'revision="$checkout_head"', 'revision="$built"')],
     ['standalone clean checkout fences', ci => changeStandaloneRun(ci, 'clean_checkout || exit 1', ':')],
+    ['standalone exact binary metadata inspection', ci => changeStandaloneRun(ci,
+      standaloneBuildInspection, standaloneBuildInspection.replace('version -m', 'version -v'))],
+    ['standalone single clean binary modification marker', ci => changeStandaloneRun(ci,
+      standaloneCleanBuildMarker + '\n', '')],
   ]);
   for (const scenario of ['stale-pair', 'stale-server', 'stale-cli', 'other-head', 'dirty-before-build', 'dirty-after-build']) {
     contrastStandaloneShell(scenario, {proofRan: false});
+  }
+  for (const marker of ['modified', 'missing', 'duplicate']) {
+    contrastStandaloneShell(marker + ':witself-server', {proofRan: false, metadataBinaries: ['witself-server']});
+    contrastStandaloneShell(marker + ':witself', {proofRan: false, metadataBinaries: ['witself-server', 'witself']});
   }
 });
 
