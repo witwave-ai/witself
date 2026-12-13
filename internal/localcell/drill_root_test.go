@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -124,7 +125,11 @@ func TestDrillRoot(t *testing.T) {
 	t.Run("classify_not_private", func(t *testing.T) {
 		v := drillFixture()
 		dir := filepath.Join(t.TempDir(), "ordinary")
-		drillAssert(t, os.Mkdir(dir, 0o755) == nil && privateDir(dir, false) != nil &&
+		drillAssert(t, os.Mkdir(dir, 0o755) == nil, "cannot prepare the drill root fixture")
+		if runtime.GOOS != "windows" {
+			drillAssert(t, os.Chmod(dir, 0o755) == nil, "cannot set the drill root fixture mode")
+		}
+		drillAssert(t, privateDir(dir, false) != nil &&
 			testWriteFile(filepath.Join(dir, drillRootRecordName), drillJSON(t, v), 0o600) == nil, "cannot prepare the drill root fixture")
 		kind, _, _ := drillRootClassify(dir, v.DrillID, v.Binding.InstallationID)
 		drillAssert(t, kind == "unknown", "drill root classified a directory that is not private")

@@ -500,6 +500,9 @@ func TestServiceAdapterDescriptorOwnerContract(t *testing.T) {
 				if err != nil || os.Remove(path) != nil || os.WriteFile(path, data, 0o644) != nil {
 					t.Fatal("Owner reader unsafe record setup failed")
 				}
+				if runtime.GOOS != "windows" && os.Chmod(path, 0o644) != nil {
+					t.Fatal("Owner reader unsafe record mode setup failed")
+				}
 				if servicePrivateRecord(path) == nil {
 					t.Fatal("Owner reader unsafe fixture remained private")
 				}
