@@ -258,7 +258,11 @@ func TestUpdateInitializerCensusSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("tool=%s minor=%s archive_files=%d archive_bytes=%d", runtime.Version(), minor, files, bytes)
-	for _, target := range []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"} {
+	targets := []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"}
+	if err := censusInitializerReview.targetSet(targets); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range targets {
 		t.Run(target, func(t *testing.T) {
 			start := time.Now()
 			packages, err := censusList(censusCommand(t, tree, executable, repo, target))
@@ -267,6 +271,9 @@ func TestUpdateInitializerCensusSelection(t *testing.T) {
 			}
 			graph, err := censusScan(censusInputs{censusRoot, repo, goroot, filepath.Join(tree, "modules"), target, minor}, packages, censusReadSource)
 			if err != nil {
+				t.Fatal(err)
+			}
+			if err := censusInitializerReview.check(target, graph); err != nil {
 				t.Fatal(err)
 			}
 			counts := make(map[string]int)
