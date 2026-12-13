@@ -561,13 +561,13 @@ func censusFixtureSites(t *testing.T, target string) map[string][]censusCheckedS
 	}
 	add(censusRoot, "main.go", "var", 0, "item = 1")
 	add(censusRoot, "main.go", "embed", 1, "asset.txt\nasset string")
-	add(censusRoot, "main.go", "init", 2, "func init() {}")
+	add(censusRoot, "main.go", "init", 2, "func init() {\n}")
 	add(censusRoot, "asset.txt", "embed_file", 0, "")
 	add(censusRegistrar, "registrar.go", "var", 0, "seen = 1")
 	add(censusFixtureImporter, "source.go", "import", 0, "crypto/sha256 -> crypto/sha256")
 	add(censusFixtureImporter, "source.go", "blank", 0, "crypto/sha256")
 	add(censusFixtureRegistry, "source.go", "var", 0, "registry = make(map[string]int)")
-	add(censusFixtureRegistry, "source.go", "init", 1, "func init() { register() }")
+	add(censusFixtureRegistry, "source.go", "init", 1, "func init() {\n\tregister()\n}")
 	sites, err := censusProjection(graph, target)
 	if err != nil {
 		t.Fatal(err)
