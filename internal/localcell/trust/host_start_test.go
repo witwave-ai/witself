@@ -46,6 +46,7 @@ func nestedHostStartFixture(t *testing.T) hostStartFixture {
 			continue
 		}
 		c.Inventory[0].Path = "bin/nested/host"
+		c.Ownership.PrivatePayloadPaths[0] = c.Inventory[0].Path
 		archive := payloadArchive(t, c.Inventory[0].Path, []byte("data"))
 		c.Archive.Size = uint64(len(archive))
 		c.Archive.SHA256 = digestBytes(archive)
