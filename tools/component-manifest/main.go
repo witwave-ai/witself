@@ -43,6 +43,8 @@ func run(args []string, out io.Writer) error {
 		return keygen(args[1:])
 	case "build":
 		return build(args[1:])
+	case "fixture-rebuild":
+		return fixtureRebuild(args[1:], out)
 	case "sign":
 		return sign(args[1:])
 	case "verify":
