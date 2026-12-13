@@ -25,7 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
-	drillAdmissionFile, drillStartupAdmissionFile, drillPublishFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, drillPortsFile, drillProcessAdmissionFile, drillProcessRecordFile, drillProcessLinuxFile, drillProcessWindowsFile, drillProcessOtherFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
+	drillAdmissionFile, drillStartupAdmissionFile, drillPublishFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, drillPortsFile, drillProcessAdmissionFile, drillProcessRecordFile, drillStreamFile, drillProcessLinuxFile, drillProcessWindowsFile, drillProcessOtherFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -1374,6 +1374,9 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 		copyPins := drillCopyTransferPins(name, file, failures)
 		if name == drillProcessRecordFile {
 			copyPins = drillProcessPins(name, file, failures)
+		}
+		if name == drillStreamFile {
+			copyPins = drillStreamEffectContract(file, failures)
 		}
 		if name == drillPublishFile {
 			copyPins = drillPublishPins(file, failures)
