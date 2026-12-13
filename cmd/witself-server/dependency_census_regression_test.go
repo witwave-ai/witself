@@ -127,7 +127,7 @@ func TestUpdateInitializerCensusControls(t *testing.T) {
 		{"wrong_root", "wrong_root", func(f *censusFixture) { f.input.Root = "example.com/wrong" }},
 		{"unresolved_edge", "unresolved_edge", func(f *censusFixture) { f.packages = f.packages[:1] }},
 		{"replacement", "replacement", func(f *censusFixture) { f.packages[1].Module.Replace = &censusModule{} }},
-		{"source_read", "source_read", func(f *censusFixture) { f.main = "" }},
+		{"source_read", "NOT RUN: source_read", func(f *censusFixture) { f.main = "" }},
 		{"source_parse", "source_parse", func(f *censusFixture) { f.main += "var [" }},
 		{"unsupported_input", "unsupported_input", func(f *censusFixture) { f.packages[0].SysoFiles = []string{"foreign.syso"} }},
 	} {

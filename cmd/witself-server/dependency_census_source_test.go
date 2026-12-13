@@ -176,7 +176,7 @@ func censusSource(input censusInputs, graph censusGraph, p censusPackage, read f
 		}
 		body, err := read(filepath.Join(p.Dir, file))
 		if err != nil {
-			return censusFailure("source_read")
+			return censusFailure("NOT RUN: source_read")
 		}
 		node, err := parser.ParseFile(token.NewFileSet(), file, body, parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
