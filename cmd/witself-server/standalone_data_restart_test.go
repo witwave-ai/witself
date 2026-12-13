@@ -28,8 +28,8 @@ import (
 const standaloneRestartSelection = "WITSELF_TEST_STANDALONE_RESTART"
 
 type standaloneRestartFixture struct {
-	root, dsn, service, cli, credential, narrowed string
-	identity                                      client.SelfIdentity
+	root, spool, dsn, service, cli, credential, narrowed string
+	identity                                             client.SelfIdentity
 }
 
 type standaloneGeneration struct {
@@ -176,6 +176,7 @@ func newStandaloneRestartFixture(ctx context.Context, t *testing.T, base, servic
 	t.Helper()
 	schema := testenv.NewPostgresSchema(standaloneSchemaReporter{t}, base)
 	f := standaloneRestartFixture{root: t.TempDir(), dsn: schema.DSN(), service: service, cli: cli}
+	f.spool = standaloneMust[string](t, "create private local spool")(os.MkdirTemp(f.root, "spool-"))
 	st := standaloneMust[*store.Store](t, "open scoped owner store")(store.Open(ctx, f.dsn))
 	defer st.Close()
 	if st.MigrateContext(ctx) != nil {
@@ -205,7 +206,7 @@ func (f standaloneRestartFixture) start(parent context.Context, t *testing.T) st
 	cmd := exec.Command(f.service, "serve")
 	cmd.Dir = f.root
 	cmd.Env = append(standaloneChildEnv(f.root),
-		"WITSELF_RUNTIME=local", "WITSELF_LOCAL_ACCOUNT_ID="+f.identity.AccountID,
+		"WITSELF_RUNTIME=local", "WITSELF_LOCAL_ACCOUNT_ID="+f.identity.AccountID, "WITSELF_LOCAL_SPOOL_DIR="+f.spool,
 		"WITSELF_DATABASE_URL="+f.dsn, "WITSELF_FACT_DELETION_ENABLED=1",
 		"WITSELF_API_ADDR=127.0.0.1:0", "WITSELF_HEALTH_ADDR=127.0.0.1:0", "WITSELF_METRICS_ADDR=127.0.0.1:0")
 	var diagnostic standaloneRestartDiagnostic
