@@ -351,6 +351,7 @@ type managedStartupWire struct {
 	mu         sync.Mutex
 	unexpected bool
 	writes     int
+	effects    ordinaryWireEffects
 }
 
 func newManagedStartupWire(t *testing.T, wrong string) (*managedStartupWire, string) {
@@ -414,6 +415,7 @@ func (w *managedStartupWire) serve(connection net.Conn) {
 		return
 	}
 	transaction := byte('I')
+	var capacityTx ordinaryCapacityTransaction
 	for {
 		message, err := backend.Receive()
 		if err != nil {
@@ -424,18 +426,23 @@ func (w *managedStartupWire) serve(connection net.Conn) {
 			return
 		case *pgproto3.Query:
 			query := strings.TrimSpace(message.String)
-			switch strings.ToLower(query) {
+			w.mu.Lock()
+			w.effects.queries++
+			switch verb := strings.ToLower(query); verb {
 			case "", "-- ping":
 				backend.Send(&pgproto3.EmptyQueryResponse{})
 			case "begin":
+				w.effects.capacity.record(&capacityTx, capacityBegin)
 				transaction = 'T'
 				backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
 			case "commit", "rollback":
+				w.effects.capacity.record(&capacityTx, ordinaryCapacityEvent(verb))
 				transaction = 'I'
 				backend.Send(&pgproto3.CommandComplete{CommandTag: []byte(strings.ToUpper(query))})
 			default:
-				w.sendRow(backend, query)
+				w.sendRow(backend, query, &capacityTx)
 			}
+			w.mu.Unlock()
 			backend.Send(&pgproto3.ReadyForQuery{TxStatus: transaction})
 			if backend.Flush() != nil {
 				return
@@ -449,9 +456,8 @@ func (w *managedStartupWire) serve(connection net.Conn) {
 	}
 }
 
-func (w *managedStartupWire) sendRow(backend *pgproto3.Backend, query string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+// sendRow is called with w.mu held.
+func (w *managedStartupWire) sendRow(backend *pgproto3.Backend, query string, capacityTx *ordinaryCapacityTransaction) {
 	var values []any
 	switch {
 	case query == "SELECT current_user,session_user":
@@ -495,11 +501,13 @@ func (w *managedStartupWire) sendRow(backend *pgproto3.Backend, query string) {
 	case strings.HasPrefix(query, "SELECT EXISTS (SELECT 1 FROM unnest("):
 		values = []any{false}
 	case strings.Contains(query, "c.relowner=current_user::regrole"):
+		w.effects.ownedTableChecks++
 		values = []any{w.wrong != "owned_tables"}
 	case strings.HasPrefix(query, "WITH expected_functions(signature,runtime_execute) AS (VALUES"):
 		values = []any{true}
 	case strings.HasPrefix(query, "UPDATE agent_email_cell_storage_capacity"):
 		w.writes++
+		w.effects.capacity.record(capacityTx, capacityUpdate)
 		backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 1")})
 		return
 	case query == "SELECT id FROM accounts WHERE is_default", query == "SELECT id FROM accounts WHERE is_default AND status = 'active'":
