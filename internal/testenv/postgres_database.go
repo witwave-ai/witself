@@ -202,7 +202,7 @@ type postgresDatabaseProvisioner struct {
 	once    sync.Once
 	warning sync.Once
 	dsn     string
-	err     error
+	failure *postgresDatabaseFailure
 }
 
 func (p *postgresDatabaseProvisioner) database(t postgresDatabaseReporter, base, identity string, required bool, output io.Writer, open postgresDatabaseCatalogOpener) string {
@@ -210,14 +210,14 @@ func (p *postgresDatabaseProvisioner) database(t postgresDatabaseReporter, base,
 	p.once.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), packageDatabaseTimeout)
 		defer cancel()
-		p.dsn, p.err = provisionPostgresDatabaseWithCatalog(ctx, base, identity, open)
-		if p.err != nil {
+		p.dsn, p.failure = provisionPostgresDatabaseWithRewrite(ctx, base, identity, open, PostgresDSNWithDatabase)
+		if p.failure != nil {
 			p.dsn = base
 		}
 	})
-	if p.err != nil {
+	if p.failure != nil {
 		if required {
-			t.Fatal(packageDatabaseUnavailable)
+			t.Fatal(p.failure.requiredDiagnostic())
 			return ""
 		}
 		p.warning.Do(func() { _, _ = fmt.Fprintln(output, "NOT RUN package_database_unavailable") })
@@ -233,43 +233,83 @@ type postgresDatabaseCatalog interface {
 
 type postgresDatabaseCatalogOpener func(context.Context, string) (postgresDatabaseCatalog, error)
 
+type postgresDatabaseFailureStep string
+
+const (
+	postgresDatabaseStepIdentity postgresDatabaseFailureStep = "identity"
+	postgresDatabaseStepParse    postgresDatabaseFailureStep = "parse"
+	postgresDatabaseStepRewrite  postgresDatabaseFailureStep = "rewrite"
+	postgresDatabaseStepOpen     postgresDatabaseFailureStep = "open"
+	postgresDatabaseStepExists   postgresDatabaseFailureStep = "exists"
+	postgresDatabaseStepCreate   postgresDatabaseFailureStep = "create"
+	postgresDatabaseStepRecheck  postgresDatabaseFailureStep = "recheck"
+)
+
+type postgresDatabaseFailure struct {
+	step     postgresDatabaseFailureStep
+	deadline bool
+}
+
+func postgresDatabaseFailureAt(ctx context.Context, step postgresDatabaseFailureStep) *postgresDatabaseFailure {
+	return &postgresDatabaseFailure{step: step, deadline: ctx.Err() == context.DeadlineExceeded}
+}
+
+func (*postgresDatabaseFailure) Error() string {
+	return "package database unavailable"
+}
+
+func (f *postgresDatabaseFailure) requiredDiagnostic() string {
+	deadline := "no"
+	if f.deadline {
+		deadline = "yes"
+	}
+	return packageDatabaseUnavailable + " step=" + string(f.step) + " deadline=" + deadline
+}
+
 func provisionPostgresDatabase(ctx context.Context, base, identity string) (string, error) {
 	return provisionPostgresDatabaseWithCatalog(ctx, base, identity, openPostgresDatabaseCatalog)
 }
 
 func provisionPostgresDatabaseWithCatalog(ctx context.Context, base, identity string, open postgresDatabaseCatalogOpener) (string, error) {
-	failure := errors.New("package database unavailable")
-	if identity == "" {
+	dsn, failure := provisionPostgresDatabaseWithRewrite(ctx, base, identity, open, PostgresDSNWithDatabase)
+	if failure != nil {
 		return "", failure
+	}
+	return dsn, nil
+}
+
+func provisionPostgresDatabaseWithRewrite(ctx context.Context, base, identity string, open postgresDatabaseCatalogOpener, rewrite func(string, string) (string, error)) (string, *postgresDatabaseFailure) {
+	if identity == "" {
+		return "", postgresDatabaseFailureAt(ctx, postgresDatabaseStepIdentity)
 	}
 	config, err := pgx.ParseConfig(base)
 	if err != nil || config.Database == "" {
-		return "", failure
+		return "", postgresDatabaseFailureAt(ctx, postgresDatabaseStepParse)
 	}
 	name := PostgresDatabaseName(config.Database, identity)
-	dsn, err := PostgresDSNWithDatabase(base, name)
+	dsn, err := rewrite(base, name)
 	if err != nil {
-		return "", failure
+		return "", postgresDatabaseFailureAt(ctx, postgresDatabaseStepRewrite)
 	}
 	catalog, err := open(ctx, base)
 	if err != nil {
-		return "", failure
+		return "", postgresDatabaseFailureAt(ctx, postgresDatabaseStepOpen)
 	}
 	defer func() { _ = catalog.Close(ctx) }()
 	exists, err := catalog.DatabaseExists(ctx, name)
 	if err != nil {
-		return "", failure
+		return "", postgresDatabaseFailureAt(ctx, postgresDatabaseStepExists)
 	}
 	if !exists {
 		if err := catalog.CreateDatabase(ctx, name); err != nil {
 			var postgresError *pgconn.PgError
 			if !errors.As(err, &postgresError) || (postgresError.Code != "42P04" && postgresError.Code != "23505") {
-				return "", failure
+				return "", postgresDatabaseFailureAt(ctx, postgresDatabaseStepCreate)
 			}
 			// A unique violation is success only after proving this database
 			// exists, including a race with another instance of this package.
 			if exists, err := catalog.DatabaseExists(ctx, name); err != nil || !exists {
-				return "", failure
+				return "", postgresDatabaseFailureAt(ctx, postgresDatabaseStepRecheck)
 			}
 		}
 	}
