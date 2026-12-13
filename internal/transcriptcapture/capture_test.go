@@ -1502,6 +1502,7 @@ func assertSensitiveHookEventRedacted(t *testing.T, event Event, toolName, toolU
 func TestInstallHooksPreservesOthersAndIsIdempotent(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	settings := filepath.Join(home, ".claude", "settings.json")
 	if err := os.MkdirAll(filepath.Dir(settings), 0o700); err != nil {
 		t.Fatal(err)
@@ -3168,6 +3169,7 @@ func TestGrokAssistantMessageRejectsUntrustedNativeTranscript(t *testing.T) {
 func TestClaudeCaptureReadsModelFromNativeTranscript(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	loc, err := EnsureLocation("home")
 	if err != nil {
