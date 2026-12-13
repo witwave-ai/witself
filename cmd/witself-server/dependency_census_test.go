@@ -45,7 +45,7 @@ func censusCommand(t *testing.T, tree, executable, repo, target string) censusGo
 			"TMPDIR=" + filepath.Join(home, "tmp"), "GOTELEMETRYDIR=" + filepath.Join(home, "telemetry"),
 			"GOPATH=" + filepath.Join(home, "gopath"), "GOMODCACHE=" + filepath.Join(tree, "modules"),
 			"GOCACHE=" + filepath.Join(tree, "objects"), "GOENV=off", "GOWORK=off", "GOTOOLCHAIN=local",
-			"GOPROXY=off", "GOFLAGS=-mod=readonly -modcacherw", "GOVCS=*:off", "CGO_ENABLED=0",
+			"GOPROXY=off", "GOFLAGS=-mod=readonly -modcacherw", "GOVCS=*:off", "CGO_ENABLED=" + censusReleaseSettings.cgo,
 			"GOOS=" + parts[0], "GOARCH=" + parts[1],
 		}
 		return command.Output()
@@ -233,7 +233,11 @@ func censusArchive(root *os.Root, name, destination string, budget int64) (int64
 }
 
 func censusList(goCommand censusGo) ([]censusPackage, error) {
-	out, err := goCommand("list", "-deps", "-json="+censusFields, censusRoot)
+	args := []string{"list", "-deps", "-json=" + censusFields}
+	if censusReleaseSettings.tags != "" {
+		args = append(args, "-tags="+censusReleaseSettings.tags)
+	}
+	out, err := goCommand(append(args, censusRoot)...)
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 			return nil, censusFailure("NOT RUN: missing_tool")
@@ -283,7 +287,17 @@ func censusResolveDirectory(absolute string) string {
 	return resolved
 }
 
-var censusReleaseTargets = [...]string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"}
+var censusReleaseSettings = struct {
+	targets []string
+	cgo     string
+	tags    string
+}{
+	targets: []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64"},
+	cgo:     "0",
+	tags:    "",
+}
+
+var censusReleaseTargets = censusReleaseSettings.targets
 
 type censusSelection struct {
 	tree, executable, repo, goroot, host string
