@@ -193,8 +193,27 @@ func censusList(goCommand censusGo) ([]censusPackage, error) {
 	return censusDecode(bytes.NewReader(out))
 }
 
+func censusTempRoot(root string) (string, error) {
+	absolute, err := filepath.Abs(root)
+	if err != nil {
+		return "", censusFailure("NOT RUN: private_directory")
+	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return "", censusFailure("NOT RUN: private_directory")
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return "", censusFailure("NOT RUN: private_directory")
+	}
+	return resolved, nil
+}
+
 func TestUpdateInitializerCensusSelection(t *testing.T) {
-	tree := t.TempDir()
+	tree, err := censusTempRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	repo, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal("NOT RUN: module_root")

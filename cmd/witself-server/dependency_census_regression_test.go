@@ -3,8 +3,10 @@ package main
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -54,6 +56,98 @@ func (f censusFixture) valid(t *testing.T) censusGraph {
 		t.Fatal(err)
 	}
 	return graph
+}
+
+func TestUpdateInitializerCensusTempRoot(t *testing.T) {
+	const failure = censusFailure("NOT RUN: private_directory")
+	const source = "package main\n"
+	const filename = "input.go"
+	fixture := func(t *testing.T) string {
+		t.Helper()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil || !filepath.IsAbs(dir) {
+			t.Fatal("cannot resolve fixture directory")
+		}
+		return dir
+	}
+	writeSource := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, filename), []byte(source), 0o600); err != nil {
+			t.Fatal("cannot write fixture source")
+		}
+	}
+	requireUnixLinks := func(t *testing.T) {
+		t.Helper()
+		switch runtime.GOOS {
+		case "aix", "android", "darwin", "dragonfly", "freebsd", "illumos", "ios", "linux", "netbsd", "openbsd", "solaris":
+		default:
+			t.Skip("requires Unix symlink semantics")
+		}
+	}
+	t.Run("direct", func(t *testing.T) {
+		root := fixture(t)
+		if got, err := censusTempRoot(root); err != nil || got != root {
+			t.Fatal("direct root did not retain its physical spelling")
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		root := filepath.Join(fixture(t), "missing")
+		if got, err := censusTempRoot(root); err != failure || got != "" {
+			t.Fatal("missing root did not fail closed")
+		}
+	})
+	t.Run("non_directory", func(t *testing.T) {
+		dir := fixture(t)
+		writeSource(t, dir)
+		if got, err := censusTempRoot(filepath.Join(dir, filename)); err != failure || got != "" {
+			t.Fatal("non-directory root did not fail closed")
+		}
+	})
+	t.Run("alias_parent", func(t *testing.T) {
+		requireUnixLinks(t)
+		dir := fixture(t)
+		parent := filepath.Join(dir, "physical")
+		root := filepath.Join(parent, "owned")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal("cannot create owned root")
+		}
+		writeSource(t, root)
+		alias := filepath.Join(dir, "alias")
+		if err := os.Symlink(parent, alias); err != nil {
+			t.Fatal("cannot create fixture parent alias")
+		}
+		aliasedRoot := filepath.Join(alias, "owned")
+		if aliasedRoot == root {
+			t.Fatal("fixture alias did not change the root spelling")
+		}
+		got, err := censusTempRoot(aliasedRoot)
+		if err != nil || got != root {
+			t.Fatal("aliased root did not resolve to the physical root")
+		}
+		body, err := censusReadSource(filepath.Join(got, filename))
+		if err != nil || string(body) != source {
+			t.Fatal("ordinary source under the resolved root could not be read")
+		}
+	})
+	t.Run("nested_link", func(t *testing.T) {
+		requireUnixLinks(t)
+		root, err := censusTempRoot(fixture(t))
+		if err != nil {
+			t.Fatal("cannot resolve root for nested link")
+		}
+		child := filepath.Join(root, "physical")
+		if err := os.Mkdir(child, 0o700); err != nil {
+			t.Fatal("cannot create fixture child directory")
+		}
+		writeSource(t, child)
+		alias := filepath.Join(root, "alias")
+		if err := os.Symlink(child, alias); err != nil {
+			t.Fatal("cannot create fixture child alias")
+		}
+		if body, err := censusReadSource(filepath.Join(alias, filename)); err != censusFailure("source_read") || body != nil {
+			t.Fatal("source through a nested link was not refused")
+		}
+	})
 }
 
 func TestUpdateInitializerCensusControls(t *testing.T) {
