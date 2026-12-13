@@ -498,6 +498,112 @@ export async function checkGoTestJSON(input, requiredTests = [], {diagnose = fal
   return {valid: reason === null, lines, reason};
 }
 
+
+const standalonePackage = 'github.com/witwave-ai/witself/cmd/witself-server';
+const standaloneParent = 'TestStandaloneDataProcessRestart';
+const standaloneChildren = new Set(['transcript-fact', 'memory-delete', 'narrowed-visibility']
+  .map(name => `${standaloneParent}/${name}`));
+const standaloneReceipt = "restart owner receipt: two authenticated generations, two acknowledged exits, transcript/fact/memory continuity and store counts";
+const standaloneReceiptLocation = /^ {4}standalone_data_restart_test\.go:[1-9][0-9]*: /u;
+
+async function checkStandaloneRestartJSON(input) {
+  let packageState = 'pending';
+  let parentState = 'pending';
+  let activeChild;
+  let receiptSeen = false;
+  const passedChildren = new Set();
+
+  function consume(line) {
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      return 'invalid stream';
+    }
+    if (!event || typeof event !== 'object' || Array.isArray(event)) return 'invalid stream';
+    const {Action: action, Package: packageName, Test: name, Output: output} = event;
+    if (action === 'build-fail') return 'build failed';
+    if (action === 'build-output') {
+      if (packageState !== 'pending' || packageName !== undefined || name !== undefined ||
+          typeof event.ImportPath !== 'string' || !event.ImportPath || typeof output !== 'string') return 'invalid stream';
+      return output.includes(standaloneReceipt) ? 'misplaced receipt' : null;
+    }
+    if (packageName !== standalonePackage) return 'unexpected package';
+    if (name !== undefined && name !== standaloneParent && !standaloneChildren.has(name)) return 'unexpected test';
+    if (action === 'fail') return 'test failed';
+    if (action === 'skip') return 'test skipped';
+
+    if (packageState === 'pending' && action === 'start' && name === undefined) {
+      packageState = 'running';
+      return null;
+    }
+    if (packageState !== 'running') return 'unexpected lifecycle';
+
+    if (action === 'run' && name === standaloneParent && parentState === 'pending') {
+      parentState = 'running';
+      return null;
+    }
+    if (action === 'run' && standaloneChildren.has(name) && parentState === 'running' &&
+        activeChild === undefined && !passedChildren.has(name) && !receiptSeen) {
+      activeChild = name;
+      return null;
+    }
+    if (action === 'pass' && activeChild !== undefined && name === activeChild) {
+      passedChildren.add(name);
+      activeChild = undefined;
+      return null;
+    }
+    if (action === 'pass' && name === standaloneParent && parentState === 'running' &&
+        activeChild === undefined && passedChildren.size === standaloneChildren.size) {
+      if (!receiptSeen) return 'missing receipt';
+      parentState = 'passed';
+      return null;
+    }
+    if (action === 'pass' && name === undefined && parentState === 'passed') {
+      packageState = 'passed';
+      return null;
+    }
+    if (action !== 'output') return 'unexpected lifecycle';
+    if (typeof output !== 'string') return 'invalid stream';
+
+    if (output.includes(standaloneReceipt)) {
+      const location = standaloneReceiptLocation.exec(output);
+      const message = location && output.slice(location[0].length);
+      if (message !== standaloneReceipt + '\n' && message !== standaloneReceipt + '\r\n') return 'malformed receipt';
+      if (name !== standaloneParent || parentState !== 'running') return 'misplaced receipt';
+      if (receiptSeen) return 'duplicate receipt';
+      if (activeChild !== undefined || passedChildren.size !== standaloneChildren.size) return 'early receipt';
+      receiptSeen = true;
+    }
+    if (name !== undefined && (parentState !== 'running' || name !== (activeChild ?? standaloneParent))) {
+      return 'unexpected lifecycle';
+    }
+    return null;
+  }
+
+  function failure(reason) {
+    return {valid: false, lines: [`FAIL: standalone restart proof (${reason})`], reason};
+  }
+
+  let pending = '';
+  try {
+    for await (const chunk of input) {
+      pending += chunk;
+      let newline;
+      while ((newline = pending.indexOf('\n')) !== -1) {
+        const reason = consume(pending.slice(0, newline));
+        if (reason) return failure(reason);
+        pending = pending.slice(newline + 1);
+      }
+    }
+  } catch {
+    return failure('invalid stream');
+  }
+  if (pending.length) return failure('invalid stream');
+  if (packageState !== 'passed') return failure('incomplete lifecycle');
+  return {valid: true, lines: ['PASS: standalone restart proof'], reason: null};
+}
+
 function invokedAsMain() {
   try {
     return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
@@ -512,21 +618,26 @@ if (invokedAsMain()) {
   let argumentsValid = true;
   for (let index = 0; index < args.length; index++) {
     const key = args[index];
-    if (!['--require', '--input', '--diagnose', '--package', '--manager-required'].includes(key) || options[key] !== undefined) {
+    if (!['--require', '--input', '--diagnose', '--package', '--manager-required', '--standalone-restart'].includes(key) || options[key] !== undefined) {
       argumentsValid = false;
       break;
     }
-    options[key] = ['--diagnose', '--manager-required'].includes(key) ? true : args[++index];
+    options[key] = ['--diagnose', '--manager-required', '--standalone-restart'].includes(key) ? true : args[++index];
     if (!options[key] || (typeof options[key] === 'string' && options[key].startsWith('--'))) argumentsValid = false;
   }
   if ((options['--diagnose'] || options['--package'] || options['--manager-required']) && !options['--require']) argumentsValid = false;
   if (options['--package'] && !selectablePackages.includes(options['--package'])) argumentsValid = false;
+  if (options['--standalone-restart'] && Object.keys(options).some(key => !['--standalone-restart', '--input'].includes(key))) {
+    argumentsValid = false;
+  }
   if (!argumentsValid) {
     console.error('FAIL: invalid Go test checker arguments');
     process.exitCode = 1;
   } else {
     const input = options['--input'] ? createReadStream(options['--input'], {encoding: 'utf8'}) : process.stdin.setEncoding('utf8');
-    const result = await checkGoTestJSON(input, options['--require']?.split(',') ?? [], {diagnose: options['--diagnose'], packageName: options['--package'], managerRequired: options['--manager-required'] ?? false});
+    const result = options['--standalone-restart']
+      ? await checkStandaloneRestartJSON(input)
+      : await checkGoTestJSON(input, options['--require']?.split(',') ?? [], {diagnose: options['--diagnose'], packageName: options['--package'], managerRequired: options['--manager-required'] ?? false});
     console.log(result.lines.join('\n'));
     if (!result.valid) console.error(result.reason);
     process.exitCode = result.valid ? 0 : 1;

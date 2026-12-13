@@ -7,7 +7,7 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, w
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import test from 'node:test';
-import {stripVTControlCharacters} from 'node:util';
+import {isDeepStrictEqual, stripVTControlCharacters} from 'node:util';
 import {assertGate} from './ci-product-gate.mjs';
 import {classifyChanges} from './ci-product-scope.mjs';
 import {checkGoTestJSON} from './ci-go-test-json-check.mjs';
@@ -338,7 +338,7 @@ test('database-backed workflow env maps require package databases', () => {
 });
 
 const wrapperDependencies = {
-  go: ['go-rest', 'go-rest-localcell', 'go-store', 'go-capture-principals', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'localcell-unix', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
+  go: ['go-rest', 'go-rest-localcell', 'go-store', 'go-capture-principals', 'go-standalone-restart', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'localcell-unix', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
   'release-config': ['release-config-full'],
   'homebrew-formula': ['homebrew-formula-full'],
   helm: ['helm-full'],
@@ -3177,4 +3177,294 @@ test('Go flag text matching covers environment spellings and word boundaries', (
       }
     }
   }
+});
+
+const standaloneJob = 'go-standalone-restart';
+const standaloneNeighbors = {
+  "go-capture-principals": "805a84f9eee180011959b7f088e5cb5f3a07a8c99d1626e332f9416f1b4a632f",
+  "go-capture-mixed": "bdce38be0f279d6f498a72393faef343fbdcf7ee34c48529113a898b10567681"
+};
+const standaloneSetup = "18ace7e552d0ec42c7d213c8e3505088c213d9d2bab6e18e04c41ebbf6bdc020";
+const standaloneService = {
+  "postgres": {
+    "image": "pgvector/pgvector:pg16",
+    "env": {
+      "POSTGRES_USER": "postgres",
+      "POSTGRES_PASSWORD": "witself",
+      "POSTGRES_DB": "codex_standalone_restart"
+    },
+    "ports": [
+      "5599:5432"
+    ],
+    "options": "--health-cmd \"pg_isready -h 127.0.0.1 -p 5432 -U postgres -d codex_standalone_restart\" --health-interval 5s --health-timeout 3s --health-retries 10"
+  }
+};
+const standaloneStepEnv = {
+  "GOTOOLCHAIN": "local",
+  "WITSELF_TEST_DATABASE_URL": "postgres://postgres:witself@127.0.0.1:5599/codex_standalone_restart",
+  "WITSELF_TEST_REQUIRE_PACKAGE_DATABASE": "1",
+  "WITSELF_TEST_STANDALONE_RESTART": "1"
+};
+const standaloneUnset = "unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGPASSWORD PGPASSFILE PGSERVICE PGSERVICEFILE PGOPTIONS WITSELF_TEST_STANDALONE_RESTART_BIN_DIR";
+const standaloneProofName = "Prove standalone data survives process restart";
+const standaloneBuilds = [
+  'go build -buildvcs=true -o "$proof_dir/witself-server" ./cmd/witself-server > "$proof_dir/service-build.log" 2>&1 || exit 1',
+  'go build -buildvcs=true -o "$proof_dir/witself" ./cmd/witself > "$proof_dir/cli-build.log" 2>&1 || exit 1',
+];
+const standaloneTestCommand = 'WITSELF_TEST_STANDALONE_RESTART_BIN_DIR="$proof_dir" go test -json ./cmd/witself-server -count=1 -timeout=6m -run \'^TestStandaloneDataProcessRestart$\' > "$proof_dir/proof.json" 2>&1';
+const standaloneCheckerCommand = 'node scripts/ci-go-test-json-check.mjs --standalone-restart --input "$proof_dir/proof.json" > "$proof_dir/checker.log" 2>&1';
+
+function standaloneWorkflowDigest(value) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function standaloneProofStep(ci) {
+  return ci.jobs[standaloneJob].steps.at(-1);
+}
+
+function assertStandaloneService(ci) {
+  const job = ci.jobs[standaloneJob];
+  const names = Object.keys(ci.jobs);
+  const position = names.indexOf(standaloneJob);
+  assert(position > 0 && names[position - 1] === 'go-capture-principals' && names[position + 1] === 'go-capture-mixed',
+    'standalone job position');
+  for (const [neighbor, digest] of Object.entries(standaloneNeighbors)) {
+    assert(standaloneWorkflowDigest(ci.jobs[neighbor]) === digest, 'standalone neighboring job changed');
+  }
+  assert(isDeepStrictEqual(Object.keys(job).sort(), ['if', 'needs', 'permissions', 'runs-on', 'services', 'steps', 'timeout-minutes']),
+    'standalone job fields');
+  assert(job.needs === 'changes' && job.if === "needs.changes.outputs.application == 'true'" && job['runs-on'] === "ubuntu-24.04",
+    'standalone job scope and runner');
+  assert(job['timeout-minutes'] === 25 && isDeepStrictEqual(job.permissions, {contents: 'read'}),
+    'standalone job timeout and permissions');
+  assert(isDeepStrictEqual(job.services, standaloneService), 'standalone isolated service');
+  assert(isDeepStrictEqual(ci.jobs.go.needs, ['changes', 'website', 'docs', ...wrapperDependencies.go]),
+    'standalone exact aggregate dependencies');
+  assert(standaloneWorkflowDigest(job.steps.slice(0, -1)) === standaloneSetup, 'standalone immutable setup');
+}
+
+function assertStandaloneBuilds(ci) {
+  const {run} = standaloneProofStep(ci);
+  const lines = run.split('\n');
+  assert(isDeepStrictEqual(lines.filter(line => line.startsWith('go build ')), standaloneBuilds), 'standalone two checkout builds');
+  assert(lines.includes('checkout_head=$(git rev-parse --verify HEAD 2>/dev/null) || fail') &&
+    lines.includes('[ "$checkout_head" = "$GITHUB_SHA" ] || fail') &&
+    lines.includes('  current_head=$(git rev-parse --verify HEAD 2>/dev/null) || return 1') &&
+    lines.includes('  checkout_status=$(git status --porcelain=v1 --untracked-files=all --ignored 2>/dev/null) || return 1') &&
+    lines.includes('  [ "$current_head" = "$checkout_head" ] && [ -z "$checkout_status" ]') &&
+    lines.indexOf('clean_checkout || fail') < lines.indexOf(standaloneBuilds[0]) &&
+    lines.indexOf('clean_checkout || fail') >= 0 &&
+    lines.indexOf('clean_checkout || exit 1') > lines.indexOf(standaloneBuilds[1]),
+  'standalone clean checkout fences');
+  assert(lines.includes('go mod download > "$proof_dir/modules.log" 2>&1 || exit 1') &&
+    lines.includes('verify_binary "$proof_dir/witself-server" github.com/witwave-ai/witself/cmd/witself-server || exit 1') &&
+    lines.includes('verify_binary "$proof_dir/witself" github.com/witwave-ai/witself/cmd/witself || exit 1') &&
+    run.includes('awk -v module_path="$2" -v revision="$checkout_head"'),
+  'standalone independent binary verification');
+}
+
+function assertStandaloneScope(ci) {
+  const step = standaloneProofStep(ci);
+  assert(isDeepStrictEqual(Object.keys(step).sort(), ['env', 'name', 'run', 'shell']) &&
+    step.name === standaloneProofName && step.shell === 'bash', 'standalone proof step fields');
+  assert(step.env.WITSELF_TEST_REQUIRE_PACKAGE_DATABASE === '1', 'standalone required package database companion');
+  assert(isDeepStrictEqual(step.env, standaloneStepEnv), 'standalone exact proof environment');
+  const lines = step.run.split('\n');
+  assert(isDeepStrictEqual(lines.filter(line => line.startsWith('unset ')), [standaloneUnset]),
+    'standalone conflicting environment overrides');
+  const testLines = lines.filter(line => /\bgo test\b/u.test(line));
+  assert(testLines.length === 1 && testLines[0].startsWith(standaloneTestCommand + ' || '), 'standalone exact test selector');
+  const checkerLines = lines.filter(line => /\bnode scripts\/ci-go-test-json-check\.mjs\b/u.test(line));
+  assert(checkerLines.length === 1 && checkerLines[0].startsWith(standaloneCheckerCommand + ' || '), 'standalone closed checker flags');
+}
+
+function assertStandaloneResults(ci) {
+  const lines = standaloneProofStep(ci).run.split('\n');
+  assert(lines[0] === 'umask 077' &&
+    lines.includes('runner_temp=$(cd -- "$RUNNER_TEMP" 2>/dev/null && pwd -P) || fail') &&
+    lines.includes('case "$runner_temp/" in "$checkout_dir/"*) fail ;; esac') &&
+    lines.includes('proof_dir=$(mktemp -d "$runner_temp/witself-standalone-restart.XXXXXXXX" 2>/dev/null) || fail') &&
+    lines.includes('  rm -rf -- "$proof_dir" 2>/dev/null && [ ! -e "$proof_dir" ] && [ ! -L "$proof_dir" ]') &&
+    lines.includes('  if ! cleanup || [ "$proof_status" -ne 0 ]; then') &&
+    lines.includes('trap finish EXIT') && lines.includes("trap 'exit 1' HUP INT TERM"), 'standalone private cleanup');
+  assert(lines.includes('go_status=0') && lines.includes(standaloneTestCommand + ' || go_status=$?'),
+    'standalone test process status');
+  assert(lines.includes('checker_status=0') && lines.includes(standaloneCheckerCommand + ' || checker_status=$?'),
+    'standalone checker process status');
+  assert(lines.at(-2) === '[ "$go_status" -eq 0 ] && [ "$checker_status" -eq 0 ] && clean_checkout',
+    'standalone combined statuses');
+}
+
+function assertStandaloneWorkflowRejections(check, cases) {
+  for (const [reason, change] of cases) {
+    const clean = structuredClone(workflows['ci.yml']);
+    check(clean);
+    const changed = structuredClone(clean);
+    change(changed);
+    assert.throws(() => check(changed), error => error.message === reason);
+    check(clean);
+  }
+}
+
+function changeStandaloneRun(ci, before, after) {
+  const step = standaloneProofStep(ci);
+  assert(step.run.includes(before), 'standalone mutation anchor');
+  step.run = step.run.replace(before, after);
+}
+
+// Restrict the executable shell fixture to a local scratch directory and mock
+// every Git, Go, and Node invocation in the workflow step.
+const standaloneShellFixture = String.raw`
+RUNNER_TEMP=$1
+fixture=$2
+GITHUB_SHA=checkout-revision
+fixture_dirty=
+if [ "$fixture" = dirty-before-build ]; then fixture_dirty=yes; fi
+
+git() {
+  case "$*" in
+    'rev-parse --verify HEAD')
+      if [ "$fixture" = other-head ]; then printf '%s\n' other-revision; else printf '%s\n' "$GITHUB_SHA"; fi ;;
+    'status --porcelain=v1 --untracked-files=all --ignored')
+      if [ -n "$fixture_dirty" ]; then printf '%s\n' '?? synthetic-file'; fi ;;
+    *) return 1 ;;
+  esac
+}
+go() {
+  case "$1" in
+    mod) [ "$2" = download ] ;;
+    build)
+      [ "$2" = -buildvcs=true ] && [ "$3" = -o ] || return 1
+      : > "$4" && chmod 700 "$4" || return 1
+      if [ "$fixture" = dirty-after-build ]; then fixture_dirty=yes; fi ;;
+    version)
+      local binary revision="$GITHUB_SHA"
+      binary=$(basename -- "$3") || return 1
+      case "$fixture:$binary" in
+        stale-pair:*|stale-server:witself-server|stale-cli:witself) revision=stale-revision ;;
+      esac
+      printf 'path\tgithub.com/witwave-ai/witself/cmd/%s\n' "$binary"
+      printf 'build\tvcs.revision=%s\nbuild\tvcs.modified=false\nbuild\tGOOS=linux\nbuild\tGOARCH=amd64\n' "$revision" ;;
+    test)
+      [ -d "$WITSELF_TEST_STANDALONE_RESTART_BIN_DIR" ] || return 1
+      : > "$RUNNER_TEMP/test-called"
+      printf '%s\n' 'private synthetic test output'
+      [ "$fixture" != test-fails ] ;;
+    *) return 1 ;;
+  esac
+}
+node() {
+  : > "$RUNNER_TEMP/checker-called"
+  printf '%s\n' 'private synthetic checker output'
+  [ "$fixture" != checker-fails ]
+}
+rm() {
+  [ "$fixture" != cleanup-fails ] && command rm "$@"
+}
+`;
+
+function assertStandaloneShell(fixture, {status, proofRan = true, cleaned = true}) {
+  const directory = mkdtempSync(join(tmpdir(), 'standalone-workflow-'));
+  try {
+    const checkout = join(directory, 'checkout');
+    const runner = join(directory, 'runner');
+    mkdirSync(checkout, {mode: 0o700});
+    mkdirSync(runner, {mode: 0o700});
+    const result = spawnSync('bash', ['-c', standaloneShellFixture + standaloneProofStep(workflows['ci.yml']).run,
+      'standalone fixture', runner, fixture], {cwd: checkout, encoding: 'utf8', timeout: 10000});
+    assert.equal(result.status, status, fixture);
+    const expected = status === 0 ? 'PASS: standalone restart proof\n' : 'FAIL: standalone restart proof\n';
+    assert(result.stdout === expected && result.stderr === '', 'standalone fixed workflow summary');
+    assert.equal(existsSync(join(runner, 'test-called')), proofRan, 'standalone test reached');
+    assert.equal(existsSync(join(runner, 'checker-called')), proofRan, 'standalone checker reached');
+    assert.equal(readdirSync(runner).every(name => !name.startsWith('witself-standalone-restart.')), cleaned,
+      'standalone proof directory cleanup');
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+}
+
+function contrastStandaloneShell(fixture, options) {
+  assertStandaloneShell('clean', {status: 0});
+  assertStandaloneShell(fixture, {status: 1, ...options});
+  assertStandaloneShell('clean', {status: 0});
+}
+
+test('standalone restart job owns its service and exact aggregate dependency', () => {
+  assertStandaloneService(workflows['ci.yml']);
+  assertStandaloneWorkflowRejections(assertStandaloneService, [
+    ['standalone exact aggregate dependencies', ci => { ci.jobs.go.needs = ci.jobs.go.needs.filter(name => name !== standaloneJob); }],
+    ['standalone exact aggregate dependencies', ci => { ci.jobs.go.needs.push(standaloneJob); }],
+    ['standalone exact aggregate dependencies', ci => { ci.jobs.go.needs.push('unrelated-job'); }],
+    ['standalone isolated service', ci => { ci.jobs[standaloneJob].services.postgres.image = 'synthetic-drift'; }],
+    ['standalone isolated service', ci => { ci.jobs[standaloneJob].services.postgres.ports.length = 0; }],
+    ['standalone job timeout and permissions', ci => { ci.jobs[standaloneJob]['timeout-minutes']++; }],
+    ['standalone immutable setup', ci => { ci.jobs[standaloneJob].steps[0].uses += '-drift'; }],
+    ['standalone neighboring job changed', ci => { ci.jobs['go-capture-mixed'].steps.pop(); }],
+  ]);
+
+  const ci = workflows['ci.yml'];
+  for (const [path, application] of [
+    ['cmd/witself-server/server.go', true],
+    ['docs/research/local-cell/implementation-plan.md', false],
+    ['web/product/content.mjs', false],
+  ]) {
+    const scope = classifyChanges([{
+      path, status: 'M', oldMode: '100644', newMode: '100644', oldOID: 'a'.repeat(40), newOID: 'b'.repeat(40),
+    }]);
+    assert.equal(scope.application, application);
+    assert.equal(evaluateExpression(ci.jobs[standaloneJob].if, {'needs.changes.outputs.application': String(application)}),
+      application);
+    const outputs = Object.fromEntries(Object.entries(scope).filter(([key]) => key !== 'reason').map(([key, value]) => [key, String(value)]));
+    const result = scope.application ? 'success' : 'skipped';
+    const aggregate = {
+      changes: {result: 'success', outputs},
+      docs: {result: scope.docs ? 'success' : 'skipped'},
+      website: {result: scope.website ? 'success' : 'skipped'},
+      ...Object.fromEntries(wrapperDependencies.go.map(id => [id, {result}])),
+    };
+    assert.doesNotThrow(() => assertGate(aggregate));
+    const changed = {...aggregate, [standaloneJob]: {result: scope.application ? 'failure' : 'success'}};
+    assert.throws(() => assertGate(changed), /Application gate did not match its scope: go-standalone-restart/u);
+    assert.doesNotThrow(() => assertGate(aggregate));
+  }
+});
+
+test('standalone restart job requires two clean builds at checkout HEAD', () => {
+  assertStandaloneBuilds(workflows['ci.yml']);
+  assertStandaloneWorkflowRejections(assertStandaloneBuilds, [
+    ['standalone two checkout builds', ci => changeStandaloneRun(ci, standaloneBuilds[1], standaloneBuilds[0])],
+    ['standalone two checkout builds', ci => changeStandaloneRun(ci, 'go build -buildvcs=true', 'go build -buildvcs=false')],
+    ['standalone independent binary verification', ci => changeStandaloneRun(ci, 'revision="$checkout_head"', 'revision="$built"')],
+    ['standalone clean checkout fences', ci => changeStandaloneRun(ci, 'clean_checkout || exit 1', ':')],
+  ]);
+  for (const scenario of ['stale-pair', 'stale-server', 'stale-cli', 'other-head', 'dirty-before-build', 'dirty-after-build']) {
+    contrastStandaloneShell(scenario, {proofRan: false});
+  }
+});
+
+test('standalone restart job scopes its environment and exact test selector', () => {
+  assertStandaloneScope(workflows['ci.yml']);
+  assertStandaloneWorkflowRejections(assertStandaloneScope, [
+    ['standalone required package database companion', ci => { delete standaloneProofStep(ci).env.WITSELF_TEST_REQUIRE_PACKAGE_DATABASE; }],
+    ['standalone exact proof environment', ci => { standaloneProofStep(ci).env.EXTRA_FIXTURE_OVERRIDE = '1'; }],
+    ['standalone conflicting environment overrides', ci => changeStandaloneRun(ci, standaloneUnset, ':')],
+    ['standalone exact test selector', ci => changeStandaloneRun(ci, '^TestStandaloneDataProcessRestart$', 'TestStandaloneDataProcessRestart')],
+    ['standalone exact test selector', ci => changeStandaloneRun(ci, '-count=1 -timeout=6m', '-count=2 -timeout=6m')],
+    ['standalone closed checker flags', ci => changeStandaloneRun(ci, '--standalone-restart', '--diagnose')],
+  ]);
+});
+
+test('standalone restart job requires both process and checker success', () => {
+  assertStandaloneResults(workflows['ci.yml']);
+  assertStandaloneWorkflowRejections(assertStandaloneResults, [
+    ['standalone test process status', ci => changeStandaloneRun(ci, ' || go_status=$?', ' | cat > /dev/null')],
+    ['standalone checker process status', ci => changeStandaloneRun(ci, ' || checker_status=$?', ' || true')],
+    ['standalone combined statuses', ci => changeStandaloneRun(ci, '[ "$go_status" -eq 0 ] && ', '')],
+    ['standalone combined statuses', ci => changeStandaloneRun(ci, '[ "$checker_status" -eq 0 ] && ', '')],
+    ['standalone private cleanup', ci => changeStandaloneRun(ci, 'trap finish EXIT', ':')],
+  ]);
+  contrastStandaloneShell('test-fails');
+  contrastStandaloneShell('checker-fails');
+  contrastStandaloneShell('cleanup-fails', {cleaned: false});
 });

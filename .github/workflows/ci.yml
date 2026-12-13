@@ -84,7 +84,7 @@ jobs:
   go:
     name: go
     if: ${{ always() }}
-    needs: [changes, website, docs, go-rest, go-rest-localcell, go-store, go-capture-principals, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
+    needs: [changes, website, docs, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -651,6 +651,112 @@ jobs:
           parser_exit=0
           node scripts/ci-go-test-json-check.mjs --input "$proof_json" --diagnose --package github.com/witwave-ai/witself/internal/store --require TestSyncPrincipalSeparation,TestSyncPrincipalBypassDenied,TestSyncPrincipalDowngradeDenied,TestSyncPrincipalCapabilityRevocation,TestSyncPrincipalActivationTopology,TestSyncPrincipalDProcedureContract || parser_exit=$?
           if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi
+
+  go-standalone-restart:
+    needs: changes
+    if: needs.changes.outputs.application == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: "witself"
+          POSTGRES_DB: codex_standalone_restart
+        ports:
+          - "5599:5432"
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U postgres -d codex_standalone_restart"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Prove standalone data survives process restart
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+          WITSELF_TEST_DATABASE_URL: "postgres://postgres:witself@127.0.0.1:5599/codex_standalone_restart"
+          WITSELF_TEST_REQUIRE_PACKAGE_DATABASE: "1"
+          WITSELF_TEST_STANDALONE_RESTART: "1"
+        run: |
+          umask 077
+          fail() {
+            printf '%s\n' 'FAIL: standalone restart proof'
+            exit 1
+          }
+          unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGPASSWORD PGPASSFILE PGSERVICE PGSERVICEFILE PGOPTIONS WITSELF_TEST_STANDALONE_RESTART_BIN_DIR
+
+          checkout_head=$(git rev-parse --verify HEAD 2>/dev/null) || fail
+          [ "$checkout_head" = "$GITHUB_SHA" ] || fail
+          clean_checkout() {
+            local current_head checkout_status
+            current_head=$(git rev-parse --verify HEAD 2>/dev/null) || return 1
+            checkout_status=$(git status --porcelain=v1 --untracked-files=all --ignored 2>/dev/null) || return 1
+            [ "$current_head" = "$checkout_head" ] && [ -z "$checkout_status" ]
+          }
+          clean_checkout || fail
+
+          [ -n "${RUNNER_TEMP:-}" ] || fail
+          checkout_dir=$(pwd -P 2>/dev/null) || fail
+          runner_temp=$(cd -- "$RUNNER_TEMP" 2>/dev/null && pwd -P) || fail
+          case "$runner_temp/" in "$checkout_dir/"*) fail ;; esac
+          proof_dir=$(mktemp -d "$runner_temp/witself-standalone-restart.XXXXXXXX" 2>/dev/null) || fail
+          cleanup() {
+            rm -rf -- "$proof_dir" 2>/dev/null && [ ! -e "$proof_dir" ] && [ ! -L "$proof_dir" ]
+          }
+          finish() {
+            local proof_status=$?
+            trap - EXIT
+            if ! cleanup || [ "$proof_status" -ne 0 ]; then
+              fail
+            fi
+            printf '%s\n' 'PASS: standalone restart proof'
+          }
+          trap finish EXIT
+          trap 'exit 1' HUP INT TERM
+
+          go mod download > "$proof_dir/modules.log" 2>&1 || exit 1
+          go build -buildvcs=true -o "$proof_dir/witself-server" ./cmd/witself-server > "$proof_dir/service-build.log" 2>&1 || exit 1
+          go build -buildvcs=true -o "$proof_dir/witself" ./cmd/witself > "$proof_dir/cli-build.log" 2>&1 || exit 1
+          verify_binary() {
+            [ -f "$1" ] && [ -x "$1" ] && [ ! -L "$1" ] || return 1
+            go version -m "$1" > "$proof_dir/build-info.log" 2>&1 || return 1
+            awk -v module_path="$2" -v revision="$checkout_head" '
+              $1 == "path" { paths++; path = $2 }
+              $1 == "build" && $2 ~ /^vcs[.]revision=/ { revisions++; built = $2 }
+              $1 == "build" && $2 ~ /^vcs[.]modified=/ { modifications++; modified = $2 }
+              $1 == "build" && $2 ~ /^GOOS=/ { systems++; target_os = $2 }
+              $1 == "build" && $2 ~ /^GOARCH=/ { architectures++; architecture = $2 }
+              END {
+                exit !(paths == 1 && path == module_path && revisions == 1 && built == "vcs.revision=" revision &&
+                  modifications == 1 && modified == "vcs.modified=false" &&
+                  systems == 1 && target_os == "GOOS=linux" && architectures == 1 && architecture == "GOARCH=amd64")
+              }
+            ' "$proof_dir/build-info.log" >/dev/null 2>&1
+          }
+          verify_binary "$proof_dir/witself-server" github.com/witwave-ai/witself/cmd/witself-server || exit 1
+          verify_binary "$proof_dir/witself" github.com/witwave-ai/witself/cmd/witself || exit 1
+          clean_checkout || exit 1
+
+          go_status=0
+          WITSELF_TEST_STANDALONE_RESTART_BIN_DIR="$proof_dir" go test -json ./cmd/witself-server -count=1 -timeout=6m -run '^TestStandaloneDataProcessRestart$' > "$proof_dir/proof.json" 2>&1 || go_status=$?
+          checker_status=0
+          node scripts/ci-go-test-json-check.mjs --standalone-restart --input "$proof_dir/proof.json" > "$proof_dir/checker.log" 2>&1 || checker_status=$?
+          [ "$go_status" -eq 0 ] && [ "$checker_status" -eq 0 ] && clean_checkout
 
   go-capture-mixed:
     needs: changes
