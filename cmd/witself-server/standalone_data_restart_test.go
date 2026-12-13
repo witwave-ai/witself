@@ -217,32 +217,58 @@ func (f standaloneRestartFixture) start(parent context.Context, t *testing.T) st
 	gen := standaloneGeneration{process: p}
 	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
+	var stage string
 	_, err := p.awaitStartup(ctx, func(ctx context.Context, lines <-chan string) error {
 		addresses := map[string]string{}
-		for range 2 {
+		for i := range 2 {
 			line, err := standalonePublication(ctx, lines)
 			if err != nil {
+				publication := "first listener publication"
+				if i == 1 {
+					publication = "second listener publication"
+				}
+				switch {
+				case errors.Is(err, errStandaloneNoPublication):
+					stage = publication + " closed"
+				case errors.Is(err, context.DeadlineExceeded):
+					stage = publication + " deadline exceeded"
+				case errors.Is(err, context.Canceled):
+					stage = publication + " canceled"
+				}
 				return err
 			}
 			kind, address, _ := strings.Cut(strings.TrimPrefix(line, "witself-server: "), " listening on ")
 			host, port, err := net.SplitHostPort(address)
-			if err != nil || host != "127.0.0.1" || port == "0" || addresses[kind] != "" {
+			if err != nil || host != "127.0.0.1" || port == "0" {
+				stage = "malformed listener publication"
+				return errors.New("invalid child listener publication")
+			}
+			if addresses[kind] != "" {
+				stage = "duplicate listener publication"
 				return errors.New("invalid child listener publication")
 			}
 			addresses[kind] = "http://" + address
 		}
 		if addresses["api"] == addresses["health"] || addresses["api"] == "" || addresses["health"] == "" {
+			stage = "incomplete or conflicting listener pair"
 			return errors.New("incomplete child listener publication")
 		}
-		if err := standaloneReady(ctx, p, addresses["health"]); err != nil {
+		if readinessStage, err := standaloneReady(ctx, p, addresses["health"]); err != nil {
+			stage = readinessStage
 			return err
 		}
 		self, err := client.GetSelf(ctx, addresses["api"], f.credential, client.SelfOptions{})
-		if err != nil || self.Identity != f.identity {
+		if err != nil {
+			stage = "self request failed"
+			return errors.New("ready child did not authenticate the admitted identity")
+		}
+		if self.Identity != f.identity {
+			stage = "self identity mismatch"
 			return errors.New("ready child did not authenticate the admitted identity")
 		}
 		select {
 		case <-p.done:
+			stage = "child exited before generation acknowledgement"
 			return errors.New("authenticated child exited before generation acknowledgement")
 		default:
 			gen.api = addresses["api"]
@@ -250,12 +276,15 @@ func (f standaloneRestartFixture) start(parent context.Context, t *testing.T) st
 		}
 	})
 	if err != nil {
-		t.Fatal("no authenticated readiness publication from the owned process")
+		if stage == "" {
+			stage = "unknown startup stage"
+		}
+		t.Fatal("no authenticated readiness publication from the owned process: " + stage)
 	}
 	return gen
 }
 
-func standaloneReady(ctx context.Context, p *standaloneProcess, health string) error {
+func standaloneReady(ctx context.Context, p *standaloneProcess, health string) (string, error) {
 	transport := &http.Transport{}
 	defer transport.CloseIdleConnections()
 	probe := &http.Client{Transport: transport, Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -263,7 +292,7 @@ func standaloneReady(ctx context.Context, p *standaloneProcess, health string) e
 	}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, health+"/readyz", nil)
 	if err != nil {
-		return err
+		return "readiness request construction failed", err
 	}
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
@@ -272,14 +301,22 @@ func standaloneReady(ctx context.Context, p *standaloneProcess, health string) e
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 			_ = res.Body.Close()
 			if res.StatusCode == http.StatusOK {
-				return nil
+				return "", nil
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			err := ctx.Err()
+			switch err {
+			case context.DeadlineExceeded:
+				return "readiness deadline exceeded", err
+			case context.Canceled:
+				return "readiness canceled", err
+			default:
+				return "", err
+			}
 		case <-p.done:
-			return errors.New("child exited during readiness")
+			return "child exited during readiness", errors.New("child exited during readiness")
 		case <-tick.C:
 		}
 	}
