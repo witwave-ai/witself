@@ -81,7 +81,7 @@ func censusCheckToolchainPin(manifest []byte) error {
 			}
 			directive = fields
 		}
-		inBlock = fields[len(fields)-1] == "("
+		inBlock = strings.HasSuffix(fields[len(fields)-1], "(")
 	}
 	if directive == nil {
 		return censusFailure("toolchain_pin_missing: no toolchain directive in go.mod")

@@ -889,6 +889,9 @@ func TestUpdateInitializerCensusToolchain(t *testing.T) {
 		checkPin(t, module, missing)
 		checkPin(t, module+"// "+pin, missing)
 		checkPin(t, module+"require (\n\t"+pin+")\n", missing)
+		checkPin(t, module+"require(\n\t"+pin+")\n", missing)
+		checkPin(t, module+"require(\t // block opener \t\n\t"+pin+")\n", missing)
+		checkPin(t, module+"require(\n\t"+pin+")\n"+pin, "")
 	})
 	t.Run("seal_changed", func(t *testing.T) {
 		const affected = "linux/amd64"
