@@ -110,6 +110,8 @@ func TestPostgresDatabaseRejectsWithoutLeaking(t *testing.T) {
 }
 
 type fakePostgresDatabaseCatalog struct {
+	recheckError             error
+	operations               []string
 	exists                   []bool
 	existsError              error
 	createError              error
@@ -118,10 +120,14 @@ type fakePostgresDatabaseCatalog struct {
 }
 
 func (c *fakePostgresDatabaseCatalog) DatabaseExists(_ context.Context, name string) (bool, error) {
+	c.operations = append(c.operations, "exists")
 	c.names = append(c.names, name)
 	c.queries++
 	if c.existsError != nil {
 		return false, c.existsError
+	}
+	if c.queries == 2 && c.recheckError != nil {
+		return false, c.recheckError
 	}
 	if c.queries > len(c.exists) {
 		return false, errors.New("private unexpected catalog read")
@@ -130,12 +136,14 @@ func (c *fakePostgresDatabaseCatalog) DatabaseExists(_ context.Context, name str
 }
 
 func (c *fakePostgresDatabaseCatalog) CreateDatabase(_ context.Context, name string) error {
+	c.operations = append(c.operations, "create")
 	c.names = append(c.names, name)
 	c.creates++
 	return c.createError
 }
 
 func (c *fakePostgresDatabaseCatalog) Close(context.Context) error {
+	c.operations = append(c.operations, "close")
 	c.closes++
 	return nil
 }
@@ -219,7 +227,7 @@ func TestPostgresDatabaseProvisioner(t *testing.T) {
 					t.Fatal("strict refusal did not fail each caller")
 				}
 				for _, message := range reporter.messages {
-					if message != packageDatabaseUnavailable {
+					if message != packageDatabaseUnavailable+" step=create deadline=no" {
 						t.Fatal("strict refusal message was not fixed and value-free")
 					}
 				}
@@ -294,6 +302,9 @@ func TestPostgresDatabaseURL(t *testing.T) {
 				t.Fatal("package database accessor leaked input or catalog error")
 			}
 			if test.fatal {
+				if strings.Count(output, ": "+packageDatabaseUnavailable+" step=open deadline=no\n") != 1 {
+					t.Fatal("package database accessor did not emit exactly one complete open diagnostic")
+				}
 				if strings.Count(output, packageDatabaseUnavailable) != 1 || strings.Contains(output, "NOT RUN package_database_unavailable") {
 					t.Fatal("strict accessor did not emit only its fixed fatal diagnostic")
 				}
