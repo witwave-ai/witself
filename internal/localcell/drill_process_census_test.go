@@ -7,6 +7,7 @@ import (
 
 const (
 	drillProcessAdmissionFile = "drill_process_admission.go"
+	drillProcessRecordFile    = "drill_process_record.go"
 	drillProcessLinuxFile     = "drill_process_paths_linux.go"
 	drillProcessWindowsFile   = "drill_process_paths_windows.go"
 	drillProcessOtherFile     = "drill_process_paths_other.go"
@@ -18,6 +19,9 @@ var _ func(*drillProcessPlan) error = (*drillProcessPlan).close
 func drillProcessPins(name string, file *ast.File, failures map[string]bool) map[ast.Node]bool {
 	pins := map[ast.Node]bool{}
 	want, seen := drillProcessCensus[name], map[string]bool{}
+	if name == drillProcessRecordFile {
+		want = drillProcessRecordCensus[name]
+	}
 	for _, decl := range file.Decls {
 		key := drillPublishText(decl)
 		if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -31,6 +35,13 @@ func drillProcessPins(name string, file *ast.File, failures map[string]bool) map
 						calls = append(calls, "if "+drillPublishText(branch.Cond))
 					}
 					switch drillPublishText(node) {
+					case "write := drillCopyRecordWrite", "drillCopyRenameFault != nil", "s.recordFile, s.record = published, next", `drillCopyError{reason: "record_publish"}`, `drillCopyError{reason: "record_state"}`, "drillMaxBytes", "drillReservePending", "step.kind", "drillProcessArm", "drillProcessLaunch", "drillProcessStop":
+						if name == drillProcessRecordFile {
+							calls = append(calls, drillPublishText(node))
+							for member := range ast.Preorder(node) {
+								pins[member] = true
+							}
+						}
 					case "!drillCopySupported", "[]string{drillReserveAllowance, drillReserveClone, drillRootRecordName, drillLaunchConfig, drillLaunchHBA, drillLaunchIdent}", `filepath.Join(profileDir, drillReserveClone, "pg")`:
 						for member := range ast.Preorder(node) {
 							pins[member] = true

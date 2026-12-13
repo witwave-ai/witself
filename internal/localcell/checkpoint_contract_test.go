@@ -25,7 +25,7 @@ import (
 var checkpointFiles = []string{"checkpoint.go", "checkpoint_unix.go", "checkpoint_windows.go", "checkpoint_other.go", "checkpoint_verify.go", "drill_root.go",
 	"checkpoint_root.go", "drill_storage.go", "drill_storage_linux.go", "drill_storage_darwin.go", "drill_storage_windows.go", "drill_storage_other.go",
 	"drill_reserve.go", "drill_reserve_linux.go", "drill_reserve_windows.go", "drill_reserve_other.go",
-	drillAdmissionFile, drillStartupAdmissionFile, drillPublishFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, drillPortsFile, drillProcessAdmissionFile, drillProcessLinuxFile, drillProcessWindowsFile, drillProcessOtherFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
+	drillAdmissionFile, drillStartupAdmissionFile, drillPublishFile, drillTransferFile, drillCopyRecordFile, drillSequenceFile, drillPortsFile, drillProcessAdmissionFile, drillProcessRecordFile, drillProcessLinuxFile, drillProcessWindowsFile, drillProcessOtherFile, "drill_copy_linux.go", "drill_copy_windows.go", "drill_copy_other.go",
 	"checkpoint_root_windows.go", "checkpoint_tree_unix.go", "checkpoint_tree_windows.go", "checkpoint_tree_other.go"}
 
 // checkpointForbiddenOS are calls the checkpoint files may not make (C7(e));
@@ -1020,7 +1020,7 @@ func drillAdmissionPins(name string, file *ast.File, failures map[string]bool) m
 		return drillStartupPins(file, failures)
 	} else if name == drillPublishFile {
 		return drillPublishPins(file, failures)
-	} else if drillProcessCensus[name] != nil {
+	} else if drillProcessCensus[name] != nil || name == drillProcessRecordFile {
 		return drillProcessPins(name, file, failures)
 	} else if name != drillAdmissionFile {
 		return pinned
@@ -1285,6 +1285,7 @@ func drillReserveFileTail(file *ast.File, source string, n int) (tail []string) 
 // drillRootShared are the drill_root.go declarations another checkpoint file may name.
 var drillRootShared = map[string][]string{
 	drillProcessAdmissionFile: {"drillRootNames", "drillRootRecordName"},
+	drillProcessRecordFile:    {"drillRootStage", "drillRootRecordName", "drillRootSync"},
 	drillPublishFile:          {"drillRootRecordName", "drillRootNames", "drillRootSync"},
 	drillTransferFile:         {"drillRootStage", "drillRootNames"}, drillCopyRecordFile: {"drillRootStage", "drillRootRecordName", "drillRootSync"}, drillAdmissionFile: {"drillRootHere", "drillRootNames", "drillRootRecordName", "drillRootStage"}, "drill_storage.go": {"drillRootHere", "drillRootNames"},
 	"drill_reserve.go": {"drillRootHere", "drillRootNames", "drillRootRecordName", "drillRootStage", "drillRootSync", "deleteDrillLocked"}}
@@ -1371,6 +1372,9 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 		rootFile, uses, written := slices.Contains(checkpointRootFiles, name), map[string]int{}, checkpointTreeRecordWrite(name, file)
 		selected, inventoried, opens, reserved := map[*ast.Ident]bool{}, map[ast.Node]bool{}, map[ast.Node]bool{}, map[ast.Node]bool{}
 		copyPins := drillCopyTransferPins(name, file, failures)
+		if name == drillProcessRecordFile {
+			copyPins = drillProcessPins(name, file, failures)
+		}
 		if name == drillPublishFile {
 			copyPins = drillPublishPins(file, failures)
 		}
@@ -1430,7 +1434,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 		})
 		for _, identifier := range []string{"recovery", "checkpoint"} {
 			failures["checkpoint_root_uses:"+name+":"+identifier] = !rootFile && uses[identifier] != map[string]int{"checkpoint_tree_unix.go:recovery": 36,
-				drillAdmissionFile + ":recovery": 14, drillCopyRecordFile + ":recovery": 1, drillPublishFile + ":recovery": 1, "checkpoint_tree_windows.go:recovery": 5, "checkpoint_tree_windows.go:checkpoint": 5}[name+":"+identifier] // (g)
+				drillAdmissionFile + ":recovery": 14, drillCopyRecordFile + ":recovery": 1, drillProcessRecordFile + ":recovery": 2, drillPublishFile + ":recovery": 1, "checkpoint_tree_windows.go:recovery": 5, "checkpoint_tree_windows.go:checkpoint": 5}[name+":"+identifier] // (g)
 		}
 	}
 	for _, text := range slices.Concat(slices.Collect(maps.Keys(counted)), slices.Collect(maps.Keys(checkpointRootCalls))) {
@@ -1757,7 +1761,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 						key := "drill_copy_reference:" + name + ":" + identifier.Name
 						// The ordered transfer grants also require the original calls to exist.
 						if call := syncCallees[identifier]; call != 0 {
-							if name != origin || call > 1 {
+							if call > 1 || name != origin && (name != drillProcessRecordFile || !admission[node]) {
 								failures[key] = true
 							}
 						} else if identifier != syncNames[name] {
@@ -2220,6 +2224,13 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"process_declaration", drillProcessAdmissionFile, "context.Context", "any", "drill_process_declarations:" + drillProcessAdmissionFile},
 		{"process_context", drillProcessAdmissionFile, "c.drillSourceCold(ctx)", "c.drillSourceCold(h.ctx)", "drill_process_calls:" + drillProcessAdmissionFile + ":admitDrillProcess"},
 		{"process_outside", "lifecycle.go", "func (c *Cell) begin(", "var _ = (*Cell).admitDrillProcess\nfunc (c *Cell) begin(", "reference:lifecycle.go:admitDrillProcess"},
+		{"process_record_declaration", drillProcessRecordFile, "step drillProcessStep", "step any", "drill_process_declarations:" + drillProcessRecordFile},
+		{"process_record_context", drillProcessRecordFile, "drillReadHeldRecord(ctx, published)", "drillReadHeldRecord(context.Background(), published)", "drill_process_calls:" + drillProcessRecordFile + ":publishDrillProcessRecord"},
+		{"process_record_outside", "lifecycle.go", "func (c *Cell) begin(", "var _ = (*Cell).publishDrillProcessRecord\nfunc (c *Cell) begin(", "reference:lifecycle.go:publishDrillProcessRecord"},
+		{"process_record_extra_close", drillProcessRecordFile, "s.recordFile, s.record = published, next", "_ = s.recordFile.Close()\n\ts.recordFile, s.record = published, next", "drill_process_calls:" + drillProcessRecordFile + ":publishDrillProcessRecord"},
+		{"process_record_extra_remove", drillProcessRecordFile, "s.recordFile, s.record = published, next", "_ = s.drill.Remove(drillRootRecordName)\n\ts.recordFile, s.record = published, next", "drill_process_calls:" + drillProcessRecordFile + ":publishDrillProcessRecord"},
+		{"process_record_extra_transition", drillProcessRecordFile, "return drillArm(s.record, s.op, intent)", "_, _ = drillArm(s.record, s.op, intent)\n\treturn drillArm(s.record, s.op, intent)", "drill_process_calls:" + drillProcessRecordFile + ":drillProduceArm"},
+		{"process_record_count_guard", drillProcessRecordFile, "err != nil || n != len(data)", "false || n != len(data)", "drill_process_calls:" + drillProcessRecordFile + ":publishDrillProcessRecord"},
 		{"sequence_reserve_extra", drillSequenceFile, sequenceTail, "_, _ = " + drillSequenceReserve + "\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
 		{"sequence_reserve_value", drillSequenceFile, sequenceTail, "_ = c.reserveDrillLocked\n\t" + sequenceTail, "drill_reserve_reference:" + drillSequenceFile + ":reserveDrillLocked"},
 		{"sequence_admit_extra", drillSequenceFile, drillSequenceRun, drillSequenceRun + "\n\t_, _ = " + drillSequenceAdmit, "drill_copy_reference:" + drillSequenceFile + ":admitDrillCopy"},

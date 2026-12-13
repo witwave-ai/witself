@@ -34,7 +34,7 @@ func drillJSON(t *testing.T, v any) []byte {
 }
 func TestDrillRecord(t *testing.T) {
 	base := drillFixture()
-	states := []string{"reserved", "copied", "verified", "launched", "probed", "stopped"}
+	states := []string{"reserved", "copied", "verified", "armed", "launched", "probed", "stopped"}
 	check := func(t *testing.T, err error, reason drillReason) {
 		t.Helper()
 		drillAssert(t, reason == "" && err == nil || reason != "" && errors.Is(err, drillError{reason}), "drill expected reason absent")
@@ -44,8 +44,55 @@ func TestDrillRecord(t *testing.T) {
 		_, err := drillParseRecord(data)
 		check(t, err, reason)
 	}
-	at := func(state, outcome string) drillRecord { r := base; r.State, r.Outcome = state, outcome; return r }
+	at := func(state, outcome string) drillRecord {
+		r := base
+		r.State, r.Outcome = state, outcome
+		if state == "armed" {
+			r.LaunchEvidence = drillProcessIntent()
+		}
+		return r
+	}
 	mutate := func(f func(*drillRecord)) drillRecord { r := base; f(&r); return r }
+	t.Run("state_index_known", func(t *testing.T) {
+		for want, state := range states {
+			drillAssert(t, drillStateIndex(state) == want, "state index lost the matching entry for "+state)
+		}
+	})
+	t.Run("state_index_unknown", func(t *testing.T) {
+		drillAssert(t, drillStateIndex("unknown") == -1, "state index did not exhaust the table")
+	})
+	t.Run("validate_legacy_zero_evidence", func(t *testing.T) {
+		for _, state := range []string{"reserved", "copied", "verified", "launched", "probed", "stopped"} {
+			r := at(state, "")
+			drillAssert(t, r.LaunchEvidence == (drillLaunchEvidence{}) && drillValidate(r) == nil,
+				"validation refused legacy zero evidence for "+state)
+		}
+	})
+	for _, row := range []struct {
+		name   string
+		edit   func(*drillReceipt)
+		reason drillReason
+	}{
+		{"complete", func(*drillReceipt) {}, ""},
+		{"invalid_binding", func(r *drillReceipt) { r.Binding.LayoutVersion = 0 }, drillBindingInvalid},
+		{"empty_outcome", func(r *drillReceipt) { r.Outcome = "" }, drillTransitionRefused},
+	} {
+		t.Run("parse_receipt_semantics/"+row.name, func(t *testing.T) {
+			want := drillReceipt{Format: base.Format, DrillID: base.DrillID, Binding: base.Binding, Outcome: "passed"}
+			row.edit(&want)
+			wire := drillJSON(t, want)
+			var decoded drillReceipt
+			drillAssert(t, drillDecode(wire, true, &decoded) == nil && decoded == want,
+				"receipt semantics fixture disagreed with wire admission for "+row.name)
+			got, err := drillParseReceipt(wire)
+			if row.reason == "" {
+				drillAssert(t, err == nil && got == want, "complete receipt failed semantic validation")
+			} else {
+				drillAssert(t, got == (drillReceipt{}) && err == (drillError{row.reason}),
+					"receipt semantics returned the wrong decision for "+row.name)
+			}
+		})
+	}
 	t.Run("validator_agreement", func(t *testing.T) {
 		probes := []struct {
 			value               string
@@ -81,7 +128,7 @@ func TestDrillRecord(t *testing.T) {
 				func() (drillRecord, error) { return drillParseRecord(drillJSON(t, at("reserved", "passed"))) },
 				func() (drillRecord, error) { return drillParseRecord([]byte("{")) },
 				func() (drillRecord, error) { return drillAdvance(r, r.OperationID, "stopped") },
-				func() (drillRecord, error) { return drillStop(r, r.OperationID) },
+				func() (drillRecord, error) { return drillRecordStopped(r, r.OperationID, drillStopProof{}) },
 				func() (drillRecord, error) { return drillFinish(r, r.OperationID, "passed") },
 				func() (drillRecord, error) { r.CleanupDue = false; return drillCleanup(r, true) },
 			} {
@@ -132,7 +179,7 @@ func TestDrillRecord(t *testing.T) {
 		for _, state := range states {
 			for _, outcome := range []string{"", "passed", "failed"} {
 				r := at(state, outcome)
-				if outcome == "passed" && state != "stopped" || outcome == "failed" && (state == "launched" || state == "probed") {
+				if outcome == "passed" && state != "stopped" || outcome == "failed" && (state == "armed" || state == "launched" || state == "probed") {
 					continue
 				}
 				for _, due := range []bool{false, true} {
@@ -250,7 +297,7 @@ func TestDrillRecord(t *testing.T) {
 				r := at(state, "")
 				got, err := drillAdvance(r, r.OperationID, next)
 				want := drillTransitionRefused
-				if j == i+1 {
+				if i < 2 && j == i+1 {
 					want = ""
 				}
 				check(t, err, want)
@@ -264,7 +311,7 @@ func TestDrillRecord(t *testing.T) {
 		check(t, err, drillTransitionRefused)
 	})
 	t.Run("outcome_before_stop", func(t *testing.T) {
-		for _, state := range states[:5] {
+		for _, state := range []string{"reserved", "copied", "verified", "launched", "probed"} {
 			r := at(state, "")
 			_, err := drillFinish(r, r.OperationID, "passed")
 			check(t, err, drillOutcomeBeforeStop)
@@ -273,7 +320,7 @@ func TestDrillRecord(t *testing.T) {
 		}
 	})
 	t.Run("stop_required", func(t *testing.T) {
-		for _, state := range []string{"launched", "probed"} {
+		for _, state := range []string{"armed", "launched", "probed"} {
 			r := at(state, "")
 			_, err := drillFinish(r, r.OperationID, "failed")
 			check(t, err, drillStopRequired)
@@ -291,12 +338,12 @@ func TestDrillRecord(t *testing.T) {
 		}
 	})
 	t.Run("stale_resume", func(t *testing.T) {
-		for i, state := range states[:5] {
+		for i, state := range states[:len(states)-1] {
 			r := at(state, "")
 			_, err := drillAdvance(r, "other_run", states[i+1])
-			want := drillStaleResume
-			if state == "probed" {
-				want = ""
+			want := drillTransitionRefused
+			if i < 2 {
+				want = drillStaleResume
 			}
 			check(t, err, want)
 		}
@@ -305,9 +352,9 @@ func TestDrillRecord(t *testing.T) {
 		check(t, err, drillStaleResume)
 		for _, state := range states {
 			r := at(state, "")
-			if state == "launched" || state == "probed" {
+			if state == "armed" || state == "launched" || state == "probed" {
 				var err error
-				r, err = drillStop(r, "other_run")
+				r, err = drillRecordStopped(r, "other_run", drillStopProof{drillCleanStop, r.LaunchEvidence})
 				check(t, err, "")
 				drillAssert(t, r.State == "stopped", "drill stop state unchanged")
 			}
@@ -316,7 +363,7 @@ func TestDrillRecord(t *testing.T) {
 		}
 	})
 	t.Run("resume_actions", func(t *testing.T) {
-		validity := map[string][6]drillReason{"": {"", "", "", "", "", ""}, "passed": {drillOutcomeBeforeStop, drillOutcomeBeforeStop, drillOutcomeBeforeStop, drillOutcomeBeforeStop, drillOutcomeBeforeStop, ""}, "failed": {"", "", "", drillStopRequired, drillStopRequired, ""}}
+		validity := map[string][7]drillReason{"": {"", "", "", "", "", "", ""}, "passed": {drillOutcomeBeforeStop, drillOutcomeBeforeStop, drillOutcomeBeforeStop, drillStopRequired, drillOutcomeBeforeStop, drillOutcomeBeforeStop, ""}, "failed": {"", "", "", drillStopRequired, drillStopRequired, drillStopRequired, ""}}
 		for index, state := range states {
 			for _, outcome := range []string{"", "passed", "failed"} {
 				for _, same := range []bool{false, true} {
@@ -334,7 +381,7 @@ func TestDrillRecord(t *testing.T) {
 					want := "record_failed"
 					if outcome != "" {
 						want = "none"
-					} else if state == "launched" || state == "probed" {
+					} else if state == "armed" || state == "launched" || state == "probed" {
 						want = "stop_child"
 					} else if same {
 						want = "continue"
@@ -416,7 +463,7 @@ func TestDrillRecord(t *testing.T) {
 			r := at(state, "")
 			before := r
 			_, _ = drillAdvance(r, r.OperationID, "copied")
-			_, _ = drillStop(r, "other_run")
+			_, _ = drillRecordStopped(r, "other_run", drillStopProof{drillCleanStop, r.LaunchEvidence})
 			_, _ = drillFinish(r, r.OperationID, "passed")
 			_, _ = drillCleanup(r, false)
 			_, _ = drillResume(r, "other_run")
@@ -510,14 +557,27 @@ func drillContract(sources map[string]string) string {
 				return "references"
 			}
 		}
+		if name == drillProcessRecordFile {
+			pins = drillProcessPins(name, other, map[string]bool{})
+		}
 		ast.Inspect(other, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "LaunchEvidence" {
+				found = true
+			}
+			if assign, ok := n.(*ast.AssignStmt); ok && (name == "drill_root.go" || name == "drill_reserve.go" || name == drillAdmissionFile || name == drillProcessRecordFile) {
+				for _, lhs := range assign.Lhs {
+					sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr)
+					found = found || ok && sel.Sel.Name == "State"
+				}
+			}
 			if id, ok := n.(*ast.Ident); ok && f.Scope.Objects[id.Name] != nil {
 				allowedRoot := name == "drill_root.go" && (id.Name == "drillParseRecord" || id.Name == "drillValidID" || id.Name == "drillMaxBytes" || id.Name == "drillRecord") ||
 					name == "drill_storage.go" && id.Name == "drillValidID" ||
 					name == "drill_reserve.go" && (id.Name == "drillRecord" || id.Name == "drillBinding" || id.Name == "drillFormat" || id.Name == "drillValidOperationID" ||
 						id.Name == "drillValidID" || id.Name == "drillParseRecord")
 				copyRecord := name == drillAdmissionFile && slices.Contains([]string{"drillRecord", "drillBinding", "drillMaxBytes"}, id.Name)
-				found = found || !allowedRoot && !pins[n] && !copyRecord
+				processRecord := name == drillProcessRecordFile && slices.Contains([]string{"drillLaunchEvidence", "drillStopProof", "drillRecord"}, id.Name)
+				found = found || !allowedRoot && !pins[n] && !copyRecord && !processRecord
 			}
 			return true
 		})
@@ -601,6 +661,8 @@ func TestDrillRecordSourceContract(t *testing.T) {
 		{"root_allowlist_not_global", "references", func(s map[string]string) {
 			s["drill_probe.go"] = "package localcell; func drillProbe() { _ = drillParseRecord }"
 		}},
+		{"root_state_write", "references", func(s map[string]string) { s["drill_root.go"] += "\n" + `func p(r *drillRecord) { r.State = "armed" }` }},
+		{"launch_read", "references", func(s map[string]string) { s["drill_root.go"] += "\nfunc p(r drillRecord) { _ = r.LaunchEvidence }" }},
 		{"storage_forbidden_reference", "references", func(s map[string]string) {
 			s["drill_storage.go"] += "\nfunc drillStorageProbe() { _ = drillAdvance }"
 		}},
