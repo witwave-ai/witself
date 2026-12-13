@@ -208,10 +208,12 @@ func (f standaloneRestartFixture) start(parent context.Context, t *testing.T) st
 		"WITSELF_RUNTIME=local", "WITSELF_LOCAL_ACCOUNT_ID="+f.identity.AccountID,
 		"WITSELF_DATABASE_URL="+f.dsn, "WITSELF_FACT_DELETION_ENABLED=1",
 		"WITSELF_API_ADDR=127.0.0.1:0", "WITSELF_HEALTH_ADDR=127.0.0.1:0", "WITSELF_METRICS_ADDR=127.0.0.1:0")
+	var diagnostic standaloneRestartDiagnostic
 	p := startStandaloneProcess(t, cmd, func(line string) string {
 		if strings.HasPrefix(line, "witself-server: api listening on ") || strings.HasPrefix(line, "witself-server: health listening on ") {
 			return line
 		}
+		diagnostic.observeLine(line)
 		return ""
 	})
 	gen := standaloneGeneration{process: p}
@@ -229,6 +231,7 @@ func (f standaloneRestartFixture) start(parent context.Context, t *testing.T) st
 				}
 				switch {
 				case errors.Is(err, errStandaloneNoPublication):
+					diagnostic.observeClosure(p, time.Now())
 					stage = publication + " closed"
 				case errors.Is(err, context.DeadlineExceeded):
 					stage = publication + " deadline exceeded"
@@ -279,7 +282,7 @@ func (f standaloneRestartFixture) start(parent context.Context, t *testing.T) st
 		if stage == "" {
 			stage = "unknown startup stage"
 		}
-		t.Fatal("no authenticated readiness publication from the owned process: " + stage)
+		t.Fatal("no authenticated readiness publication from the owned process: " + stage + diagnostic.suffix(p.naturalExit))
 	}
 	return gen
 }

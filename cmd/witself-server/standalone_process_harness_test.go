@@ -17,11 +17,13 @@ import (
 const standaloneExitBudget = 5 * time.Second
 
 type standaloneProcess struct {
-	process    *os.Process
-	published  <-chan string
-	done       chan struct{}
-	state      *os.ProcessState
-	outputDone chan struct{}
+	process     *os.Process
+	published   <-chan string
+	done        chan struct{}
+	state       *os.ProcessState
+	outputDone  chan struct{}
+	launched    time.Time
+	naturalExit standaloneRestartExit
 }
 
 func startStandaloneProcess(t *testing.T, cmd *exec.Cmd, publish func(string) string) *standaloneProcess {
@@ -31,6 +33,7 @@ func startStandaloneProcess(t *testing.T, cmd *exec.Cmd, publish func(string) st
 		t.Fatal("open private child publication pipe")
 	}
 	cmd.Stderr = writer
+	launched := time.Now()
 	if err := cmd.Start(); err != nil {
 		_ = reader.Close()
 		_ = writer.Close()
@@ -41,6 +44,7 @@ func startStandaloneProcess(t *testing.T, cmd *exec.Cmd, publish func(string) st
 	child := &standaloneProcess{
 		process: cmd.Process, published: lines,
 		done: make(chan struct{}), outputDone: make(chan struct{}),
+		launched: launched,
 	}
 	go func() {
 		defer close(child.outputDone)
@@ -122,6 +126,7 @@ func (p *standaloneProcess) awaitStartup(ctx context.Context, observe func(conte
 			ctx, cancel := context.WithTimeout(context.Background(), standaloneExitBudget)
 			defer cancel()
 			if state, waitErr := p.wait(ctx); waitErr == nil {
+				p.naturalExit = standaloneRestartProcessExit(state)
 				return state, err
 			}
 		}
