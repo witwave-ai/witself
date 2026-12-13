@@ -185,7 +185,10 @@ func TestStandaloneProcessHarness(t *testing.T) {
 		})
 		cmd.Stdin = reader
 		child := startStandaloneProcess(t, cmd, func(line string) string {
-			value, _ := strings.CutPrefix(line, "fixture: ")
+			value, tagged := strings.CutPrefix(line, "fixture: ")
+			if !tagged {
+				return ""
+			}
 			return value
 		})
 		_ = reader.Close()
@@ -285,6 +288,9 @@ func standaloneFakeProcess(root string, args []string) {
 	} else if reflect.DeepEqual(args, []string{"hold"}) {
 		_, _ = io.WriteString(os.Stderr, "fixture: entered\n")
 	} else {
+		if _, err := io.WriteString(os.Stderr, "synthetic startup refusal\n"); err != nil {
+			os.Exit(17)
+		}
 		os.Exit(19)
 	}
 	_, _ = io.Copy(io.Discard, os.Stdin)
