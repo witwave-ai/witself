@@ -1,0 +1,462 @@
+package trust
+
+import (
+	"bytes"
+	"context"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+type hostStartFixture struct {
+	root       string
+	generation Generation
+	host       string
+}
+
+func hostStartFixtureFor(root string, g Generation) hostStartFixture {
+	return hostStartFixture{
+		root: root, generation: g,
+		host: filepath.Join(root, "payload", g.Name, filepath.FromSlash(g.Host)),
+	}
+}
+
+func activatedHostStartFixture(t *testing.T) hostStartFixture {
+	t.Helper()
+	root, g, clock := payloadFixture(t)
+	if _, _, err := Activate(t.Context(), root, g.Name, clock); err != nil {
+		t.Fatalf("fixture activation refused: %s", reasonOf(err))
+	}
+	return hostStartFixtureFor(root, g)
+}
+
+func nestedHostStartFixture(t *testing.T) hostStartFixture {
+	t.Helper()
+	f := payloadInput(t)
+	set, err := ParseComponentSet(f.set.Document)
+	if err != nil {
+		t.Fatal("fixture manifest read failed")
+	}
+	set.ReleaseSequence++
+	components := set.Platforms[0].Components
+	for i := range components {
+		c := &components[i]
+		if c.Role != "service_host" {
+			continue
+		}
+		c.Inventory[0].Path = "bin/nested/host"
+		archive := payloadArchive(t, c.Inventory[0].Path, []byte("data"))
+		c.Archive.Size = uint64(len(archive))
+		c.Archive.SHA256 = digestBytes(archive)
+		if os.WriteFile(f.archives[c.Role], archive, 0600) != nil {
+			t.Fatal("fixture nested archive write failed")
+		}
+	}
+	release, _ := verifierFixtureKey(t, "release-1")
+	f.set.Document, f.set.Envelope = verifierSign(t, set, "component_set", release)
+	parsed, err := ParseComponentSet(f.set.Document)
+	if err != nil {
+		t.Fatal("fixture nested manifest read failed")
+	}
+	f.components = parsed.Platforms[0].Components
+	if out := f.v.AcceptSet(f.set.Document, f.set.Envelope, f.components); !out.Accepted {
+		t.Fatalf("fixture nested acceptance refused: %s", out.Reason)
+	}
+	g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+	if err != nil {
+		t.Fatalf("fixture nested stage refused: %s", reasonOf(err))
+	}
+	if _, _, err := Activate(t.Context(), f.root, g.Name, f.clock); err != nil {
+		t.Fatalf("fixture nested activation refused: %s", reasonOf(err))
+	}
+	return hostStartFixtureFor(f.root, g)
+}
+
+func pendingHostStartFixture(t *testing.T) hostStartFixture {
+	t.Helper()
+	f := payloadInput(t)
+	active, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+	if err != nil {
+		t.Fatal("fixture active generation stage failed")
+	}
+	if _, _, err := Activate(t.Context(), f.root, active.Name, f.clock); err != nil {
+		t.Fatal("fixture activation failed")
+	}
+	f = payloadNext(t, f, 2)
+	pending, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+	if err != nil {
+		t.Fatal("fixture pending generation stage failed")
+	}
+	fixture := hostStartFixtureFor(f.root, active)
+	editHostStartJournal(t, fixture, func(j *HandoffJournal) {
+		if handoffTransition(j, pending.Name, "activating") != nil {
+			t.Fatal("fixture pending transition failed")
+		}
+	})
+	return fixture
+}
+
+func editHostStartJournal(t *testing.T, f hostStartFixture, edit func(*HandoffJournal)) {
+	t.Helper()
+	j, err := loadHandoff(f.root)
+	if err != nil {
+		t.Fatal("fixture journal read failed")
+	}
+	edit(&j)
+	if saveHandoff(f.root, &j) != nil {
+		t.Fatal("fixture journal write failed")
+	}
+}
+
+func writeHostStartFence(t *testing.T, f hostStartFixture) {
+	t.Helper()
+	if os.WriteFile(filepath.Join(f.root, "payload", ".handoff.lock"), []byte("fixture fence"), 0600) != nil {
+		t.Fatal("fixture fence write failed")
+	}
+}
+
+func assertHostStartAccepted(t *testing.T, f hostStartFixture, got hostStartObservation, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("host observation refused: %s", reasonOf(err))
+	}
+	want, err := readHostIdentity(f.host)
+	if err != nil || want == (HostIdentity{}) || got != (hostStartObservation{identity: want}) {
+		t.Fatal("host observation differs from fixture identity")
+	}
+}
+
+func assertHostStartRefused(t *testing.T, scenario string, got hostStartObservation, err error, want Reason) {
+	t.Helper()
+	if err != want {
+		t.Fatalf("%s: host observation reason %s, want %s", scenario, reasonOf(err), want)
+	}
+	if got != (hostStartObservation{}) {
+		t.Fatalf("%s: refusal returned a usable observation", scenario)
+	}
+}
+
+func TestHostStartObservation(t *testing.T) {
+	t.Run("accepted", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartAccepted(t, f, got, err)
+
+		state := &FileState{dir: filepath.Join(f.root, "trust")}
+		root, public := verifierFixtureKey(t, "root-a")
+		_, release := verifierFixtureKey(t, "release-1")
+		v := NewVerifier(verifierOptions(public, state))
+		verifierDelegate(t, v, root, release, func(d *Delegation) {
+			d.DelegationSequence = 2
+			d.RevokedKeyIDs = []string{release.KeyID}
+		})
+		got, err = observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartAccepted(t, f, got, err)
+	})
+	t.Run("nested", func(t *testing.T) {
+		f := nestedHostStartFixture(t)
+		if f.generation.Host != "service_host/bin/nested/host" {
+			t.Fatal("fixture did not stage the nested member")
+		}
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartAccepted(t, f, got, err)
+	})
+	t.Run("history", func(t *testing.T) {
+		root, _, active := handoffSupersededFixture(t)
+		f := hostStartFixtureFor(root, active)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartAccepted(t, f, got, err)
+	})
+	t.Run("absent", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		if os.Remove(filepath.Join(f.root, "payload", "handoff.json")) != nil {
+			t.Fatal("fixture journal removal failed")
+		}
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "absent journal", got, err, ReasonHandoffTransition)
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		for _, test := range []struct {
+			name    string
+			corrupt func(string) error
+			want    Reason
+		}{
+			{"non-private journal", func(name string) error { return os.Chmod(name, 0644) }, ReasonStateIO},
+			{"malformed journal", func(name string) error { return os.WriteFile(name, []byte("{"), 0600) }, ReasonStateInvalid},
+		} {
+			f := activatedHostStartFixture(t)
+			if test.corrupt(filepath.Join(f.root, "payload", "handoff.json")) != nil {
+				t.Fatal("fixture journal change failed")
+			}
+			got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+			assertHostStartRefused(t, test.name, got, err, test.want)
+		}
+	})
+	t.Run("unsettled", func(t *testing.T) {
+		f := pendingHostStartFixture(t)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "active alongside pending", got, err, ReasonHandoffTransition)
+	})
+	t.Run("mismatch", func(t *testing.T) {
+		root, previous, active := handoffSupersededFixture(t)
+		f := hostStartFixtureFor(root, previous)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "selection differs from active", got, err, ReasonHandoffTransition)
+
+		for _, test := range []struct {
+			name string
+			edit func(*ActivationReceipt)
+			want Reason
+		}{
+			{"receipt generation", func(r *ActivationReceipt) { r.Generation = active.Name }, ReasonStateInvalid},
+			{"receipt version", func(r *ActivationReceipt) { r.Version++ }, ReasonPayloadIdentity},
+			{"receipt path", func(r *ActivationReceipt) { r.Host += ".other" }, ReasonPayloadIdentity},
+		} {
+			f := activatedHostStartFixture(t)
+			editHostStartJournal(t, f, func(j *HandoffJournal) { test.edit(j.Generations[f.generation.Name].Receipt) })
+			got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+			assertHostStartRefused(t, test.name, got, err, test.want)
+		}
+	})
+	t.Run("arguments", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		editHostStartJournal(t, f, func(j *HandoffJournal) {
+			j.Generations[f.generation.Name].Receipt.Args = []string{"fixture"}
+		})
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "nonempty receipt arguments", got, err, ReasonPayloadIdentity)
+	})
+	t.Run("member", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		other := filepath.Join(f.root, "other-host")
+		if os.Link(f.host, other) != nil {
+			t.Fatal("fixture hard link unavailable")
+		}
+		host, err := readHostIdentity(f.host)
+		if err != nil {
+			t.Fatal("fixture host identity read failed")
+		}
+		alias, err := readHostIdentity(other)
+		if err != nil || alias != host {
+			t.Fatal("alternate fixture path lacks the same identity")
+		}
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, other)
+		assertHostStartRefused(t, "different path with same identity", got, err, ReasonPayloadIdentity)
+
+		if os.Remove(f.host) != nil {
+			t.Fatal("fixture member removal failed")
+		}
+		got, err = observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "absent declared member", got, err, ExtractMissing)
+	})
+	t.Run("inventory", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		var member string
+		for _, component := range f.generation.Components {
+			if component.Component.Role != "service_host" {
+				member = filepath.Join(f.root, "payload", f.generation.Name, component.Directory,
+					filepath.FromSlash(component.Component.Inventory[0].Path))
+				break
+			}
+		}
+		if member == "" || os.WriteFile(member, []byte("edit"), 0600) != nil {
+			t.Fatal("fixture inventory change failed")
+		}
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "same-size non-host content change", got, err, ExtractEntryDigest)
+	})
+	t.Run("identity", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		candidate := filepath.Join(f.root, "replacement")
+		if os.WriteFile(candidate, []byte("data"), 0755) != nil {
+			t.Fatal("fixture replacement write failed")
+		}
+		before, err := readHostIdentity(f.host)
+		if err != nil {
+			t.Fatal("fixture original identity read failed")
+		}
+		if os.Rename(candidate, f.host) != nil {
+			t.Fatal("fixture host replacement failed")
+		}
+		after, err := readHostIdentity(f.host)
+		if err != nil || before == after || before.Digest != after.Digest || before.Size != after.Size {
+			t.Fatal("fixture replacement did not isolate file identity")
+		}
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "same bytes at replaced identity", got, err, ReasonPayloadIdentity)
+	})
+	t.Run("offline", func(t *testing.T) {
+		for _, test := range []struct {
+			name string
+			edit func(*StateSnapshot, string)
+			want Reason
+		}{
+			{"missing installation", func(s *StateSnapshot, digest string) { delete(s.Installed, digest) }, ReasonNotInstalled},
+			{"wrong installed platform", func(s *StateSnapshot, digest string) {
+				record := s.Installed[digest]
+				record.Arch = "arm64"
+				s.Installed[digest] = record
+			}, ReasonWrongPlatform},
+		} {
+			f := activatedHostStartFixture(t)
+			state := &FileState{dir: filepath.Join(f.root, "trust")}
+			if state.Update(func(s *StateSnapshot) error {
+				test.edit(s, f.generation.ManifestDigest)
+				return nil
+			}) != nil {
+				t.Fatal("fixture current state change failed")
+			}
+			got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+			assertHostStartRefused(t, test.name, got, err, test.want)
+		}
+	})
+	t.Run("canceled", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		got, err := observeHostStart(ctx, f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "canceled context", got, err, ReasonStateIO)
+	})
+	t.Run("fence", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		writeHostStartFence(t, f)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "payload writer fence", got, err, ReasonStateIO)
+	})
+}
+
+type hostStartFixtureEntry struct {
+	info     fs.FileInfo
+	contents []byte
+}
+
+func hostStartFixtureSnapshot(t *testing.T, root string) map[string]hostStartFixtureEntry {
+	t.Helper()
+	entries := map[string]hostStartFixtureEntry{}
+	if err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(root, name)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		var contents []byte
+		if !info.IsDir() {
+			if !info.Mode().IsRegular() {
+				return fs.ErrInvalid
+			}
+			contents, err = os.ReadFile(name)
+			if err != nil {
+				return err
+			}
+		}
+		entries[relative] = hostStartFixtureEntry{info: info, contents: contents}
+		return nil
+	}); err != nil {
+		t.Fatal("fixture snapshot failed")
+	}
+	return entries
+}
+
+func assertHostStartFixtureUnchanged(t *testing.T, before, after map[string]hostStartFixtureEntry) {
+	t.Helper()
+	if len(before) != len(after) {
+		t.Fatal("fixture entry count changed")
+	}
+	for name, old := range before {
+		current, ok := after[name]
+		if !ok || old.info.Mode() != current.info.Mode() || !os.SameFile(old.info, current.info) ||
+			!bytes.Equal(old.contents, current.contents) {
+			t.Fatal("fixture entry, mode, identity, or contents changed")
+		}
+	}
+}
+
+func TestHostStartObservationReadOnly(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		before := hostStartFixtureSnapshot(t, f.root)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartAccepted(t, f, got, err)
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, f.root))
+	})
+	t.Run("refusal", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		before := hostStartFixtureSnapshot(t, f.root)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host+".other")
+		assertHostStartRefused(t, "different candidate", got, err, ReasonPayloadIdentity)
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, f.root))
+	})
+	t.Run("pending", func(t *testing.T) {
+		f := pendingHostStartFixture(t)
+		before := hostStartFixtureSnapshot(t, f.root)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "unreconciled activation", got, err, ReasonHandoffTransition)
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, f.root))
+	})
+	t.Run("missing_state", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		if os.RemoveAll(filepath.Join(f.root, "trust")) != nil {
+			t.Fatal("fixture trust directory removal failed")
+		}
+		before := hostStartFixtureSnapshot(t, f.root)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "missing trust directory", got, err, ReasonStateIO)
+		after := hostStartFixtureSnapshot(t, f.root)
+		if _, ok := after["trust"]; ok {
+			t.Fatal("observation created a trust directory")
+		}
+		assertHostStartFixtureUnchanged(t, before, after)
+	})
+	t.Run("drift", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		alternate := filepath.Join(f.root, "alternate")
+		if os.WriteFile(alternate, []byte("edit"), 0500) != nil {
+			t.Fatal("fixture alternate bytes unavailable")
+		}
+		alternateIdentity, err := readHostIdentity(alternate)
+		if err != nil {
+			t.Fatal("fixture alternate observation failed")
+		}
+		before := hostStartFixtureSnapshot(t, f.root)
+		reads := 0
+		got, err := observeHostStartWithIdentity(t.Context(), f.root, f.generation.Name, f.host,
+			func(name string) (HostIdentity, error) {
+				reads++
+				identity, err := readHostIdentity(name)
+				if reads == 2 {
+					if identity.Size != alternateIdentity.Size || identity.Digest == alternateIdentity.Digest {
+						t.Fatal("fixture readings did not isolate changed bytes")
+					}
+					identity.Digest = alternateIdentity.Digest
+				}
+				return identity, err
+			})
+		assertHostStartRefused(t, "changed final read", got, err, ReasonPayloadIdentity)
+		if reads != 2 {
+			t.Fatal("observation did not perform both identity reads")
+		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, f.root))
+	})
+	t.Run("fence", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		writeHostStartFence(t, f)
+		before := hostStartFixtureSnapshot(t, f.root)
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "existing fence", got, err, ReasonStateIO)
+		after := hostStartFixtureSnapshot(t, f.root)
+		name := filepath.Join("payload", ".handoff.lock")
+		a, aOK := before[name]
+		b, bOK := after[name]
+		if !aOK || !bOK || !os.SameFile(a.info, b.info) || !bytes.Equal(a.contents, b.contents) {
+			t.Fatal("observation removed, replaced, or changed the fence")
+		}
+		assertHostStartFixtureUnchanged(t, before, after)
+	})
+}
