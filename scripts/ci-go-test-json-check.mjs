@@ -639,7 +639,7 @@ if (invokedAsMain()) {
       ? await checkStandaloneRestartJSON(input)
       : await checkGoTestJSON(input, options['--require']?.split(',') ?? [], {diagnose: options['--diagnose'], packageName: options['--package'], managerRequired: options['--manager-required'] ?? false});
     console.log(result.lines.join('\n'));
-    if (!result.valid) console.error(result.reason);
+  if (!result.valid && !options['--standalone-restart']) console.error(result.reason);
     process.exitCode = result.valid ? 0 : 1;
   }
 }
