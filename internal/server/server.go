@@ -3079,7 +3079,7 @@ func apiMux(cfg Config) http.Handler {
 			mux.HandleFunc("POST /v1/transcripts/{transcript}/entries", appendTranscriptEntryHandler(cfg.AuthenticatePrincipal, cfg.AppendTranscriptEntry))
 		}
 		if cfg.AppendTranscriptEntries != nil {
-			mux.HandleFunc("POST /v1/transcripts/{transcript}/entries:batch", appendTranscriptEntriesHandler(cfg.AuthenticatePrincipal, cfg.AppendTranscriptEntries))
+			mux.HandleFunc("POST /v1/transcripts/{transcript}/entries:batch", appendTranscriptEntriesHandler(cfg.AuthenticatePrincipal, cfg.AppendTranscriptEntries, os.Stderr))
 		}
 		if cfg.RedactTranscriptEntries != nil {
 			mux.HandleFunc("POST /v1/transcripts/{transcript}/entries:redact", redactTranscriptEntriesHandler(cfg.AuthenticatePrincipal, cfg.RedactTranscriptEntries))
@@ -4097,7 +4097,9 @@ func appendTranscriptEntryHandler(auth PrincipalAuthFunc, appendEntry func(conte
 	})
 }
 
-func appendTranscriptEntriesHandler(auth PrincipalAuthFunc, appendEntries func(context.Context, DomainPrincipal, string, []AppendTranscriptEntryRequest) ([]TranscriptEntry, error)) http.HandlerFunc {
+const transcriptBatchAppendRoute = "POST /v1/transcripts/{transcript}/entries:batch"
+
+func appendTranscriptEntriesHandler(auth PrincipalAuthFunc, appendEntries func(context.Context, DomainPrincipal, string, []AppendTranscriptEntryRequest) ([]TranscriptEntry, error), diagnostic io.Writer) http.HandlerFunc {
 	return requireDomainPrincipal(auth, func(w http.ResponseWriter, r *http.Request, p DomainPrincipal) {
 		if p.Kind != PrincipalKindAgent {
 			writeJSONError(w, http.StatusForbidden, "only an agent token may append transcript entries")
@@ -4126,6 +4128,7 @@ func appendTranscriptEntriesHandler(auth PrincipalAuthFunc, appendEntries func(c
 			return
 		case err != nil:
 			writeJSONError(w, http.StatusInternalServerError, "could not append transcript entries")
+			_, _ = fmt.Fprintln(diagnostic, "witself-server: route="+transcriptBatchAppendRoute+" status=500 class="+transcriptBatchAppendErrorClass(err))
 			return
 		}
 		if entries == nil {
@@ -4135,6 +4138,37 @@ func appendTranscriptEntriesHandler(auth PrincipalAuthFunc, appendEntries func(c
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": "witself.v0", "entries": entries})
 	})
+}
+
+func transcriptBatchAppendErrorClass(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context_deadline_exceeded"
+	}
+
+	var dbErr interface{ SQLState() string }
+	if !errors.As(err, &dbErr) {
+		return "other"
+	}
+
+	switch dbErr.SQLState() {
+	case "23505":
+		return "database_unique"
+	case "23503":
+		return "database_foreign_key"
+	case "23514":
+		return "database_check"
+	case "40001":
+		return "database_serialization"
+	case "40P01":
+		return "database_deadlock"
+	case "57014":
+		return "database_query_cancel"
+	default:
+		return "database_other"
+	}
 }
 
 func listTranscriptsHandler(auth PrincipalAuthFunc, list func(context.Context, DomainPrincipal) ([]Transcript, error)) http.HandlerFunc {
