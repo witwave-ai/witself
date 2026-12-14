@@ -45,7 +45,7 @@ func TouchAgentActivity(ctx context.Context, endpoint, token string, in AgentAct
 		Activity AgentActivity `json:"activity"`
 	}
 	url := strings.TrimRight(endpoint, "/") + "/v1/self/activity"
-	if err := doJSON(ctx, http.MethodPost, url, token, body, &out); err != nil {
+	if err := doJSONWithOptions(ctx, http.MethodPost, url, token, body, &out, jsonRequestOptions{preserveHTTPStatus: true}); err != nil {
 		return AgentActivity{}, err
 	}
 	return out.Activity, nil

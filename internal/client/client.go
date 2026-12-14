@@ -108,6 +108,17 @@ func (e *MessageRateLimitError) Error() string {
 
 func (e *MessageRateLimitError) Unwrap() error { return ErrMessageRateLimited }
 
+// HTTPStatusError preserves the HTTP status of a server error and wraps the
+// decoded error returned by the request.
+type HTTPStatusError struct {
+	StatusCode int
+	cause      error
+}
+
+func (e *HTTPStatusError) Error() string { return e.cause.Error() }
+
+func (e *HTTPStatusError) Unwrap() error { return e.cause }
+
 // APIError preserves one stable, value-free server error code that does not
 // have a richer domain-specific client type. HTTP status wrappers still carry
 // the broad forbidden/not-found/conflict classification.
@@ -356,6 +367,12 @@ func Whoami(ctx context.Context, endpoint, token string) (operatorID, accountID 
 
 // doJSON performs an authenticated JSON request and decodes the response into
 // out (if non-nil), mapping common statuses to friendly errors.
+const defaultJSONRequestTimeout = 15 * time.Second
+
+type jsonRequestOptions struct {
+	preserveHTTPStatus bool
+}
+
 func doJSON(ctx context.Context, method, url, token string, body []byte, out any) error {
 	return doJSONWithHeaders(ctx, method, url, token, nil, body, out)
 }
@@ -363,7 +380,7 @@ func doJSON(ctx context.Context, method, url, token string, body []byte, out any
 // doJSONWithHeaders is the same as doJSON but lets callers set extra request
 // headers (e.g. X-Witself-Email for the CP's optional email hint).
 func doJSONWithHeaders(ctx context.Context, method, url, token string, headers map[string]string, body []byte, out any) error {
-	return doJSONWithHeadersTimeout(ctx, method, url, token, headers, body, out, 15*time.Second)
+	return doJSONWithHeadersTimeout(ctx, method, url, token, headers, body, out, defaultJSONRequestTimeout)
 }
 
 var accountRateLimitWait = func(ctx context.Context, d time.Duration) error {
@@ -378,6 +395,14 @@ var accountRateLimitWait = func(ctx context.Context, d time.Duration) error {
 }
 
 func doJSONWithHeadersTimeout(ctx context.Context, method, url, token string, headers map[string]string, body []byte, out any, timeout time.Duration) error {
+	return doJSONRequest(ctx, method, url, token, headers, body, out, timeout, jsonRequestOptions{})
+}
+
+func doJSONWithOptions(ctx context.Context, method, url, token string, body []byte, out any, opts jsonRequestOptions) error {
+	return doJSONRequest(ctx, method, url, token, nil, body, out, defaultJSONRequestTimeout, opts)
+}
+
+func doJSONRequest(ctx context.Context, method, url, token string, headers map[string]string, body []byte, out any, timeout time.Duration, opts jsonRequestOptions) error {
 	var rdr io.Reader
 	if body != nil {
 		rdr = bytes.NewReader(body)
@@ -463,7 +488,11 @@ func doJSONWithHeadersTimeout(ctx context.Context, method, url, token string, he
 	case resp.StatusCode == http.StatusForbidden:
 		return forbiddenError{cause: responseError(resp, "forbidden")}
 	case resp.StatusCode >= 300:
-		return responseError(resp, "request failed: "+resp.Status)
+		cause := responseError(resp, "request failed: "+resp.Status)
+		if opts.preserveHTTPStatus && resp.StatusCode >= http.StatusInternalServerError && resp.StatusCode <= 599 {
+			return &HTTPStatusError{StatusCode: resp.StatusCode, cause: cause}
+		}
+		return cause
 	}
 	if out != nil {
 		if bounded, ok := out.(interface{ maxResponseBytes() int64 }); ok {
