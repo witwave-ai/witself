@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -26,17 +28,19 @@ const (
 	updateEntryLaunchFailed
 	updateEntryLaunchFixtureFailed
 	updateEntryStartingSampleFailed
+	updateEntryWrongEnvironment
 )
 
 const (
-	updateEntryGoroutine  = 1
-	updateEntryDescriptor = 3
-	updateEntryFile       = 9
-	updateEntryMeasured   = 64
-	updateEntryPostSample = updateEntryMeasured + 27
-	updateEntryLaunch     = "--update-entry-launch"
-	updateEntryAmbientFD  = "inherited_descriptor"
-	updateEntryDeclaredFD = "wrong_starting_table"
+	updateEntryGoroutine   = 1
+	updateEntryDescriptor  = 3
+	updateEntryFile        = 9
+	updateEntryMeasured    = 64
+	updateEntryPostSample  = updateEntryMeasured + 27
+	updateEntryLaunch      = "--update-entry-launch"
+	updateEntryAmbientFD   = "inherited_descriptor"
+	updateEntryDeclaredFD  = "wrong_starting_table"
+	updateEntryEnvironment = "measured_environment"
 )
 
 func init() {
@@ -59,6 +63,7 @@ func TestUpdateRestrictedEntryResources(t *testing.T) {
 		{"created_file", "created_file", updateEntryMeasured + updateEntryFile},
 		{updateEntryAmbientFD, "clean", updateEntryMeasured},
 		{updateEntryDeclaredFD, "clean", updateEntryWrongStartingTable},
+		{updateEntryEnvironment, updateEntryEnvironment, updateEntryMeasured},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -118,6 +123,7 @@ func describeUpdateEntryStatus(code int) string {
 		updateEntryLaunchFailed:         "private launch failed",
 		updateEntryLaunchFixtureFailed:  "inheritable launch fixture missing",
 		updateEntryStartingSampleFailed: "starting descriptor sample failed",
+		updateEntryWrongEnvironment:     "wrong measured environment",
 	}
 	switch {
 	case code >= updateEntryMeasured && code < updateEntryPostSample:
@@ -159,7 +165,9 @@ func launchUpdateEntryChild(row string) int {
 	if err := unix.CloseRange(first, ^uint(0), unix.CLOSE_RANGE_UNSHARE|unix.CLOSE_RANGE_CLOEXEC); err != nil {
 		return updateEntryLaunchFailed
 	}
-	_ = syscall.Exec("/proc/self/exe", os.Args[:1], os.Environ())
+	// Disable container-aware GOMAXPROCS in the measured image so Go startup
+	// does not open a cgroup descriptor before the exact starting-table check.
+	_ = syscall.Exec("/proc/self/exe", os.Args[:1], append(os.Environ(), "GODEBUG=containermaxprocs=0"))
 	return updateEntryLaunchFailed
 }
 
@@ -198,13 +206,37 @@ func measureUpdateEntryChild(mode string) int {
 	if after != 0 {
 		return updateEntryPostSample + after
 	}
+	if mode == updateEntryEnvironment && !hasExpectedUpdateEntryEnvironment() {
+		return updateEntryWrongEnvironment
+	}
 	// This status is a test observation, separate from private answer delivery.
 	return updateEntryMeasured + sample
 }
 
+func hasExpectedUpdateEntryEnvironment() bool {
+	// Read the measured image's exec environment after sampling its resources.
+	// The raw entries let the check reject duplicate assignments as well.
+	raw, err := os.ReadFile("/proc/self/environ")
+	if err != nil || !bytes.HasSuffix(raw, []byte{0}) {
+		return false
+	}
+	entries := strings.Split(string(raw[:len(raw)-1]), "\x00")
+	if !slices.Contains(entries, updateEntryChildSelector+"="+updateEntryEnvironment) ||
+		!slices.Contains(entries, "GODEBUG=containermaxprocs=0") {
+		return false
+	}
+	if testing.CoverMode() == "" {
+		return len(entries) == 2
+	}
+	return len(entries) == 3 && slices.ContainsFunc(entries, func(entry string) bool {
+		value, found := strings.CutPrefix(entry, "GOCOVERDIR=")
+		return found && value != ""
+	})
+}
+
 func prepareUpdateEntryControl(mode string) (func() error, error) {
 	switch mode {
-	case "clean":
+	case "clean", updateEntryEnvironment:
 		return func() error { return nil }, nil
 	case "waiting_goroutine":
 		started, stop, joined := make(chan struct{}), make(chan struct{}), make(chan struct{})
