@@ -344,6 +344,10 @@ func checkPayloadOwnership(root string) error {
 	if err != nil {
 		return err
 	}
+	return checkChannelReceiptOwnership(root, receipt)
+}
+
+func checkChannelReceiptOwnership(root string, receipt ChannelReceipt) error {
 	for _, owned := range receipt.OwnedPaths {
 		for _, lifecycle := range []string{root, filepath.Join(root, "pg"), filepath.Join(root, "payload")} {
 			overlap, err := channelPathsOverlap(lifecycle, owned)
