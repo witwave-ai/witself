@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
 
 // privateRecordPolicy is the bounded, native-independent projection of a
@@ -14,9 +16,9 @@ import (
 type privateRecordPrincipal uint8
 
 const (
-	recordUnknown privateRecordPrincipal = iota
-	recordUser
-	recordSystem
+	recordUnknown = privateRecordPrincipal(lockfile.UnknownPrincipal)
+	recordUser    = privateRecordPrincipal(lockfile.UserPrincipal)
+	recordSystem  = privateRecordPrincipal(lockfile.SystemPrincipal)
 )
 
 type privateRecordACE struct {
@@ -40,27 +42,34 @@ type privateRecordPolicy struct {
 	observedIdentity [3]uint64
 }
 
-const privateRecordFullAccess uint32 = 0x1f01ff
+const privateRecordFullAccess = lockfile.FullAccess
 
 func checkPrivateRecordPolicy(p privateRecordPolicy) error {
-	if !p.valid || !p.ownerUser || !p.protected || !p.daclPresent || p.reparse || p.ancestorReparse || p.directory != p.wantDirectory || p.identity != p.observedIdentity {
-		return ReasonStateIO
+	portable := lockfile.Policy{
+		Valid:            p.valid,
+		OwnerUser:        p.ownerUser,
+		Protected:        p.protected,
+		DACLPresent:      p.daclPresent,
+		UserIsSystem:     p.userIsSystem,
+		Reparse:          p.reparse,
+		AncestorReparse:  p.ancestorReparse,
+		Directory:        p.directory,
+		WantDirectory:    p.wantDirectory,
+		Identity:         p.identity,
+		ObservedIdentity: p.observedIdentity,
 	}
-	want := 2
-	if p.userIsSystem {
-		want = 1
-	}
-	if len(p.aces) != want {
-		return ReasonStateIO
-	}
-	seen := map[privateRecordPrincipal]bool{}
-	for _, ace := range p.aces {
-		if ace.kind != 0 || ace.flags != 0 || ace.rights != privateRecordFullAccess || (ace.principal != recordUser && ace.principal != recordSystem) || seen[ace.principal] {
-			return ReasonStateIO
+	if p.aces != nil {
+		portable.ACEs = make([]lockfile.ACE, len(p.aces))
+		for i, ace := range p.aces {
+			portable.ACEs[i] = lockfile.ACE{
+				Principal: lockfile.Principal(ace.principal),
+				Rights:    ace.rights,
+				Flags:     ace.flags,
+				Kind:      ace.kind,
+			}
 		}
-		seen[ace.principal] = true
 	}
-	if !seen[recordUser] || (!p.userIsSystem && !seen[recordSystem]) {
+	if err := portable.CheckFullAccess(); err != nil {
 		return ReasonStateIO
 	}
 	return nil

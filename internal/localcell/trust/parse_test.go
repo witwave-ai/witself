@@ -105,7 +105,8 @@ func TestTrustStandardLibraryDependencyBoundary(t *testing.T) {
 					t.Fatal("dependency listing invalid")
 				}
 				count++
-				if !dependency.Standard && dependency.ImportPath != "github.com/witwave-ai/witself/internal/localcell/trust" {
+				if !dependency.Standard && dependency.ImportPath != "github.com/witwave-ai/witself/internal/localcell/trust" &&
+					dependency.ImportPath != "github.com/witwave-ai/witself/internal/localcell/lockfile" {
 					t.Fatal("nonstandard dependency entered trust package")
 				}
 			}
