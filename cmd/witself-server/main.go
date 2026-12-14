@@ -39,7 +39,9 @@ const (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(runServerEntry(nil, func() int {
+		return run(os.Args[1:])
+	}))
 }
 
 func run(args []string) int {
