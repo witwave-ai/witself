@@ -243,7 +243,10 @@ type entryOrdinaryFixture struct {
 
 func newEntryOrdinaryFixture(t *testing.T) *entryOrdinaryFixture {
 	t.Helper()
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal("could not resolve the private fixture directory")
+	}
 	spool := filepath.Join(root, "spool")
 	eligible := filepath.Join(spool, "witself-backup-validate-17.tar.gz")
 	if os.Mkdir(spool, 0o700) != nil || os.WriteFile(eligible, []byte("eligible"), 0o600) != nil {
@@ -313,7 +316,7 @@ func (f *entryOrdinaryFixture) run(t *testing.T, refuse bool) int {
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(name, processTemp)
 	}
-	t.Setenv("WITSELF_HOME", t.TempDir())
+	clearServerRuntimeEnvironment(t)
 	t.Setenv("GOMEMLIMIT", "")
 	t.Setenv("PGSERVICE", "")
 	t.Setenv("PGPASSWORD", "")
