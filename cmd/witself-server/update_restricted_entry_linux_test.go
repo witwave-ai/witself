@@ -166,7 +166,7 @@ func launchUpdateEntryChild(row string) int {
 		return updateEntryLaunchFailed
 	}
 	// Disable container-aware GOMAXPROCS in the measured image so Go startup
-	// does not open a cgroup descriptor before the exact starting-table check.
+	// does not keep a cgroup descriptor open at the exact starting-table check.
 	_ = syscall.Exec("/proc/self/exe", os.Args[:1], append(os.Environ(), "GODEBUG=containermaxprocs=0"))
 	return updateEntryLaunchFailed
 }
