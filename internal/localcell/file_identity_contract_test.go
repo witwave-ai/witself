@@ -39,6 +39,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/activation.go":                {1, 0},
 	"trust/activation_unix.go":           {1, 0},
 	"trust/channel_windows.go":           {4, 0},
+	"trust/managed_publication_unix.go":  {11, 0}, // Unix-only. Windows lazy pathname resolution does not apply. The owner check classified all eleven comparisons.
 	"trust/path_unix.go":                 {2, 0},
 	"trust/path_windows.go":              {4, 0},
 	"trust/private_record_unix.go":       {5, 0},
