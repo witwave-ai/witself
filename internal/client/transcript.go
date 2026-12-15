@@ -180,7 +180,7 @@ func CreateTranscript(ctx context.Context, endpoint, token string, in CreateTran
 	var out struct {
 		Transcript Transcript `json:"transcript"`
 	}
-	if err := doJSON(ctx, http.MethodPost, transcriptsURL(endpoint), token, body, &out); err != nil {
+	if err := doJSONWithOptions(ctx, http.MethodPost, transcriptsURL(endpoint), token, body, &out, jsonRequestOptions{preserveHTTPStatus: true}); err != nil {
 		return Transcript{}, err
 	}
 	return out.Transcript, nil
@@ -212,7 +212,7 @@ func AppendTranscriptEntries(ctx context.Context, endpoint, token, transcriptID 
 		Entries []TranscriptEntry `json:"entries"`
 	}
 	url := transcriptsURL(endpoint) + "/" + neturl.PathEscape(transcriptID) + "/entries:batch"
-	if err := doJSON(ctx, http.MethodPost, url, token, body, &out); err != nil {
+	if err := doJSONWithOptions(ctx, http.MethodPost, url, token, body, &out, jsonRequestOptions{preserveHTTPStatus: true}); err != nil {
 		return nil, err
 	}
 	return out.Entries, nil
