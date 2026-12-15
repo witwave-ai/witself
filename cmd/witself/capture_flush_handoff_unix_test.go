@@ -95,7 +95,7 @@ func runCaptureFlushHandoff(t *testing.T, mode string) {
 		case "/v1/self/activity":
 			http.NotFound(w, r)
 		case "/v1/transcripts":
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_fixture","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_fixture")
 		case "/v1/transcripts/trn_fixture/entries:batch":
 			request := requests.Add(1)
 			fail := request == 1
@@ -113,7 +113,7 @@ func runCaptureFlushHandoff(t *testing.T, mode string) {
 				http.Error(w, "fixture temporary failure", http.StatusServiceUnavailable)
 				return
 			}
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			writeCaptureFixtureAppendReceipt(t, w, r)
 		default:
 			http.NotFound(w, r)
 		}

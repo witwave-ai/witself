@@ -115,7 +115,12 @@ type HTTPStatusError struct {
 	cause      error
 }
 
-func (e *HTTPStatusError) Error() string { return e.cause.Error() }
+func (e *HTTPStatusError) Error() string {
+	if e.cause == nil {
+		return "HTTP status error"
+	}
+	return e.cause.Error()
+}
 
 func (e *HTTPStatusError) Unwrap() error { return e.cause }
 
@@ -365,14 +370,14 @@ func Whoami(ctx context.Context, endpoint, token string) (operatorID, accountID 
 	return p.OperatorID, p.AccountID, nil
 }
 
-// doJSON performs an authenticated JSON request and decodes the response into
-// out (if non-nil), mapping common statuses to friendly errors.
 const defaultJSONRequestTimeout = 15 * time.Second
 
 type jsonRequestOptions struct {
 	preserveHTTPStatus bool
 }
 
+// doJSON performs an authenticated JSON request and decodes the response into
+// out (if non-nil), mapping common statuses to friendly errors.
 func doJSON(ctx context.Context, method, url, token string, body []byte, out any) error {
 	return doJSONWithHeaders(ctx, method, url, token, nil, body, out)
 }

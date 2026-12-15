@@ -40,11 +40,12 @@ func startCaptureLedgerServer(t *testing.T, appended *[]string) *httptest.Server
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/self/activity":
 			_, _ = w.Write([]byte(`{"activity":{"last_activity_at":"2026-09-11T12:00:00Z"}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			var body struct {
 				Entries []struct {
-					Body string `json:"body"`
+					ExternalID string `json:"external_id"`
+					Body       string `json:"body"`
 				} `json:"entries"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -55,7 +56,11 @@ func startCaptureLedgerServer(t *testing.T, appended *[]string) *httptest.Server
 			for _, entry := range body.Entries {
 				*appended = append(*appended, entry.Body)
 			}
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			keys := make([]string, len(body.Entries))
+			for index, entry := range body.Entries {
+				keys[index] = entry.ExternalID
+			}
+			writeCaptureFixtureAppendKeys(w, r, keys)
 		default:
 			http.NotFound(w, r)
 		}

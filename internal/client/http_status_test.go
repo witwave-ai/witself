@@ -233,3 +233,16 @@ func checkStatusTestError(t *testing.T, err error, wantStatus int, wantText stri
 		t.Fatal("original generic error type changed")
 	}
 }
+
+func TestHTTPStatusErrorZeroValue(t *testing.T) {
+	var status HTTPStatusError
+	if status.StatusCode != 0 || status.cause != nil {
+		t.Fatal("zero-value status error has unexpected state")
+	}
+	if status.Error() != "HTTP status error" {
+		t.Error("zero-value status error lacks a fixed diagnostic")
+	}
+	if errors.Unwrap(&status) != nil {
+		t.Error("zero-value status error has an unwrap cause")
+	}
+}
