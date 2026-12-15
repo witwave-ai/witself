@@ -1359,7 +1359,7 @@ func TestCaptureOutboxFlushesWholeVisibleTurn(t *testing.T) {
 			http.NotFound(w, r) // pre-activity server during a rolling upgrade
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
 			createRequests++
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			appendRequests++
 			var body struct {
@@ -1373,7 +1373,11 @@ func TestCaptureOutboxFlushesWholeVisibleTurn(t *testing.T) {
 			mu.Lock()
 			appended = append(appended, body.Entries...)
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			keys := make([]string, len(body.Entries))
+			for index, entry := range body.Entries {
+				keys[index], _ = entry["external_id"].(string)
+			}
+			writeCaptureFixtureAppendKeys(w, r, keys)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1443,7 +1447,7 @@ func TestTranscriptFlushQuarantinesEphemeralCodexBacklog(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/self/activity":
 			http.NotFound(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			var body struct {
 				Entries []struct {
@@ -1458,7 +1462,11 @@ func TestTranscriptFlushQuarantinesEphemeralCodexBacklog(t *testing.T) {
 			for _, entry := range body.Entries {
 				appendedIDs = append(appendedIDs, entry.ExternalID)
 			}
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			keys := make([]string, len(body.Entries))
+			for index, entry := range body.Entries {
+				keys[index] = entry.ExternalID
+			}
+			writeCaptureFixtureAppendKeys(w, r, keys)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1686,10 +1694,10 @@ func TestTranscriptFlushQuarantineDoesNotAffectClaudeCodeMissingPath(t *testing.
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/self/activity":
 			http.NotFound(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_claude","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_claude")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_claude/entries:batch":
 			appended++
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			writeCaptureFixtureAppendReceipt(t, w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1807,7 +1815,7 @@ func TestCaptureFlushBadRequestIsolatesRejectedMiddleEvent(t *testing.T) {
 			_, _ = w.Write([]byte(`{"activity":{"last_activity_at":"2026-09-01T12:00:00Z"}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
 			creates++
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			var body struct {
 				Entries []struct {
@@ -1832,7 +1840,7 @@ func TestCaptureFlushBadRequestIsolatesRejectedMiddleEvent(t *testing.T) {
 				http.Error(w, "poison capture event", http.StatusBadRequest)
 				return
 			}
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			writeCaptureFixtureAppendKeys(w, r, ids)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1895,7 +1903,7 @@ func TestCaptureFlushFencedCodexTurnRetriesAfterPartialBadRequest(t *testing.T) 
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/self/activity":
 			_, _ = w.Write([]byte(`{"activity":{"last_activity_at":"2026-09-01T12:00:00Z"}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			var body struct {
 				Entries []struct {
@@ -1921,7 +1929,7 @@ func TestCaptureFlushFencedCodexTurnRetriesAfterPartialBadRequest(t *testing.T) 
 				return
 			}
 			uploaded = append(uploaded, ids...)
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			writeCaptureFixtureAppendKeys(w, r, ids)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2035,7 +2043,7 @@ func TestCaptureFlushRejectedFirstEventDoesNotSkipLaterSameTranscriptEvents(t *t
 			_, _ = w.Write([]byte(`{"activity":{"last_activity_at":"2026-09-01T12:00:00Z"}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
 			creates++
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			var body struct {
 				Entries []struct {
@@ -2060,7 +2068,7 @@ func TestCaptureFlushRejectedFirstEventDoesNotSkipLaterSameTranscriptEvents(t *t
 				http.Error(w, "poison first event", http.StatusBadRequest)
 				return
 			}
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			writeCaptureFixtureAppendKeys(w, r, ids)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2124,7 +2132,7 @@ func TestCaptureFlushRejectedOversizedEventSkipsItsLaterBatchesButContinues(t *t
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/self/activity":
 			_, _ = w.Write([]byte(`{"activity":{"last_activity_at":"2026-09-01T12:00:00Z"}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			var body struct {
 				Entries []struct {
@@ -2149,7 +2157,7 @@ func TestCaptureFlushRejectedOversizedEventSkipsItsLaterBatchesButContinues(t *t
 				http.Error(w, "poison oversized event", http.StatusBadRequest)
 				return
 			}
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			writeCaptureFixtureAppendKeys(w, r, ids)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2214,10 +2222,12 @@ func TestCaptureFlushSlicesSameTranscriptGroupsAt256Events(t *testing.T) {
 			_, _ = w.Write([]byte(`{"activity":{"last_activity_at":"2026-09-01T12:00:00Z"}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
 			creates++
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			var body struct {
-				Entries []json.RawMessage `json:"entries"`
+				Entries []struct {
+					ExternalID string `json:"external_id"`
+				} `json:"entries"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode append: %v", err)
@@ -2225,7 +2235,11 @@ func TestCaptureFlushSlicesSameTranscriptGroupsAt256Events(t *testing.T) {
 				return
 			}
 			batchSizes = append(batchSizes, len(body.Entries))
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			keys := make([]string, len(body.Entries))
+			for index, entry := range body.Entries {
+				keys[index] = entry.ExternalID
+			}
+			writeCaptureFixtureAppendKeys(w, r, keys)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2350,7 +2364,7 @@ func TestGrokCaptureFlushFinalizesResponseAfterStopHookReturns(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/self/activity":
 			_, _ = w.Write([]byte(`{"activity":{"last_activity_at":"2026-07-17T10:00:00Z"}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_grok","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_grok")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_grok/entries:batch":
 			var body struct {
 				Entries []map[string]any `json:"entries"`
@@ -2363,7 +2377,11 @@ func TestGrokCaptureFlushFinalizesResponseAfterStopHookReturns(t *testing.T) {
 			mu.Lock()
 			appended = append(appended, body.Entries...)
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			keys := make([]string, len(body.Entries))
+			for index, entry := range body.Entries {
+				keys[index], _ = entry["external_id"].(string)
+			}
+			writeCaptureFixtureAppendKeys(w, r, keys)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2729,10 +2747,10 @@ func TestCaptureFlushActivityFailureDoesNotBlockTranscriptAndRetriesSameEvent(t 
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
 			order = append(order, "transcript")
 			createAttempts++
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			order = append(order, "batch")
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			writeCaptureFixtureAppendReceipt(t, w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2809,7 +2827,7 @@ func TestCaptureFlushDrainsEventsQueuedWhileRunning(t *testing.T) {
 			mu.Lock()
 			creates++
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			once.Do(func() {
 				close(started)
@@ -2818,7 +2836,7 @@ func TestCaptureFlushDrainsEventsQueuedWhileRunning(t *testing.T) {
 			mu.Lock()
 			appended++
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			writeCaptureFixtureAppendReceipt(t, w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2914,7 +2932,7 @@ func TestCaptureFlushQuarantinesEphemeralCodexEventQueuedWhileDraining(t *testin
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/self/activity":
 			http.NotFound(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts":
-			_, _ = w.Write([]byte(`{"transcript":{"id":"trn_1","metadata":{}}}`))
+			writeCaptureFixtureCreateReceipt(t, w, r, "trn_1")
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcripts/trn_1/entries:batch":
 			var body struct {
 				Entries []struct {
@@ -2943,7 +2961,11 @@ func TestCaptureFlushQuarantinesEphemeralCodexEventQueuedWhileDraining(t *testin
 				http.Error(w, "queue mid-drain event", http.StatusInternalServerError)
 				return
 			}
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+			keys := make([]string, len(body.Entries))
+			for index, entry := range body.Entries {
+				keys[index] = entry.ExternalID
+			}
+			writeCaptureFixtureAppendKeys(w, r, keys)
 		default:
 			http.NotFound(w, r)
 		}

@@ -2615,6 +2615,7 @@ func transcriptFlush(args []string) (exitCode int) {
 	}
 	handoffEligible = true
 	createdTranscripts := map[string]client.Transcript{}
+	errCreateReceiptMismatch := errors.New("uncorrelated capture transcript receipt")
 	seenPaths := map[string]struct{}{}
 	rememberCapturePaths(pending, seenPaths)
 	ready, prepareErr := prepareTranscriptFlushEvents(pending, cfg, blockedTranscripts, heldPaths)
@@ -2688,6 +2689,11 @@ func transcriptFlush(args []string) (exitCode int) {
 			group := ready[first:last]
 			first = last
 
+			// The same transcript can have another group in the current scan.
+			if blockedTranscripts[transcriptID] == errCreateReceiptMismatch {
+				continue
+			}
+
 			tr, created := createdTranscripts[transcriptID]
 			if !created {
 				rememberCapturePaths(group, attemptedPaths)
@@ -2705,6 +2711,11 @@ func transcriptFlush(args []string) (exitCode int) {
 					}
 					fmt.Fprintf(os.Stderr, "witself: create capture transcript: %v\n", err)
 					return 1
+				}
+				if strings.TrimSpace(tr.ID) == "" || tr.ExternalID != strings.TrimSpace(transcriptID) {
+					fmt.Fprintf(os.Stderr, "witself: create capture transcript: %v\n", errCreateReceiptMismatch)
+					blockedTranscripts[transcriptID] = errCreateReceiptMismatch
+					continue
 				}
 				createdTranscripts[transcriptID] = tr
 			}
@@ -2725,25 +2736,34 @@ func transcriptFlush(args []string) (exitCode int) {
 						}
 					}
 					rememberCapturePaths(batch.events, attemptedPaths)
-					if _, err := client.AppendTranscriptEntries(ctx, conn.Endpoint, conn.Token, tr.ID, batch.inputs); err != nil {
-						if !errors.Is(err, client.ErrBadRequest) {
+					if err := appendCaptureEntries(ctx, conn, tr.ID, batch.inputs); err != nil {
+						switch {
+						case errors.Is(err, client.ErrBadRequest):
+							fmt.Fprintf(os.Stderr, "witself: append capture events rejected: %v\n", err)
+						case errors.Is(err, errCaptureAppendReceipt):
+							if len(batch.events) == 1 {
+								fmt.Fprintf(os.Stderr, "witself: append capture events: %v\n", err)
+							}
+						default:
 							fmt.Fprintf(os.Stderr, "witself: append capture events: %v\n", err)
 							return 1
 						}
-						fmt.Fprintf(os.Stderr, "witself: append capture events rejected: %v\n", err)
 						if len(batch.events) == 1 {
 							blockedTranscripts[transcriptID] = err
 							rejectedPaths[batch.events[0].Path] = struct{}{}
 							continue
 						}
 						for _, pendingEvent := range batch.events {
-							rejected, appendErr := appendSingleCaptureEvent(ctx, conn, tr.ID, pendingEvent)
-							if appendErr != nil {
-								if !rejected {
+							if appendErr := appendSingleCaptureEvent(ctx, conn, tr.ID, pendingEvent); appendErr != nil {
+								switch {
+								case errors.Is(appendErr, client.ErrBadRequest):
+									fmt.Fprintf(os.Stderr, "witself: append capture event rejected: %v\n", appendErr)
+								case errors.Is(appendErr, errCaptureAppendReceipt):
+									fmt.Fprintf(os.Stderr, "witself: append capture event: %v\n", appendErr)
+								default:
 									fmt.Fprintf(os.Stderr, "witself: append capture event: %v\n", appendErr)
 									return 1
 								}
-								fmt.Fprintf(os.Stderr, "witself: append capture event rejected: %v\n", appendErr)
 								blockedTranscripts[transcriptID] = appendErr
 								rejectedPaths[pendingEvent.Path] = struct{}{}
 								continue
@@ -3321,25 +3341,60 @@ func captureAppendRequestBytes(inputs []client.AppendTranscriptEntryInput) (int,
 	return bytes, nil
 }
 
-// appendSingleCaptureEvent retries one event through the original per-event
-// append shape. A large event can still require several requests; its first
-// deterministic rejection stops only that event.
+var errCaptureAppendReceipt = errors.New("uncorrelated capture append receipt")
+
+func appendCaptureEntries(ctx context.Context, conn agentConnection, transcriptID string, inputs []client.AppendTranscriptEntryInput) error {
+	entries, err := client.AppendTranscriptEntries(ctx, conn.Endpoint, conn.Token, transcriptID, inputs)
+	if err != nil {
+		return err
+	}
+	if !captureAppendReceiptMatches(transcriptID, inputs, entries) {
+		return errCaptureAppendReceipt
+	}
+	return nil
+}
+
+func captureAppendReceiptMatches(transcriptID string, inputs []client.AppendTranscriptEntryInput, entries []client.TranscriptEntry) bool {
+	if len(inputs) != len(entries) {
+		return false
+	}
+	rowsByKey := make(map[string]string, len(entries))
+	keysByRow := make(map[string]string, len(entries))
+	for index, entry := range entries {
+		key := strings.TrimSpace(inputs[index].ExternalID)
+		if key == "" || entry.ExternalID != key || entry.TranscriptID != transcriptID || strings.TrimSpace(entry.ID) == "" {
+			return false
+		}
+		if row, exists := rowsByKey[key]; exists && row != entry.ID {
+			return false
+		}
+		if priorKey, exists := keysByRow[entry.ID]; exists && priorKey != key {
+			return false
+		}
+		rowsByKey[key] = entry.ID
+		keysByRow[entry.ID] = key
+	}
+	return true
+}
+
+// appendSingleCaptureEvent isolates an event from a shared batch that could not
+// acknowledge any of its events.
 func appendSingleCaptureEvent(
 	ctx context.Context,
 	conn agentConnection,
 	transcriptID string,
 	pending transcriptcapture.PendingEvent,
-) (bool, error) {
+) error {
 	batches, err := captureAppendBatches(pending.Event.Entries())
 	if err != nil {
-		return false, err
+		return err
 	}
 	for _, inputs := range batches {
-		if _, err := client.AppendTranscriptEntries(ctx, conn.Endpoint, conn.Token, transcriptID, inputs); err != nil {
-			return errors.Is(err, client.ErrBadRequest), err
+		if err := appendCaptureEntries(ctx, conn, transcriptID, inputs); err != nil {
+			return err
 		}
 	}
-	return false, nil
+	return nil
 }
 
 func captureAppendBatches(entries []transcriptcapture.Entry) ([][]client.AppendTranscriptEntryInput, error) {
