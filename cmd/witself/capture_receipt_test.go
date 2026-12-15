@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ type captureReceiptCall struct {
 }
 
 type captureReceiptFixture struct {
+	clock    *captureTestClock
 	t        *testing.T
 	home     string
 	cfg      transcriptcapture.Config
@@ -37,7 +39,13 @@ type captureReceiptFixture struct {
 
 func newCaptureReceiptFixture(t *testing.T, f *captureReceiptFixture) {
 	t.Helper()
+	newCaptureReceiptFixtureForRuntime(t, f, transcriptcapture.RuntimeClaudeCode)
+}
+
+func newCaptureReceiptFixtureForRuntime(t *testing.T, f *captureReceiptFixture, runtime string) {
+	t.Helper()
 	f.t = t
+	f.clock = newCaptureTestClock()
 	f.home = filepath.Join(t.TempDir(), ".witself")
 	t.Setenv("WITSELF_HOME", f.home)
 	t.Setenv(captureDetachedFlushEnv, "")
@@ -61,8 +69,8 @@ func newCaptureReceiptFixture(t *testing.T, f *captureReceiptFixture) {
 		}
 		<-done
 	})
-	configureCaptureFlushTest(t, transcriptcapture.RuntimeClaudeCode, "http://"+listener.Addr().String())
-	f.cfg, err = transcriptcapture.LoadConfig(transcriptcapture.RuntimeClaudeCode)
+	configureCaptureFlushTest(t, runtime, "http://"+listener.Addr().String())
+	f.cfg, err = transcriptcapture.LoadConfig(runtime)
 	if err != nil {
 		t.Fatal("could not load the synthetic capture config")
 	}
@@ -211,7 +219,7 @@ func (f *captureReceiptFixture) queueEntries(index int, session string, entryCou
 	f.t.Helper()
 	event, err := f.enqueueEntries(index, session, entryCount)
 	if err != nil {
-		f.t.Fatal(err)
+		f.t.Fatal("could not enqueue capture receipt fixture")
 	}
 	return event
 }
@@ -238,7 +246,14 @@ func (f *captureReceiptFixture) enqueueEntries(index int, session string, entryC
 
 func (f *captureReceiptFixture) flush() (code int, stderr string) {
 	f.t.Helper()
-	stderr = captureExportStderr(f.t, func() { code = transcriptFlush([]string{"--runtime", f.cfg.Runtime}) })
+	return f.flushWithContext(transcriptFlushContext)
+}
+
+func (f *captureReceiptFixture) flushWithContext(newContext func(bool) (context.Context, context.CancelFunc)) (code int, stderr string) {
+	f.t.Helper()
+	stderr = captureExportStderr(f.t, func() {
+		code = transcriptFlushWithClock([]string{"--runtime", f.cfg.Runtime}, f.clock.now, newContext)
+	})
 	return code, stderr
 }
 
@@ -344,7 +359,9 @@ func (f *captureReceiptFixture) flushAtBarrier(b captureReceiptBarrier, inspect 
 	var inspectErr error
 	stderr = captureExportStderr(f.t, func() {
 		done := make(chan int, 1)
-		go func() { done <- transcriptFlush([]string{"--runtime", f.cfg.Runtime}) }()
+		go func() {
+			done <- transcriptFlushWithClock([]string{"--runtime", f.cfg.Runtime}, f.clock.now, transcriptFlushContext)
+		}()
 		select {
 		case <-b.reached:
 			func() {
@@ -436,14 +453,19 @@ func TestCaptureFlushCorrelatesCreateReceipt(t *testing.T) {
 			t.Fatalf("interleaved create mismatch allowed a retry or append (creates=%d, appends=%d)", creates, appends)
 		}
 		want := []captureReceiptCall{
-			receiptActivityCallFor(independent), receiptActivityCallFor(last),
-			receiptCreateCall(first),
-			receiptCreateCall(independent), receiptAppendCall(2, receiptEventKeys(independent)...),
+			receiptActivityCallFor(last), receiptActivityCallFor(independent),
+			receiptCreateCall(first), receiptCreateCall(independent),
+			receiptAppendCall(2, receiptEventKeys(independent)...),
 		}
 		f.assertTrace(want...)
 		f.assertOutcome(code, 1, stderr, "uncorrelated capture transcript receipt", first, last)
 		f.assertOutcome(code, 1, stderr, "flushed 1 claude-code transcript event(s); deferred 2", first, last)
 
+		f.clock.advance(30*time.Second - time.Nanosecond)
+		code, stderr = f.flush()
+		f.assertTrace(want...)
+		f.assertOutcome(code, 1, stderr, "cooling", first, last)
+		f.clock.advance(time.Nanosecond)
 		code, stderr = f.flush()
 		f.assertTrace(append(want, receiptActivityCallFor(last),
 			receiptCreateCall(first), receiptAppendCall(1, receiptEventKeys(first, last)...))...)
@@ -756,6 +778,11 @@ func TestCaptureFlushReceiptActivityAndRescan(t *testing.T) {
 			if strings.Contains(stderr, "flushed ") {
 				t.Error("failed activity contributed to acknowledgement accounting")
 			}
+			f.clock.advance(30*time.Second - time.Nanosecond)
+			code, stderr = f.flush()
+			f.assertTrace(want...)
+			f.assertOutcome(code, 1, stderr, "cooling", pending...)
+			f.clock.advance(time.Nanosecond)
 			code, stderr = f.flush()
 			want = append(want, header...)
 			f.assertTrace(append(want, retry...)...)
@@ -790,6 +817,7 @@ func TestCaptureFlushReceiptActivityAndRescan(t *testing.T) {
 			receiptActivityCallFor(independent), receiptCreateCall(independent), receiptAppendCall(2, receiptEventKeys(independent)...)}
 		f.assertTrace(want...)
 		f.assertOutcome(code, 1, stderr, "flushed 1 claude-code transcript event(s); deferred 2", first, same)
+		f.clock.advance(30 * time.Second)
 		code, stderr = f.flush()
 		f.assertTrace(append(want, receiptActivityCallFor(same), receiptCreateCall(first), receiptAppendCall(1, receiptEventKeys(first, same)...))...)
 		f.assertOutcome(code, 0, stderr, "flushed 2 claude-code transcript event(s)")
@@ -833,7 +861,7 @@ func TestCaptureFlushReceiptErrorsAndIsolation(t *testing.T) {
 		{"older_activity_route_404", http.StatusNotFound, 0, "flushed 2 claude-code transcript event(s)"},
 		{"first_group_400", 0, http.StatusBadRequest, "witself: append capture events rejected: bad request\n"},
 		{"first_group_409", 0, http.StatusConflict, "witself: append capture events: conflict\n"},
-		{"first_group_500", 0, http.StatusInternalServerError, "witself: append capture events: request failed: 500 Internal Server Error\n"},
+		{"first_group_500", 0, http.StatusInternalServerError, "witself: append capture events: server failure\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &captureReceiptFixture{
@@ -856,16 +884,20 @@ func TestCaptureFlushReceiptErrorsAndIsolation(t *testing.T) {
 			first, second := f.queue(1, "first"), f.queue(2, "second")
 			code, stderr := f.flush()
 			want := []captureReceiptCall{receiptActivityCallFor(first), receiptActivityCallFor(second),
-				receiptCreateCall(first), receiptAppendCall(1, receiptEventKeys(first)...)}
+				receiptCreateCall(first), receiptCreateCall(second), receiptAppendCall(1, receiptEventKeys(first)...),
+				receiptAppendCall(2, receiptEventKeys(second)...)}
+			f.assertTrace(want...)
 			if tc.appendStatus == http.StatusConflict || tc.appendStatus == http.StatusInternalServerError {
-				f.assertTrace(want...)
-				f.assertOutcome(code, 1, stderr, tc.message, first, second)
-				if stderr != tc.message {
-					t.Error("fatal HTTP error diagnostic changed")
+				f.assertOutcome(code, 1, stderr, tc.message, first)
+				reason := "cooling"
+				if tc.appendStatus == http.StatusConflict {
+					reason = "ledger-conflict"
+				}
+				if !strings.Contains(stderr, reason) {
+					t.Error("failed group did not report its pacing reason")
 				}
 				return
 			}
-			f.assertTrace(append(want, receiptCreateCall(second), receiptAppendCall(2, receiptEventKeys(second)...))...)
 			if tc.appendStatus == http.StatusBadRequest {
 				f.assertOutcome(code, 1, stderr, tc.message, first)
 				return

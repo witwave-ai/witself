@@ -2718,7 +2718,7 @@ func TestCaptureFlushActivityFailureDoesNotBlockTranscriptAndRetriesSameEvent(t 
 	var order []string
 	var touches []map[string]any
 	createAttempts := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newCapturePacingLoopbackServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/self/activity":
 			order = append(order, "activity")
@@ -2778,7 +2778,11 @@ func TestCaptureFlushActivityFailureDoesNotBlockTranscriptAndRetriesSameEvent(t 
 	)); err != nil {
 		t.Fatal(err)
 	}
-	if code := transcriptFlush([]string{"--runtime", transcriptcapture.RuntimeCursor}); code != 1 {
+	clock := newCaptureTestClock()
+	flush := func() int {
+		return transcriptFlushWithClock([]string{"--runtime", transcriptcapture.RuntimeCursor}, clock.now, transcriptFlushContext)
+	}
+	if code := flush(); code != 1 {
 		t.Fatalf("activity-failed flush code = %d, want retryable failure", code)
 	}
 	pending, err := transcriptcapture.Pending(transcriptcapture.RuntimeCursor)
@@ -2788,7 +2792,12 @@ func TestCaptureFlushActivityFailureDoesNotBlockTranscriptAndRetriesSameEvent(t 
 	if createAttempts != 1 {
 		t.Fatalf("transcript attempts after activity failure = %d, want 1", createAttempts)
 	}
-	if code := transcriptFlush([]string{"--runtime", transcriptcapture.RuntimeCursor}); code != 0 {
+	clock.advance(30*time.Second - time.Nanosecond)
+	if code := flush(); code != 1 || createAttempts != 1 {
+		t.Fatalf("pre-due activity retry: exit=%d creates=%d", code, createAttempts)
+	}
+	clock.advance(time.Nanosecond)
+	if code := flush(); code != 0 {
 		t.Fatalf("successful retry flush code = %d", code)
 	}
 	pending, err = transcriptcapture.Pending(transcriptcapture.RuntimeCursor)

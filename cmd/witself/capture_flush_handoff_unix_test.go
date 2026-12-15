@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +20,10 @@ import (
 func TestCaptureFlushHandoffHelper(t *testing.T) {
 	dir := os.Getenv("WITSELF_HANDOFF_FIXTURE_DIR")
 	if dir == "" {
+		return
+	}
+	if instant := os.Getenv("WITSELF_HANDOFF_FIXTURE_CLOCK"); instant != "" {
+		runCapturePacingHelper(t, dir, instant)
 		return
 	}
 	startCaptureFlushProcess = func(_ *exec.Cmd) error {
@@ -90,7 +93,7 @@ func runCaptureFlushHandoff(t *testing.T, mode string) {
 	var release sync.Once
 	var first sync.Once
 	var requests atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newCapturePacingLoopbackServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/self/activity":
 			http.NotFound(w, r)
@@ -110,7 +113,7 @@ func runCaptureFlushHandoff(t *testing.T, mode string) {
 				<-resume
 			})
 			if fail {
-				http.Error(w, "fixture temporary failure", http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("{"))
 				return
 			}
 			writeCaptureFixtureAppendReceipt(t, w, r)

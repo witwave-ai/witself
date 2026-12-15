@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	runtimepkg "runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -2519,7 +2520,18 @@ func integrationCmd(args []string) int {
 	return 0
 }
 
-func transcriptFlush(args []string) (exitCode int) {
+func transcriptFlush(args []string) int {
+	return transcriptFlushWithClock(args, time.Now, transcriptFlushContext)
+}
+
+func transcriptFlushWithClock(args []string, now func() time.Time, newContext func(bool) (context.Context, context.CancelFunc)) int {
+	return transcriptFlushWithLease(args, now, newContext, transcriptcapture.AcquireFlushLock)
+}
+
+func transcriptFlushWithLease(
+	args []string, now func() time.Time, newContext func(bool) (context.Context, context.CancelFunc),
+	acquire func(string) (func(), bool, error),
+) (exitCode int) {
 	fs := flag.NewFlagSet("transcript flush", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	runtime := fs.String("runtime", "", "codex|claude-code|grok-build|cursor")
@@ -2536,7 +2548,7 @@ func transcriptFlush(args []string) (exitCode int) {
 	var release func()
 	for {
 		var acquired bool
-		release, acquired, err = transcriptcapture.AcquireFlushLock(runtimeName)
+		release, acquired, err = acquire(runtimeName)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "witself: acquire capture lock: %v\n", err)
 			return 1
@@ -2553,48 +2565,69 @@ func transcriptFlush(args []string) (exitCode int) {
 		}
 		time.Sleep(foregroundFlushLockPollPeriod)
 	}
-	lockHeld := true
-	initialPaths := map[string]struct{}{}
-	attemptedPaths := map[string]struct{}{}
-	heldPaths := map[string]error{}
-	blockedTranscripts := map[string]error{}
-	handoffEligible := false
+	d := &captureDrain{
+		runtime: runtimeName, now: now, started: now(), pacing: loadCapturePacing(runtimeName),
+		created: make(map[string]client.Transcript), closed: make(map[string]bool),
+		failed: make(map[string]bool), activityFailed: make(map[string]bool), attempted: make(map[string]struct{}),
+		charged: make(map[captureChargeKey]captureBackoff),
+	}
+	initial := make(map[string]struct{})
+	seen := make(map[string]struct{})
+	held := make(map[string]error)
+	blocked := make(map[string]error)
+	lockHeld, handoffEligible := true, false
+	pacingReported := false
+	var handoffErr error
+	tryHandoff := func(pending []transcriptcapture.PendingEvent, known map[string]struct{}) {
+		if d.handoff(pending, known, blocked, held) {
+			handoffErr = startBackgroundFlush(runtimeName)
+		}
+	}
 	defer func() {
 		if lockHeld {
 			release()
-			// A detached competitor may have surrendered its trigger while we
-			// owned the lock. Transfer only newly arrived, unattempted work on
-			// a fatal exit; unchanged failures must not create a retry loop.
-			if exitCode != 0 && handoffEligible {
-				handoffFailedCaptureFlush(runtimeName, initialPaths, attemptedPaths, blockedTranscripts, heldPaths)
+			if handoffEligible {
+				if pending, err := transcriptcapture.Pending(runtimeName); err == nil {
+					tryHandoff(pending, initial)
+				}
 			}
 		}
+		if !pacingReported {
+			d.pacing.writeProblems(os.Stderr)
+		}
+		if handoffErr != nil {
+			fmt.Fprintf(os.Stderr, "witself: restart capture flush: %v\n", handoffErr)
+			exitCode = 1
+		}
 	}()
-	pending, err := transcriptcapture.Pending(runtimeName)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "witself: read capture outbox: %v\n", err)
-		return 1
-	}
-	rememberCapturePaths(pending, initialPaths)
-	quarantined := 0
-	pending, partitioned := partitionEphemeralCodex(runtimeName, pending, heldPaths)
-	quarantined += partitioned
-	if len(pending) == 0 {
+
+	// Scan after releasing the lease so an enqueue that raced the owner
+	// can be picked up by at most one successor.
+	releaseScan := func() ([]transcriptcapture.PendingEvent, error) {
 		release()
 		lockHeld = false
 		remaining, err := transcriptcapture.Pending(runtimeName)
+		if err == nil {
+			tryHandoff(remaining, seen)
+		}
+		return remaining, err
+	}
+	pending, err := transcriptcapture.Pending(runtimeName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "transcript flush: %v\n", err)
+		return 1
+	}
+	rememberCapturePaths(pending, initial)
+	rememberCapturePaths(pending, seen)
+	pending, quarantined := partitionEphemeralCodex(runtimeName, pending, held)
+	if len(pending) == 0 {
+		remaining, err := releaseScan()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "witself: recheck capture outbox: %v\n", err)
+			fmt.Fprintf(os.Stderr, "transcript flush: %v\n", err)
 			return 1
 		}
-		remaining, ephemeral := dropEphemeralCodex(runtimeName, remaining, heldPaths)
-		if ephemeral > 0 || hasUnblockedCaptureEvent(remaining, nil, heldPaths) {
-			if err := startBackgroundFlush(runtimeName); err != nil {
-				fmt.Fprintf(os.Stderr, "witself: restart capture flush: %v\n", err)
-				return 1
-			}
-		}
-		deferred := countBlockedCaptureEvents(remaining, nil, heldPaths)
+		remaining, _ = dropEphemeralCodex(runtimeName, remaining, held)
+		deferred := countBlockedCaptureEvents(remaining, nil, held)
 		if quarantined > 0 || deferred > 0 {
 			writeTranscriptFlushSummary(runtimeName, 0, deferred, quarantined, remaining, nil)
 		}
@@ -2604,9 +2637,9 @@ func transcriptFlush(args []string) (exitCode int) {
 		}
 		return 0
 	}
-	cfg, err := transcriptcapture.LoadConfig(runtimeName)
+	d.cfg, err = transcriptcapture.LoadConfig(runtimeName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		fmt.Fprintf(os.Stderr, "transcript flush: %v\n", err)
 		if quarantined > 0 {
 			writeTranscriptFlushSummary(runtimeName, 0, 0, quarantined, nil, nil)
 			writeSkippedEphemeralSessionSummary(runtimeName)
@@ -2614,27 +2647,28 @@ func transcriptFlush(args []string) (exitCode int) {
 		return 1
 	}
 	handoffEligible = true
-	createdTranscripts := map[string]client.Transcript{}
-	errCreateReceiptMismatch := errors.New("uncorrelated capture transcript receipt")
-	seenPaths := map[string]struct{}{}
-	rememberCapturePaths(pending, seenPaths)
-	ready, prepareErr := prepareTranscriptFlushEvents(pending, cfg, blockedTranscripts, heldPaths)
-	var deferredErr error
-	if prepareErr != nil {
-		deferredErr = prepareErr
-	}
-	ctx, cancel := transcriptFlushContext(detached)
+	ctx, cancel := newContext(detached)
 	defer cancel()
-	var conn agentConnection
-	connected := false
-	flushed := 0
+	var deferredErr error
+
 	for {
+		// A new fence can unblock preparation. A failed or previously attempted
+		// request cannot be reopened by a new event on this owner.
+		reopenRetryableBlockedTranscripts(pending, blocked, seen)
+		ready, err := prepareTranscriptFlushEvents(pending, d.cfg, blocked, held)
+		if deferredErr == nil {
+			deferredErr = err
+		}
+		ready = slices.DeleteFunc(ready, func(item transcriptcapture.PendingEvent) bool {
+			_, attempted := d.attempted[item.Path]
+			return attempted || !d.eligible(captureGroupKey(item.Event))
+		})
 		if len(ready) == 0 {
 			if !detached || (runtimeName != transcriptcapture.RuntimeDSH && runtimeName != transcriptcapture.RuntimeGrokBuild) {
 				break
 			}
 			var retried bool
-			pending, retried, err = waitNativeFlushRetry(ctx, runtimeName, blockedTranscripts, heldPaths)
+			pending, retried, err = waitNativeFlushRetry(ctx, runtimeName, blocked, held)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "witself: retry native capture completion: %v\n", err)
 				return 1
@@ -2642,186 +2676,19 @@ func transcriptFlush(args []string) (exitCode int) {
 			if !retried {
 				break
 			}
-			ready, prepareErr = prepareTranscriptFlushEvents(pending, cfg, blockedTranscripts, heldPaths)
-			if deferredErr == nil && prepareErr != nil {
+			// Use the new view after the native readiness delay.
+			rememberCapturePaths(pending, seen)
+			nativeReady, prepareErr := prepareTranscriptFlushEvents(pending, d.cfg, blocked, held)
+			if deferredErr == nil {
 				deferredErr = prepareErr
 			}
-			continue
-		}
-		if !connected {
-			conn, err = connectAgent(ctx, cfg.Account, cfg.Realm, cfg.Agent, cfg.Endpoint, cfg.TokenFile)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "witself: connect capture agent: %v\n", err)
-				return 1
-			}
-			connected = true
-		}
-		activityRetryPending := false
-		activityErrorReported := map[string]struct{}{}
-		activityAttempts := map[string]captureActivityAttempt{}
-		for _, selection := range latestCaptureActivitySelections(ready) {
-			event := selection.Event
-			transcriptID := event.TranscriptExternalID()
-			observation := event.ActivityObservation()
-			_, activityErr := client.TouchAgentActivity(ctx, conn.Endpoint, conn.Token, client.AgentActivityInput{
-				Runtime: observation.Runtime, LocationID: observation.LocationID, Location: observation.Location,
-				Event: observation.Event, EventID: observation.EventID, EventOccurredAt: observation.EventOccurredAt,
+			ready = slices.DeleteFunc(nativeReady, func(item transcriptcapture.PendingEvent) bool {
+				_, attempted := d.attempted[item.Path]
+				return attempted || !d.eligible(captureGroupKey(item.Event))
 			})
-			if activityErr != nil {
-				// A new CLI may briefly talk to an older server during a rolling
-				// upgrade. Only the bare route-missing 404 is a compatibility
-				// fallback. Every other touch failure keeps the event pending, but
-				// it must not prevent the established transcript ledger from making
-				// progress; transcript creation and appends are idempotent on retry.
-				if errors.Is(activityErr, client.ErrNotFound) && activityErr.Error() == "not found" {
-					activityErr = nil
-				}
-			}
-			activityAttempts[transcriptID] = captureActivityAttempt{err: activityErr}
 		}
-
-		for first := 0; first < len(ready); {
-			transcriptID := ready[first].Event.TranscriptExternalID()
-			last := first + 1
-			for last < len(ready) && ready[last].Event.TranscriptExternalID() == transcriptID {
-				last++
-			}
-			group := ready[first:last]
-			first = last
-
-			// The same transcript can have another group in the current scan.
-			if blockedTranscripts[transcriptID] == errCreateReceiptMismatch {
-				continue
-			}
-
-			tr, created := createdTranscripts[transcriptID]
-			if !created {
-				rememberCapturePaths(group, attemptedPaths)
-				event := group[0].Event
-				tr, err = client.CreateTranscript(ctx, conn.Endpoint, conn.Token, client.CreateTranscriptInput{
-					ExternalID: transcriptID,
-					Title:      event.TranscriptTitle(),
-					Metadata:   event.TranscriptMetadata(),
-				})
-				if err != nil {
-					if errors.Is(err, client.ErrBadRequest) {
-						fmt.Fprintf(os.Stderr, "witself: create capture transcript rejected: %v\n", err)
-						blockedTranscripts[transcriptID] = err
-						continue
-					}
-					fmt.Fprintf(os.Stderr, "witself: create capture transcript: %v\n", err)
-					return 1
-				}
-				if strings.TrimSpace(tr.ID) == "" || tr.ExternalID != strings.TrimSpace(transcriptID) {
-					fmt.Fprintf(os.Stderr, "witself: create capture transcript: %v\n", errCreateReceiptMismatch)
-					blockedTranscripts[transcriptID] = errCreateReceiptMismatch
-					continue
-				}
-				createdTranscripts[transcriptID] = tr
-			}
-
-			activityErr := activityAttempts[transcriptID].err
-			rejectedPaths := map[string]struct{}{}
-			for sliceFirst := 0; sliceFirst < len(group); sliceFirst += maxCaptureFlushSliceEvents {
-				sliceLast := min(sliceFirst+maxCaptureFlushSliceEvents, len(group))
-				inputBatches, remainingBatches, err := capturePendingAppendBatches(group[sliceFirst:sliceLast])
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "witself: prepare capture events: %v\n", err)
-					return 1
-				}
-				for _, batch := range inputBatches {
-					if len(batch.events) == 1 {
-						if _, rejected := rejectedPaths[batch.events[0].Path]; rejected {
-							continue
-						}
-					}
-					rememberCapturePaths(batch.events, attemptedPaths)
-					if err := appendCaptureEntries(ctx, conn, tr.ID, batch.inputs); err != nil {
-						switch {
-						case errors.Is(err, client.ErrBadRequest):
-							fmt.Fprintf(os.Stderr, "witself: append capture events rejected: %v\n", err)
-						case errors.Is(err, errCaptureAppendReceipt):
-							if len(batch.events) == 1 {
-								fmt.Fprintf(os.Stderr, "witself: append capture events: %v\n", err)
-							}
-						default:
-							fmt.Fprintf(os.Stderr, "witself: append capture events: %v\n", err)
-							return 1
-						}
-						if len(batch.events) == 1 {
-							blockedTranscripts[transcriptID] = err
-							rejectedPaths[batch.events[0].Path] = struct{}{}
-							continue
-						}
-						for _, pendingEvent := range batch.events {
-							if appendErr := appendSingleCaptureEvent(ctx, conn, tr.ID, pendingEvent); appendErr != nil {
-								switch {
-								case errors.Is(appendErr, client.ErrBadRequest):
-									fmt.Fprintf(os.Stderr, "witself: append capture event rejected: %v\n", appendErr)
-								case errors.Is(appendErr, errCaptureAppendReceipt):
-									fmt.Fprintf(os.Stderr, "witself: append capture event: %v\n", appendErr)
-								default:
-									fmt.Fprintf(os.Stderr, "witself: append capture event: %v\n", appendErr)
-									return 1
-								}
-								blockedTranscripts[transcriptID] = appendErr
-								rejectedPaths[pendingEvent.Path] = struct{}{}
-								continue
-							}
-							if activityErr != nil {
-								continue
-							}
-							if err := transcriptcapture.RemovePending(pendingEvent.Path); err != nil {
-								fmt.Fprintf(os.Stderr, "witself: acknowledge capture event: %v\n", err)
-								return 1
-							}
-							delete(remainingBatches, pendingEvent.Path)
-							flushed++
-						}
-						continue
-					}
-					if activityErr != nil {
-						continue
-					}
-					for _, pendingEvent := range batch.events {
-						remainingBatches[pendingEvent.Path]--
-						if remainingBatches[pendingEvent.Path] != 0 {
-							continue
-						}
-						if err := transcriptcapture.RemovePending(pendingEvent.Path); err != nil {
-							fmt.Fprintf(os.Stderr, "witself: acknowledge capture event: %v\n", err)
-							return 1
-						}
-						delete(remainingBatches, pendingEvent.Path)
-						flushed++
-					}
-				}
-				if activityErr == nil {
-					// Events always produce at least one entry today. Retain this
-					// zero-entry path handling so the acknowledgement rule remains
-					// complete if a future event intentionally produces none.
-					for path, remaining := range remainingBatches {
-						if remaining != 0 {
-							continue
-						}
-						if err := transcriptcapture.RemovePending(path); err != nil {
-							fmt.Fprintf(os.Stderr, "witself: acknowledge capture event: %v\n", err)
-							return 1
-						}
-						delete(remainingBatches, path)
-						flushed++
-					}
-				}
-			}
-			if activityErr != nil {
-				if _, reported := activityErrorReported[transcriptID]; !reported {
-					fmt.Fprintf(os.Stderr, "witself: record agent activity: %v\n", activityErr)
-					activityErrorReported[transcriptID] = struct{}{}
-				}
-				activityRetryPending = true
-			}
-		}
-		if activityRetryPending {
+		if err := d.snapshot(ctx, ready); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 			return 1
 		}
 		pending, err = transcriptcapture.Pending(runtimeName)
@@ -2829,99 +2696,50 @@ func transcriptFlush(args []string) (exitCode int) {
 			fmt.Fprintf(os.Stderr, "witself: read capture outbox: %v\n", err)
 			return 1
 		}
-		pending, partitioned = partitionEphemeralCodex(runtimeName, pending, heldPaths)
-		quarantined += partitioned
-		reopenRetryableBlockedTranscripts(pending, blockedTranscripts, seenPaths)
-		ready, prepareErr = prepareTranscriptFlushEvents(pending, cfg, blockedTranscripts, heldPaths)
-		if deferredErr == nil && prepareErr != nil {
-			deferredErr = prepareErr
-		}
+		var moved int
+		pending, moved = partitionEphemeralCodex(runtimeName, pending, held)
+		quarantined += moved
 	}
 
-	// Close the enqueue-vs-unlock race: an event whose competing flusher saw
-	// this lock is visible after release and gets a fresh flusher. Deliberately
-	// deferred Grok turns do not respawn themselves in a tight process loop.
-	release()
-	lockHeld = false
-	remaining, err := transcriptcapture.Pending(runtimeName)
+	d.prunePacing(pending)
+	remaining, err := releaseScan()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: recheck capture outbox: %v\n", err)
 		return 1
 	}
-	remaining, ephemeral := dropEphemeralCodex(runtimeName, remaining, heldPaths)
-	reopenRetryableBlockedTranscripts(remaining, blockedTranscripts, seenPaths)
-	if ephemeral > 0 || hasUnblockedCaptureEvent(remaining, blockedTranscripts, heldPaths) {
-		if err := startBackgroundFlush(runtimeName); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: restart capture flush: %v\n", err)
-			return 1
+	remaining, _ = dropEphemeralCodex(runtimeName, remaining, held)
+	deferred := countBlockedCaptureEvents(remaining, blocked, held)
+	for _, item := range remaining {
+		if _, heldForPath := held[item.Path]; heldForPath {
+			continue
+		}
+		if _, blockedForGroup := blocked[item.Event.TranscriptExternalID()]; blockedForGroup {
+			continue
+		}
+		key := captureGroupKey(item.Event)
+		state := d.pacing.Groups[key]
+		if d.failed[key] || state.Parked || state.Ledger.Step != 0 || state.Activity.Step != 0 {
+			deferred++
 		}
 	}
-	deferred := countBlockedCaptureEvents(remaining, blockedTranscripts, heldPaths)
-	heldForBinding := countHeldForBindingCaptureEvents(remaining, heldPaths)
-	if deferred > heldForBinding {
-		if deferredErr != nil {
-			fmt.Fprintf(os.Stderr, "witself: finalize capture event: %v\n", deferredErr)
-		}
-		writeTranscriptFlushSummary(runtimeName, flushed, deferred, quarantined, remaining, &cfg)
-		writeSkippedEphemeralSessionSummary(runtimeName)
+	hasUnresolved := deferred > countHeldForBindingCaptureEvents(remaining, held)
+	if hasUnresolved && deferredErr != nil {
+		fmt.Fprintf(os.Stderr, "witself: finalize capture event: %v\n", deferredErr)
+	}
+	if d.flushed != 0 || quarantined != 0 || !d.onlyActivityFailed(remaining, held, blocked) {
+		writeTranscriptFlushSummary(runtimeName, d.flushed, deferred, quarantined, remaining, &d.cfg)
+	}
+	if len(d.pacing.Groups) != 0 || d.pacing.hasProblems() {
+		writeCapturePacingStatus(os.Stderr, remaining, &d.cfg, d.pacing, d.now(), held, blocked, d.failed, 32)
+		pacingReported = true
+	}
+	writeSkippedEphemeralSessionSummary(runtimeName)
+	if hasUnresolved {
 		return 1
 	}
-	writeTranscriptFlushSummary(runtimeName, flushed, deferred, quarantined, remaining, &cfg)
-	writeSkippedEphemeralSessionSummary(runtimeName)
 	return 0
 }
 
-// handoffFailedCaptureFlush inspects only a fresh snapshot after releasing the
-// lock. It must not finalize, quarantine, or acknowledge anything: a successor
-// reacquires ownership and applies all normal privacy and binding checks.
-func handoffFailedCaptureFlush(runtimeName string, initial, attempted map[string]struct{}, blocked, held map[string]error) {
-	pending, err := transcriptcapture.Pending(runtimeName)
-	if err != nil {
-		return
-	}
-	cfg, err := transcriptcapture.LoadConfig(runtimeName)
-	if err != nil || !hasUnattemptedCaptureArrival(runtimeName, pending, cfg, initial, attempted, blocked, held) {
-		return
-	}
-	if err := startBackgroundFlush(runtimeName); err != nil {
-		fmt.Fprintf(os.Stderr, "witself: hand off capture flush: %v\n", err)
-	}
-}
-
-func hasUnattemptedCaptureArrival(runtimeName string, pending []transcriptcapture.PendingEvent, cfg transcriptcapture.Config, initial, attempted map[string]struct{}, blocked, held map[string]error) bool {
-	readiness := transcriptcapture.NewReadinessIndex(pending)
-	for _, event := range pending {
-		if _, exists := initial[event.Path]; exists {
-			continue
-		}
-		if _, exists := attempted[event.Path]; exists {
-			continue
-		}
-		if _, exists := held[event.Path]; exists {
-			continue
-		}
-		if reason := blocked[event.Event.TranscriptExternalID()]; reason != nil {
-			continue
-		}
-		if runtimeName == transcriptcapture.RuntimeCodex && strings.TrimSpace(event.Event.SourceTranscriptPath) == "" {
-			continue
-		}
-		if captureEventBindingError(event.Event, cfg) == nil && readiness.UploadReady(event) {
-			return true
-		}
-	}
-	return false
-}
-
-// dropEphemeralCodex excludes newly arrived pathless Codex events from a
-// snapshot taken after this flush released its lock. Moving outbox files is
-// only safe under the lock (a concurrent flusher may already be moving the
-// same file, and its move would otherwise be reported here as a failed
-// quarantine), so post-release arrivals are neither moved, held, nor counted
-// as deferred work; the caller respawns a background flush, which partitions
-// them under its own lock. Events already held by this run (a move that failed
-// under the lock) stay in the snapshot: they remain deferred work and must not
-// respawn a flush that would only fail the same move again.
 func dropEphemeralCodex(
 	runtimeName string,
 	pending []transcriptcapture.PendingEvent,
@@ -3040,6 +2858,10 @@ const transcriptStatusUsage = "usage: witself transcript status --runtime RUNTIM
 // transcriptStatus reports the local capture backlog for one runtime, using the
 // same value-free buckets that a flush prints when it defers work.
 func transcriptStatus(args []string) int {
+	return transcriptStatusWithClock(args, time.Now)
+}
+
+func transcriptStatusWithClock(args []string, now func() time.Time) int {
 	fs := flag.NewFlagSet("transcript status", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	configureCommandUsage(fs, transcriptStatusUsage)
@@ -3080,6 +2902,10 @@ func transcriptStatus(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: identity-mismatch not classified: no readable %s binding\n", runtimeName)
 	}
 	writeSkippedEphemeralSessionSummary(runtimeName)
+	pacing := loadCapturePacing(runtimeName)
+	if len(pacing.Groups) != 0 || pacing.hasProblems() {
+		writeCapturePacingStatus(os.Stdout, pending, binding, pacing, now(), nil, nil, nil, maxCapturePacingKeys)
+	}
 	return 0
 }
 
@@ -3101,10 +2927,6 @@ func writeSkippedEphemeralSessionSummary(runtime string) {
 		len(skipped), events, runtime)
 }
 
-type captureActivityAttempt struct {
-	err error
-}
-
 type captureActivitySelection struct {
 	index int
 	transcriptcapture.PendingEvent
@@ -3121,15 +2943,15 @@ func latestCaptureActivitySelections(
 ) []captureActivitySelection {
 	latest := make(map[string]captureActivitySelection)
 	for index, pendingEvent := range ready {
-		transcriptID := pendingEvent.Event.TranscriptExternalID()
-		selection, exists := latest[transcriptID]
+		key := captureGroupKey(pendingEvent.Event)
+		selection, exists := latest[key]
 		if !exists || pendingEvent.Event.OccurredAt.After(selection.Event.OccurredAt) {
-			latest[transcriptID] = captureActivitySelection{index: index, PendingEvent: pendingEvent}
+			latest[key] = captureActivitySelection{index: index, PendingEvent: pendingEvent}
 		}
 	}
 	selections := make([]captureActivitySelection, 0, len(latest))
 	for index, pendingEvent := range ready {
-		selection, exists := latest[pendingEvent.Event.TranscriptExternalID()]
+		selection, exists := latest[captureGroupKey(pendingEvent.Event)]
 		if exists && selection.index == index {
 			selections = append(selections, selection)
 		}
@@ -3379,24 +3201,6 @@ func captureAppendReceiptMatches(transcriptID string, inputs []client.AppendTran
 
 // appendSingleCaptureEvent isolates an event from a shared batch that could not
 // acknowledge any of its events.
-func appendSingleCaptureEvent(
-	ctx context.Context,
-	conn agentConnection,
-	transcriptID string,
-	pending transcriptcapture.PendingEvent,
-) error {
-	batches, err := captureAppendBatches(pending.Event.Entries())
-	if err != nil {
-		return err
-	}
-	for _, inputs := range batches {
-		if err := appendCaptureEntries(ctx, conn, transcriptID, inputs); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func captureAppendBatches(entries []transcriptcapture.Entry) ([][]client.AppendTranscriptEntryInput, error) {
 	const envelopeBytes = len(`{"entries":[]}`)
 	batches := make([][]client.AppendTranscriptEntryInput, 0, len(entries)/maxCaptureAppendBatchEntries+1)
