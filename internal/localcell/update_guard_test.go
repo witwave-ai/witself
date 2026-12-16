@@ -52,7 +52,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		helpers[key.name] = true
 	}
 	isUpdateFile := func(name string) bool {
-		return name == "update_record.go" || name == "update_fence.go"
+		return name == "update_record.go" || name == "update_fence.go" || name == "update_transaction.go" || name == "update_selector.go"
 	}
 	for name, source := range sourceText {
 		if strings.HasSuffix(name, "_test.go") || !strings.HasSuffix(name, ".go") {
