@@ -1,0 +1,322 @@
+package localcell
+
+import "math"
+
+type updateTxnRowState uint8
+
+const (
+	updateTxnRowStaged updateTxnRowState = iota + 1
+	updateTxnRowActivating
+	updateTxnRowActivated
+	updateTxnRowSuperseded
+	updateTxnRowFaulted
+)
+
+type updateTxnRowID struct {
+	generation, entry string
+	components        updateComponentSetIdentity
+}
+
+func updateTxnValidRowID(id updateTxnRowID) bool {
+	return updateTxnIDs(id.generation, id.entry) && validUpdateSetIdentity(id.components, false)
+}
+
+type updateTxnBinding struct {
+	intent      string
+	key         updateTxnKey
+	health      updateTxnLink
+	healthProof string
+	data        string
+}
+
+func updateTxnValidBinding(binding updateTxnBinding) bool {
+	return updateTxnValidPriorBinding(binding) && binding.healthProof != ""
+}
+
+// The source may carry a prior binding without a separate proof reference.
+func updateTxnValidPriorBinding(binding updateTxnBinding) bool {
+	return updateTxnValidKey(binding.key) && binding.health.revision > 0 &&
+		updateTxnIDs(binding.intent, binding.health.id, binding.data) &&
+		(binding.healthProof == "" || (updateTxnIDs(binding.healthProof) &&
+			binding.healthProof != binding.intent && binding.healthProof != binding.health.id))
+}
+
+type updateTxnRow struct {
+	id      updateTxnRowID
+	state   updateTxnRowState
+	receipt string
+	binding updateTxnBinding
+}
+
+type updateTxnRows struct {
+	source, target updateTxnRow
+	other          string // Identity of the remaining journal rows.
+}
+
+type updateTxnProjection struct {
+	revision uint64
+	rows     updateTxnRows
+}
+
+type updateTxnHandoffPlan struct {
+	old    updateTxnProjection
+	target updateTxnRowID
+	limit  uint64 // Independently reserved revision headroom.
+}
+
+func updateTxnValidHandoffPlan(plan updateTxnHandoffPlan) bool {
+	old, target := plan.old, plan.target
+	source := old.rows.source
+	return old.revision > 0 && old.revision <= math.MaxUint64-3 && plan.limit >= old.revision+3 &&
+		updateTxnValidRowID(source.id) && updateTxnValidRowID(target) &&
+		target.generation != source.id.generation && target.entry != source.id.entry &&
+		updateTxnIDs(old.rows.other, source.receipt) &&
+		source.state == updateTxnRowActivated &&
+		(source.binding == (updateTxnBinding{}) || updateTxnValidPriorBinding(source.binding)) &&
+		(old.rows.target == (updateTxnRow{}) || old.rows.target == (updateTxnRow{id: target, state: updateTxnRowStaged}))
+}
+
+func updateTxnValidProjection(observed updateTxnProjection) bool {
+	source, target := observed.rows.source, observed.rows.target
+	if observed.revision == 0 || !updateTxnIDs(observed.rows.other, source.receipt) ||
+		!updateTxnValidRowID(source.id) || (source.binding != (updateTxnBinding{}) && !updateTxnValidPriorBinding(source.binding)) {
+		return false
+	}
+	if target == (updateTxnRow{}) {
+		return source.state == updateTxnRowActivated
+	}
+	if !updateTxnValidRowID(target.id) || source.id.generation == target.id.generation || source.id.entry == target.id.entry {
+		return false
+	}
+	switch target.state {
+	case updateTxnRowStaged:
+		return source.state == updateTxnRowActivated && target.receipt == "" && target.binding == (updateTxnBinding{})
+	case updateTxnRowActivating, updateTxnRowFaulted:
+		return source.state == updateTxnRowActivated && target.receipt == "" && updateTxnValidBinding(target.binding)
+	case updateTxnRowActivated:
+		return source.state == updateTxnRowSuperseded && updateTxnIDs(target.receipt) &&
+			target.receipt != source.receipt && updateTxnValidBinding(target.binding)
+	default:
+		return false
+	}
+}
+
+func updateTxnMatches(expected, observed updateTxnProjection) bool {
+	return updateTxnValidProjection(expected) && updateTxnValidProjection(observed) &&
+		expected.revision == observed.revision && expected.rows == observed.rows
+}
+
+type updateTxnSettlement uint8
+
+const (
+	updateTxnNoSettlement updateTxnSettlement = iota
+	updateTxnDefinitiveCommit
+	updateTxnExplicitDiscard
+)
+
+type updateTxnSelection struct {
+	journal    updateTxnProjection
+	previous   updateTxnProjection
+	binding    updateTxnBinding // Independent observation for this operation and completed health proof.
+	settlement updateTxnSettlement
+	receipt    string
+}
+
+type updateTxnSelectionResult uint8
+
+const (
+	updateTxnSelectionUnknown updateTxnSelectionResult = iota
+	updateTxnSourceSelected
+	updateTxnSwitchPending
+	updateTxnCommitSelected
+)
+
+// Selection comes from exact journal replacements. The progress log can
+// establish eligibility for a replacement but cannot select a generation.
+func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection) updateTxnSelectionResult {
+	plan := intent.handoff
+	if !updateTxnValidHandoffPlan(plan) {
+		return updateTxnSelectionUnknown
+	}
+	staged := plan.old
+	if staged.rows.target == (updateTxnRow{}) {
+		staged.revision++
+		staged.rows.target = updateTxnRow{id: plan.target, state: updateTxnRowStaged}
+	}
+	old := updateTxnMatches(plan.old, observed.journal) && observed.previous == (updateTxnProjection{})
+	staging := plan.old.rows.target == (updateTxnRow{}) && updateTxnMatches(staged, observed.journal) &&
+		updateTxnMatches(plan.old, observed.previous)
+	if old || staging {
+		if observed.settlement == updateTxnNoSettlement && observed.binding == (updateTxnBinding{}) &&
+			observed.receipt == "" && progress.begun != updateCommitted {
+			return updateTxnSourceSelected
+		}
+		return updateTxnSelectionUnknown
+	}
+	bound := updateTxnBinding{
+		intent: intent.id, key: intent.key, health: progress.health.link,
+		healthProof: progress.health.proof, data: intent.stagedData,
+	}
+	if !updateTxnValidBinding(bound) || !updateTxnValidBinding(observed.binding) ||
+		bound.intent != observed.binding.intent || bound.key != observed.binding.key ||
+		bound.health != observed.binding.health || bound.data != observed.binding.data ||
+		bound.healthProof != observed.binding.healthProof {
+		return updateTxnSelectionUnknown
+	}
+	activating := staged
+	activating.revision++
+	activating.rows.target.state = updateTxnRowActivating
+	activating.rows.target.binding = observed.binding
+	if updateTxnMatches(activating, observed.journal) {
+		if observed.settlement == updateTxnNoSettlement && observed.receipt == "" && progress.begun != updateCommitted &&
+			updateTxnMatches(staged, observed.previous) {
+			return updateTxnSwitchPending
+		}
+		return updateTxnSelectionUnknown
+	}
+	settled := activating
+	settled.revision++
+	if !updateTxnMatches(activating, observed.previous) {
+		return updateTxnSelectionUnknown
+	}
+	switch observed.settlement {
+	case updateTxnExplicitDiscard:
+		settled.rows.target.state = updateTxnRowFaulted
+		if observed.receipt == "" && progress.begun != updateCommitted && updateTxnMatches(settled, observed.journal) {
+			return updateTxnSourceSelected
+		}
+	case updateTxnDefinitiveCommit:
+		if updateTxnIDs(observed.receipt) && observed.receipt != settled.rows.source.receipt {
+			settled.rows.source.state = updateTxnRowSuperseded
+			settled.rows.target.state = updateTxnRowActivated
+			settled.rows.target.receipt = observed.receipt
+			if updateTxnMatches(settled, observed.journal) {
+				return updateTxnCommitSelected
+			}
+		}
+	}
+	return updateTxnSelectionUnknown
+}
+
+type updateTxnPublicationKind uint8
+
+const (
+	updateTxnPublishIntent updateTxnPublicationKind = iota + 1
+	updateTxnAppendEvidence
+	updateTxnPublishCommitEvidence
+)
+
+type updateTxnPublicationCut struct {
+	version        int
+	kind           updateTxnPublicationKind
+	intent         string
+	key            updateTxnKey
+	parent, object string
+	previous, next updateTxnLink
+	binding        updateTxnBinding
+}
+
+func updateTxnValidPublicationCut(cut updateTxnPublicationCut) bool {
+	if cut.version != updateTxnVersion || !updateTxnValidKey(cut.key) ||
+		!updateTxnIDs(cut.intent, cut.parent, cut.object, cut.next.id) || cut.parent == cut.object ||
+		!updateTxnNext(cut.previous.revision, cut.next.revision) {
+		return false
+	}
+	switch cut.kind {
+	case updateTxnPublishIntent:
+		return cut.previous == (updateTxnLink{}) && cut.next.id == cut.intent && cut.binding == (updateTxnBinding{})
+	case updateTxnAppendEvidence:
+		return updateTxnIDs(cut.previous.id) && cut.previous.id != cut.next.id && cut.next.id != cut.intent &&
+			(cut.previous.revision == 0) == (cut.previous.id == cut.intent) && cut.next.revision <= updateTxnEventLimit &&
+			cut.binding == (updateTxnBinding{})
+	case updateTxnPublishCommitEvidence:
+		// Commit evidence directly follows the completed health event at revision 16.
+		return updateTxnIDs(cut.previous.id) && cut.previous.id != cut.next.id && cut.next.id != cut.intent &&
+			cut.previous.id != cut.intent && cut.previous.revision == updateTxnEventLimit-2 &&
+			updateTxnValidBinding(cut.binding) && cut.binding.intent == cut.intent && cut.binding.key == cut.key &&
+			cut.binding.health.id == cut.previous.id && cut.binding.health.revision == cut.previous.revision &&
+			cut.binding.healthProof != cut.next.id
+	default:
+		return false
+	}
+}
+
+type updateTxnPublicationClass uint8
+
+const (
+	updateTxnInconclusive updateTxnPublicationClass = iota
+	updateTxnDefinitelyOld
+	updateTxnDefinitelyNew
+)
+
+type updateTxnPublicationEffect uint8
+
+const (
+	updateTxnNoEffect updateTxnPublicationEffect = iota + 1
+	updateTxnFullEffect
+)
+
+type updateTxnPublicationView uint8
+
+const (
+	updateTxnViewOld updateTxnPublicationView = iota + 1
+	updateTxnViewNew
+)
+
+type updateTxnFailure uint8
+
+const (
+	updateTxnWriteFailed updateTxnFailure = iota + 1
+	updateTxnSyncFailed
+	updateTxnCloseFailed
+	updateTxnReplaceFailed
+	updateTxnParentOpenFailed
+	updateTxnParentSyncFailed
+	updateTxnReopenFailed
+	updateTxnAcknowledgementLost
+)
+
+type updateTxnPublicationProof struct {
+	fullWrite, fileSync, closed, replaced bool
+	parentOpened, parentSync, reopened    bool
+	partial                               bool
+}
+
+type updateTxnPublicationObservation struct {
+	cut      updateTxnPublicationCut
+	effect   updateTxnPublicationEffect
+	view     updateTxnPublicationView
+	reopened updateTxnLink
+	proof    updateTxnPublicationProof
+}
+
+type updateTxnPublicationResult struct {
+	class   updateTxnPublicationClass
+	primary updateTxnFailure
+}
+
+// A later proof can classify the same cut without changing its primary failure.
+func updateTxnClassifyPublication(expected updateTxnPublicationCut, observed updateTxnPublicationObservation, primary updateTxnFailure) updateTxnPublicationResult {
+	result := updateTxnPublicationResult{primary: primary}
+	if !updateTxnValidPublicationCut(expected) || !updateTxnValidPublicationCut(observed.cut) || expected != observed.cut {
+		return result
+	}
+	proof := observed.proof
+	if !proof.reopened || proof.partial {
+		return result
+	}
+	switch observed.view {
+	case updateTxnViewOld:
+		if observed.effect == updateTxnNoEffect && observed.reopened == expected.previous &&
+			!proof.replaced && !proof.parentOpened && !proof.parentSync &&
+			(!proof.fileSync || proof.fullWrite) && (!proof.closed || proof.fullWrite) {
+			result.class = updateTxnDefinitelyOld
+		}
+	case updateTxnViewNew:
+		if observed.effect == updateTxnFullEffect && observed.reopened == expected.next &&
+			proof.fullWrite && proof.fileSync && proof.closed && proof.replaced && proof.parentOpened && proof.parentSync {
+			result.class = updateTxnDefinitelyNew
+		}
+	}
+	return result
+}

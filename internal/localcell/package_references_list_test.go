@@ -706,4 +706,8 @@ update_record.go
 	(*Cell).writeUpdateRecord writeAtomic
 	openUpdateJournalFile openPrivateFile
 	syncUpdateJournalDirectory syncDirectory
+update_selector.go
+	import math
+update_transaction.go
+	import math
 `
