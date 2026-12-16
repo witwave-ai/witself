@@ -4,8 +4,6 @@ package lockfile
 import (
 	"context"
 	"errors"
-	"path/filepath"
-	"strings"
 	"sync"
 )
 
@@ -69,9 +67,4 @@ func (g *Guard) Close() error {
 	lock := state.lock
 	state.lock = nil
 	return lock.release()
-}
-
-func validLocation(dir, name string) bool {
-	return filepath.IsAbs(dir) && filepath.Clean(dir) == dir && !strings.ContainsRune(dir, 0) &&
-		name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\:\x00")
 }

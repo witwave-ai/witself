@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 )
 
@@ -264,4 +265,9 @@ func nativeFlock(file *os.File, operation int) error {
 		return err
 	}
 	return lockErr
+}
+
+func validLocation(dir, name string) bool {
+	return filepath.IsAbs(dir) && filepath.Clean(dir) == dir && !strings.ContainsRune(dir, 0) &&
+		name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\:\x00")
 }
