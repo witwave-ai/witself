@@ -32,6 +32,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"files.go":                           {1, 0}, // the torn-tail truncate: both sides are handle stats
 	"files_other.go":                     {1, 0}, // Portable endpoint-record fixture compares a retained descriptor stat with the current Unix inode.
 	"installer_principal_credentials.go": {3, 1},
+	"lockfile/lock_unix.go":              {3, 0}, // Unix only, so no lazy Windows pathname resolution. The owner check classified all three comparisons.
 	"removal_retention.go":               {1, 0}, // the retained-cleanup sync: both sides are handle stats
 	"service_launchd.go":                 {4, 0},
 	"service_systemd_adapter.go":         {1, 0},
