@@ -254,6 +254,18 @@ B1 alone does not establish a race-free execution handoff.
 
 ## Offline tooling and fixtures
 
+Run `go run ./tools/component-release postgresql --stage <root> --out <archive>`
+on Linux amd64 to prepare a PostgreSQL component ZIP. The stage root contains
+`stage.json` with the pinned version, declared target, member metadata,
+materialized alias mappings and required notices, and a closed `members/`
+tree of regular files. The operation validates the mapping and materialized
+bytes, writes through the shared private ZIP writer, and checks the closed
+archive through the trust inspector before publishing it to an absent
+destination. It is silent on success and uses a fixed diagnostic on refusal.
+Use this operation before `componentbundle.Rebuild` in workflows that require
+a product manifest. Native build receipts and final product assembly remain
+separate from this operation.
+
 Run `go run ./tools/component-manifest`. No command is a shipped release product.
 `keygen --out DIR --label TEST-ONLY-<name>` writes fixture-only RSA-3072 keys;
 labels without that prefix refuse. `--production` always refuses with

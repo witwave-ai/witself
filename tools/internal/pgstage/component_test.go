@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -102,4 +103,60 @@ func TestPostgres16ArchiveFit(t *testing.T) {
 	if !bytes.Equal(first, compact(small)) {
 		t.Fatal("input order changed compact bytes")
 	}
+
+	if _, err := stageZIPAdd(22, 1024, trust.MaxArchiveBytes-(22+92+2*1024)); err != nil {
+		t.Fatal("exact stored ZIP size and name caps rejected")
+	}
+	_, err := stageZIPAdd(22, 1024, trust.MaxArchiveBytes-(22+92+2*1024)+1)
+	wantError(t, "next stored ZIP byte", err, "stage ZIP byte cap")
+	_, err = stageZIPAdd(22, 1025, 0)
+	wantError(t, "next stored ZIP name byte", err, "stage ZIP byte cap")
+	if err := checkStageComponentSize(componentLimit, componentLimit); err != nil {
+		t.Fatal("exact measured component cap rejected")
+	}
+	wantError(t, "next measured component byte", checkStageComponentSize(componentLimit+1, componentLimit+1), "stage compact component fit")
+	wantError(t, "disagreeing measurements", checkStageComponentSize(componentLimit, componentLimit-1), "stage compact component fit")
+
+	f := archiveFixtureFor(t)
+	inv, err := validateStageMapping(f.mapping)
+	mustArchiveFS(t, err)
+	measured, err := stageArchiveLength(inv)
+	mustArchiveFS(t, err)
+	var before []byte
+	if stageAssemblyHost() {
+		before, _ = checkStageRoundTrip(t, f)
+		if measured != uint64(len(before)) {
+			t.Fatal("completed writer length differs from the stored ZIP budget")
+		}
+		mustArchiveFS(t, os.Remove(f.out))
+	} else {
+		expectArchiveRefusal(t, f, "archive publication refused")
+	}
+	slices.Reverse(f.mapping.Members)
+	slices.Reverse(f.mapping.Aliases)
+	slices.Reverse(f.mapping.Notices)
+	f.writeMapping(t)
+	reordered, err := validateStageMapping(f.mapping)
+	mustArchiveFS(t, err)
+	reorderedSize, err := stageArchiveLength(reordered)
+	mustArchiveFS(t, err)
+	if measured != reorderedSize {
+		t.Fatal("input order changed the stored ZIP budget")
+	}
+	if stageAssemblyHost() {
+		after, _ := checkStageRoundTrip(t, f)
+		if !bytes.Equal(before, after) {
+			t.Fatal("input order changed inspected archive bytes")
+		}
+		mustArchiveFS(t, os.Remove(f.out))
+	} else {
+		expectArchiveRefusal(t, f, "archive publication refused")
+	}
+	f.mapping.Target.LibcFloor = "glibc-2.39"
+	f.writeMapping(t)
+	expectMappingRefusal(t, f, "stage target")
+	f.mapping.Target = linuxAMD64Stage
+	f.mapping.Members[0].Source = "members/../postgresql"
+	f.writeMapping(t)
+	expectMappingRefusal(t, f, "stage member mapping")
 }
