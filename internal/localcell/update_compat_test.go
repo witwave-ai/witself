@@ -562,6 +562,13 @@ func TestUpdatePrivateJournalContentRefusedByShippedReader(t *testing.T) {
 				t.Fatal(err)
 			}
 			shipped, err := c.readJournal(context.Background())
+			if tc.name == "update_started" {
+				if err != nil || shipped.tornTail || shipped.durableBytes != int64(len(tc.line)) ||
+					shipped.pending == nil || *shipped.pending != (Interruption{Operation: "update", Step: "operation"}) {
+					t.Fatalf("shipped reader refused the isolated update opener: %v", err)
+				}
+				return
+			}
 			if err == nil || err.Error() != "invalid local cell journal; manual recovery required" || shipped.durableBytes != 0 {
 				t.Fatalf("shipped reader accepted update content: %v", err)
 			}

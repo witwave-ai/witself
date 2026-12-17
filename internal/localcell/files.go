@@ -537,6 +537,13 @@ func (c *Cell) readJournal(ctx context.Context) (journalProgress, error) {
 		progress.cleanupOnly = progress.pending != nil
 		progress.contentOK = err == nil && progress.contentOK
 	}
+	if err == nil && progress.pending != nil && progress.pending.Operation == "update" {
+		var cleanup *Interruption
+		cleanup, err = c.cleanupInterruption(ctx)
+		if err == nil && cleanup != nil {
+			err = errors.New("mismatched local cell journal operation")
+		}
+	}
 	return progress, err
 }
 
@@ -545,6 +552,7 @@ func (c *Cell) readJournal(ctx context.Context) (journalProgress, error) {
 func parseJournalFile(r io.Reader) (journalProgress, error) {
 	var progress journalProgress
 	var matchedHeader bool
+	var lastUpdateStep string
 	reader := bufio.NewReaderSize(r, 64*1024)
 	for {
 		line, readErr := reader.ReadSlice('\n')
@@ -578,22 +586,46 @@ func parseJournalFile(r io.Reader) (journalProgress, error) {
 			progress.tornTail = true
 			break
 		}
-		var entry journalEntry
-		decoder := json.NewDecoder(bytes.NewReader(line))
-		decoder.DisallowUnknownFields()
-		decodeErr := decoder.Decode(&entry)
-		if decodeErr != nil || decoder.Decode(new(any)) != io.EOF || (entry.State != "started" && entry.State != "done" && entry.State != "failed") || !validJournalStep(entry.Operation, entry.Step) || entry.At.IsZero() {
+		entry, updateWire := decodeJournalUpdate(line)
+		if !updateWire {
+			decoder := json.NewDecoder(bytes.NewReader(line))
+			decoder.DisallowUnknownFields()
+			if decoder.Decode(&entry) != nil || decoder.Decode(new(any)) != io.EOF {
+				return progress, errors.New("invalid local cell journal; manual recovery required")
+			}
+		}
+		update := entry.Operation == "update"
+		stage := -1
+		stepAllowed := validJournalStep(entry.Operation, entry.Step)
+		if update {
+			stage = journalUpdateStage(entry.Step)
+			stepAllowed = entry.Step == "operation" || entry.Step == "revert_stop" || stage >= 0
+		}
+		if (entry.State != "started" && entry.State != "done" && entry.State != "failed") || !stepAllowed || entry.At.IsZero() {
 			return progress, errors.New("invalid local cell journal; manual recovery required")
 		}
-		if entry.Step == "operation" && entry.State == "started" {
+		opener := entry.Step == "operation" && entry.State == "started"
+		if update && (progress.pending == nil && !opener || progress.pending != nil && progress.pending.Operation != "update") {
+			return progress, errors.New("invalid local cell journal; manual recovery required")
+		}
+		if opener {
 			if progress.pending != nil {
 				return progress, errors.New("overlapping local cell journal operations")
 			}
 			progress.pending = &Interruption{Operation: entry.Operation, Step: entry.Step}
 			progress.done = make(map[string]bool)
+			lastUpdateStep = ""
 		} else if progress.pending != nil {
 			if entry.Operation != progress.pending.Operation {
 				return progress, errors.New("mismatched local cell journal operation")
+			}
+			if update && stage >= 0 {
+				prior := journalUpdateStage(lastUpdateStep)
+				if stage != prior && stage != prior+1 &&
+					(lastUpdateStep != "acknowledged" || entry.Step != "maintenance_requested") {
+					return progress, errors.New("invalid local cell journal; manual recovery required")
+				}
+				lastUpdateStep = entry.Step
 			}
 			progress.pending.Step = entry.Step
 			progress.done[entry.Step] = entry.State == "done"
@@ -609,6 +641,93 @@ func parseJournalFile(r io.Reader) (journalProgress, error) {
 	progress.contentOK = (progress.pending == nil || checkpointLeftover(journalProgress{pending: progress.pending})) &&
 		(!progress.tornTail || matchedHeader)
 	return progress, nil
+}
+
+// decodeJournalUpdate inspects the original keys before decoding can hide a
+// duplicate. Legacy lines keep the ordinary decoder and its historical grammar.
+// A malformed update line returns a zero entry with updateWire set.
+func decodeJournalUpdate(line []byte) (journalEntry, bool) {
+	var empty journalEntry
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	open, err := decoder.Token()
+	if err != nil || open != json.Delim('{') {
+		return empty, false
+	}
+	fields := make(map[string]json.RawMessage, 5)
+	var updateWire, duplicate bool
+	for decoder.More() {
+		keyValue, err := decoder.Token()
+		key, isString := keyValue.(string)
+		if err != nil || !isString {
+			return empty, updateWire
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return empty, updateWire
+		}
+		if strings.EqualFold(key, "update_id") {
+			updateWire = true
+		}
+		if strings.EqualFold(key, "operation") {
+			var operation string
+			if json.Unmarshal(value, &operation) == nil && operation == "update" {
+				updateWire = true
+			}
+		}
+		if _, seen := fields[key]; seen {
+			duplicate = true
+		}
+		fields[key] = value
+	}
+	if !updateWire {
+		return empty, false
+	}
+	closeBrace, err := decoder.Token()
+	if err != nil || closeBrace != json.Delim('}') || duplicate || decoder.Decode(new(any)) != io.EOF {
+		return empty, true
+	}
+	var entry journalEntry
+	if json.Unmarshal(fields["operation"], &entry.Operation) != nil || entry.Operation != "update" ||
+		json.Unmarshal(fields["step"], &entry.Step) != nil ||
+		json.Unmarshal(fields["state"], &entry.State) != nil ||
+		json.Unmarshal(fields["at"], &entry.At) != nil {
+		return empty, true
+	}
+	if entry.Step == "operation" && entry.State == "started" {
+		var id string
+		if len(fields) != 5 || json.Unmarshal(fields["update_id"], &id) != nil || !journalUpdateID(id) {
+			return empty, true
+		}
+	} else if len(fields) != 4 {
+		return empty, true
+	}
+	return entry, true
+}
+
+func journalUpdateID(id string) bool {
+	if len(id) < 1 || len(id) > 128 {
+		return false
+	}
+	for _, ch := range id {
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9', ch == '-', ch == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func journalUpdateStage(step string) int {
+	for i, stage := range [...]string{
+		"prepared", "maintenance_requested", "acknowledged", "quiesced", "recovery_verified",
+		"migrating", "activated", "health_verified", "committed",
+	} {
+		if step == stage {
+			return i
+		}
+	}
+	return -1
 }
 
 // discardJournalTail requires the operation lock. Sync the truncation before
@@ -719,8 +838,8 @@ type updateJournalEntry struct {
 	UpdateID  string    `json:"update_id,omitempty"`
 }
 
-// readUpdateJournal is reserved for private update helpers. Shipped lifecycle
-// readers continue to reject update entries and never reconcile update records.
+// readUpdateJournal is reserved for private update helpers that track update
+// IDs and states for reconciliation.
 func (c *Cell) readUpdateJournal() (journalProgress, error) {
 	var progress journalProgress
 	invalid := errors.New("invalid local cell journal")

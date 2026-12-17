@@ -1321,8 +1321,13 @@ record helpers require pre-existing private intent and matching immutable
 metadata; they do not provide executable recovery. D1A deferred the manifest generation fields to the enforcement unit. D1B enforced admissions without adding them, so that part of its assignment remains open. The shipped
 and predecessor readers reject manifests carrying `active_generation` or
 `maintenance_generation`.
-The shipped reader and predecessor also reject journals carrying `update_id` or
-an update operation; a downgrade does not resume an update.
+Older binaries reject journals that contain an update operation or an
+`update_id`. The current reader accepts valid open and closed update records.
+While an update is open, inspection and protective shutdown remain available.
+The cell refuses startup, repair, removal, reinstallation, checkpoint changes
+and recovery drills. These requests leave the journal, manifest and PGDATA
+unchanged. A protective stop can still record stopped intent. A downgrade
+does not resume an update.
 
 The hosted dependency boundary forbids a localcell trust import. Authenticated
 installation/channel identity, a safe complete-stage discard API and migration
