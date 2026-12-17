@@ -350,6 +350,13 @@
           visited[role] = true
         end
         graph.keys.each { |role| visit.call(role) }
+        # No inventory file may be an ancestor directory of another inventory
+        # file on the platform, whichever components own the two files.
+        known = paths.to_h { |path| [path, true] }
+        paths.each do |path|
+          parts = path.split("/")
+          (1...parts.length).each { |count| refuse("inventory_invalid") if known.key?(parts.take(count).join("/")) }
+        end
       end
     end
 

@@ -152,7 +152,8 @@ Each inventory entry has exactly `path`, `size` (uint64), `sha256` (lowercase
 `0755`). Paths are relative forward-slash paths, at most 1024 bytes, NFC according
 to frozen Unicode 16.0.0 canonical normalization. Empty, `.` and `..` segments,
 leading slash, backslash, NUL and colon (including drive prefixes and alternate
-streams) refuse. No file may also be an ancestor directory of another inventory
+streams) refuse. Across all components on one platform, including `app`, no
+inventory file may be an ancestor directory of, or lie below, another inventory
 file. Paths are unique. The inventory sum must not exceed declared archive size;
 this explicit v1 constraint also rejects highly compressible otherwise-valid
 archives whose uncompressed contents exceed their compressed archive length.
