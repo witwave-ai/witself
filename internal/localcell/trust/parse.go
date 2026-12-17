@@ -422,6 +422,16 @@ func validatePlatform(p Platform) error {
 			return ReasonRoles
 		}
 	}
+	// No inventory file may be an ancestor directory of another inventory file
+	// on the platform, whichever components own the two files.
+	for path := range paths {
+		parts := strings.Split(path, "/")
+		for i := 1; i < len(parts); i++ {
+			if paths[strings.Join(parts[:i], "/")] {
+				return ReasonInventory
+			}
+		}
+	}
 	return nil
 }
 
