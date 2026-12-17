@@ -1,0 +1,318 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell"
+)
+
+func TestHostEntryClosed(t *testing.T) {
+	fixture, _ := stageHost(t, buildHost(t), false)
+	cell, err := localcell.New(localcell.Config{Root: fixture.root})
+	if err != nil {
+		t.Fatal("could not construct the stopped cell fixture")
+	}
+	descriptor, err := cell.ServiceDescriptor()
+	if err != nil || descriptor.Root != fixture.root || descriptor.Payload.Host != fixture.host ||
+		descriptor.Payload.Generation != fixture.generation || descriptor.DesiredState != "stopped" ||
+		descriptor.UID != strconv.Itoa(os.Geteuid()) || len(descriptor.Payload.Args) != 0 {
+		t.Fatal("stopped fixture lacks a valid installation-bound descriptor")
+	}
+	lock := filepath.Join(fixture.root, ".service-host.lock")
+	before := fixtureTree(t, fixture.root)
+	for _, row := range []struct {
+		name, runtime string
+		code          int
+		stderr        string
+	}{
+		{"linux_local", "local", 5, admissionClosed},
+		{"linux_absent", "", 4, runtimeRequired},
+		{"linux_wrong", "hosted", 4, runtimeRequired},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if _, err := os.Lstat(lock); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("stopped fixture already has a service host lease")
+			}
+			child := startStagedHost(t, fixture.host, row.runtime, nil, fixture.root)
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			for !child.exited() {
+				if _, err := os.Lstat(lock); err == nil {
+					child.stop(t)
+					break
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("could not observe the fixture lease path")
+				}
+				select {
+				case <-ticker.C:
+				case <-child.done:
+				case <-child.timer.C:
+					t.Fatal("staged host exceeded the execution bound")
+				}
+			}
+			if _, err := os.Lstat(lock); err == nil {
+				t.Fatal("normal launch created the service host lease")
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("could not check the fixture lease path")
+			}
+			assertHostResult(t, child.result(t), row.code, "", row.stderr)
+			assertNoHostRecords(t, fixture.root)
+			assertFixtureTree(t, fixture.root, before)
+		})
+	}
+}
+
+func TestHostEntryHelperBinding(t *testing.T) {
+	binary := buildHost(t)
+	fixture, alternate := stageHost(t, binary, true)
+	other, _ := stageHost(t, binary, false)
+	before, otherBefore := fixtureTree(t, fixture.root), fixtureTree(t, other.root)
+	for _, row := range []struct {
+		name, root, role, binary string
+	}{
+		{"linux_non_root_path", filepath.Join(fixture.root, "service"), "server", fixture.server},
+		{"linux_relative_root", "local cell", "server", fixture.server},
+		{"linux_unclean_root", fixture.root + "/.", "server", fixture.server},
+		{"linux_different_root", other.root, "server", other.server},
+		{"linux_other_generation", fixture.root, "server", alternate},
+		{"linux_worker_as_server", fixture.root, "server", fixture.worker},
+		{"linux_server_as_worker", fixture.root, "worker", fixture.server},
+		{"linux_other_member", fixture.root, "server", filepath.Join(filepath.Dir(fixture.server), "zz-other")},
+		{"linux_unclean_binary", fixture.root, "server", filepath.Dir(fixture.server) + "/./witself-server"},
+		{"linux_unknown_role", fixture.root, "app", fixture.host},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			assertNoHostRecords(t, fixture.root, other.root)
+			args := []string{"--localcell-internal-exec", row.root, row.role, row.binary}
+			child := startStagedHost(t, fixture.host, "", args, fixture.root, other.root)
+			child.closePermit(t)
+			assertHostResult(t, child.wait(t), 125, "", "")
+			assertNoHostRecords(t, fixture.root, other.root)
+			assertFixtureTree(t, fixture.root, before)
+			assertFixtureTree(t, other.root, otherBefore)
+		})
+	}
+}
+
+func TestHostEntryHelperIdentity(t *testing.T) {
+	fixture, _ := stageHost(t, buildHost(t), false)
+	t.Run("linux_symlinked_ancestor", func(t *testing.T) {
+		alias := filepath.Join(t.TempDir(), "ancestor")
+		if os.Symlink(filepath.Dir(fixture.root), alias) != nil {
+			t.Fatal("could not create the fixture ancestor alias")
+		}
+		relative, err := filepath.Rel(filepath.Dir(fixture.root), fixture.host)
+		if err != nil {
+			t.Fatal("could not locate the host beneath the fixture ancestor")
+		}
+		assertNoHostRecords(t, fixture.root)
+		before := fixtureTree(t, fixture.root)
+		args := []string{"--localcell-internal-exec", fixture.root, "server", fixture.server}
+		child := startStagedHost(t, filepath.Join(alias, relative), "", args, fixture.root)
+		var data []byte
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			data, err = os.ReadFile(filepath.Join(fixture.root, "run", "server.json"))
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, os.ErrNotExist) || child.exited() {
+				t.Fatal("bound helper did not publish a fresh server record")
+			}
+			select {
+			case <-ticker.C:
+			case <-child.done:
+			case <-child.timer.C:
+				t.Fatal("bound helper did not publish a fresh server record")
+			}
+		}
+		var record localcell.ProcessRecord
+		if json.Unmarshal(data, &record) != nil {
+			t.Fatal("could not decode the helper's fresh process record")
+		}
+		pid := child.command.Process.Pid
+		if record.PID != pid || record.Root != fixture.root || record.Component != "server" ||
+			record.StartTime != liveProcessIdentity(t, pid) {
+			t.Fatal("fresh server record disagrees with the live helper identity")
+		}
+		child.closePermit(t)
+		assertHostResult(t, child.wait(t), 125, "", "")
+		after := fixtureTree(t, fixture.root)
+		value, present := after[filepath.Join("run", "server.json")]
+		if !present || !value.mode.IsRegular() {
+			t.Fatal("fresh server record disappeared or changed type")
+		}
+		delete(after, filepath.Join("run", "server.json"))
+		for name, expected := range before {
+			if after[name] != expected {
+				t.Fatal("helper changed another fixture entry")
+			}
+		}
+		if len(after) != len(before) {
+			t.Fatal("helper created an unexpected fixture entry")
+		}
+	})
+}
+
+func liveProcessIdentity(t *testing.T, pid int) string {
+	t.Helper()
+	start, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		t.Fatal("could not observe the live helper start time")
+	}
+	end := bytes.LastIndexByte(start, ')')
+	if end < 0 {
+		t.Fatal("could not locate the helper start time")
+	}
+	fields := strings.Fields(string(start[end+1:]))
+	if len(fields) <= 19 {
+		t.Fatal("could not locate field 22 in the helper process stat")
+	}
+	ticks, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil || ticks == 0 {
+		t.Fatal("helper start time was not a positive tick count")
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || strings.TrimSpace(string(boot)) == "" {
+		t.Fatal("could not observe the fixture boot identity")
+	}
+	return "linux:" + strings.TrimSpace(string(boot)) + ":" + strconv.FormatUint(ticks, 10)
+}
+
+type stagedProcess struct {
+	command        *exec.Cmd
+	permit         *os.File
+	timer          *time.Timer
+	done           chan struct{}
+	err            error
+	stdout, stderr bytes.Buffer
+}
+
+func startStagedHost(t *testing.T, host, targetRuntime string, args []string, roots ...string) *stagedProcess {
+	t.Helper()
+	child := &stagedProcess{command: exec.Command(host, args...), done: make(chan struct{})}
+	child.command.Dir = t.TempDir()
+	child.command.Env = hostEnvironment(t, targetRuntime)
+	child.command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	child.command.WaitDelay = hostProcessLimit
+	child.command.Stdout, child.command.Stderr = &child.stdout, &child.stderr
+	readPermit, writePermit, err := os.Pipe()
+	if err != nil {
+		t.Fatal("could not open the helper permit pipe")
+	}
+	defer func() { _ = readPermit.Close() }()
+	child.permit = writePermit
+	child.command.Stdin = readPermit
+	if child.command.Start() != nil {
+		_ = writePermit.Close()
+		t.Fatal("could not start the staged service host")
+	}
+	child.timer = time.NewTimer(hostProcessLimit)
+	go func() {
+		child.err = child.command.Wait()
+		close(child.done)
+	}()
+	t.Cleanup(func() {
+		child.timer.Stop()
+		if child.permit != nil {
+			_ = child.permit.Close()
+		}
+		child.stop(t)
+		pid := child.command.Process.Pid
+		if syscall.Kill(-pid, 0) == nil {
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Error("could not terminate a surviving staged process group")
+			}
+			t.Error("staged service host left a child process")
+		}
+		if !errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH) {
+			t.Error("staged service host process group survived reaping")
+		}
+		assertNoStagedProcesses(t, roots)
+	})
+	return child
+}
+
+func (child *stagedProcess) exited() bool {
+	select {
+	case <-child.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (child *stagedProcess) closePermit(t *testing.T) {
+	t.Helper()
+	if child.permit.Close() != nil {
+		t.Fatal("could not close the staged helper permit pipe")
+	}
+	child.permit = nil
+}
+
+func (child *stagedProcess) stop(t *testing.T) {
+	t.Helper()
+	if child.exited() {
+		return
+	}
+	if err := syscall.Kill(-child.command.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		t.Error("could not terminate the staged host process group")
+	}
+	select {
+	case <-child.done:
+	case <-time.After(hostProcessLimit):
+		t.Fatal("could not reap the staged service host")
+	}
+}
+
+func (child *stagedProcess) wait(t *testing.T) hostResult {
+	t.Helper()
+	select {
+	case <-child.done:
+		return child.result(t)
+	case <-child.timer.C:
+		t.Fatal("staged service host exceeded the execution bound")
+		return hostResult{}
+	}
+}
+
+func (child *stagedProcess) result(t *testing.T) hostResult {
+	t.Helper()
+	return hostResult{hostExitCode(t, child.err), child.stdout.String(), child.stderr.String()}
+}
+
+func assertNoStagedProcesses(t *testing.T, roots []string) {
+	t.Helper()
+	procs, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Fatal("could not inspect process paths after reaping")
+	}
+	for _, proc := range procs {
+		if _, err := strconv.Atoi(proc.Name()); err != nil {
+			continue
+		}
+		for _, link := range []string{"exe", "cwd"} {
+			path, err := os.Readlink(filepath.Join("/proc", proc.Name(), link))
+			if err != nil {
+				continue
+			}
+			path = strings.TrimSuffix(path, " (deleted)")
+			for _, root := range roots {
+				if path == root || strings.HasPrefix(path, root+"/") {
+					t.Fatal("a process still holds a path below the staged cell root")
+				}
+			}
+		}
+	}
+}

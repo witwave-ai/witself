@@ -46,6 +46,23 @@ builds:
       - -X github.com/witwave-ai/witself/internal/version.Commit={{ .ShortCommit }}
       - -X github.com/witwave-ai/witself/internal/version.Date={{ .Date }}
 
+  - id: witself-service-host
+    main: ./cmd/witself-service-host
+    binary: witself-service-host
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/witwave-ai/witself/internal/version.Version={{ .Version }}
+      - -X github.com/witwave-ai/witself/internal/version.Commit={{ .ShortCommit }}
+      - -X github.com/witwave-ai/witself/internal/version.Date={{ .Date }}
+
   # This executable is an operator evidence source, not an end-user install
   # surface. The billing inventory ceremony compares its reported identity to
   # an exact immutable release commit, so it deliberately carries the full
