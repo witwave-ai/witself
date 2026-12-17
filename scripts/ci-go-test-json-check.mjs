@@ -605,6 +605,126 @@ async function checkStandaloneRestartJSON(input) {
   return {valid: true, lines: ['PASS: standalone restart proof'], reason: null};
 }
 
+async function checkPg16StageMeasureJSON(input) {
+  const pg16Package = 'github.com/witwave-ai/witself/tools/internal/pgstage';
+  const pg16Parent = 'TestPostgres16StageMeasure';
+  const decimal = '(0|[1-9][0-9]{0,15})';
+  const receiptLine = new RegExp(
+    `^ {4}stage_measure_test\\.go:[1-9][0-9]*: (pg16_stage_measure members=${decimal} u=${decimal} c=${decimal}` +
+    ` placeholder=${decimal} lower=${decimal} upper=${decimal} decision=(continue|straddle|stop))\\r?\\n$`, 'u');
+  // trust.MaxComponentSetBytes (internal/localcell/trust/types.go:11).
+  const componentSetLimit = 262144;
+  const decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+  const notRun = /NOT[ _]RUN/u;
+  let phase = 'before package';
+  let receipt;
+
+  function hasNotRun(event) {
+    const fields = [event];
+    while (fields.length) {
+      const value = fields.pop();
+      if (typeof value === 'string' && notRun.test(value)) return true;
+      if (value && typeof value === 'object') {
+        for (const [key, field] of Object.entries(value)) {
+          if (notRun.test(key)) return true;
+          fields.push(field);
+        }
+      }
+    }
+    return false;
+  }
+
+  function consumeReceipt(output) {
+    const match = receiptLine.exec(output);
+    if (!match || match[0] !== output) return 'malformed receipt';
+    const [, payload, ...fields] = match;
+    const [members, u, c, placeholder, lower, upper] = fields.slice(0, 6).map(Number);
+    if (![members, u, c, placeholder, lower, upper].every(Number.isSafeInteger) ||
+        members < 1 || members > 4096 || u > 1073741824) return 'malformed receipt';
+    if (receipt !== undefined) return 'duplicate receipt';
+
+    const expectedUpper = c + 73;
+    const expectedLower = c + 63 + String(Math.max(1, u)).length;
+    if (!Number.isSafeInteger(expectedUpper) || !Number.isSafeInteger(expectedLower)) return 'inconsistent receipt';
+    if (upper !== expectedUpper) return 'inconsistent receipt';
+    if (placeholder !== upper) return 'inconsistent receipt';
+    if (lower !== expectedLower) return 'inconsistent receipt';
+    const decision = lower >= componentSetLimit ? 'stop' :
+      upper >= componentSetLimit ? 'straddle' : 'continue';
+    if (fields[6] !== decision) return 'inconsistent receipt';
+    receipt = payload;
+    return null;
+  }
+
+  function consume(line) {
+    const event = JSON.parse(decoder.decode(line));
+    if (!event || typeof event !== 'object' || Array.isArray(event)) return 'invalid stream';
+    const {Action: action, Package: packageName, Test: name, Output: output, ImportPath: importPath} = event;
+    if (hasNotRun(event)) return 'not run';
+    if (action === 'build-fail') return 'build failed';
+    const hasReceipt = typeof output === 'string' && output.includes('pg16_stage_measure');
+    if (action === 'build-output') {
+      if (phase !== 'before package' || packageName !== undefined || name !== undefined ||
+          typeof importPath !== 'string' || !importPath || typeof output !== 'string') return 'invalid stream';
+      return hasReceipt ? 'misplaced receipt' : null;
+    }
+    if (packageName !== pg16Package) return 'unexpected package';
+    const named = name !== undefined;
+    if (named && name !== pg16Parent) return 'unexpected test';
+    if (action === 'fail') return 'test failed';
+    if (action === 'skip') return 'test skipped';
+    if (typeof action !== 'string' || !action || ((action === 'output' || output !== undefined) &&
+        typeof output !== 'string')) return 'invalid stream';
+    if (hasReceipt) {
+      if (action !== 'output' || !named || phase !== 'running test') return 'misplaced receipt';
+      return consumeReceipt(output);
+    }
+
+    if (phase === 'before package' && action === 'start' && !named) {
+      phase = 'before test';
+    } else if (phase === 'before test' && action === 'run' && named) {
+      phase = 'running test';
+    } else if (phase === 'running test' && action === 'output' && named) {
+      return null;
+    } else if (phase === 'running test' && action === 'pass' && named) {
+      phase = 'after test';
+    } else if ((phase === 'after test' || phase === 'package output') && action === 'output' && !named) {
+      phase = 'package output';
+    } else if (phase === 'package output' && action === 'pass' && !named) {
+      // Wait for the package pass so a late receipt is classified by its placement.
+      if (receipt === undefined) return 'missing receipt';
+      phase = 'complete';
+    } else {
+      return 'unexpected lifecycle';
+    }
+    return null;
+  }
+
+  function failure(reason) {
+    return {valid: false, lines: [`FAIL: pg16 stage measure proof (${reason})`]};
+  }
+
+  let pending = Buffer.alloc(0);
+  try {
+    for await (const chunk of input) {
+      const bytes = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      let start = 0;
+      let newline;
+      while ((newline = bytes.indexOf('\n', start)) !== -1) {
+        const reason = consume(bytes.subarray(start, newline));
+        if (reason) return failure(reason);
+        start = newline + 1;
+      }
+      pending = bytes.subarray(start);
+    }
+  } catch {
+    return failure('invalid stream');
+  }
+  if (pending.length) return failure('invalid stream');
+  if (phase !== 'complete') return failure('incomplete lifecycle');
+  return {valid: true, lines: [receipt, 'PASS: pg16 stage measure proof']};
+}
+
 function invokedAsMain() {
   try {
     return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
@@ -619,11 +739,11 @@ if (invokedAsMain()) {
   let argumentsValid = true;
   for (let index = 0; index < args.length; index++) {
     const key = args[index];
-    if (!['--require', '--input', '--diagnose', '--package', '--manager-required', '--standalone-restart'].includes(key) || options[key] !== undefined) {
+    if (!['--require', '--input', '--diagnose', '--package', '--manager-required', '--standalone-restart', '--pg16-stage-measure'].includes(key) || options[key] !== undefined) {
       argumentsValid = false;
       break;
     }
-    options[key] = ['--diagnose', '--manager-required', '--standalone-restart'].includes(key) ? true : args[++index];
+    options[key] = ['--diagnose', '--manager-required', '--standalone-restart', '--pg16-stage-measure'].includes(key) ? true : args[++index];
     if (!options[key] || (typeof options[key] === 'string' && options[key].startsWith('--'))) argumentsValid = false;
   }
   if ((options['--diagnose'] || options['--package'] || options['--manager-required']) && !options['--require']) argumentsValid = false;
@@ -631,9 +751,17 @@ if (invokedAsMain()) {
   if (options['--standalone-restart'] && Object.keys(options).some(key => !['--standalone-restart', '--input'].includes(key))) {
     argumentsValid = false;
   }
+  if (options['--pg16-stage-measure'] && Object.keys(options).some(key => !['--pg16-stage-measure', '--input'].includes(key))) {
+    argumentsValid = false;
+  }
   if (!argumentsValid) {
     console.error('FAIL: invalid Go test checker arguments');
     process.exitCode = 1;
+  } else if (options['--pg16-stage-measure']) {
+    const input = options['--input'] ? createReadStream(options['--input']) : process.stdin;
+    const result = await checkPg16StageMeasureJSON(input);
+    console.log(result.lines.join('\n'));
+    process.exitCode = result.valid ? 0 : 1;
   } else {
     const input = options['--input'] ? createReadStream(options['--input'], {encoding: 'utf8'}) : process.stdin.setEncoding('utf8');
     const result = options['--standalone-restart']

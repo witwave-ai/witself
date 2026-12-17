@@ -637,12 +637,20 @@ test('output values and dependency build output are discarded', () => {
   assertFixture(script, {input: stream(events), output: summary(), status: 0});
 });
 
-function withDiagnosticSources(callback) {
+function withCheckerCopy(callback) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'witself-go-json-diagnostics-')));
   try {
     mkdirSync(join(directory, 'scripts'));
     const target = join(directory, 'scripts', 'ci-go-test-json-check.mjs');
-    writeFileSync(target, readFileSync(script, 'utf8'));
+    writeFileSync(target, readFileSync(script), {mode: 0o600});
+    return callback(target, directory);
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+}
+
+function withDiagnosticSources(callback) {
+  withCheckerCopy((target, directory) => {
     for (const name of ['localcell', 'runtimeconfig', 'tools/localcellharness']) {
       mkdirSync(join(directory, 'internal', name), {recursive: true});
     }
@@ -695,9 +703,7 @@ func TestPolicy(t *testing.T) {
 }
 `);
     callback(target);
-  } finally {
-    rmSync(directory, {recursive: true, force: true});
-  }
+  });
 }
 
 function outputFailure(output, message = '(unclassified)', packageName = packages[1]) {
@@ -2459,7 +2465,7 @@ test('standalone restart preserves existing modes and suppresses raw diagnostics
   ]);
 
   const input = stream(restartEvents());
-  for (const flag of ['--diagnose', '--manager-required', '--package', '--require', '--standalone-restart']) {
+  for (const flag of ['--diagnose', '--manager-required', '--package', '--require', '--standalone-restart', '--pg16-stage-measure']) {
     assertRestartResult(input);
     const argument = flag === '--package' ? [packages[0]] : flag === '--require' ? [restartTest] : [];
     const result = spawnSync(process.execPath, [script, '--standalone-restart', flag, ...argument],
@@ -2470,3 +2476,469 @@ test('standalone restart preserves existing modes and suppresses raw diagnostics
     assertRestartResult(input);
   }
 });
+
+const pg16Mode = '--pg16-stage-measure';
+const pg16Package = 'github.com/witwave-ai/witself/tools/internal/pgstage';
+const pg16Parent = 'TestPostgres16StageMeasure';
+const pg16Time = '2026-01-02T03:04:05.000Z';
+const pg16Pass = 'PASS: pg16 stage measure proof\n';
+const pg16Private = 'private synthetic text';
+const pg16ArgumentError = 'FAIL: invalid Go test checker arguments\n';
+const pg16Index = {start: 0, run: 1, receipt: 3, testPass: 5, packageOutput: 6, packagePass: 8};
+
+function pg16Payload({members = 1, u = 1, c = 100, placeholder, lower = 164, upper = 173,
+  decision = 'continue'} = {}) {
+  return `pg16_stage_measure members=${members} u=${u} c=${c} placeholder=${placeholder ?? upper} ` +
+    `lower=${lower} upper=${upper} decision=${decision}`;
+}
+
+function pg16Events(payload = pg16Payload(), {file = 'stage_measure_test.go', line = 96, newline = '\n'} = {}) {
+  const output = (name, text) => event('output', pg16Package, name, {Time: pg16Time, Output: text + newline});
+  return [
+    event('start', pg16Package, undefined, {Time: pg16Time}),
+    event('run', pg16Package, pg16Parent, {Time: pg16Time}),
+    output(pg16Parent, `=== RUN   ${pg16Parent}`),
+    output(pg16Parent, `    ${file}:${line}: ${payload}`),
+    output(pg16Parent, `--- PASS: ${pg16Parent} (0.00s)`),
+    event('pass', pg16Package, pg16Parent, {Time: pg16Time, Elapsed: 0}),
+    output(undefined, 'PASS'),
+    output(undefined, `ok  \t${pg16Package}\t0.001s`),
+    event('pass', pg16Package, undefined, {Time: pg16Time, Elapsed: 0.001}),
+  ];
+}
+
+function pg16Build(Output = pg16Private) {
+  return {Action: 'build-output', ImportPath: 'fixture/compiler-dependency', Output};
+}
+
+function pg16Checker(t) {
+  let processes = 0;
+  t.after(() => t.diagnostic(`checker processes: ${processes}`));
+  return (label, input, {payload, reason, args = [pg16Mode],
+    status = payload === undefined ? 1 : 0,
+    stdout = payload === undefined ? `FAIL: pg16 stage measure proof (${reason})\n` : payload + '\n' + pg16Pass,
+    stderr = ''} = {}) => {
+    processes++;
+    const result = spawnSync(process.execPath, [script, ...args], {input, encoding: 'utf8', timeout: 10000});
+    // Assert on comparisons so a rejected stream or input path stays private even when a check fails.
+    assert(!result.error && result.signal === null, 'checker process must exit normally');
+    assert(result.status === status && result.stdout === stdout && result.stderr === stderr, label);
+  };
+}
+
+function pg16RejectCases(check, cases) {
+  for (const [label, reason, edit] of cases) {
+    const events = pg16Events();
+    edit(events);
+    check(label, stream(events), {reason});
+  }
+}
+
+function pg16InputDir(t) {
+  const directory = mkdtempSync(join(tmpdir(), 'witself-pg16-input-'));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  return directory;
+}
+
+const pg16Edges = [
+  {u: 1, c: 262070, lower: 262134, upper: 262143, decision: 'continue'},
+  {u: 1, c: 262071, lower: 262135, upper: 262144, decision: 'straddle'},
+  {u: 1, c: 262079, lower: 262143, upper: 262152, decision: 'straddle'},
+  {u: 1, c: 262080, lower: 262144, upper: 262153, decision: 'stop'},
+  {u: 1000000000, c: 262070, lower: 262143, upper: 262143, decision: 'continue'},
+  {u: 1000000000, c: 262071, lower: 262144, upper: 262144, decision: 'stop'},
+];
+
+test('pg16 measure accepts exact streams on stdin and file', t => {
+  const check = pg16Checker(t);
+  for (const [index, edge] of pg16Edges.entries()) {
+    const payload = pg16Payload(edge);
+    check(`LF arithmetic edge ${index + 1}`, stream(pg16Events(payload)), {payload});
+  }
+
+  const payload = pg16Payload(pg16Edges[1]);
+  const newline = '\r\n';
+  const events = pg16Events(payload, {line: 507, newline});
+  const extra = text => event('output', pg16Package, pg16Parent, {Time: pg16Time, Output: text + newline});
+  events.splice(pg16Index.receipt + 1, 0, extra('    stage_measure_test.go:508: after measurement'));
+  events.splice(pg16Index.receipt, 0, extra('    stage_measure_test.go:506: before measurement, not run status'));
+  events.unshift(pg16Build('synthetic compiler note\r\n'));
+  const input = stream(events).replace(/\n/g, newline);
+  check('CRLF with moved receipt, build output and parent output on both sides', input, {payload});
+  const onePackageOutput = pg16Events(payload);
+  const [okOutput] = onePackageOutput.splice(pg16Index.packageOutput + 1, 1);
+  onePackageOutput[pg16Index.packageOutput].Output += okOutput.Output;
+  check('one package output event carries PASS and ok', stream(onePackageOutput), {payload});
+
+  const file = join(pg16InputDir(t), 'measure.jsonl');
+  writeFileSync(file, input, {mode: 0o600});
+  check('CRLF file in mode-first order', '', {args: [pg16Mode, '--input', file], payload});
+  writeFileSync(file, stream(pg16Events(payload)), {mode: 0o600});
+  check('LF file in input-first order', '', {args: ['--input', file, pg16Mode], payload});
+});
+
+test('pg16 measure rejects argument combinations', t => {
+  const check = pg16Checker(t);
+  const file = join(pg16InputDir(t), 'unopened.jsonl');
+  const input = stream(pg16Events());
+  const invalid = (label, args) => check(label, input, {args, stdout: '', stderr: pg16ArgumentError});
+  for (const [flag, ...values] of [
+    ['--diagnose'], ['--manager-required'], ['--package', packages[0]], ['--require', pg16Parent],
+    ['--standalone-restart'],
+  ]) {
+    invalid(`mode before ${flag}`, [pg16Mode, flag, ...values]);
+    invalid(`${flag} before mode`, [flag, ...values, pg16Mode]);
+  }
+  invalid('duplicated mode', [pg16Mode, pg16Mode]);
+  invalid('missing input value', [pg16Mode, '--input']);
+  invalid('mode in place of input value', ['--input', pg16Mode]);
+  invalid('empty input value', [pg16Mode, '--input', '']);
+  invalid('missing require value', [pg16Mode, '--require']);
+  invalid('missing package value', ['--package', pg16Mode]);
+  invalid('repeated input', ['--input', file, pg16Mode, '--input', file]);
+  invalid('unknown flag with an unopened file', [pg16Mode, '--input', file, '--private-synthetic-argument']);
+  invalid('extra positional argument', [pg16Mode, pg16Private]);
+});
+
+test('pg16 measure rejects stream defects', t => {
+  const check = pg16Checker(t);
+  const input = stream(pg16Events());
+  check('malformed JSON before a valid stream', '{"unfinished":\n' + input, {reason: 'invalid stream'});
+  for (const value of [null, [], 19, 'synthetic text']) {
+    check(`nonobject JSON ${JSON.stringify(value)}`, stream([value]) + input, {reason: 'invalid stream'});
+  }
+  check('empty line before a valid stream', '\n' + input, {reason: 'invalid stream'});
+  check('complete final object without a newline', input.slice(0, -1), {reason: 'invalid stream'});
+  check('partial record after a valid package pass', input + '{"partial":', {reason: 'invalid stream'});
+  const runOutputStart = input.indexOf('=== RUN');
+  check('invalid UTF-8 in an output event', Buffer.concat([
+    Buffer.from(input.slice(0, runOutputStart)), Buffer.from([0xff]), Buffer.from(input.slice(runOutputStart)),
+  ]), {reason: 'invalid stream'});
+  check('unfinished lifecycle at EOF', stream(pg16Events().slice(0, -1)), {reason: 'incomplete lifecycle'});
+  check('empty stream at EOF', '', {reason: 'incomplete lifecycle'});
+
+  const directory = pg16InputDir(t);
+  const file = join(directory, 'incomplete.jsonl');
+  writeFileSync(file, input.slice(0, -1), {mode: 0o600});
+  check('file with an unterminated final event', input, {args: [pg16Mode, '--input', file], reason: 'invalid stream'});
+  writeFileSync(file, stream(pg16Events(pg16Payload({placeholder: 174}))), {mode: 0o600});
+  check('file with a complete but inconsistent receipt', input, {args: [pg16Mode, '--input', file], reason: 'inconsistent receipt'});
+  check('missing input file', input, {args: ['--input', join(directory, 'missing.jsonl'), pg16Mode], reason: 'invalid stream'});
+  pg16RejectCases(check, [
+    ['missing action', 'invalid stream', events => { delete events[pg16Index.run].Action; }],
+    ['nonstring action', 'invalid stream', events => { events[pg16Index.run].Action = 5; }],
+    ['missing test output', 'invalid stream', events => { delete events[pg16Index.receipt].Output; }],
+    ['nonstring package output', 'invalid stream', events => { events[pg16Index.packageOutput].Output = {}; }],
+    ['build output with NOT RUN is refused', 'not run', events => events.unshift(pg16Build('NOT RUN compiler fixture'))],
+    ['build output with NOT_RUN', 'not run', events => events.unshift(pg16Build('NOT_RUN compiler fixture'))],
+    ['NOT RUN in ignored metadata', 'not run', events => { events[pg16Index.run].Other = {nested: ['NOT RUN']}; }],
+    ['NOT_RUN in package output', 'not run', events => { events[pg16Index.packageOutput].Output = 'NOT_RUN\n'; }],
+    ['compiler failure', 'build failed', events => events.unshift({...pg16Build(), Action: 'build-fail'})],
+    ['missing compiler import path', 'invalid stream', events => events.unshift({Action: 'build-output', Output: pg16Private})],
+    ['empty compiler import path', 'invalid stream', events => events.unshift({...pg16Build(), ImportPath: ''})],
+    ['nonstring compiler import path', 'invalid stream', events => events.unshift({...pg16Build(), ImportPath: 12})],
+    ['nonstring compiler output', 'invalid stream', events => events.unshift(pg16Build([]))],
+    ['absent compiler output', 'invalid stream', events => events.unshift({Action: 'build-output', ImportPath: 'fixture/dependency'})],
+    ['build output with package field', 'invalid stream', events => events.unshift({...pg16Build(), Package: pg16Package})],
+    ['build output with test field', 'invalid stream', events => events.unshift({...pg16Build(), Test: pg16Parent})],
+    ['build output after package start', 'invalid stream', events => events.splice(1, 0, pg16Build())],
+    ['named failure', 'test failed', events => { events[pg16Index.testPass].Action = 'fail'; }],
+    ['package failure', 'test failed', events => { events[pg16Index.packagePass].Action = 'fail'; }],
+    ['named skip', 'test skipped', events => { events[pg16Index.testPass].Action = 'skip'; }],
+    ['package skip', 'test skipped', events => { events[pg16Index.packagePass].Action = 'skip'; }],
+    ['late output after package pass', 'unexpected lifecycle', events => events.push(events[pg16Index.packageOutput])],
+    ['late build failure after package pass', 'build failed', events => events.push({Action: 'build-fail', Output: pg16Private})],
+    ['earlier test failure wins over later NOT RUN', 'test failed', events => {
+      events[pg16Index.testPass].Action = 'fail';
+      events[pg16Index.packageOutput].Output = 'NOT RUN';
+    }],
+    ['NOT RUN wins over build failure in one record', 'not run', events => events.unshift({Action: 'build-fail', Output: 'NOT RUN'})],
+    ['NOT_RUN wins over foreign package and skip in one record', 'not run', events => events.push({
+      Action: 'skip', Package: pg16Private, Output: 'NOT_RUN',
+    })],
+  ]);
+  const escaped = stream([{...pg16Build(), Output: 'NOT RUN'}]).replace('NOT RUN', 'NOT\\u0020RUN');
+  check('escaped NOT RUN is detected after decoding', escaped + input, {reason: 'not run'});
+  const escapedUnderscore = stream([{...pg16Build(), Output: 'NOT_RUN'}]).replace('NOT_RUN', 'NOT\\u005fRUN');
+  check('escaped NOT_RUN is detected after decoding', escapedUnderscore + input, {reason: 'not run'});
+});
+
+test('pg16 measure pins package and parent', t => {
+  const check = pg16Checker(t);
+  for (const [label, name] of [
+    ['package with a suffix is refused', pg16Package + '/extra'],
+    ['package with a prefix is refused', 'extra/' + pg16Package],
+    ['package without its last segment is refused', pg16Package.slice(0, pg16Package.lastIndexOf('/'))],
+    ['package with different letter case is refused', pg16Package.replace('pgstage', 'PGstage')],
+  ]) {
+    check(label, stream(pg16Events().map(record => ({...record, Package: name}))), {reason: 'unexpected package'});
+  }
+  for (const [label, name] of [
+    ['parent with a suffix is refused', pg16Parent + 'Extra'],
+    ['parent with a prefix is refused', 'Extra' + pg16Parent],
+    ['parent without its last character is refused', pg16Parent.slice(0, -1)],
+    ['parent with different letter case is refused', 't' + pg16Parent.slice(1)],
+    ['child test is refused', pg16Parent + '/child'],
+  ]) {
+    const events = pg16Events().map(record => record.Test === undefined ? record : {
+      ...record, Test: name, ...(record.Output === undefined ? {} : {Output: record.Output.replace(pg16Parent, name)}),
+    });
+    check(label, stream(events), {reason: 'unexpected test'});
+  }
+  pg16RejectCases(check, [
+    ['missing package field', 'unexpected package', events => { delete events[pg16Index.start].Package; }],
+    ['nonstring package field', 'unexpected package', events => { events[pg16Index.start].Package = 9; }],
+    ['nonstring test field', 'unexpected test', events => { events[pg16Index.run].Test = null; }],
+    ['missing test field on run', 'unexpected lifecycle', events => { delete events[pg16Index.run].Test; }],
+    ['missing package start', 'unexpected lifecycle', events => events.shift()],
+    ['repeated package start', 'unexpected lifecycle', events => events.unshift(events[pg16Index.start])],
+    ['missing test run', 'unexpected lifecycle', events => events.splice(pg16Index.run, 1)],
+    ['repeated test run', 'unexpected lifecycle', events => events.splice(pg16Index.run, 0, events[pg16Index.run])],
+    ['missing named pass', 'unexpected lifecycle', events => events.splice(pg16Index.testPass, 1)],
+    ['repeated named pass', 'unexpected lifecycle', events => events.splice(pg16Index.testPass, 0, events[pg16Index.testPass])],
+    ['missing package pass', 'incomplete lifecycle', events => events.pop()],
+    ['repeated package pass', 'unexpected lifecycle', events => events.push(events[pg16Index.packagePass])],
+    ['named pass before run', 'unexpected lifecycle', events => {
+      events.splice(pg16Index.run, 0, events.splice(pg16Index.testPass, 1)[0]);
+    }],
+    ['named output before run', 'unexpected lifecycle', events => events.splice(pg16Index.run, 0, events[pg16Index.run + 1])],
+    ['package pass before named pass', 'unexpected lifecycle', events => {
+      events.splice(pg16Index.testPass, 0, events.pop());
+    }],
+    ['no package output before package pass', 'unexpected lifecycle', events => events.splice(pg16Index.packageOutput, 2)],
+    ['package output before start', 'unexpected lifecycle', events => events.unshift(events[pg16Index.packageOutput])],
+    ['package output before test run', 'unexpected lifecycle', events => {
+      events.splice(pg16Index.run, 0, events[pg16Index.packageOutput]);
+    }],
+    ['package output while test runs', 'unexpected lifecycle', events => {
+      events.splice(pg16Index.receipt, 0, events[pg16Index.packageOutput]);
+    }],
+    ['named output after its pass', 'unexpected lifecycle', events => {
+      events.splice(pg16Index.packageOutput, 0, events[pg16Index.testPass - 1]);
+    }],
+    ...['pause', 'cont', 'attr', 'benchmark'].map(action => [
+      `unsupported ${action} action`, 'unexpected lifecycle',
+      events => events.splice(pg16Index.receipt, 0, event(action, pg16Package, pg16Parent, {Time: pg16Time})),
+    ]),
+  ]);
+});
+
+test('pg16 measure pins receipt placement', t => {
+  const check = pg16Checker(t);
+  pg16RejectCases(check, [
+    ['missing receipt at package pass', 'missing receipt', events => events.splice(pg16Index.receipt, 1)],
+    ['second valid receipt is refused', 'duplicate receipt', events => events.splice(pg16Index.receipt, 0, events[pg16Index.receipt])],
+    ['receipt before test run', 'misplaced receipt', events => {
+      events.splice(pg16Index.run, 0, events.splice(pg16Index.receipt, 1)[0]);
+    }],
+    ['first receipt after named pass', 'misplaced receipt', events => {
+      const [receipt] = events.splice(pg16Index.receipt, 1);
+      events.splice(pg16Index.packageOutput - 1, 0, receipt);
+    }],
+    ['receipt in package output', 'misplaced receipt', events => {
+      events[pg16Index.packageOutput].Output = events[pg16Index.receipt].Output;
+    }],
+    ['receipt in build output', 'misplaced receipt', events => events.unshift(pg16Build(events[pg16Index.receipt].Output))],
+    ['receipt on foreign test output', 'unexpected test', events => { events[pg16Index.receipt].Test += 'Foreign'; }],
+    ['receipt on test run instead of output', 'misplaced receipt', events => {
+      events[pg16Index.run].Output = events[pg16Index.receipt].Output;
+    }],
+    ['receipt after package pass', 'misplaced receipt', events => events.push(events[pg16Index.receipt])],
+    ['malformed text after valid receipt', 'malformed receipt', events => {
+      events.splice(pg16Index.receipt + 1, 0, {...events[pg16Index.receipt], Output: 'pg16_stage_measure\n'});
+    }],
+  ]);
+  for (const [label, options] of [
+    ['foreign source basename', {file: 'other_stage_test.go'}],
+    ['source path rather than basename', {file: 'private/stage_measure_test.go'}],
+    ['zero source location', {line: 0}],
+    ['source location with leading zero', {line: '096'}],
+  ]) {
+    check(label, stream(pg16Events(pg16Payload(), options)), {reason: 'malformed receipt'});
+  }
+  for (const [label, change] of [
+    ['no source prefix', line => line.trimStart().replace(/^stage_measure_test\.go:96: /, '')],
+    ['extra indentation', line => ' ' + line],
+    ['extra space after source location', line => line.replace(':96: ', ':96:  ')],
+    ['receipt with an extra prefix line', line => 'synthetic prefix\n' + line],
+    ['receipt with an extra suffix line', line => line + 'synthetic suffix\n'],
+    ['receipt with an extra newline', line => line + '\n'],
+    ['receipt without output line ending', line => line.slice(0, -1)],
+    ['receipt with bare CR', line => line.slice(0, -1) + '\r'],
+    ['trailing space on receipt', line => line.replace('\n', ' \n')],
+    ['marker occurs in other text', () => 'synthetic pg16_stage_measure text\n'],
+  ]) {
+    const events = pg16Events();
+    events[pg16Index.receipt].Output = change(events[pg16Index.receipt].Output);
+    check(label, stream(events), {reason: 'malformed receipt'});
+  }
+});
+
+test('pg16 measure pins arithmetic', t => {
+  const check = pg16Checker(t);
+  const accept = (label, fields) => {
+    const payload = pg16Payload(fields);
+    check(label, stream(pg16Events(payload)), {payload});
+  };
+  const reject = (label, fields, reason = 'inconsistent receipt') => {
+    check(label, stream(pg16Events(pg16Payload(fields))), {reason});
+  };
+  for (const [u, lower] of [[0, 164], [1, 164], [9, 164], [10, 165], [999999999, 172], [1000000000, 173], [1073741824, 173]]) {
+    accept(`decimal width at u=${u}`, {u, lower});
+  }
+  accept('4096 members at the cap', {members: 4096});
+  accept('zero compressed bytes', {u: 0, c: 0, lower: 64, upper: 73});
+  accept('upper at the safe integer ceiling', {
+    c: 9007199254740918, lower: 9007199254740982, upper: Number.MAX_SAFE_INTEGER, decision: 'stop',
+  });
+  reject('zero members', {members: 0}, 'malformed receipt');
+  reject('4097 members exceed the cap', {members: 4097}, 'malformed receipt');
+  reject('1073741825 bytes exceed the inventory cap', {u: 1073741825, lower: 173}, 'malformed receipt');
+
+  for (const [label, u] of [
+    ['leading zero', '01'], ['explicit plus', '+1'], ['negative value', '-1'], ['negative zero', '-0'],
+    ['decimal fraction', '1.0'], ['exponent notation', '1e0'], ['non-ASCII decimal digit', '١'],
+    ['more than sixteen digits', '10000000000000000'],
+  ]) {
+    reject(label, {u}, 'malformed receipt');
+  }
+  for (const field of ['members', 'u', 'c', 'placeholder', 'lower', 'upper']) {
+    reject(`unsafe ${field} operand`, {[field]: '9007199254740992'}, 'malformed receipt');
+  }
+  reject('unknown decision label', {decision: 'STOP'}, 'malformed receipt');
+  reject('safe c with an unsafe sum', {
+    c: 9007199254740919, lower: 9007199254740983, upper: Number.MAX_SAFE_INTEGER, decision: 'stop',
+  });
+  reject('upper must equal c plus 73', {upper: 174});
+  reject('placeholder must equal upper', {placeholder: 174});
+  reject('lower must match the decimal width formula', {lower: 165});
+  for (const [index, edge] of pg16Edges.entries()) {
+    for (const decision of ['continue', 'straddle', 'stop']) {
+      if (decision !== edge.decision) {
+        reject(`edge ${index + 1} refuses ${decision} instead of ${edge.decision}`, {...edge, decision});
+      }
+    }
+  }
+});
+
+test('pg16 measure preserves existing modes', t => {
+  const check = pg16Checker(t);
+  check('ordinary package census remains exact', stream(passing), {args: [], status: 0, stdout: summary()});
+  check('ordinary checker keeps malformed input private', stream(passing) + pg16Private,
+    {args: [], stdout: summary(), stderr: diagnostic});
+  check('pg16 package is not selectable in the ordinary package mode', stream(pg16Events()),
+    {args: ['--package', pg16Package, '--require', pg16Parent], stdout: '', stderr: pg16ArgumentError});
+  check('required service diagnostic stays enrolled',
+    stream(serviceReceiptEvents(serviceReceipts.map(line => `${line}\n`))), {
+      args: serviceReceiptArgs, status: 0, stdout: serviceReceiptSummary(serviceReceipts),
+    });
+  check('standalone proof retains its output', stream(restartEvents()), {
+    args: ['--standalone-restart'], status: 0, stdout: 'PASS: standalone restart proof\n',
+  });
+  const foreignRestart = restartEvents();
+  foreignRestart[0].Package = pg16Private;
+  check('standalone proof keeps foreign input private', stream(foreignRestart), {
+    args: ['--standalone-restart'], stdout: 'FAIL: standalone restart proof (unexpected package)\n',
+  });
+  check('pg16 proof keeps foreign input private', stream(pg16Events().map(record => ({...record, Package: pg16Private}))),
+    {reason: 'unexpected package'});
+  check('pg16 argument rejection keeps its input private', pg16Private,
+    {args: [pg16Mode, '--private-synthetic-argument'], stdout: '', stderr: pg16ArgumentError});
+
+  const source = readFileSync(script, 'utf8').replace(/\r\n/g, '\n');
+  const mode = /^async function checkPg16StageMeasureJSON\(input\) \{[\s\S]*?^\}/m.exec(source)?.[0];
+  assert(mode, 'pg16 source contract finds the separate proof function');
+  for (const identifier of ['diagnosticAllowlist', 'allowlist', 'prefixAllowlist', 'classAllowlist',
+    'testFiles', 'checkGoTestJSON', 'classPrefix', 'classDiagnostic', 'proofDiagnostic']) {
+    assert.doesNotMatch(mode, new RegExp(`\\b${identifier}\\b`, 'u'), `pg16 source contract excludes ${identifier}`);
+  }
+});
+
+const pg16MutationBaselines = new Map();
+
+function runPg16Parent(suite, parent, timeout, failure) {
+  const childEnvironment = {...process.env};
+  for (const key of ['NODE_TEST_CONTEXT', 'NODE_TEST_REPORTER', 'NODE_TEST_REPORTER_DESTINATION',
+    'NODE_OPTIONS', 'NODE_V8_COVERAGE']) {
+    delete childEnvironment[key];
+  }
+  const start = performance.now();
+  // Only the exact direct parent can run in the copy, so mutation tests cannot launch recursively.
+  const result = spawnSync(process.execPath, [
+    '--test', '--test-reporter=tap', '--test-name-pattern', `^${parent}$`, suite,
+  ], {encoding: 'utf8', timeout, env: childEnvironment});
+  const elapsed = performance.now() - start;
+  assert(!result.error && result.signal === null, 'named test process must exit normally');
+  assert(result.status === (failure ? 1 : 0) && result.stderr === '', 'named test process exit and stderr');
+  const lines = result.stdout.split(/\r?\n/u);
+  const outcomes = lines.filter(line => /^(?:not )?ok \d+ - /u.test(line));
+  assert(outcomes.length === 1 && outcomes[0] === `${failure ? 'not ok' : 'ok'} 1 - ${parent}`,
+    'exactly the selected direct parent must execute');
+  for (const line of ['1..1', '# tests 1', '# cancelled 0', '# skipped 0', '# todo 0',
+    failure ? '# pass 0' : '# pass 1', failure ? '# fail 1' : '# fail 0']) {
+    assert(lines.includes(line), 'named test must report a complete passing or failing TAP summary');
+  }
+  if (failure) {
+    const code = lines.find(line => line.startsWith('  code: '));
+    const error = lines.find(line => line.startsWith('  error: '));
+    assert(code === "  code: 'ERR_ASSERTION'" &&
+      [`  error: '${failure}'`, `  error: "${failure}"`, `  error: ${failure}`].includes(error),
+    'the first failure must be the targeted assertion diagnostic');
+  }
+  const processes = /^# checker processes: ([1-9][0-9]*)$/m.exec(result.stdout);
+  assert(processes, 'the named test must launch the checker');
+  return {elapsed, processes: Number(processes[1])};
+}
+
+for (const [title, parent, diagnostic, before, after] of [
+  ['mutation killed pg16 package equality', 'pg16 measure pins package and parent', 'package with a suffix is refused',
+    "if (packageName !== pg16Package) return 'unexpected package';",
+    "if (typeof packageName !== 'string') return 'unexpected package';"],
+  ['mutation killed pg16 test equality', 'pg16 measure pins package and parent', 'parent with a suffix is refused',
+    "if (named && name !== pg16Parent) return 'unexpected test';",
+    "if (named && typeof name !== 'string') return 'unexpected test';"],
+  ['mutation killed pg16 not run', 'pg16 measure rejects stream defects', 'build output with NOT RUN is refused',
+    "if (hasNotRun(event)) return 'not run';",
+    "if (action !== 'build-output' && hasNotRun(event)) return 'not run';"],
+  ['mutation killed pg16 receipt count', 'pg16 measure pins receipt placement', 'second valid receipt is refused',
+    "if (receipt !== undefined) return 'duplicate receipt';",
+    "if (receipt === null) return 'duplicate receipt';"],
+  ['mutation killed pg16 upper identity', 'pg16 measure pins arithmetic', 'upper must equal c plus 73',
+    "if (upper !== expectedUpper) return 'inconsistent receipt';", ''],
+  ['mutation killed pg16 placeholder identity', 'pg16 measure pins arithmetic', 'placeholder must equal upper',
+    "if (placeholder !== upper) return 'inconsistent receipt';", ''],
+  ['mutation killed pg16 lower identity', 'pg16 measure pins arithmetic', 'lower must match the decimal width formula',
+    "if (lower !== expectedLower) return 'inconsistent receipt';", ''],
+  ['mutation killed pg16 stop boundary', 'pg16 measure pins arithmetic', 'edge 4 refuses straddle instead of stop',
+    "lower >= componentSetLimit ? 'stop'", "lower > componentSetLimit ? 'stop'"],
+  ['mutation killed pg16 straddle boundary', 'pg16 measure pins arithmetic', 'edge 2 refuses continue instead of straddle',
+    "upper >= componentSetLimit ? 'straddle'", "upper > componentSetLimit ? 'straddle'"],
+  ['mutation killed pg16 member cap', 'pg16 measure pins arithmetic', '4097 members exceed the cap',
+    'members > 4096', 'members > 4097'],
+  ['mutation killed pg16 inventory cap', 'pg16 measure pins arithmetic', '1073741825 bytes exceed the inventory cap',
+    'u > 1073741824', 'u > 1073741825'],
+]) {
+  test(title, t => withCheckerCopy((target, directory) => {
+    const suite = join(directory, 'scripts', 'ci-go-test-json-check.test.mjs');
+    writeFileSync(suite, readFileSync(fileURLToPath(import.meta.url)), {mode: 0o600});
+    const original = readFileSync(target);
+    const source = original.toString('utf8');
+    assert(source.split(before).length === 2, 'mutation site must occur exactly once');
+    let baseline = pg16MutationBaselines.get(parent);
+    if (!baseline) {
+      baseline = runPg16Parent(suite, parent, 180000);
+      pg16MutationBaselines.set(parent, baseline);
+      t.diagnostic(`clean ${parent}: ${baseline.elapsed.toFixed(1)} ms, ${baseline.processes} checker processes`);
+    }
+    const timeout = Math.max(60000, Math.ceil(5 * baseline.elapsed));
+    try {
+      writeFileSync(target, source.replace(before, () => after));
+      runPg16Parent(suite, parent, timeout, diagnostic);
+    } finally {
+      writeFileSync(target, original);
+      assert(readFileSync(target).equals(original), 'checker source restoration must be exact');
+    }
+    const restored = runPg16Parent(suite, parent, timeout);
+    assert(restored.processes === baseline.processes, 'restored test must execute every clean case');
+  }));
+}
