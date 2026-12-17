@@ -168,7 +168,9 @@ function diagnosticAllowlist() {
   return {messages: new Map([...assertions].map(([name, messages]) => [name, new Set([...(name === commandPackage ? commandErrors : name === storePackage ? storeErrors : errors), ...messages])])), prefixes, classes, testFiles};
 }
 
-const {messages: allowlist, prefixes: prefixAllowlist, classes: classAllowlist, testFiles} = diagnosticAllowlist();
+const cliArguments = invokedAsMain() ? parseArguments(process.argv.slice(2)) : null;
+const {messages: allowlist, prefixes: prefixAllowlist, classes: classAllowlist, testFiles} =
+  cliArguments?.argumentsValid && cliArguments.options['--pg16-stage-measure'] ? {} : diagnosticAllowlist();
 
 function classPrefix(message, packageName) {
   // Prefer the most specific enrolled format when fixed prefixes overlap.
@@ -733,8 +735,7 @@ function invokedAsMain() {
   }
 }
 
-if (invokedAsMain()) {
-  const args = process.argv.slice(2);
+function parseArguments(args) {
   const options = {};
   let argumentsValid = true;
   for (let index = 0; index < args.length; index++) {
@@ -754,6 +755,11 @@ if (invokedAsMain()) {
   if (options['--pg16-stage-measure'] && Object.keys(options).some(key => !['--pg16-stage-measure', '--input'].includes(key))) {
     argumentsValid = false;
   }
+  return {options, argumentsValid};
+}
+
+if (cliArguments) {
+  const {options, argumentsValid} = cliArguments;
   if (!argumentsValid) {
     console.error('FAIL: invalid Go test checker arguments');
     process.exitCode = 1;
