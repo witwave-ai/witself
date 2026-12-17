@@ -296,6 +296,20 @@ every negative-signature case. Missing OpenSSL fails when
 against this section's rules rather than calling package parsing helpers. Normal
 tests never generate an RSA key; fixture generation is explicit offline maintenance.
 
+Run `go run ./tools/trust-ceremony` to build root rotations and release-key
+delegations from explicit public SPKI PEMs, assemble detached signatures, and
+verify authority documents using explicit starting roots and a trusted time.
+The command takes no private keys and does no signing or private-key custody.
+Builders require matching `PUBLIC KEY` or `TEST-ONLY PUBLIC KEY` labels across
+the supplied keys. A delegation built with `PUBLIC KEY` roots rejects release
+keys whose public IDs match the committed fixtures. The labels are supplied by
+the caller and are absent from the documents. These checks deter misuse and
+do not establish authority or provenance. Assembly writes an adjacent
+`<document>.sig.json` envelope, and verification reads adjacent envelopes for
+the target and any supplied rotations. Assembly of a `component_set` is for
+rehearsal only and returns `rehearsal_only` unless the signer PEM has the
+`TEST-ONLY PUBLIC KEY` label.
+
 ## Closed outcome reasons
 
 All outcomes and errors contain fixed codes, not source bytes, paths or key
