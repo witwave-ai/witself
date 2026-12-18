@@ -2575,6 +2575,17 @@ test('pg16 measure accepts exact streams on stdin and file', t => {
   check('CRLF file in mode-first order', '', {args: [pg16Mode, '--input', file], payload});
   writeFileSync(file, stream(pg16Events(payload)), {mode: 0o600});
   check('LF file in input-first order', '', {args: ['--input', file, pg16Mode], payload});
+
+  const framedEvents = pg16Events(payload);
+  framedEvents[pg16Index.run + 1].OutputType = 'frame';
+  framedEvents[pg16Index.testPass - 1].OutputType = 'frame';
+  framedEvents.splice(pg16Index.testPass, 0, event('output', pg16Package, pg16Parent, {
+    Time: pg16Time, Output: '    stage_measure_test.go:97: after the PASS frame\n',
+  }));
+  const framedInput = stream(framedEvents);
+  check('framed stream on stdin', framedInput, {payload});
+  writeFileSync(file, framedInput, {mode: 0o600});
+  check('framed stream in file', '', {args: [pg16Mode, '--input', file], payload});
 });
 
 test('pg16 measure rejects argument combinations', t => {
