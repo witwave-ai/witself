@@ -103,21 +103,31 @@ func judgeELF(header []byte, file io.ReaderAt, role string) (elfLinks, error) {
 }
 
 // compressedDynamic reports whether the dynamic section that DynString reads,
-// or the string table its link names, is stored compressed. debug/elf
-// inflates such a section to the size its header declares on every dynamic
-// string read, so it is refused before any dynamic entry or string is read.
+// or the string table its link names, may be stored compressed. debug/elf
+// inflates such a section to the size it declares on every dynamic string
+// read, so it is refused before any dynamic entry or string is read.
+//
+// debug/elf has two spellings of a compressed section. One carries
+// SHF_COMPRESSED and a compression header. The other has no such flag: its
+// name begins .zdebug and its data begins with ZLIB and a big-endian 64-bit
+// size. The second is judged by the name alone and no section data is read,
+// so a .zdebug section is refused whether or not it begins with ZLIB. That is
+// stricter than debug/elf's own test, on purpose.
 func compressedDynamic(f *elf.File) bool {
 	dynamic := f.SectionByType(elf.SHT_DYNAMIC)
 	if dynamic == nil {
 		return false
 	}
-	if dynamic.Flags&elf.SHF_COMPRESSED != 0 {
+	compressed := func(s *elf.Section) bool {
+		return s.Flags&elf.SHF_COMPRESSED != 0 || strings.HasPrefix(s.Name, ".zdebug")
+	}
+	if compressed(dynamic) {
 		return true
 	}
 	// A link outside 1..len-1 names no string table; DynString refuses it
 	// without reading.
 	link := dynamic.Link
-	return link > 0 && int(link) < len(f.Sections) && f.Sections[link].Flags&elf.SHF_COMPRESSED != 0
+	return link > 0 && int(link) < len(f.Sections) && compressed(f.Sections[link])
 }
 
 func checkELFClosure(tree string, inv runtimeInventory) error {

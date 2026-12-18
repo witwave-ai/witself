@@ -2,10 +2,43 @@ package elffixture
 
 import (
 	"bytes"
+	"compress/zlib"
 	"debug/elf"
+	"encoding/binary"
+	"errors"
+	"io"
 	"slices"
+	"strings"
 	"testing"
 )
+
+// inflatedSize reads r to its end and reports how many bytes it held and
+// whether they were content and then only zero bytes. Nothing is held.
+func inflatedSize(r io.Reader, content []byte) (uint64, bool) {
+	buf, zeros := make([]byte, 64<<10), make([]byte, 64<<10)
+	var total uint64
+	for {
+		n, err := r.Read(buf)
+		chunk := buf[:n]
+		if total < uint64(len(content)) {
+			k := min(uint64(n), uint64(len(content))-total)
+			if !bytes.Equal(chunk[:k], content[total:total+k]) {
+				return total, false
+			}
+			chunk = chunk[k:]
+		}
+		if !bytes.Equal(chunk, zeros[:len(chunk)]) {
+			return total, false
+		}
+		total += uint64(n)
+		switch {
+		case errors.Is(err, io.EOF):
+			return total, total >= uint64(len(content))
+		case err != nil:
+			return total, false
+		}
+	}
+}
 
 func readBack(t *testing.T, spec Spec) *elf.File {
 	t.Helper()
@@ -148,6 +181,92 @@ func TestBuildReadsBack(t *testing.T) {
 		wide.CompressedDynamic = 1 << 32
 		if raw, err := Build(wide); err == nil || raw != nil {
 			t.Fatal("a declared size beyond the 32-bit class was built")
+		}
+	})
+	t.Run("zdebug", func(t *testing.T) {
+		program := Spec{Class: elf.ELFCLASS64, Data: elf.ELFDATA2LSB, Machine: elf.EM_X86_64, Type: elf.ET_DYN,
+			Needed: []string{"libpq.so.5", "libc.so.6"}, Runpath: []string{"$ORIGIN/../lib"}}
+		class32 := program
+		class32.Class, class32.Machine = elf.ELFCLASS32, elf.EM_386
+		bigEndian := program
+		bigEndian.Data = elf.ELFDATA2MSB
+		for _, row := range []struct {
+			name             string
+			base             Spec
+			strings, dynamic uint64
+			plain, renamed   string
+			declared         uint64
+		}{
+			{"strings", program, 1 << 20, 0, ".dynstr", ".zdebug_dynstr", 1 << 20},
+			{"strings_64MiB", program, 64 << 20, 0, ".dynstr", ".zdebug_dynstr", 64 << 20},
+			{"dynamic", program, 0, 1 << 20, ".dynamic", ".zdebug_dynamic", 1 << 20},
+			{"dynamic_64MiB", program, 0, 64 << 20, ".dynamic", ".zdebug_dynamic", 64 << 20},
+			{"strings_class_32", class32, 4096, 0, ".dynstr", ".zdebug_dynstr", 4096},
+			{"dynamic_big_endian", bigEndian, 0, 4096, ".dynamic", ".zdebug_dynamic", 4096},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				plain := readBack(t, row.base).Section(row.plain)
+				content, err := plain.Data()
+				if err != nil {
+					t.Fatal(err)
+				}
+				spec := row.base
+				spec.ZdebugStrings, spec.ZdebugDynamic = row.strings, row.dynamic
+				raw, err := Build(spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f, err := elf.NewFile(bytes.NewReader(raw))
+				if err != nil {
+					t.Fatalf("read back: %v", err)
+				}
+				s := f.Section(row.renamed)
+				if s == nil || f.Section(row.plain) != nil || s.Type != plain.Type || s.Flags != plain.Flags ||
+					s.Flags&elf.SHF_COMPRESSED != 0 || s.Addralign != plain.Addralign || len(raw) >= 1<<17 {
+					t.Fatalf("read back %s is not the small renamed section", row.renamed)
+				}
+				for _, other := range f.Sections {
+					if other != s && (other.Flags&elf.SHF_COMPRESSED != 0 || strings.HasPrefix(other.Name, ".zdebug")) {
+						t.Fatalf("%s is compressed too", other.Name)
+					}
+				}
+				if dynamic := f.SectionByType(elf.SHT_DYNAMIC); dynamic == nil || dynamic.Link != 1 ||
+					f.Sections[1].Type != elf.SHT_STRTAB {
+					t.Fatal("the dynamic section no longer links the dynamic string table")
+				}
+				// The stored bytes are the magic, the big-endian declared
+				// size and a zlib stream that ends after exactly that many
+				// bytes: the section's plain content, then zero bytes.
+				header := make([]byte, 12)
+				if _, err := s.ReadAt(header, 0); err != nil || string(header[:4]) != "ZLIB" ||
+					binary.BigEndian.Uint64(header[4:]) != row.declared {
+					t.Fatalf("stored %s does not begin with the magic and declared size", row.renamed)
+				}
+				stream, err := zlib.NewReader(io.NewSectionReader(s, 12, int64(s.FileSize)-12))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, ok := inflatedSize(stream, content); !ok || n != row.declared {
+					t.Fatalf("stored %s inflates to %d bytes, want %d", row.renamed, n, row.declared)
+				}
+				// debug/elf reads the same: the declared size, the content
+				// and zero bytes, and the dynamic strings of the spec.
+				if n, ok := inflatedSize(s.Open(), content); !ok || n != row.declared || s.Size != row.declared {
+					t.Fatalf("debug/elf reads %s as %d bytes, want %d", row.renamed, n, row.declared)
+				}
+				if row.declared < 64<<20 {
+					readBack(t, spec)
+				}
+			})
+		}
+		short := program
+		short.ZdebugStrings = 1
+		both := program
+		both.CompressedDynamic, both.ZdebugDynamic = 4096, 4096
+		for _, spec := range []Spec{short, both} {
+			if raw, err := Build(spec); err == nil || raw != nil {
+				t.Fatal("a declared size below the section content, or a section in both forms, was built")
+			}
 		}
 	})
 	t.Run("unsupported_identification", func(t *testing.T) {

@@ -21,6 +21,14 @@ import (
 // header that declares this many bytes followed by a zlib stream of exactly
 // that many bytes, the section's content and then zero bytes. A declared
 // size below the content's is refused. Zero stores the section plainly.
+//
+// ZdebugStrings and ZdebugDynamic, when not zero, store the same section in
+// the other form debug/elf inflates: the section is named .zdebug_dynstr or
+// .zdebug_dynamic, keeps its plain flags (no SHF_COMPRESSED), and holds the
+// four bytes ZLIB, this many bytes as a big-endian 64-bit size, and a zlib
+// stream of exactly that many bytes, the section's content and then zero
+// bytes. A declared size below the content's is refused, and so is one
+// section given both forms.
 type Spec struct {
 	Class   elf.Class
 	Data    elf.Data
@@ -33,6 +41,9 @@ type Spec struct {
 
 	CompressedStrings uint64
 	CompressedDynamic uint64
+
+	ZdebugStrings uint64
+	ZdebugDynamic uint64
 }
 
 // sizes holds the per-class header, section header and dynamic entry sizes,
@@ -116,13 +127,30 @@ func Build(spec Spec) ([]byte, error) {
 		link: 1, align: 8, entsize: size.dynamic}
 	stored := [2][]byte{strtab, dynamic.Bytes()}
 	for i, row := range []struct {
-		section  *section
-		declared uint64
-	}{{&dynstr, spec.CompressedStrings}, {&dynsec, spec.CompressedDynamic}} {
+		section          *section
+		declared, zdebug uint64
+		zdebugName       string
+	}{
+		{&dynstr, spec.CompressedStrings, spec.ZdebugStrings, ".zdebug_dynstr"},
+		{&dynsec, spec.CompressedDynamic, spec.ZdebugDynamic, ".zdebug_dynamic"},
+	} {
+		var err error
+		if row.zdebug != 0 {
+			if row.declared != 0 {
+				return nil, errors.New("one section given both compressed forms")
+			}
+			if stored[i], err = zdebugStored(stored[i], row.zdebug); err != nil {
+				return nil, err
+			}
+			// The new name is appended to the section name table, so a spec
+			// without this form keeps its bytes.
+			row.section.name = uint32(len(names))
+			names = append(names, row.zdebugName+"\x00"...)
+			continue
+		}
 		if row.declared == 0 {
 			continue
 		}
-		var err error
 		stored[i], err = compressed(spec.Class, order, stored[i], row.declared, uint64(row.section.align))
 		if err != nil {
 			return nil, err
@@ -198,11 +226,8 @@ func Build(spec Spec) ([]byte, error) {
 
 // compressed returns an ELF compression header that declares size bytes of
 // the given alignment, followed by a zlib stream of content and then zero
-// bytes up to size. The zero bytes are streamed, never held.
+// bytes up to size.
 func compressed(class elf.Class, order binary.ByteOrder, content []byte, size, alignment uint64) ([]byte, error) {
-	if size < uint64(len(content)) {
-		return nil, errors.New("declared compressed size below the section content")
-	}
 	out := new(bytes.Buffer)
 	var err error
 	if class == elf.ELFCLASS64 {
@@ -215,6 +240,27 @@ func compressed(class elf.Class, order binary.ByteOrder, content []byte, size, a
 	}
 	if err != nil {
 		return nil, err
+	}
+	return deflate(out, content, size)
+}
+
+// zdebugStored returns the four bytes ZLIB and size as a big-endian 64-bit
+// number, followed by a zlib stream of content and then zero bytes up to
+// size: what debug/elf inflates in a section without SHF_COMPRESSED whose
+// name begins .zdebug.
+func zdebugStored(content []byte, size uint64) ([]byte, error) {
+	out := bytes.NewBufferString("ZLIB")
+	if err := binary.Write(out, binary.BigEndian, size); err != nil {
+		return nil, err
+	}
+	return deflate(out, content, size)
+}
+
+// deflate appends to out a zlib stream of content and then zero bytes up to
+// size, and returns out's bytes. The zero bytes are streamed, never held.
+func deflate(out *bytes.Buffer, content []byte, size uint64) ([]byte, error) {
+	if size < uint64(len(content)) {
+		return nil, errors.New("declared compressed size below the section content")
 	}
 	stream, err := zlib.NewWriterLevel(out, zlib.BestSpeed)
 	if err != nil {

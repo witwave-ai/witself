@@ -62,12 +62,16 @@ func TestPostgres16ELFByteForms(t *testing.T) {
 		{"compressed_dynamic", compressedMember(t, compressedProgramDynamic), programRole},
 		{"compressed_library_strings", compressedMember(t, compressedLibraryStrings), libraryRole},
 		{"compressed_strings_data", compressedMember(t, compressedProgramStrings), dataRole},
+		{"zdebug_strings", compressedMember(t, zdebugProgramStrings), programRole},
+		{"zdebug_dynamic", compressedMember(t, zdebugProgramDynamic), programRole},
+		{"zdebug_library_strings", compressedMember(t, zdebugLibraryStrings), libraryRole},
+		{"zdebug_strings_data", compressedMember(t, zdebugProgramStrings), dataRole},
 	}
 	t.Run("member_forms_agree", func(t *testing.T) {
 		dir := t.TempDir()
 		accepted, refused := 0, 0
-		for i, row := range rows {
-			filename := filepath.Join(dir, "member"+string(rune('a'+i)))
+		for _, row := range rows {
+			filename := filepath.Join(dir, row.name)
 			mustArchiveWrite(t, filename, []byte(row.content), 0o644)
 			fromPath, pathErr := inspectELF(filename, row.role)
 			fromBytes, bytesErr := inspectELFData([]byte(row.content), row.role)
