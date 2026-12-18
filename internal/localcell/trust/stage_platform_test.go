@@ -102,7 +102,7 @@ func TestStageGenerationPlatformBoundary(t *testing.T) {
 		for _, component := range want.Components {
 			path := filepath.Join(root, "payload", want.Name, component.Directory, filepath.FromSlash(component.Component.Inventory[0].Path))
 			if data, err := os.ReadFile(path); err != nil || string(data) != "data" {
-				t.Fatal("staged component bytes differ from the B1 vector")
+				t.Fatal("staged component bytes differ from the committed vector")
 			}
 		}
 	})
@@ -114,22 +114,22 @@ func stagePlatformInput(t *testing.T, root string) payloadFixtureInput {
 		t.Helper()
 		data, err := os.ReadFile(filepath.Join(parts...))
 		if err != nil {
-			t.Fatal("B1 fixture read failed")
+			t.Fatal("vector fixture read failed")
 		}
 		return data
 	}
 	block, rest := pem.Decode(read("testdata", "keys", "TEST-ONLY-root-a.public.pem"))
 	if block == nil || block.Type != "TEST-ONLY PUBLIC KEY" || len(rest) != 0 {
-		t.Fatal("B1 fixture public key PEM is invalid")
+		t.Fatal("vector fixture public key PEM is invalid")
 	}
 	key, err := x509.ParsePKIXPublicKey(block.Bytes)
 	publicRSA, ok := key.(*rsa.PublicKey)
 	if err != nil || !ok {
-		t.Fatal("B1 fixture public key is not RSA")
+		t.Fatal("vector fixture public key is not RSA")
 	}
 	public, err := PublicKeyFromRSA(publicRSA)
 	if err != nil {
-		t.Fatal("B1 fixture public key conversion failed")
+		t.Fatal("vector fixture public key conversion failed")
 	}
 	state := NewMemoryState()
 	clock := Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
@@ -137,7 +137,7 @@ func stagePlatformInput(t *testing.T, root string) payloadFixtureInput {
 	delegation := read("testdata", "vectors", "setup-delegation.json")
 	delegationEnvelope := read("testdata", "vectors", "setup-delegation.json.sig.json")
 	if out := v.VerifyDelegation(delegation, delegationEnvelope); !out.Accepted {
-		t.Fatal("B1 fixture delegation was refused")
+		t.Fatal("vector fixture delegation was refused")
 	}
 	set := VerifiedSet{
 		Document: read("testdata", "vectors", "positive-built-dist.json"),
@@ -145,38 +145,38 @@ func stagePlatformInput(t *testing.T, root string) payloadFixtureInput {
 	}
 	parsed, err := ParseComponentSet(set.Document)
 	if err != nil || len(parsed.Platforms) != 1 || parsed.Platforms[0].OS != "linux" || parsed.Platforms[0].Arch != "amd64" {
-		t.Fatal("B1 fixture platform differs from the signed selection")
+		t.Fatal("vector fixture platform differs from the signed selection")
 	}
 	components := parsed.Platforms[0].Components
 	if out := v.AcceptSet(set.Document, set.Envelope, components); !out.Accepted {
-		t.Fatal("B1 fixture set was refused")
+		t.Fatal("vector fixture set was refused")
 	}
 	archiveRoot, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
-		t.Fatal("B1 archive fixture directory resolution failed")
+		t.Fatal("archive fixture directory resolution failed")
 	}
 	unix := runtime.GOOS == "linux" || runtime.GOOS == "darwin"
 	if unix {
 		if err := os.Chmod(archiveRoot, 0700); err != nil {
-			t.Fatal("B1 archive fixture directory permission setup failed")
+			t.Fatal("archive fixture directory permission setup failed")
 		}
 	}
 	archiveInfo, err := os.Lstat(archiveRoot)
 	if err != nil || !archiveInfo.IsDir() || (unix && archiveInfo.Mode().Perm() != 0700) {
-		t.Fatal("B1 archive fixture is not a private directory")
+		t.Fatal("archive fixture is not a private directory")
 	}
 	archives := make(map[string]string, len(components))
 	for _, component := range components {
 		if len(component.Inventory) != 1 {
-			t.Fatal("B1 component inventory is not a single fixture file")
+			t.Fatal("fixture component inventory is not a single fixture file")
 		}
 		archive := payloadArchive(t, component.Inventory[0].Path, []byte("data"))
 		if uint64(len(archive)) != component.Archive.Size || digestBytes(archive) != component.Archive.SHA256 {
-			t.Fatal("B1 archive differs from the signed archive")
+			t.Fatal("fixture archive differs from the signed archive")
 		}
 		path := filepath.Join(archiveRoot, component.Archive.Name)
 		if os.WriteFile(path, archive, 0600) != nil {
-			t.Fatal("B1 fixture archive write failed")
+			t.Fatal("vector fixture archive write failed")
 		}
 		archives[component.Role] = path
 	}
@@ -189,30 +189,30 @@ func stagePlatformReady(t *testing.T, f payloadFixtureInput, snapshot StateSnaps
 	options.State = &MemoryState{state: cloneState(snapshot)}
 	verifier := NewVerifier(options)
 	if out := verifier.AcceptForOfflineStart(f.set.Document, f.set.Envelope); !out.Accepted {
-		t.Fatal("committed B1 fixture is not ready for offline verification")
+		t.Fatal("committed fixture is not ready for offline verification")
 	}
 	if out := verifier.VerifyComponentSet(f.set.Document, f.set.Envelope); !out.Accepted {
-		t.Fatal("committed B1 fixture failed signed set revalidation")
+		t.Fatal("committed fixture failed signed set revalidation")
 	}
 	parsed, err := ParseComponentSet(f.set.Document)
 	if err != nil {
-		t.Fatal("committed B1 fixture did not parse")
+		t.Fatal("committed fixture did not parse")
 	}
 	digest := digestBytes(f.set.Document)
 	selectedOS, selectedArch, ok := verifier.componentsMatch(parsed, f.components, digest)
 	installed, committed := snapshot.Installed[digest]
 	if !ok || selectedOS != "linux" || selectedArch != "amd64" || !committed ||
 		installed.OS != selectedOS || installed.Arch != selectedArch || installed.EnvelopeDigest != digestBytes(f.set.Envelope) {
-		t.Fatal("B1 selection does not match the committed installed identity")
+		t.Fatal("fixture selection does not match the committed installed identity")
 	}
 	want, err := generationMetadata(parsed, f.components, digest, selectedOS, selectedArch)
 	if err != nil || want.Name != "stable-1-"+digest[:16] || want.InventoryBytes != 20 || len(want.Components) != 5 {
-		t.Fatal("B1 generation metadata differs from the fixture")
+		t.Fatal("generation metadata differs from the fixture")
 	}
 	want.Document, want.Envelope = f.set.Document, f.set.Envelope
 	want.Roots, want.Trust, want.StagedAt = options.Roots, snapshot, f.clock.Now.UTC()
 	if validateGeneration(want) != nil {
-		t.Fatal("complete B1 generation metadata did not validate")
+		t.Fatal("complete generation metadata did not validate")
 	}
 	if payloadLocation(f.root) != nil {
 		t.Fatal("missing fixture root did not pass the payload location check")
