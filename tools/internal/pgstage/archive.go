@@ -147,10 +147,7 @@ func PackagePostgresql(ctx context.Context, stagePath, outputPath string) error 
 	if err != nil {
 		return err
 	}
-	if !sameStageObject(manifestInfo, snapshot.objects["stage.json"]) || !bytes.Equal(manifest, snapshot.manifest) {
-		return errStageIdentity
-	}
-	if err := checkStageLinking(inventory, members); err != nil {
+	if err := checkStageSnapshot(manifestInfo, manifest, snapshot, inventory, members); err != nil {
 		return err
 	}
 	raw, err := privatezip.Archive(pgRole, members)
@@ -719,6 +716,18 @@ func readStageFile(directory *os.File, name string, limit uint64, entry *trust.I
 		return nil, nil, errStageIdentity
 	}
 	return payload, info, nil
+}
+
+// checkStageSnapshot judges the first tree check's results before the archive
+// is built. It first requires that the snapshot's stage.json is the object
+// and the bytes the manifest was first read from, and only then judges the
+// members' linking, so a replaced manifest is refused as an identity fault
+// even when a member also breaks a linking rule.
+func checkStageSnapshot(manifestInfo fs.FileInfo, manifest []byte, snapshot stageSnapshot, inv runtimeInventory, members []privatezip.Member) error {
+	if !sameStageObject(manifestInfo, snapshot.objects["stage.json"]) || !bytes.Equal(manifest, snapshot.manifest) {
+		return errStageIdentity
+	}
+	return checkStageLinking(inv, members)
 }
 
 // checkStageLinking judges every inventory member, with its inventory role,

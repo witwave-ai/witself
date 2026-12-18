@@ -4,14 +4,23 @@ package elffixture
 
 import (
 	"bytes"
+	"compress/zlib"
 	"debug/elf"
 	"encoding/binary"
 	"errors"
+	"math"
 )
 
 // Spec describes one ELF file. Each string in Needed, Runpath and Rpath
 // becomes its own dynamic entry, in order. An empty Soname writes no soname
 // entry.
+//
+// CompressedStrings and CompressedDynamic, when not zero, store the dynamic
+// string table or the dynamic section compressed, as debug/elf reads one: the
+// section carries SHF_COMPRESSED and not SHF_ALLOC, and holds a compression
+// header that declares this many bytes followed by a zlib stream of exactly
+// that many bytes, the section's content and then zero bytes. A declared
+// size below the content's is refused. Zero stores the section plainly.
 type Spec struct {
 	Class   elf.Class
 	Data    elf.Data
@@ -21,11 +30,15 @@ type Spec struct {
 	Soname  string
 	Runpath []string
 	Rpath   []string
+
+	CompressedStrings uint64
+	CompressedDynamic uint64
 }
 
-// sizes holds the per-class header, section header and dynamic entry sizes.
+// sizes holds the per-class header, section header and dynamic entry sizes,
+// and the word size that aligns a compression header.
 type sizes struct {
-	header, program, section, dynamic int
+	header, program, section, dynamic, word int
 }
 
 // Build returns an ELF file with a header, a dynamic string table, a dynamic
@@ -44,9 +57,9 @@ func Build(spec Spec) ([]byte, error) {
 	var size sizes
 	switch spec.Class {
 	case elf.ELFCLASS64:
-		size = sizes{header: 64, program: 56, section: 64, dynamic: 16}
+		size = sizes{header: 64, program: 56, section: 64, dynamic: 16, word: 8}
 	case elf.ELFCLASS32:
-		size = sizes{header: 52, program: 32, section: 40, dynamic: 8}
+		size = sizes{header: 52, program: 32, section: 40, dynamic: 8, word: 4}
 	default:
 		return nil, errors.New("unsupported ELF class")
 	}
@@ -91,11 +104,6 @@ func Build(spec Spec) ([]byte, error) {
 	names := []byte("\x00.dynstr\x00.dynamic\x00.shstrtab\x00")
 	const dynstrName, dynamicName, shstrtabName = 1, 9, 18
 
-	strtabOffset := size.header
-	dynamicOffset := align(strtabOffset+len(strtab), 8)
-	namesOffset := dynamicOffset + dynamic.Len()
-	sectionOffset := align(namesOffset+len(names), 8)
-
 	type section struct {
 		name, kind     uint32
 		flags          elf.SectionFlag
@@ -103,11 +111,39 @@ func Build(spec Spec) ([]byte, error) {
 		link           uint32
 		align, entsize int
 	}
+	dynstr := section{name: dynstrName, kind: uint32(elf.SHT_STRTAB), flags: elf.SHF_ALLOC, align: 1}
+	dynsec := section{name: dynamicName, kind: uint32(elf.SHT_DYNAMIC), flags: elf.SHF_ALLOC | elf.SHF_WRITE,
+		link: 1, align: 8, entsize: size.dynamic}
+	stored := [2][]byte{strtab, dynamic.Bytes()}
+	for i, row := range []struct {
+		section  *section
+		declared uint64
+	}{{&dynstr, spec.CompressedStrings}, {&dynsec, spec.CompressedDynamic}} {
+		if row.declared == 0 {
+			continue
+		}
+		var err error
+		stored[i], err = compressed(spec.Class, order, stored[i], row.declared, uint64(row.section.align))
+		if err != nil {
+			return nil, err
+		}
+		// debug/elf inflates only a compressed section that is not
+		// allocated; the section is aligned for its compression header.
+		row.section.flags = row.section.flags&^elf.SHF_ALLOC | elf.SHF_COMPRESSED
+		row.section.align = size.word
+	}
+
+	strtabOffset := size.header
+	dynamicOffset := align(strtabOffset+len(stored[0]), 8)
+	namesOffset := dynamicOffset + len(stored[1])
+	sectionOffset := align(namesOffset+len(names), 8)
+	dynstr.offset, dynstr.length = strtabOffset, len(stored[0])
+	dynsec.offset, dynsec.length = dynamicOffset, len(stored[1])
+
 	sections := []section{
 		{},
-		{name: dynstrName, kind: uint32(elf.SHT_STRTAB), flags: elf.SHF_ALLOC, offset: strtabOffset, length: len(strtab), align: 1},
-		{name: dynamicName, kind: uint32(elf.SHT_DYNAMIC), flags: elf.SHF_ALLOC | elf.SHF_WRITE, offset: dynamicOffset,
-			length: dynamic.Len(), link: 1, align: 8, entsize: size.dynamic},
+		dynstr,
+		dynsec,
 		{name: shstrtabName, kind: uint32(elf.SHT_STRTAB), offset: namesOffset, length: len(names), align: 1},
 	}
 
@@ -136,9 +172,9 @@ func Build(spec Spec) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	out.Write(strtab)
+	out.Write(stored[0])
 	pad(out, dynamicOffset)
-	out.Write(dynamic.Bytes())
+	out.Write(stored[1])
 	out.Write(names)
 	pad(out, sectionOffset)
 	for _, s := range sections {
@@ -156,6 +192,47 @@ func Build(spec Spec) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	return out.Bytes(), nil
+}
+
+// compressed returns an ELF compression header that declares size bytes of
+// the given alignment, followed by a zlib stream of content and then zero
+// bytes up to size. The zero bytes are streamed, never held.
+func compressed(class elf.Class, order binary.ByteOrder, content []byte, size, alignment uint64) ([]byte, error) {
+	if size < uint64(len(content)) {
+		return nil, errors.New("declared compressed size below the section content")
+	}
+	out := new(bytes.Buffer)
+	var err error
+	if class == elf.ELFCLASS64 {
+		err = binary.Write(out, order, elf.Chdr64{Type: uint32(elf.COMPRESS_ZLIB), Size: size, Addralign: alignment})
+	} else {
+		if size > math.MaxUint32 {
+			return nil, errors.New("declared compressed size exceeds the ELF class")
+		}
+		err = binary.Write(out, order, elf.Chdr32{Type: uint32(elf.COMPRESS_ZLIB), Size: uint32(size), Addralign: uint32(alignment)})
+	}
+	if err != nil {
+		return nil, err
+	}
+	stream, err := zlib.NewWriterLevel(out, zlib.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := stream.Write(content); err != nil {
+		return nil, err
+	}
+	zeros := make([]byte, 64<<10)
+	for left := size - uint64(len(content)); left > 0; {
+		n := min(left, uint64(len(zeros)))
+		if _, err := stream.Write(zeros[:n]); err != nil {
+			return nil, err
+		}
+		left -= n
+	}
+	if err := stream.Close(); err != nil {
+		return nil, err
 	}
 	return out.Bytes(), nil
 }

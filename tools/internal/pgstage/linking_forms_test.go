@@ -58,6 +58,10 @@ func TestPostgres16ELFByteForms(t *testing.T) {
 		{"rpath", program(func(s *elffixture.Spec) { s.Rpath = []string{requiredRunpath} }), programRole},
 		{"no_runpath", program(func(s *elffixture.Spec) { s.Runpath = nil }), programRole},
 		{"absolute_runpath", program(func(s *elffixture.Spec) { s.Runpath = []string{"/usr/lib"} }), libraryRole},
+		{"compressed_strings", compressedMember(t, compressedProgramStrings), programRole},
+		{"compressed_dynamic", compressedMember(t, compressedProgramDynamic), programRole},
+		{"compressed_library_strings", compressedMember(t, compressedLibraryStrings), libraryRole},
+		{"compressed_strings_data", compressedMember(t, compressedProgramStrings), dataRole},
 	}
 	t.Run("member_forms_agree", func(t *testing.T) {
 		dir := t.TempDir()

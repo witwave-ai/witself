@@ -38,7 +38,22 @@ func linkedSpec(kind elf.Type, soname string, needed ...string) elffixture.Spec 
 		Needed: needed, Soname: soname, Runpath: []string{requiredRunpath}}
 }
 
-func fixtureProgram() elffixture.Spec { return linkedSpec(elf.ET_DYN, "", "libpq.so.5", "libc.so.6") }
+// fixtureProgramNeeds gives every program its own needed list, so no two
+// program members share bytes. postgres keeps the list fixtureProgram names.
+var fixtureProgramNeeds = map[string][]string{
+	"createdb":       {"libpq.so.5", "libc.so.6", "libm.so.6"},
+	"initdb":         {"libpq.so.5", "libm.so.6", "libc.so.6"},
+	"pg_controldata": {"libc.so.6"},
+	"pg_ctl":         {"libpq.so.5", "libpthread.so.0", "libc.so.6"},
+	"postgres":       {"libpq.so.5", "libc.so.6"},
+	"psql":           {"libpq.so.5", "libdl.so.2", "librt.so.1", "libc.so.6"},
+}
+
+func fixtureProgramFor(program string) elffixture.Spec {
+	return linkedSpec(elf.ET_DYN, "", slices.Clone(fixtureProgramNeeds[program])...)
+}
+
+func fixtureProgram() elffixture.Spec { return fixtureProgramFor("postgres") }
 
 func fixtureLibrary() elffixture.Spec { return linkedSpec(elf.ET_DYN, "libpq.so.5", "libc.so.6") }
 
@@ -76,7 +91,7 @@ func archiveFixtureFor(t *testing.T) archiveFixture {
 	mustArchiveMkdir(t, f.stage)
 	mustArchiveMkdir(t, filepath.Dir(f.out))
 	for _, program := range programs {
-		f.add(t, "postgresql/bin/"+program, "0755", elfMember(t, fixtureProgram()))
+		f.add(t, "postgresql/bin/"+program, "0755", elfMember(t, fixtureProgramFor(program)))
 	}
 	f.add(t, "postgresql/lib/libpq.so.5", "0755", elfMember(t, fixtureLibrary()))
 	f.add(t, "postgresql/lib/libpq.so.5.16", "0755", elfMember(t, fixtureLibrary()))
@@ -245,9 +260,10 @@ func TestPostgres16StageMapping(t *testing.T) {
 		})
 	}
 
-	// The createdb member's anchor carries its size, computed from the fixture.
+	// The createdb member's anchor carries its size, computed from its own
+	// fixture description.
 	createdb := `"source":"members/postgresql/bin/createdb","mode":"0755",`
-	createdbSize := `"size":` + strconv.Itoa(len(elfMember(t, fixtureProgram()))) + `,`
+	createdbSize := `"size":` + strconv.Itoa(len(elfMember(t, fixtureProgramFor("createdb")))) + `,`
 	for _, row := range []struct{ name, old, replacement string }{
 		{"unknown_top", `"role":"postgresql"`, `"proof":"postgresql","role":"postgresql"`},
 		{"duplicate_top", `"role":"postgresql"`, `"role":"postgresql","role":"postgresql"`},
@@ -551,6 +567,31 @@ func TestPostgres16ArchivePublication(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestPostgres16FixtureMemberBytes keeps every program member's bytes its own,
+// so a change that exchanges two programs' bytes cannot pass the round trip
+// unseen. The two libpq names keep equal bytes for their alias.
+func TestPostgres16FixtureMemberBytes(t *testing.T) {
+	f := archiveFixtureFor(t)
+	seen := make(map[string]string, len(programs))
+	for _, program := range programs {
+		content, ok := f.contents["postgresql/bin/"+program]
+		if !ok || len(fixtureProgramNeeds[program]) == 0 {
+			t.Fatalf("program %s has no fixture description", program)
+		}
+		if other, shared := seen[content]; shared {
+			t.Fatalf("programs %s and %s share bytes", other, program)
+		}
+		seen[content] = program
+		if _, err := inspectELFData([]byte(content), programRole); err != nil {
+			t.Fatalf("program %s is not a valid member: %v", program, err)
+		}
+	}
+	if len(fixtureProgramNeeds) != len(programs) ||
+		f.contents["postgresql/lib/libpq.so.5"] != f.contents["postgresql/lib/libpq.so.5.16"] {
+		t.Fatal("fixture program census or libpq alias bytes changed")
+	}
 }
 
 type fixtureWrite struct {

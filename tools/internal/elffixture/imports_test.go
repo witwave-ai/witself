@@ -98,10 +98,13 @@ func nonTestImporters(t *testing.T, root, importPath string) (importers []string
 	return importers, scanned
 }
 
-// TestNoProgramImportsFixture keeps this package out of every non-test
-// build. The internal directory already limits importers to the tools tree;
-// the scan covers every non-test file of the module, so nothing that
-// go list -deps reports for a command or tool can reach this package.
+// TestNoProgramImportsFixture refuses a non-test import of this package. The
+// internal directory already limits importers to the tools tree. The check is
+// textual: it reads the regular non-test Go files outside the directories
+// nonTestImporters skips, parses only those whose bytes hold the package path
+// as a plain interpreted string literal, and compares their import paths. It
+// does not follow symbolic links, see an import spelled as a raw string
+// literal or with escapes, or consult the go command's own package graph.
 func TestNoProgramImportsFixture(t *testing.T) {
 	root := moduleRoot(t)
 	importers, scanned := nonTestImporters(t, root, fixturePath)

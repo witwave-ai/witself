@@ -18,6 +18,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/tools/internal/elffixture"
+	"github.com/witwave-ai/witself/tools/internal/privatezip"
 )
 
 const (
@@ -305,5 +306,118 @@ func TestPostgres16PublicationPathRefusals(t *testing.T) {
 		}
 		requireArchiveDirectory(t, filepath.Dir(f.out), nil)
 		requireArchiveDirectory(t, f.stage, []string{"members", "stage.json"})
+	})
+}
+
+// TestPostgres16StageIdentityBeforeLinking calls the check PackagePostgresql
+// makes between the first tree check and the archive. A stage.json that is not
+// the object or the bytes the manifest was first read from is refused as an
+// identity fault, even when the postgres member also breaks a linking rule.
+func TestPostgres16StageIdentityBeforeLinking(t *testing.T) {
+	type firstRead struct {
+		manifest []byte
+		info     fs.FileInfo
+		inv      runtimeInventory
+		snapshot stageSnapshot
+		members  []privatezip.Member
+	}
+	// readFirst reads stage.json as PackagePostgresql first reads it, lets
+	// between act on the stage, and then runs the first tree check.
+	readFirst := func(t *testing.T, f archiveFixture, between func()) firstRead {
+		t.Helper()
+		dir, err := openStageDirectory(f.stage)
+		mustArchiveFS(t, err)
+		defer closeStageFile(dir)
+		var r firstRead
+		r.manifest, r.info, err = readStageFile(dir, "stage.json", stageManifestLimit, nil, nil)
+		mustArchiveFS(t, err)
+		mapping, err := decodeStageMapping(r.manifest)
+		mustArchiveFS(t, err)
+		r.inv, err = validateStageMapping(mapping)
+		mustArchiveFS(t, err)
+		between()
+		r.snapshot, r.members, err = checkStageTree(t.Context(), dir, r.inv, nil)
+		mustArchiveFS(t, err)
+		return r
+	}
+	sameObject := func(r firstRead) bool { return sameStageObject(r.info, r.snapshot.objects["stage.json"]) }
+	brokenStage := func(t *testing.T) archiveFixture {
+		t.Helper()
+		f := archiveFixtureFor(t)
+		f.replace(t, stageProgramMember, stageScript)
+		return f
+	}
+	const linkingRule = "stage program or library linking: program or library is not ELF"
+	expectIdentity := func(t *testing.T, r firstRead, manifest []byte) {
+		t.Helper()
+		err := checkStageSnapshot(r.info, manifest, r.snapshot, r.inv, r.members)
+		if !errors.Is(err, errStageIdentity) || errors.Is(err, errStageLinking) {
+			t.Fatalf("expected the identity refusal, got %v", err)
+		}
+		// The members alone break the linking rule.
+		wantError(t, "members alone", checkStageLinking(r.inv, r.members), linkingRule)
+	}
+
+	t.Run("matching_identity_valid", func(t *testing.T) {
+		f := archiveFixtureFor(t)
+		if !stageAssemblyHost() {
+			expectArchiveRefusal(t, f, "archive publication refused")
+			return
+		}
+		r := readFirst(t, f, func() {})
+		if err := checkStageSnapshot(r.info, r.manifest, r.snapshot, r.inv, r.members); err != nil {
+			t.Fatalf("valid first reads refused: %v", err)
+		}
+	})
+	t.Run("matching_identity_linking_break", func(t *testing.T) {
+		f := brokenStage(t)
+		if !stageAssemblyHost() {
+			expectArchiveRefusal(t, f, "archive publication refused")
+			return
+		}
+		r := readFirst(t, f, func() {})
+		if !sameObject(r) || !bytes.Equal(r.manifest, r.snapshot.manifest) {
+			t.Fatal("first reads do not match")
+		}
+		err := checkStageSnapshot(r.info, r.manifest, r.snapshot, r.inv, r.members)
+		if !errors.Is(err, errStageLinking) {
+			t.Fatalf("expected the linking refusal, got %v", err)
+		}
+		wantError(t, "named linking rule", err, linkingRule)
+	})
+	t.Run("replaced_object_linking_break", func(t *testing.T) {
+		f := brokenStage(t)
+		if !stageAssemblyHost() {
+			expectArchiveRefusal(t, f, "archive publication refused")
+			return
+		}
+		// An identical copy, created while the first file still exists,
+		// replaces stage.json after its first read.
+		r := readFirst(t, f, func() {
+			copied := filepath.Join(f.root, "stage.json copy")
+			mustArchiveWrite(t, copied, mustArchiveRead(t, f.manifest()), 0o600)
+			mustArchiveFS(t, os.Rename(copied, f.manifest()))
+		})
+		if sameObject(r) || !bytes.Equal(r.manifest, r.snapshot.manifest) {
+			t.Fatal("fixture is not another object with the same bytes")
+		}
+		expectIdentity(t, r, r.manifest)
+	})
+	t.Run("other_bytes_linking_break", func(t *testing.T) {
+		f := brokenStage(t)
+		if !stageAssemblyHost() {
+			expectArchiveRefusal(t, f, "archive publication refused")
+			return
+		}
+		// The bytes come from a second stage's real stage.json, which records
+		// a different catalog member; the object is the first stage's own.
+		other := archiveFixtureFor(t)
+		other.replace(t, "postgresql/share/postgres.bki", "other catalog")
+		otherManifest := readFirst(t, other, func() {}).manifest
+		r := readFirst(t, f, func() {})
+		if !sameObject(r) || bytes.Equal(otherManifest, r.snapshot.manifest) {
+			t.Fatal("fixture is not the same object with other bytes")
+		}
+		expectIdentity(t, r, otherManifest)
 	})
 }

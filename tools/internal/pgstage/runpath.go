@@ -96,7 +96,28 @@ func judgeELF(header []byte, file io.ReaderAt, role string) (elfLinks, error) {
 		role != programRole && role != libraryRole {
 		return elfLinks{}, errors.New("ELF member role mismatch")
 	}
+	if compressedDynamic(f) {
+		return elfLinks{}, errors.New("compressed ELF dynamic section")
+	}
 	return readELFLinks(f)
+}
+
+// compressedDynamic reports whether the dynamic section that DynString reads,
+// or the string table its link names, is stored compressed. debug/elf
+// inflates such a section to the size its header declares on every dynamic
+// string read, so it is refused before any dynamic entry or string is read.
+func compressedDynamic(f *elf.File) bool {
+	dynamic := f.SectionByType(elf.SHT_DYNAMIC)
+	if dynamic == nil {
+		return false
+	}
+	if dynamic.Flags&elf.SHF_COMPRESSED != 0 {
+		return true
+	}
+	// A link outside 1..len-1 names no string table; DynString refuses it
+	// without reading.
+	link := dynamic.Link
+	return link > 0 && int(link) < len(f.Sections) && f.Sections[link].Flags&elf.SHF_COMPRESSED != 0
 }
 
 func checkELFClosure(tree string, inv runtimeInventory) error {
