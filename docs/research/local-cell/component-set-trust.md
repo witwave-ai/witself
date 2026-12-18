@@ -166,7 +166,9 @@ keys/revocations, highest release sequence and tag per channel, authenticated
 rollback policy, and committed installed document identities. Same-sequence
 metadata must match the already accepted exact document; equivocation refuses.
 Root sequence advances only through dual-signed rotation. Delegation sequences
-never decrease. Release acquisition rejects lower sequence replay by default.
+never decrease. A root rotation does not reset the delegation sequence: the
+first delegation accepted under a new root carries a sequence above the last
+accepted one. Release acquisition rejects lower sequence replay by default.
 Explicit `AllowRollback` additionally requires the target in the **current
 high-water release's** allowed-target list; a candidate cannot authorize its own
 downgrade. Allowed rollback does not lower security high-water marks or restore
@@ -401,7 +403,7 @@ helper is not a claim of verification before Homebrew extracts its formula
 archive. Existing Sigstore evidence remains independent of component signatures.
 
 The bash and PowerShell parity scripts and the rendered Ruby helper load every
-case from the unchanged B1 index: 75 cases, with 16 positives and 59 negatives,
+case from the shared vector index: 78 cases, with 17 positives and 61 negatives,
 including 3 negative-signature cases. No corpus case is excluded. Exact refusal
 reasons are checked except explicitly enumerated bootstrap diagnostic differences
 in the suites; success/refusal classification must always match. One frozen

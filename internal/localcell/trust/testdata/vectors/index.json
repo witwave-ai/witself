@@ -1561,6 +1561,84 @@
           "envelope": "setup-delegation.json.sig.json"
         }
       ]
+    },
+    {
+      "name": "delegation-after-rotation-lower",
+      "kind": "delegation",
+      "document": "delegation-after-rotation-lower.json",
+      "envelope": "delegation-after-rotation-lower.json.sig.json",
+      "expected_reason": "replay",
+      "positive": false,
+      "signers": [
+        "root-b"
+      ],
+      "roots": [
+        "root-a"
+      ],
+      "setup": [
+        {
+          "kind": "delegation",
+          "document": "setup-delegation-five.json",
+          "envelope": "setup-delegation-five.json.sig.json"
+        },
+        {
+          "kind": "root_rotation",
+          "document": "positive-rotation.json",
+          "envelope": "positive-rotation.json.sig.json"
+        }
+      ]
+    },
+    {
+      "name": "delegation-after-rotation-equal",
+      "kind": "delegation",
+      "document": "delegation-after-rotation-equal.json",
+      "envelope": "delegation-after-rotation-equal.json.sig.json",
+      "expected_reason": "replay",
+      "positive": false,
+      "signers": [
+        "root-b"
+      ],
+      "roots": [
+        "root-a"
+      ],
+      "setup": [
+        {
+          "kind": "delegation",
+          "document": "setup-delegation-five.json",
+          "envelope": "setup-delegation-five.json.sig.json"
+        },
+        {
+          "kind": "root_rotation",
+          "document": "positive-rotation.json",
+          "envelope": "positive-rotation.json.sig.json"
+        }
+      ]
+    },
+    {
+      "name": "positive-delegation-after-rotation",
+      "kind": "delegation",
+      "document": "positive-delegation-after-rotation.json",
+      "envelope": "positive-delegation-after-rotation.json.sig.json",
+      "expected_reason": "accepted",
+      "positive": true,
+      "signers": [
+        "root-b"
+      ],
+      "roots": [
+        "root-a"
+      ],
+      "setup": [
+        {
+          "kind": "delegation",
+          "document": "setup-delegation-five.json",
+          "envelope": "setup-delegation-five.json.sig.json"
+        },
+        {
+          "kind": "root_rotation",
+          "document": "positive-rotation.json",
+          "envelope": "positive-rotation.json.sig.json"
+        }
+      ]
     }
   ]
 }
