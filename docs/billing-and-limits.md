@@ -207,7 +207,9 @@ receipt already exists are unchanged. A checkout page issued before the hold was
 turned on stays payable until it expires (by default its pending upgrade lapses
 no later than 24 hours after it was requested, and reconciliation then expires
 the page), so new paid subscriptions can still begin from approvals made before
-the hold; an operator who needs a hard stop watches those pending upgrades drain.
+the hold; an operator who needs a hard stop watches those pending upgrades drain,
+together with any upgrade receipt still pending from before the hold, which is
+retried automatically for up to 23 hours and can still issue a checkout page.
 
 The `v0.0.254` reader/canceller compatibility boundary and empty-cohort ceremony
 were one-time pre-GA controls. That predecessor can broad-cancel a prepared
