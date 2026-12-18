@@ -1910,6 +1910,13 @@ func writeBillingMutationManagerError(w http.ResponseWriter, err error) {
 		writeBillingManagerError(w, err)
 	case errors.Is(err, lifecycle.ErrProviderRequest):
 		writeBillingManagerError(w, err)
+	case errors.Is(err, lifecycle.ErrNewPurchasesHeld):
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"schema_version": "witself.v0",
+			"code":           "new_purchases_held",
+			"error":          lifecycle.NewPurchasesHeldMessage,
+			"retryable":      false,
+		})
 	case errors.Is(err, lifecycle.ErrRefusal):
 		writeManagerError(w, err)
 	default:

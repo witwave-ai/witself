@@ -151,6 +151,8 @@ func run() int {
 //	                                    allows at most one cohort account
 //	WITSELF_CP_BILLING_GENERAL_AVAILABILITY explicit true/false; true opens
 //	  billing to every account and requires an empty allowlist and no test clock
+//	WITSELF_CP_BILLING_NEW_PURCHASES_HELD explicit true/false; true refuses every
+//	  new self-serve plan purchase and leaves existing subscribers unchanged
 //	WITSELF_CP_BILLING_ACCOUNT_ALLOWLIST strict comma-separated account cohort;
 //	                                         empty enables no customer mutations
 //	WITSELF_CP_R2_ENDPOINT       https://<account>.r2.cloudflarestorage.com
@@ -242,7 +244,7 @@ func setupBilling(ctx context.Context, mux *http.ServeMux) error {
 	applier := cpserver.NewBridgeApplier(bridgeURL, bridgeToken)
 	fitChecker := cpserver.NewBridgeFitChecker(bridgeURL, bridgeToken)
 	authenticate := cpserver.CellAuthenticate(cellResolve)
-	manager, err := lifecycle.NewManager(lifecycle.Config{
+	lifecycleConfig, err := lifecycleConfigFromEnv(lifecycle.Config{
 		Catalog:             catalog,
 		Providers:           providers,
 		Default:             providerName,
@@ -251,6 +253,10 @@ func setupBilling(ctx context.Context, mux *http.ServeMux) error {
 		Fit:                 fitChecker,
 		BillingMutationGate: billingMutationGate,
 	})
+	if err != nil {
+		return err
+	}
+	manager, err := lifecycle.NewManager(lifecycleConfig)
 	if err != nil {
 		return err
 	}
@@ -524,6 +530,19 @@ func bridgeAdminAuthenticator(bridgeToken string) cpserver.AdminAuthFunc {
 		}
 		return lifecycle.AdminActor{ID: adminID, Handle: handle}, true, nil
 	}
+}
+
+// lifecycleConfigFromEnv applies the lifecycle's own environment switches to
+// the assembled configuration. WITSELF_CP_BILLING_NEW_PURCHASES_HELD is read
+// like every other explicit switch: absent or false keeps purchases open, true
+// holds new self-serve purchases, and anything else fails startup.
+func lifecycleConfigFromEnv(cfg lifecycle.Config) (lifecycle.Config, error) {
+	held, err := explicitBoolEnv("WITSELF_CP_BILLING_NEW_PURCHASES_HELD")
+	if err != nil {
+		return lifecycle.Config{}, err
+	}
+	cfg.NewPurchasesHeld = held
+	return cfg, nil
 }
 
 func explicitBoolEnv(name string) (bool, error) {

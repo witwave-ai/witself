@@ -103,6 +103,7 @@ test("container env projection is explicit, runtime-only, and opt-in", () => {
     CP_STRIPE_AUTOMATIC_TAX: "true",
     CP_BILLING_ACCOUNT_ALLOWLIST: "acct_sandbox",
     CP_BILLING_GENERAL_AVAILABILITY: "true",
+    CP_BILLING_NEW_PURCHASES_HELD: "true",
     ARCHIVES: archiveBinding,
     FLEET_TOKEN: "must-not-cross",
     WITSELF_CP_STRIPE_SECRET_KEY: "must-not-cross-directly",
@@ -127,6 +128,7 @@ test("container env projection is explicit, runtime-only, and opt-in", () => {
     WITSELF_CP_STRIPE_AUTOMATIC_TAX: "true",
     WITSELF_CP_BILLING_ACCOUNT_ALLOWLIST: "acct_sandbox",
     WITSELF_CP_BILLING_GENERAL_AVAILABILITY: "true",
+    WITSELF_CP_BILLING_NEW_PURCHASES_HELD: "true",
   });
 
   assert.deepEqual(containerEnvVars({}), {
@@ -145,9 +147,32 @@ test("container env projection is explicit, runtime-only, and opt-in", () => {
     CP_STRIPE_AUTOMATIC_TAX: "",
     CP_BILLING_ACCOUNT_ALLOWLIST: "",
     CP_BILLING_GENERAL_AVAILABILITY: "",
+    CP_BILLING_NEW_PURCHASES_HELD: "",
   }), {
     WITSELF_CP_BRIDGE_URL: "https://self.witwave.ai",
   });
+});
+
+test("the new-purchases hold reaches the container only when the setting is set", () => {
+  assert.equal(
+    "WITSELF_CP_BILLING_NEW_PURCHASES_HELD" in containerEnvVars({}),
+    false,
+    "an absent setting must leave the container variable absent",
+  );
+  assert.equal(
+    "WITSELF_CP_BILLING_NEW_PURCHASES_HELD" in
+      containerEnvVars({ CP_BILLING_NEW_PURCHASES_HELD: "" }),
+    false,
+    "an empty setting must leave the container variable absent",
+  );
+  assert.deepEqual(
+    containerEnvVars({ CP_BILLING_NEW_PURCHASES_HELD: "true" }),
+    {
+      WITSELF_CP_BRIDGE_URL: "https://self.witwave.ai",
+      WITSELF_CP_BILLING_NEW_PURCHASES_HELD: "true",
+    },
+    "a true setting must reach the container as true",
+  );
 });
 
 test("container activation replaces the process with the fresh env projection", async () => {
