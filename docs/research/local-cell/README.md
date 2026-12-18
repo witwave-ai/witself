@@ -41,6 +41,7 @@ and authenticated offline account-console access.
 | [Code assessment and rollout plan](local-mode-code-assessment.md) | Recommendation, source-backed findings, infra CLI reuse, native installation, effort, staged canaries and grounds to revise the decision. |
 | [Product requirements and decisions](local-first-mode.md) | Discussion record, required behavior, authority, identity, capacity and open product questions. |
 | [Storage and competitor research](local-storage-and-sync-patterns.md) | Database and packaging alternatives, retrieval quality, comparable products and synchronization patterns. |
+| [Hardware for the owner test machines](test-machine-hardware.md) | Buying specification for the three physical test machines (Windows, Mac, Linux): requirements, models that qualify, and what to check on a listing and on arrival. |
 
 ## Review and collaboration
 
