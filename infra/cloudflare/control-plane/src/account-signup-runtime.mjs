@@ -14,6 +14,7 @@ import {
 } from "./signup-turnstile.mjs";
 
 import {
+  SIGNUP_CLOSED_OBSERVATION,
   SIGNUP_OBSERVATION_OBJECT,
   isSignupObservationKey,
   recordSignupObservation,
@@ -33,6 +34,12 @@ const STATE_KEY = "account-signup";
 const INVITE_COUNT_KEY = "invite-count";
 const INVITE_USE_PREFIX = "invite-use:";
 const INVITE_USE_INDEX_PREFIX = "invite-use-index:";
+// CP_SIGNUP_NEW_ACCOUNTS_CLOSED is a runtime-only operator switch. Only the
+// exact string "true" closes new hosted signups; an absent, empty or any other
+// value keeps the established behavior.
+const HOSTED_SIGNUP_CLOSED_ERROR =
+  "New hosted accounts are closed. Witself now installs on your own computer: https://witself.com";
+const HOSTED_SIGNUP_CLOSED_CODE = "hosted_signup_closed";
 const SAFE_INVITE_AUTHORITY_ERRORS = new Set([
   "invalid invite reservation",
   "invalid invite: unknown code",
@@ -80,6 +87,10 @@ function errorResponse(message, status, fields = {}) {
 function isObject(value) {
   return value !== null && typeof value === "object" &&
     !Array.isArray(value);
+}
+
+function newHostedSignupsClosed(env) {
+  return env?.CP_SIGNUP_NEW_ACCOUNTS_CLOSED === "true";
 }
 
 class SignupError extends Error {
@@ -421,8 +432,11 @@ export class DurableAccountSignup {
     }
     try {
       if (url.pathname === "/observation/record") {
+        // A closure count is accepted only while new hosted signups are
+        // closed, so with the switch absent this route answers as before.
         if (!isObject(input) || Object.keys(input).length !== 1 ||
-            !Object.hasOwn(input, "key") || !isSignupObservationKey(input.key)) {
+            !Object.hasOwn(input, "key") || !isSignupObservationKey(input.key) ||
+            (input.key === SIGNUP_CLOSED_OBSERVATION && !newHostedSignupsClosed(this.env))) {
           fail("invalid signup observation", 400);
         }
         if (typeof this.storage.transaction !== "function") {
@@ -629,6 +643,19 @@ export class DurableAccountSignup {
   async run(input, signal) {
     let state = await this.storage.get(STATE_KEY);
     if (state !== undefined) requireStoredSignupState(state);
+    // Closed new hosted signups refuse only a fresh provision that carries no
+    // invite. Stored state of any phase (admitted, legal, abuse preflight, or a
+    // reserved re-consent successor) and every invite-carrying request keep
+    // the established path. The check precedes normalization, so it spends no
+    // Turnstile verdict, daily counter or consent check and writes no state.
+    if (state === undefined && newHostedSignupsClosed(this.env) &&
+        this.objectName.startsWith("provision:") && isObject(input) &&
+        (input.invite == null || input.invite === "")) {
+      await this.recordObservation(SIGNUP_CLOSED_OBSERVATION);
+      fail(HOSTED_SIGNUP_CLOSED_ERROR, 403, {
+        responseFields: { code: HOSTED_SIGNUP_CLOSED_CODE },
+      });
+    }
     const legalState = state !== undefined && LEGAL_PHASES.has(state.phase);
     const admitted = state !== undefined && !legalState && state.phase !== "abuse_preflight";
     const openSignup = (this.env.CP_SIGNUP_OPEN === "true" || legalState || admitted) &&

@@ -1032,3 +1032,54 @@ test("sweep interruption before the route delete recovers by exact retry", async
   assert.equal(kv.json("pending:acct_1"), null);
   assert.equal(kv.json("acct:acct_1"), null);
 });
+
+// ---- Closed new hosted signups leave existing-account routes alone ---------
+
+const NEW_ACCOUNTS_CLOSED = { CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "true" };
+
+test("a verification link answers byte-identically while new hosted accounts are closed", async (t) => {
+  const outcomes = [];
+  for (const overrides of [{}, NEW_ACCOUNTS_CLOSED]) {
+    await t.test(JSON.stringify(overrides), async (st) => {
+      const { env, kv } = makeEnv(overrides);
+      seedCell(kv);
+      await seedVerifyEntry(kv);
+      seedPending(kv);
+      const calls = mockCell(st, {
+        ":activate": () => cellJSON({ status: "active", account_id: "acct_1", activated: true }),
+      });
+      const resp = await run(env, `/verify/${TOKEN}`);
+      outcomes.push({
+        status: resp.status, headers: [...resp.headers], body: await resp.text(),
+        activations: calls.filter((c) => c.path.endsWith(":activate")).length,
+        pending: kv.json("pending:acct_1"),
+      });
+    });
+  }
+  assert.deepEqual(outcomes[1], outcomes[0]);
+  assert.equal(outcomes[1].status, 200);
+  assert.match(outcomes[1].body, /Account verified/);
+});
+
+test("a verification resend answers byte-identically while new hosted accounts are closed", async (t) => {
+  const outcomes = [];
+  for (const overrides of [{}, NEW_ACCOUNTS_CLOSED]) {
+    await t.test(JSON.stringify(overrides), async (st) => {
+      const { env, kv, email } = makeEnv(overrides);
+      seedAcct(kv);
+      seedCell(kv);
+      seedPending(kv);
+      mockCell(st, {
+        "/v1/account": () => cellJSON({ account: { id: "acct_1", status: "pending", email: "owner@example.test" } }),
+      });
+      const resp = await resend(env);
+      outcomes.push({
+        status: resp.status, headers: [...resp.headers], body: await resp.text(),
+        sent: email.sent.length, emailsSent: kv.json("pending:acct_1").emails_sent,
+      });
+    });
+  }
+  assert.deepEqual(outcomes[1], outcomes[0]);
+  assert.equal(outcomes[1].status, 200);
+  assert.equal(outcomes[1].sent, 1);
+});

@@ -336,7 +336,10 @@
   // present; set it last because the challenge page also requires the site key.
   // Independently choose reviewed positive CP_SIGNUP_DAILY_LIMIT_PER_IP and
   // CP_SIGNUP_DAILY_LIMIT_GLOBAL values before opening signup; 0 disables each
-  // durable quota. To enable
+  // durable quota. CP_SIGNUP_NEW_ACCOUNTS_CLOSED is a separate runtime-only
+  // operator switch that closes new hosted signups without an invite; it is
+  // absent by default and never committed here (docs/signup-abuse-hardening.md).
+  // To enable
   // Stripe, also set CP_BILLING_PROVIDER=stripe, CP_STRIPE_MODE=test or live,
   // CP_STRIPE_SECRET_KEY, CP_STRIPE_WEBHOOK_SECRET,
   // CP_STRIPE_SUCCESS_URL=https://self.witwave.ai/billing/success,

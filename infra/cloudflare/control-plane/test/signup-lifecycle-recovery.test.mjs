@@ -1435,3 +1435,26 @@ test("undo failure pages never leak the token or either address", async (t) => {
   }
   assert.deepEqual(containerCalls, []);
 });
+
+// ---- Closed new hosted signups leave existing-account routes alone ---------
+
+test("a recovery request answers byte-identically while new hosted accounts are closed", async (t) => {
+  const outcomes = [];
+  for (const overrides of [{}, { CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "true" }]) {
+    await t.test(JSON.stringify(overrides), async (st) => {
+      const { env, kv, email } = makeEnv(overrides);
+      seedAcct(kv);
+      seedCell(kv);
+      mockCell(st, activeContactHandlers());
+      const resp = await recover(env);
+      const state = kv.json("recover:acct_1");
+      outcomes.push({
+        status: resp.status, headers: [...resp.headers], body: await resp.text(),
+        sent: email.sent.map(({ to }) => to), emailsSent: state.emails_sent, attempts: state.attempts,
+      });
+    });
+  }
+  assert.deepEqual(outcomes[1], outcomes[0]);
+  assert.equal(outcomes[1].status, 200);
+  assert.deepEqual(outcomes[1].sent, [OWNER_EMAIL]);
+});

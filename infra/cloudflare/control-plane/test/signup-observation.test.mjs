@@ -457,3 +457,86 @@ test("failed or hanging observation read remains HTTP 200 and cannot publish lat
   } });
   assert.deepEqual((await signupObservationLines(onlyDirectory)).filter((line) => !line.startsWith("#")), ["witself_signup_metrics_up 0"]);
 });
+
+// signup_closed joins the denial family after turnstile_unavailable, but only
+// once a closed refusal has been counted; earlier counts stay byte-identical.
+const CLOSED_KEYS = [...KEYS.slice(0, 8), "signup_closed", ...KEYS.slice(8)];
+
+test("signup_closed is stored only once counted and keeps earlier counts byte-identical", async () => {
+  const storage = new Storage();
+  await storage.transaction((tx) => recordSignupObservationCount(tx, "started"));
+  assert.deepEqual(Object.keys(storage.values.get("observation:counts")), KEYS);
+  await assert.doesNotReject(storage.transaction((tx) => recordSignupObservationCount(tx, "signup_closed")));
+  await storage.transaction((tx) => recordSignupObservationCount(tx, "signup_closed"));
+  await storage.transaction((tx) => recordSignupObservationCount(tx, "verified"));
+  assert.deepEqual(Object.keys(storage.values.get("observation:counts")), CLOSED_KEYS);
+  const snapshot = await signupObservationSnapshot(storage);
+  assert.deepEqual(Object.keys(snapshot), CLOSED_KEYS);
+  assert.deepEqual(snapshot, { ...zeroCounts(), started: 1, verified: 1, signup_closed: 2 });
+  for (const corrupt of [-1, 1.5, "1", null, Number.MAX_SAFE_INTEGER + 1]) {
+    storage.values.set("observation:counts", { ...zeroCounts(), signup_closed: corrupt });
+    await assert.rejects(signupObservationSnapshot(storage), /invalid signup observation counts/, String(corrupt));
+  }
+  const { started: _started, ...missingRequired } = zeroCounts();
+  storage.values.set("observation:counts", { ...missingRequired, signup_closed: 1 });
+  await assert.rejects(signupObservationSnapshot(storage), /invalid signup observation counts/);
+  storage.values.set("observation:counts", { ...zeroCounts(), signup_closed: Number.MAX_SAFE_INTEGER });
+  await assert.rejects(recordSignupObservationCount(storage, "signup_closed"), /count exhausted/);
+});
+
+test("the singleton accepts a signup_closed record only while new hosted signups are closed", async () => {
+  const record = (instance) => instance.fetch(new Request("https://account-signup.internal/observation/record", {
+    method: "POST", body: JSON.stringify({ key: "signup_closed" }),
+  }));
+  for (const env of [{}, { CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "TRUE" }, { CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "" }]) {
+    const storage = new Storage();
+    const instance = new DurableAccountSignup({ storage, id: { name: SIGNUP_OBSERVATION_OBJECT } }, env);
+    const refused = await record(instance);
+    assert.equal(refused.status, 400, JSON.stringify(env));
+    assert.deepEqual(await refused.json(), { schema_version: "witself.v0", error: "invalid signup observation" });
+    assert.deepEqual(storage.writes, []);
+  }
+  const storage = new Storage();
+  const instance = new DurableAccountSignup({ storage, id: { name: SIGNUP_OBSERVATION_OBJECT } },
+    { CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "true" });
+  assert.deepEqual(await (await record(instance)).json(), { ok: true });
+  const snapshot = await instance.fetch(new Request("https://account-signup.internal/observation/snapshot"));
+  assert.deepEqual(await snapshot.json(), { schema_version: 1, counts: { ...zeroCounts(), signup_closed: 1 } });
+});
+
+test("exposition lists a counted signup_closed denial inside the denial family", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const value = document();
+  value.counts = Object.fromEntries(CLOSED_KEYS.map((key, index) => [key, index + 1]));
+  const body = await scrape(new Directory([[SIGNUP_OBSERVATION_KEY, value]]));
+  const denials = samples(body).filter((line) => line.startsWith("witself_signup_denials_total{"));
+  assert.deepEqual(denials, [
+    'witself_signup_denials_total{reason="quota_per_ip"} 5', 'witself_signup_denials_total{reason="quota_global"} 6',
+    'witself_signup_denials_total{reason="turnstile_invalid"} 7', 'witself_signup_denials_total{reason="turnstile_unavailable"} 8',
+    'witself_signup_denials_total{reason="signup_closed"} 9',
+  ]);
+  assert.equal(samples(body).filter((line) => line.includes("_total{")).length, 13);
+  assert.equal(body.match(/^# TYPE witself_signup_denials_total counter$/gm).length, 1);
+});
+
+test("closed new hosted signups leave non-provision objects and non-object bodies to today's refusals", async (t) => {
+  const cases = [
+    ...[SIGNUP_OBSERVATION_OBJECT, "invite:early-access", "signup-counter:global"].map((name) =>
+      [name, JSON.stringify({ provision_id: "p1", email: "user@example.invalid" })]),
+    ...["null", "[]", '"text"', "7"].map((body) => ["provision:p1", body]),
+  ];
+  for (const [name, body] of cases) {
+    const outcomes = [];
+    for (const env of [{}, { CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "true" }]) {
+      const storage = new Storage();
+      const recordObservation = t.mock.fn();
+      const instance = new DurableAccountSignup({ storage, id: { name } }, env, { recordObservation });
+      const response = await instance.fetch(new Request("https://account-signup.internal/run", { method: "POST", body }));
+      outcomes.push({ status: response.status, body: await response.text(),
+        observations: recordObservation.mock.callCount(), writes: storage.writes });
+    }
+    assert.deepEqual(outcomes[1], outcomes[0], `${name} ${body}`);
+    assert.equal(outcomes[1].observations, 0);
+    assert.deepEqual(outcomes[1].writes, []);
+  }
+});

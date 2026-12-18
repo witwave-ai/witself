@@ -434,3 +434,39 @@ test("one maintenance tick exports singleton counts at the public scrape", async
     assert.ok(!JSON.stringify(document).includes(privateValue), "observation document contains a private marker");
   }
 });
+
+test("closed new hosted signups count signup_closed once per refusal and export it at the public scrape", async (t) => {
+  const f = fixture(t);
+  f.env.CP_SIGNUP_NEW_ACCOUNTS_CLOSED = "true";
+  const refusals = [];
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    resetContainerCalls();
+    const response = await worker.fetch(new Request(`${ORIGIN}/v1/accounts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": SOURCE_IP },
+      body: JSON.stringify({ provision_id: "prov-observation", email: EMAIL, display_name: "Observation test" }),
+    }), f.env, { waitUntil() {} });
+    refusals.push({ status: response.status, body: await response.text() });
+  }
+  assert.deepEqual(await f.namespace.counts(), { ...allCounts(), signup_closed: 2 });
+  const closed = JSON.stringify({
+    schema_version: "witself.v0",
+    error: "New hosted accounts are closed. Witself now installs on your own computer: https://witself.com",
+    code: "hosted_signup_closed",
+  });
+  assert.deepEqual(refusals, [{ status: 403, body: closed }, { status: 403, body: closed }]);
+  assert.deepEqual(containerCalls, [], "a closed refusal never wakes the Go container");
+  const waits = [];
+  await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() }, f.env, {
+    waitUntil: (promise) => waits.push(promise),
+  });
+  const results = await Promise.allSettled(waits);
+  assert.ok(results.every((result) => result.status === "fulfilled"), "maintenance must settle without failure");
+  const document = JSON.parse(f.directory.values.get(SIGNUP_OBSERVATION_KEY));
+  assert.deepEqual(document.counts, { ...allCounts(), signup_closed: 2 });
+  const response = await request(f, "/metrics/probes", 200);
+  const counterLines = response.body.split("\n").filter((line) => /^witself_signup_(events|denials|verification_email)_total\{/.test(line));
+  assert.equal(counterLines.length, 13);
+  assert.ok(counterLines.includes('witself_signup_denials_total{reason="signup_closed"} 2'));
+  assert.ok(counterLines.includes(`${COUNTER_SAMPLES.started} 0`), "a closed refusal is not a started signup");
+});
