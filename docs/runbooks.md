@@ -5308,8 +5308,9 @@ still follow-up work. Keep diagnostic evidence value-free.
 Deploy and live-check the observation capability before merging these rules.
 Within 15 minutes of the control-plane deployment, confirm metrics-up is 1,
 the observation is less than 600 seconds old, all twelve counters and pending
-gauges are present, and two scrapes six minutes apart have no decreasing
-counter. Confirm no email or account markers appear; do not create accounts
+gauges are present (a thirteenth counter, the `signup_closed` denial reason,
+appears only after the first refusal counted while new-account signup is
+closed), and two scrapes six minutes apart have no decreasing counter. Confirm no email or account markers appear; do not create accounts
 for this check. Before the rules merge, inspect the global-denial increase and
 tell Scott if it predicts an immediate page. Public aggregate exposure and
 all four warning severities have founder approval; Part B still waits for

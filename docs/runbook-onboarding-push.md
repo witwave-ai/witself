@@ -194,7 +194,7 @@ The control-plane gauges (account backups, Stripe, entitlement delivery and the 
 The control plane exports aggregate signup observations on `/metrics/probes`:
 
 - `witself_signup_events_total`: `started`, `provisioned`, `provision_failed`, `verified`.
-- `witself_signup_denials_total`: `quota_per_ip`, `quota_global`, `turnstile_invalid`, `turnstile_unavailable`.
+- `witself_signup_denials_total`: `quota_per_ip`, `quota_global`, `turnstile_invalid`, `turnstile_unavailable`; and `signup_closed`, which is present only after the first refusal counted while new-account signup is closed.
 - `witself_signup_verification_email_total`: context `signup` or `resend`, outcome `sent` or `failed`.
 - `witself_signup_pending_accounts`, `witself_signup_pending_oldest_age_seconds`, `witself_signup_pending_scan_complete`.
 - `witself_signup_metrics_up`, `witself_signup_observed_timestamp_seconds`.
