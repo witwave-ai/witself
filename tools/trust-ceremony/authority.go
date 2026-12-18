@@ -187,31 +187,57 @@ func buildDocument(args []string, kind string) error {
 	if !labelsMatch(roots, label) || !labelsMatch(keys, label) {
 		return errLabelMismatch
 	}
+	var raw []byte
 	if kind == kindRotation {
 		if roots[0].key.KeyID == keys[0].key.KeyID {
 			return trust.ReasonSequence
 		}
-		return writeRotation(o, keys[0].key)
-	}
-	for _, key := range keys {
-		if _, isRoot := rootIndex[key.key.KeyID]; isRoot {
-			return trust.ReasonWrongSigner
-		}
-	}
-	if label == publicLabel {
+		raw, err = rotationDocument(o, keys[0].key)
+	} else {
 		for _, key := range keys {
-			if isFixtureKey(key.key) {
-				return errFixtureKey
+			if _, isRoot := rootIndex[key.key.KeyID]; isRoot {
+				return trust.ReasonWrongSigner
 			}
 		}
+		// Fixture release keys keep their refusal ahead of the sequence checks.
+		if label == publicLabel {
+			for _, key := range keys {
+				if isFixtureKey(key.key) {
+					return errFixtureKey
+				}
+			}
+		}
+		raw, err = delegationDocument(o, keys)
 	}
-	return writeDelegation(o, keys)
+	if err != nil {
+		return err
+	}
+	if err := refuseProductionFixture(label, publicKeys(roots), publicKeys(keys)); err != nil {
+		return err
+	}
+	return writeNew(o.one("out"), raw)
 }
 
-func writeRotation(o options, key trust.PublicKey) error {
+// refuseProductionFixture refuses a production-labelled document when any key
+// it was given or names is a committed rehearsal fixture. Callers run it after
+// every other check, immediately before the document is written, so a command
+// refused for another reason keeps that reason.
+func refuseProductionFixture(label string, keySets ...[]trust.PublicKey) error {
+	if label != publicLabel {
+		return nil
+	}
+	for _, keys := range keySets {
+		if slices.ContainsFunc(keys, isFixtureKey) {
+			return errFixtureKey
+		}
+	}
+	return nil
+}
+
+func rotationDocument(o options, key trust.PublicKey) ([]byte, error) {
 	n, err := sequence(o.one("root-sequence"))
 	if err != nil || n == math.MaxUint64 {
-		return trust.ReasonSequence
+		return nil, trust.ReasonSequence
 	}
 	doc := trust.RootRotation{
 		FormatVersion: 1, Critical: append([]string{}, o["critical"]...), Kind: kindRotation,
@@ -220,22 +246,22 @@ func writeRotation(o options, key trust.PublicKey) error {
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		return trust.ReasonInvalidDocument
+		return nil, trust.ReasonInvalidDocument
 	}
 	if _, err := trust.ParseRootRotation(raw); err != nil {
-		return err
+		return nil, err
 	}
-	return writeNew(o.one("out"), raw)
+	return raw, nil
 }
 
-func writeDelegation(o options, keys []labeledKey) error {
+func delegationDocument(o options, keys []labeledKey) ([]byte, error) {
 	root, err := sequence(o.one("root-sequence"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	delegation, err := sequence(o.one("delegation-sequence"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	doc := trust.Delegation{
 		FormatVersion: 1, Critical: append([]string{}, o["critical"]...), Kind: kindDelegation,
@@ -245,12 +271,12 @@ func writeDelegation(o options, keys []labeledKey) error {
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		return trust.ReasonInvalidDocument
+		return nil, trust.ReasonInvalidDocument
 	}
 	if _, err := trust.ParseDelegation(raw); err != nil {
-		return err
+		return nil, err
 	}
-	return writeNew(o.one("out"), raw)
+	return raw, nil
 }
 
 func publicKeys(keys []labeledKey) []trust.PublicKey {
@@ -325,7 +351,11 @@ func assemble(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkSignedDocument(doc, kind, keys); err != nil {
+	named, err := checkSignedDocument(doc, kind, keys)
+	if err != nil {
+		return err
+	}
+	if err := refuseProductionFixture(keys[0].label, publicKeys(keys), named); err != nil {
 		return err
 	}
 	return writeNew(o.one("out"), envelope)
@@ -363,42 +393,46 @@ func assembleEnvelope(doc []byte, kind string, keys []labeledKey, paths []string
 	return raw, nil
 }
 
-func checkSignedDocument(doc []byte, kind string, keys []labeledKey) error {
+// checkSignedDocument returns the public keys an authority document names: a
+// rotation's new root or a delegation's release keys.
+func checkSignedDocument(doc []byte, kind string, keys []labeledKey) ([]trust.PublicKey, error) {
 	if err := trust.StrictProfile(doc); err != nil {
-		return err
+		return nil, err
 	}
 	// A different document kind can have a different schema. Check only the
 	// exact kind member here, then apply the parser selected by the caller.
 	var members map[string]json.RawMessage
 	if err := json.Unmarshal(doc, &members); err != nil {
-		return trust.ReasonInvalidJSON
+		return nil, trust.ReasonInvalidJSON
 	}
 	var declared string
 	if err := json.Unmarshal(members["kind"], &declared); err == nil && declared != "" && declared != kind {
-		return trust.ReasonWrongKind
+		return nil, trust.ReasonWrongKind
 	}
 	switch kind {
 	case kindRotation:
 		rotation, err := trust.ParseRootRotation(doc)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if rotation.NewRoot != keys[0].key && rotation.NewRoot != keys[1].key {
-			return trust.ReasonWrongSigner
+			return nil, trust.ReasonWrongSigner
 		}
+		return []trust.PublicKey{rotation.NewRoot}, nil
 	case kindDelegation:
 		delegation, err := trust.ParseDelegation(doc)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if slices.Contains(delegation.Keys, keys[0].key) {
-			return trust.ReasonWrongSigner
+			return nil, trust.ReasonWrongSigner
 		}
+		return delegation.Keys, nil
 	case kindComponent:
 		_, err := trust.ParseComponentSet(doc)
-		return err
+		return nil, err
 	}
-	return nil
+	return nil, nil
 }
 
 func verifyRootDocument(args []string, out io.Writer) error {

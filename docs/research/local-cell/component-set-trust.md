@@ -307,8 +307,10 @@ byte-for-byte. The independent OpenSSL oracle executes `openssl dgst -sha256
 every negative-signature case. Missing OpenSSL fails when
 `WITSELF_TEST_REQUIRE_OPENSSL=1`; otherwise it loudly reports
 `NOT_RUN openssl_unavailable`. The independent test profile checker is written
-against this section's rules rather than calling package parsing helpers. Normal
-tests never generate an RSA key; fixture generation is explicit offline maintenance.
+against this section's rules rather than calling package parsing helpers. The
+vector tests never generate an RSA key; fixture generation is explicit offline
+maintenance. The ceremony tool's tests generate throwaway RSA keys in their own
+temporary directory to exercise `PUBLIC KEY`-labelled acceptance.
 
 Run `go run ./tools/trust-ceremony` to build root rotations and release-key
 delegations from explicit public SPKI PEMs, assemble detached signatures, and
@@ -316,7 +318,10 @@ verify authority documents using explicit starting roots and a trusted time.
 The command takes no private keys and does no signing or private-key custody.
 Builders require matching `PUBLIC KEY` or `TEST-ONLY PUBLIC KEY` labels across
 the supplied keys. A delegation built with `PUBLIC KEY` roots rejects release
-keys whose public IDs match the committed fixtures. The labels are supplied by
+keys whose public IDs match the committed fixtures. The tool refuses a committed
+fixture key in any position of a `PUBLIC KEY`-labelled document it builds or
+assembles, and on every refusal it exits with status 1 and prints one fixed,
+value-free reason on standard error. The labels are supplied by
 the caller and are absent from the documents. These checks deter misuse and
 do not establish authority or provenance. Assembly writes an adjacent
 `<document>.sig.json` envelope, and verification reads adjacent envelopes for
