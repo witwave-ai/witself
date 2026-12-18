@@ -167,6 +167,127 @@ func checkFixtureUnlocked(t *testing.T, path string) {
 	mustLockTest(t, file.Close())
 }
 
+func TestStableLockFirstUseMode(t *testing.T) {
+	ctx := context.Background()
+	t.Run("owner_mask", func(t *testing.T) {
+		dir := lockTestDir(t)
+		path := filepath.Join(dir, testLockName)
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("first-use lock path must start absent")
+		}
+
+		guard, err := func() (*Guard, error) {
+			saved := syscall.Umask(0o277)
+			defer syscall.Umask(saved)
+			return AcquireFirstUse(ctx, dir, testLockName)
+		}()
+		if err != nil || guard == nil || guard.state == nil {
+			t.Fatal("first use under the owner mask failed")
+		}
+		defer func() { _ = guard.Close() }()
+
+		created, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal("could not inspect the created lock")
+		}
+		if created.Mode() != 0o600 {
+			t.Fatal("created lock mode differs from regular 0600")
+		}
+		held, ok := guard.state.lock.(*unixLock)
+		if !ok || held.file == nil {
+			t.Fatal("first-use guard lacks the Unix lock descriptor")
+		}
+		opened, err := held.file.Stat()
+		if err != nil {
+			t.Fatal("could not inspect the first-use descriptor")
+		}
+		if !os.SameFile(created, opened) {
+			t.Fatal("first-use descriptor and path identities differ")
+		}
+		if guard.Revalidate(ctx) != nil {
+			t.Fatal("first-use guard revalidation failed")
+		}
+		if guard.Close() != nil {
+			t.Fatal("first-use guard close failed")
+		}
+
+		reopened, err := AcquireExisting(ctx, dir, testLockName)
+		if err != nil || reopened == nil {
+			t.Fatal("ordinary acquisition of the created lock failed")
+		}
+		if reopened.Close() != nil {
+			t.Fatal("reopened guard close failed")
+		}
+		after, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal("could not inspect the reopened lock after close")
+		}
+		if !os.SameFile(created, after) {
+			t.Fatal("ordinary acquisition changed the created lock identity")
+		}
+		if after.Mode() != 0o600 {
+			t.Fatal("ordinary acquisition changed the created lock mode")
+		}
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal("could not read the reopened lock after close")
+		}
+		if len(contents) != 0 {
+			t.Fatal("the reopened lock contains data")
+		}
+	})
+
+	t.Run("existing_mode", func(t *testing.T) {
+		dir := lockTestDir(t)
+		path := filepath.Join(dir, testLockName)
+		const contents = "existing lock"
+		if os.WriteFile(path, []byte(contents), 0o600) != nil {
+			t.Fatal("could not write the existing lock fixture")
+		}
+		if os.Chmod(path, 0o640) != nil {
+			t.Fatal("could not set the existing lock fixture mode")
+		}
+		original, err := os.Lstat(path)
+		if err != nil || original.Mode() != 0o640 {
+			t.Fatal("existing lock fixture must be regular 0640")
+		}
+
+		for _, check := range []struct {
+			name    string
+			acquire func(context.Context, string, string) (*Guard, error)
+		}{
+			{name: "first-use collision", acquire: AcquireFirstUse},
+			{name: "ordinary acquisition", acquire: AcquireExisting},
+		} {
+			guard, err := check.acquire(ctx, dir, testLockName)
+			if guard != nil {
+				_ = guard.Close()
+				t.Fatal(check.name + " returned a guard for the existing lock")
+			}
+			if err != ErrUnsafe {
+				t.Fatal(check.name + " failed to report the existing lock as unsafe")
+			}
+			after, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal("could not inspect the existing lock after " + check.name)
+			}
+			if !os.SameFile(original, after) {
+				t.Fatal(check.name + " changed the existing lock identity")
+			}
+			if after.Mode() != original.Mode() {
+				t.Fatal(check.name + " changed the existing lock mode")
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal("could not read the existing lock after " + check.name)
+			}
+			if string(data) != contents {
+				t.Fatal(check.name + " changed the existing lock contents")
+			}
+		}
+	})
+}
+
 func TestStableLockAdmission(t *testing.T) {
 	ctx := context.Background()
 	t.Run("missing-existing-only", func(t *testing.T) {

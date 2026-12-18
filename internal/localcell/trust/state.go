@@ -185,6 +185,9 @@ func (s *FileState) load() (StateSnapshot, error) {
 
 // Update fences competing file writers and atomically commits a successful callback.
 func (s *FileState) Update(fn func(*StateSnapshot) error) error {
+	if runtime.GOOS == "windows" {
+		return ReasonStateIO
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ops, err := newPrivateRecordOps(s.dir, false)

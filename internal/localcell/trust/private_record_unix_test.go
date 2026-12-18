@@ -55,6 +55,11 @@ func recordUnixMode(t *testing.T, path string, mode os.FileMode) {
 	}
 }
 
+func fileStatePlatformBoundaryUpdateDir(t *testing.T) string {
+	t.Helper()
+	return verifierStateDir(t)
+}
+
 func TestTrustPrivateRecordUnixCompatibility(t *testing.T) {
 	recordUnixTestHomes(t)
 	t.Run("state-authority-roundtrip-and-detachment", func(t *testing.T) {

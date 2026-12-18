@@ -180,6 +180,10 @@ func (ops unixLockOps) openFirstUse(ctx context.Context, path lockPath) (_ *os.F
 	if err != nil {
 		return nil, ErrUnsafe
 	}
+	// The inherited mask can clear owner bits from the creation mode.
+	if err := file.Chmod(0o600); err != nil {
+		return file, ErrUnsafe
+	}
 	return file, nil
 }
 
