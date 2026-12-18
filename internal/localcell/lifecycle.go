@@ -283,6 +283,13 @@ func (c *Cell) Start(ctx context.Context) error {
 	if m.RemovalRetained {
 		return errors.New("local cell installation is incomplete")
 	}
+	progress, err := c.readJournal(context.Background())
+	if err != nil {
+		return err
+	}
+	if progress.pending != nil && progress.pending.Operation == "update" {
+		return errMaintenanceFenceActive
+	}
 	if err := c.layout(); err != nil {
 		return err
 	}
@@ -440,6 +447,16 @@ func (c *Cell) stopWithServiceFence(ctx context.Context, fence bool) error {
 	if err := c.layout(); err != nil {
 		return err
 	}
+	progress, err := c.readJournal(context.Background())
+	if err != nil {
+		return err
+	}
+	if progress.pending != nil && progress.pending.Operation == "update" {
+		if err := c.syncLifecycleJournalPrefix(context.Background(), progress); err != nil {
+			return err
+		}
+		return c.stopAll(ctx)
+	}
 	if err := c.begin(context.Background(), "stop"); err != nil {
 		return err
 	}
@@ -480,6 +497,9 @@ func (c *Cell) Repair(ctx context.Context) error {
 	}
 	if m != nil && m.Cleanup != nil && progress.pending != nil && progress.pending.Operation != "remove" {
 		return errors.New("mismatched local cell journal operation")
+	}
+	if progress.pending != nil && progress.pending.Operation == "update" {
+		return errMaintenanceFenceActive
 	}
 	if err := c.discardJournalTail(context.Background(), progress); err != nil {
 		return err
@@ -593,6 +613,13 @@ func (c *Cell) Remove(ctx context.Context, options RemoveOptions) error {
 	}
 	if err := c.layout(); err != nil {
 		return err
+	}
+	progress, err := c.readJournal(context.Background())
+	if err != nil {
+		return err
+	}
+	if progress.pending != nil && progress.pending.Operation == "update" {
+		return errMaintenanceFenceActive
 	}
 	if err := c.begin(context.Background(), "remove"); err != nil {
 		return err

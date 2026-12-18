@@ -2081,6 +2081,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"checkpoint_journal_binding_windows.go:syncCheckpointJournalPrefix:syncCheckpointJournalPrefix": 1,
 		"checkpoint.go:closeCheckpointLeftover:syncCheckpointJournalPrefix":                             1, "lifecycle.go:syncLifecycleJournalPrefix:syncCheckpointJournalPrefix": 1,
 		"lifecycle.go:syncLifecycleJournalPrefix:syncLifecycleJournalPrefix": 1, "lifecycle.go:begin:syncLifecycleJournalPrefix": 1, "lifecycle.go:Repair:syncLifecycleJournalPrefix": 1,
+		"lifecycle.go:stopWithServiceFence:syncLifecycleJournalPrefix":    1,
 		"checkpoint_journal_binding_windows.go::runWindowsJournalBarrier": 1, "checkpoint_journal_binding_windows.go:syncCheckpointJournalPrefix:runWindowsJournalBarrier": 1,
 		// The test hook: its field and the one boundary that reads it. Production assigns it nowhere.
 		"types.go::beforeJournalSettlement": 1, repair + "journalSettlementBoundary:beforeJournalSettlement": 2,
