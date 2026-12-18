@@ -521,6 +521,29 @@ func TestParseValidation(t *testing.T) {
 		{"empty id", `{"schema_version":"witself.plans.v0","plans":[{"id":""}]}`, "empty id"},
 		{"duplicate id", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"free"}]}`, "duplicate"},
 		{"both prices", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"x","price_monthly":1,"price_monthly_min":2}]}`, "both"},
+		// Each price field is whole dollars between 0 and MaxPlanPriceMonthly so
+		// the price in cents stays exact and a negative price cannot pass for free.
+		{"negative price_monthly", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly":-1}]}`, `plan catalog: plan "paid" price_monthly must be between 0 and 90071992547409`},
+		{"smallest int64 price_monthly", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly":-9223372036854775808}]}`, `plan catalog: plan "paid" price_monthly must be between 0 and 90071992547409`},
+		{"price_monthly one above maximum", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly":90071992547410}]}`, `plan catalog: plan "paid" price_monthly must be between 0 and 90071992547409`},
+		{"largest int64 price_monthly", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly":9223372036854775807}]}`, `plan catalog: plan "paid" price_monthly must be between 0 and 90071992547409`},
+		{"negative price_monthly_min", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly_min":-1}]}`, `plan catalog: plan "paid" price_monthly_min must be between 0 and 90071992547409`},
+		{"smallest int64 price_monthly_min", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly_min":-9223372036854775808}]}`, `plan catalog: plan "paid" price_monthly_min must be between 0 and 90071992547409`},
+		{"price_monthly_min one above maximum", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly_min":90071992547410}]}`, `plan catalog: plan "paid" price_monthly_min must be between 0 and 90071992547409`},
+		{"largest int64 price_monthly_min", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly_min":9223372036854775807}]}`, `plan catalog: plan "paid" price_monthly_min must be between 0 and 90071992547409`},
+		{"negative free price_monthly", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true,"price_monthly":-1}]}`, `plan catalog: plan "free" price_monthly must be between 0 and 90071992547409`},
+		// Setting both fields is refused before either value is range-checked.
+		{"both prices with negative price_monthly", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"x","price_monthly":-1,"price_monthly_min":2}]}`, `plan catalog: plan "x" sets both price_monthly and price_monthly_min`},
+		{"both prices with negative price_monthly_min", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"x","price_monthly":1,"price_monthly_min":-2}]}`, `plan catalog: plan "x" sets both price_monthly and price_monthly_min`},
+		// A price is range-checked before the plan's limits.
+		{"price_monthly refused before limits", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly":-1,"limits":{"message_sent_per_agent_minute":2001}}]}`, `plan catalog: plan "paid" price_monthly must be between 0 and 90071992547409`},
+		{"price_monthly_min refused before limits", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly_min":90071992547410,"limits":{"message_sent_per_agent_minute":2001}}]}`, `plan catalog: plan "paid" price_monthly_min must be between 0 and 90071992547409`},
+		// Prices that are not whole int64 dollars never reach the range check.
+		// The expected text stops at the number: the rest is the decoder's wording.
+		{"fractional price_monthly", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly":1.5}]}`, `plan catalog: json: cannot unmarshal number 1.5 `},
+		{"fractional price_monthly_min", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly_min":1.5}]}`, `plan catalog: json: cannot unmarshal number 1.5 `},
+		{"price_monthly above int64", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly":9223372036854775808}]}`, `plan catalog: json: cannot unmarshal number 9223372036854775808 `},
+		{"price_monthly_min above int64", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,"price_monthly_min":9223372036854775808}]}`, `plan catalog: json: cannot unmarshal number 9223372036854775808 `},
 		{"badge without recommendation", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","name":"Personal","available":true,"badge":"Popular"}]}`, "not recommended"},
 		{"recommendation without badge", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","name":"Personal","available":true},{"id":"standard","name":"Professional","price_monthly":30,"available":true,"recommended":true}]}`, "requires a badge"},
 		{"unavailable recommendation", `{"schema_version":"witself.plans.v0","plans":[{"id":"free","name":"Personal","available":true},{"id":"standard","name":"Professional","price_monthly":30,"available":false,"recommended":true,"badge":"Popular"}]}`, "available and priced"},
@@ -553,6 +576,73 @@ func TestParseValidation(t *testing.T) {
 			_, err := Parse([]byte(tc.doc))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Parse error = %v; want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseAcceptsPriceBounds pins both ends of the inclusive price range on
+// an available paid plan: zero parses and is simply not purchasable, and the
+// largest accepted price converts to cents exactly, within MaxPlanLimit.
+func TestParseAcceptsPriceBounds(t *testing.T) {
+	if MaxPlanPriceMonthly != 90_071_992_547_409 {
+		t.Fatalf("MaxPlanPriceMonthly = %d; want 90071992547409", MaxPlanPriceMonthly)
+	}
+	if MaxPlanPriceMonthly*100 > MaxPlanLimit || (MaxPlanPriceMonthly+1)*100 <= MaxPlanLimit {
+		t.Fatalf("MaxPlanPriceMonthly = %d; want the largest whole-dollar price whose cents are at most %d",
+			MaxPlanPriceMonthly, MaxPlanLimit)
+	}
+	cases := []struct {
+		field     string
+		dollars   int64
+		wantCents int64
+	}{
+		{"price_monthly", 0, 0},
+		{"price_monthly", 90_071_992_547_409, 9_007_199_254_740_900},
+		{"price_monthly_min", 0, 0},
+		{"price_monthly_min", 90_071_992_547_409, 9_007_199_254_740_900},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s %d", tc.field, tc.dollars), func(t *testing.T) {
+			doc := fmt.Sprintf(`{"schema_version":"witself.plans.v0","plans":[{"id":"free","available":true},{"id":"paid","available":true,%q:%d}]}`,
+				tc.field, tc.dollars)
+			c, err := Parse([]byte(doc))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			plan, ok := c.Get("paid")
+			if !ok {
+				t.Fatal("paid plan missing")
+			}
+			set, unset := plan.PriceMonthly, plan.PriceMonthlyMin
+			if tc.field == "price_monthly_min" {
+				set, unset = plan.PriceMonthlyMin, plan.PriceMonthly
+			}
+			if set == nil || *set != tc.dollars || unset != nil {
+				show := func(v *int64) string {
+					if v == nil {
+						return "unset"
+					}
+					return fmt.Sprint(*v)
+				}
+				t.Fatalf("price_monthly = %s, price_monthly_min = %s; want only %s = %d",
+					show(plan.PriceMonthly), show(plan.PriceMonthlyMin), tc.field, tc.dollars)
+			}
+			cents := plan.PriceCents()
+			if cents != tc.wantCents || cents/100 != tc.dollars || cents > MaxPlanLimit {
+				t.Fatalf("PriceCents = %d; want %d, exactly %d dollars and at most %d",
+					cents, tc.wantCents, tc.dollars, MaxPlanLimit)
+			}
+			wantPurchasable := tc.dollars > 0
+			if plan.Paid() != wantPurchasable || plan.Purchasable() != wantPurchasable {
+				t.Fatalf("Paid, Purchasable = %t, %t; want %t", plan.Paid(), plan.Purchasable(), wantPurchasable)
+			}
+			wantPrices := map[string]int64{}
+			if wantPurchasable {
+				wantPrices["paid"] = tc.wantCents
+			}
+			if got := c.Prices(); !maps.Equal(got, wantPrices) {
+				t.Fatalf("Prices = %v; want %v", got, wantPrices)
 			}
 		})
 	}
