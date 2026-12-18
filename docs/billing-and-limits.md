@@ -203,7 +203,11 @@ not-an-upgrade, and contact-only requests answer exactly as without the hold.
 Payment-method setup, the portal, downgrade, cancel, cancelling a pending
 change, every billing read, provider webhooks, reconciliation, account billing
 closure, operator plan overrides, and the exact retry of an upgrade whose
-receipt already exists are unchanged.
+receipt already exists are unchanged. A checkout page issued before the hold was
+turned on stays payable until it expires (by default its pending upgrade lapses
+no later than 24 hours after it was requested, and reconciliation then expires
+the page), so new paid subscriptions can still begin from approvals made before
+the hold; an operator who needs a hard stop watches those pending upgrades drain.
 
 The `v0.0.254` reader/canceller compatibility boundary and empty-cohort ceremony
 were one-time pre-GA controls. That predecessor can broad-cancel a prepared

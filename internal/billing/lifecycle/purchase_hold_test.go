@@ -201,9 +201,16 @@ func newHoldWorld(t *testing.T, interactive, failFirstSubscribe bool) *holdWorld
 
 func (w *holdWorld) manager(held bool) *Manager {
 	w.t.Helper()
+	return w.managerWith(held, w.provider)
+}
+
+// managerWith is manager with another provider registered under the same
+// name, for a row that needs a capability the counting provider lacks.
+func (w *holdWorld) managerWith(held bool, provider billing.Provider) *Manager {
+	w.t.Helper()
 	manager, err := NewManager(Config{
 		Catalog:          w.catalog,
-		Providers:        map[string]billing.Provider{"fake": w.provider},
+		Providers:        map[string]billing.Provider{"fake": provider},
 		Default:          "fake",
 		Store:            w.store,
 		Applier:          &recApplier{},
@@ -706,5 +713,201 @@ func TestNewPurchasesHeldExportedRequestUpgrade(t *testing.T) {
 	if got.Err != (holdErr{}) || got.Outcome.Kind != "contact" || got.Kind != PendingContact ||
 		got.Plan != "enterprise" || len(got.Calls) != 0 {
 		t.Fatalf("RequestUpgrade contact path under the hold = %+v; want the contact request", got)
+	}
+}
+
+// holdCallDelta is the provider calls made between two snapshots, by kind.
+func holdCallDelta(before, after map[string]int) map[string]int {
+	delta := map[string]int{}
+	for kind, n := range after {
+		if d := n - before[kind]; d != 0 {
+			delta[kind] = d
+		}
+	}
+	for kind, n := range before {
+		if _, ok := after[kind]; !ok {
+			delta[kind] = -n
+		}
+	}
+	return delta
+}
+
+// holdReceiptWithoutPendingUpgrade leaves, with the hold off, the state a
+// failure between the receipt write and the claim's write leaves behind: an
+// approved self-serve upgrade receipt still pending, and an account record
+// that carries no pending upgrade for it. The provider response of the first
+// attempt is lost so the receipt stays pending; the record's pending upgrade
+// is then removed through the store, the way a claim write that never landed
+// would leave it.
+func holdReceiptWithoutPendingUpgrade(
+	t *testing.T, w *holdWorld, accountID string, command BillingMutationCommand,
+) string {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := w.manager(false).ExecuteBillingMutation(ctx, accountID,
+		"owner@example.com", holdActor, command); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first upgrade error = %v; want the lost provider response", err)
+	}
+	operationID := billingMutationOperationID(accountID, command.IdempotencyKey)
+	stored, ok, err := w.store.GetBillingMutation(ctx, operationID)
+	if err != nil || !ok || stored.Status != BillingMutationPending ||
+		stored.ExecutionClass != BillingMutationExecutionUpgradeSelfServe {
+		t.Fatalf("receipt before the hold = %+v ok=%v err=%v; want a pending self-serve upgrade",
+			stored, ok, err)
+	}
+	r := w.record(accountID)
+	if r.Pending == nil || r.Pending.Kind != PendingUpgrade || r.Pending.OperationID != operationID {
+		t.Fatalf("record before the fault = %+v; want the receipt's pending upgrade", r)
+	}
+	r.Pending = nil
+	if err := w.store.Put(ctx, r); err != nil {
+		t.Fatalf("remove the pending upgrade: %v", err)
+	}
+	if r := w.record(accountID); r.Pending != nil || r.Entitled != plans.Free {
+		t.Fatalf("record after the fault = %+v; want free with nothing pending", r)
+	}
+	w.clock.t = w.clock.t.Add(time.Minute)
+	return operationID
+}
+
+type holdReceiptRecoveryObservation struct {
+	Value    any
+	Err      holdErr
+	Status   BillingMutationStatus
+	Result   *BillingMutationResult
+	Delta    map[string]int // provider calls made by the recovery alone
+	Entitled string
+	Pending  *Pending
+}
+
+// A receipt approved before the hold still executes when its account record
+// carries no pending upgrade (a crash or store failure after the receipt was
+// stored and before the claim's write). No live pending upgrade returns early
+// here, so the recovery reaches the claim's hold guard, which must leave every
+// receipt execution alone: the exact retry and the receipt reconciler each
+// reach the provider once and record the pending upgrade again.
+func TestNewPurchasesHeldLeavesReceiptWhoseRecordLostItsPendingUpgrade(t *testing.T) {
+	ctx := context.Background()
+	const account = "acct_hold_lost_pending"
+	command := holdUpgrade("standard", "lost-pending-upgrade-key-01")
+	operationID := billingMutationOperationID(account, command.IdempotencyKey)
+	for _, path := range []struct {
+		name    string
+		recover func(m *Manager) (any, error)
+	}{
+		{name: "exact retry", recover: func(m *Manager) (any, error) {
+			return m.ExecuteBillingMutation(ctx, account, "owner@example.com", holdActor, command)
+		}},
+		{name: "receipt reconciler", recover: func(m *Manager) (any, error) {
+			return m.ReconcileBillingMutations(ctx)
+		}},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			scenario := func(held bool) holdReceiptRecoveryObservation {
+				w := newHoldWorld(t, true, true)
+				holdReceiptWithoutPendingUpgrade(t, w, account, command)
+				before := w.provider.snapshot()
+				value, err := path.recover(w.manager(held))
+				stored, _, getErr := w.store.GetBillingMutation(ctx, operationID)
+				if getErr != nil {
+					t.Fatal(getErr)
+				}
+				r := w.record(account)
+				return holdReceiptRecoveryObservation{
+					Value: value, Err: projectHoldErr(err),
+					Status: stored.Status, Result: stored.Result,
+					Delta:    holdCallDelta(before, w.provider.snapshot()),
+					Entitled: r.Entitled, Pending: r.Pending,
+				}
+			}
+			got := scenario(true)
+			if got.Err.Held {
+				t.Fatalf("%s under the hold was refused by the hold: %+v", path.name, got)
+			}
+			if got.Err != (holdErr{}) || got.Status != BillingMutationCompleted ||
+				got.Result == nil || got.Result.Kind != BillingMutationResultAction {
+				t.Fatalf("%s under the hold = %+v; want the receipt completed with the checkout action",
+					path.name, got)
+			}
+			switch value := got.Value.(type) {
+			case BillingMutationExecution:
+				if value.Outcome.Kind != "action" || value.Outcome.Plan != "standard" {
+					t.Fatalf("exact retry under the hold = %+v; want the standard checkout action", value)
+				}
+			case BillingMutationReconcileSummary:
+				if value.Completed != 1 || value.Failed != 0 {
+					t.Fatalf("receipt reconciler under the hold = %+v; want one completed, none failed", value)
+				}
+			default:
+				t.Fatalf("%s returned %T", path.name, got.Value)
+			}
+			if !reflect.DeepEqual(got.Delta, map[string]int{"subscribe": 1}) {
+				t.Fatalf("%s under the hold made provider calls %v; want exactly one subscribe",
+					path.name, got.Delta)
+			}
+			if got.Entitled != plans.Free || got.Pending == nil || got.Pending.Kind != PendingUpgrade ||
+				got.Pending.Plan != "standard" || got.Pending.OperationID != operationID ||
+				got.Pending.URL == "" {
+				t.Fatalf("%s under the hold left entitled %q pending %+v; want the receipt's pending upgrade",
+					path.name, got.Entitled, got.Pending)
+			}
+			if off := scenario(false); !reflect.DeepEqual(off, got) {
+				t.Fatalf("%s: hold on differs from hold off\noff: %+v\non:  %+v", path.name, off, got)
+			}
+		})
+	}
+}
+
+// holdTransitionGuardProvider mirrors the Stripe adapter's paid-to-paid guard:
+// it can start a subscription only for an account that has none, so a paid
+// account's upgrade is routed to a contact request.
+type holdTransitionGuardProvider struct {
+	*holdCountingProvider
+}
+
+func (holdTransitionGuardProvider) SupportsUpgradeTransition(current, _ string) bool {
+	return current == "" || current == plans.Free
+}
+
+// A target the provider routes to a contact request (a paid account's upgrade
+// the provider cannot switch in place) keeps the contact path under the hold,
+// and never reads as the hold.
+func TestNewPurchasesHeldKeepsProviderRoutedContact(t *testing.T) {
+	ctx := context.Background()
+	const account = "acct_hold_routed"
+	const email = "owner@example.com"
+	got := requireHoldOffEqualsOn(t, "provider-routed contact", func(held bool) holdPrecedenceObservation {
+		w := newHoldWorld(t, false, false)
+		guarded := holdTransitionGuardProvider{holdCountingProvider: w.provider}
+		if _, err := w.managerWith(false, guarded).ExecuteBillingMutation(ctx, account, email,
+			holdActor, holdUpgrade("standard", "seed-upgrade-key-0004")); err != nil {
+			t.Fatalf("seed upgrade to standard: %v", err)
+		}
+		manager := w.managerWith(held, guarded)
+		preview, previewErr := manager.PreviewBillingMutation(ctx, account, email,
+			holdPreview(BillingMutationUpgrade, "team"))
+		execution, executeErr := manager.ExecuteBillingMutation(ctx, account, email, holdActor,
+			holdUpgrade("team", "routed-upgrade-key-0001"))
+		r := w.record(account)
+		return holdPrecedenceObservation{
+			Preview: preview, PreviewE: projectHoldErr(previewErr),
+			Execution: execution, ExecuteE: projectHoldErr(executeErr),
+			Pending: r.Pending, Entitled: r.Entitled, Calls: w.provider.snapshot(),
+		}
+	})
+	if got.Preview.purchaseHeld || got.ExecuteE.Held {
+		t.Fatalf("provider-routed contact was classified as held: %+v", got)
+	}
+	for _, text := range append(append([]string{}, got.Preview.Violations...), got.ExecuteE.Text) {
+		if strings.Contains(text, NewPurchasesHeldMessage) {
+			t.Fatalf("provider-routed contact reads as the hold: %+v", got)
+		}
+	}
+	if !got.Preview.Allowed || got.PreviewE != (holdErr{}) ||
+		got.Preview.approval.ExecutionClass != BillingMutationExecutionUpgradeContact ||
+		got.ExecuteE != (holdErr{}) || got.Execution.Outcome.Kind != "contact" ||
+		got.Pending == nil || got.Pending.Kind != PendingContact || got.Pending.Plan != "team" ||
+		got.Entitled != "standard" || got.Calls["subscribe"] != 1 {
+		t.Fatalf("provider-routed contact under the hold = %+v; want the contact request recorded", got)
 	}
 }
