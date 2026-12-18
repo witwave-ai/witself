@@ -3,6 +3,7 @@ package pgstage
 import (
 	"bytes"
 	"crypto/sha256"
+	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,13 +20,39 @@ import (
 	"unicode/utf8"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/tools/internal/elffixture"
 )
 
 type archiveFixture struct {
-	root    string
-	stage   string
-	out     string
-	mapping stageMapping
+	root     string
+	stage    string
+	out      string
+	mapping  stageMapping
+	contents map[string]string
+}
+
+// linkedSpec describes an x86-64 little-endian ELF member with the one
+// approved runpath.
+func linkedSpec(kind elf.Type, soname string, needed ...string) elffixture.Spec {
+	return elffixture.Spec{Class: elf.ELFCLASS64, Data: elf.ELFDATA2LSB, Machine: elf.EM_X86_64, Type: kind,
+		Needed: needed, Soname: soname, Runpath: []string{requiredRunpath}}
+}
+
+func fixtureProgram() elffixture.Spec { return linkedSpec(elf.ET_DYN, "", "libpq.so.5", "libc.so.6") }
+
+func fixtureLibrary() elffixture.Spec { return linkedSpec(elf.ET_DYN, "libpq.so.5", "libc.so.6") }
+
+func fixtureReceiver() elffixture.Spec {
+	return linkedSpec(elf.ET_DYN, "libpqwalreceiver.so", "libpq.so.5", "libc.so.6")
+}
+
+func elfMember(t *testing.T, spec elffixture.Spec) string {
+	t.Helper()
+	raw, err := elffixture.Build(spec)
+	if err != nil {
+		t.Fatal("build ELF fixture")
+	}
+	return string(raw)
 }
 
 func stageAssemblyHost() bool {
@@ -44,15 +71,16 @@ func archiveFixtureFor(t *testing.T) archiveFixture {
 				{Path: "postgresql/lib/libpq.so.5", Target: "postgresql/lib/libpq.so.5.16"},
 				{Path: "postgresql/share/timezone/GMT", Target: "postgresql/share/timezone/UTC"},
 			}},
+		contents: make(map[string]string),
 	}
 	mustArchiveMkdir(t, f.stage)
 	mustArchiveMkdir(t, filepath.Dir(f.out))
 	for _, program := range programs {
-		f.add(t, "postgresql/bin/"+program, "0755", program)
+		f.add(t, "postgresql/bin/"+program, "0755", elfMember(t, fixtureProgram()))
 	}
-	f.add(t, "postgresql/lib/libpq.so.5", "0755", "library")
-	f.add(t, "postgresql/lib/libpq.so.5.16", "0755", "library")
-	f.add(t, "postgresql/lib/libpqwalreceiver.so", "0755", "receiver")
+	f.add(t, "postgresql/lib/libpq.so.5", "0755", elfMember(t, fixtureLibrary()))
+	f.add(t, "postgresql/lib/libpq.so.5.16", "0755", elfMember(t, fixtureLibrary()))
+	f.add(t, "postgresql/lib/libpqwalreceiver.so", "0755", elfMember(t, fixtureReceiver()))
 	f.add(t, "postgresql/share/postgres.bki", "0644", "catalog")
 	f.add(t, "postgresql/share/timezone/GMT", "0644", "timezone")
 	f.add(t, "postgresql/share/timezone/UTC", "0644", "timezone")
@@ -78,6 +106,7 @@ func (f *archiveFixture) add(t *testing.T, name, mode, content string) {
 		t.Fatal("fixture mode")
 	}
 	mustArchiveWrite(t, filename, []byte(content), fs.FileMode(perm))
+	f.contents[name] = content
 }
 
 func (f archiveFixture) manifest() string { return filepath.Join(f.stage, "stage.json") }
@@ -161,7 +190,9 @@ func TestPostgres16StageMapping(t *testing.T) {
 	t.Run("digest_drift", func(t *testing.T) {
 		f := archiveFixtureFor(t)
 		var filename = filepath.Join(f.stage, filepath.FromSlash(f.mapping.Members[0].Source))
-		mustArchiveWrite(t, filename, []byte("XXXXXXXX"), 0o755)
+		drifted := mustArchiveRead(t, filename)
+		drifted[len(drifted)-1] ^= 1
+		mustArchiveWrite(t, filename, drifted, 0o755)
 		expectArchiveRefusal(t, f, "stage member digest")
 	})
 
@@ -214,6 +245,9 @@ func TestPostgres16StageMapping(t *testing.T) {
 		})
 	}
 
+	// The createdb member's anchor carries its size, computed from the fixture.
+	createdb := `"source":"members/postgresql/bin/createdb","mode":"0755",`
+	createdbSize := `"size":` + strconv.Itoa(len(elfMember(t, fixtureProgram()))) + `,`
 	for _, row := range []struct{ name, old, replacement string }{
 		{"unknown_top", `"role":"postgresql"`, `"proof":"postgresql","role":"postgresql"`},
 		{"duplicate_top", `"role":"postgresql"`, `"role":"postgresql","role":"postgresql"`},
@@ -224,16 +258,16 @@ func TestPostgres16StageMapping(t *testing.T) {
 		{"null_target", `"target":`, "null"},
 		{"unknown_member", `"source":"members/postgresql/bin/createdb"`, `"source_metadata":"unused","source":"members/postgresql/bin/createdb"`},
 		{"duplicate_member_field", `"source":"members/postgresql/bin/createdb"`, `"source":"members/postgresql/bin/createdb","source":"members/postgresql/bin/createdb"`},
-		{"missing_member_field", `"source":"members/postgresql/bin/createdb","mode":"0755","size":8,`, `"source":"members/postgresql/bin/createdb","mode":"0755",`},
+		{"missing_member_field", createdb + createdbSize, createdb},
 		{"unknown_alias", `"target":"postgresql/lib/libpq.so.5.16"`, `"kind":"hardlink","target":"postgresql/lib/libpq.so.5.16"`},
 		{"duplicate_alias_field", `"target":"postgresql/lib/libpq.so.5.16"`, `"target":"postgresql/lib/libpq.so.5.16","target":"postgresql/lib/libpq.so.5.16"`},
 		{"missing_alias_field", `,"target":"postgresql/lib/libpq.so.5.16"`, ""},
 		{"integer_fraction", `"major":16`, `"major":16.0`},
 		{"integer_exponent", `"major":16`, `"major":16e0`},
 		{"integer_string", `"minor":16`, `"minor":"16"`},
-		{"integer_negative", `"source":"members/postgresql/bin/createdb","mode":"0755","size":8,`, `"source":"members/postgresql/bin/createdb","mode":"0755","size":-1,`},
-		{"integer_leading_zero", `"source":"members/postgresql/bin/createdb","mode":"0755","size":8,`, `"source":"members/postgresql/bin/createdb","mode":"0755","size":08,`},
-		{"integer_overflow", `"source":"members/postgresql/bin/createdb","mode":"0755","size":8,`, `"source":"members/postgresql/bin/createdb","mode":"0755","size":18446744073709551616,`},
+		{"integer_negative", createdb + createdbSize, createdb + `"size":-1,`},
+		{"integer_leading_zero", createdb + createdbSize, createdb + `"size":0` + strings.TrimPrefix(createdbSize, `"size":`)},
+		{"integer_overflow", createdb + createdbSize, createdb + `"size":18446744073709551616,`},
 		{"null_list", `"aliases":`, "null"},
 		{"null_string", `"role":"postgresql"`, `"role":null`},
 		{"non_utf8", `"role":"postgresql"`, "\"role\":\"\xff\""},

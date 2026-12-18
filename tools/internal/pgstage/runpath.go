@@ -1,6 +1,7 @@
 package pgstage
 
 import (
+	"bytes"
 	"debug/elf"
 	"errors"
 	"io"
@@ -66,7 +67,20 @@ func inspectELF(filename string, role string) (elfLinks, error) {
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return elfLinks{}, errors.New("ELF header read failed")
 	}
-	if n != len(header) || string(header) != elf.ELFMAG {
+	return judgeELF(header[:n], file, role)
+}
+
+// inspectELFData applies the member rules of inspectELF to the member's
+// bytes themselves.
+func inspectELFData(data []byte, role string) (elfLinks, error) {
+	return judgeELF(data[:min(len(data), len(elf.ELFMAG))], bytes.NewReader(data), role)
+}
+
+// judgeELF applies the member rules after the first four bytes were read:
+// header holds those bytes (fewer for a shorter member) and file reads the
+// whole member.
+func judgeELF(header []byte, file io.ReaderAt, role string) (elfLinks, error) {
+	if string(header) != elf.ELFMAG {
 		if role == programRole || role == libraryRole {
 			return elfLinks{}, errors.New("program or library is not ELF")
 		}
@@ -86,17 +100,29 @@ func inspectELF(filename string, role string) (elfLinks, error) {
 }
 
 func checkELFClosure(tree string, inv runtimeInventory) error {
-	libraries := make(map[string]bool)
 	members := make([]elfLinks, 0, len(inv.Members))
 	for _, member := range inv.Members {
 		links, err := inspectELF(filepath.Join(tree, filepath.FromSlash(member.Entry.Path)), member.Role)
 		if err != nil {
 			return err
 		}
+		members = append(members, links)
+	}
+	return checkELFLinkClosure(inv, members)
+}
+
+// checkELFLinkClosure takes the links of every inventory member, in the
+// inventory's order, and accepts a needed name only if it is a library member
+// directly under postgresql/lib or an approved system library.
+func checkELFLinkClosure(inv runtimeInventory, members []elfLinks) error {
+	if len(members) != len(inv.Members) {
+		return errors.New("ELF dependency closure mismatch")
+	}
+	libraries := make(map[string]bool)
+	for _, member := range inv.Members {
 		if member.Role == libraryRole && filepath.ToSlash(filepath.Dir(member.Entry.Path)) == "postgresql/lib" {
 			libraries[filepath.Base(member.Entry.Path)] = true
 		}
-		members = append(members, links)
 	}
 	system := []string{"ld-linux-x86-64.so.2", "libc.so.6", "libdl.so.2", "libgcc_s.so.1", "libm.so.6", "libpthread.so.0", "librt.so.1"}
 	for _, links := range members {
