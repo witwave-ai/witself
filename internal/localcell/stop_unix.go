@@ -47,14 +47,18 @@ func (c *Cell) stopPostgres(ctx context.Context, state ProcessState) error {
 // waitPostgresExit stops observing the original postmaster as soon as its
 // process exits or the PID belongs to a different process.
 func waitPostgresExit(ctx context.Context, pid int, start string) error {
+	expired := false
 	for {
 		current, alive, err := processIdentity(pid)
 		if err != nil || !alive || current != start {
 			return err
 		}
+		if expired {
+			return fixedCause("PostgreSQL did not exit after stop")
+		}
 		select {
 		case <-ctx.Done():
-			return fixedCause("PostgreSQL did not exit after stop")
+			expired = true
 		case <-time.After(25 * time.Millisecond):
 		}
 	}

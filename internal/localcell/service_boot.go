@@ -67,7 +67,7 @@ func (c *Cell) reconcileOldBoot(ctx context.Context, oldBoot, currentBoot string
 		}
 		// Linux's boot-bound process identity is independently checked. On
 		// Darwin the trusted boot epoch fences the entire prior run set.
-		if strings.HasPrefix(currentBoot, "linux:") && !strings.HasPrefix(record.StartTime, oldBoot+":") {
+		if strings.HasPrefix(currentBoot, "linux:") && linuxRecordBoot(record.StartTime) != oldBoot {
 			return ErrServiceOwnershipConflict
 		}
 		if strings.HasPrefix(currentBoot, "windows:") {
@@ -94,6 +94,11 @@ func (c *Cell) reconcileOldBoot(ctx context.Context, oldBoot, currentBoot string
 	if pid != 0 && (pg.PID != pid || pg.StartTime == "") {
 		return ErrServiceOwnershipConflict
 	}
+	if pid != 0 && strings.HasPrefix(currentBoot, "linux:") {
+		if err := c.checkOldPostmaster(ctx, pid); err != nil {
+			return err
+		}
+	}
 	// Remove PG's file first so a crash during reconciliation can be retried
 	// with the still-durable PostgreSQL identity record.
 	if pid != 0 {
@@ -110,6 +115,32 @@ func (c *Cell) reconcileOldBoot(ctx context.Context, oldBoot, currentBoot string
 		}
 	}
 	return syncDirectory(c.path("run"))
+}
+
+// A new postmaster can have the same PID as a previous boot's record.
+// Discard a live PID only when its creation time rules out the pidfile.
+func (c *Cell) checkOldPostmaster(ctx context.Context, pid int) error {
+	_, alive, err := processIdentity(pid)
+	if err != nil {
+		return ErrServiceOwnershipConflict
+	}
+	if !alive {
+		return nil
+	}
+	conflict := ErrServiceOwnershipConflict
+	data, err := readRegular(ctx, openPostgresReader, postmasterBounded, c.path("pg", "postmaster.pid"), conflict, conflict, conflict)
+	if err != nil {
+		return serviceReadFailure(err, conflict)
+	}
+	epoch, err := c.postmasterEpoch(data, pid)
+	if err != nil {
+		return conflict
+	}
+	started, err := processStartedAt(pid)
+	if err != nil || postgresRecoveryStartMatches(started, epoch) {
+		return conflict
+	}
+	return nil
 }
 
 // bindServiceProcessBoot extends only explicit local service launches. The

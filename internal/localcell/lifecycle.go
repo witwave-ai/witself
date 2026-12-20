@@ -814,10 +814,28 @@ func (c *Cell) Inspect(ctx context.Context) (Inspection, error) {
 		return result, err
 	}
 	var pidFileAbsent, anyAlive bool
-	for _, component := range []string{"postgres", "server", "worker"} {
-		state, err := c.processState(ctx, component)
+	var boot string
+	if runtime.GOOS == "linux" {
+		boot, err = serviceBootID()
 		if err != nil {
 			return result, err
+		}
+	}
+	for _, component := range []string{"postgres", "server", "worker"} {
+		state, record, err := c.processStateWithRecord(ctx, component)
+		if err != nil {
+			return result, err
+		}
+		if boot != "" {
+			if previous := linuxRecordBoot(record.StartTime); previous != "" && previous != boot {
+				result.earlierBoot = previous
+				// Repair requires every recorded PID to be idle, even when
+				// status discounts a foreign process from this boot.
+				anyAlive = anyAlive || state.Alive
+				// Keep the recorded PID so postmaster.pid alone cannot
+				// reintroduce an unrelated process into this observation.
+				state.Alive, state.Matches = false, false
+			}
 		}
 		if component == "postgres" {
 			pid, absent, err := c.observePostmaster(ctx)
@@ -932,13 +950,21 @@ func (c *Cell) observePostmaster(ctx context.Context) (int, bool, error) {
 		return 0, false, errors.New("PostgreSQL data directory identity mismatch")
 	}
 	pid, err := strconv.Atoi(lines[0])
+	// A standalone backend (including initdb's bootstrap) writes -PID.
+	// Its lock file is still present, but only a live or unknown owner
+	// prevents removal. Never grant signaling authority for this PID.
+	if err == nil && pid < -1 {
+		if _, alive, err := processIdentity(-pid); err == nil && !alive {
+			return 0, false, nil
+		}
+	}
 	if err != nil || pid <= 1 {
 		return 0, false, errors.New("invalid PostgreSQL process identity")
 	}
 	return pid, false, nil
 }
 
-// postmasterBounded is the size both reads of postmaster.pid accept.
+// postmasterBounded is the size limit for every read of postmaster.pid.
 func postmasterBounded(info os.FileInfo) bool { return info.Size() <= 8192 }
 
 func (c *Cell) verifyAll(ctx context.Context) error {
@@ -997,13 +1023,9 @@ func (c *Cell) recoverPostgresRecord(ctx context.Context) error {
 	if err != nil {
 		return unreadable
 	}
-	lines := postmasterLines(data)
-	if len(lines) < 3 || filepath.Clean(lines[1]) != c.path("pg") || lines[0] != strconv.Itoa(pid) {
-		return fixedCause("PostgreSQL recovery record changed")
-	}
-	epoch, err := strconv.ParseInt(lines[2], 10, 64)
-	if err != nil || epoch <= 0 {
-		return fixedCause("invalid PostgreSQL recovery start time")
+	epoch, err := c.postmasterEpoch(data, pid)
+	if err != nil {
+		return err
 	}
 	observeIdentity, observeStartedAt := processIdentity, processStartedAt
 	if c.recoveryProcessIdentity != nil {
@@ -1030,6 +1052,18 @@ func (c *Cell) recoverPostgresRecord(ctx context.Context) error {
 		return fixedCause("cannot verify PostgreSQL recovery process")
 	}
 	return writeAtomic(c.path("run", "postgres.json"), ProcessRecord{PID: pid, StartTime: identity, Root: c.cfg.Root, Component: "postgres"}, nil)
+}
+
+func (c *Cell) postmasterEpoch(data []byte, pid int) (int64, error) {
+	lines := postmasterLines(data)
+	if len(lines) < 3 || filepath.Clean(lines[1]) != c.path("pg") || lines[0] != strconv.Itoa(pid) {
+		return 0, fixedCause("PostgreSQL recovery record changed")
+	}
+	epoch, err := strconv.ParseInt(lines[2], 10, 64)
+	if err != nil || epoch <= 0 {
+		return 0, fixedCause("invalid PostgreSQL recovery start time")
+	}
+	return epoch, nil
 }
 
 func postgresRecoveryStartMatches(started time.Time, epoch int64) bool {
@@ -1096,17 +1130,21 @@ func (c *Cell) stopSelectedLegacy(ctx context.Context, keep map[string]bool) err
 		if err := c.terminateChild(ctx, component, state); err != nil {
 			return err
 		}
+		expired := false
 		for {
 			current, err := c.processState(context.Background(), component)
 			if err != nil {
 				return err
 			}
-			if !current.Alive || !current.Matches {
+			if !current.Alive || !current.Matches || current.PID != state.PID {
 				break
+			}
+			if expired {
+				return errors.New("local cell component stop deadline exceeded")
 			}
 			select {
 			case <-ctx.Done():
-				return errors.New("local cell component stop deadline exceeded")
+				expired = true
 			case <-time.After(25 * time.Millisecond):
 			}
 		}

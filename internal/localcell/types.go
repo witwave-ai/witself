@@ -164,6 +164,7 @@ type Interruption struct {
 // counts entries that are not id-shaped directories only on an owned listed
 // path; under busy or unowned it is zero and meaningless. No names are exposed.
 type Inspection struct {
+	earlierBoot           string                  // Linux only. Removal revalidates every record under lock.
 	Manifest              *Manifest               `json:"manifest,omitempty"`
 	Locked                bool                    `json:"locked"`
 	Processes             map[string]ProcessState `json:"processes"`
@@ -191,9 +192,12 @@ type Status struct {
 // Cell is a handle, not a daemon. Every operation rereads its durable state.
 type Cell struct {
 	serviceControlHostState
-	cfg        Config
-	childrenMu sync.Mutex
-	children   map[string]*childObservation
+	cfg             Config
+	childrenMu      sync.Mutex
+	children        map[string]*childObservation
+	initdbGroupWait time.Duration
+	// Test barrier for a successful initdb racing cancellation.
+	beforeInitDBKill func(int)
 	// Test failpoint between releasing an allocation and probing it. Nil in production.
 	afterPortAllocation func(Ports)
 	// A test can park a publication immediately before or after the real walk.
@@ -260,7 +264,7 @@ func New(cfg Config) (*Cell, error) {
 			return nil, errors.New("local cell binary paths must be absolute")
 		}
 	}
-	return &Cell{cfg: cfg}, nil
+	return &Cell{cfg: cfg, initdbGroupWait: 5 * time.Second}, nil
 }
 
 func (c *Cell) path(parts ...string) string {

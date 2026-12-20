@@ -659,3 +659,68 @@ func TestRemoveInterruptedInstall(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoveBootIdentity(t *testing.T) {
+	for _, name := range []string{"server", "worker", "postgres", "postmaster", "interrupted", "registered", "mixed", "current", "pending", "held"} {
+		t.Run(name, func(t *testing.T) {
+			r, manager := removeFixture(t)
+			removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
+			pid := removeChild(t)
+			start, _ := removeChildIdentity(t, pid)
+			defer func() {
+				if after, alive := removeChildIdentity(t, pid); !alive || after != start {
+					t.Error("foreign process disturbed")
+				}
+			}()
+			const previous = "linux:previous:1"
+			want := "stopped"
+			busy := false
+			switch name {
+			case "server", "worker", "postgres":
+				removeProcess(t, r.Root, name, pid, previous)
+			case "postmaster", "interrupted", "registered":
+				removeProcess(t, r.Root, "postgres", pid, previous)
+				removeProcess(t, r.Root, "postmaster", pid, "")
+				if name == "interrupted" {
+					removeOpenOperation(t, r.Root, "install")
+					want = "unfinished"
+				}
+				if name == "registered" {
+					removeServiceRecord(t, r.Root, "systemd-user")
+					manager.registered = true
+					manager.onRemove = func(localcell.ServiceDescriptor) {
+						for _, path := range []string{"run/postgres.json", "pg/postmaster.pid"} {
+							if _, err := os.Lstat(filepath.Join(r.Root, path)); !errors.Is(err, os.ErrNotExist) {
+								t.Error("service stop preceded reconciliation")
+							}
+						}
+					}
+				}
+			case "mixed":
+				removeProcess(t, r.Root, "server", pid, previous)
+				removeProcess(t, r.Root, "worker", pid, "linux:another:1")
+				busy = true
+			case "current":
+				removeProcess(t, r.Root, "server", pid, start+"0")
+				want, busy = "partial", true
+			case "pending":
+				removeJSON(t, r.Root, "run/worker.json", localcell.ProcessRecord{Root: r.Root, Component: "worker", PID: pid, StartTime: previous, LaunchPending: true})
+				busy = true
+			case "held":
+				removeProcess(t, r.Root, "server", pid, previous)
+				removeHeld(t, r.Root, ".owner.lock")
+				want, busy = "busy", true
+			}
+			before := removeSnapshot(t, r.Root)
+			s, err := Status(t.Context(), r.Root)
+			if err != nil || s.State != want || s.Ready || !maps.Equal(before, removeSnapshot(t, r.Root)) {
+				t.Fatalf("status changed files or gave %q, want %q", s.State, want)
+			}
+			if busy {
+				removeUnchanged(t.Context(), t, r, RemoveBusy, "account")
+			} else {
+				removeGone(t, r, "account")
+			}
+		})
+	}
+}
