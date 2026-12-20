@@ -80,6 +80,8 @@ func openInstallationRoot(path string) (*os.File, error) {
 // left. Take at most this many looks before judging.
 const installationRecordLooks = 4
 
+type installationLook func(string) (os.FileInfo, error)
+
 func installationStructure(root string) bool {
 	return installationStructureWith(root, os.Lstat, installationFile)
 }
@@ -88,11 +90,11 @@ func installationStructure(root string) bool {
 // and a name can lead to the replaced file for longer than any number of looks.
 // Accept that file here. The attempt to lock then meets the writer, and once
 // the locks are held installationStructure judges again.
-func installationStructureBeforeFences(root string) bool {
-	return installationStructureWith(root, os.Lstat, installationFileOrReplaced)
+func installationStructureBeforeFences(root string, lstat installationLook) bool {
+	return installationStructureWith(root, lstat, installationFileOrReplaced)
 }
 
-func installationStructureWith(root string, lstat func(string) (os.FileInfo, error), accepted func(os.FileInfo) bool) bool {
+func installationStructureWith(root string, lstat installationLook, accepted func(os.FileInfo) bool) bool {
 	for _, name := range installationRecordNames() {
 		path := filepath.Join(root, name)
 		if !installationDirectory(filepath.Dir(path)) {

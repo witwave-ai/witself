@@ -22,6 +22,7 @@ type installationView struct {
 	root, id    string
 	dir, marker *os.File
 	raw         []byte
+	lstat       installationLook
 }
 
 type writerSession struct {
@@ -35,7 +36,11 @@ func openWriterSession(ctx context.Context, root string) (*writerSession, error)
 	return openWriterSessionWith(ctx, root, acquireSessionFences)
 }
 
-func openWriterSessionWith(ctx context.Context, root string, acquire func(context.Context, string) (*sessionFences, error)) (_ *writerSession, err error) {
+func openWriterSessionWith(ctx context.Context, root string, acquire func(context.Context, string) (*sessionFences, error)) (*writerSession, error) {
+	return openWriterSessionLooking(ctx, root, os.Lstat, acquire)
+}
+
+func openWriterSessionLooking(ctx context.Context, root string, lstat installationLook, acquire func(context.Context, string) (*sessionFences, error)) (_ *writerSession, err error) {
 	if ctx.Err() != nil {
 		return nil, ReasonStateIO
 	}
@@ -43,7 +48,7 @@ func openWriterSessionWith(ctx context.Context, root string, acquire func(contex
 	if err != nil {
 		return nil, ReasonInstallationInvalid
 	}
-	view, err := openInstallationView(physical)
+	view, err := openInstallationView(physical, lstat)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ReasonStateIO
@@ -82,12 +87,12 @@ func openWriterSessionWith(ctx context.Context, root string, acquire func(contex
 // A writer may be replacing a record at this first look, so allow a private
 // record whose last link just disappeared. Writers check strictly after
 // taking the locks and readers check strictly before returning their data.
-func openInstallationView(physical string) (_ *installationView, err error) {
+func openInstallationView(physical string, lstat installationLook) (_ *installationView, err error) {
 	dir, err := openInstallationRoot(physical)
 	if err != nil {
 		return nil, err
 	}
-	s := &installationView{root: physical, dir: dir}
+	s := &installationView{root: physical, dir: dir, lstat: lstat}
 	defer func() {
 		if err != nil {
 			_ = s.release()
@@ -103,7 +108,7 @@ func openInstallationView(physical string) (_ *installationView, err error) {
 		return nil, err
 	}
 	s.id, err = lockfile.DecodeInstallationRecord(s.raw, physical, strconv.Itoa(os.Geteuid()))
-	if err != nil || !installationStructureBeforeFences(physical) {
+	if err != nil || !installationStructureBeforeFences(physical, lstat) {
 		return nil, ReasonInstallationInvalid
 	}
 
@@ -116,7 +121,7 @@ func readInstallation(root string, read func() error) error {
 	if err := privateDirectory(root, false); err != nil {
 		return err
 	}
-	view, err := openInstallationView(root)
+	view, err := openInstallationView(root, os.Lstat)
 	if err != nil {
 		return err
 	}
@@ -155,7 +160,7 @@ func (s *writerSession) revalidate(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ReasonStateIO
 	}
-	if !s.matches() || !installationStructure(s.root) {
+	if !s.matches() || !installationStructureWith(s.root, s.lstat, installationFile) {
 		return ReasonInstallationInvalid
 	}
 	return revalidateInstallationFences(ctx, s.root, s.fences)
