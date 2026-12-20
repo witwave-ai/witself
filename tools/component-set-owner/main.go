@@ -183,17 +183,17 @@ func parse(args []string) (options, error) {
 type owner struct {
 	options
 	programs
-	ctx                    context.Context
-	out                    io.Writer
-	now                    time.Time
-	work, bin, exe, inputs string
-	signed, fromRelease    bool
-	verifiedRelease        []byte
-	chain                  authority
-	assets                 map[string]asset
-	files, archives        []string
-	doc                    trust.ComponentSet
-	raw                    []byte
+	ctx                        context.Context
+	out                        io.Writer
+	now                        time.Time
+	work, bin, exe, inputs     string
+	signed, fromRelease        bool
+	signedRaw, verifiedRelease []byte
+	chain                      authority
+	assets                     map[string]asset
+	files, archives            []string
+	doc                        trust.ComponentSet
+	raw                        []byte
 }
 
 func (p programs) execute(ctx context.Context, args []string, out io.Writer) error {

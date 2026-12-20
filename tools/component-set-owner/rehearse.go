@@ -133,6 +133,9 @@ func (w *owner) rehearse() error {
 	if err != nil {
 		return err
 	}
+	if exists && !matches(w.path("rehearsal", docFile), w.raw) {
+		return fmt.Errorf("result: %s does not match the current document; remove %s and %s and repeat rehearse", quote(w.path("rehearsal", docFile)), quote(w.path("rehearsal")), quote(w.path("rehearsal-result.txt")))
+	}
 	if w.result != "" {
 		if !exists {
 			return fmt.Errorf("not_rehearsed: run rehearse for %s first", w.tag)

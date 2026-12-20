@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -33,12 +34,12 @@ func TestFolderRepairs(t *testing.T) {
 				for _, extra := range []string{".DS_Store", "signer's $output"} {
 					path := g.path(row.folder, extra)
 					must(t, write(path, []byte("extra")))
-					g.refuse(row.code, g.step(0), "remove only "+quote(path)+", then retry")
-					must(t, os.Remove(path))
+					g.refuse(row.code, g.step(0), "move only "+quote(path)+" out of this folder, then retry")
+					moveAside(t, path)
 					if empty {
 						// An empty signed/ is itself incomplete.
 						g.refuse("signature", g.step(0), quote(g.path("signed", delegationFile)), "missing")
-						must(t, os.Remove(g.path("signed")))
+						moveAside(t, g.path("signed"))
 						g.advance(0, 0)
 						return
 					}
@@ -48,10 +49,15 @@ func TestFolderRepairs(t *testing.T) {
 				data := load(t, path)
 				must(t, os.Remove(path))
 				got := g.refuse(row.code, g.step(0), quote(path), "missing")
-				if row.folder == "files" {
-					containsAll(t, got, "remove "+quote(g.path("files")), "repeat prepare")
-					must(t, os.RemoveAll(g.path("files")))
-				} else {
+				switch row.folder {
+				case "files":
+					containsAll(t, got, "move "+quote(g.path("files")), "repeat prepare")
+					moveAside(t, g.path("files"))
+				case "signed":
+					containsAll(t, got, "move "+quote(g.path("signed")), "finish --signature")
+					moveAside(t, g.path("signed"))
+					g.invoke("", "finish", "--signature", filepath.Join(g.dir, "signature"))
+				default:
 					containsAll(t, got, "restore the original")
 					must(t, write(path, data))
 				}
@@ -119,9 +125,8 @@ func TestReleaseRepairs(t *testing.T) {
 	f.advance(0, 0)
 	delete(f.release, docFile+sig)
 	f.release[docFile] = []byte("garbage")
-	f.refuse("release_changed", f.step(0), "remove only "+quote(docFile)+" from the release by hand, then remove "+quote(f.path()))
+	f.refuse("release_changed", f.step(0), "remove only "+quote(docFile)+" from the release by hand and retry")
 	delete(f.release, docFile)
-	must(t, os.RemoveAll(f.path()))
 	f.advance(0, 0)
 }
 
@@ -143,18 +148,15 @@ func TestCopyOrRelease(t *testing.T) {
 			case "published":
 				g.advance(3, 4)
 			}
-			restart := "use a new release"
-			if strings.HasPrefix(state, "unsigned") {
-				restart = "remove " + quote(g.path()) + " by hand and begin again"
-			}
+			step := "move " + quote(g.path("files")) + " out of " + quote(g.path()) + " and repeat prepare"
 			for _, name := range []string{checks, names[6]} {
 				path := g.path("files", name)
 				must(t, os.WriteFile(path, []byte("damage"), 0600))
-				got := g.refuse("release_changed", g.step(0), quote(path), "if only the local copy is damaged, remove "+quote(g.path("files"))+" by hand and repeat prepare", "if the release changed, "+restart)
+				got := g.refuse("release_changed", g.step(0), quote(path), step)
 				if strings.Contains(got, "remove only") {
 					t.Fatal("advised deleting a reproducible release document")
 				}
-				must(t, os.RemoveAll(g.path("files")))
+				moveAside(t, g.path("files"))
 				g.advance(0, 0)
 				if !matches(path, g.release[name]) {
 					t.Fatal("did not repair local copy")
@@ -173,16 +175,9 @@ func TestCopyOrRelease(t *testing.T) {
 				g.advance(0, 0)
 			}
 			g.release[checks] = []byte("changed release")
-			g.refuse("release_changed", g.step(0), restart)
-			if strings.HasPrefix(state, "unsigned") {
-				must(t, os.RemoveAll(g.path()))
-				g.advance(0, 0)
-			} else {
-				// A distinct release starts with its own assets and work directory.
-				next := fixtureFor(t, 0)
-				next.release[checks] = g.release[checks]
-				next.advance(0, 0)
-			}
+			g.refuse("release_changed", g.step(0), step)
+			moveAside(t, g.path("files"))
+			g.advance(0, 0)
 		})
 	}
 }
@@ -202,10 +197,16 @@ func TestPreserveOriginals(t *testing.T) {
 
 	path := f.path("signed", docFile)
 	must(t, os.WriteFile(path, []byte("damage"), 0600))
-	got = f.refuse("document", f.step(0), "check "+quote(path)+" and its signature against the originals")
+	got = f.refuse("document", f.step(0), "move "+quote(f.path("signed")), "finish --signature")
 	if strings.Contains(got, "copy "+quote(path)) {
 		t.Fatal("recommended copying a damaged signed document")
 	}
-	must(t, os.WriteFile(path, load(t, f.path("document", docFile)), 0600))
+	moveAside(t, f.path("signed"))
+	f.invoke("", "finish", "--signature", filepath.Join(f.dir, "signature"))
 	f.advance(0, 0)
+}
+
+func moveAside(t *testing.T, path string) {
+	t.Helper()
+	must(t, os.Rename(path, filepath.Join(t.TempDir(), filepath.Base(path))))
 }

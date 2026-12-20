@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
@@ -12,14 +13,17 @@ import (
 
 const day = 24 * time.Hour
 
-// A release asset name alone proves nothing. Check the two downloads
-// against this listing and use only the authority supplied by the owner.
-func (w *owner) checkReleaseSignature() error {
+// Only a verified signature on a parsed document carries a key ID.
+// A later policy refusal does not make that signature disposable.
+func (w *owner) checkReleaseSignature(conflict bool) error {
 	envelope, present := w.assets[docFile+sig]
-	if w.signed || !present || w.verifiedRelease != nil {
+	if !present || w.signed && !conflict {
 		return nil
 	}
-	invalid := fmt.Errorf("release_changed: %s is not a signature of this release owner over the document on the release; remove it from the release by hand, then retry", quote(docFile+sig))
+	var invalid error
+	if !conflict { // A conflict has its own refusal even when the pair is unusable.
+		invalid = fmt.Errorf("release_changed: %s is not signed by a key in the supplied delegation; %s", quote(docFile+sig), unpublished(docFile+sig, "supply the inputs it was made with"))
+	}
 	doc, ok := w.assets[docFile]
 	if !ok || doc.Size > trust.MaxComponentSetBytes || envelope.Size > trust.MaxEnvelopeBytes {
 		return invalid
@@ -37,15 +41,23 @@ func (w *owner) checkReleaseSignature() error {
 		return err
 	}
 	out := v.VerifyComponentSet(raw, signature)
-	if out.Reason == trust.ReasonNotYetValid && out.KeyID == w.chain.signer.KeyID {
+	switch {
+	case out.KeyID == "":
+		return invalid
+	case out.KeyID != w.chain.signer.KeyID:
+		return fmt.Errorf("release_changed: %s is a signature by key ID %s; supply the matching --release-key", quote(docFile+sig), out.KeyID)
+	case out.Accepted:
+		w.verifiedRelease = raw
+		return nil
+	case out.Reason == trust.ReasonNotYetValid:
 		set, _ := trust.ParseComponentSet(raw)
 		return w.futureIssue(set.IssuedAt)
+	case out.Reason == trust.ReasonExpired:
+		set, _ := trust.ParseComponentSet(raw)
+		return fmt.Errorf("release_changed: %s on the release expired at %s; leave it there and use a new release for a new set", quote(docFile), set.ExpiresAt)
+	default:
+		return fmt.Errorf("release_changed: %s is a genuine signature by key ID %s (%s); leave it there and supply the inputs it was made with", quote(docFile+sig), out.KeyID, out.Reason)
 	}
-	if !out.Accepted || out.KeyID != w.chain.signer.KeyID {
-		return invalid
-	}
-	w.verifiedRelease = raw
-	return nil
 }
 
 func (w *owner) downloadOne(name string, limit int64) ([]byte, error) {
@@ -61,10 +73,6 @@ func (w *owner) downloadOne(name string, limit int64) ([]byte, error) {
 }
 
 func (w *owner) restart(problem string, removeDocument bool) error {
-	// Comparisons can fail before dates has checked the signature.
-	if err := w.checkReleaseSignature(); err != nil {
-		return err
-	}
 	if w.signed || w.verifiedRelease != nil {
 		return fmt.Errorf("%suse a new release", problem)
 	}
@@ -107,6 +115,10 @@ func (w *owner) prepare() error {
 			for _, name := range names {
 				data, err := read(filepath.Join(tmp, name), maxOutput)
 				if err != nil || !matches(filepath.Join(w.inputs, name), data) {
+					if src := w.inputPaths()[name]; src != "" {
+						dst := quote(filepath.Join(w.inputs, name))
+						return fmt.Errorf("folder_differs: %s and %s differ; if the supplied file is the original, copy it to %s and retry; otherwise supply the original", dst, quote(src), dst)
+					}
 					return fmt.Errorf("folder_differs: supply the original %s for %s", name, w.tag)
 				}
 			}
@@ -151,6 +163,11 @@ func (w *owner) prepare() error {
 		if err = w.download(tmp, w.files); err != nil {
 			return err
 		}
+		for name, digest := range archiveDigests(w.doc) {
+			if !strings.EqualFold(w.assets[name].Digest, "sha256:"+digest) {
+				return changedArchive(name)
+			}
+		}
 		if err = w.evidence(tmp); err != nil {
 			return err
 		}
@@ -158,7 +175,11 @@ func (w *owner) prepare() error {
 			return err
 		}
 	}
-	return w.buildDocument(original, issued, expires)
+	err = w.buildDocument(original, issued, expires)
+	if err == nil && w.signed && w.signedRaw == nil {
+		return w.damagedSigned()
+	}
+	return err
 }
 
 func (w *owner) original() ([]byte, error) {
@@ -175,8 +196,20 @@ func (w *owner) original() ([]byte, error) {
 	if w.action != "prepare" {
 		return nil, fmt.Errorf("not_prepared: run prepare to create document/ for %s", w.tag)
 	}
+	if w.signedRaw != nil {
+		return w.signedRaw, nil
+	}
 	a, found := w.assets[docFile]
 	if !found {
+		if w.signed {
+			// Recover the original dates for a second assembly, never authority.
+			check := *w
+			check.raw, _ = read(w.path("rehearsal", docFile), trust.MaxComponentSetBytes)
+			root, err := public(w.path("rehearsal", rootFile), testLabel)
+			if err == nil && check.verifySet(w.path("rehearsal"), root, true) == nil {
+				return check.raw, nil
+			}
+		}
 		return nil, nil
 	}
 	if a.Size > trust.MaxComponentSetBytes {
@@ -194,7 +227,7 @@ func (w *owner) futureIssue(issue string) error {
 }
 
 func (w *owner) dates() ([]byte, string, string, error) {
-	if err := w.checkReleaseSignature(); err != nil {
+	if err := w.checkReleaseSignature(false); err != nil {
 		return nil, "", "", err
 	}
 	raw, err := w.original()
@@ -202,13 +235,12 @@ func (w *owner) dates() ([]byte, string, string, error) {
 		return nil, "", "", err
 	}
 	issue := w.now
-	var doc trust.ComponentSet
 	if raw != nil {
-		doc, err = trust.ParseComponentSet(raw)
+		w.doc, err = trust.ParseComponentSet(raw)
 		if err != nil {
 			return nil, "", "", w.restart("document: invalid "+quote(docFile)+"; ", true)
 		}
-		issue, _ = time.Parse(time.RFC3339, doc.IssuedAt)
+		issue, _ = time.Parse(time.RFC3339, w.doc.IssuedAt)
 	}
 	end := issue.Add(180 * day)
 	earliest := docFile
@@ -219,12 +251,12 @@ func (w *owner) dates() ([]byte, string, string, error) {
 	}
 	expires := end.Format(time.RFC3339)
 	if issue.After(w.now) {
-		return nil, "", "", w.futureIssue(doc.IssuedAt)
+		return nil, "", "", w.futureIssue(w.doc.IssuedAt)
 	}
-	if raw != nil && doc.ExpiresAt != expires {
+	if raw != nil && w.doc.ExpiresAt != expires {
 		return nil, "", "", w.restart("document: cannot reproduce the expiry time of "+quote(docFile)+"; ", true)
 	}
-	if w.fromRelease {
+	if w.fromRelease && w.verifiedRelease == nil && !w.signed {
 		_, _ = fmt.Fprintf(w.out, "The issue and expiry times come from %s on the release. If you did not publish it, remove that file from the release and %s by hand and begin again.\n", quote(docFile), quote(w.work))
 	}
 	for i, r := range w.chain.rotations {

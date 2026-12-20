@@ -433,17 +433,24 @@ check the printed key ID.
    Repeat the Linux check with the published copy and use `finish --result`
    to confirm completion.
 
-After a stop, retry the same command unless the tool has already accepted
-the signature. In that case, continue with the `finish --publish` command
-it prints. It rechecks the release and skips matching uploads. Investigate
-unfinished assets before removing just the interrupted upload. Use a fresh
-copy for each Linux check.
+To start over, remove the tag directory only if you have neither signed
+the document nor published it. After signing, keep the directory and the
+raw signature. Once the document is on the release, keep the directory
+even if the signature upload stopped.
 
-If the directory was lost after publication, `prepare` with the original
-inputs reproduces the published document using its issue and expiry times.
-Check that you published that document before signing. Follow the tool's
-repair instructions for a damaged local copy. Changing signed bytes
-requires a new release.
+After a stop, follow the repair instructions and retry. If the tool has
+already accepted the signature, continue with the `finish --publish`
+command it prints. It rechecks the release and skips matching uploads.
+Investigate unfinished assets before removing just the interrupted upload.
+Move stray files and damaged copies aside so you can recover the originals.
+Use a fresh copy for each Linux check.
+
+If `document/` is lost, run `prepare` with the original inputs. It reproduces
+the document with the issue and expiry times from the verified signed copy
+or, if the directory was lost after publication, from the release. Check
+that you published that document before signing. If a published archive
+changed, restore the original on the release or use a new release. Changing
+signed bytes requires a new release.
 
 ## Closed outcome reasons
 

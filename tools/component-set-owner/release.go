@@ -35,17 +35,16 @@ type asset struct {
 	State  string `json:"state"`
 }
 
-func (a asset) matches(path string) (bool, error) {
-	size, digest, err := measure(path)
-	return size == a.Size && strings.EqualFold("sha256:"+digest, a.Digest), err
+func (a asset) matches(size int64, digest string) bool {
+	return size == a.Size && strings.EqualFold("sha256:"+digest, a.Digest)
 }
 
 func (a asset) compare(path string) error {
-	match, err := a.matches(path)
+	size, digest, err := measure(path)
 	if err != nil {
 		return err
 	}
-	if !match {
+	if !a.matches(size, digest) {
 		return fmt.Errorf("release_changed: %s differs from the release; check the release and retry", quote(knownPath(path)))
 	}
 	return nil
@@ -156,7 +155,7 @@ func (w *owner) required() error {
 	auth := authorityFiles(len(w.chain.rotations))
 	for name := range w.assets {
 		if strings.HasPrefix(name, "root-rotation-") && !slices.Contains(auth, name) {
-			return fmt.Errorf("release_changed: unexpected %s on the release; check the root history and supply the matching rotations", quote(name))
+			return fmt.Errorf("release_changed: unexpected %s on the release; %s", quote(name), unpublished(name, "supply the matching rotations"))
 		}
 	}
 	return nil
@@ -166,103 +165,179 @@ func missingRelease(name string) error {
 	return fmt.Errorf("release_incomplete: %s is missing from the release; restore the original file there and retry", quote(name))
 }
 
-func (w *owner) repairFiles(string) string {
-	return "remove " + quote(w.path("files")) + " by hand and repeat prepare"
+func unpublished(name, published string) string {
+	return "if you did not publish it, remove only " + quote(name) + " from the release by hand and retry; if you did, " + published
+}
+
+func (w *owner) move(dir string) string {
+	return "move " + quote(w.path(dir)) + " out of " + quote(w.work)
+}
+
+func (w *owner) repairFiles(string) string { return w.move("files") + " and repeat prepare" }
+
+func archiveDigests(doc trust.ComponentSet) map[string]string {
+	digests := make(map[string]string)
+	for _, platform := range doc.Platforms {
+		if platform.OS == "linux" && platform.Arch == "amd64" {
+			for _, c := range platform.Components {
+				digests[c.Archive.Name] = c.Archive.SHA256
+			}
+		}
+	}
+	return digests
+}
+
+func changedArchive(original string) error {
+	return fmt.Errorf("release_changed: %s on the release differs from %s; put the original %s back on the release by hand and retry, or use a new release", quote(filepath.Base(original)), quote(docFile), quote(original))
 }
 
 func (w *owner) restoreDocument(name string) string {
-	if w.signed && name == docFile {
-		// Either copy could be damaged. Authenticate the proposed source
-		// before telling the owner to overwrite the other one.
-		source := w.path("signed", docFile)
-		check := *w
-		raw, err := read(source, trust.MaxComponentSetBytes)
-		check.raw = raw
-		if err != nil || check.verifySet(w.path("signed"), w.chain.root, false) != nil {
-			return "check " + quote(source) + " and its signature against the originals before restoring either copy"
-		}
-		return "copy " + quote(source) + " back to " + quote(w.path("document", docFile)) + " and retry"
+	if w.signedRaw != nil && name == docFile {
+		return "copy " + quote(w.path("signed", docFile)) + " back to " + quote(w.path("document", docFile)) + " and retry"
 	}
 	return restore(name)
 }
 
+func (w *owner) repairSigned(name string) string {
+	return w.repairCopy(w.path("signed", name))
+}
+
+func (w *owner) repairCopy(path string) string {
+	if _, ok := w.assets[filepath.Base(path)]; ok && w.verifiedRelease != nil {
+		return "restore " + quote(path) + " from the file of that name on the release and retry"
+	}
+	return w.reassemble()
+}
+
+func (w *owner) reassemble() string {
+	return w.move("signed") + " and give the same signature again with finish --signature"
+}
+
+func (w *owner) damagedSigned() error {
+	return fmt.Errorf("signature: %s does not verify; %s", quote(w.path("signed")), w.reassemble())
+}
+
 func (w *owner) compareLocal() error {
-	for _, part := range []struct {
-		dir   string
-		names []string
-	}{
-		{w.inputs, authorityFiles(len(w.chain.rotations))},
-		{w.path("files"), w.files},
-		{w.path("document"), []string{docFile}},
-		{w.path("signed"), w.uploads()},
-	} {
-		exists, err := directory(part.dir)
-		if err != nil {
+	if _, err := directory(w.inputs); err != nil {
+		return err
+	}
+	if err := w.compareFolder(w.inputs, authorityFiles(len(w.chain.rotations))); err != nil {
+		return err
+	}
+	document, err := directory(w.path("document"))
+	if err != nil {
+		return err
+	}
+	if files, err := directory(w.path("files")); err != nil {
+		return err
+	} else if files {
+		if err = checkNames(w.path("files"), "release_changed", w.files, w.repairFiles); err != nil {
 			return err
 		}
-		if !exists {
-			continue
-		}
-		switch part.dir {
-		case w.path("files"):
-			err = checkNames(part.dir, "release_changed", w.files, w.repairFiles)
-		case w.path("document"):
-			err = checkNames(part.dir, "document", []string{docFile, docFile + ".info.json"}, w.restoreDocument)
-		case w.path("signed"):
-			err = checkNames(part.dir, "signature", w.uploads(), restore)
-		}
-		if err != nil {
+		if err = w.compareFolder(w.path("files"), w.files); err != nil {
 			return err
 		}
-		for _, name := range part.names {
-			a, ok := w.assets[name]
-			if !ok {
-				continue
-			}
-			path := filepath.Join(part.dir, name)
-			match, err := a.matches(path)
+	}
+	w.signedRaw = nil
+	check := *w
+	if w.signed {
+		check.raw, _ = read(w.path("signed", docFile), trust.MaxComponentSetBytes)
+		if check.validSigned() {
+			w.signedRaw = check.raw
+		} else if err = w.checkReleaseSignature(true); err != nil {
+			return err
+		} else if !document && w.action == "prepare" && w.verifiedRelease == nil {
+			return nil // Rebuild document/ before asking for the signature again.
+		}
+		if err = checkNames(w.path("signed"), "signature", w.uploads(), w.repairSigned); err != nil {
+			return err
+		}
+	}
+	if document {
+		if err = checkNames(w.path("document"), "document", []string{docFile, docFile + ".info.json"}, w.restoreDocument); err != nil {
+			return err
+		}
+		if err = w.compareFolder(w.path("document"), []string{docFile}); err != nil {
+			return err
+		}
+	}
+	if !w.signed {
+		return nil
+	}
+	if err = w.compareFolder(w.path("signed"), w.uploads()); err != nil {
+		return err
+	}
+	if path := w.path("document", docFile); document && check.raw != nil && !matches(path, check.raw) {
+		step := w.reassemble()
+		if w.signedRaw != nil {
+			step = w.restoreDocument(docFile)
+		}
+		return fmt.Errorf("document: %s differs from the signed copy; %s", quote(path), step)
+	}
+	if w.signedRaw == nil {
+		return w.damagedSigned()
+	}
+	return nil
+}
+
+func (w *owner) compareFolder(dir string, names []string) error {
+	for _, name := range names {
+		if a, ok := w.assets[name]; ok {
+			path := filepath.Join(dir, name)
+			size, digest, err := measure(path)
 			if err != nil {
 				return err
 			}
-			if !match {
-				return w.difference(a, part.dir, path)
+			if !a.matches(size, digest) {
+				return w.difference(a, dir, path, digest)
 			}
-		}
-	}
-	if w.signed && regular(w.path("document", docFile), 1<<31) {
-		signed, err := read(w.path("signed", docFile), trust.MaxComponentSetBytes)
-		if err != nil {
-			return err
-		}
-		if !matches(w.path("document", docFile), signed) {
-			return fmt.Errorf("document: %s differs from the signed copy; %s", quote(w.path("document", docFile)), w.restoreDocument(docFile))
 		}
 	}
 	return nil
 }
 
-func (w *owner) difference(a asset, dir, path string) error {
+func (w *owner) difference(a asset, dir, path, local string) error {
 	problem := "release_changed: " + quote(knownPath(path)) + " differs from the release; "
 	switch dir {
+	case w.inputs:
+		step := "supply the original " + quote(a.Name)
+		if w.inputs == w.path("inputs") {
+			step = "continue in the work folder that published it"
+		}
+		return fmt.Errorf("%s%s", problem, unpublished(a.Name, step))
 	case w.path("files"):
-		problem += "if only the local copy is damaged, " + w.repairFiles(a.Name) + "; if the release changed, "
+		raw, _ := read(w.path("document", docFile), trust.MaxComponentSetBytes)
+		doc, err := trust.ParseComponentSet(raw)
+		if digest := archiveDigests(doc)[a.Name]; err == nil && digest != "" {
+			if strings.EqualFold(a.Digest, "sha256:"+digest) {
+				problem = "release_changed: " + quote(path) + " is damaged; "
+			} else if local == digest {
+				return changedArchive(path)
+			}
+		}
+		return fmt.Errorf("%s%s", problem, w.repairFiles(a.Name))
 	case w.path("document"):
-		if w.signed && a.compare(w.path("signed", docFile)) == nil {
+		if w.signedRaw != nil && a.compare(w.path("signed", docFile)) == nil {
 			return fmt.Errorf("%s%s", problem, w.restoreDocument(docFile))
 		}
-		if _, hasEnvelope := w.assets[docFile+sig]; !w.signed && !hasEnvelope {
-			if a.Size > trust.MaxComponentSetBytes {
-				return w.restart(problem, true)
-			}
-			raw, err := w.downloadOne(docFile, trust.MaxComponentSetBytes)
-			if err != nil {
-				return err
-			}
-			_, err = trust.ParseComponentSet(raw)
-			return w.restart(problem, err != nil)
+	}
+	if !w.signed || w.signedRaw != nil {
+		if err := w.checkReleaseSignature(true); err != nil {
+			return err
 		}
 	}
-	return w.restart(problem, false)
+	switch {
+	case !w.signed && w.verifiedRelease != nil:
+		return fmt.Errorf("%sthe set is already signed and published; move %s away and repeat prepare", problem, quote(w.work))
+	case !w.signed:
+		return fmt.Errorf("%sif another work folder is publishing this release, continue there; otherwise remove only %s from the release by hand and retry", problem, quote(docFile))
+	case w.signedRaw == nil:
+		return fmt.Errorf("%s%s", problem, w.repairCopy(path))
+	case w.verifiedRelease != nil:
+		return fmt.Errorf("%sthe release contains another signed set; use a new release", problem)
+	default:
+		return fmt.Errorf("%s%s", problem, unpublished(a.Name, "use a new release"))
+	}
 }
 
 func (w *owner) limits() error {

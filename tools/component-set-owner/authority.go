@@ -68,6 +68,15 @@ func publicBytes(path, label string, raw []byte) (trust.PublicKey, error) {
 	return trust.PublicKey{}, fmt.Errorf("authority: supply %s as one canonical RSA-3072 %s block", quote(knownPath(path)), label)
 }
 
+func (w *owner) inputPaths() map[string]string {
+	paths := map[string]string{rootFile: w.root, releaseFile: w.release, delegationFile: w.delegation, delegationFile + sig: w.delegation + sig}
+	for i, path := range w.rotations {
+		paths[rotation(i)] = path
+		paths[rotation(i)+sig] = path + sig
+	}
+	return paths
+}
+
 func (w *owner) copyInputs(dst string) error {
 	if len(w.rotations) > maxRotations {
 		return fmt.Errorf("authority: supply at most %d rotations", maxRotations)
@@ -88,12 +97,7 @@ func (w *owner) copyInputs(dst string) error {
 	if err = write(filepath.Join(dst, "commit"), []byte(w.commit)); err != nil {
 		return err
 	}
-	paths := map[string]string{rootFile: w.root, releaseFile: w.release, delegationFile: w.delegation, delegationFile + sig: w.delegation + sig}
-	for i, path := range w.rotations {
-		paths[rotation(i)] = path
-		paths[rotation(i)+sig] = path + sig
-	}
-	for name, path := range paths {
+	for name, path := range w.inputPaths() {
 		data, err := read(path, trust.MaxAuthorityBytes)
 		if err != nil {
 			return fmt.Errorf("authority: check the public input %s and its adjacent envelope (%w)", quote(path), err)

@@ -96,10 +96,15 @@ func TestReleaseSignature(t *testing.T) {
 			case "short-unsigned":
 				delete(f.release, docFile+sig)
 			}
-			if test == "short-unsigned" {
+			switch test {
+			case "short-unsigned":
 				f.refuse("too_short", f.step(0), delegationFile, "90 days")
-			} else {
-				f.refuse("release_changed", f.step(0), quote(docFile+sig), "not a signature of this release owner", "remove it from the release by hand, then retry")
+			case "other-delegate":
+				f.refuse("release_changed", f.step(0), f.pub(2).KeyID, "supply the matching --release-key")
+			case "wrong-sequence":
+				f.refuse("release_changed", f.step(0), f.pub(3).KeyID, string(trust.ReasonSequence), "leave it there")
+			default:
+				f.refuse("release_changed", f.step(0), quote(docFile+sig), "not signed by a key in the supplied delegation", "remove only "+quote(docFile+sig)+" from the release by hand and retry", "supply the inputs")
 			}
 			if _, err := os.Lstat(f.path("signed")); !os.IsNotExist(err) || len(f.uploads) != 0 {
 				t.Fatal("unexpected signature or upload")
@@ -122,7 +127,7 @@ func TestSignatureAtEveryStep(t *testing.T) {
 	f.release[docFile] = load(t, f.path("document", docFile))
 	f.release[docFile+sig] = []byte("garbage")
 	for _, step := range []int{0, 1, 2, 3} {
-		f.refuse("release_changed", f.step(step), quote(docFile+sig), "not a signature")
+		f.refuse("release_changed", f.step(step), quote(docFile+sig), "not signed by a key in the supplied delegation")
 	}
 	delete(f.release, docFile+sig)
 	f.advance(3, 3)

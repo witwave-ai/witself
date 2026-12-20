@@ -168,7 +168,7 @@ func checkNames(dir, code string, names []string, recovery func(string) string) 
 	seen := make(map[string]bool)
 	for _, e := range entries {
 		if !slices.Contains(names, e.Name()) {
-			return fmt.Errorf("%s: remove only %s, then retry", code, quote(filepath.Join(dir, e.Name())))
+			return fmt.Errorf("%s: move only %s out of this folder, then retry", code, quote(filepath.Join(dir, e.Name())))
 		}
 		seen[e.Name()] = e.Type().IsRegular()
 	}

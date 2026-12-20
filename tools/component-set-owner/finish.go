@@ -14,6 +14,14 @@ func (w *owner) finish() error {
 	if err != nil {
 		return err
 	}
+	if signed {
+		if err = checkNames(w.path("signed"), "signature", w.uploads(), w.repairSigned); err != nil {
+			return err
+		}
+		if !w.validSigned() {
+			return w.damagedSigned()
+		}
+	}
 	if w.signature != "" {
 		if signed {
 			return fmt.Errorf("already_signed: run %s", w.publishCommand())
@@ -31,18 +39,6 @@ func (w *owner) finish() error {
 	}
 	if !signed {
 		return fmt.Errorf("not_signed: run finish --signature for %s first", w.tag)
-	}
-	if err = checkNames(w.path("signed"), "signature", w.uploads(), restore); err != nil {
-		return err
-	}
-	for _, name := range authorityFiles(len(w.chain.rotations)) {
-		b, err := read(filepath.Join(w.inputs, name), trust.MaxAuthorityBytes)
-		if err != nil || !matches(w.path("signed", name), b) {
-			return fmt.Errorf("signature: restore the original %s before publishing", quote(w.path("signed", name)))
-		}
-	}
-	if err = w.verifySet(w.path("signed"), w.chain.root, false); err != nil {
-		return fmt.Errorf("signature: %w", err)
 	}
 	if w.result != "" {
 		if err = w.complete(); err != nil {
@@ -70,6 +66,16 @@ func (w *owner) finish() error {
 	return nil
 }
 
+func (w *owner) validSigned() bool {
+	for _, name := range authorityFiles(len(w.chain.rotations)) {
+		b, err := read(filepath.Join(w.inputs, name), trust.MaxAuthorityBytes)
+		if err != nil || !matches(w.path("signed", name), b) {
+			return false
+		}
+	}
+	return w.verifySet(w.path("signed"), w.chain.root, false) == nil
+}
+
 func (w *owner) confirmation() string { return w.tag + ":" + sum(w.raw) }
 
 func (w *owner) publishCommand() string {
@@ -88,7 +94,7 @@ func (w *owner) readSignature() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("signature: %w", fileError(w.signature, err))
 	}
-	if info.Size() != 384 {
+	if info.Mode().IsRegular() && info.Size() != 384 {
 		return nil, fmt.Errorf("signature: %s is %d bytes; supply exactly 384 raw bytes", quote(w.signature), info.Size())
 	}
 	b, err := read(w.signature, 384)
