@@ -300,11 +300,11 @@ func (w *owner) difference(a asset, dir, path, local string) error {
 	problem := "release_changed: " + quote(knownPath(path)) + " differs from the release; "
 	switch dir {
 	case w.inputs:
-		step := "supply the original " + quote(a.Name)
 		if w.inputs == w.path("inputs") {
-			step = "continue in the work folder that published it"
+			// finish --publish uploads the original of this folder again.
+			return fmt.Errorf("%sif another work folder published it, continue there; otherwise remove only %s from the release by hand and retry", problem, quote(a.Name))
 		}
-		return fmt.Errorf("%s%s", problem, unpublished(a.Name, step))
+		return fmt.Errorf("%s%s", problem, unpublished(a.Name, "supply the original "+quote(a.Name)))
 	case w.path("files"):
 		raw, _ := read(w.path("document", docFile), trust.MaxComponentSetBytes)
 		doc, err := trust.ParseComponentSet(raw)

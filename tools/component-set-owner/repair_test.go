@@ -102,14 +102,14 @@ func TestReleaseRepairs(t *testing.T) {
 				g.advance(0, 0)
 				must(t, os.WriteFile(g.path("document", docFile), []byte("garbage"), 0600))
 			}
-			got := g.refuse(code, g.step(0), "remove "+quote(g.path())+" by hand and begin again")
+			got := g.refuse(code, g.step(0), "move "+quote(g.path())+" away and begin again")
 			if test != "local" {
-				containsAll(t, got, "remove only "+quote(docFile)+" from the release by hand, then remove")
+				containsAll(t, got, "remove only "+quote(docFile)+" from the release by hand, then move")
 				delete(g.release, docFile)
 			} else if strings.Contains(got, "from the release") {
 				t.Fatal("told to delete an absent release document")
 			}
-			must(t, os.RemoveAll(g.path()))
+			moveAside(t, g.path())
 			g.advance(0, 0)
 		})
 	}

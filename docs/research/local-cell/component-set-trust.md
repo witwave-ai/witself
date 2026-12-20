@@ -433,8 +433,8 @@ check the printed key ID.
    Repeat the Linux check with the published copy and use `finish --result`
    to confirm completion.
 
-To start over, remove the tag directory only if you have neither signed
-the document nor published it. After signing, keep the directory and the
+To start over, move the tag directory away, and only if you have neither
+signed the document nor published it. After signing, keep the directory and the
 raw signature. Once the document is on the release, keep the directory
 even if the signature upload stopped.
 

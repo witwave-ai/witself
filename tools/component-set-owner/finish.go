@@ -36,6 +36,9 @@ func (w *owner) finish() error {
 		if !exists {
 			return fmt.Errorf("not_published: run finish --publish for %s first", w.tag)
 		}
+		if err = w.checkFolder("published", "finish --publish "+w.confirmation()); err != nil {
+			return err
+		}
 	}
 	if !signed {
 		return fmt.Errorf("not_signed: run finish --signature for %s first", w.tag)
@@ -211,8 +214,11 @@ func (w *owner) upload() error {
 
 func (w *owner) published() error {
 	exists, err := directory(w.path("published"))
-	if err != nil || exists {
+	if err != nil {
 		return err
+	}
+	if exists {
+		return w.checkFolder("published", "finish --publish "+w.confirmation())
 	}
 	tmp, err := w.scratch()
 	if err != nil {

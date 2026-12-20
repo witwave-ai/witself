@@ -25,6 +25,9 @@ func (w *owner) checkReleaseSignature(conflict bool) error {
 		invalid = fmt.Errorf("release_changed: %s is not signed by a key in the supplied delegation; %s", quote(docFile+sig), unpublished(docFile+sig, "supply the inputs it was made with"))
 	}
 	doc, ok := w.assets[docFile]
+	if !ok && !conflict {
+		return fmt.Errorf("release_changed: %s is on the release without %s; put the original %s back on the release by hand and retry; if you did not publish the signature, remove only %s from the release by hand and retry", quote(docFile+sig), quote(docFile), quote(docFile), quote(docFile+sig))
+	}
 	if !ok || doc.Size > trust.MaxComponentSetBytes || envelope.Size > trust.MaxEnvelopeBytes {
 		return invalid
 	}
@@ -79,7 +82,8 @@ func (w *owner) restart(problem string, removeDocument bool) error {
 	if _, exists := w.assets[docFile]; exists && removeDocument {
 		problem += "remove only " + quote(docFile) + " from the release by hand, then "
 	}
-	return fmt.Errorf("%sremove %s by hand and begin again", problem, quote(w.work))
+	// The raw signature may be kept in this folder. Never advise to delete it.
+	return fmt.Errorf("%smove %s away and begin again", problem, quote(w.work))
 }
 
 func (w *owner) prepare() error {
@@ -257,7 +261,7 @@ func (w *owner) dates() ([]byte, string, string, error) {
 		return nil, "", "", w.restart("document: cannot reproduce the expiry time of "+quote(docFile)+"; ", true)
 	}
 	if w.fromRelease && w.verifiedRelease == nil && !w.signed {
-		_, _ = fmt.Fprintf(w.out, "The issue and expiry times come from %s on the release. If you did not publish it, remove that file from the release and %s by hand and begin again.\n", quote(docFile), quote(w.work))
+		_, _ = fmt.Fprintf(w.out, "The issue and expiry times come from %s on the release. If you did not publish it, remove that file from the release by hand, move %s away and begin again.\n", quote(docFile), quote(w.work))
 	}
 	for i, r := range w.chain.rotations {
 		expiry, _ := time.Parse(time.RFC3339, r.ExpiresAt)
@@ -316,10 +320,19 @@ func (w *owner) buildDocument(original []byte, issued, expires string) error {
 	return nil
 }
 
-// A complete rotation pair can be missing from the arguments on a retry.
-// Do not instruct the owner to remove a member of the original chain.
+// The arguments on a retry can lack a complete rotation pair or have one too
+// many. Do not instruct the owner to remove a member of the original chain, or
+// to restore one that never belonged to it.
 func (w *owner) checkPreparedInputs(names []string) error {
 	err := checkNames(w.inputs, "folder_differs", names, restore)
+	if n := len(w.rotations); err != nil && n > 0 {
+		last := filepath.Join(w.inputs, rotation(n-1))
+		_, file := os.Lstat(last)
+		_, envelope := os.Lstat(last + sig)
+		if os.IsNotExist(file) && os.IsNotExist(envelope) {
+			return fmt.Errorf("folder_differs: %s and its envelope are not in inputs; supply only the original --rotation arguments and retry", quote(last))
+		}
+	}
 	if err != nil && len(w.rotations) < maxRotations {
 		next := filepath.Join(w.inputs, rotation(len(w.rotations)))
 		if regular(next, trust.MaxAuthorityBytes) && regular(next+sig, trust.MaxEnvelopeBytes) {

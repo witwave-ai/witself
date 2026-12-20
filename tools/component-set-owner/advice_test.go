@@ -130,6 +130,7 @@ func TestAdviceLeadsOut(t *testing.T) {
 	const (
 		envelope    = docFile + sig
 		invalid     = "release_changed: 'component-set.json.sig.json' is not signed by a key in the supplied delegation; if you did not publish it, remove only 'component-set.json.sig.json' from the release by hand and retry; if you did, supply the inputs it was made with"
+		alone       = "release_changed: 'component-set.json.sig.json' is on the release without 'component-set.json'; put the original 'component-set.json' back on the release by hand and retry; if you did not publish the signature, remove only 'component-set.json.sig.json' from the release by hand and retry"
 		files       = "move 'D/T/files' out of 'D/T' and repeat prepare"
 		archive     = "release_changed: 'D/T/files/postgresql-16.17-linux-amd64.zip' "
 		changed     = "release_changed: 'postgresql-16.17-linux-amd64.zip' on the release differs from 'component-set.json'; put the original "
@@ -188,9 +189,19 @@ func TestAdviceLeadsOut(t *testing.T) {
 		}},
 		{"stray-envelope", fresh, func(a *advice) {
 			a.release[envelope] = bad
-			a.command(0, invalid)
+			a.command(0, alone)
 			a.removeAsset(envelope)
 			a.command(0, "")
+		}},
+		{"lost-document", published, func(a *advice) {
+			document := a.release[docFile]
+			a.removeAsset(docFile)
+			a.move(a.path("signed"))
+			a.command(0, alone)
+			a.release[docFile] = document
+			a.command(0, "")
+			a.command(3, "")
+			a.command(4, "")
 		}},
 		{"oversize-envelope", fresh, func(a *advice) {
 			a.publishAt(epoch, -1)
@@ -204,7 +215,7 @@ func TestAdviceLeadsOut(t *testing.T) {
 			a.release[envelope] = bad
 			a.command(0, invalid)
 			a.removeAsset(envelope)
-			a.command(0, "too_large: 'component-set.json' on "+testTag+" exceeds the size limit; remove only 'component-set.json' from the release by hand, then remove 'D/T' by hand and begin again")
+			a.command(0, "too_large: 'component-set.json' on "+testTag+" exceeds the size limit; remove only 'component-set.json' from the release by hand, then move 'D/T' away and begin again")
 			a.removeAsset(docFile)
 			must(a.t, os.Remove(a.path()))
 			a.command(0, "")
@@ -222,7 +233,7 @@ func TestAdviceLeadsOut(t *testing.T) {
 		{"prepared-input", ready, func(a *advice) {
 			a.release[delegationFile+sig] = bad
 			a.publishAt(epoch, 3)
-			a.command(1, "release_changed: 'D/T/inputs/delegation.json.sig.json' differs from the release; if you did not publish it, remove only 'delegation.json.sig.json' from the release by hand and retry; if you did, continue in the work folder that published it")
+			a.command(1, "release_changed: 'D/T/inputs/delegation.json.sig.json' differs from the release; if another work folder published it, continue there; otherwise remove only 'delegation.json.sig.json' from the release by hand and retry")
 			a.removeAsset(delegationFile + sig)
 			a.command(1, "")
 		}},
@@ -239,13 +250,21 @@ func TestAdviceLeadsOut(t *testing.T) {
 			publisher.doc.DelegationSequence++
 			publisher.advance(0, 4)
 			a.release = publisher.release
-			a.command(0, "release_changed: 'D/T/inputs/delegation.json' differs from the release; if you did not publish it, remove only 'delegation.json' from the release by hand and retry; if you did, continue in the work folder that published it")
+			a.command(0, "release_changed: 'D/T/inputs/delegation.json' differs from the release; if another work folder published it, continue there; otherwise remove only 'delegation.json' from the release by hand and retry")
 			publisher.command(4, "")
 		}},
 		{"rotation", ready, func(a *advice) {
 			a.release[rotation(0)] = bad
 			a.command(0, "release_changed: unexpected 'root-rotation-1.json' on the release; if you did not publish it, remove only 'root-rotation-1.json' from the release by hand and retry; if you did, supply the matching rotations")
 			a.removeAsset(rotation(0))
+			a.command(0, "")
+		}},
+		{"extra-rotation", ready, func(a *advice) {
+			_, err := a.execute(a.args("prepare", "--rotation", filepath.Join(a.source, delegationFile)))
+			want := "folder_differs: " + quote(a.path("inputs", rotation(0))) + " and its envelope are not in inputs; supply only the original --rotation arguments and retry"
+			if err == nil || err.Error() != want {
+				a.t.Fatal("an extra rotation was not named as one")
+			}
 			a.command(0, "")
 		}},
 		{"local-original", signed, func(a *advice) {
@@ -360,6 +379,54 @@ func TestAdviceLeadsOut(t *testing.T) {
 			a.command(3, invalid)
 			a.removeAsset(envelope)
 			a.command(3, "")
+		}},
+		{"damaged-release", published, func(a *advice) {
+			a.release[delegationFile] = bad
+			a.command(4, "release_changed: 'D/T/inputs/delegation.json' differs from the release; if another work folder published it, continue there; otherwise remove only 'delegation.json' from the release by hand and retry")
+			a.removeAsset(delegationFile)
+			a.command(4, "")
+			if !matches(a.path("inputs", delegationFile), a.release[delegationFile]) {
+				a.t.Fatal("did not upload the original again")
+			}
+		}},
+		{"linked-document", signed, func(a *advice) {
+			path, raw := a.path("document", docFile), filepath.Join(a.dir, "signature")
+			must(a.t, os.Remove(path))
+			must(a.t, os.Symlink(raw, path))
+			a.command(0, "document: move only 'D/T/document/component-set.json' out of this folder, then retry")
+			a.move(path)
+			a.command(0, "document: 'D/T/document/component-set.json' is missing; copy 'D/T/signed/component-set.json' back to 'D/T/document/component-set.json' and retry")
+			a.copyTo(path, load(a.t, a.path("signed", docFile)))
+			a.command(4, "")
+		}},
+		{"damaged-rehearsal", ready, func(a *advice) {
+			for _, name := range []string{delegationFile, rootFile, installer, "install-check.sh", names[6]} {
+				const damaged = "result: 'D/T/rehearsal' is damaged; move 'D/T/rehearsal' out of 'D/T' and repeat rehearse"
+				a.copyTo(a.path("rehearsal", name), bad)
+				a.command(1, damaged)
+				a.command(2, damaged)
+				a.move(a.path("rehearsal"))
+				a.command(1, "")
+				a.command(2, "result: 'D/T/rehearsal-result.txt' was kept from an earlier check and does not fit; remove it and retry")
+				a.move(a.path("rehearsal-result.txt"))
+				a.command(2, "")
+			}
+			a.command(3, "")
+		}},
+		{"damaged-published", published, func(a *advice) {
+			for _, name := range []string{delegationFile, docFile + sig, rootFile, installer, "install-check.sh", names[6]} {
+				damaged := "result: 'D/T/published' is damaged; move 'D/T/published' out of 'D/T' and repeat finish --publish " + a.step(4)[len(a.step(4))-1]
+				a.copyTo(a.path("published", name), bad)
+				a.command(4, damaged)
+				a.command(5, damaged)
+				a.move(a.path("published"))
+				a.command(4, "")
+			}
+			out, err := a.execute(a.step(5))
+			must(a.t, err)
+			if !strings.Contains(out, "complete: "+testTag) {
+				a.t.Fatal("the new folder did not complete the release")
+			}
 		}},
 		{"damaged-local-only", signed, func(a *advice) {
 			a.copyTo(a.path("signed", docFile), bad)

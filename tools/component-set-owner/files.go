@@ -167,19 +167,16 @@ func checkNames(dir, code string, names []string, recovery func(string) string) 
 	}
 	seen := make(map[string]bool)
 	for _, e := range entries {
-		if !slices.Contains(names, e.Name()) {
+		// A link or a folder in the place of a file must go first. A copy over a
+		// link would change the file that the link points to.
+		if !slices.Contains(names, e.Name()) || !e.Type().IsRegular() {
 			return fmt.Errorf("%s: move only %s out of this folder, then retry", code, quote(filepath.Join(dir, e.Name())))
 		}
-		seen[e.Name()] = e.Type().IsRegular()
+		seen[e.Name()] = true
 	}
 	for _, name := range names {
-		ok, present := seen[name]
-		if !ok {
-			problem := "is missing"
-			if present {
-				problem = "is not a regular file"
-			}
-			return fmt.Errorf("%s: %s %s; %s", code, quote(filepath.Join(dir, name)), problem, recovery(name))
+		if !seen[name] {
+			return fmt.Errorf("%s: %s is missing; %s", code, quote(filepath.Join(dir, name)), recovery(name))
 		}
 	}
 	return nil

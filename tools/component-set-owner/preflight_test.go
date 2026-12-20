@@ -103,6 +103,8 @@ func TestReleaseSignature(t *testing.T) {
 				f.refuse("release_changed", f.step(0), f.pub(2).KeyID, "supply the matching --release-key")
 			case "wrong-sequence":
 				f.refuse("release_changed", f.step(0), f.pub(3).KeyID, string(trust.ReasonSequence), "leave it there")
+			case "alone":
+				f.refuse("release_changed", f.step(0), quote(docFile+sig)+" is on the release without "+quote(docFile), "remove only "+quote(docFile+sig)+" from the release by hand and retry")
 			default:
 				f.refuse("release_changed", f.step(0), quote(docFile+sig), "not signed by a key in the supplied delegation", "remove only "+quote(docFile+sig)+" from the release by hand and retry", "supply the inputs")
 			}
@@ -175,7 +177,7 @@ func TestDateNotices(t *testing.T) {
 	}
 	f.dir = t.TempDir()
 	out := f.invoke("", "prepare")
-	containsAll(t, out, source+" "+quote(docFile), "If you did not publish it", "remove that file from the release and "+quote(f.path()), "begin again")
+	containsAll(t, out, source+" "+quote(docFile), "If you did not publish it", "remove that file from the release by hand, move "+quote(f.path())+" away and begin again")
 	if strings.Contains(f.invoke("", "prepare"), source) {
 		t.Fatal("dates came from the local copy on retry")
 	}

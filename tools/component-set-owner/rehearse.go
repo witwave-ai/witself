@@ -136,6 +136,11 @@ func (w *owner) rehearse() error {
 	if exists && !matches(w.path("rehearsal", docFile), w.raw) {
 		return fmt.Errorf("result: %s does not match the current document; remove %s and %s and repeat rehearse", quote(w.path("rehearsal", docFile)), quote(w.path("rehearsal")), quote(w.path("rehearsal-result.txt")))
 	}
+	if exists {
+		if err = w.checkFolder("rehearsal", "rehearse"); err != nil {
+			return err
+		}
+	}
 	if w.result != "" {
 		if !exists {
 			return fmt.Errorf("not_rehearsed: run rehearse for %s first", w.tag)
@@ -173,6 +178,37 @@ func (w *owner) rehearse() error {
 	return nil
 }
 
+// checkFolder keeps a damaged folder from looking like a wrong result: another
+// copy of the same folder to the Linux host would never help.
+func (w *owner) checkFolder(name, step string) error {
+	root, err := w.folderRoot(name)
+	ok := err == nil && w.verifySet(w.path(name), root, name == "rehearsal") == nil
+	for file, want := range map[string]string{installer: w.path("inputs", installer), w.archives[0]: w.path("files", w.archives[0])} {
+		_, digest, err := measure(w.path(name, file))
+		_, original, originalErr := measure(want)
+		if originalErr != nil {
+			return originalErr
+		}
+		ok = ok && err == nil && digest == original
+	}
+	if !ok || !matches(w.path(name, "install-check.sh"), installCheck) {
+		return fmt.Errorf("result: %s is damaged; %s and repeat %s", quote(w.path(name)), w.move(name), step)
+	}
+	return nil
+}
+
+func (w *owner) folderRoot(name string) (trust.PublicKey, error) {
+	label := "PUBLIC KEY"
+	if name == "rehearsal" {
+		label = testLabel
+	}
+	root, err := public(w.path(name, rootFile), label)
+	if err == nil && name != "rehearsal" && root != w.chain.root {
+		err = fmt.Errorf("another root")
+	}
+	return root, err
+}
+
 var versionLine = regexp.MustCompile(`^witself ([0-9]+\.[0-9]+\.[0-9]+) \(commit ([a-f0-9]{7,40}), built (.+)\)$`)
 
 func (w *owner) checkResult(name string, b []byte) error {
@@ -198,13 +234,8 @@ func (w *owner) checkResult(name string, b []byte) error {
 	}
 	// The result must describe the chain made for this step. In particular,
 	// a copied rehearsal must never satisfy the post-publication check.
-	test := name == "rehearsal"
-	label := "PUBLIC KEY"
-	if test {
-		label = testLabel
-	}
-	root, err := public(w.path(name, rootFile), label)
-	if err != nil || !test && root != w.chain.root || w.verifySet(w.path(name), root, test) != nil {
+	root, err := w.folderRoot(name)
+	if err != nil || w.verifySet(w.path(name), root, name == "rehearsal") != nil {
 		return bad("signed component set")
 	}
 	var app string
@@ -258,7 +289,7 @@ func (w *owner) sheet() {
 	_, _ = fmt.Fprintf(w.out, "issue: %s\nexpiry: %s\nwhole days left: %d\nnow: %s\n", d.IssuedAt, d.ExpiresAt, expiry.Sub(w.now)/day, w.now.Format(time.RFC3339))
 	issued, _ := time.Parse(time.RFC3339, d.IssuedAt)
 	if _, published := w.assets[docFile]; !published && w.now.Sub(issued) > day {
-		_, _ = fmt.Fprintf(w.out, "The document was issued %d hours ago. Removing %s by hand before signing and repeating prepare gives a new issue time.\n", w.now.Sub(issued)/time.Hour, quote(w.work))
+		_, _ = fmt.Fprintf(w.out, "The document was issued %d hours ago. Moving %s away before signing and repeating prepare gives a new issue time.\n", w.now.Sub(issued)/time.Hour, quote(w.work))
 	}
 	_, _ = fmt.Fprintln(w.out, "Sign exactly that file's bytes using RSASSA-PKCS1-v1_5 with SHA-256. Compute their SHA-256 again where they are signed and compare with this sheet. The signature file must hold exactly 384 raw bytes.")
 	w.next("finish", " --signature "+quote("/absolute/path/to/signature"))
