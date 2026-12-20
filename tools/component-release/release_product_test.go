@@ -52,12 +52,17 @@ func (c productCase) args(dir string) []string {
 func buildProgram(t *testing.T, path, goos, arch string, flags ...string) []byte {
 	t.Helper()
 	dir := t.TempDir()
-	writeFixture(t, filepath.Join(dir, "go.mod"), []byte("module "+path+"\n\ngo 1.27.0\n"))
-	writeFixture(t, filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"))
+	module, pkg := path, "."
+	if tail, ok := strings.CutPrefix(path, "github.com/witwave-ai/witself/"); ok {
+		module, pkg = "github.com/witwave-ai/witself", "./"+tail
+	}
+	commandFileCheck(t, os.MkdirAll(filepath.Join(dir, pkg), 0700))
+	writeFixture(t, filepath.Join(dir, "go.mod"), []byte("module "+module+"\n\ngo 1.27.0\n"))
+	writeFixture(t, filepath.Join(dir, pkg, "main.go"), []byte("package main\nfunc main() {}\n"))
 	out := filepath.Join(dir, "program")
 	args := []string{"build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", out}
 	args = append(args, flags...)
-	cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
+	cmd := exec.CommandContext(t.Context(), "go", append(args, pkg)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+arch, "CGO_ENABLED=0", "GOPROXY=off", "GOWORK=off")
 	if err := cmd.Run(); err != nil {
@@ -125,6 +130,11 @@ func TestRelease(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.command, func(t *testing.T) {
 			program := buildProgram(t, mainPrefix+c.program, "linux", "amd64")
+			wantNames := []string{c.program, c.output, c.output + ".info.json"}
+			if c.command == "set-app" {
+				wantNames = append(wantNames, channelName)
+			}
+			slices.Sort(wantNames)
 			var first []byte
 			for i := range 2 {
 				args := c.setup(t, program)
@@ -137,11 +147,48 @@ func TestRelease(t *testing.T) {
 					t.Fatal("valid release did not succeed silently")
 				}
 				raw := c.checkOutput(t, dir, program)
+				entries, err := os.ReadDir(dir)
+				commandFileCheck(t, err)
+				var names []string
+				for _, entry := range entries {
+					names = append(names, entry.Name())
+				}
+				if !slices.Equal(names, wantNames) {
+					t.Fatal("release directory entries differ")
+				}
 				if i == 0 {
 					first = raw
 				} else if !bytes.Equal(raw, first) {
 					t.Fatal("repeat changed archive bytes")
 				}
+			}
+		})
+	}
+}
+
+func TestReleaseStreams(t *testing.T) {
+	c := cases[3]
+	program := buildProgram(t, mainPrefix+c.program, "linux", "amd64")
+	for result, name := range []string{"accepted", "refused"} {
+		t.Run(name, func(t *testing.T) {
+			args := c.setup(t, program)
+			if name == "refused" {
+				writeFixture(t, args[4], []byte("existing"))
+			}
+			dir := t.TempDir()
+			stdout, err := os.Create(filepath.Join(dir, "stdout"))
+			commandFileCheck(t, err)
+			defer func() { _ = stdout.Close() }()
+			stderr, err := os.Create(filepath.Join(dir, "stderr"))
+			commandFileCheck(t, err)
+			defer func() { _ = stderr.Close() }()
+			defer func(stdout, stderr *os.File) { os.Stdout, os.Stderr = stdout, stderr }(os.Stdout, os.Stderr)
+			os.Stdout, os.Stderr = stdout, stderr
+			if run(args, io.Discard) != result {
+				t.Fatal("unexpected command result")
+			}
+			if len(readFixture(t, stdout.Name())) != 0 || len(readFixture(t, stderr.Name())) != 0 {
+				t.Fatal("command wrote to a process stream")
 			}
 		})
 	}
@@ -207,6 +254,9 @@ func (c productCase) checkOutput(t *testing.T, dir string, program []byte) []byt
 	}
 	info, err := buildinfo.Read(bytes.NewReader(program))
 	commandFileCheck(t, err)
+	if info.Path == info.Main.Path {
+		t.Fatal("fixture main package and module paths are equal")
+	}
 	stat, err := os.Stat(filepath.Join(dir, c.program))
 	commandFileCheck(t, err)
 	var channelFields string
@@ -248,8 +298,8 @@ func TestBuildRecord(t *testing.T) {
 		{Key: "vcs.revision", Value: "revision"}, {Key: "vcs.time", Value: "2026-01-02T03:04:05Z"}, {Key: "vcs.modified", Value: "false"},
 	}
 	for _, present := range []bool{false, true} {
-		info := &debug.BuildInfo{Main: debug.Module{Version: "v1.0.1"}}
-		want := releaseInfo{MainModuleVersion: "v1.0.1"}
+		info := &debug.BuildInfo{Path: "other.example/cmd/program", Main: debug.Module{Path: "other.example", Version: "v1.0.1"}}
+		want := releaseInfo{MainPackagePath: "other.example/cmd/program", MainModuleVersion: "v1.0.1"}
 		if present {
 			info.Settings = settings
 			want.VCSRevision, want.VCSTime, want.VCSModified = "revision", "2026-01-02T03:04:05Z", "false"

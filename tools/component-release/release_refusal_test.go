@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -213,7 +214,13 @@ func TestInputFiles(t *testing.T) {
 								writeFixture(t, path, nil)
 								commandFileCheck(t, os.Truncate(path, trust.MaxArchiveBytes+1))
 							}
+							var before, after runtime.MemStats
+							runtime.ReadMemStats(&before)
 							assertRefusal(t, args)
+							runtime.ReadMemStats(&after)
+							if after.TotalAlloc-before.TotalAlloc > 64<<20 {
+								t.Fatal("refusal allocated more than 64 MiB")
+							}
 						})
 					}
 				})

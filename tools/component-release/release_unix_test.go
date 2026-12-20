@@ -4,7 +4,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -26,6 +28,30 @@ func TestReleaseFIFO(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestScratchWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	// Catch SIGXFSZ, whose default action ends the process.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGXFSZ)
+	defer signal.Stop(signals)
+	var old syscall.Rlimit
+	commandFileCheck(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old))
+	// The limit holds for the whole process, so it must stay above the log that
+	// the go command lets a test binary write.
+	const size = 16 << 20
+	limit := old
+	limit.Cur = size
+	commandFileCheck(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit))
+	path, err := writeScratch(dir, make([]byte, size+1))
+	commandFileCheck(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old))
+	if !errors.Is(err, syscall.EFBIG) || path != "" {
+		t.Fatal("failed scratch write was not reported")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatal("failed write left a scratch file")
 	}
 }
 

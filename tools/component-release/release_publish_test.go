@@ -15,7 +15,7 @@ func TestWrongOutput(t *testing.T) {
 	for i, c := range cases {
 		t.Run(c.command, func(t *testing.T) {
 			program := buildProgram(t, mainPrefix+c.program, "linux", "amd64")
-			for _, name := range []string{"archive", "record", "archive_link", "record_link", "missing_directory", "role", "label", "extension", "prefix", "suffix"} {
+			for _, name := range []string{"archive", "record", "archive_link", "record_link", "missing_directory", "role", "extension", "prefix", "suffix"} {
 				t.Run(name, func(t *testing.T) {
 					args := c.setup(t, program)
 					out := args[4]
@@ -35,8 +35,6 @@ func TestWrongOutput(t *testing.T) {
 						args[4] = filepath.Join(filepath.Dir(out), "missing", c.output)
 					case "role":
 						args[4] = filepath.Join(filepath.Dir(out), cases[(i+1)%len(cases)].output)
-					case "label":
-						args[4] = strings.Replace(out, version, "1.2.3+bad", 1)
 					case "extension":
 						args[4] = out + ".bad"
 					case "prefix":
@@ -58,6 +56,18 @@ func TestWrongOutput(t *testing.T) {
 					assertRefusal(t, args)
 				})
 			}
+		})
+	}
+}
+
+func TestWrongLabel(t *testing.T) {
+	c := cases[3]
+	program := buildProgram(t, mainPrefix+c.program, "linux", "amd64")
+	for _, label := range []string{"", "v1.2.3", "1.2", "1.2.3.4", "1x2x3", "1x2.3", "1.2x3", "1.2.3-", "1.2.3-a_b", "1.2.3+bad"} {
+		t.Run("label_"+label, func(t *testing.T) {
+			args := c.setup(t, program)
+			args[4] = strings.Replace(args[4], version, label, 1)
+			assertRefusal(t, args)
 		})
 	}
 }
