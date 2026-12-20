@@ -704,7 +704,7 @@ if cmp -s "release/$channel" "$signed/$app"; then fail 'identical archive fixtur
 scenario=third exact_refusal "upload failed for postgresql-16.16-linux-amd64.zip$resume" publish "$signed"
 head -3 order | cmp -s - uploads || fail 'did not stop on third upload'
 invoke 'release already carries' guard
-scenario=failed exact_refusal "newest release run is not successful for tag commit$resume" publish "$signed"
+scenario=failed exact_refusal "newest release run is not successful for tag commit (if it refused to rebuild, use a new release)$resume" publish "$signed"
 mv rebuilt.tar.gz "release/$channel"
 scenario=rebuilt-partial exact_refusal 'ordinary release was rebuilt, use a new release' publish "$signed"
 mv original.tar.gz "release/$channel"

@@ -127,6 +127,10 @@ check_release() {
     | max_by([.run_number, .id])
   ' "$scratch/runs" > "$scratch/newest" || refuse "$failed"
   jq -e '.status == "completed"' "$scratch/newest" || refuse 'newest release run is still running, wait for it'
+  # Once a set file exists, the ordinary release refuses to rebuild and stays red.
+  if [[ -s $scratch/existing ]] && jq -e 'length > 0' "$scratch/existing"; then
+    failed+=' (if it refused to rebuild, use a new release)'
+  fi
   jq -e --arg commit "$resolved" '.head_sha == $commit and .conclusion == "success"' "$scratch/newest" || refuse "$failed"
 }
 
