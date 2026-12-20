@@ -129,10 +129,14 @@ type updateRecord struct {
 	RetainedGenerations   int                        `json:"retained_generations"`
 }
 
-// InstallOptions controls whether PostgreSQL stays running after installation.
+// InstallOptions selects custody and the final PostgreSQL state.
+// InstallationID and FirstOwner are a pair for a freshly recorded managed
+// installation. Such an installation must finish stopped.
 type InstallOptions struct {
 	LeaveRunning      bool
 	ManagedPrincipals bool
+	InstallationID    string
+	FirstOwner        FirstOwnerStep
 }
 
 // RemoveOptions requires explicit consent before deleting retained database data.

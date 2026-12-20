@@ -6,9 +6,15 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/witwave-ai/witself/internal/id"
 )
+
+type seedDB interface {
+	queryer
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
 
 // EnsureDefaultAccount seeds the single default (root) account if none exists
 // and returns its id. Idempotent and race-safe: the INSERT is a no-op when a
@@ -16,8 +22,12 @@ import (
 // concurrent boot's winner is read back. Local and self-managed always have
 // exactly one; Cloud creates accounts on signup instead.
 func (s *Store) EnsureDefaultAccount(ctx context.Context) (string, error) {
+	return ensureDefaultAccount(ctx, s.pool)
+}
+
+func ensureDefaultAccount(ctx context.Context, q seedDB) (string, error) {
 	var acctID string
-	err := s.pool.QueryRow(ctx, `SELECT id FROM accounts WHERE is_default`).Scan(&acctID)
+	err := q.QueryRow(ctx, `SELECT id FROM accounts WHERE is_default`).Scan(&acctID)
 	if err == nil {
 		return acctID, nil
 	}
@@ -29,7 +39,7 @@ func (s *Store) EnsureDefaultAccount(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.pool.Exec(ctx,
+	if _, err := q.Exec(ctx,
 		`INSERT INTO accounts (id, is_default, display_name)
 		 SELECT $1, true, $2
 		 WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE is_default)`,
@@ -37,7 +47,7 @@ func (s *Store) EnsureDefaultAccount(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("seed default account: %w", err)
 	}
 
-	if err := s.pool.QueryRow(ctx, `SELECT id FROM accounts WHERE is_default`).Scan(&acctID); err != nil {
+	if err := q.QueryRow(ctx, `SELECT id FROM accounts WHERE is_default`).Scan(&acctID); err != nil {
 		return "", fmt.Errorf("read default account: %w", err)
 	}
 	return acctID, nil
@@ -48,8 +58,12 @@ func (s *Store) EnsureDefaultAccount(ctx context.Context) (string, error) {
 // partial unique index operators_one_root_per_account is the hard guarantee).
 // This is the admin identity the bootstrap token is later exchanged for.
 func (s *Store) EnsureRootOperator(ctx context.Context, accountID string) (string, error) {
+	return ensureRootOperator(ctx, s.pool, accountID)
+}
+
+func ensureRootOperator(ctx context.Context, q seedDB, accountID string) (string, error) {
 	var oprID string
-	err := s.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT id FROM operators WHERE account_id = $1 AND is_root`, accountID).Scan(&oprID)
 	if err == nil {
 		return oprID, nil
@@ -62,7 +76,7 @@ func (s *Store) EnsureRootOperator(ctx context.Context, accountID string) (strin
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.pool.Exec(ctx,
+	if _, err := q.Exec(ctx,
 		`INSERT INTO operators (id, account_id, role, is_root, display_name)
 		 SELECT $1, $2, 'account_owner', true, 'owner'
 		 WHERE NOT EXISTS (SELECT 1 FROM operators WHERE account_id = $2 AND is_root)`,
@@ -70,7 +84,7 @@ func (s *Store) EnsureRootOperator(ctx context.Context, accountID string) (strin
 		return "", fmt.Errorf("seed root operator: %w", err)
 	}
 
-	if err := s.pool.QueryRow(ctx,
+	if err := q.QueryRow(ctx,
 		`SELECT id FROM operators WHERE account_id = $1 AND is_root`, accountID).Scan(&oprID); err != nil {
 		return "", fmt.Errorf("read root operator: %w", err)
 	}

@@ -1,0 +1,65 @@
+// Package install prepares a stopped local cell from an explicitly trusted set.
+package install
+
+import (
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/store"
+)
+
+// Request supplies all authority for a fresh installation.
+type Request struct {
+	Root, SetDir string
+	Roots        []trust.PublicKey
+	Clock        trust.Clock
+	Expiry       time.Time
+}
+
+// Token requires an explicit Reveal to obtain the bearer.
+type Token = store.InstallationToken
+
+// Result is returned only after the installation session closes successfully.
+type Result struct {
+	InstallationID, AccountID, RealmID, OperatorID, AgentID string
+	Window                                                  store.InstallationWindow
+	OperatorToken, AgentToken                               Token
+}
+
+// Reason identifies an installation outcome without including caller data.
+type Reason string
+
+// Installation failures have a fixed vocabulary. SetUnreadable identifies a document read refusal.
+const (
+	Unsupported         Reason       = "unsupported"
+	RequestInvalid      Reason       = "request_invalid"
+	SetRefused          Reason       = "set_refused"
+	ArchiveRefused      Reason       = "archive_refused"
+	PrerequisiteMissing Reason       = "prerequisite_missing"
+	AlreadyInstalled    Reason       = "already_installed"
+	Unreadable          Reason       = "unreadable"
+	Unfinished          Reason       = "unfinished"
+	Busy                Reason       = "busy"
+	Cancelled           Reason       = "cancelled"
+	Failed              Reason       = "failed"
+	SetUnreadable       trust.Reason = "set_unreadable"
+)
+
+// Error carries the verifier's reason only for SetRefused.
+type Error struct {
+	Reason    Reason
+	SetReason trust.Reason
+}
+
+func (e *Error) Error() string {
+	switch e.Reason {
+	case SetRefused:
+		return string(e.Reason) + ": " + string(e.SetReason)
+	case Unfinished:
+		return "unfinished: an earlier installation or removal did not finish, or one is still running. If none is running, remove it with its installation ID, then install again."
+	case Unreadable:
+		return "unreadable: the directory is not empty, and its content cannot be read as an installation. It may still hold one, so do not delete it before you know what it is."
+	default:
+		return string(e.Reason)
+	}
+}

@@ -642,3 +642,86 @@ func TestInstallationWriterExpiredState(t *testing.T) {
 	}
 	requireUnchangedInstallation(t, root, before)
 }
+
+func TestPayloadDurability(t *testing.T) {
+	for _, fail := range []string{"none", "file", "directory", "payload"} {
+		t.Run(fail, func(t *testing.T) {
+			op := newWriterOperation(t, "stage")
+			parent := filepath.Join(op.input.root, "payload")
+			dir := filepath.Join(parent, op.generation.Name)
+			synced := map[string]int{}
+			recorded, failed := false, false
+			previous := syncPayload
+			defer func() { syncPayload = previous }()
+			lastDepth := int(^uint(0) >> 1)
+			syncPayload = func(file *os.File) error {
+				info, err := file.Stat()
+				if err != nil || recorded {
+					t.Fatal("flush after close or generation record")
+				}
+				name := file.Name()
+				kind := "file"
+				if info.IsDir() {
+					kind = "directory"
+					if name == parent {
+						kind = "payload"
+					}
+					depth := strings.Count(name, string(filepath.Separator))
+					if depth > lastDepth {
+						t.Fatal("parent flushed before deeper directory")
+					}
+					lastDepth = depth
+				}
+				if kind == fail {
+					failed = true
+					return os.ErrPermission
+				}
+				synced[name]++
+				return previous(file)
+			}
+			err := withWriterSession(t.Context(), op.input.root, func(s *writerSession) error {
+				s.observe = func(step string) {
+					if step != "temporary generation.json" {
+						return
+					}
+					recorded = true
+					if synced[parent] != 1 {
+						t.Fatal("payload directory not flushed before generation record")
+					}
+					if err := filepath.WalkDir(dir, func(name string, d os.DirEntry, err error) error {
+						if err == nil && synced[name] != 1 {
+							t.Errorf("payload member not flushed exactly once (directory=%t)", d.IsDir())
+						}
+						return err
+					}); err != nil {
+						t.Fatal("cannot check generation")
+					}
+				}
+				return op.run(t.Context(), t, s)
+			})
+			if fail == "none" {
+				if err != nil || !recorded {
+					t.Fatal("missing durable generation")
+				}
+			} else if !failed || err != ExtractFilesystem || recorded {
+				t.Fatal("flush failure allowed publication or lost filesystem_error")
+			}
+		})
+	}
+}
+
+func TestReadActivatedGeneration(t *testing.T) {
+	op := newWriterOperation(t, "reconcile")
+	root := op.input.root
+	before := installationSnapshot(t, root)
+	if name, err := ReadActivatedGeneration(t.Context(), root); name != "" || err != ReasonHandoffTransition {
+		t.Fatal("removal completed pending activation")
+	}
+	requireUnchangedInstallation(t, root, before)
+	if _, err := InspectHandoff(t.Context(), root); err != nil {
+		t.Fatal("activate fixture")
+	}
+	if name, err := ReadActivatedGeneration(t.Context(), root); err != nil || name != op.generation.Name {
+		t.Fatal("missing activated generation")
+	}
+}

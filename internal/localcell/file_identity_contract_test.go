@@ -46,6 +46,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/path_windows.go":              {2, 0},
 	"trust/private_record_unix.go":       {5, 0},
 	"trust/removal_unix.go":              {1, 0}, // Linux and Darwin compare the removal Root handle with the held installation directory.
+	"trust/set_directory.go":             {3, 1}, // Pin the initial pathname before opening the document.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
 	"update_record.go":                   {2, 1},
 }
@@ -58,6 +59,7 @@ var fileIdentitySites = []fileIdentitySite{
 	{"installer_principal_credentials.go", "*Cell", "credentialPassword", "before"},
 	{"update_record.go", "*Cell", "appendUpdateJournalEntry", "info"},
 	{"service_windows_task.go", "", "readWindowsTaskRecord", "before"},
+	{"trust/set_directory.go", "", "readTrustInput", "info"},
 }
 
 type fileIdentityProblem struct {

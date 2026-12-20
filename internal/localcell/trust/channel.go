@@ -83,6 +83,15 @@ type ChannelAdapter interface {
 // WriteChannelReceipt atomically persists one bounded caller declaration under a
 // private installation root in one writer session.
 func WriteChannelReceipt(ctx context.Context, root string, receipt ChannelReceipt) error {
+	if err := checkChannelWrite(root, receipt); err != nil {
+		return err
+	}
+	return withWriterSession(ctx, root, func(s *writerSession) error {
+		return writeChannelReceipt(ctx, s, receipt)
+	})
+}
+
+func checkChannelWrite(root string, receipt ChannelReceipt) error {
 	if err := validateChannelReceipt(receipt, false); err != nil {
 		return err
 	}
@@ -97,9 +106,7 @@ func WriteChannelReceipt(ctx context.Context, root string, receipt ChannelReceip
 	if !channelCleanAbsolute(root) {
 		return ReasonChannelReceiptInvalid
 	}
-	return withWriterSession(ctx, root, func(s *writerSession) error {
-		return writeChannelReceipt(ctx, s, receipt)
-	})
+	return nil
 }
 
 // The caller has validated the receipt and its paths, as WriteChannelReceipt does.

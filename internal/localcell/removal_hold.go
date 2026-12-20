@@ -14,6 +14,37 @@ type RemovalHold struct {
 	lock *operationLock
 }
 
+// StopInterruptedInstall stops children of an abandoned recorded install.
+// The caller pins the installation and supplies only verified binaries. Keep
+// the open journal intact so every subsequent attempt still requires removal.
+func (c *Cell) StopInterruptedInstall(ctx context.Context) error {
+	if err := c.validateRoot(false); err != nil {
+		return err
+	}
+	lock, err := acquireLock(ctx, c.cfg.Root, false)
+	if err != nil {
+		return err
+	}
+	if lock == nil {
+		return ErrCellNotStopped
+	}
+	defer func() { _ = lock.Close() }()
+	progress, err := c.readJournal(ctx)
+	if err != nil {
+		return err
+	}
+	marker, err := os.Lstat(c.path(".witself-installation.json"))
+	if err != nil || !marker.Mode().IsRegular() || progress.pending == nil || progress.pending.Operation != "install" {
+		return errRecordedInstall
+	}
+	if err := c.recoverPostgresRecord(ctx); err != nil {
+		return err
+	}
+	stopCtx, cancel := c.deadline(ctx)
+	defer cancel()
+	return c.stopAll(stopCtx)
+}
+
 // HoldForRemoval takes only existing locks. A partially removed root may
 // have neither lock, in which case the caller still needs its installation lock.
 func (c *Cell) HoldForRemoval(ctx context.Context) (*RemovalHold, error) {

@@ -73,6 +73,14 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if err != nil {
 		return result, err
 	}
+	// Only a descriptor-free install may remain open through deletion.
+	var pending *localcell.Interruption
+	if first.Interrupted != nil && first.Interrupted.Operation == "install" {
+		pending = first.Interrupted
+		if err := removeStopInstall(ctx, root, cell, first); err != nil {
+			return result, err
+		}
+	}
 	// Both repair and adapter removal take cell locks themselves.
 	if err := removeStopService(ctx, cell, service); err != nil {
 		return result, err
@@ -95,13 +103,15 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if last.Manifest != nil {
 		result.AccountID = last.Manifest.AccountID
 	}
+	sameOperation := last.Interrupted == nil && pending == nil ||
+		last.Interrupted != nil && pending != nil && *last.Interrupted == *pending
 	// HoldForRemoval can succeed without an owner lock for a partial tree.
 	// A surviving manifest still needs exclusion from other cell commands.
 	same := first.Manifest == nil && last.Manifest == nil && !last.PGDataPresent
 	if first.Manifest != nil && last.Manifest != nil {
 		same = last.Locked && last.Manifest.InstallationID == r.InstallationID
 	}
-	ready := err == nil && last.Interrupted == nil && same && removeUnregistered(ctx, cell, root, service)
+	ready := err == nil && sameOperation && same && removeUnregistered(ctx, cell, root, service)
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
 	}
@@ -153,6 +163,9 @@ func removeInspectService(ctx context.Context, root string, cell *localcell.Cell
 	if op := first.Interrupted; op != nil && (op.Operation == "install" || op.Operation == "update" || !exists) {
 		if first.Locked {
 			return s, RemoveBusy
+		}
+		if op.Operation == "install" && !exists {
+			return s, nil
 		}
 		return s, RemoveUnfinished
 	}
@@ -209,15 +222,45 @@ func removeAlive(inspection localcell.Inspection) bool {
 }
 
 func removeConfig(d localcell.ServiceDescriptor) localcell.Config {
-	cfg := localcell.Config{Root: d.Root, Timeout: removeTimeout}
-	g, err := trust.LoadGeneration(d.Root, d.Payload.Generation)
-	if err != nil || trust.RecheckGeneration(d.Root, g) != nil {
+	return removeGenerationConfig(d.Root, d.Payload.Generation)
+}
+
+func removeGenerationConfig(root, name string) localcell.Config {
+	cfg := localcell.Config{Root: root, Timeout: removeTimeout}
+	g, err := trust.LoadGeneration(root, name)
+	if err != nil || trust.RecheckGeneration(root, g) != nil {
 		return cfg
 	}
-	if layout, err := hostentry.Map(d.Root, g); err == nil {
+	if layout, err := hostentry.Map(root, g); err == nil {
 		cfg.Binaries = layout.Config.Binaries
 	}
 	return cfg
+}
+
+func removeStopInstall(ctx context.Context, root string, cell *localcell.Cell, first localcell.Inspection) error {
+	// The installer holds the session fences even outside the cell lock.
+	name, err := trust.ReadActivatedGeneration(ctx, root)
+	if ctx.Err() != nil {
+		return RemoveCancelled
+	}
+	if errors.Is(err, trust.ReasonInstallationBusy) {
+		return RemoveBusy
+	}
+	cfg := localcell.Config{Root: root, Timeout: removeTimeout}
+	if err == nil {
+		cfg = removeGenerationConfig(root, name)
+	}
+	if first.Processes["postgres"].Alive && cfg.Binaries.PostgresDir == "" {
+		return RemoveBusy
+	}
+	stop, err := localcell.New(cfg)
+	if err != nil {
+		return RemoveFailed
+	}
+	if err := stop.StopInterruptedInstall(ctx); err != nil {
+		return removeServiceError(ctx, cell, root, err)
+	}
+	return nil
 }
 
 func removeStopService(ctx context.Context, cell *localcell.Cell, s removeService) error {
