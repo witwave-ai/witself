@@ -61,15 +61,21 @@ func (c *Cell) acquireServiceLeaseForPlatform(ctx context.Context, d ServiceDesc
 		}
 		return nil, errors.New("localcell: service_lease_unavailable")
 	}
+	if err := c.recordServiceLease(d, readBoot, platform); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+func (c *Cell) recordServiceLease(d ServiceDescriptor, readBoot func() (string, error), platform string) error {
 	start, alive, err := processIdentity(os.Getpid())
 	if err != nil || !alive {
-		_ = lock.Close()
-		return nil, errors.New("localcell: service_host_identity_unavailable")
+		return errors.New("localcell: service_host_identity_unavailable")
 	}
 	boot, err := readBoot()
 	if err != nil {
-		_ = lock.Close()
-		return nil, err
+		return err
 	}
 	record := serviceLeaseRecord{
 		serviceLeaseIdentity: serviceLeaseIdentity{Version: 1, BootID: boot, StartIdentity: start, PID: os.Getpid(), Owner: d.UID, InstallationID: d.InstallationID},
@@ -79,8 +85,48 @@ func (c *Cell) acquireServiceLeaseForPlatform(ctx context.Context, d ServiceDesc
 		record.Version = 2
 	}
 	if err := c.publishServiceLease(c.path("service", "lease.json"), record); err != nil {
-		_ = lock.Close()
-		return nil, serviceFailureAt(err, "lease_write")
+		return serviceFailureAt(err, "lease_write")
 	}
-	return lock, nil
+	return nil
+}
+
+// ServiceHostLock checks that the caller still holds the installation lock.
+type ServiceHostLock interface {
+	Revalidate(context.Context) error
+}
+
+// ServiceHostAdmission names the verified host invocation for this installation.
+type ServiceHostAdmission struct {
+	InstallationID, Generation, Host string
+}
+
+type heldServiceLease struct {
+	cell      *Cell
+	lock      ServiceHostLock
+	admission ServiceHostAdmission
+	admitted  bool
+}
+
+// RunAdmitted runs the supervisor under a lifetime lock held by the caller
+// until this method returns. Admission precedes publication of the lease.
+func (c *Cell) RunAdmitted(ctx context.Context, lock ServiceHostLock, admission ServiceHostAdmission) (admitted bool, err error) {
+	held := &heldServiceLease{cell: c, lock: lock, admission: admission}
+	err = c.Run(ctx, SupervisorPolicy{held: held})
+	return held.admitted, err
+}
+
+func (h *heldServiceLease) admit(ctx context.Context, d ServiceDescriptor) (*operationLock, error) {
+	if d.InstallationID != h.admission.InstallationID || d.Payload.Generation != h.admission.Generation ||
+		d.Payload.Host != h.admission.Host || len(d.Payload.Args) != 0 {
+		return nil, ErrServiceOwnershipConflict
+	}
+	if err := h.lock.Revalidate(ctx); err != nil {
+		return nil, err
+	}
+	h.admitted = true
+	if err := h.cell.recordServiceLease(d, serviceBootID, runtime.GOOS); err != nil {
+		return nil, err
+	}
+	// Run closes this empty handle. The caller owns the real lock.
+	return &operationLock{}, nil
 }

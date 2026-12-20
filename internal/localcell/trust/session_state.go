@@ -14,7 +14,7 @@ func ReadInstallationTrust(root string) (StateSnapshot, error) {
 	const attempts = 8
 	for attempt := 1; ; attempt++ {
 		var state StateSnapshot
-		err := readInstallation(root, func() error {
+		err := readInstallation(root, func(string) error {
 			var err error
 			state, err = loadTrustState(filepath.Join(root, "trust"), true)
 			return err

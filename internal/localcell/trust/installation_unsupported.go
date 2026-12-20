@@ -18,7 +18,7 @@ type writerSession struct {
 	observe func(string)
 }
 
-func readInstallation(root string, _ func() error) error {
+func readInstallation(root string, _ func(installationID string) error) error {
 	// Windows always refuses the directory check before installation lookup.
 	if runtime.GOOS == "windows" {
 		return privateDirectory(root, false)

@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -90,6 +91,10 @@ func TestHostEntryArguments(t *testing.T) {
 }
 
 func TestHostEntryRuntimeGate(t *testing.T) {
+	code, message := 5, admissionClosed
+	if runtime.GOOS == "linux" {
+		code, message = 6, "witself-service-host: start refused: location_invalid\n"
+	}
 	host := buildHost(t)
 	for _, row := range []struct {
 		name, runtime string
@@ -98,7 +103,7 @@ func TestHostEntryRuntimeGate(t *testing.T) {
 	}{
 		{"absent", "", 4, runtimeRequired},
 		{"wrong", "hosted", 4, runtimeRequired},
-		{"local", "local", 5, admissionClosed},
+		{"local", "local", code, message},
 	} {
 		t.Run(runtime.GOOS+"_"+row.name, func(t *testing.T) {
 			assertHostResult(t, runHost(t, host, row.runtime), row.code, "", row.stderr)
@@ -410,7 +415,11 @@ func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string)
 
 func writeStoppedDescriptor(t *testing.T, fixture stagedHost, payload localcell.ServicePayload) {
 	t.Helper()
-	const installation = "test-installation"
+	const installation = "lc_abcdefghijklmnop"
+	secret := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	if os.WriteFile(filepath.Join(fixture.root, "service", "control.secret"), []byte(secret), 0600) != nil {
+		t.Fatal("could not write the fixture control secret")
+	}
 	manifest := localcell.Manifest{
 		LayoutVersion: localcell.LayoutVersion, InstallationID: installation,
 		Database: "witself", Role: "localcell", Installed: true,

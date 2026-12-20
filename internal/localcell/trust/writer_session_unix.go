@@ -117,7 +117,7 @@ func openInstallationView(physical string, lstat installationLook) (_ *installat
 
 // A reader checks the same recorded identity, layout and lock metadata on
 // both sides of its reads. It never opens a lock or tests for contention.
-func readInstallation(root string, read func() error) error {
+func readInstallation(root string, read func(installationID string) error) error {
 	if err := privateDirectory(root, false); err != nil {
 		return err
 	}
@@ -129,7 +129,7 @@ func readInstallation(root string, read func() error) error {
 	if checkInstallationLocks(root) != nil {
 		return ReasonInstallationInvalid
 	}
-	err = read()
+	err = read(view.id)
 	if !view.matches() || !installationStructure(root) || checkInstallationLocks(root) != nil {
 		return ReasonInstallationInvalid
 	}

@@ -45,6 +45,7 @@ type ServiceProcessIdentity struct {
 type SupervisorPolicy struct {
 	ShutdownTimeout time.Duration
 	hooks           *supervisorHooks
+	held            *heldServiceLease
 }
 
 type supervisorHooks struct {
@@ -132,6 +133,9 @@ func (c *Cell) Run(ctx context.Context, policy SupervisorPolicy) (result error) 
 		acquireLease = func(ctx context.Context, d ServiceDescriptor) (*operationLock, error) {
 			return c.acquireServiceLeaseWithBoot(ctx, d, s.hooks.boot)
 		}
+	}
+	if policy.held != nil {
+		acquireLease = policy.held.admit
 	}
 	lease, err := acquireLease(ctx, d)
 	if err != nil {

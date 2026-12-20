@@ -34,6 +34,5 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "witself-service-host: local runtime required")
 		return 4
 	}
-	_, _ = fmt.Fprintln(stderr, "witself-service-host: launch is closed")
-	return 5
+	return launch(stderr)
 }

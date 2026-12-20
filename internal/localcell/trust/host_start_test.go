@@ -124,7 +124,8 @@ func assertHostStartAccepted(t *testing.T, f hostStartFixture, got hostStartObse
 		t.Fatalf("host observation refused: %s", reasonOf(err))
 	}
 	want, err := readHostIdentity(f.host)
-	if err != nil || want == (HostIdentity{}) || got != (hostStartObservation{identity: want}) {
+	if err != nil || want == (HostIdentity{}) || got.identity != want ||
+		got.InstallationID != "lc_abcdefghijklmnop" || !reflect.DeepEqual(got.Generation, f.generation) {
 		t.Fatal("host observation differs from fixture identity")
 	}
 }
@@ -134,8 +135,20 @@ func assertHostStartRefused(t *testing.T, scenario string, got hostStartObservat
 	if err != want {
 		t.Fatalf("%s: host observation reason %s, want %s", scenario, reasonOf(err), want)
 	}
-	if got != (hostStartObservation{}) {
+	if !reflect.DeepEqual(got, hostStartObservation{}) {
 		t.Fatalf("%s: refusal returned a usable observation", scenario)
+	}
+}
+
+func TestObserveHostStart(t *testing.T) {
+	f := activatedHostStartFixture(t)
+	got, err := ObserveHostStart(t.Context(), f.root, f.generation.Name, f.host)
+	if err != nil || got.InstallationID != "lc_abcdefghijklmnop" || !reflect.DeepEqual(got.Generation, f.generation) {
+		t.Fatal("host start lost the installation or generation")
+	}
+	got, err = ObserveHostStart(t.Context(), f.root, f.generation.Name, f.host+".other")
+	if err != ReasonPayloadIdentity || !reflect.DeepEqual(got, HostStart{}) {
+		t.Fatal("wrong executable did not refuse with an empty result")
 	}
 }
 

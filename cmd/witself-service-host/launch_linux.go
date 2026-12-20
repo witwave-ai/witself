@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/hostentry"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+)
+
+var errLocation = errors.New("location_invalid")
+
+func launch(stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	// A broken stderr pipe must not interrupt shutdown or change the exit status.
+	// Ignoring SIGPIPE would also affect child processes.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	defer signal.Stop(pipe)
+
+	executable, err := os.Executable()
+	if err != nil {
+		return finish(ctx, stderr, false, errLocation)
+	}
+	root, generation, ok := hostentry.ExecutableLayout(executable)
+	if !ok {
+		return finish(ctx, stderr, false, errLocation)
+	}
+	start, err := hostentry.Open(ctx, root, generation, executable)
+	if err != nil {
+		return finish(ctx, stderr, false, err)
+	}
+	defer func() { _ = start.Close() }()
+	cell, err := localcell.New(start.Config)
+	if err != nil {
+		return finish(ctx, stderr, false, err)
+	}
+	admitted, err := cell.RunAdmitted(ctx, start.Guard, start.Admission)
+	return finish(ctx, stderr, admitted, err)
+}
+
+func finish(ctx context.Context, stderr io.Writer, admitted bool, err error) int {
+	switch {
+	case err == nil, !admitted && ctx.Err() != nil:
+		return 0
+	case admitted:
+		localcell.WriteServiceHostFailure(stderr, err, "unknown")
+		_, _ = fmt.Fprintln(stderr, "witself-service-host: service failed")
+		return 8
+	case errors.Is(err, lockfile.ErrBusy):
+		_, _ = fmt.Fprintln(stderr, "witself-service-host: installation is busy")
+		return 7
+	default:
+		_, _ = fmt.Fprintln(stderr, "witself-service-host: start refused:", refusalWord(err))
+		return 6
+	}
+}
+
+func refusalWord(err error) string {
+	var reason trust.Reason
+	switch {
+	case errors.Is(err, errLocation):
+		return "location_invalid"
+	case errors.As(err, &reason):
+		return string(reason)
+	case errors.Is(err, lockfile.ErrAbsent):
+		return "lock_absent"
+	case errors.Is(err, lockfile.ErrUnsafe):
+		return "lock_invalid"
+	case errors.Is(err, os.ErrNotExist):
+		return "service_unprepared"
+	case errors.Is(err, localcell.ErrServiceOwnershipConflict):
+		return "service_mismatch"
+	default:
+		return "service_invalid"
+	}
+}
