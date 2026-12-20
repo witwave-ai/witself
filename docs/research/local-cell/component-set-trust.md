@@ -285,14 +285,19 @@ in `scripts/build-postgres16-linux.json`. Use `sha256sum`, `wc -c` and
 `tar --full-time -tvjf` on the verified tarball. Use the latest regular file
 mtime in UTC for the epoch. Under `tools/internal/pgstage`,
 update the version and digest in `source.go`, `sourceEpoch` in `pins.go`
-and the matching checks in `native_inputs.go`. Check the installed names
-against `install.txt` and run
+and the matching checks in `native_inputs.go`. Update the version, minor and
+epoch literals in `native_inputs_test.go`, `archive_test.go`, `component_test.go`,
+`source_test.go` and `pins_test.go`, plus the archive name and minor in
+`tools/component-release/main_test.go`. The libpq filename follows the major.
+Check the installed names against `install.txt` and run
 `find "$out/stage/witself-logical-prefix/postgresql/share/timezone" ! -type d | wc -l`
 to review `timezoneCount` in `install.go`. Read the new source again before
-updating `notices.json` and the approved names in `archive.go`. Recompute each
-size and SHA-256 over the concatenated byte ranges, update the census and
-fingerprint in `archive_test.go`, then run `go test ./tools/internal/pgstage`
-and repeat the container build in a fresh directory.
+updating `notices.json` and the approved names in `archive.go`. If notices
+change, recompute each size and SHA-256 over the concatenated byte ranges.
+Update the counts and both fingerprints (paths in `archive_test.go`, paths
+and digests in `pins_test.go`) and `commandNotices` and its member count in
+`tools/component-release/main_test.go`. Run `go test ./tools/...` and repeat
+the container build in a fresh directory.
 
 For a release, build `component-release` with `go build` in a clean checkout of
 the release commit. Put the binary, downloads and other outputs outside that

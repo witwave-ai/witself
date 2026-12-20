@@ -26,7 +26,9 @@ func writeNew(file string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(data)
+	if err = f.Chmod(mode); err == nil {
+		_, err = f.Write(data)
+	}
 	return errors.Join(err, f.Close())
 }
 
@@ -72,6 +74,7 @@ func compileProbe(cc string, flags []string, file string) (layoutControl, error)
 	pattern := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(file) + `:([0-9]+):[0-9]+: error: (.+)$`)
 	hits := pattern.FindAllSubmatch(raw, -1)
 	if len(hits) != 1 || bytes.Count(raw, []byte(": error: ")) != 1 {
+		_, _ = os.Stderr.Write(raw)
 		return layoutControl{}, errors.New("unexpected probe diagnostic")
 	}
 	line, err := strconv.Atoi(string(hits[0][1]))
@@ -132,11 +135,20 @@ func Probe(source, out string) error {
 		return err
 	}
 	l.ProbeSHA256 = stageDigest([]byte(text))
-	positive, err := compileProbe(l.CC, flags, file)
-	if err != nil || positive.Exit != 0 {
-		return errors.New("positive layout probe failed")
+	positive := func() (*int, error) {
+		cmd := exec.Command(l.CC, append(flags, file)...)
+		raw, err := cmd.CombinedOutput()
+		if err != nil {
+			_, _ = os.Stderr.Write(raw)
+			return nil, fmt.Errorf("positive layout probe failed: %w", err)
+		}
+		exit := cmd.ProcessState.ExitCode()
+		return &exit, nil
 	}
-	l.PositiveExit = &positive.Exit
+	l.PositiveExit, err = positive()
+	if err != nil {
+		return err
+	}
 	for _, d := range layoutV1 {
 		l.Values[d.macro] = json.RawMessage(d.value)
 		l.Headers[d.macro] = d.header
@@ -163,11 +175,10 @@ func Probe(source, out string) error {
 	if err != nil || string(again) != text {
 		return errors.New("probe changed")
 	}
-	repeat, err := compileProbe(l.CC, flags, file)
+	l.RepeatExit, err = positive()
 	if err != nil {
 		return err
 	}
-	l.RepeatExit = &repeat.Exit
 	if err := writeRecord(filepath.Join(out, "layout.json"), l); err != nil {
 		return err
 	}

@@ -1,15 +1,18 @@
 package pgstage
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const smokeSQL = `DO $proof$
@@ -37,6 +40,8 @@ func Smoke(out string) (result error) {
 		return err
 	}
 
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer cancel()
 	area := filepath.Join(out, "data")
 	if err := os.Mkdir(area, 0700); err != nil {
 		return err
@@ -48,8 +53,9 @@ func Smoke(out string) (result error) {
 	if err := writeNew(pw, []byte(password+"\n"), 0600); err != nil {
 		return err
 	}
-	run := func(tool string, args ...string) error {
-		cmd := exec.Command(filepath.Join(bin, tool), args...)
+	run := func(ctx context.Context, tool string, args ...string) error {
+		cmd := exec.CommandContext(ctx, filepath.Join(bin, tool), args...)
+		cmd.Stderr = os.Stderr
 		if tool == "createdb" || tool == "psql" {
 			cmd.Env = append(cmd.Environ(), "PGPASSWORD="+password, "PGCONNECT_TIMEOUT=3")
 		}
@@ -58,7 +64,7 @@ func Smoke(out string) (result error) {
 		}
 		return nil
 	}
-	if err := run("initdb", "-D", data, "-U", "localcell", "--auth=scram-sha-256", "--pwfile="+pw, "--encoding=UTF8", "--locale=C"); err != nil {
+	if err := run(ctx, "initdb", "-D", data, "-U", "localcell", "--auth=scram-sha-256", "--pwfile="+pw, "--encoding=UTF8", "--locale=C"); err != nil {
 		return err
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -73,7 +79,9 @@ func Smoke(out string) (result error) {
 	if err := os.WriteFile(filepath.Join(data, "postgresql.conf"), []byte(config), 0600); err != nil {
 		return err
 	}
-	stop := func() error { return run("pg_ctl", "stop", "-D", data, "-m", "fast", "-w") }
+	// Let pg_ctl finish each transition even if the proof is cancelled.
+	control := context.Background()
+	stop := func() error { return run(control, "pg_ctl", "stop", "-D", data, "-m", "fast", "-w") }
 	stopped := false
 	defer func() {
 		if !stopped {
@@ -82,26 +90,31 @@ func Smoke(out string) (result error) {
 			}
 		}
 	}()
-	if err := run("pg_ctl", "start", "-D", data, "-l", filepath.Join(out, "logs/postgres.log"), "-w"); err != nil {
+	if err := run(control, "pg_ctl", "start", "-D", data, "-l", filepath.Join(out, "logs/postgres.log"), "-w"); err != nil {
 		return err
 	}
-	if err := run("createdb", "--no-password", "-h", "127.0.0.1", "-p", port, "-U", "localcell", "--maintenance-db=template1", "--template=template0", "witself"); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := run("psql", "-X", "--no-password", "-h", "127.0.0.1", "-p", port, "-U", "localcell", "-d", "witself", "-v", "ON_ERROR_STOP=1", "-c", smokeSQL); err != nil {
+	if err := run(ctx, "createdb", "--no-password", "-h", "127.0.0.1", "-p", port, "-U", "localcell", "--maintenance-db=template1", "--template=template0", "witself"); err != nil {
+		return err
+	}
+	if err := run(ctx, "psql", "-X", "--no-password", "-h", "127.0.0.1", "-p", port, "-U", "localcell", "-d", "witself", "-v", "ON_ERROR_STOP=1", "-c", smokeSQL); err != nil {
 		return err
 	}
 	if err := stop(); err != nil {
 		return err
 	}
 	stopped = true
-	status, err := exec.Command(filepath.Join(bin, "pg_controldata"), data).Output()
+	cmd := exec.CommandContext(ctx, filepath.Join(bin, "pg_controldata"), data)
+	cmd.Stderr = os.Stderr
+	status, err := cmd.Output()
 	if err != nil {
 		return err
 	}
 	for line := range strings.Lines(string(status)) {
 		if value, ok := strings.CutPrefix(line, "Database cluster state:"); ok && strings.TrimSpace(value) == "shut down" {
-			return recheckMappedTree(tree, n.inventory)
+			return errors.Join(recheckMappedTree(tree, n.inventory), ctx.Err())
 		}
 	}
 	return errors.New("cluster did not shut down cleanly")

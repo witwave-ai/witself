@@ -36,18 +36,18 @@ func hardening(data []byte, role, name string) error {
 	if !relro || !stack {
 		return errors.New("missing RELRO or stack header")
 	}
-	if role != programRole {
-		return nil
-	}
 	if compressedDynamic(f) {
 		return errors.New("compressed dynamic section")
 	}
 	flags, err := f.DynValue(elf.DT_FLAGS_1)
-	if err != nil || len(flags) != 1 || f.Type != elf.ET_DYN || flags[0]&uint64(elf.DF_1_PIE) == 0 {
-		return errors.New("program is not PIE")
-	}
-	if flags[0]&uint64(elf.DF_1_NOW) == 0 {
+	if err != nil || len(flags) != 1 || flags[0]&uint64(elf.DF_1_NOW) == 0 {
 		return errors.New("missing immediate binding")
+	}
+	if role != programRole {
+		return nil
+	}
+	if f.Type != elf.ET_DYN || flags[0]&uint64(elf.DF_1_PIE) == 0 {
+		return errors.New("program is not PIE")
 	}
 	if name == "postgresql/bin/postgres" {
 		symbols, err := f.ImportedSymbols()

@@ -23,7 +23,7 @@ mkdir -m 700 "$private/home" "$private/tmp"
 export HOME=$private/home TMPDIR=$private/tmp
 
 absent_prefix() {
-  [[ ! -e /witself-logical-prefix && ! -L /witself-logical-prefix ]]
+  [[ ! -e /witself-logical-prefix && ! -L /witself-logical-prefix ]] || return 1
 }
 
 # Compare complete package vectors, including architecture. A removed
@@ -49,14 +49,14 @@ package_delta() {
 }
 
 check() {
-  [[ $1 == before || $1 == after ]]
-  [[ $(getconf GNU_LIBC_VERSION) == 'glibc 2.35' ]]
+  [[ $1 == before || $1 == after ]] || return 1
+  [[ $(getconf GNU_LIBC_VERSION) == 'glibc 2.35' ]] || return 1
   if command -v bison || command -v flex; then return 1; fi
   /sbin/ldconfig -p > "$private/libs"
   if grep -F 'libpq.so' "$private/libs"; then return 1; fi
   dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Architecture}\t${Version}\n' |
     awk -F '\t' '$1 == "installed" {print $2 "\t" $3 "\t" $4}' > "$out/logs/$1"
-  [[ -s $out/logs/$1 ]]
+  [[ -s $out/logs/$1 ]] || return 1
   if [[ $1 == after ]]; then package_delta; fi
 }
 

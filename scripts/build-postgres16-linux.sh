@@ -27,7 +27,6 @@ exec 3>&1 4>&2
 tools=$out/tools
 downloads=$out/downloads
 container=
-child=
 archive=
 step=setup
 log=$out/logs/setup.log
@@ -37,10 +36,13 @@ finish() {
   local status=$?
   trap - EXIT
   trap '' INT TERM HUP
-  if [[ -n $child ]]; then
-    kill "$child" 2>/dev/null || :
-    wait "$child" 2>/dev/null || :
-  fi
+  local pid
+  for pid in $(jobs -p); do
+    kill "$pid" 2>/dev/null || :
+  done
+  if [[ -n $container ]]; then docker rm -f "$container" || :; fi
+  wait || :
+  # An interrupted docker run can still create the container while we wait.
   if [[ -n $container ]]; then docker rm -f "$container" || :; fi
   if [[ $status != 0 ]]; then
     rm -rf "$out/data"
@@ -64,9 +66,7 @@ begin() {
 # A foreground docker exec would defer the shell's signal trap until exit.
 run() {
   "$@" &
-  child=$!
-  wait "$child"
-  child=
+  wait "$!"
 }
 
 begin tools
@@ -86,9 +86,9 @@ begin pins
     file=$downloads/$name
     run curl --fail --silent --show-error --proto '=https' --tlsv1.2 \
       --connect-timeout 20 --max-time 180 --retry 2 --output "$file" "$url" </dev/null
-    [[ $(wc -c < "$file") -eq $size ]]
+    [[ $(wc -c < "$file") -eq $size ]] || refuse 'size differs'
     actual=$(shasum -a 256 < "$file")
-    [[ ${actual%% *} == "$digest" ]]
+    [[ ${actual%% *} == "$digest" ]] || refuse 'digest differs'
   done
 } < "$tools/plan"
 
