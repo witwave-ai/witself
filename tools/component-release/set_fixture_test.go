@@ -1,7 +1,9 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -89,7 +91,7 @@ type setFixture struct {
 func (f setFixture) childEnv() []string {
 	base := slices.DeleteFunc(os.Environ(), func(s string) bool { return strings.HasPrefix(s, "GIT_") })
 	return append(base, "GIT_DIR="+filepath.Join(f.root, ".git"), "GIT_WORK_TREE="+f.root,
-		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "XDG_CONFIG_HOME="+filepath.Join(f.root, ".git", "xdg"))
 }
 
 func (f setFixture) git(t *testing.T, input string, args ...string) string {
@@ -136,7 +138,7 @@ func (f setFixture) build(t *testing.T, program, flags string, vcs bool) []byte 
 	out := filepath.Join(t.TempDir(), program)
 	cmd := exec.CommandContext(t.Context(), "go", "build", fmt.Sprintf("-buildvcs=%t", vcs), "-ldflags="+flags, "-o", out, "./cmd/"+program)
 	cmd.Dir = f.root
-	cmd.Env = append(f.childEnv(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOPROXY=off", "GOWORK=off", "GOFLAGS=")
+	cmd.Env = append(f.childEnv(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOPROXY=off", "GOWORK=off", "GOFLAGS=", "GOENV=off")
 	if cmd.Run() != nil {
 		t.Fatal("set program build failed")
 	}
@@ -148,6 +150,29 @@ func setZip(t *testing.T, role string, members ...privatezip.Member) []byte {
 	raw, err := privatezip.Archive(role, members)
 	commandFileCheck(t, err)
 	return raw
+}
+
+// Keep the archive at least as large as its unpacked contents, even for
+// deliberately malformed inventories that the product packer would refuse.
+func setProgramArchive(t *testing.T, role string, members []privatezip.Member) []byte {
+	t.Helper()
+	if role != "app" {
+		return setZip(t, role, members...)
+	}
+	var buf bytes.Buffer
+	z, err := gzip.NewWriterLevel(&buf, gzip.NoCompression)
+	commandFileCheck(t, err)
+	w := tar.NewWriter(z)
+	for _, m := range members {
+		commandFileCheck(t, w.WriteHeader(&tar.Header{
+			Name: m.Name, Mode: int64(m.Mode), Size: int64(len(m.Data)), Format: tar.FormatUSTAR,
+		}))
+		_, err = w.Write(m.Data)
+		commandFileCheck(t, err)
+	}
+	commandFileCheck(t, w.Close())
+	commandFileCheck(t, z.Close())
+	return buf.Bytes()
 }
 
 func setPostgres(t *testing.T) []privatezip.Member {

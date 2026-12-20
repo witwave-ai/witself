@@ -48,7 +48,7 @@ func parseSetArgs(args []string) (setOptions, bool) {
 	}
 
 	separate := append(o.archives[:], o.sbom, o.license)
-	names := make(map[string]bool)
+	names := map[string]bool{checksumsName: true, checksumsName + ".sigstore.json": true}
 	for _, path := range separate {
 		name := filepath.Base(path)
 		if names[name] {

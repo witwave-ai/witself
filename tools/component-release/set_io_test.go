@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,7 +51,7 @@ func (f setFixture) changes(t *testing.T) {
 	if len(original) != len(replacement) || bytes.Equal(original, replacement) {
 		t.Fatal("invalid replacement fixture")
 	}
-	for _, when := range []string{"during", "after"} {
+	for _, when := range []string{"during", "after", "different_size"} {
 		t.Run(when, func(t *testing.T) {
 			files := f.files.fresh(t)
 			files.put(t, c.flag, c.name, original)
@@ -58,6 +60,15 @@ func (f setFixture) changes(t *testing.T) {
 			cmd.readProgram = func(path string, archive trust.Archive, entry trust.InventoryEntry) ([]byte, bool) {
 				if path != files[c.flag] {
 					return readProgram(path, archive, entry)
+				}
+				if when == "different_size" {
+					// A trailing byte leaves the ZIP readable. Restore the original
+					// before the rebuild so only the reopen size check can catch it.
+					swapSetFile(t, path, append(slices.Clone(original), 0))
+					data, ok := readProgram(path, archive, entry)
+					swapSetFile(t, path, original)
+					replaced = true
+					return data, ok
 				}
 				if when == "during" {
 					swapSetFile(t, path, replacement)
@@ -77,9 +88,9 @@ func (f setFixture) changes(t *testing.T) {
 				replaced = true
 				return data, ok
 			}
-			where := "program"
-			if when == "after" {
-				where = "archive"
+			where := "archive"
+			if when == "during" {
+				where = "program"
 			}
 			var stderr bytes.Buffer
 			result := cmd.run(files.args()[1:], &stderr, publisher{removeScratch: os.Remove})
@@ -119,6 +130,26 @@ func (f setFixture) changes(t *testing.T) {
 }
 
 func (f setFixture) output(t *testing.T) {
+	t.Run("record_fields", func(t *testing.T) {
+		files := f.files.fresh(t)
+		setSuccess(t, files.args(), files["--out"])
+		var record map[string]json.RawMessage
+		commandFileCheck(t, json.Unmarshal(readFixture(t, files["--out"]+".info.json"), &record))
+		if !slices.Equal(slices.Sorted(maps.Keys(record)), []string{
+			"archives", "checksums_sha256", "checksums_size", "commit", "delegation_sha256", "go_version",
+			"release_tag", "remaining_bytes", "schema_target", "sha256", "size", "two_generation_remaining_bytes",
+			"unpacked_bytes", "vcs_revision",
+		}) {
+			t.Fatal("unexpected set record fields")
+		}
+		var archives []map[string]json.RawMessage
+		commandFileCheck(t, json.Unmarshal(record["archives"], &archives))
+		if len(archives) == 0 || !slices.Equal(slices.Sorted(maps.Keys(archives[0])), []string{
+			"files", "name", "role", "sha256", "size", "unpacked_bytes",
+		}) {
+			t.Fatal("unexpected archive record fields")
+		}
+	})
 	for _, kind := range []string{"set", "record", "first_link", "second_link", "first_write", "second_write", "bad_set", "bad_record", "cleanup"} {
 		t.Run(kind, func(t *testing.T) {
 			files := f.files.fresh(t)

@@ -16,14 +16,18 @@ import (
 )
 
 type setCommand struct {
-	tool        *debug.BuildInfo
-	readInputs  func(setOptions) (setInputs, bool)
-	readProgram func(string, trust.Archive, trust.InventoryEntry) ([]byte, bool)
+	tool            *debug.BuildInfo
+	readInputs      func(setOptions) (setInputs, bool)
+	readProgram     func(string, trust.Archive, trust.InventoryEntry) ([]byte, bool)
+	generationLimit uint64
 }
 
 func newSetCommand() setCommand {
 	info, _ := debug.ReadBuildInfo()
-	return setCommand{tool: info, readInputs: setOptions.readInputs, readProgram: readProgram}
+	return setCommand{
+		tool: info, readInputs: setOptions.readInputs, readProgram: readProgram,
+		generationLimit: 1 << 30,
+	}
 }
 
 func (cmd setCommand) run(args []string, stderr io.Writer, pub publisher) int {
@@ -96,7 +100,7 @@ func (cmd setCommand) assemble(ctx context.Context, args []string, pub publisher
 		sums[c.Archive.Name] = c.Archive.SHA256
 		info.addArchive(c)
 	}
-	if !fitsTwoGenerations(info.UnpackedBytes) {
+	if !cmd.fitsTwoGenerations(info.UnpackedBytes) {
 		return "document"
 	}
 	if !checkSums(o.checksums, in.checksums, sums) {
@@ -131,7 +135,7 @@ func (cmd setCommand) assemble(ctx context.Context, args []string, pub publisher
 	}
 	info.Size, info.SHA256 = len(raw), digest(raw)
 	info.RemainingBytes = trust.MaxComponentSetBytes - len(raw)
-	info.TwoGenerationRemainingBytes = (2 << 30) - 2*info.UnpackedBytes
+	info.TwoGenerationRemainingBytes = 2 * (cmd.generationLimit - info.UnpackedBytes)
 	record, err := json.MarshalIndent(info, "", "  ")
 	if err != nil || !pub.publishPair(o.out, raw, append(record, '\n'), func(path string) bool {
 		return scratchMatches(path, raw)
@@ -186,8 +190,8 @@ func (info *setInfo) addArchive(c trust.Component) {
 	info.Archives = append(info.Archives, row)
 }
 
-func fitsTwoGenerations(total uint64) bool {
-	return total <= 1<<30
+func (cmd setCommand) fitsTwoGenerations(total uint64) bool {
+	return total <= cmd.generationLimit
 }
 
 func checkDocument(ctx context.Context, raw []byte, inputs []componentbundle.ArchiveInput) string {

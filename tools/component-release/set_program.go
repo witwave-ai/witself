@@ -28,10 +28,16 @@ func (p product) programMatches(data []byte, entry trust.InventoryEntry, o setOp
 		hasVersion(record.linkerFlags, o.tag[1:])
 }
 
+const linkerSpaces = " \t\r\n"
+
 // Go records the linker argument string. Match an entire -X assignment,
 // never a substring of a different symbol or a quoted flag's value.
 func hasVersion(flags, label string) bool {
 	const symbol = "github.com/witwave-ai/witself/internal/version.Version="
+	// A leading package pattern can direct all the flags to another package.
+	if !strings.HasPrefix(strings.TrimLeft(flags, linkerSpaces), "-") {
+		return false
+	}
 	var found bool
 	for flags != "" {
 		arg, rest := linkerArgument(flags)
@@ -56,8 +62,7 @@ func hasVersion(flags, label string) bool {
 }
 
 func linkerArgument(s string) (string, string) {
-	const spaces = " \t\r\n"
-	s = strings.TrimLeft(s, spaces)
+	s = strings.TrimLeft(s, linkerSpaces)
 	if len(s) > 0 && (s[0] == '\'' || s[0] == '"') {
 		arg, rest, ok := strings.Cut(s[1:], s[:1])
 		if !ok {
@@ -65,7 +70,7 @@ func linkerArgument(s string) (string, string) {
 		}
 		return arg, rest
 	}
-	if i := strings.IndexAny(s, spaces); i >= 0 {
+	if i := strings.IndexAny(s, linkerSpaces); i >= 0 {
 		return s[:i], s[i+1:]
 	}
 	return s, ""

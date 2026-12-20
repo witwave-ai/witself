@@ -5,6 +5,7 @@ import (
 	"debug/buildinfo"
 	"debug/elf"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -33,7 +34,8 @@ func TestReleaseSequence(t *testing.T) {
 }
 
 func TestSetLimits(t *testing.T) {
-	if !fitsTwoGenerations(1<<30) || fitsTwoGenerations(1<<30+1) || fitsTwoGenerations(math.MaxUint64) {
+	cmd := newSetCommand()
+	if !cmd.fitsTwoGenerations(1<<30) || cmd.fitsTwoGenerations(1<<30+1) || cmd.fitsTwoGenerations(math.MaxUint64) {
 		t.Fatal("two generation limit changed")
 	}
 	if checkDocument(t.Context(), []byte("{}"), nil) != "document" {
@@ -46,12 +48,13 @@ func TestSetLimits(t *testing.T) {
 
 func TestSetLinkerVersion(t *testing.T) {
 	good := setVersionSymbol + "1.2.3"
-	for _, flags := range []string{"-X " + good, "-X=" + good, "-s -w -X '" + good + "'", "-X other.name=1 -X " + good} {
+	for _, flags := range []string{"-X " + good, "-X=" + good, "-s -w -X '" + good + "'", "-X other.name=1 -X " + good, " \t-X " + good} {
 		if !hasVersion(flags, "1.2.3") {
 			t.Fatal("linker assignment missed")
 		}
 	}
 	for _, flags := range []string{"", good, "-s -w", "-X", "-X other." + good, "-X " + good + "0",
+		"example.com/other=-X " + good, "example.com/other=" + setLinkFlags, "  example.com/other=-s -X " + good,
 		"-X " + good + " -X " + good, "-X " + good + " -X " + good + "4", "-extldflags 'other -X " + good + " extra'"} {
 		if hasVersion(flags, "1.2.3") {
 			t.Fatal("unrelated or ambiguous linker flags accepted")
@@ -115,6 +118,18 @@ func (f setFixture) arguments(t *testing.T) {
 		files[row.flag] = row.value
 		files.refuse(t, "arguments")
 	}
+	for _, flag := range []string{"--sbom", "--license"} {
+		for _, name := range []string{"component-set-checksums.txt", "component-set-checksums.txt.sigstore.json"} {
+			t.Run(strings.TrimPrefix(flag, "--")+"/"+name, func(t *testing.T) {
+				files := good.fresh(t)
+				body := readFixture(t, files[flag])
+				files.replace(t, flag, name, body)
+				files.refuse(t, "arguments")
+				files.replace(t, flag, strings.ToUpper(name), body)
+				setSuccess(t, files.args(), files["--out"])
+			})
+		}
+	}
 }
 
 func (f setFixture) toolBuild(t *testing.T) {
@@ -154,6 +169,12 @@ func (f setFixture) authority(t *testing.T) {
 	files := f.files.fresh(t)
 	files.put(t, "--delegation", "authority.json", []byte("{}"))
 	files.refuse(t, "authority")
+	t.Run("wrong_kind", func(t *testing.T) {
+		files := f.files.fresh(t)
+		raw := bytes.Replace(readFixture(t, files["--delegation"]), []byte(`"kind":"delegation"`), []byte(`"kind":"root_rotation"`), 1)
+		files.put(t, "--delegation", "authority.json", raw)
+		files.refuse(t, "authority")
+	})
 	files = f.files.fresh(t)
 	files["--issued-at"] = "2026-01-02T00:00:00Z"
 	files["--expires-at"] = "2026-01-03T00:00:00Z"
@@ -166,6 +187,27 @@ func (f setFixture) authority(t *testing.T) {
 }
 
 func (f setFixture) inputs(t *testing.T) {
+	t.Run("at_limits", func(t *testing.T) {
+		files := f.files.fresh(t)
+		for _, flag := range []string{"--sbom", "--license"} {
+			files.put(t, flag, filepath.Base(files[flag]), nil)
+			commandFileCheck(t, os.Truncate(files[flag], 64<<20))
+		}
+		const limit = 1 << 20
+		var sums strings.Builder
+		sums.WriteString(strings.Join(files.sums(t), ""))
+		// Leave room for a final line whose filename fills the remaining bytes.
+		prefix := fixtureSum(nil) + "  other-"
+		for i := 0; sums.Len() < limit-256; i++ {
+			fmt.Fprintf(&sums, "%s%d\n", prefix, i)
+		}
+		sums.WriteString(prefix)
+		sums.WriteString(strings.Repeat("z", limit-sums.Len()-1))
+		sums.WriteByte('\n')
+		files.put(t, "--checksums", "component-set-checksums.txt", []byte(sums.String()))
+		setSuccess(t, files.args(), files["--out"])
+	})
+	t.Run("generation_limit", f.generationLimit)
 	for flag, limit := range map[string]int64{"--checksums": 1 << 20, "--delegation": 16384, "--sbom": 64 << 20, "--license": 64 << 20} {
 		t.Run(strings.TrimPrefix(flag, "--"), func(t *testing.T) {
 			files := f.files.fresh(t)
@@ -188,6 +230,31 @@ func (f setFixture) inputs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (f setFixture) generationLimit(t *testing.T) {
+	_, want := f.expected(t, f.files)
+	cmd := newSetCommand()
+	cmd.generationLimit = want.UnpackedBytes
+	files := f.files.fresh(t)
+	var stderr bytes.Buffer
+	pub := publisher{removeScratch: os.Remove}
+	if cmd.run(files.args()[1:], &stderr, pub) != 0 || stderr.Len() != 0 {
+		t.Fatal("set refused at the exact generation limit")
+	}
+	if _, err := trust.ParseComponentSet(readFixture(t, files["--out"])); err != nil {
+		t.Fatal("invalid set at the generation limit")
+	}
+	var info setInfo
+	commandFileCheck(t, json.Unmarshal(readFixture(t, files["--out"]+".info.json"), &info))
+	if info.UnpackedBytes != want.UnpackedBytes || info.TwoGenerationRemainingBytes != 0 {
+		t.Fatal("incorrect remaining bytes at the generation limit")
+	}
+	cmd.generationLimit--
+	files = f.files.fresh(t)
+	result := cmd.run(files.args()[1:], &stderr, pub)
+	expectSetRefusal(t, "document", result, &stderr)
+	assertEmptyCommandDestination(t, files["--out"])
 }
 
 func (f setFixture) archives(t *testing.T) {
@@ -213,40 +280,48 @@ func (f setFixture) archives(t *testing.T) {
 			files.refuse(t, "archive")
 		})
 	}
-	c := setCases[3]
-	for _, kind := range []string{"extra", "member", "mode", "role"} {
-		t.Run(kind, func(t *testing.T) {
-			files := f.files.fresh(t)
-			members := []privatezip.Member{{Name: c.member, Mode: 0755, Data: f.programs["worker"]}}
-			where := "archive"
-			switch kind {
-			case "extra":
-				members = append(members, privatezip.Member{Name: "worker/z", Mode: 0644, Data: []byte("extra")})
-			case "member":
-				members[0].Name = "worker/other"
-			case "mode":
-				members[0].Mode = 0644
-			case "role":
-				members[0].Data = f.programs["server"]
-				where = "program"
-			}
-			files.replace(t, c.flag, c.name, setZip(t, "worker", members...))
-			files.refuse(t, where)
-			if where == "archive" {
-				o, ok := parseSetArgs(files.args()[1:])
-				if _, reason := o.inspectComponent(t.Context(), 3, trust.Schema{}); !ok || reason != "archive" {
-					t.Fatal("unexpected inventory passed first inspection")
+	programs := setCases[:4]
+	for i, c := range programs {
+		prefix := strings.TrimSuffix(c.member, c.program)
+		for _, kind := range []string{"extra", "member", "mode", "role"} {
+			t.Run(c.role+"/"+kind, func(t *testing.T) {
+				files := f.files.fresh(t)
+				members := []privatezip.Member{{Name: c.member, Mode: 0755, Data: f.programs[c.role]}}
+				where := "archive"
+				switch kind {
+				case "extra":
+					members = append(members, privatezip.Member{Name: prefix + "z", Mode: 0644, Data: []byte("extra")})
+				case "member":
+					members[0].Name = prefix + "other"
+				case "mode":
+					members[0].Mode = 0644
+				case "role":
+					members[0].Data = f.programs[programs[(i+1)%len(programs)].role]
+					where = "program"
 				}
-			}
-		})
+				files.replace(t, c.flag, c.name, setProgramArchive(t, c.role, members))
+				files.refuse(t, where)
+				if where == "archive" {
+					o, ok := parseSetArgs(files.args()[1:])
+					if _, reason := o.inspectComponent(t.Context(), i, trust.Schema{}); !ok || reason != "archive" {
+						t.Fatal("unexpected inventory passed first inspection")
+					}
+				}
+			})
+		}
 	}
 }
 
 func (f setFixture) programsRefused(t *testing.T) {
 	c := setCases[3]
-	// Hide just one key at a time. A build without VCS stamping omits both.
-	for _, field := range []string{"vcs.revision", "vcs.modified", "-ldflags"} {
-		t.Run("missing_"+field, func(t *testing.T) {
+	// Edit one setting at a time. A build without VCS stamping omits both VCS keys.
+	for _, row := range []struct{ name, from, to string }{
+		{"missing_vcs.revision", "vcs.revision=", "zcs.revision="},
+		{"missing_vcs.modified", "vcs.modified=", "zcs.modified="},
+		{"missing_-ldflags", "-ldflags=", "zldflags="},
+		{"wrong_goos", "GOOS=linux\n", "GOOS=linus\n"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
 			program := slices.Clone(f.programs["worker"])
 			binary, err := elf.NewFile(bytes.NewReader(program))
 			commandFileCheck(t, err)
@@ -255,15 +330,15 @@ func (f setFixture) programsRefused(t *testing.T) {
 				t.Fatal("missing Go build information")
 			}
 			data := program[section.Offset : section.Offset+section.Size]
-			offset := bytes.Index(data, []byte(field+"="))
-			if offset < 0 {
+			offset := bytes.Index(data, []byte(row.from))
+			if offset < 0 || len(row.from) != len(row.to) {
 				t.Fatal("missing original setting")
 			}
-			data[offset] = 'z'
+			copy(data[offset:], row.to)
 			info, err := buildinfo.Read(bytes.NewReader(program))
 			commandFileCheck(t, err)
 			for _, setting := range info.Settings {
-				if setting.Key == field {
+				if strings.HasPrefix(setting.Key+"="+setting.Value+"\n", row.from) {
 					t.Fatal("build setting was still present")
 				}
 			}
