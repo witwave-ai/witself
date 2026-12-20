@@ -884,7 +884,7 @@ Flags:
 | Flag | Description |
 |---|---|
 | `--endpoint URL` | Specific remote managed, staging, private, localhost, or self-hosted API endpoint. |
-| `--bootstrap-token-file PATH` | Use a one-time self-hosted first-operator bootstrap token. Login reports a redirect status and stops without following it. |
+| `--bootstrap-token-file PATH` | Use a one-time self-hosted first-operator bootstrap token. Login stops at a redirect and reports its status and, when available, the target scheme and host. Check that address independently before retrying with `--endpoint`. |
 
 Target flags (not implemented):
 
@@ -1116,7 +1116,11 @@ A saved endpoint and an independent token file form a pair. Reinstalling
 keeps that pair and its recorded account name even without a local account.
 To change the address, also supply a file for that server. To add a file to a
 managed installation, give its endpoint too. Use `--token-file=` to drop the
-pair, including when the old file is missing. If hooks or verification report
+pair, including when the old file is missing or unreadable. To return to the
+same account's own connection, run
+`witself install RUNTIME --account NAME --token-file=` without `--endpoint`.
+Naming the same account alone keeps its independent pair.
+If hooks or verification report
 that a saved file belongs to a different account, clear the pair or select
 the file's owner with `--account`. Naming another account with
 `--account` drops both the pair and its agent selection. Supply `--agent` or
@@ -1129,6 +1133,12 @@ you reinstall. Hooks, MCP tools and `integrations --verify` check the same
 binding, including older files stored under a saved account. A forgotten
 account, a changed account ID or a saved address conflicting with the current
 route causes drift. An independent pair requires no local lookup.
+
+On reinstall, Witself stops using an old custom path inside the account's
+token folder and looks for the agent's standard file. If it's missing, run
+`witself token create --account NAME --agent AGENT_ID` and retry the install.
+Alternatively, supply `--endpoint URL --token-file FILE` with an independent
+file outside saved-account storage.
 
 After a route is set or removed, the CLI prints reinstall commands for affected
 runtimes and a reminder to restart clients. Clearing an already absent route
@@ -4308,9 +4318,10 @@ supplied. Native Windows Codex uses user-scoped hooks.
 Provider-specific capture and routing flags are rejected with `all`; use an
 explicit runtime selector for those controls. `--dry-run` reports the detected
 target set, identity effects, and intended per-runtime actions without changing
-any runtime integration. Lists and `all` show `would refuse` and the reason
-for conflicting routes or saved pairs. With `--json`, each refusal appears in
-the affected runtime's `detail` field.
+any runtime integration. Lists and `all` check the flags each runtime would
+receive. A conflicting route, saved pair, or unsupported flag produces
+`would refuse` in the preview. With `--json`, both preview and install give
+the reason in the affected runtime's `detail` field.
 
 Targets run sequentially through the same ownership and safety checks as an
 individual install. Witself continues after a per-runtime failure, retains any
@@ -5848,7 +5859,7 @@ Flags:
 |---|---|
 | `--read-only` | Serve without create/update/forget/delete tools (inspection-only). |
 | `--profile full\|read-only\|curator-preview\|curator-apply` | Select the exact MCP surface. Curator profiles require a token with the same authenticated access profile; preview exposes 10 curation-only tools and apply exposes 11. |
-| `--token-file PATH` | Use an independent file after checking the installed binding. A separate curator file can use the installed account’s route, pinned at startup. Files in saved account storage are refused. |
+| `--token-file PATH` | Use an independent file after checking the installed binding. For a separate curator credential, use `witself token create` with the matching `--profile` and an `--out` path outside the saved-account folders. Pass that file here to use the installed account’s route, pinned at startup. |
 | `--no-value-tools` | Disable implemented private-value MCP tools (`secret.reveal`, `totp.code`, `password.generate`); value-returning `reference.resolve` must join this gate when implemented. |
 | `--agent NAME_OR_ID` | Operator/admin only: bind the server to one agent principal. Agent tokens are already bound by identity. |
 

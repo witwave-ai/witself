@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	runtimepkg "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -906,6 +908,39 @@ func valueOrDash(value string) string {
 	return value
 }
 
+// Check the flags that reach an individual installer before taking any locks.
+// Explicit false values still count as flags on runtimes without hooks.
+func validateRuntimeInstallFlags(runtime, platform string, setFlags map[string]bool, capture string, managedHooks, userHooks, routingOnly bool) error {
+	if !supportsTranscriptHooksForPlatform(runtime, platform) {
+		for _, name := range []string{"capture", "managed-hooks", "user-hooks"} {
+			if setFlags[name] {
+				return fmt.Errorf("--%s is not supported for %s because this integration has no transcript hooks", name, runtime)
+			}
+		}
+	}
+	if userHooks && setFlags["managed-hooks"] && managedHooks {
+		return errors.New("--user-hooks conflicts with --managed-hooks")
+	}
+	if managedHooks && !supportsManagedHooksForPlatform(runtime, platform) {
+		return fmt.Errorf("%s does not support administrator-managed hooks on %s; use user-scoped hooks", runtime, platform)
+	}
+	if routingOnly {
+		if runtime == transcriptcapture.RuntimeAntigravity {
+			return errors.New("--routing-only is not supported for antigravity because its MCP binding and always-on routing policy are one transactionally managed integration unit")
+		}
+		for _, name := range slices.Sorted(maps.Keys(setFlags)) {
+			if name != "routing-only" {
+				return fmt.Errorf("--routing-only conflicts with --%s", name)
+			}
+		}
+	}
+	if setFlags["capture"] {
+		_, err := transcriptcapture.NormalizeMode(capture)
+		return err
+	}
+	return nil
+}
+
 func bulkInstallPreview(
 	status integrationRuntimeStatus,
 	setFlags map[string]bool,
@@ -1061,7 +1096,11 @@ func installBulkCmd(targets, args []string) int {
 		return 2
 	}
 	setFlags := map[string]bool{}
-	fs.Visit(func(current *flag.Flag) { setFlags[current.Name] = true })
+	fs.Visit(func(current *flag.Flag) {
+		if current.Name != "dry-run" && current.Name != "json" {
+			setFlags[current.Name] = true
+		}
+	})
 	for _, unsupported := range []string{"capture", "routing-only"} {
 		if targets == nil && setFlags[unsupported] {
 			fmt.Fprintf(os.Stderr, "witself: --%s is provider-specific and is not supported with `install all`; use an explicit runtime list\n", unsupported)
@@ -1101,9 +1140,10 @@ func installBulkCmd(targets, args []string) int {
 	const singleInstall = "witself install %s --endpoint URL --token-file FILE"
 	needsEndpoint := *tokenFile != "" && *endpoint == ""
 	clearPair := setFlags["token-file"] && *tokenFile == ""
+	var fileOwner string
 	var fileErr error
 	if *tokenFile != "" && !*routingOnly {
-		fileErr = checkIndependentTokenFile(*tokenFile)
+		fileOwner, fileErr = savedTokenOwner(*tokenFile)
 	}
 	statuses := bulkInstallTargets(targets)
 	results := make([]bulkIntegrationResult, 0, len(statuses))
@@ -1137,7 +1177,7 @@ func installBulkCmd(targets, args []string) int {
 		if status.saved != nil {
 			previous = *status.saved
 		}
-		if fileErr == nil && setFlags["token-file"] && *endpoint != "" && !bulkTokenMatches(previous, *endpoint) {
+		if fileErr == nil && fileOwner == "" && setFlags["token-file"] && *endpoint != "" && !bulkTokenMatches(previous, *endpoint) {
 			detail := "not installed for this endpoint. To add a pair, run " + fmt.Sprintf(singleInstall, status.Runtime)
 			if clearPair {
 				detail = "not installed for this endpoint. To clear its pair, run witself install " + status.Runtime + " --token-file="
@@ -1147,17 +1187,39 @@ func installBulkCmd(targets, args []string) int {
 		}
 		attempted++
 		var refusal error
+		refusalCode := 2
 		switch {
 		case fileErr != nil:
 			refusal = fmt.Errorf("witself install %s: %w", status.Runtime, fileErr)
+		case fileOwner != "":
+			refusal = fmt.Errorf("witself install %s: %w", status.Runtime, savedAccountFileError(fileOwner, previous))
 		case needsEndpoint:
 			refusal = fmt.Errorf("--token-file requires --endpoint for a runtime list or install all. For one runtime use "+singleInstall, status.Runtime)
 		case clearPair && setFlags["endpoint"] && *endpoint == "":
 			refusal = fmt.Errorf("omit --endpoint= to clear saved pairs or run witself install %s --token-file=", status.Runtime)
 		case !*routingOnly:
-			if _, err := resolveInstallConnection(previous, *account, *endpoint, *tokenFile, setFlags); err != nil {
+			plan, err := resolveInstallConnection(previous, *account, *endpoint, *tokenFile, setFlags)
+			if err != nil {
+				refusal = fmt.Errorf("witself install %s: %w", status.Runtime, err)
+			} else if err := plan.checkFiles(previous, *realm, *agent, *endpoint, setFlags); err != nil {
+				refusalCode = 1
 				refusal = fmt.Errorf("witself install %s: %w", status.Runtime, err)
 			}
+		}
+		var hookArgs []string
+		var hookDetail string
+		if refusal == nil {
+			flags, managed, user := setFlags, *managedHooks, *userHooks
+			if targets == nil {
+				// "all" adapts hook flags to each runtime before validation.
+				hookArgs, hookDetail = bulkInstallHookArgs(status, setFlags, managed, user)
+				flags = maps.Clone(setFlags)
+				managed = slices.Contains(hookArgs, "--managed-hooks")
+				user = slices.Contains(hookArgs, "--user-hooks")
+				flags["managed-hooks"] = managed || slices.Contains(hookArgs, "--managed-hooks=false")
+				flags["user-hooks"] = user
+			}
+			refusal = validateRuntimeInstallFlags(status.Runtime, integrationCatalogGOOS, flags, *capture, managed, user, *routingOnly)
 		}
 		if refusal != nil {
 			outcome := "failed"
@@ -1165,16 +1227,11 @@ func installBulkCmd(targets, args []string) int {
 				outcome = "would refuse"
 			}
 			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: outcome, Detail: refusal.Error()})
-			exitCode = 2
+			exitCode = max(exitCode, refusalCode)
 			continue
 		}
 		action, detail := bulkInstallPreview(status, setFlags, *account, *realm, *agent, *location, *endpoint, *tokenFile)
-		var hookArgs []string
-		var hookDetail string
-		if targets == nil {
-			hookArgs, hookDetail = bulkInstallHookArgs(status, setFlags, *managedHooks, *userHooks)
-			detail = joinBulkDetails(detail, hookDetail)
-		}
+		detail = joinBulkDetails(detail, hookDetail)
 		if *routingOnly {
 			action = "would refresh"
 			detail = "static routing only"
@@ -1217,6 +1274,9 @@ func installBulkCmd(targets, args []string) int {
 	if err := writeBulkIntegrationOutput(integrationsWriter(), "install", results, *dryRun, *jsonOutput); err != nil {
 		fmt.Fprintf(os.Stderr, "witself: encode bulk installation results: %v\n", err)
 		return 1
+	}
+	if attempted == 0 && fileOwner != "" {
+		fileErr = savedAccountFileError(fileOwner, transcriptcapture.Config{})
 	}
 	if attempted == 0 && fileErr != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", fileErr)

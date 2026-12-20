@@ -95,7 +95,8 @@ func TestMCPTokenOverrideRefusals(t *testing.T) {
 				if err := os.Symlink(managed, file); err != nil {
 					t.Fatal(err)
 				}
-				want = errors.New("this token file belongs to a saved account. Use --account " + cfg.Account + " and omit --token-file and --endpoint to follow its route")
+				want = errors.New("this token file belongs to a saved account. Use --token-file FILE with a separate curator token in a file outside the saved-account folders. " +
+					"For example, run witself token create --account ACCOUNT --agent AGENT_ID --profile curator-preview --name curator --ttl 30m --out FILE")
 			}
 			if reason != "managed-override" {
 				if err := os.WriteFile(file, []byte(rand.Text()), 0o600); err != nil {

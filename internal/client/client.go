@@ -291,6 +291,8 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	url := strings.TrimRight(endpoint, "/") + "/v1/auth/bootstrap"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -298,14 +300,9 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	// A 307 or 308 could replay the bootstrap credential in the POST body.
-	cl := &http.Client{
-		Timeout: 15 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	resp, err := cl.Do(req)
+	// Make exactly one exchange. A 307 or 308 could replay the POST body,
+	// and Client.Do can echo a malformed Location before CheckRedirect runs.
+	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", endpoint, err)
 	}
@@ -313,6 +310,13 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 
 	switch resp.StatusCode {
 	case http.StatusOK:
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		target, err := resp.Location()
+		if err != nil || target.Scheme == "" || target.Host == "" {
+			return nil, fmt.Errorf("the server answered with a redirect (%d) without a usable address. Check the server address independently and run again with --endpoint", resp.StatusCode)
+		}
+		origin := neturl.URL{Scheme: target.Scheme, Host: target.Host}
+		return nil, fmt.Errorf("the server answered with a redirect (%d) to %s. Check that address independently and run again with --endpoint", resp.StatusCode, origin.String())
 	case http.StatusUnauthorized:
 		return nil, fmt.Errorf("invalid or already-used bootstrap token")
 	default:

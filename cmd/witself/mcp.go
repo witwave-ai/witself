@@ -137,6 +137,15 @@ func newConfiguredMCPBackend(cfg transcriptcapture.Config, profile string) (conf
 	return backend, nil
 }
 
+func checkMCPTokenOverride(profile, path string) error {
+	err := checkIndependentTokenFile(path, transcriptcapture.Config{})
+	if isCuratorMCPProfile(profile) && errors.Is(err, errSavedAccountTokenFile) {
+		return fmt.Errorf("%w. Use --token-file FILE with a separate curator token in a file outside the saved-account folders. "+
+			"For example, run witself token create --account ACCOUNT --agent AGENT_ID --profile %s --name curator --ttl 30m --out FILE", errSavedAccountTokenFile, profile)
+	}
+	return err
+}
+
 // Validate the original binding before substituting a separate credential.
 // Keep the saved record intact and pin the account that supplied the address.
 func newMCPServeBackend(cfg transcriptcapture.Config, profile, override string) (configuredMCPBackend, error) {
@@ -147,7 +156,7 @@ func newMCPServeBackend(cfg transcriptcapture.Config, profile, override string) 
 	if err != nil {
 		return configuredMCPBackend{}, err
 	}
-	if err := checkIndependentTokenFile(override); err != nil {
+	if err := checkMCPTokenOverride(profile, override); err != nil {
 		return configuredMCPBackend{}, err
 	}
 	return configuredMCPBackend{
@@ -190,7 +199,7 @@ func (b configuredMCPBackend) connectRoute(ctx context.Context) (agentConnection
 	cfg := b.cfg
 	if b.tokenOverride != "" {
 		// A long-running client can outlive the file or a symlink to it.
-		if err := checkIndependentTokenFile(b.tokenOverride); err != nil {
+		if err := checkMCPTokenOverride(b.curationProfile, b.tokenOverride); err != nil {
 			return agentConnection{}, err
 		}
 		if cfg.Endpoint == "" && b.routeSnapshot != nil && b.routeSnapshot.Route != nil {

@@ -119,14 +119,24 @@ func savedAccountTokenFile(path string) (bool, error) {
 	return owner != "", err
 }
 
-func checkIndependentTokenFile(path string) error {
+func checkIndependentTokenFile(path string, previous transcriptcapture.Config) error {
 	owner, err := savedTokenOwner(path)
 	if err != nil || owner == "" {
 		return err
 	}
+	return savedAccountFileError(owner, previous)
+}
+
+func savedAccountFileError(owner string, previous transcriptcapture.Config) error {
 	_, acct, err := local.ResolveAccount(owner)
 	if err != nil {
 		return fmt.Errorf("%w. Check --account %s: %w", errSavedAccountTokenFile, owner, err)
+	}
+	if owner == previous.Account && previous.TokenFile != "" {
+		// Naming the same account leaves an independent pair in place.
+		if savedOwner, err := savedTokenOwner(previous.TokenFile); err != nil || savedOwner == "" {
+			return fmt.Errorf("%w. Use --account %s --token-file= to drop the saved pair and use the account's connection. Omit --endpoint", errSavedAccountTokenFile, owner)
+		}
 	}
 	if acct.Route == nil {
 		return fmt.Errorf("%w. Use --account %s and omit --token-file. You can keep or drop --endpoint", errSavedAccountTokenFile, owner)
@@ -144,6 +154,7 @@ type installConnection struct {
 	lookupErr                    error
 	discardedEndpoint            bool
 	droppedPair                  bool
+	migratingFile                bool
 }
 
 // Preview and install make the same decision. Only install prints notices,
@@ -164,7 +175,7 @@ func resolveInstallConnection(previous transcriptcapture.Config, account, endpoi
 	drop := flags["token-file"] && tokenFile == ""
 	plan.droppedPair = previous.TokenFile != "" && (other || drop)
 	if tokenFile != "" {
-		if err := checkIndependentTokenFile(tokenFile); err != nil {
+		if err := checkIndependentTokenFile(tokenFile, previous); err != nil {
 			return plan, err
 		}
 	}
@@ -180,11 +191,12 @@ func resolveInstallConnection(previous transcriptcapture.Config, account, endpoi
 			// Migrate an older record to the named credential. Never reuse
 			// its path as an independent override.
 			previous.TokenFile = ""
+			plan.migratingFile = tokenFile == ""
 		}
 	}
 	pair := previous.TokenFile != "" && !plan.droppedPair
 	if pair && flags["endpoint"] && !sameEndpoint(endpoint, previous.Endpoint) && !flags["token-file"] {
-		return plan, errors.New("the saved token file belongs to another endpoint; also give --token-file for that server or --token-file= to drop the saved pair")
+		return plan, fmt.Errorf("the saved token file belongs to another endpoint. To use the account's connection, omit --endpoint and use --account %s --token-file= to drop the saved pair. For another server, also give --token-file for that server", previous.Account)
 	}
 	if tokenFile != "" && endpoint == "" && (!pair || flags["endpoint"]) {
 		return plan, errors.New("give --endpoint for that token file")
@@ -219,7 +231,7 @@ func resolveInstallConnection(previous transcriptcapture.Config, account, endpoi
 		}
 		if !flags["token-file"] {
 			if info, err := os.Stat(tokenFile); err != nil || info.IsDir() {
-				return plan, errors.New("cannot open the saved token file; use --token-file= to drop the saved pair")
+				return plan, errSavedFileAccess
 			}
 		}
 		return plan, nil
@@ -237,6 +249,9 @@ func resolveInstallConnection(previous transcriptcapture.Config, account, endpoi
 	if snapshot != nil && snapshot.Route != nil {
 		if !sameEndpoint(endpoint, snapshot.Route.Endpoint) {
 			if flags["endpoint"] {
+				if drop && previous.TokenFile != "" && account == previous.Account {
+					return plan, fmt.Errorf("this account has a local connection route; omit --endpoint and use --account %s --token-file= to drop the saved pair and follow the route", account)
+				}
 				return plan, errors.New("this account has a local connection route; omit --endpoint to use it, or also give --token-file with a token file that is not stored under a saved account")
 			}
 			plan.discardedEndpoint = true
@@ -244,6 +259,79 @@ func resolveInstallConnection(previous transcriptcapture.Config, account, endpoi
 		plan.endpoint = ""
 	}
 	return plan, nil
+}
+
+var errSavedFileAccess = errors.New("cannot open the saved token file; use --token-file= to drop the saved pair")
+
+// Check access before an install can leave lock files behind. Do not consume
+// the credential or open a pipe while planning a refresh.
+func checkInstallFileAccess(path string) error {
+	info, err := os.Stat(path)
+	if err == nil {
+		if info.Mode()&os.ModeNamedPipe != 0 {
+			return nil
+		}
+		if info.IsDir() {
+			return &os.PathError{Op: "read", Path: path, Err: errors.New("is a directory")}
+		}
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+func (p installConnection) checkFiles(previous transcriptcapture.Config, realm, agent, endpoint string, flags map[string]bool) error {
+	if p.tokenFile != "" {
+		err := checkInstallFileAccess(p.tokenFile)
+		if err != nil && !flags["token-file"] {
+			return errSavedFileAccess
+		}
+		return err
+	}
+	if !p.migratingFile || p.lookupErr != nil {
+		return nil
+	}
+	realm, agent = agentSelectors(p.selectors(previous, realm, agent, endpoint, flags))
+	// AgentNames includes the pre-realm fallback supported by ReadAgentToken.
+	names, err := local.AgentNames(p.account, realm)
+	if err != nil || (agent == "" && len(names) != 0) {
+		return nil
+	}
+	if agent == "" {
+		agent = previous.Agent
+	}
+	if slices.Contains(names, agent) {
+		return nil
+	}
+	path, err := local.AgentTokenPath(p.account, realm, agent)
+	if err == nil {
+		// A case-insensitive filesystem can resolve a different spelling.
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return p.missingAgentFile(previous, realm, agent)
+		}
+	}
+	return nil
+}
+
+func (p installConnection) selectors(previous transcriptcapture.Config, realm, agent, endpoint string, flags map[string]bool) (string, string) {
+	if !flags["realm"] && strings.TrimSpace(os.Getenv("WITSELF_REALM")) == "" {
+		realm = previous.Realm
+	}
+	if !flags["agent"] && strings.TrimSpace(os.Getenv("WITSELF_AGENT")) == "" &&
+		endpoint == "" && !flags["token-file"] && !p.droppedPair {
+		agent = previous.Agent
+	}
+	return realm, agent
+}
+
+func (p installConnection) missingAgentFile(previous transcriptcapture.Config, realm, agent string) error {
+	id := previous.AgentID
+	if id == "" || agent != previous.Agent || realm != previous.Realm || p.account != previous.Account {
+		id = "AGENT_ID"
+	}
+	return fmt.Errorf("the old token file in saved-account storage is no longer used. To create the missing file for agent %s, run witself token create --account %s --agent %s. Or reinstall with --endpoint URL --token-file FILE using an independent file outside saved-account storage", agent, p.account, id)
 }
 
 // A saved token file goes only to the endpoint it was saved with. This pair
@@ -337,7 +425,8 @@ func connectInstalledAgent(ctx context.Context, cfg transcriptcapture.Config, sn
 	}
 	conn, err := connectAgentWithRoute(ctx, cfg.Account, cfg.Realm, cfg.Agent, cfg.Endpoint, cfg.TokenFile, connectionLocate, snapshot)
 	if err != nil {
-		if savedFile && errors.Is(err, os.ErrNotExist) {
+		var fileErr *os.PathError
+		if savedFile && errors.As(err, &fileErr) {
 			err = fmt.Errorf("%w. Reinstall with --token-file= to drop the saved endpoint and token file", err)
 		}
 		if savedFile && acct != nil {
@@ -420,29 +509,22 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 	}
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
-	if !supportsTranscriptHooks(runtime) {
-		for _, name := range []string{"capture", "managed-hooks", "user-hooks"} {
-			if setFlags[name] {
-				fmt.Fprintf(os.Stderr, "witself: --%s is not supported for %s because this integration has no transcript hooks\n", name, runtime)
-				return 2
-			}
-		}
-	}
-	if *userHooks && setFlags["managed-hooks"] && *managedHooks {
-		fmt.Fprintln(os.Stderr, "witself: --user-hooks conflicts with --managed-hooks")
-		return 2
-	}
-	if *managedHooks && !supportsManagedHooks(runtime) {
-		fmt.Fprintf(os.Stderr, "witself: %s does not support administrator-managed hooks on %s; use user-scoped hooks\n", runtime, runtimepkg.GOOS)
+	if err := validateRuntimeInstallFlags(runtime, runtimepkg.GOOS, setFlags, *mode, *managedHooks, *userHooks, *routingOnly); err != nil {
+		installRefusal(err)
 		return 2
 	}
 	// A deterministic refusal should not even create persistent lock files.
 	if !*routingOnly {
 		previous, loadErr := transcriptcapture.LoadConfig(runtime)
 		if loadErr == nil || errors.Is(loadErr, os.ErrNotExist) {
-			if _, err := resolveInstallConnection(previous, *account, *endpoint, *tokenFile, setFlags); err != nil {
+			plan, err := resolveInstallConnection(previous, *account, *endpoint, *tokenFile, setFlags)
+			if err != nil {
 				installRefusal(err)
 				return 2
+			}
+			if err := plan.checkFiles(previous, *realm, *agent, *endpoint, setFlags); err != nil {
+				installRefusal(err)
+				return 1
 			}
 		}
 	}
@@ -581,16 +663,6 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 		}
 	}
 	if *routingOnly {
-		if runtime == transcriptcapture.RuntimeAntigravity {
-			fmt.Fprintln(os.Stderr, "witself: --routing-only is not supported for antigravity because its MCP binding and always-on routing policy are one transactionally managed integration unit")
-			return 2
-		}
-		for name := range setFlags {
-			if name != "routing-only" {
-				fmt.Fprintf(os.Stderr, "witself: --routing-only conflicts with --%s\n", name)
-				return 2
-			}
-		}
 		runtimeWorkspace := ""
 		if isGenericProviderRuntime(runtime) {
 			if installed, loadErr := transcriptcapture.LoadConfig(runtime); loadErr == nil {
@@ -737,13 +809,7 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 		fmt.Fprintln(os.Stderr, "witself: this account has a local connection route; the endpoint saved by the earlier installation is not used")
 	}
 	if previousConfigErr == nil {
-		if !setFlags["realm"] && strings.TrimSpace(os.Getenv("WITSELF_REALM")) == "" {
-			*realm = previousConfig.Realm
-		}
-		if !setFlags["agent"] && strings.TrimSpace(os.Getenv("WITSELF_AGENT")) == "" &&
-			*endpoint == "" && !setFlags["token-file"] && !plan.droppedPair {
-			*agent = previousConfig.Agent
-		}
+		*realm, *agent = plan.selectors(previousConfig, *realm, *agent, *endpoint, setFlags)
 		if !setFlags["location"] && strings.TrimSpace(os.Getenv("WITSELF_LOCATION")) == "" {
 			*location = previousConfig.Location.Name
 		}
@@ -839,12 +905,18 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// Provider inspection can change the account binding or a file link.
-	if err := checkIndependentTokenFile(*tokenFile); err != nil {
+	if err := checkIndependentTokenFile(*tokenFile, previousConfig); err != nil {
 		installRefusal(err)
 		return 2
 	}
 	conn, err := connectAgentWithLocator(ctx, *account, *realm, *agent, *endpoint, *tokenFile, connectionLocate)
 	if err != nil {
+		if plan.migratingFile && errors.Is(err, os.ErrNotExist) {
+			r, a := agentSelectors(*realm, *agent)
+			err = plan.missingAgentFile(previousConfig, r, a)
+		} else if *tokenFile != "" && !setFlags["token-file"] {
+			err = fmt.Errorf("%w. Use --token-file= to drop the saved pair", err)
+		}
 		installRefusal(err)
 		return 1
 	}
