@@ -35,16 +35,20 @@ type HandoffJournal struct {
 }
 
 func privatePathComponents(name string) error {
+	return checkPathComponents(name, ReasonStateIO)
+}
+
+func checkPathComponents(name string, invalid Reason) error {
 	if name == "" || !filepath.IsAbs(name) || filepath.Clean(name) != name {
-		return ReasonStateIO
+		return invalid
 	}
 	for current := name; ; current = filepath.Dir(current) {
 		info, err := os.Lstat(current)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return ReasonStateIO
+			return pathFailure(err, invalid, ReasonStateIO)
 		}
 		if err == nil && (!inventoryInfoSafe(info) || (current != name && !info.IsDir())) {
-			return ReasonStateIO
+			return invalid
 		}
 		if filepath.Dir(current) == current {
 			break
@@ -360,8 +364,7 @@ func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, 
 			// Only recovery may return an interrupted intent to staged. These
 			// conditions can pass, and leaving the intent pending would block
 			// later staging. Activation checks everything again before a new intent.
-			// A system error while a payload file is opened still arrives as a
-			// damaged payload and ends in faulted.
+			// Resource and I/O failures leave the generation eligible for retry.
 			j.Generations[name] = HandoffRecord{State: "staged"}
 		default:
 			j.Generations[name] = HandoffRecord{State: "faulted"}
@@ -451,7 +454,7 @@ func retireGeneration(ctx context.Context, s *writerSession, generation string, 
 		g, err = LoadGeneration(root, generation)
 	}
 	if err != nil {
-		return err
+		return activationFailure(err)
 	}
 	if err = descriptorReferences(root, generation); err != nil {
 		return err

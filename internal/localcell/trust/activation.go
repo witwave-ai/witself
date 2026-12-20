@@ -58,7 +58,7 @@ func checkActivation(ctx context.Context, s *writerSession, name string, clock C
 	}
 	g, err := LoadGeneration(root, name)
 	if err != nil {
-		return payload, receipt, err
+		return payload, receipt, activationFailure(err)
 	}
 	v := generationVerifier(g, clock)
 	// Stage persists the current accepted authority here. Generation.Trust is
@@ -76,7 +76,7 @@ func checkActivation(ctx context.Context, s *writerSession, name string, clock C
 		}
 	}
 	if err := RecheckGeneration(root, g); err != nil {
-		return payload, receipt, err
+		return payload, receipt, activationFailure(err)
 	}
 	host := filepath.Join(root, "payload", name, filepath.FromSlash(g.Host))
 	identity, err := readHostIdentity(host)
@@ -137,6 +137,7 @@ func activate(ctx context.Context, s *writerSession, generation string, clock Cl
 	if err != nil {
 		return ServicePayload{}, ActivationReceipt{}, err
 	}
+	recovering := j.Generations[generation].State == "activating"
 	if err = reconcileHandoff(ctx, s, &j, clock); err != nil {
 		return ServicePayload{}, ActivationReceipt{}, err
 	}
@@ -149,6 +150,12 @@ func activate(ctx context.Context, s *writerSession, generation string, clock Cl
 		return ServicePayload{}, ActivationReceipt{}, err
 	}
 	if r.State == "staged" {
+		// A failed recovery may have been transient even across the two
+		// checks above. Preserve a continuing refusal, but require a fresh
+		// call before recording another intent if the failure has cleared.
+		if recovering {
+			return ServicePayload{}, ActivationReceipt{}, ReasonStateIO
+		}
 		if err = handoffTransition(&j, generation, "activating"); err != nil {
 			return ServicePayload{}, ActivationReceipt{}, err
 		}
@@ -170,17 +177,17 @@ func activate(ctx context.Context, s *writerSession, generation string, clock Cl
 
 func readHostIdentity(name string) (HostIdentity, error) {
 	var identity HostIdentity
-	if privatePathComponents(name) != nil {
-		return identity, ReasonPayloadIdentity
+	if err := checkPathComponents(name, ReasonPayloadIdentity); err != nil {
+		return identity, err
 	}
 	f, err := openHostExecutable(name)
 	if err != nil {
-		return identity, ReasonPayloadIdentity
+		return identity, pathFailure(err, ReasonPayloadIdentity, ReasonStateIO)
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || !privateOwned(info) || info.Size() < 0 || info.Size() > MaxArchiveBytes {
-		return identity, ReasonPayloadIdentity
+		return identity, pathFailure(err, ReasonPayloadIdentity, ReasonStateIO)
 	}
 	identity, err = hostFileIdentity(f, info)
 	if err != nil {
@@ -189,11 +196,11 @@ func readHostIdentity(name string) (HostIdentity, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
 	if err != nil || n != info.Size() {
-		return HostIdentity{}, ReasonPayloadIdentity
+		return HostIdentity{}, pathFailure(err, ReasonPayloadIdentity, ReasonStateIO)
 	}
 	after, err := os.Lstat(name)
 	if err != nil || !inventoryInfoSafe(after) || !os.SameFile(info, after) || after.Size() != info.Size() {
-		return HostIdentity{}, ReasonPayloadIdentity
+		return HostIdentity{}, pathFailure(err, ReasonPayloadIdentity, ReasonStateIO)
 	}
 	identity.Size = info.Size()
 	identity.Digest = hex.EncodeToString(h.Sum(nil))

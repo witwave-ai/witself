@@ -39,7 +39,7 @@ func hasVersion(flags, label string) bool {
 		return false
 	}
 	var found bool
-	for flags != "" {
+	for strings.TrimLeft(flags, linkerSpaces) != "" {
 		arg, rest := linkerArgument(flags)
 		flags = rest
 		var assignment string
@@ -48,8 +48,14 @@ func hasVersion(flags, label string) bool {
 			assignment, flags = linkerArgument(flags)
 		case strings.HasPrefix(arg, "-X="), strings.HasPrefix(arg, "--X="):
 			_, assignment, _ = strings.Cut(arg, "=")
-		default:
+		case arg == "-s" || arg == "--s" || arg == "-w" || arg == "--w":
 			continue
+		default:
+			// An unknown flag could consume the next -X as its value.
+			return false
+		}
+		if key, _, ok := strings.Cut(assignment, "="); !ok || !strings.Contains(key, ".") {
+			return false
 		}
 		if value, ok := strings.CutPrefix(assignment, symbol); ok {
 			if found || value != label {

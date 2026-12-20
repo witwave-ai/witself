@@ -8,26 +8,12 @@ import (
 	"syscall"
 )
 
-func openInventoryFile(root *os.Root, name string) (*os.File, error) {
-	before, err := root.Lstat(name)
-	if err != nil || !before.Mode().IsRegular() {
-		return nil, ExtractEntryType
-	}
+func openInventoryPath(root *os.Root, name string) (*os.File, error) {
 	// Root.OpenFile resolves symlinks itself even when O_NOFOLLOW is supplied.
-	// Open the exact pathname with the actual OS flag, then bind that descriptor
-	// back to the confined root before any file bytes are read.
-	file, err := os.OpenFile(filepath.Join(root.Name(), name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	actual, statErr := file.Stat()
-	after, lstatErr := root.Lstat(name)
-	if statErr != nil || lstatErr != nil || !actual.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(before, actual) || !os.SameFile(after, actual) {
-		_ = file.Close()
-		return nil, ExtractEntryType
-	}
-	return file, nil
+	// Open the exact pathname, then bind it back to the confined root.
+	return os.OpenFile(filepath.Join(root.Name(), name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
+
 func inventoryModeMatches(actual os.FileMode, expected os.FileMode) bool {
 	return actual.IsRegular() && actual.Perm() == expected && actual&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0
 }

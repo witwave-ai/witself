@@ -62,6 +62,35 @@ func TestSetLinkerVersion(t *testing.T) {
 	}
 }
 
+func TestSetLinkerFlagAllowlist(t *testing.T) {
+	const prefix = "github.com/witwave-ai/witself/internal/version."
+	const version = setVersionSymbol + "1.2.3"
+	const release = "-s -w -X " + version + " -X " + prefix + "Commit=ab123cd -X " + prefix + "Date=2026-01-02T03:04:05Z"
+	for _, tc := range []struct {
+		flags string
+		want  bool
+	}{
+		{release, true},
+		{"--s --w --X " + version, true},
+		{"-w --X=" + version + "  ", true},
+		{"-s -X=" + version, true},
+		{"-extldflags -X " + version, false},
+		{"-unknown -X " + version, false},
+		{"-X " + version + " --unknown", false},
+		{"-X " + version + " word", false},
+		{"-s=true -X " + version, false},
+		{"-X " + version + " -X", false},
+		{"-X " + version + " -X -s", false},
+		{"-X " + version + " -X=other", false},
+		{"-X " + version + " 'unterminated", false},
+		{"-X \"a.b= -X " + version + " -X c.d=\"", false},
+	} {
+		if got := hasVersion(tc.flags, "1.2.3"); got != tc.want {
+			t.Errorf("hasVersion(%q) = %t, want %t", tc.flags, got, tc.want)
+		}
+	}
+}
+
 func expectSetRefusal(t *testing.T, where string, result int, stderr *bytes.Buffer) {
 	t.Helper()
 	if result != 1 || stderr.String() != "component-release: set refused: "+where+"\n" {

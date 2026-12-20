@@ -62,7 +62,7 @@ func (a channelAncestry) recheck() error {
 	for _, ancestor := range a.existing {
 		info, err := os.Lstat(ancestor.name)
 		if err != nil || !inventoryInfoSafe(info) {
-			return ReasonChannelReceiptInvalid
+			return pathFailure(err, ReasonChannelReceiptInvalid, ReasonStateIO)
 		}
 		identity, err := channelFileIdentity(ancestor.name, info)
 		if err != nil || identity != ancestor.identity {
@@ -72,7 +72,7 @@ func (a channelAncestry) recheck() error {
 	if len(a.missing) != 0 {
 		first := filepath.Join(a.existing[len(a.existing)-1].name, a.missing[0])
 		if _, err := os.Lstat(first); !errors.Is(err, os.ErrNotExist) {
-			return ReasonChannelReceiptInvalid
+			return pathFailure(err, ReasonChannelReceiptInvalid, ReasonStateIO)
 		}
 	}
 	return nil
