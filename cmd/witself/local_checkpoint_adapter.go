@@ -138,7 +138,7 @@ func localCheckpointSignals() (context.Context, context.CancelFunc) {
 // the signal context is made before the handler parses and stopped on return.
 func localCheckpointNamespace(args []string) int {
 	if len(args) == 0 || args[0] != "checkpoint" {
-		_, _ = io.WriteString(os.Stderr, "usage: witself local install|status|remove --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n")
+		_, _ = io.WriteString(os.Stderr, "usage: witself local install|status|remove|start|register --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n")
 		return 2
 	}
 	if len(args) >= 2 && args[1] == "repair-journal" {

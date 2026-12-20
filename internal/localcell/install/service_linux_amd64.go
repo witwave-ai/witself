@@ -1,0 +1,586 @@
+package install
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/hostentry"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"golang.org/x/sys/unix"
+)
+
+// Start replaces this process with the admitted service host.
+func Start(ctx context.Context, root string) (ServiceResult, error) {
+	return serviceDefaults().run(ctx, root, false)
+}
+
+// Register enables the installed generation for this login and confirms health.
+func Register(ctx context.Context, root string) (ServiceResult, error) {
+	return serviceDefaults().run(ctx, root, true)
+}
+
+// All external observations and the process handoff are local to one call.
+type serviceCalls struct {
+	status     func(context.Context, string) (StatusResult, error)
+	prepare    func(context.Context, string) error
+	manager    func() localcell.ServiceAdapter
+	control    func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error)
+	mainPID    func(context.Context, string) int
+	peer       func(context.Context, string) int
+	timeout    func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	pause      func(context.Context, time.Duration)
+	exec       func(string, []string, []string) error
+	closeRange func(uint, uint, uint) error
+}
+
+func serviceDefaults() serviceCalls {
+	return serviceCalls{
+		status: Status, prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter,
+		control: (*localcell.Cell).Control, mainPID: unitPID, peer: socketPeer,
+		timeout: context.WithTimeout, exec: syscall.Exec, closeRange: unix.CloseRange,
+		pause: func(ctx context.Context, d time.Duration) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(d):
+			}
+		},
+	}
+}
+
+type serviceLaunch struct {
+	serviceCalls
+	root    string
+	cell    *localcell.Cell
+	adapter localcell.ServiceAdapter
+	result  ServiceResult
+	applied bool
+}
+
+func (calls serviceCalls) run(ctx context.Context, path string, register bool) (ServiceResult, error) {
+	s := serviceLaunch{serviceCalls: calls}
+	err := s.launch(ctx, path, register)
+	if s.applied && ctx.Err() != nil {
+		err = ServiceRegisteredUnhealthy
+	} else if !s.applied && ctx.Err() != nil {
+		err = ServiceCancelled
+	}
+	if err != nil {
+		s.result.Endpoint, s.result.AlreadyHealthy = "", false
+		return s.result, serviceFailure(err)
+	}
+	return s.result, nil
+}
+
+func serviceFailure(err error) ServiceReason {
+	var reason ServiceReason
+	var status StatusReason
+	var verification trust.Reason
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return ServiceCancelled
+	case errors.Is(err, localcell.ErrLocked), errors.Is(err, lockfile.ErrBusy), errors.Is(err, trust.ReasonInstallationBusy):
+		return ServiceBusy
+	case errors.Is(err, localcell.ErrServiceDesiredState),
+		// The maintenance fence sentinel is private. Its public classifier
+		// matches wrapped causes without exposing or parsing diagnostics.
+		localcell.ClassifyCheckpointFailure(err).Class == "local_maintenance_fence_active":
+		return ServiceStateRefused
+	case errors.Is(err, localcell.ErrServiceOwnershipConflict), errors.As(err, &verification),
+		errors.Is(err, lockfile.ErrUnsafe), errors.Is(err, lockfile.ErrAbsent):
+		return ServiceConflict
+	// A manager lost during registration can leave a running unit behind.
+	case errors.Is(err, localcell.ErrServiceRegistrationFailed):
+		return ServiceRegistrationFailed
+	case errors.Is(err, localcell.ErrServiceManagerUnavailable):
+		return ServiceManagerUnavailable
+	case errors.As(err, &status):
+		switch status {
+		case StatusUnsupported, StatusRequestInvalid, StatusNotInstalled, StatusUnreadable, StatusCancelled:
+			return ServiceReason(status)
+		}
+	case errors.As(err, &reason):
+		return reason
+	}
+	return ServiceFailed
+}
+
+func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	root, err := lockfile.InstallationPhysicalPath(path)
+	if err != nil || len(filepath.Join(root, "service", "control.sock")) > 107 {
+		return ServiceRequestInvalid
+	}
+	s.root = root
+	current, err := s.status(ctx, root)
+	s.result.InstallationID = current.InstallationID
+	if err != nil {
+		return err
+	}
+	if current.State == "unfinished" || current.InstallationID == "" {
+		return ServiceUnfinished
+	}
+	if current.State == "busy" && !register {
+		return ServiceBusy
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.cell, err = localcell.New(localcell.Config{Root: root, Timeout: time.Minute})
+	if err != nil {
+		return ServiceUnreadable
+	}
+	done, err := s.existing(ctx, register)
+	if done {
+		return nil
+	}
+	if current.State == "busy" {
+		return ServiceBusy
+	}
+	if err != nil {
+		return err
+	}
+	return s.prepareLaunch(ctx, register)
+}
+
+func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, error) {
+	_, err := os.Lstat(filepath.Join(s.root, "service", "descriptor.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, ServiceConflict
+	}
+	d, err := s.descriptor()
+	if err != nil {
+		return false, ServiceConflict
+	}
+	if !register {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.adapter = s.manager()
+	return s.repeat(ctx, d)
+}
+
+// Prepare owns its own writer session. Once that session ends, acquire the
+// handoff fence before the host fence and verify the selected bytes again.
+func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error {
+	root := s.root
+	if err := s.finished(ctx); err != nil {
+		return err
+	}
+	s.result.MayHaveChanged = true
+	if err := s.prepare(ctx, root); err != nil {
+		// Writer-session contention precedes descriptor publication.
+		if errors.Is(err, trust.ReasonInstallationBusy) {
+			s.result.MayHaveChanged = false
+		}
+		return err
+	}
+	handoff, err := lockfile.AcquireExisting(ctx, filepath.Join(root, "payload"), ".handoff.lock")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = handoff.Close() }()
+	d, err := s.descriptor()
+	if err != nil {
+		return ServiceConflict
+	}
+	host, err := hostentry.Open(ctx, root, d.Payload.Generation, d.Payload.Host)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = host.Close() }()
+	want := localcell.ServiceHostAdmission{InstallationID: s.result.InstallationID, Generation: d.Payload.Generation, Host: d.Payload.Host}
+	if host.Admission != want {
+		return ServiceConflict
+	}
+	if err := s.finished(ctx); err != nil {
+		return err
+	}
+	if d.Faulted || d.DesiredState == "maintenance" {
+		return ServiceStateRefused
+	}
+	if err := s.cell.SetServiceDesiredState(ctx, "running"); err != nil {
+		return err
+	}
+	d.DesiredState = "running"
+	d.Revision++
+	fresh, err := s.descriptor()
+	if err != nil || fresh.Faulted || !reflect.DeepEqual(fresh, d) {
+		return ServiceConflict
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.launchFresh(ctx, fresh, host, handoff, register)
+}
+
+func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.ServiceDescriptor, host *hostentry.Start, handoff *lockfile.Guard, register bool) error {
+	var plan localcell.ServicePlan
+	var err error
+	if register {
+		if s.adapter == nil {
+			s.adapter = s.manager()
+		}
+		plan, err = s.adapter.Plan(ctx, fresh)
+		if err != nil {
+			return err
+		}
+		if plan.RequiredPrivilege != "user" || !reflect.DeepEqual(plan.Spec, fresh) {
+			return ServiceConflict
+		}
+		if err := checkObservation(plan.Observation); err != nil {
+			return err
+		}
+	}
+	if err := handoff.Revalidate(ctx); err != nil {
+		return err
+	}
+	if err := host.Revalidate(ctx); err != nil {
+		return err
+	}
+	if !register {
+		return s.replace(ctx, fresh.Payload.Host)
+	}
+	// Release the host lock for the manager's new host.
+	// Keep the handoff fence until Apply has returned, never during health.
+	if err := host.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.adapter.Apply(ctx, plan); err != nil {
+		if serviceFailure(err) == ServiceFailed {
+			return ServiceRegistrationFailed
+		}
+		return err
+	}
+	s.applied = true
+	if err := handoff.Close(); err != nil {
+		return err
+	}
+	_, err = s.confirm(ctx, fresh)
+	return err
+}
+
+func (s *serviceLaunch) finished(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	i, err := s.cell.Inspect(ctx)
+	switch {
+	case err != nil:
+		return ServiceUnreadable
+	case i.Locked:
+		return ServiceBusy
+	case i.Manifest == nil || !i.Manifest.Installed || i.Manifest.RemovalRetained,
+		i.Interrupted != nil && (i.Interrupted.Operation == "install" || i.Interrupted.Operation == "update"):
+		return ServiceUnfinished
+	case i.Manifest.InstallationID != s.result.InstallationID:
+		return ServiceConflict
+	}
+	return ctx.Err()
+}
+
+func (s *serviceLaunch) descriptor() (localcell.ServiceDescriptor, error) {
+	d, err := s.cell.ServiceDescriptor()
+	if err != nil {
+		return d, err
+	}
+	root, generation, ok := hostentry.ExecutableLayout(d.Payload.Host)
+	if !ok || root != s.root || d.Root != root || d.InstallationID != s.result.InstallationID ||
+		d.Adapter != "systemd-user" || d.Payload.Generation != generation || d.Payload.Args == nil || len(d.Payload.Args) != 0 {
+		return d, ServiceConflict
+	}
+	return d, nil
+}
+
+func checkObservation(o localcell.ServiceObservation) error {
+	if o.Registered && !o.Owned {
+		return ServiceConflict
+	}
+	if !o.Available {
+		return ServiceManagerUnavailable
+	}
+	return nil
+}
+
+func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescriptor) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	o, err := s.adapter.Inspect(ctx, d)
+	if err != nil {
+		return false, err
+	}
+	if err := checkObservation(o); err != nil {
+		return false, err
+	}
+	if !o.Registered || d.DesiredState != "running" || d.Faulted {
+		return false, nil
+	}
+	return s.confirm(ctx, d)
+}
+
+// confirm brackets the authenticated observation with live manager and socket
+// evidence. An inactive owned file alone must never identify a foreground host.
+func (s *serviceLaunch) confirm(parent context.Context, d localcell.ServiceDescriptor) (bool, error) {
+	ctx, cancel := s.timeout(parent, 5*time.Minute)
+	defer cancel()
+	for ctx.Err() == nil {
+		retry, err := s.observe(ctx, d)
+		if ctx.Err() != nil {
+			break
+		}
+		if err != nil {
+			return false, err
+		}
+		if s.result.Endpoint != "" {
+			s.result.AlreadyHealthy = !s.applied
+			return true, nil
+		}
+		if !s.applied && !retry {
+			return false, nil
+		}
+		s.pause(ctx, 250*time.Millisecond)
+	}
+	if s.applied {
+		return false, ServiceRegisteredUnhealthy
+	}
+	return false, ServiceBusy
+}
+
+func (s *serviceLaunch) livePID(ctx context.Context) int {
+	pid := s.mainPID(ctx, s.result.InstallationID)
+	if pid == unitFailed && ctx.Err() == nil {
+		return pid
+	}
+	if pid <= 1 || ctx.Err() != nil || s.peer(ctx, s.root) != pid {
+		return 0
+	}
+	return pid
+}
+
+func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescriptor) (retry bool, err error) {
+	pid := s.livePID(ctx)
+	if s.applied && pid == unitFailed {
+		return false, ServiceRegisteredUnhealthy
+	}
+	if pid <= 0 || ctx.Err() != nil {
+		return false, nil
+	}
+	action := "observe"
+	if s.applied {
+		action = "health"
+	}
+	h, err := s.control(s.cell, ctx, action)
+	if ctx.Err() != nil || s.livePID(ctx) != pid {
+		return false, nil
+	}
+	if err != nil {
+		return s.applied || serviceFailure(err) == ServiceBusy, nil
+	}
+	if ctx.Err() != nil || h.WorkInFlight || h.State == "busy" {
+		return true, nil
+	}
+	if !h.Healthy || h.State != "running" || h.DesiredState != "running" || h.Generation != d.Payload.Generation {
+		return false, nil
+	}
+	o, err := s.adapter.Inspect(ctx, d)
+	if err == nil {
+		err = checkObservation(o)
+	}
+	if err != nil {
+		if s.applied {
+			switch serviceFailure(err) {
+			case ServiceManagerUnavailable, ServiceBusy:
+				return true, nil
+			}
+		}
+		return false, err
+	}
+	if !o.Registered {
+		return false, nil
+	}
+	fresh, err := s.descriptor()
+	if err != nil || !reflect.DeepEqual(fresh, d) {
+		return false, ServiceConflict
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	current, err := s.status(ctx, s.root)
+	if errors.Is(err, StatusCancelled) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if s.applied {
+			return false, ServiceRegisteredUnhealthy
+		}
+		return false, ServiceCancelled
+	}
+	if err != nil {
+		return false, ServiceStatusUnavailable
+	}
+	if current.InstallationID != d.InstallationID {
+		return false, ServiceConflict
+	}
+	if current.State != "running" || !current.Ready {
+		return true, nil
+	}
+	if current.Endpoint == "" {
+		return false, ServiceStatusUnavailable
+	}
+	s.result.Endpoint = current.Endpoint
+	return false, nil
+}
+
+func unitPID(ctx context.Context, id string) int {
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	command := unitShow(bounded, id, "ActiveState,MainPID")
+	if command == nil {
+		return 0
+	}
+	raw, err := command.Output()
+	if err != nil {
+		return 0
+	}
+	return parseUnitPID(string(raw))
+}
+
+// Mirror the user adapter's absolute tool search and session environment.
+func unitShow(ctx context.Context, id, properties string) *exec.Cmd {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		current, err := user.LookupId(strconv.Itoa(os.Getuid()))
+		if err != nil || !filepath.IsAbs(current.HomeDir) {
+			return nil
+		}
+		home = current.HomeDir
+	}
+	home = filepath.Clean(home)
+	config := os.Getenv("XDG_CONFIG_HOME")
+	if config == "" {
+		config = filepath.Join(home, ".config")
+	}
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if !filepath.IsAbs(config) || !filepath.IsAbs(dir) || os.Getuid() != os.Geteuid() {
+		return nil
+	}
+	for _, path := range []string{"/usr/bin/systemctl", "/bin/systemctl"} {
+		info, err := os.Stat(path)
+		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+			cmd := exec.CommandContext(ctx, path, "--user", "show", "witself-cell-"+id+".service", "--property="+properties, "--no-pager")
+			cmd.Env = []string{"XDG_RUNTIME_DIR=" + dir, "DBUS_SESSION_BUS_ADDRESS=unix:path=" + dir + "/bus",
+				"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Clean(config)}
+			return cmd
+		}
+	}
+	return nil
+}
+
+// The unit never restarts by itself, so its failure is final.
+const unitFailed = -1
+
+func parseUnitPID(raw string) int {
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	if len(lines) != 2 {
+		return 0
+	}
+	if lines[1] == "ActiveState=active" {
+		lines[0], lines[1] = lines[1], lines[0]
+	}
+	if slices.Contains(lines, "ActiveState=failed") && slices.Contains(lines, "MainPID=0") {
+		return unitFailed
+	}
+	value, ok := strings.CutPrefix(lines[1], "MainPID=")
+	pid, err := strconv.ParseInt(value, 10, 32)
+	if lines[0] != "ActiveState=active" || !ok || err != nil || pid <= 1 || strconv.FormatInt(pid, 10) != value {
+		return 0
+	}
+	return int(pid)
+}
+
+func socketPeer(ctx context.Context, root string) int {
+	dialer := net.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(ctx, "unix", filepath.Join(root, "service", "control.sock"))
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = conn.Close() }()
+	raw, err := conn.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var pid int
+	err = raw.Control(func(fd uintptr) {
+		cred, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		if err == nil && cred.Uid == uint32(os.Geteuid()) && cred.Pid > 1 {
+			pid = int(cred.Pid)
+		}
+	})
+	if err != nil {
+		return 0
+	}
+	return pid
+}
+
+func (s *serviceLaunch) replace(ctx context.Context, host string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var saved unix.Sigset_t
+	if unix.PthreadSigmask(unix.SIG_SETMASK, &unix.Sigset_t{}, &saved) != nil {
+		return ServiceExecFailed
+	}
+	defer func() { _ = unix.PthreadSigmask(unix.SIG_SETMASK, &saved, nil) }()
+	if protectDescriptors(s.closeRange) != nil {
+		return ServiceExecFailed
+	}
+	environment := []string{"WITSELF_RUNTIME=local", "HOME=" + os.Getenv("HOME"), "USER=" + os.Getenv("USER")}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_ = s.exec(host, []string{host}, environment)
+	return ServiceExecFailed
+}
+
+func protectDescriptors(closeRange func(uint, uint, uint) error) error {
+	err := closeRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC)
+	if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) {
+		return err
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		fd, err := strconv.ParseUint(entry.Name(), 10, 32)
+		if err != nil {
+			return err
+		}
+		if fd > 2 {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil && !errors.Is(err, unix.EBADF) {
+				return err
+			}
+		}
+	}
+	return nil
+}

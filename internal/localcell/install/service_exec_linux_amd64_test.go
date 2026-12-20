@@ -1,0 +1,306 @@
+package install
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell"
+	"golang.org/x/sys/unix"
+)
+
+func buildServiceBinary(t *testing.T, name string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", path, "./cmd/"+name)
+	build.Dir = "../../.."
+	if build.Run() != nil {
+		t.Fatal("could not build " + name)
+	}
+	return path
+}
+
+func serviceSignalSet() unix.Sigset_t {
+	var mask unix.Sigset_t
+	mask.Val[0] = 1<<(unix.SIGINT-1) | 1<<(unix.SIGTERM-1) | 1<<(unix.SIGHUP-1)
+	return mask
+}
+
+func serviceBlocked(t *testing.T) uint64 {
+	t.Helper()
+	var mask unix.Sigset_t
+	removeMust(t, unix.PthreadSigmask(unix.SIG_SETMASK, nil, &mask))
+	return mask.Val[0] & serviceSignalSet().Val[0]
+}
+
+func serviceWait(ctx context.Context, t *testing.T, what string, ready func() bool) {
+	t.Helper()
+	for !ready() {
+		select {
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for " + what)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func serviceLease(t *testing.T, root string, pid int, id string) {
+	t.Helper()
+	var lease struct {
+		PID            int
+		InstallationID string `json:"installation_id"`
+	}
+	if json.Unmarshal(fixtureBytes(t, filepath.Join(root, "service", "lease.json")), &lease) != nil || lease.PID != pid || lease.InstallationID != id {
+		t.Fatal("lease differs from process or installation")
+	}
+}
+
+func TestServiceExec(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if os.Getenv("LC_EXEC_PROBE") == "1" {
+		runtime.LockOSThread()
+		signal.Ignore(syscall.SIGINT, syscall.SIGHUP)
+		mask := serviceSignalSet()
+		removeMust(t, unix.PthreadSigmask(unix.SIG_BLOCK, &mask, nil))
+		cli := os.Getenv("LC_EXEC_CLI")
+		removeMust(t, syscall.Exec(cli, []string{cli, "local", "start", "--root", os.Getenv("LC_EXEC_ROOT")}, os.Environ()))
+		t.Fatal("launcher returned")
+	}
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	for _, tc := range []struct {
+		name           string
+		sweepErr, want error
+	}{
+		{"cancelled", nil, context.Canceled},
+		{"close-range", unix.EPERM, ServiceExecFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.want == context.Canceled {
+				cancel()
+			}
+			s := serviceLaunch{serviceCalls: serviceDefaults()}
+			s.closeRange = func(uint, uint, uint) error { return tc.sweepErr }
+			called := false
+			s.exec = func(string, []string, []string) error {
+				called = true
+				return unix.ENOEXEC
+			}
+			if err := s.replace(ctx, "host"); err != tc.want || called {
+				t.Fatalf("replace returned %v, want %v without exec, called=%t", err, tc.want, called)
+			}
+		})
+	}
+	cli := buildServiceBinary(t, "witself")
+	host := buildServiceBinary(t, "witself-service-host")
+	t.Run("failure", func(t *testing.T) {
+		r, _ := serviceFixture(t)
+		p := removeStage(t, r.Root)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		var saved unix.Sigset_t
+		mask := serviceSignalSet()
+		removeMust(t, unix.PthreadSigmask(unix.SIG_BLOCK, &mask, &saved))
+		defer func() { _ = unix.PthreadSigmask(unix.SIG_SETMASK, &saved, nil) }()
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("USER", "synthetic")
+		t.Setenv("LC_EXTRA", "must-not-survive")
+		extra, err := unix.Dup(0)
+		removeMust(t, err)
+		// Exercise both the first non-standard descriptor and a higher one.
+		if extra == 3 {
+			defer func() { _ = unix.Close(3) }()
+			extra, err = unix.Dup(0)
+			removeMust(t, err)
+		}
+		defer func() { _ = unix.Close(extra) }()
+		fds := []uintptr{3, uintptr(extra)}
+		savedFlags, err := unix.FcntlInt(3, unix.F_GETFD, 0)
+		removeMust(t, err)
+		defer func() { _, _ = unix.FcntlInt(3, unix.F_SETFD, savedFlags) }()
+		check := func() {
+			t.Helper()
+			for _, fd := range fds {
+				flags, err := unix.FcntlInt(fd, unix.F_GETFD, 0)
+				if err != nil || flags&unix.FD_CLOEXEC == 0 {
+					t.Fatalf("descriptor %d is inheritable", fd)
+				}
+			}
+		}
+		for _, cause := range []error{unix.ENOSYS, unix.EINVAL, unix.EPERM} {
+			for _, fd := range fds {
+				_, err := unix.FcntlInt(fd, unix.F_SETFD, 0)
+				removeMust(t, err)
+			}
+			err = protectDescriptors(func(first, last, flags uint) error {
+				if first != 3 || last < 1<<32-1 || flags != unix.CLOSE_RANGE_CLOEXEC {
+					t.Fatal("wrong close range")
+				}
+				return cause
+			})
+			if cause == unix.EPERM {
+				if err != cause {
+					t.Fatal("ambiguous sweep accepted")
+				}
+				continue
+			}
+			removeMust(t, err)
+			check()
+		}
+		c := serviceDefaults()
+		called := false
+		c.exec = func(path string, argv, environment []string) error {
+			called = true
+			if path != p.Host || !slices.Equal(argv, []string{path}) || !slices.Equal(environment, []string{"WITSELF_RUNTIME=local", "HOME=" + os.Getenv("HOME"), "USER=synthetic"}) {
+				t.Fatal("exec argv or environment mismatch")
+			}
+			serviceGuards(t, r.Root, true, true)
+			serviceGuard(t, r.Root, ".owner.lock", false)
+			serviceGuard(t, filepath.Join(r.Root, "run"), "operation.lock", false)
+			if serviceBlocked(t) != 0 {
+				t.Fatal("signal mask not cleared")
+			}
+			check()
+			return unix.ENOEXEC
+		}
+		got, err := c.run(t.Context(), r.Root, false)
+		if err != ServiceExecFailed || !got.MayHaveChanged || !called || serviceBlocked(t) != mask.Val[0] {
+			t.Fatal("exec return or mask restoration")
+		}
+		serviceGuards(t, r.Root, false, false)
+		if _, err := Start(t.Context(), r.Root); err != ServiceExecFailed {
+			t.Fatal("inert program must fail exec")
+		}
+	})
+	t.Run("probe", func(t *testing.T) {
+		r, _ := serviceFixture(t)
+		// cat blocks on stdin without a runtime changing the inherited signal state.
+		payload := removeStageHost(t, r.Root, fixtureBytes(t, "/bin/cat"))
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		self, err := os.Executable()
+		removeMust(t, err)
+		cmd := exec.CommandContext(ctx, self, "-test.run=^TestServiceExec$")
+		cmd.Env = append(os.Environ(), "LC_EXEC_PROBE=1", "LC_EXEC_CLI="+cli, "LC_EXEC_ROOT="+r.Root)
+		f, err := os.Open(os.DevNull)
+		removeMust(t, err)
+		defer func() { _ = f.Close() }()
+		cmd.ExtraFiles = []*os.File{f}
+		output, err := cmd.StdoutPipe()
+		removeMust(t, err)
+		input, err := cmd.StdinPipe()
+		removeMust(t, err)
+		removeMust(t, cmd.Start())
+		defer func() {
+			if cmd.ProcessState == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		}()
+		// Wait until the dynamic loader has closed its transient file handles.
+		_, err = input.Write([]byte{'x'})
+		removeMust(t, err)
+		var ack [1]byte
+		if _, err := io.ReadFull(output, ack[:]); err != nil || ack[0] != 'x' {
+			t.Fatal("exec probe did not preserve standard streams")
+		}
+		proc := filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid))
+		serviceWait(ctx, t, "exec probe", func() bool { target, _ := os.Readlink(filepath.Join(proc, "exe")); return target == payload.Host })
+		if string(fixtureBytes(t, filepath.Join(proc, "cmdline"))) != payload.Host+"\x00" {
+			t.Fatal("extra exec arguments")
+		}
+		fds, err := os.ReadDir(filepath.Join(proc, "fd"))
+		removeMust(t, err)
+		for _, fd := range fds {
+			n, err := strconv.Atoi(fd.Name())
+			removeMust(t, err)
+			if n > 2 {
+				t.Fatal("exec inherited a descriptor above stderr")
+			}
+		}
+		fields := 0
+		for line := range strings.SplitSeq(string(fixtureBytes(t, filepath.Join(proc, "status"))), "\n") {
+			if strings.HasPrefix(line, "SigBlk:") || strings.HasPrefix(line, "SigIgn:") {
+				v, err := strconv.ParseUint(strings.Fields(line)[1], 16, 64)
+				if err != nil || v&serviceSignalSet().Val[0] != 0 {
+					t.Fatal("exec inherited blocked or ignored shutdown signals")
+				}
+				fields++
+			}
+		}
+		if fields != 2 {
+			t.Fatal("missing process signal fields")
+		}
+		serviceGuards(t, r.Root, false, false)
+		removeMust(t, input.Close())
+		removeMust(t, cmd.Wait())
+	})
+	for _, name := range []string{"host", "lease-blocked"} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := serviceFixture(t)
+			payload := removeStageHost(t, r.Root, fixtureBytes(t, host))
+			if name == "lease-blocked" {
+				removeMust(t, os.MkdirAll(filepath.Join(r.Root, "service", "lease.json"), 0700))
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, cli, "local", "start", "--root", r.Root)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			removeMust(t, cmd.Start())
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}()
+			if name == "lease-blocked" {
+				if cmd.Wait() == nil || cmd.ProcessState.ExitCode() != 8 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "service failed") {
+					t.Fatal("admitted lease failure must exit 8 without receipt")
+				}
+				serviceGuards(t, r.Root, false, false)
+				return
+			}
+			pid := cmd.Process.Pid
+			cell, err := localcell.New(localcell.Config{Root: r.Root, Timeout: time.Second})
+			removeMust(t, err)
+			serviceWait(ctx, t, "idle foreground", func() bool {
+				if socketPeer(ctx, r.Root) != pid {
+					return false
+				}
+				h, err := cell.Control(ctx, "observe")
+				return err == nil && !h.WorkInFlight
+			})
+			serviceLease(t, r.Root, pid, removeID)
+			target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+			if err != nil || target != payload.Host {
+				t.Fatal("foreground executable changed")
+			}
+			serviceGuards(t, r.Root, true, false)
+			removeMust(t, syscall.Kill(-pid, syscall.SIGINT))
+			if cmd.Wait() != nil || stdout.Len() != 0 {
+				t.Fatalf("group INT exit %d or receipt", cmd.ProcessState.ExitCode())
+			}
+			if _, err := os.Lstat(filepath.Join(r.Root, "service/control.sock")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("control socket survived")
+			}
+			serviceGuards(t, r.Root, false, false)
+		})
+	}
+}

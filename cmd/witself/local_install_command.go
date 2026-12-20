@@ -17,13 +17,14 @@ import (
 )
 
 type localCellActions struct {
-	free    func(string) error
-	install func(context.Context, install.Request) (localInstallResult, error)
-	status  func(context.Context, string) (install.StatusResult, error)
-	save    func(context.Context, string, local.Account, string, string) error
-	load    func() (*local.Config, error)
-	remove  func(context.Context, install.RemoveRequest) (install.RemoveResult, error)
-	delete  func(string) error
+	start, register func(context.Context, string) (install.ServiceResult, error)
+	free            func(string) error
+	install         func(context.Context, install.Request) (localInstallResult, error)
+	status          func(context.Context, string) (install.StatusResult, error)
+	save            func(context.Context, string, local.Account, string, string) error
+	load            func() (*local.Config, error)
+	remove          func(context.Context, install.RemoveRequest) (install.RemoveResult, error)
+	delete          func(string) error
 }
 
 type localInstallResult struct {
@@ -311,5 +312,77 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 		}
 		r.SignIn = "cleared"
 	}
+	return r.write(out)
+}
+
+var localServiceMessages = map[install.ServiceReason]string{
+	install.ServiceUnsupported: "", install.ServiceRequestInvalid: "", install.ServiceNotInstalled: "",
+	install.ServiceUnreadable: "", install.ServiceCancelled: "", install.ServiceFailed: "",
+	install.ServiceUnfinished:          "Installation, removal or update is unfinished. Check witself local status.",
+	install.ServiceBusy:                "The installation is busy. If a foreground host is running, end it before trying again.",
+	install.ServiceConflict:            "The service or its program could not be matched to this installation.",
+	install.ServiceStateRefused:        "The service cannot enter the running state.",
+	install.ServiceManagerUnavailable:  "The systemd user manager is unavailable. You can run witself local start in the foreground.",
+	install.ServiceRegistrationFailed:  "Registration could not be confirmed. The unit may already exist.",
+	install.ServiceExecFailed:          "The service host could not be launched.",
+	install.ServiceRegisteredUnhealthy: "The unit is registered, but its host did not become healthy.",
+	install.ServiceStatusUnavailable:   "The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in.",
+}
+
+func localServiceCommand(verb string, args []string, a localCellActions, out io.Writer) int {
+	fs := flag.NewFlagSet("local "+verb, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configureCommandUsage(fs, "usage: witself local "+verb+" --root PATH")
+	var root string
+	var seen bool
+	fs.Func("root", "absolute installation path", func(path string) error {
+		if seen {
+			return errors.New("supply --root only once")
+		}
+		root, seen = path, true
+		return nil
+	})
+	if ok, code := parseCommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 0 || !filepath.IsAbs(root) {
+		fs.Usage()
+		return 2
+	}
+	ctx, stop := localServiceContext()
+	defer stop()
+	r := localCellReceipt{Operation: verb, Outcome: "failed"}
+	if os.Setenv("WITSELF_RUNTIME", "local") != nil {
+		return r.problem(out, "failed")
+	}
+	call := a.start
+	if verb == "register" {
+		call = a.register
+	}
+	got, err := call(ctx, root)
+	r.InstallationID = got.InstallationID
+	// A successful foreground exec never returns to the command.
+	if err != nil || verb == "start" {
+		var reason install.ServiceReason
+		if !errors.As(err, &reason) {
+			reason = install.ServiceFailed
+		}
+		message, ok := localServiceMessages[reason]
+		if !ok {
+			reason = install.ServiceFailed
+		}
+		if reason != install.ServiceFailed && !got.MayHaveChanged {
+			r.Outcome = "refused"
+		}
+		r.Reason, r.Message = string(reason), message
+		return r.write(out)
+	}
+	ready := true
+	r.Outcome, r.State, r.Ready, r.Endpoint = "succeeded", "running", &ready, got.Endpoint
+	r.Message = "The unit is registered and healthy."
+	if got.AlreadyHealthy {
+		r.Message = "The unit was already registered and healthy."
+	}
+	r.Message += " The saved route was not changed. Before using this account, compare witself account route show NAME with this endpoint. If different, run witself account route set --local-endpoint URL NAME with this endpoint."
 	return r.write(out)
 }

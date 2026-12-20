@@ -1,0 +1,453 @@
+package install
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"golang.org/x/sys/unix"
+)
+
+type testServiceManager struct {
+	inspect func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error)
+	plan    func(localcell.ServiceDescriptor) (localcell.ServicePlan, error)
+	apply   func(localcell.ServicePlan) error
+}
+
+func (m testServiceManager) Inspect(_ context.Context, d localcell.ServiceIdentity) (localcell.ServiceObservation, error) {
+	return m.inspect(d)
+}
+func (m testServiceManager) Plan(_ context.Context, d localcell.ServiceSpec) (localcell.ServicePlan, error) {
+	return m.plan(d)
+}
+func (m testServiceManager) Apply(_ context.Context, p localcell.ServicePlan) error {
+	return m.apply(p)
+}
+func (testServiceManager) Remove(context.Context, localcell.ServiceIdentity) error {
+	panic("unexpected removal")
+}
+
+func TestServiceRegister(t *testing.T) {
+	t.Run("unavailable-session", func(t *testing.T) {
+		r, _ := serviceFixture(t)
+		removeStage(t, r.Root)
+		removeMust(t, serviceDefaults().prepare(t.Context(), r.Root))
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		// The adapter uses absolute tool paths and rejects a missing session
+		// before its first command. Also catch a switch to searching PATH.
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		bin := t.TempDir()
+		removeWrite(t, bin, "systemctl.calls", nil)
+		tool := filepath.Join(bin, "systemctl")
+		removeMust(t, os.WriteFile(tool, []byte("#!/bin/sh\necho called >> \"$0.calls\"\nexit 1\n"), 0700))
+		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+		_, err := Register(t.Context(), r.Root)
+		if len(fixtureBytes(t, tool+".calls")) != 0 {
+			t.Fatal("invoked systemctl without a user session")
+		}
+		if err != ServiceManagerUnavailable {
+			t.Fatalf("Register without a user session returned %v", err)
+		}
+	})
+	t.Run("pause", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pause := serviceDefaults().pause
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const delay = 10 * time.Millisecond
+			start := time.Now()
+			pause(ctx, delay)
+			if elapsed := time.Since(start); elapsed != delay {
+				t.Fatalf("pause took %s, want %s", elapsed, delay)
+			}
+			cancel()
+			start = time.Now()
+			pause(ctx, delay)
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("cancelled pause took %s", elapsed)
+			}
+		})
+	})
+	t.Run("show", func(t *testing.T) {
+		for _, raw := range []string{"", "ActiveState=active", "MainPID=42", "MainPID=2\nActiveState=inactive", "ActiveState=active\nMainPID=1", "ActiveState=active\nMainPID=0", "ActiveState=active\nMainPID=-2", "ActiveState=active\nMainPID=+3", "ActiveState=active\nMainPID=042", "MainPID=42\nActiveState=active\nMainPID=42", "MainPID=42\nActiveState=active\nActiveState=active", "MainPID=42\nActiveState=active\n\n"} {
+			if parseUnitPID(raw) != 0 {
+				t.Fatal("accepted ambiguous manager reply")
+			}
+		}
+		if parseUnitPID("ActiveState=active\nMainPID=42\n") != 42 || parseUnitPID("MainPID=42\nActiveState=active") != 42 {
+			t.Fatal("manager reply refused")
+		}
+		for raw, want := range map[string]int{"ActiveState=failed\nMainPID=0\n": unitFailed, "MainPID=0\nActiveState=failed": unitFailed,
+			"ActiveState=deactivating\nMainPID=42": 0,
+			"ActiveState=failed\nMainPID=42":       0, "ActiveState=failed\nMainPID=0\nMainPID=0": 0, "ActiveState=inactive\nMainPID=0": 0, "ActiveState=active\nMainPID=-1": 0} {
+			if got := parseUnitPID(raw); got != want {
+				t.Fatalf("manager reply %q gave %d", raw, got)
+			}
+		}
+		home, dir := t.TempDir(), t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("XDG_RUNTIME_DIR", dir)
+		cmd := unitShow(t.Context(), removeID, "ActiveState,MainPID")
+		if cmd == nil {
+			for _, path := range []string{"/usr/bin/systemctl", "/bin/systemctl"} {
+				if _, err := os.Stat(path); err == nil {
+					t.Fatal("unexpected manager lookup failure")
+				}
+			}
+			return
+		}
+		if (cmd.Path != "/usr/bin/systemctl" && cmd.Path != "/bin/systemctl") || !slices.Equal(cmd.Args[1:], []string{"--user", "show", "witself-cell-" + removeID + ".service", "--property=ActiveState,MainPID", "--no-pager"}) || !slices.Equal(cmd.Env, []string{"XDG_RUNTIME_DIR=" + dir, "DBUS_SESSION_BUS_ADDRESS=unix:path=" + dir + "/bus", "HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}) {
+			t.Fatal("unexpected manager arguments or environment")
+		}
+	})
+	r, _ := serviceFixture(t)
+	root := r.Root
+	payload := removeStage(t, root)
+	base := serviceDefaults()
+	const endpoint = "http://127.0.0.1:29991"
+	for _, tc := range []struct {
+		name    string
+		want    ServiceReason
+		applies int
+		repeat  bool
+	}{
+		{"first", "", 1, false}, {"absent", "", 1, false}, {"foreign", ServiceConflict, 0, false},
+		{"unavailable", ServiceManagerUnavailable, 0, false}, {"inspect-error", ServiceFailed, 0, false},
+		{"stale", ServiceConflict, 0, false}, {"privilege", ServiceConflict, 0, false}, {"plan-foreign", ServiceConflict, 0, false}, {"plan-unavailable", ServiceManagerUnavailable, 0, false},
+		{"plan-conflict", ServiceConflict, 0, false}, {"plan-handoff", ServiceConflict, 0, false}, {"plan-host", ServiceConflict, 0, false},
+		{"apply-error", ServiceRegistrationFailed, 1, false}, {"apply-lost", ServiceRegistrationFailed, 1, false}, {"apply-owner", ServiceConflict, 1, false},
+		{"cancel-inspect", ServiceCancelled, 0, false}, {"cancel-plan", ServiceCancelled, 0, false}, {"cancel-apply-error", ServiceCancelled, 1, false},
+		{"cancel-apply", ServiceRegisteredUnhealthy, 1, false}, {"cancel-status", ServiceRegisteredUnhealthy, 1, false},
+		{"early-exit", ServiceRegisteredUnhealthy, 1, false}, {"unit-failed", ServiceRegisteredUnhealthy, 1, false}, {"fails-late", ServiceRegisteredUnhealthy, 1, false}, {"deferred", "", 1, false}, {"generation", ServiceRegisteredUnhealthy, 1, false},
+		{"peer", ServiceRegisteredUnhealthy, 1, false}, {"last-peer", ServiceRegisteredUnhealthy, 1, false}, {"replaced", ServiceRegisteredUnhealthy, 1, false},
+		{"unhealthy", ServiceRegisteredUnhealthy, 1, false}, {"desired", ServiceRegisteredUnhealthy, 1, false}, {"state", ServiceRegisteredUnhealthy, 1, false},
+		{"inflight", ServiceRegisteredUnhealthy, 1, false}, {"status-busy", "", 1, false}, {"status-not-ready", "", 1, false}, {"status-error", ServiceStatusUnavailable, 1, false},
+		{"no-endpoint", ServiceStatusUnavailable, 1, false}, {"id", ServiceConflict, 1, false}, {"descriptor", ServiceConflict, 1, false},
+		{"manager-gap", "", 1, false}, {"cancel-control", ServiceRegisteredUnhealthy, 1, false},
+		{"cancel-pid", ServiceRegisteredUnhealthy, 1, false}, {"cancel-peer", ServiceRegisteredUnhealthy, 1, false},
+		{"lost-unit", ServiceRegisteredUnhealthy, 1, false}, {"lost-owner", ServiceConflict, 1, false},
+		{"inactive", "", 1, false}, {"inactive-foreground", ServiceBusy, 0, false}, {"busy-unregistered", ServiceBusy, 0, false},
+		{"failed-before", "", 1, false}, {"repeat", "", 0, true}, {"repeat-busy", "", 0, true}, {"repeat-tick", "", 0, true}, {"repeat-timeout", ServiceBusy, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			home := t.TempDir()
+			t.Setenv("WITSELF_HOME", home)
+			dsh := t.TempDir()
+			t.Setenv("DSH_HOME", dsh)
+			inactive := tc.name == "inactive" || tc.name == "inactive-foreground"
+			owned := tc.repeat || inactive || tc.name == "failed-before"
+			var old localcell.ServiceDescriptor
+			if tc.name != "first" {
+				// Focused -run cases also start with settled running intent.
+				removeMust(t, base.prepare(ctx, root))
+				cell, err := localcell.New(localcell.Config{Root: root})
+				removeMust(t, err)
+				removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
+				old = serviceDescriptor(t, root)
+				if tc.name == "inactive-foreground" || tc.repeat {
+					removeHeld(t, root, ".service-host.lock")
+				}
+			}
+			before := serviceTree(t, root)
+			c := base
+			var events []string
+			var applies, controls, peers, pids, checks, pauses, prepares, clocks int
+			var plan localcell.ServicePlan
+			var expire context.CancelFunc
+			m := testServiceManager{}
+			m.inspect = func(d localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+				events = append(events, "inspect")
+				if !reflect.DeepEqual(d, serviceDescriptor(t, root)) {
+					t.Fatal("stale inspect")
+				}
+				o := localcell.ServiceObservation{Available: true, Registered: true, Owned: true}
+				if applies == 0 {
+					if !owned && tc.name != "foreign" {
+						o.Registered = false
+						o.Owned = false
+					}
+					switch tc.name {
+					case "foreign":
+						o.Owned = false
+					case "unavailable":
+						return o, fmt.Errorf("wrapped: %w", localcell.ErrServiceManagerUnavailable)
+					case "inspect-error":
+						return o, errors.New("redact")
+					case "cancel-inspect":
+						cancel()
+					}
+				} else {
+					switch tc.name {
+					case "manager-gap":
+						if controls == 1 {
+							return o, localcell.ErrServiceManagerUnavailable
+						}
+					case "lost-unit":
+						o.Registered = false
+						o.Owned = false
+					case "lost-owner":
+						o.Owned = false
+					case "descriptor":
+						d.Revision++
+						removeJSON(t, root, removeDescriptor, d)
+					}
+				}
+				return o, nil
+			}
+			m.plan = func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+				events = append(events, "plan")
+				serviceGuards(t, root, true, true)
+				if !reflect.DeepEqual(d, serviceDescriptor(t, root)) || d.DesiredState != "running" || d.Revision != max(uint64(1), old.Revision)+1 {
+					t.Fatal("plan did not receive fresh revision")
+				}
+				plan = localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}
+				switch tc.name {
+				case "inactive":
+					plan.Observation.Registered, plan.Observation.Owned = true, true
+				case "plan-conflict":
+					return plan, fmt.Errorf("wrapped: %w", localcell.ErrServiceOwnershipConflict)
+				case "plan-handoff", "plan-host":
+					name := ".service-host.lock"
+					if tc.name == "plan-handoff" {
+						name = "payload/.handoff.lock"
+					}
+					removeMust(t, os.Remove(filepath.Join(root, name)))
+					removeWrite(t, root, name, nil)
+				case "stale":
+					plan.Spec.Revision--
+				case "privilege":
+					plan.RequiredPrivilege = "system"
+				case "plan-foreign":
+					plan.Observation.Registered = true
+				case "plan-unavailable":
+					plan.Observation.Available = false
+				case "cancel-plan":
+					cancel()
+				}
+				return plan, nil
+			}
+			m.apply = func(p localcell.ServicePlan) error {
+				events = append(events, "apply")
+				applies++
+				if applies > tc.applies {
+					t.Fatal("unexpected Apply")
+				}
+				serviceGuards(t, root, false, true)
+				if !reflect.DeepEqual(plan, p) || !errors.Is(base.prepare(ctx, root), trust.ReasonInstallationBusy) {
+					t.Fatal("Apply handoff not exclusive")
+				}
+				raw, err := localcell.RenderSystemdUserUnit(p.Spec)
+				want := "[Unit]\nDescription=Witself local cell witself-cell-" + removeID + ".service\n\n[Service]\nType=simple\nEnvironment=WITSELF_RUNTIME=local\nExecStart=\"" + payload.Host + "\"\nRestart=no\nKillMode=mixed\nTimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"
+				if err != nil || string(raw) != want {
+					t.Fatal("rendered unit differs")
+				}
+				switch tc.name {
+				case "apply-error":
+					return errors.New("private")
+				case "apply-lost":
+					return fmt.Errorf("%w: post_enable: %w", localcell.ErrServiceRegistrationFailed, localcell.ErrServiceManagerUnavailable)
+				case "apply-owner":
+					return fmt.Errorf("wrapped: %w", localcell.ErrServiceOwnershipConflict)
+				case "cancel-apply-error":
+					cancel()
+					return localcell.ErrServiceRegistrationFailed
+				case "cancel-apply":
+					cancel()
+				}
+				return nil
+			}
+			c.manager = func() localcell.ServiceAdapter { return m }
+			c.status = func(ctx context.Context, path string) (StatusResult, error) {
+				events = append(events, "status")
+				checks++
+				if checks == 1 {
+					s, err := Status(ctx, path)
+					if tc.name == "busy-unregistered" || tc.name == "repeat-busy" {
+						s.State = "busy"
+					}
+					return s, err
+				}
+				s := StatusResult{InstallationID: removeID, Ready: true, State: "running", Endpoint: endpoint}
+				switch tc.name {
+				case "status-busy", "repeat-busy":
+					if checks == 2 {
+						s.State = "busy"
+					}
+				case "status-not-ready":
+					s.Ready = checks != 2
+				case "status-error":
+					return StatusResult{}, StatusUnreadable
+				case "no-endpoint":
+					s.Endpoint = ""
+				case "id":
+					s.InstallationID = "different"
+				case "cancel-status":
+					cancel()
+				}
+				return s, nil
+			}
+			c.prepare = func(ctx context.Context, path string) error {
+				events = append(events, "prepare")
+				prepares++
+				if tc.repeat || ctx.Err() != nil {
+					t.Fatal("repeat or cancelled call reached Prepare")
+				}
+				return base.prepare(ctx, path)
+			}
+			c.timeout = func(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+				clocks++
+				if d != 5*time.Minute || parent != ctx || (!owned && applies != 1) {
+					t.Fatal("incorrect confirmation deadline")
+				}
+				var child context.Context
+				child, expire = context.WithCancel(parent)
+				return child, expire
+			}
+			c.pause = func(ctx context.Context, d time.Duration) {
+				if d != 250*time.Millisecond || ctx.Err() != nil {
+					t.Fatal("retry timing")
+				}
+				pauses++
+				if pauses >= 2 {
+					expire()
+				}
+			}
+			c.mainPID = func(_ context.Context, id string) int {
+				events = append(events, "pid")
+				pids++
+				if tc.name == "cancel-pid" {
+					cancel()
+				}
+				if id != removeID {
+					t.Fatal("manager target")
+				}
+				if applies == 1 {
+					serviceGuards(t, root, false, false)
+				}
+				if inactive && applies == 0 || tc.name == "early-exit" {
+					return 0
+				}
+				if tc.name == "unit-failed" || tc.name == "failed-before" && applies == 0 || tc.name == "fails-late" && pids > 1 {
+					return unitFailed
+				}
+				if tc.name == "replaced" && pids%2 == 0 {
+					return 43
+				}
+				return 42
+			}
+			c.peer = func(_ context.Context, path string) int {
+				events = append(events, "peer")
+				peers++
+				if tc.name == "cancel-peer" {
+					cancel()
+				}
+				if path != root {
+					t.Fatal("peer target")
+				}
+				if tc.name == "peer" || tc.name == "last-peer" && peers%2 == 0 || tc.name == "replaced" && pids%2 == 0 {
+					return 43
+				}
+				return 42
+			}
+			c.control = func(_ *localcell.Cell, _ context.Context, action string) (localcell.ServiceStatus, error) {
+				events = append(events, action)
+				controls++
+				if tc.name == "cancel-control" {
+					cancel()
+				}
+				if tc.repeat && action != "observe" || !tc.repeat && (action != "health" || applies != 1) {
+					t.Fatal("incorrect control action")
+				}
+				h := localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: payload.Generation}
+				switch tc.name {
+				case "deferred":
+					if controls == 1 {
+						return h, errors.New("deferred")
+					}
+				case "generation":
+					h.Generation = "different"
+				case "unhealthy":
+					h.Healthy = false
+				case "desired":
+					h.DesiredState = "stopped"
+				case "state":
+					h.State = "stopped"
+				case "repeat-tick":
+					h.WorkInFlight = controls == 1
+				case "inflight", "repeat-timeout":
+					h.WorkInFlight = true
+				}
+				return h, nil
+			}
+			// Directory watches are not recursive. Watch the token parent too.
+			account := filepath.Join(home, "tokens", "accounts", "default")
+			removeWrite(t, home, "config.json", []byte(`{"accounts":{"default":{"id":"account"}}}`))
+			removeWrite(t, account, "owner.token", []byte("invented-test-value"))
+			saved := serviceTree(t, home)
+			watch, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+			removeMust(t, err)
+			defer func() { _ = unix.Close(watch) }()
+			for _, dir := range []string{home, account, dsh} {
+				_, err := unix.InotifyAddWatch(watch, dir, unix.IN_OPEN|unix.IN_ACCESS|unix.IN_CREATE|unix.IN_DELETE|unix.IN_MODIFY)
+				removeMust(t, err)
+			}
+			got, err := c.run(ctx, root, true)
+			if _, readErr := unix.Read(watch, make([]byte, 4096)); !errors.Is(readErr, unix.EAGAIN) {
+				t.Fatal("unexpected account directory access")
+			}
+			if tc.name == "cancel-pid" && peers != 0 || tc.name == "cancel-peer" && controls != 0 || tc.name == "cancel-control" && pids != 1 {
+				t.Fatal("work after cancellation")
+			}
+			if applies != tc.applies || got.InstallationID != removeID || got.MayHaveChanged != (prepares != 0 && tc.name != "inactive-foreground") {
+				t.Fatalf("unexpected effects %v", events)
+			}
+			wantClocks := 1
+			if inactive || tc.name == "failed-before" {
+				wantClocks++ // confirm once before Apply and again afterwards
+			}
+			if tc.want != "" {
+				if err != tc.want || got.Endpoint != "" || got.AlreadyHealthy {
+					t.Fatalf("expected %s without success, got %v", tc.want, err)
+				}
+			} else if err != nil || got.Endpoint != endpoint || got.AlreadyHealthy != tc.repeat || clocks != wantClocks {
+				t.Fatalf("success must use last endpoint and correct repeat flag, got %v", err)
+			}
+			if inactive && (pauses != 0 || !slices.Equal(events[:min(4, len(events))], []string{"status", "inspect", "pid", "prepare"})) {
+				t.Fatalf("inactive unit should proceed directly to Prepare, events=%v pauses=%d", events, pauses)
+			}
+			if tc.name == "first" && !slices.Equal(events, []string{"status", "prepare", "plan", "apply", "pid", "peer", "health", "pid", "peer", "inspect", "status"}) {
+				t.Fatalf("registration order %v", events)
+			}
+			if tc.name == "repeat" && !slices.Equal(events, []string{"status", "inspect", "pid", "peer", "observe", "pid", "peer", "inspect", "status"}) {
+				t.Fatalf("repeat order %v", events)
+			}
+			if (tc.name == "manager-gap" || tc.name == "deferred" || tc.name == "repeat-tick" || tc.name == "status-busy" || tc.name == "status-not-ready" || tc.name == "repeat-busy") && (controls != 2 || pauses != 1) {
+				t.Fatalf("want two control calls and one pause, got %d and %d", controls, pauses)
+			}
+			if tc.name == "unit-failed" && pauses != 0 || tc.name == "fails-late" && pauses != 1 {
+				t.Fatal("waited for a unit that had failed")
+			}
+			if (tc.repeat || !got.MayHaveChanged) && !maps.Equal(before, serviceTree(t, root)) {
+				t.Fatal("read-only call changed files")
+			}
+			if !maps.Equal(saved, serviceTree(t, home)) {
+				t.Fatal("saved sign-in changed")
+			}
+		})
+		serviceGuards(t, root, false, false)
+	}
+}

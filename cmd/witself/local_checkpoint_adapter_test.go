@@ -306,12 +306,16 @@ const lcLocalEntry = `func localCmd(args []string) int {
 		return runLocalCell(localStatusCommand, args[1:])
 	case "remove":
 		return runLocalCell(localRemoveCommand, args[1:])
+	case "start":
+		return runLocalService("start", args[1:])
+	case "register":
+		return runLocalService("register", args[1:])
 	}
 	return localCheckpointNamespace(args)
 }`
 const lcNamespaceEntry = `func localCheckpointNamespace(args []string) int {
 	if len(args) == 0 || args[0] != "checkpoint" {
-		_, _ = io.WriteString(os.Stderr, "usage: witself local install|status|remove --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n")
+		_, _ = io.WriteString(os.Stderr, "usage: witself local install|status|remove|start|register --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n")
 		return 2
 	}
 	if len(args) >= 2 && args[1] == "repair-journal" {
@@ -415,7 +419,8 @@ func lcFence(module map[string]string) map[string]bool {
 	// run's one caller is main in main.go: every other bare run in a command
 	// source is a declaration, a field or key, or a value of a local that its
 	// declaration defines. Only lcSignalFiles may import os/signal.
-	calls := 0
+	// The pinned call in run is the only permitted use of localCmd.
+	calls, localUses := 0, 0
 	for name, source := range module {
 		file, err := files[name], error(nil)
 		if path.Dir(name) != "cmd/witself" {
@@ -468,6 +473,12 @@ func lcFence(module map[string]string) map[string]bool {
 			})
 			ast.Inspect(decl, func(node ast.Node) bool {
 				switch ident, ok := node.(*ast.Ident); {
+				case ok && ident.Name == "localCmd":
+					if function != nil && ident == function.Name && function.Recv == nil && name == "cmd/witself/main.go" {
+						break
+					}
+					localUses++
+					fail("route", !called[ident] || function == nil || function.Recv != nil || function.Name.Name != "run" || name != "cmd/witself/main.go")
 				case !ok || ident.Name != "run" || named[ident] || function != nil && ident == function.Name:
 				case called[ident]:
 					calls++
@@ -480,6 +491,7 @@ func lcFence(module map[string]string) map[string]bool {
 		}
 	}
 	fail("outside", calls != 1)
+	fail("route", localUses != 1)
 	// (e) Imports, selectors and composite keys are closed; each entry's names
 	// and objects lie in it alone; the signal context's one use is the namespace.
 	decls := make([]ast.Decl, len(lcEntries))
@@ -1012,7 +1024,7 @@ func TestLocalCheckpointDispatch(t *testing.T) {
 		if code != 2 || strings.Contains(stdout+stderr, root) || strings.Contains(stdout+stderr, lcSentinel) || !maps.Equal(before, lcaTree(t, filepath.Dir(root))) {
 			t.Fatal("a released spelling was not refused unchanged or echoed an argument")
 		}
-		if class == "" && (stdout != "" || stderr != "usage: witself local install|status|remove --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n") {
+		if class == "" && (stdout != "" || stderr != "usage: witself local install|status|remove|start|register --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n") {
 			t.Fatal("the namespace usage line differs")
 		}
 		if class != "" {

@@ -274,7 +274,9 @@ local checkpoint delete
 local checkpoint inspect
 local checkpoint repair-journal
 local install
+local register
 local remove
+local start
 local status
 memory acceptance
 memory acceptance prepare

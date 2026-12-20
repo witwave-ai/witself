@@ -6310,12 +6310,12 @@ stopped database (no live recorded component, no `pg/postmaster.pid`, a
 likewise refuses while a recorded component is live
 (`local_checkpoint_state_unsupported`).
 
-Without a verb, or with a verb other than `install`, `status`, `remove` or
+Without a verb, or with a verb other than `install`, `status`, `remove`, `start`, `register` or
 `checkpoint`, `witself local` exits 2 and writes the following usage line to
 standard error.
 
 ```text
-usage: witself local install|status|remove --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH
+usage: witself local install|status|remove|start|register --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH
 ```
 
 Every checkpoint call must carry `--checkpoint-mode=cold-v1`. Without it or
@@ -6682,10 +6682,10 @@ initial checks. There is no flag to supply a trust root.
 | `--account` | Required unused local name, 1 to 64 lowercase ASCII letters, digits or hyphens, starting with a letter or digit. |
 | `--expires-in` | Required duration above zero and at most 24h, measured from command start. |
 
-All three commands below `witself local` that manage installations require their
+All five commands below `witself local` that manage installations require their
 flags explicitly. Missing or empty flags, invalid syntax, relative paths,
 out-of-range durations and positional arguments exit 2 before reading the cell
-or sign-in. Help exits 0. After parsing, each command writes one JSON line on
+or sign-in. Help exits 0. Except when `start` hands control to the host, each parsed command writes one JSON line on
 standard output with `operation`, `outcome` and, when applicable, `reason` and
 `message`. Success (`succeeded`) exits 0. A refusal (`refused`, no change)
 or failure (`failed`, changes possible) exits 1.
@@ -6764,6 +6764,120 @@ deletion. Retry with the same arguments. For `sign_in_not_cleared` the
 installation is gone. Use `witself account forget` to finish local cleanup.
 An empty root directory stays if it is a mount point, or if you may not change
 the directory above it.
+
+### `witself local start`
+
+Run `witself local start --root PATH` on Linux amd64 to launch the installed
+generation in this terminal. The command verifies the program and replaces
+itself with the service host. It keeps the same PID, process group and standard
+streams. It prints no success receipt. Press Ctrl-C to request a clean shutdown
+of the host and its children. A forced kill can leave children running. The
+next host reconciles the journal and stops surviving children before startup.
+
+| Flag | Description |
+|---|---|
+| `--root` | Supply the absolute installation path exactly once. |
+
+Help exits 0 and usage errors exit 2. Before replacement, operational errors
+exit 1 with one JSON line containing `operation`, `outcome`, `reason`, the
+`installation_id` once known and the message when listed below. A refusal
+precedes possible changes. A failure can leave changed service intent.
+After replacement the host reports its own diagnostics. Its exit codes are
+0 for normal completion or clean cancellation, 3 for invalid arguments,
+4 for missing local runtime, 6 for refusal, 7 for contention and 8 for
+failure after admission. A signal can also terminate the process.
+
+Both launch commands can return `unsupported` (platform), `request_invalid`,
+`not_installed` (missing installation record), `unreadable`, `cancelled` or
+`failed` without a message. For `request_invalid` the root ends in a slash or
+is otherwise not in its shortest form, is a link or not a directory, or is
+longer than 86 bytes once links above it are resolved. Other reasons have these
+messages.
+
+| Reason | Message |
+|---|---|
+| `unfinished` | Installation, removal or update is unfinished. Check witself local status. |
+| `busy` | The installation is busy. If a foreground host is running, end it before trying again. |
+| `service_conflict` | The service or its program could not be matched to this installation. |
+| `state_refused` | The service cannot enter the running state. |
+| `exec_failed` (start only) | The service host could not be launched. |
+
+**When a launch is refused.** The registered service is the unit
+`witself-cell-INSTALLATION_ID.service` of your login.
+
+- `busy` also appears while that unit is running, starting, waiting to retry or
+  in a fault. Look with `systemctl --user status UNIT` and
+  `journalctl --user -u UNIT`. `systemctl --user stop UNIT` stops the cell. The
+  unit stays enabled and starts again at the next login, and `register` starts
+  it again at once. A cold checkpoint needs the cell stopped.
+- `state_refused` means that the cell is in maintenance, or that it was stopped
+  for good: after five failures within ten minutes, or when one of its programs
+  could not be stopped. Trying again does not help, and no command clears this
+  yet. Look for the cause in the host’s output (the
+  terminal for `start`, the journal for `register`) and in the files below
+  `ROOT/logs`, if there are any. `witself local status` shows such a cell as
+  `stopped`, or as `interrupted` when the last start did not finish. Removing the installation deletes the database and the checkpoints.
+- `service_conflict` means that the program or the unit was changed, that the
+  unit is not this installation’s, or that your home or a directory of the
+  systemd configuration can be written by others, is not yours or is a link.
+  These are the configuration directory (`~/.config`, or `XDG_CONFIG_HOME` if
+  it is set) and `systemd`, `user` and `default.target.wants` below it.
+  Take the write permission from others with `chmod go-w` and try again.
+
+**Check the saved route after either launch.** A busy port can move the API.
+Neither command reads or updates your saved sign-in. Using a stale route
+could send your tokens to another listener. From another terminal check
+`witself local status --root PATH` for this installation’s ID, readiness and
+endpoint. Compare it with `witself account route show NAME`. Before using
+the account, verify the listener and correct a stale route with
+`witself account route set --local-endpoint URL NAME` using that endpoint.
+The version probe alone cannot prove account identity.
+
+Foreground startup does not contact systemd. Both launch commands prepare a
+systemd-user descriptor. Even after foreground use alone, or after a refused
+`register`, removal with that descriptor requires a reachable user manager on
+the same machine and login, and refuses with the same `service_conflict`.
+
+### `witself local register`
+
+Run `witself local register --root PATH` on Linux amd64 to enable and start
+the verified host under the current login’s systemd user manager. End a
+foreground host first. Registration persists until `witself local remove`
+stops and unregisters the unit and deletes the installation. Use the same
+machine and login for removal. Registration never enables lingering. Operation
+after logout or reboot is not guaranteed. Witself has no separate stop or
+unregister command.
+
+| Flag | Description |
+|---|---|
+| `--root` | Supply the absolute installation path exactly once. |
+
+Help exits 0 and usage errors exit 2. A parsed command returns one JSON line.
+Success exits 0 and includes `operation`, `outcome`, `installation_id`,
+`state` of `running`, `ready` of `true`, the current `endpoint` and `message`.
+The command waits up to five minutes after registration for the manager’s
+actual host to confirm health and prints nothing meanwhile. It ends early when
+the manager reports the unit as failed. Ctrl-C ends only the wait: the unit
+stays registered and may still be starting, and the same command can be
+repeated. Repeating it on a healthy unit observes the host without rewriting
+intent or restarting it.
+
+The message begins “The unit is registered and healthy.” or “The unit was
+already registered and healthy.” It continues “The saved route was not
+changed. Before using this account, compare witself account route show NAME
+with this endpoint. If different, run witself account route set --local-endpoint
+URL NAME with this endpoint.”
+
+Errors exit 1 with the same receipt format and shared reasons as `start`.
+Registration can leave a unit behind even on failure or cancellation.
+Check status before trying again. Additional messages are as follows.
+
+| Reason | Message |
+|---|---|
+| `manager_unavailable` | The systemd user manager is unavailable. You can run witself local start in the foreground. |
+| `registration_failed` | Registration could not be confirmed. The unit may already exist. |
+| `registered_unhealthy` | The unit is registered, but its host did not become healthy. |
+| `status_unavailable` | The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in. |
 
 ## First Implementation Slice
 
