@@ -238,6 +238,10 @@ const (
 	// JSON number representation. Unlimited is represented by a missing key,
 	// never by an oversized sentinel.
 	MaxPlanLimit int64 = 9_007_199_254_740_991
+	// MaxPlanPriceMonthly is the largest whole-dollar price_monthly or
+	// price_monthly_min the catalog accepts: times 100 it stays at or below
+	// MaxPlanLimit, so the price in cents is an exact integer in Go and in JSON.
+	MaxPlanPriceMonthly int64 = MaxPlanLimit / 100
 
 	// TranscriptRetentionDaysPolicy is the resolved behavioral-policy key
 	// cells enforce. Its absence means indefinite retention; zero is never a
@@ -482,6 +486,14 @@ func Parse(raw []byte) (*Catalog, error) {
 		}
 		if p.PriceMonthly != nil && p.PriceMonthlyMin != nil {
 			return nil, fmt.Errorf("plan catalog: plan %q sets both price_monthly and price_monthly_min", p.ID)
+		}
+		if p.PriceMonthly != nil && (*p.PriceMonthly < 0 || *p.PriceMonthly > MaxPlanPriceMonthly) {
+			return nil, fmt.Errorf("plan catalog: plan %q price_monthly must be between 0 and %d",
+				p.ID, MaxPlanPriceMonthly)
+		}
+		if p.PriceMonthlyMin != nil && (*p.PriceMonthlyMin < 0 || *p.PriceMonthlyMin > MaxPlanPriceMonthly) {
+			return nil, fmt.Errorf("plan catalog: plan %q price_monthly_min must be between 0 and %d",
+				p.ID, MaxPlanPriceMonthly)
 		}
 		if err := ValidateLimits(p.Limits); err != nil {
 			return nil, fmt.Errorf("plan catalog: plan %q: %w", p.ID, err)
