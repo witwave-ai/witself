@@ -72,13 +72,17 @@ func (p product) paths(args []string) (releasePaths, bool) {
 }
 
 func readInput(path string) ([]byte, fs.FileMode, bool) {
+	return readBoundedInput(path, trust.MaxArchiveBytes)
+}
+
+func readBoundedInput(path string, limit int64) ([]byte, fs.FileMode, bool) {
 	file, err := openInput(path)
 	if err != nil {
 		return nil, 0, false
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
-	if err != nil {
+	if err != nil || info.Size() > limit {
 		return nil, 0, false
 	}
 	data, ok := readExact(file, info.Size(), info.Mode())
@@ -102,6 +106,7 @@ func readExact(r io.Reader, size int64, mode fs.FileMode) ([]byte, bool) {
 
 // releaseInfo records unsigned observations about the input and output bytes.
 type releaseInfo struct {
+	linkerFlags          string
 	InputName            string `json:"input_name"`
 	InputSize            int    `json:"input_size"`
 	InputMode            string `json:"input_mode"`
@@ -137,6 +142,8 @@ func buildRecord(info *debug.BuildInfo) releaseInfo {
 			record.VCSTime = setting.Value
 		case "vcs.modified":
 			record.VCSModified = setting.Value
+		case "-ldflags":
+			record.linkerFlags = setting.Value
 		}
 	}
 	return record
