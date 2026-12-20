@@ -355,6 +355,7 @@ function harness({
   env: envOverrides = {},
   verifyTurnstile,
   consumeCounter,
+  recordObservation,
 } = {}) {
   directory ??= new KV(Object.fromEntries(
     cells.map((entry) => [`cell:${entry.name}`, entry]),
@@ -379,6 +380,7 @@ function harness({
       sendVerification,
       verifyTurnstile,
       consumeCounter,
+      recordObservation,
       now: () => new Date("2026-07-25T12:00:00.000Z"),
     },
   );
@@ -2388,4 +2390,272 @@ test("fresh legal wire bounds retain omitted and null display defaults and open 
   setup.runtime.env.CP_SIGNUP_OPEN = "true";
   assert.equal((await setup.runtime.fetch(consentRequest({ invite: undefined }))).status, 409);
   noProvisioning(setup);
+});
+
+// ---- Closed new hosted signups ---------------------------------------------
+
+const HOSTED_SIGNUP_CLOSED_BODY = JSON.stringify({
+  schema_version: "witself.v0",
+  error: "New hosted accounts are closed. Witself now installs on your own computer: https://witself.com",
+  code: "hosted_signup_closed",
+});
+const CLOSURE_OPEN_ENV = Object.freeze({
+  CP_SIGNUP_OPEN: "true",
+  CP_SIGNUP_TURNSTILE_ENABLED: "true",
+  // Only the presence of this value enables Turnstile; verification is injected.
+  CP_SIGNUP_TURNSTILE_SECRET_KEY: crypto.randomUUID(),
+  CP_SIGNUP_DAILY_LIMIT_PER_IP: "5",
+  CP_SIGNUP_DAILY_LIMIT_GLOBAL: "10",
+});
+const CLOSURE_OPEN_FIELDS = Object.freeze({
+  invite: "",
+  source_ip: "203.0.113.50",
+  consent_terms_version: "terms-2026-08-28",
+  consent_privacy_version: "privacy-2026-08-28",
+});
+
+function closureHarness({ env = {}, counter, ...options } = {}) {
+  const calls = { turnstile: 0, counters: 0, observations: [] };
+  const setup = harness({
+    ...options,
+    env: { ...CLOSURE_OPEN_ENV, ...env },
+    verifyTurnstile: async () => {
+      calls.turnstile++;
+      return { ok: true };
+    },
+    consumeCounter: async (input) => {
+      calls.counters++;
+      return counter ? counter(input) : { allowed: true };
+    },
+    recordObservation: async (key) => {
+      calls.observations.push(key);
+    },
+  });
+  return { ...setup, calls };
+}
+
+async function responseSnapshot(response) {
+  return {
+    status: response.status,
+    headers: [...response.headers],
+    body: await response.text(),
+  };
+}
+
+async function closureOutcome(setup, responses) {
+  return {
+    responses,
+    state: await setup.storage.get("account-signup"),
+    calls: setup.calls,
+    service: setup.service.calls,
+    target: setup.target.calls,
+    inviteReservations: setup.inviteReservations(),
+    placements: setup.placements(),
+  };
+}
+
+// closureTwin runs one scenario with the switch absent throughout and again
+// with it closed after `before`. Every response, the stored checkpoint and
+// every side effect must match the absent run byte for byte.
+async function closureTwin({ env, counter, before = async () => [], after }) {
+  const outcomes = [];
+  for (const closed of [false, true]) {
+    const setup = closureHarness({ env, counter: counter?.() });
+    const responses = await before(setup);
+    if (closed) setup.runtime.env.CP_SIGNUP_NEW_ACCOUNTS_CLOSED = "true";
+    responses.push(...await after(setup));
+    outcomes.push(await closureOutcome(setup, responses));
+  }
+  const [absent, closed] = outcomes;
+  assert.deepEqual(closed, absent, "a closed run must match the absent run");
+  return closed;
+}
+
+const closureRun = async (setup, fields = CLOSURE_OPEN_FIELDS) =>
+  responseSnapshot(await setup.runtime.fetch(signupRequest(fields)));
+
+test("closed new hosted signups refuse a fresh invite-less provision before every control", async () => {
+  for (const [name, env, fields] of [
+    ["omitted invite", {}, { invite: undefined }],
+    ["null invite", {}, { invite: null }],
+    ["empty invite", {}, {}],
+    ["no consent", {}, { consent_terms_version: undefined, consent_privacy_version: undefined }],
+    ["Turnstile off", { CP_SIGNUP_TURNSTILE_ENABLED: "false" }, {}],
+    ["quotas off", { CP_SIGNUP_DAILY_LIMIT_PER_IP: "0", CP_SIGNUP_DAILY_LIMIT_GLOBAL: "0" }, {}],
+  ]) {
+    const setup = closureHarness({ env: { ...env, CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "true" } });
+    const response = await closureRun(setup, { ...CLOSURE_OPEN_FIELDS, ...fields });
+    assert.equal(response.status, 403, name);
+    assert.equal(response.body, HOSTED_SIGNUP_CLOSED_BODY, name);
+    assert.deepEqual(response.headers, [
+      ["cache-control", "private, no-store"],
+      ["content-type", "application/json"],
+    ], name);
+    assert.equal(setup.storage.values.size, 0, `${name}: no signup state is written`);
+    assert.equal(setup.calls.turnstile, 0, `${name}: no Turnstile verification`);
+    assert.equal(setup.calls.counters, 0, `${name}: no daily counter is consumed`);
+    assert.equal(setup.calls.observations.includes("started"), false, `${name}: not a started signup`);
+    assert.equal(setup.inviteReservations(), 0, name);
+    assert.equal(setup.placements(), 0, name);
+    assert.deepEqual(setup.service.calls, [], name);
+  }
+});
+
+test("closed new hosted signups answer with the closure, not the invite refusal, while open signup is off", async () => {
+  for (const openValue of [undefined, "false", "TRUE"]) {
+    const setup = closureHarness({
+      env: { CP_SIGNUP_OPEN: openValue, CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "true" },
+    });
+    const response = await closureRun(setup);
+    assert.equal(response.body, HOSTED_SIGNUP_CLOSED_BODY, `CP_SIGNUP_OPEN ${String(openValue)}`);
+    assert.equal(response.status, 403);
+    assert.equal(setup.storage.values.size, 0);
+    assert.equal(setup.calls.turnstile + setup.calls.counters, 0);
+  }
+});
+
+test("closed new hosted signups leave invite-carrying requests and their refusals unchanged", async () => {
+  const invited = await closureTwin({
+    after: async (setup) => [await closureRun(setup, { source_ip: "203.0.113.51" })],
+  });
+  assert.equal(invited.responses[0].status, 201);
+  assert.equal(invited.inviteReservations, 1);
+  assert.equal(invited.state.phase, "completed");
+  for (const invite of ["Not An Invite!", 42]) {
+    const refused = await closureTwin({
+      after: async (setup) => [await closureRun(setup, { ...CLOSURE_OPEN_FIELDS, invite })],
+    });
+    assert.equal(refused.responses[0].status, 403, String(invite));
+    assert.equal(refused.responses[0].body, JSON.stringify({
+      schema_version: "witself.v0",
+      error: "invite code required",
+    }), String(invite));
+    assert.equal(refused.state, undefined);
+  }
+});
+
+test("closed new hosted signups resume every stored invite-less checkpoint exactly as before", async (t) => {
+  await t.test("admitted", async () => {
+    const outcome = await closureTwin({
+      before: async (setup) => {
+        setup.storage.failPhaseOnce = "cell_selected";
+        const crashed = await closureRun(setup);
+        const phase = (await setup.storage.get("account-signup"))?.phase;
+        assert.ok(phase !== undefined && phase !== "abuse_preflight" && !phase.startsWith("legal_"),
+          `admitted checkpoint, got ${phase}`);
+        return [crashed];
+      },
+      after: async (setup) => [await closureRun(setup), await closureRun(setup)],
+    });
+    assert.deepEqual(outcome.responses.map(({ status }) => status), [500, 201, 201]);
+    assert.equal(outcome.state.phase, "completed");
+  });
+
+  await t.test("abuse preflight", async () => {
+    const outcome = await closureTwin({
+      counter: () => {
+        let first = true;
+        return () => {
+          if (first) {
+            first = false;
+            throw new Error("simulated ambiguous counter outcome");
+          }
+          return { allowed: true };
+        };
+      },
+      before: async (setup) => {
+        const parked = await closureRun(setup);
+        assert.equal((await setup.storage.get("account-signup")).phase, "abuse_preflight");
+        return [parked];
+      },
+      after: async (setup) => [await closureRun(setup)],
+    });
+    assert.deepEqual(outcome.responses.map(({ status }) => status), [500, 201]);
+    assert.equal(outcome.calls.turnstile, 1, "the parked Turnstile verdict is reused");
+    assert.equal(outcome.state.phase, "completed");
+  });
+
+  await t.test("legal pending", async () => {
+    const outcomes = [];
+    for (const closed of [false, true]) {
+      const cluster = legalCluster({ controls: true });
+      cluster.env.CP_SIGNUP_OPEN = "true";
+      const setup = cluster.node();
+      const fields = { invite: "", source_ip: "203.0.113.52" };
+      cluster.authority.response = () => { throw new Error("legal authority unavailable"); };
+      const pending = await responseSnapshot(await setup.runtime.fetch(consentRequest(fields)));
+      const pendingPhase = (await setup.storage.get("account-signup")).phase;
+      cluster.authority.response = () => legalManifest("terms-v1", "privacy-v1");
+      if (closed) setup.runtime.env.CP_SIGNUP_NEW_ACCOUNTS_CLOSED = "true";
+      const admitted = await responseSnapshot(await setup.runtime.fetch(consentRequest(fields)));
+      outcomes.push({
+        pending, pendingPhase, admitted, state: await setup.storage.get("account-signup"),
+        counters: cluster.counters(), receipts: [...setup.service.receipts.keys()],
+      });
+    }
+    assert.deepEqual(outcomes[1], outcomes[0], "a closed run must match the absent run");
+    assert.equal(outcomes[1].pendingPhase, "legal_pending");
+    assert.equal(outcomes[1].admitted.status, 201);
+  });
+
+  await t.test("legal refusal", async () => {
+    const cluster = legalCluster({ controls: true });
+    cluster.env.CP_SIGNUP_OPEN = "true";
+    const setup = cluster.node();
+    const fields = { invite: "", source_ip: "203.0.113.54" };
+    const first = await responseSnapshot(await setup.runtime.fetch(consentRequest(fields)));
+    assert.equal(first.status, 409);
+    const state = await setup.storage.get("account-signup");
+    assert.equal(state.phase, "legal_rejected");
+    setup.runtime.env.CP_SIGNUP_NEW_ACCOUNTS_CLOSED = "true";
+    const replay = await responseSnapshot(await setup.runtime.fetch(consentRequest(fields)));
+    assert.deepEqual(replay, first);
+    assert.deepEqual(await setup.storage.get("account-signup"), state);
+  });
+});
+
+test("only the exact value true closes new hosted signups", async () => {
+  for (const value of ["TRUE", "1", " true", "true ", "", "false"]) {
+    const outcomes = [];
+    for (const env of [{}, { CP_SIGNUP_NEW_ACCOUNTS_CLOSED: value }]) {
+      const setup = closureHarness({ env });
+      outcomes.push(await closureOutcome(setup, [await closureRun(setup)]));
+    }
+    assert.deepEqual(outcomes[1], outcomes[0], JSON.stringify(value));
+    assert.equal(outcomes[1].responses[0].status, 201, JSON.stringify(value));
+  }
+});
+
+test("each closed refusal records exactly one signup_closed observation and never started", async () => {
+  const setup = closureHarness({ env: { CP_SIGNUP_NEW_ACCOUNTS_CLOSED: "true" } });
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    await closureRun(setup);
+    assert.deepEqual(setup.calls.observations, Array(attempt).fill("signup_closed"), `refusal ${attempt}`);
+  }
+});
+
+test("a re-consent successor of an invite-less signup under way is not refused by the closure", async () => {
+  const cluster = legalCluster({ controls: true });
+  cluster.env.CP_SIGNUP_OPEN = "true";
+  const original = cluster.node();
+  const fields = { invite: "", source_ip: "203.0.113.53" };
+  const refused = await original.runtime.fetch(consentRequest(fields));
+  assert.equal(refused.status, 409);
+  const refusal = await refused.json();
+  // New hosted signups close only after this signup is under way.
+  cluster.env.CP_SIGNUP_NEW_ACCOUNTS_CLOSED = "true";
+  original.runtime.env.CP_SIGNUP_NEW_ACCOUNTS_CLOSED = "true";
+  const transition = successorRequest(refusal, "successor-one", { invite: "" });
+  const ack = await original.runtime.fetch(transitionRequest(transition));
+  assert.equal(ack.status, 200);
+  const successor = cluster.node("successor-one");
+  assert.equal(successor.runtime.env.CP_SIGNUP_NEW_ACCOUNTS_CLOSED, "true");
+  assert.equal((await successor.storage.get("account-signup")).phase, "legal_reserved",
+    "the successor reaches run with stored state");
+  const admitted = await successor.runtime.fetch(consentRequest({ ...fields, ...transition.candidate }));
+  assert.equal(admitted.status, 201);
+  assert.equal(successor.service.receipts.size, 1);
+  const unrelated = cluster.node("unrelated-fresh");
+  const closed = await unrelated.runtime.fetch(consentRequest({ ...fields, provision_id: "unrelated-fresh" }));
+  assert.equal(await closed.text(), HOSTED_SIGNUP_CLOSED_BODY, "an unrelated fresh provision is refused");
 });

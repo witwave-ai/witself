@@ -98,6 +98,39 @@ the signup phase so a workflow retry never re-verifies or exposes the token.
 Challenge tokens and the secret key are never logged or included in the durable
 request fingerprint.
 
+## Closing new hosted accounts
+
+`CP_SIGNUP_NEW_ACCOUNTS_CLOSED` is a runtime-only control-plane setting. It is
+absent by default and is never committed to the template. Only the exact value
+`true` closes new hosted accounts; an absent, empty or any other value keeps the
+behavior described above.
+
+While it is closed, a signup request whose provision id has no stored signup
+state and that carries no invite (`invite` omitted, `null` or empty) is refused
+with `403` and exactly this body:
+
+    {"schema_version":"witself.v0","error":"New hosted accounts are closed. Witself now installs on your own computer: https://witself.com","code":"hosted_signup_closed"}
+
+The refusal comes before request normalization: it does not depend on
+`CP_SIGNUP_OPEN`, spends no Turnstile verification, daily quota unit or invite,
+checks no consent, writes no signup state and is not a started signup (the
+edge `SIGNUP_IP_LIMITER` still applies first). It is
+counted as `witself_signup_denials_total{reason="signup_closed"}`, a series that
+appears once the first such refusal is counted.
+
+Everything else is unchanged: existing accounts; a signup already under way in
+any stored phase (abuse preflight, legal checkpoint, admitted, completed, and a
+re-consent successor, which is reserved before it runs); every request that
+carries an invite, including its refusals; and email verification, resend,
+recovery, email change and undo, close and the pending reaper. Leave
+`CP_SIGNUP_OPEN` as it is so open signups already under way can finish.
+
+Closing or reopening is an operator action through the same break-glass runtime
+path as the Turnstile values, never a plain-text or committed variable, and is
+not a release. A release that predates the setting ignores it, and once a
+closed refusal has been counted such a release cannot read the signup
+observation counts, so roll forward rather than back.
+
 ## Production activation and rollback
 
 The keyed checklist completed on 2026-08-29. The production widget is restricted

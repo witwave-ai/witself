@@ -1875,13 +1875,14 @@ these rules are active there.
 The public, unauthenticated CP `/metrics/probes` response includes aggregate
 `witself_signup_*` observations. A singleton named `signup-observation` in the
 existing `ACCOUNT_SIGNUP` namespace stores twelve lifetime counters under
-`observation:counts`. Signup, verification and resend record one closed outcome
+`observation:counts`, and a thirteenth (`signup_closed`) once the first closure
+refusal has been counted. Signup, verification and resend record one closed outcome
 at each transition through a best-effort one-second deadline. No cell or Go
 container is called to collect these observations.
 
 Every five-minute maintenance tick reads that singleton, scans pending accounts
 sequentially, and writes one value-free `config:signup_observation` KV document.
-The document contains only schema version, observation time, the twelve counts
+The document contains only schema version, observation time, the counts
 and the pending scan's aggregate count, oldest creation time and completeness.
 The public scrape reads only that document, with its own five-second deadline.
 A missing, invalid or unreadable document emits only `witself_signup_metrics_up
@@ -1900,6 +1901,7 @@ preserves the previous document and lets its timestamp age.
 | `witself_signup_denials_total{reason="quota_global"}` | Daily global quota denials. |
 | `witself_signup_denials_total{reason="turnstile_invalid"}` | Turnstile challenges rejected as invalid. |
 | `witself_signup_denials_total{reason="turnstile_unavailable"}` | Turnstile verification unavailable. |
+| `witself_signup_denials_total{reason="signup_closed"}` | New hosted signups refused while `CP_SIGNUP_NEW_ACCOUNTS_CLOSED` is `true`; present once the first such refusal is counted. |
 | `witself_signup_verification_email_total{context="signup",outcome="sent"}` | Signup email sends whose final send result is true. |
 | `witself_signup_verification_email_total{context="signup",outcome="failed"}` | Signup email attempts whose final send result is false or unavailable. |
 | `witself_signup_verification_email_total{context="resend",outcome="sent"}` | Successful verification-email resends. |
@@ -1938,7 +1940,7 @@ a time.
 
 The closed label vocabulary is `event` (`started`, `provisioned`,
 `provision_failed`, `verified`), `reason` (`quota_per_ip`, `quota_global`,
-`turnstile_invalid`, `turnstile_unavailable`), `context` (`signup`, `resend`), and
+`turnstile_invalid`, `turnstile_unavailable`, `signup_closed`), `context` (`signup`, `resend`), and
 `outcome` (`sent`, `failed`). No email, IP, IP hash, account id, provision id or
 invite code appears anywhere in the observation document, singleton counter
 storage or metrics. Edge `SIGNUP_IP_LIMITER` rejections are deliberately

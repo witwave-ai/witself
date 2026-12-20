@@ -2,6 +2,7 @@ import { deliveryBounded } from "./entitlement-delivery-metrics.mjs";
 
 export const SIGNUP_OBSERVATION_OBJECT = "signup-observation";
 export const SIGNUP_OBSERVATION_KEY = "config:signup_observation";
+export const SIGNUP_CLOSED_OBSERVATION = "signup_closed";
 const STORAGE_KEY = "observation:counts";
 // This closed table is the only source of persisted keys, metric names and
 // labels. Neither requests nor stored documents contribute label values.
@@ -14,27 +15,36 @@ const OBSERVATIONS = [
   ["quota_global", "witself_signup_denials_total", '{reason="quota_global"}'],
   ["turnstile_invalid", "witself_signup_denials_total", '{reason="turnstile_invalid"}'],
   ["turnstile_unavailable", "witself_signup_denials_total", '{reason="turnstile_unavailable"}'],
+  [SIGNUP_CLOSED_OBSERVATION, "witself_signup_denials_total", '{reason="signup_closed"}'],
   ["email_signup_sent", "witself_signup_verification_email_total", '{context="signup",outcome="sent"}', "Verification email send observations since the singleton was created."],
   ["email_signup_failed", "witself_signup_verification_email_total", '{context="signup",outcome="failed"}'],
   ["email_resend_sent", "witself_signup_verification_email_total", '{context="resend",outcome="sent"}'],
   ["email_resend_failed", "witself_signup_verification_email_total", '{context="resend",outcome="failed"}'],
 ];
 const KEYS = OBSERVATIONS.map(([key]) => key);
+// A count added after the singleton's first write is optional: it is stored,
+// published and exported only once counted, so counts that never saw it stay
+// byte-identical in storage, snapshots, documents and metrics.
+const OPTIONAL_KEYS = new Set([SIGNUP_CLOSED_OBSERVATION]);
+const REQUIRED_KEYS = KEYS.filter((key) => !OPTIONAL_KEYS.has(key));
 const fields = (value, keys) => value !== null && typeof value === "object" &&
   !Array.isArray(value) && Object.keys(value).length === keys.length &&
   keys.every((key) => Object.hasOwn(value, key));
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
-const countsValid = (value) => fields(value, KEYS) && KEYS.every((key) => count(value[key]));
+const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const presentKeys = (value) => KEYS.filter((key) => !OPTIONAL_KEYS.has(key) || Object.hasOwn(value, key));
+const countsValid = (value) => record(value) && fields(value, presentKeys(value)) &&
+  presentKeys(value).every((key) => count(value[key]));
 const timestamp = (value) => typeof value === "string" &&
   /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) &&
   Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
-const pickCounts = (value) => Object.fromEntries(KEYS.map((key) => [key, value[key]]));
+const pickCounts = (value) => Object.fromEntries(presentKeys(value).map((key) => [key, value[key]]));
 
 export const isSignupObservationKey = (key) => KEYS.includes(key);
 
 export async function signupObservationSnapshot(storage) {
   const stored = await storage.get(STORAGE_KEY);
-  if (stored === undefined) return Object.fromEntries(KEYS.map((key) => [key, 0]));
+  if (stored === undefined) return Object.fromEntries(REQUIRED_KEYS.map((key) => [key, 0]));
   // Corruption must fail closed, never replace real totals with zeros.
   if (!countsValid(stored)) throw new Error("invalid signup observation counts");
   return pickCounts(stored);
@@ -43,9 +53,9 @@ export async function signupObservationSnapshot(storage) {
 export async function recordSignupObservationCount(transaction, key) {
   if (!isSignupObservationKey(key)) throw new Error("unknown signup observation key");
   const counts = await signupObservationSnapshot(transaction);
-  if (counts[key] === Number.MAX_SAFE_INTEGER) throw new Error("signup observation count exhausted");
-  counts[key] += 1;
-  await transaction.put(STORAGE_KEY, counts);
+  const current = counts[key] ?? 0;
+  if (current === Number.MAX_SAFE_INTEGER) throw new Error("signup observation count exhausted");
+  await transaction.put(STORAGE_KEY, pickCounts({ ...counts, [key]: current + 1 }));
 }
 
 export async function recordSignupObservation(env, key, { timeoutMs = 1000 } = {}) {
@@ -162,7 +172,7 @@ export async function signupObservationLines(env) {
   gauge("witself_signup_observed_timestamp_seconds", "Last successful signup observation publication as Unix seconds.", Date.parse(document.observed_at) / 1000);
   for (const [key, name, labels, help] of OBSERVATIONS) {
     if (help) lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} counter`);
-    lines.push(`${name}${labels} ${document.counts[key]}`);
+    if (Object.hasOwn(document.counts, key)) lines.push(`${name}${labels} ${document.counts[key]}`);
   }
   gauge("witself_signup_pending_scan_complete", "Whether all pending keys were scanned within the read and time limits.", Number(document.pending.complete));
   if (document.pending.accounts !== null) {
