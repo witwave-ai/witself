@@ -1,4 +1,4 @@
-package localcell
+package trust
 
 import (
 	"bytes"
@@ -42,7 +42,7 @@ func TestInstallationPublishSource(t *testing.T) {
 			if wrapper == nil {
 				t.Fatal("platform wrapper is missing")
 			}
-			want, err := parser.ParseFile(token.NewFileSet(), "", fmt.Sprintf(`package localcell
+			want, err := parser.ParseFile(token.NewFileSet(), "", fmt.Sprintf(`package trust
 func renameInstallationMarker(parent int, temporary string) error {
 	return unix.%s(parent, temporary, parent, ".witself-installation.json", unix.%s)
 }

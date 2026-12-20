@@ -1,4 +1,4 @@
-package localcell
+package trust
 
 import (
 	"testing"

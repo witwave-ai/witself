@@ -88,7 +88,6 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).admitDrillTree (*Cell).admitDrillLaunchLocked (*Cell).admitDrillProcess drillPlatformProcessPath (*Cell).verifyClone (*Cell).drillSourceLockHeld (*Cell).drillSourceIntent (*Cell).drillMaintenanceAdmission (*Cell).drillSourceCold
 (*Cell).publishDrillProcessRecord drillProduceArm drillProduceLaunch drillProduceStop
 (*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource (*Cell).publishDrillConfig (*Cell).stageDrillConfig (*drillPortGuard).release
-publishInstallationMarker stageInstallationMarker renameInstallationMarker (installationPublishHook).run
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal drillLaunchArgs
 `)
 
@@ -365,16 +364,6 @@ files_windows.go
 fixed_cause.go
 installation_identity.go
 	import github.com/witwave-ai/witself/internal/id strings
-installation_publish_darwin.go
-	import golang.org/x/sys/unix
-	renameInstallationMarker golang.org/x/sys/unix.RenameatxNp
-installation_publish_linux.go
-	import golang.org/x/sys/unix
-	renameInstallationMarker golang.org/x/sys/unix.Renameat2
-installation_publish_unix.go
-	import crypto/rand golang.org/x/sys/unix io os runtime
-	publishInstallationMarker (installationPublishHook).run x4 golang.org/x/sys/unix.Openat golang.org/x/sys/unix.Unlinkat os.NewFile renameInstallationMarker stageInstallationMarker
-	stageInstallationMarker (*os.File).Write (installationPublishHook).run x2
 installer_principal_credentials.go
 	import context crypto/rand encoding/base64 errors github.com/witwave-ai/witself/internal/store io net/url os reflect runtime strings
 	(*Cell).credentialPassword openPrivateReader privateDir

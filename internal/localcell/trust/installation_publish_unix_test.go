@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package localcell
+package trust
 
 import (
 	"bytes"
@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"testing"
@@ -33,8 +32,7 @@ func newInstallationPublishFixture(t *testing.T) installationPublishFixture {
 	root, err := os.Open(dir)
 	requireInstallationPublishFixture(t, err)
 	t.Cleanup(func() { requireInstallationPublishFixture(t, root.Close()) })
-	id, err := newLocalCellInstallationID(runtime.GOOS)
-	requireInstallationPublishFixture(t, err)
+	const id = "lc_abcdefghijklmnop"
 	marker, err := json.Marshal(map[string]any{
 		"format":          1,
 		"root":            dir,

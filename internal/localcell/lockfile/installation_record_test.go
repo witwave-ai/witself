@@ -45,7 +45,7 @@ func TestInstallationRecordCodec(t *testing.T) {
 	}
 	checkWrite := func(t *testing.T, root, uid, id, row string) {
 		t.Helper()
-		raw, err := encodeInstallationRecord(root, uid, id)
+		raw, err := EncodeInstallationRecord(root, uid, id)
 		if err == nil || err.Error() != refused || raw != nil {
 			t.Fatalf("write refusal violated the result or diagnostic contract (%s)", row)
 		}
@@ -61,7 +61,7 @@ func TestInstallationRecordCodec(t *testing.T) {
 			{"unix allocation shape", "lc_abcdefghijklmnop"},
 			{"windows allocation shape", "lcqrstuvwxyz234567"},
 		} {
-			raw, err := encodeInstallationRecord(root, uid, row.id)
+			raw, err := EncodeInstallationRecord(root, uid, row.id)
 			if err != nil || len(raw) == 0 {
 				t.Fatalf("could not encode allocation shape (%s)", row.label)
 			}
@@ -191,7 +191,7 @@ func TestInstallationRecordCodec(t *testing.T) {
 			{"one byte", "_"}, {"sixty-four bytes", strings.Repeat("Aa0-", 16)},
 		} {
 			checkRead(t, wire("1", rootJSON, uidJSON, quote(t, row.id)), root, uid, row.id, row.label)
-			raw, err := encodeInstallationRecord(root, uid, row.id)
+			raw, err := EncodeInstallationRecord(root, uid, row.id)
 			if err != nil {
 				t.Fatalf("could not encode boundary ID (%s)", row.label)
 			}
@@ -227,7 +227,7 @@ func TestInstallationRecordCodec(t *testing.T) {
 		if len(atLimit) != 65536 || len(overLimit) != 65537 || len(overLimitRoot) >= limit {
 			t.Fatal("synthetic encoded root write bounds have the wrong byte counts")
 		}
-		raw, err := encodeInstallationRecord(atLimitRoot, uid, id)
+		raw, err := EncodeInstallationRecord(atLimitRoot, uid, id)
 		if err != nil || len(raw) != len(atLimit) {
 			t.Fatal("inclusive write limit violated the byte count or result contract")
 		}

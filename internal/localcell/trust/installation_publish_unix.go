@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package localcell
+package trust
 
 import (
 	"crypto/rand"
@@ -99,6 +99,9 @@ func publishInstallationMarker(root *os.File, marker []byte, hook installationPu
 
 func stageInstallationMarker(file *os.File, temporary string, marker []byte, hook installationPublishHook) installationPublishResult {
 	if err := hook.run(installationPublishWrite, temporary, func() error {
+		if err := file.Chmod(0o600); err != nil {
+			return err
+		}
 		written, err := file.Write(marker)
 		if err == nil && written != len(marker) {
 			return io.ErrShortWrite

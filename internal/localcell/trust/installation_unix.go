@@ -1,0 +1,90 @@
+//go:build linux || darwin
+
+package trust
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+const installationMarker = ".witself-installation.json"
+
+func installationRecordNames() [3]string {
+	return [3]string{"payload/handoff.json", "trust/trust-state.json", "channel/receipt.json"}
+}
+
+func installationDirectory(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && installationDirectoryInfo(info)
+}
+
+func installationDirectoryInfo(info os.FileInfo) bool {
+	return info.Mode() == os.ModeDir|0o700 && privateOwned(info)
+}
+
+func installationFile(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode() == 0o600 && privateOwned(info) && stat.Nlink == 1
+}
+
+// These checks detect changes at the checkpoints. The same user can still
+// exchange a directory between a successful check and the next use of a path.
+func installationRootMatches(root *os.File) bool {
+	if privatePathComponents(root.Name()) != nil {
+		return false
+	}
+	held, err := root.Stat()
+	if err != nil || !installationDirectoryInfo(held) {
+		return false
+	}
+	named, err := os.Lstat(root.Name())
+	return err == nil && os.SameFile(held, named) && installationDirectoryInfo(named)
+}
+
+func openInstallationRoot(path string) (*os.File, error) {
+	root, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, ReasonInstallationInvalid
+	}
+	if !installationRootMatches(root) {
+		_ = root.Close()
+		return nil, ReasonInstallationInvalid
+	}
+	return root, nil
+}
+
+func installationStructure(root string) bool {
+	for _, name := range installationRecordNames() {
+		path := filepath.Join(root, name)
+		if !installationDirectory(filepath.Dir(path)) {
+			return false
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !installationFile(info) {
+			return false
+		}
+	}
+	return true
+}
+
+func revalidateInstallationFences(ctx context.Context, root string, fences *sessionFences) error {
+	if err := fences.revalidate(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ReasonStateIO
+		}
+		return ReasonInstallationInvalid
+	}
+	// The shared lock policy checks permission bits. Installation files
+	// additionally exclude special mode bits.
+	for _, lock := range InstallationFenceLocations(root) {
+		info, err := os.Lstat(filepath.Join(lock.Dir, lock.Name))
+		if err != nil || !installationFile(info) {
+			return ReasonInstallationInvalid
+		}
+	}
+	return nil
+}
