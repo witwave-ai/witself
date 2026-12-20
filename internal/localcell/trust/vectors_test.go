@@ -198,10 +198,13 @@ func regeneratePositiveDocument(t *testing.T, name string) []byte {
 		c.Inventory = []trust.InventoryEntry{{Path: "bin/worker-two", Size: 4, SHA256: strings.Repeat("a", 64), Mode: "0755", Executable: true}}
 		c.Ownership.PrivatePayloadPaths = []string{"bin/worker-two"}
 		m.Platforms[0].Components = append(m.Platforms[0].Components, c)
-	case "positive-delegation", "positive-delegation-two":
+	case "positive-delegation", "positive-delegation-two", "positive-delegation-after-rotation":
 		d := trust.Delegation{FormatVersion: 1, Critical: []string{"kind", "keys"}, Kind: "delegation", RootSequence: 1, DelegationSequence: 1, IssuedAt: "2026-01-01T00:00:00Z", ExpiresAt: "2030-01-01T00:00:00Z", Keys: []trust.PublicKey{fixturePublic(t, "release-1"), fixturePublic(t, "release-2"), fixturePublic(t, "revoked-1")}, RevokedKeyIDs: []string{}}
 		if name == "positive-delegation-two" {
 			d.DelegationSequence = 2
+		}
+		if name == "positive-delegation-after-rotation" {
+			d.RootSequence, d.DelegationSequence = 2, 6
 		}
 		authority = d
 	case "positive-rotation", "positive-rotation-reversed":
@@ -434,7 +437,7 @@ func generateFrozenVectors(t *testing.T) {
 	d2.DelegationSequence = 2
 	add("positive-delegation-two", "delegation", marshal(d2), trust.ReasonAccepted, "root-a").Setup = []vectorRef{delegationRef}
 	rotation := trust.RootRotation{FormatVersion: 1, Critical: []string{"kind", "new_root"}, Kind: "root_rotation", RootSequence: 1, NewSequence: 2, IssuedAt: delegation.IssuedAt, ExpiresAt: delegation.ExpiresAt, NewRoot: fixturePublic(t, "root-b")}
-	add("positive-rotation", "root_rotation", marshal(rotation), trust.ReasonAccepted, "root-a", "root-b")
+	rotationRef := add("positive-rotation", "root_rotation", marshal(rotation), trust.ReasonAccepted, "root-a", "root-b").vectorRef
 	add("positive-rotation-reversed", "root_rotation", marshal(rotation), trust.ReasonAccepted, "root-b", "root-a")
 	// Cryptographic failures remain valid envelope JSON so OpenSSL can independently reject them.
 	c := add("tampered-document", "component_set", base, trust.ReasonSignatureInvalid, "release-1")
@@ -564,6 +567,20 @@ func generateFrozenVectors(t *testing.T) {
 	c.Setup = []vectorRef{delegationRef, allowedRef}
 	c.AllowRollback = true
 	add("positive-built-dist", "component_set", buildPositiveDistVector(t), trust.ReasonAccepted, "release-1")
+	// A root rotation keeps the delegation high-water mark: the first delegation
+	// accepted under the new root carries a sequence above the last accepted one.
+	five := delegation
+	five.DelegationSequence = 5
+	fiveRef := setup("setup-delegation-five", "delegation", five, "root-a")
+	for _, after := range []struct {
+		name     string
+		sequence uint64
+		reason   trust.Reason
+	}{{"delegation-after-rotation-lower", 4, trust.ReasonReplay}, {"delegation-after-rotation-equal", 5, trust.ReasonReplay}, {"positive-delegation-after-rotation", 6, trust.ReasonAccepted}} {
+		d := delegation
+		d.RootSequence, d.DelegationSequence = 2, after.sequence
+		add(after.name, "delegation", marshal(d), after.reason, "root-b").Setup = []vectorRef{fiveRef, rotationRef}
+	}
 	write("index.json", marshal(idx))
 	write("README.md", []byte(fmt.Sprintf("# Frozen component trust v1 vectors\n\nThis corpus contains %d cases. index.json is format_version 1. Each case names exact document/envelope bytes, expected_reason, positive, fixture signers, explicit roots, ordered setup records, optional clock/target/rollback options, and negative_signature for the independent OpenSSL failure subset. Setup records are authenticated before the case. The untrusted-clock case sets its clock only after trusted delegation setup.\n\nRegeneration is explicit: go test ./internal/localcell/trust -run '^TestFrozenVectors$' -update-trust-vectors. It uses committed public TEST-ONLY private fixtures; ordinary tests do not create keys or rewrite vectors.\n\nThe positive-built-dist document and envelope use the [deterministic dist recipe](../build-vector/README.md). Its document is regenerated through the real component-manifest build command. Earlier synthetic vectors remain schema fixtures with their original frozen bytes.\n", len(idx.Cases))))
 }

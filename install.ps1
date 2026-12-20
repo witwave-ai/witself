@@ -243,9 +243,9 @@ public sealed class WSB2Verifier {
             Need(rootSequence<UInt64.MaxValue&&Positive(d,"new_sequence")==rootSequence+1,"sequence_invalid"); var next=PublicKey(Get(d,"new_root")); Need(!retiredRoots.Contains(next.Key),"invalid_key");
             if(signer==next.Key) { signer=null; foreach(string id in sigs.Keys) if(id!=next.Key&&roots.ContainsKey(id)&&(rootID==null||rootID==id)&&!retiredRoots.Contains(id)) { VerifySig(roots[id],raw,sigs[id]); signer=id; break; } }
             Need(signer!=null&&signer!=next.Key,"wrong_signer"); Need(sigs.ContainsKey(next.Key),"wrong_signer"); VerifySig(next.Value,raw,sigs[next.Key]);
-            retiredRoots.Add(signer); if(!roots.ContainsKey(next.Key)) roots.Add(next.Key,next.Value); rootID=next.Key; rootSequence++; delegationSequence=0; delegationIdentity=null; keys.Clear(); revoked.Clear();
+            retiredRoots.Add(signer); if(!roots.ContainsKey(next.Key)) roots.Add(next.Key,next.Value); rootID=next.Key; rootSequence++; delegationIdentity=null; keys.Clear(); revoked.Clear();
         } else if(kind=="delegation") {
-            ulong sequence=Positive(d,"delegation_sequence"); Need(sequence>=delegationSequence,"replay"); Need(sequence!=delegationSequence||identity==delegationIdentity,"sequence_invalid");
+            ulong sequence=Positive(d,"delegation_sequence"); Need(sequence>=delegationSequence,"replay"); Need(sequence!=delegationSequence||identity==delegationIdentity,"replay");
             var next=new Dictionary<string,RSA>(StringComparer.Ordinal); foreach(object item in Arr(Get(d,"keys"))) {var key=PublicKey(item); Need(!roots.ContainsKey(key.Key)&&!next.ContainsKey(key.Key),"invalid_key"); next.Add(key.Key,key.Value);} Need(next.Count>0,"invalid_document");
             var rev=Strings(Get(d,"revoked_key_ids"),"invalid_key"); foreach(string id in rev) Digest(id);
             keys=next; revoked=rev; rootID=signer; delegationSequence=sequence; delegationIdentity=identity; delegationIssued=issued; delegationExpires=expires;

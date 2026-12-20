@@ -357,7 +357,6 @@ ws_cs_apply_impl() { # state, kind, exact document, envelope (fresh acquisition 
       cp "$ws_cs_stage/new.pem" "$ws_cs_state/roots/$ws_cs_new.pem" || { ws_cs_reason filesystem_error; return 1; }
       cp "$ws_cs_stage/new.pem" "$ws_cs_state/root-history/$ws_cs_new.pem" || { ws_cs_reason filesystem_error; return 1; }
       cp "$ws_cs_stage/new_sequence" "$ws_cs_state/root_sequence" || { ws_cs_reason filesystem_error; return 1; }
-      printf '0\n' >"$ws_cs_state/delegation_sequence" || { ws_cs_reason filesystem_error; return 1; }
       ;;
     delegation)
       ws_cs_seq=$(cat "$ws_cs_stage/delegation_sequence"); ws_cs_old=$(cat "$ws_cs_state/delegation_sequence")
