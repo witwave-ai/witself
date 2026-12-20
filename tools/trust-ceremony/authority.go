@@ -308,12 +308,16 @@ var fixtureKeyIDs = map[[32]byte]struct{}{
 
 func assemble(args []string) error {
 	o, err := parseFlags("assemble", args,
-		[]string{"kind", "in", "out"}, []string{"public-key", "signature"},
+		[]string{"kind", "in", "out", "delegation"}, []string{"public-key", "signature"},
 		[]string{"kind", "in", "out"})
 	if err != nil {
 		return err
 	}
 	kind := o.one("kind")
+	delegationPath := o.one("delegation")
+	if kind != kindComponent && delegationPath != "" {
+		return errInvalidArguments
+	}
 	limit, count := trust.MaxAuthorityBytes, 1
 	switch kind {
 	case kindComponent:
@@ -340,8 +344,8 @@ func assemble(args []string) error {
 	if !labelsMatch(keys, keys[0].label) {
 		return errLabelMismatch
 	}
-	if kind == kindComponent && keys[0].label != testPublicLabel {
-		return errRehearsalOnly
+	if kind == kindComponent && keys[0].label == publicLabel && delegationPath == "" {
+		return errInvalidArguments
 	}
 	doc, err := readInput(o.one("in"), limit, trust.ReasonDocumentTooLarge)
 	if err != nil {
@@ -351,7 +355,7 @@ func assemble(args []string) error {
 	if err != nil {
 		return err
 	}
-	named, err := checkSignedDocument(doc, kind, keys)
+	named, err := checkSignedDocument(doc, kind, keys, delegationPath)
 	if err != nil {
 		return err
 	}
@@ -393,9 +397,9 @@ func assembleEnvelope(doc []byte, kind string, keys []labeledKey, paths []string
 	return raw, nil
 }
 
-// checkSignedDocument returns the public keys an authority document names: a
-// rotation's new root or a delegation's release keys.
-func checkSignedDocument(doc []byte, kind string, keys []labeledKey) ([]trust.PublicKey, error) {
+// checkSignedDocument returns all named keys for the production fixture check,
+// including keys in a component set's supplied delegation.
+func checkSignedDocument(doc []byte, kind string, keys []labeledKey, delegationPath string) ([]trust.PublicKey, error) {
 	if err := trust.StrictProfile(doc); err != nil {
 		return nil, err
 	}
@@ -429,10 +433,40 @@ func checkSignedDocument(doc []byte, kind string, keys []labeledKey) ([]trust.Pu
 		}
 		return delegation.Keys, nil
 	case kindComponent:
-		_, err := trust.ParseComponentSet(doc)
-		return nil, err
+		set, err := trust.ParseComponentSet(doc)
+		if err != nil || delegationPath == "" {
+			return nil, err
+		}
+		return checkComponentDelegation(delegationPath, set, keys[0].key)
 	}
 	return nil, nil
+}
+
+// This operator check does not authenticate the delegation. The verifier
+// must still check its envelope against the trusted root.
+func checkComponentDelegation(path string, set trust.ComponentSet, signer trust.PublicKey) ([]trust.PublicKey, error) {
+	raw, err := readInput(path, trust.MaxAuthorityBytes, trust.ReasonDocumentTooLarge)
+	if err != nil {
+		return nil, err
+	}
+	d, err := trust.ParseDelegation(raw)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(d.RevokedKeyIDs, signer.KeyID) {
+		return nil, trust.ReasonRevokedKey
+	}
+	if !slices.Contains(d.Keys, signer) {
+		return nil, trust.ReasonUnknownKey
+	}
+	if set.RootSequence != d.RootSequence || set.DelegationSequence != d.DelegationSequence {
+		return nil, trust.ReasonSequence
+	}
+	// Both strict parsers require UTC timestamps at whole-second precision.
+	if set.IssuedAt < d.IssuedAt || set.ExpiresAt > d.ExpiresAt {
+		return nil, trust.ReasonInvalidDocument
+	}
+	return d.Keys, nil
 }
 
 func verifyRootDocument(args []string, out io.Writer) error {

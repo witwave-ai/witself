@@ -356,17 +356,17 @@ func TestAuthorityAssembly(t *testing.T) {
 		signatures := openssl.signAll(testDoc, "release-1")
 		publicKey := relabelPublic(t, "release-1", publicLabel)
 		args = assembleArgs(kindComponent, publicDoc, []string{publicKey}, signatures)
-		refuseFile(t, args, publicDoc+envelopeSuffix, "rehearsal_only")
+		refuseFile(t, args, publicDoc+envelopeSuffix, "invalid_arguments")
 		mustRunQuiet(t, assembleArgs(kindComponent, testDoc, []string{publicFixture("release-1")}, signatures))
 		assertNewFile(t, testDoc+envelopeSuffix, adjacentFixture(t, "positive-base"))
 
-		// The label refusal comes before the document is read.
+		// A missing delegation is refused before the document is read.
 		absent := filepath.Join(t.TempDir(), "absent component set.json")
 		err := quietRun(t, assembleArgs(kindComponent, absent, []string{publicKey}, signatures))
-		if err == nil || err.Error() != "rehearsal_only" {
-			t.Fatal("production-labelled component set with an absent document did not refuse rehearsal_only")
+		if err == nil || err.Error() != "invalid_arguments" {
+			t.Fatal("production-labelled component set without a delegation did not refuse invalid_arguments")
 		}
-		assertAbsentWithMessage(t, absent+envelopeSuffix, "rehearsal-only refusal left an envelope beside an absent document")
+		assertAbsentWithMessage(t, absent+envelopeSuffix, "missing delegation refusal left an envelope beside an absent document")
 	})
 
 	t.Run("lengths", func(t *testing.T) {

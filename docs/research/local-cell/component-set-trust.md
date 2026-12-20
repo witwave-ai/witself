@@ -358,9 +358,23 @@ value-free reason on standard error. The labels are supplied by
 the caller and are absent from the documents. These checks deter misuse and
 do not establish authority or provenance. Assembly writes an adjacent
 `<document>.sig.json` envelope, and verification reads adjacent envelopes for
-the target and any supplied rotations. Assembly of a `component_set` is for
-rehearsal only and returns `rehearsal_only` unless the signer PEM has the
-`TEST-ONLY PUBLIC KEY` label.
+the target and any supplied rotations.
+
+For `assemble --kind component_set`, pass the release signer's public PEM with
+`--public-key` and the externally produced raw signature with `--signature`.
+Supply the delegation document itself with `--delegation FILE`. This argument
+is required for a `PUBLIC KEY` signer, optional for a `TEST-ONLY PUBLIC KEY`
+signer and invalid for other document kinds. Omitting a required delegation
+returns `invalid_arguments`.
+
+For either label, assembly strictly parses a supplied delegation, checks that
+it lists the signer and has not revoked it, and requires matching root and
+delegation sequences. The set may start when the delegation starts and expire
+when it expires. Its entire validity interval must fit inside the delegation's.
+With a `PUBLIC KEY` signer, the fixture ban covers every key in the delegation.
+These are operator checks. Assembly does not authenticate the delegation or
+read its signature envelope. Afterwards, use the Go verifier with the production
+root to authenticate the delegation and verify the signed set before release.
 
 ## Closed outcome reasons
 
@@ -426,6 +440,10 @@ rotation, freshness, revocation, schema, target selection and in-session
 sequence checks share the frozen corpus. The installers select the `app` archive
 from one authenticated platform and check its exact length and SHA-256 before
 the existing single-binary archive preflight, extraction or candidate execution.
+With `WS_COMPONENT_SET_DIR` selected, these signed values determine archive
+integrity for both local and downloaded archives. Neither installer copies,
+requests or reads the ordinary release's `checksums.txt` in this mode. Ordinary
+installs still require that file and a matching archive entry.
 Refusals are fixed codes from the closed list; metadata and key material are not
 printed by the selected path.
 

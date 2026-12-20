@@ -19,7 +19,6 @@ var (
 	errOutputUnavailable = errors.New("output_unavailable")
 	errLabelMismatch     = errors.New("key_label_mismatch")
 	errFixtureKey        = errors.New("fixture_key_forbidden")
-	errRehearsalOnly     = errors.New("rehearsal_only")
 	errInvalidClock      = errors.New("invalid_clock")
 	errExpectation       = errors.New("expectation_mismatch")
 )
