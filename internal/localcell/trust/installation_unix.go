@@ -31,6 +31,11 @@ func installationFile(info os.FileInfo) bool {
 	return ok && info.Mode() == 0o600 && privateOwned(info) && stat.Nlink == 1
 }
 
+func installationFileUnlinked(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink == 0
+}
+
 // These checks detect changes at the checkpoints. The same user can still
 // exchange a directory between a successful check and the next use of a path.
 func installationRootMatches(root *os.File) bool {
@@ -45,6 +50,17 @@ func installationRootMatches(root *os.File) bool {
 	return err == nil && os.SameFile(held, named) && installationDirectoryInfo(named)
 }
 
+// installationParentMatches reports whether the held directory is the one that
+// contains the root under its current name.
+func installationParentMatches(parent *os.File, root string) bool {
+	held, err := parent.Stat()
+	if err != nil {
+		return false
+	}
+	named, err := os.Lstat(filepath.Dir(root))
+	return err == nil && os.SameFile(held, named)
+}
+
 func openInstallationRoot(path string) (*os.File, error) {
 	root, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -57,13 +73,25 @@ func openInstallationRoot(path string) (*os.File, error) {
 	return root, nil
 }
 
+// A writer replaces a record by renaming another file over its name. A look at
+// the name in that moment can still reach the replaced file, which has no link
+// left. Take at most this many looks before judging.
+const installationRecordLooks = 4
+
 func installationStructure(root string) bool {
+	return installationStructureWith(root, os.Lstat)
+}
+
+func installationStructureWith(root string, lstat func(string) (os.FileInfo, error)) bool {
 	for _, name := range installationRecordNames() {
 		path := filepath.Join(root, name)
 		if !installationDirectory(filepath.Dir(path)) {
 			return false
 		}
-		info, err := os.Lstat(path)
+		info, err := lstat(path)
+		for looks := 1; looks < installationRecordLooks && err == nil && installationFileUnlinked(info); looks++ {
+			info, err = lstat(path)
+		}
 		if err != nil || !installationFile(info) {
 			return false
 		}

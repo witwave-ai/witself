@@ -232,7 +232,7 @@ func TestCreateInstallationRefusals(t *testing.T) {
 				uid = 0
 			}
 			before := installationSnapshot(t, parent)
-			if err := createInstallation(t.Context(), root, id, uid, nil); err != ReasonInstallationInvalid {
+			if err := createInstallation(t.Context(), root, id, uid, nil, nil); err != ReasonInstallationInvalid {
 				t.Fatalf("create refusal: got %v, want installation_invalid", err)
 			}
 			requireUnchangedInstallation(t, parent, before)
@@ -248,6 +248,13 @@ func installationSteps() []string {
 		"create marker", "write marker", "sync marker", "close marker", "publish", "sync published"}
 }
 
+// Every sync of a creation in order, named below the parent of the root. The
+// marker is synced under its temporary name and keeps its identity afterwards.
+func installationSyncs() []string {
+	return []string{"cell/payload/handoff.json", "cell/trust/trust-state.json", "cell/channel/receipt.json",
+		"cell/payload", "cell/trust", "cell/channel", "cell", ".", "cell/" + installationMarker, "cell"}
+}
+
 func TestCreateInstallationOrder(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("existing_%t", existing), func(t *testing.T) {
@@ -260,6 +267,8 @@ func TestCreateInstallationOrder(t *testing.T) {
 				makeSessionFenceDirectory(t, root)
 			}
 			var seen []string
+			var synced []os.FileInfo
+			var last installationSyncTarget
 			locks := 0
 			err := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), func(step string) error {
 				seen = append(seen, step)
@@ -273,13 +282,82 @@ func TestCreateInstallationOrder(t *testing.T) {
 				if (step == "sync published") != (err == nil) {
 					t.Fatal("marker visible at wrong step")
 				}
+				// The marker's file is closed by now, and nothing else is.
+				if step == "publish" && !errors.Is(last.Sync(), os.ErrClosed) {
+					t.Fatal("marker sync does not belong to the marker's file")
+				}
 				return nil
+			}, func(target installationSyncTarget) error {
+				info, err := target.Stat()
+				requireInstallationPublishFixture(t, err)
+				synced, last = append(synced, info), target
+				return target.Sync()
 			})
 			if err != nil || !slices.Equal(seen, steps) {
 				t.Fatalf("wrong order or result: %q, %v", seen, err)
 			}
+			want := installationSyncs()
+			if len(synced) != len(want) {
+				t.Fatalf("creation made %d syncs, want %d", len(synced), len(want))
+			}
+			for i, name := range want {
+				info, err := os.Lstat(filepath.Join(filepath.Dir(root), name))
+				requireInstallationPublishFixture(t, err)
+				if !os.SameFile(synced[i], info) {
+					t.Fatalf("sync %d reached the wrong file or directory", i+1)
+				}
+				if info.Mode().IsRegular() && synced[i].Size() != info.Size() {
+					t.Fatalf("sync %d came before the file was complete", i+1)
+				}
+			}
 			requireAvailableSessionFences(t, root, "")
 		})
+	}
+}
+
+func TestCreateInstallationSyncFailures(t *testing.T) {
+	last := len(installationSyncs())
+	for failing := 1; failing <= last; failing++ {
+		t.Run(strconv.Itoa(failing), func(t *testing.T) {
+			root := filepath.Join(installationParent(t), "cell")
+			calls := 0
+			err := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), nil, func(target installationSyncTarget) error {
+				if calls++; calls == failing {
+					return unix.EIO
+				}
+				return target.Sync()
+			})
+			want := ReasonInstallationIncomplete
+			if failing == last {
+				want = ReasonInstallationUnconfirmed
+			}
+			if err != want || calls != failing {
+				t.Fatalf("failed sync: got %v after %d syncs, want %v", err, calls, want)
+			}
+			if failing == last {
+				checkInstallationLayout(t, root)
+				requireWriterRoundTrip(t, root)
+			} else {
+				requireWriterRefusal(t, root, ReasonInstallationInvalid)
+			}
+		})
+	}
+}
+
+type countedInstallationSync struct {
+	installationSyncTarget
+	calls int
+}
+
+func (s *countedInstallationSync) Sync() error {
+	s.calls++
+	return unix.EIO
+}
+
+func TestInstallationSyncWithoutHook(t *testing.T) {
+	target := &countedInstallationSync{}
+	if err := installationSyncHook(nil).run(target); err != unix.EIO || target.calls != 1 {
+		t.Fatal("a creation without a hook lost the real sync or its error")
 	}
 }
 
@@ -302,7 +380,7 @@ func TestCreateInstallationFailures(t *testing.T) {
 						return unix.EIO
 					}
 					return nil
-				})
+				}, nil)
 				want := ReasonInstallationIncomplete
 				if i == 0 {
 					want = ReasonInstallationInvalid
@@ -365,7 +443,7 @@ func TestCreateInstallationConcurrent(t *testing.T) {
 						<-start
 					}
 					return nil
-				})
+				}, nil)
 			}()
 		}
 		for range 2 {
@@ -389,6 +467,133 @@ func TestCreateInstallationConcurrent(t *testing.T) {
 	}
 }
 
+// The first creator has made the empty root. A second one takes it over and
+// finishes, so the first one's failure says nothing about the directory.
+func TestCreateInstallationTakenOver(t *testing.T) {
+	const secondID = "lc_ponmlkjihgfedcba"
+	root := filepath.Join(installationParent(t), "cell")
+	second := errors.New("second creation did not run")
+	first := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), func(step string) error {
+		if step == "mkdir payload" {
+			second = CreateInstallation(t.Context(), root, secondID)
+		}
+		return nil
+	}, nil)
+	if first != ReasonInstallationIncomplete {
+		t.Errorf("first creator: got %v, want installation_incomplete", first)
+	}
+	if second != nil {
+		t.Errorf("second creator: %v", second)
+	}
+	s, err := openWriterSession(t.Context(), root)
+	if err != nil {
+		t.Fatalf("the second creator's installation did not survive: %v", err)
+	}
+	if s.id != secondID {
+		t.Error("session does not belong to the second creator")
+	}
+	requireInstallationPublishFixture(t, s.close())
+}
+
+func TestCreateInstallationParentRefused(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing_%t", existing), func(t *testing.T) {
+			parent := installationParent(t)
+			root := filepath.Join(parent, "cell")
+			if existing {
+				makeSessionFenceDirectory(t, root)
+			}
+			before := installationSnapshot(t, parent)
+			// Names below the parent can be used but not listed.
+			requireInstallationPublishFixture(t, os.Chmod(parent, 0o300))
+			err := CreateInstallation(t.Context(), root, testInstallationID)
+			requireInstallationPublishFixture(t, os.Chmod(parent, 0o700))
+			if err != ReasonInstallationInvalid {
+				t.Fatalf("unlistable parent: got %v, want installation_invalid", err)
+			}
+			requireUnchangedInstallation(t, parent, before)
+			requireInstallationPublishFixture(t, CreateInstallation(t.Context(), root, testInstallationID))
+			checkInstallationLayout(t, root)
+			requireWriterRoundTrip(t, root)
+		})
+	}
+}
+
+// The parent may lose its read permission after the creation has begun. The
+// sync uses the directory that was opened at the start.
+func TestCreateInstallationParentHeld(t *testing.T) {
+	parent := installationParent(t)
+	root := filepath.Join(parent, "cell")
+	err := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), func(step string) error {
+		if step == "sync .." {
+			return os.Chmod(parent, 0o300)
+		}
+		return nil
+	}, nil)
+	requireInstallationPublishFixture(t, os.Chmod(parent, 0o700))
+	if err != nil {
+		t.Fatalf("parent was opened again by its name: %v", err)
+	}
+	checkInstallationLayout(t, root)
+}
+
+// watchedInstallationContext reports each look at the context, which lets a
+// test act between two operations of the same step.
+type watchedInstallationContext struct {
+	context.Context
+	look func()
+}
+
+func (c watchedInstallationContext) Err() error {
+	c.look()
+	return c.Context.Err()
+}
+
+// A lock file of another process appears at one moment of the lock step, one
+// moment after the other. The first one lies directly before the create. At
+// the later ones the name must already belong to this creation.
+func TestCreateInstallationForeignLock(t *testing.T) {
+	appeared := 0
+	for moment := 1; ; moment++ {
+		root := filepath.Join(installationParent(t), "cell")
+		path := filepath.Join(root, "trust", ".trust-state.lock")
+		looks, locking, foreign := 0, false, false
+		ctx := watchedInstallationContext{t.Context(), func() {
+			if !locking {
+				return
+			}
+			if looks++; looks != moment {
+				return
+			}
+			file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if errors.Is(err, os.ErrExist) {
+				return
+			}
+			requireInstallationPublishFixture(t, err)
+			requireInstallationPublishFixture(t, file.Close())
+			foreign = true
+		}}
+		err := createInstallation(ctx, root, testInstallationID, os.Geteuid(), func(step string) error {
+			locking = step == "lock .trust-state.lock"
+			return nil
+		}, func(installationSyncTarget) error { return nil })
+		if foreign {
+			appeared++
+			if err != ReasonInstallationIncomplete {
+				t.Fatalf("creation adopted a foreign lock file at moment %d: %v", moment, err)
+			}
+		} else if err != nil {
+			t.Fatalf("undisturbed creation at moment %d: %v", moment, err)
+		}
+		if looks < moment {
+			break
+		}
+	}
+	if appeared == 0 {
+		t.Fatal("no foreign lock file ever appeared")
+	}
+}
+
 func TestCreateInstallationCancellation(t *testing.T) {
 	for i, step := range installationSteps() {
 		t.Run(step, func(t *testing.T) {
@@ -400,7 +605,7 @@ func TestCreateInstallationCancellation(t *testing.T) {
 					cancel()
 				}
 				return nil
-			})
+			}, nil)
 			var want error = ReasonInstallationIncomplete
 			if i == 0 {
 				want = ReasonStateIO
@@ -449,6 +654,53 @@ func (i foreignInstallationInfo) Sys() any {
 	stat := *i.FileInfo.Sys().(*syscall.Stat_t)
 	stat.Uid ^= 1
 	return &stat
+}
+
+type linkedInstallationInfo struct {
+	os.FileInfo
+	links int
+}
+
+func (i linkedInstallationInfo) Sys() any {
+	stat := *i.FileInfo.Sys().(*syscall.Stat_t)
+	// The field has a different integer type on each platform.
+	stat.Nlink = 0
+	for range i.links {
+		stat.Nlink++
+	}
+	return &stat
+}
+
+func TestInstallationStructureLinks(t *testing.T) {
+	root := installedRoot(t)
+	for _, name := range installationRecordNames() {
+		for _, row := range []struct {
+			name     string
+			links    []int // The last answer repeats.
+			accepted bool
+			looks    int
+		}{
+			{"replaced_once", []int{0, 1}, true, 2},
+			{"always_unlinked", []int{0}, false, installationRecordLooks},
+			{"second_link", []int{2, 1}, false, 1},
+			{"unlinked_then_second_link", []int{0, 2, 1}, false, 2},
+		} {
+			t.Run(row.name+"/"+name, func(t *testing.T) {
+				looks := 0
+				got := installationStructureWith(root, func(path string) (os.FileInfo, error) {
+					info, err := os.Lstat(path)
+					if err != nil || path != filepath.Join(root, name) {
+						return info, err
+					}
+					looks++
+					return linkedInstallationInfo{info, row.links[min(looks, len(row.links))-1]}, nil
+				})
+				if got != row.accepted || looks != row.looks {
+					t.Fatalf("accepted %t after %d looks, want %t after %d", got, looks, row.accepted, row.looks)
+				}
+			})
+		}
+	}
 }
 
 func TestInstallationOwnership(t *testing.T) {

@@ -263,7 +263,80 @@ func TestWriterSessionContext(t *testing.T) {
 			t.Fatalf("revalidation context: %v", err)
 		}
 		requireInstallationPublishFixture(t, s.close())
+		if s, err := openWriterSession(ctx, root+"-absent"); s != nil || err != ReasonStateIO {
+			t.Fatalf("ended context with an absent root: %v", err)
+		}
 	}
+
+	holder, err := openWriterSession(t.Context(), root)
+	requireInstallationPublishFixture(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	busy := false
+	s, err := openWriterSessionWith(ctx, root, func(ctx context.Context, root string) (*sessionFences, error) {
+		return acquireSessionFencesWith(ctx, root, func(ctx context.Context, dir, name string) (sessionFenceGuard, error) {
+			guard, err := lockfile.AcquireExisting(ctx, dir, name)
+			busy = err == lockfile.ErrBusy
+			cancel()
+			return guard, err
+		})
+	})
+	if !busy {
+		t.Fatal("the held lock was not refused as busy")
+	}
+	if s != nil || err != ReasonStateIO {
+		t.Fatalf("context ended during a busy refusal: %v", err)
+	}
+	requireInstallationPublishFixture(t, holder.close())
+}
+
+// The holder of the locks replaces a record while others try to open a session.
+// They must learn that the installation is busy, never that it is unsound.
+func TestWriterSessionBusyDuringReplacement(t *testing.T) {
+	const opens = 1000
+	root := installedRoot(t)
+	holder, err := openWriterSession(t.Context(), root)
+	requireInstallationPublishFixture(t, err)
+	next := filepath.Join(root, "payload", "next")
+	replace := func() error {
+		if err := os.WriteFile(next, []byte("replacement"), 0o600); err != nil {
+			return err
+		}
+		return os.Rename(next, filepath.Join(root, "payload", "handoff.json"))
+	}
+	stop, stopped := make(chan struct{}), make(chan error, 1)
+	go func() {
+		for {
+			err := replace()
+			select {
+			case <-stop:
+				stopped <- err
+				return
+			default:
+			}
+			if err != nil {
+				stopped <- err
+				return
+			}
+		}
+	}()
+	wrong := 0
+	for range opens {
+		s, err := openWriterSession(t.Context(), root)
+		if s != nil {
+			_ = s.close()
+		}
+		if s != nil || err != ReasonInstallationBusy {
+			wrong++
+		}
+	}
+	close(stop)
+	requireInstallationPublishFixture(t, <-stopped)
+	if wrong != 0 {
+		t.Errorf("%d of %d opens did not report a busy installation", wrong, opens)
+	}
+	requireInstallationPublishFixture(t, holder.close())
+	requireWriterRoundTrip(t, root)
 }
 
 func TestWriterSessionChecksAroundFences(t *testing.T) {

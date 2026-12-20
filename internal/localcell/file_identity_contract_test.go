@@ -40,7 +40,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/activation.go":                {1, 0},
 	"trust/activation_unix.go":           {1, 0},
 	"trust/channel_windows.go":           {4, 0},
-	"trust/installation_unix.go":         {1, 0},  // Linux and Darwin compare the held root with its current name.
+	"trust/installation_unix.go":         {2, 0},  // Linux and Darwin compare the held root and its held parent with their current names.
 	"trust/managed_publication_unix.go":  {11, 0}, // Unix-only. Windows lazy pathname resolution does not apply. The owner check classified all eleven comparisons.
 	"trust/path_unix.go":                 {2, 0},
 	"trust/path_windows.go":              {4, 0},

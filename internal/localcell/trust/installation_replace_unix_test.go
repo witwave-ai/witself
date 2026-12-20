@@ -48,6 +48,8 @@ func changeInstallation(t *testing.T, root, what string) {
 		lock := filepath.Join(root, ".service-host.lock")
 		requireInstallationPublishFixture(t, os.Rename(lock, filepath.Join(filepath.Dir(root), "original")))
 		writeSessionFenceFile(t, lock)
+	case "lock_mode":
+		requireInstallationPublishFixture(t, os.Chmod(filepath.Join(root, ".service-host.lock"), os.ModeSticky|0o600))
 	}
 }
 
@@ -130,7 +132,7 @@ func TestCreateInstallationReplacement(t *testing.T) {
 					makeSessionFenceDirectory(t, root)
 				}
 				return nil
-			})
+			}, nil)
 			want := ReasonInstallationIncomplete
 			if step == "mkdir ." {
 				want = ReasonInstallationInvalid
@@ -149,6 +151,38 @@ func TestCreateInstallationReplacement(t *testing.T) {
 				}
 			} else if !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("published into displaced root")
+			}
+		})
+	}
+}
+
+// The root keeps its identity while its parent is another directory. The held
+// parent is then not the one whose entry for the root must become durable.
+func TestCreateInstallationParentReplaced(t *testing.T) {
+	for _, step := range installationSteps() {
+		if step == "sync .." {
+			break
+		}
+		t.Run(step, func(t *testing.T) {
+			parent := filepath.Join(installationParent(t), "parent")
+			makeSessionFenceDirectory(t, parent)
+			root := filepath.Join(parent, "cell")
+			err := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), func(at string) error {
+				if at == step {
+					former := parent + ".former"
+					requireInstallationPublishFixture(t, os.Rename(parent, former))
+					makeSessionFenceDirectory(t, parent)
+					if step != "mkdir ." {
+						requireInstallationPublishFixture(t, os.Rename(filepath.Join(former, "cell"), root))
+					}
+				}
+				return nil
+			}, nil)
+			if err != ReasonInstallationIncomplete {
+				t.Fatalf("parent exchange: got %v, want %v", err, ReasonInstallationIncomplete)
+			}
+			if _, err := os.Lstat(filepath.Join(root, installationMarker)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("published below an exchanged parent")
 			}
 		})
 	}
@@ -183,7 +217,7 @@ func TestCreateInstallationCollisions(t *testing.T) {
 				}
 				saved = installationSnapshot(t, root)[path]
 				return nil
-			})
+			}, nil)
 			want := ReasonInstallationIncomplete
 			if err != want || path == "" || saved != installationSnapshot(t, root)[path] {
 				t.Fatalf("collision changed an incumbent or returned %v", err)
@@ -194,7 +228,10 @@ func TestCreateInstallationCollisions(t *testing.T) {
 
 func TestCreateInstallationCommitChecks(t *testing.T) {
 	for _, step := range []string{"publish", "sync published"} {
-		for _, what := range []string{"root_mode", "lock"} {
+		for _, what := range []string{"root_mode", "lock", "lock_mode"} {
+			if step != "publish" && what == "lock_mode" {
+				continue
+			} // Releasing a lock does not judge its special mode bits.
 			t.Run(step+"/"+what, func(t *testing.T) {
 				root := filepath.Join(installationParent(t), "cell")
 				err := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), func(at string) error {
@@ -202,7 +239,7 @@ func TestCreateInstallationCommitChecks(t *testing.T) {
 						changeInstallation(t, root, what)
 					}
 					return nil
-				})
+				}, nil)
 				_, statErr := os.Lstat(filepath.Join(root, installationMarker))
 				if step == "publish" {
 					if err != ReasonInstallationIncomplete || !errors.Is(statErr, os.ErrNotExist) {
@@ -230,7 +267,7 @@ func TestCreateInstallationChangedStructure(t *testing.T) {
 					return os.Chmod(filepath.Dir(path), 0o750)
 				}
 				return nil
-			})
+			}, nil)
 			if err != ReasonInstallationIncomplete {
 				t.Fatalf("structure changed: %v", err)
 			}
@@ -255,7 +292,7 @@ func TestCreateInstallationParentAliasRetargeted(t *testing.T) {
 			requireInstallationPublishFixture(t, os.Symlink(other, link))
 		}
 		return nil
-	})
+	}, nil)
 	requireInstallationPublishFixture(t, err)
 	checkInstallationLayout(t, filepath.Join(parent, "cell"))
 	installationPublishOnly(t, other)
