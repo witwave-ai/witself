@@ -347,15 +347,22 @@ func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, 
 			continue
 		}
 		_, receipt, err := checkActivation(ctx, s, name, clock, false)
-		if err == ReasonInstallationInvalid || err == ReasonInstallationBusy {
+		if err == ReasonInstallationInvalid {
 			return err
 		}
-		if err != nil {
-			r.State = "faulted"
-			r.Receipt = nil
-			j.Generations[name] = r
-		} else {
+		if ctx.Err() != nil {
+			return ReasonStateIO
+		}
+		switch err {
+		case nil:
 			completeActivation(j, name, receipt)
+		case ReasonStateIO, ExtractFilesystem, ReasonUnknownClock, ReasonNotYetValid, ReasonExpired, ReasonOwnershipOverlap:
+			// Only recovery may return an interrupted intent to staged. These
+			// conditions can pass, and leaving the intent pending would block
+			// later staging. Activation checks everything again before a new intent.
+			j.Generations[name] = HandoffRecord{State: "staged"}
+		default:
+			j.Generations[name] = HandoffRecord{State: "faulted"}
 		}
 		if err := saveHandoff(ctx, s, j); err != nil {
 			return err
@@ -376,6 +383,9 @@ func InspectHandoff(ctx context.Context, root string) (HandoffJournal, error) {
 }
 
 func inspectHandoff(ctx context.Context, s *writerSession) (HandoffJournal, error) {
+	if ctx.Err() != nil {
+		return HandoffJournal{}, ReasonStateIO
+	}
 	j, err := loadHandoff(s.root)
 	if err != nil {
 		return j, err
@@ -393,6 +403,9 @@ func Retire(ctx context.Context, root, generation string) error {
 }
 
 func retireGeneration(ctx context.Context, s *writerSession, generation string, probe func(context.Context, string) (bool, error)) error {
+	if ctx.Err() != nil {
+		return ReasonStateIO
+	}
 	root := s.root
 	if err := checkPayloadOwnership(root); err != nil {
 		return err

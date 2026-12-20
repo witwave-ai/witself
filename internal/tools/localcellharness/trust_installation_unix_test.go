@@ -51,6 +51,24 @@ func TestInstallationHarnessAdmission(t *testing.T) {
 	}
 	var output bytes.Buffer
 	create := []string{"installation", "create", "--root", root, "--id", "lc_abcdefghijklmnop"}
+	for _, row := range []struct {
+		name string
+		args []string
+	}{
+		{"missing-root", []string{"installation", "create", "--id", "lc_abcdefghijklmnop"}},
+		{"missing-id", create[:4]},
+		{"extra-argument", append(create, "extra")},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := run(t.Context(), row.args, &out); err == nil || err.Error() != "invalid_arguments" || out.Len() != 0 {
+				t.Fatal("installation create did not reject invalid arguments before creation")
+			}
+			if _, err := os.Lstat(root); !os.IsNotExist(err) {
+				t.Fatal("invalid creation arguments populated the root")
+			}
+		})
+	}
 	if run(t.Context(), create, &output) != nil || output.String() != `{"operation":"installation create","state":"done"}`+"\n" {
 		t.Fatal("creation dispatch or result changed")
 	}

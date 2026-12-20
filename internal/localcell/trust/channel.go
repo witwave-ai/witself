@@ -102,7 +102,11 @@ func WriteChannelReceipt(ctx context.Context, root string, receipt ChannelReceip
 	})
 }
 
+// The caller has validated the receipt and its paths, as WriteChannelReceipt does.
 func writeChannelReceipt(ctx context.Context, s *writerSession, receipt ChannelReceipt) error {
+	if ctx.Err() != nil {
+		return ReasonStateIO
+	}
 	root := s.root
 	previous, err := ReadChannelReceipt(root)
 	if err != nil {
@@ -125,6 +129,7 @@ const undeclaredChannelReceipt = `{"channel":"unmanaged","revision":0}`
 
 // ReadChannelReceipt revalidates private storage on every read. A missing
 // receipt represents an unmanaged channel only outside an installation.
+// A read during replacement can return state_io.
 func ReadChannelReceipt(root string) (ChannelReceipt, error) {
 	if !channelCleanAbsolute(root) {
 		return ChannelReceipt{}, ReasonChannelReceiptInvalid

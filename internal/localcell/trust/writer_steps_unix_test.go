@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type writerOperation struct {
@@ -110,7 +112,10 @@ func TestInstallationWriterOrder(t *testing.T) {
 			op := newWriterOperation(t, action)
 			var got []string
 			err := withWriterSession(t.Context(), op.input.root, func(s *writerSession) error {
-				s.observe = func(step string) { got = append(got, step) }
+				s.observe = func(step string) {
+					got = append(got, step)
+					checkPendingDirectoryEffect(t, filepath.Join(s.root, "payload", op.generation.Name), step)
+				}
 				return op.run(t.Context(), t, s)
 			})
 			if err != nil || !slices.Equal(got, expectedWriterSteps(action)) {
@@ -118,9 +123,119 @@ func TestInstallationWriterOrder(t *testing.T) {
 			}
 		})
 	}
+	t.Run("component-cleanup", func(t *testing.T) {
+		f := payloadInput(t)
+		c := f.components[0]
+		entries, total, err := inventoryMap(c)
+		requireInstallationPublishFixture(t, err)
+		dir := filepath.Join(installationParent(t), "component")
+		// Make the chmod observable even though mkdir also requests 0700.
+		withInstallationMask(0200, func() {
+			err = extractVerified(t.Context(), filepath.Join(f.root, "absent"), c.Archive, entries, total, dir, func(step string) error {
+				if step == "mkdir component" {
+					return nil
+				}
+				want := os.ModeDir | 0700
+				if step == "chmod component" {
+					want = os.ModeDir | 0500
+				}
+				if info, err := os.Lstat(dir); err != nil || info.Mode() != want {
+					t.Fatalf("%s check expected directory mode %o before effect", step, want.Perm())
+				}
+				return nil
+			})
+		})
+		if err != ExtractFilesystem {
+			t.Fatal("missing archive did not exercise cleanup")
+		}
+	})
+	t.Run("sealed-recheck", func(t *testing.T) {
+		op := newWriterOperation(t, "stage")
+		root, name := op.input.root, op.generation.Name
+		dir := filepath.Join(root, "payload", name)
+		err := withWriterSession(t.Context(), root, func(s *writerSession) error {
+			s.observe = func(step string) {
+				if step == "seal generation" {
+					requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(dir, "extra"), nil, 0600))
+				}
+				if step == "unseal generation" {
+					checkPendingDirectoryEffect(t, dir, step)
+				}
+			}
+			return op.run(t.Context(), t, s)
+		})
+		if err != ExtractUndeclared {
+			t.Fatalf("sealed generation with extra file returned %s", reasonOf(err))
+		}
+		j, err := loadHandoff(root)
+		requireInstallationPublishFixture(t, err)
+		if _, recorded := j.Generations[name]; recorded {
+			t.Fatal("journal named a generation that failed its sealed recheck")
+		}
+	})
+}
+
+func checkPendingDirectoryEffect(t *testing.T, dir, step string) {
+	t.Helper()
+	if role, ok := strings.CutPrefix(step, "mkdir component "); ok {
+		dir = filepath.Join(dir, role)
+	} else if step != "mkdir generation" && step != "seal generation" && step != "unseal generation" && step != "remove generation" {
+		return
+	}
+	info, err := os.Lstat(dir)
+	if strings.HasPrefix(step, "mkdir ") {
+		if !os.IsNotExist(err) {
+			t.Fatalf("%s check ran after creation", step)
+		}
+		return
+	}
+	want := os.ModeDir | 0700
+	if step == "unseal generation" {
+		want = os.ModeDir | 0500
+	}
+	if err != nil || info.Mode() != want {
+		t.Fatalf("%s check expected directory mode %o before effect", step, want.Perm())
+	}
 }
 
 func TestInstallationWriterCancellation(t *testing.T) {
+	for _, action := range []string{"activate", "reconcile", "retire", "receipt"} {
+		t.Run("between/"+action, func(t *testing.T) {
+			op := newWriterOperation(t, action)
+			root := op.input.root
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			err := withWriterSession(ctx, root, func(s *writerSession) error {
+				r := channelTestReceipt(root, "shell")
+				r.OwnedPaths = nil
+				requireInstallationPublishFixture(t, writeChannelReceipt(ctx, s, r))
+				before := installationSnapshot(t, root)
+				cancel()
+				var err error
+				switch action {
+				case "activate":
+					// An unknown name would fail before checkActivation sees cancellation.
+					_, _, err = activate(ctx, s, "stable-2-0000000000000001", op.input.clock)
+				case "reconcile":
+					var got HandoffJournal
+					got, err = inspectHandoff(ctx, s)
+					if got.Generations != nil {
+						t.Fatal("cancelled inspection read the journal")
+					}
+				case "receipt":
+					r.Revision++
+					err = writeChannelReceipt(ctx, s, r)
+				default:
+					err = op.run(ctx, t, s)
+				}
+				requireUnchangedInstallation(t, root, before)
+				return err
+			})
+			if err != ReasonStateIO {
+				t.Fatalf("operation after cancellation returned %s", reasonOf(err))
+			}
+		})
+	}
 	for _, action := range []string{"activate", "retire", "stage"} {
 		t.Run(action, func(t *testing.T) {
 			op := newWriterOperation(t, action)
@@ -205,6 +320,35 @@ func exchangeWriterTree(t *testing.T, op writerOperation, step string) func() {
 }
 
 func TestInstallationWriterExchange(t *testing.T) {
+	t.Run("restored-root", func(t *testing.T) {
+		op := newWriterOperation(t, "stage")
+		root := op.input.root
+		old := filepath.Join(installationParent(t), "original")
+		s, err := openWriterSession(t.Context(), root)
+		requireInstallationPublishFixture(t, err)
+		defer func() { _ = s.close() }()
+		s.observe = func(step string) {
+			if step == "mkdir component app" {
+				requireInstallationPublishFixture(t, os.Rename(root, old))
+				createTestInstallation(t, root)
+			}
+		}
+		if err := op.run(t.Context(), t, s); err != ReasonInstallationInvalid {
+			t.Fatal("exchange did not stop staging")
+		}
+		requireInstallationPublishFixture(t, os.Rename(root, old+"-replacement"))
+		requireInstallationPublishFixture(t, os.Rename(old, root))
+		requireInstallationPublishFixture(t, s.revalidate(t.Context()))
+		before := installationSnapshot(t, root)
+		dir := filepath.Join(root, "payload", op.generation.Name)
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatal("partial generation missing before cleanup")
+		}
+		if err := removeGeneration(t.Context(), s, dir); err != ReasonInstallationInvalid || s.failed != ReasonInstallationInvalid {
+			t.Fatal("restoring the root cleared the session refusal")
+		}
+		requireUnchangedInstallation(t, root, before)
+	})
 	for _, action := range []string{"stage", "activate", "retire", "receipt", "reconcile", "cleanup"} {
 		steps := expectedWriterSteps(action)
 		if action == "cleanup" {
@@ -254,6 +398,215 @@ func TestInstallationWriterExchange(t *testing.T) {
 				verify()
 			})
 		}
+	}
+}
+
+func TestInstallationWriterRecovery(t *testing.T) {
+	for _, reason := range []Reason{ReasonStateIO, ExtractFilesystem, ReasonUnknownClock, ReasonNotYetValid, ReasonExpired, ReasonOwnershipOverlap, ExtractEntryDigest} {
+		t.Run(string(reason), func(t *testing.T) {
+			op := newWriterOperation(t, "reconcile")
+			root, name := op.input.root, op.generation.Name
+			clock := op.input.clock
+			dir := filepath.Join(root, "payload", name)
+			restore := func() {}
+			switch reason {
+			case ReasonStateIO:
+				path := filepath.Join(dir, "generation.json")
+				requireInstallationPublishFixture(t, os.Chmod(path, 0644))
+				restore = func() { requireInstallationPublishFixture(t, os.Chmod(path, 0600)) }
+			case ExtractFilesystem:
+				// Keep the top-level names intact but make one component unavailable.
+				path := filepath.Join(dir, op.generation.Components[0].Directory)
+				aside := filepath.Join(root, "aside")
+				requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
+				requireInstallationPublishFixture(t, os.Rename(path, aside))
+				requireInstallationPublishFixture(t, os.WriteFile(path, nil, 0600))
+				requireInstallationPublishFixture(t, os.Chmod(dir, 0500))
+				restore = func() {
+					requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
+					requireInstallationPublishFixture(t, os.Remove(path))
+					requireInstallationPublishFixture(t, os.Rename(aside, path))
+					requireInstallationPublishFixture(t, os.Chmod(dir, 0500))
+				}
+			case ReasonUnknownClock:
+				clock.Trusted = false
+			case ReasonNotYetValid:
+				clock.Now = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+			case ReasonExpired:
+				clock.Now = time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+			case ReasonOwnershipOverlap:
+				r := channelTestReceipt(root, "shell")
+				requireInstallationPublishFixture(t, WriteChannelReceipt(t.Context(), root, r))
+				restore = func() {
+					r.OwnedPaths = nil
+					r.Revision++
+					requireInstallationPublishFixture(t, WriteChannelReceipt(t.Context(), root, r))
+				}
+			case ExtractEntryDigest:
+				path := filepath.Join(dir, op.generation.Host)
+				requireInstallationPublishFixture(t, os.WriteFile(path, []byte("evil"), 0755))
+			}
+			err := withWriterSession(t.Context(), root, func(s *writerSession) error {
+				if _, _, err := checkActivation(t.Context(), s, name, clock, false); err != reason {
+					t.Fatalf("fixture gave %s, want %s", reasonOf(err), reason)
+				}
+				j, err := loadHandoff(root)
+				requireInstallationPublishFixture(t, err)
+				return reconcileHandoff(t.Context(), s, &j, clock)
+			})
+			requireInstallationPublishFixture(t, err)
+			j, err := loadHandoff(root)
+			requireInstallationPublishFixture(t, err)
+			if reason == ExtractEntryDigest {
+				if j.Generations[name] != (HandoffRecord{State: "faulted"}) {
+					t.Fatal("tampered generation did not stay faulted")
+				}
+				return
+			}
+			if j.Generations[name] != (HandoffRecord{State: "staged"}) {
+				t.Fatalf("interrupted intent persisted as %s, want staged", j.Generations[name].State)
+			}
+			restore()
+			payload, receipt, err := Activate(t.Context(), root, name, op.input.clock)
+			if err != nil || payload.Generation != name || receipt.Generation != name {
+				t.Fatalf("activation after recovery failed (%s)", reasonOf(err))
+			}
+			after, err := loadHandoff(root)
+			if err != nil || after.Revision != j.Revision+2 || after.Generations[name].State != "activated" || !reflect.DeepEqual(after.Generations[name].Receipt, &receipt) {
+				t.Fatal("activation did not publish fresh intent and receipt")
+			}
+		})
+	}
+	t.Run("cancelled", func(t *testing.T) {
+		op := newWriterOperation(t, "reconcile")
+		root := op.input.root
+		before := installationSnapshot(t, root)
+		err := withWriterSession(t.Context(), root, func(s *writerSession) error {
+			j, err := loadHandoff(root)
+			requireInstallationPublishFixture(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			return reconcileHandoff(ctx, s, &j, op.input.clock)
+		})
+		if err != ReasonStateIO {
+			t.Fatalf("cancelled recovery returned %s", reasonOf(err))
+		}
+		requireUnchangedInstallation(t, root, before)
+	})
+	t.Run("cancel-during-check", func(t *testing.T) {
+		op := newWriterOperation(t, "reconcile")
+		root := op.input.root
+		before := installationSnapshot(t, filepath.Join(root, "payload"))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := withWriterSession(ctx, root, func(s *writerSession) error {
+			j, err := loadHandoff(root)
+			requireInstallationPublishFixture(t, err)
+			s.observe = func(step string) {
+				if step == "published trust-state.json" {
+					cancel()
+				}
+			}
+			return reconcileHandoff(ctx, s, &j, op.input.clock)
+		})
+		if ctx.Err() == nil || err != ReasonStateIO {
+			t.Fatalf("cancellation during activation check returned %s", reasonOf(err))
+		}
+		requireUnchangedInstallation(t, filepath.Join(root, "payload"), before)
+	})
+	t.Run("retire", func(t *testing.T) {
+		op := newWriterOperation(t, "activate")
+		root, first := op.input.root, op.generation.Name
+		_, _, err := Activate(t.Context(), root, first, op.input.clock)
+		requireInstallationPublishFixture(t, err)
+		next := payloadNext(t, op.input, 2)
+		second, err := StageGeneration(t.Context(), next.v, next.state, next.set, next.components, next.archives, root)
+		requireInstallationPublishFixture(t, err)
+		j, err := loadHandoff(root)
+		requireInstallationPublishFixture(t, err)
+		requireInstallationPublishFixture(t, handoffTransition(&j, second.Name, "activating"))
+		requireInstallationPublishFixture(t, fixtureSaveHandoff(t, root, &j))
+		if err := fixtureRetire(t.Context(), root, first, noGenerationProcess); err != nil {
+			t.Fatalf("retirement with another intent returned %s", reasonOf(err))
+		}
+		j, err = loadHandoff(root)
+		if err != nil || j.Generations[first].State != "retired" || j.Generations[second.Name].State != "activated" {
+			t.Fatal("retirement did not reconcile the other intent")
+		}
+	})
+}
+
+func TestInstallationWriterRefusedRetirement(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want Reason
+	}{
+		{"process", ReasonGenerationReferenced},
+		{"unknown-processes", ReasonStateIO},
+		{"descriptor", ReasonGenerationReferenced},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			op := newWriterOperation(t, "retire")
+			root, name := op.input.root, op.generation.Name
+			if row.name == "descriptor" {
+				dir := filepath.Join(root, "service")
+				requireInstallationPublishFixture(t, os.Mkdir(dir, 0700))
+				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(dir, "descriptor.json"), []byte(`{"payload":{"generation":"`+name+`"}}`), 0600))
+			}
+			before := installationSnapshot(t, root)
+			err := fixtureRetire(t.Context(), root, name, func(context.Context, string) (bool, error) {
+				if row.name == "unknown-processes" {
+					return false, row.want
+				}
+				return row.name == "process", nil
+			})
+			if err != row.want {
+				t.Fatalf("retirement of a generation in use returned %s", reasonOf(err))
+			}
+			requireUnchangedInstallation(t, root, before)
+		})
+	}
+}
+
+func TestInstallationWriterSeveralOperations(t *testing.T) {
+	op := newWriterOperation(t, "stage")
+	f, first := op.input, op.generation
+	next := payloadNext(t, f, 2)
+	// Build the second generation's metadata in an installation of its own.
+	second, err := StageGeneration(t.Context(), next.v, next.state, next.set, next.components, next.archives, payloadInput(t).root)
+	requireInstallationPublishFixture(t, err)
+	err = withWriterSession(t.Context(), f.root, func(s *writerSession) error {
+		for _, g := range []Generation{first, second} {
+			if err := stageAcceptedGeneration(t.Context(), s, g, f.archives, f.clock, DefaultPayloadBudget); err != nil {
+				return err
+			}
+			if _, _, err := activate(t.Context(), s, g.Name, f.clock); err != nil {
+				return err
+			}
+		}
+		if err := retireGeneration(t.Context(), s, first.Name, noGenerationProcess); err != nil {
+			return err
+		}
+		if err := writeChannelReceipt(t.Context(), s, channelTestReceipt(f.root, "shell")); err != nil {
+			return err
+		}
+		j, err := inspectHandoff(t.Context(), s)
+		if err != nil {
+			return err
+		}
+		if j.Generations[first.Name].State != "retired" || j.Generations[second.Name].State != "activated" {
+			t.Fatal("one session did not carry both generations to their end")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("several operations in one session returned %s", reasonOf(err))
+	}
+	if _, err := os.Lstat(filepath.Join(f.root, "payload", first.Name)); !os.IsNotExist(err) {
+		t.Fatal("retired generation remains")
+	}
+	if r, err := ReadChannelReceipt(f.root); err != nil || r.Revision != 1 {
+		t.Fatal("receipt missing after the session")
 	}
 }
 

@@ -6,6 +6,9 @@ const installationMarker = ".witself-installation.json"
 
 // Installation failures distinguish contention and the two sides of publication.
 //
+// ReasonInstallationManaged means a standalone writer targeted a directory
+// at or below an installation, where writes require an installation session.
+//
 // ReasonInstallationIncomplete means that this call did not finish. Another
 // creator may have taken over a root that was still empty, so the result gives
 // no right to remove the directory.
@@ -35,6 +38,8 @@ func withWriterSession(ctx context.Context, root string, work func(*writerSessio
 
 // Losing the installation also disallows deferred cleanup. Cancellation is
 // handled by the operation, independently of the ownership checks.
+// Remember the first refusal even if the original root returns. A partially
+// built generation then stays in place and blocks later staging.
 func (s *writerSession) before(ctx context.Context, step string) error {
 	if s.failed != nil {
 		return s.failed

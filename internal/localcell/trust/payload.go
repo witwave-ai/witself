@@ -134,7 +134,8 @@ func validateGeneration(g Generation) error {
 }
 
 // StageGeneration extracts one exact AcceptSet-committed platform into a fresh
-// private generation. The default aggregate inventory budget is two GiB and the
+// private generation. The root must be an installation.
+// The default aggregate inventory budget is two GiB and the
 // retention cap is four generations. Existing generations are never overwritten.
 func StageGeneration(ctx context.Context, verifier *Verifier, state TrustState, set VerifiedSet, components []Component, archives map[string]string, root string) (Generation, error) {
 	return stageGeneration(ctx, verifier, state, set, components, archives, root, DefaultPayloadBudget)
@@ -192,6 +193,8 @@ func stageGeneration(ctx context.Context, verifier *Verifier, state TrustState, 
 	return g, nil
 }
 
+// The caller has built the generation from an accepted set and checked where
+// the installation lies, as stageGeneration does.
 func stageAcceptedGeneration(ctx context.Context, s *writerSession, g Generation, archives map[string]string, clock Clock, budget uint64) error {
 	root := s.root
 	if err := checkPayloadOwnership(root); err != nil {
@@ -295,7 +298,11 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 			return ExtractMissing
 		}
 		componentDir := filepath.Join(dir, component.Directory)
-		if err := extractVerified(ctx, archive, component.Component, componentDir, func(step string) error { return s.before(ctx, step+" "+component.Directory) }); err != nil {
+		entries, total, err := inventoryMap(component.Component)
+		if err != nil {
+			return err
+		}
+		if err := extractVerified(ctx, archive, component.Component.Archive, entries, total, componentDir, func(step string) error { return s.before(ctx, step+" "+component.Directory) }); err != nil {
 			return err
 		}
 		if err := RecheckInventory(componentDir, component.Component); err != nil {

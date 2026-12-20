@@ -79,6 +79,9 @@ func openWriterSessionWith(ctx context.Context, root string, acquire func(contex
 }
 
 // Keep the marker open so an unlinked inode cannot be recycled.
+// A writer may be replacing a record at this first look, so allow a private
+// record whose last link just disappeared. Writers check strictly after
+// taking the locks and readers check strictly before returning their data.
 func openInstallationView(physical string) (_ *installationView, err error) {
 	dir, err := openInstallationRoot(physical)
 	if err != nil {
@@ -146,7 +149,7 @@ func (s *installationView) readMarker() ([]byte, error) {
 }
 
 func (s *writerSession) revalidate(ctx context.Context) error {
-	if s == nil || s.installationView == nil || s.dir == nil {
+	if s == nil || s.dir == nil {
 		return ReasonInstallationInvalid
 	}
 	if ctx.Err() != nil {
@@ -186,7 +189,7 @@ func (s *writerSession) close() error {
 	if s == nil {
 		return ReasonInstallationInvalid
 	}
-	if s.installationView == nil || s.dir == nil {
+	if s.dir == nil {
 		return nil
 	}
 	check := s.revalidate(context.Background())

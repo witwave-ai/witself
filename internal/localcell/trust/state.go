@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
@@ -119,6 +120,8 @@ type FileState struct {
 
 // Resolve the caller's spelling once. In particular, a link followed by
 // ".." must not be interpreted differently by the check and the write.
+// We still refuse a working directory with an unsearchable ancestor and
+// an existing target that its owner cannot search.
 func standaloneDirectory(dir string, invalid Reason) (string, error) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		return dir, nil
@@ -126,9 +129,29 @@ func standaloneDirectory(dir string, invalid Reason) (string, error) {
 	if dir == "" {
 		return "", invalid
 	}
-	absolute, err := filepath.Abs(dir)
-	if err != nil {
-		return "", invalid
+	absolute := filepath.Clean(dir)
+	if !filepath.IsAbs(dir) {
+		// Getwd may return a logical path through a link. Resolve it before
+		// joining so that ".." walks up from the actual working directory.
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", invalid
+		}
+		wd, err = filepath.EvalSymlinks(wd)
+		if err != nil {
+			return "", invalid
+		}
+		absolute = filepath.Join(wd, dir)
+	}
+	// A trailing slash or dot makes even the last link a directory
+	// component. A missing directory can still be created below.
+	if strings.HasSuffix(dir, "/") || strings.HasSuffix(dir, "/.") {
+		resolved, err := filepath.EvalSymlinks(absolute)
+		if err == nil {
+			absolute = resolved
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", invalid
+		}
 	}
 	if err := checkStandaloneDirectory(absolute, invalid); err != nil {
 		return "", err
@@ -150,6 +173,7 @@ func checkStandaloneDirectory(absolute string, invalid Reason) error {
 }
 
 // NewFileState opens or creates a caller-selected 0700 Unix private directory.
+// It refuses directories at or below an installation.
 // Windows persistence refuses until the full native persistence boundary is proven.
 func NewFileState(dir string) (*FileState, error) {
 	// The standard library cannot establish owner-private Windows ACLs through

@@ -125,25 +125,26 @@ func inventoryMap(component Component) (map[string]InventoryEntry, uint64, error
 	return entries, total, nil
 }
 
-// ExtractVerified verifies the archive bytes before parsing entries. stagingDir
-// must not exist; only a directory created by this call is removed on failure.
+// ExtractVerified verifies the archive bytes before parsing entries. It refuses
+// staging at or below an installation. The staging directory must not exist.
+// Only a directory created by this call is removed on failure.
 func ExtractVerified(ctx context.Context, archivePath string, component Component, stagingDir string) error {
-	dir, err := standaloneDirectory(stagingDir, ExtractStagingNotFresh)
-	if err != nil {
-		return err
-	}
-	return extractVerified(ctx, archivePath, component, dir, func(string) error { return nil })
-}
-
-func extractVerified(ctx context.Context, archivePath string, component Component, stagingDir string, check func(string) error) (result error) {
 	entries, total, err := inventoryMap(component)
 	if err != nil {
 		return err
 	}
-	if err = check("mkdir component"); err != nil {
+	dir, err := standaloneDirectory(stagingDir, ExtractStagingNotFresh)
+	if err != nil {
 		return err
 	}
-	if err = os.Mkdir(stagingDir, 0700); err != nil {
+	return extractVerified(ctx, archivePath, component.Archive, entries, total, dir, func(string) error { return nil })
+}
+
+func extractVerified(ctx context.Context, archivePath string, archive Archive, entries map[string]InventoryEntry, total uint64, stagingDir string, check func(string) error) (result error) {
+	if err := check("mkdir component"); err != nil {
+		return err
+	}
+	if err := os.Mkdir(stagingDir, 0700); err != nil {
 		return ExtractStagingNotFresh
 	}
 	defer func() {
@@ -151,10 +152,10 @@ func extractVerified(ctx context.Context, archivePath string, component Componen
 			_ = os.RemoveAll(stagingDir)
 		}
 	}()
-	if err = check("chmod component"); err != nil {
+	if err := check("chmod component"); err != nil {
 		return err
 	}
-	if err = os.Chmod(stagingDir, 0700); err != nil {
+	if err := os.Chmod(stagingDir, 0700); err != nil {
 		return ExtractFilesystem
 	}
 	root, err := os.OpenRoot(stagingDir)
@@ -167,7 +168,7 @@ func extractVerified(ctx context.Context, archivePath string, component Componen
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	if err = verifyArchiveBytes(ctx, file, component.Archive); err != nil {
+	if err = verifyArchiveBytes(ctx, file, archive); err != nil {
 		return err
 	}
 	seen := make(map[string]bool, len(entries))
@@ -218,7 +219,7 @@ func extractVerified(ctx context.Context, archivePath string, component Componen
 		}
 		return nil
 	}
-	if err = walkArchive(ctx, file, component.Archive, total, visitor); err != nil {
+	if err = walkArchive(ctx, file, archive, total, visitor); err != nil {
 		return err
 	}
 	if len(seen) != len(entries) {

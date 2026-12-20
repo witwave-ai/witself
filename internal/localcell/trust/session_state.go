@@ -3,21 +3,30 @@ package trust
 import (
 	"context"
 	"path/filepath"
+	"time"
 )
 
 // ReadInstallationTrust returns a detached copy of committed authority without
 // acquiring a fence. StageGeneration merges against the then-current record.
+// Both state_io and installation_invalid can also mean a busy writer replaced
+// a record during the read. Retry the entire view, including its final checks.
 func ReadInstallationTrust(root string) (StateSnapshot, error) {
-	var state StateSnapshot
-	err := readInstallation(root, func() error {
-		var err error
-		state, err = loadTrustState(filepath.Join(root, "trust"), true)
-		return err
-	})
-	if err != nil {
-		return StateSnapshot{}, err
+	const attempts = 8
+	for attempt := 1; ; attempt++ {
+		var state StateSnapshot
+		err := readInstallation(root, func() error {
+			var err error
+			state, err = loadTrustState(filepath.Join(root, "trust"), true)
+			return err
+		})
+		if err == nil {
+			return state, nil
+		}
+		if attempt == attempts || (err != ReasonStateIO && err != ReasonInstallationInvalid) {
+			return StateSnapshot{}, err
+		}
+		time.Sleep(time.Millisecond)
 	}
-	return state, nil
 }
 
 // sessionState borrows the writer's fences for verifier transactions.

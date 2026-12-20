@@ -45,8 +45,29 @@ func runWriterPeer(t *testing.T, root, action, cut string) {
 			pause()
 			return nil
 		case "replace":
+			stop := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(io.Discard, os.Stdin)
+				close(stop)
+			}()
+			journal, err := loadHandoff(root)
+			if err != nil {
+				return err
+			}
+			state := sessionState{t.Context(), s}
 			receipt := channelTestReceipt(root, "shell")
 			for {
+				select {
+				case <-stop:
+					return nil
+				default:
+				}
+				if err := saveHandoff(t.Context(), s, &journal); err != nil {
+					return err
+				}
+				if err := state.Update(func(*StateSnapshot) error { return nil }); err != nil {
+					return err
+				}
 				if err := writeChannelReceipt(t.Context(), s, receipt); err != nil {
 					return err
 				}
@@ -111,6 +132,8 @@ func startWriterPeer(t *testing.T, root, action, cut string) func(bool) {
 		t.Helper()
 		if kill {
 			requireInstallationPublishFixture(t, cmd.Process.Kill())
+		} else if action == "replace" {
+			requireInstallationPublishFixture(t, input.Close())
 		} else {
 			_, err := input.Write([]byte{1})
 			requireInstallationPublishFixture(t, err)
@@ -149,9 +172,9 @@ func TestInstallationWriterProcesses(t *testing.T) {
 		})
 	}
 	t.Run("during-replacement", func(t *testing.T) {
-		root := installedRoot(t)
+		root, g, _ := payloadFixture(t)
 		finish := startWriterPeer(t, root, "replace", "")
-		// Observe publication on both sides of at least one busy refusal.
+		// The receipt advances only after both other records are replaced.
 		revision := func() uint64 {
 			b, err := os.ReadFile(filepath.Join(root, "channel", "receipt.json"))
 			var r ChannelReceipt
@@ -161,15 +184,31 @@ func TestInstallationWriterProcesses(t *testing.T) {
 			return r.Revision
 		}
 		initial := revision()
-		for range 300 {
+		deadline := time.Now().Add(time.Minute)
+		for {
 			if _, err := InspectHandoff(t.Context(), root); err != ReasonInstallationBusy {
 				t.Fatalf("writer replacing records returned %s", reasonOf(err))
 			}
+			if revision() > initial {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("peer made no progress replacing records")
+			}
 		}
-		if revision() <= initial {
-			t.Fatal("peer made no progress replacing records")
+		initial = revision()
+		for reads := 1; ; reads++ {
+			if got, err := ReadInstallationTrust(root); err != nil || !reflect.DeepEqual(got, g.Trust) {
+				t.Fatalf("trust read during replacement lost committed state (%s)", reasonOf(err))
+			}
+			if reads >= 32 && revision() > initial {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("peer made no progress during trust reads")
+			}
 		}
-		finish(true)
+		finish(false)
 		requireWriterRoundTrip(t, root)
 	})
 	t.Run("stage-and-receipt", func(t *testing.T) {
@@ -194,6 +233,24 @@ func TestInstallationWriterProcesses(t *testing.T) {
 }
 
 func TestInstallationWriterKill(t *testing.T) {
+	t.Run("activate-again", func(t *testing.T) {
+		op := newWriterOperation(t, "activate")
+		root, name := op.input.root, op.generation.Name
+		finish := startWriterPeer(t, root, "activate", "05-published handoff.json")
+		finish(true)
+		j, err := loadHandoff(root)
+		if err != nil || j.Generations[name].State != "activating" {
+			t.Fatal("kill missed durable activation intent")
+		}
+		payload, receipt, err := Activate(t.Context(), root, name, op.input.clock)
+		if err != nil || payload.Generation != name || receipt.Generation != name {
+			t.Fatalf("activation did not recover its own intent (%s)", reasonOf(err))
+		}
+		j, err = loadHandoff(root)
+		if err != nil || j.Generations[name].State != "activated" || !reflect.DeepEqual(j.Generations[name].Receipt, &receipt) {
+			t.Fatal("repeated activation did not commit its receipt")
+		}
+	})
 	for _, action := range []string{"stage", "activate", "reconcile", "retire", "receipt"} {
 		steps := expectedWriterSteps(action)
 		for i, step := range steps {

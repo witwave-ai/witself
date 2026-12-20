@@ -129,6 +129,9 @@ func Activate(ctx context.Context, root, generation string, clock Clock) (Servic
 }
 
 func activate(ctx context.Context, s *writerSession, generation string, clock Clock) (ServicePayload, ActivationReceipt, error) {
+	if ctx.Err() != nil {
+		return ServicePayload{}, ActivationReceipt{}, ReasonStateIO
+	}
 	root := s.root
 	j, err := loadHandoff(root)
 	if err != nil {

@@ -4,10 +4,13 @@ package trust
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
@@ -41,6 +44,16 @@ func requireWritersRefused(ctx context.Context, t *testing.T, f payloadFixtureIn
 }
 
 func TestInstallationWriterAdmission(t *testing.T) {
+	t.Run("unclean-receipt-root", func(t *testing.T) {
+		root := installedRoot(t)
+		r := channelTestReceipt(root, "shell")
+		if err := WriteChannelReceipt(t.Context(), root+"/.", r); err != ReasonChannelReceiptInvalid {
+			t.Fatalf("unclean receipt write root returned %s", reasonOf(err))
+		}
+		if _, err := ReadChannelReceipt(root + "/."); err != ReasonChannelReceiptInvalid {
+			t.Fatalf("unclean receipt read root returned %s", reasonOf(err))
+		}
+	})
 	f := payloadInput(t)
 	for _, kind := range []string{"absent", "empty", "legacy", "partial", "linked", "public", "cancelled"} {
 		t.Run(kind, func(t *testing.T) {
@@ -97,6 +110,25 @@ func TestInstallationWriterAdmission(t *testing.T) {
 }
 
 func TestInstallationWriterMissingRecord(t *testing.T) {
+	t.Run("channel-directory", func(t *testing.T) {
+		root := installedRoot(t)
+		requireInstallationPublishFixture(t, os.RemoveAll(filepath.Join(root, "channel")))
+		if _, err := ReadChannelReceipt(root); err != ReasonInstallationInvalid {
+			t.Fatal("missing channel directory read as undeclared")
+		}
+	})
+	t.Run("marker-lookup", func(t *testing.T) {
+		// A file as the parent makes the marker lookup fail with ENOTDIR,
+		// even for privileged callers. Exercise the missing-receipt decision
+		// directly because the public entry point first validates the root.
+		root := filepath.Join(installedRoot(t), installationMarker)
+		if _, err := os.Lstat(filepath.Join(root, installationMarker)); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Fatal("fixture did not force a marker lookup error")
+		}
+		if _, err := missingChannelReceipt(root); err != ReasonInstallationInvalid {
+			t.Fatal("marker lookup failure read as undeclared")
+		}
+	})
 	f := payloadInput(t)
 	for _, name := range installationRecordNames() {
 		t.Run(filepath.Base(name), func(t *testing.T) {
@@ -140,6 +172,18 @@ func TestInstallationWriterLocation(t *testing.T) {
 	c := f.components[0]
 	extract := func(dir string) error { return ExtractVerified(t.Context(), f.archives[c.Role], c, dir) }
 	before := installationSnapshot(t, parent)
+	if err := ExtractVerified(t.Context(), "", Component{}, root); err != ExtractInvalidInventory {
+		t.Fatalf("directory refusal masked invalid inventory (%s)", reasonOf(err))
+	}
+	for _, spelling := range []string{link + "/", link + "/."} {
+		if _, err := NewFileState(spelling); err != ReasonInstallationManaged {
+			t.Fatalf("managed directory link returned %s", reasonOf(err))
+		}
+		if err := extract(spelling); err != ReasonInstallationManaged {
+			t.Fatalf("managed extraction link returned %s", reasonOf(err))
+		}
+		requireUnchangedInstallation(t, parent, before)
+	}
 	for _, base := range []string{".", "payload", "trust", "channel"} {
 		for _, target := range []string{filepath.Join(root, base), filepath.Join(root, base, "new"), filepath.Join(root, base, "missing", "new"), filepath.Join(link, base, "new"), filepath.Join("cell", base, "new"), filepath.Join(root, base) + "/alias/../new"} {
 			if state, err := NewFileState(target); state != nil || err != ReasonInstallationManaged {
@@ -160,7 +204,7 @@ func TestInstallationWriterLocation(t *testing.T) {
 		}
 	}
 	// The kernel would follow this link into payload and then walk up to
-	// the installation root. Abs cleans it to a sibling of the installation.
+	// the installation root. Joining cleans it to a sibling of the installation.
 	requireInstallationPublishFixture(t, os.Symlink(filepath.Join(root, "payload"), "jump"))
 	inside := installationSnapshot(t, root)
 	state, err := NewFileState("jump/../state")
@@ -180,13 +224,108 @@ func TestInstallationWriterLocation(t *testing.T) {
 		t.Fatal("open adapter crossed into installation")
 	}
 	requireUnchangedInstallation(t, parent, prior)
+	t.Run("before-lock", func(t *testing.T) {
+		later := filepath.Join(installationParent(t), "future")
+		dir := filepath.Join(later, "trust")
+		state, err := NewFileState(dir)
+		requireInstallationPublishFixture(t, err)
+		requireInstallationPublishFixture(t, os.Remove(dir))
+		createTestInstallation(t, later)
+		before := installationSnapshot(t, later)
+		// A late check would collide with the permanent .trust-state.lock.
+		err = state.Update(func(*StateSnapshot) error { t.Fatal("managed update reached callback"); return nil })
+		if err != ReasonInstallationManaged {
+			t.Fatalf("standalone update reached installation lock (%s)", reasonOf(err))
+		}
+		requireUnchangedInstallation(t, later, before)
+	})
+}
+
+func TestInstallationWriterStandaloneSpelling(t *testing.T) {
+	for _, spelling := range []string{"../state", ".", "link/", "link/."} {
+		t.Run(spelling, func(t *testing.T) {
+			parent := installationParent(t)
+			wd := filepath.Join(parent, "physical", "work")
+			requireInstallationPublishFixture(t, os.MkdirAll(wd, 0700))
+			link := filepath.Join(parent, "link")
+			requireInstallationPublishFixture(t, os.Symlink(wd, link))
+			target := wd
+			if spelling == "../state" {
+				target = filepath.Join(parent, "physical", "state")
+			}
+			original, err := NewFileState(target)
+			requireInstallationPublishFixture(t, err)
+			requireInstallationPublishFixture(t, original.Update(func(s *StateSnapshot) error {
+				s.RootSequence = 7
+				return nil
+			}))
+			if spelling == "../state" || spelling == "." {
+				t.Chdir(link)
+			} else {
+				t.Chdir(parent)
+			}
+			state, err := NewFileState(spelling)
+			if err != nil {
+				t.Fatalf("directory spelling refused (%s)", reasonOf(err))
+			}
+			requireInstallationPublishFixture(t, state.Update(func(s *StateSnapshot) error {
+				if s.RootSequence != 7 {
+					t.Fatal("directory spelling lost the high-water mark")
+				}
+				s.RootSequence++
+				return nil
+			}))
+			got, err := original.Load()
+			if err != nil || got.RootSequence != 8 {
+				t.Fatal("state update missed the physical directory")
+			}
+			if _, err := os.Stat(filepath.Join(parent, "state")); !os.IsNotExist(err) {
+				t.Fatal("created a second state at the logical parent")
+			}
+		})
+	}
 }
 
 func TestInstallationWriterHostRead(t *testing.T) {
+	for _, change := range []string{"second-link", "trust-mode"} {
+		t.Run(change, func(t *testing.T) {
+			f := activatedHostStartFixture(t)
+			calls := 0
+			got, err := observeHostStartWithReaders(t.Context(), f.root, f.generation.Name, f.host, readHostIdentity, func(root string) (ChannelReceipt, error) {
+				r, err := ReadChannelReceipt(root)
+				calls++
+				if calls == 2 {
+					if change == "second-link" {
+						requireInstallationPublishFixture(t, os.Link(filepath.Join(root, "channel", "receipt.json"), filepath.Join(root, "second")))
+					} else {
+						requireInstallationPublishFixture(t, os.Chmod(filepath.Join(root, "trust"), 0500))
+					}
+				}
+				return r, err
+			})
+			if calls != 2 {
+				t.Fatal("host did not finish exactly two receipt reads")
+			}
+			assertHostStartRefused(t, change, got, err, ReasonInstallationInvalid)
+		})
+	}
 	f := activatedHostStartFixture(t)
 	release := holdTestLock(t, filepath.Join(f.root, ".service-host.lock"))
 	defer release()
 	before := installationSnapshot(t, f.root)
+	for _, reason := range []Reason{ReasonStateIO, ReasonInstallationInvalid} {
+		t.Run("single-read-"+string(reason), func(t *testing.T) {
+			calls := 0
+			got, err := observeHostStartWithReaders(t.Context(), f.root, f.generation.Name, f.host, readHostIdentity, func(string) (ChannelReceipt, error) {
+				calls++
+				return ChannelReceipt{}, reason
+			})
+			if calls != 1 {
+				t.Fatal("host retried a fenced read")
+			}
+			assertHostStartRefused(t, "single read", got, err, reason)
+		})
+	}
 	got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
 	assertHostStartAccepted(t, f, got, err)
 	state, err := ReadInstallationTrust(f.root)
@@ -256,6 +395,42 @@ func TestInstallationWriterClose(t *testing.T) {
 }
 
 func TestInstallationWriterUnfencedRead(t *testing.T) {
+	t.Run("foreign-replacement", func(t *testing.T) {
+		info, err := os.Lstat(filepath.Join(installedRoot(t), "trust", "trust-state.json"))
+		requireInstallationPublishFixture(t, err)
+		if installationFileOrReplaced(linkedInstallationInfo{foreignInstallationInfo{info}, 0}) {
+			t.Fatal("unlinked foreign record accepted as a replacement")
+		}
+	})
+	t.Run("retry", func(t *testing.T) {
+		root := installedRoot(t)
+		path := filepath.Join(root, "trust", "trust-state.json")
+		synctest.Test(t, func(t *testing.T) {
+			// Force state_io on a structurally sound but oversized record.
+			// The eighth attempt must reopen the view and see the missing marker.
+			requireInstallationPublishFixture(t, os.Truncate(path, maxStateBytes+1))
+			marker := filepath.Join(root, installationMarker)
+			start := time.Now()
+			time.AfterFunc(6500*time.Microsecond, func() {
+				if os.Rename(marker, marker+".away") != nil {
+					t.Error("cannot move marker")
+				}
+			})
+			if _, err := ReadInstallationTrust(root); err != ReasonInstallationInvalid || time.Since(start) != 7*time.Millisecond {
+				t.Fatalf("trust retries returned %s after %v", reasonOf(err), time.Since(start))
+			}
+			start = time.Now()
+			time.AfterFunc(time.Microsecond, func() {
+				if os.Rename(marker+".away", marker) != nil || os.Truncate(path, 0) != nil {
+					t.Error("cannot restore fixture")
+				}
+			})
+			// installation_invalid is retryable. Malformed JSON is final.
+			if _, err := ReadInstallationTrust(root); err != ReasonStateInvalid || time.Since(start) != time.Millisecond {
+				t.Fatalf("trust retry after marker change returned %s after %v", reasonOf(err), time.Since(start))
+			}
+		})
+	})
 	root := installedRoot(t)
 	err := withWriterSession(t.Context(), root, func(s *writerSession) error {
 		before := installationSnapshot(t, root)
