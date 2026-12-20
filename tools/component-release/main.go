@@ -18,6 +18,23 @@ func main() {
 }
 
 func run(args []string, stderr io.Writer) int {
+	return runWithPublisher(args, stderr, publisher{removeScratch: os.Remove})
+}
+
+func runWithPublisher(args []string, stderr io.Writer, pub publisher) int {
+	if len(args) == 0 || args[0] != "postgresql" {
+		line := "component-release: unknown operation refused"
+		if len(args) != 0 {
+			if spec, ok := products[args[0]]; ok {
+				if spec.release(args[1:], pub) {
+					return 0
+				}
+				line = "component-release: " + args[0] + " refused"
+			}
+		}
+		_, _ = fmt.Fprintln(stderr, line)
+		return 1
+	}
 	stage, out, ok := postgresqlArgs(args)
 	if !ok || pgstage.PackagePostgresql(context.Background(), stage, out) != nil {
 		_, _ = fmt.Fprintln(stderr, commandRefusal)

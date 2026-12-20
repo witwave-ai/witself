@@ -64,8 +64,8 @@ func TestPostgresqlCommandRefusals(t *testing.T) {
 		{"missing_operation", func(_, _ string, good []string) []string {
 			return good[1:]
 		}, false},
-		{"unknown_operation", func(stage, out string, _ []string) []string {
-			return []string{"server", "--stage", stage, "--out", out}
+		{"unknown_subcommand_postgresql_only", func(stage, out string, _ []string) []string {
+			return []string{"other", "--stage", stage, "--out", out}
 		}, false},
 		{"repeated_operation", func(_, _ string, good []string) []string {
 			return append([]string{"postgresql"}, good...)
@@ -136,7 +136,15 @@ func TestPostgresqlCommandRefusals(t *testing.T) {
 			stage, out := commandFixture(t)
 			good := []string{"postgresql", "--stage", stage, "--out", out}
 			args := row.args(stage, out, good)
-			assertCommandRefused(t, args)
+			switch row.name {
+			case "unknown_subcommand_postgresql_only", "missing_operation", "no_arguments":
+				var stderr bytes.Buffer
+				if run(args, &stderr) != 1 || stderr.String() != "component-release: unknown operation refused\n" {
+					t.Fatal("expected unknown operation refusal")
+				}
+			default:
+				assertCommandRefused(t, args)
+			}
 			assertEmptyCommandDestination(t, out)
 			if _, _, ok := postgresqlArgs(args); ok != row.parsed {
 				t.Fatal("command flag parsing did not match the refusal fixture")
