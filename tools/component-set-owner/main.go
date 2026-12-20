@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"debug/buildinfo"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,12 +42,12 @@ type programs struct {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	p := programs{outside, time.Now, trust.ProductionRoots, buildinfo.ReadFile}
 	err := p.execute(ctx, os.Args[1:], os.Stdout)
 	stop()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n%s: %s\n", command, err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -65,6 +66,11 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	b.data = append(b.data, p...)
 	return len(p), nil
 }
+
+const (
+	didNotStart = -1
+	stopped     = -2
+)
 
 func outside(ctx context.Context, dir, name string, args ...string) ([]byte, int) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
@@ -87,11 +93,18 @@ func outside(ctx context.Context, dir, name string, args ...string) ([]byte, int
 		}
 		cmd.Env = append(cmd.Env, entry)
 	}
-	if err := cmd.Run(); err != nil || ctx.Err() != nil {
-		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() > 0 {
-			return nil, cmd.ProcessState.ExitCode()
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return nil, stopped
+	}
+	if err != nil {
+		if cmd.ProcessState == nil {
+			return nil, didNotStart
 		}
-		return nil, -1
+		if status := cmd.ProcessState.ExitCode(); status > 0 {
+			return nil, status
+		}
+		return nil, stopped
 	}
 	return out.data, 0
 }
@@ -130,7 +143,7 @@ func parse(args []string) (options, error) {
 			flags[flag] = &o.rotations[len(o.rotations)-1]
 		}
 		dst := flags[flag]
-		if dst == nil || *dst != "" || v == "" {
+		if dst == nil || *dst != "" || flag == "--publish" && v == "" {
 			return o, fmt.Errorf("arguments: check spelling, value and repetitions of %q", flag)
 		}
 		switch flag {
@@ -145,7 +158,7 @@ func parse(args []string) (options, error) {
 		case "--publish": // Checked against the reconstructed document after preflight.
 		default:
 			if !filepath.IsAbs(v) || filepath.Clean(v) != v || strings.ContainsAny(v, "\x00\r\n") {
-				return o, fmt.Errorf("arguments: give %s a clean absolute path", flag)
+				return o, fmt.Errorf("arguments: give %s a full path that begins with / and has no final slash, // or %s", flag, "..")
 			}
 		}
 		if flag == "--publish" || flag == "--signature" || flag == "--result" {
@@ -162,7 +175,7 @@ func parse(args []string) (options, error) {
 		return o, fmt.Errorf("arguments: choose exactly one of --signature, --publish or --result")
 	}
 	if stat, err := os.Stat(o.dir); err != nil || !stat.IsDir() {
-		return o, fmt.Errorf("arguments: create directory %q first", o.dir)
+		return o, fmt.Errorf("arguments: create directory %s first", quote(o.dir))
 	}
 	return o, nil
 }
@@ -170,15 +183,17 @@ func parse(args []string) (options, error) {
 type owner struct {
 	options
 	programs
-	ctx               context.Context
-	out               io.Writer
-	now               time.Time
-	work, bin, inputs string
-	chain             authority
-	assets            map[string]asset
-	files, archives   []string
-	doc               trust.ComponentSet
-	raw               []byte
+	ctx                    context.Context
+	out                    io.Writer
+	now                    time.Time
+	work, bin, exe, inputs string
+	signed, fromRelease    bool
+	verifiedRelease        []byte
+	chain                  authority
+	assets                 map[string]asset
+	files, archives        []string
+	doc                    trust.ComponentSet
+	raw                    []byte
 }
 
 func (p programs) execute(ctx context.Context, args []string, out io.Writer) error {
@@ -198,7 +213,11 @@ func (p programs) execute(ctx context.Context, args []string, out io.Writer) err
 	}
 	switch w.action {
 	case "prepare":
-		w.next("rehearse", "")
+		if w.signed {
+			w.nextPublish()
+		} else {
+			w.next("rehearse", "")
+		}
 	case "rehearse":
 		return w.rehearse()
 	case "finish":
@@ -212,6 +231,7 @@ func (w *owner) checkPrograms() error {
 	if err != nil {
 		return fmt.Errorf("tools: run %s from a directory with both companion programs", command)
 	}
+	w.exe = exe
 	w.bin = filepath.Dir(exe)
 	var revision string
 	for _, name := range []string{command, ceremony, builder} {
@@ -220,6 +240,9 @@ func (w *owner) checkPrograms() error {
 			path = exe
 		}
 		info, err := w.record(path)
+		if name != command && errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("tools: %s is not in %s; put it there or start %s by its real path instead of a link", name, quote(w.bin), command)
+		}
 		var rev, modified string
 		if err == nil && info != nil && info.Path == pkg+name {
 			for _, s := range info.Settings {
@@ -244,8 +267,11 @@ func (w *owner) checkPrograms() error {
 		case builder:
 			if w.action != "prepare" {
 				data, err := read(filepath.Join(w.work, "inputs", "commit"), 40)
-				if err != nil || !commitPattern.Match(data) {
-					return fmt.Errorf("not_prepared: run prepare to create inputs/commit for %s", w.tag)
+				if err != nil {
+					return fmt.Errorf("not_prepared: run prepare to create %s or restore the original if missing (%w)", quote(w.path("inputs", "commit")), err)
+				}
+				if !commitPattern.Match(data) {
+					return fmt.Errorf("not_prepared: restore the original %s for %s", quote(w.path("inputs", "commit")), w.tag)
 				}
 				w.commit = string(data)
 			}
@@ -258,16 +284,46 @@ func (w *owner) checkPrograms() error {
 	return nil
 }
 
-func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+func quote(s string) string {
+	s = strings.NewReplacer("\n", `\n`, "\r", `\r`).Replace(s)
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func (w *owner) invocation(action, extra string) string {
+	return fmt.Sprintf("%s %s --dir %s --tag %s%s", quote(w.exe), action, quote(w.dir), w.tag, extra)
+}
 
 func (w *owner) next(action, extra string) {
-	_, _ = fmt.Fprintf(w.out, "next: %s %s --dir %s --tag %s%s\n", command, action, quote(w.dir), w.tag, extra)
+	_, _ = fmt.Fprintln(w.out, "next:", w.invocation(action, extra))
+}
+
+func stoppedError(name string) error {
+	return fmt.Errorf("outside_program: %s was stopped; run the same command again", name)
+}
+
+// Only a child that actually exited can report a failed check.
+type exitError struct{ error }
+
+func onExit(err, failure error) error {
+	if _, ok := err.(exitError); ok {
+		return failure
+	}
+	return err
 }
 
 func (w *owner) call(dir, name string, args ...string) ([]byte, error) {
 	data, status := w.run(w.ctx, dir, name, args...)
-	if status != 0 {
-		return nil, fmt.Errorf("outside_program: %s %s exited %d, check its diagnostics and retry", filepath.Base(name), args[0], status)
+	switch {
+	case status == 0:
+		return data, nil
+	case status == didNotStart:
+		if name == filepath.Join(w.bin, builder) || name == filepath.Join(w.bin, ceremony) {
+			return nil, fmt.Errorf("outside_program: %s did not start; check that it is installed and executable in %s", filepath.Base(name), quote(w.bin))
+		}
+		return nil, fmt.Errorf("outside_program: %s did not start; check that it is installed and on PATH", filepath.Base(name))
+	case status < 0:
+		return nil, stoppedError(filepath.Base(name))
+	default:
+		return nil, exitError{fmt.Errorf("outside_program: %s %s exited %d, check its diagnostics and retry", filepath.Base(name), args[0], status)}
 	}
-	return data, nil
 }

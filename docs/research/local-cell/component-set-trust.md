@@ -412,9 +412,10 @@ root to authenticate the delegation and verify the signed set before release.
 ## Publishing a component set
 
 Build `component-set-owner` and `trust-ceremony` together in a clean checkout
-and put them beside the release commit's `component-release`. Run the owner
-tool on Linux or macOS. There is no production root in this build yet.
-Authenticate the initial root independently and check the printed key ID.
+and build `component-release` at the release commit. Put all three programs
+in one directory. Run the owner tool on Linux or macOS. There is no production
+root in this build yet. Authenticate the initial root independently and
+check the printed key ID.
 
 1. Run `component-set-owner prepare` with the full commit from the owner's
    clone. Never take the commit from the release page. Check the local
@@ -432,13 +433,17 @@ Authenticate the initial root independently and check the printed key ID.
    Repeat the Linux check with the published copy and use `finish --result`
    to confirm completion.
 
-After a stop, retry the same command. It rechecks the release and skips
-matching uploads. Investigate unfinished assets before removing just the
-interrupted upload. Use a fresh copy for each Linux check. Start over by
-removing the tag directory only before both signing and document publication.
+After a stop, retry the same command unless the tool has already accepted
+the signature. In that case, continue with the `finish --publish` command
+it prints. It rechecks the release and skips matching uploads. Investigate
+unfinished assets before removing just the interrupted upload. Use a fresh
+copy for each Linux check.
+
 If the directory was lost after publication, `prepare` with the original
-inputs reproduces the published document. A change to signed or published
-bytes needs a new release.
+inputs reproduces the published document using its issue and expiry times.
+Check that you published that document before signing. Follow the tool's
+repair instructions for a damaged local copy. Changing signed bytes
+requires a new release.
 
 ## Closed outcome reasons
 

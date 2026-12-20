@@ -332,6 +332,9 @@ func (f *fixture) effect(ctx context.Context, dir, name string, args []string) (
 				files := names
 				if len(args) == 9 {
 					files = []string{docFile}
+					if args[8] == docFile+sig {
+						files = []string{docFile + sig}
+					}
 				} else if len(args) > 7+2*len(names) {
 					files = append(slices.Clone(names), f.wantUploads()...)
 				}

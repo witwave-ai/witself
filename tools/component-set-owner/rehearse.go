@@ -7,7 +7,9 @@ import (
 	_ "embed"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -93,7 +95,10 @@ func (w *owner) extract() error {
 	for _, c := range w.doc.Platforms[0].Components {
 		dir := filepath.Join(tmp, c.Role)
 		if err = trust.ExtractVerified(w.ctx, w.path("files", c.Archive.Name), c, dir); err != nil {
-			return fmt.Errorf("document: check %s extraction (%w)", c.Archive.Name, err)
+			if errors.Is(err, trust.ExtractCancelled) || w.ctx.Err() != nil {
+				return stoppedError("extraction")
+			}
+			return fmt.Errorf("document: could not extract %s (%w); check for free disk space and retry", quote(c.Archive.Name), err)
 		}
 		if err = trust.RecheckInventory(dir, c); err != nil {
 			return fmt.Errorf("document: check %s inventory (%w)", c.Archive.Name, err)
@@ -113,8 +118,14 @@ func (w *owner) installFolder(tmp, name string) error {
 }
 
 func (w *owner) request(name, action string) {
-	_, _ = fmt.Fprintf(w.out, "Copy %q to a Linux amd64 host, run sh install-check.sh %s there and bring back result.txt.\n", w.path(name), w.tag)
-	w.next(action, " --result /absolute/path/to/result.txt")
+	for _, entry := range []string{"installed", "result.txt"} {
+		path := w.path(name, entry)
+		if _, err := os.Lstat(path); err == nil {
+			_, _ = fmt.Fprintf(w.out, "Remove %s first.\n", quote(path))
+		}
+	}
+	_, _ = fmt.Fprintf(w.out, "Copy %s to a Linux amd64 host, run sh install-check.sh %s there and bring back result.txt.\n", quote(w.path(name)), w.tag)
+	w.next(action, " --result "+quote("/absolute/path/to/result.txt"))
 }
 
 func (w *owner) rehearse() error {
@@ -129,7 +140,11 @@ func (w *owner) rehearse() error {
 		if err = w.acceptResult("rehearsal"); err != nil {
 			return err
 		}
-		w.sheet()
+		if w.signed {
+			w.nextPublish()
+		} else {
+			w.sheet()
+		}
 		return nil
 	}
 	if !exists {
@@ -159,11 +174,14 @@ var versionLine = regexp.MustCompile(`^witself ([0-9]+\.[0-9]+\.[0-9]+) \(commit
 
 func (w *owner) checkResult(name string, b []byte) error {
 	bad := func(field string) error {
-		return fmt.Errorf("result: check %s in result.txt from a fresh Linux amd64 copy of %s/", field, name)
+		return fmt.Errorf("result: check %s in result.txt from a fresh Linux amd64 copy of %s", field, quote(w.path(name)))
 	}
 	lines := strings.Split(string(b), "\n")
-	if len(lines) != 9 || lines[8] != "" || lines[0] != "Linux x86_64" {
-		return bad("eight lines and platform")
+	if len(lines) != 9 || lines[8] != "" || strings.ContainsAny(string(b), "\r\ufeff") {
+		return fmt.Errorf("result: result.txt is not the eight lines that install-check.sh wrote; copy the original file again without opening or converting it")
+	}
+	if lines[0] != "Linux x86_64" {
+		return fmt.Errorf("result: the platform line in result.txt must be Linux x86_64; run install-check.sh on Linux amd64 and copy the result again")
 	}
 	stamp, err := time.Parse(time.RFC3339, lines[1])
 	if err != nil || stamp.UTC().Format(time.RFC3339) != lines[1] || lines[1] < w.doc.IssuedAt || stamp.After(w.now.Add(5*time.Minute)) {
@@ -208,25 +226,37 @@ func (w *owner) checkResult(name string, b []byte) error {
 func (w *owner) acceptResult(name string) error {
 	b, err := read(w.result, 8192)
 	if err != nil {
-		return fmt.Errorf("result: supply the eight-line result.txt from %s/", name)
+		return fmt.Errorf("result: supply the eight-line result.txt from %s (%w)", quote(w.path(name)), err)
 	}
 	if err = w.checkResult(name, b); err != nil {
 		return err
 	}
-	return w.keepResult(name, b)
+	if err = w.keepResult(name, b); err != nil {
+		return err
+	}
+	path := w.path(name + "-result.txt")
+	kept, err := read(path, 8192)
+	if err != nil || w.checkResult(name, kept) != nil {
+		return fmt.Errorf("result: %s was kept from an earlier check and does not fit; remove it and retry", quote(path))
+	}
+	return nil
 }
 
 func (w *owner) sheet() {
 	d := w.doc
 	_, _ = fmt.Fprintf(w.out, "tag: %s\ncommit: %s\nroot sequence: %d\ndelegation sequence: %d\nrelease sequence: %d\nroot ID: %s\nsigner ID: %s\n",
 		w.tag, w.commit, d.RootSequence, d.DelegationSequence, d.ReleaseSequence, w.chain.root.KeyID, w.chain.signer.KeyID)
-	_, _ = fmt.Fprintf(w.out, "file / bytes / SHA-256\n%s %d %s\n", w.path("document", docFile), len(w.raw), sum(w.raw))
+	_, _ = fmt.Fprintf(w.out, "file / bytes / SHA-256\n%s %d %s\n", quote(w.path("document", docFile)), len(w.raw), sum(w.raw))
 	for _, c := range d.Platforms[0].Components {
 		a := c.Archive
 		_, _ = fmt.Fprintln(w.out, a.Name, a.Size, a.SHA256)
 	}
 	expiry, _ := time.Parse(time.RFC3339, d.ExpiresAt)
 	_, _ = fmt.Fprintf(w.out, "issue: %s\nexpiry: %s\nwhole days left: %d\nnow: %s\n", d.IssuedAt, d.ExpiresAt, expiry.Sub(w.now)/day, w.now.Format(time.RFC3339))
+	issued, _ := time.Parse(time.RFC3339, d.IssuedAt)
+	if _, published := w.assets[docFile]; !published && w.now.Sub(issued) > day {
+		_, _ = fmt.Fprintf(w.out, "The document was issued %d hours ago. Removing %s by hand before signing and repeating prepare gives a new issue time.\n", w.now.Sub(issued)/time.Hour, quote(w.work))
+	}
 	_, _ = fmt.Fprintln(w.out, "Sign exactly that file's bytes using RSASSA-PKCS1-v1_5 with SHA-256. Compute their SHA-256 again where they are signed and compare with this sheet. The signature file must hold exactly 384 raw bytes.")
-	w.next("finish", " --signature /absolute/path/to/signature")
+	w.next("finish", " --signature "+quote("/absolute/path/to/signature"))
 }

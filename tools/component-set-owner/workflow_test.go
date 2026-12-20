@@ -19,6 +19,8 @@ import (
 
 func (f *fixture) advance(first, last int) {
 	f.t.Helper()
+	exe, err := os.Executable()
+	must(f.t, err)
 	for i := first; i <= last; i++ {
 		out, err := f.execute(f.step(i))
 		must(f.t, err)
@@ -27,7 +29,7 @@ func (f *fixture) advance(first, last int) {
 			if !strings.HasSuffix(out, "complete: "+testTag+" "+digest+"\n") || !slices.Equal(f.uploads, f.wantUploads()) {
 				f.t.Fatal("completion or upload order")
 			}
-		} else if !strings.Contains(out, "\nnext: component-set-owner ") {
+		} else if !strings.Contains(out, "\nnext: "+quote(exe)+" ") {
 			f.t.Fatal("missing next command")
 		}
 	}

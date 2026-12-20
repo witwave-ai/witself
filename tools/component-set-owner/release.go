@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -34,10 +35,18 @@ type asset struct {
 	State  string `json:"state"`
 }
 
-func (a asset) compare(path string) error {
+func (a asset) matches(path string) (bool, error) {
 	size, digest, err := measure(path)
-	if err != nil || size != a.Size || !strings.EqualFold("sha256:"+digest, a.Digest) {
-		return fmt.Errorf("release_changed: %q differs from the release, verify the release and local copies before continuing", path)
+	return size == a.Size && strings.EqualFold("sha256:"+digest, a.Digest), err
+}
+
+func (a asset) compare(path string) error {
+	match, err := a.matches(path)
+	if err != nil {
+		return err
+	}
+	if !match {
+		return fmt.Errorf("release_changed: %s differs from the release; check the release and retry", quote(knownPath(path)))
 	}
 	return nil
 }
@@ -54,7 +63,7 @@ func listing(data []byte) (map[string]asset, error) {
 		}
 		for _, a := range page {
 			if a.Name == "" || assets[a.Name].Name != "" || a.Size <= 0 || !digestPattern.MatchString(a.Digest) || a.State != "uploaded" {
-				return nil, fmt.Errorf("asset_unfinished: inspect %q and remove only the interrupted upload before retrying", a.Name)
+				return nil, fmt.Errorf("asset_unfinished: inspect %s and remove only the interrupted upload before retrying", quote(a.Name))
 			}
 			assets[a.Name] = a
 		}
@@ -87,11 +96,16 @@ func (w *owner) refresh() error {
 	if err != nil {
 		return err
 	}
+	w.verifiedRelease = nil
 	w.assets, err = listing(raw)
 	if err != nil {
 		return err
 	}
 	if err = w.required(); err != nil {
+		return err
+	}
+	w.signed, err = directory(w.path("signed"))
+	if err != nil {
 		return err
 	}
 	return w.compareLocal()
@@ -107,7 +121,25 @@ func (w *owner) required() error {
 			pg = name
 		}
 	}
+	files, err := directory(w.path("files"))
+	if err != nil {
+		return err
+	}
+	if files {
+		entries, err := os.ReadDir(w.path("files"))
+		if err != nil {
+			return fileError(w.path("files"), err)
+		}
+		for _, e := range entries {
+			if pgPattern.MatchString(e.Name()) && e.Name() != pg && (pg == "" || !regular(w.path("files", pg), 1<<31)) {
+				return missingRelease(e.Name())
+			}
+		}
+	}
 	if pg == "" {
+		if files {
+			return fmt.Errorf("release_incomplete: the PostgreSQL 16 Linux amd64 archive is missing from the release; restore the original file there and retry")
+		}
 		return fmt.Errorf("release_incomplete: wait for the PostgreSQL 16 Linux amd64 archive")
 	}
 	suffix := "_" + w.tag[1:] + "_linux_amd64"
@@ -115,16 +147,43 @@ func (w *owner) required() error {
 	w.files = append([]string{checks, checks + bundle, setChecks, setChecks + bundle, sbom, license}, w.archives...)
 	for _, name := range w.files {
 		if _, ok := w.assets[name]; !ok {
-			return fmt.Errorf("release_incomplete: wait for %s to be uploaded", name)
+			if files {
+				return missingRelease(name)
+			}
+			return fmt.Errorf("release_incomplete: %s is missing from the release; wait for its upload and retry", quote(name))
 		}
 	}
 	auth := authorityFiles(len(w.chain.rotations))
 	for name := range w.assets {
 		if strings.HasPrefix(name, "root-rotation-") && !slices.Contains(auth, name) {
-			return fmt.Errorf("release_changed: unexpected %q, check the root history and use a new release", name)
+			return fmt.Errorf("release_changed: unexpected %s on the release; check the root history and supply the matching rotations", quote(name))
 		}
 	}
 	return nil
+}
+
+func missingRelease(name string) error {
+	return fmt.Errorf("release_incomplete: %s is missing from the release; restore the original file there and retry", quote(name))
+}
+
+func (w *owner) repairFiles(string) string {
+	return "remove " + quote(w.path("files")) + " by hand and repeat prepare"
+}
+
+func (w *owner) restoreDocument(name string) string {
+	if w.signed && name == docFile {
+		// Either copy could be damaged. Authenticate the proposed source
+		// before telling the owner to overwrite the other one.
+		source := w.path("signed", docFile)
+		check := *w
+		raw, err := read(source, trust.MaxComponentSetBytes)
+		check.raw = raw
+		if err != nil || check.verifySet(w.path("signed"), w.chain.root, false) != nil {
+			return "check " + quote(source) + " and its signature against the originals before restoring either copy"
+		}
+		return "copy " + quote(source) + " back to " + quote(w.path("document", docFile)) + " and retry"
+	}
+	return restore(name)
 }
 
 func (w *owner) compareLocal() error {
@@ -144,18 +203,66 @@ func (w *owner) compareLocal() error {
 		if !exists {
 			continue
 		}
-		if part.dir == w.path("files") && !exactNames(part.dir, w.files) {
-			return fmt.Errorf("release_changed: check filenames in files/ against %s", w.tag)
+		switch part.dir {
+		case w.path("files"):
+			err = checkNames(part.dir, "release_changed", w.files, w.repairFiles)
+		case w.path("document"):
+			err = checkNames(part.dir, "document", []string{docFile, docFile + ".info.json"}, w.restoreDocument)
+		case w.path("signed"):
+			err = checkNames(part.dir, "signature", w.uploads(), restore)
+		}
+		if err != nil {
+			return err
 		}
 		for _, name := range part.names {
-			if a, ok := w.assets[name]; ok {
-				if err = a.compare(filepath.Join(part.dir, name)); err != nil {
-					return err
-				}
+			a, ok := w.assets[name]
+			if !ok {
+				continue
+			}
+			path := filepath.Join(part.dir, name)
+			match, err := a.matches(path)
+			if err != nil {
+				return err
+			}
+			if !match {
+				return w.difference(a, part.dir, path)
 			}
 		}
 	}
+	if w.signed && regular(w.path("document", docFile), 1<<31) {
+		signed, err := read(w.path("signed", docFile), trust.MaxComponentSetBytes)
+		if err != nil {
+			return err
+		}
+		if !matches(w.path("document", docFile), signed) {
+			return fmt.Errorf("document: %s differs from the signed copy; %s", quote(w.path("document", docFile)), w.restoreDocument(docFile))
+		}
+	}
 	return nil
+}
+
+func (w *owner) difference(a asset, dir, path string) error {
+	problem := "release_changed: " + quote(knownPath(path)) + " differs from the release; "
+	switch dir {
+	case w.path("files"):
+		problem += "if only the local copy is damaged, " + w.repairFiles(a.Name) + "; if the release changed, "
+	case w.path("document"):
+		if w.signed && a.compare(w.path("signed", docFile)) == nil {
+			return fmt.Errorf("%s%s", problem, w.restoreDocument(docFile))
+		}
+		if _, hasEnvelope := w.assets[docFile+sig]; !w.signed && !hasEnvelope {
+			if a.Size > trust.MaxComponentSetBytes {
+				return w.restart(problem, true)
+			}
+			raw, err := w.downloadOne(docFile, trust.MaxComponentSetBytes)
+			if err != nil {
+				return err
+			}
+			_, err = trust.ParseComponentSet(raw)
+			return w.restart(problem, err != nil)
+		}
+	}
+	return w.restart(problem, false)
 }
 
 func (w *owner) limits() error {
@@ -207,13 +314,13 @@ func (w *owner) evidence(dir string) error {
 			"--certificate-github-workflow-repository", repo, "--certificate-github-workflow-ref", ref,
 			"--certificate-github-workflow-sha", w.commit, "--certificate-github-workflow-trigger", item.trigger, item.file)
 		if err != nil {
-			return fmt.Errorf("evidence: check the signature and workflow for %s", item.file)
+			return onExit(err, fmt.Errorf("evidence: check the signature and workflow for %s", item.file))
 		}
 	}
 	for _, name := range w.archives {
 		_, err := w.call(dir, "gh", "attestation", "verify", name, "--repo", repo, "--signer-workflow", repo+"/.github/workflows/component-set.yml", "--signer-digest", w.commit, "--source-ref", ref, "--source-digest", w.commit, "--deny-self-hosted-runners")
 		if err != nil {
-			return fmt.Errorf("evidence: check the build attestation for %s", name)
+			return onExit(err, fmt.Errorf("evidence: check the build attestation for %s", name))
 		}
 	}
 	return nil

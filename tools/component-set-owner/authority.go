@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
@@ -47,8 +48,15 @@ func (w *owner) uploads() []string {
 
 func public(path, label string) (trust.PublicKey, error) {
 	raw, err := read(path, 8192)
+	if err != nil {
+		return trust.PublicKey{}, fmt.Errorf("authority: %w", err)
+	}
+	return publicBytes(path, label, raw)
+}
+
+func publicBytes(path, label string, raw []byte) (trust.PublicKey, error) {
 	block, _ := pem.Decode(raw)
-	if err == nil && block != nil && block.Type == label && len(block.Headers) == 0 && bytes.Equal(raw, pem.EncodeToMemory(block)) {
+	if block != nil && block.Type == label && len(block.Headers) == 0 && bytes.Equal(raw, pem.EncodeToMemory(block)) {
 		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
 		if key, ok := parsed.(*rsa.PublicKey); err == nil && ok {
 			pub, err := trust.PublicKeyFromRSA(key)
@@ -57,7 +65,7 @@ func public(path, label string) (trust.PublicKey, error) {
 			}
 		}
 	}
-	return trust.PublicKey{}, fmt.Errorf("authority: supply %q as one canonical RSA-3072 %s block", path, label)
+	return trust.PublicKey{}, fmt.Errorf("authority: supply %s as one canonical RSA-3072 %s block", quote(knownPath(path)), label)
 }
 
 func (w *owner) copyInputs(dst string) error {
@@ -65,7 +73,7 @@ func (w *owner) copyInputs(dst string) error {
 		return fmt.Errorf("authority: supply at most %d rotations", maxRotations)
 	}
 	if _, err := w.call(w.work, "git", "-C", w.clone, "merge-base", "--is-ancestor", w.commit, "refs/remotes/origin/main"); err != nil {
-		return fmt.Errorf("commit_not_on_main: check %s and update origin/main in %q", w.commit, w.clone)
+		return onExit(err, fmt.Errorf("commit_not_on_main: check %s and update origin/main in %s", w.commit, quote(w.clone)))
 	}
 	script, err := w.call(w.work, "git", "-C", w.clone, "cat-file", "blob", w.commit+":install.sh")
 	if err != nil {
@@ -88,7 +96,14 @@ func (w *owner) copyInputs(dst string) error {
 	for name, path := range paths {
 		data, err := read(path, trust.MaxAuthorityBytes)
 		if err != nil {
-			return fmt.Errorf("authority: check the public input %q and its adjacent envelope", path)
+			return fmt.Errorf("authority: check the public input %s and its adjacent envelope (%w)", quote(path), err)
+		}
+		if name == rootFile || name == releaseFile {
+			if _, err = publicBytes(path, "PUBLIC KEY", data); err != nil {
+				return err
+			}
+		} else if !json.Valid(data) {
+			return fmt.Errorf("authority: supply valid JSON in %s", quote(path))
 		}
 		if err = write(filepath.Join(dst, name), data); err != nil {
 			return err
@@ -100,16 +115,19 @@ func (w *owner) copyInputs(dst string) error {
 func (w *owner) loadInputs() error {
 	entries, err := os.ReadDir(w.inputs)
 	if err != nil {
-		return fileError(w.inputs)
+		return fileError(w.inputs, err)
 	}
 	count := 0
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "root-rotation-") && !strings.HasSuffix(e.Name(), sig) {
-			count++
+		for i := range maxRotations {
+			if strings.TrimSuffix(e.Name(), sig) == rotation(i) {
+				count = max(count, i+1)
+				break
+			}
 		}
 	}
-	if count > maxRotations || !exactNames(w.inputs, append(authorityFiles(count), "commit", installer, rootFile, releaseFile)) {
-		return fmt.Errorf("authority: check inputs for complete rotation pairs and delegation")
+	if err = checkNames(w.inputs, "authority", append(authorityFiles(count), "commit", installer, rootFile, releaseFile), restore); err != nil {
+		return err
 	}
 	a := &w.chain
 	if a.root, err = public(filepath.Join(w.inputs, rootFile), "PUBLIC KEY"); err != nil {
