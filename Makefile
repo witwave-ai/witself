@@ -472,6 +472,7 @@ check-go-phase:
 	$(CHECK_GO_RACE)
 
 check-infra: ## Gates for nested Pulumi plus the isolated Cloudflare Workers
+	bash scripts/test-build-postgres16-linux.sh
 	$(MAKE) check-postgres-image-mirror
 	go test ./internal/plans -run '^TestWorkerPlanContract'
 	cd infra/pulumi && go vet ./...

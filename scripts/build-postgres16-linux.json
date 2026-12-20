@@ -1,0 +1,300 @@
+{
+  "source": {
+    "name": "postgresql-16.16.tar.bz2",
+    "url": "https://ftp.postgresql.org/pub/source/v16.16/postgresql-16.16.tar.bz2",
+    "size": 25628437,
+    "sha256": "9d5cd8633043b75740d5d59749c6b7365e6aeb53c47098b1a5e80bb18f87881a"
+  },
+  "source_date_epoch": 1794256078,
+  "current_minor": 16,
+  "checked_on": "2026-12-20",
+  "version_page": "https://www.postgresql.org/support/versioning/",
+  "licenses": [
+    {
+      "name": "snowball-COPYING",
+      "url": "https://raw.githubusercontent.com/snowballstem/snowball/48a67a2831005f49c48ec29a5837640e23e54e6b/COPYING",
+      "size": 1655,
+      "sha256": "f6f9e4c0e737728ca980de8595ded046d5e077017c1bb0ee05dc794a01434dae"
+    },
+    {
+      "name": "boost-LICENSE_1_0.txt",
+      "url": "https://raw.githubusercontent.com/boostorg/boost/c89e6267665516192015a9e40955e154466f4f68/LICENSE_1_0.txt",
+      "size": 1338,
+      "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+    },
+    {
+      "name": "icu-LICENSE",
+      "url": "https://raw.githubusercontent.com/unicode-org/icu/ddc6b66926bfac6036144ca9902992a0d6d50af9/LICENSE",
+      "size": 27718,
+      "sha256": "e09827667e0bb3c808b2a463548ba814a5e6249b67353234d70c8dfc2bcc417d"
+    }
+  ],
+  "image": "ubuntu@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591",
+  "package_snapshot": "20261219T000000Z",
+  "packages": [
+    {
+      "name": "binutils",
+      "architecture": "amd64",
+      "version": "2.38-4ubuntu2.14",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/b/binutils/binutils_2.38-4ubuntu2.14_amd64.deb",
+      "size": 3192,
+      "sha256": "69673e17c725e6434f4221fa60a2643a4f5d3407aa95c50371af8a846e154e6b"
+    },
+    {
+      "name": "binutils-common",
+      "architecture": "amd64",
+      "version": "2.38-4ubuntu2.14",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/b/binutils/binutils-common_2.38-4ubuntu2.14_amd64.deb",
+      "size": 223142,
+      "sha256": "d60c3ebcb14a4880f607f667ef900f8cb9d13412e14efe4ba0fd2807443f9238"
+    },
+    {
+      "name": "binutils-x86-64-linux-gnu",
+      "architecture": "amd64",
+      "version": "2.38-4ubuntu2.14",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/b/binutils/binutils-x86-64-linux-gnu_2.38-4ubuntu2.14_amd64.deb",
+      "size": 2327932,
+      "sha256": "e9f3c478451b96bdea13c7010332e497f7c30f9d8fafa169ec735802ccdf3ac4"
+    },
+    {
+      "name": "bzip2",
+      "architecture": "amd64",
+      "version": "1.0.8-5ubuntu0.1",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/b/bzip2/bzip2_1.0.8-5ubuntu0.1_amd64.deb",
+      "size": 34844,
+      "sha256": "de495ecb37e8c64fc28548c81cffb4b79597b4f8ecf50c8511d8eb5a53527e65"
+    },
+    {
+      "name": "cpp",
+      "architecture": "amd64",
+      "version": "4:11.2.0-1ubuntu1",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-defaults/cpp_11.2.0-1ubuntu1_amd64.deb",
+      "size": 27700,
+      "sha256": "44f881cf66bfaac163a6c45b4bfb5e79a40780b96af78bec6e9c58f973b8d7bd"
+    },
+    {
+      "name": "cpp-11",
+      "architecture": "amd64",
+      "version": "11.4.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-11/cpp-11_11.4.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 9999852,
+      "sha256": "a41a9adf09ae37238e6a18bc47d1a9d237ba9e255e99819828d179cb0e60e1ff"
+    },
+    {
+      "name": "gcc",
+      "architecture": "amd64",
+      "version": "4:11.2.0-1ubuntu1",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-defaults/gcc_11.2.0-1ubuntu1_amd64.deb",
+      "size": 5112,
+      "sha256": "be895c1a9611905254f818c41092f147f5f2a566f87f1817b5c36d977020bea7"
+    },
+    {
+      "name": "gcc-11",
+      "architecture": "amd64",
+      "version": "11.4.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-11/gcc-11_11.4.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 20140982,
+      "sha256": "ba6d059eb9b01f91b1377ad4df28a727cfb01db8983e5a6d55c487fbf8c18d3b"
+    },
+    {
+      "name": "gcc-11-base",
+      "architecture": "amd64",
+      "version": "11.4.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-11/gcc-11-base_11.4.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 20630,
+      "sha256": "8aa1a2819e36a05d5a902c3c8cc197b90e2c6a55ac9ccf1be6e1f20eaca87e4d"
+    },
+    {
+      "name": "libasan6",
+      "architecture": "amd64",
+      "version": "11.4.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-11/libasan6_11.4.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 2283146,
+      "sha256": "6643ebc364ff3630c7499d79955c36624164221df07bd3f0dd0c38d266f95e7e"
+    },
+    {
+      "name": "libatomic1",
+      "architecture": "amd64",
+      "version": "12.3.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-12/libatomic1_12.3.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 10410,
+      "sha256": "fc9bf713bea6a2bf6c7a5e9a1b7bdd3c40e2089eb88ad45cd3178a8ce8560272"
+    },
+    {
+      "name": "libbinutils",
+      "architecture": "amd64",
+      "version": "2.38-4ubuntu2.14",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/b/binutils/libbinutils_2.38-4ubuntu2.14_amd64.deb",
+      "size": 662856,
+      "sha256": "f07f596cd688422fb9b57a140f24687f6266dba0f428586f4ee8971e53fdcb6a"
+    },
+    {
+      "name": "libc-dev-bin",
+      "architecture": "amd64",
+      "version": "2.35-0ubuntu3.19",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/glibc/libc-dev-bin_2.35-0ubuntu3.19_amd64.deb",
+      "size": 20292,
+      "sha256": "6d786ed3aa769f40e0e6ec8bb37e92ab137df6926e88c47b653f1a2a0009c6ea"
+    },
+    {
+      "name": "libc6-dev",
+      "architecture": "amd64",
+      "version": "2.35-0ubuntu3.19",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/glibc/libc6-dev_2.35-0ubuntu3.19_amd64.deb",
+      "size": 2100442,
+      "sha256": "fb10d8aeac0309f49329d38da06abdbe0068dd191153281cf6dfccdb61d2ffa2"
+    },
+    {
+      "name": "libcc1-0",
+      "architecture": "amd64",
+      "version": "12.3.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-12/libcc1-0_12.3.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 48290,
+      "sha256": "36eafc65dc3f7b9c2ea00b7a05a828ebb344262367e6b2d2c6169cac3f3682c0"
+    },
+    {
+      "name": "libcrypt-dev",
+      "architecture": "amd64",
+      "version": "1:4.4.27-1",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/libx/libxcrypt/libcrypt-dev_4.4.27-1_amd64.deb",
+      "size": 111682,
+      "sha256": "a79be2f6e45823dcc09e04d5e98c88ec88d07d5b8895d05b875a8ade8b345efa"
+    },
+    {
+      "name": "libctf-nobfd0",
+      "architecture": "amd64",
+      "version": "2.38-4ubuntu2.14",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/b/binutils/libctf-nobfd0_2.38-4ubuntu2.14_amd64.deb",
+      "size": 108850,
+      "sha256": "02c5f8c37bd1ce4b345fa079ba20e4eba1d95f68d9c54b4050c11463729dc55e"
+    },
+    {
+      "name": "libctf0",
+      "architecture": "amd64",
+      "version": "2.38-4ubuntu2.14",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/b/binutils/libctf0_2.38-4ubuntu2.14_amd64.deb",
+      "size": 102966,
+      "sha256": "6323a429311d2bd29b134b96ec8133a92b90ea72d3acdae35f08f5c635a1c57c"
+    },
+    {
+      "name": "libgcc-11-dev",
+      "architecture": "amd64",
+      "version": "11.4.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-11/libgcc-11-dev_11.4.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 2517422,
+      "sha256": "c605e7b7e63d3ed23e53378332024ca1519f684ef4a1849c641580b9ff2dc933"
+    },
+    {
+      "name": "libgomp1",
+      "architecture": "amd64",
+      "version": "12.3.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-12/libgomp1_12.3.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 126640,
+      "sha256": "8527ebbdda9ebc63102676f8de0c7de2ec02e9fec96f8f850919826718f412fa"
+    },
+    {
+      "name": "libisl23",
+      "architecture": "amd64",
+      "version": "0.24-2build1",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/i/isl/libisl23_0.24-2build1_amd64.deb",
+      "size": 726854,
+      "sha256": "4cb0faab32c896165cf4ebe3c3ebce3176bf869453636d7fe8be89dccc2ae5af"
+    },
+    {
+      "name": "libitm1",
+      "architecture": "amd64",
+      "version": "12.3.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-12/libitm1_12.3.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 30150,
+      "sha256": "862427c9928eb3a0bb7d2771940019c55147620f2faa9e4a5faa39b1d4ebdde5"
+    },
+    {
+      "name": "liblsan0",
+      "architecture": "amd64",
+      "version": "12.3.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-12/liblsan0_12.3.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 1068984,
+      "sha256": "c6c409220ceb20e8bf03e51ec3a63034a4a987e3688465dba1b5999be1a2422b"
+    },
+    {
+      "name": "libmpc3",
+      "architecture": "amd64",
+      "version": "1.2.1-2build1",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/m/mpclib3/libmpc3_1.2.1-2build1_amd64.deb",
+      "size": 46868,
+      "sha256": "6cd43b60ac14890737a3402a35350d6696bc1521de8731cdecc9e7ef10041446"
+    },
+    {
+      "name": "libmpfr6",
+      "architecture": "amd64",
+      "version": "4.1.0-3build3",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/m/mpfr4/libmpfr6_4.1.0-3build3_amd64.deb",
+      "size": 1424734,
+      "sha256": "ffdc36247e5fc96ba3fca5a9448856c9327e93631ce5646acd9fffd286d10de3"
+    },
+    {
+      "name": "libnsl-dev",
+      "architecture": "amd64",
+      "version": "1.3.0-2build2",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/libn/libnsl/libnsl-dev_1.3.0-2build2_amd64.deb",
+      "size": 71286,
+      "sha256": "e93aa448fe708a4bbfcc40b2a8cab6f5f88896174a301caab2719f734e08a621"
+    },
+    {
+      "name": "libquadmath0",
+      "architecture": "amd64",
+      "version": "12.3.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-12/libquadmath0_12.3.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 153972,
+      "sha256": "bcb6e4878849b24ae5e3fa0fb5741093ef5dbefa4b9fb74ec80a098251392fd4"
+    },
+    {
+      "name": "libtirpc-dev",
+      "architecture": "amd64",
+      "version": "1.3.2-2ubuntu0.1",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/libt/libtirpc/libtirpc-dev_1.3.2-2ubuntu0.1_amd64.deb",
+      "size": 192156,
+      "sha256": "f4254aff5a32ef3c9fca06d3f4f2eff71c93b9393cc1ecc718f7478a5d6a83da"
+    },
+    {
+      "name": "libtsan0",
+      "architecture": "amd64",
+      "version": "11.4.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-11/libtsan0_11.4.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 2259064,
+      "sha256": "d74ae9a2874beefad5ea0c325944f94fb19ff0f97977ccfe63597daa2883c0a5"
+    },
+    {
+      "name": "libubsan1",
+      "architecture": "amd64",
+      "version": "12.3.0-1ubuntu1~22.04.5",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/g/gcc-12/libubsan1_12.3.0-1ubuntu1%7e22.04.5_amd64.deb",
+      "size": 976028,
+      "sha256": "8df49113e0624be53a8cdc3ff24d59705e955134b2f7326a00f54d82e362843d"
+    },
+    {
+      "name": "linux-libc-dev",
+      "architecture": "amd64",
+      "version": "5.15.0-208.218",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/l/linux/linux-libc-dev_5.15.0-208.218_amd64.deb",
+      "size": 1414956,
+      "sha256": "512d7b7b3f393d88257fbf4a02d9e23481e69afba0804381e824fc7805306865"
+    },
+    {
+      "name": "make",
+      "architecture": "amd64",
+      "version": "4.3-4.1build1",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/m/make-dfsg/make_4.3-4.1build1_amd64.deb",
+      "size": 179742,
+      "sha256": "080b79a1a1623a2e6c6eead37d62b15fdf2c3dbfeafe8ecf5e31c54eb09eadcc"
+    },
+    {
+      "name": "rpcsvc-proto",
+      "architecture": "amd64",
+      "version": "1.4.2-0ubuntu6",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261219T000000Z/pool/main/r/rpcsvc-proto/rpcsvc-proto_1.4.2-0ubuntu6_amd64.deb",
+      "size": 68494,
+      "sha256": "447c6d8f7624a3d728a12232440d3f10e6e53bbf60cc202b7beb8a3bc9f7acc9"
+    }
+  ]
+}

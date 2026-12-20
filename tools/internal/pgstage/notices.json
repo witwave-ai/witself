@@ -1,0 +1,895 @@
+[
+  {
+    "path": "COPYRIGHT",
+    "source": "source/COPYRIGHT",
+    "spans": null,
+    "sha256": "3d6af92ff8a4c2cdf69afb1cf44edea727922f5cd0cf8b5f72b11cdecac8fdfd",
+    "size": 1198,
+    "reason": "Recorded, unchanged: the licence of PostgreSQL itself, whole file."
+  },
+  {
+    "path": "src/backend/bootstrap/bootparse.c",
+    "source": "source/src/backend/bootstrap/bootparse.c",
+    "spans": [
+      [
+        49,
+        838
+      ],
+      [
+        839,
+        1533
+      ]
+    ],
+    "sha256": "ee39e63736b9875dabba5d4314b581252a68d50cd959b59d4d9343d5a4305a56",
+    "size": 1483,
+    "reason": "Recorded, unchanged: Bison parser skeleton, Free Software Foundation, GPL 3 or later with the full Bison exception. The same text covers the other generated parsers."
+  },
+  {
+    "path": "src/backend/bootstrap/bootparse.h",
+    "source": "source/src/backend/bootstrap/bootparse.h",
+    "spans": [
+      [
+        49,
+        833
+      ],
+      [
+        834,
+        1528
+      ]
+    ],
+    "sha256": "c3125e326c45e44df0552d02672990da871359d03b1323efb7b537dd4cacca2b",
+    "size": 1478,
+    "reason": "Recorded, corrected (prudent): the Bison exception is added after the GPL header, so that this file does not read as plain GPL. The exception was only in the bootparse.c notice before."
+  },
+  {
+    "path": "src/backend/lib/hyperloglog.c",
+    "source": "source/src/backend/lib/hyperloglog.c",
+    "spans": [
+      [
+        905,
+        2048
+      ]
+    ],
+    "sha256": "74cdcbc13f29747fdd401677443e549caf4a61688d3f973a33c8b711eb94c1c3",
+    "size": 1143,
+    "reason": "Recorded, unchanged: Hideaki Ohno 2013, full MIT licence. The same text stands in hyperloglog.h."
+  },
+  {
+    "path": "src/backend/lib/rbtree.c",
+    "source": "source/src/backend/lib/rbtree.c",
+    "spans": [
+      [
+        0,
+        1088
+      ]
+    ],
+    "sha256": "fc17a6f9130b32bbf10e42eadd97613338d27dc8e230fb17ce2101053d27e1f1",
+    "size": 1088,
+    "reason": "Added (prudent): quotes the licence terms of Thomas Niemann, from whose book the code comes. The terms ask for no credit. Compiled into postgres."
+  },
+  {
+    "path": "src/backend/optimizer/geqo/geqo_copy.c",
+    "source": "source/src/backend/optimizer/geqo/geqo_copy.c",
+    "spans": [
+      [
+        774,
+        1306
+      ]
+    ],
+    "sha256": "c07267e31116cef459051bc7ace0442b3dc96faaa168538a6c20c0198aa58f35",
+    "size": 532,
+    "reason": "Recorded, corrected (required): the whole box of Darrell L. Whitley 1990. The record had one line of it. The text says that the name and this copyright notice must be in any copy. The same box stands in eight more geqo files."
+  },
+  {
+    "path": "src/backend/regex/COPYRIGHT",
+    "source": "source/src/backend/regex/COPYRIGHT",
+    "spans": null,
+    "sha256": "5027cfe4f54842896b01ca6be28becc9a018623aaadc0f5b51350da71118cb0e",
+    "size": 4362,
+    "reason": "Recorded, unchanged: whole file with the Henry Spencer and Tcl licences for the regular expression code."
+  },
+  {
+    "path": "src/backend/regex/regc_color.c",
+    "source": "source/src/backend/regex/regc_color.c",
+    "spans": [
+      [
+        0,
+        1718
+      ]
+    ],
+    "sha256": "642755769608924165f4080c6f2f95c0053943e74caecd088396da8dc01e4c7f",
+    "size": 1718,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/regex/regc_cvec.c",
+    "source": "source/src/backend/regex/regc_cvec.c",
+    "spans": [
+      [
+        0,
+        1581
+      ]
+    ],
+    "sha256": "916633a3fd1df4f3d0773b9a8986ab4fbc2df5e5a15f8d93c9cd39cc37273ed6",
+    "size": 1581,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/regex/regc_lex.c",
+    "source": "source/src/backend/regex/regc_lex.c",
+    "spans": [
+      [
+        0,
+        1560
+      ]
+    ],
+    "sha256": "b0e24ec8ea374694aef5c12c1844a851f2612aac98d6f4359cf67e93bf5accca",
+    "size": 1560,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/regex/regc_locale.c",
+    "source": "source/src/backend/regex/regc_locale.c",
+    "spans": [
+      [
+        0,
+        2588
+      ]
+    ],
+    "sha256": "a1eca8b108af44bc6fc9131881cb9506613a875c324c9be96270f336af278ed9",
+    "size": 2588,
+    "reason": "Recorded, unchanged: Scriptics 1998 with the full Tcl licence."
+  },
+  {
+    "path": "src/backend/regex/regc_nfa.c",
+    "source": "source/src/backend/regex/regc_nfa.c",
+    "spans": [
+      [
+        0,
+        1711
+      ]
+    ],
+    "sha256": "f01ac102e796ee1eb5e452abe929fd7da82d004271ad08ad63f4c1d57341c856",
+    "size": 1711,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/regex/regcomp.c",
+    "source": "source/src/backend/regex/regcomp.c",
+    "spans": [
+      [
+        0,
+        1593
+      ]
+    ],
+    "sha256": "e4b0debac004c8e1b575f0f83c040b40ea7f5e778a2d33c9780141e24a979e72",
+    "size": 1593,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/regex/rege_dfa.c",
+    "source": "source/src/backend/regex/rege_dfa.c",
+    "spans": [
+      [
+        0,
+        1556
+      ]
+    ],
+    "sha256": "cfee22637688e24914b4e561f7d3edaf492303ecc420fa1d2f23c97846492720",
+    "size": 1556,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/regex/regerror.c",
+    "source": "source/src/backend/regex/regerror.c",
+    "spans": [
+      [
+        0,
+        1535
+      ]
+    ],
+    "sha256": "b2f811d032b1fa4107703222d03363a079cc480ec2659bb043c74257a786fe69",
+    "size": 1535,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/regex/regexec.c",
+    "source": "source/src/backend/regex/regexec.c",
+    "spans": [
+      [
+        0,
+        1535
+      ]
+    ],
+    "sha256": "df70e087d1c1de3ab91c2a2d526355e70aef6f3ff721c794d31668228d97888f",
+    "size": 1535,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/regex/regfree.c",
+    "source": "source/src/backend/regex/regfree.c",
+    "spans": [
+      [
+        0,
+        1851
+      ]
+    ],
+    "sha256": "58933d63f653f339729f981f32d8d828ff811d6ed654b6ada1fc7097adb0d9ec",
+    "size": 1851,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/backend/snowball/README",
+    "source": "source/src/backend/snowball/README",
+    "spans": null,
+    "sha256": "572fc53cef303b045c31ee337c5303174baa34d4c6bbd605f84f919332aa3e6b",
+    "size": 2762,
+    "reason": "Recorded, unchanged: whole file; says where the Snowball code comes from. The licence itself is in the separate Snowball COPYING."
+  },
+  {
+    "path": "src/backend/utils/adt/cash.c",
+    "source": "source/src/backend/utils/adt/cash.c",
+    "spans": [
+      [
+        0,
+        539
+      ]
+    ],
+    "sha256": "2522722cfced480e17d001dd80d9a2dd943eada8ac4ff0ac1b7a2ebee9b997f2",
+    "size": 539,
+    "reason": "Added (prudent): author credit of D'Arcy J.M. Cain; the file has no PostgreSQL copyright line. No terms. Compiled into postgres."
+  },
+  {
+    "path": "src/backend/utils/adt/geo_ops.c",
+    "source": "source/src/backend/utils/adt/geo_ops.c",
+    "spans": [
+      [
+        119947,
+        120356
+      ]
+    ],
+    "sha256": "ac7d79f55b2e262353e5163acd2b0edf8d983f2756c35489d53527c95c1e54fb",
+    "size": 409,
+    "reason": "Added (prudent): says that the point-in-polygon code was adapted, but not copied, from the WN web server. No terms. Compiled into postgres."
+  },
+  {
+    "path": "src/backend/utils/adt/inet_cidr_ntop.c",
+    "source": "source/src/backend/utils/adt/inet_cidr_ntop.c",
+    "spans": [
+      [
+        0,
+        897
+      ]
+    ],
+    "sha256": "47c630e61d875544e0ceb923de16d757a82200eddfdcd8ce5e2265489c6f0295",
+    "size": 897,
+    "reason": "Recorded, unchanged: ISC 2004 and 1996, 1999, full permission and disclaimer."
+  },
+  {
+    "path": "src/backend/utils/adt/inet_net_pton.c",
+    "source": "source/src/backend/utils/adt/inet_net_pton.c",
+    "spans": [
+      [
+        0,
+        896
+      ]
+    ],
+    "sha256": "59bd71814d868a082ee647073d15dd3273c1eb5d6461d4a533c36ed5a5bbc719",
+    "size": 896,
+    "reason": "Recorded, unchanged: ISC 2004 and 1996, 1999, full permission and disclaimer. It also covers the ISC code by Paul Vixie in network.c, which has no notice of its own."
+  },
+  {
+    "path": "src/backend/utils/adt/like_match.c",
+    "source": "source/src/backend/utils/adt/like_match.c",
+    "spans": [
+      [
+        984,
+        2262
+      ]
+    ],
+    "sha256": "012f79332873106b44f81ba81807c29e45f9f713fe0561fcac5338b397ee4820",
+    "size": 1278,
+    "reason": "Added (prudent): says that the code was written by Rich Salz in 1986 and taken from elsewhere. No terms. Compiled into postgres."
+  },
+  {
+    "path": "src/backend/utils/adt/numutils.c",
+    "source": "source/src/backend/utils/adt/numutils.c",
+    "spans": [
+      [
+        1294,
+        1382
+      ]
+    ],
+    "sha256": "31128efa11502f1e01a81c17d0268bb9b80dab1d850960d70ea23992daaf252b",
+    "size": 88,
+    "reason": "Added (prudent): says that a few lines were adapted from a Stanford web page. No terms. Compiled into postgres."
+  },
+  {
+    "path": "src/backend/utils/hash/dynahash.c",
+    "source": "source/src/backend/utils/hash/dynahash.c",
+    "spans": [
+      [
+        3259,
+        4526
+      ]
+    ],
+    "sha256": "9cc8fb710e9aabf1a393e52f6914bcbe201a4223fc8e512386164cdba05b6a90",
+    "size": 1267,
+    "reason": "Added (prudent): the original comment of the outside author (ejp@ausmelb.oz, 1988) of the hash table code. No terms. Compiled into postgres."
+  },
+  {
+    "path": "src/backend/utils/mb/README",
+    "source": "source/src/backend/utils/mb/README",
+    "spans": null,
+    "sha256": "3127f246e7fa4707b0fba263aa760f93deea9a815ff3be3e548fc212fb8b5652",
+    "size": 727,
+    "reason": "Recorded, unchanged: whole file; background on the encodings, no licence text in it."
+  },
+  {
+    "path": "src/backend/utils/mb/Unicode/euc-jis-2004-std.txt",
+    "source": "source/src/backend/utils/mb/Unicode/euc-jis-2004-std.txt",
+    "spans": [
+      [
+        0,
+        340
+      ]
+    ],
+    "sha256": "c992dd2cacdc136604f5bcc33187e6de1e7de65d75fda258d0750a11458f60e8",
+    "size": 340,
+    "reason": "Added (required by our promise; the text sets no condition): three copyright lines and free use of the table. The tables in utf8_and_euc2004.so are generated from this file."
+  },
+  {
+    "path": "src/backend/utils/mb/Unicode/sjis-0213-2004-std.txt",
+    "source": "source/src/backend/utils/mb/Unicode/sjis-0213-2004-std.txt",
+    "spans": [
+      [
+        0,
+        342
+      ]
+    ],
+    "sha256": "119f99fa6a6466483b6a6a42f04417cc397a1b94cd79512c2d26113c167143c1",
+    "size": 342,
+    "reason": "Added (required by our promise; the text sets no condition): three copyright lines and free use of the table. The tables in utf8_and_sjis2004.so are generated from this file."
+  },
+  {
+    "path": "src/backend/utils/mb/conversion_procs/README.euc_jp",
+    "source": "source/src/backend/utils/mb/conversion_procs/README.euc_jp",
+    "spans": null,
+    "sha256": "9adbff66ff101d2a47b912df8087fefee3dc27c66ebaa14c6f90e5d3f555b88e",
+    "size": 2978,
+    "reason": "Recorded, unchanged: whole file; background on the encodings, no licence text in it."
+  },
+  {
+    "path": "src/backend/utils/mb/conversion_procs/euc_tw_and_big5/big5.c",
+    "source": "source/src/backend/utils/mb/conversion_procs/euc_tw_and_big5/big5.c",
+    "spans": [
+      [
+        0,
+        356
+      ]
+    ],
+    "sha256": "d3649a53b76f9180c462435472f6788f295d00837542c4d4a3ff4581f15a4d9c",
+    "size": 356,
+    "reason": "Added (required): says that the code is partially copied from lv, which is copyrighted by NARITA Tomio. Compiled into euc_tw_and_big5.so. The source states no permission."
+  },
+  {
+    "path": "src/backend/utils/mb/wstrcmp.c",
+    "source": "source/src/backend/utils/mb/wstrcmp.c",
+    "spans": [
+      [
+        0,
+        1714
+      ]
+    ],
+    "sha256": "bbe9938ea0fbe2793978da02ba9a7984de34fe7422d1f8d21fb621b49f2dfffe",
+    "size": 1714,
+    "reason": "Recorded, unchanged: Regents of the University of California 1990, 1993, full BSD terms, with the Chris Torek credit."
+  },
+  {
+    "path": "src/backend/utils/mb/wstrncmp.c",
+    "source": "source/src/backend/utils/mb/wstrncmp.c",
+    "spans": [
+      [
+        0,
+        1694
+      ]
+    ],
+    "sha256": "89364b15fb1caa258cf324300f289dc62f4cff396a252d581eaa2d687a82ac80",
+    "size": 1694,
+    "reason": "Recorded, unchanged: Regents of the University of California 1989, 1993, full BSD terms."
+  },
+  {
+    "path": "src/bin/pg_controldata/pg_controldata.c",
+    "source": "source/src/bin/pg_controldata/pg_controldata.c",
+    "spans": [
+      [
+        0,
+        199
+      ]
+    ],
+    "sha256": "9349c9a7361d6b14a5e22ca1b13b87c6a3e86f1e37b577aa42ed4477282837df",
+    "size": 199,
+    "reason": "Added (required): copyright of Oliver Elphick 2001 with \"license: BSD\" on the shipped program pg_controldata. The source gives no longer licence text."
+  },
+  {
+    "path": "src/common/d2s.c",
+    "source": "source/src/common/d2s.c",
+    "spans": [
+      [
+        0,
+        1177
+      ]
+    ],
+    "sha256": "341f6ef3c683f111648e3bfd393fcc7929807ed1e433faeb675ae54a0fc7c772",
+    "size": 1177,
+    "reason": "Recorded, unchanged: Ulf Adams 2018 (Ryu), everything the source says on the Boost or Apache choice. The licence texts are only linked there."
+  },
+  {
+    "path": "src/common/d2s_full_table.h",
+    "source": "source/src/common/d2s_full_table.h",
+    "spans": [
+      [
+        0,
+        1188
+      ]
+    ],
+    "sha256": "782a73c7fc41d67853979d6739fa8f5359bfecd82ebc39dd8c43b13209b535a0",
+    "size": 1188,
+    "reason": "Recorded, unchanged: Ulf Adams 2018 (Ryu), everything the source says on the Boost or Apache choice. The licence texts are only linked there."
+  },
+  {
+    "path": "src/common/d2s_intrinsics.h",
+    "source": "source/src/common/d2s_intrinsics.h",
+    "spans": [
+      [
+        0,
+        1188
+      ]
+    ],
+    "sha256": "80cd7d490a9a91e51b63ce4bd84639c633ad8ff63a1134d1f7a1e7a373b76b9d",
+    "size": 1188,
+    "reason": "Recorded, unchanged: Ulf Adams 2018 (Ryu), everything the source says on the Boost or Apache choice. The licence texts are only linked there."
+  },
+  {
+    "path": "src/common/f2s.c",
+    "source": "source/src/common/f2s.c",
+    "spans": [
+      [
+        0,
+        1177
+      ]
+    ],
+    "sha256": "72225153f82787e8878dc52f84ae5eff0804ff214cab1d7416a25aad64a453c0",
+    "size": 1177,
+    "reason": "Recorded, unchanged: Ulf Adams 2018 (Ryu), everything the source says on the Boost or Apache choice. The licence texts are only linked there."
+  },
+  {
+    "path": "src/common/hashfn.c",
+    "source": "source/src/common/hashfn.c",
+    "spans": [
+      [
+        906,
+        1615
+      ]
+    ],
+    "sha256": "503f8721fff9ad138d4e5ae7319e107e19eaa6cb1b564dcc7ad47cd9382bde4d",
+    "size": 709,
+    "reason": "Added (prudent): says that Bob Jenkins wrote the hash function. No terms. Compiled into postgres."
+  },
+  {
+    "path": "src/common/md5.c",
+    "source": "source/src/common/md5.c",
+    "spans": [
+      [
+        666,
+        2236
+      ]
+    ],
+    "sha256": "11af8de8009b59a71582048961356197e64b71525534488cc1e2359e05527d2b",
+    "size": 1570,
+    "reason": "Recorded, unchanged: WIDE Project 1995 to 1998, full BSD terms."
+  },
+  {
+    "path": "src/common/md5_int.h",
+    "source": "source/src/common/md5_int.h",
+    "spans": [
+      [
+        494,
+        2064
+      ]
+    ],
+    "sha256": "7db793e64e1ed281ac0fae3f0a3f00c9bd7f72fe7cb9c7e76d7bf4e744168123",
+    "size": 1570,
+    "reason": "Recorded, unchanged: WIDE Project 1995 to 1998, full BSD terms. The same text stands in sha1.c and sha1_int.h."
+  },
+  {
+    "path": "src/common/ryu_common.h",
+    "source": "source/src/common/ryu_common.h",
+    "spans": [
+      [
+        0,
+        1183
+      ]
+    ],
+    "sha256": "45c98e7e2fcda30e2872ad761028736a7a3b40e52390aaa5384eafe27f1df555",
+    "size": 1183,
+    "reason": "Recorded, unchanged: Ulf Adams 2018 (Ryu), everything the source says on the Boost or Apache choice. The licence texts are only linked there."
+  },
+  {
+    "path": "src/common/sha2.c",
+    "source": "source/src/common/sha2.c",
+    "spans": [
+      [
+        573,
+        2266
+      ]
+    ],
+    "sha256": "e42e3b964cb647fa63fd1cc977aa74d875029b0a199fcc7d62d2bfa00f2071cd",
+    "size": 1693,
+    "reason": "Recorded, unchanged: Aaron D. Gifford 2000-2001, full BSD terms."
+  },
+  {
+    "path": "src/common/sha2_int.h",
+    "source": "source/src/common/sha2_int.h",
+    "spans": [
+      [
+        440,
+        2133
+      ]
+    ],
+    "sha256": "fad728f4a5dbd6fc054041f963032be7691b807b3034a654bd24f4f6f2616314",
+    "size": 1693,
+    "reason": "Recorded, unchanged: Aaron D. Gifford 2000-2001, full BSD terms."
+  },
+  {
+    "path": "src/common/unicode/README",
+    "source": "source/src/common/unicode/README",
+    "spans": null,
+    "sha256": "441829d863c9ed7937eb0ffb068e3c12fc7abecd416774895ea6561492494417",
+    "size": 949,
+    "reason": "Recorded, unchanged: whole file; background on the Unicode tables, no licence text in it."
+  },
+  {
+    "path": "src/common/wchar.c",
+    "source": "source/src/common/wchar.c",
+    "spans": [
+      [
+        11724,
+        12063
+      ]
+    ],
+    "sha256": "224a9037ecd1eb38cef4aadd3dcf25c02f59c36aa64587607032ed4acb39b53c",
+    "size": 339,
+    "reason": "Recorded, unchanged: public-domain statement of Markus Kuhn for the wcwidth code."
+  },
+  {
+    "path": "src/include/common/shortest_dec.h",
+    "source": "source/src/include/common/shortest_dec.h",
+    "spans": [
+      [
+        0,
+        1173
+      ]
+    ],
+    "sha256": "e0ee927c61e9172aceec936c4d55b5db15acf49dd6092286478f59d994a5a10c",
+    "size": 1173,
+    "reason": "Recorded, unchanged: Ulf Adams 2018 (Ryu), everything the source says on the Boost or Apache choice. The licence texts are only linked there."
+  },
+  {
+    "path": "src/include/lib/sort_template.h",
+    "source": "source/src/include/lib/sort_template.h",
+    "spans": [
+      [
+        2870,
+        4462
+      ]
+    ],
+    "sha256": "3844142d5797880baa723308577fc1843fecc54701fe3a137181cb1cf9d485bc",
+    "size": 1592,
+    "reason": "Recorded, unchanged: Regents of the University of California 1992, 1993 (NetBSD qsort), full BSD terms."
+  },
+  {
+    "path": "src/include/regex/regcustom.h",
+    "source": "source/src/include/regex/regcustom.h",
+    "spans": [
+      [
+        0,
+        1495
+      ]
+    ],
+    "sha256": "7162d950021fc95b90437fb506eb679dc1b4382f8a2e52f566c48fe42d60bb79",
+    "size": 1495,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/include/regex/regex.h",
+    "source": "source/src/include/regex/regex.h",
+    "spans": [
+      [
+        62,
+        1579
+      ]
+    ],
+    "sha256": "bb6bfc0611f0307314f3f92f53acfbdcfdc4c40295565cba382c7e29406a1459",
+    "size": 1517,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/include/regex/regguts.h",
+    "source": "source/src/include/regex/regguts.h",
+    "spans": [
+      [
+        0,
+        1557
+      ]
+    ],
+    "sha256": "b89ad51fd423fa0b4767c92eed76394ceac09a8fc7d1c8bc2dc010ffd7711570",
+    "size": 1557,
+    "reason": "Recorded, unchanged: Henry Spencer 1998, 1999, full terms and disclaimer."
+  },
+  {
+    "path": "src/port/bsearch_arg.c",
+    "source": "source/src/port/bsearch_arg.c",
+    "spans": [
+      [
+        0,
+        1773
+      ]
+    ],
+    "sha256": "e8e289402408df6ecc255d6c6930f5a3d95333ce73dc7cfd79ead12ab06f7b30",
+    "size": 1773,
+    "reason": "Recorded, unchanged: Regents of the University of California 1990, full BSD terms."
+  },
+  {
+    "path": "src/port/getopt.c",
+    "source": "source/src/port/getopt.c",
+    "spans": [
+      [
+        25,
+        1604
+      ]
+    ],
+    "sha256": "6a1700db78b19e8c18a730517a252d83ab6682cacb187360bec3e05e9e5d0c21",
+    "size": 1579,
+    "reason": "Recorded, unchanged: Regents of the University of California, BSD terms as they stand in the source, which itself lacks the last words \"SUCH DAMAGE.\". Not compiled on Linux, harmless."
+  },
+  {
+    "path": "src/port/getopt_long.c",
+    "source": "source/src/port/getopt_long.c",
+    "spans": [
+      [
+        0,
+        1749
+      ]
+    ],
+    "sha256": "20af6cad0b40c0bc8b333de17adb0dcaef729526eb6dab8bcd3161e93b4d8d2f",
+    "size": 1749,
+    "reason": "Recorded, unchanged: Regents of the University of California and PostgreSQL, full BSD terms. Not compiled on Linux, harmless."
+  },
+  {
+    "path": "src/port/inet_aton.c",
+    "source": "source/src/port/inet_aton.c",
+    "spans": [
+      [
+        456,
+        2052
+      ]
+    ],
+    "sha256": "c5dcb0d3ea1b03d785c9da314cd5aff07a2475409e6d39af2c65ad49b1869924",
+    "size": 1596,
+    "reason": "Recorded, unchanged: Regents of the University of California, full BSD terms. Not compiled on Linux, harmless."
+  },
+  {
+    "path": "src/port/inet_net_ntop.c",
+    "source": "source/src/port/inet_net_ntop.c",
+    "spans": [
+      [
+        0,
+        883
+      ]
+    ],
+    "sha256": "b87ff3cf804c6a6794f93838442a3e9d2a8038b9c7cb817a5adb48d2cc23ff1d",
+    "size": 883,
+    "reason": "Recorded, unchanged: ISC 2004 and 1996, 1999, full permission and disclaimer."
+  },
+  {
+    "path": "src/port/mkdtemp.c",
+    "source": "source/src/port/mkdtemp.c",
+    "spans": [
+      [
+        756,
+        2345
+      ]
+    ],
+    "sha256": "4379a47860fbbe26d572cf2202a47f3320d3a615d1389be03a3999cba21e3e52",
+    "size": 1589,
+    "reason": "Recorded, unchanged: Regents of the University of California, full BSD terms. Not compiled on Linux, harmless."
+  },
+  {
+    "path": "src/port/pgmkdirp.c",
+    "source": "source/src/port/pgmkdirp.c",
+    "spans": [
+      [
+        0,
+        1702
+      ]
+    ],
+    "sha256": "78bbfcfc852546fa9a46faff24a29bfb85ddbfc05f669cda600dc28fe152e3a4",
+    "size": 1702,
+    "reason": "Recorded, unchanged: Regents of the University of California 1983, 1992, 1993 (FreeBSD mkdir), full BSD terms."
+  },
+  {
+    "path": "src/port/pqsignal.c",
+    "source": "source/src/port/pqsignal.c",
+    "spans": [
+      [
+        0,
+        1072
+      ]
+    ],
+    "sha256": "3c25655d86082cba3991b7e5bf997557e7dcd377190500358a266a2e3a4ea5c4",
+    "size": 1072,
+    "reason": "Added (prudent): says that the signal routine was taken from others (RWW, Stevens). No terms. Compiled into most programs; the copy in libpq says the same."
+  },
+  {
+    "path": "src/port/snprintf.c",
+    "source": "source/src/port/snprintf.c",
+    "spans": [
+      [
+        0,
+        1737
+      ],
+      [
+        3918,
+        4302
+      ]
+    ],
+    "sha256": "8601a8bf21bd918bb88457d3592631078152270ef4426c53f8edcb92244f9592",
+    "size": 2121,
+    "reason": "Recorded, extended (prudent): the Allman and Regents notice was complete; the later credit to Patrick Powell 1995 as the origin of the code is added. The credit has no terms."
+  },
+  {
+    "path": "src/port/strlcat.c",
+    "source": "source/src/port/strlcat.c",
+    "spans": [
+      [
+        94,
+        895
+      ]
+    ],
+    "sha256": "385534c91059607f2611abf20adf47f219528daf39f0d1cdcb0fd73bc9d2f25f",
+    "size": 801,
+    "reason": "Recorded, unchanged: Todd C. Miller 1998, full terms. The same text stands in strlcpy.c; both are compiled on Ubuntu 22.04."
+  },
+  {
+    "path": "src/port/timingsafe_bcmp.c",
+    "source": "source/src/port/timingsafe_bcmp.c",
+    "spans": [
+      [
+        113,
+        908
+      ]
+    ],
+    "sha256": "9c6074cd721139483f225662bdee63941739ef4df8967dc809c84a997b48aee0",
+    "size": 795,
+    "reason": "Recorded, unchanged: Damien Miller 2010, full terms."
+  },
+  {
+    "path": "src/timezone/README",
+    "source": "source/src/timezone/README",
+    "spans": null,
+    "sha256": "fc1ef049eb3c965a60291102e22177e33fae2bd0ad002ee38c9b2d463268d261",
+    "size": 6561,
+    "reason": "Recorded, unchanged: whole file; background on the time zone code and data, no licence text in it."
+  },
+  {
+    "path": "src/timezone/data/tzdata.zi",
+    "source": "source/src/timezone/data/tzdata.zi",
+    "spans": [
+      [
+        0,
+        81
+      ]
+    ],
+    "sha256": "eade0ce43d5ff217d2e1651dee29e6d27e7246852285f54580deb6247e19a9d4",
+    "size": 81,
+    "reason": "Recorded, unchanged: public-domain statement in the time zone source data, from which the shipped zone files are compiled."
+  },
+  {
+    "path": "src/timezone/localtime.c",
+    "source": "source/src/timezone/localtime.c",
+    "spans": [
+      [
+        58,
+        210
+      ]
+    ],
+    "sha256": "d4443185ab4998c8c33ba217d69eca5731071e935e278724aebdd820b177c5a3",
+    "size": 152,
+    "reason": "Recorded, unchanged: public-domain statement of Arthur David Olson."
+  },
+  {
+    "path": "src/timezone/private.h",
+    "source": "source/src/timezone/private.h",
+    "spans": [
+      [
+        76,
+        226
+      ]
+    ],
+    "sha256": "831fc7c359ae74563320e556be732cbaf50998d626004599c88b3e98f4fa5c1c",
+    "size": 150,
+    "reason": "Recorded, unchanged: public-domain statement of Arthur David Olson."
+  },
+  {
+    "path": "src/timezone/strftime.c",
+    "source": "source/src/timezone/strftime.c",
+    "spans": [
+      [
+        53,
+        1629
+      ]
+    ],
+    "sha256": "a0b0be06d40dcc6936d8e2e74198dc95c92d77c69bba18d4849a5637aca48322",
+    "size": 1576,
+    "reason": "Recorded, unchanged: Regents of the University of California 1989, full BSD terms."
+  },
+  {
+    "path": "src/timezone/tzfile.h",
+    "source": "source/src/timezone/tzfile.h",
+    "spans": [
+      [
+        79,
+        228
+      ]
+    ],
+    "sha256": "df87b1058a582d67956b0861d88f8c6f252809be70d137e141a9dd048d6bb67b",
+    "size": 149,
+    "reason": "Recorded, unchanged: public-domain statement of Arthur David Olson."
+  },
+  {
+    "path": "src/timezone/tznames/README",
+    "source": "source/src/timezone/tznames/README",
+    "spans": null,
+    "sha256": "0a8395efbbc56aef6fe33e71fbd88867a6e4f5effd86fc6eb352560d2e18b0bf",
+    "size": 1979,
+    "reason": "Recorded, unchanged: whole file; background on the time zone code and data, no licence text in it."
+  },
+  {
+    "path": "src/timezone/zic.c",
+    "source": "source/src/timezone/zic.c",
+    "spans": [
+      [
+        59,
+        205
+      ]
+    ],
+    "sha256": "726ec4f0ec8807a8a27f50aa1e52786fa3406c3e952353863a1ccfe98b70479f",
+    "size": 146,
+    "reason": "Recorded, unchanged: public-domain statement of Arthur David Olson. The program is not shipped, its output (the zone files) is."
+  },
+  {
+    "path": "third-party/boost-1.0/LICENSE_1_0.txt",
+    "source": "notice/boost-1.0/LICENSE_1_0.txt",
+    "spans": null,
+    "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+    "size": 1338,
+    "reason": "Added (prudent): the Ryu files are used under this licence and only link to it."
+  },
+  {
+    "path": "third-party/icu-79.1/LICENSE",
+    "source": "notice/icu-79.1/LICENSE",
+    "spans": null,
+    "sha256": "e09827667e0bb3c808b2a463548ba814a5e6249b67353234d70c8dfc2bcc417d",
+    "size": 27718,
+    "reason": "Added (prudent): the Unicode licence and the ICU licence, for the encoding and character tables that PostgreSQL generates from unicode.org files and ICU data."
+  },
+  {
+    "path": "third-party/snowball-2.2.0/COPYING",
+    "source": "notice/snowball-2.2.0/COPYING",
+    "spans": null,
+    "sha256": "f6f9e4c0e737728ca980de8595ded046d5e077017c1bb0ee05dc794a01434dae",
+    "size": 1655,
+    "reason": "Recorded, unchanged: whole Snowball 2.2.0 licence (Porter, Boulton, Shibukawa, Betts)."
+  }
+]

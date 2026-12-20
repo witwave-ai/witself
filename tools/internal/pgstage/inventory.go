@@ -31,6 +31,12 @@ const (
 	snowballNoticeMember = "postgresql/share/licenses/third-party/snowball-2.2.0/COPYING"
 )
 
+var outsideNotices = map[string]string{
+	snowballNoticeMember: snowballNoticeSource,
+	"postgresql/share/licenses/third-party/boost-1.0/LICENSE_1_0.txt": "notice/boost-1.0/LICENSE_1_0.txt",
+	"postgresql/share/licenses/third-party/icu-79.1/LICENSE":          "notice/icu-79.1/LICENSE",
+}
+
 var programs = [...]string{"createdb", "initdb", "pg_controldata", "pg_ctl", "postgres", "psql"}
 
 type mappedMember struct {
@@ -93,10 +99,10 @@ func validMapping(member mappedMember) bool {
 	case timezoneRole:
 		return strings.HasPrefix(name, "postgresql/share/timezone/")
 	case noticeRole:
-		if name == snowballNoticeMember || member.Source == snowballNoticeSource {
-			return name == snowballNoticeMember && member.Source == snowballNoticeSource
+		if source, outside := outsideNotices[name]; outside {
+			return member.Source == source
 		}
-		return strings.HasPrefix(name, "postgresql/share/licenses/") &&
+		return strings.HasPrefix(member.Source, "source/") && strings.HasPrefix(name, "postgresql/share/licenses/") &&
 			strings.TrimPrefix(name, "postgresql/share/licenses/") == strings.TrimPrefix(member.Source, "source/")
 	case dataRole:
 		return strings.HasPrefix(name, "postgresql/share/") &&
@@ -127,7 +133,7 @@ func validateInventory(inv runtimeInventory, aliases []materializedAlias) error 
 			return errors.New("unexplained member")
 		}
 		if member.Role != noticeRole && member.Source != "stage/"+entry.Path ||
-			member.Role == noticeRole && !strings.HasPrefix(member.Source, "source/") && member.Source != snowballNoticeSource {
+			member.Role == noticeRole && !strings.HasPrefix(member.Source, "source/") && member.Source != outsideNotices[entry.Path] {
 			return errors.New("missing or invalid source mapping")
 		}
 		if !digestPattern.MatchString(entry.SHA256) ||

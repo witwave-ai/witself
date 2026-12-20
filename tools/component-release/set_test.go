@@ -97,7 +97,7 @@ func (f setFixture) expected(t *testing.T, files setFiles) (trust.ComponentSet, 
 			}
 			members = slices.Clone(f.postgres)
 			slices.SortFunc(members, func(a, b privatezip.Member) int { return strings.Compare(a.Name, b.Name) })
-			if len(members) != 69 {
+			if len(members) != 83 {
 				t.Fatal("unexpected PostgreSQL member count")
 			}
 		}

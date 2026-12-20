@@ -36,7 +36,7 @@ func TestPostgresqlCommand(t *testing.T) {
 			t.Fatal("documented command did not succeed silently")
 		}
 		archive, entries, err := trust.InspectArchive(t.Context(), out, "zip")
-		if err != nil || archive.Name != filepath.Base(out) || len(entries) != 69 {
+		if err != nil || archive.Name != filepath.Base(out) || len(entries) != 83 {
 			t.Fatal("documented command did not produce an inspectable archive")
 		}
 		commandFileCheck(t, os.Remove(out))
@@ -270,7 +270,7 @@ func commandStage(t *testing.T, program func(name string) string) (stage, out st
 	dir := filepath.Join(root, "output")
 	out = filepath.Join(dir, "postgresql-16.16-linux-amd64.zip")
 	commandFileCheck(t, os.Mkdir(dir, 0o700))
-	members := make([]map[string]any, 0, 69)
+	members := make([]map[string]any, 0, 83)
 	var notices []string
 	add := func(path, mode, payload string, perm fs.FileMode) {
 		t.Helper()
@@ -312,6 +312,7 @@ COPYRIGHT
 src/backend/bootstrap/bootparse.c
 src/backend/bootstrap/bootparse.h
 src/backend/lib/hyperloglog.c
+src/backend/lib/rbtree.c
 src/backend/optimizer/geqo/geqo_copy.c
 src/backend/regex/COPYRIGHT
 src/backend/regex/regc_color.c
@@ -325,16 +326,26 @@ src/backend/regex/regerror.c
 src/backend/regex/regexec.c
 src/backend/regex/regfree.c
 src/backend/snowball/README
+src/backend/utils/adt/cash.c
+src/backend/utils/adt/geo_ops.c
 src/backend/utils/adt/inet_cidr_ntop.c
 src/backend/utils/adt/inet_net_pton.c
+src/backend/utils/adt/like_match.c
+src/backend/utils/adt/numutils.c
+src/backend/utils/hash/dynahash.c
 src/backend/utils/mb/README
+src/backend/utils/mb/Unicode/euc-jis-2004-std.txt
+src/backend/utils/mb/Unicode/sjis-0213-2004-std.txt
 src/backend/utils/mb/conversion_procs/README.euc_jp
+src/backend/utils/mb/conversion_procs/euc_tw_and_big5/big5.c
 src/backend/utils/mb/wstrcmp.c
 src/backend/utils/mb/wstrncmp.c
+src/bin/pg_controldata/pg_controldata.c
 src/common/d2s.c
 src/common/d2s_full_table.h
 src/common/d2s_intrinsics.h
 src/common/f2s.c
+src/common/hashfn.c
 src/common/md5.c
 src/common/md5_int.h
 src/common/ryu_common.h
@@ -354,6 +365,7 @@ src/port/inet_aton.c
 src/port/inet_net_ntop.c
 src/port/mkdtemp.c
 src/port/pgmkdirp.c
+src/port/pqsignal.c
 src/port/snprintf.c
 src/port/strlcat.c
 src/port/timingsafe_bcmp.c
@@ -365,5 +377,7 @@ src/timezone/strftime.c
 src/timezone/tzfile.h
 src/timezone/tznames/README
 src/timezone/zic.c
+third-party/boost-1.0/LICENSE_1_0.txt
+third-party/icu-79.1/LICENSE
 third-party/snowball-2.2.0/COPYING
 `
