@@ -61,11 +61,11 @@ func TestStandaloneRouteSwitch(t *testing.T) {
 		}
 		checkCounts("second hook", [5]int32{2, 1, 1, 0, 0})
 
-		callRouteMCP(t, clientA, "witself.transcript.list", false)
-		checkCounts("old A after both live", [5]int32{3, 2, 1, 0, 0})
+		callRouteMCP(t, clientA, "witself.transcript.list", true)
+		checkCounts("old A refused", [5]int32{2, 1, 1, 0, 0})
 
 		callRouteMCP(t, clientB, "witself.transcript.list", false)
-		checkCounts("new B", [5]int32{3, 2, 2, 1, 0})
+		checkCounts("new B", [5]int32{2, 1, 2, 1, 0})
 
 		if err := local.SetRoute(cfg.Account, nil); err != nil {
 			t.Fatal("clear route failed")
@@ -74,12 +74,10 @@ func TestStandaloneRouteSwitch(t *testing.T) {
 		if err == nil || len(clearedOutput) != 0 {
 			t.Fatal("cleared hook: expected an error and empty output")
 		}
-		checkCounts("cleared hook", [5]int32{3, 2, 2, 1, 1})
+		checkCounts("cleared hook", [5]int32{2, 1, 2, 1, 1})
 
-		callRouteMCP(t, clientB, "witself.transcript.list", false)
-		checkCounts("B after clear", [5]int32{3, 2, 3, 2, 1})
-
-		callRouteMCP(t, clientA, "witself.transcript.list", false)
-		checkCounts("A after clear", [5]int32{4, 3, 3, 2, 1})
+		callRouteMCP(t, clientB, "witself.transcript.list", true)
+		callRouteMCP(t, clientA, "witself.transcript.list", true)
+		checkCounts("both refused after clear", [5]int32{2, 1, 2, 1, 1})
 	})
 }

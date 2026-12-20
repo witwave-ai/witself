@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/client"
-	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/plans"
 )
 
@@ -282,26 +282,14 @@ func planContextWithLocator(
 	accountName, cellEndpoint string,
 	locate accountLocator,
 ) (accountID, token, controlPlane string, err error) {
-	// Refuse a local connection route before opening its operator credential.
-	// Resolve below rechecks the route so a concurrent config replacement cannot
-	// enable a directory lookup between this metadata check and credential read.
-	if strings.TrimSpace(cellEndpoint) == "" {
-		_, acct, err := local.ResolveAccount(accountName)
-		if err != nil {
-			return "", "", "", err
-		}
-		if acct.Route != nil {
-			return "", "", "", fmt.Errorf("plan and billing commands are not available on a local connection route")
-		}
+	name, acct, tok, err := resolveHostedOperator(accountName)
+	if errors.Is(err, errLocalRoute) {
+		return "", "", "", fmt.Errorf("plan and billing commands are not available on a local connection route")
 	}
-	name, acct, tok, err := local.Resolve(accountName)
 	if err != nil {
 		return "", "", "", err
 	}
 	if strings.TrimSpace(cellEndpoint) == "" {
-		if acct.Route != nil {
-			return "", "", "", fmt.Errorf("plan and billing commands are not available on a local connection route")
-		}
 		directory := defaultControlPlane
 		// Preserve the existing staging override only as an unauthenticated
 		// directory audience. The operator token still goes exclusively to the

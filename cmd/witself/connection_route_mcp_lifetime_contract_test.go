@@ -82,6 +82,8 @@ func TestMCPConnectionRouteLifetimeContract(t *testing.T) {
 		{"cancel before bounded shutdown", "startRouteMCP", "t.Cleanup(func() {\n\t\tcancel()\n\t\tselect {"},
 		{"reject deadline exceeded", "startRouteMCP", "case err := <-done:\n\t\t\tif err != nil && !errors.Is(err, context.Canceled) {\n\t\t\t\tt.Logf(\"MCP session lifetime before shutdown failure: %s\", time.Since(started))\n\t\t\t\tt.Errorf(\"MCP serve shutdown: %v\", err)\n\t\t\t}"},
 		{"bounded shutdown wait", "startRouteMCP", "case <-time.After(routeMCPStepTimeout):\n\t\t\tt.Logf(\"MCP session lifetime before shutdown failure: %s\", time.Since(started))\n\t\t\tt.Error(\"MCP serve did not stop\")"},
+		{"refuse changed route", "TestMCPConnectionRouteStartupSnapshot", `callRouteMCP(t, running, "witself.self.show", true)`},
+		{"refuse cleared route", "TestMCPConnectionRouteStartupSnapshot", `callRouteMCP(t, restarted, "witself.transcript.list", true)`},
 		{"tool call bound", "callRouteMCP", "context.WithTimeout(context.Background(), routeMCPStepTimeout)"},
 	} {
 		t.Run(check.name, func(t *testing.T) {

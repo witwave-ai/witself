@@ -318,6 +318,29 @@ func authLogin(args []string) int {
 	return 0
 }
 
+var (
+	errConnectionChanged = errors.New("the local account changed while the command started; run it again")
+	errInstalledEndpoint = errors.New("the account or its connection route changed after this integration was installed; install it again and restart the client")
+	errMCPRouteChanged   = errors.New("the account's connection route changed after this client started; restart the client")
+)
+
+// Only the ID and route determine which server owns a named credential.
+func sameConnection(a, b local.Account) bool {
+	return a.ID == b.ID && (a.Route == b.Route || (a.Route != nil && b.Route != nil && *a.Route == *b.Route))
+}
+
+// Check again after the token read, before directory lookup or any request.
+func checkConnectionBinding(name string, before local.Account, changed error) error {
+	_, after, err := local.ResolveAccount(name)
+	if err != nil {
+		return err
+	}
+	if !sameConnection(before, after) {
+		return changed
+	}
+	return nil
+}
+
 // connect resolves how to reach a cell as an operator. Explicit
 // --endpoint/--token-file always wins (the self-hosted path). Otherwise a
 // named local account (--account, WITSELF_ACCOUNT, or "default") supplies the
@@ -336,6 +359,9 @@ func connect(ctx context.Context, accountName, endpoint, tokenFile string) (stri
 	}
 	name, acct, tok, err := local.Resolve(accountName)
 	if err != nil {
+		return "", "", err
+	}
+	if err := checkConnectionBinding(name, acct, errConnectionChanged); err != nil {
 		return "", "", err
 	}
 	if endpoint != "" { // explicit endpoint, named account's token
@@ -403,17 +429,10 @@ func connectAgent(ctx context.Context, accountName, realmName, agentName, endpoi
 }
 
 func connectAgentWithLocator(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string, locate accountLocator) (agentConnection, error) {
-	return connectAgentWithRoute(ctx, accountName, realmName, agentName, endpoint, tokenFile, locate, nil, false)
+	return connectAgentWithRoute(ctx, accountName, realmName, agentName, endpoint, tokenFile, locate, nil)
 }
 
-// connectAgentWithRouteSnapshot keeps MCP's startup route selection fixed. A
-// nil route snapshot keeps hosted directory resolution even if a route is set
-// while that MCP process is running.
-func connectAgentWithRouteSnapshot(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string, locate accountLocator, route *local.Route) (agentConnection, error) {
-	return connectAgentWithRoute(ctx, accountName, realmName, agentName, endpoint, tokenFile, locate, route, true)
-}
-
-func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string, locate accountLocator, route *local.Route, snapshot bool) (agentConnection, error) {
+func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string, locate accountLocator, snapshot *local.Account) (agentConnection, error) {
 	realmName = strings.TrimSpace(realmName)
 	if realmName == "" {
 		realmName = strings.TrimSpace(os.Getenv("WITSELF_REALM"))
@@ -444,16 +463,23 @@ func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentNam
 	if err != nil {
 		return agentConnection{}, err
 	}
+	changed := errConnectionChanged
+	if snapshot != nil {
+		if !sameConnection(*snapshot, acct) {
+			return agentConnection{}, errMCPRouteChanged
+		}
+		changed = errMCPRouteChanged
+	}
 	tok, _, err := local.ReadAgentToken(name, realmName, agentName)
 	if err != nil {
 		return agentConnection{}, err
 	}
+	if err := checkConnectionBinding(name, acct, changed); err != nil {
+		return agentConnection{}, err
+	}
 	if endpoint == "" {
-		if !snapshot {
-			route = acct.Route
-		}
-		if route != nil {
-			endpoint = route.Endpoint
+		if acct.Route != nil {
+			endpoint = acct.Route.Endpoint
 		} else {
 			_, endpoint, err = locate(ctx, defaultControlPlane, acct.ID)
 			if err != nil {
@@ -1058,10 +1084,12 @@ func tokenCreate(args []string) int {
 	// agent credentials can use its canonical local name and verify its id.
 	managedAccount := ""
 	managedAccountID := ""
+	var managedBinding local.Account
 	if *tokenFile == "" {
 		if n, acct, _, err := local.Resolve(*account); err == nil {
 			managedAccount = n
 			managedAccountID = acct.ID
+			managedBinding = acct
 		}
 	}
 	ep, op, err := connect(ctx, *account, *endpoint, *tokenFile)
@@ -1091,7 +1119,13 @@ func tokenCreate(args []string) int {
 			fmt.Fprintf(os.Stderr, "created operator token %s\n", res.TokenID)
 		}
 		if dest != "" && dest != "-" {
-			werr := os.MkdirAll(filepath.Dir(dest), 0o700)
+			var werr error
+			if *out == "" {
+				werr = checkConnectionBinding(managedAccount, managedBinding, errConnectionChanged)
+			}
+			if werr == nil {
+				werr = os.MkdirAll(filepath.Dir(dest), 0o700)
+			}
 			if werr == nil {
 				werr = os.WriteFile(dest, []byte(res.OperatorToken+"\n"), 0o600)
 			}
@@ -1138,6 +1172,10 @@ func tokenCreate(args []string) int {
 		dest, pathErr = managedAgentTokenDestination(
 			ctx, ep, agentTok, managedAccount, managedAccountID, *agent,
 		)
+		if pathErr == nil {
+			// The name may belong to another server by now.
+			pathErr = checkConnectionBinding(managedAccount, managedBinding, errConnectionChanged)
+		}
 		if pathErr != nil {
 			// The server returns this credential only once. A failed identity
 			// lookup must not consume the only copy without giving it back.
@@ -1347,6 +1385,9 @@ func connectDomain(ctx context.Context, accountName, endpoint, tokenFile string)
 	name, acct, _, err := local.Resolve(accountName)
 	if err != nil {
 		return "", "", fmt.Errorf("an agent token without --endpoint needs a local account for routing: %w", err)
+	}
+	if err := checkConnectionBinding(name, acct, errConnectionChanged); err != nil {
+		return "", "", err
 	}
 	if acct.Route != nil {
 		return acct.Route.Endpoint, tok, nil

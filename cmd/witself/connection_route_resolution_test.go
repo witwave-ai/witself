@@ -296,6 +296,13 @@ func TestConnectionRoutePlanHostedAndExplicitBehavior(t *testing.T) {
 			})
 			before := requests.Load()
 			accountID, bearer, billing, err := planContext(context.Background(), connectionRouteAccount, endpoint)
+			if routed {
+				if err == nil || err.Error() != "plan and billing commands are not available on a local connection route" ||
+					accountID != "" || bearer != "" || billing != "" || calls != 0 || requests.Load() != before {
+					t.Fatal("explicit endpoint bypassed the local billing refusal")
+				}
+				return
+			}
 			if err != nil || accountID != connectionRouteID || bearer != connectionRouteOwner || billing != "https://billing.example.invalid" || calls != wantCalls || requests.Load()-before != 2 {
 				t.Fatalf("hosted or explicit plan resolution changed: %v; directory calls=%d; requests=%d", err, calls, requests.Load()-before)
 			}

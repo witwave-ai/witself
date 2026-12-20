@@ -500,7 +500,8 @@ func SaveProvisionedAccountDurable(
 		return err
 	}
 	existingAccount, bindingExists := config.Accounts[localName]
-	if bindingExists && (existingAccount.ID != account.ID ||
+	// A name with a route holds another server's tokens.
+	if bindingExists && (existingAccount.ID != account.ID || existingAccount.Route != nil ||
 		(existingAccount.Email != "" && account.Email != "" &&
 			existingAccount.Email != account.Email)) {
 		return ErrNameTaken

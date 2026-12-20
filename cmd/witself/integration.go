@@ -55,6 +55,75 @@ var (
 	removeRuntimeIntegrationConfig   = transcriptcapture.RemoveConfig
 )
 
+// A saved token file goes only to the endpoint it was saved with. This pair
+// needs no local account and stays until the caller names another account or
+// drops it with an empty --token-file. A saved endpoint without a token file
+// belongs to the account that was installed, because the token is read by name.
+func savedInstallConnection(previous transcriptcapture.Config, name string, flags map[string]bool, tokenFile string) (string, string, *local.Account) {
+	otherName := flags["account"] && name != previous.Account
+	if previous.TokenFile != "" {
+		if otherName || (flags["token-file"] && tokenFile == "") {
+			return "", "", nil
+		}
+		return previous.Endpoint, previous.TokenFile, nil
+	}
+	if otherName || flags["endpoint"] {
+		return "", "", nil
+	}
+	var acct local.Account
+	known := false
+	if cfg, err := local.Load(); err == nil {
+		acct, known = cfg.Accounts[name]
+	}
+	if !known {
+		if tokenFile != "" { // the caller brings the token; no local account is involved
+			return previous.Endpoint, "", nil
+		}
+		return "", "", nil
+	}
+	if name != previous.Account || previous.Endpoint == "" ||
+		(previous.AccountID != "" && acct.ID != "" && previous.AccountID != acct.ID) {
+		return "", "", nil
+	}
+	if acct.Route != nil && previous.Endpoint != acct.Route.Endpoint {
+		fmt.Fprintln(os.Stderr, "witself: this account has a local connection route; the endpoint saved by the earlier installation is not used")
+		return "", "", nil
+	}
+	return previous.Endpoint, "", &acct
+}
+
+// installedEndpointAccount returns the account that supplies the token for a
+// saved endpoint without a token file. The endpoint does not outlive a change
+// of that account or of its route: the token stored under the name then belongs
+// to another server. Other records return nil.
+func installedEndpointAccount(cfg transcriptcapture.Config) (*local.Account, error) {
+	if cfg.Endpoint == "" || cfg.TokenFile != "" {
+		return nil, nil
+	}
+	_, acct, err := local.ResolveAccount(cfg.Account)
+	if err != nil {
+		return nil, err
+	}
+	if (cfg.AccountID != "" && acct.ID != "" && cfg.AccountID != acct.ID) || (acct.Route != nil && !sameEndpoint(cfg.Endpoint, acct.Route.Endpoint)) {
+		return nil, errInstalledEndpoint
+	}
+	return &acct, nil
+}
+
+func sameEndpoint(a, b string) bool { return strings.TrimRight(a, "/") == strings.TrimRight(b, "/") }
+
+// connectInstalledAgent connects with an integration record.
+func connectInstalledAgent(ctx context.Context, cfg transcriptcapture.Config, snapshot *local.Account) (agentConnection, error) {
+	acct, err := installedEndpointAccount(cfg)
+	if err != nil {
+		return agentConnection{}, err
+	}
+	if snapshot == nil {
+		snapshot = acct
+	}
+	return connectAgentWithRoute(ctx, cfg.Account, cfg.Realm, cfg.Agent, cfg.Endpoint, cfg.TokenFile, connectionLocate, snapshot)
+}
+
 func installCmd(args []string) int {
 	const groupUsage = "usage: witself install RUNTIME[,RUNTIME...]|all [flags]"
 	if commandHelpRequested(args) {
@@ -404,12 +473,14 @@ func installCmd(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: read existing integration: %v\n", previousConfigErr)
 		return 1
 	}
+	var savedEndpointAccount *local.Account
 	if previousConfigErr == nil {
 		accountProvided := setFlags["account"] || strings.TrimSpace(os.Getenv("WITSELF_ACCOUNT")) != ""
 		realmProvided := setFlags["realm"] || strings.TrimSpace(os.Getenv("WITSELF_REALM")) != ""
 		agentProvided := setFlags["agent"] || strings.TrimSpace(os.Getenv("WITSELF_AGENT")) != ""
 		locationProvided := setFlags["location"] || strings.TrimSpace(os.Getenv("WITSELF_LOCATION")) != ""
-		credentialsProvided := setFlags["endpoint"] || setFlags["token-file"]
+		// An empty endpoint only drops the saved one; the installed agent stays.
+		credentialsProvided := *endpoint != "" || setFlags["token-file"]
 		if !accountProvided {
 			*account = previousConfig.Account
 		}
@@ -425,11 +496,33 @@ func installCmd(args []string) int {
 		if !setFlags["capture"] {
 			*mode = previousConfig.CaptureMode
 		}
+		if *account == "" {
+			*account = strings.TrimSpace(os.Getenv("WITSELF_ACCOUNT"))
+		}
+		if *account == "" {
+			*account = "default"
+		}
+		savedEndpoint, savedFile, savedAccount := savedInstallConnection(previousConfig, *account, setFlags, *tokenFile)
 		if !setFlags["endpoint"] {
-			*endpoint = previousConfig.Endpoint
+			*endpoint = savedEndpoint
 		}
 		if !setFlags["token-file"] {
-			*tokenFile = previousConfig.TokenFile
+			*tokenFile = savedFile
+		}
+		if *tokenFile == "" {
+			savedEndpointAccount = savedAccount
+		}
+	}
+	// The address of the account's own route is not a second endpoint. Without
+	// it the integration follows the route, also when that is cleared. Another
+	// address would be refused at every use, and its server would get the token.
+	if *endpoint != "" && *tokenFile == "" {
+		if _, acct, err := local.ResolveAccount(*account); err == nil && acct.Route != nil {
+			if !sameEndpoint(*endpoint, acct.Route.Endpoint) {
+				fmt.Fprintln(os.Stderr, "witself: this account has a local connection route; omit --endpoint to use it, or also give --token-file")
+				return 2
+			}
+			*endpoint = ""
 		}
 	}
 	if strings.TrimSpace(*agent) == "" && strings.TrimSpace(os.Getenv("WITSELF_AGENT")) == "" && strings.TrimSpace(*tokenFile) == "" {
@@ -523,6 +616,14 @@ func installCmd(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
+	// Provider inspection can take seconds. A saved endpoint must still
+	// belong to the same binding when paired with a freshly read token.
+	if savedEndpointAccount != nil {
+		if err := checkConnectionBinding(conn.AccountName, *savedEndpointAccount, errConnectionChanged); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+			return 1
+		}
+	}
 	self, err := client.GetSelf(ctx, conn.Endpoint, conn.Token, client.SelfOptions{})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: verify agent identity: %v\n", err)
@@ -539,7 +640,13 @@ func installCmd(args []string) int {
 	}
 	accountName := conn.AccountName
 	if accountName == "" {
-		accountName = strings.TrimSpace(*account)
+		// A token file needs no local account. Its recorded name selects the
+		// vault key, so only --account changes it.
+		if setFlags["account"] {
+			accountName = strings.TrimSpace(*account)
+		} else if previousConfigErr == nil {
+			accountName = previousConfig.Account
+		}
 		if accountName == "" {
 			accountName = "default"
 		}
@@ -2409,7 +2516,7 @@ func (s *installedHydrationSource) connect(ctx context.Context) (agentConnection
 	if s.conn != nil {
 		return *s.conn, nil
 	}
-	conn, err := connectAgent(ctx, s.cfg.Account, s.cfg.Realm, s.cfg.Agent, s.cfg.Endpoint, s.cfg.TokenFile)
+	conn, err := connectInstalledAgent(ctx, s.cfg, nil)
 	if err != nil {
 		return agentConnection{}, err
 	}

@@ -48,6 +48,7 @@ func setupRouteRuntime(t *testing.T) transcriptcapture.Config {
 
 type routeRuntimeServer struct {
 	*httptest.Server
+	requests        atomic.Int32
 	selfCalls       atomic.Int32
 	transcriptCalls atomic.Int32
 	mismatched      atomic.Bool
@@ -57,6 +58,7 @@ func newRouteRuntimeServer(t *testing.T) *routeRuntimeServer {
 	t.Helper()
 	server := &routeRuntimeServer{}
 	server.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server.requests.Add(1)
 		if r.Header.Get("Authorization") != "Bearer synthetic-agent-route" {
 			t.Error("request did not use the synthetic agent credential")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -184,9 +186,9 @@ func TestMCPConnectionRouteStartupSnapshot(t *testing.T) {
 			if err := local.SetRoute(cfg.Account, &local.Route{Kind: "local", Endpoint: second.URL}); err != nil {
 				t.Fatal(err)
 			}
-			callRouteMCP(t, running, "witself.self.show", false)
-			if first.selfCalls.Load() != 2 || second.selfCalls.Load() != 0 {
-				t.Fatal("running MCP adopted a route change without restarting")
+			callRouteMCP(t, running, "witself.self.show", true)
+			if first.requests.Load() != 1 || second.requests.Load() != 0 {
+				t.Fatal("running MCP sent a request after the route changed")
 			}
 			restarted := startRouteMCP(t, cfg)
 			callRouteMCP(t, restarted, "witself.self.show", false)
@@ -196,11 +198,11 @@ func TestMCPConnectionRouteStartupSnapshot(t *testing.T) {
 			if err := local.SetRoute(cfg.Account, nil); err != nil {
 				t.Fatal(err)
 			}
-			callRouteMCP(t, restarted, "witself.transcript.list", false)
-			if second.selfCalls.Load() != 2 || second.transcriptCalls.Load() != 1 {
-				t.Fatal("running MCP lost its route or skipped identity verification after route clear")
+			callRouteMCP(t, restarted, "witself.transcript.list", true)
+			if first.requests.Load() != 1 || second.requests.Load() != 1 {
+				t.Fatal("running MCP sent a request after route clear")
 			}
-			wantDirectoryCalls := int32(2)
+			wantDirectoryCalls := int32(1)
 			if initialLocal {
 				wantDirectoryCalls = 0
 			}

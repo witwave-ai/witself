@@ -649,7 +649,8 @@ func acceptanceInstructionsCurrent(runtimeName string) (bool, error) {
 }
 
 func acceptanceRuntimeConnection(ctx context.Context, cfg transcriptcapture.Config) (agentConnection, client.SelfDigest, error) {
-	conn, err := connectAgent(ctx, cfg.Account, cfg.Realm, cfg.AgentName, cfg.Endpoint, cfg.TokenFile)
+	cfg.Agent = cfg.AgentName
+	conn, err := connectInstalledAgent(ctx, cfg, nil)
 	if err != nil {
 		return agentConnection{}, client.SelfDigest{}, err
 	}
@@ -663,13 +664,21 @@ func acceptanceRuntimeConnection(ctx context.Context, cfg transcriptcapture.Conf
 		self.Identity.RealmName != cfg.Realm || self.Identity.AgentName != cfg.AgentName {
 		return agentConnection{}, client.SelfDigest{}, errors.New("authenticated identity does not match the installed runtime binding; reinstall with the intended token")
 	}
+	conn.AccountID = self.Identity.AccountID
 	return conn, self, nil
 }
 
 func acceptancePeerConnection(ctx context.Context, subject agentConnection, account, realm, peerAgent, peerTokenFile string) (agentConnection, client.SelfDigest, error) {
-	conn, err := connectAgent(ctx, account, realm, peerAgent, subject.Endpoint, peerTokenFile)
+	endpoint := subject.Endpoint
+	if peerTokenFile == "" {
+		endpoint = "" // the peer's token is read by name, so its account names the server
+	}
+	conn, err := connectAgent(ctx, account, realm, peerAgent, endpoint, peerTokenFile)
 	if err != nil {
 		return agentConnection{}, client.SelfDigest{}, err
+	}
+	if peerTokenFile == "" && (conn.AccountID != subject.AccountID || !sameEndpoint(conn.Endpoint, subject.Endpoint)) {
+		return agentConnection{}, client.SelfDigest{}, errors.New("the stored peer token belongs to another server or account than this integration; use --peer-token-file")
 	}
 	self, err := client.GetSelf(ctx, conn.Endpoint, conn.Token, client.SelfOptions{})
 	if err != nil {

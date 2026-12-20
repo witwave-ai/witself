@@ -109,28 +109,24 @@ type mcpMessageRequestBackend interface {
 type configuredMCPBackend struct {
 	cfg             transcriptcapture.Config
 	curationProfile string
-	routeSnapshot   bool
-	route           *local.Route
+	routeSnapshot   *local.Account
 }
 
-// newConfiguredMCPBackend pins the connection route at server startup. Tokens
-// are still read and the authenticated identity is still checked per operation.
-// A nil route snapshot keeps hosted directory discovery even if a local route
-// is activated while this MCP process is running.
+// Pin the named account and its route (including hosted) at startup.
+// Each operation still reads a fresh token and verifies its identity.
 func newConfiguredMCPBackend(cfg transcriptcapture.Config, profile string) (configuredMCPBackend, error) {
 	backend := configuredMCPBackend{cfg: cfg, curationProfile: profile}
-	if cfg.Endpoint != "" || cfg.TokenFile != "" {
+	if cfg.TokenFile != "" {
 		return backend, nil
 	}
 	_, account, err := local.ResolveAccount(cfg.Account)
 	if err != nil {
+		if cfg.Endpoint != "" {
+			return backend, nil // each tool reports it
+		}
 		return configuredMCPBackend{}, err
 	}
-	backend.routeSnapshot = true
-	if account.Route != nil {
-		route := *account.Route
-		backend.route = &route
-	}
+	backend.routeSnapshot = &account
 	return backend, nil
 }
 
@@ -166,10 +162,22 @@ func (b configuredMCPBackend) connectAndVerify(ctx context.Context, includeFacts
 }
 
 func (b configuredMCPBackend) connectRoute(ctx context.Context) (agentConnection, error) {
-	if b.routeSnapshot {
-		return connectAgentWithRouteSnapshot(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile, connectionLocate, b.route)
+	return connectInstalledAgent(ctx, b.cfg, b.routeSnapshot)
+}
+
+// Password generation is the one local-only tool. It never enters
+// connectRoute, so check the startup binding without opening a credential.
+func (b configuredMCPBackend) localToolRouteGuard(tool string) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if call, ok := req.(*mcp.CallToolRequest); ok && call.Params.Name == tool {
+				if err := checkConnectionBinding(b.cfg.Account, *b.routeSnapshot, errMCPRouteChanged); err != nil {
+					return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
+				}
+			}
+			return next(ctx, method, req)
+		}
 	}
-	return connectAgent(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile)
 }
 
 func (b configuredMCPBackend) connectAndVerifyOptions(ctx context.Context, opts client.SelfOptions) (agentConnection, client.SelfDigest, error) {
@@ -1922,6 +1930,9 @@ func newWitselfMCPServerForRuntimeOptions(backend witselfMCPBackend, runtimeName
 	}
 	if secrets, ok := backend.(mcpSecretBackend); ok {
 		registerSecretMCPTools(server, runtimeName, secrets)
+		if configured, ok := backend.(configuredMCPBackend); ok && configured.routeSnapshot != nil {
+			server.AddReceivingMiddleware(configured.localToolRouteGuard(mcpToolName(runtimeName, "witself.password.generate")))
+		}
 	}
 	if profile == mcpProfileReadOnly {
 		server.RemoveTools(mcpMutatingToolNames(runtimeName)...)

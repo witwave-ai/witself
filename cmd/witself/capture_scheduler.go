@@ -140,6 +140,12 @@ func (d *captureDrain) eligible(key string) bool {
 	return !d.closed[key] && !state.Parked && !state.Ledger.cooling(d.started) && !state.Activity.cooling(d.started)
 }
 
+func (d *captureDrain) connect(ctx context.Context) error {
+	conn, err := connectInstalledAgent(ctx, d.cfg, nil)
+	d.conn, d.connected = conn, err == nil
+	return err
+}
+
 func (d *captureDrain) snapshot(ctx context.Context, ready []transcriptcapture.PendingEvent) error {
 	queue := d.groups(ready)
 	limit := d.pacing.resumeLimit()
@@ -154,12 +160,9 @@ func (d *captureDrain) snapshot(ctx context.Context, ready []transcriptcapture.P
 		group := queue[0]
 		queue = queue[1:]
 		if !d.connected {
-			var err error
-			d.conn, err = connectAgent(ctx, d.cfg.Account, d.cfg.Realm, d.cfg.Agent, d.cfg.Endpoint, d.cfg.TokenFile)
-			if err != nil {
+			if err := d.connect(ctx); err != nil {
 				return fmt.Errorf("connect capture agent: %w", err)
 			}
-			d.connected = true
 		}
 		d.pacing.resume(captureResumeAfterTurn(queue, group, limit), cursor)
 		d.pacing.publish()

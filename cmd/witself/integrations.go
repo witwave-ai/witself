@@ -549,6 +549,13 @@ func verifyInstalledIntegration(
 			Message: err.Error(),
 		}
 	}
+	// Hooks and tools refuse such a record, so it is not healthy either.
+	if _, err := installedEndpointAccount(cfg); errors.Is(err, errInstalledEndpoint) {
+		return integrationVerificationStatus{
+			State:   integrationVerificationDrifted,
+			Message: err.Error(),
+		}
+	}
 	return integrationVerificationStatus{State: integrationVerificationHealthy}
 }
 

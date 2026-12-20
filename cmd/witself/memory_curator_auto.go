@@ -142,7 +142,7 @@ func memoryCurateAutoEnable(args []string) int {
 
 	ctx, cancelConnect := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelConnect()
-	conn, err := connectAgent(ctx, binding.Account, binding.Realm, binding.Agent, binding.Endpoint, binding.TokenFile)
+	conn, err := connectInstalledAgent(ctx, binding, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: connect automatic curator: %v\n", err)
 		return 1
@@ -322,6 +322,9 @@ func memoryCurateAutoRunContext(ctx context.Context, args []string, requestedWak
 	}
 	var lastCurationOutcome memorycurator.AutoWorkOutcome
 	work := func(workContext context.Context, autoConfig memorycurator.AutoConfig) (memorycurator.AutoWorkResult, error) {
+		if _, err := installedEndpointAccount(binding); err != nil {
+			return memorycurator.AutoWorkResult{}, memorycurator.NewAutoWorkError(memorycurator.AutoFailureCuration, err)
+		}
 		driverArgs := automaticCuratorDriverArgs(binding, runtimeName, autoConfig)
 		result, code := memoryCurateRunForAutomation(workContext, driverArgs, expected)
 		if code != 0 {

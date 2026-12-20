@@ -1092,16 +1092,44 @@ name away, set the route, and only then store the local server's tokens there.
 This applies to the operator token and to every agent token. To go back, move
 the local tokens away, clear the route, and only then restore the hosted ones or
 run `account recover`. In any other order a command can send one server's token
-to the other.
+to the other. Close running AI clients first.
 
 Ordinary operator, agent and domain commands use the route without a directory
-lookup when no endpoint override is supplied. Explicit endpoint/token-file
-behavior is unchanged. Hooks reload configuration per event and adopt a route
-immediately. **Restart a running MCP server after setting or clearing a route:**
-it retains its startup connection route, and still verifies `/v1/self` identity.
-Live MCP re-binding is deferred. Plan and billing commands are hosted-only:
-without an explicit endpoint, they refuse a routed account with a value-free
-error before any credential read or directory lookup. Managed `realm delete`,
+lookup when no endpoint override is supplied. If the account ID or route changes
+while a command reads its credential, the command stops and asks you to retry.
+Hooks reload configuration for each event. **Restart running AI clients after
+setting, changing or clearing a route.** MCP tools using the named connection
+refuse to run if the account ID or route differs from startup. MCP checks both
+before and after reading the agent token and still verifies the server identity.
+
+An integration with its own endpoint and token file is an independent agent
+connection. It works without any local account, and installing it again keeps
+endpoint, token file and recorded name until `--account` names another account.
+An empty `--token-file=` drops the pair.
+
+An integration with its own endpoint but no token file reads the agent token
+stored under the account name. Once the account has another ID or a route to
+another address, hooks, uploads, curation and MCP tools of this integration
+refuse before reading the token, until it is installed again. An endpoint that
+is the address of the account's own route is not saved separately: the
+integration follows the route. With a route, `witself install` accepts another
+address only together with `--token-file`; another spelling of the same address
+counts as another one. An installation made before this rule still keeps the
+route's address after `clear`, so install it again before you restore the
+hosted tokens. `witself integrations --verify` reports an integration that
+refuses for this reason as `drifted`.
+
+After a successful `set` or `clear`, stderr names the integrations with a
+conflicting endpoint and no token file, with the command that installs each one
+again for the same account, realm, agent and kind of hooks, and then reminds you
+to restart clients. With a local route, `witself install RUNTIME` discards a
+conflicting saved endpoint and prints a notice. After `clear`,
+`witself install RUNTIME --endpoint=` removes the endpoint override and restores
+directory lookup. Installing for another account name or another known account
+ID discards an endpoint without a token file.
+
+Account plan and billing commands refuse routed accounts even with `--endpoint`,
+before reading the operator token or consulting the directory. Managed `realm delete`,
 `account change-email`, `account resend-verification`, `account close`,
 `realm email-alias request`, `realm email-alias list`, `email-domain request`
 and `email-domain list` refuse routed accounts before reading the operator token,
@@ -1111,11 +1139,9 @@ refuses a routed name, and with `--id` it never replaces the token of a routed
 name: if only routed names bind that ID, it asks for `--name` before it spends
 a code. A name that gets a route while `account recover` or `account close`
 waits for an answer keeps its route and token; `account recover` then prints the
-new token and the `account adopt` command that saves it under another name. An
-integration that was installed with an explicit `--endpoint` keeps that
-endpoint: after setting a route, install it again with the route's address as
-`--endpoint`. Account-console manager
-trust uses a named account's local route without consulting the directory. The
+new token and the `account adopt` command that saves it under another name.
+
+Account-console manager trust uses a named account's local route without consulting the directory. The
 route must be a loopback HTTP origin matching the selected connection. The
 account's distinct operator credential must verify through `/v1/whoami`, and
 the account ID and route must still match at the credential read. Accounts
@@ -1533,9 +1559,12 @@ Capabilities in `coming_soon_features` print `Coming soon` for every plan that
 lists them, including their allowance rows, and `--json` carries the same array.
 
 `plan status` accepts `--account NAME` and optional `--endpoint CELL_URL`.
-Status and lifecycle mutations use the same authenticated cell billing
-capability discovery as `witself billing`; they never guess the control-plane
-credential audience. Its ordinary output distinguishes the
+Status, upgrade, downgrade, cancel and all `witself billing` commands require
+an account without a local connection route, even with `--endpoint`. They
+discover the billing address through the authenticated account cell.
+The public `plan list` command needs no account.
+
+Ordinary `plan status` output distinguishes the
 billing plan, effective-plan override, applied snapshot, pending transition,
 transcript retention, messaging, message retention, inbound-email entitlement,
 outbound-email entitlement, and email retention when those projections are

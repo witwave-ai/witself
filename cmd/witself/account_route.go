@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/local"
+	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
 
 func accountRouteCmd(args []string) int {
@@ -67,6 +68,23 @@ func accountRouteCmd(args []string) int {
 	} else {
 		_, _ = fmt.Fprintln(os.Stdout, "connection route set")
 	}
+	for _, runtime := range transcriptcapture.SupportedRuntimes() {
+		cfg, err := transcriptcapture.LoadConfig(runtime)
+		if err != nil || cfg.Account != name || cfg.Endpoint == "" || cfg.TokenFile != "" {
+			continue
+		}
+		install := "witself install " + runtime + " --account " + name + " --realm " + cfg.Realm + " --agent " + cfg.Agent
+		if cfg.HookMode == transcriptcapture.HookModeUser && supportsManagedHooks(runtime) {
+			install += " --user-hooks" // the default would replace them with managed hooks
+		}
+		if route == nil {
+			install += " --endpoint=" // without a route, installing again keeps the saved endpoint
+		} else if cfg.Endpoint == route.Endpoint {
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "witself: the %s integration keeps its own endpoint; run %q to use the new connection\n", runtime, install)
+	}
+	fmt.Fprintln(os.Stderr, "witself: restart running AI clients of this account")
 	return 0
 }
 

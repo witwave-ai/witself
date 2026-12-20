@@ -392,7 +392,9 @@ func ResendVerification(ctx context.Context, controlPlane, accountID, operatorTo
 	}
 	req.Header.Set("Authorization", "Bearer "+operatorToken)
 
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	// Another address must not receive the operator token.
+	hc := &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("connect to %s: %w", controlPlane, err)
 	}

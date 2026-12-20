@@ -24,7 +24,7 @@ import (
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
 
-const curationRouteChangedMessage = "the account's connection route changed after this client started and the client must be restarted before curating"
+const curationRouteChangedMessage = "the account's connection route changed after this client started; restart the client"
 
 func TestMCPCurationRoutePin(t *testing.T) {
 	t.Run("hosted_then_local", func(t *testing.T) {
@@ -83,7 +83,7 @@ func TestMCPCurationRoutePin(t *testing.T) {
 		fixture.setRoute(t, 1)
 		backend := fixture.start(t)
 		// The store only accepts the local kind, so construct the differing pin directly.
-		backend.route = &local.Route{Kind: "different", Endpoint: fixture.endpoints[1]}
+		backend.routeSnapshot.Route = &local.Route{Kind: "different", Endpoint: fixture.endpoints[1]}
 		_, err := backend.GetMemoryCurationPreflight(t.Context())
 		fixture.requireRefusal(t, err, "different route kind")
 	})
@@ -99,15 +99,19 @@ func TestMCPCurationRoutePin(t *testing.T) {
 		fixture.requireRefusal(t, err, "backend started before the change")
 	})
 
-	t.Run("no_pin", func(t *testing.T) {
+	// The token of an explicit endpoint is read by name, so the endpoint does
+	// not outlive a route to another server.
+	t.Run("explicit_endpoint", func(t *testing.T) {
 		fixture := newCurationRouteFixture(t)
 		fixture.cfg.Endpoint = fixture.endpoints[0]
 		backend := fixture.start(t)
-		if backend.routeSnapshot {
-			t.Error("explicit endpoint: unexpected route snapshot")
-		}
-		fixture.setRoute(t, 1)
 		fixture.requirePreflight(t, backend, "explicit endpoint", 1, 0, 0)
+		fixture.setRoute(t, 1)
+		_, err := backend.GetMemoryCurationPreflight(t.Context())
+		if !errors.Is(err, errInstalledEndpoint) {
+			t.Error("explicit endpoint: expected a refusal after the route changed")
+		}
+		fixture.requireRequests(t, "explicit endpoint", 0, 0, 0)
 	})
 
 	t.Run("account_unavailable", func(t *testing.T) {
@@ -121,7 +125,7 @@ func TestMCPCurationRoutePin(t *testing.T) {
 			t.Fatal("expected lookup to fail in the empty home")
 		}
 		_, err := backend.GetMemoryCurationPreflight(t.Context())
-		if !reflect.DeepEqual(err, want) || errors.Is(err, errMCPCurationRouteChanged) {
+		if !reflect.DeepEqual(err, want) || errors.Is(err, errMCPRouteChanged) {
 			t.Error("account unavailable: expected the original lookup error")
 		}
 		fixture.requireRequests(t, "account unavailable", 0, 0, 0)
@@ -136,7 +140,7 @@ func TestMCPCurationRoutePin(t *testing.T) {
 		}
 		fixture.cfg.TokenFile = path
 		backend := fixture.start(t)
-		if backend.routeSnapshot || backend.route != nil {
+		if backend.routeSnapshot != nil {
 			t.Error("file only: unexpected route snapshot")
 		}
 		const want = "--token-file needs --endpoint (or use --account/--agent to resolve managed credentials)"
@@ -162,13 +166,8 @@ func TestMCPCurationRoutePin(t *testing.T) {
 				}
 				backend := fixture.start(t)
 				fixture.setRoute(t, 1)
-				conn, err := backend.connectRoute(t.Context())
-				if err != nil {
-					t.Error("shared connection: expected a connection")
-				} else if _, err := client.GetMemoryCurationPreflight(t.Context(), conn.Endpoint, conn.Token); err != nil {
-					t.Error("shared connection: expected successful preflight")
-				}
-				fixture.requireRequests(t, "shared connection", 1, 0, row.directory)
+				_, err := backend.connectRoute(t.Context())
+				fixture.requireRefusal(t, err, "shared connection")
 			})
 		}
 	})
@@ -241,15 +240,13 @@ func TestMCPCurationRoutePin(t *testing.T) {
 		}
 	})
 
-	t.Run("ordinary_tool_keeps_pin", func(t *testing.T) {
+	t.Run("ordinary_tool_refuses_change", func(t *testing.T) {
 		fixture := newCurationRouteFixture(t)
 		fixture.setRoute(t, 0)
 		backend := fixture.start(t)
 		fixture.setRoute(t, 1)
-		if _, err := backend.connect(t.Context()); err != nil {
-			t.Error("ordinary tool: expected successful identity check")
-		}
-		fixture.requireRequests(t, "ordinary tool retained the startup route", 1, 0, 0)
+		_, err := backend.connect(t.Context())
+		fixture.requireRefusal(t, err, "ordinary tool")
 	})
 
 	t.Run("one_choice", testMCPCurationSharedConnection)
@@ -260,8 +257,7 @@ func curationOperationError[T any](_ T, err error) error {
 	return err
 }
 
-// The boundary check and the shared connection probes are separate. No committed
-// test writes the route between the comparison and the connection in one call.
+// Curation must use the same checked connection as ordinary tools.
 func testMCPCurationConnectionBoundary(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "mcp_memory_curation.go", nil, parser.SkipObjectResolution)
 	if err != nil {
@@ -286,16 +282,9 @@ func checkMCPCurationConnectionBody(t *testing.T, method *ast.FuncDecl) {
 	checkMCPCurationReceiverWrites(t, method.Body, receiver)
 
 	statements := method.Body.List
-	comparison, preflight := -1, -1
+	preflight := -1
 	for i, stmt := range statements {
 		switch stmt := stmt.(type) {
-		case *ast.IfStmt:
-			if curationSelector(stmt.Cond, receiver, "routeSnapshot") {
-				if comparison != -1 || !curationComparisonEndsGuard(stmt) {
-					t.Fatal("curation connection: route comparison must end the snapshot guard")
-				}
-				comparison = i
-			}
 		case *ast.AssignStmt:
 			if len(stmt.Rhs) == 1 {
 				if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok && curationSelector(call.Fun, "client", "GetMemoryCurationPreflight") {
@@ -307,14 +296,14 @@ func checkMCPCurationConnectionBody(t *testing.T, method *ast.FuncDecl) {
 			}
 		}
 	}
-	if comparison == -1 || preflight <= comparison {
-		t.Fatal("curation connection: expected snapshot comparison before preflight")
+	if preflight < 0 {
+		t.Fatal("curation connection: missing preflight")
 	}
 
 	var printed bytes.Buffer
 	// An empty file set erases original layout. Comments were omitted at parse time.
 	positions := token.NewFileSet()
-	for _, stmt := range statements[comparison+1 : preflight] {
+	for _, stmt := range statements[:preflight] {
 		if err := printer.Fprint(&printed, positions, stmt); err != nil {
 			t.Fatal("could not print a curation connection statement")
 		}
@@ -328,23 +317,6 @@ if err != nil {
 	if printed.String() != want {
 		t.Error("curation connection: expected only the receiver connection and its immediate error guard before preflight")
 	}
-}
-
-func curationComparisonEndsGuard(snapshot *ast.IfStmt) bool {
-	last := len(snapshot.Body.List) - 1
-	if last < 0 || snapshot.Else != nil {
-		return false
-	}
-	comparison, ok := snapshot.Body.List[last].(*ast.IfStmt)
-	if !ok || comparison.Else != nil || len(comparison.Body.List) != 1 {
-		return false
-	}
-	result, ok := comparison.Body.List[0].(*ast.ReturnStmt)
-	if !ok || len(result.Results) != 3 {
-		return false
-	}
-	refusal, ok := result.Results[2].(*ast.Ident)
-	return ok && refusal.Name == "errMCPCurationRouteChanged"
 }
 
 func curationSelector(expr ast.Expr, base, field string) bool {
@@ -400,7 +372,7 @@ func testMCPCurationSharedConnection(t *testing.T) {
 		t.Fatal("could not list the package directory")
 	}
 	files := token.NewFileSet()
-	calls := map[string]int{"connectAgent": 0, "connectAgentWithRouteSnapshot": 0}
+	calls := map[string]int{"connectAgent": 0, "connectAgentWithLocator": 0, "connectAgentWithRoute": 0, "connectInstalledAgent": 0}
 	for _, entry := range entries {
 		path := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
@@ -457,8 +429,12 @@ func testMCPCurationSharedConnection(t *testing.T) {
 		}
 	}
 	for name, count := range calls {
-		if count != 1 {
-			t.Errorf("expected exactly one %s call, got %d", name, count)
+		want := 0
+		if name == "connectInstalledAgent" {
+			want = 1
+		}
+		if count != want {
+			t.Errorf("expected %d %s calls, got %d", want, name, count)
 		}
 	}
 }
@@ -556,7 +532,7 @@ func (f *curationRouteFixture) requirePreflight(t *testing.T, backend configured
 
 func (f *curationRouteFixture) requireRefusal(t *testing.T, err error, label string) {
 	t.Helper()
-	if !errors.Is(err, errMCPCurationRouteChanged) || err.Error() != curationRouteChangedMessage {
+	if !errors.Is(err, errMCPRouteChanged) || err.Error() != curationRouteChangedMessage {
 		t.Errorf("%s: expected typed route refusal", label)
 	}
 	f.requireRequests(t, label, 0, 0, 0)

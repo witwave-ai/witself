@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/client"
+	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/memorycurator"
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
@@ -154,6 +155,46 @@ func TestMemoryCuratorAutoRunNoWorkAcknowledgesWakeWithoutPlannerInput(t *testin
 	}
 	if strings.Contains(stdout+stderr, curatorDriverTokenCanary) {
 		t.Fatal("automatic run exposed the installed credential")
+	}
+}
+
+// The driver gets the saved endpoint as a flag and reads the token by name.
+func TestMemoryCuratorAutoRunChangedRoute(t *testing.T) {
+	fixture := newCuratorDriverFixture(t)
+	fixture.accessProfile, fixture.noWork = "full", true
+	server := httptest.NewServer(fixture)
+	defer server.Close()
+	binding, providerPath := setupAutomaticCuratorCLI(t, server.URL)
+	store, err := memorycurator.DefaultAutoStore(binding.AgentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Enable(memorycurator.AutoSettings{
+		AccountID: binding.AccountID, RealmID: binding.RealmID, AgentID: binding.AgentID,
+		Provider: memorycurator.ProviderClaudeCode, ProviderPath: providerPath,
+		ApplyPolicy: memorycurator.ApplyPolicyPreview, AllowTranscriptContent: true,
+		Debounce: time.Second, MinimumInterval: 0, MaxRuns: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordWake(memorycurator.AutoWakeManualPoll); err != nil {
+		t.Fatal(err)
+	}
+	token, err := os.ReadFile(binding.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding.TokenFile = ""
+	if err := transcriptcapture.SaveConfig(binding); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Save(binding.Account, local.Account{ID: binding.AccountID, Route: &local.Route{Kind: "local", Endpoint: "http://127.0.0.1:1"}}, "synthetic-operator"); err != nil {
+		t.Fatal(err)
+	}
+	writeGuardAgent(t, binding, string(token))
+	_, _, code := runMemoryCuratorAutoCLI(t, []string{"run", "--runtime", binding.Runtime, "--json"})
+	if code == 0 || len(fixture.calls) != 0 {
+		t.Fatalf("run = %d, calls = %#v", code, fixture.calls)
 	}
 }
 
