@@ -9,14 +9,14 @@ import (
 	"path/filepath"
 )
 
-// physicalPathOutsideInstallation checks for an installation marker at the
+// PhysicalPathOutsideInstallation checks for an installation marker at the
 // physical target and its ancestors at the time of the call.
-func physicalPathOutsideInstallation(proposed string) (string, error) {
+func PhysicalPathOutsideInstallation(proposed string) (string, error) {
 	return physicalPathOutsideInstallationWithLstat(proposed, os.Lstat)
 }
 
 func physicalPathOutsideInstallationWithLstat(proposed string, lstat func(string) (os.FileInfo, error)) (string, error) {
-	physical, err := installationPhysicalPath(proposed)
+	physical, err := InstallationPhysicalPath(proposed)
 	if err != nil {
 		return "", err
 	}

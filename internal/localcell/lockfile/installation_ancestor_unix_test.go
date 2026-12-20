@@ -18,7 +18,7 @@ func TestInstallationAncestorRefusal(t *testing.T) {
 			t.Fatalf("create empty marker fixture: %v", err)
 		}
 
-		checkInstallationAncestorResult(t, physicalPathOutsideInstallation, root, root, "", errInstallationPathRefused)
+		checkInstallationAncestorResult(t, PhysicalPathOutsideInstallation, root, root, "", errInstallationPathRefused)
 	})
 
 	t.Run("parent_alias", func(t *testing.T) {
@@ -30,7 +30,7 @@ func TestInstallationAncestorRefusal(t *testing.T) {
 		makeInstallationPathLink(t, filepath.Join(root, "physical"), alias)
 
 		proposed := filepath.Join(alias, "managed", "target")
-		checkInstallationAncestorResult(t, physicalPathOutsideInstallation, root, proposed, "", errInstallationPathRefused)
+		checkInstallationAncestorResult(t, PhysicalPathOutsideInstallation, root, proposed, "", errInstallationPathRefused)
 	})
 
 	t.Run("missing_suffix", func(t *testing.T) {
@@ -40,7 +40,7 @@ func TestInstallationAncestorRefusal(t *testing.T) {
 		makeInstallationPathFile(t, filepath.Join(managed, marker))
 
 		proposed := filepath.Join(managed, "missing", "nested", "leaf")
-		checkInstallationAncestorResult(t, physicalPathOutsideInstallation, root, proposed, "", errInstallationPathRefused)
+		checkInstallationAncestorResult(t, PhysicalPathOutsideInstallation, root, proposed, "", errInstallationPathRefused)
 	})
 
 	t.Run("other_objects", func(t *testing.T) {
@@ -57,7 +57,7 @@ func TestInstallationAncestorRefusal(t *testing.T) {
 		makeInstallationPathLink(t, filepath.Join(root, "absent"), filepath.Join(dangling, marker))
 
 		for _, fixture := range []string{malformed, directory, dangling} {
-			checkInstallationAncestorResult(t, physicalPathOutsideInstallation, root, fixture, "", errInstallationPathRefused)
+			checkInstallationAncestorResult(t, PhysicalPathOutsideInstallation, root, fixture, "", errInstallationPathRefused)
 		}
 	})
 
@@ -95,10 +95,10 @@ func TestInstallationAncestorRefusal(t *testing.T) {
 		makeInstallationPathLink(t, siblingPath, alias)
 
 		proposed := filepath.Join(alias, "absent")
-		checkInstallationAncestorResult(t, physicalPathOutsideInstallation, root, proposed, filepath.Join(siblingPath, "absent"), nil)
+		checkInstallationAncestorResult(t, PhysicalPathOutsideInstallation, root, proposed, filepath.Join(siblingPath, "absent"), nil)
 
 		makeInstallationPathFile(t, filepath.Join(siblingPath, marker))
-		checkInstallationAncestorResult(t, physicalPathOutsideInstallation, root, proposed, "", errInstallationPathRefused)
+		checkInstallationAncestorResult(t, PhysicalPathOutsideInstallation, root, proposed, "", errInstallationPathRefused)
 	})
 }
 

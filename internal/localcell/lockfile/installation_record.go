@@ -11,7 +11,8 @@ import (
 	"unicode/utf8"
 )
 
-const installationRecordMaxBytes = 65536
+// InstallationRecordMaxBytes bounds installation marker reads and writes.
+const InstallationRecordMaxBytes = 65536
 
 var errInstallationRecord = errors.New("installation record refused")
 
@@ -25,7 +26,7 @@ type installationRecord struct {
 // DecodeInstallationRecord returns the recorded ID for the supplied root and owner.
 // The caller is responsible for establishing the physical root and its ownership.
 func DecodeInstallationRecord(raw []byte, expectedRoot, expectedUID string) (string, error) {
-	if len(raw) > installationRecordMaxBytes || !utf8.Valid(raw) || !validInstallationRecordSurrogates(raw) {
+	if len(raw) > InstallationRecordMaxBytes || !utf8.Valid(raw) || !validInstallationRecordSurrogates(raw) {
 		return "", errInstallationRecord
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -76,12 +77,13 @@ func DecodeInstallationRecord(raw []byte, expectedRoot, expectedUID string) (str
 	return id, nil
 }
 
-func encodeInstallationRecord(root, uid, id string) ([]byte, error) {
+// EncodeInstallationRecord encodes a validated physical root, owner and installation ID.
+func EncodeInstallationRecord(root, uid, id string) ([]byte, error) {
 	if !validInstallationRecordIdentity(root, uid, id) {
 		return nil, errInstallationRecord
 	}
 	raw, err := json.Marshal(installationRecord{Format: 1, Root: root, UID: uid, InstallationID: id})
-	if err != nil || len(raw) > installationRecordMaxBytes {
+	if err != nil || len(raw) > InstallationRecordMaxBytes {
 		return nil, errInstallationRecord
 	}
 	return raw, nil

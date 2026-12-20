@@ -164,7 +164,7 @@ func makeInstallationPathLink(t *testing.T, target, name string) {
 
 func checkInstallationPathSuccess(t *testing.T, proposed, want, label string) string {
 	t.Helper()
-	got, err := installationPhysicalPath(proposed)
+	got, err := InstallationPhysicalPath(proposed)
 	if err != nil || got != want {
 		t.Fatalf("%s: expected exact physical path", label)
 	}
@@ -173,7 +173,7 @@ func checkInstallationPathSuccess(t *testing.T, proposed, want, label string) st
 
 func checkInstallationPathRefusal(t *testing.T, proposed, label string) {
 	t.Helper()
-	got, err := installationPhysicalPath(proposed)
+	got, err := InstallationPhysicalPath(proposed)
 	if got != "" || err != errInstallationPathRefused || err.Error() != "installation path refused" {
 		t.Fatalf("%s: expected an empty path and the fixed refusal", label)
 	}

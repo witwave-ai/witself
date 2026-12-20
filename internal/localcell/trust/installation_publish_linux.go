@@ -1,9 +1,9 @@
-package localcell
+package trust
 
 import "golang.org/x/sys/unix"
 
 func renameInstallationMarker(parent int, temporary string) error {
-	return unix.RenameatxNp(parent, temporary, parent, ".witself-installation.json", unix.RENAME_EXCL)
+	return unix.Renameat2(parent, temporary, parent, ".witself-installation.json", unix.RENAME_NOREPLACE)
 }
 
 func classifyInstallationRename(err error) installationPublishResult {
@@ -12,7 +12,7 @@ func classifyInstallationRename(err error) installationPublishResult {
 		return installationPublishOK
 	case unix.EEXIST:
 		return installationPublishCollision
-	case unix.ENOTSUP, unix.EINVAL:
+	case unix.EINVAL, unix.ENOSYS, unix.EOPNOTSUPP:
 		return installationPublishUnsupported
 	default:
 		return installationPublishRenameFailed
