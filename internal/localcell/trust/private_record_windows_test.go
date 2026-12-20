@@ -916,10 +916,6 @@ func TestWindowsTrustPublicPersistenceStillRefuses(t *testing.T) {
 			t.Fatal("public private-directory Windows refusal changed")
 		}
 	}
-	calls := 0
-	if withPrivateTransaction(context.Background(), dir, ".public-fence", func() error { calls++; return nil }) != ReasonStateIO || calls != 0 {
-		t.Fatal("public transaction entered callback on Windows")
-	}
 	if writePrivateJSON(dir, "public.json", map[string]int{"version": 1}) != ReasonStateIO {
 		t.Fatal("public JSON writer crossed Windows boundary")
 	}

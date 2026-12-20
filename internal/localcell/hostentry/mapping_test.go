@@ -309,6 +309,9 @@ func stageMappingFixture(t *testing.T, example trust.Generation) (string, trust.
 		t.Fatal("could not parse the component-set template")
 	}
 	root := mappingRoot(t)
+	if trust.CreateInstallation(t.Context(), root, "lc_abcdefghijklmnop") != nil {
+		t.Fatal("could not create mapping installation")
+	}
 	archives := make(map[string]string)
 	for i := range set.Platforms[0].Components {
 		component := &set.Platforms[0].Components[i]

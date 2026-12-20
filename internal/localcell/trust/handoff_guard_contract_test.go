@@ -14,11 +14,9 @@ import (
 )
 
 const (
-	handoffDirectorySignature   = "func(dir string, create bool) error"
-	handoffTransactionSignature = "func(ctx context.Context, dir, lockName string, fn func() error) error"
-	handoffMissingWindows       = "privateDirectory is missing the Windows disjunct"
-	handoffReversedWindows      = "privateDirectory checks paths before Windows"
-	handoffBypassedDirectory    = "withPrivateTransaction is missing the directory guard"
+	handoffDirectorySignature = "func(dir string, create bool) error"
+	handoffMissingWindows     = "privateDirectory is missing the Windows disjunct"
+	handoffReversedWindows    = "privateDirectory checks paths before Windows"
 )
 
 func TestHandoffFirstWindowsGuard(t *testing.T) {
@@ -34,7 +32,6 @@ func TestHandoffFirstWindowsGuard(t *testing.T) {
 		{name: "current"},
 		{name: "missing_first", want: handoffMissingWindows},
 		{name: "reversed_order", want: handoffReversedWindows},
-		{name: "bypassed_transaction", want: handoffBypassedDirectory},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			input := string(source)
@@ -55,7 +52,6 @@ func TestHandoffFirstWindowsGuard(t *testing.T) {
 		want      string
 	}{
 		{"leading_empty_directory", "privateDirectory", handoffDirectorySignature, "privateDirectory must start with an if returning ReasonStateIO"},
-		{"leading_empty_transaction", "withPrivateTransaction", handoffTransactionSignature, "withPrivateTransaction must start with an if returning ReasonStateIO"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			input := string(source)
@@ -79,7 +75,7 @@ func TestHandoffFirstWindowsGuard(t *testing.T) {
 			}
 			function.Body.List = function.Body.List[1:]
 			if issue := checkHandoffFirstGuards(mutated); issue != "" {
-				t.Fatalf("removing the leading empty statement must restore both guards: %s", issue)
+				t.Fatalf("removing the leading empty statement must restore the guard: %s", issue)
 			}
 		})
 	}
@@ -113,18 +109,7 @@ func checkHandoffFirstGuards(file *ast.File) string {
 		return "privateDirectory must short-circuit on Windows before checking dir"
 	}
 
-	transaction := firstHandoffGuard(file, "withPrivateTransaction", handoffTransactionSignature)
-	if transaction == nil {
-		return "withPrivateTransaction must start with an if returning ReasonStateIO"
-	}
-	switch handoffGuardSyntax(transaction.Cond) {
-	case `ctx.Err() != nil || filepath.Base(lockName) != lockName || privateDirectory(dir, false) != nil`:
-		return ""
-	case `ctx.Err() != nil || filepath.Base(lockName) != lockName`:
-		return handoffBypassedDirectory
-	default:
-		return "withPrivateTransaction must check context, basename, and dir without creation"
-	}
+	return ""
 }
 
 func handoffRuntimeImport(file *ast.File) bool {
@@ -192,9 +177,6 @@ func mutateHandoffGuard(t *testing.T, source, mutation string) string {
 	}
 
 	name, signature := "privateDirectory", handoffDirectorySignature
-	if mutation == handoffBypassedDirectory {
-		name, signature = "withPrivateTransaction", handoffTransactionSignature
-	}
 	// The intact check above establishes that the first condition is an OR.
 	condition := firstHandoffGuard(file, name, signature).Cond.(*ast.BinaryExpr)
 	leftStart := positions.Position(condition.X.Pos()).Offset
@@ -207,8 +189,6 @@ func mutateHandoffGuard(t *testing.T, source, mutation string) string {
 	case handoffReversedWindows:
 		return source[:leftStart] + source[rightStart:rightEnd] + source[leftEnd:rightStart] +
 			source[leftStart:leftEnd] + source[rightEnd:]
-	case handoffBypassedDirectory:
-		return source[:leftEnd] + source[rightEnd:]
 	default:
 		t.Fatal("unknown handoff guard mutation")
 		return ""

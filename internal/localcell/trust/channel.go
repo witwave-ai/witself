@@ -81,7 +81,7 @@ type ChannelAdapter interface {
 }
 
 // WriteChannelReceipt atomically persists one bounded caller declaration under a
-// private root. Concurrent/interrupted writer fences are never taken over.
+// private installation root in one writer session.
 func WriteChannelReceipt(ctx context.Context, root string, receipt ChannelReceipt) error {
 	if err := validateChannelReceipt(receipt, false); err != nil {
 		return err
@@ -97,36 +97,39 @@ func WriteChannelReceipt(ctx context.Context, root string, receipt ChannelReceip
 	if !channelCleanAbsolute(root) {
 		return ReasonChannelReceiptInvalid
 	}
-	if err := privateDirectory(root, true); err != nil {
+	return withWriterSession(ctx, root, func(s *writerSession) error {
+		return writeChannelReceipt(ctx, s, receipt)
+	})
+}
+
+// The caller has validated the receipt and its paths, as WriteChannelReceipt does.
+func writeChannelReceipt(ctx context.Context, s *writerSession, receipt ChannelReceipt) error {
+	if ctx.Err() != nil {
+		return ReasonStateIO
+	}
+	root := s.root
+	previous, err := ReadChannelReceipt(root)
+	if err != nil {
 		return err
 	}
-	dir := filepath.Join(root, "channel")
-	if err := privateDirectory(dir, true); err != nil {
-		return err
+	if previous.Revision == ^uint64(0) || receipt.Revision != previous.Revision+1 {
+		return ReasonChannelRevision
 	}
-	return withPrivateTransaction(ctx, dir, ".channel-receipt.lock", func() error {
-		previous, err := ReadChannelReceipt(root)
-		if err != nil {
+	// Recheck after taking the fence: a caller cannot commit a declaration
+	// whose ancestor changed into a symlink while it waited to transact.
+	for _, name := range receipt.OwnedPaths {
+		if err := channelNoSymlinks(name); err != nil {
 			return err
 		}
-		if previous.Revision == ^uint64(0) || receipt.Revision != previous.Revision+1 {
-			return ReasonChannelRevision
-		}
-		// Recheck after taking the fence: a caller cannot commit a declaration
-		// whose ancestor changed into a symlink while it waited to transact.
-		for _, name := range receipt.OwnedPaths {
-			if err := channelNoSymlinks(name); err != nil {
-				return err
-			}
-		}
-		return writePrivateJSON(dir, "receipt.json", receipt)
-	})
+	}
+	return s.writeRecord(ctx, filepath.Join(root, "channel"), "receipt.json", receipt)
 }
 
 const undeclaredChannelReceipt = `{"channel":"unmanaged","revision":0}`
 
 // ReadChannelReceipt revalidates private storage on every read. A missing
-// receipt and the exact undeclared record both represent an unmanaged channel.
+// receipt represents an unmanaged channel only outside an installation.
+// A read during replacement can return state_io.
 func ReadChannelReceipt(root string) (ChannelReceipt, error) {
 	if !channelCleanAbsolute(root) {
 		return ChannelReceipt{}, ReasonChannelReceiptInvalid
@@ -134,10 +137,10 @@ func ReadChannelReceipt(root string) (ChannelReceipt, error) {
 	if err := privateDirectory(root, false); err != nil {
 		return ChannelReceipt{}, err
 	}
-	missing := ChannelReceipt{Channel: "unmanaged"}
+
 	dir := filepath.Join(root, "channel")
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return missing, nil
+		return missingChannelReceipt(root)
 	}
 	if err := privateDirectory(dir, false); err != nil {
 		return ChannelReceipt{}, err
@@ -153,17 +156,24 @@ func ReadChannelReceipt(root string) (ChannelReceipt, error) {
 	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return missing, nil
+			return missingChannelReceipt(root)
 		}
 		return ChannelReceipt{}, err
 	}
 	if undeclared {
-		return missing, nil
+		return ChannelReceipt{Channel: "unmanaged"}, nil
 	}
 	if err := validateChannelReceipt(receipt, false); err != nil {
 		return ChannelReceipt{}, err
 	}
 	return receipt, nil
+}
+
+func missingChannelReceipt(root string) (ChannelReceipt, error) {
+	if _, err := os.Lstat(filepath.Join(root, installationMarker)); !errors.Is(err, os.ErrNotExist) {
+		return ChannelReceipt{}, ReasonInstallationInvalid
+	}
+	return ChannelReceipt{Channel: "unmanaged"}, nil
 }
 
 // NewChannelAdapter selects a named observe/preflight adapter. Package adapters

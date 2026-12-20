@@ -83,17 +83,14 @@ func handoffPlatformFixture(t *testing.T) (string, func()) {
 
 	payload := filepath.Join(root, "payload")
 	makeHandoffPlatformPayload(t, root, payload)
+	initial := hostStartFixtureSnapshot(t, root)
 	snapshot := func() (os.FileInfo, os.FileInfo) {
 		t.Helper()
 		rootInfo := handoffPlatformDirectory(t, root)
-		entries, err := os.ReadDir(root)
-		if err != nil || len(entries) != 1 || entries[0].Name() != "payload" || !entries[0].IsDir() {
-			t.Fatal("handoff fixture root must contain only the payload directory")
-		}
+		assertHostStartFixtureUnchanged(t, initial, hostStartFixtureSnapshot(t, root))
 		payloadInfo := handoffPlatformDirectory(t, payload)
-		entries, err = os.ReadDir(payload)
-		if err != nil || len(entries) != 0 {
-			t.Fatal("handoff fixture payload directory must be empty")
+		if runtime.GOOS == "windows" && (len(initial) != 2 || initial["payload"].info == nil) {
+			t.Fatal("unexpected Windows handoff fixture entries")
 		}
 		return rootInfo, payloadInfo
 	}

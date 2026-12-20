@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
 
 func TestHostEntryClosed(t *testing.T) {
@@ -29,6 +30,24 @@ func TestHostEntryClosed(t *testing.T) {
 		t.Fatal("stopped fixture lacks a valid installation-bound descriptor")
 	}
 	lock := filepath.Join(fixture.root, ".service-host.lock")
+	original, err := os.Lstat(lock)
+	if err != nil {
+		t.Fatal("missing stable service host lock")
+	}
+	checkStopped := func(t *testing.T) {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(fixture.root, "service", "lease.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("normal launch created a service lease")
+		}
+		now, err := os.Lstat(lock)
+		if err != nil || !os.SameFile(original, now) || original.Mode() != now.Mode() || !original.ModTime().Equal(now.ModTime()) {
+			t.Fatal("service host lock changed")
+		}
+		guard, err := lockfile.AcquireExisting(t.Context(), fixture.root, ".service-host.lock")
+		if err != nil || guard.Close() != nil {
+			t.Fatal("service host lock unavailable")
+		}
+	}
 	before := fixtureTree(t, fixture.root)
 	for _, row := range []struct {
 		name, runtime string
@@ -40,19 +59,12 @@ func TestHostEntryClosed(t *testing.T) {
 		{"linux_wrong", "hosted", 4, runtimeRequired},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			if _, err := os.Lstat(lock); !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("stopped fixture already has a service host lease")
-			}
+			checkStopped(t)
 			child := startStagedHost(t, fixture.host, row.runtime, nil, fixture.root)
 			ticker := time.NewTicker(5 * time.Millisecond)
 			defer ticker.Stop()
 			for !child.exited() {
-				if _, err := os.Lstat(lock); err == nil {
-					child.stop(t)
-					break
-				} else if !errors.Is(err, os.ErrNotExist) {
-					t.Fatal("could not observe the fixture lease path")
-				}
+				checkStopped(t)
 				select {
 				case <-ticker.C:
 				case <-child.done:
@@ -60,11 +72,7 @@ func TestHostEntryClosed(t *testing.T) {
 					t.Fatal("staged host exceeded the execution bound")
 				}
 			}
-			if _, err := os.Lstat(lock); err == nil {
-				t.Fatal("normal launch created the service host lease")
-			} else if !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("could not check the fixture lease path")
-			}
+			checkStopped(t)
 			assertHostResult(t, child.result(t), row.code, "", row.stderr)
 			assertNoHostRecords(t, fixture.root)
 			assertFixtureTree(t, fixture.root, before)

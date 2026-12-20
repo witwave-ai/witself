@@ -36,6 +36,7 @@ func payloadInput(t *testing.T) payloadFixtureInput {
 	if os.Chmod(root, 0700) != nil {
 		t.Fatal("fixture root privacy setup failed")
 	}
+	createTestInstallation(t, root)
 	t.Cleanup(func() {
 		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 			if err == nil && entry.IsDir() {
@@ -275,26 +276,22 @@ func TestStageGenerationOwnershipAndWriterFence(t *testing.T) {
 		if err := WriteChannelReceipt(context.Background(), f.root, receipt); err != nil {
 			t.Fatalf("fixture receipt: %s", reasonOf(err))
 		}
+		before := hostStartFixtureSnapshot(t, f.root)
 		if _, err := StageGeneration(context.Background(), f.v, f.state, f.set, f.components, f.archives, f.root); err != ReasonOwnershipOverlap {
 			t.Fatal("package ownership overlap staged")
 		}
-		if _, err := os.Lstat(filepath.Join(f.root, "payload")); !os.IsNotExist(err) {
-			t.Fatal("ownership refusal created payload directory")
-		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, f.root))
 	})
 	t.Run("writer_fence", func(t *testing.T) {
 		f := payloadInput(t)
 		dir := filepath.Join(f.root, "payload")
-		if os.Mkdir(dir, 0700) != nil || os.WriteFile(filepath.Join(dir, ".handoff.lock"), nil, 0600) != nil {
-			t.Fatal("fixture fence setup failed")
-		}
-		if _, err := StageGeneration(context.Background(), f.v, f.state, f.set, f.components, f.archives, f.root); err != ReasonStateIO {
+		release := holdTestLock(t, filepath.Join(dir, ".handoff.lock"))
+		defer release()
+		before := hostStartFixtureSnapshot(t, f.root)
+		if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root); err != ReasonInstallationBusy {
 			t.Fatal("staging ignored handoff writer fence")
 		}
-		entries, err := os.ReadDir(dir)
-		if err != nil || len(entries) != 1 || entries[0].Name() != ".handoff.lock" {
-			t.Fatal("staging disturbed existing writer fence")
-		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, f.root))
 	})
 }
 
@@ -309,7 +306,7 @@ func TestStageGenerationReconcilesInterruptedActivation(t *testing.T) {
 		t.Fatal("fixture journal read failed")
 	}
 	j.Generations[first.Name] = HandoffRecord{State: "activating"}
-	if err := saveHandoff(f.root, &j); err != nil {
+	if err := fixtureSaveHandoff(t, f.root, &j); err != nil {
 		t.Fatal("fixture intent write failed")
 	}
 	if _, err := StageGeneration(context.Background(), f.v, f.state, f.set, f.components, f.archives, f.root); err != ReasonGenerationExists {
@@ -328,6 +325,7 @@ func TestStageGenerationRefusesPGDATAAndDescendants(t *testing.T) {
 			if os.WriteFile(filepath.Join(f.root, "PG_VERSION"), []byte("16\n"), 0600) != nil {
 				t.Fatal("fixture PGDATA marker")
 			}
+			before := hostStartFixtureSnapshot(t, f.root)
 			root := f.root
 			if child {
 				root = filepath.Join(root, "nested")
@@ -335,9 +333,7 @@ func TestStageGenerationRefusesPGDATAAndDescendants(t *testing.T) {
 			if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, root); err != ReasonOwnershipOverlap {
 				t.Fatal("generation staged within PGDATA")
 			}
-			if _, err := os.Lstat(filepath.Join(root, "payload")); !os.IsNotExist(err) {
-				t.Fatal("PGDATA refusal created payload")
-			}
+			assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, f.root))
 		})
 	}
 }
@@ -353,7 +349,7 @@ func TestStageGenerationDoesNotReuseRetiredIdentity(t *testing.T) {
 		t.Fatal("fixture journal read failed")
 	}
 	j.Generations[g.Name] = HandoffRecord{State: "retired"}
-	if err := saveHandoff(f.root, &j); err != nil {
+	if err := fixtureSaveHandoff(t, f.root, &j); err != nil {
 		t.Fatal("fixture retirement record failed")
 	}
 	dir := filepath.Join(f.root, "payload", g.Name)

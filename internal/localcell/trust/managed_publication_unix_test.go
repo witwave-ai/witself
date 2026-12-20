@@ -593,7 +593,7 @@ func TestManagedPublicationCapacity(t *testing.T) {
 		managedTestOK(t, err)
 		journalIdentity := managedTestStat(t, journal)
 		lock := filepath.Join(payload, ".handoff.lock")
-		managedTestMissing(t, lock)
+		managedTestStat(t, lock)
 		const lockBody = "stable capacity lock\n"
 		managedTestWrite(t, lock, lockBody)
 		lockIdentity := managedTestFile(t, lock, lockBody, nil)
@@ -663,7 +663,7 @@ func TestManagedPublicationCapacity(t *testing.T) {
 		if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root); err != ReasonGenerationExists {
 			t.Fatal("normal staging did not refuse the old partial generation")
 		}
-		if err := extractGeneration(t.Context(), f.root, g, nil); err != ReasonGenerationExists {
+		if err := fixtureExtractGeneration(t.Context(), t, f.root, g, nil); err != ReasonGenerationExists {
 			t.Fatal("exclusive generation creation did not refuse the old partial generation")
 		}
 		managedTestFile(t, pending, managedTestAbandoned, pendingIdentity)
@@ -676,7 +676,7 @@ func TestManagedPublicationCapacity(t *testing.T) {
 	t.Run("ordinary-generation-error-cleans-owned-tree", func(t *testing.T) {
 		root := managedTestRoot(t)
 		payload := filepath.Join(root, "payload")
-		managedTestOK(t, os.Mkdir(payload, 0700))
+		createTestInstallation(t, root)
 		evidence := filepath.Join(payload, ".handoff.lock")
 		managedTestWrite(t, evidence, "stable evidence\n")
 		identity := managedTestStat(t, evidence)
@@ -689,7 +689,7 @@ func TestManagedPublicationCapacity(t *testing.T) {
 			managedTestOK(t, os.Mkdir(filepath.Join(dir, "generation.json"), 0700))
 			observed = true
 		}}
-		if err := extractGeneration(ctx, root, Generation{Name: managedTestGeneration}, nil); err != ReasonStateIO || !observed {
+		if err := fixtureExtractGeneration(ctx, t, root, Generation{Name: managedTestGeneration}, nil); err != ReasonStateIO || !observed {
 			t.Fatal("ordinary generation write did not report the induced filesystem refusal")
 		}
 		managedTestMissing(t, dir)
@@ -735,11 +735,11 @@ func testManagedStageHandoffFailure(t *testing.T, visible bool) {
 		}))
 	})
 	payload := filepath.Join(root, "payload")
-	managedTestOK(t, os.Mkdir(payload, 0700))
+	createTestInstallation(t, root)
 	journal := filepath.Join(payload, "handoff.json")
 	want := error(ReasonStateInvalid)
 	if visible {
-		managedTestOK(t, saveHandoff(root, &HandoffJournal{
+		managedTestOK(t, fixtureSaveHandoff(t, root, &HandoffJournal{
 			Version: 1, Generations: map[string]HandoffRecord{g.Name: {State: "staged"}},
 		}))
 		want = ReasonHandoffTransition
@@ -757,7 +757,7 @@ func testManagedStageHandoffFailure(t *testing.T, visible bool) {
 	} else if err != want {
 		t.Fatal("journal fixture was not unreadable")
 	}
-	if err := extractGeneration(t.Context(), root, g, f.archives); err != want {
+	if err := fixtureExtractGeneration(t.Context(), t, root, g, f.archives); err != want {
 		t.Fatalf("unexpected staging error: %v", err)
 	}
 	managedTestOK(t, RecheckGeneration(root, g))
@@ -770,4 +770,9 @@ func testManagedStageHandoffFailure(t *testing.T, visible bool) {
 	} else if err != want {
 		t.Fatal("uncertain journal witness changed")
 	}
+}
+
+func fixtureExtractGeneration(ctx context.Context, t *testing.T, root string, g Generation, archives map[string]string) error {
+	t.Helper()
+	return withWriterSession(t.Context(), root, func(s *writerSession) error { return extractGeneration(ctx, s, g, archives) })
 }

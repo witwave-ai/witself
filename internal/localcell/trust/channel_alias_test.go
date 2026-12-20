@@ -81,23 +81,24 @@ func TestChannelDirectoryAliasRefusesMissingSuffix(t *testing.T) {
 
 func TestStageGenerationCaseAliasOwnership(t *testing.T) {
 	f := payloadInput(t)
-	root := filepath.Join(f.root, "data")
+	parent := channelTestRoot(t)
+	root := filepath.Join(parent, "data")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal("create staging alias fixture")
 	}
-	alias := filepath.Join(f.root, "DATA")
+	createTestInstallation(t, root)
+	alias := filepath.Join(parent, "DATA")
 	requireChannelAlias(t, root, alias)
 	receipt := channelTestReceipt(root, "shell")
 	receipt.OwnedPaths = []string{filepath.Join(alias, "sub", "new-file")}
 	if err := WriteChannelReceipt(t.Context(), root, receipt); err != nil {
 		t.Fatal("write staging alias declaration")
 	}
+	before := hostStartFixtureSnapshot(t, root)
 	if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, root); !errors.Is(err, ReasonOwnershipOverlap) {
 		t.Fatal("package-owned alias allowed staging")
 	}
-	if _, err := os.Lstat(filepath.Join(root, "payload")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("ownership refusal created payload directory")
-	}
+	assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, root))
 }
 
 func TestChannelLifecyclePreflightUsesAliasAncestry(t *testing.T) {

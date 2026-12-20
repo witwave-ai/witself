@@ -1,13 +1,52 @@
 package trust
 
+import "context"
+
+const installationMarker = ".witself-installation.json"
+
 // Installation failures distinguish contention and the two sides of publication.
+//
+// ReasonInstallationManaged means a standalone writer targeted a directory
+// at or below an installation, where writes require an installation session.
 //
 // ReasonInstallationIncomplete means that this call did not finish. Another
 // creator may have taken over a root that was still empty, so the result gives
 // no right to remove the directory.
 const (
+	ReasonInstallationManaged     Reason = "installation_managed"
 	ReasonInstallationInvalid     Reason = "installation_invalid"
 	ReasonInstallationBusy        Reason = "installation_busy"
 	ReasonInstallationIncomplete  Reason = "installation_incomplete"
 	ReasonInstallationUnconfirmed Reason = "installation_unconfirmed"
 )
+
+func withWriterSession(ctx context.Context, root string, work func(*writerSession) error) (result error) {
+	if err := privateDirectory(root, false); err != nil {
+		return err
+	}
+	session, err := openWriterSession(ctx, root)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := session.close(); result == nil {
+			result = err
+		}
+	}()
+	return work(session)
+}
+
+// Losing the installation also disallows deferred cleanup. Cancellation is
+// handled by the operation, independently of the ownership checks.
+// Remember the first refusal even if the original root returns. A partially
+// built generation then stays in place and blocks later staging.
+func (s *writerSession) before(ctx context.Context, step string) error {
+	if s.failed != nil {
+		return s.failed
+	}
+	if s.observe != nil {
+		s.observe(step)
+	}
+	s.failed = s.revalidate(context.WithoutCancel(ctx))
+	return s.failed
+}

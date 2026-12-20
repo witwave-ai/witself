@@ -41,7 +41,7 @@ func TestHandoffInterruptedActivationReconcilesOrFaults(t *testing.T) {
 			if err != nil {
 				t.Fatal("fixture journal")
 			}
-			if handoffTransition(&j, g.Name, "activating") != nil || saveHandoff(root, &j) != nil {
+			if handoffTransition(&j, g.Name, "activating") != nil || fixtureSaveHandoff(t, root, &j) != nil {
 				t.Fatal("fixture intent")
 			}
 			if tamper && os.WriteFile(filepath.Join(root, "payload", g.Name, filepath.FromSlash(g.Host)), []byte("evil"), 0755) != nil {
@@ -99,7 +99,7 @@ func TestRetireActivatedDescriptorAndProcessReferences(t *testing.T) {
 		t.Fatal("superseded generation removed automatically")
 	}
 	noProcess := func(context.Context, string) (bool, error) { return false, nil }
-	if err := retireGeneration(t.Context(), root, next.Name, noProcess); err != ReasonGenerationReferenced {
+	if err := fixtureRetire(t.Context(), root, next.Name, noProcess); err != ReasonGenerationReferenced {
 		t.Fatal("active retirement not refused")
 	}
 	dir := filepath.Join(root, "service")
@@ -110,19 +110,19 @@ func TestRetireActivatedDescriptorAndProcessReferences(t *testing.T) {
 	if writePrivateJSON(dir, "descriptor.json", d) != nil {
 		t.Fatal("fixture descriptor")
 	}
-	if err := retireGeneration(t.Context(), root, first.Name, noProcess); err != ReasonGenerationReferenced {
+	if err := fixtureRetire(t.Context(), root, first.Name, noProcess); err != ReasonGenerationReferenced {
 		t.Fatal("descriptor reference not refused")
 	}
 	if os.Remove(filepath.Join(dir, "descriptor.json")) != nil {
 		t.Fatal("fixture descriptor removal")
 	}
-	if err := retireGeneration(t.Context(), root, first.Name, func(context.Context, string) (bool, error) { return true, nil }); err != ReasonGenerationReferenced {
+	if err := fixtureRetire(t.Context(), root, first.Name, func(context.Context, string) (bool, error) { return true, nil }); err != ReasonGenerationReferenced {
 		t.Fatal("process reference not refused")
 	}
-	if err := retireGeneration(t.Context(), root, first.Name, func(context.Context, string) (bool, error) { return false, ReasonProcessObservationUnavailable }); err != ReasonProcessObservationUnavailable {
+	if err := fixtureRetire(t.Context(), root, first.Name, func(context.Context, string) (bool, error) { return false, ReasonProcessObservationUnavailable }); err != ReasonProcessObservationUnavailable {
 		t.Fatal("unknown process visibility allowed retirement")
 	}
-	if err := retireGeneration(t.Context(), root, first.Name, noProcess); err != nil {
+	if err := fixtureRetire(t.Context(), root, first.Name, noProcess); err != nil {
 		t.Fatal("unreferenced superseded retirement failed")
 	}
 	j, err = loadHandoff(root)
@@ -179,17 +179,17 @@ func TestRetireResumesCommittedCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture handoff")
 	}
-	if handoffTransition(&j, first.Name, "retired") != nil || saveHandoff(root, &j) != nil {
+	if handoffTransition(&j, first.Name, "retired") != nil || fixtureSaveHandoff(t, root, &j) != nil {
 		t.Fatal("fixture retirement intent")
 	}
 	if os.Chmod(filepath.Join(root, "payload", first.Name), 0700) != nil {
 		t.Fatal("fixture interrupted cleanup")
 	}
 	noProcess := func(context.Context, string) (bool, error) { return false, nil }
-	if err := retireGeneration(t.Context(), root, first.Name, noProcess); err != nil {
+	if err := fixtureRetire(t.Context(), root, first.Name, noProcess); err != nil {
 		t.Fatal("committed cleanup did not resume")
 	}
-	if err := retireGeneration(t.Context(), root, first.Name, noProcess); err != nil {
+	if err := fixtureRetire(t.Context(), root, first.Name, noProcess); err != nil {
 		t.Fatal("completed cleanup not idempotent")
 	}
 	if _, err := LoadGeneration(root, next.Name); err != nil {
@@ -214,7 +214,7 @@ func TestHandoffRefusesAmbiguousIntents(t *testing.T) {
 	}
 	j.Generations[first.Name] = HandoffRecord{State: "activating"}
 	j.Generations[second.Name] = HandoffRecord{State: "activating"}
-	if saveHandoff(f.root, &j) != nil {
+	if fixtureSaveHandoff(t, f.root, &j) != nil {
 		t.Fatal("fixture ambiguous intent")
 	}
 	if _, err := InspectHandoff(t.Context(), f.root); err != ReasonStateInvalid {
@@ -244,7 +244,7 @@ func TestHandoffRechecksOwnershipAndRetirementIdentity(t *testing.T) {
 				}
 			}
 			called := false
-			err := retireGeneration(t.Context(), root, first.Name, func(context.Context, string) (bool, error) { called = true; return false, nil })
+			err := fixtureRetire(t.Context(), root, first.Name, func(context.Context, string) (bool, error) { called = true; return false, nil })
 			if err != want || called {
 				t.Fatal("retirement failed to fence ownership or original executable identity before process observation")
 			}

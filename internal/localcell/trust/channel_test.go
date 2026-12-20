@@ -149,7 +149,7 @@ func TestChannelReceiptUndeclared(t *testing.T) {
 
 	t.Run("first", func(t *testing.T) {
 		root := channelTestRoot(t)
-		putReceipt(t, root, fixture)
+		createTestInstallation(t, root)
 		ctx := context.Background()
 		first := channelTestReceipt(root, "shell")
 		jump := first
@@ -182,6 +182,7 @@ func TestChannelReceiptUndeclared(t *testing.T) {
 
 	t.Run("declared", func(t *testing.T) {
 		root := channelTestRoot(t)
+		createTestInstallation(t, root)
 		want := channelTestReceipt(root, "unmanaged")
 		if err := WriteChannelReceipt(context.Background(), root, want); err != nil {
 			t.Fatal("ordinary unmanaged declaration did not publish")
@@ -197,6 +198,7 @@ func TestChannelReceiptUndeclared(t *testing.T) {
 func TestChannelReceiptRoundTripAndRevisionFence(t *testing.T) {
 	channelSkipWindowsPersistence(t)
 	root := channelTestRoot(t)
+	createTestInstallation(t, root)
 	receipt := channelTestReceipt(root, "shell")
 	missing, err := ReadChannelReceipt(root)
 	if err != nil || missing.Channel != "unmanaged" || missing.Revision != 0 {
@@ -229,21 +231,18 @@ func TestChannelReceiptRoundTripAndRevisionFence(t *testing.T) {
 func TestChannelReceiptWriterFenceAndConcurrentRevision(t *testing.T) {
 	channelSkipWindowsPersistence(t)
 	root := channelTestRoot(t)
+	createTestInstallation(t, root)
 	receipt := channelTestReceipt(root, "shell")
 	if err := WriteChannelReceipt(context.Background(), root, receipt); err != nil {
 		t.Fatal("initial receipt write failed")
 	}
 	lock := filepath.Join(root, "channel", ".channel-receipt.lock")
-	if err := os.WriteFile(lock, nil, 0600); err != nil {
-		t.Fatal("fixture lock creation failed")
-	}
+	release := holdTestLock(t, lock)
 	receipt.Revision = 2
-	if err := WriteChannelReceipt(context.Background(), root, receipt); err == nil {
+	if err := WriteChannelReceipt(t.Context(), root, receipt); err != ReasonInstallationBusy {
 		t.Fatal("interrupted writer fence was ignored")
 	}
-	if err := os.Remove(lock); err != nil {
-		t.Fatal("fixture fence removal failed")
-	}
+	release()
 	const writers = 8
 	results := make(chan error, writers)
 	var wg sync.WaitGroup
@@ -308,6 +307,7 @@ func TestChannelReceiptReadRevalidatesPrivacyAndSymlinks(t *testing.T) {
 	for _, name := range []string{"root_mode", "directory_mode", "directory_readonly", "file_mode", "directory_symlink", "file_symlink", "malformed"} {
 		t.Run(name, func(t *testing.T) {
 			root := channelTestRoot(t)
+			createTestInstallation(t, root)
 			if err := WriteChannelReceipt(context.Background(), root, channelTestReceipt(root, "shell")); err != nil {
 				t.Fatal("initial receipt write failed")
 			}
@@ -443,6 +443,7 @@ func TestChannelOwnershipGuardAllowsMissingAndRefusesOverlap(t *testing.T) {
 	if err := checkPayloadOwnership(root); err != nil {
 		t.Fatal("missing receipt prevented private lifecycle staging")
 	}
+	createTestInstallation(t, root)
 	receipt := channelTestReceipt(root, "homebrew")
 	receipt.OwnedPaths = []string{filepath.Join(root, "payload", "host")}
 	if err := WriteChannelReceipt(context.Background(), root, receipt); err != nil {
@@ -471,6 +472,7 @@ func TestChannelReceiptDoesNotInferOwnedPaths(t *testing.T) {
 	for _, channel := range []string{"shell", "homebrew"} {
 		t.Run(channel, func(t *testing.T) {
 			root := channelTestRoot(t)
+			createTestInstallation(t, root)
 			ambient := channelTestRoot(t)
 			pathDir := filepath.Join(ambient, "path-bin")
 			cellarDir := filepath.Join(ambient, "Cellar", "witself", "v1", "bin")

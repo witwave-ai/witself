@@ -366,6 +366,7 @@ func TestWriterSessionReasons(t *testing.T) {
 	for reason, want := range map[Reason]string{
 		ReasonInstallationInvalid: "installation_invalid", ReasonInstallationBusy: "installation_busy",
 		ReasonInstallationIncomplete: "installation_incomplete", ReasonInstallationUnconfirmed: "installation_unconfirmed",
+		ReasonInstallationManaged: "installation_managed",
 	} {
 		if reason.Error() != want {
 			t.Error("unexpected installation reason")
@@ -377,6 +378,47 @@ func TestWriterSessionReasons(t *testing.T) {
 	})
 	if err != ReasonInstallationInvalid || s != nil {
 		t.Fatal("unsafe release was reported as contention")
+	}
+}
+
+// A record whose last link just disappeared is a sign of a busy writer only
+// until this session holds the locks.
+func TestWriterSessionReplacedRecord(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		unlinked bool // While the locks are held; before that it is the reverse.
+		want     error
+	}{
+		{"before_locks", false, nil},
+		{"under_locks", true, ReasonInstallationInvalid},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := installedRoot(t)
+			record := filepath.Join(root, installationRecordNames()[0])
+			locked := false
+			s, err := openWriterSessionLooking(t.Context(), root, func(path string) (os.FileInfo, error) {
+				info, err := os.Lstat(path)
+				if err != nil || path != record || locked != row.unlinked {
+					return info, err
+				}
+				return linkedInstallationInfo{info, 0}, nil
+			}, func(ctx context.Context, root string) (*sessionFences, error) {
+				locked = true
+				return acquireSessionFences(ctx, root)
+			})
+			if !locked {
+				t.Fatal("a replaced record was judged before the attempt to lock")
+			}
+			if row.want == nil {
+				if err != nil {
+					t.Fatalf("a sound installation was refused: %s", reasonOf(err))
+				}
+				requireInstallationPublishFixture(t, s.close())
+			} else if s != nil || err != row.want {
+				t.Fatal("an unlinked record was accepted under the locks")
+			}
+			requireAvailableSessionFences(t, root, "")
+		})
 	}
 }
 

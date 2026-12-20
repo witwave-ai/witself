@@ -2,14 +2,29 @@
 
 package trust
 
-import "context"
+import (
+	"context"
+	"runtime"
+)
 
 // CreateInstallation refuses platforms without installation support.
 func CreateInstallation(context.Context, string, string) error {
 	return ReasonInstallationInvalid
 }
 
-type writerSession struct{}
+type writerSession struct {
+	root    string
+	failed  error
+	observe func(string)
+}
+
+func readInstallation(root string, _ func() error) error {
+	// Windows always refuses the directory check before installation lookup.
+	if runtime.GOOS == "windows" {
+		return privateDirectory(root, false)
+	}
+	return ReasonInstallationInvalid
+}
 
 func openWriterSession(context.Context, string) (*writerSession, error) {
 	return nil, ReasonInstallationInvalid

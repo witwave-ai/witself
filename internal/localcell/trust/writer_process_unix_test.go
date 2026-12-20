@@ -1,0 +1,406 @@
+//go:build linux || darwin
+
+package trust
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func runWriterPeer(t *testing.T, root, action, cut string) {
+	t.Helper()
+	ready := func() {
+		if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
+			t.Fatal("peer signal failed")
+		}
+	}
+	pause := func() {
+		ready()
+		var b [1]byte
+		if _, err := io.ReadFull(os.Stdin, b[:]); err != nil {
+			t.Fatal("peer interrupted")
+		}
+	}
+	if action == "host" {
+		defer holdTestLock(t, filepath.Join(root, ".service-host.lock"))()
+		pause()
+		return
+	}
+	err := withWriterSession(t.Context(), root, func(s *writerSession) error {
+		switch action {
+		case "session":
+			pause()
+			return nil
+		case "replace":
+			stop := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(io.Discard, os.Stdin)
+				close(stop)
+			}()
+			journal, err := loadHandoff(root)
+			if err != nil {
+				return err
+			}
+			state := sessionState{t.Context(), s}
+			receipt := channelTestReceipt(root, "shell")
+			for {
+				select {
+				case <-stop:
+					return nil
+				default:
+				}
+				if err := saveHandoff(t.Context(), s, &journal); err != nil {
+					return err
+				}
+				if err := state.Update(func(*StateSnapshot) error { return nil }); err != nil {
+					return err
+				}
+				if err := writeChannelReceipt(t.Context(), s, receipt); err != nil {
+					return err
+				}
+				if receipt.Revision == 1 {
+					ready()
+				}
+				receipt.Revision++
+			}
+		}
+		f := payloadInput(t)
+		f.root = root
+		snapshot, err := f.state.Load()
+		requireInstallationPublishFixture(t, err)
+		op := writerOperation{f, stagePlatformReady(t, f, snapshot), action}
+		pos := 0
+		s.observe = func(step string) {
+			if fmt.Sprintf("%02d-%s", pos, step) == cut {
+				pause()
+			}
+			pos++
+		}
+		if action == "journal" {
+			j, err := loadHandoff(root)
+			if err != nil {
+				return err
+			}
+			return saveHandoff(t.Context(), s, &j)
+		}
+		return op.run(t.Context(), t, s)
+	})
+	requireInstallationPublishFixture(t, err)
+}
+
+// The pipe pins the child at an actual operation boundary until the parent
+// either releases it or witnesses a signal exit. No sleeps select a cut.
+func startWriterPeer(t *testing.T, root, action, cut string) func(bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	executable, err := os.Executable()
+	requireInstallationPublishFixture(t, err)
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestInstallationWriterProcesses$", "--", root, action, cut)
+	home := t.TempDir()
+	cmd.Env = []string{"HOME=" + home, "TMPDIR=" + home, "WITSELF_HOME=" + t.TempDir(), "DSH_HOME=" + t.TempDir()}
+	input, err := cmd.StdinPipe()
+	requireInstallationPublishFixture(t, err)
+	output, err := cmd.StdoutPipe()
+	requireInstallationPublishFixture(t, err)
+	requireInstallationPublishFixture(t, cmd.Start())
+	joined := false
+	t.Cleanup(func() {
+		if !joined {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	line, err := bufio.NewReader(output).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		t.Fatal("peer did not reach requested writer step")
+	}
+	return func(kill bool) {
+		t.Helper()
+		if kill {
+			requireInstallationPublishFixture(t, cmd.Process.Kill())
+		} else if action == "replace" {
+			requireInstallationPublishFixture(t, input.Close())
+		} else {
+			_, err := input.Write([]byte{1})
+			requireInstallationPublishFixture(t, err)
+		}
+		err := cmd.Wait()
+		joined = true
+		if ctx.Err() != nil {
+			t.Fatal("peer deadline exceeded")
+		}
+		if !kill {
+			requireInstallationPublishFixture(t, err)
+			return
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatal("writer did not die by SIGKILL")
+		}
+	}
+}
+
+func TestInstallationWriterProcesses(t *testing.T) {
+	if len(os.Args) == 6 && os.Args[2] == "--" {
+		runWriterPeer(t, os.Args[3], os.Args[4], os.Args[5])
+		return
+	}
+	f := payloadInput(t)
+	for _, action := range []string{"session", "host"} {
+		t.Run(action, func(t *testing.T) {
+			root := installedRoot(t)
+			before := installationSnapshot(t, root)
+			finish := startWriterPeer(t, root, action, "")
+			requireWritersRefused(t.Context(), t, f, root, root, ReasonInstallationBusy)
+			finish(true)
+			requireWriterRoundTrip(t, root)
+			requireUnchangedInstallation(t, root, before)
+		})
+	}
+	t.Run("during-replacement", func(t *testing.T) {
+		root, g, _ := payloadFixture(t)
+		finish := startWriterPeer(t, root, "replace", "")
+		// The receipt advances only after both other records are replaced.
+		revision := func() uint64 {
+			b, err := os.ReadFile(filepath.Join(root, "channel", "receipt.json"))
+			var r ChannelReceipt
+			if err != nil || json.Unmarshal(b, &r) != nil || r.Revision == 0 {
+				t.Fatal("peer left an incomplete receipt")
+			}
+			return r.Revision
+		}
+		initial := revision()
+		deadline := time.Now().Add(time.Minute)
+		for {
+			if _, err := InspectHandoff(t.Context(), root); err != ReasonInstallationBusy {
+				t.Fatalf("writer replacing records returned %s", reasonOf(err))
+			}
+			if revision() > initial {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("peer made no progress replacing records")
+			}
+		}
+		initial = revision()
+		for reads := 1; ; reads++ {
+			if got, err := ReadInstallationTrust(root); err != nil || !reflect.DeepEqual(got, g.Trust) {
+				t.Fatalf("trust read during replacement lost committed state (%s)", reasonOf(err))
+			}
+			if reads >= 32 && revision() > initial {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("peer made no progress during trust reads")
+			}
+		}
+		finish(false)
+		requireWriterRoundTrip(t, root)
+	})
+	t.Run("stage-and-receipt", func(t *testing.T) {
+		root := installedRoot(t)
+		finish := startWriterPeer(t, root, "receipt", "01-rename receipt.json")
+		before := installationSnapshot(t, root)
+		if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, root); err != ReasonInstallationBusy {
+			t.Fatal("stage ran during receipt commit")
+		}
+		requireUnchangedInstallation(t, root, before)
+		finish(false)
+		if r, err := ReadChannelReceipt(root); err != nil || r.Revision != 1 {
+			t.Fatal("winning writer did not publish")
+		}
+		if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, root); err != ReasonOwnershipOverlap {
+			t.Fatal("next stage missed winning declaration")
+		}
+		if got, err := ReadInstallationTrust(root); err != nil || !reflect.DeepEqual(got, emptyState()) {
+			t.Fatal("refused staging advanced authority")
+		}
+	})
+}
+
+func TestInstallationWriterKill(t *testing.T) {
+	t.Run("activate-again", func(t *testing.T) {
+		op := newWriterOperation(t, "activate")
+		root, name := op.input.root, op.generation.Name
+		finish := startWriterPeer(t, root, "activate", "05-published handoff.json")
+		finish(true)
+		j, err := loadHandoff(root)
+		if err != nil || j.Generations[name].State != "activating" {
+			t.Fatal("kill missed durable activation intent")
+		}
+		payload, receipt, err := Activate(t.Context(), root, name, op.input.clock)
+		if err != nil || payload.Generation != name || receipt.Generation != name {
+			t.Fatalf("activation did not recover its own intent (%s)", reasonOf(err))
+		}
+		j, err = loadHandoff(root)
+		if err != nil || j.Generations[name].State != "activated" || !reflect.DeepEqual(j.Generations[name].Receipt, &receipt) {
+			t.Fatal("repeated activation did not commit its receipt")
+		}
+	})
+	for _, action := range []string{"stage", "activate", "reconcile", "retire", "receipt"} {
+		steps := expectedWriterSteps(action)
+		for i, step := range steps {
+			record := strings.HasPrefix(step, "rename ") || strings.HasPrefix(step, "published ")
+			extracting := action == "stage" && (step == "chmod component postgresql" || step == "temporary handoff.json")
+			removing := action == "retire" && step == "remove generation"
+			if !record && !extracting && !removing {
+				continue
+			}
+			cut := fmt.Sprintf("%02d-%s", i, step)
+			t.Run(action+"/"+cut, func(t *testing.T) {
+				op := newWriterOperation(t, action)
+				root := op.input.root
+				old, err := loadHandoff(root)
+				requireInstallationPublishFixture(t, err)
+				trust, err := ReadInstallationTrust(root)
+				requireInstallationPublishFixture(t, err)
+				stop := startWriterPeer(t, root, action, cut)
+				before := installationSnapshot(t, root)
+				stop(true)
+				requireWriterRoundTrip(t, root)
+				requireUnchangedInstallation(t, root, before)
+				committed := steps[:i+1]
+				if action == "stage" && slices.Contains(committed, "published trust-state.json") {
+					trust = op.generation.Trust
+				}
+				state, err := ReadInstallationTrust(root)
+				if err != nil || !reflect.DeepEqual(state, trust) {
+					t.Fatal("interruption tore or advanced trust state")
+				}
+				checkInterruptedJournal(t, op, old, committed)
+				if action == "receipt" {
+					receipt, err := ReadChannelReceipt(root)
+					want := ChannelReceipt{Channel: "unmanaged"}
+					if strings.HasPrefix(step, "published ") {
+						want = channelTestReceipt(root, "shell")
+					}
+					if err != nil || !reflect.DeepEqual(receipt, want) {
+						t.Fatal("interrupted declaration was neither intact state")
+					}
+				}
+				if action == "stage" {
+					checkInterruptedStage(t, op, committed)
+				}
+				if action == "activate" && step == "rename handoff.json" {
+					// The interrupted intent leaves a journal temporary file but neither
+					// candidate below has a generation of its own yet.
+					for _, sequence := range []uint64{2, 3} {
+						next := payloadNext(t, op.input, sequence)
+						if _, err := StageGeneration(t.Context(), next.v, next.state, next.set, next.components, next.archives, root); err != ReasonGenerationInvalid {
+							t.Fatal("journal remnant did not block fresh staging")
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func checkInterruptedJournal(t *testing.T, op writerOperation, want HandoffJournal, steps []string) {
+	t.Helper()
+	root, name := op.input.root, op.generation.Name
+	got, err := loadHandoff(root)
+	requireInstallationPublishFixture(t, err)
+	for _, step := range steps {
+		if step != "published handoff.json" {
+			continue
+		}
+		want.Revision++
+		switch op.action {
+		case "stage":
+			want.Generations[name] = HandoffRecord{State: "staged"}
+		case "retire":
+			requireInstallationPublishFixture(t, handoffTransition(&want, name, "retired"))
+		case "activate", "reconcile":
+			if want.Generations[name].State == "staged" {
+				requireInstallationPublishFixture(t, handoffTransition(&want, name, "activating"))
+				continue
+			}
+			host := filepath.Join(root, "payload", name, op.generation.Host)
+			identity, err := readHostIdentity(host)
+			requireInstallationPublishFixture(t, err)
+			when := op.input.clock.Now
+			if op.action == "reconcile" {
+				receipt := got.Generations[name].Receipt
+				if receipt == nil || receipt.ActivatedAt.IsZero() {
+					t.Fatal("interrupted reconciliation lost receipt time")
+				}
+				when = receipt.ActivatedAt
+			}
+			want.Generations[name] = HandoffRecord{State: "activated", Receipt: &ActivationReceipt{Version: 1, Generation: name, Host: host, Identity: identity, ActivatedAt: when}}
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("interruption left an unexpected journal")
+	}
+	recovered, err := InspectHandoff(t.Context(), root)
+	requireInstallationPublishFixture(t, err)
+	if want.Generations[name].State == "activating" {
+		if recovered.Generations[name].State != "activated" {
+			t.Fatal("interrupted activation not recovered")
+		}
+	} else if !reflect.DeepEqual(got, recovered) {
+		t.Fatal("recovery changed unrelated journal")
+	}
+	if op.action == "retire" {
+		requireInstallationPublishFixture(t, fixtureRetire(t.Context(), root, name, noGenerationProcess))
+		if _, err := os.Lstat(filepath.Join(root, "payload", name)); !os.IsNotExist(err) {
+			t.Fatal("retirement did not recover removal")
+		}
+	}
+}
+
+func checkInterruptedStage(t *testing.T, op writerOperation, steps []string) {
+	t.Helper()
+	f := op.input
+	var same, other error
+	if slices.Contains(steps, "mkdir generation") {
+		same = ReasonGenerationExists
+	}
+	if same != nil && !slices.Contains(steps, "seal generation") || steps[len(steps)-1] == "rename handoff.json" {
+		other = ReasonGenerationInvalid
+	}
+	if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root); err != same {
+		t.Fatalf("same set after interruption returned %s", reasonOf(err))
+	}
+	next := payloadNext(t, f, 2)
+	if _, err := StageGeneration(t.Context(), next.v, next.state, next.set, next.components, next.archives, f.root); err != other {
+		t.Fatalf("other set after interruption returned %s", reasonOf(err))
+	}
+}
+
+// Isolate a journal temporary file from any generation of the same name.
+func TestInstallationWriterJournalRemnant(t *testing.T) {
+	f := payloadInput(t)
+	finish := startWriterPeer(t, f.root, "journal", "01-rename handoff.json")
+	finish(true)
+	requireWriterRoundTrip(t, f.root)
+	payload := filepath.Join(f.root, "payload")
+	files := installationSnapshot(t, payload)
+	if len(files) != 4 {
+		t.Fatal("journal cut did not leave exactly one extra file")
+	}
+	for i := range 2 {
+		if i == 1 {
+			f = payloadNext(t, f, 2)
+		}
+		if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root); err != ReasonGenerationInvalid {
+			t.Fatal("pending journal admitted staging")
+		}
+		requireUnchangedInstallation(t, payload, files)
+	}
+}
