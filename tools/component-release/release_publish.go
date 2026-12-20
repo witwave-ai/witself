@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 type publisher struct {
 	beforeLink    func(destination string)
 	removeScratch func(string) error
+	write         func(string, []byte) (string, error)
 }
 
 func writeScratch(dir string, body []byte) (string, error) {
@@ -42,9 +44,21 @@ func (pub publisher) link(scratch, destination string) error {
 	return os.Link(scratch, destination)
 }
 
-// Publish in a caller-controlled directory. Each link is exclusive, but a
-// crash between links can leave the record alone.
-func (pub publisher) publish(out, format string, archive, record []byte, want trust.InventoryEntry, digest string) (ok bool) {
+func (pub publisher) publish(out, format string, archive, record []byte, want trust.InventoryEntry, digest string) bool {
+	return pub.publishPair(out, archive, record, func(path string) bool {
+		actual, entries, err := trust.InspectArchive(context.Background(), path, format)
+		return err == nil && actual.Size == uint64(len(archive)) && actual.SHA256 == digest && len(entries) == 1 && entries[0] == want
+	})
+}
+
+func scratchMatches(path string, want []byte) bool {
+	got, _, ok := readBoundedInput(path, int64(len(want)))
+	return ok && bytes.Equal(got, want)
+}
+
+// The caller controls the directory. Each link is exclusive, but a crash
+// between links can leave the record alone.
+func (pub publisher) publishPair(out string, data, record []byte, check func(string) bool) (ok bool) {
 	info := out + ".info.json"
 	for _, name := range []string{out, info} {
 		if _, err := os.Lstat(name); !os.IsNotExist(err) {
@@ -52,7 +66,10 @@ func (pub publisher) publish(out, format string, archive, record []byte, want tr
 		}
 	}
 	dir := filepath.Dir(out)
-	dataPath, err := writeScratch(dir, archive)
+	if pub.write == nil {
+		pub.write = writeScratch
+	}
+	dataPath, err := pub.write(dir, data)
 	if err != nil {
 		return false
 	}
@@ -61,11 +78,10 @@ func (pub publisher) publish(out, format string, archive, record []byte, want tr
 			ok = false
 		}
 	}()
-	actual, entries, err := trust.InspectArchive(context.Background(), dataPath, format)
-	if err != nil || actual.Size != uint64(len(archive)) || actual.SHA256 != digest || len(entries) != 1 || entries[0] != want {
+	if !check(dataPath) {
 		return false
 	}
-	infoPath, err := writeScratch(dir, record)
+	infoPath, err := pub.write(dir, record)
 	if err != nil {
 		return false
 	}
@@ -74,7 +90,7 @@ func (pub publisher) publish(out, format string, archive, record []byte, want tr
 			ok = false
 		}
 	}()
-	if pub.link(infoPath, info) != nil {
+	if !scratchMatches(infoPath, record) || pub.link(infoPath, info) != nil {
 		return false
 	}
 	if pub.link(dataPath, out) != nil {

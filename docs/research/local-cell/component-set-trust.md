@@ -114,8 +114,8 @@ Besides common fields, `kind` is `component_set`. Required fields:
 | `release_tag` | Exactly `vX.Y.Z`, decimal nonnegative components without leading zeros |
 | `channel` | Literal `stable` |
 | `source` | `{repository, commit}`; repository nonempty string; commit lowercase 40-hex |
-| `provenance` | `{checksums_sha256, sigstore_bundle}`; lowercase 64-hex checksum; safe relative bundle filename/path |
-| `license`, `sbom` | Safe relative filenames/paths |
+| `provenance` | `{checksums_sha256, sigstore_bundle}` with a lowercase 64-hex checksum and safe relative bundle path. For a release these identify the exact checksum file bytes and `component-set-checksums.txt.sigstore.json`. |
+| `license`, `sbom` | Safe relative paths. A release uses the distinct base names of the license and SBOM files listed in the checksum file. |
 | `rollback` | `{allowed_targets}` array of distinct positive release sequences strictly below this release |
 | `platforms` | One to six distinct OS/architecture entries |
 
@@ -268,6 +268,39 @@ Use this operation before `componentbundle.Rebuild` in workflows that require
 a product manifest. Native build receipts and final product assembly remain
 separate from this operation.
 
+For a release, build `component-release` with `go build` in a clean checkout of
+the release commit. Put the binary, downloads and other outputs outside that
+checkout. Even one untracked file can make Go mark a program as modified.
+Avoid `go run` for this step because it records no revision. The tool checks its
+revision when available and requires clean builds of all four Go programs at
+the requested commit with the release version in their recorded linker flags.
+
+```text
+component-release set --app F --service-host F --server F --worker F --postgresql F
+    --checksums F --sbom F --license F --delegation F
+    --tag vX.Y.Z --commit COMMIT --issued-at T --expires-at T
+    --out DIR/component-set.json
+```
+
+Use absolute, clean paths. The command writes the unsigned Linux amd64
+`component-set.json` and a separate `component-set.json.info.json` measurement
+record. It derives inventories from the archives and takes the authority
+sequences from the delegation. The requested interval must fit inside the
+delegation interval. For `vX.Y.Z`, the release sequence is
+`X × 10^12 + Y × 10^6 + Z`. Both Y and Z must be below one million and the
+result must fit a positive uint64. Each schema target and both bounds equal
+the highest numbered core migration embedded in the tool, as returned by
+`store.SchemaVersion()`. The server checks the sync and local-runtime schemas
+separately. They do not appear in this format.
+
+`checksums_sha256` is the SHA-256 over the exact bytes of the signed
+`component-set-checksums.txt`. This file lists the five archives, the SBOM and
+the license. Each line contains a lowercase SHA-256 digest, two spaces, a
+plain file name and a line feed. Names are unique. Exclude the set, its
+signature envelope and all other names beginning with `component-set.json` to
+avoid a circular dependency. No verifier compares `checksums_sha256` with the
+checksum file, so the release step must perform this comparison.
+
 Run `go run ./tools/component-manifest`. No command is a shipped release product.
 `keygen --out DIR --label TEST-ONLY-<name>` writes fixture-only RSA-3072 keys;
 labels without that prefix refuse. `--production` always refuses with
@@ -276,7 +309,7 @@ fixture keypairs are `root-a`, `root-b`, `release-1`, `release-2`, `revoked-1`, 
 `internal/localcell/trust/testdata/keys/`, with TEST-ONLY names and PEM labels.
 Their possession grants no production authority.
 
-`build --dist DIR --tag vX.Y.Z --sequence N --channel stable --platform
+For fixtures, `component-manifest build --dist DIR --tag vX.Y.Z --sequence N --channel stable --platform
 os/arch=FILE --out component-set.json` reads unsigned metadata from
 `DIR/component-metadata.json` and each platform template from FILE. Templates
 supply source, authority sequences, dates, compatibility and ownership fields
