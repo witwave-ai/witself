@@ -853,18 +853,30 @@ below with the release and branch you want to use.
   `component-set.sbom.json`, `component-set-licenses.txt`,
   `component-set-checksums.txt` and `component-set-checksums.txt.sigstore.json`.
 
-Before `publish`, retry a failure in any way. If `publish` fails, use only
-**Re-run failed jobs** to reuse the signed bytes. Once any set file exists,
-the guard refuses **Re-run all jobs** and the ordinary release refuses a
-rebuild. If GitHub left an asset in a state other than `uploaded`, the release
+From the start of a set run until all 14 files are in place, do not run the
+ordinary release again. Before the first set file, a rebuild replaces the
+programs used to make the set. If that happens, start a new set run. After
+the first file, the ordinary release refuses the rebuild. That run stays red
+and blocks `publish` and every rollout of that version.
+
+If `publish` fails, finish with **Re-run failed jobs** within 30 days of
+signing to reuse the signed files. Do not run `pack` or `sign` alone again.
+Once a set file exists, a single **Re-run all jobs** ends the set run because
+the guard refuses every attempt from then on. Look for diagnostics from
+`host`, `pack`, `sign` and the PostgreSQL build in the failed run's artifacts.
+
+If GitHub left an asset in a state other than `uploaded`, the release
 owner may delete just that unfinished set file by hand before retrying, only
 while no set document has been signed for this release. No script deletes a
-release asset. Any other correction requires a new release.
+release asset. Once a set file exists, any other correction requires a new
+release.
 
 A person creates and signs the set document separately, outside GitHub.
 Anyone with repository write access can run a changed workflow from a branch
-or edit release files by hand. Only the external signature protects against
-those changes.
+or edit release files by hand. They can also push or move a release tag to
+a commit of their own. The files then carry the normal tag identity. Compare
+the commit with `main` as well as checking the tag. Only the external
+signature protects against these changes.
 
 ## Release Artifacts
 
