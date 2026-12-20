@@ -391,11 +391,17 @@ func mustArchiveFS(t *testing.T, err error) {
 	}
 }
 
+func TestLibpqFileTracksMajor(t *testing.T) {
+	if libpqFile("16.17") != "postgresql/lib/libpq.so.5.16" || stageMemberRole("postgresql/lib/libpq.so.5.17") != "" {
+		t.Fatal("libpq file must follow the major release")
+	}
+}
+
 func TestPostgres16RequiredNotices(t *testing.T) {
 	f := archiveFixtureFor(t)
 	required := slices.Clone(f.mapping.Notices)
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(required, "\n")+"\n")))
-	if len(required) != 58 || !strings.HasPrefix(sum, "a08959ac64ad") ||
+	if len(required) != 72 || !strings.HasPrefix(sum, "09df55bc84c5") ||
 		!slices.Contains(required, "postgresql/share/licenses/COPYRIGHT") || !slices.Contains(required, snowballNoticeMember) {
 		t.Fatal("approved notice census or fingerprint changed")
 	}

@@ -268,7 +268,40 @@ Use this operation before `componentbundle.Rebuild` in workflows that require
 a product manifest. Native build receipts and final product assembly remain
 separate from this operation.
 
-For a release, build `component-release` with `go build` in a clean checkout of
+On Linux amd64, run `scripts/build-postgres16-linux.sh --out /absolute/new-directory`
+as a non-root Docker user. It verifies downloads, builds PostgreSQL from source
+in a network-disabled Ubuntu 22.04 container, prepares the runtime and notices,
+and runs the packer. Publication follows inventory, relocation, glibc 2.35 and
+database checks. Keep the build records and logs alongside the ZIP.
+
+The source uses HTTPS and the digest published on the same PostgreSQL site.
+The content also matched Ubuntu's signed source package on 2026-12-20.
+The Ubuntu image digest was read from Docker Hub on 2026-12-20. When the
+package list was made, apt verified Ubuntu's signature on the package index.
+
+For the next PostgreSQL minor release, check the [current minor](https://www.postgresql.org/support/versioning/)
+and update `current_minor`, `checked_on`, the source and `source_date_epoch`
+in `scripts/build-postgres16-linux.json`. Use `sha256sum`, `wc -c` and
+`tar --full-time -tvjf` on the verified tarball. Use the latest regular file
+mtime in UTC for the epoch. Under `tools/internal/pgstage`,
+update the version and digest in `source.go`, `sourceEpoch` in `pins.go`
+and the matching checks in `native_inputs.go`. Update the version, minor and
+epoch literals in `native_inputs_test.go`, `archive_test.go`, `component_test.go`,
+`source_test.go` and `pins_test.go`. Under `tools/component-release`, update
+the archive name in `main_test.go` and `set_fixture_test.go` and the version
+in `set_test.go`. The libpq filename follows the major.
+Check the installed names against `install.txt` and run
+`find "$out/stage/witself-logical-prefix/postgresql/share/timezone" ! -type d | wc -l`
+to review `timezoneCount` in `install.go`. Read the new source again before
+updating `notices.json` and the approved names in `archive.go`. If notices
+change, recompute each size and SHA-256 over the concatenated byte ranges.
+Then update the counts and both fingerprints (paths in `archive_test.go`,
+paths and digests in `pins_test.go`). Under `tools/component-release`, update
+`commandNotices` in `main_test.go` and the member count there and in
+`set_test.go`. Run `go test ./tools/...` and repeat
+the container build in a fresh directory.
+
+For a Witself release, build `component-release` with `go build` in a clean checkout of
 the release commit. Put the binary, downloads and other outputs outside that
 checkout. Even one untracked file can make Go mark a program as modified.
 Avoid `go run` for this step because it records no revision. The tool checks its

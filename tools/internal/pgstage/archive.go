@@ -418,8 +418,8 @@ func deriveStageMember(row stageMember) (mappedMember, error) {
 	source := "stage/" + row.Path
 	if role == noticeRole {
 		source = "source/" + strings.TrimPrefix(row.Path, "postgresql/share/licenses/")
-		if row.Path == snowballNoticeMember {
-			source = snowballNoticeSource
+		if outside, ok := outsideNotices[row.Path]; ok {
+			source = outside
 		}
 	}
 	executable := role == programRole || role == libraryRole
@@ -439,13 +439,19 @@ func deriveStageMember(row stageMember) (mappedMember, error) {
 	return member, nil
 }
 
+// PostgreSQL sets libpq SO_MINOR_VERSION to MAJORVERSION.
+func libpqFile(version string) string {
+	major, _, _ := strings.Cut(version, ".")
+	return "postgresql/lib/libpq.so.5." + major
+}
+
 func stageMemberRole(name string) string {
 	switch {
 	case path.Dir(name) == "postgresql/bin":
 		return programRole
 	case path.Dir(name) == "postgresql/lib":
 		ext := path.Ext(name)
-		if ext == ".so" || name == "postgresql/lib/libpq.so.5" || name == "postgresql/lib/libpq.so.5."+strings.TrimPrefix(sourceVersion, "16.") {
+		if ext == ".so" || name == "postgresql/lib/libpq.so.5" || name == libpqFile(sourceVersion) {
 			return libraryRole
 		}
 	case strings.HasPrefix(name, "postgresql/share/licenses/"):
@@ -1076,6 +1082,7 @@ var approvedStageNotices = [...]string{
 	"src/backend/bootstrap/bootparse.c",
 	"src/backend/bootstrap/bootparse.h",
 	"src/backend/lib/hyperloglog.c",
+	"src/backend/lib/rbtree.c",
 	"src/backend/optimizer/geqo/geqo_copy.c",
 	"src/backend/regex/COPYRIGHT",
 	"src/backend/regex/regc_color.c",
@@ -1089,16 +1096,26 @@ var approvedStageNotices = [...]string{
 	"src/backend/regex/regexec.c",
 	"src/backend/regex/regfree.c",
 	"src/backend/snowball/README",
+	"src/backend/utils/adt/cash.c",
+	"src/backend/utils/adt/geo_ops.c",
 	"src/backend/utils/adt/inet_cidr_ntop.c",
 	"src/backend/utils/adt/inet_net_pton.c",
+	"src/backend/utils/adt/like_match.c",
+	"src/backend/utils/adt/numutils.c",
+	"src/backend/utils/hash/dynahash.c",
 	"src/backend/utils/mb/README",
+	"src/backend/utils/mb/Unicode/euc-jis-2004-std.txt",
+	"src/backend/utils/mb/Unicode/sjis-0213-2004-std.txt",
 	"src/backend/utils/mb/conversion_procs/README.euc_jp",
+	"src/backend/utils/mb/conversion_procs/euc_tw_and_big5/big5.c",
 	"src/backend/utils/mb/wstrcmp.c",
 	"src/backend/utils/mb/wstrncmp.c",
+	"src/bin/pg_controldata/pg_controldata.c",
 	"src/common/d2s.c",
 	"src/common/d2s_full_table.h",
 	"src/common/d2s_intrinsics.h",
 	"src/common/f2s.c",
+	"src/common/hashfn.c",
 	"src/common/md5.c",
 	"src/common/md5_int.h",
 	"src/common/ryu_common.h",
@@ -1118,6 +1135,7 @@ var approvedStageNotices = [...]string{
 	"src/port/inet_net_ntop.c",
 	"src/port/mkdtemp.c",
 	"src/port/pgmkdirp.c",
+	"src/port/pqsignal.c",
 	"src/port/snprintf.c",
 	"src/port/strlcat.c",
 	"src/port/timingsafe_bcmp.c",
@@ -1129,5 +1147,7 @@ var approvedStageNotices = [...]string{
 	"src/timezone/tzfile.h",
 	"src/timezone/tznames/README",
 	"src/timezone/zic.c",
+	"third-party/boost-1.0/LICENSE_1_0.txt",
+	"third-party/icu-79.1/LICENSE",
 	"third-party/snowball-2.2.0/COPYING",
 }
