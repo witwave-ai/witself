@@ -76,7 +76,7 @@ func TestInstallHostedTokenAdvice(t *testing.T) {
 	})
 	p.require(t, 0, 0, 0)
 	if code != 2 || !strings.Contains(stderr, "omit --token-file") || strings.Contains(stderr, "route") ||
-		!strings.Contains(stderr, "--account "+cfg.Account) || !strings.Contains(stderr, "keep") || !strings.Contains(stderr, "--endpoint") {
+		!strings.Contains(stderr, "--account "+cfg.Account) || strings.Contains(stderr, "keep") || !strings.Contains(stderr, "--endpoint=") {
 		t.Fatalf("hosted account did not get endpoint and file guidance, exit %d", code)
 	}
 }

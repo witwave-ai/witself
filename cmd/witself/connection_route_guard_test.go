@@ -247,6 +247,15 @@ func TestRouteGuardInstall(t *testing.T) {
 			if err := addGenericMCPUnchecked(f.cli, previous, binding); err != nil {
 				t.Fatal(err)
 			}
+			if tc.name == "new-route" {
+				defer assertHomeUnchanged(t, f.root)()
+				_, stderr, code := capturePlanCLI(t, func() int { return installCmd(args) })
+				p.require(t, 0, 0, 0)
+				if code != 1 || !strings.Contains(stderr, "--endpoint=") {
+					t.Fatal("a conflicting saved address must require an explicit reset")
+				}
+				return
+			}
 			if tc.name == "endpoint-only" || tc.name == "file-only-managed" {
 				defer assertHomeUnchanged(t, f.witselfHome)()
 				_, stderr, code := capturePlanCLI(t, func() int { return installCmd(args) })
@@ -261,7 +270,7 @@ func TestRouteGuardInstall(t *testing.T) {
 				return
 			}
 			_, stderr, code := capturePlanCLI(t, func() int { return installCmd(args) })
-			if tc.name == "after-clear" || tc.name == "empty-file" {
+			if tc.name == "after-clear" || tc.name == "empty-file" || tc.name == "hosted" {
 				p.require(t, 1, 0, 1)
 			} else if tc.useHosted {
 				p.require(t, 1, 0, 0)
@@ -453,10 +462,7 @@ func TestRouteGuardNotes(t *testing.T) {
 				if verb == "clear" && tc.name == "matching" {
 					stale = []string{"cursor"}
 				}
-				want, flag := "", ""
-				if verb == "clear" {
-					flag = " --endpoint="
-				}
+				want, flag := "", " --endpoint="
 				hooks := func(runtime string) string {
 					if tc.name != "mixed" && supportsManagedHooks(runtime) {
 						return " --user-hooks"
@@ -588,7 +594,7 @@ func TestRouteGuardVerify(t *testing.T) {
 	if got := verify(); missing == nil || got.State != integrationVerificationDrifted || got.Message != missing.Error() {
 		t.Errorf("without the account: %s %q", got.State, got.Message)
 	}
-	p.require(t, 1, 0, 0)
+	p.require(t, 1, 0, 2)
 }
 
 // Records and accounts written by older versions can lack the account ID.
@@ -795,7 +801,7 @@ func TestRouteGuardInstalledEndpoint(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := int32(0)
+			var want, lookups int32
 			for name, self := range map[string]func() error{
 				"hook": func() error {
 					_, err := (&installedHydrationSource{cfg: cfg}).Self(t.Context(), client.SelfOptions{})
@@ -836,7 +842,10 @@ func TestRouteGuardInstalledEndpoint(t *testing.T) {
 				case !served && change != "cleared" && !errors.Is(err, errInstalledEndpoint):
 					t.Errorf("%s: wrong refusal: %v", name, err)
 				}
-				p.require(t, want, 0, 0)
+				if change == "none" && name != "curation" {
+					lookups++
+				}
+				p.require(t, want, 0, lookups)
 			}
 		})
 	}

@@ -105,7 +105,7 @@ func TestMCPCurationRoutePin(t *testing.T) {
 		fixture := newCurationRouteFixture(t)
 		fixture.cfg.Endpoint = fixture.endpoints[0]
 		backend := fixture.start(t)
-		fixture.requirePreflight(t, backend, "explicit endpoint", 1, 0, 0)
+		fixture.requirePreflight(t, backend, "explicit endpoint", 1, 0, 1)
 		fixture.setRoute(t, 1)
 		_, err := backend.GetMemoryCurationPreflight(t.Context())
 		if !errors.Is(err, errInstalledEndpoint) {

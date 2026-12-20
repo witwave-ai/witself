@@ -320,7 +320,7 @@ func authLogin(args []string) int {
 
 var (
 	errConnectionChanged = errors.New("the local account changed while the command started; run it again")
-	errInstalledEndpoint = errors.New("the account or its connection route changed after this integration was installed; install it again and restart the client")
+	errInstalledEndpoint = errors.New("the account or its connection route changed after this integration was installed; install it again with --endpoint= and restart the client")
 	errMCPRouteChanged   = errors.New("the account's connection route changed after this client started; restart the client")
 )
 
@@ -459,17 +459,12 @@ func (c connectionSelection) resolveManagedFile(ctx context.Context) (string, st
 	if err := checkConnectionBinding(c.name, c.acct, errConnectionChanged); err != nil {
 		return "", "", c.fileError(err)
 	}
-	var address string
-	if c.acct.Route != nil {
-		address = c.acct.Route.Endpoint
-	} else {
-		_, address, err = connectionLocate(ctx, defaultControlPlane, c.acct.ID)
-		if err != nil {
-			return "", "", c.fileError(err)
-		}
+	address, err := accountDestination(ctx, c.name, c.acct, connectionLocate)
+	if err != nil {
+		return "", "", c.fileError(err)
 	}
 	if c.endpoint != "" && !sameEndpoint(address, c.endpoint) {
-		return "", "", fmt.Errorf("this token file belongs to --account %s at %s. Omit --endpoint or use a file for that server%s", c.name, address, c.sources())
+		return "", "", fmt.Errorf("this token file belongs to --account %s at %s. Drop the address with --endpoint= or use an independent file for that server%s", c.name, address, c.sources())
 	}
 	return address, tok, nil
 }
@@ -526,14 +521,11 @@ func (c connectionSelection) resolve(ctx context.Context, domain bool) (string, 
 	if c.endpoint != "" {
 		return c.endpoint, tok, nil
 	}
-	if c.acct.Route != nil {
-		return c.acct.Route.Endpoint, tok, nil
-	}
-	_, cellEndpoint, err := connectionLocate(ctx, defaultControlPlane, c.acct.ID)
+	address, err := accountDestination(ctx, c.name, c.acct, connectionLocate)
 	if err != nil {
-		return "", "", fmt.Errorf("locate account %q (%s): %w", c.name, c.acct.ID, err)
+		return "", "", err
 	}
-	return cellEndpoint, tok, nil
+	return address, tok, nil
 }
 
 var errLocalRoute = errors.New("this command is not available on a local connection route")
@@ -570,6 +562,22 @@ type accountLocator func(context.Context, string, string) (string, string, error
 // Ordinary connection resolution shares a directory seam. Console trust has
 // its own resolver and must still establish directory authority independently.
 var connectionLocate accountLocator = client.LookupAccount
+
+// Only a local route or the directory can confirm the destination of an
+// account credential. Neither lookup needs the credential itself.
+func accountDestination(ctx context.Context, name string, acct local.Account, locate accountLocator) (string, error) {
+	if acct.Route != nil {
+		return acct.Route.Endpoint, nil
+	}
+	_, address, err := locate(ctx, defaultControlPlane, acct.ID)
+	if err != nil {
+		return "", fmt.Errorf("locate account %q (%s): %w. The directory is needed to confirm where this token belongs. Check the connection and run again, or use --endpoint URL --token-file FILE with an independent file outside saved-account storage", name, acct.ID, err)
+	}
+	if err := checkConnectionBinding(name, acct, errConnectionChanged); err != nil {
+		return "", err
+	}
+	return address, nil
+}
 
 type agentConnection struct {
 	Endpoint    string
@@ -664,13 +672,9 @@ func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentNam
 		return agentConnection{}, err
 	}
 	if endpoint == "" {
-		if acct.Route != nil {
-			endpoint = acct.Route.Endpoint
-		} else {
-			_, endpoint, err = locate(ctx, defaultControlPlane, acct.ID)
-			if err != nil {
-				return agentConnection{}, fmt.Errorf("locate account %q (%s): %w", name, acct.ID, err)
-			}
+		endpoint, err = accountDestination(ctx, name, acct, locate)
+		if err != nil {
+			return agentConnection{}, err
 		}
 	}
 	return agentConnection{

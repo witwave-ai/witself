@@ -38,6 +38,9 @@ import (
 // account id (acc_...) can never collide with a local name.
 var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 
+// ValidName reports whether name is a valid local account name.
+func ValidName(name string) bool { return namePattern.MatchString(name) }
+
 // Account is one named binding (the non-secret half).
 type Account struct {
 	ID    string `json:"id"`

@@ -281,9 +281,9 @@ func TestInstallClearedRouteHint(t *testing.T) {
 			}
 			defer assertHomeUnchanged(t, f.witselfHome)()
 			_, stderr, code := capturePlanCLI(t, func() int { return installCmd(args) })
-			p.require(t, 0, 0, 0)
+			p.require(t, 0, 0, 1)
 			const hint = "If this address was a local route that was cleared, run the install again with --endpoint="
-			if code != 1 || requests.Load() != 1 || strings.Contains(stderr, hint) != (tc == "unauthorized") {
+			if code != 1 || requests.Load() != 0 || !strings.Contains(stderr, hint) {
 				t.Errorf("wrong loopback recovery advice, exit %d, requests %d", code, requests.Load())
 			}
 		})

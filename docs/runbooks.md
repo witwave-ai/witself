@@ -111,9 +111,13 @@ still deploy the legal Worker and control plane from the same tag. See the
 
 ## Check account status
 
-New accounts start **pending**: nothing works until the emailed verification
-link is clicked (`witself account resend-verification` sends a fresh one). Watch
-for it to flip to `active`:
+New accounts stay **pending** until the owner clicks the emailed verification
+link. Run `witself account resend-verification` to send a fresh one. If the
+server redirects the request, the CLI stops and shows only the destination
+scheme and host when available. Check the address independently before
+retrying with `--endpoint`.
+
+Watch for the account to become `active` with the following command.
 
 ```sh
 witself account status

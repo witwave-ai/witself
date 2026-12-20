@@ -88,11 +88,10 @@ func accountRouteCmd(args []string) int {
 		if managed {
 			install += " --token-file="
 		}
-		if route == nil {
-			install += " --endpoint=" // without a route, installing again keeps the saved endpoint
-		} else if sameEndpoint(cfg.Endpoint, route.Endpoint) {
+		if route != nil && sameEndpoint(cfg.Endpoint, route.Endpoint) {
 			continue
 		}
+		install += " --endpoint="
 		fmt.Fprintf(os.Stderr, "witself: the %s integration keeps its own endpoint; run %q to use the new connection\n", runtime, install)
 	}
 	fmt.Fprintln(os.Stderr, "witself: restart running AI clients of this account")

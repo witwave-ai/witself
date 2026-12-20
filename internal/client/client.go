@@ -308,15 +308,11 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if err := credentialRedirectError(resp); err != nil {
+		return nil, err
+	}
 	switch resp.StatusCode {
 	case http.StatusOK:
-	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		target, err := resp.Location()
-		if err != nil || target.Scheme == "" || target.Host == "" {
-			return nil, fmt.Errorf("the server answered with a redirect (%d) without a usable address. Check the server address independently and run again with --endpoint", resp.StatusCode)
-		}
-		origin := neturl.URL{Scheme: target.Scheme, Host: target.Host}
-		return nil, fmt.Errorf("the server answered with a redirect (%d) to %s. Check that address independently and run again with --endpoint", resp.StatusCode, origin.String())
 	case http.StatusUnauthorized:
 		return nil, fmt.Errorf("invalid or already-used bootstrap token")
 	default:
@@ -334,6 +330,22 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 		return nil, fmt.Errorf("server returned no operator token")
 	}
 	return &BootstrapResult{OperatorToken: out.OperatorToken, OperatorID: out.OperatorID}, nil
+}
+
+// Login and verification resend must never repeat a credential at a new
+// address. Show only the origin, even if the redirect includes private data.
+func credentialRedirectError(resp *http.Response) error {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		target, err := resp.Location()
+		if err != nil || target.Scheme == "" || target.Host == "" {
+			return fmt.Errorf("the server answered with a redirect (%d) without a usable address. Check the server address independently and run again with --endpoint", resp.StatusCode)
+		}
+		origin := neturl.URL{Scheme: target.Scheme, Host: target.Host}
+		return fmt.Errorf("the server answered with a redirect (%d) to %s. Check that address independently and run again with --endpoint", resp.StatusCode, origin.String())
+	default:
+		return nil
+	}
 }
 
 // WhoamiOperator is the authenticated operator projection returned by a cell.

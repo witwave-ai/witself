@@ -281,13 +281,13 @@ func TestRouteGuardInstallWindow(t *testing.T) {
 			t.Setenv("CODEX_CLI_PATH", cli)
 			_, stderr, code := capturePlanCLI(t, func() int { return installCmd([]string{cfg.Runtime, "--user-hooks"}) })
 			if change == "none" {
-				p.require(t, 1, 0, 0)
+				p.require(t, 1, 0, 1)
 				if code != 0 {
 					t.Fatalf("unchanged account refused: %s", stderr)
 				}
 				return
 			}
-			p.require(t, 0, 0, 0)
+			p.require(t, 0, 0, 1)
 			if code != 1 || !strings.Contains(stderr, errConnectionChanged.Error()) {
 				t.Fatalf("exit %d without the refusal", code)
 			}

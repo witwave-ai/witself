@@ -137,13 +137,23 @@ func newConfiguredMCPBackend(cfg transcriptcapture.Config, profile string) (conf
 	return backend, nil
 }
 
-func checkMCPTokenOverride(profile, path string) error {
-	err := checkIndependentTokenFile(path, transcriptcapture.Config{})
-	if isCuratorMCPProfile(profile) && errors.Is(err, errSavedAccountTokenFile) {
+func checkMCPTokenOverride(cfg transcriptcapture.Config, profile, path string) error {
+	owner, err := savedTokenOwner(path)
+	if err != nil || owner == "" {
+		return err
+	}
+	if isCuratorMCPProfile(profile) {
 		return fmt.Errorf("%w. Use --token-file FILE with a separate curator token in a file outside the saved-account folders. "+
 			"For example, run witself token create --account ACCOUNT --agent AGENT_ID --profile %s --name curator --ttl 30m --out FILE", errSavedAccountTokenFile, profile)
 	}
-	return err
+	if _, _, err := local.ResolveAccount(owner); err != nil {
+		return fmt.Errorf("%w. Check --account %s: %w", errSavedAccountTokenFile, owner, err)
+	}
+	command := "witself install " + cfg.Runtime + " --account " + owner + " --token-file= --endpoint="
+	if cfg.HookMode == transcriptcapture.HookModeUser && supportsManagedHooks(cfg.Runtime) {
+		command += " --user-hooks"
+	}
+	return fmt.Errorf("%w. To clear the installed pair, run %s. Then restart the client without the --token-file override", errSavedAccountTokenFile, command)
 }
 
 // Validate the original binding before substituting a separate credential.
@@ -152,11 +162,11 @@ func newMCPServeBackend(cfg transcriptcapture.Config, profile, override string) 
 	if override == "" {
 		return newConfiguredMCPBackend(cfg, profile)
 	}
-	account, err := installedEndpointAccount(cfg)
+	account, err := checkedInstalledAccount(context.Background(), cfg, nil)
 	if err != nil {
 		return configuredMCPBackend{}, err
 	}
-	if err := checkMCPTokenOverride(profile, override); err != nil {
+	if err := checkMCPTokenOverride(cfg, profile, override); err != nil {
 		return configuredMCPBackend{}, err
 	}
 	return configuredMCPBackend{
@@ -199,11 +209,8 @@ func (b configuredMCPBackend) connectRoute(ctx context.Context) (agentConnection
 	cfg := b.cfg
 	if b.tokenOverride != "" {
 		// A long-running client can outlive the file or a symlink to it.
-		if err := checkMCPTokenOverride(b.curationProfile, b.tokenOverride); err != nil {
+		if err := checkMCPTokenOverride(cfg, b.curationProfile, b.tokenOverride); err != nil {
 			return agentConnection{}, err
-		}
-		if cfg.Endpoint == "" && b.routeSnapshot != nil && b.routeSnapshot.Route != nil {
-			cfg.Endpoint = b.routeSnapshot.Route.Endpoint
 		}
 	}
 	return connectInstalledAgent(ctx, cfg, b.routeSnapshot, b.tokenOverride)

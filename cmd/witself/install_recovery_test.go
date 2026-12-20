@@ -158,7 +158,7 @@ func TestInstallOldAccountFileAdvice(t *testing.T) {
 				if code != 0 || calls.Load() != 2 {
 					t.Fatal("printed command did not create the agent's file")
 				}
-				requireNamedReinstall(t, cfg)
+				requireNamedReinstall(t, cfg, "--endpoint=")
 				p.require(t, 0, 0, 0)
 				if calls.Load() != 3 {
 					t.Fatal("reinstall did not use the newly created file")

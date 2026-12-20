@@ -306,6 +306,11 @@ func memoryCurateAutoRunContext(ctx context.Context, args []string, requestedWak
 		fmt.Fprintln(os.Stderr, "witself: automatic curator configuration does not match the installed runtime binding")
 		return 1
 	}
+	// Refuse stale destinations before recording a wake or claiming work.
+	if _, err := checkedInstalledAccount(ctx, binding, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "witself: automatic curator: %v\n", err)
+		return 1
+	}
 	wakeReason := requestedWake
 	if parsed.Force {
 		wakeReason = memorycurator.AutoWakeScheduledPoll
@@ -322,10 +327,17 @@ func memoryCurateAutoRunContext(ctx context.Context, args []string, requestedWak
 	}
 	var lastCurationOutcome memorycurator.AutoWorkOutcome
 	work := func(workContext context.Context, autoConfig memorycurator.AutoConfig) (memorycurator.AutoWorkResult, error) {
-		if _, err := installedEndpointAccount(binding); err != nil {
+		account, err := checkedInstalledAccount(workContext, binding, nil)
+		if err != nil {
 			return memorycurator.AutoWorkResult{}, memorycurator.NewAutoWorkError(memorycurator.AutoFailureCuration, err)
 		}
-		driverArgs := automaticCuratorDriverArgs(binding, runtimeName, autoConfig)
+		connection := binding
+		if account != nil {
+			// The driver resolves the credential afresh. Never turn an old
+			// address into an explicit override for that credential.
+			connection.Endpoint = ""
+		}
+		driverArgs := automaticCuratorDriverArgs(connection, runtimeName, autoConfig)
 		result, code := memoryCurateRunForAutomation(workContext, driverArgs, expected)
 		if code != 0 {
 			return memorycurator.AutoWorkResult{}, memorycurator.NewAutoWorkError(

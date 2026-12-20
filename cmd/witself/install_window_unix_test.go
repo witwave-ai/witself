@@ -56,7 +56,7 @@ func TestInstallExplicitEndpointWindow(t *testing.T) {
 	_, stderr, code := capturePlanCLI(t, func() int {
 		return installCmd([]string{cfg.Runtime, "--user-hooks", "--account", cfg.Account, "--agent", cfg.Agent, "--endpoint", p.hosted.url})
 	})
-	p.require(t, 0, 0, 0)
+	p.require(t, 0, 0, 1)
 	if code != 1 || !strings.Contains(stderr, errConnectionChanged.Error()) {
 		t.Fatalf("expected changed binding refusal, exit %d", code)
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -560,7 +561,7 @@ func verifyInstalledIntegration(
 		}
 	}
 	// Hooks and tools refuse such a record, so it is not healthy either.
-	if _, err := installedEndpointAccount(cfg); err != nil && cfg.Account != "" {
+	if _, err := checkedInstalledAccount(context.Background(), cfg, nil); err != nil && cfg.Account != "" {
 		return integrationVerificationStatus{
 			State:   integrationVerificationDrifted,
 			Message: err.Error(),
@@ -1052,6 +1053,16 @@ func bulkTokenMatches(previous transcriptcapture.Config, endpoint string) bool {
 	return err == nil && account.Route != nil && sameEndpoint(account.Route.Endpoint, endpoint)
 }
 
+// When clearing pairs the address selects installations only. Keep it for
+// bulkTokenMatches under the install lock, but resolve each new connection
+// from the account in both preview and install.
+func bulkInstallEndpoint(endpoint, tokenFile string, flags map[string]bool) string {
+	if flags["token-file"] && tokenFile == "" {
+		return ""
+	}
+	return endpoint
+}
+
 func installAllCmd(args []string) int {
 	return installBulkCmd(nil, args)
 }
@@ -1140,6 +1151,7 @@ func installBulkCmd(targets, args []string) int {
 	const singleInstall = "witself install %s --endpoint URL --token-file FILE"
 	needsEndpoint := *tokenFile != "" && *endpoint == ""
 	clearPair := setFlags["token-file"] && *tokenFile == ""
+	destination := bulkInstallEndpoint(*endpoint, *tokenFile, setFlags)
 	var fileOwner string
 	var fileErr error
 	if *tokenFile != "" && !*routingOnly {
@@ -1198,12 +1210,15 @@ func installBulkCmd(targets, args []string) int {
 		case clearPair && setFlags["endpoint"] && *endpoint == "":
 			refusal = fmt.Errorf("omit --endpoint= to clear saved pairs or run witself install %s --token-file=", status.Runtime)
 		case !*routingOnly:
-			plan, err := resolveInstallConnection(previous, *account, *endpoint, *tokenFile, setFlags)
+			plan, err := resolveInstallConnection(previous, *account, destination, *tokenFile, setFlags)
 			if err != nil {
 				refusal = fmt.Errorf("witself install %s: %w", status.Runtime, err)
-			} else if err := plan.checkFiles(previous, *realm, *agent, *endpoint, setFlags); err != nil {
+			} else if err := plan.checkFiles(previous, *realm, *agent, setFlags); err != nil {
 				refusalCode = 1
 				refusal = fmt.Errorf("witself install %s: %w", status.Runtime, err)
+			} else if *dryRun && plan.bindingErr != nil {
+				refusalCode = 1
+				refusal = fmt.Errorf("witself install %s: %w", status.Runtime, plan.bindingErr)
 			}
 		}
 		var hookArgs []string
