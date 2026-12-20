@@ -1041,6 +1041,9 @@ var maintenanceHostSupervisorPins = map[string]string{
 			return c.acquireServiceLeaseWithBoot(ctx, d, s.hooks.boot)
 		}
 	}
+	if policy.held != nil {
+		acquireLease = policy.held.admit
+	}
 	lease, err := acquireLease(ctx, d)
 	if err != nil {
 		if serviceContextLeaseCut(ctx, err) {

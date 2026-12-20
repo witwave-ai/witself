@@ -54,7 +54,6 @@ func TestHostEntryClosed(t *testing.T) {
 		code          int
 		stderr        string
 	}{
-		{"linux_local", "local", 5, admissionClosed},
 		{"linux_absent", "", 4, runtimeRequired},
 		{"linux_wrong", "hosted", 4, runtimeRequired},
 	} {

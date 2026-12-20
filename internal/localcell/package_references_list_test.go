@@ -586,7 +586,8 @@ service_failure_site.go
 	import errors fmt io sync/atomic
 service_foreground.go
 	import context errors os runtime
-	(*Cell).acquireServiceLeaseForPlatform (*Cell).publishServiceLease openLockFile privateDir
+	(*Cell).acquireServiceLeaseForPlatform openLockFile privateDir
+	(*Cell).recordServiceLease (*Cell).publishServiceLease
 service_health.go
 	import context crypto/rand encoding/base64 encoding/json errors github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io net/http net/url os time
 	(*Cell).serviceAPICredential readJSON writeAtomic

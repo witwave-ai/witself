@@ -1,0 +1,267 @@
+package hostentry
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+)
+
+const fixtureInstallation = "lc_abcdefghijklmnop"
+
+func startFixture(t *testing.T) (string, localcell.ServiceHostAdmission) {
+	t.Helper()
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	t.Setenv("WITSELF_RUNTIME", "local")
+	root, g := stageMappingFixture(t, exampleGeneration())
+	if len(root) > 86 {
+		t.Fatal("fixture root too long for control socket")
+	}
+	return root, localcell.ServiceHostAdmission{
+		InstallationID: fixtureInstallation, Generation: g.Name,
+		Host: filepath.Join(root, "payload", g.Name, g.Host),
+	}
+}
+
+func TestOpenHost(t *testing.T) {
+	root, want := startFixture(t)
+	open := func() (*Start, error) {
+		return Open(t.Context(), root, want.Generation, want.Host)
+	}
+	start, err := open()
+	if err != nil || start.Config.Root != root || start.Config.Timeout != 60*time.Second || start.Admission != want {
+		t.Fatal("open did not return the verified host and timeout")
+	}
+	defer func() { _ = start.Close() }()
+	if other, err := open(); other != nil || !errors.Is(err, lockfile.ErrBusy) {
+		t.Fatal("second open did not refuse a held lock")
+	}
+	if start.Close() != nil {
+		t.Fatal("host lock did not close")
+	}
+	next, err := open()
+	if err != nil {
+		t.Fatal("could not reopen after close")
+	}
+	defer func() { _ = next.Close() }()
+	server := ComponentBinary(root, want.Generation, serverRole)
+	if os.WriteFile(server, []byte("changed"), 0700) != nil {
+		t.Fatal("could not change staged member")
+	}
+	if other, err := open(); other != nil || !errors.Is(err, lockfile.ErrBusy) {
+		t.Fatal("changed member was checked before the held lock")
+	}
+	if next.Close() != nil {
+		t.Fatal("could not release second host lock")
+	}
+	if refused, err := open(); refused != nil || err == nil || errors.Is(err, lockfile.ErrBusy) {
+		t.Fatal("changed member did not fail trust verification")
+	}
+	guard, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
+	if err != nil || guard.Close() != nil {
+		t.Fatal("refused open retained the host lock")
+	}
+}
+
+func writeStartManifest(t *testing.T, root, id string) {
+	t.Helper()
+	m := localcell.Manifest{
+		LayoutVersion: localcell.LayoutVersion, InstallationID: id, Installed: true,
+		Database: "witself", Role: "localcell",
+		PostgreSQLVersion: "16.1", ServerVersion: "1.2.3", WorkerVersion: "1.2.3",
+		Ports: localcell.Ports{Postgres: 16001, ServerAPI: 16002, ServerHealth: 16003, ServerMetrics: 16004, WorkerHealth: 16005, WorkerMetrics: 16006},
+	}
+	raw, err := json.Marshal(m)
+	if err != nil || os.WriteFile(filepath.Join(root, "manifest.json"), raw, 0600) != nil {
+		t.Fatal("could not write installed manifest")
+	}
+}
+
+type startEntry struct {
+	mode fs.FileMode
+	sum  [sha256.Size]byte
+}
+
+func startTree(t *testing.T, root string) map[string]startEntry {
+	t.Helper()
+	tree := make(map[string]startEntry)
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		item := startEntry{mode: info.Mode()}
+		if !info.IsDir() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			item.sum = sha256.Sum256(data)
+		}
+		tree[path] = item
+		return nil
+	})
+	if err != nil {
+		t.Fatal("could not snapshot preparation fixture")
+	}
+	return tree
+}
+
+func preparedHost(t *testing.T) (string, localcell.ServiceHostAdmission, *localcell.Cell) {
+	t.Helper()
+	root, want := startFixture(t)
+	writeStartManifest(t, root, want.InstallationID)
+	cell, err := localcell.New(localcell.Config{Root: root})
+	if err != nil || Prepare(t.Context(), root) != nil {
+		t.Fatal("initial preparation failed")
+	}
+	return root, want, cell
+}
+
+func TestPrepareHost(t *testing.T) {
+	root, want, cell := preparedHost(t)
+	d, err := cell.ServiceDescriptor()
+	if err != nil || d.Adapter != "systemd-user" || d.DesiredState != "stopped" || d.InstallationID != want.InstallationID ||
+		d.Payload.Generation != want.Generation || d.Payload.Host != want.Host || len(d.Payload.Args) != 0 {
+		t.Fatal("prepared descriptor differs from the activated host")
+	}
+	descriptor := filepath.Join(root, "service", "descriptor.json")
+	raw, err := os.ReadFile(descriptor)
+	if err != nil || !bytes.Contains(raw, []byte(`"args": []`)) {
+		t.Fatal("stored payload arguments are not an empty array")
+	}
+	before := startTree(t, root)
+	if Prepare(t.Context(), root) != nil || !maps.Equal(before, startTree(t, root)) {
+		t.Fatal("repeated preparation changed the installation")
+	}
+	if cell.SetServiceDesiredState(t.Context(), "running") != nil || Prepare(t.Context(), root) != nil {
+		t.Fatal("could not prepare a running descriptor")
+	}
+	if d, err := cell.ServiceDescriptor(); err != nil || d.DesiredState != "running" {
+		t.Fatal("preparation reset confirmed running state")
+	}
+
+	for _, state := range []string{"stopped", "running", "maintenance"} {
+		t.Run(state, func(t *testing.T) {
+			root, _, cell := preparedHost(t)
+			if cell.SetServiceDesiredState(t.Context(), state) != nil {
+				t.Fatal("could not set desired state")
+			}
+			transition := filepath.Join(root, "service", "transition.json")
+			raw, err := os.ReadFile(filepath.Join(root, "service", "descriptor.json"))
+			if err != nil || os.WriteFile(transition, raw, 0600) != nil {
+				t.Fatal("could not simulate interrupted publication")
+			}
+			before := startTree(t, root)
+			err = Prepare(t.Context(), root)
+			if state == "maintenance" {
+				if !errors.Is(err, localcell.ErrServiceDesiredState) || !maps.Equal(before, startTree(t, root)) {
+					t.Fatal("preparation did not preserve pending maintenance")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("could not settle interrupted publication")
+			}
+			if _, err := os.Lstat(transition); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("preparation left a pending transition")
+			}
+			if d, err := cell.ServiceDescriptor(); err != nil || d.DesiredState != "stopped" {
+				t.Fatal("unconfirmed transition did not settle as stopped")
+			}
+			if cell.SetServiceDesiredState(t.Context(), "running") != nil {
+				t.Fatal("settled descriptor still refused running")
+			}
+		})
+	}
+}
+
+func TestPrepareRefuses(t *testing.T) {
+	for _, row := range []struct{ name, want string }{
+		{"busy", "installation_busy"},
+		{"staged", "handoff_transition_invalid"},
+		{"missing", "localcell: installation identity differs"},
+		{"other", "localcell: installation identity differs"},
+		{"runtime", "service_local_runtime_required"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, a := startFixture(t)
+			switch row.name {
+			case "busy":
+				guard, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
+				if err != nil {
+					t.Fatal("could not hold host lock")
+				}
+				defer func() { _ = guard.Close() }()
+			case "staged":
+				journal := trust.HandoffJournal{Version: 1, Generations: map[string]trust.HandoffRecord{a.Generation: {State: "staged"}}}
+				raw, err := json.Marshal(journal)
+				if err != nil || os.WriteFile(filepath.Join(root, "payload", "handoff.json"), raw, 0600) != nil {
+					t.Fatal("could not stage inactive generation")
+				}
+			case "other":
+				a.InstallationID = "lc_abcdefghijklmnox"
+			case "runtime":
+				if os.Unsetenv("WITSELF_RUNTIME") != nil {
+					t.Fatal("could not clear fixture runtime")
+				}
+			}
+			if row.name != "missing" {
+				writeStartManifest(t, root, a.InstallationID)
+			}
+			before := startTree(t, root)
+			if err := Prepare(t.Context(), root); err == nil || err.Error() != row.want {
+				t.Fatal("preparation did not give the expected refusal")
+			}
+			if !maps.Equal(before, startTree(t, root)) {
+				t.Fatal("refused preparation changed the installation")
+			}
+		})
+	}
+}
+
+func TestPrepareSocket(t *testing.T) {
+	base := t.TempDir()
+	if len(base) >= 85 {
+		t.Fatal("temporary directory too long for socket boundary")
+	}
+	root := filepath.Join(base, strings.Repeat("x", 85-len(base)))
+	if err := Prepare(t.Context(), root); err != trust.ReasonStateIO {
+		t.Fatal("86-byte root did not reach installation inspection")
+	}
+	if err := Prepare(t.Context(), root+"x"); err == nil || err.Error() != "localcell: control socket path is too long" {
+		t.Fatal("87-byte root did not fail the socket length check")
+	}
+}
+
+func TestOpenHostLayout(t *testing.T) {
+	example := exampleGeneration()
+	server := mappingComponent(&example, serverRole)
+	server.Inventory = append(server.Inventory, trust.InventoryEntry{
+		Path: "server/zz-other", Mode: "0755", Executable: true,
+	})
+	root, g := stageMappingFixture(t, example)
+	host := filepath.Join(root, "payload", g.Name, g.Host)
+	if start, err := Open(t.Context(), root, g.Name, host); start != nil || !errors.Is(err, errInvalidLayout) {
+		t.Fatal("ambiguous server inventory did not refuse mapping")
+	}
+	guard, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
+	if err != nil || guard.Close() != nil {
+		t.Fatal("mapping refusal retained the host lock")
+	}
+}

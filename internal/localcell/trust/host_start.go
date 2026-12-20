@@ -7,9 +7,23 @@ import (
 	"reflect"
 )
 
+// HostStart binds a verified generation to the installation that owns it.
+type HostStart struct {
+	InstallationID string
+	Generation     Generation
+}
+
+// ObserveHostStart checks the selected executable and installation without
+// reconciling records. The caller must hold .service-host.lock throughout.
+func ObserveHostStart(ctx context.Context, root, generation, executable string) (HostStart, error) {
+	observed, err := observeHostStart(ctx, root, generation, executable)
+	return observed.HostStart, err
+}
+
 // hostStartObservation holds the executable identity for comparison with a
 // later observation.
 type hostStartObservation struct {
+	HostStart
 	identity HostIdentity
 }
 
@@ -42,9 +56,10 @@ func observeHostStartWithReaders(ctx context.Context, root, generation, executab
 		return zero, ReasonGenerationInvalid
 	}
 	var observed hostStartObservation
-	err := readInstallation(root, func() error {
+	err := readInstallation(root, func(installationID string) error {
 		var err error
 		observed, err = observeInstalledHost(ctx, root, generation, executable, readIdentity, readChannel)
+		observed.InstallationID = installationID
 		return err
 	})
 	if err != nil {
@@ -115,7 +130,7 @@ func observeInstalledHost(ctx context.Context, root, generation, executable stri
 	if ctx.Err() != nil {
 		return zero, ReasonStateIO
 	}
-	return hostStartObservation{identity: last}, nil
+	return hostStartObservation{HostStart: HostStart{Generation: g}, identity: last}, nil
 }
 
 func readHostStartRecords(root, generation string, readChannel func(string) (ChannelReceipt, error)) (hostStartRecords, error) {
