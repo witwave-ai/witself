@@ -103,6 +103,9 @@ func unavailableIntegrationTopology(err error) error {
 }
 
 type integrationRuntimeStatus struct {
+	// Keep the same record for bulk preview and endpoint selection. Connection
+	// fields (including the token path) never enter the public inventory.
+	saved        *transcriptcapture.Config
 	Runtime      string                         `json:"runtime"`
 	DisplayName  string                         `json:"display_name"`
 	Detection    integrationDetection           `json:"detection"`
@@ -175,11 +178,11 @@ func integrationsWriter() io.Writer {
 	return os.Stdout
 }
 
-func callInstallOneIntegration(args []string) int {
+func callInstallOneIntegration(args []string, refusal *string) int {
 	if installOneIntegration != nil {
 		return installOneIntegration(args)
 	}
-	return installCmd(args)
+	return installCmdWithRefusal(args, refusal)
 }
 
 func callUninstallOneIntegration(args []string) int {
@@ -285,6 +288,10 @@ func collectIntegrationsReportWithVerification(verify bool) integrationsReport {
 }
 
 func inspectIntegrationRuntime(runtimeName string, verify bool) integrationRuntimeStatus {
+	return inspectIntegrationBinding(runtimeName, verify, true)
+}
+
+func inspectIntegrationBinding(runtimeName string, verify, detect bool) integrationRuntimeStatus {
 	platform := integrationPlatformSupport(runtimeName, integrationCatalogGOOS)
 	status := integrationRuntimeStatus{
 		Runtime:     runtimeName,
@@ -298,7 +305,7 @@ func inspectIntegrationRuntime(runtimeName string, verify bool) integrationRunti
 			AdministratorHooks: supportsManagedHooksForPlatform(runtimeName, integrationCatalogGOOS),
 		},
 	}
-	if platform.SupportedOnPlatform {
+	if detect && platform.SupportedOnPlatform {
 		status.Detection = probeRuntimeForIntegrationCatalog(runtimeName)
 	} else {
 		status.Detection = integrationDetection{State: integrationDetectionSkipped, Message: platform.Reason}
@@ -355,6 +362,7 @@ func inspectIntegrationRuntime(runtimeName string, verify bool) integrationRunti
 		}
 		return status
 	}
+	status.saved = &cfg
 	status.Integration = integrationBindingStatus{
 		State:    integrationStateInstalled,
 		Account:  defaultString(cfg.Account, "default"),
@@ -550,7 +558,7 @@ func verifyInstalledIntegration(
 		}
 	}
 	// Hooks and tools refuse such a record, so it is not healthy either.
-	if _, err := installedEndpointAccount(cfg); errors.Is(err, errInstalledEndpoint) {
+	if _, err := installedEndpointAccount(cfg); err != nil && cfg.Account != "" {
 		return integrationVerificationStatus{
 			State:   integrationVerificationDrifted,
 			Message: err.Error(),
@@ -903,10 +911,7 @@ func bulkInstallPreview(
 	setFlags map[string]bool,
 	account, realm, agent, location, endpoint, tokenFile string,
 ) (string, string) {
-	switch status.Integration.State {
-	case integrationStateError:
-		return "blocked", status.Integration.Message
-	case integrationStateNotInstalled:
+	if status.Integration.State == integrationStateNotInstalled {
 		return "would install", ""
 	}
 
@@ -996,7 +1001,40 @@ func joinBulkDetails(parts ...string) string {
 	return strings.Join(nonempty, "; ")
 }
 
+// A routed installation normally has no saved endpoint. Resolve its
+// installed name, never a replacement account supplied on this command.
+func bulkTokenMatches(previous transcriptcapture.Config, endpoint string) bool {
+	if endpoint == "" {
+		return false
+	}
+	if previous.Endpoint != "" {
+		return sameEndpoint(previous.Endpoint, endpoint)
+	}
+	if previous.Account == "" {
+		return false
+	}
+	_, account, err := local.ResolveAccount(previous.Account)
+	return err == nil && account.Route != nil && sameEndpoint(account.Route.Endpoint, endpoint)
+}
+
 func installAllCmd(args []string) int {
+	return installBulkCmd(nil, args)
+}
+
+func bulkInstallTargets(targets []string) []integrationRuntimeStatus {
+	if targets == nil {
+		return collectIntegrationsReport().Runtimes
+	}
+	// Explicit targets have already been normalized. Leave discovery to
+	// installCmd so missing CLIs fail and routing-only needs no provider.
+	statuses := make([]integrationRuntimeStatus, 0, len(targets))
+	for _, target := range targets {
+		statuses = append(statuses, inspectIntegrationBinding(target, false, false))
+	}
+	return statuses
+}
+
+func installBulkCmd(targets, args []string) int {
 	fs := flag.NewFlagSet("install all", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	configureCommandUsage(fs, "usage: witself install all [--account NAME] [--realm NAME] [--agent NAME] [--location NAME] [--endpoint URL] [--token-file FILE] [--managed-hooks|--user-hooks] [--dry-run] [--json]")
@@ -1005,13 +1043,13 @@ func installAllCmd(args []string) int {
 	agent := fs.String("agent", "", "local agent name")
 	location := fs.String("location", strings.TrimSpace(os.Getenv("WITSELF_LOCATION")), "stable human label for this machine")
 	endpoint := fs.String("endpoint", "", "witself-server endpoint URL")
-	tokenFile := fs.String("token-file", "", "file containing an agent token")
+	tokenFile := fs.String("token-file", "", "agent token file for runtimes already installed for --endpoint")
 	dryRun := fs.Bool("dry-run", false, "show the plan without changing any runtime")
 	jsonOutput := fs.Bool("json", false, "emit stable machine-readable results")
 	managedHooks := fs.Bool("managed-hooks", false, "use administrator-managed hooks where supported")
 	userHooks := fs.Bool("user-hooks", false, "use user-scoped hooks where supported")
-	_ = fs.String("capture", transcriptcapture.ModeRaw, "not supported with install all")
-	_ = fs.Bool("routing-only", false, "not supported with install all")
+	capture := fs.String("capture", transcriptcapture.ModeRaw, "not supported with install all")
+	routingOnly := fs.Bool("routing-only", false, "not supported with install all")
 	if commandHelpRequested(args) {
 		args = []string{"--help"}
 	}
@@ -1025,7 +1063,7 @@ func installAllCmd(args []string) int {
 	setFlags := map[string]bool{}
 	fs.Visit(func(current *flag.Flag) { setFlags[current.Name] = true })
 	for _, unsupported := range []string{"capture", "routing-only"} {
-		if setFlags[unsupported] {
+		if targets == nil && setFlags[unsupported] {
 			fmt.Fprintf(os.Stderr, "witself: --%s is provider-specific and is not supported with `install all`; use an explicit runtime list\n", unsupported)
 			return 2
 		}
@@ -1050,12 +1088,29 @@ func installAllCmd(args []string) int {
 			forward = append(forward, "--"+option.name, option.value)
 		}
 	}
-	report := collectIntegrationsReport()
-	results := make([]bulkIntegrationResult, 0, len(report.Runtimes))
+	if targets != nil {
+		if setFlags["capture"] {
+			forward = append(forward, "--capture", *capture)
+		}
+		for _, name := range []string{"managed-hooks", "user-hooks", "routing-only"} {
+			if setFlags[name] {
+				forward = append(forward, "--"+name+"="+fs.Lookup(name).Value.String())
+			}
+		}
+	}
+	const missingEndpoint = "--token-file requires --endpoint for a runtime list or install all"
+	needsEndpoint := setFlags["token-file"] && *endpoint == ""
+	statuses := bulkInstallTargets(targets)
+	results := make([]bulkIntegrationResult, 0, len(statuses))
 	attempted := 0
 	exitCode := 0
-	for _, status := range report.Runtimes {
+	for _, status := range statuses {
 		if !status.Platform.SupportedOnPlatform {
+			if targets != nil {
+				results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "failed", Detail: status.Platform.Reason})
+				exitCode = 2
+				continue
+			}
 			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "unsupported", Detail: status.Platform.Reason})
 			continue
 		}
@@ -1065,19 +1120,49 @@ func installAllCmd(args []string) int {
 			continue
 		case integrationDetectionError:
 			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "failed", Detail: status.Detection.Message})
-			if exitCode == 0 {
-				exitCode = 1
-			}
+			exitCode = max(exitCode, 1)
+			continue
+		}
+		if status.Integration.State == integrationStateError {
+			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "blocked", Detail: status.Integration.Message})
+			exitCode = max(exitCode, 1)
+			continue
+		}
+		var previous transcriptcapture.Config
+		if status.saved != nil {
+			previous = *status.saved
+		}
+		if setFlags["token-file"] && *endpoint != "" && !bulkTokenMatches(previous, *endpoint) {
+			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "skipped", Detail: "not installed for this endpoint"})
 			continue
 		}
 		attempted++
-		action, detail := bulkInstallPreview(status, setFlags, *account, *realm, *agent, *location, *endpoint, *tokenFile)
-		hookArgs, hookDetail := bulkInstallHookArgs(status, setFlags, *managedHooks, *userHooks)
-		detail = joinBulkDetails(detail, hookDetail)
-		if action == "blocked" {
-			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: action, Detail: detail})
-			exitCode = 1
+		var refusal error
+		switch {
+		case needsEndpoint:
+			refusal = errors.New(missingEndpoint)
+		case !*routingOnly:
+			_, refusal = resolveInstallConnection(previous, *account, *endpoint, *tokenFile, setFlags)
+		}
+		if refusal != nil {
+			outcome := "failed"
+			if *dryRun {
+				outcome = "would refuse"
+			}
+			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: outcome, Detail: refusal.Error()})
+			exitCode = 2
 			continue
+		}
+		action, detail := bulkInstallPreview(status, setFlags, *account, *realm, *agent, *location, *endpoint, *tokenFile)
+		var hookArgs []string
+		var hookDetail string
+		if targets == nil {
+			hookArgs, hookDetail = bulkInstallHookArgs(status, setFlags, *managedHooks, *userHooks)
+			detail = joinBulkDetails(detail, hookDetail)
+		}
+		if *routingOnly {
+			action = "would refresh"
+			detail = "static routing only"
 		}
 		if *dryRun {
 			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: action, Detail: detail})
@@ -1088,20 +1173,22 @@ func installAllCmd(args []string) int {
 		}
 		runtimeArgs := append([]string{status.Runtime}, forward...)
 		runtimeArgs = append(runtimeArgs, hookArgs...)
+		failure := ""
 		code := runBulkIntegrationCommand(func() int {
-			return callInstallOneIntegration(runtimeArgs)
+			return callInstallOneIntegration(runtimeArgs, &failure)
 		})
 		if code != 0 {
-			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "failed", Detail: fmt.Sprintf("exit code %d", code)})
-			if code == 2 {
-				exitCode = 2
-			} else if exitCode == 0 {
-				exitCode = 1
+			if failure == "" {
+				failure = fmt.Sprintf("exit code %d", code)
 			}
+			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "failed", Detail: failure})
+			exitCode = max(exitCode, code)
 			continue
 		}
 		outcome := "installed"
-		if status.Integration.State == integrationStateInstalled {
+		if *routingOnly {
+			outcome, hookDetail = "refreshed", detail
+		} else if status.Integration.State == integrationStateInstalled {
 			outcome = "refreshed"
 			switch action {
 			case "would rebind":
@@ -1116,8 +1203,16 @@ func installAllCmd(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: encode bulk installation results: %v\n", err)
 		return 1
 	}
-	if attempted == 0 {
-		fmt.Fprintln(os.Stderr, "witself: no supported AI runtime with MCP capability was detected")
+	if attempted == 0 && needsEndpoint {
+		fmt.Fprintln(os.Stderr, "witself:", missingEndpoint)
+		return 2
+	}
+	if attempted == 0 && exitCode == 0 {
+		if setFlags["token-file"] {
+			fmt.Fprintln(os.Stderr, "witself: no selected runtime is installed for this endpoint")
+		} else {
+			fmt.Fprintln(os.Stderr, "witself: no supported AI runtime with MCP capability was detected")
+		}
 		return 1
 	}
 	return exitCode
@@ -1231,7 +1326,7 @@ func writeBulkIntegrationResults(w io.Writer, results []bulkIntegrationResult, d
 		switch result.Result {
 		case "installed", "refreshed", "rebound", "updated", "uninstalled", "would install", "would refresh", "would rebind", "would refresh/rebind", "would uninstall":
 			succeeded++
-		case "failed", "blocked":
+		case "failed", "blocked", "would refuse":
 			failed++
 		default:
 			skipped++
@@ -1271,7 +1366,7 @@ func summarizeBulkIntegrationResults(results []bulkIntegrationResult) bulkIntegr
 		switch result.Result {
 		case "installed", "refreshed", "rebound", "updated", "uninstalled", "would install", "would refresh", "would rebind", "would refresh/rebind", "would uninstall":
 			summary.Succeeded++
-		case "failed", "blocked":
+		case "failed", "blocked", "would refuse":
 			summary.Failed++
 		default:
 			summary.Skipped++

@@ -110,6 +110,7 @@ type configuredMCPBackend struct {
 	cfg             transcriptcapture.Config
 	curationProfile string
 	routeSnapshot   *local.Account
+	tokenOverride   string
 }
 
 // Pin the named account and its route (including hosted) at startup.
@@ -117,7 +118,13 @@ type configuredMCPBackend struct {
 func newConfiguredMCPBackend(cfg transcriptcapture.Config, profile string) (configuredMCPBackend, error) {
 	backend := configuredMCPBackend{cfg: cfg, curationProfile: profile}
 	if cfg.TokenFile != "" {
-		return backend, nil
+		managed, err := savedAccountTokenFile(cfg.TokenFile)
+		if err != nil {
+			return configuredMCPBackend{}, err
+		}
+		if !managed || cfg.Endpoint == "" {
+			return backend, nil
+		}
 	}
 	_, account, err := local.ResolveAccount(cfg.Account)
 	if err != nil {
@@ -128,6 +135,24 @@ func newConfiguredMCPBackend(cfg transcriptcapture.Config, profile string) (conf
 	}
 	backend.routeSnapshot = &account
 	return backend, nil
+}
+
+// Validate the original binding before substituting a separate credential.
+// Keep the saved record intact and pin the account that supplied the address.
+func newMCPServeBackend(cfg transcriptcapture.Config, profile, override string) (configuredMCPBackend, error) {
+	if override == "" {
+		return newConfiguredMCPBackend(cfg, profile)
+	}
+	account, err := installedEndpointAccount(cfg)
+	if err != nil {
+		return configuredMCPBackend{}, err
+	}
+	if err := checkIndependentTokenFile(override); err != nil {
+		return configuredMCPBackend{}, err
+	}
+	return configuredMCPBackend{
+		cfg: cfg, curationProfile: profile, routeSnapshot: account, tokenOverride: override,
+	}, nil
 }
 
 func (b configuredMCPBackend) connect(ctx context.Context) (agentConnection, error) {
@@ -162,7 +187,18 @@ func (b configuredMCPBackend) connectAndVerify(ctx context.Context, includeFacts
 }
 
 func (b configuredMCPBackend) connectRoute(ctx context.Context) (agentConnection, error) {
-	return connectInstalledAgent(ctx, b.cfg, b.routeSnapshot)
+	cfg := b.cfg
+	if b.tokenOverride != "" {
+		// A long-running client can outlive the file or a symlink to it.
+		if err := checkIndependentTokenFile(b.tokenOverride); err != nil {
+			return agentConnection{}, err
+		}
+		cfg.TokenFile = b.tokenOverride
+		if cfg.Endpoint == "" && b.routeSnapshot != nil && b.routeSnapshot.Route != nil {
+			cfg.Endpoint = b.routeSnapshot.Route.Endpoint
+		}
+	}
+	return connectInstalledAgent(ctx, cfg, b.routeSnapshot)
 }
 
 // Password generation is the one local-only tool. It never enters
@@ -1199,7 +1235,7 @@ func mcpCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself mcp: resolve token file: %v\n", err)
 			return 1
 		}
-		cfg.TokenFile = tokenPath
+		command.Server.TokenFileOverride = tokenPath
 	}
 	if err := runConfiguredMCPServer(context.Background(), cfg, command.Server, &mcp.StdioTransport{}); !isCleanMCPStdioShutdown(err) {
 		fmt.Fprintf(os.Stderr, "witself mcp: %v\n", err)
@@ -1214,7 +1250,7 @@ func runConfiguredMCPServer(ctx context.Context, cfg transcriptcapture.Config, o
 	// every backend operation; instruction construction adds no preflight.
 	options.IdentityAgentName = cfg.AgentName
 	profile := effectiveMCPProfile(options)
-	backend, err := newConfiguredMCPBackend(cfg, profile)
+	backend, err := newMCPServeBackend(cfg, profile, options.TokenFileOverride)
 	if err != nil {
 		return err
 	}
@@ -1291,6 +1327,7 @@ func newWitselfMCPServerForRuntime(backend witselfMCPBackend, runtimeName string
 type mcpServerOptions struct {
 	ReadOnly           bool
 	Profile            string
+	TokenFileOverride  string
 	NoValueTools       bool
 	ProviderServerName string
 	IdentityAgentName  string

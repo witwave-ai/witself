@@ -298,7 +298,13 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	cl := &http.Client{Timeout: 15 * time.Second}
+	// A 307 or 308 could replay the bootstrap credential in the POST body.
+	cl := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", endpoint, err)

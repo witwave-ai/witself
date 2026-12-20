@@ -247,6 +247,19 @@ func TestRouteGuardInstall(t *testing.T) {
 			if err := addGenericMCPUnchecked(f.cli, previous, binding); err != nil {
 				t.Fatal(err)
 			}
+			if tc.name == "endpoint-only" || tc.name == "file-only-managed" {
+				defer assertHomeUnchanged(t, f.witselfHome)()
+				_, stderr, code := capturePlanCLI(t, func() int { return installCmd(args) })
+				p.require(t, 0, 0, 0)
+				need := "--token-file"
+				if tc.name == "file-only-managed" {
+					need = "--endpoint"
+				}
+				if code != 2 || !strings.Contains(stderr, need) {
+					t.Fatalf("expected a refusal with recovery flags, exit %d", code)
+				}
+				return
+			}
 			_, stderr, code := capturePlanCLI(t, func() int { return installCmd(args) })
 			if tc.name == "after-clear" || tc.name == "empty-file" {
 				p.require(t, 1, 0, 1)
@@ -521,7 +534,7 @@ func TestRouteGuardInstallOtherAddress(t *testing.T) {
 			_, stderr, code := capturePlanCLI(t, func() int {
 				return installCmd([]string{cfg.Runtime, "--user-hooks", "--account", cfg.Account, "--realm", cfg.Realm, "--agent", cfg.Agent, "--endpoint", endpoint})
 			})
-			if code != 2 || stderr != "witself: this account has a local connection route; omit --endpoint to use it, or also give --token-file\n" {
+			if code != 2 || stderr != "witself: this account has a local connection route; omit --endpoint to use it, or also give --token-file with a token file that is not stored under a saved account\n" {
 				t.Errorf("exit %d: %q", code, stderr)
 			}
 			p.require(t, 0, 0, 0)
@@ -567,11 +580,12 @@ func TestRouteGuardVerify(t *testing.T) {
 	if got := verify(); got.State != integrationVerificationDrifted || got.Message != errInstalledEndpoint.Error() {
 		t.Errorf("beside a route: %s %q", got.State, got.Message)
 	}
-	// A record of an account that is not stored here is not judged by this.
+	// A forgotten account must produce the same reason as the hook.
 	if err := local.Delete(cfg.Account); err != nil {
 		t.Fatal(err)
 	}
-	if got := verify(); got.State != integrationVerificationHealthy {
+	_, _, missing := local.ResolveAccount(cfg.Account)
+	if got := verify(); missing == nil || got.State != integrationVerificationDrifted || got.Message != missing.Error() {
 		t.Errorf("without the account: %s %q", got.State, got.Message)
 	}
 	p.require(t, 1, 0, 0)

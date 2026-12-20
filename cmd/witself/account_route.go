@@ -59,6 +59,10 @@ func accountRouteCmd(args []string) int {
 			return 1
 		}
 	}
+	if route == nil && acct.Route == nil {
+		_, _ = fmt.Fprintln(os.Stdout, "connection route cleared")
+		return 0
+	}
 	if err := local.SetRoute(name, route); err != nil {
 		fmt.Fprintln(os.Stderr, "witself: cannot save connection route")
 		return 1
@@ -70,16 +74,23 @@ func accountRouteCmd(args []string) int {
 	}
 	for _, runtime := range transcriptcapture.SupportedRuntimes() {
 		cfg, err := transcriptcapture.LoadConfig(runtime)
-		if err != nil || cfg.Account != name || cfg.Endpoint == "" || cfg.TokenFile != "" {
+		if err != nil || cfg.Account != name || cfg.Endpoint == "" {
+			continue
+		}
+		managed, err := savedAccountTokenFile(cfg.TokenFile)
+		if err != nil || (cfg.TokenFile != "" && !managed) {
 			continue
 		}
 		install := "witself install " + runtime + " --account " + name + " --realm " + cfg.Realm + " --agent " + cfg.Agent
 		if cfg.HookMode == transcriptcapture.HookModeUser && supportsManagedHooks(runtime) {
 			install += " --user-hooks" // the default would replace them with managed hooks
 		}
+		if managed {
+			install += " --token-file="
+		}
 		if route == nil {
 			install += " --endpoint=" // without a route, installing again keeps the saved endpoint
-		} else if cfg.Endpoint == route.Endpoint {
+		} else if sameEndpoint(cfg.Endpoint, route.Endpoint) {
 			continue
 		}
 		fmt.Fprintf(os.Stderr, "witself: the %s integration keeps its own endpoint; run %q to use the new connection\n", runtime, install)
