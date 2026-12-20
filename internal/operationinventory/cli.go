@@ -129,6 +129,7 @@ var cliViews = []struct {
 	{"main.go", cliView{"authCmd", "auth", "args[0]", "", token.NEQ}},
 	{"main.go", cliView{"factCmd", "fact", "args[0]", "", token.ILLEGAL}},
 	{"main.go", cliView{"factSubjectCmd", "fact subject", "args[0]", "", token.ILLEGAL}},
+	{"main.go", cliView{"localCmd", "local", "verb", "", token.ILLEGAL}},
 	{"main.go", cliView{"operatorCmd", "operator", "args[0]", "", token.ILLEGAL}},
 	{"main.go", cliView{"realmCmd", "realm", "args[0]", "", token.ILLEGAL}},
 	{"main.go", cliView{"selfCmd", "self", "args[0]", "", token.ILLEGAL}},
@@ -209,7 +210,7 @@ var cliDispatchExclusions = []cliDispatchID{
 	{"dsh_composed_config.go", "dshExecutableInclude"},        // Recognizes a directive in configuration.
 	{"legal.go", "legalKnownSlug"},                            // Validates the document operand.
 	{"main.go", "main"},                                       // Selects startup behavior before run.
-	{"main.go", "journalRepairInvocation"},                    // Recognizes the repair path during startup.
+	{"main.go", "localCellInvocation"},                        // Exempts local cell operations from cleanup.
 	{"main.go", "applyStartupWitselfHome"},                    // Selects a home during startup.
 	{"message_runner_cleanup.go", "legacyRunnerServeRuntime"}, // Matches arguments of retired processes.
 }

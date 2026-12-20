@@ -1347,6 +1347,8 @@ begins during cancellation, settle it and retry closing the account. Export
 anything you want to keep before closing. Uninstalling alone does not cancel a
 subscription or close an account. See the [rollout and recovery
 requirements](account-closure-billing.md).
+When close clears the local binding, it also removes the operator and agent
+tokens for that name.
 
 Flags:
 
@@ -6305,11 +6307,18 @@ stopped database (no live recorded component, no `pg/postmaster.pid`, a
 `pg_controldata` state of `shut down`) and starts no program but
 `pg_controldata` from `--pgbin`, at admission and before its witness. `delete`
 likewise refuses while a recorded component is live
-(`local_checkpoint_state_unsupported`). `witself local` with anything but
-`checkpoint` prints a fixed usage line on standard error and exits 2.
+(`local_checkpoint_state_unsupported`).
 
-Every call must carry `--checkpoint-mode=cold-v1`; without it, or with another
-value, it refuses with `local_checkpoint_command_disabled`, exit 2, touching
+Without a verb, or with a verb other than `install`, `status`, `remove` or
+`checkpoint`, `witself local` exits 2 and writes the following usage line to
+standard error.
+
+```text
+usage: witself local install|status|remove --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH
+```
+
+Every checkpoint call must carry `--checkpoint-mode=cold-v1`. Without it or
+with another value, the command refuses with `local_checkpoint_command_disabled`, exit 2, touching
 nothing in the root. No environment variable, configuration or discovery
 selects it.
 `--root` is the cell root's absolute path. `--timeout` (positive, default `30s`)
@@ -6657,6 +6666,98 @@ command succeeds.
 On Windows, `delete` also removes a checkpoint whose witness file is read-only,
 has been replaced by an empty directory, or changed after `delete` checked the
 tree; the witness's access list is not re-checked at removal.
+
+### `witself local install`
+
+Prepare a stopped cell on Linux amd64 and save its sign-in under a new local
+account name. **A released program has no production trust root** and refuses
+installation with `set_refused` and `set_reason` of `no_trust_root` after the
+initial checks. There is no flag to supply a trust root.
+
+| Flag | Description |
+|---|---|
+| `--root` | Required absolute path for the installation. |
+| `--set` | Required absolute path to the component set directory. |
+| `--account` | Required unused local name, 1 to 64 lowercase ASCII letters, digits or hyphens, starting with a letter or digit. |
+| `--expires-in` | Required duration above zero and at most 24h, measured from command start. |
+
+All three commands below `witself local` that manage installations require their
+flags explicitly. Missing or empty flags, invalid syntax, relative paths,
+out-of-range durations and positional arguments exit 2 before reading the cell
+or sign-in. Help exits 0. After parsing, each command writes one JSON line on
+standard output with `operation`, `outcome` and, when applicable, `reason` and
+`message`. Success (`succeeded`) exits 0. A refusal (`refused`, no change)
+or failure (`failed`, changes possible) exits 1.
+
+Install success includes `installation_id`, `endpoint`, `account`, `account_id`,
+`realm`, `realm_id`, `operator_id`, `agent`, `agent_id`, `admitted_at` and
+`sign_in_expires_at`. Both times are UTC. The default realm and agent are
+both named `default`. The CLI saves both tokens privately. Once the cell
+starts, use the saved name with `--account`. If a start moves the port, check
+the new endpoint with `witself local status`, verify the server and repair the
+route with `witself account route set --local-endpoint URL NAME`.
+
+Refusals include `request_invalid`, `name_taken`, `sign_in_unavailable`,
+`unsupported`, `set_refused` (with `set_reason`), `archive_refused`,
+`prerequisite_missing`, `already_installed`, `unreadable`, `unfinished`, `busy`
+and `cancelled`. Another installation still unpacking programs can also give
+`unfinished`. Wait for it to finish. If installation fails with `failed`,
+inspect the root with `status`. A `sign_in_not_saved` failure includes the
+finished installation’s ID. Remove that installation and install again to
+obtain a new sign-in.
+
+### `witself local status`
+
+Observe a Linux installation without changing it.
+
+| Flag | Description |
+|---|---|
+| `--root` | Required absolute installation path. |
+
+Every observed state exits 0. The receipt includes `installation_id`, `state`,
+`ready` (both server and worker ready) and, when a manifest exists, `endpoint`.
+The first matching state wins.
+
+- `busy` means the cell is locked.
+- `unfinished` means a missing or incomplete manifest, retained removal,
+  or interrupted install or update.
+- `interrupted` means another operation was interrupted.
+- `running` means PostgreSQL, server and worker are alive and match their records.
+- `stopped` means none are alive.
+- `partial` covers the remaining combinations.
+
+Refusals exit 1 with `unsupported`, `request_invalid`, `not_installed`,
+`unreadable` or `cancelled`. Usage errors exit 2.
+
+### `witself local remove`
+
+Run on the same host and in the same login. Removal stops and unregisters
+the owned service and deletes the installation, **including its checkpoints**.
+It can finish removing a partially deleted cell or remove an installation
+that was cut off. It refuses a different installation, foreign content,
+another operation that did not finish, or a service it cannot establish as its own.
+
+| Flag | Description |
+|---|---|
+| `--root` | Required absolute installation path. |
+| `--installation-id` | Required ID from install or status. |
+| `--account` | Required local name. Use an unused name if sign-in was never saved or to keep an existing account. |
+
+A bound account needs a local route and a matching account ID. Before the
+first start records the ID, the endpoint must match. Without a manifest the
+command keeps the binding. On success (exit 0), `sign_in` is `cleared` for
+a matching sign-in, `absent` for an unused name or `kept` when ownership
+cannot be confirmed or the binding changed. Check a remaining sign-in before
+deleting it with `witself account forget`.
+
+Usage errors exit 2. Exit 1 reasons are `request_invalid`, `sign_in_unavailable`,
+`account_mismatch`, `unsupported`, `not_installed`, `other_installation`,
+`foreign_content`, `unreadable`, `unfinished`, `manager_unavailable`,
+`service_conflict`, `busy`, `cancelled`, `failed` or `sign_in_not_cleared`.
+Cancellation during inspection is a refusal. Once removal begins, `busy` or
+`cancelled` can follow a service stop, and `failed` can follow partial
+deletion. Retry with the same arguments. For `sign_in_not_cleared` the
+installation is gone. Use `witself account forget` to finish local cleanup.
 
 ## First Implementation Slice
 

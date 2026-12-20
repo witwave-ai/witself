@@ -314,7 +314,7 @@ it holds.
 When an account is closed out from under the CLI — the verification window
 expired and the reaper took it — the local name lives on with a dead token,
 and `witself account close` can no longer authenticate to clean it up. Drop the
-local binding only (this never contacts the server):
+local binding, operator token and agent tokens (this never contacts the server):
 
 ```sh
 witself account forget --account default --yes

@@ -16,22 +16,31 @@ func TestHostedCommandDependencyBoundary(t *testing.T) {
 	// are not available to this module's test job; that module cannot link this
 	// module's internal packages, and its own gate covers it.
 	for _, command := range []string{"witself-server", "witself-worker", "witself", "witself-admin", "witself-control-plane"} {
-		t.Run(command, func(t *testing.T) {
-			cmd := exec.Command("go", "list", "-deps", "./cmd/"+command)
-			cmd.Dir = "../.."
-			cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off")
-			out, err := cmd.Output()
-			if err != nil {
-				t.Fatal("hosted command dependency inspection failed")
-			}
-			for _, dependency := range strings.Fields(string(out)) {
-				for _, forbidden := range []string{"/internal/syncharness", "/internal/syncmodel", "/internal/localcell/trust", "/internal/tools/capturemix"} {
-					if strings.HasSuffix(dependency, forbidden) || strings.Contains(dependency, forbidden+"/") {
-						t.Fatal("harness or trust package entered shipped command dependency graph")
+		for _, target := range []string{"native", "linux-amd64"} {
+			t.Run(command+"/"+target, func(t *testing.T) {
+				cmd := exec.Command("go", "list", "-deps", "./cmd/"+command)
+				cmd.Dir = "../.."
+				cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off")
+				if target == "linux-amd64" {
+					cmd.Env = append(cmd.Env, "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+				}
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatal("hosted command dependency inspection failed")
+				}
+				blocked := []string{"/internal/syncharness", "/internal/syncmodel", "/internal/tools/capturemix"}
+				if command != "witself" {
+					blocked = append(blocked, "/internal/localcell/trust", "/internal/localcell/install")
+				}
+				for _, dependency := range strings.Fields(string(out)) {
+					for _, forbidden := range blocked {
+						if strings.HasSuffix(dependency, forbidden) || strings.Contains(dependency, forbidden+"/") {
+							t.Errorf("forbidden dependency %s", forbidden)
+						}
 					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
 

@@ -54,7 +54,7 @@ func main() {
 		if err := retireLegacyMessageRunnerServeTombstone(runtimeName); err != nil {
 			fmt.Fprintf(os.Stderr, "witself: warning: retire active legacy message runner: %v\n", err)
 		}
-	} else if !explicitCleanup && !journalRepairInvocation(args) {
+	} else if !explicitCleanup && !localCellInvocation(args) {
 		if err := retireLegacyMessageRunnersOnStartup(); err != nil {
 			fmt.Fprintf(os.Stderr, "witself: warning: retire legacy message runner: %v\n", err)
 			if errors.Is(err, legacyrunnercleanup.ErrUnownedService) {
@@ -67,9 +67,32 @@ func main() {
 	os.Exit(run(args))
 }
 
-// A repair refusal must leave the CLI home alone even when it lies inside the cell.
-func journalRepairInvocation(args []string) bool {
-	return len(args) >= 3 && args[0] == "local" && args[1] == "checkpoint" && args[2] == "repair-journal"
+// Skip unrelated service cleanup even for usage errors and help.
+func localCellInvocation(args []string) bool {
+	if len(args) < 2 || args[0] != "local" {
+		return false
+	}
+	switch args[1] {
+	case "install", "status", "remove":
+		return true
+	}
+	return len(args) >= 3 && args[1] == "checkpoint" && args[2] == "repair-journal"
+}
+
+func localCmd(args []string) int {
+	verb := ""
+	if len(args) > 0 {
+		verb = args[0]
+	}
+	switch verb {
+	case "install":
+		return runLocalCell(localInstallCommand, args[1:])
+	case "status":
+		return runLocalCell(localStatusCommand, args[1:])
+	case "remove":
+		return runLocalCell(localRemoveCommand, args[1:])
+	}
+	return localCheckpointNamespace(args)
 }
 
 func applyStartupWitselfHome(args []string) error {
@@ -202,7 +225,7 @@ func run(args []string) int {
 	case "tui":
 		return tuiCmd(args[1:])
 	case "local":
-		return localCheckpointNamespace(args[1:])
+		return localCmd(args[1:])
 	case "help", "--help", "-h":
 		usage(os.Stdout)
 		return 0
@@ -2855,11 +2878,9 @@ func accountEvents(args []string) int {
 	return 0
 }
 
-// the token file — without ever contacting a server. It exists for stranded
-// names: when the control plane closes an account the CLI didn't see close
-// (the pending-account reaper, a torn-down cell), the credentials are already
-// dead, so `witself account close` can't clean up the local half. Closing a live
-// account is `witself account close`, which retires the local name itself.
+// accountForget removes the local binding and its tokens without contacting a server.
+// A reaped account or torn-down cell leaves credentials that can no longer
+// authenticate. For a live account, account close retires the name itself.
 func accountForget(args []string) int {
 	fs := flag.NewFlagSet("account forget", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -2877,6 +2898,8 @@ func accountForget(args []string) int {
 	// Available answering "taken" is exactly what forget needs: the name is
 	// bound locally (config entry or token file), even if only half survives.
 	switch err := local.Available(*account); {
+	case err == nil && local.AgentTokensLeft(*account):
+		// A save or deletion stopped with only agent credentials left.
 	case err == nil:
 		fmt.Fprintf(os.Stderr, "witself: no local account named %q\n", *account)
 		return 1
@@ -2885,7 +2908,7 @@ func accountForget(args []string) int {
 		return 1
 	}
 	if !*yes {
-		fmt.Fprintf(os.Stderr, "witself: forgetting %q removes this machine's binding and token only — it does NOT close the account server-side (that is `witself account close`).\n    Nothing has changed yet; re-run with --yes to confirm.\n", *account)
+		fmt.Fprintf(os.Stderr, "witself: forgetting %q removes this machine's binding, operator token and agent tokens only — it does NOT close the account server-side (that is `witself account close`).\n    Nothing has changed yet; re-run with --yes to confirm.\n", *account)
 		return 2
 	}
 	if err := local.Delete(*account); err != nil {

@@ -397,8 +397,11 @@ func SetEmail(name, email string) error {
 	return write(cfg)
 }
 
-// Delete removes a named account's binding and token (used when it closes).
+// Delete drops the binding before removing agent and operator credentials.
 func Delete(name string) error {
+	if !ValidName(name) {
+		return ErrAccountProvisionJournalInvalid
+	}
 	cfg, err := Load()
 	if err != nil {
 		return err
@@ -407,19 +410,19 @@ func Delete(name string) error {
 	if err := write(cfg); err != nil {
 		return err
 	}
-	tp, err := TokenPath(name)
+	files, err := accountTokenFiles(name, true)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(tp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	_ = os.Remove(filepath.Dir(tp)) // the account's dir, if now empty
-	if lp, err := legacyTokenPath(name); err == nil {
-		if err := os.Remove(lp); err != nil && !errors.Is(err, os.ErrNotExist) {
+	for _, path := range files.paths {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
+	for _, dir := range files.dirs {
+		_ = os.Remove(dir)
+	}
+
 	return nil
 }
 

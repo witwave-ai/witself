@@ -278,7 +278,7 @@ var lcAdapterNames = []string{"Binaries", "Bytes", "Checkpoint", "CheckpointID",
 var lcAdapterHandler = []string{"localCheckpointCommand", "localCheckpointParse", "localCheckpointCallbacks", "localCheckpointRequest", "localCheckpointFailure", "localCheckpointObservation", "localCheckpointSummary"}
 
 // The command sources that may import os/signal, closed (LC-S7D2F4B2R G-3).
-var lcSignalFiles = []string{"dashboard.go", "local_checkpoint_adapter.go", "memory_curator_auto.go", "tui.go", "tui_console_child.go"}
+var lcSignalFiles = []string{"dashboard.go", "local_checkpoint_adapter.go", "local_install_adapter.go", "memory_curator_auto.go", "tui.go", "tui_console_child.go"}
 
 // Signal names and objects, only inside localCheckpointSignals (pinned text).
 var lcSignalNames = []string{"AfterFunc", "Background", "CancelFunc", "Interrupt", "NotifyContext", "SIGHUP", "SIGTERM"}
@@ -291,10 +291,10 @@ const lcSignalsEntry = `func localCheckpointSignals() (context.Context, context.
 }`
 
 // The released route: run's one case body, usage's one help line, the namespace.
-const lcRoute, lcHelp = "return localCheckpointNamespace(args[1:])", "  witself local checkpoint create|inspect|delete|repair-journal  Opt-in cold local-cell checkpoints (--checkpoint-mode=cold-v1); not restore-verified"
+const lcRoute, lcHelp = "return localCmd(args[1:])", "  witself local checkpoint create|inspect|delete|repair-journal  Opt-in cold local-cell checkpoints (--checkpoint-mode=cold-v1); not restore-verified"
 const lcNamespaceEntry = `func localCheckpointNamespace(args []string) int {
 	if len(args) == 0 || args[0] != "checkpoint" {
-		_, _ = io.WriteString(os.Stderr, "usage: witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n")
+		_, _ = io.WriteString(os.Stderr, "usage: witself local install|status|remove --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n")
 		return 2
 	}
 	if len(args) >= 2 && args[1] == "repair-journal" {
@@ -989,7 +989,7 @@ func TestLocalCheckpointDispatch(t *testing.T) {
 		if code != 2 || strings.Contains(stdout+stderr, root) || strings.Contains(stdout+stderr, lcSentinel) || !maps.Equal(before, lcaTree(t, filepath.Dir(root))) {
 			t.Fatal("a released spelling was not refused unchanged or echoed an argument")
 		}
-		if class == "" && (stdout != "" || stderr != "usage: witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n") {
+		if class == "" && (stdout != "" || stderr != "usage: witself local install|status|remove --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n") {
 			t.Fatal("the namespace usage line differs")
 		}
 		if class != "" {
