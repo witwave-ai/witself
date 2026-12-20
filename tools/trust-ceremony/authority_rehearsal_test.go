@@ -364,7 +364,13 @@ func (o testOpenSSL) fixtureSigningCopy(name string) string {
 
 func (o testOpenSSL) sign(doc, name string) string {
 	o.t.Helper()
-	key := o.fixtureSigningCopy(name)
+	return o.signWithKey(doc, o.fixtureSigningCopy(name))
+}
+
+// signWithKey signs with a private key file that the test wrote below its
+// temporary directory, as sign does with a committed fixture.
+func (o testOpenSSL) signWithKey(doc, key string) string {
+	o.t.Helper()
 	path := filepath.Join(o.t.TempDir(), "external signature.raw")
 	o.run("dgst", "-sha256", "-sign", key, "-out", path, doc)
 	if len(readTestFile(o.t, path)) != 384 {
@@ -469,8 +475,8 @@ func assertAssembledGolden(t *testing.T, openssl testOpenSSL, kind, fixture stri
 	for _, name := range names {
 		keys = append(keys, relabelPublic(t, name, publicLabel))
 	}
-	mustRunQuiet(t, assembleArgs(kind, publicDoc, keys, signatures))
-	assertNewFile(t, publicDoc+envelopeSuffix, want)
+	// The same fixture signers under the production label are refused.
+	refuseFile(t, assembleArgs(kind, publicDoc, keys, signatures), publicDoc+envelopeSuffix, "fixture_key_forbidden")
 }
 
 func signedVector(t *testing.T, openssl testOpenSSL, kind, vector string, names ...string) string {

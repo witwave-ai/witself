@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
@@ -27,8 +28,13 @@ func TestAuthorityBuilders(t *testing.T) {
 			a := relabelPublic(t, "root-a", label)
 			b := relabelPublic(t, "root-b", label)
 			out := filepath.Join(dir, label+".json")
-			args := rotationArgs(out, b, a, b)
-			mustRunQuiet(t, append(args, "--critical", "kind", "--critical", "new_root"))
+			args := append(rotationArgs(out, b, a, b), "--critical", "kind", "--critical", "new_root")
+			if label == publicLabel {
+				// The committed fixtures may not appear in a production-labelled document.
+				refuseFile(t, args, out, "fixture_key_forbidden")
+				continue
+			}
+			mustRunQuiet(t, args)
 			raw := assertNewFile(t, out, want)
 			if _, err := trust.ParseRootRotation(raw); err != nil {
 				t.Fatal("exact rotation bytes did not pass the strict parser")
@@ -225,12 +231,8 @@ func TestAuthorityBuilders(t *testing.T) {
 		}
 		path := writeTestFile(t, t.TempDir(), "synthetic.pem", pem.EncodeToMemory(&pem.Block{Type: publicLabel, Bytes: der}))
 		a := relabelPublic(t, "root-a", publicLabel)
-		mustRunQuiet(t, delegationArgs(out, []string{a}, []string{path}))
-		d, err := trust.ParseDelegation(readTestFile(t, out))
-		want, keyErr := trust.PublicKeyFromRSA(synthetic)
-		if err != nil || keyErr != nil || !slices.Equal(d.Keys, []trust.PublicKey{want}) {
-			t.Fatal("non-fixture public-only delegation did not pass the strict parser")
-		}
+		// A non-fixture release key does not admit a fixture root.
+		refuseFile(t, delegationArgs(out, []string{a}, []string{path}), out, "fixture_key_forbidden")
 	})
 
 	t.Run("second_root", func(t *testing.T) {
@@ -357,6 +359,14 @@ func TestAuthorityAssembly(t *testing.T) {
 		refuseFile(t, args, publicDoc+envelopeSuffix, "rehearsal_only")
 		mustRunQuiet(t, assembleArgs(kindComponent, testDoc, []string{publicFixture("release-1")}, signatures))
 		assertNewFile(t, testDoc+envelopeSuffix, adjacentFixture(t, "positive-base"))
+
+		// The label refusal comes before the document is read.
+		absent := filepath.Join(t.TempDir(), "absent component set.json")
+		err := quietRun(t, assembleArgs(kindComponent, absent, []string{publicKey}, signatures))
+		if err == nil || err.Error() != "rehearsal_only" {
+			t.Fatal("production-labelled component set with an absent document did not refuse rehearsal_only")
+		}
+		assertAbsentWithMessage(t, absent+envelopeSuffix, "rehearsal-only refusal left an envelope beside an absent document")
 	})
 
 	t.Run("lengths", func(t *testing.T) {
@@ -601,6 +611,12 @@ func TestAuthorityVerify(t *testing.T) {
 					t.Fatal("failed or short outcome write did not return output_unavailable after one attempt")
 				}
 			}
+			// A writer may report every byte written and still fail.
+			w := &brokenOutput{err: io.ErrClosedPipe, full: true}
+			err := run(args, w)
+			if err == nil || err.Error() != "output_unavailable" || w.calls != 1 {
+				t.Fatal("full-count outcome write with an error did not return output_unavailable after one attempt")
+			}
 		}
 	})
 }
@@ -608,10 +624,14 @@ func TestAuthorityVerify(t *testing.T) {
 type brokenOutput struct {
 	calls int
 	err   error
+	full  bool
 }
 
 func (w *brokenOutput) Write(p []byte) (int, error) {
 	w.calls++
+	if w.full {
+		return len(p), w.err
+	}
 	return len(p) - 1, w.err
 }
 
@@ -904,4 +924,251 @@ func TestAuthorityBoundaries(t *testing.T) {
 			t.Fatal("refused output directory did not stay empty")
 		}
 	})
+}
+
+// TestAuthorityProductionFixtures covers each position where a committed
+// fixture key can reach a production-labelled document the tool creates.
+func TestAuthorityProductionFixtures(t *testing.T) {
+	s1, s1Key := syntheticProductionKey(t, 2)
+	s2, s2Key := syntheticProductionKey(t, 4)
+	s3, s3Key := syntheticProductionKey(t, 6)
+	fa := relabelPublic(t, "root-a", publicLabel)
+	faCopy := relabelPublic(t, "root-a", publicLabel)
+	fb := relabelPublic(t, "root-b", publicLabel)
+	fr := relabelPublic(t, "release-1", publicLabel)
+	g1 := generateProductionSigner(t)
+	g2 := generateProductionSigner(t)
+
+	t.Run("builder_positions", func(t *testing.T) {
+		for _, tc := range []struct {
+			row  string
+			args func(out string) []string
+		}{
+			{"rotation_root", func(out string) []string { return rotationArgs(out, s2, fa) }},
+			{"rotation_second_root", func(out string) []string { return rotationArgs(out, s2, s1, fa) }},
+			{"rotation_new_root", func(out string) []string { return rotationArgs(out, fb, s1) }},
+			{"delegation_root", func(out string) []string { return delegationArgs(out, []string{fa}, []string{s2, s3}) }},
+			{"delegation_second_root", func(out string) []string { return delegationArgs(out, []string{s1, fa}, []string{s2, s3}) }},
+		} {
+			t.Run(tc.row, func(t *testing.T) {
+				out := filepath.Join(t.TempDir(), "authority.json")
+				refuseNamed(t, tc.row, tc.args(out), out, "fixture_key_forbidden")
+			})
+		}
+	})
+
+	t.Run("assembly_positions", func(t *testing.T) {
+		openssl := requireOpenSSL(t)
+		row := func(name, kind, doc string, keys, signatures []string) {
+			t.Run(name, func(t *testing.T) {
+				refuseNamed(t, name, assembleArgs(kind, doc, keys, signatures), doc+envelopeSuffix, "fixture_key_forbidden")
+			})
+		}
+		doc := writeRotationDoc(t, g1.key)
+		row("rotation_signer", kindRotation, doc, []string{fa, g1.public},
+			[]string{openssl.sign(doc, "root-a"), openssl.signWithKey(doc, g1.private)})
+		// A rotation's new root must also sign it, so this fixture is a signer too.
+		doc = writeRotationDoc(t, fixturePublicKey(t, "root-b"))
+		row("rotation_new_root", kindRotation, doc, []string{g1.public, fb},
+			[]string{openssl.signWithKey(doc, g1.private), openssl.sign(doc, "root-b")})
+		doc = writeDelegationDoc(t, s1Key, s2Key)
+		row("delegation_signer", kindDelegation, doc, []string{fa}, []string{openssl.sign(doc, "root-a")})
+		doc = writeDelegationDoc(t, s1Key, fixturePublicKey(t, "release-1"))
+		row("delegation_named_key", kindDelegation, doc, []string{g1.public},
+			[]string{openssl.signWithKey(doc, g1.private)})
+	})
+
+	t.Run("builder_positives", func(t *testing.T) {
+		dir := t.TempDir()
+		rotation := filepath.Join(dir, "rotation.json")
+		mustRunNamed(t, "builder_rotation", rotationArgs(rotation, s2, s1))
+		assertExactOutput(t, "builder_rotation", rotation, marshalTestDoc(t, trust.RootRotation{
+			FormatVersion: 1, Critical: []string{}, Kind: kindRotation, RootSequence: 1, NewSequence: 2,
+			IssuedAt: fixtureIssued, ExpiresAt: fixtureExpires, NewRoot: s2Key,
+		}))
+		delegation := filepath.Join(dir, "delegation.json")
+		mustRunNamed(t, "builder_delegation", delegationArgs(delegation, []string{s1}, []string{s2, s3}))
+		want := testDelegation(t, 1, 1)
+		want.Keys = []trust.PublicKey{s2Key, s3Key}
+		assertExactOutput(t, "builder_delegation", delegation, marshalTestDoc(t, want))
+	})
+
+	t.Run("assembly_positives", func(t *testing.T) {
+		openssl := requireOpenSSL(t)
+		dir := t.TempDir()
+		delegation := filepath.Join(dir, "delegation.json")
+		mustRunNamed(t, "ceremony_delegation_build", delegationArgs(delegation, []string{g1.public}, []string{s1, s2}))
+		sig := openssl.signWithKey(delegation, g1.private)
+		mustRunNamed(t, "ceremony_delegation_assemble", assembleArgs(kindDelegation, delegation, []string{g1.public}, []string{sig}))
+		assertPrivateFile(t, delegation+envelopeSuffix)
+		envelope, err := trust.ParseEnvelope(readTestFile(t, delegation+envelopeSuffix))
+		if err != nil || len(envelope.Signatures) != 1 || envelope.Signatures[0].KeyID != g1.key.KeyID ||
+			envelope.Signatures[0].Signature != base64.StdEncoding.EncodeToString(readTestFile(t, sig)) {
+			t.Fatal("ceremony_delegation_assemble: envelope did not carry the generated signer's signature")
+		}
+		assertVerify(t, verifyArgs(kindDelegation, delegation, g1.public, s1, s2), true, "accepted", "fresh")
+
+		rotation := filepath.Join(dir, "rotation.json")
+		mustRunNamed(t, "ceremony_rotation_build", rotationArgs(rotation, g2.public, g1.public))
+		sigs := []string{openssl.signWithKey(rotation, g1.private), openssl.signWithKey(rotation, g2.private)}
+		mustRunNamed(t, "ceremony_rotation_assemble", assembleArgs(kindRotation, rotation, []string{g1.public, g2.public}, sigs))
+		assertPrivateFile(t, rotation+envelopeSuffix)
+		assertVerify(t, verifyArgs(kindRotation, rotation, g1.public, g2.public), true, "accepted", "fresh")
+	})
+
+	t.Run("builder_precedence", func(t *testing.T) {
+		for _, tc := range []struct {
+			row, reason string
+			args        func(out string) []string
+		}{
+			{"rotation_sequence", "sequence_invalid", func(out string) []string {
+				return replaceFlag(rotationArgs(out, s1, fa), "--root-sequence", "0")
+			}},
+			{"rotation_expiry", "invalid_document", func(out string) []string {
+				return replaceFlag(rotationArgs(out, s1, fa), "--expires-at", fixtureIssued)
+			}},
+			{"rotation_unchanged_root", "sequence_invalid", func(out string) []string { return rotationArgs(out, faCopy, fa) }},
+			{"delegation_root_as_release", "wrong_signer", func(out string) []string {
+				return delegationArgs(out, []string{fa}, []string{faCopy})
+			}},
+			{"delegation_sequence", "sequence_invalid", func(out string) []string {
+				return replaceFlag(delegationArgs(out, []string{fa}, []string{s1}), "--delegation-sequence", "0")
+			}},
+			// A fixture release key was refused before the sequences before this change.
+			{"delegation_release_before_sequence", "fixture_key_forbidden", func(out string) []string {
+				return replaceFlag(delegationArgs(out, []string{s1}, []string{fr}), "--delegation-sequence", "0")
+			}},
+		} {
+			t.Run(tc.row, func(t *testing.T) {
+				out := filepath.Join(t.TempDir(), "authority.json")
+				refuseNamed(t, tc.row, tc.args(out), out, tc.reason)
+			})
+		}
+	})
+
+	t.Run("assembly_precedence", func(t *testing.T) {
+		openssl := requireOpenSSL(t)
+		row := func(name, reason, kind, doc string, keys, signatures []string) {
+			t.Run(name, func(t *testing.T) {
+				refuseNamed(t, name, assembleArgs(kind, doc, keys, signatures), doc+envelopeSuffix, reason)
+			})
+		}
+		doc := writeDelegationDoc(t, s1Key)
+		bad := corruptTestSignature(t, openssl.sign(doc, "root-a"))
+		row("delegation_signature", "signature_invalid", kindDelegation, doc, []string{fa}, []string{bad})
+		doc = writeRotationDoc(t, s1Key)
+		row("rotation_new_root_unsigned", "wrong_signer", kindRotation, doc, []string{fa, g1.public},
+			[]string{openssl.sign(doc, "root-a"), openssl.signWithKey(doc, g1.private)})
+		doc = writeDelegationDoc(t, g1.key, fixturePublicKey(t, "release-1"))
+		row("delegation_signer_named", "wrong_signer", kindDelegation, doc, []string{g1.public},
+			[]string{openssl.signWithKey(doc, g1.private)})
+	})
+}
+
+type productionSigner struct {
+	public, private string
+	key             trust.PublicKey
+}
+
+// generateProductionSigner creates an RSA-3072 key pair below the test's
+// temporary directory: a production-labelled public key for the tool and a
+// private key for the OpenSSL helper.
+func generateProductionSigner(t *testing.T) productionSigner {
+	t.Helper()
+	private, err := rsa.GenerateKey(rand.Reader, 3072)
+	if err != nil {
+		t.Fatal("could not generate a test signing key")
+	}
+	key, err := trust.PublicKeyFromRSA(&private.PublicKey)
+	if err != nil {
+		t.Fatal("generated test signing key was not an accepted public key")
+	}
+	assertNotFixture(t, key)
+	der, err := x509.MarshalPKIXPublicKey(&private.PublicKey)
+	if err != nil {
+		t.Fatal("could not encode the generated public key")
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal("could not encode the generated signing key")
+	}
+	privatePath := writeTestFile(t, privateTestDir(t), "generated signing key.pem",
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+	assertPrivateFile(t, privatePath)
+	publicPath := writeTestFile(t, t.TempDir(), "generated public key.pem",
+		pem.EncodeToMemory(&pem.Block{Type: publicLabel, Bytes: der}))
+	return productionSigner{public: publicPath, private: privatePath, key: key}
+}
+
+// syntheticProductionKey writes a production-labelled public key that has no
+// private half and is not a committed fixture.
+func syntheticProductionKey(t *testing.T, offset int64) (string, trust.PublicKey) {
+	t.Helper()
+	release, err := trust.ParsePublicKey(fixturePublicKey(t, "release-1"))
+	if err != nil {
+		t.Fatal("could not interpret the fixture public key")
+	}
+	synthetic := &rsa.PublicKey{N: new(big.Int).Add(release.N, big.NewInt(offset)), E: 65537}
+	key, err := trust.PublicKeyFromRSA(synthetic)
+	if err != nil {
+		t.Fatal("synthetic public key was not an accepted public key")
+	}
+	assertNotFixture(t, key)
+	der, err := x509.MarshalPKIXPublicKey(synthetic)
+	if err != nil {
+		t.Fatal("could not encode the synthetic public-only SPKI")
+	}
+	path := writeTestFile(t, t.TempDir(), "synthetic public key.pem", pem.EncodeToMemory(&pem.Block{Type: publicLabel, Bytes: der}))
+	return path, key
+}
+
+func assertNotFixture(t *testing.T, key trust.PublicKey) {
+	t.Helper()
+	for _, name := range []string{"root-a", "root-b", "release-1", "release-2", "revoked-1"} {
+		if fixturePublicKey(t, name).KeyID == key.KeyID {
+			t.Fatal("test key unexpectedly matched a committed fixture")
+		}
+	}
+}
+
+// writeRotationDoc writes an unsigned rotation from root sequence 1 to newRoot.
+func writeRotationDoc(t *testing.T, newRoot trust.PublicKey) string {
+	t.Helper()
+	doc := trust.RootRotation{
+		FormatVersion: 1, Critical: []string{}, Kind: kindRotation, RootSequence: 1, NewSequence: 2,
+		IssuedAt: fixtureIssued, ExpiresAt: fixtureExpires, NewRoot: newRoot,
+	}
+	return writeTestFile(t, t.TempDir(), "rotation.json", marshalTestDoc(t, doc))
+}
+
+// writeDelegationDoc writes an unsigned delegation at sequences 1/1 that names keys.
+func writeDelegationDoc(t *testing.T, keys ...trust.PublicKey) string {
+	t.Helper()
+	doc := testDelegation(t, 1, 1)
+	doc.Keys = keys
+	return writeTestFile(t, t.TempDir(), "delegation.json", marshalTestDoc(t, doc))
+}
+
+// refuseNamed is refuseFile with the row named in its fatal text.
+func refuseNamed(t *testing.T, row string, args []string, out, reason string) {
+	t.Helper()
+	if err := quietRun(t, args); err == nil || err.Error() != reason {
+		t.Fatalf("%s: expected refusal %s", row, reason)
+	}
+	assertAbsentWithMessage(t, out, row+": refusal left its output path")
+}
+
+func mustRunNamed(t *testing.T, row string, args []string) {
+	t.Helper()
+	if err := quietRun(t, args); err != nil {
+		t.Fatalf("%s: expected success, got refusal %s", row, err)
+	}
+}
+
+func assertExactOutput(t *testing.T, row, path string, want []byte) {
+	t.Helper()
+	assertPrivateFile(t, path)
+	if !bytes.Equal(readTestFile(t, path), want) {
+		t.Fatalf("%s: output differed from the exact expected bytes", row)
+	}
 }
