@@ -678,27 +678,51 @@ func TestInstallationStructureLinks(t *testing.T) {
 			name     string
 			links    []int // The last answer repeats.
 			accepted bool
+			before   bool // Accepted before the locks are held.
 			looks    int
 		}{
-			{"replaced_once", []int{0, 1}, true, 2},
-			{"always_unlinked", []int{0}, false, installationRecordLooks},
-			{"second_link", []int{2, 1}, false, 1},
-			{"unlinked_then_second_link", []int{0, 2, 1}, false, 2},
+			{"replaced_once", []int{0, 1}, true, true, 2},
+			{"always_unlinked", []int{0}, false, true, installationRecordLooks},
+			{"second_link", []int{2, 1}, false, false, 1},
+			{"unlinked_then_second_link", []int{0, 2, 1}, false, false, 2},
 		} {
-			t.Run(row.name+"/"+name, func(t *testing.T) {
-				looks := 0
-				got := installationStructureWith(root, func(path string) (os.FileInfo, error) {
-					info, err := os.Lstat(path)
-					if err != nil || path != filepath.Join(root, name) {
-						return info, err
+			for _, when := range []struct {
+				name     string
+				check    func(os.FileInfo) bool
+				accepted bool
+			}{
+				{"", installationFile, row.accepted},
+				{"before_locks/", installationFileOrReplaced, row.before},
+			} {
+				t.Run(when.name+row.name+"/"+name, func(t *testing.T) {
+					looks := 0
+					got := installationStructureWith(root, func(path string) (os.FileInfo, error) {
+						info, err := os.Lstat(path)
+						if err != nil || path != filepath.Join(root, name) {
+							return info, err
+						}
+						looks++
+						return linkedInstallationInfo{info, row.links[min(looks, len(row.links))-1]}, nil
+					}, when.check)
+					if got != when.accepted || looks != row.looks {
+						t.Fatalf("accepted %t after %d looks, want %t after %d", got, looks, when.accepted, row.looks)
 					}
-					looks++
-					return linkedInstallationInfo{info, row.links[min(looks, len(row.links))-1]}, nil
 				})
-				if got != row.accepted || looks != row.looks {
-					t.Fatalf("accepted %t after %d looks, want %t after %d", got, looks, row.accepted, row.looks)
-				}
-			})
+			}
+		}
+	}
+}
+
+// A replaced record that was never private is no sign of another writer.
+func TestInstallationReplacedRecordMode(t *testing.T) {
+	root := installedRoot(t)
+	path := filepath.Join(root, "channel", "receipt.json")
+	for _, mode := range []os.FileMode{0o600, 0o640} {
+		requireInstallationPublishFixture(t, os.Chmod(path, mode))
+		info, err := os.Lstat(path)
+		requireInstallationPublishFixture(t, err)
+		if got := installationFileOrReplaced(linkedInstallationInfo{info, 0}); got != (mode == 0o600) {
+			t.Fatalf("replaced record with mode %o accepted: %t", mode, got)
 		}
 	}
 }

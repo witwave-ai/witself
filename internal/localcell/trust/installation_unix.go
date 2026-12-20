@@ -36,6 +36,10 @@ func installationFileUnlinked(info os.FileInfo) bool {
 	return ok && stat.Nlink == 0
 }
 
+func installationFileOrReplaced(info os.FileInfo) bool {
+	return installationFile(info) || info.Mode() == 0o600 && privateOwned(info) && installationFileUnlinked(info)
+}
+
 // These checks detect changes at the checkpoints. The same user can still
 // exchange a directory between a successful check and the next use of a path.
 func installationRootMatches(root *os.File) bool {
@@ -79,10 +83,18 @@ func openInstallationRoot(path string) (*os.File, error) {
 const installationRecordLooks = 4
 
 func installationStructure(root string) bool {
-	return installationStructureWith(root, os.Lstat)
+	return installationStructureWith(root, os.Lstat, installationFile)
 }
 
-func installationStructureWith(root string, lstat func(string) (os.FileInfo, error)) bool {
+// Before a session holds the locks, another writer can be replacing records,
+// and a name can lead to the replaced file for longer than any number of looks.
+// Accept that file here. The attempt to lock then meets the writer, and once
+// the locks are held installationStructure judges again.
+func installationStructureBeforeFences(root string) bool {
+	return installationStructureWith(root, os.Lstat, installationFileOrReplaced)
+}
+
+func installationStructureWith(root string, lstat func(string) (os.FileInfo, error), accepted func(os.FileInfo) bool) bool {
 	for _, name := range installationRecordNames() {
 		path := filepath.Join(root, name)
 		if !installationDirectory(filepath.Dir(path)) {
@@ -92,7 +104,7 @@ func installationStructureWith(root string, lstat func(string) (os.FileInfo, err
 		for looks := 1; looks < installationRecordLooks && err == nil && installationFileUnlinked(info); looks++ {
 			info, err = lstat(path)
 		}
-		if err != nil || !installationFile(info) {
+		if err != nil || !accepted(info) {
 			return false
 		}
 	}

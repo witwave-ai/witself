@@ -62,7 +62,7 @@ func openWriterSessionWith(ctx context.Context, root string, acquire func(contex
 		return nil, err
 	}
 	s.id, err = lockfile.DecodeInstallationRecord(s.raw, physical, strconv.Itoa(os.Geteuid()))
-	if err != nil || !installationStructure(physical) {
+	if err != nil || !installationStructureBeforeFences(physical) {
 		return nil, ReasonInstallationInvalid
 	}
 
