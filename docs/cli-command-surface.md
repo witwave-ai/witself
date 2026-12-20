@@ -1095,7 +1095,15 @@ immediately. **Restart a running MCP server after setting or clearing a route:**
 it retains its startup connection route, and still verifies `/v1/self` identity.
 Live MCP re-binding is deferred. Plan and billing commands are hosted-only:
 without an explicit endpoint, they refuse a routed account with a value-free
-error before any credential read or directory lookup. Account-console manager
+error before any credential read or directory lookup. Managed `realm delete`,
+`account change-email`, `account resend-verification`, `account close`,
+`realm email-alias request`, `realm email-alias list`, `email-domain request`
+and `email-domain list` refuse routed accounts before reading the operator token,
+even with an explicit control-plane URL. `account recover` refuses a routed
+name, and with `--id` it never replaces the token of a routed name. An
+integration that was installed with an explicit `--endpoint` keeps that
+endpoint: after setting a route, install it again with the route's address as
+`--endpoint`. Account-console manager
 trust uses a named account's local route without consulting the directory. The
 route must be a loopback HTTP origin matching the selected connection. The
 account's distinct operator credential must verify through `/v1/whoami`, and
@@ -1342,7 +1350,9 @@ Close an empty realm. The normal named-account path uses the managed control
 plane so the realm's canonical email route is permanently retired before the
 cell soft-deletes the realm. Supplying both `--endpoint` and `--token-file`
 selects the portable self-hosted path, which deletes the empty realm directly.
-Operator/admin only.
+An account with a local connection route has no managed close: pass `--endpoint`
+with the route's address to delete the empty realm on that server. Operator/admin
+only.
 
 Flags:
 

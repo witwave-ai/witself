@@ -9,7 +9,6 @@ import (
 
 	"github.com/witwave-ai/witself/internal/client"
 	"github.com/witwave-ai/witself/internal/id"
-	"github.com/witwave-ai/witself/internal/local"
 )
 
 func realmEmailAliasCmd(args []string) int {
@@ -46,7 +45,7 @@ func resolveControlPlaneAccountOperator(
 	if strings.TrimSpace(accountID) != "" {
 		return "", "", fmt.Errorf("--account-id is only used with --token-file")
 	}
-	_, account, token, err := local.Resolve(accountName)
+	_, account, token, err := resolveHostedOperator(accountName)
 	if err != nil {
 		return "", "", err
 	}

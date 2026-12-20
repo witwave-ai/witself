@@ -351,6 +351,33 @@ func connect(ctx context.Context, accountName, endpoint, tokenFile string) (stri
 	return cellEndpoint, tok, nil
 }
 
+var errLocalRoute = errors.New("this command is not available on a local connection route")
+
+// resolveHostedOperator refuses a local route before opening the operator token.
+// It reads the binding once more after the token: if a route was set meanwhile,
+// the token may already belong to the local server.
+func resolveHostedOperator(accountName string) (name string, acct local.Account, token string, err error) {
+	name, metadata, err := local.ResolveAccount(accountName)
+	if err != nil {
+		return "", local.Account{}, "", err
+	}
+	if metadata.Route != nil {
+		return "", local.Account{}, "", errLocalRoute
+	}
+	_, _, token, err = local.Resolve(name)
+	if err != nil {
+		return "", local.Account{}, "", err
+	}
+	_, acct, err = local.ResolveAccount(name)
+	if err != nil {
+		return "", local.Account{}, "", err
+	}
+	if acct.Route != nil || acct.ID != metadata.ID {
+		return "", local.Account{}, "", errLocalRoute
+	}
+	return name, acct, token, nil
+}
+
 type accountLocator func(context.Context, string, string) (string, string, error)
 
 // Ordinary connection resolution shares a directory seam. Console trust has
@@ -608,7 +635,7 @@ func realmDelete(args []string) int {
 	// realm. Explicit endpoint/token material remains the portable self-hosted
 	// direct-delete path.
 	if *endpoint == "" && *tokenFile == "" {
-		_, acct, tok, err := local.Resolve(*account)
+		_, acct, tok, err := resolveHostedOperator(*account)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 			return 1
@@ -1934,7 +1961,7 @@ func accountChangeEmail(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: witself account change-email --new-email EMAIL [--code CODE] [--account NAME]")
 		return 2
 	}
-	name, acct, tok, err := local.Resolve(*account)
+	name, acct, tok, err := resolveHostedOperator(*account)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
@@ -2055,7 +2082,8 @@ func accountResume(args []string) int {
 
 // accountRecover is lost-token recovery: request a code to the account's
 // email, then redeem it for a fresh owner credential. Requesting changes
-// nothing; redeeming rotates every live root token.
+// nothing; redeeming rotates every live root token. The hosted service recovers
+// only its own credentials, so a binding with a local route keeps its token.
 func accountRecover(args []string) int {
 	fs := flag.NewFlagSet("account recover", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -2092,6 +2120,10 @@ func accountRecover(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: no local account named %q (try `witself account list`, or --id acc_ID)\n", lookup)
 			return 1
 		}
+		if a.Route != nil {
+			fmt.Fprintf(os.Stderr, "witself: %v\n", errLocalRoute)
+			return 1
+		}
 		accountID, targetName = a.ID, lookup
 	} else {
 		if !strings.HasPrefix(*id, "acc_") {
@@ -2100,16 +2132,21 @@ func accountRecover(args []string) int {
 		}
 		accountID = *id
 		for n, a := range cfg.Accounts {
-			if a.ID == accountID {
-				targetName = n // an existing binding refreshes in place
+			if a.ID == accountID && a.Route == nil {
+				targetName = n // an existing hosted binding refreshes in place
 				break
 			}
 		}
 		if targetName == "" && *name != "" {
 			// New local name for this id — refuse a name that already binds
 			// a DIFFERENT account, exactly like `witself account create --name`.
-			if a, taken := cfg.Accounts[*name]; taken && a.ID != accountID {
+			a, taken := cfg.Accounts[*name]
+			if taken && a.ID != accountID {
 				fmt.Fprintf(os.Stderr, "witself: local name %q already binds %s — pick another --name\n", *name, a.ID)
+				return 1
+			}
+			if a.Route != nil {
+				fmt.Fprintf(os.Stderr, "witself: %v\n", errLocalRoute)
 				return 1
 			}
 			targetName = *name
@@ -2177,7 +2214,7 @@ func accountResendVerification(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	name, acct, tok, err := local.Resolve(*account)
+	name, acct, tok, err := resolveHostedOperator(*account)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
@@ -2392,7 +2429,7 @@ func accountClose(args []string) int {
 			fmt.Fprintln(os.Stderr, "witself: a raw account id needs --token-file; local names never start with acc_")
 			return 2
 		}
-		name, acct, t, err := local.Resolve(*account)
+		name, acct, t, err := resolveHostedOperator(*account)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 			return 1
