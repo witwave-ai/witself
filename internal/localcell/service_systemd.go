@@ -8,7 +8,7 @@ import (
 	"unicode"
 )
 
-const serviceForegroundFallback = "localcellharness run"
+const serviceForegroundFallback = "run the installed service host in the foreground"
 
 // RenderSystemdUserUnit renders an explicitly selected per-user host. Systemd,
 // rather than a shell, parses these arguments; percent and dollar expansion are

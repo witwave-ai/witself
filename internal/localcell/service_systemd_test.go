@@ -447,7 +447,7 @@ func TestServiceSystemdUnavailableNamesForegroundFallback(t *testing.T) {
 	a, d, m := systemdFixture(t)
 	m.unavailable = true
 	plan, err := a.Plan(context.Background(), d)
-	if !errors.Is(err, ErrServiceManagerUnavailable) || plan.Observation.Reason != "service_manager_unavailable" || plan.Observation.Fallback != "localcellharness run" {
+	if !errors.Is(err, ErrServiceManagerUnavailable) || plan.Observation.Reason != "service_manager_unavailable" || plan.Observation.Fallback != "run the installed service host in the foreground" {
 		t.Fatal("missing explicit capability outcome")
 	}
 	if _, err := os.Lstat(filepath.Join(a.home, ".config")); !errors.Is(err, os.ErrNotExist) {

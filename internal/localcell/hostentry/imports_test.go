@@ -51,8 +51,12 @@ func TestHostEntryImporters(t *testing.T) {
 					t.Fatal("local cell imports its trust adapter dependency")
 				}
 			}
-			if !slices.Equal(importers, []string{command}) {
-				t.Fatal("the service host command must be the sole adapter importer")
+			want := []string{command}
+			if target == "linux" {
+				want = append(want, module+"internal/localcell/install")
+			}
+			if !slices.Equal(importers, want) {
+				t.Fatal("unexpected service host adapter importers")
 			}
 		})
 	}

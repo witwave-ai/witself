@@ -45,6 +45,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/path_unix.go":                 {2, 0},
 	"trust/path_windows.go":              {4, 0},
 	"trust/private_record_unix.go":       {5, 0},
+	"trust/removal_unix.go":              {1, 0}, // Linux and Darwin compare the removal Root handle with the held installation directory.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
 	"update_record.go":                   {2, 1},
 }

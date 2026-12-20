@@ -22,7 +22,9 @@ import (
 // private_tree_boundary.go the walk boundary (R2). The trust literal is a stage
 // label its generation seal passes to its own check, never a path.
 // checkpoint.go holds recoveryDir, the one checkpoint spelling (LC-S7D2E1 RD).
+// Removal deletes the directory by name and never reads it.
 var recoveryBoundaryLiteralSites = map[string]int{
+	"trust/removal_unix.go":            1,
 	"checkpoint.go":                    1,
 	"files.go":                         1,
 	"private_tree_boundary.go":         1,
