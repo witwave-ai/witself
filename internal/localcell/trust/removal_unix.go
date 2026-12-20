@@ -10,11 +10,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
 
-// ReasonInstallationForeign identifies an unexpected top-level entry.
+// ReasonInstallationForeign identifies an unexpected top-level entry or a mounted tree.
 const ReasonInstallationForeign Reason = "installation_foreign"
 
 var (
@@ -26,10 +29,12 @@ var (
 // Removal pins an installation even when a previous removal has already
 // deleted some of the files a writer session needs. Use it serially.
 type Removal struct {
-	view   *installationView
-	tree   *os.Root
-	guards []*lockfile.Guard
-	before func(int) error
+	view       *installationView
+	tree       *os.Root
+	guards     []*lockfile.Guard
+	before     func(int) error
+	rootDevice uint64
+	device     func(*os.File) (uint64, error)
 }
 
 // OpenRemoval opens the installed identity without requiring a complete layout.
@@ -52,13 +57,14 @@ func OpenRemoval(root string) (*Removal, error) {
 		_ = view.release()
 		return nil, ReasonInstallationInvalid
 	}
-	r := &Removal{view: view, tree: tree}
+	r := &Removal{view: view, tree: tree, device: removalDevice}
 	held, err := view.dir.Stat()
 	opened, openErr := tree.Stat(".")
 	if err != nil || openErr != nil || !os.SameFile(held, opened) {
 		_ = r.Close()
 		return nil, ReasonInstallationInvalid
 	}
+	r.rootDevice = uint64(held.Sys().(*syscall.Stat_t).Dev)
 	return r, nil
 }
 
@@ -70,7 +76,9 @@ func removalPending(name string) bool {
 	return ok && suffix != "" && strings.Trim(suffix, "0123456789") == ""
 }
 
-// Check revalidates the root, record and every remaining top-level name.
+// Check revalidates the pinned root, record, top-level names and surviving
+// fences. While the cell is live, publications and temporary directories
+// can disappear during either walk. Once locked, require a complete walk.
 func (r *Removal) Check() error {
 	if r.tree == nil || !r.view.matches() {
 		return ReasonInstallationInvalid
@@ -79,11 +87,24 @@ func (r *Removal) Check() error {
 	if err != nil {
 		return ReasonInstallationInvalid
 	}
+	return r.checkEntries(entries)
+}
+
+func (r *Removal) checkEntries(entries []fs.DirEntry) error {
 	for _, entry := range entries {
 		name := entry.Name()
-		// Lstat keeps a link from qualifying as either accepted kind.
 		info, err := r.tree.Lstat(name)
-		if err != nil || !privateOwned(info) {
+		if r.vanished(err) {
+			continue
+		}
+		if err != nil {
+			return ReasonInstallationInvalid
+		}
+		// The host lock is both a top-level entry and a session fence.
+		if name == ".service-host.lock" && !installationFile(info) {
+			return ReasonInstallationInvalid
+		}
+		if !privateOwned(info) {
 			return ReasonInstallationForeign
 		}
 		switch {
@@ -91,12 +112,94 @@ func (r *Removal) Check() error {
 			if !info.IsDir() {
 				return ReasonInstallationForeign
 			}
+			if err := r.walkDirectory(r.view.dir, name, false); err != nil {
+				return err
+			}
 		case name == installationMarker, name == "manifest.json", slices.Contains(removalLocks, name), removalPending(name):
 			if !info.Mode().IsRegular() {
 				return ReasonInstallationForeign
 			}
 		default:
 			return ReasonInstallationForeign
+		}
+	}
+	return r.checkFences()
+}
+
+// An interrupted removal may already have deleted a lock or its directory.
+// Reject malformed survivors before asking the manager to change anything.
+func (r *Removal) checkFences() error {
+	for _, lock := range InstallationFenceLocations(".") {
+		dir, err := r.tree.Lstat(lock.Dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !installationDirectoryInfo(dir) {
+			return ReasonInstallationInvalid
+		}
+		file, err := r.tree.Lstat(filepath.Join(lock.Dir, lock.Name))
+		if !errors.Is(err, os.ErrNotExist) && (err != nil || !installationFile(file)) {
+			return ReasonInstallationInvalid
+		}
+	}
+	return nil
+}
+
+func (r *Removal) vanished(err error) bool {
+	return len(r.guards) == 0 && errors.Is(err, os.ErrNotExist)
+}
+
+func (r *Removal) walkError(err error) error {
+	if r.vanished(err) {
+		return nil
+	}
+	return ReasonInstallationInvalid
+}
+
+func removalDevice(dir *os.File) (uint64, error) {
+	info, err := dir.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return uint64(info.Sys().(*syscall.Stat_t).Dev), nil
+}
+
+// Open one component at a time without following links. Check, chmod and
+// enumerate the same handle. A mount added after the last check and before
+// RemoveAll descends is still outside the protection of the cell locks.
+func (r *Removal) walkDirectory(parent *os.File, name string, writable bool) error {
+	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return r.walkError(err)
+	}
+	dir := os.NewFile(uintptr(fd), filepath.Join(parent.Name(), name))
+	defer func() { _ = dir.Close() }()
+	device, err := r.device(dir)
+	if err != nil {
+		return r.walkError(err)
+	}
+	if device != r.rootDevice {
+		return ReasonInstallationForeign
+	}
+	mounted, err := removalMountRoot(fd)
+	if err != nil {
+		return r.walkError(err)
+	}
+	if mounted {
+		return ReasonInstallationForeign
+	}
+	if writable && dir.Chmod(0700) != nil {
+		return ReasonInstallationInvalid
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return r.walkError(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if err := r.walkDirectory(dir, entry.Name(), writable); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -184,7 +287,7 @@ func (r *Removal) Delete() error {
 		r.deleteDescriptor,
 		func() error { return r.deleteDirectories(removalData) },
 		r.deleteManifest,
-		r.deletePrograms,
+		func() error { return r.deleteDirectories(removalPrograms) },
 		r.deleteLocks,
 		r.onlyRecord,
 		r.deleteRecord,
@@ -225,6 +328,14 @@ func (r *Removal) deleteDescriptor() error {
 
 func (r *Removal) deleteDirectories(names []string) error {
 	for _, name := range names {
+		if _, err := r.tree.Lstat(name); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := r.walkDirectory(r.view.dir, name, true); err != nil {
+			return err
+		}
 		if err := r.tree.RemoveAll(name); err != nil {
 			return err
 		}
@@ -248,22 +359,6 @@ func (r *Removal) deleteManifest() error {
 		return err
 	}
 	return r.view.dir.Sync()
-}
-
-func (r *Removal) deletePrograms() error {
-	entries, err := fs.ReadDir(r.tree.FS(), "payload")
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	for _, entry := range entries {
-		// Only real generation directories are sealed. Leave links for RemoveAll.
-		if entry.IsDir() {
-			if err := r.tree.Chmod(filepath.Join("payload", entry.Name()), 0700); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-	}
-	return r.deleteDirectories(removalPrograms)
 }
 
 func (r *Removal) deleteLocks() error {

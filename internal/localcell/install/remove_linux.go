@@ -13,11 +13,16 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
-var removeAdapter = localcell.NewServiceAdapter
+var (
+	removeAdapter = localcell.NewServiceAdapter
+	removeOpen    = trust.OpenRemoval
+)
 
 const removeTimeout = 60 * time.Second
 
 // Remove stops and unregisters an owned service and deletes its installation.
+// Before calling, the caller must disclose that removal deletes every checkpoint
+// below recovery/, including checkpoints from other installations.
 // Retry with the same identity after an interrupted deletion. A missing record
 // means no installation remains, even if an empty directory was left behind.
 func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err error) {
@@ -28,7 +33,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if err != nil || r.InstallationID == "" {
 		return result, RemoveRequestInvalid
 	}
-	removal, err := trust.OpenRemoval(root)
+	removal, err := removeOpen(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, RemoveNotInstalled
 	}
@@ -51,6 +56,9 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	first, err := cell.Inspect(ctx)
 	if first.Manifest != nil {
 		result.AccountID = first.Manifest.AccountID
+	}
+	if ctx.Err() != nil {
+		return result, RemoveCancelled
 	}
 	if err != nil {
 		return result, RemoveUnreadable
@@ -80,20 +88,25 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if err := removal.Lock(ctx); err != nil {
 		return result, removeLockError(ctx, err)
 	}
-	if removal.Check() != nil {
-		return result, RemoveFailed
+	if err := removal.Check(); err != nil {
+		return result, removeLockError(ctx, err)
 	}
 	last, err := cell.Inspect(ctx)
 	if last.Manifest != nil {
 		result.AccountID = last.Manifest.AccountID
 	}
-	if err != nil || last.Interrupted != nil || (last.Manifest == nil) != (first.Manifest == nil) ||
-		last.Manifest != nil && last.Manifest.InstallationID != r.InstallationID ||
-		!removeUnregistered(ctx, cell, root, service) {
-		return result, RemoveFailed
+	// HoldForRemoval can succeed without an owner lock for a partial tree.
+	// A surviving manifest still needs exclusion from other cell commands.
+	same := first.Manifest == nil && last.Manifest == nil && !last.PGDataPresent
+	if first.Manifest != nil && last.Manifest != nil {
+		same = last.Locked && last.Manifest.InstallationID == r.InstallationID
 	}
+	ready := err == nil && last.Interrupted == nil && same && removeUnregistered(ctx, cell, root, service)
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
+	}
+	if !ready {
+		return result, RemoveFailed
 	}
 	if removal.Delete() != nil {
 		return result, RemoveFailed
@@ -134,6 +147,9 @@ func removeInspectService(ctx context.Context, root string, cell *localcell.Cell
 	if err != nil {
 		return s, RemoveServiceConflict
 	}
+	if !exists && first.Manifest == nil && first.PGDataPresent {
+		return s, RemoveUnreadable
+	}
 	if op := first.Interrupted; op != nil && (op.Operation == "install" || op.Operation == "update" || !exists) {
 		if first.Locked {
 			return s, RemoveBusy
@@ -153,6 +169,9 @@ func removeInspectService(ctx context.Context, root string, cell *localcell.Cell
 	if s.descriptor.Adapter != "foreground" {
 		s.adapter = removeAdapter()
 		obs, err := s.adapter.Inspect(ctx, s.descriptor)
+		if ctx.Err() != nil {
+			return s, RemoveCancelled
+		}
 		if errors.Is(err, localcell.ErrServiceManagerUnavailable) {
 			return s, RemoveManagerUnavailable
 		}
@@ -211,32 +230,46 @@ func removeStopService(ctx context.Context, cell *localcell.Cell, s removeServic
 			return RemoveFailed
 		}
 		if err := repair.RepairService(ctx); err != nil {
-			return removeServiceError(ctx, cell, err)
+			return removeServiceError(ctx, cell, s.descriptor.Root, err)
 		}
 	}
 	if s.registered {
 		fresh, err := cell.ServiceDescriptor()
 		if err != nil {
-			return removeServiceError(ctx, cell, err)
+			return removeServiceError(ctx, cell, s.descriptor.Root, err)
 		}
 		if fresh.InstallationID != s.descriptor.InstallationID || fresh.Adapter != s.descriptor.Adapter {
 			return RemoveFailed
 		}
 		if err := s.adapter.Remove(ctx, fresh); err != nil {
-			return removeServiceError(ctx, cell, err)
+			return removeServiceError(ctx, cell, s.descriptor.Root, err)
 		}
 	}
 	return nil
 }
 
-func removeServiceError(ctx context.Context, cell *localcell.Cell, err error) error {
+func removeServiceError(ctx context.Context, cell *localcell.Cell, root string, err error) error {
 	if ctx.Err() != nil {
 		return RemoveCancelled
 	}
 	if errors.Is(err, localcell.ErrLocked) || errors.Is(err, localcell.ErrServiceHostActive) {
 		return RemoveBusy
 	}
-	if after, _ := cell.Inspect(ctx); removeAlive(after) {
+	// The manager can report a failed drain without preserving its cause.
+	// Probe both locks again without creating either one.
+	after, _ := cell.Inspect(ctx)
+	if ctx.Err() != nil {
+		return RemoveCancelled
+	}
+	if after.Locked || removeAlive(after) {
+		return RemoveBusy
+	}
+	host, probe := lockfile.AcquireExisting(ctx, root, ".service-host.lock")
+	_ = host.Close()
+	if ctx.Err() != nil {
+		return RemoveCancelled
+	}
+	if errors.Is(probe, lockfile.ErrBusy) {
 		return RemoveBusy
 	}
 	return RemoveFailed

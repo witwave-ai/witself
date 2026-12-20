@@ -196,3 +196,140 @@ func TestRemovalNewNames(t *testing.T) {
 		})
 	}
 }
+
+func TestRemovalCheckLive(t *testing.T) {
+	root := installedRoot(t)
+	r := openTestRemoval(t, root)
+	logs := filepath.Join(root, "logs")
+	requireInstallationPublishFixture(t, os.Mkdir(logs, 0700))
+	stop, started, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		pending := filepath.Join(root, ".pending-17")
+		manifest := filepath.Join(root, "manifest.json")
+		tmp := filepath.Join(logs, "rotating")
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := os.WriteFile(pending, []byte("{}"), 0600); err != nil {
+				done <- err
+				return
+			}
+			if err := os.Mkdir(tmp, 0700); err != nil {
+				done <- err
+				return
+			}
+			if i == 0 {
+				close(started)
+			}
+			if err := os.Rename(pending, manifest); err != nil {
+				done <- err
+				return
+			}
+			if err := os.Remove(tmp); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("publisher stopped: %v", err)
+	case <-started:
+	}
+	defer func() {
+		close(stop)
+		requireInstallationPublishFixture(t, <-done)
+	}()
+	for i := range 1000 {
+		if err := r.Check(); err != nil {
+			t.Fatalf("live check %d refused publication: %v", i, err)
+		}
+	}
+}
+
+func TestRemovalWalkErrors(t *testing.T) {
+	root := installedRoot(t)
+	r := openTestRemoval(t, root)
+	pending := filepath.Join(root, ".pending-17")
+	requireInstallationPublishFixture(t, os.WriteFile(pending, nil, 0600))
+	entries, err := os.ReadDir(root)
+	requireInstallationPublishFixture(t, err)
+	requireInstallationPublishFixture(t, os.Remove(pending))
+	for _, locked := range []bool{false, true} {
+		var want error
+		if locked {
+			requireInstallationPublishFixture(t, r.Lock(t.Context()))
+			want = ReasonInstallationInvalid
+		}
+		if err := r.checkEntries(entries); err != want {
+			t.Fatalf("vanished pending name locked=%t: got %v, want %v", locked, err, want)
+		}
+		if err := r.walkDirectory(r.view.dir, "logs", false); err != want {
+			t.Fatalf("vanished directory locked=%t: got %v, want %v", locked, err, want)
+		}
+		r.device = func(*os.File) (uint64, error) { return 0, os.ErrPermission }
+		if err := r.Check(); err != ReasonInstallationInvalid {
+			t.Fatalf("walk permission error locked=%t: got %v, want installation_invalid", locked, err)
+		}
+		r.device = removalDevice
+	}
+}
+
+func TestRemovalWritableWalk(t *testing.T) {
+	for _, name := range []string{"home/cache", "payload/generation/bin"} {
+		t.Run(name, func(t *testing.T) {
+			root := installedRoot(t)
+			r := openTestRemoval(t, root)
+			dir := filepath.Join(root, name)
+			requireInstallationPublishFixture(t, os.MkdirAll(dir, 0700))
+			requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(dir, "file"), nil, 0600))
+			requireInstallationPublishFixture(t, os.Chmod(dir, 0500))
+			t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+			requireInstallationPublishFixture(t, r.Lock(t.Context()))
+			seen := false
+			r.before = func(step int) error {
+				if step == 2 {
+					r.device = func(f *os.File) (uint64, error) {
+						if f.Name() == dir {
+							seen = true
+							return r.rootDevice + 1, nil
+						}
+						return removalDevice(f)
+					}
+				}
+				return nil
+			}
+			if r.Delete() == nil || !seen {
+				t.Fatal("writable walk crossed a new mount")
+			}
+			if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0500 {
+				t.Fatal("writable walk changed mounted directory permissions")
+			}
+		})
+	}
+	t.Run("link_swap", func(t *testing.T) {
+		root := installedRoot(t)
+		r := openTestRemoval(t, root)
+		outside := filepath.Join(filepath.Dir(root), "outside")
+		requireInstallationPublishFixture(t, os.Mkdir(outside, 0750))
+		requireInstallationPublishFixture(t, os.Chmod(outside, 0750))
+		home := filepath.Join(root, "home")
+		requireInstallationPublishFixture(t, os.Mkdir(home, 0700))
+		requireInstallationPublishFixture(t, r.Lock(t.Context()))
+		r.before = func(step int) error {
+			if step == 2 {
+				requireInstallationPublishFixture(t, os.Remove(home))
+				requireInstallationPublishFixture(t, os.Symlink(outside, home))
+			}
+			return nil
+		}
+		err := r.Delete()
+		if info, statErr := os.Stat(outside); err == nil || statErr != nil || info.Mode().Perm() != 0750 {
+			t.Fatal("writable walk followed a substituted link")
+		}
+	})
+}
