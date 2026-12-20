@@ -94,8 +94,8 @@ func Prepare(ctx context.Context, root string) error {
 		return err
 	}
 
-	// A matching descriptor can still have an unconfirmed transition.
-	// Retire it as stopped without overriding a maintenance fence.
+	// Discard an interrupted transition and leave the service stopped,
+	// whatever state it requested. Keep maintenance only if the descriptor confirms it.
 	_, err = os.Lstat(filepath.Join(root, "service", "transition.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

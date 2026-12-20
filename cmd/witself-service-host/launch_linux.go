@@ -20,6 +20,11 @@ var errLocation = errors.New("location_invalid")
 func launch(stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	// A broken stderr pipe must not interrupt shutdown or change the exit status.
+	// Ignoring SIGPIPE would also affect child processes.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	defer signal.Stop(pipe)
 
 	executable, err := os.Executable()
 	if err != nil {

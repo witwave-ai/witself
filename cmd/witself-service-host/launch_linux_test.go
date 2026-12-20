@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -72,6 +74,13 @@ func requireHostLockFree(t *testing.T, root string) {
 
 func observeStopped(t *testing.T, fixture stagedHost, path string) *stagedProcess {
 	t.Helper()
+	child := startStagedHost(t, path, "local", nil, fixture.root)
+	waitForStopped(t, fixture, child)
+	return child
+}
+
+func waitForStopped(t *testing.T, fixture stagedHost, child *stagedProcess) {
+	t.Helper()
 	if len(fixture.root) > 86 {
 		t.Fatal("fixture root too long for control socket")
 	}
@@ -79,12 +88,11 @@ func observeStopped(t *testing.T, fixture stagedHost, path string) *stagedProces
 	if err != nil {
 		t.Fatal("could not construct control client")
 	}
-	child := startStagedHost(t, path, "local", nil, fixture.root)
 	ctx, cancel := context.WithTimeout(t.Context(), hostProcessLimit)
 	defer cancel()
 	for {
 		if status, err := cell.Control(ctx, "observe"); err == nil && status.State == "stopped" {
-			return child
+			return
 		}
 		select {
 		case <-child.done:
@@ -106,6 +114,56 @@ func requireHostShutdown(t *testing.T, root string, child *stagedProcess) {
 		t.Fatal("control socket survived shutdown")
 	}
 	requireHostLockFree(t, root)
+}
+
+func startHostWithoutReader(t *testing.T, fixture stagedHost) *stagedProcess {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), fixture.host)
+	cmd.Dir = t.TempDir()
+	cmd.Env = hostEnvironment(t, "local")
+	cmd.WaitDelay = hostProcessLimit
+	child := &stagedProcess{command: cmd, done: make(chan struct{})}
+	cmd.Stdout = &child.stdout
+	reader, err := cmd.StderrPipe()
+	if err != nil || reader.Close() != nil {
+		t.Fatal("could not close the host stderr reader")
+	}
+	if cmd.Start() != nil {
+		t.Fatal("could not start the host with a closed stderr reader")
+	}
+	child.timer = time.NewTimer(hostProcessLimit)
+	go func() {
+		child.err = cmd.Wait()
+		close(child.done)
+	}()
+	t.Cleanup(func() {
+		child.timer.Stop()
+		<-child.done
+		assertNoStagedProcesses(t, []string{fixture.root})
+	})
+	return child
+}
+
+func TestHostClosedStderr(t *testing.T) {
+	t.Setenv("WITSELF_RUNTIME", "local")
+	binary := buildHost(t)
+	t.Run("shutdown", func(t *testing.T) {
+		fixture, _ := stageHost(t, binary, false)
+		child := startHostWithoutReader(t, fixture)
+		waitForStopped(t, fixture, child)
+		if child.command.Process.Signal(syscall.SIGTERM) != nil {
+			t.Fatal("could not signal the host with a closed stderr reader")
+		}
+		requireHostShutdown(t, fixture.root, child)
+	})
+	t.Run("unprepared", func(t *testing.T) {
+		fixture, _ := stageHost(t, binary, false)
+		if os.Remove(filepath.Join(fixture.root, "service", "descriptor.json")) != nil {
+			t.Fatal("could not remove descriptor")
+		}
+		child := startHostWithoutReader(t, fixture)
+		assertHostResult(t, child.wait(t), 6, "", "")
+	})
 }
 
 func TestHostSignals(t *testing.T) {
@@ -154,6 +212,13 @@ func TestHostSignals(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
+		guard, err := lockfile.AcquireExisting(ctx, fixture.root, ".service-host.lock")
+		if guard != nil {
+			_ = guard.Close()
+		}
+		if !errors.Is(err, lockfile.ErrBusy) {
+			t.Fatal("host lock was not busy while shutdown was blocked")
+		}
 		if child.exited() || owner.Close() != nil {
 			t.Fatal("host did not wait for the operation lock")
 		}
@@ -173,6 +238,22 @@ func TestHostSymlink(t *testing.T) {
 		t.Fatal("could not signal host started through link")
 	}
 	requireHostShutdown(t, fixture.root, child)
+}
+
+func TestHostLeaseWriteFailure(t *testing.T) {
+	fixture, _ := stageHost(t, buildHost(t), false)
+	if os.Mkdir(filepath.Join(fixture.root, "service", "lease.json"), 0700) != nil {
+		t.Fatal("could not block the lease write")
+	}
+	result := runHost(t, fixture.host, "local")
+	if result.code != 8 || result.stdout != "" {
+		t.Fatal("lease write failure did not report an admitted service failure")
+	}
+	const tail = "native service host site=lease_write\n" + hostFailed
+	if result.stderr != tail && !strings.HasSuffix(result.stderr, "\n"+tail) {
+		t.Fatal("lease write failure did not end with the expected diagnostics")
+	}
+	requireHostLockFree(t, fixture.root)
 }
 
 func TestHostMissingSecret(t *testing.T) {

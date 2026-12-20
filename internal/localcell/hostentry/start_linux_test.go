@@ -2,6 +2,7 @@ package hostentry
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +47,14 @@ func TestOpenHost(t *testing.T) {
 		t.Fatal("open did not return the verified host and timeout")
 	}
 	defer func() { _ = start.Close() }()
+	binaries := localcell.Binaries{
+		PostgresDir: filepath.Join(root, "payload", want.Generation, "postgresql", "postgresql", "bin"),
+		Server:      ComponentBinary(root, want.Generation, serverRole),
+		Worker:      ComponentBinary(root, want.Generation, workerRole),
+	}
+	if start.Config.Binaries != binaries {
+		t.Fatal("open did not return the verified component paths")
+	}
 	if other, err := open(); other != nil || !errors.Is(err, lockfile.ErrBusy) {
 		t.Fatal("second open did not refuse a held lock")
 	}
@@ -131,6 +141,33 @@ func preparedHost(t *testing.T) (string, localcell.ServiceHostAdmission, *localc
 		t.Fatal("initial preparation failed")
 	}
 	return root, want, cell
+}
+
+type prepareLockProbe struct {
+	context.Context
+	root     string
+	lastBusy atomic.Bool
+}
+
+func (p *prepareLockProbe) Err() error {
+	guard, err := lockfile.AcquireExisting(p.Context, p.root, ".service-host.lock")
+	p.lastBusy.Store(errors.Is(err, lockfile.ErrBusy))
+	if guard != nil {
+		_ = guard.Close()
+	}
+	return p.Context.Err()
+}
+
+func TestPrepareHoldsHostLock(t *testing.T) {
+	root, want := startFixture(t)
+	writeStartManifest(t, root, want.InstallationID)
+	ctx := &prepareLockProbe{Context: t.Context(), root: root}
+	if Prepare(ctx, root) != nil {
+		t.Fatal("could not prepare the service while checking the host lock")
+	}
+	if !ctx.lastBusy.Load() {
+		t.Fatal("host lock was not busy at the last preparation check")
+	}
 }
 
 func TestPrepareHost(t *testing.T) {
