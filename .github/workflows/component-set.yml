@@ -103,6 +103,14 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: host-diagnostics
+          path: ${{ runner.temp }}/diagnostics
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
 
   postgresql:
     needs: [guard]
@@ -196,6 +204,14 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: pack-diagnostics
+          path: ${{ runner.temp }}/diagnostics
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
 
   sign:
     needs: [guard, pack]
@@ -235,6 +251,14 @@ jobs:
           name: sign
           path: ${{ runner.temp }}/sign
           if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: sign-diagnostics
+          path: ${{ runner.temp }}/diagnostics
+          if-no-files-found: ignore
           overwrite: true
           retention-days: 30
 

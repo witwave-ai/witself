@@ -95,6 +95,11 @@ def job(name, needs, permissions, minutes)
       steps << {'uses'=>ATTEST, 'with'=>{'subject-path'=>paths}}
     end
     steps << upload(name)
+    if %w[host pack sign].include?(name)
+      diagnostics = upload("#{name}-diagnostics", "#{TEMP}/diagnostics")
+      diagnostics['with']['if-no-files-found'] = 'ignore'
+      steps << diagnostics.merge('if'=>'failure()')
+    end
   end
   result
 end
@@ -214,6 +219,12 @@ end
   other = copy(component)
   edit.call(other)
   broken(reason) { check(other, release, ci, make) }
+end
+%w[host pack sign].each do |name|
+  other = copy(component)
+  steps = other['jobs'][name]['steps']
+  steps.last.delete('if')
+  broken("jobs.#{name}.steps.#{steps.length - 1} keys") { check(other, release, ci, make) }
 end
 ['if', 'env', 'run', 'position'].each do |field|
   other = copy(release)

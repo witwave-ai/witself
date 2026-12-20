@@ -4,6 +4,10 @@ set -euo pipefail
 export LC_ALL=C
 shopt -s dotglob
 verb=${1:-unknown}
+case $verb in
+  rebuild-guard|guard|ordinary|host|postgresql|pack|sign|publish) ;;
+  *) verb=unknown ;;
+esac
 repo=witwave-ai/witself
 scratch=
 reason='unexpected command failure'
@@ -26,6 +30,9 @@ refuse() {
 
 [[ ${RUNNER_TEMP:-} == /* ]] || refuse 'missing runner temporary directory'
 scratch=$(mktemp -d "$RUNNER_TEMP/component-set.XXXXXXXX") || refuse 'cannot create scratch directory'
+diagnostics=$RUNNER_TEMP/diagnostics
+mkdir -p "$diagnostics"
+exec 2> "$diagnostics/$verb.log"
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 checks=component-set-checksums.txt
 bundle=$checks.sigstore.json
@@ -41,10 +48,12 @@ api() {
       if jq -es 'length == 1' "$dest"; then return 0; fi
     elif grep -Fq '(HTTP 404)' "$scratch/api-error"; then
       if [[ $verb == rebuild-guard && $path == releases/tags/* ]]; then exit 0; fi
+      cat "$scratch/api-error" >&2
       refuse "not found ($path)"
     fi
     if [[ $attempt != 3 ]]; then sleep 3; fi
   done
+  cat "$scratch/api-error" >&2
   refuse "API read failed ($path)"
 }
 
@@ -106,7 +115,8 @@ check_release() {
   release_assets
   # Keep all states. A newer in-progress or failed run supersedes a green one.
   api "$scratch/runs" "actions/workflows/release.yml/runs?branch=$tag&event=push&per_page=100" --paginate --slurp
-  jq -e --arg tag "$tag" --arg commit "$resolved" --arg repo "$repo" '
+  local failed='newest release run is not successful for tag commit'
+  jq -e --arg tag "$tag" --arg repo "$repo" '
     .[0].total_count as $total
     | select(all(.[]; .total_count == $total and (.workflow_runs | type) == "array"))
     | map(.workflow_runs) | add
@@ -115,8 +125,9 @@ check_release() {
         .path == ".github/workflows/release.yml" and .repository.full_name == $repo and
         (.run_number | type == "number" and floor == . and . > 0)))
     | max_by([.run_number, .id])
-    | .head_sha == $commit and .status == "completed" and .conclusion == "success"
-  ' "$scratch/runs" || refuse 'newest release run is not successful for tag commit'
+  ' "$scratch/runs" > "$scratch/newest" || refuse "$failed"
+  jq -e '.status == "completed"' "$scratch/newest" || refuse 'newest release run is still running, wait for it'
+  jq -e --arg commit "$resolved" '.head_sha == $commit and .conclusion == "success"' "$scratch/newest" || refuse "$failed"
 }
 
 download() {
@@ -199,6 +210,14 @@ read_version() {
   ruby -rdate -e 'exit(DateTime.iso8601(ARGV[0]).strftime("%FT%TZ") == ARGV[0])' "$built" || refuse 'invalid build date'
 }
 
+extract_program() {
+  local file=$1 program=$2 dest=$3
+  printf '%s\n' "$program" > "$scratch/member"
+  tar -tzf "$file" | cmp -s - "$scratch/member" || refuse "unexpected members for $program"
+  tar -tvzf "$file" | awk 'NR == 1 && /^-/ {ok=1} END {exit !ok}' || refuse "nonregular member for $program"
+  tar -xOzf "$file" "$program" > "$dest" || refuse "cannot extract $program"
+}
+
 ordinary() {
   local out=$1 program archive file sum
   download checksums.txt checksums.txt.sigstore.json "$channel" "witself-server_$suffix.tar.gz" "witself-worker_$suffix.tar.gz"
@@ -212,16 +231,13 @@ ordinary() {
       $2 == name { count++; if (NF != 2 || $1 != sum) bad=1 }
       END { exit(count != 1 || bad) }
     ' "$downloaded/checksums.txt" || refuse "checksum mismatch for $program"
-    printf '%s\n' "$program" > "$scratch/member"
-    tar -tzf "$file" | cmp -s - "$scratch/member" || refuse "unexpected members for $program"
-    tar -tvzf "$file" | awk 'NR == 1 && /^-/ {ok=1} END {exit !ok}' || refuse "nonregular member for $program"
-    tar -xOzf "$file" "$program" > "$out/$program" || refuse "cannot extract $program"
+    extract_program "$file" "$program" "$out/$program"
     chmod 755 "$out/$program"
   done
   cp "$downloaded/$channel" "$out/"
   # Execute with only HOME, including when the job itself holds an API token.
   ruby -e 'exec({"HOME"=>ARGV[0]}, ARGV[1], "--version", unsetenv_others: true)' \
-    "$scratch/home" "$out/witself" > "$out/version.txt" || refuse 'version command failed'
+    "$scratch/home" "$out/witself" 3>&- > "$out/version.txt" || refuse 'version command failed'
   read_version "$out/version.txt"
   handover "$out"
 }
@@ -246,7 +262,7 @@ host() {
     -ldflags "-s -w -X $symbol.Version=$version -X $symbol.Commit=$short -X $symbol.Date=$built" \
     -o "$out/witself-service-host" ./cmd/witself-service-host) || refuse 'service host build failed'
   check_source "$source"
-  "$out/witself-service-host" --version > "$scratch/version" || refuse 'host version command failed'
+  "$out/witself-service-host" --version 3>&- > "$scratch/version" || refuse 'host version command failed'
   sed 's/^witself /witself-service-host /' "$input/version.txt" | cmp -s - "$scratch/version" || refuse 'host version differs'
   cp "$source/LICENSE" "$out/"
   handover "$out"
@@ -298,15 +314,21 @@ check_set() {
   (cd "$dir" && shasum -a 256 "${payload[@]}") | cmp -s - "$dir/$checks" || refuse 'component checksums differ'
 }
 
+refuse_sbom() {
+  if [[ -f $1 ]]; then cp "$1" "$diagnostics/"; fi
+  refuse "$2"
+}
+
 check_sbom() {
   jq -es --arg name "$2" --arg member "$3" '
     length == 1 and (.[0] | .spdxVersion == "SPDX-2.3" and .name == $name and
       ($member == "" or [.files[].fileName] == [$member]))
-  ' "$1" || refuse "invalid SBOM for $2"
+  ' "$1" || refuse_sbom "$1" "invalid SBOM for $2"
 }
 
 archive_sbom() {
-  (cd "$1" && syft "$2" --output "spdx-json=$2.sbom.json" --enrich all) || refuse "SBOM failed for $2"
+  (cd "$1" && syft "$2" --output "spdx-json=$2.sbom.json" --enrich all) ||
+    refuse_sbom "$1/$2.sbom.json" "SBOM failed for $2"
   check_sbom "$1/$2.sbom.json" "$2" "$3"
 }
 
@@ -346,7 +368,7 @@ pack() {
   archive_sbom "$out" "$pg" ''
   unzip -q "$out/$pg" -d "$tree" || refuse 'cannot unpack PostgreSQL'
   syft "dir:$tree" --source-name component-set --source-version "$version" \
-    --output "spdx-json=$out/$sbom" --enrich all || refuse 'set SBOM failed'
+    --output "spdx-json=$out/$sbom" --enrich all || refuse_sbom "$out/$sbom" 'set SBOM failed'
   check_sbom "$out/$sbom" component-set ''
   unzip -Z1 "$out/$pg" | grep '^postgresql/share/licenses/.*[^/]$' > "$scratch/licenses" || refuse 'missing PostgreSQL licenses'
   cp "$hosts/LICENSE" "$out/$license"
@@ -364,6 +386,7 @@ pack() {
     --delegation "$root/internal/localcell/trust/testdata/vectors/setup-delegation.json" \
     --issued-at 2026-01-01T00:00:00Z --expires-at 2026-01-02T00:00:00Z \
     --out "$scratch/component-set.json" 2> "$scratch/trial"; then
+    cat "$scratch/trial" >&2
     if grep -Fxq 'component-release: set refused: program' "$scratch/trial"; then refuse 'assembler refused program'; fi
     refuse 'assembler refused set'
   fi
@@ -383,6 +406,48 @@ sign() {
   handover "$out"
 }
 
+check_existing() {
+  local name reason_prefix='unexpected or mismatched set asset'
+  # Keep the first conflict in API order, including a repeated name.
+  jq --rawfile local "$scratch/local" '
+    ($local | split("\n") | map(select(length > 0) | split("\t")
+      | {key: .[0], value: {size: (.[1] | tonumber), digest: .[2]}}) | from_entries) as $expected
+    | reduce .[] as $asset ({seen: {}};
+        if .conflict then .
+        elif .seen[$asset.name] or $asset.state != "uploaded" or
+          $expected[$asset.name] != ($asset | {size, digest})
+        then .conflict = $asset
+        else .seen[$asset.name] = true end)
+    | .conflict // empty
+  ' "$scratch/existing" > "$scratch/conflict" || refuse "$reason_prefix"
+  if [[ -s $scratch/conflict ]]; then
+    resume=
+    # Check before shell expansion, which would strip trailing newlines.
+    name=$(jq -er '.name | if test("\\A[A-Za-z0-9._-]{1,120}\\z") and (test("[a-fA-F0-9]{64}") | not)
+      then . else "with an unprintable name" end' "$scratch/conflict")
+    if ! jq -e '.state == "uploaded"' "$scratch/conflict"; then
+      refuse "$reason_prefix $name (unfinished upload): if no set document is signed, delete only this file, then \"Re-run failed jobs\""
+    fi
+    refuse "$reason_prefix $name (different or unknown): use a new release"
+  fi
+  jq -r '.[].name' "$scratch/existing" > "$scratch/present"
+}
+
+check_ordinary() {
+  local dir=$1
+  download "$channel"
+  extract_program "$downloaded/$channel" witself "$scratch/ordinary"
+  extract_program "$dir/$app" witself "$scratch/app"
+  # The final download retries with these same directory names.
+  rm -rf "$scratch"/download-*
+  cmp -s "$scratch/ordinary" "$scratch/app" || {
+    [[ $? == 1 ]] || refuse 'unexpected command failure'
+    resume=
+    if [[ -s $scratch/present ]]; then refuse 'ordinary release was rebuilt, use a new release'; fi
+    refuse 'ordinary release was rebuilt, start a new set run'
+  }
+}
+
 publish() {
   local dir=$1 name sum size
   [[ ${GITHUB_REF_TYPE:-} == tag && $GITHUB_REF == "refs/tags/$tag" && $GITHUB_REF_NAME == "$tag" ]] || refuse 'tag ref required'
@@ -398,17 +463,12 @@ publish() {
     size=$(wc -c < "$dir/$name")
     printf '%s\t%d\tsha256:%s\n' "$name" "$size" "$sum"
   done > "$scratch/local"
+  resume='; finish with "Re-run failed jobs", never with "Re-run all jobs"'
   check_release
-  jq -er --rawfile local "$scratch/local" '
-    ($local | split("\n") | map(select(length > 0) | split("\t"))) as $expected
-    | if ((map(.name) | unique | length) == length and
-          all(.[]; .state == "uploaded" and (.size | type) == "number" and
-            ([.name, (.size | tostring), .digest] as $row | $expected | index([$row]) != null)))
-      then (map(.name) | join("\n")) else error("conflict") end
-  ' "$scratch/existing" > "$scratch/present" || refuse 'unexpected or mismatched set asset'
+  check_existing
+  check_ordinary "$dir"
   for name in "${files[@]}"; do
     if grep -Fxq "$name" "$scratch/present"; then continue; fi
-    resume='; finish with "Re-run failed jobs", never with "Re-run all jobs"'
     gh release upload "$tag" "$dir/$name" --repo "$repo" || refuse "upload failed for $name"
   done
   download "${files[@]}"

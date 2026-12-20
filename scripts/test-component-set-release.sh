@@ -5,11 +5,20 @@ export LC_ALL=C
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/component-release.XXXXXXXX")
 work=$(cd "$work" && pwd -P)
-trap 'rm -rf "$work"' EXIT
+# Bash 3.2 may report success to an EXIT trap after an expansion or parse error.
+completed=false
+cleanup() {
+  local status=$?
+  rm -rf "$work"
+  if [[ $completed != true ]]; then exit 1; fi
+  exit "$status"
+}
+trap cleanup EXIT
 export work
 mkdir "$work/bin" "$work/home" "$work/remote" "$work/source" "$work/runner temp"
 export PATH="$work/bin:$PATH" HOME="$work/home" GIT_CONFIG_NOSYSTEM=1
 export RUNNER_TEMP="$work/runner temp" GITHUB_OUTPUT="$work/output"
+diagnostics=$RUNNER_TEMP/diagnostics
 export GITHUB_REPOSITORY=witwave-ai/witself GITHUB_EVENT_NAME=workflow_dispatch
 export TAG=v9.9.9 INPUT_TAG='' GITHUB_REF_TYPE=tag GITHUB_REF_NAME=v9.9.9 GITHUB_REF=refs/tags/v9.9.9
 export scenario=ok
@@ -68,7 +77,7 @@ when 'api'
     require_call(ARGV == paged)
     if %w[asset-404 asset-500].include?(scenario)
       puts '[[]]'
-      warn "gh: page failed (HTTP #{scenario.delete_prefix('asset-')})"
+      warn "gh: page failed (HTTP #{scenario.delete_prefix('asset-')}) call #{File.readlines('calls').length}"
       exit 1
     end
     names = Dir.children('remote').sort
@@ -81,8 +90,18 @@ when 'api'
     case scenario
     when 'starter' then assets.last[:state] = 'starter'
     when 'size' then assets.last[:size] += 1
+    when 'string-size' then assets.last[:size] = assets.last[:size].to_s
     when 'digest' then assets.last[:digest] = 'sha256:' + '0' * 64
-    when 'extra' then assets << {name: 'component-set-unknown'}
+    when 'extra' then assets << assets.last.merge(name: 'component-set-unknown')
+    when 'duplicate' then assets << assets.last.dup
+    when 'two-conflicts'
+      assets << {name: 'component-set-First_1.zip', state: 'uploaded'}
+      assets << {name: 'component-set-second', state: 'starter'}
+    when 'unsafe' then assets << {name: "component-set-X\n", state: 'uploaded'}
+    when 'space' then assets << {name: 'component-set-X Y', state: 'starter'}
+    when 'long' then assets << {name: 'component-set' + 'x' * 108, state: 'uploaded'}
+    when 'limit' then assets << {name: 'component-set' + 'x' * 107, state: 'uploaded'}
+    when 'hex' then assets << {name: 'component-set-' + 'a' * 64, state: 'uploaded'}
     when 'component-set', 'witself-set-', 'postgresql-' then assets << {name: scenario + 'partial'}
     end
     answer = [[{name: 'checksums.txt'}], assets]
@@ -94,6 +113,7 @@ when 'api'
     older = current.merge(id: 99, run_number: 8, conclusion: 'failure')
     case scenario
     when 'running' then current[:status] = 'in_progress'
+    when 'queued' then current.merge!(status: 'queued', conclusion: nil)
     when 'failed' then current[:conclusion] = 'failure'
     when 'newer-red'
       current[:conclusion] = 'failure'
@@ -126,11 +146,12 @@ when 'release'
       File.write("#{dir}/checksums.txt", 'partial')
       exit 0
     end
-    from = ARGV.include?('checksums.txt') ? 'release' : 'remote'
+    channel = ARGV == ['--pattern', 'witself_9.9.9_linux_amd64.tar.gz']
+    from = channel || ARGV.include?('checksums.txt') ? 'release' : 'remote'
     ARGV.each_slice(2) do |flag, name|
       require_call(flag == '--pattern' && File.file?("#{from}/#{name}"))
       FileUtils.cp("#{from}/#{name}", dir)
-      File.write("#{dir}/#{name}", 'changed') if scenario == 'different-download'
+      File.write("#{dir}/#{name}", 'changed') if from == 'remote' && scenario == 'different-download'
     end
   when 'upload'
     file = ARGV.shift
@@ -158,6 +179,7 @@ printf '%s\n' "$@" >> "$work/cosign"
 case $1 in
   sign-blob)
     [[ $scenario != signing ]] || exit 1
+    if [[ $scenario == empty-bundle ]]; then : > "${2#--bundle=}"; exit 0; fi
     printf 'bundle\n' > "${2#--bundle=}" ;;
   verify-blob)
     [[ -s $3 && $scenario != verify ]] || exit 1 ;;
@@ -169,6 +191,7 @@ cat > "$work/bin/syft" <<'SH'
 set -eu
 name=$1
 member=
+if [[ $scenario == syft-error ]]; then echo 'syft fixture failed' >&2; exit 1; fi
 case $name in
   dir:*)
     tree=${name#dir:}
@@ -215,7 +238,7 @@ SH
 cat > "$work/bin/readelf" <<'SH'
 #!/bin/bash
 set -eu
-[[ $# == 2 && $1 == -lW && -s $2 ]] || exit 1
+[[ $# == 2 && $1 == -lW && $2 == "$RUNNER_TEMP/component-set."*/unpacked/* && -s $2 ]] || exit 1
 if [[ $scenario != empty ]]; then echo '  LOAD 0'; fi
 case $scenario in
   INTERP|DYNAMIC) echo "  $scenario 0" ;;
@@ -225,11 +248,18 @@ cat > "$work/bin/packer" <<'SH'
 #!/bin/bash
 set -eu
 role=$1
-[[ $role != "$scenario" ]] || exit 1
 if [[ $role == set ]]; then
+  if [[ $scenario == set || $scenario == program ]]; then
+    echo "component-release: set refused: $scenario" >&2
+    exit 1
+  fi
   shift
   [[ $# == 28 ]] || exit 1
+  suffix=9.9.9_linux_amd64
+  seen=' '
   while [[ $# -gt 0 ]]; do
+    [[ $seen != *" $1 "* ]] || exit 1
+    seen+="$1 "
     case $1 in
       --commit) [[ $2 == "$COMMIT" ]] || exit 1 ;;
       --tag) [[ $2 == "$TAG" ]] || exit 1 ;;
@@ -237,14 +267,21 @@ if [[ $role == set ]]; then
       --expires-at) [[ $2 == 2026-01-02T00:00:00Z ]] || exit 1 ;;
       --delegation) [[ $2 == "$work/source/internal/localcell/trust/testdata/vectors/setup-delegation.json" ]] || exit 1 ;;
       --out) [[ $2 == "$RUNNER_TEMP/"*/component-set.json ]] || exit 1; echo trial > "$2" ;;
-      --app|--service-host|--server|--worker|--postgresql|--license|--sbom|--checksums)
-        [[ $2 == "$work/pack/"* && -s $2 ]] || exit 1 ;;
+      --app) [[ $2 == "$work/pack/witself-set-app_$suffix.tar.gz" && -s $2 ]] || exit 1 ;;
+      --service-host) [[ $2 == "$work/pack/witself-set-service-host_$suffix.zip" && -s $2 ]] || exit 1 ;;
+      --server) [[ $2 == "$work/pack/witself-set-server_$suffix.zip" && -s $2 ]] || exit 1 ;;
+      --worker) [[ $2 == "$work/pack/witself-set-worker_$suffix.zip" && -s $2 ]] || exit 1 ;;
+      --postgresql) [[ $2 == "$work/pack/postgresql-16.16-linux-amd64.zip" && -s $2 ]] || exit 1 ;;
+      --license) [[ $2 == "$work/pack/component-set-licenses.txt" && -s $2 ]] || exit 1 ;;
+      --sbom) [[ $2 == "$work/pack/component-set.sbom.json" && -s $2 ]] || exit 1 ;;
+      --checksums) [[ $2 == "$work/pack/component-set-checksums.txt" && -s $2 ]] || exit 1 ;;
       *) exit 1 ;;
     esac
     shift 2
   done
   exit 0
 fi
+[[ $role != "$scenario" ]] || exit 1
 [[ $2 == --program && -s $3 && $4 == --out ]] || exit 1
 if [[ $role == set-app ]]; then
   [[ $6 == --channel-archive && -s $7 ]] || exit 1
@@ -307,6 +344,10 @@ invoke() {
 }
 
 pass() { invoke '' "$@"; }
+exact_refusal() {
+  invoke "$@"
+  printf '%s: %s\n' "$2" "$1" | cmp -s - "$work/err" || fail "$2 must say exactly $1"
+}
 sums() {
   local result
   result=$(shasum -a 256 < "$1/SHA256SUMS") || exit 1
@@ -314,6 +355,9 @@ sums() {
   printf '%s\n' "${result%% *}"
 }
 
+if bash "$script" ../bad > stdout 2> err; then fail 'accepted unknown verb'; fi
+[[ -f $diagnostics/unknown.log && ! -e $RUNNER_TEMP/bad.log && ! -s stdout ]] || fail 'unknown log name'
+printf 'unknown: unknown verb\n' | cmp -s - err || fail 'unsafe verb in refusal'
 pass guard
 printf 'tag=%s\ncommit=%s\n' "$TAG" "$COMMIT" | cmp -s - output || fail 'guard outputs'
 INPUT_TAG=$TAG pass guard
@@ -336,13 +380,17 @@ done
 scenario=bad-sha invoke 'invalid tag commit' guard
 scenario=wrong-tag invoke 'invalid release' guard
 for bad in draft prerelease immutable; do scenario=$bad invoke 'draft, prerelease or immutable' guard; done
-for bad in running failed run-commit newer-red run-tag run-event short-page; do
-  scenario=$bad invoke 'newest release run' guard
+running='newest release run is still running, wait for it'
+scenario=running exact_refusal "$running" guard
+scenario=queued exact_refusal "$running" guard
+for bad in failed run-commit newer-red run-tag run-event short-page; do
+  scenario=$bad exact_refusal 'newest release run is not successful for tag commit' guard
 done
 for bad in component-set witself-set- postgresql-; do
   scenario=$bad invoke 'release already carries' guard
 done
 scenario=404 invoke 'not found' guard
+grep -Fxq 'gh: failed (HTTP 404)' "$diagnostics/guard.log" || fail 'missing 404 diagnostic'
 [[ $(wc -l < calls) -eq 2 && ! -s pauses ]] || fail 'guard retried 404'
 
 # Run from inside a committed repository, with all refusal logs outside it.
@@ -353,6 +401,7 @@ scenario=404 invoke 'not found' guard
   scenario=asset-404 invoke 'not found' rebuild-guard
   [[ $(wc -l < "$work/calls") -eq 2 && ! -s $work/pauses ]] || fail 'asset 404 retry'
   scenario=asset-500 invoke 'API read failed' rebuild-guard
+  printf 'gh: page failed (HTTP 500) call 4\n' | cmp -s - "$diagnostics/rebuild-guard.log" || fail 'last API error'
   [[ $(wc -l < "$work/calls") -eq 4 && $(wc -l < "$work/pauses") -eq 2 ]] || fail 'partial page retry'
   pass rebuild-guard
   TAG=v01.002.1000000 GITHUB_REF_NAME=v01.002.1000000 pass rebuild-guard
@@ -376,6 +425,7 @@ mkdir programs release
 cat > programs/witself <<SH
 #!/bin/bash
 [[ \$1 == --version && -d \$HOME && -z \${GITHUB_REF:-} ]] || exit 1
+if (echo leaked >&3) 2>/dev/null; then exit 1; fi
 echo warning >&2
 echo 'witself 9.9.9 (commit ${COMMIT:0:7}, built 2026-01-01T03:04:05Z)'
 SH
@@ -443,6 +493,7 @@ for bad in missing duplicate digest extra link version commit date output; do
   fixture_checksums
 done
 GITHUB_SHA=$other scenario=retry-download pass ordinary "$ord"
+grep -Fxq warning "$diagnostics/ordinary.log" || fail 'missing version warning'
 [[ $(sort -u downloads | wc -l) -eq 3 && $(wc -l < pauses) -eq 2 ]] || fail 'download retry directories'
 verify_args "$(tail -1 downloads)/checksums.txt" release refs/tags/v9.9.9 "$COMMIT" push | cmp -s - cosign || fail 'ordinary cosign arguments'
 ORDINARY_SUMS=$(sums "$ord")
@@ -485,6 +536,7 @@ for bad in changed ignored after shallow head host-version; do
   if [[ $bad == head ]]; then git -C "$source_dir" update-ref HEAD "$COMMIT"; fi
 done
 pass "${host_args[@]}"
+grep -Fxq warning "$diagnostics/host.log" || fail 'missing host warning'
 HOST_SUMS=$(sums "$host")
 export HOST_SUMS
 
@@ -513,15 +565,32 @@ zip -q database.zip postgresql/share/licenses/z postgresql/share/licenses/a
 mv postgresql db-tree
 pg_build ''
 POSTGRESQL_SUMS=$(sums "$postgres")
-for bad in set-app service-host server worker modified revision INTERP DYNAMIC empty sbom-name member spdx set-name set; do
+ORDINARY_SUMS=other scenario=pack-ordinary invoke 'unexpected manifest digest' "${pack_args[@]}"
+HOST_SUMS=other scenario=pack-host invoke 'unexpected manifest digest' "${pack_args[@]}"
+POSTGRESQL_SUMS=other scenario=pack-postgresql invoke 'unexpected manifest digest' "${pack_args[@]}"
+app=witself-set-app_9.9.9_linux_amd64.tar.gz
+for bad in set-app service-host server worker modified revision INTERP DYNAMIC empty syft-error sbom-name member spdx set-name set program; do
   case $bad in
     modified|revision) expected='invalid build record' ;;
     INTERP|DYNAMIC|empty) expected='expected static ELF' ;;
+    syft-error) expected="SBOM failed for $app" ;;
     sbom-name|member|spdx|set-name) expected='invalid SBOM' ;;
     set) expected='assembler refused set' ;;
+    program) expected='assembler refused program' ;;
     *) expected="packer refused $bad" ;;
   esac
   scenario=$bad invoke "$expected" "${pack_args[@]}"
+  case $bad in
+    syft-error)
+      grep -Fxq 'syft fixture failed' "$diagnostics/pack.log" || fail 'missing syft diagnostic' ;;
+    sbom-name|member|spdx|set-name)
+      refused=$app.sbom.json
+      if [[ $bad == set-name ]]; then refused=component-set.sbom.json; fi
+      cmp -s "$pack/$refused" "$diagnostics/$refused" || fail "missing refused SBOM for $bad"
+      rm "$diagnostics/$refused" ;;
+    set|program)
+      grep -Fxq "component-release: set refused: $bad" "$diagnostics/pack.log" || fail "missing assembler line for $bad" ;;
+  esac
   rm -rf "$pack" "$records"
 done
 pass "${pack_args[@]}"
@@ -568,6 +637,9 @@ for bad in extra missing swapped wrong; do
   [[ ! -s cosign ]] || fail 'signed unchecked files'
   rm -rf changed
 done
+PACK_SUMS=other scenario=sign-pack invoke 'unexpected manifest digest' sign "$pack" "$signed"
+scenario=empty-bundle invoke 'missing signature bundle' sign "$pack" "$signed"
+rm -rf "$signed"
 scenario=signing invoke 'signing failed' sign "$pack" "$signed"
 rm -rf "$signed"
 scenario=verify invoke 'signature verification' sign "$pack" "$signed"
@@ -589,30 +661,83 @@ export SIGN_SUMS
 
 GITHUB_REF=refs/heads/topic invoke 'tag ref required' publish "$signed"
 GITHUB_SHA=$other invoke 'wrong publishing commit' publish "$signed"
+GITHUB_REPOSITORY=other scenario=publish-repo invoke 'wrong repository' publish "$signed"
+GITHUB_EVENT_NAME=push scenario=publish-event invoke 'wrong event' publish "$signed"
+SIGN_SUMS=other scenario=publish-sign invoke 'unexpected manifest digest' publish "$signed"
+resume='; finish with "Re-run failed jobs", never with "Re-run all jobs"'
 scenario=retagged invoke 'tag commit differs' publish "$signed"
-scenario=running invoke 'newest release run' publish "$signed"
+scenario=running exact_refusal "$running$resume" publish "$signed"
 scenario=immutable invoke 'draft, prerelease or immutable' publish "$signed"
 { cat expected; echo "$checks"; echo "$bundle"; } > order
-scenario=third invoke 'upload failed for postgresql-16.16-linux-amd64.zip' publish "$signed"
-grep -Fq 'finish with "Re-run failed jobs", never with "Re-run all jobs"' err || fail 'missing recovery instruction'
+
+# Both archives must still contain exactly one regular file. Keep all local
+# manifests consistent so the bad app reaches the member checks in publish.
+cp "release/$channel" original.tar.gz
+for bad in extra link; do
+  if [[ $bad == extra ]]; then
+    tar -czf "release/$channel" -C programs witself witself-server
+    expected_reason='unexpected members for witself'
+  else
+    tar -czf "release/$channel" -C linked witself
+    expected_reason='nonregular member for witself'
+  fi
+  scenario=channel-$bad exact_refusal "$expected_reason$resume" publish "$signed"
+  cp -R "$signed" changed
+  cp "release/$channel" "changed/$app"
+  cp original.tar.gz "release/$channel"
+  (cd changed && xargs shasum -a 256 < "$work/expected" > "$checks" &&
+    shasum -a 256 component-* postgresql-* witself-* > SHA256SUMS)
+  actual=$(shasum -a 256 < changed/SHA256SUMS)
+  SIGN_SUMS=${actual%% *} scenario=app-$bad exact_refusal "$expected_reason$resume" publish "$work/changed"
+  rm -rf changed
+done
+
+echo rebuilt > other/witself
+tar -czf rebuilt.tar.gz -C other witself
+cp rebuilt.tar.gz "release/$channel"
+scenario=rebuilt exact_refusal 'ordinary release was rebuilt, start a new set run' publish "$signed"
+# Different tar metadata with identical program bytes must still publish.
+cp programs/witself other/witself
+touch -t 200001010000 other/witself
+tar -czf "release/$channel" -C other witself
+if cmp -s "release/$channel" "$signed/$app"; then fail 'identical archive fixture'; fi
+scenario=third exact_refusal "upload failed for postgresql-16.16-linux-amd64.zip$resume" publish "$signed"
 head -3 order | cmp -s - uploads || fail 'did not stop on third upload'
 invoke 'release already carries' guard
+scenario=failed exact_refusal "newest release run is not successful for tag commit$resume" publish "$signed"
+mv rebuilt.tar.gz "release/$channel"
+scenario=rebuilt-partial exact_refusal 'ordinary release was rebuilt, use a new release' publish "$signed"
+mv original.tar.gz "release/$channel"
 # Leave a gap before a conflict, so a check interleaved with uploads fails.
 mv remote/component-set-licenses.txt saved
-for bad in digest size starter; do
-  scenario=$bad invoke 'unexpected or mismatched set asset' publish "$signed"
+conflict='unexpected or mismatched set asset'
+unfinished='(unfinished upload): if no set document is signed, delete only this file, then "Re-run failed jobs"'
+different='(different or unknown): use a new release'
+for bad in digest size string-size duplicate; do
+  scenario=$bad exact_refusal "$conflict component-set.sbom.json $different" publish "$signed"
 done
+scenario=starter exact_refusal "$conflict component-set.sbom.json $unfinished" publish "$signed"
+scenario=two-conflicts exact_refusal "$conflict component-set-First_1.zip $different" publish "$signed"
+scenario=limit exact_refusal "$conflict component-set$(printf '%107s' '' | tr ' ' x) $different" publish "$signed"
+for bad in unsafe long hex; do
+  scenario=$bad exact_refusal "$conflict with an unprintable name $different" publish "$signed"
+done
+scenario=space exact_refusal "$conflict with an unprintable name $unfinished" publish "$signed"
 mv saved remote/component-set-licenses.txt
-pass publish "$signed"
+scenario=retry-download pass publish "$signed"
+[[ $(wc -l < downloads) -eq 4 && $(wc -l < pauses) -eq 2 ]] || fail 'publish download retries'
 tail -n +3 order | cmp -s - uploads || fail 'retry did not upload exactly the missing files'
 while IFS= read -r file; do
   cmp -s "$signed/$file" "remote/$file" || fail "retry changed $file"
 done < order
-scenario=extra invoke 'unexpected or mismatched set asset' publish "$signed"
+scenario=extra exact_refusal "$conflict component-set-unknown $different" publish "$signed"
 pass publish "$signed"
-[[ ! -s uploads && -s downloads ]] || fail 'complete release must only verify'
+[[ ! -s uploads && $(wc -l < downloads) -eq 2 ]] || fail 'complete release must only verify'
+scenario=different-download exact_refusal "published bytes differ for component-set-licenses.txt$resume" publish "$signed"
+[[ ! -s uploads ]] || fail 'retry uploaded existing files'
 rm remote/*
 scenario=different-download invoke 'published bytes differ' publish "$signed"
 cmp -s order uploads || fail 'fresh publication order'
 grep -Fq 'Re-run failed jobs' err || fail 'download mismatch recovery instruction'
+completed=true
 echo 'component set release checks passed'
