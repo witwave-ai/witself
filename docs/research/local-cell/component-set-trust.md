@@ -409,6 +409,37 @@ These are operator checks. Assembly does not authenticate the delegation or
 read its signature envelope. Afterwards, use the Go verifier with the production
 root to authenticate the delegation and verify the signed set before release.
 
+## Publishing a component set
+
+Build `component-set-owner` and `trust-ceremony` together in a clean checkout
+and put them beside the release commit's `component-release`. Run the owner
+tool on Linux or macOS. There is no production root in this build yet.
+Authenticate the initial root independently and check the printed key ID.
+
+1. Run `component-set-owner prepare` with the full commit from the owner's
+   clone. Never take the commit from the release page. Check the local
+   `origin/main` before starting. The tool does not fetch. Supply absolute
+   paths to the clone, work directory, public keys, delegation and any
+   rotations in order. Keep each authority envelope beside its document.
+2. Run `rehearse`, copy the indicated directory to Linux amd64, run
+   `sh install-check.sh` with the tag and return the result with
+   `rehearse --result`. Check the tag, commit, authority and release
+   sequences, key IDs, archive measurements and dates on the signing sheet.
+   Where you sign, independently compare the document's size and SHA-256
+   with the sheet. Sign those exact bytes with RSASSA-PKCS1-v1_5 and SHA-256.
+3. Give the raw 384-byte signature to `finish --signature`. Check the upload
+   list and confirm the tag and document digest with `finish --publish`.
+   Repeat the Linux check with the published copy and use `finish --result`
+   to confirm completion.
+
+After a stop, retry the same command. It rechecks the release and skips
+matching uploads. Investigate unfinished assets before removing just the
+interrupted upload. Use a fresh copy for each Linux check. Start over by
+removing the tag directory only before both signing and document publication.
+If the directory was lost after publication, `prepare` with the original
+inputs reproduces the published document. A change to signed or published
+bytes needs a new release.
+
 ## Closed outcome reasons
 
 All outcomes and errors contain fixed codes, not source bytes, paths or key
