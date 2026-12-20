@@ -411,6 +411,16 @@ var ErrAdminInput = errors.New("invalid admin plan override")
 // reconcile retries it; this is not a delivery failure.
 var ErrApplyBlocked = errors.New("plan apply blocked")
 
+// NewPurchasesHeldMessage is the customer-facing text of a purchase refused by
+// Config.NewPurchasesHeld: a billing preview's violation and the HTTP error.
+const NewPurchasesHeldMessage = "New purchases of hosted plans are paused. Existing subscriptions are not affected. Witself now installs on your own computer: https://witself.com"
+
+// ErrNewPurchasesHeld means Config.NewPurchasesHeld refused a new self-serve
+// plan purchase. It is deliberately not an ErrRefusal: the HTTP layer maps it
+// to its own non-retryable code, with NewPurchasesHeldMessage as the text,
+// instead of a generic plan-change conflict.
+var ErrNewPurchasesHeld = errors.New("new self-serve plan purchases are held")
+
 // refuse builds a user-addressed refusal.
 func refuse(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrRefusal}, args...)...)
@@ -564,6 +574,14 @@ type Config struct {
 	) (enabled bool, err error)
 	TTL time.Duration    // nil-ish (0) -> DefaultPendingTTL
 	Now func() time.Time // nil -> time.Now
+	// NewPurchasesHeld refuses every NEW self-serve plan purchase with
+	// ErrNewPurchasesHeld (NewPurchasesHeldMessage) before a receipt, account
+	// claim, record write, or provider call. Everything an existing subscriber
+	// does is left alone: payment-method setup, the portal, downgrade, cancel,
+	// pending-change cancellation, webhooks, reconciliation, contact requests,
+	// and the exact retry of an already-stored receipt (approved before the
+	// hold). false, the zero value, is the behavior without a hold.
+	NewPurchasesHeld bool
 }
 
 // Manager runs the plan state machine.
@@ -2175,6 +2193,13 @@ func (m *Manager) requestUpgrade(
 		// receipt pending for operator resolution rather than purchasing.
 		if !supportsUpgradeTransition(provider, r.Entitled, target.ID) {
 			return ErrBillingMutationApprovalDrift
+		}
+		// The exported RequestUpgrade path: hold its self-serve purchase before
+		// any record write or provider call. A receipt execution (strict) never
+		// stops here: a new receipt cannot be created under the hold (the
+		// preview refuses first), and a stored one was approved before it.
+		if !strictOperation && m.cfg.NewPurchasesHeld {
+			return ErrNewPurchasesHeld
 		}
 		if _, ok := provider.(billing.IdempotentSubscriber); !ok {
 			return fmt.Errorf(

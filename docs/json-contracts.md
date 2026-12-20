@@ -3962,6 +3962,9 @@ a non-retryable 409 `idempotency_conflict`; an exact request owned by another
 live worker is a retryable 409 `operation_in_progress`. If a newer account
 operation has already replaced the old lane, the response is non-retryable 409
 `operation_superseded`; preview current state and use a new idempotency key.
+When the operator has held new self-serve purchases, an upgrade that would
+start one is a non-retryable 403 `new_purchases_held` before any receipt exists;
+the preview answers `allowed` false with the same message.
 Only the same operation may take over an expired account lease while its receipt
 is pending. A different operation remains in progress until that receipt is
 terminal, so timeout alone cannot overlap a late provider side effect. An

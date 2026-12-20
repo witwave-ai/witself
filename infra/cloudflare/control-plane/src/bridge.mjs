@@ -175,6 +175,13 @@ export function containerEnvVars(env) {
       "CP_BILLING_GENERAL_AVAILABILITY",
       "WITSELF_CP_BILLING_GENERAL_AVAILABILITY",
     ],
+    // Absent means new self-serve purchases stay open (explicitBoolEnv treats
+    // empty as false); "true" holds them while existing subscribers keep every
+    // path. The container refuses any other value at startup.
+    [
+      "CP_BILLING_NEW_PURCHASES_HELD",
+      "WITSELF_CP_BILLING_NEW_PURCHASES_HELD",
+    ],
   ];
   for (const [binding, variable] of mappings) {
     if (typeof env[binding] === "string" && env[binding] !== "") {

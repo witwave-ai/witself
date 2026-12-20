@@ -191,6 +191,26 @@ combination. The retained cutover evidence covered a promotion-code Checkout,
 signed webhook-to-entitlement processing, a paid zero-dollar invoice, and a
 period-end downgrade.
 
+New self-serve purchases can be held without touching existing subscribers. The
+Worker setting `CP_BILLING_NEW_PURCHASES_HELD` reaches the container as
+`WITSELF_CP_BILLING_NEW_PURCHASES_HELD`; absent or `false` (the default) keeps
+purchases open, `true` holds them, and any other value fails control-plane
+startup. While held, a `plan:upgrade` that would start a self-serve purchase is
+refused with HTTP 403, code `new_purchases_held`, `retryable` false, before any
+receipt, record, or provider call; `billing:preview` answers `allowed` false
+with the same message among its violations. Unknown, already-current,
+not-an-upgrade, and contact-only requests answer exactly as without the hold.
+Payment-method setup, the portal, downgrade, cancel, cancelling a pending
+change, every billing read, provider webhooks, reconciliation, account billing
+closure, operator plan overrides, and the exact retry of an upgrade whose
+receipt already exists are unchanged. A checkout page issued before the hold was
+turned on stays payable until it expires (by default its pending upgrade lapses
+no later than 24 hours after it was requested, and reconciliation then expires
+the page), so new paid subscriptions can still begin from approvals made before
+the hold; an operator who needs a hard stop watches those pending upgrades drain,
+together with any upgrade receipt still pending from before the hold, which is
+retried automatically for up to 23 hours and can still issue a checkout page.
+
 The `v0.0.254` reader/canceller compatibility boundary and empty-cohort ceremony
 were one-time pre-GA controls. That predecessor can broad-cancel a prepared
 downgrade, so it remains an unsupported rollback target; production forward-fixes

@@ -77,6 +77,10 @@ type BillingMutationPreview struct {
 	Effects              []string
 	Violations           []string
 	approval             billingMutationApproval
+	// purchaseHeld records that Config.NewPurchasesHeld refused the self-serve
+	// purchase, so execution can return ErrNewPurchasesHeld without reading
+	// the violation text.
+	purchaseHeld bool
 }
 
 // BillingMutationExecution is the customer-safe terminal projection. Reason,
@@ -195,6 +199,11 @@ func (m *Manager) PreviewBillingMutation(
 			preview.approval.ExecutionClass = BillingMutationExecutionUpgradeContact
 			preview.Effects = append(preview.Effects,
 				fmt.Sprintf("record a contact request for the %s plan", target.ID))
+		case m.cfg.NewPurchasesHeld:
+			// The self-serve purchase, held. Every case above keeps its result
+			// and order; no approval is minted, so nothing can execute.
+			preview.Violations = append(preview.Violations, NewPurchasesHeldMessage)
+			preview.purchaseHeld = true
 		default:
 			preview.approval = billingMutationApproval{
 				ExecutionClass:     BillingMutationExecutionUpgradeSelfServe,
@@ -364,6 +373,10 @@ func (m *Manager) ExecuteBillingMutation(
 			ctx, accountID, email, previewCommand)
 		if previewErr != nil {
 			return BillingMutationExecution{}, previewErr
+		}
+		if preview.purchaseHeld {
+			// Before any receipt, account claim, or provider call.
+			return BillingMutationExecution{}, ErrNewPurchasesHeld
 		}
 		if !preview.Allowed {
 			return BillingMutationExecution{}, refuse("%s",
