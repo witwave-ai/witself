@@ -20,6 +20,13 @@ import (
 )
 
 func TestArchiveRoundTrip(t *testing.T) {
+	golden := map[string]string{
+		"service_host": "e9e24176d53a694fa2bb1994efbf7551" + "c3161900c35c6c50bf3afbf567544743",
+		"server":       "657111bdd3d811f352e7301032b62778" + "9ba6fb3ffbee85adf8f8bad94bf8808b",
+		"worker":       "ac4130d20f3bbf544332d334794117a5" + "c365dd5e211cc6a49788e399fecfc0a7",
+		"postgresql":   "f3949d0d261fd457c322273dde12a9be" + "8a7db59ccf800d19f6e91f9fdd609710",
+	}
+
 	for _, role := range []string{"service_host", "server", "worker", "postgresql"} {
 		t.Run(role, func(t *testing.T) {
 			want := []Member{
@@ -39,6 +46,9 @@ func TestArchiveRoundTrip(t *testing.T) {
 			raw, err := Archive(role, members)
 			if err != nil {
 				t.Fatal("archive refused valid members")
+			}
+			if fmt.Sprintf("%x", sha256.Sum256(raw)) != golden[role] {
+				t.Fatal("archive golden digest differs")
 			}
 			checkArchiveRecords(t, raw, want)
 			checkArchiveInventory(t, raw, want)
@@ -198,6 +208,12 @@ func TestArchiveRefuses(t *testing.T) {
 			member := Member{Name: row.role + "/bin/run", Mode: 0755, Data: []byte("fixture")}
 			checkArchiveRefused(t, row.label, row.role, []Member{member})
 		}
+	})
+	t.Run("worker_bare_role", func(t *testing.T) {
+		checkArchiveRefused(t, "bare worker", "worker", []Member{{Name: "worker", Mode: 0755}})
+	})
+	t.Run("worker_longer_name", func(t *testing.T) {
+		checkArchiveRefused(t, "longer worker prefix", "worker", []Member{{Name: "workerx/run", Mode: 0755}})
 	})
 	t.Run("path", func(t *testing.T) {
 		for _, row := range []struct{ path, label string }{
