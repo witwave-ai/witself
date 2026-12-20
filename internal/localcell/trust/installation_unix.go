@@ -11,8 +11,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const installationMarker = ".witself-installation.json"
-
 func installationRecordNames() [3]string {
 	return [3]string{"payload/handoff.json", "trust/trust-state.json", "channel/receipt.json"}
 }
@@ -118,6 +116,10 @@ func revalidateInstallationFences(ctx context.Context, root string, fences *sess
 		}
 		return ReasonInstallationInvalid
 	}
+	return checkInstallationLocks(root)
+}
+
+func checkInstallationLocks(root string) error {
 	// The shared lock policy checks permission bits. Installation files
 	// additionally exclude special mode bits.
 	for _, lock := range InstallationFenceLocations(root) {

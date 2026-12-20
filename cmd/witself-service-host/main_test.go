@@ -326,6 +326,9 @@ func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string)
 			return nil
 		})
 	})
+	if trust.CreateInstallation(t.Context(), root, "lc_abcdefghijklmnop") != nil {
+		t.Fatal("could not create host installation")
+	}
 	for _, directory := range []string{"run", "logs", "service"} {
 		if os.Mkdir(filepath.Join(root, directory), 0700) != nil {
 			t.Fatal("could not create a private runtime directory")

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
+
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
 
 // ReleaseRecord retains the security high-water mark even during an authorized rollback.
@@ -114,6 +117,38 @@ type FileState struct {
 	beforeRename func() error // private crash-injection seam, used only by tests
 }
 
+// Resolve the caller's spelling once. In particular, a link followed by
+// ".." must not be interpreted differently by the check and the write.
+func standaloneDirectory(dir string, invalid Reason) (string, error) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return dir, nil
+	}
+	if dir == "" {
+		return "", invalid
+	}
+	absolute, err := filepath.Abs(dir)
+	if err != nil {
+		return "", invalid
+	}
+	if err := checkStandaloneDirectory(absolute, invalid); err != nil {
+		return "", err
+	}
+	return absolute, nil
+}
+
+func checkStandaloneDirectory(absolute string, invalid Reason) error {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return nil
+	}
+	if _, err := lockfile.InstallationPhysicalPath(absolute); err != nil {
+		return invalid
+	}
+	if _, err := lockfile.PhysicalPathOutsideInstallation(absolute); err != nil {
+		return ReasonInstallationManaged
+	}
+	return nil
+}
+
 // NewFileState opens or creates a caller-selected 0700 Unix private directory.
 // Windows persistence refuses until the full native persistence boundary is proven.
 func NewFileState(dir string) (*FileState, error) {
@@ -122,8 +157,9 @@ func NewFileState(dir string) (*FileState, error) {
 	if runtime.GOOS == "windows" {
 		return nil, ReasonStateIO
 	}
-	if dir == "" {
-		return nil, ReasonStateIO
+	dir, err := standaloneDirectory(dir, ReasonStateIO)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, ReasonStateIO
@@ -153,13 +189,20 @@ func (s *FileState) Load() (StateSnapshot, error) {
 const maxStateBytes = 8 << 20
 
 func (s *FileState) load() (StateSnapshot, error) {
-	ops, err := newPrivateRecordOps(s.dir, false)
+	return loadTrustState(s.dir, false)
+}
+
+func loadTrustState(dir string, installed bool) (StateSnapshot, error) {
+	ops, err := newPrivateRecordOps(dir, installed)
 	if err != nil {
 		return StateSnapshot{}, err
 	}
 	defer func() { _ = ops.close() }()
 	b, err := readPrivateRecord(ops, "trust-state.json")
 	if errors.Is(err, os.ErrNotExist) {
+		if installed {
+			return StateSnapshot{}, ReasonInstallationInvalid
+		}
 		return emptyState(), nil
 	}
 	if err != nil {
@@ -190,6 +233,9 @@ func (s *FileState) Update(fn func(*StateSnapshot) error) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := checkStandaloneDirectory(s.dir, ReasonStateIO); err != nil {
+		return err
+	}
 	ops, err := newPrivateRecordOps(s.dir, false)
 	if err != nil {
 		return err

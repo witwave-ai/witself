@@ -27,7 +27,7 @@ type HandoffRecord struct {
 	Receipt *ActivationReceipt `json:"receipt,omitempty"`
 }
 
-// HandoffJournal is a bounded private journal, independently fenced from trust state.
+// HandoffJournal is a bounded private journal protected by the installation session.
 type HandoffJournal struct {
 	Version     int                      `json:"version"`
 	Revision    uint64                   `json:"revision"`
@@ -179,19 +179,7 @@ func decodePrivateJSON(b []byte, out any) error {
 	return nil
 }
 
-func withPrivateTransaction(ctx context.Context, dir, lockName string, fn func() error) error {
-	if ctx.Err() != nil || filepath.Base(lockName) != lockName || privateDirectory(dir, false) != nil {
-		return ReasonStateIO
-	}
-	ops, err := newPrivateRecordOps(dir, true)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = ops.close() }()
-	return withPrivateRecordTransaction(ops, lockName, fn)
-}
-
-func writePrivateJSON(dir, name string, value any) error {
+func writeJSONRecord(dir, name, prefix string, value any, check func(string) error) error {
 	if filepath.Base(name) != name || privateDirectory(dir, false) != nil {
 		return ReasonStateIO
 	}
@@ -204,14 +192,27 @@ func writePrivateJSON(dir, name string, value any) error {
 		return err
 	}
 	defer func() { _ = ops.close() }()
-	return writePrivateRecord(ops, name, ".handoff-tmp-", b, nil)
+	if err := check("temporary " + name); err != nil {
+		return err
+	}
+	// writePrivateRecord maps any callback failure to state_io. Preserve the
+	// ownership refusal separately, including when it cannot remove its temp.
+	var refusal error
+	err = writePrivateRecord(ops, name, prefix, b, func() error {
+		refusal = check("rename " + name)
+		return refusal
+	})
+	if refusal != nil {
+		return refusal
+	}
+	return err
 }
 
 func loadHandoff(root string) (HandoffJournal, error) {
 	j := HandoffJournal{Version: 1, Generations: map[string]HandoffRecord{}}
 	err := readPrivateJSON(filepath.Join(root, "payload"), "handoff.json", &j)
 	if errors.Is(err, os.ErrNotExist) {
-		return j, nil
+		return j, ReasonInstallationInvalid
 	}
 	if err != nil {
 		return j, err
@@ -246,26 +247,19 @@ func loadHandoff(root string) (HandoffJournal, error) {
 	return j, nil
 }
 
-func saveHandoff(root string, j *HandoffJournal) error {
+func saveHandoff(ctx context.Context, s *writerSession, j *HandoffJournal) error {
 	if j.Revision == ^uint64(0) {
 		return ReasonStateInvalid
 	}
 	j.Revision++
-	return writePrivateJSON(filepath.Join(root, "payload"), "handoff.json", j)
+	return s.writeRecord(ctx, filepath.Join(s.root, "payload"), "handoff.json", j)
 }
 
 // Persist the caller's accepted authority separately from each generation's
 // historical receipt. A first activation must consult this current high-water
 // state, including revocations accepted after its generation was staged.
-func persistGenerationTrust(root string, g Generation) error {
-	dir := filepath.Join(root, "trust")
-	if err := privateDirectory(dir, true); err != nil {
-		return err
-	}
-	state, err := NewFileState(dir)
-	if err != nil {
-		return err
-	}
+func persistGenerationTrust(ctx context.Context, s *writerSession, g Generation) error {
+	state := sessionState{ctx, s}
 	return state.Update(func(current *StateSnapshot) error {
 		snapshot := cloneState(g.Trust)
 		v := generationVerifier(g, Clock{})
@@ -317,7 +311,8 @@ func persistGenerationTrust(root string, g Generation) error {
 	})
 }
 
-func stageHandoff(root, name string) error {
+func stageHandoff(ctx context.Context, s *writerSession, name string) error {
+	root := s.root
 	j, err := loadHandoff(root)
 	if err != nil {
 		return err
@@ -329,7 +324,7 @@ func stageHandoff(root, name string) error {
 		return ReasonStateInvalid
 	}
 	j.Generations[name] = HandoffRecord{State: "staged"}
-	return saveHandoff(root, &j)
+	return saveHandoff(ctx, s, &j)
 }
 
 func handoffTransition(j *HandoffJournal, name, next string) error {
@@ -346,12 +341,15 @@ func handoffTransition(j *HandoffJournal, name, next string) error {
 	return nil
 }
 
-func reconcileHandoff(ctx context.Context, root string, j *HandoffJournal, clock Clock) error {
+func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, clock Clock) error {
 	for name, r := range j.Generations {
 		if r.State != "activating" {
 			continue
 		}
-		_, receipt, err := checkActivation(ctx, root, name, clock, false)
+		_, receipt, err := checkActivation(ctx, s, name, clock, false)
+		if err == ReasonInstallationInvalid || err == ReasonInstallationBusy {
+			return err
+		}
 		if err != nil {
 			r.State = "faulted"
 			r.Receipt = nil
@@ -359,7 +357,7 @@ func reconcileHandoff(ctx context.Context, root string, j *HandoffJournal, clock
 		} else {
 			completeActivation(j, name, receipt)
 		}
-		if err := saveHandoff(root, j); err != nil {
+		if err := saveHandoff(ctx, s, j); err != nil {
 			return err
 		}
 	}
@@ -369,102 +367,119 @@ func reconcileHandoff(ctx context.Context, root string, j *HandoffJournal, clock
 // InspectHandoff reconciles interrupted activation intents before observing state.
 func InspectHandoff(ctx context.Context, root string) (HandoffJournal, error) {
 	var j HandoffJournal
-	err := withPrivateTransaction(ctx, filepath.Join(root, "payload"), ".handoff.lock", func() error {
+	err := withWriterSession(ctx, root, func(s *writerSession) error {
 		var err error
-		j, err = loadHandoff(root)
-		if err != nil {
-			return err
-		}
-		return reconcileHandoff(ctx, root, &j, Clock{Now: time.Now().UTC(), Trusted: true})
+		j, err = inspectHandoff(ctx, s)
+		return err
 	})
+	return j, err
+}
+
+func inspectHandoff(ctx context.Context, s *writerSession) (HandoffJournal, error) {
+	j, err := loadHandoff(s.root)
+	if err != nil {
+		return j, err
+	}
+	err = reconcileHandoff(ctx, s, &j, Clock{Now: time.Now().UTC(), Trusted: true})
 	return j, err
 }
 
 // Retire removes only an unreferenced superseded generation. Unknown process
 // visibility refuses retirement; it never claims that a failed probe found none.
 func Retire(ctx context.Context, root, generation string) error {
-	return retireGeneration(ctx, root, generation, generationProcessReferenced)
+	return withWriterSession(ctx, root, func(s *writerSession) error {
+		return retireGeneration(ctx, s, generation, generationProcessReferenced)
+	})
 }
 
-func retireGeneration(ctx context.Context, root, generation string, probe func(context.Context, string) (bool, error)) error {
-	return withPrivateTransaction(ctx, filepath.Join(root, "payload"), ".handoff.lock", func() error {
-		if err := checkPayloadOwnership(root); err != nil {
+func retireGeneration(ctx context.Context, s *writerSession, generation string, probe func(context.Context, string) (bool, error)) error {
+	root := s.root
+	if err := checkPayloadOwnership(root); err != nil {
+		return err
+	}
+	j, err := loadHandoff(root)
+	if err != nil {
+		return err
+	}
+	if err = reconcileHandoff(ctx, s, &j, Clock{Now: time.Now().UTC(), Trusted: true}); err != nil {
+		return err
+	}
+	r, ok := j.Generations[generation]
+	if !ok {
+		return ReasonHandoffTransition
+	}
+	if r.State == "activated" {
+		return ReasonGenerationReferenced
+	}
+	if r.State != "superseded" && r.State != "retired" {
+		return ReasonHandoffTransition
+	}
+	path := filepath.Join(root, "payload", generation)
+	if r.State == "retired" {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	var g Generation
+	if r.State == "retired" {
+		// A crash after the durable retirement but before removal may have
+		// changed the owned container back to 0700. Revalidate its receipt
+		// and references before resuming only that generation's cleanup.
+		err = readPrivateJSON(path, "generation.json", &g)
+		if err == nil {
+			err = validateGeneration(g)
+		}
+		if err == nil && g.Name != generation {
+			err = ReasonGenerationInvalid
+		}
+	} else {
+		g, err = LoadGeneration(root, generation)
+	}
+	if err != nil {
+		return err
+	}
+	if err = descriptorReferences(root, generation); err != nil {
+		return err
+	}
+	if r.Receipt == nil {
+		return ReasonStateInvalid
+	}
+	payload := ServicePayload{Generation: generation, Host: filepath.Join(root, "payload", generation, filepath.FromSlash(g.Host)), Args: g.Args}
+	if err = VerifyPayloadIdentity(payload, *r.Receipt); err != nil {
+		return err
+	}
+	referenced, err := probe(ctx, filepath.Join(root, "payload", generation, filepath.FromSlash(g.Host)))
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return ReasonGenerationReferenced
+	}
+	if r.State != "retired" {
+		if err = handoffTransition(&j, generation, "retired"); err != nil {
 			return err
 		}
-		j, err := loadHandoff(root)
-		if err != nil {
+		if err = saveHandoff(ctx, s, &j); err != nil {
 			return err
 		}
-		if err = reconcileHandoff(ctx, root, &j, Clock{Now: time.Now().UTC(), Trusted: true}); err != nil {
-			return err
-		}
-		r, ok := j.Generations[generation]
-		if !ok {
-			return ReasonHandoffTransition
-		}
-		if r.State == "activated" {
-			return ReasonGenerationReferenced
-		}
-		if r.State != "superseded" && r.State != "retired" {
-			return ReasonHandoffTransition
-		}
-		path := filepath.Join(root, "payload", generation)
-		if r.State == "retired" {
-			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-		}
-		var g Generation
-		if r.State == "retired" {
-			// A crash after the durable retirement but before removal may have
-			// changed the owned container back to 0700. Revalidate its receipt
-			// and references before resuming only that generation's cleanup.
-			err = readPrivateJSON(path, "generation.json", &g)
-			if err == nil {
-				err = validateGeneration(g)
-			}
-			if err == nil && g.Name != generation {
-				err = ReasonGenerationInvalid
-			}
-		} else {
-			g, err = LoadGeneration(root, generation)
-		}
-		if err != nil {
-			return err
-		}
-		if err = descriptorReferences(root, generation); err != nil {
-			return err
-		}
-		if r.Receipt == nil {
-			return ReasonStateInvalid
-		}
-		payload := ServicePayload{Generation: generation, Host: filepath.Join(root, "payload", generation, filepath.FromSlash(g.Host)), Args: g.Args}
-		if err = VerifyPayloadIdentity(payload, *r.Receipt); err != nil {
-			return err
-		}
-		referenced, err := probe(ctx, filepath.Join(root, "payload", generation, filepath.FromSlash(g.Host)))
-		if err != nil {
-			return err
-		}
-		if referenced {
-			return ReasonGenerationReferenced
-		}
-		if r.State != "retired" {
-			if err = handoffTransition(&j, generation, "retired"); err != nil {
-				return err
-			}
-			if err = saveHandoff(root, &j); err != nil {
-				return err
-			}
-		}
-		if err = os.Chmod(path, 0700); err != nil {
-			return ReasonStateIO
-		}
-		if err = os.RemoveAll(path); err != nil {
-			return ReasonStateIO
-		}
-		return nil
-	})
+	}
+	return removeGeneration(ctx, s, path)
+}
+
+func removeGeneration(ctx context.Context, s *writerSession, path string) error {
+	if err := s.before(ctx, "unseal generation"); err != nil {
+		return err
+	}
+	if os.Chmod(path, 0700) != nil {
+		return ReasonStateIO
+	}
+	if err := s.before(ctx, "remove generation"); err != nil {
+		return err
+	}
+	if os.RemoveAll(path) != nil {
+		return ReasonStateIO
+	}
+	return nil
 }
 
 func descriptorReferences(root, generation string) error {

@@ -35,6 +35,12 @@ func harnessTrustFixture(t *testing.T) (string, string, string) {
 	if err != nil {
 		t.Fatal("cannot resolve private test root")
 	}
+	if runtime.GOOS != "windows" {
+		var output bytes.Buffer
+		if run(t.Context(), []string{"installation", "create", "--root", root, "--id", "lc_abcdefghijklmnop"}, &output) != nil || strings.TrimSpace(output.String()) != `{"operation":"installation create","state":"done"}` {
+			t.Fatal("installation fixture creation failed")
+		}
+	}
 	t.Cleanup(func() {
 		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr == nil && entry.IsDir() {
@@ -142,7 +148,8 @@ func harnessTrustDiagnostic(err error) string {
 		trust.ReasonChannelNotImplemented, trust.ReasonOwnershipOverlap, trust.ReasonHandoffTransition,
 		trust.ReasonGenerationReferenced, trust.ReasonProcessObservationUnavailable,
 		trust.ReasonPayloadRetention, trust.ReasonPayloadBudget, trust.ReasonGenerationExists,
-		trust.ReasonGenerationInvalid:
+		trust.ReasonGenerationInvalid, trust.ReasonInstallationBusy, trust.ReasonInstallationInvalid,
+		trust.ReasonInstallationIncomplete, trust.ReasonInstallationUnconfirmed, trust.ReasonInstallationManaged:
 		return string(reason)
 	default:
 		return "unclassified"
@@ -324,6 +331,11 @@ func TestTrustHarnessRejectsTamperedAndUnboundedBundles(t *testing.T) {
 	for _, name := range []string{"tampered", "oversize", "rotation_gap", "rotation_bound", "non_test_root"} {
 		t.Run(name, func(t *testing.T) {
 			root, directory, key := harnessTrustFixture(t)
+			if runtime.GOOS != "windows" {
+				if _, err := trustHarnessRun(t, harnessTrustClock(), trustHarnessArgs("channel", "inspect", root, directory, key)); err != nil {
+					t.Fatal("intact inspection fixture refused")
+				}
+			}
 			switch name {
 			case "tampered":
 				file, err := os.OpenFile(filepath.Join(directory, "component-set.json"), os.O_APPEND|os.O_WRONLY, 0)

@@ -16,13 +16,19 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
 
-// A single writer owns the session and serializes its checks and close.
-// Keep the marker open too, so an unlinked inode cannot be recycled.
-type writerSession struct {
+// Both readers and writers pin the root and its record. Only writers hold
+// fences. The owner of a writerSession serializes its operations and close.
+type installationView struct {
 	root, id    string
 	dir, marker *os.File
 	raw         []byte
-	fences      *sessionFences
+}
+
+type writerSession struct {
+	*installationView
+	fences  *sessionFences
+	failed  error
+	observe func(string) // optional, local to this session
 }
 
 func openWriterSession(ctx context.Context, root string) (*writerSession, error) {
@@ -37,11 +43,14 @@ func openWriterSessionWith(ctx context.Context, root string, acquire func(contex
 	if err != nil {
 		return nil, ReasonInstallationInvalid
 	}
-	dir, err := openInstallationRoot(physical)
+	view, err := openInstallationView(physical)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ReasonStateIO
+		}
 		return nil, err
 	}
-	s := &writerSession{root: physical, dir: dir}
+	s := &writerSession{installationView: view}
 	defer func() {
 		if err != nil {
 			if s.release() != nil {
@@ -50,6 +59,35 @@ func openWriterSessionWith(ctx context.Context, root string, acquire func(contex
 			if ctx.Err() != nil {
 				err = ReasonStateIO
 			}
+		}
+	}()
+	s.fences, err = acquire(ctx, physical)
+	if err != nil {
+		switch {
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return nil, ReasonStateIO
+		case errors.Is(err, lockfile.ErrBusy) && !errors.Is(err, lockfile.ErrUnsafe):
+			return nil, ReasonInstallationBusy
+		default:
+			return nil, ReasonInstallationInvalid
+		}
+	}
+	if err := s.revalidate(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Keep the marker open so an unlinked inode cannot be recycled.
+func openInstallationView(physical string) (_ *installationView, err error) {
+	dir, err := openInstallationRoot(physical)
+	if err != nil {
+		return nil, err
+	}
+	s := &installationView{root: physical, dir: dir}
+	defer func() {
+		if err != nil {
+			_ = s.release()
 		}
 	}()
 	path := filepath.Join(physical, installationMarker)
@@ -66,27 +104,31 @@ func openWriterSessionWith(ctx context.Context, root string, acquire func(contex
 		return nil, ReasonInstallationInvalid
 	}
 
-	s.fences, err = acquire(ctx, physical)
-	if err != nil {
-		switch {
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			return nil, ReasonStateIO
-		case errors.Is(err, lockfile.ErrBusy) && !errors.Is(err, lockfile.ErrUnsafe):
-			return nil, ReasonInstallationBusy
-		default:
-			return nil, ReasonInstallationInvalid
-		}
-	}
-	if err := s.revalidate(ctx); err != nil {
-		return nil, err
-	}
-	if !installationStructure(physical) {
-		return nil, ReasonInstallationInvalid
-	}
 	return s, nil
 }
 
-func (s *writerSession) readMarker() ([]byte, error) {
+// A reader checks the same recorded identity, layout and lock metadata on
+// both sides of its reads. It never opens a lock or tests for contention.
+func readInstallation(root string, read func() error) error {
+	if err := privateDirectory(root, false); err != nil {
+		return err
+	}
+	view, err := openInstallationView(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = view.release() }()
+	if checkInstallationLocks(root) != nil {
+		return ReasonInstallationInvalid
+	}
+	err = read()
+	if !view.matches() || !installationStructure(root) || checkInstallationLocks(root) != nil {
+		return ReasonInstallationInvalid
+	}
+	return err
+}
+
+func (s *installationView) readMarker() ([]byte, error) {
 	const limit = lockfile.InstallationRecordMaxBytes
 	info, err := s.marker.Stat()
 	if err != nil || !installationFile(info) || info.Size() > limit {
@@ -104,37 +146,47 @@ func (s *writerSession) readMarker() ([]byte, error) {
 }
 
 func (s *writerSession) revalidate(ctx context.Context) error {
-	if s == nil || s.dir == nil {
+	if s == nil || s.installationView == nil || s.dir == nil {
 		return ReasonInstallationInvalid
 	}
 	if ctx.Err() != nil {
 		return ReasonStateIO
 	}
-	if !installationRootMatches(s.dir) {
-		return ReasonInstallationInvalid
-	}
-	raw, err := s.readMarker()
-	if err != nil || !bytes.Equal(raw, s.raw) {
+	if !s.matches() || !installationStructure(s.root) {
 		return ReasonInstallationInvalid
 	}
 	return revalidateInstallationFences(ctx, s.root, s.fences)
 }
 
-func (s *writerSession) release() error {
-	err := s.fences.close()
+func (s *installationView) matches() bool {
+	if !installationRootMatches(s.dir) {
+		return false
+	}
+	raw, err := s.readMarker()
+	return err == nil && bytes.Equal(raw, s.raw)
+}
+
+func (s *installationView) release() error {
+	var err error
 	if s.marker != nil {
-		err = errors.Join(err, s.marker.Close())
+		err = s.marker.Close()
 	}
 	err = errors.Join(err, s.dir.Close())
-	s.dir, s.marker, s.fences = nil, nil, nil
+	s.dir, s.marker = nil, nil
 	return err
+}
+
+func (s *writerSession) release() error {
+	err := s.fences.close()
+	s.fences = nil
+	return errors.Join(err, s.installationView.release())
 }
 
 func (s *writerSession) close() error {
 	if s == nil {
 		return ReasonInstallationInvalid
 	}
-	if s.dir == nil {
+	if s.installationView == nil || s.dir == nil {
 		return nil
 	}
 	check := s.revalidate(context.Background())

@@ -67,6 +67,12 @@ func TestChannelWritePlatformBoundary(t *testing.T) {
 		componentSet := *receipt.ComponentSet
 		snapshot.ComponentSet = &componentSet
 
+		if !windows {
+			if err := WriteChannelReceipt(t.Context(), root, receipt); err != ReasonStateIO {
+				t.Fatal("channel writer accepted missing root")
+			}
+			createTestInstallation(t, root)
+		}
 		writeErr := WriteChannelReceipt(t.Context(), root, receipt)
 		if !reflect.DeepEqual(receipt, snapshot) {
 			t.Fatal("channel writer changed the declaration")
@@ -96,7 +102,7 @@ func TestChannelWritePlatformBoundary(t *testing.T) {
 			t.Fatal("Unix channel writer must accept the first declaration")
 		}
 		if len(entries) != 1 || entries[0].Name() != filepath.Base(root) {
-			t.Fatal("Unix channel writer must create only the root in the parent")
+			t.Fatal("Unix channel writer must leave only the root in the parent")
 		}
 		dir := filepath.Join(root, "channel")
 		for _, path := range []string{root, dir} {

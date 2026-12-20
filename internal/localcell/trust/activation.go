@@ -46,7 +46,8 @@ var generationNamePattern = regexp.MustCompile(`^stable-[1-9][0-9]{0,19}-[0-9a-f
 
 func validGenerationName(name string) bool { return generationNamePattern.MatchString(name) }
 
-func checkActivation(ctx context.Context, root, name string, clock Clock, offline bool) (ServicePayload, ActivationReceipt, error) {
+func checkActivation(ctx context.Context, s *writerSession, name string, clock Clock, offline bool) (ServicePayload, ActivationReceipt, error) {
+	root := s.root
 	var payload ServicePayload
 	var receipt ActivationReceipt
 	if ctx.Err() != nil {
@@ -62,14 +63,7 @@ func checkActivation(ctx context.Context, root, name string, clock Clock, offlin
 	v := generationVerifier(g, clock)
 	// Stage persists the current accepted authority here. Generation.Trust is
 	// historical evidence only; it cannot erase later acquisition revocations.
-	stateDir := filepath.Join(root, "trust")
-	if privateDirectory(stateDir, false) != nil {
-		return payload, receipt, ReasonStateIO
-	}
-	state, err := NewFileState(stateDir)
-	if err != nil {
-		return payload, receipt, err
-	}
+	state := sessionState{ctx, s}
 	options := v.options
 	options.State = state
 	v = NewVerifier(options)
@@ -123,46 +117,52 @@ func completeActivation(j *HandoffJournal, name string, receipt ActivationReceip
 func Activate(ctx context.Context, root, generation string, clock Clock) (ServicePayload, ActivationReceipt, error) {
 	var payload ServicePayload
 	var receipt ActivationReceipt
-	err := withPrivateTransaction(ctx, filepath.Join(root, "payload"), ".handoff.lock", func() error {
-		j, err := loadHandoff(root)
-		if err != nil {
-			return err
-		}
-		if err = reconcileHandoff(ctx, root, &j, clock); err != nil {
-			return err
-		}
-		r, ok := j.Generations[generation]
-		if !ok || (r.State != "staged" && r.State != "activated") {
-			return ReasonHandoffTransition
-		}
-		p, a, err := checkActivation(ctx, root, generation, clock, r.State == "activated")
-		if err != nil {
-			return err
-		}
-		if r.State == "staged" {
-			if err = handoffTransition(&j, generation, "activating"); err != nil {
-				return err
-			}
-			if err = saveHandoff(root, &j); err != nil {
-				return err
-			}
-		}
-		// Identity is checked once more after the durable intent write, immediately
-		// before recording acceptance. The caller must also perform launch-check.
-		if err = VerifyPayloadIdentity(p, a); err != nil {
-			return err
-		}
-		completeActivation(&j, generation, a)
-		if err = saveHandoff(root, &j); err != nil {
-			return err
-		}
-		payload, receipt = p, a
-		return nil
+	err := withWriterSession(ctx, root, func(s *writerSession) error {
+		var err error
+		payload, receipt, err = activate(ctx, s, generation, clock)
+		return err
 	})
 	if err != nil {
 		return ServicePayload{}, ActivationReceipt{}, err
 	}
 	return payload, receipt, nil
+}
+
+func activate(ctx context.Context, s *writerSession, generation string, clock Clock) (ServicePayload, ActivationReceipt, error) {
+	root := s.root
+	j, err := loadHandoff(root)
+	if err != nil {
+		return ServicePayload{}, ActivationReceipt{}, err
+	}
+	if err = reconcileHandoff(ctx, s, &j, clock); err != nil {
+		return ServicePayload{}, ActivationReceipt{}, err
+	}
+	r, ok := j.Generations[generation]
+	if !ok || (r.State != "staged" && r.State != "activated") {
+		return ServicePayload{}, ActivationReceipt{}, ReasonHandoffTransition
+	}
+	p, a, err := checkActivation(ctx, s, generation, clock, r.State == "activated")
+	if err != nil {
+		return ServicePayload{}, ActivationReceipt{}, err
+	}
+	if r.State == "staged" {
+		if err = handoffTransition(&j, generation, "activating"); err != nil {
+			return ServicePayload{}, ActivationReceipt{}, err
+		}
+		if err = saveHandoff(ctx, s, &j); err != nil {
+			return ServicePayload{}, ActivationReceipt{}, err
+		}
+	}
+	// Identity is checked once more after the durable intent write, immediately
+	// before recording acceptance. The caller must also perform launch-check.
+	if err = VerifyPayloadIdentity(p, a); err != nil {
+		return ServicePayload{}, ActivationReceipt{}, err
+	}
+	completeActivation(&j, generation, a)
+	if err = saveHandoff(ctx, s, &j); err != nil {
+		return ServicePayload{}, ActivationReceipt{}, err
+	}
+	return p, a, nil
 }
 
 func readHostIdentity(name string) (HostIdentity, error) {

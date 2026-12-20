@@ -65,6 +65,12 @@ func TestStageGenerationPlatformBoundary(t *testing.T) {
 			t.Fatal("fixture parent must be empty before staging")
 		}
 
+		if runtime.GOOS != "windows" {
+			if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, root); err != ReasonStateIO {
+				t.Fatal("staging accepted missing root")
+			}
+			createTestInstallation(t, root)
+		}
 		got, stageErr := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, root)
 		if after, err := f.state.Load(); err != nil || !reflect.DeepEqual(after, before) {
 			t.Fatal("public staging changed caller trust state")
@@ -90,7 +96,7 @@ func TestStageGenerationPlatformBoundary(t *testing.T) {
 			t.Fatal("Unix staging did not return the exact authenticated generation")
 		}
 		if info, err := os.Lstat(root); err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
-			t.Fatal("Unix staging did not create the private root")
+			t.Fatal("Unix staging did not preserve the private root")
 		}
 		loaded, err := LoadGeneration(root, want.Name)
 		if err != nil || !reflect.DeepEqual(loaded, want) {

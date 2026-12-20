@@ -4,7 +4,6 @@ package trust
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -171,9 +170,7 @@ func TestTrustPrivateRecordUnixCompatibility(t *testing.T) {
 		recordUnixMode(t, dir, 0700)
 		generation := Generation{Version: 1, Name: "generation-reference", ManifestDigest: "manifest-reference", Channel: "stable", Sequence: 41, Tag: "release-reference", OS: "linux", Arch: "amd64", Document: bytes.Repeat([]byte{'x'}, 8192), Envelope: []byte("signed-envelope-reference"), Trust: emptyState(), Host: "bin/host", Args: []string{"serve"}, InventoryDigest: "inventory-reference", InventoryBytes: 97, StagedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 		journal := HandoffJournal{Version: 1, Revision: 11, Generations: map[string]HandoffRecord{generation.Name: {State: "activated", Receipt: &ActivationReceipt{Version: 1, Generation: generation.Name, Host: generation.Host, Args: generation.Args, Identity: HostIdentity{Device: 7, Inode: 13}, ActivatedAt: generation.StagedAt}}}}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		err := withPrivateTransaction(ctx, dir, ".handoff.lock", func() error {
+		err := withPrivateRecordTransaction(fixtureRecordOps(t, dir), ".handoff.lock", func() error {
 			if err := writePrivateJSON(dir, "generation.json", generation); err != nil {
 				return err
 			}
@@ -195,7 +192,7 @@ func TestTrustPrivateRecordUnixCompatibility(t *testing.T) {
 			t.Fatal("local record and signed document JSON profiles were merged")
 		}
 		before := recordUnixRead(t, filepath.Join(dir, "handoff.json"))
-		if withPrivateTransaction(ctx, dir, ".handoff.lock", func() error { return ReasonHandoffTransition }) != ReasonHandoffTransition || !bytes.Equal(before, recordUnixRead(t, filepath.Join(dir, "handoff.json"))) {
+		if withPrivateRecordTransaction(fixtureRecordOps(t, dir), ".handoff.lock", func() error { return ReasonHandoffTransition }) != ReasonHandoffTransition || !bytes.Equal(before, recordUnixRead(t, filepath.Join(dir, "handoff.json"))) {
 			t.Fatal("failed handoff callback changed committed journal")
 		}
 		entries, err := os.ReadDir(dir)
@@ -297,7 +294,7 @@ func TestTrustPrivateRecordUnixCompatibility(t *testing.T) {
 			if writePrivateJSON(dir, name, generation) != ReasonStateIO || readPrivateJSON(dir, name, &generation) != ReasonStateIO {
 				t.Fatal("local record path escaped selected directory")
 			}
-			if withPrivateTransaction(context.Background(), dir, name, func() error { calls++; return nil }) != ReasonStateIO {
+			if withPrivateRecordTransaction(fixtureRecordOps(t, dir), name, func() error { calls++; return nil }) != ReasonStateIO {
 				t.Fatal("unsafe fence name accepted")
 			}
 		}
@@ -322,16 +319,19 @@ func TestTrustPrivateRecordUnixCompatibility(t *testing.T) {
 			t.Fatal("existing state fence was removed or rewritten")
 		}
 		recordUnixWrite(t, filepath.Join(dir, ".handoff.lock"), marker, 0600)
-		if withPrivateTransaction(context.Background(), dir, ".handoff.lock", func() error { calls++; return nil }) != ReasonStateIO || calls != 0 {
+		if withPrivateRecordTransaction(fixtureRecordOps(t, dir), ".handoff.lock", func() error { calls++; return nil }) != ReasonStateIO || calls != 0 {
 			t.Fatal("existing handoff fence reached callback")
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if withPrivateTransaction(ctx, dir, ".other.lock", func() error { calls++; return nil }) != ReasonStateIO || calls != 0 {
-			t.Fatal("cancelled handoff transaction reached callback")
-		}
-		if _, err := os.Lstat(filepath.Join(dir, ".other.lock")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatal("cancelled transaction created a fence")
-		}
+
 	})
+}
+
+func fixtureRecordOps(t *testing.T, dir string) privateRecordOps {
+	t.Helper()
+	ops, err := newPrivateRecordOps(dir, true)
+	if err != nil {
+		t.Fatal("fixture record adapter refused")
+	}
+	t.Cleanup(func() { _ = ops.close() })
+	return ops
 }

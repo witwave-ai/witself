@@ -183,39 +183,41 @@ func stageGeneration(ctx context.Context, verifier *Verifier, state TrustState, 
 	if err := payloadLocation(root); err != nil {
 		return Generation{}, err
 	}
-	if err := privateDirectory(root, true); err != nil {
-		return Generation{}, err
-	}
-	if err := checkPayloadOwnership(root); err != nil {
-		return Generation{}, err
-	}
-	if err := persistGenerationTrust(root, g); err != nil {
-		return Generation{}, err
-	}
-	payloadDir := filepath.Join(root, "payload")
-	if err := privateDirectory(payloadDir, true); err != nil {
-		return Generation{}, err
-	}
-	err = withPrivateTransaction(ctx, payloadDir, ".handoff.lock", func() error {
-		journal, err := loadHandoff(root)
-		if err != nil {
-			return err
-		}
-		if err := reconcileHandoff(ctx, root, &journal, options.Clock); err != nil {
-			return err
-		}
-		if _, exists := journal.Generations[g.Name]; exists {
-			return ReasonGenerationExists
-		}
-		if err := generationCapacity(root, g, budget); err != nil {
-			return err
-		}
-		return extractGeneration(ctx, root, g, archives)
+	err = withWriterSession(ctx, root, func(s *writerSession) error {
+		return stageAcceptedGeneration(ctx, s, g, archives, options.Clock, budget)
 	})
 	if err != nil {
 		return Generation{}, err
 	}
 	return g, nil
+}
+
+func stageAcceptedGeneration(ctx context.Context, s *writerSession, g Generation, archives map[string]string, clock Clock, budget uint64) error {
+	root := s.root
+	if err := checkPayloadOwnership(root); err != nil {
+		return err
+	}
+	if err := persistGenerationTrust(ctx, s, g); err != nil {
+		return err
+	}
+	// Preserve the cancellation point at entry to the journal work.
+	if ctx.Err() != nil {
+		return ReasonStateIO
+	}
+	journal, err := loadHandoff(root)
+	if err != nil {
+		return err
+	}
+	if err := reconcileHandoff(ctx, s, &journal, clock); err != nil {
+		return err
+	}
+	if _, exists := journal.Generations[g.Name]; exists {
+		return ReasonGenerationExists
+	}
+	if err := generationCapacity(root, g, budget); err != nil {
+		return err
+	}
+	return extractGeneration(ctx, s, g, archives)
 }
 
 func payloadLocation(root string) error {
@@ -272,16 +274,19 @@ func generationCapacity(root string, next Generation, budget uint64) error {
 	return nil
 }
 
-func extractGeneration(ctx context.Context, root string, g Generation, archives map[string]string) (result error) {
+func extractGeneration(ctx context.Context, s *writerSession, g Generation, archives map[string]string) (result error) {
+	root := s.root
 	dir := filepath.Join(root, "payload", g.Name)
+	if err := s.before(ctx, "mkdir generation"); err != nil {
+		return err
+	}
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return ReasonGenerationExists
 	}
 	cleanup := true
 	defer func() {
 		if result != nil && cleanup {
-			_ = os.Chmod(dir, 0700)
-			_ = os.RemoveAll(dir)
+			_ = removeGeneration(ctx, s, dir)
 		}
 	}()
 	for _, component := range g.Components {
@@ -290,7 +295,7 @@ func extractGeneration(ctx context.Context, root string, g Generation, archives 
 			return ExtractMissing
 		}
 		componentDir := filepath.Join(dir, component.Directory)
-		if err := ExtractVerified(ctx, archive, component.Component, componentDir); err != nil {
+		if err := extractVerified(ctx, archive, component.Component, componentDir, func(step string) error { return s.before(ctx, step+" "+component.Directory) }); err != nil {
 			return err
 		}
 		if err := RecheckInventory(componentDir, component.Component); err != nil {
@@ -300,18 +305,21 @@ func extractGeneration(ctx context.Context, root string, g Generation, archives 
 	if ctx.Err() != nil {
 		return ExtractCancelled
 	}
-	if err := writePrivateJSON(dir, "generation.json", g); err != nil {
+	if err := s.writeRecord(ctx, dir, "generation.json", g); err != nil {
 		return err
 	}
 	// Preserve signed inventory modes. Only the generation container becomes
 	// read-only; chmod does not promise resistance to the same installing user.
+	if err := s.before(ctx, "seal generation"); err != nil {
+		return err
+	}
 	if err := os.Chmod(dir, 0500); err != nil && runtime.GOOS != "windows" {
 		return ReasonStateIO
 	}
 	if err := RecheckGeneration(root, g); err != nil {
 		return err
 	}
-	if err := stageHandoff(root, g.Name); err != nil {
+	if err := stageHandoff(ctx, s, g.Name); err != nil {
 		// A post-rename directory-sync error can leave a complete committed
 		// receipt. Never remove the generation named by that visible receipt,
 		// nor guess after a failed reload whether publication took place.

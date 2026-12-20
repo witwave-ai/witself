@@ -127,19 +127,33 @@ func inventoryMap(component Component) (map[string]InventoryEntry, uint64, error
 
 // ExtractVerified verifies the archive bytes before parsing entries. stagingDir
 // must not exist; only a directory created by this call is removed on failure.
-func ExtractVerified(ctx context.Context, archivePath string, component Component, stagingDir string) (result error) {
+func ExtractVerified(ctx context.Context, archivePath string, component Component, stagingDir string) error {
+	dir, err := standaloneDirectory(stagingDir, ExtractStagingNotFresh)
+	if err != nil {
+		return err
+	}
+	return extractVerified(ctx, archivePath, component, dir, func(string) error { return nil })
+}
+
+func extractVerified(ctx context.Context, archivePath string, component Component, stagingDir string, check func(string) error) (result error) {
 	entries, total, err := inventoryMap(component)
 	if err != nil {
+		return err
+	}
+	if err = check("mkdir component"); err != nil {
 		return err
 	}
 	if err = os.Mkdir(stagingDir, 0700); err != nil {
 		return ExtractStagingNotFresh
 	}
 	defer func() {
-		if result != nil {
+		if result != nil && check("remove component") == nil {
 			_ = os.RemoveAll(stagingDir)
 		}
 	}()
+	if err = check("chmod component"); err != nil {
+		return err
+	}
 	if err = os.Chmod(stagingDir, 0700); err != nil {
 		return ExtractFilesystem
 	}

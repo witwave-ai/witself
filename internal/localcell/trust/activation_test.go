@@ -137,15 +137,11 @@ func TestVerifyPayloadIdentityRefusesReplacementAndSymlink(t *testing.T) {
 func TestActivateHandoffFenceAndUntrustedClock(t *testing.T) {
 	root, g, clock := payloadFixture(t)
 	lock := filepath.Join(root, "payload", ".handoff.lock")
-	if os.WriteFile(lock, nil, 0600) != nil {
-		t.Fatal("fixture lock")
-	}
-	if p, _, err := Activate(t.Context(), root, g.Name, clock); err == nil || p.Host != "" {
+	release := holdTestLock(t, lock)
+	if p, _, err := Activate(t.Context(), root, g.Name, clock); err != ReasonInstallationBusy || p.Host != "" {
 		t.Fatal("writer fence ignored")
 	}
-	if os.Remove(lock) != nil {
-		t.Fatal("fixture unlock")
-	}
+	release()
 	clock.Trusted = false
 	if p, _, err := Activate(t.Context(), root, g.Name, clock); err != ReasonUnknownClock || p.Host != "" {
 		t.Fatal("unknown acquisition clock accepted")
@@ -161,10 +157,7 @@ func TestActivateUsesCurrentRevocationAndReleaseAuthority(t *testing.T) {
 	for _, change := range []string{"new_release", "revocation"} {
 		t.Run(change, func(t *testing.T) {
 			root, g, clock := payloadFixture(t)
-			state, err := NewFileState(filepath.Join(root, "trust"))
-			if err != nil {
-				t.Fatal("fixture authority state")
-			}
+			state, closeState := fixtureState(t, root)
 			v := NewVerifier(Options{Roots: g.Roots, State: state, Clock: clock, OS: g.OS, Arch: g.Arch})
 			want := ReasonReplay
 			if change == "new_release" {
@@ -184,6 +177,7 @@ func TestActivateUsesCurrentRevocationAndReleaseAuthority(t *testing.T) {
 				verifierDelegate(t, v, rootKey, release, func(d *Delegation) { d.DelegationSequence = 2; d.RevokedKeyIDs = []string{release.KeyID} })
 				want = ReasonRevokedKey
 			}
+			closeState()
 			if p, _, err := Activate(t.Context(), root, g.Name, clock); err != want || p.Host != "" {
 				t.Fatalf("stale generation authority accepted or wrong reason: %s", reasonOf(err))
 			}

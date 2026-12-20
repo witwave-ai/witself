@@ -2,8 +2,6 @@ package trust
 
 import (
 	"context"
-	"errors"
-	"os"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -21,9 +19,9 @@ type hostStartRecords struct {
 	state   StateSnapshot
 }
 
-// observeHostStart checks a candidate without reconciling or acquiring a
-// writer fence. A writer can still change the installation after the final
-// reads, including between this observation and a later handoff.
+// observeHostStart reads without fencing or reconciling. Its caller holds
+// .service-host.lock, which every installation session also needs, so no
+// writer session can be open during the observation.
 func observeHostStart(ctx context.Context, root, generation, executable string) (hostStartObservation, error) {
 	return observeHostStartWithIdentity(ctx, root, generation, executable, readHostIdentity)
 }
@@ -43,9 +41,20 @@ func observeHostStartWithReaders(ctx context.Context, root, generation, executab
 	if !validGenerationName(generation) {
 		return zero, ReasonGenerationInvalid
 	}
-	if err := checkHostStartFences(root); err != nil {
+	var observed hostStartObservation
+	err := readInstallation(root, func() error {
+		var err error
+		observed, err = observeInstalledHost(ctx, root, generation, executable, readIdentity, readChannel)
+		return err
+	})
+	if err != nil {
 		return zero, err
 	}
+	return observed, nil
+}
+
+func observeInstalledHost(ctx context.Context, root, generation, executable string, readIdentity func(string) (HostIdentity, error), readChannel func(string) (ChannelReceipt, error)) (hostStartObservation, error) {
+	var zero hostStartObservation
 	before, err := readHostStartRecords(root, generation, readChannel)
 	if err != nil {
 		return zero, err
@@ -103,9 +112,6 @@ func observeHostStartWithReaders(ctx context.Context, root, generation, executab
 	if !reflect.DeepEqual(before, after) {
 		return zero, ReasonStateInvalid
 	}
-	if err := checkHostStartFences(root); err != nil {
-		return zero, err
-	}
 	if ctx.Err() != nil {
 		return zero, ReasonStateIO
 	}
@@ -136,13 +142,7 @@ func readHostStartRecords(root, generation string, readChannel func(string) (Cha
 		}
 	}
 
-	dir := filepath.Join(root, "trust")
-	// Use the same private directory policy as activation, including Windows
-	// refusal. FileState.Load reads the committed state without creating it.
-	if err := privateDirectory(dir, false); err != nil {
-		return records, err
-	}
-	state, err := (&FileState{dir: dir}).Load()
+	state, err := loadTrustState(filepath.Join(root, "trust"), true)
 	if err != nil {
 		return records, reasonOf(err)
 	}
@@ -166,20 +166,4 @@ func hostStartMember(g Generation) (InventoryEntry, bool) {
 		}
 	}
 	return member, member.Path != ""
-}
-
-func checkHostStartFences(root string) error {
-	for _, name := range []string{
-		filepath.Join(root, "payload", ".handoff.lock"),
-		filepath.Join(root, "trust", ".trust-state.lock"),
-		filepath.Join(root, "channel", ".channel-receipt.lock"),
-	} {
-		if privatePathComponents(filepath.Dir(name)) != nil {
-			return ReasonStateIO
-		}
-		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
-			return ReasonStateIO
-		}
-	}
-	return nil
 }

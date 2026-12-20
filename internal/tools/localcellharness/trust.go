@@ -79,7 +79,7 @@ func parseTrustCommand(args []string) (trustCommandFlags, error) {
 type harnessBundle struct {
 	rootKey    trust.PublicKey
 	verifier   *trust.Verifier
-	state      *trust.FileState
+	state      *trust.MemoryState
 	set        trust.VerifiedSet
 	manifest   trust.ComponentSet
 	components []trust.Component
@@ -162,11 +162,12 @@ func loadHarnessBundle(values trustCommandFlags, clock trust.Clock, acquire bool
 	if len(bundle.components) == 0 {
 		return bundle, trust.ReasonWrongPlatform
 	}
-	if err := harnessPrivateDirectory(values.root); err != nil {
-		return bundle, trust.ReasonStateIO
-	}
-	state, err := trust.NewFileState(filepath.Join(values.root, "trust"))
+	snapshot, err := trust.ReadInstallationTrust(values.root)
 	if err != nil {
+		return bundle, err
+	}
+	state := trust.NewMemoryState()
+	if err := state.Update(func(s *trust.StateSnapshot) error { *s = snapshot; return nil }); err != nil {
 		return bundle, err
 	}
 	opts := trust.Options{Roots: []trust.PublicKey{key}, State: state, Clock: clock, OS: values.os, Arch: values.arch}
@@ -181,18 +182,6 @@ func loadHarnessBundle(values trustCommandFlags, clock trust.Clock, acquire bool
 		if outcome.Reason != trust.ReasonNotInstalled {
 			return bundle, outcome.Reason
 		}
-		// Inspection and ownership declarations may authenticate a fresh bundle,
-		// but do not commit installation eligibility or alter acquisition state.
-		snapshot, loadErr := state.Load()
-		if loadErr != nil {
-			return bundle, loadErr
-		}
-		memory := trust.NewMemoryState()
-		if err := memory.Update(func(s *trust.StateSnapshot) error { *s = snapshot; return nil }); err != nil {
-			return bundle, err
-		}
-		opts.State = memory
-		v = trust.NewVerifier(opts)
 	}
 	if err := harnessBundleAuthorities(v, opts.State, values.bundle, key, clock); err != nil {
 		return bundle, err
@@ -296,11 +285,31 @@ func validateHarnessRotationNames(directory string) error {
 	}
 }
 
+func runInstallationCreate(ctx context.Context, args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("installation create", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	root := flags.String("root", "", "explicit absolute private test root")
+	id := flags.String("id", "", "installation identifier")
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *root == "" || *id == "" {
+		return errors.New("invalid_arguments")
+	}
+	if err := trust.CreateInstallation(ctx, *root, *id); err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Operation string `json:"operation"`
+		State     string `json:"state"`
+	}{"installation create", "done"})
+}
+
 func runTrustCommand(ctx context.Context, args []string, out io.Writer, clock trust.Clock) error {
 	if len(args) < 2 {
 		return errors.New("invalid_arguments")
 	}
 	group, action := args[0], args[1]
+	if group == "installation" && action == "create" {
+		return runInstallationCreate(ctx, args[2:], out)
+	}
 	if (group != "payload" || (action != "stage" && action != "activate" && action != "retire" && action != "inspect")) &&
 		(group != "channel" || (action != "receipt" && action != "inspect" && action != "preflight")) {
 		return errors.New("invalid_arguments")

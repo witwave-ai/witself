@@ -106,7 +106,7 @@ func editHostStartJournal(t *testing.T, f hostStartFixture, edit func(*HandoffJo
 		t.Fatal("fixture journal read failed")
 	}
 	edit(&j)
-	if saveHandoff(f.root, &j) != nil {
+	if fixtureSaveHandoff(t, f.root, &j) != nil {
 		t.Fatal("fixture journal write failed")
 	}
 }
@@ -145,7 +145,7 @@ func TestHostStartObservation(t *testing.T) {
 		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
 		assertHostStartAccepted(t, f, got, err)
 
-		state := &FileState{dir: filepath.Join(f.root, "trust")}
+		state, closeState := fixtureState(t, f.root)
 		root, public := verifierFixtureKey(t, "root-a")
 		_, release := verifierFixtureKey(t, "release-1")
 		v := NewVerifier(verifierOptions(public, state))
@@ -153,6 +153,7 @@ func TestHostStartObservation(t *testing.T) {
 			d.DelegationSequence = 2
 			d.RevokedKeyIDs = []string{release.KeyID}
 		})
+		closeState()
 		got, err = observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
 		assertHostStartAccepted(t, f, got, err)
 	})
@@ -176,7 +177,7 @@ func TestHostStartObservation(t *testing.T) {
 			t.Fatal("fixture journal removal failed")
 		}
 		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
-		assertHostStartRefused(t, "absent journal", got, err, ReasonHandoffTransition)
+		assertHostStartRefused(t, "absent journal", got, err, ReasonInstallationInvalid)
 	})
 	t.Run("unreadable", func(t *testing.T) {
 		for _, test := range []struct {
@@ -184,7 +185,7 @@ func TestHostStartObservation(t *testing.T) {
 			corrupt func(string) error
 			want    Reason
 		}{
-			{"non-private journal", func(name string) error { return os.Chmod(name, 0644) }, ReasonStateIO},
+			{"non-private journal", func(name string) error { return os.Chmod(name, 0644) }, ReasonInstallationInvalid},
 			{"malformed journal", func(name string) error { return os.WriteFile(name, []byte("{"), 0600) }, ReasonStateInvalid},
 		} {
 			f := activatedHostStartFixture(t)
@@ -302,13 +303,14 @@ func TestHostStartObservation(t *testing.T) {
 			}, ReasonWrongPlatform},
 		} {
 			f := activatedHostStartFixture(t)
-			state := &FileState{dir: filepath.Join(f.root, "trust")}
+			state, closeState := fixtureState(t, f.root)
 			if state.Update(func(s *StateSnapshot) error {
 				test.edit(s, f.generation.ManifestDigest)
 				return nil
 			}) != nil {
 				t.Fatal("fixture current state change failed")
 			}
+			closeState()
 			got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
 			assertHostStartRefused(t, test.name, got, err, test.want)
 		}
@@ -324,7 +326,7 @@ func TestHostStartObservation(t *testing.T) {
 		f := activatedHostStartFixture(t)
 		writeHostStartFence(t, f)
 		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
-		assertHostStartRefused(t, "payload writer fence", got, err, ReasonStateIO)
+		assertHostStartAccepted(t, f, got, err)
 	})
 	t.Run("channel_revision", func(t *testing.T) {
 		f := activatedHostStartFixture(t)
@@ -444,7 +446,7 @@ func TestHostStartObservationReadOnly(t *testing.T) {
 		}
 		before := hostStartFixtureSnapshot(t, f.root)
 		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
-		assertHostStartRefused(t, "missing trust directory", got, err, ReasonStateIO)
+		assertHostStartRefused(t, "missing trust directory", got, err, ReasonInstallationInvalid)
 		after := hostStartFixtureSnapshot(t, f.root)
 		if _, ok := after["trust"]; ok {
 			t.Fatal("observation created a trust directory")
@@ -486,7 +488,7 @@ func TestHostStartObservationReadOnly(t *testing.T) {
 		writeHostStartFence(t, f)
 		before := hostStartFixtureSnapshot(t, f.root)
 		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
-		assertHostStartRefused(t, "existing fence", got, err, ReasonStateIO)
+		assertHostStartAccepted(t, f, got, err)
 		after := hostStartFixtureSnapshot(t, f.root)
 		name := filepath.Join("payload", ".handoff.lock")
 		a, aOK := before[name]
