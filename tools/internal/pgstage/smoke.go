@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const smokeSQL = `DO $proof$
@@ -56,6 +57,12 @@ func Smoke(out string) (result error) {
 	run := func(ctx context.Context, tool string, args ...string) error {
 		cmd := exec.CommandContext(ctx, filepath.Join(bin, tool), args...)
 		cmd.Stderr = os.Stderr
+		if tool == "initdb" {
+			// A killed initdb leaves its server process writing in the area that
+			// is then removed. On TERM it ends that process first.
+			cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+			cmd.WaitDelay = 10 * time.Second
+		}
 		if tool == "createdb" || tool == "psql" {
 			cmd.Env = append(cmd.Environ(), "PGPASSWORD="+password, "PGCONNECT_TIMEOUT=3")
 		}

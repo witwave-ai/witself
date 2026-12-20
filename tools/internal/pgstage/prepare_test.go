@@ -355,10 +355,16 @@ func smokeFixture(t *testing.T, out string) {
 
 	scripts := map[string]string{
 		"postgres": "exit 1",
-		"initdb":   `mkdir "$2"`,
+		"initdb": `mkdir "$2"
+if [ "$scenario" = initdb ]; then
+  trap 'echo ended >> events; exit 1' TERM
+  kill -TERM "$PPID"
+  while :; do sleep 0.1; done
+fi`,
 		"pg_ctl": `echo "$1" >> events
 case "$1" in
-  start) touch "$3/postmaster.pid" ;;
+  start) touch "$3/postmaster.pid"
+    if [ "$scenario" = start ]; then kill -TERM "$PPID"; sleep 1; fi ;;
   stop) [ "$scenario" != stop ] && rm "$3/postmaster.pid" ;;
   *) exit 1 ;;
 esac`,
@@ -424,6 +430,8 @@ func TestSmoke(t *testing.T) {
 		{"stop", "pg_ctl failed", clean + "stop\n"},
 		{"extra", "member path mismatch", clean},
 		{"term", "createdb failed", interrupted},
+		{"initdb", "initdb failed", "ended\n"},
+		{"start", "context canceled", interrupted},
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			out := guardRoot(t)

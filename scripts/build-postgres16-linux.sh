@@ -34,8 +34,8 @@ exec > "$log" 2>&1
 
 finish() {
   local status=$?
-  trap - EXIT
   trap '' INT TERM HUP
+  trap - EXIT
   local pid
   for pid in $(jobs -p); do
     kill "$pid" 2>/dev/null || :
@@ -53,9 +53,11 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+# Ignore further signals first. A second one could otherwise end the shell
+# before finish removes the container.
+trap 'trap "" INT TERM HUP; exit 130' INT
+trap 'trap "" INT TERM HUP; exit 143' TERM
+trap 'trap "" INT TERM HUP; exit 129' HUP
 
 begin() {
   step=$1
