@@ -67,7 +67,7 @@ type ServiceAdapter interface {
 
 var (
 	// ErrServiceManagerUnavailable advertises an explicit foreground fallback.
-	ErrServiceManagerUnavailable = errors.New("service_manager_unavailable: use explicit localcellharness run foreground fallback")
+	ErrServiceManagerUnavailable = errors.New("service_manager_unavailable: run the installed service host in the foreground")
 	// ErrServiceOwnershipConflict refuses matching labels with foreign payloads.
 	ErrServiceOwnershipConflict = errors.New("service_ownership_conflict")
 	// ErrServiceRegistrationFailed identifies a failed manager registration step.

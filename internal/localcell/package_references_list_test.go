@@ -489,6 +489,10 @@ reinstall.go
 	(*Cell).reinstallAvailable openPostgresReader readRegular
 	(*Cell).reinstallLocked writeAtomic
 	(*Cell).startRetainedPostgres (*Cell).bindServiceProcessBoot
+removal_hold.go
+	import context errors os
+	(*Cell).HoldForRemoval acquireLock
+	(*Cell).proveStopped (*Cell).postmaster readJSON
 removal_retention.go
 	import context errors os time
 	(*Cell).finishRetainedRemoval (*Cell).journal x3 openRegularWriter syncDirectory writeAtomic x2

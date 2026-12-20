@@ -279,7 +279,7 @@ func TestForegroundFailureClass(t *testing.T) {
 		{"go_fatal_over_cause", "localcell: service_control_refused\nfatal error: concurrent map writes\n", "unclassified_go_fatal_error"},
 		{"fixed_cause", "localcell: service_control_refused\n", "unclassified_fixed_cause"},
 		{"fixed_cause_wrapped", "local cell start: principal_verified failed: local_principal_credentials_refused\n", "unclassified_fixed_cause"},
-		{"fixed_cause_detail", "service_manager_unavailable: use explicit localcellharness run foreground fallback: adapter:platform: unsupported\n", "unclassified_fixed_cause"},
+		{"fixed_cause_detail", "service_manager_unavailable: run the installed service host in the foreground: adapter:platform: unsupported\n", "unclassified_fixed_cause"},
 		{"fixed_cause_over_receipt", "localcell: service_shutdown_forced\n" + strings.Replace(idle, "phase=idle", "phase=control", 1), "unclassified_fixed_cause"},
 		{"receipt_startup", strings.Replace(idle, "phase=idle operation=none", "phase=startup operation=reconcile", 1), "unclassified_receipt_startup"},
 		{"receipt_idle", idle, "shutdown_accepted"},

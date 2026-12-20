@@ -25,7 +25,7 @@ func TestServiceAdapterKindByGOOS(t *testing.T) {
 				t.Fatal("service adapter selection differs from platform contract")
 			}
 			if test.adapter == "" {
-				if !errors.Is(err, localcell.ErrServiceManagerUnavailable) || !strings.Contains(err.Error(), "adapter:platform: unsupported") || !strings.Contains(err.Error(), "localcellharness run") {
+				if !errors.Is(err, localcell.ErrServiceManagerUnavailable) || !strings.Contains(err.Error(), "adapter:platform: unsupported") || !strings.Contains(err.Error(), "run the installed service host in the foreground") {
 					t.Fatal("unsupported platform omitted its capability and foreground fallback")
 				}
 			} else if err != nil {

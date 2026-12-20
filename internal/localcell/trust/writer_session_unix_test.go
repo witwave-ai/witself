@@ -458,3 +458,34 @@ func TestWriterSessionRootSpelling(t *testing.T) {
 	requireUnchangedInstallation(t, parent, before)
 	requireWriterRoundTrip(t, root)
 }
+
+func TestReadInstallationReplacedRecord(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		after bool
+		want  error
+	}{
+		{"before_read", false, nil},
+		{"after_read", true, ReasonInstallationInvalid},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := installedRoot(t)
+			record := filepath.Join(root, installationRecordNames()[0])
+			read, observed := false, false
+			err := readInstallationLooking(root, func(path string) (os.FileInfo, error) {
+				info, err := os.Lstat(path)
+				if err != nil || path != record || read != row.after {
+					return info, err
+				}
+				observed = true
+				return linkedInstallationInfo{info, 0}, nil
+			}, func(id string) error {
+				read = id == testInstallationID
+				return nil
+			})
+			if !read || !observed || err != row.want {
+				t.Fatalf("replaced record: read=%t observed=%t got %v, want %v", read, observed, err, row.want)
+			}
+		})
+	}
+}

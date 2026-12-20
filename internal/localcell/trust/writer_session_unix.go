@@ -83,16 +83,29 @@ func openWriterSessionLooking(ctx context.Context, root string, lstat installati
 	return s, nil
 }
 
-// Keep the marker open so an unlinked inode cannot be recycled.
 // A writer may be replacing a record at this first look, so allow a private
 // record whose last link just disappeared. Writers check strictly after
 // taking the locks and readers check strictly before returning their data.
-func openInstallationView(physical string, lstat installationLook) (_ *installationView, err error) {
+func openInstallationView(physical string, lstat installationLook) (*installationView, error) {
+	s, err := openInstallationRecord(physical)
+	if err != nil {
+		return nil, err
+	}
+	s.lstat = lstat
+	if !installationStructureBeforeFences(physical, lstat) {
+		_ = s.release()
+		return nil, ReasonInstallationInvalid
+	}
+	return s, nil
+}
+
+// Keep the marker open so an unlinked inode cannot be recycled.
+func openInstallationRecord(physical string) (_ *installationView, err error) {
 	dir, err := openInstallationRoot(physical)
 	if err != nil {
 		return nil, err
 	}
-	s := &installationView{root: physical, dir: dir, lstat: lstat}
+	s := &installationView{root: physical, dir: dir}
 	defer func() {
 		if err != nil {
 			_ = s.release()
@@ -108,7 +121,7 @@ func openInstallationView(physical string, lstat installationLook) (_ *installat
 		return nil, err
 	}
 	s.id, err = lockfile.DecodeInstallationRecord(s.raw, physical, strconv.Itoa(os.Geteuid()))
-	if err != nil || !installationStructureBeforeFences(physical, lstat) {
+	if err != nil {
 		return nil, ReasonInstallationInvalid
 	}
 
@@ -118,10 +131,14 @@ func openInstallationView(physical string, lstat installationLook) (_ *installat
 // A reader checks the same recorded identity, layout and lock metadata on
 // both sides of its reads. It never opens a lock or tests for contention.
 func readInstallation(root string, read func(installationID string) error) error {
+	return readInstallationLooking(root, os.Lstat, read)
+}
+
+func readInstallationLooking(root string, lstat installationLook, read func(installationID string) error) error {
 	if err := privateDirectory(root, false); err != nil {
 		return err
 	}
-	view, err := openInstallationView(root, os.Lstat)
+	view, err := openInstallationView(root, lstat)
 	if err != nil {
 		return err
 	}
@@ -130,7 +147,7 @@ func readInstallation(root string, read func(installationID string) error) error
 		return ReasonInstallationInvalid
 	}
 	err = read(view.id)
-	if !view.matches() || !installationStructure(root) || checkInstallationLocks(root) != nil {
+	if !view.matches() || !installationStructureWith(root, lstat, installationFile) || checkInstallationLocks(root) != nil {
 		return ReasonInstallationInvalid
 	}
 	return err
