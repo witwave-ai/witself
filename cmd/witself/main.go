@@ -355,7 +355,9 @@ var errLocalRoute = errors.New("this command is not available on a local connect
 
 // resolveHostedOperator refuses a local route before opening the operator token.
 // It reads the binding once more after the token: if a route was set meanwhile,
-// the token may already belong to the local server.
+// the token may already belong to the local server. Only the route tells the two
+// apart, so it is set before that server's token is stored and cleared after that
+// token is moved away.
 func resolveHostedOperator(accountName string) (name string, acct local.Account, token string, err error) {
 	name, metadata, err := local.ResolveAccount(accountName)
 	if err != nil {
@@ -636,6 +638,9 @@ func realmDelete(args []string) int {
 	// direct-delete path.
 	if *endpoint == "" && *tokenFile == "" {
 		_, acct, tok, err := resolveHostedOperator(*account)
+		if errors.Is(err, errLocalRoute) {
+			err = errors.New("this account has a local connection route: add --endpoint with the route's address to delete the realm there")
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 			return 1
@@ -2131,11 +2136,21 @@ func accountRecover(args []string) int {
 			return 2
 		}
 		accountID = *id
+		routed := false
 		for n, a := range cfg.Accounts {
-			if a.ID == accountID && a.Route == nil {
+			if a.ID != accountID {
+				continue
+			}
+			if a.Route == nil {
 				targetName = n // an existing hosted binding refreshes in place
 				break
 			}
+			routed = true
+		}
+		// Say so before a code is spent and the old owner tokens are revoked.
+		if targetName == "" && *name == "" && routed {
+			fmt.Fprintf(os.Stderr, "witself: %s is bound only by a local connection route; add --name NEW to save the recovered token under another name\n", accountID)
+			return 1
 		}
 		if targetName == "" && *name != "" {
 			// New local name for this id — refuse a name that already binds
@@ -2182,16 +2197,12 @@ func accountRecover(args []string) int {
 	_, hasBinding := cfg.Accounts[targetName]
 	switch {
 	case targetName != "" && hasBinding:
-		if err := local.RefreshToken(targetName, res.OperatorToken); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: saving recovered token: %v\n", err)
-			fmt.Println(res.OperatorToken) // never strand the only credential
-			return 1
+		if err := local.RefreshHostedToken(targetName, accountID, res.OperatorToken); err != nil {
+			return printUnsavedRecovery(err, accountID, res.OperatorToken)
 		}
 	case targetName != "":
 		if err := local.Save(targetName, local.Account{ID: acct.AccountID, Email: acct.Email}, res.OperatorToken); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: saving recovered token: %v\n", err)
-			fmt.Println(res.OperatorToken)
-			return 1
+			return printUnsavedRecovery(err, accountID, res.OperatorToken)
 		}
 	default:
 		fmt.Fprintln(os.Stderr, "witself: no local binding for this id — pass --name to save the credential; printing it once:")
@@ -2200,6 +2211,16 @@ func accountRecover(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "recovered — new owner token saved as %q; the old owner tokens are revoked\n", targetName)
 	return 0
+}
+
+// printUnsavedRecovery never strands the only credential: the code is spent and
+// the old owner tokens are revoked, so it prints the new token and how to keep it.
+func printUnsavedRecovery(err error, accountID, token string) int {
+	fmt.Fprintf(os.Stderr, "witself: saving recovered token: %v\n"+
+		"    the old owner tokens are revoked; put this new one in a file and save it with\n"+
+		"    `witself account adopt --id %s --token-file FILE --name NEW`:\n", err, accountID)
+	fmt.Println(token)
+	return 1
 }
 
 // accountResendVerification emails a fresh verification link for a
@@ -2447,6 +2468,11 @@ func accountClose(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "account %s closed. Its operator token is now dead.\n", accountID)
 	if localName != "" {
+		// The name may have been given to a local server during the request.
+		if _, acct, err := local.ResolveAccount(localName); err == nil && (acct.Route != nil || acct.ID != accountID) {
+			fmt.Fprintf(os.Stderr, "local account %q changed meanwhile and was kept.\n", localName)
+			return 0
+		}
 		if err := local.Delete(localName); err != nil {
 			fmt.Fprintf(os.Stderr, "witself: retiring local name %q: %v\n", localName, err)
 			return 1

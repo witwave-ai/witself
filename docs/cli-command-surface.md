@@ -1086,7 +1086,13 @@ The existing `~/.witself/config.json` (or `WITSELF_HOME/config.json`) keeps an
 `email`, and may now include
 `"route":{"kind":"local","endpoint":"http://127.0.0.1:8080"}`.
 Unknown route kinds fail closed. Existing operator and agent token files stay
-in place; entries without a route serialize as before.
+in place; entries without a route serialize as before. Only the route marks a
+name as local, so the order matters. Move the hosted tokens stored under that
+name away, set the route, and only then store the local server's tokens there.
+This applies to the operator token and to every agent token. To go back, move
+the local tokens away, clear the route, and only then restore the hosted ones or
+run `account recover`. In any other order a command can send one server's token
+to the other.
 
 Ordinary operator, agent and domain commands use the route without a directory
 lookup when no endpoint override is supplied. Explicit endpoint/token-file
@@ -1099,8 +1105,13 @@ error before any credential read or directory lookup. Managed `realm delete`,
 `account change-email`, `account resend-verification`, `account close`,
 `realm email-alias request`, `realm email-alias list`, `email-domain request`
 and `email-domain list` refuse routed accounts before reading the operator token,
-even with an explicit control-plane URL. `account recover` refuses a routed
-name, and with `--id` it never replaces the token of a routed name. An
+even with an explicit control-plane URL. `realm delete` with `--endpoint` and
+the route's address deletes the realm on the local server. `account recover`
+refuses a routed name, and with `--id` it never replaces the token of a routed
+name: if only routed names bind that ID, it asks for `--name` before it spends
+a code. A name that gets a route while `account recover` or `account close`
+waits for an answer keeps its route and token; `account recover` then prints the
+new token and the `account adopt` command that saves it under another name. An
 integration that was installed with an explicit `--endpoint` keeps that
 endpoint: after setting a route, install it again with the route's address as
 `--endpoint`. Account-console manager
@@ -1360,7 +1371,7 @@ Flags:
 |---|---|
 | `--account NAME` | Local account name; default `WITSELF_ACCOUNT` or `default`. |
 | `--control-plane URL` | Managed control-plane URL. |
-| `--endpoint URL` | Self-hosted cell endpoint; use together with `--token-file`. |
+| `--endpoint URL` | Self-hosted cell endpoint, with `--token-file` or the token of a routed local account. |
 | `--token-file PATH` | Self-hosted operator-token file; use together with `--endpoint`. |
 | `--yes` | Skip confirmation. |
 

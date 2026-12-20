@@ -296,7 +296,8 @@ func TestAccountConsoleOfflineInventoryDenials(t *testing.T) {
 			explicit := false
 			switch row.name {
 			case "agent-only":
-				if local.RefreshToken(f.name, consoleFakeToken) != nil {
+				path, err := local.TokenPath(f.name)
+				if err != nil || os.WriteFile(path, []byte(consoleFakeToken+"\n"), 0o600) != nil {
 					t.Fatal("replace synthetic bearer failed")
 				}
 			case "recognized-agent", "wrong-principal-account":

@@ -344,15 +344,21 @@ func Save(name string, acct Account, operatorToken string) error {
 	return write(cfg)
 }
 
-// RefreshToken replaces the stored token for an EXISTING binding — the
+// RefreshHostedToken replaces the stored token for an EXISTING binding — the
 // recovery write path. Save refuses taken names; this is its counterpart.
-func RefreshToken(name, operatorToken string) error {
+// The caller's requests take time, so it refuses a name that now has a local
+// route or binds another account: the stored token belongs to someone else.
+func RefreshHostedToken(name, accountID, operatorToken string) error {
 	cfg, err := Load()
 	if err != nil {
 		return err
 	}
-	if _, ok := cfg.Accounts[name]; !ok {
+	acct, ok := cfg.Accounts[name]
+	if !ok {
 		return fmt.Errorf("no local account named %q", name)
+	}
+	if acct.Route != nil || acct.ID != accountID {
+		return fmt.Errorf("local account %q changed meanwhile and keeps its token", name)
 	}
 	tp, err := TokenPath(name)
 	if err != nil {
