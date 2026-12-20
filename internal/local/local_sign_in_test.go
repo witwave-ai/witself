@@ -2,6 +2,7 @@ package local
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -103,6 +104,26 @@ func TestLocalSignInSave(t *testing.T) {
 			t.Fatal("blocked publication counted as free")
 		}
 	})
+	// Different names meet only in the configuration. The lock keeps both.
+	t.Run("together", func(t *testing.T) {
+		for round := range 10 {
+			names := []string{fmt.Sprintf("x%d", round), fmt.Sprintf("y%d", round), fmt.Sprintf("z%d", round)}
+			out, start := make(chan error, len(names)), make(chan struct{})
+			for _, name := range names {
+				go func() {
+					<-start
+					out <- SaveLocalSignIn(name, account, signInOperator+name, signInAgent+name)
+				}()
+			}
+			close(start)
+			for range names {
+				signInCheck(t, <-out)
+			}
+			for _, name := range names {
+				signInCheckFiles(t, home, name, account, signInOperator+name, signInAgent+name)
+			}
+		}
+	})
 	t.Run("concurrent", func(t *testing.T) {
 		type result struct {
 			suffix string
@@ -194,6 +215,107 @@ func TestLocalSignInStops(t *testing.T) {
 			}
 			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("empty account tree left behind")
+			}
+		})
+	}
+}
+
+// The configuration can be read but not replaced. The save must notice.
+func TestLocalSignInConfigNotReplaced(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory modes do not stop this user")
+	}
+	home := privateAccountProvisionTestHome(t)
+	t.Setenv("WITSELF_HOME", home)
+	account := signInTestAccount()
+	signInCheck(t, SaveLocalSignIn("other", account, signInOperator, signInAgent))
+	err := saveLocalSignIn("test", account, signInOperator, signInAgent, func(stage string) error {
+		if stage == "config" {
+			return os.Chmod(home, 0500)
+		}
+		return nil
+	})
+	signInCheck(t, os.Chmod(home, 0700))
+	if err == nil {
+		t.Fatal("a configuration that was not written counted as a saved sign-in")
+	}
+	if _, err := os.Lstat(filepath.Join(home, "tokens", "accounts", "test")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("tokens left behind")
+	}
+	signInCheckFiles(t, home, "other", account, signInOperator, signInAgent)
+}
+
+// Delete must say so when a token stays, and it drops the binding first.
+func TestDeleteReportsTokensThatStay(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory modes do not stop this user")
+	}
+	for _, mode := range []os.FileMode{0500, 0000} {
+		t.Run(mode.String(), func(t *testing.T) {
+			home := privateAccountProvisionTestHome(t)
+			t.Setenv("WITSELF_HOME", home)
+			signInCheck(t, SaveLocalSignIn("test", signInTestAccount(), signInOperator, signInAgent))
+			agents := filepath.Join(home, "tokens", "accounts", "test", "realms", "default", "agents")
+			signInCheck(t, os.Chmod(agents, mode))
+			err := Delete("test")
+			signInCheck(t, os.Chmod(agents, 0700))
+			if err == nil || !AgentTokensLeft("test") {
+				t.Fatal("a token that stayed was not reported")
+			}
+			cfg, err := Load()
+			signInCheck(t, err)
+			if _, bound := cfg.Accounts["test"]; bound {
+				t.Fatal("the binding outlived the first deletion")
+			}
+			signInCheck(t, Delete("test"))
+			if AgentTokensLeft("test") {
+				t.Fatal("the second deletion left a token")
+			}
+		})
+	}
+}
+
+// The other writers of the configuration do not take the lock of the save.
+func TestLocalSignInKeepsOtherChanges(t *testing.T) {
+	account := signInTestAccount()
+	for name, change := range map[string]func() error{
+		"forget": func() error { return Delete("other") },
+		"route":  func() error { return SetRoute("other", &Route{Kind: "local", Endpoint: "http://127.0.0.1:2"}) },
+		"email":  func() error { return SetEmail("other", "new@example.invalid") },
+		"taken": func() error {
+			cfg, err := Load()
+			signInCheck(t, err)
+			cfg.Accounts["test"] = Account{ID: "acc_bbcdefghijklmnop"}
+			return write(cfg)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := privateAccountProvisionTestHome(t)
+			t.Setenv("WITSELF_HOME", home)
+			signInCheck(t, SaveLocalSignIn("other", account, signInOperator, signInAgent))
+			var want *Config
+			err := saveLocalSignIn("test", account, signInOperator, signInAgent, func(stage string) error {
+				if stage != "config" {
+					return nil
+				}
+				signInCheck(t, change())
+				var err error
+				want, err = Load()
+				signInCheck(t, err)
+				return nil
+			})
+			if name == "taken" {
+				if !errors.Is(err, ErrNameTaken) {
+					t.Fatalf("overwrote a binding made during the save: %v", err)
+				}
+			} else {
+				signInCheck(t, err)
+				want.Accounts["test"] = account
+			}
+			got, err := Load()
+			signInCheck(t, err)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatal("the save undid another command's change")
 			}
 		})
 	}

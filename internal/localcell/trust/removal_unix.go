@@ -390,11 +390,16 @@ func (r *Removal) deleteRecord() error {
 
 // A cut here leaves a reusable empty directory and no installation. A cell
 // command that recreates lock files in this window requires manual cleanup.
+// The directory also stays when it is a mount point, or when its owner may not
+// change the parent. The removal is complete in that case.
 func (r *Removal) deleteRoot() error {
 	if !installationRootMatches(r.view.dir) {
 		return ReasonInstallationInvalid
 	}
 	if err := os.Remove(r.view.root); err != nil {
+		if errors.Is(err, fs.ErrPermission) || errors.Is(err, unix.EBUSY) || errors.Is(err, unix.EROFS) {
+			return nil
+		}
 		return err
 	}
 	return syncInstallationDirectory(filepath.Dir(r.view.root), nil)

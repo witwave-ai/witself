@@ -1347,8 +1347,9 @@ begins during cancellation, settle it and retry closing the account. Export
 anything you want to keep before closing. Uninstalling alone does not cancel a
 subscription or close an account. See the [rollout and recovery
 requirements](account-closure-billing.md).
-When close clears the local binding, it also removes the operator and agent
-tokens for that name.
+When close clears the local binding, it also removes the owner's operator token
+and the agent tokens for that name. Operator tokens created with a name stay on
+the disk. They no longer work after the closure.
 
 Flags:
 
@@ -6676,7 +6677,7 @@ initial checks. There is no flag to supply a trust root.
 
 | Flag | Description |
 |---|---|
-| `--root` | Required absolute path for the installation. |
+| `--root` | Required absolute path for the installation. It must be absent, or an empty directory that you own with mode 0700, and not a link. |
 | `--set` | Required absolute path to the component set directory. |
 | `--account` | Required unused local name, 1 to 64 lowercase ASCII letters, digits or hyphens, starting with a letter or digit. |
 | `--expires-in` | Required duration above zero and at most 24h, measured from command start. |
@@ -6702,7 +6703,8 @@ Refusals include `request_invalid`, `name_taken`, `sign_in_unavailable`,
 `prerequisite_missing`, `already_installed`, `unreadable`, `unfinished`, `busy`
 and `cancelled`. Another installation still unpacking programs can also give
 `unfinished`. Wait for it to finish. If installation fails with `failed`,
-inspect the root with `status`. A `sign_in_not_saved` failure includes the
+inspect the root with `status`. If that says `not_installed`, nothing was
+installed and another root can be used. A `sign_in_not_saved` failure includes the
 finished installation’s ID. Remove that installation and install again to
 obtain a new sign-in.
 
@@ -6720,7 +6722,9 @@ The first matching state wins.
 
 - `busy` means the cell is locked.
 - `unfinished` means a missing or incomplete manifest, retained removal,
-  or interrupted install or update.
+  interrupted install or update, or a stopped cell whose database directory is
+  gone. A removal that was cut off while it deleted the database can still show
+  `stopped`.
 - `interrupted` means another operation was interrupted.
 - `running` means PostgreSQL, server and worker are alive and match their records.
 - `stopped` means none are alive.
@@ -6758,6 +6762,8 @@ Cancellation during inspection is a refusal. Once removal begins, `busy` or
 `cancelled` can follow a service stop, and `failed` can follow partial
 deletion. Retry with the same arguments. For `sign_in_not_cleared` the
 installation is gone. Use `witself account forget` to finish local cleanup.
+An empty root directory stays if it is a mount point, or if you may not change
+the directory above it.
 
 ## First Implementation Slice
 

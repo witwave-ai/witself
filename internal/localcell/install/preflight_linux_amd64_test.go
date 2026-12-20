@@ -458,7 +458,7 @@ func TestRootAdvice(t *testing.T) {
 			t.Fatalf("incorrect removal advice for %s", reason)
 		}
 		if reason == Unfinished && text != "unfinished: an earlier installation or removal did not finish, or one is still running. If none is running, remove it with its installation ID, then install again." ||
-			reason == Unreadable && text != "unreadable: the directory is not empty, and its content cannot be read as an installation. It may still hold one, so do not delete it before you know what it is." {
+			reason == Unreadable && text != "unreadable: the directory must be absent, or empty and owned by you with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is." {
 			t.Fatalf("wrong text for %s", reason)
 		}
 	}

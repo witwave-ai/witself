@@ -20,6 +20,15 @@ func runLocalCell(command localCellCommand, args []string) int {
 	return command(ctx, args, localCellAdapter(), trust.ProductionRoots(), os.Stdout)
 }
 
+// localInstalled is the only place that tells the two tokens apart by name.
+func localInstalled(r install.Result) localInstallResult {
+	return localInstallResult{
+		installationID: r.InstallationID, accountID: r.AccountID, realmID: r.RealmID, operatorID: r.OperatorID, agentID: r.AgentID,
+		admission: r.Window.Admission, deadline: r.Window.Deadline,
+		operatorToken: r.OperatorToken.Reveal, agentToken: r.AgentToken.Reveal,
+	}
+}
+
 func localCellAdapter() localCellActions {
 	return localCellActions{
 		free: local.LocalSignInFree,
@@ -28,11 +37,7 @@ func localCellAdapter() localCellActions {
 			if err != nil {
 				return localInstallResult{}, err
 			}
-			return localInstallResult{
-				installationID: r.InstallationID, accountID: r.AccountID, realmID: r.RealmID, operatorID: r.OperatorID, agentID: r.AgentID,
-				admission: r.Window.Admission, deadline: r.Window.Deadline,
-				operatorToken: r.OperatorToken.Reveal, agentToken: r.AgentToken.Reveal,
-			}, nil
+			return localInstalled(r), nil
 		},
 		status: install.Status,
 		save: func(_ context.Context, name string, account local.Account, operator, agent string) error {

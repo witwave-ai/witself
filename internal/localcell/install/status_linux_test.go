@@ -23,9 +23,10 @@ func TestStatus(t *testing.T) {
 		{"bad-record", "", StatusUnreadable}, {"bad-manifest", "", StatusUnreadable},
 		{"wrong-id", "", StatusUnreadable}, {"cancelled", "", StatusCancelled},
 		{"record", "unfinished", ""}, {"install", "unfinished", ""}, {"update", "unfinished", ""},
-		{"incomplete", "unfinished", ""}, {"retained", "unfinished", ""}, {"busy", "busy", ""},
+		{"incomplete", "unfinished", ""}, {"no-data", "unfinished", ""}, {"retained", "unfinished", ""}, {"busy", "busy", ""},
 		{"start", "interrupted", ""}, {"stopped", "stopped", ""}, {"running", "running", ""},
 		{"unready", "running", ""}, {"mismatch", "partial", ""}, {"partial", "partial", ""},
+		{"server-down", "running", ""}, {"no-worker", "partial", ""}, {"worker-only", "partial", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _ := removeFixture(t)
@@ -35,6 +36,9 @@ func TestStatus(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join(root, "manifest.json"))
 			removeMust(t, err)
 			removeMust(t, json.Unmarshal(raw, &m))
+			if tc.name != "no-data" {
+				removeMust(t, os.Mkdir(filepath.Join(root, "pg"), 0700))
+			}
 			want := StatusResult{InstallationID: removeID, AccountID: "account", State: tc.state, Endpoint: "http://127.0.0.1:16002"}
 			switch tc.name {
 			case "bad-path":
@@ -71,7 +75,7 @@ func TestStatus(t *testing.T) {
 				removeHeld(t, root, ".owner.lock")
 			case "partial":
 				removeProcess(t, root, "server", os.Getpid(), "wrong")
-			case "running", "unready", "mismatch":
+			case "running", "unready", "server-down", "mismatch":
 				health := func(ready bool) int {
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 						if !ready {
@@ -81,7 +85,7 @@ func TestStatus(t *testing.T) {
 					t.Cleanup(server.Close)
 					return server.Listener.Addr().(*net.TCPAddr).Port
 				}
-				m.Ports.ServerHealth = health(true)
+				m.Ports.ServerHealth = health(tc.name != "server-down")
 				m.Ports.WorkerHealth = health(tc.name != "unready")
 				removeJSON(t, root, "manifest.json", m)
 				pid := os.Getpid()
@@ -92,7 +96,14 @@ func TestStatus(t *testing.T) {
 					}
 					removeProcess(t, root, component, pid, start)
 				}
-				want.Ready = tc.name != "unready"
+				want.Ready = tc.name != "unready" && tc.name != "server-down"
+			case "no-worker", "worker-only":
+				start, _ := removeChildIdentity(t, os.Getpid())
+				for _, component := range []string{"server", "worker", "postgres", "postmaster"} {
+					if (component == "worker") == (tc.name == "worker-only") {
+						removeProcess(t, root, component, os.Getpid(), start)
+					}
+				}
 			}
 			parent := filepath.Dir(r.Root)
 			before := removeSnapshot(t, parent)

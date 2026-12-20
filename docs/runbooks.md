@@ -320,6 +320,10 @@ local binding, operator token and agent tokens (this never contacts the server):
 witself account forget --account default --yes
 ```
 
+Operator tokens that you created with a name stay on the machine. If the account
+is still alive, revoke them before you forget the name, because revoking uses the
+binding: `witself token revoke --operator --name laptop --yes`.
+
 ## Suspend and resume an account
 
 Suspend freezes ordinary account work while keeping credentials and explicit

@@ -2908,7 +2908,7 @@ func accountForget(args []string) int {
 		return 1
 	}
 	if !*yes {
-		fmt.Fprintf(os.Stderr, "witself: forgetting %q removes this machine's binding, operator token and agent tokens only — it does NOT close the account server-side (that is `witself account close`).\n    Nothing has changed yet; re-run with --yes to confirm.\n", *account)
+		fmt.Fprintf(os.Stderr, "witself: forgetting %q removes this machine's binding, operator token and agent tokens only — it does NOT close the account server-side (that is `witself account close`).\n    Named operator tokens stay on this machine. For a live account, revoke them first with `witself token revoke --operator --name NAME --yes`.\n    Nothing has changed yet; re-run with --yes to confirm.\n", *account)
 		return 2
 	}
 	if err := local.Delete(*account); err != nil {

@@ -67,6 +67,10 @@ func statusState(s localcell.Status) string {
 		return "running"
 	}
 	if stopped {
+		if !s.PGDataPresent {
+			// A removal that was cut off had already deleted the database.
+			return "unfinished"
+		}
 		return "stopped"
 	}
 	return "partial"

@@ -23,11 +23,10 @@ func LocalSignInFree(name string) error {
 	if err != nil {
 		return err
 	}
-	_, err = freeSignInConfig(home, name)
-	return err
+	return freeSignIn(home, name)
 }
 
-func freeSignInConfig(home, name string) (*Config, error) {
+func freeSignIn(home, name string) error {
 	tokens := filepath.Join(home, "tokens")
 	accounts := filepath.Join(tokens, "accounts")
 	dir := filepath.Join(accounts, name)
@@ -38,15 +37,15 @@ func freeSignInConfig(home, name string) (*Config, error) {
 		tokens, accounts, dir, realms, realm, filepath.Join(realm, "agents"),
 	} {
 		if err := validateAccountProvisionJournalDirectories(home, path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, ErrAccountProvisionJournalUnsafe
+			return ErrAccountProvisionJournalUnsafe
 		}
 	}
 	cfg, _, err := readProvisionConfig(home)
 	if err != nil || validateRoutes(cfg) != nil {
-		return nil, ErrAccountProvisionJournalInvalid
+		return ErrAccountProvisionJournalInvalid
 	}
 	if _, bound := cfg.Accounts[name]; bound {
-		return nil, ErrNameTaken
+		return ErrNameTaken
 	}
 	// Check the exact publication paths too. Even an empty directory at
 	// default.token would prevent the no-replace link after installation.
@@ -56,19 +55,19 @@ func freeSignInConfig(home, name string) (*Config, error) {
 		filepath.Join(realm, "agents", "default.token"),
 	} {
 		if _, err := os.Lstat(path); err == nil {
-			return nil, ErrNameTaken
+			return ErrNameTaken
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, ErrAccountProvisionJournalStorage
+			return ErrAccountProvisionJournalStorage
 		}
 	}
 	files, err := agentTokenFiles(dir)
 	if err != nil {
-		return nil, ErrAccountProvisionJournalStorage
+		return ErrAccountProvisionJournalStorage
 	}
 	if len(files.paths) != 0 {
-		return nil, ErrNameTaken
+		return ErrNameTaken
 	}
-	return cfg, nil
+	return nil
 }
 
 // SaveLocalSignIn publishes both credentials before making the route visible.
@@ -96,8 +95,7 @@ func saveLocalSignIn(name string, account Account, operatorToken, agentToken str
 		return err
 	}
 	defer lock.release()
-	cfg, err := freeSignInConfig(home, name)
-	if err != nil {
+	if err := freeSignIn(home, name); err != nil {
 		return err
 	}
 	dir := filepath.Join(home, "tokens", "accounts", name)
@@ -150,6 +148,15 @@ func saveLocalSignIn(name string, account Account, operatorToken, agentToken str
 	if step("config") != nil {
 		return ErrAccountProvisionJournalStorage
 	}
+	// Other commands change the configuration without this lock. Read it only
+	// now, so that what they wrote while the tokens were saved is kept.
+	cfg, _, err := readProvisionConfig(home)
+	if err != nil {
+		return ErrAccountProvisionJournalStorage
+	}
+	if _, bound := cfg.Accounts[name]; bound {
+		return ErrNameTaken
+	}
 	cfg.Accounts[name] = account
 	if replaceProvisionConfig(home, cfg) != nil || step("renamed") != nil {
 		// The rename, not its subsequent sync, commits the sign-in.
@@ -185,6 +192,10 @@ func (files *tokenFiles) collect(dir string, agents bool) error {
 		return err
 	}
 	files.dirs = append(files.dirs, dir)
+	return files.list(dir, agents)
+}
+
+func (files *tokenFiles) list(dir string, agents bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -236,31 +247,28 @@ func accountTokenFiles(name string, includeOwner bool) (tokenFiles, error) {
 		return files, err
 	}
 	accounts := filepath.Join(home, "tokens", "accounts")
-	for _, path := range []string{home, filepath.Join(home, "tokens"), accounts} {
-		if ok, err := realDirectory(path); err != nil || !ok {
-			return files, err
-		}
-	}
 	dir := filepath.Join(accounts, name)
-	ok, err := realDirectory(dir)
-	if err != nil {
+	// The account's directory, or one above it, may be a link: every command
+	// uses the tokens through it. Links below it are not followed.
+	info, err := os.Stat(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return files, err
 	}
-	if ok {
+	if err == nil && info.IsDir() {
 		files, err = agentTokenFiles(dir)
 		if err != nil {
 			return files, err
 		}
 		if includeOwner {
 			slices.Reverse(files.dirs)
-			if err := files.collect(dir, false); err != nil {
+			if err := files.list(dir, false); err != nil {
 				return files, err
 			}
-			files.paths = append(files.paths, filepath.Join(dir, "owner.token"))
 		}
 	}
 	if includeOwner {
-		files.paths = append(files.paths, filepath.Join(accounts, name+".token"))
+		files.paths = append(files.paths, filepath.Join(dir, "owner.token"), filepath.Join(accounts, name+".token"))
+		files.dirs = append(files.dirs, dir)
 	}
 	return files, nil
 }

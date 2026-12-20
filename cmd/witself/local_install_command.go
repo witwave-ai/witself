@@ -87,12 +87,12 @@ func (r localCellReceipt) problem(out io.Writer, reason string) int {
 		}
 	case "unreadable":
 		if r.Operation == "install" {
-			r.Message = "The root is not empty, and its content cannot be read as an installation. It may still hold one, so do not delete it before you know what it is."
+			r.Message = "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is."
 		}
 	case "failed":
 		switch r.Operation {
 		case "install":
-			r.Message = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again."
+			r.Message = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again. If status says not_installed, nothing was installed: use another root."
 		case "remove":
 			r.Message = "Something may already be deleted. Run the same command again."
 		}

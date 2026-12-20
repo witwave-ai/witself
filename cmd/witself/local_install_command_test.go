@@ -9,15 +9,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/localcell/install"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/store"
 )
 
 const (
@@ -37,7 +41,7 @@ const (
 	liNotCleared   = "The installation is removed, but its sign-in may still be here. Delete it with witself account forget."
 	liNotInstalled = "There is no installation at this root. If it was removed and its sign-in is still here, delete that with witself account forget."
 	liRetry        = "Nothing was deleted, but the service may already be stopped or unregistered. Run the same command again."
-	liFailed       = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again."
+	liFailed       = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again. If status says not_installed, nothing was installed: use another root."
 	liRemoveFailed = "Something may already be deleted. Run the same command again."
 )
 
@@ -327,7 +331,7 @@ func TestLocalInstallReasons(t *testing.T) {
 		{install.SetRefused, install.SetUnreadable, ""}, {install.SetRefused, trust.ReasonRoles, ""},
 		{install.ArchiveRefused, "", ""}, {install.PrerequisiteMissing, "", ""},
 		{install.AlreadyInstalled, "", "This root already holds an installation. If nobody can sign in to it, get its ID with witself local status, remove it with witself local remove, then install again."},
-		{install.Unreadable, "", "The root is not empty, and its content cannot be read as an installation. It may still hold one, so do not delete it before you know what it is."},
+		{install.Unreadable, "", "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is."},
 		{install.Unfinished, "", "An earlier installation or removal did not finish, or one is still running. If none is running, get its ID with witself local status, remove it with witself local remove, then install again."},
 		{install.Busy, "", ""}, {install.Cancelled, "", ""}, {install.Failed, "", liFailed},
 	} {
@@ -341,6 +345,27 @@ func TestLocalInstallReasons(t *testing.T) {
 				outcome = "failed"
 			}
 			liExpect(t, f.call(t.Context(), t, "install", "test", 1), localCellReceipt{Operation: "install", Outcome: outcome, Reason: string(tc.reason), SetReason: string(tc.set), Message: tc.message})
+		})
+	}
+	// Every reason of the set check is a refusal with its own word. A forgotten
+	// one would tell the user that a root may hold an unfinished installation.
+	source, err := os.ReadFile(filepath.Join("..", "..", "internal", "localcell", "trust", "types.go"))
+	liMust(t, err)
+	words := regexp.MustCompile(`(?m)^\tReason\w+\s+Reason = "(\w+)"`).FindAllSubmatch(source, -1)
+	if len(words) < 39 {
+		t.Fatal("cannot list the reasons of the set check")
+	}
+	for _, word := range words {
+		reason := trust.Reason(word[1])
+		if reason == trust.ReasonAccepted || reason == trust.ReasonNoTrustRoot {
+			continue
+		}
+		t.Run("set/"+string(reason), func(t *testing.T) {
+			f := liSetup(t)
+			f.a.install = func(context.Context, install.Request) (localInstallResult, error) {
+				return localInstallResult{}, &install.Error{Reason: install.SetRefused, SetReason: reason}
+			}
+			liExpect(t, f.call(t.Context(), t, "install", "test", 1), localCellReceipt{Operation: "install", Outcome: "refused", Reason: "set_refused", SetReason: string(reason)})
 		})
 	}
 	for _, reason := range []install.StatusReason{install.StatusUnsupported, install.StatusRequestInvalid, install.StatusNotInstalled, install.StatusUnreadable, install.StatusCancelled} {
@@ -403,6 +428,47 @@ func TestLocalInstallReasons(t *testing.T) {
 			liExpect(t, r, localCellReceipt{Operation: "status", Outcome: "succeeded", Ready: r.Ready, State: state, InstallationID: liID, Endpoint: endpoint})
 		})
 	}
+}
+
+// The two tokens look alike to the compiler. Swapping them would lose both.
+func TestLocalInstalledResult(t *testing.T) {
+	secret := func(value string) (token install.Token) {
+		field := reflect.ValueOf(&token).Elem().Field(0)
+		reflect.NewAt(field.Type(), field.Addr().UnsafePointer()).Elem().Set(reflect.ValueOf(&value))
+		return token
+	}
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	got := localInstalled(install.Result{
+		InstallationID: "installation", AccountID: "account", RealmID: "realm", OperatorID: "operator", AgentID: "agent",
+		Window:        store.InstallationWindow{Admission: when, Deadline: when.Add(time.Hour)},
+		OperatorToken: secret(liOperator), AgentToken: secret(liAgent),
+	})
+	if got.installationID != "installation" || got.accountID != "account" || got.realmID != "realm" || got.operatorID != "operator" || got.agentID != "agent" ||
+		!got.admission.Equal(when) || !got.deadline.Equal(when.Add(time.Hour)) || got.operatorToken() != liOperator || got.agentToken() != liAgent {
+		t.Fatal("the result of the installation was mixed up")
+	}
+}
+
+type liFull struct{}
+
+func (liFull) Write([]byte) (int, error) { return 0, errors.New("no space") }
+
+func TestLocalInstallLimits(t *testing.T) {
+	f := liSetup(t)
+	original := f.a.install
+	f.a.install = func(ctx context.Context, req install.Request) (localInstallResult, error) {
+		if !req.Expiry.Equal(req.Clock.Now.Add(24 * time.Hour).Truncate(time.Microsecond)) {
+			t.Error("the longest lifetime was changed")
+		}
+		req.Expiry = req.Clock.Now.Add(time.Hour).Truncate(time.Microsecond)
+		return original(ctx, req)
+	}
+	args := f.args("install", "test")
+	args[slices.Index(args, "1h")] = "24h"
+	if code := localInstallCommand(t.Context(), args, f.a, []trust.PublicKey{{}}, liFull{}); code != 1 {
+		t.Fatal("a lost receipt was reported as success")
+	}
+	liConnected(t)
 }
 
 func TestLocalInstallTokensStayInside(t *testing.T) {
@@ -484,10 +550,11 @@ func TestLocalInstallSignal(t *testing.T) {
 		f := liSetup(t)
 		self, err := os.FindProcess(os.Getpid())
 		liMust(t, err)
+		stop := map[string]os.Signal{"interrupt": os.Interrupt, "terminate": syscall.SIGTERM, "hangup": syscall.SIGHUP}[os.Getenv("WITSELF_TEST_INSTALL_STOP")]
 		code := runLocalCell(func(ctx context.Context, args []string, _ localCellActions, _ []trust.PublicKey, _ io.Writer) int {
 			original, save := f.a.install, f.a.save
 			f.a.install = func(ctx context.Context, req install.Request) (localInstallResult, error) {
-				liMust(t, self.Signal(os.Interrupt))
+				liMust(t, self.Signal(stop))
 				select {
 				case <-ctx.Done():
 				case <-time.After(5 * time.Second):
@@ -496,14 +563,14 @@ func TestLocalInstallSignal(t *testing.T) {
 				return original(ctx, req)
 			}
 			f.a.save = func(ctx context.Context, name string, account local.Account, op, agent string) error {
-				liMust(t, self.Signal(os.Interrupt))
+				liMust(t, self.Signal(stop))
 				time.Sleep(100 * time.Millisecond)
 				return save(ctx, name, account, op, agent)
 			}
 			return localInstallCommand(ctx, args, f.a, []trust.PublicKey{{}}, io.Discard)
 		}, f.args("install", "test"))
 		if code != 0 {
-			t.Fatal("sign-in did not finish after second interrupt")
+			t.Fatal("sign-in did not finish after second signal")
 		}
 		liConnected(t)
 		return
@@ -543,10 +610,12 @@ func TestLocalInstallSignal(t *testing.T) {
 		})
 	}
 	if runtime.GOOS != "windows" {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestLocalInstallSignal$", "-test.timeout=15s")
-		cmd.Env = append(os.Environ(), "WITSELF_TEST_INSTALL_SIGNAL=child")
-		if cmd.Run() != nil {
-			t.Fatal("child did not survive both interrupts through save")
+		for _, stop := range []string{"interrupt", "terminate", "hangup"} {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestLocalInstallSignal$", "-test.timeout=15s")
+			cmd.Env = append(os.Environ(), "WITSELF_TEST_INSTALL_SIGNAL=child", "WITSELF_TEST_INSTALL_STOP="+stop)
+			if cmd.Run() != nil {
+				t.Errorf("child did not survive two signals (%s) through save", stop)
+			}
 		}
 	}
 }
@@ -765,7 +834,7 @@ func TestAccountForgetAgentTokens(t *testing.T) {
 		for _, file := range files {
 			write(filepath.Join(dir, file))
 		}
-		keep := []string{"operators/other.token", "unknown", "agents/unknown", "realms/other/unknown"}
+		keep := []string{"operators/other.token", "other.token", "unknown", "agents/unknown", "realms/other/unknown"}
 		for _, file := range keep {
 			write(filepath.Join(dir, file))
 		}
@@ -807,5 +876,43 @@ func TestAccountForgetAgentTokens(t *testing.T) {
 		if local.AgentTokensLeft("test") {
 			t.Fatal("agent credentials remain")
 		}
+	}
+}
+
+// The folder may have been moved to another disk behind a link. Forget must
+// delete the tokens that every other command uses through that link.
+func TestAccountForgetThroughLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links need a privilege")
+	}
+	for _, link := range []string{"", "tokens", "tokens/accounts", "tokens/accounts/test"} {
+		t.Run("home/"+link, func(t *testing.T) {
+			f := liSetup(t)
+			liSave(t, "test")
+			dir := filepath.Join(f.home, "tokens", "accounts", "test")
+			liMust(t, os.WriteFile(filepath.Join(dir, ".account-token-a.tmp"), []byte("fixture"), 0600))
+			moved, path := filepath.Join(t.TempDir(), "moved"), filepath.Join(f.home, filepath.FromSlash(link))
+			liMust(t, os.Rename(path, moved))
+			liMust(t, os.Symlink(moved, path))
+			if _, _, _, err := local.Resolve("test"); err != nil {
+				t.Fatal("token is not usable through the link")
+			}
+			_, _, code := capturePlanCLI(t, func() int { return run([]string{"account", "forget", "--account", "test", "--yes"}) })
+			if code != 0 {
+				t.Fatal("forget failed")
+			}
+			liMust(t, filepath.WalkDir(moved, func(path string, _ os.DirEntry, err error) error {
+				if strings.HasSuffix(path, ".token") || strings.HasSuffix(path, ".tmp") {
+					t.Error("token stays behind the link")
+				}
+				return err
+			}))
+			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Error("the account's empty directory or its link stays")
+			}
+			if err := local.Available("test"); err != nil {
+				t.Fatal("name is not free again")
+			}
+		})
 	}
 }
