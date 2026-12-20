@@ -974,6 +974,12 @@ jobs:
       - name: Test checksum signer integration
         run: bash scripts/test-cosign-checksums.sh
 
+      - name: Refuse to rebuild a release with component set files
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/component-set-release.sh rebuild-guard
+
       - name: Run GoReleaser
         env:
           # --parallelism 1: witself-infra now includes the AWS, GCP, Azure,

@@ -1427,6 +1427,18 @@ jobs:
       - name: rollout rendering checks
         run: bash scripts/test-helm-rollout.sh
 
+      - name: PostgreSQL build orchestration
+        timeout-minutes: 5
+        run: bash scripts/test-build-postgres16-linux.sh
+
+      - name: Component set release checks
+        timeout-minutes: 5
+        run: bash scripts/test-component-set-release.sh
+
+      - name: Component set workflow checks
+        timeout-minutes: 5
+        run: bash scripts/test-component-set-workflow.sh
+
       - name: Install pinned cell Secret tools
         run: |
           go install github.com/getsops/sops/v3/cmd/sops@v3.13.3

@@ -1,0 +1,264 @@
+name: Component set
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag (required for a branch rehearsal)
+        required: false
+        type: string
+
+permissions: {}
+concurrency:
+  group: component-set-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.guard.outputs.tag }}
+      commit: ${{ steps.guard.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: bash scripts/component-set-release.sh guard
+
+  ordinary:
+    needs: [guard]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    outputs:
+      sums: ${{ steps.ordinary.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532
+        with:
+          cosign-release: v3.1.2
+      - id: ordinary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          COMMIT: ${{ needs.guard.outputs.commit }}
+        run: bash scripts/component-set-release.sh ordinary "$RUNNER_TEMP/ordinary"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ordinary
+          path: ${{ runner.temp }}/ordinary
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  host:
+    needs: [guard, ordinary]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    outputs:
+      sums: ${{ steps.host.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: tools
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          ref: ${{ needs.guard.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: source/go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ordinary
+          path: ${{ runner.temp }}/ordinary
+          digest-mismatch: error
+      - id: host
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+          COMMIT: ${{ needs.guard.outputs.commit }}
+          ORDINARY_SUMS: ${{ needs.ordinary.outputs.sums }}
+        run: bash tools/scripts/component-set-release.sh host "$RUNNER_TEMP/ordinary" "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/host"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: host
+          path: ${{ runner.temp }}/host
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  postgresql:
+    needs: [guard]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 180
+    outputs:
+      sums: ${{ steps.postgresql.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: postgresql
+        run: bash scripts/component-set-release.sh postgresql "$RUNNER_TEMP/pg-build" "$RUNNER_TEMP/postgresql"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: postgresql-diagnostics
+          path: |
+            ${{ runner.temp }}/pg-build/logs/
+            ${{ runner.temp }}/pg-build/artifacts/*.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: postgresql
+          path: ${{ runner.temp }}/postgresql
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  pack:
+    needs: [guard, ordinary, host, postgresql]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    outputs:
+      sums: ${{ steps.pack.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ordinary
+          path: ${{ runner.temp }}/ordinary
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: host
+          path: ${{ runner.temp }}/host
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: postgresql
+          path: ${{ runner.temp }}/postgresql
+          digest-mismatch: error
+      - id: pack
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+          COMMIT: ${{ needs.guard.outputs.commit }}
+          ORDINARY_SUMS: ${{ needs.ordinary.outputs.sums }}
+          HOST_SUMS: ${{ needs.host.outputs.sums }}
+          POSTGRESQL_SUMS: ${{ needs.postgresql.outputs.sums }}
+        run: >-
+          bash scripts/component-set-release.sh pack "$RUNNER_TEMP/ordinary" "$RUNNER_TEMP/host"
+          "$RUNNER_TEMP/postgresql" "$RUNNER_TEMP/pack" "$RUNNER_TEMP/records"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: records
+          path: ${{ runner.temp }}/records
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pack
+          path: ${{ runner.temp }}/pack
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  sign:
+    needs: [guard, pack]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    timeout-minutes: 15
+    outputs:
+      sums: ${{ steps.sign.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532
+        with:
+          cosign-release: v3.1.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: pack
+          path: ${{ runner.temp }}/pack
+          digest-mismatch: error
+      - id: sign
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+          PACK_SUMS: ${{ needs.pack.outputs.sums }}
+        run: bash scripts/component-set-release.sh sign "$RUNNER_TEMP/pack" "$RUNNER_TEMP/sign"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            ${{ runner.temp }}/sign/component-set*
+            ${{ runner.temp }}/sign/witself-set-*
+            ${{ runner.temp }}/sign/postgresql-*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sign
+          path: ${{ runner.temp }}/sign
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  publish:
+    needs: [guard, sign]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sign
+          path: ${{ runner.temp }}/sign
+          digest-mismatch: error
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          COMMIT: ${{ needs.guard.outputs.commit }}
+          SIGN_SUMS: ${{ needs.sign.outputs.sums }}
+        run: bash scripts/component-set-release.sh publish "$RUNNER_TEMP/sign"

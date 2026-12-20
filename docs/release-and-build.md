@@ -834,6 +834,38 @@ cannot push formula updates across repositories.
 Manual `workflow_dispatch` builds a snapshot and skips stable publication and
 signing.
 
+## Component set archives
+
+Each release can have only one set. Wait for the ordinary release workflow
+to finish checking its 55 assets and succeed.
+Keep GitHub immutable releases off. The [component set workflow](../.github/workflows/component-set.yml)
+requires a stable release with no set files. Replace the example tag and branch
+below with the release and branch you want to use.
+
+- To rehearse, run `gh workflow run component-set.yml --ref my-branch -f tag=v1.2.3`.
+  Use v0.0.345 or later. Older tags lack [the service host](../cmd/witself-service-host).
+  The branch supplies the tools and signing identity. The tag supplies the
+  ordinary programs, host source and license. The publish job stays off.
+- To publish, run `gh workflow run component-set.yml --ref v1.2.3 -f tag=v1.2.3`.
+  The tag must contain the workflow. You can omit the input on a tag run.
+  The workflow adds 14 files to the release. They are five Linux amd64 archives
+  (app, service host, server, worker and PostgreSQL), their five SBOMs,
+  `component-set.sbom.json`, `component-set-licenses.txt`,
+  `component-set-checksums.txt` and `component-set-checksums.txt.sigstore.json`.
+
+Before `publish`, retry a failure in any way. If `publish` fails, use only
+**Re-run failed jobs** to reuse the signed bytes. Once any set file exists,
+the guard refuses **Re-run all jobs** and the ordinary release refuses a
+rebuild. If GitHub left an asset in a state other than `uploaded`, the release
+owner may delete just that unfinished set file by hand before retrying, only
+while no set document has been signed for this release. No script deletes a
+release asset. Any other correction requires a new release.
+
+A person creates and signs the set document separately, outside GitHub.
+Anyone with repository write access can run a changed workflow from a branch
+or edit release files by hand. Only the external signature protects against
+those changes.
+
 ## Release Artifacts
 
 Current releases include the tenant CLI/MCP binary `witself` (with `ws` as an
