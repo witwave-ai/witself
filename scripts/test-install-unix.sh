@@ -188,6 +188,10 @@ for arg do
 done
 printf '%s\n' "$url" >>"$WS_TEST_REQUEST_LOG"
 [ -n "$url" ] && [ -n "$dest" ] || exit 98
+if [ "${WS_TEST_FAIL_DOWNLOAD:-}" = "${0##*/}" ]; then
+  printf 'download failed\n' >&2
+  exit 22
+fi
 name=${url##*/}
 case "$name" in checksums.txt|witself_*.tar.gz) cp "$WS_TEST_BOUNDARY_RELEASE/$name" "$dest";; *) exit 98;; esac
 BOUNDARY
@@ -745,6 +749,24 @@ SET_TAR
     rm "$WS_TEST_TAR_RAN" "$WS_TEST_APP_RAN"
     check_set_files "$source"
     set_target_metadata >"$work_dir/$source.before"
+  done
+
+  # Expose one mock at a time, even on hosts with a system curl.
+  fetch_bin="$work_dir/set-fetch"
+  mkdir "$fetch_bin"
+  for utility in awk cat chmod cmp cp date dd grep mkdir mktemp openssl rm sed sh sort tr uname wc; do
+    ln -s "$(command -v "$utility")" "$fetch_bin/$utility"
+  done
+  for fetcher in curl wget; do
+    ln -s "$boundary_bin/$fetcher" "$fetch_bin/$fetcher"
+    PATH="$work_dir/set-bin:$fetch_bin" WS_TEST_FAIL_DOWNLOAD="$fetcher" run_set_install download
+    rm "$fetch_bin/$fetcher"
+    if [[ $status != 1 || -s $work_dir/set.out ]] || ! printf 'install: filesystem_error\n' | cmp -s - "$work_dir/set.err"; then
+      fail "TestSignedSetInstall/download/$fetcher wrong download refusal"
+    fi
+    [[ ! -e $WS_TEST_TAR_RAN && ! -e $WS_TEST_APP_RAN ]] || fail "TestSignedSetInstall/download/$fetcher reached tar or execution"
+    set_target_metadata | cmp -s - "$work_dir/download.before" || fail "TestSignedSetInstall/download/$fetcher replaced live files"
+    check_set_files "download/$fetcher"
   done
 
   # gzip -n zeroes MTIME. Change just its low byte, leaving a runnable archive

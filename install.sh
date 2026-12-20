@@ -884,10 +884,11 @@ get_release_asset() {
 }
 
 # Verify the archive before any extraction or candidate execution.
-get_release_asset "$asset"
 if [ -n "$component_scratch" ]; then
+  get_release_asset "$asset" || err filesystem_error
   component_reason=$(ws_cs_archive "$component_scratch" "${tmp}/${asset}") || err "$component_reason"
 else
+  get_release_asset "$asset"
   get_release_asset checksums.txt
   expected=$(awk -v f="$asset" '$2 == f {print $1}' "${tmp}/checksums.txt")
   [ -n "$expected" ] || err "no checksum found for ${asset}"

@@ -386,7 +386,7 @@ func (o testOpenSSL) bareDigest(doc, name string) string {
 	input := writeTestFile(o.t, dir, "bare digest.raw", digest[:])
 	key := o.fixtureSigningCopy(name)
 	path := filepath.Join(dir, "bare signature.raw")
-	o.run("pkeyutl", "-sign", "-pkeyopt", "rsa_padding_mode:pkcs1", "-inkey", key, "-in", input, "-out", path)
+	o.run("pkeyutl", "-sign", "-inkey", key, "-pkeyopt", "rsa_padding_mode:pkcs1", "-in", input, "-out", path)
 	if len(readTestFile(o.t, path)) != 384 {
 		o.t.Fatal("OpenSSL did not produce a full-size bare digest signature")
 	}
