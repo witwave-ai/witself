@@ -21,8 +21,9 @@
 #   WITSELF_BINARY   back-compat binary selector; positional BINARY wins
 #   WS_VERSION       version to install (e.g. v0.0.1); default: latest release
 #   WS_INSTALL_DIR   install directory; default: /usr/local/bin (sudo if needed)
-#   WS_RELEASE_DIR   absolute directory containing an archive and checksums.txt;
-#                    requires an explicit version and skips all network access
+#   WS_RELEASE_DIR   absolute directory for offline installation. Normally supply
+#                    an explicit version, its archive and checksums.txt. With
+#                    WS_COMPONENT_SET_DIR only the signed app archive is needed.
 #   WS_COMPONENT_SET_DIR   explicit signed bundle; unset by default
 #   WS_TRUST_ROOT_PEM_FILE explicit TEST-ONLY public root; no production root
 #   WS_UNTRUSTED_CLOCK     1 refuses component-set acquisition
@@ -870,32 +871,33 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-if [ -n "$RELEASE_DIR" ]; then
-  for name in "$asset" checksums.txt; do
-    source_path="${RELEASE_DIR}/${name}"
+get_release_asset() {
+  if [ -n "$RELEASE_DIR" ]; then
+    source_path="${RELEASE_DIR}/$1"
     [ -f "$source_path" ] && [ ! -L "$source_path" ] \
       || err "local release asset is missing or not a regular file: ${source_path}"
-    cp "$source_path" "${tmp}/${name}" \
+    cp "$source_path" "${tmp}/$1" \
       || err "could not copy local release asset: ${source_path}"
-  done
-else
-  download "${base}/${asset}" "${tmp}/${asset}"
-  download "${base}/checksums.txt" "${tmp}/checksums.txt"
-fi
+  else
+    download "${base}/$1" "${tmp}/$1"
+  fi
+}
 
-# Verify the signed size and digest before any extraction or candidate execution.
+# Verify the archive before any extraction or candidate execution.
 if [ -n "$component_scratch" ]; then
+  get_release_asset "$asset" || err filesystem_error
   component_reason=$(ws_cs_archive "$component_scratch" "${tmp}/${asset}") || err "$component_reason"
+else
+  get_release_asset "$asset"
+  get_release_asset checksums.txt
+  expected=$(awk -v f="$asset" '$2 == f {print $1}' "${tmp}/checksums.txt")
+  [ -n "$expected" ] || err "no checksum found for ${asset}"
+  if have sha256sum; then actual=$(sha256sum "${tmp}/${asset}" | awk '{print $1}')
+  elif have shasum; then actual=$(shasum -a 256 "${tmp}/${asset}" | awk '{print $1}')
+  else err "need sha256sum or shasum to verify the download"; fi
+  [ "$expected" = "$actual" ] || err "checksum mismatch for ${asset} (expected ${expected}, got ${actual})"
+  info "Checksum verified."
 fi
-
-# Verify the SHA-256 checksum before trusting the binary.
-expected=$(awk -v f="$asset" '$2 == f {print $1}' "${tmp}/checksums.txt")
-[ -n "$expected" ] || err "no checksum found for ${asset}"
-if have sha256sum; then actual=$(sha256sum "${tmp}/${asset}" | awk '{print $1}')
-elif have shasum; then actual=$(shasum -a 256 "${tmp}/${asset}" | awk '{print $1}')
-else err "need sha256sum or shasum to verify the download"; fi
-[ "$expected" = "$actual" ] || err "checksum mismatch for ${asset} (expected ${expected}, got ${actual})"
-info "Checksum verified."
 
 # Extract.
 archive_entries="${tmp}/archive-entries.txt"

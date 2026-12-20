@@ -159,6 +159,7 @@ boundary_bin="$work_dir/boundary-bin"
 mkdir "$boundary_bin"
 export WS_TEST_BOUNDARY_MARKER="$work_dir/boundary-violation"
 export WS_TEST_BOUNDARY_RELEASE="$good_release"
+export WS_TEST_REQUEST_LOG="$work_dir/control.requests"
 for manager in systemctl launchctl schtasks sc.exe; do
   cat >"$boundary_bin/$manager" <<'BOUNDARY'
 #!/bin/sh
@@ -185,7 +186,12 @@ for arg do
   if [ "$previous" = -o ] || [ "$previous" = -qO ]; then dest=$arg; fi
   previous=$arg
 done
+printf '%s\n' "$url" >>"$WS_TEST_REQUEST_LOG"
 [ -n "$url" ] && [ -n "$dest" ] || exit 98
+if [ "${WS_TEST_FAIL_DOWNLOAD:-}" = "${0##*/}" ]; then
+  printf 'download failed\n' >&2
+  exit 22
+fi
 name=${url##*/}
 case "$name" in checksums.txt|witself_*.tar.gz) cp "$WS_TEST_BOUNDARY_RELEASE/$name" "$dest";; *) exit 98;; esac
 BOUNDARY
@@ -397,6 +403,28 @@ grep -F "checksum mismatch for $bad_asset" "$work_dir/checksum-mismatch.log" >/d
   || fail "checksum failure changed the ws alias"
 [[ $("$primary" version) == "$primary_version" ]] \
   || fail "installed witself no longer runs after checksum refusal"
+
+# TestDefaultChecksumLines uses an otherwise installable archive. Two equal
+# matching lines must fail even though each digest would pass on its own.
+cp "$good_release/$good_asset" "$bad_release/$good_asset"
+good_digest=$(sha256_file "$bad_release/$good_asset")
+for fault in missing duplicate; do
+  if [[ $fault == missing ]]; then
+    printf '%s  unrelated.tar.gz\n' "$good_digest" >"$bad_release/checksums.txt"
+    reason="no checksum found for $good_asset"
+  else
+    printf '%s  %s\n' "$good_digest" "$good_asset" "$good_digest" "$good_asset" >"$bad_release/checksums.txt"
+    reason="checksum mismatch for $good_asset"
+  fi
+  status=0
+  HOME="$home" WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$install_dir" WS_RELEASE_DIR="$bad_release" \
+    sh "$installer" witself "v$good_version" >"$work_dir/$fault.log" 2>&1 || status=$?
+  if [[ $status == 0 ]] || ! grep -Fq "$reason" "$work_dir/$fault.log"; then
+    fail "TestDefaultChecksumLines/$fault expected checksum refusal"
+  fi
+  [[ $(sha256_file "$primary") == "$primary_before" && -L $alias_path && $(readlink "$alias_path") == witself ]] \
+    || fail "TestDefaultChecksumLines/$fault changed the installation"
+done
 
 make_script_release() {
   local release_dir=$1
@@ -612,7 +640,11 @@ cmp -s "$work_dir/baseline.err" "$work_dir/current.err" || fail "default stderr 
 
 # TestRemoteOnlyDownloadBoundary exercises the network branch using local mocks.
 HOME="$home" WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$work_dir/remote-install" WS_RELEASE_DIR='' \
+  WS_TEST_REQUEST_LOG="$work_dir/remote.requests" \
   sh "$installer" witself "v$good_version" >"$work_dir/remote.out" 2>"$work_dir/remote.err"
+release_url="https://github.com/witwave-ai/witself/releases/download/v$good_version"
+printf '%s\n' "$release_url/$good_asset" "$release_url/checksums.txt" | cmp -s - "$work_dir/remote.requests" \
+  || fail "TestRemoteOnlyDownloadBoundary ordinary release requests changed"
 [[ $(sha256_file "$work_dir/remote-install/witself") == "$expected_binary_sha" ]] \
   || fail "remote mock install changed client bytes"
 [[ ! -e $WS_TEST_BOUNDARY_MARKER ]] || fail "remote-only install crossed service or payload boundary"
@@ -623,6 +655,141 @@ WS_BOOTSTRAP_LIBRARY=1 source "$installer"
 bootstrap_vectors="$repo_root/internal/localcell/trust/testdata/vectors"
 bootstrap_root="$repo_root/internal/localcell/trust/testdata/keys/TEST-ONLY-root-a.public.pem"
 bootstrap_state="$work_dir/bootstrap-state"
+
+# TestSignedSetInstall builds all five archives with the repository recipe,
+# replacing the app with a runnable version probe for the native platform.
+(
+  cd "$repo_root"
+  bundle="$work_dir/signed-set"
+  release="$work_dir/set-release"
+  package="$work_dir/set-package"
+  keys="$repo_root/internal/localcell/trust/testdata/keys"
+  manifest="$work_dir/component-manifest"
+  asset="witself_set_${goos}_${goarch}.tar.gz"
+  mkdir "$bundle" "$package"
+  issued=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  if [[ $goos == darwin ]]; then
+    expires=$(date -u -v+1d '+%Y-%m-%dT%H:%M:%SZ')
+  else
+    expires=$(date -u -d tomorrow '+%Y-%m-%dT%H:%M:%SZ')
+  fi
+  refresh_dates() {
+    sed -e "s/\"issued_at\": \"[^\"]*\"/\"issued_at\": \"$issued\"/" \
+        -e "s/\"expires_at\": \"[^\"]*\"/\"expires_at\": \"$expires\"/" "$1"
+  }
+  refresh_dates "$bootstrap_vectors/positive-base.json" >"$work_dir/positive-base.json"
+  refresh_dates "$bootstrap_vectors/setup-delegation.json" >"$bundle/delegation.json"
+  go run ./internal/localcell/trust/testdata/build-vector --metadata "$work_dir/positive-base.json" --out "$release"
+  floor=2.31
+  if [[ $goos == darwin ]]; then floor=''; fi
+  sed -e "s/\"linux\"/\"$goos\"/" -e "s/\"amd64\"/\"$goarch\"/" -e "s/\"2\.31\"/\"$floor\"/" \
+      -e "s/\"app\.tar\.gz\"/\"$asset\"/" -e 's|"bin/app"|"witself"|g' \
+      "$release/platform.json" >"$work_dir/native.json"
+  cat >"$package/witself" <<'SET_APP'
+#!/bin/sh
+[ "$1" = version ] || exit 1
+: >"$WS_TEST_APP_RAN"
+echo 'witself 1.2.3'
+SET_APP
+  chmod 0755 "$package/witself"
+  COPYFILE_DISABLE=1 tar --format=ustar -cf - -C "$package" witself | gzip -n >"$release/$asset"
+  go build -o "$manifest" ./tools/component-manifest
+  "$manifest" build --dist "$release" --tag v1.2.3 --sequence 1 --channel stable \
+    --platform "$goos/$goarch=$work_dir/native.json" --out "$bundle/component-set.json"
+  "$manifest" sign --kind delegation --key "$keys/TEST-ONLY-root-a.private.pem" \
+    --in "$bundle/delegation.json" --out "$bundle/delegation.json.sig.json"
+  "$manifest" sign --kind component_set --key "$keys/TEST-ONLY-release-1.private.pem" \
+    --in "$bundle/component-set.json" --out "$bundle/component-set.json.sig.json"
+  "$manifest" verify --root "$bootstrap_root" --delegation "$bundle/delegation.json" \
+    --manifest "$bundle/component-set.json" >"$work_dir/set-verified.json" \
+    || fail "TestSignedSetInstall Go verifier refused the bundle"
+  [[ ! -e $release/checksums.txt ]] || fail "TestSignedSetInstall unexpected ordinary checksums"
+
+  # Exercise both probes on success so that silence on refusal is meaningful.
+  export WS_TEST_TAR_RAN="$work_dir/tar-ran" WS_TEST_APP_RAN="$work_dir/app-ran"
+  export WS_TEST_REQUEST_LOG="$work_dir/set.requests" WS_TEST_BOUNDARY_RELEASE="$release"
+  mkdir "$work_dir/set-bin"
+  cat >"$work_dir/set-bin/tar" <<'SET_TAR'
+#!/bin/sh
+: >"$WS_TEST_TAR_RAN"
+PATH=${PATH#*:} exec tar "$@"
+SET_TAR
+  chmod +x "$work_dir/set-bin/tar"
+  export PATH="$work_dir/set-bin:$PATH" HOME="$home" WS_BOOTSTRAP_LIBRARY=0
+  export WS_COMPONENT_SET_DIR="$bundle" WS_TRUST_ROOT_PEM_FILE="$bootstrap_root"
+  run_set_install() {
+    export WS_INSTALL_DIR="$work_dir/set-$1" WS_RELEASE_DIR="$release"
+    : >"$work_dir/want.requests"
+    if [[ $1 == download ]]; then
+      WS_RELEASE_DIR=''
+      printf 'https://github.com/witwave-ai/witself/releases/download/v1.2.3/%s\n' "$asset" >"$work_dir/want.requests"
+    fi
+    : >"$WS_TEST_REQUEST_LOG"
+    status=0
+    sh "$installer" witself v1.2.3 >"$work_dir/set.out" 2>"$work_dir/set.err" || status=$?
+    cmp -s "$work_dir/want.requests" "$WS_TEST_REQUEST_LOG" || fail "TestSignedSetInstall/$1 unexpected requests"
+  }
+  check_set_files() {
+    if [[ ! -x $WS_INSTALL_DIR/witself || -L $WS_INSTALL_DIR/witself ]] || ! cmp -s "$package/witself" "$WS_INSTALL_DIR/witself"; then
+      fail "TestSignedSetInstall/$1 wrong installed bytes"
+    fi
+    [[ -L $WS_INSTALL_DIR/ws && $(readlink "$WS_INSTALL_DIR/ws") == witself ]] || fail "TestSignedSetInstall/$1 wrong alias"
+  }
+  set_target_metadata() {
+    local flags=(-c '%i:%f:%u:%g:%Y:%s')
+    [[ $goos != darwin ]] || flags=(-f '%i:%p:%u:%g:%m:%z')
+    stat "${flags[@]}" "$WS_INSTALL_DIR" "$WS_INSTALL_DIR/witself" "$WS_INSTALL_DIR/ws"
+  }
+  for source in local download; do
+    run_set_install "$source"
+    if [[ $status != 0 || -s $work_dir/set.err ]] || ! printf 'accepted\n' | cmp -s - "$work_dir/set.out"; then
+      fail "TestSignedSetInstall/$source expected only accepted"
+    fi
+    [[ -f $WS_TEST_TAR_RAN && -f $WS_TEST_APP_RAN ]] || fail "TestSignedSetInstall/$source probes did not run"
+    rm "$WS_TEST_TAR_RAN" "$WS_TEST_APP_RAN"
+    check_set_files "$source"
+    set_target_metadata >"$work_dir/$source.before"
+  done
+
+  # Expose one mock at a time, even on hosts with a system curl.
+  fetch_bin="$work_dir/set-fetch"
+  mkdir "$fetch_bin"
+  for utility in awk cat chmod cmp cp date dd grep mkdir mktemp openssl rm sed sh sort tr uname wc; do
+    ln -s "$(command -v "$utility")" "$fetch_bin/$utility"
+  done
+  for fetcher in curl wget; do
+    ln -s "$boundary_bin/$fetcher" "$fetch_bin/$fetcher"
+    PATH="$work_dir/set-bin:$fetch_bin" WS_TEST_FAIL_DOWNLOAD="$fetcher" run_set_install download
+    rm "$fetch_bin/$fetcher"
+    if [[ $status != 1 || -s $work_dir/set.out ]] || ! printf 'install: filesystem_error\n' | cmp -s - "$work_dir/set.err"; then
+      fail "TestSignedSetInstall/download/$fetcher wrong download refusal"
+    fi
+    [[ ! -e $WS_TEST_TAR_RAN && ! -e $WS_TEST_APP_RAN ]] || fail "TestSignedSetInstall/download/$fetcher reached tar or execution"
+    set_target_metadata | cmp -s - "$work_dir/download.before" || fail "TestSignedSetInstall/download/$fetcher replaced live files"
+    check_set_files "download/$fetcher"
+  done
+
+  # gzip -n zeroes MTIME. Change just its low byte, leaving a runnable archive
+  # with the same length. Then append a byte to exercise the size check first.
+  for fault in digest size; do
+    if [[ $fault == digest ]]; then
+      printf '\001' | dd of="$release/$asset" bs=1 seek=4 conv=notrunc 2>/dev/null
+    else
+      printf x >>"$release/$asset"
+    fi
+    for source in local download; do
+      run_set_install "$source"
+      [[ ! -e $WS_TEST_TAR_RAN && ! -e $WS_TEST_APP_RAN ]] || fail "TestSignedSetInstall/$source/$fault reached tar or execution"
+      if [[ $status == 0 || -s $work_dir/set.out ]] || ! printf 'install: archive_%s_mismatch\n' "$fault" | cmp -s - "$work_dir/set.err"; then
+        fail "TestSignedSetInstall/$source/$fault wrong refusal"
+      fi
+      set_target_metadata | cmp -s - "$work_dir/$source.before" || fail "TestSignedSetInstall/$source/$fault replaced live files"
+      check_set_files "$source/$fault"
+    done
+  done
+  printf 'TestSignedSetInstall local, download, digest and size checks passed\n'
+)
+
 # TestBootstrapPOSIXPositive: the Bash-sourced checks cannot prove sh semantics.
 # Reuse the frozen signed fixtures, with isolated state for each interpreter.
 bootstrap_shells=(sh)
