@@ -196,6 +196,9 @@ func stageGeneration(ctx context.Context, verifier *Verifier, state TrustState, 
 // The caller has built the generation from an accepted set and checked where
 // the installation lies, as stageGeneration does.
 func stageAcceptedGeneration(ctx context.Context, s *writerSession, g Generation, archives map[string]string, clock Clock, budget uint64) error {
+	if ctx.Err() != nil {
+		return ReasonStateIO
+	}
 	root := s.root
 	if err := checkPayloadOwnership(root); err != nil {
 		return err

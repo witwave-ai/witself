@@ -199,7 +199,7 @@ func checkPendingDirectoryEffect(t *testing.T, dir, step string) {
 }
 
 func TestInstallationWriterCancellation(t *testing.T) {
-	for _, action := range []string{"activate", "reconcile", "retire", "receipt"} {
+	for _, action := range []string{"activate", "reconcile", "retire", "receipt", "stage"} {
 		t.Run("between/"+action, func(t *testing.T) {
 			op := newWriterOperation(t, action)
 			root := op.input.root

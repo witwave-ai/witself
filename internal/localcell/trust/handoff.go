@@ -360,6 +360,8 @@ func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, 
 			// Only recovery may return an interrupted intent to staged. These
 			// conditions can pass, and leaving the intent pending would block
 			// later staging. Activation checks everything again before a new intent.
+			// A system error while a payload file is opened still arrives as a
+			// damaged payload and ends in faulted.
 			j.Generations[name] = HandoffRecord{State: "staged"}
 		default:
 			j.Generations[name] = HandoffRecord{State: "faulted"}
