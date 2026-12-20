@@ -2,6 +2,7 @@ package trust
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -47,6 +48,150 @@ func channelSkipWindowsPersistence(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("NOT_RUN windows_private_acl_persistence_unavailable")
 	}
+}
+
+func TestChannelReceiptUndeclared(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		root := channelTestRoot(t)
+		before := hostStartFixtureSnapshot(t, root)
+		if len(before) != 1 {
+			t.Fatal("windows channel root started with extra entries")
+		}
+		if got, err := ReadChannelReceipt(root); err != ReasonStateIO || !reflect.DeepEqual(got, ChannelReceipt{}) {
+			t.Fatal("windows channel read did not refuse ordinary storage")
+		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, root))
+		return
+	}
+
+	const fixture = `{"channel":"unmanaged","revision":0}`
+	missing := ChannelReceipt{Channel: "unmanaged"}
+	putReceipt := func(t *testing.T, root, contents string) string {
+		t.Helper()
+		dir := filepath.Join(root, "channel")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal("create channel receipt fixture directory")
+		}
+		name := filepath.Join(dir, "receipt.json")
+		if err := os.WriteFile(name, []byte(contents), 0600); err != nil {
+			t.Fatal("create channel receipt fixture file")
+		}
+		return name
+	}
+
+	t.Run("absent", func(t *testing.T) {
+		root := channelTestRoot(t)
+		before := hostStartFixtureSnapshot(t, root)
+		if got, err := ReadChannelReceipt(root); err != nil || !reflect.DeepEqual(got, missing) {
+			t.Fatal("missing channel directory did not yield the empty unmanaged value")
+		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, root))
+
+		if err := os.Mkdir(filepath.Join(root, "channel"), 0700); err != nil {
+			t.Fatal("create empty private channel directory")
+		}
+		before = hostStartFixtureSnapshot(t, root)
+		if got, err := ReadChannelReceipt(root); err != nil || !reflect.DeepEqual(got, missing) {
+			t.Fatal("missing receipt file did not yield the empty unmanaged value")
+		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, root))
+	})
+
+	t.Run("exact", func(t *testing.T) {
+		root := channelTestRoot(t)
+		putReceipt(t, root, fixture)
+		before := hostStartFixtureSnapshot(t, root)
+		if got, err := ReadChannelReceipt(root); err != nil || !reflect.DeepEqual(got, missing) {
+			t.Fatal("exact undeclared receipt did not yield the empty unmanaged value")
+		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, root))
+	})
+
+	t.Run("near", func(t *testing.T) {
+		zeroRoot := channelTestRoot(t)
+		zero := channelTestReceipt(zeroRoot, "unmanaged")
+		zero.Revision = 0
+		zeroJSON, err := json.Marshal(zero)
+		if err != nil {
+			t.Fatal("encode zero-revision declaration fixture")
+		}
+		cases := []struct {
+			root     string
+			contents string
+			failure  string
+		}{
+			{channelTestRoot(t), fixture + " ", "undeclared receipt with trailing whitespace did not refuse"},
+			{channelTestRoot(t), `{"revision":0,"channel":"unmanaged"}`, "reordered undeclared receipt did not refuse"},
+			{zeroRoot, string(zeroJSON), "populated zero-revision declaration did not refuse"},
+		}
+		for _, tc := range cases {
+			putReceipt(t, tc.root, tc.contents)
+			before := hostStartFixtureSnapshot(t, tc.root)
+			if got, err := ReadChannelReceipt(tc.root); err != ReasonChannelReceiptInvalid || !reflect.DeepEqual(got, ChannelReceipt{}) {
+				t.Fatal(tc.failure)
+			}
+			assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, tc.root))
+		}
+	})
+
+	t.Run("private", func(t *testing.T) {
+		root := channelTestRoot(t)
+		name := putReceipt(t, root, fixture)
+		if err := os.Chmod(name, 0644); err != nil {
+			t.Fatal("set public mode on undeclared receipt fixture")
+		}
+		before := hostStartFixtureSnapshot(t, root)
+		if got, err := ReadChannelReceipt(root); err != ReasonStateIO || !reflect.DeepEqual(got, ChannelReceipt{}) {
+			t.Fatal("public undeclared receipt did not refuse on storage privacy")
+		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, root))
+	})
+
+	t.Run("first", func(t *testing.T) {
+		root := channelTestRoot(t)
+		putReceipt(t, root, fixture)
+		ctx := context.Background()
+		first := channelTestReceipt(root, "shell")
+		jump := first
+		jump.Revision = 2
+		before := hostStartFixtureSnapshot(t, root)
+		if err := WriteChannelReceipt(ctx, root, jump); err != ReasonChannelRevision {
+			t.Fatal("first declaration could jump to revision two")
+		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, root))
+
+		if err := WriteChannelReceipt(ctx, root, first); err != nil {
+			t.Fatal("first declaration at revision one did not publish")
+		}
+		published := hostStartFixtureSnapshot(t, root)
+		if len(published) != len(before) {
+			t.Fatal("first declaration left unexpected fixture entries")
+		}
+		if got, err := ReadChannelReceipt(root); err != nil || !reflect.DeepEqual(got, first) {
+			t.Fatal("first declaration did not reload field-for-field")
+		}
+		assertHostStartFixtureUnchanged(t, published, hostStartFixtureSnapshot(t, root))
+
+		stale := first
+		stale.DeclaredAt = stale.DeclaredAt.Add(time.Second)
+		if err := WriteChannelReceipt(ctx, root, stale); err != ReasonChannelRevision {
+			t.Fatal("stale declaration replaced revision one")
+		}
+		assertHostStartFixtureUnchanged(t, published, hostStartFixtureSnapshot(t, root))
+	})
+
+	t.Run("declared", func(t *testing.T) {
+		root := channelTestRoot(t)
+		want := channelTestReceipt(root, "unmanaged")
+		if err := WriteChannelReceipt(context.Background(), root, want); err != nil {
+			t.Fatal("ordinary unmanaged declaration did not publish")
+		}
+		before := hostStartFixtureSnapshot(t, root)
+		if got, err := ReadChannelReceipt(root); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatal("ordinary unmanaged declaration did not retain its declared fields")
+		}
+		assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, root))
+	})
 }
 
 func TestChannelReceiptRoundTripAndRevisionFence(t *testing.T) {

@@ -123,8 +123,10 @@ func WriteChannelReceipt(ctx context.Context, root string, receipt ChannelReceip
 	})
 }
 
-// ReadChannelReceipt revalidates private storage on every read. Absence means
-// unmanaged; malformed or non-private storage never becomes an absent receipt.
+const undeclaredChannelReceipt = `{"channel":"unmanaged","revision":0}`
+
+// ReadChannelReceipt revalidates private storage on every read. A missing
+// receipt and the exact undeclared record both represent an unmanaged channel.
 func ReadChannelReceipt(root string) (ChannelReceipt, error) {
 	if !channelCleanAbsolute(root) {
 		return ChannelReceipt{}, ReasonChannelReceiptInvalid
@@ -132,19 +134,31 @@ func ReadChannelReceipt(root string) (ChannelReceipt, error) {
 	if err := privateDirectory(root, false); err != nil {
 		return ChannelReceipt{}, err
 	}
+	missing := ChannelReceipt{Channel: "unmanaged"}
 	dir := filepath.Join(root, "channel")
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return ChannelReceipt{Channel: "unmanaged"}, nil
+		return missing, nil
 	}
 	if err := privateDirectory(dir, false); err != nil {
 		return ChannelReceipt{}, err
 	}
 	var receipt ChannelReceipt
-	if err := readPrivateJSON(dir, "receipt.json", &receipt); err != nil {
+	var undeclared bool
+	err := withPrivateRecordBytes(dir, "receipt.json", func(b []byte) error {
+		if string(b) == undeclaredChannelReceipt {
+			undeclared = true
+			return nil
+		}
+		return decodePrivateJSON(b, &receipt)
+	})
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return ChannelReceipt{Channel: "unmanaged"}, nil
+			return missing, nil
 		}
 		return ChannelReceipt{}, err
+	}
+	if undeclared {
+		return missing, nil
 	}
 	if err := validateChannelReceipt(receipt, false); err != nil {
 		return ChannelReceipt{}, err

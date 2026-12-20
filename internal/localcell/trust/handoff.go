@@ -146,6 +146,12 @@ func localJSONProfile(b []byte) error {
 }
 
 func readPrivateJSON(dir, name string, out any) error {
+	return withPrivateRecordBytes(dir, name, func(b []byte) error {
+		return decodePrivateJSON(b, out)
+	})
+}
+
+func withPrivateRecordBytes(dir, name string, consume func([]byte) error) error {
 	if filepath.Base(name) != name || privateReadDirectory(dir) != nil {
 		return ReasonStateIO
 	}
@@ -158,6 +164,10 @@ func readPrivateJSON(dir, name string, out any) error {
 	if err != nil {
 		return err
 	}
+	return consume(b)
+}
+
+func decodePrivateJSON(b []byte, out any) error {
 	if err := localJSONProfile(b); err != nil {
 		return err
 	}

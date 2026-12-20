@@ -46,6 +46,48 @@ func windowsRecordTestOps(t *testing.T, root string, hooks *windowsRecordHooks) 
 	return ops
 }
 
+func fileStatePlatformBoundaryUpdateDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.Abs(filepath.Join(t.TempDir(), "private"))
+	if err != nil {
+		t.Fatal("could not resolve the Windows update fixture path")
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("Windows update fixture path must start absent")
+	}
+
+	created, err := newWindowsPrivateRecordOps(dir, true, nil)
+	if err != nil {
+		t.Fatal("could not create the Windows update fixture directory")
+	}
+	if err := created.close(); err != nil {
+		t.Fatal("could not close the created Windows update fixture adapter")
+	}
+	ops, err := newPrivateRecordOps(dir, false)
+	if err != nil {
+		t.Fatal("could not reopen the Windows update fixture adapter")
+	}
+
+	// Exercise the unguarded Update path up to its callback.
+	probe := &FileState{dir: dir}
+	var snapshot StateSnapshot
+	transactionErr := withPrivateRecordTransaction(ops, ".trust-state.lock", func() error {
+		var err error
+		snapshot, err = probe.load()
+		return err
+	})
+	if err := ops.close(); err != nil {
+		t.Fatal("could not close the reopened Windows update fixture adapter")
+	}
+	if transactionErr != nil {
+		t.Fatal("could not fence and load the Windows update fixture")
+	}
+	if !reflect.DeepEqual(snapshot, emptyState()) {
+		t.Fatal("Windows update fixture load must return empty state")
+	}
+	return dir
+}
+
 func windowsRecordTestWrite(t *testing.T, ops privateRecordOps, name string, data []byte) {
 	t.Helper()
 	if withPrivateRecordTransaction(ops, ".record-fence", func() error {

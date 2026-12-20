@@ -30,6 +30,104 @@ func verifierWindowsStateRefusal(t *testing.T) bool {
 	return true
 }
 
+func TestFileStatePlatformBoundary(t *testing.T) {
+	t.Run("constructor", func(t *testing.T) {
+		dir, err := filepath.Abs(filepath.Join(t.TempDir(), "private"))
+		if err != nil {
+			t.Fatal("could not resolve the constructor fixture path")
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("constructor fixture path must start absent")
+		}
+
+		state, err := NewFileState(dir)
+		info, statErr := os.Lstat(dir)
+		if runtime.GOOS == "windows" {
+			if state != nil || err != ReasonStateIO {
+				t.Fatal("Windows constructor must return nil and ReasonStateIO")
+			}
+			if !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatal("Windows constructor must leave the fixture path absent")
+			}
+			return
+		}
+		if state == nil || err != nil {
+			t.Fatal("file state constructor failed")
+		}
+		if statErr != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+			t.Fatal("file state constructor must create a private directory")
+		}
+		if _, err := state.Load(); err != nil {
+			t.Fatal("could not load the newly created file state")
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		dir := fileStatePlatformBoundaryUpdateDir(t)
+		observeDirectory := func() os.FileInfo {
+			t.Helper()
+			pathInfo, err := os.Lstat(dir)
+			if err != nil || !pathInfo.IsDir() {
+				t.Fatal("update fixture path must be a real directory")
+			}
+			handle, err := os.Open(dir)
+			if err != nil {
+				t.Fatal("could not open the update fixture directory")
+			}
+			defer func() {
+				if err := handle.Close(); err != nil {
+					t.Error("close observed directory handle failed")
+				}
+			}()
+			info, err := handle.Stat()
+			if err != nil {
+				t.Fatal("could not observe the update fixture directory identity")
+			}
+			return info
+		}
+		before := observeDirectory()
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 0 {
+			t.Fatal("update fixture directory must start empty")
+		}
+
+		state := &FileState{dir: dir}
+		calls := 0
+		err = state.Update(func(snapshot *StateSnapshot) error {
+			calls++
+			snapshot.RootSequence = 1
+			return nil
+		})
+		after := observeDirectory()
+		if !os.SameFile(before, after) {
+			t.Fatal("file state update must preserve the fixture directory identity")
+		}
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			t.Fatal("could not list the update fixture directory")
+		}
+		if runtime.GOOS == "windows" {
+			if err != ReasonStateIO || calls != 0 {
+				t.Fatal("Windows update must return ReasonStateIO without calling the callback")
+			}
+			if len(entries) != 0 {
+				t.Fatal("Windows update must leave the fixture directory empty")
+			}
+			return
+		}
+		if err != nil || calls != 1 {
+			t.Fatal("file state update must succeed and call the callback once")
+		}
+		if len(entries) != 1 || entries[0].Name() != "trust-state.json" {
+			t.Fatal("file state update must leave only the committed state file")
+		}
+		loaded, err := (&FileState{dir: dir}).Load()
+		if err != nil || loaded.RootSequence != 1 {
+			t.Fatal("reopened file state must contain the committed root sequence")
+		}
+	})
+}
+
 func TestMemoryStateTransactionsIsolateAndSerialize(t *testing.T) {
 	state := NewMemoryState()
 	const writers = 12
