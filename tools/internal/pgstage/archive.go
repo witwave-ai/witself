@@ -51,6 +51,7 @@ var (
 	errStageDigest        = errors.New("stage member digest")
 	errStageFit           = errors.New("stage ZIP byte cap")
 	errStageCompact       = errors.New("stage compact component fit")
+	errStageLinking       = errors.New("stage program or library linking")
 	errArchiveInspection  = errors.New("archive inspection disagreement")
 	errArchivePublication = errors.New("archive publication refused")
 	errAliasRecordShape   = errors.New("invalid alias record shape")
@@ -146,8 +147,8 @@ func PackagePostgresql(ctx context.Context, stagePath, outputPath string) error 
 	if err != nil {
 		return err
 	}
-	if !sameStageObject(manifestInfo, snapshot.objects["stage.json"]) || !bytes.Equal(manifest, snapshot.manifest) {
-		return errStageIdentity
+	if err := checkStageSnapshot(manifestInfo, manifest, snapshot, inventory, members); err != nil {
+		return err
 	}
 	raw, err := privatezip.Archive(pgRole, members)
 	if err != nil || uint64(len(raw)) != length {
@@ -715,6 +716,55 @@ func readStageFile(directory *os.File, name string, limit uint64, entry *trust.I
 		return nil, nil, errStageIdentity
 	}
 	return payload, info, nil
+}
+
+// checkStageSnapshot judges the first tree check's results before the archive
+// is built. It first requires that the snapshot's stage.json is the object
+// and the bytes the manifest was first read from, and only then judges the
+// members' linking, so a replaced manifest is refused as an identity fault
+// even when a member also breaks a linking rule.
+func checkStageSnapshot(manifestInfo fs.FileInfo, manifest []byte, snapshot stageSnapshot, inv runtimeInventory, members []privatezip.Member) error {
+	if !sameStageObject(manifestInfo, snapshot.objects["stage.json"]) || !bytes.Equal(manifest, snapshot.manifest) {
+		return errStageIdentity
+	}
+	return checkStageLinking(inv, members)
+}
+
+// checkStageLinking judges every inventory member, with its inventory role,
+// on the exact bytes that enter the archive. Nothing is reopened by path.
+func checkStageLinking(inv runtimeInventory, members []privatezip.Member) error {
+	data := make(map[string][]byte, len(members))
+	for _, member := range members {
+		if _, duplicate := data[member.Name]; duplicate {
+			return errStageTree
+		}
+		data[member.Name] = member.Data
+	}
+	inventoried := make(map[string]bool, len(inv.Members))
+	for _, member := range inv.Members {
+		inventoried[member.Entry.Path] = true
+	}
+	for name := range data {
+		if !inventoried[name] {
+			return errStageTree
+		}
+	}
+	links := make([]elfLinks, 0, len(inv.Members))
+	for _, member := range inv.Members {
+		raw, ok := data[member.Entry.Path]
+		if !ok {
+			return errStageTree
+		}
+		judged, err := inspectELFData(raw, member.Role)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errStageLinking, err)
+		}
+		links = append(links, judged)
+	}
+	if err := checkELFLinkClosure(inv, links); err != nil {
+		return fmt.Errorf("%w: %w", errStageLinking, err)
+	}
+	return nil
 }
 
 func checkStageReadSize(size int64, limit uint64, entry *trust.InventoryEntry) error {

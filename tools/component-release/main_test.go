@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"debug/elf"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/tools/internal/elffixture"
 )
 
 func TestPostgresqlCommand(t *testing.T) {
@@ -159,6 +161,17 @@ func TestPostgresqlCommandRefusals(t *testing.T) {
 			t.Fatal("refused command altered occupied destination")
 		}
 	})
+
+	t.Run("program_not_elf", func(t *testing.T) {
+		stage, out := commandStage(t, func(program string) string {
+			if program == "postgres" {
+				return "#!/bin/sh\nexec true\n"
+			}
+			return commandProgram(t, program)
+		})
+		assertCommandRefused(t, []string{"postgresql", "--stage", stage, "--out", out})
+		assertEmptyCommandDestination(t, out)
+	})
 }
 
 func assertEmptyCommandDestination(t *testing.T, out string) {
@@ -184,7 +197,65 @@ func commandFileCheck(t *testing.T, err error) {
 	}
 }
 
+// commandELF builds an x86-64 shared object with the bundled runpath.
+func commandELF(t *testing.T, soname string, needed ...string) string {
+	t.Helper()
+	raw, err := elffixture.Build(elffixture.Spec{Class: elf.ELFCLASS64, Data: elf.ELFDATA2LSB, Machine: elf.EM_X86_64,
+		Type: elf.ET_DYN, Needed: needed, Soname: soname, Runpath: []string{"$ORIGIN/../lib"}})
+	commandFileCheck(t, err)
+	return string(raw)
+}
+
+// commandProgramNeeds gives every program its own needed list, so no two
+// program members share bytes.
+var commandProgramNeeds = map[string][]string{
+	"createdb":       {"libpq.so.5", "libc.so.6", "libm.so.6"},
+	"initdb":         {"libpq.so.5", "libm.so.6", "libc.so.6"},
+	"pg_controldata": {"libc.so.6"},
+	"pg_ctl":         {"libpq.so.5", "libpthread.so.0", "libc.so.6"},
+	"postgres":       {"libpq.so.5", "libc.so.6"},
+	"psql":           {"libpq.so.5", "libdl.so.2", "librt.so.1", "libc.so.6"},
+}
+
+func commandProgram(t *testing.T, program string) string {
+	t.Helper()
+	needed, ok := commandProgramNeeds[program]
+	if !ok {
+		t.Fatal("command fixture program has no needed list")
+	}
+	return commandELF(t, "", needed...)
+}
+
 func commandFixture(t *testing.T) (stage, out string) {
+	t.Helper()
+	return commandStage(t, func(program string) string { return commandProgram(t, program) })
+}
+
+// TestCommandFixtureMemberBytes keeps every program member's bytes its own,
+// so a change that exchanges two programs' bytes cannot pass the command's
+// success row unseen. The two libpq names keep equal bytes for their alias.
+func TestCommandFixtureMemberBytes(t *testing.T) {
+	stage, _ := commandFixture(t)
+	read := func(name string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(stage, "members", filepath.FromSlash(name)))
+		commandFileCheck(t, err)
+		return string(raw)
+	}
+	seen := make(map[string]string, len(commandProgramNeeds))
+	for program := range commandProgramNeeds {
+		content := read("postgresql/bin/" + program)
+		if other, shared := seen[content]; shared {
+			t.Fatalf("programs %s and %s share bytes", other, program)
+		}
+		seen[content] = program
+	}
+	if len(seen) != 6 || read("postgresql/lib/libpq.so.5") != read("postgresql/lib/libpq.so.5.16") {
+		t.Fatal("command fixture program census or libpq alias bytes changed")
+	}
+}
+
+func commandStage(t *testing.T, program func(name string) string) (stage, out string) {
 	t.Helper()
 	root := t.TempDir()
 	stage = filepath.Join(root, "stage with a space")
@@ -204,11 +275,12 @@ func commandFixture(t *testing.T) (stage, out string) {
 			"size": len(payload), "sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))})
 	}
 	for _, file := range []string{"createdb", "initdb", "pg_controldata", "pg_ctl", "postgres", "psql"} {
-		add("postgresql/bin/"+file, "0755", file, 0o755)
+		add("postgresql/bin/"+file, "0755", program(file), 0o755)
 	}
-	add("postgresql/lib/libpq.so.5", "0755", "libpq", 0o755)
-	add("postgresql/lib/libpq.so.5.16", "0755", "libpq", 0o755)
-	add("postgresql/lib/libpqwalreceiver.so", "0755", "receiver", 0o755)
+	libpq := commandELF(t, "libpq.so.5", "libc.so.6")
+	add("postgresql/lib/libpq.so.5", "0755", libpq, 0o755)
+	add("postgresql/lib/libpq.so.5.16", "0755", libpq, 0o755)
+	add("postgresql/lib/libpqwalreceiver.so", "0755", commandELF(t, "libpqwalreceiver.so", "libpq.so.5", "libc.so.6"), 0o755)
 	add("postgresql/share/postgres.bki", "0644", "catalog", 0o644)
 	add("postgresql/share/timezone/UTC", "0644", "timezone", 0o644)
 	for _, file := range strings.Fields(commandNotices) {
