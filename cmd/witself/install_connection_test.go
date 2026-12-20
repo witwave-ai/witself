@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -90,7 +91,7 @@ func TestInstallCredentialRefusals(t *testing.T) {
 			managed := writeGuardAgent(t, cfg, p.routed.credential)
 			file := filepath.Join(f.root, "external")
 			args := []string{cfg.Runtime, "--user-hooks"}
-			want := "this token file belongs to a saved account; omit --token-file and --endpoint to use that account's route"
+			want := "Use --account " + cfg.Account + " and omit --token-file and --endpoint to follow its route"
 			switch tc {
 			case "account", "link", "link-parent", "foreign":
 				endpoint := p.routed.url
@@ -176,7 +177,9 @@ func TestVerifyManagedBinding(t *testing.T) {
 				if err := os.Symlink(writeGuardAgent(t, owner, p.routed.credential), cfg.TokenFile); err != nil {
 					t.Fatal(err)
 				}
+				want = fmt.Errorf("token file for --account %s: %w", owner.Account, errInstalledEndpoint)
 				if tc == "wrong-name" {
+					want = savedPairOwnerError(owner.Account)
 					cfg.Endpoint = p.routed.url
 				}
 			}

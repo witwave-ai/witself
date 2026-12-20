@@ -281,18 +281,26 @@ The CLI selects a local account from `--account`, then `WITSELF_ACCOUNT`, then
 locates the account. The selected account supplies its operator credential or
 the selected realm and agent supply their agent credential.
 
-A routed account's credentials can only go to its route. To use another
-address, name both `--endpoint` and an independent `--token-file`. A file
-under `WITSELF_HOME/tokens/accounts/` belongs to a saved account, including
-when reached through a symbolic link. Trailing slashes do not change the
-address. Other spellings, including a different host name, count as different
-addresses.
+A file under `WITSELF_HOME/tokens/accounts/` belongs to its saved account,
+including when reached through a symbolic link. On a direct command, that
+account takes the place of `default` if you haven't selected an account.
+The CLI checks any explicit account and address against the file's owner
+and its route or hosted directory address. Trailing slashes do not change
+the address. Other spellings, including a different host name, count as
+different addresses. To use another server with a routed account, supply
+both `--endpoint` and an independent `--token-file`.
 
-Domain commands and routed operator commands also read `WITSELF_ENDPOINT` and
-`WITSELF_TOKEN_FILE` when the corresponding flags are absent, and
-`WITSELF_TOKEN` if no file was selected. Supply an endpoint with a separate
-credential on a routed account. A refusal identifies the environment settings
-that contributed to the selection.
+Operator commands, including `token create`, ignore `WITSELF_ENDPOINT`,
+`WITSELF_TOKEN_FILE` and `WITSELF_TOKEN` for both hosted and routed accounts.
+Direct agent commands use the connection flags. Domain commands also read
+`WITSELF_ENDPOINT` and `WITSELF_TOKEN_FILE` when the corresponding flags are
+absent, and `WITSELF_TOKEN` if no file was selected. Supply an endpoint with
+a separate credential on a routed account. A refusal identifies the
+environment settings that contributed to the selection.
+
+When no state directory can be determined, direct commands can still use
+an independent file and endpoint. Give both flags or set both
+`WITSELF_ENDPOINT` and `WITSELF_TOKEN_FILE`.
 
 The stable JSON response contract for `--json` output is tracked in
 [json-contracts.md](json-contracts.md).
@@ -1108,7 +1116,9 @@ A saved endpoint and an independent token file form a pair. Reinstalling
 keeps that pair and its recorded account name even without a local account.
 To change the address, also supply a file for that server. To add a file to a
 managed installation, give its endpoint too. Use `--token-file=` to drop the
-pair, including when the old file is missing. Naming another account with
+pair, including when the old file is missing. If hooks or verification report
+that a saved file belongs to a different account, clear the pair or select
+the file's owner with `--account`. Naming another account with
 `--account` drops both the pair and its agent selection. Supply `--agent` or
 let the CLI select the new account's only agent.
 
@@ -4275,10 +4285,17 @@ available when a narrower target set is wanted.
 
 Bulk install accepts common selection and connection flags (`--account`,
 `--realm`, `--agent`, `--location`, `--endpoint`, and `--token-file`) and
-checks each selected runtime independently. Both a list and `all` require an
-address with `--endpoint` when you set or clear `--token-file`. Only runtimes
-already installed for that address are updated, including those using a
-matching route. Install a new independent pair one runtime at a time.
+checks each selected runtime independently. Both a list and `all` require
+`--endpoint` when you supply a nonempty `--token-file`. Only runtimes already
+installed for that address are updated, including those using a matching
+route. To add a new pair, run `witself install RUNTIME --endpoint URL --token-file FILE`
+for each runtime.
+
+To clear saved pairs, run `witself install all --token-file=` or
+`witself install codex,cursor --token-file=`. Omit `--endpoint` so each
+runtime returns to its own account's route or hosted address. To limit
+clearing to installations for one address, supply that address with
+`--endpoint`.
 
 `--user-hooks` requests user-scoped hooks on every hook-capable target.
 `--managed-hooks` requests

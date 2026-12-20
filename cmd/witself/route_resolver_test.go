@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/json"
 	"net/http"
@@ -51,12 +50,17 @@ func TestRoutedTokenCreate(t *testing.T) {
 				t.Setenv("WITSELF_ACCOUNT", connectionRouteAccount)
 				t.Setenv("WITSELF_ENDPOINT", p.hosted.url)
 				args = []string{"token", "create", "--operator", "--name", "spare"}
+				requireSavedOperatorRequest(t, p, args)
+				return
 			}
 			unchanged := assertHomeUnchanged(t, os.Getenv("WITSELF_HOME"))
 			stdout, stderr, code := capturePlanCLI(t, func() int { return run(args) })
 			unchanged()
 			p.require(t, 0, 0, 0)
 			want := "this account is routed to " + p.routed.url + "; to create a token on another server, use --token-file and --out"
+			if tc == "managed-input" || tc == "managed-output" {
+				want = "--account " + connectionRouteAccount
+			}
 			if code != 1 || stdout != "" || !strings.Contains(stderr, want) {
 				t.Errorf("expected token creation refusal, exit %d", code)
 			}
@@ -153,6 +157,13 @@ func TestRoutedCommandOverrides(t *testing.T) {
 					setSource("WITSELF_TOKEN_FILE", managed)
 					setSource("WITSELF_ENDPOINT", p.hosted.url)
 				}
+				if command == "realm" && strings.HasPrefix(tc, "env-") {
+					requireSavedOperatorRequest(t, p, args)
+					return
+				}
+				if tc == "managed-file" || tc == "other-name" || tc == "env-managed-file" {
+					want = "--account " + connectionRouteAccount
+				}
 				unchanged := assertHomeUnchanged(t, os.Getenv("WITSELF_HOME"))
 				stdout, stderr, code := capturePlanCLI(t, func() int { return run(args) })
 				unchanged()
@@ -176,12 +187,20 @@ func TestRoutedCommandIndependentPair(t *testing.T) {
 	t.Setenv("WITSELF_ENDPOINT", p.hosted.url)
 	inline := rand.Text()
 	t.Setenv("WITSELF_TOKEN", inline)
-	for _, resolve := range []func(context.Context, string, string, string) (string, string, error){connect, connectDomain} {
-		for file, want := range map[string]string{"": inline, own: p.hosted.credential} {
-			ep, tok, err := resolve(t.Context(), "", "", file)
-			if err != nil || ep != p.hosted.url || tok != want {
-				t.Fatal("independent credential and endpoint were not honored")
-			}
+	ep, tok, err := connect(t.Context(), "", "", "")
+	if err != nil || ep != p.routed.url || tok != connectionRouteOwner {
+		t.Fatal("operator did not use the saved account and route")
+	}
+	unchanged := assertHomeUnchanged(t, os.Getenv("WITSELF_HOME"))
+	_, _, err = connect(t.Context(), "", "", own)
+	unchanged()
+	if err == nil || !strings.Contains(err.Error(), "--endpoint") {
+		t.Fatal("operator must require an explicit endpoint with an independent file")
+	}
+	for file, want := range map[string]string{"": inline, own: p.hosted.credential} {
+		ep, tok, err := connectDomain(t.Context(), "", "", file)
+		if err != nil || ep != p.hosted.url || tok != want {
+			t.Fatal("independent credential and endpoint were not honored")
 		}
 	}
 	p.require(t, 0, 0, 0)
@@ -198,7 +217,8 @@ func TestMissingAgentTokenFile(t *testing.T) {
 	})
 	unchanged()
 	p.require(t, 0, 0, 0)
-	if code != 1 || stdout != "" || !strings.Contains(stderr, "--token-file=") || strings.Contains(stderr, "--account/--agent") {
-		t.Fatal("missing pair did not give the reset flag")
+	_, readErr := os.ReadFile(file)
+	if readErr == nil || code != 1 || stdout != "" || stderr != "witself: "+readErr.Error()+"\n" {
+		t.Fatal("a direct file read failure must give the plain error")
 	}
 }

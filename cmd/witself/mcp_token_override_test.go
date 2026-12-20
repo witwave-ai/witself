@@ -82,6 +82,7 @@ func TestMCPTokenOverrideRefusals(t *testing.T) {
 				cfg.Endpoint = f.endpoints[0]
 			case "saved-managed-file":
 				cfg.Endpoint, cfg.TokenFile = f.endpoints[0], managed
+				want = errors.New("token file for --account " + cfg.Account + ": " + errInstalledEndpoint.Error())
 			case "account-id":
 				cfg.AccountID = "acc_before"
 			case "forgotten":
@@ -94,7 +95,7 @@ func TestMCPTokenOverrideRefusals(t *testing.T) {
 				if err := os.Symlink(managed, file); err != nil {
 					t.Fatal(err)
 				}
-				want = errSavedAccountTokenFile
+				want = errors.New("this token file belongs to a saved account. Use --account " + cfg.Account + " and omit --token-file and --endpoint to follow its route")
 			}
 			if reason != "managed-override" {
 				if err := os.WriteFile(file, []byte(rand.Text()), 0o600); err != nil {

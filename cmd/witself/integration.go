@@ -57,7 +57,7 @@ var (
 	removeRuntimeIntegrationConfig   = transcriptcapture.RemoveConfig
 )
 
-var errSavedAccountTokenFile = errors.New("this token file belongs to a saved account; omit --token-file and --endpoint to use that account's route")
+var errSavedAccountTokenFile = errors.New("this token file belongs to a saved account")
 
 // Follow links on both sides. The last components may not yet exist when a
 // command checks an output path. Resolve links before cleaning "..".
@@ -67,7 +67,7 @@ func savedTokenOwner(path string) (string, error) {
 	}
 	home, err := local.Home()
 	if err != nil {
-		return "", err
+		return "", nil // No state directory means there is no saved account.
 	}
 	root, err := cleanCopilotAbsolutePath("saved accounts", filepath.Join(home, "tokens", "accounts"))
 	if err != nil {
@@ -120,11 +120,22 @@ func savedAccountTokenFile(path string) (bool, error) {
 }
 
 func checkIndependentTokenFile(path string) error {
-	managed, err := savedAccountTokenFile(path)
-	if managed {
-		return errSavedAccountTokenFile
+	owner, err := savedTokenOwner(path)
+	if err != nil || owner == "" {
+		return err
 	}
-	return err
+	_, acct, err := local.ResolveAccount(owner)
+	if err != nil {
+		return fmt.Errorf("%w. Check --account %s: %w", errSavedAccountTokenFile, owner, err)
+	}
+	if acct.Route == nil {
+		return fmt.Errorf("%w. Use --account %s and omit --token-file. You can keep or drop --endpoint", errSavedAccountTokenFile, owner)
+	}
+	return fmt.Errorf("%w. Use --account %s and omit --token-file and --endpoint to follow its route", errSavedAccountTokenFile, owner)
+}
+
+func savedPairOwnerError(owner string) error {
+	return fmt.Errorf("the saved token file belongs to another account. Use --token-file= to drop the saved pair or --account %s to select its owner", owner)
 }
 
 type installConnection struct {
@@ -164,7 +175,7 @@ func resolveInstallConnection(previous transcriptcapture.Config, account, endpoi
 		}
 		if owner != "" {
 			if owner != previous.Account {
-				return plan, errInstalledEndpoint
+				return plan, savedPairOwnerError(owner)
 			}
 			// Migrate an older record to the named credential. Never reuse
 			// its path as an independent override.
@@ -280,16 +291,19 @@ func installedEndpointAccount(cfg transcriptcapture.Config) (*local.Account, err
 			return nil, nil
 		}
 		if owner != cfg.Account {
-			return nil, errInstalledEndpoint
+			return nil, savedPairOwnerError(owner)
 		}
 	}
 	_, acct, err := local.ResolveAccount(cfg.Account)
-	if err != nil {
-		return nil, err
+	if err == nil && ((cfg.AccountID != "" && acct.ID != "" && cfg.AccountID != acct.ID) ||
+		(cfg.Endpoint != "" && acct.Route != nil && !sameEndpoint(cfg.Endpoint, acct.Route.Endpoint))) {
+		err = errInstalledEndpoint
 	}
-	if (cfg.AccountID != "" && acct.ID != "" && cfg.AccountID != acct.ID) ||
-		(cfg.Endpoint != "" && acct.Route != nil && !sameEndpoint(cfg.Endpoint, acct.Route.Endpoint)) {
-		return nil, errInstalledEndpoint
+	if err != nil {
+		if cfg.TokenFile != "" {
+			return nil, fmt.Errorf("token file for --account %s: %w", cfg.Account, err)
+		}
+		return nil, err
 	}
 	return &acct, nil
 }
@@ -302,7 +316,13 @@ func isLoopbackEndpoint(endpoint string) bool {
 func sameEndpoint(a, b string) bool { return strings.TrimRight(a, "/") == strings.TrimRight(b, "/") }
 
 // connectInstalledAgent connects with an integration record.
-func connectInstalledAgent(ctx context.Context, cfg transcriptcapture.Config, snapshot *local.Account) (agentConnection, error) {
+func connectInstalledAgent(ctx context.Context, cfg transcriptcapture.Config, snapshot *local.Account, override ...string) (agentConnection, error) {
+	savedFile := cfg.TokenFile != ""
+	if len(override) > 0 && override[0] != "" {
+		// An MCP override is supplied by this invocation, not by the record.
+		cfg.TokenFile = override[0]
+		savedFile = false
+	}
 	if snapshot != nil && cfg.Endpoint == "" {
 		if err := checkConnectionBinding(cfg.Account, *snapshot, errMCPRouteChanged); err != nil {
 			return agentConnection{}, err
@@ -317,6 +337,12 @@ func connectInstalledAgent(ctx context.Context, cfg transcriptcapture.Config, sn
 	}
 	conn, err := connectAgentWithRoute(ctx, cfg.Account, cfg.Realm, cfg.Agent, cfg.Endpoint, cfg.TokenFile, connectionLocate, snapshot)
 	if err != nil {
+		if savedFile && errors.Is(err, os.ErrNotExist) {
+			err = fmt.Errorf("%w. Reinstall with --token-file= to drop the saved endpoint and token file", err)
+		}
+		if savedFile && acct != nil {
+			err = fmt.Errorf("token file for --account %s: %w", cfg.Account, err)
+		}
 		return agentConnection{}, err
 	}
 	// A separate file bypasses the named token reader and its second check.
@@ -694,7 +720,7 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 		fmt.Fprintf(os.Stderr, "witself: read existing integration: %v\n", previousConfigErr)
 		return 1
 	}
-	if refusal != nil && setFlags["token-file"] && !bulkTokenMatches(previousConfig, *endpoint) {
+	if refusal != nil && setFlags["token-file"] && *endpoint != "" && !bulkTokenMatches(previousConfig, *endpoint) {
 		installRefusal(errors.New("not installed for this endpoint"))
 		return 2
 	}

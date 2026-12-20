@@ -193,12 +193,11 @@ func (b configuredMCPBackend) connectRoute(ctx context.Context) (agentConnection
 		if err := checkIndependentTokenFile(b.tokenOverride); err != nil {
 			return agentConnection{}, err
 		}
-		cfg.TokenFile = b.tokenOverride
 		if cfg.Endpoint == "" && b.routeSnapshot != nil && b.routeSnapshot.Route != nil {
 			cfg.Endpoint = b.routeSnapshot.Route.Endpoint
 		}
 	}
-	return connectInstalledAgent(ctx, cfg, b.routeSnapshot)
+	return connectInstalledAgent(ctx, cfg, b.routeSnapshot, b.tokenOverride)
 }
 
 // Password generation is the one local-only tool. It never enters

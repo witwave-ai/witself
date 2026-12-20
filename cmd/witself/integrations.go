@@ -1043,7 +1043,7 @@ func installBulkCmd(targets, args []string) int {
 	agent := fs.String("agent", "", "local agent name")
 	location := fs.String("location", strings.TrimSpace(os.Getenv("WITSELF_LOCATION")), "stable human label for this machine")
 	endpoint := fs.String("endpoint", "", "witself-server endpoint URL")
-	tokenFile := fs.String("token-file", "", "agent token file for runtimes already installed for --endpoint")
+	tokenFile := fs.String("token-file", "", "agent token file for runtimes already installed for --endpoint, or --token-file= to clear saved pairs")
 	dryRun := fs.Bool("dry-run", false, "show the plan without changing any runtime")
 	jsonOutput := fs.Bool("json", false, "emit stable machine-readable results")
 	managedHooks := fs.Bool("managed-hooks", false, "use administrator-managed hooks where supported")
@@ -1098,8 +1098,13 @@ func installBulkCmd(targets, args []string) int {
 			}
 		}
 	}
-	const missingEndpoint = "--token-file requires --endpoint for a runtime list or install all"
-	needsEndpoint := setFlags["token-file"] && *endpoint == ""
+	const singleInstall = "witself install %s --endpoint URL --token-file FILE"
+	needsEndpoint := *tokenFile != "" && *endpoint == ""
+	clearPair := setFlags["token-file"] && *tokenFile == ""
+	var fileErr error
+	if *tokenFile != "" && !*routingOnly {
+		fileErr = checkIndependentTokenFile(*tokenFile)
+	}
 	statuses := bulkInstallTargets(targets)
 	results := make([]bulkIntegrationResult, 0, len(statuses))
 	attempted := 0
@@ -1132,17 +1137,27 @@ func installBulkCmd(targets, args []string) int {
 		if status.saved != nil {
 			previous = *status.saved
 		}
-		if setFlags["token-file"] && *endpoint != "" && !bulkTokenMatches(previous, *endpoint) {
-			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "skipped", Detail: "not installed for this endpoint"})
+		if fileErr == nil && setFlags["token-file"] && *endpoint != "" && !bulkTokenMatches(previous, *endpoint) {
+			detail := "not installed for this endpoint. To add a pair, run " + fmt.Sprintf(singleInstall, status.Runtime)
+			if clearPair {
+				detail = "not installed for this endpoint. To clear its pair, run witself install " + status.Runtime + " --token-file="
+			}
+			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "skipped", Detail: detail})
 			continue
 		}
 		attempted++
 		var refusal error
 		switch {
+		case fileErr != nil:
+			refusal = fmt.Errorf("witself install %s: %w", status.Runtime, fileErr)
 		case needsEndpoint:
-			refusal = errors.New(missingEndpoint)
+			refusal = fmt.Errorf("--token-file requires --endpoint for a runtime list or install all. For one runtime use "+singleInstall, status.Runtime)
+		case clearPair && setFlags["endpoint"] && *endpoint == "":
+			refusal = fmt.Errorf("omit --endpoint= to clear saved pairs or run witself install %s --token-file=", status.Runtime)
 		case !*routingOnly:
-			_, refusal = resolveInstallConnection(previous, *account, *endpoint, *tokenFile, setFlags)
+			if _, err := resolveInstallConnection(previous, *account, *endpoint, *tokenFile, setFlags); err != nil {
+				refusal = fmt.Errorf("witself install %s: %w", status.Runtime, err)
+			}
 		}
 		if refusal != nil {
 			outcome := "failed"
@@ -1203,14 +1218,21 @@ func installBulkCmd(targets, args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: encode bulk installation results: %v\n", err)
 		return 1
 	}
+	if attempted == 0 && fileErr != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", fileErr)
+		return 2
+	}
 	if attempted == 0 && needsEndpoint {
-		fmt.Fprintln(os.Stderr, "witself:", missingEndpoint)
+		fmt.Fprintf(os.Stderr, "witself: --token-file requires --endpoint. Use "+singleInstall+"\n", "RUNTIME")
 		return 2
 	}
 	if attempted == 0 && exitCode == 0 {
-		if setFlags["token-file"] {
-			fmt.Fprintln(os.Stderr, "witself: no selected runtime is installed for this endpoint")
-		} else {
+		switch {
+		case clearPair && *endpoint != "":
+			fmt.Fprintln(os.Stderr, "witself: no selected runtime is installed for this endpoint. To clear a pair, run witself install RUNTIME --token-file=")
+		case *tokenFile != "":
+			fmt.Fprintf(os.Stderr, "witself: no selected runtime is installed for this endpoint. To add a pair, run "+singleInstall+"\n", "RUNTIME")
+		default:
 			fmt.Fprintln(os.Stderr, "witself: no supported AI runtime with MCP capability was detected")
 		}
 		return 1

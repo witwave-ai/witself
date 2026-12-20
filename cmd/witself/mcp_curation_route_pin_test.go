@@ -143,7 +143,7 @@ func TestMCPCurationRoutePin(t *testing.T) {
 		if backend.routeSnapshot != nil {
 			t.Error("file only: unexpected route snapshot")
 		}
-		const want = "--token-file needs --endpoint (or use --account/--agent to resolve managed credentials)"
+		want := "token file for --account " + fixture.cfg.Account + ": --token-file needs --endpoint (or use --account/--agent to resolve managed credentials)"
 		_, err = backend.GetMemoryCurationPreflight(t.Context())
 		if err == nil || err.Error() != want {
 			t.Error("file only: expected the existing missing endpoint error")
