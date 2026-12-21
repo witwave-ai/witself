@@ -6735,6 +6735,11 @@ initial checks. There is no flag to supply a trust root.
 | `--account` | Required unused local name, 1 to 64 lowercase ASCII letters, digits or hyphens, starting with a letter or digit. |
 | `--expires-in` | Required duration above zero and at most 24h, measured from command start. |
 
+The Witself directory (`WITSELF_HOME`, normally `~/.witself`) must be outside
+the installation. If it is `--root` or lies below it, even through a symlink,
+install reports `failed` with reason `foreign_content` before creating the root
+or saving a sign-in. You can put the installation inside the Witself directory.
+
 All five commands below `witself local` that manage installations require their
 flags explicitly. Missing or empty flags, invalid syntax, relative paths,
 out-of-range durations and positional arguments exit 2 before reading the cell
@@ -6801,6 +6806,13 @@ the owned service and deletes the installation, **including its checkpoints**.
 It can finish removing a partially deleted cell or remove an installation
 that was cut off. It refuses a different installation, foreign content,
 another operation that did not finish, or a service it cannot establish as its own.
+
+The Witself directory (`WITSELF_HOME`, normally `~/.witself`) must be outside
+the installation. If it is `--root` or lies below it, even through a symlink,
+remove reports `failed` with reason `foreign_content` and changes nothing.
+Move any saved sign-ins to a private directory outside the installation.
+Point `WITSELF_HOME` there and run the command again. Changing the setting
+alone leaves the old files at risk of deletion.
 
 An interrupted installation can leave a standalone PostgreSQL lock file.
 Removal accepts it once the process has exited. On Linux, if process records

@@ -14,6 +14,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/localcell/install"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
@@ -116,6 +117,62 @@ func (r localCellReceipt) problem(out io.Writer, reason string) int {
 	return r.write(out)
 }
 
+// Resolve the deepest existing directory and retain any missing suffix.
+// Stop at a dangling link too, so it fails resolution instead of looking absent.
+func localPhysicalDirectory(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		_, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) && dir != filepath.Dir(dir) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		physical, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", err
+		}
+		if info, err := os.Stat(physical); err != nil || !info.IsDir() {
+			return "", os.ErrInvalid
+		}
+		return filepath.Join(physical, abs[len(dir):]), nil
+	}
+}
+
+func localHomeInsideInstallation(root string) (bool, error) {
+	physical, err := lockfile.InstallationPhysicalPath(root)
+	if errors.Is(err, lockfile.ErrUnsafe) {
+		physical, err = localPhysicalDirectory(root)
+	}
+	if err != nil {
+		return false, err
+	}
+	home, err := local.Home()
+	if err != nil {
+		return false, err
+	}
+	home, err = localPhysicalDirectory(home)
+	if err != nil {
+		return false, err
+	}
+	rel, err := filepath.Rel(physical, home)
+	if err != nil {
+		// Both paths are absolute, so this means different volumes: no nesting.
+		return false, nil
+	}
+	return filepath.IsLocal(rel), nil
+}
+
+func (r localCellReceipt) nestedHome(out io.Writer) int {
+	r.Outcome, r.Reason = "failed", string(install.RemoveForeignContent)
+	r.Message = "The Witself directory (WITSELF_HOME) is inside the installation. Removing the installation would delete saved sign-ins. Move any saved sign-ins to a private directory outside the installation first. Point WITSELF_HOME outside the installation and run the command again."
+	return r.write(out)
+}
+
 func localInstallCommand(ctx context.Context, args []string, a localCellActions, roots []trust.PublicKey, out io.Writer) int {
 	now := time.Now().UTC()
 	fs := flag.NewFlagSet("local install", flag.ContinueOnError)
@@ -135,6 +192,15 @@ func localInstallCommand(ctx context.Context, args []string, a localCellActions,
 	r := localCellReceipt{Operation: "install"}
 	if !local.ValidName(*name) {
 		return r.problem(out, "request_invalid")
+	}
+	if inside, err := localHomeInsideInstallation(*root); err != nil {
+		// Preserve install's specific diagnostic for a linked root.
+		if info, err := os.Lstat(*root); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return r.problem(out, "unreadable")
+		}
+		return r.problem(out, "request_invalid")
+	} else if inside {
+		return r.nestedHome(out)
 	}
 	if err := a.free(*name); err != nil {
 		if errors.Is(err, local.ErrNameTaken) {
@@ -285,6 +351,11 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 	r := localCellReceipt{Operation: "remove"}
 	if !local.ValidName(*name) {
 		return r.problem(out, "request_invalid")
+	}
+	if inside, err := localHomeInsideInstallation(*root); err != nil {
+		return r.problem(out, "request_invalid")
+	} else if inside {
+		return r.nestedHome(out)
 	}
 	cfg, err := a.load()
 	if err != nil {
