@@ -229,7 +229,8 @@ func memoryAcceptancePrepare(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: acceptance runtime identity/token: %v\n", err)
 		return 1
 	}
-	if !resume && *peerTokenFile != "" {
+	addingPeerFile := state.PeerTokenFile == "" && *peerTokenFile != ""
+	if addingPeerFile {
 		state.PeerTokenEndpoint = conn.Endpoint
 	}
 	peerConn, peerSelf, err := acceptancePeerConnection(ctx, conn, *account, *realm, *peerAgent, *peerTokenFile, state.PeerTokenEndpoint)
@@ -251,6 +252,15 @@ func memoryAcceptancePrepare(args []string) int {
 			!acceptanceIdentityEqual(state.PeerIdentity, acceptanceIdentity(peerSelf.Identity)) || state.Witself != build {
 			fmt.Fprintln(os.Stderr, "witself: authenticated identity, peer, or Witself server build changed after preparation; start a new run")
 			return 1
+		}
+		if addingPeerFile {
+			// Persist the pair only after both identities and the build match,
+			// even when there are no fixtures left to prepare.
+			state.PeerTokenFile = strings.TrimSpace(*peerTokenFile)
+			if err := state.write(*statePath); err != nil {
+				fmt.Fprintf(os.Stderr, "witself: save acceptance peer file: %v\n", err)
+				return 1
+			}
 		}
 		if state.Phase == runtimeacceptance.PhaseReady {
 			return printAcceptancePrepared(state.RunState, *statePath, *jsonOut)

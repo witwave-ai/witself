@@ -283,8 +283,9 @@ the selected realm and agent supply their agent credential.
 
 A file under `WITSELF_HOME/tokens/accounts/` belongs to its saved account,
 including when reached through a symbolic link. The CLI checks the owner
-of an explicit token file before using it. On commands that accept a saved
-file, its owner takes the place of `default` if you haven't selected an
+of an explicit token file before using it. A token piped through `/dev/stdin`
+or `/dev/fd/N` counts as your own independent file. On commands that accept a
+saved file, its owner takes the place of `default` if you haven't selected an
 account. Any explicit account must match the owner and any explicit address
 must match its route or hosted directory address. Trailing slashes do not
 change the address. Other spellings, including a different host name,
@@ -5681,16 +5682,20 @@ witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --operator
 witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --operator --name "deploy bot" --ttl 24h --out ./operator.token
 ```
 
-For a hosted account, `token create` checks an explicit `--endpoint` against
-the directory before saving a new agent or named operator credential in the
-account. If the addresses differ, the CLI prints the new token once or writes
-it to `--out FILE` outside saved account storage. A saved output path for
-another destination is refused before the request to create the token.
+`token create` uses the account that owns a saved `--token-file`. Otherwise
+it uses the selected account. With or without `--endpoint`, an `--out` path
+in saved account storage must belong to that account, and the server issuing
+the token must match its local route or hosted directory address. The CLI
+refuses any other saved path or destination before requesting a token.
 
-On a routed account, `token create` uses the managed destination only for
-the route's own address. To create a token on another server, specify that
-server's `--endpoint`, an independent operator `--token-file` and a separate
-`--out` destination outside saved account storage.
+For a hosted account, the CLI checks an explicit `--endpoint` against the
+directory before automatically saving a new agent or named operator token.
+If the addresses differ, the CLI prints the token once and explains why it
+skipped the save. To keep the token, use `--out FILE` outside saved accounts.
+
+For a routed account, automatic saves use the route's own address. To create
+a token on another server, specify that server's `--endpoint`, an independent
+operator `--token-file` and a separate `--out` outside saved accounts.
 
 `--operator` mints another token for the authenticated operator record. It does
 not create a named additional operator yet; `--name` labels the token for later

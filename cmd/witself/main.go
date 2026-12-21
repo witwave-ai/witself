@@ -488,6 +488,11 @@ func (c connectionSelection) resolve(ctx context.Context, domain bool) (string, 
 	if err := c.checkRoute(); err != nil {
 		return "", "", err
 	}
+	return c.resolveChecked(ctx, domain)
+}
+
+// The caller has run checkRoute, which may have selected a saved file's owner.
+func (c connectionSelection) resolveChecked(ctx context.Context, domain bool) (string, string, error) {
 	if c.managedFile {
 		return c.resolveManagedFile(ctx)
 	}
@@ -1237,6 +1242,53 @@ func tokenCmd(args []string) int {
 	}
 }
 
+func tokenOutputError(owner string) error {
+	return fmt.Errorf("--out belongs to --account %s. Rerun witself token create with --out FILE outside saved accounts", owner)
+}
+
+// Reject cross-account output before reading the credential or consulting
+// the directory. Keep the effective selection for both resolution and saving.
+func (c *connectionSelection) checkTokenCreate(out string) (string, error) {
+	var owner string
+	if out != "-" {
+		var err error
+		owner, err = savedTokenOwner(out)
+		if err != nil {
+			return "", err
+		}
+	}
+	routeErr := c.checkRoute()
+	if owner != "" && (owner != c.name || c.lookupErr != nil || c.foreignEndpoint()) {
+		return "", tokenOutputError(owner)
+	}
+	if c.foreignEndpoint() && !c.managedFile && (c.file == "" || out == "") {
+		return "", fmt.Errorf("this account is routed to %s; to create a token on another server, use --token-file and --out%s", c.acct.Route.Endpoint, c.sources())
+	}
+	return owner, routeErr
+}
+
+// A link or an account binding can change while the issuer answers.
+// Fail through the same one-time stdout fallback as other write errors.
+func (c connectionSelection) checkTokenWrite(out, owner string) error {
+	if out != "" {
+		current, err := savedTokenOwner(out)
+		if err != nil {
+			return err
+		}
+		if current != owner {
+			return errors.New("the output path changed while creating the token")
+		}
+		if owner == "" {
+			return nil
+		}
+	}
+	return checkConnectionBinding(c.name, c.acct, errConnectionChanged)
+}
+
+func reportSkippedTokenSave(account string) {
+	fmt.Fprintf(os.Stderr, "witself: token was not saved in --account %s because --endpoint is not that account's server. Use --out FILE outside saved accounts to keep it.\n", account)
+}
+
 func tokenCreate(args []string) int {
 	fs := flag.NewFlagSet("token create", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -1279,59 +1331,41 @@ func tokenCreate(args []string) int {
 		return 2
 	}
 	ctx := context.Background()
-	// Resolve the local account early so automatically managed operator and
-	// agent credentials can use its canonical local name and verify its id.
 	c := selectConnection(*account, *endpoint, *tokenFile)
-	if c.foreignEndpoint() {
-		// A saved file selects its own account in resolve. A different
-		// issuer needs both an independent input and an independent output.
-		owner, err := savedTokenOwner(c.file)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
-			return 1
-		}
-		if owner == "" {
-			outputOwner, err := savedTokenOwner(*out)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "witself: %v\n", err)
-				return 1
-			}
-			if outputOwner != "" {
-				fmt.Fprintf(os.Stderr, "witself: --out belongs to --account %s. Use a destination outside saved accounts\n", outputOwner)
-				return 1
-			}
-			if c.file == "" || *out == "" {
-				fmt.Fprintf(os.Stderr, "witself: this account is routed to %s; to create a token on another server, use --token-file and --out%s\n", c.acct.Route.Endpoint, c.sources())
-				return 1
-			}
-		}
-	}
-	ep, op, err := c.resolve(ctx, false)
+	outputOwner, err := c.checkTokenCreate(*out)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
-	// A hosted name may be used with an explicit server. Its account ID
-	// alone cannot establish that the new credential belongs in this home.
+	// For a saved input and output, resolve the file at its own server.
+	// Compare the supplied address below so a mismatch names --out.
+	if c.managedFile && outputOwner != "" {
+		c.endpoint = ""
+	}
+	ep, op, err := c.resolveChecked(ctx, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
 	manage := c.file == "" && c.inline == "" && *out == "" && !curator && (!*operator || *name != "")
-	if c.endpoint != "" && c.acct.Route == nil && c.lookupErr == nil {
-		outputOwner, err := savedTokenOwner(*out)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
-			return 1
-		}
-		if manage || outputOwner != "" {
-			address, err := accountDestination(ctx, c.name, c.acct, connectionLocate)
+	skippedSave := false
+	if *endpoint != "" && c.acct.Route == nil && (manage || outputOwner != "") {
+		// A saved input already used the directory. For other inputs ep
+		// came from --endpoint and cannot establish where a token belongs.
+		address := ep
+		if !c.managedFile {
+			address, err = accountDestination(ctx, c.name, c.acct, connectionLocate)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 				return 1
 			}
-			matches := sameEndpoint(ep, address)
-			if outputOwner != "" && (outputOwner != c.name || !matches) {
-				fmt.Fprintf(os.Stderr, "witself: --out belongs to --account %s. Rerun witself token create with --out FILE outside saved accounts\n", outputOwner)
+		}
+		if !sameEndpoint(*endpoint, address) {
+			if outputOwner != "" {
+				fmt.Fprintf(os.Stderr, "witself: %v\n", tokenOutputError(outputOwner))
 				return 1
 			}
-			manage = manage && matches
+			manage, skippedSave = false, true
 		}
 	}
 	if *operator {
@@ -1355,11 +1389,11 @@ func tokenCreate(args []string) int {
 		if res.TokenID != "" {
 			fmt.Fprintf(os.Stderr, "created operator token %s\n", res.TokenID)
 		}
+		if skippedSave {
+			reportSkippedTokenSave(c.name)
+		}
 		if dest != "" && dest != "-" {
-			var werr error
-			if *out == "" {
-				werr = checkConnectionBinding(c.name, c.acct, errConnectionChanged)
-			}
+			werr := c.checkTokenWrite(*out, outputOwner)
 			if werr == nil {
 				werr = os.MkdirAll(filepath.Dir(dest), 0o700)
 			}
@@ -1403,6 +1437,9 @@ func tokenCreate(args []string) int {
 	if tokenID != "" && !curator {
 		fmt.Fprintf(os.Stderr, "created agent token %s\n", tokenID)
 	}
+	if skippedSave {
+		reportSkippedTokenSave(c.name)
+	}
 	dest := *out
 	if manage {
 		var pathErr error
@@ -1422,7 +1459,13 @@ func tokenCreate(args []string) int {
 		}
 	}
 	if dest != "" && dest != "-" {
-		werr := os.MkdirAll(filepath.Dir(dest), 0o700)
+		var werr error
+		if *out != "" {
+			werr = c.checkTokenWrite(*out, outputOwner)
+		}
+		if werr == nil {
+			werr = os.MkdirAll(filepath.Dir(dest), 0o700)
+		}
 		if werr == nil {
 			if _, err := os.Stat(dest); err == nil && *out == "" {
 				werr = fmt.Errorf("%s already exists", dest)

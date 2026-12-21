@@ -74,6 +74,13 @@ func savedTokenOwner(path string) (string, error) {
 		return "", err
 	}
 	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		// A descriptor such as /dev/stdin can point to a pipe with no
+		// filesystem name. Only exempt streams when resolution failed.
+		if info, statErr := os.Stat(path); statErr == nil && info.Mode()&(os.ModeNamedPipe|os.ModeSocket|os.ModeCharDevice) != 0 {
+			return "", nil
+		}
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		// A new file can have a relative parent. Resolve it before Abs
 		// cleans a traversal through a link. The final check still rejects

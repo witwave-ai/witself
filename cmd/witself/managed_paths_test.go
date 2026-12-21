@@ -88,7 +88,7 @@ func TestRelativeOperatorOutput(t *testing.T) {
 	_, stderr, code := create(out)
 	unchanged()
 	p.require(t, 0, 0, 0)
-	if code != 1 || requests.Load() != 0 || !strings.Contains(stderr, "Use a destination outside saved accounts") {
+	if code != 1 || requests.Load() != 0 || !strings.Contains(stderr, "Rerun witself token create with --out FILE outside saved accounts") {
 		t.Errorf("expected independent destination advice, exit %d", code)
 	}
 
