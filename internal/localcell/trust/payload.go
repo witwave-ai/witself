@@ -270,7 +270,7 @@ func generationCapacity(root string, next Generation, budget uint64) error {
 		}
 		g, err := LoadGeneration(root, entry.Name())
 		if err != nil {
-			return err
+			return activationFailure(err)
 		}
 		if g.InventoryBytes > budget-total {
 			return ReasonPayloadBudget
@@ -327,7 +327,7 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 		return ReasonStateIO
 	}
 	if err := RecheckGeneration(root, g); err != nil {
-		return err
+		return activationFailure(err)
 	}
 	if err := stageHandoff(ctx, s, g.Name); err != nil {
 		// A post-rename directory-sync error can leave a complete committed
@@ -358,6 +358,9 @@ func LoadGeneration(root, name string) (Generation, error) {
 	dir := filepath.Join(root, "payload", name)
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || !inventoryInfoSafe(info) || (runtime.GOOS != "windows" && info.Mode().Perm() != 0500) {
+		if pathFailure(err, ReasonGenerationInvalid, ReasonStateIO) == ReasonStateIO {
+			return Generation{}, unavailableObservation{ReasonStateIO, ReasonGenerationInvalid}
+		}
 		return Generation{}, ReasonGenerationInvalid
 	}
 	var g Generation
@@ -414,7 +417,7 @@ func RecheckGeneration(root string, g Generation) error {
 		}
 	}
 	for _, component := range g.Components {
-		if err := RecheckInventory(filepath.Join(dir, component.Directory), component.Component); err != nil {
+		if err := recheckInventory(filepath.Join(dir, component.Directory), component.Component); err != nil {
 			return err
 		}
 	}

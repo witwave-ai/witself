@@ -5,24 +5,9 @@ import (
 	"syscall"
 )
 
-// Windows has no POSIX O_NOFOLLOW; reject reparse/symlink mode bits with Lstat,
-// and bind the opened handle to both observations before reading any bytes.
-func openInventoryFile(root *os.Root, name string) (*os.File, error) {
-	before, err := root.Lstat(name)
-	if err != nil || !before.Mode().IsRegular() || !inventoryInfoSafe(before) {
-		return nil, ExtractEntryType
-	}
-	file, err := root.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	actual, statErr := file.Stat()
-	after, lstatErr := root.Lstat(name)
-	if statErr != nil || lstatErr != nil || !actual.Mode().IsRegular() || !after.Mode().IsRegular() || !inventoryInfoSafe(actual) || !inventoryInfoSafe(after) || !os.SameFile(before, actual) || !os.SameFile(after, actual) {
-		_ = file.Close()
-		return nil, ExtractEntryType
-	}
-	return file, nil
+// The common checks reject reparse points before and after the open.
+func openInventoryPath(root *os.Root, name string) (*os.File, error) {
+	return root.Open(name)
 }
 
 // Windows exposes writable/read-only permissions, not POSIX executable bits.

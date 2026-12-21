@@ -40,10 +40,10 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/activation.go":                {1, 0},
 	"trust/activation_unix.go":           {1, 0},
 	"trust/channel_windows.go":           {4, 0},
+	"trust/extract.go":                   {2, 0},  // The inventory file open, shared by every system: each name is observed in the confined root before and after the handle.
 	"trust/installation_unix.go":         {2, 0},  // Linux and Darwin compare the held root and its held parent with their current names.
 	"trust/managed_publication_unix.go":  {11, 0}, // Unix-only. Windows lazy pathname resolution does not apply. The owner check classified all eleven comparisons.
-	"trust/path_unix.go":                 {2, 0},
-	"trust/path_windows.go":              {4, 0},
+	"trust/path_windows.go":              {2, 0},
 	"trust/private_record_unix.go":       {5, 0},
 	"trust/removal_unix.go":              {1, 0}, // Linux and Darwin compare the removal Root handle with the held installation directory.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.

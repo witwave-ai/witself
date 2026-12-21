@@ -463,9 +463,44 @@ func InspectArchive(ctx context.Context, archivePath, format string) (Archive, [
 	return archive, inventory, nil
 }
 
+// Bind the opened file to both observations in the confined root before
+// reading any bytes. A failure to observe it need not mean it was replaced.
+func openInventoryFile(root *os.Root, name string) (*os.File, error) {
+	before, err := root.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() || !inventoryInfoSafe(before) {
+		return nil, pathFailure(err, ExtractEntryType, ExtractFilesystem)
+	}
+	file, err := openInventoryPath(root, name)
+	if err != nil {
+		return nil, pathFailure(err, ExtractEntryType, ExtractFilesystem)
+	}
+	actual, err := file.Stat()
+	if err != nil || !actual.Mode().IsRegular() || !inventoryInfoSafe(actual) || !os.SameFile(before, actual) {
+		_ = file.Close()
+		return nil, pathFailure(err, ExtractEntryType, ExtractFilesystem)
+	}
+	after, err := root.Lstat(name)
+	if err != nil || !after.Mode().IsRegular() || !inventoryInfoSafe(after) || !os.SameFile(after, actual) {
+		_ = file.Close()
+		return nil, pathFailure(err, ExtractEntryType, ExtractFilesystem)
+	}
+	return file, nil
+}
+
 // RecheckInventory rejects missing/extra entries, links and altered file bytes or
 // permissions immediately before the caller activates a verified component.
 func RecheckInventory(dir string, component Component) error {
+	return activationFailure(recheckInventory(dir, component))
+}
+
+func inventoryFailure(err error) error {
+	if err == ExtractFilesystem {
+		return unavailableObservation{ExtractFilesystem, ExtractEntryType}
+	}
+	return err
+}
+
+func recheckInventory(dir string, component Component) error {
 	entries, _, err := inventoryMap(component)
 	if err != nil {
 		return err
@@ -488,11 +523,11 @@ func RecheckInventory(dir string, component Component) error {
 	seen := map[string]bool{}
 	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return ExtractFilesystem
+			return inventoryFailure(pathFailure(walkErr, ExtractEntryType, ExtractFilesystem))
 		}
 		entryInfo, infoErr := entry.Info()
 		if infoErr != nil || !inventoryInfoSafe(entryInfo) {
-			return ExtractEntryType
+			return inventoryFailure(pathFailure(infoErr, ExtractEntryType, ExtractFilesystem))
 		}
 		if entry.IsDir() {
 			if !allowedDirs[name] {
@@ -511,12 +546,12 @@ func RecheckInventory(dir string, component Component) error {
 		for p := path.Dir(name); p != "."; p = path.Dir(p) {
 			parent, err := root.Lstat(p)
 			if err != nil || !parent.IsDir() || !inventoryInfoSafe(parent) {
-				return ExtractEntryType
+				return inventoryFailure(pathFailure(err, ExtractEntryType, ExtractFilesystem))
 			}
 		}
 		file, err := openInventoryFile(root, name)
 		if err != nil {
-			return ExtractEntryType
+			return inventoryFailure(err)
 		}
 		stat, err := file.Stat()
 		if err != nil {
