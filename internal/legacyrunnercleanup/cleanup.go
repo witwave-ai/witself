@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -330,6 +331,23 @@ func (c Cleaner) HasArtifacts() (bool, error) {
 	return false, nil
 }
 
+// Windows projects the read-only attribute into Unix permissions. The host
+// filesystem governs marker checks independently of the selected service manager.
+func markerModeMatches(platform string, mode, wantType os.FileMode) bool {
+	return mode.Type() == wantType && (platform == "windows" || mode.Perm()&0o077 == 0)
+}
+
+func checkMarkerDirectory(directory string) error {
+	info, err := os.Lstat(directory)
+	if err != nil {
+		return err
+	}
+	if !markerModeMatches(runtime.GOOS, info.Mode(), os.ModeDir) || !plainMarkerEntry(info) {
+		return fmt.Errorf("legacy runner cleanup marker directory %s must be private", directory)
+	}
+	return nil
+}
+
 // Completed reports whether this one-time upgrade cleanup already finished.
 func (c Cleaner) Completed() (bool, error) {
 	path := c.completionMarkerPath()
@@ -340,10 +358,25 @@ func (c Cleaner) Completed() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+	if err := checkMarkerDirectory(filepath.Dir(path)); err != nil {
+		return false, err
+	}
+	if !markerModeMatches(runtime.GOOS, info.Mode(), 0) || !plainMarkerEntry(info) {
 		return false, fmt.Errorf("legacy runner cleanup marker %s must be a private regular file", path)
 	}
-	raw, err := os.ReadFile(path)
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = file.Close() }()
+	opened, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !os.SameFile(info, opened) || !plainMarkerEntry(opened) || !markerModeMatches(runtime.GOOS, opened.Mode(), 0) {
+		return false, fmt.Errorf("legacy runner cleanup marker %s changed while opening", path)
+	}
+	raw, err := io.ReadAll(file)
 	if err != nil {
 		return false, err
 	}
@@ -364,12 +397,8 @@ func (c Cleaner) MarkCompleted() error {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
 	}
-	info, err := os.Lstat(directory)
-	if err != nil {
+	if err := checkMarkerDirectory(directory); err != nil {
 		return err
-	}
-	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("legacy runner cleanup marker directory %s must be private", directory)
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {

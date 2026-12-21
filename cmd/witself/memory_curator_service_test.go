@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -91,8 +92,11 @@ func TestMemoryCuratorAutoServiceLifecycleUsesEnabledBindingAndNeverNeedsHostSer
 	if code != 0 || stderr != "" || !strings.HasPrefix(stdout, "uninstalled\t") {
 		t.Fatalf("uninstall = %d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	if got, want := strings.Join(fake.calls, ","),
-		"install:codex,start:codex,status:codex,uninstall:codex"; got != want {
+	want := "install:claude-code,start:claude-code,status:claude-code,uninstall:claude-code"
+	if runtime.GOOS == "windows" {
+		want = "install:codex,start:codex,status:codex,uninstall:codex"
+	}
+	if got := strings.Join(fake.calls, ","); got != want {
 		t.Fatalf("lifecycle calls = %q, want %q", got, want)
 	}
 }
@@ -133,7 +137,7 @@ func setupAutomaticCuratorServiceBinding(t *testing.T, enabled bool) transcriptc
 		t.Fatal(err)
 	}
 	binding := transcriptcapture.Config{
-		Runtime: transcriptcapture.RuntimeCodex, CaptureMode: transcriptcapture.ModeRaw,
+		Runtime: curatorTestRuntime(runtime.GOOS), CaptureMode: transcriptcapture.ModeRaw,
 		Account: "default", AccountID: "acc_service", Realm: "default", RealmID: "realm_service",
 		Agent: "service", AgentID: "agent_service", AgentName: "service", Location: location,
 	}

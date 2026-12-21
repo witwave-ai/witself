@@ -168,14 +168,11 @@ func (s FileStateStore) Load(launchID string) (LaunchState, error) {
 	if err != nil {
 		return LaunchState{}, err
 	}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return LaunchState{}, err
 	}
-	if !privateFileModeForPlatform(runtime.GOOS, info.Mode()) {
-		return LaunchState{}, fmt.Errorf("curator state %s is accessible by group or other users", path)
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := readPrivateFile(path, "curator state", info)
 	if err != nil {
 		return LaunchState{}, err
 	}
@@ -190,6 +187,9 @@ func (s FileStateStore) Load(launchID string) (LaunchState, error) {
 	}
 	if err := validateLaunchState(state); err != nil {
 		return LaunchState{}, err
+	}
+	if state.LaunchID != launchID {
+		return LaunchState{}, errors.New("curator state launch_id does not match requested launch")
 	}
 	return state, nil
 }

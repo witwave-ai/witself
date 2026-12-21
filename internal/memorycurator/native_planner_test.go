@@ -398,3 +398,22 @@ func firstNonempty(values ...string) string {
 	}
 	return ""
 }
+
+func TestGrokPromptRejectsFinalSymlinkBeforeWriting(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.WriteFile(target, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	curatorTestSymlink(t, target, filepath.Join(root, "prompt.json"))
+	_, _, _, err := (NativePlanner{}).nativeCommand(
+		NativeProviderCapability{Provider: ProviderGrokBuild}, []byte("test prompt"),
+		root, filepath.Join(root, "workspace"), []string{"GROK_HOME=" + t.TempDir()},
+	)
+	if err == nil {
+		t.Error("Grok accepted a linked prompt")
+	}
+	if raw, err := os.ReadFile(target); err != nil || string(raw) != "unchanged" {
+		t.Fatal("Grok modified the link target before refusing the prompt")
+	}
+}

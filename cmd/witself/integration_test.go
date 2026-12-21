@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -3528,7 +3529,7 @@ func TestLegacyAutomaticCuratorContinuationExposesNoCredential(t *testing.T) {
 	home := filepath.Join(t.TempDir(), ".witself")
 	t.Setenv("WITSELF_HOME", home)
 	binding := transcriptcapture.Config{
-		Runtime:   transcriptcapture.RuntimeCodex,
+		Runtime:   curatorTestRuntime(runtime.GOOS),
 		AccountID: "acc_1", RealmID: "rlm_1", AgentID: "agt_1",
 		TokenFile: "/private/curator-token-canary",
 	}
@@ -3570,7 +3571,11 @@ func TestLegacyAutomaticCuratorContinuationExposesNoCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := string(raw)
-	if args != "memory\ncurate\nauto\nrun\n--runtime\ncodex\n--supervise\n" {
+	want := "memory\ncurate\nauto\nrun\n--runtime\nclaude-code\n--supervise\n"
+	if runtime.GOOS == "windows" {
+		want = "memory\ncurate\nauto\nrun\n--runtime\ncodex\n--supervise\n"
+	}
+	if args != want {
 		t.Fatalf("background argv = %q", args)
 	}
 	if strings.Contains(args, binding.TokenFile) || strings.Contains(args, "claude") && strings.Contains(args, "--provider") {

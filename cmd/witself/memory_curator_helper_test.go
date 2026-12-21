@@ -6,7 +6,25 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
+
+// Only Codex provides the Windows transcript hook command contract.
+func curatorTestRuntime(platform string) string {
+	if platform == "windows" {
+		return transcriptcapture.RuntimeCodex
+	}
+	return transcriptcapture.RuntimeClaudeCode
+}
+
+func TestCuratorRuntimeBindingForPlatform(t *testing.T) {
+	for platform, want := range map[string]string{"darwin": "claude-code", "linux": "claude-code", "windows": "codex"} {
+		if got := curatorTestRuntime(platform); got != want || !supportsTranscriptHooksForPlatform(got, platform) {
+			t.Errorf("%s curator hook runtime = %q, want supported %q", platform, got, want)
+		}
+	}
+}
 
 // Native providers and detached continuations receive their own argv, so
 // dispatch the test binary before testing parses flags such as --version.

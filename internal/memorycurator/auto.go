@@ -1010,20 +1010,14 @@ type autoFileSnapshot struct {
 }
 
 func snapshotAutoFile(path string) (autoFileSnapshot, error) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return autoFileSnapshot{}, nil
 	}
 	if err != nil {
 		return autoFileSnapshot{}, err
 	}
-	if !info.Mode().IsRegular() {
-		return autoFileSnapshot{}, fmt.Errorf("curator automation state %s is not a regular file", path)
-	}
-	if !privateFileModeForPlatform(runtime.GOOS, info.Mode()) {
-		return autoFileSnapshot{}, fmt.Errorf("curator automation state %s is accessible by group or other users", path)
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := readPrivateFile(path, "curator automation state", info)
 	if err != nil {
 		return autoFileSnapshot{}, err
 	}
@@ -1148,17 +1142,11 @@ func (s AutoStore) writeWakeExclusive(marker AutoWakeMarker) error {
 }
 
 func (s AutoStore) readJSON(path string, target any) error {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("curator automation state %s is not a regular file", path)
-	}
-	if !privateFileModeForPlatform(runtime.GOOS, info.Mode()) {
-		return fmt.Errorf("curator automation state %s is accessible by group or other users", path)
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := readPrivateFile(path, "curator automation state", info)
 	if err != nil {
 		return err
 	}

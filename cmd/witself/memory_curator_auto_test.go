@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -78,12 +79,12 @@ func TestMemoryCuratorAutoRequiresExplicitTranscriptAndApplyAuthority(t *testing
 	}{
 		{
 			name: "transcript authorization",
-			args: []string{"enable", "--runtime", "codex", "--provider", "claude-code"},
+			args: []string{"enable", "--runtime", curatorTestRuntime(runtime.GOOS), "--provider", "claude-code"},
 			want: "--allow-transcript-content is required",
 		},
 		{
 			name: "apply confirmation",
-			args: []string{"enable", "--runtime", "codex", "--provider", "claude-code", "--allow-transcript-content", "--policy", "apply"},
+			args: []string{"enable", "--runtime", curatorTestRuntime(runtime.GOOS), "--provider", "claude-code", "--allow-transcript-content", "--policy", "apply"},
 			want: "--policy apply and --yes",
 		},
 	} {
@@ -365,7 +366,7 @@ func setupAutomaticCuratorCLI(t *testing.T, endpoint string) (transcriptcapture.
 		t.Fatal(err)
 	}
 	binding := transcriptcapture.Config{
-		Runtime: transcriptcapture.RuntimeCodex, CaptureMode: transcriptcapture.ModeRaw,
+		Runtime: curatorTestRuntime(runtime.GOOS), CaptureMode: transcriptcapture.ModeRaw,
 		Account: "default", AccountID: "acc_driver", Realm: "default", RealmID: "realm_driver",
 		Agent: "driver", AgentID: "agent_driver", AgentName: "driver",
 		Endpoint: endpoint, TokenFile: tokenPath, Location: location,

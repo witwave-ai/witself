@@ -81,3 +81,35 @@ func TestFileStateStoreRejectsPathTraversal(t *testing.T) {
 		t.Fatal("Save() accepted path traversal")
 	}
 }
+
+func TestFileStateStoreRejectsLinkedReceipt(t *testing.T) {
+	store := FileStateStore{Root: t.TempDir()}
+	state := validLaunchState(PhaseStarted)
+	if err := store.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.Root, state.LaunchID+".json")
+	target := path + ".regular"
+	if err := os.Rename(path, target); err != nil {
+		t.Fatal(err)
+	}
+	curatorTestSymlink(t, target, path)
+	if _, err := store.Load(state.LaunchID); err == nil {
+		t.Fatal("Load accepted a linked receipt with a matching launch ID")
+	}
+}
+
+func TestFileStateStoreRejectsMismatchedLaunchID(t *testing.T) {
+	store := FileStateStore{Root: t.TempDir()}
+	state := validLaunchState(PhaseStarted)
+	if err := store.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.Root, state.LaunchID+".json")
+	if err := os.Rename(path, filepath.Join(store.Root, "different.json")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Load("different"); err == nil || got.LaunchID != "" {
+		t.Fatal("Load returned a valid receipt belonging to another launch")
+	}
+}
