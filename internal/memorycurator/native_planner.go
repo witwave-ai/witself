@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/witwave-ai/witself/internal/client"
@@ -193,14 +194,8 @@ func (p NativePlanner) nativeCommand(
 			return nil, nil, nil, fmt.Errorf("write isolated Grok configuration: %w", err)
 		}
 		promptPath := filepath.Join(root, "prompt.json")
-		if err := os.WriteFile(promptPath, prompt, 0o600); err != nil {
-			return nil, nil, nil, fmt.Errorf("write private Grok curator prompt: %w", err)
-		}
-		if info, err := os.Stat(promptPath); err != nil || info.Mode().Perm() != 0o600 {
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("verify private Grok curator prompt: %w", err)
-			}
-			return nil, nil, nil, errors.New("private Grok curator prompt permissions are not 0600")
+		if err := writeGrokPrompt(promptPath, prompt); err != nil {
+			return nil, nil, nil, err
 		}
 		environment = setEnvironmentValue(environment, "GROK_HOME", providerHome)
 		environment = setEnvironmentValue(environment, "GROK_MEMORY", "0")
@@ -216,6 +211,37 @@ func (p NativePlanner) nativeCommand(
 	default:
 		return nil, nil, nil, fmt.Errorf("%w: %s", ErrNativeProviderUnsupported, capability.Provider)
 	}
+}
+
+func writeGrokPrompt(path string, prompt []byte) error {
+	// The scratch directory is new. Never truncate an existing link target.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("write private Grok curator prompt: %w", err)
+	}
+	if _, err := file.Write(prompt); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("write private Grok curator prompt: %w", err)
+	}
+	opened, err := file.Stat()
+	closeErr := file.Close()
+	if err != nil {
+		return fmt.Errorf("verify private Grok curator prompt: %w", err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("write private Grok curator prompt: %w", closeErr)
+	}
+	named, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("verify private Grok curator prompt: %w", err)
+	}
+	if !regularCuratorFile(named) || !os.SameFile(opened, named) {
+		return errors.New("private Grok curator prompt changed after creation")
+	}
+	if !fileModeMatchesPlatform(runtime.GOOS, named.Mode(), 0o600) {
+		return errors.New("private Grok curator prompt permissions are not 0600")
+	}
+	return nil
 }
 
 func nativePlannerPrompt(envelope PlannerEnvelope) ([]byte, error) {

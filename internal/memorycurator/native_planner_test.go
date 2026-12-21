@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -124,7 +126,7 @@ func TestNativePlannerProviderContracts(t *testing.T) {
 				}
 			}
 			if record.PromptPath != "" {
-				if record.PromptMode != 0o600 {
+				if runtime.GOOS != "windows" && record.PromptMode != 0o600 {
 					t.Fatalf("prompt mode = %#o", record.PromptMode)
 				}
 				if _, err := os.Stat(record.PromptPath); !errors.Is(err, os.ErrNotExist) {
@@ -300,7 +302,7 @@ func runNativePlannerHelper(provider NativeProvider) int {
 			promptMode = uint32(info.Mode().Perm())
 		}
 	} else {
-		prompt, err = os.ReadFile("/dev/stdin")
+		prompt, err = io.ReadAll(os.Stdin)
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
@@ -395,4 +397,23 @@ func firstNonempty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func TestGrokPromptRejectsFinalSymlinkBeforeWriting(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.WriteFile(target, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	curatorTestSymlink(t, target, filepath.Join(root, "prompt.json"))
+	_, _, _, err := (NativePlanner{}).nativeCommand(
+		NativeProviderCapability{Provider: ProviderGrokBuild}, []byte("test prompt"),
+		root, filepath.Join(root, "workspace"), []string{"GROK_HOME=" + t.TempDir()},
+	)
+	if err == nil {
+		t.Error("Grok accepted a linked prompt")
+	}
+	if raw, err := os.ReadFile(target); err != nil || string(raw) != "unchanged" {
+		t.Fatal("Grok modified the link target before refusing the prompt")
+	}
 }

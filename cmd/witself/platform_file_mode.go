@@ -18,6 +18,16 @@ func integrationFileModeMatchesPlatform(platform string, mode, expected os.FileM
 	return platform == "windows" || mode.Perm() == expected.Perm()
 }
 
+// Private files may have any owner permissions. Only group and other bits
+// must be clear on platforms with Unix file modes.
+func privateFileMode(mode os.FileMode) bool {
+	return privateFileModeForPlatform(runtime.GOOS, mode)
+}
+
+func privateFileModeForPlatform(platform string, mode os.FileMode) bool {
+	return integrationFileModeMatchesPlatform(platform, mode&0o077, 0)
+}
+
 func integrationExecutableModeIsUsable(info os.FileInfo) bool {
 	return info != nil && info.Mode().IsRegular() &&
 		(runtime.GOOS == "windows" || info.Mode().Perm()&0o111 != 0)

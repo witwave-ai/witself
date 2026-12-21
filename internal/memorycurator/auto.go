@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -749,7 +750,7 @@ func (s AutoStore) acquire() (release func(), acquired bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if !privateFileModeForPlatform(runtime.GOOS, info.Mode()) {
 		return nil, false, fmt.Errorf("curator automation lock %s is accessible by group or other users", path)
 	}
 	lockAcquired, err := tryLockAutoFile(file)
@@ -769,7 +770,7 @@ func (s AutoStore) acquire() (release func(), acquired bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if !privateFileModeForPlatform(runtime.GOOS, info.Mode()) {
 		return nil, false, fmt.Errorf("curator automation lock %s is accessible by group or other users", path)
 	}
 	if err := file.Truncate(0); err != nil {
@@ -1009,20 +1010,14 @@ type autoFileSnapshot struct {
 }
 
 func snapshotAutoFile(path string) (autoFileSnapshot, error) {
-	info, err := os.Stat(path)
+	info, err := lstatCuratorFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return autoFileSnapshot{}, nil
 	}
 	if err != nil {
 		return autoFileSnapshot{}, err
 	}
-	if !info.Mode().IsRegular() {
-		return autoFileSnapshot{}, fmt.Errorf("curator automation state %s is not a regular file", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return autoFileSnapshot{}, fmt.Errorf("curator automation state %s is accessible by group or other users", path)
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := readPrivateFile(path, "curator automation state", info)
 	if err != nil {
 		return autoFileSnapshot{}, err
 	}
@@ -1147,17 +1142,11 @@ func (s AutoStore) writeWakeExclusive(marker AutoWakeMarker) error {
 }
 
 func (s AutoStore) readJSON(path string, target any) error {
-	info, err := os.Stat(path)
+	info, err := lstatCuratorFile(path)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("curator automation state %s is not a regular file", path)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("curator automation state %s is accessible by group or other users", path)
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := readPrivateFile(path, "curator automation state", info)
 	if err != nil {
 		return err
 	}
@@ -1180,18 +1169,6 @@ func requireAutoJSONEOF(decoder *json.Decoder) error {
 		return err
 	}
 	return errors.New("unexpected trailing JSON value")
-}
-
-func syncDirectory(path string) error {
-	directory, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	defer func() { _ = directory.Close() }()
-	return directory.Sync()
 }
 
 func sortStrings(values []string) {

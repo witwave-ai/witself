@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -78,12 +79,12 @@ func TestMemoryCuratorAutoRequiresExplicitTranscriptAndApplyAuthority(t *testing
 	}{
 		{
 			name: "transcript authorization",
-			args: []string{"enable", "--runtime", "claude-code", "--provider", "claude-code"},
+			args: []string{"enable", "--runtime", curatorTestRuntime(runtime.GOOS), "--provider", "claude-code"},
 			want: "--allow-transcript-content is required",
 		},
 		{
 			name: "apply confirmation",
-			args: []string{"enable", "--runtime", "claude-code", "--provider", "claude-code", "--allow-transcript-content", "--policy", "apply"},
+			args: []string{"enable", "--runtime", curatorTestRuntime(runtime.GOOS), "--provider", "claude-code", "--allow-transcript-content", "--policy", "apply"},
 			want: "--policy apply and --yes",
 		},
 	} {
@@ -365,7 +366,7 @@ func setupAutomaticCuratorCLI(t *testing.T, endpoint string) (transcriptcapture.
 		t.Fatal(err)
 	}
 	binding := transcriptcapture.Config{
-		Runtime: transcriptcapture.RuntimeClaudeCode, CaptureMode: transcriptcapture.ModeRaw,
+		Runtime: curatorTestRuntime(runtime.GOOS), CaptureMode: transcriptcapture.ModeRaw,
 		Account: "default", AccountID: "acc_driver", Realm: "default", RealmID: "realm_driver",
 		Agent: "driver", AgentID: "agent_driver", AgentName: "driver",
 		Endpoint: endpoint, TokenFile: tokenPath, Location: location,
@@ -373,19 +374,7 @@ func setupAutomaticCuratorCLI(t *testing.T, endpoint string) (transcriptcapture.
 	if err := transcriptcapture.SaveConfig(binding); err != nil {
 		t.Fatal(err)
 	}
-	providerDir := t.TempDir()
-	providerPath := writeFakeNativeProvider(t, providerDir, `
-if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
-  printf '%s\n' '99.0.0 (Claude Code)'
-  exit 0
-fi
-if [ "$#" -eq 1 ] && [ "$1" = "--help" ]; then
-  printf '%s\n' '--print --input-format --output-format --safe-mode --no-session-persistence --disable-slash-commands --strict-mcp-config --mcp-config --tools --permission-mode --no-chrome --model'
-  exit 0
-fi
-printf '%s' '{"schema":"witself.memory-plan.v1","draft_revision":1,"actions":[]}'
-`)
-	return binding, providerPath
+	return binding, curatorTestExecutable(t, "claude-code")
 }
 
 func runMemoryCuratorAutoCLI(t *testing.T, args []string) (stdout, stderr string, code int) {

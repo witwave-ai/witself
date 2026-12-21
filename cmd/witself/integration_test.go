@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -3528,7 +3529,7 @@ func TestLegacyAutomaticCuratorContinuationExposesNoCredential(t *testing.T) {
 	home := filepath.Join(t.TempDir(), ".witself")
 	t.Setenv("WITSELF_HOME", home)
 	binding := transcriptcapture.Config{
-		Runtime:   transcriptcapture.RuntimeClaudeCode,
+		Runtime:   curatorTestRuntime(runtime.GOOS),
 		AccountID: "acc_1", RealmID: "rlm_1", AgentID: "agt_1",
 		TokenFile: "/private/curator-token-canary",
 	}
@@ -3548,18 +3549,13 @@ func TestLegacyAutomaticCuratorContinuationExposesNoCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	logPath := filepath.Join(t.TempDir(), "auto-args.log")
-	helperPath := filepath.Join(t.TempDir(), "witself-helper")
-	helper := "#!/bin/sh\ntmp=\"$AUTO_ARGS_FILE.tmp.$$\"\nprintf '%s\\n' \"$@\" > \"$tmp\"\nmv \"$tmp\" \"$AUTO_ARGS_FILE\"\n"
-	if err := os.WriteFile(helperPath, []byte(helper), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(witselfExecutableTestEnv, helperPath)
+	t.Setenv(witselfExecutableTestEnv, curatorTestExecutable(t, "continuation"))
 	t.Setenv("AUTO_ARGS_FILE", logPath)
-	if err := startBackgroundAutomaticCuratorIfPending(transcriptcapture.RuntimeClaudeCode, binding); err != nil {
+	if err := startBackgroundAutomaticCuratorIfPending(binding.Runtime, binding); err != nil {
 		t.Fatal(err)
 	}
 	var raw []byte
-	// The helper is a detached shell process. The loop returns as soon as its
+	// The helper is a detached process. The loop returns as soon as its
 	// output appears, so a generous bound costs nothing on an idle machine
 	// and keeps the test honest under a loaded gate (a 3-second bound flaked
 	// with the race detector and parallel packages running).
@@ -3575,7 +3571,11 @@ func TestLegacyAutomaticCuratorContinuationExposesNoCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := string(raw)
-	if args != "memory\ncurate\nauto\nrun\n--runtime\nclaude-code\n--supervise\n" {
+	want := "memory\ncurate\nauto\nrun\n--runtime\nclaude-code\n--supervise\n"
+	if runtime.GOOS == "windows" {
+		want = "memory\ncurate\nauto\nrun\n--runtime\ncodex\n--supervise\n"
+	}
+	if args != want {
 		t.Fatalf("background argv = %q", args)
 	}
 	if strings.Contains(args, binding.TokenFile) || strings.Contains(args, "claude") && strings.Contains(args, "--provider") {
