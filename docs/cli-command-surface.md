@@ -276,21 +276,41 @@ Ephemeral agents, such as Kubernetes pods, should normally start with only
 token identifies the durable named agent; restarting the pod does not create a
 new Witself agent.
 
-Ordinary connection resolution honors explicit `--endpoint` and `--token-file`
-overrides first. Without an endpoint override, the selected named account's local
-connection route supplies the endpoint; without a route, the hosted directory
-locates the account. `--account`, then `WITSELF_ACCOUNT`, then `default` selects
-the local account. Operator and agent commands require `--endpoint` with an
-explicit `--token-file`.
+The CLI selects a local account from `--account`, then `WITSELF_ACCOUNT`, then
+`default`. Normally a local route supplies the endpoint, or the hosted directory
+locates the account. The selected account supplies its operator credential or
+the selected realm and agent supply their agent credential.
 
-Authentication uses the explicit token file when supplied, otherwise the selected
-account's operator token or the selected realm/agent token. Domain commands also
-accept `WITSELF_ENDPOINT` and `WITSELF_TOKEN_FILE` after the corresponding flags,
-and `WITSELF_TOKEN` when no token file is selected; absent these overrides, they
-use the named account's operator token. A connection route changes endpoint
-resolution only; credentials stay in their existing files. Raw token flags should
-stay command-specific or testing-only rather than becoming part of the broad
-global surface.
+A file under `WITSELF_HOME/tokens/accounts/` belongs to its saved account.
+A symbolic link or file descriptor that resolves to a saved file keeps that
+file's owner. Commands that accept a saved file also accept a link to it
+under the same rules. A token piped through `/dev/stdin` or `/dev/fd/N`
+counts as your own independent file.
+
+When you use a saved file, its owner takes the place of `default` if you haven't
+selected an account. Any explicit account must match the owner and any explicit address
+must match its route or hosted directory address. Trailing slashes do not
+change the address. Other spellings, including a different host name,
+count as different addresses. To use another server with a routed account,
+supply both `--endpoint` and an independent `--token-file`.
+
+The raw ID forms of `realm email-alias`, `email-domain` and `account close`
+refuse saved files before reading them. For a hosted account, replace the
+ID and `--token-file` with `--account NAME`. These commands cannot use a
+local route. `account adopt` also refuses a saved file and tells you the
+existing name. Run `witself account status --account NAME` to check it.
+
+Operator commands, including `token create`, ignore `WITSELF_ENDPOINT`,
+`WITSELF_TOKEN_FILE` and `WITSELF_TOKEN` for both hosted and routed accounts.
+Direct agent commands use the connection flags. Domain commands also read
+`WITSELF_ENDPOINT` and `WITSELF_TOKEN_FILE` when the corresponding flags are
+absent, and `WITSELF_TOKEN` if no file was selected. Supply an endpoint with
+a separate credential on a routed account. A refusal identifies the
+environment settings that contributed to the selection.
+
+When no state directory can be determined, direct commands can still use
+an independent file and endpoint. Give both flags or set both
+`WITSELF_ENDPOINT` and `WITSELF_TOKEN_FILE`.
 
 The stable JSON response contract for `--json` output is tracked in
 [json-contracts.md](json-contracts.md).
@@ -874,7 +894,7 @@ Flags:
 | Flag | Description |
 |---|---|
 | `--endpoint URL` | Specific remote managed, staging, private, localhost, or self-hosted API endpoint. |
-| `--bootstrap-token-file PATH` | Use a one-time self-hosted first-operator bootstrap token. |
+| `--bootstrap-token-file PATH` | Use a one-time self-hosted first-operator bootstrap file outside saved account storage. Login refuses a saved account file before reading it. Login stops at a redirect and reports its status and, when available, the target scheme and host. Check that address independently before retrying with `--endpoint`. |
 
 Target flags (not implemented):
 
@@ -1092,16 +1112,72 @@ name away, set the route, and only then store the local server's tokens there.
 This applies to the operator token and to every agent token. To go back, move
 the local tokens away, clear the route, and only then restore the hosted ones or
 run `account recover`. In any other order a command can send one server's token
-to the other.
+to the other. Close running AI clients first.
 
 Ordinary operator, agent and domain commands use the route without a directory
-lookup when no endpoint override is supplied. Explicit endpoint/token-file
-behavior is unchanged. Hooks reload configuration per event and adopt a route
-immediately. **Restart a running MCP server after setting or clearing a route:**
-it retains its startup connection route, and still verifies `/v1/self` identity.
-Live MCP re-binding is deferred. Plan and billing commands are hosted-only:
-without an explicit endpoint, they refuse a routed account with a value-free
-error before any credential read or directory lookup. Managed `realm delete`,
+lookup when no endpoint override is supplied. If the account ID or route changes
+while a command reads its credential, the command stops and asks you to retry.
+Hooks reload configuration for each event. **Restart running AI clients after
+setting, changing or clearing a route.** MCP tools using the named connection
+refuse to run if the account ID or route differs from startup. MCP checks both
+before and after reading the agent token and still verifies the server identity.
+
+A saved endpoint and an independent token file form a pair. Reinstalling
+keeps that pair and its recorded account name even without a local account.
+To change the address, also supply a file for that server. To add a file to a
+managed installation, give its endpoint too. Use `--token-file=` to drop the
+pair, including when the old file is missing or unreadable. To return to the
+same account's own connection, run
+`witself install RUNTIME --account NAME --token-file=` without `--endpoint`.
+Naming the same account alone keeps its independent pair.
+If hooks or verification report
+that a saved file belongs to a different account, clear the pair or select
+the file's owner with `--account`. Naming another account with
+`--account` drops both the pair and its agent selection. Supply `--agent` or
+let the CLI select the new account's only agent.
+
+A managed integration uses its account's local route or, when there is no
+route, the address returned by the directory. Installing with the route's own
+address leaves the recorded endpoint empty so the integration follows future
+changes. A saved address must match the account's current destination. Install,
+verification, hooks, capture, MCP tools, automatic curation and acceptance check
+this binding even for older records that point to a file under a saved account.
+A forgotten account, a changed account ID or a conflicting saved address causes
+drift. An independent pair requires no local lookup.
+
+If a saved address conflicts, including after you clear a route, Witself stops
+before contacting that address. Run `witself install RUNTIME --endpoint=` to
+remove the address. To switch from an independent pair to a saved account, use
+`witself install RUNTIME --account NAME --token-file= --endpoint=`. If the
+directory is unavailable, restore connectivity and try again. Witself needs it
+to confirm where the token belongs. For a separate server, use
+`--endpoint URL --token-file FILE` with an independent file outside
+saved-account storage.
+
+On reinstall, Witself stops using an old custom path inside the account's
+token folder and looks for the agent's standard file. If it's missing, run
+`witself token create --account NAME --agent AGENT_ID` and retry the install
+with `--endpoint=`. When changing accounts, `--endpoint=` lets Witself infer
+the new account's only agent. Supply `--agent` to choose among several.
+
+When you give `memory acceptance prepare` a `--peer-token-file`, use a file
+for the subject's current server. A pipe, socket or character device supplies
+the peer token once. The CLI reports this on stderr and keeps the previous
+peer selection for the next run. If no file was recorded, the next run
+uses the managed peer unless you supply the flag again.
+
+For a regular peer file, the private state records the server address
+alongside the file path. If the address changes or an older state lacks it,
+`verify` and resumed preparation stop before reading the peer file. Start a
+new run with `witself memory acceptance prepare --runtime RUNTIME --peer-agent NAME --peer-token-file FILE`
+using a file for the current server and a fresh state path.
+
+After a route is set or removed, the CLI prints reinstall commands for affected
+runtimes and a reminder to restart clients. Clearing an already absent route
+produces no advice.
+
+Account plan and billing commands refuse routed accounts even with `--endpoint`,
+before reading the operator token or consulting the directory. Managed `realm delete`,
 `account change-email`, `account resend-verification`, `account close`,
 `realm email-alias request`, `realm email-alias list`, `email-domain request`
 and `email-domain list` refuse routed accounts before reading the operator token,
@@ -1111,11 +1187,9 @@ refuses a routed name, and with `--id` it never replaces the token of a routed
 name: if only routed names bind that ID, it asks for `--name` before it spends
 a code. A name that gets a route while `account recover` or `account close`
 waits for an answer keeps its route and token; `account recover` then prints the
-new token and the `account adopt` command that saves it under another name. An
-integration that was installed with an explicit `--endpoint` keeps that
-endpoint: after setting a route, install it again with the route's address as
-`--endpoint`. Account-console manager
-trust uses a named account's local route without consulting the directory. The
+new token and the `account adopt` command that saves it under another name.
+
+Account-console manager trust uses a named account's local route without consulting the directory. The
 route must be a loopback HTTP origin matching the selected connection. The
 account's distinct operator credential must verify through `/v1/whoami`, and
 the account ID and route must still match at the credential read. Accounts
@@ -1533,9 +1607,12 @@ Capabilities in `coming_soon_features` print `Coming soon` for every plan that
 lists them, including their allowance rows, and `--json` carries the same array.
 
 `plan status` accepts `--account NAME` and optional `--endpoint CELL_URL`.
-Status and lifecycle mutations use the same authenticated cell billing
-capability discovery as `witself billing`; they never guess the control-plane
-credential audience. Its ordinary output distinguishes the
+Status, upgrade, downgrade, cancel and all `witself billing` commands require
+an account without a local connection route, even with `--endpoint`. They
+discover the billing address through the authenticated account cell.
+The public `plan list` command needs no account.
+
+Ordinary `plan status` output distinguishes the
 billing plan, effective-plan override, applied snapshot, pending transition,
 transcript retention, messaging, message retention, inbound-email entitlement,
 outbound-email entitlement, and email retention when those projections are
@@ -4247,8 +4324,20 @@ available when a narrower target set is wanted.
 
 Bulk install accepts common selection and connection flags (`--account`,
 `--realm`, `--agent`, `--location`, `--endpoint`, and `--token-file`) and
-applies them to every selected runtime. `--user-hooks` requests user-scoped
-hooks on every hook-capable target; `--managed-hooks` requests
+checks each selected runtime independently. Both a list and `all` require
+`--endpoint` when you supply a nonempty `--token-file`. Only runtimes already
+installed for that address are updated, including those using a matching
+route. To add a new pair, run `witself install RUNTIME --endpoint URL --token-file FILE`
+for each runtime.
+
+To clear saved pairs, run `witself install all --token-file=` or
+`witself install codex,cursor --token-file=`. With either form,
+`--endpoint URL` only selects which installations to clear. Each selected
+runtime gets its replacement connection from its account's local route or
+the directory. Omit `--endpoint` to clear pairs for every selected runtime.
+
+`--user-hooks` requests user-scoped hooks on every hook-capable target.
+`--managed-hooks` requests
 administrator-managed hooks where that capability exists and leaves other
 hook-capable targets user-scoped. Without either flag, refreshes preserve each
 installed runtime's hook mode, while new integrations retain their normal
@@ -4258,13 +4347,17 @@ supplied. Native Windows Codex uses user-scoped hooks.
 Provider-specific capture and routing flags are rejected with `all`; use an
 explicit runtime selector for those controls. `--dry-run` reports the detected
 target set, identity effects, and intended per-runtime actions without changing
-any runtime integration.
+any runtime integration. Lists and `all` check the flags each runtime would
+receive. A conflicting route, saved pair, or unsupported flag produces
+`would refuse` in the preview. With `--json`, both preview and install give
+the reason in the affected runtime's `detail` field. Preview also reports
+a known account lookup failure in that runtime's `detail`.
 
 Targets run sequentially through the same ownership and safety checks as an
 individual install. Witself continues after a per-runtime failure, retains any
 earlier successful installs, prints a final per-runtime result summary, and
-returns a nonzero status when at least one target fails. Bulk install is not a
-cross-runtime transaction.
+returns the highest exit code across all selected targets. If no installation
+matches the requested address for a new file, the command returns 1.
 
 An explicit identity applies to every target, including one that is already
 integrated. For example, `witself install all --agent scott` is a rebind request
@@ -5573,7 +5666,7 @@ Flags:
 | `--agent NAME_OR_ID` | Create an agent token. |
 | `--operator` | Create an operator token. Operator/admin only. |
 | `--name TEXT` | Token display name. |
-| `--out PATH` | Write the new token to a file instead of stdout. |
+| `--out PATH` | Write the new token to a file. A relative path can name a new file in an existing folder. For an independent connection, choose a location outside saved-account storage. |
 | `--ttl DURATION` | Token lifetime. Optional for durable agent tokens. |
 
 Target flags (not implemented):
@@ -5595,6 +5688,26 @@ witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --agent AGE
 witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --operator
 witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --operator --name "deploy bot" --ttl 24h --out ./operator.token
 ```
+
+`token create` uses the account that owns a saved `--token-file`. Otherwise
+it uses the selected account. With or without `--endpoint`, an `--out` path
+in saved account storage must belong to that account, and the server issuing
+the token must match its local route or hosted directory address. The CLI
+checks where links point even when the target file does not yet exist.
+It refuses any other account's path or a mismatched server before requesting
+a token.
+
+For a hosted account, the CLI checks an explicit `--endpoint` against the
+directory before automatically saving a new agent or named operator token.
+If the addresses differ or the lookup fails, the CLI prints the token once
+on stdout and explains why it skipped the save. An explicit `--out` inside
+saved storage still requires confirmation. To keep the token without a
+directory lookup, use `--out FILE` outside saved accounts with an independent
+input or the named account's operator credential.
+
+For a routed account, automatic saves use the route's own address. To create
+a token on another server, specify that server's `--endpoint`, an independent
+operator `--token-file` and a separate `--out` outside saved accounts.
 
 `--operator` mints another token for the authenticated operator record. It does
 not create a named additional operator yet; `--name` labels the token for later
@@ -5791,7 +5904,7 @@ Flags:
 |---|---|
 | `--read-only` | Serve without create/update/forget/delete tools (inspection-only). |
 | `--profile full\|read-only\|curator-preview\|curator-apply` | Select the exact MCP surface. Curator profiles require a token with the same authenticated access profile; preview exposes 10 curation-only tools and apply exposes 11. |
-| `--token-file PATH` | Override the installed token file, including when launching a short-lived restricted curator profile. |
+| `--token-file PATH` | Use an independent file after checking the installed binding. For a separate curator credential, use `witself token create` with the matching `--profile` and an `--out` path outside the saved-account folders. Pass that file here to use the installed connection. For full and read-only profiles, if the file belongs to a saved account, follow the printed reinstall command to clear the installed pair. Restart without the override. |
 | `--no-value-tools` | Disable implemented private-value MCP tools (`secret.reveal`, `totp.code`, `password.generate`); value-returning `reference.resolve` must join this gate when implemented. |
 | `--agent NAME_OR_ID` | Operator/admin only: bind the server to one agent principal. Agent tokens are already bound by identity. |
 

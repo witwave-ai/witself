@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -287,6 +288,47 @@ func TestAccountProvisionJournalConcurrentBeginUsesOneID(t *testing.T) {
 	}
 	if len(unique) != 1 {
 		t.Fatalf("concurrent provision ids = %#v", unique)
+	}
+}
+
+// A sign-up that stopped before its journal was removed is repeated after the
+// name got a route. Its hosted token must not join the local server's tokens.
+func TestSaveProvisionedAccountDurableRoute(t *testing.T) {
+	home := privateAccountProvisionTestHome(t)
+	t.Setenv("WITSELF_HOME", home)
+	record, _, err := BeginAccountProvisionJournal("default", testAccountProvisionFingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveAccountProvisionCredential("default", testAccountProvisionFingerprint, record.ProvisionID,
+		testProvisionAccountID, testProvisionOperatorToken); err != nil {
+		t.Fatal(err)
+	}
+	account := Account{ID: testProvisionAccountID, Email: "owner@example.com"}
+	if err := SaveProvisionedAccountDurable("default", account, testProvisionOperatorToken); err != nil {
+		t.Fatal(err)
+	}
+	path, err := TokenPath("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetRoute("default", &Route{Kind: "local", Endpoint: "http://127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
+	// On Windows SetRoute leaves config.json without the private access list
+	// that the sign-up demands, so the sign-up refuses before it sees the route.
+	want := ErrNameTaken
+	if runtime.GOOS == "windows" {
+		want = ErrAccountProvisionJournalUnsafe
+	}
+	if err := SaveProvisionedAccountDurable("default", account, testProvisionOperatorToken); !errors.Is(err, want) {
+		t.Errorf("error = %v, want %v", err, want)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Error("the hosted token was stored under a name with a route")
 	}
 }
 

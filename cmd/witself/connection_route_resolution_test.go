@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -122,6 +123,12 @@ func TestConnectionRouteDirectoryBlackhole(t *testing.T) {
 					if calls != wantCalls {
 						t.Fatalf("directory calls = %d, want %d", calls, wantCalls)
 					}
+					if mode == "local" && resolver == "domain-token-env" {
+						if err == nil || endpoint != "" || bearer != "" {
+							t.Fatal("local route supplied an address for an independent token")
+						}
+						return
+					}
 					if mode == "hosted-blocked" {
 						if !errors.Is(err, blocked) || endpoint != "" || bearer != "" {
 							t.Fatal("hosted directory failure did not fail closed")
@@ -188,12 +195,28 @@ func TestConnectionRouteExplicitPrecedence(t *testing.T) {
 					conn, err = connectAgent(context.Background(), connectionRouteAccount, "default", "worker", "", agentPath)
 					endpoint, bearer = conn.Endpoint, conn.Token
 				}
+				if resolver == "operator-missing-endpoint" || resolver == "agent-missing-endpoint" {
+					if routed {
+						if err != nil || calls != 0 || endpoint != route.Endpoint || bearer != connectionRouteAgent {
+							t.Fatal("saved file did not follow its owner's route")
+						}
+					} else if calls != 1 || err == nil || endpoint != "" || bearer != "" || !strings.Contains(err.Error(), "--account "+connectionRouteAccount) {
+						t.Fatal("saved file did not fail closed on directory failure")
+					}
+					return
+				}
 				if calls != 0 {
 					t.Fatal("explicit connection consulted the directory")
 				}
-				if resolver == "operator-missing-endpoint" || resolver == "agent-missing-endpoint" {
+				if strings.HasSuffix(resolver, "-token-file") || resolver == "domain-env" {
+					if err == nil || endpoint != "" || bearer != "" || !strings.Contains(err.Error(), "--account "+connectionRouteAccount) {
+						t.Fatal("saved file accepted with the wrong account")
+					}
+					return
+				}
+				if routed {
 					if err == nil || endpoint != "" || bearer != "" {
-						t.Fatal("explicit token file without endpoint was accepted")
+						t.Fatal("named route supplied a credential for a foreign endpoint")
 					}
 					return
 				}
@@ -296,6 +319,13 @@ func TestConnectionRoutePlanHostedAndExplicitBehavior(t *testing.T) {
 			})
 			before := requests.Load()
 			accountID, bearer, billing, err := planContext(context.Background(), connectionRouteAccount, endpoint)
+			if routed {
+				if err == nil || err.Error() != "plan and billing commands are not available on a local connection route" ||
+					accountID != "" || bearer != "" || billing != "" || calls != 0 || requests.Load() != before {
+					t.Fatal("explicit endpoint bypassed the local billing refusal")
+				}
+				return
+			}
 			if err != nil || accountID != connectionRouteID || bearer != connectionRouteOwner || billing != "https://billing.example.invalid" || calls != wantCalls || requests.Load()-before != 2 {
 				t.Fatalf("hosted or explicit plan resolution changed: %v; directory calls=%d; requests=%d", err, calls, requests.Load()-before)
 			}

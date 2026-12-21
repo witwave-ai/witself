@@ -32,6 +32,88 @@ var (
 	releaseCommitPattern  = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 )
 
+// The peer file and its destination are private CLI state. Only the
+// embedded run is needed to evaluate or publish acceptance evidence.
+type acceptanceState struct {
+	runtimeacceptance.RunState
+	PeerTokenEndpoint string `json:"peer_token_endpoint,omitempty"`
+}
+
+func checkAcceptanceStateFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode()&0o077 != 0 {
+		return fmt.Errorf("acceptance state must be a private mode-0600 regular file: %s", path)
+	}
+	return nil
+}
+
+func readAcceptanceState(path string) (acceptanceState, error) {
+	if err := checkAcceptanceStateFile(path); err != nil {
+		return acceptanceState{}, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return acceptanceState{}, err
+	}
+	defer func() { _ = file.Close() }()
+	decoder := json.NewDecoder(io.LimitReader(file, 1024*1024))
+	decoder.DisallowUnknownFields()
+	var state acceptanceState
+	if err := decoder.Decode(&state); err != nil {
+		return acceptanceState{}, fmt.Errorf("decode acceptance state: %w", err)
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			err = errors.New("multiple JSON values")
+		}
+		return acceptanceState{}, fmt.Errorf("decode acceptance state: %w", err)
+	}
+	if err := state.Validate(); err != nil {
+		return acceptanceState{}, err
+	}
+	return state, nil
+}
+
+func (state acceptanceState) write(path string) error {
+	if err := state.Validate(); err != nil {
+		return err
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	if err := checkAcceptanceStateFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".runtime-acceptance-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	encoder := json.NewEncoder(tmp)
+	encoder.SetIndent("", "  ")
+	if err = tmp.Chmod(0600); err == nil {
+		err = encoder.Encode(state)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 func memoryAcceptance(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, memoryAcceptanceUsage)
@@ -79,11 +161,11 @@ func memoryAcceptancePrepare(args []string) int {
 		return 2
 	}
 
-	var state runtimeacceptance.RunState
+	var state acceptanceState
 	resume := false
 	if strings.TrimSpace(*statePath) != "" {
 		if _, statErr := os.Lstat(*statePath); statErr == nil {
-			state, err = runtimeacceptance.ReadPrivateState(*statePath)
+			state, err = readAcceptanceState(*statePath)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "witself: read acceptance state: %v\n", err)
 				return 1
@@ -142,15 +224,37 @@ func memoryAcceptancePrepare(args []string) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	conn, self, err := acceptanceRuntimeConnection(ctx, cfg)
+	conn, self, err := acceptanceRuntimeConnection(ctx, cfg, state)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: acceptance runtime identity/token: %v\n", err)
 		return 1
 	}
-	peerConn, peerSelf, err := acceptancePeerConnection(ctx, conn, *account, *realm, *peerAgent, *peerTokenFile)
+	// A stream can authenticate this call, but a later prepare or verify
+	// must still use the previous peer selection (possibly a managed peer).
+	peerEndpoint := state.PeerTokenEndpoint
+	stream := false
+	if *peerTokenFile != "" {
+		info, err := os.Stat(*peerTokenFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "witself: acceptance peer identity/token: %v\n", err)
+			return 1
+		}
+		stream = !info.Mode().IsRegular()
+		if state.PeerTokenFile == "" {
+			peerEndpoint = conn.Endpoint
+		}
+	}
+	peerConn, peerSelf, err := acceptancePeerConnection(ctx, conn, *account, *realm, *peerAgent, *peerTokenFile, peerEndpoint)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: acceptance peer identity/token: %v\n", err)
 		return 1
+	}
+	if stream {
+		fmt.Fprintln(os.Stderr, "witself: used the peer token stream once. The saved peer selection is unchanged.")
+	}
+	addingPeerFile := !stream && state.PeerTokenFile == "" && *peerTokenFile != ""
+	if addingPeerFile {
+		state.PeerTokenFile, state.PeerTokenEndpoint = *peerTokenFile, peerEndpoint
 	}
 	if err := acceptanceSameRealm(self.Identity, peerSelf.Identity); err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
@@ -167,8 +271,16 @@ func memoryAcceptancePrepare(args []string) int {
 			fmt.Fprintln(os.Stderr, "witself: authenticated identity, peer, or Witself server build changed after preparation; start a new run")
 			return 1
 		}
+		if addingPeerFile {
+			// Persist the pair only after both identities and the build match,
+			// even when there are no fixtures left to prepare.
+			if err := state.write(*statePath); err != nil {
+				fmt.Fprintf(os.Stderr, "witself: save acceptance peer file: %v\n", err)
+				return 1
+			}
+		}
 		if state.Phase == runtimeacceptance.PhaseReady {
-			return printAcceptancePrepared(state, *statePath, *jsonOut)
+			return printAcceptancePrepared(state.RunState, *statePath, *jsonOut)
 		}
 	} else {
 		if self.MemoryCheckpoint != nil && self.MemoryCheckpoint.Pending {
@@ -206,10 +318,10 @@ func memoryAcceptancePrepare(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: generate acceptance run id: %v\n", err)
 			return 1
 		}
-		state, err = runtimeacceptance.NewState(
+		state.RunState, err = runtimeacceptance.NewState(
 			runID, runtimeName, currentVersion, cfg.RuntimeVersion, build,
 			acceptanceIdentity(self.Identity), acceptanceIdentity(peerSelf.Identity),
-			*account, strings.TrimSpace(*peerTokenFile), len(reasons) == 0, reasons, baselineIDs, time.Now().UTC(),
+			*account, state.PeerTokenFile, len(reasons) == 0, reasons, baselineIDs, time.Now().UTC(),
 		)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "witself: create acceptance state: %v\n", err)
@@ -222,7 +334,7 @@ func memoryAcceptancePrepare(args []string) int {
 				return 1
 			}
 		}
-		if err := runtimeacceptance.WritePrivateState(*statePath, state); err != nil {
+		if err := state.write(*statePath); err != nil {
 			fmt.Fprintf(os.Stderr, "witself: write initial acceptance state: %v\n", err)
 			return 1
 		}
@@ -238,11 +350,11 @@ func memoryAcceptancePrepare(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: preparation is resumable with --state %s\n", *statePath)
 		return 1
 	}
-	return printAcceptancePrepared(state, *statePath, *jsonOut)
+	return printAcceptancePrepared(state.RunState, *statePath, *jsonOut)
 }
 
-func prepareAcceptanceFixtures(ctx context.Context, statePath string, state *runtimeacceptance.RunState, conn, peerConn agentConnection) error {
-	write := func() error { return runtimeacceptance.WritePrivateState(statePath, *state) }
+func prepareAcceptanceFixtures(ctx context.Context, statePath string, state *acceptanceState, conn, peerConn agentConnection) error {
+	write := func() error { return state.write(statePath) }
 	if state.Fixtures.BaselineMemoryID == "" {
 		result, err := client.CaptureMemory(ctx, conn.Endpoint, conn.Token, client.CaptureMemoryInput{
 			Content: "Acceptance run " + state.RunID + " has one already-complete baseline note; it requires no semantic curation change.",
@@ -294,7 +406,7 @@ func prepareAcceptanceFixtures(ctx context.Context, statePath string, state *run
 		}
 	}
 	if state.Fixtures.CurationRequestID == "" {
-		result, err := client.RequestMemoryCuration(ctx, conn.Endpoint, conn.Token, acceptanceCurationRequestInput(*state))
+		result, err := client.RequestMemoryCuration(ctx, conn.Endpoint, conn.Token, acceptanceCurationRequestInput(state.RunState))
 		if err != nil {
 			return fmt.Errorf("curation request: %w", err)
 		}
@@ -346,7 +458,7 @@ func memoryAcceptancePrompts(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: witself memory acceptance prompts --state FILE [--stage STAGE] [--json]")
 		return 2
 	}
-	state, err := runtimeacceptance.ReadPrivateState(*statePath)
+	state, err := readAcceptanceState(*statePath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: read acceptance state: %v\n", err)
 		return 1
@@ -386,7 +498,7 @@ func memoryAcceptanceVerify(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: witself memory acceptance verify --state FILE [--out EVIDENCE.json] [--wait DURATION]")
 		return 2
 	}
-	state, err := runtimeacceptance.ReadPrivateState(*statePath)
+	state, err := readAcceptanceState(*statePath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: read acceptance state: %v\n", err)
 		return 1
@@ -403,7 +515,7 @@ func memoryAcceptanceVerify(args []string) int {
 		if err == nil && (evidence.Status == "pass" || evidence.Status == "pass_rehearsal") {
 			break
 		}
-		if time.Now().After(deadline) || *wait == 0 {
+		if errors.Is(err, errAcceptancePeerEndpoint) || time.Now().After(deadline) || *wait == 0 {
 			break
 		}
 		time.Sleep(time.Second)
@@ -444,18 +556,18 @@ func writeAcceptanceEvidence(path string, raw []byte) error {
 	return writeFileAtomic(path, raw, 0o600)
 }
 
-func collectAcceptanceEvidence(ctx context.Context, state runtimeacceptance.RunState) (runtimeacceptance.Evidence, error) {
+func collectAcceptanceEvidence(ctx context.Context, state acceptanceState) (runtimeacceptance.Evidence, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cfg, currentVersion, hooksCurrent, instructionsCurrent, err := acceptanceIntegrationPreflight(state.Runtime)
 	if err != nil {
 		return runtimeacceptance.Evidence{}, err
 	}
-	conn, self, err := acceptanceRuntimeConnection(ctx, cfg)
+	conn, self, err := acceptanceRuntimeConnection(ctx, cfg, state)
 	if err != nil {
 		return runtimeacceptance.Evidence{}, err
 	}
-	peerConn, peerSelf, err := acceptancePeerConnection(ctx, conn, state.AccountName, state.RealmName, state.PeerAgentName, state.PeerTokenFile)
+	peerConn, peerSelf, err := acceptancePeerConnection(ctx, conn, state.AccountName, state.RealmName, state.PeerAgentName, state.PeerTokenFile, state.PeerTokenEndpoint)
 	if err != nil {
 		return runtimeacceptance.Evidence{}, err
 	}
@@ -463,7 +575,7 @@ func collectAcceptanceEvidence(ctx context.Context, state runtimeacceptance.RunS
 	if err != nil {
 		return runtimeacceptance.Evidence{}, err
 	}
-	transcripts, err := collectAcceptanceTranscripts(ctx, conn, state)
+	transcripts, err := collectAcceptanceTranscripts(ctx, conn, state.RunState)
 	if err != nil {
 		return runtimeacceptance.Evidence{}, err
 	}
@@ -555,7 +667,7 @@ func collectAcceptanceEvidence(ctx context.Context, state runtimeacceptance.RunS
 	if hydrationErr != nil {
 		hydration = nil
 	}
-	return runtimeacceptance.Evaluate(state, runtimeacceptance.VerificationInput{
+	return runtimeacceptance.Evaluate(state.RunState, runtimeacceptance.VerificationInput{
 		VerifiedAt: verifiedAt, Backend: backend, Transcripts: transcripts, Hydration: hydration,
 	})
 }
@@ -648,9 +760,23 @@ func acceptanceInstructionsCurrent(runtimeName string) (bool, error) {
 	return runtimeMemoryRoutingCurrentAt(runtimeName, "")
 }
 
-func acceptanceRuntimeConnection(ctx context.Context, cfg transcriptcapture.Config) (agentConnection, client.SelfDigest, error) {
-	conn, err := connectAgent(ctx, cfg.Account, cfg.Realm, cfg.AgentName, cfg.Endpoint, cfg.TokenFile)
+var errAcceptancePeerEndpoint = errors.New("peer token file has no matching prepared endpoint. Run `witself memory acceptance prepare --runtime RUNTIME --peer-agent NAME --peer-token-file FILE` again with a new state and a file for the current server")
+
+func checkAcceptancePeerEndpoint(file, prepared, current string) error {
+	if file != "" && (prepared == "" || !sameEndpoint(prepared, current)) {
+		return errAcceptancePeerEndpoint
+	}
+	return nil
+}
+
+func acceptanceRuntimeConnection(ctx context.Context, cfg transcriptcapture.Config, state acceptanceState) (agentConnection, client.SelfDigest, error) {
+	cfg.Agent = cfg.AgentName
+	conn, err := connectInstalledAgent(ctx, cfg, nil)
 	if err != nil {
+		return agentConnection{}, client.SelfDigest{}, err
+	}
+	// Stop a stale run before contacting even the subject's new server.
+	if err := checkAcceptancePeerEndpoint(state.PeerTokenFile, state.PeerTokenEndpoint, conn.Endpoint); err != nil {
 		return agentConnection{}, client.SelfDigest{}, err
 	}
 	self, err := client.GetSelf(ctx, conn.Endpoint, conn.Token, client.SelfOptions{
@@ -663,13 +789,24 @@ func acceptanceRuntimeConnection(ctx context.Context, cfg transcriptcapture.Conf
 		self.Identity.RealmName != cfg.Realm || self.Identity.AgentName != cfg.AgentName {
 		return agentConnection{}, client.SelfDigest{}, errors.New("authenticated identity does not match the installed runtime binding; reinstall with the intended token")
 	}
+	conn.AccountID = self.Identity.AccountID
 	return conn, self, nil
 }
 
-func acceptancePeerConnection(ctx context.Context, subject agentConnection, account, realm, peerAgent, peerTokenFile string) (agentConnection, client.SelfDigest, error) {
-	conn, err := connectAgent(ctx, account, realm, peerAgent, subject.Endpoint, peerTokenFile)
+func acceptancePeerConnection(ctx context.Context, subject agentConnection, account, realm, peerAgent, peerTokenFile, preparedEndpoint string) (agentConnection, client.SelfDigest, error) {
+	if err := checkAcceptancePeerEndpoint(peerTokenFile, preparedEndpoint, subject.Endpoint); err != nil {
+		return agentConnection{}, client.SelfDigest{}, err
+	}
+	endpoint := subject.Endpoint
+	if peerTokenFile == "" {
+		endpoint = "" // the peer's token is read by name, so its account names the server
+	}
+	conn, err := connectAgent(ctx, account, realm, peerAgent, endpoint, peerTokenFile)
 	if err != nil {
 		return agentConnection{}, client.SelfDigest{}, err
+	}
+	if peerTokenFile == "" && (conn.AccountID != subject.AccountID || !sameEndpoint(conn.Endpoint, subject.Endpoint)) {
+		return agentConnection{}, client.SelfDigest{}, errors.New("the stored peer token belongs to another server or account than this integration; use --peer-token-file")
 	}
 	self, err := client.GetSelf(ctx, conn.Endpoint, conn.Token, client.SelfOptions{})
 	if err != nil {

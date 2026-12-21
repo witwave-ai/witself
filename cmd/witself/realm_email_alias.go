@@ -29,10 +29,23 @@ func realmEmailAliasCmd(args []string) int {
 	}
 }
 
+// A raw account ID and control-plane URL cannot establish where a saved
+// credential belongs. Leave that decision to the named-account path.
+func checkControlPlaneTokenFile(path, idFlag string) error {
+	owner, err := savedTokenOwner(path)
+	if err != nil || owner == "" {
+		return err
+	}
+	return fmt.Errorf("this token file belongs to a saved account. For a hosted account, replace %s and --token-file with --account %s. Check the account with witself account status --account %s", idFlag, owner, owner)
+}
+
 func resolveControlPlaneAccountOperator(
 	accountName, accountID, tokenFile string,
 ) (string, string, error) {
 	if strings.TrimSpace(tokenFile) != "" {
+		if err := checkControlPlaneTokenFile(tokenFile, "--account-id"); err != nil {
+			return "", "", err
+		}
 		if strings.TrimSpace(accountID) == "" {
 			return "", "", fmt.Errorf("--token-file requires --account-id")
 		}

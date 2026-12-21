@@ -856,7 +856,6 @@ func TestInstallAllContinuesAfterFailureAndForwardsCommonFlags(t *testing.T) {
 		"--agent", "scott",
 		"--location", "home",
 		"--endpoint", "https://witself.example",
-		"--token-file", "/tmp/witself-token",
 	}
 	stdout, _, code := captureIntegrationsCLI(t, func() int {
 		return installAllCmd(commonFlags)

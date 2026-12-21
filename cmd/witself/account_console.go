@@ -66,9 +66,12 @@ func resolveAccountConsoleManager(ctx context.Context, conn agentConnection, ide
 	if err != nil || resolved != name || account.ID != metadata.ID || bearer == conn.Token {
 		return nil
 	}
-	// Compare the credential read with the first metadata read. Never bind a
-	// stale local route, and never perform a third configuration read.
+	// Compare the credential read with the first metadata read, and look once
+	// more: the token may have been stored after that read for another server.
 	if (metadata.Route == nil) != (account.Route == nil) || (metadata.Route != nil && *metadata.Route != *account.Route) {
+		return nil
+	}
+	if checkConnectionBinding(name, metadata, errConnectionChanged) != nil {
 		return nil
 	}
 	principal, err := client.VerifyAccountConsoleManager(ctx, trusted, bearer, identity.AccountID)

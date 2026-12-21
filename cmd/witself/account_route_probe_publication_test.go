@@ -130,7 +130,7 @@ func TestAccountRouteProbePublication(t *testing.T) {
 				}
 				return
 			}
-			if code != 0 || stdout != "connection route set\n" || stderr != "" {
+			if code != 0 || stdout != "connection route set\n" || stderr != routeRestartNote {
 				t.Fatal("route set did not return the expected success")
 			}
 			wantAccount := oldAccount

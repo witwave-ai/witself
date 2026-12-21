@@ -1735,7 +1735,7 @@
       "gates": {
         "behavior": {
           "state": "pass",
-          "summary": "Operator, agent and domain resolution bypass the directory for local routes. Hooks adopt each event; MCP snapshots the startup route and retains identity verification.",
+          "summary": "Operator, agent and domain connections recheck the route and account ID after reading credentials. Hooks reload each event. MCP refuses changes to the startup route or account ID and still verifies identity.",
           "evidence": [
             "cmd/witself/integration.go",
             "cmd/witself/main.go",
@@ -1744,7 +1744,7 @@
         },
         "entitlement_policy": {
           "state": "pass",
-          "summary": "Plan and billing refuse routed accounts without an explicit endpoint. Console management verifies a distinct operator at the matching local route origin and refuses stale routes. Explicit endpoint/token-file consoles remain agent-only; no hosted entitlements are granted.",
+          "summary": "Account plan and billing commands refuse routed accounts even with an explicit endpoint. Console management verifies a distinct operator at the matching local route origin and refuses stale routes. Explicit endpoint/token-file consoles remain agent-only; no hosted entitlements are granted.",
           "evidence": [
             "cmd/witself/account_console.go",
             "cmd/witself/account_console_route_test.go",
@@ -1762,7 +1762,7 @@
         },
         "observability": {
           "state": "pass",
-          "summary": "Route show exposes only the kind and endpoint; validation and probe errors omit supplied values and response bodies.",
+          "summary": "Route show exposes only the kind and endpoint. Set and clear name affected integrations and advise restarting clients. Validation and probe errors omit supplied values and response bodies.",
           "evidence": [
             "cmd/witself/account_route.go",
             "cmd/witself/account_route_test.go"
@@ -1770,7 +1770,7 @@
         },
         "recovery": {
           "state": "pass",
-          "summary": "Same-directory temporary writes and rename preserve valid config through interruption and concurrent reads. Clear restores directory routing; MCP restart is required.",
+          "summary": "Same-directory temporary writes and rename preserve valid config through interruption and concurrent reads. Clear restores directory routing. Reinstall drops saved connection settings for a different account and skips an endpoint that conflicts with a local route unless paired with a token file.",
           "evidence": [
             "docs/cli-command-surface.md",
             "internal/local/local.go"

@@ -38,7 +38,7 @@ func TestAccountRouteCLISetShowClear(t *testing.T) {
 	}))
 	defer srv.Close()
 	_, stderr, code := capturePlanCLI(t, func() int { return accountCmd([]string{"route", "set", "--local-endpoint", srv.URL, "local-test"}) })
-	if code != 0 || stderr != "" || requests != 1 {
+	if code != 0 || stderr != routeRestartNote || requests != 1 {
 		t.Fatalf("set code=%d stderr=%q requests=%d", code, stderr, requests)
 	}
 	cfg, err := local.Load()
@@ -55,7 +55,7 @@ func TestAccountRouteCLISetShowClear(t *testing.T) {
 	}
 	_, stderr, code = capturePlanCLI(t, func() int { return accountCmd([]string{"route", "clear", "local-test"}) })
 	after, err := os.ReadFile(p)
-	if code != 0 || stderr != "" || err != nil || !bytes.Equal(before, after) {
+	if code != 0 || stderr != routeRestartNote || err != nil || !bytes.Equal(before, after) {
 		t.Fatal("clear did not restore the route-free config bytes")
 	}
 	stdout, _, code = capturePlanCLI(t, func() int { return accountCmd([]string{"route", "show", "local-test"}) })

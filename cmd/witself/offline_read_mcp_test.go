@@ -620,12 +620,10 @@ func TestOfflineReadMCPIdentityAndReopen(t *testing.T) {
 	t.Run("route-snapshot", func(t *testing.T) {
 		offlineReadMCPRoute(t, cfg, second.server.URL)
 		beforeFirst, beforeSecond := first.eventCount(), second.eventCount()
-		// Avoid the ordinary helper here so R1 raises at the snapshot-specific assertion.
-		offlineReadMCPCall(t, running, "witself.transcript.list", map[string]any{"limit": 1}, nil)
-		if first.eventCount() != beforeFirst+2 || second.eventCount() != beforeSecond {
-			t.Fatal("existing ordinary session did not retain its first route")
+		offlineReadMCPRefusal(t, running, "witself.transcript.list", map[string]any{"limit": 1})
+		if first.eventCount() != beforeFirst || second.eventCount() != beforeSecond {
+			t.Fatal("running session sent a request after the route changed")
 		}
-		first.readCorpus(t, running)
 		reopened := offlineReadMCPOpen(t, saved, mcpProfileFull)
 		beforeReopenedFirst := first.eventCount()
 		second.readCorpus(t, reopened)

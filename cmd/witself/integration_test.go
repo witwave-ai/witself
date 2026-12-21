@@ -485,11 +485,15 @@ func TestCommaSeparatedInstallConfiguresEveryRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if code := installCmd([]string{
-		"claude,codex,grok,cursor", "--account", "default", "--realm", "default", "--agent", "scott",
+	flags := []string{
+		"--account", "default", "--realm", "default", "--agent", "scott",
 		"--location", "home", "--capture", "raw", "--endpoint", srv.URL, "--token-file", tokenPath,
-	}); code != 0 {
-		t.Fatalf("install code = %d", code)
+	}
+	// A shared file can only update installations already at this address.
+	for _, target := range []string{"claude", "codex", "grok", "cursor", "claude,codex,grok,cursor"} {
+		if code := installCmd(append([]string{target}, flags...)); code != 0 {
+			t.Fatalf("install %s code = %d", target, code)
+		}
 	}
 
 	for _, tc := range []struct {

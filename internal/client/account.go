@@ -385,6 +385,8 @@ func SetPlacementPolicy(ctx context.Context, endpoint, token string, policy plac
 // only a "still pending" answer sends. Refusals ("account is already
 // active", dead token) surface verbatim. Returns the address written to.
 func ResendVerification(ctx context.Context, controlPlane, accountID, operatorToken string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
 	url := strings.TrimRight(controlPlane, "/") + "/v1/accounts/" + accountID + ":resend-verification"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 	if err != nil {
@@ -392,11 +394,16 @@ func ResendVerification(ctx context.Context, controlPlane, accountID, operatorTo
 	}
 	req.Header.Set("Authorization", "Bearer "+operatorToken)
 
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	// Like BootstrapLogin, inspect the first response before Client.Do can
+	// parse or quote an untrusted Location.
+	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
 		return "", fmt.Errorf("connect to %s: %w", controlPlane, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if err := credentialRedirectError(resp); err != nil {
+		return "", err
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", responseError(resp, "resend failed: "+resp.Status)
 	}

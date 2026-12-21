@@ -294,12 +294,21 @@ func authLogin(args []string) int {
 		return 2
 	}
 
-	raw, err := os.ReadFile(*tokenFile)
+	owner, err := savedTokenOwner(*tokenFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
-	res, err := client.BootstrapLogin(context.Background(), *endpoint, strings.TrimSpace(string(raw)))
+	if owner != "" {
+		fmt.Fprintf(os.Stderr, "witself: --bootstrap-token-file belongs to --account %s. Use a separate bootstrap file outside saved accounts with witself auth login --endpoint URL --bootstrap-token-file FILE\n", owner)
+		return 1
+	}
+	bootstrap, err := readToken(*tokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
+	res, err := client.BootstrapLogin(context.Background(), *endpoint, bootstrap)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
@@ -318,37 +327,219 @@ func authLogin(args []string) int {
 	return 0
 }
 
-// connect resolves how to reach a cell as an operator. Explicit
-// --endpoint/--token-file always wins (the self-hosted path). Otherwise a
-// named local account (--account, WITSELF_ACCOUNT, or "default") supplies the
-// operator token and, when set, its local connection route. Hosted accounts
-// still ask the control plane directory fresh on every connection.
+var (
+	errConnectionChanged = errors.New("the local account changed while the command started; run it again")
+	errInstalledEndpoint = errors.New("the account or its connection route changed after this integration was installed; install it again with --endpoint= and restart the client")
+	errMCPRouteChanged   = errors.New("the account's connection route changed after this client started; restart the client")
+)
+
+// Only the ID and route determine which server owns a named credential.
+func sameConnection(a, b local.Account) bool {
+	return a.ID == b.ID && (a.Route == b.Route || (a.Route != nil && b.Route != nil && *a.Route == *b.Route))
+}
+
+// Check again after the token read, before directory lookup or any request.
+func checkConnectionBinding(name string, before local.Account, changed error) error {
+	_, after, err := local.ResolveAccount(name)
+	if err != nil {
+		return err
+	}
+	if !sameConnection(before, after) {
+		return changed
+	}
+	return nil
+}
+
+// Keep the source names alongside the selected inputs so a refusal can name
+// the environment overrides without displaying their contents.
+type connectionSelection struct {
+	name                   string
+	requested              string
+	managedFile            bool
+	acct                   local.Account
+	lookupErr              error
+	endpoint, file, inline string
+	fromEnv                []string
+}
+
+func selectConnection(accountName, endpoint, tokenFile string) connectionSelection {
+	c := connectionSelection{requested: accountName, endpoint: endpoint, file: tokenFile}
+	if c.requested == "" {
+		c.requested = strings.TrimSpace(os.Getenv("WITSELF_ACCOUNT"))
+		if c.requested != "" {
+			c.fromEnv = append(c.fromEnv, "account from WITSELF_ACCOUNT")
+		}
+	}
+	c.name, c.acct, c.lookupErr = local.ResolveAccount(c.requested)
+	// Without a state directory there can be no local credential to
+	// override. Allow an unattended, self-contained pair in that case only.
+	if c.lookupErr != nil && endpoint == "" && tokenFile == "" {
+		if _, err := local.Home(); err != nil {
+			ep := strings.TrimSpace(os.Getenv("WITSELF_ENDPOINT"))
+			file := strings.TrimSpace(os.Getenv("WITSELF_TOKEN_FILE"))
+			if ep != "" && file != "" {
+				c.endpoint, c.file = ep, file
+			}
+		}
+	}
+	return c
+}
+
+func (c *connectionSelection) environmentDefaults() {
+	if c.endpoint == "" {
+		if c.endpoint = strings.TrimSpace(os.Getenv("WITSELF_ENDPOINT")); c.endpoint != "" {
+			c.fromEnv = append(c.fromEnv, "endpoint from WITSELF_ENDPOINT")
+		}
+	}
+	if c.file == "" {
+		if c.file = strings.TrimSpace(os.Getenv("WITSELF_TOKEN_FILE")); c.file != "" {
+			c.fromEnv = append(c.fromEnv, "token file from WITSELF_TOKEN_FILE")
+		} else if c.inline = strings.TrimSpace(os.Getenv("WITSELF_TOKEN")); c.inline != "" {
+			c.fromEnv = append(c.fromEnv, "token from WITSELF_TOKEN")
+		}
+	}
+}
+
+func (c connectionSelection) sources() string {
+	if len(c.fromEnv) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(c.fromEnv, ", ") + ")"
+}
+
+func (c connectionSelection) foreignEndpoint() bool {
+	return c.acct.Route != nil && c.endpoint != "" && !sameEndpoint(c.acct.Route.Endpoint, c.endpoint)
+}
+
+// An explicit file in account storage selects its owner, even when the
+// default account points elsewhere. Never use a caller's address as evidence
+// of where a hosted account lives.
+func (c *connectionSelection) checkRoute() error {
+	owner, err := savedTokenOwner(c.file)
+	if err != nil {
+		return err
+	}
+	if owner != "" {
+		c.managedFile = true
+		if c.requested != "" && c.requested != owner {
+			return fmt.Errorf("this token file belongs to --account %s. Use that account or select another file%s", owner, c.sources())
+		}
+		if owner != c.name {
+			c.name = owner
+			_, c.acct, c.lookupErr = local.ResolveAccount(owner)
+			if c.lookupErr != nil {
+				return c.fileError(c.lookupErr)
+			}
+		}
+		return nil
+	}
+	if c.acct.Route == nil {
+		return nil
+	}
+	if c.endpoint == "" && (c.file != "" || c.inline != "") {
+		return fmt.Errorf("give --endpoint for that token%s", c.sources())
+	}
+	if !c.foreignEndpoint() || c.inline != "" || c.file != "" {
+		return nil
+	}
+	return fmt.Errorf("account %s is routed to %s; drop --endpoint (or WITSELF_ENDPOINT), or give a token file for that server%s", c.name, c.acct.Route.Endpoint, c.sources())
+}
+
+func (c connectionSelection) fileError(err error) error {
+	if c.managedFile {
+		return fmt.Errorf("token file for --account %s%s: %w", c.name, c.sources(), err)
+	}
+	if len(c.fromEnv) != 0 {
+		return fmt.Errorf("%w%s", err, c.sources())
+	}
+	return err
+}
+
+// The file itself supplies the credential, even when the owner has no
+// operator token. Verify the binding again before using the directory.
+func (c connectionSelection) resolveManagedFile(ctx context.Context) (string, string, error) {
+	tok, err := readToken(c.file)
+	if err != nil {
+		return "", "", c.fileError(err)
+	}
+	if tok == "" {
+		return "", "", c.fileError(errors.New("token file is empty"))
+	}
+	if err := checkConnectionBinding(c.name, c.acct, errConnectionChanged); err != nil {
+		return "", "", c.fileError(err)
+	}
+	address, err := accountDestination(ctx, c.name, c.acct, connectionLocate)
+	if err != nil {
+		return "", "", c.fileError(err)
+	}
+	if c.endpoint != "" && !sameEndpoint(address, c.endpoint) {
+		return "", "", fmt.Errorf("this token file belongs to --account %s at %s. Drop the address with --endpoint= or use an independent file for that server%s", c.name, address, c.sources())
+	}
+	return address, tok, nil
+}
+
+// Operator commands never override an account's credentials from the environment.
 func connect(ctx context.Context, accountName, endpoint, tokenFile string) (string, string, error) {
-	if tokenFile != "" {
-		if endpoint == "" {
+	c := selectConnection(accountName, endpoint, tokenFile)
+	return c.resolve(ctx, false)
+}
+
+func (c connectionSelection) resolve(ctx context.Context, domain bool) (string, string, error) {
+	if err := c.checkRoute(); err != nil {
+		return "", "", err
+	}
+	return c.resolveChecked(ctx, domain)
+}
+
+// The caller has run checkRoute, which may have selected a saved file's owner.
+func (c connectionSelection) resolveChecked(ctx context.Context, domain bool) (string, string, error) {
+	if c.managedFile {
+		return c.resolveManagedFile(ctx)
+	}
+	tok := c.inline
+	if c.file != "" {
+		if !domain && c.endpoint == "" {
 			return "", "", fmt.Errorf("--token-file needs --endpoint (or drop both to use a local account name)")
 		}
-		tok, err := readToken(tokenFile)
+		var err error
+		tok, err = readToken(c.file)
 		if err != nil {
-			return "", "", err
+			return "", "", c.fileError(err)
 		}
-		return endpoint, tok, nil
+		if tok == "" {
+			return "", "", c.fileError(errors.New("token file is empty"))
+		}
 	}
-	name, acct, tok, err := local.Resolve(accountName)
+	if tok != "" && c.endpoint != "" {
+		return c.endpoint, tok, nil
+	}
+	if c.lookupErr != nil {
+		if tok != "" {
+			return "", "", fmt.Errorf("an agent token without --endpoint needs a local account for routing: %w", c.lookupErr)
+		}
+		return "", "", c.lookupErr
+	}
+	_, binding, operator, err := local.Resolve(c.name)
 	if err != nil {
 		return "", "", err
 	}
-	if endpoint != "" { // explicit endpoint, named account's token
-		return endpoint, tok, nil
+	if !sameConnection(binding, c.acct) {
+		return "", "", errConnectionChanged
 	}
-	if acct.Route != nil {
-		return acct.Route.Endpoint, tok, nil
+	if err := checkConnectionBinding(c.name, c.acct, errConnectionChanged); err != nil {
+		return "", "", err
 	}
-	_, cellEndpoint, err := connectionLocate(ctx, defaultControlPlane, acct.ID)
+	if tok == "" {
+		tok = operator
+	}
+	if c.endpoint != "" {
+		return c.endpoint, tok, nil
+	}
+	address, err := accountDestination(ctx, c.name, c.acct, connectionLocate)
 	if err != nil {
-		return "", "", fmt.Errorf("locate account %q (%s): %w", name, acct.ID, err)
+		return "", "", err
 	}
-	return cellEndpoint, tok, nil
+	return address, tok, nil
 }
 
 var errLocalRoute = errors.New("this command is not available on a local connection route")
@@ -386,6 +577,22 @@ type accountLocator func(context.Context, string, string) (string, string, error
 // its own resolver and must still establish directory authority independently.
 var connectionLocate accountLocator = client.LookupAccount
 
+// Only a local route or the directory can confirm the destination of an
+// account credential. Neither lookup needs the credential itself.
+func accountDestination(ctx context.Context, name string, acct local.Account, locate accountLocator) (string, error) {
+	if acct.Route != nil {
+		return acct.Route.Endpoint, nil
+	}
+	_, address, err := locate(ctx, defaultControlPlane, acct.ID)
+	if err != nil {
+		return "", fmt.Errorf("locate account %q (%s): %w. The directory is needed to confirm where this token belongs. Check the connection and run again, or use --endpoint URL --token-file FILE with an independent file outside saved-account storage", name, acct.ID, err)
+	}
+	if err := checkConnectionBinding(name, acct, errConnectionChanged); err != nil {
+		return "", err
+	}
+	return address, nil
+}
+
 type agentConnection struct {
 	Endpoint    string
 	Token       string
@@ -399,21 +606,36 @@ type agentConnection struct {
 // The selector chooses local credential material only; the server derives the
 // authenticated identity from that token and selfShow verifies the result.
 func connectAgent(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string) (agentConnection, error) {
-	return connectAgentWithLocator(ctx, accountName, realmName, agentName, endpoint, tokenFile, connectionLocate)
+	c := selectConnection(accountName, endpoint, tokenFile)
+	if err := c.checkRoute(); err != nil {
+		return agentConnection{}, err
+	}
+	if c.managedFile {
+		ep, tok, err := c.resolveManagedFile(ctx)
+		if err != nil {
+			return agentConnection{}, err
+		}
+		realmName, agentName = agentSelectors(realmName, agentName)
+		return agentConnection{
+			Endpoint: ep, Token: tok, AccountName: c.name, AccountID: c.acct.ID,
+			RealmName: realmName, AgentName: agentName,
+		}, nil
+	}
+	conn, err := connectAgentWithLocator(ctx, accountName, realmName, agentName, c.endpoint, c.file, connectionLocate)
+	if err == nil && c.file == "" && endpoint != "" {
+		err = checkConnectionBinding(conn.AccountName, c.acct, errConnectionChanged)
+	}
+	if err != nil {
+		return agentConnection{}, err
+	}
+	return conn, nil
 }
 
 func connectAgentWithLocator(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string, locate accountLocator) (agentConnection, error) {
-	return connectAgentWithRoute(ctx, accountName, realmName, agentName, endpoint, tokenFile, locate, nil, false)
+	return connectAgentWithRoute(ctx, accountName, realmName, agentName, endpoint, tokenFile, locate, nil)
 }
 
-// connectAgentWithRouteSnapshot keeps MCP's startup route selection fixed. A
-// nil route snapshot keeps hosted directory resolution even if a route is set
-// while that MCP process is running.
-func connectAgentWithRouteSnapshot(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string, locate accountLocator, route *local.Route) (agentConnection, error) {
-	return connectAgentWithRoute(ctx, accountName, realmName, agentName, endpoint, tokenFile, locate, route, true)
-}
-
-func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string, locate accountLocator, route *local.Route, snapshot bool) (agentConnection, error) {
+func agentSelectors(realmName, agentName string) (string, string) {
 	realmName = strings.TrimSpace(realmName)
 	if realmName == "" {
 		realmName = strings.TrimSpace(os.Getenv("WITSELF_REALM"))
@@ -425,6 +647,11 @@ func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentNam
 	if agentName == "" {
 		agentName = strings.TrimSpace(os.Getenv("WITSELF_AGENT"))
 	}
+	return realmName, agentName
+}
+
+func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string, locate accountLocator, snapshot *local.Account) (agentConnection, error) {
+	realmName, agentName = agentSelectors(realmName, agentName)
 
 	if tokenFile != "" {
 		if endpoint == "" {
@@ -444,21 +671,24 @@ func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentNam
 	if err != nil {
 		return agentConnection{}, err
 	}
+	changed := errConnectionChanged
+	if snapshot != nil {
+		if !sameConnection(*snapshot, acct) {
+			return agentConnection{}, errMCPRouteChanged
+		}
+		changed = errMCPRouteChanged
+	}
 	tok, _, err := local.ReadAgentToken(name, realmName, agentName)
 	if err != nil {
 		return agentConnection{}, err
 	}
+	if err := checkConnectionBinding(name, acct, changed); err != nil {
+		return agentConnection{}, err
+	}
 	if endpoint == "" {
-		if !snapshot {
-			route = acct.Route
-		}
-		if route != nil {
-			endpoint = route.Endpoint
-		} else {
-			_, endpoint, err = locate(ctx, defaultControlPlane, acct.ID)
-			if err != nil {
-				return agentConnection{}, fmt.Errorf("locate account %q (%s): %w", name, acct.ID, err)
-			}
+		endpoint, err = accountDestination(ctx, name, acct, locate)
+		if err != nil {
+			return agentConnection{}, err
 		}
 	}
 	return agentConnection{
@@ -1012,6 +1242,53 @@ func tokenCmd(args []string) int {
 	}
 }
 
+func tokenOutputError(owner string) error {
+	return fmt.Errorf("--out belongs to --account %s. Rerun witself token create with --out FILE outside saved accounts", owner)
+}
+
+// Reject cross-account output before reading the credential or consulting
+// the directory. Keep the effective selection for both resolution and saving.
+func (c *connectionSelection) checkTokenCreate(out string) (string, error) {
+	var owner string
+	if out != "-" {
+		var err error
+		owner, err = tokenOutputOwner(out)
+		if err != nil {
+			return "", err
+		}
+	}
+	routeErr := c.checkRoute()
+	if owner != "" && (owner != c.name || c.lookupErr != nil || c.foreignEndpoint()) {
+		return "", tokenOutputError(owner)
+	}
+	if c.foreignEndpoint() && !c.managedFile && (c.file == "" || out == "") {
+		return "", fmt.Errorf("this account is routed to %s; to create a token on another server, use --token-file and --out%s", c.acct.Route.Endpoint, c.sources())
+	}
+	return owner, routeErr
+}
+
+// A link or an account binding can change while the issuer answers.
+// Fail through the same one-time stdout fallback as other write errors.
+func (c connectionSelection) checkTokenWrite(out, owner string) error {
+	if out != "" {
+		current, err := tokenOutputOwner(out)
+		if err != nil {
+			return err
+		}
+		if current != owner {
+			return errors.New("the output path changed while creating the token")
+		}
+		if owner == "" {
+			return nil
+		}
+	}
+	return checkConnectionBinding(c.name, c.acct, errConnectionChanged)
+}
+
+func reportSkippedTokenSave(account, reason string) {
+	fmt.Fprintf(os.Stderr, "witself: token was not saved in --account %s because %s. Use --out FILE outside saved accounts to keep it.\n", account, reason)
+}
+
 func tokenCreate(args []string) int {
 	fs := flag.NewFlagSet("token create", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -1054,25 +1331,59 @@ func tokenCreate(args []string) int {
 		return 2
 	}
 	ctx := context.Background()
-	// Resolve the local account early so automatically managed operator and
-	// agent credentials can use its canonical local name and verify its id.
-	managedAccount := ""
-	managedAccountID := ""
-	if *tokenFile == "" {
-		if n, acct, _, err := local.Resolve(*account); err == nil {
-			managedAccount = n
-			managedAccountID = acct.ID
-		}
-	}
-	ep, op, err := connect(ctx, *account, *endpoint, *tokenFile)
+	c := selectConnection(*account, *endpoint, *tokenFile)
+	outputOwner, err := c.checkTokenCreate(*out)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
+	// For a saved input and output, resolve the file at its own server.
+	// Compare the supplied address below so a mismatch names --out.
+	if c.managedFile && outputOwner != "" {
+		c.endpoint = ""
+	}
+	ep, op, err := c.resolveChecked(ctx, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
+	manage := c.file == "" && c.inline == "" && *out == "" && !curator && (!*operator || *name != "")
+	var skipReason string
+	if *endpoint != "" && c.acct.Route == nil && (manage || outputOwner != "") {
+		// A saved input already used the directory. For other inputs ep
+		// came from --endpoint and cannot establish where a token belongs.
+		address := ep
+		if manage {
+			// The explicit issuer works independently of the directory. Only
+			// the automatic save needs confirmation of its hosted address.
+			_, address, err = connectionLocate(ctx, defaultControlPlane, c.acct.ID)
+			if err != nil {
+				skipReason = "the directory lookup failed and Witself could not confirm --endpoint"
+			}
+			if err := checkConnectionBinding(c.name, c.acct, errConnectionChanged); err != nil {
+				fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+				return 1
+			}
+		} else if !c.managedFile {
+			address, err = accountDestination(ctx, c.name, c.acct, connectionLocate)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+				return 1
+			}
+		}
+		if skipReason == "" && !sameEndpoint(*endpoint, address) {
+			if outputOwner != "" {
+				fmt.Fprintf(os.Stderr, "witself: %v\n", tokenOutputError(outputOwner))
+				return 1
+			}
+			skipReason = "--endpoint is not that account's server"
+		}
+		manage = manage && skipReason == ""
+	}
 	if *operator {
 		dest := *out
-		if dest == "" && *name != "" && managedAccount != "" {
-			dest = managedOperatorTokenPath(managedAccount, *name)
+		if manage {
+			dest = managedOperatorTokenPath(c.name, *name)
 			if dest == "" {
 				fmt.Fprintf(os.Stderr, "witself: invalid token name %q for a file (use --out, or letters/digits/hyphens)\n", *name)
 				return 2
@@ -1090,8 +1401,14 @@ func tokenCreate(args []string) int {
 		if res.TokenID != "" {
 			fmt.Fprintf(os.Stderr, "created operator token %s\n", res.TokenID)
 		}
+		if skipReason != "" {
+			reportSkippedTokenSave(c.name, skipReason)
+		}
 		if dest != "" && dest != "-" {
-			werr := os.MkdirAll(filepath.Dir(dest), 0o700)
+			werr := c.checkTokenWrite(*out, outputOwner)
+			if werr == nil {
+				werr = os.MkdirAll(filepath.Dir(dest), 0o700)
+			}
 			if werr == nil {
 				werr = os.WriteFile(dest, []byte(res.OperatorToken+"\n"), 0o600)
 			}
@@ -1102,7 +1419,7 @@ func tokenCreate(args []string) int {
 				return 1
 			}
 			fmt.Fprintf(os.Stderr, "wrote operator token for %s to %s\n", res.OperatorID, dest)
-			if *name != "" && managedAccount != "" && *out == "" {
+			if manage {
 				fmt.Fprintf(os.Stderr, "revoke it later by name: witself token revoke --operator --name %s --yes\n", *name)
 			}
 			return 0
@@ -1132,12 +1449,19 @@ func tokenCreate(args []string) int {
 	if tokenID != "" && !curator {
 		fmt.Fprintf(os.Stderr, "created agent token %s\n", tokenID)
 	}
+	if skipReason != "" {
+		reportSkippedTokenSave(c.name, skipReason)
+	}
 	dest := *out
-	if dest == "" && managedAccount != "" && !curator {
+	if manage {
 		var pathErr error
 		dest, pathErr = managedAgentTokenDestination(
-			ctx, ep, agentTok, managedAccount, managedAccountID, *agent,
+			ctx, ep, agentTok, c.name, c.acct.ID, *agent,
 		)
+		if pathErr == nil {
+			// The name may belong to another server by now.
+			pathErr = checkConnectionBinding(c.name, c.acct, errConnectionChanged)
+		}
 		if pathErr != nil {
 			// The server returns this credential only once. A failed identity
 			// lookup must not consume the only copy without giving it back.
@@ -1147,7 +1471,13 @@ func tokenCreate(args []string) int {
 		}
 	}
 	if dest != "" && dest != "-" {
-		werr := os.MkdirAll(filepath.Dir(dest), 0o700)
+		var werr error
+		if *out != "" {
+			werr = c.checkTokenWrite(*out, outputOwner)
+		}
+		if werr == nil {
+			werr = os.MkdirAll(filepath.Dir(dest), 0o700)
+		}
 		if werr == nil {
 			if _, err := os.Stat(dest); err == nil && *out == "" {
 				werr = fmt.Errorf("%s already exists", dest)
@@ -1317,45 +1647,12 @@ func readToken(file string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-// connectDomain resolves the endpoint plus an operator-or-agent token used by
-// domain commands. An explicit/env token can still use a local account solely
-// for fresh cell routing; without an override, the account's operator token is
-// used (read-only on transcript surfaces).
+// connectDomain permits an operator or agent token. An independent token can
+// use the hosted directory, but never acquires a local route implicitly.
 func connectDomain(ctx context.Context, accountName, endpoint, tokenFile string) (string, string, error) {
-	if endpoint == "" {
-		endpoint = strings.TrimSpace(os.Getenv("WITSELF_ENDPOINT"))
-	}
-	if tokenFile == "" {
-		tokenFile = strings.TrimSpace(os.Getenv("WITSELF_TOKEN_FILE"))
-	}
-	var tok string
-	var err error
-	if tokenFile != "" {
-		tok, err = readToken(tokenFile)
-		if err != nil {
-			return "", "", err
-		}
-	} else if envToken := strings.TrimSpace(os.Getenv("WITSELF_TOKEN")); envToken != "" {
-		tok = envToken
-	}
-	if tok == "" {
-		return connect(ctx, accountName, endpoint, "")
-	}
-	if endpoint != "" {
-		return endpoint, tok, nil
-	}
-	name, acct, _, err := local.Resolve(accountName)
-	if err != nil {
-		return "", "", fmt.Errorf("an agent token without --endpoint needs a local account for routing: %w", err)
-	}
-	if acct.Route != nil {
-		return acct.Route.Endpoint, tok, nil
-	}
-	_, endpoint, err = connectionLocate(ctx, defaultControlPlane, acct.ID)
-	if err != nil {
-		return "", "", fmt.Errorf("locate account %q (%s): %w", name, acct.ID, err)
-	}
-	return endpoint, tok, nil
+	c := selectConnection(accountName, endpoint, tokenFile)
+	c.environmentDefaults()
+	return c.resolve(ctx, true)
 }
 
 func operatorTokenSummary(tokens []client.OperatorToken) string {
@@ -2434,7 +2731,10 @@ func accountClose(args []string) int {
 
 	var accountID, tok, localName string
 	if *tokenFile != "" {
-		// Raw path: explicit id + token file, no local state involved.
+		if err := checkControlPlaneTokenFile(*tokenFile, "--account acc_ID"); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+			return 1
+		}
 		if !strings.HasPrefix(*account, "acc_") {
 			fmt.Fprintln(os.Stderr, "usage: witself account close --account acc_ID --token-file FILE [--reason TEXT] --yes")
 			return 2
@@ -2871,6 +3171,15 @@ func accountAdopt(args []string) int {
 	if !strings.HasPrefix(*id, "acc_") || *tokenFile == "" || *name == "" {
 		fmt.Fprintln(os.Stderr, "usage: witself account adopt --id acc_ID --token-file FILE --name NAME")
 		return 2
+	}
+	owner, err := savedTokenOwner(*tokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
+	if owner != "" {
+		fmt.Fprintf(os.Stderr, "witself: the account for this token file is already saved as %s. Run witself account status --account %s\n", owner, owner)
+		return 1
 	}
 	// Claim the local name before any round trip, so a taken name fails fast.
 	if err := local.Available(*name); err != nil {

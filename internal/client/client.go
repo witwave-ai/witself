@@ -291,6 +291,8 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	url := strings.TrimRight(endpoint, "/") + "/v1/auth/bootstrap"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -298,13 +300,17 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	cl := &http.Client{Timeout: 15 * time.Second}
-	resp, err := cl.Do(req)
+	// Make exactly one exchange. A 307 or 308 could replay the POST body,
+	// and Client.Do can echo a malformed Location before CheckRedirect runs.
+	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", endpoint, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if err := credentialRedirectError(resp); err != nil {
+		return nil, err
+	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
@@ -324,6 +330,22 @@ func BootstrapLogin(ctx context.Context, endpoint, bootstrapToken string) (*Boot
 		return nil, fmt.Errorf("server returned no operator token")
 	}
 	return &BootstrapResult{OperatorToken: out.OperatorToken, OperatorID: out.OperatorID}, nil
+}
+
+// Login and verification resend must never repeat a credential at a new
+// address. Show only the origin, even if the redirect includes private data.
+func credentialRedirectError(resp *http.Response) error {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		target, err := resp.Location()
+		if err != nil || target.Scheme == "" || target.Host == "" {
+			return fmt.Errorf("the server answered with a redirect (%d) without a usable address. Check the server address independently and run again with --endpoint", resp.StatusCode)
+		}
+		origin := neturl.URL{Scheme: target.Scheme, Host: target.Host}
+		return fmt.Errorf("the server answered with a redirect (%d) to %s. Check that address independently and run again with --endpoint", resp.StatusCode, origin.String())
+	default:
+		return nil
+	}
 }
 
 // WhoamiOperator is the authenticated operator projection returned by a cell.

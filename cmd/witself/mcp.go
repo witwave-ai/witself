@@ -109,29 +109,69 @@ type mcpMessageRequestBackend interface {
 type configuredMCPBackend struct {
 	cfg             transcriptcapture.Config
 	curationProfile string
-	routeSnapshot   bool
-	route           *local.Route
+	routeSnapshot   *local.Account
+	tokenOverride   string
 }
 
-// newConfiguredMCPBackend pins the connection route at server startup. Tokens
-// are still read and the authenticated identity is still checked per operation.
-// A nil route snapshot keeps hosted directory discovery even if a local route
-// is activated while this MCP process is running.
+// Pin the named account and its route (including hosted) at startup.
+// Each operation still reads a fresh token and verifies its identity.
 func newConfiguredMCPBackend(cfg transcriptcapture.Config, profile string) (configuredMCPBackend, error) {
 	backend := configuredMCPBackend{cfg: cfg, curationProfile: profile}
-	if cfg.Endpoint != "" || cfg.TokenFile != "" {
-		return backend, nil
+	if cfg.TokenFile != "" {
+		managed, err := savedAccountTokenFile(cfg.TokenFile)
+		if err != nil {
+			return configuredMCPBackend{}, err
+		}
+		if !managed || cfg.Endpoint == "" {
+			return backend, nil
+		}
 	}
 	_, account, err := local.ResolveAccount(cfg.Account)
 	if err != nil {
+		if cfg.Endpoint != "" {
+			return backend, nil // each tool reports it
+		}
 		return configuredMCPBackend{}, err
 	}
-	backend.routeSnapshot = true
-	if account.Route != nil {
-		route := *account.Route
-		backend.route = &route
-	}
+	backend.routeSnapshot = &account
 	return backend, nil
+}
+
+func checkMCPTokenOverride(cfg transcriptcapture.Config, profile, path string) error {
+	owner, err := savedTokenOwner(path)
+	if err != nil || owner == "" {
+		return err
+	}
+	if isCuratorMCPProfile(profile) {
+		return fmt.Errorf("%w. Use --token-file FILE with a separate curator token in a file outside the saved-account folders. "+
+			"For example, run witself token create --account ACCOUNT --agent AGENT_ID --profile %s --name curator --ttl 30m --out FILE", errSavedAccountTokenFile, profile)
+	}
+	if _, _, err := local.ResolveAccount(owner); err != nil {
+		return fmt.Errorf("%w. Check --account %s: %w", errSavedAccountTokenFile, owner, err)
+	}
+	command := "witself install " + cfg.Runtime + " --account " + owner + " --token-file= --endpoint="
+	if cfg.HookMode == transcriptcapture.HookModeUser && supportsManagedHooks(cfg.Runtime) {
+		command += " --user-hooks"
+	}
+	return fmt.Errorf("%w. To clear the installed pair, run %s. Then restart the client without the --token-file override", errSavedAccountTokenFile, command)
+}
+
+// Validate the original binding before substituting a separate credential.
+// Keep the saved record intact and pin the account that supplied the address.
+func newMCPServeBackend(cfg transcriptcapture.Config, profile, override string) (configuredMCPBackend, error) {
+	if override == "" {
+		return newConfiguredMCPBackend(cfg, profile)
+	}
+	account, err := checkedInstalledAccount(context.Background(), cfg, nil)
+	if err != nil {
+		return configuredMCPBackend{}, err
+	}
+	if err := checkMCPTokenOverride(cfg, profile, override); err != nil {
+		return configuredMCPBackend{}, err
+	}
+	return configuredMCPBackend{
+		cfg: cfg, curationProfile: profile, routeSnapshot: account, tokenOverride: override,
+	}, nil
 }
 
 func (b configuredMCPBackend) connect(ctx context.Context) (agentConnection, error) {
@@ -166,10 +206,29 @@ func (b configuredMCPBackend) connectAndVerify(ctx context.Context, includeFacts
 }
 
 func (b configuredMCPBackend) connectRoute(ctx context.Context) (agentConnection, error) {
-	if b.routeSnapshot {
-		return connectAgentWithRouteSnapshot(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile, connectionLocate, b.route)
+	cfg := b.cfg
+	if b.tokenOverride != "" {
+		// A long-running client can outlive the file or a symlink to it.
+		if err := checkMCPTokenOverride(cfg, b.curationProfile, b.tokenOverride); err != nil {
+			return agentConnection{}, err
+		}
 	}
-	return connectAgent(ctx, b.cfg.Account, b.cfg.Realm, b.cfg.Agent, b.cfg.Endpoint, b.cfg.TokenFile)
+	return connectInstalledAgent(ctx, cfg, b.routeSnapshot, b.tokenOverride)
+}
+
+// Password generation is the one local-only tool. It never enters
+// connectRoute, so check the startup binding without opening a credential.
+func (b configuredMCPBackend) localToolRouteGuard(tool string) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if call, ok := req.(*mcp.CallToolRequest); ok && call.Params.Name == tool {
+				if err := checkConnectionBinding(b.cfg.Account, *b.routeSnapshot, errMCPRouteChanged); err != nil {
+					return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
+				}
+			}
+			return next(ctx, method, req)
+		}
+	}
 }
 
 func (b configuredMCPBackend) connectAndVerifyOptions(ctx context.Context, opts client.SelfOptions) (agentConnection, client.SelfDigest, error) {
@@ -1191,7 +1250,7 @@ func mcpCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself mcp: resolve token file: %v\n", err)
 			return 1
 		}
-		cfg.TokenFile = tokenPath
+		command.Server.TokenFileOverride = tokenPath
 	}
 	if err := runConfiguredMCPServer(context.Background(), cfg, command.Server, &mcp.StdioTransport{}); !isCleanMCPStdioShutdown(err) {
 		fmt.Fprintf(os.Stderr, "witself mcp: %v\n", err)
@@ -1206,7 +1265,7 @@ func runConfiguredMCPServer(ctx context.Context, cfg transcriptcapture.Config, o
 	// every backend operation; instruction construction adds no preflight.
 	options.IdentityAgentName = cfg.AgentName
 	profile := effectiveMCPProfile(options)
-	backend, err := newConfiguredMCPBackend(cfg, profile)
+	backend, err := newMCPServeBackend(cfg, profile, options.TokenFileOverride)
 	if err != nil {
 		return err
 	}
@@ -1283,6 +1342,7 @@ func newWitselfMCPServerForRuntime(backend witselfMCPBackend, runtimeName string
 type mcpServerOptions struct {
 	ReadOnly           bool
 	Profile            string
+	TokenFileOverride  string
 	NoValueTools       bool
 	ProviderServerName string
 	IdentityAgentName  string
@@ -1922,6 +1982,9 @@ func newWitselfMCPServerForRuntimeOptions(backend witselfMCPBackend, runtimeName
 	}
 	if secrets, ok := backend.(mcpSecretBackend); ok {
 		registerSecretMCPTools(server, runtimeName, secrets)
+		if configured, ok := backend.(configuredMCPBackend); ok && configured.routeSnapshot != nil {
+			server.AddReceivingMiddleware(configured.localToolRouteGuard(mcpToolName(runtimeName, "witself.password.generate")))
+		}
 	}
 	if profile == mcpProfileReadOnly {
 		server.RemoveTools(mcpMutatingToolNames(runtimeName)...)
