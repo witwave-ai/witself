@@ -282,13 +282,20 @@ locates the account. The selected account supplies its operator credential or
 the selected realm and agent supply their agent credential.
 
 A file under `WITSELF_HOME/tokens/accounts/` belongs to its saved account,
-including when reached through a symbolic link. On a direct command, that
-account takes the place of `default` if you haven't selected an account.
-The CLI checks any explicit account and address against the file's owner
-and its route or hosted directory address. Trailing slashes do not change
-the address. Other spellings, including a different host name, count as
-different addresses. To use another server with a routed account, supply
-both `--endpoint` and an independent `--token-file`.
+including when reached through a symbolic link. The CLI checks the owner
+of an explicit token file before using it. On commands that accept a saved
+file, its owner takes the place of `default` if you haven't selected an
+account. Any explicit account must match the owner and any explicit address
+must match its route or hosted directory address. Trailing slashes do not
+change the address. Other spellings, including a different host name,
+count as different addresses. To use another server with a routed account,
+supply both `--endpoint` and an independent `--token-file`.
+
+The raw ID forms of `realm email-alias`, `email-domain` and `account close`
+refuse saved files before reading them. For a hosted account, replace the
+ID and `--token-file` with `--account NAME`. These commands cannot use a
+local route. `account adopt` also refuses a saved file and tells you the
+existing name. Run `witself account status --account NAME` to check it.
 
 Operator commands, including `token create`, ignore `WITSELF_ENDPOINT`,
 `WITSELF_TOKEN_FILE` and `WITSELF_TOKEN` for both hosted and routed accounts.
@@ -884,7 +891,7 @@ Flags:
 | Flag | Description |
 |---|---|
 | `--endpoint URL` | Specific remote managed, staging, private, localhost, or self-hosted API endpoint. |
-| `--bootstrap-token-file PATH` | Use a one-time self-hosted first-operator bootstrap token. Login stops at a redirect and reports its status and, when available, the target scheme and host. Check that address independently before retrying with `--endpoint`. |
+| `--bootstrap-token-file PATH` | Use a one-time self-hosted first-operator bootstrap file outside saved account storage. Login refuses a saved account file before reading it. Login stops at a redirect and reports its status and, when available, the target scheme and host. Check that address independently before retrying with `--endpoint`. |
 
 Target flags (not implemented):
 
@@ -1149,6 +1156,13 @@ token folder and looks for the agent's standard file. If it's missing, run
 `witself token create --account NAME --agent AGENT_ID` and retry the install
 with `--endpoint=`. When changing accounts, `--endpoint=` lets Witself infer
 the new account's only agent. Supply `--agent` to choose among several.
+
+When you give `memory acceptance prepare` a `--peer-token-file`, use a file
+for the subject's current server. The private state records that address
+alongside the file path. If the address changes or an older state lacks it,
+`verify` and resumed preparation stop before reading the peer file. Start a
+new run with `witself memory acceptance prepare --runtime RUNTIME --peer-agent NAME --peer-token-file FILE`
+using a file for the current server and a fresh state path.
 
 After a route is set or removed, the CLI prints reinstall commands for affected
 runtimes and a reminder to restart clients. Clearing an already absent route
@@ -5666,6 +5680,12 @@ witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --agent AGE
 witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --operator
 witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --operator --name "deploy bot" --ttl 24h --out ./operator.token
 ```
+
+For a hosted account, `token create` checks an explicit `--endpoint` against
+the directory before saving a new agent or named operator credential in the
+account. If the addresses differ, the CLI prints the new token once or writes
+it to `--out FILE` outside saved account storage. A saved output path for
+another destination is refused before the request to create the token.
 
 On a routed account, `token create` uses the managed destination only for
 the route's own address. To create a token on another server, specify that

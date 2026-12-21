@@ -294,12 +294,21 @@ func authLogin(args []string) int {
 		return 2
 	}
 
-	raw, err := os.ReadFile(*tokenFile)
+	owner, err := savedTokenOwner(*tokenFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
-	res, err := client.BootstrapLogin(context.Background(), *endpoint, strings.TrimSpace(string(raw)))
+	if owner != "" {
+		fmt.Fprintf(os.Stderr, "witself: --bootstrap-token-file belongs to --account %s. Use a separate bootstrap file outside saved accounts with witself auth login --endpoint URL --bootstrap-token-file FILE\n", owner)
+		return 1
+	}
+	bootstrap, err := readToken(*tokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
+	res, err := client.BootstrapLogin(context.Background(), *endpoint, bootstrap)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
@@ -1302,18 +1311,33 @@ func tokenCreate(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
-	managedAccount := ""
-	managedAccountID := ""
-	var managedBinding local.Account
-	if c.file == "" && c.inline == "" {
-		managedAccount = c.name
-		managedAccountID = c.acct.ID
-		managedBinding = c.acct
+	// A hosted name may be used with an explicit server. Its account ID
+	// alone cannot establish that the new credential belongs in this home.
+	manage := c.file == "" && c.inline == "" && *out == "" && !curator && (!*operator || *name != "")
+	if c.endpoint != "" && c.acct.Route == nil && c.lookupErr == nil {
+		outputOwner, err := savedTokenOwner(*out)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+			return 1
+		}
+		if manage || outputOwner != "" {
+			address, err := accountDestination(ctx, c.name, c.acct, connectionLocate)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+				return 1
+			}
+			matches := sameEndpoint(ep, address)
+			if outputOwner != "" && (outputOwner != c.name || !matches) {
+				fmt.Fprintf(os.Stderr, "witself: --out belongs to --account %s. Rerun witself token create with --out FILE outside saved accounts\n", outputOwner)
+				return 1
+			}
+			manage = manage && matches
+		}
 	}
 	if *operator {
 		dest := *out
-		if dest == "" && *name != "" && managedAccount != "" {
-			dest = managedOperatorTokenPath(managedAccount, *name)
+		if manage {
+			dest = managedOperatorTokenPath(c.name, *name)
 			if dest == "" {
 				fmt.Fprintf(os.Stderr, "witself: invalid token name %q for a file (use --out, or letters/digits/hyphens)\n", *name)
 				return 2
@@ -1334,7 +1358,7 @@ func tokenCreate(args []string) int {
 		if dest != "" && dest != "-" {
 			var werr error
 			if *out == "" {
-				werr = checkConnectionBinding(managedAccount, managedBinding, errConnectionChanged)
+				werr = checkConnectionBinding(c.name, c.acct, errConnectionChanged)
 			}
 			if werr == nil {
 				werr = os.MkdirAll(filepath.Dir(dest), 0o700)
@@ -1349,7 +1373,7 @@ func tokenCreate(args []string) int {
 				return 1
 			}
 			fmt.Fprintf(os.Stderr, "wrote operator token for %s to %s\n", res.OperatorID, dest)
-			if *name != "" && managedAccount != "" && *out == "" {
+			if manage {
 				fmt.Fprintf(os.Stderr, "revoke it later by name: witself token revoke --operator --name %s --yes\n", *name)
 			}
 			return 0
@@ -1380,14 +1404,14 @@ func tokenCreate(args []string) int {
 		fmt.Fprintf(os.Stderr, "created agent token %s\n", tokenID)
 	}
 	dest := *out
-	if dest == "" && managedAccount != "" && !curator {
+	if manage {
 		var pathErr error
 		dest, pathErr = managedAgentTokenDestination(
-			ctx, ep, agentTok, managedAccount, managedAccountID, *agent,
+			ctx, ep, agentTok, c.name, c.acct.ID, *agent,
 		)
 		if pathErr == nil {
 			// The name may belong to another server by now.
-			pathErr = checkConnectionBinding(managedAccount, managedBinding, errConnectionChanged)
+			pathErr = checkConnectionBinding(c.name, c.acct, errConnectionChanged)
 		}
 		if pathErr != nil {
 			// The server returns this credential only once. A failed identity
@@ -2652,7 +2676,10 @@ func accountClose(args []string) int {
 
 	var accountID, tok, localName string
 	if *tokenFile != "" {
-		// Raw path: explicit id + token file, no local state involved.
+		if err := checkControlPlaneTokenFile(*tokenFile, "--account acc_ID"); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+			return 1
+		}
 		if !strings.HasPrefix(*account, "acc_") {
 			fmt.Fprintln(os.Stderr, "usage: witself account close --account acc_ID --token-file FILE [--reason TEXT] --yes")
 			return 2
@@ -3089,6 +3116,15 @@ func accountAdopt(args []string) int {
 	if !strings.HasPrefix(*id, "acc_") || *tokenFile == "" || *name == "" {
 		fmt.Fprintln(os.Stderr, "usage: witself account adopt --id acc_ID --token-file FILE --name NAME")
 		return 2
+	}
+	owner, err := savedTokenOwner(*tokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
+	if owner != "" {
+		fmt.Fprintf(os.Stderr, "witself: the account for this token file is already saved as %s. Run witself account status --account %s\n", owner, owner)
+		return 1
 	}
 	// Claim the local name before any round trip, so a taken name fails fast.
 	if err := local.Available(*name); err != nil {

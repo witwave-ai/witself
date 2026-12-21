@@ -257,6 +257,9 @@ func TestTokenCreateAgentWritesManagedCanonicalPathFromSelf(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	connectionRouteTestLocator(t, func(context.Context, string, string) (string, string, error) {
+		return "hosted", srv.URL, nil
+	})
 
 	stdout, stderr, code := captureFactDeleteCLI(t, func() int {
 		return run([]string{"token", "create", "--account", "default", "--endpoint", srv.URL, "--agent", "agent_1"})
@@ -317,6 +320,9 @@ func TestTokenCreateAgentPrintsOneTimeTokenWhenManagedPathCannotBeResolved(t *te
 		}
 	}))
 	defer srv.Close()
+	connectionRouteTestLocator(t, func(context.Context, string, string) (string, string, error) {
+		return "hosted", srv.URL, nil
+	})
 
 	stdout, stderr, code := captureFactDeleteCLI(t, func() int {
 		return run([]string{"token", "create", "--account", "default", "--endpoint", srv.URL, "--agent", "agent_3"})

@@ -107,7 +107,7 @@ func TestManagedInstalledConsumers(t *testing.T) {
 				check(t, err)
 			})
 			t.Run("acceptance", func(t *testing.T) {
-				_, _, err := acceptanceRuntimeConnection(t.Context(), cfg)
+				_, _, err := acceptanceRuntimeConnection(t.Context(), cfg, acceptanceState{})
 				check(t, err)
 			})
 			for _, profile := range []string{mcpProfileFull, mcpProfileReadOnly, mcpProfileCuratorPreview, mcpProfileCuratorApply} {

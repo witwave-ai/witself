@@ -809,7 +809,10 @@ func TestRouteGuardInstalledEndpoint(t *testing.T) {
 				},
 				"running":   func() error { _, err := running.Self(t.Context(), client.SelfOptions{}); return err },
 				"restarted": func() error { _, err := restarted.Self(t.Context(), client.SelfOptions{}); return err },
-				"accept":    func() error { _, _, err := acceptanceRuntimeConnection(t.Context(), cfg); return err },
+				"accept": func() error {
+					_, _, err := acceptanceRuntimeConnection(t.Context(), cfg, acceptanceState{})
+					return err
+				},
 				"upload": func() error {
 					drain := &captureDrain{cfg: cfg}
 					err := drain.connect(t.Context())
@@ -920,7 +923,7 @@ func TestRouteGuardAcceptancePeer(t *testing.T) {
 					t.Fatal(err)
 				}
 				var err error
-				if subject, _, err = acceptanceRuntimeConnection(t.Context(), cfg); err != nil {
+				if subject, _, err = acceptanceRuntimeConnection(t.Context(), cfg, acceptanceState{}); err != nil {
 					t.Fatal(err)
 				}
 				if subject.AgentName != cfg.AgentName {
@@ -944,7 +947,7 @@ func TestRouteGuardAcceptancePeer(t *testing.T) {
 				}
 			}
 			p.hosted.requests.Store(0)
-			_, _, err := acceptancePeerConnection(t.Context(), subject, cfg.Account, cfg.Realm, "peer", file)
+			_, _, err := acceptancePeerConnection(t.Context(), subject, cfg.Account, cfg.Realm, "peer", file, subject.Endpoint)
 			refused := err != nil && strings.Contains(err.Error(), "use --peer-token-file")
 			switch tc {
 			case "same", "same-pair":
