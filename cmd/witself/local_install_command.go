@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -225,16 +226,21 @@ func localHomeInsideInstallation(root string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	home, err = localPhysicalDirectory(home)
-	if err != nil {
-		return false, err
+	// Opening the directory follows links before "..", but joining a saved
+	// filename cleans ".." first. Resolve both even if the first is inside,
+	// since a resolution error in either path makes the request invalid.
+	inside := false
+	for _, path := range slices.Compact([]string{home, filepath.Clean(home)}) {
+		dir, err := localPhysicalDirectory(path)
+		if err != nil {
+			return false, err
+		}
+		// Absolute paths on different volumes cannot be nested.
+		if rel, err := filepath.Rel(physical, dir); err == nil && filepath.IsLocal(rel) {
+			inside = true
+		}
 	}
-	rel, err := filepath.Rel(physical, home)
-	if err != nil {
-		// Both paths are absolute, so this means different volumes: no nesting.
-		return false, nil
-	}
-	return filepath.IsLocal(rel), nil
+	return inside, nil
 }
 
 func (r localCellReceipt) nestedHome(out io.Writer) int {

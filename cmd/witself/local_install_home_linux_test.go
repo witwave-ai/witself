@@ -113,15 +113,11 @@ func TestLocalRemoveHomeLinkOrder(t *testing.T) {
 				liCheckUnchanged(t, f, localCellReceipt{Operation: "remove", Outcome: "failed", Reason: "foreign_content", Message: liInsideMessage})
 				return
 			}
-			before := lcaTree(t, actual)
-			// A free-name refusal proves install also lets the outside home through.
+			// The raw home is outside, but joining a filename puts it inside.
+			// The guard must precede even a name collision.
 			f.a.free = func(string) error { return local.ErrNameTaken }
-			liCheckUnchanged(t, f, localCellReceipt{Operation: "install", Outcome: "refused", Reason: "name_taken", Message: liTaken})
-			f.a = localCellAdapter()
-			liExpect(t, f.call(t.Context(), t, "remove", "unused", 0), localCellReceipt{Operation: "remove", Outcome: "succeeded", SignIn: "absent", Message: liAbsent})
-			if _, err := os.Lstat(f.root); !errors.Is(err, os.ErrNotExist) || !maps.Equal(before, lcaTree(t, actual)) {
-				t.Fatal("expected only the cell to be removed")
-			}
+			liCheckUnchanged(t, f, localCellReceipt{Operation: "install", Outcome: "failed", Reason: "foreign_content", Message: liInsideMessage})
+			liCheckUnchanged(t, f, localCellReceipt{Operation: "remove", Outcome: "failed", Reason: "foreign_content", Message: liInsideMessage})
 		})
 	}
 }
