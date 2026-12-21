@@ -93,7 +93,7 @@ func TestMemoryCuratorRunPreviewRequeuesAndKeepsCredentialOutOfPlanner(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if !info.Mode().IsRegular() || !privateFileMode(info.Mode()) {
 		t.Fatalf("state mode = %v", info.Mode().Perm())
 	}
 }
@@ -112,22 +112,7 @@ func TestMemoryCuratorRunNativeProviderUsesSafePromptTransportAndModel(t *testin
 	promptLog := filepath.Join(nativeDir, "prompt.log")
 	t.Setenv("NATIVE_CLI_ARGS_LOG", argsLog)
 	t.Setenv("NATIVE_CLI_PROMPT_LOG", promptLog)
-	providerPath := writeFakeNativeProvider(t, nativeDir, `
-if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
-  printf '%s\n' '99.0.0 (Claude Code)'
-  exit 0
-fi
-if [ "$#" -eq 1 ] && [ "$1" = "--help" ]; then
-  printf '%s\n' '--print --input-format --output-format --safe-mode --no-session-persistence --disable-slash-commands --strict-mcp-config --mcp-config --tools --permission-mode --no-chrome --model'
-  exit 0
-fi
-: > "$NATIVE_CLI_ARGS_LOG"
-for argument in "$@"; do
-  printf '%s\n' "$argument" >> "$NATIVE_CLI_ARGS_LOG"
-done
-cat > "$NATIVE_CLI_PROMPT_LOG"
-printf '%s' '{"schema":"witself.memory-plan.v1","draft_revision":1,"actions":[]}'
-`)
+	providerPath := curatorTestExecutable(t, "claude-code")
 
 	args := curatorDriverConnectionArgs(t, server.URL)
 	args = append(args, "--provider", "claude-code", "--provider-path", providerPath, "--client-model", "claude-model_1")
@@ -169,6 +154,7 @@ printf '%s' '{"schema":"witself.memory-plan.v1","draft_revision":1,"actions":[]}
 }
 
 func TestMemoryCuratorRunNativeProviderSelectionValidation(t *testing.T) {
+	command := filepath.Join(t.TempDir(), "planner")
 	tests := []struct {
 		name string
 		args []string
@@ -176,12 +162,12 @@ func TestMemoryCuratorRunNativeProviderSelectionValidation(t *testing.T) {
 	}{
 		{
 			name: "provider and command",
-			args: []string{"--provider", "claude-code", "--", "/bin/true"},
+			args: []string{"--provider", "claude-code", "--", command},
 			want: "--provider and a planner command are mutually exclusive",
 		},
 		{
 			name: "path without provider",
-			args: []string{"--provider-path", "/bin/true", "--", "/bin/true"},
+			args: []string{"--provider-path", command, "--", command},
 			want: "--provider-path requires --provider",
 		},
 		{
@@ -244,18 +230,7 @@ func TestMemoryCuratorRunNativeProviderFailsClosedBeforeClaimingWork(t *testing.
 	server := httptest.NewServer(fixture)
 	defer server.Close()
 	t.Setenv("WITSELF_HOME", t.TempDir())
-	nativeDir := t.TempDir()
-	providerPath := writeFakeNativeProvider(t, nativeDir, `
-if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
-  printf '%s\n' '2099.01.01'
-  exit 0
-fi
-if [ "$#" -eq 1 ] && [ "$1" = "--help" ]; then
-  printf '%s\n' '--print --mode plan'
-  exit 0
-fi
-exit 91
-`)
+	providerPath := curatorTestExecutable(t, "cursor")
 
 	args := curatorDriverConnectionArgs(t, server.URL)
 	args = append(args, "--provider", "cursor", "--provider-path", providerPath)
@@ -462,16 +437,6 @@ func TestMemoryCuratorPlannerHelperProcess(_ *testing.T) {
 func curatorPlannerCommand(mode string, extra ...string) []string {
 	result := []string{"--", os.Args[0], "-test.run=^TestMemoryCuratorPlannerHelperProcess$", "--", mode}
 	return append(result, extra...)
-}
-
-func writeFakeNativeProvider(t *testing.T, directory, body string) string {
-	t.Helper()
-	path := filepath.Join(directory, "fake-native-provider")
-	script := "#!/bin/sh\nset -eu\n" + body
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }
 
 func curatorDriverConnectionArgs(t *testing.T, endpoint string) []string {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -39,10 +40,10 @@ func newAutoTestStore(t *testing.T) (AutoStore, *autoFakeClock) {
 	return store, clock
 }
 
-func validAutoSettings(agentID string) AutoSettings {
+func validAutoSettings(store AutoStore) AutoSettings {
 	return AutoSettings{
-		AccountID: "acc_1", RealmID: "realm_1", AgentID: agentID,
-		Provider: ProviderClaudeCode, ProviderPath: "/usr/local/bin/claude",
+		AccountID: "acc_1", RealmID: "realm_1", AgentID: store.AgentID,
+		Provider: ProviderClaudeCode, ProviderPath: filepath.Join(store.Root, "bin", "claude"),
 		Model: "claude-test", ApplyPolicy: ApplyPolicyPreview,
 		AllowTranscriptContent: true,
 		Debounce:               DefaultAutoDebounce, MinimumInterval: DefaultAutoMinimumInterval,
@@ -52,7 +53,7 @@ func validAutoSettings(agentID string) AutoSettings {
 
 func enableAutoTestStore(t *testing.T, store AutoStore, mutate func(*AutoSettings)) AutoConfig {
 	t.Helper()
-	settings := validAutoSettings(store.AgentID)
+	settings := validAutoSettings(store)
 	if mutate != nil {
 		mutate(&settings)
 	}
@@ -69,7 +70,7 @@ func TestAutoStoreEnableIsPrivateValueFreeAndRequiresTranscriptGrant(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	settings := validAutoSettings("agent_1")
+	settings := validAutoSettings(store)
 	settings.AllowTranscriptContent = false
 	if _, err := store.Enable(settings); err == nil || !strings.Contains(err.Error(), "transcript content authorization") {
 		t.Fatalf("Enable() without transcript grant error = %v", err)
@@ -92,9 +93,7 @@ func TestAutoStoreEnableIsPrivateValueFreeAndRequiresTranscriptGrant(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := info.Mode().Perm(); got != 0o600 {
-			t.Fatalf("%s mode = %#o, want 0600", path, got)
-		}
+		assertCuratorFileMode(t, info, 0o600)
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -112,9 +111,7 @@ func TestAutoStoreEnableIsPrivateValueFreeAndRequiresTranscriptGrant(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rootInfo.Mode().Perm(); got != 0o700 {
-		t.Fatalf("root mode = %#o, want 0700", got)
-	}
+	assertCuratorFileMode(t, rootInfo, os.ModeDir|0o700)
 
 	inspection, err := store.Inspect()
 	if err != nil {
@@ -158,7 +155,7 @@ func TestAutoStoreEnableFailureNeverActivatesRequestedConfig(t *testing.T) {
 				}
 				return nil
 			}
-			if _, err := store.Enable(validAutoSettings(store.AgentID)); !errors.Is(err, injected) {
+			if _, err := store.Enable(validAutoSettings(store)); !errors.Is(err, injected) {
 				t.Fatalf("Enable() error = %v, want injected failure", err)
 			}
 			assertOptionalAutoTestFile(t, store.configPath(), beforeConfig, configExisted)
@@ -191,9 +188,9 @@ func TestAutoStoreEnableFailureNeverActivatesRequestedConfig(t *testing.T) {
 			}
 			return nil
 		}
-		replacement := validAutoSettings(store.AgentID)
+		replacement := validAutoSettings(store)
 		replacement.Provider = ProviderCodex
-		replacement.ProviderPath = "/usr/local/bin/codex"
+		replacement.ProviderPath = filepath.Join(store.Root, "bin", "codex")
 		replacement.Model = "gpt-new-policy"
 		replacement.ApplyPolicy = ApplyPolicyApply
 		replacement.MinimumInterval = time.Minute
@@ -244,8 +241,10 @@ func TestAutoStoreRejectsUnsafeOrAmbiguousSettings(t *testing.T) {
 		{"wrong agent", func(s *AutoSettings) { s.AgentID = "agent_2" }, "agent identity"},
 		{"one identity", func(s *AutoSettings) { s.RealmID = "" }, "appear together"},
 		{"no provider", func(s *AutoSettings) { s.Provider = "" }, "explicit supported provider"},
-		{"relative provider path", func(s *AutoSettings) { s.ProviderPath = "bin/claude" }, "clean absolute"},
-		{"unclean provider path", func(s *AutoSettings) { s.ProviderPath = "/usr/local/../bin/claude" }, "clean absolute"},
+		{"relative provider path", func(s *AutoSettings) { s.ProviderPath = filepath.Join("bin", "claude") }, "clean absolute"},
+		{"unclean provider path", func(s *AutoSettings) {
+			s.ProviderPath = filepath.Dir(s.ProviderPath) + filepath.FromSlash("/../bin/claude")
+		}, "clean absolute"},
 		{"invalid model", func(s *AutoSettings) { s.Model = "model with spaces" }, "model name"},
 		{"invalid policy", func(s *AutoSettings) { s.ApplyPolicy = "delete" }, "apply policy"},
 		{"missing grant", func(s *AutoSettings) { s.AllowTranscriptContent = false }, "transcript content"},
@@ -260,7 +259,7 @@ func TestAutoStoreRejectsUnsafeOrAmbiguousSettings(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			store, _ := newAutoTestStore(t)
-			settings := validAutoSettings(store.AgentID)
+			settings := validAutoSettings(store)
 			test.mutate(&settings)
 			if _, err := store.Enable(settings); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("Enable() error = %v, want %q", err, test.want)
@@ -303,9 +302,7 @@ func TestAutoWakeSnapshotAcknowledgesOnlyServicedMarkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := markerInfo.Mode().Perm(); got != 0o600 {
-		t.Fatalf("marker mode = %#o, want 0600", got)
-	}
+	assertCuratorFileMode(t, markerInfo, 0o600)
 	clock.Advance(time.Second)
 	if _, err := store.RunPending(context.Background(), func(context.Context, AutoConfig) (AutoWorkResult, error) {
 		return AutoWorkResult{Outcome: AutoOutcomeNoWork}, nil
@@ -563,9 +560,7 @@ func TestAutoStoreAgentSingleflightUsesPersistentAdvisoryLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("persistent lock stat = %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("lock mode = %#o, want 0600", got)
-	}
+	assertCuratorFileMode(t, info, 0o600)
 	raw, err := os.ReadFile(store.lockPath())
 	if err != nil {
 		t.Fatal(err)
@@ -751,7 +746,13 @@ func TestAutoStoreRejectsBroadPermissionsAndCoexistsWithLaunchState(t *testing.T
 	if err := os.Chmod(store.configPath(), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.LoadConfig(); err == nil || !strings.Contains(err.Error(), "group or other") {
+	_, err := store.LoadConfig()
+	if runtime.GOOS == "windows" {
+		// Chmod cannot grant group or other access through Windows mode bits.
+		if err != nil {
+			t.Fatalf("reload after chmod on Windows: %v", err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), "group or other") {
 		t.Fatalf("LoadConfig() with broad permissions error = %v", err)
 	}
 }

@@ -122,7 +122,7 @@ func readCapturePacing(path string) (*capturePacingRecord, string) {
 	if err != nil {
 		return nil, "pacing-unavailable"
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > maxCapturePacingSize {
+	if !info.Mode().IsRegular() || !privateFileMode(info.Mode()) || info.Size() > maxCapturePacingSize {
 		return nil, "pacing-invalid"
 	}
 	file, err := os.Open(path)
@@ -350,7 +350,7 @@ func (p *capturePacing) publish() {
 	// An interrupted write leaves only this unpublished sibling. A later owner
 	// can replace a private regular staging file without consuming its contents.
 	if info, err := os.Lstat(name); err == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || os.Remove(name) != nil {
+		if !info.Mode().IsRegular() || !privateFileMode(info.Mode()) || os.Remove(name) != nil {
 			p.problem = "pacing-unavailable"
 			return
 		}

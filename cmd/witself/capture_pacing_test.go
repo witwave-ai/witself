@@ -845,7 +845,7 @@ func TestCaptureFlushPacingRecovery(t *testing.T) {
 				}
 			} else {
 				info, err := os.Stat(path)
-				if err != nil || info.Mode().Perm() != 0o600 || !captureTestPacing(t, f, a).Parked {
+				if err != nil || !info.Mode().IsRegular() || !integrationFileModeMatches(info.Mode(), 0o600) || !captureTestPacing(t, f, a).Parked {
 					t.Fatal("a confirmed conflict did not publish private pacing")
 				}
 				if _, err := os.Stat(path + ".pending"); !errors.Is(err, os.ErrNotExist) {
@@ -1212,7 +1212,7 @@ func TestCaptureFlushPrivateGroupStatus(t *testing.T) {
 		pacing.publish()
 		loaded := loadCapturePacing(runtime)
 		info, err := os.Stat(pacing.path)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 ||
+		if err != nil || !info.Mode().IsRegular() || !integrationFileModeMatches(info.Mode(), 0o600) ||
 			pacing.hasProblems() || loaded.hasProblems() || !loaded.valid() ||
 			len(loaded.Groups) != groupCount+2 {
 			t.Fatal("synthetic advisory was invalid, exceeded its bound, or lacked private permissions")

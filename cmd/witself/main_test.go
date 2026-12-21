@@ -222,7 +222,7 @@ func TestTokenCreateCuratorWritesRestrictedExpiringToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if !info.Mode().IsRegular() || !integrationFileModeMatches(info.Mode(), 0o600) {
 		t.Fatalf("token file mode = %o", info.Mode().Perm())
 	}
 }

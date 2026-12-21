@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/witwave-ai/witself/internal/client"
@@ -196,7 +197,7 @@ func (p NativePlanner) nativeCommand(
 		if err := os.WriteFile(promptPath, prompt, 0o600); err != nil {
 			return nil, nil, nil, fmt.Errorf("write private Grok curator prompt: %w", err)
 		}
-		if info, err := os.Stat(promptPath); err != nil || info.Mode().Perm() != 0o600 {
+		if info, err := os.Stat(promptPath); err != nil || !info.Mode().IsRegular() || !fileModeMatchesPlatform(runtime.GOOS, info.Mode(), 0o600) {
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("verify private Grok curator prompt: %w", err)
 			}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -158,12 +159,7 @@ func (s FileStateStore) Save(state LaunchState) error {
 	if err := os.Chmod(path, 0o600); err != nil {
 		return err
 	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = directory.Close() }()
-	return directory.Sync()
+	return syncDirectoryForPlatform(runtime.GOOS, filepath.Dir(path))
 }
 
 // Load reads and validates one private launch-state document.
@@ -176,7 +172,7 @@ func (s FileStateStore) Load(launchID string) (LaunchState, error) {
 	if err != nil {
 		return LaunchState{}, err
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if !privateFileModeForPlatform(runtime.GOOS, info.Mode()) {
 		return LaunchState{}, fmt.Errorf("curator state %s is accessible by group or other users", path)
 	}
 	raw, err := os.ReadFile(path)

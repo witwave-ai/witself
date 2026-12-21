@@ -92,7 +92,7 @@ func TestMemoryCuratorAutoServiceLifecycleUsesEnabledBindingAndNeverNeedsHostSer
 		t.Fatalf("uninstall = %d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	if got, want := strings.Join(fake.calls, ","),
-		"install:claude-code,start:claude-code,status:claude-code,uninstall:claude-code"; got != want {
+		"install:codex,start:codex,status:codex,uninstall:codex"; got != want {
 		t.Fatalf("lifecycle calls = %q, want %q", got, want)
 	}
 }
@@ -133,7 +133,7 @@ func setupAutomaticCuratorServiceBinding(t *testing.T, enabled bool) transcriptc
 		t.Fatal(err)
 	}
 	binding := transcriptcapture.Config{
-		Runtime: transcriptcapture.RuntimeClaudeCode, CaptureMode: transcriptcapture.ModeRaw,
+		Runtime: transcriptcapture.RuntimeCodex, CaptureMode: transcriptcapture.ModeRaw,
 		Account: "default", AccountID: "acc_service", Realm: "default", RealmID: "realm_service",
 		Agent: "service", AgentID: "agent_service", AgentName: "service", Location: location,
 	}

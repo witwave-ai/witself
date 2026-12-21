@@ -163,8 +163,10 @@ func TestCuratorServiceSystemdLifecycleUsesPersistentTimerAndCrashRecovery(t *te
 			t.Fatalf("systemd service missing %q:\n%s", want, service)
 		}
 	}
-	if !strings.Contains(service, `Environment="WITSELF_HOME=`+filepath.Join(root, `wit$self%%state`)+`"`) ||
-		!strings.Contains(service, filepath.Join(root, `bin with space`, `wit$$self%%`)) {
+	wantHome := strings.ReplaceAll(filepath.Join(root, "wit$self%%state"), "\\", "\\\\")
+	wantExec := strings.ReplaceAll(filepath.Join(root, "bin with space", "wit$$self%%"), "\\", "\\\\")
+	if !strings.Contains(service, `Environment="WITSELF_HOME=`+wantHome+`"`) ||
+		!strings.Contains(service, wantExec) {
 		t.Fatalf("systemd environment/exec values did not apply distinct dollar/percent escaping: %s", service)
 	}
 	for _, want := range []string{
@@ -457,9 +459,10 @@ func TestCuratorServiceStatusIsValueFreeAndInactiveIsNotAnError(t *testing.T) {
 }
 
 func TestCuratorServiceRejectsUnsupportedPlatformRuntimeAndUnsafePaths(t *testing.T) {
+	root := t.TempDir()
 	base := CuratorServiceManager{
-		Platform: CuratorServicePlatformLinux, UserHome: "/home/scott", ConfigHome: "/home/scott/.config",
-		WitselfHome: "/home/scott/.witself", Executable: "/usr/local/bin/witself",
+		Platform: CuratorServicePlatformLinux, UserHome: root, ConfigHome: filepath.Join(root, ".config"),
+		WitselfHome: filepath.Join(root, ".witself"), Executable: filepath.Join(root, "bin", "witself"),
 		UID: 1000, RunCommand: func(context.Context, string, ...string) error { return nil },
 	}
 	if _, err := base.Status(context.Background(), "gemini"); err == nil || !strings.Contains(err.Error(), "unsupported") {
@@ -493,9 +496,7 @@ func assertPrivateCuratorServiceFile(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("%s mode = %#o, want 0600", path, got)
-	}
+	assertCuratorFileMode(t, info, 0o600)
 }
 
 func nativeSyntaxCuratorServiceManager(t *testing.T, root, platform string) CuratorServiceManager {
