@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/local"
@@ -117,39 +118,108 @@ func (r localCellReceipt) problem(out io.Writer, reason string) int {
 	return r.write(out)
 }
 
-// Resolve the deepest existing directory and retain any missing suffix.
-// Stop at a dangling link too, so it fails resolution instead of looking absent.
+// Start an absolute path at its volume root and a relative link at its
+// containing directory. Getwd may return a logical PWD containing a symlink.
+func localDirectoryBase(dir, path string) (string, string, error) {
+	const sep = string(filepath.Separator)
+	volume := filepath.VolumeName(path)
+	if filepath.IsAbs(path) {
+		return volume + sep, path[len(volume):], nil
+	}
+	if dir == "" || volume != "" {
+		var err error
+		if volume != "" {
+			// A Windows drive-relative path uses that drive's current directory.
+			dir, err = filepath.Abs(volume + ".")
+			path = path[len(volume):]
+		} else {
+			dir, err = os.Getwd()
+		}
+		if err != nil {
+			return "", "", err
+		}
+		dir, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if strings.HasPrefix(path, sep) {
+		dir = filepath.VolumeName(dir) + sep
+	}
+	return dir, path, nil
+}
+
+// Walk one component at a time. Cleaning the unvisited path would apply ".."
+// before following a link, which can put the home on the wrong side of the root.
 func localPhysicalDirectory(path string) (string, error) {
-	abs, err := filepath.Abs(path)
+	const sep = string(filepath.Separator)
+	dir, rest, err := localDirectoryBase("", filepath.FromSlash(path))
 	if err != nil {
 		return "", err
 	}
-	for dir := abs; ; dir = filepath.Dir(dir) {
-		_, err := os.Lstat(dir)
-		if errors.Is(err, os.ErrNotExist) && dir != filepath.Dir(dir) {
+	missing := false
+	links := 0
+	for rest != "" {
+		var part string
+		part, rest, _ = strings.Cut(rest, sep)
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if missing {
+				return "", os.ErrInvalid
+			}
+			// Require search permission even when leaving this directory.
+			if _, err := os.Stat(dir + sep + ".."); err != nil {
+				return "", err
+			}
+			dir = filepath.Dir(dir)
 			continue
 		}
-		if err != nil {
-			return "", err
+		next := filepath.Join(dir, part)
+		if missing {
+			dir = next
+			continue
 		}
-		physical, err := filepath.EvalSymlinks(dir)
-		if err != nil {
+		info, err := os.Lstat(next)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			dir, missing = next, true
+		case err != nil:
 			return "", err
-		}
-		if info, err := os.Stat(physical); err != nil || !info.IsDir() {
+		case info.Mode()&os.ModeSymlink != 0:
+			links++
+			if links > 40 {
+				return "", os.ErrInvalid
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			dir, target, err = localDirectoryBase(dir, filepath.FromSlash(target))
+			if err != nil {
+				return "", err
+			}
+			rest = target + sep + rest
+		case !info.IsDir():
 			return "", os.ErrInvalid
+		default:
+			dir = next
 		}
-		return filepath.Join(physical, abs[len(dir):]), nil
 	}
+	return dir, nil
 }
 
 func localHomeInsideInstallation(root string) (bool, error) {
 	physical, err := lockfile.InstallationPhysicalPath(root)
 	if errors.Is(err, lockfile.ErrUnsafe) {
+		// Platforms without an installation engine still check nesting.
 		physical, err = localPhysicalDirectory(root)
 	}
 	if err != nil {
-		return false, err
+		// Install, Status and Remove reject these paths before any mutation.
+		// Preserve the sign-in checks and the engine's own refusal.
+		return false, nil
 	}
 	home, err := local.Home()
 	if err != nil {
@@ -194,10 +264,6 @@ func localInstallCommand(ctx context.Context, args []string, a localCellActions,
 		return r.problem(out, "request_invalid")
 	}
 	if inside, err := localHomeInsideInstallation(*root); err != nil {
-		// Preserve install's specific diagnostic for a linked root.
-		if info, err := os.Lstat(*root); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return r.problem(out, "unreadable")
-		}
 		return r.problem(out, "request_invalid")
 	} else if inside {
 		return r.nestedHome(out)

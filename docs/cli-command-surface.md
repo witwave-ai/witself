@@ -6740,6 +6740,14 @@ the installation. If it is `--root` or lies below it, even through a symlink,
 install reports `failed` with reason `foreign_content` before creating the root
 or saving a sign-in. You can put the installation inside the Witself directory.
 
+For both install and remove, this check follows each symlink before applying
+a later `..`. A relative `WITSELF_HOME` starts at the physical working directory.
+A missing directory, including the target of a dangling link, counts at its
+intended location. If the check encounters `..` after a missing directory,
+a non-directory component, a permission error or more than 40 links, the
+command refuses with `request_invalid`. The separate sign-in checks still
+apply. Use a direct absolute path to keep all sign-in files in the same place.
+
 All five commands below `witself local` that manage installations require their
 flags explicitly. Missing or empty flags, invalid syntax, relative paths,
 out-of-range durations and positional arguments exit 2 before reading the cell
@@ -6810,6 +6818,8 @@ another operation that did not finish, or a service it cannot establish as its o
 The Witself directory (`WITSELF_HOME`, normally `~/.witself`) must be outside
 the installation. If it is `--root` or lies below it, even through a symlink,
 remove reports `failed` with reason `foreign_content` and changes nothing.
+As with install, the check follows links before resolving `..` and refuses
+with `request_invalid` if it cannot resolve the Witself directory.
 Move any saved sign-ins to a private directory outside the installation.
 Point `WITSELF_HOME` there and run the command again. Changing the setting
 alone leaves the old files at risk of deletion.
