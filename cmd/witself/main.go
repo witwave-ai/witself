@@ -1252,7 +1252,7 @@ func (c *connectionSelection) checkTokenCreate(out string) (string, error) {
 	var owner string
 	if out != "-" {
 		var err error
-		owner, err = savedTokenOwner(out)
+		owner, err = tokenOutputOwner(out)
 		if err != nil {
 			return "", err
 		}
@@ -1271,7 +1271,7 @@ func (c *connectionSelection) checkTokenCreate(out string) (string, error) {
 // Fail through the same one-time stdout fallback as other write errors.
 func (c connectionSelection) checkTokenWrite(out, owner string) error {
 	if out != "" {
-		current, err := savedTokenOwner(out)
+		current, err := tokenOutputOwner(out)
 		if err != nil {
 			return err
 		}
@@ -1285,8 +1285,8 @@ func (c connectionSelection) checkTokenWrite(out, owner string) error {
 	return checkConnectionBinding(c.name, c.acct, errConnectionChanged)
 }
 
-func reportSkippedTokenSave(account string) {
-	fmt.Fprintf(os.Stderr, "witself: token was not saved in --account %s because --endpoint is not that account's server. Use --out FILE outside saved accounts to keep it.\n", account)
+func reportSkippedTokenSave(account, reason string) {
+	fmt.Fprintf(os.Stderr, "witself: token was not saved in --account %s because %s. Use --out FILE outside saved accounts to keep it.\n", account, reason)
 }
 
 func tokenCreate(args []string) int {
@@ -1348,25 +1348,37 @@ func tokenCreate(args []string) int {
 		return 1
 	}
 	manage := c.file == "" && c.inline == "" && *out == "" && !curator && (!*operator || *name != "")
-	skippedSave := false
+	var skipReason string
 	if *endpoint != "" && c.acct.Route == nil && (manage || outputOwner != "") {
 		// A saved input already used the directory. For other inputs ep
 		// came from --endpoint and cannot establish where a token belongs.
 		address := ep
-		if !c.managedFile {
+		if manage {
+			// The explicit issuer works independently of the directory. Only
+			// the automatic save needs confirmation of its hosted address.
+			_, address, err = connectionLocate(ctx, defaultControlPlane, c.acct.ID)
+			if err != nil {
+				skipReason = "the directory lookup failed and Witself could not confirm --endpoint"
+			}
+			if err := checkConnectionBinding(c.name, c.acct, errConnectionChanged); err != nil {
+				fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+				return 1
+			}
+		} else if !c.managedFile {
 			address, err = accountDestination(ctx, c.name, c.acct, connectionLocate)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 				return 1
 			}
 		}
-		if !sameEndpoint(*endpoint, address) {
+		if skipReason == "" && !sameEndpoint(*endpoint, address) {
 			if outputOwner != "" {
 				fmt.Fprintf(os.Stderr, "witself: %v\n", tokenOutputError(outputOwner))
 				return 1
 			}
-			manage, skippedSave = false, true
+			skipReason = "--endpoint is not that account's server"
 		}
+		manage = manage && skipReason == ""
 	}
 	if *operator {
 		dest := *out
@@ -1389,8 +1401,8 @@ func tokenCreate(args []string) int {
 		if res.TokenID != "" {
 			fmt.Fprintf(os.Stderr, "created operator token %s\n", res.TokenID)
 		}
-		if skippedSave {
-			reportSkippedTokenSave(c.name)
+		if skipReason != "" {
+			reportSkippedTokenSave(c.name, skipReason)
 		}
 		if dest != "" && dest != "-" {
 			werr := c.checkTokenWrite(*out, outputOwner)
@@ -1437,8 +1449,8 @@ func tokenCreate(args []string) int {
 	if tokenID != "" && !curator {
 		fmt.Fprintf(os.Stderr, "created agent token %s\n", tokenID)
 	}
-	if skippedSave {
-		reportSkippedTokenSave(c.name)
+	if skipReason != "" {
+		reportSkippedTokenSave(c.name, skipReason)
 	}
 	dest := *out
 	if manage {

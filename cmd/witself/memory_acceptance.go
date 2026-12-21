@@ -229,14 +229,32 @@ func memoryAcceptancePrepare(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: acceptance runtime identity/token: %v\n", err)
 		return 1
 	}
-	addingPeerFile := state.PeerTokenFile == "" && *peerTokenFile != ""
-	if addingPeerFile {
-		state.PeerTokenEndpoint = conn.Endpoint
+	// A stream can authenticate this call, but a later prepare or verify
+	// must still use the previous peer selection (possibly a managed peer).
+	peerEndpoint := state.PeerTokenEndpoint
+	stream := false
+	if *peerTokenFile != "" {
+		info, err := os.Stat(*peerTokenFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "witself: acceptance peer identity/token: %v\n", err)
+			return 1
+		}
+		stream = !info.Mode().IsRegular()
+		if state.PeerTokenFile == "" {
+			peerEndpoint = conn.Endpoint
+		}
 	}
-	peerConn, peerSelf, err := acceptancePeerConnection(ctx, conn, *account, *realm, *peerAgent, *peerTokenFile, state.PeerTokenEndpoint)
+	peerConn, peerSelf, err := acceptancePeerConnection(ctx, conn, *account, *realm, *peerAgent, *peerTokenFile, peerEndpoint)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: acceptance peer identity/token: %v\n", err)
 		return 1
+	}
+	if stream {
+		fmt.Fprintln(os.Stderr, "witself: used the peer token stream once. The saved peer selection is unchanged.")
+	}
+	addingPeerFile := !stream && state.PeerTokenFile == "" && *peerTokenFile != ""
+	if addingPeerFile {
+		state.PeerTokenFile, state.PeerTokenEndpoint = *peerTokenFile, peerEndpoint
 	}
 	if err := acceptanceSameRealm(self.Identity, peerSelf.Identity); err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
@@ -256,7 +274,6 @@ func memoryAcceptancePrepare(args []string) int {
 		if addingPeerFile {
 			// Persist the pair only after both identities and the build match,
 			// even when there are no fixtures left to prepare.
-			state.PeerTokenFile = strings.TrimSpace(*peerTokenFile)
 			if err := state.write(*statePath); err != nil {
 				fmt.Fprintf(os.Stderr, "witself: save acceptance peer file: %v\n", err)
 				return 1
@@ -304,7 +321,7 @@ func memoryAcceptancePrepare(args []string) int {
 		state.RunState, err = runtimeacceptance.NewState(
 			runID, runtimeName, currentVersion, cfg.RuntimeVersion, build,
 			acceptanceIdentity(self.Identity), acceptanceIdentity(peerSelf.Identity),
-			*account, strings.TrimSpace(*peerTokenFile), len(reasons) == 0, reasons, baselineIDs, time.Now().UTC(),
+			*account, state.PeerTokenFile, len(reasons) == 0, reasons, baselineIDs, time.Now().UTC(),
 		)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "witself: create acceptance state: %v\n", err)

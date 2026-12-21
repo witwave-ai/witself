@@ -281,12 +281,14 @@ The CLI selects a local account from `--account`, then `WITSELF_ACCOUNT`, then
 locates the account. The selected account supplies its operator credential or
 the selected realm and agent supply their agent credential.
 
-A file under `WITSELF_HOME/tokens/accounts/` belongs to its saved account,
-including when reached through a symbolic link. The CLI checks the owner
-of an explicit token file before using it. A token piped through `/dev/stdin`
-or `/dev/fd/N` counts as your own independent file. On commands that accept a
-saved file, its owner takes the place of `default` if you haven't selected an
-account. Any explicit account must match the owner and any explicit address
+A file under `WITSELF_HOME/tokens/accounts/` belongs to its saved account.
+A symbolic link or file descriptor that resolves to a saved file keeps that
+file's owner. Commands that accept a saved file also accept a link to it
+under the same rules. A token piped through `/dev/stdin` or `/dev/fd/N`
+counts as your own independent file.
+
+When you use a saved file, its owner takes the place of `default` if you haven't
+selected an account. Any explicit account must match the owner and any explicit address
 must match its route or hosted directory address. Trailing slashes do not
 change the address. Other spellings, including a different host name,
 count as different addresses. To use another server with a routed account,
@@ -1159,7 +1161,12 @@ with `--endpoint=`. When changing accounts, `--endpoint=` lets Witself infer
 the new account's only agent. Supply `--agent` to choose among several.
 
 When you give `memory acceptance prepare` a `--peer-token-file`, use a file
-for the subject's current server. The private state records that address
+for the subject's current server. A pipe, socket or character device supplies
+the peer token once. The CLI reports this on stderr and keeps the previous
+peer selection for the next run. If no file was recorded, the next run
+uses the managed peer unless you supply the flag again.
+
+For a regular peer file, the private state records the server address
 alongside the file path. If the address changes or an older state lacks it,
 `verify` and resumed preparation stop before reading the peer file. Start a
 new run with `witself memory acceptance prepare --runtime RUNTIME --peer-agent NAME --peer-token-file FILE`
@@ -5686,12 +5693,17 @@ witself token create --endpoint URL --token-file OPERATOR_TOKEN_FILE --operator 
 it uses the selected account. With or without `--endpoint`, an `--out` path
 in saved account storage must belong to that account, and the server issuing
 the token must match its local route or hosted directory address. The CLI
-refuses any other saved path or destination before requesting a token.
+checks where links point even when the target file does not yet exist.
+It refuses any other account's path or a mismatched server before requesting
+a token.
 
 For a hosted account, the CLI checks an explicit `--endpoint` against the
 directory before automatically saving a new agent or named operator token.
-If the addresses differ, the CLI prints the token once and explains why it
-skipped the save. To keep the token, use `--out FILE` outside saved accounts.
+If the addresses differ or the lookup fails, the CLI prints the token once
+on stdout and explains why it skipped the save. An explicit `--out` inside
+saved storage still requires confirmation. To keep the token without a
+directory lookup, use `--out FILE` outside saved accounts with an independent
+input or the named account's operator credential.
 
 For a routed account, automatic saves use the route's own address. To create
 a token on another server, specify that server's `--endpoint`, an independent

@@ -35,6 +35,10 @@ func tokenIssuer(t *testing.T, input, fresh string) *guardServer {
 		switch r.URL.Path {
 		case "/v1/agents/agt_fresh/tokens":
 			reply["agent_token"] = fresh
+		case "/v1/agents/agt_fresh/curator-tokens":
+			reply["agent_token"] = fresh
+			reply["access_profile"] = "curator-preview"
+			reply["expires_at"] = "2030-01-01T00:00:00Z"
 		case "/v1/operators/self/tokens":
 			reply["operator_token"] = fresh
 		default:
@@ -276,6 +280,7 @@ func TestTokenFileDocumentation(t *testing.T) {
 	}
 	doc := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	for _, tc := range []struct{ heading, phrase string }{
+		{"## Environment Variables", "Commands that accept a saved file also accept a link to it under the same rules"},
 		{"## Environment Variables", "piped through `/dev/stdin` or `/dev/fd/N` counts as your own independent file"},
 		{"### `witself token create`", "uses the account that owns a saved `--token-file`"},
 		{"### `witself token create`", "With or without `--endpoint`, an `--out` path in saved account storage must belong to that account"},

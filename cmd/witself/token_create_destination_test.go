@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -101,6 +102,71 @@ func TestHostedTokenCreateDestination(t *testing.T) {
 					}
 				} else if data, err := os.ReadFile(out); err != nil || strings.TrimSpace(string(data)) != fresh || stdout != "" {
 					t.Error("expected the new credential only at its selected destination")
+				}
+			})
+		}
+	}
+}
+
+func TestTokenCreateExplicitHostedEndpointOffline(t *testing.T) {
+	for _, kind := range []string{"operator", "agent"} {
+		for _, mode := range []string{"automatic", "stdout", "outside", "saved", "rebound"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				t.Setenv("HOME", t.TempDir())
+				connectionRouteTestHome(t, nil)
+				fresh := rand.Text()
+				issuer := tokenIssuer(t, connectionRouteOwner, fresh)
+				lookups := 0
+				connectionRouteTestLocator(t, func(context.Context, string, string) (string, string, error) {
+					lookups++
+					if mode == "rebound" {
+						if err := local.SetRoute(connectionRouteAccount, issuer.route()); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return "", "", errors.New("fixture directory offline")
+				})
+				args := []string{"token", "create", "--account", connectionRouteAccount, "--endpoint", issuer.url}
+				if kind == "operator" {
+					args = append(args, "--operator", "--name", "review")
+				} else {
+					args = append(args, "--agent", "agt_fresh")
+				}
+				out := filepath.Join(t.TempDir(), "result")
+				switch mode {
+				case "stdout":
+					args = append(args, "--out", "-")
+				case "outside":
+					args = append(args, "--out", out)
+				case "saved":
+					args = append(args, "--out", managedOperatorTokenPath(connectionRouteAccount, "review"))
+				}
+				if mode != "rebound" {
+					defer assertHomeUnchanged(t, os.Getenv("WITSELF_HOME"))()
+				}
+				stdout, stderr, code := capturePlanCLI(t, func() int { return run(args) })
+				if mode == "saved" || mode == "rebound" {
+					if code != 1 || stdout != "" || issuer.requests.Load() != 0 || lookups != 1 {
+						t.Error("unconfirmed saved output or changed binding must stop before issuance")
+					}
+					return
+				}
+				if code != 0 || issuer.requests.Load() != 1 || strings.Contains(stderr, fresh) {
+					t.Fatalf("explicit endpoint failed, exit %d, requests %d", code, issuer.requests.Load())
+				}
+				if mode == "outside" {
+					if data, err := os.ReadFile(out); err != nil || string(data) != fresh+"\n" || stdout != "" {
+						t.Error("expected file-only output")
+					}
+				} else if stdout != fresh+"\n" {
+					t.Error("expected the credential once on stdout")
+				}
+				if mode == "automatic" {
+					if lookups != 1 || !strings.Contains(stderr, "directory lookup failed") || !strings.Contains(stderr, "--out FILE") {
+						t.Error("missing explanation for skipped automatic save")
+					}
+				} else if lookups != 0 || strings.Contains(stderr, "not saved") {
+					t.Error("independent output consulted the directory or warned about a save")
 				}
 			})
 		}

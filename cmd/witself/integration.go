@@ -59,9 +59,17 @@ var (
 
 var errSavedAccountTokenFile = errors.New("this token file belongs to a saved account")
 
-// Follow links on both sides. The last components may not yet exist when a
-// command checks an output path. Resolve links before cleaning "..".
 func savedTokenOwner(path string) (string, error) {
+	return tokenPathOwner(path, false)
+}
+
+func tokenOutputOwner(path string) (string, error) {
+	return tokenPathOwner(path, true)
+}
+
+// Follow links on both sides. Input paths can become persistent integration
+// settings, while --out is used literally by MkdirAll and WriteFile.
+func tokenPathOwner(path string, output bool) (string, error) {
 	if path == "" {
 		return "", nil
 	}
@@ -69,7 +77,12 @@ func savedTokenOwner(path string) (string, error) {
 	if err != nil {
 		return "", nil // No state directory means there is no saved account.
 	}
-	root, err := cleanCopilotAbsolutePath("saved accounts", filepath.Join(home, "tokens", "accounts"))
+	root := filepath.Join(home, "tokens", "accounts")
+	if output {
+		root, err = resolveTokenOutput(root)
+	} else {
+		root, err = cleanCopilotAbsolutePath("saved accounts", root)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -82,21 +95,11 @@ func savedTokenOwner(path string) (string, error) {
 		}
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		// A new file can have a relative parent. Resolve it before Abs
-		// cleans a traversal through a link. The final check still rejects
-		// a dangling link in place of the new file.
-		for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == filepath.Separator }) {
-			if part == ".." {
-				dir, file := filepath.Split(path)
-				parent, err := filepath.EvalSymlinks(dir)
-				if err != nil {
-					return "", err
-				}
-				path = filepath.Join(parent, file)
-				break
-			}
+		if output {
+			resolved, err = resolveTokenOutput(path)
+		} else {
+			resolved, err = resolveMissingTokenInput(path)
 		}
-		resolved, err = cleanCopilotAbsolutePath("token file", path)
 	}
 	if err != nil {
 		return "", err
@@ -134,6 +137,78 @@ func savedTokenOwner(path string) (string, error) {
 		resolved = parent
 	}
 	return "", nil
+}
+
+func resolveMissingTokenInput(path string) (string, error) {
+	// A new file can have a relative parent. Resolve it before Abs
+	// cleans a traversal through a link. The final check still rejects
+	// a dangling link in place of the new file.
+	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == filepath.Separator }) {
+		if part == ".." {
+			dir, file := filepath.Split(path)
+			parent, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				return "", err
+			}
+			path = filepath.Join(parent, file)
+			break
+		}
+	}
+	return cleanCopilotAbsolutePath("token file", path)
+}
+
+// Walk in filesystem order, so a link takes effect before a following "..".
+// A missing component is retained, including the target of a dangling link.
+// Keep walking in case ".." returns to an existing directory with more links.
+func resolveTokenOutput(path string) (string, error) {
+	var base string
+	for links := 0; links <= 255; links++ {
+		path = filepath.FromSlash(path)
+		volume := filepath.VolumeName(path)
+		path = path[len(volume):]
+		root := volume
+		if strings.HasPrefix(path, string(filepath.Separator)) {
+			root += string(filepath.Separator)
+		}
+		if base == "" || root != "" {
+			start, err := filepath.Abs(root)
+			if err != nil {
+				return "", err
+			}
+			base, err = filepath.EvalSymlinks(start)
+			if err != nil {
+				return "", err
+			}
+		}
+		for path != "" {
+			var part string
+			part, path, _ = strings.Cut(path, string(filepath.Separator))
+			if part == "" || part == "." {
+				continue
+			}
+			next := filepath.Join(base, part)
+			info, err := os.Lstat(next)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+			if err != nil || info.Mode()&os.ModeSymlink == 0 {
+				base = next
+				continue
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			// A relative target starts at the link's parent. Do not Join
+			// the unprocessed tail, which could clean across another link.
+			path = target + string(filepath.Separator) + path
+			break
+		}
+		if path == "" {
+			return base, nil
+		}
+	}
+	return "", errors.New("too many symbolic links in token output path")
 }
 
 func savedAccountTokenFile(path string) (bool, error) {
