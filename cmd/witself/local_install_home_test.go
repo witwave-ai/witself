@@ -234,6 +234,14 @@ func TestLocalHomeTraversalErrors(t *testing.T) {
 				}
 			}
 			t.Setenv("WITSELF_HOME", home)
+			if layout == "missing-parent" || layout == "file-parent" || layout == "permission" {
+				// The raw spelling cannot be traversed, so it holds nothing; the
+				// cleaned spelling, where files are stored, is outside the root.
+				if inside, err := localHomeInsideInstallation(f.root); inside || err != nil {
+					t.Fatalf("%s: inside=%v err=%v, want false, nil", layout, inside, err)
+				}
+				return
+			}
 			for _, verb := range []string{"install", "remove"} {
 				liCheckHomeRefusal(t, f, localCellReceipt{Operation: verb, Outcome: "refused", Reason: "request_invalid"})
 			}

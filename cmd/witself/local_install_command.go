@@ -227,18 +227,25 @@ func localHomeInsideInstallation(root string) (bool, error) {
 		return false, err
 	}
 	// Opening the directory follows links before "..", but joining a saved
-	// filename cleans ".." first. Resolve both even if the first is inside,
-	// since a resolution error in either path makes the request invalid.
-	inside := false
+	// filename cleans ".." first. A spelling the kernel cannot traverse holds
+	// nothing, so it is skipped; the request is invalid only when neither
+	// spelling resolves.
+	inside, resolved := false, false
+	var firstErr error
 	for _, path := range slices.Compact([]string{home, filepath.Clean(home)}) {
 		dir, err := localPhysicalDirectory(path)
 		if err != nil {
-			return false, err
+			firstErr = cmp.Or(firstErr, err)
+			continue
 		}
+		resolved = true
 		// Absolute paths on different volumes cannot be nested.
 		if rel, err := filepath.Rel(physical, dir); err == nil && filepath.IsLocal(rel) {
 			inside = true
 		}
+	}
+	if !resolved {
+		return false, firstErr
 	}
 	return inside, nil
 }

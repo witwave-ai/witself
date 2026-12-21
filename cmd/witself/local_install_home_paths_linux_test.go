@@ -115,7 +115,7 @@ func TestLocalHomePaths(t *testing.T) {
 }
 
 func TestLocalHomeOutside(t *testing.T) {
-	for _, layout := range []string{"prefix", "reverse", "sibling", "root-alias", "home-ancestor", "trailing", "parent", "missing"} {
+	for _, layout := range []string{"prefix", "reverse", "sibling", "root-alias", "home-ancestor", "trailing", "parent", "missing", "bad-before-parent"} {
 		t.Run(layout, func(t *testing.T) {
 			f := liSetup(t)
 			root, home := f.root, f.home
@@ -140,6 +140,9 @@ func TestLocalHomeOutside(t *testing.T) {
 				home = f.dir + "/../.witself"
 			case "missing":
 				home = filepath.Join(home, "absent", "child")
+			case "bad-before-parent":
+				// The kernel cannot traverse "bad", so files live at the cleaned path.
+				home = f.dir + "/bad/../.witself"
 			}
 			t.Setenv("WITSELF_HOME", home)
 			if layout != "missing" {
@@ -154,7 +157,7 @@ func TestLocalHomeOutside(t *testing.T) {
 }
 
 func TestLocalHomeGuard(t *testing.T) {
-	for _, layout := range []string{"equal", "chain", "suffix", "parent", "relative", "raw-error", "clean-error", "raw-inside-clean-error"} {
+	for _, layout := range []string{"equal", "chain", "suffix", "parent", "relative", "raw-error", "clean-error", "raw-inside-clean-error", "both-error"} {
 		t.Run(layout, func(t *testing.T) {
 			f := liSetup(t)
 			liMust(t, trust.CreateInstallation(t.Context(), f.root, liID))
@@ -178,7 +181,11 @@ func TestLocalHomeGuard(t *testing.T) {
 				t.Chdir(f.dir)
 				home = "../cell/home/.witself"
 			case "raw-error":
+				// The raw spelling cannot be traversed; the cleaned one is inside.
 				home = cell + "/missing/../.witself"
+			case "both-error":
+				liMust(t, os.WriteFile(filepath.Join(f.parent, "file"), nil, 0600))
+				home = filepath.Join(f.parent, "file", ".witself")
 				want = localCellReceipt{Outcome: "refused", Reason: "request_invalid"}
 			case "clean-error", "raw-inside-clean-error":
 				target := f.dir
@@ -190,9 +197,16 @@ func TestLocalHomeGuard(t *testing.T) {
 				liMust(t, os.Symlink(child, filepath.Join(f.parent, "alias")))
 				liMust(t, os.WriteFile(f.home, nil, 0600))
 				home = f.parent + "/alias/../.witself"
-				want = localCellReceipt{Outcome: "refused", Reason: "request_invalid"}
 			}
 			t.Setenv("WITSELF_HOME", home)
+			if layout == "clean-error" {
+				// Only the raw spelling resolves, outside the root: not nested.
+				inside, err := localHomeInsideInstallation(f.root)
+				if inside || err != nil {
+					t.Fatalf("clean-error: inside=%v err=%v, want false, nil", inside, err)
+				}
+				return
+			}
 			// No action, even a read of the account store, should be reached.
 			f.a = localCellActions{}
 			for _, verb := range []string{"install", "remove"} {
