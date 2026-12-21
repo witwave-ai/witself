@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -35,7 +38,35 @@ func curatorTestExecutable(t *testing.T, role string) string {
 		t.Fatal(err)
 	}
 	t.Setenv("CURATOR_TEST_PROCESS", role)
-	return path
+	if role == "continuation" {
+		return path
+	}
+
+	// Keep --provider-path distinct from the CLI even though both run TestMain.
+	name := "test-" + role
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	provider := filepath.Join(t.TempDir(), name)
+	src, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+	dst, err := os.OpenFile(provider, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		t.Fatal(copyErr)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	t.Setenv("CURATOR_TEST_PROVIDER_PATH", provider)
+	return provider
 }
 
 func TestMain(m *testing.M) {
@@ -47,9 +78,30 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	case "claude-code", "cursor":
+		if want := os.Getenv("CURATOR_TEST_PROVIDER_PATH"); want == "" || os.Args[0] != want {
+			os.Exit(1)
+		}
 		os.Exit(runCuratorTestProvider(role, os.Args[1:]))
 	default:
 		os.Exit(m.Run())
+	}
+}
+
+func TestCuratorProviderRejectsCLIExecutable(t *testing.T) {
+	cli, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"claude-code", "cursor"} {
+		t.Run(role, func(t *testing.T) {
+			if curatorTestExecutable(t, role) == cli {
+				t.Fatal("provider path must differ from the CLI executable")
+			}
+			err := exec.CommandContext(t.Context(), cli, "--version").Run()
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+				t.Fatalf("CLI invoked as provider returned %v, want exit status 1", err)
+			}
+		})
 	}
 }
 
