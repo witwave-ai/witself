@@ -409,6 +409,49 @@ These are operator checks. Assembly does not authenticate the delegation or
 read its signature envelope. Afterwards, use the Go verifier with the production
 root to authenticate the delegation and verify the signed set before release.
 
+## Publishing a component set
+
+Build `component-set-owner` and `trust-ceremony` together in a clean checkout
+and build `component-release` at the release commit. Put all three programs
+in one directory. Run the owner tool on Linux or macOS. There is no production
+root in this build yet. Authenticate the initial root independently and
+check the printed key ID.
+
+1. Run `component-set-owner prepare` with the full commit from the owner's
+   clone. Never take the commit from the release page. Check the local
+   `origin/main` before starting. The tool does not fetch. Supply absolute
+   paths to the clone, work directory, public keys, delegation and any
+   rotations in order. Keep each authority envelope beside its document.
+2. Run `rehearse`, copy the indicated directory to Linux amd64, run
+   `sh install-check.sh` with the tag and return the result with
+   `rehearse --result`. Check the tag, commit, authority and release
+   sequences, key IDs, archive measurements and dates on the signing sheet.
+   Where you sign, independently compare the document's size and SHA-256
+   with the sheet. Sign those exact bytes with RSASSA-PKCS1-v1_5 and SHA-256.
+3. Give the raw 384-byte signature to `finish --signature`. Check the upload
+   list and confirm the tag and document digest with `finish --publish`.
+   Repeat the Linux check with the published copy and use `finish --result`
+   to confirm completion.
+
+To start over, move the tag directory away, and only if you have neither
+signed the document nor published it. After signing, keep the directory and the
+raw signature. Once the document is on the release, keep the directory
+even if the signature upload stopped.
+
+After a stop, follow the repair instructions and retry. If the tool has
+already accepted the signature, continue with the `finish --publish`
+command it prints. It rechecks the release and skips matching uploads.
+Investigate unfinished assets before removing just the interrupted upload.
+Move stray files and damaged copies aside so you can recover the originals.
+Use a fresh copy for each Linux check.
+
+If `document/` is lost, run `prepare` with the original inputs. It reproduces
+the document with the issue and expiry times from the verified signed copy
+or, if the directory was lost after publication, from the release. Check
+that you published that document before signing. If a published archive
+changed, restore the original on the release or use a new release. Changing
+signed bytes requires a new release.
+
 ## Closed outcome reasons
 
 All outcomes and errors contain fixed codes, not source bytes, paths or key
