@@ -72,3 +72,41 @@ func TestCapturePacingRecoversPrivateStagingFile(t *testing.T) {
 		}
 	}
 }
+
+func TestCapturePacingRejectsChangedIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), capturePacingFile)
+	record := []byte(`{"version":1}`)
+	if err := os.WriteFile(path, record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := lstatCapturePacing(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, problem := readObservedCapturePacing(path, before); got != nil || problem != "pacing-unavailable" {
+		t.Fatalf("replacement pacing record returned record=%v, problem=%q", got, problem)
+	}
+}
+
+func TestCapturePacingRejectsFinalSymlink(t *testing.T) {
+	path := filepath.Join(t.TempDir(), capturePacingFile)
+	target := path + ".regular"
+	if err := os.WriteFile(target, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows symlink fixture unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if got, problem := readCapturePacing(path); got != nil || problem != "pacing-invalid" {
+		t.Fatalf("linked pacing record returned record=%v, problem=%q", got, problem)
+	}
+}

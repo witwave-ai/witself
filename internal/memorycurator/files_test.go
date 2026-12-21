@@ -152,7 +152,7 @@ func TestCuratorReadRejectsChangedIdentity(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.Lstat(path)
+	before, err := lstatCuratorFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

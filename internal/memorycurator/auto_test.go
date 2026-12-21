@@ -71,6 +71,7 @@ func TestAutoStoreEnableIsPrivateValueFreeAndRequiresTranscriptGrant(t *testing.
 		t.Fatal(err)
 	}
 	settings := validAutoSettings(store)
+	settings.AgentID = "agent_1"
 	settings.AllowTranscriptContent = false
 	if _, err := store.Enable(settings); err == nil || !strings.Contains(err.Error(), "transcript content authorization") {
 		t.Fatalf("Enable() without transcript grant error = %v", err)

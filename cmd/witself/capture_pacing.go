@@ -115,7 +115,7 @@ func loadCapturePacing(runtime string) *capturePacing {
 }
 
 func readCapturePacing(path string) (*capturePacingRecord, string) {
-	info, err := os.Lstat(path)
+	info, err := lstatCapturePacing(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ""
 	}
@@ -125,13 +125,17 @@ func readCapturePacing(path string) (*capturePacingRecord, string) {
 	if !info.Mode().IsRegular() || !privateFileMode(info.Mode()) || info.Size() > maxCapturePacingSize {
 		return nil, "pacing-invalid"
 	}
+	return readObservedCapturePacing(path, info)
+}
+
+func readObservedCapturePacing(path string, info os.FileInfo) (*capturePacingRecord, string) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, "pacing-unavailable"
 	}
 	defer func(file *os.File) { _ = file.Close() }(file)
 	opened, err := file.Stat()
-	if err != nil || !os.SameFile(info, opened) {
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		return nil, "pacing-unavailable"
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, maxCapturePacingSize+1))

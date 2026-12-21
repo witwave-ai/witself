@@ -18,7 +18,7 @@ func privateFileModeForPlatform(platform string, mode os.FileMode) bool {
 	return fileModeMatchesPlatform(platform, mode&0o077, 0)
 }
 
-// readPrivateFile binds the read to the regular file observed by Lstat.
+// readPrivateFile binds the read to the regular file observed by lstatCuratorFile.
 func readPrivateFile(path, kind string, named os.FileInfo) ([]byte, error) {
 	if !regularCuratorFile(named) {
 		return nil, fmt.Errorf("%s %s is not a regular file", kind, path)

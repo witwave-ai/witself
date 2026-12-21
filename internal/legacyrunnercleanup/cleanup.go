@@ -351,7 +351,7 @@ func checkMarkerDirectory(directory string) error {
 // Completed reports whether this one-time upgrade cleanup already finished.
 func (c Cleaner) Completed() (bool, error) {
 	path := c.completionMarkerPath()
-	info, err := os.Lstat(path)
+	info, err := lstatMarkerFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -364,6 +364,10 @@ func (c Cleaner) Completed() (bool, error) {
 	if !markerModeMatches(runtime.GOOS, info.Mode(), 0) || !plainMarkerEntry(info) {
 		return false, fmt.Errorf("legacy runner cleanup marker %s must be a private regular file", path)
 	}
+	return readCompletionMarker(path, info)
+}
+
+func readCompletionMarker(path string, info os.FileInfo) (bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return false, err

@@ -1010,7 +1010,7 @@ type autoFileSnapshot struct {
 }
 
 func snapshotAutoFile(path string) (autoFileSnapshot, error) {
-	info, err := os.Lstat(path)
+	info, err := lstatCuratorFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return autoFileSnapshot{}, nil
 	}
@@ -1142,7 +1142,7 @@ func (s AutoStore) writeWakeExclusive(marker AutoWakeMarker) error {
 }
 
 func (s AutoStore) readJSON(path string, target any) error {
-	info, err := os.Lstat(path)
+	info, err := lstatCuratorFile(path)
 	if err != nil {
 		return err
 	}

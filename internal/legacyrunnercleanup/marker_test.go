@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -76,5 +77,26 @@ func TestCleanupCompletionMarkerRequiresExactContent(t *testing.T) {
 	}
 	if complete, err := cleaner.Completed(); complete || err == nil {
 		t.Fatal("accepted unexpected marker contents")
+	}
+}
+
+func TestCleanupCompletionMarkerRejectsChangedIdentity(t *testing.T) {
+	cleaner := testCleaner(t, runtime.GOOS)
+	if err := cleaner.MarkCompleted(); err != nil {
+		t.Fatal(err)
+	}
+	path := cleaner.completionMarkerPath()
+	before, err := lstatMarkerFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("completed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if complete, err := readCompletionMarker(path, before); complete || err == nil || !strings.Contains(err.Error(), "changed while opening") {
+		t.Fatalf("replacement marker returned complete=%t, err=%v", complete, err)
 	}
 }

@@ -168,7 +168,7 @@ func (s FileStateStore) Load(launchID string) (LaunchState, error) {
 	if err != nil {
 		return LaunchState{}, err
 	}
-	info, err := os.Lstat(path)
+	info, err := lstatCuratorFile(path)
 	if err != nil {
 		return LaunchState{}, err
 	}
