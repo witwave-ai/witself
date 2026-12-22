@@ -77,6 +77,10 @@ func TestInstallCodexMemoryRoutingInstructionsIsIdempotentAndPreservesContent(t 
 	if err := os.WriteFile(path, original, 0o640); err != nil {
 		t.Fatal(err)
 	}
+	// The umask can clear bits of the mode given to WriteFile.
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := installCodexMemoryRoutingInstructions(); err != nil {
 		t.Fatal(err)
@@ -219,6 +223,10 @@ func TestCodexMemoryRoutingInstructionsPreserveEmptyFileAndSymlink(t *testing.T)
 		}
 		path := filepath.Join(codexHome, "AGENTS.md")
 		if err := os.WriteFile(path, nil, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		// The umask can clear bits of the mode given to WriteFile.
+		if err := os.Chmod(path, 0o640); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := installCodexMemoryRoutingInstructions(); err != nil {
@@ -392,6 +400,10 @@ func TestCodexInstallRestoresRoutingInstructionsWhenMCPRegistrationFails(t *test
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, original, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// The umask can clear bits of the mode given to WriteFile.
+	if err := os.Chmod(path, 0o640); err != nil {
 		t.Fatal(err)
 	}
 
