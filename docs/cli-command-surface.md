@@ -7020,12 +7020,13 @@ unit. If the manager confirms an owned registration, removal can also ask a
 running host to shut down before unregistering the unit. Otherwise a held
 host lock reports `busy`. Stop a foreground host with Ctrl-C in its terminal.
 
-If the manager is unreachable, removal requires either no `service/registered`
-record or both recorded entries to be gone. All unit and enablement
-directories must also be searchable and clear of entries for this unit.
-Without a descriptor, a recorded unit must be absent even if the manager is
-reachable. In either case removal requires an existing, free host lock and
-no live cell process. A held or missing lock or a live child reports `busy`.
+If the manager is unreachable, removal can proceed only when there is
+no `service/registered` record or both recorded entries are gone. All unit
+and enablement directories must also be searchable and clear of entries for
+this unit. Without a descriptor, a recorded unit must be absent even if the
+manager is reachable. In either case the host lock must exist. Removal must
+be able to take the host lock and confirm that no cell process is alive.
+A held or missing lock or a live child reports `busy`.
 Stop a managed host through its service manager. Only if the lock is free
 and every survivor is verified as this installation's, run
 `witself local start`, stop it with Ctrl-C, then retry removal. For a missing
