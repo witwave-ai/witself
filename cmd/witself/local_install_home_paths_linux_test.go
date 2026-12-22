@@ -251,7 +251,7 @@ func TestLocalHomeRoots(t *testing.T) {
 					want.Reason, want.Message = "unreadable", liUnreadableRoot
 				}
 				if verb == "install" && runtime.GOARCH != "amd64" {
-					want.Reason = "unsupported"
+					want.Reason, want.Message = "unsupported", ""
 				}
 				liHomeCLI(t, f, "unused", 1, want)
 				if !maps.Equal(before, lcaTree(t, f.parent)) || os.Getenv("WITSELF_RUNTIME") != "initial" {
