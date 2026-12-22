@@ -30,7 +30,7 @@ func TestServicePublicationWait(t *testing.T) {
 		t.Run(site, func(t *testing.T) {
 			// Use the service fixture's building blocks without installing its
 			// package-wide removal adapter. Each launch gets its own login.
-			root := filepath.Join(t.TempDir(), "cell")
+			root := filepath.Join(shortTempDir(t), "cell")
 			home := removeLogin(t, root)
 			t.Setenv("WITSELF_RUNTIME", "local")
 			dir := filepath.Join(home, "config", "systemd", "user")

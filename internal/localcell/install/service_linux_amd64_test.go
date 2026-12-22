@@ -20,16 +20,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The control socket must fit in 107 bytes below the root. A long TMPDIR (a
+// gate's private one, for example) or a long test name leaves no room below
+// the limit, so a root that gets a socket starts from this short parent.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "lcs-")
+	removeMust(t, err)
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error("could not remove the short temporary folder")
+		}
+	})
+	return dir
+}
+
 // A finished installation has its database directory.
 func serviceFixture(t *testing.T) (RemoveRequest, *removeManager) {
 	t.Helper()
-	// The control socket must fit in 107 bytes below the root. A long TMPDIR
-	// (a gate's private one, for example) leaves no room below the limit, so
-	// the fixture's temporary folders start from a short parent.
-	short, err := os.MkdirTemp("/tmp", "lcs-")
-	removeMust(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(short) })
-	t.Setenv("TMPDIR", short)
+	t.Setenv("TMPDIR", shortTempDir(t))
 	r, manager := removeFixture(t)
 	removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
 	return r, manager

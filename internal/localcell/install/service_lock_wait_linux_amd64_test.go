@@ -436,7 +436,7 @@ func checkWaitTree(t *testing.T, root string) func() {
 }
 
 func TestServiceWaitIdentity(t *testing.T) {
-	parent := t.TempDir()
+	parent := shortTempDir(t)
 	for _, mode := range []string{"start", "register"} {
 		for _, tc := range []struct {
 			name, state string
@@ -543,7 +543,7 @@ func (c *stopContention) Err() error {
 }
 
 func TestServicePrepareRetryFlag(t *testing.T) {
-	parent := t.TempDir()
+	parent := shortTempDir(t)
 	for _, mode := range []string{"start", "register"} {
 		for _, site := range []string{"first", "after-status", "after-inspect", "locked", "nested-stop", "injected-after-publication"} {
 			for _, reason := range []trust.Reason{trust.ReasonInstallationBusy, trust.ReasonInstallationInvalid} {
