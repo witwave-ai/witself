@@ -38,6 +38,19 @@ func TestHostInstallationIdentity(t *testing.T) {
 	binary := buildHost(t)
 	for _, row := range []string{"other", "empty", "same"} {
 		t.Run(row, func(t *testing.T) {
+			// Keep the fixture root within 86 bytes for the control socket
+			// even when the gate supplies a long temporary directory.
+			short, err := os.MkdirTemp("/tmp", "hi-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(short); err != nil {
+					t.Error(err)
+				}
+			})
+			t.Setenv("TMPDIR", short)
+			t.Setenv("GOTMPDIR", "")
 			fixture, _ := stageHost(t, binary, false)
 			installed := stagedInstallation(t, fixture)
 			value := map[string]string{"other": "lc_abcdefghijklmnox", "empty": "", "same": installed}[row]
