@@ -594,6 +594,94 @@ func (s *managedService) blocked() {
 	serviceGuards(t, s.root, false, false)
 }
 
+func (s *managedService) remove() managedReceipt {
+	s.t.Helper()
+	r := s.local(0, "remove", "--installation-id", s.id, "--account", "test")
+	s.removed = true
+	managedAbsent(s.t, s.root, s.unit, s.link)
+	return r
+}
+
+func (s *managedService) removeBeforeStart(account local.Account, got Result) {
+	t := s.t
+	state, err := s.cell.Inspect(t.Context())
+	if err != nil {
+		t.Fatal("cannot inspect the installation before removal")
+	}
+	if state.Manifest == nil {
+		t.Fatal("missing manifest before removal")
+	}
+	if state.Manifest.InstallationID != s.id {
+		t.Fatal("manifest belongs to another installation")
+	}
+	if state.Manifest.AccountID != "" {
+		t.Fatal("blocked start recorded a manifest account ID")
+	}
+
+	_, before, err := local.ResolveAccount("test")
+	if err != nil || !reflect.DeepEqual(before, account) {
+		t.Fatal("missing or incorrect binding before removal")
+	}
+	operator, err := local.TokenPath("test")
+	if err != nil {
+		t.Fatal("cannot locate the test operator file")
+	}
+	agent, err := local.AgentTokenPath("test", "default", "default")
+	if err != nil {
+		t.Fatal("cannot locate the test agent file")
+	}
+	// Check the two canonical fixture files directly. The sign-in readers
+	// trim whitespace and can fall back to legacy paths.
+	files := []struct {
+		kind, path string
+		token      Token
+		info       os.FileInfo
+		data       []byte
+	}{
+		{kind: "operator", path: operator, token: got.OperatorToken},
+		{kind: "agent", path: agent, token: got.AgentToken},
+	}
+	for i := range files {
+		f := &files[i]
+		f.info, err = os.Lstat(f.path)
+		if err != nil || f.info.Mode() != 0600 {
+			t.Fatalf("missing or unsafe %s file before removal", f.kind)
+		}
+		f.data = fixtureBytes(t, f.path)
+		if !bytes.Equal(f.data, []byte(f.token.Reveal()+"\n")) {
+			t.Fatalf("incorrect %s file before removal", f.kind)
+		}
+	}
+
+	r := s.remove()
+	if r.SignIn != "kept" {
+		t.Fatal("pre-start removal did not report a kept sign-in")
+	}
+	if r.Message != "The cell could no longer name its account, so the sign-in was kept. If it was this installation's, delete it with witself account forget." {
+		t.Fatal("pre-start removal omitted the missing account ID explanation or forget advice")
+	}
+	_, after, err := local.ResolveAccount("test")
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatal("pre-start removal changed the saved binding")
+	}
+	for _, f := range files {
+		info, err := os.Lstat(f.path)
+		if err != nil || !os.SameFile(info, f.info) || info.Mode() != f.info.Mode() || !bytes.Equal(fixtureBytes(t, f.path), f.data) {
+			t.Fatalf("pre-start removal changed the %s file", f.kind)
+		}
+	}
+
+	s.command(0, "account", "forget", "--account", "test", "--yes")
+	for _, f := range files {
+		if _, err := os.Lstat(f.path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cannot confirm forget removed the %s file", f.kind)
+		}
+	}
+	if local.LocalSignInFree("test") != nil {
+		t.Fatal("forget did not free the saved sign-in name")
+	}
+}
+
 func TestManagedService(t *testing.T) {
 	pg := os.Getenv("WITSELF_LOCALCELL_PGBIN")
 	if pg == "" {
@@ -688,15 +776,16 @@ func TestManagedService(t *testing.T) {
 			}
 			if name == "lifecycle" {
 				s.exercise()
+				if s.remove().SignIn != "cleared" {
+					t.Fatal("lifecycle removal did not report a cleared sign-in")
+				}
+				if local.LocalSignInFree("test") != nil {
+					t.Fatal("lifecycle removal did not free the saved sign-in name")
+				}
 			} else {
 				s.blocked()
+				s.removeBeforeStart(account, got)
 			}
-			r := s.local(0, "remove", "--installation-id", s.id, "--account", "test")
-			s.removed = true
-			if r.SignIn != "cleared" || local.LocalSignInFree("test") != nil {
-				t.Fatal("sign-in not cleared")
-			}
-			managedAbsent(t, s.root, s.unit, s.link)
 		})
 	}
 }
