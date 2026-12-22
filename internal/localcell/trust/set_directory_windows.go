@@ -1,13 +1,13 @@
-package main
+package trust
 
 import (
 	"os"
 	"syscall"
 )
 
-func openHarnessTrustInput(path string) (*os.File, error) { return os.Open(path) }
+func openTrustInput(path string) (*os.File, error) { return os.Open(path) }
 
-func harnessTrustInputSafe(info os.FileInfo) bool {
+func trustInputSafe(info os.FileInfo) bool {
 	if info == nil || info.Mode()&os.ModeSymlink != 0 {
 		return false
 	}

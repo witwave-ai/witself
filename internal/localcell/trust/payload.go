@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -142,6 +143,20 @@ func StageGeneration(ctx context.Context, verifier *Verifier, state TrustState, 
 }
 
 func stageGeneration(ctx context.Context, verifier *Verifier, state TrustState, set VerifiedSet, components []Component, archives map[string]string, root string, budget uint64) (Generation, error) {
+	g, err := checkStage(verifier, state, set, components, root)
+	if err != nil {
+		return Generation{}, err
+	}
+	err = withWriterSession(ctx, root, func(s *writerSession) error {
+		return stageAcceptedGeneration(ctx, s, g, archives, verifier.options.Clock, budget)
+	})
+	if err != nil {
+		return Generation{}, err
+	}
+	return g, nil
+}
+
+func checkStage(verifier *Verifier, state TrustState, set VerifiedSet, components []Component, root string) (Generation, error) {
 	if verifier == nil || state == nil {
 		return Generation{}, ReasonNotInstalled
 	}
@@ -182,12 +197,6 @@ func stageGeneration(ctx context.Context, verifier *Verifier, state TrustState, 
 	// An explicitly supplied root still cannot be PGDATA or its descendant.
 	// Observe only the PostgreSQL marker's presence; never read database files.
 	if err := payloadLocation(root); err != nil {
-		return Generation{}, err
-	}
-	err = withWriterSession(ctx, root, func(s *writerSession) error {
-		return stageAcceptedGeneration(ctx, s, g, archives, options.Clock, budget)
-	})
-	if err != nil {
 		return Generation{}, err
 	}
 	return g, nil
@@ -315,6 +324,9 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 	if ctx.Err() != nil {
 		return ExtractCancelled
 	}
+	if err := syncGenerationDirectories(dir); err != nil {
+		return err
+	}
 	if err := s.writeRecord(ctx, dir, "generation.json", g); err != nil {
 		return err
 	}
@@ -341,6 +353,57 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 		return err
 	}
 	return nil
+}
+
+// All component inventories have been checked. Persist each new directory
+// before its parent, including the payload entry naming the generation.
+func syncGenerationDirectories(dir string) error {
+	var dirs []string
+	if err := filepath.WalkDir(dir, func(name string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			dirs = append(dirs, name)
+		}
+		return err
+	}); err != nil {
+		return ExtractFilesystem
+	}
+	depth := func(i int) int { return strings.Count(dirs[i], string(filepath.Separator)) }
+	sort.Slice(dirs, func(i, j int) bool { return depth(i) > depth(j) })
+	for _, name := range dirs {
+		if err := syncPayloadDirectory(name); err != nil {
+			return err
+		}
+	}
+	return syncPayloadDirectory(filepath.Dir(dir))
+}
+
+// ReadActivatedGeneration reads the active name under the installation
+// fences without completing an activation or changing the handoff journal.
+// Callers must load and recheck the generation before using its programs.
+func ReadActivatedGeneration(ctx context.Context, root string) (string, error) {
+	var active string
+	err := withWriterSession(ctx, root, func(s *writerSession) error {
+		journal, err := loadHandoff(s.root)
+		if err != nil {
+			return err
+		}
+		for name, record := range journal.Generations {
+			switch record.State {
+			case "activating":
+				return ReasonHandoffTransition
+			case "activated":
+				active = name
+			}
+		}
+		if active == "" {
+			return ReasonHandoffTransition
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return active, nil
 }
 
 // LoadGeneration reads and revalidates private generation metadata. It checks

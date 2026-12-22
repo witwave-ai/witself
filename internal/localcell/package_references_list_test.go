@@ -384,7 +384,7 @@ launch_windows.go
 lifecycle.go
 	import context errors fmt os path/filepath runtime strconv time
 	(*Cell).Inspect (*Cell).observePostmaster acquireLock
-	(*Cell).Install (*Cell).preparePostgresDirectory os.ReadDir x2 writeAtomic
+	(*Cell).Install (*Cell).journal (*Cell).preparePostgresDirectory os.ReadDir x2 writeAtomic x2
 	(*Cell).Remove (*Cell).finishRemoval x2 (*Cell).journal os.RemoveAll x2 writeAtomic x2
 	(*Cell).Repair (*Cell).discardJournalTail (*Cell).finishRemoval (*Cell).journal writeAtomic
 	(*Cell).Start (*Cell).bindServiceProcessBoot (*Cell).startChildPrepared x3 (*Cell).waitReadyWithPortRecovery x2
@@ -492,6 +492,7 @@ reinstall.go
 removal_hold.go
 	import context errors os
 	(*Cell).HoldForRemoval acquireLock
+	(*Cell).StopInterruptedInstall acquireLock
 	(*Cell).proveStopped (*Cell).postmaster readJSON
 removal_retention.go
 	import context errors os time
@@ -683,7 +684,7 @@ service_windows_task_native_windows.go
 service_windows_task_xml.go
 	import bytes encoding/binary encoding/xml errors io reflect regexp strings unicode unicode/utf16 unicode/utf8
 stop_unix.go
-	import context errors strconv
+	import context errors strconv time
 stop_windows.go
 	import context errors golang.org/x/sys/windows os os/exec strconv syscall time
 	(*Cell).terminateChild (*Cell).stopChildOutcome

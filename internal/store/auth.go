@@ -392,8 +392,21 @@ func (s *Store) CreateOperatorToken(ctx context.Context, accountID, operatorID, 
 	if err := lockAccountForMint(ctx, tx, accountID, false); err != nil {
 		return "", "", nil, err
 	}
+	opTok, tokID, expiresAt, err := s.createOperatorTokenTx(ctx, tx, accountID, operatorID, displayName, ttl, nil)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", nil, err
+	}
+	return opTok, tokID, expiresAt, nil
+}
+
+// The caller holds the account mint lock. Ordinary tokens have an optional TTL.
+// Installation passes a fixed database deadline instead.
+func (s *Store) createOperatorTokenTx(ctx context.Context, tx pgx.Tx, accountID, operatorID, displayName string, ttl *time.Duration, expiresAt *time.Time) (string, string, *time.Time, error) {
 	var exists bool
-	err = tx.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`SELECT true FROM operators
 		 WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL`,
 		operatorID, accountID).Scan(&exists)
@@ -413,17 +426,14 @@ func (s *Store) CreateOperatorToken(ctx context.Context, accountID, operatorID, 
 		return "", "", nil, err
 	}
 
-	var expiresAt *time.Time
-	var expiresValue any
 	if ttl != nil {
 		t := time.Now().UTC().Add(*ttl)
 		expiresAt = &t
-		expiresValue = t
 	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO tokens (id, account_id, operator_id, kind, token_hash, expires_at, display_name)
 		 VALUES ($1, $2, $3, 'operator', $4, $5, $6)`,
-		tokID, accountID, operatorID, hashToken(opTok), expiresValue, displayName); err != nil {
+		tokID, accountID, operatorID, hashToken(opTok), expiresAt, displayName); err != nil {
 		return "", "", nil, fmt.Errorf("store operator token: %w", err)
 	}
 	// Audit: minting an operator token is a security event the owner
@@ -442,9 +452,6 @@ func (s *Store) CreateOperatorToken(ctx context.Context, accountID, operatorID, 
 	}); err != nil {
 		return "", "", nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", "", nil, err
-	}
 	return opTok, tokID, expiresAt, nil
 }
 
@@ -459,6 +466,17 @@ func (s *Store) CreateAgentToken(ctx context.Context, accountID, actorOperatorID
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	tok, tokenID, agentName, err = s.createAgentTokenTx(ctx, tx, accountID, actorOperatorID, agentID, nil)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", "", err
+	}
+	return tok, tokenID, agentName, nil
+}
+
+func (s *Store) createAgentTokenTx(ctx context.Context, tx pgx.Tx, accountID, actorOperatorID, agentID string, expiresAt *time.Time) (tok, tokenID, agentName string, err error) {
 	if err := lockAccountForMint(ctx, tx, accountID, false); err != nil {
 		return "", "", "", err
 	}
@@ -483,23 +501,19 @@ func (s *Store) CreateAgentToken(ctx context.Context, accountID, actorOperatorID
 		return "", "", "", err
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO tokens (id, account_id, agent_id, kind, token_hash)
-		 VALUES ($1, $2, $3, 'agent', $4)`,
-		tokID, accountID, agentID, hashToken(agtTok)); err != nil {
+		`INSERT INTO tokens (id, account_id, agent_id, kind, token_hash, expires_at)
+		 VALUES ($1, $2, $3, 'agent', $4, $5)`,
+		tokID, accountID, agentID, hashToken(agtTok), expiresAt); err != nil {
 		return "", "", "", fmt.Errorf("store agent token: %w", err)
+	}
+	eventMeta := map[string]any{"token_id": tokID, "agent_id": agentID, "agent_name": agentName}
+	if expiresAt != nil {
+		eventMeta["expires_at"] = expiresAt.Format(time.RFC3339)
 	}
 	if err := s.logEventTx(ctx, tx, EventInput{
 		AccountID: accountID, ActorKind: ActorOwner, ActorID: actorOperatorID,
-		Verb: VerbAgentTokenMinted,
-		Metadata: map[string]any{
-			"token_id":   tokID,
-			"agent_id":   agentID,
-			"agent_name": agentName,
-		},
+		Verb: VerbAgentTokenMinted, Metadata: eventMeta,
 	}); err != nil {
-		return "", "", "", err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return "", "", "", err
 	}
 	return agtTok, tokID, agentName, nil

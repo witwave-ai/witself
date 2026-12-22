@@ -84,15 +84,26 @@ type RealmEmailRouteRetirementInput struct {
 // CreateRealm creates a realm in the account and returns it. A duplicate name
 // in the same account returns ErrRealmExists.
 func (s *Store) CreateRealm(ctx context.Context, accountID, name string) (Realm, error) {
-	realmID, err := id.New("realm")
-	if err != nil {
-		return Realm{}, err
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Realm{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	realm, err := createRealmTx(ctx, tx, accountID, name)
+	if err != nil {
+		return Realm{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Realm{}, err
+	}
+	return realm, nil
+}
+
+func createRealmTx(ctx context.Context, tx pgx.Tx, accountID, name string) (Realm, error) {
+	realmID, err := id.New("realm")
+	if err != nil {
+		return Realm{}, err
+	}
 	// The plan-gate lock subsumes the mint lock's status check and also
 	// serializes concurrent creates, so the count below cannot race past the
 	// account's realm cap.
@@ -132,9 +143,6 @@ func (s *Store) CreateRealm(ctx context.Context, accountID, name string) (Realm,
 		return Realm{}, fmt.Errorf("create realm: %w", err)
 	}
 	if err := createDefaultRealmAvatarStyleTx(ctx, tx, accountID, realmID); err != nil {
-		return Realm{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return Realm{}, err
 	}
 	return Realm{ID: realmID, Name: name}, nil

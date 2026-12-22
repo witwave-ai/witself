@@ -18,7 +18,8 @@ type RemoveReason string
 func (r RemoveReason) Error() string { return "remove: " + string(r) }
 
 // Reasons through RemoveServiceConflict leave the installation unchanged.
-// RemoveBusy and RemoveCancelled may follow a service stop or unregistration.
+// RemoveBusy and RemoveCancelled may follow PostgreSQL record recovery,
+// a child or service stop, or service unregistration.
 // RemoveFailed can mean partial deletion.
 const (
 	RemoveUnsupported        RemoveReason = "unsupported"

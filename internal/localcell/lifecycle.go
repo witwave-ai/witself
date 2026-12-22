@@ -89,8 +89,15 @@ func (c *Cell) finish(ctx context.Context, m *Manifest, operation string) error 
 	return c.journal(ctx, operation, "operation", "done")
 }
 
+// A link or an unreadable record must not allow ordinary installation or
+// repair to complete an interrupted first-owner transaction.
+func (c *Cell) hasInstallationRecord() bool {
+	_, err := os.Lstat(c.path(".witself-installation.json"))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 // Install creates a new disposable cluster. Existing data is never adopted or
-// overwritten. A failed or interrupted installation is retained for Repair.
+// overwritten. Recorded installations cannot be resumed by Repair.
 func (c *Cell) Install(ctx context.Context, options InstallOptions) error {
 	timeout := c.cfg.Timeout
 	if options.ManagedPrincipals {
@@ -130,13 +137,23 @@ func (c *Cell) Install(ctx context.Context, options InstallOptions) error {
 	if err := c.layout(); err != nil {
 		return err
 	}
+	recorded := c.hasInstallationRecord()
+	if options.FirstOwner == nil && recorded {
+		return errRecordedInstall
+	}
+	if (options.FirstOwner != nil) != (options.InstallationID != "") || options.FirstOwner != nil && (!options.ManagedPrincipals || !recorded || options.LeaveRunning) {
+		return errPrincipalLayout
+	}
 	ports, err := c.allocateAvailablePorts(Ports{}, "")
 	if err != nil {
 		return err
 	}
-	installationID, err := newLocalCellInstallationID(runtime.GOOS)
-	if err != nil {
-		return errors.New("cannot allocate local cell identity")
+	installationID := options.InstallationID
+	if installationID == "" {
+		installationID, err = newLocalCellInstallationID(runtime.GOOS)
+		if err != nil {
+			return errors.New("cannot allocate local cell identity")
+		}
 	}
 	pgVersion, err := c.reportedVersion(ctx, filepath.Join(c.cfg.Binaries.PostgresDir, executable("postgres")))
 	if err != nil || !postgresVersionPattern.MatchString(pgVersion) {
@@ -161,20 +178,48 @@ func (c *Cell) Install(ctx context.Context, options InstallOptions) error {
 	if err := c.begin(context.Background(), "install"); err != nil {
 		return err
 	}
-	steps := []struct {
+	type installStep struct {
 		name string
 		run  func() error
-	}{
+	}
+	steps := []installStep{
 		{"manifest", func() error { return writeAtomic(c.path("manifest.json"), m, nil) }},
 		{"password", c.makePassword},
 		{"initdb", func() error {
 			if err := c.preparePostgresDirectory(); err != nil {
 				return err
 			}
-			return c.pgCommand(ctx, "initdb", "-D", c.path("pg"), "-U", m.Role, "--auth=scram-sha-256", "--pwfile="+c.path("run", "postgres.password"), "--encoding=UTF8", "--locale=C")
+			// initdb starts its own children. Let it reap them before returning.
+			initCtx := ctx
+			if options.FirstOwner != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				var initCancel context.CancelFunc
+				initCtx, initCancel = c.deadline(context.WithoutCancel(ctx))
+				defer initCancel()
+			}
+			err := c.pgCommand(initCtx, "initdb", "-D", c.path("pg"), "-U", m.Role, "--auth=scram-sha-256", "--pwfile="+c.path("run", "postgres.password"), "--encoding=UTF8", "--locale=C")
+			if options.FirstOwner != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
 		}},
 		{"configure", func() error { return c.configurePostgres(m) }},
-		{"postgres", func() error { return c.startServicePostgres(ctx, m) }},
+		{"postgres", func() error {
+			if options.FirstOwner == nil {
+				return c.startServicePostgres(ctx, m)
+			}
+			// pg_ctl has its own timeout. Do not cut it between launching the
+			// postmaster and recording the identity needed for rollback.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := c.startServicePostgres(context.WithoutCancel(ctx), m); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}},
 		{"database", func() error {
 			// initdb creates the bootstrap role. createdb must connect to a
 			// template database in THIS new cluster to create the application DB.
@@ -183,36 +228,51 @@ func (c *Cell) Install(ctx context.Context, options InstallOptions) error {
 		}},
 	}
 	if options.ManagedPrincipals {
-		steps = append(steps, struct {
-			name string
-			run  func() error
-		}{"principal_credentials", func() error { return c.principalOperations().credentials(ctx, m) }})
+		steps = append(steps, installStep{"principal_credentials", func() error { return c.principalOperations().credentials(ctx, m) }})
 		ops := c.principalOperations()
 		for i, fn := range []func(context.Context, *Manifest) error{ops.provision, ops.migrate, ops.grants, ops.verify} {
-			steps = append(steps, struct {
-				name string
-				run  func() error
-			}{selectedInstallSteps[i+1], func() error { return fn(ctx, m) }})
+			steps = append(steps, installStep{selectedInstallSteps[i+1], func() error { return fn(ctx, m) }})
 		}
 	}
+	if options.FirstOwner != nil {
+		steps = append(steps, installStep{"first_owner", func() error { return c.installFirstOwner(ctx, m, options.FirstOwner) }})
+	}
 	if !options.LeaveRunning {
-		steps = append(steps, struct {
-			name string
-			run  func() error
-		}{"stop", func() error { return c.stopAll(ctx) }})
+		steps = append(steps, installStep{"stop", func() error { return c.stopAll(ctx) }})
 	}
 	for _, step := range steps {
 		if err := c.step(context.Background(), "install", step.name, step.run); err != nil {
 			if !errors.Is(err, errInterrupted) {
 				rollbackCtx, rollbackCancel := c.deadline(context.Background())
 				defer rollbackCancel()
+				if options.FirstOwner != nil && step.name == "postgres" {
+					if err := c.recoverPostgresRecord(context.Background()); err != nil {
+						// Only this fresh install created PGDATA and started its server.
+						// A full disk can prevent publishing even the recovered record.
+						_ = c.stopPostgres(rollbackCtx, ProcessState{})
+					}
+				}
 				_ = c.stopAll(rollbackCtx)
 			}
 			return err
 		}
 	}
 	m.Installed = true
-	return c.finish(context.Background(), m, "install")
+	if options.FirstOwner == nil {
+		return c.finish(context.Background(), m, "install")
+	}
+	// The manifest already names this install. Cancellation before the last
+	// line must leave an open journal even if the manifest was just published.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := writeAtomic(c.path("manifest.json"), m, nil); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.journal(context.Background(), "install", "operation", "done")
 }
 
 // installerStartOperations replaces only external startup boundaries in package
@@ -495,6 +555,9 @@ func (c *Cell) Repair(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if progress.pending != nil && progress.pending.Operation == "install" && c.hasInstallationRecord() {
+		return errRecordedInstall
+	}
 	if m != nil && m.Cleanup != nil && progress.pending != nil && progress.pending.Operation != "remove" {
 		return errors.New("mismatched local cell journal operation")
 	}
@@ -738,6 +801,13 @@ func (c *Cell) Inspect(ctx context.Context) (Inspection, error) {
 			result.InstallState = "removed; data retained; explicit reinstall available"
 		default:
 			result.InstallState = "removed; data retained; reinstall unsupported"
+		}
+	}
+	if result.Interrupted != nil && result.Interrupted.Operation == "install" {
+		if result.Locked {
+			result.InstallState = "installation in progress"
+		} else if c.hasInstallationRecord() {
+			result.InstallState = "installation did not finish; the owner must remove it with its installation ID"
 		}
 	}
 	if err := c.checkpointSummaries(ctx, lock, &result); err != nil {

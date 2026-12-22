@@ -11,13 +11,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"flag"
-	"fmt"
+
 	"io"
-	"os"
+
 	"path/filepath"
 	"runtime"
-	"strconv"
-	"strings"
+
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
@@ -76,42 +75,8 @@ func parseTrustCommand(args []string) (trustCommandFlags, error) {
 	return values, nil
 }
 
-type harnessBundle struct {
-	rootKey    trust.PublicKey
-	verifier   *trust.Verifier
-	state      *trust.MemoryState
-	set        trust.VerifiedSet
-	manifest   trust.ComponentSet
-	components []trust.Component
-	archives   map[string]string
-}
-
-// readTrustInput bounds memory use and rejects nonregular/symlink inputs before
-// parsing. Error text deliberately omits paths, document bytes and key values.
-func readTrustInput(path string, limit int64) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || !harnessTrustInputSafe(info) || info.Size() > limit {
-		return nil, errors.New("input_unavailable")
-	}
-	f, err := openHarnessTrustInput(path)
-	if err != nil {
-		return nil, errors.New("input_unavailable")
-	}
-	defer func() { _ = f.Close() }()
-	opened, err := f.Stat()
-	after, afterErr := os.Lstat(path)
-	if err != nil || afterErr != nil || !opened.Mode().IsRegular() || !harnessTrustInputSafe(opened) || !harnessTrustInputSafe(after) || !os.SameFile(info, opened) || !os.SameFile(after, opened) {
-		return nil, errors.New("input_unavailable")
-	}
-	value, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(value)) > limit {
-		return nil, errors.New("input_bound")
-	}
-	return value, nil
-}
-
 func readHarnessPublicRoot(path string) (trust.PublicKey, error) {
-	raw, err := readTrustInput(path, trust.MaxAuthorityBytes)
+	raw, err := trust.ReadPublicKeyInput(path)
 	if err != nil {
 		return trust.PublicKey{}, err
 	}
@@ -130,159 +95,18 @@ func readHarnessPublicRoot(path string) (trust.PublicKey, error) {
 	return trust.PublicKeyFromRSA(key)
 }
 
-func readHarnessPair(dir, name string, limit int64) ([]byte, []byte, error) {
-	doc, err := readTrustInput(filepath.Join(dir, name), limit)
-	if err != nil {
-		return nil, nil, err
-	}
-	envelope, err := readTrustInput(filepath.Join(dir, name+".sig.json"), trust.MaxEnvelopeBytes)
-	return doc, envelope, err
+type harnessBundle struct {
+	rootKey trust.PublicKey
+	trust.SetBundle
 }
 
 func loadHarnessBundle(values trustCommandFlags, clock trust.Clock, acquire bool) (harnessBundle, error) {
-	var bundle harnessBundle
 	key, err := readHarnessPublicRoot(values.rootPEM)
 	if err != nil {
-		return bundle, err
+		return harnessBundle{}, err
 	}
-	bundle.rootKey = key
-	doc, envelope, err := readHarnessPair(values.bundle, "component-set.json", trust.MaxComponentSetBytes)
-	if err != nil {
-		return bundle, err
-	}
-	manifest, err := trust.ParseComponentSet(doc)
-	if err != nil {
-		return bundle, err
-	}
-	for _, platform := range manifest.Platforms {
-		if platform.OS == values.os && platform.Arch == values.arch {
-			bundle.components = platform.Components
-		}
-	}
-	if len(bundle.components) == 0 {
-		return bundle, trust.ReasonWrongPlatform
-	}
-	snapshot, err := trust.ReadInstallationTrust(values.root)
-	if err != nil {
-		return bundle, err
-	}
-	state := trust.NewMemoryState()
-	if err := state.Update(func(s *trust.StateSnapshot) error { *s = snapshot; return nil }); err != nil {
-		return bundle, err
-	}
-	opts := trust.Options{Roots: []trust.PublicKey{key}, State: state, Clock: clock, OS: values.os, Arch: values.arch}
-	v := trust.NewVerifier(opts)
-	if !acquire {
-		outcome := v.AcceptForOfflineStart(doc, envelope)
-		if outcome.Accepted {
-			bundle.verifier, bundle.state, bundle.manifest = v, state, manifest
-			bundle.set = trust.VerifiedSet{Document: doc, Envelope: envelope}
-			return bundle, nil
-		}
-		if outcome.Reason != trust.ReasonNotInstalled {
-			return bundle, outcome.Reason
-		}
-	}
-	if err := harnessBundleAuthorities(v, opts.State, values.bundle, key, clock); err != nil {
-		return bundle, err
-	}
-	outcome := v.VerifyComponentSet(doc, envelope)
-	if acquire {
-		outcome = v.AcceptSet(doc, envelope, bundle.components)
-	}
-	if !outcome.Accepted {
-		return bundle, outcome.Reason
-	}
-	bundle.verifier, bundle.state, bundle.manifest = v, state, manifest
-	bundle.set = trust.VerifiedSet{Document: doc, Envelope: envelope}
-	bundle.archives = make(map[string]string, len(bundle.components))
-	for _, component := range bundle.components {
-		bundle.archives[component.Role] = filepath.Join(values.bundle, component.Archive.Name)
-	}
-	return bundle, nil
-}
-
-func harnessBundleAuthorities(verifier *trust.Verifier, state trust.TrustState, directory string, root trust.PublicKey, clock trust.Clock) error {
-	if err := validateHarnessRotationNames(directory); err != nil {
-		return err
-	}
-	snapshot, err := state.Load()
-	if err != nil {
-		return err
-	}
-	rotationState := trust.NewMemoryState()
-	rotationVerifier := trust.NewVerifier(trust.Options{Roots: []trust.PublicKey{root}, State: rotationState, Clock: clock})
-	// Numbered rotations are bounded and consecutive. Even an unexpected later
-	// pair refuses rather than silently being ignored after a gap.
-	for index, missing := 1, false; index <= 33; index++ {
-		name := fmt.Sprintf("root-rotation-%d.json", index)
-		_, docErr := os.Lstat(filepath.Join(directory, name))
-		_, envelopeErr := os.Lstat(filepath.Join(directory, name+".sig.json"))
-		if errors.Is(docErr, os.ErrNotExist) && errors.Is(envelopeErr, os.ErrNotExist) {
-			missing = true
-			continue
-		}
-		if missing || index > 32 || docErr != nil || envelopeErr != nil {
-			return trust.ReasonInvalidDocument
-		}
-		doc, envelope, err := readHarnessPair(directory, name, trust.MaxAuthorityBytes)
-		if err != nil {
-			return err
-		}
-		outcome := rotationVerifier.VerifyRotation(doc, envelope)
-		if !outcome.Accepted {
-			return outcome.Reason
-		}
-		if outcome.RootSequence <= snapshot.RootSequence {
-			rotationSnapshot, err := rotationState.Load()
-			if err != nil || outcome.RootSequence > uint64(len(snapshot.RootHistory)) || snapshot.InitialRootID != root.KeyID || snapshot.RootHistory[outcome.RootSequence-1] != rotationSnapshot.Root.KeyID {
-				return trust.ReasonStateInvalid
-			}
-			continue
-		}
-		if outcome := verifier.VerifyRotation(doc, envelope); !outcome.Accepted {
-			return outcome.Reason
-		}
-	}
-	doc, envelope, err := readHarnessPair(directory, "delegation.json", trust.MaxAuthorityBytes)
-	if err != nil {
-		return err
-	}
-	if outcome := verifier.VerifyDelegation(doc, envelope); !outcome.Accepted {
-		return outcome.Reason
-	}
-	return nil
-}
-
-func validateHarnessRotationNames(directory string) error {
-	dir, err := os.Open(directory)
-	if err != nil {
-		return errors.New("input_unavailable")
-	}
-	defer func() { _ = dir.Close() }()
-	for count := 0; ; {
-		names, err := dir.Readdirnames(128)
-		count += len(names)
-		if count > 4096 {
-			return errors.New("input_bound")
-		}
-		for _, name := range names {
-			if !strings.HasPrefix(name, "root-rotation-") {
-				continue
-			}
-			stem := strings.TrimSuffix(strings.TrimSuffix(name, ".sig.json"), ".json")
-			index, parseErr := strconv.Atoi(strings.TrimPrefix(stem, "root-rotation-"))
-			if parseErr != nil || index < 1 || index > 32 || (name != fmt.Sprintf("root-rotation-%d.json", index) && name != fmt.Sprintf("root-rotation-%d.json.sig.json", index)) {
-				return trust.ReasonInvalidDocument
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return errors.New("input_unavailable")
-		}
-	}
+	bundle, err := trust.ReadSetDirectory(values.bundle, values.root, []trust.PublicKey{key}, clock, values.os, values.arch, acquire)
+	return harnessBundle{key, bundle}, err
 }
 
 func runInstallationCreate(ctx context.Context, args []string, out io.Writer) error {
@@ -355,7 +179,7 @@ func runTrustCommand(ctx context.Context, args []string, out io.Writer, clock tr
 func runPayloadTrustCommand(ctx context.Context, action string, values trustCommandFlags, bundle harnessBundle, out io.Writer, clock trust.Clock) error {
 	switch action {
 	case "stage":
-		if _, err := trust.StageGeneration(ctx, bundle.verifier, bundle.state, bundle.set, bundle.components, bundle.archives, values.root); err != nil {
+		if _, err := trust.StageGeneration(ctx, bundle.Verifier, bundle.State, bundle.Set, bundle.Platform.Components, bundle.Archives, values.root); err != nil {
 			return err
 		}
 	case "activate":
@@ -402,7 +226,7 @@ func checkHarnessGeneration(values trustCommandFlags, bundle harnessBundle, cloc
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(generation.Document, bundle.set.Document) || !bytes.Equal(generation.Envelope, bundle.set.Envelope) {
+	if !bytes.Equal(generation.Document, bundle.Set.Document) || !bytes.Equal(generation.Envelope, bundle.Set.Envelope) {
 		return trust.ReasonMixedSet
 	}
 	state := trust.NewMemoryState()
@@ -418,9 +242,9 @@ func checkHarnessGeneration(values trustCommandFlags, bundle harnessBundle, cloc
 
 func runChannelTrustCommand(ctx context.Context, action string, values trustCommandFlags, bundle harnessBundle, out io.Writer, clock trust.Clock) error {
 	if action == "receipt" {
-		digest := sha256.Sum256(bundle.set.Document)
+		digest := sha256.Sum256(bundle.Set.Document)
 		receipt := trust.ChannelReceipt{Channel: values.channel, OwnedPaths: values.owned, InstallingIdentity: values.identity, DeclaredAt: clock.Now, Revision: values.revision,
-			ComponentSet: &trust.ComponentSetIdentity{ManifestDigest: hex.EncodeToString(digest[:]), Channel: bundle.manifest.Channel, Sequence: bundle.manifest.ReleaseSequence, Tag: bundle.manifest.ReleaseTag}}
+			ComponentSet: &trust.ComponentSetIdentity{ManifestDigest: hex.EncodeToString(digest[:]), Channel: bundle.Manifest.Channel, Sequence: bundle.Manifest.ReleaseSequence, Tag: bundle.Manifest.ReleaseTag}}
 		if err := trust.WriteChannelReceipt(ctx, values.root, receipt); err != nil {
 			return err
 		}

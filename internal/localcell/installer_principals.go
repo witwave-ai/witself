@@ -601,3 +601,27 @@ func (c *Cell) connectMaintenance(ctx context.Context, dsn string) (*pgx.Conn, e
 	}
 	return pgx.Connect(ctx, dsn)
 }
+
+// FirstOwnerStep runs inside the installer's transaction. The caller must
+// discard all provisional results unless installation and session close succeed.
+type FirstOwnerStep func(context.Context, pgx.Tx) error
+
+func (c *Cell) installFirstOwner(ctx context.Context, m *Manifest, first FirstOwnerStep) error {
+	return c.installerAdmin(ctx, m, func(conn *pgx.Conn) error {
+		return runFirstOwner(ctx, conn, first)
+	})
+}
+
+func runFirstOwner(ctx context.Context, conn *pgx.Conn, first FirstOwnerStep) error {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	return withInstallerCredentialLogging(ctx, tx, func() error {
+		if err := first(ctx, tx); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	})
+}

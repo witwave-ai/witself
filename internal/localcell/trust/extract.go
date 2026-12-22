@@ -39,6 +39,22 @@ const (
 	ExtractCancelled          Reason = "cancelled"
 )
 
+var syncPayload = (*os.File).Sync
+
+// syncPayloadDirectory makes newly created names durable once their contents
+// are on disk. Even on failure the caller must close the directory handle.
+func syncPayloadDirectory(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return ExtractFilesystem
+	}
+	syncErr := syncPayload(f)
+	if f.Close() != nil || syncErr != nil {
+		return ExtractFilesystem
+	}
+	return nil
+}
+
 type contextReader struct {
 	ctx context.Context
 	r   io.Reader
@@ -206,6 +222,7 @@ func extractVerified(ctx context.Context, archivePath string, archive Archive, e
 		sum := sha256.New()
 		copyErr := consumeEntry(ctx, reader, size, io.MultiWriter(output, sum))
 		modeErr := output.Chmod(expectedMode)
+		syncErr := syncPayload(output)
 		closeErr := output.Close()
 		if copyErr != nil {
 			return copyErr
@@ -214,7 +231,7 @@ func extractVerified(ctx context.Context, archivePath string, archive Archive, e
 		if hex.EncodeToString(sum.Sum(nil)) != expected.SHA256 {
 			return ExtractEntryDigest
 		}
-		if modeErr != nil || closeErr != nil {
+		if modeErr != nil || syncErr != nil || closeErr != nil {
 			return ExtractFilesystem
 		}
 		return nil

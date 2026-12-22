@@ -199,8 +199,7 @@ func TestRemoveRefusals(t *testing.T) {
 		{"link", RemoveForeignContent, ""},
 		{"file_link", RemoveForeignContent, ""},
 		{"wrong_kind", RemoveForeignContent, ""},
-		{"install_no_manifest", RemoveUnfinished, ""},
-		{"install_installed", RemoveUnfinished, "account"},
+		{"install_descriptor", RemoveUnfinished, "account"},
 		{"install_locked", RemoveBusy, "account"},
 		{"update", RemoveUnfinished, "account"},
 		{"start_no_service", RemoveUnfinished, "account"},
@@ -265,13 +264,9 @@ func TestRemoveRefusals(t *testing.T) {
 				removeMust(t, os.Symlink("manifest.json", filepath.Join(root, ".pending-3")))
 			case "wrong_kind":
 				removeWrite(t, root, "logs", nil)
-			case "install_no_manifest", "install_installed", "install_locked":
+			case "install_descriptor", "install_locked":
 				removeOpenOperation(t, root, "install")
-				if tc.name == "install_no_manifest" {
-					removeMust(t, os.Remove(filepath.Join(root, "manifest.json")))
-				} else {
-					removeServiceRecord(t, root, "foreground")
-				}
+				removeServiceRecord(t, root, "foreground")
 				if tc.name == "install_locked" {
 					removeHeld(t, root, ".owner.lock")
 				}
@@ -637,6 +632,29 @@ func TestRemoveCancelled(t *testing.T) {
 			removeUnchanged(ctx, t, r, RemoveCancelled, account)
 			if during != slices.Contains(manager.calls, "remove") {
 				t.Fatal("wrong cancellation boundary")
+			}
+		})
+	}
+}
+
+func TestRemoveInterruptedInstall(t *testing.T) {
+	for _, name := range []string{"install_no_manifest", "install_installed", "cell_locked", "session_locked"} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := removeFixture(t)
+			removeOpenOperation(t, r.Root, "install")
+			switch name {
+			case "install_no_manifest":
+				removeMust(t, os.Remove(filepath.Join(r.Root, "manifest.json")))
+				removeGone(t, r, "")
+			case "install_installed":
+				removeGone(t, r, "account")
+			case "cell_locked", "session_locked":
+				lock := ".owner.lock"
+				if name == "session_locked" {
+					lock = ".service-host.lock"
+				}
+				removeHeld(t, r.Root, lock)
+				removeUnchanged(t.Context(), t, r, RemoveBusy, "account")
 			}
 		})
 	}

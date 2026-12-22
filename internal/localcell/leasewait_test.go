@@ -191,6 +191,7 @@ serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionFo
 (*Cell).prepareSelectedHealthCredential (*Cell).verifyStartAccount (*supervisor).load (*supervisor).rememberProcesses`)
 
 var leaseWaitServiceCalls = map[string]string{
+	"removal_hold.go:(*Cell).StopInterruptedInstall":            "acquireLock readJournal recoverPostgresRecord",
 	"removal_hold.go:(*Cell).HoldForRemoval":                    "acquireLock",
 	"removal_hold.go:(*Cell).proveStopped":                      "postmaster readJSON",
 	drillProcessAdmissionFile + ":(*Cell).admitDrillProcess":    "checkDrillCopyBindings checkDrillProfileRecord drillCopyOpen drillCopySameName drillProfileBytesMatch drillSourceCold drillSourceIntent verifyClone",
@@ -348,7 +349,7 @@ var leaseWaitPlaceholders = map[string]int{"checkpoint_verify.go:(*Cell).verifyC
 	"installer_principals.go:(*Cell).principalOperations": 1, "installer_principals.go:(*Cell).provisionInstallerPrincipals": 2,
 	"installer_principals.go:(*Cell).runPrincipalMigration": 1, "installer_principals.go:(*Cell).verifyCredentialPurposes": 1,
 	"installer_principals.go:(*Cell).verifyInstallerStartupCatalog": 1, "installer_principals.go:(*Cell).verifyRuntimePrincipalStart": 1,
-	"launch_unix.go:(*Cell).launchChild": 1, "lifecycle.go:(*Cell).Install": 6, "lifecycle.go:(*Cell).Remove": 13, "lifecycle.go:(*Cell).Repair": 12,
+	"launch_unix.go:(*Cell).launchChild": 1, "lifecycle.go:(*Cell).Install": 8, "lifecycle.go:(*Cell).Remove": 13, "lifecycle.go:(*Cell).Repair": 12,
 	"lifecycle.go:(*Cell).Start": 17, "lifecycle.go:(*Cell).Status": 1,
 	"lifecycle.go:(*Cell).stopSelected": 4, "lifecycle.go:(*Cell).stopSelectedLegacy": 5, "lifecycle.go:(*Cell).stopWithServiceFence": 9,
 	"lock_contention.go:classifyOwnershipFailure":        1,

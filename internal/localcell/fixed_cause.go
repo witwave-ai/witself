@@ -15,6 +15,7 @@ var ErrLocalRuntimeLoginOwnsTables = fixedCause("local_runtime_login_owns_tables
 var errPrincipalLayout = fixedCause("local_principal_layout_invalid")
 var errPrincipalProvision = fixedCause("local_principal_provision_refused")
 var errPrincipalSessions = fixedCause("local_privileged_sessions_present")
+var errRecordedInstall = fixedCause("local_installation_unfinished")
 var errPrincipalRepair = fixedCause("local_principal_repair_required")
 
 // ErrLocalPrincipalCredentialsRefused refuses incomplete or unsafe private credentials.
