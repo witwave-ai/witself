@@ -10,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/localcell/install"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
@@ -116,6 +118,139 @@ func (r localCellReceipt) problem(out io.Writer, reason string) int {
 	return r.write(out)
 }
 
+// Start an absolute path at its volume root and a relative link at its
+// containing directory. Getwd may return a logical PWD containing a symlink.
+func localDirectoryBase(dir, path string) (string, string, error) {
+	const sep = string(filepath.Separator)
+	volume := filepath.VolumeName(path)
+	if filepath.IsAbs(path) {
+		return volume + sep, path[len(volume):], nil
+	}
+	if dir == "" || volume != "" {
+		var err error
+		if volume != "" {
+			// A Windows drive-relative path uses that drive's current directory.
+			dir, err = filepath.Abs(volume + ".")
+			path = path[len(volume):]
+		} else {
+			dir, err = os.Getwd()
+		}
+		if err != nil {
+			return "", "", err
+		}
+		dir, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if strings.HasPrefix(path, sep) {
+		dir = filepath.VolumeName(dir) + sep
+	}
+	return dir, path, nil
+}
+
+// Walk one component at a time. Cleaning the unvisited path would apply ".."
+// before following a link, which can put the home on the wrong side of the root.
+func localPhysicalDirectory(path string) (string, error) {
+	const sep = string(filepath.Separator)
+	dir, rest, err := localDirectoryBase("", filepath.FromSlash(path))
+	if err != nil {
+		return "", err
+	}
+	missing := false
+	links := 0
+	for rest != "" {
+		var part string
+		part, rest, _ = strings.Cut(rest, sep)
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if missing {
+				return "", os.ErrInvalid
+			}
+			// Require search permission even when leaving this directory.
+			if _, err := os.Stat(dir + sep + ".."); err != nil {
+				return "", err
+			}
+			dir = filepath.Dir(dir)
+			continue
+		}
+		next := filepath.Join(dir, part)
+		if missing {
+			dir = next
+			continue
+		}
+		info, err := os.Lstat(next)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			dir, missing = next, true
+		case err != nil:
+			return "", err
+		case info.Mode()&os.ModeSymlink != 0:
+			links++
+			if links > 40 {
+				return "", os.ErrInvalid
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			dir, target, err = localDirectoryBase(dir, filepath.FromSlash(target))
+			if err != nil {
+				return "", err
+			}
+			rest = target + sep + rest
+		case !info.IsDir():
+			return "", os.ErrInvalid
+		default:
+			dir = next
+		}
+	}
+	return dir, nil
+}
+
+func localHomeInsideInstallation(root string) (bool, error) {
+	physical, err := lockfile.InstallationPhysicalPath(root)
+	if errors.Is(err, lockfile.ErrUnsafe) {
+		// Platforms without an installation engine still check nesting.
+		physical, err = localPhysicalDirectory(root)
+	}
+	if err != nil {
+		// Install, Status and Remove reject these paths before any mutation.
+		// Preserve the sign-in checks and the engine's own refusal.
+		return false, nil
+	}
+	home, err := local.Home()
+	if err != nil {
+		return false, err
+	}
+	nested := func(dir string) bool {
+		// Absolute paths on different volumes cannot be nested.
+		rel, err := filepath.Rel(physical, dir)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	// Joining a saved filename cleans ".." before any link is followed, so the
+	// files are at the cleaned path and that one must resolve.
+	saved, err := localPhysicalDirectory(filepath.Clean(home))
+	if err != nil {
+		return false, err
+	}
+	if nested(saved) {
+		return true, nil
+	}
+	// Opening the directory as written follows links first. If that path cannot
+	// be followed, the CLI cannot reach any files through it.
+	opened, err := localPhysicalDirectory(home)
+	return err == nil && nested(opened), nil
+}
+
+func (r localCellReceipt) nestedHome(out io.Writer) int {
+	r.Outcome, r.Reason = "failed", string(install.RemoveForeignContent)
+	r.Message = "The Witself directory (WITSELF_HOME) is inside the installation. Removing the installation would delete saved sign-ins. Move any saved sign-ins to a private directory outside the installation first. Point WITSELF_HOME outside the installation and run the command again."
+	return r.write(out)
+}
+
 func localInstallCommand(ctx context.Context, args []string, a localCellActions, roots []trust.PublicKey, out io.Writer) int {
 	now := time.Now().UTC()
 	fs := flag.NewFlagSet("local install", flag.ContinueOnError)
@@ -135,6 +270,11 @@ func localInstallCommand(ctx context.Context, args []string, a localCellActions,
 	r := localCellReceipt{Operation: "install"}
 	if !local.ValidName(*name) {
 		return r.problem(out, "request_invalid")
+	}
+	if inside, err := localHomeInsideInstallation(*root); err != nil {
+		return r.problem(out, "request_invalid")
+	} else if inside {
+		return r.nestedHome(out)
 	}
 	if err := a.free(*name); err != nil {
 		if errors.Is(err, local.ErrNameTaken) {
@@ -285,6 +425,11 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 	r := localCellReceipt{Operation: "remove"}
 	if !local.ValidName(*name) {
 		return r.problem(out, "request_invalid")
+	}
+	if inside, err := localHomeInsideInstallation(*root); err != nil {
+		return r.problem(out, "request_invalid")
+	} else if inside {
+		return r.nestedHome(out)
 	}
 	cfg, err := a.load()
 	if err != nil {
