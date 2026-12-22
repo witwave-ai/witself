@@ -776,6 +776,7 @@ func init() { reviewInvokeCommand() }
 				{"dashboard.go", "\tswitch args[0] {\n\tcase \"serve\":\n", "\tif args[0] == \"local\" {\n\t\treturn run(args)\n\t}\n\tswitch args[0] {\n\tcase \"serve\":\n", "outside"},
 				{"main.go", "func run(args []string) int {", "const lclWord = \"local\"\n\nfunc run(args []string) int {", "route"}, {"run_value.go", "", "package main\n\nvar _ = run\n", "outside"},
 				{"main.go", "\tcase \"local\":\n", "\tcase \"lcl\":\n\t\treturn (run)(append([]string{os.Args[1]}, args[1:]...))\n\tcase \"local\":\n", "outside"},
+				{"other.go", "", "package main\n\nfunc anotherRoute(args []string) int { return localCmd(args) }\n", "route"},
 				{"signals.go", "", "package main\n\nimport sig `os/signal`\n\nvar _ = sig.Reset\n", "route"},
 				{"run_local.go", "", "package main\n\nfunc lcRunLocal(run []string) int {\n\tfor _, run := range run {\n\t\t_ = run\n\t}\n\tfield := struct{ run int }{run: len(run)}\n\treturn field.run\n}\n\nfunc lcRunDefined() string {\n\trun := \"x\"\n\treturn run\n}\n", ""},
 			} {

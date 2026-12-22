@@ -15,7 +15,7 @@ import (
 type localCellCommand func(context.Context, []string, localCellActions, []trust.PublicKey, io.Writer) int
 
 func runLocalCell(command localCellCommand, args []string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	ctx, stop := localServiceContext()
 	defer stop()
 	return command(ctx, args, localCellAdapter(), trust.ProductionRoots(), os.Stdout)
 }
@@ -40,9 +40,18 @@ func localCellAdapter() localCellActions {
 			return localInstalled(r), nil
 		},
 		status: install.Status,
+		start:  install.Start, register: install.Register,
 		save: func(_ context.Context, name string, account local.Account, operator, agent string) error {
 			return local.SaveLocalSignIn(name, account, operator, agent)
 		},
 		load: local.Load, remove: install.Remove, delete: local.Delete,
 	}
+}
+
+func runLocalService(verb string, args []string) int {
+	return localServiceCommand(verb, args, localCellAdapter(), os.Stdout)
+}
+
+func localServiceContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 }

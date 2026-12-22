@@ -1,0 +1,702 @@
+package install
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/id"
+	"github.com/witwave-ai/witself/internal/local"
+	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"golang.org/x/sys/unix"
+)
+
+// This test-only overlay exposes just a fixed aggregate through the existing
+// maintenance command. No password, bearer or token hash enters the test.
+func buildServiceRows(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	replace := map[string]string{}
+	for path, extra := range map[string]string{
+		"../commands.go": `
+func (c *Cell) ServiceTestRows(ctx context.Context, m *Manifest) (string,error) {
+ return c.psql(ctx,m,"SELECT string_agg(id, ',' ORDER BY id) FROM tokens HAVING count(*)=3 AND count(*) FILTER (WHERE kind='operator' AND display_name='owner')=1 AND count(*) FILTER (WHERE kind='agent')=1 AND count(*) FILTER (WHERE kind='operator' AND display_name='local service health')=1")
+}
+`,
+		"service_managed_linux_amd64_test.go": `
+func TestServiceTokenRows(t *testing.T) {
+ ctx,cancel:=context.WithTimeout(t.Context(),time.Minute)
+ defer cancel()
+ root:=os.Getenv("LC_ROW_ROOT")
+ d:=serviceDescriptor(t,root)
+ g,err:=trust.LoadGeneration(root,d.Payload.Generation)
+ removeMust(t,err)
+ cfg,err:=configuration(root,g)
+ removeMust(t,err)
+ cell,err:=localcell.New(cfg)
+ removeMust(t,err)
+ i,err:=cell.Inspect(ctx)
+ if err!=nil || i.Manifest==nil || i.Manifest.InstallationID!=d.InstallationID { t.Fatal("manifest unavailable") }
+ rows,err:=cell.ServiceTestRows(ctx,i.Manifest)
+ if err!=nil || len(strings.Split(rows,","))!=3 { t.Fatal("unexpected service token rows") }
+ fixtureWrite(t,os.Getenv("LC_ROW_RESULT"),[]byte(rows))
+}
+`,
+	} {
+		original, err := filepath.Abs(path)
+		removeMust(t, err)
+		out := filepath.Join(dir, filepath.Base(path))
+		fixtureWrite(t, out, append(fixtureBytes(t, path), extra...))
+		replace[original] = out
+	}
+	data, err := json.Marshal(map[string]any{"Replace": replace})
+	removeMust(t, err)
+	overlay := filepath.Join(dir, "overlay.json")
+	fixtureWrite(t, overlay, data)
+	program := filepath.Join(dir, "rows")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	if exec.CommandContext(ctx, "go", "test", "-c", "-overlay="+overlay, "-o", program, ".").Run() != nil {
+		t.Fatal("cannot build row proof")
+	}
+	return program
+}
+
+type managedReceipt struct {
+	Operation, Outcome, Reason, Message, State, Endpoint string
+	InstallationID                                       string `json:"installation_id"`
+	SignIn                                               string `json:"sign_in"`
+	Ready                                                bool
+}
+
+type managedService struct {
+	t                               *testing.T
+	cli, rows, root, id, unit, link string
+	cell                            *localcell.Cell
+	activation                      trust.ActivationReceipt
+	descriptor                      localcell.ServiceDescriptor
+	control                         os.FileInfo
+	ids                             []byte
+	children                        []int
+	removed                         bool
+}
+
+func (s *managedService) command(code int, args ...string) []byte {
+	s.t.Helper()
+	ctx, cancel := context.WithTimeout(s.t.Context(), 8*time.Minute)
+	defer cancel()
+	if len(args) >= 2 && args[0] == "local" && args[1] == "status" {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, 30*time.Second)
+		defer stop()
+	}
+	cmd := exec.CommandContext(ctx, s.cli, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != code || (err == nil) != (code == 0) || args[0] == "local" && stderr.Len() != 0 {
+		s.t.Fatalf("%s %s command failed or returned unexpected exit", args[0], args[1])
+	}
+	return raw
+}
+
+func (s *managedService) local(code int, verb string, args ...string) managedReceipt {
+	s.t.Helper()
+	raw := s.command(code, append([]string{"local", verb, "--root", s.root}, args...)...)
+	id := s.id
+	if verb == "remove" {
+		id = "" // its caller already named the installation
+	}
+	var r managedReceipt
+	if bytes.Count(raw, []byte("\n")) != 1 || json.Unmarshal(raw, &r) != nil || r.Operation != verb || r.InstallationID != id || (code == 0) != (r.Outcome == "succeeded") {
+		s.t.Fatalf("invalid %s receipt", verb)
+	}
+	return r
+}
+
+func managedAbsent(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("unexpected root, unit or enable link")
+		}
+	}
+}
+
+func (s *managedService) cleanup() {
+	t := s.t
+	if !s.removed {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		if s.id == "" {
+			if state, err := Status(ctx, s.root); err == nil {
+				s.id = state.InstallationID
+			}
+		}
+		if s.id != "" {
+			cmd := exec.CommandContext(ctx, s.cli, "local", "remove", "--root", s.root, "--installation-id", s.id, "--account", "test")
+			if cmd.Run() != nil {
+				t.Error("managed cleanup failed")
+			}
+		}
+	}
+	for _, fd := range s.children {
+		if managedAlive(t, fd) {
+			t.Error("recorded child survived cleanup")
+		}
+		_ = unix.Close(fd)
+	}
+	for _, path := range []string{s.root, s.unit, s.link} {
+		if path == "" {
+			continue
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Error("managed installation residue")
+		}
+	}
+	managedPaths(t, s.root)
+}
+
+func managedPaths(t *testing.T, root string) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc")
+	removeMust(t, err)
+	for _, entry := range entries {
+		if _, err := strconv.Atoi(entry.Name()); err != nil {
+			continue
+		}
+		dir := filepath.Join("/proc", entry.Name())
+		i, err := os.Stat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		removeMust(t, err)
+		if i.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+			continue
+		}
+		for _, name := range []string{"exe", "cwd"} {
+			target, err := os.Readlink(filepath.Join(dir, name))
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+				continue
+			}
+			if errors.Is(err, os.ErrPermission) {
+				// The login's own helpers hide their links, never their arguments.
+				raw, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+				if err == nil && bytes.Contains(raw, []byte(root)) {
+					t.Error("process still uses removed installation")
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal("cannot check same-user process path")
+			}
+			target = strings.TrimSuffix(target, " (deleted)")
+			if target == root || strings.HasPrefix(target, root+"/") {
+				t.Error("process still uses removed installation")
+			}
+		}
+	}
+}
+
+func managedAlive(t *testing.T, fd int) bool {
+	t.Helper()
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(poll, 0)
+	if err != nil || n > 0 && poll[0].Revents&unix.POLLIN == 0 {
+		t.Fatal("cannot prove recorded process identity")
+	}
+	return n == 0
+}
+
+func (s *managedService) childrenLive(want bool) {
+	s.t.Helper()
+	if len(s.children) < 3 {
+		s.t.Fatal("missing process identities")
+	}
+	for _, fd := range s.children[len(s.children)-3:] {
+		if managedAlive(s.t, fd) != want {
+			s.t.Fatalf("recorded child liveness, want %t", want)
+		}
+	}
+}
+
+func (s *managedService) recordChildren(ctx context.Context) {
+	t := s.t
+	i, err := s.cell.Inspect(ctx)
+	removeMust(t, err)
+	for _, name := range []string{"postgres", "server", "worker"} {
+		p := i.Processes[name]
+		if p.PID <= 1 || !p.Alive || !p.Matches {
+			t.Fatal("missing live recorded " + name)
+		}
+		fd, err := unix.PidfdOpen(p.PID, 0)
+		removeMust(t, err)
+		s.children = append(s.children, fd)
+		current, err := s.cell.Inspect(ctx)
+		if err != nil || current.Processes[name] != p {
+			t.Fatal("recorded process changed during proof")
+		}
+	}
+	s.childrenLive(true)
+}
+
+func (s *managedService) host(pid int, repeat bool) {
+	t := s.t
+	serviceLease(t, s.root, pid, s.id)
+	if socketPeer(t.Context(), s.root) != pid {
+		t.Fatal("wrong live host")
+	}
+	path := filepath.Join("/proc", strconv.Itoa(pid), "exe")
+	target, err := os.Readlink(path)
+	if err != nil || target != s.activation.Host {
+		t.Fatal("wrong host executable")
+	}
+	f, err := os.Open(path)
+	removeMust(t, err)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	removeMust(t, err)
+	stat := info.Sys().(*syscall.Stat_t)
+	sum := sha256.New()
+	n, err := io.Copy(sum, f)
+	removeMust(t, err)
+	if (trust.HostIdentity{Device: stat.Dev, Inode: stat.Ino, Size: n, Digest: hex.EncodeToString(sum.Sum(nil))}) != s.activation.Identity {
+		t.Fatal("running image differs from activation")
+	}
+	d := serviceDescriptor(t, s.root)
+	secret, err := os.Lstat(filepath.Join(s.root, "service/control.secret"))
+	removeMust(t, err)
+	if !secret.Mode().IsRegular() || d.InstallationID != s.id || d.Adapter != "systemd-user" || d.Payload.Args == nil || len(d.Payload.Args) != 0 || d.Payload.Host != target || d.Payload.Generation != s.activation.Generation || d.DesiredState != "running" || d.Faulted {
+		t.Fatal("wrong service descriptor")
+	}
+	if s.control != nil {
+		want := s.descriptor
+		if !repeat {
+			want.Revision++
+		}
+		if !reflect.DeepEqual(d, want) || !os.SameFile(secret, s.control) {
+			t.Fatal("descriptor revision, identity or control file changed")
+		}
+	}
+	s.descriptor, s.control = d, secret
+}
+
+func (s *managedService) route() string {
+	var route local.Route
+	if json.Unmarshal(s.command(0, "account", "route", "show", "test"), &route) != nil || route.Kind != "local" {
+		s.t.Fatal("invalid saved route")
+	}
+	return route.Endpoint
+}
+
+func (s *managedService) running() managedReceipt {
+	ctx, cancel := context.WithTimeout(s.t.Context(), time.Minute)
+	defer cancel()
+	var state managedReceipt
+	serviceWait(ctx, s.t, "current endpoint", func() bool {
+		state = s.local(0, "status")
+		return state.State != "busy"
+	})
+	if state.State != "running" || !state.Ready || state.Endpoint == "" {
+		s.t.Fatal("current endpoint unavailable")
+	}
+	return state
+}
+
+func (s *managedService) use(previous, value string) {
+	t := s.t
+	current := s.running()
+	if s.route() != current.Endpoint {
+		t.Fatal("refusing to exercise stale route")
+	}
+	if !bytes.Contains(s.command(0, "realm", "list", "--account", "test", "--json"), []byte("default")) {
+		t.Fatal("operator realm unavailable")
+	}
+	flags := []string{"--account", "test", "--realm", "default", "--agent", "default", "--json", "test/service"}
+	get := func(want string) {
+		if !bytes.Contains(s.command(0, append([]string{"fact", "get"}, flags...)...), []byte(want)) {
+			t.Fatal("agent fact not persisted")
+		}
+	}
+	if previous != "" {
+		get(previous)
+	}
+	s.command(0, append(append([]string{"fact", "set"}, flags...), value)...)
+	get(value)
+	path := filepath.Join(t.TempDir(), "ids")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, s.rows, "-test.run=^TestServiceTokenRows$")
+	cmd.Env = append(os.Environ(), "LC_ROW_ROOT="+s.root, "LC_ROW_RESULT="+path)
+	if cmd.Run() != nil {
+		t.Fatal("row proof failed")
+	}
+	rows := fixtureBytes(t, path)
+	if len(rows) == 0 || s.ids != nil && !bytes.Equal(s.ids, rows) {
+		t.Fatal("credential rows changed")
+	}
+	s.ids = rows
+}
+
+func (s *managedService) foreground() *exec.Cmd {
+	t := s.t
+	cmd := exec.Command(s.cli, "local", "start", "--root", s.root)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	t.Cleanup(func() {
+		if cmd.Process != nil && cmd.ProcessState == nil {
+			_ = cmd.Process.Signal(syscall.SIGINT)
+			timer := time.AfterFunc(45*time.Second, func() { _ = cmd.Process.Kill() })
+			_ = cmd.Wait()
+			timer.Stop()
+		}
+	})
+	removeMust(t, cmd.Start())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	serviceWait(ctx, t, "authenticated foreground health", func() bool {
+		h, err := s.cell.Control(ctx, "health")
+		return err == nil && h.Healthy && !h.WorkInFlight && h.State == "running" && h.DesiredState == "running" && h.Generation == s.activation.Generation
+	})
+	s.host(cmd.Process.Pid, false)
+	return cmd
+}
+
+func (s *managedService) reap(cmd *exec.Cmd, kill bool) {
+	t := s.t
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if kill {
+		removeMust(t, cmd.Process.Signal(syscall.SIGKILL))
+	} else {
+		serviceWait(ctx, t, "idle host", func() bool {
+			h, err := s.cell.Control(ctx, "observe")
+			return err == nil && !h.WorkInFlight
+		})
+		removeMust(t, syscall.Kill(-cmd.Process.Pid, syscall.SIGINT))
+	}
+	timer := time.AfterFunc(45*time.Second, func() { _ = cmd.Process.Kill() })
+	err := cmd.Wait()
+	timer.Stop()
+	if kill {
+		if err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatal("host was not killed")
+		}
+	} else if err != nil {
+		t.Fatal("group interrupt was not clean")
+	}
+	serviceGuards(t, s.root, false, false)
+	s.childrenLive(kill)
+}
+
+func managedJournal(t *testing.T, path string, before []byte) {
+	t.Helper()
+	after := fixtureBytes(t, path)
+	if !bytes.HasPrefix(after, before) {
+		t.Fatal("journal prefix changed")
+	}
+	stopping, stopped := false, false
+	for line := range bytes.SplitSeq(bytes.TrimSpace(after[len(before):]), []byte("\n")) {
+		var event struct{ Operation, Step, State string }
+		removeMust(t, json.Unmarshal(line, &event))
+		if event.Step != "operation" {
+			continue
+		}
+		switch event.Operation + " " + event.State {
+		case "stop started":
+			stopping = true
+		case "stop done":
+			stopped = stopping
+		case "start started":
+			if !stopped {
+				t.Fatal("start preceded survivor stop")
+			}
+			return
+		}
+	}
+	t.Fatal("missing recovery order proof")
+}
+
+func (s *managedService) registered(repeat bool) (int, os.FileInfo, os.FileInfo) {
+	t := s.t
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	pid := unitPID(ctx, s.id)
+	if pid <= 1 {
+		t.Fatal("unit is not active")
+	}
+	s.host(pid, repeat)
+	unit, err := os.Lstat(s.unit)
+	removeMust(t, err)
+	link, err := os.Lstat(s.link)
+	removeMust(t, err)
+	want, err := localcell.RenderSystemdUserUnit(s.descriptor)
+	removeMust(t, err)
+	if !unit.Mode().IsRegular() || !bytes.Equal(want, fixtureBytes(t, s.unit)) || link.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("unit or link differs")
+	}
+	target, err := filepath.EvalSymlinks(s.link)
+	if err != nil || target != s.unit {
+		t.Fatal("wrong enable link target")
+	}
+	// With LoadState=loaded, Inspect checks the actual bus ExecStart path and
+	// full argv against our descriptor (which has an empty argument array).
+	show := unitShow(ctx, s.id, "LoadState")
+	if show == nil {
+		t.Fatal("no manager tool")
+	}
+	raw, err := show.Output()
+	if err != nil || string(raw) != "LoadState=loaded\n" {
+		t.Fatal("missing loaded unit")
+	}
+	obs, err := localcell.NewServiceAdapter().Inspect(ctx, s.descriptor)
+	if err != nil || !obs.Available || !obs.Owned || !obs.Registered || unitPID(ctx, s.id) != pid {
+		t.Fatal("loaded ExecStart proof failed")
+	}
+	return pid, unit, link
+}
+
+func (s *managedService) exercise() {
+	t := s.t
+	ctx := t.Context()
+	first := s.foreground()
+	s.recordChildren(ctx)
+	s.use("", "first-service")
+	busy := s.local(1, "register")
+	if busy.Outcome != "refused" || busy.Reason != "busy" {
+		t.Fatal("registration beside foreground was not refused")
+	}
+	managedAbsent(t, s.unit, s.link)
+	s.reap(first, true)
+	journal := filepath.Join(s.root, "journal/operations.jsonl")
+	before := fixtureBytes(t, journal)
+	second := s.foreground()
+	managedJournal(t, journal, before)
+	s.childrenLive(false)
+	s.recordChildren(ctx)
+	s.use("first-service", "second-service")
+	s.reap(second, false)
+	stopped := s.local(0, "status")
+	if stopped.State != "stopped" || stopped.Endpoint != s.route() {
+		t.Fatal("wrong stopped endpoint")
+	}
+	listener, err := net.Listen("tcp4", strings.TrimPrefix(stopped.Endpoint, "http://"))
+	removeMust(t, err)
+	var data atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.SetReadDeadline(time.Now().Add(time.Second))
+			var b [1]byte
+			if n, _ := c.Read(b[:]); n != 0 {
+				data.Store(true)
+			}
+			_ = c.Close()
+		}
+	}()
+	defer func() {
+		_ = listener.Close()
+		<-done
+		if data.Load() {
+			t.Error("traffic sent to stale route")
+		}
+	}()
+	r := s.local(0, "register")
+	const warning = " The saved route was not changed. Before using this account, compare witself account route show NAME with this endpoint. If different, run witself account route set --local-endpoint URL NAME with this endpoint."
+	if r.State != "running" || !r.Ready || r.Endpoint == "" || r.Endpoint == stopped.Endpoint || r.Message != "The unit is registered and healthy."+warning || s.route() != stopped.Endpoint || data.Load() {
+		t.Fatal("registration changed route or failed to report moved endpoint")
+	}
+	pid, unit, link := s.registered(false)
+	s.recordChildren(ctx)
+	if s.running().Endpoint != r.Endpoint {
+		t.Fatal("endpoint not confirmed")
+	}
+	s.command(0, "account", "route", "set", "--local-endpoint", r.Endpoint, "test")
+	s.use("second-service", "registered-service")
+	again := s.local(0, "register")
+	if again.Message != "The unit was already registered and healthy."+warning || again.Endpoint != r.Endpoint || !again.Ready || again.State != "running" {
+		t.Fatal("repeat registration not confirmed")
+	}
+	next, newUnit, newLink := s.registered(true)
+	if next != pid || !os.SameFile(unit, newUnit) || !os.SameFile(link, newLink) || unit.ModTime() != newUnit.ModTime() || link.ModTime() != newLink.ModTime() {
+		t.Fatal("repeat changed host or unit")
+	}
+	s.childrenLive(true)
+	s.use("registered-service", "repeat-service")
+	// The manager can stop the unit. It stays enabled, and register starts it.
+	show := unitShow(ctx, s.id, "LoadState")
+	if show == nil {
+		t.Fatal("no manager tool")
+	}
+	stop := exec.CommandContext(ctx, show.Path, "--user", "stop", filepath.Base(s.unit))
+	stop.Env = show.Env
+	removeMust(t, stop.Run())
+	if unitPID(ctx, s.id) != 0 {
+		t.Fatal("stopped unit still active")
+	}
+	s.childrenLive(false)
+	if link, err := os.Readlink(s.link); err != nil || link == "" {
+		t.Fatal("stopping disabled the unit")
+	}
+	if resumed := s.local(0, "register"); resumed.Message != "The unit is registered and healthy."+warning || !resumed.Ready {
+		t.Fatal("stopped unit not started again")
+	}
+	if next, _, _ := s.registered(false); next == pid {
+		t.Fatal("stopped host came back")
+	}
+	s.recordChildren(ctx)
+}
+
+func (s *managedService) blocked() {
+	t := s.t
+	path := filepath.Join(s.root, "service", "lease.json")
+	removeMust(t, os.MkdirAll(path, 0700))
+	defer func() { removeMust(t, os.Remove(path)) }()
+	began := time.Now()
+	r := s.local(1, "register")
+	if time.Since(began) > 5*time.Minute/2 {
+		t.Fatal("waited for a host that had already failed")
+	}
+	if r.Outcome != "failed" || r.Reason != "registered_unhealthy" && r.Reason != "registration_failed" {
+		t.Fatal("manager success or unrelated failure accepted for blocked lease")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	serviceWait(ctx, t, "failed host exit", func() bool {
+		cmd := unitShow(ctx, s.id, "ExecMainStatus")
+		if cmd == nil {
+			return false
+		}
+		out, err := cmd.Output()
+		return err == nil && string(out) == "ExecMainStatus=8\n" && unitPID(ctx, s.id) == unitFailed
+	})
+	serviceGuards(t, s.root, false, false)
+}
+
+func TestManagedService(t *testing.T) {
+	pg := os.Getenv("WITSELF_LOCALCELL_PGBIN")
+	if pg == "" {
+		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN TestManagedService: no PostgreSQL binaries")
+		t.Skip("no PostgreSQL binaries")
+	}
+	if !filepath.IsAbs(pg) {
+		t.Fatal("absolute PostgreSQL directory required")
+	}
+	for _, name := range []string{"postgres", "pg_ctl", "psql", "initdb", "pg_controldata", "createdb"} {
+		info, err := os.Stat(filepath.Join(pg, name))
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+			t.Fatal("missing PostgreSQL program")
+		}
+	}
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	t.Setenv("WITSELF_RUNTIME", "local")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	version, err := exec.CommandContext(ctx, filepath.Join(pg, "postgres"), "--version").Output()
+	if err != nil || !bytes.Contains(version, []byte("PostgreSQL) 16.")) {
+		t.Fatal("PostgreSQL 16 required")
+	}
+	prospective, err := id.New("lc")
+	removeMust(t, err)
+	temp := t.TempDir()
+	generation := "stable-1-0000000000000001"
+	d := localcell.ServiceDescriptor{Version: 1, InstallationID: prospective, UID: strconv.Itoa(os.Getuid()), Root: temp, Scope: "user", Adapter: "systemd-user", Runtime: "local", DesiredState: "running", ResourceProfile: "unconfigured", Revision: 1,
+		Payload: localcell.ServicePayload{Generation: generation, Host: filepath.Join(temp, "payload", generation, "service_host/service_host/witself-service-host"), Args: []string{}}}
+	plan, err := localcell.NewServiceAdapter().Plan(ctx, d)
+	if errors.Is(err, localcell.ErrServiceManagerUnavailable) && ctx.Err() == nil {
+		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN TestManagedService: no user manager")
+		t.Skip("no user manager")
+	}
+	if err != nil || !plan.Observation.Available || plan.Observation.Registered || plan.RequiredPrivilege != "user" || !reflect.DeepEqual(plan.Spec, d) {
+		t.Fatal("user manager preflight failed")
+	}
+	cli, rows := buildServiceBinary(t, "witself"), buildServiceRows(t)
+	config, err := os.UserConfigDir()
+	removeMust(t, err)
+	req, _ := fixture(t, pg)
+	for _, name := range []string{"lifecycle", "immediate-exit"} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			removeMust(t, os.Chmod(home, 0700))
+			t.Setenv("WITSELF_HOME", home)
+			t.Setenv("DSH_HOME", t.TempDir())
+			root, err := os.MkdirTemp("", "lc-svc-")
+			removeMust(t, err)
+			t.Cleanup(func() {
+				if err := os.Remove(root); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Error("root cleanup incomplete")
+				}
+			})
+			s := &managedService{t: t, root: root, cli: cli, rows: rows}
+			t.Cleanup(s.cleanup)
+			installReq := req
+			installReq.Root = root
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+			defer cancel()
+			got, err := Install(ctx, installReq)
+			if err != nil {
+				t.Fatal("managed installation failed")
+			}
+			s.id = got.InstallationID
+			label := "witself-cell-" + s.id + ".service"
+			s.unit = filepath.Join(config, "systemd/user", label)
+			s.link = filepath.Join(config, "systemd/user/default.target.wants", label)
+			managedAbsent(t, s.unit, s.link)
+			state := s.local(0, "status")
+			if state.State != "stopped" || state.Endpoint == "" {
+				t.Fatal("installation did not finish stopped")
+			}
+			account := local.Account{ID: got.AccountID, Route: &local.Route{Kind: "local", Endpoint: state.Endpoint}}
+			removeMust(t, local.SaveLocalSignIn("test", account, got.OperatorToken.Reveal(), got.AgentToken.Reveal()))
+			j, err := trust.InspectHandoff(ctx, root)
+			if err != nil || len(j.Generations) != 1 {
+				t.Fatal("activation not found")
+			}
+			for gen, record := range j.Generations {
+				if record.State != "activated" || record.Receipt == nil || record.Receipt.Generation != gen || len(record.Receipt.Args) != 0 {
+					t.Fatal("activation evidence missing")
+				}
+				s.activation = *record.Receipt
+				g, err := trust.LoadGeneration(root, gen)
+				removeMust(t, err)
+				cfg, err := configuration(root, g)
+				removeMust(t, err)
+				s.cell, err = localcell.New(cfg)
+				removeMust(t, err)
+			}
+			if name == "lifecycle" {
+				s.exercise()
+			} else {
+				s.blocked()
+			}
+			r := s.local(0, "remove", "--installation-id", s.id, "--account", "test")
+			s.removed = true
+			if r.SignIn != "cleared" || local.LocalSignInFree("test") != nil {
+				t.Fatal("sign-in not cleared")
+			}
+			managedAbsent(t, s.root, s.unit, s.link)
+		})
+	}
+}

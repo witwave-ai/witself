@@ -19,6 +19,11 @@ import (
 // neither installed programs nor a signing identity on disk.
 func removeStage(t *testing.T, root string) localcell.ServicePayload {
 	t.Helper()
+	return removeStageHost(t, root, []byte("fixture"))
+}
+
+func removeStageHost(t *testing.T, root string, image []byte) localcell.ServicePayload {
+	t.Helper()
 	raw, err := os.ReadFile("../trust/testdata/vectors/positive-built-dist.json")
 	removeMust(t, err)
 	set, err := trust.ParseComponentSet(raw)
@@ -45,7 +50,11 @@ func removeStage(t *testing.T, root string) localcell.ServicePayload {
 			header.SetMode(0755)
 			writer, err := archive.CreateHeader(header)
 			removeMust(t, err)
-			_, err = writer.Write([]byte("fixture"))
+			body := []byte("fixture")
+			if component.Role == "service_host" {
+				body = image
+			}
+			_, err = writer.Write(body)
 			removeMust(t, err)
 		}
 		removeMust(t, archive.Close())

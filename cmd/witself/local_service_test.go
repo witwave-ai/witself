@@ -1,0 +1,165 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell/install"
+)
+
+func TestLocalServiceAdapter(t *testing.T) {
+	a := localCellAdapter()
+	if reflect.ValueOf(a.start).Pointer() != reflect.ValueOf(install.Start).Pointer() ||
+		reflect.ValueOf(a.register).Pointer() != reflect.ValueOf(install.Register).Pointer() {
+		t.Fatal("local service adapter must bind start to Start and register to Register")
+	}
+}
+
+func TestLocalServiceUsage(t *testing.T) {
+	f := liSetup(t)
+	binary := filepath.Join(t.TempDir(), "witself.exe")
+	liMust(t, exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").Run())
+	state := filepath.Join(f.home, "message-runners", "codex", "state.json")
+	liMust(t, os.MkdirAll(filepath.Dir(state), 0700))
+	liMust(t, os.WriteFile(state, []byte(`{"schema":"witself.message-runner-state.v1","notifications":[]}`), 0600))
+	for _, verb := range []string{"start", "register"} {
+		usage := "usage: witself local " + verb + " --root PATH\n  -root value\n    \tabsolute installation path\n"
+		for _, tc := range []struct {
+			args   []string
+			code   int
+			prefix string
+		}{
+			{nil, 2, ""}, {[]string{"--root"}, 2, "flag needs an argument: -root\n"},
+			{[]string{"--root="}, 2, ""}, {[]string{"--root", "relative"}, 2, ""},
+			{[]string{"--root", f.root, "extra"}, 2, ""}, {[]string{"extra"}, 2, ""},
+			{[]string{"--root", f.root, "--root=" + f.root}, 2, fmt.Sprintf("invalid value %q for flag -root: supply --root only once\n", f.root)},
+			{[]string{"--host"}, 2, "flag provided but not defined: -host\n"},
+			{[]string{"-h"}, 0, ""}, {[]string{"--help"}, 0, ""},
+		} {
+			args := append([]string{"local", verb}, tc.args...)
+			for _, call := range []func() int{
+				func() int { return run(args) },
+				func() int { return localServiceCommand(verb, tc.args, localCellActions{}, os.Stdout) },
+			} {
+				stdout, stderr, code := capturePlanCLI(t, call)
+				if stdout != "" || stderr != tc.prefix+usage || code != tc.code || os.Getenv("WITSELF_RUNTIME") != "initial" {
+					t.Fatalf("%s invalid invocation or help changed streams or exit (code %d, stderr length %d, expected %d)", verb, code, len(stderr), len(tc.prefix+usage))
+				}
+			}
+		}
+		reason := "unsupported"
+		if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+			reason = "not_installed"
+		}
+		want := `{"operation":"` + verb + `","outcome":"refused","reason":"` + reason + `"}` + "\n"
+		for _, arg := range []string{"--help", "--bad", "--root=" + f.root} {
+			cmd := exec.CommandContext(t.Context(), binary, "local", verb, arg)
+			cmd.Env = append(os.Environ(), "HOME="+f.parent, "XDG_CONFIG_HOME="+f.dir)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			_ = cmd.Run()
+			if _, err := os.Lstat(state); cmd.ProcessState == nil || err != nil || !localCellInvocation([]string{"local", verb, arg}) {
+				t.Fatal("startup touched cleanup fixture")
+			}
+			switch arg {
+			case "--help":
+				if cmd.ProcessState.ExitCode() != 0 || stdout.Len() != 0 || stderr.String() != usage {
+					t.Fatal("built help")
+				}
+			case "--bad":
+				if cmd.ProcessState.ExitCode() != 2 || stdout.Len() != 0 || stderr.String() != "flag provided but not defined: -bad\n"+usage {
+					t.Fatal("built usage")
+				}
+			default:
+				if cmd.ProcessState.ExitCode() != 1 || stderr.Len() != 0 || stdout.String() != want {
+					t.Fatal("built refusal")
+				}
+			}
+		}
+	}
+}
+
+func TestLocalServiceReceipts(t *testing.T) {
+	f := liSetup(t)
+	for _, verb := range []string{"start", "register"} {
+		check := func(result install.ServiceResult, failure error, outcome, reason, message string) {
+			t.Helper()
+			var out bytes.Buffer
+			calls := 0
+			call := func(ctx context.Context, root string) (install.ServiceResult, error) {
+				if ctx.Err() != nil || root != f.root || os.Getenv("WITSELF_RUNTIME") != "local" || out.Len() != 0 {
+					t.Fatal("incorrect service call or premature receipt")
+				}
+				calls++
+				return result, failure
+			}
+			a := localCellActions{}
+			if verb == "start" {
+				a.start = call
+			} else {
+				a.register = call
+			}
+			stdout, stderr, code := capturePlanCLI(t, func() int { return localServiceCommand(verb, []string{"--root", f.root}, a, &out) })
+			want := `{"operation":"` + verb + `","outcome":"` + outcome + `"`
+			exit := 1
+			if reason != "" {
+				want += `,"reason":"` + reason + `"`
+			}
+			want += `,"installation_id":"` + liID + `"`
+			if outcome == "succeeded" {
+				exit = 0
+				want += `,"state":"running","ready":true,"endpoint":"` + liEndpoint + `"`
+			}
+			if message != "" {
+				data, _ := json.Marshal(message)
+				want += `,"message":` + string(data)
+			}
+			if calls != 1 || stdout != "" || stderr != "" || code != exit || out.String() != want+"}\n" {
+				t.Fatalf("%s %s %s receipt, stream or exit mismatch", verb, outcome, reason)
+			}
+		}
+		for _, changed := range []bool{false, true} {
+			result := install.ServiceResult{InstallationID: liID, Endpoint: liOperator, MayHaveChanged: changed}
+			for reason, message := range map[string]string{
+				"unsupported": "", "request_invalid": "", "not_installed": "", "unreadable": "", "cancelled": "", "failed": "",
+				"unfinished":           "Installation, removal or update is unfinished. Check witself local status.",
+				"busy":                 "The installation is busy. If a foreground host is running, end it before trying again.",
+				"service_conflict":     "The service or its program could not be matched to this installation.",
+				"state_refused":        "The service cannot enter the running state.",
+				"manager_unavailable":  "The systemd user manager is unavailable. You can run witself local start in the foreground.",
+				"registration_failed":  "Registration could not be confirmed. The unit may already exist.",
+				"exec_failed":          "The service host could not be launched.",
+				"registered_unhealthy": "The unit is registered, but its host did not become healthy.",
+				"status_unavailable":   "The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in.",
+			} {
+				outcome := "refused"
+				if changed || reason == "failed" {
+					outcome = "failed"
+				}
+				check(result, fmt.Errorf("%s: %w", liOperator, install.ServiceReason(reason)), outcome, reason, message)
+			}
+			for _, err := range []error{errors.New(liAgent), install.ServiceReason(liOperator)} {
+				check(result, err, "failed", "failed", "")
+			}
+			if verb == "start" {
+				check(result, nil, "failed", "failed", "")
+				continue
+			}
+			result.Endpoint, result.AlreadyHealthy = liEndpoint, !changed
+			msg := "The unit is registered and healthy."
+			if !changed {
+				msg = "The unit was already registered and healthy."
+			}
+			check(result, nil, "succeeded", "", msg+" The saved route was not changed. Before using this account, compare witself account route show NAME with this endpoint. If different, run witself account route set --local-endpoint URL NAME with this endpoint.")
+		}
+	}
+}
