@@ -21,14 +21,6 @@ import (
 
 func init() { localcell.DispatchProcessHelper() }
 
-func fixtureBytes(t *testing.T, path string) []byte {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal("fixture input unavailable")
-	}
-	return data
-}
 func fixtureWrite(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if os.WriteFile(path, data, 0600) != nil {

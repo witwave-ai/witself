@@ -3,14 +3,17 @@ package install
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/hostentry"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -47,6 +50,10 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if err := removal.Check(); err == trust.ReasonInstallationForeign {
 		return result, RemoveForeignContent
 	} else if err != nil {
+		// The initial walk can fail before we can even read the descriptor.
+		if access := unix.Access(filepath.Join(root, "service"), unix.R_OK|unix.X_OK); errors.Is(access, os.ErrPermission) {
+			return result, RemoveManagerUnavailable
+		}
 		return result, RemoveUnreadable
 	}
 	cell, err := localcell.New(localcell.Config{Root: root, Timeout: removeTimeout})
@@ -69,8 +76,13 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	// A record alone may also precede the first install journal entry. No
 	// program outlives the installer at that point, and a live installer
 	// still holds the session locks.
-	service, err := removeInspectService(ctx, root, cell, first)
+	service, err := removeInspectService(ctx, root, r.InstallationID, cell, first)
 	if err != nil {
+		result.HostRunning = service.hostRunning
+		result.HostLockMissing = service.hostLockMissing
+		result.RecordLockMissing = service.recordLockMissing
+		result.ProcessRunning = service.processRunning
+		result.ProcessUnverified = service.processUnverified
 		return result, err
 	}
 	// Only a descriptor-free install may remain open through deletion.
@@ -113,16 +125,26 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if first.Manifest != nil && last.Manifest != nil {
 		same = last.Locked && last.Manifest.InstallationID == r.InstallationID
 	}
-	ready := err == nil && sameOperation && same && removeUnregistered(ctx, cell, root, service)
+	if err == nil && sameOperation && same {
+		err = removeUnregistered(ctx, cell, root, service)
+	} else {
+		err = RemoveFailed
+	}
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
 	}
-	if !ready {
+	if err != nil {
+		// Repair, unregister and old-boot reconciliation can already have
+		// removed files. Only a read-only recheck can promise a refusal.
+		if !service.registered && !service.repair && maps.Equal(first.Processes, last.Processes) {
+			return result, err
+		}
 		return result, RemoveFailed
 	}
 	if removal.Delete() != nil {
 		return result, RemoveFailed
 	}
+	result.Offline = service.offline
 	return result, nil
 }
 
@@ -138,10 +160,16 @@ func removeLockError(ctx context.Context, err error) error {
 }
 
 type removeService struct {
-	descriptor localcell.ServiceDescriptor
-	adapter    localcell.ServiceAdapter
-	registered bool
-	repair     bool
+	id                                string
+	record                            unitPaths
+	hostRunning, hostLockMissing      bool
+	recordLockMissing                 bool
+	processRunning, processUnverified bool
+	descriptor                        localcell.ServiceDescriptor
+	adapter                           localcell.ServiceAdapter
+	registered                        bool
+	offline                           bool
+	repair                            bool
 }
 
 // ServiceDescriptor can return ErrNotExist for a missing manifest too.
@@ -153,11 +181,19 @@ func removeHasDescriptor(root string) (bool, error) {
 	return err == nil, err
 }
 
-func removeInspectService(ctx context.Context, root string, cell *localcell.Cell, first localcell.Inspection) (removeService, error) {
-	var s removeService
+func removeInspectService(ctx context.Context, root, id string, cell *localcell.Cell, first localcell.Inspection) (removeService, error) {
+	s := removeService{id: id}
 	exists, err := removeHasDescriptor(root)
+	if errors.Is(err, os.ErrPermission) {
+		return s, RemoveManagerUnavailable
+	}
 	if err != nil {
 		return s, RemoveServiceConflict
+	}
+	if !exists {
+		if err := s.checkUnit(ctx, root, s.descriptor, false); err != nil {
+			return s, err
+		}
 	}
 	if !exists && first.Manifest == nil && first.PGDataPresent {
 		return s, RemoveUnreadable
@@ -172,6 +208,11 @@ func removeInspectService(ctx context.Context, root string, cell *localcell.Cell
 		return s, RemoveUnfinished
 	}
 	if !exists {
+		// A recorded unit may have started a host even after its descriptor
+		// was deleted. Nothing can stop or repair it from here.
+		if s.record != (unitPaths{}) {
+			return s, s.hostGuard(ctx, root, first, false)
+		}
 		return s, nil
 	}
 	s.descriptor, err = cell.ServiceDescriptor()
@@ -181,37 +222,46 @@ func removeInspectService(ctx context.Context, root string, cell *localcell.Cell
 	if os.Getenv("WITSELF_RUNTIME") != "local" {
 		return s, RemoveRequestInvalid
 	}
-	if s.descriptor.Adapter != "foreground" {
-		s.adapter = removeAdapter()
-		obs, err := s.adapter.Inspect(ctx, s.descriptor)
-		if ctx.Err() != nil {
-			return s, RemoveCancelled
-		}
-		if errors.Is(err, localcell.ErrServiceManagerUnavailable) {
-			return s, RemoveManagerUnavailable
-		}
-		if err != nil || obs.Registered && !obs.Owned {
-			return s, RemoveServiceConflict
-		}
-		s.registered = obs.Registered
+	if err := s.checkUnit(ctx, root, s.descriptor, false); err != nil {
+		return s, err
 	}
+	return s, s.hostGuard(ctx, root, first, true)
+}
+
+// hostGuard refuses while a host of this installation may run. Only a
+// reachable manager with a descriptor can stop a unit or repair children.
+func (s *removeService) hostGuard(ctx context.Context, root string, first localcell.Inspection, described bool) error {
 	host, err := lockfile.AcquireExisting(ctx, root, ".service-host.lock")
 	switch {
 	case errors.Is(err, lockfile.ErrBusy):
 		if !s.registered {
-			return s, RemoveBusy
+			s.hostRunning = true
+			return RemoveBusy
 		}
 	case err == nil, errors.Is(err, lockfile.ErrAbsent):
 		if host.Close() != nil {
-			return s, RemoveUnreadable
+			return RemoveUnreadable
 		}
-		s.repair = first.Interrupted != nil || removeAlive(first)
+		// With no manager, a live child must never enter the repair path.
+		guarded := s.offline || !described
+		if guarded && err != nil {
+			s.hostLockMissing = described
+			s.recordLockMissing = !described
+			return RemoveBusy
+		}
+		if guarded && removeAlive(first) {
+			// Restart advice needs every live process verified as ours.
+			s.processRunning = removeVerified(first)
+			s.processUnverified = !s.processRunning
+			return RemoveBusy
+		}
+		s.repair = described && (first.Interrupted != nil || removeAlive(first))
 	case ctx.Err() != nil:
-		return s, RemoveCancelled
+		return RemoveCancelled
 	default:
-		return s, RemoveUnreadable
+		return RemoveUnreadable
 	}
-	return s, nil
+	return nil
 }
 
 func removeAlive(inspection localcell.Inspection) bool {
@@ -221,6 +271,15 @@ func removeAlive(inspection localcell.Inspection) bool {
 		}
 	}
 	return false
+}
+
+func removeVerified(inspection localcell.Inspection) bool {
+	for _, state := range inspection.Processes {
+		if state.Alive && !state.Matches {
+			return false
+		}
+	}
+	return true
 }
 
 func removeConfig(d localcell.ServiceDescriptor) localcell.Config {
@@ -323,21 +382,84 @@ func removeServiceError(ctx context.Context, cell *localcell.Cell, root string, 
 	return RemoveFailed
 }
 
-func removeUnregistered(ctx context.Context, cell *localcell.Cell, root string, s removeService) bool {
+func removeUnregistered(ctx context.Context, cell *localcell.Cell, root string, s removeService) error {
 	exists, err := removeHasDescriptor(root)
 	if err != nil || exists != (s.descriptor.Adapter != "") {
-		return false
+		return RemoveFailed
 	}
-	if !exists {
-		return true
+	d := s.descriptor
+	if exists {
+		d, err = cell.ServiceDescriptor()
+		if err != nil || d.Adapter != s.descriptor.Adapter {
+			return RemoveFailed
+		}
 	}
-	d, err := cell.ServiceDescriptor()
-	if err != nil || d.Adapter != s.descriptor.Adapter {
-		return false
+	return s.checkUnit(ctx, root, d, true)
+}
+
+// Ask the manager and independently check the recorded locations, including
+// at the last inspection under the removal locks.
+func (s *removeService) checkUnit(ctx context.Context, root string, d localcell.ServiceDescriptor, recheck bool) error {
+	probeOnly := d.Adapter == "" || d.Adapter == "foreground"
+	if probeOnly {
+		record, err := readRegistration(root, s.id)
+		if err != nil || s.record != (unitPaths{}) && record != s.record {
+			return RemoveServiceConflict
+		}
+		if record == (unitPaths{}) {
+			return nil
+		}
+		// Without managed intent we can only prove absence. Use the pinned
+		// ID to query the label and a directory as the non-executable host.
+		// Never accept ownership, repair or unregister via this probe.
+		d = localcell.ServiceDescriptor{InstallationID: s.id, Root: root, UID: strconv.Itoa(os.Geteuid()),
+			Adapter: "systemd-user", Runtime: "local", Scope: "user",
+			Payload: localcell.ServicePayload{Host: root, Generation: "unknown"}}
 	}
-	if d.Adapter == "foreground" {
-		return true
+	if s.adapter == nil {
+		s.adapter = removeAdapter()
 	}
-	obs, err := s.adapter.Inspect(ctx, d)
-	return err == nil && !obs.Registered
+	obs, inspectErr := s.adapter.Inspect(ctx, d)
+	if ctx.Err() != nil {
+		return RemoveCancelled
+	}
+	record, err := readRegistration(root, s.id)
+	if err != nil || s.record != (unitPaths{}) && record != s.record {
+		return RemoveServiceConflict
+	}
+	s.record = record
+	absent := record.absent()
+	// Under the removal locks, a unit that may exist is classified before
+	// any generic error: by a reachable manager as a conflict, without one as
+	// an unavailable manager. Remove still reports failed after a possible change.
+	reported := obs.Available && (obs.Registered || errors.Is(inspectErr, localcell.ErrServiceOwnershipConflict))
+	if recheck && (reported || !absent) {
+		if !reported && errors.Is(inspectErr, localcell.ErrServiceManagerUnavailable) {
+			return RemoveManagerUnavailable
+		}
+		return RemoveServiceConflict
+	}
+	if errors.Is(inspectErr, localcell.ErrServiceManagerUnavailable) && (!recheck || s.offline) {
+		s.offline = true
+		if obs.Registered || !absent || !removeUnitAbsent(d) {
+			return RemoveManagerUnavailable
+		}
+		return nil
+	}
+	if inspectErr != nil {
+		// Losing a previously reachable manager must still fail closed.
+		if recheck {
+			return RemoveFailed
+		}
+		return RemoveServiceConflict
+	}
+	if obs.Registered {
+		if recheck || probeOnly || !obs.Owned {
+			return RemoveServiceConflict
+		}
+		s.registered = true
+	} else if !absent {
+		return RemoveServiceConflict
+	}
+	return nil
 }

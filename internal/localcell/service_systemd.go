@@ -10,10 +10,16 @@ import (
 
 const serviceForegroundFallback = "run the installed service host in the foreground"
 
+// ServiceInstallationEnvironment names the installation a unit was rendered
+// for. A host started with a different value refuses before it starts anything.
+const ServiceInstallationEnvironment = "WITSELF_LOCALCELL_INSTALLATION"
+
 // RenderSystemdUserUnit renders an explicitly selected per-user host. Systemd,
 // rather than a shell, parses these arguments; percent and dollar expansion are
 // disabled by escaping each argument. The supervisor owns child restarts.
 func RenderSystemdUserUnit(d ServiceDescriptor) ([]byte, error) {
+	// The identity line is written unquoted. validateSystemdSpec admits only
+	// ASCII letters, digits, '-' and '_', which systemd neither quotes nor expands.
 	if err := validateSystemdSpec(d); err != nil {
 		return nil, err
 	}
@@ -29,7 +35,7 @@ func RenderSystemdUserUnit(d ServiceDescriptor) ([]byte, error) {
 		arg = strings.ReplaceAll(arg, "$", "$$")
 		quoted[i] = "\"" + arg + "\""
 	}
-	return []byte("[Unit]\nDescription=Witself local cell " + serviceUnitLabel(d) + "\n\n[Service]\nType=simple\nEnvironment=WITSELF_RUNTIME=local\nExecStart=" + strings.Join(quoted, " ") + "\nRestart=no\nKillMode=mixed\nTimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"), nil
+	return []byte("[Unit]\nDescription=Witself local cell " + serviceUnitLabel(d) + "\n\n[Service]\nType=simple\nEnvironment=WITSELF_RUNTIME=local\nEnvironment=" + ServiceInstallationEnvironment + "=" + d.InstallationID + "\nExecStart=" + strings.Join(quoted, " ") + "\nRestart=no\nKillMode=mixed\nTimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"), nil
 }
 
 func serviceUnitLabel(d ServiceDescriptor) string {

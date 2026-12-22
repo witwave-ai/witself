@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -56,9 +57,13 @@ type localCellReceipt struct {
 	SignInExpiresAt string `json:"sign_in_expires_at,omitempty"`
 	SignIn          string `json:"sign_in,omitempty"`
 	Message         string `json:"message,omitempty"`
+	note            string // Follows any message.
 }
 
 func (r localCellReceipt) write(out io.Writer) int {
+	if r.note != "" {
+		r.Message = strings.TrimSpace(r.Message + " " + r.note)
+	}
 	if json.NewEncoder(out).Encode(r) != nil || r.Outcome != "succeeded" {
 		return 1
 	}
@@ -91,17 +96,19 @@ func (r localCellReceipt) problem(out io.Writer, reason string) int {
 		}
 	case "unreadable":
 		if r.Operation == "install" {
-			r.Message = "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is."
+			r.Message = "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is. If an earlier installation of this path was interrupted before it printed an ID, and no installer is running, move this directory aside and install again."
 		}
 	case "failed":
 		switch r.Operation {
 		case "install":
-			r.Message = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again. If status says not_installed, nothing was installed: use another root."
+			r.Message = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again. If status says not_installed, no installation was completed; the directory may still hold parts of one. Use another root, or move it aside."
 		case "remove":
 			r.Message = "Something may already be deleted. Run the same command again."
 		}
 	case "sign_in_not_saved":
 		r.Message = "The cell is installed, but its sign-in could not be saved. Remove it with witself local remove and this installation ID, then install again."
+	case "manager_unavailable":
+		r.Message = "The systemd user manager of this login cannot be reached, and a unit for this installation may exist. Run the removal from a login where systemctl --user show --property=Version works."
 	case "account_mismatch":
 		r.Message = "The local account cannot be matched to this installation. To remove the installation and keep the account, give --account an unused name."
 	case "not_installed":
@@ -109,7 +116,7 @@ func (r localCellReceipt) problem(out io.Writer, reason string) int {
 			r.Message = "There is no installation at this root. If it was removed and its sign-in is still here, delete that with witself account forget."
 		}
 	case "busy", "cancelled":
-		if r.Operation == "remove" {
+		if r.Operation == "remove" && r.Message == "" {
 			r.Message = "Nothing was deleted, but the service may already be stopped or unregistered. Run the same command again."
 		}
 	case "sign_in_not_cleared":
@@ -359,7 +366,11 @@ func (r localCellReceipt) installError(out io.Writer, err error) int {
 				return r.problem(out, "failed")
 			}
 			r.SetReason = string(e.SetReason)
-		case install.Unsupported, install.RequestInvalid, install.ArchiveRefused, install.PrerequisiteMissing,
+		case install.RequestInvalid:
+			if e.RootTooLong {
+				r.Message = fmt.Sprintf("The installation path is too long: it can have at most %d bytes after links are resolved.", install.MaxRootBytes)
+			}
+		case install.Unsupported, install.ArchiveRefused, install.PrerequisiteMissing,
 			install.AlreadyInstalled, install.Unreadable, install.Unfinished, install.Busy, install.Cancelled, install.Failed:
 		default:
 			return r.problem(out, "failed")
@@ -455,6 +466,20 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 	if err != nil {
 		var reason install.RemoveReason
 		if errors.As(err, &reason) {
+			if reason == install.RemoveBusy {
+				switch {
+				case got.HostRunning:
+					r.Message = "This installation is running. Stop it with Ctrl-C in its terminal or through its service manager before removing it."
+				case got.HostLockMissing:
+					r.Message = "The host lock file is missing. Retry removal from a login where the systemd user manager is available."
+				case got.RecordLockMissing:
+					r.Message = "The host lock file is missing and the service descriptor is gone, so removal cannot rule out a running host. Nothing was deleted."
+				case got.ProcessRunning:
+					r.Message = "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it."
+				case got.ProcessUnverified:
+					r.Message = "A process with a number this installation recorded is running, but it cannot be identified as this installation's. Check that process before removing."
+				}
+			}
 			switch reason {
 			case install.RemoveUnsupported, install.RemoveRequestInvalid, install.RemoveNotInstalled, install.RemoveOtherInstallation,
 				install.RemoveForeignContent, install.RemoveUnreadable, install.RemoveUnfinished, install.RemoveManagerUnavailable,
@@ -465,6 +490,9 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 		return r.problem(out, "failed")
 	}
 	r.Outcome = "succeeded"
+	if got.Offline {
+		r.note = localRemoveOfflineNote(*id)
+	}
 	// A port can be reused. Prefer the ID observed during removal if present.
 	accountID := cmp.Or(got.AccountID, s.AccountID)
 	if bound && accountID == "" {
@@ -503,6 +531,13 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 	return r.write(out)
 }
 
+// Without the manager, removal sees only the unit folders this login searches.
+func localRemoveOfflineNote(id string) string {
+	return "The systemd user manager could not be reached, so removal checked only the unit folders this login searches. " +
+		"A unit registered from a configuration folder this login does not search would stay behind. It cannot start this or another installation. " +
+		"To remove it, run systemctl --user disable witself-cell-" + id + ".service and delete its unit file."
+}
+
 var localServiceMessages = map[install.ServiceReason]string{
 	install.ServiceUnsupported: "", install.ServiceRequestInvalid: "", install.ServiceNotInstalled: "",
 	install.ServiceUnreadable: "", install.ServiceCancelled: "", install.ServiceFailed: "",
@@ -510,7 +545,7 @@ var localServiceMessages = map[install.ServiceReason]string{
 	install.ServiceBusy:                "The installation is busy. If a foreground host is running, end it before trying again.",
 	install.ServiceConflict:            "The service or its program could not be matched to this installation.",
 	install.ServiceStateRefused:        "The service cannot enter the running state.",
-	install.ServiceManagerUnavailable:  "The systemd user manager is unavailable. You can run witself local start in the foreground.",
+	install.ServiceManagerUnavailable:  "The systemd user manager is unavailable. You can run witself local start in the foreground. You can remove a cell without the manager if it was never registered or its unit files are gone.",
 	install.ServiceRegistrationFailed:  "Registration could not be confirmed. The unit may already exist.",
 	install.ServiceExecFailed:          "The service host could not be launched.",
 	install.ServiceRegisteredUnhealthy: "The unit is registered, but its host did not become healthy.",

@@ -208,9 +208,14 @@ type stagedProcess struct {
 
 func startStagedHost(t *testing.T, host, targetRuntime string, args []string, roots ...string) *stagedProcess {
 	t.Helper()
+	return startStagedHostWith(t, host, hostEnvironment(t, targetRuntime), args, roots...)
+}
+
+func startStagedHostWith(t *testing.T, host string, environment, args []string, roots ...string) *stagedProcess {
+	t.Helper()
 	child := &stagedProcess{command: exec.Command(host, args...), done: make(chan struct{})}
 	child.command.Dir = t.TempDir()
-	child.command.Env = hostEnvironment(t, targetRuntime)
+	child.command.Env = environment
 	child.command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	child.command.WaitDelay = hostProcessLimit
 	child.command.Stdout, child.command.Stderr = &child.stdout, &child.stderr

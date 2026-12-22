@@ -42,9 +42,11 @@ func install(ctx context.Context, r Request, host prerequisites) (Result, error)
 		}
 	}
 	// initdb passes the physical data directory through a double-quoted shell argument.
-	if err != nil || strings.ContainsAny(root, "$`\"\\") || strings.IndexFunc(root, unicode.IsControl) >= 0 ||
-		len(filepath.Join(root, "service", "control.sock")) > 107 {
+	if err != nil || strings.ContainsAny(root, "$`\"\\") || strings.IndexFunc(root, unicode.IsControl) >= 0 {
 		return Result{}, &Error{Reason: RequestInvalid}
+	}
+	if len(root) > MaxRootBytes {
+		return Result{}, &Error{Reason: RequestInvalid, RootTooLong: true}
 	}
 	r.Root = root
 	location, refusal := inspectRoot(ctx, root)

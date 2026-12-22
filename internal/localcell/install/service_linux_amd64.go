@@ -36,7 +36,7 @@ func Register(ctx context.Context, root string) (ServiceResult, error) {
 // All external observations and the process handoff are local to one call.
 type serviceCalls struct {
 	status     func(context.Context, string) (StatusResult, error)
-	prepare    func(context.Context, string) error
+	prepare    func(context.Context, string, string) error
 	manager    func() localcell.ServiceAdapter
 	control    func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error)
 	mainPID    func(context.Context, string) int
@@ -63,11 +63,12 @@ func serviceDefaults() serviceCalls {
 
 type serviceLaunch struct {
 	serviceCalls
-	root    string
-	cell    *localcell.Cell
-	adapter localcell.ServiceAdapter
-	result  ServiceResult
-	applied bool
+	root       string
+	cell       *localcell.Cell
+	adapter    localcell.ServiceAdapter
+	result     ServiceResult
+	applied    bool
+	lockPauses int
 }
 
 func (calls serviceCalls) run(ctx context.Context, path string, register bool) (ServiceResult, error) {
@@ -118,6 +119,17 @@ func serviceFailure(err error) ServiceReason {
 	return ServiceFailed
 }
 
+// All launch admission sites share one budget. Only pauses count, and the
+// last one still permits a final attempt. run owns cancellation precedence.
+func (s *serviceLaunch) launchWait(ctx context.Context) bool {
+	if s.lockPauses >= 20 || ctx.Err() != nil {
+		return false
+	}
+	s.lockPauses++
+	s.pause(ctx, 100*time.Millisecond)
+	return ctx.Err() == nil
+}
+
 func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -129,11 +141,20 @@ func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) 
 	s.root = root
 	current, err := s.status(ctx, root)
 	s.result.InstallationID = current.InstallationID
-	if err != nil {
-		return err
-	}
-	if current.State == "unfinished" || current.InstallationID == "" {
-		return ServiceUnfinished
+	for {
+		if err != nil {
+			return err
+		}
+		if current.InstallationID != "" && current.InstallationID != s.result.InstallationID {
+			return ServiceConflict
+		}
+		if current.InstallationID == "" || current.State == "unfinished" {
+			return ServiceUnfinished
+		}
+		if current.State != "busy" || !s.launchWait(ctx) {
+			break
+		}
+		current, err = s.status(ctx, root)
 	}
 	if current.State == "busy" && !register {
 		return ServiceBusy
@@ -147,7 +168,7 @@ func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) 
 	}
 	done, err := s.existing(ctx, register)
 	if done {
-		return nil
+		return err
 	}
 	if current.State == "busy" {
 		return ServiceBusy
@@ -159,6 +180,18 @@ func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) 
 }
 
 func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, error) {
+	if register {
+		// A different login must not even prepare new intent for a unit
+		// registered elsewhere. Keep this adapter through Plan and Apply.
+		record, err := readRegistration(s.root, s.result.InstallationID)
+		if err != nil {
+			return true, ServiceConflict
+		}
+		s.adapter = s.manager()
+		if record != (unitPaths{}) && record != plannedPaths(s.adapter, localcell.ServiceDescriptor{InstallationID: s.result.InstallationID}) {
+			return true, ServiceConflict
+		}
+	}
 	_, err := os.Lstat(filepath.Join(s.root, "service", "descriptor.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -176,8 +209,30 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	s.adapter = s.manager()
-	return s.repeat(ctx, d)
+	healthy, err := s.repeat(ctx, d)
+	if !healthy || err != nil {
+		return false, err
+	}
+	s.result.MayHaveChanged, err = recordRegistration(ctx, d, s.adapter, s.launchWait, func() error { return s.unchanged(d) })
+	return true, err
+}
+
+// unchanged runs under the owner lock: the installation and its descriptor
+// must still be the ones the caller confirmed.
+func (s *serviceLaunch) unchanged(confirmed localcell.ServiceDescriptor) error {
+	record, err := trust.OpenRemoval(s.root)
+	if err != nil {
+		return ServiceConflict
+	}
+	id := record.ID()
+	if record.Close() != nil || id != s.result.InstallationID {
+		return ServiceConflict
+	}
+	fresh, err := s.descriptor()
+	if err != nil || !reflect.DeepEqual(fresh, confirmed) {
+		return ServiceConflict
+	}
+	return nil
 }
 
 // Prepare owns its own writer session. Once that session ends, acquire the
@@ -188,9 +243,19 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 		return err
 	}
 	s.result.MayHaveChanged = true
-	if err := s.prepare(ctx, root); err != nil {
-		// Writer-session contention precedes descriptor publication.
-		if errors.Is(err, trust.ReasonInstallationBusy) {
+	retried := false
+	for {
+		err := s.prepare(ctx, root, s.result.InstallationID)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, localcell.ErrLocked) && s.launchWait(ctx) {
+			retried = true
+			continue
+		}
+		// These refusals precede writes in this attempt. After a retry we
+		// cannot rule out changes by an earlier Prepare.
+		if !retried && (errors.Is(err, trust.ReasonInstallationBusy) || errors.Is(err, trust.ReasonInstallationInvalid)) {
 			s.result.MayHaveChanged = false
 		}
 		return err
@@ -219,7 +284,22 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 	if d.Faulted || d.DesiredState == "maintenance" {
 		return ServiceStateRefused
 	}
-	if err := s.cell.SetServiceDesiredState(ctx, "running"); err != nil {
+	if register {
+		// Another login may have recorded its paths since the first look.
+		// Compare again before the desired state or the revision changes.
+		record, err := readRegistration(root, s.result.InstallationID)
+		if err != nil || record != (unitPaths{}) && record != plannedPaths(s.adapter, d) {
+			return ServiceConflict
+		}
+	}
+	for {
+		err := s.cell.SetServiceDesiredState(ctx, "running")
+		if err == nil {
+			break
+		}
+		if errors.Is(err, localcell.ErrLocked) && s.launchWait(ctx) {
+			continue
+		}
 		return err
 	}
 	d.DesiredState = "running"
@@ -238,9 +318,6 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 	var plan localcell.ServicePlan
 	var err error
 	if register {
-		if s.adapter == nil {
-			s.adapter = s.manager()
-		}
 		plan, err = s.adapter.Plan(ctx, fresh)
 		if err != nil {
 			return err
@@ -261,6 +338,10 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 	if !register {
 		return s.replace(ctx, fresh.Payload.Host)
 	}
+	// The handoff lock has held since the descriptor was confirmed.
+	if _, err := recordRegistration(ctx, plan.Spec, s.adapter, s.launchWait, func() error { return nil }); err != nil {
+		return err
+	}
 	// Release the host lock for the manager's new host.
 	// Keep the handoff fence until Apply has returned, never during health.
 	if err := host.Close(); err != nil {
@@ -269,7 +350,16 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.adapter.Apply(ctx, plan); err != nil {
+	for {
+		err := s.adapter.Apply(ctx, plan)
+		if err == nil {
+			break
+		}
+		// Only the native systemd adapter's bare admission refusal proves
+		// that no unit was published. Never replay a wrapped or joined failure.
+		if err == localcell.ErrLocked && s.launchWait(ctx) {
+			continue
+		}
 		if serviceFailure(err) == ServiceFailed {
 			return ServiceRegistrationFailed
 		}
@@ -288,6 +378,9 @@ func (s *serviceLaunch) finished(ctx context.Context) error {
 		return err
 	}
 	i, err := s.cell.Inspect(ctx)
+	for err == nil && i.Locked && s.launchWait(ctx) {
+		i, err = s.cell.Inspect(ctx)
+	}
 	switch {
 	case err != nil:
 		return ServiceUnreadable

@@ -8,6 +8,6 @@ import (
 )
 
 // Prepare refuses service preparation on unsupported platforms.
-func Prepare(context.Context, string) error {
+func Prepare(context.Context, string, string) error {
 	return errors.New("localcell: managed service host is unsupported")
 }

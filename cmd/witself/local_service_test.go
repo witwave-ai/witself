@@ -135,7 +135,7 @@ func TestLocalServiceReceipts(t *testing.T) {
 				"busy":                 "The installation is busy. If a foreground host is running, end it before trying again.",
 				"service_conflict":     "The service or its program could not be matched to this installation.",
 				"state_refused":        "The service cannot enter the running state.",
-				"manager_unavailable":  "The systemd user manager is unavailable. You can run witself local start in the foreground.",
+				"manager_unavailable":  "The systemd user manager is unavailable. You can run witself local start in the foreground. You can remove a cell without the manager if it was never registered or its unit files are gone.",
 				"registration_failed":  "Registration could not be confirmed. The unit may already exist.",
 				"exec_failed":          "The service host could not be launched.",
 				"registered_unhealthy": "The unit is registered, but its host did not become healthy.",

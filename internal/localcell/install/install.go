@@ -45,10 +45,14 @@ const (
 	SetUnreadable       trust.Reason = "set_unreadable"
 )
 
-// Error carries the verifier's reason only for SetRefused.
+// MaxRootBytes reserves space for the control socket in a Linux Unix socket path.
+const MaxRootBytes = 107 - len("/service/control.sock")
+
+// Error carries a verifier reason for SetRefused or a path hint for RequestInvalid.
 type Error struct {
-	Reason    Reason
-	SetReason trust.Reason
+	Reason      Reason
+	SetReason   trust.Reason
+	RootTooLong bool
 }
 
 func (e *Error) Error() string {

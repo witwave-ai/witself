@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
@@ -19,16 +20,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The control socket must fit in 107 bytes below the root. A long TMPDIR (a
+// gate's private one, for example) or a long test name leaves no room below
+// the limit, so a root that gets a socket starts from this short parent.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "lcs-")
+	removeMust(t, err)
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error("could not remove the short temporary folder")
+		}
+	})
+	return dir
+}
+
 // A finished installation has its database directory.
 func serviceFixture(t *testing.T) (RemoveRequest, *removeManager) {
 	t.Helper()
-	// The control socket must fit in 107 bytes below the root. A long TMPDIR
-	// (a gate's private one, for example) leaves no room below the limit, so
-	// the fixture's temporary folders start from a short parent.
-	short, err := os.MkdirTemp("/tmp", "lcs-")
-	removeMust(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(short) })
-	t.Setenv("TMPDIR", short)
+	t.Setenv("TMPDIR", shortTempDir(t))
 	r, manager := removeFixture(t)
 	removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
 	return r, manager
@@ -113,7 +123,14 @@ func TestServiceAdmission(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			c := serviceDefaults()
-			c.prepare = func(context.Context, string) error {
+			var pauses int
+			c.pause = func(wait context.Context, d time.Duration) {
+				if wait != ctx || d != launchWaitTick || pauses >= 20 {
+					t.Fatal("unexpected admission wait")
+				}
+				pauses++
+			}
+			c.prepare = func(context.Context, string, string) error {
 				t.Fatal("preparation entered before finished inspection")
 				return nil
 			}
@@ -183,6 +200,13 @@ func TestServiceAdmission(t *testing.T) {
 				return result, err
 			}
 			got, err := c.run(ctx, root, register)
+			wantPauses := 0
+			if tc.name == "busy" || tc.name == "late-busy" {
+				wantPauses = 20
+			}
+			if pauses != wantPauses {
+				t.Fatalf("admission pauses=%d want %d", pauses, wantPauses)
+			}
 			if err != tc.want || got.MayHaveChanged || !maps.Equal(before, serviceTree(t, r.Root)) {
 				t.Fatalf("want %s without changes, got %v, MayHaveChanged=%t", tc.want, err, got.MayHaveChanged)
 			}
@@ -195,7 +219,7 @@ func TestServiceAdmission(t *testing.T) {
 	payload := removeStage(t, root)
 	ctx := t.Context()
 	base := serviceDefaults()
-	removeMust(t, base.prepare(ctx, root))
+	removeMust(t, base.prepare(ctx, root, r.InstallationID))
 	original := serviceDescriptor(t, root)
 	if original.Payload.Host != payload.Host || original.Payload.Args == nil || original.Revision != 1 {
 		t.Fatal("initial preparation")
@@ -262,11 +286,11 @@ func TestServiceAdmission(t *testing.T) {
 			removeMust(t, os.Symlink(filepath.Dir(root), alias))
 			before := serviceTree(t, root)
 			prepared, executed := false, false
-			c.prepare = func(ctx context.Context, path string) error {
+			c.prepare = func(ctx context.Context, path, installationID string) error {
 				if path != root || !maps.Equal(before, serviceTree(t, root)) {
 					t.Fatal("intent changed before Prepare or physical path lost")
 				}
-				err := base.prepare(ctx, path)
+				err := base.prepare(ctx, path, installationID)
 				if err == nil {
 					prepared = true
 					switch tc.name {
