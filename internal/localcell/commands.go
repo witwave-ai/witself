@@ -166,7 +166,16 @@ func (c *Cell) pgCommand(ctx context.Context, tool string, args ...string) error
 		return err
 	}
 	defer release()
+	var waitGroup func() error
+	if tool == "initdb" {
+		waitGroup = c.prepareInitDB(cmd)
+	}
 	if err := cmd.Run(); err != nil {
+		if waitGroup != nil {
+			if waitErr := waitGroup(); waitErr != nil {
+				return waitErr
+			}
+		}
 		switch ctx.Err() {
 		case context.Canceled:
 			return fixedCause("PostgreSQL command cancelled")

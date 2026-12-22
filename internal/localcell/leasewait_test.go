@@ -182,7 +182,7 @@ var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).
 (*Cell).readServiceControlEndpointRecord (*Cell).readServiceControlEndpoint (*Cell).readServiceControlEndpointWithBoot (*Cell).serviceListenerDescriptor (*Cell).completeServiceLease
 (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeOwnedServiceControlEndpointBy
 (*Cell).validateHostExitEndpoint (*Cell).readHostExitEndpoint (*Cell).validateServiceControlEndpoint (*Cell).listenRunServiceControl (*Cell).listenServiceControl
-(*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileOldBoot (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
+(*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).proveStopped (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
 serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionForStep (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).cleanupPartial
 (*launchdAgentAdapter).ownedPlist (*launchdAgentAdapter).cleanupPartial
 (*Cell).serviceHostExitIdentity (*Cell).validateHostExitEnvelope (*Cell).newHostExitEnvelope (*Cell).serviceHostLeaseHeld (*Cell).retainServiceExitHost (*Cell).exitServiceHostForRemoval
@@ -191,8 +191,9 @@ serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionFo
 (*Cell).prepareSelectedHealthCredential (*Cell).verifyStartAccount (*supervisor).load (*supervisor).rememberProcesses`)
 
 var leaseWaitServiceCalls = map[string]string{
+	"removal_hold.go:(*Cell).ReconcileRemovalBoot":              "acquireLock proveStopped reconcileOldBoot",
 	"removal_hold.go:(*Cell).StopInterruptedInstall":            "acquireLock readJournal recoverPostgresRecord",
-	"removal_hold.go:(*Cell).HoldForRemoval":                    "acquireLock",
+	"removal_hold.go:(*Cell).HoldForRemoval":                    "acquireLock proveStopped",
 	"removal_hold.go:(*Cell).proveStopped":                      "postmaster readJSON",
 	drillProcessAdmissionFile + ":(*Cell).admitDrillProcess":    "checkDrillCopyBindings checkDrillProfileRecord drillCopyOpen drillCopySameName drillProfileBytesMatch drillSourceCold drillSourceIntent verifyClone",
 	drillSequenceFile + ":(*Cell).reserveAndCopyDrillLocked":    "reserveAndCopyDrillOperation",
@@ -285,7 +286,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_boot.go:(*Cell).startServicePostgres": "bindServiceProcessBoot",
 
 	"service_boot.go:(*Cell).reconcileServiceBoot":                     "maintenanceFenceAllows own readJSON reconcileOldBoot serviceDescriptor",
-	"service_boot.go:(*Cell).reconcileOldBoot":                         "postmaster readJSON",
+	"service_boot.go:(*Cell).reconcileOldBoot":                         "checkOldPostmaster postmaster readJSON",
+	"service_boot.go:(*Cell).checkOldPostmaster":                       "readRegular",
 	"service_boot.go:(*Cell).bindServiceProcessBoot":                   "bindServiceProcessBootWithReader",
 	"service_boot.go:(*Cell).bindServiceProcessBootWithReader":         "readJSON serviceDescriptor",
 	"service_control.go:(*Cell).Control":                               "readServiceControlSecret validateServiceControlEndpoint",
@@ -432,6 +434,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
+	"service_boot.go:(*Cell).checkOldPostmaster": 1,
 	// LC-LEASE-2E3-F1 (m2): principalStartOperations, the account field's key and the method value c.verifyStartAccount.
 	"service_supervisor.go:newSupervisor": 2, "service_supervisor.go:(*Cell).Run": 1, "lifecycle.go:(*Cell).principalStartOperations": 2,
 	"files.go:readManifest": 1, "service_control.go:(*Cell).readServiceControlSecret": 1,

@@ -396,6 +396,13 @@ func (r *Removal) deleteRoot() error {
 	if !installationRootMatches(r.view.dir) {
 		return ReasonInstallationInvalid
 	}
+	entries, err := fs.ReadDir(r.tree.FS(), ".")
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return ReasonInstallationInvalid
+	}
 	if err := os.Remove(r.view.root); err != nil {
 		if errors.Is(err, fs.ErrPermission) || errors.Is(err, unix.EBUSY) || errors.Is(err, unix.EROFS) {
 			return nil

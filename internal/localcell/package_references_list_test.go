@@ -28,7 +28,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenRoot gith
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHold github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHoldPath github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateNameIdentity github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenFlush
 openPrivateFile openPrivateReader openPrivateWriter openPlainReader openPostgresReader readPrivateFile readPostgresFile createPrivateTemp
 openLockFile openRegular openRegularBy openRegularWriter readRegular openServiceRecord openAdmissionRecord openWindowsServiceSnapshot readServiceRecordJSON readManifestJSON readManifestBy readWindowsTaskRecord readJSON readMaintenanceFenceJSON
-(*Cell).observePostmaster (*Cell).postmaster
+(*Cell).observePostmaster (*Cell).postmaster (*Cell).checkOldPostmaster
 syncDirectory (*Cell).openCheckpointSource (*Cell).holdCheckpoint (*Cell).holdRecovery
 (reflect.Value).Call (reflect.Value).CallSlice (reflect.Value).Method (reflect.Value).MethodByName (reflect.Type).Method (reflect.Type).MethodByName
 unsafe.Pointer unsafe.Add unsafe.Slice unsafe.String unsafe.StringData unsafe.SliceData
@@ -381,6 +381,10 @@ launch_windows.go
 	import context errors golang.org/x/sys/windows os path/filepath runtime slices strings unicode/utf16 unsafe
 	(*Cell).launchChild (*Cell).launchWindows
 	(*Cell).launchWindows os.Open unsafe.Pointer x4 writeAtomic x3
+initdb_other.go
+	import os/exec
+initdb_unix.go
+	import errors os os/exec syscall time
 lifecycle.go
 	import context errors fmt os path/filepath runtime strconv time
 	(*Cell).Inspect (*Cell).observePostmaster acquireLock
@@ -490,7 +494,8 @@ reinstall.go
 	(*Cell).reinstallLocked writeAtomic
 	(*Cell).startRetainedPostgres (*Cell).bindServiceProcessBoot
 removal_hold.go
-	import context errors os
+	import context errors os strconv strings
+	(*Cell).ReconcileRemovalBoot (*Cell).reconcileOldBoot acquireLock
 	(*Cell).HoldForRemoval acquireLock
 	(*Cell).StopInterruptedInstall acquireLock
 	(*Cell).proveStopped (*Cell).postmaster readJSON
@@ -509,7 +514,8 @@ service_boot.go
 	import context errors os strings
 	(*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
 	(*Cell).bindServiceProcessBootWithReader readJSON writeAtomic
-	(*Cell).reconcileOldBoot (*Cell).postmaster readJSON removePrivateFile x2 syncDirectory x2
+	(*Cell).checkOldPostmaster openPostgresReader readRegular
+	(*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).postmaster readJSON removePrivateFile x2 syncDirectory x2
 	(*Cell).reconcileServiceBoot (*Cell).reconcileOldBoot readJSON writeAtomic
 	(*Cell).startServicePostgres (*Cell).bindServiceProcessBoot
 service_boot_darwin.go

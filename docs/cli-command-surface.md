@@ -6727,7 +6727,9 @@ The first matching state wins.
   `stopped`.
 - `interrupted` means another operation was interrupted.
 - `running` means PostgreSQL, server and worker are alive and match their records.
-- `stopped` means none are alive.
+- `stopped` means none are alive. A record from an earlier Linux boot counts as
+  stopped even if another program now has its PID. Removal checks the
+  PostgreSQL lock file separately and can still report `busy`.
 - `partial` covers the remaining combinations.
 
 Refusals exit 1 with `unsupported`, `request_invalid`, `not_installed`,
@@ -6740,6 +6742,13 @@ the owned service and deletes the installation, **including its checkpoints**.
 It can finish removing a partially deleted cell or remove an installation
 that was cut off. It refuses a different installation, foreign content,
 another operation that did not finish, or a service it cannot establish as its own.
+
+An interrupted installation can leave a standalone PostgreSQL lock file.
+Removal accepts it once the process has exited. On Linux, if process records
+span multiple boots, removal requires every recorded PID to be inactive.
+If `postmaster.pid` and a previous boot's PostgreSQL record name the same
+live PID, removal requires a start time that rules out that process as the
+current postmaster.
 
 | Flag | Description |
 |---|---|

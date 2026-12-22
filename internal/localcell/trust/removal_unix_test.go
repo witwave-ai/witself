@@ -372,3 +372,28 @@ func TestRemovalWritableWalk(t *testing.T) {
 		}
 	})
 }
+
+func TestRemovalNonemptyRootWithReadOnlyParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	root := installedRoot(t)
+	r := openTestRemoval(t, root)
+	requireInstallationPublishFixture(t, r.Lock(t.Context()))
+	parent := filepath.Dir(root)
+	extra := filepath.Join(root, "new")
+	r.before = func(step int) error {
+		if step == 8 {
+			requireInstallationPublishFixture(t, os.WriteFile(extra, nil, 0600))
+			return os.Chmod(parent, 0500)
+		}
+		return nil
+	}
+	err := r.Delete()
+	requireInstallationPublishFixture(t, os.Chmod(parent, 0700))
+	if err == nil {
+		t.Fatal("parent permissions hid a nonempty root")
+	}
+	_, err = os.Lstat(extra)
+	requireInstallationPublishFixture(t, err)
+}

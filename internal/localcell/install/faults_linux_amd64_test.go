@@ -242,7 +242,7 @@ func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 			interruptedInstall(t, binary, source, cut, req, cfg)
 		})
 	}
-	for _, mode := range []string{"boundaries", "commit_error", "cancel_initdb", "record_error", "cancel_created_nothing", "cancel_after_manifest"} {
+	for _, mode := range []string{"suspend_bootstrap", "boundaries", "commit_error", "cancel_initdb", "record_error", "cancel_created_nothing", "cancel_after_manifest"} {
 		t.Run(mode, func(t *testing.T) {
 			boundary := r
 			boundary.Root += mode
@@ -325,6 +325,11 @@ func runInstrumented(t *testing.T) {
 		if !held || err != nil || got.AgentToken.Reveal() == "" || got.OperatorToken.Reveal() == "" {
 			t.Fatalf("installer failed to return both credentials after unpacking: %v", err)
 		}
+		return
+	case "suspend_bootstrap":
+		r.Root += mode
+		cleanupGeneration(t, r.Root)
+		testSuspendedBootstrap(t, r)
 		return
 	case "boundaries", "commit_error", "cancel_initdb", "record_error", "cancel_created_nothing", "cancel_after_manifest":
 		r.Root += mode

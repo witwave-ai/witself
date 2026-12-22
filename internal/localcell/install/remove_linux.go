@@ -80,6 +80,8 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		if err := removeStopInstall(ctx, root, cell, first); err != nil {
 			return result, err
 		}
+	} else if err := cell.ReconcileRemovalBoot(ctx, first); err != nil {
+		return result, removeLockError(ctx, err)
 	}
 	// Both repair and adapter removal take cell locks themselves.
 	if err := removeStopService(ctx, cell, service); err != nil {
@@ -249,6 +251,9 @@ func removeStopInstall(ctx context.Context, root string, cell *localcell.Cell, f
 	cfg := localcell.Config{Root: root, Timeout: removeTimeout}
 	if err == nil {
 		cfg = removeGenerationConfig(root, name)
+	}
+	if err := cell.ReconcileRemovalBoot(ctx, first); err != nil {
+		return removeLockError(ctx, err)
 	}
 	if first.Processes["postgres"].Alive && cfg.Binaries.PostgresDir == "" {
 		return RemoveBusy

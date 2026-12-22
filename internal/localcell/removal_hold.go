@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
+	"strings"
 )
 
 // ErrCellNotStopped means removal could not rule out a live child.
@@ -92,4 +94,47 @@ func (c *Cell) proveStopped(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+func linuxRecordBoot(start string) string {
+	rest, ok := strings.CutPrefix(start, "linux:")
+	id, ticks, found := strings.Cut(rest, ":")
+	if !ok || !found || id == "" {
+		return ""
+	}
+	if n, err := strconv.ParseUint(ticks, 10, 64); err != nil || n == 0 {
+		return ""
+	}
+	return "linux:" + id
+}
+
+// ReconcileRemovalBoot discards evidence of a previous Linux boot before
+// service repair or interrupted-install recovery can use a recycled PID.
+// The observation selects a candidate only. Recheck the entire set under
+// the existing owner lock, including the postmaster's own PID file.
+func (c *Cell) ReconcileRemovalBoot(ctx context.Context, observed Inspection) error {
+	if observed.earlierBoot == "" {
+		return nil
+	}
+	lock, err := acquireLock(ctx, c.cfg.Root, false)
+	if err != nil {
+		return err
+	}
+	if lock == nil {
+		return ErrCellNotStopped
+	}
+	defer func() { _ = lock.Close() }()
+	boot, err := serviceBootID()
+	if err != nil {
+		return err
+	}
+	if err := c.reconcileOldBoot(ctx, observed.earlierBoot, boot); err != nil {
+		if errors.Is(err, ErrServiceOwnershipConflict) {
+			// Mixed records cannot be discarded together. Prove each
+			// PID dead under this lock and leave the records intact.
+			return c.proveStopped(ctx)
+		}
+		return err
+	}
+	return nil
 }
