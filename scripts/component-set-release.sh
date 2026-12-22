@@ -12,7 +12,8 @@ repo=witwave-ai/witself
 scratch=
 reason='unexpected command failure'
 resume=
-# Keep tool diagnostics (including API bodies and digests) out of the job log.
+# Tool output, which can hold API bodies and digests, goes to the diagnostics
+# log. The lines this script prints itself carry no digest.
 exec 3>&2 >/dev/null 2>&1
 finish() {
   local status=$?
@@ -41,7 +42,8 @@ sbom=component-set.sbom.json
 
 # A 404 is final. Only a missing release in rebuild-guard is acceptable.
 api() {
-  local dest=$1 path=$2 attempt
+  local dest=$1 path=$2 attempt line answer='no answer'
+  local pattern='(^gh: |\()HTTP ([0-9]{3})(\)|$)'
   shift 2
   for attempt in 1 2 3; do
     if gh api "$@" "repos/$repo/$path" > "$dest" 2> "$scratch/api-error"; then
@@ -49,25 +51,28 @@ api() {
     elif grep -Fq '(HTTP 404)' "$scratch/api-error"; then
       if [[ $verb == rebuild-guard && $path == releases/tags/* ]]; then exit 0; fi
       cat "$scratch/api-error" >&2
-      refuse "not found ($path)"
+      refuse "not found ($path, HTTP 404)"
     fi
     if [[ $attempt != 3 ]]; then sleep 3; fi
   done
   cat "$scratch/api-error" >&2
-  refuse "API read failed ($path)"
+  # Repeat only the status. The rest of the answer stays in the diagnostics log.
+  while IFS= read -r line; do
+    if [[ $line =~ $pattern ]]; then answer="HTTP ${BASH_REMATCH[2]}"; fi
+  done < "$scratch/api-error"
+  refuse "API read failed ($path, $answer)"
 }
 
 release_assets() {
-  local id
   api "$scratch/release" "releases/tags/$tag"
-  id=$(jq -er --arg tag "$tag" '
+  release_id=$(jq -er --arg tag "$tag" '
     select(.tag_name == $tag) | .id | select(type == "number" and . > 0 and floor == .)
   ' "$scratch/release") || refuse 'invalid release'
   if [[ $verb != rebuild-guard ]]; then
     jq -e '.draft == false and .prerelease == false and .immutable != true' \
       "$scratch/release" || refuse 'draft, prerelease or immutable release'
   fi
-  api "$scratch/assets" "releases/$id/assets?per_page=100" --paginate --slurp
+  api "$scratch/assets" "releases/$release_id/assets?per_page=100" --paginate --slurp
   jq -e '
     if type != "array" or length == 0 or any(.[]; type != "array") then error("pages") else add end
     | if any(.[]; (.name | type) != "string" or .name == "") then error("asset") else . end
@@ -124,14 +129,19 @@ check_release() {
     | select(all(.[]; .head_branch == $tag and .event == "push" and
         .path == ".github/workflows/release.yml" and .repository.full_name == $repo and
         (.run_number | type == "number" and floor == . and . > 0)))
-    | max_by([.run_number, .id])
-  ' "$scratch/runs" > "$scratch/newest" || refuse "$failed"
-  jq -e '.status == "completed"' "$scratch/newest" || refuse 'newest release run is still running, wait for it'
-  # Once a set file exists, the ordinary release refuses to rebuild and stays red.
-  if [[ -s $scratch/existing ]] && jq -e 'length > 0' "$scratch/existing"; then
-    failed+=' (if it refused to rebuild, use a new release)'
+  ' "$scratch/runs" > "$scratch/pushes" || refuse "$failed"
+  # An older run can still be working after a newer one has ended.
+  jq -e 'all(.[]; .status == "completed")' "$scratch/pushes" || refuse 'a release run is still running, wait for it'
+  if ! jq -e --arg commit "$resolved" 'max_by([.run_number, .id])
+    | .head_sha == $commit and .conclusion == "success"' "$scratch/pushes"; then
+    # Once a set file exists, the ordinary release refuses to rebuild and stays red.
+    if jq -e 'length > 0' "$scratch/existing"; then
+      resume=
+      failed+=': if it refused to rebuild, use a new release; otherwise repair that run,'
+      failed+=' then "Re-run failed jobs" here, never "Re-run all jobs"'
+    fi
+    refuse "$failed"
   fi
-  jq -e --arg commit "$resolved" '.head_sha == $commit and .conclusion == "success"' "$scratch/newest" || refuse "$failed"
 }
 
 download() {
@@ -410,8 +420,29 @@ sign() {
   handover "$out"
 }
 
+# Name the first of our files that the release does not hold as we do.
+missing_file() {
+  jq -r --rawfile local "$scratch/local" '
+    [$local | split("\n")[] | select(length > 0) | split("\t")
+      | {name: .[0], state: "uploaded", size: (.[1] | tonumber), digest: .[2]}]
+      - map({name, state, size, digest})
+    | .[0].name // empty
+  ' "$scratch/existing"
+}
+
 check_existing() {
   local name reason_prefix='unexpected or mismatched set asset'
+  # The owner adds the set document. Its state is not ours to judge, and once
+  # any of it is there, this run only compares.
+  jq 'map(select(.name != "component-set.json" and .name != "component-set.json.sig.json"))' \
+    "$scratch/existing" > "$scratch/ours" || refuse "$reason_prefix"
+  if ! cmp -s "$scratch/existing" "$scratch/ours"; then
+    name=$(missing_file) || refuse "$reason_prefix"
+    if [[ -n $name ]]; then
+      resume=
+      refuse "a set document is on this release: this run changes nothing ($name missing or different)"
+    fi
+  fi
   # Keep the first conflict in API order, including a repeated name.
   jq --rawfile local "$scratch/local" '
     ($local | split("\n") | map(select(length > 0) | split("\t")
@@ -423,7 +454,7 @@ check_existing() {
         then .conflict = $asset
         else .seen[$asset.name] = true end)
     | .conflict // empty
-  ' "$scratch/existing" > "$scratch/conflict" || refuse "$reason_prefix"
+  ' "$scratch/ours" > "$scratch/conflict" || refuse "$reason_prefix"
   if [[ -s $scratch/conflict ]]; then
     resume=
     # Check before shell expansion, which would strip trailing newlines.
@@ -432,9 +463,9 @@ check_existing() {
     if ! jq -e '.state == "uploaded"' "$scratch/conflict"; then
       refuse "$reason_prefix $name (unfinished upload): if no set document is signed, delete only this file, then \"Re-run failed jobs\""
     fi
-    refuse "$reason_prefix $name (different or unknown): use a new release"
+    refuse "$reason_prefix $name (different or unknown): if another set run published these files, nothing is needed here; otherwise use a new release"
   fi
-  jq -r '.[].name' "$scratch/existing" > "$scratch/present"
+  jq -r '.[].name' "$scratch/ours" > "$scratch/present"
 }
 
 check_ordinary() {
@@ -453,7 +484,7 @@ check_ordinary() {
 }
 
 publish() {
-  local dir=$1 name sum size
+  local dir=$1 name sum size id
   [[ ${GITHUB_REF_TYPE:-} == tag && $GITHUB_REF == "refs/tags/$tag" && $GITHUB_REF_NAME == "$tag" ]] || refuse 'tag ref required'
   [[ $GITHUB_SHA == "$COMMIT" ]] || refuse 'wrong publishing commit'
   INPUT_TAG=$tag
@@ -469,12 +500,17 @@ publish() {
   done > "$scratch/local"
   resume='; finish with "Re-run failed jobs", never with "Re-run all jobs"'
   check_release
+  id=$release_id
   check_existing
   check_ordinary "$dir"
   for name in "${files[@]}"; do
     if grep -Fxq "$name" "$scratch/present"; then continue; fi
     gh release upload "$tag" "$dir/$name" --repo "$repo" || refuse "upload failed for $name"
   done
+  # The uploads and the download below go by tag. Look at the checked release too.
+  release_assets
+  name=$(missing_file) || refuse 'invalid release assets'
+  [[ $release_id == "$id" && -z $name ]] || refuse 'uploaded files are not on the checked release'
   download "${files[@]}"
   for name in "${files[@]}"; do
     cmp -s "$dir/$name" "$downloaded/$name" || refuse "published bytes differ for $name"
