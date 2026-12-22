@@ -95,12 +95,12 @@ def job(name, needs, permissions, minutes)
       steps << {'uses'=>ATTEST, 'with'=>{'subject-path'=>paths}}
     end
     steps << upload(name)
-    if %w[host pack sign].include?(name)
-      diagnostics = upload("#{name}-diagnostics", "#{TEMP}/diagnostics")
-      diagnostics['with']['if-no-files-found'] = 'ignore'
-      steps << diagnostics.merge('if'=>'failure()')
-    end
   end
+  # The PostgreSQL build already owns the plain name for its own logs.
+  log = name == 'postgresql' ? 'postgresql-script-diagnostics' : "#{name}-diagnostics"
+  diagnostics = upload(log, "#{TEMP}/diagnostics")
+  diagnostics['with']['if-no-files-found'] = 'ignore'
+  steps << diagnostics.merge('if'=>'failure() || cancelled()')
   result
 end
 
@@ -212,20 +212,30 @@ end
   'jobs.sign keys'=>proc { |w| w['jobs']['sign']['if'] = 'always()' },
   'jobs.host.steps length'=>proc { |w| w['jobs']['host']['steps'].shift },
   'jobs.sign.steps length'=>proc { |w| w['jobs']['sign']['steps'] << {'run'=>'another'} },
-  'expression in run'=>proc { |w| w['jobs']['guard']['steps'].last['run'] = 'echo ${{ inputs.tag }}' },
-  'secret reference'=>proc { |w| w['jobs']['guard']['steps'].last['env']['GH_TOKEN'] = '${{ secrets.X }}' },
+  'expression in run'=>proc { |w| w['jobs']['guard']['steps'][1]['run'] = 'echo ${{ inputs.tag }}' },
+  'secret reference'=>proc { |w| w['jobs']['guard']['steps'][1]['env']['GH_TOKEN'] = '${{ secrets.X }}' },
   'continue-on-error'=>proc { |w| w['jobs']['pack']['continue-on-error'] = true }
 }.each do |reason, edit|
   other = copy(component)
   edit.call(other)
   broken(reason) { check(other, release, ci, make) }
 end
-%w[host pack sign].each do |name|
+# Every job keeps its log after a failure and after a cancellation.
+TABLE.each_key do |name|
   other = copy(component)
   steps = other['jobs'][name]['steps']
+  last = "jobs.#{name}.steps.#{steps.length - 1}"
+  steps.last['if'] = 'failure()'
+  broken("#{last}.if") { check(other, release, ci, make) }
   steps.last.delete('if')
-  broken("jobs.#{name}.steps.#{steps.length - 1} keys") { check(other, release, ci, make) }
+  broken("#{last} keys") { check(other, release, ci, make) }
+  steps.pop
+  broken("jobs.#{name}.steps length") { check(other, release, ci, make) }
 end
+# Two uploads of one name would replace each other within a run.
+names = component['jobs'].values.flat_map { |entry| entry['steps'] }
+  .select { |s| s['uses'] == UPLOAD }.map { |s| s['with']['name'] }
+require_check(names.uniq.length == names.length, 'repeated artifact name')
 ['if', 'env', 'run', 'position'].each do |field|
   other = copy(release)
   steps = other['goreleaser']['steps']

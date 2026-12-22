@@ -853,17 +853,19 @@ below with the release and branch you want to use.
   `component-set.sbom.json`, `component-set-licenses.txt`,
   `component-set-checksums.txt` and `component-set-checksums.txt.sigstore.json`.
 
-From the start of a set run until all 14 files are in place, do not run the
-ordinary release again. Before the first set file, a rebuild replaces the
-programs used to make the set. If that happens, start a new set run. After
-the first file, the ordinary release refuses the rebuild. That run stays red
-and blocks `publish` and every rollout of that version.
+Once a set run has started, never run the ordinary release of that version
+again. Before the first set file, a rebuild replaces the programs used to
+make the set. If that happens, start a new set run. After the first file,
+the ordinary release refuses the rebuild. That run stays red and blocks
+`publish` and every rollout of that version.
 
-If `publish` fails, finish with **Re-run failed jobs** within 30 days of
-signing to reuse the signed files. Do not run `pack` or `sign` alone again.
-Once a set file exists, a single **Re-run all jobs** ends the set run because
-the guard refuses every attempt from then on. Look for diagnostics from
-`host`, `pack`, `sign` and the PostgreSQL build in the failed run's artifacts.
+Before `publish`, you may repeat a failed set run in any way. If `publish`
+fails, finish with **Re-run failed jobs** within 30 days of signing to reuse
+the signed files. Re-run only the run whose files are on the release. Do not
+run `pack` or `sign` alone again. Once a set file exists, a single
+**Re-run all jobs** ends the set run because the guard refuses every attempt
+from then on. Every job that fails or is cancelled adds the diagnostics it
+has to the run's artifacts. The PostgreSQL build also keeps its own logs there.
 
 If GitHub left an asset in a state other than `uploaded`, the release
 owner may delete just that unfinished set file by hand before retrying, only
@@ -872,6 +874,9 @@ release asset. Once a set file exists, any other correction requires a new
 release.
 
 A person creates and signs the set document separately, outside GitHub.
+Sign only after the set run is green. The owner's tool does not read the run
+and does not check the five per-archive SBOMs. Once a set document is on the
+release, `publish` uploads nothing and only compares the 14 files.
 Anyone with repository write access can run a changed workflow from a branch
 or edit release files by hand. They can also push or move a release tag to
 a commit of their own. The files then carry the normal tag identity. Compare
