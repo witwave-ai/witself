@@ -70,6 +70,45 @@ func TestRemovalDeleteStops(t *testing.T) {
 	}
 }
 
+// The parent belongs to somebody else, as below a directory that an
+// administrator made. Everything inside is deleted, so the removal succeeded.
+func TestRemovalKeepsUndeletableRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	root := installedRoot(t)
+	r := openTestRemoval(t, root)
+	requireInstallationPublishFixture(t, r.Lock(t.Context()))
+	parent := filepath.Dir(root)
+	r.before = func(step int) error {
+		if step == 8 {
+			return os.Chmod(parent, 0500)
+		}
+		return nil
+	}
+	err := r.Delete()
+	requireInstallationPublishFixture(t, os.Chmod(parent, 0700))
+	if err != nil {
+		t.Fatal("a finished removal reported a failure")
+	}
+	if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+		t.Fatal("expected only the empty directory")
+	}
+	// A file that appeared meanwhile is not ours and still stops the removal.
+	root = installedRoot(t)
+	r = openTestRemoval(t, root)
+	requireInstallationPublishFixture(t, r.Lock(t.Context()))
+	r.before = func(step int) error {
+		if step == 8 {
+			return os.WriteFile(filepath.Join(root, "new"), nil, 0600)
+		}
+		return nil
+	}
+	if r.Delete() == nil {
+		t.Fatal("ignored a file in the root")
+	}
+}
+
 func TestRemovalLocks(t *testing.T) {
 	ctx := t.Context()
 	t.Run("remover_first", func(t *testing.T) {

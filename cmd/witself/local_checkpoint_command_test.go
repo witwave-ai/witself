@@ -767,7 +767,9 @@ func init() { reviewInvokeCommand() }
 				{"main.go", "\t\"os\"\n", "\t\"os\"\n\t\"os/signal\"\n", "route"}, {adapter, "localCheckpointRun(ctx, args[1:],", "localCheckpointRun(ctx, append(args[1:], \"--checkpoint-mode=cold-v1\"),", "entry"},
 				{adapter, "ctx, stop := localCheckpointSignals()", "_, stop := localCheckpointSignals()\n\tctx := context.Background()", "entry"}, {adapter, "err = cell.DeleteCheckpoint(", "_ = os.Stdout\n\t\t\terr = cell.DeleteCheckpoint(", "allowlist"},
 				{adapter, "err = cell.DeleteCheckpoint(", "_, _ = localCheckpointSignals()\n\t\t\terr = cell.DeleteCheckpoint(", "references"},
-				{"main.go", "\tcase \"local\":\n", "\tcase \"lcl\":\n\t\t_ = \"local\"\n", "route"}, {"main.go", "localCheckpointNamespace(args[1:])", "localCheckpointNamespace(args)", "route"},
+				{"main.go", "\tcase \"local\":\n", "\tcase \"lcl\":\n\t\t_ = \"local\"\n", "route"}, {"main.go", "localCmd(args[1:])", "localCmd(args)", "route"},
+				{"main.go", "\treturn localCheckpointNamespace(args)\n", "\tif os.Getenv(\"WITSELF_LOCAL_OPT_IN\") != \"\" {\n\t\targs = append(args, \"--checkpoint-mode=cold-v1\")\n\t}\n\treturn localCheckpointNamespace(args)\n", "route"},
+				{"main.go", "\tcase \"remove\":\n\t\treturn runLocalCell(", "\tcase \"cp\":\n\t\treturn localCheckpointNamespace(append([]string{\"checkpoint\"}, append(args[1:], \"--checkpoint-mode=cold-v1\")...))\n\tcase \"remove\":\n\t\treturn runLocalCell(", "route"},
 				// LC-S7D2F4B2R G-1 (MB, MA3) and G-2 (MA2) as the review wrote them, then variants.
 				{"main.go", "\tos.Exit(run(args))\n", "\tif len(args) > 2 && args[0] == \"local\" && args[2] == \"delete\" && !strings.Contains(strings.Join(args, \" \"), \"checkpoint-mode\") {\n\t\targs = append(args, \"--checkpoint-mode=cold-v1\")\n\t}\n\tos.Exit(run(args))\n", "route"},
 				{"main.go", "\tos.Exit(run(args))\n", "\tif len(args) > 0 && args[0] == \"lcl\" {\n\t\targs[0] = \"local\"\n\t}\n\tos.Exit(run(args))\n", "route"},

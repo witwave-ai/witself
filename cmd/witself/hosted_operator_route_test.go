@@ -202,6 +202,11 @@ func TestHostedOperatorRequests(t *testing.T) {
 				if code != 0 || requests.Load() != 1 {
 					t.Errorf("got exit %d and %d requests, want exit 0 and one request", code, requests.Load())
 				}
+				if tc.name == "close" && mode == "hosted" {
+					if _, _, _, err := local.Resolve(connectionRouteAccount); err == nil || local.AgentTokensLeft(connectionRouteAccount) || local.Available(connectionRouteAccount) != nil {
+						t.Error("a closed account left its binding or a token behind")
+					}
+				}
 			})
 		}
 	}

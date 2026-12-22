@@ -1,5 +1,6 @@
-// Package trust implements the offline, fixture-only component manifest v1 contract.
-// It is deliberately absent from every shipped command's dependency graph.
+// Package trust implements the offline component manifest v1 contract.
+// The witself CLI and service host link it. The server, worker, admin and
+// control plane must never link it.
 package trust
 
 import "time"

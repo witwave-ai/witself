@@ -1,0 +1,315 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/local"
+	"github.com/witwave-ai/witself/internal/localcell/install"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+)
+
+type localCellActions struct {
+	free    func(string) error
+	install func(context.Context, install.Request) (localInstallResult, error)
+	status  func(context.Context, string) (install.StatusResult, error)
+	save    func(context.Context, string, local.Account, string, string) error
+	load    func() (*local.Config, error)
+	remove  func(context.Context, install.RemoveRequest) (install.RemoveResult, error)
+	delete  func(string) error
+}
+
+type localInstallResult struct {
+	installationID, accountID, realmID, operatorID, agentID string
+	admission, deadline                                     time.Time
+	operatorToken, agentToken                               func() string
+}
+
+type localCellReceipt struct {
+	Operation       string `json:"operation"`
+	Outcome         string `json:"outcome"`
+	Reason          string `json:"reason,omitempty"`
+	SetReason       string `json:"set_reason,omitempty"`
+	InstallationID  string `json:"installation_id,omitempty"`
+	State           string `json:"state,omitempty"`
+	Ready           *bool  `json:"ready,omitempty"`
+	Endpoint        string `json:"endpoint,omitempty"`
+	Account         string `json:"account,omitempty"`
+	AccountID       string `json:"account_id,omitempty"`
+	Realm           string `json:"realm,omitempty"`
+	RealmID         string `json:"realm_id,omitempty"`
+	OperatorID      string `json:"operator_id,omitempty"`
+	Agent           string `json:"agent,omitempty"`
+	AgentID         string `json:"agent_id,omitempty"`
+	AdmittedAt      string `json:"admitted_at,omitempty"`
+	SignInExpiresAt string `json:"sign_in_expires_at,omitempty"`
+	SignIn          string `json:"sign_in,omitempty"`
+	Message         string `json:"message,omitempty"`
+}
+
+func (r localCellReceipt) write(out io.Writer) int {
+	if json.NewEncoder(out).Encode(r) != nil || r.Outcome != "succeeded" {
+		return 1
+	}
+	return 0
+}
+
+func (r localCellReceipt) problem(out io.Writer, reason string) int {
+	r.Reason = reason
+	r.Outcome = "refused"
+	switch reason {
+	case "failed", "sign_in_not_saved", "sign_in_not_cleared":
+		r.Outcome = "failed"
+	case "busy", "cancelled":
+		if r.Operation == "remove" {
+			r.Outcome = "failed"
+		}
+	}
+	switch reason {
+	case "name_taken":
+		r.Message = "Choose another name for --account."
+	case "sign_in_unavailable":
+		r.Message = "The local Witself directory is not private, or its configuration cannot be read."
+	case "already_installed":
+		r.Message = "This root already holds an installation. If nobody can sign in to it, get its ID with witself local status, remove it with witself local remove, then install again."
+	case "unfinished":
+		if r.Operation == "install" {
+			r.Message = "An earlier installation or removal did not finish, or one is still running. If none is running, get its ID with witself local status, remove it with witself local remove, then install again."
+		} else {
+			r.Message = "Another operation on this cell did not finish, so nothing was removed."
+		}
+	case "unreadable":
+		if r.Operation == "install" {
+			r.Message = "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is."
+		}
+	case "failed":
+		switch r.Operation {
+		case "install":
+			r.Message = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again. If status says not_installed, nothing was installed: use another root."
+		case "remove":
+			r.Message = "Something may already be deleted. Run the same command again."
+		}
+	case "sign_in_not_saved":
+		r.Message = "The cell is installed, but its sign-in could not be saved. Remove it with witself local remove and this installation ID, then install again."
+	case "account_mismatch":
+		r.Message = "The local account cannot be matched to this installation. To remove the installation and keep the account, give --account an unused name."
+	case "not_installed":
+		if r.Operation == "remove" {
+			r.Message = "There is no installation at this root. If it was removed and its sign-in is still here, delete that with witself account forget."
+		}
+	case "busy", "cancelled":
+		if r.Operation == "remove" {
+			r.Message = "Nothing was deleted, but the service may already be stopped or unregistered. Run the same command again."
+		}
+	case "sign_in_not_cleared":
+		r.Message = "The installation is removed, but its sign-in may still be here. Delete it with witself account forget."
+	}
+	return r.write(out)
+}
+
+func localInstallCommand(ctx context.Context, args []string, a localCellActions, roots []trust.PublicKey, out io.Writer) int {
+	now := time.Now().UTC()
+	fs := flag.NewFlagSet("local install", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configureCommandUsage(fs, "usage: witself local install --root PATH --set DIR --account NAME --expires-in DURATION")
+	root := fs.String("root", "", "absolute installation path")
+	dir := fs.String("set", "", "absolute component set directory")
+	name := fs.String("account", "", "unused local account name")
+	d := fs.Duration("expires-in", 0, "sign-in lifetime from command start, up to 24h")
+	if ok, code := parseCommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 0 || !filepath.IsAbs(*root) || !filepath.IsAbs(*dir) || *name == "" || *d <= 0 || *d > 24*time.Hour {
+		fs.Usage()
+		return 2
+	}
+	r := localCellReceipt{Operation: "install"}
+	if !local.ValidName(*name) {
+		return r.problem(out, "request_invalid")
+	}
+	if err := a.free(*name); err != nil {
+		if errors.Is(err, local.ErrNameTaken) {
+			return r.problem(out, "name_taken")
+		}
+		return r.problem(out, "sign_in_unavailable")
+	}
+	got, err := a.install(ctx, install.Request{Root: *root, SetDir: *dir, Roots: roots, Clock: trust.Clock{Now: now, Trusted: true}, Expiry: now.Add(*d).Truncate(time.Microsecond)})
+	if err != nil {
+		return r.installError(out, err)
+	}
+
+	// The tokens are returned only once. Finish saving before writing anything,
+	// even if the caller has cancelled or closed the output pipe.
+	r.InstallationID = got.installationID
+	ctx = context.WithoutCancel(ctx)
+	s, err := a.status(ctx, *root)
+	if err != nil || s.InstallationID != got.installationID {
+		return r.problem(out, "sign_in_not_saved")
+	}
+	account := local.Account{ID: got.accountID, Route: &local.Route{Kind: "local", Endpoint: s.Endpoint}}
+	if a.save(ctx, *name, account, got.operatorToken(), got.agentToken()) != nil {
+		return r.problem(out, "sign_in_not_saved")
+	}
+	r.Outcome = "succeeded"
+	r.Endpoint, r.Account, r.AccountID = s.Endpoint, *name, got.accountID
+	r.Realm, r.RealmID, r.OperatorID = "default", got.realmID, got.operatorID
+	r.Agent, r.AgentID = "default", got.agentID
+	r.AdmittedAt = got.admission.UTC().Format(time.RFC3339Nano)
+	r.SignInExpiresAt = got.deadline.UTC().Format(time.RFC3339Nano)
+	return r.write(out)
+}
+
+func (r localCellReceipt) installError(out io.Writer, err error) int {
+	var e *install.Error
+	if errors.As(err, &e) {
+		switch e.Reason {
+		case install.SetRefused:
+			switch e.SetReason {
+			case trust.ReasonNoTrustRoot:
+				r.Message = "This program holds no production trust root, so it cannot install."
+			case install.SetUnreadable, trust.ReasonDocumentTooLarge, trust.ReasonEnvelopeTooLarge, trust.ReasonInvalidJSON,
+				trust.ReasonDuplicateKey, trust.ReasonProfileViolation, trust.ReasonUnknownCritical, trust.ReasonUnknownField,
+				trust.ReasonInvalidDocument, trust.ReasonWrongKind, trust.ReasonWrongAlgorithm, trust.ReasonInvalidKey,
+				trust.ReasonInvalidEncoding, trust.ReasonSignatureLength, trust.ReasonSignatureCount, trust.ReasonSignatureInvalid,
+				trust.ReasonUnknownKey, trust.ReasonRevokedKey, trust.ReasonWrongSigner, trust.ReasonStateInvalid,
+				trust.ReasonStateIO, trust.ReasonSequence, trust.ReasonReplay, trust.ReasonRollbackDenied, trust.ReasonWrongTag,
+				trust.ReasonWrongPlatform, trust.ReasonSchema, trust.ReasonPostgreSQL, trust.ReasonExtensions, trust.ReasonRoles,
+				trust.ReasonPath, trust.ReasonInventory, trust.ReasonMode, trust.ReasonNotInstalled, trust.ReasonMixedSet,
+				trust.ReasonExpired, trust.ReasonNotYetValid, trust.ReasonUnknownClock:
+			default:
+				return r.problem(out, "failed")
+			}
+			r.SetReason = string(e.SetReason)
+		case install.Unsupported, install.RequestInvalid, install.ArchiveRefused, install.PrerequisiteMissing,
+			install.AlreadyInstalled, install.Unreadable, install.Unfinished, install.Busy, install.Cancelled, install.Failed:
+		default:
+			return r.problem(out, "failed")
+		}
+		return r.problem(out, string(e.Reason))
+	}
+	return r.problem(out, "failed")
+}
+
+func localStatusCommand(ctx context.Context, args []string, a localCellActions, _ []trust.PublicKey, out io.Writer) int {
+	fs := flag.NewFlagSet("local status", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configureCommandUsage(fs, "usage: witself local status --root PATH")
+	root := fs.String("root", "", "absolute installation path")
+	if ok, code := parseCommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 0 || !filepath.IsAbs(*root) {
+		fs.Usage()
+		return 2
+	}
+	r := localCellReceipt{Operation: "status"}
+	s, err := a.status(ctx, *root)
+	if err != nil {
+		return r.statusError(out, err)
+	}
+	r.Outcome = "succeeded"
+	r.InstallationID, r.State, r.Ready, r.Endpoint = s.InstallationID, s.State, &s.Ready, s.Endpoint
+	return r.write(out)
+}
+
+func (r localCellReceipt) statusError(out io.Writer, err error) int {
+	var reason install.StatusReason
+	if errors.As(err, &reason) {
+		switch reason {
+		case install.StatusNotInstalled, install.StatusUnsupported, install.StatusRequestInvalid, install.StatusUnreadable, install.StatusCancelled:
+			// A cancelled observation precedes any attempt to stop the service.
+			r.Outcome = "refused"
+			r.Reason = string(reason)
+			if reason == install.StatusNotInstalled {
+				return r.problem(out, r.Reason)
+			}
+			return r.write(out)
+		}
+	}
+	return r.problem(out, "failed")
+}
+
+func localRemoveCommand(ctx context.Context, args []string, a localCellActions, _ []trust.PublicKey, out io.Writer) int {
+	fs := flag.NewFlagSet("local remove", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configureCommandUsage(fs, "usage: witself local remove --root PATH --installation-id ID --account NAME\nRemoves the cell and its checkpoints. Run on the same host and in the same login.")
+	root := fs.String("root", "", "absolute installation path")
+	id := fs.String("installation-id", "", "installation ID from local status")
+	name := fs.String("account", "", "local account name")
+	if ok, code := parseCommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 0 || !filepath.IsAbs(*root) || *id == "" || *name == "" {
+		fs.Usage()
+		return 2
+	}
+	r := localCellReceipt{Operation: "remove"}
+	if !local.ValidName(*name) {
+		return r.problem(out, "request_invalid")
+	}
+	cfg, err := a.load()
+	if err != nil {
+		return r.problem(out, "sign_in_unavailable")
+	}
+	before, bound := cfg.Accounts[*name]
+	s, err := a.status(ctx, *root)
+	if err != nil {
+		return r.statusError(out, err)
+	}
+	if s.InstallationID != *id {
+		return r.problem(out, "other_installation")
+	}
+	if bound && (before.Route == nil ||
+		s.AccountID != "" && before.ID != s.AccountID ||
+		s.AccountID == "" && s.Endpoint != "" && before.Route.Endpoint != s.Endpoint) {
+		return r.problem(out, "account_mismatch")
+	}
+	if os.Setenv("WITSELF_RUNTIME", "local") != nil {
+		return r.problem(out, "failed")
+	}
+	got, err := a.remove(ctx, install.RemoveRequest{Root: *root, InstallationID: *id})
+	if err != nil {
+		var reason install.RemoveReason
+		if errors.As(err, &reason) {
+			switch reason {
+			case install.RemoveUnsupported, install.RemoveRequestInvalid, install.RemoveNotInstalled, install.RemoveOtherInstallation,
+				install.RemoveForeignContent, install.RemoveUnreadable, install.RemoveUnfinished, install.RemoveManagerUnavailable,
+				install.RemoveServiceConflict, install.RemoveBusy, install.RemoveCancelled, install.RemoveFailed:
+				return r.problem(out, string(reason))
+			}
+		}
+		return r.problem(out, "failed")
+	}
+	r.Outcome = "succeeded"
+	if bound && s.Endpoint == "" {
+		r.SignIn = "kept"
+		r.Message = "The cell could no longer name its account, so the sign-in was kept. If it was this installation's, delete it with witself account forget."
+		return r.write(out)
+	}
+	cfg, err = a.load()
+	if err != nil {
+		return r.problem(out, "sign_in_not_cleared")
+	}
+	after, exists := cfg.Accounts[*name]
+	switch {
+	case !exists:
+		r.SignIn = "absent"
+		r.Message = "No local account has this name. If the sign-in was saved under another name, delete it with witself account forget."
+	case !bound || !reflect.DeepEqual(before, after) || got.AccountID != "" && after.ID != got.AccountID:
+		r.SignIn = "kept"
+		r.Message = "The local account was kept: it changed while the removal ran, or it is not this installation's."
+	default:
+		if a.delete(*name) != nil {
+			return r.problem(out, "sign_in_not_cleared")
+		}
+		r.SignIn = "cleared"
+	}
+	return r.write(out)
+}

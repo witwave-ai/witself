@@ -137,7 +137,7 @@ func releasedCheckpointCommand(t *testing.T, captured *[]byte) (func(int, ...str
 			if stdout.Len() != 0 {
 				t.Fatal("the released namespace wrote to stdout")
 			}
-			if stderr.String() != "usage: witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n" {
+			if stderr.String() != "usage: witself local install|status|remove --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n" {
 				t.Fatal("the released namespace usage line differs")
 			}
 			return receipt
