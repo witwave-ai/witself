@@ -14,6 +14,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func releaseRegistryInstance(ctx context.Context, entry RegistryEntry, remove func() error) (bool, error) {
+	return WithRegistryInstance(ctx, entry, remove)
+}
+
 // lockRegistryClaim takes the exclusive advisory lock guarding one agent's
 // registry slot, blocking until it is free (the critical section is a bounded
 // liveness probe plus one atomic write). The lock file persists after release;
