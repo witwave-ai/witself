@@ -117,6 +117,13 @@ func TestLocalHomePaths(t *testing.T) {
 func TestLocalHomeOutside(t *testing.T) {
 	for _, layout := range []string{"prefix", "reverse", "sibling", "root-alias", "home-ancestor", "trailing", "parent", "missing", "bad-before-parent"} {
 		t.Run(layout, func(t *testing.T) {
+			// The control socket must fit in 107 bytes below the root. A gate's
+			// private TMPDIR plus the test's name can exceed that.
+			short, err := os.MkdirTemp("/tmp", "li-")
+			liMust(t, err)
+			t.Cleanup(func() { liMust(t, os.RemoveAll(short)) })
+			t.Setenv("TMPDIR", short)
+			t.Setenv("GOTMPDIR", "")
 			f := liSetup(t)
 			root, home := f.root, f.home
 			liMust(t, trust.CreateInstallation(t.Context(), root, liID))
