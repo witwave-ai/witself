@@ -6746,10 +6746,13 @@ sign-ins simplifies the path first, so `alias/..` can cancel out before
 the command follows the link. Both locations must be outside the installation.
 Relative paths start at the physical working directory.
 A missing directory, including the target of a dangling link, counts at its
-intended location. If the check encounters `..` after a missing directory,
-a non-directory component, a permission error or more than 40 links, the
-command refuses with `request_invalid`. The separate sign-in checks still
-apply. Use a direct absolute path to keep all sign-in files in the same place.
+intended location. A location cannot be resolved if the check encounters `..`
+after a missing directory, a non-directory component, a permission error or
+more than 40 links. If that happens to the location of the saved sign-ins, the
+command refuses with `request_invalid`. If it happens only to the directory as
+written, the command skips that location, because it cannot be opened. The
+separate sign-in checks still apply. Use a direct absolute path to keep all
+sign-in files in the same place.
 
 All five commands below `witself local` that manage installations require their
 flags explicitly. Missing or empty flags, invalid syntax, relative paths,
@@ -6822,8 +6825,9 @@ The Witself directory (`WITSELF_HOME`, normally `~/.witself`) must be outside
 the installation. If it is `--root` or lies below it, even through a symlink,
 remove reports `failed` with reason `foreign_content` and changes nothing.
 As with install, remove checks both the directory as written and the directory
-used for saved files after simplifying `..` before following links. If either
-path cannot be resolved, remove refuses with `request_invalid`.
+used for saved files after simplifying `..` before following links. If the
+directory used for saved files cannot be resolved, remove refuses with
+`request_invalid`.
 Move any saved sign-ins to a private directory outside the installation.
 Point `WITSELF_HOME` there and run the command again. Changing the setting
 alone leaves the old files at risk of deletion.

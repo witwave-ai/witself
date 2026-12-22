@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -226,28 +225,24 @@ func localHomeInsideInstallation(root string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	// Opening the directory follows links before "..", but joining a saved
-	// filename cleans ".." first. A spelling the kernel cannot traverse holds
-	// nothing, so it is skipped; the request is invalid only when neither
-	// spelling resolves.
-	inside, resolved := false, false
-	var firstErr error
-	for _, path := range slices.Compact([]string{home, filepath.Clean(home)}) {
-		dir, err := localPhysicalDirectory(path)
-		if err != nil {
-			firstErr = cmp.Or(firstErr, err)
-			continue
-		}
-		resolved = true
+	nested := func(dir string) bool {
 		// Absolute paths on different volumes cannot be nested.
-		if rel, err := filepath.Rel(physical, dir); err == nil && filepath.IsLocal(rel) {
-			inside = true
-		}
+		rel, err := filepath.Rel(physical, dir)
+		return err == nil && filepath.IsLocal(rel)
 	}
-	if !resolved {
-		return false, firstErr
+	// Joining a saved filename cleans ".." before any link is followed, so the
+	// files are at the cleaned path and that one must resolve.
+	saved, err := localPhysicalDirectory(filepath.Clean(home))
+	if err != nil {
+		return false, err
 	}
-	return inside, nil
+	if nested(saved) {
+		return true, nil
+	}
+	// Opening the directory as written follows links first. If that path cannot
+	// be followed, the CLI cannot reach any files through it.
+	opened, err := localPhysicalDirectory(home)
+	return err == nil && nested(opened), nil
 }
 
 func (r localCellReceipt) nestedHome(out io.Writer) int {

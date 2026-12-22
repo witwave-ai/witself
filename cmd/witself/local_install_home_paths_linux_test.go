@@ -145,7 +145,15 @@ func TestLocalHomeOutside(t *testing.T) {
 				home = f.dir + "/bad/../.witself"
 			}
 			t.Setenv("WITSELF_HOME", home)
-			if layout != "missing" {
+			switch layout {
+			case "missing":
+			case "bad-before-parent":
+				// Creating the path as written would create "bad" as well.
+				liHomeBinding(t, filepath.Clean(home))
+				if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("the path as written must not resolve: %v", err)
+				}
+			default:
 				liHomeBinding(t, home)
 			}
 			liOutsideHome(t, f, root)
@@ -197,16 +205,9 @@ func TestLocalHomeGuard(t *testing.T) {
 				liMust(t, os.Symlink(child, filepath.Join(f.parent, "alias")))
 				liMust(t, os.WriteFile(f.home, nil, 0600))
 				home = f.parent + "/alias/../.witself"
+				want = localCellReceipt{Outcome: "refused", Reason: "request_invalid"}
 			}
 			t.Setenv("WITSELF_HOME", home)
-			if layout == "clean-error" {
-				// Only the raw spelling resolves, outside the root: not nested.
-				inside, err := localHomeInsideInstallation(f.root)
-				if inside || err != nil {
-					t.Fatalf("clean-error: inside=%v err=%v, want false, nil", inside, err)
-				}
-				return
-			}
 			// No action, even a read of the account store, should be reached.
 			f.a = localCellActions{}
 			for _, verb := range []string{"install", "remove"} {
