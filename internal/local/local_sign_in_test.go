@@ -1,12 +1,15 @@
 package local
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -150,7 +153,7 @@ func TestLocalSignInSave(t *testing.T) {
 }
 
 func TestLocalSignInStops(t *testing.T) {
-	for _, stop := range []string{"agent", "agent-linked", "operator", "operator-linked", "config", "renamed", "collision"} {
+	for _, stop := range []string{"agent", "agent-sync", "agent-linked", "operator", "operator-sync", "operator-linked", "config", "renamed", "collision"} {
 		t.Run(stop, func(t *testing.T) {
 			home := privateAccountProvisionTestHome(t)
 			t.Setenv("WITSELF_HOME", home)
@@ -178,6 +181,15 @@ func TestLocalSignInStops(t *testing.T) {
 					}
 				}
 				if stage == stop {
+					if strings.HasSuffix(stage, "-sync") {
+						path := agent
+						if stage == "operator-sync" {
+							path = owner
+						}
+						if _, err := os.Lstat(path); err != nil {
+							t.Fatal("sync failure must follow publication")
+						}
+					}
 					hit = true
 					return errors.New("stop")
 				}
@@ -264,8 +276,8 @@ func TestDeleteReportsTokensThatStay(t *testing.T) {
 			}
 			cfg, err := Load()
 			signInCheck(t, err)
-			if _, bound := cfg.Accounts["test"]; bound {
-				t.Fatal("the binding outlived the first deletion")
+			if _, bound := cfg.Accounts["test"]; bound != (mode == 0) {
+				t.Fatal("binding must survive a failed scan but precede any file removal")
 			}
 			signInCheck(t, Delete("test"))
 			if AgentTokensLeft("test") {
@@ -275,8 +287,9 @@ func TestDeleteReportsTokensThatStay(t *testing.T) {
 	}
 }
 
-// The other writers of the configuration do not take the lock of the save.
+// Only non-deleting writers proceed after the paused save's lock times out.
 func TestLocalSignInKeepsOtherChanges(t *testing.T) {
+	shortConfigLockWait(t)
 	account := signInTestAccount()
 	for name, change := range map[string]func() error{
 		"forget": func() error { return Delete("other") },
@@ -298,7 +311,12 @@ func TestLocalSignInKeepsOtherChanges(t *testing.T) {
 				if stage != "config" {
 					return nil
 				}
-				signInCheck(t, change())
+				if name == "forget" {
+					before := deletionSnapshot(t, home)
+					checkDeleteLockRefusal(t, home, before, change(), true)
+				} else {
+					signInCheck(t, change())
+				}
 				var err error
 				want, err = Load()
 				signInCheck(t, err)
@@ -355,6 +373,149 @@ func TestLocalSignInFree(t *testing.T) {
 				}
 				if LocalSignInFree("new") == nil {
 					t.Fatal("unsafe directory accepted")
+				}
+			})
+		}
+	}
+}
+
+func TestLocalSignInPublicationRace(t *testing.T) {
+	for _, kind := range []string{"taken", "invalid-route"} {
+		t.Run(kind, func(t *testing.T) {
+			home := privateAccountProvisionTestHome(t)
+			t.Setenv("WITSELF_HOME", home)
+			t.Setenv("DSH_HOME", t.TempDir())
+			dir := filepath.Join(home, "tokens", "accounts", "test")
+			winner := signInTestAccount()
+			winner.ID = "acc_bbcdefghijklmnop"
+			var before []byte
+			err := saveLocalSignIn("test", signInTestAccount(), signInOperator, signInAgent, func(step string) error {
+				if step != "config" {
+					return nil
+				}
+				cfg := &Config{Accounts: map[string]Account{}}
+				if kind == "taken" {
+					for path, value := range map[string]string{
+						filepath.Join(dir, "owner.token"):                                  signInOperator + "2",
+						filepath.Join(dir, "realms", "default", "agents", "default.token"): signInAgent + "2",
+					} {
+						// Keep both old inodes allocated until rollback.
+						signInCheck(t, os.Rename(path, path+".old"))
+						signInCheck(t, writeAccountProvisionPrivateTestFile(path, []byte(value+"\n")))
+					}
+					cfg.Accounts["test"] = winner
+				} else {
+					cfg.Accounts["other"] = Account{Route: &Route{Kind: "bad"}}
+				}
+				signInCheck(t, replaceProvisionConfig(home, cfg))
+				var err error
+				before, err = os.ReadFile(filepath.Join(home, "config.json"))
+				return err
+			})
+			if kind == "taken" {
+				if !errors.Is(err, ErrNameTaken) {
+					t.Fatal("concurrent binding not refused")
+				}
+				signInCheckFiles(t, home, "test", winner, signInOperator+"2", signInAgent+"2")
+			} else {
+				if !errors.Is(err, ErrAccountProvisionJournalInvalid) {
+					t.Fatal("invalid second route accepted")
+				}
+				if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("uncommitted sign-in survived")
+				}
+			}
+			after, err := os.ReadFile(filepath.Join(home, "config.json"))
+			if err != nil || string(before) != string(after) {
+				t.Fatal("concurrent configuration overwritten")
+			}
+		})
+	}
+}
+
+func TestDeleteTokenTempNames(t *testing.T) {
+	home := privateAccountProvisionTestHome(t)
+	t.Setenv("WITSELF_HOME", home)
+	t.Setenv("DSH_HOME", t.TempDir())
+	signInCheck(t, SaveLocalSignIn("test", signInTestAccount(), signInOperator, signInAgent))
+	root := filepath.Join(home, "tokens", "accounts", "test")
+	dirs := []string{root, filepath.Join(root, "realms", "default", "agents")}
+	keep := []string{".account-token-", ".account-token-.tmp", ".account-token-a.tmp", ".account-token-1.tmp.keep", ".account-token-1.token", ".account-token-１２.tmp", ".account-token-" + strings.Repeat("A", 25) + ".tmp", ".account-token-" + strings.Repeat("1", 25) + "A.tmp"}
+	remove := []string{".account-token-234.tmp", ".account-token-" + rand.Text() + ".tmp"}
+	for _, dir := range dirs {
+		for _, file := range append(slices.Clone(keep), remove...) {
+			signInCheck(t, writeAccountProvisionPrivateTestFile(filepath.Join(dir, file), []byte("fixture")))
+		}
+	}
+	signInCheck(t, Delete("test"))
+	for _, dir := range dirs {
+		for _, file := range keep {
+			if data, err := os.ReadFile(filepath.Join(dir, file)); err != nil || string(data) != "fixture" {
+				t.Fatal("prefix lookalike deleted")
+			}
+		}
+		for _, file := range remove {
+			if _, err := os.Lstat(filepath.Join(dir, file)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("temporary file remains")
+			}
+		}
+	}
+	// Windows commands write config.json without the private access list that a
+	// local sign-in demands there.
+	if runtime.GOOS != "windows" {
+		signInCheck(t, LocalSignInFree("test"))
+	}
+}
+
+func TestLocalSignInRechecksFiles(t *testing.T) {
+	for _, file := range []string{"owner.token", "realms/default/agents/default.token"} {
+		for _, change := range []string{"missing", "replaced", "linked"} {
+			t.Run(file+"/"+change, func(t *testing.T) {
+				if change == "linked" && runtime.GOOS == "windows" {
+					t.Skip("symbolic links require a privilege")
+				}
+				home := configTestHome(t)
+				signInCheck(t, SaveLocalSignIn("other", signInTestAccount(), signInOperator, signInAgent))
+				config := filepath.Join(home, "config.json")
+				before, err := os.ReadFile(config)
+				signInCheck(t, err)
+				dir := filepath.Join(home, "tokens", "accounts", "test")
+				path := filepath.Join(dir, file)
+				var replacement os.FileInfo
+				err = saveLocalSignIn("test", signInTestAccount(), signInOperator, signInAgent, func(stage string) error {
+					if stage != "config" {
+						return nil
+					}
+					// Keep the original inode allocated through rollback.
+					signInCheck(t, os.Rename(path, path+".old"))
+					switch change {
+					case "missing":
+						return nil
+					case "replaced":
+						signInCheck(t, writeAccountProvisionPrivateTestFile(path, []byte("keep")))
+					case "linked":
+						signInCheck(t, os.Symlink(path+".old", path))
+					}
+					var statErr error
+					replacement, statErr = os.Lstat(path)
+					return statErr
+				})
+				if !errors.Is(err, ErrAccountProvisionJournalStorage) {
+					t.Fatal("save accepted a changed publication")
+				}
+				after, err := os.ReadFile(config)
+				if err != nil || string(after) != string(before) {
+					t.Fatal("configuration changed")
+				}
+				for _, candidate := range []string{filepath.Join(dir, "owner.token"), filepath.Join(dir, "realms", "default", "agents", "default.token")} {
+					info, err := os.Lstat(candidate)
+					if candidate == path && change != "missing" {
+						if err != nil || !os.SameFile(info, replacement) {
+							t.Fatal("rollback removed the replacement")
+						}
+					} else if !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("rollback left a publication")
+					}
 				}
 			})
 		}

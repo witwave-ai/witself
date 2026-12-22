@@ -44,7 +44,7 @@ func localCellAdapter() localCellActions {
 		save: func(_ context.Context, name string, account local.Account, operator, agent string) error {
 			return local.SaveLocalSignIn(name, account, operator, agent)
 		},
-		load: local.Load, remove: install.Remove, delete: local.Delete,
+		load: local.Load, remove: install.Remove, deleteIf: local.DeleteIf,
 	}
 }
 

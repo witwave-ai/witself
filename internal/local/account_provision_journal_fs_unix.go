@@ -38,6 +38,14 @@ func removeAccountProvisionPrivateFile(path string, _ os.FileInfo) error {
 // AvailableAccountProvisionName keeps ordinary availability semantics on POSIX.
 func AvailableAccountProvisionName(name string) error { return Available(name) }
 
+func accountProvisionJournalDirectories(home, directory string) []string {
+	journal := filepath.Join(home, "journal")
+	if directory != filepath.Join(journal, "account-provision") {
+		return []string{directory}
+	}
+	return []string{home, journal, directory}
+}
+
 func ensureAccountProvisionJournalDirectories(home, directory string) error {
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return ErrAccountProvisionJournalStorage

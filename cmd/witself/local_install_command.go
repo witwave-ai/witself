@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,7 +25,7 @@ type localCellActions struct {
 	save            func(context.Context, string, local.Account, string, string) error
 	load            func() (*local.Config, error)
 	remove          func(context.Context, install.RemoveRequest) (install.RemoveResult, error)
-	delete          func(string) error
+	deleteIf        func(string, func(local.Account) bool) error
 }
 
 type localInstallResult struct {
@@ -75,11 +76,11 @@ func (r localCellReceipt) problem(out io.Writer, reason string) int {
 	}
 	switch reason {
 	case "name_taken":
-		r.Message = "Choose another name for --account."
+		r.Message = "Choose another name for --account. If an earlier installation with this name was cut off, witself account forget frees the name."
 	case "sign_in_unavailable":
 		r.Message = "The local Witself directory is not private, or its configuration cannot be read."
 	case "already_installed":
-		r.Message = "This root already holds an installation. If nobody can sign in to it, get its ID with witself local status, remove it with witself local remove, then install again."
+		r.Message = "This root already holds an installation. If another witself local install is still running, wait until it ends. If nobody can sign in, get the ID with witself local status, remove it with witself local remove, then install again."
 	case "unfinished":
 		if r.Operation == "install" {
 			r.Message = "An earlier installation or removal did not finish, or one is still running. If none is running, get its ID with witself local status, remove it with witself local remove, then install again."
@@ -157,6 +158,36 @@ func localInstallCommand(ctx context.Context, args []string, a localCellActions,
 	account := local.Account{ID: got.accountID, Route: &local.Route{Kind: "local", Endpoint: s.Endpoint}}
 	if a.save(ctx, *name, account, got.operatorToken(), got.agentToken()) != nil {
 		return r.problem(out, "sign_in_not_saved")
+	}
+	// Removal can finish after the first observation, even before the
+	// binding exists. Only positive evidence of removal undoes the save.
+	latest, err := a.status(ctx, *root)
+	if errors.Is(err, install.StatusNotInstalled) || err == nil && latest.InstallationID != "" && latest.InstallationID != got.installationID {
+		cfg, err := a.load()
+		if err != nil {
+			return r.problem(out, "sign_in_not_cleared")
+		}
+		current, bound := cfg.Accounts[*name]
+		switch {
+		case bound && reflect.DeepEqual(current, account):
+			// A different account ID means our sign-in is already gone.
+			var replaced bool
+			err := a.deleteIf(*name, func(latest local.Account) bool {
+				replaced = latest.ID != account.ID
+				return reflect.DeepEqual(latest, account)
+			})
+			if replaced && errors.Is(err, local.ErrBindingChanged) {
+				break
+			}
+			if err != nil {
+				return r.problem(out, "sign_in_not_cleared")
+			}
+		case bound && current.ID == account.ID, !bound && a.free(*name) != nil:
+			return r.problem(out, "sign_in_not_cleared")
+		}
+		r.Outcome, r.Reason = "failed", "failed"
+		r.Message = "The installation was removed while this command ran, so its sign-in was deleted again."
+		return r.write(out)
 	}
 	r.Outcome = "succeeded"
 	r.Endpoint, r.Account, r.AccountID = s.Endpoint, *name, got.accountID
@@ -289,7 +320,9 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 		return r.problem(out, "failed")
 	}
 	r.Outcome = "succeeded"
-	if bound && s.Endpoint == "" {
+	// A port can be reused. Prefer the ID observed during removal if present.
+	accountID := cmp.Or(got.AccountID, s.AccountID)
+	if bound && accountID == "" {
 		r.SignIn = "kept"
 		r.Message = "The cell could no longer name its account, so the sign-in was kept. If it was this installation's, delete it with witself account forget."
 		return r.write(out)
@@ -300,17 +333,27 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 	}
 	after, exists := cfg.Accounts[*name]
 	switch {
+	case !exists && errors.Is(a.free(*name), local.ErrNameTaken):
+		r.SignIn = "kept"
+		r.Message = "Token files without a local account are still here under this name. If you do not need them, delete them with witself account forget."
 	case !exists:
 		r.SignIn = "absent"
 		r.Message = "No local account has this name. If the sign-in was saved under another name, delete it with witself account forget."
-	case !bound || !reflect.DeepEqual(before, after) || got.AccountID != "" && after.ID != got.AccountID:
-		r.SignIn = "kept"
-		r.Message = "The local account was kept: it changed while the removal ran, or it is not this installation's."
-	default:
-		if a.delete(*name) != nil {
+	case bound && after.ID == accountID && reflect.DeepEqual(before, after):
+		err := a.deleteIf(*name, func(latest local.Account) bool {
+			return reflect.DeepEqual(latest, before)
+		})
+		if err == nil {
+			r.SignIn = "cleared"
+			break
+		}
+		if !errors.Is(err, local.ErrBindingChanged) {
 			return r.problem(out, "sign_in_not_cleared")
 		}
-		r.SignIn = "cleared"
+		fallthrough
+	default:
+		r.SignIn = "kept"
+		r.Message = "The local account was kept: it changed while the removal ran, or it is not this installation's."
 	}
 	return r.write(out)
 }

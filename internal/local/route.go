@@ -65,6 +65,7 @@ func SetRoute(name string, route *Route) error {
 			return err
 		}
 	}
+	defer lockConfig(false)()
 	cfg, err := Load()
 	if err != nil {
 		return err
