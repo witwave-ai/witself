@@ -41,8 +41,9 @@ const (
 	liNotCleared   = "The installation is removed, but its sign-in may still be here. Delete it with witself account forget."
 	liNotInstalled = "There is no installation at this root. If it was removed and its sign-in is still here, delete that with witself account forget."
 	liRetry        = "Nothing was deleted, but the service may already be stopped or unregistered. Run the same command again."
-	liFailed       = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again. If status says not_installed, nothing was installed: use another root."
+	liFailed       = "The root may hold an unfinished installation, or a finished one without sign-in. Get its ID with witself local status, remove it with witself local remove, then install again. If status says not_installed, no installation was completed; the directory may still hold parts of one. Use another root, or move it aside."
 	liRemoveFailed = "Something may already be deleted. Run the same command again."
+	liOffline      = "The systemd user manager could not be reached, so removal checked only the unit folders this login searches. A unit registered from a configuration folder this login does not search would stay behind. It cannot start this or another installation. To remove it, run systemctl --user disable witself-cell-" + liID + ".service and delete its unit file."
 )
 
 type liFixture struct {
@@ -326,25 +327,32 @@ func TestLocalInstallReasons(t *testing.T) {
 		reason  install.Reason
 		set     trust.Reason
 		message string
+		tooLong bool
 	}{
-		{install.Unsupported, "", ""}, {install.RequestInvalid, "", ""}, {install.SetRefused, trust.ReasonNoTrustRoot, liNoTrust},
-		{install.SetRefused, install.SetUnreadable, ""}, {install.SetRefused, trust.ReasonRoles, ""},
-		{install.ArchiveRefused, "", ""}, {install.PrerequisiteMissing, "", ""},
-		{install.AlreadyInstalled, "", "This root already holds an installation. If another witself local install is still running, wait until it ends. If nobody can sign in, get the ID with witself local status, remove it with witself local remove, then install again."},
-		{install.Unreadable, "", "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is."},
-		{install.Unfinished, "", "An earlier installation or removal did not finish, or one is still running. If none is running, get its ID with witself local status, remove it with witself local remove, then install again."},
-		{install.Busy, "", ""}, {install.Cancelled, "", ""}, {install.Failed, "", liFailed},
+		{install.Unsupported, "", "", false}, {install.RequestInvalid, "", "", false},
+		{install.RequestInvalid, "", "The installation path is too long: it can have at most 86 bytes after links are resolved.", true},
+		{install.SetRefused, trust.ReasonNoTrustRoot, liNoTrust, false},
+		{install.SetRefused, install.SetUnreadable, "", false}, {install.SetRefused, trust.ReasonRoles, "", false},
+		{install.ArchiveRefused, "", "", false}, {install.PrerequisiteMissing, "", "", false},
+		{install.AlreadyInstalled, "", "This root already holds an installation. If another witself local install is still running, wait until it ends. If nobody can sign in, get the ID with witself local status, remove it with witself local remove, then install again.", false},
+		{install.Unreadable, "", "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is. If an earlier installation of this path was interrupted before it printed an ID, and no installer is running, move this directory aside and install again.", false},
+		{install.Unfinished, "", "An earlier installation or removal did not finish, or one is still running. If none is running, get its ID with witself local status, remove it with witself local remove, then install again.", false},
+		{install.Busy, "", "", false}, {install.Cancelled, "", "", false}, {install.Failed, "", liFailed, false},
 	} {
 		t.Run("install/"+string(tc.reason), func(t *testing.T) {
 			f := liSetup(t)
+			before := lcaTree(t, f.parent)
 			f.a.install = func(context.Context, install.Request) (localInstallResult, error) {
-				return localInstallResult{}, &install.Error{Reason: tc.reason, SetReason: tc.set}
+				return localInstallResult{}, &install.Error{Reason: tc.reason, SetReason: tc.set, RootTooLong: tc.tooLong}
 			}
 			outcome := "refused"
 			if tc.reason == install.Failed {
 				outcome = "failed"
 			}
 			liExpect(t, f.call(t.Context(), t, "install", "test", 1), localCellReceipt{Operation: "install", Outcome: outcome, Reason: string(tc.reason), SetReason: string(tc.set), Message: tc.message})
+			if !maps.Equal(before, lcaTree(t, f.parent)) {
+				t.Fatal("installation refusal changed the root or home")
+			}
 		})
 	}
 	// Every reason of the set check is a refusal with its own word. A forgotten
@@ -397,6 +405,8 @@ func TestLocalInstallReasons(t *testing.T) {
 			switch reason {
 			case install.RemoveNotInstalled:
 				want.Message = liNotInstalled
+			case install.RemoveManagerUnavailable:
+				want.Message = "The systemd user manager of this login cannot be reached, and a unit for this installation may exist. Run the removal from a login where systemctl --user show --property=Version works."
 			case install.RemoveUnfinished:
 				want.Message = "Another operation on this cell did not finish, so nothing was removed."
 			case install.RemoveBusy, install.RemoveCancelled:
@@ -768,7 +778,8 @@ func TestLocalRemoveInstalledSignIn(t *testing.T) {
 
 func TestLocalRemove(t *testing.T) {
 	for _, test := range []string{"invalid", "read", "wrong-id", "hosted", "other-account", "other-endpoint", "missing", "cancelled",
-		"clear", "clear-empty-result", "clear-moved-port", "clear-endpoint", "absent", "no-manifest", "changed", "appeared", "changed-id", "read-again", "delete"} {
+		"clear", "clear-empty-result", "clear-moved-port", "clear-endpoint", "absent", "no-manifest", "changed", "appeared", "changed-id", "read-again", "delete",
+		"offline", "offline-no-manifest", "offline-read-again"} {
 		t.Run(test, func(t *testing.T) {
 			f := liSetup(t)
 			name := "test"
@@ -832,6 +843,16 @@ func TestLocalRemove(t *testing.T) {
 				want.SignIn, want.Message = "kept", liKept
 			case "read-again", "delete":
 				want = localCellReceipt{Operation: "remove", Outcome: "failed", Reason: "sign_in_not_cleared", Message: liNotCleared}
+			case "offline":
+				result.Offline = true
+				want.Message = liOffline
+			case "offline-no-manifest":
+				result.Offline = true
+				status.AccountID, status.Endpoint, result.AccountID = "", "", ""
+				want.SignIn, want.Message = "kept", liNoManifest+" "+liOffline
+			case "offline-read-again":
+				result.Offline = true
+				want = localCellReceipt{Operation: "remove", Outcome: "failed", Reason: "sign_in_not_cleared", Message: liNotCleared + " " + liOffline}
 			}
 			loads, removes := 0, 0
 			f.a.load = func() (*local.Config, error) {
@@ -842,7 +863,7 @@ func TestLocalRemove(t *testing.T) {
 				if test == "invalid" {
 					t.Error("invalid name reached load")
 				}
-				if test == "read" || test == "read-again" && loads == 2 {
+				if test == "read" || (test == "read-again" || test == "offline-read-again") && loads == 2 {
 					return nil, errors.New(liAgent)
 				}
 				return local.Load()
@@ -885,7 +906,7 @@ func TestLocalRemove(t *testing.T) {
 				t.Fatal("expected one removal")
 			}
 			wantLoads := 2
-			if test == "no-manifest" || test == "clear-endpoint" {
+			if test == "no-manifest" || test == "clear-endpoint" || test == "offline-no-manifest" {
 				wantLoads = 1
 			}
 			if loads != wantLoads {
@@ -909,6 +930,40 @@ func TestLocalRemove(t *testing.T) {
 				}
 			} else if !exists || !local.AgentTokensLeft(name) {
 				t.Fatal("kept sign-in lost")
+			}
+		})
+	}
+}
+
+// Each busy refusal names what removal saw, and only a verified process with a
+// free host lock gets the start-then-Ctrl-C advice.
+func TestLocalRemoveBusyAdvice(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		result  install.RemoveResult
+		message string
+	}{
+		{"running", install.RemoveResult{HostRunning: true}, "This installation is running. Stop it with Ctrl-C in its terminal or through its service manager before removing it."},
+		{"lock", install.RemoveResult{HostLockMissing: true}, "The host lock file is missing. Retry removal from a login where the systemd user manager is available."},
+		{"record-lock", install.RemoveResult{RecordLockMissing: true}, "The host lock file is missing and the service descriptor is gone, so removal cannot rule out a running host. Nothing was deleted."},
+		{"verified", install.RemoveResult{ProcessRunning: true}, "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it."},
+		{"unverified", install.RemoveResult{ProcessUnverified: true}, "A process with a number this installation recorded is running, but it cannot be identified as this installation's. Check that process before removing."},
+		{"plain", install.RemoveResult{}, liRetry},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := liSetup(t)
+			liSave(t, "test")
+			f.a.status = func(context.Context, string) (install.StatusResult, error) {
+				return install.StatusResult{InstallationID: liID, AccountID: liAccount, Endpoint: liEndpoint}, nil
+			}
+			f.a.remove = func(context.Context, install.RemoveRequest) (install.RemoveResult, error) {
+				return row.result, install.RemoveBusy
+			}
+			before := lcaTree(t, f.parent)
+			got := f.call(t.Context(), t, "remove", "test", 1)
+			liExpect(t, got, localCellReceipt{Operation: "remove", Outcome: "failed", Reason: "busy", Message: row.message})
+			if !maps.Equal(before, lcaTree(t, f.parent)) {
+				t.Fatal("busy removal changed the sign-in")
 			}
 		})
 	}

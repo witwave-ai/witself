@@ -137,7 +137,7 @@ func preparedHost(t *testing.T) (string, localcell.ServiceHostAdmission, *localc
 	root, want := startFixture(t)
 	writeStartManifest(t, root, want.InstallationID)
 	cell, err := localcell.New(localcell.Config{Root: root})
-	if err != nil || Prepare(t.Context(), root) != nil {
+	if err != nil || Prepare(t.Context(), root, want.InstallationID) != nil {
 		t.Fatal("initial preparation failed")
 	}
 	return root, want, cell
@@ -162,7 +162,7 @@ func TestPrepareHoldsHostLock(t *testing.T) {
 	root, want := startFixture(t)
 	writeStartManifest(t, root, want.InstallationID)
 	ctx := &prepareLockProbe{Context: t.Context(), root: root}
-	if Prepare(ctx, root) != nil {
+	if Prepare(ctx, root, want.InstallationID) != nil {
 		t.Fatal("could not prepare the service while checking the host lock")
 	}
 	if !ctx.lastBusy.Load() {
@@ -183,10 +183,10 @@ func TestPrepareHost(t *testing.T) {
 		t.Fatal("stored payload arguments are not an empty array")
 	}
 	before := startTree(t, root)
-	if Prepare(t.Context(), root) != nil || !maps.Equal(before, startTree(t, root)) {
+	if Prepare(t.Context(), root, want.InstallationID) != nil || !maps.Equal(before, startTree(t, root)) {
 		t.Fatal("repeated preparation changed the installation")
 	}
-	if cell.SetServiceDesiredState(t.Context(), "running") != nil || Prepare(t.Context(), root) != nil {
+	if cell.SetServiceDesiredState(t.Context(), "running") != nil || Prepare(t.Context(), root, want.InstallationID) != nil {
 		t.Fatal("could not prepare a running descriptor")
 	}
 	if d, err := cell.ServiceDescriptor(); err != nil || d.DesiredState != "running" {
@@ -195,7 +195,7 @@ func TestPrepareHost(t *testing.T) {
 
 	for _, state := range []string{"stopped", "running", "maintenance"} {
 		t.Run(state, func(t *testing.T) {
-			root, _, cell := preparedHost(t)
+			root, want, cell := preparedHost(t)
 			if cell.SetServiceDesiredState(t.Context(), state) != nil {
 				t.Fatal("could not set desired state")
 			}
@@ -205,7 +205,7 @@ func TestPrepareHost(t *testing.T) {
 				t.Fatal("could not simulate interrupted publication")
 			}
 			before := startTree(t, root)
-			err = Prepare(t.Context(), root)
+			err = Prepare(t.Context(), root, want.InstallationID)
 			if state == "maintenance" {
 				if !errors.Is(err, localcell.ErrServiceDesiredState) || !maps.Equal(before, startTree(t, root)) {
 					t.Fatal("preparation did not preserve pending maintenance")
@@ -232,6 +232,7 @@ func TestPrepareRefuses(t *testing.T) {
 	for _, row := range []struct{ name, want string }{
 		{"busy", "installation_busy"},
 		{"staged", "handoff_transition_invalid"},
+		{"activating", "handoff_transition_invalid"},
 		{"missing", "localcell: installation identity differs"},
 		{"other", "localcell: installation identity differs"},
 		{"runtime", "service_local_runtime_required"},
@@ -245,11 +246,11 @@ func TestPrepareRefuses(t *testing.T) {
 					t.Fatal("could not hold host lock")
 				}
 				defer func() { _ = guard.Close() }()
-			case "staged":
-				journal := trust.HandoffJournal{Version: 1, Generations: map[string]trust.HandoffRecord{a.Generation: {State: "staged"}}}
+			case "staged", "activating":
+				journal := trust.HandoffJournal{Version: 1, Generations: map[string]trust.HandoffRecord{a.Generation: {State: row.name}}}
 				raw, err := json.Marshal(journal)
 				if err != nil || os.WriteFile(filepath.Join(root, "payload", "handoff.json"), raw, 0600) != nil {
-					t.Fatal("could not stage inactive generation")
+					t.Fatal("could not write incomplete activation")
 				}
 			case "other":
 				a.InstallationID = "lc_abcdefghijklmnox"
@@ -262,7 +263,7 @@ func TestPrepareRefuses(t *testing.T) {
 				writeStartManifest(t, root, a.InstallationID)
 			}
 			before := startTree(t, root)
-			if err := Prepare(t.Context(), root); err == nil || err.Error() != row.want {
+			if err := Prepare(t.Context(), root, fixtureInstallation); err == nil || err.Error() != row.want {
 				t.Fatal("preparation did not give the expected refusal")
 			}
 			if !maps.Equal(before, startTree(t, root)) {
@@ -278,10 +279,10 @@ func TestPrepareSocket(t *testing.T) {
 		t.Fatal("temporary directory too long for socket boundary")
 	}
 	root := filepath.Join(base, strings.Repeat("x", 85-len(base)))
-	if err := Prepare(t.Context(), root); err != trust.ReasonStateIO {
+	if err := Prepare(t.Context(), root, fixtureInstallation); err != trust.ReasonStateIO {
 		t.Fatal("86-byte root did not reach installation inspection")
 	}
-	if err := Prepare(t.Context(), root+"x"); err == nil || err.Error() != "localcell: control socket path is too long" {
+	if err := Prepare(t.Context(), root+"x", fixtureInstallation); err == nil || err.Error() != "localcell: control socket path is too long" {
 		t.Fatal("87-byte root did not fail the socket length check")
 	}
 }

@@ -293,6 +293,11 @@ func TestServiceExec(t *testing.T) {
 				t.Fatal("foreground executable changed")
 			}
 			serviceGuards(t, r.Root, true, false)
+			t.Run("remove", func(t *testing.T) {
+				removeLogin(t, r.Root)
+				t.Setenv("XDG_RUNTIME_DIR", "")
+				checkBusyReceipt(t, cli, r, runningHostMessage)
+			})
 			removeMust(t, syscall.Kill(-pid, syscall.SIGINT))
 			if cmd.Wait() != nil || stdout.Len() != 0 {
 				t.Fatalf("group INT exit %d or receipt", cmd.ProcessState.ExitCode())

@@ -46,25 +46,17 @@ func Open(ctx context.Context, root, generation, executable string) (*Start, err
 	}, nil
 }
 
-// Prepare writes a stopped descriptor for a new service. An existing service
-// keeps its desired state unless descriptor publication was interrupted.
-func Prepare(ctx context.Context, root string) error {
+// Prepare writes a stopped descriptor for the expected installation. An existing
+// service keeps its desired state unless descriptor publication was interrupted.
+func Prepare(ctx context.Context, root, installationID string) error {
 	if len(filepath.Join(root, "service", "control.sock")) > 107 {
 		return errors.New("localcell: control socket path is too long")
 	}
-	journal, err := trust.InspectHandoff(ctx, root)
+	// InspectHandoff can reconcile an interrupted activation. Keep this lookup
+	// read-only until Open pins the installation and confirms its identity.
+	generation, err := trust.ReadActivatedGeneration(ctx, root)
 	if err != nil {
 		return err
-	}
-	var generation string
-	for name, record := range journal.Generations {
-		if record.State == "activated" {
-			generation = name
-			break
-		}
-	}
-	if generation == "" {
-		return trust.ReasonHandoffTransition
 	}
 	host := memberPath(filepath.Join(root, "payload", generation), hostRole, roleExecutable(hostRole))
 	start, err := Open(ctx, root, generation, host)
@@ -75,6 +67,9 @@ func Prepare(ctx context.Context, root string) error {
 		return err
 	}
 	defer func() { _ = start.Close() }()
+	if start.Admission.InstallationID != installationID {
+		return trust.ReasonInstallationInvalid
+	}
 
 	cell, err := localcell.New(start.Config)
 	if err != nil {

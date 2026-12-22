@@ -208,7 +208,6 @@ func TestRemoveRefusals(t *testing.T) {
 		{"damaged_recovery", RemoveUnreadable, "account"},
 		{"process", RemoveUnreadable, "account"},
 		{"host", RemoveBusy, "account"},
-		{"manager", RemoveManagerUnavailable, "account"},
 		{"foreign_unit", RemoveServiceConflict, "account"},
 		{"manager_error", RemoveServiceConflict, "account"},
 		{"runtime", RemoveRequestInvalid, "account"},
@@ -284,8 +283,6 @@ func TestRemoveRefusals(t *testing.T) {
 					removeMust(t, os.Remove(filepath.Join(root, "manifest.json")))
 				case "host":
 					removeHeld(t, root, ".service-host.lock")
-				case "manager":
-					manager.inspectErr = localcell.ErrServiceManagerUnavailable
 				case "foreign_unit":
 					manager.registered, manager.foreign = true, true
 				case "manager_error":

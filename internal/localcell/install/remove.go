@@ -9,7 +9,13 @@ type RemoveRequest struct {
 
 // RemoveResult includes the account whenever the manifest could be read.
 type RemoveResult struct {
-	AccountID string
+	AccountID         string
+	HostRunning       bool // The host holds the service lock.
+	HostLockMissing   bool // Offline inspection could not take a missing lock.
+	RecordLockMissing bool // A unit is recorded without a descriptor, and the host lock is missing.
+	ProcessRunning    bool // The host lock was free and every live child matched.
+	ProcessUnverified bool // A live recorded process could not be identified as this installation's.
+	Offline           bool // Removal finished without the systemd user manager.
 }
 
 // RemoveReason is a fixed refusal without paths, identifiers or program output.

@@ -136,6 +136,12 @@ func (a *systemdUserAdapter) unitPath(d ServiceDescriptor) string {
 	return filepath.Join(a.unitDir, serviceUnitLabel(d))
 }
 
+// SystemdUnitPaths returns the unit and enablement link for this adapter's
+// captured configuration, even if the caller's environment has since changed.
+func (a *systemdUserAdapter) SystemdUnitPaths(d ServiceIdentity) (unit, link string) {
+	return a.unitPath(d), filepath.Join(a.unitDir, "default.target.wants", serviceUnitLabel(d))
+}
+
 // inspectDirectories never changes existing permissions or follows a unit-directory
 // symlink. Existing non-private config directories are accepted only if owned and
 // not group/world writable; the unit itself must be exactly owner-private.
@@ -252,7 +258,8 @@ func (a *systemdUserAdapter) ownedUnit(ctx context.Context, d ServiceDescriptor,
 }
 
 func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
-	dir := filepath.Join(a.unitDir, "default.target.wants")
+	_, link := a.SystemdUnitPaths(d)
+	dir := filepath.Dir(link)
 	info, err := a.lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -269,7 +276,6 @@ func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
 	if a.owned == nil || !a.owned(dir, info) {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_dir:owner", "not_current_uid")
 	}
-	link := filepath.Join(dir, serviceUnitLabel(d))
 	info, err = a.lstat(link)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

@@ -3103,16 +3103,14 @@ cell-convergence fence in [billing-and-limits.md](billing-and-limits.md).
 
 ### `witself fact set NAME VALUE`
 
-Create or update a fact (upsert by name within the owner). `--primary` marks the
-canonical value of the fact's logical kind and atomically demotes any prior
-primary of the same kind for the same owner. Value may also be supplied from a
-file or stdin.
+Create or update a fact for the selected agent. Put all options before
+the predicate and value. These examples use the default agent of the
+local account `lab`.
 
 ```sh
-witself fact set display-name "Browser Agent"
-witself fact set email builder@example.com --primary --format email
-witself fact set aws/account-id 123456789012 --format string
-witself fact set notes --value-file ./notes.txt
+witself fact set --account lab --agent default display-name "Browser Agent"
+witself fact set --account lab --agent default --type email email builder@example.com
+witself fact set --account lab --agent default --type string aws/account-id 123456789012
 ```
 
 Flags:
@@ -3145,8 +3143,8 @@ Get one fact deterministically by name. An authorized read returns the value,
 including for `sensitive` facts; there is no reveal ceremony.
 
 ```sh
-witself fact get email
-witself fact get email --owner-agent archivist --reason "operator lookup"
+witself fact get --account lab --agent default email
+witself fact get --account lab --agent default --json aws/account-id
 ```
 
 Target flags (not implemented):
@@ -3164,10 +3162,8 @@ List facts visible to the current principal. `primary` facts are surfaced first
 as identity anchors. `sensitive` values are redacted by default.
 
 ```sh
-witself fact list
-witself fact list --primary-only
-witself fact list --all-agents
-witself fact list --owner-group shared-context
+witself fact list --account lab --agent default
+witself fact list --account lab --agent default --category aws --limit 10
 ```
 
 Flags:
@@ -4554,16 +4550,14 @@ through profile patch composition rather than an `mcp add` subcommand, so
 install owns exactly one fenced block in the home-level patch file
 `$DSH_HOME/cordis.patch.yml` (normally under `~/.dsh`), delimited by
 `# witself:managed:begin dsh-runtime-integration v1` and its matching end
-marker. That block is a single `insert` entry mounting two rows. Row
+marker. That block is a single `insert` entry. Row
 `witself-mcp` mounts `@deepseek-ai/dsh-mcp-client`
 with the stdio server name `witself`, the absolute Witself
 executable, the exact agent identity and optional location, and exactly two
 non-secret environment variables: `DSH_HOME` (the installed config root, which
 dsh scrubs from every MCP child's ambient environment and therefore must
-travel in the block) and `WITSELF_HOME`. Row `witself-hooks` mounts
-`@deepseek-ai/dsh-hooks-claude-code` with a `configPath` naming the owned
-`$DSH_HOME/hooks.json`, and is present only when this binding installs
-transcript hooks. A `DSH_HOME` that begins with `~` is
+travel in the block) and `WITSELF_HOME`. Dedicated transcript hooks add a
+sandbox policy, a shell and a hook bridge. A `DSH_HOME` that begins with `~` is
 expanded against the home directory exactly as dsh expands it. Because the
 patch is home-level, it applies to every profile: cli, headless, web, sdk,
 and acp.
@@ -4590,16 +4584,37 @@ replacement retains the displaced file and proves it is the exact preimage the
 plan was built from before committing, so a concurrent dsh or editor write is
 refused and preserved instead of silently discarded; the operation lock
 serializes Witself against Witself only. Verification requires byte-exact block
-equality, a supported top-level shape, owner-only permissions, and, when the
-recorded CLI is executable, that `dsh --profile headless --dump-config`
-composes every row the installed block renders — `witself-mcp` named
-`@deepseek-ai/dsh-mcp-client`, and `witself-hooks` named
-`@deepseek-ai/dsh-hooks-claude-code` when hooks are installed; a composed
-tree missing a row is reported as drift, and a probe that fails to run is
-reported as unavailable with dsh's own bounded stderr message. Install
-finalization treats an unavailable probe as a warning rather than a failure,
-because the block itself was written and verified byte for byte; only a
-composed tree that omits the row rolls the install back. `mcp serve` never
+equality, a supported top-level shape and owner-only permissions.
+
+Without dedicated hooks, verification runs `dsh --profile headless --dump-config`
+only when the recorded CLI is executable. It checks that the installed rows
+appear in the composed profile. A failed probe is reported as unavailable
+with dsh's bounded stderr message.
+
+With dedicated hooks, the composition check is always required. A missing
+or non-executable CLI is reported as unavailable. If the probe fails,
+verification reports a fixed message without dsh's output. The check requires
+each of the following top-level rows exactly once and enabled.
+
+| Row ID | Plugin | Required isolation | Required configuration |
+|---|---|---|---|
+| `witself-mcp` | `@deepseek-ai/dsh-mcp-client` | None | The composition check verifies the plugin name and ID. |
+| `witself-hooks-policy` | `@deepseek-ai/dsh-sandbox-policy` | `sandboxPolicy: witself-capture-policy`, `systemPrompt: true` | `mode: workspace-write`, `workspaceRoot` set to the installed `WITSELF_HOME` |
+| `witself-hooks-shell` | `@deepseek-ai/dsh-bash-sandbox` | `shell: witself-capture-shell`, `sandboxPolicy: witself-capture-policy`, `settings: true` | None |
+| `witself-hooks` | `@deepseek-ai/dsh-hooks-claude-code` | `shell: witself-capture-shell` | `configPath` set to `$DSH_HOME/witself-hooks.json` |
+
+Only when the binding retains the legacy bridge, the check also requires
+`witself-hooks-legacy` with `@deepseek-ai/dsh-hooks-claude-code`, no isolation
+and `configPath` set to `$DSH_HOME/hooks.json`. Paths are absolute. The
+isolation and hook configuration fields must match exactly. A missing or
+mismatched row is drift. With dedicated hooks, verification also reports drift
+for an executable include anywhere in the tree, even if disabled, for `<<`
+merge keys and for a foreign row whose isolation names the capture shell
+or policy.
+
+Install finalization treats an unavailable probe as a warning,
+because the block itself was written and verified byte for byte; a
+composed tree that fails the check rolls the install back. `mcp serve` never
 runs the probe: it verifies the selectors and the owned files, so a session
 start does not boot dsh's Node runtime a second time. Managed memory routing lives in one fenced block inside the shared
 `$DSH_HOME/AGENTS.md`, which dsh loads on a session's first request; uninstall
@@ -4610,12 +4625,12 @@ of a session; the patched-in MCP server's own instructions still carry the
 policy. The verification probe boots dsh's headless profile, which can
 materialize `$DSH_HOME/profiles/headless` on a machine that never ran it.
 
-On macOS and Linux, install also owns the Witself handlers in
-`$DSH_HOME/hooks.json` and records `hook_mode: user`. `--capture` and
-`--user-hooks` are accepted; `--managed-hooks` is rejected because dsh has no
-administrator-managed hook surface. Unrelated entries in that file are
-preserved, and uninstall withdraws only the Witself handlers and the
-`witself-hooks` row. `witself install dsh --routing-only` refreshes only the
+On macOS and Linux, a new installation writes its handlers to the dedicated
+`$DSH_HOME/witself-hooks.json` and records `hook_mode: user`. It accepts
+`--capture` and `--user-hooks`. It rejects `--managed-hooks` because dsh has
+no administrator-managed hook surface. Migration preserves unrelated entries
+in the shared `$DSH_HOME/hooks.json` through the legacy bridge.
+`witself install dsh --routing-only` refreshes only the
 instruction block without invoking dsh, resolving credentials, or changing the
 patch file or hooks.
 
@@ -4823,8 +4838,8 @@ deleting uncertain user-owned state. The value-free `0600`
 cross-process fence for future install, uninstall, and routing-only operations.
 
 DeepSeek Harness uninstall removes only the fenced patch block, the exact
-recorded routing block, and the Witself handlers in the owned
-`$DSH_HOME/hooks.json`. It never touches a foreign patch row, a foreign hook
+recorded routing block, and the owned hook configuration
+(`$DSH_HOME/witself-hooks.json` for dedicated hooks). It never touches a foreign patch row, a foreign hook
 entry, or unrelated
 `AGENTS.md` content, and a shared `AGENTS.md` that is a symlink into the
 operator's dotfiles is written and committed through its target. Because the
@@ -6730,7 +6745,7 @@ initial checks. There is no flag to supply a trust root.
 
 | Flag | Description |
 |---|---|
-| `--root` | Required absolute path for the installation. It must be absent, or an empty directory that you own with mode 0700, and not a link. |
+| `--root` | Required absolute path for the installation, at most 86 bytes after links are resolved. It must be absent, or an empty directory that you own with mode 0700, and not a link. |
 | `--set` | Required absolute path to the component set directory. |
 | `--account` | Required unused local name, 1 to 64 lowercase ASCII letters, digits or hyphens, starting with a letter or digit. |
 | `--expires-in` | Required duration above zero and at most 24h, measured from command start. |
@@ -6770,6 +6785,39 @@ starts, use the saved name with `--account`. If a start moves the port, check
 the new endpoint with `witself local status`, verify the server and repair the
 route with `witself account route set --local-endpoint URL NAME`.
 
+Both sign-ins expire at the requested time, at most 24 hours after creation.
+After `sign_in_expires_at`, requests using either sign-in fail with
+`unauthorized: invalid token` even while the cell keeps running and reports
+ready. The first two sign-ins cannot be extended. Before they end, the owner
+sign-in can create further tokens with `witself token create`. Remove the
+installation and install again only if no owner sign-in still works, including
+any owner tokens created with `witself token create`. Removal deletes the
+database and all checkpoints.
+
+After starting the cell and verifying its route, use the account name you
+chose at installation (here `lab`). With the default realm, `realm list`
+uses the account's operator sign-in. Select `--agent default` for self,
+facts and memories.
+
+```sh
+witself realm list --account lab
+witself self show --account lab --agent default
+witself fact set --account lab --agent default --type string project/name Orchard
+witself fact get --account lab --agent default project/name
+witself memory capture --account lab --agent default --idempotency-key orchard-first-run --evidence-unavailable-reason not_recorded --content "Orchard uses the local cell."
+witself memory recall --account lab --agent default Orchard
+```
+
+Transcript commands use `--account` for the route and `--token-file` for
+the default agent's sign-in. The first column of the create result is the
+transcript ID.
+
+```sh
+agent_file="${WITSELF_HOME:-$HOME/.witself}/tokens/accounts/lab/realms/default/agents/default.token"
+transcript_id=$(witself transcript create --account lab --token-file "$agent_file" --title Orchard | cut -f1)
+witself transcript append --account lab --token-file "$agent_file" --role user --body "Check the orchard." "$transcript_id"
+```
+
 Refusals include `request_invalid`, `name_taken`, `sign_in_unavailable`,
 `unsupported`, `set_refused` (with `set_reason`), `archive_refused`,
 `prerequisite_missing`, `already_installed`, `unreadable`, `unfinished`, `busy`
@@ -6783,8 +6831,10 @@ A `sign_in_not_saved` failure includes the finished installation’s ID. Remove
 that installation and install again to obtain a new sign-in. If removal or
 replacement overtakes the save, install reports `failed` after deleting its
 sign-in again, or `sign_in_not_cleared` if cleanup fails. For other `failed`
-results, inspect the root with `status`. If that says `not_installed`, another
-root can be used.
+results, inspect the root with `status`. A `not_installed` result can mean
+an earlier install stopped before publishing an ID. A retry in that directory
+can return `unreadable`. Once you know what the directory contains and no
+installer is running, move it aside or choose another root.
 
 ### `witself local status`
 
@@ -6878,6 +6928,10 @@ itself with the service host. It keeps the same PID, process group and standard
 streams. It prints no success receipt. Press Ctrl-C to request a clean shutdown
 of the host and its children. A forced kill can leave children running. The
 next host reconciles the journal and stops surviving children before startup.
+After a forced kill, `status` keeps reporting `running` and ready for the
+previous server until the next host stops it. Before restarting, note the
+`pid` in `ROOT/run/server.json`; then wait until `status` shows `running`,
+after any `busy` period, with a different `pid`.
 
 | Flag | Description |
 |---|---|
@@ -6939,9 +6993,47 @@ the account, verify the listener and correct a stale route with
 The version probe alone cannot prove account identity.
 
 Foreground startup does not contact systemd. Both launch commands prepare a
-systemd-user descriptor. Even after foreground use alone, or after a refused
-`register`, removal with that descriptor requires a reachable user manager on
-the same machine and login, and refuses with the same `service_conflict`.
+systemd-user descriptor. Removal first asks the systemd user manager of this
+login. Registration records the absolute paths of the unit and its enablement
+link in `service/registered` before creating either one. It writes the whole
+record under a private name first and publishes it without replacing an
+existing record, so an interrupted registration leaves no record or a complete
+one. Repeating registration from a different configuration directory returns
+`service_conflict`, also when that registration records its paths while this
+one runs. A healthy repeat adds the record if it is missing, after checking
+again that the installation and its descriptor are the ones it confirmed.
+
+The unit names its installation in `WITSELF_LOCALCELL_INSTALLATION`. A host
+started with a different installation ID exits with status 6 and
+`localcell: installation identity differs` before it starts anything, so a unit
+left behind never starts a later installation at the same root.
+
+Removal checks the recorded paths even if the descriptor is missing. If the
+manager reports no unit but either entry remains, removal returns
+`service_conflict`. If the manager is unreachable, removal can proceed when
+there is no `service/registered` record or both recorded entries are gone.
+All unit and enablement directories must also be searchable and clear of
+entries for this unit. Removal must be able to take the host lock and confirm
+that no cell process is alive. When a recorded entry reappears while removal
+holds its locks, removal returns `service_conflict`, or `manager_unavailable`
+if the manager cannot be reached at that moment.
+
+A held or missing host lock or a live child reports `busy`, also when a unit
+is recorded but the descriptor is gone. Stop a running host with Ctrl-C in its
+terminal or through its service manager. Only for a surviving process
+identified as this installation's with the host lock free, run
+`witself local start`, stop it with Ctrl-C, then retry removal. If a live
+process cannot be identified as this installation's, check that process before
+removing. For a missing host lock or `manager_unavailable`, retry from a login
+where `systemctl --user show --property=Version` works. If the descriptor is
+gone as well, removal cannot rule out a running host and deletes nothing.
+
+When removal finishes without the manager, its message says so. It checked
+only the unit folders this login searches: a unit registered from a
+configuration folder this login does not search stays behind. That unit cannot
+start this or another installation. Remove it with
+`systemctl --user disable witself-cell-INSTALLATION_ID.service` in a login
+whose manager finds it, and delete its unit file.
 
 ### `witself local register`
 
@@ -6979,7 +7071,7 @@ Check status before trying again. Additional messages are as follows.
 
 | Reason | Message |
 |---|---|
-| `manager_unavailable` | The systemd user manager is unavailable. You can run witself local start in the foreground. |
+| `manager_unavailable` | The systemd user manager is unavailable. You can run witself local start in the foreground. You can remove a cell without the manager if it was never registered or its unit files are gone. |
 | `registration_failed` | Registration could not be confirmed. The unit may already exist. |
 | `registered_unhealthy` | The unit is registered, but its host did not become healthy. |
 | `status_unavailable` | The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in. |

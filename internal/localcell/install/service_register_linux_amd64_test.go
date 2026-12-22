@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"golang.org/x/sys/unix"
 )
@@ -22,6 +23,10 @@ type testServiceManager struct {
 	inspect func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error)
 	plan    func(localcell.ServiceDescriptor) (localcell.ServicePlan, error)
 	apply   func(localcell.ServicePlan) error
+}
+
+func (testServiceManager) SystemdUnitPaths(d localcell.ServiceIdentity) (string, string) {
+	return localcell.NewServiceAdapter().(systemdPaths).SystemdUnitPaths(d)
 }
 
 func (m testServiceManager) Inspect(_ context.Context, d localcell.ServiceIdentity) (localcell.ServiceObservation, error) {
@@ -41,7 +46,7 @@ func TestServiceRegister(t *testing.T) {
 	t.Run("unavailable-session", func(t *testing.T) {
 		r, _ := serviceFixture(t)
 		removeStage(t, r.Root)
-		removeMust(t, serviceDefaults().prepare(t.Context(), r.Root))
+		removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 		// The adapter uses absolute tool paths and rejects a missing session
@@ -153,7 +158,7 @@ func TestServiceRegister(t *testing.T) {
 			var old localcell.ServiceDescriptor
 			if tc.name != "first" {
 				// Focused -run cases also start with settled running intent.
-				removeMust(t, base.prepare(ctx, root))
+				removeMust(t, base.prepare(ctx, root, r.InstallationID))
 				cell, err := localcell.New(localcell.Config{Root: root})
 				removeMust(t, err)
 				removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
@@ -247,11 +252,11 @@ func TestServiceRegister(t *testing.T) {
 					t.Fatal("unexpected Apply")
 				}
 				serviceGuards(t, root, false, true)
-				if !reflect.DeepEqual(plan, p) || !errors.Is(base.prepare(ctx, root), trust.ReasonInstallationBusy) {
+				if !reflect.DeepEqual(plan, p) || !errors.Is(base.prepare(ctx, root, r.InstallationID), trust.ReasonInstallationBusy) {
 					t.Fatal("Apply handoff not exclusive")
 				}
 				raw, err := localcell.RenderSystemdUserUnit(p.Spec)
-				want := "[Unit]\nDescription=Witself local cell witself-cell-" + removeID + ".service\n\n[Service]\nType=simple\nEnvironment=WITSELF_RUNTIME=local\nExecStart=\"" + payload.Host + "\"\nRestart=no\nKillMode=mixed\nTimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"
+				want := "[Unit]\nDescription=Witself local cell witself-cell-" + removeID + ".service\n\n[Service]\nType=simple\nEnvironment=WITSELF_RUNTIME=local\nEnvironment=WITSELF_LOCALCELL_INSTALLATION=" + removeID + "\nExecStart=\"" + payload.Host + "\"\nRestart=no\nKillMode=mixed\nTimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"
 				if err != nil || string(raw) != want {
 					t.Fatal("rendered unit differs")
 				}
@@ -300,13 +305,13 @@ func TestServiceRegister(t *testing.T) {
 				}
 				return s, nil
 			}
-			c.prepare = func(ctx context.Context, path string) error {
+			c.prepare = func(ctx context.Context, path, installationID string) error {
 				events = append(events, "prepare")
 				prepares++
 				if tc.repeat || ctx.Err() != nil {
 					t.Fatal("repeat or cancelled call reached Prepare")
 				}
-				return base.prepare(ctx, path)
+				return base.prepare(ctx, path, installationID)
 			}
 			c.timeout = func(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 				clocks++
@@ -412,7 +417,14 @@ func TestServiceRegister(t *testing.T) {
 			if tc.name == "cancel-pid" && peers != 0 || tc.name == "cancel-peer" && controls != 0 || tc.name == "cancel-control" && pids != 1 {
 				t.Fatal("work after cancellation")
 			}
-			if applies != tc.applies || got.InstallationID != removeID || got.MayHaveChanged != (prepares != 0 && tc.name != "inactive-foreground") {
+			// A focused repeat can be the first registration on this fixture.
+			path := filepath.Join(root, registrationRecord)
+			_, recorded := before[path]
+			backfill := tc.repeat && tc.want == "" && !recorded
+			if backfill {
+				before[path] = serviceTree(t, root)[path]
+			}
+			if applies != tc.applies || got.InstallationID != removeID || got.MayHaveChanged != (backfill || prepares != 0 && tc.name != "inactive-foreground") {
 				t.Fatalf("unexpected effects %v", events)
 			}
 			wantClocks := 1
@@ -450,4 +462,107 @@ func TestServiceRegister(t *testing.T) {
 		})
 		serviceGuards(t, root, false, false)
 	}
+}
+
+func TestServiceRegistrationRecord(t *testing.T) {
+	r, manager := serviceFixture(t)
+	home := removeLogin(t, r.Root)
+	removeStage(t, r.Root)
+	c := serviceDefaults()
+	path := filepath.Join(r.Root, "service", "registered")
+	unit := filepath.Join(home, "old-session", "systemd", "user", removeUnit)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "old-session"))
+	t.Run("blocked", func(t *testing.T) {
+		removeMust(t, os.MkdirAll(path, 0700))
+		defer func() { removeMust(t, os.Remove(path)) }()
+		before := removeSnapshot(t, filepath.Dir(r.Root))
+		c.manager = func() localcell.ServiceAdapter {
+			t.Fatal("contacted manager with a blocked registration record")
+			return nil
+		}
+		if _, err := c.run(t.Context(), r.Root, true); err != ServiceConflict {
+			t.Fatalf("blocked registration returned %v", err)
+		}
+		if !maps.Equal(before, removeSnapshot(t, filepath.Dir(r.Root))) {
+			t.Fatal("blocked registration changed the cell or login")
+		}
+	})
+	removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
+	plan := func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+		return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}, nil
+	}
+	t.Run("owner", func(t *testing.T) {
+		removeHeld(t, r.Root, ".owner.lock")
+		before := removeSnapshot(t, filepath.Dir(r.Root))
+		if _, err := recordRegistration(t.Context(), serviceDescriptor(t, r.Root), localcell.NewServiceAdapter(), func() error { return nil }); !errors.Is(err, lockfile.ErrBusy) || !maps.Equal(before, removeSnapshot(t, filepath.Dir(r.Root))) {
+			t.Fatal("published outside descriptor exclusion")
+		}
+	})
+	t.Run("publication", func(t *testing.T) {
+		var before map[string]removeEntry
+		m := testServiceManager{
+			inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+				return localcell.ServiceObservation{Available: true}, nil
+			},
+			plan: func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+				// Fail publication after the launch path has prepared running intent.
+				serviceGuards(t, r.Root, true, true)
+				dir := filepath.Dir(path)
+				removeMust(t, os.Chmod(dir, 0500))
+				t.Cleanup(func() { removeMust(t, os.Chmod(dir, 0700)) })
+				before = removeSnapshot(t, filepath.Dir(r.Root))
+				return plan(d)
+			},
+			apply: func(localcell.ServicePlan) error {
+				t.Fatal("attempted unit write or enable after publication failed")
+				return nil
+			},
+		}
+		calls := serviceDefaults()
+		calls.manager = func() localcell.ServiceAdapter { return m }
+		if _, err := calls.run(t.Context(), r.Root, true); err != ServiceRegistrationFailed || before == nil || !maps.Equal(before, removeSnapshot(t, filepath.Dir(r.Root))) {
+			t.Fatal("publication failure did not preserve the cell and login")
+		}
+	})
+	t.Run("stopped", func(t *testing.T) {
+		m := testServiceManager{plan: plan}
+		enabled := false
+		m.inspect = func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+			return localcell.ServiceObservation{Available: true, Registered: enabled, Owned: enabled}, nil
+		}
+		m.apply = func(plan localcell.ServicePlan) error {
+			serviceGuards(t, r.Root, false, true)
+			info, err := os.Lstat(path)
+			if err != nil || info.Mode() != 0600 {
+				t.Fatal("missing private record before unit creation")
+			}
+			raw, err := localcell.RenderSystemdUserUnit(plan.Spec)
+			removeMust(t, err)
+			removeWrite(t, home, filepath.Join("old-session", "systemd", "user", removeUnit), raw)
+			enabled = true
+			return nil
+		}
+		c.manager = func() localcell.ServiceAdapter { return m }
+		c.mainPID = func(context.Context, string) int { return 42 }
+		c.peer = c.mainPID
+		c.control = func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error) {
+			return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: serviceDescriptor(t, r.Root).Payload.Generation}, nil
+		}
+		c.status = func(context.Context, string) (StatusResult, error) {
+			return StatusResult{InstallationID: r.InstallationID, Ready: true, State: "running", Endpoint: "http://127.0.0.1:29991"}, nil
+		}
+		_, err := c.run(t.Context(), r.Root, true)
+		removeMust(t, err)
+		cell, err := localcell.New(localcell.Config{Root: r.Root})
+		removeMust(t, err)
+		removeMust(t, cell.SetServiceDesiredState(t.Context(), "stopped"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+		if !enabled || slices.Contains(removeUnitDirectories(), filepath.Dir(unit)) {
+			t.Fatal("expected a registered unit outside the current search path")
+		}
+		_, err = os.Stat(unit)
+		removeMust(t, err)
+		manager.inspectErr = localcell.ErrServiceManagerUnavailable
+		removeUnchanged(t.Context(), t, r, RemoveManagerUnavailable, "account")
+	})
 }

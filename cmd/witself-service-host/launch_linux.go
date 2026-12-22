@@ -15,7 +15,10 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
-var errLocation = errors.New("location_invalid")
+var (
+	errLocation = errors.New("location_invalid")
+	errIdentity = errors.New("localcell: installation identity differs")
+)
 
 func launch(stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -39,6 +42,12 @@ func launch(stderr io.Writer) int {
 		return finish(ctx, stderr, false, err)
 	}
 	defer func() { _ = start.Close() }()
+	// A unit names the installation it was rendered for. A unit left behind
+	// must not start a later installation at the same root.
+	if id, ok := os.LookupEnv(localcell.ServiceInstallationEnvironment); ok && id != start.Admission.InstallationID {
+		_, _ = fmt.Fprintln(stderr, errIdentity)
+		return 6
+	}
 	cell, err := localcell.New(start.Config)
 	if err != nil {
 		return finish(ctx, stderr, false, err)

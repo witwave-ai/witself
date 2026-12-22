@@ -113,7 +113,7 @@ func TestServiceAdmission(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			c := serviceDefaults()
-			c.prepare = func(context.Context, string) error {
+			c.prepare = func(context.Context, string, string) error {
 				t.Fatal("preparation entered before finished inspection")
 				return nil
 			}
@@ -195,7 +195,7 @@ func TestServiceAdmission(t *testing.T) {
 	payload := removeStage(t, root)
 	ctx := t.Context()
 	base := serviceDefaults()
-	removeMust(t, base.prepare(ctx, root))
+	removeMust(t, base.prepare(ctx, root, r.InstallationID))
 	original := serviceDescriptor(t, root)
 	if original.Payload.Host != payload.Host || original.Payload.Args == nil || original.Revision != 1 {
 		t.Fatal("initial preparation")
@@ -262,11 +262,11 @@ func TestServiceAdmission(t *testing.T) {
 			removeMust(t, os.Symlink(filepath.Dir(root), alias))
 			before := serviceTree(t, root)
 			prepared, executed := false, false
-			c.prepare = func(ctx context.Context, path string) error {
+			c.prepare = func(ctx context.Context, path, installationID string) error {
 				if path != root || !maps.Equal(before, serviceTree(t, root)) {
 					t.Fatal("intent changed before Prepare or physical path lost")
 				}
-				err := base.prepare(ctx, path)
+				err := base.prepare(ctx, path, installationID)
 				if err == nil {
 					prepared = true
 					switch tc.name {

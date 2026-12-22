@@ -387,6 +387,27 @@ func TestServiceSystemdLoadUnitFailuresPreserveSanitizedCause(t *testing.T) {
 	}
 }
 
+// The unit names its installation on an unquoted line beside the runtime,
+// so an identity that would need quoting must never render.
+func TestServiceSystemdUnitInstallation(t *testing.T) {
+	_, d, _ := systemdFixture(t)
+	unit, err := RenderSystemdUserUnit(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "\nEnvironment=WITSELF_RUNTIME=local\nEnvironment=WITSELF_LOCALCELL_INSTALLATION=" + d.InstallationID + "\nExecStart="
+	if ServiceInstallationEnvironment != "WITSELF_LOCALCELL_INSTALLATION" || strings.Count(string(unit), "Environment=") != 2 || !strings.Contains(string(unit), want) {
+		t.Fatal("unit does not name its installation beside the local runtime")
+	}
+	for _, id := range []string{"lc a", `lc"a`, `lc\a`, "lc%a", "lc$a", "lc=a", "lc'a", "lc;a", "lc\na", "lc\ta", "lc\x00a", "lc日a"} {
+		bad := d
+		bad.InstallationID = id
+		if unit, err := RenderSystemdUserUnit(bad); unit != nil || !errors.Is(err, ErrServiceOwnershipConflict) {
+			t.Fatalf("rendered identity %q that would need quoting", id)
+		}
+	}
+}
+
 func TestServiceSystemdUnitArgumentEscaping(t *testing.T) {
 	_, d, _ := systemdFixture(t)
 	d.Payload.Args = append(d.Payload.Args, `literal%value$dollar"quoted\slash`)

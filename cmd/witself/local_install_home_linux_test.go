@@ -64,7 +64,7 @@ func TestLocalRemoveRootInsideHome(t *testing.T) {
 	}
 }
 
-const liUnreadableRoot = "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is."
+const liUnreadableRoot = "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is. If an earlier installation of this path was interrupted before it printed an ID, and no installer is running, move this directory aside and install again."
 
 func TestLocalInstallRemoveLinkedRoot(t *testing.T) {
 	f := liSetup(t)
