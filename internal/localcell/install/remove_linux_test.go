@@ -60,6 +60,17 @@ func removeMust(t *testing.T, err error) {
 	}
 }
 
+// fixtureBytes is here, not in the amd64 fixtures, because tests for every
+// Linux architecture read files with it.
+func fixtureBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal("fixture input unavailable")
+	}
+	return data
+}
+
 func removeWrite(t *testing.T, root, name string, data []byte) {
 	t.Helper()
 	path := filepath.Join(root, name)
