@@ -171,6 +171,12 @@ func TestServiceRegister(t *testing.T) {
 			c := base
 			var events []string
 			var applies, controls, peers, pids, checks, pauses, prepares, clocks int
+			var admissionPauses int
+			busyAdmission := tc.name == "busy-unregistered" || tc.name == "repeat-busy"
+			admissionChecks := 1
+			if busyAdmission {
+				admissionChecks += 20
+			}
 			var plan localcell.ServicePlan
 			var expire context.CancelFunc
 			m := testServiceManager{}
@@ -279,9 +285,9 @@ func TestServiceRegister(t *testing.T) {
 			c.status = func(ctx context.Context, path string) (StatusResult, error) {
 				events = append(events, "status")
 				checks++
-				if checks == 1 {
+				if checks <= admissionChecks {
 					s, err := Status(ctx, path)
-					if tc.name == "busy-unregistered" || tc.name == "repeat-busy" {
+					if busyAdmission {
 						s.State = "busy"
 					}
 					return s, err
@@ -289,7 +295,7 @@ func TestServiceRegister(t *testing.T) {
 				s := StatusResult{InstallationID: removeID, Ready: true, State: "running", Endpoint: endpoint}
 				switch tc.name {
 				case "status-busy", "repeat-busy":
-					if checks == 2 {
+					if checks == admissionChecks+1 {
 						s.State = "busy"
 					}
 				case "status-not-ready":
@@ -323,6 +329,13 @@ func TestServiceRegister(t *testing.T) {
 				return child, expire
 			}
 			c.pause = func(ctx context.Context, d time.Duration) {
+				if d == launchWaitTick {
+					if !busyAdmission || ctx.Err() != nil || admissionPauses >= 20 || checks != admissionPauses+1 || clocks != 0 || len(events) != checks {
+						t.Fatal("unexpected admission pause")
+					}
+					admissionPauses++
+					return
+				}
 				if d != 250*time.Millisecond || ctx.Err() != nil {
 					t.Fatal("retry timing")
 				}
@@ -438,6 +451,15 @@ func TestServiceRegister(t *testing.T) {
 			} else if err != nil || got.Endpoint != endpoint || got.AlreadyHealthy != tc.repeat || clocks != wantClocks {
 				t.Fatalf("success must use last endpoint and correct repeat flag, got %v", err)
 			}
+			if busyAdmission && (admissionPauses != 20 || len(events) <= admissionChecks || events[admissionChecks] != "inspect") {
+				t.Fatal("manager inspection must follow persistent status contention")
+			}
+			if tc.name == "busy-unregistered" && (checks != 21 || len(events) != 22 || pauses != 0 || prepares != 0 || clocks != 0) {
+				t.Fatal("busy unregistered service went beyond manager inspection")
+			}
+			if tc.name == "repeat-busy" && checks != 23 {
+				t.Fatal("expected two further confirmation statuses")
+			}
 			if inactive && (pauses != 0 || !slices.Equal(events[:min(4, len(events))], []string{"status", "inspect", "pid", "prepare"})) {
 				t.Fatalf("inactive unit should proceed directly to Prepare, events=%v pauses=%d", events, pauses)
 			}
@@ -494,7 +516,7 @@ func TestServiceRegistrationRecord(t *testing.T) {
 	t.Run("owner", func(t *testing.T) {
 		removeHeld(t, r.Root, ".owner.lock")
 		before := removeSnapshot(t, filepath.Dir(r.Root))
-		if _, err := recordRegistration(t.Context(), serviceDescriptor(t, r.Root), localcell.NewServiceAdapter(), func() error { return nil }); !errors.Is(err, lockfile.ErrBusy) || !maps.Equal(before, removeSnapshot(t, filepath.Dir(r.Root))) {
+		if _, err := recordRegistration(t.Context(), serviceDescriptor(t, r.Root), localcell.NewServiceAdapter(), nil, func() error { return nil }); !errors.Is(err, lockfile.ErrBusy) || !maps.Equal(before, removeSnapshot(t, filepath.Dir(r.Root))) {
 			t.Fatal("published outside descriptor exclusion")
 		}
 	})

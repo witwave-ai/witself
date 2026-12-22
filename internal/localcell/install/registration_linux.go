@@ -108,13 +108,16 @@ func readRegistration(root, id string) (unitPaths, error) {
 // handoff lock spans publication and Apply. Even a failed Apply can leave
 // a unit behind, so never roll this record back. unchanged runs under the
 // owner lock before a missing record is written.
-func recordRegistration(ctx context.Context, d localcell.ServiceDescriptor, adapter localcell.ServiceAdapter, unchanged func() error) (created bool, err error) {
+func recordRegistration(ctx context.Context, d localcell.ServiceDescriptor, adapter localcell.ServiceAdapter, wait func(context.Context) bool, unchanged func() error) (bool, error) {
 	root := d.Root
 	paths := plannedPaths(adapter, d)
 	if !paths.valid(d.InstallationID) {
 		return false, ServiceConflict
 	}
 	owner, err := lockfile.AcquireExisting(ctx, root, ".owner.lock")
+	for err == lockfile.ErrBusy && wait != nil && wait(ctx) {
+		owner, err = lockfile.AcquireExisting(ctx, root, ".owner.lock")
+	}
 	if err != nil {
 		return false, err
 	}

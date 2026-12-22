@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
@@ -113,6 +114,13 @@ func TestServiceAdmission(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			c := serviceDefaults()
+			var pauses int
+			c.pause = func(wait context.Context, d time.Duration) {
+				if wait != ctx || d != launchWaitTick || pauses >= 20 {
+					t.Fatal("unexpected admission wait")
+				}
+				pauses++
+			}
 			c.prepare = func(context.Context, string, string) error {
 				t.Fatal("preparation entered before finished inspection")
 				return nil
@@ -183,6 +191,13 @@ func TestServiceAdmission(t *testing.T) {
 				return result, err
 			}
 			got, err := c.run(ctx, root, register)
+			wantPauses := 0
+			if tc.name == "busy" || tc.name == "late-busy" {
+				wantPauses = 20
+			}
+			if pauses != wantPauses {
+				t.Fatalf("admission pauses=%d want %d", pauses, wantPauses)
+			}
 			if err != tc.want || got.MayHaveChanged || !maps.Equal(before, serviceTree(t, r.Root)) {
 				t.Fatalf("want %s without changes, got %v, MayHaveChanged=%t", tc.want, err, got.MayHaveChanged)
 			}

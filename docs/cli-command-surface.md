@@ -6961,6 +6961,9 @@ messages.
 | `state_refused` | The service cannot enter the running state. |
 | `exec_failed` (start only) | The service host could not be launched. |
 
+Both `start` and `register` can wait up to two seconds for a busy lock to
+clear before reporting `busy`.
+
 **When a launch is refused.** The registered service is the unit
 `witself-cell-INSTALLATION_ID.service` of your login.
 
@@ -7010,23 +7013,35 @@ left behind never starts a later installation at the same root.
 
 Removal checks the recorded paths even if the descriptor is missing. If the
 manager reports no unit but either entry remains, removal returns
-`service_conflict`. If the manager is unreachable, removal can proceed when
-there is no `service/registered` record or both recorded entries are gone.
-All unit and enablement directories must also be searchable and clear of
-entries for this unit. Removal must be able to take the host lock and confirm
-that no cell process is alive. When a recorded entry reappears while removal
-holds its locks, removal returns `service_conflict`, or `manager_unavailable`
-if the manager cannot be reached at that moment.
+`service_conflict`. With a reachable manager and a valid service descriptor,
+removal can stop surviving processes it verifies as this installation's when
+the host lock is free or missing. This works with or without a registered
+unit. If the manager confirms an owned registration, removal can also ask a
+running host to shut down before unregistering the unit. Otherwise a held
+host lock reports `busy`. Stop a foreground host with Ctrl-C in its terminal.
 
-A held or missing host lock or a live child reports `busy`, also when a unit
-is recorded but the descriptor is gone. Stop a running host with Ctrl-C in its
-terminal or through its service manager. Only for a surviving process
-identified as this installation's with the host lock free, run
-`witself local start`, stop it with Ctrl-C, then retry removal. If a live
-process cannot be identified as this installation's, check that process before
-removing. For a missing host lock or `manager_unavailable`, retry from a login
-where `systemctl --user show --property=Version` works. If the descriptor is
-gone as well, removal cannot rule out a running host and deletes nothing.
+If the manager is unreachable, removal requires either no `service/registered`
+record or both recorded entries to be gone. All unit and enablement
+directories must also be searchable and clear of entries for this unit.
+Without a descriptor, a recorded unit must be absent even if the manager is
+reachable. In either case removal requires an existing, free host lock and
+no live cell process. A held or missing lock or a live child reports `busy`.
+Stop a managed host through its service manager. Only if the lock is free
+and every survivor is verified as this installation's, run
+`witself local start`, stop it with Ctrl-C, then retry removal. For a missing
+host lock or `manager_unavailable`, retry from a login where
+`systemctl --user show --property=Version` works. If a registration record
+remains but both the descriptor and lock are missing, removal still cannot
+rule out a running host.
+
+Removal refuses to signal a process it cannot identify as this
+installation's. Check that process before retrying. Removal can report
+`busy` after repair has set the desired state to `stopped`. If you keep
+the cell, you may need to run `witself local start` or `witself local register`
+again to bring it back up. If a recorded entry reappears under the removal locks,
+a read-only recheck reports `service_conflict` or, with the manager still
+unreachable, `manager_unavailable`. After repair or unregistration the same
+check can report `failed`.
 
 When removal finishes without the manager, its message says so. It checked
 only the unit folders this login searches: a unit registered from a

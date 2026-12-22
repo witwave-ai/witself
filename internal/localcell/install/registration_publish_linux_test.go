@@ -29,7 +29,7 @@ func TestRegistrationPublishedWhole(t *testing.T) {
 			record := filepath.Join(r.Root, registrationRecord)
 			pending := filepath.Join(r.Root, "service", registrationPending)
 			publish := func() (bool, error) {
-				return recordRegistration(t.Context(), d, adapter, func() error { return nil })
+				return recordRegistration(t.Context(), d, adapter, nil, func() error { return nil })
 			}
 			gone := func(path string) bool {
 				_, err := os.Lstat(path)

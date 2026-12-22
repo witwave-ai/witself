@@ -63,11 +63,12 @@ func serviceDefaults() serviceCalls {
 
 type serviceLaunch struct {
 	serviceCalls
-	root    string
-	cell    *localcell.Cell
-	adapter localcell.ServiceAdapter
-	result  ServiceResult
-	applied bool
+	root       string
+	cell       *localcell.Cell
+	adapter    localcell.ServiceAdapter
+	result     ServiceResult
+	applied    bool
+	lockPauses int
 }
 
 func (calls serviceCalls) run(ctx context.Context, path string, register bool) (ServiceResult, error) {
@@ -118,6 +119,17 @@ func serviceFailure(err error) ServiceReason {
 	return ServiceFailed
 }
 
+// All launch admission sites share one budget. Only pauses count, and the
+// last one still permits a final attempt. run owns cancellation precedence.
+func (s *serviceLaunch) launchWait(ctx context.Context) bool {
+	if s.lockPauses >= 20 || ctx.Err() != nil {
+		return false
+	}
+	s.lockPauses++
+	s.pause(ctx, 100*time.Millisecond)
+	return ctx.Err() == nil
+}
+
 func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -129,11 +141,20 @@ func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) 
 	s.root = root
 	current, err := s.status(ctx, root)
 	s.result.InstallationID = current.InstallationID
-	if err != nil {
-		return err
-	}
-	if current.State == "unfinished" || current.InstallationID == "" {
-		return ServiceUnfinished
+	for {
+		if err != nil {
+			return err
+		}
+		if current.InstallationID != "" && current.InstallationID != s.result.InstallationID {
+			return ServiceConflict
+		}
+		if current.InstallationID == "" || current.State == "unfinished" {
+			return ServiceUnfinished
+		}
+		if current.State != "busy" || !s.launchWait(ctx) {
+			break
+		}
+		current, err = s.status(ctx, root)
 	}
 	if current.State == "busy" && !register {
 		return ServiceBusy
@@ -192,7 +213,7 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 	if !healthy || err != nil {
 		return false, err
 	}
-	s.result.MayHaveChanged, err = recordRegistration(ctx, d, s.adapter, func() error { return s.unchanged(d) })
+	s.result.MayHaveChanged, err = recordRegistration(ctx, d, s.adapter, s.launchWait, func() error { return s.unchanged(d) })
 	return true, err
 }
 
@@ -222,9 +243,19 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 		return err
 	}
 	s.result.MayHaveChanged = true
-	if err := s.prepare(ctx, root, s.result.InstallationID); err != nil {
-		// Both refusals precede any writes to the installation.
-		if errors.Is(err, trust.ReasonInstallationBusy) || errors.Is(err, trust.ReasonInstallationInvalid) {
+	retried := false
+	for {
+		err := s.prepare(ctx, root, s.result.InstallationID)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, localcell.ErrLocked) && s.launchWait(ctx) {
+			retried = true
+			continue
+		}
+		// These refusals precede writes in this attempt. After a retry we
+		// cannot rule out changes by an earlier Prepare.
+		if !retried && (errors.Is(err, trust.ReasonInstallationBusy) || errors.Is(err, trust.ReasonInstallationInvalid)) {
 			s.result.MayHaveChanged = false
 		}
 		return err
@@ -261,7 +292,14 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 			return ServiceConflict
 		}
 	}
-	if err := s.cell.SetServiceDesiredState(ctx, "running"); err != nil {
+	for {
+		err := s.cell.SetServiceDesiredState(ctx, "running")
+		if err == nil {
+			break
+		}
+		if errors.Is(err, localcell.ErrLocked) && s.launchWait(ctx) {
+			continue
+		}
 		return err
 	}
 	d.DesiredState = "running"
@@ -301,7 +339,7 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 		return s.replace(ctx, fresh.Payload.Host)
 	}
 	// The handoff lock has held since the descriptor was confirmed.
-	if _, err := recordRegistration(ctx, plan.Spec, s.adapter, func() error { return nil }); err != nil {
+	if _, err := recordRegistration(ctx, plan.Spec, s.adapter, s.launchWait, func() error { return nil }); err != nil {
 		return err
 	}
 	// Release the host lock for the manager's new host.
@@ -312,7 +350,16 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.adapter.Apply(ctx, plan); err != nil {
+	for {
+		err := s.adapter.Apply(ctx, plan)
+		if err == nil {
+			break
+		}
+		// Only the native systemd adapter's bare admission refusal proves
+		// that no unit was published. Never replay a wrapped or joined failure.
+		if err == localcell.ErrLocked && s.launchWait(ctx) {
+			continue
+		}
 		if serviceFailure(err) == ServiceFailed {
 			return ServiceRegistrationFailed
 		}
@@ -331,6 +378,9 @@ func (s *serviceLaunch) finished(ctx context.Context) error {
 		return err
 	}
 	i, err := s.cell.Inspect(ctx)
+	for err == nil && i.Locked && s.launchWait(ctx) {
+		i, err = s.cell.Inspect(ctx)
+	}
 	switch {
 	case err != nil:
 		return ServiceUnreadable
