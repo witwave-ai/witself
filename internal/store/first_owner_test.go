@@ -202,10 +202,8 @@ func TestFirstOwnerRefusesSeed(t *testing.T) {
 	}
 }
 
-func TestOperatorLifetimeAfterAccountLock(t *testing.T) {
-	st, _ := newSyncSchemaTestStore(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+func seedLifetimeOperator(ctx context.Context, t *testing.T, st *Store) (string, string) {
+	t.Helper()
 	account, err := st.EnsureDefaultAccount(ctx)
 	if err != nil {
 		t.Fatal("create account")
@@ -214,6 +212,14 @@ func TestOperatorLifetimeAfterAccountLock(t *testing.T) {
 	if err != nil {
 		t.Fatal("create operator")
 	}
+	return account, operator
+}
+
+func TestOperatorLifetimeAfterAccountLock(t *testing.T) {
+	st, _ := newSyncSchemaTestStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	account, operator := seedLifetimeOperator(ctx, t, st)
 	tx := ownerTx(t, st, pgx.ReadCommitted)
 	if _, err := tx.Exec(ctx, "SELECT id FROM accounts WHERE id=$1 FOR UPDATE", account); err != nil {
 		t.Fatal("lock account")
@@ -246,5 +252,69 @@ func TestOperatorLifetimeAfterAccountLock(t *testing.T) {
 	p, ok, err := st.AuthenticatePrincipal(ctx, <-minted)
 	if err != nil || !ok || p.ID != operator {
 		t.Fatal("account lock wait consumed token lifetime")
+	}
+}
+
+func TestOperatorLifetimeAfterOperatorLookup(t *testing.T) {
+	st, _ := newSyncSchemaTestStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	account, operator := seedLifetimeOperator(ctx, t, st)
+	tx := ownerTx(t, st, pgx.ReadCommitted)
+	// The operator lookup is a plain SELECT, so a row lock would not block it.
+	if _, err := tx.Exec(ctx, "LOCK TABLE operators IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal("lock operators")
+	}
+	type result struct {
+		id     string
+		expiry *time.Time
+		err    error
+	}
+	ttl := time.Minute
+	minted := make(chan result, 1)
+	go func() {
+		_, id, expiry, err := st.CreateOperatorToken(ctx, account, operator, "lookup", &ttl)
+		minted <- result{id, expiry, err}
+	}()
+
+	for {
+		var blocked bool
+		if tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+ WHERE locktype='relation' AND relation='operators'::regclass
+ AND mode='AccessShareLock' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(&blocked) != nil {
+			t.Fatal("observe operator lookup lock")
+		}
+		if blocked {
+			break
+		}
+		select {
+		case <-minted:
+			t.Fatal("mint finished without waiting on the operator lookup")
+		case <-ctx.Done():
+			t.Fatal("operator lookup did not block")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	earliest := time.Now().UTC().Add(ttl).Truncate(time.Microsecond)
+	if tx.Rollback(ctx) != nil {
+		t.Fatal("release operator lookup")
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("mint did not finish after operator lookup")
+	case got := <-minted:
+		if got.err != nil || got.expiry == nil {
+			t.Fatal("mint finite operator token")
+		}
+		if got.expiry.Before(earliest) {
+			t.Fatal("operator lookup wait consumed token lifetime")
+		}
+		var exact bool
+		if st.pool.QueryRow(ctx, `SELECT t.expires_at=$2 AND e.metadata->>'expires_at'=$3
+ FROM tokens t JOIN account_events e ON e.metadata->>'token_id'=t.id
+ WHERE t.id=$1 AND e.verb=$4`, got.id, got.expiry.Truncate(time.Microsecond),
+			got.expiry.Format(time.RFC3339), VerbOperatorTokenMinted).Scan(&exact) != nil || !exact {
+			t.Fatal("operator token row or audit differs from returned expiry")
+		}
 	}
 }

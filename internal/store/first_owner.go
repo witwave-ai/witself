@@ -114,7 +114,7 @@ func CreateFirstOwner(ctx context.Context, tx pgx.Tx, expiry time.Time) (FirstOw
 	if err := lockAccountForMint(ctx, tx, account, false); err != nil {
 		return FirstOwner{}, firstOwnerFailure(ctx, err)
 	}
-	op, _, err := st.createOperatorTokenTx(ctx, tx, account, operator, "owner", &w.Deadline)
+	op, _, _, err := st.createOperatorTokenTx(ctx, tx, account, operator, "owner", nil, &w.Deadline)
 	if err != nil {
 		return FirstOwner{}, firstOwnerFailure(ctx, err)
 	}

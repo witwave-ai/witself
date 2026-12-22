@@ -392,12 +392,7 @@ func (s *Store) CreateOperatorToken(ctx context.Context, accountID, operatorID, 
 	if err := lockAccountForMint(ctx, tx, accountID, false); err != nil {
 		return "", "", nil, err
 	}
-	var expiresAt *time.Time
-	if ttl != nil {
-		t := time.Now().UTC().Add(*ttl)
-		expiresAt = &t
-	}
-	opTok, tokID, err := s.createOperatorTokenTx(ctx, tx, accountID, operatorID, displayName, expiresAt)
+	opTok, tokID, expiresAt, err := s.createOperatorTokenTx(ctx, tx, accountID, operatorID, displayName, ttl, nil)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -407,34 +402,39 @@ func (s *Store) CreateOperatorToken(ctx context.Context, accountID, operatorID, 
 	return opTok, tokID, expiresAt, nil
 }
 
-// The caller holds the account mint lock.
-func (s *Store) createOperatorTokenTx(ctx context.Context, tx pgx.Tx, accountID, operatorID, displayName string, expiresAt *time.Time) (string, string, error) {
+// The caller holds the account mint lock. Ordinary tokens have an optional TTL.
+// Installation passes a fixed database deadline instead.
+func (s *Store) createOperatorTokenTx(ctx context.Context, tx pgx.Tx, accountID, operatorID, displayName string, ttl *time.Duration, expiresAt *time.Time) (string, string, *time.Time, error) {
 	var exists bool
 	err := tx.QueryRow(ctx,
 		`SELECT true FROM operators
 		 WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL`,
 		operatorID, accountID).Scan(&exists)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", ErrOperatorNotFound
+		return "", "", nil, ErrOperatorNotFound
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("verify operator: %w", err)
+		return "", "", nil, fmt.Errorf("verify operator: %w", err)
 	}
 
 	opTok, err := token.New(token.KindOperator)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	tokID, err := id.New("tok")
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
+	if ttl != nil {
+		t := time.Now().UTC().Add(*ttl)
+		expiresAt = &t
+	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO tokens (id, account_id, operator_id, kind, token_hash, expires_at, display_name)
 		 VALUES ($1, $2, $3, 'operator', $4, $5, $6)`,
 		tokID, accountID, operatorID, hashToken(opTok), expiresAt, displayName); err != nil {
-		return "", "", fmt.Errorf("store operator token: %w", err)
+		return "", "", nil, fmt.Errorf("store operator token: %w", err)
 	}
 	// Audit: minting an operator token is a security event the owner
 	// needs to see. Metadata carries the token's server-side id (not the
@@ -450,9 +450,9 @@ func (s *Store) createOperatorTokenTx(ctx context.Context, tx pgx.Tx, accountID,
 		AccountID: accountID, ActorKind: ActorOperator, ActorID: operatorID,
 		Verb: VerbOperatorTokenMinted, Metadata: eventMeta,
 	}); err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
-	return opTok, tokID, nil
+	return opTok, tokID, expiresAt, nil
 }
 
 // CreateAgentToken mints a durable agent token bound to an agent that belongs to
