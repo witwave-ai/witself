@@ -1209,6 +1209,7 @@ Flags:
 | `--display-name TEXT` | Customer account display name. |
 | `--email EMAIL` | Primary account/operator email. |
 | `--invite CODE` | Optional invite code; the server decides whether one is required. |
+| `--out FILE` | Also write the operator token to this file. |
 | `--challenge TOKEN` | Turnstile token copied from the signup challenge page after a challenge-required response. |
 | `--accept-terms` | Record acceptance of the current Terms of Service and Privacy Policy versions with the signup. |
 
@@ -1248,6 +1249,15 @@ Unlike the challenge token, recorded consent IS part of the durable
 account-create request fingerprint, so a resumed signup must be re-run with
 the same flag; omitting the flag keeps the request byte-identical to older
 CLIs and records nothing.
+
+If the settings lock is unavailable, create keeps the sign-up record and
+leaves the binding and owner file untouched. Run the same
+`witself account create` again to finish signing up.
+
+If another command removes the sign-up record just after the local save,
+create still writes the requested `--out` file. If the new binding has also
+disappeared, create prints the account ID, reports that the account was
+created and forgotten meanwhile, and exits 1.
 
 When `--checkout` is used with `--json`, output should use the hosted provider
 session result from [json-contracts.md](json-contracts.md) for the payment setup
@@ -1347,6 +1357,16 @@ begins during cancellation, settle it and retry closing the account. Export
 anything you want to keep before closing. Uninstalling alone does not cancel a
 subscription or close an account. See the [rollout and recovery
 requirements](account-closure-billing.md).
+
+For a local name, close checks token folders and links before contacting the
+server. As soon as the server confirms closure, close removes the completed
+sign-up record for that account before deleting local files. It removes
+the record even if another command changed or removed the binding.
+In that case, close leaves the current settings and token files untouched.
+
+A read-only folder or unavailable settings lock can prevent local cleanup
+after closure. Fix the local problem, then run
+`witself account forget --account NAME --yes`.
 When close clears the local binding, it also removes the owner's operator token
 and the agent tokens for that name. Operator tokens created with a name stay on
 the disk. They no longer work after the closure.
@@ -1364,6 +1384,39 @@ Target flags (not implemented):
 |---|---|
 | `--effective-at TIMESTAMP` | Schedule closure for a future time when supported. |
 | `--dry-run` | Show closure impact, blockers, and scheduled effects without closing the account. |
+
+### `witself account forget --account NAME --yes`
+
+Remove the local binding, owner token and agent tokens. The account stays
+open on the server. Named operator tokens remain on disk. Revoke them first
+with `witself token revoke --operator --account NAME --name TOKEN_NAME --yes`.
+
+If a binding changes or disappears while forget waits for the settings
+lock, forget leaves the files under that name untouched. It also reports
+a new binding that appears before its final check.
+Forget and close refuse local deletion if the settings lock is unavailable,
+the settings bind a name differing only in case from the requested name,
+another account shares a token, or a neighbour's token folder can be
+searched but cannot be listed. For a case conflict, wait until no witself
+command is running, forget or rename the other spelling shown, then try
+again. For an unlisted folder, restore list permission on the folder
+shown (for example, `chmod u+r DIR` on Unix), then try again.
+If the settings lock cannot be opened, the error gives the cause and the
+lock file path. If no witself command is running, remove that file and try
+again.
+
+Forget removes the completed sign-up record for the bound account before
+dropping the binding. If a restored sign-up record lacks its private
+`.lock` file, forget for a bound account and close after server confirmation
+recreate it. If creation fails, check the reported lock path and run
+`witself account forget --account NAME --yes` again when no witself command
+is running. If interrupted, run forget again to finish cleanup.
+If a file could not be removed, fix the cause shown for that file first.
+Without a binding, forget always keeps the sign-up record, prints its path
+and asks you to run the same `witself account create` again to finish
+sign-up. On Windows, if an extended-length settings path hides a record,
+use the reported drive-letter path to locate it and select that settings
+folder by drive letter before retrying.
 
 ## `witself realm`
 
@@ -6701,12 +6754,18 @@ route with `witself account route set --local-endpoint URL NAME`.
 Refusals include `request_invalid`, `name_taken`, `sign_in_unavailable`,
 `unsupported`, `set_refused` (with `set_reason`), `archive_refused`,
 `prerequisite_missing`, `already_installed`, `unreadable`, `unfinished`, `busy`
-and `cancelled`. Another installation still unpacking programs can also give
-`unfinished`. Wait for it to finish. If installation fails with `failed`,
-inspect the root with `status`. If that says `not_installed`, nothing was
-installed and another root can be used. A `sign_in_not_saved` failure includes the
-finished installation’s ID. Remove that installation and install again to
-obtain a new sign-in.
+and `cancelled`. For `name_taken`, choose another name for `--account`. If an
+earlier installation with this name was cut off, `witself account forget`
+frees the name. For `already_installed` or `unfinished`, wait for any running
+install to end. If nobody can sign in, get the ID with `witself local status`,
+remove it with `witself local remove`, then install again.
+
+A `sign_in_not_saved` failure includes the finished installation’s ID. Remove
+that installation and install again to obtain a new sign-in. If removal or
+replacement overtakes the save, install reports `failed` after deleting its
+sign-in again, or `sign_in_not_cleared` if cleanup fails. For other `failed`
+results, inspect the root with `status`. If that says `not_installed`, another
+root can be used.
 
 ### `witself local status`
 
@@ -6760,8 +6819,15 @@ A bound account needs a local route and a matching account ID. Before the
 first start records the ID, the endpoint must match. Without a manifest the
 command keeps the binding. On success (exit 0), `sign_in` is `cleared` for
 a matching sign-in, `absent` for an unused name or `kept` when ownership
-cannot be confirmed or the binding changed. Check a remaining sign-in before
-deleting it with `witself account forget`.
+cannot be confirmed or the binding changed. Token files without a binding
+also give `kept`. If you no longer need them, run
+`witself account forget --account NAME --yes`. Forget refuses a shared token
+folder, a shared token file or a linked directory inside the folder. If
+another account uses these files, first replace its link with a real copy
+of them, because this command deletes them. Remove any other link, then
+run the command again. Do not delete the files behind a link by hand.
+Named operator tokens remain. For a live account, revoke them first with
+`witself token revoke --operator --account ACCOUNT --name NAME --yes`.
 
 Usage errors exit 2. Exit 1 reasons are `request_invalid`, `sign_in_unavailable`,
 `account_mismatch`, `unsupported`, `not_installed`, `other_installation`,

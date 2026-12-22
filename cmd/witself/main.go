@@ -2745,6 +2745,10 @@ func closedReasonSuffix(reason string) string {
 // demands --yes because there is no undo. On success the local name (if one
 // was used) is retired too.
 func accountClose(args []string) int {
+	return accountCloseWithDelete(args, local.DeleteIf)
+}
+
+func accountCloseWithDelete(args []string, deleteIf func(string, func(local.Account) bool) error) int {
 	fs := flag.NewFlagSet("account close", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	account := fs.String("account", "", "local account name (default \"default\"), or a raw acc_ id with --token-file")
@@ -2757,6 +2761,7 @@ func accountClose(args []string) int {
 	}
 
 	var accountID, tok, localName string
+	var observed local.Account
 	if *tokenFile != "" {
 		if err := checkControlPlaneTokenFile(*tokenFile, "--account acc_ID"); err != nil {
 			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
@@ -2783,30 +2788,72 @@ func accountClose(args []string) int {
 			return 1
 		}
 		accountID, tok, localName = acct.ID, t, name
+		observed = acct
 	}
 
 	if !*yes {
 		fmt.Fprintf(os.Stderr, "witself: closing %s is permanent — its credentials will be revoked and the account will be retired.\n    Nothing has changed yet; re-run with --yes to confirm.\n", accountID)
 		return 2
 	}
+	if localName != "" {
+		if _, err := local.PendingAccountSignup(localName); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: the account was not closed: %v\n", err)
+			return 1
+		}
+		if err := local.CheckDelete(localName); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: the account was not closed: %v\n", err)
+			return 1
+		}
+	}
 	if err := client.CloseAccount(context.Background(), *endpoint, accountID, tok, *reason); err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(os.Stderr, "account %s closed. Its operator token is now dead.\n", accountID)
+	var err error
 	if localName != "" {
-		// The name may have been given to a local server during the request.
-		if _, acct, err := local.ResolveAccount(localName); err == nil && (acct.Route != nil || acct.ID != accountID) {
-			fmt.Fprintf(os.Stderr, "local account %q changed meanwhile and was kept.\n", localName)
-			return 0
+		// The server has revoked this credential. Retire its handoff before
+		// touching the binding, even if the name changed during the request.
+		err = local.RemoveClosedAccountJournal(localName, accountID)
+	}
+	fmt.Fprintf(os.Stderr, "account %s closed. Its operator token is now dead.\n", accountID)
+	if localName == "" {
+		return 0
+	}
+	if err == nil {
+		err = deleteIf(localName, func(acct local.Account) bool {
+			return acct == observed
+		})
+	}
+	switch {
+	case errors.Is(err, local.ErrBindingChanged):
+		fmt.Fprintf(os.Stderr, "local account %q changed meanwhile and was kept.\n", localName)
+	case err != nil:
+		if errors.Is(err, local.ErrSettingsLock) {
+			fmt.Fprintln(os.Stderr, "witself: the account is closed, but the settings lock prevented local cleanup.")
+		} else {
+			fmt.Fprintf(os.Stderr, "witself: the account is closed, but local cleanup failed: %v\n", err)
 		}
-		if err := local.Delete(localName); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: retiring local name %q: %v\n", localName, err)
-			return 1
-		}
+		fmt.Fprintf(os.Stderr, "Run `witself account forget --account %s --yes` later to remove the local files.\n", localName)
+		return 1
+	default:
 		fmt.Fprintf(os.Stderr, "local account %q removed.\n", localName)
 	}
 	return 0
+}
+
+// A preview must not read the credential or create a journal lock.
+func checkPendingSignup(name string) {
+	path, err := local.PendingAccountSignup(name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+	}
+	if path != "" {
+		reportPendingSignup(path)
+	}
+}
+
+func reportPendingSignup(path string) {
+	fmt.Fprintf(os.Stderr, "A sign-up record remains at %s. Run the same `witself account create` again to finish it.\n", path)
 }
 
 // accountForget removes a LOCAL account binding — the config.json entry and
@@ -2899,27 +2946,68 @@ func accountForget(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: witself account forget --account NAME --yes")
 		return 2
 	}
+	cfg, err := local.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
+	before, bound := cfg.Accounts[*account]
 	// Available answering "taken" is exactly what forget needs: the name is
 	// bound locally (config entry or token file), even if only half survives.
 	switch err := local.Available(*account); {
-	case err == nil && local.AgentTokensLeft(*account):
-		// A save or deletion stopped with only agent credentials left.
+	case err == nil && (local.AgentTokensLeft(*account) || errors.Is(local.LocalSignInFree(*account), local.ErrNameTaken)):
+		// A stranded credential or a dangling link can block a new sign-in.
 	case err == nil:
 		fmt.Fprintf(os.Stderr, "witself: no local account named %q\n", *account)
+		checkPendingSignup(*account)
 		return 1
 	case !errors.Is(err, local.ErrNameTaken):
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
 	if !*yes {
+		if !bound {
+			checkPendingSignup(*account)
+		}
 		fmt.Fprintf(os.Stderr, "witself: forgetting %q removes this machine's binding, operator token and agent tokens only — it does NOT close the account server-side (that is `witself account close`).\n    Named operator tokens stay on this machine. For a live account, revoke them first with `witself token revoke --account %s --operator --name NAME --yes`.\n    Nothing has changed yet; re-run with --yes to confirm.\n", *account, *account)
 		return 2
 	}
-	if err := local.Delete(*account); err != nil {
+	var expected *local.Account
+	if bound {
+		expected = &before
+	}
+	pending, err := local.ForgetAccount(*account, expected)
+	if pending != "" {
+		reportPendingSignup(pending)
+	}
+	if errors.Is(err, local.ErrBindingChanged) {
+		fmt.Fprintf(os.Stderr, "witself: the binding for %q changed meanwhile and was kept.\n", *account)
+		return 1
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(os.Stderr, "local account %q forgotten. The account itself, if it still exists, is untouched server-side.\n", *account)
+	return finishAccountForget(*account)
+}
+
+func finishAccountForget(name string) int {
+	taken := errors.Is(local.LocalSignInFree(name), local.ErrNameTaken)
+	cfg, err := local.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
+	if _, bound := cfg.Accounts[name]; bound {
+		fmt.Fprintf(os.Stderr, "witself: %q was bound again by another command and was kept.\n", name)
+		return 1
+	}
+	if taken {
+		path, _ := local.TokenPath(name)
+		fmt.Fprintf(os.Stderr, "witself: something under this name could not be removed: %q. Check %s.\n", name, filepath.Dir(path))
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "local account %q forgotten. The account itself, if it still exists, is untouched server-side.\n", name)
 	return 0
 }
 
@@ -2933,6 +3021,10 @@ func accountCreate(args []string) int {
 }
 
 func accountCreateWithContext(ctx context.Context, args []string) int {
+	return accountCreateWithSave(ctx, args, local.SaveProvisionedAccountDurable)
+}
+
+func accountCreateWithSave(ctx context.Context, args []string, save func(string, local.Account, string) error) int {
 	fs := flag.NewFlagSet("account create", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	email := fs.String("email", "", "account owner email")
@@ -3027,7 +3119,7 @@ func accountCreateWithContext(ctx context.Context, args []string) int {
 			fmt.Fprintln(os.Stderr, "witself: pending account creation journal is incomplete")
 			return 1
 		}
-		if err := local.SaveProvisionedAccountDurable(
+		if err := save(
 			localName,
 			local.Account{ID: journal.AccountID, Email: normalizedEmail},
 			journal.OperatorToken,
@@ -3035,24 +3127,8 @@ func accountCreateWithContext(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: resume saving local account: %v\n", err)
 			return 1
 		}
-		if err := local.DeleteAccountProvisionJournal(
-			localName, requestFingerprint, journal.ProvisionID,
-			journal.AccountID, journal.OperatorToken,
-		); err != nil {
-			fmt.Fprintf(
-				os.Stderr,
-				"witself: account is saved locally, but pending signup cleanup failed: %v\n",
-				err,
-			)
+		if !finishAccountCreate(localName, *out, journal, true) {
 			return 1
-		}
-		fmt.Fprintf(os.Stderr, "resumed account %s and saved it locally as %q\n", journal.AccountID, localName)
-		if *out != "" {
-			if err := os.WriteFile(*out, []byte(journal.OperatorToken+"\n"), 0o600); err != nil {
-				fmt.Fprintf(os.Stderr, "witself: %v\n", err)
-				return 1
-			}
-			fmt.Fprintf(os.Stderr, "wrote operator token to %s\n", *out)
 		}
 		accountRef := ""
 		if localName != "default" {
@@ -3133,7 +3209,7 @@ func accountCreateWithContext(ctx context.Context, args []string) int {
 		fmt.Println(res.OperatorToken)
 		return 1
 	}
-	if err := local.SaveProvisionedAccountDurable(
+	if err := save(
 		localName,
 		local.Account{ID: acct.AccountID, Email: acct.Email},
 		res.OperatorToken,
@@ -3141,25 +3217,9 @@ func accountCreateWithContext(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: saving local account: %v\n", err)
 		return 1
 	}
-	if err := local.DeleteAccountProvisionJournal(
-		localName, requestFingerprint, journal.ProvisionID,
-		acct.AccountID, res.OperatorToken,
-	); err != nil {
-		fmt.Fprintf(
-			os.Stderr,
-			"witself: account is saved locally, but pending signup cleanup failed: %v\n",
-			err,
-		)
+	journal.AccountID, journal.OperatorToken = acct.AccountID, res.OperatorToken
+	if !finishAccountCreate(localName, *out, journal, false) {
 		return 1
-	}
-	fmt.Fprintf(os.Stderr, "saved locally as %q\n", localName)
-
-	if *out != "" {
-		if err := os.WriteFile(*out, []byte(res.OperatorToken+"\n"), 0o600); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
-			return 1
-		}
-		fmt.Fprintf(os.Stderr, "wrote operator token to %s\n", *out)
 	}
 	accountRef := ""
 	if localName != "default" {
@@ -3174,6 +3234,45 @@ func accountCreateWithContext(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "account is %s — activation required before use\nnext: witself account status%s\n", acct.Status, accountRef)
 	}
 	return 0
+}
+
+// Once the save has succeeded, a concurrent create or forget can finish
+// cleanup first. Honor --out even if the local binding has since disappeared.
+func finishAccountCreate(name, out string, journal local.AccountProvisionJournal, resumed bool) bool {
+	err := local.DeleteAccountProvisionJournal(
+		name, journal.RequestFingerprint, journal.ProvisionID,
+		journal.AccountID, journal.OperatorToken,
+	)
+	saved := true
+	switch {
+	case errors.Is(err, local.ErrAccountProvisionJournalUnavailable):
+		cfg, loadErr := local.Load()
+		if loadErr != nil {
+			fmt.Fprintf(os.Stderr, "witself: account %s was created, but checking the local binding failed: %v\n", journal.AccountID, loadErr)
+			saved = false
+		} else if acct := cfg.Accounts[name]; acct.ID != journal.AccountID || acct.Route != nil {
+			fmt.Fprintf(os.Stderr, "witself: account %s was created and forgotten meanwhile\n", journal.AccountID)
+			saved = false
+		}
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "witself: account is saved locally, but pending signup cleanup failed: %v\n", err)
+		return false
+	}
+	if saved {
+		if resumed {
+			fmt.Fprintf(os.Stderr, "resumed account %s and saved it locally as %q\n", journal.AccountID, name)
+		} else {
+			fmt.Fprintf(os.Stderr, "saved locally as %q\n", name)
+		}
+	}
+	if out != "" {
+		if err := os.WriteFile(out, []byte(journal.OperatorToken+"\n"), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+			return false
+		}
+		fmt.Fprintf(os.Stderr, "wrote operator token to %s\n", out)
+	}
+	return saved
 }
 
 // accountAdopt binds an EXISTING account — an id plus an operator token the

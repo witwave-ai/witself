@@ -40,6 +40,8 @@ Each `accounts` entry contains `id`, optional `email`, and an optional `route`
 object with `kind: local` and a loopback HTTP `endpoint`; see
 [connection routes](cli-command-surface.md#witself-account-route-showsetclear-name).
 Creating a hosted account does not set a route.
+Older releases ignore `config.lock`, so avoid changing local accounts with
+an older release while another command is updating them.
 
 ## Publish the legal pages
 

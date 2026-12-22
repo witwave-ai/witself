@@ -31,7 +31,7 @@ const (
 	liOperator     = "witself_opr_recognizable"
 	liAgent        = "witself_agt_recognizable"
 	liNoTrust      = "This program holds no production trust root, so it cannot install."
-	liTaken        = "Choose another name for --account."
+	liTaken        = "Choose another name for --account. If an earlier installation with this name was cut off, witself account forget frees the name."
 	liUnavailable  = "The local Witself directory is not private, or its configuration cannot be read."
 	liNotSaved     = "The cell is installed, but its sign-in could not be saved. Remove it with witself local remove and this installation ID, then install again."
 	liAbsent       = "No local account has this name. If the sign-in was saved under another name, delete it with witself account forget."
@@ -283,7 +283,7 @@ func TestLocalInstallNameFirst(t *testing.T) {
 			}
 		})
 	}
-	for _, rel := range []string{"test.token", "test/owner.token", "test/agents/a.token", "test/realms/default/agents/default.token", "test/realms/another/agents/a.token", "test/realms/x/agents/.account-token-a.tmp"} {
+	for _, rel := range []string{"test.token", "test/owner.token", "test/agents/a.token", "test/realms/default/agents/default.token", "test/realms/another/agents/a.token", "test/realms/x/agents/.account-token-1.tmp"} {
 		for _, kind := range []string{"file", "link"} {
 			if kind == "link" && runtime.GOOS == "windows" {
 				continue
@@ -330,7 +330,7 @@ func TestLocalInstallReasons(t *testing.T) {
 		{install.Unsupported, "", ""}, {install.RequestInvalid, "", ""}, {install.SetRefused, trust.ReasonNoTrustRoot, liNoTrust},
 		{install.SetRefused, install.SetUnreadable, ""}, {install.SetRefused, trust.ReasonRoles, ""},
 		{install.ArchiveRefused, "", ""}, {install.PrerequisiteMissing, "", ""},
-		{install.AlreadyInstalled, "", "This root already holds an installation. If nobody can sign in to it, get its ID with witself local status, remove it with witself local remove, then install again."},
+		{install.AlreadyInstalled, "", "This root already holds an installation. If another witself local install is still running, wait until it ends. If nobody can sign in, get the ID with witself local status, remove it with witself local remove, then install again."},
 		{install.Unreadable, "", "This root cannot be used. It must be absent, or an empty directory that you own with mode 0700, and not a link. If it has content, it may still hold an installation, so do not delete it before you know what it is."},
 		{install.Unfinished, "", "An earlier installation or removal did not finish, or one is still running. If none is running, get its ID with witself local status, remove it with witself local remove, then install again."},
 		{install.Busy, "", ""}, {install.Cancelled, "", ""}, {install.Failed, "", liFailed},
@@ -521,7 +521,7 @@ func TestLocalInstallTokensStayInside(t *testing.T) {
 			case "delete":
 				verb = "remove"
 				liSave(t, "test")
-				f.a.delete = func(string) error { return err }
+				f.a.deleteIf = func(string, func(local.Account) bool) error { return err }
 			}
 			r := f.call(t.Context(), t, verb, "test", code)
 			wantReveals := 0
@@ -668,6 +668,104 @@ func TestLocalInstallSaveFails(t *testing.T) {
 	}
 }
 
+func TestLocalRemoveUnfinishedReusedPort(t *testing.T) {
+	const name = "kept"
+	const unfinishedID = "lc_ponmlkjihgfedcba"
+	installed := liSetup(t)
+	unfinished := installed
+	unfinished.root = filepath.Join(installed.parent, "unfinished")
+
+	// The first manifest reserves a port but has no provisioned account.
+	var manifest install.StatusResult
+	unfinished.a.install = func(_ context.Context, req install.Request) (localInstallResult, error) {
+		if req.Root != unfinished.root {
+			t.Fatal("wrong installation root")
+		}
+		manifest = install.StatusResult{InstallationID: unfinishedID, State: "unfinished", Endpoint: liEndpoint}
+		return localInstallResult{}, &install.Error{Reason: install.Failed}
+	}
+	liExpect(t, unfinished.call(t.Context(), t, "install", name, 1),
+		localCellReceipt{Operation: "install", Outcome: "failed", Reason: "failed", Message: liFailed})
+	liMust(t, local.LocalSignInFree(name))
+
+	// A different root can now take both the name and the port.
+	saved := installed.call(t.Context(), t, "install", name, 0)
+	if saved.InstallationID == manifest.InstallationID || saved.Endpoint != manifest.Endpoint || saved.AccountID != liAccount {
+		t.Fatal("expected a different installation on the same port")
+	}
+	_, account, operator, err := local.Resolve(name)
+	if err != nil || account.ID != saved.AccountID || account.Route == nil || account.Route.Endpoint != saved.Endpoint || operator != liOperator {
+		t.Fatal("missing binding or operator sign-in")
+	}
+	agent, _, err := local.ReadAgentToken(name, "default", "default")
+	if err != nil || agent != liAgent {
+		t.Fatal("missing default agent sign-in")
+	}
+	before := lcaTree(t, installed.home)
+
+	unfinished.a.status = func(_ context.Context, root string) (install.StatusResult, error) {
+		if root != unfinished.root {
+			t.Fatal("wrong status root")
+		}
+		return manifest, nil
+	}
+	removed := 0
+	unfinished.a.remove = func(_ context.Context, req install.RemoveRequest) (install.RemoveResult, error) {
+		if req.Root != unfinished.root || req.InstallationID != manifest.InstallationID {
+			t.Fatal("wrong installation removed")
+		}
+		removed++
+		return install.RemoveResult{}, nil
+	}
+	args := []string{"--root", unfinished.root, "--installation-id", unfinishedID, "--account", name}
+	out, stderr, code := capturePlanCLI(t, func() int {
+		return localRemoveCommand(t.Context(), args, unfinished.a, nil, os.Stdout)
+	})
+	got := liReceipt(t, code, out, stderr, 0)
+	if removed != 1 {
+		t.Fatal("expected one removal of the unfinished installation")
+	}
+	if !maps.Equal(before, lcaTree(t, installed.home)) {
+		t.Fatal("removing the unfinished installation changed the saved binding or credentials")
+	}
+	liExpect(t, got, localCellReceipt{Operation: "remove", Outcome: "succeeded", SignIn: "kept", Message: liNoManifest})
+}
+
+func TestLocalRemoveInstalledSignIn(t *testing.T) {
+	for _, tc := range []struct {
+		name, statusID, resultID, signIn, message string
+	}{
+		{"before-first-start", "", "", "kept", liNoManifest},
+		{"after-first-start", liAccount, liAccount, "cleared", ""},
+		{"id-from-removal", "", liAccount, "cleared", ""},
+		{"other-id-from-removal", "", "another", "kept", liKept},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := liSetup(t)
+			// Provisioning returns the ID before the first start records it.
+			status := install.StatusResult{InstallationID: liID, State: "stopped", Endpoint: liEndpoint}
+			f.a.status = func(context.Context, string) (install.StatusResult, error) { return status, nil }
+			saved := f.call(t.Context(), t, "install", "test", 0)
+			if saved.AccountID != liAccount {
+				t.Fatal("missing provisioned account")
+			}
+			liConnected(t)
+			before := lcaTree(t, f.home)
+			status.AccountID = tc.statusID
+			f.a.remove = func(context.Context, install.RemoveRequest) (install.RemoveResult, error) {
+				return install.RemoveResult{AccountID: tc.resultID}, nil
+			}
+			got := f.call(t.Context(), t, "remove", "test", 0)
+			liExpect(t, got, localCellReceipt{Operation: "remove", Outcome: "succeeded", SignIn: tc.signIn, Message: tc.message})
+			if tc.signIn == "cleared" {
+				liMust(t, local.LocalSignInFree("test"))
+			} else if !maps.Equal(before, lcaTree(t, f.home)) {
+				t.Fatal("kept sign-in changed")
+			}
+		})
+	}
+}
+
 func TestLocalRemove(t *testing.T) {
 	for _, test := range []string{"invalid", "read", "wrong-id", "hosted", "other-account", "other-endpoint", "missing", "cancelled",
 		"clear", "clear-empty-result", "clear-moved-port", "clear-endpoint", "absent", "no-manifest", "changed", "appeared", "changed-id", "read-again", "delete"} {
@@ -721,6 +819,7 @@ func TestLocalRemove(t *testing.T) {
 				status.Endpoint = "http://127.0.0.1:1234"
 			case "clear-endpoint":
 				status.AccountID, result.AccountID = "", ""
+				want.SignIn, want.Message = "kept", liNoManifest
 			case "absent":
 				want.SignIn, want.Message = "absent", liAbsent
 			case "no-manifest":
@@ -768,7 +867,7 @@ func TestLocalRemove(t *testing.T) {
 				return result, nil
 			}
 			if test == "delete" {
-				f.a.delete = func(string) error { return errors.New(liOperator) }
+				f.a.deleteIf = func(string, func(local.Account) bool) error { return errors.New(liOperator) }
 			}
 			code := 1
 			if want.Outcome == "succeeded" {
@@ -786,7 +885,7 @@ func TestLocalRemove(t *testing.T) {
 				t.Fatal("expected one removal")
 			}
 			wantLoads := 2
-			if test == "no-manifest" {
+			if test == "no-manifest" || test == "clear-endpoint" {
 				wantLoads = 1
 			}
 			if loads != wantLoads {
@@ -826,9 +925,9 @@ func TestAccountForgetAgentTokens(t *testing.T) {
 			liMust(t, os.MkdirAll(filepath.Dir(path), 0700))
 			liMust(t, os.WriteFile(path, []byte("fixture"), 0600))
 		}
-		files := []string{"realms/other/agents/sample.token", "realms/other/agents/.account-token-a.tmp", "agents/old.token", "agents/.account-token-b.tmp"}
+		files := []string{"realms/other/agents/sample.token", "realms/other/agents/.account-token-1.tmp", "agents/old.token", "agents/.account-token-2.tmp"}
 		if !only {
-			files = append(files, ".account-token-c.tmp")
+			files = append(files, ".account-token-3.tmp")
 			write(dir + ".token")
 		}
 		for _, file := range files {
@@ -852,6 +951,21 @@ func TestAccountForgetAgentTokens(t *testing.T) {
 		_, msg, code := capturePlanCLI(t, func() int { return run(args) })
 		if code != 2 || !strings.Contains(msg, "removes this machine's binding, operator token and agent tokens only") || !maps.Equal(before, lcaTree(t, f.parent)) {
 			t.Fatal("forget confirmation changed files or omitted tokens")
+		}
+		if runtime.GOOS != "windows" {
+			_, msg, code = capturePlanCLI(t, func() int { return run(append(args, "--yes")) })
+			after := lcaTree(t, f.parent)
+			lock := filepath.Join(f.home, "config.lock")
+			if _, existed := before[lock]; !existed {
+				if info, err := os.Lstat(lock); err == nil && info.Mode().IsRegular() && info.Size() == 0 {
+					delete(after, lock)
+				}
+			}
+			if code != 1 || !strings.Contains(msg, local.ErrTokenFolderUnsafe.Error()) || !maps.Equal(before, after) {
+				t.Fatal("forget did not refuse linked directories unchanged")
+			}
+			liMust(t, os.Remove(filepath.Join(dir, "realms", "link")))
+			liMust(t, os.Remove(filepath.Join(dir, "realms", "third", "agents")))
 		}
 		_, _, code = capturePlanCLI(t, func() int { return run(append(args, "--yes")) })
 		if code != 0 {
@@ -890,7 +1004,7 @@ func TestAccountForgetThroughLinks(t *testing.T) {
 			f := liSetup(t)
 			liSave(t, "test")
 			dir := filepath.Join(f.home, "tokens", "accounts", "test")
-			liMust(t, os.WriteFile(filepath.Join(dir, ".account-token-a.tmp"), []byte("fixture"), 0600))
+			liMust(t, os.WriteFile(filepath.Join(dir, ".account-token-1.tmp"), []byte("fixture"), 0600))
 			moved, path := filepath.Join(t.TempDir(), "moved"), filepath.Join(f.home, filepath.FromSlash(link))
 			liMust(t, os.Rename(path, moved))
 			liMust(t, os.Symlink(moved, path))
@@ -913,6 +1027,220 @@ func TestAccountForgetThroughLinks(t *testing.T) {
 			if err := local.Available("test"); err != nil {
 				t.Fatal("name is not free again")
 			}
+		})
+	}
+}
+
+func TestAccountForgetLinkedFolders(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links need a privilege")
+	}
+	for _, name := range []string{"direct", "relative", "outside", "unbound-alias", "realms", "realms/default", "realms/default/agents", "agents", "loop", "file", "dangling"} {
+		t.Run(name, func(t *testing.T) {
+			f := liSetup(t)
+			liSave(t, "test")
+			liSave(t, "other")
+			accounts := filepath.Join(f.home, "tokens", "accounts")
+			dir, other := filepath.Join(accounts, "test"), filepath.Join(accounts, "other")
+			outside := filepath.Join(f.parent, "outside")
+			switch name {
+			case "direct", "relative", "loop", "file", "dangling":
+				liMust(t, os.Rename(dir, outside))
+				target := other
+				switch name {
+				case "relative":
+					liMust(t, os.Symlink(filepath.Join("tokens", "accounts", "other"), filepath.Join(f.home, "via")))
+					target = "../../via"
+				case "loop":
+					target = "test"
+				case "file":
+					target = filepath.Join(other, "owner.token")
+				case "dangling":
+					target = "missing"
+				}
+				liMust(t, os.Symlink(target, dir))
+			case "outside":
+				liMust(t, os.Rename(dir, outside))
+				liMust(t, os.Rename(other, filepath.Join(f.parent, "old")))
+				liMust(t, os.Symlink(outside, dir))
+				liMust(t, os.Symlink(outside, other))
+			case "unbound-alias":
+				liMust(t, os.Symlink("test", filepath.Join(accounts, "unknown")))
+			default:
+				linked := filepath.Join(dir, name)
+				if name == "agents" {
+					liMust(t, os.MkdirAll(outside, 0700))
+					liMust(t, os.WriteFile(filepath.Join(outside, "old.token"), nil, 0600))
+				} else {
+					liMust(t, os.Rename(linked, outside))
+				}
+				liMust(t, os.Symlink(outside, linked))
+			}
+			snapshot := func() map[string]string {
+				tree := lcaTree(t, f.parent)
+				for path, item := range tree {
+					if target, err := os.Readlink(path); err == nil {
+						tree[path] = item + target
+					}
+				}
+				return tree
+			}
+			before := snapshot()
+			if name == "dangling" {
+				liMust(t, local.Delete("test"))
+				if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("dangling link remains")
+				}
+				return
+			}
+			if err := local.Delete("test"); !errors.Is(err, local.ErrTokenFolderUnsafe) || !maps.Equal(before, snapshot()) {
+				t.Fatal("unsafe deletion was not refused unchanged")
+			}
+			_, msg, code := capturePlanCLI(t, func() int { return accountForget([]string{"--account", "test", "--yes"}) })
+			want := "witself: "
+			switch name {
+			case "direct", "relative", "outside":
+				want += `token folder entry "other": `
+			case "unbound-alias":
+				want += `token folder entry "unknown": `
+			}
+			if code != 1 || msg != want+local.ErrTokenFolderUnsafe.Error()+"\n" || !maps.Equal(before, snapshot()) {
+				t.Fatal("forget did not explain refusal or changed files")
+			}
+			liExpect(t, f.call(t.Context(), t, "remove", "test", 1), localCellReceipt{Operation: "remove", Outcome: "failed", Reason: "sign_in_not_cleared", Message: liNotCleared})
+			if !maps.Equal(before, snapshot()) {
+				t.Fatal("remove changed shared sign-in")
+			}
+		})
+	}
+}
+
+func TestAccountForgetRevokeAdvice(t *testing.T) {
+	_ = liSetup(t)
+	liSave(t, "local-1")
+	_, msg, code := capturePlanCLI(t, func() int { return accountForget([]string{"--account", "local-1"}) })
+	if code != 2 || !strings.Contains(msg, "`witself token revoke --account local-1 --operator --name NAME --yes`") {
+		t.Fatal("revocation advice did not select the account")
+	}
+}
+
+func TestLocalRemoveInterruptedSignIn(t *testing.T) {
+	for _, cut := range []string{"agent", "operator", "agent-temp", "operator-temp"} {
+		t.Run(cut, func(t *testing.T) {
+			f := liSetup(t)
+			dir := ".witself/tokens/accounts/test/"
+			agents := dir + "realms/default/agents/"
+			files := []string{agents + "default.token"}
+			switch cut {
+			case "operator":
+				files = append(files, dir+"owner.token")
+			case "agent-temp":
+				files = []string{agents + ".account-token-123.tmp"}
+			case "operator-temp":
+				files = []string{dir + ".account-token-123.tmp"}
+			}
+			liPrivateParents(t, f.parent, files[0])
+			for _, file := range files {
+				liMust(t, lcaPrivateFile(filepath.Join(f.parent, file), []byte("fixture")))
+			}
+			before := lcaTree(t, f.parent)
+			liExpect(t, f.call(t.Context(), t, "install", "test", 1), localCellReceipt{Operation: "install", Outcome: "refused", Reason: "name_taken", Message: liTaken})
+			liExpect(t, f.call(t.Context(), t, "remove", "test", 0), localCellReceipt{Operation: "remove", Outcome: "succeeded", SignIn: "kept", Message: "Token files without a local account are still here under this name. If you do not need them, delete them with witself account forget."})
+			if !maps.Equal(before, lcaTree(t, f.parent)) {
+				t.Fatal("remove deleted unbound credentials")
+			}
+			_, _, code := capturePlanCLI(t, func() int { return accountForget([]string{"--account", "test", "--yes"}) })
+			if code != 0 || local.LocalSignInFree("test") != nil {
+				t.Fatal("forget did not free interrupted sign-in")
+			}
+			for _, file := range files {
+				if _, err := os.Lstat(filepath.Join(f.parent, file)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("forget left a file")
+				}
+			}
+		})
+	}
+}
+
+func TestLocalInstallOvertaken(t *testing.T) {
+	for _, when := range []string{"before-save", "after-save", "replaced", "delete-error", "unreadable", "rebound"} {
+		t.Run(when, func(t *testing.T) {
+			f := liSetup(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			save, status := f.a.save, f.a.status
+			removed, saved, observed := false, false, false
+			f.a.status = func(ctx context.Context, root string) (install.StatusResult, error) {
+				if ctx.Err() != nil {
+					t.Fatal("cancelled status")
+				}
+				if !saved {
+					return status(ctx, root)
+				}
+				observed = true
+				switch when {
+				case "unreadable":
+					return install.StatusResult{}, install.StatusUnreadable
+				case "replaced":
+					return install.StatusResult{InstallationID: "another"}, nil
+				}
+				return install.StatusResult{}, install.StatusNotInstalled
+			}
+			remove := func() {
+				other := f
+				other.a.status = status
+				r := other.call(t.Context(), t, "remove", "test", 0)
+				if r.SignIn != "absent" && r.SignIn != "cleared" {
+					t.Fatal("removal did not finish")
+				}
+				removed = true
+			}
+			f.a.save = func(ctx context.Context, name string, account local.Account, op, agent string) error {
+				cancel()
+				if when == "before-save" || when == "rebound" {
+					remove()
+				}
+				if err := save(ctx, name, account, op, agent); err != nil {
+					return err
+				}
+				saved = true
+				if when == "after-save" {
+					remove()
+				}
+				if when == "rebound" {
+					liMust(t, local.Delete(name))
+					account.ID = "acc_bbcdefghijklmnop"
+					liMust(t, save(ctx, name, account, op, agent))
+				}
+				return nil
+			}
+			if when == "delete-error" {
+				f.a.deleteIf = func(string, func(local.Account) bool) error { return local.ErrTokenFolderUnsafe }
+			}
+			if when == "unreadable" {
+				if f.call(ctx, t, "install", "test", 0).Outcome != "succeeded" || !observed {
+					t.Fatal("missing or fatal inconclusive check")
+				}
+				liConnected(t)
+				return
+			}
+			got := f.call(ctx, t, "install", "test", 1)
+			if !observed || !removed && (when == "before-save" || when == "after-save") {
+				t.Fatal("missed removal window")
+			}
+			want := localCellReceipt{Operation: "install", Outcome: "failed", Reason: "failed", InstallationID: liID, Message: "The installation was removed while this command ran, so its sign-in was deleted again."}
+			switch when {
+			case "delete-error":
+				want.Reason, want.Message = "sign_in_not_cleared", liNotCleared
+			case "rebound":
+				cfg, err := local.Load()
+				if err != nil || cfg.Accounts["test"].ID != "acc_bbcdefghijklmnop" || !local.AgentTokensLeft("test") {
+					t.Fatal("new binding removed")
+				}
+			default:
+				liMust(t, local.LocalSignInFree("test"))
+			}
+			liExpect(t, got, want)
 		})
 	}
 }

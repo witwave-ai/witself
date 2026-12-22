@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -427,6 +428,12 @@ func DeleteAccountProvisionJournal(
 		current.OperatorToken != operatorToken {
 		return ErrAccountProvisionJournalConflict
 	}
+	return removeAccountProvisionJournalLocked(home, path, current)
+}
+
+// Recheck the complete record before unlinking, then persist the removal
+// before a caller can drop the corresponding binding.
+func removeAccountProvisionJournalLocked(home, path string, current AccountProvisionJournal) error {
 	fenced, err := readAccountProvisionJournalLocked(home, path)
 	if err != nil {
 		return err
@@ -442,7 +449,7 @@ func DeleteAccountProvisionJournal(
 	if err := removeAccountProvisionPrivateFile(path, info); err != nil {
 		return ErrAccountProvisionJournalStorage
 	}
-	if err := syncAccountProvisionJournalDirectory(directory); err != nil {
+	if err := syncAccountProvisionJournalDirectory(filepath.Dir(path)); err != nil {
 		return ErrAccountProvisionJournalStorage
 	}
 	return nil
@@ -478,11 +485,26 @@ func SaveProvisionedAccountDurable(
 	); err != nil {
 		return classifyAccountProvisionJournalDirectoryError(err)
 	}
-	lock, err := acquireAccountProvisionJournalLock(home, journalDirectory)
+	signup := signupLocation{home: home, path: journalPath}
+	lock, err := signup.existingLock()
 	if err != nil {
 		return err
 	}
-	defer lock.release()
+	defer func() { lock.release() }()
+
+	// The record can be resumed. Never race an unbound forget that has
+	// already planned to remove the owner file under the settings lock.
+	unlock, err := requireConfigLock(false)
+	if err != nil {
+		return fmt.Errorf("%w The sign-up record was kept. Run the same `witself account create` again to finish it", err)
+	}
+	defer unlock()
+	if lock == nil {
+		lock, err = signup.restoreLock()
+		if err != nil {
+			return err
+		}
+	}
 
 	// Require the credential handoff itself to be present and exact before
 	// writing either ordinary local file.
@@ -533,7 +555,7 @@ func SaveProvisionedAccountDurable(
 			return err
 		}
 		raw := []byte(operatorToken + "\n")
-		if err := publishPrivateProvisionFileNoReplace(tokenPath, raw); err != nil {
+		if _, err := publishPrivateProvisionFileNoReplace(tokenPath, raw, syncAccountProvisionJournalDirectory); err != nil {
 			clear(raw)
 			return err
 		}
@@ -578,6 +600,15 @@ type accountProvisionJournalLock struct {
 func acquireAccountProvisionJournalLock(
 	home, directory string,
 ) (*accountProvisionJournalLock, error) {
+	return openAccountProvisionJournalLock(home, directory, journalLockOptions{create: true})
+}
+
+type journalLockOptions struct {
+	create         bool
+	restoredRecord string
+}
+
+func openAccountProvisionJournalLock(home, directory string, opts journalLockOptions) (*accountProvisionJournalLock, error) {
 	if err := validateAccountProvisionJournalDirectories(home, directory); err != nil {
 		return nil, classifyAccountProvisionJournalDirectoryError(err)
 	}
@@ -592,7 +623,17 @@ func acquireAccountProvisionJournalLock(
 			_ = pins.close()
 		}
 	}()
-	file, created, err := openAccountProvisionPrivateFile(path, true)
+	// Refuse a malformed restored record before creating a lock. This
+	// preliminary read under directory pins cannot authorize a mutation.
+	// Callers read and match the record again after locking.
+	if opts.restoredRecord != "" {
+		record, err := readAccountProvisionJournalLocked(home, opts.restoredRecord)
+		clearAccountProvisionJournal(&record)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read sign-up journal %s: %w. Check that file before trying again", opts.restoredRecord, err)
+		}
+	}
+	file, created, err := openAccountProvisionPrivateFile(path, opts.create)
 	if err != nil {
 		if errors.Is(err, errLocalLockFileStorage) {
 			return nil, ErrAccountProvisionJournalStorage
@@ -618,7 +659,13 @@ func acquireAccountProvisionJournalLock(
 	if err := syncAccountProvisionLockPublication(file, directory, created); err != nil {
 		return nil, err
 	}
-	if err := lockLocalFile(file); err != nil {
+	if opts.restoredRecord != "" {
+		// Settings may already be locked. Never wait behind a sign-up
+		// that just recreated this lock and needs the settings.
+		if locked, err := tryLockLocalFile(file); err != nil || !locked {
+			return nil, ErrAccountProvisionJournalStorage
+		}
+	} else if err := lockLocalFile(file); err != nil {
 		return nil, ErrAccountProvisionJournalStorage
 	}
 	linked, linkErr = os.Lstat(path)
@@ -874,14 +921,6 @@ func accountProvisionJournalLocation(localName string) (home, path string, err e
 	return home, filepath.Join(home, "journal", "account-provision", localName+".json"), nil
 }
 
-func accountProvisionJournalDirectories(home, directory string) []string {
-	journal := filepath.Join(home, "journal")
-	if directory != filepath.Join(journal, "account-provision") {
-		return []string{directory}
-	}
-	return []string{home, journal, directory}
-}
-
 func validAccountProvisionJournal(record AccountProvisionJournal) bool {
 	if (record.SchemaVersion != accountProvisionJournalSchema && record.SchemaVersion != accountProvisionLegalJournalSchema) ||
 		!accountProvisionFingerprintPattern.MatchString(record.RequestFingerprint) ||
@@ -1060,11 +1099,11 @@ func readPrivateProvisionFile(path string, maximum int64) ([]byte, bool, error) 
 	return raw, true, nil
 }
 
-func publishPrivateProvisionFileNoReplace(path string, raw []byte) error {
+func publishPrivateProvisionFileNoReplace(path string, raw []byte, syncDirectory func(string) error) (os.FileInfo, error) {
 	directory := filepath.Dir(path)
 	file, err := createAccountProvisionPrivateTemp(directory, ".account-token-*.tmp")
 	if err != nil {
-		return ErrAccountProvisionJournalStorage
+		return nil, ErrAccountProvisionJournalStorage
 	}
 	temporaryPath := file.Name()
 	temporaryExists := true
@@ -1076,44 +1115,44 @@ func publishPrivateProvisionFileNoReplace(path string, raw []byte) error {
 		}
 	}()
 	if err := prepareAccountProvisionPrivateTemp(file); err != nil {
-		return ErrAccountProvisionJournalStorage
+		return nil, ErrAccountProvisionJournalStorage
 	}
 	info, err := file.Stat()
 	if err != nil || !privateRegularAccountProvisionJournalFile(info) {
-		return ErrAccountProvisionJournalUnsafe
+		return nil, ErrAccountProvisionJournalUnsafe
 	}
 	written, err := io.Copy(file, bytes.NewReader(raw))
 	if err != nil || written != int64(len(raw)) {
-		return ErrAccountProvisionJournalStorage
+		return nil, ErrAccountProvisionJournalStorage
 	}
 	if err := file.Sync(); err != nil {
-		return ErrAccountProvisionJournalStorage
+		return nil, ErrAccountProvisionJournalStorage
 	}
 	if err := file.Close(); err != nil {
-		return ErrAccountProvisionJournalStorage
+		return nil, ErrAccountProvisionJournalStorage
 	}
 	if err := os.Link(temporaryPath, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return ErrNameTaken
+			return nil, ErrNameTaken
 		}
-		return ErrAccountProvisionJournalStorage
+		return nil, ErrAccountProvisionJournalStorage
 	}
 	if err := removeAccountProvisionPrivateFile(temporaryPath, cleanupIdentity); err != nil {
-		return ErrAccountProvisionJournalStorage
+		return info, ErrAccountProvisionJournalStorage
 	}
 	temporaryExists = false
 	published, err := os.Lstat(path)
 	if err != nil || !os.SameFile(info, published) ||
 		!privateRegularAccountProvisionJournalFile(published) {
-		return ErrAccountProvisionJournalUnsafe
+		return info, ErrAccountProvisionJournalUnsafe
 	}
 	if err := validateAccountProvisionPrivatePath(path, info); err != nil {
-		return err
+		return info, err
 	}
-	if err := syncAccountProvisionJournalDirectory(directory); err != nil {
-		return ErrAccountProvisionJournalStorage
+	if err := syncDirectory(directory); err != nil {
+		return info, ErrAccountProvisionJournalStorage
 	}
-	return nil
+	return info, nil
 }
 
 func replaceProvisionConfig(home string, config *Config) error {

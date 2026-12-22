@@ -2,9 +2,11 @@ package local
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -57,7 +59,7 @@ func freeSignIn(home, name string) error {
 			return ErrAccountProvisionJournalStorage
 		}
 	}
-	files, err := agentTokenFiles(dir)
+	files, err := accountTokenFiles(home, name, nil)
 	if err != nil {
 		return ErrAccountProvisionJournalStorage
 	}
@@ -92,12 +94,14 @@ func saveLocalSignIn(name string, account Account, operatorToken, agentToken str
 		return err
 	}
 	defer lock.release()
+	defer lockConfig(false)()
 	if err := freeSignIn(home, name); err != nil {
 		return err
 	}
 	dir := filepath.Join(home, "tokens", "accounts", name)
 	agents := filepath.Join(dir, "realms", "default", "agents")
-	var created, published []string
+	var created []string
+	published := make(map[string]os.FileInfo, 2)
 	for path := agents; path != filepath.Dir(dir); path = filepath.Dir(path) {
 		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 			created = append(created, path)
@@ -108,13 +112,15 @@ func saveLocalSignIn(name string, account Account, operatorToken, agentToken str
 		if committed {
 			return
 		}
-		for _, path := range published {
-			if info, err := os.Lstat(path); err == nil {
-				_ = removeAccountProvisionPrivateFile(path, info)
+		for path, original := range published {
+			if info, err := os.Lstat(path); err == nil && os.SameFile(original, info) {
+				_ = removeAccountProvisionPrivateFile(path, original)
 			}
 		}
 		for _, path := range created {
-			_ = os.Remove(path)
+			if info, err := os.Lstat(path); err == nil && info.IsDir() {
+				_ = os.Remove(path)
+			}
 		}
 	}()
 	if err := ensurePrivateProvisionDirectory(home, agents); err != nil {
@@ -128,16 +134,23 @@ func saveLocalSignIn(name string, account Account, operatorToken, agentToken str
 			return ErrAccountProvisionJournalStorage
 		}
 		raw := []byte(file.value + "\n")
-		err := publishPrivateProvisionFileNoReplace(file.path, raw)
+		info, err := publishPrivateProvisionFileNoReplace(file.path, raw, func(dir string) error {
+			if err := step(file.stage + "-sync"); err != nil {
+				return err
+			}
+			return syncAccountProvisionJournalDirectory(dir)
+		})
 		clear(raw)
+		// Publication precedes validation and directory sync.
+		if info != nil {
+			published[file.path] = info
+		}
 		if err == nil {
 			err = step(file.stage + "-linked")
 		}
 		if errors.Is(err, ErrNameTaken) {
 			return err
 		}
-		// A directory sync can fail after publication.
-		published = append(published, file.path)
 		if err != nil {
 			return ErrAccountProvisionJournalStorage
 		}
@@ -145,14 +158,19 @@ func saveLocalSignIn(name string, account Account, operatorToken, agentToken str
 	if step("config") != nil {
 		return ErrAccountProvisionJournalStorage
 	}
-	// Other commands change the configuration without this lock. Read it only
-	// now, so that what they wrote while the tokens were saved is kept.
+	// The config lock is best effort. Recheck for changes during publication.
 	cfg, _, err := readProvisionConfig(home)
-	if err != nil {
-		return ErrAccountProvisionJournalStorage
+	if err != nil || validateRoutes(cfg) != nil {
+		return ErrAccountProvisionJournalInvalid
 	}
 	if _, bound := cfg.Accounts[name]; bound {
 		return ErrNameTaken
+	}
+	for path, original := range published {
+		info, err := os.Lstat(path)
+		if err != nil || !os.SameFile(original, info) {
+			return ErrAccountProvisionJournalStorage
+		}
 	}
 	cfg.Accounts[name] = account
 	if replaceProvisionConfig(home, cfg) != nil || step("renamed") != nil {
@@ -165,6 +183,15 @@ func saveLocalSignIn(name string, account Account, operatorToken, agentToken str
 	committed = true
 	return nil
 }
+
+// ErrTokenFolderUnsafe prevents deletion through an ambiguous token directory.
+var ErrTokenFolderUnsafe = errors.New("the token folder of this account contains a link or is shared with another account; nothing was deleted. If another account uses these files, first replace its link with a real copy of them, because this command deletes them. Remove any other link, then run the command again. Do not delete the files behind a link by hand")
+
+// ErrTokenFolderUnchecked means a possible neighbour could not be examined.
+var ErrTokenFolderUnchecked = errors.New("could not be checked; nothing was deleted")
+
+// os.CreateTemp inserts digits, and the private Windows files use rand.Text.
+var tokenTempName = regexp.MustCompile(`^\.account-token-([0-9]+|[A-Z2-7]{26})\.tmp$`)
 
 // tokenFiles records only known credential names and their real directories.
 // Remove directories in reverse order so unknown files keep their parents.
@@ -180,16 +207,34 @@ func realDirectory(path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return info.IsDir() && info.Mode()&os.ModeSymlink == 0, nil
+	return checkDirectoryMode(path, info.Mode())
 }
 
-func (files *tokenFiles) collect(dir string, agents bool) error {
+func checkDirectoryMode(path string, mode os.FileMode) (bool, error) {
+	if mode&os.ModeSymlink != 0 {
+		return false, ErrTokenFolderUnsafe
+	}
+	if mode.IsDir() {
+		return true, nil
+	}
+	// Windows junctions can have neither the directory nor the symlink bit.
+	target, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil || target.IsDir() {
+		return false, ErrTokenFolderUnsafe
+	}
+	return false, nil
+}
+
+func (files *tokenFiles) collectAgents(dir string) error {
 	ok, err := realDirectory(dir)
 	if err != nil || !ok {
 		return err
 	}
 	files.dirs = append(files.dirs, dir)
-	return files.list(dir, agents)
+	return files.list(dir, true)
 }
 
 func (files *tokenFiles) list(dir string, agents bool) error {
@@ -199,82 +244,228 @@ func (files *tokenFiles) list(dir string, agents bool) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() && (strings.HasPrefix(name, ".account-token-") || agents && strings.HasSuffix(name, ".token")) {
+		known := agents && strings.HasSuffix(name, ".token")
+		if strings.HasPrefix(name, ".account-token-") {
+			known = tokenTempName.MatchString(name)
+		}
+		if !entry.IsDir() && known {
 			files.paths = append(files.paths, filepath.Join(dir, name))
 		}
 	}
 	return nil
 }
 
-func agentTokenFiles(dir string) (tokenFiles, error) {
-	var files tokenFiles
+func scanAgentDirectories(dir string, files *tokenFiles) error {
 	realms := filepath.Join(dir, "realms")
 	ok, err := realDirectory(realms)
 	if err != nil {
-		return files, err
+		return err
 	}
 	if ok {
 		files.dirs = append(files.dirs, realms)
 		entries, err := os.ReadDir(realms)
 		if err != nil {
-			return files, err
+			return err
 		}
 		for _, entry := range entries {
 			realm := filepath.Join(realms, entry.Name())
 			ok, err := realDirectory(realm)
 			if err != nil {
-				return files, err
+				return err
 			}
 			if ok {
 				files.dirs = append(files.dirs, realm)
-				if err := files.collect(filepath.Join(realm, "agents"), true); err != nil {
-					return files, err
+				if err := files.collectAgents(filepath.Join(realm, "agents")); err != nil {
+					return err
 				}
 			}
 		}
 	}
-	err = files.collect(filepath.Join(dir, "agents"), true)
-	return files, err
+	return files.collectAgents(filepath.Join(dir, "agents"))
 }
 
-func accountTokenFiles(name string, includeOwner bool) (tokenFiles, error) {
-	var files tokenFiles
-	home, err := root()
-	if err != nil {
-		return files, err
+// Follow the paths a neighbour uses for reads, including any links below its
+// directory. Only readable file identities can establish a match.
+func sharesAccountTokens(dir string, planned []os.FileInfo, account bool) (bool, error) {
+	shared := func(path string) bool {
+		info, err := os.Stat(path)
+		if err != nil {
+			return false
+		}
+		for _, original := range planned {
+			if os.SameFile(original, info) {
+				return true
+			}
+		}
+		return false
 	}
+	if shared(dir+".token") || shared(filepath.Join(dir, "owner.token")) {
+		return true, nil
+	}
+	list := func(rel string) ([]os.DirEntry, error) {
+		path := filepath.Join(dir, rel)
+		entries, err := os.ReadDir(path)
+		if err != nil && account && !errors.Is(err, os.ErrNotExist) {
+			// A lookup by name can still reach a token when listing is
+			// denied. Keep the trailing dot to test search permission.
+			if _, searchErr := os.Stat(path + string(os.PathSeparator) + "."); searchErr == nil {
+				return nil, fmt.Errorf("token folder %q %w. Restore list permission on that folder (for example, chmod u+r on Unix), then try again", filepath.Join(filepath.Base(dir), rel), ErrTokenFolderUnchecked)
+			}
+		}
+		return entries, nil
+	}
+	realms, err := list("realms")
+	if err != nil {
+		return false, err
+	}
+	dirs := []string{"operators", "agents"}
+	for _, realm := range realms {
+		dirs = append(dirs, filepath.Join("realms", realm.Name(), "agents"))
+	}
+	for _, rel := range dirs {
+		entries, err := list(rel)
+		if err != nil {
+			return false, err
+		}
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".token") && shared(filepath.Join(dir, rel, entry.Name())) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// Include aliases and flat files for names no longer bound in config. The
+// value marks a valid or bound name whose searchable folders must be listed.
+func accountNeighbours(accounts string, cfg *Config) (map[string]bool, error) {
+	entries, err := os.ReadDir(accounts)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("tokens/accounts %w", ErrTokenFolderUnchecked)
+	}
+	names := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		names[entry.Name()] = ValidName(entry.Name())
+		// A flat file can have a nonstandard spelling. Never turn its
+		// stem into a reference to this directory or its parent.
+		if other, flat := strings.CutSuffix(entry.Name(), ".token"); flat && other != "." && filepath.IsLocal(other) {
+			names[other] = ValidName(other)
+		}
+	}
+	for other := range cfg.Accounts {
+		if _, present := names[other]; present || ValidName(other) {
+			names[other] = true
+		}
+	}
+	return names, nil
+}
+
+func checkAccountDirectory(accounts, name string, info os.FileInfo, names map[string]bool, paths []string) error {
+	var planned []os.FileInfo
+	for _, path := range paths {
+		if file, err := os.Stat(path); err == nil {
+			planned = append(planned, file)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("token file %q %w", filepath.Base(path), ErrTokenFolderUnchecked)
+		}
+	}
+	for other, account := range names {
+		if other == name {
+			continue
+		}
+		dir := filepath.Join(accounts, other)
+		if strings.EqualFold(other, name) {
+			own, ownErr := os.Lstat(filepath.Join(accounts, name))
+			entry, entryErr := os.Lstat(dir)
+			if ownErr == nil && entryErr == nil && os.SameFile(own, entry) {
+				continue
+			}
+			// With no directory, a differently cased flat file may itself
+			// be the selected file. Two distinct hard links would list both
+			// spellings, even though SameFile would also match them.
+			if _, exact := names[name+".token"]; !exact && errors.Is(entryErr, os.ErrNotExist) {
+				if _, err := os.Lstat(filepath.Join(accounts, name+".token")); err == nil {
+					continue
+				}
+			}
+		}
+		target, err := os.Stat(dir)
+		if err == nil && target.IsDir() && account {
+			// Looking up the entry itself need not require search permission
+			// inside it. Keep the trailing dot for that check.
+			_, err = os.Stat(dir + string(os.PathSeparator) + ".")
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("token folder entry %q %w", other, ErrTokenFolderUnchecked)
+		}
+		if err == nil && info != nil && os.SameFile(info, target) {
+			return fmt.Errorf("token folder entry %q: %w", other, ErrTokenFolderUnsafe)
+		}
+		if len(planned) != 0 {
+			shared, err := sharesAccountTokens(dir, planned, account)
+			if err != nil {
+				return err
+			}
+			if shared {
+				return fmt.Errorf("token folder entry %q: %w", other, ErrTokenFolderUnsafe)
+			}
+		}
+	}
+	return nil
+}
+
+// A non-nil configuration requests the complete deletion plan.
+func accountTokenFiles(home, name string, cfg *Config) (tokenFiles, error) {
+	var files tokenFiles
 	accounts := filepath.Join(home, "tokens", "accounts")
+	var neighbours map[string]bool
+	if cfg != nil {
+		var err error
+		neighbours, err = accountNeighbours(accounts, cfg)
+		if err != nil {
+			return files, err
+		}
+	}
 	dir := filepath.Join(accounts, name)
 	// The account's directory, or one above it, may be a link: every command
 	// uses the tokens through it. Links below it are not followed.
 	info, err := os.Stat(dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return files, err
-	}
-	if err == nil && info.IsDir() {
-		files, err = agentTokenFiles(dir)
-		if err != nil {
+	if err == nil && info.Mode().IsRegular() {
+		if entry, linkErr := os.Lstat(dir); linkErr == nil && entry.Mode().IsRegular() {
+			err := fmt.Errorf("%s is a file, not a directory", dir)
+			if cfg != nil {
+				return files, fmt.Errorf("%w; nothing was deleted", err)
+			}
 			return files, err
 		}
-		if includeOwner {
-			slices.Reverse(files.dirs)
-			if err := files.list(dir, false); err != nil {
-				return files, err
-			}
-		}
 	}
-	if includeOwner {
+	if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && !info.IsDir() {
+		return files, ErrTokenFolderUnsafe
+	}
+	if err == nil {
+		if err := scanAgentDirectories(dir, &files); err != nil {
+			return files, err
+		}
+		if err := files.list(dir, false); err != nil {
+			return files, err
+		}
+		slices.Reverse(files.dirs)
+	}
+	if cfg != nil {
 		files.paths = append(files.paths, filepath.Join(dir, "owner.token"), filepath.Join(accounts, name+".token"))
 		files.dirs = append(files.dirs, dir)
+		return files, checkAccountDirectory(accounts, name, info, neighbours, files.paths)
 	}
 	return files, nil
 }
 
 // AgentTokensLeft recognizes an interrupted save or deletion without a binding.
 func AgentTokensLeft(name string) bool {
-	if !ValidName(name) {
+	home, err := root()
+	if err != nil || !ValidName(name) {
 		return false
 	}
-	files, err := accountTokenFiles(name, false)
-	return err == nil && len(files.paths) != 0
+	files, err := accountTokenFiles(home, name, nil)
+	// Let Delete explain unsafe links even when no binding was published.
+	return errors.Is(err, ErrTokenFolderUnsafe) || err == nil && len(files.paths) != 0
 }

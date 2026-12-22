@@ -292,11 +292,22 @@ func writeWithRename(cfg *Config, rename func(string, string) error) error {
 	return rename(tmp.Name(), p)
 }
 
-// Available returns an error if the name is invalid or already taken.
-func Available(name string) error {
+func validateLocalName(name string) error {
 	if !namePattern.MatchString(name) {
 		return fmt.Errorf("invalid local account name %q (lowercase letters, digits, hyphens)", name)
 	}
+	return nil
+}
+
+// Available returns an error if the name is invalid or already taken.
+func Available(name string) error {
+	if err := validateLocalName(name); err != nil {
+		return err
+	}
+	return checkNameFree(name)
+}
+
+func checkNameFree(name string) error {
 	cfg, err := Load()
 	if err != nil {
 		return err
@@ -326,7 +337,11 @@ func Save(name string, acct Account, operatorToken string) error {
 			return err
 		}
 	}
-	if err := Available(name); err != nil {
+	if err := validateLocalName(name); err != nil {
+		return err
+	}
+	defer lockConfig(true)()
+	if err := checkNameFree(name); err != nil {
 		return err
 	}
 	tp, err := TokenPath(name)
@@ -352,6 +367,7 @@ func Save(name string, acct Account, operatorToken string) error {
 // The caller's requests take time, so it refuses a name that now has a local
 // route or binds another account: the stored token belongs to someone else.
 func RefreshHostedToken(name, accountID, operatorToken string) error {
+	defer lockConfig(false)()
 	cfg, err := Load()
 	if err != nil {
 		return err
@@ -384,6 +400,7 @@ func RefreshHostedToken(name, accountID, operatorToken string) error {
 // SetEmail updates an existing binding's contact email — the local mirror of
 // a server-side email change.
 func SetEmail(name, email string) error {
+	defer lockConfig(false)()
 	cfg, err := Load()
 	if err != nil {
 		return err
@@ -397,32 +414,93 @@ func SetEmail(name, email string) error {
 	return write(cfg)
 }
 
+// CheckDelete runs the local checks before an irreversible account close.
+// Delete checks again under the lock after the request.
+func CheckDelete(name string) error {
+	return deleteWithWrite(name, nil, nil)
+}
+
 // Delete drops the binding before removing agent and operator credentials.
 func Delete(name string) error {
+	return DeleteIf(name, nil)
+}
+
+// ErrBindingChanged means the current binding did not match the caller's check.
+var ErrBindingChanged = errors.New("local account binding changed")
+
+// ErrPartialDeletion means the settings were saved but token cleanup failed.
+var ErrPartialDeletion = errors.New("the binding was removed but token files may remain")
+
+// DeleteIf requires the observed binding to still exist and match under
+// the settings lock. Only a nil check allows unconditional cleanup.
+// The check must not acquire locks or modify the account.
+func DeleteIf(name string, same func(Account) bool) error {
+	return deleteWithWrite(name, func(current Account, bound bool) bool {
+		return same == nil || bound && same(current)
+	}, write)
+}
+
+// A nil writer stops at the first change. Never hold the lock across a request.
+func deleteWithWrite(name string, same func(Account, bool) bool, save func(*Config) error) error {
 	if !ValidName(name) {
 		return ErrAccountProvisionJournalInvalid
 	}
+	home, err := root()
+	if err != nil {
+		return err
+	}
+	unlock, err := requireConfigLock(true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	cfg, err := Load()
 	if err != nil {
 		return err
 	}
-	delete(cfg.Accounts, name)
-	if err := write(cfg); err != nil {
-		return err
-	}
-	files, err := accountTokenFiles(name, true)
-	if err != nil {
-		return err
-	}
-	for _, path := range files.paths {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+	for other := range cfg.Accounts {
+		if other != name && strings.EqualFold(name, other) {
+			return fmt.Errorf("the settings bind %q, which differs only in case from the requested name; nothing was deleted. When no witself command is running, forget or rename the other spelling first, then try again", other)
 		}
 	}
-	for _, dir := range files.dirs {
-		_ = os.Remove(dir)
+	if current, bound := cfg.Accounts[name]; same != nil && !same(current, bound) {
+		return ErrBindingChanged
+	}
+	files, err := accountTokenFiles(home, name, cfg)
+	if err != nil || save == nil {
+		return err
+	}
+	delete(cfg.Accounts, name)
+	if err := save(cfg); err != nil {
+		return err
 	}
 
+	// Token creation does not take the config lock. Pick up late publications
+	// without rechecking neighbours or losing the original operator paths.
+	late, err := accountTokenFiles(home, name, nil)
+	if errors.Is(err, ErrTokenFolderUnsafe) {
+		return fmt.Errorf("%w: the token folder contains a link", ErrPartialDeletion)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPartialDeletion, err)
+	}
+	var failures []error
+	tried := make(map[string]bool)
+	for _, path := range append(files.paths, late.paths...) {
+		if tried[path] {
+			continue
+		}
+		tried[path] = true
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			failures = append(failures, err)
+		}
+	}
+	for _, dir := range append(late.dirs, files.dirs...) {
+		_ = os.Remove(dir)
+	}
+	if err := errors.Join(failures...); err != nil {
+		return fmt.Errorf("%w: %w", ErrPartialDeletion, err)
+	}
 	return nil
 }
 
