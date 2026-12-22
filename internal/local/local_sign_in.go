@@ -11,9 +11,6 @@ import (
 	"github.com/witwave-ai/witself/internal/token"
 )
 
-// ValidName reports whether name is a local account selector.
-func ValidName(name string) bool { return namePattern.MatchString(name) }
-
 // LocalSignInFree checks the complete destination before installation. In
 // particular it must work without creating the CLI home or taking a lock.
 //

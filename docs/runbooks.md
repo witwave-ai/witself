@@ -322,7 +322,7 @@ witself account forget --account default --yes
 
 Operator tokens that you created with a name stay on the machine. If the account
 is still alive, revoke them before you forget the name, because revoking uses the
-binding: `witself token revoke --operator --name laptop --yes`.
+binding: `witself token revoke --account default --operator --name laptop --yes`.
 
 ## Suspend and resume an account
 

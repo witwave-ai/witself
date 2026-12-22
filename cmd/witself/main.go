@@ -1443,7 +1443,7 @@ func tokenCreate(args []string) int {
 			}
 			fmt.Fprintf(os.Stderr, "wrote operator token for %s to %s\n", res.OperatorID, dest)
 			if manage {
-				fmt.Fprintf(os.Stderr, "revoke it later by name: witself token revoke --operator --name %s --yes\n", *name)
+				fmt.Fprintf(os.Stderr, "revoke it later by name: witself token revoke --account %s --operator --name %s --yes\n", c.name, *name)
 			}
 			return 0
 		}
@@ -2908,7 +2908,7 @@ func accountForget(args []string) int {
 		return 1
 	}
 	if !*yes {
-		fmt.Fprintf(os.Stderr, "witself: forgetting %q removes this machine's binding, operator token and agent tokens only — it does NOT close the account server-side (that is `witself account close`).\n    Named operator tokens stay on this machine. For a live account, revoke them first with `witself token revoke --operator --name NAME --yes`.\n    Nothing has changed yet; re-run with --yes to confirm.\n", *account)
+		fmt.Fprintf(os.Stderr, "witself: forgetting %q removes this machine's binding, operator token and agent tokens only — it does NOT close the account server-side (that is `witself account close`).\n    Named operator tokens stay on this machine. For a live account, revoke them first with `witself token revoke --account %s --operator --name NAME --yes`.\n    Nothing has changed yet; re-run with --yes to confirm.\n", *account, *account)
 		return 2
 	}
 	if err := local.Delete(*account); err != nil {
