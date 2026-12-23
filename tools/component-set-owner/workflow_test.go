@@ -345,7 +345,7 @@ func TestPostAssemblyVerification(t *testing.T) {
 	f.buildCeremony()
 	f.advance(0, 2)
 	// Simulate a successful external call whose output was subsequently damaged.
-	p := programs{f.run, func() time.Time { return f.now }, func() []trust.PublicKey { return nil }, f.record}
+	p := programs{f.run, func() time.Time { return f.now }, func() ([]trust.PublicKey, error) { return nil, nil }, f.record}
 	p.run = func(ctx context.Context, dir, name string, args ...string) ([]byte, int) {
 		data, status := f.run(ctx, dir, name, args...)
 		if filepath.Base(name) == ceremony && status == 0 {

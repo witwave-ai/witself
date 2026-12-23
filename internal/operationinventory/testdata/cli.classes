@@ -276,6 +276,7 @@ local checkpoint repair-journal
 local install
 local register
 local remove
+local repair
 local start
 local status
 memory acceptance

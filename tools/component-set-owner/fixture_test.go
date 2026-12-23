@@ -211,7 +211,7 @@ func (f *fixture) record(path string) (*debug.BuildInfo, error) {
 }
 
 func (f *fixture) execute(args []string) (string, error) {
-	p := programs{f.run, func() time.Time { return f.now }, func() []trust.PublicKey { return f.roots }, f.record}
+	p := programs{f.run, func() time.Time { return f.now }, func() ([]trust.PublicKey, error) { return f.roots, nil }, f.record}
 	var out bytes.Buffer
 	err := p.execute(f.t.Context(), args, &out)
 	return out.String(), err

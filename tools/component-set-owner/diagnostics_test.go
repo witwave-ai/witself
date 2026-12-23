@@ -76,7 +76,7 @@ func TestCallerCauses(t *testing.T) {
 				} else {
 					g.dir = t.TempDir()
 				}
-				p := programs{g.run, func() time.Time { return g.now }, func() []trust.PublicKey { return nil }, g.record}
+				p := programs{g.run, func() time.Time { return g.now }, func() ([]trust.PublicKey, error) { return nil, nil }, g.record}
 				p.run = func(ctx context.Context, dir, program string, args ...string) ([]byte, int) {
 					if filepath.Base(program) == name && (name != "gh" || args[0] == "attestation") {
 						return nil, status

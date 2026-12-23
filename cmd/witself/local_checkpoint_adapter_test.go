@@ -310,12 +310,14 @@ const lcLocalEntry = `func localCmd(args []string) int {
 		return runLocalService("start", args[1:])
 	case "register":
 		return runLocalService("register", args[1:])
+	case "repair":
+		return runLocalCell(localRepairCommand, args[1:])
 	}
 	return localCheckpointNamespace(args)
 }`
 const lcNamespaceEntry = `func localCheckpointNamespace(args []string) int {
 	if len(args) == 0 || args[0] != "checkpoint" {
-		_, _ = io.WriteString(os.Stderr, "usage: witself local install|status|remove|start|register --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n")
+		_, _ = io.WriteString(os.Stderr, "usage: witself local install|status|remove|start|register|repair --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n")
 		return 2
 	}
 	if len(args) >= 2 && args[1] == "repair-journal" {
@@ -1024,7 +1026,7 @@ func TestLocalCheckpointDispatch(t *testing.T) {
 		if code != 2 || strings.Contains(stdout+stderr, root) || strings.Contains(stdout+stderr, lcSentinel) || !maps.Equal(before, lcaTree(t, filepath.Dir(root))) {
 			t.Fatal("a released spelling was not refused unchanged or echoed an argument")
 		}
-		if class == "" && (stdout != "" || stderr != "usage: witself local install|status|remove|start|register --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n") {
+		if class == "" && (stdout != "" || stderr != "usage: witself local install|status|remove|start|register|repair --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH\n") {
 			t.Fatal("the namespace usage line differs")
 		}
 		if class != "" {

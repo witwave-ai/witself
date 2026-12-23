@@ -11,11 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
 )
@@ -338,6 +340,81 @@ func TestStatusServiceHost(t *testing.T) {
 				if got, err := Status(ctx, root); err != nil || got != want {
 					t.Fatalf("the staged record alone gave %s ready=%t error=%v", got.State, got.Ready, err)
 				}
+			}
+		})
+	}
+}
+
+// A fault comes after busy and unfinished and before every other state.
+func TestStatusFaulted(t *testing.T) {
+	const revision = 4
+	for _, tc := range []struct {
+		name, state string
+		marked      bool
+		failures    int
+		recorded    uint64
+	}{
+		{"mark", "faulted", true, 0, 0},
+		{"failures", "faulted", false, 5, revision},
+		{"open_start", "faulted", true, 0, 0},
+		{"open_start_failures", "faulted", false, 5, revision},
+		{"live", "faulted", true, 0, 0},
+		{"four_failures", "stopped", false, 4, revision},
+		{"earlier_failures", "stopped", false, 5, revision - 1},
+		{"earlier_failures_start", "interrupted", false, 5, revision - 1},
+		{"six_failures", "stopped", false, 6, revision},
+		{"busy", "busy", true, 0, 0},
+		{"no_data", "unfinished", true, 0, 0},
+		{"open_install", "unfinished", true, 0, 0},
+		{"open_update", "unfinished", true, 0, 0},
+		{"retained", "unfinished", true, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := removeFixture(t)
+			removeServiceRecord(t, r.Root, "systemd-user")
+			var d localcell.ServiceDescriptor
+			path := filepath.Join(r.Root, removeDescriptor)
+			removeMust(t, json.Unmarshal(fixtureBytes(t, path), &d))
+			d.Faulted, d.RepairRevision = tc.marked, revision
+			removeJSON(t, r.Root, removeDescriptor, d)
+			if tc.failures != 0 {
+				at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+				removeJSON(t, r.Root, "service/supervisor.json", map[string]any{
+					"version": 1, "repair_revision": tc.recorded, "attempts": tc.failures, "next_start": at, "failures": slices.Repeat([]time.Time{at}, tc.failures),
+				})
+			}
+			if tc.name != "no_data" {
+				removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0o700))
+			}
+			switch tc.name {
+			case "open_start", "open_start_failures", "earlier_failures_start":
+				removeOpenOperation(t, r.Root, "start")
+			case "open_install":
+				removeOpenOperation(t, r.Root, "install")
+			case "open_update":
+				removeOpenOperation(t, r.Root, "update")
+			case "busy":
+				removeHeld(t, r.Root, ".owner.lock")
+			case "live":
+				start, _ := removeChildIdentity(t, os.Getpid())
+				for _, component := range []string{"server", "worker", "postgres", "postmaster"} {
+					removeProcess(t, r.Root, component, os.Getpid(), start)
+				}
+			case "retained":
+				var m localcell.Manifest
+				removeMust(t, json.Unmarshal(fixtureBytes(t, filepath.Join(r.Root, "manifest.json")), &m))
+				m.RemovalRetained = true
+				removeJSON(t, r.Root, "manifest.json", m)
+			}
+			parent := filepath.Dir(r.Root)
+			before := removeSnapshot(t, parent)
+			got, err := Status(t.Context(), r.Root)
+			if !maps.Equal(before, removeSnapshot(t, parent)) {
+				t.Fatal("status changed the root")
+			}
+			want := StatusResult{InstallationID: removeID, AccountID: "account", State: tc.state, Endpoint: "http://127.0.0.1:16002"}
+			if err != nil || got != want {
+				t.Fatalf("state = %s ready=%t error=%v, want %s", got.State, got.Ready, err, tc.state)
 			}
 		})
 	}

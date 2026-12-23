@@ -40,7 +40,7 @@ func localCellAdapter() localCellActions {
 			return localInstalled(r), nil
 		},
 		status: install.Status,
-		start:  install.Start, register: install.Register,
+		start:  install.Start, register: install.Register, repair: install.Repair,
 		save: func(_ context.Context, name string, account local.Account, operator, agent string) error {
 			return local.SaveLocalSignIn(name, account, operator, agent)
 		},

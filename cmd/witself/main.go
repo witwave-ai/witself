@@ -73,7 +73,7 @@ func localCellInvocation(args []string) bool {
 		return false
 	}
 	switch args[1] {
-	case "install", "status", "remove", "start", "register":
+	case "install", "status", "remove", "start", "register", "repair":
 		return true
 	}
 	return len(args) >= 3 && args[1] == "checkpoint" && args[2] == "repair-journal"
@@ -95,6 +95,8 @@ func localCmd(args []string) int {
 		return runLocalService("start", args[1:])
 	case "register":
 		return runLocalService("register", args[1:])
+	case "repair":
+		return runLocalCell(localRepairCommand, args[1:])
 	}
 	return localCheckpointNamespace(args)
 }
