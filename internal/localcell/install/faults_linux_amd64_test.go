@@ -183,12 +183,151 @@ func proofProcess(t *testing.T, binary, input, mode string) *exec.Cmd {
 	return cmd
 }
 
+const (
+	proofChildTimeout = 15 * time.Minute // Matches the child flag in proofProcess.
+	proofMarkerWait   = 30 * time.Second
+)
+
+type proofContender struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+
+	// Only the test and its cleanup callbacks access these fields.
+	state         *os.ProcessState
+	killAttempted bool
+}
+
+func (c *proofContender) observeWait() bool {
+	select {
+	case <-c.done:
+		c.state = c.cmd.ProcessState
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *proofContender) waitUntil(deadline time.Time) {
+	if c.observeWait() || !time.Now().Before(deadline) {
+		return
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-c.done:
+	case <-timer.C:
+	}
+	c.observeWait()
+}
+
+func (c *proofContender) stopAndWait(deadline time.Time) {
+	if c.observeWait() {
+		return
+	}
+	c.killAttempted = true
+	_ = c.cmd.Process.Kill() // Wait remains authoritative if natural exit races with Kill.
+	c.waitUntil(deadline)
+}
+
+type proofPair struct {
+	contenders      [2]*proofContender
+	cleanupDeadline time.Time
+}
+
+func (p *proofPair) cleanupLimit(t *testing.T) time.Time {
+	if p.cleanupDeadline.IsZero() {
+		p.cleanupDeadline = time.Now().Add(proofMarkerWait)
+		if outer, ok := t.Deadline(); ok && outer.Before(p.cleanupDeadline) {
+			p.cleanupDeadline = outer
+		}
+	}
+	return p.cleanupDeadline
+}
+
+func (p *proofPair) run(t *testing.T, prepare func(int) (*exec.Cmd, error)) error {
+	t.Helper()
+	deadline := time.Now().Add(proofChildTimeout)
+	if outer, ok := t.Deadline(); ok {
+		if reserve := outer.Add(-proofMarkerWait); reserve.Before(deadline) {
+			deadline = reserve
+		}
+	}
+	for i := range p.contenders {
+		if !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		cmd, err := prepare(i)
+		if err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		c := &proofContender{cmd: cmd, done: make(chan struct{})}
+		// The test context is canceled before t.Cleanup. Let the registered
+		// join own termination once Start has succeeded.
+		cmd.Cancel = nil
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		t.Cleanup(func() { c.stopAndWait(p.cleanupLimit(t)) })
+		p.contenders[i] = c
+		go func() {
+			_ = cmd.Wait()
+			close(c.done)
+		}()
+	}
+	var codes []int
+	for _, c := range p.contenders {
+		c.waitUntil(deadline)
+		if c.state == nil {
+			t.Fatal("proof contender wait did not establish terminal state")
+		}
+		codes = append(codes, c.state.ExitCode())
+	}
+	slices.Sort(codes)
+	if !slices.Equal(codes, []int{0, 42}) {
+		t.Fatalf("unexpected contender results %v", codes)
+	}
+	return nil
+}
+
+func makeProofFolder(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "lcs-")
+	removeMust(t, err)
+	return dir
+}
+
+func (p *proofPair) cleanFolder(t *testing.T, dir string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := p.removeFolder(dir); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func (p *proofPair) removeFolder(dir string) error {
+	for i, c := range p.contenders {
+		if c != nil && c.state == nil {
+			return fmt.Errorf("proof contender %d terminal state unresolved; retained proof folder %s", i+1, dir)
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return errors.New("could not remove the short temporary folder")
+	}
+	return nil
+}
+
 func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 	t.Helper()
 	binary := instrumentedBinary(t)
 	// Every root below, in this process and its children, has this parent. The
 	// caller already used TempDir, so a new TMPDIR would not shorten it.
-	dir := shortTempDir(t)
+	dir := makeProofFolder(t)
+	var pair proofPair
+	pair.cleanFolder(t, dir)
 	r.Root = filepath.Join(dir, "cell")
 	raw, err := json.Marshal(r)
 	if err != nil {
@@ -263,23 +402,16 @@ func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 	}
 	// Both processes complete preflight before either can create the root.
 	cleanupGeneration(t, r.Root)
-	var pair []*exec.Cmd
-	for _, mode := range []string{"left", "right"} {
-		cmd := proofProcess(t, binary, input, mode)
+	modes := []string{"left", "right"}
+	if err := pair.run(t, func(i int) (*exec.Cmd, error) {
+		cmd := proofProcess(t, binary, input, modes[i])
 		cmd.Stdout = os.Stdout
-		if cmd.Start() != nil {
-			t.Fatal("start contender")
+		return cmd, nil
+	}); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("proof contender work exhausted its time budget")
 		}
-		pair = append(pair, cmd)
-	}
-	var codes []int
-	for _, cmd := range pair {
-		_ = cmd.Wait()
-		codes = append(codes, cmd.ProcessState.ExitCode())
-	}
-	slices.Sort(codes)
-	if !slices.Equal(codes, []int{0, 42}) {
-		t.Fatalf("unexpected contender results %v", codes)
+		t.Fatal("start contender")
 	}
 	cell, err := localcell.New(localcell.Config{Root: r.Root})
 	if err != nil {
@@ -291,6 +423,174 @@ func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 	requireRefusal(t, got, err, AlreadyInstalled, "")
 	// Abruptly exit a different process during start of the installed winner.
 	interruptedStart(t, binary, input, r)
+}
+
+const (
+	proofJoinChildTest = "-test.run=^TestProofContenderJoinChild$"
+	proofJoinChildMode = "proof-contender-join-child"
+)
+
+func TestProofContenderJoin(t *testing.T) {
+	for _, name := range []string{"second_setup", "second_start"} {
+		t.Run(name, func(t *testing.T) {
+			testProofContenderEarlyJoin(t, name)
+		})
+	}
+	t.Run("ordinary", func(t *testing.T) {
+		pair, dir := proofJoinFixture(t)
+		t.Cleanup(func() {
+			for _, c := range pair.contenders {
+				if c == nil || c.state == nil || c.killAttempted {
+					t.Error("ordinary: contender cleanup did not observe an already completed wait without signaling")
+				}
+			}
+		})
+		outcomes := []int{0, 42}
+		if err := pair.run(t, func(i int) (*exec.Cmd, error) {
+			return proofJoinChild(t, dir, i, strconv.Itoa(outcomes[i])), nil
+		}); err != nil {
+			t.Fatal("ordinary: could not start the controlled pair")
+		}
+	})
+	t.Run("uncertain", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatalf("set uncertain proof directory permissions: %v", err)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 ||
+			info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+			t.Fatal("uncertain: expected an owned private directory")
+		}
+		pair := proofPair{contenders: [2]*proofContender{{done: make(chan struct{})}}}
+		retention := pair.removeFolder(dir)
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Fatal("uncertain: unproven contender folder was removed")
+		}
+		if retention == nil || !strings.Contains(retention.Error(), dir) {
+			t.Fatal("uncertain: retention diagnostic did not identify the folder")
+		}
+	})
+}
+
+func proofJoinFixture(t *testing.T) (*proofPair, string) {
+	t.Helper()
+	dir := makeProofFolder(t)
+	t.Cleanup(func() {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Error("proof join fixture was not removed after cleanup")
+		}
+	})
+	pair := new(proofPair)
+	pair.cleanFolder(t, dir)
+	return pair, dir
+}
+
+func testProofContenderEarlyJoin(t *testing.T, name string) {
+	t.Helper()
+	read, hold, err := os.Pipe()
+	removeMust(t, err)
+	t.Cleanup(func() {
+		_ = hold.Close()
+		_ = read.Close()
+	})
+
+	pair, dir := proofJoinFixture(t)
+	faultReached := false
+	t.Cleanup(func() {
+		first := pair.contenders[0]
+		if first == nil {
+			return
+		}
+		if faultReached {
+			if first.state == nil {
+				t.Errorf("%s: missing registered terminal join", name)
+			} else if !first.killAttempted || first.state.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Errorf("%s: held contender was not ended by registered cleanup", name)
+			}
+			if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+				t.Errorf("%s: fixture disappeared before the registered join could be checked", name)
+			}
+		}
+		// Keep the pipe held until after this fallback. Record the failed
+		// assertion above before observing or ending an unjoined child.
+		if first.state == nil {
+			first.stopAndWait(pair.cleanupLimit(t))
+		}
+	})
+
+	setupFailure := errors.New("injected second contender setup failure")
+	absent := filepath.Join(dir, "absent-executable")
+	var second *exec.Cmd
+	err = pair.run(t, func(i int) (*exec.Cmd, error) {
+		if i == 0 {
+			cmd := proofJoinChild(t, dir, i, "hold")
+			cmd.Stdin = read
+			return cmd, nil
+		}
+		if pair.contenders[0] == nil || pair.contenders[0].cmd.Process == nil {
+			t.Fatal("first contender did not start before second setup")
+		}
+		waitForMarker(t, filepath.Join(dir, "ready-0"))
+		if name == "second_setup" {
+			return nil, setupFailure
+		}
+		second = exec.CommandContext(t.Context(), absent)
+		return second, nil
+	})
+	switch name {
+	case "second_setup":
+		if !errors.Is(err, setupFailure) || second != nil {
+			t.Fatal("second_setup: injected setup failure was not observed before second start")
+		}
+	case "second_start":
+		var startErr *os.PathError
+		if second == nil || second.Process != nil || second.ProcessState != nil ||
+			!errors.As(err, &startErr) || startErr.Op != "fork/exec" ||
+			startErr.Path != absent || !errors.Is(startErr, syscall.ENOENT) {
+			t.Fatal("second_start: expected ENOENT from starting the absent executable")
+		}
+	}
+	if pair.contenders[1] != nil {
+		t.Fatal("failed second contender entered wait bookkeeping")
+	}
+	faultReached = true
+}
+
+func proofJoinChild(t *testing.T, dir string, index int, outcome string) *exec.Cmd {
+	t.Helper()
+	binary, err := os.Executable()
+	removeMust(t, err)
+	cmd := exec.CommandContext(t.Context(), binary, proofJoinChildTest,
+		"-test.timeout="+proofChildTimeout.String(), "--", proofJoinChildMode, dir, strconv.Itoa(index), outcome)
+	cmd.Env = []string{"WITSELF_HOME=" + t.TempDir(), "DSH_HOME=" + t.TempDir()}
+	return cmd
+}
+
+func TestProofContenderJoinChild(t *testing.T) {
+	args := os.Args
+	if len(args) != 8 || args[1] != proofJoinChildTest || args[3] != "--" || args[4] != proofJoinChildMode {
+		return
+	}
+	dir, indexArg, outcome := args[5], args[6], args[7]
+	index, err := strconv.Atoi(indexArg)
+	if err != nil || index < 0 || index > 1 {
+		t.Fatal("invalid proof contender index")
+	}
+	fixtureWrite(t, filepath.Join(dir, "ready-"+indexArg), nil)
+	if outcome == "hold" {
+		var b [1]byte
+		_, _ = os.Stdin.Read(b[:])
+		t.Fatal("held proof contender received input or lost its parent pipe")
+	}
+	code, err := strconv.Atoi(outcome)
+	if err != nil || code < 0 || code > 125 {
+		t.Fatal("invalid proof contender exit code")
+	}
+	waitForMarker(t, filepath.Join(dir, "ready-"+strconv.Itoa(1-index)))
+	if code != 0 {
+		os.Exit(code)
+	}
 }
 
 func runInstrumented(t *testing.T) {
@@ -631,7 +931,7 @@ func interruptedStart(t *testing.T, binary, input string, r Request) {
 
 func waitForMarker(t *testing.T, path string) {
 	t.Helper()
-	until := time.Now().Add(30 * time.Second)
+	until := time.Now().Add(proofMarkerWait)
 	for time.Now().Before(until) {
 		if _, err := os.Stat(path); err == nil {
 			return
