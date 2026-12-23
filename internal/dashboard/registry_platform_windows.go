@@ -13,6 +13,59 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func releaseRegistryInstance(ctx context.Context, entry RegistryEntry, remove func() error) (bool, error) {
+	matched, first := WithRegistryInstance(ctx, entry, remove)
+	if !matched || first == nil {
+		return matched, first
+	}
+	deadline := time.Now().Add(200 * time.Millisecond)
+	path, err := RegistryPath(entry.AgentID)
+	if err != nil || !registryRemoveSharingViolation(path, first) {
+		return true, first
+	}
+
+	// Give claim waits their own timer even if the caller's Done lags its
+	// deadline. WithDeadline defers to the parent for a strictly later time.
+	if caller, ok := ctx.Deadline(); ok && caller.Before(deadline) {
+		deadline = caller
+	}
+	retry, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	for time.Now().Before(deadline) {
+		select {
+		case <-retry.Done():
+		case <-time.After(min(10*time.Millisecond, time.Until(deadline))):
+		}
+		// The tick can win a tie or arrive before the deadline timer runs.
+		if retry.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
+		matched, err := WithRegistryInstance(retry, entry, func() error {
+			// Reacquiring the lock and rereading may consume the remainder.
+			if !time.Now().Before(deadline) {
+				return first
+			}
+			return remove()
+		})
+		if !matched && err != nil && err == retry.Err() {
+			break
+		}
+		if !matched || !registryRemoveSharingViolation(path, err) {
+			return matched, err
+		}
+	}
+	if ctx.Err() == context.Canceled {
+		return true, context.Canceled
+	}
+	return true, first
+}
+
+func registryRemoveSharingViolation(path string, err error) bool {
+	var pe *os.PathError
+	return errors.As(err, &pe) && pe.Op == "remove" && pe.Path == path &&
+		errors.Is(pe.Err, windows.ERROR_SHARING_VIOLATION)
+}
+
 // lockRegistryClaim takes a blocking exclusive byte-range lock. CreateFile
 // opens the final path component itself rather than following a reparse point,
 // and omitting FILE_SHARE_DELETE keeps that identity stable for the lifetime of

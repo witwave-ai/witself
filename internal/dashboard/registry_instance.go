@@ -85,8 +85,11 @@ func WithRegistryInstance(ctx context.Context, entry RegistryEntry, action func(
 
 // ReleaseRegistryInstance removes only this exact instance under the same
 // lock used by claims. Corrupt, unreadable and successor records survive.
+// On Windows a matched sharing conflict starts a bounded retry. Expiry
+// returns the first remove error. Explicit cancellation returns Canceled,
+// with a true match only if removal was already attempted.
 func ReleaseRegistryInstance(ctx context.Context, entry RegistryEntry) (bool, error) {
-	return WithRegistryInstance(ctx, entry, func() error { return RemoveRegistryEntry(entry.AgentID) })
+	return releaseRegistryInstance(ctx, entry, func() error { return RemoveRegistryEntry(entry.AgentID) })
 }
 
 // ClaimManagedRegistryEntry claims an empty slot without probing untrusted
