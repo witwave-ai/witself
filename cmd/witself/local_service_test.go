@@ -25,6 +25,21 @@ func TestLocalServiceAdapter(t *testing.T) {
 }
 
 func TestLocalServiceUsage(t *testing.T) {
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		// Pin the temporary parent before liSetup so a long outer path cannot
+		// exceed the Linux Unix socket path limit before the service refusal.
+		tmpParent, err := os.MkdirTemp("/tmp", "wls-")
+		if err != nil {
+			t.Fatalf("create short temporary parent: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(tmpParent); err != nil {
+				t.Errorf("remove short temporary parent: %v", err)
+			}
+		})
+		t.Setenv("TMPDIR", tmpParent)
+		t.Setenv("GOTMPDIR", "")
+	}
 	f := liSetup(t)
 	binary := filepath.Join(t.TempDir(), "witself.exe")
 	liMust(t, exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").Run())
