@@ -38,7 +38,7 @@ func shortTempDir(t *testing.T) string {
 // A finished installation has its database directory.
 func serviceFixture(t *testing.T) (RemoveRequest, *removeManager) {
 	t.Helper()
-	t.Setenv("TMPDIR", shortTempDir(t))
+	shortRootParent(t)
 	r, manager := removeFixture(t)
 	removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
 	return r, manager

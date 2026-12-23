@@ -43,6 +43,7 @@ func TestRemoveForegroundSignIn(t *testing.T) {
 }
 
 func TestRemoveOfflineChildReceipt(t *testing.T) {
+	shortRootParent(t)
 	cli := buildServiceBinary(t, "witself")
 	r, _ := serviceFixture(t)
 	removeLogin(t, r.Root)
