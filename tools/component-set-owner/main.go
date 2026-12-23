@@ -37,13 +37,13 @@ var (
 type programs struct {
 	run    func(context.Context, string, string, ...string) ([]byte, int)
 	clock  func() time.Time
-	roots  func() []trust.PublicKey
+	roots  func() ([]trust.PublicKey, error)
 	record func(string) (*debug.BuildInfo, error)
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	p := programs{outside, time.Now, trust.ProductionRoots, buildinfo.ReadFile}
+	p := programs{outside, time.Now, trust.CheckedProductionRoots, buildinfo.ReadFile}
 	err := p.execute(ctx, os.Args[1:], os.Stdout)
 	stop()
 	if err != nil {

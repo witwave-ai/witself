@@ -137,7 +137,12 @@ func (w *owner) loadInputs() error {
 	if a.root, err = public(filepath.Join(w.inputs, rootFile), "PUBLIC KEY"); err != nil {
 		return err
 	}
-	roots := w.roots()
+	roots, err := w.roots()
+	if err != nil {
+		// A refused embedded root is not an absent one: never fall back to
+		// the owner's file, and never repeat what the provider reported.
+		return fmt.Errorf("authority: the production root in this build is not valid; use a corrected build")
+	}
 	_, _ = fmt.Fprintln(w.out, "root key ID:", a.root.KeyID)
 	switch {
 	case len(roots) == 0:
