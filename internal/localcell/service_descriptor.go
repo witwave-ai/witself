@@ -169,6 +169,23 @@ func (c *Cell) readServiceDescriptorForOwner(ctx context.Context, owner string) 
 	return d, nil
 }
 
+// serviceNotConfigured is the one step that says no service is configured: the
+// service directory, or descriptor.json in a directory that passes the reader's
+// checks, is missing. The reader's own not-exist error can also mean a missing
+// manifest. Anything present or not inspectable is not absence.
+func (c *Cell) serviceNotConfigured() bool {
+	dir := c.path("service")
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	if !info.IsDir() || !privateOwnedDir(dir, info) {
+		return false
+	}
+	_, err = os.Lstat(c.path("service", "descriptor.json"))
+	return errors.Is(err, os.ErrNotExist)
+}
+
 // PrepareService publishes an opt-in descriptor and a private random control
 // secret. Repeated preparation must name the same immutable payload generation.
 func (c *Cell) PrepareService(ctx context.Context, d ServiceDescriptor) error {

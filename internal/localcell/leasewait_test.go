@@ -266,6 +266,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_foreground.go:(*Cell).acquireServiceLease":            "acquireServiceLeaseWithBoot",
 	"service_foreground.go:(*Cell).acquireServiceLeaseWithBoot":    "acquireServiceLeaseForPlatform",
 	"service_foreground.go:(*Cell).acquireServiceLeaseForPlatform": "openLockFile",
+	"service_foreground.go:(*Cell).ObserveServiceHost":             "retainServiceExitHost serviceDescriptor serviceHostExitIdentity",
 
 	"installer_principals.go:(*Cell).prepareSelectedHealthCredential": "healthStore serviceAPICredential",
 	"service_health.go:(*Cell).ServiceHealth":                         "healthPrincipal maintenanceFenceAllows own readManifest serviceAPICredential serviceDescriptor serviceLiveTree serviceLiveTree serviceStartFence",

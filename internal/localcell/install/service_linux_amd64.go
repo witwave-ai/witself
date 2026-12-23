@@ -49,7 +49,11 @@ type serviceCalls struct {
 
 func serviceDefaults() serviceCalls {
 	return serviceCalls{
-		status: Status, prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter,
+		// Registration confirms the host through the manager and control socket.
+		status: func(ctx context.Context, root string) (StatusResult, error) {
+			return installationStatus(ctx, root, false)
+		},
+		prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter,
 		control: (*localcell.Cell).Control, mainPID: unitPID, peer: socketPeer,
 		timeout: context.WithTimeout, exec: syscall.Exec, closeRange: unix.CloseRange,
 		pause: func(ctx context.Context, d time.Duration) {

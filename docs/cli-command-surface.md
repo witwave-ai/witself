@@ -6845,8 +6845,9 @@ Observe a Linux installation without changing it.
 | `--root` | Required absolute installation path. |
 
 Every observed state exits 0. The receipt includes `installation_id`, `state`,
-`ready` (both server and worker ready) and, when a manifest exists, `endpoint`.
-The first matching state wins.
+`ready` and, when a manifest exists, `endpoint`. `ready` means both server and
+worker are ready. If a service is configured, its recorded host must also be
+running. The first matching state wins.
 
 - `busy` means the cell is locked.
 - `unfinished` means a missing or incomplete manifest, retained removal,
@@ -6934,8 +6935,9 @@ itself with the service host. It keeps the same PID, process group and standard
 streams. It prints no success receipt. Press Ctrl-C to request a clean shutdown
 of the host and its children. A forced kill can leave children running. The
 next host reconciles the journal and stops surviving children before startup.
-After a forced kill, `status` keeps reporting `running` and ready for the
-previous server until the next host stops it. Before restarting, note the
+After a forced kill, `state` stays `running` while the children survive, but
+`ready` is false until a host runs again. Then `ready` can briefly be true for
+the previous server until the new host stops it. Before restarting, note the
 `pid` in `ROOT/run/server.json`; then wait until `status` shows `running`,
 after any `busy` period, with a different `pid`.
 

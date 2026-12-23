@@ -130,3 +130,50 @@ func (h *heldServiceLease) admit(ctx context.Context, d ServiceDescriptor) (*ope
 	// Run closes this empty handle. The caller owns the real lock.
 	return &operationLock{}, nil
 }
+
+// ServiceHostObservation is one observation of the installation's service host.
+// The zero value means not verified. Two equal values, neither of them zero,
+// found no service configured both times or the same live host both times.
+// It holds a process identity, so compare it and never print it.
+type ServiceHostObservation struct {
+	notConfigured bool
+	pid           int
+	start         string
+}
+
+// ObserveServiceHost reads whether a service is configured and, if so, whether
+// its recorded host is alive now. A live host matches the descriptor's
+// installation and owner, this boot, and the recorded PID and start identity.
+// It never waits for a host to end. Its record reads can wait: on Linux an
+// open of a leased file is repeated up to the lease-wait ceiling, and a
+// cancellation ends that wait and fails the read. Cancellation is also
+// checked at entry. A late cancellation can leave a nonzero observation, so
+// the caller checks the context after observing.
+//
+// This is a narrow read-only exception to reading the descriptor under the
+// operation lock. It takes no lock, so it also works while an operation or the
+// host holds one. That is safe because the records are replaced by rename, never
+// written in place, and records that disagree fail verification. The proof is
+// fresh only when the process is checked. The host can exit or be replaced right
+// after that, and it does not show which host started the children.
+func (c *Cell) ObserveServiceHost(ctx context.Context) ServiceHostObservation {
+	if ctx.Err() != nil {
+		return ServiceHostObservation{}
+	}
+	// Classify absence before the identity reader wraps a missing lease in the
+	// same error class. The reader must find something missing, and the presence
+	// step must find that it was the service and not the manifest.
+	if _, err := c.serviceDescriptor(ctx); err != nil {
+		return ServiceHostObservation{notConfigured: errors.Is(err, os.ErrNotExist) && c.serviceNotConfigured()}
+	}
+	_, lease, err := c.serviceHostExitIdentity(ctx)
+	if err != nil {
+		return ServiceHostObservation{}
+	}
+	host, err := c.retainServiceExitHost(ctx, lease)
+	if err != nil {
+		return ServiceHostObservation{}
+	}
+	host.close()
+	return ServiceHostObservation{pid: lease.PID, start: lease.StartIdentity}
+}
