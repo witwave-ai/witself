@@ -736,7 +736,8 @@ func journalUpdateStage(step string) int {
 // writer header and truncates through the same handle it parsed.
 // The opened handle must be the file readJournal measured: another file put at
 // the name since (during a lease wait, say) is refused, never truncated.
-func (c *Cell) discardJournalTail(ctx context.Context, progress journalProgress) error {
+// An optional result records a successful truncate even if the following sync fails.
+func (c *Cell) discardJournalTail(ctx context.Context, progress journalProgress, truncated ...*bool) error {
 	if !progress.tornTail {
 		return nil
 	}
@@ -751,6 +752,9 @@ func (c *Cell) discardJournalTail(ctx context.Context, progress journalProgress)
 	}
 	if err := f.Truncate(progress.durableBytes); err != nil {
 		return errors.New("cannot truncate torn local cell journal")
+	}
+	if len(truncated) != 0 {
+		*truncated[0] = true
 	}
 	if err := syncFile(f); err != nil {
 		return errors.New("cannot sync repaired local cell journal")

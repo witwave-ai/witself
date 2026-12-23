@@ -21,6 +21,10 @@ func (c *Cell) reconcileServiceBoot(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = lock.Close() }()
+	return c.reconcileServiceBootLocked(ctx)
+}
+
+func (c *Cell) reconcileServiceBootLocked(ctx context.Context) error {
 	boot, err := serviceBootID()
 	if err != nil {
 		return err

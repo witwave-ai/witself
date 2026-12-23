@@ -6,6 +6,7 @@ import (
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
+	"maps"
 	"sort"
 	"strings"
 	"testing"
@@ -50,10 +51,7 @@ d, err := c.serviceDescriptor(ctx)
 if err != nil { return err }
 ` + maintenanceReleasedAdmissionStatement + `
 d.Faulted, d.Revision, d.RepairRevision = false, d.Revision+1, d.RepairRevision+1`,
-	"reconcileServiceBoot": `lock, err := c.own(ctx, false)
-if err != nil { return err }
-defer func() { _ = lock.Close() }()
-boot, err := serviceBootID()
+	"reconcileServiceBootLocked": `boot, err := serviceBootID()
 if err != nil { return err }
 d, err := c.serviceDescriptor(ctx)
 if err != nil { return err }
@@ -88,25 +86,39 @@ return c.deleteCheckpointLocked(ctx, options)`,
 
 // maintenanceOwnerStatement is owner's admission (LC-LEASE-2C2).
 func maintenanceOwnerStatement(owner string) string {
-	return map[bool]string{true: maintenanceReleasedAdmissionStatement, false: maintenanceAdmissionStatement}[owner == "Checkpoint" || owner == "DeleteCheckpoint" || owner == "PrepareService" || owner == "RepairService" || owner == "serviceMaintenanceObservation" || owner == "reconcileServiceBoot" || owner == "ServiceHealth"]
+	return map[bool]string{true: maintenanceReleasedAdmissionStatement, false: maintenanceAdmissionStatement}[owner == "Checkpoint" || owner == "DeleteCheckpoint" || owner == "PrepareService" || owner == "RepairService" || owner == "serviceMaintenanceObservation" || owner == "reconcileServiceBootLocked" || owner == "ServiceHealth"]
 }
 
 var maintenanceServiceAdmissionFiles = map[string]string{
-	"PrepareService":       "service_descriptor.go",
-	"RepairService":        "service_descriptor.go",
-	"reconcileServiceBoot": "service_boot.go",
-	"Reinstall":            "reinstall.go",
-	"Checkpoint":           "checkpoint.go",
-	"DeleteCheckpoint":     "checkpoint.go",
+	"PrepareService":             "service_descriptor.go",
+	"RepairService":              "service_descriptor.go",
+	"reconcileServiceBootLocked": "service_boot.go",
+	"Reinstall":                  "reinstall.go",
+	"Checkpoint":                 "checkpoint.go",
+	"DeleteCheckpoint":           "checkpoint.go",
 }
 
 var maintenanceServiceAdmissionParameters = map[string]string{
-	"PrepareService":       "ctx context.Context, d ServiceDescriptor",
-	"RepairService":        "ctx context.Context",
-	"reconcileServiceBoot": "ctx context.Context",
-	"Reinstall":            "ctx context.Context, options ReinstallOptions",
-	"Checkpoint":           "ctx context.Context, options CheckpointOptions",
-	"DeleteCheckpoint":     "ctx context.Context, options DeleteCheckpointOptions",
+	"PrepareService":             "ctx context.Context, d ServiceDescriptor",
+	"RepairService":              "ctx context.Context",
+	"reconcileServiceBootLocked": "ctx context.Context",
+	"Reinstall":                  "ctx context.Context, options ReinstallOptions",
+	"Checkpoint":                 "ctx context.Context, options CheckpointOptions",
+	"DeleteCheckpoint":           "ctx context.Context, options DeleteCheckpointOptions",
+}
+
+const maintenanceBootWrapperDeclaration = `func (c *Cell) reconcileServiceBoot(ctx context.Context) error {
+	lock, err := c.own(ctx, false)
+	if err != nil { return err }
+	defer func() { _ = lock.Close() }()
+	return c.reconcileServiceBootLocked(ctx)
+}`
+
+func maintenanceBootWrapper(fn *ast.FuncDecl) bool {
+	bare := *fn
+	bare.Doc = nil
+	pin, err := admissionReadOnlyParse("service_boot.go", "package localcell\n"+maintenanceBootWrapperDeclaration)
+	return err == nil && admissionNodeText(&bare) == admissionNodeText(pin.Decls[0]) && maintenanceServiceContinuousHold(fn)
 }
 
 // Keep the old four-owner predicate and its independent counts unchanged.
@@ -132,7 +144,36 @@ func ordinaryMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
 	if fn.Name.Name == "drillMaintenanceAdmission" {
 		return drillMaintenanceAdmissionOwner(file, fn)
 	}
+	if fn.Name.Name == "repairMaintenanceAdmission" {
+		return repairMaintenanceAdmissionOwner(file, fn)
+	}
 	return maintenanceAdmissionOwner(file, fn)
+}
+
+// The fault repair's gate is one whole pinned declaration. The decision,
+// recovery and clearing write each read it under their owner pair.
+const repairMaintenanceAdmissionText = `func (c *Cell) repairMaintenanceAdmission() error {
+	if err := c.maintenanceFenceAllows(context.Background(), 0); err != nil {
+		return err
+	}
+	return nil
+}`
+
+var repairMaintenanceAdmissionCallers = map[string]int{
+	serviceRepairFile + ":decide": 1, serviceRepairFile + ":clearServiceFault": 1, serviceRepairFile + ":recover": 1,
+}
+
+func repairMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
+	if file != serviceRepairFile {
+		return "file"
+	}
+	bare := *fn
+	bare.Doc = nil
+	pin, err := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+repairMaintenanceAdmissionText, 0)
+	if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
+		return "declaration"
+	}
+	return ""
 }
 
 func drillMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
@@ -227,6 +268,7 @@ func maintenanceServiceContinuousHold(fn *ast.FuncDecl) bool {
 		return false
 	}
 	receiver := fn.Recv.List[0].Names[0]
+	inherited := fn.Name.Name == "reconcileServiceBootLocked"
 	var lockIdentifier *ast.Ident
 	for _, statement := range fn.Body.List {
 		assignment, ok := statement.(*ast.AssignStmt)
@@ -242,7 +284,7 @@ func maintenanceServiceContinuousHold(fn *ast.FuncDecl) bool {
 			}
 		}
 	}
-	if lockIdentifier == nil || lockIdentifier.Obj == nil {
+	if inherited && lockIdentifier != nil || !inherited && (lockIdentifier == nil || lockIdentifier.Obj == nil) {
 		return false
 	}
 	allowedReceiverReferences := map[*ast.Ident]bool{}
@@ -259,7 +301,7 @@ func maintenanceServiceContinuousHold(fn *ast.FuncDecl) bool {
 	ast.Inspect(fn.Body, func(node ast.Node) bool {
 		switch node := node.(type) {
 		case *ast.Ident:
-			if node.Obj == lockIdentifier.Obj {
+			if lockIdentifier != nil && node.Obj == lockIdentifier.Obj || inherited && node.Name == "lock" {
 				lockReferences++
 			}
 			if node.Name == receiver.Name && (node.Obj != receiver.Obj || !allowedReceiverReferences[node]) {
@@ -269,7 +311,7 @@ func maintenanceServiceContinuousHold(fn *ast.FuncDecl) bool {
 			if node.Sel.Name == "own" || node.Sel.Name == "ownExisting" {
 				ownCalls++
 			}
-			if identifier, ok := node.X.(*ast.Ident); ok && identifier.Obj == lockIdentifier.Obj && node.Sel.Name == "Close" {
+			if identifier, ok := node.X.(*ast.Ident); ok && lockIdentifier != nil && identifier.Obj == lockIdentifier.Obj && node.Sel.Name == "Close" {
 				closes++
 			}
 		case *ast.DeferStmt:
@@ -279,6 +321,9 @@ func maintenanceServiceContinuousHold(fn *ast.FuncDecl) bool {
 		}
 		return true
 	})
+	if inherited {
+		return ownCalls == 0 && lockReferences == 0 && closes == 0 && defers == 0 && goroutines == 0 && bindingOK
+	}
 	return ownCalls == 1 && lockReferences == 2 && closes == 1 && defers == 1 && goroutines == 0 && bindingOK
 }
 
@@ -338,6 +383,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 	failures = append(failures, maintenanceUnixAdapterAdmissionContract(sources)...)
 	totalReferences := 0
 	drillOwners, drillReferences := 0, 0
+	repairOwners, repairCallers := 0, map[string]int{}
 	drillFirstStatement := admissionStatements(`if err := c.drillMaintenanceAdmission(ctx); err != nil { return drillStartupRefusal(ctx, "source_intent") }`)[0]
 	drillCallerPinned := false
 	for name, source := range sources {
@@ -362,6 +408,18 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			return true
 		})
 		totalReferences += fileReferences
+		for _, declaration := range file.Decls {
+			caller := name + ":initializer"
+			if fn, ok := declaration.(*ast.FuncDecl); ok {
+				caller = name + ":" + fn.Name.Name
+			}
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "repairMaintenanceAdmission" {
+					repairCallers[caller]++
+				}
+				return true
+			})
+		}
 		expectedReferences := 0
 		switch name {
 		case "lifecycle.go":
@@ -376,7 +434,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			expectedReferences = 1
 		case "checkpoint.go":
 			expectedReferences = 2
-		case drillStartupAdmissionFile:
+		case drillStartupAdmissionFile, serviceRepairFile:
 			expectedReferences = 1
 		}
 		if fileReferences != expectedReferences {
@@ -390,6 +448,13 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			switch fn.Name.Name {
 			case "drillMaintenanceAdmission":
 				drillOwners++
+				if invariant := ordinaryMaintenanceAdmissionOwner(name, fn); invariant != "" {
+					failures = append(failures, fn.Name.Name+"_"+invariant)
+				} else if len(updateOrdinaryAdmissions(name, fn)) != 1 {
+					failures = append(failures, fn.Name.Name+"_literal_zero_direct_error_return")
+				}
+			case "repairMaintenanceAdmission":
+				repairOwners++
 				if invariant := ordinaryMaintenanceAdmissionOwner(name, fn); invariant != "" {
 					failures = append(failures, fn.Name.Name+"_"+invariant)
 				} else if len(updateOrdinaryAdmissions(name, fn)) != 1 {
@@ -425,7 +490,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			}
 		}
 	}
-	if totalReferences != 21 {
+	if totalReferences != 22 {
 		failures = append(failures, "global_count")
 	}
 	if drillOwners != 1 {
@@ -433,6 +498,12 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 	}
 	if drillReferences != 1 {
 		failures = append(failures, "drillMaintenanceAdmission_caller_count")
+	}
+	if repairOwners != 1 {
+		failures = append(failures, "repairMaintenanceAdmission_owner_count")
+	}
+	if !maps.Equal(repairCallers, repairMaintenanceAdmissionCallers) {
+		failures = append(failures, "repairMaintenanceAdmission_caller_count")
 	}
 	if !drillCallerPinned {
 		failures = append(failures, "drillSourceIntent_admission_position")
@@ -539,6 +610,26 @@ func TestDrillMaintenanceAdmissionContractFixtures(t *testing.T) {
 }
 
 func TestServiceMaintenanceAdmissionSourceContract(t *testing.T) {
+	for _, row := range []struct{ name, file, before, after, invariant string }{
+		{"RepairGateContext", serviceRepairFile, "c.maintenanceFenceAllows(context.Background(), 0)", "c.maintenanceFenceAllows(context.TODO(), 0)", "repairMaintenanceAdmission_declaration"},
+		{"RepairGateGeneration", serviceRepairFile, "c.maintenanceFenceAllows(context.Background(), 0)", "c.maintenanceFenceAllows(context.Background(), 1)", "repairMaintenanceAdmission_declaration"},
+		{"RepairGateDecision", serviceRepairFile, "	if c.repairMaintenanceAdmission() != nil {\n", "	if false {\n", "repairMaintenanceAdmission_caller_count"},
+		{"RepairGateClear", serviceRepairFile, " || c.repairMaintenanceAdmission() != nil ||\n", " ||\n", "repairMaintenanceAdmission_caller_count"},
+		{"RepairGateThirdCaller", serviceRepairFile, "func (r *faultRepair) reach(", "func (c *Cell) other() error { return c.repairMaintenanceAdmission() }\n\nfunc (r *faultRepair) reach(", "repairMaintenanceAdmission_caller_count"},
+		{"RepairGateDirectFence", serviceRepairFile, "func (r *faultRepair) reach(", "func (c *Cell) other() error { return c.maintenanceFenceAllows(context.Background(), 0) }\n\nfunc (r *faultRepair) reach(", serviceRepairFile + "_reference_count"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				input := admissionReadSources(t)
+				source := strings.ReplaceAll(input[row.file], "\r\n", "\n")
+				if strings.Count(source, row.before) != 1 {
+					t.Fatal("mutation did not identify one changed site")
+				}
+				input[row.file] = strings.ReplaceAll(strings.Replace(source, row.before, row.after, 1), "\n", ending)
+				serviceAdmissionRequireInvariant(t, maintenanceServiceAdmissionContract(input), row.invariant)
+			}
+		})
+	}
 	sources := admissionReadSources(t)
 	for _, ending := range []string{"LF", "CRLF"} {
 		t.Run(ending, func(t *testing.T) {
@@ -603,6 +694,10 @@ func serviceAdmissionMutations(owner string) []admissionSourceMutation {
 		}
 	}
 	ownIndex, manifestIndex := 0, 3
+	boot := owner == "reconcileServiceBootLocked"
+	if boot {
+		manifestIndex = 0
+	}
 	if owner == "PrepareService" {
 		ownIndex, manifestIndex = 2, 5
 	}
@@ -660,9 +755,22 @@ func serviceAdmissionMutations(owner string) []admissionSourceMutation {
 	if owner == "PrepareService" {
 		mutations = append(mutations, admissionSourceMutation{"MoveGateBeforeExistingDescriptorReturn", "position", moveGate(gateIndex - 2)})
 	}
+	preludeOffset := 0
+	if boot {
+		// The acquisition, error and deferred release remain in the wrapper.
+		// Their mutations, the lock-alias mutations and cross-boundary move
+		// are exercised on that declaration separately.
+		for index := len(mutations) - 1; index >= 0; index-- {
+			switch mutations[index].name {
+			case "MoveGateBeforeOwn", "DropDefer", "EarlyCloseThenReacquire", "AliasLock":
+				mutations = append(mutations[:index], mutations[index+1:]...)
+			}
+		}
+		preludeOffset = 3
+	}
 	for index := 0; index < gateIndex; index++ {
 		mutations = append(mutations, admissionSourceMutation{
-			fmt.Sprintf("DeleteEachPreludeStatement_%02d", index), "position",
+			fmt.Sprintf("DeleteEachPreludeStatement_%02d", index+preludeOffset), "position",
 			func(source string) string {
 				return serviceAdmissionEditAt(source, index, func(ast.Stmt) []ast.Stmt { return nil })
 			},
@@ -671,12 +779,94 @@ func serviceAdmissionMutations(owner string) []admissionSourceMutation {
 	return mutations
 }
 
+// The old hold mutations now operate on the exact wrapper. The gate move
+// changes the owning declaration and keeps both layers in the check.
+func serviceBootWrapperMutations(t *testing.T, sources map[string]string) {
+	t.Helper()
+	const file = "service_boot.go"
+	const wrapper = "reconcileServiceBoot"
+	const held = "reconcileServiceBootLocked"
+	source := sources[file]
+	if !maintenanceBootWrapper(serviceAdmissionFunction(t, file, source, wrapper)) {
+		t.Fatal("unchanged boot wrapper rejected")
+	}
+	t.Run(wrapper, func(t *testing.T) {
+		for _, mutation := range []struct {
+			name string
+			edit func(string) string
+		}{
+			{"DropDefer", func(s string) string {
+				return serviceAdmissionEditAt(s, 2, func(ast.Stmt) []ast.Stmt { return nil })
+			}},
+			{"EarlyCloseThenReacquire", func(s string) string {
+				return serviceAdmissionInsert(s, 3, "_ = lock.Close(); lock, err = c.own(context.Background(), false); if err != nil { return err }")
+			}},
+			{"AliasLock", func(s string) string { return serviceAdmissionInsert(s, 3, "otherLock := lock; _ = otherLock") }},
+			{"WrongHeldContext", func(s string) string {
+				return strings.Replace(s, "reconcileServiceBootLocked(ctx)", "reconcileServiceBootLocked(context.Background())", 1)
+			}},
+			{"MoveCallBeforeRelease", func(s string) string {
+				return admissionEditStatements(s, func(statements []ast.Stmt) []ast.Stmt {
+					statements[2], statements[3] = statements[3], statements[2]
+					return statements
+				})
+			}},
+			{"DeleteEachPreludeStatement_00", func(s string) string { return serviceAdmissionEditAt(s, 0, func(ast.Stmt) []ast.Stmt { return nil }) }},
+			{"DeleteEachPreludeStatement_01", func(s string) string { return serviceAdmissionEditAt(s, 1, func(ast.Stmt) []ast.Stmt { return nil }) }},
+			{"DeleteEachPreludeStatement_02", func(s string) string { return serviceAdmissionEditAt(s, 2, func(ast.Stmt) []ast.Stmt { return nil }) }},
+		} {
+			t.Run(mutation.name, func(t *testing.T) {
+				changed := admissionMutateFunction(t, source, wrapper, mutation.edit)
+				if changed == source {
+					t.Fatal("boot wrapper mutation did not change its named site")
+				}
+				for _, ending := range []string{"LF", "CRLF"} {
+					t.Run(ending, func(t *testing.T) {
+						input := serviceAdmissionClone(sources)
+						input[file] = strings.ReplaceAll(changed, "\r\n", "\n")
+						if ending == "CRLF" {
+							input[file] = strings.ReplaceAll(input[file], "\n", "\r\n")
+						}
+						serviceAdmissionRequireInvariant(t, maintenanceTransitionContract(input), held+"_caller_shape")
+					})
+				}
+			})
+		}
+		t.Run("MoveGateBeforeOwn", func(t *testing.T) {
+			gate := admissionIndent(admissionStatements(maintenanceOwnerStatement(held))[0])
+			without := admissionMutateFunction(t, source, held, func(s string) string { return strings.Replace(s, gate, "", 1) })
+			if without == source {
+				t.Fatal("the held admission was not moved")
+			}
+			changed := admissionMutateFunction(t, without, wrapper, func(s string) string {
+				return serviceAdmissionInsert(s, 0, maintenanceOwnerStatement(held))
+			})
+			if changed == without {
+				t.Fatal("the wrapper did not receive the admission")
+			}
+			for _, ending := range []string{"LF", "CRLF"} {
+				t.Run(ending, func(t *testing.T) {
+					input := serviceAdmissionClone(sources)
+					input[file] = strings.ReplaceAll(changed, "\r\n", "\n")
+					if ending == "CRLF" {
+						input[file] = strings.ReplaceAll(input[file], "\n", "\r\n")
+					}
+					failures := maintenanceServiceAdmissionContract(input)
+					serviceAdmissionRequireInvariant(t, failures, held+"_caller_shape")
+					serviceAdmissionRequireInvariant(t, failures, held+"_reference_count")
+				})
+			}
+		})
+	})
+}
+
 func TestServiceMaintenanceAdmissionSourceContractMutations(t *testing.T) {
 	sources := admissionReadSources(t)
 	if failures := maintenanceServiceAdmissionContract(sources); len(failures) != 0 {
 		t.Fatalf("unchanged control: %v", failures)
 	}
-	for _, owner := range []string{"PrepareService", "reconcileServiceBoot", "RepairService", "Reinstall", "Checkpoint", "DeleteCheckpoint"} {
+	serviceBootWrapperMutations(t, sources)
+	for _, owner := range []string{"PrepareService", "reconcileServiceBootLocked", "RepairService", "Reinstall", "Checkpoint", "DeleteCheckpoint"} {
 		filename := maintenanceServiceAdmissionFiles[owner]
 		original := admissionNodeText(serviceAdmissionFunction(t, filename, sources[filename], owner))
 		t.Run(owner, func(t *testing.T) {
@@ -741,6 +931,7 @@ func (c *Cell) readUpdateJournal() error { return nil }
 // rejection cannot conceal a weakened parameter, file, receiver or prefix pin.
 func TestServiceMaintenanceAdmissionGuardFixtures(t *testing.T) {
 	approved := serviceAdmissionApprovedOwners(t)
+	serviceBootWrapperMutations(t, admissionReadSources(t))
 	t.Run("EightExactAdmissions", func(t *testing.T) {
 		sources := admissionReadSources(t)
 		if failures := updateFoundationViolations(sources); len(failures) != 0 {
@@ -750,7 +941,7 @@ func TestServiceMaintenanceAdmissionGuardFixtures(t *testing.T) {
 			t.Fatalf("eight exact admission counts: %v", failures)
 		}
 	})
-	for _, owner := range []string{"PrepareService", "reconcileServiceBoot", "RepairService", "Reinstall", "Checkpoint", "DeleteCheckpoint"} {
+	for _, owner := range []string{"PrepareService", "reconcileServiceBootLocked", "RepairService", "Reinstall", "Checkpoint", "DeleteCheckpoint"} {
 		t.Run(owner, func(t *testing.T) {
 			original := approved[owner]
 			filename := maintenanceServiceAdmissionFiles[owner]
@@ -871,7 +1062,7 @@ func serviceAdmissionInventoryFixtures(t *testing.T, approved map[string]string)
 	if failures := maintenanceServiceAdmissionContract(control); len(failures) != 0 {
 		t.Fatalf("inventory unchanged control: %v", failures)
 	}
-	for _, owner := range []string{"PrepareService", "reconcileServiceBoot", "RepairService", "Reinstall", "Checkpoint", "DeleteCheckpoint"} {
+	for _, owner := range []string{"PrepareService", "reconcileServiceBootLocked", "RepairService", "Reinstall", "Checkpoint", "DeleteCheckpoint"} {
 		t.Run(owner+"_Inventory", func(t *testing.T) {
 			filename := maintenanceServiceAdmissionFiles[owner]
 			for _, fixture := range []struct {

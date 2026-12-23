@@ -6378,12 +6378,12 @@ stopped database (no live recorded component, no `pg/postmaster.pid`, a
 likewise refuses while a recorded component is live
 (`local_checkpoint_state_unsupported`).
 
-Without a verb, or with a verb other than `install`, `status`, `remove`, `start`, `register` or
-`checkpoint`, `witself local` exits 2 and writes the following usage line to
+Without a verb, or with a verb other than `install`, `status`, `remove`, `start`, `register`,
+`repair` or `checkpoint`, `witself local` exits 2 and writes the following usage line to
 standard error.
 
 ```text
-usage: witself local install|status|remove|start|register --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH
+usage: witself local install|status|remove|start|register|repair --root=ABSOLUTE_PATH, or witself local checkpoint create|inspect|delete|repair-journal --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH
 ```
 
 Every checkpoint call must carry `--checkpoint-mode=cold-v1`. Without it or
@@ -6769,7 +6769,7 @@ written, the command skips that location, because it cannot be opened. The
 separate sign-in checks still apply. Use a direct absolute path to keep all
 sign-in files in the same place.
 
-All five commands below `witself local` that manage installations require their
+All six commands below `witself local` that manage installations require their
 flags explicitly. Missing or empty flags, invalid syntax, relative paths,
 out-of-range durations and positional arguments exit 2 before reading the cell
 or sign-in. Help exits 0. Except when `start` hands control to the host, each parsed command writes one JSON line on
@@ -6854,6 +6854,12 @@ running. The first matching state wins.
   interrupted install or update, or a stopped cell whose database directory is
   gone. A removal that was cut off while it deleted the database can still show
   `stopped`.
+- `faulted` means that the service recorded a fault: it stopped the cell for good
+  and does not start it again by itself. The service record has the mark, or the
+  service host recorded five failures that no repair has cleared. The receipt then has a
+  `message` that names [`witself local repair`](#witself-local-repair), and
+  whether this platform has it. No other state has a message. A faulted cell
+  can still have live programs.
 - `interrupted` means another operation was interrupted.
 - `running` means PostgreSQL, server and worker are alive and match their records.
 - `stopped` means none are alive. A record from an earlier Linux boot counts as
@@ -6988,11 +6994,12 @@ user manager is restarting, retry `register` when it finishes.
   it again at once. A cold checkpoint needs the cell stopped.
 - `state_refused` means that the cell is in maintenance, or that it was stopped
   for good: after five failures within ten minutes, or when one of its programs
-  could not be stopped. Trying again does not help, and no command clears this
-  yet. Look for the cause in the host’s output (the
+  could not be stopped. Trying again does not help. Look for the cause in the host’s output (the
   terminal for `start`, the journal for `register`) and in the files below
-  `ROOT/logs`, if there are any. `witself local status` shows such a cell as
-  `stopped`, or as `interrupted` when the last start did not finish. Removing the installation deletes the database and the checkpoints.
+  `ROOT/logs`, if there are any. `witself local status` shows a cell that was
+  stopped for good as `faulted`. End its service host, then clear the fault with
+  [`witself local repair`](#witself-local-repair), which keeps the database and
+  the checkpoints. No repair ends maintenance. Removing the installation deletes the database and the checkpoints.
 - `service_conflict` can mean that the program or unit changed, the unit
   belongs to a different installation, or a systemd directory is unsafe.
 - With `manager_unavailable`, you can use `witself local start` in the
@@ -7141,6 +7148,109 @@ Check status before trying again. Additional messages are as follows.
 | `registration_failed` | Registration could not be confirmed. The unit may already exist. |
 | `registered_unhealthy` | The unit is registered, but its host did not become healthy. |
 | `status_unavailable` | The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in. |
+
+### `witself local repair`
+
+**Family status: implemented.**
+
+Run `witself local repair --root PATH` on Linux amd64 to clear the fault of an
+installed cell while no service host is running. The command settles an
+interrupted start or stop, stops the programs of this cell that still run, and
+then clears the fault. It starts nothing, deletes no user data, does not contact
+systemd and never changes the requested state. It does not remove the cause of
+the fault: find that first, or the cell can fault again.
+
+| Flag | Description |
+|---|---|
+| `--root` | Supply the absolute installation path exactly once. |
+
+Help exits 0 and usage errors exit 2. A parsed command returns one JSON line and
+exits 0 for `succeeded`, or 1 for `refused` (nothing was changed) and `failed`
+(something may have been changed). The members after `reason` are left out when
+they are empty or false.
+
+| Member | Value |
+|---|---|
+| `operation` | `repair` |
+| `outcome` | `succeeded`, `refused` or `failed` |
+| `reason` | One reason from the next table. |
+| `record` | With `state_unreadable`, the record: `service`, `supervisor`, `transition`, `journal`, `manifest`, `run`, `boot`, `host_lock`, `owner_lock` or `installation`. |
+| `installation_id` | The installation, once known. |
+| `desired_state` | The requested state in the last read, `running` or `stopped`. |
+| `journal_tail_discarded` | `true` if a last journal record that was cut off was discarded. |
+| `stale_boot_records_removed` | `true` if process records of an earlier boot were removed. |
+| `record_write_finished` | `true` if an interrupted write of the service record was finished. |
+| `message` | What to do next. |
+
+| Reason | Meaning |
+|---|---|
+| `repaired` | The fault is cleared. |
+| `none` | The service records had no fault when the command read them last, and the command did not clear one. The message reports any observed or possible effects. |
+| `host_running` | An authenticated service host answers the observation or defers it. A live host is never repaired. |
+| `busy` | A lock is held by another command or by a service host whose observation is silent or refused. |
+| `maintenance` | The cell is under maintenance. |
+| `operation_open` | The installation is incomplete, an operation did not finish, or ownership or the records changed. The message states the evidence for the refusal and whether earlier steps could have changed the cell. |
+| `record_write_pending` | A write of the service record was interrupted, and it is not the repair’s own. |
+| `state_unreadable` | The record named in `record` is missing, cannot be read, does not match this installation, or cannot be advanced. A later missing owner lock can follow earlier changes. |
+| `binaries_unavailable` | A program of this cell may still run, and the installed programs that would stop it could not be verified. |
+| `not_stopped` | With `refused`, the command was cancelled before it stopped anything. With `failed`, the fault is still recorded, unless the message says that it may be: the command was cancelled, or a process named in this cell’s records could not be proven stopped. |
+| `write_failed` | A record could not be written, and the fault may still be recorded. If the disk is full, free some space before running the command again. Run `witself local status`. |
+| `unsupported` | This platform has no service host. The receipt has no message. |
+
+**End the service host first.** A faulted host stays alive. Press Ctrl-C in the
+terminal of a foreground host, even if the cell has a recorded unit. For a host
+running under a registered service, run `systemctl --user stop` with the unit
+name from the message.
+If the host could not stop one of the cell’s programs, stopping the unit lets the
+service manager end that program. A forced end can leave the database to recover
+at its next start.
+
+**After the repair.** The requested state decides what the next login does. An
+enabled unit starts the service host at login; the host starts the cell only if
+`desired_state` is `running`.
+
+| Registration | `desired_state` | At the next login | Start the cell now |
+|---|---|---|---|
+| Recorded | `running` | An enabled unit starts the host and the cell. | `witself local register` |
+| Recorded | `stopped` | An enabled unit starts the host only. The cell stays stopped. | `witself local register` |
+| None | `running` or `stopped` | Nothing starts. | `witself local start` |
+
+Both commands request `running` themselves. The command reads only the record of
+the registration, not the service manager, so a recorded unit can still be
+disabled or gone. If that record cannot be read, the message names no command.
+
+**When a write was cut off.** Every answer that follows a change can report
+`record_write_finished`. It names that one step and does not say that a fault is
+gone. For `record_write_pending`, `witself local start` drops the cut write and
+sets the requested state to `stopped`, whatever the write asked for. It refuses
+if the service record says maintenance. What follows depends on the fault, and
+the message says which case applies:
+
+- With the mark in the service record, `start` then refuses with
+  `state_refused`. Run `repair` again. The requested state is now `stopped`.
+- With only the recorded failures, `start` then requests `running` and starts a
+  service host that only reports the fault. End it with Ctrl-C and run `repair`
+  again.
+- Without a fault, `start` then requests `running` and starts the cell in the
+  terminal.
+
+**After a failure, or `none` after a change.** By then the command may have added
+journal records, updated the last operation in `manifest.json`, recorded a
+database process it found, or stopped programs. The three change members report
+effects observed by this command. The message also describes what earlier steps
+may have changed. Read `none` and `operation_open` as reports of the command's
+observations. Run `witself local status` before running the same command again,
+which is safe. The database files stay as PostgreSQL left them. A process that
+does not match its record is never signalled.
+
+**When the command is cancelled.** Cancellation changes `write_failed`,
+`binaries_unavailable` and `operation_open` without proof of unfinished work to
+`not_stopped`. An incomplete installation or unfinished operation proved under
+ownership keeps `operation_open`. A completed repair stays `repaired`, and every
+other settled answer stands.
+
+**Checkpoints.** A cold checkpoint can be tried before the next start. It refuses
+unless PostgreSQL was shut down cleanly, which a repair cannot promise.
 
 ## First Implementation Slice
 

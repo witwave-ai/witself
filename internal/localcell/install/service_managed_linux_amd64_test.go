@@ -355,7 +355,8 @@ func (s *managedService) use(previous, value string) {
 	s.ids = rows
 }
 
-func (s *managedService) foreground() *exec.Cmd {
+// launched starts the foreground host in its own process group.
+func (s *managedService) launched() *exec.Cmd {
 	t := s.t
 	cmd := exec.Command(s.cli, "local", "start", "--root", s.root)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -368,6 +369,12 @@ func (s *managedService) foreground() *exec.Cmd {
 		}
 	})
 	removeMust(t, cmd.Start())
+	return cmd
+}
+
+func (s *managedService) foreground() *exec.Cmd {
+	t := s.t
+	cmd := s.launched()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	serviceWait(ctx, t, "authenticated foreground health", func() bool {
@@ -545,13 +552,7 @@ func (s *managedService) exercise() {
 	s.childrenLive(true)
 	s.use("registered-service", "repeat-service")
 	// The manager can stop the unit. It stays enabled, and register starts it.
-	show := unitShow(ctx, s.id, "LoadState")
-	if show == nil {
-		t.Fatal("no manager tool")
-	}
-	stop := exec.CommandContext(ctx, show.Path, "--user", "stop", filepath.Base(s.unit))
-	stop.Env = show.Env
-	removeMust(t, stop.Run())
+	s.manager(ctx, "stop")
 	if unitPID(ctx, s.id) != 0 {
 		t.Fatal("stopped unit still active")
 	}
@@ -566,6 +567,18 @@ func (s *managedService) exercise() {
 		t.Fatal("stopped host came back")
 	}
 	s.recordChildren(ctx)
+}
+
+// manager starts or stops the unit as the manager itself would.
+func (s *managedService) manager(ctx context.Context, verb string) {
+	s.t.Helper()
+	show := unitShow(ctx, s.id, "LoadState")
+	if show == nil {
+		s.t.Fatal("no manager tool")
+	}
+	cmd := exec.CommandContext(ctx, show.Path, "--user", verb, filepath.Base(s.unit))
+	cmd.Env = show.Env
+	removeMust(s.t, cmd.Run())
 }
 
 func (s *managedService) blocked() {
@@ -682,10 +695,12 @@ func (s *managedService) removeBeforeStart(account local.Account, got Result) {
 	}
 }
 
-func TestManagedService(t *testing.T) {
+// managedPreflight proves that this host can run a real service, or skips.
+func managedPreflight(t *testing.T) string {
+	t.Helper()
 	pg := os.Getenv("WITSELF_LOCALCELL_PGBIN")
 	if pg == "" {
-		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN TestManagedService: no PostgreSQL binaries")
+		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN "+t.Name()+": no PostgreSQL binaries")
 		t.Skip("no PostgreSQL binaries")
 	}
 	if !filepath.IsAbs(pg) {
@@ -714,7 +729,7 @@ func TestManagedService(t *testing.T) {
 		Payload: localcell.ServicePayload{Generation: generation, Host: filepath.Join(temp, "payload", generation, "service_host/service_host/witself-service-host"), Args: []string{}}}
 	plan, err := localcell.NewServiceAdapter().Plan(ctx, d)
 	if errors.Is(err, localcell.ErrServiceManagerUnavailable) && ctx.Err() == nil {
-		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN TestManagedService: no user manager")
+		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN "+t.Name()+": no user manager")
 		t.Skip("no user manager")
 	}
 	if err != nil || !plan.Observation.Available || plan.Observation.Registered || plan.RequiredPrivilege != "user" || !reflect.DeepEqual(plan.Spec, d) {
@@ -723,60 +738,73 @@ func TestManagedService(t *testing.T) {
 		}
 		t.Fatal("user manager preflight failed")
 	}
+	return pg
+}
+
+// managedInstallation installs one cell below a private root and saves its
+// sign-in. The cell is stopped and has no unit.
+func managedInstallation(t *testing.T, req Request, cli, rows, config string) (s *managedService, account local.Account, got Result) {
+	t.Helper()
+	home := t.TempDir()
+	removeMust(t, os.Chmod(home, 0700))
+	t.Setenv("WITSELF_HOME", home)
+	t.Setenv("DSH_HOME", t.TempDir())
+	root, err := os.MkdirTemp("", "lc-svc-")
+	removeMust(t, err)
+	t.Cleanup(func() {
+		if err := os.Remove(root); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error("root cleanup incomplete")
+		}
+	})
+	s = &managedService{t: t, root: root, cli: cli, rows: rows}
+	t.Cleanup(s.cleanup)
+	installReq := req
+	installReq.Root = root
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	got, err = Install(ctx, installReq)
+	if err != nil {
+		t.Fatal("managed installation failed")
+	}
+	s.id = got.InstallationID
+	label := "witself-cell-" + s.id + ".service"
+	s.unit = filepath.Join(config, "systemd/user", label)
+	s.link = filepath.Join(config, "systemd/user/default.target.wants", label)
+	managedAbsent(t, s.unit, s.link)
+	state := s.local(0, "status")
+	if state.State != "stopped" || state.Endpoint == "" {
+		t.Fatal("installation did not finish stopped")
+	}
+	account = local.Account{ID: got.AccountID, Route: &local.Route{Kind: "local", Endpoint: state.Endpoint}}
+	removeMust(t, local.SaveLocalSignIn("test", account, got.OperatorToken.Reveal(), got.AgentToken.Reveal()))
+	j, err := trust.InspectHandoff(ctx, root)
+	if err != nil || len(j.Generations) != 1 {
+		t.Fatal("activation not found")
+	}
+	for gen, record := range j.Generations {
+		if record.State != "activated" || record.Receipt == nil || record.Receipt.Generation != gen || len(record.Receipt.Args) != 0 {
+			t.Fatal("activation evidence missing")
+		}
+		s.activation = *record.Receipt
+		g, err := trust.LoadGeneration(root, gen)
+		removeMust(t, err)
+		cfg, err := configuration(root, g)
+		removeMust(t, err)
+		s.cell, err = localcell.New(cfg)
+		removeMust(t, err)
+	}
+	return s, account, got
+}
+
+func TestManagedService(t *testing.T) {
+	pg := managedPreflight(t)
 	cli, rows := buildServiceBinary(t, "witself"), buildServiceRows(t)
 	config, err := os.UserConfigDir()
 	removeMust(t, err)
 	req, _ := fixture(t, pg)
 	for _, name := range []string{"lifecycle", "immediate-exit"} {
 		t.Run(name, func(t *testing.T) {
-			home := t.TempDir()
-			removeMust(t, os.Chmod(home, 0700))
-			t.Setenv("WITSELF_HOME", home)
-			t.Setenv("DSH_HOME", t.TempDir())
-			root, err := os.MkdirTemp("", "lc-svc-")
-			removeMust(t, err)
-			t.Cleanup(func() {
-				if err := os.Remove(root); err != nil && !errors.Is(err, os.ErrNotExist) {
-					t.Error("root cleanup incomplete")
-				}
-			})
-			s := &managedService{t: t, root: root, cli: cli, rows: rows}
-			t.Cleanup(s.cleanup)
-			installReq := req
-			installReq.Root = root
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-			defer cancel()
-			got, err := Install(ctx, installReq)
-			if err != nil {
-				t.Fatal("managed installation failed")
-			}
-			s.id = got.InstallationID
-			label := "witself-cell-" + s.id + ".service"
-			s.unit = filepath.Join(config, "systemd/user", label)
-			s.link = filepath.Join(config, "systemd/user/default.target.wants", label)
-			managedAbsent(t, s.unit, s.link)
-			state := s.local(0, "status")
-			if state.State != "stopped" || state.Endpoint == "" {
-				t.Fatal("installation did not finish stopped")
-			}
-			account := local.Account{ID: got.AccountID, Route: &local.Route{Kind: "local", Endpoint: state.Endpoint}}
-			removeMust(t, local.SaveLocalSignIn("test", account, got.OperatorToken.Reveal(), got.AgentToken.Reveal()))
-			j, err := trust.InspectHandoff(ctx, root)
-			if err != nil || len(j.Generations) != 1 {
-				t.Fatal("activation not found")
-			}
-			for gen, record := range j.Generations {
-				if record.State != "activated" || record.Receipt == nil || record.Receipt.Generation != gen || len(record.Receipt.Args) != 0 {
-					t.Fatal("activation evidence missing")
-				}
-				s.activation = *record.Receipt
-				g, err := trust.LoadGeneration(root, gen)
-				removeMust(t, err)
-				cfg, err := configuration(root, g)
-				removeMust(t, err)
-				s.cell, err = localcell.New(cfg)
-				removeMust(t, err)
-			}
+			s, account, got := managedInstallation(t, req, cli, rows, config)
 			if name == "lifecycle" {
 				s.exercise()
 				if s.remove().SignIn != "cleared" {

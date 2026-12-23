@@ -108,18 +108,33 @@ func serviceBootPublicationContract(source string) bool {
 	if err != nil {
 		return false
 	}
-	found := 0
+	wrappers, bodies := 0, 0
 	for _, declaration := range file.Decls {
 		function, ok := declaration.(*ast.FuncDecl)
-		if !ok || function.Name.Name != "reconcileServiceBoot" || function.Body == nil {
+		if !ok {
 			continue
 		}
-		found++
-		body := function.Body.List
-		if len(body) < len(want) || serviceBootPublicationText(&ast.BlockStmt{List: body[len(body)-len(want):]}) != serviceBootPublicationText(&ast.BlockStmt{List: want}) {
-			return false
+		switch function.Name.Name {
+		case "reconcileServiceBoot":
+			wrappers++
+			if !maintenanceBootWrapper(function) {
+				return false
+			}
+		case "reconcileServiceBootLocked":
+			bodies++
+			if maintenanceServiceAdmissionOwner("service_boot.go", function) != "" {
+				return false
+			}
+			body := function.Body.List
+			admission := admissionStatements(maintenanceServiceAdmissionBoundaries[function.Name.Name])
+			if len(body) != len(admission)+len(want) ||
+				serviceBootPublicationText(&ast.BlockStmt{List: body[len(admission):]}) != serviceBootPublicationText(&ast.BlockStmt{List: want}) {
+				return false
+			}
+		default:
+			continue
 		}
-		// Nothing else in the function may retry or bypass the shared retry.
+		// Both layers reject a retry or bypass of the shared publication retry.
 		bypass := false
 		ast.Inspect(function.Body, func(node ast.Node) bool {
 			if identifier, ok := node.(*ast.Ident); ok {
@@ -134,7 +149,7 @@ func serviceBootPublicationContract(source string) bool {
 			return false
 		}
 	}
-	return found == 1
+	return wrappers == 1 && bodies == 1
 }
 
 func serviceBootPublicationText(node ast.Node) string {

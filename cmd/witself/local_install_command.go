@@ -22,6 +22,7 @@ import (
 
 type localCellActions struct {
 	start, register func(context.Context, string) (install.ServiceResult, error)
+	repair          func(context.Context, string) install.RepairResult
 	free            func(string) error
 	install         func(context.Context, install.Request) (localInstallResult, error)
 	status          func(context.Context, string) (install.StatusResult, error)
@@ -399,6 +400,9 @@ func localStatusCommand(ctx context.Context, args []string, a localCellActions, 
 	}
 	r.Outcome = "succeeded"
 	r.InstallationID, r.State, r.Ready, r.Endpoint = s.InstallationID, s.State, &s.Ready, s.Endpoint
+	if s.State == "faulted" {
+		r.Message = localFaultAdvice(install.RepairSupported)
+	}
 	return r.write(out)
 }
 
