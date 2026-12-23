@@ -213,6 +213,11 @@ func (m *launchdFixtureManager) command(ctx context.Context, binary string, args
 func launchdFixture(t *testing.T) (*launchdAgentAdapter, ServiceDescriptor, *launchdFixtureManager) {
 	t.Helper()
 	home := t.TempDir()
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(home, 0o700); err != nil {
+			t.Fatal("could not make simulated home private")
+		}
+	}
 	t.Setenv("WITSELF_HOME", home)
 	t.Setenv("DSH_HOME", home)
 	d := ServiceDescriptor{Version: 1, InstallationID: "fixture-install", UID: "1001", Root: filepath.Join(home, "cell's 日本 space"), Adapter: "launchd-agent", Scope: "user", Payload: ServicePayload{Generation: "generation-1", Host: filepath.Join(home, "host's 日本 space"), Args: []string{"run", "--root", filepath.Join(home, "cell's 日本 space")}}, Runtime: "local", DesiredState: "running"}
