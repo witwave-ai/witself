@@ -40,7 +40,7 @@ func TestTranscriptRedactionDocumentation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			section := dsrRunbookSection(t, tc.file, string(raw), tc.heading)
+			section := dsrRunbookSection(t, tc.file, strings.ReplaceAll(string(raw), "\r\n", "\n"), tc.heading)
 			normalized := strings.Join(strings.Fields(section), " ")
 			for _, fragment := range tc.fragments {
 				if !strings.Contains(normalized, fragment) {

@@ -16,7 +16,7 @@ func TestDataSubjectRunbookCommandsExist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	section := dsrRunbookSection(t, file, string(raw), "## Handle a data-subject request")
+	section := dsrRunbookSection(t, file, strings.ReplaceAll(string(raw), "\r\n", "\n"), "## Handle a data-subject request")
 	var commands []string
 	inShellFence := false
 	for _, line := range strings.Split(section, "\n") {
@@ -102,7 +102,7 @@ func TestDataSubjectRunbookCommandsExist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	securitySection := dsrRunbookSection(t, securityFile, string(securityRaw), "## Account email is the root of trust")
+	securitySection := dsrRunbookSection(t, securityFile, strings.ReplaceAll(string(securityRaw), "\r\n", "\n"), "## Account email is the root of trust")
 	// main.go:792-818 dispatches operator list; operatorDelete registers --yes
 	// and takes OPERATOR as a positional argument (main.go:903-915).
 	// tokenRevoke registers --token and --yes (main.go:1149-1164). Each command
