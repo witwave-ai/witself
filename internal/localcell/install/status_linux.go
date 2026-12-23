@@ -59,12 +59,24 @@ func installationStatus(ctx context.Context, root string, observeHost bool) (Sta
 		// the previous children, and this snapshot can change after the read.
 		ready = ready && before == after && after != (localcell.ServiceHostObservation{})
 	}
-	result := StatusResult{InstallationID: id, State: statusState(s), Ready: ready}
+	result := StatusResult{InstallationID: id, State: statusFault(cell, statusState(s)), Ready: ready}
 	if s.Manifest != nil {
 		result.AccountID = s.Manifest.AccountID
 		result.Endpoint = "http://127.0.0.1:" + strconv.Itoa(s.Manifest.Ports.ServerAPI)
 	}
 	return result, nil
+}
+
+// statusFault puts a fault before every state but the two that repair cannot
+// change. Status without a readable service record keeps its answer.
+func statusFault(cell *localcell.Cell, state string) string {
+	if state == "busy" || state == "unfinished" {
+		return state
+	}
+	if faulted, err := cell.ServiceFaulted(); err != nil || !faulted {
+		return state
+	}
+	return "faulted"
 }
 
 func statusState(s localcell.Status) string {

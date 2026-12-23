@@ -2,8 +2,13 @@ package localcell
 
 import (
 	"go/ast"
+	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -32,9 +37,39 @@ defer cancel()
 lock, err := c.own(context.Background(), false)
 if err != nil { return err }
 defer func() { _ = lock.Close() }()
-if fence {
- if err := c.setServiceDesiredStateLocked(context.Background(), "stopped"); err != nil && !errors.Is(err, os.ErrNotExist) { return err }
-}`,
+return c.stopWithServiceFenceLocked(ctx, fence)`,
+	"stopWithServiceFenceLocked": `	if fence {
+		if err := c.setServiceDesiredStateLocked(context.Background(), "stopped"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	m, err := readManifest(context.Background(), c.cfg.Root)
+	if err != nil {
+		return err
+	}
+	if err := c.verifyAll(context.Background()); err != nil {
+		return err
+	}
+	if err := c.layout(); err != nil {
+		return err
+	}
+	progress, err := c.readJournal(context.Background())
+	if err != nil {
+		return err
+	}
+	if progress.pending != nil && progress.pending.Operation == "update" {
+		if err := c.syncLifecycleJournalPrefix(context.Background(), progress); err != nil {
+			return err
+		}
+		return c.stopAll(ctx)
+	}
+	if err := c.begin(context.Background(), "stop"); err != nil {
+		return err
+	}
+	if err := c.step(context.Background(), "stop", "stop", func() error { return c.stopAll(ctx) }); err != nil {
+		return err
+	}
+	return c.finish(context.Background(), m, "stop")`,
 	"Remove": `ctx, cancel := c.serviceShutdownDeadline(ctx)
 defer cancel()
 if err := c.exitServiceHostForRemoval(ctx); err != nil { return err }
@@ -43,6 +78,272 @@ if err != nil { return err }
 defer func() { _ = lock.Close() }()
 ` + maintenanceAdmissionStatement + `
 if err := c.setServiceDesiredStateLocked(context.Background(), "stopped"); err != nil && !errors.Is(err, os.ErrNotExist) { return err }`,
+}
+
+// The fault repair adds one writer of the service record and one function that
+// retires a cut write. The hold-specific write paths are pinned whole.
+const serviceRepairFile = "service_repair_linux.go"
+
+var serviceRepairPins = map[string]string{
+	"repairedDescriptor": `func repairedDescriptor(d ServiceDescriptor) ServiceDescriptor {
+	d.Faulted, d.Revision, d.RepairRevision = false, d.Revision+1, d.RepairRevision+1
+	return d
+}`,
+	"retireServiceTransition": `func (c *Cell) retireServiceTransition() error {
+	if err := removePrivateFile(c.path("service", "transition.json")); err != nil {
+		return err
+	}
+	return syncDirectory(c.path("service"))
+}`,
+	"clearServiceFault": `func (c *Cell) clearServiceFault(host *lockfile.Guard, decided faultRecords) (faultRecords, faultRepairRefusal) {
+	lock, err := c.holdExistingLocks()
+	if errors.Is(err, os.ErrNotExist) {
+		return decided, faultRepairRefusal{reason: FaultStateUnreadable, record: "owner_lock"}
+	}
+	if err != nil {
+		return decided, faultRepairRefusal{reason: FaultOperationOpen}
+	}
+	defer func() { _ = lock.Close() }()
+	records, unreadable := c.readFaultRecords()
+	if records.faulted && records.changed(decided) {
+		return records, faultRepairRefusal{reason: FaultOperationOpen}
+	}
+	if records.changed(decided) && !records.faulted && unreadable == "transition" {
+		return records, faultRepairRefusal{reason: FaultNone}
+	}
+	if unreadable != "" {
+		return records, faultRepairRefusal{reason: FaultWriteFailed}
+	}
+	if !records.faulted {
+		return records, faultRepairRefusal{reason: FaultNone}
+	}
+	if host.Revalidate(context.Background()) != nil {
+		return records, faultRepairRefusal{reason: FaultOperationOpen}
+	}
+	m, progress, unreadable := c.readRepairState(records.descriptor)
+	if unreadable != "" {
+		return records, faultRepairRefusal{reason: FaultWriteFailed}
+	}
+	if faultRepairPendingOperation(progress) {
+		return records, faultRepairRefusal{reason: FaultOperationOpen, unfinished: true}
+	}
+	if records.descriptor.DesiredState == "maintenance" || c.repairMaintenanceAdmission() != nil ||
+		repairOperationOpen(m, progress) || progress.pending != nil || progress.tornTail {
+		return records, faultRepairRefusal{reason: FaultOperationOpen}
+	}
+	if !repairAdvances(*records.descriptor) {
+		return records, faultRepairRefusal{reason: FaultWriteFailed}
+	}
+	if records.transition != nil && (!decided.repairPending() || !records.repairPending()) {
+		return records, faultRepairRefusal{reason: FaultOperationOpen}
+	}
+	if c.proveStopped(context.Background()) != nil {
+		return records, faultRepairRefusal{reason: FaultNotStopped}
+	}
+	d := repairedDescriptor(*records.descriptor)
+	if c.writeServiceDescriptor(d) != nil {
+		records, _ = c.readFaultRecords() // it can fail on either side of the published record
+		return records, faultRepairRefusal{reason: FaultWriteFailed}
+	}
+	return records, faultRepairRefusal{reason: FaultRepaired}
+}`,
+	"recover": `func (r *faultRepair) recover(parent context.Context, host *lockfile.Guard) (faultRepairRefusal, error) {
+	c := r.stop
+	ctx, cancel := c.deadline(parent)
+	defer cancel()
+	return r.holdStep(host, func(progress journalProgress, journalErr error) error {
+		m, manifestErr := readManifest(context.Background(), c.cfg.Root)
+		if manifestErr != nil && !errors.Is(manifestErr, os.ErrNotExist) {
+			return manifestErr
+		}
+		if m != nil && m.PrincipalLayoutVersion != 0 {
+			selected, selectedCancel := context.WithTimeout(parent, c.readinessTimeout("server", m))
+			defer selectedCancel()
+			ctx = selected
+		}
+		if err := c.repairMaintenanceAdmission(); err != nil {
+			return err
+		}
+		if journalErr != nil {
+			return journalErr
+		}
+		if m != nil && m.Cleanup != nil && progress.pending != nil {
+			return errors.New("mismatched local cell journal operation")
+		}
+		if err := c.discardJournalTail(context.Background(), progress, &r.JournalTailDiscarded); err != nil {
+			return err
+		}
+		pending := progress.pending
+		if pending == nil {
+			return nil
+		}
+		// Recovery can act on a process before its first journal append.
+		if err := c.syncLifecycleJournalPrefix(context.Background(), progress); err != nil {
+			return err
+		}
+		if pending.Operation == "start" && pending.Step == "postgres" {
+			if err := c.recoverPostgresRecord(context.Background()); err != nil {
+				return err
+			}
+		}
+		if err := c.verifyAll(context.Background()); err != nil {
+			return err
+		}
+		if err := c.step(context.Background(), pending.Operation, "revert_stop", func() error { return c.stopAll(ctx) }); err != nil {
+			return err
+		}
+		if m != nil {
+			if progress.installComplete(m) {
+				m.Installed = true
+			}
+			m.LastOperation = "repair"
+			if err := writeAtomic(c.path("manifest.json"), m, nil); err != nil {
+				return err
+			}
+		}
+		return c.journal(context.Background(), pending.Operation, "operation", "done")
+	})
+}`,
+	"settle": `func (r *faultRepair) settle(ctx context.Context, host *lockfile.Guard) faultRepairRefusal {
+	c := r.cell
+	refusal, err := r.holdStep(host, func(journalProgress, error) error {
+		recorded := c.bootRecords()
+		err := c.reconcileServiceBootLocked(context.Background())
+		r.StaleBootRecordsRemoved = recorded != c.bootRecords()
+		r.StepsTaken, r.MayHaveChanged = true, true
+		return err
+	})
+	if refusal.reason != "" {
+		return refusal
+	}
+	if err != nil {
+		return r.unsettled(err)
+	}
+	r.reach("boot_settled")
+	refusal, err = r.recover(ctx, host)
+	if refusal.reason != "" {
+		return refusal
+	}
+	if err != nil {
+		return r.unsettled(err)
+	}
+	r.reach("repaired")
+	ctx, cancel := r.stop.serviceShutdownDeadline(ctx)
+	defer cancel()
+	refusal, err = r.holdStep(host, func(journalProgress, error) error {
+		// The ordinary stop body includes layout creation for its other callers.
+		// Fault repair requires that layout to exist under this owner hold.
+		for _, name := range []string{"spool", "run", "journal", "logs", "tmp", "home"} {
+			if err := privateDir(r.stop.path(name), false); err != nil {
+				return err
+			}
+		}
+		return r.stop.stopWithServiceFenceLocked(ctx, false)
+	})
+	if err != nil {
+		return r.unsettled(err)
+	}
+	return refusal
+}`,
+}
+
+// Every mention of the cut write's name, by declaration, with the call that
+// takes it. Only the first writer and the one retirement function remove it.
+var serviceTransitionMentions = map[string][]string{
+	"checkpoint.go:(*Cell).admitCheckpoint":                      {"os.Lstat"},
+	"drill_config_admission.go:(*Cell).drillSourceIntent":        {"drillSourceNameMatches"},
+	"reinstall.go:(*Cell).reinstallServiceFence":                 {"os.Lstat"},
+	"service_descriptor.go:(*Cell).commitServiceFault":           {"os.Lstat"},
+	"service_descriptor.go:(*Cell).serviceStartFence":            {"os.Lstat"},
+	"service_descriptor.go:(*Cell).setServiceDesiredStateLocked": {"os.Lstat"},
+	"service_descriptor.go:(*Cell).writeServiceDescriptor":       {"removePrivateFile", "writeAtomic"},
+	serviceRepairFile + ":(*Cell).readFaultRecords":              {"c.readFaultRecord"},
+	serviceRepairFile + ":(*Cell).retireServiceTransition":       {"removePrivateFile"},
+	serviceRepairFile + ":(*faultRepair).decide":                 {"os.Lstat"},
+}
+
+func serviceRepairPinned(fn *ast.FuncDecl) bool {
+	bare := *fn
+	bare.Doc = nil
+	file, err := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+serviceRepairPins[fn.Name.Name], 0)
+	return err == nil && len(file.Decls) == 1 && admissionNodeText(&bare) == admissionNodeText(file.Decls[0])
+}
+
+// serviceTransitionRetirementContract inventories every production mention of
+// transition.json, so a removal under a new name or in a new function fails
+// even where no removal primitive takes the literal.
+func serviceTransitionRetirementContract(sources map[string]string) []string {
+	var failures []string
+	mentions := map[string][]string{}
+	pinned := map[string]int{}
+	callers := map[string]int{}
+	for filename, source := range sources {
+		if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
+			continue
+		}
+		file, err := admissionReadOnlyParse(filename, strings.ReplaceAll(source, "\r\n", "\n"))
+		if err != nil {
+			failures = append(failures, filename+"_parse")
+			continue
+		}
+		for _, declaration := range file.Decls {
+			owner := filename + ":initializer"
+			if fn, ok := declaration.(*ast.FuncDecl); ok {
+				owner = filename + ":" + fn.Name.Name
+				if receiver := updateReceiverName(fn); receiver != "" {
+					owner = filename + ":(*" + receiver + ")." + fn.Name.Name
+				}
+				if _, pin := serviceRepairPins[fn.Name.Name]; pin {
+					pinned[fn.Name.Name]++
+					if filename != serviceRepairFile || !serviceRepairPinned(fn) {
+						failures = append(failures, fn.Name.Name+"_declaration")
+					}
+				}
+			}
+			var calls []*ast.CallExpr
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				switch node := node.(type) {
+				case *ast.CallExpr:
+					calls = append(calls, node)
+				case *ast.Ident:
+					if fn, ok := declaration.(*ast.FuncDecl); node.Name == "retireServiceTransition" && (!ok || node != fn.Name) {
+						callers[owner]++
+					}
+				case *ast.BasicLit:
+					value, err := strconv.Unquote(node.Value)
+					if node.Kind != token.STRING || err != nil || !strings.Contains(value, "transition.json") {
+						break
+					}
+					use := "other"
+					for _, call := range calls { // the innermost call that is not the path itself
+						if call.Pos() < node.Pos() && node.End() < call.End() && admissionNodeText(call.Fun) != "c.path" {
+							use = admissionNodeText(call.Fun)
+						}
+					}
+					mentions[owner] = append(mentions[owner], use)
+				}
+				return true
+			})
+		}
+	}
+	for owner, uses := range mentions {
+		sort.Strings(uses)
+		if strings.Join(uses, " ") != strings.Join(serviceTransitionMentions[owner], " ") {
+			failures = append(failures, "transition_retirement_site_inventory")
+		}
+	}
+	if len(mentions) != len(serviceTransitionMentions) {
+		failures = append(failures, "transition_retirement_site_inventory")
+	}
+	for name := range serviceRepairPins {
+		if pinned[name] != 1 {
+			failures = append(failures, name+"_owner_count")
+		}
+	}
+	if len(callers) != 1 || callers[serviceRepairFile+":(*faultRepair).decide"] != 1 {
+		failures = append(failures, "retireServiceTransition_caller_inventory")
+	}
+	return failures
 }
 
 func maintenanceTransitionSetterOwner(file string, fn *ast.FuncDecl) string {
@@ -118,9 +419,10 @@ func maintenanceTransitionCallerHold(fn *ast.FuncDecl) bool {
 		return false
 	}
 	parameters := map[string]string{
-		"SetServiceDesiredState": "ctx context.Context, state string",
-		"stopWithServiceFence":   "ctx context.Context, fence bool",
-		"Remove":                 "ctx context.Context, options RemoveOptions",
+		"SetServiceDesiredState":     "ctx context.Context, state string",
+		"stopWithServiceFence":       "ctx context.Context, fence bool",
+		"stopWithServiceFenceLocked": "ctx context.Context, fence bool",
+		"Remove":                     "ctx context.Context, options RemoveOptions",
 	}
 	if admissionNodeText(fn.Type) != "func("+parameters[fn.Name.Name]+") error" {
 		return false
@@ -133,6 +435,12 @@ func maintenanceTransitionCallerHold(fn *ast.FuncDecl) bool {
 		if admissionNodeText(fn.Body.List[index]) != statement {
 			return false
 		}
+	}
+	if fn.Name.Name == "stopWithServiceFenceLocked" {
+		return len(fn.Body.List) == len(statements) && maintenanceTransitionSetterInherits(fn)
+	}
+	if fn.Name.Name == "stopWithServiceFence" && len(fn.Body.List) != len(statements) {
+		return false
 	}
 	// The two lifecycle callers also defer cancellation. Its exact statement and
 	// position are pinned above; remove only that statement from this shallow
@@ -157,7 +465,7 @@ func maintenanceTransitionDirectReceiver(fn *ast.FuncDecl, expression ast.Expr, 
 // Count selections across all production files, including platform files and
 // package initializers. A method value is a reference but never an approved call.
 func maintenanceTransitionContract(sources map[string]string) []string {
-	var failures []string
+	failures := serviceTransitionRetirementContract(sources)
 	counts := map[string]int{}
 	ownerCounts := map[string]int{}
 	setterOwners := 0
@@ -213,7 +521,8 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 				return true
 			}
 			method := selector.Sel.Name
-			if method != "setServiceDesiredStateLocked" && method != "writeServiceDescriptor" && method != "setServiceFaulted" && method != "commitServiceFault" {
+			if method != "setServiceDesiredStateLocked" && method != "writeServiceDescriptor" && method != "setServiceFaulted" && method != "commitServiceFault" &&
+				method != "stopWithServiceFenceLocked" && method != "reconcileServiceBootLocked" {
 				return true
 			}
 			counts[method]++
@@ -233,6 +542,16 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 			}
 			call, direct := parents[selector].(*ast.CallExpr)
 			valid := direct && call.Fun == selector && !call.Ellipsis.IsValid() && owner != nil && !closure
+			if method == "stopWithServiceFenceLocked" || method == "reconcileServiceBootLocked" {
+				switch {
+				case filename == serviceRepairFile && owner != nil && owner.Name.Name == "settle":
+					valid = serviceRepairPinned(owner)
+				case method == "stopWithServiceFenceLocked":
+					valid = valid && filename == "lifecycle.go" && owner.Name.Name == "stopWithServiceFence" && maintenanceTransitionCallerHold(owner)
+				default:
+					valid = valid && filename == "service_boot.go" && owner.Name.Name == "reconcileServiceBoot" && maintenanceBootWrapper(owner)
+				}
+			}
 			if valid {
 				switch method {
 				case "setServiceDesiredStateLocked":
@@ -250,8 +569,9 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 						valid = ok && admissionNodeText(call.Args[0]) == "context.Background()" && argument.Kind == token.STRING && argument.Value == `"stopped"`
 					}
 				case "writeServiceDescriptor":
-					valid = filename == "service_descriptor.go" && len(call.Args) == 1 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") &&
-						(owner.Name.Name == "PrepareService" || owner.Name.Name == "setServiceDesiredStateLocked" || owner.Name.Name == "commitServiceFault" || owner.Name.Name == "RepairService")
+					valid = len(call.Args) == 1 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") &&
+						(filename == "service_descriptor.go" && (owner.Name.Name == "PrepareService" || owner.Name.Name == "setServiceDesiredStateLocked" || owner.Name.Name == "commitServiceFault" || owner.Name.Name == "RepairService") ||
+							filename == serviceRepairFile && owner.Name.Name == "clearServiceFault" && serviceRepairPinned(owner))
 				case "setServiceFaulted", "commitServiceFault":
 					if method == "commitServiceFault" && filename == "service_descriptor.go" {
 						// The generic writer passes its original argument through without a receipt.
@@ -291,16 +611,19 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 	if setterOwners != 1 {
 		failures = append(failures, "setServiceDesiredStateLocked_owner_count")
 	}
-	for method, expected := range map[string]int{"setServiceDesiredStateLocked": 3, "writeServiceDescriptor": 4, "setServiceFaulted": 1, "commitServiceFault": 2} {
+	for method, expected := range map[string]int{"setServiceDesiredStateLocked": 3, "writeServiceDescriptor": 5, "setServiceFaulted": 1, "commitServiceFault": 2,
+		"stopWithServiceFenceLocked": 2, "reconcileServiceBootLocked": 2} {
 		if counts[method] != expected {
 			failures = append(failures, method+"_caller_count")
 		}
 	}
 	for method, owners := range map[string][]string{
-		"setServiceDesiredStateLocked": {"service_descriptor.go:SetServiceDesiredState", "lifecycle.go:stopWithServiceFence", "lifecycle.go:Remove"},
-		"writeServiceDescriptor":       {"service_descriptor.go:PrepareService", "service_descriptor.go:setServiceDesiredStateLocked", "service_descriptor.go:commitServiceFault", "service_descriptor.go:RepairService"},
+		"setServiceDesiredStateLocked": {"service_descriptor.go:SetServiceDesiredState", "lifecycle.go:stopWithServiceFenceLocked", "lifecycle.go:Remove"},
+		"writeServiceDescriptor":       {"service_descriptor.go:PrepareService", "service_descriptor.go:setServiceDesiredStateLocked", "service_descriptor.go:commitServiceFault", "service_descriptor.go:RepairService", serviceRepairFile + ":clearServiceFault"},
 		"setServiceFaulted":            {"service_supervisor.go:fault"},
 		"commitServiceFault":           {"service_descriptor.go:setServiceFaulted", "service_shutdown_supervisor.go:commitShutdownFault"},
+		"stopWithServiceFenceLocked":   {"lifecycle.go:stopWithServiceFence", serviceRepairFile + ":settle"},
+		"reconcileServiceBootLocked":   {"service_boot.go:reconcileServiceBoot", serviceRepairFile + ":settle"},
 	} {
 		for _, owner := range owners {
 			if ownerCounts[method+":"+owner] != 1 {
@@ -352,7 +675,10 @@ func TestServiceMaintenanceTransitionContractFixtures(t *testing.T) {
 		{"W3WrongReceiver", "service_descriptor.go", setter, setter + "_signature", replace("(c *Cell)", "(other *Cell)")},
 		{"W3NamedResult", "service_descriptor.go", setter, setter + "_signature", replace(") error {", ") (result error) {")},
 		{"W3WrongParameter", "service_descriptor.go", setter, setter + "_signature", replace("state string)", "state interface{})")},
-		{"SetterVariableLifecycleCall", "lifecycle.go", "stopWithServiceFence", setter + "_caller_shape", replace(`setServiceDesiredStateLocked(context.Background(), "stopped")`, `setServiceDesiredStateLocked(ctx, state)`)},
+		{"SetterVariableLifecycleCall", "lifecycle.go", "stopWithServiceFenceLocked", setter + "_caller_shape", replace(`setServiceDesiredStateLocked(context.Background(), "stopped")`, `setServiceDesiredStateLocked(ctx, state)`)},
+		{"StopWrapperDropsDeadline", "lifecycle.go", "stopWithServiceFence", "stopWithServiceFenceLocked_caller_shape", replace("c.serviceShutdownDeadline(ctx)", "context.WithCancel(ctx)")},
+		{"StopWrapperEarlyRelease", "lifecycle.go", "stopWithServiceFence", "stopWithServiceFenceLocked_caller_shape", replace("defer func() {", "func() {")},
+		{"StopWrapperChangesFence", "lifecycle.go", "stopWithServiceFence", "stopWithServiceFenceLocked_caller_shape", replace("Locked(ctx, fence)", "Locked(ctx, false)")},
 		{"SetterVariableRemoveCall", "lifecycle.go", "Remove", setter + "_caller_shape", replace(`setServiceDesiredStateLocked(context.Background(), "stopped")`, `setServiceDesiredStateLocked(ctx, state)`)},
 		{"SetterCallerWrongReceiver", "service_descriptor.go", "SetServiceDesiredState", setter + "_caller_shape", replace("(c *Cell)", "(c *Other)")},
 		{"SetterCallerEarlyUnlock", "service_descriptor.go", "SetServiceDesiredState", setter + "_caller_shape", replace("return c.setServiceDesiredStateLocked(ctx, state)", "_ = lock.Close(); return c.setServiceDesiredStateLocked(ctx, state)")},
@@ -381,6 +707,9 @@ func TestServiceMaintenanceTransitionContractFixtures(t *testing.T) {
 		{"FaultVariable", "service_shutdown_supervisor.go", "commitShutdownFault", "commitServiceFault_caller_shape", replace("commitServiceFault(ctx, true,", "commitServiceFault(ctx, faulted,")},
 		{"FaultAlias", "service_supervisor.go", "fault", "setServiceFaulted_caller_shape", replace("err = s.cell.setServiceFaulted(commitCtx, true)", "fault := s.cell.setServiceFaulted; err = fault(commitCtx, true)")},
 		{"GenericFaultOverride", "service_descriptor.go", "setServiceFaulted", "commitServiceFault_caller_shape", replace("commitServiceFault(ctx, faulted, nil)", "commitServiceFault(ctx, false, nil)")},
+		{"RepairWriterProof", serviceRepairFile, "clearServiceFault", "writeServiceDescriptor_caller_shape", replace("c.proveStopped(context.Background()) != nil", "false")},
+		{"RepairWriterHost", serviceRepairFile, "clearServiceFault", "writeServiceDescriptor_caller_shape", replace("host.Revalidate(context.Background()) != nil", "false")},
+		{"RepairWriterDelta", serviceRepairFile, "repairedDescriptor", "repairedDescriptor_declaration", replace("return d", "d.DesiredState = \"stopped\"; return d")},
 		{"RefusalReceiptDropped", "service_shutdown_supervisor.go", "commitShutdownFault", "commitServiceFault_caller_shape", replace("&s.shutdownFaultCommit", "nil")},
 	}
 	for _, extra := range []struct{ name, file, text, invariant string }{
@@ -388,6 +717,8 @@ func TestServiceMaintenanceTransitionContractFixtures(t *testing.T) {
 		{"SetterMethodValue", "service_descriptor.go", `var setterAlias = (*Cell).setServiceDesiredStateLocked`, setter + "_caller_shape"},
 		{"SetterDuplicateOwner", "duplicate_windows.go", `func (c *Cell) setServiceDesiredStateLocked(ctx context.Context, state string) error { return nil }`, setter + "_owner_count"},
 		{"FifthWriterCaller", "service_descriptor.go", `func (c *Cell) fifthWriter(d ServiceDescriptor) error { return c.writeServiceDescriptor(d) }`, "writeServiceDescriptor_caller_count"},
+		{"RepairWriterCaller", serviceRepairFile, `func (c *Cell) secondRepairWriter(d ServiceDescriptor) error { return c.writeServiceDescriptor(d) }`, "writeServiceDescriptor_caller_count"},
+		{"RepairWriterAlias", serviceRepairFile, `var repairWriter = (*Cell).writeServiceDescriptor`, "writeServiceDescriptor_caller_shape"},
 		{"ThirdFaultCaller", "service_descriptor.go", `func (c *Cell) clearFault(ctx context.Context) error { return c.setServiceFaulted(ctx, false) }`, "setServiceFaulted_caller_count"},
 		{"ExtraFaultCommitCaller", "service_descriptor.go", `func (c *Cell) clearFault(ctx context.Context) error { return c.commitServiceFault(ctx, false, nil) }`, "commitServiceFault_caller_count"},
 		{"NinthGateDescriptor", "service_descriptor.go", `func (c *Cell) ninthGate() error { ` + maintenanceAdmissionStatement + `; return nil }`, "service_descriptor.go_reference_count"},
@@ -431,6 +762,67 @@ func TestServiceMaintenanceTransitionContractFixtures(t *testing.T) {
 }
 
 func TestServiceMaintenanceTransitionCallerInventoryFixtures(t *testing.T) {
+	t.Run("transition_retirement", func(t *testing.T) {
+		control := admissionReadSources(t)
+		for name, source := range control {
+			control[name] = strings.ReplaceAll(source, "\r\n", "\n")
+		}
+		if failures := serviceTransitionRetirementContract(control); len(failures) != 0 {
+			t.Fatalf("transition retirement inventory: %v", failures)
+		}
+		// The rest of the installed code may look at the name, never remove it.
+		var outside []string
+		for _, dir := range []string{"hostentry", "install", "lockfile", "trust", filepath.Join("..", "..", "cmd", "witself"), filepath.Join("..", "..", "cmd", "witself-service-host")} {
+			files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+			if err != nil || len(files) == 0 {
+				t.Fatal("cannot inventory the importing packages")
+			}
+			for _, name := range files {
+				if strings.HasSuffix(name, "_test.go") {
+					continue
+				}
+				data, err := os.ReadFile(name)
+				if err != nil {
+					t.Fatal("cannot read an importing package's source")
+				}
+				for line := range strings.SplitSeq(string(data), "\n") {
+					if strings.Contains(line, "transition.json") {
+						outside = append(outside, filepath.ToSlash(name)+": "+strings.TrimSpace(line))
+					}
+				}
+			}
+		}
+		if !slices.Equal(outside, []string{`hostentry/start_linux.go: _, err = os.Lstat(filepath.Join(root, "service", "transition.json"))`}) {
+			t.Fatal("another package names the cut service record write")
+		}
+		for _, row := range []struct{ name, file, text, invariant string }{
+			{"SecondCaller", serviceRepairFile, "func (c *Cell) retireAgain() error { return c.retireServiceTransition() }", "retireServiceTransition_caller_inventory"},
+			{"MethodValue", "service_boot.go", "var retireAgain = (*Cell).retireServiceTransition", "retireServiceTransition_caller_inventory"},
+			{"SecondRemoval", "service_boot.go", `func (c *Cell) retireAgain() error { return removePrivateFile(c.path("service", "transition.json")) }`, "transition_retirement_site_inventory"},
+			{"NamedRemoval", "service_boot.go", `const cutWrite = "transition.json"; func (c *Cell) retireAgain() error { return removePrivateFile(c.path("service", cutWrite)) }`, "transition_retirement_site_inventory"},
+			{"OtherPlatform", "service_boot_windows.go", `func (c *Cell) retireAgain() error { return os.Remove(c.path("service/transition.json")) }`, "transition_retirement_site_inventory"},
+			{"SecondOwner", "service_boot_windows.go", "func (c *Cell) retireServiceTransition() error { return nil }", "retireServiceTransition_owner_count"},
+			{"NoSync", serviceRepairFile, "", "retireServiceTransition_declaration"},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				for _, ending := range []string{"\n", "\r\n"} {
+					input := serviceAdmissionClone(control)
+					if row.text != "" {
+						input[row.file] += "\n" + row.text + "\n"
+					} else {
+						input[row.file] = admissionMutateFunction(t, input[row.file], "retireServiceTransition", func(source string) string {
+							return strings.Replace(source, `syncDirectory(c.path("service"))`, "nil", 1)
+						})
+					}
+					if input[row.file] == control[row.file] {
+						t.Fatal("fixture did not change its named site")
+					}
+					input[row.file] = strings.ReplaceAll(input[row.file], "\n", ending)
+					serviceAdmissionRequireInvariant(t, serviceTransitionRetirementContract(input), row.invariant)
+				}
+			})
+		}
+	})
 	for _, method := range []string{"setServiceDesiredStateLocked", "writeServiceDescriptor", "setServiceFaulted", "commitServiceFault"} {
 		t.Run(method, func(t *testing.T) {
 			input := admissionReadSources(t)
@@ -439,7 +831,7 @@ func TestServiceMaintenanceTransitionCallerInventoryFixtures(t *testing.T) {
 			}
 			switch method {
 			case "setServiceDesiredStateLocked":
-				input["lifecycle.go"] = admissionMutateFunction(t, input["lifecycle.go"], "stopWithServiceFence", func(source string) string {
+				input["lifecycle.go"] = admissionMutateFunction(t, input["lifecycle.go"], "stopWithServiceFenceLocked", func(source string) string {
 					return strings.Replace(source, `c.setServiceDesiredStateLocked(context.Background(), "stopped")`, "nil", 1)
 				})
 				input["lifecycle.go"] = admissionMutateFunction(t, input["lifecycle.go"], "Remove", func(source string) string {

@@ -182,7 +182,7 @@ var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).
 (*Cell).readServiceControlEndpointRecord (*Cell).readServiceControlEndpoint (*Cell).readServiceControlEndpointWithBoot (*Cell).serviceListenerDescriptor (*Cell).completeServiceLease
 (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeOwnedServiceControlEndpointBy
 (*Cell).validateHostExitEndpoint (*Cell).readHostExitEndpoint (*Cell).validateServiceControlEndpoint (*Cell).listenRunServiceControl (*Cell).listenServiceControl
-(*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).proveStopped (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
+(*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileServiceBootLocked (*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).proveStopped (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
 serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionForStep (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).cleanupPartial
 (*launchdAgentAdapter).ownedPlist (*launchdAgentAdapter).cleanupPartial
 (*Cell).serviceHostExitIdentity (*Cell).validateHostExitEnvelope (*Cell).newHostExitEnvelope (*Cell).serviceHostLeaseHeld (*Cell).retainServiceExitHost (*Cell).exitServiceHostForRemoval
@@ -286,7 +286,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"reinstall.go:(*Cell).startRetainedPostgres":   "bindServiceProcessBoot",
 	"service_boot.go:(*Cell).startServicePostgres": "bindServiceProcessBoot",
 
-	"service_boot.go:(*Cell).reconcileServiceBoot":                     "maintenanceFenceAllows own readJSON reconcileOldBoot serviceDescriptor",
+	"service_boot.go:(*Cell).reconcileServiceBoot":                     "own reconcileServiceBootLocked",
+	"service_boot.go:(*Cell).reconcileServiceBootLocked":               "maintenanceFenceAllows readJSON reconcileOldBoot serviceDescriptor",
 	"service_boot.go:(*Cell).reconcileOldBoot":                         "checkOldPostmaster postmaster readJSON",
 	"service_boot.go:(*Cell).checkOldPostmaster":                       "readRegular",
 	"service_boot.go:(*Cell).bindServiceProcessBoot":                   "bindServiceProcessBootWithReader",
@@ -308,6 +309,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_descriptor.go:(*Cell).setServiceDesiredStateLocked":       "maintenanceFenceAllows serviceDescriptor",
 	"service_descriptor.go:(*Cell).setServiceFaulted":                  "commitServiceFault",
 	"service_maintenance.go:(*Cell).serviceMaintenanceObservation":     "maintenanceFenceAllows own readServiceDescriptor",
+	"service_repair_linux.go:(*faultRepair).stopPrograms":              "checkOldPostmaster postmaster processState",
 	"service_shutdown_supervisor.go:(*supervisor).commitShutdownFault": "commitServiceFault",
 	"service_supervisor.go:(*Cell).Run":                                "acquireServiceLeaseWithBoot load serveServiceControlForPlatform serviceDescriptor",
 	"service_supervisor.go:(*supervisor).command":                      "serviceDescriptor",
@@ -354,12 +356,17 @@ var leaseWaitPlaceholders = map[string]int{"checkpoint_verify.go:(*Cell).verifyC
 	"installer_principals.go:(*Cell).verifyInstallerStartupCatalog": 1, "installer_principals.go:(*Cell).verifyRuntimePrincipalStart": 1,
 	"launch_unix.go:(*Cell).launchChild": 1, "lifecycle.go:(*Cell).Install": 8, "lifecycle.go:(*Cell).Remove": 13, "lifecycle.go:(*Cell).Repair": 12,
 	"lifecycle.go:(*Cell).Start": 17, "lifecycle.go:(*Cell).Status": 1,
-	"lifecycle.go:(*Cell).stopSelected": 4, "lifecycle.go:(*Cell).stopSelectedLegacy": 5, "lifecycle.go:(*Cell).stopWithServiceFence": 9,
+	"lifecycle.go:(*Cell).stopSelected": 4, "lifecycle.go:(*Cell).stopSelectedLegacy": 5, "lifecycle.go:(*Cell).stopWithServiceFence": 1, "lifecycle.go:(*Cell).stopWithServiceFenceLocked": 8,
 	"lock_contention.go:classifyOwnershipFailure":        1,
 	"port_recovery.go:(*Cell).waitReadyWithPortRecovery": 2, "postgres_unix.go:(*Cell).startPostgres": 3, "postgres_windows.go:(*Cell).pendingPostgresWithoutPID": 1,
 	"postgres_windows.go:(*Cell).pendingPostmasterPID": 1, "postgres_windows.go:(*Cell).startPostgres": 3,
 	"readiness.go:(*Cell).childReadinessExit": 1, "reinstall.go:(*Cell).Reinstall": 2, "reinstall.go:(*Cell).reinstallLocked": 6,
 	"service_task_host.go:(*Cell).ValidateTaskHost": 1, "service_descriptor.go:(*Cell).ServiceDescriptor": 1,
+	"service_repair.go:(*Cell).readSupervisorRecord": 1, "service_repair_linux.go:(*Cell).clearServiceFault": 1,
+	"service_repair_linux.go:(*Cell).holdExistingLocks": 1, "service_repair_linux.go:(*Cell).readFaultRecord": 1,
+	"service_repair_linux.go:(*Cell).readRepairState": 5, "service_repair_linux.go:(*Cell).repairMaintenanceAdmission": 1,
+	"service_repair_linux.go:(*faultRepair).holdStep": 1, "service_repair_linux.go:(*faultRepair).recover": 7,
+	"service_repair_linux.go:(*faultRepair).settle": 1, "service_repair_linux.go:(*faultRepair).unsettled": 1,
 	"service_shutdown_other.go:(*Cell).stopChildOutcome": 1, "service_shutdown_windows.go:(*Cell).stopChildOutcomeWithBudget": 1,
 	"service_shutdown_windows.go:waitShutdownReady": 1, "service_supervisor.go:(*Cell).Run": 1, "service_windows_task.go:(*windowsLogonTaskAdapter).Apply": 1,
 	"service_windows_task.go:(*windowsLogonTaskAdapter).Remove": 2, "service_windows_task.go:(*windowsLogonTaskAdapter).Start": 1,

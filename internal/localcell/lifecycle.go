@@ -492,6 +492,10 @@ func (c *Cell) stopWithServiceFence(ctx context.Context, fence bool) error {
 		return err
 	}
 	defer func() { _ = lock.Close() }()
+	return c.stopWithServiceFenceLocked(ctx, fence)
+}
+
+func (c *Cell) stopWithServiceFenceLocked(ctx context.Context, fence bool) error {
 	if fence {
 		if err := c.setServiceDesiredStateLocked(context.Background(), "stopped"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

@@ -164,6 +164,36 @@ func TestLocalInstallGuide(t *testing.T) {
 			"If another command on this installation is running or the user manager is restarting, retry `register` when it finishes.",
 			"With `manager_unavailable`, you can use `witself local start` in the foreground when the installation is free.",
 		}},
+		{"### `witself local status`", "### `witself local remove`", []string{
+			"`faulted` means that the service recorded a fault", "No other state has a message.",
+		}},
+		{"**When a launch is refused.**", "**Check the saved route after either launch.**", []string{
+			"stopped for good as `faulted`. End its service host, then clear the fault with [`witself local repair`](#witself-local-repair)",
+			"No repair ends maintenance.",
+		}},
+		{"### `witself local repair`", "## First Implementation Slice", []string{
+			"starts nothing, deletes no user data", "never changes the requested state",
+			"| `host_running` | An authenticated service host answers the observation or defers it. A live host is never repaired. |",
+			"| `busy` | A lock is held by another command or by a service host whose observation is silent or refused. |",
+			"Press Ctrl-C in the terminal of a foreground host, even if the cell has a recorded unit.",
+			"| Recorded | `running` | An enabled unit starts the host and the cell. | `witself local register` |",
+			"| Recorded | `stopped` | An enabled unit starts the host only. The cell stays stopped. | `witself local register` |",
+			"| None | `running` or `stopped` | Nothing starts. | `witself local start` |",
+			"sets the requested state to `stopped`, whatever the write asked for. It refuses if the service record says maintenance.",
+			"stopping the unit lets the service manager end that program",
+			"It refuses unless PostgreSQL was shut down cleanly",
+			"| `none` | The service records had no fault when the command read them last, and the command did not clear one. The message reports any observed or possible effects. |",
+			"| `operation_open` | The installation is incomplete, an operation did not finish, or ownership or the records changed. The message states the evidence for the refusal and whether earlier steps could have changed the cell. |",
+			"| `state_unreadable` | The record named in `record` is missing, cannot be read, does not match this installation, or cannot be advanced. A later missing owner lock can follow earlier changes. |",
+			"| `binaries_unavailable` | A program of this cell may still run, and the installed programs that would stop it could not be verified. |",
+			"| `not_stopped` | With `refused`, the command was cancelled before it stopped anything. With `failed`, the fault is still recorded, unless the message says that it may be: the command was cancelled, or a process named in this cell’s records could not be proven stopped. |",
+			"| `write_failed` | A record could not be written, and the fault may still be recorded. If the disk is full, free some space before running the command again. Run `witself local status`. |",
+			"| `desired_state` | The requested state in the last read, `running` or `stopped`. |",
+			"Read `none` and `operation_open` as reports of the command's observations. Run `witself local status` before running the same command again, which is safe.",
+			"The three change members report effects observed by this command. The message also describes what earlier steps may have changed.", "A process that does not match its record is never signalled.",
+			"Cancellation changes `write_failed`, `binaries_unavailable` and `operation_open` without proof of unfinished work to `not_stopped`. An incomplete installation or unfinished operation proved under ownership keeps `operation_open`. A completed repair stays `repaired`, and every other settled answer stands.",
+			"It names that one step and does not say that a fault is gone.",
+		}},
 		{"DeepSeek Harness discovers", "On macOS and Linux, a new installation", []string{
 			"Without dedicated hooks", "only when the recorded CLI is executable", "with dsh's bounded stderr message",
 			"With dedicated hooks, the composition check is always required", "missing or non-executable CLI is reported as unavailable",
@@ -176,6 +206,26 @@ func TestLocalInstallGuide(t *testing.T) {
 		for _, phrase := range tc.phrases {
 			if !strings.Contains(section, phrase) {
 				t.Errorf("guide missing %q", phrase)
+			}
+		}
+	}
+	repair := installGuide(t, "### `witself local repair`", "## First Implementation Slice")
+	for _, claim := range localRepairUnproven {
+		if strings.Contains(strings.ToLower(strings.Join(strings.Fields(repair), " ")), claim) {
+			t.Errorf("guide claims what a receipt cannot prove: %s", claim)
+		}
+	}
+	for _, reason := range localRepairReasons() {
+		start := "\n| `" + string(reason) + "` | "
+		_, row, _ := strings.Cut(repair, start)
+		row, _, _ = strings.Cut(strings.ToLower(row), "\n")
+		if strings.Count(repair, start) != 1 {
+			t.Errorf("guide has no single row for the repair reason %s", reason)
+		}
+		// Only a later read can say that a fault remains after these two.
+		for _, claim := range localRepairRemains {
+			if (reason == "none" || reason == "operation_open") && strings.Contains(row, claim) {
+				t.Errorf("guide claims a remaining fault for %s", reason)
 			}
 		}
 	}

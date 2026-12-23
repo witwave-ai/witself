@@ -512,6 +512,9 @@ var censusPackageReviews = []censusReviewedPackage{
 	{"github.com/witwave-ai/witself/internal/localcell", censusAll, []censusSourceReview{
 		{censusEvaluated, censusLocal | censusDeferred, "fixed_cause.go:10,18, files.go:20, drill_config_publish.go:16, drill_copy.go:19, service.go:70", "Constructs fixed error and matching data. Selected drill hooks store write and close function values for later fixtures and operations."},
 	}},
+	{"github.com/witwave-ai/witself/internal/localcell/lockfile", censusLinuxAMD64 | censusLinuxARM64, []censusSourceReview{
+		{censusEvaluated, censusLocal, "installation_path_unix.go:12, installation_record.go:17, lock.go:12,14,16, private_policy.go:46", "Creates six error sentinels. File and lock operations run only when called."},
+	}},
 	censusComputed("github.com/witwave-ai/witself/internal/placement", "policy.go:26", "Sets placement sentinels and policy data."),
 	censusComputed("github.com/witwave-ai/witself/internal/plans", "plans.go:289", "Sets plan rule inventories."),
 	censusComputed("github.com/witwave-ai/witself/internal/runtimeconfig", "config.go:41, shutdown.go:15, spool_unix.go:13, sync_status.go:20", "Sets configuration errors and status metadata. Runtime environment and spool operations are explicit calls."),
@@ -634,10 +637,10 @@ var censusInitializerReview = censusExpectation{
 	requiredTargets:    censusAll,
 	requiredRegistrars: censusRequiredRegistrars[:],
 	targets: []censusTargetReview{
-		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "67f8cb6b4ae13be65da62526"}}},
-		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "6a678c06142812d7d65b788a"}}},
-		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "83b6c9741d0d982d7fb72444"}}},
-		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "7c1b586e73dac920d2ff9199"}}},
+		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "dfae9235d0dc4a18bbb938a2"}}},
+		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "5d8d969c3a91f6ec14f6746f"}}},
+		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "93baf23b389c741dbdd7f2a9"}}},
+		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "49fabef03f014787ee29c7a4"}}},
 	},
 	packages:   censusPackageReviews,
 	registrars: censusRegistrarReviews,

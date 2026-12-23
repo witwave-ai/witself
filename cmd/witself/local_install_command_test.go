@@ -187,7 +187,7 @@ func TestLocalCellInvocation(t *testing.T) {
 		want bool
 	}{
 		{"", false}, {"local", false}, {"local install", true}, {"local install --bad", true}, {"local status --help", true},
-		{"local remove --root", true}, {"local checkpoint repair-journal", true}, {"local checkpoint inspect", false},
+		{"local remove --root", true}, {"local repair", true}, {"local checkpoint repair-journal", true}, {"local checkpoint inspect", false},
 		{"local checkpoint", false}, {"other install", false}, {"local other", false}, {"install", false},
 	} {
 		if localCellInvocation(strings.Fields(tc.args)) != tc.want {
@@ -420,7 +420,7 @@ func TestLocalInstallReasons(t *testing.T) {
 			}
 		})
 	}
-	for _, state := range []string{"stopped", "busy", "unfinished", "interrupted", "running", "partial"} {
+	for _, state := range []string{"stopped", "busy", "unfinished", "interrupted", "faulted", "running", "partial"} {
 		t.Run("status/"+state, func(t *testing.T) {
 			f := liSetup(t)
 			ready := state == "running"
@@ -435,7 +435,12 @@ func TestLocalInstallReasons(t *testing.T) {
 			if r.Ready == nil || *r.Ready != ready {
 				t.Fatal("readiness missing or wrong")
 			}
-			liExpect(t, r, localCellReceipt{Operation: "status", Outcome: "succeeded", Ready: r.Ready, State: state, InstallationID: liID, Endpoint: endpoint})
+			// Only a fault has advice. Every other state keeps its receipt.
+			want := localCellReceipt{Operation: "status", Outcome: "succeeded", Ready: r.Ready, State: state, InstallationID: liID, Endpoint: endpoint}
+			if state == "faulted" {
+				want.Message = localFaultAdvice(install.RepairSupported)
+			}
+			liExpect(t, r, want)
 		})
 	}
 }

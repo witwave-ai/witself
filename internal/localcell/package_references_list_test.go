@@ -79,7 +79,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateMkdir github.
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRemoveSameFile github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRemove github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRename
 (*Cell).appendUpdateJournalEntry (*Cell).copyCheckpoint (*Cell).deleteDrillLocked (*Cell).discardJournalTail (*Cell).discardOwnCheckpoint (*Cell).finishRemoval (*Cell).journal (*Cell).journalCause (*Cell).listenRunServiceControl (*Cell).listenServiceControl (*Cell).preparePostgresDirectory
 (*Cell).completeServiceLease (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).publishServiceLease removeServiceEndpointFile (*Cell).reconcileOldBoot (*Cell).removeCheckpointHeld (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeServiceControlEndpoint (*Cell).stopChildOutcomeWithBudget (*Cell).sweepPostgresPending (*Cell).unsealCheckpointHeld
-(*Cell).writePostgresConfig (*Cell).writeServiceDescriptor (*launchdAgentAdapter).inspectDirectories (*launchdAgentAdapter).removePlistIdentity (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit acquireLock createWindowsTaskRecord
+(*Cell).writePostgresConfig (*Cell).writeServiceDescriptor (*Cell).retireServiceTransition (*launchdAgentAdapter).inspectDirectories (*launchdAgentAdapter).removePlistIdentity (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit acquireLock createWindowsTaskRecord
 drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile writeAtomic writeAtomicBytes writeAtomicBytesOnce writeAtomicOnce
 (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader (*Cell).deleteCheckpointLocked (*Cell).inventoryCheckpoint (*Cell).launchChild (*Cell).launchWindows
 (*Cell).logFile (*Cell).startChild (*Cell).startChildContext (*Cell).startChildPrepared (*Cell).stopChildOutcome (*Cell).terminateChild (*Cell).updateStep
@@ -516,7 +516,7 @@ service_boot.go
 	(*Cell).bindServiceProcessBootWithReader readJSON writeAtomic
 	(*Cell).checkOldPostmaster openPostgresReader readRegular
 	(*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).postmaster readJSON removePrivateFile x2 syncDirectory x2
-	(*Cell).reconcileServiceBoot (*Cell).reconcileOldBoot readJSON writeAtomic
+	(*Cell).reconcileServiceBootLocked (*Cell).reconcileOldBoot readJSON writeAtomic
 	(*Cell).startServicePostgres (*Cell).bindServiceProcessBoot
 service_boot_darwin.go
 	import errors fmt golang.org/x/sys/unix
@@ -623,6 +623,21 @@ service_lease_publish.go
 	(leasePublishHooks).defaults writeAtomicOnce x3
 service_maintenance.go
 	import context errors slices
+service_repair.go
+	import context errors os
+	(*Cell).readSupervisorRecord readJSON
+service_repair_linux.go
+	import context errors github.com/witwave-ai/witself/internal/localcell/lockfile os reflect time
+	(*Cell).clearServiceFault (*Cell).writeServiceDescriptor
+	(*Cell).holdExistingLocks acquireLock
+	(*Cell).readFaultRecord readJSON
+	(*Cell).readFaultRecords privateDir
+	(*Cell).readRepairState (*Cell).postmaster privateDir readJSON x2
+	(*Cell).retireServiceTransition removePrivateFile syncDirectory
+	(*faultRepair).decide (*Cell).retireServiceTransition
+	(*faultRepair).recover (*Cell).discardJournalTail (*Cell).journal writeAtomic
+	(*faultRepair).settle privateDir
+	(*faultRepair).stopPrograms (*Cell).checkOldPostmaster (*Cell).postmaster
 service_shutdown.go
 	import context errors fmt runtime time
 service_shutdown_descriptor.go
