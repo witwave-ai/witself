@@ -217,7 +217,21 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	healthy, err := s.repeat(ctx, d)
+	o, err := s.adapter.Inspect(ctx, d)
+	if err == nil {
+		err = checkObservation(o)
+	}
+	if err != nil {
+		// Keep the first manager refusal, including any directory evidence,
+		// even when the status wait ended with the installation still busy.
+		switch serviceFailure(err) {
+		case ServiceConflict, ServiceManagerUnavailable:
+			return true, err
+		default:
+			return false, err
+		}
+	}
+	healthy, err := s.repeat(ctx, d, o)
 	if !healthy || err != nil {
 		return false, err
 	}
@@ -426,17 +440,7 @@ func checkObservation(o localcell.ServiceObservation) error {
 	return nil
 }
 
-func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescriptor) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	o, err := s.adapter.Inspect(ctx, d)
-	if err != nil {
-		return false, err
-	}
-	if err := checkObservation(o); err != nil {
-		return false, err
-	}
+func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescriptor, o localcell.ServiceObservation) (bool, error) {
 	if !o.Registered || d.DesiredState != "running" || d.Faulted {
 		return false, nil
 	}

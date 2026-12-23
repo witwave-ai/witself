@@ -6973,7 +6973,10 @@ message in the table.
 | `exec_failed` (start only) | The service host could not be launched. |
 
 Both `start` and `register` can wait up to two seconds for a busy lock to
-clear before reporting `busy`.
+clear before reporting `busy`. If the installation is still busy, `register`
+can report `service_conflict` or `manager_unavailable` from a single inspection
+after the wait. If another command on this installation is running or the
+user manager is restarting, retry `register` when it finishes.
 
 **When a launch is refused.** The registered service is the unit
 `witself-cell-INSTALLATION_ID.service` of your login.
@@ -6992,6 +6995,8 @@ clear before reporting `busy`.
   `stopped`, or as `interrupted` when the last start did not finish. Removing the installation deletes the database and the checkpoints.
 - `service_conflict` can mean that the program or unit changed, the unit
   belongs to a different installation, or a systemd directory is unsafe.
+- With `manager_unavailable`, you can use `witself local start` in the
+  foreground when the installation is free.
 
 **When registration or removal names a directory.** The check covers the
 path from your home to the configuration directory (normally `~/.config`),

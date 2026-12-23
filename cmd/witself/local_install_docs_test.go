@@ -160,6 +160,9 @@ func TestLocalInstallGuide(t *testing.T) {
 			"Before restarting, note the `pid` in `ROOT/run/server.json`; then wait until `status` shows `running`, after any `busy` period, with a different `pid`.",
 			"no `service/registered` record or both recorded entries are gone",
 			"manager is unreachable", "unit and enablement directories", "take the host lock", "no cell process is alive",
+			"If the installation is still busy, `register` can report `service_conflict` or `manager_unavailable` from a single inspection after the wait.",
+			"If another command on this installation is running or the user manager is restarting, retry `register` when it finishes.",
+			"With `manager_unavailable`, you can use `witself local start` in the foreground when the installation is free.",
 		}},
 		{"DeepSeek Harness discovers", "On macOS and Linux, a new installation", []string{
 			"Without dedicated hooks", "only when the recorded CLI is executable", "with dsh's bounded stderr message",

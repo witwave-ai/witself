@@ -2,6 +2,8 @@ package install
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -76,6 +78,21 @@ func (n *retryCounts) calls(t *testing.T, inspect func(int) localcell.ServiceObs
 	c.pause = func(ctx context.Context, d time.Duration) {
 		n.pauses++
 		base.pause(ctx, d)
+	}
+	return c
+}
+
+func (n *retryCounts) callsWithInspectError(t *testing.T, inspect func(int) (localcell.ServiceObservation, error)) serviceCalls {
+	t.Helper()
+	c := n.calls(t, nil)
+	manager := c.manager
+	c.manager = func() localcell.ServiceAdapter {
+		m := manager().(retryManager)
+		m.inspect = func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+			n.inspects++
+			return inspect(n.inspects)
+		}
+		return m
 	}
 	return c
 }
@@ -373,15 +390,135 @@ func TestServiceRetryInspection(t *testing.T) {
 				start := time.Now()
 				got, err := c.run(t.Context(), r.Root, true)
 				elapsed := time.Since(start)
-				// Busy status takes precedence outwardly, but the manager refusal is terminal.
-				if err != ServiceBusy || got != (ServiceResult{InstallationID: r.InstallationID}) {
-					t.Error("expected unchanged busy refusal")
+				// Exhausting the status wait still permits one manager refusal.
+				if err != tc.issue || got != (ServiceResult{InstallationID: r.InstallationID}) {
+					t.Errorf("expected first manager refusal %s without changes", tc.issue)
 				}
 				if n != (retryCounts{inspects: 1, pauses: 20}) || elapsed != 20*launchWaitTick || managers != 1 || statuses != 21 {
 					t.Errorf("expected one inspection after status exhaustion: elapsed=%s counts=%+v", elapsed, n)
 				}
 				if !maps.Equal(before, serviceTree(t, r.Root)) || !maps.Equal(contents, removeSnapshot(t, r.Root)) {
 					t.Error("inspection changed the installation")
+				}
+			})
+		})
+	}
+}
+
+func TestServiceRegisterCause(t *testing.T) {
+	foreign := localcell.ServiceObservation{Available: true, Registered: true}
+	owned := localcell.ServiceObservation{Available: true, Registered: true, Owned: true}
+	conflict := fmt.Errorf("inspect: unit mismatch: %w", localcell.ErrServiceOwnershipConflict)
+	unavailable := fmt.Errorf("inspect: user manager did not answer: %w", localcell.ErrServiceManagerUnavailable)
+	advice := localcell.ServiceDirectoryAdvice{Directory: localcell.ServiceSystemd, Owned: true, Custom: true}
+	unsafe := fmt.Errorf("inspect: %w", &localcell.ServiceDirectoryError{
+		Cause: fmt.Errorf("systemd directory mode: %w", localcell.ErrServiceOwnershipConflict), Advice: advice,
+	})
+	for _, tc := range []struct {
+		name        string
+		observation localcell.ServiceObservation
+		inspectErr  error
+		reason      ServiceReason
+		advice      localcell.ServiceDirectoryAdvice
+		inspects    int
+	}{
+		{"inspect-conflict", foreign, conflict, ServiceConflict, localcell.ServiceDirectoryAdvice{}, 1},
+		{"inspect-unavailable", localcell.ServiceObservation{}, unavailable, ServiceManagerUnavailable, localcell.ServiceDirectoryAdvice{}, 1},
+		{"inspect-unsafe-directory", foreign, unsafe, ServiceConflict, advice, 1},
+		{"inspect-unknown", foreign, errors.New("unknown inspection failure"), ServiceBusy, localcell.ServiceDirectoryAdvice{}, 1},
+		{"descriptor-invalid", foreign, nil, ServiceBusy, localcell.ServiceDirectoryAdvice{}, 0},
+		{"owned-stopped", owned, nil, ServiceBusy, localcell.ServiceDirectoryAdvice{}, 1},
+		{"cancel", foreign, unsafe, ServiceCancelled, localcell.ServiceDirectoryAdvice{}, 1},
+		{"record-other-login", foreign, nil, ServiceConflict, localcell.ServiceDirectoryAdvice{}, 0},
+		{"start", foreign, nil, ServiceBusy, localcell.ServiceDirectoryAdvice{}, 0},
+	} {
+		// Allocate each fixture at the parent level so the descriptive row
+		// name does not consume space in the Unix control socket path.
+		r := retryFixture(t)
+		t.Run(tc.name, func(t *testing.T) {
+			removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
+			d := serviceDescriptor(t, r.Root)
+			if d.DesiredState != "stopped" {
+				t.Fatal("prepared descriptor must have stopped intent")
+			}
+			switch tc.name {
+			case "descriptor-invalid":
+				removeWrite(t, r.Root, "service/descriptor.json", []byte("{"))
+			case "record-other-login":
+				other := retryManager{dir: filepath.Join(t.TempDir(), "systemd", "user")}
+				record := plannedPaths(other, d)
+				removeWrite(t, r.Root, registrationRecord, []byte(record.encode()))
+				read, err := readRegistration(r.Root, r.InstallationID)
+				if err != nil || read != record {
+					t.Fatal("other login's registration record is invalid")
+				}
+			}
+			removeHeld(t, r.Root, ".owner.lock")
+			before, contents := serviceTree(t, r.Root), removeSnapshot(t, r.Root)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var n retryCounts
+				var statuses, managers int
+				c := n.callsWithInspectError(t, func(attempt int) (localcell.ServiceObservation, error) {
+					if statuses != 21 || n.pauses != 20 || managers != 1 {
+						t.Fatal("inspection preceded the exhausted status wait")
+					}
+					if attempt > tc.inspects {
+						t.Fatal("unexpected additional manager inspection")
+					}
+					if tc.name == "cancel" {
+						cancel()
+					}
+					return tc.observation, tc.inspectErr
+				})
+				status, manager, pause := c.status, c.manager, c.pause
+				c.status = func(ctx context.Context, root string) (StatusResult, error) {
+					statuses++
+					got, err := status(ctx, root)
+					if managers != 0 || root != r.Root || err != nil || got.State != "busy" || got.InstallationID != r.InstallationID {
+						t.Fatal("missing persistent status contention")
+					}
+					return got, nil
+				}
+				c.pause = func(ctx context.Context, d time.Duration) {
+					if d != launchWaitTick || managers != 0 || n.inspects != 0 || n.pauses >= 20 || statuses != 1+n.pauses {
+						t.Fatal("unexpected pause in the shared status wait")
+					}
+					pause(ctx, d)
+				}
+				c.timeout = func(context.Context, time.Duration) (context.Context, context.CancelFunc) {
+					t.Fatal("unexpected confirmation")
+					return nil, nil
+				}
+				c.manager = func() localcell.ServiceAdapter {
+					managers++
+					if statuses != 21 || n.pauses != 20 {
+						t.Fatal("manager construction preceded the exhausted status wait")
+					}
+					return manager()
+				}
+				register := tc.name != "start"
+				wantManagers := 1
+				if !register {
+					wantManagers = 0
+					c.manager = func() localcell.ServiceAdapter { t.Fatal("foreground queried manager"); return nil }
+				}
+
+				start := time.Now()
+				got, err := c.run(ctx, r.Root, register)
+				if err != tc.reason {
+					t.Errorf("expected %s after the shared wait", tc.reason)
+				}
+				if got != (ServiceResult{InstallationID: r.InstallationID, DirectoryAdvice: tc.advice}) {
+					t.Error("unexpected result fields or directory advice")
+				}
+				if elapsed := time.Since(start); elapsed != 20*launchWaitTick || statuses != 21 || managers != wantManagers ||
+					n != (retryCounts{inspects: tc.inspects, pauses: 20}) {
+					t.Errorf("unexpected wait or calls: elapsed=%s statuses=%d managers=%d counts=%+v", elapsed, statuses, managers, n)
+				}
+				if !maps.Equal(before, serviceTree(t, r.Root)) || !maps.Equal(contents, removeSnapshot(t, r.Root)) {
+					t.Error("launch changed the installation")
 				}
 			})
 		})
