@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -371,9 +372,220 @@ func TestExecRaceAfterTestMainRun(t *testing.T) {
 	}
 }
 
+// raceEvidenceLimit bounds each source a failed race test reads back. A fixture
+// ledger takes a few kilobytes and the recorder writes one number.
+const raceEvidenceLimit = 64 << 10
+
+const exitStatusPattern = `(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])`
+
+var (
+	evidenceSummary = regexp.MustCompile(`^store-runner: listed=([0-9]{1,5}) pass=([0-9]{1,5}) skip=([0-9]{1,5}) fail=([0-9]{1,5}) subtests=`)
+	evidenceWorker  = regexp.MustCompile(`^worker ([0-9]{1,3}): wall=[^ ]+ exit=` + exitStatusPattern + ` names=`)
+	evidenceRunner  = regexp.MustCompile(`^` + exitStatusPattern + `\n$`)
+)
+
+type failureReporter interface {
+	Helper()
+	Failed() bool
+	Log(args ...any)
+}
+
+// reportRaceEvidence tells a failed test what the routed worker and the runner
+// each returned. cmd/go shows neither number, and a passing routed run prints
+// no ledger. It copies only matched numbers, so nothing else in either file
+// reaches the log, and a source it cannot trust gets a word instead of a number.
+func reportRaceEvidence(t failureReporter, ledger, recorded string) {
+	t.Helper()
+	if !t.Failed() {
+		return
+	}
+	t.Log("routed worker (runner ledger): " + workerEvidence(ledger))
+	t.Log("routed runner (recorder shim): " + runnerEvidence(recorded))
+}
+
+func workerEvidence(name string) string {
+	text, refusal := boundedEvidence(name)
+	if refusal != "" {
+		return refusal
+	}
+	if !strings.HasPrefix(text, "package "+fixtureRoute+"\n") {
+		return "invalid"
+	}
+	summary, refusal := soleEvidenceRow(text, "store-runner: ", evidenceSummary)
+	if refusal != "" {
+		return refusal
+	}
+	worker, refusal := soleEvidenceRow(text, "worker ", evidenceWorker)
+	if refusal != "" {
+		return refusal
+	}
+	return fmt.Sprintf("worker=%s exit=%s listed=%s pass=%s skip=%s fail=%s",
+		worker[1], worker[2], summary[1], summary[2], summary[3], summary[4])
+}
+
+func runnerEvidence(name string) string {
+	text, refusal := boundedEvidence(name)
+	if refusal != "" {
+		return refusal
+	}
+	status := evidenceRunner.FindStringSubmatch(text)
+	if status == nil {
+		return "invalid"
+	}
+	return "exit=" + status[1]
+}
+
+func boundedEvidence(name string) (text, refusal string) {
+	file, err := os.Open(name)
+	if err != nil {
+		return "", "unavailable"
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, raceEvidenceLimit+1))
+	switch {
+	case err != nil:
+		return "", "unavailable"
+	case len(data) > raceEvidenceLimit:
+		return "", "oversized"
+	case !bytes.HasSuffix(data, []byte("\n")):
+		return "", "incomplete"
+	}
+	return string(data), ""
+}
+
+func soleEvidenceRow(text, prefix string, row *regexp.Regexp) (fields []string, refusal string) {
+	for line := range strings.SplitSeq(text, "\n") {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		if fields != nil {
+			return nil, "invalid"
+		}
+		if fields = row.FindStringSubmatch(line); fields == nil {
+			return nil, "invalid"
+		}
+	}
+	if fields == nil {
+		return nil, "incomplete"
+	}
+	return fields, ""
+}
+
+type recordedReporter struct {
+	failed bool
+	logs   []string
+}
+
+func (*recordedReporter) Helper()           {}
+func (r *recordedReporter) Failed() bool    { return r.failed }
+func (r *recordedReporter) Log(args ...any) { r.logs = append(r.logs, fmt.Sprint(args...)) }
+
+func TestExecRaceEvidence(t *testing.T) {
+	const (
+		absent   = "absent"
+		sentinel = "private-sentinel"
+		header   = "package " + fixtureRoute + "\n"
+		counted  = " listed=6 pass=3 skip=2 fail=1"
+		zero     = "worker=0 exit=0" + counted
+	)
+	accounted := NewAccounting(fixtureRoute, strings.Fields("TestA TestB TestC TestD TestE TestF"), 42).ledger
+	accounted.Top = counts{pass: 3, skip: 2, fail: 1}
+	summary := FormatLedger(accounted, 42, time.Second, 5, 8, 7)
+	row := func(index int, exit string) string {
+		return fmt.Sprintf("worker %d: wall=1.5s exit=%s names=TestA,TestB\n", index, exit)
+	}
+	valid := header + summary + row(0, "0")
+	fill := func(text string, size int) string {
+		return text + strings.Repeat("x", size-len(text)-1) + "\n"
+	}
+	type evidence struct{ ledger, recorded, worker, runner string }
+	for _, test := range []struct {
+		name  string
+		cases []evidence
+	}{
+		{"zero", []evidence{{valid, "0\n", zero, "exit=0"}}},
+		{"distinct", []evidence{
+			{header + summary + row(2, "66"), "1\n", "worker=2 exit=66" + counted, "exit=1"},
+			{header + summary + row(0, "1"), "0\n", "worker=0 exit=1" + counted, "exit=0"},
+			{valid, "255\n", zero, "exit=255"},
+		}},
+		{"no_ledger", []evidence{{absent, "0\n", "unavailable", "exit=0"}}},
+		{"no_shim", []evidence{{valid, absent, zero, "unavailable"}}},
+		{"malformed", []evidence{
+			{"unrelated\n", "0\n", "invalid", "exit=0"},
+			{"package other\n" + summary + row(0, "0"), "0\n", "invalid", "exit=0"},
+			{header + summary + row(0, "256"), "0\n", "invalid", "exit=0"},
+			{header + summary + row(0, "-1"), "0\n", "invalid", "exit=0"},
+			{header + summary + row(0, ""), "0\n", "invalid", "exit=0"},
+			{valid + row(1, "0"), "0\n", "invalid", "exit=0"},
+			{valid + summary, "0\n", "invalid", "exit=0"},
+			{header + "store-runner: listed=6\n" + row(0, "0"), "0\n", "invalid", "exit=0"},
+			{header + summary, "0\n", "incomplete", "exit=0"},
+			{header + row(0, "0"), "0\n", "incomplete", "exit=0"},
+			{strings.TrimSuffix(valid, "\n"), "0\n", "incomplete", "exit=0"},
+			{"", "0\n", "incomplete", "exit=0"},
+			{valid, "", zero, "incomplete"},
+			{valid, "0", zero, "incomplete"},
+			{valid, "\n", zero, "invalid"},
+			{valid, "00\n", zero, "invalid"},
+			{valid, "-1\n", zero, "invalid"},
+			{valid, "256\n", zero, "invalid"},
+			{valid, "0\n0\n", zero, "invalid"},
+		}},
+		{"oversized", []evidence{
+			{fill(valid, raceEvidenceLimit), "0\n", zero, "exit=0"},
+			{fill(valid, raceEvidenceLimit+1), "0\n", "oversized", "exit=0"},
+			{valid, fill("0\n", raceEvidenceLimit+1), zero, "oversized"},
+		}},
+		{"withheld", []evidence{
+			{valid + "SKIP " + sentinel + "\nbenchmark " + sentinel + "\n" + sentinel + "\n", "0\n", zero, "exit=0"},
+			{header + summary + "worker 0: wall=" + sentinel + " exit=0 names=" + sentinel + "\n", "0\n", zero, "exit=0"},
+			{header + summary + row(0, sentinel), sentinel + "\n", "invalid", "invalid"},
+			{sentinel + "\n" + valid, "0\n" + sentinel, "invalid", "incomplete"},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for i, sample := range test.cases {
+				dir := t.TempDir()
+				ledger, recorded := filepath.Join(dir, "ledger"), filepath.Join(dir, "status")
+				for name, text := range map[string]string{ledger: sample.ledger, recorded: sample.recorded} {
+					if text == absent {
+						continue
+					}
+					if err := os.WriteFile(name, []byte(text), 0600); err != nil {
+						t.Fatal("could not write synthetic evidence")
+					}
+				}
+				var passing recordedReporter
+				reportRaceEvidence(&passing, ledger, recorded)
+				if len(passing.logs) != 0 {
+					t.Fatalf("case %d: a passing test logged evidence", i)
+				}
+				failing := recordedReporter{failed: true}
+				reportRaceEvidence(&failing, ledger, recorded)
+				logged := strings.Join(failing.logs, "\n")
+				if len(failing.logs) != 2 || len(logged) > 200 {
+					t.Fatalf("case %d: evidence is not two short lines", i)
+				}
+				if strings.Contains(logged, sentinel) || strings.Contains(logged, dir) {
+					t.Fatalf("case %d: evidence copied unrelated contents", i)
+				}
+				if failing.logs[0] != "routed worker (runner ledger): "+sample.worker {
+					t.Fatalf("case %d: worker evidence does not match the ledger", i)
+				}
+				if failing.logs[1] != "routed runner (recorder shim): "+sample.runner {
+					t.Fatalf("case %d: runner status does not match the recorder", i)
+				}
+			}
+		})
+	}
+}
+
 func TestExecRaceOutsideTest(t *testing.T) {
 	f := newProcessFixture(t)
 	f.scenario("race-before")
+	runnerStatus := f.recordRunnerStatus(t)
+	t.Cleanup(func() { reportRaceEvidence(t, f.ledger, runnerStatus) })
 	routed := f.pair(t, 1, 1, "outside race changed the cmd/go package failure", "-race", "-shuffle=7")
 	if !strings.Contains(routed.output, "store-runner: FAIL worker detected race outside test execution") {
 		routed.log(t, "routed")
