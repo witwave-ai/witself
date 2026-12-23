@@ -56,6 +56,10 @@ func TestManagedInstructionsLifecyclePreservesArbitraryFile(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o640); err != nil {
 		t.Fatal(err)
 	}
+	// The umask can clear bits of the mode given to WriteFile.
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
 	spec := testManagedInstructionsSpec(path)
 
 	installSnapshot, err := installManagedInstructions(spec)
@@ -306,6 +310,10 @@ func TestManagedInstructionsExclusiveFileRejectsUnmanagedOrExtraContent(t *testi
 			spec.removeEmpty = true
 			original := tc.original(spec)
 			if err := os.WriteFile(path, original, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			// The umask can clear bits of the mode given to WriteFile.
+			if err := os.Chmod(path, 0o640); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := installManagedInstructions(spec); err == nil || !strings.Contains(err.Error(), tc.want) {

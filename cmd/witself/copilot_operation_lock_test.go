@@ -55,6 +55,10 @@ func TestCopilotOperationLockRefusesSymlink(t *testing.T) {
 	if err := os.WriteFile(target, []byte("foreign\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// The umask can clear bits of the mode given to WriteFile.
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, copilotOperationLockFile)
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)

@@ -186,7 +186,9 @@ func proofProcess(t *testing.T, binary, input, mode string) *exec.Cmd {
 func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 	t.Helper()
 	binary := instrumentedBinary(t)
-	dir := t.TempDir()
+	// Every root below, in this process and its children, has this parent. The
+	// caller already used TempDir, so a new TMPDIR would not shorten it.
+	dir := shortTempDir(t)
 	r.Root = filepath.Join(dir, "cell")
 	raw, err := json.Marshal(r)
 	if err != nil {

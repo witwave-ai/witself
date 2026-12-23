@@ -52,6 +52,10 @@ func TestIntegrationTransactionJournalFileRejectsUnsafeInputs(t *testing.T) {
 			if err := os.WriteFile(path, []byte("{}\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			// The umask can clear bits of the mode given to WriteFile.
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := loadIntegrationTransactionJournalFile(path, "test transaction journal"); err == nil ||
 				!strings.Contains(err.Error(), "real 0600 regular file") {
 				t.Fatalf("permissive load error = %v", err)

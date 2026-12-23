@@ -49,7 +49,11 @@ type serviceCalls struct {
 
 func serviceDefaults() serviceCalls {
 	return serviceCalls{
-		status: Status, prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter,
+		// Registration confirms the host through the manager and control socket.
+		status: func(ctx context.Context, root string) (StatusResult, error) {
+			return installationStatus(ctx, root, false)
+		},
+		prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter,
 		control: (*localcell.Cell).Control, mainPID: unitPID, peer: socketPeer,
 		timeout: context.WithTimeout, exec: syscall.Exec, closeRange: unix.CloseRange,
 		pause: func(ctx context.Context, d time.Duration) {
@@ -213,7 +217,21 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	healthy, err := s.repeat(ctx, d)
+	o, err := s.adapter.Inspect(ctx, d)
+	if err == nil {
+		err = checkObservation(o)
+	}
+	if err != nil {
+		// Keep the first manager refusal, including any directory evidence,
+		// even when the status wait ended with the installation still busy.
+		switch serviceFailure(err) {
+		case ServiceConflict, ServiceManagerUnavailable:
+			return true, err
+		default:
+			return false, err
+		}
+	}
+	healthy, err := s.repeat(ctx, d, o)
 	if !healthy || err != nil {
 		return false, err
 	}
@@ -422,17 +440,7 @@ func checkObservation(o localcell.ServiceObservation) error {
 	return nil
 }
 
-func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescriptor) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	o, err := s.adapter.Inspect(ctx, d)
-	if err != nil {
-		return false, err
-	}
-	if err := checkObservation(o); err != nil {
-		return false, err
-	}
+func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescriptor, o localcell.ServiceObservation) (bool, error) {
 	if !o.Registered || d.DesiredState != "running" || d.Faulted {
 		return false, nil
 	}

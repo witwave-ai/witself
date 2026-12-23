@@ -80,8 +80,6 @@ func TestInstallDirectoryAdvice(t *testing.T) {
 			got, err := c.run(ctx, r.Root, true)
 			want, detail := ServiceConflict, advice
 			switch stage {
-			case "busy":
-				want, detail = ServiceBusy, localcell.ServiceDirectoryAdvice{}
 			case "cancel":
 				want, detail = ServiceCancelled, localcell.ServiceDirectoryAdvice{}
 			case "plain":

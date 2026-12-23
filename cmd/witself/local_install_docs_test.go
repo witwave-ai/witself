@@ -156,10 +156,13 @@ func TestLocalInstallGuide(t *testing.T) {
 			"The first two sign-ins cannot be extended. Before they end, the owner sign-in can create further tokens with `witself token create`. Remove the installation and install again only if no owner sign-in still works, including any owner tokens created with `witself token create`.",
 		}},
 		{"### `witself local start`", "### `witself local register`", []string{
-			"After a forced kill, `status` keeps reporting `running` and ready for the previous server until the next host stops it.",
+			"After a forced kill, `state` stays `running` while the children survive, but `ready` is false until a host runs again. Then `ready` can briefly be true for the previous server until the new host stops it.",
 			"Before restarting, note the `pid` in `ROOT/run/server.json`; then wait until `status` shows `running`, after any `busy` period, with a different `pid`.",
 			"no `service/registered` record or both recorded entries are gone",
 			"manager is unreachable", "unit and enablement directories", "take the host lock", "no cell process is alive",
+			"If the installation is still busy, `register` can report `service_conflict` or `manager_unavailable` from a single inspection after the wait.",
+			"If another command on this installation is running or the user manager is restarting, retry `register` when it finishes.",
+			"With `manager_unavailable`, you can use `witself local start` in the foreground when the installation is free.",
 		}},
 		{"DeepSeek Harness discovers", "On macOS and Linux, a new installation", []string{
 			"Without dedicated hooks", "only when the recorded CLI is executable", "with dsh's bounded stderr message",

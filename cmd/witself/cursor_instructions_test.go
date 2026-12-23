@@ -268,6 +268,10 @@ func TestCursorManagedRuleRefusesUnownedOrMixedContentWithoutMutation(t *testing
 			if err := os.WriteFile(spec.path, original, 0o640); err != nil {
 				t.Fatal(err)
 			}
+			// The umask can clear bits of the mode given to WriteFile.
+			if err := os.Chmod(spec.path, 0o640); err != nil {
+				t.Fatal(err)
+			}
 
 			if _, err := installManagedInstructions(spec); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("install error = %v, want %q", err, tc.want)

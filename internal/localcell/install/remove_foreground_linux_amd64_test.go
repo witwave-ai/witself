@@ -11,6 +11,9 @@ import (
 )
 
 func TestRemoveForegroundSignIn(t *testing.T) {
+	// The build makes this test's first TempDir, before serviceFixture can
+	// shorten the parent, and local start refuses a root that is too long.
+	shortRootParent(t)
 	cli := buildServiceBinary(t, "witself")
 	r, _ := serviceFixture(t)
 	removeLogin(t, r.Root)

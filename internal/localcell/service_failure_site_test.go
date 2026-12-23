@@ -545,6 +545,7 @@ func TestServiceFailureSiteProducerInventory(t *testing.T) {
 			"recordServiceLease":             "publishServiceLease",
 			"RunAdmitted":                    "Run",
 			"admit":                          "recordServiceLease",
+			"ObserveServiceHost":             "serviceDescriptor",
 		},
 		"service_supervisor.go": {
 			"Run":                    "acquireLease acquireServiceLeaseWithBoot load newSupervisor projectedStatus projectedStatus retryServiceContention retryServiceContention retryServiceContention serveServiceControlForPlatform serviceDescriptor serviceMaintenanceOnly tick tick",

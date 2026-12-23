@@ -2,13 +2,19 @@ package install
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,6 +24,203 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"golang.org/x/sys/unix"
 )
+
+func TestServiceRegisterStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, admission string
+		applies                 int
+	}{
+		{"repeat", "observe", "running", 0},
+		{"applied", "health", "stopped", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			repeat := tc.applies == 0
+			r, _ := serviceFixture(t)
+			root := r.Root
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+			t.Setenv("WITSELF_HOME", t.TempDir())
+			t.Setenv("DSH_HOME", t.TempDir())
+			payload := removeStage(t, root)
+
+			var manifest localcell.Manifest
+			removeMust(t, json.Unmarshal(fixtureBytes(t, filepath.Join(root, "manifest.json")), &manifest))
+			endpoint := "http://127.0.0.1:" + strconv.Itoa(manifest.Ports.ServerAPI)
+			var serverAnswers, workerAnswers atomic.Int32
+			answers := func() [2]int32 { return [2]int32{serverAnswers.Load(), workerAnswers.Load()} }
+			health := func(count *atomic.Int32) int {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					count.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(server.Close)
+				return server.Listener.Addr().(*net.TCPAddr).Port
+			}
+			startChildren := func() {
+				manifest.Ports.ServerHealth = health(&serverAnswers)
+				manifest.Ports.WorkerHealth = health(&workerAnswers)
+				removeJSON(t, root, "manifest.json", manifest)
+				pid := os.Getpid()
+				start, alive := removeChildIdentity(t, pid)
+				if !alive {
+					t.Fatal("fixture process identity unavailable")
+				}
+				for _, component := range []string{"server", "worker", "postgres", "postmaster"} {
+					removeProcess(t, root, component, pid, start)
+				}
+			}
+
+			c := serviceDefaults()
+			prepare := c.prepare
+			if repeat {
+				removeMust(t, prepare(ctx, root, r.InstallationID))
+				cell, err := localcell.New(localcell.Config{Root: root})
+				removeMust(t, err)
+				removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
+				startChildren()
+			}
+
+			var prepares, plans, applies, ownedChecks int
+			c.prepare = func(ctx context.Context, path, id string) error {
+				prepares++
+				return prepare(ctx, path, id)
+			}
+			bound := func(d localcell.ServiceDescriptor) bool {
+				return d.Root == root && d.InstallationID == r.InstallationID && d.DesiredState == "running" &&
+					d.Payload.Host == payload.Host && d.Payload.Generation == payload.Generation
+			}
+			m := retryManager{dir: filepath.Join(t.TempDir(), "systemd", "user")}
+			m.inspect = func(d localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+				registered := repeat || applies == 1
+				if registered {
+					if !bound(d) || !reflect.DeepEqual(d, serviceDescriptor(t, root)) {
+						t.Fatal("owned manager observation used the wrong descriptor")
+					}
+					ownedChecks++
+				}
+				return localcell.ServiceObservation{Available: true, Registered: registered, Owned: registered}, nil
+			}
+			var planned localcell.ServicePlan
+			m.plan = func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+				plans++
+				if !bound(d) || !reflect.DeepEqual(d, serviceDescriptor(t, root)) {
+					t.Fatal("manager plan used the wrong descriptor")
+				}
+				planned = localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}
+				return planned, nil
+			}
+			m.apply = func(p localcell.ServicePlan) error {
+				applies++
+				if repeat || applies != 1 || !reflect.DeepEqual(p, planned) {
+					t.Fatal("unexpected manager apply")
+				}
+				serviceGuards(t, root, false, true)
+				startChildren()
+				return nil
+			}
+			c.manager = func() localcell.ServiceAdapter { return m }
+
+			var confirmCtx context.Context
+			var expire context.CancelFunc
+			var deadlines, pauses, pids, peers int
+			c.timeout = func(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+				deadlines++
+				if parent != ctx || d != 5*time.Minute || applies != tc.applies || deadlines != 1 {
+					t.Fatal("incorrect confirmation deadline")
+				}
+				confirmCtx, expire = context.WithCancel(parent)
+				return confirmCtx, expire
+			}
+			c.pause = func(callCtx context.Context, d time.Duration) {
+				if callCtx != confirmCtx || d != 250*time.Millisecond || callCtx.Err() != nil || ctx.Err() != nil {
+					t.Fatal("unexpected wait outside the live confirmation child")
+				}
+				pauses++
+				expire()
+			}
+			const fixturePID = 42
+			c.mainPID = func(callCtx context.Context, id string) int {
+				pids++
+				if callCtx != confirmCtx || id != r.InstallationID {
+					t.Fatal("incorrect manager PID target")
+				}
+				return fixturePID
+			}
+			c.peer = func(callCtx context.Context, path string) int {
+				peers++
+				if callCtx != confirmCtx || path != root {
+					t.Fatal("incorrect control peer target")
+				}
+				return fixturePID
+			}
+			var actions []string
+			c.control = func(cell *localcell.Cell, callCtx context.Context, action string) (localcell.ServiceStatus, error) {
+				actions = append(actions, action)
+				d, err := cell.ServiceDescriptor()
+				if callCtx != confirmCtx || err != nil || !bound(d) {
+					t.Fatal("incorrect control binding")
+				}
+				return localcell.ServiceStatus{State: "running", DesiredState: d.DesiredState, Healthy: true, Generation: d.Payload.Generation}, nil
+			}
+			defaultStatus := c.status
+			var admission, confirmation StatusResult
+			var statusCalls, confirmationCalls int
+			var confirmationAnswers [2]int32
+			c.status = func(callCtx context.Context, path string) (StatusResult, error) {
+				before := answers()
+				result, err := defaultStatus(callCtx, path)
+				statusCalls++
+				switch callCtx {
+				case ctx:
+					admission = result
+				case confirmCtx:
+					confirmationCalls++
+					confirmation = result
+					after := answers()
+					confirmationAnswers[0] += after[0] - before[0]
+					confirmationAnswers[1] += after[1] - before[1]
+				}
+				return result, err
+			}
+
+			result, err := c.run(ctx, root, true)
+			if prepares != tc.applies || plans != tc.applies || applies != tc.applies ||
+				ownedChecks == 0 || deadlines != 1 || pids != 2 || peers != 2 || ctx.Err() != nil {
+				t.Fatal("incorrect registration and manager evidence")
+			}
+			if !slices.Equal(actions, []string{tc.action}) {
+				t.Fatal("incorrect confirmation control action")
+			}
+			if statusCalls != 2 || admission.State != tc.admission || admission.InstallationID != r.InstallationID ||
+				confirmationCalls != 1 || confirmationAnswers != [2]int32{1, 1} {
+				t.Fatal("confirmation did not receive both healthy child answers")
+			}
+			if confirmation.State != "running" || confirmation.InstallationID != r.InstallationID || confirmation.Endpoint != endpoint {
+				t.Fatal("confirmation status did not match the running installation")
+			}
+			if _, err := os.Lstat(filepath.Join(root, "service", "lease.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("fixture host lease should be absent")
+			}
+			before := answers()
+			public, publicErr := Status(ctx, root)
+			if publicErr != nil || public.Ready || public.State != "running" || public.InstallationID != r.InstallationID ||
+				public.Endpoint != endpoint || answers() != [2]int32{before[0] + 1, before[1] + 1} {
+				t.Fatal("public status did not report running and unready after both healthy child answers")
+			}
+			if err != nil {
+				t.Fatalf("registration confirmation failed: %v", err)
+			}
+			if result.InstallationID != r.InstallationID || result.Endpoint != endpoint || result.AlreadyHealthy != repeat || !confirmation.Ready {
+				t.Fatal("registration confirmation returned the wrong result")
+			}
+			if pauses != 0 {
+				t.Fatalf("confirmation pauses = %d, want 0", pauses)
+			}
+		})
+	}
+}
 
 type testServiceManager struct {
 	inspect func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error)

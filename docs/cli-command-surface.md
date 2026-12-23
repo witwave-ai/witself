@@ -6845,8 +6845,9 @@ Observe a Linux installation without changing it.
 | `--root` | Required absolute installation path. |
 
 Every observed state exits 0. The receipt includes `installation_id`, `state`,
-`ready` (both server and worker ready) and, when a manifest exists, `endpoint`.
-The first matching state wins.
+`ready` and, when a manifest exists, `endpoint`. `ready` means both server and
+worker are ready. If a service is configured, its recorded host must also be
+running. The first matching state wins.
 
 - `busy` means the cell is locked.
 - `unfinished` means a missing or incomplete manifest, retained removal,
@@ -6934,8 +6935,9 @@ itself with the service host. It keeps the same PID, process group and standard
 streams. It prints no success receipt. Press Ctrl-C to request a clean shutdown
 of the host and its children. A forced kill can leave children running. The
 next host reconciles the journal and stops surviving children before startup.
-After a forced kill, `status` keeps reporting `running` and ready for the
-previous server until the next host stops it. Before restarting, note the
+After a forced kill, `state` stays `running` while the children survive, but
+`ready` is false until a host runs again. Then `ready` can briefly be true for
+the previous server until the new host stops it. Before restarting, note the
 `pid` in `ROOT/run/server.json`; then wait until `status` shows `running`,
 after any `busy` period, with a different `pid`.
 
@@ -6971,7 +6973,10 @@ message in the table.
 | `exec_failed` (start only) | The service host could not be launched. |
 
 Both `start` and `register` can wait up to two seconds for a busy lock to
-clear before reporting `busy`.
+clear before reporting `busy`. If the installation is still busy, `register`
+can report `service_conflict` or `manager_unavailable` from a single inspection
+after the wait. If another command on this installation is running or the
+user manager is restarting, retry `register` when it finishes.
 
 **When a launch is refused.** The registered service is the unit
 `witself-cell-INSTALLATION_ID.service` of your login.
@@ -6990,6 +6995,8 @@ clear before reporting `busy`.
   `stopped`, or as `interrupted` when the last start did not finish. Removing the installation deletes the database and the checkpoints.
 - `service_conflict` can mean that the program or unit changed, the unit
   belongs to a different installation, or a systemd directory is unsafe.
+- With `manager_unavailable`, you can use `witself local start` in the
+  foreground when the installation is free.
 
 **When registration or removal names a directory.** The check covers the
 path from your home to the configuration directory (normally `~/.config`),

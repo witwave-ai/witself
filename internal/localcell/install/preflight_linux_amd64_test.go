@@ -58,7 +58,18 @@ func snapshot(t *testing.T, dir string) map[string]directoryEntry {
 	return got
 }
 
+// The roots of these tests must leave room for the control socket below any
+// outer temporary folder, or every row is refused for its length. Call this
+// before the test's first TempDir, which fixes the parent of the later ones
+// and prefers GOTMPDIR to TMPDIR.
+func shortRootParent(t *testing.T) {
+	t.Helper()
+	t.Setenv("TMPDIR", shortTempDir(t))
+	t.Setenv("GOTMPDIR", "")
+}
+
 func TestPreflight(t *testing.T) {
+	shortRootParent(t)
 	for _, tc := range []struct {
 		name   string
 		reason Reason
@@ -214,6 +225,7 @@ func TestCancellationPrecedence(t *testing.T) {
 }
 
 func TestRootRefusals(t *testing.T) {
+	shortRootParent(t)
 	r, _ := fixture(t, "")
 	r.Roots = nil
 	parent := filepath.Dir(r.Root)
@@ -248,6 +260,7 @@ func TestRootRefusals(t *testing.T) {
 }
 
 func TestPreflightOrder(t *testing.T) {
+	shortRootParent(t)
 	r, _ := fixture(t, "")
 	var seen []string
 	host := testHost()
@@ -276,6 +289,7 @@ func TestPreflightOrder(t *testing.T) {
 }
 
 func TestCreationRecheck(t *testing.T) {
+	shortRootParent(t)
 	r, set := fixture(t, "")
 	var size uint64
 	for _, component := range set.Platforms[0].Components {
@@ -360,6 +374,7 @@ func TestRootPrivacy(t *testing.T) {
 }
 
 func TestRootAnswers(t *testing.T) {
+	shortRootParent(t)
 	for _, tc := range []struct {
 		name string
 		want Reason

@@ -399,6 +399,10 @@ func TestGrokFailedReinstallRestoresUserScopedMCPBindingAndAgentsFile(t *testing
 	if err := os.WriteFile(routingPath, originalRouting, 0o640); err != nil {
 		t.Fatal(err)
 	}
+	// The umask can clear bits of the mode given to WriteFile.
+	if err := os.Chmod(routingPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(fixture.mcpLogPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -851,6 +855,10 @@ func TestHookInstallFailureRollsBackMCPConfigAndRouting(t *testing.T) {
 	routingPath := filepath.Join(fixture.codexHome, "AGENTS.md")
 	originalRouting := []byte("# Personal routing instructions\n")
 	if err := os.WriteFile(routingPath, originalRouting, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// The umask can clear bits of the mode given to WriteFile.
+	if err := os.Chmod(routingPath, 0o640); err != nil {
 		t.Fatal(err)
 	}
 	hooksPath := filepath.Join(fixture.codexHome, "hooks.json")

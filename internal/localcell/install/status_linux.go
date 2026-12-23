@@ -13,6 +13,10 @@ import (
 
 // Status reads the installation record and observes the cell without repair.
 func Status(ctx context.Context, root string) (StatusResult, error) {
+	return installationStatus(ctx, root, true)
+}
+
+func installationStatus(ctx context.Context, root string, observeHost bool) (StatusResult, error) {
 	root, err := lockfile.InstallationPhysicalPath(root)
 	if err != nil {
 		return StatusResult{}, StatusRequestInvalid
@@ -32,14 +36,30 @@ func Status(ctx context.Context, root string) (StatusResult, error) {
 	if err != nil {
 		return StatusResult{}, StatusUnreadable
 	}
+	var before, after localcell.ServiceHostObservation
+	if observeHost {
+		// Children can answer after the host dies. Public status brackets their
+		// probes with lock-free observations, including while the cell is busy.
+		before = cell.ObserveServiceHost(ctx)
+	}
 	s, err := cell.Status(ctx)
+	if observeHost {
+		after = cell.ObserveServiceHost(ctx)
+	}
 	if ctx.Err() != nil {
 		return StatusResult{}, StatusCancelled
 	}
 	if err != nil || s.Manifest != nil && s.Manifest.InstallationID != id {
 		return StatusResult{}, StatusUnreadable
 	}
-	result := StatusResult{InstallationID: id, State: statusState(s), Ready: s.ServerReady && s.WorkerReady}
+	ready := s.ServerReady && s.WorkerReady
+	if observeHost {
+		// Equal, verified observations mean no service was configured or one
+		// host lived through the probes. New hosts can coexist briefly with
+		// the previous children, and this snapshot can change after the read.
+		ready = ready && before == after && after != (localcell.ServiceHostObservation{})
+	}
+	result := StatusResult{InstallationID: id, State: statusState(s), Ready: ready}
 	if s.Manifest != nil {
 		result.AccountID = s.Manifest.AccountID
 		result.Endpoint = "http://127.0.0.1:" + strconv.Itoa(s.Manifest.Ports.ServerAPI)
