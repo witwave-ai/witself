@@ -304,10 +304,20 @@ func (s *supervisor) finishHostExit(ctx context.Context, delivered <-chan struct
 	case <-ctx.Done():
 		return false
 	}
+	var lastStop error
 	drainCtx, cancel := s.hooks.shutdownContext(ctx, serviceHostExitPhaseBudget(ctx, ServiceShutdownTimeout))
 	defer cancel()
-	err := retryServiceContention(drainCtx, func(ctx context.Context) error { return s.call(ctx, "stop", s.hooks.stop) })
+	err := retryServiceContention(drainCtx, func(ctx context.Context) error {
+		lastStop = s.call(ctx, "stop", s.hooks.stop)
+		return lastStop
+	})
+	var output io.Writer = os.Stderr
 	if !serviceStopPermitsHostExit(err) || drainCtx.Err() != nil {
+		// The drain ended before this contended stop could be retried. It is now
+		// the reason for the refusal, which no later boundary reports.
+		if serviceContentionOnly(lastStop) {
+			WriteServiceHostFailure(output, lastStop, "unknown")
+		}
 		s.status.HostExit = "refused"
 		_ = s.fault(context.WithoutCancel(ctx), "service_stop_refused")
 		return false
@@ -316,7 +326,7 @@ func (s *supervisor) finishHostExit(ctx context.Context, delivered <-chan struct
 	s.exitDrained = true
 	s.exitDrainResult = err
 	progress, journalErr := s.cell.readJournal(drainCtx)
-	fmt.Fprintf(os.Stderr, "service_shutdown phase=control operation=none journal_pending=%t journal_read_ok=%t\n", progress.pending != nil || progress.tornTail, journalErr == nil)
+	_, _ = fmt.Fprintf(output, "service_shutdown phase=control operation=none journal_pending=%t journal_read_ok=%t\n", progress.pending != nil || progress.tornTail, journalErr == nil)
 	return true
 }
 

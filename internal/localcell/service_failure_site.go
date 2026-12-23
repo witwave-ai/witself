@@ -68,6 +68,26 @@ func serviceFailureOperation(err error, operation string) error {
 	}
 }
 
+// serviceContentionOnly reports whether the operation lock is the only cause.
+// Matching with errors.Is would also accept a joined error and hide the
+// independent failure beside the lock, so every branch must end at ErrLocked.
+func serviceContentionOnly(err error) bool {
+	if err == ErrLocked {
+		return true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !serviceContentionOnly(cause) {
+				return false
+			}
+		}
+		return len(causes) != 0
+	}
+	wrapped, ok := err.(interface{ Unwrap() error })
+	return ok && serviceContentionOnly(wrapped.Unwrap())
+}
+
 // WriteServiceHostFailure emits bounded, value-free receipts, including errors
 // swallowed by status translation or backoff. The innermost site owns the receipt
 // across all later boundaries. Joined failures are visited through ordinary
