@@ -718,6 +718,9 @@ func TestManagedService(t *testing.T) {
 		t.Skip("no user manager")
 	}
 	if err != nil || !plan.Observation.Available || plan.Observation.Registered || plan.RequiredPrivilege != "user" || !reflect.DeepEqual(plan.Spec, d) {
+		if advice := localcell.ServiceDirectoryFailure(err).Message(); advice != "" {
+			t.Fatal("user manager preflight failed:", advice)
+		}
 		t.Fatal("user manager preflight failed")
 	}
 	cli, rows := buildServiceBinary(t, "witself"), buildServiceRows(t)

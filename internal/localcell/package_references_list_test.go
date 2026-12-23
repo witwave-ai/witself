@@ -593,6 +593,8 @@ service_descriptor.go
 	(*Cell).writeServiceDescriptor removePrivateFile syncDirectory writeAtomic x2
 	openServiceRecord openPrivateReader openRegularBy
 	validateServiceHost path/filepath.EvalSymlinks x2
+service_directory.go
+	import errors fmt
 service_failure_site.go
 	import errors fmt io sync/atomic
 service_foreground.go

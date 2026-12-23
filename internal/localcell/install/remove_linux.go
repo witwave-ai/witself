@@ -78,6 +78,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	// still holds the session locks.
 	service, err := removeInspectService(ctx, root, r.InstallationID, cell, first)
 	if err != nil {
+		result.DirectoryAdvice = service.advice
 		result.HostRunning = service.hostRunning
 		result.HostLockMissing = service.hostLockMissing
 		result.RecordLockMissing = service.recordLockMissing
@@ -96,7 +97,8 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		return result, removeLockError(ctx, err)
 	}
 	// Both repair and adapter removal take cell locks themselves.
-	if err := removeStopService(ctx, cell, service); err != nil {
+	if err := removeStopService(ctx, cell, &service); err != nil {
+		result.DirectoryAdvice = service.advice
 		return result, err
 	}
 	if ctx.Err() != nil {
@@ -126,7 +128,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		same = last.Locked && last.Manifest.InstallationID == r.InstallationID
 	}
 	if err == nil && sameOperation && same {
-		err = removeUnregistered(ctx, cell, root, service)
+		err = removeUnregistered(ctx, cell, root, &service)
 	} else {
 		err = RemoveFailed
 	}
@@ -134,6 +136,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		return result, RemoveCancelled
 	}
 	if err != nil {
+		result.DirectoryAdvice = service.advice
 		// Repair, unregister and old-boot reconciliation can already have
 		// removed files. Only a read-only recheck can promise a refusal.
 		if !service.registered && !service.repair && maps.Equal(first.Processes, last.Processes) {
@@ -160,6 +163,7 @@ func removeLockError(ctx context.Context, err error) error {
 }
 
 type removeService struct {
+	advice                            localcell.ServiceDirectoryAdvice
 	id                                string
 	record                            unitPaths
 	hostRunning, hostLockMissing      bool
@@ -327,7 +331,7 @@ func removeStopInstall(ctx context.Context, root string, cell *localcell.Cell, f
 	return nil
 }
 
-func removeStopService(ctx context.Context, cell *localcell.Cell, s removeService) error {
+func removeStopService(ctx context.Context, cell *localcell.Cell, s *removeService) error {
 	if ctx.Err() != nil {
 		return RemoveCancelled
 	}
@@ -349,7 +353,11 @@ func removeStopService(ctx context.Context, cell *localcell.Cell, s removeServic
 			return RemoveFailed
 		}
 		if err := s.adapter.Remove(ctx, fresh); err != nil {
-			return removeServiceError(ctx, cell, s.descriptor.Root, err)
+			reason := removeServiceError(ctx, cell, s.descriptor.Root, err)
+			if reason == RemoveFailed {
+				s.advice = localcell.ServiceDirectoryFailure(err)
+			}
+			return reason
 		}
 	}
 	return nil
@@ -382,7 +390,7 @@ func removeServiceError(ctx context.Context, cell *localcell.Cell, root string, 
 	return RemoveFailed
 }
 
-func removeUnregistered(ctx context.Context, cell *localcell.Cell, root string, s removeService) error {
+func removeUnregistered(ctx context.Context, cell *localcell.Cell, root string, s *removeService) error {
 	exists, err := removeHasDescriptor(root)
 	if err != nil || exists != (s.descriptor.Adapter != "") {
 		return RemoveFailed
@@ -428,6 +436,9 @@ func (s *removeService) checkUnit(ctx context.Context, root string, d localcell.
 		return RemoveServiceConflict
 	}
 	s.record = record
+	// Only report evidence from the accepted inspection. Cancellation and
+	// a changed registration record take precedence over its diagnostics.
+	s.advice = localcell.ServiceDirectoryFailure(inspectErr)
 	absent := record.absent()
 	// Under the removal locks, a unit that may exist is classified before
 	// any generic error: by a reachable manager as a conflict, without one as

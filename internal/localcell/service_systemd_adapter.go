@@ -65,6 +65,7 @@ type systemdUserAdapter struct {
 	drain                                             func(context.Context, ServiceDescriptor) error
 	uid, home, runtimeDir, unitDir, systemctl, busctl string
 	unitBase                                          string
+	homeNamed, configNamed                            bool // HOME and XDG_CONFIG_HOME hold the exact paths in use.
 	command                                           serviceManagerCommand
 	owned                                             func(string, os.FileInfo) bool
 	accessible                                        func(string, bool) bool
@@ -72,6 +73,22 @@ type systemdUserAdapter struct {
 	removeFile                                        func(string) error
 	writeUnit                                         func(*os.File, []byte) error
 	unavailable                                       bool
+}
+
+// resolveDirectories also records whether each variable names its directory
+// exactly. A fallback home or a cleaned path can differ from what a shell
+// reaches through the same variable. Keep only that answer, not the spelling.
+func (a *systemdUserAdapter) resolveDirectories(userHome, passwdHome func() (string, error), configHome string) {
+	var named string
+	a.home, a.unitBase, a.unitDir = systemdUserDirectories(func() (string, error) {
+		home, err := userHome()
+		if err == nil {
+			named = home
+		}
+		return home, err
+	}, passwdHome, configHome)
+	a.homeNamed = filepath.IsAbs(named) && named == a.home
+	a.configNamed = filepath.IsAbs(configHome) && configHome == filepath.Dir(filepath.Dir(a.unitDir))
 }
 
 func (a *systemdUserAdapter) lstat(path string) (os.FileInfo, error) {
@@ -188,17 +205,67 @@ func (a *systemdUserAdapter) inspectDirectories(create bool) error {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return serviceSystemdError(ErrServiceOwnershipConflict, step+"type", "not_directory_or_symlink")
 		}
-		if info.Mode().Perm()&0o022 != 0 {
-			return serviceSystemdError(ErrServiceOwnershipConflict, step+"mode", fmt.Sprintf("%04o", info.Mode().Perm()))
-		}
-		if a.owned == nil || !a.owned(path, info) {
-			return serviceSystemdError(ErrServiceOwnershipConflict, step+"owner", "not_current_uid")
+		if err := a.directoryPermissions(path, step, info); err != nil {
+			return err
 		}
 		if !a.directoryAccessible(path, i == len(parts)-1) {
 			return serviceSystemdError(ErrServiceManagerUnavailable, step+"access", "required_access_denied")
 		}
 	}
 	return nil
+}
+
+// Check ownership against the same lstat even when mode wins the refusal.
+// Never suggest a mode change unless ownership is established.
+func (a *systemdUserAdapter) directoryPermissions(path, step string, info os.FileInfo) error {
+	owned := a.owned != nil && a.owned(path, info)
+	var err error
+	switch {
+	case info.Mode().Perm()&0o022 != 0:
+		err = serviceSystemdError(ErrServiceOwnershipConflict, step+"mode", fmt.Sprintf("%04o", info.Mode().Perm()))
+	case !owned:
+		err = serviceSystemdError(ErrServiceOwnershipConflict, step+"owner", "not_current_uid")
+	default:
+		return nil
+	}
+	if a.owned == nil {
+		return err
+	}
+	config := filepath.Dir(filepath.Dir(a.unitDir))
+	if a.unitDir != filepath.Join(config, "systemd", "user") {
+		return err
+	}
+	// An exact XDG_CONFIG_HOME can still name the default directory when HOME
+	// does not name the home.
+	custom := config != filepath.Join(a.home, ".config") || !a.homeNamed && a.configNamed
+	advice := ServiceDirectoryAdvice{Owned: owned, Custom: custom}
+	switch path {
+	case a.home:
+		advice.Directory = ServiceHome
+	case config:
+		advice.Directory = ServiceConfig
+	case filepath.Dir(a.unitDir):
+		advice.Directory = ServiceSystemd
+	case a.unitDir:
+		advice.Directory = ServiceUserUnits
+	case filepath.Join(a.unitDir, "default.target.wants"):
+		advice.Directory = ServiceEnablement
+	default:
+		// An existing ancestor can be the base of a separate config tree
+		// even when the configuration directory itself does not exist.
+		rel, relErr := filepath.Rel(path, config)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			return err
+		}
+		advice.Directory = ServiceConfigParent
+		advice.Levels = 1 + strings.Count(rel, "/")
+	}
+	named := a.homeNamed
+	if custom && advice.Directory != ServiceHome {
+		named = a.configNamed
+	}
+	advice.Uncertain = !named
+	return &ServiceDirectoryError{Cause: err, Advice: advice}
 }
 
 func (a *systemdUserAdapter) directoryAccessible(path string, write bool) bool {
@@ -270,11 +337,8 @@ func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_dir:type", "not_directory_or_symlink")
 	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_dir:mode", fmt.Sprintf("%04o", info.Mode().Perm()))
-	}
-	if a.owned == nil || !a.owned(dir, info) {
-		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_dir:owner", "not_current_uid")
+	if err := a.directoryPermissions(dir, "enablement_dir:", info); err != nil {
+		return err
 	}
 	info, err = a.lstat(link)
 	if errors.Is(err, os.ErrNotExist) {

@@ -1,8 +1,11 @@
 package install
 
+import "github.com/witwave-ai/witself/internal/localcell"
+
 // ServiceResult contains only public installation information. MayHaveChanged
 // includes partial preparation and unsuccessful manager writes.
 type ServiceResult struct {
+	DirectoryAdvice                localcell.ServiceDirectoryAdvice `json:"-"`
 	InstallationID, Endpoint       string
 	AlreadyHealthy, MayHaveChanged bool
 }

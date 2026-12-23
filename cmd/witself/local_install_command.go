@@ -466,6 +466,9 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 	if err != nil {
 		var reason install.RemoveReason
 		if errors.As(err, &reason) {
+			if reason == install.RemoveServiceConflict || reason == install.RemoveFailed {
+				r.note = got.DirectoryAdvice.Message()
+			}
 			if reason == install.RemoveBusy {
 				switch {
 				case got.HostRunning:
@@ -596,6 +599,11 @@ func localServiceCommand(verb string, args []string, a localCellActions, out io.
 		}
 		if reason != install.ServiceFailed && !got.MayHaveChanged {
 			r.Outcome = "refused"
+		}
+		if verb == "register" && reason == install.ServiceConflict {
+			if advice := got.DirectoryAdvice.Message(); advice != "" {
+				message = advice
+			}
 		}
 		r.Reason, r.Message = string(reason), message
 		return r.write(out)

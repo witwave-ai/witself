@@ -6920,6 +6920,12 @@ installation is gone. Use `witself account forget` to finish local cleanup.
 An empty root directory stays if it is a mount point, or if you may not change
 the directory above it.
 
+If removal names an unsafe systemd directory, follow the directory guidance
+below before retrying with the same arguments. A check during unregistering can
+report `failed` even if the same problem would have caused `service_conflict`
+at the start. The service may already be stopped or unregistered, and some
+files may already be gone.
+
 ### `witself local start`
 
 Run `witself local start --root PATH` on Linux amd64 to launch the installed
@@ -6951,7 +6957,10 @@ Both launch commands can return `unsupported` (platform), `request_invalid`,
 `failed` without a message. For `request_invalid` the root ends in a slash or
 is otherwise not in its shortest form, is a link or not a directory, or is
 longer than 86 bytes once links above it are resolved. Other reasons have these
-messages.
+messages, with one exception. When `register` returns `service_conflict`
+because a directory on the systemd path has another owner or can be written
+by others, its message names that directory instead. `start` always uses the
+message in the table.
 
 | Reason | Message |
 |---|---|
@@ -6979,12 +6988,46 @@ clear before reporting `busy`.
   terminal for `start`, the journal for `register`) and in the files below
   `ROOT/logs`, if there are any. `witself local status` shows such a cell as
   `stopped`, or as `interrupted` when the last start did not finish. Removing the installation deletes the database and the checkpoints.
-- `service_conflict` means that the program or the unit was changed, that the
-  unit is not this installation’s, or that your home or a directory of the
-  systemd configuration can be written by others, is not yours or is a link.
-  These are the configuration directory (`~/.config`, or `XDG_CONFIG_HOME` if
-  it is set) and `systemd`, `user` and `default.target.wants` below it.
-  Take the write permission from others with `chmod go-w` and try again.
+- `service_conflict` can mean that the program or unit changed, the unit
+  belongs to a different installation, or a systemd directory is unsafe.
+
+**When registration or removal names a directory.** The check covers the
+path from your home to the configuration directory (normally `~/.config`),
+then `systemd/user` and its `default.target.wants` directory. If you use a
+separate `XDG_CONFIG_HOME`, the check starts there or at its nearest existing
+parent. The message identifies the first directory with an ownership or
+write permission problem without printing your personal path.
+The check also refuses a directory that is a symbolic link. In that case,
+the message does not name the directory.
+
+If you own the directory and the group or others can write to it, the message
+usually gives a command for that directory alone. Use it only if it is safe to
+remove that access. Run it in the same login, with the same `HOME` and
+`XDG_CONFIG_HOME`, and check first that the path still points to that
+directory. For example, the command for `~/.config/systemd` is
+`chmod go-w -- "${HOME:?}/.config/systemd"`. For a parent of a custom
+configuration directory, count up from the absolute configuration path and
+set `DIR` to that parent’s absolute path first. The `:?` stops the command if
+the variable is empty or unset. Never apply the change recursively. If the
+directory is shared or is a link, check the login and configuration with its
+owner instead.
+
+Sometimes no command is safe, and the message gives none:
+
+- You do not own the directory. Check the login and configuration with its
+  owner before trying again.
+- `HOME` is unset or relative. The check then uses the home recorded for your
+  login, and `HOME` in your shell may lead somewhere else.
+- `HOME` or a custom `XDG_CONFIG_HOME` is not in its shortest form, for example
+  because it contains `..` or ends in a slash. The check removes these parts
+  first. If `..` follows a link, your shell can reach a different directory.
+
+In the last two cases the message gives the position in your effective login
+home or configuration directory, also for a parent of a custom directory. Do
+not adapt the example above. Find out which directory is meant, set the
+variable to its full path in the shortest form and try again. The next message
+can then name the directory exactly. A command can still appear when the other
+variable names the directory exactly.
 
 **Check the saved route after either launch.** A busy port can move the API.
 Neither command reads or updates your saved sign-in. Using a stale route

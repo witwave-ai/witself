@@ -81,7 +81,11 @@ func (calls serviceCalls) run(ctx context.Context, path string, register bool) (
 	}
 	if err != nil {
 		s.result.Endpoint, s.result.AlreadyHealthy = "", false
-		return s.result, serviceFailure(err)
+		reason := serviceFailure(err)
+		if register && reason == ServiceConflict {
+			s.result.DirectoryAdvice = localcell.ServiceDirectoryFailure(err)
+		}
+		return s.result, reason
 	}
 	return s.result, nil
 }

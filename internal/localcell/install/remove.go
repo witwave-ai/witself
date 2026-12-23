@@ -1,6 +1,8 @@
 // Package install manages local cell installations.
 package install
 
+import "github.com/witwave-ai/witself/internal/localcell"
+
 // RemoveRequest identifies an installation by both location and identity.
 type RemoveRequest struct {
 	Root           string
@@ -9,6 +11,7 @@ type RemoveRequest struct {
 
 // RemoveResult includes the account whenever the manifest could be read.
 type RemoveResult struct {
+	DirectoryAdvice   localcell.ServiceDirectoryAdvice `json:"-"`
 	AccountID         string
 	HostRunning       bool // The host holds the service lock.
 	HostLockMissing   bool // Offline inspection could not take a missing lock.

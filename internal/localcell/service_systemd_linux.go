@@ -19,14 +19,14 @@ import (
 // or planning an adapter never creates directories, starts a host, or enables
 // lingering. An absent session has the explicit foreground-host fallback.
 func NewServiceAdapter() ServiceAdapter {
-	home, base, unitDir := systemdUserDirectories(os.UserHomeDir, func() (string, error) {
+	a := &systemdUserAdapter{uid: strconv.Itoa(os.Getuid()), runtimeDir: os.Getenv("XDG_RUNTIME_DIR"), unavailable: os.Getuid() != os.Geteuid()}
+	a.resolveDirectories(os.UserHomeDir, func() (string, error) {
 		current, err := user.LookupId(strconv.Itoa(os.Getuid()))
 		if err != nil {
 			return "", err
 		}
 		return current.HomeDir, nil
 	}, os.Getenv("XDG_CONFIG_HOME"))
-	a := &systemdUserAdapter{uid: strconv.Itoa(os.Getuid()), home: home, unitBase: base, unitDir: unitDir, runtimeDir: os.Getenv("XDG_RUNTIME_DIR"), unavailable: os.Getuid() != os.Geteuid()}
 	a.systemctl = systemdTool("systemctl")
 	a.busctl = systemdTool("busctl")
 	a.owned = func(_ string, info os.FileInfo) bool {
