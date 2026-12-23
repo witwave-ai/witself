@@ -105,6 +105,9 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 		t.Skip("no user manager")
 	}
 	if err != nil || !plan.Observation.Available || plan.Observation.Registered {
+		if advice := localcell.ServiceDirectoryFailure(err).Message(); advice != "" {
+			t.Fatal("user manager preflight failed:", advice)
+		}
 		t.Fatal("user manager preflight failed")
 	}
 	unit, _ := adapter.SystemdUnitPaths(d)
