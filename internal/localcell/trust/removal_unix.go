@@ -119,6 +119,20 @@ func (r *Removal) checkEntries(entries []fs.DirEntry) error {
 			if !info.Mode().IsRegular() {
 				return ReasonInstallationForeign
 			}
+		case name == installationEntryName, name == installationEntryTemporary:
+			found, err := readInstallationEntry(r.view.dir, name)
+			if err != nil {
+				return ReasonInstallationInvalid
+			}
+			switch found.kind {
+			case installationEntryValid:
+			case installationEntryAbsent:
+				if err := r.walkError(os.ErrNotExist); err != nil {
+					return err
+				}
+			default:
+				return ReasonInstallationForeign
+			}
 		default:
 			return ReasonInstallationForeign
 		}
@@ -284,6 +298,7 @@ func (r *Removal) Delete() error {
 		}
 	}
 	steps := []func() error{
+		r.deleteEntry,
 		r.deleteDescriptor,
 		func() error { return r.deleteDirectories(removalData) },
 		r.deleteManifest,
@@ -310,6 +325,18 @@ func (r *Removal) removeFile(name string) error {
 		return nil
 	}
 	return err
+}
+
+// The entry goes first and durably, so nothing that a later step deletes is
+// ever missing below a root that still offers its entry.
+func (r *Removal) deleteEntry() error {
+	if err := r.removeFile(installationEntryName); err != nil {
+		return err
+	}
+	if err := r.removeFile(installationEntryTemporary); err != nil {
+		return err
+	}
+	return r.view.dir.Sync()
 }
 
 func (r *Removal) deleteDescriptor() error {

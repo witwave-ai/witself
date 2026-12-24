@@ -475,6 +475,9 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 			}
 			if reason == install.RemoveBusy {
 				switch {
+				case got.HostRunning && s.State == "faulted" && install.RepairSupported:
+					// The earlier status may be out of date, so ask for a new one.
+					r.Message = localRemoveFaultAdvice
 				case got.HostRunning:
 					r.Message = "This installation is running. Stop it with Ctrl-C in its terminal or through its service manager before removing it."
 				case got.HostLockMissing:
@@ -538,6 +541,11 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 	return r.write(out)
 }
 
+// localRemoveFaultAdvice leaves ending the host to repair, which reads the
+// registration record first.
+const localRemoveFaultAdvice = "A service host of this installation is still running, and the cell had a fault when this removal began. " +
+	"Check it with witself local status. If it still shows faulted, run witself local repair, which explains how to end the host. Then run witself local remove again."
+
 // Without the manager, removal sees only the unit folders this login searches.
 func localRemoveOfflineNote(id string) string {
 	return "The systemd user manager could not be reached, so removal checked only the unit folders this login searches. " +
@@ -558,6 +566,10 @@ var localServiceMessages = map[install.ServiceReason]string{
 	install.ServiceRegisteredUnhealthy: "The unit is registered, but its host did not become healthy.",
 	install.ServiceStatusUnavailable:   "The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in.",
 }
+
+// localLaunchFaultAdvice follows the message of a launch that a fault ended.
+const localLaunchFaultAdvice = " The service has a fault. When no service host is running, clear it with witself local repair and the same --root. " +
+	"If a host is still running, that command explains how to end it. Then run this command again."
 
 func localServiceCommand(verb string, args []string, a localCellActions, out io.Writer) int {
 	fs := flag.NewFlagSet("local "+verb, flag.ContinueOnError)
@@ -608,6 +620,9 @@ func localServiceCommand(verb string, args []string, a localCellActions, out io.
 			if advice := got.DirectoryAdvice.Message(); advice != "" {
 				message = advice
 			}
+		}
+		if got.Faulted && (reason == install.ServiceStateRefused || reason == install.ServiceRegisteredUnhealthy) {
+			message += localLaunchFaultAdvice
 		}
 		r.Reason, r.Message = string(reason), message
 		return r.write(out)

@@ -12,12 +12,16 @@ const installationMarker = ".witself-installation.json"
 // ReasonInstallationIncomplete means that this call did not finish. Another
 // creator may have taken over a root that was still empty, so the result gives
 // no right to remove the directory.
+//
+// ReasonEntryInvalid means that the root's entry, or the name its publication
+// uses, is not what this package would have written.
 const (
 	ReasonInstallationManaged     Reason = "installation_managed"
 	ReasonInstallationInvalid     Reason = "installation_invalid"
 	ReasonInstallationBusy        Reason = "installation_busy"
 	ReasonInstallationIncomplete  Reason = "installation_incomplete"
 	ReasonInstallationUnconfirmed Reason = "installation_unconfirmed"
+	ReasonEntryInvalid            Reason = "entry_invalid"
 )
 
 func withWriterSession(ctx context.Context, root string, work func(*writerSession) error) (result error) {

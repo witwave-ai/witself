@@ -974,6 +974,203 @@ func TestLocalRemoveBusyAdvice(t *testing.T) {
 	}
 }
 
+// TestLocalFaultRecoveryAdvice checks every message that leads to a repair, and
+// that no other answer names one.
+func TestLocalFaultRecoveryAdvice(t *testing.T) {
+	const (
+		cannot     = "The service cannot enter the running state."
+		unhealthy  = "The unit is registered, but its host did not become healthy."
+		repair     = " The service has a fault. When no service host is running, clear it with witself local repair and the same --root. If a host is still running, that command explains how to end it. Then run this command again."
+		running    = "This installation is running. Stop it with Ctrl-C in its terminal or through its service manager before removing it."
+		foreground = "If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. "
+		unit       = "witself-cell-" + liID + ".service"
+	)
+	none := func(t *testing.T) localCellActions {
+		return localCellActions{
+			start: func(context.Context, string) (install.ServiceResult, error) {
+				t.Fatal("unexpected start")
+				return install.ServiceResult{}, nil
+			},
+			register: func(context.Context, string) (install.ServiceResult, error) {
+				t.Fatal("unexpected register")
+				return install.ServiceResult{}, nil
+			},
+			repair: func(context.Context, string) install.RepairResult {
+				t.Fatal("unexpected repair")
+				return install.RepairResult{}
+			},
+			status: func(context.Context, string) (install.StatusResult, error) {
+				t.Fatal("unexpected status")
+				return install.StatusResult{}, nil
+			},
+			remove: func(context.Context, install.RemoveRequest) (install.RemoveResult, error) {
+				t.Fatal("unexpected removal")
+				return install.RemoveResult{}, nil
+			},
+		}
+	}
+	for _, verb := range []string{"start", "register"} {
+		for _, tc := range []struct {
+			name             string
+			reason           install.ServiceReason
+			faulted, changed bool
+			outcome, message string
+		}{
+			{"unchanged", install.ServiceStateRefused, true, false, "refused", cannot + repair},
+			{"prepared", install.ServiceStateRefused, true, true, "failed", cannot + repair},
+			{"applied", install.ServiceRegisteredUnhealthy, true, true, "failed", unhealthy + repair},
+			{"maintenance", install.ServiceStateRefused, false, true, "failed", cannot},
+			{"no-evidence", install.ServiceRegisteredUnhealthy, false, true, "failed", unhealthy},
+			// A result that names another cause never leads to a repair.
+			{"conflict", install.ServiceConflict, true, false, "refused", "The service or its program could not be matched to this installation."},
+			{"busy", install.ServiceBusy, true, false, "refused", "The installation is busy. If a foreground host is running, end it before trying again."},
+			{"cancelled", install.ServiceCancelled, true, true, "failed", ""},
+			{"status-lost", install.ServiceStatusUnavailable, true, true, "failed", "The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in."},
+		} {
+			t.Run(verb+"/"+tc.name, func(t *testing.T) {
+				f, a, calls := liSetup(t), none(t), 0
+				call := func(_ context.Context, root string) (install.ServiceResult, error) {
+					calls++
+					if root != f.root {
+						t.Fatal("wrong root")
+					}
+					return install.ServiceResult{InstallationID: liID, Faulted: tc.faulted, MayHaveChanged: tc.changed}, tc.reason
+				}
+				if verb == "start" {
+					a.start = call
+				} else {
+					a.register = call
+				}
+				out, stderr, code := capturePlanCLI(t, func() int { return localServiceCommand(verb, []string{"--root", f.root}, a, os.Stdout) })
+				got := liReceipt(t, code, out, stderr, 1)
+				if want := (localCellReceipt{Operation: verb, Outcome: tc.outcome, Reason: string(tc.reason), InstallationID: liID, Message: tc.message}); got != want {
+					if !strings.Contains(tc.message, "repair") && strings.Contains(got.Message, "repair") {
+						t.Fatalf("%s message contains wrong advice", tc.name)
+					}
+					t.Fatalf("launch message or outcome differs: %q", got.Message)
+				}
+				if calls != 1 {
+					t.Fatalf("%d launches, want 1", calls)
+				}
+			})
+		}
+	}
+
+	busy := running
+	if install.RepairSupported {
+		busy = "A service host of this installation is still running, and the cell had a fault when this removal began. Check it with witself local status. If it still shows faulted, run witself local repair, which explains how to end the host. Then run witself local remove again."
+	}
+	for _, tc := range []struct {
+		name, state, id string
+		result          install.RemoveResult
+		err             error
+		reason, message string
+		removals        int
+	}{
+		{"faulted-host", "faulted", liID, install.RemoveResult{HostRunning: true}, install.RemoveBusy, "busy", busy, 1},
+		{"other-state", "running", liID, install.RemoveResult{HostRunning: true}, install.RemoveBusy, "busy", running, 1},
+		{"old-fault-alone", "faulted", liID, install.RemoveResult{}, install.RemoveBusy, "busy", liRetry, 1},
+		{"unverified", "faulted", liID, install.RemoveResult{ProcessUnverified: true}, install.RemoveBusy, "busy", "A process with a number this installation recorded is running, but it cannot be identified as this installation's. Check that process before removing.", 1},
+		{"lock-missing", "faulted", liID, install.RemoveResult{HostLockMissing: true}, install.RemoveBusy, "busy", "The host lock file is missing. Retry removal from a login where the systemd user manager is available.", 1},
+		{"replaced", "faulted", "lc_bbcdefghijklmnop", install.RemoveResult{HostRunning: true}, install.RemoveBusy, "other_installation", "", 0},
+		{"replaced-later", "faulted", liID, install.RemoveResult{HostRunning: true}, install.RemoveOtherInstallation, "other_installation", "", 1},
+		{"conflict", "faulted", liID, install.RemoveResult{HostRunning: true}, install.RemoveServiceConflict, "service_conflict", "", 1},
+		{"cancelled", "faulted", liID, install.RemoveResult{HostRunning: true}, install.RemoveCancelled, "cancelled", "", 1},
+		{"removed", "faulted", liID, install.RemoveResult{AccountID: liAccount}, nil, "", "", 1},
+	} {
+		t.Run("remove/"+tc.name, func(t *testing.T) {
+			f := liSetup(t)
+			liSave(t, "test")
+			statuses, removals := 0, 0
+			a := none(t)
+			a.load, a.free, a.deleteIf = f.a.load, f.a.free, f.a.deleteIf
+			a.status = func(context.Context, string) (install.StatusResult, error) {
+				statuses++
+				return install.StatusResult{InstallationID: tc.id, State: tc.state, AccountID: liAccount, Endpoint: liEndpoint}, nil
+			}
+			a.remove = func(context.Context, install.RemoveRequest) (install.RemoveResult, error) {
+				removals++
+				return tc.result, tc.err
+			}
+			f.a = a
+			before := lcaTree(t, f.parent)
+			if tc.err == nil {
+				if got := f.call(t.Context(), t, "remove", "test", 0); got != (localCellReceipt{Operation: "remove", Outcome: "succeeded", SignIn: "cleared"}) {
+					t.Fatal("a finished removal reports the earlier fault")
+				}
+			} else {
+				got := f.call(t.Context(), t, "remove", "test", 1)
+				if got.Reason != tc.reason || got.Outcome == "succeeded" || tc.message != "" && got.Message != tc.message {
+					t.Fatalf("busy message or reason differs: %s %q", got.Reason, got.Message)
+				}
+				if tc.message == "" && strings.Contains(got.Message, "repair") {
+					t.Fatalf("%s message contains wrong advice", tc.name)
+				}
+				if install.RepairSupported && tc.name == "faulted-host" && (strings.Contains(got.Message, "Ctrl-C") || strings.Contains(got.Message, "systemctl")) {
+					t.Fatal("removal names a command that stops the host")
+				}
+				if !maps.Equal(before, lcaTree(t, f.parent)) {
+					t.Fatal("a refused removal changed the sign-in")
+				}
+			}
+			if statuses != 1 || removals != tc.removals {
+				t.Fatalf("%d status reads and %d removals", statuses, removals)
+			}
+		})
+	}
+
+	const drops = "Nothing was changed. A write of the service record was interrupted, and it is not this command's own. "
+	for _, tc := range []struct {
+		name    string
+		result  install.RepairResult
+		message string // the whole message, or the end of a pending one
+	}{
+		{"recorded", install.RepairResult{Reason: install.RepairHostRunning, Registration: install.RepairRegistered, Unit: unit, Marked: true},
+			"Nothing was changed. A service host is running. " + foreground + "Only if the recorded unit runs this installation's host instead, run systemctl --user stop " + unit + ". This command did not ask the service manager, so check the unit first. Then run this command again."},
+		{"none", install.RepairResult{Reason: install.RepairHostRunning, Registration: install.RepairUnregistered, Marked: true},
+			"Nothing was changed. A service host is running. " + foreground + "Then run this command again."},
+		{"unreadable", install.RepairResult{Reason: install.RepairHostRunning, Registration: install.RepairRegistrationUnreadable, Marked: true},
+			"Nothing was changed. A service host is running. The registration record cannot be read, so no unit is named here. " + foreground + "Then run this command again."},
+		{"pending-failures", install.RepairResult{Reason: install.RepairRecordWritePending, Failures: true},
+			"It then requests running and starts a service host, which only reports the fault. End that host with Ctrl-C in its terminal, or without a terminal with a normal SIGTERM from the program that started it. Then run this command again."},
+		{"pending-marked", install.RepairResult{Reason: install.RepairRecordWritePending, Marked: true},
+			"It then refuses because of the fault. After that, run this command again."},
+		{"maintenance", install.RepairResult{Reason: install.RepairMaintenance, Marked: true, Registration: install.RepairRegistered, Unit: unit},
+			"Nothing was changed. The cell is under maintenance, which this command does not end."},
+		{"replaced", install.RepairResult{Reason: install.RepairOperationOpen, Marked: true, Registration: install.RepairRegistered, Unit: unit},
+			"Nothing was changed. While this command ran, a lock of this cell was held or no longer valid, or the records of this cell changed. Check witself local status before running this command again."},
+	} {
+		t.Run("repair/"+tc.name, func(t *testing.T) {
+			f, a, calls := liSetup(t), none(t), 0
+			tc.result.InstallationID = liID
+			a.repair = func(context.Context, string) install.RepairResult {
+				calls++
+				return tc.result
+			}
+			out, stderr, code := capturePlanCLI(t, func() int { return localRepairCommand(t.Context(), []string{"--root", f.root}, a, nil, os.Stdout) })
+			var got localRepairReceipt
+			liMust(t, json.Unmarshal([]byte(out), &got))
+			message := got.Message
+			if strings.HasPrefix(tc.name, "pending-") {
+				// The sentences between only describe witself local start.
+				if !strings.HasPrefix(message, drops) {
+					t.Fatal("the pending write is not named first")
+				}
+				message = message[max(0, len(message)-len(tc.message)):]
+			}
+			if message != tc.message {
+				t.Fatalf("foreground advice differs: %q", got.Message)
+			}
+			if named := strings.Contains(got.Message, unit); named != (tc.name == "recorded") {
+				t.Fatal("a unit is named without a matching record, or the recorded one is not")
+			}
+			if calls != 1 || code != 1 || stderr != "" || got.Outcome != "refused" || got.Reason != string(tc.result.Reason) {
+				t.Fatalf("%d repairs, exit %d, %s %s", calls, code, got.Outcome, got.Reason)
+			}
+		})
+	}
+}
+
 func TestAccountForgetAgentTokens(t *testing.T) {
 	for _, only := range []bool{true, false} {
 		f := liSetup(t)

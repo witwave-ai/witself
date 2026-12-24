@@ -21,12 +21,15 @@ func openTestRemoval(t *testing.T, root string) *Removal {
 }
 
 func TestRemovalDeleteStops(t *testing.T) {
-	for cut := 1; cut <= 8; cut++ {
+	for cut := 1; cut <= 9; cut++ {
 		t.Run(fmt.Sprint(cut), func(t *testing.T) {
 			root := installedRoot(t)
 			requireInstallationPublishFixture(t, os.Mkdir(filepath.Join(root, "service"), 0700))
 			for _, name := range []string{"service/descriptor.json", "manifest.json", ".pending-2", ".owner.lock"} {
 				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, name), nil, 0600))
+			}
+			for _, name := range []string{installationEntryName, installationEntryTemporary} {
+				entryTestLink(t, root, name, entryTestText)
 			}
 			r := openTestRemoval(t, root)
 			requireInstallationPublishFixture(t, r.Lock(t.Context()))
@@ -43,15 +46,16 @@ func TestRemovalDeleteStops(t *testing.T) {
 			}
 			requireInstallationPublishFixture(t, r.Close())
 			for name, through := range map[string]int{
-				"service/descriptor.json": 1, "service": 2, ".pending-2": 3, "manifest.json": 3,
-				"payload": 4, "trust": 4, "channel": 4, ".owner.lock": 5, ".service-host.lock": 5, installationMarker: 7,
+				installationEntryName: 1, installationEntryTemporary: 1,
+				"service/descriptor.json": 2, "service": 3, ".pending-2": 4, "manifest.json": 4,
+				"payload": 5, "trust": 5, "channel": 5, ".owner.lock": 6, ".service-host.lock": 6, installationMarker: 8,
 			} {
 				_, err := os.Lstat(filepath.Join(root, name))
 				if cut <= through && err != nil || cut > through && !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("wrong lifetime of %s before step %d", name, cut)
 				}
 			}
-			if cut == 8 {
+			if cut == 9 {
 				if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
 					t.Fatal("expected empty directory after record removal")
 				}
@@ -81,7 +85,7 @@ func TestRemovalKeepsUndeletableRoot(t *testing.T) {
 	requireInstallationPublishFixture(t, r.Lock(t.Context()))
 	parent := filepath.Dir(root)
 	r.before = func(step int) error {
-		if step == 8 {
+		if step == 9 {
 			return os.Chmod(parent, 0500)
 		}
 		return nil
@@ -99,7 +103,7 @@ func TestRemovalKeepsUndeletableRoot(t *testing.T) {
 	r = openTestRemoval(t, root)
 	requireInstallationPublishFixture(t, r.Lock(t.Context()))
 	r.before = func(step int) error {
-		if step == 8 {
+		if step == 9 {
 			return os.WriteFile(filepath.Join(root, "new"), nil, 0600)
 		}
 		return nil
@@ -158,12 +162,12 @@ func TestRemovalLocks(t *testing.T) {
 		var seen int
 		a.before = func(step int) error {
 			switch step {
-			case 6, 7:
+			case 7, 8:
 				seen++
 				if err := b.Lock(ctx); err != ReasonInstallationBusy {
 					t.Fatalf("record did not exclude second removal at step %d", step)
 				}
-			case 8:
+			case 9:
 				return ReasonStateIO
 			}
 			return nil
@@ -193,7 +197,7 @@ func TestRemovalNewNames(t *testing.T) {
 		requireInstallationPublishFixture(t, r.Lock(t.Context()))
 		var replacement map[string]installationEntry
 		r.before = func(step int) error {
-			if step == 2 {
+			if step == 3 {
 				requireInstallationPublishFixture(t, os.Rename(root, root+".moved"))
 				requireInstallationPublishFixture(t, CreateInstallation(t.Context(), root, testInstallationID))
 				replacement = installationSnapshot(t, root)
@@ -213,13 +217,13 @@ func TestRemovalNewNames(t *testing.T) {
 			var before map[string]installationEntry
 			r.before = func(step int) error {
 				switch {
-				case change == "owner" && step == 6:
+				case change == "owner" && step == 7:
 					requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, ".owner.lock"), nil, 0600))
-				case change == "record" && step == 6:
+				case change == "record" && step == 7:
 					path := filepath.Join(root, installationMarker)
 					requireInstallationPublishFixture(t, os.Remove(path))
 					requireInstallationPublishFixture(t, os.WriteFile(path, r.view.raw, 0600))
-				case change == "root" && step == 8:
+				case change == "root" && step == 9:
 					requireInstallationPublishFixture(t, os.Rename(root, root+".moved"))
 					requireInstallationPublishFixture(t, os.Mkdir(root, 0700))
 				default:
@@ -331,7 +335,7 @@ func TestRemovalWritableWalk(t *testing.T) {
 			requireInstallationPublishFixture(t, r.Lock(t.Context()))
 			seen := false
 			r.before = func(step int) error {
-				if step == 2 {
+				if step == 3 {
 					r.device = func(f *os.File) (uint64, error) {
 						if f.Name() == dir {
 							seen = true
@@ -360,7 +364,7 @@ func TestRemovalWritableWalk(t *testing.T) {
 		requireInstallationPublishFixture(t, os.Mkdir(home, 0700))
 		requireInstallationPublishFixture(t, r.Lock(t.Context()))
 		r.before = func(step int) error {
-			if step == 2 {
+			if step == 3 {
 				requireInstallationPublishFixture(t, os.Remove(home))
 				requireInstallationPublishFixture(t, os.Symlink(outside, home))
 			}
@@ -383,7 +387,7 @@ func TestRemovalNonemptyRootWithReadOnlyParent(t *testing.T) {
 	parent := filepath.Dir(root)
 	extra := filepath.Join(root, "new")
 	r.before = func(step int) error {
-		if step == 8 {
+		if step == 9 {
 			requireInstallationPublishFixture(t, os.WriteFile(extra, nil, 0600))
 			return os.Chmod(parent, 0500)
 		}

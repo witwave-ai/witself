@@ -6922,7 +6922,8 @@ Usage errors exit 2. Exit 1 reasons are `request_invalid`, `sign_in_unavailable`
 `service_conflict`, `busy`, `cancelled`, `failed` or `sign_in_not_cleared`.
 Cancellation during inspection is a refusal. Once removal begins, `busy` or
 `cancelled` can follow a service stop, and `failed` can follow partial
-deletion. Retry with the same arguments. For `sign_in_not_cleared` the
+deletion. Retry with the same arguments, unless the message names a step to
+take first. For `sign_in_not_cleared` the
 installation is gone. Use `witself account forget` to finish local cleanup.
 An empty root directory stays if it is a mount point, or if you may not change
 the directory above it.
@@ -6965,10 +6966,12 @@ Both launch commands can return `unsupported` (platform), `request_invalid`,
 `failed` without a message. For `request_invalid` the root ends in a slash or
 is otherwise not in its shortest form, is a link or not a directory, or is
 longer than 86 bytes once links above it are resolved. Other reasons have these
-messages, with one exception. When `register` returns `service_conflict`
+messages, with two exceptions. When `register` returns `service_conflict`
 because a directory on the systemd path has another owner or can be written
-by others, its message names that directory instead. `start` always uses the
-message in the table.
+by others, its message names that directory instead. For the same conflict,
+`start` uses the message in the table. When either command confirms a fault, it
+adds how to use [`witself local repair`](#witself-local-repair) to the message
+for `state_refused`, and `register` also to the one for `registered_unhealthy`.
 
 | Reason | Message |
 |---|---|
@@ -6991,12 +6994,17 @@ user manager is restarting, retry `register` when it finishes.
   in a fault. Look with `systemctl --user status UNIT` and
   `journalctl --user -u UNIT`. `systemctl --user stop UNIT` stops the cell. The
   unit stays enabled and starts again at the next login, and `register` starts
-  it again at once. A cold checkpoint needs the cell stopped.
+  it again at once. A cold checkpoint needs the cell stopped. If the service
+  record already held a fault when the command began and the host still runs, the
+  reason is `busy` too. The message then does not name `witself local repair`,
+  but `witself local status` shows `faulted`.
 - `state_refused` means that the cell is in maintenance, or that it was stopped
   for good: after five failures within ten minutes, or when one of its programs
-  could not be stopped. Trying again does not help. Look for the cause in the host’s output (the
-  terminal for `start`, the journal for `register`) and in the files below
-  `ROOT/logs`, if there are any. `witself local status` shows a cell that was
+  could not be stopped. Trying again does not help. For a fault, but not for
+  maintenance, the message also names `witself local repair`. Look for the
+  cause in the host’s output (the terminal for `start`, the journal for
+  `register`) and in the files below `ROOT/logs`, if there are any.
+  `witself local status` shows a cell that was
   stopped for good as `faulted`. End its service host, then clear the fault with
   [`witself local repair`](#witself-local-repair), which keeps the database and
   the checkpoints. No repair ends maintenance. Removing the installation deletes the database and the checkpoints.
@@ -7076,6 +7084,11 @@ the host lock is free or missing. This works with or without a registered
 unit. If the manager confirms an owned registration, removal can also ask a
 running host to shut down before unregistering the unit. Otherwise a held
 host lock reports `busy`. Stop a foreground host with Ctrl-C in its terminal.
+If the cell was `faulted` when this removal began, and this platform has
+`witself local repair`, the message gives the order instead: check
+`witself local status`, run `witself local repair` if the cell is still
+`faulted`, end the host as that command explains, and then run the removal
+again. The removal itself names no command that stops a host.
 
 If the manager is unreachable, removal can proceed only when there is
 no `service/registered` record or both recorded entries are gone. All unit
@@ -7126,11 +7139,28 @@ Help exits 0 and usage errors exit 2. A parsed command returns one JSON line.
 Success exits 0 and includes `operation`, `outcome`, `installation_id`,
 `state` of `running`, `ready` of `true`, the current `endpoint` and `message`.
 The command waits up to five minutes after registration for the manager’s
-actual host to confirm health and prints nothing meanwhile. It ends early when
-the manager reports the unit as failed. Ctrl-C ends only the wait: the unit
-stays registered and may still be starting, and the same command can be
-repeated. Repeating it on a healthy unit observes the host without rewriting
-intent or restarting it.
+actual host to confirm health and prints nothing meanwhile. A failed unit or a
+fault ends the wait early:
+
+- If the unit’s own host or its service records show a fault while the command
+  confirms that host, the message names
+  [`witself local repair`](#witself-local-repair). The reason is
+  `registered_unhealthy` if this command registered the unit, which then stays
+  registered. Otherwise it is `state_refused`. Run `register` again after the
+  repair.
+- If the manager reports the unit that this command registered as failed, the
+  reason is `registered_unhealthy` and the message does not name
+  `witself local repair`. Check `witself local status`, and use the repair only if
+  it shows `faulted`.
+
+The command does not confirm a fault that the service record already held when
+it began. While the host of that cell still runs, the reason is `busy` and the
+message does not name `witself local repair`, but `witself local status` shows
+`faulted`.
+
+Ctrl-C ends only the wait: the unit stays registered and may still be starting,
+and the same command can be repeated. Repeating it on a healthy unit observes
+the host without rewriting intent or restarting it.
 
 The message begins “The unit is registered and healthy.” or “The unit was
 already registered and healthy.” It continues “The saved route was not
@@ -7197,10 +7227,26 @@ they are empty or false.
 | `write_failed` | A record could not be written, and the fault may still be recorded. If the disk is full, free some space before running the command again. Run `witself local status`. |
 | `unsupported` | This platform has no service host. The receipt has no message. |
 
-**End the service host first.** A faulted host stays alive. Press Ctrl-C in the
-terminal of a foreground host, even if the cell has a recorded unit. For a host
-running under a registered service, run `systemctl --user stop` with the unit
-name from the message.
+**End the service host first.** A faulted host stays alive, and `repair` does not
+stop it: you end it yourself. Before you act, find out how this host was
+started. The command reads only the record of the registration and does not ask
+the service manager.
+
+- Press Ctrl-C in the terminal of a foreground host, even if the cell has a
+  recorded unit.
+- For a foreground host without a terminal, use the program that started
+  `witself local start`, for example a supervisor or a script. Have it end that
+  host with a normal SIGTERM, which the host handles like Ctrl-C. Do not guess a
+  process number, match processes by name, force the end or signal the programs
+  of the cell.
+- For a host that runs under the registered service, first check with
+  `systemctl --user status` that the unit from the message is active and belongs
+  to this installation. Then run `systemctl --user stop` with that unit name. If
+  the message names no unit, do not stop one.
+
+Run `witself local repair` again only after the host has ended. While it still
+runs, the command changes nothing and reports `host_running` or `busy`.
+
 If the host could not stop one of the cell’s programs, stopping the unit lets the
 service manager end that program. A forced end can leave the database to recover
 at its next start.
@@ -7229,8 +7275,9 @@ the message says which case applies:
 - With the mark in the service record, `start` then refuses with
   `state_refused`. Run `repair` again. The requested state is now `stopped`.
 - With only the recorded failures, `start` then requests `running` and starts a
-  service host that only reports the fault. End it with Ctrl-C and run `repair`
-  again.
+  service host that only reports the fault. End it with Ctrl-C, or without a
+  terminal with a normal SIGTERM from the program that started it, and run
+  `repair` again.
 - Without a fault, `start` then requests `running` and starts the cell in the
   terminal.
 

@@ -38,6 +38,9 @@ func InstallGeneration(ctx context.Context, root, id string, b SetBundle, instal
 		if err := stageAcceptedGeneration(ctx, s, g, b.Archives, clock, DefaultPayloadBudget); err != nil {
 			return err
 		}
+		if err := publishInstallationEntry(ctx, s, nil, installationEntryText(g.Name, g.Host)); err != nil {
+			return err
+		}
 		if _, _, err := activate(ctx, s, g.Name, clock); err != nil {
 			return err
 		}

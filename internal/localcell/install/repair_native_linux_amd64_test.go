@@ -100,13 +100,13 @@ func (s *managedService) cleared(before localcell.ServiceDescriptor, advice stri
 	s.descriptor.DesiredState = "running"
 }
 
-// ended interrupts a host that started no program and joins that one child. A
+// ended signals a host that started no program and joins that one child. A
 // host that outlives the bound is killed, joined and a failure. The identities
 // of earlier programs are not asked: this host has none of its own.
-func (s *managedService) ended(cmd *exec.Cmd) {
+func (s *managedService) ended(cmd *exec.Cmd, end syscall.Signal) {
 	t := s.t
 	t.Helper()
-	interrupted := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
+	interrupted := syscall.Kill(-cmd.Process.Pid, end)
 	if interrupted != nil {
 		_ = cmd.Process.Kill()
 	}
@@ -167,7 +167,7 @@ func (s *managedService) repairForeground(desired string) {
 		// A live host stops the programs, stays and is refused.
 		before = s.faulted(desired, true)
 		s.observed("faulted")
-		s.repair(1, RepairHostRunning, desired, "End it with Ctrl-C")
+		s.repair(1, RepairHostRunning, desired, "press Ctrl-C there")
 		s.reap(host, false)
 	}
 	s.repaired(before, "run witself local start.")
@@ -334,8 +334,10 @@ func (s *managedService) repairPending(marked, faulted bool) {
 	case faulted:
 		cmd := s.launched()
 		s.observed("faulted")
-		s.repair(1, RepairHostRunning, "running", "End it with Ctrl-C")
-		s.ended(cmd)
+		// This host has no terminal, so the row ends it as the advice then says.
+		s.repair(1, RepairHostRunning, "running", "press Ctrl-C there. "+
+			"If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM.")
+		s.ended(cmd, syscall.SIGTERM)
 	default:
 		s.descriptor = d
 		s.descriptor.Revision++ // the drop of the cut write

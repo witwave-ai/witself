@@ -3,9 +3,12 @@ package install
 import "github.com/witwave-ai/witself/internal/localcell"
 
 // ServiceResult contains only public installation information. MayHaveChanged
-// includes partial preparation and unsuccessful manager writes.
+// includes partial preparation and unsuccessful manager writes. Faulted is set
+// only when this call ended because it matched a current fault to this
+// installation. It tells a fault from maintenance, which has the same reason.
 type ServiceResult struct {
 	DirectoryAdvice                localcell.ServiceDirectoryAdvice `json:"-"`
+	Faulted                        bool                             `json:"-"`
 	InstallationID, Endpoint       string
 	AlreadyHealthy, MayHaveChanged bool
 }
