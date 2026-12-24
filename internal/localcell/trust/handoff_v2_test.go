@@ -856,7 +856,8 @@ type handoffV2SourceViolation struct {
 
 func handoffV2ScanSources(files map[string]*ast.File) []handoffV2SourceViolation {
 	const codec = "handoff_v2.go"
-	const authorizedTest = "handoff_v2_test.go"
+	// Exactly these two names, never a pattern.
+	authorized := map[string]bool{"handoff_v2_test.go": true, "handoff_bridge.go": true}
 
 	var violations []handoffV2SourceViolation
 	deny := func(name, kind string) {
@@ -941,7 +942,7 @@ func handoffV2ScanSources(files map[string]*ast.File) []handoffV2SourceViolation
 		return true
 	})
 	for name, file := range files {
-		if name == codec || name == authorizedTest {
+		if name == codec || authorized[name] {
 			continue
 		}
 		kind := "ordinary-reference"
@@ -1012,6 +1013,24 @@ func TestHandoffV2Isolated(t *testing.T) {
 		want := []handoffV2SourceViolation{{name, "other-test-reference"}}
 		if got := handoffV2ScanSources(files); !reflect.DeepEqual(got, want) {
 			t.Fatal("forbidden reference from another test must be detected")
+		}
+	})
+	t.Run("authorized-bridge-fixture", func(t *testing.T) {
+		files := maps.Clone(fixture)
+		const name = "handoff_bridge.go"
+		files[name] = parse(t, name, "package trust; func allowedBridge() { decodeHandoffV2() }")
+		var want []handoffV2SourceViolation
+		if got := handoffV2ScanSources(files); !reflect.DeepEqual(got, want) {
+			t.Fatal("the bridge's reference must be authorized")
+		}
+	})
+	t.Run("near-name-fixture", func(t *testing.T) {
+		files := maps.Clone(fixture)
+		const name = "handoff_bridge_extra.go"
+		files[name] = parse(t, name, "package trust; func forbidden() { decodeHandoffV2() }")
+		want := []handoffV2SourceViolation{{name, "ordinary-reference"}}
+		if got := handoffV2ScanSources(files); !reflect.DeepEqual(got, want) {
+			t.Fatal("a name that only resembles the bridge's must be refused")
 		}
 	})
 	for name, tc := range map[string]struct{ code, kind string }{

@@ -66,3 +66,16 @@ func (s *writerSession) writeRecord(ctx context.Context, dir, name string, value
 	}
 	return err
 }
+
+// writeRecordBytes writes the caller's exact bytes in the steps of writeRecord.
+func (s *writerSession) writeRecordBytes(ctx context.Context, dir, name string, data []byte) error {
+	prefix := ".handoff-tmp-"
+	if name == "trust-state.json" {
+		prefix = ".trust-state-"
+	}
+	err := writeJSONBytesRecord(dir, name, prefix, data, func(step string) error { return s.before(ctx, step) })
+	if err == nil && s.observe != nil {
+		s.observe("published " + name)
+	}
+	return err
+}
