@@ -54,7 +54,12 @@ func TestInstallationWriterCompatibility(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(sum, "%q %o %q\n", name, e.mode, e.data)
 	}
-	if got := base64.StdEncoding.EncodeToString(sum.Sum(nil)); got != "6FMMHj4cCgr8YYNowVBaTLpqbqxJhq1SIckolFmqr/8=" {
+	// LC-JOURNAL-SWAP1 recomputed this hash from the lane's own run on
+	// darwin/arm64 (Go 1.27.5). The hash's input is a journal normalized by
+	// an in-memory unmarshal-then-marshal that uses the current HandoffJournal
+	// struct tags, so the hash is invariant across platforms. The owner's
+	// Linux replay confirms the value or asks for a fresh recompute.
+	if got := base64.StdEncoding.EncodeToString(sum.Sum(nil)); got != "JcUCZkaOS20+vfRf6wC9m6lVF7jCfVZ2feAu055Wk/0=" {
 		t.Fatalf("lifecycle differs: %s", got)
 	}
 }

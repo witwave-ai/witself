@@ -8,7 +8,7 @@ import (
 )
 
 func TestInitialInstallationRecords(t *testing.T) {
-	const wantJournal = `{"version":1,"revision":0,"generations":{}}`
+	const wantJournal = `{"generations":{},"revision":0,"version":2}`
 	const wantReceipt = `{"channel":"unmanaged","revision":0}`
 	wantState := StateSnapshot{
 		FormatVersion: 1,

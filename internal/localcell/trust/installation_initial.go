@@ -10,10 +10,11 @@ type InstallationRecords struct {
 }
 
 // InitialInstallationRecords encodes the initial private records as three
-// independently owned byte slices.
+// independently owned byte slices. The journal is the version 2 encoding of the
+// empty journal at revision 0.
 func InitialInstallationRecords() (InstallationRecords, error) {
-	journal, err := json.Marshal(HandoffJournal{
-		Version:     1,
+	journal, err := encodeHandoffJournal(HandoffJournal{
+		Version:     2,
 		Generations: map[string]HandoffRecord{},
 	})
 	if err != nil || len(journal) > maxStateBytes {

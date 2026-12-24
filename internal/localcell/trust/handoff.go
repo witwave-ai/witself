@@ -32,18 +32,18 @@ type HandoffRecord struct {
 }
 
 // HandoffPredecessor names the generation and activation revision that a row
-// replaced. It is a member of HandoffRecord that only the version 2 bridge
-// populates. The member's JSON tag "-" keeps the bytes on disk unchanged until
-// LC-JOURNAL-SWAP1.
+// replaced. The journal on disk carries it through the version 2 codec. The
+// member's JSON tag "-" keeps it out of the struct's own JSON form, which is
+// not the form on disk.
 type HandoffPredecessor struct {
 	Generation string
 	Revision   uint64
 }
 
 // HandoffAnchor holds the document and installed digests recorded at staging.
-// It is a member of HandoffRecord that only the version 2 bridge populates. The
-// member's JSON tag "-" keeps the bytes on disk unchanged until
-// LC-JOURNAL-SWAP1.
+// The journal on disk carries it through the version 2 codec. The member's
+// JSON tag "-" keeps it out of the struct's own JSON form, which is not the
+// form on disk.
 type HandoffAnchor struct {
 	Document  string
 	Installed string
@@ -247,40 +247,23 @@ func writeProducedRecord(dir, name, prefix string, produce func() ([]byte, error
 }
 
 func loadHandoff(root string) (HandoffJournal, error) {
-	j := HandoffJournal{Version: 1, Generations: map[string]HandoffRecord{}}
-	err := readPrivateJSON(filepath.Join(root, "payload"), "handoff.json", &j)
+	var j HandoffJournal
+	err := withPrivateRecordBytes(filepath.Join(root, "payload"), "handoff.json", func(b []byte) error {
+		if handoffVersionProbe(b) {
+			return ReasonInstallationOutdated
+		}
+		loaded, decErr := decodeHandoffJournal(b)
+		if decErr != nil {
+			return decErr
+		}
+		j = loaded
+		return nil
+	})
 	if errors.Is(err, os.ErrNotExist) {
-		return j, ReasonInstallationInvalid
+		return HandoffJournal{}, ReasonInstallationInvalid
 	}
 	if err != nil {
-		return j, err
-	}
-	if j.Version != 1 || j.Generations == nil || len(j.Generations) > 1024 {
-		return j, ReasonStateInvalid
-	}
-	active, activating := 0, 0
-	for name, r := range j.Generations {
-		if !validGenerationName(name) {
-			return j, ReasonStateInvalid
-		}
-		switch r.State {
-		case "staged", "activating", "faulted", "retired":
-		case "activated", "superseded":
-			if r.Receipt == nil || r.Receipt.Generation != name {
-				return j, ReasonStateInvalid
-			}
-		default:
-			return j, ReasonStateInvalid
-		}
-		if r.State == "activated" {
-			active++
-		}
-		if r.State == "activating" {
-			activating++
-		}
-	}
-	if active > 1 || activating > 1 {
-		return j, ReasonStateInvalid
+		return HandoffJournal{}, err
 	}
 	return j, nil
 }
@@ -290,7 +273,15 @@ func saveHandoff(ctx context.Context, s *writerSession, j *HandoffJournal) error
 		return ReasonStateInvalid
 	}
 	j.Revision++
-	return s.writeRecord(ctx, filepath.Join(s.root, "payload"), "handoff.json", j)
+	j.Version = 2
+	if j.Generations == nil {
+		j.Generations = map[string]HandoffRecord{}
+	}
+	data, err := encodeHandoffJournal(*j)
+	if err != nil {
+		return err
+	}
+	return s.writeRecordBytes(ctx, filepath.Join(s.root, "payload"), "handoff.json", data)
 }
 
 // Persist the caller's accepted authority separately from each generation's
@@ -349,19 +340,37 @@ func persistGenerationTrust(ctx context.Context, s *writerSession, g Generation)
 	})
 }
 
-func stageHandoff(ctx context.Context, s *writerSession, name string) error {
+func stageHandoff(ctx context.Context, s *writerSession, g Generation) error {
 	root := s.root
 	j, err := loadHandoff(root)
 	if err != nil {
 		return err
 	}
-	if _, ok := j.Generations[name]; ok {
+	if _, ok := j.Generations[g.Name]; ok {
 		return ReasonHandoffTransition
 	}
 	if len(j.Generations) >= 1024 {
 		return ReasonStateInvalid
 	}
-	j.Generations[name] = HandoffRecord{State: "staged"}
+	// Read the installed record for this document through the writer session's
+	// current state, in the same session, so that the anchor commits to the
+	// authority that was accepted immediately before the row is built.
+	snapshot, err := (sessionState{ctx, s}).Load()
+	if err != nil {
+		return err
+	}
+	installed := snapshot.Installed[digestBytes(g.Document)]
+	var zero InstalledRecord
+	if installed == zero {
+		return ReasonStateInvalid
+	}
+	j.Generations[g.Name] = HandoffRecord{
+		State: "staged",
+		StagingAnchor: HandoffAnchor{
+			Document:  digestBytes(g.Document),
+			Installed: installedCommitment(installed),
+		},
+	}
 	return saveHandoff(ctx, s, &j)
 }
 
@@ -370,7 +379,7 @@ func handoffTransition(j *HandoffJournal, name, next string) error {
 	if !ok {
 		return ReasonHandoffTransition
 	}
-	legal := next == "faulted" || r.State == "staged" && next == "activating" || r.State == "activating" && next == "activated" || r.State == "activated" && next == "superseded" || r.State == "superseded" && next == "retired"
+	legal := r.State == "activating" && next == "faulted" || r.State == "staged" && next == "activating" || r.State == "activating" && next == "activated" || r.State == "activated" && next == "superseded" || r.State == "superseded" && next == "retired"
 	if !legal || r.State == next {
 		return ReasonHandoffTransition
 	}
@@ -383,6 +392,40 @@ func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, 
 	for name, r := range j.Generations {
 		if r.State != "activating" {
 			continue
+		}
+		// (a) A row with an update binding is not settled here. The guard is
+		// closed from the first reader of version 2 on; no writer on main
+		// produces such a row yet.
+		if r.UpdateBinding != nil {
+			return ReasonHandoffTransition
+		}
+		// (b) The pair-match claim. The empty pair matches only a journal
+		// without an activated row. A non-empty pair matches only when the
+		// named row exists, is activated and has exactly that own revision.
+		// The codec guarantees r.Predecessor is non-nil for an activating row.
+		claim := r.Predecessor
+		if claim == nil {
+			return ReasonHandoffTransition
+		}
+		empty := claim.Generation == "" && claim.Revision == 0
+		var active *HandoffRecord
+		var activeName string
+		for other, record := range j.Generations {
+			if record.State == "activated" {
+				rec := record
+				active = &rec
+				activeName = other
+				break
+			}
+		}
+		if empty {
+			if active != nil {
+				return ReasonHandoffTransition
+			}
+		} else {
+			if active == nil || activeName != claim.Generation || active.Revision != claim.Revision {
+				return ReasonHandoffTransition
+			}
 		}
 		_, receipt, err := checkActivation(ctx, s, name, clock, false)
 		if err == ReasonInstallationInvalid {
@@ -397,11 +440,19 @@ func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, 
 		case ReasonStateIO, ExtractFilesystem, ReasonUnknownClock, ReasonNotYetValid, ReasonExpired, ReasonOwnershipOverlap:
 			// Only recovery may return an interrupted intent to staged. These
 			// conditions can pass, and leaving the intent pending would block
-			// later staging. Activation checks everything again before a new intent.
-			// Resource and I/O failures leave the generation eligible for retry.
-			j.Generations[name] = HandoffRecord{State: "staged"}
+			// later staging. Activation checks everything again before a new
+			// intent. The staging anchor is kept; everything else is zeroed.
+			j.Generations[name] = HandoffRecord{State: "staged", StagingAnchor: r.StagingAnchor}
 		default:
-			j.Generations[name] = HandoffRecord{State: "faulted"}
+			// A non-transient check error faults the row. The claim is kept as
+			// the predecessor; the staging anchor and (nil) binding are kept.
+			faulted := HandoffRecord{
+				State:         "faulted",
+				Predecessor:   r.Predecessor,
+				UpdateBinding: r.UpdateBinding,
+				StagingAnchor: r.StagingAnchor,
+			}
+			j.Generations[name] = faulted
 		}
 		if err := saveHandoff(ctx, s, j); err != nil {
 			return err

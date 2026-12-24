@@ -233,6 +233,7 @@ func TestPrepareRefuses(t *testing.T) {
 		{"busy", "installation_busy"},
 		{"staged", "handoff_transition_invalid"},
 		{"activating", "handoff_transition_invalid"},
+		{"outdated", "installation_outdated"},
 		{"missing", "localcell: installation identity differs"},
 		{"other", "localcell: installation identity differs"},
 		{"runtime", "service_local_runtime_required"},
@@ -247,10 +248,46 @@ func TestPrepareRefuses(t *testing.T) {
 				}
 				defer func() { _ = guard.Close() }()
 			case "staged", "activating":
-				journal := trust.HandoffJournal{Version: 1, Generations: map[string]trust.HandoffRecord{a.Generation: {State: row.name}}}
+				// SWAP1: write the version 2 bytes directly as a map so the
+				// loader accepts them and the host entry refuses at its own
+				// handoff-transition rule, as it did under version 1.
+				anchor := map[string]any{
+					"document":  "000000000000000000000000000000000000000000000000000000000000abcd",
+					"installed": "000000000000000000000000000000000000000000000000000000000000ef01",
+				}
+				rowBytes := map[string]any{
+					"state":               row.name,
+					"receipt":             nil,
+					"activation_revision": uint64(0),
+					"predecessor":         map[string]any{"generation": "", "activation_revision": uint64(0)},
+					"update_binding":      nil,
+					"staging_anchor":      anchor,
+				}
+				if row.name == "staged" {
+					rowBytes["predecessor"] = nil
+				}
+				journal := map[string]any{
+					"version":  uint64(2),
+					"revision": uint64(1),
+					"generations": map[string]any{
+						a.Generation: rowBytes,
+					},
+				}
 				raw, err := json.Marshal(journal)
 				if err != nil || os.WriteFile(filepath.Join(root, "payload", "handoff.json"), raw, 0600) != nil {
 					t.Fatal("could not write incomplete activation")
+				}
+			case "outdated":
+				// A version 1 journal must be refused with
+				// installation_outdated after the switch.
+				journal := map[string]any{
+					"version":     uint64(1),
+					"revision":    uint64(1),
+					"generations": map[string]any{a.Generation: map[string]any{"state": "staged"}},
+				}
+				raw, err := json.Marshal(journal)
+				if err != nil || os.WriteFile(filepath.Join(root, "payload", "handoff.json"), raw, 0600) != nil {
+					t.Fatal("could not write legacy handoff")
 				}
 			case "other":
 				a.InstallationID = "lc_abcdefghijklmnox"

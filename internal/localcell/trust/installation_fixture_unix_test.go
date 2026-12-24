@@ -4,11 +4,13 @@ package trust
 
 import "testing"
 
-// funnelJournal builds an unsaved version 1 journal from a table that maps each
+// funnelJournal builds an unsaved version 2 journal from a table that maps each
 // generation name to its state. LC-JOURNAL-FUNNEL1 introduced it so that tests
-// which need a whole journal choose its version in one place.
+// which need a whole journal choose its version in one place; LC-JOURNAL-SWAP1
+// moved it to version 2. Callers that then save must set Revision themselves
+// (the codec refuses revision 0 with any rows).
 func funnelJournal(rows map[string]string) HandoffJournal {
-	j := HandoffJournal{Version: 1, Generations: make(map[string]HandoffRecord, len(rows))}
+	j := HandoffJournal{Version: 2, Generations: make(map[string]HandoffRecord, len(rows))}
 	for name, state := range rows {
 		funnelSetHandoffRow(&j, name, state)
 	}

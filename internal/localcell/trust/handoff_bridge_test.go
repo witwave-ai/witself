@@ -240,10 +240,27 @@ func TestHandoffBridgeVersionProbe(t *testing.T) {
 	}
 }
 
-func TestHandoffBridgeDark(t *testing.T) {
+// TestHandoffJournalCodecExclusivity refuses any non-test source file that
+// names the bridge's codec entries outside the small closed set of production
+// files that may call them. It replaces TestHandoffBridgeDark now that the
+// first callers have landed.
+func TestHandoffJournalCodecExclusivity(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal("package sources are unavailable")
+	}
+	bridgeAllowed := map[string]bool{
+		"handoff.go":              true,
+		"handoff_bridge.go":       true,
+		"installation_initial.go": true,
+	}
+	probeAllowed := map[string]bool{
+		"handoff.go":        true,
+		"handoff_bridge.go": true,
+	}
+	bytesWriteAllowed := map[string]bool{
+		"handoff.go":       true,
+		"session_state.go": true,
 	}
 	bridgeRead := false
 	for _, entry := range entries {
@@ -260,22 +277,49 @@ func TestHandoffBridgeDark(t *testing.T) {
 			bridgeRead = true
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
-			id, ok := node.(*ast.Ident)
+			if id, ok := node.(*ast.Ident); ok {
+				switch id.Name {
+				case "encodeHandoffJournal", "decodeHandoffJournal":
+					if !bridgeAllowed[name] {
+						t.Errorf("%s names the bridge's %s: only handoff.go, installation_initial.go and handoff_bridge.go may", name, id.Name)
+					}
+				case "handoffVersionProbe":
+					if !probeAllowed[name] {
+						t.Errorf("%s names the probe %s: only handoff.go and handoff_bridge.go may", name, id.Name)
+					}
+				case "writeJSONBytesRecord":
+					if !bytesWriteAllowed[name] {
+						t.Errorf("%s names the exact-bytes write %s: only handoff.go and session_state.go may", name, id.Name)
+					}
+				case "writeRecordBytes":
+					if name != "session_state.go" && name != "handoff.go" {
+						t.Errorf("%s names the session's exact-bytes write %s: only session_state.go and handoff.go may", name, id.Name)
+					}
+				}
+			}
+			// The bridge is the only non-test path that may marshal or
+			// unmarshal a HandoffJournal. A non-bridge non-test file that
+			// calls encoding/json's Marshal or Unmarshal on the type is a
+			// second codec by another name and is refused (M560 D.1 note,
+			// R2 §8 source-test control).
+			call, ok := node.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			switch id.Name {
-			case "encodeHandoffJournal", "decodeHandoffJournal", "handoffVersionProbe":
-				if name != "handoff_bridge.go" {
-					t.Errorf("%s names the bridge's %s: the slice of the first caller replaces this test", name, id.Name)
-				}
-			case "writeJSONBytesRecord":
-				if name != "handoff.go" && name != "session_state.go" {
-					t.Errorf("%s names the exact-bytes write %s: the slice of the first caller replaces this test", name, id.Name)
-				}
-			case "writeRecordBytes":
-				if name != "session_state.go" {
-					t.Errorf("%s names the session's exact-bytes write %s: the slice of the first caller replaces this test", name, id.Name)
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			if !ok || pkg.Name != "json" || (sel.Sel.Name != "Marshal" && sel.Sel.Name != "Unmarshal") {
+				return true
+			}
+			if name == "handoff_bridge.go" {
+				return true
+			}
+			for _, arg := range call.Args {
+				if journalExpression(arg) {
+					t.Errorf("%s calls json.%s on a HandoffJournal: only handoff_bridge.go may", name, sel.Sel.Name)
 				}
 			}
 			return true
@@ -284,6 +328,33 @@ func TestHandoffBridgeDark(t *testing.T) {
 	if !bridgeRead {
 		t.Fatal("handoff_bridge.go was not among the scanned sources")
 	}
+}
+
+// journalExpression reports whether the given expression refers to a
+// HandoffJournal by its composite literal or by a unary address or a star
+// dereference of one. A variable whose type the walker cannot resolve is not
+// caught; this guard is deliberate on composite literals so a one-line
+// mutation such as json.Marshal(HandoffJournal{}) is refused.
+func journalExpression(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.CompositeLit:
+		return journalType(e.Type)
+	case *ast.UnaryExpr:
+		return journalExpression(e.X)
+	case *ast.StarExpr:
+		return journalExpression(e.X)
+	}
+	return false
+}
+
+func journalType(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name == "HandoffJournal"
+	case *ast.StarExpr:
+		return journalType(e.X)
+	}
+	return false
 }
 
 func TestHandoffWriterBytesRefused(t *testing.T) {
