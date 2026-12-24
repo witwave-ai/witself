@@ -34,6 +34,34 @@ func fixtureRetire(ctx context.Context, root, generation string, probe func(cont
 	return withWriterSession(ctx, root, func(s *writerSession) error { return retireGeneration(ctx, s, generation, probe) })
 }
 
+// funnelSetHandoffRow puts one row with only a state into a journal in memory.
+// LC-JOURNAL-FUNNEL1 introduced it so that the rows tests write for a lifecycle
+// state are built in one place. It does not check the state or save the journal.
+func funnelSetHandoffRow(j *HandoffJournal, name, state string) {
+	if j.Generations == nil {
+		j.Generations = make(map[string]HandoffRecord)
+	}
+	j.Generations[name] = HandoffRecord{State: state}
+}
+
+// funnelRecordActivatingIntent saves the pending activation that an interrupted
+// Activate leaves behind: it loads the journal, moves the generation to
+// activating by the production transition rule, and saves the result.
+// LC-JOURNAL-FUNNEL1 introduced it so that tests write that intent in one place.
+func funnelRecordActivatingIntent(t *testing.T, root, generation string) {
+	t.Helper()
+	j, err := loadHandoff(root)
+	if err != nil {
+		t.Fatalf("cannot load the journal to record an intent for %s", generation)
+	}
+	if err := handoffTransition(&j, generation, "activating"); err != nil {
+		t.Fatalf("cannot move %s to activating", generation)
+	}
+	if err := fixtureSaveHandoff(t, root, &j); err != nil {
+		t.Fatalf("cannot save the activating intent for %s", generation)
+	}
+}
+
 // The standalone private-record tests exercise the JSON profile without
 // installation ownership, including the Windows refusal.
 func writePrivateJSON(dir, name string, value any) error {

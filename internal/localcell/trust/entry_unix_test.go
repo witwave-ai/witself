@@ -520,7 +520,7 @@ func TestInstallationEntryRepublish(t *testing.T) {
 		root, first, next := handoffSupersededFixture(t)
 		j, err := loadHandoff(root)
 		requireInstallationPublishFixture(t, err)
-		j.Generations[first.Name] = HandoffRecord{State: "activating"}
+		funnelSetHandoffRow(&j, first.Name, "activating")
 		requireInstallationPublishFixture(t, fixtureSaveHandoff(t, root, &j))
 		if j.Generations[next.Name].State != "activated" {
 			t.Fatal("R6 the fixture has no activated generation")

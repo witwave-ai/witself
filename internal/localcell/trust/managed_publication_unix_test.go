@@ -739,9 +739,8 @@ func testManagedStageHandoffFailure(t *testing.T, visible bool) {
 	journal := filepath.Join(payload, "handoff.json")
 	want := error(ReasonStateInvalid)
 	if visible {
-		managedTestOK(t, fixtureSaveHandoff(t, root, &HandoffJournal{
-			Version: 1, Generations: map[string]HandoffRecord{g.Name: {State: "staged"}},
-		}))
+		j := funnelJournal(map[string]string{g.Name: "staged"})
+		managedTestOK(t, fixtureSaveHandoff(t, root, &j))
 		want = ReasonHandoffTransition
 	} else {
 		managedTestWrite(t, journal, "{")

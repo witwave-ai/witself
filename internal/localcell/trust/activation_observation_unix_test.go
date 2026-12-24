@@ -67,7 +67,7 @@ func TestActivationObservationFailures(t *testing.T) {
 		p, r, err := Activate(t.Context(), root, name, clock)
 		j, loadErr := loadHandoff(root)
 		requireInstallationPublishFixture(t, loadErr)
-		if err != ReasonStateIO || p.Host != "" || r.Version != 0 || j.Generations[name] != (HandoffRecord{State: "staged"}) {
+		if err != ReasonStateIO || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, name, "staged") {
 			t.Fatal("one failed read allowed handoff in the same call")
 		}
 		if _, _, err := Activate(t.Context(), root, name, clock); err != nil {
@@ -129,7 +129,7 @@ func checkObservationFailure(t *testing.T, site observationSite) {
 	}
 	j, loadErr := loadHandoff(root)
 	requireInstallationPublishFixture(t, loadErr)
-	if hits == 0 || err != want || j.Generations[name] != (HandoffRecord{State: "staged"}) || !reflect.DeepEqual(p, ServicePayload{}) || !reflect.DeepEqual(r, ActivationReceipt{}) {
+	if hits == 0 || err != want || !funnelHandoffAt(j, name, "staged") || !reflect.DeepEqual(p, ServicePayload{}) || !reflect.DeepEqual(r, ActivationReceipt{}) {
 		t.Fatalf("%s: %d failures, got %s and %s, want %s and staged without receipt", site.name, hits, reasonOf(err), j.Generations[name].State, want)
 	}
 	t.Logf("%s: %d failures, staged", site.name, hits)
@@ -180,7 +180,7 @@ func checkObservationLink(t *testing.T, at string) {
 		if j.Generations[g.Name].State == "activated" && err != nil && p.Host == "" {
 			continue // refused at the last look, after the activation was recorded
 		}
-		if err != ReasonHandoffTransition || p.Host != "" || r.Version != 0 || j.Generations[g.Name] != (HandoffRecord{State: "faulted"}) {
+		if err != ReasonHandoffTransition || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, g.Name, "faulted") {
 			t.Fatalf("exchange at read %d gave %s and %s", read, reasonOf(err), j.Generations[g.Name].State)
 		}
 	}
@@ -233,7 +233,7 @@ func checkObservationReplaced(t *testing.T, at string) {
 	p, r, err := Activate(t.Context(), root, g.Name, op.input.clock)
 	j, loadErr := loadHandoff(root)
 	requireInstallationPublishFixture(t, loadErr)
-	if err != ReasonHandoffTransition || p.Host != "" || r.Version != 0 || j.Generations[g.Name] != (HandoffRecord{State: "faulted"}) {
+	if err != ReasonHandoffTransition || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, g.Name, "faulted") {
 		t.Fatalf("replacement gave %s and %s", reasonOf(err), j.Generations[g.Name].State)
 	}
 }

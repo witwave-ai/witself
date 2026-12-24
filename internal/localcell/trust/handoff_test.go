@@ -37,17 +37,11 @@ func TestHandoffInterruptedActivationReconcilesOrFaults(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			root, g, _ := payloadFixture(t)
-			j, err := loadHandoff(root)
-			if err != nil {
-				t.Fatal("fixture journal")
-			}
-			if handoffTransition(&j, g.Name, "activating") != nil || fixtureSaveHandoff(t, root, &j) != nil {
-				t.Fatal("fixture intent")
-			}
+			funnelRecordActivatingIntent(t, root, g.Name)
 			if tamper && os.WriteFile(filepath.Join(root, "payload", g.Name, filepath.FromSlash(g.Host)), []byte("evil"), 0755) != nil {
 				t.Fatal("fixture tamper")
 			}
-			j, err = InspectHandoff(t.Context(), root)
+			j, err := InspectHandoff(t.Context(), root)
 			if err != nil {
 				t.Fatalf("reconciliation: %s", reasonOf(err))
 			}
