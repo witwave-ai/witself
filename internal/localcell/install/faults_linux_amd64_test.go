@@ -19,6 +19,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/runtimeconfig"
 	"github.com/witwave-ai/witself/internal/store"
 )
 
@@ -29,6 +30,7 @@ type rowCheck func(context.Context, pgx.Tx, store.FirstOwner, Request) error
 
 var attachObserver func(func(string) error, rowCheck)
 var attachFirstOwnerCommit func(func())
+var attachLaunches func(proofLaunchHook)
 
 func instrumentedBinary(t *testing.T) string {
 	t.Helper()
@@ -66,6 +68,7 @@ func instrumentedBinary(t *testing.T) string {
  trust.ObserveInstallation=observe
  }
  attachFirstOwnerCommit=func(observe func()){localcell.ObserveFirstOwnerCommit=observe}
+ attachLaunches=func(launch proofLaunchHook){localcell.RecordLaunch=launch}
  }`)
 	point := func(file, where, event string) {
 		edit(file, where, `if err:=ObserveInstallation("`+event+`");err!=nil{return err};`+where)
@@ -108,20 +111,31 @@ func instrumentedBinary(t *testing.T) string {
  if operation=="install"{if err:=ObserveInstallation(step);err!=nil{return err}}
  return fn()
  }();err!=nil{`)
+	// Without an owner's records the hook does nothing.
+	edit("../commands.go", "", `var RecordLaunch = func(root, program, tool string)(func(string,int),error){return func(string,int){},nil}`)
 	// Signal cancellation with the child running, then wait via the original
-	// exec.Cmd. A removed WithoutCancel kills the waiting child.
+	// exec.Cmd. A removed WithoutCancel kills the waiting child. The records
+	// are no observer event: the intent precedes Start, the identity precedes
+	// the first observer, and the postmaster's precedes its crash boundary.
 	edit("../commands.go", "if err := cmd.Run(); err != nil {", `if err:=func()error{
+ if tool!="initdb"&&(tool!="pg_ctl"||args[0]!="start"){return cmd.Run()}
+ launched,err:=RecordLaunch(c.cfg.Root,cmd.Path,tool)
+ if err!=nil{return err}
+ if err:=cmd.Start();err!=nil{launched("failed",0);return err}
+ launched("identity",cmd.Process.Pid)
  if tool=="initdb"{
- if err:=cmd.Start();err!=nil{return err}
  _=ObserveInstallation("initdb_pid "+strconv.Itoa(cmd.Process.Pid))
  err:=cmd.Wait()
+ launched("returned",0)
  if err==nil{_=ObserveInstallation("initdb_finished")}
  return err
  }
- if tool!="pg_ctl"||args[0]!="start"{return cmd.Run()}
- if err:=cmd.Start();err!=nil{return err}
  _=ObserveInstallation("pg_ctl")
- return cmd.Wait()
+ err=cmd.Wait()
+ pid,_:=c.postmaster(context.Background())
+ launched("postmaster",pid)
+ launched("returned",0)
+ return err
  }();err!=nil{`)
 	edit("../files.go", `return c.journal(ctx, operation, step, "done")`, `if err:=c.journal(ctx,operation,step,"done");err!=nil{return err}
  return ObserveInstallation("done "+operation+" "+step)`)
@@ -240,14 +254,15 @@ func (c *proofContender) stopAndWait(deadline time.Time) {
 type proofPair struct {
 	contenders      [2]*proofContender
 	cleanupDeadline time.Time
+
+	// With an owner the pair's launchers join its records.
+	owner *proofOwner
+	modes [2]string
 }
 
 func (p *proofPair) cleanupLimit(t *testing.T) time.Time {
 	if p.cleanupDeadline.IsZero() {
-		p.cleanupDeadline = time.Now().Add(proofMarkerWait)
-		if outer, ok := t.Deadline(); ok && outer.Before(p.cleanupDeadline) {
-			p.cleanupDeadline = outer
-		}
+		p.cleanupDeadline = proofLimit(t, proofMarkerWait)
 	}
 	return p.cleanupDeadline
 }
@@ -271,19 +286,19 @@ func (p *proofPair) run(t *testing.T, prepare func(int) (*exec.Cmd, error)) erro
 		if !time.Now().Before(deadline) {
 			return context.DeadlineExceeded
 		}
-		c := &proofContender{cmd: cmd, done: make(chan struct{})}
-		// The test context is canceled before t.Cleanup. Let the registered
-		// join own termination once Start has succeeded.
-		cmd.Cancel = nil
-		if err := cmd.Start(); err != nil {
+		if err := capProofChild(cmd, time.Until(deadline)); err != nil {
 			return err
 		}
-		t.Cleanup(func() { c.stopAndWait(p.cleanupLimit(t)) })
+		var c *proofContender
+		if p.owner != nil {
+			c, err = p.owner.start(t, p.modes[i], cmd, p.cleanupLimit)
+		} else {
+			c, err = startContender(t, cmd, p.cleanupLimit, nil)
+		}
+		if err != nil {
+			return err
+		}
 		p.contenders[i] = c
-		go func() {
-			_ = cmd.Wait()
-			close(c.done)
-		}()
 	}
 	var codes []int
 	for _, c := range p.contenders {
@@ -328,14 +343,13 @@ func (p *proofPair) removeFolder(dir string) error {
 	return nil
 }
 
-func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
+func nativeProof(t *testing.T, r Request) {
 	t.Helper()
 	binary := instrumentedBinary(t)
 	// Every root below, in this process and its children, has this parent. The
 	// caller already used TempDir, so a new TMPDIR would not shorten it.
 	dir := makeProofFolder(t)
-	var pair proofPair
-	pair.cleanFolder(t, dir)
+	owner := newProofOwner(t, dir)
 	r.Root = filepath.Join(dir, "cell")
 	raw, err := json.Marshal(r)
 	if err != nil {
@@ -344,23 +358,17 @@ func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 	input := filepath.Join(dir, "input")
 	fixtureWrite(t, input, raw)
 	t.Run("unpacking", func(t *testing.T) {
+		owner.admit(t)
 		req := r
 		req.Root = filepath.Join(dir, "l'été 50%")
 		source := filepath.Join(dir, "unpack")
 		data, err := json.Marshal(req)
 		removeMust(t, err)
 		fixtureWrite(t, source, data)
-		cleanupGeneration(t, req.Root)
-		cleanupPostmaster(t, req, cfg)
-		cmd := proofProcess(t, binary, source, "unpacking")
+		t.Cleanup(func() { owner.settle(t) })
+		cmd := owner.process(t, binary, source, "unpacking")
 		cmd.Stdout = os.Stdout
-		removeMust(t, cmd.Start())
-		defer func() {
-			if cmd.ProcessState == nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-		}()
+		installer := owner.begin(t, "unpacking", cmd)
 		waitForMarker(t, source+".held")
 		if _, err := os.Lstat(filepath.Join(req.Root, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("installer already published a manifest")
@@ -369,16 +377,19 @@ func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 		removeMust(t, err)
 		remove := RemoveRequest{Root: req.Root, InstallationID: record.ID()}
 		removeMust(t, record.Close())
-		got, err := Install(t.Context(), req)
+		got, err := refusedInstall(t, owner, req, Unfinished)
 		requireRefusal(t, got, err, Unfinished, "")
 		removeUnchanged(t.Context(), t, remove, RemoveBusy, "")
 		fixtureWrite(t, source+".resume", nil)
-		removeMust(t, cmd.Wait())
+		if !owner.join(t, installer).Success() {
+			t.Fatal("installer failed after unpacking")
+		}
 		checkStopped(t, activeCell(t, req.Root))
 		removeGone(t, remove, "")
 	})
 	for i, cut := range []string{"sync published", "initdb_running", "postmaster", "done install postgres", "done install principal_verified", "done install first_owner", "last"} {
 		t.Run(cut, func(t *testing.T) {
+			owner.admit(t) // The input below is shared by every cut.
 			req := r
 			req.Root = filepath.Join(dir, "cut"+strconv.Itoa(i))
 			raw, err := json.Marshal(req)
@@ -387,32 +398,31 @@ func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 			}
 			source := filepath.Join(dir, "cut")
 			fixtureWrite(t, source, raw)
-			cleanupGeneration(t, req.Root)
-			interruptedInstall(t, binary, source, cut, req, cfg)
+			interruptedInstall(t, owner, binary, source, cut, req)
 		})
 	}
 	for _, mode := range []string{"suspend_bootstrap", "boundaries", "commit_error", "cancel_initdb", "record_error", "cancel_created_nothing", "cancel_after_manifest"} {
 		t.Run(mode, func(t *testing.T) {
-			boundary := r
-			boundary.Root += mode
-			cleanupPostmaster(t, boundary, cfg)
-			cmd := proofProcess(t, binary, input, mode)
+			t.Cleanup(func() { owner.settle(t) })
+			cmd := owner.process(t, binary, input, mode)
 			cmd.Stdout = os.Stdout
-			if cmd.Run() != nil {
+			if !owner.run(t, mode, cmd).Success() {
 				t.Fatal("installation boundary failed")
 			}
 		})
 	}
-	cmd := proofProcess(t, binary, input, "faults")
+	cmd := owner.process(t, binary, input, "faults")
 	cmd.Stdout = os.Stdout
-	if cmd.Run() != nil {
+	if !owner.run(t, "faults", cmd).Success() {
 		t.Fatal("instrumented installation tests failed")
 	}
+	if !owner.settle(t) {
+		t.FailNow()
+	}
 	// Both processes complete preflight before either can create the root.
-	cleanupGeneration(t, r.Root)
-	modes := []string{"left", "right"}
+	pair := proofPair{owner: owner, modes: [2]string{"left", "right"}}
 	if err := pair.run(t, func(i int) (*exec.Cmd, error) {
-		cmd := proofProcess(t, binary, input, modes[i])
+		cmd := owner.process(t, binary, input, pair.modes[i])
 		cmd.Stdout = os.Stdout
 		return cmd, nil
 	}); err != nil {
@@ -427,10 +437,46 @@ func nativeProof(t *testing.T, r Request, cfg localcell.Config) {
 	}
 	checkStopped(t, cell)
 	installJournal(t, r.Root, true)
-	got, err := Install(t.Context(), r)
+	got, err := refusedInstall(t, owner, r, AlreadyInstalled)
 	requireRefusal(t, got, err, AlreadyInstalled, "")
+	if !owner.settle(t) {
+		t.FailNow()
+	}
 	// Abruptly exit a different process during start of the installed winner.
-	interruptedStart(t, binary, input, r)
+	interruptedStart(t, owner, binary, input, r)
+}
+
+// refusedInstall asks for a refusal that comes before anything is launched.
+func refusedInstall(t *testing.T, owner *proofOwner, r Request, reason Reason) (Result, error) {
+	t.Helper()
+	return proofDirect(t, owner, proofCall{name: "refused install", root: r.Root, refused: func(err error) bool {
+		var refusal *Error
+		return errors.As(err, &refusal) && refusal.Reason == reason
+	}}, func(ctx context.Context) (Result, error) { return Install(ctx, r) })
+}
+
+// proofReadiness is the product's bound for a step that may migrate first.
+func proofReadiness(cfg localcell.Config) time.Duration {
+	wait := cfg.MigrationWait
+	if wait == 0 {
+		wait = runtimeconfig.DefaultMigrationWait
+	}
+	return cfg.Timeout + wait
+}
+
+// proofInstallWaits lists the configured waits for admission. The owner
+// bounds the call separately. The JOIN2 pull request describes the steps
+// that cancellation does not shorten.
+func proofInstallWaits(cfg localcell.Config) []time.Duration {
+	return []time.Duration{proofReadiness(cfg), cfg.Timeout, cfg.Timeout, cfg.Timeout}
+}
+
+// proofRecoveryWaits are those of a repair, of a start with its six steps and
+// its rollback, and of a stop.
+func proofRecoveryWaits(cfg localcell.Config) []time.Duration {
+	repair, stop := proofReadiness(cfg), cfg.Timeout
+	start := []time.Duration{cfg.Timeout, cfg.Timeout, proofReadiness(cfg), cfg.Timeout, cfg.Timeout, cfg.Timeout, cfg.Timeout}
+	return append(start, repair, stop)
 }
 
 const (
@@ -569,9 +615,10 @@ func proofJoinChild(t *testing.T, dir string, index int, outcome string) *exec.C
 	t.Helper()
 	binary, err := os.Executable()
 	removeMust(t, err)
+	// The pair caps this timeout when it launches the child.
 	cmd := exec.CommandContext(t.Context(), binary, proofJoinChildTest,
 		"-test.timeout="+proofChildTimeout.String(), "--", proofJoinChildMode, dir, strconv.Itoa(index), outcome)
-	cmd.Env = []string{"WITSELF_HOME=" + t.TempDir(), "DSH_HOME=" + t.TempDir()}
+	cmd.Env = proofHomes(t, dir, index)
 	return cmd
 }
 
@@ -609,15 +656,19 @@ func runInstrumented(t *testing.T) {
 	if json.Unmarshal(fixtureBytes(t, input), &r) != nil {
 		t.Fatal("invalid input")
 	}
+	adoptProofLaunches(t)
 	if mode == "start" {
 		observe(func(step string) error {
 			if step == "done start postgres" {
+				proofCut()
 				os.Exit(73)
 			}
 			return nil
 		})
 		cell := activeCell(t, r.Root)
+		returned := proofAttempt(t, r.Root)
 		_ = cell.Start(t.Context())
+		returned()
 		t.Fatal("did not exit during start")
 	}
 	switch mode {
@@ -631,19 +682,19 @@ func runInstrumented(t *testing.T) {
 			}
 			return nil
 		})
+		returned := proofAttempt(t, r.Root)
 		got, err := Install(t.Context(), r)
+		returned()
 		if !held || err != nil || got.AgentToken.Reveal() == "" || got.OperatorToken.Reveal() == "" {
 			t.Fatalf("installer failed to return both credentials after unpacking: %v", err)
 		}
 		return
 	case "suspend_bootstrap":
 		r.Root += mode
-		cleanupGeneration(t, r.Root)
-		testSuspendedBootstrap(t, r)
+		testSuspendedBootstrap(t, r, Install)
 		return
 	case "boundaries", "commit_error", "cancel_initdb", "record_error", "cancel_created_nothing", "cancel_after_manifest":
 		r.Root += mode
-		cleanupGeneration(t, r.Root)
 		testInstallationBoundary(t, r, mode)
 		return
 	case o1Committed, o1BeforeCommit, o1AfterDone:
@@ -657,13 +708,16 @@ func runInstrumented(t *testing.T) {
 					fixtureWrite(t, input+".pid", []byte(strings.TrimPrefix(step, "initdb_pid ")))
 				}
 				// Kill this installer without running deferred rollback or release.
+				proofCut()
 				if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
 					t.Fatal("kill installer")
 				}
 			}
 			return nil
 		})
+		returned := proofAttempt(t, r.Root)
 		_, _ = Install(t.Context(), r)
+		returned()
 		t.Fatal("did not exit at install boundary")
 	}
 	if mode == "left" || mode == "right" {
@@ -684,7 +738,9 @@ func runInstrumented(t *testing.T) {
 			}
 			return nil
 		})
+		returned := proofAttempt(t, r.Root)
 		got, err := Install(t.Context(), r)
+		returned()
 		if mode == "right" {
 			fixtureWrite(t, input+"lost", nil)
 		}
@@ -710,7 +766,7 @@ func runInstrumented(t *testing.T) {
 		t.Run(strings.ReplaceAll(cut, "/", "_"), func(t *testing.T) {
 			req := r
 			req.Root = filepath.Join(filepath.Dir(r.Root), fmt.Sprint(i))
-			cleanupGeneration(t, req.Root)
+			returned := proofAttempt(t, req.Root)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var seen []string
@@ -742,6 +798,7 @@ func runInstrumented(t *testing.T) {
 				return nil
 			})
 			got, err := Install(ctx, req)
+			returned()
 			observe(func(string) error { return nil })
 			cell, openErr := localcell.New(localcell.Config{Root: req.Root})
 			if openErr != nil {
@@ -765,26 +822,34 @@ func runInstrumented(t *testing.T) {
 			requireRefusal(t, got, err, Failed, "")
 			checkStopped(t, cell)
 			if cut == "mkdir payload" {
+				returned = proofAttempt(t, req.Root)
 				again, err := Install(t.Context(), req)
+				returned()
 				if err != nil || again.InstallationID == "" {
 					t.Fatal("empty root was not reusable")
 				}
 				return
 			}
 			if cut == "close" {
+				returned = proofAttempt(t, req.Root)
 				again, err := Install(t.Context(), req)
+				returned()
 				requireRefusal(t, again, err, AlreadyInstalled, "")
 				return
 			}
+			returned = proofAttempt(t, req.Root)
 			again, err := Install(t.Context(), req)
+			returned()
 			reason := Unfinished
 			if _, statErr := os.Lstat(filepath.Join(req.Root, removeMarker)); errors.Is(statErr, os.ErrNotExist) {
 				reason = Unreadable
 			}
 			requireRefusal(t, again, err, reason, "")
+			returned = proofAttempt(t, req.Root)
 			if cell.Start(t.Context()) == nil {
-				t.Fatal("failed installation started")
+				t.Fatal("failed installation started") // Its record stays open.
 			}
+			returned()
 			if cut == "pg_ctl" && !slices.Contains(seen, "postmaster") {
 				t.Fatal("cancelled pg_ctl before process publication")
 			}
@@ -793,6 +858,15 @@ func runInstrumented(t *testing.T) {
 }
 
 func activeCell(t *testing.T, root string) *localcell.Cell {
+	t.Helper()
+	cell, err := localcell.New(activeConfiguration(t, root))
+	if err != nil {
+		t.Fatal("cannot open cell")
+	}
+	return cell
+}
+
+func activeConfiguration(t *testing.T, root string) localcell.Config {
 	t.Helper()
 	j, err := trust.InspectHandoff(t.Context(), root)
 	if err != nil || len(j.Generations) != 1 {
@@ -807,14 +881,10 @@ func activeCell(t *testing.T, root string) *localcell.Cell {
 		if err != nil {
 			t.Fatal("cannot map generation")
 		}
-		cell, err := localcell.New(cfg)
-		if err != nil {
-			t.Fatal("cannot open cell")
-		}
-		return cell
+		return cfg
 	}
 	t.Fatal("missing generation")
-	return nil
+	return localcell.Config{}
 }
 
 func cleanupPostmaster(t *testing.T, r Request, cfg localcell.Config) {
@@ -835,11 +905,10 @@ func cleanupPostmaster(t *testing.T, r Request, cfg localcell.Config) {
 	})
 }
 
-func interruptedInstall(t *testing.T, binary, input, cut string, r Request, cfg localcell.Config) {
+func interruptedInstall(t *testing.T, owner *proofOwner, binary, input, cut string, r Request) {
 	t.Helper()
-	cleanupPostmaster(t, r, cfg)
-	cmd := proofProcess(t, binary, input, cut)
-	if cmd.Run() == nil || cmd.ProcessState == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+	t.Cleanup(func() { owner.settle(t) })
+	if owner.run(t, cut, owner.process(t, binary, input, cut)).Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 		t.Fatal("did not reach crash boundary")
 	}
 	if cut == "sync published" {
@@ -857,7 +926,7 @@ func interruptedInstall(t *testing.T, binary, input, cut string, r Request, cfg 
 		// the cluster before exercising removal of the interrupted step.
 		waitForExit(t, pid)
 	}
-	cell := activeCell(t, r.Root)
+	cell, cfg := activeCell(t, r.Root), activeConfiguration(t, r.Root)
 	state, err := cell.Inspect(t.Context())
 	if err != nil || state.Interrupted == nil || state.Interrupted.Operation != "install" || state.Manifest == nil || state.Manifest.Installed != (cut == "last") || !strings.Contains(state.InstallState, "must remove") {
 		t.Fatal("wrong crash state")
@@ -870,10 +939,33 @@ func interruptedInstall(t *testing.T, binary, input, cut string, r Request, cfg 
 		return out
 	}
 	before := capture()
-	got, err := Install(t.Context(), r)
+	got, err := refusedInstall(t, owner, r, Unfinished)
 	requireRefusal(t, got, err, Unfinished, "")
-	if cell.Start(t.Context()) == nil || cell.Repair(t.Context()) == nil || cell.Reinstall(t.Context(), localcell.ReinstallOptions{InstallationID: state.Manifest.InstallationID}) == nil || cell.Install(t.Context(), localcell.InstallOptions{}) == nil {
-		t.Fatal("adopted crashed installation")
+	for _, probe := range []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"refused start", cell.Start},
+		{"refused repair", cell.Repair},
+		{"refused reinstall", func(ctx context.Context) error {
+			return cell.Reinstall(ctx, localcell.ReinstallOptions{InstallationID: state.Manifest.InstallationID})
+		}},
+		{"refused cell install", func(ctx context.Context) error { return cell.Install(ctx, localcell.InstallOptions{}) }},
+	} {
+		// A command that got further than a refusal has written its journal.
+		refused := func(err error) bool {
+			for name, value := range before {
+				if raw, readErr := os.ReadFile(filepath.Join(r.Root, name)); readErr != nil || string(raw) != value {
+					return false
+				}
+			}
+			return err != nil
+		}
+		if _, err := proofDirect(t, owner, proofCall{name: probe.name, root: r.Root, refused: refused}, func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, probe.run(ctx)
+		}); err == nil {
+			t.Fatal("adopted crashed installation")
+		}
 	}
 	for name, value := range capture() {
 		if before[name] != value {
@@ -910,7 +1002,8 @@ func interruptedInstall(t *testing.T, binary, input, cut string, r Request, cfg 
 		}
 	}
 	if cut == "postmaster" {
-		again, err := Install(t.Context(), r)
+		again, err := proofDirect(t, owner, proofCall{name: "fresh install", root: r.Root, roles: []string{"postgres"}, waits: proofInstallWaits(cfg)},
+			func(ctx context.Context) (Result, error) { return Install(ctx, r) })
 		if err != nil || again.InstallationID == request.InstallationID {
 			t.Fatal("fresh installation after removal failed")
 		}
@@ -918,23 +1011,37 @@ func interruptedInstall(t *testing.T, binary, input, cut string, r Request, cfg 
 	}
 }
 
-func interruptedStart(t *testing.T, binary, input string, r Request) {
+func interruptedStart(t *testing.T, owner *proofOwner, binary, input string, r Request) {
 	t.Helper()
-	cell := activeCell(t, r.Root)
+	cell, cfg := activeCell(t, r.Root), activeConfiguration(t, r.Root)
+	// The owner asks this Stop first if a recorded postmaster is still live. It
+	// reports a refusal and goes on, since an open start refuses every Stop.
+	owner.product[r.Root] = cell.Stop
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		if !owner.settle(t) || t.Failed() {
+			return
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), proofLimit(t, time.Minute))
 		defer cancel()
-		_ = cell.Stop(ctx)
+		if err := cell.Stop(ctx); err != nil {
+			t.Errorf("cannot stop the recovered cell: %v", err)
+		}
 	})
-	cmd := proofProcess(t, binary, input, "start")
-	if cmd.Run() == nil || cmd.ProcessState.ExitCode() != 73 {
+	if owner.run(t, "start", owner.process(t, binary, input, "start")).ExitCode() != 73 {
 		t.Fatal("start did not reach crash boundary")
 	}
 	state, err := cell.Inspect(t.Context())
 	if err != nil || state.Interrupted == nil || state.Interrupted.Operation != "start" || !state.Processes["postgres"].Alive {
 		t.Fatal("missing start interruption")
 	}
-	if cell.Repair(t.Context()) != nil || cell.Start(t.Context()) != nil || cell.Stop(t.Context()) != nil {
+	if _, err := proofDirect(t, owner, proofCall{
+		name: "repair, start and stop", root: r.Root, roles: []string{"postgres", "server", "worker"}, waits: proofRecoveryWaits(cfg),
+	}, func(ctx context.Context) (struct{}, error) {
+		if cell.Repair(ctx) != nil || cell.Start(ctx) != nil || cell.Stop(ctx) != nil {
+			return struct{}{}, errors.New("recovery refused")
+		}
+		return struct{}{}, nil
+	}); err != nil {
 		t.Fatal("record prevented ordinary start recovery")
 	}
 	checkStopped(t, cell)
@@ -1065,7 +1172,9 @@ func testInstallationBoundary(t *testing.T, r Request, mode string) {
 		}
 		return nil
 	}, check)
+	returned := proofAttempt(t, r.Root)
 	got, err := Install(ctx, r)
+	returned()
 	if mode == "boundaries" {
 		if err != nil || ctx.Err() == nil || got.AgentToken.Reveal() == "" || got.OperatorToken.Reveal() == "" {
 			t.Fatal("lost tokens after final journal line")
@@ -1103,7 +1212,9 @@ func testInstallationBoundary(t *testing.T, r Request, mode string) {
 			t.Fatal("missing last manifest")
 		}
 	}
+	returned = proofAttempt(t, r.Root)
 	again, err := Install(t.Context(), r)
+	returned()
 	if mode == "record_error" {
 		requireRefusal(t, again, err, Unreadable, "")
 	} else {
