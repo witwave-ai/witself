@@ -1186,8 +1186,12 @@ func (o *proofOwner) stopDatabase(ctx context.Context, l *proofLaunch) error {
 	}
 	cmd := exec.CommandContext(ctx, filepath.Join(tools, "pg_ctl"), "stop", "-D", filepath.Join(l.Root, "pg"), "-m", "fast", "-w")
 	cmd.Env = []string{"LC_ALL=C"}
-	if cmd.Run() != nil {
-		return errors.New("command failed")
+	if err := cmd.Run(); err != nil {
+		// Threading the underlying error keeps the exit-code or signal visible
+		// in shutdown's reported line, so a future budget regression says
+		// "command failed: signal: killed" instead of the opaque "command
+		// failed". No outer test asserts an exact "command failed" string.
+		return fmt.Errorf("command failed: %w", err)
 	}
 	return nil
 }
@@ -1307,6 +1311,12 @@ func proofHelper(kind string, args []string) {
 		proofHold(proofPipes(3, 2))
 	case "brief":
 		time.Sleep(200 * time.Millisecond)
+		os.Exit(0)
+	case "exit":
+		// Minimal helper mode: exit as soon as init() dispatches here. Used to
+		// measure one fork+exec+Go-runtime+race initialization of the test
+		// binary from a running process, as a proxy for the subprocess-startup
+		// latency a budget must cover under the current load.
 		os.Exit(0)
 	case "--boot":
 		if os.WriteFile(args[0], fmt.Appendf(nil, "-%d\n", os.Getpid()), 0600) != nil {
@@ -1441,6 +1451,29 @@ func proofFakeControl(verb, data string) {
 		os.Exit(0)
 	}
 	os.Exit(96)
+}
+
+// proofMeasureLaunch times one fork+exec+Go-runtime+race initialization of the
+// test binary in the minimal "exit" helper mode. A later budget can then be
+// derived from the current host's subprocess-startup latency instead of a
+// guessed absolute wall-clock value. Two attempts are run and the larger is
+// returned, so a one-off fast run does not shorten the budget for a loaded
+// host.
+func proofMeasureLaunch(t *testing.T) time.Duration {
+	t.Helper()
+	binary, err := os.Executable()
+	removeMust(t, err)
+	var longest time.Duration
+	for range 2 {
+		start := time.Now()
+		cmd := exec.Command(binary, proofHelperMode, "exit")
+		cmd.Env = []string{}
+		removeMust(t, cmd.Run())
+		if d := time.Since(start); d > longest {
+			longest = d
+		}
+	}
+	return longest
 }
 
 type proofPipePair struct {
@@ -1895,7 +1928,19 @@ func (n *proofInner) descendants(o *proofOwner) {
 	}
 	budgets := n.name == "NumberedRoots" && len(n.args) > 0
 	if budgets {
-		o.budget = 2 * time.Second
+		// The outer process measures one fork+exec+init of the race-instrumented
+		// test binary on the current host and passes a derived budget as the
+		// second argument. budget/2 must cover one such fork (via proofHalf on
+		// the shutdown of root 1 below). An absent or unparseable value fails
+		// loudly instead of silently reusing a flaky absolute wall value.
+		if len(n.args) < 2 {
+			t.Fatal("inner: NumberedRoots/budgets requires a budget argument")
+		}
+		d, err := time.ParseDuration(n.args[1])
+		if err != nil || d <= 0 {
+			t.Fatalf("inner: invalid budget argument %q: %v", n.args[1], err)
+		}
+		o.budget = d
 	}
 	if n.name == "Retains" {
 		if cut = n.args[0]; cut == "direct" {
@@ -2421,7 +2466,24 @@ func TestProofOwnerNumberedRoots(t *testing.T) {
 	p.failed("inner: installer abandoned")
 	t.Run("budgets", func(t *testing.T) {
 		p := newProofCase(t, "NumberedRoots", 3)
-		proofDescendants(p, "budgets")
+		// Measure one fork+exec+init of the race-instrumented test binary on
+		// this host, then derive the inner's per-root budget from it. The fake
+		// pg_ctl stop the inner runs during root 1's shutdown is a symlink to
+		// the same binary and runs under a proofHalf(budget)-deadlined context,
+		// so budget/2 must cover one such fork comfortably.
+		measured := proofMeasureLaunch(t)
+		// Eight times the measurement leaves four launches' worth of time
+		// inside the half of the budget that a stop command gets. The floor
+		// is the two seconds this case had before. The ceiling is a ninth of
+		// proofInnerWait, which is both the inner test's own time limit and
+		// the wait the outer test gives each of its messages: the first root
+		// spends its whole budget and the second at most half of one, so the
+		// two together stay within a sixth of that wait.
+		budget := max(2*time.Second, 8*measured)
+		if ceiling := proofInnerWait / 9; budget > ceiling {
+			budget = ceiling
+		}
+		proofDescendants(p, "budgets", budget.String())
 		p.expect("cleanup")
 		if !p.open(1) || p.open(2) {
 			t.Fatal("NumberedRoots: the first root spent the budget of the second")
@@ -2809,20 +2871,45 @@ func TestProofOwnerOuterDeadline(t *testing.T) {
 			var failures []string
 			p := &proofCase{t: t, name: "OuterDeadline", dir: proofTestFolder(t), binary: binary, answer: answer}
 			p.fail = func(format string, args ...any) { failures = append(failures, fmt.Sprintf(format, args...)) }
-			p.limit = func() time.Time { return proofLimit(t, time.Second) }
+			// Start with the generous proofPipeWait limit so the setup can wait
+			// for every stand-in to finish BEFORE the short reclaim limit is
+			// installed. One fork+exec+Go-runtime+race init of the test binary
+			// can approach or exceed a one-second wall limit under whole-repo
+			// parallel race load; waiting for stand-ins first means reclaim's
+			// short limit below is exercised only against the withheld child,
+			// which is the behaviour this test is here to prove.
+			p.limit = func() time.Time { return proofLimit(t, proofPipeWait) }
 			cmd := exec.Command(binary, proofHelperMode, "brief")
 			cmd.Env = []string{}
 			withheld := &proofChild{name: name, cmd: cmd, done: make(chan struct{})}
 			ended := p.spawn(name, cmd)
 			release := sync.OnceFunc(func() { close(withheld.done) })
 			t.Cleanup(release)
+			var other *proofChild
 			if name == "inner test" {
 				p.inner = withheld
 			} else {
-				other := exec.Command(binary, proofHelperMode, "brief")
-				other.Env = []string{}
-				p.children = []*proofChild{p.spawn("other", other), withheld}
+				otherCmd := exec.Command(binary, proofHelperMode, "brief")
+				otherCmd.Env = []string{}
+				other = p.spawn("other", otherCmd)
+				p.children = []*proofChild{other, withheld}
 			}
+			// Wait for every stand-in's own end under the generous limit above.
+			// p.joins receives from a channel the spawn goroutine closes when
+			// cmd.Wait returns; nothing else between this point and reclaim
+			// below reads p.limit or iterates p.children, so joining early
+			// changes nothing for the reclaim that follows.
+			if !p.joins(ended) {
+				t.Fatal("OuterDeadline: stand-in did not end before reclaim")
+			}
+			if other != nil && !p.joins(other) {
+				t.Fatal("OuterDeadline: other stand-in did not end before reclaim")
+			}
+			// The short limit bounds only waits that are meant to expire: every
+			// stand-in has ended, and the withheld child's end is released by
+			// this test alone. The inner case waits twice (before and after its
+			// kill), the others once, far below the observer's ten seconds.
+			p.limit = func() time.Time { return proofLimit(t, time.Second) }
 			reclaim := func() bool {
 				done := make(chan struct{})
 				go func() {
@@ -2845,10 +2932,9 @@ func TestProofOwnerOuterDeadline(t *testing.T) {
 				t.Fatalf("OuterDeadline: cleanup reported %q", failures)
 			}
 			p.folder(true)
+			// Restore the generous limit for the second reclaim, which must
+			// complete without any failure once release() closes withheld.done.
 			p.limit = func() time.Time { return proofLimit(t, proofPipeWait) }
-			if !p.joins(ended) {
-				t.Fatal("OuterDeadline: stand-in did not end by itself")
-			}
 			release()
 			failures = nil
 			if !reclaim() || len(failures) != 0 {
