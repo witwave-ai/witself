@@ -481,22 +481,26 @@ unset FAKE_KUBE_PROXY_PID_FILE
 
 # runner-creates-logs-first: the runner creates each transport log before the
 # background child is started, so no fake-kubectl delay can widen the open race.
+# shellcheck disable=SC2016
 runner_creates_logs_first_pf_log_count="$(grep -cE '^: >"\$PORT_FORWARD_LOG"$' "$runner" || true)"
 runner_creates_logs_first_pf_start_count="$(grep -cE '[[:space:]]port-forward --address=127\.0\.0\.1' "$runner" || true)"
 [ "$runner_creates_logs_first_pf_log_count" = 1 ] ||
   fail "runner starts the port-forward before its log exists"
 [ "$runner_creates_logs_first_pf_start_count" = 1 ] ||
   fail "runner starts the port-forward before its log exists"
+# shellcheck disable=SC2016
 runner_creates_logs_first_pf_log_line="$(grep -nE '^: >"\$PORT_FORWARD_LOG"$' "$runner" | cut -d: -f1)"
 runner_creates_logs_first_pf_start_line="$(grep -nE '[[:space:]]port-forward --address=127\.0\.0\.1' "$runner" | cut -d: -f1)"
 [ "$runner_creates_logs_first_pf_log_line" -lt "$runner_creates_logs_first_pf_start_line" ] ||
   fail "runner starts the port-forward before its log exists"
+# shellcheck disable=SC2016
 runner_creates_logs_first_kp_log_count="$(grep -cE '^[[:space:]]+: >"\$proxy_log"$' "$runner" || true)"
 runner_creates_logs_first_kp_start_count="$(grep -cE '[[:space:]]proxy --address=127\.0\.0\.1 --port=0' "$runner" || true)"
 [ "$runner_creates_logs_first_kp_log_count" = 1 ] ||
   fail "runner starts the kube proxy before its log exists"
 [ "$runner_creates_logs_first_kp_start_count" = 1 ] ||
   fail "runner starts the kube proxy before its log exists"
+# shellcheck disable=SC2016
 runner_creates_logs_first_kp_log_line="$(grep -nE '^[[:space:]]+: >"\$proxy_log"$' "$runner" | cut -d: -f1)"
 runner_creates_logs_first_kp_start_line="$(grep -nE '[[:space:]]proxy --address=127\.0\.0\.1 --port=0' "$runner" | cut -d: -f1)"
 [ "$runner_creates_logs_first_kp_log_line" -lt "$runner_creates_logs_first_kp_start_line" ] ||
