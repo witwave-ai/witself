@@ -282,6 +282,12 @@ stop_port_forward() {
     return 0
   fi
   kill "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
+  _stop_polls=0
+  while kill -0 "$PORT_FORWARD_PID" >/dev/null 2>&1 && [ "$_stop_polls" -lt 250 ]; do
+    sleep 0.02
+    _stop_polls=$((_stop_polls + 1))
+  done 2>/dev/null
+  kill -KILL "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
   wait "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
   if kill -0 "$PORT_FORWARD_PID" >/dev/null 2>&1; then
     PORT_FORWARD_STOPPED=false
@@ -295,6 +301,12 @@ stop_port_forward() {
 stop_kube_proxy() {
   if [ -z "$KUBE_PROXY_PID" ]; then return 0; fi
   kill "$KUBE_PROXY_PID" >/dev/null 2>&1 || true
+  _stop_polls=0
+  while kill -0 "$KUBE_PROXY_PID" >/dev/null 2>&1 && [ "$_stop_polls" -lt 250 ]; do
+    sleep 0.02
+    _stop_polls=$((_stop_polls + 1))
+  done 2>/dev/null
+  kill -KILL "$KUBE_PROXY_PID" >/dev/null 2>&1 || true
   wait "$KUBE_PROXY_PID" >/dev/null 2>&1 || true
   if kill -0 "$KUBE_PROXY_PID" >/dev/null 2>&1; then return 1; fi
   KUBE_PROXY_PID=""
@@ -309,6 +321,8 @@ release_operation_lock() {
     -o 'jsonpath={.metadata.uid}' 2>/dev/null || true)"
   [ -n "$current_uid" ] && [ "$current_uid" = "$LOCK_UID" ] || return 1
   proxy_log="$WORK_DIR/kube-proxy.log"
+  : >"$proxy_log"
+  chmod 600 "$proxy_log"
   "${KUBE[@]}" proxy --address=127.0.0.1 --port=0 \
     --accept-hosts='^127\.0\.0\.1$' \
     --accept-paths="^/api/v1/namespaces/$NAMESPACE/configmaps/$LOCK_NAME\$" \
@@ -1065,6 +1079,8 @@ if ! cmp -s "$WORK_DIR/deployment-initial.fence.json" "$WORK_DIR/deployment-pres
 fi
 
 PORT_FORWARD_LOG="$WORK_DIR/port-forward.log"
+: >"$PORT_FORWARD_LOG"
+chmod 600 "$PORT_FORWARD_LOG"
 "${KUBE[@]}" -n "$NAMESPACE" port-forward --address=127.0.0.1 "service/$SERVICE" :80 \
   >"$PORT_FORWARD_LOG" 2>&1 &
 PORT_FORWARD_PID=$!

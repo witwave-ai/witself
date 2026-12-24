@@ -28,6 +28,47 @@ assert_private_output() {
   done
 }
 
+assert_no_job_notice() {
+  local file="$1"
+  if grep -E 'Terminated|Killed' "$file" >/dev/null 2>&1; then
+    fail "runner printed a job notice on stderr"
+  fi
+}
+
+kill_recorded_fakes() {
+  local var path pid
+  for var in FAKE_PORT_FORWARD_PID_FILE FAKE_KUBE_PROXY_PID_FILE; do
+    path="${!var:-}"
+    [ -n "$path" ] && [ -s "$path" ] || continue
+    pid="$(tr -d '[:space:]' <"$path")"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    kill -KILL "$pid" >/dev/null 2>&1 || true
+  done
+}
+
+run_runner_bounded() {
+  local label="$1" out="$2" err="$3" pid polls status
+  shift 3
+  "$runner" "$@" >"$out" 2>"$err" &
+  pid=$!
+  polls=0
+  while kill -0 "$pid" >/dev/null 2>&1 && [ "$polls" -lt 600 ]; do
+    sleep 0.1
+    polls=$((polls + 1))
+  done
+  if kill -0 "$pid" >/dev/null 2>&1; then
+    kill "$pid" >/dev/null 2>&1 || true
+    sleep 2
+    kill -KILL "$pid" >/dev/null 2>&1 || true
+    wait "$pid" >/dev/null 2>&1 || true
+    kill_recorded_fakes
+    fail "runner for case $label did not finish within 60 seconds"
+  fi
+  status=0
+  wait "$pid" >/dev/null 2>&1 || status=$?
+  return "$status"
+}
+
 private="$test_root/private"
 fake_bin="$test_root/bin"
 mkdir "$private" "$fake_bin"
@@ -162,6 +203,13 @@ const server = createServer((request, response) => {
     response.end(`${JSON.stringify({ verdict: process.env.FAKE_RELAY_VERDICT })}\n`);
   });
 });
+if (process.env.FAKE_IGNORE_TERM === "1") {
+  process.on("SIGTERM", () => {});
+  process.on("SIGINT", () => {});
+}
+if (process.env.FAKE_PORT_FORWARD_PID_FILE) {
+  writeFileSync(process.env.FAKE_PORT_FORWARD_PID_FILE, `${process.pid}\n`, { mode: 0o600 });
+}
 server.listen(0, "127.0.0.1", () => {
   process.stdout.write(`Forwarding from 127.0.0.1:${server.address().port} -> 8080\n`);
 });
@@ -201,6 +249,13 @@ const server = createServer((request, response) => {
       details:{name:"witself-agent-email-operation-lock",kind:"configmaps",uid:currentUID}})}\n`);
   });
 });
+if (process.env.FAKE_IGNORE_TERM_KUBE_PROXY === "1") {
+  process.on("SIGTERM", () => {});
+  process.on("SIGINT", () => {});
+}
+if (process.env.FAKE_KUBE_PROXY_PID_FILE) {
+  writeFileSync(process.env.FAKE_KUBE_PROXY_PID_FILE, `${process.pid}\n`, { mode: 0o600 });
+}
 server.listen(0, "127.0.0.1", () => {
   process.stdout.write(`Starting to serve on 127.0.0.1:${server.address().port}\n`);
 });
@@ -347,9 +402,105 @@ jq -e '.disabled.outcome=="verified" and .disabled.owner_gate=="feature_disabled
   fail "disabled phase did not prove the installed owner gate exactly once"
 assert_private_output "$disabled_out"
 assert_private_output "$disabled_err"
+assert_no_job_notice "$disabled_err"
 disabled_state="$private/disabled-state.json"
 cp "$state" "$disabled_state"
 chmod 600 "$disabled_state"
+
+disabled_stuck_state="$private/disabled-stuck-portforward-state.json"
+disabled_stuck_out="$private/disabled-stuck-portforward.out"
+disabled_stuck_err="$private/disabled-stuck-portforward.err"
+export FAKE_DB_PHASE=disabled FAKE_RELAY_VERDICT=feature_disabled FAKE_OWNER_GATE=feature_disabled
+export FAKE_IGNORE_TERM=1
+export FAKE_PORT_FORWARD_PID_FILE="$private/disabled-stuck-portforward.pf.pid"
+rm -f "$FAKE_ACCEPT_FLAG" "$FAKE_REQUEST_COUNT" "$FAKE_OWNER_REQUEST_COUNT"
+if ! run_runner_bounded disabled-stuck-portforward \
+    "$disabled_stuck_out" "$disabled_stuck_err" \
+    "${common[@]}" --phase disabled --state-file "$disabled_stuck_state" "${signed[@]}"; then
+  fail "disabled-stuck-portforward failed"
+fi
+jq -e '.phase=="disabled" and .verdict=="feature_disabled" and .owner_gate=="feature_disabled" and
+  .same_client_credential_fenced==true and .messages_after==0 and
+  .owner_receive_event_delta==0 and
+  .provider_mutation_performed==false' "$disabled_stuck_out" >/dev/null ||
+  fail "disabled-stuck-portforward result is invalid"
+jq -e '.disabled.outcome=="verified" and .entitled==null' "$disabled_stuck_state" >/dev/null ||
+  fail "disabled-stuck-portforward state fence is invalid"
+[ "$(wc -l <"$FAKE_REQUEST_COUNT" | tr -d '[:space:]')" = 1 ] ||
+  fail "disabled-stuck-portforward did not issue exactly one signed POST"
+[ "$(wc -l <"$FAKE_OWNER_REQUEST_COUNT" | tr -d '[:space:]')" = 1 ] ||
+  fail "disabled-stuck-portforward did not prove the installed owner gate exactly once"
+if [ ! -s "$FAKE_PORT_FORWARD_PID_FILE" ]; then
+  fail "disabled-stuck-portforward has no recorded fake pid"
+fi
+disabled_stuck_pid="$(tr -d '[:space:]' <"$FAKE_PORT_FORWARD_PID_FILE")"
+if kill -0 "$disabled_stuck_pid" >/dev/null 2>&1; then
+  kill_recorded_fakes
+  fail "disabled-stuck-portforward left its fake port-forward server running"
+fi
+assert_private_output "$disabled_stuck_out"
+assert_private_output "$disabled_stuck_err"
+assert_no_job_notice "$disabled_stuck_err"
+unset FAKE_IGNORE_TERM
+unset FAKE_PORT_FORWARD_PID_FILE
+
+disabled_stuck_kubeproxy_state="$private/disabled-stuck-kubeproxy-state.json"
+disabled_stuck_kubeproxy_out="$private/disabled-stuck-kubeproxy.out"
+disabled_stuck_kubeproxy_err="$private/disabled-stuck-kubeproxy.err"
+export FAKE_DB_PHASE=disabled FAKE_RELAY_VERDICT=feature_disabled FAKE_OWNER_GATE=feature_disabled
+export FAKE_IGNORE_TERM_KUBE_PROXY=1
+export FAKE_KUBE_PROXY_PID_FILE="$private/disabled-stuck-kubeproxy.kp.pid"
+rm -f "$FAKE_ACCEPT_FLAG" "$FAKE_REQUEST_COUNT" "$FAKE_OWNER_REQUEST_COUNT"
+if ! run_runner_bounded disabled-stuck-kubeproxy \
+    "$disabled_stuck_kubeproxy_out" "$disabled_stuck_kubeproxy_err" \
+    "${common[@]}" --phase disabled --state-file "$disabled_stuck_kubeproxy_state" "${signed[@]}"; then
+  fail "disabled-stuck-kubeproxy failed"
+fi
+jq -e '.phase=="disabled" and .verdict=="feature_disabled" and .owner_gate=="feature_disabled" and
+  .same_client_credential_fenced==true and .messages_after==0 and
+  .owner_receive_event_delta==0 and
+  .provider_mutation_performed==false' "$disabled_stuck_kubeproxy_out" >/dev/null ||
+  fail "disabled-stuck-kubeproxy result is invalid"
+jq -e '.disabled.outcome=="verified" and .entitled==null' "$disabled_stuck_kubeproxy_state" >/dev/null ||
+  fail "disabled-stuck-kubeproxy state fence is invalid"
+[ "$(wc -l <"$FAKE_REQUEST_COUNT" | tr -d '[:space:]')" = 1 ] ||
+  fail "disabled-stuck-kubeproxy did not issue exactly one signed POST"
+if [ ! -s "$FAKE_KUBE_PROXY_PID_FILE" ]; then
+  fail "disabled-stuck-kubeproxy has no recorded fake pid"
+fi
+disabled_stuck_kubeproxy_pid="$(tr -d '[:space:]' <"$FAKE_KUBE_PROXY_PID_FILE")"
+if kill -0 "$disabled_stuck_kubeproxy_pid" >/dev/null 2>&1; then
+  kill_recorded_fakes
+  fail "disabled-stuck-kubeproxy left its fake kube proxy running"
+fi
+assert_private_output "$disabled_stuck_kubeproxy_out"
+assert_private_output "$disabled_stuck_kubeproxy_err"
+assert_no_job_notice "$disabled_stuck_kubeproxy_err"
+unset FAKE_IGNORE_TERM_KUBE_PROXY
+unset FAKE_KUBE_PROXY_PID_FILE
+
+# runner-creates-logs-first: the runner creates each transport log before the
+# background child is started, so no fake-kubectl delay can widen the open race.
+runner_creates_logs_first_pf_log_count="$(grep -cE '^: >"\$PORT_FORWARD_LOG"$' "$runner" || true)"
+runner_creates_logs_first_pf_start_count="$(grep -cE '[[:space:]]port-forward --address=127\.0\.0\.1' "$runner" || true)"
+[ "$runner_creates_logs_first_pf_log_count" = 1 ] ||
+  fail "runner starts the port-forward before its log exists"
+[ "$runner_creates_logs_first_pf_start_count" = 1 ] ||
+  fail "runner starts the port-forward before its log exists"
+runner_creates_logs_first_pf_log_line="$(grep -nE '^: >"\$PORT_FORWARD_LOG"$' "$runner" | cut -d: -f1)"
+runner_creates_logs_first_pf_start_line="$(grep -nE '[[:space:]]port-forward --address=127\.0\.0\.1' "$runner" | cut -d: -f1)"
+[ "$runner_creates_logs_first_pf_log_line" -lt "$runner_creates_logs_first_pf_start_line" ] ||
+  fail "runner starts the port-forward before its log exists"
+runner_creates_logs_first_kp_log_count="$(grep -cE '^[[:space:]]+: >"\$proxy_log"$' "$runner" || true)"
+runner_creates_logs_first_kp_start_count="$(grep -cE '[[:space:]]proxy --address=127\.0\.0\.1 --port=0' "$runner" || true)"
+[ "$runner_creates_logs_first_kp_log_count" = 1 ] ||
+  fail "runner starts the kube proxy before its log exists"
+[ "$runner_creates_logs_first_kp_start_count" = 1 ] ||
+  fail "runner starts the kube proxy before its log exists"
+runner_creates_logs_first_kp_log_line="$(grep -nE '^[[:space:]]+: >"\$proxy_log"$' "$runner" | cut -d: -f1)"
+runner_creates_logs_first_kp_start_line="$(grep -nE '[[:space:]]proxy --address=127\.0\.0\.1 --port=0' "$runner" | cut -d: -f1)"
+[ "$runner_creates_logs_first_kp_log_line" -lt "$runner_creates_logs_first_kp_start_line" ] ||
+  fail "runner starts the kube proxy before its log exists"
 
 # A valid physical cell cannot make a missing or malformed relay audience usable.
 for audience_case in null numeric empty uppercase too_long trailing_newline leading_dash trailing_dash; do
@@ -381,6 +532,7 @@ for audience_case in null numeric empty uppercase too_long trailing_newline lead
   [ ! -e "$audience_state" ] || fail "invalid receive audience created state"
   assert_private_output "$private/audience.out"
   assert_private_output "$private/audience.err"
+  assert_no_job_notice "$private/audience.err"
 done
 
 # A well-formed replacement audience still violates the already reviewed phase fence.
@@ -403,6 +555,7 @@ grep -Fq 'server configuration changed between plan phases' "$private/audience-d
 jq -e '.entitled==null' "$audience_drift_state" >/dev/null || fail "audience drift changed state"
 assert_private_output "$private/audience-drift.out"
 assert_private_output "$private/audience-drift.err"
+assert_no_job_notice "$private/audience-drift.err"
 export FAKE_CONFIG_JSON="$config_json"
 
 service_selector_state="$private/service-selector-state.json"
@@ -425,6 +578,7 @@ fi
 jq -e '.entitled==null' "$service_selector_state" >/dev/null || fail "Service selector failure changed state"
 assert_private_output "$service_selector_out"
 assert_private_output "$service_selector_err"
+assert_no_job_notice "$service_selector_err"
 [ -f "$FAKE_REPLACEMENT_LOCK_SURVIVED" ] || fail "replacement operation lock did not survive UID-preconditioned cleanup"
 [ ! -e "$FAKE_LOCK_DELETED" ] || fail "replacement operation lock was deleted"
 export FAKE_LOCK_REPLACED=0
@@ -446,6 +600,7 @@ fi
 jq -e '.entitled==null' "$service_ports_state" >/dev/null || fail "Service ports failure changed state"
 assert_private_output "$service_ports_out"
 assert_private_output "$service_ports_err"
+assert_no_job_notice "$service_ports_err"
 
 service_drift_state="$private/service-drift-state.json"
 service_drift_json="$private/service-drift.json"
@@ -463,6 +618,7 @@ fi
 jq -e '.entitled==null' "$service_drift_state" >/dev/null || fail "Service drift changed state"
 assert_private_output "$service_drift_out"
 assert_private_output "$service_drift_err"
+assert_no_job_notice "$service_drift_err"
 export FAKE_SERVICE_JSON="$service_json"
 
 service_midrun_state="$private/service-midrun-state.json"
@@ -481,6 +637,7 @@ jq -e '.entitled.outcome=="prepared"' "$service_midrun_state" >/dev/null ||
   fail "mid-run Service drift lost its prepared recovery state"
 assert_private_output "$service_midrun_out"
 assert_private_output "$service_midrun_err"
+assert_no_job_notice "$service_midrun_err"
 
 service_postsend_state="$private/service-postsend-state.json"
 cp "$disabled_state" "$service_postsend_state"
@@ -501,6 +658,7 @@ jq -e '.entitled.outcome=="prepared"' "$service_postsend_state" >/dev/null ||
   fail "post-send Service drift lost its prepared recovery state"
 assert_private_output "$service_postsend_out"
 assert_private_output "$service_postsend_err"
+assert_no_job_notice "$service_postsend_err"
 export FAKE_SERVICE_DRIFT_AFTER=0
 unset FAKE_SERVICE_DRIFT_JSON
 rm -f "$FAKE_SERVICE_GET_COUNT"
@@ -521,6 +679,37 @@ jq -e '.disabled.outcome=="prepared" and .entitled==null' "$wrong_verdict_state"
   fail "unexpected verdict lost its crash-recovery fence"
 assert_private_output "$wrong_verdict_out"
 assert_private_output "$wrong_verdict_err"
+assert_no_job_notice "$wrong_verdict_err"
+
+wrong_verdict_stuck_state="$private/wrong-verdict-stuck-portforward-state.json"
+wrong_verdict_stuck_out="$private/wrong-verdict-stuck-portforward.out"
+wrong_verdict_stuck_err="$private/wrong-verdict-stuck-portforward.err"
+export FAKE_DB_PHASE=disabled FAKE_RELAY_VERDICT=accepted FAKE_OWNER_GATE=feature_disabled
+export FAKE_IGNORE_TERM=1
+export FAKE_PORT_FORWARD_PID_FILE="$private/wrong-verdict-stuck-portforward.pf.pid"
+rm -f "$FAKE_ACCEPT_FLAG" "$FAKE_REQUEST_COUNT" "$FAKE_OWNER_REQUEST_COUNT"
+if run_runner_bounded wrong-verdict-stuck-portforward \
+    "$wrong_verdict_stuck_out" "$wrong_verdict_stuck_err" \
+    "${common[@]}" --phase disabled --state-file "$wrong_verdict_stuck_state" "${signed[@]}"; then
+  fail "accepted verdict was allowed for the Personal proof with a stuck port-forward"
+fi
+[ "$(wc -l <"$FAKE_REQUEST_COUNT" | tr -d '[:space:]')" = 1 ] ||
+  fail "wrong-verdict-stuck-portforward did not issue exactly one signed POST"
+jq -e '.disabled.outcome=="prepared" and .entitled==null' "$wrong_verdict_stuck_state" >/dev/null ||
+  fail "wrong-verdict-stuck-portforward lost its crash-recovery fence"
+if [ ! -s "$FAKE_PORT_FORWARD_PID_FILE" ]; then
+  fail "wrong-verdict-stuck-portforward has no recorded fake pid"
+fi
+wrong_verdict_stuck_pid="$(tr -d '[:space:]' <"$FAKE_PORT_FORWARD_PID_FILE")"
+if kill -0 "$wrong_verdict_stuck_pid" >/dev/null 2>&1; then
+  kill_recorded_fakes
+  fail "wrong-verdict-stuck-portforward left its fake port-forward server running"
+fi
+assert_private_output "$wrong_verdict_stuck_out"
+assert_private_output "$wrong_verdict_stuck_err"
+assert_no_job_notice "$wrong_verdict_stuck_err"
+unset FAKE_IGNORE_TERM
+unset FAKE_PORT_FORWARD_PID_FILE
 
 stale_state="$private/stale-state.json"
 cp "$disabled_state" "$stale_state"
@@ -536,6 +725,7 @@ fi
 [ ! -e "$FAKE_REQUEST_COUNT" ] || fail "stale plan revision reached the ingest endpoint"
 assert_private_output "$stale_out"
 assert_private_output "$stale_err"
+assert_no_job_notice "$stale_err"
 
 swapped_token_state="$private/swapped-token-state.json"
 cp "$disabled_state" "$swapped_token_state"
@@ -555,6 +745,7 @@ jq -e '.entitled==null' "$swapped_token_state" >/dev/null ||
   fail "swapped client credential changed the durable state"
 assert_private_output "$swapped_token_out"
 assert_private_output "$swapped_token_err"
+assert_no_job_notice "$swapped_token_err"
 
 mismatch_state="$private/mismatch-state.json"
 cp "$disabled_state" "$mismatch_state"
@@ -572,6 +763,7 @@ fi
 [ ! -e "$FAKE_REQUEST_COUNT" ] || fail "key mismatch reached the ingest endpoint"
 assert_private_output "$mismatch_out"
 assert_private_output "$mismatch_err"
+assert_no_job_notice "$mismatch_err"
 
 entitled_out="$private/entitled.out"
 entitled_err="$private/entitled.err"
@@ -593,6 +785,7 @@ jq -e '.disabled.outcome=="verified" and .entitled.outcome=="verified" and
   fail "entitled phase did not prove the installed owner gate exactly once"
 assert_private_output "$entitled_out"
 assert_private_output "$entitled_err"
+assert_no_job_notice "$entitled_err"
 
 raw_mismatch_state="$private/raw-mismatch-state.json"
 cp "$state" "$raw_mismatch_state"
@@ -611,6 +804,7 @@ fi
 jq -e '.cleanup==null' "$raw_mismatch_state" >/dev/null || fail "raw MIME mismatch changed state"
 assert_private_output "$raw_mismatch_out"
 assert_private_output "$raw_mismatch_err"
+assert_no_job_notice "$raw_mismatch_err"
 [ "$(wc -l <"$FAKE_REQUEST_COUNT" | tr -d '[:space:]')" = "$requests_before_cleanup" ] ||
   fail "raw MIME mismatch reached the ingest endpoint"
 
@@ -627,6 +821,7 @@ fi
 jq -e '.cleanup==null' "$corrupt_cleanup_state" >/dev/null || fail "corrupt cleanup output changed state"
 assert_private_output "$corrupt_cleanup_out"
 assert_private_output "$corrupt_cleanup_err"
+assert_no_job_notice "$corrupt_cleanup_err"
 export FAKE_CLEANUP_CORRUPT_OUTPUT=0
 
 unsafe_state="$private/unsafe-state.json"
@@ -642,6 +837,7 @@ fi
 jq -e '.cleanup==null' "$unsafe_state" >/dev/null || fail "unsafe cleanup changed durable state"
 assert_private_output "$unsafe_out"
 assert_private_output "$unsafe_err"
+assert_no_job_notice "$unsafe_err"
 [ "$(wc -l <"$FAKE_REQUEST_COUNT" | tr -d '[:space:]')" = "$requests_before_cleanup" ] ||
   fail "unsafe cleanup reached the ingest endpoint"
 
@@ -657,6 +853,7 @@ jq -e '.cleanup.outcome=="complete" and .cleanup.deleted==1 and .cleanup.events_
   fail "cleanup state result is invalid"
 assert_private_output "$cleanup_out"
 assert_private_output "$cleanup_err"
+assert_no_job_notice "$cleanup_err"
 [ "$(wc -l <"$FAKE_REQUEST_COUNT" | tr -d '[:space:]')" = "$requests_before_cleanup" ] ||
   fail "safe cleanup reached the ingest endpoint"
 
@@ -668,6 +865,7 @@ if "$runner" "${common[@]}" --phase cleanup --state-file "$state" \
 fi
 assert_private_output "$repeat_cleanup_out"
 assert_private_output "$repeat_cleanup_err"
+assert_no_job_notice "$repeat_cleanup_err"
 
 loose_target="$private/loose-target.json"
 cp "$target" "$loose_target"
@@ -684,6 +882,7 @@ fi
 [ ! -e "$permission_state" ] || fail "permission failure created state"
 assert_private_output "$permission_out"
 assert_private_output "$permission_err"
+assert_no_job_notice "$permission_err"
 
 if grep -E 'wrangler|cloudflare\.com|api\.cloudflare| account (create|set)| plan (set|clear)' "$FAKE_COMMAND_LOG" >/dev/null; then
   fail "smoke harness invoked an out-of-scope provider/account/plan operation"
