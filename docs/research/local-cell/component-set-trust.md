@@ -630,15 +630,16 @@ write protection, not protection from the same user changing permissions. A
 failed extraction removes only its own new directory. If a journal write may
 already have committed, the complete recorded generation is retained for reload.
 
-`<root>/payload/handoff.json` is a separate lifecycle journal. Receipt and
+`<root>/payload/handoff.json` is a separate lifecycle journal. Its form on disk
+is version 2; a version 1 journal answers `installation_outdated`. Receipt and
 journal transactions use exclusive writer fences, private temporary files,
 file fsync, rename and directory sync; concurrent or interrupted fences refuse
 without guessed stale-lock takeover. Package success is never written as cell
 success. The lifecycle progression is `staged` → `activating` intent →
-`activated` → `superseded` → `retired`, with `faulted` available from every
-state. The next operation reconciles an interrupted activation by re-verifying
-the generation and completing or faulting it. A previous active generation is
-superseded and retained, never automatically retired.
+`activated` → `superseded` → `retired`, with `faulted` reached only from
+`activating`. The next operation reconciles an interrupted activation by
+re-verifying the generation and completing or faulting it. A previous active
+generation is superseded and retained, never automatically retired.
 
 Retirement refuses an activated generation, a matching private service
 descriptor, or a running process with the generation host's executable identity.

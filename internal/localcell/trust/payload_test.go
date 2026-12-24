@@ -348,10 +348,10 @@ func TestStageGenerationDoesNotReuseRetiredIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture journal read failed")
 	}
-	// Codec rule: a retired row has an own revision above every other row's,
-	// and a journal with a receipt-bearing row also needs a current activated
-	// row whose own revision is above it. Add a sibling activated row to
-	// satisfy the invariant while the test sets up the retired identity.
+	// Codec rule: a journal with a superseded or retired row needs an
+	// activated row whose own revision is above every such row's. Add a
+	// sibling activated row to satisfy the invariant while the test sets up
+	// the retired identity.
 	funnelSetHandoffRow(&j, g.Name, "retired")
 	j.Revision++
 	funnelSetHandoffRow(&j, "stable-2-0000000000000002", "activated")

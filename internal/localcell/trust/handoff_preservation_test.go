@@ -1,17 +1,15 @@
 //go:build linux || darwin
 
 // The preservation subtests drive real writers on Unix fixtures, so the file
-// carries the same build constraint as the other Unix trust-package tests.
-// Pair-match refusals and the nil-claim case do not need a running writer and
-// are kept together here so a reader finds every reconcile preservation and
-// refusal in one file (ruling D.10, R2 §9).
+// carries the same build constraint as the other Unix trust-package tests. The
+// settlement's refusals (binding, claim) are kept beside them (ruling D.10,
+// R2 §9). handoff_rows_unix_test.go asserts the values that the writers record.
 
 package trust
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,10 +19,9 @@ import (
 	"time"
 )
 
-// preservationFixture stages one generation, activates it, and returns the
-// journal row that the writer produced. Callers capture the row's four new
-// members (Revision, Predecessor, UpdateBinding, StagingAnchor) before driving
-// a further transition.
+// preservationFixture stages one generation and activates it. Callers read the
+// row's four new members (Revision, Predecessor, UpdateBinding, StagingAnchor)
+// from the journal before driving a further transition.
 func preservationFixture(t *testing.T) (payloadFixtureInput, Generation) {
 	t.Helper()
 	f := payloadInput(t)
@@ -119,19 +116,26 @@ func TestHandoffPreservation(t *testing.T) {
 	})
 
 	t.Run("anchor_through_supersession", func(t *testing.T) {
-		// Capture A's anchor after activation; stage and activate B; confirm
-		// that A stays with its anchor as it becomes superseded.
-		root, first, next := handoffSupersededFixture(t)
-		j, err := loadHandoff(root)
+		// Capture A's row after its activation; activate B, which is staged;
+		// confirm that A becomes superseded and keeps its anchor and its
+		// other new members.
+		f, first, next := claimFixture(t)
+		j, err := loadHandoff(f.root)
+		if err != nil {
+			t.Fatalf("activated journal read failed: %s", reasonOf(err))
+		}
+		before := j.Generations[first.Name]
+		if _, _, err := Activate(t.Context(), f.root, next.Name, f.clock); err != nil {
+			t.Fatalf("second activation refused: %s", reasonOf(err))
+		}
+		j, err = loadHandoff(f.root)
 		if err != nil {
 			t.Fatalf("supersession journal read failed: %s", reasonOf(err))
 		}
-		if j.Generations[first.Name].State != "superseded" || j.Generations[next.Name].State != "activated" {
+		if before.State != "activated" || j.Generations[first.Name].State != "superseded" || j.Generations[next.Name].State != "activated" {
 			t.Fatal("supersession fixture states not as expected")
 		}
-		if j.Generations[first.Name].StagingAnchor == (HandoffAnchor{}) {
-			t.Fatal("superseded row lost its staging anchor")
-		}
+		requireRowEqual(t, "supersession", j.Generations[first.Name], before)
 	})
 
 	t.Run("anchor_through_refresh", func(t *testing.T) {
@@ -235,14 +239,14 @@ func TestHandoffPreservation(t *testing.T) {
 	})
 
 	t.Run("anchor_through_retirement", func(t *testing.T) {
-		// Supersede A, then retire A; confirm A's anchor survives the
-		// retirement transition.
+		// Supersede A, then retire A; confirm A's anchor and its other new
+		// members survive the retirement transition.
 		root, first, _ := handoffSupersededFixture(t)
 		j, err := loadHandoff(root)
 		if err != nil {
 			t.Fatalf("supersession journal read failed: %s", reasonOf(err))
 		}
-		anchor := j.Generations[first.Name].StagingAnchor
+		before := j.Generations[first.Name]
 		if err := fixtureRetire(t.Context(), root, first.Name, noGenerationProcess); err != nil {
 			t.Fatalf("retirement refused: %s", reasonOf(err))
 		}
@@ -253,22 +257,24 @@ func TestHandoffPreservation(t *testing.T) {
 		if j.Generations[first.Name].State != "retired" {
 			t.Fatalf("retirement did not record (state=%s)", j.Generations[first.Name].State)
 		}
-		if j.Generations[first.Name].StagingAnchor != anchor {
-			t.Fatal("retirement changed the staging anchor")
-		}
+		requireRowEqual(t, "retirement", j.Generations[first.Name], before)
 	})
 
 	t.Run("predecessor_and_revision_through_refresh", func(t *testing.T) {
-		// Activate once, capture predecessor and own revision; activate
-		// again (refresh) and confirm neither changed.
-		f, g := preservationFixture(t)
+		// Activate B over A, so that B's claim is not the empty pair; capture
+		// predecessor and own revision; activate B again (refresh) and
+		// confirm neither changed.
+		f, _, g := claimFixture(t)
+		if _, _, err := Activate(t.Context(), f.root, g.Name, f.clock); err != nil {
+			t.Fatalf("second activation refused: %s", reasonOf(err))
+		}
 		j, err := loadHandoff(f.root)
 		if err != nil {
 			t.Fatalf("activated journal read failed: %s", reasonOf(err))
 		}
 		row := j.Generations[g.Name]
-		if row.Predecessor == nil {
-			t.Fatal("activated row lacks a predecessor")
+		if row.Predecessor == nil || *row.Predecessor == (HandoffPredecessor{}) {
+			t.Fatal("activated row lacks a predecessor that is not the empty pair")
 		}
 		wantPred := *row.Predecessor
 		wantRevision := row.Revision
@@ -442,36 +448,43 @@ func TestHandoffPreservation(t *testing.T) {
 	})
 
 	t.Run("retired_name_refused_with_tree_gone", func(t *testing.T) {
-		// A retired generation's name is refused at staging even after the
-		// generation's tree has been cleaned up (M563.1(d), R2 §10(e)).
-		f := payloadInput(t)
-		g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
-		if err != nil {
-			t.Fatalf("fixture stage failed: %s", reasonOf(err))
+		// The product's own retirement removes A's tree and keeps A's row, and
+		// that row alone keeps the name taken (M563.1(d), R2 §10(e)). Staging
+		// refuses a name that has a row in any state; only retirement leaves
+		// a row without its tree. The control drops the row and nothing else:
+		// the same staging is then accepted.
+		f, first, next := claimFixture(t)
+		if _, _, err := Activate(t.Context(), f.root, next.Name, f.clock); err != nil {
+			t.Fatalf("second activation refused: %s", reasonOf(err))
 		}
-		// Seed a retired row for g; because the codec requires an activated
-		// row of higher own revision beside a receipt-bearing row, add a
-		// sibling activated row through the funnel helper.
+		if err := fixtureRetire(t.Context(), f.root, first.Name, noGenerationProcess); err != nil {
+			t.Fatalf("retirement refused: %s", reasonOf(err))
+		}
+		if _, err := os.Lstat(filepath.Join(f.root, "payload", first.Name)); !os.IsNotExist(err) {
+			t.Fatal("retired generation tree still present")
+		}
 		j, err := loadHandoff(f.root)
 		if err != nil {
-			t.Fatalf("fixture journal read failed: %s", reasonOf(err))
+			t.Fatalf("retired journal read failed: %s", reasonOf(err))
 		}
-		funnelSetHandoffRow(&j, g.Name, "retired")
-		j.Revision++
-		funnelSetHandoffRow(&j, "stable-2-0000000000000002", "activated")
-		if err := fixtureSaveHandoff(t, f.root, &j); err != nil {
-			t.Fatalf("fixture retirement save failed: %s", reasonOf(err))
+		if j.Generations[first.Name].State != "retired" {
+			t.Fatalf("retirement did not record (state=%s)", j.Generations[first.Name].State)
 		}
-		// The tree is gone before the next stage attempt.
-		dir := filepath.Join(f.root, "payload", g.Name)
-		if os.Chmod(dir, 0700) != nil || os.RemoveAll(dir) != nil {
-			t.Fatalf("fixture generation tree removal failed")
+		// The caller's trust state is the one that staged A: a state that has
+		// accepted B's later release refuses A as a replay before the journal.
+		restage := func() error {
+			_, err := StageGeneration(t.Context(), f.v, &MemoryState{state: cloneState(first.Trust)}, f.set, f.components, f.archives, f.root)
+			return err
 		}
-		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
-			t.Fatal("fixture generation tree still present")
-		}
-		if _, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root); err != ReasonGenerationExists {
+		if err := restage(); err != ReasonGenerationExists {
 			t.Fatalf("retired name not refused with tree gone: %s", reasonOf(err))
+		}
+		delete(j.Generations, first.Name)
+		if err := fixtureSaveHandoff(t, f.root, &j); err != nil {
+			t.Fatalf("fixture row removal failed: %s", reasonOf(err))
+		}
+		if err := restage(); err != nil {
+			t.Fatalf("name without a row refused: %s", reasonOf(err))
 		}
 	})
 }
@@ -510,8 +523,9 @@ func reconcileRefusalFixture(t *testing.T, mutate func(*HandoffJournal, string))
 }
 
 // requireJournalUnchanged fails fatally when the journal bytes differ from
-// before. The whole file's bytes are compared; a byte-identical disk is
-// D.7(a)/D.7(b)'s invariant.
+// before. It looks at no other file: a settlement's refusal writes nothing at
+// all, so the rows of TestReconcileHandoffRefusals compare the whole
+// installation.
 func requireJournalUnchanged(t *testing.T, root string, before []byte) {
 	t.Helper()
 	after, err := os.ReadFile(filepath.Join(root, "payload", "handoff.json"))
@@ -523,11 +537,24 @@ func requireJournalUnchanged(t *testing.T, root string, before []byte) {
 	}
 }
 
+// activatedPair returns the claim that matches the journal's activated row: its
+// name and its own revision.
+func activatedPair(t *testing.T, j HandoffJournal) HandoffPredecessor {
+	t.Helper()
+	for name, record := range j.Generations {
+		if record.State == "activated" {
+			return HandoffPredecessor{Generation: name, Revision: record.Revision}
+		}
+	}
+	t.Fatal("fixture journal has no activated row")
+	return HandoffPredecessor{}
+}
+
 func TestReconcileHandoffRefusals(t *testing.T) {
 	t.Run("binding_on_pending_row_refused", func(t *testing.T) {
 		// D.7(a): an activating row whose UpdateBinding is non-nil is
-		// refused at reconcile with ReasonHandoffTransition and the
-		// journal file is byte-identical before and after.
+		// refused at reconcile with ReasonHandoffTransition and nothing in
+		// the installation changes.
 		f := payloadInput(t)
 		g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
 		if err != nil {
@@ -545,14 +572,11 @@ func TestReconcileHandoffRefusals(t *testing.T) {
 		if err := fixtureSaveHandoff(t, f.root, &j); err != nil {
 			t.Fatalf("fixture binding save failed: %s", reasonOf(err))
 		}
-		before, err := os.ReadFile(filepath.Join(f.root, "payload", "handoff.json"))
-		if err != nil {
-			t.Fatalf("bound journal read failed: %s", err)
-		}
+		before := installationSnapshot(t, f.root)
 		if _, err := InspectHandoff(t.Context(), f.root); err != ReasonHandoffTransition {
 			t.Fatalf("binding on pending row not refused: %s", reasonOf(err))
 		}
-		requireJournalUnchanged(t, f.root, before)
+		requireUnchangedInstallation(t, f.root, before)
 	})
 
 	t.Run("empty_pair_with_activated_row_refused", func(t *testing.T) {
@@ -564,82 +588,82 @@ func TestReconcileHandoffRefusals(t *testing.T) {
 			r.Predecessor = &empty
 			j.Generations[name] = r
 		})
-		before, err := os.ReadFile(filepath.Join(root, "payload", "handoff.json"))
-		if err != nil {
-			t.Fatalf("empty-pair journal read failed: %s", err)
-		}
+		before := installationSnapshot(t, root)
 		if _, err := InspectHandoff(t.Context(), root); err != ReasonHandoffTransition {
 			t.Fatalf("empty pair with activated row not refused: %s", reasonOf(err))
 		}
-		requireJournalUnchanged(t, root, before)
+		requireUnchangedInstallation(t, root, before)
 	})
 
 	t.Run("non_empty_wrong_name_refused", func(t *testing.T) {
 		// D.7(b): a non-empty pair naming a generation that is not the
-		// activated one is refused.
+		// activated one is refused. The revision is the activated row's own,
+		// so the name alone is wrong.
 		root, _ := reconcileRefusalFixture(t, func(j *HandoffJournal, name string) {
+			claim := activatedPair(t, *j)
+			claim.Generation = "stable-9-9999999999999999"
 			r := j.Generations[name]
-			r.Predecessor = &HandoffPredecessor{Generation: "stable-9-9999999999999999", Revision: 1}
+			r.Predecessor = &claim
 			j.Generations[name] = r
 		})
-		before, err := os.ReadFile(filepath.Join(root, "payload", "handoff.json"))
-		if err != nil {
-			t.Fatalf("wrong-name journal read failed: %s", err)
-		}
+		before := installationSnapshot(t, root)
 		if _, err := InspectHandoff(t.Context(), root); err != ReasonHandoffTransition {
 			t.Fatalf("wrong name not refused: %s", reasonOf(err))
 		}
-		requireJournalUnchanged(t, root, before)
+		requireUnchangedInstallation(t, root, before)
 	})
 
 	t.Run("non_empty_wrong_revision_refused", func(t *testing.T) {
-		// D.7(b): a non-empty pair with the activated row's name but a
-		// different own revision is refused. The activated row's own
-		// revision after one stage+activate is 3; the claim's revision
-		// must be below the journal's and not equal to the activated
-		// row's.
+		// D.7(b): a non-empty pair with the activated row's name but an own
+		// revision one below the activated row's is refused. The activated
+		// row's own revision after one stage and one activation is 3.
 		root, _ := reconcileRefusalFixture(t, func(j *HandoffJournal, name string) {
-			var activeName string
-			var activeRevision uint64
-			for other, record := range j.Generations {
-				if record.State == "activated" {
-					activeName = other
-					activeRevision = record.Revision
-					break
-				}
+			claim := activatedPair(t, *j)
+			if claim.Revision < 2 {
+				t.Fatalf("fixture needs activated revision above 1, got %d", claim.Revision)
 			}
-			if activeRevision < 2 {
-				t.Fatalf("fixture needs activated revision above 1, got %d", activeRevision)
-			}
+			claim.Revision--
 			r := j.Generations[name]
-			r.Predecessor = &HandoffPredecessor{Generation: activeName, Revision: activeRevision - 1}
+			r.Predecessor = &claim
 			j.Generations[name] = r
 		})
-		before, err := os.ReadFile(filepath.Join(root, "payload", "handoff.json"))
-		if err != nil {
-			t.Fatalf("wrong-revision journal read failed: %s", err)
-		}
+		before := installationSnapshot(t, root)
 		if _, err := InspectHandoff(t.Context(), root); err != ReasonHandoffTransition {
 			t.Fatalf("wrong revision not refused: %s", reasonOf(err))
 		}
-		requireJournalUnchanged(t, root, before)
+		requireUnchangedInstallation(t, root, before)
+	})
+
+	t.Run("non_empty_revision_above_refused", func(t *testing.T) {
+		// D.7(b): the same with an own revision one above the activated
+		// row's. B's staging moved the journal's revision past the activated
+		// row's, so the codec accepts the pair.
+		root, _ := reconcileRefusalFixture(t, func(j *HandoffJournal, name string) {
+			claim := activatedPair(t, *j)
+			claim.Revision++
+			r := j.Generations[name]
+			r.Predecessor = &claim
+			j.Generations[name] = r
+		})
+		before := installationSnapshot(t, root)
+		if _, err := InspectHandoff(t.Context(), root); err != ReasonHandoffTransition {
+			t.Fatalf("revision above the activated row's not refused: %s", reasonOf(err))
+		}
+		requireUnchangedInstallation(t, root, before)
 	})
 
 	t.Run("nil_claim_refused", func(t *testing.T) {
 		// D.7(b): a nil predecessor on an activating row refuses with
 		// ReasonHandoffTransition. The codec refuses to encode or decode
 		// this shape, so the journal is built in memory and reconcile
-		// is called directly. The journal file on disk stays untouched.
+		// is called directly. Nothing on disk changes.
 		f := payloadInput(t)
 		g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
 		if err != nil {
 			t.Fatalf("fixture stage failed: %s", reasonOf(err))
 		}
 		anchor := HandoffAnchor{Document: strings.Repeat("a", 64), Installed: strings.Repeat("b", 64)}
-		before, err := os.ReadFile(filepath.Join(f.root, "payload", "handoff.json"))
-		if err != nil {
-			t.Fatalf("pre-nil journal read failed: %s", err)
-		}
+		before := installationSnapshot(t, f.root)
 		var observed error
 		runErr := withWriterSession(t.Context(), f.root, func(s *writerSession) error {
 			j := HandoffJournal{Version: 2, Revision: 2, Generations: map[string]HandoffRecord{
@@ -658,7 +682,7 @@ func TestReconcileHandoffRefusals(t *testing.T) {
 		if observed != ReasonHandoffTransition {
 			t.Fatalf("nil claim not refused: %s", reasonOf(observed))
 		}
-		requireJournalUnchanged(t, f.root, before)
+		requireUnchangedInstallation(t, f.root, before)
 	})
 
 	t.Run("interrupted_first_activation_settles", func(t *testing.T) {
@@ -679,23 +703,6 @@ func TestReconcileHandoffRefusals(t *testing.T) {
 			t.Fatalf("interrupted first activation did not settle (state=%s)", j.Generations[g.Name].State)
 		}
 	})
-}
-
-// TestHandoffBridgeDecodedMapNonNil pins M563.2(d): a decoded journal's
-// Generations map is never nil. Callers test the error or the map's length.
-func TestHandoffBridgeDecodedMapNonNil(t *testing.T) {
-	// The empty journal has zero rows but still decodes to a non-nil map.
-	data, err := encodeHandoffJournal(HandoffJournal{Version: 2, Generations: map[string]HandoffRecord{}})
-	if err != nil {
-		t.Fatalf("empty journal encode refused: %s", reasonOf(err))
-	}
-	got, err := decodeHandoffJournal(data)
-	if err != nil {
-		t.Fatalf("empty journal decode refused: %s", reasonOf(err))
-	}
-	if got.Generations == nil {
-		t.Fatal("decoded journal map is nil for the empty journal")
-	}
 }
 
 // TestHandoffWriterBytesTemporaryPrefixByName pins M563.2(a): the session's
@@ -835,8 +842,3 @@ func TestActivateRevisionHeadroom(t *testing.T) {
 		}
 	})
 }
-
-// Keep a trivial reference to encoding/json so the file compiles without the
-// extra imports becoming unused if the future removes one of the raw-bytes
-// steps.
-var _ = json.Marshal

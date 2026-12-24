@@ -81,6 +81,7 @@ func TestActivationObservationFailures(t *testing.T) {
 		t.Run("replaced after "+point, func(t *testing.T) { checkObservationReplaced(t, point) })
 	}
 	t.Run("stage and retire", checkWriterObservation)
+	t.Run("refresh", checkObservationRefresh)
 	for _, site := range sites {
 		t.Run(site.name, func(t *testing.T) {
 			checkObservationFailure(t, site)
@@ -235,6 +236,32 @@ func checkObservationReplaced(t *testing.T, at string) {
 	requireInstallationPublishFixture(t, loadErr)
 	if err != ReasonHandoffTransition || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, g.Name, "faulted") {
 		t.Fatalf("replacement gave %s and %s", reasonOf(err), j.Generations[g.Name].State)
+	}
+}
+
+// A refresh looks at the executable once more after its activation check. A
+// change in between refuses, and the old receipt stays.
+func checkObservationRefresh(t *testing.T) {
+	op := newWriterOperation(t, "reconcile")
+	root, g, clock := op.input.root, op.generation, op.input.clock
+	_, _, err := Activate(t.Context(), root, g.Name, clock)
+	requireInstallationPublishFixture(t, err)
+	before := claimJournal(t, root)
+	pass, opens := observeActivationCall, 0
+	defer func() { observeActivationCall = pass }()
+	observeActivationCall = func(point string, err error) error {
+		if point == "host-open-limit" {
+			if opens++; opens == 2 {
+				requireInstallationPublishFixture(t, os.Truncate(filepath.Join(root, "payload", g.Name, g.Host), 0))
+			}
+		}
+		return err
+	}
+	if _, _, err := Activate(t.Context(), root, g.Name, clock); opens != 2 || err != ReasonPayloadIdentity {
+		t.Fatalf("refresh with %d looks at the executable gave %s", opens, reasonOf(err))
+	}
+	if !reflect.DeepEqual(claimJournal(t, root), before) {
+		t.Fatal("refused refresh changed the journal")
 	}
 }
 

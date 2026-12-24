@@ -20,8 +20,9 @@ func funnelJournal(rows map[string]string) HandoffJournal {
 // funnelHandoffAt reports whether the journal has a row for the generation that
 // is in the given state and has no activation receipt. LC-JOURNAL-FUNNEL1
 // introduced it to replace comparisons of a loaded row with a record literal
-// that sets only the state. State and Receipt are the only members of a version
-// 1 record, so it accepts exactly the rows those comparisons accepted.
+// that sets only the state. It judges these two members alone: a test that
+// means the claim, the own revision, the binding or the anchor of a version 2
+// row asserts that member itself.
 func funnelHandoffAt(j HandoffJournal, name, state string) bool {
 	r, ok := j.Generations[name]
 	return ok && r.State == state && r.Receipt == nil

@@ -251,15 +251,14 @@ func TestHostStartObservation(t *testing.T) {
 
 		for _, test := range []struct {
 			name string
-			edit func(map[string]any)
 			want Reason
 		}{
-			// Receipt generation mismatch is a codec-invalid state: the
-			// bytes land on disk via a raw edit, then observeHostStart
+			// The codec refuses another generation or version in a receipt:
+			// the bytes land on disk via a raw edit, then observeHostStart
 			// reports state_invalid at load.
-			{"receipt generation", func(fields map[string]any) {}, ReasonStateInvalid},
-			{"receipt version", func(fields map[string]any) {}, ReasonStateInvalid},
-			{"receipt path", func(fields map[string]any) {}, ReasonPayloadIdentity},
+			{"receipt generation", ReasonStateInvalid},
+			{"receipt version", ReasonStateInvalid},
+			{"receipt path", ReasonPayloadIdentity},
 		} {
 			f := activatedHostStartFixture(t)
 			switch test.name {

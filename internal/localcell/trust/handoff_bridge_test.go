@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -86,6 +87,23 @@ func TestHandoffBridgeEmptyBytes(t *testing.T) {
 	}
 	if string(data) != `{"generations":{},"revision":0,"version":2}` {
 		t.Fatal("empty journal: the encoded bytes differ from the literal")
+	}
+}
+
+// TestHandoffBridgeDecodedMapNonNil pins M563.2(d): a decoded journal's
+// Generations map is never nil. Callers test the error or the map's length.
+func TestHandoffBridgeDecodedMapNonNil(t *testing.T) {
+	// The empty journal has zero rows but still decodes to a non-nil map.
+	data, err := encodeHandoffJournal(HandoffJournal{Version: 2, Generations: map[string]HandoffRecord{}})
+	if err != nil {
+		t.Fatalf("empty journal encode refused: %s", reasonOf(err))
+	}
+	got, err := decodeHandoffJournal(data)
+	if err != nil {
+		t.Fatalf("empty journal decode refused: %s", reasonOf(err))
+	}
+	if got.Generations == nil {
+		t.Fatal("decoded journal map is nil for the empty journal")
 	}
 }
 
@@ -242,8 +260,9 @@ func TestHandoffBridgeVersionProbe(t *testing.T) {
 
 // TestHandoffJournalCodecExclusivity refuses any non-test source file that
 // names the bridge's codec entries outside the small closed set of production
-// files that may call them. It replaces TestHandoffBridgeDark now that the
-// first callers have landed.
+// files that may call them, and any that reads or writes handoff.json through
+// encoding/json. It replaces TestHandoffBridgeDark now that the first callers
+// have landed.
 func TestHandoffJournalCodecExclusivity(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -306,6 +325,12 @@ func TestHandoffJournalCodecExclusivity(t *testing.T) {
 			if !ok {
 				return true
 			}
+			// The JSON record helpers marshal or unmarshal the value they
+			// are given, so a call with the journal's name is the same
+			// second codec whatever the value's type is.
+			if helper := jsonRecordHelper(call); helper != "" && namesJournalFile(call) {
+				t.Errorf("%s gives handoff.json to %s: only loadHandoff and saveHandoff may read or write the journal, through the bridge", name, helper)
+			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
 			if !ok {
 				return true
@@ -328,6 +353,41 @@ func TestHandoffJournalCodecExclusivity(t *testing.T) {
 	if !bridgeRead {
 		t.Fatal("handoff_bridge.go was not among the scanned sources")
 	}
+}
+
+// jsonRecordHelper returns the name of the called helper that reads or writes a
+// private record through encoding/json, or "" for any other call.
+func jsonRecordHelper(call *ast.CallExpr) string {
+	var name string
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		name = fun.Name
+	case *ast.SelectorExpr:
+		name = fun.Sel.Name
+	}
+	switch name {
+	case "writeRecord", "writeJSONRecord", "readPrivateJSON":
+		return name
+	}
+	return ""
+}
+
+// namesJournalFile reports whether an argument of the call holds the literal
+// "handoff.json". A name that reaches the call through a variable or a constant
+// is not caught.
+func namesJournalFile(call *ast.CallExpr) bool {
+	found := false
+	for _, arg := range call.Args {
+		ast.Inspect(arg, func(node ast.Node) bool {
+			if lit, ok := node.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if text, err := strconv.Unquote(lit.Value); err == nil && text == "handoff.json" {
+					found = true
+				}
+			}
+			return !found
+		})
+	}
+	return found
 }
 
 // journalExpression reports whether the given expression refers to a

@@ -140,31 +140,26 @@ func TestHandoffPrivateReadsAndStrictLocalJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture journal read")
 	}
-	// The first row carries a duplicate "version" member; the local JSON
-	// profile rejects duplicate keys before the version probe runs, so the
-	// specific reason is the codec's own refusal and the row asserts only
-	// err != nil. The second row is a well-formed v1 object with an
-	// unexpected member; handoffVersionProbe judges by the version member
-	// alone, so loadHandoff returns ReasonInstallationOutdated. Asserting
-	// that exact reason pins the v1 → installation_outdated path at
-	// InspectHandoff for every platform.
+	// The first row carries a duplicate "version" member. The local JSON
+	// profile refuses duplicate keys, so the version probe answers false and
+	// the codec refuses the bytes as damage. The second row is a well-formed
+	// v1 object with an unexpected member; handoffVersionProbe judges by the
+	// version member alone, so loadHandoff returns ReasonInstallationOutdated
+	// and InspectHandoff returns it unchanged. On Windows the fixture skips.
 	badRows := []struct {
+		name       string
 		data       []byte
 		wantReason Reason
 	}{
-		{[]byte(`{"version":1,"version":1,"revision":1,"generations":{}}`), ""},
-		{[]byte(`{"version":1,"revision":1,"generations":{},"unexpected":true}`), ReasonInstallationOutdated},
+		{"duplicate version member", []byte(`{"version":1,"version":1,"revision":1,"generations":{}}`), ReasonStateInvalid},
+		{"version 1 with an unexpected member", []byte(`{"version":1,"revision":1,"generations":{},"unexpected":true}`), ReasonInstallationOutdated},
 	}
 	for _, bad := range badRows {
 		if os.WriteFile(name, bad.data, 0600) != nil {
 			t.Fatal("fixture corrupt write")
 		}
-		_, err := InspectHandoff(t.Context(), root)
-		if err == nil {
-			t.Fatal("invalid journal accepted")
-		}
-		if bad.wantReason != "" && err != bad.wantReason {
-			t.Fatalf("version-1 journal with unexpected member: want %q, got %q", bad.wantReason, reasonOf(err))
+		if _, err := InspectHandoff(t.Context(), root); err != bad.wantReason {
+			t.Fatalf("invalid journal, %s: want %q, got %q", bad.name, bad.wantReason, reasonOf(err))
 		}
 	}
 	if os.WriteFile(name, original, 0600) != nil || os.Chmod(name, 0644) != nil {
@@ -229,15 +224,13 @@ func TestHandoffRefusesAmbiguousIntents(t *testing.T) {
 	// "at most one activating" guard. The control is that the same bytes
 	// with one row flipped to a staged row load.
 	anchor := map[string]any{"document": strings.Repeat("a", 64), "installed": strings.Repeat("b", 64)}
-	activatingRow := func(predGen string) map[string]any {
-		return map[string]any{
-			"state":               "activating",
-			"receipt":             nil,
-			"activation_revision": uint64(0),
-			"predecessor":         map[string]any{"generation": predGen, "activation_revision": uint64(0)},
-			"update_binding":      nil,
-			"staging_anchor":      anchor,
-		}
+	activatingRow := map[string]any{
+		"state":               "activating",
+		"receipt":             nil,
+		"activation_revision": uint64(0),
+		"predecessor":         map[string]any{"generation": "", "activation_revision": uint64(0)},
+		"update_binding":      nil,
+		"staging_anchor":      anchor,
 	}
 	stagedRow := map[string]any{
 		"state":               "staged",
@@ -252,8 +245,8 @@ func TestHandoffRefusesAmbiguousIntents(t *testing.T) {
 		"version":  uint64(2),
 		"revision": uint64(2),
 		"generations": map[string]any{
-			first.Name:  activatingRow(""),
-			second.Name: activatingRow(""),
+			first.Name:  activatingRow,
+			second.Name: activatingRow,
 		},
 	}
 	data, err := json.Marshal(ambiguous)
@@ -271,7 +264,7 @@ func TestHandoffRefusesAmbiguousIntents(t *testing.T) {
 		"version":  uint64(2),
 		"revision": uint64(2),
 		"generations": map[string]any{
-			first.Name:  activatingRow(""),
+			first.Name:  activatingRow,
 			second.Name: stagedRow,
 		},
 	}
@@ -282,10 +275,8 @@ func TestHandoffRefusesAmbiguousIntents(t *testing.T) {
 	if os.WriteFile(path, controlData, 0600) != nil {
 		t.Fatal("control write")
 	}
-	// Control loads (one activating row, one staged, both predecessors OK).
-	// The journal is rejected by reconcile because the staged row has no
-	// ActivatedAt in any activated row; but the load itself succeeds, which
-	// is what the ambiguity guard distinguishes.
+	// The control only loads the journal and settles nothing: the refusal
+	// above came from the second activating row and from no other member.
 	if _, err := loadHandoff(f.root); err != nil {
 		t.Fatalf("control does not load: %s", reasonOf(err))
 	}
