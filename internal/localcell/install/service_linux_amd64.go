@@ -79,9 +79,9 @@ func (calls serviceCalls) run(ctx context.Context, path string, register bool) (
 	s := serviceLaunch{serviceCalls: calls}
 	err := s.launch(ctx, path, register)
 	if s.applied && ctx.Err() != nil {
-		err = ServiceRegisteredUnhealthy
+		s.result.Faulted, err = false, ServiceRegisteredUnhealthy
 	} else if !s.applied && ctx.Err() != nil {
-		err = ServiceCancelled
+		s.result.Faulted, err = false, ServiceCancelled
 	}
 	if err != nil {
 		s.result.Endpoint, s.result.AlreadyHealthy = "", false
@@ -233,7 +233,8 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 	}
 	healthy, err := s.repeat(ctx, d, o)
 	if !healthy || err != nil {
-		return false, err
+		// A matched fault is final. An earlier busy status must not replace it.
+		return s.result.Faulted, err
 	}
 	s.result.MayHaveChanged, err = recordRegistration(ctx, d, s.adapter, s.launchWait, func() error { return s.unchanged(d) })
 	return true, err
@@ -304,6 +305,8 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 		return err
 	}
 	if d.Faulted || d.DesiredState == "maintenance" {
+		// No repair ends maintenance, so only a fault alone is reported.
+		s.result.Faulted = d.DesiredState != "maintenance"
 		return ServiceStateRefused
 	}
 	if register {
@@ -454,6 +457,11 @@ func (s *serviceLaunch) confirm(parent context.Context, d localcell.ServiceDescr
 	defer cancel()
 	for ctx.Err() == nil {
 		retry, err := s.observe(ctx, d)
+		// A decided fault stands even if this limit ends right after it. run
+		// clears the evidence when the caller has cancelled.
+		if err != nil && s.result.Faulted {
+			return false, err
+		}
 		if ctx.Err() != nil {
 			break
 		}
@@ -499,6 +507,17 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 		action = "health"
 	}
 	h, err := s.control(s.cell, ctx, action)
+	if s.applied && err != nil && ctx.Err() == nil {
+		// A host that is not healthy refuses this command without its state.
+		// Ask for the state only once the service records show a fault. Only a
+		// faulted answer counts; any other leaves the refusal, which waits. The
+		// process check below brackets both answers.
+		if recorded, readErr := s.cell.ServiceFaulted(); readErr == nil && recorded {
+			if seen, seenErr := s.control(s.cell, ctx, "observe"); seenErr == nil && seen.State == "faulted" {
+				h, err = seen, nil
+			}
+		}
+	}
 	if ctx.Err() != nil || s.livePID(ctx) != pid {
 		return false, nil
 	}
@@ -508,7 +527,9 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 	if ctx.Err() != nil || h.WorkInFlight || h.State == "busy" {
 		return true, nil
 	}
-	if !h.Healthy || h.State != "running" || h.DesiredState != "running" || h.Generation != d.Payload.Generation {
+	// The host's own fault still has to pass every guard below.
+	faulted := h.State == "faulted"
+	if !faulted && (!h.Healthy || h.State != "running") || h.DesiredState != "running" || h.Generation != d.Payload.Generation {
 		return false, nil
 	}
 	o, err := s.adapter.Inspect(ctx, d)
@@ -527,8 +548,11 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 	if !o.Registered {
 		return false, nil
 	}
+	// A host that records its fault changes only the mark and one revision.
+	marked := d
+	marked.Faulted, marked.Revision = true, d.Revision+1
 	fresh, err := s.descriptor()
-	if err != nil || !reflect.DeepEqual(fresh, d) {
+	if err != nil || !reflect.DeepEqual(fresh, d) && !reflect.DeepEqual(fresh, marked) {
 		return false, ServiceConflict
 	}
 	if err := ctx.Err(); err != nil {
@@ -547,7 +571,18 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 	if current.InstallationID != d.InstallationID {
 		return false, ServiceConflict
 	}
-	if current.State != "running" || !current.Ready {
+	if faulted || current.State == "faulted" {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		s.result.Faulted = true
+		if s.applied {
+			return false, ServiceRegisteredUnhealthy
+		}
+		return false, ServiceStateRefused
+	}
+	// A mark that status no longer reports is settled by the next observation.
+	if fresh.Faulted || current.State != "running" || !current.Ready {
 		return true, nil
 	}
 	if current.Endpoint == "" {

@@ -194,18 +194,25 @@ func localRepairPending(got install.RepairResult) string {
 	case got.Marked:
 		return drops + "It then refuses because of the fault. After that, run this command again."
 	case got.Failures:
-		return drops + "It then requests running and starts a service host, which only reports the fault. End that host with Ctrl-C, then run this command again."
+		return drops + "It then requests running and starts a service host, which only reports the fault. End that host with Ctrl-C in its terminal, or without a terminal with a normal SIGTERM from the program that started it. Then run this command again."
 	}
 	return "There is no fault. " + drops + "It then requests running and starts the cell in this terminal."
 }
 
+// localRepairStopHost puts the foreground host first: a recorded unit does not
+// prove that it runs this host, and a repair never asks the service manager.
 func localRepairStopHost(got install.RepairResult) string {
-	const again = " Then run this command again."
+	const (
+		foreground = "If witself local start runs it in a terminal, press Ctrl-C there. " +
+			"If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. "
+		again = "Then run this command again."
+	)
 	switch got.Registration {
 	case install.RepairRegistered:
-		return "Stop the recorded unit with systemctl --user stop " + got.Unit + ". If the host runs in a terminal instead, end it there with Ctrl-C." + again
+		return foreground + "Only if the recorded unit runs this installation's host instead, run systemctl --user stop " + got.Unit +
+			". This command did not ask the service manager, so check the unit first. " + again
 	case install.RepairUnregistered:
-		return "End it with Ctrl-C in the terminal where witself local start runs." + again
+		return foreground + again
 	}
-	return "The registration record cannot be read, so no unit is named here. If the host runs in a terminal, end it there with Ctrl-C." + again
+	return "The registration record cannot be read, so no unit is named here. " + foreground + again
 }

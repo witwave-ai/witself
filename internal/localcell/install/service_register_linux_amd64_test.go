@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -790,4 +791,362 @@ func TestServiceRegistrationRecord(t *testing.T) {
 		manager.inspectErr = localcell.ErrServiceManagerUnavailable
 		removeUnchanged(t.Context(), t, r, RemoveManagerUnavailable, "account")
 	})
+}
+
+// faultWorld is what one confirmation sees. A hook is named after a call and
+// its number, such as "observe1", and runs as that call starts.
+type faultWorld struct {
+	t               *testing.T
+	root            string
+	host            localcell.ServiceStatus
+	health, control error // refuse every health command, or every command
+	unit            localcell.ServiceObservation
+	final           StatusResult
+	finalErr        error
+	pids, peers     []int // in call order; the last answer repeats
+	on              map[string]func()
+	cancel, expire  func()
+	late            func() // runs after every check of the confirmation's context
+	touched         bool
+}
+
+// lateContext lets the confirmation's context end right after a check of it.
+type lateContext struct {
+	context.Context
+	w *faultWorld
+}
+
+func (c lateContext) Err() error {
+	err := c.Context.Err()
+	if c.w.late != nil {
+		c.w.late()
+	}
+	return err
+}
+
+func (w *faultWorld) change(edit func(*localcell.ServiceDescriptor)) {
+	d := serviceDescriptor(w.t, w.root)
+	edit(&d)
+	removeJSON(w.t, w.root, removeDescriptor, d)
+	w.touched = true
+}
+
+// mark writes the service record as a host does when it records its fault.
+func (w *faultWorld) mark() {
+	w.change(func(d *localcell.ServiceDescriptor) { d.Faulted, d.Revision = true, d.Revision+1 })
+}
+
+// window records five failures without the mark. Status then reads the records
+// itself, although all three programs run.
+func (w *faultWorld) window() {
+	now := time.Now().UTC()
+	removeJSON(w.t, w.root, "service/supervisor.json", map[string]any{
+		"version": 1, "repair_revision": serviceDescriptor(w.t, w.root).RepairRevision, "attempts": 5,
+		"failures": []time.Time{now, now, now, now, now}, "next_start": now,
+	})
+	cell, err := localcell.New(localcell.Config{Root: w.root})
+	removeMust(w.t, err)
+	w.final.State = statusFault(cell, "running")
+	w.touched = true
+}
+
+// A matched fault ends the attempt at once with its evidence. Everything else
+// keeps its reason, its waits and a result without evidence.
+func TestServiceFaultAdvice(t *testing.T) {
+	const (
+		endpoint = "http://127.0.0.1:29991"
+		repeat   = "status inspect pid peer observe pid peer"
+		first    = "status prepare plan apply pid peer health"
+		again    = " observe pid peer"
+		guards   = " inspect status"
+	)
+	hostFault := func(w *faultWorld) { w.host.State, w.host.Healthy = "faulted", false }
+	// A real host answers health without its state once it is not healthy.
+	refusedHealth := func(w *faultWorld) {
+		hostFault(w)
+		w.health = errors.New("unhealthy")
+		w.on["health1"] = w.mark
+	}
+	statusFaulted := func(w *faultWorld) { w.final.State = "faulted" }
+	// The parts of a subtest's name have at most 25 bytes together, without the
+	// slashes. More could make its control socket path longer than 107 bytes.
+	for _, tc := range []struct {
+		name          string
+		applied, busy bool // this call registers the unit; the first status stays busy
+		expires       bool // the confirmation ends at its last allowed wait
+		want          ServiceReason
+		faulted       bool
+		order         string
+		set           func(*faultWorld)
+	}{
+		{"repeat/host", false, false, false, ServiceStateRefused, true, repeat + guards, hostFault},
+		{"repeat/host-status-busy", false, false, false, ServiceStateRefused, true, repeat + guards, func(w *faultWorld) { hostFault(w); w.final.State = "busy" }},
+		{"repeat/host-marked", false, false, false, ServiceStateRefused, true, repeat + guards, func(w *faultWorld) { hostFault(w); w.on["observe1"] = w.mark }},
+		{"repeat/status-ready", false, false, false, ServiceStateRefused, true, repeat + guards, statusFaulted},
+		{"repeat/status-unready", false, false, false, ServiceStateRefused, true, repeat + guards, func(w *faultWorld) { statusFaulted(w); w.final.Ready = false }},
+		{"repeat/window", false, false, false, ServiceStateRefused, true, repeat + guards, func(w *faultWorld) { w.on["status1"] = w.window }},
+		{"repeat/busy-first-host", false, true, false, ServiceStateRefused, true, repeat + guards, hostFault},
+		{"repeat/busy-first-status", false, true, false, ServiceStateRefused, true, repeat + guards, statusFaulted},
+		{"repeat/busy-then-fault", false, false, false, ServiceStateRefused, true, repeat + " pause pid peer observe pid peer" + guards, func(w *faultWorld) {
+			hostFault(w)
+			w.host.WorkInFlight = true
+			w.on["observe2"] = func() { w.host.WorkInFlight = false }
+		}},
+		{"applied/host-refuses", true, false, false, ServiceRegisteredUnhealthy, true, first + again + guards, refusedHealth},
+		{"applied/host", true, false, false, ServiceRegisteredUnhealthy, true, first + " pid peer" + guards, hostFault},
+		{"applied/status-ready", true, false, false, ServiceRegisteredUnhealthy, true, first + " pid peer" + guards, statusFaulted},
+		{"applied/status-unready", true, false, false, ServiceRegisteredUnhealthy, true, first + " pid peer" + guards, func(w *faultWorld) { statusFaulted(w); w.final.Ready = false }},
+		{"applied/window", true, false, false, ServiceRegisteredUnhealthy, true, first + " pid peer" + guards, func(w *faultWorld) { w.on["status1"] = w.window }},
+		{"applied/window-faulted", true, false, false, ServiceRegisteredUnhealthy, true, first + again + guards, func(w *faultWorld) { refusedHealth(w); w.on["health1"] = w.window }},
+		{"applied/busy-then-fault", true, false, false, ServiceRegisteredUnhealthy, true, first + again + " pause pid peer health" + again + guards, func(w *faultWorld) {
+			refusedHealth(w)
+			w.host.WorkInFlight = true
+			w.on["observe2"] = func() { w.host.WorkInFlight = false }
+		}},
+		// The limit ends right after the last check before the evidence is set.
+		{"repeat/late-limit", false, false, false, ServiceStateRefused, true, repeat + guards, func(w *faultWorld) { hostFault(w); w.on["status1"] = func() { w.late = w.expire } }},
+
+		// No matched evidence: a repeat goes on to Prepare, which is busy here.
+		{"repeat/stopped", false, false, false, ServiceBusy, false, repeat + " prepare", func(w *faultWorld) { w.host.State, w.host.Healthy = "stopped", false }},
+		{"repeat/busy-first-stopped", false, true, false, ServiceBusy, false, repeat, func(w *faultWorld) { w.host.State, w.host.Healthy = "stopped", false }},
+		{"repeat/host-maintenance", false, false, false, ServiceBusy, false, repeat + " prepare", func(w *faultWorld) { w.host.State, w.host.Healthy = "maintenance", false }},
+		{"repeat/old-process", false, false, false, ServiceBusy, false, repeat + " prepare", func(w *faultWorld) { hostFault(w); w.pids, w.peers = []int{42, 43}, []int{42, 43} }},
+		{"repeat/old-peer", false, false, false, ServiceBusy, false, repeat + " prepare", func(w *faultWorld) { hostFault(w); w.peers = []int{42, 43} }},
+		{"repeat/other-peer", false, false, false, ServiceBusy, false, "status inspect pid peer prepare", func(w *faultWorld) { hostFault(w); w.peers = []int{43} }},
+		{"repeat/generation", false, false, false, ServiceBusy, false, repeat + " prepare", func(w *faultWorld) { hostFault(w); w.host.Generation = "different" }},
+		{"repeat/desired", false, false, false, ServiceBusy, false, repeat + " prepare", func(w *faultWorld) { hostFault(w); w.host.DesiredState = "maintenance" }},
+		{"repeat/failed-observation", false, false, false, ServiceBusy, false, repeat + " prepare", func(w *faultWorld) { hostFault(w); w.control = errors.New("lost") }},
+		{"repeat/lost-unit", false, false, false, ServiceBusy, false, repeat + " inspect prepare", func(w *faultWorld) { hostFault(w); w.unit.Registered, w.unit.Owned = false, false }},
+		{"repeat/foreign-unit", false, false, false, ServiceConflict, false, repeat + " inspect", func(w *faultWorld) { hostFault(w); w.unit.Owned = false }},
+		{"repeat/descriptor", false, false, false, ServiceConflict, false, repeat + " inspect", func(w *faultWorld) {
+			hostFault(w)
+			w.on["observe1"] = func() { w.change(func(d *localcell.ServiceDescriptor) { d.Revision++ }) }
+		}},
+		{"repeat/marked-later", false, false, false, ServiceConflict, false, repeat + " inspect", func(w *faultWorld) {
+			hostFault(w)
+			w.on["observe1"] = func() { w.mark(); w.change(func(d *localcell.ServiceDescriptor) { d.Revision++ }) }
+		}},
+		{"repeat/installation", false, false, false, ServiceConflict, false, repeat + guards, func(w *faultWorld) { hostFault(w); w.final.InstallationID = "different" }},
+		{"repeat/status-lost", false, false, false, ServiceStatusUnavailable, false, repeat + guards, func(w *faultWorld) { hostFault(w); w.finalErr = StatusUnreadable }},
+		{"repeat/in-flight", false, false, true, ServiceBusy, false, repeat + " pause", func(w *faultWorld) { hostFault(w); w.host.WorkInFlight = true }},
+		{"repeat/busy", false, true, true, ServiceBusy, false, repeat + guards + " pause", func(w *faultWorld) { w.final.State = "busy" }},
+		{"repeat/mark-gone", false, false, true, ServiceBusy, false, repeat + guards + " pause", func(w *faultWorld) { w.on["observe1"] = w.mark }},
+		{"repeat/cancel-host", false, false, false, ServiceCancelled, false, "status inspect pid peer observe", func(w *faultWorld) { hostFault(w); w.on["observe1"] = w.cancel }},
+		{"repeat/cancel-status", false, false, false, ServiceCancelled, false, repeat + guards, func(w *faultWorld) { hostFault(w); w.on["status1"] = w.cancel }},
+		{"repeat/late-cancel", false, false, false, ServiceCancelled, false, repeat + guards, func(w *faultWorld) { hostFault(w); w.on["status1"] = func() { w.late = w.cancel } }},
+		{"repeat/deadline", false, false, false, ServiceBusy, false, repeat + guards, func(w *faultWorld) { hostFault(w); w.on["status1"] = func() { w.expire() } }},
+		{"repeat/healthy", false, false, false, "", false, repeat + guards, func(*faultWorld) {}},
+
+		// After Apply the same answers leave a registered unit and the wait.
+		{"applied/unhealthy", true, false, true, ServiceRegisteredUnhealthy, false, first + " pid peer pause", func(w *faultWorld) { w.health = errors.New("unhealthy") }},
+		// The records show a fault, but the host answers healthy: no evidence.
+		{"applied/window-healthy", true, false, true, ServiceRegisteredUnhealthy, false, first + again + " pause", func(w *faultWorld) {
+			w.health = errors.New("unhealthy")
+			w.on["health1"] = func() { w.window(); w.final.State = "running" }
+		}},
+		{"applied/failed-observation", true, false, true, ServiceRegisteredUnhealthy, false, first + again + " pause", func(w *faultWorld) { refusedHealth(w); w.control = errors.New("lost") }},
+		{"applied/in-flight", true, false, true, ServiceRegisteredUnhealthy, false, first + again + " pause", func(w *faultWorld) { refusedHealth(w); w.host.WorkInFlight = true }},
+		{"applied/maintenance", true, false, true, ServiceRegisteredUnhealthy, false, first + again + " pause", func(w *faultWorld) { refusedHealth(w); w.host.State = "maintenance" }},
+		{"applied/old-process", true, false, true, ServiceRegisteredUnhealthy, false, first + again + " pause", func(w *faultWorld) {
+			refusedHealth(w)
+			w.pids, w.peers = []int{42, 43}, []int{42, 43}
+		}},
+		{"applied/generation", true, false, true, ServiceRegisteredUnhealthy, false, first + again + " pause", func(w *faultWorld) { refusedHealth(w); w.host.Generation = "different" }},
+		{"applied/lost-unit", true, false, true, ServiceRegisteredUnhealthy, false, first + again + " inspect pause", func(w *faultWorld) {
+			refusedHealth(w)
+			w.unit.Registered, w.unit.Owned = false, false
+		}},
+		{"applied/foreign-unit", true, false, false, ServiceConflict, false, first + again + " inspect", func(w *faultWorld) { refusedHealth(w); w.unit.Owned = false }},
+		{"applied/descriptor", true, false, false, ServiceConflict, false, first + again + " inspect", func(w *faultWorld) {
+			refusedHealth(w)
+			w.on["observe1"] = func() { w.change(func(d *localcell.ServiceDescriptor) { d.Revision++ }) }
+		}},
+		{"applied/installation", true, false, false, ServiceConflict, false, first + again + guards, func(w *faultWorld) { refusedHealth(w); w.final.InstallationID = "different" }},
+		{"applied/busy", true, false, true, ServiceRegisteredUnhealthy, false, first + " pid peer" + guards + " pause", func(w *faultWorld) { w.final.State = "busy" }},
+		{"applied/cancel-host", true, false, false, ServiceRegisteredUnhealthy, false, first + " observe", func(w *faultWorld) { refusedHealth(w); w.on["observe1"] = w.cancel }},
+		{"applied/cancel-status", true, false, false, ServiceRegisteredUnhealthy, false, first + again + guards, func(w *faultWorld) { refusedHealth(w); w.on["status1"] = w.cancel }},
+		{"applied/healthy", true, false, false, "", false, first + " pid peer" + guards, func(*faultWorld) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := serviceFixture(t)
+			payload := removeStage(t, r.Root)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			base := serviceDefaults()
+			if !tc.applied {
+				removeMust(t, base.prepare(ctx, r.Root, r.InstallationID))
+				cell, err := localcell.New(localcell.Config{Root: r.Root})
+				removeMust(t, err)
+				removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
+			}
+			owned := localcell.ServiceObservation{Available: true, Registered: true, Owned: true}
+			w := &faultWorld{t: t, root: r.Root, unit: owned, pids: []int{42}, peers: []int{42}, on: map[string]func(){}, cancel: cancel,
+				host:  localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: payload.Generation},
+				final: StatusResult{InstallationID: removeID, State: "running", Ready: true, Endpoint: endpoint}}
+			tc.set(w)
+
+			var order []string
+			confirming, applied := false, false
+			admissions, waits := 0, 0
+			seen := map[string]int{}
+			step := func(name string) {
+				order = append(order, name)
+				if confirming {
+					seen[name]++
+					if hook := w.on[name+strconv.Itoa(seen[name])]; hook != nil {
+						hook()
+					}
+				}
+			}
+			next := func(answers *[]int) int {
+				answer := (*answers)[0]
+				if len(*answers) > 1 {
+					*answers = (*answers)[1:]
+				}
+				return answer
+			}
+			c := base
+			c.status = func(context.Context, string) (StatusResult, error) {
+				if !confirming {
+					if admissions++; admissions == 1 {
+						step("status")
+					}
+					state := "stopped"
+					if tc.busy {
+						state = "busy"
+					}
+					return StatusResult{InstallationID: removeID, State: state}, nil
+				}
+				step("status")
+				return w.final, w.finalErr
+			}
+			c.prepare = func(ctx context.Context, root, id string) error {
+				step("prepare")
+				if !tc.applied {
+					return trust.ReasonInstallationBusy
+				}
+				return base.prepare(ctx, root, id)
+			}
+			m := retryManager{dir: filepath.Join(t.TempDir(), "systemd", "user")}
+			m.inspect = func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+				step("inspect")
+				if confirming {
+					return w.unit, nil
+				}
+				return owned, nil
+			}
+			m.plan = func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+				step("plan")
+				return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}, nil
+			}
+			m.apply = func(localcell.ServicePlan) error {
+				step("apply")
+				if applied || !tc.applied {
+					t.Fatal("unexpected Apply")
+				}
+				applied = true
+				return nil
+			}
+			c.manager = func() localcell.ServiceAdapter { return m }
+			c.mainPID = func(context.Context, string) int { step("pid"); return next(&w.pids) }
+			c.peer = func(context.Context, string) int { step("peer"); return next(&w.peers) }
+			c.control = func(_ *localcell.Cell, _ context.Context, action string) (localcell.ServiceStatus, error) {
+				step(action)
+				if action == "health" && w.health != nil {
+					return localcell.ServiceStatus{}, w.health
+				}
+				return w.host, w.control
+			}
+			c.timeout = func(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+				if d != 5*time.Minute || confirming {
+					t.Fatal("wrong confirmation limit")
+				}
+				child, expire := context.WithCancel(parent)
+				confirming, w.expire = true, expire
+				return lateContext{child, w}, expire
+			}
+			c.pause = func(_ context.Context, d time.Duration) {
+				if !confirming && tc.busy && d == launchWaitTick {
+					return
+				}
+				step("pause")
+				if waits++; d != 250*time.Millisecond || waits > strings.Count(tc.order, "pause") {
+					t.Fatalf("unexpected pause after %v", order)
+				}
+				if tc.expires {
+					w.expire()
+				}
+			}
+			c.exec = func(string, []string, []string) error {
+				t.Fatal("unexpected exec")
+				return nil
+			}
+
+			before := serviceTree(t, r.Root)
+			got, err := c.run(ctx, r.Root, true)
+			healthy := tc.want == ""
+			want := ServiceResult{InstallationID: removeID, Faulted: tc.faulted, MayHaveChanged: tc.applied || healthy, AlreadyHealthy: healthy && !tc.applied}
+			if healthy {
+				want.Endpoint = endpoint
+			}
+			if got != want {
+				t.Fatalf("wrong immediate result %+v, want %+v after %v", got, want, order)
+			}
+			if healthy && err != nil || !healthy && err != tc.want {
+				t.Fatalf("wrong terminal reason %v, want %q", err, tc.want)
+			}
+			if trace := strings.Join(order, " "); trace != tc.order {
+				t.Fatalf("wrong call order\n got %s\nwant %s", trace, tc.order)
+			}
+			wantAdmissions := 1
+			if tc.busy {
+				wantAdmissions = 21
+			}
+			if admissions != wantAdmissions || applied != tc.applied {
+				t.Fatalf("%d admission reads, applied %t", admissions, applied)
+			}
+			if !want.MayHaveChanged && !w.touched && !maps.Equal(before, serviceTree(t, r.Root)) {
+				t.Fatal("a call that made no change changed the cell")
+			}
+		})
+	}
+
+	// The descriptor decides after Prepare. Only its fault can be repaired.
+	for _, tc := range []struct {
+		name    string
+		desired string
+		marked  bool
+	}{{"marked", "running", true}, {"marked-stop", "stopped", true}, {"maintenance", "maintenance", false}, {"marked-maint", "maintenance", true}} {
+		for _, verb := range []string{"start", "register"} {
+			t.Run("desc/"+tc.name+"/"+verb, func(t *testing.T) {
+				register := verb == "register"
+				r := retryFixture(t)
+				base := serviceDefaults()
+				removeMust(t, base.prepare(t.Context(), r.Root, r.InstallationID))
+				d := serviceDescriptor(t, r.Root)
+				d.DesiredState, d.Faulted = tc.desired, tc.marked
+				removeJSON(t, r.Root, removeDescriptor, d)
+				n := retryCounts{}
+				c := n.calls(t, func(int) localcell.ServiceObservation {
+					return localcell.ServiceObservation{Available: true, Registered: true, Owned: true}
+				})
+				c.pause = func(context.Context, time.Duration) { t.Fatal("unexpected pause") }
+				got, err := c.run(t.Context(), r.Root, register)
+				want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, Faulted: tc.desired != "maintenance"}
+				if got != want {
+					t.Fatalf("wrong immediate result %+v, want %+v", got, want)
+				}
+				if err != ServiceStateRefused {
+					t.Fatalf("wrong terminal reason %v", err)
+				}
+				counts := retryCounts{prepares: 1}
+				if register {
+					counts.inspects = 1
+				}
+				if n != counts {
+					t.Fatalf("calls %+v, want %+v", n, counts)
+				}
+			})
+		}
+	}
 }
