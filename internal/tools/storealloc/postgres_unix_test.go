@@ -371,6 +371,15 @@ func TestStoreallocKeepsReceiptWhenAllocationCannotPublish(t *testing.T) {
 }
 
 func TestStoreallocWaitsForCatalogAfterClientDeath(t *testing.T) {
+	var timings catalogWaitTimings
+	var snapshotAt time.Time
+	// Report cleanup failures too, using the snapshot taken before cleanup.
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(timings.diagnostic(snapshotAt))
+		}
+	})
+
 	pg := requirePostgresFixture(t)
 	dir := t.TempDir()
 	receipt := receiptFixture("reserved")
@@ -378,19 +387,14 @@ func TestStoreallocWaitsForCatalogAfterClientDeath(t *testing.T) {
 
 	// The held server session represents a CREATE that outlived its client.
 	// It has the reservation lock but the new database is still absent.
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	if _, err := pg.conn.Exec(ctx, "SELECT pg_advisory_lock(hashtextextended($1, 0))", baseFixture(1)); err != nil {
-		t.Fatal("hold the fixture reservation lock")
-	}
-	var output bytes.Buffer
-	var status int
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		status = command(ctx, []string{"drop", "-dir", dir}, &output, pg.allocator())
-	}()
-	locked := true
+	observeCtx, cancelObserve := context.WithTimeout(t.Context(), catalogWaitShortBound)
+	defer cancelObserve()
+
+	// The drop can outlive the observation deadline while the fixture holds the lock.
+	dropCtx, cancelDrop := context.WithCancel(t.Context())
+	var done chan struct{}
+	var ticker *time.Ticker
+	locked := false
 	unlock := func(ctx context.Context) bool {
 		var released bool
 		err := pg.conn.QueryRow(ctx, "SELECT pg_advisory_unlock(hashtextextended($1, 0))", baseFixture(1)).Scan(&released)
@@ -398,6 +402,10 @@ func TestStoreallocWaitsForCatalogAfterClientDeath(t *testing.T) {
 		return !locked
 	}
 	defer func() {
+		snapshotAt = time.Now()
+		if ticker != nil {
+			ticker.Stop()
+		}
 		if locked {
 			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -405,16 +413,32 @@ func TestStoreallocWaitsForCatalogAfterClientDeath(t *testing.T) {
 				t.Error("release the fixture reservation lock")
 			}
 		}
-		cancel()
-		<-done
+		cancelDrop()
+		if done != nil {
+			<-done
+		}
 	}()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
+	timings.lock.start = time.Now()
+	if _, err := pg.conn.Exec(observeCtx, "SELECT pg_advisory_lock(hashtextextended($1, 0))", baseFixture(1)); err != nil {
+		t.Fatal("hold the fixture reservation lock")
+	}
+	timings.lock.end = time.Now()
+	locked = true
+	done = make(chan struct{})
+	var output bytes.Buffer
+	var status int
+	go func() {
+		defer close(done)
+		status = command(dropCtx, []string{"drop", "-dir", dir}, &output, pg.allocator())
+	}()
+
+	timings.observation.start = time.Now()
+	ticker = time.NewTicker(10 * time.Millisecond)
 	for {
 		var blocked bool
 		query := "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))"
-		if err := pg.conn.QueryRow(ctx, query, int32(pg.conn.PgConn().PID())).Scan(&blocked); err != nil {
+		if err := pg.conn.QueryRow(observeCtx, query, int32(pg.conn.PgConn().PID())).Scan(&blocked); err != nil {
 			t.Fatal("observe cleanup waiting on the reservation lock")
 		}
 		if blocked {
@@ -423,25 +447,167 @@ func TestStoreallocWaitsForCatalogAfterClientDeath(t *testing.T) {
 		select {
 		case <-done:
 			t.Fatal("drop completed before the reservation lock was released")
-		case <-ctx.Done():
+		case <-observeCtx.Done():
 			t.Fatal("drop never reached the held reservation lock")
 		case <-ticker.C:
 		}
 	}
+	timings.observation.end = time.Now()
+	timings.receipt.start = time.Now()
 	assertFile(t, dir, "receipt", receipt)
+	timings.receipt.end = time.Now()
+
+	timings.create.start = time.Now()
 	pg.createDatabase(t, baseFixture(1))
-	if !unlock(ctx) {
+	timings.create.end = time.Now()
+	timings.budget = catalogWaitBudget(timings.create.end.Sub(timings.create.start))
+
+	timings.unlock.start = time.Now()
+	unlockCtx, cancelUnlock := context.WithTimeout(t.Context(), catalogWaitShortBound)
+	unlocked := unlock(unlockCtx)
+	cancelUnlock()
+	if !unlocked {
 		t.Fatal("release the fixture reservation lock")
 	}
+	timings.unlock.end = time.Now()
+
+	timings.completion.start = time.Now()
+	completionCtx, cancelCompletion := context.WithTimeout(t.Context(), timings.budget)
 	select {
 	case <-done:
-		if status != 0 || output.Len() != 0 {
-			t.Fatal("drop must succeed silently after the reservation lock is released")
-		}
-	case <-ctx.Done():
+		timings.completion.end = time.Now()
+		cancelCompletion()
+	case <-completionCtx.Done():
+		cancelCompletion()
 		t.Fatal("drop did not finish after the reservation lock was released")
 	}
+	timings.verification.start = time.Now()
+	if status != 0 || output.Len() != 0 {
+		t.Fatal("drop must succeed silently after the reservation lock is released")
+	}
 	pg.assertDropped(t, dir)
+	timings.verification.end = time.Now()
+}
+
+const (
+	catalogWaitShortBound    = 10 * time.Second
+	catalogWaitCompletionCap = 2 * time.Minute
+)
+
+func catalogWaitBudget(elapsed time.Duration) time.Duration {
+	const multiplier = 3
+	elapsed = max(elapsed, 0)
+	// Check the cap before multiplying a potentially large duration.
+	if elapsed > (catalogWaitCompletionCap-catalogWaitShortBound)/multiplier {
+		return catalogWaitCompletionCap
+	}
+	return catalogWaitShortBound + multiplier*elapsed
+}
+
+type catalogWaitPhase struct {
+	start, end time.Time
+}
+
+type catalogWaitTimings struct {
+	lock, observation, receipt, create catalogWaitPhase
+	unlock, completion, verification   catalogWaitPhase
+	budget                             time.Duration
+}
+
+func (timings catalogWaitTimings) diagnostic(at time.Time) string {
+	var message strings.Builder
+	message.WriteString("catalog wait timing")
+	phases := []struct {
+		label string
+		phase catalogWaitPhase
+	}{
+		{"lock", timings.lock},
+		{"observation", timings.observation},
+		{"receipt", timings.receipt},
+		{"create", timings.create},
+		{"unlock", timings.unlock},
+		{"completion", timings.completion},
+		{"verification", timings.verification},
+	}
+	for _, item := range phases {
+		switch {
+		case item.phase.start.IsZero():
+			fmt.Fprintf(&message, " %s=unreached", item.label)
+		case item.phase.end.IsZero():
+			fmt.Fprintf(&message, " %s=active(%s)", item.label, at.Sub(item.phase.start))
+		default:
+			fmt.Fprintf(&message, " %s=complete(%s)", item.label, item.phase.end.Sub(item.phase.start))
+		}
+	}
+	if timings.budget == 0 {
+		message.WriteString(" budget=unreached")
+	} else {
+		fmt.Fprintf(&message, " budget=%s", timings.budget)
+	}
+	return message.String()
+}
+
+func TestStoreallocCatalogWaitBudget(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		elapsed, want time.Duration
+	}{
+		{"negative", -time.Nanosecond, 10 * time.Second},
+		{"zero", 0, 10 * time.Second},
+		{"short", 5 * time.Millisecond, 10*time.Second + 15*time.Millisecond},
+		{"long", 20 * time.Second, 70 * time.Second},
+		{"below_cap", 36*time.Second + 666666666*time.Nanosecond, 2*time.Minute - 2*time.Nanosecond},
+		{"at_cap", 36*time.Second + 666666667*time.Nanosecond, 2 * time.Minute},
+		{"maximum", time.Duration(1<<63 - 1), 2 * time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := catalogWaitBudget(test.elapsed); got != test.want {
+				t.Errorf("budget for %s = %s, want %s", test.elapsed, got, test.want)
+			}
+		})
+	}
+}
+
+func TestStoreallocCatalogWaitDiagnostics(t *testing.T) {
+	origin := time.Unix(1, 0)
+	at := func(elapsed time.Duration) time.Time { return origin.Add(elapsed) }
+	var timings catalogWaitTimings
+	check := func(name string, elapsed time.Duration, want string) {
+		t.Run(name, func(t *testing.T) {
+			if got := timings.diagnostic(at(elapsed)); got != "catalog wait timing "+want {
+				t.Errorf("diagnostic = %q, want %q", got, "catalog wait timing "+want)
+			}
+		})
+	}
+
+	timings.lock.start = at(0)
+	check("locking", 0,
+		"lock=active(0s) observation=unreached receipt=unreached create=unreached unlock=unreached completion=unreached verification=unreached budget=unreached")
+	timings.lock.end = at(2 * time.Millisecond)
+	timings.observation.start = at(3 * time.Millisecond)
+	check("observing", 7*time.Millisecond,
+		"lock=complete(2ms) observation=active(4ms) receipt=unreached create=unreached unlock=unreached completion=unreached verification=unreached budget=unreached")
+	timings.observation.end = at(8 * time.Millisecond)
+	timings.receipt = catalogWaitPhase{start: at(9 * time.Millisecond), end: at(9 * time.Millisecond)}
+	timings.create.start = at(10 * time.Millisecond)
+	check("creating", 16*time.Millisecond,
+		"lock=complete(2ms) observation=complete(5ms) receipt=complete(0s) create=active(6ms) unlock=unreached completion=unreached verification=unreached budget=unreached")
+	timings.create.end = at(17 * time.Millisecond)
+	timings.budget = 10*time.Second + 21*time.Millisecond
+	timings.unlock.start = at(18 * time.Millisecond)
+	check("unlocking", 28*time.Millisecond,
+		"lock=complete(2ms) observation=complete(5ms) receipt=complete(0s) create=complete(7ms) unlock=active(10ms) completion=unreached verification=unreached budget=10.021s")
+	timings.unlock.end = at(29 * time.Millisecond)
+	timings.completion.start = at(30 * time.Millisecond)
+	check("after_release", 42*time.Millisecond,
+		"lock=complete(2ms) observation=complete(5ms) receipt=complete(0s) create=complete(7ms) unlock=complete(11ms) completion=active(12ms) verification=unreached budget=10.021s")
+	timings.completion.end = at(43 * time.Millisecond)
+	timings.verification.start = at(44 * time.Millisecond)
+	check("verifying", 60*time.Millisecond,
+		"lock=complete(2ms) observation=complete(5ms) receipt=complete(0s) create=complete(7ms) unlock=complete(11ms) completion=complete(13ms) verification=active(16ms) budget=10.021s")
+	timings.verification.end = at(61 * time.Millisecond)
+	check("finished", 80*time.Millisecond,
+		"lock=complete(2ms) observation=complete(5ms) receipt=complete(0s) create=complete(7ms) unlock=complete(11ms) completion=complete(13ms) verification=complete(17ms) budget=10.021s")
 }
 
 func TestStoreallocKilledCreateStates(t *testing.T) {

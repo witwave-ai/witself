@@ -3,6 +3,7 @@ package capturemix
 import (
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -13,11 +14,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/listenerdiagnostic"
 )
 
 // The test executable supplies children without a database or product binary.
@@ -95,6 +99,144 @@ func (h retryChildHandle) Signal(os.Signal) error {
 
 func (h retryChildHandle) Kill() error { return h.child.cmd.Process.Kill() }
 
+type retryAddressRole uint8
+
+const (
+	retryAPIAddress retryAddressRole = iota
+	retryHealthAddress
+	retryMetricsAddress
+)
+
+func (role retryAddressRole) String() string {
+	switch role {
+	case retryAPIAddress:
+		return "api"
+	case retryHealthAddress:
+		return "health"
+	case retryMetricsAddress:
+		return "metrics"
+	default:
+		return "unknown"
+	}
+}
+
+func reserveRetryAddress(role retryAddressRole, processAttempt int, address string, listen func(string, string) (net.Listener, error), wait func(time.Duration)) (net.Listener, error) {
+	for bindCall := 1; ; bindCall++ {
+		listener, err := listen("tcp", address)
+		if err == nil {
+			return listener, nil
+		}
+
+		var reason string
+		switch {
+		case !listenerdiagnostic.IsAddressInUse(err):
+			reason = retryBindErrnoName(err)
+		case bindCall == 3:
+			reason = "address was still held by another process after three attempts"
+		default:
+			wait(10 * time.Millisecond)
+			continue
+		}
+		return nil, fmt.Errorf("capturemix retry address reservation failed (role %s, process attempt %d, bind calls %d): %s", role, processAttempt, bindCall, reason)
+	}
+}
+
+type retryReservationListener struct {
+	net.Listener
+	closed bool
+}
+
+func (l *retryReservationListener) Close() error {
+	l.closed = true
+	return nil
+}
+
+func TestReserveRetryAddress(t *testing.T) {
+	const address = "private fixture endpoint"
+	occupied := listenerdiagnostic.ErrAddressInUse
+	wrappedOccupied := &net.OpError{Op: "private operation", Err: &os.SyscallError{Syscall: "private system call", Err: occupied}}
+	unrelated := fmt.Errorf("private bind context: %w", retryBindPermissionErrno)
+	nonErrno := errors.New("private bind context: address already in use")
+	permission := fmt.Sprintf("%s (%d)", retryBindPermissionName, retryBindPermissionErrno)
+
+	for _, row := range []struct {
+		name           string
+		role           retryAddressRole
+		processAttempt int
+		bindErrors     []error
+		wantWaits      int
+		wantError      string
+	}{
+		{
+			name: "immediate-success", role: retryAPIAddress, processAttempt: 1,
+			bindErrors: []error{nil},
+		},
+		{
+			name: "wrapped-occupied-then-success", role: retryHealthAddress, processAttempt: 2,
+			bindErrors: []error{wrappedOccupied, nil}, wantWaits: 1,
+		},
+		{
+			name: "occupied-exhausted", role: retryMetricsAddress, processAttempt: 3,
+			bindErrors: []error{wrappedOccupied, occupied, occupied}, wantWaits: 2,
+			wantError: "capturemix retry address reservation failed (role metrics, process attempt 3, bind calls 3): address was still held by another process after three attempts",
+		},
+		{
+			name: "unrelated-wrapped-errno", role: retryAPIAddress, processAttempt: 2,
+			bindErrors: []error{unrelated},
+			wantError:  "capturemix retry address reservation failed (role api, process attempt 2, bind calls 1): " + permission,
+		},
+		{
+			name: "misleading-non-errno", role: retryHealthAddress, processAttempt: 3,
+			bindErrors: []error{nonErrno},
+			wantError:  "capturemix retry address reservation failed (role health, process attempt 3, bind calls 1): non-errno error",
+		},
+		{
+			name: "occupied-then-unrelated", role: retryMetricsAddress, processAttempt: 1,
+			bindErrors: []error{occupied, unrelated}, wantWaits: 1,
+			wantError: "capturemix retry address reservation failed (role metrics, process attempt 1, bind calls 2): " + permission,
+		},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			owned := &retryReservationListener{}
+			binds, waits := 0, 0
+			listen := func(network, endpoint string) (net.Listener, error) {
+				t.Helper()
+				if network != "tcp" || endpoint != address {
+					t.Fatal("reservation used a different network or address")
+				}
+				if binds >= len(row.bindErrors) || waits != binds {
+					t.Fatal("unexpected bind call or bind without an intervening wait")
+				}
+				err := row.bindErrors[binds]
+				binds++
+				if err != nil {
+					return nil, err
+				}
+				return owned, nil
+			}
+			wait := func(duration time.Duration) {
+				t.Helper()
+				if waits >= row.wantWaits || binds != waits+1 || duration != 10*time.Millisecond {
+					t.Fatal("unexpected reservation wait, order, or duration")
+				}
+				waits++
+			}
+
+			got, err := reserveRetryAddress(row.role, row.processAttempt, address, listen, wait)
+			if binds != len(row.bindErrors) || waits != row.wantWaits {
+				t.Fatal("reservation used an unexpected number of binds or waits")
+			}
+			if row.wantError == "" {
+				if err != nil || got != owned || owned.closed {
+					t.Fatal("reservation did not return the exact open listener")
+				}
+			} else if got != nil || err == nil || err.Error() != row.wantError {
+				t.Fatal("reservation returned an unexpected listener or diagnostic")
+			}
+		})
+	}
+}
+
 type retryHarness struct {
 	fixture  *fixture
 	children []*childProcess
@@ -119,14 +261,21 @@ func newRetryHarness(t *testing.T, modes ...string) *retryHarness {
 			// makes accidental address reuse observable without relying on the
 			// operating system choosing different ephemeral ports by chance.
 			reserved := map[string]bool{}
-			for _, address := range []string{p.api, p.health, p.metrics} {
-				if reserved[address] {
+			for _, endpoint := range []struct {
+				role    retryAddressRole
+				address string
+			}{
+				{retryAPIAddress, p.api},
+				{retryHealthAddress, p.health},
+				{retryMetricsAddress, p.metrics},
+			} {
+				if reserved[endpoint.address] {
 					continue
 				}
-				reserved[address] = true
-				listener, err := net.Listen("tcp", address)
+				reserved[endpoint.address] = true
+				listener, err := reserveRetryAddress(endpoint.role, len(h.children), endpoint.address, net.Listen, time.Sleep)
 				if err != nil {
-					t.Fatal("capturemix retry address reservation failed")
+					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = listener.Close() })
 				go func() {
@@ -189,8 +338,8 @@ func (h *retryHarness) assertRetirements(t *testing.T, count int) {
 			}
 			before := []string{p.api, p.health, p.metrics}
 			after := []string{later.api, later.health, later.metrics}
-			for n := range before {
-				if before[n] == after[n] {
+			for _, address := range before {
+				if slices.Contains(after, address) {
 					t.Fatal("capturemix retry reused a process address")
 				}
 			}
