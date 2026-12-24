@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import test from 'node:test';
@@ -338,7 +338,7 @@ test('database-backed workflow env maps require package databases', () => {
 });
 
 const wrapperDependencies = {
-  go: ['go-rest', 'go-rest-localcell', 'go-store', 'go-capture-principals', 'go-standalone-restart', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'localcell-unix', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
+  go: ['go-rest', 'go-rest-localcell', 'go-store', 'go-capture-principals', 'go-standalone-restart', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'localcell-unix', 'macos-arm64-native', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
   'release-config': ['release-config-full'],
   'homebrew-formula': ['homebrew-formula-full'],
   helm: ['helm-full'],
@@ -454,11 +454,13 @@ const checkpointPlatforms = {
   'macos-intel': ['darwin', 'amd64'], 'macos-arm64': ['darwin', 'arm64'],
 };
 
+// The combined macOS job runs its own copy of the command step, so the arm64
+// macOS row is checked against that copy.
 function checkpointRows(ci) {
-  const unix = ci.jobs['localcell-unix'].strategy.matrix.include.map(({platform}) => {
+  const unix = ['localcell-unix', 'macos-arm64-native'].flatMap(job => ci.jobs[job].strategy.matrix.include.map(({platform}) => {
     assert.ok(Object.hasOwn(checkpointPlatforms, platform), `Unknown checkpoint CI platform ${platform}`);
-    return ['localcell-unix', ...checkpointPlatforms[platform]];
-  });
+    return [job, ...checkpointPlatforms[platform]];
+  }));
   return [['localcell-windows', 'windows', 'amd64'], ...unix];
 }
 
@@ -821,6 +823,8 @@ test('checkpoint requirements are compared on every CI row, not only the first o
     {message: 'localcell-unix linux/amd64 missing checkpoint requirement TestLocalCheckpointUnixRows'}, 'the non-Windows rows are not compared');
   assert.throws(() => assertCheckpointRows(workflows['ci.yml'], plus('darwin && amd64', 'TestLocalCheckpointIntelRow')),
     {message: 'localcell-unix darwin/amd64 missing checkpoint requirement TestLocalCheckpointIntelRow'}, 'the macOS Intel row is not compared');
+  assert.throws(() => assertCheckpointRows(workflows['ci.yml'], plus('darwin && arm64', 'TestLocalCheckpointArmRow')),
+    {message: 'macos-arm64-native darwin/arm64 missing checkpoint requirement TestLocalCheckpointArmRow'}, 'the macOS arm64 row is not compared with the combined job');
 });
 
 test('checkpoint inventory excludes only explicitly re-executed helper processes', () => {
@@ -1044,12 +1048,21 @@ function assertLocalcellWindowsNativeJob(ci) {
   }
 }
 
-const unixPlatforms = [
+const unixRows = [
   {platform: 'linux-x64', runner: 'ubuntu-24.04'},
   {platform: 'linux-arm64', runner: 'ubuntu-24.04-arm'},
-  {platform: 'macos-arm64', runner: 'macos-15'},
   {platform: 'macos-intel', runner: 'macos-15-intel'},
 ];
+const providerRows = [
+  {target: 'linux-x64', runner: 'ubuntu-24.04'},
+  {target: 'linux-arm64', runner: 'ubuntu-24.04-arm'},
+  {target: 'macos-intel', runner: 'macos-15-intel'},
+  {target: 'windows-x64', runner: 'windows-latest'},
+];
+// The one row of the combined macOS job stands for a row of each source job.
+const macosArm64Row = {platform: 'macos-arm64', target: 'macos-arm64', runner: 'macos-15'};
+// Every platform that provisions PostgreSQL sixteen, in either job.
+const unixPostgresPlatforms = [...unixRows, macosArm64Row].map(row => row.platform);
 const lifecycleRequired = 'TestRealLifecycle,TestRealLifecycle/InstallStartRestartRemove,TestRealLifecycle/TwoCellsAreIndependent,TestRealLifecycle/InterruptedStartRepair,TestRealLifecycle/WaitsForReadiness,TestRealLifecycle/InstallerPrincipals,TestRealLifecycle/RetainedReinstall,TestRealLifecycle/Checkpoint,TestRealLifecycle/CheckpointCommand';
 
 function assertLocalcellUnixJob(ci) {
@@ -1060,7 +1073,7 @@ function assertLocalcellUnixJob(ci) {
   needs(job, ['changes'], label);
   assert.equal(expression(job.if), "needs.changes.outputs.application == 'true'");
   assert.equal(job['runs-on'], '${{ matrix.runner }}');
-  assert.deepEqual(job.strategy, {'fail-fast': false, matrix: {include: unixPlatforms}});
+  assert.deepEqual(job.strategy, {'fail-fast': false, matrix: {include: unixRows}}, `${label}: exact native Unix matrix`);
   assert.deepEqual(job.permissions, {contents: 'read'});
   assert.equal(job['timeout-minutes'], 60);
   for (const key of ['continue-on-error', 'environment', 'env', 'services', 'secrets', 'defaults']) {
@@ -1124,9 +1137,126 @@ function assertLocalcellUnixJob(ci) {
   }
 }
 
+// GitHub's arm64 macOS pool has handed a run one runner at a time, so one job
+// instance of a run may ask for one. This resolves the labels of every instance,
+// those of called workflows too, and refuses a form that it cannot resolve.
+// Labels have no case. Every macOS label is arm64 but -intel and -large ones.
+function runnerInstances(sources, file) {
+  return Object.entries(sources[file].jobs).flatMap(([id, job]) => {
+    if (job.uses !== undefined) {
+      const called = job.uses.replace(/^\.\/\.github\/workflows\//, '');
+      assert(Object.hasOwn(sources, called), `${file} ${id}: the runners of a called workflow must be known`);
+      return runnerInstances(sources, called).map(instance => ({...instance, job: `${id}/${instance.job}`}));
+    }
+    const unresolved = `${file} ${id}: the runner of every job instance must be known`;
+    const matrix = job.strategy?.matrix ?? {include: [{}]};
+    assert(Array.isArray(matrix.include) && Object.keys(matrix).length === 1, unresolved);
+    return matrix.include.map(row => {
+      const reference = /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/;
+      const labels = list(job['runs-on']).flatMap(label => reference.test(label) ? list(row[reference.exec(label)[1]]) : [label]);
+      assert(labels.length > 0 && labels.every(label => typeof label === 'string' && !label.includes('${{')), unresolved);
+      return {job: id, labels};
+    });
+  });
+}
+
+function assertOneMacosArm64Runner(sources) {
+  const arm64 = label => /^macos(?:-|$)/i.test(label) && !/-(?:intel|large)$/i.test(label);
+  assert.deepEqual(runnerInstances(sources, 'ci.yml').filter(({labels}) => labels.some(arm64)), [{job: 'macos-arm64-native', labels: ['macos-15']}],
+    'one job instance per run asks for an arm64 macOS runner: the one row of macos-arm64-native');
+  // One asker needs no turn, and a group would only queue or cancel jobs.
+  for (const [id, job] of Object.entries(sources['ci.yml'].jobs)) {
+    assert.equal(job.concurrency, undefined, `${id}: no job declares a job-level concurrency group`);
+  }
+}
+
+function assertJobSettings(job, label, settings) {
+  for (const [key, value] of Object.entries(settings)) assert.deepEqual(job[key], value, `${label}: exact ${key}`);
+  assert.deepEqual(sorted(Object.keys(job)), sorted([...Object.keys(settings), 'steps']), `${label}: no other job setting`);
+}
+
+const macosGuard = {
+  name: 'Refuse untracked links and source before the Local Cell steps',
+  shell: 'bash',
+  run: String.raw`node - <<'JS'
+const {spawnSync} = require('node:child_process');
+const {readdirSync} = require('node:fs');
+function refusal() {
+  const git = spawnSync('git', ['--no-optional-locks', 'ls-files', '-z'], {maxBuffer: 2 ** 26});
+  if (git.error || git.status !== 0 || git.stderr.length > 0) return 'cannot list the tracked files';
+  // latin1 keeps every byte of a name, so names compare exactly.
+  const records = git.stdout.toString('latin1').split('\0');
+  if (records.pop() !== '' || records.includes('')) return 'cannot list the tracked files';
+  const tracked = new Set(records);
+  const directories = [''];
+  for (const directory of directories) {
+    const at = Buffer.from('./' + directory, 'latin1');
+    for (const entry of readdirSync(at, {withFileTypes: true, encoding: 'buffer'})) {
+      const path = directory + entry.name.toString('latin1');
+      if (path === '.git') continue;
+      if (tracked.has(path)) {
+        if (entry.isFile()) continue;
+        return 'a tracked path is not a regular file';
+      }
+      if (entry.isSymbolicLink()) return 'an untracked path is a symbolic link';
+      if (entry.isDirectory()) directories.push(path + '/');
+      else if (/\.s$|(?<!_test)\.go$/.test(path)) return 'an untracked path is Go or assembly source';
+    }
+  }
+}
+let reason;
+try { reason = refusal(); } catch { reason = 'cannot read the whole workspace'; }
+if (reason) process.exitCode = 1;
+console.log('workspace guard: ' + (reason ? 'FAIL: ' + reason : 'PASS'));
+JS
+`,
+};
+
+// The combined job is its prelude, every step of provider-integration-contract
+// after that job's prelude, the guard, and every step of localcell-unix after
+// that job's prelude. Whole step objects are compared, so a change on either
+// side of a copy is refused. assertLocalcellUnixJob pins its source job.
+function assertMacosArm64Job(ci) {
+  const label = 'macos-arm64-native';
+  const job = ci.jobs[label];
+  const provider = ci.jobs['provider-integration-contract'];
+  const application = "needs.changes.outputs.application == 'true'";
+  assertJobSettings(provider, 'provider-integration-contract', {
+    name: 'provider integration / ${{ matrix.target }}', needs: 'changes', if: application,
+    strategy: {'fail-fast': false, matrix: {include: providerRows}}, 'runs-on': '${{ matrix.runner }}',
+  });
+  assertJobSettings(job, label, {
+    name: label, needs: 'changes', if: application,
+    strategy: {'fail-fast': false, matrix: {include: [macosArm64Row]}}, 'runs-on': '${{ matrix.runner }}',
+    permissions: {contents: 'read'}, 'timeout-minutes': 150,
+  });
+
+  const setup = (prefix, options) => ({uses: action(ci.jobs['go-rest'], prefix, 'go-rest').uses, with: options});
+  assert.deepEqual(provider.steps.slice(0, 2), [
+    setup('actions/checkout@', {'fetch-depth': 0}),
+    setup('actions/setup-go@', {'go-version-file': 'go.mod', cache: true}),
+  ], 'provider-integration-contract: exact prelude');
+  assert.deepEqual(job.steps.slice(0, 3), [
+    setup('actions/checkout@', {'fetch-depth': 0, 'persist-credentials': false}),
+    setup('actions/setup-go@', {'go-version-file': 'go.mod', cache: true, 'cache-dependency-path': 'go.sum'}),
+    setup('actions/setup-node@', {'node-version': 22}),
+  ], `${label}: exact prelude`);
+
+  const providerSteps = provider.steps.slice(2);
+  const between = 3 + providerSteps.length;
+  assert.deepEqual(job.steps.slice(3, between), providerSteps, `${label}: first the provider steps, as whole copies`);
+  const guards = job.steps.flatMap((step, index) => step.name === macosGuard.name ? [index] : []);
+  assert.equal(guards.length, 1, `${label}: one workspace guard`);
+  assert.equal(guards[0], between, `${label}: the workspace guard is directly between the two copies`);
+  assert.deepEqual(job.steps[between], macosGuard, `${label}: exact workspace guard`);
+  assert.deepEqual(job.steps.slice(between + 1), ci.jobs['localcell-unix'].steps.slice(3), `${label}: last the Local Cell steps, as whole copies`);
+  const ids = job.steps.flatMap(step => step.id ?? []);
+  assert.equal(new Set(ids).size, ids.length, `${label}: the two copies share no step id`);
+}
+
 function assertUnixPostgresPins(pins) {
-  assert.deepEqual(Object.keys(pins).sort(), unixPlatforms.map(row => row.platform).sort(), 'One PostgreSQL pin per Unix matrix row');
-  for (const {platform} of unixPlatforms) {
+  assert.deepEqual(Object.keys(pins).sort(), sorted(unixPostgresPlatforms), 'One PostgreSQL pin per Unix matrix row');
+  for (const platform of unixPostgresPlatforms) {
     const pin = pins[platform];
     assert.deepEqual(Object.keys(pin).sort(), ['major', 'sha256', 'url', 'version']);
     assert.equal(pin.major, 16, `${platform}: PostgreSQL sixteen required`);
@@ -1997,9 +2127,14 @@ function assertWorkflowContracts(sources) {
   assertMergeRefLookup(ci);
   assertWebsiteCall(ci.jobs.website, 'ci website');
   assertDocsJob(ci.jobs.docs);
+  // Style and strict audit of the rendered formulae do not depend on the processor; the job stays on
+  // macOS, on the pinned pool that hands out runners (the floating arm64 label left it unacquired).
+  assert.equal(ci.jobs['homebrew-formula-full']?.['runs-on'], 'macos-15-intel', 'homebrew-formula-full: Homebrew audit runs on pinned Intel macOS');
+  assertOneMacosArm64Runner(sources);
   assertLocalcellWindowsUnitJob(ci);
   assertLocalcellWindowsNativeJob(ci);
   assertLocalcellUnixJob(ci);
+  assertMacosArm64Job(ci);
   assertCaptureMixedJob(ci);
   assertGoRestSplit(sources);
   assertStoreSteps(sources);
@@ -2031,42 +2166,24 @@ function assertWorkflowContracts(sources) {
     assert(job, `Missing application gate: ${id}`);
     assert.equal(job['continue-on-error'], undefined, `${id}: application failure remains blocking`);
     if (id === 'provider-contract-evidence') {
-      needs(job, ['changes', 'provider-integration-contract'], id);
+      needs(job, ['changes', 'provider-integration-contract', 'macos-arm64-native'], id);
       assert.equal(expression(job.if), "always() && needs.changes.outputs.application == 'true'");
-      const native = job.steps.find(step => step.name === 'Require every native provider job');
-      assert.equal(native?.run, 'test "$NATIVE_RESULT" = success');
-      assert.deepEqual(native.env, {NATIVE_RESULT: '${{ needs.provider-integration-contract.result }}'});
+      // Both results are required before any provider cell is downloaded.
+      assert.deepEqual(job.steps[0], {
+        name: 'Require every native provider job',
+        env: {NATIVE_RESULT: '${{ needs.provider-integration-contract.result }}'},
+        run: 'test "$NATIVE_RESULT" = success',
+      }, `${id}: first requires every native provider job`);
+      assert.deepEqual(job.steps[1], {
+        name: 'Require the macOS arm64 provider job',
+        env: {MACOS_ARM64_RESULT: '${{ needs.macos-arm64-native.result }}'},
+        run: 'test "$MACOS_ARM64_RESULT" = success',
+      }, `${id}: then requires the macOS arm64 job, with no other outcome accepted`);
     } else {
       needs(job, ['changes'], id);
       assert.equal(expression(job.if), "needs.changes.outputs.application == 'true'", `${id}: positive application classification only`);
     }
   }
-  // Style and strict audit of the rendered formulae do not depend on the processor; the job stays on
-  // macOS, on the pinned pool that hands out runners (the floating arm64 label left it unacquired).
-  assert.equal(ci.jobs['homebrew-formula-full']['runs-on'], 'macos-15-intel', 'homebrew-formula-full: Homebrew audit runs on pinned Intel macOS');
-  // A run's two arm64 macOS jobs take turns in one concurrency group (a wait for a turn is not a wait in the
-  // runner queue, where an unacquired job is cancelled); every other matrix row keeps a group of its own.
-  const arm64Turn = "format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt)";
-  assert.deepEqual(ci.jobs['localcell-unix'].concurrency, {
-    group: `\${{ matrix.platform == 'macos-arm64' && ${arm64Turn} || format('localcell-unix-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.platform) }}`,
-    'cancel-in-progress': false,
-  }, 'localcell-unix: the arm64 macOS row takes turns with the provider row; other rows are not serialized');
-  assert.deepEqual(ci.jobs['provider-integration-contract'].concurrency, {
-    group: `\${{ matrix.target == 'macos-arm64' && ${arm64Turn} || format('provider-integration-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.target) }}`,
-    'cancel-in-progress': false,
-  }, 'provider-integration-contract: the arm64 macOS row takes turns with the Local Cell row; other rows are not serialized');
-  for (const [id, job] of Object.entries(ci.jobs)) {
-    if (id !== 'localcell-unix' && id !== 'provider-integration-contract') {
-      assert.equal(job.concurrency, undefined, `${id}: only the two jobs with an arm64 macOS row declare a job concurrency group`);
-    }
-  }
-  assert.deepEqual(ci.jobs['provider-integration-contract'].strategy.matrix.include, [
-    {target: 'linux-x64', runner: 'ubuntu-24.04'},
-    {target: 'linux-arm64', runner: 'ubuntu-24.04-arm'},
-    {target: 'macos-intel', runner: 'macos-15-intel'},
-    {target: 'macos-arm64', runner: 'macos-15'},
-    {target: 'windows-x64', runner: 'windows-latest'},
-  ], 'Application provider matrix retains all native targets');
   assert.deepEqual(ci.jobs['avatar-renderer-portability-full'].strategy.matrix.include, [
     {check: 'ubuntu-latest', runner: 'ubuntu-24.04'},
     {check: 'ubuntu-24.04-arm', runner: 'ubuntu-24.04-arm'},
@@ -2135,6 +2252,73 @@ function assertWorkflowContracts(sources) {
 test('documentation and website lanes preserve required checks, application gates, and deployment boundaries', () => {
   assertWorkflowContracts(workflows);
 });
+
+// The guard's own text runs here in small trees below the temporary directory.
+// It reads this repository's index with the tree as its work tree, so go.mod and
+// cmd/witself/main.go are tracked. go.sum and cmd/witself-server/main.go are too:
+// a tree has either one only where a case puts another kind of entry there. No
+// other path in a tree is tracked.
+const guardLeftover = {'dist/config.yaml': '', 'dist/witself_darwin_arm64/witself': ''};
+const guardSource = 'workspace guard: FAIL: an untracked path is Go or assembly source\n';
+const guardLink = 'workspace guard: FAIL: an untracked path is a symbolic link\n';
+const guardKind = 'workspace guard: FAIL: a tracked path is not a regular file\n';
+const guardList = 'workspace guard: FAIL: cannot list the tracked files\n';
+for (const [name, {files = {}, links = {}, unreadable, git, gitDirectory}, expected] of [
+  ['passes tracked files and the archive build', {}, 'workspace guard: PASS\n'],
+  ['passes names that no walk opens', {files: {
+    'dist/probe_test.go': '', 'dist/probe.go.txt': '', 'dist/probe.go\n': '', 'dist/probe.GO': '', 'dist/tree.go/notes': '', '.git/probe.go': '',
+  }}, 'workspace guard: PASS\n'],
+  ['refuses an ignored Go source', {files: {'dist/probe.go': ''}}, guardSource],
+  ['refuses an untracked Go source beside tracked ones', {files: {'cmd/witself/probe.go': ''}}, guardSource],
+  ['refuses an assembly source', {files: {'dist/probe.s': ''}}, guardSource],
+  ['refuses a source below spaces and line breaks', {files: {'dist/a b\n c/ probe\n.go': ''}}, guardSource],
+  ['refuses a source where only one walk looks', {files: {'internal/testdata/.hidden/probe.go': ''}}, guardSource],
+  ['refuses a link to a file', {links: {'dist/notes': '../go.mod'}}, guardLink],
+  ['refuses a link to a directory without following it', {links: {'dist/tree': '..'}}, guardLink],
+  ['refuses a broken link', {links: {'dist/notes': 'missing'}}, guardLink],
+  ['refuses a directory at a tracked file and the source below it', {files: {'cmd/witself-server/main.go/probe.go': ''}}, guardKind],
+  ['refuses a link to a file at a tracked file', {links: {'go.sum': 'go.mod'}}, guardKind],
+  ['refuses a broken link at a tracked file', {links: {'go.sum': 'missing'}}, guardKind],
+  ['refuses a directory that it cannot read', {files: {'dist/private/inner/notes': ''}, unreadable: 'dist/private/inner'}, 'workspace guard: FAIL: cannot read the whole workspace\n'],
+  ['refuses when git fails', {gitDirectory: 'missing'}, guardList],
+  ['refuses when git warns and succeeds', {git: "#!/bin/bash\nprintf 'go.mod\\0cmd/witself/main.go\\0'\nprintf 'warning\\n' >&2\n"}, guardList],
+  ['refuses a list whose last name has no terminator', {git: "#!/bin/bash\nprintf 'go.mod\\0cmd/witself/main.go'\n"}, guardList],
+  ['refuses a list with an empty name', {git: "#!/bin/bash\nprintf 'go.mod\\0\\0cmd/witself/main.go\\0'\n"}, guardList],
+]) {
+  test(`workspace guard ${name}`, () => {
+    const temporary = mkdtempSync(join(tmpdir(), 'witself-workspace-guard-'));
+    const tree = join(temporary, 'tree');
+    const closed = unreadable && join(tree, unreadable);
+    try {
+      for (const [path, text] of Object.entries({'go.mod': '', 'cmd/witself/main.go': '', ...guardLeftover, ...files})) {
+        mkdirSync(dirname(join(tree, path)), {recursive: true});
+        writeFileSync(join(tree, path), text);
+      }
+      for (const [path, target] of Object.entries(links)) symlinkSync(target, join(tree, path));
+      const commands = join(temporary, 'commands');
+      mkdirSync(commands);
+      if (git) writeFileSync(join(commands, 'git'), git, {mode: 0o755});
+      if (closed) {
+        chmodSync(closed, 0);
+        assert.throws(() => readdirSync(closed), {code: 'EACCES'}, 'this case needs a user that file modes bind');
+      }
+      const directory = gitDirectory ? join(temporary, gitDirectory)
+        : execFileSync('git', ['-C', root, 'rev-parse', '--absolute-git-dir'], {encoding: 'utf8'}).trim();
+      const guard = stepNamed(workflows['ci.yml'].jobs['macos-arm64-native'], macosGuard.name);
+      const result = spawnSync('bash', ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', guard.run], {
+        cwd: tree, encoding: 'utf8', timeout: 20_000,
+        env: {PATH: [commands, dirname(process.execPath), process.env.PATH].join(':'), HOME: temporary, TMPDIR: temporary,
+          GIT_DIR: directory, GIT_WORK_TREE: tree, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null'},
+      });
+      assert.equal(result.error, undefined, 'the guard must run');
+      assert.deepEqual([result.stdout, result.stderr], [expected, ''], `the workspace guard ${name}`);
+      assert.equal(result.status, expected.includes('FAIL') ? 1 : 0, `the workspace guard ${name}: exit status`);
+    } finally {
+      if (closed && existsSync(closed)) chmodSync(closed, 0o700);
+      rmSync(temporary, {recursive: true, force: true});
+    }
+  });
+}
 
 test('merge-ref shell accepts only lowercase commit SHAs and tolerates unavailable API results', () => {
   const temporary = mkdtempSync(join(root, '.merge-ref-test-'));
@@ -2236,8 +2420,8 @@ test('either non-store Go job blocks go on failure and both skip brochure-only a
   }
 });
 
-test('native Unix failures block go while brochure-only and docs-only changes skip Unix', () => {
-  const job = workflows['ci.yml'].jobs['localcell-unix'];
+for (const id of ['localcell-unix', 'macos-arm64-native']) test(`native ${id} failures block go while brochure-only and docs-only changes skip it`, () => {
+  const job = workflows['ci.yml'].jobs[id];
   for (const [path, application] of [
     ['web/product/content.mjs', false],
     ['docs/research/local-cell/implementation-plan.md', false],
@@ -2260,7 +2444,7 @@ test('native Unix failures block go while brochure-only and docs-only changes sk
     };
     assert.doesNotThrow(() => assertGate(results), path);
     for (const result of application ? ['failure', 'cancelled', 'skipped', undefined] : ['success', 'failure']) {
-      assert.throws(() => assertGate({...results, 'localcell-unix': {result}}), `${path}: Unix ${result}`);
+      assert.throws(() => assertGate({...results, [id]: {result}}), {message: new RegExp(`Application gate did not match its scope: ${id}(?:\\n|$)`)}, `${path}: ${id} ${result}`);
     }
   }
 });
@@ -2378,6 +2562,20 @@ function dropRunLine(run, word) {
   return lines.join('\n');
 }
 
+// For the combined macOS job's mutants: its job, one named step, and the
+// diagnostics that more than one of them must reach.
+const macosArm64Job = data => data['ci.yml'].jobs['macos-arm64-native'];
+function stepNamed(job, name) {
+  const found = job.steps.filter(step => step.name === name);
+  assert.equal(found.length, 1, `the edit must name exactly one step: ${name}`);
+  return found[0];
+}
+const dropStep = (job, name) => { job.steps.splice(job.steps.indexOf(stepNamed(job, name)), 1); };
+const oneMacosArm64Runner = /^one job instance per run asks for an arm64 macOS runner: the one row of macos-arm64-native(?:\n|$)/;
+const providerCopy = /^macos-arm64-native: first the provider steps, as whole copies(?:\n|$)/;
+const localcellCopy = /^macos-arm64-native: last the Local Cell steps, as whole copies(?:\n|$)/;
+const macosArm64Required = /^provider-contract-evidence: then requires the macOS arm64 job, with no other outcome accepted(?:\n|$)/;
+
 const mutations = [
   ['mixed proof predecessor uses mutable ref', data => { data['ci.yml'].jobs['go-capture-mixed'].steps.find(step => step.with?.path === 'predecessor').with.ref = 'main'; }],
   ['mixed proof predecessor builds current tree', data => { delete data['ci.yml'].jobs['go-capture-mixed'].steps.find(step => step.name === 'Build the predecessor with its own module and toolchain selection')['working-directory']; }],
@@ -2421,17 +2619,71 @@ const mutations = [
   ['Unix matrix row removed', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.pop(); }],
   ['Linux arm64 matrix row removed', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include = data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.filter(row => row.platform !== 'linux-arm64'); }],
   ['Linux arm64 runs on the x64 runner', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.find(row => row.platform === 'linux-arm64').runner = 'ubuntu-24.04'; }],
-  ['Unix architecture runs on the wrong runner', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.find(row => row.platform === 'macos-arm64').runner = 'macos-15-intel'; }],
+  ['Unix architecture runs on the wrong runner', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.find(row => row.platform === 'linux-x64').runner = 'ubuntu-24.04-arm'; },
+    /^localcell-unix: exact native Unix matrix(?:\n|$)/],
   ['Homebrew audit returns to the floating macOS label', data => { data['ci.yml'].jobs['homebrew-formula-full']['runs-on'] = 'macos-latest'; }],
   ['Homebrew audit leaves macOS', data => { data['ci.yml'].jobs['homebrew-formula-full']['runs-on'] = 'ubuntu-24.04'; }],
-  ['arm64 Local Cell row leaves the macOS turn', data => { delete data['ci.yml'].jobs['localcell-unix'].concurrency; }],
-  ['arm64 provider row leaves the macOS turn', data => { delete data['ci.yml'].jobs['provider-integration-contract'].concurrency; }],
-  ['arm64 macOS rows wait in different groups', data => { const c = data['ci.yml'].jobs['provider-integration-contract'].concurrency; c.group = c.group.replace("'macos-arm64-{0}-{1}'", "'macos-arm64-provider-{0}-{1}'"); }],
-  ['arm64 macOS turn is shared across attempts of a run', data => { for (const id of ['localcell-unix', 'provider-integration-contract']) { const c = data['ci.yml'].jobs[id].concurrency; c.group = c.group.replace("format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt)", "format('macos-arm64-{0}', github.run_id)"); } }],
-  ['every Local Cell row waits in the arm64 macOS turn', data => { data['ci.yml'].jobs['localcell-unix'].concurrency.group = "${{ format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) }}"; }],
-  ['every provider row waits in the arm64 macOS turn', data => { data['ci.yml'].jobs['provider-integration-contract'].concurrency.group = "${{ format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) }}"; }],
-  ['arm64 macOS turn cancels the job that is running', data => { data['ci.yml'].jobs['localcell-unix'].concurrency['cancel-in-progress'] = true; }],
-  ['another job joins the arm64 macOS turn', data => { data['ci.yml'].jobs['go-rest'].concurrency = {group: "${{ format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) }}", 'cancel-in-progress': false}; }],
+  // One arm64 macOS runner per run, for the combined macOS job.
+  ['a macos-15 row returns to localcell-unix', data => { data['ci.yml'].jobs['localcell-unix'].strategy.matrix.include.push({platform: 'macos-arm64', runner: 'macos-15'}); }, oneMacosArm64Runner],
+  ['a macos-15 row returns to the provider matrix', data => { data['ci.yml'].jobs['provider-integration-contract'].strategy.matrix.include.push({target: 'macos-arm64', runner: 'macos-15'}); }, oneMacosArm64Runner],
+  ['the combined macOS job runs on the Intel runner', data => { macosArm64Job(data).strategy.matrix.include[0].runner = 'macos-15-intel'; }, oneMacosArm64Runner],
+  ['the combined macOS job gains a second arm64 row', data => { macosArm64Job(data).strategy.matrix.include.push({...macosArm64Row}); }, oneMacosArm64Runner],
+  ['another job asks for arm64 macOS by a floating label in another case', data => { data['ci.yml'].jobs['go-infra']['runs-on'] = 'macOS-latest'; }, oneMacosArm64Runner],
+  ['another matrix asks for a larger arm64 macOS runner', data => { data['ci.yml'].jobs['avatar-renderer-portability-full'].strategy.matrix.include[1].runner = ['macos-15-xlarge']; }, oneMacosArm64Runner],
+  ['a called workflow asks for an arm64 macOS runner', data => { data['product-site-checks.yml'].jobs.validate['runs-on'] = 'macos-14'; }, oneMacosArm64Runner],
+  ['another job hides its runner in an expression', data => { data['ci.yml'].jobs['go-infra']['runs-on'] = '${{ vars.RUNNER }}'; },
+    /^ci\.yml go-infra: the runner of every job instance must be known(?:\n|$)/],
+  ['another job hides its rows in a matrix axis', data => { data['ci.yml'].jobs['go-infra'].strategy = {matrix: {runner: ['macos-15']}}; },
+    /^ci\.yml go-infra: the runner of every job instance must be known(?:\n|$)/],
+  ['a called workflow outside this contract', data => { data['ci.yml'].jobs['go-infra'] = {needs: 'changes', uses: './.github/workflows/other.yml'}; },
+    /^ci\.yml go-infra: the runners of a called workflow must be known(?:\n|$)/],
+  ['another job gains a job-level concurrency group', data => { data['ci.yml'].jobs['go-infra'].concurrency = {group: 'infra', 'cancel-in-progress': false}; },
+    /^go-infra: no job declares a job-level concurrency group(?:\n|$)/],
+  ['the combined macOS job gains a job-level concurrency group', data => { macosArm64Job(data).concurrency = 'macos'; },
+    /^macos-arm64-native: no job declares a job-level concurrency group(?:\n|$)/],
+  // The combined macOS job's own settings and those of the two source jobs.
+  ...[
+    ['strategy', job => { job.strategy.matrix.include.push({platform: 'macos-intel', target: 'macos-intel', runner: 'macos-15-intel'}); }, 'gains a second row'],
+    ['strategy', job => { job.strategy['fail-fast'] = true; }, 'fails fast'],
+    ['if', job => { job.if = 'always()'; }, 'always runs'],
+    ['name', job => { job.name = 'macOS (${{ matrix.target }})'; }, 'loses its fixed name'],
+    ['needs', job => { job.needs = ['changes', 'go-rest']; }, 'waits for another job'],
+    ['permissions', job => { job.permissions.contents = 'write'; }, 'can write'],
+    ['timeout-minutes', job => { job['timeout-minutes'] = 60; }, 'loses its time limit'],
+  ].map(([key, edit, name]) => [`the combined macOS job ${name}`, data => edit(macosArm64Job(data)), new RegExp(`^macos-arm64-native: exact ${key}(?:\\n|$)`)]),
+  ['the combined macOS job ignores its failure', data => { macosArm64Job(data)['continue-on-error'] = true; }, /^macos-arm64-native: no other job setting(?:\n|$)/],
+  ['the combined macOS job gains an environment map', data => { macosArm64Job(data).env = {WITSELF_LOCALCELL_PGBIN: 'synthetic'}; }, /^macos-arm64-native: no other job setting(?:\n|$)/],
+  ['the provider job always runs', data => { data['ci.yml'].jobs['provider-integration-contract'].if = 'always()'; }, /^provider-integration-contract: exact if(?:\n|$)/],
+  ['the combined macOS checkout keeps its credential', data => { delete macosArm64Job(data).steps[0].with['persist-credentials']; }, /^macos-arm64-native: exact prelude(?:\n|$)/],
+  ['the combined macOS job loses the Go cache path', data => { delete macosArm64Job(data).steps[1].with['cache-dependency-path']; }, /^macos-arm64-native: exact prelude(?:\n|$)/],
+  ['the provider prelude gains a step without its copy', data => { data['ci.yml'].jobs['provider-integration-contract'].steps.unshift({run: 'true'}); }, /^provider-integration-contract: exact prelude(?:\n|$)/],
+  ['the Local Cell prelude changes', data => { data['ci.yml'].jobs['localcell-unix'].steps[2].with['node-version'] = 24; }, /^localcell-unix: same pinned checkout and toolchain(?:\n|$)/],
+  // Each side of the two copies, by whole step.
+  ['the combined macOS job drops a copied provider step', data => { dropStep(macosArm64Job(data), 'Upload sanitized provider cell'); }, providerCopy],
+  ['the combined macOS job drops a copied Local Cell step', data => { dropStep(macosArm64Job(data), 'Vet Local Cell packages'); }, localcellCopy],
+  ['a copied provider step skipped on macOS changes', data => { stepNamed(macosArm64Job(data), 'Windows binary installer smoke').if = "runner.os != 'Linux'"; }, providerCopy],
+  ['a copied Local Cell step runs other text', data => { const step = stepNamed(macosArm64Job(data), 'Test Local Cell packages and require complete results'); step.run = step.run.replace('-timeout=45m', '-timeout=44m'); }, localcellCopy],
+  ['the copied proof cleanup only runs after success', data => { delete stepNamed(macosArm64Job(data), 'Clean PostgreSQL proof tree').if; }, localcellCopy],
+  ['a provider source step changes without its copy', data => { const step = stepNamed(data['ci.yml'].jobs['provider-integration-contract'], 'Native platform safety primitives'); step.run = step.run.replace('-count=1', '-count=2'); }, providerCopy],
+  ['a Local Cell source step changes without its copy', data => { stepNamed(data['ci.yml'].jobs['localcell-unix'], 'Vet Local Cell packages')['timeout-minutes'] = 5; }, localcellCopy],
+  ['the two copies share a step id', data => { for (const id of ['localcell-unix', 'macos-arm64-native']) stepNamed(data['ci.yml'].jobs[id], 'Vet Local Cell packages').id = 'trust_native_proof'; },
+    /^macos-arm64-native: the two copies share no step id(?:\n|$)/],
+  // The guard between the copies.
+  ['the workspace guard is removed', data => { dropStep(macosArm64Job(data), macosGuard.name); }, /^macos-arm64-native: one workspace guard(?:\n|$)/],
+  ['the workspace guard moves behind the first Local Cell test step', data => {
+    const {steps} = macosArm64Job(data);
+    const [guard] = steps.splice(steps.findIndex(step => step.name === macosGuard.name), 1);
+    steps.splice(steps.findIndex(step => step.name === 'Test Local Cell packages and require complete results') + 1, 0, guard);
+  }, /^macos-arm64-native: the workspace guard is directly between the two copies(?:\n|$)/],
+  ['the workspace guard text drops assembly sources', data => { const step = stepNamed(macosArm64Job(data), macosGuard.name); step.run = step.run.replace(String.raw`\.s$|`, ''); }, /^macos-arm64-native: exact workspace guard(?:\n|$)/],
+  ['the workspace guard runs after a failed provider step', data => { stepNamed(macosArm64Job(data), macosGuard.name).if = 'always()'; }, /^macos-arm64-native: exact workspace guard(?:\n|$)/],
+  // Both required checks that read the combined job's result.
+  ['the combined macOS job leaves go', data => { data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'macos-arm64-native'); },
+    /^go: exact dependency fence[\s\S]*-\s+'macos-arm64-native'/],
+  ['the combined macOS job leaves the provider evidence', data => { const job = data['ci.yml'].jobs['provider-contract-evidence']; job.needs = job.needs.filter(id => id !== 'macos-arm64-native'); },
+    /^provider-contract-evidence: exact dependency fence[\s\S]*-\s+'macos-arm64-native'/],
+  ['the provider evidence stops requiring the macOS arm64 job', data => { dropStep(data['ci.yml'].jobs['provider-contract-evidence'], 'Require the macOS arm64 provider job'); }, macosArm64Required],
+  ['the provider evidence accepts a skipped macOS arm64 job', data => { stepNamed(data['ci.yml'].jobs['provider-contract-evidence'], 'Require the macOS arm64 provider job').run = 'test "$MACOS_ARM64_RESULT" != failure'; }, macosArm64Required],
   ['Unix matrix cancels remaining native rows', data => { data['ci.yml'].jobs['localcell-unix'].strategy['fail-fast'] = true; }],
   ['Unix job always runs', data => { data['ci.yml'].jobs['localcell-unix'].if = 'always()'; }],
   ...[
@@ -2837,10 +3089,11 @@ for (const [name, mutate, rejection] of mutations) {
     const changed = structuredClone(workflows);
     mutate(changed);
     assert.notDeepEqual(changed, workflows, 'Mutation must change its intended target');
-    assert.throws(() => assertWorkflowContracts(changed), rejection && (error => {
-      assert.match(stripVTControlCharacters(error.message), rejection);
+    assert.throws(() => assertWorkflowContracts(changed), error => {
+      assert(error instanceof assert.AssertionError, `The contract must reject the mutation, not stop on ${error.name}`);
+      if (rejection) assert.match(stripVTControlCharacters(error.message), rejection);
       return true;
-    }));
+    });
   });
 }
 
