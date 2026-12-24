@@ -520,7 +520,11 @@ func (s *supervisor) call(ctx context.Context, operation string, hook func(conte
 		result = serviceFailureOperation(result, operation)
 		// Some failed operations enter backoff instead of exiting the host.
 		// Preserve their fixed site before that error is reduced to status.
-		WriteServiceHostFailure(os.Stderr, result, "unknown")
+		// Every caller retries bare contention or returns it to a boundary that
+		// still owns its unreported receipt, so a held lock is not a failure yet.
+		if !serviceContentionOnly(result) {
+			WriteServiceHostFailure(os.Stderr, result, "unknown")
+		}
 	}()
 	s.operation = operation
 	hookCtx := ctx
