@@ -305,7 +305,7 @@ func TestStageGenerationReconcilesInterruptedActivation(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture journal read failed")
 	}
-	j.Generations[first.Name] = HandoffRecord{State: "activating"}
+	funnelSetHandoffRow(&j, first.Name, "activating")
 	if err := fixtureSaveHandoff(t, f.root, &j); err != nil {
 		t.Fatal("fixture intent write failed")
 	}
@@ -348,7 +348,7 @@ func TestStageGenerationDoesNotReuseRetiredIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture journal read failed")
 	}
-	j.Generations[g.Name] = HandoffRecord{State: "retired"}
+	funnelSetHandoffRow(&j, g.Name, "retired")
 	if err := fixtureSaveHandoff(t, f.root, &j); err != nil {
 		t.Fatal("fixture retirement record failed")
 	}

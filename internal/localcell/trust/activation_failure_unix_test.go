@@ -144,7 +144,7 @@ func TestInterruptedActivationDamage(t *testing.T) {
 			}
 			j, err := loadHandoff(root)
 			requireInstallationPublishFixture(t, err)
-			if j.Generations[g.Name] != (HandoffRecord{State: "faulted"}) {
+			if !funnelHandoffAt(j, g.Name, "faulted") {
 				t.Fatalf("damage left %s or a receipt", j.Generations[g.Name].State)
 			}
 		})

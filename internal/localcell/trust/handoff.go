@@ -23,8 +23,30 @@ const (
 
 // HandoffRecord records lifecycle intent only, never package-manager success.
 type HandoffRecord struct {
-	State   string             `json:"state"`
-	Receipt *ActivationReceipt `json:"receipt,omitempty"`
+	State         string              `json:"state"`
+	Receipt       *ActivationReceipt  `json:"receipt,omitempty"`
+	Revision      uint64              `json:"-"` // the row's own activation revision
+	Predecessor   *HandoffPredecessor `json:"-"` // nil is absent; a zero value is the empty pair
+	UpdateBinding *string             `json:"-"` // nil is absent
+	StagingAnchor HandoffAnchor       `json:"-"`
+}
+
+// HandoffPredecessor names the generation and activation revision that a row
+// replaced. It is a member of HandoffRecord that only the version 2 bridge
+// populates. The member's JSON tag "-" keeps the bytes on disk unchanged until
+// LC-JOURNAL-SWAP1.
+type HandoffPredecessor struct {
+	Generation string
+	Revision   uint64
+}
+
+// HandoffAnchor holds the document and installed digests recorded at staging.
+// It is a member of HandoffRecord that only the version 2 bridge populates. The
+// member's JSON tag "-" keeps the bytes on disk unchanged until
+// LC-JOURNAL-SWAP1.
+type HandoffAnchor struct {
+	Document  string
+	Installed string
 }
 
 // HandoffJournal is a bounded private journal protected by the installation session.
@@ -184,10 +206,22 @@ func decodePrivateJSON(b []byte, out any) error {
 }
 
 func writeJSONRecord(dir, name, prefix string, value any, check func(string) error) error {
+	return writeProducedRecord(dir, name, prefix, func() ([]byte, error) { return json.Marshal(value) }, check)
+}
+
+// writeJSONBytesRecord writes the caller's exact bytes in the steps of
+// writeJSONRecord.
+func writeJSONBytesRecord(dir, name, prefix string, data []byte, check func(string) error) error {
+	return writeProducedRecord(dir, name, prefix, func() ([]byte, error) { return data, nil }, check)
+}
+
+// writeProducedRecord asks for the bytes only after the name and the directory
+// have passed.
+func writeProducedRecord(dir, name, prefix string, produce func() ([]byte, error), check func(string) error) error {
 	if filepath.Base(name) != name || privateDirectory(dir, false) != nil {
 		return ReasonStateIO
 	}
-	b, err := json.Marshal(value)
+	b, err := produce()
 	if err != nil || len(b) > maxStateBytes {
 		return ReasonStateInvalid
 	}

@@ -31,10 +31,7 @@ func newWriterOperation(t *testing.T, action string) writerOperation {
 		_, err = StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
 		requireInstallationPublishFixture(t, err)
 		if action == "reconcile" {
-			j, err := loadHandoff(f.root)
-			requireInstallationPublishFixture(t, err)
-			requireInstallationPublishFixture(t, handoffTransition(&j, g.Name, "activating"))
-			requireInstallationPublishFixture(t, fixtureSaveHandoff(t, f.root, &j))
+			funnelRecordActivatingIntent(t, f.root, g.Name)
 		}
 		if action == "retire" {
 			_, _, err := Activate(t.Context(), f.root, g.Name, f.clock)
@@ -458,12 +455,12 @@ func TestInstallationWriterRecovery(t *testing.T) {
 			j, err := loadHandoff(root)
 			requireInstallationPublishFixture(t, err)
 			if reason == ExtractEntryDigest {
-				if j.Generations[name] != (HandoffRecord{State: "faulted"}) {
+				if !funnelHandoffAt(j, name, "faulted") {
 					t.Fatal("tampered generation did not stay faulted")
 				}
 				return
 			}
-			if j.Generations[name] != (HandoffRecord{State: "staged"}) {
+			if !funnelHandoffAt(j, name, "staged") {
 				t.Fatalf("interrupted intent persisted as %s, want staged", j.Generations[name].State)
 			}
 			restore()
@@ -522,14 +519,11 @@ func TestInstallationWriterRecovery(t *testing.T) {
 		next := payloadNext(t, op.input, 2)
 		second, err := StageGeneration(t.Context(), next.v, next.state, next.set, next.components, next.archives, root)
 		requireInstallationPublishFixture(t, err)
-		j, err := loadHandoff(root)
-		requireInstallationPublishFixture(t, err)
-		requireInstallationPublishFixture(t, handoffTransition(&j, second.Name, "activating"))
-		requireInstallationPublishFixture(t, fixtureSaveHandoff(t, root, &j))
+		funnelRecordActivatingIntent(t, root, second.Name)
 		if err := fixtureRetire(t.Context(), root, first, noGenerationProcess); err != nil {
 			t.Fatalf("retirement with another intent returned %s", reasonOf(err))
 		}
-		j, err = loadHandoff(root)
+		j, err := loadHandoff(root)
 		if err != nil || j.Generations[first].State != "retired" || j.Generations[second.Name].State != "activated" {
 			t.Fatal("retirement did not reconcile the other intent")
 		}

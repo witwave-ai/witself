@@ -1,0 +1,304 @@
+package trust
+
+import (
+	"context"
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	bridgeTestFirst  = "stable-1-aaaaaaaaaaaaaaaa"
+	bridgeTestSecond = "stable-2-bbbbbbbbbbbbbbbb"
+	bridgeTestThird  = "stable-3-cccccccccccccccc"
+)
+
+// Every digest is 64 times one digit, so a swapped member is visible.
+func bridgeTestDigest(digit string) string { return strings.Repeat(digit, 64) }
+
+func bridgeTestReceipt(name string) *ActivationReceipt {
+	return &ActivationReceipt{
+		Version: 1, Generation: name, Host: "bin/host", Args: []string{"serve", "--quiet"},
+		Identity:    HostIdentity{Device: 7, Inode: 13, Size: 42, Digest: bridgeTestDigest("9")},
+		ActivatedAt: time.Date(2026, 12, 1, 2, 3, 4, 0, time.UTC),
+	}
+}
+
+func TestHandoffBridgeRoundTrip(t *testing.T) {
+	anchor := HandoffAnchor{Document: bridgeTestDigest("a"), Installed: bridgeTestDigest("b")}
+	binding, activeBinding := bridgeTestDigest("c"), bridgeTestDigest("d")
+	past := func(state string) HandoffRecord {
+		return HandoffRecord{
+			State: state, Receipt: bridgeTestReceipt(bridgeTestFirst), Revision: 5,
+			Predecessor: &HandoffPredecessor{Generation: bridgeTestThird, Revision: 3}, UpdateBinding: &binding, StagingAnchor: anchor,
+		}
+	}
+	// A superseded or retired row needs an activated one with a later revision.
+	active := HandoffRecord{
+		State: "activated", Receipt: bridgeTestReceipt(bridgeTestSecond), Revision: 7,
+		Predecessor: &HandoffPredecessor{Generation: bridgeTestFirst, Revision: 5}, UpdateBinding: &activeBinding, StagingAnchor: anchor,
+	}
+	for _, row := range []struct {
+		state       string
+		generations map[string]HandoffRecord
+	}{
+		{"staged", map[string]HandoffRecord{bridgeTestFirst: {State: "staged", StagingAnchor: anchor}}},
+		{"activating", map[string]HandoffRecord{bridgeTestFirst: {
+			State: "activating", Predecessor: &HandoffPredecessor{Generation: bridgeTestThird, Revision: 8}, StagingAnchor: anchor,
+		}}},
+		{"activated", map[string]HandoffRecord{bridgeTestSecond: active}},
+		{"superseded", map[string]HandoffRecord{bridgeTestFirst: past("superseded"), bridgeTestSecond: active}},
+		{"retired", map[string]HandoffRecord{bridgeTestFirst: past("retired"), bridgeTestSecond: active}},
+		{"faulted", map[string]HandoffRecord{bridgeTestFirst: {
+			State: "faulted", Predecessor: &HandoffPredecessor{Generation: bridgeTestThird, Revision: 7}, StagingAnchor: anchor,
+		}}},
+	} {
+		t.Run(row.state, func(t *testing.T) {
+			want := HandoffJournal{Version: 2, Revision: 9, Generations: row.generations}
+			// A refused encode leaves no bytes, which decode to the zero journal,
+			// so the comparison also catches a conversion that the codec refuses.
+			data, encodeErr := encodeHandoffJournal(want)
+			got, decodeErr := decodeHandoffJournal(data)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("round trip of state %s: the decoded journal differs from the original", row.state)
+			}
+			if encodeErr != nil || decodeErr != nil || got.Version != 2 {
+				t.Fatalf("round trip of state %s: a conversion failed or lost version 2", row.state)
+			}
+		})
+	}
+	old := HandoffJournal{Version: 1, Revision: 9, Generations: map[string]HandoffRecord{bridgeTestSecond: active}}
+	if data, err := encodeHandoffJournal(old); err != ReasonStateInvalid || data != nil {
+		t.Fatal("version 1 journal: encoding must refuse it although its rows are valid")
+	}
+}
+
+func TestHandoffBridgeEmptyBytes(t *testing.T) {
+	data, err := encodeHandoffJournal(HandoffJournal{Version: 2, Revision: 0, Generations: map[string]HandoffRecord{}})
+	if err != nil {
+		t.Fatal("empty journal: encoding refused it")
+	}
+	if string(data) != `{"generations":{},"revision":0,"version":2}` {
+		t.Fatal("empty journal: the encoded bytes differ from the literal")
+	}
+}
+
+func TestHandoffBridgeMultiRowBytes(t *testing.T) {
+	binding := bridgeTestDigest("0")
+	journal := HandoffJournal{Version: 2, Revision: 9, Generations: map[string]HandoffRecord{
+		// The first activation of an installation records the empty pair.
+		bridgeTestFirst: {
+			State: "activated", Receipt: bridgeTestReceipt(bridgeTestFirst), Revision: 5,
+			Predecessor: &HandoffPredecessor{}, UpdateBinding: &binding,
+			StagingAnchor: HandoffAnchor{Document: bridgeTestDigest("a"), Installed: bridgeTestDigest("b")},
+		},
+		bridgeTestSecond: {
+			State:         "staged",
+			StagingAnchor: HandoffAnchor{Document: bridgeTestDigest("c"), Installed: bridgeTestDigest("d")},
+		},
+		bridgeTestThird: {
+			State: "activating", Predecessor: &HandoffPredecessor{Generation: bridgeTestFirst, Revision: 5},
+			StagingAnchor: HandoffAnchor{Document: bridgeTestDigest("e"), Installed: bridgeTestDigest("f")},
+		},
+	}}
+	// Written from the encoder's rules: maps in key order, the receipt in the
+	// order of its struct. Only the digests are spelled by repetition.
+	literal := `{"generations":{` +
+		`"stable-1-aaaaaaaaaaaaaaaa":{"activation_revision":5,` +
+		`"predecessor":{"activation_revision":0,"generation":""},` +
+		`"receipt":{"version":1,"generation":"stable-1-aaaaaaaaaaaaaaaa","host":"bin/host","args":["serve","--quiet"],` +
+		`"identity":{"device":7,"inode":13,"size":42,"digest":"` + bridgeTestDigest("9") + `"},"activated_at":"2026-12-01T02:03:04Z"},` +
+		`"staging_anchor":{"document":"` + bridgeTestDigest("a") + `","installed":"` + bridgeTestDigest("b") + `"},` +
+		`"state":"activated","update_binding":"` + bridgeTestDigest("0") + `"},` +
+		`"stable-2-bbbbbbbbbbbbbbbb":{"activation_revision":0,"predecessor":null,"receipt":null,` +
+		`"staging_anchor":{"document":"` + bridgeTestDigest("c") + `","installed":"` + bridgeTestDigest("d") + `"},` +
+		`"state":"staged","update_binding":null},` +
+		`"stable-3-cccccccccccccccc":{"activation_revision":0,` +
+		`"predecessor":{"activation_revision":5,"generation":"stable-1-aaaaaaaaaaaaaaaa"},"receipt":null,` +
+		`"staging_anchor":{"document":"` + bridgeTestDigest("e") + `","installed":"` + bridgeTestDigest("f") + `"},` +
+		`"state":"activating","update_binding":null}` +
+		`},"revision":9,"version":2}`
+	data, err := encodeHandoffJournal(journal)
+	if err != nil {
+		t.Fatal("journal of three rows: encoding refused it")
+	}
+	if string(data) != literal {
+		t.Fatal("journal of three rows: the encoded bytes differ from the literal")
+	}
+	got, err := decodeHandoffJournal([]byte(literal))
+	if err != nil {
+		t.Fatal("journal of three rows: decoding refused the literal")
+	}
+	if !reflect.DeepEqual(got, journal) {
+		t.Fatal("journal of three rows: the decoded literal differs from the original")
+	}
+}
+
+func TestHandoffBridgeRefusals(t *testing.T) {
+	anchor := HandoffAnchor{Document: bridgeTestDigest("a"), Installed: bridgeTestDigest("b")}
+	t.Run("encode-wrong-version", func(t *testing.T) {
+		if data, err := encodeHandoffJournal(HandoffJournal{Version: 1, Generations: nil}); err != ReasonStateInvalid || data != nil {
+			t.Fatal("encode-wrong-version: a version 1 journal without a map must be refused")
+		}
+		// The codec refuses the nil map above by itself. Nothing but its version
+		// is wrong with this one.
+		if data, err := encodeHandoffJournal(HandoffJournal{Version: 1, Generations: map[string]HandoffRecord{}}); err != ReasonStateInvalid || data != nil {
+			t.Fatal("encode-wrong-version: an otherwise valid version 1 journal must be refused")
+		}
+	})
+	t.Run("encode-generations-nil", func(t *testing.T) {
+		if data, err := encodeHandoffJournal(HandoffJournal{Version: 2, Generations: nil}); err != ReasonStateInvalid || data != nil {
+			t.Fatal("encode-generations-nil: a journal without a map must be refused")
+		}
+	})
+	t.Run("encode-bad-anchor", func(t *testing.T) {
+		bad := HandoffAnchor{Document: strings.Repeat("a", 63), Installed: anchor.Installed}
+		journal := HandoffJournal{Version: 2, Revision: 1, Generations: map[string]HandoffRecord{bridgeTestFirst: {State: "staged", StagingAnchor: bad}}}
+		if data, err := encodeHandoffJournal(journal); err != ReasonStateInvalid || data != nil {
+			t.Fatal("encode-bad-anchor: a document digest of 63 characters must be refused")
+		}
+	})
+	t.Run("encode-non-ascii-name", func(t *testing.T) {
+		const name = "stable-1-aaaaaaaaaaaaaaa\u00e9"
+		journal := HandoffJournal{Version: 2, Revision: 1, Generations: map[string]HandoffRecord{name: {State: "staged", StagingAnchor: anchor}}}
+		if data, err := encodeHandoffJournal(journal); err != ReasonStateInvalid || data != nil {
+			t.Fatal("encode-non-ascii-name: an invalid generation name must be refused")
+		}
+	})
+	t.Run("decode-wrong-version", func(t *testing.T) {
+		got, err := decodeHandoffJournal([]byte(`{"generations":{},"revision":0,"version":1}`))
+		if err != ReasonStateInvalid || !reflect.DeepEqual(got, HandoffJournal{}) {
+			t.Fatal("decode-wrong-version: version 1 bytes must be refused with a zero journal")
+		}
+	})
+	t.Run("decode-unknown-member", func(t *testing.T) {
+		got, err := decodeHandoffJournal([]byte(`{"generations":{},"revision":0,"version":2,"extra":true}`))
+		if err != ReasonStateInvalid || !reflect.DeepEqual(got, HandoffJournal{}) {
+			t.Fatal("decode-unknown-member: an unknown member must be refused with a zero journal")
+		}
+	})
+	t.Run("decode-missing-member", func(t *testing.T) {
+		got, err := decodeHandoffJournal([]byte(`{"generations":{},"version":2}`))
+		if err != ReasonStateInvalid || !reflect.DeepEqual(got, HandoffJournal{}) {
+			t.Fatal("decode-missing-member: a missing revision must be refused with a zero journal")
+		}
+	})
+	t.Run("decode-invalid-json", func(t *testing.T) {
+		got, err := decodeHandoffJournal([]byte("not json"))
+		if err != ReasonStateInvalid || !reflect.DeepEqual(got, HandoffJournal{}) {
+			t.Fatal("decode-invalid-json: bytes that are not JSON must be refused with a zero journal")
+		}
+	})
+}
+
+func TestHandoffBridgeVersionProbe(t *testing.T) {
+	// The bytes that version 1 writes, with their other members.
+	version1 := func(revision uint64, generations map[string]HandoffRecord) string {
+		data, err := json.Marshal(HandoffJournal{Version: 1, Revision: revision, Generations: generations})
+		if err != nil {
+			t.Fatal("version 1 journal: the fixture could not be marshaled")
+		}
+		return string(data)
+	}
+	for _, row := range []struct {
+		name, data string
+		want       bool
+	}{
+		{"version-1", `{"version":1}`, true},
+		{"version-1-space", `{"version": 1}`, true},
+		{"version-1-two-spaces", `{"version":  1}`, true},
+		{"version-1-tab", "{\"version\":\t1}", true},
+		{"version-1-newline", "{\"version\":\n1}", true},
+		{"version-1-space-after", `{"version":1 }`, true},
+		{"version-1-newline-after", "{\"version\":1\n}", true},
+		{"version-1-spaces-everywhere", `{ "version" : 1 }`, true},
+		{"version-1-journal-empty", version1(0, map[string]HandoffRecord{}), true},
+		{"version-1-journal-one-row", version1(1, map[string]HandoffRecord{bridgeTestFirst: {State: "staged"}}), true},
+		{"empty-object", `{}`, false},
+		{"version-2", `{"version":2}`, false},
+		{"version-string", `{"version":"1"}`, false},
+		{"version-float", `{"version":1.0}`, false},
+		{"version-exp", `{"version":1e0}`, false},
+		{"version-leading-zero", `{"version":01}`, false},
+		{"missing-version", `{"other":1}`, false},
+		{"top-level-array", `[]`, false},
+		{"duplicate-version", `{"version":1,"version":1}`, false},
+		{"invalid-utf8", "{\"a\":\"\xff\",\"version\":1}", false},
+		{"version-2-journal", `{"generations":{},"revision":0,"version":2}`, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if handoffVersionProbe([]byte(row.data)) != row.want {
+				t.Fatalf("version probe of %s: the answer must be %t", row.name, row.want)
+			}
+		})
+	}
+}
+
+func TestHandoffBridgeDark(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal("package sources are unavailable")
+	}
+	bridgeRead := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		// Files behind any build constraint are parsed too.
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatalf("source parse failed in %s", name)
+		}
+		if name == "handoff_bridge.go" {
+			bridgeRead = true
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			id, ok := node.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			switch id.Name {
+			case "encodeHandoffJournal", "decodeHandoffJournal", "handoffVersionProbe":
+				if name != "handoff_bridge.go" {
+					t.Errorf("%s names the bridge's %s: the slice of the first caller replaces this test", name, id.Name)
+				}
+			case "writeJSONBytesRecord":
+				if name != "handoff.go" && name != "session_state.go" {
+					t.Errorf("%s names the exact-bytes write %s: the slice of the first caller replaces this test", name, id.Name)
+				}
+			case "writeRecordBytes":
+				if name != "session_state.go" {
+					t.Errorf("%s names the session's exact-bytes write %s: the slice of the first caller replaces this test", name, id.Name)
+				}
+			}
+			return true
+		})
+	}
+	if !bridgeRead {
+		t.Fatal("handoff_bridge.go was not among the scanned sources")
+	}
+}
+
+func TestHandoffWriterBytesRefused(t *testing.T) {
+	checks := 0
+	check := func(string) error {
+		checks++
+		return nil
+	}
+	if err := writeJSONBytesRecord(t.TempDir(), "a/b.json", ".handoff-tmp-", []byte("{}"), check); err != ReasonStateIO || checks != 0 {
+		t.Fatal("record write: a name with a directory must be refused before any step")
+	}
+	observed := 0
+	record := func(string) { observed++ }
+	err := (&writerSession{observe: record}).writeRecordBytes(context.Background(), t.TempDir(), "a/b.json", []byte("{}"))
+	if err != ReasonStateIO || observed != 0 {
+		t.Fatal("session write: a refused name must not be observed or published")
+	}
+}
