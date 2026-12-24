@@ -1232,7 +1232,7 @@ func TestIntegrationsTableMarksPreviewRuntimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(append(data, '\n'), golden) {
+	if !bytes.Equal(append(data, '\n'), bytes.ReplaceAll(golden, []byte("\r\n"), []byte("\n"))) {
 		t.Fatal("integrations report JSON changed from the pre-preview golden fixture")
 	}
 

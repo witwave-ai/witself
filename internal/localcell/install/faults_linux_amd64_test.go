@@ -28,6 +28,7 @@ import (
 type rowCheck func(context.Context, pgx.Tx, store.FirstOwner, Request) error
 
 var attachObserver func(func(string) error, rowCheck)
+var attachFirstOwnerCommit func(func())
 
 func instrumentedBinary(t *testing.T) string {
 	t.Helper()
@@ -48,7 +49,7 @@ func instrumentedBinary(t *testing.T) string {
 			body += "\n" + replace + "\n"
 		} else {
 			if strings.Count(body, old) != 1 {
-				t.Fatalf("ambiguous instrumentation site in %s: %s", name, old)
+				t.Fatalf("overlay requires exactly one source match in %s", filepath.Base(name))
 			}
 			body = strings.Replace(body, old, replace, 1)
 		}
@@ -64,6 +65,7 @@ func instrumentedBinary(t *testing.T) string {
  localcell.ObserveInstallation=observe
  trust.ObserveInstallation=observe
  }
+ attachFirstOwnerCommit=func(observe func()){localcell.ObserveFirstOwnerCommit=observe}
  }`)
 	point := func(file, where, event string) {
 		edit(file, where, `if err:=ObserveInstallation("`+event+`");err!=nil{return err};`+where)
@@ -123,6 +125,12 @@ func instrumentedBinary(t *testing.T) string {
  }();err!=nil{`)
 	edit("../files.go", `return c.journal(ctx, operation, step, "done")`, `if err:=c.journal(ctx,operation,step,"done");err!=nil{return err}
  return ObserveInstallation("done "+operation+" "+step)`)
+	// Only the O1 committed mode observes the successful return from Commit.
+	const firstOwnerStep = "type FirstOwnerStep func(context.Context, pgx.Tx) error"
+	edit("../installer_principals.go", firstOwnerStep, firstOwnerStep+"\n\nvar ObserveFirstOwnerCommit func()")
+	edit("../installer_principals.go", "return tx.Commit(ctx)", `if err:=tx.Commit(ctx);err!=nil{return err}
+ if ObserveFirstOwnerCommit!=nil{ObserveFirstOwnerCommit()}
+ return nil`)
 	point("../postgres_unix.go", "pid, err := c.postmaster(context.Background())", "postmaster")
 	point("../lifecycle.go", "m.Installed = true\n\tif options.FirstOwner == nil", "publish_manifest")
 	edit("../lifecycle.go", "result.Manifest, err = readManifest(ctx, c.cfg.Root)", `result.Manifest, err = readManifest(ctx, c.cfg.Root)
@@ -637,6 +645,9 @@ func runInstrumented(t *testing.T) {
 		r.Root += mode
 		cleanupGeneration(t, r.Root)
 		testInstallationBoundary(t, r, mode)
+		return
+	case o1Committed, o1BeforeCommit, o1AfterDone:
+		halfmadeO1Cut(t, input, mode, r)
 		return
 	case "faults", "left", "right":
 	default:
