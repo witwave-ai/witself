@@ -28,8 +28,16 @@ const {isDeepStrictEqual} = require('node:util');
 const workflow = source('.github/workflows/ci.yml');
 const blocks = workflow.split(/^      - name: /m).slice(1)
   .filter(block => block.startsWith('Test Local Cell packages and require complete results\n'));
-assert.equal(blocks.length, 2, 'both Local Cell result-checker CI steps must exist');
-const commands = new Map(blocks.map(block => {
+// The bash step runs in localcell-unix and, copied whole, in macos-arm64-native.
+// The map below holds one step per shell, so count and compare the steps first.
+const inShell = shell => blocks.filter(block => new RegExp(`^        shell:[ \\t]*${shell}$`, 'm').test(block));
+const [bashSteps, pwshSteps] = [inShell('bash'), inShell('pwsh')];
+assert(pwshSteps.length === 1, `exactly one pwsh Local Cell result-checker CI step must exist (found ${pwshSteps.length})`);
+assert(bashSteps.length >= 2, `a bash Local Cell result-checker CI step is missing (found ${bashSteps.length} of 2)`);
+assert(bashSteps.length <= 2, `a bash Local Cell result-checker CI step was added (found ${bashSteps.length}, expected 2)`);
+assert(blocks.length === 3, `exactly three Local Cell result-checker CI steps must exist (found ${blocks.length})`);
+assert(bashSteps[0].trimEnd() === bashSteps[1].trimEnd(), 'the two bash Local Cell result-checker CI steps must be the same text');
+const commands = new Map([bashSteps[0], pwshSteps[0]].map(block => {
   const shells = [...block.matchAll(/^        shell:[ \t]*(.*)$/gm)];
   assert.equal(shells.length, 1, 'each CI step must declare one shell');
   const shell = shells[0][1];

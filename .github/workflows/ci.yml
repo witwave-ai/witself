@@ -84,7 +84,7 @@ jobs:
   go:
     name: go
     if: ${{ always() }}
-    needs: [changes, website, docs, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
+    needs: [changes, website, docs, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, macos-arm64-native, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -296,19 +296,11 @@ jobs:
         shell: pwsh
         run: ./scripts/ci-postgres16-windows.ps1 -Cleanup
 
-  # The same required lifecycle protocol runs natively on each supported Unix row.
+  # The same required lifecycle protocol runs natively on each supported Unix
+  # row. The macos-arm64 platform runs in macos-arm64-native.
   localcell-unix:
     needs: changes
     if: needs.changes.outputs.application == 'true'
-    # A run's two arm64 macOS jobs (this job's macos-arm64 row and the provider
-    # integration's) take turns: GitHub's arm64 macOS pool has handed a run one
-    # runner at a time, and a job that waits in the runner queue for about
-    # fifteen minutes is cancelled unacquired, which fails a required check
-    # with nothing run. A job that waits for its turn in a concurrency group is
-    # not in that queue. Every other row has a group of its own.
-    concurrency:
-      group: ${{ matrix.platform == 'macos-arm64' && format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) || format('localcell-unix-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.platform) }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -317,8 +309,6 @@ jobs:
             runner: ubuntu-24.04
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
-          - platform: macos-arm64
-            runner: macos-15
           - platform: macos-intel
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
@@ -337,6 +327,292 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
+      - name: Build Local Cell packages
+        shell: bash
+        run: go build ./cmd/witself ./cmd/witself-server ./cmd/witself-worker ./internal/localcell/... ./internal/tools/localcellharness/... ./internal/runtimeconfig/...
+      - name: Vet Local Cell packages
+        shell: bash
+        run: go vet ./cmd/witself ./cmd/witself-server ./cmd/witself-worker ./internal/localcell/... ./internal/tools/localcellharness/... ./internal/runtimeconfig/...
+      - name: Test Go JSON result checker
+        shell: bash
+        run: node --test scripts/ci-go-test-json-check.test.mjs
+      # The limit is per package, as in the Windows job. The Intel macOS runner
+      # has taken up to 20 minutes for the Local Cell package.
+      - name: Test Local Cell packages and require complete results
+        shell: bash
+        run: |
+          set +e
+          go test -json ./internal/localcell ./internal/runtimeconfig ./internal/tools/localcellharness -count=1 -timeout=45m | node scripts/ci-go-test-json-check.mjs
+          test_exits=("${PIPESTATUS[@]}")
+          set -e
+          if (( test_exits[0] != 0 || test_exits[1] != 0 )); then exit 1; fi
+      - name: Test Local Checkpoint command and require complete results
+        shell: bash
+        run: |
+          set +e
+          go test -json ./cmd/witself -run '^TestLocalCheckpoint' -count=1 -timeout=10m | node scripts/ci-go-test-json-check.mjs --package github.com/witwave-ai/witself/cmd/witself --require TestLocalCheckpointSelection,TestLocalCheckpointSelection/absent,TestLocalCheckpointSelection/unknown,TestLocalCheckpointSelection/explicit,TestLocalCheckpointArguments,TestLocalCheckpointArguments/relative-root,TestLocalCheckpointArguments/wrong-verb-flag,TestLocalCheckpointArguments/missing-consent,TestLocalCheckpointArguments/exact-id,TestLocalCheckpointOutput,TestLocalCheckpointOutput/raw-error,TestLocalCheckpointOutput/metadata,TestLocalCheckpointOutput/partial-observation,TestLocalCheckpointErrorObservation,TestLocalCheckpointErrorObservation/witness-survives,TestLocalCheckpointErrorObservation/post-busy,TestLocalCheckpointErrorObservation/concurrent-change,TestLocalCheckpointNeverStopsOrRepairs,TestLocalCheckpointNeverStopsOrRepairs/recorder,TestLocalCheckpointNeverStopsOrRepairs/source-contract,TestLocalCheckpointAdapter,TestLocalCheckpointAdapter/disabled-direct,TestLocalCheckpointAdapter/create,TestLocalCheckpointAdapter/inspect,TestLocalCheckpointAdapter/exact-delete,TestLocalCheckpointAdapter/error-after-witness,TestLocalCheckpointAdapter/busy,TestLocalCheckpointAdapter/maintenance,TestLocalCheckpointAdapter/lockless,TestLocalCheckpointAdapter/never-cell-layout,TestLocalCheckpointAdapter/witness,TestLocalCheckpointSignal,TestLocalCheckpointSignal/create,TestLocalCheckpointSignal/delete,TestLocalCheckpointSignal/inspect,TestLocalCheckpointSignal/second-exits,TestLocalCheckpointDispatch,TestLocalCheckpointDispatch/disabled,TestLocalCheckpointDispatch/enabled,TestLocalCheckpointSignal/repair-journal,TestLocalCheckpointJournalHintProjection,TestLocalCheckpointJournalHintProjection/busy,TestLocalCheckpointJournalHintProjection/unowned,TestLocalCheckpointJournalHintProjection/unsafe-id,TestLocalCheckpointJournalHintProjection/duplicate,TestLocalCheckpointJournalHintProjection/read-error,TestLocalCheckpointJournalHintDocument,TestLocalCheckpointJournalHintKeySpellings,TestLocalCheckpointJournalHintDocumentReceipt,TestLocalCheckpointRepairJournal,TestLocalCheckpointRepairJournal/usage,TestLocalCheckpointRepairJournal/recorder,TestLocalCheckpointRepairJournal/binary,TestLocalCheckpointRepairJournal/adapter,TestLocalCheckpointRepairJournal/stdout/read-only,TestLocalCheckpointRepairJournal/stdout/closed-pipe,TestLocalCheckpointRepairJournal/startup/missing-mode,TestLocalCheckpointRepairJournal/startup/missing-confirm,TestLocalCheckpointRepairJournal/startup/consented,TestLocalCheckpointRepairJournal/startup/inspect,TestLocalCheckpointJournalHintUnsafeInstallation,TestLocalCheckpointInspectJournalHintBytes,TestLocalCheckpointInspectJournalHintBytes/unknown-entry,TestLocalCheckpointInspectJournalHintBytes/year-9999,TestLocalCheckpointInspectJournalHintBytes/first/partial,TestLocalCheckpointInspectJournalHintBytes/first/zero,TestLocalCheckpointInspectJournalHintBytes/first/complete,TestLocalCheckpointInspectJournalHintBytes/first/fill,TestLocalCheckpointInspectJournalHintBytes/first/partial-fill,TestLocalCheckpointInspectJournalHintBytes/first/complete-fill,TestLocalCheckpointInspectJournalHintBytes/pending/partial,TestLocalCheckpointInspectJournalHintBytes/pending/zero,TestLocalCheckpointInspectJournalHintBytes/pending/complete,TestLocalCheckpointInspectJournalHintBytes/pending/fill,TestLocalCheckpointInspectJournalHintBytes/pending/partial-fill,TestLocalCheckpointInspectJournalHintBytes/pending/complete-fill,TestLocalCheckpointInspectJournalHintBytes/closed/partial,TestLocalCheckpointInspectJournalHintBytes/closed/zero,TestLocalCheckpointInspectJournalHintBytes/closed/complete,TestLocalCheckpointInspectJournalHintBytes/closed/fill,TestLocalCheckpointInspectJournalHintBytes/closed/partial-fill,TestLocalCheckpointInspectJournalHintBytes/closed/complete-fill,TestLocalCheckpointInspectJournalHintBytes/absent,TestLocalCheckpointInspectJournalHintBytes/empty,TestLocalCheckpointInspectJournalHintBytes/closed-checkpoint,TestLocalCheckpointInspectJournalHintBytes/pending-checkpoint,TestLocalCheckpointInspectJournalHintBytes/pending-stop,TestLocalCheckpointInspectJournalHintBytes/closed-stop,TestLocalCheckpointInspectJournalHintBytes/after-stop,TestLocalCheckpointInspectJournalHintBytes/delete-remove,TestLocalCheckpointInspectJournalHintBytes/delete-close,TestLocalCheckpointInspectJournalHintBytes/scalar,TestLocalCheckpointInspectJournalHintBytes/unrelated,TestLocalCheckpointInspectJournalHintBytes/foreign-header,TestLocalCheckpointInspectJournalHintBytes/foreign-pending,TestLocalCheckpointInspectJournalHintBytes/wrong-operation,TestLocalCheckpointInspectJournalHintBytes/revert-stop,TestLocalCheckpointInspectJournalHintBytes/second-begin,TestLocalCheckpointInspectJournalHintBytes/long-partial,TestLocalCheckpointInspectJournalHintBytes/long-complete,TestLocalCheckpointInspectJournalHintBytes/bad-line,TestLocalCheckpointInspectJournalHintBytes/unknown,TestLocalCheckpointInspectJournalHintBytes/damaged-fill,TestLocalCheckpointInspectJournalHintBytes/two-values,TestLocalCheckpointInspectJournalHintBytes/whitespace,TestLocalCheckpointInspectJournalHintBytes/at-limit,TestLocalCheckpointInspectJournalHintBytes/over-limit,TestLocalCheckpointInspectJournalHintUse,TestLocalCheckpointInspectJournalHintUse/unchanged,TestLocalCheckpointInspectJournalHintUse/locked,TestLocalCheckpointInspectJournalHintUse/fence,TestLocalCheckpointInspectJournalHintUse/settled,TestLocalCheckpointInspectJournalHintUse/absent,TestLocalCheckpointInspectJournalHintUse/foreign,TestLocalCheckpointInspectJournalHintUse/corrupt
+          test_exits=("${PIPESTATUS[@]}")
+          set -e
+          if (( test_exits[0] != 0 || test_exits[1] != 0 )); then exit 1; fi
+      - name: Provision pinned PostgreSQL sixteen
+        shell: bash
+        run: bash scripts/ci-postgres16-unix.sh '${{ matrix.platform }}'
+      - name: Prove native PostgreSQL sixteen lifecycle
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}/lc-pg16/testtmp
+        run: |
+          proof_json="$RUNNER_TEMP/lc-pg16/proof.json"
+          go_exit=0
+          go test -json ./internal/localcell -run '^TestRealLifecycle$' -count=1 -timeout=15m > "$proof_json" 2>&1 || go_exit=$?
+          parser_exit=0
+          node scripts/ci-go-test-json-check.mjs --input "$proof_json" --diagnose --require TestRealLifecycle,TestRealLifecycle/InstallStartRestartRemove,TestRealLifecycle/TwoCellsAreIndependent,TestRealLifecycle/InterruptedStartRepair,TestRealLifecycle/WaitsForReadiness,TestRealLifecycle/InstallerPrincipals,TestRealLifecycle/RetainedReinstall,TestRealLifecycle/Checkpoint,TestRealLifecycle/CheckpointCommand || parser_exit=$?
+          if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi
+      - name: Prove native service restart or record adapter capability
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}/lc-pg16/testtmp
+        run: |
+          proof_json="$RUNNER_TEMP/lc-pg16/service-proof.json"
+          go_exit=0
+          go test -json ./internal/localcell -run '^TestNativeServiceLifecycle$' -count=1 -timeout=15m > "$proof_json" 2>&1 || go_exit=$?
+          parser_exit=0
+          node scripts/ci-go-test-json-check.mjs --input "$proof_json" --diagnose --require TestNativeServiceLifecycle || parser_exit=$?
+          if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi
+      - name: Clean PostgreSQL proof tree
+        if: always()
+        shell: bash
+        run: bash scripts/ci-postgres16-unix.sh --cleanup
+
+  # All arm64 macOS work of a run, on one runner: every step of the provider
+  # integration contract, then every step of the Unix Local Cell job, as whole
+  # copies that scripts/ci-product-workflow.test.mjs holds equal to their sources.
+  # GitHub's arm64 macOS pool has handed a run one runner at a time, and a job that
+  # waits in the runner queue for about fifteen minutes is cancelled unacquired,
+  # which fails a required check with nothing run; so a run asks for one runner.
+  # The provider steps go first: the PostgreSQL step exports a variable to every
+  # step after it, and the proof cleanup removes the directory that it names.
+  macos-arm64-native:
+    name: macos-arm64-native
+    needs: changes
+    if: needs.changes.outputs.application == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            target: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Record native target
+        run: go env GOOS GOARCH
+
+      - name: Component-set bootstrap parity and remote-only archive boundary
+        env:
+          WITSELF_TEST_REQUIRE_OPENSSL: "1"
+          WITSELF_TEST_REQUIRE_BOOTSTRAP_PARITY: "1"
+        run: go test ./internal/localcell/trust/... -count=1
+
+      - name: Native private generation owner proof
+        id: trust_native_proof
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 40
+        run: |
+          go run ./tools/trust-native-proof --output (Join-Path $env:RUNNER_TEMP "trust-native-proof-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.json")
+          exit $LASTEXITCODE
+
+      - name: Upload native private generation proof receipt
+        if: ${{ always() && runner.os == 'Windows' && steps.trust_native_proof.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trust-native-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trust-native-proof-${{ github.run_id }}-${{ github.run_attempt }}.json
+          if-no-files-found: error
+
+      - name: Build native Witself client
+        shell: bash
+        run: |
+          executable_suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then executable_suffix=".exe"; fi
+          go build -o "$RUNNER_TEMP/witself-native-smoke$executable_suffix" ./cmd/witself
+
+      - name: Install GoReleaser for exact client artifact gate
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.17.0
+          install-only: true
+
+      - name: Derive CLI-only smoke config from release config
+        shell: bash
+        run: >-
+          scripts/render-goreleaser-witself-smoke-config.sh
+          "$RUNNER_TEMP/goreleaser-witself-smoke.yaml"
+          .goreleaser.yaml
+
+      - name: Build exact GoReleaser Unix archive and checksums
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          goreleaser release \
+            --config "$RUNNER_TEMP/goreleaser-witself-smoke.yaml" \
+            --snapshot \
+            --clean \
+            --skip=before,sign,sbom,docker \
+            --parallelism 1 \
+            --timeout 30m
+
+      - name: Build exact GoReleaser Windows archive
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $config = Join-Path $env:RUNNER_TEMP 'goreleaser-witself-smoke.yaml'
+          & goreleaser release --config $config --snapshot --clean '--skip=before,sign,sbom,docker' --parallelism 1 --timeout 30m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Universal installer artifact smoke
+        if: runner.os != 'Windows'
+        env:
+          WITSELF_INSTALL_SMOKE_GORELEASER_DIST: ${{ github.workspace }}/dist
+          WITSELF_INSTALL_SMOKE_OUTPUT: ${{ runner.temp }}/witself-installed
+        run: bash scripts/test-install-unix.sh
+
+      - name: Windows binary installer smoke
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: >-
+          .\scripts\test-install-windows.ps1
+          -GoReleaserDist .\dist
+          -InstalledBinaryOutput "$env:RUNNER_TEMP\witself-installed.exe"
+
+      - name: PowerShell static analysis
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\scripts\test-powershell-static-analysis.ps1
+
+      - name: Native platform safety primitives
+        run: >-
+          go test
+          ./internal/local
+          ./internal/memorycurator
+          ./internal/dashboard
+          ./internal/transcriptcapture
+          -run '^(TestLocalLockFile|TestAutoLockPlatform|TestAutoLockIdentity|TestRegistryClaimLock|TestPIDRunning|TestCapturePlatform|TestReplaceFileAtomic)'
+          -count=1
+
+      - name: Native signup journal and recovery
+        if: runner.os == 'Windows'
+        run: >-
+          go test -json ./internal/local ./cmd/witself
+          -run '^(TestWindowsAccountProvisionJournalSyncBoundary|TestAccountProvisionJournalLifecycle|TestAccountProvisionBeginResyncsAmbiguousPromotionBeforeReturningCandidate|TestAccountCreateResumesAmbiguousProvisionWithSameID|TestAccountCreateSuccessfulSuccessorSavesCredentialAndRecoversOffline|TestAccountCreatePendingReconsentRequiresDurabilityBeforeRemoteRegistration|TestAccountProvisionWindowsPrivateCreationBeforeWrite|TestAccountProvisionWindowsPrivateDescriptorPolicy|TestAccountProvisionWindowsPrivateHandleRejectsUnsafeACLWithoutRepair|TestAccountProvisionWindowsPrivateCreationPreservesExistingObjects|TestAccountProvisionWindowsPrivateHandleIdentityFences|TestAccountProvisionWindowsPrivateHandleRejectsReparsePath|TestWindowsAccountProvisionMissingParentRefusesWithoutMutation|TestWindowsAccountProvisionReparseParentRefusesWithoutMutation|TestWindowsAccountProvisionUnsafeExistingHomeIsNotRepaired|TestWindowsAccountProvisionFixedAnchorDurabilityReplay|TestWindowsAccountProvisionExistingLockReestablishesPublication|TestWindowsAccountProvisionTemporaryDeletionBindsIdentity|TestWindowsAccountProvisionRetainedAncestorsBlockReplacement|TestWindowsAccountProvisionAvailabilityRejectsUnsafeConfigWithoutRepair|TestWindowsAccountProvisionTemporaryCreationIsPrivateBeforeWrite)$'
+          -count=1
+
+      - name: Native agent terminal and web console lifecycle
+        run: >-
+          go test ./cmd/witself ./internal/agenttui ./internal/dashboard
+          -run '^(TestTUIConsole|TestAgentTUI|TestConsole|TestRegistryInstance|TestReleaseRegistryInstance|TestClaimManagedRegistryEntry)'
+          -count=1 -timeout=5m
+
+      - name: Managed instruction platform primitives
+        run: >-
+          go test ./cmd/witself
+          -run '^(TestManagedInstructionExchangePrimitive|TestManagedInstructionNoReplacePrimitive|TestManagedInstructionDerivedTempPatterns|TestWindowsManagedInstruction|TestWindowsIntegrationTransactionSyncPrimitives)'
+          -count=1
+
+      - name: Codex Windows hook contract
+        run: >-
+          go test ./internal/transcriptcapture
+          -run '^TestCodexHooksWindows'
+          -count=1
+
+      - name: Run provider contracts and retain sanitized outcomes
+        shell: bash
+        env:
+          PROVIDER_TARGET: ${{ matrix.target }}
+        run: |
+          executable_suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then executable_suffix=".exe"; fi
+          reporter="$RUNNER_TEMP/provider-contract-evidence$executable_suffix"
+          go build -o "$reporter" ./tools/provider-contract-evidence
+          release_tag=""
+          "$reporter" run \
+            --output "$RUNNER_TEMP/provider-contract-$PROVIDER_TARGET.json" \
+            --target "$PROVIDER_TARGET" \
+            --expected-commit "$GITHUB_SHA" \
+            --repository "$GITHUB_REPOSITORY" --workflow ci \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --source-ref "$GITHUB_REF" --release-tag "$release_tag" \
+            --binary "$RUNNER_TEMP/witself-installed$executable_suffix" --dist dist
+
+      - name: Upload sanitized provider cell
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: provider-contract-cell-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/provider-contract-${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 90
+
+      # Local Cell tests below walk the workspace and read every non-test Go file,
+      # and one walk reads assembly files too. The provider steps leave ./dist
+      # there, so refuse an untracked path, ignored ones included, that is a link
+      # or that such a walk would open. This repository tracks regular files only,
+      # so also refuse a tracked path that is a directory, a link or any other
+      # kind. A list of tracked names that is cut off or has an empty name is
+      # refused too. This reads names and file kinds only and writes nothing.
+      - name: Refuse untracked links and source before the Local Cell steps
+        shell: bash
+        run: |
+          node - <<'JS'
+          const {spawnSync} = require('node:child_process');
+          const {readdirSync} = require('node:fs');
+          function refusal() {
+            const git = spawnSync('git', ['--no-optional-locks', 'ls-files', '-z'], {maxBuffer: 2 ** 26});
+            if (git.error || git.status !== 0 || git.stderr.length > 0) return 'cannot list the tracked files';
+            // latin1 keeps every byte of a name, so names compare exactly.
+            const records = git.stdout.toString('latin1').split('\0');
+            if (records.pop() !== '' || records.includes('')) return 'cannot list the tracked files';
+            const tracked = new Set(records);
+            const directories = [''];
+            for (const directory of directories) {
+              const at = Buffer.from('./' + directory, 'latin1');
+              for (const entry of readdirSync(at, {withFileTypes: true, encoding: 'buffer'})) {
+                const path = directory + entry.name.toString('latin1');
+                if (path === '.git') continue;
+                if (tracked.has(path)) {
+                  if (entry.isFile()) continue;
+                  return 'a tracked path is not a regular file';
+                }
+                if (entry.isSymbolicLink()) return 'an untracked path is a symbolic link';
+                if (entry.isDirectory()) directories.push(path + '/');
+                else if (/\.s$|(?<!_test)\.go$/.test(path)) return 'an untracked path is Go or assembly source';
+              }
+            }
+          }
+          let reason;
+          try { reason = refusal(); } catch { reason = 'cannot read the whole workspace'; }
+          if (reason) process.exitCode = 1;
+          console.log('workspace guard: ' + (reason ? 'FAIL: ' + reason : 'PASS'));
+          JS
+
       - name: Build Local Cell packages
         shell: bash
         run: go build ./cmd/witself ./cmd/witself-server ./cmd/witself-worker ./internal/localcell/... ./internal/tools/localcellharness/... ./internal/runtimeconfig/...
@@ -1124,15 +1400,11 @@ jobs:
   # they need no vendor account and never touch a developer's real profile.
   # Retained fixture evidence does not establish real-client/model acceptance;
   # those separate gates are documented in provider-integration-certification.
+  # The macos-arm64 cell runs in macos-arm64-native.
   provider-integration-contract:
     name: provider integration / ${{ matrix.target }}
     needs: changes
     if: needs.changes.outputs.application == 'true'
-    # The macos-arm64 row takes turns with the Local Cell job's arm64 row (see
-    # localcell-unix); every other row has a group of its own.
-    concurrency:
-      group: ${{ matrix.target == 'macos-arm64' && format('macos-arm64-{0}-{1}', github.run_id, github.run_attempt) || format('provider-integration-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.target) }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -1143,8 +1415,6 @@ jobs:
             runner: ubuntu-24.04-arm
           - target: macos-intel
             runner: macos-15-intel
-          - target: macos-arm64
-            runner: macos-15
           - target: windows-x64
             runner: windows-latest
     runs-on: ${{ matrix.runner }}
@@ -1309,7 +1579,7 @@ jobs:
           retention-days: 90
 
   provider-contract-evidence:
-    needs: [changes, provider-integration-contract]
+    needs: [changes, provider-integration-contract, macos-arm64-native]
     if: always() && needs.changes.outputs.application == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -1319,6 +1589,11 @@ jobs:
         env:
           NATIVE_RESULT: ${{ needs.provider-integration-contract.result }}
         run: test "$NATIVE_RESULT" = success
+
+      - name: Require the macOS arm64 provider job
+        env:
+          MACOS_ARM64_RESULT: ${{ needs.macos-arm64-native.result }}
+        run: test "$MACOS_ARM64_RESULT" = success
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0

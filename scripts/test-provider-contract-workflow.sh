@@ -89,9 +89,11 @@ def native_proof_fixtures(source):
         (upload, upload.replace("uses: actions/upload-artifact@", "uses: actions/download-artifact@")),
         (upload, upload.replace("with:", "continue-on-error: true\n        with:")),
     ]
+    # CI's combined macOS job copies both steps, so edit them in their source job.
+    require(source.count(native) == 1, "unique native proof fixture job")
     for old, replacement in fixtures:
-        require(source.count(old) == 1, "unique native proof fixture anchor")
-        mutated = source.replace(old, replacement, 1)
+        require(native.count(old) == 1, "unique native proof fixture anchor")
+        mutated = source.replace(native, native.replace(old, replacement, 1), 1)
         for variant in (mutated, mutated.replace("\n", "\r\n")):
             try:
                 check(variant, "ci")
@@ -99,6 +101,21 @@ def native_proof_fixtures(source):
                 continue
             raise AssertionError("native proof negative fixture survived")
     return len(fixtures) * 2
+
+
+def check_macos_arm64(text, aggregate):
+    combined = job(text, "macos-arm64-native")
+    require("    strategy:\n      fail-fast: false\n      matrix:\n        include:\n"
+            "          - platform: macos-arm64\n            target: macos-arm64\n            runner: macos-15\n"
+            "    runs-on: ${{ matrix.runner }}\n" in combined, "exact macOS arm64 native matrix")
+    every, macos = "Require every native provider job", "Require the macOS arm64 provider job"
+    result = step(aggregate, macos)
+    require([line.strip() for line in result.splitlines() if line.strip()] == [
+                "env:", "MACOS_ARM64_RESULT: ${{ needs.macos-arm64-native.result }}",
+                'run: test "$MACOS_ARM64_RESULT" = success',
+            ], "macOS arm64 failure cannot be hidden")
+    require(re.findall(r"^      - (.+)$", aggregate, re.M)[:2] == ["name: " + every, "name: " + macos],
+            "both native results are required before any evidence is read")
 
 
 def check(text, workflow):
@@ -109,10 +126,14 @@ def check(text, workflow):
     native = job(text, native_id)
     aggregate = job(text, "provider-contract-evidence")
     require("fail-fast: false" in native, "all native outcomes run")
-    require(re.findall(r"- target: ([\w-]+)\n\s+runner: ([\w.-]+)", native) == [
+    rows = [
         ("linux-x64", "ubuntu-24.04"), ("linux-arm64", "ubuntu-24.04-arm"),
         ("macos-intel", "macos-15-intel"), ("macos-arm64", "macos-15"),
-        ("windows-x64", "windows-latest")], "exact native matrix")
+        ("windows-x64", "windows-latest")]
+    if workflow == "ci":
+        # CI runs this cell in macos-arm64-native, checked below.
+        rows.remove(("macos-arm64", "macos-15"))
+    require(re.findall(r"- target: ([\w-]+)\n\s+runner: ([\w.-]+)", native) == rows, "exact native matrix")
     for name in ("Universal installer artifact smoke", "Windows binary installer smoke",
                  "PowerShell static analysis", "Native platform safety primitives",
                  "Managed instruction platform primitives", "Codex Windows hook contract"):
@@ -170,9 +191,10 @@ def check(text, workflow):
         require(re.findall(r"^    needs: (.+)$", native, re.M) == ["changes"] and
                 re.findall(r"^    if: (.+)$", native, re.M) == ["needs.changes.outputs.application == 'true'"],
                 "native provider jobs use only the positive application scope")
-        require(re.findall(r"^    needs: (.+)$", aggregate, re.M) == [f"[changes, {native_id}]"] and
+        require(re.findall(r"^    needs: (.+)$", aggregate, re.M) == [f"[changes, {native_id}, macos-arm64-native]"] and
                 re.findall(r"^    if: (.+)$", aggregate, re.M) == ["always() && needs.changes.outputs.application == 'true'"],
                 "application aggregate observes every native outcome")
+        check_macos_arm64(text, aggregate)
     else:
         require(f"needs: [{native_id}]" in aggregate and "if: always()" in aggregate,
                 "aggregate observes every native outcome")
@@ -220,7 +242,7 @@ def check(text, workflow):
     if workflow == "ci":
         gate = job(text, "go")
         require(re.findall(r"^    needs: (.+)$", gate, re.M) == [
-                    "[changes, website, docs, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]"] and
+                    "[changes, website, docs, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, macos-arm64-native, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]"] and
                 re.findall(r"^    if: (.+)$", gate, re.M) == ["${{ always() }}"] and
                 "NEEDS_JSON: ${{ toJSON(needs) }}" in gate and
                 "run: node scripts/ci-product-gate.mjs" in gate,
@@ -296,7 +318,7 @@ try:
             scope_canaries = [
                 ("native scope bypass", "    if: needs.changes.outputs.application == 'true'", "    if: always()"),
                 ("aggregate outcome bypass", "    if: always() && needs.changes.outputs.application == 'true'", "    if: success() && needs.changes.outputs.application == 'true'"),
-                ("aggregate lost scope dependency", "    needs: [changes, provider-integration-contract]", "    needs: [provider-integration-contract]"),
+                ("aggregate lost scope dependency", "    needs: [changes, provider-integration-contract, macos-arm64-native]", "    needs: [provider-integration-contract, macos-arm64-native]"),
             ]
             begin = source.index("  provider-integration-")
             prefix, suffix = source[:begin], source[begin:]
@@ -308,6 +330,50 @@ try:
                     count += 1
                     continue
                 raise AssertionError("accepted scope canary: " + name)
+            # The combined macOS job. Each canary names its job, so that a copied
+            # step cannot be the target, and the reason that must reject it.
+            evidence, combined = "provider-contract-evidence", "macos-arm64-native"
+            hidden = "macOS arm64 failure cannot be hidden"
+            required = 'run: test "$MACOS_ARM64_RESULT" = success'
+            requirement = "      - name: Require the macOS arm64 provider job\n" + step(
+                job(source, evidence), "Require the macOS arm64 provider job")
+            job_canaries = [
+                ("aggregate lost macOS arm64 dependency", evidence, ", macos-arm64-native]", "]",
+                 "application aggregate observes every native outcome"),
+                ("go lost macOS arm64 dependency", "go", " macos-arm64-native,", "", "required go check enforces aggregate"),
+                ("macOS arm64 requirement removed", evidence, requirement, "",
+                 "missing step Require the macOS arm64 provider job"),
+                ("macOS arm64 requirement accepts a skip", evidence, required,
+                 'run: test "$MACOS_ARM64_RESULT" != failure', hidden),
+                ("macOS arm64 requirement skipped", evidence, required, "if: false\n        " + required, hidden),
+                ("macOS arm64 requirement ignores its failure", evidence, required,
+                 "continue-on-error: true\n        " + required, hidden),
+                ("macOS arm64 requirement reads another job", evidence, "needs.macos-arm64-native.result",
+                 "needs.provider-integration-contract.result", hidden),
+                ("another step runs before the macOS arm64 requirement", evidence, requirement,
+                 "      - uses: ./early\n" + requirement, "both native results are required before any evidence is read"),
+                ("macOS arm64 cell on the Intel runner", combined, "runner: macos-15\n", "runner: macos-15-intel\n",
+                 "exact macOS arm64 native matrix"),
+                ("macOS arm64 cell under another target", combined, "target: macos-arm64\n", "target: macos-intel\n",
+                 "exact macOS arm64 native matrix"),
+                ("second row in the macOS arm64 job", combined, "            runner: macos-15\n",
+                 "            runner: macos-15\n          - platform: macos-intel\n            target: macos-intel\n"
+                 "            runner: macos-15-intel\n", "exact macOS arm64 native matrix"),
+                ("macOS arm64 row back in the provider job", "provider-integration-contract",
+                 "            runner: macos-15-intel\n", "            runner: macos-15-intel\n"
+                 "          - target: macos-arm64\n            runner: macos-15\n", "exact native matrix"),
+            ]
+            for name, job_id, before, after, reason in job_canaries:
+                section = job(source, job_id)
+                require(source.count(section) == 1 and section.count(before) == 1 and before != after,
+                        "job canary has one target: " + name)
+                try:
+                    check(source.replace(section, section.replace(before, after, 1), 1), workflow)
+                except AssertionError as error:
+                    require(str(error) == reason, f"job canary {name} rejected for another reason: {error}")
+                    count += 1
+                    continue
+                raise AssertionError("accepted job canary: " + name)
     config = (root / ".goreleaser.yaml").read_text()
     conditional = "glob: '{{ if not .IsSnapshot }}evidence/provider-contract-release/provider-contract-evidence.json{{ end }}'"
     for section in ("checksum", "release"):
