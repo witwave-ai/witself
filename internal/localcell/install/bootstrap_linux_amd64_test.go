@@ -2,6 +2,7 @@ package install
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -275,7 +276,7 @@ func segmentLabel(segments []bootstrapSegment) string {
 	return strings.Join(ids, " ")
 }
 
-func testSuspendedBootstrap(t *testing.T, r Request) {
+func testSuspendedBootstrap(t *testing.T, r Request, install func(context.Context, Request) (Result, error)) {
 	var leader, child int
 	var custody bootstrapCustody
 	var refusal error
@@ -312,6 +313,7 @@ func testSuspendedBootstrap(t *testing.T, r Request) {
 					if group, err := syscall.Getpgid(child); err != nil || group != leader {
 						t.Fatal("bootstrap outside initdb group")
 					}
+					proofBootstrap(t, r.Root, leader, child)
 					// A refusal returns to Install, which still ends the group at
 					// its own deadline. The test fails after that.
 					var before bootstrapProcess
@@ -338,12 +340,13 @@ func testSuspendedBootstrap(t *testing.T, r Request) {
 		}
 		return nil
 	}, checkOwnerRows)
-	result, err := Install(t.Context(), r)
+	returned := proofAttempt(t, r.Root)
+	result, err := install(t.Context(), r)
+	returned()
 	if child == 0 {
 		t.Fatal("bootstrap was not suspended")
 	}
 	if !errors.Is(syscall.Kill(-leader, 0), syscall.ESRCH) {
-		_ = syscall.Kill(-leader, syscall.SIGKILL)
 		t.Fatal("installation returned with an initdb group member")
 	}
 	removeMust(t, refusal)
@@ -358,14 +361,20 @@ func testSuspendedBootstrap(t *testing.T, r Request) {
 	if err != nil || s.State != "unfinished" {
 		t.Fatal("bootstrap deadline lost unfinished installation")
 	}
+	returned = proofAttempt(t, r.Root)
 	removeGone(t, RemoveRequest{Root: r.Root, InstallationID: s.InstallationID}, "")
+	returned()
+	returned = proofAttempt(t, r.Root)
 	next, err := Install(t.Context(), r)
+	returned()
 	removeMust(t, err)
 	s, err = Status(t.Context(), r.Root)
 	if err != nil || s.State != "stopped" || s.InstallationID != next.InstallationID {
 		t.Fatal("new installation did not complete")
 	}
+	returned = proofAttempt(t, r.Root)
 	removeGone(t, RemoveRequest{Root: r.Root, InstallationID: s.InstallationID}, s.AccountID)
+	returned()
 }
 
 const bootstrapUnreadable = "unreadable"

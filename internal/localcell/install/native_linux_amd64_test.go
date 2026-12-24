@@ -185,7 +185,9 @@ func TestManagedInstall(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		_ = cell.Stop(ctx)
+		if err := cell.Stop(ctx); err != nil {
+			t.Errorf("cannot stop the installed cell: %v", err)
+		}
 	})
 	state, err := cell.Inspect(t.Context())
 	if err != nil || state.Manifest == nil || !state.Manifest.Installed || state.Manifest.InstallationID != got.InstallationID || state.Interrupted != nil {
@@ -213,7 +215,7 @@ func TestManagedInstall(t *testing.T) {
 	noLeaks(t, physical, got)
 	r.Root = physical
 	ordinaryInstall(t, cfg)
-	nativeProof(t, r, cfg)
+	nativeProof(t, r)
 }
 
 func ordinaryInstall(t *testing.T, cfg localcell.Config) {
