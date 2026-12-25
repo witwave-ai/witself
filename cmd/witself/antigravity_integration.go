@@ -150,7 +150,7 @@ func preflightAntigravityInstall(cfg transcriptcapture.Config, previous *transcr
 	}
 	if previous == nil {
 		if _, err := os.Lstat(cfg.RuntimePluginPath); err == nil {
-			return errors.New("antigravity managed plugin path exists without a Witself integration record; refusing to claim or replace it")
+			return fmt.Errorf("antigravity plugin %s exists without a Witself integration record; refusing to claim or replace it; if you do not need it, run `agy plugin uninstall %s` and try again", cfg.RuntimePluginPath, filepath.Base(cfg.RuntimePluginPath))
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("inspect Antigravity managed plugin path: %w", err)
 		}
@@ -783,7 +783,7 @@ func validateAntigravityInstalledArtifacts(cfg transcriptcapture.Config) error {
 		if antigravityBundlePathState(cfg.RuntimePluginPath, bundle) == antigravityPathMissing {
 			return incompleteIntegrationTopology(fmt.Errorf("antigravity Witself plugin %s is missing; run `witself install antigravity` again to put it back", cfg.RuntimePluginPath))
 		}
-		return fmt.Errorf("antigravity Witself plugin no longer matches the installed binding: %w", err)
+		return fmt.Errorf("antigravity Witself plugin no longer matches the installed binding: %w; undo that change, or remove the plugin with `agy plugin uninstall %s`, and try again", err, filepath.Base(cfg.RuntimePluginPath))
 	}
 	if err := verifyAntigravitySharedMCPState(cfg); err != nil {
 		return err

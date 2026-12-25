@@ -1169,8 +1169,13 @@ func runCopilotCLICommand(runtimeCLI, configRoot string, timeout time.Duration, 
 		return nil, fmt.Errorf("GitHub Copilot CLI timed out after %s: %w", timeout, ctx.Err())
 	}
 	if err != nil {
+		// Copilot explains a failure on stderr. Its stdout can hold the list with
+		// the environment values of the user's other servers.
 		reason, _ := warnings.snapshot()
-		message := strings.TrimSpace(strings.TrimSpace(string(reason)) + "\n" + strings.TrimSpace(string(raw)))
+		message := strings.TrimSpace(string(reason))
+		if message == "" {
+			message = strings.TrimSpace(string(raw))
+		}
 		if message == "" {
 			message = err.Error()
 		}

@@ -29,8 +29,15 @@ const (
 	// stores besides or instead of its own. No version does that today; a later
 	// one could store more, and another program can write at the same moment.
 	addedFieldsEnv = "WITSELF_FAKE_PROVIDER_ADDED_FIELDS"
-	workspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
-	cwdArtifactEnv = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
+	// gatewayEnv says that OpenClaw's gateway is running. It writes the config, and
+	// a command prints less of a refusal.
+	gatewayEnv = "WITSELF_FAKE_PROVIDER_GATEWAY"
+	// editedCommandEnv is the command that a user gives Witself's OpenClaw entry
+	// right after OpenClaw refused a write ("refusal:<command>") or removed a part
+	// of the entry ("part:<command>").
+	editedCommandEnv = "WITSELF_FAKE_PROVIDER_EDITED_COMMAND"
+	workspaceEnv     = "WITSELF_FAKE_PROVIDER_WORKSPACE"
+	cwdArtifactEnv   = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
 )
 
 type invocation struct {
@@ -208,7 +215,10 @@ func runOpenClaw(args []string) error {
 			return fmt.Errorf("Config path not found: %s", args[2])
 		}
 		delete(target, path[len(path)-1])
-		return writeOpenClawState(state)
+		return writeOpenClawPart(state)
+	case equalArgs(args, "config", "set", "mcp.servers.witself.args", "[]", "--strict-json"):
+		server["args"] = []string{}
+		return writeOpenClawPart(state)
 	case len(args) >= 3 && args[0] == "mcp" && args[1] == "add" && args[2] == "witself":
 		if _, exists := state["witself"]; exists {
 			return errors.New("witself already exists")
@@ -293,6 +303,26 @@ func openClawAtLeast(version string, minimum ...int) bool {
 	return true
 }
 
+func writeOpenClawPart(state map[string]any) error {
+	if err := writeOpenClawState(state); err != nil {
+		return err
+	}
+	return editOpenClawEntry("part")
+}
+
+func editOpenClawEntry(moment string) error {
+	command, ok := strings.CutPrefix(os.Getenv(editedCommandEnv), moment+":")
+	if !ok {
+		return nil
+	}
+	state, err := readRawState()
+	if err != nil {
+		return err
+	}
+	state["witself"].(map[string]any)["command"] = command
+	return writeRawState(state)
+}
+
 // writeOpenClawState saves the servers unless the config shrinks by over half.
 // Every version refuses that for a config of 512 bytes or more. The rest of the
 // config has 1406 bytes, as after OpenClaw's own setup, or what a test says.
@@ -325,6 +355,12 @@ func writeOpenClawState(state map[string]any) error {
 		return err
 	}
 	if before >= 512 && after*2 < before {
+		if err := editOpenClawEntry("refusal"); err != nil {
+			return err
+		}
+		if os.Getenv(gatewayEnv) != "" {
+			return errors.New("Gateway owning ~/.openclaw on local port 18999 could not complete config.patch for MCP configuration: Error: OpenClaw blocked this config update because it looked like it could overwrite or remove existing settings. Your current config was left unchanged. Correct the proposed update so it preserves existing settings, then retry.")
+		}
 		return fmt.Errorf("Config write rejected: ~/.openclaw/openclaw.json (size-drop:%d->%d). Rejected payload saved to ~/.openclaw/openclaw.json.rejected.2026-12-25T12-43-38-681Z.\n[openclaw] The CLI command failed.", before, after)
 	}
 	return writeRawState(state)

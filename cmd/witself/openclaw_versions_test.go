@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -80,6 +79,13 @@ func TestOpenClawAcceptsOnlyTheRealEntryForms(t *testing.T) {
 // Newer OpenClaw versions hide every environment value. An entry with another
 // value looks the same in the list, and is still refused.
 func TestOpenClawHiddenValuesAreProvenNotAssumed(t *testing.T) {
+	for _, rest := range []string{"153", "493", "1406"} {
+		t.Run(rest, func(t *testing.T) { testOpenClawHiddenValuesAreProvenNotAssumed(t, rest) })
+	}
+}
+
+func testOpenClawHiddenValuesAreProvenNotAssumed(t *testing.T, rest string) {
+	t.Setenv(fakeProviderConfigBytesEnv, rest)
 	fixture, _ := installOpenClawVersionFixture(t, "2026.12.20")
 	if status := integrationVerification(t, transcriptcapture.RuntimeOpenClaw); status.State != integrationVerificationHealthy {
 		t.Fatalf("verification = %#v", status)
@@ -91,21 +97,43 @@ func TestOpenClawHiddenValuesAreProvenNotAssumed(t *testing.T) {
 	if status := integrationVerification(t, transcriptcapture.RuntimeOpenClaw); status.State != integrationVerificationDrifted || !strings.Contains(status.Message, advice) {
 		t.Fatalf("verification of a changed entry = %#v", status)
 	}
+	message := ""
 	for command, run := range map[string]func() int{
 		"install":   func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeOpenClaw)) },
 		"uninstall": func() int { return uninstallCmd([]string{"openclaw"}) },
 	} {
-		if code, output := captureCommandError(t, run); code != 1 || !strings.Contains(output, advice) {
+		code, output := captureCommandError(t, run)
+		if code != 1 || !strings.Contains(output, advice) {
 			t.Fatalf("%s code = %d: %s", command, code, output)
 		}
+		message = output
 	}
 	if after, err := os.ReadFile(fixture.provider.StatePath); err != nil || !bytes.Equal(after, before) {
 		t.Fatalf("changed entry was touched: %s, %v", after, err)
 	}
 	// The advice works.
-	fixture.provider.runProvider(t, "mcp", "unset", "witself")
+	followOpenClawAdvice(t, fixture, message)
 	if code := uninstallCmd([]string{"openclaw"}); code != 0 {
 		t.Fatalf("uninstall code after the advice = %d", code)
+	}
+	// So does the advice for an entry without a record.
+	if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeOpenClaw)); code != 0 {
+		t.Fatalf("install code = %d", code)
+	}
+	path, err := transcriptcapture.ConfigPath(transcriptcapture.RuntimeOpenClaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	code, output := captureCommandError(t, func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeOpenClaw)) })
+	if code != 1 || !strings.Contains(output, "without a Witself integration record") {
+		t.Fatalf("install without a record code = %d: %s", code, output)
+	}
+	followOpenClawAdvice(t, fixture, output)
+	if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeOpenClaw)); code != 0 {
+		t.Fatalf("install code after the advice = %d", code)
 	}
 }
 
@@ -137,25 +165,33 @@ func TestOpenClawConnectionSurvivesAnOpenClawUpdate(t *testing.T) {
 }
 
 // OpenClaw that was installed but never set up has a config of 153 to 493 bytes
-// beside Witself's entry, and rejects removing that entry in one write.
+// beside Witself's entry, and rejects removing that entry in one write. A
+// running gateway makes it say so in other words.
 func TestOpenClawEntryIsRemovedFromASmallConfig(t *testing.T) {
-	for _, version := range []string{"2026.7.1-2", "2026.9.5", "2026.12.20"} {
-		for _, rest := range []string{"153", "493"} {
-			t.Run(version+"/"+rest, func(t *testing.T) {
-				fixture, _ := setupPortableOpenClaw(t, version)
-				t.Setenv(fakeProviderConfigBytesEnv, rest)
-				if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeOpenClaw)); code != 0 {
-					t.Fatalf("install code = %d", code)
-				}
-				if code := uninstallCmd([]string{"openclaw"}); code != 0 {
-					t.Fatalf("uninstall code = %d", code)
-				}
-				if state := fixture.provider.readRawState(t); len(state) != 0 {
-					t.Fatalf("servers after uninstall = %v", state)
-				}
-				assertIntegrationConfigAbsent(t, transcriptcapture.RuntimeOpenClaw)
-			})
-		}
+	for _, test := range []struct{ version, rest, gateway string }{
+		{"2026.7.1-2", "153", ""}, {"2026.7.1-2", "493", ""},
+		{"2026.9.5", "153", ""}, {"2026.9.5", "493", ""},
+		{"2026.12.20", "153", ""}, {"2026.12.20", "493", ""},
+		{"2026.12.20", "153", "running"}, {"2026.12.20", "493", "running"},
+	} {
+		t.Run(test.version+"/"+test.rest+test.gateway, func(t *testing.T) {
+			fixture, _ := setupPortableOpenClaw(t, test.version)
+			t.Setenv(fakeProviderConfigBytesEnv, test.rest)
+			t.Setenv(fakeProviderGatewayEnv, test.gateway)
+			if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeOpenClaw)); code != 0 {
+				t.Fatalf("install code = %d", code)
+			}
+			if code := installCmd(append(fixture.installArgs(transcriptcapture.RuntimeOpenClaw), "--location", "work")); code != 0 {
+				t.Fatalf("reconnect code = %d", code)
+			}
+			if code := uninstallCmd([]string{"openclaw"}); code != 0 {
+				t.Fatalf("uninstall code = %d", code)
+			}
+			if state := fixture.provider.readRawState(t); len(state) != 0 {
+				t.Fatalf("servers after uninstall = %v", state)
+			}
+			assertIntegrationConfigAbsent(t, transcriptcapture.RuntimeOpenClaw)
+		})
 	}
 }
 
@@ -181,15 +217,7 @@ func TestOpenClawFailedReplacementRestoresTheEarlierEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	executable, err := os.ReadFile(fixture.witselfExecutable)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next := filepath.Join(filepath.Dir(fixture.witselfExecutable), "next-"+filepath.Base(fixture.witselfExecutable))
-	if err := os.WriteFile(next, executable, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(witselfExecutableTestEnv, next)
+	nextWitselfExecutable(t, fixture)
 	originalFinalize := finalizeRuntimeIntegrationConfig
 	finalizeRuntimeIntegrationConfig = func(transcriptcapture.Config) error { return errors.New("simulated full disk") }
 	t.Cleanup(func() { finalizeRuntimeIntegrationConfig = originalFinalize })

@@ -173,11 +173,19 @@ func TestFailedConnectionIsTakenBackAtOnce(t *testing.T) {
 // A server that is not what Witself added is never removed, and the message
 // leads out of that state.
 func TestFailedConnectionLeavesAnotherServerAlone(t *testing.T) {
+	for _, field := range []string{`{"command":"/bin/echo"}`, `{"args":["/bin/echo"]}`, `{"env":{"A":"/bin/echo"}}`} {
+		t.Run(field, func(t *testing.T) { testFailedConnectionLeavesAnotherServerAlone(t, field) })
+	}
+}
+
+func testFailedConnectionLeavesAnotherServerAlone(t *testing.T, field string) {
 	forEachHalfConnected(t, func(t *testing.T, fixture halfConnectedFixture) {
 		before := fixture.files(t)
-		t.Setenv(fakeProviderAddedFieldsEnv, `{"command":"/bin/echo"}`)
+		t.Setenv(fakeProviderAddedFieldsEnv, field)
 		if code, output := captureCommandError(t, fixture.install); code != 1 || !strings.Contains(output, "run `witself uninstall "+fixture.runtime+"`") {
 			t.Fatalf("install code = %d: %s", code, output)
+		} else if fixture.runtime == transcriptcapture.RuntimeOpenClaw && !strings.Contains(output, openClawRemovalCommands) {
+			t.Fatalf("message = %s", output)
 		}
 		t.Setenv(fakeProviderAddedFieldsEnv, "")
 		left := fixture.files(t)

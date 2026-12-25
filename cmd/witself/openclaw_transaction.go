@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
@@ -407,20 +408,45 @@ func validateOpenClawTransactionProviderBefore(journal openClawTransactionJourna
 }
 
 // recoverOpenClawTransactionForUninstall is recoverOpenClawTransaction for
-// `witself uninstall openclaw`. An interrupted first install is not completed
-// only to be removed again: what it wrote is taken back.
+// `witself uninstall openclaw`. An interrupted or failed connection is not
+// completed only to be removed again: what is there of it and of an earlier
+// connection is removed.
 func recoverOpenClawTransactionForUninstall(configRoot string) error {
 	journal, err := loadOpenClawTransactionJournal(configRoot)
-	if err != nil || journal.Operation != openClawTransactionInstall || journal.Previous != nil {
+	if err != nil || journal.Operation != openClawTransactionInstall {
 		return recoverOpenClawTransaction(configRoot)
 	}
 	if err := preflightRuntimeMemoryRoutingRemovalAt(transcriptcapture.RuntimeOpenClaw, journal.Desired.RuntimeWorkspace); err != nil {
 		return err
 	}
-	if err := recoverOpenClawUninstallTransaction(openClawTransactionJournal{Previous: journal.Desired}); err != nil {
+	if err := removeOpenClawInstallation(openClawInstallTransactionConfigs(journal)...); err != nil {
 		return err
 	}
 	return clearOpenClawTransaction(configRoot, journal)
+}
+
+// openClawInstallTransactionConfigs returns the records whose entry an
+// interrupted or failed connection can have left, the later one first.
+func openClawInstallTransactionConfigs(journal openClawTransactionJournal) []transcriptcapture.Config {
+	configs := []transcriptcapture.Config{*journal.Desired}
+	if journal.Previous != nil {
+		configs = append(configs, *journal.Previous)
+	}
+	return configs
+}
+
+// openClawMCPForms returns every form in which the entry of one of configs can
+// be there: complete, or with a removal that was interrupted between its writes.
+func openClawMCPForms(configs []transcriptcapture.Config) ([]openClawMCPBinding, error) {
+	var forms []openClawMCPBinding
+	for _, cfg := range configs {
+		complete, err := openClawMCPBindingFromConfig(cfg.MCPCommand, cfg)
+		if err != nil {
+			return nil, err
+		}
+		forms = append(append(forms, complete), openClawMCPRemainders(complete)...)
+	}
+	return forms, nil
 }
 
 // recoverOpenClawTransaction finishes what the journal describes. Other servers
@@ -481,16 +507,11 @@ func convergeOpenClawTransactionDesiredMCP(journal openClawTransactionJournal) e
 	if err != nil {
 		return err
 	}
-	candidates := []openClawMCPBinding{desiredBinding}
-	var previousBinding openClawMCPBinding
-	if journal.Previous != nil {
-		previousBinding, err = openClawMCPBindingFromConfig(journal.Previous.MCPCommand, *journal.Previous)
-		if err != nil {
-			return err
-		}
-		candidates = append(candidates, previousBinding)
+	forms, err := openClawMCPForms(openClawInstallTransactionConfigs(journal))
+	if err != nil {
+		return err
 	}
-	current, exists, snapshot, err := inspectOpenClawMCPState(desired.RuntimeCLICommand, desired.MCPEnvironment, candidates...)
+	current, exists, snapshot, err := inspectOpenClawMCPState(desired.RuntimeCLICommand, desired.MCPEnvironment, forms...)
 	if err != nil {
 		return err
 	}
@@ -498,10 +519,10 @@ func convergeOpenClawTransactionDesiredMCP(journal openClawTransactionJournal) e
 		return nil
 	}
 	if exists {
-		if journal.Previous == nil || !equalOpenClawMCPBinding(current, previousBinding) {
+		if !containsOpenClawMCPBinding(forms, current) {
 			return errors.New("OpenClaw MCP server witself changed to a foreign binding during interrupted recovery; " + openClawChangedServerAdvice)
 		}
-		touched, removeErr := unregisterOpenClawMCPWithSnapshot(desired.RuntimeCLICommand, &previousBinding, &snapshot)
+		touched, removeErr := unregisterOpenClawMCPForms(desired.RuntimeCLICommand, desired.MCPEnvironment, forms, &snapshot)
 		if removeErr != nil {
 			return fmt.Errorf("recover prior OpenClaw MCP removal (touched=%t): %w", touched, removeErr)
 		}
@@ -523,32 +544,42 @@ func convergeOpenClawTransactionDesiredMCP(journal openClawTransactionJournal) e
 }
 
 func recoverOpenClawUninstallTransaction(journal openClawTransactionJournal) error {
-	previous := *journal.Previous
+	return removeOpenClawInstallation(*journal.Previous)
+}
+
+// removeOpenClawInstallation removes what Witself installed with the given
+// records, which differ only in the binding. After an interrupted or failed
+// connection over an earlier one, the entry and the record can each still be
+// the earlier one.
+func removeOpenClawInstallation(installed ...transcriptcapture.Config) error {
 	currentConfig, configErr := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw)
 	if configErr != nil && !errors.Is(configErr, os.ErrNotExist) {
 		return configErr
 	}
-	if configErr == nil && !equalOpenClawTransactionConfig(currentConfig, previous) {
+	if configErr == nil && !slices.ContainsFunc(installed, func(cfg transcriptcapture.Config) bool {
+		return equalOpenClawTransactionConfig(currentConfig, cfg)
+	}) {
 		return errors.New("OpenClaw integration config changed during the interrupted uninstall transaction")
 	}
-	expected, err := openClawMCPBindingFromConfig(previous.MCPCommand, previous)
+	forms, err := openClawMCPForms(installed)
 	if err != nil {
 		return err
 	}
-	current, exists, snapshot, err := inspectOpenClawMCPState(previous.RuntimeCLICommand, previous.MCPEnvironment, expected)
+	runtimeCLI, environment := installed[0].RuntimeCLICommand, installed[0].MCPEnvironment
+	current, exists, snapshot, err := inspectOpenClawMCPState(runtimeCLI, environment, forms...)
 	if err != nil {
 		return err
 	}
 	if exists {
-		if !equalOpenClawMCPBinding(current, expected) {
+		if !containsOpenClawMCPBinding(forms, current) {
 			return errors.New("installed OpenClaw MCP server changed during interrupted uninstall recovery; " + openClawChangedServerAdvice)
 		}
-		touched, removeErr := unregisterOpenClawMCPWithSnapshot(previous.RuntimeCLICommand, &expected, &snapshot)
+		touched, removeErr := unregisterOpenClawMCPForms(runtimeCLI, environment, forms, &snapshot)
 		if removeErr != nil {
 			return fmt.Errorf("recover OpenClaw MCP removal (touched=%t): %w", touched, removeErr)
 		}
 	}
-	if _, err := removeRuntimeMemoryRoutingInstructionsAt(transcriptcapture.RuntimeOpenClaw, previous.RuntimeWorkspace); err != nil {
+	if _, err := removeRuntimeMemoryRoutingInstructionsAt(transcriptcapture.RuntimeOpenClaw, installed[0].RuntimeWorkspace); err != nil {
 		return err
 	}
 	if configErr == nil {
@@ -556,7 +587,7 @@ func recoverOpenClawUninstallTransaction(journal openClawTransactionJournal) err
 			return err
 		}
 	}
-	_, exists, _, err = inspectOpenClawMCPState(previous.RuntimeCLICommand, previous.MCPEnvironment)
+	_, exists, _, err = inspectOpenClawMCPState(runtimeCLI, environment)
 	if err != nil {
 		return err
 	}

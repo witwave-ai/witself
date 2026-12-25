@@ -49,6 +49,8 @@ const (
 	fakeProviderConfigBytesEnv = "WITSELF_FAKE_PROVIDER_CONFIG_BYTES"
 	fakeProviderAddedFieldsEnv = "WITSELF_FAKE_PROVIDER_ADDED_FIELDS"
 	fakeProviderWorkspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
+	fakeProviderGatewayEnv     = "WITSELF_FAKE_PROVIDER_GATEWAY"
+	fakeProviderEditedEnv      = "WITSELF_FAKE_PROVIDER_EDITED_COMMAND"
 )
 
 type fakeProviderInvocation struct {

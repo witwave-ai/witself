@@ -255,7 +255,8 @@ func antigravitySharedMCPMismatch(cfg transcriptcapture.Config) error {
 }
 
 func preflightAntigravitySharedMCPTransition(previous, desired *transcriptcapture.Config) error {
-	if _, _, err := antigravitySharedMCPTransitionIdentity(previous, desired); err != nil {
+	path, name, err := antigravitySharedMCPTransitionIdentity(previous, desired)
+	if err != nil {
 		return err
 	}
 	reference := desired
@@ -270,7 +271,7 @@ func preflightAntigravitySharedMCPTransition(previous, desired *transcriptcaptur
 		if previous != nil && previous.RuntimeMCPConfigPath != "" {
 			return antigravitySharedMCPMismatch(*previous)
 		}
-		return errors.New("antigravity shared MCP entry is already owned outside this integration; if you do not need it, remove it from Antigravity and try again")
+		return fmt.Errorf("antigravity shared MCP entry %s in %s exists without a Witself integration record; if you do not need it, run `agy mcp remove %s` and try again", name, path, name)
 	}
 	return nil
 }

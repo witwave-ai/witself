@@ -326,7 +326,7 @@ func TestAntigravityAcceptsTheFileModeOfOlderVersions(t *testing.T) {
 }
 
 func TestAntigravityVerifyReportsAPluginTurnedOff(t *testing.T) {
-	_, cfg := installAntigravityVersionFixture(t, "1.6.4")
+	fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
 	name := filepath.Base(cfg.RuntimePluginPath)
 	settings := filepath.Join(cfg.RuntimeConfigRoot, "config.json")
 	// The bytes that "agy plugin disable" and "enable" 1.6.4 write.
@@ -350,8 +350,101 @@ func TestAntigravityVerifyReportsAPluginTurnedOff(t *testing.T) {
 		t.Fatalf("verification of a plugin that is on = %#v", status)
 	}
 	write(false)
+	// Connecting again does not turn on what the user turned off, and says so.
+	if code, output := captureCommandError(t, func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)) }); code != 0 ||
+		!strings.Contains(output, "run `agy plugin enable "+name+"`") {
+		t.Fatalf("reconnect code = %d: %s", code, output)
+	}
 	if code := uninstallCmd([]string{"antigravity"}); code != 0 {
 		t.Fatalf("uninstall code = %d", code)
+	}
+	assertAntigravityRemoved(t, cfg)
+}
+
+// An interrupted first install is taken back by uninstall, and that is no
+// failure.
+func TestAntigravityInterruptedInstallCanBeRemoved(t *testing.T) {
+	_, cfg := installAntigravityVersionFixture(t, "1.6.4")
+	if _, err := beginAntigravityTransaction(antigravityTransactionInstall, nil, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(cfg.RuntimePluginPath); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := captureIntegrationsCLI(t, func() int { return uninstallCmd([]string{"antigravity"}) })
+	if code != 0 || !strings.Contains(stdout, "recovered and removed interrupted antigravity install") || strings.Contains(stderr, "no changes made") {
+		t.Fatalf("uninstall code = %d: %s%s", code, stdout, stderr)
+	}
+	assertAntigravityRemoved(t, cfg)
+}
+
+// Without Witself's record its plugin and server entry are not claimed, and the
+// messages name the thing and the command that removes it.
+func TestAntigravityUnrecordedPiecesSayWhatToDo(t *testing.T) {
+	fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
+	serverName, err := antigravityMCPServerName(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := transcriptcapture.ConfigPath(cfg.Runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(wants ...string) {
+		t.Helper()
+		code, output := captureCommandError(t, func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)) })
+		if code != 1 {
+			t.Fatalf("install code = %d: %s", code, output)
+		}
+		for _, want := range wants {
+			if !strings.Contains(output, want) {
+				t.Fatalf("message %q lacks %q", output, want)
+			}
+		}
+	}
+	refused(serverName, cfg.RuntimeMCPConfigPath, "run `agy mcp remove "+serverName+"`")
+	rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) { delete(servers, name) })
+	refused(cfg.RuntimePluginPath, "run `agy plugin uninstall "+filepath.Base(cfg.RuntimePluginPath)+"`")
+	// What "agy plugin uninstall" does.
+	if err := os.RemoveAll(cfg.RuntimePluginPath); err != nil {
+		t.Fatal(err)
+	}
+	if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 0 {
+		t.Fatalf("install code after the advice = %d", code)
+	}
+}
+
+func TestAntigravityChangedPluginSaysWhatToDo(t *testing.T) {
+	fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
+	rule := filepath.Join(cfg.RuntimePluginPath, "rules", "witself.md")
+	raw, err := os.ReadFile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rule, append(raw, "\nMy own line.\n"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	advice := "`agy plugin uninstall " + filepath.Base(cfg.RuntimePluginPath) + "`"
+	if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationDrifted || !strings.Contains(status.Message, advice) {
+		t.Fatalf("verification = %#v", status)
+	}
+	for command, run := range map[string]func() int{
+		"install":   func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)) },
+		"uninstall": func() int { return uninstallCmd([]string{"antigravity"}) },
+	} {
+		if code, output := captureCommandError(t, run); code != 1 || !strings.Contains(output, advice) {
+			t.Fatalf("%s code = %d: %s", command, code, output)
+		}
+	}
+	// What "agy plugin uninstall" does.
+	if err := os.RemoveAll(cfg.RuntimePluginPath); err != nil {
+		t.Fatal(err)
+	}
+	if code := uninstallCmd([]string{"antigravity"}); code != 0 {
+		t.Fatalf("uninstall code after the advice = %d", code)
 	}
 	assertAntigravityRemoved(t, cfg)
 }

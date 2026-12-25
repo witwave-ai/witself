@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
@@ -387,17 +388,22 @@ func equalCopilotTransactionSnapshot(left, right copilotTransactionSnapshot) boo
 }
 
 // recoverCopilotTransactionForUninstall is recoverCopilotTransaction for
-// `witself uninstall copilot`. An interrupted first install is not completed
-// only to be removed again: what it wrote is taken back.
+// `witself uninstall copilot`. An interrupted or failed connection is not
+// completed only to be removed again: what is there of it and of an earlier
+// connection is removed.
 func recoverCopilotTransactionForUninstall(configRoot string) error {
 	journal, err := loadCopilotTransactionJournal(configRoot)
-	if err != nil || journal.Operation != copilotTransactionInstall || journal.Previous != nil {
+	if err != nil || journal.Operation != copilotTransactionInstall {
 		return recoverCopilotTransaction(configRoot)
 	}
 	if err := preflightRuntimeMemoryRoutingRemovalAt(transcriptcapture.RuntimeCopilot, journal.Desired.RuntimeWorkspace); err != nil {
 		return err
 	}
-	if err := recoverCopilotUninstallTransaction(copilotTransactionJournal{Previous: journal.Desired}); err != nil {
+	installed := []transcriptcapture.Config{*journal.Desired}
+	if journal.Previous != nil {
+		installed = append(installed, *journal.Previous)
+	}
+	if err := removeCopilotInstallation(installed...); err != nil {
 		return err
 	}
 	return clearCopilotTransaction(configRoot, journal)
@@ -535,29 +541,53 @@ func convergeCopilotTransactionDesiredMCP(journal copilotTransactionJournal) err
 }
 
 func recoverCopilotUninstallTransaction(journal copilotTransactionJournal) error {
-	previous := *journal.Previous
+	return removeCopilotInstallation(*journal.Previous)
+}
+
+// removeCopilotInstallation removes what Witself installed with the given
+// records, which differ only in the binding. After an interrupted or failed
+// connection over an earlier one, the server and the record can each still be
+// the earlier one. Nothing is removed while a server with one of their names is
+// neither.
+func removeCopilotInstallation(installed ...transcriptcapture.Config) error {
 	currentConfig, configErr := transcriptcapture.LoadConfig(transcriptcapture.RuntimeCopilot)
 	if configErr != nil && !errors.Is(configErr, os.ErrNotExist) {
 		return configErr
 	}
-	if configErr == nil && !equalCopilotTransactionConfig(currentConfig, previous) {
+	if configErr == nil && !slices.ContainsFunc(installed, func(cfg transcriptcapture.Config) bool {
+		return equalCopilotTransactionConfig(currentConfig, cfg)
+	}) {
 		return errors.New("the Copilot integration config changed during the interrupted uninstall transaction")
 	}
-	current, exists, snapshot, err := inspectCopilotMCPState(previous.RuntimeCLICommand, previous)
-	if err != nil {
-		return err
-	}
-	if exists {
-		name, expected, err := copilotMCPBindingFromConfig(previous.MCPCommand, previous)
-		if err != nil || !equalCopilotMCPBinding(current, expected) {
+	var live []transcriptcapture.Config
+	for _, cfg := range installed {
+		name, err := copilotMCPServerName(cfg)
+		if err != nil {
+			return err
+		}
+		current, exists, _, err := inspectCopilotMCPState(cfg.RuntimeCLICommand, cfg)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		owner := slices.IndexFunc(installed, func(candidate transcriptcapture.Config) bool {
+			candidateName, expected, err := copilotMCPBindingFromConfig(candidate.MCPCommand, candidate)
+			return err == nil && candidateName == name && equalCopilotMCPBinding(current, expected)
+		})
+		if owner < 0 {
 			return errors.New("installed GitHub Copilot MCP server changed during interrupted uninstall recovery; " + copilotChangedServerAdvice(name))
 		}
-		touched, removeErr := unregisterCopilotMCPWithSnapshot(previous.RuntimeCLICommand, &previous, &snapshot)
+		live = append(live, installed[owner])
+	}
+	for _, cfg := range live {
+		touched, removeErr := unregisterCopilotMCPWithSnapshot(cfg.RuntimeCLICommand, &cfg, nil)
 		if removeErr != nil {
 			return fmt.Errorf("recover Copilot MCP removal (touched=%t): %w", touched, removeErr)
 		}
 	}
-	routing, err := copilotManagedInstructionsSpecAt(previous.RuntimeConfigRoot)
+	routing, err := copilotManagedInstructionsSpecAt(installed[0].RuntimeConfigRoot)
 	if err != nil {
 		return err
 	}
@@ -569,12 +599,14 @@ func recoverCopilotUninstallTransaction(journal copilotTransactionJournal) error
 			return err
 		}
 	}
-	_, exists, _, err = inspectCopilotMCPState(previous.RuntimeCLICommand, previous)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return errors.New("GitHub Copilot MCP server reappeared during interrupted uninstall recovery")
+	for _, cfg := range installed {
+		_, exists, _, err := inspectCopilotMCPState(cfg.RuntimeCLICommand, cfg)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return errors.New("GitHub Copilot MCP server reappeared during interrupted uninstall recovery")
+		}
 	}
 	return nil
 }

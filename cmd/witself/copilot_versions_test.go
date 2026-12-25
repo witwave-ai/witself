@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -155,6 +156,25 @@ func TestCopilotAcceptsOnlyTheRealListForm(t *testing.T) {
 	}
 }
 
+// A list that Copilot printed before it failed can hold values of the user.
+func TestCopilotFailureDoesNotShowTheList(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake Copilot is a shell script")
+	}
+	cli := filepath.Join(t.TempDir(), "copilot")
+	for _, test := range []struct{ script, want string }{
+		{"echo '{\"TOKEN\":\"value of the user\"}'; echo 'Error: no answer' >&2; exit 1", "Error: no answer"},
+		{"echo 'only here'; exit 1", "only here"},
+	} {
+		if err := os.WriteFile(cli, []byte("#!/bin/sh\n"+test.script+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runCopilotCLICommand(cli, t.TempDir(), copilotCLITestTimeout, "mcp", "list", "--json"); err == nil || err.Error() != test.want {
+			t.Fatalf("error = %v, want %q", err, test.want)
+		}
+	}
+}
+
 func TestCopilotServerTurnedOffCanBeRepairedAndRemoved(t *testing.T) {
 	fixture, _, name := installCopilotVersionFixture(t, "1.0.129", map[string]any{})
 	fixture.provider.runProvider(t, "mcp", "disable", name)
@@ -204,6 +224,43 @@ func TestCopilotRefusalsSayWhatToDo(t *testing.T) {
 		}
 		// The advice works.
 		fixture.provider.runProvider(t, "mcp", "remove", name)
+		if code := uninstallCmd([]string{"copilot"}); code != 0 {
+			t.Fatalf("uninstall code after the advice = %d", code)
+		}
+	})
+	t.Run("instructions changed", func(t *testing.T) {
+		fixture, cfg, _ := installCopilotVersionFixture(t, "1.0.129", map[string]any{})
+		path := filepath.Join(cfg.RuntimeConfigRoot, "instructions", copilotMemoryRoutingRuleFile)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := append(append([]byte{}, raw...), "\nMy own line.\n"...)
+		if err := os.WriteFile(path, changed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for command, run := range map[string]func() int{
+			"install":   func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeCopilot)) },
+			"uninstall": func() int { return uninstallCmd([]string{"copilot"}) },
+		} {
+			if code, output := captureCommandError(t, run); code != 1 || !strings.Contains(output, path) ||
+				!strings.Contains(output, "move that content to another file, or delete this file") {
+				t.Fatalf("%s code = %d: %s", command, code, output)
+			}
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, changed) {
+			t.Fatalf("changed file was touched: %s, %v", after, err)
+		}
+		// Both parts of the advice work.
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeCopilot)); code != 0 {
+			t.Fatalf("install code after the advice = %d", code)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 		if code := uninstallCmd([]string{"copilot"}); code != 0 {
 			t.Fatalf("uninstall code after the advice = %d", code)
 		}
