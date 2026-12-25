@@ -625,7 +625,12 @@ bootstrap_test_start=$SECONDS
   # Keep this comparison meaningful after B2 merges; CI uses fetch-depth: 0.
   git show 86c80419597c5d03815cee4aa3782606fbbc7b48:install.sh >"$work_dir/baseline-install.sh"
 )
+# The comparison is made as someone who already has an account; the newcomer's
+# extra lines are checked right after it.
 identity_dir="$work_dir/identity-install"
+[[ ! -e $WITSELF_HOME/config.json ]] || fail "the smoke home already has an account"
+mkdir -p "$WITSELF_HOME"
+printf '{}\n' >"$WITSELF_HOME/config.json"
 HOME="$home" WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$identity_dir" WS_RELEASE_DIR="$good_release" \
   sh "$work_dir/baseline-install.sh" witself "v$good_version" >"$work_dir/baseline.out" 2>"$work_dir/baseline.err"
 identity_hash=$(sha256_file "$identity_dir/witself")
@@ -637,6 +642,37 @@ cmp -s "$work_dir/baseline.out" "$work_dir/current.out" || fail "default stdout 
 cmp -s "$work_dir/baseline.err" "$work_dir/current.err" || fail "default stderr changed"
 [[ $(sha256_file "$identity_dir/witself") == "$identity_hash" && $(readlink "$identity_dir/ws") == "$identity_alias" ]] \
   || fail "default installed bytes or alias changed"
+
+# TestNewcomerHint: without a local account the same install says how to sign
+# up, and that is the only difference. The state directory is found through
+# WITSELF_HOME, or through HOME when that is empty.
+rm "$WITSELF_HOME/config.json"
+newcomer_lines='Next: create your account with  witself account create --email YOU@EXAMPLE.COM --accept-terms
+      (the terms: https://self.witwave.ai/legal)'
+{ cat "$work_dir/baseline.err"; printf '%s\n' "$newcomer_lines"; } >"$work_dir/newcomer.want"
+HOME="$home" SUDO_USER='' WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$identity_dir" WS_RELEASE_DIR="$good_release" \
+  sh "$installer" witself "v$good_version" >"$work_dir/newcomer.out" 2>"$work_dir/newcomer.err"
+cmp -s "$work_dir/baseline.out" "$work_dir/newcomer.out" || fail "TestNewcomerHint changed stdout"
+cmp -s "$work_dir/newcomer.want" "$work_dir/newcomer.err" || fail "TestNewcomerHint is not exactly the sign-up lines"
+HOME="$home" SUDO_USER=someone WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$identity_dir" WS_RELEASE_DIR="$good_release" \
+  sh "$installer" witself "v$good_version" >"$work_dir/sudo.out" 2>"$work_dir/sudo.err"
+cmp -s "$work_dir/baseline.err" "$work_dir/sudo.err" || fail "TestNewcomerHint spoke under sudo"
+admin_release="$work_dir/release-admin"
+mkdir "$admin_release" "$work_dir/package-admin"
+printf '#!/bin/sh\necho "witself-admin %s"\n' "$good_version" >"$work_dir/package-admin/witself-admin"
+chmod +x "$work_dir/package-admin/witself-admin"
+admin_asset="witself-admin_${good_version}_${goos}_${goarch}.tar.gz"
+tar -czf "$admin_release/$admin_asset" -C "$work_dir/package-admin" witself-admin
+printf '%s  %s\n' "$(sha256_file "$admin_release/$admin_asset")" "$admin_asset" >"$admin_release/checksums.txt"
+HOME="$home" SUDO_USER='' WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$work_dir/admin-install" WS_RELEASE_DIR="$admin_release" \
+  sh "$installer" witself-admin "v$good_version" >"$work_dir/admin.out" 2>"$work_dir/admin.err"
+grep -F 'Installed witself-admin' "$work_dir/admin.err" >/dev/null || fail "TestNewcomerHint admin install did not finish"
+if grep -F 'account create' "$work_dir/admin.err" >/dev/null; then fail "TestNewcomerHint spoke for witself-admin"; fi
+mkdir -p "$work_dir/other-home/.witself"
+printf '{}\n' >"$work_dir/other-home/.witself/config.json"
+HOME="$work_dir/other-home" WITSELF_HOME='' SUDO_USER='' WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$identity_dir" WS_RELEASE_DIR="$good_release" \
+  sh "$installer" witself "v$good_version" >"$work_dir/other.out" 2>"$work_dir/other.err"
+cmp -s "$work_dir/baseline.err" "$work_dir/other.err" || fail "TestNewcomerHint missed the account below HOME"
 
 # TestRemoteOnlyDownloadBoundary exercises the network branch using local mocks.
 HOME="$home" WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$work_dir/remote-install" WS_RELEASE_DIR='' \

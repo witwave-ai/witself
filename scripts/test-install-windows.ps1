@@ -523,6 +523,12 @@ function Test-WSDefaultByteIdentity {
     if ($LASTEXITCODE -ne 0) { throw 'TestDefaultByteIdentity cannot read committed installer' }
     [IO.File]::WriteAllText($baseline, ([string]::Join("`n", $baselineSource) + "`n"), (New-Object Text.UTF8Encoding $false))
     $identityDir = Join-Path $TemporaryRoot 'byte-identity-install'
+    # The comparison is made as someone who already has an account; the
+    # newcomer's lines are checked at the end.
+    $accountFile = Join-Path $env:WITSELF_HOME 'config.json'
+    if (Test-Path -LiteralPath $accountFile) { throw 'the smoke home already has an account' }
+    New-Item -ItemType Directory -Path $env:WITSELF_HOME -Force | Out-Null
+    Set-Content -LiteralPath $accountFile -Value '{}' -Encoding Ascii
     $baselineOutput = $null
     if ((Invoke-Installer $baseline $FixtureRoot $identityDir '9.9.9' $true ([ref]$baselineOutput)) -ne 0) {
         throw 'TestDefaultByteIdentity committed installer failed'
@@ -548,6 +554,28 @@ function Test-WSDefaultByteIdentity {
         }
     }
     Write-Host 'PowerShell default byte identity: committed installer output and installed bytes match.'
+
+    # TestNewcomerHint: without a local account the same install says how to
+    # sign up, and that is the only difference.
+    Remove-Item -LiteralPath $accountFile
+    $newcomerOutput = $null
+    if ((Invoke-Installer $Installer $FixtureRoot $identityDir '9.9.9' $true ([ref]$newcomerOutput)) -ne 0) {
+        throw 'TestNewcomerHint installer failed'
+    }
+    $signUp = 'account create --email YOU@EXAMPLE.COM --accept-terms'
+    $expected = @($baselineOutput | ForEach-Object {
+        if ($_ -ceq 'Next: witself integrations') {
+            "Next: create your account with  witself $signUp"
+            '      (the terms: https://self.witwave.ai/legal)'
+        } elseif ($_ -clike "Direct path: & '*' integrations") {
+            $_.Substring(0, $_.Length - 'integrations'.Length) + $signUp
+        } else { $_ }
+    })
+    if ($expected.Count -ne $baselineOutput.Count + 1 -or
+        [string]::Join("`n", $expected) -cne [string]::Join("`n", $newcomerOutput)) {
+        throw 'TestNewcomerHint is not exactly the sign-up lines'
+    }
+    Write-Host 'PowerShell newcomer hint: only the sign-up lines differ.'
 }
 
 function New-RemoteOnlyInstallerWrapper {

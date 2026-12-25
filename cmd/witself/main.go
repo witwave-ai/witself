@@ -692,13 +692,14 @@ func connectAgentWithRoute(ctx context.Context, accountName, realmName, agentNam
 		}
 		return agentConnection{Endpoint: endpoint, Token: tok, RealmName: realmName, AgentName: agentName}, nil
 	}
-	if agentName == "" {
-		return agentConnection{}, fmt.Errorf("--agent is required when --token-file is not supplied")
-	}
-
+	// The account comes first: without one no agent can be named, and its
+	// error is the one that tells a newcomer how to sign up.
 	name, acct, err := local.ResolveAccount(accountName)
 	if err != nil {
 		return agentConnection{}, err
+	}
+	if agentName == "" {
+		return agentConnection{}, fmt.Errorf("--agent is required when --token-file is not supplied")
 	}
 	changed := errConnectionChanged
 	if snapshot != nil {

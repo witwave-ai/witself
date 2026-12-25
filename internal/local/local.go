@@ -504,6 +504,18 @@ func deleteWithWrite(name string, same func(Account, bool) bool, save func(*Conf
 	return nil
 }
 
+// ErrNoAccounts matches the ResolveAccount error of a computer without any
+// local account. Its text says how to sign up and holds nothing private.
+var ErrNoAccounts = errors.New("no local accounts")
+
+type noAccountsError struct{ name, nameFlag string }
+
+func (e *noAccountsError) Error() string {
+	return fmt.Sprintf("no local account named %q (create one with `witself account create%s --email YOU@EXAMPLE.COM --accept-terms`; the terms are at https://self.witwave.ai/legal; or pass --endpoint/--token-file)", e.name, e.nameFlag)
+}
+
+func (*noAccountsError) Is(target error) bool { return target == ErrNoAccounts }
+
 // ResolveAccount picks a named account — explicit flag, then WITSELF_ACCOUNT,
 // then "default" — and returns its non-secret binding.
 func ResolveAccount(explicit string) (name string, acct Account, err error) {
@@ -520,7 +532,16 @@ func ResolveAccount(explicit string) (name string, acct Account, err error) {
 	}
 	a, ok := cfg.Accounts[name]
 	if !ok {
-		return "", Account{}, fmt.Errorf("no local account named %q (create one with `witself account create --name %s …`, or pass --endpoint/--token-file)", name, name)
+		// Someone who has an account under another name must not be told to
+		// create a second one.
+		if len(cfg.Accounts) > 0 {
+			return "", Account{}, fmt.Errorf("no local account named %q (`witself account list` shows your accounts; choose one with --account NAME, or pass --endpoint/--token-file)", name)
+		}
+		nameFlag := ""
+		if name != "default" {
+			nameFlag = " --name " + name
+		}
+		return "", Account{}, &noAccountsError{name: name, nameFlag: nameFlag}
 	}
 	return name, a, nil
 }

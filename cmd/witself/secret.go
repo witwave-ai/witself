@@ -502,6 +502,10 @@ func secretLifecycle(operation string, args []string) int {
 func connectSecretCLI(ctx context.Context, accountName, realmName, agentName, endpoint, tokenFile string) (secretCLIContext, error) {
 	accountName, realmName, agentName = secretLocalSelectors(accountName, realmName, agentName)
 	if agentName == "" {
+		// Someone without an account is told how to sign up first.
+		if _, _, err := local.ResolveAccount(accountName); err != nil {
+			return secretCLIContext{}, err
+		}
 		return secretCLIContext{}, errors.New("an agent selector is required")
 	}
 	connection, err := connectAgent(ctx, accountName, realmName, agentName, endpoint, tokenFile)
