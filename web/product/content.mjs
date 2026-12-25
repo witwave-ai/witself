@@ -78,7 +78,7 @@ export const product = {
     {name: 'Antigravity', command: 'antigravity', note: 'Preview · MCP + routing', platforms: 'macOS, Linux, Windows'},
     {name: 'GitHub Copilot CLI', command: 'copilot', note: 'Preview · MCP + routing', platforms: 'macOS, Linux, Windows'},
   ],
-  runtimeNote: '¹ On native Windows, Claude Code, Grok Build, and DeepSeek Harness install MCP and routing without transcript hooks. Cursor requires WSL on Windows. Preview integrations do not include WitSelf transcript hooks or automatic prompt-context injection. OpenClaw preview requires one configured default agent. Support varies by client and version; an installer is not a guarantee of every model workflow.',
+  runtimeNote: '¹ On native Windows, Claude Code, Grok Build, and DeepSeek Harness install MCP and routing without transcript hooks. Cursor is now the Grok Build desktop app: witself install cursor covers the desktop app’s files and the older Cursor CLI, and witself install grok covers the Grok Build terminal. witself install cursor needs the Cursor CLI installed, even when you use only the desktop app. On Windows, Cursor requires WSL; WitSelf has not been tested with the native Windows version of the Cursor CLI or desktop app. Preview integrations do not include WitSelf transcript hooks or automatic prompt-context injection. OpenClaw preview requires one configured default agent. Support varies by client and version; an installer is not a guarantee of every model workflow.',
   installers: [
     {name: 'Homebrew · macOS / Linux', command: 'brew install witwave-ai/tap/witself'},
     {name: 'Shell · macOS / Linux', command: 'curl -fsSL https://raw.githubusercontent.com/witwave-ai/witself/main/install.sh | sh'},

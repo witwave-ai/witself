@@ -167,7 +167,12 @@ Do not substitute an unquoted `*`; the shell can expand it to filenames before
 Witself receives the command. Bulk install skips runtimes that are undetected or
 unsupported on the current platform, continues after an individual failure, and
 does not roll back earlier successful runtimes. On native Windows, Cursor is
-WSL-only; install both Cursor and Witself inside the same WSL distribution.
+WSL-only: the vendor's native Windows installer has not been tested with
+Witself, so install both the Cursor CLI and Witself inside the same WSL
+distribution. Cursor is now the Grok Build desktop app; `witself install cursor`
+covers its files and the older Cursor CLI, and `witself install grok` covers the
+Grok Build terminal. `witself install cursor` needs the Cursor CLI installed, even
+when only the desktop app is used.
 Native Windows Claude Code and Grok Build install core MCP/routing without
 transcript hooks, while Windows Codex receives user-scoped hooks.
 

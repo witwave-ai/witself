@@ -273,8 +273,9 @@ capture-mode event set without duplicating handlers.
 Grok Build receives `~/.grok/hooks/witself.json` and a native MCP entry in
 `~/.grok/config.toml`. Cursor merges handlers into `~/.cursor/hooks.json`,
 preserves unrelated entries in `~/.cursor/mcp.json`, and asks the Cursor CLI to
-enable the `witself` MCP registration. Cursor also receives an always-applied
-MDC routing rule at
+enable the `witself` MCP registration. Cursor is now the Grok Build desktop
+app; these files serve the desktop app and the older Cursor CLI. Cursor also
+receives an always-applied MDC routing rule at
 `~/.cursor/rules/witself-memory-routing.mdc`. The path is discovered as an
 ancestor rule for workspaces beneath the user's home. Current `cursor-agent`
 builds ignore `CURSOR_CONFIG_DIR` for MCP discovery, so Witself rejects that
@@ -297,7 +298,9 @@ The installer deliberately does not write `[compat.claude]` or
 `[compat.cursor]`: those switches affect unrelated user configuration. An
 operator who wants to prevent the foreign processes from being launched at all
 can explicitly set `hooks = false` and/or `mcps = false` for the applicable
-vendor in `$GROK_HOME/config.toml`. See Grok Build's official
+vendor in `$GROK_HOME/config.toml`. The preflight also warns when Grok loads
+Witself's Cursor rule; `rules = false` under `[compat.cursor]` stops all Cursor
+rules. See Grok Build's official
 [hook contract](https://docs.x.ai/build/features/hooks) and
 [MCP compatibility controls](https://docs.x.ai/build/features/mcp-servers).
 

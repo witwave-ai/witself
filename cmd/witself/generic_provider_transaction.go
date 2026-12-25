@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
@@ -728,11 +727,7 @@ func restoreGenericProviderTransactionPreimage(journal genericProviderTransactio
 		return fmt.Errorf("restore missing generic provider preimage: %w", err)
 	}
 	if journal.Runtime == transcriptcapture.RuntimeCursor {
-		verb := "disable"
-		if beforeSet {
-			verb = "enable"
-		}
-		_, _ = runGenericProviderCLI(journal.Desired.RuntimeCLICommand, journal.Desired, 15*time.Second, "mcp", verb, "witself")
+		restoreCursorMCPApproval(journal.Desired.RuntimeCLICommand, journal.Desired, beforeSet)
 	}
 	_, _, restored, err := inspectGenericMCP(journal.Desired)
 	if err != nil {
@@ -811,14 +806,17 @@ func convergeGenericProviderTransactionMCP(journal genericProviderTransactionJou
 	if currentSet && (!beforeSet || !equalGenericMCPBinding(currentBinding, beforeBinding)) {
 		return errors.New("provider MCP server witself changed to a foreign binding during interrupted transaction; refusing recovery")
 	}
+	// Finish the files even without the Cursor CLI. A record that cannot be
+	// recovered could not be uninstalled either.
+	runtimeCLI := genericRecoveryCLI(journal.Runtime, journal.Desired.RuntimeCLICommand)
 	if currentSet && journal.PreviousBinding != nil {
-		_, err := registerGenericMCPWithMutation(journal.Desired.RuntimeCLICommand, journal.Desired, journal.PreviousBinding)
+		_, err := registerGenericMCPWithMutation(runtimeCLI, journal.Desired, journal.PreviousBinding)
 		return err
 	}
 	if err := genericSnapshotStillCurrent(journal.Desired, current); err != nil {
 		return fmt.Errorf("provider configuration changed immediately before transaction recovery add: %w", err)
 	}
-	if err := addGenericMCPUnchecked(journal.Desired.RuntimeCLICommand, journal.Desired, desiredBinding); err != nil {
+	if err := addGenericMCPUnchecked(runtimeCLI, journal.Desired, desiredBinding); err != nil {
 		return fmt.Errorf("recover generic provider MCP registration: %w", err)
 	}
 	return validateGenericInstalledTopology(journal.Desired)

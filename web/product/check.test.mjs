@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {validateSite} from './check.mjs';
+import {product} from './content.mjs';
 
 const catalog = {plans: [{id: 'free', price_monthly: 0}]};
 function fixture(production = true) {
@@ -25,6 +26,11 @@ function fixture(production = true) {
   return files;
 }
 const check = (files, production = true) => validateSite(files, {production, catalog});
+
+test('the Windows limit names the Cursor product that was not tested', () => {
+  assert.match(product.runtimeNote,
+    /WitSelf has not been tested with the native Windows version of the Cursor CLI or desktop app\./);
+});
 
 test('preview rejects all routes to accidental indexing', () => {
   check(fixture(false), false);

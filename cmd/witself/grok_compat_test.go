@@ -282,3 +282,35 @@ func TestGrokNativeMCPVerificationRejectsEmptyJSON(t *testing.T) {
 		t.Fatalf("empty Grok MCP verification = verified %t, err %v", verified, err)
 	}
 }
+
+// Grok also lists the servers it imports from Cursor, with their source. Only
+// Grok's own entry may stop the removal of the Grok integration.
+func TestGrokAbsenceIgnoresTheServerImportedFromCursor(t *testing.T) {
+	const (
+		imported = `{"name":"witself","scope":"user","enabled":true,"command":"witself","args":[],"source":"~/.cursor/mcp.json"}`
+		own      = `{"name":"witself","scope":"user","enabled":true,"command":"witself","args":[]}`
+	)
+	for _, tc := range []struct {
+		name, list string
+		absent     bool
+	}{
+		{"no server", `[]`, true},
+		{"imported from Cursor", `[` + imported + `]`, true},
+		{"own", `[` + own + `]`, false},
+		{"own and imported", `[` + imported + `,` + own + `]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := filepath.Join(t.TempDir(), "grok")
+			if err := os.WriteFile(cli, []byte("#!/bin/sh\nprintf '%s\\n' '"+tc.list+"'\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			err := verifyGrokNativeMCPAbsenceForConfig(cli, transcriptcapture.Config{Runtime: transcriptcapture.RuntimeGrokBuild})
+			if tc.absent && err != nil {
+				t.Fatalf("absence refused: %v", err)
+			}
+			if !tc.absent && (err == nil || !strings.Contains(err.Error(), "still contains witself")) {
+				t.Fatalf("Grok's own entry was not reported: %v", err)
+			}
+		})
+	}
+}

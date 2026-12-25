@@ -54,6 +54,10 @@ type integrationDetection struct {
 	Executable string `json:"executable,omitempty"`
 	Version    string `json:"version,omitempty"`
 	Message    string `json:"message,omitempty"`
+	// explain asks for Message to be shown although the state is not found. Only
+	// a cursor-agent that is Grok Build sets it. The table leaves the message out
+	// when Grok Build is connected and Cursor has no integration record.
+	explain bool
 }
 
 type integrationBindingStatus struct {
@@ -695,7 +699,11 @@ func validateInstalledIntegrationTopology(runtimeName string, cfg transcriptcapt
 		return fmt.Errorf("verify installed %s static routing: %w", integrationDisplayName(runtimeName), err)
 	}
 	if !routingCurrent {
-		return incompleteIntegrationTopology(fmt.Errorf("installed %s static routing is missing or stale", integrationDisplayName(runtimeName)))
+		refresh := ""
+		if runtimeName == transcriptcapture.RuntimeCursor {
+			refresh = "; run `witself install cursor --routing-only` to refresh it"
+		}
+		return incompleteIntegrationTopology(fmt.Errorf("installed %s static routing is missing or stale%s", integrationDisplayName(runtimeName), refresh))
 	}
 	return nil
 }
@@ -735,7 +743,7 @@ func integrationPlatformSupport(runtimeName, platform string) integrationPlatfor
 			return integrationPlatformStatus{
 				SupportedOnPlatform: false,
 				SupportLevel:        integrationPlatformWSLOnly,
-				Reason:              "Cursor Agent's published CLI contract supports Windows through WSL; install Witself and Cursor inside the same WSL distribution",
+				Reason:              "Witself has not been tested with the native Windows version of the Cursor CLI or desktop app; install Witself and the Cursor CLI inside the same WSL distribution",
 			}
 		}
 		return integrationPlatformStatus{SupportedOnPlatform: true, SupportLevel: integrationPlatformNative}
@@ -762,7 +770,9 @@ func probeIntegrationRuntime(runtimeName string) integrationDetection {
 		if errors.Is(err, errRuntimeCLIIncompatible) || errors.Is(err, errRuntimeCLICapability) {
 			return integrationDetection{State: integrationDetectionError, Message: err.Error()}
 		}
-		return integrationDetection{State: integrationDetectionNotFound, Message: err.Error()}
+		return integrationDetection{
+			State: integrationDetectionNotFound, Message: err.Error(), explain: errors.Is(err, errCursorCLIIsGrok),
+		}
 	}
 	version := detectRuntimeVersionWithEnvironment(runtimeName, executable, environment)
 	if runtimeName == transcriptcapture.RuntimeCopilot {
@@ -863,9 +873,16 @@ func writeIntegrationsTable(w io.Writer, report integrationsReport) {
 		}
 	}
 	_ = table.Flush()
+	grokConnected := slices.ContainsFunc(report.Runtimes, func(status integrationRuntimeStatus) bool {
+		return status.Runtime == transcriptcapture.RuntimeGrokBuild && status.Integration.State == integrationStateInstalled
+	})
 	for _, status := range report.Runtimes {
 		if status.Detection.State == integrationDetectionError {
 			_, _ = fmt.Fprintf(w, "\n%s detection error: %s\n", status.Runtime, status.Detection.Message)
+		}
+		// A user of Grok only, who already connected it, has nothing to fix.
+		if status.Detection.explain && (!grokConnected || status.Integration.State != integrationStateNotInstalled) {
+			_, _ = fmt.Fprintf(w, "\n%s not found: %s\n", status.Runtime, status.Detection.Message)
 		}
 		if status.Integration.State == integrationStateError {
 			_, _ = fmt.Fprintf(w, "\n%s integration error: %s\n", status.Runtime, status.Integration.Message)
@@ -1173,7 +1190,16 @@ func installBulkCmd(targets, args []string) int {
 		}
 		switch status.Detection.State {
 		case integrationDetectionNotFound:
-			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "not detected"})
+			result := bulkIntegrationResult{Runtime: status.Runtime, Result: "not detected"}
+			if status.Detection.explain {
+				result.Detail = status.Detection.Message
+				if status.Integration.State != integrationStateNotInstalled {
+					result.Result = "failed"
+					result.Detail = "the installed Cursor integration cannot be refreshed; `witself install cursor --routing-only` refreshes its rule and `witself uninstall cursor` removes it; " + result.Detail
+					exitCode = max(exitCode, 1)
+				}
+			}
+			results = append(results, result)
 			continue
 		case integrationDetectionError:
 			results = append(results, bulkIntegrationResult{Runtime: status.Runtime, Result: "failed", Detail: status.Detection.Message})

@@ -4724,7 +4724,19 @@ hooks never launch inference or another curator, and automatic delivery does not
 guarantee that the model follows the managed rule.
 
 Install also writes the managed fact-versus-native-memory routing policy for
-the selected runtime. Cursor uses
+the selected runtime. Cursor is now the Grok Build desktop app:
+`witself install cursor` covers the desktop app's files and the older Cursor
+CLI, and `witself install grok` covers the Grok Build terminal.
+`witself install cursor` needs the Cursor CLI installed, even when only the
+desktop app is used. Before each
+`mcp enable` or `mcp disable`, Witself checks that the command is the Cursor CLI,
+because the Grok installer can create a `cursor-agent` command that runs Grok.
+When only that command exists, Cursor is reported as not found with that reason
+(the `witself integrations` table leaves the reason out when Grok Build is
+connected and Cursor is not), and `witself install all` reports an already
+installed Cursor integration as failed; `witself install cursor --routing-only`
+still refreshes its rule.
+Cursor uses
 `~/.cursor/rules/witself-memory-routing.mdc` with `alwaysApply: true`
 frontmatter and dotted Witself MCP tool names. The rule is discovered for
 workspaces beneath the user's home through Cursor's ancestor rule search.
@@ -4766,7 +4778,9 @@ prompts for administrator access only for that system policy write. Codex uses
 user-scoped hooks because administrator-managed hook installation is not yet
 supported there. Native Windows Claude Code and Grok Build install core MCP and
 managed routing without transcript hooks because their current hook command
-fields use a POSIX execution contract. Native Windows Cursor is WSL-only. On
+fields use a POSIX execution contract. Native Windows Cursor is WSL-only: the
+vendor now ships a native Windows installer, but Witself has not been tested
+with it. On
 macOS and Linux, Grok Build and Cursor use their global user hook locations.
 Existing configuration is preserved, Witself handlers are idempotent, and
 unrelated hooks are not disabled. On macOS and Linux, pass `--user-hooks` to
@@ -4836,6 +4850,13 @@ the exact recorded MCP binding and managed block. If the MCP binding changed,
 uninstall fails closed and restores the routing block instead of deleting
 user-owned state. This ownership fence is part of the preview contract, not a
 claim of native OpenClaw plugin support.
+
+Cursor uninstall works when the recorded `cursor-agent` no longer exists, can no
+longer run, or now runs Grok Build. A record from an older Witself that did not
+save the path of the Cursor CLI still needs that CLI. Uninstall removes the
+Witself MCP entry, hooks, rule, and permission from Cursor's files under the
+same ownership checks and skips only the `mcp disable` command. It stops when the
+Witself entry in `~/.cursor/mcp.json` was changed or deleted.
 
 Antigravity uninstall never requires the runtime CLI. For a current binding it
 removes only the exact managed server entry from the shared MCP file, preserving

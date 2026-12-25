@@ -674,6 +674,16 @@ registration. It does not change Grok compatibility settings. If an operator
 chooses to disable all imported hooks or MCPs from a vendor, set
 `hooks = false` and/or `mcps = false` under `[compat.claude]` or
 `[compat.cursor]` in `$GROK_HOME/config.toml` before rerunning the install.
+Grok also loads always-applied Cursor rules. The installer warns when it loads
+Witself's Cursor rule, which tells Grok to follow its own `AGENTS.md` section
+instead. If the rule is from an older Witself without that text, the warning says so;
+run `witself install cursor --routing-only` to refresh it. `rules = false` under
+`[compat.cursor]` stops all Cursor rules.
+
+Cursor is now the Grok Build desktop app. `witself install cursor` covers the
+desktop app's files and the older Cursor CLI, and `witself install grok` covers
+the Grok Build terminal. `witself install cursor` needs the Cursor CLI installed,
+even when only the desktop app is used.
 
 ```sh
 witself uninstall codex

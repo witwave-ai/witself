@@ -44,6 +44,14 @@ surfaces are installed as one integration. This avoids conflicting provider
 names when another compatible runtime, including Grok Build when launched from
 a directory that causes it to scan Claude rules, also loads that global rule.
 
+Cursor is now the Grok Build desktop app. The Cursor row covers the desktop app's
+files and the older Cursor CLI, and `witself install cursor` needs that CLI, except
+with `--routing-only`;
+the Grok Build row covers the Grok Build terminal.
+Grok Build also loads always-applied Cursor rules, so the Cursor rule starts by
+telling a Grok Build terminal session to follow the Witself section of Grok's own
+`AGENTS.md` and to ignore the rule.
+
 Cursor receives a dedicated managed ancestor MDC rule with `alwaysApply: true` YAML
 frontmatter. Cursor discovers `.cursor/rules` while walking the current
 workspace and its ancestors, so the normal `~/.cursor/rules` location applies
