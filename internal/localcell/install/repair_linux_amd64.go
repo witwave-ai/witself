@@ -2,6 +2,8 @@ package install
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -17,8 +19,13 @@ const RepairSupported = true
 // repairTimeout is the stop budget the service host itself uses.
 const repairTimeout = 60 * time.Second
 
-// Repair clears the fault of an installed cell while no service host runs. It
-// starts nothing, asks no service manager and keeps the requested state.
+// Repair restores a missing or outdated entry of an installed cell, and then
+// clears its fault while no service host runs. It starts nothing, asks no
+// service manager and keeps the requested state.
+//
+// The two steps hold nothing between them. An entry that cannot be checked does
+// not stop the fault repair. Only an entry that was or may have been written
+// ends the command there, when its writing failed or the command was cancelled.
 func Repair(ctx context.Context, root string) RepairResult {
 	unreadable := RepairResult{Reason: RepairStateUnreadable, Record: "installation"}
 	root, err := lockfile.InstallationPhysicalPath(root)
@@ -37,23 +44,50 @@ func Repair(ctx context.Context, root string) RepairResult {
 	if err != nil {
 		return unreadable
 	}
-	repaired := cell.RepairFault(ctx, localcell.FaultRepairOptions{
-		InstallationID: id,
-		Binaries: func(ctx context.Context, d localcell.ServiceDescriptor) (localcell.Binaries, error) {
-			return repairBinaries(ctx, root, id, d)
-		},
-	})
-	result := RepairResult{
-		Reason: RepairReason(repaired.Reason), InstallationID: id, Record: repaired.Record,
-		DesiredState: repaired.DesiredState, Marked: repaired.Marked, Failures: repaired.Failures,
-		JournalTailDiscarded:    repaired.JournalTailDiscarded,
-		StaleBootRecordsRemoved: repaired.StaleBootRecordsRemoved,
-		RecordWriteFinished:     repaired.RecordWriteFinished,
-		MayHaveChanged:          repaired.MayHaveChanged,
-		StepsTaken:              repaired.StepsTaken,
-		Unfinished:              repaired.Unfinished,
-		Registration:            RepairUnregistered,
+	// The maintenance read is advice for the republication alone. The verb takes
+	// no operation lock and reads no pending update for it.
+	var republish bool
+	var cause RepairEntryCause
+	switch cell.MaintenanceAdvice() {
+	case localcell.MaintenanceClear:
+		republish, cause = repairEntryLooks(root)
+	case localcell.MaintenanceActive:
+		cause = RepairCauseMaintenance
+	default:
+		cause = RepairCauseUnreadable
 	}
+	var republished trust.RepublishResult
+	var refused error
+	var noDescriptor bool
+	if republish {
+		republished, refused = trust.Republish(ctx, root, id)
+		if republished.Written {
+			exists, err := removeHasDescriptor(root)
+			noDescriptor = err == nil && !exists
+		}
+	}
+	entry, ended := repairEntryOutcome(republish, cause, republished, refused, ctx.Err() != nil)
+	entry.NoDescriptor = noDescriptor
+	result := RepairResult{Reason: ended, MayHaveChanged: true, Entry: entry, EndedAtEntry: true}
+	if ended == "" {
+		repaired := cell.RepairFault(ctx, localcell.FaultRepairOptions{
+			InstallationID: id,
+			Binaries: func(ctx context.Context, d localcell.ServiceDescriptor) (localcell.Binaries, error) {
+				return repairBinaries(ctx, root, id, d)
+			},
+		})
+		result = RepairResult{
+			Reason: RepairReason(repaired.Reason), Record: repaired.Record,
+			DesiredState: repaired.DesiredState, Marked: repaired.Marked, Failures: repaired.Failures,
+			JournalTailDiscarded:    repaired.JournalTailDiscarded,
+			StaleBootRecordsRemoved: repaired.StaleBootRecordsRemoved,
+			RecordWriteFinished:     repaired.RecordWriteFinished,
+			MayHaveChanged:          repaired.MayHaveChanged,
+			StepsTaken:              repaired.StepsTaken,
+			Unfinished:              repaired.Unfinished,
+		}.withEntry(entry)
+	}
+	result.InstallationID, result.Registration = id, RepairUnregistered
 	// The record only selects the advice, so it cannot fail the repair.
 	switch paths, err := readRegistration(root, id); {
 	case err != nil:
@@ -62,6 +96,29 @@ func Repair(ctx context.Context, root string) RepairResult {
 		result.Registration, result.Unit = RepairRegistered, filepath.Base(paths.unit)
 	}
 	return result
+}
+
+// repairEntryLooks says whether the root looks complete enough to restore its
+// entry, and if not, why. A root without a manifest is not spoken of. A manifest
+// without the database's directory is what an installation or a removal leaves
+// when it is cut off.
+func repairEntryLooks(root string) (republish bool, cause RepairEntryCause) {
+	if there, cause := repairEntryLook(root, "manifest.json", RepairCauseNone); !there {
+		return false, cause
+	}
+	return repairEntryLook(root, "pg", RepairCauseIncomplete)
+}
+
+// repairEntryLook looks at one name. Only a proven absence has the given cause.
+func repairEntryLook(root, name string, absent RepairEntryCause) (there bool, cause RepairEntryCause) {
+	_, err := os.Lstat(filepath.Join(root, name))
+	switch {
+	case err == nil:
+		return true, RepairCauseNone
+	case errors.Is(err, os.ErrNotExist):
+		return false, absent
+	}
+	return false, RepairCauseUnreadable
 }
 
 // repairBinaries maps the stop programs of the recorded generation. The caller

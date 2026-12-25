@@ -1,0 +1,609 @@
+package install
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+)
+
+const (
+	repairEntryName       = "witself-service-host"
+	repairEntryTemporary  = ".witself-service-host.next"
+	repairEntryTransition = "service/transition.json"
+	repairEntryFence      = "journal/maintenance.json"
+)
+
+// repairEntryRecords are the records that clearing a fault writes.
+var repairEntryRecords = []string{removeDescriptor, "service/boot.json", "journal/operations.jsonl", "manifest.json"}
+
+// repairEntryCell is repairFixture with the text that its entry must have.
+func repairEntryCell(t *testing.T) (root, text string) {
+	t.Helper()
+	root = repairFixture(t)
+	text, err := filepath.Rel(root, serviceDescriptor(t, root).Payload.Host)
+	removeMust(t, err)
+	repairEntryIs(t, root, text)
+	return root, text
+}
+
+func repairEntryIs(t *testing.T, root, want string) {
+	t.Helper()
+	if text, err := os.Readlink(filepath.Join(root, repairEntryName)); err != nil || text != want {
+		t.Fatal("the entry does not name the activated generation's host")
+	}
+}
+
+func repairEntryGone(t *testing.T, root string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(root, name)); err != nil {
+			t.Fatal("the fixture misses a name that the row removes")
+		}
+		removeMust(t, os.RemoveAll(filepath.Join(root, name)))
+	}
+}
+
+func repairEntryAbsent(t *testing.T, root string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s is there", name)
+		}
+	}
+}
+
+// repairEntryRun repairs the cell and requires the whole result, and a tree that
+// differs in nothing but the named files. It fills in what every row shares.
+func repairEntryRun(ctx context.Context, t *testing.T, root string, want RepairResult, changed ...string) {
+	t.Helper()
+	want.InstallationID, want.Registration = removeID, RepairUnregistered
+	before := removeSnapshot(t, root)
+	if got := Repair(ctx, root); got != want {
+		t.Fatalf("result = %+v, want %+v", got, want)
+	}
+	after := removeSnapshot(t, root)
+	for _, name := range changed {
+		delete(before, filepath.Join(root, name))
+		delete(after, filepath.Join(root, name))
+	}
+	if !maps.Equal(before, after) {
+		t.Fatalf("the command changed more than %q", changed)
+	}
+}
+
+// repairEntryLive records a live child as the cell's server and returns how to
+// ask whether it still runs.
+func repairEntryLive(t *testing.T, root string) (alive func() bool) {
+	t.Helper()
+	pid := removeChild(t)
+	start, running := removeChildIdentity(t, pid)
+	if !running {
+		t.Fatal("the synthetic program did not start")
+	}
+	removeProcess(t, root, "server", pid, start)
+	return func() bool { _, alive := removeChildIdentity(t, pid); return alive }
+}
+
+// repairEntryEdit changes one record of the fixture as JSON and keeps its
+// numbers as they are.
+func repairEntryEdit(t *testing.T, root, name string, change func(map[string]any)) {
+	t.Helper()
+	decoder := json.NewDecoder(bytes.NewReader(fixtureBytes(t, filepath.Join(root, name))))
+	decoder.UseNumber()
+	var record map[string]any
+	removeMust(t, decoder.Decode(&record))
+	change(record)
+	removeJSON(t, root, name, record)
+}
+
+func repairEntryJournal(t *testing.T, root string, change func(active string, rows map[string]any)) {
+	t.Helper()
+	active := serviceDescriptor(t, root).Payload.Generation
+	repairEntryEdit(t, root, "payload/handoff.json", func(journal map[string]any) {
+		change(active, journal["generations"].(map[string]any))
+	})
+}
+
+// repairEntryRefused proves what a fixture is about: the republication itself
+// gives the reason and changes nothing.
+func repairEntryRefused(t *testing.T, root string, want trust.Reason) {
+	t.Helper()
+	before := removeSnapshot(t, root)
+	if got, err := trust.Republish(t.Context(), root, removeID); err != want || got != (trust.RepublishResult{}) {
+		t.Fatalf("the fixture's republication gives %+v and %v, want %s", got, err, want)
+	}
+	if !maps.Equal(before, removeSnapshot(t, root)) {
+		t.Fatal("the fixture's republication changed the tree")
+	}
+}
+
+func repairEntryOutdated(t *testing.T, root string) {
+	t.Helper()
+	removeWrite(t, root, "payload/handoff.json", []byte(`{"version":1,"revision":3,"generations":{}}`+"\n"))
+	repairEntryRefused(t, root, trust.ReasonInstallationOutdated)
+}
+
+func repairEntryActivating(t *testing.T, root string) {
+	t.Helper()
+	repairEntryJournal(t, root, func(active string, rows map[string]any) {
+		row := rows[active].(map[string]any)
+		row["state"], row["receipt"], row["activation_revision"] = "activating", nil, 0
+	})
+	repairEntryRefused(t, root, trust.ReasonHandoffTransition)
+}
+
+// repairEntryRegressed takes the activated generation's own record out of the
+// trust state.
+func repairEntryRegressed(t *testing.T, root string) {
+	t.Helper()
+	var document string
+	repairEntryJournal(t, root, func(active string, rows map[string]any) {
+		document = rows[active].(map[string]any)["staging_anchor"].(map[string]any)["document"].(string)
+	})
+	repairEntryEdit(t, root, "trust/trust-state.json", func(state map[string]any) {
+		installed := state["installed"].(map[string]any)
+		if installed[document] == nil {
+			t.Fatal("the fixture's trust state has no record of its generation")
+		}
+		delete(installed, document)
+	})
+	repairEntryRefused(t, root, trust.ReasonInstallationRegressed)
+}
+
+// repairEntrySuperseded adds a superseded row whose trust record is gone.
+func repairEntrySuperseded(t *testing.T, root string) {
+	t.Helper()
+	const other = "stable-9-0000000000000009"
+	repairEntryJournal(t, root, func(active string, rows map[string]any) {
+		receipt := maps.Clone(rows[active].(map[string]any)["receipt"].(map[string]any))
+		receipt["generation"] = other
+		rows[other] = map[string]any{
+			"state": "superseded", "receipt": receipt, "activation_revision": 1,
+			"predecessor": map[string]any{"generation": "", "activation_revision": 0}, "update_binding": nil,
+			"staging_anchor": map[string]any{"document": strings.Repeat("0", 64), "installed": strings.Repeat("0", 64)},
+		}
+	})
+	repairEntryRefused(t, root, trust.ReasonInstallationRegressed)
+}
+
+func repairEntryFenced(t *testing.T, root string) {
+	t.Helper()
+	removeJSON(t, root, repairEntryFence, map[string]any{
+		"generation": 1, "operation_id": "update-1", "since": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+	})
+}
+
+// repairEntryContext ends for the command at the first look at it that finds
+// what the row waits for, and stays ended.
+type repairEntryContext struct {
+	context.Context
+	found func() bool
+	ended bool
+}
+
+func (c *repairEntryContext) Err() error {
+	if c.ended = c.ended || c.found(); c.ended {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestRepairEntry(t *testing.T) {
+	right := RepairEntry{State: RepairEntryRight}
+	written := RepairEntry{State: RepairEntryWritten}
+	undescribed := RepairEntry{State: RepairEntryWritten, NoDescriptor: true}
+	blocked := RepairEntry{Cause: RepairCauseBlocked, Leaf: repairEntryName}
+	cancelledEntry := RepairEntry{Cancelled: true}
+	cause := func(cause RepairEntryCause) RepairEntry { return RepairEntry{Cause: cause} }
+	// The answers of the fault repair for the fixture, stopped and healthy or
+	// asked to run and faulted, beside what is known of the entry.
+	healthy := func(reason RepairReason, entry RepairEntry) RepairResult {
+		return RepairResult{Reason: reason, DesiredState: "stopped", MayHaveChanged: entry.State == RepairEntryWritten, Entry: entry}
+	}
+	faulted := func(reason RepairReason, entry RepairEntry) RepairResult {
+		repaired := reason == RepairRepaired
+		return RepairResult{Reason: reason, DesiredState: "running", Marked: true, MayHaveChanged: repaired, StepsTaken: repaired, Entry: entry}
+	}
+	// settled is the answer after a repair that cleared the fixture's fault.
+	settled := func(reason RepairReason, entry RepairEntry) RepairResult {
+		result := healthy(reason, entry)
+		result.DesiredState = "running"
+		return result
+	}
+	cancelled := func(t *testing.T) context.Context {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		return ctx
+	}
+
+	t.Run("E1", func(t *testing.T) {
+		root, text := repairEntryCell(t)
+		before, err := os.Lstat(filepath.Join(root, repairEntryName))
+		removeMust(t, err)
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, right))
+		after, err := os.Lstat(filepath.Join(root, repairEntryName))
+		if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+			t.Fatal("a right entry was written again")
+		}
+		repairEntryIs(t, root, text)
+	})
+	t.Run("E2", func(t *testing.T) {
+		root, text := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, written), repairEntryName)
+		repairEntryIs(t, root, text)
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, right))
+	})
+	t.Run("E3", func(t *testing.T) {
+		root, text := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		removeMust(t, os.Symlink("payload/stable-9-0000000000000009/service_host/"+repairEntryName, filepath.Join(root, repairEntryName)))
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, written), repairEntryName)
+		repairEntryIs(t, root, text)
+	})
+	t.Run("E4", func(t *testing.T) {
+		root, text := repairEntryCell(t)
+		before := repairFault(t, root, "running", true)
+		repairEntryGone(t, root, repairEntryName)
+		repairEntryRun(t.Context(), t, root, faulted(RepairRepaired, written), append(repairEntryRecords, repairEntryName)...)
+		repairCleared(t, root, before)
+		repairEntryIs(t, root, text)
+	})
+	// A step that wrote the entry is told beside a refusal of the fault repair.
+	t.Run("E4/refused", func(t *testing.T) {
+		root, text := repairEntryCell(t)
+		d := repairFault(t, root, "running", true)
+		d.DesiredState, d.Revision = "stopped", d.Revision+1
+		removeJSON(t, root, repairEntryTransition, d)
+		repairEntryGone(t, root, repairEntryName)
+		want := faulted(RepairRecordWritePending, written)
+		want.MayHaveChanged = true
+		repairEntryRun(t.Context(), t, root, want, repairEntryName)
+		repairEntryIs(t, root, text)
+	})
+	t.Run("E5", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		removeWrite(t, root, repairEntryName, []byte("foreign"))
+		repairEntryRun(t.Context(), t, root, healthy(RepairEntryBlocked, blocked))
+	})
+	t.Run("E6", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		before := repairFault(t, root, "running", true)
+		repairEntryGone(t, root, repairEntryName)
+		removeWrite(t, root, repairEntryName, []byte("foreign"))
+		repairEntryRun(t.Context(), t, root, faulted(RepairRepaired, blocked), repairEntryRecords...)
+		repairCleared(t, root, before)
+		repairEntryRun(t.Context(), t, root, settled(RepairEntryBlocked, blocked))
+	})
+	t.Run("E7", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		removeWrite(t, root, repairEntryTemporary, []byte("foreign"))
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, right))
+		repairEntryGone(t, root, repairEntryName)
+		repairEntryRun(t.Context(), t, root, healthy(RepairEntryBlocked, RepairEntry{Cause: RepairCauseBlocked, Leaf: repairEntryTemporary}))
+	})
+	// A finished write is told as none; the next run gives the new reason.
+	for _, row := range []struct {
+		name    string
+		prepare func(*testing.T, string)
+		entry   RepairEntry
+		next    RepairReason
+	}{
+		{"blocked", func(t *testing.T, root string) {
+			repairEntryGone(t, root, repairEntryName)
+			removeWrite(t, root, repairEntryName, []byte("foreign"))
+		}, blocked, RepairEntryBlocked},
+		{"outdated", repairEntryOutdated, cause(RepairCauseReinstall), RepairReinstallRequired},
+	} {
+		t.Run("E8/"+row.name, func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			removeJSON(t, root, repairEntryTransition, serviceDescriptor(t, root))
+			row.prepare(t, root)
+			want := healthy(RepairNone, row.entry)
+			want.MayHaveChanged, want.RecordWriteFinished = true, true
+			repairEntryRun(t.Context(), t, root, want, repairEntryTransition)
+			repairEntryAbsent(t, root, repairEntryTransition)
+			repairEntryRun(t.Context(), t, root, healthy(row.next, row.entry))
+		})
+	}
+	t.Run("E9", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		removeHeld(t, root, ".service-host.lock")
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, cause(RepairCauseBusy)))
+	})
+	t.Run("E10", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairFault(t, root, "running", true)
+		repairEntryGone(t, root, repairEntryName)
+		repairControl(t, root, http.StatusOK)
+		removeHeld(t, root, ".service-host.lock")
+		repairEntryRun(t.Context(), t, root, faulted(RepairHostRunning, cause(RepairCauseBusy)))
+	})
+	t.Run("E11", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		repairEntryActivating(t, root)
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, cause(RepairCauseNothing)))
+		repairFault(t, root, "running", true)
+		repairEntryRun(t.Context(), t, root, faulted(RepairRepaired, cause(RepairCauseNothing)), repairEntryRecords...)
+	})
+	for name, fence := range map[string]func(*testing.T, string){
+		"E12": repairEntryFenced,
+		"E13": func(t *testing.T, root string) { removeWrite(t, root, repairEntryFence, []byte("{")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			repairEntryGone(t, root, repairEntryName)
+			fence(t, root)
+			repairEntryRun(t.Context(), t, root, healthy(RepairNone, cause(RepairCauseMaintenance)))
+			repairFault(t, root, "running", true)
+			repairEntryRun(t.Context(), t, root, faulted(RepairMaintenance, cause(RepairCauseMaintenance)))
+		})
+	}
+	t.Run("E13b", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		removeMust(t, os.Chmod(filepath.Join(root, "journal"), 0o755))
+		repairEntryAbsent(t, root, repairEntryFence)
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, cause(RepairCauseUnreadable)))
+	})
+	t.Run("E14/descriptor", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		d := serviceDescriptor(t, root)
+		d.DesiredState = "maintenance"
+		removeJSON(t, root, removeDescriptor, d)
+		want := RepairResult{Reason: RepairNone, Entry: cause(RepairCauseMaintenance)}
+		repairEntryRun(t.Context(), t, root, want)
+		d.Faulted = true
+		removeJSON(t, root, removeDescriptor, d)
+		want.Reason, want.Marked = RepairMaintenance, true
+		repairEntryRun(t.Context(), t, root, want)
+	})
+	t.Run("E14/transition", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		d := serviceDescriptor(t, root)
+		d.DesiredState, d.Revision = "maintenance", d.Revision+1
+		removeJSON(t, root, repairEntryTransition, d)
+		repairEntryRun(t.Context(), t, root, healthy(RepairMaintenance, cause(RepairCauseMaintenance)))
+	})
+	for name, row := range map[string]struct{ file, desired string }{
+		"service": {removeDescriptor, ""}, "transition": {repairEntryTransition, "stopped"}, "supervisor": {"service/supervisor.json", "stopped"},
+	} {
+		t.Run("E15/"+name, func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			repairEntryGone(t, root, repairEntryName)
+			removeWrite(t, root, row.file, []byte("{"))
+			repairEntryRun(t.Context(), t, root, RepairResult{Reason: RepairStateUnreadable, Record: name, DesiredState: row.desired, Entry: cause(RepairCauseUnreadable)})
+		})
+	}
+
+	// An installation whose entry this build cannot judge. The fault repair
+	// needs the installed programs only for a program that still runs.
+	reinstall := cause(RepairCauseReinstall)
+	for _, row := range []struct {
+		name    string
+		prepare func(*testing.T, string)
+	}{{"E16", repairEntryOutdated}, {"E19/no_fault", repairEntryRegressed}, {"E20/no_fault", repairEntrySuperseded}} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			repairEntryGone(t, root, repairEntryName)
+			row.prepare(t, root)
+			repairEntryRun(t.Context(), t, root, healthy(RepairReinstallRequired, reinstall))
+		})
+	}
+	t.Run("E17", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		before := repairFault(t, root, "running", true)
+		repairEntryOutdated(t, root)
+		repairEntryRun(t.Context(), t, root, faulted(RepairRepaired, reinstall), repairEntryRecords...)
+		repairCleared(t, root, before)
+		repairEntryRun(t.Context(), t, root, settled(RepairReinstallRequired, reinstall))
+	})
+	for _, row := range []struct {
+		name    string
+		prepare func(*testing.T, string)
+	}{{"E18", repairEntryOutdated}, {"E19/live", repairEntryRegressed}} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			repairFault(t, root, "running", true)
+			alive := repairEntryLive(t, root)
+			row.prepare(t, root)
+			repairEntryRun(t.Context(), t, root, faulted(RepairBinariesUnavailable, reinstall))
+			if !alive() {
+				t.Fatal("the recorded program was stopped without verified programs")
+			}
+		})
+	}
+	t.Run("E20/live", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		before := repairFault(t, root, "running", true)
+		alive := repairEntryLive(t, root)
+		repairEntrySuperseded(t, root)
+		repairEntryRun(t.Context(), t, root, faulted(RepairRepaired, reinstall), append(repairEntryRecords, "run/server.json")...)
+		repairCleared(t, root, before)
+		if alive() {
+			t.Fatal("the recorded program survived the repair")
+		}
+		repairEntryRun(t.Context(), t, root, settled(RepairReinstallRequired, reinstall))
+	})
+
+	// Roots that an installation or a removal left unfinished.
+	t.Run("E21/record_only", func(t *testing.T) {
+		parent, err := filepath.EvalSymlinks(t.TempDir())
+		removeMust(t, err)
+		root := filepath.Join(parent, "c")
+		t.Setenv("WITSELF_RUNTIME", "local")
+		removeMust(t, trust.CreateInstallation(t.Context(), root, removeID))
+		repairEntryRun(t.Context(), t, root, RepairResult{Reason: RepairNone})
+	})
+	t.Run("E21/no_manifest", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName, "manifest.json")
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, RepairEntry{}))
+		repairEntryFenced(t, root)
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, cause(RepairCauseMaintenance)))
+	})
+	t.Run("E22/removal", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName, "service", "pg")
+		repairEntryRun(t.Context(), t, root, RepairResult{Reason: RepairNone, Entry: cause(RepairCauseIncomplete)})
+		repairEntryAbsent(t, root, repairEntryName)
+	})
+	t.Run("E22/installation", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairEntryGone(t, root, "service", "pg")
+		removeOpenOperation(t, root, "install")
+		repairEntryEdit(t, root, "manifest.json", func(m map[string]any) { m["installed"] = false })
+		repairEntryRun(t.Context(), t, root, RepairResult{Reason: RepairNone, Entry: cause(RepairCauseIncomplete)})
+	})
+	for _, row := range []struct {
+		name string
+		gone []string
+		want RepairResult
+	}{
+		{name: "E23", gone: []string{repairEntryName}, want: healthy(RepairNone, written)},
+		{name: "E24/removal", gone: []string{repairEntryName, removeDescriptor}, want: RepairResult{Reason: RepairNone, MayHaveChanged: true, Entry: undescribed}},
+		{name: "E24/never_started", gone: []string{repairEntryName, "service"}, want: RepairResult{Reason: RepairNone, MayHaveChanged: true, Entry: undescribed}},
+		{name: "E25", gone: []string{repairEntryName, "service", "pg/base"}, want: RepairResult{Reason: RepairNone, MayHaveChanged: true, Entry: undescribed}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, text := repairEntryCell(t)
+			removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
+			removeWrite(t, root, "pg/base/1/1", []byte("data"))
+			repairEntryGone(t, root, row.gone...)
+			repairEntryRun(t.Context(), t, root, row.want, repairEntryName)
+			repairEntryIs(t, root, text)
+			// The next run finds the entry right and says nothing more.
+			next := row.want
+			next.MayHaveChanged, next.Entry = false, right
+			repairEntryRun(t.Context(), t, root, next)
+		})
+	}
+	// Another error than absence cannot be produced at the command, because its
+	// earlier steps need the same folder. So this row asks the looks themselves,
+	// below a file in place of the folder.
+	t.Run("E26", func(t *testing.T) {
+		dir := t.TempDir()
+		removeWrite(t, dir, "file", nil)
+		file := filepath.Join(dir, "file")
+		if republish, got := repairEntryLooks(file); republish || got != RepairCauseUnreadable {
+			t.Fatalf("a failed look gives %v and %q", republish, got)
+		}
+		for name, absent := range map[string]RepairEntryCause{"manifest.json": RepairCauseNone, "pg": RepairCauseIncomplete} {
+			if there, got := repairEntryLook(file, name, absent); there || got != RepairCauseUnreadable {
+				t.Fatalf("a failed look at %s gives %v and %q", name, there, got)
+			}
+			if there, got := repairEntryLook(dir, name, absent); there || got != absent {
+				t.Fatalf("an absent %s gives %v and %q", name, there, got)
+			}
+		}
+	})
+
+	// A cancelled command.
+	t.Run("E27", func(t *testing.T) {
+		root, text := repairEntryCell(t)
+		repairEntryGone(t, root, repairEntryName)
+		repairEntryRun(cancelled(t), t, root, healthy(RepairNone, cancelledEntry))
+		repairEntryRun(t.Context(), t, root, healthy(RepairNone, written), repairEntryName)
+		repairEntryIs(t, root, text)
+	})
+	for _, row := range []struct {
+		name  string
+		block bool
+		want  RepairResult
+	}{{"right", false, healthy(RepairNone, right)}, {"blocked", true, healthy(RepairEntryBlocked, blocked)}} {
+		t.Run("E28/"+row.name, func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			if row.block {
+				repairEntryGone(t, root, repairEntryName)
+				removeWrite(t, root, repairEntryName, []byte("foreign"))
+			}
+			// The first look at the context after the session of the republication
+			// has let go of the host lock is the command's own.
+			held := false
+			ctx := &repairEntryContext{Context: t.Context(), found: func() bool {
+				guard, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
+				if errors.Is(err, lockfile.ErrBusy) {
+					held = true
+					return false
+				}
+				removeMust(t, err)
+				removeMust(t, guard.Close())
+				return held
+			}}
+			repairEntryRun(ctx, t, root, row.want)
+			if !ctx.ended {
+				t.Fatal("the command did not look at the context after the republication")
+			}
+		})
+	}
+	for _, fault := range []bool{false, true} {
+		name, next := "E29/a", healthy(RepairNone, right)
+		if fault {
+			name, next = "E29/b", faulted(RepairRepaired, right)
+		}
+		t.Run(name, func(t *testing.T) {
+			root, text := repairEntryCell(t)
+			changed := []string{}
+			if fault {
+				repairFault(t, root, "running", true)
+				changed = repairEntryRecords
+			}
+			repairEntryGone(t, root, repairEntryName)
+			ctx := &repairEntryContext{Context: t.Context(), found: func() bool {
+				_, err := os.Lstat(filepath.Join(root, repairEntryName))
+				return err == nil
+			}}
+			repairEntryRun(ctx, t, root, RepairResult{Reason: RepairNotStopped, MayHaveChanged: true, Entry: written, EndedAtEntry: true}, repairEntryName)
+			repairEntryIs(t, root, text)
+			repairEntryAbsent(t, root, repairEntryTemporary)
+			repairEntryRun(t.Context(), t, root, next, changed...)
+		})
+	}
+
+	for name, damage := range map[string]func(*testing.T, string){
+		"lock":  func(t *testing.T, root string) { repairEntryGone(t, root, "trust/.trust-state.lock") },
+		"state": func(t *testing.T, root string) { removeWrite(t, root, "trust/trust-state.json", []byte("{")) },
+	} {
+		t.Run("E33/"+name, func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			repairEntryGone(t, root, repairEntryName)
+			damage(t, root)
+			for range 2 {
+				repairEntryRun(t.Context(), t, root, healthy(RepairNone, cause(RepairCauseUnreadable)))
+			}
+		})
+	}
+	for _, row := range []struct {
+		name    string
+		prepare func(*testing.T, string)
+		entry   RepairEntry
+	}{
+		{"fence", repairEntryFenced, cancelledEntry},
+		{"no_pg", func(t *testing.T, root string) { repairEntryGone(t, root, "pg") }, cancelledEntry},
+		{"no_manifest", func(t *testing.T, root string) { repairEntryGone(t, root, "manifest.json") }, RepairEntry{}},
+	} {
+		t.Run("E35/"+row.name, func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			repairEntryGone(t, root, repairEntryName)
+			row.prepare(t, root)
+			repairEntryRun(cancelled(t), t, root, healthy(RepairNone, row.entry))
+			repairEntryAbsent(t, root, repairEntryName)
+		})
+	}
+}
