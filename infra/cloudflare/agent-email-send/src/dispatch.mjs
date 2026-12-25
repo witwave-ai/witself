@@ -41,6 +41,12 @@ const RECEIPT_FINALIZATION_STATES = new Set([
   "accepted",
 ]);
 const MAX_PROVIDER_MESSAGE_ID_BYTES = 512;
+// A valid text field may contain 256 KiB of single-byte control characters.
+// JSON encodes each of those as a six-byte \u00xx escape, so the signed
+// envelope needs substantially more room than the decoded text contract.
+// validateDispatch still enforces the independent 256 KiB text limit.
+export const MAX_BODY_BYTES = 2 * 1024 * 1024;
+export const FRONTDOOR_LIMIT_PER_MINUTE = 1000;
 export const RECEIPT_IDEMPOTENCY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const PROVIDER_ROUTE_TTL_MS = 400 * 24 * 60 * 60 * 1000;
 
@@ -335,6 +341,11 @@ export class OutboundReceipt {
     if (path === "/receipt-replay") {
       return this.receiptReplay(request);
     }
+    if (path === "/expire") {
+      const receipt = await this.state.storage.get("receipt");
+      if (receipt) await this.fenceExistingReceiptExpiry(receipt);
+      return new Response(null, { status: 204 });
+    }
     if (path !== "/dispatch") {
       return new Response("not found", { status: 404 });
     }
@@ -390,7 +401,7 @@ export class OutboundReceipt {
           errorCode: "provider_outcome_ambiguous",
         }), 503);
       }
-      if (existing.route_pending) {
+      if (existing.route_pending && !existingExpired) {
         try {
           await this.scheduleRouteRepair(
             existing.route_attempts ?? 1,
@@ -681,7 +692,7 @@ export class OutboundReceipt {
 
   async deleteExpiredReceipt(existing) {
     const now = Date.now();
-    return this.state.storage.transaction(async (transaction) => {
+    const expired = await this.state.storage.transaction(async (transaction) => {
       const current = await transaction.get("receipt");
       const routeMatches = (
         current?.route === undefined && existing?.route === undefined
@@ -702,13 +713,15 @@ export class OutboundReceipt {
       ) {
         return false;
       }
-      // These are SQLite-backed Durable Objects. Direct storage operations
-      // participate in the surrounding explicit transaction, while only
-      // deleteAll fully deallocates the object's hidden storage metadata.
-      // The compatibility date also makes deleteAll clear the alarm.
-      await this.state.storage.deleteAll();
       return true;
     });
+    // Only deleteAll removes the object's hidden metadata too and, with this
+    // compatibility date, its alarm, but SQLite storage refuses it inside a
+    // transaction. Never await anything between the decision and this call: a
+    // storage operation holds back every other event of the object until this
+    // code has run on, so no new receipt can be written in between.
+    if (expired) await this.state.storage.deleteAll();
+    return expired;
   }
 
   async fenceExistingReceiptExpiry(existing) {
@@ -790,8 +803,9 @@ export class OutboundReceipt {
 }
 
 export class ProviderRoute {
-  constructor(state) {
+  constructor(state, env) {
     this.state = state;
+    this.env = env;
   }
 
   async ensureExpiryAlarm() {
@@ -836,6 +850,18 @@ export class ProviderRoute {
   }
 
   async alarm() {
+    // Earlier releases could never remove an expired receipt, and its alarm gave
+    // up. This route is the only record that still names such a receipt, and it
+    // expires long after it, so it takes it along.
+    try {
+      const { send_id: sendId } = await this.state.storage.get("route");
+      const id = this.env.RECEIPTS.idFromName(sendId);
+      await this.env.RECEIPTS.get(id).fetch("https://receipt.internal/expire", {
+        method: "POST",
+      });
+    } catch {
+      // A receipt that cannot be reached must not keep the route.
+    }
     if (typeof this.state.storage.deleteAll === "function") {
       await this.state.storage.deleteAll();
     }

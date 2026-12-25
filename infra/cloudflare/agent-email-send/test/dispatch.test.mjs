@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import test from "node:test";
 import {
+  FRONTDOOR_LIMIT_PER_MINUTE,
+  MAX_BODY_BYTES,
   OutboundReceipt,
   ProviderRoute,
   PROVIDER_ROUTE_TTL_MS,
@@ -9,16 +11,12 @@ import {
   durableObjectReceiptReplay,
   validateDispatch,
 } from "../src/dispatch.mjs";
-import adapter, {
-  failure,
-  FRONTDOOR_LIMIT_PER_MINUTE,
-  MAX_BODY_BYTES,
-  RECEIPT_PROOF_SCHEMA,
-  RECEIPT_REPLAY_AUDIENCE,
-} from "../src/index.js";
+import adapter, { failure } from "../src/index.js";
 import {
   DISPATCH_SCHEMA,
   HEADERS,
+  RECEIPT_PROOF_SCHEMA,
+  RECEIPT_REPLAY_AUDIENCE,
   sha256Hex,
   signatureInput,
 } from "../src/signature.mjs";
@@ -44,7 +42,7 @@ function storage(initial) {
     : structuredClone(value);
   const values = new Map(initial ? [["receipt", clone(initial)]] : []);
   let alarmAt = null;
-  let activeTransaction = null;
+  let transactionActive = false;
   let deleteAllCalls = 0;
   let tail = Promise.resolve();
   const exclusively = (callback) => {
@@ -69,11 +67,8 @@ function storage(initial) {
       return exclusively(() => { values.set(key, clone(value)); });
     },
     async deleteAll() {
-      if (activeTransaction) {
-        activeTransaction.values.clear();
-        activeTransaction.alarmAt = null;
-        activeTransaction.deleteAllCalls += 1;
-        return;
+      if (transactionActive) {
+        throw new Error("Cannot call deleteAll() within a transaction");
       }
       return exclusively(() => {
         values.clear();
@@ -95,26 +90,19 @@ function storage(initial) {
         const draft = new Map(
           [...values].map(([key, value]) => [key, clone(value)]),
         );
-        const transactionState = {
-          values: draft,
-          alarmAt,
-          deleteAllCalls: 0,
-        };
         const transaction = {
           async get(key) { return clone(draft.get(key)); },
           async put(key, value) { draft.set(key, clone(value)); },
           async delete(key) { draft.delete(key); },
         };
-        activeTransaction = transactionState;
+        transactionActive = true;
         try {
           const result = await callback(transaction);
           values.clear();
           for (const [key, value] of draft) values.set(key, clone(value));
-          alarmAt = transactionState.alarmAt;
-          deleteAllCalls += transactionState.deleteAllCalls;
           return clone(result);
         } finally {
-          activeTransaction = null;
+          transactionActive = false;
         }
       });
     },
@@ -1298,6 +1286,19 @@ test("expired legacy receipt is retired without a provider call", async () => {
   assert.equal((await result.json()).state, "ambiguous");
   assert.equal(receiptStorage.values.has("receipt"), false);
   assert.equal(sends, 0);
+});
+
+test("an expired receipt with a pending route is retired without a new alarm", async () => {
+  const receiptStorage = storage(acceptedReceipt({
+    expires_at: new Date(Date.now() - 60_000).toISOString(),
+  }));
+  const durable = new OutboundReceipt({ storage: receiptStorage }, {});
+
+  const result = await durable.fetch(request());
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).provider_message_id, "provider-message-1");
+  assert.equal(receiptStorage.values.size, 0);
+  assert.equal(receiptStorage.alarmAt, null);
 });
 
 test("known provider throttling is retryable and content-free", async () => {

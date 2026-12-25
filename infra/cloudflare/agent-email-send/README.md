@@ -84,6 +84,11 @@ may repeat the exact signed envelope to read this receipt, but the adapter never
 starts another provider call after its own boundary became ambiguous. Exact
 provider-route re-registration does not extend the fixed 400-day expiry.
 
+Earlier releases could not remove an expired receipt: its alarm failed until the
+platform gave up. The next request for that send ID removes such a receipt, or
+its provider route does when it expires. An old receipt without a route, such as
+that of a send the provider never accepted, stays until a request meets it.
+
 The public dispatch endpoint first consumes only a domain-separated,
 SHA-256-hashed connecting-IP Rate Limiter lane. It then authenticates the
 Ed25519 signature over the declared body digest without reading the body.

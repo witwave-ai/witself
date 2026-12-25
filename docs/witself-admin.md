@@ -394,7 +394,8 @@ witself-admin admin delete --id ADMIN_ID --yes
 `mint` requires `--handle`; its returned raw token is shown only at mint time.
 By default it saves to the managed `admin.token` if that path does not already
 exist. `--out` chooses an explicit destination. `revoke` disables the admin;
-`delete` requires prior revocation and `--yes`, and prints text output.
+`delete` requires prior revocation and `--yes`, and prints text output. A
+`delete` that failed half way can be run again and finishes what is left.
 
 ## Signup invites
 

@@ -1025,23 +1025,32 @@ async function handleAdmins(request, env, url) {
       // active admin. Matches the "revoke before delete" rhythm.
       return err("revoke before delete", 409);
     }
-    await env.DIRECTORY.delete(`admin:${adminID}`);
+    // The record goes last. While it is there, a delete that KV refused half
+    // way can be repeated, and every step below can run again.
     if (rec.token_hash) {
-      // Refresh the tombstone alongside the admintok delete. Delete
-      // is only reachable after revoke (guarded above), so the
-      // tombstone should already be present — but a fresh write
-      // resets the TTL clock, covering the case where delete follows
-      // a long-idle revoke by many minutes.
-      await env.DIRECTORY.put(
-        `adminrev:${rec.token_hash}`,
-        JSON.stringify({ admin_id: adminID, revoked_at: rec.disabled_at }),
-        { expirationTtl: ADMIN_REVOKE_TOMBSTONE_TTL_SEC }
-      );
+      // Revoke wrote the tombstone, and every location has read the disabled
+      // record long before it expires, so it is not renewed: KV would refuse a
+      // second write within a second. Only a revoke that was cut short leaves
+      // none.
+      const tombstone = `adminrev:${rec.token_hash}`;
+      if (!(await env.DIRECTORY.get(tombstone))) {
+        await env.DIRECTORY.put(
+          tombstone,
+          JSON.stringify({ admin_id: adminID, revoked_at: rec.disabled_at }),
+          { expirationTtl: ADMIN_REVOKE_TOMBSTONE_TTL_SEC }
+        );
+      }
       await env.DIRECTORY.delete(`admintok:${rec.token_hash}`);
     }
     if (rec.handle) {
-      await env.DIRECTORY.delete(`adminh:${rec.handle}`);
+      // An earlier try may have released the handle, and a new admin may hold
+      // it by now.
+      const holder = await env.DIRECTORY.get(`adminh:${rec.handle}`, { type: "json" });
+      if (!holder?.admin_id || holder.admin_id === adminID) {
+        await env.DIRECTORY.delete(`adminh:${rec.handle}`);
+      }
     }
+    await env.DIRECTORY.delete(`admin:${adminID}`);
     return new Response(null, { status: 204 });
   }
 
@@ -2410,6 +2419,39 @@ function codeAttempts(state, codeHash) {
   return state.attempts_code_hash === codeHash ? state.attempts ?? 0 : 0;
 }
 
+// deleteAfterCommit deletes a KV record once the cell has rotated credentials
+// or moved an address. The answer is settled by then and waits for no delete:
+// one that KV refuses, or holds longer than the caller waits, must not cost the
+// owner the answer. The delete is sent at once. A refused one is logged and
+// tried once more, more than a second later, because KV takes one write per
+// second to one key. If that is refused too, the record ends with the lifetime
+// it was stored with. The log names the kind of record only: the rest of a key
+// can be a token hash.
+//
+// codeHash names the spent code. A write that made KV refuse the first delete
+// may have stored a newer code, so the retry deletes the spent one only.
+function deleteAfterCommit(env, ctx, kind, id, accountId, codeHash) {
+  const key = `${kind}:${id}`;
+  const attempt = async (number) => {
+    try {
+      if (number > 1 && codeHash) {
+        const stored = await env.DIRECTORY.get(key, { type: "json" });
+        if (stored?.code_hash !== codeHash) return true;
+      }
+      await env.DIRECTORY.delete(key);
+      return true;
+    } catch {
+      console.log(`kv-cleanup: delete failed for ${accountId} (record=${kind} attempt=${number} reason=kv_delete_error)`);
+      return false;
+    }
+  };
+  ctx.waitUntil((async () => {
+    if (await attempt(1)) return;
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await attempt(2);
+  })());
+}
+
 // handleRecover is POST /v1/accounts/{id}:recover — lost-token recovery, the
 // one UNAUTHENTICATED account verb (the caller has nothing left to present).
 // Two modes by body: {} requests a code, {"code"} redeems it. Inbox control
@@ -2435,7 +2477,7 @@ function recoverStateTtlSeconds(rl) {
   return Math.max(60, Math.min(4 * 3600, remaining));
 }
 
-async function handleRecover(request, env, accountId) {
+async function handleRecover(request, env, ctx, accountId) {
   let body = {};
   try {
     body = await request.json();
@@ -2664,7 +2706,9 @@ async function handleRecover(request, env, accountId) {
   if (!resp.ok || !recovered?.bootstrap_token || recovered.account_id !== accountId) {
     return err("account cannot be recovered", resp.status === 409 ? 409 : 502);
   }
-  await env.DIRECTORY.delete(codeKey); // the code is spent
+  // The code is spent. The old credentials are gone, so the owner gets the new
+  // ones whatever becomes of the record.
+  deleteAfterCommit(env, ctx, "recover-code", accountId, accountId, issued.code_hash);
   return json({
     schema_version: "witself.v0",
     account_id: recovered.account_id,
@@ -2683,7 +2727,7 @@ async function handleRecover(request, env, accountId) {
 // commits via the cell's owner-only :update-email. Unlike recovery nothing
 // rotates, and unlike recovery there is no anti-enumeration theater — the
 // caller is already authenticated.
-async function handleChangeEmail(request, env, accountId) {
+async function handleChangeEmail(request, env, ctx, accountId) {
   const auth = request.headers.get("Authorization");
   if (!auth) {
     return err("operator token required", 401);
@@ -2988,13 +3032,16 @@ async function handleChangeEmail(request, env, accountId) {
   }
   // The anchor moved: any live recovery code was mailed to the OLD address,
   // which may now be compromised. Kill it. Rate-limit counters do NOT need
-  // to survive an anchor move.
-  await env.DIRECTORY.delete(`recover:${accountId}`);
-  await env.DIRECTORY.delete(`recover-code:${accountId}`);
+  // to survive an anchor move. Only the delete of the code itself kills it:
+  // without the quota record it is refused too, but anyone can have that record
+  // written again by asking for a new code, and the old one works until the new
+  // one is stored.
+  deleteAfterCommit(env, ctx, "recover", accountId, accountId);
+  deleteAfterCommit(env, ctx, "recover-code", accountId, accountId);
   if (oldEmail === newEmail) {
     // A same-address operation has no transition to revert: never mint a
     // degenerate undo record whose old and new addresses are equal.
-    await env.DIRECTORY.delete(codeKey); // the code is spent
+    deleteAfterCommit(env, ctx, "emailchange-code", accountId, accountId, armed.code_hash); // the code is spent
     return json({
       schema_version: "witself.v0",
       account_id: accountId,
@@ -3006,15 +3053,16 @@ async function handleChangeEmail(request, env, accountId) {
   // The undo fence names the token of this code: a crashed earlier attempt's
   // authority is garbage-collected before a fresh token is issued, and the
   // fence is durable before the record it names exists. The code is
-  // re-read first so a concurrent duplicate redeem that already finished
-  // (terminal delete) or a superseding request that replaced the operation
-  // stops minting here instead of resurrecting spent state. KV has no
-  // compare-and-swap, so this narrows rather than eliminates the duplicate
-  // window (the same accepted pattern as the invite counter); tokens are
-  // only ever delivered to the rightful old inbox and the cell's
-  // expected_current guard bounds any residue.
+  // re-read first: only a finished duplicate redeem (terminal delete) leaves
+  // no code at all, and it has sent the undo link already. Another code there
+  // belongs to a later request, which must neither cost this change its undo
+  // link nor lose its own code below. KV has no compare-and-swap, so this
+  // narrows rather than eliminates the duplicate window (the same accepted
+  // pattern as the invite counter); tokens are only ever delivered to the
+  // rightful old inbox and the cell's expected_current guard bounds any
+  // residue.
   const fresh = await env.DIRECTORY.get(codeKey, { type: "json" });
-  if (fresh?.code_hash !== armed.code_hash) {
+  if (!fresh?.code_hash) {
     return json({
       schema_version: "witself.v0",
       account_id: accountId,
@@ -3023,7 +3071,7 @@ async function handleChangeEmail(request, env, accountId) {
   }
   const fence = await env.DIRECTORY.get(undoFenceKey, { type: "json" });
   if (fence?.code_hash === armed.code_hash) {
-    await env.DIRECTORY.delete(`undoemail:${fence.undo_key}`);
+    deleteAfterCommit(env, ctx, "undoemail", fence.undo_key, accountId);
   }
   const undoRaw = new Uint8Array(32);
   crypto.getRandomValues(undoRaw);
@@ -3080,7 +3128,9 @@ async function handleChangeEmail(request, env, accountId) {
   } catch {
     console.log(`change-email: undo notice send failed for ${accountId} (phase=undo_notice_send reason=email_send_error)`);
   }
-  await env.DIRECTORY.delete(codeKey); // the code is spent
+  if (fresh.code_hash === armed.code_hash) {
+    deleteAfterCommit(env, ctx, "emailchange-code", accountId, accountId, armed.code_hash); // the code is spent
+  }
   return json({
     schema_version: "witself.v0",
     account_id: accountId,
@@ -3094,9 +3144,9 @@ async function handleChangeEmail(request, env, accountId) {
 // worker calls the cell's undo variant of :update-email under the provision
 // token; the cell checks that the current email still matches the snapshot
 // so a stale link can't roll back a subsequent legitimate change.
-async function handleUndoEmail(env, token) {
-  const key = `undoemail:${await sha256hex(token)}`;
-  const undo = await env.DIRECTORY.get(key, { type: "json" });
+async function handleUndoEmail(env, ctx, token) {
+  const undoKey = await sha256hex(token);
+  const undo = await env.DIRECTORY.get(`undoemail:${undoKey}`, { type: "json" });
   if (!undo?.account_id || !undo?.old_email || !ACCOUNT_ID.test(undo.account_id)) {
     return htmlPage(404, "Undo link invalid or expired", "This undo link is invalid or has already been used.");
   }
@@ -3129,16 +3179,16 @@ async function handleUndoEmail(env, token) {
   if (!resp.ok || committed?.email !== undo.old_email) {
     return htmlPage(503, "Temporarily unavailable", "The revert couldn't be applied just now. Please try the link again in a few minutes.");
   }
-  await env.DIRECTORY.delete(key);
-  await env.DIRECTORY.delete(`recover:${undo.account_id}`);
-  await env.DIRECTORY.delete(`recover-code:${undo.account_id}`);
   // Burn any still-armed change operation too: after a post-commit crash
   // the confirmation code stays live, and without this delete a stolen
   // code could pass the redeem path's old-address guard again (the revert
   // restored exactly that address) and silently re-commit the change the
-  // owner just reverted.
-  await env.DIRECTORY.delete(`emailchange:${undo.account_id}`);
-  await env.DIRECTORY.delete(`emailchange-code:${undo.account_id}`);
+  // owner just reverted. Only the delete of a code itself kills it: the next
+  // request writes its quota record again.
+  deleteAfterCommit(env, ctx, "undoemail", undoKey, undo.account_id);
+  for (const kind of ["recover", "recover-code", "emailchange", "emailchange-code"]) {
+    deleteAfterCommit(env, ctx, kind, undo.account_id, undo.account_id);
+  }
   return htmlPage(200, "Email change reverted", `The account's email is back to <code>${undo.old_email}</code>. Run <code>witself account recover</code> from your terminal now to rotate the owner credentials.`);
 }
 
@@ -5343,7 +5393,7 @@ async function handleFetch(request, env, ctx) {
       if (request.method !== "POST") {
         return err("method not allowed", 405);
       }
-      return handleRecover(request, env, rcm[1]);
+      return handleRecover(request, env, ctx, rcm[1]);
     }
 
     // Email change: operator-authenticated, new-inbox-confirmed.
@@ -5352,7 +5402,7 @@ async function handleFetch(request, env, ctx) {
       if (request.method !== "POST") {
         return err("method not allowed", 405);
       }
-      return handleChangeEmail(request, env, cem[1]);
+      return handleChangeEmail(request, env, ctx, cem[1]);
     }
 
     // Undo an email change: the human half of the 48-hour revert window.
@@ -5361,7 +5411,7 @@ async function handleFetch(request, env, ctx) {
       if (request.method !== "GET") {
         return err("method not allowed", 405);
       }
-      return handleUndoEmail(env, uem[1]);
+      return handleUndoEmail(env, ctx, uem[1]);
     }
 
     // Go->Worker callbacks for account discovery and cell plan application.
