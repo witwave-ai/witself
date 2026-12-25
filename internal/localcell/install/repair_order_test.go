@@ -301,6 +301,105 @@ func TestRepairEntryOutcome(t *testing.T) {
 	}
 }
 
+// The same with what the republication says of the record service/binding.json.
+func TestRepairBindingOutcome(t *testing.T) {
+	const leaf = "binding.json"
+	right := trust.RepublishResult{Right: true}
+	written := trust.RepublishResult{Written: true, MayHaveWritten: true}
+	marked := trust.RepublishResult{MayHaveWritten: true}
+	with := func(got trust.RepublishResult, changes ...func(*trust.RepublishResult)) trust.RepublishResult {
+		for _, change := range changes {
+			change(&got)
+		}
+		return got
+	}
+	due := func(got *trust.RepublishResult) { got.BindingDue = true }
+	begun := func(got *trust.RepublishResult) { got.BindingDue, got.BindingMayHaveWritten = true, true }
+	bound := func(got *trust.RepublishResult) { begun(got); got.BindingWritten = true }
+	refused := func(got *trust.RepublishResult) { got.BindingRefused = true }
+	foreign := func(got *trust.RepublishResult) { got.Leaf = leaf }
+	entry := func(state RepairEntryState, binding RepairBindingState, alone bool) RepairEntry {
+		return RepairEntry{State: state, Binding: binding, Alone: alone}
+	}
+	const unsaid, unknown = RepairBindingUnsaid, RepairEntryNotChecked
+	blocked := RepairEntry{Cause: RepairCauseBlocked, Leaf: leaf}
+	blockedLate := RepairEntry{Cause: RepairCauseBlocked, Leaf: leaf, Binding: RepairBindingRefused}
+	rightOnly, given := RepairEntry{State: RepairEntryRight}, RepairEntry{Cancelled: true}
+	rightUnread := RepairEntry{State: RepairEntryRight, Cause: RepairCauseUnreadable, Binding: RepairBindingRefused}
+	for _, row := range []struct {
+		name      string
+		got       trust.RepublishResult
+		err       error
+		entry     RepairEntry
+		ended     RepairReason
+		cancelled RepairEntry // the same for a cancelled command
+		stopped   RepairReason
+	}{
+		{"O2/binding_alone", with(right, bound), nil, entry(RepairEntryWritten, RepairBindingWritten, true), "",
+			entry(RepairEntryWritten, RepairBindingWritten, true), RepairNotStopped},
+		{"O2/both", with(written, bound), nil, entry(RepairEntryWritten, RepairBindingWritten, false), "",
+			entry(RepairEntryWritten, RepairBindingWritten, false), RepairNotStopped},
+		{"O2/right", trust.RepublishResult{Right: true, BindingRight: true}, nil, rightOnly, "", rightOnly, ""},
+
+		// After a written entry. No answer names the leaf.
+		{"O3/foreign", with(written, foreign, refused), trust.ReasonServiceBindingInvalid, entry(RepairEntryWritten, RepairBindingRefused, false), RepairWriteFailed,
+			entry(RepairEntryWritten, unsaid, false), RepairNotStopped},
+		{"O3/failed_read", with(written, refused), trust.ReasonStateIO, entry(RepairEntryWritten, RepairBindingRefused, false), RepairWriteFailed,
+			entry(RepairEntryWritten, unsaid, false), RepairNotStopped},
+		{"O3/refused_write", with(written, due, refused), trust.ReasonStateIO, entry(RepairEntryWritten, RepairBindingRefused, false), RepairWriteFailed,
+			entry(RepairEntryWritten, unsaid, false), RepairNotStopped},
+		{"O3/failed_write", with(written, begun, refused), trust.ReasonServiceBindingWrite, entry(RepairEntryWritten, RepairBindingUnsure, false), RepairWriteFailed,
+			entry(RepairEntryWritten, RepairBindingUnsure, false), RepairNotStopped},
+
+		// After a right entry.
+		{"O4/foreign", with(right, foreign, refused), trust.ReasonServiceBindingInvalid, blockedLate, "", blocked, ""},
+		{"O4/failed_read", with(right, refused), trust.ReasonStateIO, rightUnread, "", rightOnly, ""},
+		{"O4/refused_write", with(right, due, refused), trust.ReasonStateIO, rightUnread, "", RepairEntry{State: RepairEntryRight, Cancelled: true}, ""},
+		{"O4/failed_write", with(right, begun, refused), trust.ReasonServiceBindingWrite, entry(unknown, RepairBindingUnsure, true), RepairWriteFailed,
+			entry(unknown, RepairBindingUnsure, true), RepairNotStopped},
+
+		// The session refused, or its closing check failed: only the marks stand.
+		{"O5/entry", marked, trust.ReasonInstallationInvalid, entry(unknown, unsaid, false), RepairWriteFailed, entry(unknown, unsaid, false), RepairNotStopped},
+		{"O5/entry_due", with(marked, due), trust.ReasonInstallationInvalid, entry(unknown, unsaid, false), RepairWriteFailed, entry(unknown, unsaid, false), RepairNotStopped},
+		{"O5/binding", with(trust.RepublishResult{}, begun), trust.ReasonInstallationInvalid, entry(unknown, RepairBindingUnsure, true), RepairWriteFailed,
+			entry(unknown, RepairBindingUnsure, true), RepairNotStopped},
+		{"O5/both", with(marked, begun), trust.ReasonInstallationInvalid, entry(unknown, RepairBindingUnsure, false), RepairWriteFailed,
+			entry(unknown, RepairBindingUnsure, false), RepairNotStopped},
+		{"O5/neither", with(trust.RepublishResult{}, due), trust.ReasonInstallationInvalid, RepairEntry{Cause: RepairCauseUnreadable}, "", given, ""},
+
+		// The first look.
+		{"O6/foreign", with(trust.RepublishResult{}, foreign), trust.ReasonServiceBindingInvalid, blocked, "", blocked, ""},
+		{"O6/failed_read", with(trust.RepublishResult{}, refused), trust.ReasonStateIO,
+			RepairEntry{Cause: RepairCauseUnreadable, Binding: RepairBindingRefused}, "", given, ""},
+		{"O6/failed_read_right", with(right, refused), trust.ReasonStateIO, rightUnread, "", rightOnly, ""},
+		{"O6/state_io", trust.RepublishResult{}, trust.ReasonStateIO, RepairEntry{Cause: RepairCauseUnreadable}, "", given, ""},
+		{"O6/no_leaf", trust.RepublishResult{}, trust.ReasonServiceBindingInvalid, RepairEntry{Cause: RepairCauseUnreadable}, "", given, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if entry, ended := repairEntryOutcome(true, RepairCauseNone, row.got, row.err, false); entry != row.entry || ended != row.ended {
+				t.Fatalf("the outcome is %+v and %q, want %+v and %q", entry, ended, row.entry, row.ended)
+			}
+			if entry, ended := repairEntryOutcome(true, RepairCauseNone, row.got, row.err, true); entry != row.cancelled || ended != row.stopped {
+				t.Fatalf("the outcome of a cancelled command is %+v and %q, want %+v and %q", entry, ended, row.cancelled, row.stopped)
+			}
+		})
+	}
+	// Cancelled over a right entry. Only a record that was due is spoken of.
+	t.Run("O4b", func(t *testing.T) {
+		for _, row := range []struct {
+			got  trust.RepublishResult
+			want RepairEntry
+		}{
+			{with(right, due, refused), RepairEntry{State: RepairEntryRight, Cancelled: true}},
+			{with(right, refused), rightOnly},
+		} {
+			if entry, ended := repairEntryOutcome(true, RepairCauseNone, row.got, trust.ReasonStateIO, true); entry != row.want || ended != "" {
+				t.Errorf("the outcome of a cancelled command is %+v and %q, want %+v", entry, ended, row.want)
+			}
+		}
+	})
+}
+
 // What becomes of the fault repair's answer beside the entry.
 func TestRepairEntryReason(t *testing.T) {
 	blocked, reinstall := RepairEntry{Cause: RepairCauseBlocked, Leaf: "witself-service-host"}, RepairEntry{Cause: RepairCauseReinstall}
@@ -342,6 +441,44 @@ func TestRepairEntryReason(t *testing.T) {
 		{Cause: RepairCauseUnreadable}, {Cause: RepairCauseIncomplete}, {Cancelled: true}, {}} {
 		if got := (RepairResult{Reason: RepairNone}).withEntry(entry); got != (RepairResult{Reason: RepairNone, Entry: entry}) {
 			t.Errorf("none beside %q became %+v", entry.Cause, got)
+		}
+	}
+}
+
+// The same beside the record service/binding.json.
+func TestRepairBindingReason(t *testing.T) {
+	alone := RepairEntry{State: RepairEntryWritten, Binding: RepairBindingWritten, Alone: true}
+	blocked := RepairEntry{Cause: RepairCauseBlocked, Leaf: RepairBindingLeaf}
+	stopped, plain := RepairEntry{State: RepairEntryRight, Cancelled: true}, RepairEntry{State: RepairEntryRight}
+	unread := RepairEntry{State: RepairEntryRight, Cause: RepairCauseUnreadable, Binding: RepairBindingRefused}
+	for _, row := range []struct {
+		name    string
+		answer  RepairResult
+		entry   RepairEntry
+		reason  RepairReason
+		changed bool
+	}{
+		{"O7/written", RepairResult{Reason: RepairNone}, alone, RepairNone, true},
+		{"O7/written_refused", RepairResult{Reason: RepairRecordWritePending}, alone, RepairRecordWritePending, true},
+		{"O7/blocked", RepairResult{Reason: RepairNone}, blocked, RepairEntryBlocked, false},
+		{"O7/blocked_changed", RepairResult{Reason: RepairNone, MayHaveChanged: true}, blocked, RepairNone, true},
+		{"O7b/cancelled", RepairResult{Reason: RepairNone}, stopped, RepairNone, false},
+		{"O7b/cancelled_changed", RepairResult{Reason: RepairNone, MayHaveChanged: true}, stopped, RepairNone, true},
+		{"O7b/unreadable", RepairResult{Reason: RepairNone}, unread, RepairNone, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got := row.answer.withEntry(row.entry); got != (RepairResult{Reason: row.reason, MayHaveChanged: row.changed, Entry: row.entry}) {
+				t.Fatalf("result = %+v", got)
+			}
+		})
+	}
+	for _, reason := range []RepairReason{RepairRepaired, RepairRecordWritePending, RepairBusy, RepairHostRunning, RepairMaintenance,
+		RepairOperationOpen, RepairStateUnreadable, RepairBinariesUnavailable, RepairNotStopped, RepairWriteFailed} {
+		if got := (RepairResult{Reason: reason}).withEntry(blocked); got != (RepairResult{Reason: reason, Entry: blocked}) {
+			t.Errorf("O7 %s beside the record's leaf became %+v", reason, got)
+		}
+		if got := (RepairResult{Reason: reason}).withEntry(stopped); got != (RepairResult{Reason: reason, Entry: plain}) {
+			t.Errorf("O7b %s of a cancelled command became %+v", reason, got)
 		}
 	}
 }

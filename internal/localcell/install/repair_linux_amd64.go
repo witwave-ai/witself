@@ -19,13 +19,15 @@ const RepairSupported = true
 // repairTimeout is the stop budget the service host itself uses.
 const repairTimeout = 60 * time.Second
 
-// Repair restores a missing or outdated entry of an installed cell, and then
-// clears its fault while no service host runs. It starts nothing, asks no
-// service manager and keeps the requested state.
+// Repair restores a missing or outdated entry of an installed cell and then the
+// record service/binding.json, and after that it clears the cell's fault while no
+// service host runs. It starts nothing, asks no service manager and keeps the
+// requested state.
 //
-// The two steps hold nothing between them. An entry that cannot be checked does
-// not stop the fault repair. Only an entry that was or may have been written
-// ends the command there, when its writing failed or the command was cancelled.
+// The republication and the fault repair hold nothing between them. An entry or
+// a record that cannot be checked does not stop the fault repair. Only when one
+// of the two was or may have been written does the command end there, if a write
+// or a look of the republication then failed or the command was cancelled.
 func Repair(ctx context.Context, root string) RepairResult {
 	unreadable := RepairResult{Reason: RepairStateUnreadable, Record: "installation"}
 	root, err := lockfile.InstallationPhysicalPath(root)
