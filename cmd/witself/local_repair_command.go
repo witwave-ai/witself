@@ -109,8 +109,8 @@ func localRepairMessage(got install.RepairResult) (message string, known bool) {
 }
 
 func localRepairAnswer(got install.RepairResult) (message string, known bool) {
-	// The answers that say that nothing was changed name the entry instead when
-	// this command wrote it.
+	// The answers that say that nothing was changed name the entry or the record
+	// binding.json instead when this command wrote one of them.
 	written := localRepairEntryWritten(got)
 	unchanged := "Nothing was changed. "
 	if written != "" {
@@ -170,11 +170,12 @@ func localRepairAnswer(got install.RepairResult) (message string, known bool) {
 	case install.RepairBinariesUnavailable:
 		return unchanged + "A program of this cell may still be running, and the installed programs that would stop it could not be verified.", true
 	case install.RepairNotStopped:
+		const cancelled = "The command was then cancelled and did nothing else. Run it again."
 		switch {
-		case got.EndedAtEntry && written != "":
-			return written + "The command was then cancelled and did nothing else. Run it again.", true
+		case got.EndedAtEntry && written != "" && got.Entry.Binding != install.RepairBindingUnsure:
+			return written + cancelled, true
 		case got.EndedAtEntry:
-			return "The installation's entry witself-service-host may have been changed. The command was then cancelled and did nothing else. Run it again.", true
+			return written + localRepairUnsure(got) + " may have been changed. " + cancelled, true
 		case !got.MayHaveChanged:
 			return "Nothing was changed. The command was cancelled before it stopped anything. Run it again.", true
 		}
@@ -184,27 +185,50 @@ func localRepairAnswer(got install.RepairResult) (message string, known bool) {
 		}
 		return fault + localRepairChanges(got) + "The command was cancelled, or a process that a record of this cell names could not be proven stopped. A process that does not match its record is never signalled. Run witself local status, and then this command again.", true
 	case install.RepairWriteFailed:
-		if got.EndedAtEntry {
-			return "The installation's entry witself-service-host could not be written completely and may have been changed. Run witself local status. If the disk is full, free some space. Then run this command again.", true
+		const again = " Run witself local status. If the disk is full, free some space. Then run this command again."
+		switch {
+		case got.EndedAtEntry && got.Entry.Binding == install.RepairBindingRefused:
+			return written + "The installation's record binding.json could not be checked or written, and this command did not change it." + again, true
+		case got.EndedAtEntry:
+			return written + localRepairUnsure(got) + " could not be written completely and may have been changed." + again, true
 		}
-		return written + "A record of this cell could not be written, and the fault may still be recorded. Run witself local status. If the disk is full, free some space. Then run this command again.", true
+		return written + "A record of this cell could not be written, and the fault may still be recorded." + again, true
 	}
 	return "", false
 }
 
 const localRepairCheck = "Check witself local status before running this command again."
 
-// localRepairEntryWritten names the entry when this command wrote it.
-func localRepairEntryWritten(got install.RepairResult) string {
+// localRepairEntryWritten names the entry and the record binding.json when this
+// command wrote them.
+func localRepairEntryWritten(got install.RepairResult) (written string) {
 	if got.Entry.State != install.RepairEntryWritten {
 		return ""
 	}
-	return "The installation's entry witself-service-host was missing or out of date and was written again. "
+	if !got.Entry.Alone {
+		written = "The installation's entry witself-service-host was missing or out of date and was written again. "
+	}
+	if got.Entry.Binding == install.RepairBindingWritten {
+		written += "The installation's record binding.json was missing, damaged or out of date and was written again. "
+	}
+	return written
 }
 
-// localRepairEntry says why the entry was not checked and what to do about it.
-// It is empty when there is nothing to do, and when the answer beside it says
-// the same.
+// localRepairUnsure names what a command that ended at the entry may have
+// changed without knowing it.
+func localRepairUnsure(got install.RepairResult) string {
+	switch {
+	case got.Entry.Binding != install.RepairBindingUnsure:
+		return "The installation's entry witself-service-host"
+	case got.Entry.Alone || got.Entry.State == install.RepairEntryWritten:
+		return "The installation's record binding.json"
+	}
+	return "The installation's entry witself-service-host and its record binding.json"
+}
+
+// localRepairEntry says why the entry or the record binding.json was not checked
+// or not replaced, and what to do about it. It is empty when there is nothing to
+// do, and when the answer beside it says the same.
 func localRepairEntry(got install.RepairResult) string {
 	const unchecked = "The installation's entry witself-service-host was not checked, because "
 	switch got.Entry.Cause {
@@ -219,11 +243,24 @@ func localRepairEntry(got install.RepairResult) string {
 		}
 		return unchecked + "the cell is under maintenance."
 	case install.RepairCauseBlocked:
-		return "The name " + got.Entry.Leaf + " in the installation folder is not a link of this user, so this command did not replace it. Remove it by hand, and then run this command again."
+		where := " in the installation folder is not a link of this user"
+		if got.Entry.Leaf == install.RepairBindingLeaf {
+			where = " in the folder service of the installation is not a private file of this user"
+		}
+		return "The name " + got.Entry.Leaf + where + ", so this command did not replace it. Remove it by hand, and then run this command again."
 	case install.RepairCauseReinstall:
 		return "An earlier build made this installation, or its trust records are older than the installation, so its entry cannot be checked. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
 	case install.RepairCauseUnreadable:
-		return "The installation's entry witself-service-host could not be checked. Run witself local status."
+		// The service record is read to judge a record binding.json that is
+		// missing or damaged, so it can be the one that could not be read.
+		const again = " Run this command again, and if it says the same, run witself local status."
+		switch {
+		case got.Entry.Binding != install.RepairBindingRefused:
+			return "The installation's entry witself-service-host could not be checked. Run witself local status."
+		case got.Entry.State == install.RepairEntryRight:
+			return "The installation's record binding.json or its service record could not be read or written when this command checked them, and that check changed neither." + again
+		}
+		return "The installation's record binding.json or its service record could not be read, so this command did not restore the installation's entry witself-service-host, which is missing or out of date." + again
 	case install.RepairCauseIncomplete:
 		if got.Reason == install.RepairOperationOpen && got.Unfinished {
 			return ""
@@ -231,6 +268,8 @@ func localRepairEntry(got install.RepairResult) string {
 		return unchecked + "an installation or a removal of this cell did not finish. Run witself local status."
 	}
 	switch {
+	case got.Entry.Cancelled && got.Entry.State == install.RepairEntryRight:
+		return "The command was cancelled before the installation's record binding.json was written again. Run it again."
 	case got.Entry.Cancelled:
 		return "The command was cancelled before the entry witself-service-host was checked. Run it again."
 	case got.Entry.NoDescriptor:

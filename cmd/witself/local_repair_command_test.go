@@ -157,6 +157,16 @@ func TestLocalRepairReceipts(t *testing.T) {
 		s10       = s1 + "The command was then cancelled and did nothing else. Run it again."
 		s11       = "The installation's entry witself-service-host may have been changed. The command was then cancelled and did nothing else. Run it again."
 		s12       = "The installation's entry witself-service-host could not be written completely and may have been changed. Run witself local status. If the disk is full, free some space. Then run this command again."
+		s13       = "The installation's record binding.json was missing, damaged or out of date and was written again. "
+		s4b       = "The name binding.json in the folder service of the installation is not a private file of this user, so this command did not replace it. Remove it by hand, and then run this command again."
+		s14       = "The command was cancelled before the installation's record binding.json was written again. Run it again."
+		s15       = "The installation's record binding.json or its service record could not be read, so this command did not restore the installation's entry witself-service-host, which is missing or out of date. Run this command again, and if it says the same, run witself local status."
+		s16       = "The installation's record binding.json or its service record could not be read or written when this command checked them, and that check changed neither. Run this command again, and if it says the same, run witself local status."
+		s17       = s1 + "The installation's record binding.json could not be checked or written, and this command did not change it. Run witself local status. If the disk is full, free some space. Then run this command again."
+		s11record = "The installation's record binding.json may have been changed. The command was then cancelled and did nothing else. Run it again."
+		s11both   = "The installation's entry witself-service-host and its record binding.json may have been changed. The command was then cancelled and did nothing else. Run it again."
+		s12record = "The installation's record binding.json could not be written completely and may have been changed. Run witself local status. If the disk is full, free some space. Then run this command again."
+		s12both   = "The installation's entry witself-service-host and its record binding.json could not be written completely and may have been changed. Run witself local status. If the disk is full, free some space. Then run this command again."
 		cleared   = "The fault is cleared. Nothing was started. "
 		next      = "No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."
 		pending   = "A write of the service record was interrupted, and it is not this command's own. witself local start drops that write and sets the requested state to stopped, whatever the write asked for; it refuses if the service record says maintenance. It then refuses because of the fault. After that, run this command again."
@@ -205,13 +215,70 @@ func TestLocalRepairReceipts(t *testing.T) {
 		return install.RepairResult{Reason: reason, InstallationID: liID, Registration: install.RepairUnregistered, MayHaveChanged: true, Entry: entry, EndedAtEntry: true}
 	}
 	const finishedKey = `,"record_write_finished":true`
-	seen := map[install.RepairReason]bool{}
-	for _, tc := range []struct {
+	// The record binding.json, written alone, written with the entry, and not
+	// known to be whole.
+	alone := install.RepairEntry{State: install.RepairEntryWritten, Binding: install.RepairBindingWritten, Alone: true}
+	both := install.RepairEntry{State: install.RepairEntryWritten, Binding: install.RepairBindingWritten}
+	inTheWay := install.RepairEntry{Cause: install.RepairCauseBlocked, Leaf: "binding.json"}
+	stoppedRight := install.RepairEntry{State: install.RepairEntryRight, Cancelled: true}
+	unrestored := install.RepairEntry{Cause: install.RepairCauseUnreadable, Binding: install.RepairBindingRefused}
+	unjudged := install.RepairEntry{State: install.RepairEntryRight, Cause: install.RepairCauseUnreadable, Binding: install.RepairBindingRefused}
+	unsure := func(state install.RepairEntryState, alone, undescribed bool) install.RepairEntry {
+		return install.RepairEntry{State: state, Binding: install.RepairBindingUnsure, Alone: alone, NoDescriptor: undescribed}
+	}
+	untouched := func(undescribed bool) install.RepairEntry {
+		return install.RepairEntry{State: install.RepairEntryWritten, Binding: install.RepairBindingRefused, NoDescriptor: undescribed}
+	}
+	type receipt struct {
 		name          string
 		result        install.RepairResult
 		outcome, keys string
 		message       string
-	}{
+	}
+	// Every answer after the record was written, alone and with the entry, as the
+	// rows C3 have them after the entry alone.
+	var bound []receipt
+	for name, row := range map[string]struct {
+		entry install.RepairEntry
+		says  string
+	}{"alone": {alone, s13}, "both": {both, s1 + s13}} {
+		for _, tc := range []receipt{
+			{"repaired", beside(install.RepairRepaired, row.entry, taken), "succeeded", "", cleared + row.says + next},
+			{"none", beside(install.RepairNone, row.entry, nil), "succeeded", "", absent + row.says + check},
+			{"none finished", beside(install.RepairNone, row.entry, finished), "succeeded", finishedKey, absent + row.says + write + check},
+			{"pending", beside(install.RepairRecordWritePending, row.entry, nil), "failed", "", row.says + pending},
+			{"busy", beside(install.RepairBusy, row.entry, nil), "failed", "", row.says + other},
+			{"host running", beside(install.RepairHostRunning, row.entry, nil), "failed", "", row.says + running},
+			{"maintenance", beside(install.RepairMaintenance, row.entry, nil), "failed", "", row.says + under},
+			{"binaries", beside(install.RepairBinariesUnavailable, row.entry, nil), "failed", "", row.says + programs},
+			{"operation unfinished", beside(install.RepairOperationOpen, row.entry, unfinished), "failed", "", uncleared + open + row.says + check},
+			{"operation", beside(install.RepairOperationOpen, row.entry, nil), "failed", "", held + row.says + check},
+			{"unreadable", beside(install.RepairStateUnreadable, row.entry, nil), "failed", "", uncleared + unread + " " + row.says + check},
+			{"not stopped", beside(install.RepairNotStopped, row.entry, nil), "failed", "", still + row.says + stop},
+			{"write failed", beside(install.RepairWriteFailed, row.entry, nil), "failed", "", row.says + failed},
+		} {
+			tc.name = "binding C1 " + name + " " + tc.name
+			bound = append(bound, tc)
+		}
+	}
+	// The two failed looks at the record, each beside the same five answers.
+	for name, row := range map[string]struct {
+		entry install.RepairEntry
+		says  string
+	}{"C2c": {unrestored, s15}, "C2d": {unjudged, s16}} {
+		for _, tc := range []receipt{
+			{"none", beside(install.RepairNone, row.entry, nil), "succeeded", "", unchanged + row.says},
+			{"none finished", beside(install.RepairNone, row.entry, finished), "succeeded", finishedKey, absent + write + row.says + " " + check},
+			{"repaired", beside(install.RepairRepaired, row.entry, taken), "succeeded", "", cleared + next + " " + row.says},
+			{"unreadable", beside(install.RepairStateUnreadable, row.entry, nil), "refused", "", nothing + unread + " " + row.says},
+			{"not stopped", beside(install.RepairNotStopped, row.entry, taken), "failed", "", still + steps + stop + " " + row.says},
+		} {
+			tc.name = "binding " + name + " " + tc.name
+			bound = append(bound, tc)
+		}
+	}
+	seen := map[install.RepairReason]bool{}
+	for _, tc := range append([]receipt{
 		{"repaired registered running", found(install.RepairRepaired, registered), "succeeded", "",
 			"The fault is cleared. Nothing was started. If the recorded unit is enabled, the cell starts at the next login. To start it now, run witself local register."},
 		{"repaired registered stopped", found(install.RepairRepaired, func(r *install.RepairResult) { registered(r); r.DesiredState = "stopped" }), "succeeded", "",
@@ -362,7 +429,30 @@ func TestLocalRepairReceipts(t *testing.T) {
 		{"C6 cancelled written no record", ended(install.RepairNotStopped, undescribed), "failed", "", s10 + " " + s9},
 		{"C6 cancelled perhaps written", ended(install.RepairNotStopped, install.RepairEntry{}), "failed", "", s11},
 		{"C6 write failed", ended(install.RepairWriteFailed, install.RepairEntry{}), "failed", "", s12},
-	} {
+
+		// The record binding.json is in the way.
+		{"binding C2 blocked", beside(install.RepairEntryBlocked, inTheWay, nil), "refused", "", unchanged + s4b},
+		{"binding C2 repaired", beside(install.RepairRepaired, inTheWay, taken), "succeeded", "", cleared + next + " " + s4b},
+		{"binding C2 none finished", beside(install.RepairNone, inTheWay, finished), "succeeded", finishedKey, absent + write + s4b + " " + check},
+		// The command was cancelled before it wrote the record.
+		{"binding C2b none", beside(install.RepairNone, stoppedRight, nil), "succeeded", "", unchanged + s14},
+		{"binding C2b none finished", beside(install.RepairNone, stoppedRight, finished), "succeeded", finishedKey, absent + write + s14 + " " + check},
+		// The command was cancelled after a write that it made or began.
+		{"binding C3 entry written", ended(install.RepairNotStopped, written), "failed", "", s10},
+		{"binding C3 both written", ended(install.RepairNotStopped, both), "failed", "", s1 + s13 + "The command was then cancelled and did nothing else. Run it again."},
+		{"binding C3 alone written", ended(install.RepairNotStopped, alone), "failed", "", s13 + "The command was then cancelled and did nothing else. Run it again."},
+		{"binding C3 entry written unsure", ended(install.RepairNotStopped, unsure(install.RepairEntryWritten, false, false)), "failed", "", s1 + s11record},
+		{"binding C3 alone unsure", ended(install.RepairNotStopped, unsure("", true, false)), "failed", "", s11record},
+		{"binding C3 both unsure", ended(install.RepairNotStopped, unsure("", false, false)), "failed", "", s11both},
+		// A write of the record failed after it began.
+		{"binding C4 entry written unsure", ended(install.RepairWriteFailed, unsure(install.RepairEntryWritten, false, false)), "failed", "", s1 + s12record},
+		{"binding C4 entry written unsure no record", ended(install.RepairWriteFailed, unsure(install.RepairEntryWritten, false, true)), "failed", "", s1 + s12record + " " + s9},
+		{"binding C4 alone unsure", ended(install.RepairWriteFailed, unsure("", true, false)), "failed", "", s12record},
+		{"binding C4 both unsure", ended(install.RepairWriteFailed, unsure("", false, false)), "failed", "", s12both},
+		// The record was refused after the entry was written.
+		{"binding C4b", ended(install.RepairWriteFailed, untouched(false)), "failed", "", s17},
+		{"binding C4b no record", ended(install.RepairWriteFailed, untouched(true)), "failed", "", s17 + " " + s9},
+	}, bound...) {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 			seen[tc.result.Reason] = true
 			for _, claim := range localRepairUnproven {

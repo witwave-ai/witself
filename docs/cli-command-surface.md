@@ -7289,11 +7289,14 @@ Run `witself local repair --root PATH` on Linux amd64 to clear the fault of an
 installed cell while no service host is running. The command first restores the
 installation's entry if it is missing or out of date, also when the cell has no
 fault. The entry is the link `witself-service-host` directly in the installation
-folder; it names the service host of the activated generation. The command then
-settles an interrupted start or stop, stops the programs of this cell that still
-run, and clears the fault. It starts nothing, deletes no user data, does not
-contact systemd and never changes the requested state. It does not remove the
-cause of the fault: find that first, or the cell can fault again.
+folder; it names the service host of the activated generation. It then looks
+after the record `binding.json` in the folder `service`, which names the
+activated generation. Installations made so far have no such record, and then
+there is nothing to write. After that, the command settles an interrupted start
+or stop, stops the programs of this cell that still run, and clears the fault. It
+starts nothing, deletes no user data, does not contact systemd and never changes
+the requested state. It does not remove the cause of the fault: find that first,
+or the cell can fault again.
 
 | Flag | Description |
 |---|---|
@@ -7328,9 +7331,9 @@ they are empty or false.
 | `record_write_pending` | A write of the service record was interrupted, and it is not the repair’s own. |
 | `state_unreadable` | The record named in `record` is missing, cannot be read, does not match this installation, or cannot be advanced. A later missing owner lock can follow earlier changes. |
 | `binaries_unavailable` | A program of this cell may still run, and the installed programs that would stop it could not be verified. |
-| `not_stopped` | With `refused`, the command was cancelled before it stopped anything. With `failed`, there are two cases. If the message speaks only of the entry, the command was cancelled after it wrote the entry, or may have, and it did not look for a fault. Otherwise the fault is still recorded, unless the message says that it may be: the command was cancelled, or a process named in this cell’s records could not be proven stopped. |
-| `write_failed` | The entry or a record could not be written; the message says which. After a failed write of the entry the command did not look for a fault. After a failed write of a record the fault may still be recorded. If the disk is full, free some space before running the command again. Run `witself local status`. |
-| `entry_blocked` | The records had no fault as for `none`, and what stands at the name of the entry, or at `.witself-service-host.next`, is not a link of this user. The command does not replace it. Remove the name that the message gives by hand, and then run the command again. |
+| `not_stopped` | With `refused`, the command was cancelled before it stopped anything. With `failed`, there are two cases. If the message speaks only of the entry or of `binding.json`, the command was cancelled after it wrote one of them, or may have, and it did not look for a fault. Otherwise the fault is still recorded, unless the message says that it may be: the command was cancelled, or a process named in this cell’s records could not be proven stopped. |
+| `write_failed` | The entry, the record `binding.json` or another record could not be written, or `binding.json` could not be checked after the entry was written; the message says which. After a failed write of the entry or of `binding.json`, and after that failed check, the command did not look for a fault. After a failed write of another record the fault may still be recorded. If the disk is full, free some space before running the command again. Run `witself local status`. |
+| `entry_blocked` | The records had no fault as for `none`, and what stands at the name of the entry, or at `.witself-service-host.next`, is not a link of this user, or what stands at `binding.json` in the folder `service` is not a private file of this user. The command does not replace it. Remove the name that the message gives by hand, and then run the command again. |
 | `reinstall_required` | The records had no fault as for `none`, and the entry cannot be checked: an earlier build made the installation, or its trust records are older than the installation. Remove the installation with `witself local remove`, and then install again. The removal deletes the database and every checkpoint below `recovery/`. |
 | `unsupported` | This platform has no service host. The receipt has no message. |
 
@@ -7393,20 +7396,25 @@ case applies:
   terminal.
 
 **The installation's entry.** The command checks the entry before it looks for a
-fault. If it cannot, the fault repair still runs, and its answer stands. Only
-`none` without a change becomes `entry_blocked` or `reinstall_required`. Beside
-every other answer the message says what the entry needs, unless the answer
-already says it:
+fault, and `binding.json` with it. A `binding.json` that names another activation
+is brought up to date. One that is missing or damaged is written new if the
+service record names the entry as its host, and is otherwise left alone; in
+today's installations no service record does.
 
-| The entry was not checked, or not replaced, because | What to do |
+If the command cannot check the entry, the fault repair still runs, and its
+answer stands. Only `none` without a change becomes `entry_blocked` or
+`reinstall_required`. Beside every other answer the message says what the entry
+needs, unless the answer already says it:
+
+| The entry or `binding.json` was not checked, or not replaced, because | What to do |
 |---|---|
 | A service host or other work is using the installation. A healthy cell that runs answers `none` with this sentence. | Run the command again when no service host is running. |
 | The cell is under maintenance. | Nothing. This command does not end maintenance. |
 | An installation or a removal of this cell did not finish. | Run `witself local status`. |
-| What stands at the name of the entry, or at `.witself-service-host.next`, is not a link of this user. | Remove the name that the message gives by hand, and then run the command again. |
+| What stands at the name of the entry, or at `.witself-service-host.next`, is not a link of this user, or what stands at `binding.json` in the folder `service` is not a private file of this user. | Remove the name that the message gives by hand, and then run the command again. |
 | An earlier build made the installation, or its trust records are older than the installation. | Remove the installation with `witself local remove`, and then install again. The removal deletes the database and every checkpoint below `recovery/`. |
-| A record or the installation could not be read. | Run `witself local status`. |
-| The command was cancelled. The message says this beside `none` only. | Run the command again. |
+| A record or the installation could not be read. | Run `witself local status`. If the message tells you to run the command again, do that first. |
+| The command was cancelled before it checked the entry, or before it wrote `binding.json` again. The message says this beside `none` only. | Run the command again. |
 
 The message does not mention an entry that is right. It is also silent when there
 is none to restore: while no generation is activated, while an activation is
@@ -7429,22 +7437,22 @@ answers `manager_unavailable` if a unit is recorded and `busy` if none is. Where
 no unit is recorded, ending the process by hand also frees the removal.
 
 **After a failure, or `none` after a change.** By then the command may have
-written the entry `witself-service-host`, added journal records, updated the last
-operation in `manifest.json`, recorded a database process it found, or stopped
-programs. The three change members report effects observed by this command. The
-message also describes what earlier steps may have changed. Read `none` and
-`operation_open` as reports of the command's observations. Run
-`witself local status` before running the same command again, which is safe. The
-database files stay as PostgreSQL left them. A process that does not match its
-record is never signalled.
+written the entry `witself-service-host` or the record `binding.json`, added
+journal records, updated the last operation in `manifest.json`, recorded a
+database process it found, or stopped programs. The three change members report
+effects observed by this command. The message also describes what earlier steps
+may have changed. Read `none` and `operation_open` as reports of the command's
+observations. Run `witself local status` before running the same command again,
+which is safe. The database files stay as PostgreSQL left them. A process that
+does not match its record is never signalled.
 
 **When the command is cancelled.** Cancellation changes `write_failed`,
 `binaries_unavailable` and `operation_open` without proof of unfinished work to
 `not_stopped`. An incomplete installation or unfinished operation proved under
 ownership keeps `operation_open`. A completed repair stays `repaired`, and every
 other settled answer stands. If the command is cancelled while it writes the
-entry, it ends there with `not_stopped` and `failed`, before it looks for a
-fault. Run it again.
+entry or `binding.json`, or between the two, it ends there with `not_stopped` and
+`failed`, before it looks for a fault. Run it again.
 
 **Checkpoints.** A cold checkpoint can be tried before the next start. It refuses
 unless PostgreSQL was shut down cleanly, which a repair cannot promise.
