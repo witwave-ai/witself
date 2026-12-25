@@ -363,13 +363,20 @@ func TestAntigravityInstallReinstallAndUninstallLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, required := range []string{
-		toolPrefix + "witself.self.show", toolPrefix + "witself.memory.recall",
-		toolPrefix + "witself.email.listen", toolPrefix + "witself.avatar.show",
-		toolPrefix + "witself.secret.search", "no Witself transcript hooks",
+		toolPrefix + "witself_self_show", toolPrefix + "witself_memory_recall",
+		toolPrefix + "witself_email_listen", toolPrefix + "witself_avatar_show",
+		toolPrefix + "witself_secret_search", "no Witself transcript hooks",
+		"`call_mcp_tool` with ServerName `" + serverName + "`",
 	} {
 		if !strings.Contains(string(rule), required) {
 			t.Errorf("managed Antigravity rule lacks %q", required)
 		}
+	}
+	if !strings.HasPrefix(string(rule), "---\ntrigger: always_on\n---\n\n## Witself\n") {
+		t.Fatalf("managed Antigravity rule has no trigger: %.80q", rule)
+	}
+	if strings.Contains(string(rule), "witself.") {
+		t.Fatalf("managed Antigravity rule names a dotted tool, which Antigravity drops: %s", rule)
 	}
 	if len(rule) > antigravityRuleCharacterLimit || utf8.RuneCount(rule) > antigravityRuleCharacterLimit {
 		t.Fatalf("managed Antigravity rule exceeds provider limit: bytes=%d chars=%d", len(rule), utf8.RuneCount(rule))
@@ -1978,20 +1985,20 @@ func TestAntigravityMCPInstructionsUseRuntimeVisibleToolPrefix(t *testing.T) {
 	for _, instructions := range []string{
 		antigravityMCPInstructions(mcpInstructionsForMode(
 			transcriptcapture.RuntimeAntigravity,
-			"witself.self.show",
-			"witself.message.list",
+			"witself_self_show",
+			"witself_message_list",
 			false,
 		), serverName),
 		antigravityMCPInstructions(mcpInstructionsForMode(
 			transcriptcapture.RuntimeAntigravity,
-			"witself.self.show",
-			"witself.message.list",
+			"witself_self_show",
+			"witself_message_list",
 			true,
 		), serverName),
 	} {
 		for _, name := range []string{
-			prefix + "witself.self.show",
-			prefix + "witself.memory.recall",
+			prefix + "witself_self_show",
+			prefix + "witself_memory_recall",
 		} {
 			if !strings.Contains(instructions, name) {
 				t.Errorf("Antigravity MCP instructions omit %s: %s", name, instructions)
@@ -2002,7 +2009,7 @@ func TestAntigravityMCPInstructionsUseRuntimeVisibleToolPrefix(t *testing.T) {
 		}
 	}
 	curator := antigravityMCPInstructions("Use `witself.memory.curation.get` and `witself.memory.curation.plan.get`.", serverName)
-	if !strings.Contains(curator, prefix+"witself.memory.curation.get") || strings.Contains(curator, "`witself.") {
+	if !strings.Contains(curator, prefix+"witself_memory_curation_get") || strings.Contains(curator, "`witself.") {
 		t.Errorf("Antigravity curator instructions use the wrong tool namespace: %s", curator)
 	}
 }

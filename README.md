@@ -277,10 +277,14 @@ its memory tools.
 
 The Antigravity preview uses its native plugin format for an always-on rule and
 the canonical shared MCP file for the server Antigravity actually loads.
-Antigravity automatically discovers the owned plugin directory and exposes
-dotted declared tool names under its collision-resistant per-binding namespace
-`mcp_ws-<server-id>_`, such as
-`mcp_ws-<server-id>_witself.memory.recall`. The 16-hex server id is a shortened
+The rule starts with the `trigger: always_on` frontmatter that Antigravity
+requires; it ignores a rule without one, and refuses its plugin since 1.4.1.
+Antigravity automatically discovers the owned plugin directory. For Antigravity
+Witself declares its tools with underscores, because Antigravity drops a tool
+whose name contains a dot. Their full names carry the collision-resistant
+per-binding namespace `mcp_ws-<server-id>_`, such as
+`mcp_ws-<server-id>_witself_memory_recall`; versions that load tools on demand
+call them through `call_mcp_tool` instead. The 16-hex server id is a shortened
 form of the plugin's 24-hex binding id, preventing an
 ordinary workspace or global plugin named `witself` from shadowing this binding.
 Atomic install, upgrade, and uninstall are fenced by a 0600 transaction journal;

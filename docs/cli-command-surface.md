@@ -4505,7 +4505,9 @@ The managed shared entry pins the absolute Witself executable, exact agent
 identity and optional location, and only an absolute non-secret
 `WITSELF_HOME`. Reinstall and uninstall require the recorded two-file plugin
 shape, permissions, contents, and SHA-256 digest plus the exact managed server
-entry in a real 0600 shared config. A foreign entry using the exact derived
+entry in a real shared config with mode 0600, or 0644 as Antigravity 1.1.16 to
+1.5.28 saved it. Reinstall puts back a plugin directory or server entry that is
+wholly missing, as after `agy plugin uninstall` or `agy mcp remove`. A foreign entry using the exact derived
 plugin or MCP server name, disabled manifest, malformed or duplicate-key JSON,
 symlinked owned state, local edit, permission drift, or extra plugin file fails
 closed. Shared-config writes compare the file again before atomic replacement
@@ -4703,10 +4705,11 @@ focused `memory.recall`. This is static agent safety guidance, not automatic
 session hydration or prompt injection.
 
 Antigravity reports the same honest `guided_mcp_fallback`. Its native plugin
-rule uses model-visible names such as
-`mcp_ws-<server-id>_witself.self.show` and
-`mcp_ws-<server-id>_witself.memory.recall` across the full safety
-contract. First-party
+rule carries the `trigger: always_on` frontmatter that Antigravity requires and
+uses model-visible names such as `mcp_ws-<server-id>_witself_self_show` and
+`mcp_ws-<server-id>_witself_memory_recall` across the full safety contract. The
+names have underscores because Antigravity drops a tool with a dot in its name.
+First-party
 Antigravity hooks are deferred until their synchronous payload and transcript
 path have a validated direct-message and prompt-context contract; phase 1 does
 not infer automatic capture or injection from hook availability.
@@ -4869,7 +4872,8 @@ Antigravity uninstall never requires the runtime CLI. For a current binding it
 removes only the exact managed server entry from the shared MCP file, preserving
 unrelated fields and servers, and then removes only the exact recorded plugin.
 For a recorded v0.0.198 binding it removes the exact three-file plugin without
-touching the shared file. Any ownership mismatch retains the binding. If a
+touching the shared file. A plugin directory or server entry that is wholly
+missing does not stop it. Any other ownership mismatch retains the binding. If a
 later step fails, transaction rollback or recovery restores the complete exact
 plugin-and-server tuple before the journal is cleared.
 

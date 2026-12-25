@@ -45,6 +45,7 @@ const (
 	fakeProviderStateEnv       = "WITSELF_FAKE_PROVIDER_STATE"
 	fakeProviderFailNextAddEnv = "WITSELF_FAKE_PROVIDER_FAIL_NEXT_MCP_ADD"
 	fakeProviderKindEnv        = "WITSELF_FAKE_PROVIDER_KIND"
+	fakeProviderVersionEnv     = "WITSELF_FAKE_PROVIDER_VERSION"
 	fakeProviderWorkspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
 )
 
@@ -205,6 +206,13 @@ func (fixture fakeProviderCLI) failNextMCPAdd(t *testing.T) string {
 func (fixture fakeProviderCLI) useKind(t *testing.T, kind string) {
 	t.Helper()
 	t.Setenv(fakeProviderKindEnv, kind)
+}
+
+// useVersion selects the version whose real output and files the fake follows.
+// Without it the fake answers as the oldest version Witself supports.
+func (fixture fakeProviderCLI) useVersion(t *testing.T, version string) {
+	t.Helper()
+	t.Setenv(fakeProviderVersionEnv, version)
 }
 
 func (fixture fakeProviderCLI) writeRawState(t *testing.T, state map[string]any) {

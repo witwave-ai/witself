@@ -1,0 +1,368 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/witwave-ai/witself/internal/transcriptcapture"
+)
+
+// installAntigravityVersionFixture connects the given version of the fake
+// Antigravity for a user who already has a server of their own.
+func installAntigravityVersionFixture(t *testing.T, version string) (portableProviderContract, transcriptcapture.Config) {
+	t.Helper()
+	fixture := setupPortableProviderContract(t, "antigravity")
+	fixture.provider.useVersion(t, version)
+	t.Setenv("ANTIGRAVITY_CLI_PATH", fixture.provider.Path)
+	writeJSONFile(t, filepath.Join(fixture.home, ".gemini", "config", "mcp_config.json"), map[string]any{
+		"mcpServers": map[string]any{"notes": map[string]any{"command": "/notes/server", "args": []string{"--book", "private"}}},
+	})
+	if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 0 {
+		t.Fatalf("install code = %d", code)
+	}
+	cfg, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeAntigravity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fixture, cfg
+}
+
+// rewriteAntigravityServers saves the shared file as "agy mcp" 1.6.4 does:
+// sorted keys, two spaces, every entry kept.
+func rewriteAntigravityServers(t *testing.T, cfg transcriptcapture.Config, change func(name string, servers map[string]any)) {
+	t.Helper()
+	document := readContractJSONObject(t, cfg.RuntimeMCPConfigPath)
+	name, err := antigravityMCPServerName(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(name, document["mcpServers"].(map[string]any))
+	writeJSONFile(t, cfg.RuntimeMCPConfigPath, document)
+}
+
+func antigravityVerification(t *testing.T) integrationVerificationStatus {
+	t.Helper()
+	for _, status := range collectIntegrationsReportWithVerification(true).Runtimes {
+		if status.Runtime == transcriptcapture.RuntimeAntigravity && status.Verification != nil {
+			return *status.Verification
+		}
+	}
+	t.Fatal("integrations verification omitted Antigravity")
+	return integrationVerificationStatus{}
+}
+
+func assertAntigravityRemoved(t *testing.T, cfg transcriptcapture.Config) {
+	t.Helper()
+	assertIntegrationConfigAbsent(t, transcriptcapture.RuntimeAntigravity)
+	if _, err := os.Lstat(cfg.RuntimePluginPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("plugin remains after uninstall: %v", err)
+	}
+	if _, err := os.Lstat(antigravityTransactionPath(cfg.RuntimeConfigRoot)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal remains after uninstall: %v", err)
+	}
+	servers := readContractJSONObject(t, cfg.RuntimeMCPConfigPath)["mcpServers"].(map[string]any)
+	if len(servers) != 1 || servers["notes"] == nil {
+		t.Fatalf("servers after uninstall = %v", servers)
+	}
+}
+
+// Antigravity drops a tool whose full name leaves this alphabet or is longer
+// than 64 characters: "tool witself.self.show is not enabled for server …".
+func TestAntigravityOffersOnlyUsableToolNames(t *testing.T) {
+	const serverName = "ws-0123456789abcdef"
+	usable := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	profiles, _ := mcpToolMatrixProfiles(t, transcriptcapture.RuntimeAntigravity, nil)
+	offered := map[string]bool{}
+	for tool := range profiles[mcpServerOptions{Profile: mcpProfileFull}] {
+		full := "mcp_" + serverName + "_" + tool
+		offered[full] = true
+		if !usable.MatchString(full) {
+			t.Errorf("Antigravity drops the tool %q", full)
+		}
+	}
+	if len(offered) < 100 {
+		t.Fatalf("server offers %d tools", len(offered))
+	}
+	instructions := antigravityMCPInstructions(mcpInstructions(transcriptcapture.RuntimeAntigravity, "witself_self_show", "witself_message_list"), serverName)
+	named := regexp.MustCompile("`(mcp_" + serverName + "_witself[a-z0-9_.-]*[a-z0-9])`")
+	for place, text := range map[string]string{
+		"rule": antigravityRoutingInstructions(serverName), "server instructions": instructions,
+	} {
+		names := named.FindAllStringSubmatch(text, -1)
+		if len(names) == 0 {
+			t.Errorf("the %s name no tool", place)
+		}
+		for _, name := range names {
+			if !offered[name[1]] {
+				t.Errorf("the %s name %s, which the server does not offer", place, name[1])
+			}
+		}
+	}
+}
+
+// installAntigravityRuleOf0345 turns an installation into the one that Witself
+// 0.0.345 leaves with an Antigravity before 1.4.1: a rule without a trigger
+// that names dotted tools.
+func installAntigravityRuleOf0345(t *testing.T, cfg transcriptcapture.Config) transcriptcapture.Config {
+	t.Helper()
+	current, err := verifiedAntigravitySourceBundle(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverName, err := antigravityMCPServerName(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := strings.TrimPrefix(string(current.files["rules/witself.md"]), "---\ntrigger: always_on\n---\n\n")
+	rule = regexp.MustCompile("mcp_"+serverName+"_witself[a-z_]+").ReplaceAllStringFunc(rule, func(name string) string {
+		tool := strings.TrimPrefix(name, "mcp_"+serverName+"_")
+		return "mcp_" + serverName + "_" + strings.ReplaceAll(tool, "_", ".")
+	})
+	old := antigravityPluginBundle{files: map[string][]byte{"plugin.json": current.files["plugin.json"], "rules/witself.md": []byte(rule)}}
+	if err := installAntigravityBundleDirectory(cfg.RuntimePluginPath, old, &current); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeExactAntigravityBundleDirectory(cfg.RuntimePluginSource, current); err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimePluginDigest = old.digest()
+	cfg.RuntimePluginSource = filepath.Join(filepath.Dir(cfg.RuntimePluginSource), cfg.RuntimePluginDigest)
+	if err := installAntigravityBundleDirectory(cfg.RuntimePluginSource, old, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcriptcapture.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestAntigravityInstallationOf0345IsReportedReplacedAndRemoved(t *testing.T) {
+	t.Run("reconnect", func(t *testing.T) {
+		fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
+		installAntigravityRuleOf0345(t, cfg)
+		if status := antigravityVerification(t); status.State != integrationVerificationIncomplete ||
+			!strings.Contains(status.Message, "run `witself install antigravity` again") {
+			t.Fatalf("verification of the old rule = %#v", status)
+		}
+		if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 0 {
+			t.Fatalf("reconnect code = %d", code)
+		}
+		if status := antigravityVerification(t); status.State != integrationVerificationHealthy {
+			t.Fatalf("verification after reconnect = %#v", status)
+		}
+	})
+	t.Run("uninstall", func(t *testing.T) {
+		_, cfg := installAntigravityVersionFixture(t, "1.6.4")
+		old := installAntigravityRuleOf0345(t, cfg)
+		if code := uninstallCmd([]string{"antigravity"}); code != 0 {
+			t.Fatalf("uninstall code = %d", code)
+		}
+		assertAntigravityRemoved(t, old)
+	})
+}
+
+// "agy plugin uninstall" deletes the plugin directory and "agy mcp remove" the
+// server entry. Witself's record stays, so both ways out must keep working.
+func TestAntigravityMissingPiecesArePutBack(t *testing.T) {
+	pluginUninstall := func(t *testing.T, cfg transcriptcapture.Config) {
+		t.Helper()
+		if err := os.RemoveAll(cfg.RuntimePluginPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfg.RuntimeConfigRoot, "import_manifest.json"), []byte("{\n  \"imports\": null\n}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mcpRemove := func(t *testing.T, cfg transcriptcapture.Config) {
+		t.Helper()
+		rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) { delete(servers, name) })
+	}
+	for _, test := range []struct {
+		name   string
+		remove []func(*testing.T, transcriptcapture.Config)
+	}{
+		{"agy plugin uninstall", []func(*testing.T, transcriptcapture.Config){pluginUninstall}},
+		{"agy mcp remove", []func(*testing.T, transcriptcapture.Config){mcpRemove}},
+		{"both", []func(*testing.T, transcriptcapture.Config){pluginUninstall, mcpRemove}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
+			remove := func() {
+				for _, step := range test.remove {
+					step(t, cfg)
+				}
+				if status := antigravityVerification(t); status.State != integrationVerificationIncomplete ||
+					!strings.Contains(status.Message, "run `witself install antigravity` again") {
+					t.Fatalf("verification = %#v", status)
+				}
+			}
+			remove()
+			if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 0 {
+				t.Fatalf("reconnect code = %d", code)
+			}
+			if status := antigravityVerification(t); status.State != integrationVerificationHealthy {
+				t.Fatalf("verification after reconnect = %#v", status)
+			}
+			remove()
+			if code := uninstallCmd([]string{"antigravity"}); code != 0 {
+				t.Fatalf("uninstall code = %d", code)
+			}
+			assertAntigravityRemoved(t, cfg)
+		})
+	}
+
+	// One piece is gone and the other was changed by someone else: nothing is
+	// put back, and the change stays.
+	t.Run("missing beside changed", func(t *testing.T) {
+		fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
+		rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) {
+			servers[name].(map[string]any)["timeoutSeconds"] = 90
+		})
+		if err := os.RemoveAll(cfg.RuntimePluginPath); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(cfg.RuntimeMCPConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 1 {
+			t.Fatalf("reconnect code = %d", code)
+		}
+		if code := uninstallCmd([]string{"antigravity"}); code != 1 {
+			t.Fatalf("uninstall code = %d", code)
+		}
+		if after, err := os.ReadFile(cfg.RuntimeMCPConfigPath); err != nil || !bytes.Equal(after, before) {
+			t.Fatalf("changed entry was touched: %s, %v", after, err)
+		}
+		if _, err := os.Lstat(cfg.RuntimePluginPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("plugin was put back beside a changed entry: %v", err)
+		}
+	})
+}
+
+func TestAntigravityRefusalsSayWhatToDo(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		drift func(t *testing.T, cfg transcriptcapture.Config, serverName string)
+		want  string
+	}{
+		// "agy mcp disable" adds exactly this field; "enable" removes it.
+		{"server turned off", func(t *testing.T, cfg transcriptcapture.Config, _ string) {
+			t.Helper()
+			rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) {
+				servers[name].(map[string]any)["disabled"] = true
+			})
+		}, "run `agy mcp enable <server>`"},
+		{"entry changed", func(t *testing.T, cfg transcriptcapture.Config, _ string) {
+			t.Helper()
+			rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) {
+				servers[name].(map[string]any)["env"] = map[string]any{"WITSELF_HOME": "/someone/else"}
+			})
+		}, "remove the entry with `agy mcp remove <server>`"},
+		{"file with a comment", func(t *testing.T, cfg transcriptcapture.Config, _ string) {
+			t.Helper()
+			raw, err := os.ReadFile(cfg.RuntimeMCPConfigPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfg.RuntimeMCPConfigPath, append([]byte("// my servers\n"), raw...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "take out comments and trailing commas"},
+		{"writable by others", func(t *testing.T, cfg transcriptcapture.Config, _ string) {
+			t.Helper()
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows has no Unix file mode")
+			}
+			if err := os.Chmod(cfg.RuntimeMCPConfigPath, 0o666); err != nil {
+				t.Fatal(err)
+			}
+		}, "run `chmod 600 <file>`"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
+			serverName, err := antigravityMCPServerName(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			test.drift(t, cfg, serverName)
+			before, err := os.ReadFile(cfg.RuntimeMCPConfigPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := strings.NewReplacer("<server>", serverName, "<file>", cfg.RuntimeMCPConfigPath).Replace(test.want)
+			if status := antigravityVerification(t); status.State != integrationVerificationDrifted || !strings.Contains(status.Message, want) {
+				t.Fatalf("verification = %#v, want %q", status, want)
+			}
+			if err := preflightAntigravityInstall(cfg, &cfg); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("install refusal = %v, want %q", err, want)
+			}
+			if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 1 {
+				t.Fatalf("install code = %d", code)
+			}
+			if code := uninstallCmd([]string{"antigravity"}); code != 1 {
+				t.Fatalf("uninstall code = %d", code)
+			}
+			if after, err := os.ReadFile(cfg.RuntimeMCPConfigPath); err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("refused file was touched: %s, %v", after, err)
+			}
+		})
+	}
+}
+
+// "agy mcp add" of versions 1.1.16 to 1.5.28 saved the file with mode 0644.
+func TestAntigravityAcceptsTheFileModeOfOlderVersions(t *testing.T) {
+	_, cfg := installAntigravityVersionFixture(t, "1.6.4")
+	rewriteAntigravityServers(t, cfg, func(_ string, servers map[string]any) {
+		servers["other"] = map[string]any{"command": "/bin/true", "disabled": false}
+	})
+	if err := os.Chmod(cfg.RuntimeMCPConfigPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if status := antigravityVerification(t); status.State != integrationVerificationHealthy {
+		t.Fatalf("verification = %#v", status)
+	}
+	if code := uninstallCmd([]string{"antigravity"}); code != 0 {
+		t.Fatalf("uninstall code = %d", code)
+	}
+	servers := readContractJSONObject(t, cfg.RuntimeMCPConfigPath)["mcpServers"].(map[string]any)
+	assertJSONEquivalent(t, servers["other"], map[string]any{"command": "/bin/true", "disabled": false})
+}
+
+func TestAntigravityVerifyReportsAPluginTurnedOff(t *testing.T) {
+	_, cfg := installAntigravityVersionFixture(t, "1.6.4")
+	name := filepath.Base(cfg.RuntimePluginPath)
+	settings := filepath.Join(cfg.RuntimeConfigRoot, "config.json")
+	// The bytes that "agy plugin disable" and "enable" 1.6.4 write.
+	write := func(enabled bool) {
+		t.Helper()
+		raw, err := json.MarshalIndent(map[string]any{"plugins": map[string]any{name: map[string]any{"enabled": enabled}}}, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(settings, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(false)
+	if status := antigravityVerification(t); status.State != integrationVerificationIncomplete ||
+		!strings.Contains(status.Message, "run `agy plugin enable "+name+"`") {
+		t.Fatalf("verification of a plugin that is off = %#v", status)
+	}
+	write(true)
+	if status := antigravityVerification(t); status.State != integrationVerificationHealthy {
+		t.Fatalf("verification of a plugin that is on = %#v", status)
+	}
+	write(false)
+	if code := uninstallCmd([]string{"antigravity"}); code != 0 {
+		t.Fatalf("uninstall code = %d", code)
+	}
+	assertAntigravityRemoved(t, cfg)
+}

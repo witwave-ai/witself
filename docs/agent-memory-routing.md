@@ -32,7 +32,7 @@ classifier.
 | Grok Build preview | `$GROK_HOME/AGENTS.md`, normally `~/.grok/AGENTS.md` | The Grok-specific policy plus an operational suffix, with MCP tool names rewritten to Grok's underscore-safe namespace. |
 | Cursor preview | `~/.cursor/rules/witself-memory-routing.mdc` | The Cursor-specific policy plus the operational suffix, retaining Cursor's supported dotted MCP tool names. |
 | OpenClaw preview | `AGENTS.md` in the sole default agent's configured workspace | OpenClaw exposes the full configured stdio MCP catalog under its own transformed names; the managed workspace block carries its safety and routing contract because no Witself prompt hook injects it automatically. |
-| Antigravity preview | A rules-only plugin at `~/.gemini/config/plugins/witself-managed-<binding-id>/` with `plugin.json` and `rules/witself.md`, plus one exact server entry in `~/.gemini/config/mcp_config.json` | Antigravity loads the native plugin's always-on rule and the collision-resistant shared MCP entry. The rule uses names such as `mcp_ws-<server-id>_witself.memory.recall`; the server entry pins the absolute Witself binary and identity. |
+| Antigravity preview | A rules-only plugin at `~/.gemini/config/plugins/witself-managed-<binding-id>/` with `plugin.json` and `rules/witself.md`, plus one exact server entry in `~/.gemini/config/mcp_config.json` | Antigravity loads the native plugin's always-on rule and the collision-resistant shared MCP entry. The rule uses names such as `mcp_ws-<server-id>_witself_memory_recall`; the server entry pins the absolute Witself binary and identity. |
 | GitHub Copilot preview | `$COPILOT_HOME/instructions/witself-memory-routing.instructions.md`, normally `~/.copilot/instructions/witself-memory-routing.instructions.md`, plus one exact `witself-managed-<24-hex>` server entry in `$COPILOT_HOME/mcp-config.json` | Copilot loads the dedicated global instruction file and collision-resistant user MCP entry. The server entry pins the absolute Witself binary and identity; phase 1 uses guided MCP fallback. |
 
 Codex's installed block and MCP policy use the same Codex-specific contract.
@@ -122,9 +122,16 @@ the exact account/realm/agent and optional location arguments, and an absolute
 non-secret `WITSELF_HOME`. Credentials, `HOME`, `PATH`, and arbitrary ambient
 variables are never copied. The plugin's always-on rule carries the full safety
 and lifecycle policy for facts, narrative memory, curation, messaging and agent
-email, avatars, and client-custodied secrets. Antigravity retains Witself's
-dotted declared names behind the runtime prefix, for example
-`mcp_ws-<server-id>_witself.self.show`.
+email, avatars, and client-custodied secrets. The rule file begins with
+`trigger: always_on`. Antigravity never shows the model a rule that names no
+trigger, and since 1.4.1 its plugin validation refuses one. Antigravity accepts
+only letters, digits, `_`, and `-` in a tool name, so Witself declares its tools
+to Antigravity with underscores, for example
+`mcp_ws-<server-id>_witself_self_show`. Versions that load tools on demand call
+the same tool through `call_mcp_tool` with the server name and
+`witself_self_show`. Witself 0.0.345 and earlier wrote a rule without a trigger
+and with dotted names; `integrations --verify` reports such an installation as
+incomplete, and `witself install antigravity` replaces it.
 
 GitHub Copilot phase 1 requires GitHub Copilot CLI 1.0.73 or newer. Witself
 discovers `copilot` on `PATH` or honors `COPILOT_CLI_PATH`, parses its semantic
@@ -189,9 +196,14 @@ coexist; install refuses only a foreign entry using the exact derived plugin or
 server name, including case- or whitespace-equivalent server keys. Reinstall
 and uninstall require the recorded two-file plugin shape, 0600 files, 0700
 directories, exact SHA-256-bound content, and the exact managed server entry in
-a real 0600 shared config. Malformed JSON, duplicate JSON keys, a non-object
+a real shared config with mode 0600, or 0644 as Antigravity 1.1.16 to 1.5.28
+saved it. Malformed JSON, comments, duplicate JSON keys, a non-object
 `mcpServers`, symlinks, local edits, permission drift, and foreign exact-key
-ownership fail closed. Shared-config mutation uses an atomic compare-before-
+ownership fail closed. A plugin directory or server entry that is wholly
+missing, as after `agy plugin uninstall` or `agy mcp remove`, is put back by the
+next install and does not stop an uninstall. A server that was turned off with
+`agy mcp disable` stays as the user left it: Witself names the command that
+turns it on again and changes nothing. Shared-config mutation uses an atomic compare-before-
 replace write and preserves every unrelated root field and sibling server.
 
 A v0.0.198 integration whose exact three-file plugin still contains

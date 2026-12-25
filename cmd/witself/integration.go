@@ -2258,6 +2258,10 @@ func uninstallCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: Antigravity config root changed from %s to %s; restore the HOME used for installation before uninstalling\n", cfg.RuntimeConfigRoot, antigravityCurrentConfigRoot)
 			return 1
 		}
+		if err := restoreMissingAntigravityPieces(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: restore missing Antigravity plugin or server entry: %v\n", err)
+			return 1
+		}
 		if err := validateAntigravityInstalledTopology(cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "witself: preflight Antigravity integration: %v\n", err)
 			return 1

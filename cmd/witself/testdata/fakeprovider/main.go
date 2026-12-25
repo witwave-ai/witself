@@ -22,6 +22,7 @@ const (
 	stateEnv       = "WITSELF_FAKE_PROVIDER_STATE"
 	failNextAddEnv = "WITSELF_FAKE_PROVIDER_FAIL_NEXT_MCP_ADD"
 	kindEnv        = "WITSELF_FAKE_PROVIDER_KIND"
+	versionEnv     = "WITSELF_FAKE_PROVIDER_VERSION"
 	workspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
 	cwdArtifactEnv = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
 )
@@ -206,10 +207,25 @@ func runOpenClaw(args []string) error {
 	}
 }
 
+// providerVersion is the version form a test asked for. Every form other than
+// the oldest one is copied from what that version of the real program prints
+// and writes.
+func providerVersion(oldest string) string {
+	if version := os.Getenv(versionEnv); version != "" {
+		return version
+	}
+	return oldest
+}
+
 func runAntigravity(args []string) error {
+	version := providerVersion("1.1.5")
 	switch {
 	case equalArgs(args, "--version"):
-		fmt.Println("agy version 1.1.5")
+		if version == "1.1.5" {
+			fmt.Println("agy version 1.1.5")
+		} else {
+			fmt.Println(version)
+		}
 		return nil
 	case len(args) == 3 && args[0] == "plugin" && args[1] == "validate":
 		for _, relative := range []string{"plugin.json", filepath.Join("rules", "witself.md")} {
@@ -221,11 +237,55 @@ func runAntigravity(args []string) error {
 		if _, err := os.Lstat(filepath.Join(args[2], "mcp_config.json")); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("rules-only plugin unexpectedly contains mcp_config.json")
 		}
-		fmt.Println("Plugin validation passed")
-		return nil
+		if version == "1.1.5" {
+			fmt.Println("Plugin validation passed")
+			return nil
+		}
+		return validateAntigravityPlugin(args[2])
 	default:
 		return fmt.Errorf("unexpected Antigravity command: %v", args)
 	}
+}
+
+// validateAntigravityPlugin answers as "agy plugin validate" 1.6.4 does for a
+// plugin that holds one rule. Versions since 1.4.1 refuse a rule without a
+// trigger.
+func validateAntigravityPlugin(directory string) error {
+	var manifest struct {
+		Name string `json:"name"`
+	}
+	raw, err := os.ReadFile(filepath.Join(directory, "plugin.json"))
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return err
+	}
+	rule, err := os.ReadFile(filepath.Join(directory, "rules", "witself.md"))
+	if err != nil {
+		return err
+	}
+	rules := 0
+	if frontmatter, ok := strings.CutPrefix(string(rule), "---\n"); ok {
+		frontmatter, _, _ = strings.Cut(frontmatter, "\n---\n")
+		for _, trigger := range []string{"always_on", "model_decision", "glob", "manual"} {
+			if frontmatter == "trigger: "+trigger {
+				rules = 1
+			}
+		}
+	}
+	fmt.Printf("Validating %s (%s)\n\n", manifest.Name, filepath.Join(directory, "plugin.json"))
+	if rules == 0 {
+		fmt.Println("  \u2717 rules/witself.md: no valid trigger in the frontmatter, so the rule never applies. Set trigger to always_on, model_decision, glob, manual")
+	}
+	fmt.Println("  \u26a0 plugin.json: no version: the plugin marketplace in Antigravity doesn't list a plugin without one. Add a \"version\", such as \"1.0.0\"")
+	fmt.Println("  \u00b7 plugin.json: no logo: the plugin shows a generic icon. Add \"logo\": \"assets/logo.svg\" (a .png, .svg, .jpg, .jpeg or .webp file inside the plugin)")
+	fmt.Printf("\n  skills 0 \u00b7 agents 0 \u00b7 rules %d \u00b7 hooks 0 \u00b7 mcpServers 0 \u00b7 sidecars 0 \u00b7 themes 0\n\n", rules)
+	if rules == 0 {
+		return errors.New("Error: validation failed: 1 error, 1 warning")
+	}
+	fmt.Println("\u2714 Validation passed with 1 warning")
+	return nil
 }
 
 // runDSH models the two dsh contracts the preview integration relies on: the

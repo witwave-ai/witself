@@ -168,7 +168,14 @@ func TestProviderIntegrationContractOpenClaw(t *testing.T) {
 }
 
 func TestProviderIntegrationContractAntigravity(t *testing.T) {
+	for _, version := range []string{"1.1.5", "1.6.4"} {
+		t.Run(version, func(t *testing.T) { testProviderIntegrationContractAntigravity(t, version) })
+	}
+}
+
+func testProviderIntegrationContractAntigravity(t *testing.T, version string) {
 	fixture := setupPortableProviderContract(t, "antigravity")
+	fixture.provider.useVersion(t, version)
 	t.Setenv("ANTIGRAVITY_CLI_PATH", fixture.provider.Path)
 	configRoot := filepath.Join(fixture.home, ".gemini", "config")
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
@@ -205,7 +212,7 @@ func TestProviderIntegrationContractAntigravity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.RuntimeCLICommand != fixture.provider.Path || cfg.RuntimeConfigRoot != configRoot ||
-		cfg.HookMode != transcriptcapture.HookModeNone ||
+		cfg.RuntimeVersion != version || cfg.HookMode != transcriptcapture.HookModeNone ||
 		cfg.MCPEnvironment["WITSELF_HOME"] != fixture.witselfHome {
 		t.Fatalf("persisted Antigravity binding = %#v", cfg)
 	}
