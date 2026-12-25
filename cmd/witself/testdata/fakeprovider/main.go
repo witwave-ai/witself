@@ -335,49 +335,77 @@ func composedDSHTree(document string) string {
 	return result.String()
 }
 
+// runCopilot answers as Copilot 1.0.73, the oldest supported version, or as
+// 1.0.129. The newer one leaves "type" out of its list for local servers, warns
+// about an invalid entry instead of failing, and can turn a server off.
 func runCopilot(args []string) error {
 	root := os.Getenv("COPILOT_HOME")
 	if root == "" {
 		return errors.New("COPILOT_HOME is required")
 	}
 	configPath := filepath.Join(root, "mcp-config.json")
+	settingsPath := filepath.Join(root, "settings.json")
+	version := providerVersion("1.0.73")
+	oldest := version == "1.0.73"
 	switch {
 	case equalArgs(args, "--version"):
-		fmt.Println("GitHub Copilot CLI 1.0.73")
+		fmt.Printf("GitHub Copilot CLI %s.\nRun 'copilot update' to check for updates.\n", version)
 		return nil
 	case equalArgs(args, "mcp", "add", "--help"):
 		return nil
+	case oldest && len(args) == 3 && args[0] == "mcp" && (args[1] == "disable" || args[1] == "enable"):
+		return errors.New("error: too many arguments for 'mcp'. Expected 0 arguments but got 2.")
+	}
+	document, err := readCopilotDocument(configPath)
+	if err != nil {
+		return err
+	}
+	servers := document["mcpServers"].(map[string]any)
+	valid, err := normalizeCopilotServers(configPath, servers, oldest)
+	if err != nil {
+		return err
+	}
+	disabled, err := readCopilotDisabled(settingsPath)
+	if err != nil {
+		return err
+	}
+	switch {
 	case equalArgs(args, "mcp", "list", "--json"):
-		document, err := readCopilotDocument(configPath)
-		if err != nil {
-			return err
-		}
-		servers := document["mcpServers"].(map[string]any)
-		for name, raw := range servers {
-			binding, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			decorated := cloneAnyMap(binding)
+		listed := map[string]any{}
+		for name := range valid {
+			decorated := cloneAnyMap(servers[name].(map[string]any))
 			decorated["source"] = "user"
-			decorated["enabled"] = true
-			servers[name] = decorated
+			decorated["enabled"] = !disabled[name]
+			if kind := decorated["type"]; !oldest && (kind == "local" || kind == "stdio") {
+				delete(decorated, "type")
+			}
+			listed[name] = decorated
 		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"mcpServers": servers})
-	case len(args) >= 3 && args[0] == "mcp" && args[1] == "add":
-		document, err := readCopilotDocument(configPath)
-		if err != nil {
+		if !oldest {
+			listed["computer-use"] = map[string]any{
+				"tools": []string{"*"}, "command": filepath.Join(root, "computer-use-mcp"), "args": []string{},
+				"cwd": "${PLUGIN_ROOT}", "sourcePlugin": "computer-use", "source": "builtin",
+				"isDefaultServer": true, "enabled": false,
+			}
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"mcpServers": listed})
+	case len(args) == 3 && args[0] == "mcp" && (args[1] == "disable" || args[1] == "enable"):
+		if !valid[args[2]] {
+			return fmt.Errorf("Error: Server %q not found.", args[2])
+		}
+		disabled[args[2]] = args[1] == "disable"
+		if err := writeCopilotDisabled(settingsPath, disabled); err != nil {
 			return err
 		}
-		servers := document["mcpServers"].(map[string]any)
+		fmt.Printf("%sd MCP server %q.\n", strings.ToUpper(args[1][:1])+args[1][1:], args[2])
+		return nil
+	case len(args) >= 3 && args[0] == "mcp" && args[1] == "add":
 		name := args[2]
 		if _, exists := servers[name]; exists {
-			return fmt.Errorf("server %s already exists", name)
+			return fmt.Errorf("Error: Server %q already exists. To update it, remove it first:\n  copilot mcp remove %s", name, name)
 		}
-		binding := map[string]any{
-			"type": "local", "tools": []string{}, "env": map[string]string{},
-		}
-		environment := binding["env"].(map[string]string)
+		binding := map[string]any{"type": "local", "tools": []string{"*"}}
+		environment := map[string]string{}
 		index := 3
 		for index < len(args) && args[index] != "--" {
 			if index+1 >= len(args) {
@@ -392,6 +420,7 @@ func runCopilot(args []string) error {
 					return errors.New("invalid Copilot --env assignment")
 				}
 				environment[key] = value
+				binding["env"] = environment
 			default:
 				return fmt.Errorf("unexpected Copilot add option %q", args[index])
 			}
@@ -401,23 +430,109 @@ func runCopilot(args []string) error {
 			return errors.New("missing Copilot command separator")
 		}
 		binding["command"] = args[index+1]
-		binding["args"] = append([]string(nil), args[index+2:]...)
+		binding["args"] = append([]string{}, args[index+2:]...)
 		servers[name] = binding
-		return writeCopilotDocument(configPath, document)
-	case len(args) == 3 && args[0] == "mcp" && args[1] == "remove":
-		document, err := readCopilotDocument(configPath)
-		if err != nil {
+		if err := writeCopilotDocument(configPath, document); err != nil {
 			return err
 		}
-		servers := document["mcpServers"].(map[string]any)
-		if _, exists := servers[args[2]]; !exists {
-			return fmt.Errorf("no MCP server named %s", args[2])
+		fmt.Printf("Added server %q\n", name)
+		return nil
+	case len(args) == 3 && args[0] == "mcp" && args[1] == "remove":
+		if !valid[args[2]] {
+			return fmt.Errorf("Error: Server %q not found.", args[2])
 		}
 		delete(servers, args[2])
-		return writeCopilotDocument(configPath, document)
+		if disabled[args[2]] {
+			delete(disabled, args[2])
+			if err := writeCopilotDisabled(settingsPath, disabled); err != nil {
+				return err
+			}
+		}
+		if err := writeCopilotDocument(configPath, document); err != nil {
+			return err
+		}
+		fmt.Printf("Removed server %q\n", args[2])
+		return nil
 	default:
 		return fmt.Errorf("unexpected Copilot command: %v", args)
 	}
+}
+
+// normalizeCopilotServers changes each entry as Copilot does when it reads the
+// file. "mcp add" and "mcp remove" save the entries in this form. It returns the
+// names of the valid ones; Copilot keeps an invalid entry as it is.
+func normalizeCopilotServers(configPath string, servers map[string]any, oldest bool) (map[string]bool, error) {
+	known := []string{"tools", "type", "command", "args", "env", "url", "headers", "cwd", "timeout", "deferTools"}
+	if !oldest {
+		known = append(known, "disableToolCache", "slowConnectionThresholdMs", "workspaceIndependent")
+	}
+	valid := map[string]bool{}
+	for name, raw := range servers {
+		entry, _ := raw.(map[string]any)
+		normalized := map[string]any{}
+		for _, field := range known {
+			if value, exists := entry[field]; exists {
+				normalized[field] = value
+			}
+		}
+		if !oldest && normalized["type"] == "streamable-http" {
+			normalized["type"] = "http"
+		}
+		switch normalized["type"] {
+		case nil, "local", "stdio", "http", "sse":
+		default:
+			if oldest {
+				return nil, fmt.Errorf("Error: Failed to read configuration from %s: Error: mcpServers.%s.type: Invalid literal value", configPath, name)
+			}
+			fmt.Fprintf(os.Stderr, "Warning: MCP config %q: Skipping invalid MCP server %q: type: Invalid literal value\n", configPath, name)
+			continue
+		}
+		if normalized["tools"] == nil {
+			normalized["tools"] = []string{"*"}
+		}
+		if normalized["command"] != nil && normalized["args"] == nil {
+			normalized["args"] = []string{}
+		}
+		servers[name] = normalized
+		valid[name] = true
+	}
+	return valid, nil
+}
+
+func readCopilotDisabled(path string) (map[string]bool, error) {
+	disabled := map[string]bool{}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return disabled, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var settings struct {
+		Disabled []string `json:"disabledMcpServers"`
+	}
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		return nil, err
+	}
+	for _, name := range settings.Disabled {
+		disabled[name] = true
+	}
+	return disabled, nil
+}
+
+func writeCopilotDisabled(path string, disabled map[string]bool) error {
+	names := []string{}
+	for name, off := range disabled {
+		if off {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	settings := map[string]any{}
+	if len(names) > 0 {
+		settings["disabledMcpServers"] = names
+	}
+	return writeCopilotDocument(path, settings)
 }
 
 func equalArgs(actual []string, expected ...string) bool {

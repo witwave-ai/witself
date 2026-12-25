@@ -684,6 +684,9 @@ func validateInstalledIntegrationTopology(runtimeName string, cfg transcriptcapt
 			return errors.New("WITSELF_HOME changed from the installed GitHub Copilot binding")
 		}
 		providerErr = validateCopilotInstalledTopology(cfg)
+		if providerErr == nil {
+			providerErr = verifyCopilotServerEnabled(cfg)
+		}
 	case transcriptcapture.RuntimeDSH:
 		providerErr = validateDSHInstalledTopology(cfg)
 	default:

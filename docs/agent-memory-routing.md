@@ -154,7 +154,8 @@ account/realm/agent and optional location arguments, and an absolute non-secret
 ambient variables. Unrelated root fields and sibling user MCP servers are
 preserved. Witself pins the exact canonical `COPILOT_HOME` used at install and
 accepts Copilot's persisted `type: local` form as the documented stdio
-transport. Provider CLI operations run in an isolated temporary directory so
+transport. `copilot mcp list --json` omits `type` for such a server since
+1.0.115, which Witself accepts in the list only. Provider CLI operations run in an isolated temporary directory so
 workspace MCP files cannot shadow the user registry. A collision-resistant server name avoids claiming an ordinary
 server named `witself`; workspace MCP configuration may coexist without
 becoming Witself-owned. The dedicated instruction file carries the complete
@@ -175,10 +176,14 @@ Codex installation also refuses to write when a non-empty global
 
 The Copilot instruction file and managed user MCP entry are exact-owned. The
 live MCP binding must match its recorded command, arguments, environment, tool
-allowlist, source, and enabled state; malformed or duplicate-key JSON, unknown
+allowlist, and source; malformed or duplicate-key JSON, comments, unknown
 fields, selector drift, or case-insensitive foreign exact-key ownership fail
-closed. A symlinked MCP registry is refused, and pre/post snapshots verify that
-unrelated root fields and sibling servers remain byte-semantically unchanged.
+closed. A server that the user turned off in Copilot stays Witself's own: it can
+be repaired and removed, and `witself integrations --verify` names the command
+that turns it on. A symlinked MCP registry is refused, and pre/post snapshots
+verify that unrelated root fields are unchanged and that every sibling server
+has either the same definition or, where Copilot saved it in its own form, the
+same entry in Copilot's list.
 The dedicated instruction path may contain only the marked Witself
 block; an unmarked file or content outside that block is refused.
 Provider content mutations are limited to the managed entry and dedicated

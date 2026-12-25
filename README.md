@@ -307,7 +307,13 @@ recorded binding. The 24 lowercase hex characters are derived from the stable
 account, realm, agent, and location identifiers, not their display names.
 Witself pins the exact effective `COPILOT_HOME`, uses Copilot's persisted MCP
 CLI for add/remove/list, and accepts the CLI's `type: local` spelling as the
-documented stdio transport. Those provider CLI calls run from an isolated
+documented stdio transport. Since 1.0.115 `copilot mcp list --json` leaves out
+`type` for such a server; Witself accepts that in the list, never in the file.
+When Copilot adds or removes a server it saves the whole file in its own form:
+it fills in missing `tools` and `args`, writes `streamable-http` as `http` and
+drops fields it does not know. Witself accepts this only when Copilot's list
+shows each of the user's servers unchanged. Copilot also deletes comments, so
+Witself refuses to connect while the file has any. Those provider CLI calls run from an isolated
 temporary directory so workspace configuration cannot shadow the user registry.
 Reinstall and uninstall require the exact recorded
 managed MCP entry. The dedicated instruction lifecycle refuses an unmarked file

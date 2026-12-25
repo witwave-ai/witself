@@ -271,12 +271,21 @@ func testProviderIntegrationContractAntigravity(t *testing.T, version string) {
 }
 
 func TestProviderIntegrationContractCopilot(t *testing.T) {
+	for _, version := range []string{"1.0.73", "1.0.129"} {
+		t.Run(version, func(t *testing.T) { testProviderIntegrationContractCopilot(t, version) })
+	}
+}
+
+func testProviderIntegrationContractCopilot(t *testing.T, version string) {
 	fixture := setupPortableProviderContract(t, "copilot")
+	fixture.provider.useVersion(t, version)
 	t.Setenv("COPILOT_CLI_PATH", fixture.provider.Path)
 	copilotHome := filepath.Join(fixture.home, ".copilot-contract")
 	t.Setenv("COPILOT_HOME", copilotHome)
 	configPath := filepath.Join(copilotHome, "mcp-config.json")
 	sibling := map[string]any{"type": "http", "url": "https://example.test/mcp"}
+	// Copilot adds the default of a missing field whenever it saves the file.
+	savedSibling := map[string]any{"type": "http", "url": "https://example.test/mcp", "tools": []string{"*"}}
 	initial := map[string]any{
 		"registryMetadata": map[string]any{"owner": "user", "revision": 7},
 		"mcpServers":       map[string]any{"sibling": sibling},
@@ -305,7 +314,7 @@ func TestProviderIntegrationContractCopilot(t *testing.T) {
 	}
 	if cfg.RuntimeCLICommand != fixture.provider.Path || cfg.RuntimeConfigRoot != copilotHome ||
 		cfg.RuntimeMCPConfigPath != configPath || cfg.HookMode != transcriptcapture.HookModeNone ||
-		cfg.MCPEnvironment["WITSELF_HOME"] != fixture.witselfHome {
+		cfg.RuntimeVersion != version || cfg.MCPEnvironment["WITSELF_HOME"] != fixture.witselfHome {
 		t.Fatalf("persisted Copilot binding = %#v", cfg)
 	}
 	assertPortableProviderVerification(t, fixture, transcriptcapture.RuntimeCopilot, integrationVerificationHealthy)
@@ -315,7 +324,7 @@ func TestProviderIntegrationContractCopilot(t *testing.T) {
 	}
 	installedMCP := readContractJSONObject(t, configPath)
 	servers := installedMCP["mcpServers"].(map[string]any)
-	assertJSONEquivalent(t, servers["sibling"], sibling)
+	assertJSONEquivalent(t, servers["sibling"], savedSibling)
 	var installedBinding copilotMCPBinding
 	bindingRaw, err := json.Marshal(servers[serverName])
 	if err != nil {
@@ -355,7 +364,7 @@ func TestProviderIntegrationContractCopilot(t *testing.T) {
 	if _, exists := uninstalledServers[serverName]; exists {
 		t.Fatal("managed Copilot MCP server remains after uninstall")
 	}
-	assertJSONEquivalent(t, uninstalledServers["sibling"], sibling)
+	assertJSONEquivalent(t, uninstalledServers["sibling"], savedSibling)
 	assertJSONEquivalent(t, uninstalledMCP["registryMetadata"], initial["registryMetadata"])
 	if _, err := os.Stat(managedInstructions); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("managed Copilot instructions remain after uninstall: %v", err)

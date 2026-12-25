@@ -238,3 +238,31 @@ func (fixture fakeProviderCLI) readRawState(t *testing.T) map[string]json.RawMes
 	}
 	return state
 }
+
+// captureCommandError runs a command and returns its exit code and what it
+// wrote to standard error.
+func captureCommandError(t *testing.T, run func() int) (int, string) {
+	t.Helper()
+	code := 0
+	output := captureExportStderr(t, func() { code = run() })
+	return code, output
+}
+
+func integrationVerification(t *testing.T, runtimeName string) integrationVerificationStatus {
+	t.Helper()
+	for _, status := range collectIntegrationsReportWithVerification(true).Runtimes {
+		if status.Runtime == runtimeName && status.Verification != nil {
+			return *status.Verification
+		}
+	}
+	t.Fatalf("integrations verification omitted %s", runtimeName)
+	return integrationVerificationStatus{}
+}
+
+// runProvider runs the fake program as the user would.
+func (fixture fakeProviderCLI) runProvider(t *testing.T, args ...string) {
+	t.Helper()
+	if output, err := exec.Command(fixture.Path, args...).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, output)
+	}
+}

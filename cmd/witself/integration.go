@@ -1903,6 +1903,9 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 			fmt.Fprintf(os.Stderr, "witself: finalize GitHub Copilot transaction: %v\n", err)
 			return 1
 		}
+		if err := verifyCopilotServerEnabled(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: warning: %v\n", err)
+		}
 	}
 	if runtime == transcriptcapture.RuntimeDSH {
 		warning, err := validateDSHCommitTopology(cfg)

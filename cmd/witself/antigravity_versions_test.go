@@ -47,17 +47,6 @@ func rewriteAntigravityServers(t *testing.T, cfg transcriptcapture.Config, chang
 	writeJSONFile(t, cfg.RuntimeMCPConfigPath, document)
 }
 
-func antigravityVerification(t *testing.T) integrationVerificationStatus {
-	t.Helper()
-	for _, status := range collectIntegrationsReportWithVerification(true).Runtimes {
-		if status.Runtime == transcriptcapture.RuntimeAntigravity && status.Verification != nil {
-			return *status.Verification
-		}
-	}
-	t.Fatal("integrations verification omitted Antigravity")
-	return integrationVerificationStatus{}
-}
-
 func assertAntigravityRemoved(t *testing.T, cfg transcriptcapture.Config) {
 	t.Helper()
 	assertIntegrationConfigAbsent(t, transcriptcapture.RuntimeAntigravity)
@@ -147,14 +136,14 @@ func TestAntigravityInstallationOf0345IsReportedReplacedAndRemoved(t *testing.T)
 	t.Run("reconnect", func(t *testing.T) {
 		fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
 		installAntigravityRuleOf0345(t, cfg)
-		if status := antigravityVerification(t); status.State != integrationVerificationIncomplete ||
+		if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationIncomplete ||
 			!strings.Contains(status.Message, "run `witself install antigravity` again") {
 			t.Fatalf("verification of the old rule = %#v", status)
 		}
 		if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 0 {
 			t.Fatalf("reconnect code = %d", code)
 		}
-		if status := antigravityVerification(t); status.State != integrationVerificationHealthy {
+		if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationHealthy {
 			t.Fatalf("verification after reconnect = %#v", status)
 		}
 	})
@@ -198,7 +187,7 @@ func TestAntigravityMissingPiecesArePutBack(t *testing.T) {
 				for _, step := range test.remove {
 					step(t, cfg)
 				}
-				if status := antigravityVerification(t); status.State != integrationVerificationIncomplete ||
+				if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationIncomplete ||
 					!strings.Contains(status.Message, "run `witself install antigravity` again") {
 					t.Fatalf("verification = %#v", status)
 				}
@@ -207,7 +196,7 @@ func TestAntigravityMissingPiecesArePutBack(t *testing.T) {
 			if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 0 {
 				t.Fatalf("reconnect code = %d", code)
 			}
-			if status := antigravityVerification(t); status.State != integrationVerificationHealthy {
+			if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationHealthy {
 				t.Fatalf("verification after reconnect = %#v", status)
 			}
 			remove()
@@ -298,7 +287,7 @@ func TestAntigravityRefusalsSayWhatToDo(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := strings.NewReplacer("<server>", serverName, "<file>", cfg.RuntimeMCPConfigPath).Replace(test.want)
-			if status := antigravityVerification(t); status.State != integrationVerificationDrifted || !strings.Contains(status.Message, want) {
+			if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationDrifted || !strings.Contains(status.Message, want) {
 				t.Fatalf("verification = %#v, want %q", status, want)
 			}
 			if err := preflightAntigravityInstall(cfg, &cfg); err == nil || !strings.Contains(err.Error(), want) {
@@ -326,7 +315,7 @@ func TestAntigravityAcceptsTheFileModeOfOlderVersions(t *testing.T) {
 	if err := os.Chmod(cfg.RuntimeMCPConfigPath, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if status := antigravityVerification(t); status.State != integrationVerificationHealthy {
+	if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationHealthy {
 		t.Fatalf("verification = %#v", status)
 	}
 	if code := uninstallCmd([]string{"antigravity"}); code != 0 {
@@ -352,12 +341,12 @@ func TestAntigravityVerifyReportsAPluginTurnedOff(t *testing.T) {
 		}
 	}
 	write(false)
-	if status := antigravityVerification(t); status.State != integrationVerificationIncomplete ||
+	if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationIncomplete ||
 		!strings.Contains(status.Message, "run `agy plugin enable "+name+"`") {
 		t.Fatalf("verification of a plugin that is off = %#v", status)
 	}
 	write(true)
-	if status := antigravityVerification(t); status.State != integrationVerificationHealthy {
+	if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationHealthy {
 		t.Fatalf("verification of a plugin that is on = %#v", status)
 	}
 	write(false)

@@ -4554,15 +4554,22 @@ are never persisted.
 
 Copilot installation pins the canonical effective `COPILOT_HOME`, uses
 Copilot's persisted MCP CLI for list/add/remove, and accepts its `type: local`
-spelling as the documented stdio transport. Provider CLI calls run from an
+spelling as the documented stdio transport. From 1.0.115 `copilot mcp list
+--json` omits `type` for such a server; only the list may do so. Provider CLI calls run from an
 isolated temporary directory so workspace MCP configuration cannot shadow the
 user registry. It preserves unrelated MCP root
 fields, sibling servers, and every other instruction file. A foreign or
 case-colliding managed key,
-malformed or duplicate-key JSON, unknown binding field, disabled or non-user
-binding, or selector drift fails closed rather than being overwritten. An
+malformed or duplicate-key JSON, a comment, unknown binding field, non-user
+binding, or selector drift fails closed rather than being overwritten. A changed
+entry is refused with the `copilot mcp remove` command that helps. A server
+turned off with `copilot mcp disable` stays off on reinstall, with a warning;
+`witself integrations --verify` reports it, and uninstall removes it. An
 MCP registry symlink is refused, and semantic snapshots verify preservation of
-every unrelated root field and sibling server. An existing instruction file
+every unrelated root field and sibling server. Copilot saves all entries in its
+own form (defaults for `tools` and `args`, `http` for `streamable-http`, no
+unknown fields); a sibling changed that way counts as preserved only when
+Copilot's list shows it unchanged. An existing instruction file
 must contain only the marked Witself block. The
 `--capture`, `--managed-hooks`, and `--user-hooks` flags are rejected because
 phase 1 has no
