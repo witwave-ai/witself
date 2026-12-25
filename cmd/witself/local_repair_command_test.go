@@ -117,6 +117,7 @@ func localRepairReasons() []install.RepairReason {
 		install.RepairRepaired, install.RepairNone, install.RepairRecordWritePending, install.RepairBusy,
 		install.RepairHostRunning, install.RepairUnsupported, install.RepairMaintenance, install.RepairOperationOpen,
 		install.RepairStateUnreadable, install.RepairBinariesUnavailable, install.RepairNotStopped, install.RepairWriteFailed,
+		install.RepairEntryBlocked, install.RepairReinstallRequired,
 	}
 }
 
@@ -141,6 +142,33 @@ func TestLocalRepairReceipts(t *testing.T) {
 		still   = "The fault is still recorded. "
 		stop    = "The command was cancelled, or a process that a record of this cell names could not be proven stopped. A process that does not match its record is never signalled. Run witself local status, and then this command again."
 		cancel  = "The command was cancelled before it stopped anything. Run it again."
+
+		// The sentences about the entry.
+		s1        = "The installation's entry witself-service-host was missing or out of date and was written again. "
+		s2        = "The installation's entry witself-service-host was not checked, because a service host or another command is using this installation. Run this command again when no service host is running."
+		s3        = "The installation's entry witself-service-host was not checked, because the cell is under maintenance."
+		s4        = "The name witself-service-host in the installation folder is not a link of this user, so this command did not replace it. Remove it by hand, and then run this command again."
+		s4next    = "The name .witself-service-host.next in the installation folder is not a link of this user, so this command did not replace it. Remove it by hand, and then run this command again."
+		s5        = "An earlier build made this installation, or its trust records are older than the installation, so its entry cannot be checked. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+		s6        = "The installation's entry witself-service-host could not be checked. Run witself local status."
+		s7        = "The installation's entry witself-service-host was not checked, because an installation or a removal of this cell did not finish. Run witself local status."
+		s8        = "The command was cancelled before the entry witself-service-host was checked. Run it again."
+		s9        = "If a removal of this cell was cut off, do not start the cell; run witself local remove again."
+		s10       = s1 + "The command was then cancelled and did nothing else. Run it again."
+		s11       = "The installation's entry witself-service-host may have been changed. The command was then cancelled and did nothing else. Run it again."
+		s12       = "The installation's entry witself-service-host could not be written completely and may have been changed. Run witself local status. If the disk is full, free some space. Then run this command again."
+		cleared   = "The fault is cleared. Nothing was started. "
+		next      = "No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."
+		pending   = "A write of the service record was interrupted, and it is not this command's own. witself local start drops that write and sets the requested state to stopped, whatever the write asked for; it refuses if the service record says maintenance. It then refuses because of the fault. After that, run this command again."
+		other     = "Another command or a service host that does not answer is using this cell. Try again when it has ended."
+		running   = "A service host is running. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Then run this command again."
+		held2     = "While this command ran, a lock of this cell was held or no longer valid, or the records of this cell changed. "
+		open      = "The installation is incomplete or an operation on it did not finish, and this command does not finish it. "
+		unread    = "The record named here is missing, cannot be read, does not match this installation, or cannot be advanced. This command does not replace it."
+		programs  = "A program of this cell may still be running, and the installed programs that would stop it could not be verified."
+		under     = "The cell is under maintenance, which this command does not end."
+		unchanged = absent + nothing
+		uncleared = "This command did not clear a fault. "
 	)
 	found := func(reason install.RepairReason, change func(*install.RepairResult)) install.RepairResult {
 		r := install.RepairResult{Reason: reason, InstallationID: liID, DesiredState: "running", Marked: true, Registration: install.RepairUnregistered}
@@ -152,6 +180,31 @@ func TestLocalRepairReceipts(t *testing.T) {
 	registered := func(r *install.RepairResult) { r.Registration, r.Unit = install.RepairRegistered, unit }
 	unreadable := func(r *install.RepairResult) { r.Registration = install.RepairRegistrationUnreadable }
 	taken := func(r *install.RepairResult) { r.StepsTaken, r.MayHaveChanged = true, true }
+	// beside is the answer of a fault repair beside what is known of the entry.
+	beside := func(reason install.RepairReason, entry install.RepairEntry, change func(*install.RepairResult)) install.RepairResult {
+		return found(reason, func(r *install.RepairResult) {
+			switch reason {
+			case install.RepairNone, install.RepairEntryBlocked, install.RepairReinstallRequired:
+				r.Marked = false
+			}
+			r.Entry, r.MayHaveChanged = entry, entry.State == install.RepairEntryWritten
+			if change != nil {
+				change(r)
+			}
+		})
+	}
+	cause := func(cause install.RepairEntryCause) install.RepairEntry { return install.RepairEntry{Cause: cause} }
+	written := install.RepairEntry{State: install.RepairEntryWritten}
+	undescribed := install.RepairEntry{State: install.RepairEntryWritten, NoDescriptor: true}
+	blocked := install.RepairEntry{Cause: install.RepairCauseBlocked, Leaf: "witself-service-host"}
+	blockedNext := install.RepairEntry{Cause: install.RepairCauseBlocked, Leaf: ".witself-service-host.next"}
+	finished := func(r *install.RepairResult) { r.RecordWriteFinished, r.MayHaveChanged = true, true }
+	unfinished := func(r *install.RepairResult) { r.Unfinished = true }
+	// ended is the result of a repair that ended before the fault repair.
+	ended := func(reason install.RepairReason, entry install.RepairEntry) install.RepairResult {
+		return install.RepairResult{Reason: reason, InstallationID: liID, Registration: install.RepairUnregistered, MayHaveChanged: true, Entry: entry, EndedAtEntry: true}
+	}
+	const finishedKey = `,"record_write_finished":true`
 	seen := map[install.RepairReason]bool{}
 	for _, tc := range []struct {
 		name          string
@@ -236,6 +289,70 @@ func TestLocalRepairReceipts(t *testing.T) {
 		{"cancelled finished write", found(install.RepairNotStopped, func(r *install.RepairResult) { r.RecordWriteFinished, r.MayHaveChanged = true, true }), "failed", `,"record_write_finished":true`,
 			still + write + stop},
 		{"write failed", found(install.RepairWriteFailed, func(r *install.RepairResult) { taken(r); r.StaleBootRecordsRemoved = true }), "failed", `,"stale_boot_records_removed":true`, failed},
+
+		// C1: the cause's sentence beside none, and beside an answer that does
+		// not say the same.
+		{"C1 busy none", beside(install.RepairNone, cause(install.RepairCauseBusy), nil), "succeeded", "", unchanged + s2},
+		{"C1 busy repaired", beside(install.RepairRepaired, cause(install.RepairCauseBusy), taken), "succeeded", "", cleared + next + " " + s2},
+		{"C1 maintenance none", beside(install.RepairNone, cause(install.RepairCauseMaintenance), nil), "succeeded", "", unchanged + s3},
+		{"C1 maintenance unreadable", beside(install.RepairStateUnreadable, cause(install.RepairCauseMaintenance), nil), "refused", "", nothing + unread + " " + s3},
+		{"C1 blocked repaired", beside(install.RepairRepaired, blocked, taken), "succeeded", "", cleared + next + " " + s4},
+		{"C1 blocked cancelled", beside(install.RepairNotStopped, blockedNext, nil), "refused", "", nothing + cancel + " " + s4next},
+		{"C1 blocked operation", beside(install.RepairOperationOpen, blocked, unfinished), "refused", "", nothing + open + s4 + " " + check},
+		{"C1 reinstall repaired", beside(install.RepairRepaired, cause(install.RepairCauseReinstall), taken), "succeeded", "", cleared + next + " " + s5},
+		{"C1 reinstall binaries", beside(install.RepairBinariesUnavailable, cause(install.RepairCauseReinstall), nil), "refused", "", nothing + programs + " " + s5},
+		{"C1 unreadable none", beside(install.RepairNone, cause(install.RepairCauseUnreadable), nil), "succeeded", "", unchanged + s6},
+		{"C1 unreadable state", beside(install.RepairStateUnreadable, cause(install.RepairCauseUnreadable), nil), "refused", "", nothing + unread + " " + s6},
+		{"C1 incomplete none", beside(install.RepairNone, cause(install.RepairCauseIncomplete), nil), "succeeded", "", unchanged + s7},
+		{"C1 incomplete repaired", beside(install.RepairRepaired, cause(install.RepairCauseIncomplete), taken), "succeeded", "", cleared + next + " " + s7},
+		{"C1 incomplete ownership", beside(install.RepairOperationOpen, cause(install.RepairCauseIncomplete), nil), "refused", "", nothing + held2 + s7 + " " + check},
+		{"C1 cancelled none", beside(install.RepairNone, install.RepairEntry{Cancelled: true}, nil), "succeeded", "", unchanged + s8},
+		{"C1 cancelled none finished", beside(install.RepairNone, install.RepairEntry{Cancelled: true}, finished), "succeeded", finishedKey, absent + write + s8 + " " + check},
+		{"C1 nothing none", beside(install.RepairNone, cause(install.RepairCauseNothing), nil), "succeeded", "", absent + "Nothing was changed."},
+		{"C1 nothing repaired", beside(install.RepairRepaired, cause(install.RepairCauseNothing), taken), "succeeded", "", cleared + next},
+		{"C1 right none", beside(install.RepairNone, install.RepairEntry{State: install.RepairEntryRight}, nil), "succeeded", "", absent + "Nothing was changed."},
+
+		// C2: an answer that says the same keeps today's text.
+		{"C2 busy", beside(install.RepairBusy, cause(install.RepairCauseBusy), nil), "refused", "", nothing + other},
+		{"C2 host running", beside(install.RepairHostRunning, cause(install.RepairCauseBusy), nil), "refused", "", nothing + running},
+		{"C2 maintenance", beside(install.RepairMaintenance, cause(install.RepairCauseMaintenance), nil), "refused", "", nothing + under},
+		{"C2 incomplete", beside(install.RepairOperationOpen, cause(install.RepairCauseIncomplete), unfinished), "refused", "", nothing + open + check},
+
+		// C3: every answer after the entry was written.
+		{"C3 repaired", beside(install.RepairRepaired, written, taken), "succeeded", "", cleared + s1 + next},
+		{"C3 none", beside(install.RepairNone, written, nil), "succeeded", "", absent + s1 + check},
+		{"C3 none finished", beside(install.RepairNone, written, finished), "succeeded", finishedKey, absent + s1 + write + check},
+		{"C3 pending", beside(install.RepairRecordWritePending, written, nil), "failed", "", s1 + pending},
+		{"C3 busy", beside(install.RepairBusy, written, nil), "failed", "", s1 + other},
+		{"C3 host running", beside(install.RepairHostRunning, written, nil), "failed", "", s1 + running},
+		{"C3 maintenance", beside(install.RepairMaintenance, written, nil), "failed", "", s1 + under},
+		{"C3 binaries", beside(install.RepairBinariesUnavailable, written, nil), "failed", "", s1 + programs},
+		{"C3 operation unfinished", beside(install.RepairOperationOpen, written, unfinished), "failed", "", uncleared + open + s1 + check},
+		{"C3 operation", beside(install.RepairOperationOpen, written, nil), "failed", "", held + s1 + check},
+		{"C3 unreadable", beside(install.RepairStateUnreadable, written, nil), "failed", "", uncleared + unread + " " + s1 + check},
+		{"C3 not stopped", beside(install.RepairNotStopped, written, nil), "failed", "", still + s1 + stop},
+		{"C3 write failed", beside(install.RepairWriteFailed, written, nil), "failed", "", s1 + failed},
+
+		// C4: a none that changed something keeps its reason, and the check of
+		// the status stays last.
+		{"C4 finished blocked", beside(install.RepairNone, blocked, finished), "succeeded", finishedKey, absent + write + s4 + " " + check},
+		{"C4 finished reinstall", beside(install.RepairNone, cause(install.RepairCauseReinstall), finished), "succeeded", finishedKey, absent + write + s5 + " " + check},
+		{"C4 later blocked", beside(install.RepairNone, blocked, taken), "succeeded", "", absent + steps + s4 + " " + check},
+		{"C4 later reinstall", beside(install.RepairNone, cause(install.RepairCauseReinstall), taken), "succeeded", "", absent + steps + s5 + " " + check},
+
+		// C5: the two reasons.
+		{"C5 blocked", beside(install.RepairEntryBlocked, blocked, nil), "refused", "", unchanged + s4},
+		{"C5 blocked next", beside(install.RepairEntryBlocked, blockedNext, nil), "refused", "", unchanged + s4next},
+		{"C5 reinstall", beside(install.RepairReinstallRequired, cause(install.RepairCauseReinstall), nil), "refused", "", unchanged + s5},
+
+		// C6: an entry written beside no service record, and the answers of a
+		// repair that ended before the fault repair.
+		{"C6 no record", beside(install.RepairNone, undescribed, nil), "succeeded", "", absent + s1 + s9 + " " + check},
+		{"C6 no record pending", beside(install.RepairRecordWritePending, undescribed, nil), "failed", "", s1 + pending + " " + s9},
+		{"C6 cancelled written", ended(install.RepairNotStopped, written), "failed", "", s10},
+		{"C6 cancelled written no record", ended(install.RepairNotStopped, undescribed), "failed", "", s10 + " " + s9},
+		{"C6 cancelled perhaps written", ended(install.RepairNotStopped, install.RepairEntry{}), "failed", "", s11},
+		{"C6 write failed", ended(install.RepairWriteFailed, install.RepairEntry{}), "failed", "", s12},
 	} {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 			seen[tc.result.Reason] = true
@@ -253,6 +370,12 @@ func TestLocalRepairReceipts(t *testing.T) {
 				if tc.result.MayHaveChanged && !strings.HasSuffix(tc.message, check) {
 					t.Fatal("the message after a change does not lead to the status")
 				}
+			}
+			if tc.result.MayHaveChanged && strings.Contains(tc.message, "Nothing was changed") {
+				t.Fatal("the message after a change says that nothing was changed")
+			}
+			if tc.result.EndedAtEntry && (strings.Contains(tc.message, "fault") || strings.Contains(tc.message, "process")) {
+				t.Fatal("the message speaks of a fault that this command did not look for")
 			}
 			if disk := strings.Contains(tc.message, "disk"); disk != (tc.result.Reason == install.RepairWriteFailed) {
 				t.Fatal("only a failed write speaks of the disk")
