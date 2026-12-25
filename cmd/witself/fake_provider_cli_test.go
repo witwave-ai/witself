@@ -46,6 +46,7 @@ const (
 	fakeProviderFailNextAddEnv = "WITSELF_FAKE_PROVIDER_FAIL_NEXT_MCP_ADD"
 	fakeProviderKindEnv        = "WITSELF_FAKE_PROVIDER_KIND"
 	fakeProviderVersionEnv     = "WITSELF_FAKE_PROVIDER_VERSION"
+	fakeProviderConfigBytesEnv = "WITSELF_FAKE_PROVIDER_CONFIG_BYTES"
 	fakeProviderWorkspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
 )
 
@@ -237,6 +238,15 @@ func (fixture fakeProviderCLI) readRawState(t *testing.T) map[string]json.RawMes
 		t.Fatal(err)
 	}
 	return state
+}
+
+func mustJSON(t *testing.T, value any) string {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 // captureCommandError runs a command and returns its exit code and what it

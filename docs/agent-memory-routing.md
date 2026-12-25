@@ -69,7 +69,8 @@ in that workspace's `AGENTS.md`. It deliberately refuses multi-agent selection
 in this preview. This is a CLI/MCP adapter, not a native OpenClaw plugin, and it
 does not install an OpenClaw transcript, session, or prompt hook.
 
-The MCP definition includes a 60-second connection timeout and a strict
+The MCP definition includes a 60-second connection timeout (`connectTimeout` up
+to OpenClaw 2026.7, `connectionTimeoutMs` since 2026.8.1) and a strict
 non-secret environment allowlist: the effective absolute `WITSELF_HOME`, exact
 absolute `OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` (including resolved
 defaults), and an optional non-empty `OPENCLAW_PROFILE`. This preserves the same
@@ -85,9 +86,10 @@ unsupported in phase 1 and fail closed.
 The OpenClaw block is intentionally broader than memory routing. It carries the
 guided safety and lifecycle policy for identity, facts, narrative memory,
 curation, messaging and agent email, avatars, and client-custodied secrets
-across the full configured Witself MCP catalog. Because current OpenClaw does
-not consume the MCP server's initialization instructions, that managed file is
-the phase-1 policy surface. Against OpenClaw's default 20,000-character
+across the full configured Witself MCP catalog. Older OpenClaw versions do not
+consume the MCP server's initialization instructions, and current ones pass on
+at most the first 2,000 characters, so that managed file is the phase-1 policy
+surface. Against OpenClaw's default 20,000-character
 per-bootstrap-file limit, Witself applies a more conservative 20,000-byte guard
 to the complete resulting `AGENTS.md`. If the existing file plus the managed
 block would exceed the guard, installation fails closed before changing the file
@@ -241,7 +243,11 @@ the provider CLI or changing the existing MCP registration.
 
 OpenClaw reinstall owns only the exact `witself` MCP registration recorded in
 the local integration, including its allowlisted environment and connection
-timeout. It is idempotent when the live definition already
+timeout. Since 2026.10.9 OpenClaw prints every environment value of a server as
+`__OPENCLAW_REDACTED__`. Witself never treats a hidden value as a match: it asks
+OpenClaw to compare the stored entry with the recorded one, through a
+conditional `openclaw config set` that cannot change anything. Reinstall is
+idempotent when the live definition already
 matches, but refuses to claim an unrecorded registration or replace one that no
 longer matches the recorded or requested binding. Uninstall removes the MCP
 registration only when it still matches; otherwise it fails closed and restores

@@ -161,8 +161,9 @@ workspace `AGENTS.md` must fit within Witself's conservative 20,000-byte
 OpenClaw bootstrap guard; installation fails without changing the file rather
 than risk OpenClaw silently truncating the policy.
 
-The OpenClaw MCP registration pins a 60-second connection timeout and only the
-non-secret environment needed to preserve the selected local namespace:
+The OpenClaw MCP registration pins a 60-second connection timeout, which
+OpenClaw stores as `connectTimeout` up to 2026.7 and as `connectionTimeoutMs`
+since 2026.8.1, and only the non-secret environment needed to preserve the selected local namespace:
 the effective absolute `WITSELF_HOME`, the exact absolute
 `OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` (including their default
 values), and an optional non-empty `OPENCLAW_PROFILE`.

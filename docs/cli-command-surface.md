@@ -4474,7 +4474,9 @@ conservative 20,000-byte guard for OpenClaw's default per-bootstrap-file limit.
 If the existing content plus the managed policy exceeds that guard, install
 fails before changing the file rather than risk a truncated safety contract.
 
-The registered MCP server has a 60-second connection timeout. Its persisted
+The registered MCP server has a 60-second connection timeout, stored as
+`connectTimeout` up to OpenClaw 2026.7 and as `connectionTimeoutMs` since
+2026.8.1. An entry with both names is refused. Its persisted
 environment contains only the effective absolute `WITSELF_HOME`, the exact
 absolute `OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` (including their
 resolved defaults), and an optional non-empty `OPENCLAW_PROFILE`. This lets
@@ -4864,8 +4866,14 @@ and connection timeout. It refuses to claim an
 unrecorded registration, replace a foreign or changed one, or silently move the
 managed block to a changed default workspace. Uninstall likewise removes only
 the exact recorded MCP binding and managed block. If the MCP binding changed,
-uninstall fails closed and restores the routing block instead of deleting
-user-owned state. This ownership fence is part of the preview contract, not a
+uninstall fails closed, restores the routing block instead of deleting
+user-owned state, and names the `openclaw mcp unset witself` command. Where
+OpenClaw hides environment values, it is asked to compare the stored entry, so
+that a changed value is still noticed. OpenClaw refuses a write that shrinks its
+config by over half; in a small config Witself then removes its own entry in
+several writes. If an OpenClaw update made the config invalid, Witself passes on
+OpenClaw's advice to run `openclaw doctor --fix`, after which the integration can
+be verified, reinstalled, and removed. This ownership fence is part of the preview contract, not a
 claim of native OpenClaw plugin support.
 
 Cursor uninstall works when the recorded `cursor-agent` no longer exists, can no

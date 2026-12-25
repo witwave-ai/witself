@@ -468,7 +468,16 @@ func convergeOpenClawTransactionDesiredMCP(journal openClawTransactionJournal) e
 	if err != nil {
 		return err
 	}
-	current, exists, snapshot, err := inspectOpenClawMCPState(desired.RuntimeCLICommand, desired.MCPEnvironment)
+	candidates := []openClawMCPBinding{desiredBinding}
+	var previousBinding openClawMCPBinding
+	if journal.Previous != nil {
+		previousBinding, err = openClawMCPBindingFromConfig(journal.Previous.MCPCommand, *journal.Previous)
+		if err != nil {
+			return err
+		}
+		candidates = append(candidates, previousBinding)
+	}
+	current, exists, snapshot, err := inspectOpenClawMCPState(desired.RuntimeCLICommand, desired.MCPEnvironment, candidates...)
 	if err != nil {
 		return err
 	}
@@ -479,12 +488,8 @@ func convergeOpenClawTransactionDesiredMCP(journal openClawTransactionJournal) e
 		return nil
 	}
 	if exists {
-		if journal.Previous == nil {
-			return errors.New("OpenClaw MCP server witself changed to a foreign binding during interrupted recovery")
-		}
-		previousBinding, err := openClawMCPBindingFromConfig(journal.Previous.MCPCommand, *journal.Previous)
-		if err != nil || !equalOpenClawMCPBinding(current, previousBinding) {
-			return errors.New("OpenClaw MCP server witself changed to a foreign binding during interrupted recovery")
+		if journal.Previous == nil || !equalOpenClawMCPBinding(current, previousBinding) {
+			return errors.New("OpenClaw MCP server witself changed to a foreign binding during interrupted recovery; " + openClawChangedServerAdvice)
 		}
 		touched, removeErr := unregisterOpenClawMCPWithSnapshot(desired.RuntimeCLICommand, &previousBinding, &snapshot)
 		if removeErr != nil {
@@ -519,7 +524,11 @@ func recoverOpenClawUninstallTransaction(journal openClawTransactionJournal) err
 	if configErr == nil && !equalOpenClawTransactionConfig(currentConfig, previous) {
 		return errors.New("OpenClaw integration config changed during the interrupted uninstall transaction")
 	}
-	current, exists, snapshot, err := inspectOpenClawMCPState(previous.RuntimeCLICommand, previous.MCPEnvironment)
+	expected, err := openClawMCPBindingFromConfig(previous.MCPCommand, previous)
+	if err != nil {
+		return err
+	}
+	current, exists, snapshot, err := inspectOpenClawMCPState(previous.RuntimeCLICommand, previous.MCPEnvironment, expected)
 	if err != nil {
 		return err
 	}
@@ -527,9 +536,8 @@ func recoverOpenClawUninstallTransaction(journal openClawTransactionJournal) err
 		return err
 	}
 	if exists {
-		expected, err := openClawMCPBindingFromConfig(previous.MCPCommand, previous)
-		if err != nil || !equalOpenClawMCPBinding(current, expected) {
-			return errors.New("installed OpenClaw MCP server changed during interrupted uninstall recovery")
+		if !equalOpenClawMCPBinding(current, expected) {
+			return errors.New("installed OpenClaw MCP server changed during interrupted uninstall recovery; " + openClawChangedServerAdvice)
 		}
 		touched, removeErr := unregisterOpenClawMCPWithSnapshot(previous.RuntimeCLICommand, &expected, &snapshot)
 		if removeErr != nil {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ const (
 	failNextAddEnv = "WITSELF_FAKE_PROVIDER_FAIL_NEXT_MCP_ADD"
 	kindEnv        = "WITSELF_FAKE_PROVIDER_KIND"
 	versionEnv     = "WITSELF_FAKE_PROVIDER_VERSION"
+	configBytesEnv = "WITSELF_FAKE_PROVIDER_CONFIG_BYTES"
 	workspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
 	cwdArtifactEnv = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
 )
@@ -111,13 +113,48 @@ func run(args []string) error {
 	return nil
 }
 
+// runOpenClaw answers as OpenClaw 2026.7.1-2, 2026.9.5 or 2026.12.20. They
+// differ in the name of the stored connect timeout, in hiding environment values
+// and in the conditional "config set"; the messages are the real ones.
 func runOpenClaw(args []string) error {
+	version := providerVersion("2026.7.1-2")
+	renamedTimeout := openClawAtLeast(version, 2026, 8, 1)
+	conditionalSet := openClawAtLeast(version, 2026, 9, 1)
+	hidesValues := openClawAtLeast(version, 2026, 10, 9)
+	if equalArgs(args, "--version") {
+		fmt.Printf("OpenClaw %s (0790d9f)\n", version)
+		return nil
+	}
+	state, err := readRawState()
+	if err != nil {
+		return err
+	}
+	server, _ := state["witself"].(map[string]any)
+	if equalArgs(args, "doctor", "--fix") {
+		if seconds, exists := server["connectTimeout"].(float64); renamedTimeout && exists {
+			delete(server, "connectTimeout")
+			server["connectionTimeoutMs"] = seconds * 1000
+		}
+		return writeRawState(state)
+	}
+	if equalArgs(args, "mcp", "add", "--help") {
+		return nil
+	}
+	if _, exists := server["connectTimeout"]; renamedTimeout && exists {
+		if args[len(args)-1] == "--json" {
+			hint := ""
+			if hidesValues {
+				hint = `"repairHint":"Run ` + "`openclaw doctor --fix`" + ` to repair, then retry.",`
+			}
+			fmt.Println(`{"ok":false,"error":{"type":"cli_error","message":"OpenClaw config is invalid: ~/.openclaw/openclaw.json"},` +
+				hint + `"issues":[{"path":"mcp.servers.witself","message":"Unrecognized key: \"connectTimeout\""}]}`)
+			os.Exit(1)
+		}
+		return errors.New("OpenClaw config is invalid\nFile: ~/.openclaw/openclaw.json\nProblem:\n" +
+			"  - openclaw.json:2 \u2014 mcp.servers.witself: Unrecognized key: \"connectTimeout\"\n\n" +
+			"Run \"openclaw doctor --fix\" to repair the config, then retry.")
+	}
 	switch {
-	case equalArgs(args, "--version"):
-		fmt.Println("OpenClaw 2026.7.1-2")
-		return nil
-	case equalArgs(args, "mcp", "add", "--help"):
-		return nil
 	case equalArgs(args, "agents", "list", "--json"):
 		workspace := os.Getenv(workspaceEnv)
 		if workspace == "" {
@@ -127,16 +164,48 @@ func runOpenClaw(args []string) error {
 			"id": "main", "workspace": workspace, "isDefault": true,
 		}})
 	case equalArgs(args, "mcp", "list", "--json"):
-		state, err := readRawState()
-		if err != nil {
-			return err
+		for _, raw := range state {
+			listed, _ := raw.(map[string]any)
+			if environment, ok := listed["env"].(map[string]any); ok && hidesValues {
+				for key := range environment {
+					environment[key] = "__OPENCLAW_REDACTED__"
+				}
+			}
 		}
 		return json.NewEncoder(os.Stdout).Encode(state)
-	case len(args) >= 3 && args[0] == "mcp" && args[1] == "add" && args[2] == "witself":
-		state, err := readRawState()
-		if err != nil {
+	case len(args) == 7 && args[0] == "config" && args[1] == "set" && args[2] == "mcp.servers.witself" &&
+		args[4] == "--strict-json" && args[5] == "--expect-current-json":
+		if !conditionalSet {
+			return errors.New("OpenClaw does not recognize option \"--expect-current-json\".\nTry: openclaw config set --help")
+		}
+		var next, expected any
+		if err := errors.Join(json.Unmarshal([]byte(args[3]), &next), json.Unmarshal([]byte(args[6]), &expected)); err != nil {
 			return err
 		}
+		if !reflect.DeepEqual(state["witself"], expected) {
+			if hidesValues {
+				return errors.New("Config change declined (conditional config set expectation did not match the authored config). No settings were saved. Review the current config and any conditional expectations before retrying.")
+			}
+			return errors.New("The config file changed while this command was writing (conditional config set expectation did not match the authored config), so nothing was changed. Re-run the same command to pick up the new file and try again.")
+		}
+		if reflect.DeepEqual(next, expected) {
+			fmt.Println("No change")
+			return nil
+		}
+		state["witself"] = next
+		return writeOpenClawState(state)
+	case len(args) == 3 && args[0] == "config" && args[1] == "unset" && strings.HasPrefix(args[2], "mcp.servers.witself."):
+		target := server
+		path := strings.Split(strings.TrimPrefix(args[2], "mcp.servers.witself."), ".")
+		for _, key := range path[:len(path)-1] {
+			target, _ = target[key].(map[string]any)
+		}
+		if _, exists := target[path[len(path)-1]]; !exists {
+			return fmt.Errorf("Config path not found: %s", args[2])
+		}
+		delete(target, path[len(path)-1])
+		return writeOpenClawState(state)
+	case len(args) >= 3 && args[0] == "mcp" && args[1] == "add" && args[2] == "witself":
 		if _, exists := state["witself"]; exists {
 			return errors.New("witself already exists")
 		}
@@ -161,7 +230,11 @@ func runOpenClaw(args []string) error {
 				if err != nil {
 					return err
 				}
-				binding["connectTimeout"] = value
+				if renamedTimeout {
+					binding["connectionTimeoutMs"] = value * 1000
+				} else {
+					binding["connectTimeout"] = value
+				}
 				index += 2
 			case "--env":
 				if index+1 >= len(args) {
@@ -193,18 +266,61 @@ func runOpenClaw(args []string) error {
 		state["witself"] = binding
 		return writeRawState(state)
 	case equalArgs(args, "mcp", "unset", "witself"):
-		state, err := readRawState()
-		if err != nil {
-			return err
-		}
 		if _, exists := state["witself"]; !exists {
-			return errors.New(`No MCP server named "witself"`)
+			return errors.New(`No MCP server named "witself" in ~/.openclaw/openclaw.json. Run openclaw mcp list to see configured servers.`)
 		}
 		delete(state, "witself")
-		return writeRawState(state)
+		return writeOpenClawState(state)
 	default:
 		return fmt.Errorf("unexpected OpenClaw command: %v", args)
 	}
+}
+
+func openClawAtLeast(version string, minimum ...int) bool {
+	parts := strings.Split(strings.SplitN(version, "-", 2)[0], ".")
+	for index, want := range minimum {
+		if have, err := strconv.Atoi(parts[index]); err != nil || have != want {
+			return err == nil && have > want
+		}
+	}
+	return true
+}
+
+// writeOpenClawState saves the servers unless the config shrinks by over half.
+// Every version refuses that for a config of 512 bytes or more. The rest of the
+// config has 1406 bytes, as after OpenClaw's own setup, or what a test says.
+func writeOpenClawState(state map[string]any) error {
+	rest := 1406
+	if value := os.Getenv(configBytesEnv); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return err
+		}
+		rest = parsed
+	}
+	size := func(state map[string]any) (int, error) {
+		if len(state) == 0 {
+			return rest, nil
+		}
+		raw, err := json.MarshalIndent(map[string]any{"mcp": map[string]any{"servers": state}}, "", "  ")
+		return rest + len(raw), err
+	}
+	current, err := readRawState()
+	if err != nil {
+		return err
+	}
+	before, err := size(current)
+	if err != nil {
+		return err
+	}
+	after, err := size(state)
+	if err != nil {
+		return err
+	}
+	if before >= 512 && after*2 < before {
+		return fmt.Errorf("Config write rejected: ~/.openclaw/openclaw.json (size-drop:%d->%d). Rejected payload saved to ~/.openclaw/openclaw.json.rejected.2026-12-25T12-43-38-681Z.\n[openclaw] The CLI command failed.", before, after)
+	}
+	return writeRawState(state)
 }
 
 // providerVersion is the version form a test asked for. Every form other than

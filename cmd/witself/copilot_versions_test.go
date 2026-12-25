@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,11 +137,7 @@ func TestCopilotAcceptsOnlyTheRealListForm(t *testing.T) {
 			form := func(text string) []byte {
 				t.Helper()
 				for placeholder, value := range map[string]any{"<command>": binding.Command, "<args>": binding.Args, "<env>": binding.Env} {
-					raw, err := json.Marshal(value)
-					if err != nil {
-						t.Fatal(err)
-					}
-					text = strings.ReplaceAll(text, placeholder, string(raw))
+					text = strings.ReplaceAll(text, placeholder, mustJSON(t, value))
 				}
 				return []byte(text)
 			}

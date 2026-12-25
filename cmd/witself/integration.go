@@ -1049,7 +1049,7 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 				return 1
 			}
 			if exists {
-				fmt.Fprintln(os.Stderr, "witself: OpenClaw-managed mcp.servers.witself exists without a Witself integration record; refusing to claim or replace it")
+				fmt.Fprintln(os.Stderr, "witself: OpenClaw-managed mcp.servers.witself exists without a Witself integration record; refusing to claim or replace it; if you do not need it, run `openclaw mcp unset witself` and try again")
 				return 1
 			}
 		}

@@ -441,7 +441,8 @@ message, and direct narrative-memory protocol documented in
   suffix, kept within its 2 KiB MCP server-instruction limit.
 - Grok Build receives its provider policy plus the suffix, with tool names
   rewritten to the runtime's underscore-safe namespace.
-- OpenClaw does not consume the MCP initialization string. Its managed workspace
+- OpenClaw does not consume the MCP initialization string, or passes on at most
+  its first 2,000 characters in current versions. Its managed workspace
   `AGENTS.md` carries the guided safety and lifecycle policy for the full
   configured MCP catalog under OpenClaw's exposed tool names.
 - Antigravity receives the protocol through its canonical shared MCP entry and
