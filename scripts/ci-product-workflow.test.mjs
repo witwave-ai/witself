@@ -40,7 +40,7 @@ const goRestSides = [
 ];
 const goRestRequirements = ['WITSELF_TEST_REQUIRE_PACKAGE_DATABASE', 'WITSELF_TEST_REQUIRE_DATABASE', 'WITSELF_TEST_REQUIRE_NODE',
   'WITSELF_TEST_REQUIRE_OPENSSL', 'WITSELF_TEST_REQUIRE_BOOTSTRAP_PARITY'];
-const goRestFlags = ['-race', '-shuffle=on', '-timeout=45m', '-covermode=atomic'];
+const goRestFlags = ['-race', '-shuffle=on', '-timeout=60m', '-covermode=atomic'];
 const goRestProfile = artifact => `-coverprofile="$RUNNER_TEMP/${artifact}.out"`;
 const goRestSelfTest = 'bash scripts/test-ci-go-rest-packages.sh';
 

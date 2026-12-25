@@ -744,7 +744,7 @@ jobs:
           go test "${packages[@]}" \
             -race \
             -shuffle=on \
-            -timeout=45m \
+            -timeout=60m \
             -covermode=atomic \
             -coverprofile="$RUNNER_TEMP/go-coverage-rest.out"
           go tool cover -func="$RUNNER_TEMP/go-coverage-rest.out"
@@ -856,13 +856,12 @@ jobs:
           # fails this gate before any test runs.
           bash scripts/ci-go-rest-packages.sh localcell > "$RUNNER_TEMP/go-test-packages.txt"
           mapfile -t packages < "$RUNNER_TEMP/go-test-packages.txt"
-          # The limit is per package. The Local Cell package alone takes 19 to
-          # 23 minutes here under the race detector and coverage, and a slow
-          # runner took more than 30.
+          # The limit is per package. The Local Cell package alone takes 27 to
+          # 41 minutes here under the race detector and coverage.
           go test "${packages[@]}" \
             -race \
             -shuffle=on \
-            -timeout=45m \
+            -timeout=60m \
             -covermode=atomic \
             -coverprofile="$RUNNER_TEMP/go-coverage-rest-localcell.out"
           go tool cover -func="$RUNNER_TEMP/go-coverage-rest-localcell.out"
