@@ -492,6 +492,9 @@ func recoverDSHTransaction(configRoot string) error {
 	if err != nil {
 		return err
 	}
+	if err := requireTransactionWitselfHome(journal.Previous, journal.Desired); err != nil {
+		return err
+	}
 	switch journal.Operation {
 	case dshTransactionInstall:
 		if err := recoverDSHInstallTransaction(journal); err != nil {

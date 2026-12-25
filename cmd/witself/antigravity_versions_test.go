@@ -471,20 +471,75 @@ func prepareAntigravityUpgrade(t *testing.T, home string, previous transcriptcap
 	return desired, bundle
 }
 
+// The entry of an earlier connection is gone while the next one is interrupted: a
+// recovery was stopped after it took the new entry out, or the user removed it.
+// Nothing of the user is in its place, so both commands go on by themselves.
+func TestAntigravityInterruptedReconnectionWithoutItsEntryGoesOn(t *testing.T) {
+	for _, plugin := range []string{"previous", "desired", "missing"} {
+		for _, command := range []string{"install", "uninstall"} {
+			t.Run(plugin+"/"+command, func(t *testing.T) {
+				fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
+				next, nextBundle := prepareAntigravityUpgrade(t, fixture.home, cfg)
+				previousBundle, err := antigravityBundleFromConfig(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := beginAntigravityTransaction(antigravityTransactionInstall, &cfg, &next); err != nil {
+					t.Fatal(err)
+				}
+				switch plugin {
+				case "desired":
+					err = installAntigravityBundleDirectory(cfg.RuntimePluginPath, nextBundle, &previousBundle)
+				case "missing":
+					err = os.RemoveAll(cfg.RuntimePluginPath)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) { delete(servers, name) })
+				if command == "install" {
+					if code := installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)); code != 0 {
+						t.Fatalf("install code = %d", code)
+					}
+					if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationHealthy {
+						t.Fatalf("verification = %#v", status)
+					}
+				}
+				if code := uninstallCmd([]string{"antigravity"}); code != 0 {
+					t.Fatalf("uninstall code = %d", code)
+				}
+				assertAntigravityRemoved(t, cfg)
+			})
+		}
+	}
+}
+
 // A part that changed since an interruption stops the recovery. The message
 // names a way out, and that way works for connecting and for uninstalling.
 func TestAntigravityInterruptedChangesSayWhatToDo(t *testing.T) {
-	const removePlugin, removeEntry, undoOnly = "`agy plugin uninstall <plugin>`", "`agy mcp remove <server>`", "undo the change to <server> in <file> and try again"
+	const (
+		removePlugin = "`agy plugin uninstall <plugin>`"
+		removeEntry  = "undo that change, or remove the entry with `agy mcp remove <server>`, and try again"
+		undo         = "undo that change, or remove the entry"
+		enable       = "run `agy mcp enable <server>` and try again"
+		changeMode   = "run `chmod 600 <file>` and try again"
+	)
 	for _, test := range []struct{ interrupted, changed, want string }{
 		{"first connection", "rule", removePlugin},
 		{"first connection", "entry", removeEntry},
 		{"reconnection", "rule", removePlugin},
-		{"reconnection", "entry", undoOnly},
+		{"reconnection", "entry", removeEntry},
+		{"reconnection", "entry that is undone", undo},
+		{"reconnection", "disabled", enable},
+		{"reconnection", "mode", changeMode},
 		{"removal", "rule", removePlugin},
 		{"removal", "entry", removeEntry},
 	} {
 		for _, command := range []string{"install", "uninstall"} {
 			t.Run(test.interrupted+"/"+test.changed+"/"+command, func(t *testing.T) {
+				if test.changed == "mode" && runtime.GOOS == "windows" {
+					t.Skip("Windows files have no such mode")
+				}
 				fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
 				previous, desired, operation := &cfg, &cfg, antigravityTransactionInstall
 				switch test.interrupted {
@@ -513,12 +568,18 @@ func TestAntigravityInterruptedChangesSayWhatToDo(t *testing.T) {
 						servers[name].(map[string]any)["env"].(map[string]any)["WITSELF_HOME"] = home
 					})
 				}
-				if test.changed == "rule" {
-					if err := os.WriteFile(rule, append(append([]byte{}, original...), "\nMy own line.\n"...), 0o600); err != nil {
-						t.Fatal(err)
-					}
-				} else {
+				switch test.changed {
+				case "rule":
+					err = os.WriteFile(rule, append(append([]byte{}, original...), "\nMy own line.\n"...), 0o600)
+				case "disabled":
+					rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) { servers[name].(map[string]any)["disabled"] = true })
+				case "mode":
+					err = os.Chmod(cfg.RuntimeMCPConfigPath, 0o666)
+				default:
 					setHome("/someone/else")
+				}
+				if err != nil {
+					t.Fatal(err)
 				}
 				files := func() string {
 					t.Helper()
@@ -538,7 +599,7 @@ func TestAntigravityInterruptedChangesSayWhatToDo(t *testing.T) {
 				uninstall := func() int { return uninstallCmd([]string{"antigravity"}) }
 				for name, run := range map[string]func() int{"install": install, "uninstall": uninstall} {
 					code, output := captureCommandError(t, run)
-					if code != 1 || !strings.Contains(output, want) || (test.want == undoOnly && strings.Contains(output, "agy mcp remove")) {
+					if code != 1 || !strings.Contains(output, want) {
 						t.Fatalf("%s code = %d: %s", name, code, output)
 					}
 					if files() != left {
@@ -550,7 +611,11 @@ func TestAntigravityInterruptedChangesSayWhatToDo(t *testing.T) {
 					err = os.RemoveAll(cfg.RuntimePluginPath)
 				case removeEntry: // What "agy mcp remove" does.
 					rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) { delete(servers, name) })
-				case undoOnly:
+				case enable: // What "agy mcp enable" does.
+					rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) { delete(servers[name].(map[string]any), "disabled") })
+				case changeMode:
+					err = os.Chmod(cfg.RuntimeMCPConfigPath, 0o600)
+				case undo:
 					setHome(cfg.MCPEnvironment["WITSELF_HOME"])
 				}
 				if err != nil {

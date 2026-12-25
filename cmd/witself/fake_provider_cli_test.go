@@ -225,6 +225,9 @@ func (fixture fakeProviderCLI) writeRawState(t *testing.T, state map[string]any)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Dir(fixture.StatePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(fixture.StatePath, append(raw, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -389,10 +389,10 @@ func equalCopilotTransactionSnapshot(left, right copilotTransactionSnapshot) boo
 }
 
 // requireTransactionWitselfHome refuses to finish an interrupted change of
-// Copilot or OpenClaw with another WITSELF_HOME. The journal is in the tool's
-// own folder, but Witself's record is in WITSELF_HOME: elsewhere it would look
-// already removed, or be written a second time. Another spelling of the same
-// folder is accepted.
+// Copilot, OpenClaw or DeepSeek Harness with another WITSELF_HOME. The journal is
+// in the tool's own folder, but Witself's record is in WITSELF_HOME: elsewhere it
+// would look already removed, or be written a second time. Another spelling of
+// the same folder is accepted.
 func requireTransactionWitselfHome(previous, desired *transcriptcapture.Config) error {
 	binding := desired
 	if binding == nil {
@@ -413,6 +413,10 @@ func requireTransactionWitselfHome(previous, desired *transcriptcapture.Config) 
 	wantInfo, wantErr := os.Stat(want)
 	if currentErr == nil && wantErr == nil && os.SameFile(currentInfo, wantInfo) {
 		return nil
+	}
+	if errors.Is(wantErr, os.ErrNotExist) {
+		// With a moved folder the record moved too, and only the first place shows it.
+		return fmt.Errorf("WITSELF_HOME changed since the interrupted change started, and %s is gone; if you moved that folder, move it back; then set WITSELF_HOME to %s and try again", want, want)
 	}
 	return fmt.Errorf("WITSELF_HOME changed since the interrupted change started; set WITSELF_HOME to %s and try again", want)
 }

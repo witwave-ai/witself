@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -241,5 +242,107 @@ func TestDSHTransactionJournalRejectsSelectorChangesAndForeignRuntimes(t *testin
 	if _, err := beginDSHTransaction("resync", &cfg, nil); err == nil ||
 		!strings.Contains(err.Error(), "unknown DeepSeek Harness transaction operation") {
 		t.Fatalf("unknown operation error = %v", err)
+	}
+}
+
+// The journal is in DSH_HOME, Witself's record in WITSELF_HOME. With another
+// WITSELF_HOME nothing may be finished: the record would stay, or be written a
+// second time, while Witself reports that all is done.
+func TestDSHInterruptedChangeNeedsItsWitselfHome(t *testing.T) {
+	for _, kind := range []string{"first connection", "reconnection", "removal"} {
+		for _, command := range []string{"install", "uninstall"} {
+			t.Run(kind+"/"+command, func(t *testing.T) {
+				testDSHInterruptedChangeNeedsItsWitselfHome(t, kind, command)
+			})
+		}
+	}
+}
+
+func testDSHInterruptedChangeNeedsItsWitselfHome(t *testing.T, kind, command string) {
+	fixture := setupPortableProviderContract(t, "dsh")
+	root := filepath.Join(fixture.home, ".dsh-contract")
+	t.Setenv("DSH_CLI_PATH", fixture.provider.Path)
+	t.Setenv("DSH_HOME", root)
+	record, err := transcriptcapture.ConfigPath(transcriptcapture.RuntimeDSH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	install := func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeDSH)) }
+	uninstall := func() int { return uninstallCmd([]string{"dsh"}) }
+	files := func() map[string]string {
+		t.Helper()
+		files := map[string]string{}
+		for _, path := range []string{
+			filepath.Join(root, dshPatchFileName), filepath.Join(root, dshMemoryRoutingFile),
+			filepath.Join(root, transcriptcapture.DSHDedicatedHooksFilename), dshTransactionPath(root), record,
+		} {
+			raw, err := os.ReadFile(path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			files[path] = string(raw)
+		}
+		return files
+	}
+	if code := install(); code != 0 {
+		t.Fatalf("install code = %d", code)
+	}
+	cfg, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeDSH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connected := files()
+	operation, previous, desired := dshTransactionInstall, &cfg, &cfg
+	switch kind {
+	case "first connection":
+		// Its journal begins without the files that it writes.
+		if code := uninstall(); code != 0 {
+			t.Fatalf("uninstall code = %d", code)
+		}
+		previous = nil
+	case "removal":
+		operation, desired = dshTransactionUninstall, nil
+	}
+	if _, err := beginDSHTransaction(operation, previous, desired); err != nil {
+		t.Fatal(err)
+	}
+	for path, raw := range connected {
+		if raw != "" {
+			if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(raw), 0o600)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	left := files()
+	run := uninstall
+	if command == "install" {
+		run = install
+	}
+	t.Setenv("WITSELF_HOME", filepath.Join(t.TempDir(), "other"))
+	code, output := captureCommandError(t, run)
+	for path, raw := range files() {
+		if raw != left[path] {
+			t.Errorf("another WITSELF_HOME: %s changed to %q", path, raw)
+		}
+	}
+	assertIntegrationConfigAbsent(t, transcriptcapture.RuntimeDSH)
+	if code != 1 || !strings.Contains(output, "set WITSELF_HOME to "+fixture.witselfHome+" and try again") {
+		t.Fatalf("another WITSELF_HOME: code = %d: %s", code, output)
+	}
+
+	// Another spelling of the same folder is accepted. Uninstall finishes in it.
+	link := filepath.Join(t.TempDir(), "witself")
+	if err := os.Symlink(fixture.witselfHome, link); err == nil {
+		t.Setenv("WITSELF_HOME", link)
+	} else {
+		t.Setenv("WITSELF_HOME", fixture.witselfHome)
+	}
+	if code := uninstall(); code != 0 {
+		t.Fatalf("uninstall code = %d", code)
+	}
+	for path, raw := range files() {
+		if strings.Contains(strings.ToLower(raw), "witself") || path == record && raw != "" {
+			t.Fatalf("after uninstall %s = %s", path, raw)
+		}
 	}
 }

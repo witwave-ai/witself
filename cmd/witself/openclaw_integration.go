@@ -33,7 +33,7 @@ const (
 	// removeOpenClawMCP.
 	openClawRemovalCommands = "`openclaw mcp unset witself` (if OpenClaw refuses that, first run `openclaw config unset mcp.servers.witself.env` and `openclaw config unset mcp.servers.witself.args`, beginning with the longer value; if it refuses those too, " + openClawEditorAdvice + ")"
 	// openClawEditorAdvice is the way out when OpenClaw refuses every command.
-	openClawEditorAdvice = "delete `mcp.servers.witself` from its config file openclaw.json in an editor"
+	openClawEditorAdvice = "delete `mcp.servers.witself` in an editor from its config file, openclaw.json or the one that OPENCLAW_CONFIG_PATH names"
 	// openClawChangedServerAdvice says what helps when the entry was changed.
 	// Witself never replaces or removes such an entry itself.
 	openClawChangedServerAdvice    = "undo the change, or run " + openClawRemovalCommands + ", and try again"
@@ -48,6 +48,28 @@ var openClawUnsupportedSelectorEnvironment = []string{
 }
 
 var errOpenClawNonStandardServer = errors.New("openclaw-managed mcp.servers.witself has a non-standard registration; refusing to modify it; " + openClawChangedServerAdvice)
+
+// openClawEditorError is OpenClaw's refusal of every write that removes the
+// entry. Its text ends with the whole way out. That is not "try again": after a
+// failed connection, connecting again would only add the entry once more.
+type openClawEditorError struct {
+	err error
+}
+
+func (e *openClawEditorError) Error() string {
+	return e.err.Error() + "; " + openClawEditorAdvice + ", and then run `witself uninstall openclaw`"
+}
+
+func (e *openClawEditorError) Unwrap() error { return e.err }
+
+// openClawAdviceAfter returns advice, unless err already ends with its own.
+func openClawAdviceAfter(err error, advice string) string {
+	var editor *openClawEditorError
+	if errors.As(err, &editor) {
+		return ""
+	}
+	return "; " + advice
+}
 
 type openClawAgent struct {
 	ID        string `json:"id"`
@@ -834,9 +856,8 @@ func registerOpenClawMCPBindingWithPlan(runtimeCLI string, plan openClawMCPInsta
 	if after, err := verifyOpenClawMCPAdd(runtimeCLI, desired, before); err != nil {
 		reason := strings.TrimSuffix(err.Error(), "; "+openClawChangedServerAdvice)
 		if takeBackErr := takeBackOpenClawMCPAdd(runtimeCLI, desired, after); takeBackErr != nil {
-			return true, &providerMutationUncertainError{err: fmt.Errorf(
-				"%s; Witself could not take its new server back: %w; run `witself uninstall openclaw`; if that refuses, run %s and then `witself uninstall openclaw`",
-				reason, takeBackErr, openClawRemovalCommands)}
+			return true, &providerMutationUncertainError{err: fmt.Errorf("%s; Witself could not take its new server back: %w%s", reason, takeBackErr,
+				openClawAdviceAfter(takeBackErr, "run `witself uninstall openclaw`; if that refuses, run "+openClawRemovalCommands+" and then `witself uninstall openclaw`"))}
 		}
 		return false, fmt.Errorf("%s; Witself took its new server back; try again, and update Witself if that fails too", reason)
 	}
@@ -924,7 +945,8 @@ func unregisterOpenClawMCPForms(runtimeCLI string, environment map[string]string
 			equalOpenClawMCPConfigSnapshot(before, after) {
 			return false, fmt.Errorf("remove OpenClaw MCP server: %w", err)
 		}
-		return false, &providerMutationUncertainError{err: fmt.Errorf("remove OpenClaw MCP server failed and its post-state could not be proven: %w; run `witself uninstall openclaw` to go on", err)}
+		return false, &providerMutationUncertainError{err: fmt.Errorf("remove OpenClaw MCP server failed and its post-state could not be proven: %w%s", err,
+			openClawAdviceAfter(err, "run `witself uninstall openclaw` to go on"))}
 	}
 	if _, exists, after, err := inspectOpenClawMCPState(runtimeCLI, environment); err != nil {
 		return true, &providerMutationUncertainError{err: fmt.Errorf("verify OpenClaw MCP removal: %w", err)}
@@ -1000,7 +1022,7 @@ func removeOpenClawMCP(runtimeCLI string, environment map[string]string, stored 
 		refused, err = mutate("mcp", "unset", "witself")
 	}
 	if refused {
-		return fmt.Errorf("%w; %s and run the same command again", err, openClawEditorAdvice)
+		return &openClawEditorError{err: err}
 	}
 	return err
 }

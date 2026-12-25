@@ -33,8 +33,9 @@ const (
 	// a command prints less of a refusal.
 	gatewayEnv = "WITSELF_FAKE_PROVIDER_GATEWAY"
 	// editedCommandEnv is the command that a user gives Witself's OpenClaw entry
-	// right after OpenClaw refused a write ("refusal:<command>") or removed a part
-	// of the entry ("part:<command>"). It can also be other fields, as JSON.
+	// right after OpenClaw refused a write ("refusal:<command>"), refused to remove
+	// a part ("part refusal:<command>") or removed one ("part:<command>"). It can
+	// also be other fields, as JSON.
 	editedCommandEnv = "WITSELF_FAKE_PROVIDER_EDITED_COMMAND"
 	workspaceEnv     = "WITSELF_FAKE_PROVIDER_WORKSPACE"
 	cwdArtifactEnv   = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
@@ -309,7 +310,7 @@ func openClawAtLeast(version string, minimum ...int) bool {
 
 func writeOpenClawPart(state map[string]any) error {
 	if err := writeOpenClawState(state); err != nil {
-		return err
+		return errors.Join(err, editOpenClawEntry("part refusal"))
 	}
 	return editOpenClawEntry("part")
 }
@@ -746,10 +747,23 @@ func equalArgs(actual []string, expected ...string) bool {
 	return true
 }
 
+// openClawConfigPath is the config that OpenClaw uses: the one that is selected,
+// or else its default one, for which stateEnv stands here, so that no test comes
+// near a real one. The fake keeps only the servers in it.
+func openClawConfigPath() (string, error) {
+	if path := os.Getenv("OPENCLAW_CONFIG_PATH"); path != "" {
+		return path, nil
+	}
+	if path := os.Getenv(stateEnv); path != "" {
+		return path, nil
+	}
+	return "", errors.New(stateEnv + " is required")
+}
+
 func readRawState() (map[string]any, error) {
-	path := os.Getenv(stateEnv)
-	if path == "" {
-		return nil, errors.New(stateEnv + " is required")
+	path, err := openClawConfigPath()
+	if err != nil {
+		return nil, err
 	}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -769,9 +783,9 @@ func readRawState() (map[string]any, error) {
 }
 
 func writeRawState(state map[string]any) error {
-	path := os.Getenv(stateEnv)
-	if path == "" {
-		return errors.New(stateEnv + " is required")
+	path, err := openClawConfigPath()
+	if err != nil {
+		return err
 	}
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {

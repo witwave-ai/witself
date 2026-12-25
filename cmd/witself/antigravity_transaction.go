@@ -569,6 +569,7 @@ func recoverAntigravityInstallTransaction(configRoot string, journal antigravity
 	commitDesired := desiredPlugin && desiredShared
 	rollbackPrevious := (previousPlugin || pluginMissing) && previousShared
 	quiesceDesiredShared := false
+	restorePreviousShared := false
 	if commitDesired && rollbackPrevious {
 		// No provider artifact changed. The staged config is the durable marker
 		// for whether the install reached its mutation phase.
@@ -584,6 +585,17 @@ func recoverAntigravityInstallTransaction(configRoot string, journal antigravity
 		// directory. Quiesce those tools and restore the previous complete tuple.
 		rollbackPrevious = true
 		quiesceDesiredShared = true
+		restorePreviousShared = true
+	} else if !desiredShared && !previousShared && (desiredPlugin || previousPlugin || pluginMissing) {
+		// The entry of an earlier connection can be gone altogether: a recovery
+		// was stopped between the two writes above, or the user removed it.
+		// Nothing of anyone else is in its place, so the previous complete tuple
+		// returns.
+		restorePreviousShared, err = antigravitySharedMCPMatches(nil, journal.Desired)
+		if err != nil {
+			return err
+		}
+		rollbackPrevious = restorePreviousShared
 	}
 
 	switch {
@@ -642,7 +654,7 @@ func recoverAntigravityInstallTransaction(configRoot string, journal antigravity
 			if err := syncAntigravityBundleDirectory(previous.RuntimePluginPath, previousBundle); err != nil {
 				return fmt.Errorf("sync previous Antigravity plugin before restoring shared tools: %w", err)
 			}
-			if quiesceDesiredShared && previous.RuntimeMCPConfigPath != "" {
+			if restorePreviousShared && previous.RuntimeMCPConfigPath != "" {
 				if _, err := convergeAntigravitySharedMCP(nil, journal.Previous); err != nil {
 					return fmt.Errorf("restore previous Antigravity shared MCP entry: %w", err)
 				}
@@ -658,7 +670,7 @@ func recoverAntigravityInstallTransaction(configRoot string, journal antigravity
 			}
 		}
 	default:
-		return antigravityInterruptedInstallChange(journal, livePluginState == antigravityPathForeign && !previousPlugin)
+		return antigravityInterruptedInstallChange(desired, livePluginState == antigravityPathForeign && !previousPlugin)
 	}
 	if err := removeAntigravityRecoveryScratch(swapPath, desiredBundle, journal.Previous, previousBundle); err != nil {
 		return err
@@ -683,23 +695,13 @@ func recoverAntigravityInstallTransaction(configRoot string, journal antigravity
 
 // antigravityInterruptedInstallChange says which part is neither what the
 // interrupted connection wrote nor what was there before it, and how the user
-// can go on. Witself never replaces or removes such a part itself.
-func antigravityInterruptedInstallChange(journal antigravityTransactionJournal, pluginChanged bool) error {
-	desired := *journal.Desired
+// can go on. Witself never replaces or removes such a part itself, but goes on
+// when the user has removed it.
+func antigravityInterruptedInstallChange(desired transcriptcapture.Config, pluginChanged bool) error {
 	if pluginChanged {
 		return antigravityInterruptedPluginChange("install", desired)
 	}
-	const changed = "antigravity shared MCP entry changed during interrupted install; refusing automatic recovery"
-	if journal.Previous == nil || journal.Previous.RuntimeMCPConfigPath == "" {
-		return fmt.Errorf("%s: %w", changed, antigravitySharedMCPMismatch(desired))
-	}
-	// Recovery needs the entry of one of the two connections here, so removing
-	// it would not help.
-	path, name, err := antigravitySharedMCPTransitionIdentity(&desired, nil)
-	if err != nil {
-		return err
-	}
-	return fmt.Errorf("%s; undo the change to %s in %s and try again", changed, name, path)
+	return fmt.Errorf("antigravity shared MCP entry changed during interrupted install; refusing automatic recovery: %w", antigravitySharedMCPMismatch(desired))
 }
 
 func antigravityInterruptedPluginChange(operation string, cfg transcriptcapture.Config) error {

@@ -4883,8 +4883,9 @@ goes with the entry. By hand the same takes
 `openclaw config unset mcp.servers.witself.env`,
 `openclaw config unset mcp.servers.witself.args`, and
 `openclaw mcp unset witself`; if OpenClaw refuses those too, delete
-`mcp.servers.witself` from its `openclaw.json` in an editor. Such a
-removal can take a minute. The next
+`mcp.servers.witself` in an editor from its config file, `openclaw.json` or the
+one that `OPENCLAW_CONFIG_PATH` names, and run `witself uninstall openclaw`. Such
+a removal can take a minute. The next
 `witself uninstall openclaw` or `witself install openclaw` finishes one that was
 interrupted. For each refused write OpenClaw saves a file
 `openclaw.json.rejected.<time>` beside its config; Witself does not delete it.
@@ -4905,7 +4906,8 @@ That includes a new connection that failed over an earlier one. Other servers
 that came or went meanwhile do not matter. A server that the user changed is
 kept, and the message names the command that removes it. An interrupted change
 is finished only with the `WITSELF_HOME` with which it started, because the
-record is there; with another one both commands stop and name that folder.
+record is there; with another one installing and uninstalling both stop and name
+that folder.
 
 Cursor uninstall works when the recorded `cursor-agent` no longer exists, can no
 longer run, or now runs Grok Build. A record from an older Witself that did not
@@ -4941,9 +4943,10 @@ entry, or unrelated
 operator's dotfiles is written and committed through its target. Because the
 patch file is Witself-owned
 rather than provider-mutated, uninstall succeeds even when `dsh` has been
-removed from the machine. A `.witself-dsh-operation.lock` remains under
-`DSH_HOME` as the stable cross-process fence for future install, uninstall, and
-routing-only operations.
+removed from the machine. As with GitHub Copilot and OpenClaw, an interrupted
+change is finished only with the `WITSELF_HOME` with which it started. A
+`.witself-dsh-operation.lock` remains under `DSH_HOME` as the stable
+cross-process fence for future install, uninstall, and routing-only operations.
 
 ## `witself _managed-hooks`
 

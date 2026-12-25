@@ -91,8 +91,9 @@ func setupPortableOpenClaw(t *testing.T, version string) (portableProviderContra
 	}
 	t.Setenv(fakeProviderWorkspaceEnv, workspace)
 	t.Setenv("OPENCLAW_CLI_PATH", fixture.provider.Path)
-	t.Setenv("OPENCLAW_STATE_DIR", filepath.Join(fixture.home, "openclaw-state"))
-	t.Setenv("OPENCLAW_CONFIG_PATH", filepath.Join(fixture.home, "openclaw-state", "openclaw.json"))
+	fixture.provider.StatePath = filepath.Join(fixture.home, "openclaw-state", "openclaw.json")
+	t.Setenv("OPENCLAW_STATE_DIR", filepath.Dir(fixture.provider.StatePath))
+	t.Setenv("OPENCLAW_CONFIG_PATH", fixture.provider.StatePath)
 	t.Setenv("OPENCLAW_PROFILE", "contract")
 	for _, key := range openClawUnsupportedSelectorEnvironment {
 		t.Setenv(key, "")
