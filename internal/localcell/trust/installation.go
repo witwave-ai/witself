@@ -26,7 +26,13 @@ const (
 	// value loadHandoff returns when its probe reports version 1, and travels
 	// through every trust entry unchanged.
 	ReasonInstallationOutdated Reason = "installation_outdated"
-	ReasonEntryInvalid         Reason = "entry_invalid"
+	// ReasonInstallationRegressed means the trust state no longer holds what a
+	// journal row recorded at staging: an older trust state has replaced a newer
+	// one, and the installation must be removed and installed again. It is
+	// neither ReasonInstallationOutdated nor ReasonStateInvalid, because the
+	// value of the read that refused is what carries that hint.
+	ReasonInstallationRegressed Reason = "installation_regressed"
+	ReasonEntryInvalid          Reason = "entry_invalid"
 )
 
 func withWriterSession(ctx context.Context, root string, work func(*writerSession) error) (result error) {
@@ -43,6 +49,45 @@ func withWriterSession(ctx context.Context, root string, work func(*writerSessio
 		}
 	}()
 	return work(session)
+}
+
+// admitWriterSession refuses an installation whose trust state no longer covers
+// its journal. It is the first step of a session's body, after the body's own
+// identity and ownership checks and before any write, in every writer session
+// except ReadActivatedGeneration's: removal reads through that one, and removal
+// is the way out of the refusal; the start reads through it too and has its own
+// acceptance against the live state.
+//
+// A row is written only after its trust is persisted, and a continuing
+// installation never drops an installed record. So every row counts, whatever
+// its state: its record must still be there and unchanged, and the live root and
+// delegation sequences must not be below that record's.
+//
+// It reads no generation's directory and runs no verifier. The state is judged
+// no further than loading it does, because the verifier's own validation needs a
+// root list that most of these sessions do not have; it runs where a set is
+// accepted. Trust that advanced without a row has no anchor here, so its loss is
+// not noticed.
+func admitWriterSession(ctx context.Context, s *writerSession) error {
+	if ctx.Err() != nil {
+		return ReasonStateIO
+	}
+	journal, err := loadHandoff(s.root)
+	if err != nil {
+		return err
+	}
+	state, err := (sessionState{ctx, s}).Load()
+	if err != nil {
+		return err
+	}
+	for _, row := range journal.Generations {
+		installed, ok := state.Installed[row.StagingAnchor.Document]
+		if !ok || installedCommitment(installed) != row.StagingAnchor.Installed ||
+			state.RootSequence < installed.RootSequence || state.DelegationSequence < installed.DelegationSequence {
+			return ReasonInstallationRegressed
+		}
+	}
+	return nil
 }
 
 // Losing the installation also disallows deferred cleanup. Cancellation is

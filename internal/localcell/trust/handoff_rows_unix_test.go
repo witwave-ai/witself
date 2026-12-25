@@ -131,25 +131,23 @@ func TestHandoffRowContents(t *testing.T) {
 		}
 		requireJournalUnchanged(t, root, before)
 	})
-	// D.7(d): a fault keeps the claim, here not the empty pair.
-	t.Run("fault_keeps_claim", func(t *testing.T) {
+	// M567 C.2: a generation that no longer passes its check keeps its row as it
+	// is. The caller learns that only a discard ends it.
+	t.Run("damage_keeps_row", func(t *testing.T) {
 		f, a, b := claimFixture(t)
 		funnelRecordActivatingIntent(t, f.root, b.Name)
-		before := claimJournal(t, f.root).Generations[b.Name]
-		if before.Predecessor.Generation != a.Name {
+		before := claimJournal(t, f.root)
+		if before.Generations[b.Name].Predecessor.Generation != a.Name {
 			t.Fatal("fixture claim is empty")
 		}
 		if os.WriteFile(filepath.Join(f.root, "payload", b.Name, filepath.FromSlash(b.Host)), []byte("evil"), 0755) != nil {
 			t.Fatal("tamper")
 		}
-		if _, err := InspectHandoff(t.Context(), f.root); err != nil {
+		if _, err := InspectHandoff(t.Context(), f.root); err != ReasonActivationPendingDiscard {
 			t.Fatalf("inspect: %s", reasonOf(err))
 		}
-		got := claimJournal(t, f.root).Generations[b.Name]
-		want := before
-		want.State = "faulted"
-		if !reflect.DeepEqual(got, want) {
-			t.Fatal("fault changed more than the state")
+		if !reflect.DeepEqual(claimJournal(t, f.root), before) {
+			t.Fatal("a failed check changed the journal")
 		}
 	})
 	// D.7(b): one member of an otherwise matching claim is wrong. The refusal
@@ -257,7 +255,8 @@ func TestHandoffRowContents(t *testing.T) {
 			t.Fatal("retirement changed more than the state")
 		}
 	})
-	// D.2: every trust entry returns the loader's reason unchanged.
+	// D.2: every trust entry returns the loader's reason unchanged, and since
+	// the admission (M567 B.3) before it writes anything.
 	t.Run("version_1_every_entry", func(t *testing.T) {
 		f, a, b := claimFixture(t)
 		path := filepath.Join(f.root, "payload", "handoff.json")
@@ -269,10 +268,12 @@ func TestHandoffRowContents(t *testing.T) {
 		n := payloadNext(t, f, 3)
 		for name, call := range map[string]func() error{
 			"activate":  func() error { _, _, err := Activate(t.Context(), f.root, b.Name, f.clock); return err },
+			"discard":   func() error { return DiscardPendingActivation(t.Context(), f.root, b.Name, HandoffPredecessor{}) },
 			"inspect":   func() error { _, err := InspectHandoff(t.Context(), f.root); return err },
 			"retire":    func() error { return Retire(t.Context(), f.root, a.Name) },
 			"republish": func() error { return Republish(t.Context(), f.root) },
 			"read":      func() error { _, err := ReadActivatedGeneration(t.Context(), f.root); return err },
+			"receipt":   func() error { return WriteChannelReceipt(t.Context(), f.root, channelTestReceipt(f.root, "shell")) },
 			"stage": func() error {
 				_, err := StageGeneration(t.Context(), n.v, n.state, n.set, n.components, n.archives, n.root)
 				return err
@@ -282,23 +283,13 @@ func TestHandoffRowContents(t *testing.T) {
 				t.Errorf("%s on a version 1 journal: %v", name, err)
 			}
 		}
-		after := installationSnapshot(t, f.root)
-		for k, v := range after {
-			if k != "trust/trust-state.json" && before[k].data != v.data { // staging persists trust first: 8(c)
-				t.Errorf("changed %s", k)
-			}
-		}
-		for k := range before {
-			if _, ok := after[k]; !ok {
-				t.Errorf("removed %s", k)
-			}
-		}
+		requireUnchangedInstallation(t, f.root, before)
 	})
 }
 
 func TestHandoffSettlementRows(t *testing.T) {
 	// pend records the intent of the named row and gives it another claim.
-	pend := func(t *testing.T, root, name string, claim HandoffPredecessor) HandoffJournal {
+	pend := func(t *testing.T, root, name string, claim HandoffPredecessor) {
 		t.Helper()
 		funnelRecordActivatingIntent(t, root, name)
 		j := claimJournal(t, root)
@@ -308,7 +299,6 @@ func TestHandoffSettlementRows(t *testing.T) {
 		if err := fixtureSaveHandoff(t, root, &j); err != nil {
 			t.Fatalf("save: %s", reasonOf(err))
 		}
-		return j
 	}
 	refused := func(t *testing.T, root string) {
 		t.Helper()
@@ -348,17 +338,17 @@ func TestHandoffSettlementRows(t *testing.T) {
 		pend(t, f.root, b.Name, HandoffPredecessor{Generation: a.Name, Revision: 1})
 		refused(t, f.root)
 	})
-	// D.7(b): staging returns the settlement's refusal and adds no row.
+	// D.7(b): staging returns the settlement's refusal and adds no row. Since
+	// M567 C.6 it settles before it saves the trust, so it writes nothing at all.
 	t.Run("refusal_through_staging", func(t *testing.T) {
 		f, a, b := claimFixture(t)
-		j := pend(t, f.root, b.Name, HandoffPredecessor{Generation: a.Name, Revision: 1})
+		pend(t, f.root, b.Name, HandoffPredecessor{Generation: a.Name, Revision: 1})
 		n := payloadNext(t, f, 3)
+		before := installationSnapshot(t, f.root)
 		if _, err := StageGeneration(t.Context(), n.v, n.state, n.set, n.components, n.archives, n.root); err != ReasonHandoffTransition {
 			t.Fatalf("staging beside a refused settlement: %s", reasonOf(err))
 		}
-		if !reflect.DeepEqual(claimJournal(t, f.root), j) {
-			t.Fatal("refused staging changed the journal")
-		}
+		requireUnchangedInstallation(t, f.root, before)
 	})
 	// D.7(b): activation and retirement return the refusal too, also when the
 	// request names another row, which they would otherwise write. Neither
@@ -391,12 +381,12 @@ func TestHandoffSettlementRows(t *testing.T) {
 			requireUnchangedInstallation(t, f.root, before)
 		}
 	})
-	// D.7(d): a transient error drops a claim that is a pair, keeps the anchor
-	// and leaves the activated row alone.
-	t.Run("return_to_staged_with_pair", func(t *testing.T) {
+	// M567 C.2: an error that can pass keeps the claim, the anchor and every
+	// other row. The caller learns that the same command can still complete it.
+	t.Run("transient_error_keeps_rows", func(t *testing.T) {
 		f, _, b := claimFixture(t)
-		want := claimJournal(t, f.root).Generations
 		funnelRecordActivatingIntent(t, f.root, b.Name)
+		want := claimJournal(t, f.root)
 		err := withWriterSession(t.Context(), f.root, func(s *writerSession) error {
 			j, err := loadHandoff(s.root)
 			if err != nil {
@@ -404,11 +394,11 @@ func TestHandoffSettlementRows(t *testing.T) {
 			}
 			return reconcileHandoff(t.Context(), s, &j, Clock{Now: f.clock.Now})
 		})
-		if err != nil {
+		if err != ReasonActivationPendingRetry {
 			t.Fatalf("settle: %s", reasonOf(err))
 		}
-		if !reflect.DeepEqual(claimJournal(t, f.root).Generations, want) {
-			t.Fatal("a transient error left other rows than before the intent")
+		if !reflect.DeepEqual(claimJournal(t, f.root), want) {
+			t.Fatal("a transient error changed the journal")
 		}
 	})
 	// D.6: two saves, after which the own revision is one below the journal's.

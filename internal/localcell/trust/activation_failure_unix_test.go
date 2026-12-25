@@ -114,8 +114,9 @@ func TestActivationPathFailures(t *testing.T) {
 func TestInterruptedActivationDamage(t *testing.T) {
 	for _, damage := range []string{"missing", "file link", "parent link", "directory", "mode zero", "byte", "second name"} {
 		t.Run(damage, func(t *testing.T) {
-			op := newWriterOperation(t, "reconcile")
+			op := newPendingPair(t)
 			root, g := op.input.root, op.generation
+			before := claimJournal(t, root)
 			host := filepath.Join(root, "payload", g.Name, g.Host)
 			aside := filepath.Join(root, "aside")
 			switch damage {
@@ -139,13 +140,11 @@ func TestInterruptedActivationDamage(t *testing.T) {
 				requireInstallationPublishFixture(t, os.Link(host, host+".extra"))
 			}
 			p, r, err := Activate(t.Context(), root, g.Name, op.input.clock)
-			if err != ReasonHandoffTransition || !reflect.DeepEqual(p, ServicePayload{}) || !reflect.DeepEqual(r, ActivationReceipt{}) {
+			if err != ReasonActivationPendingDiscard || !reflect.DeepEqual(p, ServicePayload{}) || !reflect.DeepEqual(r, ActivationReceipt{}) {
 				t.Fatalf("damaged activation returned %s or handed off a payload", reasonOf(err))
 			}
-			j, err := loadHandoff(root)
-			requireInstallationPublishFixture(t, err)
-			if !funnelHandoffAt(j, g.Name, "faulted") {
-				t.Fatalf("damage left %s or a receipt", j.Generations[g.Name].State)
+			if j := claimJournal(t, root); !reflect.DeepEqual(j, before) {
+				t.Fatalf("damage left %s or another journal", j.Generations[g.Name].State)
 			}
 		})
 	}
@@ -171,14 +170,11 @@ func sweepActivationLimits(t *testing.T, hostOnly bool) {
 	var normal syscall.Rlimit
 	requireInstallationPublishFixture(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &normal))
 	failures := 0
-	want := ExtractFilesystem
-	if hostOnly {
-		want = ReasonStateIO
-	}
 	// Existing descriptors remain usable even with a soft limit of zero.
 	for limit := uint64(0); limit <= normal.Cur; limit++ {
-		op := newWriterOperation(t, "reconcile")
+		op := newPendingPair(t)
 		root, name, clock := op.input.root, op.generation.Name, op.input.clock
+		pending := claimJournal(t, root)
 		low := normal
 		low.Cur = limit
 		hit := false
@@ -208,16 +204,18 @@ func sweepActivationLimits(t *testing.T, hostOnly bool) {
 			if p.Generation != name || receipt.Generation != name || record.State != "activated" || !reflect.DeepEqual(record.Receipt, &receipt) || failures == 0 {
 				t.Fatal("sweep missed exhaustion or durable activation")
 			}
-			t.Logf("%d steps, %d staged with %s", limit+1, failures, want)
+			t.Logf("%d steps, %d left pending by the check", limit+1, failures)
 			return
 		}
-		if err == want && record.State == "staged" && (!hostOnly || hit) {
+		// A lower limit stops the call before the check of the pending
+		// generation. None may be taken for damage.
+		if err == ReasonActivationPendingRetry && (!hostOnly || hit) {
 			failures++
-		} else if hostOnly {
-			t.Fatalf("limit %d did not stop the host open and return to staged", limit)
+		} else if hostOnly || err == ReasonActivationPendingDiscard {
+			t.Fatalf("limit %d gave %s, want a retry", limit, reasonOf(err))
 		}
-		if record.State != "activating" && record.State != "staged" || record.Receipt != nil || !reflect.DeepEqual(p, ServicePayload{}) || !reflect.DeepEqual(receipt, ActivationReceipt{}) {
-			t.Fatalf("limit %d left %s or handed off a payload", limit, record.State)
+		if !reflect.DeepEqual(j, pending) || !reflect.DeepEqual(p, ServicePayload{}) || !reflect.DeepEqual(receipt, ActivationReceipt{}) {
+			t.Fatalf("limit %d left %s and another journal or handed off a payload", limit, record.State)
 		}
 		p, receipt, err = Activate(t.Context(), root, name, clock)
 		j, loadErr = loadHandoff(root)

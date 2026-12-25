@@ -11,7 +11,8 @@ package trust
 // is n as 8 bytes big-endian. The commitment is the SHA-256 of the pre-image as
 // 64 lowercase hexadecimal characters.
 //
-// stageHandoff is the only caller: it records the value in the row it writes.
+// stageHandoff records the value in the row it writes, and admitWriterSession
+// compares it with the live record at the start of a later writer session.
 //
 // A change of the member list, the order, a type or the encoding needs a new
 // domain version and new vectors (testdata/anchor-commit).

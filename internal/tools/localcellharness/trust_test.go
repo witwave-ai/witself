@@ -147,10 +147,12 @@ func harnessTrustDiagnostic(err error) string {
 		trust.ReasonChannelReceiptInvalid, trust.ReasonChannelRevision, trust.ReasonChannelActionRequired,
 		trust.ReasonChannelNotImplemented, trust.ReasonOwnershipOverlap, trust.ReasonHandoffTransition,
 		trust.ReasonGenerationReferenced, trust.ReasonProcessObservationUnavailable,
+		trust.ReasonNothingToDiscard, trust.ReasonActivationPendingRetry,
+		trust.ReasonActivationPendingDiscard, trust.ReasonActivationPendingReinstall,
 		trust.ReasonPayloadRetention, trust.ReasonPayloadBudget, trust.ReasonGenerationExists,
 		trust.ReasonGenerationInvalid, trust.ReasonInstallationBusy, trust.ReasonInstallationInvalid,
 		trust.ReasonInstallationIncomplete, trust.ReasonInstallationUnconfirmed, trust.ReasonInstallationManaged,
-		trust.ReasonInstallationOutdated:
+		trust.ReasonInstallationOutdated, trust.ReasonInstallationRegressed:
 		return string(reason)
 	default:
 		return "unclassified"
@@ -166,6 +168,11 @@ func TestHarnessTrustDiagnostic(t *testing.T) {
 		{"nil", nil, "none"},
 		{"known", trust.ReasonStateIO, "state_io"},
 		{"generation", trust.ReasonGenerationReferenced, "generation_referenced"},
+		{"regressed", trust.ReasonInstallationRegressed, "installation_regressed"},
+		{"nothing_to_discard", trust.ReasonNothingToDiscard, "nothing_to_discard"},
+		{"pending_retry", trust.ReasonActivationPendingRetry, "activation_pending_retry"},
+		{"pending_discard", trust.ReasonActivationPendingDiscard, "activation_pending_discard"},
+		{"pending_reinstall", trust.ReasonActivationPendingReinstall, "activation_pending_reinstall"},
 		{"exact_text", errors.New("no_trust_root"), "no_trust_root"},
 		{"unknown_lowercase", errors.New("private_value"), "unclassified"},
 		{"forged_reason", trust.Reason("private_value"), "unclassified"},
@@ -193,7 +200,7 @@ func (e *harnessTrustChangingError) Error() string {
 }
 
 func TestTrustHarnessRequiresExplicitInputs(t *testing.T) {
-	for _, pair := range [][2]string{{"payload", "stage"}, {"payload", "activate"}, {"payload", "retire"}, {"payload", "inspect"}, {"channel", "receipt"}, {"channel", "inspect"}, {"channel", "preflight"}} {
+	for _, pair := range [][2]string{{"payload", "stage"}, {"payload", "activate"}, {"payload", "retire"}, {"payload", "discard"}, {"payload", "inspect"}, {"channel", "receipt"}, {"channel", "inspect"}, {"channel", "preflight"}} {
 		t.Run(pair[0]+"_"+pair[1], func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "must-not-exist")
 			for _, args := range [][]string{

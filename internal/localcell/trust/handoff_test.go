@@ -30,11 +30,13 @@ func TestHandoffTransitionTable(t *testing.T) {
 	}
 }
 
-func TestHandoffInterruptedActivationReconcilesOrFaults(t *testing.T) {
+// A first activation that fails its check stays pending, and the caller gets the
+// journal beside the reason.
+func TestHandoffInterruptedActivationCompletesOrStaysPending(t *testing.T) {
 	for _, tamper := range []bool{false, true} {
 		name := "complete"
 		if tamper {
-			name = "fault"
+			name = "stay_pending"
 		}
 		t.Run(name, func(t *testing.T) {
 			root, g, _ := payloadFixture(t)
@@ -42,22 +44,22 @@ func TestHandoffInterruptedActivationReconcilesOrFaults(t *testing.T) {
 			if tamper && os.WriteFile(filepath.Join(root, "payload", g.Name, filepath.FromSlash(g.Host)), []byte("evil"), 0755) != nil {
 				t.Fatal("fixture tamper")
 			}
-			j, err := InspectHandoff(t.Context(), root)
-			if err != nil {
-				t.Fatalf("reconciliation: %s", reasonOf(err))
-			}
-			want := "activated"
+			want, reason := "activated", error(nil)
 			if tamper {
-				want = "faulted"
+				want, reason = "activating", ReasonActivationPendingReinstall
 			}
-			if j.Generations[g.Name].State != want {
-				t.Fatalf("reconciled state=%s", j.Generations[g.Name].State)
-			}
-			if !tamper && j.Generations[g.Name].Receipt == nil {
-				t.Fatal("reconciliation lacks activation receipt")
-			}
-			if _, err = InspectHandoff(t.Context(), root); err != nil {
-				t.Fatal("reconciliation not stable")
+			// The second call meets what the first one left.
+			for range 2 {
+				j, err := InspectHandoff(t.Context(), root)
+				if err != reason {
+					t.Fatalf("settlement returned %s", reasonOf(err))
+				}
+				if j.Generations[g.Name].State != want {
+					t.Fatalf("settled state=%s", j.Generations[g.Name].State)
+				}
+				if !tamper && j.Generations[g.Name].Receipt == nil {
+					t.Fatal("settlement lacks activation receipt")
+				}
 			}
 		})
 	}

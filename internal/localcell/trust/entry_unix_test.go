@@ -753,7 +753,7 @@ func entrySourceOrder(file *ast.File) []string {
 		}
 	}
 	return slices.DeleteFunc(order, func(name string) bool {
-		return !slices.Contains([]string{"writeChannelReceipt", "stageAcceptedGeneration", "publishInstallationEntry", "activate", "s.revalidate", "install"}, name)
+		return !slices.Contains([]string{"admitWriterSession", "writeChannelReceipt", "stageAcceptedGeneration", "publishInstallationEntry", "activate", "s.revalidate", "install"}, name)
 	})
 }
 
@@ -840,13 +840,14 @@ func entrySourceLiterals(files map[string]*ast.File) []string {
 func TestInstallationEntrySource(t *testing.T) {
 	files := entrySourceFiles(t)
 	t.Run("S1", func(t *testing.T) {
-		want := []string{"writeChannelReceipt", "stageAcceptedGeneration", "publishInstallationEntry", "activate", "s.revalidate", "install"}
+		want := []string{"admitWriterSession", "writeChannelReceipt", "stageAcceptedGeneration", "publishInstallationEntry", "activate", "s.revalidate", "install"}
 		if got := entrySourceOrder(files["install_linux_amd64.go"]); !slices.Equal(got, want) {
 			t.Fatalf("S1 the install session calls %q", got)
 		}
 		late := entrySourceParse(t, "late.go", `package trust
 func InstallGeneration() error {
 	return withWriterSession(ctx, root, func(s *writerSession) error {
+		admitWriterSession()
 		writeChannelReceipt()
 		stageAcceptedGeneration()
 		activate()

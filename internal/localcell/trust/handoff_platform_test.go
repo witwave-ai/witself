@@ -47,6 +47,20 @@ func TestHandoffPlatformBoundary(t *testing.T) {
 		}
 	})
 
+	t.Run("discard", func(t *testing.T) {
+		root, checkUnchanged := handoffPlatformFixture(t)
+		defer checkUnchanged()
+
+		err := DiscardPendingActivation(context.Background(), root, generation, HandoffPredecessor{})
+		if runtime.GOOS == "windows" {
+			if err != ReasonStateIO {
+				t.Fatal("Windows DiscardPendingActivation must return ReasonStateIO")
+			}
+		} else if err != ReasonNothingToDiscard {
+			t.Fatal("DiscardPendingActivation must return ReasonNothingToDiscard for an empty journal")
+		}
+	})
+
 	t.Run("retire", func(t *testing.T) {
 		if !validGenerationName(generation) {
 			t.Fatal("retirement fixture must use a valid generation name")

@@ -354,7 +354,13 @@ func TestStageGenerationDoesNotReuseRetiredIdentity(t *testing.T) {
 	// the retired identity.
 	funnelSetHandoffRow(&j, g.Name, "retired")
 	j.Revision++
-	funnelSetHandoffRow(&j, "stable-2-0000000000000002", "activated")
+	const sibling = "stable-2-0000000000000002"
+	funnelSetHandoffRow(&j, sibling, "activated")
+	// The admission compares every row with the live trust state, which holds
+	// only the retired row's record. The sibling borrows that row's anchor.
+	row := j.Generations[sibling]
+	row.StagingAnchor = j.Generations[g.Name].StagingAnchor
+	j.Generations[sibling] = row
 	if err := fixtureSaveHandoff(t, f.root, &j); err != nil {
 		t.Fatal("fixture retirement record failed")
 	}

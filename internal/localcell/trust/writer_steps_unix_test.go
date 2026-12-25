@@ -42,6 +42,19 @@ func newWriterOperation(t *testing.T, action string) writerOperation {
 			_, _, err = Activate(t.Context(), f.root, second.Name, f.clock)
 			requireInstallationPublishFixture(t, err)
 		}
+	case "discard":
+		// The pending row is the first generation's, as in every other action.
+		// The second one is activated, so that the claim is a pair. The first
+		// one's check would therefore refuse; a pending generation that passes
+		// it is discarded in TestDiscardPendingActivation.
+		_, err = StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+		requireInstallationPublishFixture(t, err)
+		next := payloadNext(t, f, 2)
+		second, err := StageGeneration(t.Context(), next.v, next.state, next.set, next.components, next.archives, next.root)
+		requireInstallationPublishFixture(t, err)
+		_, _, err = Activate(t.Context(), f.root, second.Name, f.clock)
+		requireInstallationPublishFixture(t, err)
+		funnelRecordActivatingIntent(t, f.root, g.Name)
 	}
 	return writerOperation{f, g, action}
 }
@@ -58,11 +71,12 @@ func (op writerOperation) run(ctx context.Context, t *testing.T, s *writerSessio
 		_, _, err := activate(ctx, s, g.Name, f.clock)
 		return err
 	case "reconcile":
-		journal, err := inspectHandoff(ctx, s)
-		if err == ReasonInstallationInvalid && journal.Generations[g.Name].State == "faulted" {
-			t.Fatal("lost session faulted an activation")
-		}
+		_, err := inspectHandoff(ctx, s)
 		return err
+	case "discard":
+		journal, err := loadHandoff(s.root)
+		requireInstallationPublishFixture(t, err)
+		return discardPendingActivation(ctx, s, g.Name, *journal.Generations[g.Name].Predecessor)
 	case "retire":
 		return retireGeneration(ctx, s, g.Name, noGenerationProcess)
 	case "receipt":
@@ -95,6 +109,8 @@ func expectedWriterSteps(action string) []string {
 		return slices.Concat(trust, journal, journal)
 	case "reconcile":
 		return slices.Concat(trust, journal)
+	case "discard":
+		return journal
 	case "retire":
 		return append(journal, "unseal generation", "remove generation")
 	case "receipt":
@@ -104,7 +120,7 @@ func expectedWriterSteps(action string) []string {
 }
 
 func TestInstallationWriterOrder(t *testing.T) {
-	for _, action := range []string{"stage", "activate", "reconcile", "retire", "receipt"} {
+	for _, action := range []string{"stage", "activate", "reconcile", "discard", "retire", "receipt"} {
 		t.Run(action, func(t *testing.T) {
 			op := newWriterOperation(t, action)
 			var got []string
@@ -196,7 +212,7 @@ func checkPendingDirectoryEffect(t *testing.T, dir, step string) {
 }
 
 func TestInstallationWriterCancellation(t *testing.T) {
-	for _, action := range []string{"activate", "reconcile", "retire", "receipt", "stage"} {
+	for _, action := range []string{"activate", "reconcile", "discard", "retire", "receipt", "stage"} {
 		t.Run("between/"+action, func(t *testing.T) {
 			op := newWriterOperation(t, action)
 			root := op.input.root
@@ -233,7 +249,7 @@ func TestInstallationWriterCancellation(t *testing.T) {
 			}
 		})
 	}
-	for _, action := range []string{"activate", "retire", "stage"} {
+	for _, action := range []string{"activate", "discard", "retire", "stage"} {
 		t.Run(action, func(t *testing.T) {
 			op := newWriterOperation(t, action)
 			root := op.input.root
@@ -267,11 +283,9 @@ func TestInstallationWriterCancellation(t *testing.T) {
 	}
 }
 
-// Recreate under exactly the same recorded spelling. Both roots contain the
-// target name, so cleanup through the wrong pathname destroys valid bytes.
-func exchangeWriterTree(t *testing.T, op writerOperation, step string) func() {
+// moveWriterTree takes an installation from its place and returns where it is.
+func moveWriterTree(t *testing.T, root string) string {
 	t.Helper()
-	root := op.input.root
 	old := filepath.Join(installationParent(t), "old")
 	requireInstallationPublishFixture(t, os.Rename(root, old))
 	t.Cleanup(func() {
@@ -282,6 +296,15 @@ func exchangeWriterTree(t *testing.T, op writerOperation, step string) func() {
 			return err
 		})
 	})
+	return old
+}
+
+// Recreate under exactly the same recorded spelling. Both roots contain the
+// target name, so cleanup through the wrong pathname destroys valid bytes.
+func exchangeWriterTree(t *testing.T, op writerOperation, step string) func() {
+	t.Helper()
+	root := op.input.root
+	old := moveWriterTree(t, root)
 	requireInstallationPublishFixture(t, CreateInstallation(t.Context(), root, "lc_abcdefghijklmnox"))
 	f := payloadInput(t)
 	g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, root)
@@ -346,7 +369,7 @@ func TestInstallationWriterExchange(t *testing.T) {
 		}
 		requireUnchangedInstallation(t, root, before)
 	})
-	for _, action := range []string{"stage", "activate", "retire", "receipt", "reconcile", "cleanup"} {
+	for _, action := range []string{"stage", "activate", "discard", "retire", "receipt", "reconcile", "cleanup"} {
 		steps := expectedWriterSteps(action)
 		if action == "cleanup" {
 			steps = []string{"remove component app", "unseal generation", "remove generation"}
@@ -398,71 +421,134 @@ func TestInstallationWriterExchange(t *testing.T) {
 	}
 }
 
+// newPendingPair returns an interrupted activation that would replace another
+// generation and passes its check. The "reconcile" fixture is a first activation:
+// it has nothing to fall back to, so a settlement offers it neither a retry nor a
+// discard.
+func newPendingPair(t *testing.T) writerOperation {
+	t.Helper()
+	f, _, g, _ := discardFixture(t)
+	return writerOperation{f, g, "reconcile"}
+}
+
+// failActivationCheck makes the check of a pending activation answer with the
+// given reason. It returns the clock to check with and what ends the cause.
+func failActivationCheck(t *testing.T, op writerOperation, reason Reason) (Clock, func()) {
+	t.Helper()
+	root, clock := op.input.root, op.input.clock
+	dir := filepath.Join(root, "payload", op.generation.Name)
+	restore := func() {}
+	replace := func(path, body string, mode os.FileMode) {
+		data, err := os.ReadFile(path)
+		requireInstallationPublishFixture(t, err)
+		requireInstallationPublishFixture(t, os.WriteFile(path, []byte(body), mode))
+		restore = func() { requireInstallationPublishFixture(t, os.WriteFile(path, data, mode)) }
+	}
+	switch reason {
+	case ReasonStateIO:
+		path := filepath.Join(dir, "generation.json")
+		requireInstallationPublishFixture(t, os.Chmod(path, 0644))
+		restore = func() { requireInstallationPublishFixture(t, os.Chmod(path, 0600)) }
+	case ExtractFilesystem:
+		// Keep the top-level names intact but make one component unavailable.
+		path := filepath.Join(dir, op.generation.Components[0].Directory)
+		aside := filepath.Join(root, "aside")
+		requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
+		requireInstallationPublishFixture(t, os.Rename(path, aside))
+		requireInstallationPublishFixture(t, os.WriteFile(path, nil, 0600))
+		requireInstallationPublishFixture(t, os.Chmod(dir, 0500))
+		restore = func() {
+			requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
+			requireInstallationPublishFixture(t, os.Remove(path))
+			requireInstallationPublishFixture(t, os.Rename(aside, path))
+			requireInstallationPublishFixture(t, os.Chmod(dir, 0500))
+		}
+	case ReasonUnknownClock:
+		clock.Trusted = false
+	case ReasonNotYetValid:
+		clock.Now = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	case ReasonExpired:
+		clock.Now = time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	case ReasonOwnershipOverlap:
+		r := channelTestReceipt(root, "shell")
+		requireInstallationPublishFixture(t, WriteChannelReceipt(t.Context(), root, r))
+		restore = func() {
+			r.OwnedPaths = nil
+			r.Revision++
+			requireInstallationPublishFixture(t, WriteChannelReceipt(t.Context(), root, r))
+		}
+	case ReasonReplay, ReasonRevokedKey:
+		path := filepath.Join(root, "trust", "trust-state.json")
+		data, err := os.ReadFile(path)
+		requireInstallationPublishFixture(t, err)
+		restore = func() { requireInstallationPublishFixture(t, os.WriteFile(path, data, 0600)) }
+		if reason == ReasonReplay {
+			// An earlier build saved the trust of release 3 before it settled, and
+			// was interrupted between the two.
+			_, next := stagingInput(t, op.input, 3)
+			requireInstallationPublishFixture(t, withWriterSession(t.Context(), root, func(s *writerSession) error {
+				return persistGenerationTrust(t.Context(), s, next)
+			}))
+			break
+		}
+		state, release := fixtureState(t, root)
+		defer release()
+		g := op.generation
+		rootKey, _ := verifierFixtureKey(t, "root-a")
+		_, key := verifierFixtureKey(t, "release-1")
+		v := NewVerifier(Options{Roots: g.Roots, State: state, Clock: clock, OS: g.OS, Arch: g.Arch})
+		verifierDelegate(t, v, rootKey, key, func(d *Delegation) { d.DelegationSequence, d.RevokedKeyIDs = 2, []string{key.KeyID} })
+	case ExtractEntryDigest:
+		replace(filepath.Join(dir, op.generation.Host), "evil", 0755)
+	case ReasonStateInvalid:
+		replace(filepath.Join(dir, "generation.json"), "{", 0600)
+	default:
+		t.Fatalf("no fixture for %s", reason)
+	}
+	return clock, restore
+}
+
+// settlementCauses lists reasons of the check with what a settlement answers for
+// a pending activation that would replace another generation. The first six can
+// pass. The last four stand for every other one: a changed file, a record that
+// cannot be read, and trust that has moved past the release or revoked its key.
+func settlementCauses() []struct{ cause, want Reason } {
+	return []struct{ cause, want Reason }{
+		{ReasonStateIO, ReasonActivationPendingRetry},
+		{ExtractFilesystem, ReasonActivationPendingRetry},
+		{ReasonUnknownClock, ReasonActivationPendingRetry},
+		{ReasonNotYetValid, ReasonActivationPendingRetry},
+		{ReasonExpired, ReasonActivationPendingRetry},
+		{ReasonOwnershipOverlap, ReasonActivationPendingRetry},
+		{ExtractEntryDigest, ReasonActivationPendingDiscard},
+		{ReasonStateInvalid, ReasonActivationPendingDiscard},
+		{ReasonReplay, ReasonActivationPendingDiscard},
+		{ReasonRevokedKey, ReasonActivationPendingDiscard},
+	}
+}
+
 func TestInstallationWriterRecovery(t *testing.T) {
-	for _, reason := range []Reason{ReasonStateIO, ExtractFilesystem, ReasonUnknownClock, ReasonNotYetValid, ReasonExpired, ReasonOwnershipOverlap, ExtractEntryDigest} {
-		t.Run(string(reason), func(t *testing.T) {
-			op := newWriterOperation(t, "reconcile")
+	for _, row := range settlementCauses() {
+		t.Run(string(row.cause), func(t *testing.T) {
+			op := newPendingPair(t)
 			root, name := op.input.root, op.generation.Name
-			clock := op.input.clock
-			dir := filepath.Join(root, "payload", name)
-			restore := func() {}
-			switch reason {
-			case ReasonStateIO:
-				path := filepath.Join(dir, "generation.json")
-				requireInstallationPublishFixture(t, os.Chmod(path, 0644))
-				restore = func() { requireInstallationPublishFixture(t, os.Chmod(path, 0600)) }
-			case ExtractFilesystem:
-				// Keep the top-level names intact but make one component unavailable.
-				path := filepath.Join(dir, op.generation.Components[0].Directory)
-				aside := filepath.Join(root, "aside")
-				requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
-				requireInstallationPublishFixture(t, os.Rename(path, aside))
-				requireInstallationPublishFixture(t, os.WriteFile(path, nil, 0600))
-				requireInstallationPublishFixture(t, os.Chmod(dir, 0500))
-				restore = func() {
-					requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
-					requireInstallationPublishFixture(t, os.Remove(path))
-					requireInstallationPublishFixture(t, os.Rename(aside, path))
-					requireInstallationPublishFixture(t, os.Chmod(dir, 0500))
-				}
-			case ReasonUnknownClock:
-				clock.Trusted = false
-			case ReasonNotYetValid:
-				clock.Now = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-			case ReasonExpired:
-				clock.Now = time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
-			case ReasonOwnershipOverlap:
-				r := channelTestReceipt(root, "shell")
-				requireInstallationPublishFixture(t, WriteChannelReceipt(t.Context(), root, r))
-				restore = func() {
-					r.OwnedPaths = nil
-					r.Revision++
-					requireInstallationPublishFixture(t, WriteChannelReceipt(t.Context(), root, r))
-				}
-			case ExtractEntryDigest:
-				path := filepath.Join(dir, op.generation.Host)
-				requireInstallationPublishFixture(t, os.WriteFile(path, []byte("evil"), 0755))
-			}
+			clock, restore := failActivationCheck(t, op, row.cause)
+			j := claimJournal(t, root)
 			err := withWriterSession(t.Context(), root, func(s *writerSession) error {
-				if _, _, err := checkActivation(t.Context(), s, name, clock, false); err != reason {
-					t.Fatalf("fixture gave %s, want %s", reasonOf(err), reason)
+				if _, _, err := checkActivation(t.Context(), s, name, clock, false); err != row.cause {
+					t.Fatalf("fixture gave %s, want %s", reasonOf(err), row.cause)
 				}
 				j, err := loadHandoff(root)
 				requireInstallationPublishFixture(t, err)
 				return reconcileHandoff(t.Context(), s, &j, clock)
 			})
-			requireInstallationPublishFixture(t, err)
-			j, err := loadHandoff(root)
-			requireInstallationPublishFixture(t, err)
-			if reason == ExtractEntryDigest {
-				if !funnelHandoffAt(j, name, "faulted") {
-					t.Fatal("tampered generation did not stay faulted")
-				}
-				return
+			if err != row.want {
+				t.Fatalf("settlement returned %s, want %s", reasonOf(err), row.want)
 			}
-			if !funnelHandoffAt(j, name, "staged") {
-				t.Fatalf("interrupted intent persisted as %s, want staged", j.Generations[name].State)
+			if after := claimJournal(t, root); !reflect.DeepEqual(after, j) {
+				t.Fatalf("interrupted intent persisted as %s in another journal", after.Generations[name].State)
 			}
+			// The same command again completes the intent once the cause ends.
 			restore()
 			payload, receipt, err := Activate(t.Context(), root, name, op.input.clock)
 			if err != nil || payload.Generation != name || receipt.Generation != name {
@@ -470,7 +556,7 @@ func TestInstallationWriterRecovery(t *testing.T) {
 			}
 			after, err := loadHandoff(root)
 			if err != nil || after.Revision != j.Revision+2 || after.Generations[name].State != "activated" || !reflect.DeepEqual(after.Generations[name].Receipt, &receipt) {
-				t.Fatal("activation did not publish fresh intent and receipt")
+				t.Fatal("activation did not settle the intent and refresh its receipt")
 			}
 		})
 	}
@@ -604,23 +690,66 @@ func TestInstallationWriterSeveralOperations(t *testing.T) {
 	}
 }
 
-func TestInstallationWriterStageCancellation(t *testing.T) {
-	op := newWriterOperation(t, "stage")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var steps []string
-	err := withWriterSession(ctx, op.input.root, func(s *writerSession) error {
-		s.observe = func(step string) {
-			steps = append(steps, step)
-			if step == "published trust-state.json" {
-				cancel()
-			}
-		}
-		return op.run(ctx, t, s)
-	})
-	if err != ReasonStateIO || !slices.Equal(steps, recordSteps("trust-state.json")) {
-		t.Fatal("cancelled stage entered journal work")
+// cancelledFrom is a context that is cancelled from the given look at it on.
+type cancelledFrom struct {
+	context.Context
+	looks *int
+	from  int
+}
+
+func (c cancelledFrom) Err() error {
+	if *c.looks++; *c.looks >= c.from {
+		return context.Canceled
 	}
+	return c.Context.Err()
+}
+
+func TestInstallationWriterStageCancellation(t *testing.T) {
+	// The two points before the journal is read (ruling M567 F). Nothing is
+	// written before them.
+	for from, name := range []string{"at_entry", "at_journal_work"} {
+		t.Run(name, func(t *testing.T) {
+			op := newWriterOperation(t, "stage")
+			before := installationSnapshot(t, op.input.root)
+			looks := 0
+			err := withWriterSession(t.Context(), op.input.root, func(s *writerSession) error {
+				return op.run(cancelledFrom{t.Context(), &looks, from + 1}, t, s)
+			})
+			if err != ReasonStateIO || looks != from+1 {
+				t.Fatalf("staging cancelled at look %d returned %s after %d looks", from+1, reasonOf(err), looks)
+			}
+			requireUnchangedInstallation(t, op.input.root, before)
+		})
+	}
+	// The trust write is no longer followed by such a point. The extraction finds
+	// the cancellation and removes what it made.
+	t.Run("after_trust_write", func(t *testing.T) {
+		op := newWriterOperation(t, "stage")
+		journal := claimJournal(t, op.input.root)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var steps []string
+		err := withWriterSession(ctx, op.input.root, func(s *writerSession) error {
+			s.observe = func(step string) {
+				steps = append(steps, step)
+				if step == "published trust-state.json" {
+					cancel()
+				}
+			}
+			return op.run(ctx, t, s)
+		})
+		want := append(recordSteps("trust-state.json"), "mkdir generation", "mkdir component app", "chmod component app",
+			"remove component app", "unseal generation", "remove generation")
+		if err != ExtractCancelled || !slices.Equal(steps, want) {
+			t.Fatalf("cancelled stage returned %s after %v", reasonOf(err), steps)
+		}
+		if _, err := os.Lstat(filepath.Join(op.input.root, "payload", op.generation.Name)); !os.IsNotExist(err) {
+			t.Fatal("cancelled generation survived")
+		}
+		if !reflect.DeepEqual(claimJournal(t, op.input.root), journal) {
+			t.Fatal("cancelled stage changed the journal")
+		}
+	})
 }
 
 func TestInstallationWriterExpiredState(t *testing.T) {
