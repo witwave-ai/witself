@@ -199,7 +199,8 @@ for (const pending of [false, true]) {
     ] : []));
     assert.equal(response.status, 404);
     assert.deepEqual(await response.json(), {
-      schema_version: "witself.v0", error: "unknown account",
+      schema_version: "witself.v0",
+      error: "unknown account. If its email address was not confirmed in time, it was closed: sign up again",
     });
     assert.deepEqual(calls.map(({ key }) => key), [
       `acct:${ACCOUNT}`, `archived:${ACCOUNT}`,

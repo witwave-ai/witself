@@ -5,9 +5,9 @@ import test from "node:test";
 import { DurableAccountSignup } from "../src/account-signup-runtime.mjs";
 import { validLegalState, validReconsent, validRegistration } from "../src/signup-legal.mjs";
 import {
-  SIGNUP_OBSERVATION_OBJECT, SIGNUP_OBSERVATION_KEY,
+  SIGNUP_LEGAL_OBSERVATION_KEY, SIGNUP_OBSERVATION_OBJECT, SIGNUP_OBSERVATION_KEY,
   recordSignupObservationCount, signupObservationSnapshot,
-  recordSignupObservation, runScheduledSignupObservation, signupObservationLines,
+  recordSignupObservation, runScheduledSignupLegalObservation, runScheduledSignupObservation, signupObservationLines,
 } from "../src/signup-observation.mjs";
 import { UPTIME_PROBE_RUN_KEY } from "../src/uptime-probes.mjs";
 
@@ -456,6 +456,66 @@ test("failed or hanging observation read remains HTTP 200 and cannot publish lat
     assert.equal(key, "DIRECTORY", "signup exposition may touch only DIRECTORY"); return target[key];
   } });
   assert.deepEqual((await signupObservationLines(onlyDirectory)).filter((line) => !line.startsWith("#")), ["witself_signup_metrics_up 0"]);
+});
+
+const LEGAL = { terms: { version: "2026-01-01", path: "/legal/terms" }, privacy: { version: "2026-01-01", path: "/legal/privacy" } };
+const legalUp = async (directory) => samples(await scrape(directory)).filter((line) => line.startsWith("witself_signup_legal_up"));
+
+test("the legal gauge is 1 only while the documents that signup needs can be read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const never = () => new Promise(() => {});
+  for (const [name, fetch, want, enforcement = "true"] of [
+    ["readable", async () => Response.json(LEGAL), 1],
+    ["throws as the refused redirect mode did", async () => { throw new TypeError("Invalid redirect value"); }, 0],
+    ["never answers", never, 0],
+    ["never finishes its body", async () => new Response(new ReadableStream({ pull: never })), 0],
+    ["503", async () => new Response(null, { status: 503 }), 0],
+    ["redirect", async () => Response.redirect("https://legal.internal/moved", 302), 0],
+    ["not JSON", async () => new Response("<html>"), 0],
+    ["no privacy version", async () => Response.json({ terms: LEGAL.terms }), 0],
+    ["no binding", undefined, 0],
+    ["enforcement off", () => assert.fail("signup does not need the documents then"), 1, "false"],
+  ]) {
+    // Every case starts from an earlier 1, which must not survive.
+    const directory = new Directory([[SIGNUP_LEGAL_OBSERVATION_KEY, { observed_at: new Date(Date.now()).toISOString(), up: 1 }]]);
+    const run = runScheduledSignupLegalObservation({ ...environment(directory),
+      CP_SIGNUP_LEGAL_ENFORCEMENT: enforcement, LEGAL_DOCUMENTS: fetch && { fetch } });
+    if (name.startsWith("never")) { await flush(); t.mock.timers.tick(15_000); }
+    await run;
+    assert.equal(directory.writes.length, 1, name);
+    assert.deepEqual(await legalUp(directory), [`witself_signup_legal_up ${want}`], name);
+  }
+});
+
+test("an old legal answer is never published as 1, and no answer is published as nothing", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const at = (ms, up = 1) => new Directory([[SIGNUP_LEGAL_OBSERVATION_KEY, { observed_at: new Date(NOW + ms).toISOString(), up }]]);
+  assert.deepEqual(await legalUp(new Directory()), []);
+  assert.deepEqual(await legalUp(at(-15 * 60_000)), ["witself_signup_legal_up 1"]);
+  assert.deepEqual(await legalUp(at(-15 * 60_000 - 1)), ["witself_signup_legal_up 0"]);
+  assert.deepEqual(await legalUp(at(60_001)), ["witself_signup_legal_up 0"]);
+  assert.deepEqual(await legalUp(at(-24 * 60 * 60_000, 0)), ["witself_signup_legal_up 0"]);
+  assert.deepEqual(await legalUp(new Directory([[SIGNUP_LEGAL_OBSERVATION_KEY, { up: 1 }]])), ["witself_signup_legal_up 0"]);
+});
+
+test("the maintenance tick publishes the counts while the legal service hangs, then the legal 0", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  const directory = new Directory();
+  const waits = [];
+  let asked = 0;
+  await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: NOW }, {
+    ...environment(directory), CP_SIGNUP_LEGAL_ENFORCEMENT: "true",
+    LEGAL_DOCUMENTS: { fetch: () => { asked += 1; return new Promise(() => {}); } },
+  }, { waitUntil: (promise) => waits.push(promise) });
+  for (let i = 0; i < 20 && !asked; i++) await flush();
+  assert.equal(asked, 1);
+  assert.equal(directory.observation().observed_at, new Date(NOW).toISOString());
+  const body = await scrape(directory);
+  assert.match(body, /^witself_signup_metrics_up 1$/m);
+  assert.doesNotMatch(body, /witself_signup_legal_up/);
+  t.mock.timers.tick(15_000);
+  await Promise.allSettled(waits);
+  assert.deepEqual(await legalUp(directory), ["witself_signup_legal_up 0"]);
 });
 
 // signup_closed joins the denial family after turnstile_unavailable, but only

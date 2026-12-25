@@ -452,7 +452,8 @@ running it may move live or archived accounts.
 Reaper enablement requires finite `--ttl-minutes` of at least `1`, accepts
 fractional minutes such as `1.5`, and prints a stderr reminder that cells must
 serve `:reap` first. Reads and output preserve fractional values. The reaper
-closes accounts that never activated within that window. Placement strategy is `weighted` or
+closes accounts that never activated within that window, which
+[begins with the first verification email](witself-admin.md#settings). Placement strategy is `weighted` or
 `pinned`; pinned placement requires a valid `--pinned-cell` name. Invalid
 arguments and missing `--yes` fail before any request. These verbs expose no
 `--force` or direct restore, rebalance, purge, or evacuation commands.
@@ -1211,7 +1212,7 @@ Flags:
 | `--invite CODE` | Optional invite code; the server decides whether one is required. |
 | `--out FILE` | Also write the operator token to this file. |
 | `--challenge TOKEN` | Turnstile token copied from the signup challenge page after a challenge-required response. |
-| `--accept-terms` | Record acceptance of the current Terms of Service and Privacy Policy versions with the signup. |
+| `--accept-terms` | Record acceptance of the current Terms of Service and Privacy Policy versions with the signup. Required without `--invite`. |
 
 Target flags (not implemented):
 
@@ -1232,7 +1233,9 @@ Target flags (not implemented):
 
 The CLI permits `--invite` to be omitted and sends an empty invite for the
 server to evaluate. An invite-less open signup requires `--accept-terms` and a
-challenge token. The first attempt may omit `--challenge` to receive the public
+challenge token. Without `--accept-terms`, create exits 2 before it saves or
+sends anything; it names both documents and prints the complete command to
+run. The first attempt may omit `--challenge` to receive the public
 challenge URL; after completing it, retry the exact command with
 `--challenge TOKEN`. A deployment whose open-signup gate or required abuse
 controls are not active refuses the request.
@@ -1243,12 +1246,34 @@ re-run the exact command with `--challenge <token>`. The challenge token is not
 part of the durable account-create request fingerprint, so the retry resumes
 the same `provision_id`; the CLI omits it from the JSON request when empty.
 
-`--accept-terms` sends the CLI's compiled-in current legal versions as
-`consent_terms_version`/`consent_privacy_version` (live consent capture).
-Unlike the challenge token, recorded consent IS part of the durable
-account-create request fingerprint, so a resumed signup must be re-run with
-the same flag; omitting the flag keeps the request byte-identical to older
-CLIs and records nothing.
+`--accept-terms` reads the current versions from the selected endpoint's
+`/legal/versions.json`, prints them with links to both documents, and sends
+them as `consent_terms_version`/`consent_privacy_version`. Unlike the
+challenge token, recorded consent IS part of the durable account-create
+request fingerprint. It is saved with the sign-up record, so a retry of the
+same command replays the accepted versions with or without the flag. If the
+service refused those versions because the documents changed, repeat the
+command with `--accept-terms` to accept the current ones. An invite signup
+without the flag records nothing.
+
+Older CLIs saved an invite-less signup without consent, which the server
+always refuses. Run the same command with `--accept-terms` to replace that
+record by a new request with its own `provision_id`. This restart never
+replaces a record that has consent or an account, or one that belongs to a
+different request. An account may already exist for a different request; create then asks
+you to repeat that command or choose another `--name`. If the record already
+holds an account, create names it and asks you to repeat the original command,
+with its invite if it had one, to finish it.
+
+Create takes no arguments besides its flags. An unexpected word, such as the
+second word of a display name without quotes, makes it exit 2 before it saves
+or sends anything, because the flags after that word would be ignored.
+
+A saved signup can be finished hours later: the time to verify the email
+address begins with the verification email, not with the first attempt. If
+that time has passed and the account was closed, create says so. The same
+command cannot finish that signup any more; use another `--name` to start
+again.
 
 If the settings lock is unavailable, create keeps the sign-up record and
 leaves the binding and owner file untouched. Run the same
@@ -4706,7 +4731,19 @@ hooks never launch inference or another curator, and automatic delivery does not
 guarantee that the model follows the managed rule.
 
 Install also writes the managed fact-versus-native-memory routing policy for
-the selected runtime. Cursor uses
+the selected runtime. Cursor is now the Grok Build desktop app:
+`witself install cursor` covers the desktop app's files and the older Cursor
+CLI, and `witself install grok` covers the Grok Build terminal.
+`witself install cursor` needs the Cursor CLI installed, even when only the
+desktop app is used. Before each
+`mcp enable` or `mcp disable`, Witself checks that the command is the Cursor CLI,
+because the Grok installer can create a `cursor-agent` command that runs Grok.
+When only that command exists, Cursor is reported as not found with that reason
+(the `witself integrations` table leaves the reason out when Grok Build is
+connected and Cursor is not), and `witself install all` reports an already
+installed Cursor integration as failed; `witself install cursor --routing-only`
+still refreshes its rule.
+Cursor uses
 `~/.cursor/rules/witself-memory-routing.mdc` with `alwaysApply: true`
 frontmatter and dotted Witself MCP tool names. The rule is discovered for
 workspaces beneath the user's home through Cursor's ancestor rule search.
@@ -4748,7 +4785,9 @@ prompts for administrator access only for that system policy write. Codex uses
 user-scoped hooks because administrator-managed hook installation is not yet
 supported there. Native Windows Claude Code and Grok Build install core MCP and
 managed routing without transcript hooks because their current hook command
-fields use a POSIX execution contract. Native Windows Cursor is WSL-only. On
+fields use a POSIX execution contract. Native Windows Cursor is WSL-only: the
+vendor now ships a native Windows installer, but Witself has not been tested
+with it. On
 macOS and Linux, Grok Build and Cursor use their global user hook locations.
 Existing configuration is preserved, Witself handlers are idempotent, and
 unrelated hooks are not disabled. On macOS and Linux, pass `--user-hooks` to
@@ -4818,6 +4857,13 @@ the exact recorded MCP binding and managed block. If the MCP binding changed,
 uninstall fails closed and restores the routing block instead of deleting
 user-owned state. This ownership fence is part of the preview contract, not a
 claim of native OpenClaw plugin support.
+
+Cursor uninstall works when the recorded `cursor-agent` no longer exists, can no
+longer run, or now runs Grok Build. A record from an older Witself that did not
+save the path of the Cursor CLI still needs that CLI. Uninstall removes the
+Witself MCP entry, hooks, rule, and permission from Cursor's files under the
+same ownership checks and skips only the `mcp disable` command. It stops when the
+Witself entry in `~/.cursor/mcp.json` was changed or deleted.
 
 Antigravity uninstall never requires the runtime CLI. For a current binding it
 removes only the exact managed server entry from the shared MCP file, preserving

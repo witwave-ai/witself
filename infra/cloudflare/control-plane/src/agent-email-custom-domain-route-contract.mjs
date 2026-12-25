@@ -168,7 +168,7 @@ export function validateRealmEmailAliasClaimProof(
   const normalized = buildRealmEmailAliasClaimProof(value);
   if (normalized.account_id !== accountID ||
       normalized.realm_label !== realmLabel ||
-      JSON.stringify(normalized) !== JSON.stringify(value)) {
+      !sameFlatObject(normalized, value)) {
     throw new TypeError("realm-alias claim proof is inconsistent");
   }
   return normalized;

@@ -1,6 +1,4 @@
 import {
-  DISPATCH_SCHEMA,
-  RECEIPT_PROOF_SCHEMA,
   RECEIPT_REPLAY_AUDIENCE,
   RESPONSE_SCHEMA,
   sha256Hex,
@@ -8,6 +6,7 @@ import {
   verifyDispatchHeaders,
 } from "./signature.mjs";
 import {
+  MAX_BODY_BYTES,
   OutboundReceipt,
   ProviderRoute,
   durableObjectReceiptReplay,
@@ -16,13 +15,6 @@ import {
   validateDispatch,
 } from "./dispatch.mjs";
 import { consumeProviderEvents } from "./events.mjs";
-
-// A valid text field may contain 256 KiB of single-byte control characters.
-// JSON encodes each of those as a six-byte \u00xx escape, so the signed
-// envelope needs substantially more room than the decoded text contract.
-// Validation below still enforces the independent 256 KiB text limit.
-export const MAX_BODY_BYTES = 2 * 1024 * 1024;
-export const FRONTDOOR_LIMIT_PER_MINUTE = 1000;
 
 const FRONTDOOR_KEY_PREFIX = "witself-agent-email-send.frontdoor.v1";
 
@@ -122,6 +114,8 @@ export function failure(
   );
 }
 
+// The entry module exports only functions and classes: workerd refuses to start
+// a Worker that exports a plain value.
 export { OutboundReceipt, ProviderRoute };
 
 async function readBoundedBody(request) {
@@ -280,5 +274,3 @@ export default {
     await consumeProviderEvents(batch, env);
   },
 };
-
-export { DISPATCH_SCHEMA, RECEIPT_PROOF_SCHEMA, RECEIPT_REPLAY_AUDIENCE };

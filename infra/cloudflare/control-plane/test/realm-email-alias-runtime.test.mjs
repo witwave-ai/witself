@@ -112,7 +112,8 @@ class Storage {
     this.listCalls.push({ prefix, limit, reverse, startAfter, end });
     let entries = [...this.values]
       .filter(([key]) => key.startsWith(prefix))
-      .sort(([left], [right]) => left.localeCompare(right));
+      // The platform lists keys in byte order.
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
     if (startAfter) entries = entries.filter(([key]) => key > startAfter);
     if (end) entries = entries.filter(([key]) => key < end);
     if (reverse) entries.reverse();
@@ -1241,6 +1242,65 @@ test("journal maintenance serializes external work and freezes due-work alarms",
   assert.equal(fixture.emailDirectory.putCount, putsBeforeAlarm);
 });
 
+test("abandoning a checkpoint is one journaled change and wakes the due work", async () => {
+  const bucket = new JournalBucket();
+  const fixture = registry({ journalBucket: bucket, journalEnabled: false });
+  await requestAlias(fixture.runtime, "abandon-one");
+  const maintain = (verb, key) => call(fixture.runtime, `/journal/${verb}`, {
+    actor: ADMIN,
+    reason: "exercise an abandoned checkpoint",
+    idempotency_key: key,
+  });
+  let bootstrap;
+  do bootstrap = await maintain("bootstrap", "bootstrap"); while (!bootstrap.body.complete);
+  assert.equal((await maintain("checkpoint", "checkpoint")).body.frozen, true);
+
+  // R2 is down: nothing is ended, and nothing of it shows.
+  bucket.failPuts = 1;
+  const failed = await maintain("abandon", "let-go");
+  assert.equal(failed.response.status, 503);
+  assert.ok(await fixture.storage.get(REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY));
+  const audited = async () => [...(await fixture.storage.list({ prefix: "audit:" })).values()]
+    .filter(({ action }) => action === "authority_journal.maintenance_abandoned").length;
+  assert.equal(await audited(), 0);
+
+  let alarm = null;
+  fixture.storage.setAlarm = async (at) => { alarm = at; };
+  await fixture.storage.put(`grace:${"0".repeat(15)}1:abandon-one`, "abandon-one");
+  const abandoned = await maintain("abandon", "let-go");
+  assert.equal(abandoned.response.status, 200);
+  assert.equal(abandoned.body.phase, "abandoned");
+  assert.equal(
+    await fixture.storage.get(REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY),
+    undefined,
+  );
+  assert.equal(await audited(), 1);
+  assert.equal(alarm, 1);
+  assert.equal(
+    (await fixture.storage.get("realm-email-alias-journal-meta")).sequence,
+    bucket.values.size,
+  );
+  assert.equal((await requestAlias(fixture.runtime, "abandon-two")).response.status, 202);
+});
+
+test("a first bootstrap can be abandoned when the journal is already required", async () => {
+  const fixture = registry({ journalBucket: new JournalBucket(), journalEnabled: false });
+  await requestAlias(fixture.runtime, "abandon-required");
+  fixture.env.CP_REALM_EMAIL_ALIAS_AUTHORITY_JOURNAL_ENABLED = "true";
+  const maintain = (verb, key) => call(fixture.runtime, `/journal/${verb}`, {
+    actor: ADMIN,
+    reason: "exercise an abandoned bootstrap",
+    idempotency_key: key,
+  });
+  assert.equal((await maintain("bootstrap", "bootstrap")).body.frozen, true);
+  assert.equal((await maintain("abandon", "let-go")).body.phase, "abandoned");
+  // The registry is open again only for a bootstrap, or without the switch.
+  const refused = await requestAlias(fixture.runtime, "abandon-later");
+  assert.equal(refused.body.code, "realm_email_alias_journal_bootstrap_required");
+  fixture.env.CP_REALM_EMAIL_ALIAS_AUTHORITY_JOURNAL_ENABLED = "false";
+  assert.equal((await requestAlias(fixture.runtime, "abandon-later")).response.status, 202);
+});
+
 test("recovery journal lane admits only one concurrent request for an action fence", async () => {
   const bucket = new JournalBucket();
   const source = registry({ journalBucket: bucket, journalEnabled: false });
@@ -1817,7 +1877,12 @@ test("subscription serializes its close-fence check and marker commit with realm
   assert.equal(close.response.status, 202);
   assert.equal(close.body.phase, "custom_domain_converging");
   assert.deepEqual(domainCalls, ["/route/alias-convergence/enqueue"]);
-  assert.equal(fixture.fetchCallCount(), cellCallsBeforeClose);
+  // The cell is asked whether the realm exists, and is not changed.
+  assert.deepEqual(
+    fixture.fetchOrigins.slice(cellCallsBeforeClose)
+      .map(({ method, pathname }) => `${method} ${pathname}`),
+    [`GET /v1/accounts/${ACCOUNT}:email-realm-route`],
+  );
 });
 
 test("plan and realm-close fences wait for first subscribed custom-domain sync", async () => {
@@ -1892,7 +1957,12 @@ test("plan and realm-close fences wait for first subscribed custom-domain sync",
   });
   assert.equal(closing.response.status, 202);
   assert.equal(closing.body.phase, "custom_domain_converging");
-  assert.equal(fixture.fetchCallCount(), cellCallsBeforeClose);
+  // The cell is asked whether the realm exists, and is not changed.
+  assert.deepEqual(
+    fixture.fetchOrigins.slice(cellCallsBeforeClose)
+      .map(({ method, pathname }) => `${method} ${pathname}`),
+    [`GET /v1/accounts/${ACCOUNT}:email-realm-route`],
+  );
   assert.equal(
     await fixture.storage.get(`realm-close-fence:${ACCOUNT}:${REALM}`),
     undefined,

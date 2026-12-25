@@ -69,6 +69,13 @@ explicitly requested. See the
 [narrative-memory design](docs/narrative-memory-and-curation.md).
 Codex and Claude Code have passed Witself's live runtime acceptance; Grok Build, Cursor and DeepSeek Harness are previews until their acceptance legs run (see [live runtime acceptance](docs/memory-runtime-acceptance.md)).
 
+Cursor is now the Grok Build desktop app. `witself install cursor` covers the
+desktop app's files under `~/.cursor` and the older Cursor CLI;
+`witself install grok` covers the Grok Build terminal under `~/.grok`. They stay
+two integrations because each keeps its own configuration. `witself install cursor`
+needs the [Cursor CLI](https://cursor.com/install) installed, even when you use only
+the desktop app.
+
 - Codex: `$CODEX_HOME/AGENTS.md` (normally `~/.codex/AGENTS.md`)
 - Claude Code: `$CLAUDE_CONFIG_DIR/rules/witself-memory-routing.md` (normally
   `~/.claude/rules/witself-memory-routing.md`)
@@ -140,8 +147,9 @@ administrator-managed hook default, which may request access; add
 Windows Codex currently uses user-scoped hooks because Witself does not install
 administrator-managed hook policy there. Native Windows Claude Code and Grok
 Build install MCP and routing without transcript hooks. Native Windows Cursor is
-not selected: install both Witself and Cursor inside the same WSL distribution,
-where that integration is treated as Linux. A Linux Witself process also refuses
+not selected: Witself has not been tested with the native Windows version of the
+Cursor CLI or desktop app. Install both Witself and the Cursor CLI inside the same
+WSL distribution, where that integration is treated as Linux. A Linux Witself process also refuses
 a selected Windows `.exe` provider CLI so a mixed WSL/Windows binding cannot be
 created accidentally.
 
@@ -322,6 +330,20 @@ or MCPs for a vendor, explicitly set `hooks = false` and/or `mcps = false`
 under `[compat.claude]` or `[compat.cursor]` in `$GROK_HOME/config.toml`; those
 switches also disable unrelated compatibility entries from that vendor.
 
+Grok also loads always-applied Cursor rules. When it loads Witself's Cursor rule,
+`witself install grok` prints a warning. The current rule tells Grok to follow the Witself
+section of its own `AGENTS.md` instead, so nothing needs to change. A rule from an
+older Witself does not; the warning then says so, and
+`witself install cursor --routing-only` refreshes it. To stop Grok from loading
+the rule, set `rules = false` under `[compat.cursor]`; that switch affects all
+Cursor rules.
+
+The Grok Build installer can create a `cursor-agent` command that runs Grok.
+Witself recognizes it and never uses that command to change Cursor's MCP approval.
+Without another `cursor-agent`, Witself reports Cursor as not found, and
+`witself install all` reports an already installed Cursor integration as failed,
+because it cannot refresh it.
+
 Facts also support guarded permanent deletion. Preview with
 `witself fact delete --subject SUBJECT --dry-run PREDICATE`, then apply with
 `--yes`. Apply binds both the previewed assertion and candidate-set revision;
@@ -358,7 +380,12 @@ witself uninstall all --json
 Bulk uninstall selects runtimes by installed Witself state, not by whether their
 provider executable is still detected. It uses the same sequential,
 continue-and-summarize behavior as bulk install, so one failure does not undo
-successful removals from other runtimes.
+successful removals from other runtimes. Cursor can be uninstalled after its CLI
+is gone or stops working: Witself removes its own entries from Cursor's files and
+skips the CLI's approval command. There are two exceptions. An integration that an
+older Witself installed without saving the path of the Cursor CLI needs that CLI.
+And uninstall stops when Witself's entry in `~/.cursor/mcp.json` was changed or
+deleted, so run `witself uninstall cursor` before you delete `~/.cursor`.
 
 `messages` captures visible conversation and lifecycle events, `trace` adds
 exposed tool, failure, permission, and subagent activity, and `raw` also retains

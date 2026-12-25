@@ -24,6 +24,7 @@ const (
 	largeOutputEnv       = "WITSELF_FAKE_GENERIC_LARGE_OUTPUT_BYTES"
 	cwdArtifactEnv       = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
 	emptyListEnv         = "WITSELF_FAKE_GENERIC_EMPTY_MCP_LIST"
+	cursorIsGrokEnv      = "WITSELF_FAKE_CURSOR_AGENT_IS_GROK"
 	codexNormalizeMCPEnv = "WITSELF_FAKE_CODEX_NORMALIZE_MCP_DEFAULTS"
 	legacyStateEnv       = "FAKE_MCP_STATE"
 	legacyFailAdd        = "FAKE_FAIL_ADD_AGENT"
@@ -78,12 +79,15 @@ func run(args []string) error {
 		_, _ = fmt.Fprint(os.Stdout, strings.Repeat("x", size))
 		return nil
 	}
+	if os.Getenv(cursorIsGrokEnv) == "1" {
+		return runGrokAsCursorAgent(args)
+	}
 	if len(args) == 1 && args[0] == "--version" {
 		fmt.Println("generic-provider 1.0.0")
 		return nil
 	}
 	if len(args) == 2 && args[0] == "mcp" && args[1] == "--help" {
-		fmt.Println("Manage MCP servers")
+		fmt.Println("Usage: agent mcp [options] [command]\n\nManage MCP servers")
 		return nil
 	}
 	if len(args) >= 3 && args[0] == "mcp" && (args[1] == "add" || args[1] == "add-json") && args[2] == "--help" {
@@ -183,6 +187,32 @@ func run(args []string) error {
 		return json.NewEncoder(os.Stdout).Encode([]binding{current})
 	}
 	return nil
+}
+
+// runGrokAsCursorAgent answers like the cursor-agent command that the Grok
+// 2.0.25 installer creates. Enable and disable change Grok's own registration.
+func runGrokAsCursorAgent(args []string) error {
+	switch command := strings.Join(args, " "); command {
+	case "--version":
+		fmt.Println("grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]")
+		return nil
+	case "mcp --help":
+		fmt.Println("Manage MCP server configurations\n\nUsage: grok mcp [OPTIONS] <COMMAND>")
+		return nil
+	case "mcp enable witself", "mcp disable witself":
+		path := filepath.Join(os.Getenv("HOME"), ".grok", "config.toml")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		from, to := "enabled = true", "enabled = false"
+		if args[1] == "enable" {
+			from, to = to, from
+		}
+		return os.WriteFile(path, []byte(strings.ReplaceAll(string(raw), from, to)), 0o600)
+	default:
+		return fmt.Errorf("unrecognized grok command %q", command)
+	}
 }
 
 func shouldFailLegacyAdd(args []string) bool {

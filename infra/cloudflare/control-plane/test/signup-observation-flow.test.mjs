@@ -10,6 +10,7 @@ import {
 } from "../src/signup-observation.mjs";
 import { signupIPScope, utcDayBucket } from "../src/signup-counters.mjs";
 import { UPTIME_PROBE_RUN_KEY } from "../src/uptime-probes.mjs";
+import { limitKeyWrites } from "./fixtures/kv-write-limit.mjs";
 
 register(new URL("./fixtures/cloudflare-containers-loader.mjs", import.meta.url));
 const { AccountSignup, default: worker } = await import("../src/index.js");
@@ -70,22 +71,22 @@ class Storage {
 class Directory {
   constructor() {
     this.values = new Map();
+    this.expires = new Map();
     this.pendingPuts = 0;
-    this.failSecondPendingPut = false;
+    this.failCooldownPut = false;
   }
   async get(key, options) {
     const value = this.values.get(key);
-    if (value === undefined) return null;
+    if (value === undefined || Date.now() >= this.expires.get(key)) return null;
     return options?.type === "json" ? JSON.parse(value) : value;
   }
-  async put(key, value) {
-    if (key.startsWith("pending:")) {
-      this.pendingPuts++;
-      if (this.failSecondPendingPut && this.pendingPuts === 2) {
-        throw new Error(`provider-private ${EMAIL} ${SOURCE_IP}`);
-      }
+  async put(key, value, options) {
+    if (key.startsWith("pending:")) this.pendingPuts++;
+    if (this.failCooldownPut && key.startsWith("verify-cooldown:")) {
+      throw new Error(`provider-private ${EMAIL} ${SOURCE_IP}`);
     }
     this.values.set(key, value);
+    this.expires.set(key, Date.now() + (options?.expirationTtl ?? Infinity) * 1000);
   }
   async delete(key) { this.values.delete(key); }
   async list({ prefix = "" } = {}) {
@@ -135,6 +136,7 @@ class SignupNamespace {
 
 function fixture(t, mode = "real") {
   const directory = new Directory();
+  directory.nextSecond = limitKeyWrites(directory);
   const logs = [];
   t.mock.method(console, "log", (...args) => logs.push(args.join(" ")));
   const env = {
@@ -144,7 +146,10 @@ function fixture(t, mode = "real") {
     CP_SIGNUP_TURNSTILE_SECRET_KEY: "synthetic-test-key",
     CP_SIGNUP_DAILY_LIMIT_PER_IP: "10",
     CP_SIGNUP_DAILY_LIMIT_GLOBAL: "500",
-    EMAIL: { async send() { if (f.emailFails) throw new Error(`provider-private ${EMAIL}`); } },
+    EMAIL: { async send({ text }) {
+      if (f.emailFails) throw new Error(`provider-private ${EMAIL}`);
+      f.emails.push(text);
+    } },
     CELL_COORDINATOR: {
       idFromName: (name) => ({ name }),
       get: () => ({ fetch: async (request) => {
@@ -157,8 +162,8 @@ function fixture(t, mode = "real") {
   env.ACCOUNT_SIGNUP = namespace;
   const f = {
     env, namespace, directory, logs,
-    turnstile: "valid", cellFails: false, emailFails: false, activation: true,
-    cellReceipts: new Set(), responses: [],
+    turnstile: "valid", cellFails: false, emailFails: false, activation: true, closed: false,
+    cellReceipts: new Set(), responses: [], emails: [],
   };
   f.seedCell = () => directory.seed("cell:cell-a", {
     endpoint: CELL_ENDPOINT, provision_token: "synthetic-cell-key", registration_id: "registration-a",
@@ -179,6 +184,7 @@ function fixture(t, mode = "real") {
     if (url.pathname === "/v1/version") return Response.json({ account_provision_protocol: 1 });
     if (url.pathname === "/v1/accounts:provision-exact") {
       if (f.cellFails) return Response.json({ error: "injected cell failure" }, { status: 503 });
+      if (f.closed) return Response.json({ error: "provision request is no longer safely replayable" }, { status: 409 });
       const body = JSON.parse(init.body);
       const replayed = f.cellReceipts.has(body.provision_id);
       f.cellReceipts.add(body.provision_id);
@@ -193,6 +199,13 @@ function fixture(t, mode = "real") {
       }, { status: 201 });
     }
     if (url.pathname.endsWith(":events")) return Response.json({ ok: true });
+    if (url.pathname.endsWith(":reap")) {
+      f.closed = true;
+      return Response.json({ account_id: "acct_observation", status: "closed", reaped: true });
+    }
+    if (url.pathname.endsWith(":contact")) return Response.json({
+      account_id: "acct_observation", email: EMAIL, status: f.closed ? "closed" : "pending",
+    });
     if (url.pathname.endsWith(":activate")) return Response.json({
       status: "active", account_id: "acct_observation",
       ...(f.activation === undefined ? {} : { activated: f.activation }),
@@ -219,6 +232,7 @@ async function responseWithinBudget(promise, milliseconds) {
 
 async function request(f, path, expectedStatus, init = {}) {
   resetContainerCalls();
+  f.directory.nextSecond();
   const response = await responseWithinBudget(worker.fetch(
     new Request(`${ORIGIN}${path}`, init), f.env, { waitUntil() {} },
   ), f.namespace.mode === "hang" ? 2000 : 10_000);
@@ -329,13 +343,13 @@ const cases = [
     },
   },
   {
-    name: "successful email followed by a pending-record failure is still sent and logs no provider detail",
+    name: "successful email followed by a cooldown-record failure is still sent and logs no provider detail",
     counts: { started: 1, provisioned: 1, email_signup_sent: 1 },
     async exercise(f) {
-      f.directory.failSecondPendingPut = true;
+      f.directory.failCooldownPut = true;
       const response = await signup(f);
       assert.equal(JSON.parse(response.body).verification_email_sent, true);
-      assert.equal(f.directory.pendingPuts, 2);
+      assert.equal(f.directory.pendingPuts, 1);
       assert.deepEqual(f.logs, [
         "signup: verification email step failed for acct_observation (reason=email_send_or_record_error)",
       ]);
@@ -469,4 +483,77 @@ test("closed new hosted signups count signup_closed once per refusal and export 
   assert.equal(counterLines.length, 13);
   assert.ok(counterLines.includes('witself_signup_denials_total{reason="signup_closed"} 2'));
   assert.ok(counterLines.includes(`${COUNTER_SAMPLES.started} 0`), "a closed refusal is not a started signup");
+});
+
+test("signup's own email starts the resend cooldown without a second write to the pending record", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = fixture(t);
+  const resend = (status) => request(f, "/v1/accounts/acct_observation:resend-verification", status, {
+    method: "POST", headers: { Authorization: "Bearer operator-token" },
+  });
+  assert.equal(JSON.parse((await signup(f)).body).verification_email_sent, true);
+  assert.deepEqual(f.logs, [], "no write was refused");
+  t.mock.timers.tick(119_999);
+  assert.match((await resend(429)).body, /a verification email was just sent/);
+  t.mock.timers.tick(1);
+  assert.equal(JSON.parse((await resend(200)).body).verification_email_sent, true);
+  assert.equal(JSON.parse(f.directory.values.get("pending:acct_observation")).emails_sent, 2);
+  assert.match((await resend(429)).body, /a verification email was just sent/);
+});
+
+test("a signup whose email failed can ask for another one at once", async (t) => {
+  const f = fixture(t);
+  f.emailFails = true;
+  assert.equal(JSON.parse((await signup(f)).body).verification_email_sent, false);
+  f.emailFails = false;
+  await request(f, "/v1/accounts/acct_observation:resend-verification", 200, {
+    method: "POST", headers: { Authorization: "Bearer operator-token" },
+  });
+});
+
+test("a sign-up finished hours after it began has the whole window to confirm, and then says how to start again", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-25T05:23:00.000Z") });
+  const minutes = (count) => t.mock.timers.tick(count * 60_000);
+  const f = fixture(t);
+  f.directory.seed("config:reaper", { enabled: true, ttl_minutes: 60 });
+  const maintenance = async () => {
+    f.directory.nextSecond();
+    const waits = [];
+    await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() }, f.env, {
+      waitUntil: (promise) => waits.push(promise),
+    });
+    await Promise.all(waits);
+    return ["pending:acct_observation", "acct:acct_observation"].map((key) => f.directory.values.has(key));
+  };
+
+  f.directory.values.delete("cell:cell-a");
+  await signup(f, 503);
+  minutes(504);
+  f.seedCell();
+  assert.equal(JSON.parse((await signup(f)).body).verification_email_sent, true);
+  assert.match(f.emails[0], /Unverified accounts are closed automatically after 60 minutes\./);
+  assert.deepEqual(await maintenance(), [true, true]);
+
+  // A resent email names what is left, and leaves it at that.
+  minutes(20);
+  assert.deepEqual(await maintenance(), [true, true]);
+  f.directory.seed(UPTIME_PROBE_RUN_KEY, {
+    scheduler: { last_run_at: new Date().toISOString(), duration_ms: 1, target_count: 0, directory_ok: true },
+    targets: [],
+  });
+  const metrics = await request(f, "/metrics/probes", 200);
+  assert.match(metrics.body, /^witself_signup_pending_oldest_age_seconds 1200$/m);
+  await request(f, "/v1/accounts/acct_observation:resend-verification", 200, {
+    method: "POST", headers: { Authorization: "Bearer operator-token" },
+  });
+  assert.match(f.emails[1], /window still applies: about 40 minutes remain/);
+  minutes(40);
+  assert.deepEqual(await maintenance(), [true, true]);
+  minutes(1);
+  assert.deepEqual(await maintenance(), [false, false]);
+
+  const error = async (response) => JSON.parse((await response).body).error;
+  assert.match(await error(signup(f, 409)), /^the account of this sign-up is closed: .* repeat the command with --name /);
+  assert.match(await error(request(f, "/v1/directory/acct_observation", 404)), /^unknown account\. .* closed: sign up again$/);
+  assert.equal(f.emails.length, 2);
 });

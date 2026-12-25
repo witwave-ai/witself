@@ -48,9 +48,14 @@ The current boundary is:
 | Antigravity | Native | Native | Native | None |
 | GitHub Copilot CLI | Native | Native | Native | None |
 
-Cursor's published Windows CLI path is treated as WSL, not as native Windows.
-Witself and Cursor must be installed inside the same WSL distribution. A Linux
-Witself process refuses a selected Windows PE provider executable so Windows
+The Cursor row covers the files of the Grok Build desktop app, which Cursor is
+now called, and the older Cursor CLI. `witself install cursor` needs that CLI,
+except with `--routing-only`. The Grok Build row covers the Grok Build terminal.
+
+The vendor now ships a native Windows installer for Cursor, but Witself has not
+been tested with it, so the supported Windows path stays WSL.
+Witself and the Cursor CLI must be installed inside the same WSL distribution.
+A Linux Witself process refuses a selected Windows PE provider executable so Windows
 interop cannot silently split the Witself and provider configuration
 namespaces. Native Windows Claude Code and Grok Build still receive the exact
 MCP binding and managed routing; Witself omits their hooks until their hook
@@ -140,8 +145,8 @@ structured `claude mcp add-json --scope user` surface, avoiding the variadic
 
 The same native matrix executes installed-artifact lifecycle contracts for
 Claude Code, Grok Build, Cursor, OpenClaw, Antigravity, and GitHub Copilot.
-Cursor skips native Windows because its supported Windows contract is WSL-as-
-Linux. These cells prove the Witself command, provider adapter, exact owned
+Cursor skips native Windows because Witself supports it there only through
+WSL as Linux. These cells prove the Witself command, provider adapter, exact owned
 configuration, recovery journal, and uninstall path as one credential-free
 chain. They use deterministic fake provider CLIs or isolated config surfaces;
 only the Codex cell currently crosses the additional MCP stdio initialization

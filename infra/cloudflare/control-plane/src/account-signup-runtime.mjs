@@ -726,8 +726,19 @@ export class DurableAccountSignup {
       state = await this.admitLegal(state, signal);
     }
 
+    const openConsentError = openSignup && !legalState
+      ? consentVersionError(
+          request.consent_terms_version,
+          request.consent_privacy_version,
+        ) ?? (request.consent_terms_version === ""
+          ? "consent_terms_version and consent_privacy_version are required for open signup"
+          : null)
+      : null;
     let turnstileVerified = state?.turnstile_verified === true;
     if (!state) {
+      // Before the challenge token is verified: a token works once, and the
+      // person must be able to send it again with the consent added.
+      if (openConsentError !== null) fail(openConsentError, 400);
       if (turnstileEnabled(this.env)) {
         const verdict = await this.verifyTurnstile({
           secretKey: this.env.CP_SIGNUP_TURNSTILE_SECRET_KEY,
@@ -826,19 +837,10 @@ export class DurableAccountSignup {
         }
       }
 
-      if (openSignup) {
-        const consentError = consentVersionError(
-          request.consent_terms_version,
-          request.consent_privacy_version,
-        ) ?? (request.consent_terms_version === ""
-          ? "consent_terms_version and consent_privacy_version are required for open signup"
-          : null);
-        if (consentError !== null) {
-          if (state?.phase === "abuse_preflight") {
-            await this.storage.delete(STATE_KEY);
-          }
-          fail(consentError, 400);
-        }
+      // Only a preflight saved before the check above existed gets here.
+      if (openConsentError !== null) {
+        await this.storage.delete(STATE_KEY);
+        fail(openConsentError, 400);
       }
 
       if (this.env.CP_SIGNUP_LEGAL_ENFORCEMENT === "true" && request.consent_terms_version !== "") {
@@ -915,7 +917,7 @@ export class DurableAccountSignup {
     }
 
     const provisionAttempt = !phaseAtLeast(state, "completed");
-    let cell, cellReceipt, account, pendingKey, pending;
+    let cell, cellReceipt, account;
     try {
       if (!phaseAtLeast(state, "cell_selected")) {
         if (typeof this.placeAccount !== "function") {
@@ -1013,16 +1015,12 @@ export class DurableAccountSignup {
         state = await this.advance(state, "target_attached");
       }
 
-      pendingKey = `pending:${state.account.account_id}`;
-      pending = {
-        cell: state.cell.name,
-        created_at: state.created_at,
-        route_epoch: 0,
-        provision_id: state.provision_id,
-      };
       if (!phaseAtLeast(state, "pending_projected")) {
-        await this.env.DIRECTORY.put(pendingKey, JSON.stringify(pending));
-        state = await this.advance(state, "pending_projected");
+        const startedAt = this.now().toISOString();
+        await this.projectPending(state, startedAt);
+        state = await this.advance(state, "pending_projected", {
+          window_started_at: startedAt,
+        });
       }
 
       const routeKey = `acct:${state.account.account_id}`;
@@ -1083,11 +1081,24 @@ export class DurableAccountSignup {
     }
 
     if (!state.email_attempted) {
+      // The window to confirm the address begins with this email. The pending
+      // entry already says so if it was written a moment ago, and KV refuses a
+      // second write to one key within a second. It is older if an earlier run
+      // stopped before the email. Versions without window_started_at wrote the
+      // start of the attempt into it.
+      let startedAt = state.window_started_at ?? state.created_at;
+      const now = this.now();
+      if (now - Date.parse(startedAt) > 10_000) {
+        startedAt = now.toISOString();
+        await this.projectPending(state, startedAt);
+      }
       // Email is best-effort at-most-once. Persist intent before the external
       // send; if the Worker dies after this checkpoint, the explicit resend
-      // endpoint is the recovery path rather than duplicate delivery.
+      // endpoint is the recovery path rather than duplicate delivery. From
+      // here on, no run moves the window.
       state = await this.save({
         ...state,
+        window_started_at: startedAt,
         email_attempted: true,
         verification_email_sent: false,
       });
@@ -1100,14 +1111,13 @@ export class DurableAccountSignup {
           cell_name: state.cell.name,
         });
         if (emailSent) {
-          const emailedPending = {
-            ...pending,
-            emails_sent: 1,
-            last_email_at: this.now().toISOString(),
-          };
+          // Not in the pending record: it was written a moment ago and KV
+          // refuses a second write to one key within a second. The key spaces
+          // the first resend; the send cap counts this email by default.
           await this.env.DIRECTORY.put(
-            pendingKey,
-            JSON.stringify(emailedPending),
+            `verify-cooldown:${state.account.account_id}`,
+            JSON.stringify({ last_email_at: this.now().toISOString() }),
+            { expirationTtl: 120 },
           );
           await this.logVerification({
             cell,
@@ -1572,6 +1582,15 @@ export class DurableAccountSignup {
           502,
         );
       }
+      if (
+        response.status === 409 && state.account &&
+        await this.accountClosed(cell, state.account.account_id)
+      ) {
+        fail(
+          "the account of this sign-up is closed: an account closes when its email address is not confirmed in time. To start again, repeat the command with --name and a new local name",
+          409,
+        );
+      }
       fail(
         body?.error ??
           `cell provisioning failed (${cell.name}): HTTP ${response.status}`,
@@ -1615,6 +1634,39 @@ export class DurableAccountSignup {
       );
     }
     return { replayed: body.replayed, account };
+  }
+
+  // The cell refuses a replay with one answer for every account that is no
+  // longer pending. Only a closed one needs a new sign-up.
+  async accountClosed(cell, accountID) {
+    try {
+      const response = await this.fetchImpl(
+        `${cell.endpoint}/v1/accounts/${accountID}:contact`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${cell.provision_token}` },
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      return response.ok && (await response.json()).status === "closed";
+    } catch {
+      return false;
+    }
+  }
+
+  // created_at is where the window to confirm the address begins. The
+  // clean-up, the deadline in a resent email and the oldest-pending metric
+  // read it.
+  async projectPending(state, startedAt) {
+    await this.env.DIRECTORY.put(
+      `pending:${state.account.account_id}`,
+      JSON.stringify({
+        cell: state.cell.name,
+        created_at: startedAt,
+        route_epoch: 0,
+        provision_id: state.provision_id,
+      }),
+    );
   }
 
   async advance(state, phase, patch = {}) {

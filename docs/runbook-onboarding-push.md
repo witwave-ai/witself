@@ -198,6 +198,7 @@ The control plane exports aggregate signup observations on `/metrics/probes`:
 - `witself_signup_verification_email_total`: context `signup` or `resend`, outcome `sent` or `failed`.
 - `witself_signup_pending_accounts`, `witself_signup_pending_oldest_age_seconds`, `witself_signup_pending_scan_complete`.
 - `witself_signup_metrics_up`, `witself_signup_observed_timestamp_seconds`.
+- `witself_signup_legal_up`: 0 means that every open signup is refused.
 
 `provision_failed` includes placement failures. These are five-minute observations, not a ledger ([Signup funnel and verification email observations](observability-and-operations.md#signup-funnel-and-verification-email-observations)). Pending counts are complete only when `witself_signup_pending_scan_complete` is 1.
 
@@ -388,7 +389,7 @@ This is the only way to change `CP_SIGNUP_OPEN` or the daily limits: they are co
     - For an invite-only switch, a new invite-less signup must fail with `403 invite code required`, before quota or Turnstile steps. Use a dedicated local name, because a taken name is refused before any remote call ([signup runtime](../infra/cloudflare/control-plane/src/account-signup-runtime.mjs); [the CLI](../cmd/witself/main.go); [Runbooks](runbooks.md)):
 
       ```bash
-      witself account create --email TEST_ADDRESS --name b3-check
+      witself account create --email TEST_ADDRESS --name b3-check --accept-terms
       ```
 
       A provision journal is left under `b3-check` after refusal. Use the same name and email for later B3 checks; if it is stranded, follow [Forget a stranded local name](runbooks.md#forget-a-stranded-local-name).

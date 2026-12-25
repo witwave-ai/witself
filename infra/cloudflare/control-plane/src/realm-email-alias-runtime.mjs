@@ -6,6 +6,7 @@ import {
   cellRealmRoutePrepareURL,
 } from "./realm-email-canonical-contract.mjs";
 import {
+  maintenanceRequest,
   RealmEmailAliasJournalRuntime,
   RealmEmailAliasJournalRuntimeError,
 } from "./realm-email-alias-journal-runtime.mjs";
@@ -82,6 +83,12 @@ const CANONICAL_INVENTORY_KEY = "canonical-inventory";
 const CANONICAL_INVENTORY_DIRECTORY_LIMIT = 1;
 const REALM_CLOSE_CLAIM_PAGE_LIMIT = 25;
 const REALM_CLOSE_ALARM_BATCH_LIMIT = 10;
+// Until the cell reports its fence, a refused close has changed nothing.
+const REALM_CLOSE_UNFENCED_PHASES = new Set([
+  "scan_aliases",
+  "custom_domain_converging",
+  "prepare_cell",
+]);
 const CUSTOM_DOMAIN_SYNC_SCHEMA =
   "witself.realm-email-alias-custom-domain-sync.v1";
 const CUSTOM_DOMAIN_SUBSCRIPTION_SCHEMA =
@@ -636,6 +643,16 @@ function realmCloseDueKey(intent) {
     `${intent.account_id}:${intent.realm_id}`;
 }
 
+// Earlier versions kept a refused close order and recorded a refusal and an
+// unknown outcome alike, as last_failure_at. retriable_failure_at names the one
+// failure that is known to allow another attempt. It is compared with
+// last_failure_at because an earlier version copies fields it does not know.
+function realmCloseMayHaveBeenRefused(intent) {
+  return REALM_CLOSE_UNFENCED_PHASES.has(intent.phase) &&
+    intent.last_failure_at !== undefined &&
+    intent.last_failure_at !== intent.retriable_failure_at;
+}
+
 function customDomainSubscriptionKey(claimID) {
   return `custom-domain-subscription:${claimID}`;
 }
@@ -828,6 +845,12 @@ function validateAccountRealm(input) {
   if (!REALM_ID_PATTERN.test(input?.realm_id ?? "")) {
     fail("invalid realm_id", 400);
   }
+}
+
+// Only the cell's own refusal is final. An ingress without a route to the cell
+// also answers 404, but not with the cell's JSON error.
+function isCellRefusal(body) {
+  return typeof body?.error === "string";
 }
 
 function validateCellCanonicalRoute(value, accountID, realmID = null) {
@@ -1443,7 +1466,16 @@ export class DurableRealmEmailAliasRegistry {
             ? this.authorityJournal.bootstrap(input, rawApply)
             : this.authorityJournal.checkpoint(input, rawApply),
         );
+        // The platform gives up an alarm that failed too often in the freeze.
+        if (result.complete) await this.scheduleNextAlarm().catch(() => {});
         return json({ schema_version: SCHEMA_VERSION, ...result });
+      }
+      if (path === "/journal/abandon") {
+        const response = await this.withAuthorityJournalMaintenance(
+          () => this.abandonAuthorityJournalMaintenance(input, rawApply),
+        );
+        await this.scheduleNextAlarm().catch(() => {});
+        return response;
       }
       if (path === "/recovery/start") {
         const result = await this.withAuthorityJournalMaintenance(
@@ -1566,6 +1598,10 @@ export class DurableRealmEmailAliasRegistry {
         "realm_email_alias_journal_fence_mismatch",
         "realm_email_alias_journal_fork_detected",
         "realm_email_alias_journal_idempotency_conflict",
+        "realm_email_alias_journal_maintenance_abandoned",
+        "realm_email_alias_journal_maintenance_inactive",
+        "realm_email_alias_journal_maintenance_result_written",
+        "realm_email_alias_journal_stream_occupied",
         "realm_email_alias_recovery_checkpoint_invalid",
         "realm_email_alias_recovery_collision",
         "realm_email_alias_recovery_digest_mismatch",
@@ -1599,6 +1635,44 @@ export class DurableRealmEmailAliasRegistry {
         error instanceof RegistryError ? error.details : {},
       );
     }
+  }
+
+  // Ends a bootstrap or checkpoint that cannot finish. The caller holds the
+  // journal lane and nothing else is at work, so the audit event takes the next
+  // revision here instead of reserving it in a commit of its own.
+  async abandonAuthorityJournalMaintenance(input, rawApply) {
+    const request = maintenanceRequest(input);
+    const scope = "authority-journal-abandon";
+    const fp = fingerprint(request);
+    // A first attempt may have been staged and not applied.
+    await this.authorityJournal.assertMaintenanceCanStart(rawApply);
+    const replay = await this.idempotent(scope, request.idempotency_key, fp);
+    if (replay) return replay;
+    const run = await this.authorityJournal.abandonableMaintenance();
+    const mutation = await this.prepareMutation(
+      null,
+      request.actor,
+      "authority_journal.maintenance_abandoned",
+      "realm-email-alias-registry",
+      { kind: run.kind, stream_id: run.stream_id, reason: request.reason },
+    );
+    const result = {
+      ...this.authorityJournal.maintenanceResult(run),
+      phase: "abandoned",
+      frozen: false,
+      pending: false,
+    };
+    const body = { schema_version: SCHEMA_VERSION, ...result };
+    await this.authorityJournal.abandonMaintenance(run, request, result, [
+      [META_KEY, mutation.meta],
+      ...mutation.entries,
+      [`idem:${scope}:${request.idempotency_key}`, {
+        fingerprint: fp,
+        status: 200,
+        body,
+      }],
+    ], rawApply);
+    return json(body);
   }
 
   async atomic(entries, deletes = [], options = {}) {
@@ -2457,7 +2531,7 @@ export class DurableRealmEmailAliasRegistry {
       fail("alias target realm preflight is unreachable", 502);
     }
     const body = await response.json().catch(() => null);
-    if (response.status === 404) {
+    if (response.status === 404 && isCellRefusal(body)) {
       fail("alias target realm does not exist", 404);
     }
     if (!response.ok || body?.account_id !== accountID ||
@@ -2818,13 +2892,14 @@ export class DurableRealmEmailAliasRegistry {
     }
     const applied = await response.json().catch(() => null);
     if (!response.ok) {
+      const status = isCellRefusal(applied) ? response.status : 502;
       fail(
-        response.status === 404
+        status === 404
           ? "cell realm alias target no longer exists"
-          : response.status === 409
+          : status === 409
           ? "cell rejected a stale or conflicting realm alias projection"
           : "cell rejected realm alias projection",
-        response.status === 404 ? 404 : response.status === 409 ? 409 : 502,
+        status === 404 ? 404 : status === 409 ? 409 : 502,
       );
     }
     this.assertCellAcknowledgement(applied, claim, state);
@@ -2921,7 +2996,9 @@ export class DurableRealmEmailAliasRegistry {
       fail("canonical realm route target is unreachable", 502);
     }
     const body = await response.json().catch(() => null);
-    if (response.status === 404) fail("canonical realm route not found", 404);
+    if (response.status === 404 && isCellRefusal(body)) {
+      fail("canonical realm route not found", 404);
+    }
     if (!response.ok) fail("cell rejected canonical realm route lookup", 502);
     return validateCellCanonicalRoute(body, accountID, realmID);
   }
@@ -3643,16 +3720,29 @@ export class DurableRealmEmailAliasRegistry {
     }
     const body = await response.json().catch(() => null);
     if (!response.ok) {
+      const status = isCellRefusal(body) ? response.status : 502;
       fail(
-        response.status === 404
+        status === 404
           ? "canonical realm close target not found"
-          : response.status === 409
+          : status === 409
           ? "canonical realm close is blocked by live resources or a stale fence"
           : "cell rejected canonical realm close",
-        response.status === 404 ? 404 : response.status === 409 ? 409 : 502,
+        status === 404 ? 404 : status === 409 ? 409 : 502,
       );
     }
     return validateCellCanonicalRoute(body, accountID, realmID);
+  }
+
+  // A route this account already owns is proof enough, so an unreachable cell
+  // does not stop the close of a known realm. Any other realm id is the cell's
+  // to confirm.
+  async assertRealmBelongsToAccount(accountID, realmID, domain) {
+    const canonical = await this.storage.get(
+      canonicalRouteAuthorityKey(domain, realmID),
+    );
+    if (canonical?.account_id !== accountID) {
+      await this.fetchCellCanonicalRoute(accountID, realmID);
+    }
   }
 
   async closeRealm(input) {
@@ -3688,7 +3778,20 @@ export class DurableRealmEmailAliasRegistry {
         (intent.idempotency_key !== key || intent.fingerprint !== fp)) {
       fail("another realm close is already converging", 409);
     }
+    if (intent && realmCloseMayHaveBeenRefused(intent)) {
+      // The caller asks again, so the earlier failure no longer matters.
+      intent = { ...intent, retriable_failure_at: intent.last_failure_at };
+      await this.atomic([[
+        realmCloseIntentKey(intent.account_id, intent.realm_id),
+        intent,
+      ]]);
+    }
     if (!intent) {
+      await this.assertRealmBelongsToAccount(
+        input.account_id,
+        input.realm_id,
+        domain,
+      );
       const now = this.now();
       intent = {
         schema_version: SCHEMA_VERSION,
@@ -3765,8 +3868,16 @@ export class DurableRealmEmailAliasRegistry {
 
   async drainRealmCloseIntent(startingIntent) {
     let intent = startingIntent;
+    const mayHaveBeenRefused = realmCloseMayHaveBeenRefused(intent);
+    const needsNewRequest = () =>
+      fail("realm close may have been refused and needs a new request", 409);
+    let refusable = false;
     try {
       const domains = this.realmCloseIntentDomains(intent);
+      // An order that starts here in prepare_cell may have fenced the cell
+      // without hearing back. Only the cell can then refuse it.
+      refusable = intent.phase !== "prepare_cell";
+      if (mayHaveBeenRefused && refusable) needsNewRequest();
       if (!Array.isArray(intent.domains)) {
         // Legacy single-domain intents predate the bounded compatibility set.
         // Freeze the currently configured set into the durable intent before
@@ -3928,6 +4039,7 @@ export class DurableRealmEmailAliasRegistry {
       }
 
       const target = await this.cellTarget(intent.account_id);
+      refusable = true;
       if (intent.phase === "prepare_cell") {
         let source = await this.fetchCellCanonicalRoute(
           intent.account_id,
@@ -3935,6 +4047,7 @@ export class DurableRealmEmailAliasRegistry {
           target,
         );
         if (source.state === "live") {
+          if (mayHaveBeenRefused) needsNewRequest();
           source = await this.postCellCanonicalTransition(
             target,
             cellRealmRoutePrepareURL(target.endpoint, intent.account_id),
@@ -4080,13 +4193,31 @@ export class DurableRealmEmailAliasRegistry {
       const current = await this.storage.get(
         realmCloseIntentKey(intent.account_id, intent.realm_id),
       );
+      if (current && refusable && error instanceof RegistryError &&
+          error.status < 500 &&
+          REALM_CLOSE_UNFENCED_PHASES.has(current.phase)) {
+        await this.atomic([], [
+          realmCloseIntentKey(intent.account_id, intent.realm_id),
+          realmCloseDueKey(current),
+        ]);
+        await this.scheduleNextAlarm().catch(() => {});
+        // An alarm has no caller to answer, so the end is logged, value-free.
+        this.log(JSON.stringify({
+          event: "realm_close_order_ended",
+          reason: mayHaveBeenRefused ? "needs_new_request" : "refused",
+          phase: current.phase,
+        }));
+        throw error;
+      }
       if (current) {
         const failureCount = (current.failure_count ?? 0) + 1;
+        const failedAt = this.now().toISOString();
         const retry = {
           ...current,
           failure_count: failureCount,
           retry_at_ms: this.now().getTime() + retryDelayMs(failureCount),
-          last_failure_at: this.now().toISOString(),
+          last_failure_at: failedAt,
+          ...(mayHaveBeenRefused ? {} : { retriable_failure_at: failedAt }),
         };
         await this.atomic([
           [realmCloseIntentKey(intent.account_id, intent.realm_id), retry],

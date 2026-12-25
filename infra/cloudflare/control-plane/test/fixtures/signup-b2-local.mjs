@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { register } from "node:module";
 import { isDeepStrictEqual } from "node:util";
+import { limitKeyWrites } from "./kv-write-limit.mjs";
 
 register(new URL("./cloudflare-containers-loader.mjs", import.meta.url));
 register(new URL("./signup-b2-legal-loader.mjs", import.meta.url));
@@ -193,12 +194,10 @@ export async function makeSignupB2Fixture(options) {
         } else if (key === `pending:${accountID}`) {
           check(value.cell === CELL && value.route_epoch === 0 && knownID(value.provision_id) &&
             Number.isFinite(Date.parse(value.created_at)), "pending projection");
-          const keys = ["cell", "created_at", "route_epoch", "provision_id"];
-          if (Object.hasOwn(value, "emails_sent")) {
-            keys.push("emails_sent", "last_email_at");
-            check(value.emails_sent === 1 && Number.isFinite(Date.parse(value.last_email_at)), "pending email projection");
-          }
-          exact(value, keys, "pending shape");
+          exact(value, ["cell", "created_at", "route_epoch", "provision_id"], "pending shape");
+        } else if (key === `verify-cooldown:${accountID}`) {
+          exact(value, ["last_email_at"], "cooldown shape");
+          check(Number.isFinite(Date.parse(value.last_email_at)) && options?.expirationTtl === 120, "cooldown projection");
         } else if (key === `acct:${accountID}`) {
           exact(value, ["cell", "endpoint", "region", "region_code", "cell_registration_id", "epoch"], "route shape");
           check(value.cell === CELL && value.endpoint === cellOrigin && value.epoch === 0 &&
@@ -211,7 +210,7 @@ export async function makeSignupB2Fixture(options) {
           "verification projection");
           verificationHashes.add(key.slice(7));
         } else check(false, "directory write key");
-        if (!key.startsWith("verify:")) check(options === undefined, "unexpected directory TTL");
+        if (!key.startsWith("verify")) check(options === undefined, "unexpected directory TTL");
         directory.set(key, text);
       },
     },
@@ -234,6 +233,7 @@ export async function makeSignupB2Fixture(options) {
       counts.email++;
     } },
   };
+  const nextSecond = limitKeyWrites(env.DIRECTORY);
   function storage(name) {
     check(roles.has(name), "signup storage role");
     if (!storages.has(name)) storages.set(name, new Storage(check, (key, value) => {
@@ -407,6 +407,7 @@ export async function makeSignupB2Fixture(options) {
       } else {
         check(knownID(body.provision_id), "public provision identity"); counts.publicSignup++;
       }
+      nextSecond();
       const response = await worker.fetch(request, env, { waitUntil(promise) { tasks.push(promise); } });
       await drain(); assertNoUnexpectedCalls();
       if (reconsent && dropOuterAck) {

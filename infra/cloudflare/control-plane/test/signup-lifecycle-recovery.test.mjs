@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { register } from "node:module";
+import { limitKeyWrites } from "./fixtures/kv-write-limit.mjs";
 
 register(new URL("./fixtures/cloudflare-containers-loader.mjs", import.meta.url));
 const worker = (await import("../src/index.js")).default;
@@ -28,6 +29,7 @@ class KVFake {
   constructor() {
     this.map = new Map();
     this.ttls = new Map();
+    this.expiries = new Map();
     this.failDeletes = new Set();
     this.failPuts = []; // {prefix, skip}: fail the (skip+1)-th put matching prefix
   }
@@ -37,6 +39,11 @@ class KVFake {
   }
 
   async get(key, opts) {
+    // As in KV, a record past its lifetime reads as absent.
+    if (this.expiries.get(key) <= Date.now()) {
+      this.map.delete(key);
+      this.expiries.delete(key);
+    }
     const raw = this.map.get(key);
     if (raw === undefined) {
       return null;
@@ -57,6 +64,7 @@ class KVFake {
     }
     this.map.set(key, value);
     this.ttls.set(key, opts?.expirationTtl ?? null);
+    this.expiries.set(key, opts?.expirationTtl ? Date.now() + opts.expirationTtl * 1000 : Infinity);
   }
 
   async delete(key) {
@@ -120,6 +128,7 @@ const MALICIOUS_PROVIDER_ERROR =
 
 function makeEnv(overrides = {}) {
   const kv = new KVFake();
+  kv.nextSecond = limitKeyWrites(kv);
   const email = new EmailFake();
   const env = { DIRECTORY: kv, EMAIL: email, ...overrides };
   return { env, kv, email };
@@ -147,9 +156,37 @@ function cellJSON(body, status = 200) {
   return Response.json(body, { status });
 }
 
+let background = [];
+
 async function run(env, path, init = {}) {
   resetContainerCalls();
-  return worker.fetch(new Request(`${ORIGIN}${path}`, init), env, { waitUntil: () => {} });
+  env.DIRECTORY.nextSecond();
+  return worker.fetch(new Request(`${ORIGIN}${path}`, init), env, {
+    waitUntil: (promise) => background.push(promise),
+  });
+}
+
+// KV refuses the delete of these keys, and with again also its retry.
+async function withRefusedDeletes(t, kv, keys, request, { again = false } = {}) {
+  const logs = [];
+  t.mock.method(console, "log", (line) => logs.push(String(line)));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  background = [];
+  for (const key of keys) kv.failDeletes.add(key);
+  // Cloudflare answers 500 for a Worker that throws.
+  const response = await request().catch((error) => new Response(error.message, { status: 500 }));
+  // The answer waits for no delete, so let the first ones end.
+  await new Promise(setImmediate);
+  const kept = keys.map((key) => kv.map.has(key));
+  // KV takes one write per second to one key, so an earlier retry is lost.
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  assert.deepEqual(keys.map((key) => kv.map.has(key)), kept, "no retry within a second");
+  if (again) for (const key of keys) kv.failDeletes.add(key);
+  t.mock.timers.tick(100);
+  await Promise.all(background);
+  t.mock.timers.reset();
+  return { response, logs: logs.filter((line) => line.startsWith("kv-cleanup:")) };
 }
 
 function seedCell(kv, name = "cell-a") {
@@ -280,16 +317,12 @@ test("a recovery code send persists only hashes with the documented lifetimes", 
 
   const state = kv.json("recover:acct_1");
   assert.equal(state.emails_sent, 1);
-  assert.equal(state.attempts, 0);
-  assert.match(state.code_hash, /^[0-9a-f]{64}$/);
-  assert.equal(state.code_hash, await sha256hex(code.replaceAll("-", "")));
-  const msUntilExpiry = Date.parse(state.code_expires_at) - Date.now();
+  assert.equal(kv.ttls.get("recover:acct_1"), 4 * 3600);
+  const issued = kv.json("recover-code:acct_1");
+  assert.equal(issued.code_hash, await sha256hex(code.replaceAll("-", "")));
+  const msUntilExpiry = Date.parse(issued.code_expires_at) - Date.now();
   assert.ok(msUntilExpiry > 13 * 60 * 1000 && msUntilExpiry <= 15 * 60 * 1000);
-  const codePersistTtl = kv.ttls.get("recover:acct_1");
-  assert.ok(
-    codePersistTtl <= 4 * 3600 && codePersistTtl >= 4 * 3600 - 5,
-    `code persist ttl ${codePersistTtl} must sit at the window boundary`,
-  );
+  assert.equal(kv.ttls.get("recover-code:acct_1"), 15 * 60);
   const stored = kv.dump();
   assert.ok(!stored.includes(code), "the raw dashed code must never be stored");
   assert.ok(!stored.includes(code.replaceAll("-", "")), "the raw stripped code must never be stored");
@@ -392,9 +425,9 @@ test("an expired code is refused and the attempt still counts", async (t) => {
   const harness = makeEnv();
   const { env, kv } = harness;
   const code = await issueRecoveryCode(t, harness);
-  const state = kv.json("recover:acct_1");
-  state.code_expires_at = new Date(Date.now() - 60 * 1000).toISOString();
-  kv.map.set("recover:acct_1", JSON.stringify(state));
+  const issued = kv.json("recover-code:acct_1");
+  issued.code_expires_at = new Date(Date.now() - 60 * 1000).toISOString();
+  kv.map.set("recover-code:acct_1", JSON.stringify(issued));
   const resp = await recover(env, "acct_1", { code });
   assert.equal(resp.status, 401);
   assert.equal(kv.json("recover:acct_1").attempts, 1);
@@ -438,7 +471,7 @@ test("a correct redemption rotates exactly once, spends the code, and formats to
   assert.equal(body.bootstrap_token, "fresh-bootstrap-token");
   assert.equal(body.account_id, "acct_1");
   assert.equal(body.cell.endpoint, CELL_ENDPOINT);
-  assert.equal(kv.json("recover:acct_1"), null, "the code is spent");
+  assert.equal(kv.json("recover-code:acct_1"), null, "the code is spent");
   assert.equal(calls.filter((c) => c.path.endsWith(":recover")).length, 1);
 
   const replay = await recover(env, "acct_1", { code });
@@ -461,19 +494,40 @@ test("a lost redemption response cannot lock the owner out", async (t) => {
   assert.equal((await recover(env, "acct_1", { code: newCode })).status, 200);
 });
 
-test("an interrupted code-spend recovers by exactly replaying the redemption", async (t) => {
+test("a refused code delete never withholds the new credentials, and the retry spends the code", async (t) => {
   const harness = makeEnv();
   const { env, kv } = harness;
   const code = await issueRecoveryCode(t, harness);
   const calls = mockCell(t, { ":recover": () => cellJSON(rotatedAccount()) });
-  kv.failDeletes.add("recover:acct_1");
-  await assert.rejects(recover(env, "acct_1", { code }), /injected KV delete failure/);
+  const { response, logs } = await withRefusedDeletes(t, kv, ["recover-code:acct_1"],
+    () => recover(env, "acct_1", { code }));
+  assert.equal(response.status, 200, "the cell has rotated, so the owner must get the token");
+  assert.equal((await response.json()).bootstrap_token, "fresh-bootstrap-token");
+  assert.deepEqual(logs, [
+    "kv-cleanup: delete failed for acct_1 (record=recover-code attempt=1 reason=kv_delete_error)",
+  ]);
+  assert.equal(kv.json("recover-code:acct_1"), null);
+  assert.equal((await recover(env, "acct_1", { code })).status, 401);
   assert.equal(calls.filter((c) => c.path.endsWith(":recover")).length, 1);
+});
 
-  const replay = await recover(env, "acct_1", { code });
-  assert.equal(replay.status, 200);
-  assert.equal((await replay.json()).bootstrap_token, "fresh-bootstrap-token");
-  assert.equal(kv.json("recover:acct_1"), null);
+test("a code whose delete keeps failing gets no new life and no new attempts", async (t) => {
+  const harness = makeEnv();
+  const { env, kv } = harness;
+  const code = await issueRecoveryCode(t, harness);
+  mockCell(t, { ":recover": () => cellJSON(rotatedAccount()) });
+  const before = kv.json("recover-code:acct_1");
+  const expiry = kv.expiries.get("recover-code:acct_1");
+  const { response, logs } = await withRefusedDeletes(t, kv, ["recover-code:acct_1"],
+    () => recover(env, "acct_1", { code }), { again: true });
+  assert.equal(response.status, 200);
+  assert.equal(logs.length, 2);
+  assert.ok(logs.every((line) => !line.includes(code) && !line.includes(before.code_hash)));
+  assert.deepEqual(kv.json("recover-code:acct_1"), before);
+  assert.equal(kv.expiries.get("recover-code:acct_1"), expiry, "its 15 minutes run on");
+  assert.equal(kv.json("recover:acct_1").attempts, 1, "the redemption still counts as an attempt");
+  kv.expiries.set("recover-code:acct_1", Date.now());
+  assert.equal((await recover(env, "acct_1", { code })).status, 401);
 });
 
 test("a cell that cannot recover keeps the code alive for retry", async (t) => {
@@ -483,14 +537,14 @@ test("a cell that cannot recover keeps the code alive for retry", async (t) => {
   mockCell(t, { ":recover": () => cellJSON({ error: "conflict" }, 409) });
   const conflicted = await recover(env, "acct_1", { code });
   assert.equal(conflicted.status, 409);
-  assert.notEqual(kv.json("recover:acct_1").code_hash, undefined);
+  assert.notEqual(kv.json("recover-code:acct_1"), null);
 
   t.mock.method(globalThis, "fetch", async () => {
     throw new Error("cell down");
   });
   const outage = await recover(env, "acct_1", { code });
   assert.equal(outage.status, 502);
-  assert.notEqual(kv.json("recover:acct_1").code_hash, undefined);
+  assert.notEqual(kv.json("recover-code:acct_1"), null);
 });
 
 test("recovery error paths never leak the code, its hash, or the address", async (t) => {
@@ -625,10 +679,12 @@ test("a successful request codes the new inbox, alarms the old, and ignores unkn
   assert.match(email.sent[1].subject, /Security alert/);
 
   const state = kv.json("emailchange:acct_1");
-  assert.equal(state.new_email, NEW_EMAIL);
   assert.equal(state.emails_sent, 1);
-  assert.match(state.code_hash, /^[0-9a-f]{64}$/);
   assert.equal(kv.ttls.get("emailchange:acct_1"), 24 * 3600);
+  const armed = kv.json("emailchange-code:acct_1");
+  assert.equal(armed.new_email, NEW_EMAIL);
+  assert.match(armed.code_hash, /^[0-9a-f]{64}$/);
+  assert.equal(kv.ttls.get("emailchange-code:acct_1"), 30 * 60);
   const code = extractCode(email.sent[0]);
   const stored = kv.dump();
   assert.ok(!stored.includes(code), "the raw dashed code must never be stored");
@@ -726,9 +782,9 @@ test("an expired confirmation code is dead", async (t) => {
   const harness = makeEnv();
   const { env, kv } = harness;
   const code = await issueChangeCode(t, harness);
-  const state = kv.json("emailchange:acct_1");
-  state.code_expires_at = new Date(Date.now() - 1000).toISOString();
-  kv.map.set("emailchange:acct_1", JSON.stringify(state));
+  const armed = kv.json("emailchange-code:acct_1");
+  armed.code_expires_at = new Date(Date.now() - 1000).toISOString();
+  kv.map.set("emailchange-code:acct_1", JSON.stringify(armed));
   mockCell(t, commitHandlers());
   assert.equal((await changeEmail(env, { new_email: NEW_EMAIL, code })).status, 401);
 });
@@ -737,7 +793,7 @@ test("a committed change spends the code, kills recovery codes, and opens the un
   const harness = makeEnv();
   const { env, kv, email } = harness;
   const code = await issueChangeCode(t, harness);
-  kv.map.set("recover:acct_1", JSON.stringify({ code_hash: "ab".repeat(32) }));
+  kv.map.set("recover-code:acct_1", JSON.stringify({ code_hash: "ab".repeat(32) }));
   const calls = mockCell(t, commitHandlers());
   const resp = await changeEmail(env, { new_email: NEW_EMAIL, code });
   assert.equal(resp.status, 200);
@@ -752,8 +808,8 @@ test("a committed change spends the code, kills recovery codes, and opens the un
     new_email: NEW_EMAIL,
   });
 
-  assert.equal(kv.json("emailchange:acct_1"), null, "the code is spent");
-  assert.equal(kv.json("recover:acct_1"), null, "stale recovery codes die with the old anchor");
+  assert.equal(kv.json("emailchange-code:acct_1"), null, "the code is spent");
+  assert.equal(kv.json("recover-code:acct_1"), null, "stale recovery codes die with the old anchor");
 
   const undoKeys = kv.keysWithPrefix("undoemail:");
   assert.equal(undoKeys.length, 1);
@@ -791,11 +847,11 @@ test("a cell conflict or outage keeps the confirmation code alive", async (t) =>
     },
   }));
   assert.equal((await changeEmail(env, { new_email: NEW_EMAIL, code })).status, 409);
-  assert.notEqual(kv.json("emailchange:acct_1").code_hash, undefined);
+  assert.notEqual(kv.json("emailchange-code:acct_1"), null);
 
   mockCell(t, commitHandlers({ ":update-email": () => { throw new Error("cell down"); } }));
   assert.equal((await changeEmail(env, { new_email: NEW_EMAIL, code })).status, 502);
-  assert.notEqual(kv.json("emailchange:acct_1").code_hash, undefined);
+  assert.notEqual(kv.json("emailchange-code:acct_1"), null);
 });
 
 test("a failed undo notice does not unwind the committed change", async (t) => {
@@ -840,7 +896,7 @@ test("a valid undo re-points the account and burns the link", async (t) => {
   const { env, kv } = makeEnv();
   seedCell(kv);
   await seedUndo(kv);
-  kv.map.set("recover:acct_1", JSON.stringify({ code_hash: "cd".repeat(32) }));
+  kv.map.set("recover-code:acct_1", JSON.stringify({ code_hash: "cd".repeat(32) }));
   const calls = mockCell(t, { ":update-email": () => cellJSON({ email: OWNER_EMAIL }) });
   const resp = await run(env, `/undo-email/${UNDO_TOKEN}`);
   assert.equal(resp.status, 200);
@@ -854,7 +910,7 @@ test("a valid undo re-points the account and burns the link", async (t) => {
     new_email: OWNER_EMAIL,
   });
   assert.equal(kv.json(`undoemail:${await sha256hex(UNDO_TOKEN)}`), null);
-  assert.equal(kv.json("recover:acct_1"), null, "old-inbox recovery codes are revoked");
+  assert.equal(kv.json("recover-code:acct_1"), null, "old-inbox recovery codes are revoked");
 
   const replay = await run(env, `/undo-email/${UNDO_TOKEN}`);
   assert.equal(replay.status, 404, "a spent undo link is inert");
@@ -889,36 +945,21 @@ test("an interrupted undo stays retryable until it lands", async (t) => {
   assert.equal(kv.json(`undoemail:${await sha256hex(UNDO_TOKEN)}`), null);
 });
 
-test("an interrupted undo burn leaves the revert committed and the replay honest about staleness", async (t) => {
+test("refused deletes never hide a committed revert", async (t) => {
   const { env, kv } = makeEnv();
   seedCell(kv);
   await seedUndo(kv);
-  let commits = 0;
-  mockCell(t, {
-    ":update-email": () => {
-      commits += 1;
-      // The first click commits the revert; after it, the account's current
-      // email is the OLD address, so a replayed undo no longer matches
-      // expected_current and the cell answers 409.
-      return commits === 1
-        ? cellJSON({ email: OWNER_EMAIL })
-        : cellJSON({ error: "email mismatch" }, 409);
-    },
-  });
-  kv.failDeletes.add(`undoemail:${await sha256hex(UNDO_TOKEN)}`);
-  await assert.rejects(
-    run(env, `/undo-email/${UNDO_TOKEN}`),
-    /injected KV delete failure/,
-    "the crash lands after the cell committed the revert",
-  );
-  assert.equal(commits, 1);
-
-  // Pinned current behavior: the replay reports the stale-link page because
-  // the revert it asked for has already landed; the page routes the user to
-  // credential recovery either way.
-  const replay = await run(env, `/undo-email/${UNDO_TOKEN}`);
-  assert.equal(replay.status, 409);
-  assert.match(await replay.text(), /recover/);
+  const calls = mockCell(t, { ":update-email": () => cellJSON({ email: OWNER_EMAIL }) });
+  const keys = [`undoemail:${await sha256hex(UNDO_TOKEN)}`, "recover:acct_1", "recover-code:acct_1",
+    "emailchange:acct_1", "emailchange-code:acct_1"];
+  for (const key of keys.slice(1)) kv.map.set(key, "{}");
+  const { response, logs } = await withRefusedDeletes(t, kv, keys, () => run(env, `/undo-email/${UNDO_TOKEN}`));
+  assert.equal(response.status, 200, "the cell has reverted the address, so the page must say so");
+  assert.match(await response.text(), /reverted/);
+  assert.equal(calls.filter((c) => c.path.endsWith(":update-email")).length, 1);
+  assert.equal(logs.length, keys.length);
+  assert.ok(logs.every((line) => !line.includes(UNDO_TOKEN) && !line.includes(keys[0].slice("undoemail:".length))));
+  assert.deepEqual(keys.filter((key) => kv.map.has(key)), [], "the retries burn the link and every code");
 });
 
 // ---- Email-change crash boundaries -----------------------------------------
@@ -944,6 +985,10 @@ function statefulOwnerCell(t) {
       }
       cellState.commits += 1;
       cellState.email = body.new_email;
+      if (cellState.loseAnswer) {
+        cellState.loseAnswer = false;
+        throw new Error("the connection broke after the commit");
+      }
       return cellJSON({ email: body.new_email });
     },
   });
@@ -967,22 +1012,18 @@ function undoNotices(email) {
 test("the arming snapshot records the committed transition's old address", async (t) => {
   const harness = makeEnv();
   await issueChangeCodeStateful(t, harness);
-  const state = harness.kv.json("emailchange:acct_1");
-  assert.equal(state.old_email, OWNER_EMAIL);
-  assert.equal(state.new_email, NEW_EMAIL);
+  const armed = harness.kv.json("emailchange-code:acct_1");
+  assert.equal(armed.old_email, OWNER_EMAIL);
+  assert.equal(armed.new_email, NEW_EMAIL);
 });
 
 test("a committed change whose response was lost replays into the original undo channel", async (t) => {
   const harness = makeEnv();
   const { env, kv, email } = harness;
   const { code, cellState } = await issueChangeCodeStateful(t, harness);
-  kv.failDeletes.add("recover:acct_1");
-  kv.map.set("recover:acct_1", JSON.stringify({ code_hash: "cd".repeat(32) }));
-  await assert.rejects(
-    changeEmail(env, { new_email: NEW_EMAIL, code }),
-    /injected KV delete failure/,
-    "the crash lands after the cell committed",
-  );
+  cellState.loseAnswer = true;
+  kv.map.set("recover-code:acct_1", JSON.stringify({ code_hash: "cd".repeat(32) }));
+  assert.equal((await changeEmail(env, { new_email: NEW_EMAIL, code })).status, 502);
   assert.equal(cellState.commits, 1);
   assert.equal(cellState.email, NEW_EMAIL, "the transition is durable on the cell");
   assert.equal(kv.keysWithPrefix("undoemail:").length, 0, "no undo authority exists yet");
@@ -1000,8 +1041,8 @@ test("a committed change whose response was lost replays into the original undo 
   const notices = undoNotices(email);
   assert.equal(notices.length, 1);
   assert.equal(notices[0].to, OWNER_EMAIL, "the undo notice goes only to the original old inbox");
-  assert.equal(kv.json("recover:acct_1"), null, "stale recovery codes still die");
-  assert.equal(kv.json("emailchange:acct_1"), null, "the operation is terminal");
+  assert.equal(kv.json("recover-code:acct_1"), null, "stale recovery codes still die");
+  assert.equal(kv.json("emailchange-code:acct_1"), null, "the operation is terminal");
 });
 
 test("an interrupted attempt-count write fails closed before any cell mutation", async (t) => {
@@ -1011,20 +1052,38 @@ test("an interrupted attempt-count write fails closed before any cell mutation",
   kv.failPutMatching("emailchange:");
   await assert.rejects(changeEmail(env, { new_email: NEW_EMAIL, code }), /injected KV put failure/);
   assert.equal(cellState.commits, 0, "the crash precedes the cell mutation");
-  assert.equal(kv.json("emailchange:acct_1").attempts, 0, "no durable attempt was recorded");
+  assert.equal(kv.json("emailchange:acct_1").attempts, undefined, "no durable attempt was recorded");
 
   const retry = await changeEmail(env, { new_email: NEW_EMAIL, code });
   assert.equal(retry.status, 200);
   assert.equal(cellState.commits, 1);
 });
 
+test("a code redeemed just before it expires still gives the old address its undo link", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const harness = makeEnv();
+  const { env, kv, email } = harness;
+  const { code, cellState } = await issueChangeCodeStateful(t, harness);
+  // The code is accepted in its last millisecond and expires while the cell
+  // uses the whole 15 seconds that the handler waits for it.
+  const cellFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (String(input).endsWith(":update-email")) t.mock.timers.tick(15_000);
+    return cellFetch(input, init);
+  });
+  t.mock.timers.tick(15 * 60 * 1000 - 1);
+  assert.equal((await changeEmail(env, { new_email: NEW_EMAIL, code })).status, 200);
+  assert.equal(cellState.email, NEW_EMAIL);
+  assert.deepEqual(undoNotices(email).map((notice) => notice.to), [OWNER_EMAIL]);
+  assert.equal(kv.keysWithPrefix("undoemail:").length, 1);
+  assert.equal(kv.json("emailchange-code:acct_1"), null, "the code is spent");
+});
+
 test("a crash before the undo-authority write recovers to exactly one valid token", async (t) => {
   const harness = makeEnv();
   const { env, kv, email } = harness;
   const { code, cellState } = await issueChangeCodeStateful(t, harness);
-  // skip=2 passes the attempt-count and attempts-reset writes and fails the
-  // undo fence write.
-  kv.failPutMatching("emailchange:", 2);
+  kv.failPutMatching("emailchange-undo:");
   await assert.rejects(changeEmail(env, { new_email: NEW_EMAIL, code }), /injected KV put failure/);
   assert.equal(cellState.commits, 1, "the cell already committed");
   assert.equal(kv.keysWithPrefix("undoemail:").length, 0, "no authority record landed");
@@ -1045,7 +1104,7 @@ test("a crash after the authority fence but before the record still converges to
   kv.failPutMatching("undoemail:");
   await assert.rejects(changeEmail(env, { new_email: NEW_EMAIL, code }), /injected KV put failure/);
   assert.equal(cellState.commits, 1);
-  const fenced = kv.json("emailchange:acct_1");
+  const fenced = kv.json("emailchange-undo:acct_1");
   assert.match(fenced.undo_key, /^[0-9a-f]{64}$/, "the fence is durable before the record");
   assert.equal(kv.keysWithPrefix("undoemail:").length, 0);
 
@@ -1056,12 +1115,100 @@ test("a crash after the authority fence but before the record still converges to
   assert.equal(kv.json(undoKeys[0]).old_email, OWNER_EMAIL);
 });
 
-test("a notice-sent crash replays without leaving two valid undo tokens", async (t) => {
+const CHANGE_RECORDS = ["recover:acct_1", "recover-code:acct_1", "emailchange-code:acct_1"];
+
+test("refused deletes never hide a committed change, and the retries spend every code", async (t) => {
   const harness = makeEnv();
   const { env, kv, email } = harness;
   const { code, cellState } = await issueChangeCodeStateful(t, harness);
-  kv.failDeletes.add("emailchange:acct_1");
-  await assert.rejects(changeEmail(env, { new_email: NEW_EMAIL, code }), /injected KV delete failure/);
+  for (const key of CHANGE_RECORDS.slice(0, 2)) kv.map.set(key, "{}");
+  const { response, logs } = await withRefusedDeletes(t, kv, CHANGE_RECORDS,
+    () => changeEmail(env, { new_email: NEW_EMAIL, code }));
+  assert.equal(response.status, 200, "the cell has moved the address, so the owner must hear it");
+  assert.equal((await response.json()).email, NEW_EMAIL);
+  assert.equal(undoNotices(email).length, 1, "the undo link still goes to the old address");
+  assert.deepEqual(logs, ["recover", "recover-code", "emailchange-code"].map((record) =>
+    `kv-cleanup: delete failed for acct_1 (record=${record} attempt=1 reason=kv_delete_error)`));
+  assert.deepEqual(CHANGE_RECORDS.filter((key) => kv.map.has(key)), []);
+  assert.equal((await changeEmail(env, { new_email: NEW_EMAIL, code })).status, 401);
+  assert.equal(cellState.commits, 1);
+});
+
+test("a recovery code of the old address dies with its own record, not with the quota record", async (t) => {
+  for (const kept of CHANGE_RECORDS.slice(0, 2)) {
+    const harness = makeEnv();
+    const { env, kv } = harness;
+    const recoveryCode = await issueRecoveryCode(t, harness);
+    harness.email.sent = [];
+    const { code } = await issueChangeCodeStateful(t, harness);
+    const { response } = await withRefusedDeletes(t, kv, [kept],
+      () => changeEmail(env, { new_email: NEW_EMAIL, code }), { again: true });
+    assert.equal(response.status, 200);
+    assert.ok(kv.map.has(kept));
+    assert.equal((await recover(env, "acct_1", { code: recoveryCode })).status, 401, kept);
+    // Anyone may ask for a new code, which writes the quota record again. While
+    // no new code is stored, here because its mail fails, a surviving one works.
+    mockCell(t, activeContactHandlers({ ":recover": () => cellJSON(rotatedAccount()) }));
+    kv.map.delete("recover:acct_1");
+    harness.email.failNextSends = 1;
+    assert.equal((await recover(env, "acct_1", {}, { "CF-Connecting-IP": "203.0.113.66" })).status, 200);
+    assert.equal((await recover(env, "acct_1", { code: recoveryCode })).status,
+      kept === "recover-code:acct_1" ? 200 : 401, kept);
+  }
+});
+
+test("the retry of a refused delete spares the code of a later request", async (t) => {
+  // The later request stores its code just before the delete, so KV refuses the
+  // delete as a second write within a second.
+  const cooledDown = (kv, key) => kv.map.set(key, JSON.stringify({ ...kv.json(key),
+    last_email_at: new Date(Date.now() - 10 * 60 * 1000).toISOString() }));
+  const refusedOnce = (record) =>
+    [`kv-cleanup: delete failed for acct_1 (record=${record} attempt=1 reason=kv_delete_error)`];
+
+  const change = makeEnv();
+  const { code } = await issueChangeCodeStateful(t, change);
+  cooledDown(change.kv, "emailchange:acct_1");
+  const send = change.email.send.bind(change.email);
+  change.email.send = async (message) => {
+    if (message.subject.includes("was changed")) {
+      assert.equal((await changeEmail(change.env, { new_email: "third@example.test" })).status, 200);
+    }
+    return send(message);
+  };
+  const changed = await withRefusedDeletes(t, change.kv, [],
+    () => changeEmail(change.env, { new_email: NEW_EMAIL, code }));
+  assert.equal(changed.response.status, 200);
+  assert.deepEqual(changed.logs, refusedOnce("emailchange-code"));
+  assert.equal(change.kv.json("emailchange-code:acct_1")?.new_email, "third@example.test",
+    "the retry must leave the later code of an e-mail change");
+
+  const recovery = makeEnv();
+  const first = await issueRecoveryCode(t, recovery);
+  cooledDown(recovery.kv, "recover:acct_1");
+  let asked = false;
+  mockCell(t, activeContactHandlers({ ":recover": async () => {
+    if (!asked) {
+      asked = true;
+      assert.equal((await recover(recovery.env)).status, 200);
+    }
+    return cellJSON(rotatedAccount());
+  } }));
+  const recovered = await withRefusedDeletes(t, recovery.kv, [], () => recover(recovery.env, "acct_1", { code: first }));
+  assert.equal(recovered.response.status, 200);
+  assert.deepEqual(recovered.logs, refusedOnce("recover-code"));
+  const later = extractCode(recovery.email.sent.at(-1));
+  assert.notEqual(later, first);
+  assert.equal((await recover(recovery.env, "acct_1", { code: later })).status, 200,
+    "the retry must leave the later recovery code");
+});
+
+test("a replay with a code that outlived its delete leaves one valid undo token", async (t) => {
+  const harness = makeEnv();
+  const { env, kv, email } = harness;
+  const { code, cellState } = await issueChangeCodeStateful(t, harness);
+  const { response } = await withRefusedDeletes(t, kv, ["emailchange-code:acct_1"],
+    () => changeEmail(env, { new_email: NEW_EMAIL, code }), { again: true });
+  assert.equal(response.status, 200);
   assert.equal(cellState.commits, 1);
   assert.equal(kv.keysWithPrefix("undoemail:").length, 1);
   const firstKey = kv.keysWithPrefix("undoemail:")[0];
@@ -1070,7 +1217,7 @@ test("a notice-sent crash replays without leaving two valid undo tokens", async 
   const replay = await changeEmail(env, { new_email: NEW_EMAIL, code });
   assert.equal(replay.status, 200);
   const undoKeys = kv.keysWithPrefix("undoemail:");
-  assert.equal(undoKeys.length, 1, "the crashed attempt's token was garbage-collected");
+  assert.equal(undoKeys.length, 1, "the earlier token was garbage-collected");
   assert.notEqual(undoKeys[0], firstKey, "the delivered replacement is the one live token");
   assert.equal(kv.json(undoKeys[0]).old_email, OWNER_EMAIL);
   const notices = undoNotices(email);
@@ -1083,10 +1230,11 @@ test("the undo revert burns the pending change so a stale code cannot re-commit"
   const harness = makeEnv();
   const { env, kv, email } = harness;
   const { code, cellState } = await issueChangeCodeStateful(t, harness);
-  // Crash after the notice left but before the terminal delete: the code
-  // stays armed while a live undo link is in the old inbox.
-  kv.failDeletes.add("emailchange:acct_1");
-  await assert.rejects(changeEmail(env, { new_email: NEW_EMAIL, code }));
+  // The code outlives both deletes: it stays armed while a live undo link is
+  // in the old inbox.
+  await withRefusedDeletes(t, kv, ["emailchange-code:acct_1"],
+    () => changeEmail(env, { new_email: NEW_EMAIL, code }), { again: true });
+  assert.notEqual(kv.json("emailchange-code:acct_1"), null);
   assert.equal(cellState.email, NEW_EMAIL);
   const undoToken = undoNotices(email).at(-1).text.match(/undo-email\/([0-9a-f]{64})/)[1];
 
@@ -1094,7 +1242,7 @@ test("the undo revert burns the pending change so a stale code cannot re-commit"
   const revert = await run(env, `/undo-email/${undoToken}`);
   assert.equal(revert.status, 200);
   assert.equal(cellState.email, OWNER_EMAIL, "the revert landed on the cell");
-  assert.equal(kv.json("emailchange:acct_1"), null, "the revert burns the armed operation");
+  assert.equal(kv.json("emailchange-code:acct_1"), null, "the revert burns the armed operation");
 
   // The stolen still-valid code must not pass the old-address guard again
   // and silently re-commit the change the owner just reverted.
@@ -1109,9 +1257,8 @@ test("post-commit crash replays never exhaust the attempt budget", async (t) => 
   const { env, kv } = harness;
   const { code, cellState } = await issueChangeCodeStateful(t, harness);
   for (let round = 0; round < 6; round += 1) {
-    kv.failDeletes.add("recover:acct_1");
-    kv.map.set("recover:acct_1", JSON.stringify({ code_hash: "cd".repeat(32) }));
-    await assert.rejects(changeEmail(env, { new_email: NEW_EMAIL, code }));
+    kv.failPutMatching("emailchange-undo:");
+    await assert.rejects(changeEmail(env, { new_email: NEW_EMAIL, code }), /injected KV put failure/);
     assert.ok(
       (kv.json("emailchange:acct_1").attempts ?? 0) <= 1,
       "a correct code resets the durable attempt budget every round",
@@ -1144,7 +1291,8 @@ test("a concurrent duplicate redeem converges to a single undo authority", async
       cellState.email = body.new_email;
       if (redeemBody && !nested) {
         // A second redeem of the same operation runs to completion while
-        // the first is still inside its cell commit.
+        // the first is still inside its cell commit, seconds long.
+        kv.nextSecond();
         nested = worker.fetch(
           new Request(`${ORIGIN}/v1/accounts/acct_1:change-email`, {
             method: "POST",
@@ -1155,6 +1303,7 @@ test("a concurrent duplicate redeem converges to a single undo authority", async
           { waitUntil: () => {} },
         );
         await nested;
+        kv.nextSecond();
       }
       return cellJSON({ email: body.new_email });
     },
@@ -1172,16 +1321,69 @@ test("a concurrent duplicate redeem converges to a single undo authority", async
     "the racing redeems converge to one live undo authority",
   );
   assert.equal(undoNotices(email).length, 1, "only one undo notice leaves");
-  assert.equal(kv.json("emailchange:acct_1"), null, "spent state is not resurrected");
+  assert.equal(kv.json("emailchange-code:acct_1"), null, "a spent code is not resurrected");
+});
+
+test("a request that replaces the code during the commit costs neither side: one undo link, one live code", async (t) => {
+  for (const later of ["third@example.test", NEW_EMAIL]) {
+    const harness = makeEnv();
+    const { env, kv, email } = harness;
+    const { code, cellState } = await issueChangeCodeStateful(t, harness);
+    const quota = kv.json("emailchange:acct_1");
+    quota.last_email_at = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    kv.map.set("emailchange:acct_1", JSON.stringify(quota));
+    // The second request reads the account just before the commit, and stores
+    // its code while the first redeem still waits for the cell.
+    const cellFetch = globalThis.fetch;
+    let second = null;
+    t.mock.method(globalThis, "fetch", async (input, init) => {
+      if (String(input).endsWith(":update-email") && !second) {
+        second = changeEmail(env, { new_email: later });
+        assert.equal((await second).status, 200);
+        kv.nextSecond();
+      }
+      return cellFetch(input, init);
+    });
+    const puts = [];
+    const put = env.DIRECTORY.put;
+    env.DIRECTORY.put = (key, ...rest) => {
+      puts.push(key);
+      return put(key, ...rest);
+    };
+    const first = await changeEmail(env, { new_email: NEW_EMAIL, code });
+    assert.equal(first.status, 200);
+    assert.equal(cellState.email, NEW_EMAIL);
+    assert.deepEqual(undoNotices(email).map((notice) => notice.to), [OWNER_EMAIL],
+      "the old address must get the undo link of the change that happened");
+    const [undoKey, ...others] = kv.keysWithPrefix("undoemail:");
+    assert.deepEqual(others, []);
+    assert.equal(kv.json(undoKey).old_email, OWNER_EMAIL);
+    assert.equal(kv.json(undoKey).new_email, NEW_EMAIL);
+    assert.deepEqual(puts.filter((key) => key !== "emailchange:acct_1").toSorted(),
+      ["emailchange-code:acct_1", "emailchange-undo:acct_1", undoKey].toSorted(), "one write per key");
+
+    // The code of the second request is live, and bound by the cell's state:
+    // it was asked for before the address moved.
+    assert.equal(kv.json("emailchange-code:acct_1").new_email, later);
+    const next = extractCode(email.sent.filter((mail) => mail.subject.startsWith("Confirm")).at(-1));
+    const redeemed = await changeEmail(env, { new_email: later, code: next });
+    assert.equal(redeemed.status, later === NEW_EMAIL ? 200 : 409);
+    assert.equal(cellState.commits, 1);
+
+    // The undo link works, and burns whatever code is still armed.
+    const undoToken = undoNotices(email)[0].text.match(/undo-email\/([0-9a-f]{64})/)[1];
+    assert.equal((await run(env, `/undo-email/${undoToken}`)).status, 200);
+    assert.equal(cellState.email, OWNER_EMAIL);
+    assert.equal(kv.json("emailchange-code:acct_1"), null);
+  }
 });
 
 test("a recovered older operation cannot clobber or revert a newer independent change", async (t) => {
   const harness = makeEnv();
   const { env, kv } = harness;
   const { code, cellState } = await issueChangeCodeStateful(t, harness);
-  kv.failDeletes.add("recover:acct_1");
-  kv.map.set("recover:acct_1", JSON.stringify({ code_hash: "cd".repeat(32) }));
-  await assert.rejects(changeEmail(env, { new_email: NEW_EMAIL, code }));
+  cellState.loseAnswer = true;
+  assert.equal((await changeEmail(env, { new_email: NEW_EMAIL, code })).status, 502);
   cellState.email = "independent@example.test"; // a newer independent change lands
 
   const replay = await changeEmail(env, { new_email: NEW_EMAIL, code });
@@ -1205,30 +1407,7 @@ test("a same-address redeem never mints a degenerate undo record", async (t) => 
   assert.equal(redeem.status, 200);
   assert.equal(cellState.commits, 1);
   assert.equal(kv.keysWithPrefix("undoemail:").length, 0, "old == new must never become an undo record");
-  assert.equal(kv.json("emailchange:acct_1"), null);
-});
-
-test("a pre-snapshot legacy state completes with the live-read fallback", async (t) => {
-  const { env, kv } = makeEnv();
-  seedAcct(kv);
-  seedCell(kv);
-  const { cellState } = statefulOwnerCell(t);
-  kv.map.set(
-    "emailchange:acct_1",
-    JSON.stringify({
-      code_hash: await sha256hex("123456789"),
-      code_expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-      new_email: NEW_EMAIL,
-      attempts: 0,
-      emails_sent: 1,
-    }),
-  );
-  const resp = await changeEmail(env, { new_email: NEW_EMAIL, code: "123-456-789" });
-  assert.equal(resp.status, 200);
-  assert.equal(cellState.commits, 1);
-  const undoKeys = kv.keysWithPrefix("undoemail:");
-  assert.equal(undoKeys.length, 1);
-  assert.equal(kv.json(undoKeys[0]).old_email, OWNER_EMAIL);
+  assert.equal(kv.json("emailchange-code:acct_1"), null);
 });
 
 // ---- Value-free logging -----------------------------------------------------
@@ -1334,10 +1513,9 @@ test("the recovery quota window is absolute and wrong attempts cannot extend it"
   assert.equal(kv.ttls.get("recover:acct_1"), 60);
   assert.equal(kv.json("recover:acct_1").attempts, 2, "attempts still count durably");
 
-  // The correct code still redeems inside the window and spends the state.
+  // The correct code still redeems inside the window.
   mockCell(t, { ":recover": () => cellJSON(rotatedAccount()) });
   assert.equal((await recover(env, "acct_1", { code })).status, 200);
-  assert.equal(kv.json("recover:acct_1"), null);
 });
 
 test("a superseding admitted request re-stamps the window; an outage never rewrites it", async (t) => {
@@ -1361,11 +1539,12 @@ test("a superseding admitted request re-stamps the window; an outage never rewri
   second.last_email_at = new Date(Date.now() - 10 * 60 * 1000).toISOString();
   kv.map.set("recover:acct_1", JSON.stringify(second));
   const sentBefore = kv.json("recover:acct_1").emails_sent;
+  const liveCode = kv.json("recover-code:acct_1");
   email.failNextSends = 1;
   assert.equal((await recover(env)).status, 200);
   const afterOutage = kv.json("recover:acct_1");
   assert.equal(afterOutage.emails_sent, sentBefore + 1, "the slot stays spent on a throw");
-  assert.equal(afterOutage.code_hash, second.code_hash, "the live code survives the failed supersede");
+  assert.deepEqual(kv.json("recover-code:acct_1"), liveCode, "the live code survives the failed supersede");
 });
 
 // ---- Missing EMAIL binding --------------------------------------------------
@@ -1416,7 +1595,7 @@ test("recovery after backend configuration has the intended quota", async (t) =>
   assert.equal((await recover(env)).status, 200);
   assert.equal(email.sent.length, 1);
   assert.equal(kv.json("recover:acct_1").emails_sent, 1);
-  assert.match(kv.json("recover:acct_1").code_hash, /^[0-9a-f]{64}$/);
+  assert.match(kv.json("recover-code:acct_1").code_hash, /^[0-9a-f]{64}$/);
 });
 
 test("undo failure pages never leak the token or either address", async (t) => {
@@ -1457,4 +1636,61 @@ test("a recovery request answers byte-identically while new hosted accounts are 
   assert.deepEqual(outcomes[1], outcomes[0]);
   assert.equal(outcomes[1].status, 200);
   assert.deepEqual(outcomes[1].sent, [OWNER_EMAIL]);
+});
+
+// ---- Codes and counters in separate KV records -----------------------------
+
+test("the attempt budget belongs to one code: a failed send does not refill it, a new code does", async (t) => {
+  const harness = makeEnv();
+  const { env, kv, email } = harness;
+  const cooledDown = () => {
+    const state = kv.json("recover:acct_1");
+    state.last_email_at = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    kv.map.set("recover:acct_1", JSON.stringify(state));
+  };
+  const first = await issueRecoveryCode(t, harness);
+  for (let i = 0; i < 5; i += 1) await recover(env, "acct_1", { code: "000-000-000" });
+  assert.equal((await recover(env, "acct_1", { code: first })).status, 429);
+  cooledDown();
+  email.failNextSends = 1;
+  assert.equal((await recover(env)).status, 200);
+  assert.equal((await recover(env, "acct_1", { code: first })).status, 429);
+  cooledDown();
+  assert.equal((await recover(env)).status, 200);
+  assert.equal(kv.json("recover:acct_1").emails_sent, 3, "attempts leave the send quota alone");
+  mockCell(t, { ":recover": () => cellJSON(rotatedAccount()) });
+  assert.equal((await recover(env, "acct_1", { code: extractCode(email.sent.at(-1)) })).status, 200);
+});
+
+test("a code whose quota record is not visible yet is refused and writes nothing", async (t) => {
+  const recovery = makeEnv();
+  const code = await issueRecoveryCode(t, recovery);
+  recovery.kv.map.delete("recover:acct_1");
+  assert.equal((await recover(recovery.env, "acct_1", { code })).status, 401);
+  assert.equal(recovery.kv.json("recover:acct_1"), null);
+
+  const change = makeEnv();
+  const { code: changeCode, cellState } = await issueChangeCodeStateful(t, change);
+  change.kv.map.delete("emailchange:acct_1");
+  assert.equal((await changeEmail(change.env, { new_email: NEW_EMAIL, code: changeCode })).status, 401);
+  assert.equal(change.kv.json("emailchange:acct_1"), null);
+  assert.equal(cellState.commits, 0);
+});
+
+test("a later change leaves the undo link of an earlier finished change in place", async (t) => {
+  const harness = makeEnv();
+  const { env, kv, email } = harness;
+  const { code } = await issueChangeCodeStateful(t, harness);
+  assert.equal((await changeEmail(env, { new_email: NEW_EMAIL, code })).status, 200);
+  const [first] = kv.keysWithPrefix("undoemail:");
+  assert.equal((await changeEmail(env, { new_email: "third@example.test" })).status, 429,
+    "a finished change does not lift the cooldown");
+  const state = kv.json("emailchange:acct_1");
+  state.last_email_at = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  kv.map.set("emailchange:acct_1", JSON.stringify(state));
+  assert.equal((await changeEmail(env, { new_email: "third@example.test" })).status, 200);
+  const next = extractCode(email.sent.at(-2));
+  assert.equal((await changeEmail(env, { new_email: "third@example.test", code: next })).status, 200);
+  assert.equal(kv.keysWithPrefix("undoemail:").length, 2);
+  assert.notEqual(kv.json(first), null);
 });

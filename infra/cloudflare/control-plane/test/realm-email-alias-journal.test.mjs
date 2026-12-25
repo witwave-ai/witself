@@ -320,6 +320,77 @@ test("after-images normalize order and reject derived, duplicate, or permanent d
   }), /bounded change limit/);
 });
 
+const REJECTED = { action: "rejected", admin_id: "adm_alias", reason: "no", decided_at: NOW };
+
+function rejection(changes = {}) {
+  const request = fixtureState().get(`request:${REQUEST}`);
+  return {
+    puts: [{
+      key: `request:${REQUEST}`,
+      value: { ...request, status: "rejected", decision: REJECTED, ...changes },
+    }],
+    deletes: ["claim:acme"],
+  };
+}
+
+test("after-images are in storage order", () => {
+  const keys = ["idem:test:a", "idem:test:B", "idem:test:1:a", "idem:test:1a"];
+  assert.deepEqual(
+    validateRealmEmailAliasAuthorityAfterImage({
+      puts: keys.map((key) => ({ key, value: {} })),
+      deletes: [],
+    }).puts.map(({ key }) => key),
+    ["idem:test:1:a", "idem:test:1a", "idem:test:B", "idem:test:a"],
+  );
+});
+
+test("a claim is deleted only with the rejection of its request", () => {
+  const state = fixtureState();
+  const rejected = applyRealmEmailAliasAuthorityAfterImage(state, rejection());
+  assert.equal(rejected.has("claim:acme"), false);
+  assert.equal(validateRealmEmailAliasRecoveredState(rejected).claims, 0);
+  for (const afterImage of [
+    { puts: [], deletes: ["claim:acme"] },
+    rejection({ status: "pending_review" }),
+    rejection({ alias: "other" }),
+    // The end of an approval that failed. Its claim stays as a tombstone.
+    rejection({ decision: { ...REJECTED, action: "approved" } }),
+  ]) {
+    assert.throws(
+      () => validateRealmEmailAliasAuthorityAfterImage(afterImage),
+      /cannot delete canonical authority key: claim:acme/,
+    );
+  }
+  for (const changes of [
+    { assignment_kind: "customer" },
+    { retired_at: NOW },
+    { request_id: "earq_bbbbbbbbbbbbbbbb" },
+  ]) {
+    const other = new Map(state);
+    other.set("claim:acme", { ...state.get("claim:acme"), ...changes });
+    assert.throws(
+      () => applyRealmEmailAliasAuthorityAfterImage(other, rejection()),
+      /deleted claim is not that of the rejected request/,
+    );
+  }
+});
+
+test("recovery knows which rejected request has no claim", () => {
+  const withRequest = (changes, claim) => {
+    const state = fixtureState();
+    const key = `request:${REQUEST}`;
+    state.set(key, { ...state.get(key), status: "rejected", ...changes });
+    if (claim) state.set("claim:acme", { ...state.get("claim:acme"), ...claim });
+    else state.delete("claim:acme");
+    return () => validateRealmEmailAliasRecoveredState(state);
+  };
+  const failed = { decision: { ...REJECTED, action: "approved" } };
+  withRequest({ decision: REJECTED })();
+  withRequest(failed, { retired_at: NOW })();
+  assert.throws(withRequest({ decision: REJECTED }, {}), /graph is inconsistent/);
+  assert.throws(withRequest(failed), /request has no matching claim/);
+});
+
 test("journal entry construction is canonical and validation detects tampering", async () => {
   const built = await buildRealmEmailAliasJournalEntry(journalInput());
   assert.equal(built.hash, built.entry.entry_hash);

@@ -1025,6 +1025,9 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 	}
 	runtimeCLI, err := findRuntimeCLIWithEnvironment(runtime, openClawEnvironment)
 	if err != nil {
+		if runtime == transcriptcapture.RuntimeCursor && !strings.Contains(err.Error(), cursorDesktopAppHint) {
+			err = fmt.Errorf("%w; %s", err, cursorDesktopAppHint)
+		}
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 		return 1
 	}
@@ -4209,7 +4212,7 @@ func findRuntimeCLIWithEnvironment(runtime string, environment map[string]string
 		if path, err := exec.LookPath("cursor"); err == nil {
 			candidates = append(candidates, path)
 		}
-		probeArgs = []string{"mcp", "--help"}
+		// identifyCursorCLI below runs the probe.
 	case transcriptcapture.RuntimeOpenClaw:
 		candidates = append(candidates, strings.TrimSpace(os.Getenv("OPENCLAW_CLI_PATH")))
 		if path, err := exec.LookPath("openclaw"); err == nil {
@@ -4247,6 +4250,8 @@ func findRuntimeCLIWithEnvironment(runtime string, environment map[string]string
 	seen := map[string]bool{}
 	foundExistingCandidate := false
 	foundIncompatibleCandidate := false
+	grokAsCursorCLI := ""
+	foundOtherCursorCLI := false
 	probeTimeout := runtimeCLICapabilityProbeTimeout
 	if runtime == transcriptcapture.RuntimeOpenClaw {
 		probeTimeout = openClawCLIReadTimeout
@@ -4266,9 +4271,24 @@ func findRuntimeCLIWithEnvironment(runtime string, environment map[string]string
 			continue
 		}
 		foundExistingCandidate = true
+		// The desktop launcher `cursor` is not a cursor-agent, so it does not
+		// hide that the only cursor-agent here is Grok Build.
+		cursorAgent := runtime == transcriptcapture.RuntimeCursor && filepath.Base(candidatePath) != "cursor"
 		if err := validateRuntimeCLIPlatformBoundary(candidatePath); err != nil {
+			foundOtherCursorCLI = foundOtherCursorCLI || cursorAgent
 			if errors.Is(err, errRuntimeCLIIncompatible) {
 				foundIncompatibleCandidate = true
+			}
+			continue
+		}
+		if runtime == transcriptcapture.RuntimeCursor {
+			switch identifyCursorCLI(candidatePath) {
+			case cursorCLICursor:
+				return candidatePath, nil
+			case cursorCLIGrok:
+				grokAsCursorCLI = defaultString(grokAsCursorCLI, candidatePath)
+			default:
+				foundOtherCursorCLI = foundOtherCursorCLI || cursorAgent
 			}
 			continue
 		}
@@ -4293,23 +4313,23 @@ func findRuntimeCLIWithEnvironment(runtime string, environment map[string]string
 			cancel()
 			continue
 		}
-		var capabilityOutput *antigravityValidationOutput
-		if runtime == transcriptcapture.RuntimeCursor {
-			capabilityOutput = &antigravityValidationOutput{limit: antigravityPluginValidationOutputLimit}
-			cmd.Stdout = capabilityOutput
-			cmd.Stderr = capabilityOutput
-		}
 		err := cmd.Run()
 		cleanup()
 		cancel()
-		if err == nil && (runtime != transcriptcapture.RuntimeCursor || strings.Contains(capabilityOutput.String(), "Manage MCP servers")) {
+		if err == nil {
 			return candidatePath, nil
 		}
+	}
+	if grokAsCursorCLI != "" && !foundOtherCursorCLI {
+		return "", cursorCLIIsGrokError(grokAsCursorCLI)
 	}
 	if foundIncompatibleCandidate {
 		return "", fmt.Errorf("%w: %s resolved to a Windows executable; install and run both Witself and the provider CLI inside the same Windows or WSL environment", errRuntimeCLIIncompatible, runtime)
 	}
 	if foundExistingCandidate {
+		if runtime == transcriptcapture.RuntimeCursor {
+			return "", fmt.Errorf("%w: no cursor executable passed its MCP capability probe; %s", errRuntimeCLICapability, cursorDesktopAppHint)
+		}
 		return "", fmt.Errorf("%w: no %s executable passed its MCP capability probe", errRuntimeCLICapability, runtime)
 	}
 	return "", fmt.Errorf("no %s executable with MCP support was found", runtime)
@@ -4343,6 +4363,10 @@ func registerMCP(runtime, runtimeCLI, witselfExecutable, account, realm, agent, 
 	if runtime == transcriptcapture.RuntimeCursor {
 		if err := registerCursorMCP(serveArgs); err != nil {
 			return err
+		}
+		if err := requireCursorCLI(runtimeCLI); err != nil {
+			_ = unregisterCursorMCP()
+			return fmt.Errorf("approve Cursor MCP: %w", err)
 		}
 		output, err := runLegacyProviderCLI(runtimeCLI, 15*time.Second, "mcp", "enable", "witself")
 		if err != nil {
@@ -4394,7 +4418,7 @@ func runtimeMCPServeArgs(runtime, witselfExecutable, account, realm, agent, loca
 
 func unregisterMCP(runtime, runtimeCLI string) error {
 	if runtime == transcriptcapture.RuntimeCursor {
-		if runtimeCLI != "" {
+		if requireCursorCLI(runtimeCLI) == nil {
 			_, _ = runLegacyProviderCLI(runtimeCLI, 15*time.Second, "mcp", "disable", "witself")
 		}
 		removeErr := unregisterCursorMCP()

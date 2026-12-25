@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -8,6 +9,7 @@ import {
 import {
   DurableTargetCellCoordinator,
 } from "../src/target-cell-coordinator.mjs";
+import { limitKeyWrites } from "./fixtures/kv-write-limit.mjs";
 
 const PROVISION = "11111111-1111-4111-8111-111111111111";
 const ACCOUNT = "acct_signup";
@@ -142,6 +144,8 @@ class CellService {
     this.calls = [];
     this.ambiguousFirst = false;
     this.activated = false;
+    this.closed = false;
+    this.contactUnavailable = false;
     this.exactRouteUnavailable = false;
     this.omitConsentEcho = false;
     this.mismatchConsentEcho = false;
@@ -160,6 +164,15 @@ class CellService {
         { error: "not found" },
         { status: 404 },
       );
+    }
+    if (url.endsWith(`/v1/accounts/${ACCOUNT}:contact`)) {
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers.Authorization, "Bearer token-cell-a");
+      if (this.contactUnavailable) throw new Error("simulated cell outage");
+      return Response.json({
+        account_id: ACCOUNT,
+        status: this.closed ? "closed" : this.activated ? "active" : "pending",
+      });
     }
     const input = JSON.parse(init.body);
     this.calls.push({ url, input });
@@ -183,7 +196,7 @@ class CellService {
         { status: 409 },
       );
     }
-    if (this.activated) {
+    if (this.activated || this.closed) {
       return Response.json(
         { error: "provision receipt is no longer pending" },
         { status: 409 },
@@ -356,6 +369,7 @@ function harness({
   verifyTurnstile,
   consumeCounter,
   recordObservation,
+  now = () => new Date("2026-07-25T12:00:00.000Z"),
 } = {}) {
   directory ??= new KV(Object.fromEntries(
     cells.map((entry) => [`cell:${entry.name}`, entry]),
@@ -381,7 +395,7 @@ function harness({
       verifyTurnstile,
       consumeCounter,
       recordObservation,
-      now: () => new Date("2026-07-25T12:00:00.000Z"),
+      now,
     },
   );
   return {
@@ -870,6 +884,216 @@ test("email intent is durable before send so retry cannot duplicate delivery", a
   );
   assert.equal((await setup.runtime.fetch(signupRequest())).status, 201);
   assert.equal(deliveries, 1);
+});
+
+// A sign-up whose runs are hours apart. A run can be stopped at one write to
+// its storage, before or after that write is saved, and is then lost.
+function laterRuns({ target } = {}) {
+  let clock = Date.parse("2026-07-25T04:00:00.000Z");
+  const storage = new Storage();
+  const save = storage.put.bind(storage);
+  const run = {
+    stopBefore: () => false,
+    stopAfter: () => false,
+    emails: [],
+    later(minutes) { clock += minutes * 60_000; },
+    now: () => new Date(clock).toISOString(),
+    entry: () => run.directory.value(`pending:${ACCOUNT}`),
+    signup: async () =>
+      (await run.runtime.fetch(signupRequest())).status,
+  };
+  storage.put = async (key, value) => {
+    if (run.stopBefore(value)) throw new Error("simulated stop before a save");
+    await save(key, value);
+    if (run.stopAfter(value)) throw new Error("simulated stop after a save");
+  };
+  // For each email, where the window began when it went out.
+  const sendVerification = async () => {
+    run.emails.push(run.entry().created_at);
+    return true;
+  };
+  const { runtime, directory, service } = harness({
+    storage, target, sendVerification, now: () => new Date(clock),
+  });
+  return Object.assign(run, { runtime, directory, service, storage });
+}
+
+test("the window to confirm begins with the first email, wherever an earlier run stopped", async (t) => {
+  const phases = [
+    "initialized", "invite_reserved", "cell_selected", "protocol_verified",
+    "target_reserved", "cell_acknowledged", "target_attached",
+    "pending_projected", "route_projected", "resident_promoted", "completed",
+  ];
+  for (const version of ["this version", "an earlier version"]) {
+    for (const phase of phases) {
+      await t.test(`${version}: ${phase}`, async () => {
+        const run = laterRuns();
+        run.stopAfter = (state) => state.phase === phase;
+        assert.equal(await run.signup(), 500);
+        run.stopAfter = () => false;
+        if (version === "an earlier version") {
+          // It saved no window and wrote the start of the attempt.
+          const { window_started_at: _window, ...state } = await run.storage.get("account-signup");
+          await run.storage.put("account-signup", state);
+          if (run.entry()) {
+            await run.directory.put(`pending:${ACCOUNT}`,
+              JSON.stringify({ ...run.entry(), created_at: state.created_at }));
+          }
+        }
+
+        run.later(8.4 * 60);
+        const emailed = run.now();
+        assert.equal(await run.signup(), 201);
+        assert.deepEqual(run.emails, [emailed]);
+        assert.deepEqual(run.entry(), {
+          cell: "cell-a", created_at: emailed, route_epoch: 0, provision_id: PROVISION,
+        });
+        const { window_started_at: saved } = await run.storage.get("account-signup");
+        assert.equal(saved, emailed);
+
+        // Neither a repeated run nor the count of a resent email is undone.
+        const resent = { ...run.entry(), emails_sent: 2, last_email_at: emailed };
+        await run.directory.put(`pending:${ACCOUNT}`, JSON.stringify(resent));
+        for (let repeat = 0; repeat < 3; repeat++) {
+          run.later(19);
+          assert.equal(await run.signup(), 201);
+        }
+        assert.deepEqual(run.entry(), resent);
+        assert.deepEqual(run.emails, [emailed]);
+      });
+    }
+  }
+});
+
+test("runs that fail before the email do not extend the window", async () => {
+  const target = new TargetAuthority();
+  const request = target.request.bind(target);
+  let refuse = true;
+  target.request = async (cellName, path, payload) => {
+    if (refuse && path === "/provision/promote") throw new Error("simulated refusal");
+    return request(cellName, path, payload);
+  };
+  const run = laterRuns({ target });
+  run.stopAfter = (state) => state.phase === "initialized";
+  assert.equal(await run.signup(), 500);
+  run.stopAfter = () => false;
+  run.later(8.4 * 60);
+  const created = run.now();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.equal(await run.signup(), 500);
+    assert.equal(run.entry().created_at, created);
+    run.later(30);
+  }
+  refuse = false;
+  assert.equal(await run.signup(), 201);
+  assert.deepEqual(run.emails, [run.now()]);
+});
+
+test("a run that stops at the first email leaves one window and at most one email", async (t) => {
+  // An earlier run stopped with everything done except the email.
+  const beforeEmail = async () => {
+    const run = laterRuns();
+    run.stopAfter = (state) => state.phase === "completed";
+    assert.equal(await run.signup(), 500);
+    run.stopAfter = () => false;
+    run.later(50);
+    return run;
+  };
+
+  await t.test("KV refuses the new window", async () => {
+    const run = await beforeEmail();
+    const put = run.directory.put.bind(run.directory);
+    run.directory.put = async () => { throw new Error("KV PUT failed: 429 Too Many Requests"); };
+    assert.equal(await run.signup(), 500);
+    assert.deepEqual(run.emails, [], "no email with a deadline that is not true");
+    run.directory.put = put;
+    assert.equal(await run.signup(), 201);
+    assert.deepEqual(run.emails, [run.now()]);
+  });
+
+  await t.test("before the email is on record", async () => {
+    const run = await beforeEmail();
+    run.stopBefore = (state) => state.email_attempted;
+    assert.equal(await run.signup(), 500);
+    run.stopBefore = () => false;
+    run.later(50);
+    assert.equal(await run.signup(), 201);
+    assert.deepEqual(run.emails, [run.now()]);
+  });
+
+  await t.test("after the email is on record", async () => {
+    const run = await beforeEmail();
+    run.stopAfter = (state) => state.email_attempted;
+    assert.equal(await run.signup(), 500);
+    run.stopAfter = () => false;
+    const recorded = run.now();
+    run.later(50);
+    assert.equal(await run.signup(), 201);
+    assert.deepEqual(run.emails, []);
+    assert.equal(run.entry().created_at, recorded);
+  });
+});
+
+test("the window is renewed before the first email once the entry is more than ten seconds old", async () => {
+  for (const [seconds, renewed] of [[10, false], [11, true]]) {
+    const run = laterRuns();
+    run.stopAfter = (state) => state.phase === "pending_projected";
+    assert.equal(await run.signup(), 500);
+    run.stopAfter = () => false;
+    const recorded = run.now();
+    run.later(seconds / 60);
+    assert.equal(await run.signup(), 201);
+    assert.deepEqual(run.emails, [renewed ? run.now() : recorded], `${seconds} seconds`);
+  }
+});
+
+test("an immediate retry does not write the pending entry twice within a second", async () => {
+  const run = laterRuns();
+  limitKeyWrites(run.directory);
+  run.stopAfter = (state) => state.phase === "pending_projected";
+  assert.equal(await run.signup(), 500);
+  run.stopAfter = () => false;
+  assert.equal(await run.signup(), 201);
+  assert.deepEqual(run.emails, [run.now()]);
+});
+
+test("finishing a sign-up whose account was closed says how to start again", async () => {
+  const setup = harness();
+  assert.equal((await setup.runtime.fetch(signupRequest())).status, 201);
+  const refusal = async () => {
+    const response = await setup.runtime.fetch(signupRequest());
+    assert.equal(response.status, 409);
+    return (await response.json()).error;
+  };
+  const refused = "provision receipt is no longer pending";
+
+  setup.service.closed = true;
+  assert.match(await refusal(), /^the account of this sign-up is closed: .* repeat the command with --name /);
+  setup.service.contactUnavailable = true;
+  assert.equal(await refusal(), refused);
+
+  Object.assign(setup.service, { closed: false, activated: true, contactUnavailable: false });
+  assert.equal(await refusal(), refused);
+});
+
+test("a refused replay before the email says closed only for an account it knows to be closed", async () => {
+  for (const [phase, message] of [
+    ["pending_projected", /^the account of this sign-up is closed: /],
+    ["target_reserved", /^provision receipt is no longer pending$/],
+  ]) {
+    const run = laterRuns();
+    // With target_reserved the cell made the account, and its answer was lost.
+    if (phase === "target_reserved") run.stopBefore = (state) => state.phase === "cell_acknowledged";
+    else run.stopAfter = (state) => state.phase === phase;
+    assert.equal(await run.signup(), 500);
+    Object.assign(run, { stopBefore: () => false, stopAfter: () => false });
+    assert.equal((await run.storage.get("account-signup")).phase, phase);
+    run.service.closed = true;
+    const response = await run.runtime.fetch(signupRequest());
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, message);
+    assert.deepEqual(run.emails, []);
+  }
 });
 
 test("invite authority consumes one exact use across retries", async () => {
@@ -1557,52 +1781,90 @@ test("configured open signup provisions without reserving an invite", async () =
   assert.equal(setup.placements(), 1);
 });
 
-test("open signup checks both allowances before requiring consent", async () => {
+const openSignupEnv = {
+  CP_SIGNUP_OPEN: "true",
+  CP_SIGNUP_TURNSTILE_ENABLED: "true",
+  CP_SIGNUP_TURNSTILE_SECRET_KEY: "server-secret",
+  CP_SIGNUP_DAILY_LIMIT_PER_IP: "5",
+  CP_SIGNUP_DAILY_LIMIT_GLOBAL: "10",
+};
+
+test("open signup refuses missing or malformed consent before the token is spent", async () => {
+  const required =
+    "consent_terms_version and consent_privacy_version are required for open signup";
+  const together =
+    "consent_terms_version and consent_privacy_version must be provided together";
+  const consent = {
+    consent_terms_version: "terms-2026-08-28",
+    consent_privacy_version: "privacy-2026-08-28",
+  };
   for (const { fields, error } of [
+    { fields: {}, error: required },
+    { fields: { consent_terms_version: "", consent_privacy_version: null }, error: required },
+    { fields: { consent_terms_version: "terms-2026-08-28" }, error: together },
+    { fields: { consent_privacy_version: "privacy-2026-08-28" }, error: together },
+    { fields: { ...consent, consent_terms_version: 7 }, error: "consent versions must be strings" },
     {
-      fields: {},
-      error:
-        "consent_terms_version and consent_privacy_version are required for open signup",
-    },
-    {
-      fields: { consent_terms_version: "terms-2026-08-28" },
-      error:
-        "consent_terms_version and consent_privacy_version must be provided together",
+      fields: { ...consent, consent_terms_version: "person@example.com" },
+      error: "consent versions must be 1 to 64 characters, starting with an alphanumeric and containing only alphanumerics, dots, underscores, or hyphens",
     },
   ]) {
     const events = [];
     const setup = harness({
-      env: {
-        CP_SIGNUP_OPEN: "true",
-        CP_SIGNUP_TURNSTILE_ENABLED: "true",
-        CP_SIGNUP_TURNSTILE_SECRET_KEY: "server-secret",
-        CP_SIGNUP_DAILY_LIMIT_PER_IP: "5",
-        CP_SIGNUP_DAILY_LIMIT_GLOBAL: "10",
-      },
-      verifyTurnstile: async () => {
-        events.push("turnstile");
+      env: openSignupEnv,
+      verifyTurnstile: async ({ token }) => {
+        events.push(token);
         return { ok: true };
       },
       consumeCounter: async (input) => {
-        events.push(input.scope === "signup-counter:global"
-          ? "global"
-          : "ip");
+        events.push(input.scope === "signup-counter:global" ? "global" : "ip");
         return { allowed: true };
       },
     });
-
-    const response = await setup.runtime.fetch(signupRequest({
+    const request = {
       invite: "",
       source_ip: "203.0.113.33",
-      turnstile_token: "valid-token",
-      ...fields,
-    }));
+      turnstile_token: "single-use-token",
+    };
+
+    const response = await setup.runtime.fetch(signupRequest({ ...request, ...fields }));
     assert.equal(response.status, 400);
     assert.equal((await response.json()).error, error);
-    assert.deepEqual(events, ["turnstile", "ip", "global"]);
+    assert.deepEqual(events, []);
     assert.equal(setup.storage.values.has("account-signup"), false);
     assert.equal(setup.inviteReservations(), 0);
+
+    // The person adds the consent and sends the same token again.
+    const retry = await setup.runtime.fetch(signupRequest({ ...request, ...consent }));
+    assert.equal(retry.status, 201);
+    assert.deepEqual(events, ["single-use-token", "ip", "global"]);
   }
+});
+
+test("a preflight without consent that an earlier version saved is still removed and refused", async () => {
+  let counterFails = true;
+  const setup = harness({
+    env: openSignupEnv,
+    verifyTurnstile: async () => ({ ok: true }),
+    consumeCounter: async () => {
+      if (counterFails) throw new Error("counter unavailable");
+      return { allowed: true };
+    },
+  });
+  const request = { invite: "", source_ip: "203.0.113.33", turnstile_token: "token" };
+  await setup.runtime.fetch(signupRequest({
+    ...request, consent_terms_version: "terms-1", consent_privacy_version: "privacy-1",
+  }));
+  const saved = setup.storage.values.get("account-signup");
+  assert.equal(saved.phase, "abuse_preflight");
+  saved.request_fingerprint = createHash("sha256")
+    .update(JSON.stringify([PROVISION, "person@example.com", "Person", ""])).digest("hex");
+
+  counterFails = false;
+  const response = await setup.runtime.fetch(signupRequest(request));
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /are required for open signup/);
+  assert.equal(setup.storage.values.has("account-signup"), false);
 });
 
 test("open signup refuses a failed Turnstile before counters", async () => {

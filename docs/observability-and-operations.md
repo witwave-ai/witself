@@ -135,8 +135,8 @@ The realm-email-alias authority journal status is deliberately value-free:
 enabled/required, exact sequence/hash/epoch fences, pending/fork flags, bounded
 scan counts, recovery phase, authority/derived key counts, and state digest.
 Neither journal entries nor operator errors are copied into Prometheus labels.
-Bootstrap/checkpoint leave an observable write freeze until completion; a hash
-fork leaves a permanent local fence. Empty-target recovery exposes bounded
+Bootstrap/checkpoint leave an observable write freeze until they complete or an
+operator abandons them; a hash fork leaves a permanent local fence. Empty-target recovery exposes bounded
 `replay`, `replayed`, `rebuild`, `sealed`, or `failed` state. A sealed target is
 not evidence of cutover: no runtime or administrative route automatically
 changes the active Durable Object name.
@@ -1883,15 +1883,27 @@ container is called to collect these observations.
 Every five-minute maintenance tick reads that singleton, scans pending accounts
 sequentially, and writes one value-free `config:signup_observation` KV document.
 The document contains only schema version, observation time, the counts
-and the pending scan's aggregate count, oldest creation time and completeness.
+and the pending scan's aggregate count, oldest window start and completeness.
 The public scrape reads only that document, with its own five-second deadline.
 A missing, invalid or unreadable document emits only `witself_signup_metrics_up
 0`; it does not turn healthy probe HTTP 200 into 503. A failed singleton read
 preserves the previous document and lets its timestamp age.
 
+After that write the same tick reads the legal documents exactly as a signup
+does, with the same 15-second limit, and writes the answer and its time to
+`config:signup_legal_observation`. No open signup passes while this read fails,
+and the counters above cannot show it. The answer has its own document, so a
+hanging legal service neither delays nor suppresses the counts. The scrape
+reads this second document beside the first, with its own five-second deadline.
+It publishes 1 only for an answer of 1 that is at most 15 minutes old, 0 for any
+other stored answer, and no series before the first check. While
+`CP_SIGNUP_LEGAL_ENFORCEMENT` is not `true`, signup does not need the documents
+and the answer is 1 without a read.
+
 | Series | Meaning |
 |---|---|
 | `witself_signup_metrics_up` | A strictly valid document is readable; independent of its age or scan completeness. |
+| `witself_signup_legal_up` | The last check read usable legal documents and is at most 15 minutes old. Absent until the first check. |
 | `witself_signup_observed_timestamp_seconds` | Publication time of the last successful maintenance observation, as Unix seconds. |
 | `witself_signup_events_total{event="started"}` | New-provision attempts admitted to the runtime's identity and fingerprint checks. |
 | `witself_signup_events_total{event="provisioned"}` | Transitions to completed provisioning. |
@@ -1908,7 +1920,7 @@ preserves the previous document and lets its timestamp age.
 | `witself_signup_verification_email_total{context="resend",outcome="failed"}` | Failed verification-email resends. |
 | `witself_signup_pending_scan_complete` | All listed pending keys fit within the scan's bounds and the listing ended. |
 | `witself_signup_pending_accounts` | Non-null pending values observed; omitted if the first list failed. |
-| `witself_signup_pending_oldest_age_seconds` | Age at scrape time of the earliest parseable pending creation time observed, clamped to zero; omitted when the count is unknown. |
+| `witself_signup_pending_oldest_age_seconds` | Age at scrape time of the earliest parseable window start observed, clamped to zero; omitted when the count is unknown. The window to verify begins with the first verification email, or with the account while a signup has stopped before that email. It is the time the reaper compares with its TTL. |
 
 Counters are totals since the singleton was created. Record calls are
 best-effort: increments can be lost when a record times out, and a timed-out
@@ -1932,11 +1944,11 @@ an exact simultaneous census. Only a KV call still stuck at the outer ten-second
 guard suppresses publication from the scan and leaves the old document unchanged,
 preventing a subsequent write from overlapping that unabortable operation.
 
-The KV cost is at most one list, 500 reads and one write per five-minute tick:
+The KV cost is at most one list, 500 reads and two writes per five-minute tick:
 about 4.3 million KV reads per 30-day month at the cap, and fewer while there
 are fewer pending accounts. Snapshot and document-write deadlines are each
-five seconds. The task never holds more than one KV or Durable Object call at
-a time.
+five seconds. The task never holds more than one KV, Durable Object or legal
+service call at a time.
 
 The closed label vocabulary is `event` (`started`, `provisioned`,
 `provision_failed`, `verified`), `reason` (`quota_per_ip`, `quota_global`,

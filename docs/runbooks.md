@@ -114,7 +114,10 @@ still deploy the legal Worker and control plane from the same tag. See the
 ## Check account status
 
 New accounts stay **pending** until the owner clicks the emailed verification
-link. Run `witself account resend-verification` to send a fresh one. If the
+link. The time to do so begins with that first email, which names it; an account
+that is not verified by then is closed, and its owner can sign up again. Run
+`witself account resend-verification` to send a fresh link. It names the time
+that is left and does not extend it. If the
 server redirects the request, the CLI stops and shows only the destination
 scheme and host when available. Check the address independently before
 retrying with `--endpoint`.
@@ -167,7 +170,12 @@ Do not substitute an unquoted `*`; the shell can expand it to filenames before
 Witself receives the command. Bulk install skips runtimes that are undetected or
 unsupported on the current platform, continues after an individual failure, and
 does not roll back earlier successful runtimes. On native Windows, Cursor is
-WSL-only; install both Cursor and Witself inside the same WSL distribution.
+WSL-only: the vendor's native Windows installer has not been tested with
+Witself, so install both the Cursor CLI and Witself inside the same WSL
+distribution. Cursor is now the Grok Build desktop app; `witself install cursor`
+covers its files and the older Cursor CLI, and `witself install grok` covers the
+Grok Build terminal. `witself install cursor` needs the Cursor CLI installed, even
+when only the desktop app is used.
 Native Windows Claude Code and Grok Build install core MCP/routing without
 transcript hooks, while Windows Codex receives user-scoped hooks.
 
@@ -432,8 +440,9 @@ and operator procedures that Git does not record. An evacuation archive of a
 closed account is kept as durable retention and is never restored, so the
 purge does not reach it. Stripe keeps its own billing records. The control
 plane's directory keeps routing entries without the email address. An email
-change keeps the old and new addresses in a control-plane record that expires
-24 hours after its last write; its revert record keeps both for 48 hours.
+change keeps the old and new addresses in a control-plane record that is
+deleted when its code is used and otherwise expires after 30 minutes; its
+revert record keeps both for 48 hours.
 
 **Reply.** Answer within 30 days of the request and say what was done. For a
 closed account, give the closure time and the earliest purge time, 720 hours
@@ -455,6 +464,22 @@ route generation, publishes the canonical tombstone, and commits the cell
 soft-delete. A response such as `close accepted (publish_retired)` is success:
 the durable alarm continues the same operation until complete. Repeating the
 same CLI command uses the same deterministic idempotency key and is safe.
+
+An error that says the realm still has agents or aliases, or does not exist,
+changes nothing and is final, unless an earlier close of the realm was already
+accepted: no close stays behind that could retire the realm later. A close that
+has fenced the cell is kept and finished even if a repeat answers such an error.
+Remove what is left and run the command again. An accepted close goes on through
+timeouts and unavailable cells, but until the cell is fenced it also ends at the
+first such refusal; the realm then stays in `witself realm list`. The
+control-plane log shows each end as `realm_close_order_ended`, without account
+or realm.
+
+Releases before this rule kept a refused close and retried it at least hourly.
+Their stored orders do not say whether they were refused or only failed. At its
+next retry, such an order goes on if it never failed or if the cell is already
+fenced for it. Any other ends with `reason` `needs_new_request`, and the realm
+closes only when the command is run again.
 
 Do not bypass this path by calling the managed cell's realm-delete endpoint;
 the cell refuses that operation before its canonical retirement fence exists.
@@ -4092,11 +4117,14 @@ are both required on every journal/recovery request.
 
 Choose one durable idempotency key and reason. Repeat the byte-equivalent call
 with the same key until `.complete` is `true`; every incomplete or failed step
-leaves authority writes frozen. Never change the active registry object during
-this loop. A `503` with code
-`realm_email_alias_journal_operational_work_active` is the one pre-freeze
-exception: an ordinary request or alarm was already in flight, no maintenance
-state was installed, and the same call should be retried after that work ends.
+leaves authority writes and the mail edge's route lookups frozen. Never change
+the active registry object during this loop.
+
+Only the first call can fail without a freeze; `GET` on the journal then shows
+`"bootstrap": null`. It refuses a registry that could not be recovered, a journal
+bucket it cannot read, and a stream that is already in use. A `503` with code
+`realm_email_alias_journal_operational_work_active` means that an ordinary
+request or alarm was in flight; retry the same call after that work ends.
 
 ```sh
 BOOTSTRAP_KEY="${BOOTSTRAP_KEY:?set one durable bootstrap idempotency key}"
@@ -4173,6 +4201,58 @@ jq -e '.complete == true' <<<"$RESPONSE" >/dev/null || exit 1
 
 Use the returned checkpoint head, not a guessed or older journal position, for
 the recovery drill.
+
+### Abandon a run that cannot finish
+
+First repeat the run's own request, which is right after a timeout or an R2
+outage. A `503` with code `realm_email_alias_journal_unavailable` or
+`realm_email_alias_journal_operational_work_active` can pass, and one with
+`realm_email_alias_journal_write_frozen` means that the request is not the run's
+own. Abandon the run when it answers the same `409`, or a `503` with any other
+code, each time: it can never finish, and until it ends, alias changes, realm
+closes, and route lookups answer `503`.
+
+```sh
+ABANDON_KEY="${ABANDON_KEY:?set one new idempotency key}"
+ABANDON_REASON="${ABANDON_REASON:?set why the run cannot finish}"
+
+jq -nc --arg reason "$ABANDON_REASON" --arg key "$ABANDON_KEY" \
+  '{reason:$reason,idempotency_key:$key}' |
+  curl --fail-with-body --silent --show-error \
+    -H "$ADMIN_AUTH" \
+    -H "$RECOVERY_AUTH" \
+    -H 'Content-Type: application/json' \
+    --data-binary @- \
+    "$JOURNAL_API:abandon" | jq .
+```
+
+`"phase": "abandoned"` means that the freeze is over. The alias audit lists it as
+`authority_journal.maintenance_abandoned` with the administrator and the reason.
+In an existing journal this is itself an entry, so while R2 is unavailable it
+fails with the freeze in place; repeat the same request.
+
+- A `409` that the run has written its result means that it can finish. Repeat
+  the run's own request instead.
+- An abandoned run cannot be resumed. Stop the loop that repeats its request, and
+  find the cause before starting another with a new key.
+- The pages of an abandoned bootstrap stay in R2 and belong to no journal. If
+  `CP_REALM_EMAIL_ALIAS_AUTHORITY_STREAM_ID` is configured, the next bootstrap
+  needs another, never used id. Do not delete the pages.
+- If `CP_REALM_EMAIL_ALIAS_AUTHORITY_JOURNAL_ENABLED` is already `true`, the
+  registry stays closed after an abandoned bootstrap until one completes.
+
+### Journals of earlier releases
+
+Earlier releases ordered keys by language rules instead of bytes. Their journals
+and checkpoints stay valid: recovery accepts both orders. A run they left frozen
+is either finished by repeating its request or ends in a `409` and is abandoned.
+
+Do not run a checkpoint or a recovery after going back to such a release. It
+cannot read an entry that this release wrote if its keys sort differently, nor
+one that rejects an alias request, and a checkpoint of a registry with a rejected
+request leaves it frozen without this command. If the change that was in flight
+when it was rolled back is such an entry, that release also refuses every write.
+Going forward again resolves all of these.
 
 ### Recover only into a named empty target
 
@@ -5317,7 +5397,8 @@ still follow-up work. Keep diagnostic evidence value-free.
 
 Deploy and live-check the observation capability before merging these rules.
 Within 15 minutes of the control-plane deployment, confirm metrics-up is 1,
-the observation is less than 600 seconds old, all twelve counters and pending
+`witself_signup_legal_up` is present and 1, the observation is less than 600
+seconds old, all twelve counters and pending
 gauges are present (a thirteenth counter, the `signup_closed` denial reason,
 appears only after the first refusal counted while new-account signup is
 closed), and two scrapes six minutes apart have no decreasing counter. Confirm no email or account markers appear; do not create accounts

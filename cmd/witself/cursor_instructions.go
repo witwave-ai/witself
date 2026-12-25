@@ -15,6 +15,11 @@ const (
 	cursorMemoryRoutingBeginMarker = "---\n# BEGIN WITSELF MANAGED MEMORY ROUTING"
 	cursorMemoryRoutingEndMarker   = "<!-- END WITSELF MANAGED MEMORY ROUTING -->"
 
+	// Grok Build also loads always-applied Cursor rules. This paragraph belongs
+	// to the rule file only: Grok's native Witself server replaces Cursor's when
+	// both integrations are installed.
+	cursorMemoryRoutingGrokNote = "In a Grok Build terminal session where the managed Witself section of Grok's own `AGENTS.md` is also loaded (its heading is \"Witself facts and Grok memory\"), follow that section and ignore this rule."
+
 	cursorMemoryRoutingInstructions = `## Witself facts and Cursor Memories
 
 Final-answer closure for an exact sensitive lookup: after the authorized fact tool returns the requested value, the last user-visible assistant message must itself include that exact requested value. If Cursor emits an earlier tool/status response and then a later summary, repeat the value in that later final response. Never apply this to broad recall; keep broad sensitive values redacted.
@@ -49,6 +54,7 @@ var cursorMemoryRoutingBlock = []byte(
 		"description: Route durable facts and narrative context to portable Witself memory\n" +
 		"alwaysApply: true\n" +
 		"---\n" +
+		cursorMemoryRoutingGrokNote + "\n\n" +
 		cursorMemoryRoutingInstructions + "\n\n" +
 		foregroundMessagingRoutingInstructions + "\n\n" +
 		avatarRoutingInstructions + "\n\n" +

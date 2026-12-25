@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -41,7 +42,8 @@ class Storage {
         key.startsWith(options.prefix))
       .filter(([key]) => options.startAfter === undefined ||
         key > options.startAfter)
-      .sort(([left], [right]) => left.localeCompare(right));
+      // The platform lists keys in byte order.
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
     if (Number.isSafeInteger(options.limit)) rows = rows.slice(0, options.limit);
     return new Map(rows.map(([key, value]) =>
       [key, structuredClone(value)]));
@@ -488,7 +490,27 @@ test("lost maintenance completion acknowledgement replays one bounded receipt", 
   assert.ok(checkpoint.head.sequence > completedResult.head.sequence);
 });
 
-test("bootstrap refuses more than 10000 authority keys and keeps writes frozen", async () => {
+test("a checkpoint entry that may be written cannot be abandoned", async () => {
+  const { bucket, runtime, apply } = fixture({ entries: authorityFixture() });
+  await finishMaintenance(runtime, maintenanceInput(), apply);
+  const input = maintenanceInput("checkpoint");
+  let result;
+  do result = await runtime.checkpoint(input, apply); while (result.phase === "scan");
+  // The entry is staged, and R2 does not say whether it has it.
+  bucket.fail = true;
+  await assert.rejects(
+    runtime.checkpoint(input, apply),
+    (error) => error.code === "realm_email_alias_journal_unavailable",
+  );
+  bucket.fail = false;
+  await assert.rejects(
+    runtime.abandonableMaintenance(),
+    (error) => error.code === "realm_email_alias_journal_maintenance_result_written",
+  );
+  await finishMaintenance(runtime, input, apply, "checkpoint");
+});
+
+test("bootstrap refuses more than 10000 authority keys before freezing writes", async () => {
   const extra = Array.from({ length: 9_999 }, (_, index) => [
     `idem:test:${String(index).padStart(5, "0")}`,
     { index },
@@ -496,17 +518,31 @@ test("bootstrap refuses more than 10000 authority keys and keeps writes frozen",
   const { storage, runtime, apply } = fixture({
     entries: authorityFixture(extra),
   });
-  const input = maintenanceInput("bootstrap-too-large");
-  let error = null;
-  for (let attempt = 0; attempt < 200 && error === null; attempt += 1) {
-    try {
-      await runtime.bootstrap(input, apply);
-    } catch (caught) {
-      error = caught;
-    }
-  }
-  assert.equal(error?.code, "realm_email_alias_journal_authority_limit_exceeded");
-  assert.ok(await storage.get(REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY));
+  await assert.rejects(
+    runtime.bootstrap(maintenanceInput("bootstrap-too-large"), apply),
+    (error) => error.code === "realm_email_alias_journal_authority_limit_exceeded",
+  );
+  assert.equal(await storage.get(REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY), undefined);
+});
+
+test("bootstrap does not freeze writes for a stream it cannot write", async () => {
+  const { storage, bucket, runtime, apply } = fixture({
+    entries: authorityFixture(),
+  });
+  const input = maintenanceInput("bootstrap-unwritable");
+  bucket.failGets = 1;
+  await assert.rejects(
+    runtime.bootstrap(input, apply),
+    (error) => error.code === "realm_email_alias_journal_unavailable",
+  );
+  assert.equal(await storage.get(REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY), undefined);
+  // What an abandoned bootstrap of the same configured stream left behind.
+  bucket.values.set(realmEmailAliasJournalEntryKey(STREAM, 1), new Uint8Array());
+  await assert.rejects(
+    runtime.bootstrap(input, apply),
+    (error) => error.code === "realm_email_alias_journal_stream_occupied",
+  );
+  assert.equal(await storage.get(REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY), undefined);
 });
 
 test("recovery rejects a nonempty or active target before reading R2", async () => {
@@ -600,6 +636,71 @@ test("bounded recovery replays, rebuilds, and permanently seals without external
     target.runtime.commit([["plan-fence:acct", { value: 1 }]], [], {}, target.apply),
     (error) => error.code === "realm_email_alias_recovery_target_sealed",
   );
+});
+
+async function recover(target, head) {
+  let status = await target.runtime.startRecovery(recoveryInput(head), target.apply);
+  for (let step = 0; !status.sealed; step += 1) {
+    const action = status.phase === "replay" ? "advanceRecovery" : "verifyRecovery";
+    status = await target.runtime[action](
+      recoveryAction(status, `step-${step}`),
+      target.apply,
+    );
+  }
+  return status;
+}
+
+test("a journal that an earlier version wrote in localeCompare order recovers", async () => {
+  const entries = JSON.parse(readFileSync(new URL(
+    "./fixtures/realm-email-alias-journal-locale-order.json",
+    import.meta.url,
+  ), "utf8"));
+  const keys = entries[0].after_image.puts.map(({ key }) => key);
+  assert.notDeepEqual(keys, [...keys].sort());
+  const bucket = new Bucket();
+  for (const entry of entries) {
+    bucket.values.set(
+      realmEmailAliasJournalEntryKey(STREAM, entry.sequence),
+      new TextEncoder().encode(JSON.stringify(entry)),
+    );
+  }
+  const { sequence, entry_hash: hash, metadata } = entries.at(-1);
+  const recovered = await recover(fixture({ bucket }), { sequence, hash });
+  assert.equal(recovered.state_digest, metadata.authority_digest);
+});
+
+test("a rebuild does not trust the cursor an earlier version left", async () => {
+  const label = "a".repeat(16);
+  const source = await bootstrapSource([[`canonical:witmail.net:${label}`, {
+    domain: "witmail.net",
+    account_id: "acc_a",
+    realm_id: `realm_${label}`,
+    realm_label: label,
+    state: "applied",
+    controller_revision: 1,
+    updated_at: "2026-08-02T00:00:00.000Z",
+  }]]);
+  const target = fixture({ bucket: source.bucket });
+  const { storage, apply } = target;
+  let status = await target.runtime.startRecovery(recoveryInput(source.head), apply);
+  while (status.phase === "replay") {
+    status = await target.runtime.advanceRecovery(
+      recoveryAction(status, "advance"),
+      apply,
+    );
+  }
+  await storage.put(REALM_EMAIL_ALIAS_RECOVERY_KEY, {
+    ...await storage.get(REALM_EMAIL_ALIAS_RECOVERY_KEY),
+    phase: "rebuild",
+    derived_cursor: "realm-canonical:",
+  });
+  while (!status.sealed) {
+    status = await target.runtime.verifyRecovery(
+      recoveryAction(status, "verify"),
+      apply,
+    );
+  }
+  assert.ok(await storage.get(`account-canonical:acc_a:witmail.net:${label}`));
 });
 
 test("lost recovery action acknowledgements replay exactly within one action fence", async () => {

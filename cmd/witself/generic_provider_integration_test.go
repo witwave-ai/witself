@@ -29,6 +29,7 @@ const (
 	fakeGenericLargeErrorEnv   = "WITSELF_FAKE_GENERIC_LARGE_ERROR_BYTES"
 	fakeGenericLargeOutputEnv  = "WITSELF_FAKE_GENERIC_LARGE_OUTPUT_BYTES"
 	fakeProviderCWDArtifactEnv = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
+	fakeCursorIsGrokEnv        = "WITSELF_FAKE_CURSOR_AGENT_IS_GROK"
 	fakeCodexNormalizeMCPEnv   = "WITSELF_FAKE_CODEX_NORMALIZE_MCP_DEFAULTS"
 )
 
@@ -398,6 +399,12 @@ func TestGenericProviderExactOwnedLifecycleAndSerialization(t *testing.T) {
 				t.Fatal("provider changed foreign configuration semantics during install")
 			}
 			calls := fixture.invocations(t)
+			if runtimeName == transcriptcapture.RuntimeCursor {
+				if len(calls) == 0 || !reflect.DeepEqual(calls[0].Args, []string{"mcp", "--help"}) {
+					t.Fatalf("Cursor was changed before it identified itself: %#v", calls)
+				}
+				calls = calls[1:]
+			}
 			if len(calls) == 0 || !reflect.DeepEqual(calls[0].Args, expectedGenericAddArgs(fixture.cfg, expected)) {
 				t.Fatalf("first provider call = %#v, want %#v", calls, expectedGenericAddArgs(fixture.cfg, expected))
 			}
@@ -801,7 +808,16 @@ func TestGenericProviderRemovalCLIUsesPinnedSelection(t *testing.T) {
 
 			missing := fixture.cfg
 			missing.RuntimeCLICommand = filepath.Join(fixture.root, "gone-provider")
-			if _, err := genericProviderRemovalCLI(missing); err == nil {
+			got, err = genericProviderRemovalCLI(missing)
+			if runtimeName == transcriptcapture.RuntimeCursor {
+				if err != nil || got != missing.RuntimeCLICommand {
+					t.Fatalf("Cursor removal with a missing pinned CLI = %q, %v", got, err)
+				}
+				missing.MCPEnvironment = map[string]string{"WITSELF_HOME": filepath.Join(fixture.root, "other-home")}
+				if _, err := genericProviderRemovalCLI(missing); err == nil || !strings.Contains(err.Error(), "WITSELF_HOME changed") {
+					t.Fatalf("Cursor removal under WITSELF_HOME drift = %v", err)
+				}
+			} else if err == nil {
 				t.Fatal("removal with a missing pinned CLI must fail closed")
 			}
 		})

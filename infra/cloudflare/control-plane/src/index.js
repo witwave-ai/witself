@@ -22,26 +22,40 @@
 // in KV is best-effort (no atomic increment) — fine for invite gating; exact
 // counting arrives with the Durable Object authority.
 //
-// KV schema (v0, one namespace):
+// KV schema (v0, one namespace). KV takes at most one write per second to the
+// same key (developers.cloudflare.com/kv/platform/limits), so one request must
+// never write one key twice; that is why codes and counters have separate keys.
 //   acct:<account_id>    -> {"cell":"<name>","endpoint":"https://...",
 //                            "region","region_code"}
 //   pending:<account_id> -> {"cell":"<name>","created_at":"<iso>"}
-//                           reap candidate; dropped on activation/close/reap
+//                           reap candidate; dropped on activation/close/reap.
+//                           created_at is where the window to confirm the
+//                           address begins: signup's own email
 //   verify:<sha256(token)> -> {"account_id","cell","created_at"}
 //                           email-verification token (hash only, KV TTL 7d)
-//   recover:<account_id> -> {"code_hash","code_expires_at","attempts",
-//                           "emails_sent","last_email_at","window_expires_at"}
-//                           recovery code + rate-limit state, phantom ids too.
+//   verify-cooldown:<account_id> -> {"last_email_at"} (KV TTL 2m)
+//                           signup's own email; spaces the first resend
+//   recover:<account_id> -> {"emails_sent","last_email_at","window_expires_at",
+//                           "attempts","attempts_code_hash"}
+//                           recovery rate-limit state, phantom ids too.
 //                           The 4h quota window is absolute: every write after
 //                           the reservation derives its KV TTL from
 //                           window_expires_at, so attempts never extend it.
-//   emailchange:<account_id> -> {"code_hash","code_expires_at","new_email",
-//                           "old_email","undo_key","attempts","emails_sent",
-//                           "last_email_at"} (KV TTL 24h)
-//                           pending email change + rate-limit state; old_email
-//                           is the committed transition's authoritative source
-//                           across a post-commit crash, and undo_key fences
-//                           undo-authority minting to at most one live token
+//                           attempts counts only for the code it names.
+//   recover-code:<account_id> -> {"code_hash","code_expires_at"} (KV TTL 15m)
+//                           the live recovery code; deleted when spent
+//   emailchange:<account_id> -> {"emails_sent","last_email_at","attempts",
+//                           "attempts_code_hash"} (KV TTL 24h)
+//                           email-change rate-limit state
+//   emailchange-code:<account_id> -> {"code_hash","code_expires_at",
+//                           "new_email","old_email"} (KV TTL 30m)
+//                           the armed email change; deleted when spent and
+//                           kept longer than its 15-minute code is valid.
+//                           old_email is the committed transition's
+//                           authoritative source across a post-commit crash
+//   emailchange-undo:<account_id> -> {"code_hash","undo_key"} (KV TTL 24h)
+//                           fences undo-authority minting to at most one live
+//                           token for the code it names
 //   undoemail:<sha256(token)> -> {"account_id","cell","old_email","new_email",
 //                           "expires_at"}
 //                           (KV TTL 48h) — undo window shipped in the notice
@@ -99,7 +113,9 @@
 // authoritative copy moves to a Durable Object (KV has no transactions) and
 // KV stays the read projection. The O(accounts) scan in DELETE moves to DO
 // counters at the same time.
-import { recordSignupObservation, runScheduledSignupObservation } from "./signup-observation.mjs";
+import {
+  recordSignupObservation, runScheduledSignupLegalObservation, runScheduledSignupObservation,
+} from "./signup-observation.mjs";
 import { readCanonicalLegal, readLegalJSON, validReconsent } from "./signup-legal.mjs";
 import { Container, getContainer } from "@cloudflare/containers";
 import {
@@ -1011,23 +1027,32 @@ async function handleAdmins(request, env, url) {
       // active admin. Matches the "revoke before delete" rhythm.
       return err("revoke before delete", 409);
     }
-    await env.DIRECTORY.delete(`admin:${adminID}`);
+    // The record goes last. While it is there, a delete that KV refused half
+    // way can be repeated, and every step below can run again.
     if (rec.token_hash) {
-      // Refresh the tombstone alongside the admintok delete. Delete
-      // is only reachable after revoke (guarded above), so the
-      // tombstone should already be present — but a fresh write
-      // resets the TTL clock, covering the case where delete follows
-      // a long-idle revoke by many minutes.
-      await env.DIRECTORY.put(
-        `adminrev:${rec.token_hash}`,
-        JSON.stringify({ admin_id: adminID, revoked_at: rec.disabled_at }),
-        { expirationTtl: ADMIN_REVOKE_TOMBSTONE_TTL_SEC }
-      );
+      // Revoke wrote the tombstone, and every location has read the disabled
+      // record long before it expires, so it is not renewed: KV would refuse a
+      // second write within a second. Only a revoke that was cut short leaves
+      // none.
+      const tombstone = `adminrev:${rec.token_hash}`;
+      if (!(await env.DIRECTORY.get(tombstone))) {
+        await env.DIRECTORY.put(
+          tombstone,
+          JSON.stringify({ admin_id: adminID, revoked_at: rec.disabled_at }),
+          { expirationTtl: ADMIN_REVOKE_TOMBSTONE_TTL_SEC }
+        );
+      }
       await env.DIRECTORY.delete(`admintok:${rec.token_hash}`);
     }
     if (rec.handle) {
-      await env.DIRECTORY.delete(`adminh:${rec.handle}`);
+      // An earlier try may have released the handle, and a new admin may hold
+      // it by now.
+      const holder = await env.DIRECTORY.get(`adminh:${rec.handle}`, { type: "json" });
+      if (!holder?.admin_id || holder.admin_id === adminID) {
+        await env.DIRECTORY.delete(`adminh:${rec.handle}`);
+      }
     }
+    await env.DIRECTORY.delete(`admin:${adminID}`);
     return new Response(null, { status: 204 });
   }
 
@@ -2291,7 +2316,9 @@ async function handleResend(request, env, accountId) {
     if (sent >= 5) {
       return err("too many verification emails for this account — it closes unverified at the end of its window", 429);
     }
-    if (pending.last_email_at && Date.now() - Date.parse(pending.last_email_at) < 2 * 60 * 1000) {
+    // Signup's own email starts the cooldown in a key of its own.
+    if ((pending.last_email_at && Date.now() - Date.parse(pending.last_email_at) < 2 * 60 * 1000) ||
+        await env.DIRECTORY.get(`verify-cooldown:${accountId}`, { type: "json" })) {
       return err("a verification email was just sent — wait a couple of minutes", 429);
     }
   }
@@ -2387,6 +2414,46 @@ async function handleResend(request, env, accountId) {
   });
 }
 
+// codeAttempts reads how often a wrong code was tried against this code. The
+// count sits in the quota record, bound to its code, so that issuing a new
+// code needs no second write to that record.
+function codeAttempts(state, codeHash) {
+  return state.attempts_code_hash === codeHash ? state.attempts ?? 0 : 0;
+}
+
+// deleteAfterCommit deletes a KV record once the cell has rotated credentials
+// or moved an address. The answer is settled by then and waits for no delete:
+// one that KV refuses, or holds longer than the caller waits, must not cost the
+// owner the answer. The delete is sent at once. A refused one is logged and
+// tried once more, more than a second later, because KV takes one write per
+// second to one key. If that is refused too, the record ends with the lifetime
+// it was stored with. The log names the kind of record only: the rest of a key
+// can be a token hash.
+//
+// codeHash names the spent code. A write that made KV refuse the first delete
+// may have stored a newer code, so the retry deletes the spent one only.
+function deleteAfterCommit(env, ctx, kind, id, accountId, codeHash) {
+  const key = `${kind}:${id}`;
+  const attempt = async (number) => {
+    try {
+      if (number > 1 && codeHash) {
+        const stored = await env.DIRECTORY.get(key, { type: "json" });
+        if (stored?.code_hash !== codeHash) return true;
+      }
+      await env.DIRECTORY.delete(key);
+      return true;
+    } catch {
+      console.log(`kv-cleanup: delete failed for ${accountId} (record=${kind} attempt=${number} reason=kv_delete_error)`);
+      return false;
+    }
+  };
+  ctx.waitUntil((async () => {
+    if (await attempt(1)) return;
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await attempt(2);
+  })());
+}
+
 // handleRecover is POST /v1/accounts/{id}:recover — lost-token recovery, the
 // one UNAUTHENTICATED account verb (the caller has nothing left to present).
 // Two modes by body: {} requests a code, {"code"} redeems it. Inbox control
@@ -2412,7 +2479,7 @@ function recoverStateTtlSeconds(rl) {
   return Math.max(60, Math.min(4 * 3600, remaining));
 }
 
-async function handleRecover(request, env, accountId) {
+async function handleRecover(request, env, ctx, accountId) {
   let body = {};
   try {
     body = await request.json();
@@ -2438,6 +2505,7 @@ async function handleRecover(request, env, accountId) {
     }
   }
   const rlKey = `recover:${accountId}`;
+  const codeKey = `recover-code:${accountId}`;
   const rl = (await env.DIRECTORY.get(rlKey, { type: "json" })) ?? {};
   // Per-(account, source-IP) 4-hour quota (KV-backed). The edge
   // limiter above handles burst enforcement; this handles the
@@ -2489,20 +2557,25 @@ async function handleRecover(request, env, accountId) {
     // observe a provider failure, so refunding real accounts on a send
     // error would turn a mail outage into an existence oracle (refunded
     // real ids answer 200 forever while metered phantoms hit the cap).
-    // The absent-EMAIL branch below refunds UNIFORMLY instead, because a
-    // missing binding is global configuration both sides share. TTL is 4h
-    // so an owner who hits the cap during an incident recovers within a
-    // working day, and a burst attack's blast radius is bounded to hours
-    // not a full day.
+    // TTL is 4h so an owner who hits the cap during an incident recovers
+    // within a working day, and a burst attack's blast radius is bounded to
+    // hours not a full day.
+    //
+    // KV refuses a second write to one key within a second, so this is the
+    // only write to either record in this mode: the code goes to a key of its
+    // own. Without a mail backend no send can happen for ANYONE, so nobody
+    // spends a slot, real and phantom ids alike; pacing (last_email_at) still
+    // applies and the edge limiter still bounds request volume.
     const now = new Date().toISOString();
-    rl.emails_sent = (rl.emails_sent ?? 0) + 1;
+    const slot = env.EMAIL ? 1 : 0;
+    rl.emails_sent = (rl.emails_sent ?? 0) + slot;
     rl.last_email_at = now;
     // Each ADMITTED send re-stamps the absolute window (sliding on sends,
     // exactly the TTL refresh this put always performed); every later write
     // in this window derives a bounded remaining TTL from it instead of
     // resetting the clock.
     rl.window_expires_at = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
-    rlPerIp.emails_sent = (rlPerIp.emails_sent ?? 0) + 1;
+    rlPerIp.emails_sent = (rlPerIp.emails_sent ?? 0) + slot;
     rlPerIp.last_email_at = now;
     await Promise.all([
       env.DIRECTORY.put(rlKey, JSON.stringify(rl), { expirationTtl: 4 * 3600 }),
@@ -2566,13 +2639,12 @@ async function handleRecover(request, env, accountId) {
             `,
           }),
         });
-        // Persist the fresh code shape — the slot counters were already
-        // written above (fail-closed reserve pattern), so this only
-        // stores the code_hash + expiration alongside them.
-        rl.code_hash = await sha256hex(code.replaceAll("-", ""));
-        rl.code_expires_at = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-        rl.attempts = 0;
-        await env.DIRECTORY.put(rlKey, JSON.stringify(rl), { expirationTtl: recoverStateTtlSeconds(rl) });
+        // The slot counters were already written above (fail-closed reserve
+        // pattern). A new code_hash also starts a new attempt budget.
+        await env.DIRECTORY.put(codeKey, JSON.stringify({
+          code_hash: await sha256hex(code.replaceAll("-", "")),
+          code_expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        }), { expirationTtl: 15 * 60 });
         await logCellEvent(cell, accountId, "account.email.recovery.sent",
           "control_plane", { to_masked: maskEmail(contact.email) });
       } catch {
@@ -2583,40 +2655,29 @@ async function handleRecover(request, env, accountId) {
         // mail outage. The spent slot expires with the 4h window.
       }
     }
-    if (!env.EMAIL) {
-      // No send can happen for ANYONE while outbound mail is unconfigured:
-      // refund the reserved slots uniformly — real and phantom ids alike —
-      // so a configuration gap neither burns the owner's quota (no email
-      // was attempted or delivered) nor becomes an existence oracle
-      // through divergent cap behavior between refunded real accounts and
-      // still-metered phantoms. Pacing (last_email_at) survives so retry
-      // rhythm stays uniform, and the edge limiter still bounds request
-      // volume, so the missing backend opens no abuse bypass.
-      rl.emails_sent = Math.max(0, (rl.emails_sent ?? 1) - 1);
-      rlPerIp.emails_sent = Math.max(0, (rlPerIp.emails_sent ?? 1) - 1);
-      await Promise.all([
-        env.DIRECTORY.put(rlKey, JSON.stringify(rl), { expirationTtl: recoverStateTtlSeconds(rl) }),
-        env.DIRECTORY.put(rlPerIpKey, JSON.stringify(rlPerIp), { expirationTtl: 4 * 3600 }),
-      ]);
-    }
     return generic();
   }
 
   // ---- Redeem mode: verify the code, then have the cell rotate. ----
-  if (!rl.code_hash || !rl.code_expires_at) {
+  const issued = await env.DIRECTORY.get(codeKey, { type: "json" });
+  // Without its quota record (KV lag) a code is refused too: counting the
+  // attempt would replace the unseen counters.
+  if (!issued?.code_hash || !issued.code_expires_at || !rl.last_email_at) {
     return err("invalid or expired recovery code", 401);
   }
-  if ((rl.attempts ?? 0) >= 5) {
+  const attempts = codeAttempts(rl, issued.code_hash);
+  if (attempts >= 5) {
     return err("too many attempts — request a new code", 429);
   }
   // Count the attempt BEFORE comparing (fail closed on a crashed write).
   // The TTL is derived from the absolute reservation window: a wrong-code
   // attempt must never extend the recovery or lockout window beyond the
   // boundary the request-mode reservation established.
-  rl.attempts = (rl.attempts ?? 0) + 1;
+  rl.attempts = attempts + 1;
+  rl.attempts_code_hash = issued.code_hash;
   await env.DIRECTORY.put(rlKey, JSON.stringify(rl), { expirationTtl: recoverStateTtlSeconds(rl) });
   const presented = await sha256hex(String(body.code).replace(/[^0-9]/g, ""));
-  if (presented !== rl.code_hash || Date.parse(rl.code_expires_at) < Date.now()) {
+  if (presented !== issued.code_hash || Date.parse(issued.code_expires_at) < Date.now()) {
     return err("invalid or expired recovery code", 401);
   }
 
@@ -2647,7 +2708,9 @@ async function handleRecover(request, env, accountId) {
   if (!resp.ok || !recovered?.bootstrap_token || recovered.account_id !== accountId) {
     return err("account cannot be recovered", resp.status === 409 ? 409 : 502);
   }
-  await env.DIRECTORY.delete(rlKey); // the code is spent
+  // The code is spent. The old credentials are gone, so the owner gets the new
+  // ones whatever becomes of the record.
+  deleteAfterCommit(env, ctx, "recover-code", accountId, accountId, issued.code_hash);
   return json({
     schema_version: "witself.v0",
     account_id: recovered.account_id,
@@ -2666,7 +2729,7 @@ async function handleRecover(request, env, accountId) {
 // commits via the cell's owner-only :update-email. Unlike recovery nothing
 // rotates, and unlike recovery there is no anti-enumeration theater — the
 // caller is already authenticated.
-async function handleChangeEmail(request, env, accountId) {
+async function handleChangeEmail(request, env, ctx, accountId) {
   const auth = request.headers.get("Authorization");
   if (!auth) {
     return err("operator token required", 401);
@@ -2753,7 +2816,11 @@ async function handleChangeEmail(request, env, accountId) {
     return err("this account has no email on file — recovery must run through support", 409);
   }
 
+  // One record per moment of the operation, because KV refuses a second write
+  // to one key within a second.
   const key = `emailchange:${accountId}`;
+  const codeKey = `emailchange-code:${accountId}`;
+  const undoFenceKey = `emailchange-undo:${accountId}`;
   const state = (await env.DIRECTORY.get(key, { type: "json" })) ?? {};
 
   if (!body.code) {
@@ -2804,7 +2871,7 @@ async function handleChangeEmail(request, env, accountId) {
     await logCellEvent(cell, accountId, "account.email.change.sent",
       "control_plane", { to_masked: maskEmail(newEmail) });
     // Persist the spent quota the moment the code leaves — a send that
-    // happened must meter — but hold the code fields back until the
+    // happened must meter — but hold the code record back until the
     // counter-move alarm is delivered. A crash or a failed alarm then
     // leaves an unredeemable code (fail-closed), never a change that could
     // commit without the current address ever having been warned.
@@ -2812,20 +2879,23 @@ async function handleChangeEmail(request, env, accountId) {
     state.last_email_at = new Date().toISOString();
     await env.DIRECTORY.put(key, JSON.stringify(state), { expirationTtl: 24 * 3600 });
     const armCode = async () => {
-      state.code_hash = await sha256hex(code.replaceAll("-", ""));
-      state.code_expires_at = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-      state.new_email = newEmail;
-      // Snapshot the address this operation moves AWAY from — the same one
-      // the counter-move alarm goes to. The cell's :update-email response
-      // and audit trail cannot return the original transition on a replay
-      // (the response carries only the new address; audit is masked), so
-      // this record is the authoritative source the redeem path uses to
-      // rebuild the undo channel after a post-commit crash. It lives in
-      // the same record, custody class, and 24h lifetime that already hold
-      // new_email in plaintext.
-      state.old_email = account.email;
-      state.attempts = 0;
-      await env.DIRECTORY.put(key, JSON.stringify(state), { expirationTtl: 24 * 3600 });
+      // The record lives twice as long as the code is valid: a redeem accepted
+      // in the code's last moment reads it again after the cell committed, and
+      // takes an absent record for a duplicate that already sent the undo link.
+      await env.DIRECTORY.put(codeKey, JSON.stringify({
+        code_hash: await sha256hex(code.replaceAll("-", "")),
+        code_expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        new_email: newEmail,
+        // Snapshot the address this operation moves AWAY from — the same one
+        // the counter-move alarm goes to. The cell's :update-email response
+        // and audit trail cannot return the original transition on a replay
+        // (the response carries only the new address; audit is masked), so
+        // this record is the authoritative source the redeem path uses to
+        // rebuild the undo channel after a post-commit crash. It lives in
+        // the same record, custody class, and lifetime that already hold
+        // new_email in plaintext.
+        old_email: account.email,
+      }), { expirationTtl: 30 * 60 });
     };
     // Alarm to the CURRENT address is REQUIRED — it is the only counter-move
     // channel for the stolen-token threat. A send failure must fail the
@@ -2886,50 +2956,49 @@ async function handleChangeEmail(request, env, accountId) {
   }
 
   // ---- Redeem mode: verify the code, then the cell commits. ----
-  if (!state.code_hash || !state.code_expires_at) {
+  const armed = await env.DIRECTORY.get(codeKey, { type: "json" });
+  // Without its quota record (KV lag) a code is refused too: counting the
+  // attempt would replace the unseen counters.
+  if (!armed?.code_hash || !armed.code_expires_at || !state.last_email_at) {
     return err("invalid or expired confirmation code", 401);
   }
-  if ((state.attempts ?? 0) >= 5) {
+  const attempts = codeAttempts(state, armed.code_hash);
+  if (attempts >= 5) {
     return err("too many attempts — request a new code", 429);
   }
-  state.attempts = (state.attempts ?? 0) + 1;
-  await env.DIRECTORY.put(key, JSON.stringify(state), { expirationTtl: 24 * 3600 });
   const presented = await sha256hex(String(body.code).replace(/[^0-9]/g, ""));
-  if (
-    presented !== state.code_hash ||
-    Date.parse(state.code_expires_at) < Date.now() ||
-    state.new_email !== newEmail
-  ) {
-    return err("invalid or expired confirmation code", 401);
-  }
-  // A correct code ends the guessing game the attempt cap exists for.
-  // Reset the budget durably so post-commit crash replays — which
+  const correct = presented === armed.code_hash &&
+    Date.parse(armed.code_expires_at) >= Date.now() &&
+    armed.new_email === newEmail;
+  // The count is durable BEFORE either answer (fail closed on a crashed or
+  // refused write). A correct code ends the guessing game the attempt cap
+  // exists for and resets the budget, so post-commit crash replays — which
   // re-present the same correct code — can never exhaust it and strand a
   // committed change without its undo channel.
-  if ((state.attempts ?? 0) !== 0) {
-    state.attempts = 0;
-    await env.DIRECTORY.put(key, JSON.stringify(state), { expirationTtl: 24 * 3600 });
+  state.attempts = correct ? 0 : attempts + 1;
+  state.attempts_code_hash = armed.code_hash;
+  await env.DIRECTORY.put(key, JSON.stringify(state), { expirationTtl: 24 * 3600 });
+  if (!correct) {
+    return err("invalid or expired confirmation code", 401);
   }
 
   // The committed transition's old address comes from this operation's own
   // armed snapshot: the cell's :update-email response carries only the new
   // address and its audit trail is masked, so after a post-commit crash the
   // snapshot is the only authoritative source that can rebuild the undo
-  // channel toward the ORIGINAL old inbox. States armed before the snapshot
-  // existed fall back to the live read, preserving their old semantics.
-  const oldEmail = state.old_email ?? account.email;
+  // channel toward the ORIGINAL old inbox.
+  const oldEmail = armed.old_email;
   // A replay after a committed-but-lost response sees the account already
   // at the new address; the cell mutation is skipped and only the undo
   // channel is (re)built. Anything else that moved the address is an
   // independent change this stale operation must never clobber or revert.
   const alreadyCommitted =
-    state.old_email !== undefined &&
-    state.old_email !== newEmail &&
+    oldEmail !== newEmail &&
     account.email === newEmail;
   if (!alreadyCommitted) {
     // The cell enforces this armed-snapshot CAS atomically inside the same
     // transaction as the update. This live-read check is only a cheap early-out.
-    if (state.old_email !== undefined && account.email !== state.old_email) {
+    if (account.email !== oldEmail) {
       return err("the account's email changed while this request was pending — request a new code", 409);
     }
     let resp;
@@ -2965,13 +3034,16 @@ async function handleChangeEmail(request, env, accountId) {
   }
   // The anchor moved: any live recovery code was mailed to the OLD address,
   // which may now be compromised. Kill it. Rate-limit counters do NOT need
-  // to survive an anchor move.
-  await env.DIRECTORY.delete(`recover:${accountId}`);
+  // to survive an anchor move. Only the delete of the code itself kills it:
+  // without the quota record it is refused too, but anyone can have that record
+  // written again by asking for a new code, and the old one works until the new
+  // one is stored.
+  deleteAfterCommit(env, ctx, "recover", accountId, accountId);
+  deleteAfterCommit(env, ctx, "recover-code", accountId, accountId);
   if (oldEmail === newEmail) {
-    // A same-address operation (or the replay of a legacy pre-snapshot
-    // state) has no transition to revert: never mint a degenerate undo
-    // record whose old and new addresses are equal.
-    await env.DIRECTORY.delete(key); // the code is spent
+    // A same-address operation has no transition to revert: never mint a
+    // degenerate undo record whose old and new addresses are equal.
+    deleteAfterCommit(env, ctx, "emailchange-code", accountId, accountId, armed.code_hash); // the code is spent
     return json({
       schema_version: "witself.v0",
       account_id: accountId,
@@ -2980,34 +3052,39 @@ async function handleChangeEmail(request, env, accountId) {
   }
   // Undo window: a link in the OLD inbox re-points the email for 48h,
   // matched by hash — the raw token is only ever known to the recipient.
-  // The state's undo_key fences minting: a crashed earlier attempt's
+  // The undo fence names the token of this code: a crashed earlier attempt's
   // authority is garbage-collected before a fresh token is issued, and the
-  // fence is durable before the record it names exists. The state is
-  // re-read first so a concurrent duplicate redeem that already finished
-  // (terminal delete) or a superseding request that replaced the operation
-  // stops minting here instead of resurrecting spent state. KV has no
-  // compare-and-swap, so this narrows rather than eliminates the duplicate
-  // window (the same accepted pattern as the invite counter); tokens are
-  // only ever delivered to the rightful old inbox and the cell's
-  // expected_current guard bounds any residue.
-  const fresh = await env.DIRECTORY.get(key, { type: "json" });
-  if (!fresh || fresh.code_hash !== state.code_hash) {
+  // fence is durable before the record it names exists. The code is
+  // re-read first: only a finished duplicate redeem (terminal delete) leaves
+  // no code at all, and it has sent the undo link already. Another code there
+  // belongs to a later request, which must neither cost this change its undo
+  // link nor lose its own code below. KV has no compare-and-swap, so this
+  // narrows rather than eliminates the duplicate window (the same accepted
+  // pattern as the invite counter); tokens are only ever delivered to the
+  // rightful old inbox and the cell's expected_current guard bounds any
+  // residue.
+  const fresh = await env.DIRECTORY.get(codeKey, { type: "json" });
+  if (!fresh?.code_hash) {
     return json({
       schema_version: "witself.v0",
       account_id: accountId,
       email: newEmail,
     });
   }
-  if (fresh.undo_key) {
-    await env.DIRECTORY.delete(`undoemail:${fresh.undo_key}`);
+  const fence = await env.DIRECTORY.get(undoFenceKey, { type: "json" });
+  if (fence?.code_hash === armed.code_hash) {
+    deleteAfterCommit(env, ctx, "undoemail", fence.undo_key, accountId);
   }
   const undoRaw = new Uint8Array(32);
   crypto.getRandomValues(undoRaw);
   const undoTok = [...undoRaw].map((b) => b.toString(16).padStart(2, "0")).join("");
   const undoKey = await sha256hex(undoTok);
   const undoTtl = 48 * 3600;
-  fresh.undo_key = undoKey;
-  await env.DIRECTORY.put(key, JSON.stringify(fresh), { expirationTtl: 24 * 3600 });
+  await env.DIRECTORY.put(
+    undoFenceKey,
+    JSON.stringify({ code_hash: armed.code_hash, undo_key: undoKey }),
+    { expirationTtl: 24 * 3600 },
+  );
   await env.DIRECTORY.put(
     `undoemail:${undoKey}`,
     JSON.stringify({
@@ -3053,7 +3130,9 @@ async function handleChangeEmail(request, env, accountId) {
   } catch {
     console.log(`change-email: undo notice send failed for ${accountId} (phase=undo_notice_send reason=email_send_error)`);
   }
-  await env.DIRECTORY.delete(key); // the code is spent
+  if (fresh.code_hash === armed.code_hash) {
+    deleteAfterCommit(env, ctx, "emailchange-code", accountId, accountId, armed.code_hash); // the code is spent
+  }
   return json({
     schema_version: "witself.v0",
     account_id: accountId,
@@ -3067,9 +3146,9 @@ async function handleChangeEmail(request, env, accountId) {
 // worker calls the cell's undo variant of :update-email under the provision
 // token; the cell checks that the current email still matches the snapshot
 // so a stale link can't roll back a subsequent legitimate change.
-async function handleUndoEmail(env, token) {
-  const key = `undoemail:${await sha256hex(token)}`;
-  const undo = await env.DIRECTORY.get(key, { type: "json" });
+async function handleUndoEmail(env, ctx, token) {
+  const undoKey = await sha256hex(token);
+  const undo = await env.DIRECTORY.get(`undoemail:${undoKey}`, { type: "json" });
   if (!undo?.account_id || !undo?.old_email || !ACCOUNT_ID.test(undo.account_id)) {
     return htmlPage(404, "Undo link invalid or expired", "This undo link is invalid or has already been used.");
   }
@@ -3102,14 +3181,16 @@ async function handleUndoEmail(env, token) {
   if (!resp.ok || committed?.email !== undo.old_email) {
     return htmlPage(503, "Temporarily unavailable", "The revert couldn't be applied just now. Please try the link again in a few minutes.");
   }
-  await env.DIRECTORY.delete(key);
-  await env.DIRECTORY.delete(`recover:${undo.account_id}`);
   // Burn any still-armed change operation too: after a post-commit crash
   // the confirmation code stays live, and without this delete a stolen
   // code could pass the redeem path's old-address guard again (the revert
   // restored exactly that address) and silently re-commit the change the
-  // owner just reverted.
-  await env.DIRECTORY.delete(`emailchange:${undo.account_id}`);
+  // owner just reverted. Only the delete of a code itself kills it: the next
+  // request writes its quota record again.
+  deleteAfterCommit(env, ctx, "undoemail", undoKey, undo.account_id);
+  for (const kind of ["recover", "recover-code", "emailchange", "emailchange-code"]) {
+    deleteAfterCommit(env, ctx, kind, undo.account_id, undo.account_id);
+  }
   return htmlPage(200, "Email change reverted", `The account's email is back to <code>${undo.old_email}</code>. Run <code>witself account recover</code> from your terminal now to rotate the owner credentials.`);
 }
 
@@ -3143,10 +3224,11 @@ async function handleClose(request, env, accountId) {
 }
 
 // handleReaper is the fleet-wide pending-account expiry policy: GET returns
-// it, POST sets it ({enabled, ttl_minutes}). Accounts pending longer than the
-// TTL are closed by the scheduled sweep. Disabled until configured — which
-// also makes rollout ordering safe (cells must serve :reap before the sweep
-// may run).
+// it, POST sets it ({enabled, ttl_minutes}). Accounts whose window to confirm
+// the address (created_at of the pending: entry) began longer ago than the TTL
+// are closed by the scheduled sweep. Disabled until configured — which also
+// makes rollout ordering safe (cells must serve :reap before the sweep may
+// run).
 async function handleReaper(request, env) {
   if (!fleetAuthorized(request, env)) {
     return err("unauthorized", 401);
@@ -5028,7 +5110,7 @@ async function handleFetch(request, env, ctx) {
           { "Cache-Control": "max-age=30" },
         );
       }
-      return err("unknown account", 404);
+      return err("unknown account. If its email address was not confirmed in time, it was closed: sign up again", 404);
     }
 
     // Fleet registry (fleet-token authorized).
@@ -5314,7 +5396,7 @@ async function handleFetch(request, env, ctx) {
       if (request.method !== "POST") {
         return err("method not allowed", 405);
       }
-      return handleRecover(request, env, rcm[1]);
+      return handleRecover(request, env, ctx, rcm[1]);
     }
 
     // Email change: operator-authenticated, new-inbox-confirmed.
@@ -5323,7 +5405,7 @@ async function handleFetch(request, env, ctx) {
       if (request.method !== "POST") {
         return err("method not allowed", 405);
       }
-      return handleChangeEmail(request, env, cem[1]);
+      return handleChangeEmail(request, env, ctx, cem[1]);
     }
 
     // Undo an email change: the human half of the 48-hour revert window.
@@ -5332,7 +5414,7 @@ async function handleFetch(request, env, ctx) {
       if (request.method !== "GET") {
         return err("method not allowed", 405);
       }
-      return handleUndoEmail(env, uem[1]);
+      return handleUndoEmail(env, ctx, uem[1]);
     }
 
     // Go->Worker callbacks for account discovery and cell plan application.
@@ -5357,7 +5439,8 @@ async function handleFetch(request, env, ctx) {
 
 // Keep scheduling helpers private: named exports are Worker entrypoints.
 function scheduleMaintenance(event, env, ctx) {
-  ctx.waitUntil(runScheduledSignupObservation(env));
+  // In turn, so the counts are published before the legal service can hang.
+  ctx.waitUntil(runScheduledSignupObservation(env).then(() => runScheduledSignupLegalObservation(env)));
   ctx.waitUntil(reapExpiredPendings(env));
   ctx.waitUntil(runScheduledPlacementRunner(env));
   ctx.waitUntil(chainRestoreDrill(

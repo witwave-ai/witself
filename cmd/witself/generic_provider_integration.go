@@ -263,15 +263,30 @@ func genericProviderCLIPathEnv(runtimeName string) string {
 // the switch could be neither accepted (install refused) nor undone
 // (uninstall refused). Config-root and WITSELF_HOME drift still fail
 // closed, and a legacy unpinned config still resolves and validates the
-// ambient CLI exactly as before.
+// ambient CLI exactly as before. Witself itself edits Cursor's files, and the
+// CLI only drops its approval of the entry, so removal accepts any recorded
+// Cursor command: requireCursorCLI decides whether it runs.
 func genericProviderRemovalCLI(cfg transcriptcapture.Config) (string, error) {
 	if genericProviderConfigIsPinned(cfg) && cfg.RuntimeCLICommand != "" {
 		if err := validateGenericProviderCurrentRoots(cfg); err != nil {
 			return "", err
 		}
+		if cfg.Runtime == transcriptcapture.RuntimeCursor {
+			return cfg.RuntimeCLICommand, nil
+		}
 		return cleanGenericInvocationPath(cfg.Runtime+" CLI", cfg.RuntimeCLICommand)
 	}
-	return validateGenericProviderCurrentSelection(cfg)
+	runtimeCLI, err := validateGenericProviderCurrentSelection(cfg)
+	if err != nil && cfg.Runtime == transcriptcapture.RuntimeCursor && !genericProviderConfigIsPinned(cfg) {
+		// The detection errors for these two causes end in install advice.
+		for _, cause := range []error{errCursorCLIIsGrok, errRuntimeCLICapability} {
+			if errors.Is(err, cause) {
+				err = cause
+			}
+		}
+		return "", fmt.Errorf("an older Witself installed this Cursor integration and did not save the path of the Cursor CLI, so removing it needs that CLI: install it (https://cursor.com/install) or set CURSOR_CLI_PATH to it, then run `witself uninstall cursor` again: %w", err)
+	}
+	return runtimeCLI, err
 }
 
 func validateGenericProviderCurrentSelection(cfg transcriptcapture.Config) (string, error) {
@@ -848,6 +863,7 @@ func restoreGenericMCPBinding(runtimeCLI string, previous, attempted *transcript
 	if exists && equalGenericMCPBinding(current, previousBinding) {
 		return nil
 	}
+	runtimeCLI = genericRecoveryCLI(attempted.Runtime, runtimeCLI)
 	if exists {
 		attemptedBinding, err := genericMCPBindingFromConfig(*attempted)
 		if err != nil {
@@ -891,13 +907,51 @@ func validateGenericInstalledTopology(cfg transcriptcapture.Config) error {
 	return nil
 }
 
+// genericRecoveryCLI returns "" when the recorded command does not identify
+// itself as the Cursor CLI. Rollback and recovery then restore Cursor's files
+// only. They call it just before they put the entry back, because only that
+// needs an approval.
+func genericRecoveryCLI(runtimeName, runtimeCLI string) string {
+	if runtimeName == transcriptcapture.RuntimeCursor {
+		if err := requireCursorCLI(runtimeCLI); err != nil {
+			warnCursorApprovalNotRestored(err)
+			return ""
+		}
+	}
+	return runtimeCLI
+}
+
+// setCursorMCPApproval runs `mcp enable|disable witself` only with a command
+// that identifies itself as the Cursor CLI.
+func setCursorMCPApproval(runtimeCLI string, cfg transcriptcapture.Config, verb string) error {
+	if err := requireCursorCLI(runtimeCLI); err != nil {
+		return err
+	}
+	_, err := runGenericProviderCLI(runtimeCLI, cfg, 15*time.Second, "mcp", verb, "witself")
+	return err
+}
+
+// restoreCursorMCPApproval follows a rollback that already restored Cursor's
+// exact file bytes, so a failure to change the approval does not fail it.
+func restoreCursorMCPApproval(runtimeCLI string, cfg transcriptcapture.Config, hadBinding bool) {
+	if !hadBinding {
+		_ = setCursorMCPApproval(runtimeCLI, cfg, "disable")
+		return
+	}
+	if err := setCursorMCPApproval(runtimeCLI, cfg, "enable"); err != nil {
+		warnCursorApprovalNotRestored(err)
+	}
+}
+
 func addGenericMCPUnchecked(runtimeCLI string, cfg transcriptcapture.Config, binding genericMCPBinding) error {
 	if cfg.Runtime == transcriptcapture.RuntimeCursor {
 		if err := writeCursorMCPBinding(cfg, binding); err != nil {
 			return err
 		}
-		_, err := runGenericProviderCLI(runtimeCLI, cfg, 15*time.Second, "mcp", "enable", "witself")
-		return err
+		if runtimeCLI == "" { // files only, see genericRecoveryCLI
+			return nil
+		}
+		return setCursorMCPApproval(runtimeCLI, cfg, "enable")
 	}
 	homeArgs := []string{}
 	if home := binding.Environment["WITSELF_HOME"]; home != "" {
@@ -941,7 +995,7 @@ func addGenericMCPUnchecked(runtimeCLI string, cfg transcriptcapture.Config, bin
 
 func removeGenericMCPUnchecked(runtimeCLI string, cfg transcriptcapture.Config) error {
 	if cfg.Runtime == transcriptcapture.RuntimeCursor {
-		_, _ = runGenericProviderCLI(runtimeCLI, cfg, 15*time.Second, "mcp", "disable", "witself")
+		_ = setCursorMCPApproval(runtimeCLI, cfg, "disable")
 		return deleteCursorMCPBinding(cfg)
 	}
 	args := []string{"mcp", "remove", "witself"}
@@ -1138,11 +1192,7 @@ func restoreGenericSnapshotAfterFailure(runtimeCLI string, cfg transcriptcapture
 	if cfg.Runtime == transcriptcapture.RuntimeCursor {
 		_, beforeHadBinding, _, inspectErr := inspectGenericMCPWithSnapshot(cfg, before)
 		if inspectErr == nil {
-			verb := "disable"
-			if beforeHadBinding {
-				verb = "enable"
-			}
-			_, _ = runGenericProviderCLI(runtimeCLI, cfg, 15*time.Second, "mcp", verb, "witself")
+			restoreCursorMCPApproval(runtimeCLI, cfg, beforeHadBinding)
 		}
 	}
 	return cause
@@ -1199,13 +1249,15 @@ func verifyGrokNativeMCPAbsenceForConfig(runtimeCLI string, cfg transcriptcaptur
 		return errors.New("grok mcp list --json returned no JSON")
 	}
 	var entries []struct {
-		Name string `json:"name"`
+		Name   string `json:"name"`
+		Source string `json:"source"`
 	}
 	if err := json.Unmarshal(output, &entries); err != nil {
 		return fmt.Errorf("parse grok mcp list --json: %w", err)
 	}
 	for _, entry := range entries {
-		if strings.EqualFold(entry.Name, "witself") {
+		// Grok gives a source only for an entry it imports from another tool.
+		if strings.EqualFold(entry.Name, "witself") && entry.Source == "" {
 			return errors.New("effective Grok MCP registration still contains witself")
 		}
 	}

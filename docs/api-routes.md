@@ -706,6 +706,7 @@ POST /v1/admin/accounts/{account_id}/realms/{realm_id}:close
 GET  /v1/admin/realm-email-alias-journal
 POST /v1/admin/realm-email-alias-journal:bootstrap
 POST /v1/admin/realm-email-alias-journal:checkpoint
+POST /v1/admin/realm-email-alias-journal:abandon
 POST /v1/admin/realm-email-alias-recoveries
 GET  /v1/admin/realm-email-alias-recoveries/{recovery_id}
 POST /v1/admin/realm-email-alias-recoveries/{recovery_id}:advance
@@ -1600,7 +1601,10 @@ audit events; read-only recall does neither:
   the cell's exact route generation, publishes a retired canonical route, and
   commits the cell tombstone. It
   returns 202 with the current phase while converging and 200 when complete;
-  retry the same request and idempotency key. Direct deletion on a managed cell
+  retry the same request and idempotency key. It stores the operation only for a
+  realm of that account, and a 404 or 409 refusal before the cell is fenced ends
+  the operation, so a later close needs a new request, for which the same
+  idempotency key may be used. Direct deletion on a managed cell
   fails closed so it cannot bypass this ordering.
 - The provision-token cell routes expose only portable, value-free lifecycle
   state. `GET ...:email-realm-route` reads one realm; bounded

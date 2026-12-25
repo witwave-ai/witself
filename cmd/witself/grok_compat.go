@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -59,6 +61,7 @@ type grokCompatibilityFinding struct {
 type grokCompatibilityReport struct {
 	Hooks       []grokCompatibilityFinding
 	MCPServers  []grokCompatibilityFinding
+	CursorRules []string
 	Inspected   bool
 	InspectPath string
 }
@@ -135,7 +138,31 @@ func parseGrokCompatibilityInspection(raw []byte) (grokCompatibilityReport, erro
 			Vendor: vendor, Name: strings.TrimSpace(server.Name), Target: server.Target, Source: server.Source.Path,
 		})
 	}
+	report.CursorRules = grokLoadedWitselfCursorRules(envelope["projectInstructions"])
 	return report, nil
+}
+
+// grokLoadedWitselfCursorRules finds Witself's managed Cursor rule among the
+// instruction files Grok lists. The finding only adds a warning, so a missing
+// list or one of another shape yields nothing.
+func grokLoadedWitselfCursorRules(raw json.RawMessage) []string {
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var rules []string
+	for _, entry := range entries {
+		var instruction struct {
+			Path                string `json:"path"`
+			CompatibilityStatus string `json:"compatibilityStatus"`
+		}
+		if json.Unmarshal(entry, &instruction) == nil &&
+			!compatibilityDisabled(instruction.CompatibilityStatus) &&
+			filepath.Base(filepath.ToSlash(instruction.Path)) == cursorMemoryRoutingRuleFile {
+			rules = append(rules, instruction.Path)
+		}
+	}
+	return rules
 }
 
 func grokCompatibilityVendor(vendor, sourcePath string) string {
@@ -340,6 +367,24 @@ func writeGrokCompatibilityWarnings(w io.Writer, report grokCompatibilityReport)
 			)
 		}
 	}
+	for _, rule := range report.CursorRules {
+		effect := "the rule tells Grok to follow the Witself section of its own AGENTS.md instead"
+		if !cursorRuleYieldsToGrok(rule) {
+			effect = "that file does not have the current text that sends Grok to its own AGENTS.md, so Grok follows two sets of Witself instructions; run `witself install cursor --routing-only` to refresh it"
+		}
+		_, _ = fmt.Fprintf(
+			w,
+			"witself: warning: Grok compatibility also loads Witself's Cursor rule from %s; %s. To stop loading it, explicitly set rules=false under [compat.cursor] in $GROK_HOME/config.toml; that switch affects all Cursor rules\n",
+			rule, effect,
+		)
+	}
+}
+
+// cursorRuleYieldsToGrok reads the rule because releases before the Grok
+// paragraph wrote it without one.
+func cursorRuleYieldsToGrok(path string) bool {
+	raw, err := os.ReadFile(path)
+	return err == nil && bytes.Contains(raw, []byte(cursorMemoryRoutingGrokNote))
 }
 
 // foreignGrokCompatibilityHook reports an event launched by Grok's

@@ -194,7 +194,7 @@ func restoreRuntimeMCPBinding(runtimeName, runtimeCLI, executable string, previo
 	if agent == "" {
 		return errors.New("previous integration has no agent name")
 	}
-	if runtimeName == transcriptcapture.RuntimeCursor && runtimeCLI == "" {
+	if runtimeName == transcriptcapture.RuntimeCursor && requireCursorCLI(runtimeCLI) != nil {
 		serveArgs := []string{
 			executable, "mcp", "serve", "--runtime", runtimeName,
 			"--account", account, "--realm", realm, "--agent", agent,
