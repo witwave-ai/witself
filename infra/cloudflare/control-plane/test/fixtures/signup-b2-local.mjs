@@ -218,7 +218,7 @@ export async function makeSignupB2Fixture(options) {
     LEGAL_DOCUMENTS: { async fetch(request) {
       const url = urlOf(request);
       check(url.href === "https://legal.internal/legal/versions.json" && request.method === "GET" &&
-        request.redirect === "error", "legal binding request");
+        request.redirect === "manual", "legal binding request");
       counts.canonical++;
       return authorityAvailable ? legal.fetch(request) : new Response(null, { status: 503 });
     } },

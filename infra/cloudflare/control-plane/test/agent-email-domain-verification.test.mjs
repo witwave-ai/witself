@@ -64,7 +64,7 @@ test("fixed DNS JSON lookup accepts only the exact TXT owner and value", async (
   assert.equal(calls[0].url.searchParams.get("name"),
     "_witself-verification.customer.example");
   assert.equal(calls[0].url.searchParams.get("type"), "TXT");
-  assert.equal(calls[0].init.redirect, "error");
+  assert.equal(calls[0].init.redirect, "manual");
   assert.deepEqual(result.answers,
     ["witself-domain-verification=aedv_value"]);
   assert.equal(result.minimum_ttl_seconds, 300);

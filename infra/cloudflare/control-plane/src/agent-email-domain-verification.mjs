@@ -122,7 +122,8 @@ export async function resolveAgentEmailDomainTXT(
     response = await fetchImpl(url.toString(), {
       method: "GET",
       headers: { Accept: "application/dns-json" },
-      redirect: "error",
+      // Workers throws on "error"; a redirect is not ok and is refused below.
+      redirect: "manual",
       signal: timeoutSignal(),
     });
   } catch {
