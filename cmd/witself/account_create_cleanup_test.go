@@ -42,7 +42,7 @@ func TestAccountCreateConcurrentCleanup(t *testing.T) {
 					}
 				}))
 				defer server.Close()
-				fingerprint, err := client.AccountCreateRequestFingerprint(server.URL, "default", "owner@example.com", "", "Owner Display", "", "")
+				fingerprint, err := client.AccountCreateRequestFingerprint(server.URL, "default", "owner@example.com", "invite-private", "Owner Display", "", "")
 				liMust(t, err)
 				if mode == "resume" {
 					record, _, err := local.BeginAccountProvisionJournal("default", fingerprint)
@@ -77,7 +77,7 @@ func TestAccountCreateConcurrentCleanup(t *testing.T) {
 					return nil
 				}
 				out := filepath.Join(home, "export")
-				args := append(accountCreateTestArgs(server.URL, ""), "--out", out)
+				args := append(accountCreateTestArgs(server.URL, "invite-private"), "--out", out)
 				stdout, msg, code := capturePlanCLI(t, func() int {
 					return accountCreateWithSave(t.Context(), args, save)
 				})

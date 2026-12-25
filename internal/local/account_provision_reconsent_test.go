@@ -608,3 +608,75 @@ func TestAccountProvisionBeginResyncsAmbiguousPromotionBeforeReturningCandidate(
 		t.Fatalf("public ordinary replay: %v", err)
 	}
 }
+
+func TestAccountProvisionRestartReplacesOnlyASignupWithoutConsent(t *testing.T) {
+	begin := func(t *testing.T) AccountProvisionJournal {
+		t.Helper()
+		t.Setenv("WITSELF_HOME", privateAccountProvisionTestHome(t))
+		saved, _, err := BeginAccountProvisionJournal("default", testAccountProvisionFingerprint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	restart := func(saved AccountProvisionJournal, terms, privacy string) (AccountProvisionJournal, error) {
+		return RestartAccountProvisionJournalWithConsent("default", saved, testOtherAccountProvisionFingerprint, terms, privacy)
+	}
+
+	t.Run("one new request", func(t *testing.T) {
+		saved := begin(t)
+		fresh, err := restart(saved, "terms-current", "privacy-current")
+		want := AccountProvisionJournal{
+			SchemaVersion: accountProvisionJournalSchema, RequestFingerprint: testOtherAccountProvisionFingerprint,
+			ProvisionID: fresh.ProvisionID, AcceptedTermsVersion: "terms-current", AcceptedPrivacyVersion: "privacy-current",
+		}
+		if err != nil || fresh.ProvisionID == saved.ProvisionID || !equalAccountProvisionJournal(fresh, want) {
+			t.Fatalf("restart = %+v, %v", fresh, err)
+		}
+		assertLegalJournal(t, fresh)
+		// Two runs of one command read the same old record; both use one request.
+		again, err := restart(saved, "terms-current", "privacy-current")
+		if err != nil || !equalAccountProvisionJournal(again, fresh) {
+			t.Fatalf("second restart = %+v, %v; want the first one", again, err)
+		}
+		if _, err := restart(saved, "terms-next", "privacy-next"); !errors.Is(err, ErrAccountProvisionJournalConflict) {
+			t.Fatalf("restart over saved consent = %v, want a conflict", err)
+		}
+		assertLegalJournal(t, fresh)
+	})
+	t.Run("changed since it was read", func(t *testing.T) {
+		saved := begin(t)
+		if err := SaveAccountProvisionCredential("default", saved.RequestFingerprint, saved.ProvisionID,
+			testProvisionAccountID, testProvisionOperatorToken); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restart(saved, "terms-current", "privacy-current"); !errors.Is(err, ErrAccountProvisionJournalConflict) {
+			t.Fatalf("restart over a saved account = %v, want a conflict", err)
+		}
+		current, err := ReadAccountProvisionJournal("default")
+		if err != nil || current.AccountID != testProvisionAccountID || current.OperatorToken != testProvisionOperatorToken {
+			t.Fatal("restart lost the saved account")
+		}
+		if _, err := restart(current, "terms-current", "privacy-current"); !errors.Is(err, ErrAccountProvisionJournalInvalid) {
+			t.Fatalf("restart of a saved account = %v, want a refusal", err)
+		}
+		assertLegalJournal(t, current)
+	})
+	t.Run("consent, refusal or nothing accepted", func(t *testing.T) {
+		consented := beginLegalJournal(t)
+		if _, err := restart(consented, "terms-current", "privacy-current"); !errors.Is(err, ErrAccountProvisionJournalInvalid) {
+			t.Fatalf("restart of a consented record = %v, want a refusal", err)
+		}
+		assertLegalJournal(t, consented)
+		refused := refuseLegalJournal(t, consented)
+		if _, err := restart(refused, "terms-current", "privacy-current"); !errors.Is(err, ErrAccountProvisionJournalInvalid) {
+			t.Fatalf("restart of a refused record = %v, want a refusal", err)
+		}
+		assertLegalJournal(t, refused)
+		saved := begin(t)
+		if _, err := restart(saved, "", ""); !errors.Is(err, ErrAccountProvisionJournalInvalid) {
+			t.Fatalf("restart without consent = %v, want a refusal", err)
+		}
+		assertLegalJournal(t, saved)
+	})
+}

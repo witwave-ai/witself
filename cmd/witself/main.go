@@ -3035,10 +3035,17 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 	name := fs.String("name", "", `local name for the new account (default "default")`)
 	displayName := fs.String("display-name", "", "account display name (default: the email)")
 	challenge := fs.String("challenge", "", "Turnstile challenge token")
-	acceptTerms := fs.Bool("accept-terms", false, "record acceptance of the current Terms of Service and Privacy Policy versions with the signup")
+	acceptTerms := fs.Bool("accept-terms", false, "record acceptance of the current Terms of Service and Privacy Policy versions with the signup (required without --invite)")
 	endpoint := fs.String("endpoint", defaultControlPlane, "control plane URL")
 	out := fs.String("out", "", "also write the operator token to this file (0600)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		// Parsing ended here, so a later --invite or --accept-terms was not
+		// read. Later arguments may be private: show only the first one.
+		fmt.Fprintf(os.Stderr, "witself: unexpected argument %q. Put a value that contains spaces in quotes, for example --display-name \"Your Name\".\n"+
+			"    Nothing was sent or changed.\n", fs.Arg(0))
 		return 2
 	}
 	if *email == "" {
@@ -3056,25 +3063,52 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 	// journals also carry the accepted legal versions needed to reproduce their
 	// original request after a CLI upgrade.
 	existingJournal, journalErr := local.ReadAccountProvisionJournal(localName)
-	if errors.Is(journalErr, local.ErrAccountProvisionJournalUnavailable) {
+	if journalErr != nil && !errors.Is(journalErr, local.ErrAccountProvisionJournalUnavailable) {
+		fmt.Fprintf(os.Stderr, "witself: resume pending account creation: %v\n", journalErr)
+		return 1
+	}
+	resuming := journalErr == nil
+
+	// The server refuses every open sign-up (no invite) without consent, but
+	// only after it has spent the single-use challenge token. Ask for the
+	// consent here, before anything is saved or sent. Older versions saved
+	// such a sign-up; it never created an account, so it may start over. Only
+	// the saved fingerprint proves that: an invite sign-up needs no consent
+	// and may exist on the server, so a journal of any other request stays.
+	openSignup, startOver := strings.TrimSpace(*invite) == "", false
+	if openSignup && existingJournal.AcceptedTermsVersion == "" && existingJournal.AccountID == "" {
+		withoutConsent, err := client.AccountCreateRequestFingerprint(
+			*endpoint, localName, *email, *invite, *displayName, "", "",
+		)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+			return 2
+		}
+		startOver = resuming && existingJournal.RequestFingerprint == withoutConsent
+		resuming = resuming && !startOver
+	}
+	if !resuming {
 		// Claim the local name BEFORE creating anything remote: a taken name
 		// must not strand a freshly provisioned account's only credential.
 		if err := local.AvailableAccountProvisionName(localName); err != nil {
 			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
 			return 1
 		}
-	} else if journalErr != nil {
-		fmt.Fprintf(os.Stderr, "witself: resume pending account creation: %v\n", journalErr)
-		return 1
+		if openSignup && !*acceptTerms {
+			return askForSignupConsent(*endpoint, startOver, [][2]string{
+				{"--name", *name}, {"--email", *email}, {"--display-name", *displayName},
+				{"--challenge", *challenge}, {"--endpoint", *endpoint}, {"--out", *out},
+			})
+		}
 	}
 
 	// A new consentful signup selects the versions served by its own control
-	// plane. Existing journals always replay their exact accepted versions;
+	// plane. A resumed journal always replays its exact accepted versions;
 	// neither a later --accept-terms nor changed legal pages may rewrite an
-	// ambiguous request. Consentless legacy requests keep their fingerprint.
+	// ambiguous request. Consentless invite requests keep their fingerprint.
 	consentTermsVersion, consentPrivacyVersion := "", ""
 	legalBase := ""
-	if journalErr == nil {
+	if resuming {
 		consentTermsVersion = existingJournal.AcceptedTermsVersion
 		consentPrivacyVersion = existingJournal.AcceptedPrivacyVersion
 	} else if *acceptTerms {
@@ -3089,7 +3123,7 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 		}
 	}
 	if consentTermsVersion != "" {
-		if journalErr == nil {
+		if resuming {
 			fmt.Printf("resuming recorded consent to Terms of Service v%s and Privacy Policy v%s\n",
 				consentTermsVersion, consentPrivacyVersion)
 		} else {
@@ -3107,12 +3141,23 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 		return 2
 	}
 
-	journal, _, err := local.BeginAccountProvisionJournalWithConsent(
-		localName, requestFingerprint,
-		consentTermsVersion, consentPrivacyVersion,
-	)
+	var journal local.AccountProvisionJournal
+	if startOver {
+		journal, err = local.RestartAccountProvisionJournalWithConsent(
+			localName, existingJournal, requestFingerprint,
+			consentTermsVersion, consentPrivacyVersion,
+		)
+	} else {
+		journal, _, err = local.BeginAccountProvisionJournalWithConsent(
+			localName, requestFingerprint,
+			consentTermsVersion, consentPrivacyVersion,
+		)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: resume pending account creation: %v\n", err)
+		if errors.Is(err, local.ErrAccountProvisionJournalConflict) {
+			explainSignupConflict(localName)
+		}
 		return 1
 	}
 

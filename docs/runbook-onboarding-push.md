@@ -389,7 +389,7 @@ This is the only way to change `CP_SIGNUP_OPEN` or the daily limits: they are co
     - For an invite-only switch, a new invite-less signup must fail with `403 invite code required`, before quota or Turnstile steps. Use a dedicated local name, because a taken name is refused before any remote call ([signup runtime](../infra/cloudflare/control-plane/src/account-signup-runtime.mjs); [the CLI](../cmd/witself/main.go); [Runbooks](runbooks.md)):
 
       ```bash
-      witself account create --email TEST_ADDRESS --name b3-check
+      witself account create --email TEST_ADDRESS --name b3-check --accept-terms
       ```
 
       A provision journal is left under `b3-check` after refusal. Use the same name and email for later B3 checks; if it is stranded, follow [Forget a stranded local name](runbooks.md#forget-a-stranded-local-name).

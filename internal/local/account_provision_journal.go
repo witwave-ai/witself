@@ -172,6 +172,42 @@ func beginAccountProvisionJournalWithConsent(
 	return record, true, nil
 }
 
+// RestartAccountProvisionJournalWithConsent replaces saved, a pending signup
+// without consent, by a new request with its own provision id and the versions
+// the user has now accepted. The caller must know that the server cannot have
+// created an account for saved. A record that has consent, a credential or a
+// refusal is never replaced, and neither is one that changed since it was
+// read, unless another run of the same command already restarted it.
+func RestartAccountProvisionJournalWithConsent(
+	localName string, saved AccountProvisionJournal, requestFingerprint, terms, privacy string,
+) (AccountProvisionJournal, error) {
+	if !validAccountProvisionJournal(saved) || saved.AcceptedTermsVersion != "" || saved.AccountID != "" ||
+		!accountProvisionFingerprintPattern.MatchString(requestFingerprint) || requestFingerprint == saved.RequestFingerprint ||
+		terms == "" || !validAccountProvisionConsentVersions(terms, privacy) {
+		return AccountProvisionJournal{}, ErrAccountProvisionJournalInvalid
+	}
+	return updateAccountProvisionLegalJournal(localName, func(current AccountProvisionJournal) (AccountProvisionJournal, error) {
+		if current.RequestFingerprint == requestFingerprint &&
+			current.AcceptedTermsVersion == terms && current.AcceptedPrivacyVersion == privacy {
+			return current, nil
+		}
+		if !equalAccountProvisionJournal(current, saved) {
+			return AccountProvisionJournal{}, ErrAccountProvisionJournalConflict
+		}
+		provisionID, err := id.New("prv")
+		if err != nil {
+			return AccountProvisionJournal{}, ErrAccountProvisionJournalStorage
+		}
+		return AccountProvisionJournal{
+			SchemaVersion:          accountProvisionJournalSchema,
+			RequestFingerprint:     requestFingerprint,
+			ProvisionID:            provisionID,
+			AcceptedTermsVersion:   terms,
+			AcceptedPrivacyVersion: privacy,
+		}, nil
+	})
+}
+
 // ReadAccountProvisionJournal reads and validates one private pending signup.
 func ReadAccountProvisionJournal(localName string) (AccountProvisionJournal, error) {
 	home, path, err := accountProvisionJournalLocation(localName)
