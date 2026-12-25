@@ -1889,9 +1889,21 @@ A missing, invalid or unreadable document emits only `witself_signup_metrics_up
 0`; it does not turn healthy probe HTTP 200 into 503. A failed singleton read
 preserves the previous document and lets its timestamp age.
 
+After that write the same tick reads the legal documents exactly as a signup
+does, with the same 15-second limit, and writes the answer and its time to
+`config:signup_legal_observation`. No open signup passes while this read fails,
+and the counters above cannot show it. The answer has its own document, so a
+hanging legal service neither delays nor suppresses the counts. The scrape
+reads this second document beside the first, with its own five-second deadline.
+It publishes 1 only for an answer of 1 that is at most 15 minutes old, 0 for any
+other stored answer, and no series before the first check. While
+`CP_SIGNUP_LEGAL_ENFORCEMENT` is not `true`, signup does not need the documents
+and the answer is 1 without a read.
+
 | Series | Meaning |
 |---|---|
 | `witself_signup_metrics_up` | A strictly valid document is readable; independent of its age or scan completeness. |
+| `witself_signup_legal_up` | The last check read usable legal documents and is at most 15 minutes old. Absent until the first check. |
 | `witself_signup_observed_timestamp_seconds` | Publication time of the last successful maintenance observation, as Unix seconds. |
 | `witself_signup_events_total{event="started"}` | New-provision attempts admitted to the runtime's identity and fingerprint checks. |
 | `witself_signup_events_total{event="provisioned"}` | Transitions to completed provisioning. |
@@ -1932,11 +1944,11 @@ an exact simultaneous census. Only a KV call still stuck at the outer ten-second
 guard suppresses publication from the scan and leaves the old document unchanged,
 preventing a subsequent write from overlapping that unabortable operation.
 
-The KV cost is at most one list, 500 reads and one write per five-minute tick:
+The KV cost is at most one list, 500 reads and two writes per five-minute tick:
 about 4.3 million KV reads per 30-day month at the cap, and fewer while there
 are fewer pending accounts. Snapshot and document-write deadlines are each
-five seconds. The task never holds more than one KV or Durable Object call at
-a time.
+five seconds. The task never holds more than one KV, Durable Object or legal
+service call at a time.
 
 The closed label vocabulary is `event` (`started`, `provisioned`,
 `provision_failed`, `verified`), `reason` (`quota_per_ip`, `quota_global`,

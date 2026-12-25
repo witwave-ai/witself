@@ -1,7 +1,11 @@
 import { deliveryBounded } from "./entitlement-delivery-metrics.mjs";
+import { readCanonicalLegal } from "./signup-legal.mjs";
 
 export const SIGNUP_OBSERVATION_OBJECT = "signup-observation";
 export const SIGNUP_OBSERVATION_KEY = "config:signup_observation";
+export const SIGNUP_LEGAL_OBSERVATION_KEY = "config:signup_legal_observation";
+// Two missed five-minute ticks are tolerated; an older answer proves nothing.
+const SIGNUP_LEGAL_MAX_AGE_MS = 15 * 60_000;
 export const SIGNUP_CLOSED_OBSERVATION = "signup_closed";
 const STORAGE_KEY = "observation:counts";
 // This closed table is the only source of persisted keys, metric names and
@@ -153,7 +157,46 @@ export async function runScheduledSignupObservation(env) {
   }
 }
 
+// Open signup refuses everybody while this read fails, and of the counts above
+// only "started" moves then. The answer has its own document, so a hanging
+// legal service can neither delay nor suppress the counts.
+export async function runScheduledSignupLegalObservation(env) {
+  try {
+    if (!env.ACCOUNT_SIGNUP || !env.DIRECTORY) return;
+    let up = 0;
+    try {
+      // Signup reads the documents only while enforcement is on.
+      if (env.CP_SIGNUP_LEGAL_ENFORCEMENT === "true") await readCanonicalLegal(env);
+      up = 1;
+    } catch { /* Signup would answer 503 now. */ }
+    const document = JSON.stringify({ observed_at: new Date().toISOString(), up });
+    await deliveryBounded(() => env.DIRECTORY.put(SIGNUP_LEGAL_OBSERVATION_KEY, document), 5000);
+  } catch {
+    // The last document stays and ages into 0.
+  }
+}
+
+async function signupLegalLines(env) {
+  let raw = null;
+  try {
+    raw = await deliveryBounded(() => env.DIRECTORY.get(SIGNUP_LEGAL_OBSERVATION_KEY, { type: "text" }), 5000);
+  } catch { /* An unreadable directory already shows as metrics_up 0. */ }
+  if (raw === null) return []; // never observed, or not readable now
+  const value = rawJSON(raw);
+  const age = timestamp(value?.observed_at) ? Date.now() - Date.parse(value.observed_at) : NaN;
+  const up = value?.up === 1 && age >= -60_000 && age <= SIGNUP_LEGAL_MAX_AGE_MS;
+  return [
+    "# HELP witself_signup_legal_up Whether the last five-minute check could read the legal documents that signup needs; 0 also when that check is older than 15 minutes.",
+    "# TYPE witself_signup_legal_up gauge",
+    `witself_signup_legal_up ${Number(up)}`,
+  ];
+}
+
 export async function signupObservationLines(env) {
+  return (await Promise.all([signupCountLines(env), signupLegalLines(env)])).flat();
+}
+
+async function signupCountLines(env) {
   let document = null;
   try {
     document = await deliveryBounded(async (signal) => {

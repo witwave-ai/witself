@@ -103,7 +103,7 @@ func TestAccountEmailIsTheRootOfTrust(t *testing.T) {
 		`if ((rlPerIp.emails_sent ?? 0) >= 3) { return rateLimited(); }`,
 		`if ((rl.emails_sent ?? 0) >= 10) { return rateLimited(); }`,
 		`const rlKey = `+"`recover:${accountId}`;",
-		`rl.code_hash = await sha256hex(code.replaceAll("-", ""));`,
+		`await env.DIRECTORY.put(codeKey, JSON.stringify({ code_hash: await sha256hex(code.replaceAll("-", "")),`,
 		`await env.DIRECTORY.put(rlKey, JSON.stringify(rl), { expirationTtl: recoverStateTtlSeconds(rl) });`,
 		`{ expirationTtl: undoTtl }`,
 		`undo: true, expected_current: undo.new_email, new_email: undo.old_email,`,
@@ -282,7 +282,7 @@ func TestDataSubjectRunbookCoversScopeAndBackups(t *testing.T) {
 		"evacuation archives",
 		"durable retention",
 		"Git does not record",
-		"24 hours after its last write",
+		"deleted when its code is used and otherwise expires after 30 minutes",
 		"revert record keeps both for 48 hours",
 		"within 30 days",
 		"Do not confirm that the purge has finished",
@@ -299,7 +299,7 @@ func TestDataSubjectRunbookCoversScopeAndBackups(t *testing.T) {
 	)
 	const controlPlaneFile = "infra/cloudflare/control-plane/src/index.js"
 	trustDocsRequire(t, controlPlaneFile, trustDocsRead(t, controlPlaneFile),
-		"await env.DIRECTORY.put(key, JSON.stringify(fresh), { expirationTtl: 24 * 3600 });",
+		"        old_email: account.email,\n      }), { expirationTtl: 30 * 60 });",
 		"{ expirationTtl: undoTtl }",
 		`return Boolean(archived) && archived.status !== "closed";`,
 	)

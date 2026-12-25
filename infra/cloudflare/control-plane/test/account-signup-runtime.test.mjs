@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -1557,52 +1558,90 @@ test("configured open signup provisions without reserving an invite", async () =
   assert.equal(setup.placements(), 1);
 });
 
-test("open signup checks both allowances before requiring consent", async () => {
+const openSignupEnv = {
+  CP_SIGNUP_OPEN: "true",
+  CP_SIGNUP_TURNSTILE_ENABLED: "true",
+  CP_SIGNUP_TURNSTILE_SECRET_KEY: "server-secret",
+  CP_SIGNUP_DAILY_LIMIT_PER_IP: "5",
+  CP_SIGNUP_DAILY_LIMIT_GLOBAL: "10",
+};
+
+test("open signup refuses missing or malformed consent before the token is spent", async () => {
+  const required =
+    "consent_terms_version and consent_privacy_version are required for open signup";
+  const together =
+    "consent_terms_version and consent_privacy_version must be provided together";
+  const consent = {
+    consent_terms_version: "terms-2026-08-28",
+    consent_privacy_version: "privacy-2026-08-28",
+  };
   for (const { fields, error } of [
+    { fields: {}, error: required },
+    { fields: { consent_terms_version: "", consent_privacy_version: null }, error: required },
+    { fields: { consent_terms_version: "terms-2026-08-28" }, error: together },
+    { fields: { consent_privacy_version: "privacy-2026-08-28" }, error: together },
+    { fields: { ...consent, consent_terms_version: 7 }, error: "consent versions must be strings" },
     {
-      fields: {},
-      error:
-        "consent_terms_version and consent_privacy_version are required for open signup",
-    },
-    {
-      fields: { consent_terms_version: "terms-2026-08-28" },
-      error:
-        "consent_terms_version and consent_privacy_version must be provided together",
+      fields: { ...consent, consent_terms_version: "person@example.com" },
+      error: "consent versions must be 1 to 64 characters, starting with an alphanumeric and containing only alphanumerics, dots, underscores, or hyphens",
     },
   ]) {
     const events = [];
     const setup = harness({
-      env: {
-        CP_SIGNUP_OPEN: "true",
-        CP_SIGNUP_TURNSTILE_ENABLED: "true",
-        CP_SIGNUP_TURNSTILE_SECRET_KEY: "server-secret",
-        CP_SIGNUP_DAILY_LIMIT_PER_IP: "5",
-        CP_SIGNUP_DAILY_LIMIT_GLOBAL: "10",
-      },
-      verifyTurnstile: async () => {
-        events.push("turnstile");
+      env: openSignupEnv,
+      verifyTurnstile: async ({ token }) => {
+        events.push(token);
         return { ok: true };
       },
       consumeCounter: async (input) => {
-        events.push(input.scope === "signup-counter:global"
-          ? "global"
-          : "ip");
+        events.push(input.scope === "signup-counter:global" ? "global" : "ip");
         return { allowed: true };
       },
     });
-
-    const response = await setup.runtime.fetch(signupRequest({
+    const request = {
       invite: "",
       source_ip: "203.0.113.33",
-      turnstile_token: "valid-token",
-      ...fields,
-    }));
+      turnstile_token: "single-use-token",
+    };
+
+    const response = await setup.runtime.fetch(signupRequest({ ...request, ...fields }));
     assert.equal(response.status, 400);
     assert.equal((await response.json()).error, error);
-    assert.deepEqual(events, ["turnstile", "ip", "global"]);
+    assert.deepEqual(events, []);
     assert.equal(setup.storage.values.has("account-signup"), false);
     assert.equal(setup.inviteReservations(), 0);
+
+    // The person adds the consent and sends the same token again.
+    const retry = await setup.runtime.fetch(signupRequest({ ...request, ...consent }));
+    assert.equal(retry.status, 201);
+    assert.deepEqual(events, ["single-use-token", "ip", "global"]);
   }
+});
+
+test("a preflight without consent that an earlier version saved is still removed and refused", async () => {
+  let counterFails = true;
+  const setup = harness({
+    env: openSignupEnv,
+    verifyTurnstile: async () => ({ ok: true }),
+    consumeCounter: async () => {
+      if (counterFails) throw new Error("counter unavailable");
+      return { allowed: true };
+    },
+  });
+  const request = { invite: "", source_ip: "203.0.113.33", turnstile_token: "token" };
+  await setup.runtime.fetch(signupRequest({
+    ...request, consent_terms_version: "terms-1", consent_privacy_version: "privacy-1",
+  }));
+  const saved = setup.storage.values.get("account-signup");
+  assert.equal(saved.phase, "abuse_preflight");
+  saved.request_fingerprint = createHash("sha256")
+    .update(JSON.stringify([PROVISION, "person@example.com", "Person", ""])).digest("hex");
+
+  counterFails = false;
+  const response = await setup.runtime.fetch(signupRequest(request));
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /are required for open signup/);
+  assert.equal(setup.storage.values.has("account-signup"), false);
 });
 
 test("open signup refuses a failed Turnstile before counters", async () => {

@@ -83,7 +83,9 @@ not entries in `secrets.required` or committed plain-text variables:
 - `CP_SIGNUP_TURNSTILE_SITE_KEY`
 
 When enabled, account creation verifies the supplied `turnstile_token` against
-Cloudflare before daily quota consumption or invite reservation. A bad,
+Cloudflare before daily quota consumption or invite reservation. An open signup
+with missing or malformed consent versions is refused with `400` before that
+verification, so its single-use token can be sent again with the consent. A bad,
 missing, or duplicate token returns `403 Forbidden` with `challenge_url` set to
 `https://self.witwave.ai/signup/challenge`. The production challenge page is
 live; it still returns `404` unless the exact gate and site key are both

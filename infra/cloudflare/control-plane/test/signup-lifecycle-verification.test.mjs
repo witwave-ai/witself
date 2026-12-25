@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { register } from "node:module";
+import { limitKeyWrites } from "./fixtures/kv-write-limit.mjs";
 import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
 
 register(new URL("./fixtures/cloudflare-containers-loader.mjs", import.meta.url));
@@ -123,6 +124,7 @@ function signupNamespace(impl) {
 
 function makeEnv(overrides = {}) {
   const kv = new KVFake();
+  kv.nextSecond = limitKeyWrites(kv);
   const email = new EmailFake();
   const env = {
     DIRECTORY: kv,
@@ -162,12 +164,14 @@ function cellJSON(body, status = 200) {
 
 async function run(env, path, init = {}) {
   resetContainerCalls();
+  env.DIRECTORY.nextSecond();
   const ctx = { waitUntil: () => {} };
   return worker.fetch(new Request(`${ORIGIN}${path}`, init), env, ctx);
 }
 
 async function runScheduled(env) {
   const waits = [];
+  env.DIRECTORY.nextSecond();
   await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() }, env, {
     waitUntil: (p) => waits.push(p),
   });
@@ -360,7 +364,10 @@ test("a lost success response is recovered by exactly retrying the same link", a
 });
 
 test("concurrent confirmation clicks both land on the cell's idempotent activation with no extra mutation", async (t) => {
-  const { env, kv } = makeEnv();
+  // Two requests in the same second delete the same keys. KV's documentation
+  // does not say whether it refuses that, so this one uses the plain fake.
+  const kv = Object.assign(new KVFake(), { nextSecond() {} });
+  const { env } = makeEnv({ DIRECTORY: kv });
   seedCell(kv);
   await seedVerifyEntry(kv);
   seedPending(kv);

@@ -198,6 +198,7 @@ The control plane exports aggregate signup observations on `/metrics/probes`:
 - `witself_signup_verification_email_total`: context `signup` or `resend`, outcome `sent` or `failed`.
 - `witself_signup_pending_accounts`, `witself_signup_pending_oldest_age_seconds`, `witself_signup_pending_scan_complete`.
 - `witself_signup_metrics_up`, `witself_signup_observed_timestamp_seconds`.
+- `witself_signup_legal_up`: 0 means that every open signup is refused.
 
 `provision_failed` includes placement failures. These are five-minute observations, not a ledger ([Signup funnel and verification email observations](observability-and-operations.md#signup-funnel-and-verification-email-observations)). Pending counts are complete only when `witself_signup_pending_scan_complete` is 1.
 

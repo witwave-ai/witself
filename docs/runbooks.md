@@ -432,8 +432,9 @@ and operator procedures that Git does not record. An evacuation archive of a
 closed account is kept as durable retention and is never restored, so the
 purge does not reach it. Stripe keeps its own billing records. The control
 plane's directory keeps routing entries without the email address. An email
-change keeps the old and new addresses in a control-plane record that expires
-24 hours after its last write; its revert record keeps both for 48 hours.
+change keeps the old and new addresses in a control-plane record that is
+deleted when its code is used and otherwise expires after 30 minutes; its
+revert record keeps both for 48 hours.
 
 **Reply.** Answer within 30 days of the request and say what was done. For a
 closed account, give the closure time and the earliest purge time, 720 hours
@@ -5317,7 +5318,8 @@ still follow-up work. Keep diagnostic evidence value-free.
 
 Deploy and live-check the observation capability before merging these rules.
 Within 15 minutes of the control-plane deployment, confirm metrics-up is 1,
-the observation is less than 600 seconds old, all twelve counters and pending
+`witself_signup_legal_up` is present and 1, the observation is less than 600
+seconds old, all twelve counters and pending
 gauges are present (a thirteenth counter, the `signup_closed` denial reason,
 appears only after the first refusal counted while new-account signup is
 closed), and two scrapes six minutes apart have no decreasing counter. Confirm no email or account markers appear; do not create accounts

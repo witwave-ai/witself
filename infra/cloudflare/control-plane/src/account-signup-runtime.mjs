@@ -726,8 +726,19 @@ export class DurableAccountSignup {
       state = await this.admitLegal(state, signal);
     }
 
+    const openConsentError = openSignup && !legalState
+      ? consentVersionError(
+          request.consent_terms_version,
+          request.consent_privacy_version,
+        ) ?? (request.consent_terms_version === ""
+          ? "consent_terms_version and consent_privacy_version are required for open signup"
+          : null)
+      : null;
     let turnstileVerified = state?.turnstile_verified === true;
     if (!state) {
+      // Before the challenge token is verified: a token works once, and the
+      // person must be able to send it again with the consent added.
+      if (openConsentError !== null) fail(openConsentError, 400);
       if (turnstileEnabled(this.env)) {
         const verdict = await this.verifyTurnstile({
           secretKey: this.env.CP_SIGNUP_TURNSTILE_SECRET_KEY,
@@ -826,19 +837,10 @@ export class DurableAccountSignup {
         }
       }
 
-      if (openSignup) {
-        const consentError = consentVersionError(
-          request.consent_terms_version,
-          request.consent_privacy_version,
-        ) ?? (request.consent_terms_version === ""
-          ? "consent_terms_version and consent_privacy_version are required for open signup"
-          : null);
-        if (consentError !== null) {
-          if (state?.phase === "abuse_preflight") {
-            await this.storage.delete(STATE_KEY);
-          }
-          fail(consentError, 400);
-        }
+      // Only a preflight saved before the check above existed gets here.
+      if (openConsentError !== null) {
+        await this.storage.delete(STATE_KEY);
+        fail(openConsentError, 400);
       }
 
       if (this.env.CP_SIGNUP_LEGAL_ENFORCEMENT === "true" && request.consent_terms_version !== "") {
@@ -1100,14 +1102,13 @@ export class DurableAccountSignup {
           cell_name: state.cell.name,
         });
         if (emailSent) {
-          const emailedPending = {
-            ...pending,
-            emails_sent: 1,
-            last_email_at: this.now().toISOString(),
-          };
+          // Not in the pending record: it was written a moment ago and KV
+          // refuses a second write to one key within a second. The key spaces
+          // the first resend; the send cap counts this email by default.
           await this.env.DIRECTORY.put(
-            pendingKey,
-            JSON.stringify(emailedPending),
+            `verify-cooldown:${state.account.account_id}`,
+            JSON.stringify({ last_email_at: this.now().toISOString() }),
+            { expirationTtl: 120 },
           );
           await this.logVerification({
             cell,

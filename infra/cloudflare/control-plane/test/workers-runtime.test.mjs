@@ -44,13 +44,14 @@ const DNS = `export default { fetch(request) {
   return Response.json({ Status: 0, TC: false, Question: [{ name, type: 16 }],
     Answer: [{ name, type: 16, TTL: 300, data: '"value"' }] });
 } };`;
-// The redirect's target answers like the legal service, so following it would pass.
+// The redirect and its target both carry a usable legal document, so following
+// the redirect would pass, and so would reading its body despite the status.
 const REDIRECT = `export default { fetch(request) {
-  if (new URL(request.url).pathname === "/moved") return Response.json({
+  const moved = new URL(request.url).pathname === "/moved";
+  return Response.json({
     terms: { version: "2026-01-01", path: "/legal/terms" },
     privacy: { version: "2026-01-02", path: "/legal/privacy" },
-  });
-  return Response.redirect("https://legal.internal/moved", 302);
+  }, moved ? {} : { status: 302, headers: { Location: "https://legal.internal/moved" } });
 } };`;
 
 test("canonical legal and DNS reads work in the Workers runtime and refuse redirects", (t) => {
