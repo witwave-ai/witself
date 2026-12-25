@@ -131,7 +131,7 @@ only letters, digits, `_`, and `-` in a tool name, so Witself declares its tools
 to Antigravity with underscores, for example
 `mcp_ws-<server-id>_witself_self_show`. Versions that load tools on demand call
 the same tool through `call_mcp_tool` with the server name and
-`witself_self_show`. Witself 0.0.345 and earlier wrote a rule without a trigger
+`witself_self_show`. Witself 0.0.346 and earlier wrote a rule without a trigger
 and with dotted names; `integrations --verify` reports such an installation as
 incomplete, and `witself install antigravity` replaces it.
 

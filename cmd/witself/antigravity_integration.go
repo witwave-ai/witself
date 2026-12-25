@@ -688,14 +688,14 @@ func validateRecordedAntigravityBundle(cfg transcriptcapture.Config, bundle anti
 }
 
 // antigravityRuleNamesTool also accepts the dotted tool names that releases up
-// to 0.0.345 recorded, so those installations can still be replaced or removed.
+// to 0.0.346 recorded, so those installations can still be replaced or removed.
 func antigravityRuleNamesTool(rule, prefix, name string) bool {
 	return strings.Contains(rule, prefix+strings.ReplaceAll(name, ".", "_")) || strings.Contains(rule, prefix+name)
 }
 
 // verifyAntigravityRuleApplies reports the two known reasons for which
 // Antigravity never shows an exactly installed rule to the model: a release up
-// to 0.0.345 wrote it without a trigger, or the user turned the plugin off.
+// to 0.0.346 wrote it without a trigger, or the user turned the plugin off.
 func verifyAntigravityRuleApplies(cfg transcriptcapture.Config) error {
 	bundle, err := verifiedAntigravitySourceBundle(cfg)
 	if err != nil {

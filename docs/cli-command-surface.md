@@ -4565,8 +4565,11 @@ case-colliding managed key,
 malformed or duplicate-key JSON, a comment, unknown binding field, non-user
 binding, or selector drift fails closed rather than being overwritten. A changed
 entry is refused with the `copilot mcp remove` command that helps. A server
-turned off with `copilot mcp disable` stays off on reinstall, with a warning;
-`witself integrations --verify` reports it, and uninstall removes it. An
+turned off with `copilot mcp disable` stays off on a reinstall with the same
+settings, with a warning. A reinstall that changes the agent, the location or
+the program removes the server and adds it again, and Copilot decides whether
+the new one is on. `witself integrations --verify` reports a server that is
+off, and uninstall removes it. An
 MCP registry symlink is refused, and semantic snapshots verify preservation of
 every unrelated root field and sibling server. Copilot saves all entries in its
 own form (defaults for `tools` and `args`, `http` for `streamable-http`, no
@@ -4900,7 +4903,7 @@ added its server, Witself removes that server at once, but only if it still star
 exactly the command that Witself added; the instructions and the record go too.
 Otherwise it keeps what is there and names the next command. `witself uninstall
 copilot` and `witself uninstall openclaw` also remove an installation that was
-interrupted or left half connected, such as by Witself 0.0.345 with a newer
+interrupted or left half connected, such as by Witself 0.0.346 or earlier with a newer
 version of either tool, while its parts are still exactly what Witself wrote.
 That includes a new connection that failed over an earlier one. Other servers
 that came or went meanwhile do not matter. A server that the user changed is
