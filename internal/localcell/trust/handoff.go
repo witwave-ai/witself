@@ -19,6 +19,12 @@ const (
 	ReasonHandoffTransition             Reason = "handoff_transition_invalid"
 	ReasonGenerationReferenced          Reason = "generation_referenced"
 	ReasonProcessObservationUnavailable Reason = "process_observation_unavailable"
+	// ReasonNothingToDiscard means that the journal has no pending activation.
+	ReasonNothingToDiscard Reason = "nothing_to_discard"
+	// ReasonActivationPendingReinstall means that the pending activation would
+	// replace no generation. Without it nothing is left to run, so it is never
+	// discarded: the installation must be removed and installed again.
+	ReasonActivationPendingReinstall Reason = "activation_pending_reinstall"
 )
 
 // HandoffRecord records lifecycle intent only, never package-manager success.
@@ -485,6 +491,61 @@ func inspectHandoff(ctx context.Context, s *writerSession) (HandoffJournal, erro
 	}
 	err = reconcileHandoff(ctx, s, &j, Clock{Now: time.Now().UTC(), Trusted: true})
 	return j, err
+}
+
+// DiscardPendingActivation gives up a pending activation: its row becomes
+// faulted, and the generation that was activated before it stays activated. The
+// caller states what it consents to lose. generation names the pending row, and
+// claim is the pair that the row would replace, so consent to one activation
+// never discards another.
+//
+// The pending generation is not checked, because one that fails its check is
+// what a discard is for. A declared package path does not stop it either, nor a
+// claim that no longer matches the activated row: both keep an activation from
+// completing, and this is the way out.
+//
+// Only the journal is written. The discarded generation keeps its directory,
+// which still counts against the capacity, and its name stays taken.
+func DiscardPendingActivation(ctx context.Context, root, generation string, claim HandoffPredecessor) error {
+	return withWriterSession(ctx, root, func(s *writerSession) error {
+		if err := admitWriterSession(ctx, s); err != nil {
+			return err
+		}
+		return discardPendingActivation(ctx, s, generation, claim)
+	})
+}
+
+func discardPendingActivation(ctx context.Context, s *writerSession, generation string, claim HandoffPredecessor) error {
+	if ctx.Err() != nil {
+		return ReasonStateIO
+	}
+	j, err := loadHandoff(s.root)
+	if err != nil {
+		return err
+	}
+	// The codec admits at most one pending row, and none without its claim.
+	var pending string
+	for name, record := range j.Generations {
+		if record.State == "activating" {
+			pending = name
+		}
+	}
+	if pending == "" {
+		return ReasonNothingToDiscard
+	}
+	// A row with an update binding needs the consent of that update's operation,
+	// which this entry does not take.
+	r := j.Generations[pending]
+	if pending != generation || *r.Predecessor != claim || r.UpdateBinding != nil {
+		return ReasonHandoffTransition
+	}
+	if claim == (HandoffPredecessor{}) {
+		return ReasonActivationPendingReinstall
+	}
+	if err := handoffTransition(&j, generation, "faulted"); err != nil {
+		return err
+	}
+	return saveHandoff(ctx, s, &j)
 }
 
 // Retire removes only an unreferenced superseded generation. Unknown process

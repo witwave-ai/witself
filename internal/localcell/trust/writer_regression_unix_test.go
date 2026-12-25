@@ -281,13 +281,14 @@ func admissionSites(files map[string]*ast.File) map[string][]string {
 func TestWriterSessionAdmissionSites(t *testing.T) {
 	const ownership = "if err := checkPayloadOwnership(s.root); err != nil {\n\treturn err\n}"
 	want := map[string][]string{
-		"stageGeneration":     {ownership},
-		"InstallGeneration":   {"if s.id != id {\n\treturn ReasonInstallationInvalid\n}"},
-		"Activate":            {},
-		"InspectHandoff":      {},
-		"Retire":              {ownership},
-		"Republish":           {},
-		"WriteChannelReceipt": {},
+		"stageGeneration":          {ownership},
+		"InstallGeneration":        {"if s.id != id {\n\treturn ReasonInstallationInvalid\n}"},
+		"Activate":                 {},
+		"InspectHandoff":           {},
+		"DiscardPendingActivation": {},
+		"Retire":                   {ownership},
+		"Republish":                {},
+		"WriteChannelReceipt":      {},
 		// Not admitted: removal and the start read through it.
 		"ReadActivatedGeneration": nil,
 	}

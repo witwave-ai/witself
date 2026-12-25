@@ -270,6 +270,7 @@ func TestHandoffRowContents(t *testing.T) {
 		n := payloadNext(t, f, 3)
 		for name, call := range map[string]func() error{
 			"activate":  func() error { _, _, err := Activate(t.Context(), f.root, b.Name, f.clock); return err },
+			"discard":   func() error { return DiscardPendingActivation(t.Context(), f.root, b.Name, HandoffPredecessor{}) },
 			"inspect":   func() error { _, err := InspectHandoff(t.Context(), f.root); return err },
 			"retire":    func() error { return Retire(t.Context(), f.root, a.Name) },
 			"republish": func() error { return Republish(t.Context(), f.root) },

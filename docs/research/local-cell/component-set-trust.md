@@ -584,14 +584,17 @@ Authenticated installation/channel identity, safe staged-generation discard and
 migration lock/process observation remain prerequisites, alongside channel
 preflight, staging and activation. D2 owns recovery points and restore.
 
-`channel receipt|inspect|preflight` and `payload stage|activate|retire|inspect`
-require an explicit `--root`, `--component-set-dir` and `--trust-root-pem`.
-The supplied PEM must be a public TEST-ONLY root. Target selection is explicit
-through `--os` and `--arch` (defaulting to the harness platform); existing
-generations use `--generation`. A production invocation has no trust root and
-refuses with `no_trust_root`. These paths consume local bundles and never fetch
-metadata or a verifier. Harness observations emit reason codes and counts rather
-than private paths, installing identities, manifests or full digests.
+`channel receipt|inspect|preflight` and
+`payload stage|activate|retire|discard|inspect` require an explicit `--root`,
+`--component-set-dir` and `--trust-root-pem`. The supplied PEM must be a public
+TEST-ONLY root. Target selection is explicit through `--os` and `--arch`
+(defaulting to the harness platform); existing generations use `--generation`.
+`payload discard` also requires `--claim-generation` and `--claim-revision`, the
+generation that the pending activation would replace and that generation's
+activation revision. A production invocation has no trust root and refuses with
+`no_trust_root`. These paths consume local bundles and never fetch metadata or a
+verifier. Harness observations emit reason codes and counts rather than private
+paths, installing identities, manifests or full digests.
 
 `<root>/channel/receipt.json` is a bounded 0600 caller declaration. It records
 the channel, at most 64 cleaned absolute owned paths of at most 1024 bytes each,
@@ -648,6 +651,25 @@ success. The lifecycle progression is `staged` → `activating` intent →
 `activating`. The next operation reconciles an interrupted activation by
 re-verifying the generation and completing or faulting it. A previous active
 generation is superseded and retained, never automatically retired.
+
+`DiscardPendingActivation` gives up a pending activation on request; nothing
+calls it automatically. The caller names the pending generation and the exact
+generation and activation revision that it would replace. The generation is not
+verified again, so one that no longer passes can be discarded. The only write is
+the journal, where the pending row becomes `faulted`; the previous generation
+stays activated. The discarded generation keeps its directory, which counts
+against the limits, and its name stays taken. Staging reads the
+`generation.json` of every directory under `payload/`, so a discarded generation
+whose record is damaged makes every later staging answer `state_invalid`, and the
+installation must then be removed and installed again. A discard that is killed
+before it replaces the journal leaves a `.handoff-tmp-*` file in `payload/`, as
+any killed journal write does; the discard can be repeated, but every staging
+answers `generation_invalid` while that file is there. Without a pending
+activation the answer is `nothing_to_discard`; a wrong name or claim, or a row
+bound to an update, answers `handoff_transition_invalid`. A first activation
+replaces nothing and is never discarded: it answers
+`activation_pending_reinstall`, and the installation must be removed and
+installed again.
 
 Retirement refuses an activated generation, a matching private service
 descriptor, or a running process with the generation host's executable identity.

@@ -31,6 +31,7 @@ type trustCommandFlags struct {
 	channel, identity, dataRoot, pgdata         string
 	owned, writes                               repeatedPaths
 	revision                                    uint64
+	claim                                       trust.HandoffPredecessor
 	launchCheck                                 bool
 }
 
@@ -55,6 +56,8 @@ func parseTrustCommand(args []string) (trustCommandFlags, error) {
 	f.StringVar(&values.os, "os", runtime.GOOS, "declared target OS; no executable is launched")
 	f.StringVar(&values.arch, "arch", runtime.GOARCH, "declared target architecture")
 	f.StringVar(&values.generation, "generation", "", "explicit payload generation")
+	f.StringVar(&values.claim.Generation, "claim-generation", "", "generation that the discarded activation would replace")
+	f.Uint64Var(&values.claim.Revision, "claim-revision", 0, "activation revision of that generation")
 	f.StringVar(&values.channel, "channel", "", "declared owning channel")
 	f.StringVar(&values.identity, "installing-identity", "", "caller-declared installing uid or SID")
 	f.StringVar(&values.dataRoot, "data-root", "", "explicit data root for ownership overlap checks")
@@ -134,7 +137,7 @@ func runTrustCommand(ctx context.Context, args []string, out io.Writer, clock tr
 	if group == "installation" && action == "create" {
 		return runInstallationCreate(ctx, args[2:], out)
 	}
-	if (group != "payload" || (action != "stage" && action != "activate" && action != "retire" && action != "inspect")) &&
+	if (group != "payload" || (action != "stage" && action != "activate" && action != "retire" && action != "discard" && action != "inspect")) &&
 		(group != "channel" || (action != "receipt" && action != "inspect" && action != "preflight")) {
 		return errors.New("invalid_arguments")
 	}
@@ -160,7 +163,14 @@ func runTrustCommand(ctx context.Context, args []string, out io.Writer, clock tr
 	if group == "channel" && action == "receipt" && (values.channel == "" || values.identity == "" || values.revision == 0) {
 		return errors.New("invalid_arguments")
 	}
-	if group == "payload" && (action == "activate" || action == "retire") && values.generation == "" {
+	if group == "payload" && (action == "activate" || action == "retire" || action == "discard") && values.generation == "" {
+		return errors.New("invalid_arguments")
+	}
+	if group == "payload" && action == "discard" {
+		if values.claim.Generation == "" || values.claim.Revision == 0 {
+			return errors.New("invalid_arguments")
+		}
+	} else if values.claim != (trust.HandoffPredecessor{}) {
 		return errors.New("invalid_arguments")
 	}
 	if err := ctx.Err(); err != nil {
@@ -200,6 +210,12 @@ func runPayloadTrustCommand(ctx context.Context, action string, values trustComm
 			return err
 		}
 		if err := trust.Retire(ctx, values.root, values.generation); err != nil {
+			return err
+		}
+	case "discard":
+		// Unlike activate and retire, this does not check the generation
+		// against the bundle: one that no longer loads can be discarded too.
+		if err := trust.DiscardPendingActivation(ctx, values.root, values.generation, values.claim); err != nil {
 			return err
 		}
 	case "inspect":

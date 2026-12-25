@@ -251,7 +251,7 @@ func TestInstallationWriterKill(t *testing.T) {
 			t.Fatal("repeated activation did not commit its receipt")
 		}
 	})
-	for _, action := range []string{"stage", "activate", "reconcile", "retire", "receipt"} {
+	for _, action := range []string{"stage", "activate", "reconcile", "discard", "retire", "receipt"} {
 		steps := expectedWriterSteps(action)
 		for i, step := range steps {
 			record := strings.HasPrefix(step, "rename ") || strings.HasPrefix(step, "published ")
@@ -343,6 +343,10 @@ func checkInterruptedJournal(t *testing.T, op writerOperation, want HandoffJourn
 		switch op.action {
 		case "stage":
 			want.Generations[name] = HandoffRecord{State: "staged", StagingAnchor: anchor()}
+		case "discard":
+			r := want.Generations[name]
+			r.State = "faulted"
+			want.Generations[name] = r
 		case "retire":
 			r := want.Generations[name]
 			r.State = "retired"
@@ -395,6 +399,38 @@ func checkInterruptedJournal(t *testing.T, op writerOperation, want HandoffJourn
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatal("interruption left an unexpected journal")
+	}
+	if op.action == "discard" {
+		// The next run is the same discard. It writes the row, or finds that the
+		// killed one did.
+		r := want.Generations[name]
+		again := error(ReasonNothingToDiscard)
+		if r.State == "activating" {
+			again = nil
+			r.State = "faulted"
+			want.Generations[name] = r
+			want.Revision++
+		}
+		if err := DiscardPendingActivation(t.Context(), root, name, *r.Predecessor); err != again {
+			t.Fatalf("discard after an interrupted one returned %s", reasonOf(err))
+		}
+		if !reflect.DeepEqual(claimJournal(t, root), want) {
+			t.Fatal("a second discard left an unexpected journal")
+		}
+		// A discard killed before its rename leaves its temporary file, and the
+		// second one does not remove it. The capacity check of staging refuses
+		// every file directly under payload but the lock and the journal, so
+		// nothing more is staged, as after any other killed save of the journal
+		// (M569.1).
+		var staging error
+		if steps[len(steps)-1] == "rename handoff.json" {
+			staging = ReasonGenerationInvalid
+		}
+		next := payloadNext(t, op.input, 3)
+		if _, err := StageGeneration(t.Context(), next.v, next.state, next.set, next.components, next.archives, root); err != staging {
+			t.Fatalf("staging after an interrupted discard returned %s", reasonOf(err))
+		}
+		return
 	}
 	recovered, err := InspectHandoff(t.Context(), root)
 	requireInstallationPublishFixture(t, err)
