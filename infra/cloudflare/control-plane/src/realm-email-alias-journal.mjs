@@ -302,8 +302,28 @@ export function isRealmEmailAliasDerivedKey(key) {
   return classifyRealmEmailAliasStorageKey(key) === "derived";
 }
 
-function authorityKeyCanBeDeleted(key) {
-  return DELETABLE_AUTHORITY_PREFIXES.some((prefix) => key.startsWith(prefix));
+// Durable Object storage lists keys by their bytes. Registry keys are ASCII, so
+// that is also how JavaScript compares strings. localeCompare is another order.
+export function byStorageKey([left], [right]) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+// An administrator who rejects a request deletes its claim, so the name is free
+// again. A rejected request without this decision keeps a retired claim.
+function rejectedWithItsClaim(request) {
+  return request?.status === "rejected" &&
+    request.decision?.action === "rejected";
+}
+
+function requestRejectedForClaim(puts, key) {
+  return puts.find((put) => put.key.startsWith("request:") &&
+    rejectedWithItsClaim(put.value) &&
+    key === `claim:${put.value.alias}`)?.value;
+}
+
+function authorityKeyCanBeDeleted(key, puts) {
+  return DELETABLE_AUTHORITY_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
+    requestRejectedForClaim(puts, key) !== undefined;
 }
 
 function normalizedAfterImage(afterImage, options = {}) {
@@ -332,15 +352,22 @@ function normalizedAfterImage(afterImage, options = {}) {
     // to detach caller-owned objects and normalize null-prototype records.
     const value = JSON.parse(canonicalJSONString(put.value));
     return { key: put.key, value };
-  }).sort((left, right) => left.key.localeCompare(right.key));
+  });
   const deletes = afterImage.deletes.map((key) => {
-    if (!isRealmEmailAliasAuthorityKey(key) || !authorityKeyCanBeDeleted(key)) {
+    if (!isRealmEmailAliasAuthorityKey(key) ||
+        !authorityKeyCanBeDeleted(key, puts)) {
       journalFail(`after_image cannot delete canonical authority key: ${String(key)}`);
     }
     if (seen.has(key)) journalFail("after_image contains a duplicate key");
     seen.add(key);
     return key;
-  }).sort();
+  });
+  // The hash of a stored entry covers its order, and earlier versions sorted
+  // with localeCompare. Only a new entry is put in storage order.
+  if (options.stored !== true) {
+    puts.sort((left, right) => byStorageKey([left.key], [right.key]));
+    deletes.sort();
+  }
   return { puts, deletes };
 }
 
@@ -428,7 +455,9 @@ function normalizeEntryInput(input, includeHash) {
     ? {}
     : JSON.parse(canonicalJSONString(input.metadata));
   if (!isPlainObject(metadata)) journalFail("journal metadata must be an object");
-  const afterImage = normalizedAfterImage(input.after_image);
+  const afterImage = normalizedAfterImage(input.after_image, {
+    stored: includeHash,
+  });
   const normalized = {
     schema_version: REALM_EMAIL_ALIAS_AUTHORITY_JOURNAL_SCHEMA_VERSION,
     stream_id: streamID,
@@ -869,7 +898,21 @@ export function applyRealmEmailAliasAuthorityAfterImage(state, afterImage) {
   return result;
 }
 
+function assertClaimDeletion(state, key, puts) {
+  const claim = state.get(key);
+  if (!claim || claim.assignment_kind || claim.retired_at ||
+      claim.request_id !== requestRejectedForClaim(puts, key)?.id) {
+    journalFail("deleted claim is not that of the rejected request",
+      "realm_email_alias_recovery_invariant_failed");
+  }
+}
+
 function applyNormalizedAfterImage(state, normalized) {
+  for (const key of normalized.deletes) {
+    if (key.startsWith("claim:")) {
+      assertClaimDeletion(state, key, normalized.puts);
+    }
+  }
   for (const { key, value } of normalized.puts) {
     assertAuthorityTransition(state, key, value);
     state.set(key, JSON.parse(canonicalJSONString(value)));
@@ -905,10 +948,20 @@ export function buildRealmEmailAliasBootstrapPage(state, options = {}) {
   };
 }
 
-export async function realmEmailAliasAuthorityStateDigest(state) {
+// True for the digest of this exact state, also when an earlier version, which
+// read the rows in localeCompare order, wrote it.
+export async function realmEmailAliasAuthorityHasDigest(state, digest) {
+  return digest === await realmEmailAliasAuthorityStateDigest(state) ||
+    digest === await realmEmailAliasAuthorityStateDigest(state,
+      ([left], [right]) => left.localeCompare(right));
+}
+
+export async function realmEmailAliasAuthorityStateDigest(
+  state,
+  order = byStorageKey,
+) {
   const source = toAuthorityStateMap(state);
-  const rows = [...source]
-    .sort(([left], [right]) => left.localeCompare(right));
+  const rows = [...source].sort(order);
   let digest = await sha256Hex(canonicalJSONBytes({
     schema_version: "witself.realm-email-alias-authority-state.v1",
     rows: 0,
@@ -1439,7 +1492,8 @@ export function validateRealmEmailAliasRecoveredState(state, options = {}) {
   for (const claim of claimsByAlias.values()) {
     if (claim.request_id !== null && claim.request_id !== undefined) {
       const request = requests.get(claim.request_id);
-      if (!request || request.alias !== claim.alias ||
+      if (!request || rejectedWithItsClaim(request) ||
+          request.alias !== claim.alias ||
           request.account_id !== claim.account_id ||
           request.realm_id !== claim.realm_id || request.domain !== claim.domain) {
         journalFail("recovered request and claim graph is inconsistent",
@@ -1448,6 +1502,7 @@ export function validateRealmEmailAliasRecoveredState(state, options = {}) {
     }
   }
   for (const request of requests.values()) {
+    if (rejectedWithItsClaim(request)) continue;
     const claim = claimsByAlias.get(request.alias);
     if (!claim || claim.request_id !== request.id) {
       journalFail("recovered request has no matching claim",
@@ -1573,8 +1628,7 @@ export function rebuildRealmEmailAliasDerivedState(state, options = {}) {
   const accountUsage = new Map();
   const realmUsage = new Map();
 
-  for (const [key, value] of [...source].sort(([left], [right]) =>
-    left.localeCompare(right))) {
+  for (const [key, value] of [...source].sort(byStorageKey)) {
     if (key.startsWith("custom-domain-subscription:")) {
       derived.set(
         `custom-domain-subscription-realm:${value.account_id}:` +

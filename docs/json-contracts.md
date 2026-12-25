@@ -1583,7 +1583,9 @@ durable controller is converging:
 Phases are `scan_aliases`, `prepare_cell`, `publish_retired`, and `commit_cell`.
 The terminal 200 response has `complete: true` and a `canonical_route` whose
 state is `retired`. The same idempotency key resumes the exact operation; a
-different operation cannot take over an in-flight or completed close.
+different operation cannot take over an in-flight or completed close. A 404 or
+409 refusal before the cell reports `closing` ends the operation and leaves
+nothing to resume; the same idempotency key then starts a new one.
 
 ### Cell realm-alias target preflight
 
@@ -1601,8 +1603,9 @@ account owns a live realm before creating a global alias claim:
 The endpoint is
 `GET /v1/accounts/{account_id}:email-realm-alias-target?realm_id={realm_id}`.
 An unknown account, an out-of-account realm, or a soft-deleted realm returns
-404. The response intentionally contains no account or realm metadata beyond
-the two path-bound identifiers.
+404 with the cell's JSON error. A 404 without it, as from an ingress that has no
+route to the cell, is not taken for that answer. The response intentionally
+contains no account or realm metadata beyond the two path-bound identifiers.
 
 ### Control-plane realm email alias list pages
 
@@ -1970,7 +1973,7 @@ value-free journal state: `enabled`, `required`, the exact `head` (or null),
 `stream_id`, `sequence`, `hash`, `authority_epoch`, `registry_revision`, and
 `audit_sequence`.
 
-Bootstrap and checkpoint accept:
+Bootstrap, checkpoint, and abandon accept:
 
 ```json
 {
@@ -1981,11 +1984,30 @@ Bootstrap and checkpoint accept:
 
 Each call advances at most one bounded page and returns `kind`, `phase`,
 `complete`, `frozen`, `authority_keys`, `scanned_keys`, `head`, and `pending`.
-Repeat the exact call and idempotency key until `complete` is true. Authority
-writes remain frozen until completion; failure does not silently remove the
-fence. Bootstrap is required for an existing unjournaled registry before the
+Repeat the exact call and idempotency key until `complete` is true. The first
+call checks the whole authority and that the next journal entry can be written,
+and refuses without a freeze when either fails. From then on, authority writes
+and edge route lookups answer 503 until completion; failure does not silently
+remove the fence. Bootstrap is required for an existing unjournaled registry before the
 exact-true `CP_REALM_EMAIL_ALIAS_AUTHORITY_JOURNAL_ENABLED` gate can safely be
 enabled. A checkpoint appends a full-state digest at an exact journal head.
+
+Abandon ends the active bootstrap or checkpoint and its freeze, with a reason
+and idempotency key of its own. It returns the same fields with `phase`
+`abandoned`, `complete` false, and `frozen` false, and records the audit event
+`authority_journal.maintenance_abandoned`. Repeating the same call returns the
+same answer. These refusals are 409:
+
+- `realm_email_alias_journal_maintenance_inactive`: nothing is active.
+- `realm_email_alias_journal_maintenance_result_written`: the run has written its
+  checkpoint entry. Repeat its own request to finish it.
+- `realm_email_alias_journal_maintenance_abandoned`: a bootstrap or checkpoint
+  repeats the request of the run that was abandoned last. A new run needs a new
+  idempotency key.
+- `realm_email_alias_journal_stream_occupied`: the next entry of the stream
+  exists already, as after an abandoned bootstrap of a configured stream id. For a
+  checkpoint it means that the stream no longer matches this registry, and
+  another stream id does not help.
 
 Starting a recovery accepts:
 

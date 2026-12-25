@@ -135,8 +135,8 @@ The realm-email-alias authority journal status is deliberately value-free:
 enabled/required, exact sequence/hash/epoch fences, pending/fork flags, bounded
 scan counts, recovery phase, authority/derived key counts, and state digest.
 Neither journal entries nor operator errors are copied into Prometheus labels.
-Bootstrap/checkpoint leave an observable write freeze until completion; a hash
-fork leaves a permanent local fence. Empty-target recovery exposes bounded
+Bootstrap/checkpoint leave an observable write freeze until they complete or an
+operator abandons them; a hash fork leaves a permanent local fence. Empty-target recovery exposes bounded
 `replay`, `replayed`, `rebuild`, `sealed`, or `failed` state. A sealed target is
 not evidence of cutover: no runtime or administrative route automatically
 changes the active Durable Object name.

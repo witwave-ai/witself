@@ -1,10 +1,12 @@
 import {
   appendRealmEmailAliasJournalEntry,
   buildRealmEmailAliasJournalEntry,
+  byStorageKey,
   canonicalJSONBytes,
   canonicalJSONString,
   classifyRealmEmailAliasStorageKey,
   REALM_EMAIL_ALIAS_AUTHORITY_JOURNAL_GENESIS_HASH,
+  realmEmailAliasAuthorityHasDigest,
   realmEmailAliasAuthorityStateDigest,
   realmEmailAliasJournalEntryKey,
   rebuildRealmEmailAliasDerivedState,
@@ -159,7 +161,7 @@ function validActor(actor) {
     actor.id.length <= 128;
 }
 
-function maintenanceRequest(input) {
+export function maintenanceRequest(input) {
   if (!validActor(input?.actor) ||
       typeof input?.reason !== "string" || input.reason.trim().length < 3 ||
       input.reason.trim().length > 1_024 ||
@@ -226,8 +228,7 @@ async function storagePage(storage, cursor = null, limit = SNAPSHOT_STORAGE_PAGE
     limit: limit + 1,
   });
   const rows = mapRows(listed)
-    .filter(([key]) => cursor === null || key > cursor)
-    .sort(([left], [right]) => left.localeCompare(right));
+    .filter(([key]) => cursor === null || key > cursor);
   const selected = rows.slice(0, limit);
   return {
     rows: selected,
@@ -575,14 +576,18 @@ export class RealmEmailAliasJournalRuntime {
     const bootstrap = await this.storage.get(
       REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY,
     );
-    if (bootstrap) {
+    // Only the change that ends the freeze passes it.
+    const endsFreeze = deletes.includes(REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY);
+    if (bootstrap && !endsFreeze) {
       fail("realm email alias authority writes are frozen for journal maintenance",
         "realm_email_alias_journal_write_frozen");
     }
     let head = await this.storage.get(REALM_EMAIL_ALIAS_JOURNAL_META_KEY);
     const currentMeta = await this.storage.get("meta");
     if (!head) {
-      if (!journalRequired(this.env)) return apply(entries, deletes, options);
+      if (!journalRequired(this.env) || endsFreeze) {
+        return apply(entries, deletes, options);
+      }
       // A brand-new object can establish its stream with its seed transaction.
       // An existing authority must be frozen and bootstrapped first so no
       // pre-journal claims, tombstones, or audit rows are omitted.
@@ -697,6 +702,41 @@ export class RealmEmailAliasJournalRuntime {
     };
   }
 
+  // The whole authority, checked as a recovery checks it.
+  async validatedAuthority({ registry_revision, audit_sequence }) {
+    try {
+      const { authority } = await readStorageState(this.storage);
+      const { authority_keys } = validateRealmEmailAliasRecoveredState(
+        authority,
+        {
+          expected_registry_revision: registry_revision,
+          expected_audit_sequence: audit_sequence,
+        },
+      );
+      return { authority, authority_keys };
+    } catch (error) {
+      throw journalError(error);
+    }
+  }
+
+  // An abandoned bootstrap leaves its pages in its stream, and the journal is
+  // create-only, so nothing can follow them.
+  async assertNextEntryIsFree(streamID, sequence) {
+    let occupied;
+    try {
+      occupied = await this.bucket().get(
+        realmEmailAliasJournalEntryKey(streamID, sequence),
+      );
+    } catch (error) {
+      throw journalError(error);
+    }
+    if (occupied) {
+      fail("realm email alias authority stream already holds the next entry; " +
+        "a bootstrap needs a stream id that was never used",
+      "realm_email_alias_journal_stream_occupied");
+    }
+  }
+
   async beginMaintenance(kind, input, apply) {
     const request = maintenanceRequest(input);
     const requestFingerprint = await sha256Hex(canonicalJSONBytes({
@@ -719,6 +759,11 @@ export class RealmEmailAliasJournalRuntime {
         prior.kind === kind &&
         prior.idempotency_key === request.idempotency_key &&
         prior.request_fingerprint === requestFingerprint) {
+      if (prior.result.phase === "abandoned") {
+        fail("this journal maintenance operation was abandoned; " +
+          "a new one needs a new idempotency_key",
+        "realm_email_alias_journal_maintenance_abandoned");
+      }
       return { ...prior, finalized: true };
     }
     const existing = await this.storage.get(
@@ -759,6 +804,9 @@ export class RealmEmailAliasJournalRuntime {
       fail("realm email alias authority stream id is invalid",
         "realm_email_alias_journal_configuration_invalid");
     }
+    // What cannot be checkpointed is refused here, before anything is frozen.
+    await this.validatedAuthority(meta);
+    await this.assertNextEntryIsFree(streamID, (head?.sequence ?? 0) + 1);
     const now = this.now().toISOString();
     const maintenance = {
       schema_version: MAINTENANCE_SCHEMA,
@@ -973,13 +1021,11 @@ export class RealmEmailAliasJournalRuntime {
         record.rows_hash,
         record.authority_keys,
       );
-      const exact = (await readStorageState(this.storage)).authority;
-      const validation = validateRealmEmailAliasRecoveredState(exact, {
-        expected_registry_revision: record.registry_revision,
-        expected_audit_sequence: record.audit_sequence,
-      });
-      const exactDigest = await realmEmailAliasAuthorityStateDigest(exact);
-      if (validation.authority_keys !== record.authority_keys ||
+      const exact = await this.validatedAuthority(record);
+      const exactDigest = await realmEmailAliasAuthorityStateDigest(
+        exact.authority,
+      );
+      if (exact.authority_keys !== record.authority_keys ||
           exactDigest !== digest) {
         fail("realm email alias authority changed while writes were frozen",
           "realm_email_alias_journal_fence_mismatch");
@@ -1004,6 +1050,45 @@ export class RealmEmailAliasJournalRuntime {
   async checkpoint(input, apply = null) {
     const record = await this.beginMaintenance("checkpoint", input, apply);
     return this.advanceMaintenance(record, apply);
+  }
+
+  // The active run, if nothing outside this object can depend on it yet.
+  async abandonableMaintenance() {
+    const record = await this.storage.get(
+      REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY,
+    );
+    if (!record) {
+      fail("no realm email alias journal maintenance operation is active",
+        "realm_email_alias_journal_maintenance_inactive");
+    }
+    if (record.phase === "complete" ||
+        record.pending?.entry?.kind === "checkpoint") {
+      fail("journal maintenance has written its result; " +
+        "repeat its own request to finish it",
+      "realm_email_alias_journal_maintenance_result_written");
+    }
+    return record;
+  }
+
+  // `entries` are the registry's audited record of the request. They commit
+  // together with the end of the freeze, or not at all.
+  async abandonMaintenance(record, request, result, entries, apply) {
+    const now = this.now().toISOString();
+    await this.commit([
+      ...entries,
+      [REALM_EMAIL_ALIAS_JOURNAL_LAST_MAINTENANCE_KEY, {
+        schema_version: MAINTENANCE_SCHEMA,
+        kind: record.kind,
+        actor: record.actor,
+        reason: record.reason,
+        idempotency_key: record.idempotency_key,
+        request_fingerprint: record.request_fingerprint,
+        result,
+        abandoned_by: request.actor,
+        abandoned_reason: request.reason,
+        completed_at: now,
+      }],
+    ], [REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_KEY], {}, apply);
   }
 
   async startRecovery(input, apply = null) {
@@ -1302,9 +1387,9 @@ export class RealmEmailAliasJournalRuntime {
             expected_audit_sequence: replayed.head.audit_sequence,
           },
         );
-        const digest = await realmEmailAliasAuthorityStateDigest(replayed.state);
+        const digest = checkpoint.authority_digest;
         if (checkpoint.authority_keys !== validation.authority_keys ||
-            checkpoint.authority_digest !== digest) {
+            !await realmEmailAliasAuthorityHasDigest(replayed.state, digest)) {
           fail("recovered authority digest does not match the checkpoint",
             "realm_email_alias_recovery_digest_mismatch");
         }
@@ -1364,10 +1449,10 @@ export class RealmEmailAliasJournalRuntime {
           expected_audit_sequence: record.replay_head.audit_sequence,
         },
       );
-      const digest = await realmEmailAliasAuthorityStateDigest(state.authority);
+      const digest = record.checkpoint.authority_digest;
       if (validation.authority_keys !== record.checkpoint.authority_keys ||
-          digest !== record.checkpoint.authority_digest ||
-          digest !== record.state_digest) {
+          digest !== record.state_digest ||
+          !await realmEmailAliasAuthorityHasDigest(state.authority, digest)) {
         fail("recovered authority changed after replay verification",
           "realm_email_alias_recovery_digest_mismatch");
       }
@@ -1397,10 +1482,11 @@ export class RealmEmailAliasJournalRuntime {
       throw converted;
     }
 
+    // What is stored was checked above. The cursor of an earlier version may
+    // have passed over keys, so it does not decide what is left.
     const remaining = [...expectedDerived]
-      .sort(([left], [right]) => left.localeCompare(right))
-      .filter(([key]) => record.derived_cursor === null ||
-        key > record.derived_cursor);
+      .filter(([key]) => !state.derived.has(key))
+      .sort(byStorageKey);
     if (remaining.length > 0) {
       const page = remaining.slice(0, DERIVED_REBUILD_PAGE_LIMIT);
       const next = {

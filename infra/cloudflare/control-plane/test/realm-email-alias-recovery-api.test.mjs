@@ -47,6 +47,7 @@ test("recovery admin matcher is exact", () => {
     "/v1/admin/realm-email-alias-journal",
     "/v1/admin/realm-email-alias-journal:bootstrap",
     "/v1/admin/realm-email-alias-journal:checkpoint",
+    "/v1/admin/realm-email-alias-journal:abandon",
     "/v1/admin/realm-email-alias-recoveries",
     "/v1/admin/realm-email-alias-recoveries/rear_aaaaaaaaaaaaaaaa",
     "/v1/admin/realm-email-alias-recoveries/rear_aaaaaaaaaaaaaaaa:advance",
@@ -105,6 +106,27 @@ test("empty-target recovery dispatches only value-free fences to a distinct name
   assert.equal(calls[0].body.target_object_name,
     "recovery:rear_aaaaaaaaaaaaaaaa");
   assert.equal(calls[0].init.headers[REALM_EMAIL_ALIAS_RECOVERY_HEADER], undefined);
+});
+
+test("journal maintenance is abandoned on the fixed global authority only", async () => {
+  const { env, calls } = harness();
+  const path = "/v1/admin/realm-email-alias-journal:abandon";
+  const url = new URL(`https://self.example${path}`);
+  const send = (...init) => handleRealmEmailAliasRecoveryAdminRequest(
+    request(path, ...init), env, url, ADMIN,
+  );
+  const body = { reason: "the checkpoint cannot finish", idempotency_key: "let-go" };
+  assert.equal((await send("GET")).status, 405);
+  assert.equal((await send("POST", body, null)).status, 401);
+  assert.equal((await send("POST", { idempotency_key: "let-go" })).status, 400);
+  assert.equal(calls.length, 0);
+  assert.equal((await send("POST", body)).status, 200);
+  assert.equal(calls[0].object, "global");
+  assert.equal(new URL(calls[0].url).pathname, "/journal/abandon");
+  assert.deepEqual(calls[0].body, {
+    actor: { kind: "platform_admin", id: "adm_recovery" },
+    ...body,
+  });
 });
 
 test("journal bootstrap always targets fixed global authority", async () => {

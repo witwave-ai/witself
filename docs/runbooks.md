@@ -462,6 +462,22 @@ soft-delete. A response such as `close accepted (publish_retired)` is success:
 the durable alarm continues the same operation until complete. Repeating the
 same CLI command uses the same deterministic idempotency key and is safe.
 
+An error that says the realm still has agents or aliases, or does not exist,
+changes nothing and is final, unless an earlier close of the realm was already
+accepted: no close stays behind that could retire the realm later. A close that
+has fenced the cell is kept and finished even if a repeat answers such an error.
+Remove what is left and run the command again. An accepted close goes on through
+timeouts and unavailable cells, but until the cell is fenced it also ends at the
+first such refusal; the realm then stays in `witself realm list`. The
+control-plane log shows each end as `realm_close_order_ended`, without account
+or realm.
+
+Releases before this rule kept a refused close and retried it at least hourly.
+Their stored orders do not say whether they were refused or only failed. At its
+next retry, such an order goes on if it never failed or if the cell is already
+fenced for it. Any other ends with `reason` `needs_new_request`, and the realm
+closes only when the command is run again.
+
 Do not bypass this path by calling the managed cell's realm-delete endpoint;
 the cell refuses that operation before its canonical retirement fence exists.
 Explicit `--endpoint` plus `--token-file` remains the self-hosted path and
@@ -4098,11 +4114,14 @@ are both required on every journal/recovery request.
 
 Choose one durable idempotency key and reason. Repeat the byte-equivalent call
 with the same key until `.complete` is `true`; every incomplete or failed step
-leaves authority writes frozen. Never change the active registry object during
-this loop. A `503` with code
-`realm_email_alias_journal_operational_work_active` is the one pre-freeze
-exception: an ordinary request or alarm was already in flight, no maintenance
-state was installed, and the same call should be retried after that work ends.
+leaves authority writes and the mail edge's route lookups frozen. Never change
+the active registry object during this loop.
+
+Only the first call can fail without a freeze; `GET` on the journal then shows
+`"bootstrap": null`. It refuses a registry that could not be recovered, a journal
+bucket it cannot read, and a stream that is already in use. A `503` with code
+`realm_email_alias_journal_operational_work_active` means that an ordinary
+request or alarm was in flight; retry the same call after that work ends.
 
 ```sh
 BOOTSTRAP_KEY="${BOOTSTRAP_KEY:?set one durable bootstrap idempotency key}"
@@ -4179,6 +4198,58 @@ jq -e '.complete == true' <<<"$RESPONSE" >/dev/null || exit 1
 
 Use the returned checkpoint head, not a guessed or older journal position, for
 the recovery drill.
+
+### Abandon a run that cannot finish
+
+First repeat the run's own request, which is right after a timeout or an R2
+outage. A `503` with code `realm_email_alias_journal_unavailable` or
+`realm_email_alias_journal_operational_work_active` can pass, and one with
+`realm_email_alias_journal_write_frozen` means that the request is not the run's
+own. Abandon the run when it answers the same `409`, or a `503` with any other
+code, each time: it can never finish, and until it ends, alias changes, realm
+closes, and route lookups answer `503`.
+
+```sh
+ABANDON_KEY="${ABANDON_KEY:?set one new idempotency key}"
+ABANDON_REASON="${ABANDON_REASON:?set why the run cannot finish}"
+
+jq -nc --arg reason "$ABANDON_REASON" --arg key "$ABANDON_KEY" \
+  '{reason:$reason,idempotency_key:$key}' |
+  curl --fail-with-body --silent --show-error \
+    -H "$ADMIN_AUTH" \
+    -H "$RECOVERY_AUTH" \
+    -H 'Content-Type: application/json' \
+    --data-binary @- \
+    "$JOURNAL_API:abandon" | jq .
+```
+
+`"phase": "abandoned"` means that the freeze is over. The alias audit lists it as
+`authority_journal.maintenance_abandoned` with the administrator and the reason.
+In an existing journal this is itself an entry, so while R2 is unavailable it
+fails with the freeze in place; repeat the same request.
+
+- A `409` that the run has written its result means that it can finish. Repeat
+  the run's own request instead.
+- An abandoned run cannot be resumed. Stop the loop that repeats its request, and
+  find the cause before starting another with a new key.
+- The pages of an abandoned bootstrap stay in R2 and belong to no journal. If
+  `CP_REALM_EMAIL_ALIAS_AUTHORITY_STREAM_ID` is configured, the next bootstrap
+  needs another, never used id. Do not delete the pages.
+- If `CP_REALM_EMAIL_ALIAS_AUTHORITY_JOURNAL_ENABLED` is already `true`, the
+  registry stays closed after an abandoned bootstrap until one completes.
+
+### Journals of earlier releases
+
+Earlier releases ordered keys by language rules instead of bytes. Their journals
+and checkpoints stay valid: recovery accepts both orders. A run they left frozen
+is either finished by repeating its request or ends in a `409` and is abandoned.
+
+Do not run a checkpoint or a recovery after going back to such a release. It
+cannot read an entry that this release wrote if its keys sort differently, nor
+one that rejects an alias request, and a checkpoint of a registry with a rejected
+request leaves it frozen without this command. If the change that was in flight
+when it was rolled back is such an entry, that release also refuses every write.
+Going forward again resolves all of these.
 
 ### Recover only into a named empty target
 

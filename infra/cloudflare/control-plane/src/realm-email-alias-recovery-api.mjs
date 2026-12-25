@@ -14,8 +14,16 @@ export const REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_PATH =
   "/v1/admin/realm-email-alias-journal:bootstrap";
 export const REALM_EMAIL_ALIAS_JOURNAL_CHECKPOINT_PATH =
   "/v1/admin/realm-email-alias-journal:checkpoint";
+export const REALM_EMAIL_ALIAS_JOURNAL_ABANDON_PATH =
+  "/v1/admin/realm-email-alias-journal:abandon";
 export const REALM_EMAIL_ALIAS_RECOVERIES_PATH =
   "/v1/admin/realm-email-alias-recoveries";
+
+const JOURNAL_MAINTENANCE = new Map([
+  [REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_PATH, "/journal/bootstrap"],
+  [REALM_EMAIL_ALIAS_JOURNAL_CHECKPOINT_PATH, "/journal/checkpoint"],
+  [REALM_EMAIL_ALIAS_JOURNAL_ABANDON_PATH, "/journal/abandon"],
+]);
 
 const RECOVERY_ITEM_PATH = new RegExp(
   "^/v1/admin/realm-email-alias-recoveries/(rear_[a-z2-7]{16})$",
@@ -118,8 +126,7 @@ function recoveryTargetName(recoveryID) {
 
 export function isRealmEmailAliasRecoveryAdminPath(pathname) {
   return pathname === REALM_EMAIL_ALIAS_JOURNAL_ADMIN_PATH ||
-    pathname === REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_PATH ||
-    pathname === REALM_EMAIL_ALIAS_JOURNAL_CHECKPOINT_PATH ||
+    JOURNAL_MAINTENANCE.has(pathname) ||
     pathname === REALM_EMAIL_ALIAS_RECOVERIES_PATH ||
     RECOVERY_ITEM_PATH.test(pathname) ||
     RECOVERY_ACTION_PATH.test(pathname);
@@ -143,8 +150,7 @@ export async function handleRealmEmailAliasRecoveryAdminRequest(
     return callRegistry(env, active, "/journal/status", { actor });
   }
 
-  if (url.pathname === REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_PATH ||
-      url.pathname === REALM_EMAIL_ALIAS_JOURNAL_CHECKPOINT_PATH) {
+  if (JOURNAL_MAINTENANCE.has(url.pathname)) {
     if (request.method !== "POST") return errorResponse("method not allowed", 405);
     let body;
     try {
@@ -159,9 +165,7 @@ export async function handleRealmEmailAliasRecoveryAdminRequest(
     return callRegistry(
       env,
       active,
-      url.pathname === REALM_EMAIL_ALIAS_JOURNAL_BOOTSTRAP_PATH
-        ? "/journal/bootstrap"
-        : "/journal/checkpoint",
+      JOURNAL_MAINTENANCE.get(url.pathname),
       {
         actor,
         reason: body.reason.trim(),

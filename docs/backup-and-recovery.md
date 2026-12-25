@@ -1237,9 +1237,11 @@ hash-chained after-image to the dedicated private
 `REALM_EMAIL_ALIAS_AUTHORITY_JOURNAL` R2 binding before an external projection
 may become successful. An existing registry must first complete a bounded
 bootstrap; later checkpoints use the same bounded scan. Bootstrap and
-checkpoint install a global authority-write freeze for their full duration and
-leave the freeze intact on failure. The journal itself is never stored in the
-mutable account-archive or periodic-backup buckets.
+checkpoint first check what they can, then install a global authority-write
+freeze for their full duration and leave it intact on failure. An operator can
+[abandon a run that cannot finish](runbooks.md#abandon-a-run-that-cannot-finish).
+The journal itself is never stored in the mutable account-archive or
+periodic-backup buckets.
 
 Recovery requires both authenticated platform-administrator authority and the
 distinct `CP_REALM_EMAIL_ALIAS_RECOVERY_TOKEN`, plus a reason, idempotency key,

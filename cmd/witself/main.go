@@ -922,7 +922,7 @@ func realmDelete(args []string) int {
 		} else {
 			fmt.Fprintf(
 				os.Stderr,
-				"realm %s close accepted (%s); the control plane will continue it safely\n",
+				"realm %s close accepted (%s); the control plane will continue it. If the realm turns out not to be empty it stays: check \"witself realm list\".\n",
 				realmID,
 				result.Phase,
 			)

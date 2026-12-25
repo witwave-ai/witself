@@ -799,9 +799,11 @@ type Realm struct {
 }
 
 // RealmCloseResult is the control plane's durable managed-realm retirement
-// status. Complete=false means the exact operation is safely installed and an
-// alarm will continue it; replaying the same key advances or returns the same
-// terminal receipt.
+// status. Complete=false means the exact operation is stored and an alarm will
+// continue it; replaying the same key advances it or returns the same terminal
+// receipt. Until the cell is fenced the operation can still end because the
+// realm turned out not to be empty. The realm then stays, and the same key
+// starts a new operation.
 type RealmCloseResult struct {
 	SchemaVersion string `json:"schema_version"`
 	AccountID     string `json:"account_id"`

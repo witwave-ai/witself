@@ -902,11 +902,20 @@ func TestManagedRealmDeleteUsesControlPlaneRetirement(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if code := run([]string{
-		"realm", "delete", "--account", "managed",
-		"--control-plane", srv.URL, "--yes", realmID,
-	}); code != 0 {
+	stdout, stderr, code := capturePlanCLI(t, func() int {
+		return run([]string{
+			"realm", "delete", "--account", "managed",
+			"--control-plane", srv.URL, "--yes", realmID,
+		})
+	})
+	if code != 0 {
 		t.Fatalf("realm delete code = %d, want 0", code)
+	}
+	// An accepted close is not a promise: the realm may turn out not to be empty.
+	want := "realm " + realmID + " close accepted (publish_retired); the control plane will continue it. " +
+		"If the realm turns out not to be empty it stays: check \"witself realm list\".\n"
+	if stdout != "" || stderr != want {
+		t.Fatalf("realm delete printed %q and %q, want %q", stdout, stderr, want)
 	}
 	if requests != 1 {
 		t.Fatalf("requests = %d, want 1", requests)

@@ -41,7 +41,8 @@ class Storage {
   async list({ prefix = "", limit, startAfter } = {}) {
     let rows = [...this.values]
       .filter(([key]) => key.startsWith(prefix))
-      .sort(([left], [right]) => left.localeCompare(right));
+      // The platform lists keys in byte order.
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
     if (startAfter) rows = rows.filter(([key]) => key > startAfter);
     if (Number.isSafeInteger(limit)) rows = rows.slice(0, limit);
     return new Map(rows.map(([key, value]) => [key, structuredClone(value)]));

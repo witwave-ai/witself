@@ -1,0 +1,119 @@
+[
+ {
+  "action": "registry.authority.bootstrap_page",
+  "actor": {
+   "id": "adm_test",
+   "kind": "platform_admin"
+  },
+  "after_image": {
+   "deletes": [],
+   "puts": [
+    {
+     "key": "audit:000000000001",
+     "value": {
+      "action": "registry.seeded",
+      "actor_id": "seed",
+      "actor_kind": "system",
+      "metadata": {
+       "phase": "committed"
+      },
+      "occurred_at": "2026-08-02T00:00:00.000Z",
+      "registry_revision": 1,
+      "sequence": 1,
+      "target": "registry"
+     }
+    },
+    {
+     "key": "idem:test:a1",
+     "value": {
+      "name": "a1"
+     }
+    },
+    {
+     "key": "idem:test:A1",
+     "value": {
+      "name": "A1"
+     }
+    },
+    {
+     "key": "idem:test:b1",
+     "value": {
+      "name": "b1"
+     }
+    },
+    {
+     "key": "idem:test:B1",
+     "value": {
+      "name": "B1"
+     }
+    },
+    {
+     "key": "meta",
+     "value": {
+      "audit_sequence": 1,
+      "created_at": "2026-08-02T00:00:00.000Z",
+      "registry_revision": 1,
+      "reserved_policy_version": 1,
+      "schema_version": "witself.realm-email-alias.v1",
+      "seeded": true,
+      "updated_at": "2026-08-02T00:00:00.000Z"
+     }
+    }
+   ]
+  },
+  "audit_sequence": 1,
+  "authority_epoch": 1,
+  "entry_hash": "302e9a7e17a8d64a340845624937c4b47ff80a78b3140fcef812a7d7669a783a",
+  "kind": "bootstrap",
+  "metadata": {
+   "authority_keys_after": 6,
+   "page_authority_keys": 6,
+   "schema_version": "witself.realm-email-alias-journal-maintenance.v1"
+  },
+  "occurred_at": "2026-08-02T00:00:01.000Z",
+  "operation_fingerprint": "31d48e0cac381e5de13dd1d24a9b2cb5afc4dc85f6edf44890a467d8e8132867",
+  "operation_id": "bootstrap:1",
+  "previous_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "registry_revision": 1,
+  "schema_version": "witself.realm-email-alias-authority-journal.v1",
+  "sequence": 1,
+  "stream_id": "reaj_aaaaaaaaaaaaaaaa",
+  "target": "realm-email-alias-registry"
+ },
+ {
+  "action": "registry.authority.checkpointed",
+  "actor": {
+   "id": "adm_test",
+   "kind": "platform_admin"
+  },
+  "after_image": {
+   "deletes": [],
+   "puts": []
+  },
+  "audit_sequence": 1,
+  "authority_epoch": 1,
+  "entry_hash": "491839615417bcb6e737f9d154b4c07810d586d715c6a9be5967662cd5a43778",
+  "kind": "checkpoint",
+  "metadata": {
+   "authority_digest": "9db08a071cd9de9412ade321b7c91181012fd5d69768162738a2538380ae26a4",
+   "authority_keys": 6,
+   "maintenance_kind": "bootstrap",
+   "reason": "portable recovery test",
+   "schema_version": "witself.realm-email-alias-authority-checkpoint.v1",
+   "source_head": {
+    "authority_epoch": 1,
+    "hash": "302e9a7e17a8d64a340845624937c4b47ff80a78b3140fcef812a7d7669a783a",
+    "sequence": 1
+   }
+  },
+  "occurred_at": "2026-08-02T00:00:04.000Z",
+  "operation_fingerprint": "1209fbeffd99a15eb9fda6b67f4414a4ee019139cd3f0d0dab733af0e6491146",
+  "operation_id": "checkpoint:2",
+  "previous_hash": "302e9a7e17a8d64a340845624937c4b47ff80a78b3140fcef812a7d7669a783a",
+  "registry_revision": 1,
+  "schema_version": "witself.realm-email-alias-authority-journal.v1",
+  "sequence": 2,
+  "stream_id": "reaj_aaaaaaaaaaaaaaaa",
+  "target": "realm-email-alias-registry"
+ }
+]
