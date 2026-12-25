@@ -305,6 +305,10 @@ func TestLocalRepairReceipts(t *testing.T) {
 		{"C1 reinstall repaired", beside(install.RepairRepaired, cause(install.RepairCauseReinstall), taken), "succeeded", "", cleared + s5},
 		{"C1 reinstall repaired registered", beside(install.RepairRepaired, cause(install.RepairCauseReinstall), func(r *install.RepairResult) { taken(r); registered(r) }), "succeeded", "", cleared + s5},
 		{"C1 reinstall binaries", beside(install.RepairBinariesUnavailable, cause(install.RepairCauseReinstall), nil), "refused", "", nothing + programs + " " + s5},
+		// witself local start refuses such an installation, so the interrupted
+		// write's answer does not name it either. Every other cause keeps it.
+		{"C1 reinstall pending", beside(install.RepairRecordWritePending, cause(install.RepairCauseReinstall), nil), "refused", "", nothing + "A write of the service record was interrupted, and it is not this command's own. " + s5},
+		{"C1 busy pending", beside(install.RepairRecordWritePending, cause(install.RepairCauseBusy), nil), "refused", "", nothing + pending + " " + s2},
 		{"C1 unreadable none", beside(install.RepairNone, cause(install.RepairCauseUnreadable), nil), "succeeded", "", unchanged + s6},
 		{"C1 unreadable repaired", beside(install.RepairRepaired, cause(install.RepairCauseUnreadable), taken), "succeeded", "", cleared + next + " " + s6},
 		{"C1 unreadable state", beside(install.RepairStateUnreadable, cause(install.RepairCauseUnreadable), nil), "refused", "", nothing + unread + " " + s6},

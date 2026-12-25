@@ -134,7 +134,13 @@ func localRepairAnswer(got install.RepairResult) (message string, known bool) {
 		}
 		return last + "Nothing was changed.", true
 	case install.RepairRecordWritePending:
-		return unchanged + "A write of the service record was interrupted, and it is not this command's own. " + localRepairPending(got), true
+		interrupted := unchanged + "A write of the service record was interrupted, and it is not this command's own. "
+		if got.Entry.Cause == install.RepairCauseReinstall {
+			// witself local start refuses such an installation before it drops
+			// anything, so it is not named; the way out is a removal.
+			return strings.TrimSpace(interrupted), true
+		}
+		return interrupted + localRepairPending(got), true
 	case install.RepairBusy:
 		return unchanged + "Another command or a service host that does not answer is using this cell. Try again when it has ended.", true
 	case install.RepairHostRunning:

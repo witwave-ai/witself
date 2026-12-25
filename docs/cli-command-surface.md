@@ -7378,8 +7378,10 @@ instead of how to start the cell.
 `record_write_finished`. It names that one step and does not say that a fault is
 gone. For `record_write_pending`, `witself local start` drops the cut write and
 sets the requested state to `stopped`, whatever the write asked for. It refuses
-if the service record says maintenance. What follows depends on the fault, and
-the message says which case applies:
+if the service record says maintenance. If the installation has to be removed
+and installed again, `start` refuses it too, and the message names the removal
+instead. What follows otherwise depends on the fault, and the message says which
+case applies:
 
 - With the mark in the service record, `start` then refuses with
   `state_refused`. Run `repair` again. The requested state is now `stopped`.
