@@ -15,6 +15,12 @@ const installationMarker = ".witself-installation.json"
 //
 // ReasonEntryInvalid means that the root's entry, or the name its publication
 // uses, is not what this package would have written.
+//
+// ReasonServiceBindingInvalid means that what stands at the name of the record
+// service/binding.json is no private file of this user, so it is never replaced.
+// ReasonServiceBindingWrite means that the record's replacement failed after it
+// had begun, so the record may be the old one or the new one. A refusal of the
+// session during the replacement keeps the session's own reason.
 const (
 	ReasonInstallationManaged     Reason = "installation_managed"
 	ReasonInstallationInvalid     Reason = "installation_invalid"
@@ -33,6 +39,8 @@ const (
 	// value of the read that refused is what carries that hint.
 	ReasonInstallationRegressed Reason = "installation_regressed"
 	ReasonEntryInvalid          Reason = "entry_invalid"
+	ReasonServiceBindingInvalid Reason = "service_binding_invalid"
+	ReasonServiceBindingWrite   Reason = "service_binding_write_failed"
 )
 
 func withWriterSession(ctx context.Context, root string, work func(*writerSession) error) (result error) {

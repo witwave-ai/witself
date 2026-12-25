@@ -162,8 +162,11 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 }
 
 // Republish makes the root's entry name the activated generation's service
-// host. It never starts or stops anything. A root whose fences are held
-// answers with the session's own ReasonInstallationBusy.
+// host, and then the record service/binding.json the generation itself. A record
+// that names another activation is advanced. One that is missing or damaged is
+// written only when the service descriptor names the entry as its host. Republish
+// never starts or stops anything. A root whose fences are held answers with the
+// session's own ReasonInstallationBusy.
 //
 // The id is the installation the caller means. The session checks the root's
 // structure and takes its fences first. A root that by then holds another
@@ -171,11 +174,11 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 // trust records or its entry are judged, so nothing is written to an
 // installation the caller never saw.
 //
-// The result says whether the entry was right or was written, whether a write
-// may have happened, and which name refused. An error alone does not say that
-// nothing was written; the result does. A cancelled context is answered before
-// anything is looked at, and a cancellation does not stop a publication that
-// has begun.
+// The result says whether the entry and the record were right or were written,
+// whether a write of either may have happened, and which name refused. An error
+// alone does not say that nothing was written; the result does. A cancelled
+// context is answered before anything is looked at, and again before each of the
+// two is written. A cancellation does not stop a write that has begun.
 func Republish(ctx context.Context, root, id string) (RepublishResult, error) {
 	var result RepublishResult
 	if ctx.Err() != nil {
@@ -195,18 +198,28 @@ func Republish(ctx context.Context, root, id string) (RepublishResult, error) {
 	return republishOutcome(result, err), err
 }
 
-// republishOutcome takes the session's last answer into the result: when its
-// closing check fails, the entry is not known to be right or written. What may
-// have been written, and the name that refused, stay.
+// republishOutcome takes the session's last answer into the result. Beside an
+// error the record is not known to be right or written, and neither is the
+// entry, unless the error is the record's own: the entry's step had ended then,
+// or its first look had found the entry right. What may have been written, what
+// was due and the name that refused stay.
 func republishOutcome(result RepublishResult, err error) RepublishResult {
 	if err != nil {
-		result.Right, result.Written = false, false
+		result.BindingRight, result.BindingWritten = false, false
+		if !result.BindingRefused {
+			result.Right, result.Written = false, false
+		}
 	}
 	return result
 }
 
 // A pending or missing activation refuses before the entry is looked at.
 // Only a link of the owner is ours to replace.
+//
+// The record service/binding.json is looked at twice. The first look stands
+// before the entry's first change and only refuses, so that a name in the way or
+// a failed read leaves everything as it was. The second one decides, after the
+// entry is right.
 func republishInstallationEntry(ctx context.Context, s *writerSession) (RepublishResult, error) {
 	var result RepublishResult
 	journal, err := loadHandoff(s.root)
@@ -214,12 +227,13 @@ func republishInstallationEntry(ctx context.Context, s *writerSession) (Republis
 		return result, err
 	}
 	var active string
+	var revision uint64
 	for name, record := range journal.Generations {
 		switch record.State {
 		case "activating":
 			return result, ReasonHandoffTransition
 		case "activated":
-			active = name
+			active, revision = name, record.Revision
 		}
 	}
 	if active == "" {
@@ -234,16 +248,30 @@ func republishInstallationEntry(ctx context.Context, s *writerSession) (Republis
 	if err != nil {
 		return result, err
 	}
-	var expected *string
-	switch {
-	case found.kind == installationEntryForeign:
+	if found.kind == installationEntryForeign {
 		result.Leaf = installationEntryName
 		return result, ReasonEntryInvalid
-	case found.link() && found.text == text:
-		result.Right = true
-		return result, nil
-	case found.link():
-		expected = &found.text
 	}
-	return publishInstallationEntry(ctx, s, expected, text)
+	right := found.link() && found.text == text
+	_, _, err = judgeServiceBinding(s.root, active, revision)
+	if err == ReasonServiceBindingInvalid {
+		result.Leaf = ServiceBindingLeaf
+		return result, err
+	}
+	if err != nil {
+		result.Right, result.BindingRefused = right, true
+		return result, err
+	}
+	if right {
+		result.Right = true
+	} else {
+		var expected *string
+		if found.link() {
+			expected = &found.text
+		}
+		if result, err = publishInstallationEntry(ctx, s, expected, text); err != nil {
+			return result, err
+		}
+	}
+	return republishServiceBinding(ctx, s, active, revision, result)
 }
