@@ -406,13 +406,26 @@ func validateOpenClawTransactionProviderBefore(journal openClawTransactionJourna
 	return nil
 }
 
-func validateOpenClawTransactionNonTarget(journal openClawTransactionJournal, snapshot openClawMCPConfigSnapshot) error {
-	if !equalCopilotSemanticFields(snapshot.nonTarget, journal.ProviderBefore.NonTarget) {
-		return errors.New("OpenClaw sibling MCP servers changed during the interrupted transaction; refusing recovery")
+// recoverOpenClawTransactionForUninstall is recoverOpenClawTransaction for
+// `witself uninstall openclaw`. An interrupted first install is not completed
+// only to be removed again: what it wrote is taken back.
+func recoverOpenClawTransactionForUninstall(configRoot string) error {
+	journal, err := loadOpenClawTransactionJournal(configRoot)
+	if err != nil || journal.Operation != openClawTransactionInstall || journal.Previous != nil {
+		return recoverOpenClawTransaction(configRoot)
 	}
-	return nil
+	if err := preflightRuntimeMemoryRoutingRemovalAt(transcriptcapture.RuntimeOpenClaw, journal.Desired.RuntimeWorkspace); err != nil {
+		return err
+	}
+	if err := recoverOpenClawUninstallTransaction(openClawTransactionJournal{Previous: journal.Desired}); err != nil {
+		return err
+	}
+	return clearOpenClawTransaction(configRoot, journal)
 }
 
+// recoverOpenClawTransaction finishes what the journal describes. Other servers
+// may have come or gone since then; every command that Witself runs here checks
+// itself that it leaves them alone.
 func recoverOpenClawTransaction(configRoot string) error {
 	journal, err := loadOpenClawTransactionJournal(configRoot)
 	if errors.Is(err, os.ErrNotExist) {
@@ -481,9 +494,6 @@ func convergeOpenClawTransactionDesiredMCP(journal openClawTransactionJournal) e
 	if err != nil {
 		return err
 	}
-	if err := validateOpenClawTransactionNonTarget(journal, snapshot); err != nil {
-		return err
-	}
 	if exists && equalOpenClawMCPBinding(current, desiredBinding) {
 		return nil
 	}
@@ -502,9 +512,6 @@ func convergeOpenClawTransactionDesiredMCP(journal openClawTransactionJournal) e
 	}
 	if exists {
 		return errors.New("OpenClaw MCP server witself appeared before recovery add; refusing to claim it")
-	}
-	if err := validateOpenClawTransactionNonTarget(journal, snapshot); err != nil {
-		return err
 	}
 	touched, err := registerOpenClawMCPBindingWithPlan(desired.RuntimeCLICommand, openClawMCPInstallPlan{
 		desired: desiredBinding, expected: snapshot, registerRequired: true,
@@ -532,9 +539,6 @@ func recoverOpenClawUninstallTransaction(journal openClawTransactionJournal) err
 	if err != nil {
 		return err
 	}
-	if err := validateOpenClawTransactionNonTarget(journal, snapshot); err != nil {
-		return err
-	}
 	if exists {
 		if !equalOpenClawMCPBinding(current, expected) {
 			return errors.New("installed OpenClaw MCP server changed during interrupted uninstall recovery; " + openClawChangedServerAdvice)
@@ -552,17 +556,20 @@ func recoverOpenClawUninstallTransaction(journal openClawTransactionJournal) err
 			return err
 		}
 	}
-	_, exists, snapshot, err = inspectOpenClawMCPState(previous.RuntimeCLICommand, previous.MCPEnvironment)
+	_, exists, _, err = inspectOpenClawMCPState(previous.RuntimeCLICommand, previous.MCPEnvironment)
 	if err != nil {
 		return err
 	}
 	if exists {
 		return errors.New("OpenClaw MCP server reappeared during interrupted uninstall recovery")
 	}
-	return validateOpenClawTransactionNonTarget(journal, snapshot)
+	return nil
 }
 
+// equalOpenClawTransactionConfig ignores schema_version: a journal is written
+// before SaveConfig stamps it on the record of a new binding.
 func equalOpenClawTransactionConfig(left, right transcriptcapture.Config) bool {
+	left.SchemaVersion, right.SchemaVersion = "", ""
 	leftRaw, leftErr := json.Marshal(left)
 	rightRaw, rightErr := json.Marshal(right)
 	return leftErr == nil && rightErr == nil && bytes.Equal(leftRaw, rightRaw)

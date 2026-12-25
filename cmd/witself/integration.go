@@ -2145,14 +2145,14 @@ func uninstallCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: inspect interrupted OpenClaw transaction: %v\n", pendingErr)
 			return 1
 		}
-		if recoveryErr := recoverOpenClawTransaction(configRoot); recoveryErr != nil {
+		if recoveryErr := recoverOpenClawTransactionForUninstall(configRoot); recoveryErr != nil {
 			fmt.Fprintf(os.Stderr, "witself: recover interrupted OpenClaw transaction: %v\n", recoveryErr)
 			return 1
 		}
-		if pendingOperation == openClawTransactionUninstall {
+		if pendingOperation != "" {
 			if _, loadErr := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw); errors.Is(loadErr, os.ErrNotExist) {
 				if !suppressIntegrationSuccessOutput {
-					fmt.Println("recovered and completed interrupted openclaw uninstall; tokens and pending transcript events were preserved")
+					fmt.Printf("recovered and removed interrupted openclaw %s; tokens and pending transcript events were preserved\n", pendingOperation)
 				}
 				return 0
 			}
@@ -2171,14 +2171,14 @@ func uninstallCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: inspect interrupted GitHub Copilot transaction: %v\n", pendingErr)
 			return 1
 		}
-		if recoveryErr := recoverCopilotTransaction(configRoot); recoveryErr != nil {
+		if recoveryErr := recoverCopilotTransactionForUninstall(configRoot); recoveryErr != nil {
 			fmt.Fprintf(os.Stderr, "witself: recover interrupted GitHub Copilot transaction: %v\n", recoveryErr)
 			return 1
 		}
-		if pendingOperation == copilotTransactionUninstall {
+		if pendingOperation != "" {
 			if _, loadErr := transcriptcapture.LoadConfig(transcriptcapture.RuntimeCopilot); errors.Is(loadErr, os.ErrNotExist) {
 				if !suppressIntegrationSuccessOutput {
-					fmt.Println("recovered and completed interrupted copilot uninstall; tokens and pending transcript events were preserved")
+					fmt.Printf("recovered and removed interrupted copilot %s; tokens and pending transcript events were preserved\n", pendingOperation)
 				}
 				return 0
 			}

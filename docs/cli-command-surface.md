@@ -4873,8 +4873,18 @@ that a changed value is still noticed. OpenClaw refuses a write that shrinks its
 config by over half; in a small config Witself then removes its own entry in
 several writes. If an OpenClaw update made the config invalid, Witself passes on
 OpenClaw's advice to run `openclaw doctor --fix`, after which the integration can
-be verified, reinstalled, and removed. This ownership fence is part of the preview contract, not a
-claim of native OpenClaw plugin support.
+be verified, reinstalled, and removed. This ownership fence is part of the
+preview contract, not a claim of native OpenClaw plugin support.
+
+When a check fails after `witself install copilot` or `witself install openclaw`
+added its server, Witself removes that server at once, but only if it still starts
+exactly the command that Witself added; the instructions and the record go too.
+Otherwise it keeps what is there and names the next command. `witself uninstall
+copilot` and `witself uninstall openclaw` also remove an installation that was
+interrupted or left half connected, such as by Witself 0.0.345 with a newer
+version of either tool, while its parts are still exactly what Witself wrote.
+Other servers that came or went meanwhile do not matter. A server that the user
+changed is kept, and the message names the command that removes it.
 
 Cursor uninstall works when the recorded `cursor-agent` no longer exists, can no
 longer run, or now runs Grok Build. A record from an older Witself that did not

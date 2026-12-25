@@ -47,6 +47,7 @@ const (
 	fakeProviderKindEnv        = "WITSELF_FAKE_PROVIDER_KIND"
 	fakeProviderVersionEnv     = "WITSELF_FAKE_PROVIDER_VERSION"
 	fakeProviderConfigBytesEnv = "WITSELF_FAKE_PROVIDER_CONFIG_BYTES"
+	fakeProviderAddedFieldsEnv = "WITSELF_FAKE_PROVIDER_ADDED_FIELDS"
 	fakeProviderWorkspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
 )
 

@@ -255,7 +255,9 @@ the managed routing block. A changed default workspace also requires uninstall
 before reinstall so the old managed block is not orphaned.
 
 Installation and removal use atomic file replacement and restore the previous
-routing state if a later integration step fails. After installation or upgrade,
+routing state if a later integration step fails. For Copilot and OpenClaw this
+includes the server that `mcp add` has just stored, if a check then fails;
+uninstall also removes an interrupted first installation. After installation or upgrade,
 restart the runtime and start a new task so its available file guidance and MCP
 tool surface are refreshed.
 

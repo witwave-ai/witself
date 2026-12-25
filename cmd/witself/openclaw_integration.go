@@ -416,7 +416,7 @@ func inspectOpenClawMCPState(runtimeCLI string, environment map[string]string, c
 		}
 		stored, err := openClawStoresMCPBinding(runtimeCLI, environment, candidate)
 		if err != nil {
-			return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, err
+			return openClawMCPBinding{}, false, snapshot, err
 		}
 		if stored {
 			return candidate, true, snapshot, nil
@@ -471,29 +471,31 @@ func openClawStoresMCPBinding(runtimeCLI string, environment map[string]string, 
 	return false, fmt.Errorf("compare OpenClaw-managed mcp.servers.witself: %w", err)
 }
 
-func listOpenClawMCPState(runtimeCLI string, environment map[string]string) (openClawMCPBinding, bool, openClawMCPConfigSnapshot, error) {
+// listOpenClawMCPServers returns the listed text of witself, if it exists, and
+// a snapshot of all servers.
+func listOpenClawMCPServers(runtimeCLI string, environment map[string]string) (json.RawMessage, openClawMCPConfigSnapshot, error) {
 	raw, err := openClawCLIJSONWithEnvironment(runtimeCLI, environment, "mcp", "list", "--json")
 	if err != nil {
-		return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, fmt.Errorf("list OpenClaw MCP servers: %w", err)
+		return nil, openClawMCPConfigSnapshot{}, fmt.Errorf("list OpenClaw MCP servers: %w", err)
 	}
 	if err := rejectDuplicateJSONKeys(raw); err != nil {
-		return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, fmt.Errorf("parse OpenClaw MCP server list: %w", err)
+		return nil, openClawMCPConfigSnapshot{}, fmt.Errorf("parse OpenClaw MCP server list: %w", err)
 	}
 	var servers map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &servers); err != nil || servers == nil {
 		if err == nil {
 			err = errors.New("root must be a JSON object")
 		}
-		return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, fmt.Errorf("parse OpenClaw MCP server list: %w", err)
+		return nil, openClawMCPConfigSnapshot{}, fmt.Errorf("parse OpenClaw MCP server list: %w", err)
 	}
 	snapshot := openClawMCPConfigSnapshot{nonTarget: map[string]string{}}
 	for name, rawDefinition := range servers {
 		if name != "witself" && strings.EqualFold(name, "witself") {
-			return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, fmt.Errorf("OpenClaw MCP server %q collides case-insensitively with witself", name)
+			return nil, openClawMCPConfigSnapshot{}, fmt.Errorf("OpenClaw MCP server %q collides case-insensitively with witself", name)
 		}
 		canonical, canonicalErr := canonicalCopilotJSON(rawDefinition)
 		if canonicalErr != nil {
-			return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, fmt.Errorf("parse OpenClaw MCP server %s: %w", name, canonicalErr)
+			return nil, openClawMCPConfigSnapshot{}, fmt.Errorf("parse OpenClaw MCP server %s: %w", name, canonicalErr)
 		}
 		if name == "witself" {
 			snapshot.targetExists = true
@@ -502,39 +504,45 @@ func listOpenClawMCPState(runtimeCLI string, environment map[string]string) (ope
 			snapshot.nonTarget[name] = canonical
 		}
 	}
-	definition, exists := servers["witself"]
-	if !exists {
-		return openClawMCPBinding{}, false, snapshot, nil
+	return servers["witself"], snapshot, nil
+}
+
+// listOpenClawMCPState reads witself as Witself's own form of a server. The
+// snapshot is also valid when it is another form.
+func listOpenClawMCPState(runtimeCLI string, environment map[string]string) (openClawMCPBinding, bool, openClawMCPConfigSnapshot, error) {
+	definition, snapshot, err := listOpenClawMCPServers(runtimeCLI, environment)
+	if err != nil || !snapshot.targetExists {
+		return openClawMCPBinding{}, false, snapshot, err
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(definition, &fields); err != nil {
-		return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, fmt.Errorf("parse OpenClaw-managed mcp.servers.witself registration: %w", err)
+		return openClawMCPBinding{}, false, snapshot, fmt.Errorf("parse OpenClaw-managed mcp.servers.witself registration: %w", err)
 	}
 	for field := range fields {
 		switch field {
 		case "command", "args", "env", "connectTimeout", "connectionTimeoutMs":
 		default:
-			return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, errOpenClawNonStandardServer
+			return openClawMCPBinding{}, false, snapshot, errOpenClawNonStandardServer
 		}
 	}
 	if fields["command"] == nil || fields["args"] == nil ||
 		(fields["connectTimeout"] != nil && fields["connectionTimeoutMs"] != nil) {
-		return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, errOpenClawNonStandardServer
+		return openClawMCPBinding{}, false, snapshot, errOpenClawNonStandardServer
 	}
 	var binding openClawMCPBinding
 	if err := json.Unmarshal(definition, &binding); err != nil {
-		return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, fmt.Errorf("parse OpenClaw-managed mcp.servers.witself registration: %w", err)
+		return openClawMCPBinding{}, false, snapshot, fmt.Errorf("parse OpenClaw-managed mcp.servers.witself registration: %w", err)
 	}
 	// Since 2026.8.1 OpenClaw stores connectTimeout, in seconds, under this name.
 	if raw := fields["connectionTimeoutMs"]; raw != nil {
 		milliseconds := 0
 		if err := json.Unmarshal(raw, &milliseconds); err != nil || milliseconds <= 0 || milliseconds%1000 != 0 {
-			return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, errOpenClawNonStandardServer
+			return openClawMCPBinding{}, false, snapshot, errOpenClawNonStandardServer
 		}
 		binding.ConnectTimeout = milliseconds / 1000
 	}
 	if strings.TrimSpace(binding.Command) == "" || binding.Args == nil || !filepath.IsAbs(binding.Command) || filepath.Clean(binding.Command) != binding.Command {
-		return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, errors.New("openclaw-managed mcp.servers.witself has an incomplete registration; refusing to modify it; " + openClawChangedServerAdvice)
+		return openClawMCPBinding{}, false, snapshot, errors.New("openclaw-managed mcp.servers.witself has an incomplete registration; refusing to modify it; " + openClawChangedServerAdvice)
 	}
 	visible := map[string]string{}
 	for key, value := range binding.Env {
@@ -543,7 +551,7 @@ func listOpenClawMCPState(runtimeCLI string, environment map[string]string) (ope
 		}
 	}
 	if err := validateOpenClawBindingEnvironment(visible, false); err != nil {
-		return openClawMCPBinding{}, false, openClawMCPConfigSnapshot{}, fmt.Errorf("%w: %w", errOpenClawNonStandardServer, err)
+		return openClawMCPBinding{}, false, snapshot, fmt.Errorf("%w: %w", errOpenClawNonStandardServer, err)
 	}
 	return binding, true, snapshot, nil
 }
@@ -779,19 +787,68 @@ func registerOpenClawMCPBindingWithPlan(runtimeCLI string, plan openClawMCPInsta
 		if _, _, after, inspectErr := inspectOpenClawMCPState(runtimeCLI, desired.Env); inspectErr == nil && equalOpenClawMCPConfigSnapshot(before, after) {
 			return false, fmt.Errorf("add OpenClaw MCP server: %w: %s", err, strings.TrimSpace(string(output)))
 		}
-		return false, &providerMutationUncertainError{err: fmt.Errorf("add OpenClaw MCP server failed and its post-state could not be proven: %w: %s", err, strings.TrimSpace(string(output)))}
+		return false, &providerMutationUncertainError{err: fmt.Errorf("add OpenClaw MCP server failed and its post-state could not be proven: %w: %s; run `witself uninstall openclaw` to remove what Witself wrote", err, strings.TrimSpace(string(output)))}
 	}
-	current, exists, after, err := inspectOpenClawMCPState(runtimeCLI, desired.Env, desired)
-	if err != nil {
-		return true, &providerMutationUncertainError{err: fmt.Errorf("verify OpenClaw MCP registration: %w", err)}
-	}
-	if !exists || !equalOpenClawMCPBinding(current, desired) {
-		return true, &providerMutationUncertainError{err: errors.New("openclaw did not retain the exact Witself stdio MCP registration after a successful add")}
-	}
-	if err := verifyOpenClawNonTargetPreservation(before, after); err != nil {
-		return true, &providerMutationUncertainError{err: err}
+	if after, err := verifyOpenClawMCPAdd(runtimeCLI, desired, before); err != nil {
+		reason := strings.TrimSuffix(err.Error(), "; "+openClawChangedServerAdvice)
+		if takeBackErr := takeBackOpenClawMCPAdd(runtimeCLI, desired, after); takeBackErr != nil {
+			return true, &providerMutationUncertainError{err: fmt.Errorf(
+				"%s; Witself could not take its new server back: %w; run `witself uninstall openclaw`, or first `openclaw mcp unset witself` if that refuses",
+				reason, takeBackErr)}
+		}
+		return false, fmt.Errorf("%s; Witself took its new server back; try again, and update Witself if that fails too", reason)
 	}
 	return true, nil
+}
+
+// verifyOpenClawMCPAdd checks what a successful `openclaw mcp add` left behind.
+func verifyOpenClawMCPAdd(runtimeCLI string, desired openClawMCPBinding, before openClawMCPConfigSnapshot) (openClawMCPConfigSnapshot, error) {
+	current, exists, after, err := inspectOpenClawMCPState(runtimeCLI, desired.Env, desired)
+	if err != nil {
+		return after, fmt.Errorf("verify OpenClaw MCP registration: %w", err)
+	}
+	if !exists || !equalOpenClawMCPBinding(current, desired) {
+		return after, errors.New("openclaw did not retain the exact Witself stdio MCP registration after a successful add")
+	}
+	return after, verifyOpenClawNonTargetPreservation(before, after)
+}
+
+// takeBackOpenClawMCPAdd removes the server that a successful `openclaw mcp add`
+// has just written. The name was free before that command, so a listed server
+// that starts exactly Witself's command is Witself's own write, even in a form
+// that this version cannot read. Any other server is left alone, and so is one
+// that changed since verified, the state that the failed check saw.
+func takeBackOpenClawMCPAdd(runtimeCLI string, desired openClawMCPBinding, verified openClawMCPConfigSnapshot) error {
+	definition, before, err := listOpenClawMCPServers(runtimeCLI, desired.Env)
+	if err != nil {
+		return err
+	}
+	if verified.targetExists && verified.target != before.target {
+		return errors.New("the stored server changed meanwhile")
+	}
+	var stored struct {
+		Command string            `json:"command"`
+		Args    []string          `json:"args"`
+		Env     map[string]string `json:"env"`
+	}
+	if !before.targetExists || json.Unmarshal(definition, &stored) != nil {
+		return errors.New("the stored server is not the one that Witself added")
+	}
+	listed := openClawMCPBinding{Command: stored.Command, Args: stored.Args, Env: stored.Env, ConnectTimeout: desired.ConnectTimeout}
+	if !equalOpenClawMCPBinding(listed, desired) && !openClawMCPBindingHides(listed, desired) {
+		return errors.New("the stored server is not the one that Witself added")
+	}
+	if output, err := removeOpenClawMCP(runtimeCLI, desired); err != nil {
+		return fmt.Errorf("remove it: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	_, after, err := listOpenClawMCPServers(runtimeCLI, desired.Env)
+	if err != nil {
+		return err
+	}
+	if after.targetExists {
+		return errors.New("OpenClaw still lists it after a successful removal")
+	}
+	return verifyOpenClawNonTargetPreservation(before, after)
 }
 
 func unregisterOpenClawMCP(runtimeCLI string, expected *openClawMCPBinding) error {
@@ -823,15 +880,10 @@ func unregisterOpenClawMCPWithSnapshot(runtimeCLI string, expected *openClawMCPB
 	if expected == nil || !equalOpenClawMCPBinding(current, *expected) {
 		return false, errors.New("openclaw-managed mcp.servers.witself does not match the installed binding; refusing to remove it; " + openClawChangedServerAdvice)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), openClawCLIMutationTimeout)
-	defer cancel()
-	output, err := runOpenClawMutationCommand(ctx, runtimeCLI, environment, "mcp", "unset", "witself")
-	if err != nil && strings.Contains(string(output), "(size-drop:") {
-		output, err = removeOpenClawMCPInSteps(runtimeCLI, *expected)
-	}
+	output, err := removeOpenClawMCP(runtimeCLI, *expected)
 	if err != nil {
-		if ctx.Err() != nil {
-			return false, &providerMutationUncertainError{err: fmt.Errorf("remove OpenClaw MCP server timed out after %s: %w", openClawCLIMutationTimeout, ctx.Err())}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return false, &providerMutationUncertainError{err: fmt.Errorf("remove OpenClaw MCP server timed out after %s: %w", openClawCLIMutationTimeout, err)}
 		}
 		afterBinding, afterExists, after, inspectErr := inspectOpenClawMCPState(runtimeCLI, environment, candidates...)
 		if inspectErr == nil && afterExists && equalOpenClawMCPBinding(afterBinding, *expected) &&
@@ -850,25 +902,35 @@ func unregisterOpenClawMCPWithSnapshot(runtimeCLI string, expected *openClawMCPB
 	return true, nil
 }
 
-// removeOpenClawMCPInSteps removes the proven entry in several writes. OpenClaw
-// rejects a write that shrinks a config of 512 bytes or more by over half. A
-// config that holds little beside this entry always shrinks by that much.
-func removeOpenClawMCPInSteps(runtimeCLI string, expected openClawMCPBinding) ([]byte, error) {
-	steps := make([][]string, 0, len(expected.Env)+2)
-	for key := range expected.Env {
-		steps = append(steps, []string{"config", "unset", "mcp.servers.witself.env." + key})
-	}
-	sort.Slice(steps, func(left, right int) bool { return steps[left][2] < steps[right][2] })
-	steps = append(steps, []string{"config", "unset", "mcp.servers.witself.args"}, []string{"mcp", "unset", "witself"})
-	for _, step := range steps {
+// removeOpenClawMCP removes the proven entry. OpenClaw rejects a write that
+// shrinks a config of 512 bytes or more by over half, and a config that holds
+// little beside this entry always shrinks by that much. The entry is then
+// removed in several writes.
+func removeOpenClawMCP(runtimeCLI string, expected openClawMCPBinding) ([]byte, error) {
+	mutate := func(args ...string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), openClawCLIMutationTimeout)
-		output, err := runOpenClawMutationCommand(ctx, runtimeCLI, expected.Env, step...)
-		cancel()
-		if err != nil {
+		defer cancel()
+		output, err := runOpenClawMutationCommand(ctx, runtimeCLI, expected.Env, args...)
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return output, err
+	}
+	output, err := mutate("mcp", "unset", "witself")
+	if err == nil || !strings.Contains(string(output), "(size-drop:") {
+		return output, err
+	}
+	paths := make([]string, 0, len(expected.Env)+1)
+	for key := range expected.Env {
+		paths = append(paths, "mcp.servers.witself.env."+key)
+	}
+	sort.Strings(paths)
+	for _, path := range append(paths, "mcp.servers.witself.args") {
+		if output, err := mutate("config", "unset", path); err != nil {
 			return output, err
 		}
 	}
-	return nil, nil
+	return mutate("mcp", "unset", "witself")
 }
 
 func runOpenClawMutationCommand(

@@ -386,18 +386,26 @@ func equalCopilotTransactionSnapshot(left, right copilotTransactionSnapshot) boo
 		equalCopilotSemanticFields(left.Siblings, right.Siblings)
 }
 
-func validateCopilotTransactionNonTarget(journal copilotTransactionJournal, snapshot copilotMCPConfigSnapshot) error {
-	current := copilotTransactionSnapshotFromLive(
-		snapshot, journal.ProviderBefore.TargetName, journal.ProviderBefore.PreviousName,
-	)
-	if current.Path != journal.ProviderBefore.Path ||
-		!equalCopilotSemanticFields(current.RootFields, journal.ProviderBefore.RootFields) ||
-		!equalCopilotSemanticFields(current.Siblings, journal.ProviderBefore.Siblings) {
-		return errors.New("GitHub Copilot non-target registry fields changed during the interrupted transaction; refusing recovery")
+// recoverCopilotTransactionForUninstall is recoverCopilotTransaction for
+// `witself uninstall copilot`. An interrupted first install is not completed
+// only to be removed again: what it wrote is taken back.
+func recoverCopilotTransactionForUninstall(configRoot string) error {
+	journal, err := loadCopilotTransactionJournal(configRoot)
+	if err != nil || journal.Operation != copilotTransactionInstall || journal.Previous != nil {
+		return recoverCopilotTransaction(configRoot)
 	}
-	return nil
+	if err := preflightRuntimeMemoryRoutingRemovalAt(transcriptcapture.RuntimeCopilot, journal.Desired.RuntimeWorkspace); err != nil {
+		return err
+	}
+	if err := recoverCopilotUninstallTransaction(copilotTransactionJournal{Previous: journal.Desired}); err != nil {
+		return err
+	}
+	return clearCopilotTransaction(configRoot, journal)
 }
 
+// recoverCopilotTransaction finishes what the journal describes. Other servers
+// may have come or gone since then; every command that Witself runs here checks
+// itself that it leaves them alone.
 func recoverCopilotTransaction(configRoot string) error {
 	journal, err := loadCopilotTransactionJournal(configRoot)
 	if errors.Is(err, os.ErrNotExist) {
@@ -461,9 +469,6 @@ func convergeCopilotTransactionDesiredMCP(journal copilotTransactionJournal) err
 	if err != nil {
 		return err
 	}
-	if err := validateCopilotTransactionNonTarget(journal, desiredSnapshot); err != nil {
-		return err
-	}
 	previousName := ""
 	if journal.Previous != nil {
 		previousName, _, err = copilotMCPBindingFromConfig(journal.Previous.MCPCommand, *journal.Previous)
@@ -485,11 +490,11 @@ func convergeCopilotTransactionDesiredMCP(journal copilotTransactionJournal) err
 	}
 	if desiredExists {
 		if journal.Previous == nil || previousName != desiredName {
-			return fmt.Errorf("GitHub Copilot MCP server %s changed to a foreign binding during interrupted recovery", desiredName)
+			return fmt.Errorf("GitHub Copilot MCP server %s changed to a foreign binding during interrupted recovery; %s", desiredName, copilotChangedServerAdvice(desiredName))
 		}
 		_, previousBinding, err := copilotMCPBindingFromConfig(journal.Previous.MCPCommand, *journal.Previous)
 		if err != nil || !equalCopilotMCPBinding(current, previousBinding) {
-			return fmt.Errorf("GitHub Copilot MCP server %s changed to a foreign binding during interrupted recovery", desiredName)
+			return fmt.Errorf("GitHub Copilot MCP server %s changed to a foreign binding during interrupted recovery; %s", desiredName, copilotChangedServerAdvice(desiredName))
 		}
 		touched, removeErr := unregisterCopilotMCPWithSnapshot(desired.RuntimeCLICommand, journal.Previous, &desiredSnapshot)
 		if removeErr != nil {
@@ -503,7 +508,7 @@ func convergeCopilotTransactionDesiredMCP(journal copilotTransactionJournal) err
 		if previousExists {
 			_, previousBinding, err := copilotMCPBindingFromConfig(journal.Previous.MCPCommand, *journal.Previous)
 			if err != nil || !equalCopilotMCPBinding(previousCurrent, previousBinding) {
-				return fmt.Errorf("prior GitHub Copilot MCP server %s changed during interrupted recovery", previousName)
+				return fmt.Errorf("prior GitHub Copilot MCP server %s changed during interrupted recovery; %s", previousName, copilotChangedServerAdvice(previousName))
 			}
 			touched, removeErr := unregisterCopilotMCPWithSnapshot(desired.RuntimeCLICommand, journal.Previous, &previousSnapshot)
 			if removeErr != nil {
@@ -518,9 +523,6 @@ func convergeCopilotTransactionDesiredMCP(journal copilotTransactionJournal) err
 	}
 	if desiredExists {
 		return fmt.Errorf("GitHub Copilot MCP server %s appeared before recovery add; refusing to claim it", desiredName)
-	}
-	if err := validateCopilotTransactionNonTarget(journal, desiredSnapshot); err != nil {
-		return err
 	}
 	touched, err := registerCopilotMCPWithPlan(desired.RuntimeCLICommand, copilotMCPInstallPlan{
 		desired: desired, desiredName: desiredName, desiredBinding: desiredBinding,
@@ -545,13 +547,10 @@ func recoverCopilotUninstallTransaction(journal copilotTransactionJournal) error
 	if err != nil {
 		return err
 	}
-	if err := validateCopilotTransactionNonTarget(journal, snapshot); err != nil {
-		return err
-	}
 	if exists {
-		_, expected, err := copilotMCPBindingFromConfig(previous.MCPCommand, previous)
+		name, expected, err := copilotMCPBindingFromConfig(previous.MCPCommand, previous)
 		if err != nil || !equalCopilotMCPBinding(current, expected) {
-			return errors.New("installed GitHub Copilot MCP server changed during interrupted uninstall recovery")
+			return errors.New("installed GitHub Copilot MCP server changed during interrupted uninstall recovery; " + copilotChangedServerAdvice(name))
 		}
 		touched, removeErr := unregisterCopilotMCPWithSnapshot(previous.RuntimeCLICommand, &previous, &snapshot)
 		if removeErr != nil {
@@ -570,17 +569,20 @@ func recoverCopilotUninstallTransaction(journal copilotTransactionJournal) error
 			return err
 		}
 	}
-	_, exists, snapshot, err = inspectCopilotMCPState(previous.RuntimeCLICommand, previous)
+	_, exists, _, err = inspectCopilotMCPState(previous.RuntimeCLICommand, previous)
 	if err != nil {
 		return err
 	}
 	if exists {
 		return errors.New("GitHub Copilot MCP server reappeared during interrupted uninstall recovery")
 	}
-	return validateCopilotTransactionNonTarget(journal, snapshot)
+	return nil
 }
 
+// equalCopilotTransactionConfig ignores schema_version: a journal is written
+// before SaveConfig stamps it on the record of a new binding.
 func equalCopilotTransactionConfig(left, right transcriptcapture.Config) bool {
+	left.SchemaVersion, right.SchemaVersion = "", ""
 	leftRaw, leftErr := json.Marshal(left)
 	rightRaw, rightErr := json.Marshal(right)
 	return leftErr == nil && rightErr == nil && bytes.Equal(leftRaw, rightRaw)

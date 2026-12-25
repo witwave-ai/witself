@@ -25,6 +25,10 @@ const (
 	kindEnv        = "WITSELF_FAKE_PROVIDER_KIND"
 	versionEnv     = "WITSELF_FAKE_PROVIDER_VERSION"
 	configBytesEnv = "WITSELF_FAKE_PROVIDER_CONFIG_BYTES"
+	// addedFieldsEnv holds fields, as JSON, that "mcp add" of Copilot or OpenClaw
+	// stores besides or instead of its own. No version does that today; a later
+	// one could store more, and another program can write at the same moment.
+	addedFieldsEnv = "WITSELF_FAKE_PROVIDER_ADDED_FIELDS"
 	workspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
 	cwdArtifactEnv = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
 )
@@ -263,6 +267,9 @@ func runOpenClaw(args []string) error {
 		if len(environment) == 0 {
 			delete(binding, "env")
 		}
+		for field, value := range addedFields() {
+			binding[field] = value
+		}
 		state["witself"] = binding
 		return writeRawState(state)
 	case equalArgs(args, "mcp", "unset", "witself"):
@@ -321,6 +328,16 @@ func writeOpenClawState(state map[string]any) error {
 		return fmt.Errorf("Config write rejected: ~/.openclaw/openclaw.json (size-drop:%d->%d). Rejected payload saved to ~/.openclaw/openclaw.json.rejected.2026-12-25T12-43-38-681Z.\n[openclaw] The CLI command failed.", before, after)
 	}
 	return writeRawState(state)
+}
+
+func addedFields() map[string]any {
+	fields := map[string]any{}
+	if value := os.Getenv(addedFieldsEnv); value != "" {
+		if err := json.Unmarshal([]byte(value), &fields); err != nil {
+			panic(err)
+		}
+	}
+	return fields
 }
 
 // providerVersion is the version form a test asked for. Every form other than
@@ -547,6 +564,9 @@ func runCopilot(args []string) error {
 		}
 		binding["command"] = args[index+1]
 		binding["args"] = append([]string{}, args[index+2:]...)
+		for field, value := range addedFields() {
+			binding[field] = value
+		}
 		servers[name] = binding
 		if err := writeCopilotDocument(configPath, document); err != nil {
 			return err
@@ -581,6 +601,9 @@ func normalizeCopilotServers(configPath string, servers map[string]any, oldest b
 	known := []string{"tools", "type", "command", "args", "env", "url", "headers", "cwd", "timeout", "deferTools"}
 	if !oldest {
 		known = append(known, "disableToolCache", "slowConnectionThresholdMs", "workspaceIndependent")
+	}
+	for field := range addedFields() {
+		known = append(known, field)
 	}
 	valid := map[string]bool{}
 	for name, raw := range servers {

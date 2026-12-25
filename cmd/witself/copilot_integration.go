@@ -301,6 +301,8 @@ func inspectCopilotMCP(runtimeCLI string, cfg transcriptcapture.Config) (copilot
 	return binding, exists, err
 }
 
+// inspectCopilotMCPState returns the persisted snapshot also when Copilot's list
+// cannot be read or does not agree with it.
 func inspectCopilotMCPState(runtimeCLI string, cfg transcriptcapture.Config) (copilotMCPBinding, bool, copilotMCPConfigSnapshot, error) {
 	name, _, err := copilotMCPBindingFromConfig(cfg.MCPCommand, cfg)
 	if err != nil {
@@ -312,22 +314,22 @@ func inspectCopilotMCPState(runtimeCLI string, cfg transcriptcapture.Config) (co
 	}
 	raw, err := runCopilotCLI(runtimeCLI, cfg.RuntimeConfigRoot, copilotCLIReadTimeout, "mcp", "list", "--json")
 	if err != nil {
-		return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{},
+		return copilotMCPBinding{}, false, persisted,
 			unavailableIntegrationTopology(fmt.Errorf("list GitHub Copilot MCP servers: %w", err))
 	}
 	if err := rejectDuplicateJSONKeys(raw); err != nil {
-		return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{}, fmt.Errorf("parse GitHub Copilot MCP server list: %w", err)
+		return copilotMCPBinding{}, false, persisted, fmt.Errorf("parse GitHub Copilot MCP server list: %w", err)
 	}
 	var list copilotMCPList
 	if err := json.Unmarshal(raw, &list); err != nil {
-		return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{}, fmt.Errorf("parse GitHub Copilot MCP server list: %w", err)
+		return copilotMCPBinding{}, false, persisted, fmt.Errorf("parse GitHub Copilot MCP server list: %w", err)
 	}
 	if list.Servers == nil {
-		return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{}, errors.New("GitHub Copilot MCP server list omitted mcpServers")
+		return copilotMCPBinding{}, false, persisted, errors.New("GitHub Copilot MCP server list omitted mcpServers")
 	}
 	for candidate := range list.Servers {
 		if candidate != name && strings.EqualFold(candidate, name) {
-			return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{}, fmt.Errorf("GitHub Copilot MCP server %q collides case-insensitively with Witself-managed name %q", candidate, name)
+			return copilotMCPBinding{}, false, persisted, fmt.Errorf("GitHub Copilot MCP server %q collides case-insensitively with Witself-managed name %q", candidate, name)
 		}
 	}
 	persisted.siblingViews = map[string]string{}
@@ -338,13 +340,13 @@ func inspectCopilotMCPState(runtimeCLI string, cfg transcriptcapture.Config) (co
 		}
 		view, err := canonicalCopilotJSON(definition)
 		if err != nil {
-			return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{}, fmt.Errorf("parse GitHub Copilot MCP server %s: %w", sibling, err)
+			return copilotMCPBinding{}, false, persisted, fmt.Errorf("parse GitHub Copilot MCP server %s: %w", sibling, err)
 		}
 		persisted.siblingViews[sibling] = view
 	}
 	definition, exists := list.Servers[name]
 	if exists != persisted.targetExists {
-		return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{}, fmt.Errorf(
+		return copilotMCPBinding{}, false, persisted, fmt.Errorf(
 			"GitHub Copilot CLI and persisted %s disagree about MCP server %s",
 			filepath.Base(cfg.RuntimeMCPConfigPath), name,
 		)
@@ -354,10 +356,10 @@ func inspectCopilotMCPState(runtimeCLI string, cfg transcriptcapture.Config) (co
 	}
 	binding, err := parseListedCopilotMCPBinding(definition)
 	if err != nil {
-		return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{}, fmt.Errorf("parse GitHub Copilot MCP server %s: %w", name, err)
+		return copilotMCPBinding{}, false, persisted, fmt.Errorf("parse GitHub Copilot MCP server %s: %w", name, err)
 	}
 	if !equalCopilotMCPBinding(binding, persisted.target) {
-		return copilotMCPBinding{}, false, copilotMCPConfigSnapshot{}, fmt.Errorf(
+		return copilotMCPBinding{}, false, persisted, fmt.Errorf(
 			"GitHub Copilot CLI and persisted %s disagree about the exact MCP server %s binding",
 			filepath.Base(cfg.RuntimeMCPConfigPath), name,
 		)
@@ -862,22 +864,76 @@ func registerCopilotMCPWithPlan(runtimeCLI string, plan copilotMCPInstallPlan) (
 		if inspectErr == nil && copilotMCPConfigSnapshotMatchesExact(before, afterSnapshot) {
 			return false, fmt.Errorf("add GitHub Copilot MCP server %s: %w", name, err)
 		}
-		return false, &providerMutationUncertainError{err: fmt.Errorf("add GitHub Copilot MCP server %s returned an error after provider state changed; refusing unsafe attribution: %w", name, err)}
+		return false, &providerMutationUncertainError{err: fmt.Errorf("add GitHub Copilot MCP server %s returned an error after provider state changed; refusing unsafe attribution: %w; run `witself uninstall copilot` to remove what Witself wrote", name, err)}
 	}
-	after, afterExists, afterSnapshot, err := inspectCopilotMCPState(runtimeCLI, cfg)
-	if err != nil {
-		return true, &providerMutationUncertainError{err: fmt.Errorf("verify GitHub Copilot MCP server %s: %w", name, err)}
-	}
-	if !afterExists || !equalCopilotMCPBinding(after, desired) {
-		return true, &providerMutationUncertainError{err: fmt.Errorf("GitHub Copilot did not retain the exact Witself MCP server %s after a successful add", name)}
-	}
-	if err := verifyCopilotNonTargetPreservation(before, afterSnapshot); err != nil {
-		return true, &providerMutationUncertainError{err: err}
-	}
-	if err := verifyCopilotMutationPermissions(afterSnapshot); err != nil {
-		return true, &providerMutationUncertainError{err: err}
+	if after, err := verifyCopilotMCPAdd(runtimeCLI, plan, before); err != nil {
+		reason := strings.TrimSuffix(err.Error(), "; "+copilotChangedServerAdvice(name))
+		if takeBackErr := takeBackCopilotMCPAdd(runtimeCLI, plan, after); takeBackErr != nil {
+			return true, &providerMutationUncertainError{err: fmt.Errorf(
+				"%s; Witself could not take its new server %s back: %w; run `witself uninstall copilot`, or first `copilot mcp remove %s` if that refuses",
+				reason, name, takeBackErr, name)}
+		}
+		return false, fmt.Errorf("%s; Witself took its new server back; try again, and update Witself if that fails too", reason)
 	}
 	return true, nil
+}
+
+// verifyCopilotMCPAdd checks what a successful `copilot mcp add` left behind.
+func verifyCopilotMCPAdd(runtimeCLI string, plan copilotMCPInstallPlan, before copilotMCPConfigSnapshot) (copilotMCPConfigSnapshot, error) {
+	current, exists, after, err := inspectCopilotMCPState(runtimeCLI, plan.desired)
+	if err != nil {
+		return after, fmt.Errorf("verify GitHub Copilot MCP server %s: %w", plan.desiredName, err)
+	}
+	if !exists || !equalCopilotMCPBinding(current, plan.desiredBinding) {
+		return after, fmt.Errorf("GitHub Copilot did not retain the exact Witself MCP server %s after a successful add", plan.desiredName)
+	}
+	if err := verifyCopilotNonTargetPreservation(before, after); err != nil {
+		return after, err
+	}
+	return after, verifyCopilotMutationPermissions(after)
+}
+
+// takeBackCopilotMCPAdd removes the server that a successful `copilot mcp add`
+// has just written. The name was free before that command, so a stored server
+// that starts exactly Witself's command is Witself's own write, even in a form
+// that this version cannot read. Any other server is left alone, and so is a
+// file that changed since verified, the state that the failed check saw.
+func takeBackCopilotMCPAdd(runtimeCLI string, plan copilotMCPInstallPlan, verified copilotMCPConfigSnapshot) error {
+	name, desired := plan.desiredName, plan.desiredBinding
+	// Without a target name the snapshot reads every server only as text.
+	before, err := readCopilotMCPConfigSnapshot(plan.desired.RuntimeMCPConfigPath, "")
+	if err != nil {
+		return err
+	}
+	if verified.exists && !bytes.Equal(verified.raw, before.raw) {
+		return errors.New("the file changed meanwhile")
+	}
+	var root struct {
+		Servers map[string]json.RawMessage `json:"mcpServers"`
+	}
+	if before.exists {
+		if err := json.Unmarshal(before.raw, &root); err != nil {
+			return err
+		}
+	}
+	var stored struct {
+		Command string            `json:"command"`
+		Args    []string          `json:"args"`
+		Env     map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(root.Servers[name], &stored); err != nil || stored.Command != desired.Command ||
+		!equalCopilotStrings(stored.Args, desired.Args) || !equalCopilotEnvironment(stored.Env, desired.Env) {
+		return errors.New("the stored server is not the one that Witself added")
+	}
+	if _, err := runCopilotCLI(runtimeCLI, plan.desired.RuntimeConfigRoot, copilotCLIMutationTimeout, "mcp", "remove", name); err != nil {
+		return fmt.Errorf("remove it: %w", err)
+	}
+	after, err := readCopilotMCPConfigSnapshot(plan.desired.RuntimeMCPConfigPath, "")
+	if err != nil {
+		return err
+	}
+	delete(before.siblings, name)
+	return verifyCopilotNonTargetPreservation(before, after)
 }
 
 func unregisterCopilotMCP(runtimeCLI string, expected *transcriptcapture.Config) error {
