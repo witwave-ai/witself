@@ -330,7 +330,7 @@ jobs:
           KUBECONFORM_VERSION: v0.8.0
           KUBECONFORM_LINUX_AMD64_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
         run: |
-          curl -fsSLO --retry 3 --retry-all-errors --retry-delay 1 \
+          curl -fsSLO --retry 12 --retry-all-errors --retry-delay 10 \
             --connect-timeout 10 --max-time 60 --retry-max-time 120 \
             "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
           echo "${KUBECONFORM_LINUX_AMD64_SHA256}  kubeconform-linux-amd64.tar.gz" | sha256sum -c -
@@ -390,14 +390,8 @@ jobs:
         run: bash scripts/test-agent-email-cell-smoke.sh
 
       - name: helm template + kubeconform
-        run: |
-          for v in "" "ci/self-hosted-values.yaml" "ci/cloud-values.yaml" "ci/gcp-rollout-values.yaml"; do
-            args=(); label=default
-            if [ -n "$v" ]; then args=(--values "charts/witself-server/$v"); label="$v"; fi
-            echo "::group::$label"
-            helm template r charts/witself-server "${args[@]}" -n witself | kubeconform -strict -ignore-missing-schemas -summary
-            echo "::endgroup::"
-          done
+        timeout-minutes: 15
+        run: bash scripts/check-chart-schemas.sh
 
   # A tag push does not trigger ci.yml, so repeat the complete native provider
   # and installer matrix here before GoReleaser is allowed to publish. Keep

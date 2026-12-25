@@ -517,6 +517,7 @@ check-infra: ## Gates for nested Pulumi plus the isolated Cloudflare Workers
 	bash scripts/test-billing-transition-rollout-preflight.sh
 	bash scripts/test-capture-billing-rollout-inventory.sh
 	bash scripts/test-fetch-monitoring-test-assets.sh
+	bash scripts/test-check-chart-schemas.sh
 	bash scripts/test-monitoring-rollout.sh
 	bash scripts/test-monitoring-alert-canary.sh
 	bash scripts/test-avatar-acceptance.sh
