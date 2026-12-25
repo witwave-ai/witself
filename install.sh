@@ -1148,6 +1148,12 @@ if [ "$BINARY" = "witself" ]; then
   info "Aliased ${alias_path} -> witself"
 fi
 if [ -n "$component_scratch" ]; then printf 'accepted\n'; else printf '%s\n' "$installed_version"; fi
+# Only someone without a local account is told how to sign up; an update says
+# nothing new. Under sudo the account may be in another home, so say nothing.
+if [ "$BINARY" = "witself" ] && [ -z "${SUDO_USER:-}" ] && [ ! -e "${WITSELF_HOME:-${HOME:-}/.witself}/config.json" ]; then
+  info "Next: create your account with  witself account create --email YOU@EXAMPLE.COM --accept-terms"
+  info "      (the terms: https://self.witwave.ai/legal)"
+fi
 
 if [ "$BINARY" = "witself-infra" ] && ! have pulumi; then
   info ""

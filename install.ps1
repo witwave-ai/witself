@@ -1068,9 +1068,21 @@ try {
     } else {
         Write-Host 'Skipped user PATH update (-NoPathUpdate).'
     }
-    Write-Host 'Next: witself integrations'
+    # Only someone without a local account is told how to sign up. The install
+    # is already done here, so nothing below may throw: File.Exists answers
+    # false for a missing drive or a malformed path, where Join-Path fails.
+    $witselfHome = $env:WITSELF_HOME
+    if ([string]::IsNullOrEmpty($witselfHome)) { $witselfHome = "$env:USERPROFILE\.witself" }
+    $nextCommand = 'integrations'
+    if ([IO.File]::Exists("$witselfHome\config.json")) {
+        Write-Host 'Next: witself integrations'
+    } else {
+        $nextCommand = 'account create --email YOU@EXAMPLE.COM --accept-terms'
+        Write-Host "Next: create your account with  witself $nextCommand"
+        Write-Host '      (the terms: https://self.witwave.ai/legal)'
+    }
     if ($NoPathUpdate) {
-        Write-Host "Direct path: & '$destination' integrations"
+        Write-Host "Direct path: & '$destination' $nextCommand"
     }
     if ($null -ne $componentVerifier) { Write-Output 'accepted' }
 } catch {

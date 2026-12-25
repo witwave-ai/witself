@@ -16,6 +16,7 @@ import (
 	"github.com/witwave-ai/witself/internal/agenttui"
 	"github.com/witwave-ai/witself/internal/client"
 	"github.com/witwave-ai/witself/internal/dashboard"
+	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/version"
 )
 
@@ -82,6 +83,10 @@ func agentTUI(ctx context.Context, args []string) int {
 		startup, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		conn, err := accountConsoleConnect(startup, *account, *realm, *agent, *endpoint, *tokenFile)
+		if errors.Is(err, local.ErrNoAccounts) {
+			fmt.Fprintf(os.Stderr, "witself: %v\nto look around first: witself tui --demo\n", err)
+			return 1
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "witself: could not resolve the agent connection; check your account, realm, agent, and connection flags")
 			return 1
