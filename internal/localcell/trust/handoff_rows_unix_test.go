@@ -271,7 +271,7 @@ func TestHandoffRowContents(t *testing.T) {
 			"discard":   func() error { return DiscardPendingActivation(t.Context(), f.root, b.Name, HandoffPredecessor{}) },
 			"inspect":   func() error { _, err := InspectHandoff(t.Context(), f.root); return err },
 			"retire":    func() error { return Retire(t.Context(), f.root, a.Name) },
-			"republish": func() error { return Republish(t.Context(), f.root) },
+			"republish": func() error { _, err := Republish(t.Context(), f.root, testInstallationID); return err },
 			"read":      func() error { _, err := ReadActivatedGeneration(t.Context(), f.root); return err },
 			"receipt":   func() error { return WriteChannelReceipt(t.Context(), f.root, channelTestReceipt(f.root, "shell")) },
 			"stage": func() error {

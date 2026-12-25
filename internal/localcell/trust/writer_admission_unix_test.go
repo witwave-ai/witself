@@ -33,7 +33,7 @@ func requireWritersRefused(ctx context.Context, t *testing.T, f payloadFixtureIn
 		{"inspect", func() error { _, err := InspectHandoff(ctx, root); return err }},
 		{"discard", func() error { return DiscardPendingActivation(ctx, root, name, HandoffPredecessor{}) }},
 		{"retire", func() error { return Retire(ctx, root, name) }},
-		{"republish", func() error { return Republish(ctx, root) }},
+		{"republish", func() error { _, err := Republish(ctx, root, testInstallationID); return err }},
 		{"receipt", func() error { return WriteChannelReceipt(ctx, root, receipt) }},
 	} {
 		t.Run(row.name, func(t *testing.T) {

@@ -98,110 +98,148 @@ func readInstallationEntry(root *os.File, leaf string) (installationEntryFound, 
 
 // publishInstallationEntry replaces what the caller expects at the leaf, or
 // nothing when expected is nil, with a link of the given text.
-func publishInstallationEntry(ctx context.Context, s *writerSession, expected *string, text string) error {
+func publishInstallationEntry(ctx context.Context, s *writerSession, expected *string, text string) (RepublishResult, error) {
+	var result RepublishResult
 	if ctx.Err() != nil {
-		return ReasonStateIO
+		return result, ReasonStateIO
 	}
 	if !installationEntryShape(text) {
-		return ReasonEntryInvalid
+		return result, ReasonEntryInvalid
 	}
 	found, err := readInstallationEntry(s.dir, installationEntryName)
 	if err != nil {
-		return err
+		return result, err
 	}
 	if expected == nil && found.kind != installationEntryAbsent || expected != nil && (!found.link() || found.text != *expected) {
-		return ReasonEntryInvalid
+		return result, ReasonEntryInvalid
 	}
 	left, err := readInstallationEntry(s.dir, installationEntryTemporary)
 	if err != nil {
-		return err
+		return result, err
 	}
 	if left.kind == installationEntryForeign {
-		return ReasonEntryInvalid
+		result.Leaf = installationEntryTemporary
+		return result, ReasonEntryInvalid
 	}
 	root := int(s.dir.Fd())
 	if left.link() {
 		if err := s.before(ctx, "entry clear"); err != nil {
-			return err
+			return result, err
 		}
+		result.MayHaveWritten = true
 		if unix.Unlinkat(root, installationEntryTemporary, 0) != nil {
-			return ReasonStateIO
+			return result, ReasonStateIO
 		}
 	}
 	if err := s.before(ctx, "entry link"); err != nil {
-		return err
+		return result, err
 	}
+	result.MayHaveWritten = true
 	if unix.Symlinkat(text, root, installationEntryTemporary) != nil {
-		return ReasonStateIO
+		return result, ReasonStateIO
 	}
 	if err := s.before(ctx, "entry rename"); err != nil {
-		return err
+		return result, err
 	}
 	if unix.Renameat(root, installationEntryTemporary, root, installationEntryName) != nil {
-		return ReasonStateIO
+		return result, ReasonStateIO
 	}
 	if err := s.before(ctx, "entry sync"); err != nil {
-		return err
+		return result, err
 	}
 	if s.dir.Sync() != nil {
-		return ReasonStateIO
+		return result, ReasonStateIO
 	}
 	found, err = readInstallationEntry(s.dir, installationEntryName)
 	if err != nil {
-		return err
+		return result, err
 	}
 	if !found.link() || found.text != text {
-		return ReasonEntryInvalid
+		return result, ReasonEntryInvalid
 	}
-	return nil
+	result.Written = true
+	return result, nil
 }
 
 // Republish makes the root's entry name the activated generation's service
 // host. It never starts or stops anything. A root whose fences are held
 // answers with the session's own ReasonInstallationBusy.
-func Republish(ctx context.Context, root string) error {
-	return withWriterSession(ctx, root, func(s *writerSession) error {
+//
+// The id is the installation the caller means. A root that by now holds another
+// one is refused with ReasonInstallationInvalid before anything else of it is
+// judged, so nothing is written to an installation the caller never saw.
+//
+// The result says whether the entry was right or was written, whether a write
+// may have happened, and which name refused. An error alone does not say that
+// nothing was written; the result does. A cancelled context is answered before
+// anything is looked at, and a cancellation does not stop a publication that
+// has begun.
+func Republish(ctx context.Context, root, id string) (RepublishResult, error) {
+	var result RepublishResult
+	if ctx.Err() != nil {
+		return result, ReasonStateIO
+	}
+	err := withWriterSession(ctx, root, func(s *writerSession) error {
+		if s.id != id {
+			return ReasonInstallationInvalid
+		}
 		if err := admitWriterSession(ctx, s); err != nil {
 			return err
 		}
-		return republishInstallationEntry(ctx, s)
+		var err error
+		result, err = republishInstallationEntry(ctx, s)
+		return err
 	})
+	return republishOutcome(result, err), err
+}
+
+// republishOutcome takes the session's last answer into the result: when its
+// closing check fails, the entry is not known to be right or written. What may
+// have been written, and the name that refused, stay.
+func republishOutcome(result RepublishResult, err error) RepublishResult {
+	if err != nil {
+		result.Right, result.Written = false, false
+	}
+	return result
 }
 
 // A pending or missing activation refuses before the entry is looked at.
 // Only a link of the owner is ours to replace.
-func republishInstallationEntry(ctx context.Context, s *writerSession) error {
+func republishInstallationEntry(ctx context.Context, s *writerSession) (RepublishResult, error) {
+	var result RepublishResult
 	journal, err := loadHandoff(s.root)
 	if err != nil {
-		return err
+		return result, err
 	}
 	var active string
 	for name, record := range journal.Generations {
 		switch record.State {
 		case "activating":
-			return ReasonHandoffTransition
+			return result, ReasonHandoffTransition
 		case "activated":
 			active = name
 		}
 	}
 	if active == "" {
-		return ReasonHandoffTransition
+		return result, ReasonHandoffTransition
 	}
 	g, err := LoadGeneration(s.root, active)
 	if err != nil {
-		return err
+		return result, err
 	}
 	text := installationEntryText(active, g.Host)
 	found, err := readInstallationEntry(s.dir, installationEntryName)
 	if err != nil {
-		return err
+		return result, err
 	}
 	var expected *string
 	switch {
 	case found.kind == installationEntryForeign:
-		return ReasonEntryInvalid
+		result.Leaf = installationEntryName
+		return result, ReasonEntryInvalid
 	case found.link() && found.text == text:
-		return nil
+		result.Right = true
+		return result, nil
 	case found.link():
 		expected = &found.text
 	}

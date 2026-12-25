@@ -287,7 +287,7 @@ func TestWriterSessionAdmissionSites(t *testing.T) {
 		"InspectHandoff":           {},
 		"DiscardPendingActivation": {},
 		"Retire":                   {ownership},
-		"Republish":                {},
+		"Republish":                {"if s.id != id {\n\treturn ReasonInstallationInvalid\n}"},
 		"WriteChannelReceipt":      {},
 		// Not admitted: removal and the start read through it.
 		"ReadActivatedGeneration": nil,

@@ -61,6 +61,24 @@ func TestHandoffPlatformBoundary(t *testing.T) {
 		}
 	})
 
+	t.Run("republish", func(t *testing.T) {
+		root, checkUnchanged := handoffPlatformFixture(t)
+		defer checkUnchanged()
+
+		// The ID is the one that createTestInstallation publishes.
+		result, err := Republish(context.Background(), root, "lc_abcdefghijklmnop")
+		if result != (RepublishResult{}) {
+			t.Fatal("Republish must return a zero result without an activated generation")
+		}
+		if runtime.GOOS == "windows" {
+			if err != ReasonWrongPlatform {
+				t.Fatal("Windows Republish must return ReasonWrongPlatform")
+			}
+		} else if err != ReasonHandoffTransition {
+			t.Fatal("Republish must return ReasonHandoffTransition without an activated generation")
+		}
+	})
+
 	t.Run("retire", func(t *testing.T) {
 		if !validGenerationName(generation) {
 			t.Fatal("retirement fixture must use a valid generation name")
