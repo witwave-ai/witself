@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
 
@@ -387,6 +388,35 @@ func equalCopilotTransactionSnapshot(left, right copilotTransactionSnapshot) boo
 		equalCopilotSemanticFields(left.Siblings, right.Siblings)
 }
 
+// requireTransactionWitselfHome refuses to finish an interrupted change of
+// Copilot or OpenClaw with another WITSELF_HOME. The journal is in the tool's
+// own folder, but Witself's record is in WITSELF_HOME: elsewhere it would look
+// already removed, or be written a second time. Another spelling of the same
+// folder is accepted.
+func requireTransactionWitselfHome(previous, desired *transcriptcapture.Config) error {
+	binding := desired
+	if binding == nil {
+		binding = previous
+	}
+	if binding == nil {
+		return errors.New("the integration transaction has no binding")
+	}
+	current, err := local.Home()
+	if err != nil {
+		return fmt.Errorf("resolve WITSELF_HOME: %w", err)
+	}
+	want := binding.MCPEnvironment["WITSELF_HOME"]
+	if filepath.Clean(current) == want {
+		return nil
+	}
+	currentInfo, currentErr := os.Stat(current)
+	wantInfo, wantErr := os.Stat(want)
+	if currentErr == nil && wantErr == nil && os.SameFile(currentInfo, wantInfo) {
+		return nil
+	}
+	return fmt.Errorf("WITSELF_HOME changed since the interrupted change started; set WITSELF_HOME to %s and try again", want)
+}
+
 // recoverCopilotTransactionForUninstall is recoverCopilotTransaction for
 // `witself uninstall copilot`. An interrupted or failed connection is not
 // completed only to be removed again: what is there of it and of an earlier
@@ -395,6 +425,9 @@ func recoverCopilotTransactionForUninstall(configRoot string) error {
 	journal, err := loadCopilotTransactionJournal(configRoot)
 	if err != nil || journal.Operation != copilotTransactionInstall {
 		return recoverCopilotTransaction(configRoot)
+	}
+	if err := requireTransactionWitselfHome(journal.Previous, journal.Desired); err != nil {
+		return err
 	}
 	if err := preflightRuntimeMemoryRoutingRemovalAt(transcriptcapture.RuntimeCopilot, journal.Desired.RuntimeWorkspace); err != nil {
 		return err
@@ -418,6 +451,9 @@ func recoverCopilotTransaction(configRoot string) error {
 		return nil
 	}
 	if err != nil {
+		return err
+	}
+	if err := requireTransactionWitselfHome(journal.Previous, journal.Desired); err != nil {
 		return err
 	}
 	switch journal.Operation {
@@ -447,7 +483,7 @@ func recoverCopilotInstallTransaction(journal copilotTransactionJournal) error {
 		return errors.New("the Copilot integration config changed during the interrupted install transaction")
 	}
 	if errors.Is(configErr, os.ErrNotExist) && journal.Previous != nil {
-		return errors.New("prior Copilot integration config disappeared during the interrupted install transaction")
+		return errors.New("prior Copilot integration config disappeared during the interrupted install transaction; run `witself uninstall copilot` and try again")
 	}
 	routing, err := copilotManagedInstructionsSpecAt(desired.RuntimeConfigRoot)
 	if err != nil {

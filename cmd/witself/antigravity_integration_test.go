@@ -1100,7 +1100,7 @@ func TestAntigravityInterruptedTransactionsRecoverExactState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		desired, desiredBundle := prepareAntigravityUpgrade(t, fixture, previous)
+		desired, desiredBundle := prepareAntigravityUpgrade(t, fixture.home, previous)
 		journal, err := beginAntigravityTransaction(antigravityTransactionInstall, &previous, &desired)
 		if err != nil {
 			t.Fatal(err)
@@ -1147,7 +1147,7 @@ func TestAntigravityInterruptedTransactionsRecoverExactState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			desired, desiredBundle := prepareAntigravityUpgrade(t, fixture, previous)
+			desired, desiredBundle := prepareAntigravityUpgrade(t, fixture.home, previous)
 			journal, err := beginAntigravityTransaction(antigravityTransactionInstall, &previous, &desired)
 			if err != nil {
 				t.Fatal(err)
@@ -1195,7 +1195,7 @@ func TestAntigravityInterruptedTransactionsRecoverExactState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		desired, desiredBundle := prepareAntigravityUpgrade(t, fixture, previous)
+		desired, desiredBundle := prepareAntigravityUpgrade(t, fixture.home, previous)
 		journal, err := beginAntigravityTransaction(antigravityTransactionInstall, &previous, &desired)
 		if err != nil {
 			t.Fatal(err)
@@ -1232,7 +1232,7 @@ func TestAntigravityInterruptedTransactionsRecoverExactState(t *testing.T) {
 	t.Run("upgrade after plugin and shared MCP commit", func(t *testing.T) {
 		fixture := setupAntigravityIntegrationFixture(t)
 		previous := installAntigravityFixtureConfig(t, fixture)
-		desired, desiredBundle := prepareAntigravityUpgrade(t, fixture, previous)
+		desired, desiredBundle := prepareAntigravityUpgrade(t, fixture.home, previous)
 		journal, err := beginAntigravityTransaction(antigravityTransactionInstall, &previous, &desired)
 		if err != nil {
 			t.Fatal(err)
@@ -1285,7 +1285,7 @@ func TestAntigravityInterruptedTransactionsRecoverExactState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		desired, desiredBundle := prepareAntigravityUpgrade(t, fixture, previous)
+		desired, desiredBundle := prepareAntigravityUpgrade(t, fixture.home, previous)
 		journal, err := beginAntigravityTransaction(antigravityTransactionInstall, &previous, &desired)
 		if err != nil {
 			t.Fatal(err)
@@ -1849,27 +1849,6 @@ func TestAntigravityLocalReadsAreBoundedAndStrict(t *testing.T) {
 			t.Fatalf("oversized plugin file error = %v", err)
 		}
 	})
-}
-
-func prepareAntigravityUpgrade(t *testing.T, fixture antigravityIntegrationFixture, previous transcriptcapture.Config) (transcriptcapture.Config, antigravityPluginBundle) {
-	t.Helper()
-	desired := previous
-	desired.MCPCommand = filepath.Join(fixture.home, "witself-upgrade")
-	if err := os.WriteFile(desired.MCPCommand, []byte("upgrade preview\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	bundle, err := antigravityBundleFromConfig(desired)
-	if err != nil {
-		t.Fatal(err)
-	}
-	desired.RuntimePluginDigest = bundle.digest()
-	desired.RuntimePluginSource = filepath.Join(
-		desired.MCPEnvironment["WITSELF_HOME"], "integrations", "antigravity", "bundles", desired.RuntimePluginDigest,
-	)
-	if err := stageAntigravitySourceBundle(desired); err != nil {
-		t.Fatal(err)
-	}
-	return desired, bundle
 }
 
 func installLegacyAntigravityPolicyConfig(t *testing.T, fixture antigravityIntegrationFixture) transcriptcapture.Config {

@@ -448,3 +448,127 @@ func TestAntigravityChangedPluginSaysWhatToDo(t *testing.T) {
 	}
 	assertAntigravityRemoved(t, cfg)
 }
+
+// prepareAntigravityUpgrade stages the next connection, which has another command.
+func prepareAntigravityUpgrade(t *testing.T, home string, previous transcriptcapture.Config) (transcriptcapture.Config, antigravityPluginBundle) {
+	t.Helper()
+	desired := previous
+	desired.MCPCommand = filepath.Join(home, "witself-upgrade")
+	if err := os.WriteFile(desired.MCPCommand, []byte("upgrade preview\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := antigravityBundleFromConfig(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired.RuntimePluginDigest = bundle.digest()
+	desired.RuntimePluginSource = filepath.Join(
+		desired.MCPEnvironment["WITSELF_HOME"], "integrations", "antigravity", "bundles", desired.RuntimePluginDigest,
+	)
+	if err := stageAntigravitySourceBundle(desired); err != nil {
+		t.Fatal(err)
+	}
+	return desired, bundle
+}
+
+// A part that changed since an interruption stops the recovery. The message
+// names a way out, and that way works for connecting and for uninstalling.
+func TestAntigravityInterruptedChangesSayWhatToDo(t *testing.T) {
+	const removePlugin, removeEntry, undoOnly = "`agy plugin uninstall <plugin>`", "`agy mcp remove <server>`", "undo the change to <server> in <file> and try again"
+	for _, test := range []struct{ interrupted, changed, want string }{
+		{"first connection", "rule", removePlugin},
+		{"first connection", "entry", removeEntry},
+		{"reconnection", "rule", removePlugin},
+		{"reconnection", "entry", undoOnly},
+		{"removal", "rule", removePlugin},
+		{"removal", "entry", removeEntry},
+	} {
+		for _, command := range []string{"install", "uninstall"} {
+			t.Run(test.interrupted+"/"+test.changed+"/"+command, func(t *testing.T) {
+				fixture, cfg := installAntigravityVersionFixture(t, "1.6.4")
+				previous, desired, operation := &cfg, &cfg, antigravityTransactionInstall
+				switch test.interrupted {
+				case "first connection":
+					previous = nil
+				case "reconnection":
+					next, _ := prepareAntigravityUpgrade(t, fixture.home, cfg)
+					desired = &next
+				case "removal":
+					operation, desired = antigravityTransactionUninstall, nil
+				}
+				if _, err := beginAntigravityTransaction(operation, previous, desired); err != nil {
+					t.Fatal(err)
+				}
+				serverName, err := antigravityMCPServerName(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rule := filepath.Join(cfg.RuntimePluginPath, "rules", "witself.md")
+				original, err := os.ReadFile(rule)
+				if err != nil {
+					t.Fatal(err)
+				}
+				setHome := func(home string) {
+					rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) {
+						servers[name].(map[string]any)["env"].(map[string]any)["WITSELF_HOME"] = home
+					})
+				}
+				if test.changed == "rule" {
+					if err := os.WriteFile(rule, append(append([]byte{}, original...), "\nMy own line.\n"...), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					setHome("/someone/else")
+				}
+				files := func() string {
+					t.Helper()
+					var text strings.Builder
+					for _, path := range []string{rule, cfg.RuntimeMCPConfigPath, antigravityTransactionPath(cfg.RuntimeConfigRoot)} {
+						raw, err := os.ReadFile(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						text.Write(raw)
+					}
+					return text.String()
+				}
+				left := files()
+				want := strings.NewReplacer("<plugin>", filepath.Base(cfg.RuntimePluginPath), "<server>", serverName, "<file>", cfg.RuntimeMCPConfigPath).Replace(test.want)
+				install := func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeAntigravity)) }
+				uninstall := func() int { return uninstallCmd([]string{"antigravity"}) }
+				for name, run := range map[string]func() int{"install": install, "uninstall": uninstall} {
+					code, output := captureCommandError(t, run)
+					if code != 1 || !strings.Contains(output, want) || (test.want == undoOnly && strings.Contains(output, "agy mcp remove")) {
+						t.Fatalf("%s code = %d: %s", name, code, output)
+					}
+					if files() != left {
+						t.Fatalf("%s touched a changed part", name)
+					}
+				}
+				switch test.want {
+				case removePlugin: // What "agy plugin uninstall" does.
+					err = os.RemoveAll(cfg.RuntimePluginPath)
+				case removeEntry: // What "agy mcp remove" does.
+					rewriteAntigravityServers(t, cfg, func(name string, servers map[string]any) { delete(servers, name) })
+				case undoOnly:
+					setHome(cfg.MCPEnvironment["WITSELF_HOME"])
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if command == "install" {
+					if code := install(); code != 0 {
+						t.Fatalf("install code after the advice = %d", code)
+					}
+					if status := integrationVerification(t, transcriptcapture.RuntimeAntigravity); status.State != integrationVerificationHealthy {
+						t.Fatalf("verification after the advice = %#v", status)
+					}
+				}
+				if code := uninstall(); code != 0 {
+					t.Fatalf("uninstall code after the advice = %d", code)
+				}
+				assertAntigravityRemoved(t, cfg)
+			})
+		}
+	}
+}

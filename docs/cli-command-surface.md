@@ -4873,11 +4873,18 @@ that a changed value is still noticed.
 
 OpenClaw refuses a write that shrinks its config by over half. In a small config
 Witself then removes its own entry in several writes: the larger of environment
-and arguments, the other one if OpenClaw still refuses, and then the rest. After
-each write it reads the entry again and keeps one that was changed meanwhile. By
-hand the same takes `openclaw config unset mcp.servers.witself.env`,
+and arguments, the other one if OpenClaw still refuses, and then the rest. If
+OpenClaw refuses to lose all of the environment or all arguments at once, the
+longest value or the second half of the arguments goes first. Before each
+further write it lists the entry again and stops, keeping what is left, if the
+command, the arguments or a visible environment value changed. An added field,
+another timeout or another hidden value is not noticed between these writes and
+goes with the entry. By hand the same takes
+`openclaw config unset mcp.servers.witself.env`,
 `openclaw config unset mcp.servers.witself.args`, and
-`openclaw mcp unset witself`. Such a removal can take a minute. The next
+`openclaw mcp unset witself`; if OpenClaw refuses those too, delete
+`mcp.servers.witself` from its `openclaw.json` in an editor. Such a
+removal can take a minute. The next
 `witself uninstall openclaw` or `witself install openclaw` finishes one that was
 interrupted. For each refused write OpenClaw saves a file
 `openclaw.json.rejected.<time>` beside its config; Witself does not delete it.
@@ -4896,7 +4903,9 @@ interrupted or left half connected, such as by Witself 0.0.345 with a newer
 version of either tool, while its parts are still exactly what Witself wrote.
 That includes a new connection that failed over an earlier one. Other servers
 that came or went meanwhile do not matter. A server that the user changed is
-kept, and the message names the command that removes it.
+kept, and the message names the command that removes it. An interrupted change
+is finished only with the `WITSELF_HOME` with which it started, because the
+record is there; with another one both commands stop and name that folder.
 
 Cursor uninstall works when the recorded `cursor-agent` no longer exists, can no
 longer run, or now runs Grok Build. A record from an older Witself that did not

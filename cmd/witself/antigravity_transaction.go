@@ -658,7 +658,7 @@ func recoverAntigravityInstallTransaction(configRoot string, journal antigravity
 			}
 		}
 	default:
-		return errors.New("antigravity plugin or shared MCP entry changed during interrupted install; refusing automatic recovery")
+		return antigravityInterruptedInstallChange(journal, livePluginState == antigravityPathForeign && !previousPlugin)
 	}
 	if err := removeAntigravityRecoveryScratch(swapPath, desiredBundle, journal.Previous, previousBundle); err != nil {
 		return err
@@ -681,6 +681,32 @@ func recoverAntigravityInstallTransaction(configRoot string, journal antigravity
 	return nil
 }
 
+// antigravityInterruptedInstallChange says which part is neither what the
+// interrupted connection wrote nor what was there before it, and how the user
+// can go on. Witself never replaces or removes such a part itself.
+func antigravityInterruptedInstallChange(journal antigravityTransactionJournal, pluginChanged bool) error {
+	desired := *journal.Desired
+	if pluginChanged {
+		return antigravityInterruptedPluginChange("install", desired)
+	}
+	const changed = "antigravity shared MCP entry changed during interrupted install; refusing automatic recovery"
+	if journal.Previous == nil || journal.Previous.RuntimeMCPConfigPath == "" {
+		return fmt.Errorf("%s: %w", changed, antigravitySharedMCPMismatch(desired))
+	}
+	// Recovery needs the entry of one of the two connections here, so removing
+	// it would not help.
+	path, name, err := antigravitySharedMCPTransitionIdentity(&desired, nil)
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%s; undo the change to %s in %s and try again", changed, name, path)
+}
+
+func antigravityInterruptedPluginChange(operation string, cfg transcriptcapture.Config) error {
+	return fmt.Errorf("antigravity plugin %s changed during interrupted %s; refusing automatic recovery; undo that change, or remove the plugin with `agy plugin uninstall %s`, and try again",
+		cfg.RuntimePluginPath, operation, filepath.Base(cfg.RuntimePluginPath))
+}
+
 func recoverAntigravityUninstallTransaction(configRoot string, journal antigravityTransactionJournal) error {
 	if journal.Previous == nil {
 		return errors.New("antigravity uninstall journal has no installed binding")
@@ -698,7 +724,7 @@ func recoverAntigravityUninstallTransaction(configRoot string, journal antigravi
 	removalPath := antigravityBundleRemovalPath(previous.RuntimePluginPath, bundle)
 	removalState := antigravityBundlePathState(removalPath, bundle)
 	if liveState == antigravityPathForeign {
-		return errors.New("antigravity plugin changed during interrupted uninstall; refusing automatic recovery")
+		return antigravityInterruptedPluginChange("uninstall", previous)
 	}
 	if removalState == antigravityPathForeign {
 		if err := os.RemoveAll(removalPath); err != nil {
@@ -715,7 +741,7 @@ func recoverAntigravityUninstallTransaction(configRoot string, journal antigravi
 		return err
 	}
 	if !sharedPrevious && !sharedAbsent {
-		return errors.New("antigravity shared MCP entry changed during interrupted uninstall")
+		return fmt.Errorf("antigravity shared MCP entry changed during interrupted uninstall: %w", antigravitySharedMCPMismatch(previous))
 	}
 	cleanupSourceAfterClear := false
 	switch configState {

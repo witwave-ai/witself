@@ -34,7 +34,7 @@ const (
 	gatewayEnv = "WITSELF_FAKE_PROVIDER_GATEWAY"
 	// editedCommandEnv is the command that a user gives Witself's OpenClaw entry
 	// right after OpenClaw refused a write ("refusal:<command>") or removed a part
-	// of the entry ("part:<command>").
+	// of the entry ("part:<command>"). It can also be other fields, as JSON.
 	editedCommandEnv = "WITSELF_FAKE_PROVIDER_EDITED_COMMAND"
 	workspaceEnv     = "WITSELF_FAKE_PROVIDER_WORKSPACE"
 	cwdArtifactEnv   = "WITSELF_FAKE_PROVIDER_CWD_ARTIFACT"
@@ -216,8 +216,12 @@ func runOpenClaw(args []string) error {
 		}
 		delete(target, path[len(path)-1])
 		return writeOpenClawPart(state)
-	case equalArgs(args, "config", "set", "mcp.servers.witself.args", "[]", "--strict-json"):
-		server["args"] = []string{}
+	case len(args) == 5 && args[0] == "config" && args[1] == "set" && args[2] == "mcp.servers.witself.args" && args[4] == "--strict-json":
+		arguments := []string{}
+		if err := json.Unmarshal([]byte(args[3]), &arguments); err != nil {
+			return err
+		}
+		server["args"] = arguments
 		return writeOpenClawPart(state)
 	case len(args) >= 3 && args[0] == "mcp" && args[1] == "add" && args[2] == "witself":
 		if _, exists := state["witself"]; exists {
@@ -311,7 +315,7 @@ func writeOpenClawPart(state map[string]any) error {
 }
 
 func editOpenClawEntry(moment string) error {
-	command, ok := strings.CutPrefix(os.Getenv(editedCommandEnv), moment+":")
+	edit, ok := strings.CutPrefix(os.Getenv(editedCommandEnv), moment+":")
 	if !ok {
 		return nil
 	}
@@ -319,16 +323,36 @@ func editOpenClawEntry(moment string) error {
 	if err != nil {
 		return err
 	}
-	state["witself"].(map[string]any)["command"] = command
+	fields := map[string]any{"command": edit}
+	if strings.HasPrefix(edit, "{") {
+		fields = map[string]any{}
+		if err := json.Unmarshal([]byte(edit), &fields); err != nil {
+			return err
+		}
+	}
+	entry := state["witself"].(map[string]any)
+	for field, value := range fields {
+		stored, _ := entry[field].(map[string]any)
+		if part, ok := value.(map[string]any); ok && stored != nil {
+			for key, value := range part {
+				stored[key] = value
+			}
+			continue
+		}
+		entry[field] = value
+	}
 	return writeRawState(state)
 }
 
 // writeOpenClawState saves the servers unless the config shrinks by over half.
 // Every version refuses that for a config of 512 bytes or more. The rest of the
-// config has 1406 bytes, as after OpenClaw's own setup, or what a test says.
+// config has 1406 bytes, as after OpenClaw's own setup, or what a test says. With
+// "refuse" it refuses every write.
 func writeOpenClawState(state map[string]any) error {
 	rest := 1406
-	if value := os.Getenv(configBytesEnv); value != "" {
+	if value := os.Getenv(configBytesEnv); value == "refuse" {
+		return errors.New("Config write rejected: ~/.openclaw/openclaw.json (size-drop:600->200).")
+	} else if value != "" {
 		parsed, err := strconv.Atoi(value)
 		if err != nil {
 			return err

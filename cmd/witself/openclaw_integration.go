@@ -31,7 +31,9 @@ const (
 	// openClawRemovalCommands removes the entry by hand. OpenClaw refuses the
 	// first command alone when the entry is most of the config, see
 	// removeOpenClawMCP.
-	openClawRemovalCommands = "`openclaw mcp unset witself` (if OpenClaw refuses that, first run `openclaw config unset mcp.servers.witself.env` and `openclaw config unset mcp.servers.witself.args`, beginning with the longer value)"
+	openClawRemovalCommands = "`openclaw mcp unset witself` (if OpenClaw refuses that, first run `openclaw config unset mcp.servers.witself.env` and `openclaw config unset mcp.servers.witself.args`, beginning with the longer value; if it refuses those too, " + openClawEditorAdvice + ")"
+	// openClawEditorAdvice is the way out when OpenClaw refuses every command.
+	openClawEditorAdvice = "delete `mcp.servers.witself` from its config file openclaw.json in an editor"
 	// openClawChangedServerAdvice says what helps when the entry was changed.
 	// Witself never replaces or removes such an entry itself.
 	openClawChangedServerAdvice    = "undo the change, or run " + openClawRemovalCommands + ", and try again"
@@ -938,8 +940,9 @@ func unregisterOpenClawMCPForms(runtimeCLI string, environment map[string]string
 // that shrinks a config of 512 bytes or more by over half, and removing the
 // entry does that when the config holds little else. The entry then first loses
 // its environment and its arguments, beginning with the larger of the two, while
-// the config still holds the most beside it. Between the writes the entry is one
-// of openClawMCPRemainders.
+// the config still holds the most beside it. If OpenClaw refuses even that, less
+// of the same part goes first. Between the writes the entry is one of
+// openClawMCPRemainders.
 func removeOpenClawMCP(runtimeCLI string, environment map[string]string, stored openClawMCPBinding) error {
 	mutate := func(args ...string) (refused bool, err error) {
 		ctx, cancel := context.WithTimeout(context.Background(), openClawCLIMutationTimeout)
@@ -953,7 +956,9 @@ func removeOpenClawMCP(runtimeCLI string, environment map[string]string, stored 
 		}
 		return openClawRefusesShrinking(string(output)), fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
 	}
-	// Each write takes seconds. What the next one removes must still be Witself's.
+	// Each write takes seconds. What the next one removes must still have Witself's
+	// command, arguments and environment, as far as the list shows them. Another
+	// change made in these seconds is not noticed.
 	verify := func() error {
 		definition, _, err := listOpenClawMCPServers(runtimeCLI, environment)
 		if err == nil && !openClawMCPDefinitionShows(definition, stored) {
@@ -966,12 +971,25 @@ func removeOpenClawMCP(runtimeCLI string, environment map[string]string, stored 
 		if err := verify(); err != nil {
 			return err
 		}
+		larger := openClawMCPSmallerArguments
 		if openClawConfigBytes(stored.Env) > openClawConfigBytes(stored.Args) {
-			stored.Env = nil
-			_, err = mutate("config", "unset", "mcp.servers.witself.env")
-		} else {
-			stored.Args = []string{}
-			_, err = mutate("config", "set", "mcp.servers.witself.args", "[]", "--strict-json")
+			larger = openClawMCPSmallerEnvironment
+		}
+		for index, step := range larger(stored) {
+			if index > 0 {
+				if err := verify(); err != nil {
+					return err
+				}
+			}
+			if refused, err = mutate(step.command...); err == nil {
+				stored = step.left
+			}
+			if !refused {
+				break
+			}
+		}
+		if refused {
+			break
 		}
 		if err != nil {
 			return err
@@ -980,6 +998,9 @@ func removeOpenClawMCP(runtimeCLI string, environment map[string]string, stored 
 			return err
 		}
 		refused, err = mutate("mcp", "unset", "witself")
+	}
+	if refused {
+		return fmt.Errorf("%w; %s and run the same command again", err, openClawEditorAdvice)
 	}
 	return err
 }
@@ -997,15 +1018,63 @@ func openClawConfigBytes(part any) int {
 	return len(raw)
 }
 
+// openClawMCPRemoval is one write that makes the entry smaller.
+type openClawMCPRemoval struct {
+	left    openClawMCPBinding
+	command []string
+}
+
+// openClawMCPSmallerEnvironment returns the writes that take the environment
+// from entry: all of it, or only its longest value.
+func openClawMCPSmallerEnvironment(entry openClawMCPBinding) []openClawMCPRemoval {
+	if len(entry.Env) == 0 {
+		return nil
+	}
+	without := entry
+	without.Env = nil
+	removals := []openClawMCPRemoval{{without, []string{"config", "unset", "mcp.servers.witself.env"}}}
+	if len(entry.Env) > 1 {
+		longest := ""
+		for key, value := range entry.Env {
+			if size, most := len(key)+len(value), len(longest)+len(entry.Env[longest]); size > most || size == most && key < longest {
+				longest = key
+			}
+		}
+		without.Env = cloneOpenClawEnvironment(entry.Env)
+		delete(without.Env, longest)
+		removals = append(removals, openClawMCPRemoval{without, []string{"config", "unset", "mcp.servers.witself.env." + longest}})
+	}
+	return removals
+}
+
+// openClawMCPSmallerArguments returns the writes that take the arguments from
+// entry: all of them, or only the second half. The list itself stays, because an
+// entry without one is not of Witself's form.
+func openClawMCPSmallerArguments(entry openClawMCPBinding) []openClawMCPRemoval {
+	var removals []openClawMCPRemoval
+	for _, count := range slices.Compact([]int{0, len(entry.Args) / 2}) {
+		if count < len(entry.Args) {
+			less := entry
+			less.Args = append([]string{}, entry.Args[:count]...)
+			raw, _ := json.Marshal(less.Args)
+			removals = append(removals, openClawMCPRemoval{less, []string{"config", "set", "mcp.servers.witself.args", string(raw), "--strict-json"}})
+		}
+	}
+	return removals
+}
+
 // openClawMCPRemainders returns what an interrupted removeOpenClawMCP can leave
 // of complete. Only the recovery of an interrupted transaction accepts them.
 func openClawMCPRemainders(complete openClawMCPBinding) []openClawMCPBinding {
-	withoutEnvironment, withoutArguments := complete, complete
-	withoutEnvironment.Env = nil
-	withoutArguments.Args = []string{}
-	withoutBoth := withoutArguments
-	withoutBoth.Env = nil
-	return []openClawMCPBinding{withoutEnvironment, withoutArguments, withoutBoth}
+	remainders := []openClawMCPBinding{complete}
+	for index := 0; index < len(remainders); index++ {
+		for _, removal := range append(openClawMCPSmallerEnvironment(remainders[index]), openClawMCPSmallerArguments(remainders[index])...) {
+			if !containsOpenClawMCPBinding(remainders, removal.left) {
+				remainders = append(remainders, removal.left)
+			}
+		}
+	}
+	return remainders[1:]
 }
 
 func runOpenClawMutationCommand(

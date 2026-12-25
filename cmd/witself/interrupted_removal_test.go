@@ -153,6 +153,46 @@ func TestOpenClawEntryEditedDuringItsRemovalIsKept(t *testing.T) {
 	}
 }
 
+// Between the writes Witself compares only what the list shows of the command,
+// the arguments and the environment. The documentation must not promise more.
+func TestOpenClawRemovalNoticesOnlyWhatItsDocsSay(t *testing.T) {
+	docs, err := os.ReadFile(commandSurfaceDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const limit = "An added field, another timeout or another hidden value is not noticed between these writes and goes with the entry."
+	if !strings.Contains(strings.Join(strings.Fields(string(docs)), " "), limit) {
+		t.Fatalf("%s lacks %q", commandSurfaceDoc, limit)
+	}
+	const otherHome = `{"env":{"WITSELF_HOME":"/of/the/user"}}`
+	for _, test := range []struct {
+		name, version, edit string
+		noticed             bool
+	}{
+		{"command", "2026.12.20", `{"command":"/of/the/user"}`, true},
+		{"arguments", "2026.12.20", `{"args":["/of/the/user"]}`, true},
+		{"visible value", "2026.9.5", otherHome, true},
+		{"hidden value", "2026.12.20", otherHome, false},
+		{"timeout", "2026.12.20", `{"connectionTimeoutMs":90000}`, false},
+		{"added field", "2026.12.20", `{"toolFilter":{"include":["/of/the/user"]}}`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := setupHalfConnected(t, transcriptcapture.RuntimeOpenClaw, test.version)
+			t.Setenv(fakeProviderConfigBytesEnv, "493")
+			if code := fixture.install(); code != 0 {
+				t.Fatalf("install code = %d", code)
+			}
+			t.Setenv(fakeProviderEditedEnv, "refusal:"+test.edit)
+			code, output := captureCommandError(t, fixture.uninstall)
+			servers := fixture.files(t)[fixture.configPath]
+			if noticed := code == 1 && strings.Contains(output, "changed during its removal"); noticed != test.noticed || !noticed && code != 0 ||
+				bytes.Contains(servers, []byte("witself")) != noticed || bytes.Contains(servers, []byte("/of/the/user")) != noticed {
+				t.Fatalf("uninstall code = %d: %s; servers = %s", code, output, servers)
+			}
+		})
+	}
+}
+
 // Only OpenClaw's refusal of a big change makes Witself remove the entry in
 // parts.
 func TestOpenClawEntryStaysWholeAfterAnotherFailure(t *testing.T) {
@@ -199,6 +239,101 @@ func TestOpenClawEntryWithLongNamesIsRemovedFromASmallConfig(t *testing.T) {
 		if state := fixture.provider.readRawState(t); len(state) != 0 {
 			t.Fatalf("servers = %v", state)
 		}
+	}
+}
+
+// With long paths and long names together the smallest config cannot lose a whole
+// part of the entry in one write. Every state between the writes can be finished.
+func TestOpenClawEntryWithLongPathsAndNamesIsRemovedFromASmallConfig(t *testing.T) {
+	fixture, _ := setupPortableOpenClaw(t, "2026.12.20")
+	t.Setenv(fakeProviderConfigBytesEnv, "153")
+	for _, test := range []struct{ home, name int }{{55, 40}, {15, 128}, {85, 64}, {250, 12}, {250, 64}} {
+		home, name := "/"+strings.Repeat("h", test.home-1), strings.Repeat("n", test.name)
+		complete := openClawMCPBinding{
+			Command: "/usr/local/bin/witself", ConnectTimeout: 60,
+			Args: []string{"mcp", "serve", "--runtime", "openclaw", "--account", "default", "--realm", "default", "--agent", name, "--location", name},
+			Env: map[string]string{
+				"OPENCLAW_CONFIG_PATH": home + "/.openclaw/openclaw.json", "OPENCLAW_STATE_DIR": home + "/.openclaw",
+				"WITSELF_HOME": home + "/.witself",
+			},
+		}
+		forms := append([]openClawMCPBinding{complete}, openClawMCPRemainders(complete)...)
+		starts := forms[:1]
+		if test.home == 85 {
+			starts = forms
+		}
+		for _, start := range starts {
+			fixture.provider.writeRawState(t, map[string]any{"witself": map[string]any{
+				"command": start.Command, "args": start.Args, "env": start.Env, "connectionTimeoutMs": 60000,
+			}})
+			if touched, err := unregisterOpenClawMCPForms(fixture.provider.Path, complete.Env, forms, nil); err != nil || !touched {
+				t.Fatalf("remove %d arguments and %d values with home %d and names %d = %t, %v", len(start.Args), len(start.Env), test.home, test.name, touched, err)
+			}
+			if state := fixture.provider.readRawState(t); len(state) != 0 {
+				t.Fatalf("servers = %v", state)
+			}
+		}
+		// Only what a removal leaves counts as its remainder.
+		edited := complete
+		edited.Args = complete.Args[:10]
+		if containsOpenClawMCPBinding(forms, edited) {
+			t.Fatal("an entry without its location counts as a remainder")
+		}
+	}
+}
+
+// When OpenClaw refuses every write, each message names the editor, and removing
+// the entry there lets the next uninstall finish.
+func TestOpenClawEntryThatCannotShrinkNamesTheEditor(t *testing.T) {
+	fixture := setupHalfConnected(t, transcriptcapture.RuntimeOpenClaw, "2026.12.20")
+	before := fixture.files(t)
+	if code := fixture.install(); code != 0 {
+		t.Fatalf("install code = %d", code)
+	}
+	cfg, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(fakeProviderConfigBytesEnv, "refuse")
+	assertAdvice := func(run func() int) {
+		t.Helper()
+		if code, output := captureCommandError(t, run); code != 1 || !strings.Contains(output, openClawEditorAdvice) {
+			t.Fatalf("code = %d: %s", code, output)
+		}
+	}
+	assertAdvice(fixture.uninstall)
+	// Nothing changed, so that uninstall ended. An interrupted one says the same.
+	if _, err := beginOpenClawTransaction(openClawTransactionUninstall, &cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertAdvice(fixture.uninstall)
+	assertAdvice(fixture.install)
+	fixture.editServers(t, func(servers map[string]any) { delete(servers, "witself") })
+	if code := fixture.uninstall(); code != 0 {
+		t.Fatalf("uninstall code after the advice = %d", code)
+	}
+	fixture.assertFiles(t, before)
+}
+
+// The command stays until the last write. When it alone is longer than the rest
+// of the config, that write is refused, and the message names the editor.
+func TestOpenClawEntryWithAVeryLongCommandNamesTheEditor(t *testing.T) {
+	fixture, _ := setupPortableOpenClaw(t, "2026.12.20")
+	t.Setenv(fakeProviderConfigBytesEnv, "153")
+	binding := openClawMCPBinding{
+		Command: "/" + strings.Repeat("c", 600), ConnectTimeout: 60, Args: []string{"mcp", "serve"},
+		Env: map[string]string{"WITSELF_HOME": "/home/customer/.witself"},
+	}
+	fixture.provider.writeRawState(t, map[string]any{"witself": map[string]any{
+		"command": binding.Command, "args": binding.Args, "env": binding.Env, "connectionTimeoutMs": 60000,
+	}})
+	if _, err := unregisterOpenClawMCPWithSnapshot(fixture.provider.Path, &binding, nil); err == nil || !strings.Contains(err.Error(), openClawEditorAdvice) {
+		t.Fatalf("error = %v", err)
+	}
+	left := binding
+	left.Args, left.Env = []string{}, nil
+	if stored := fixture.provider.readRawState(t)["witself"]; !openClawMCPDefinitionShows(stored, left) {
+		t.Fatalf("entry = %s", stored)
 	}
 }
 
@@ -331,6 +466,104 @@ func TestInterruptedReconnectionCanBeRemoved(t *testing.T) {
 			if err := os.Remove(fixture.journalPath); err != nil {
 				t.Fatal(err)
 			}
+		}
+	})
+}
+
+// Uninstall removed the record of a failed reconnection and was then stopped
+// before it cleared the journal. Connecting names the command that clears it.
+func TestRemovalOfAFailedReconnectionStoppedLateHasAWayOut(t *testing.T) {
+	forEachHalfConnected(t, func(t *testing.T, fixture halfConnectedFixture) {
+		before := fixture.files(t)
+		if code := fixture.install(); code != 0 {
+			t.Fatalf("install code = %d", code)
+		}
+		t.Setenv(fakeProviderAddedFieldsEnv, `{"laterField":true}`)
+		if code := fixture.reconnect(t); code != 1 {
+			t.Fatalf("reconnect code = %d", code)
+		}
+		t.Setenv(fakeProviderAddedFieldsEnv, "")
+		journal := fixture.files(t)[fixture.journalPath]
+		if journal == nil {
+			t.Fatal("the failed reconnection left no journal")
+		}
+		if code := fixture.uninstall(); code != 0 {
+			t.Fatalf("uninstall code = %d", code)
+		}
+		if err := os.WriteFile(fixture.journalPath, journal, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		advice, home := "run `witself uninstall "+fixture.runtime+"` and try again", os.Getenv("WITSELF_HOME")
+		if code, output := captureCommandError(t, fixture.install); code != 1 || !strings.Contains(output, advice) {
+			t.Fatalf("install code = %d: %s", code, output)
+		}
+		// With another WITSELF_HOME the record only seems to be gone, so the
+		// message names the folder and not that command.
+		t.Setenv("WITSELF_HOME", filepath.Join(t.TempDir(), "other"))
+		if code, output := captureCommandError(t, fixture.install); code != 1 || strings.Contains(output, advice) || !strings.Contains(output, "set WITSELF_HOME to "+home) {
+			t.Fatalf("install code with another WITSELF_HOME = %d: %s", code, output)
+		}
+		t.Setenv("WITSELF_HOME", home)
+		if code := fixture.uninstall(); code != 0 {
+			t.Fatalf("uninstall code after the advice = %d", code)
+		}
+		fixture.assertFiles(t, before)
+		if code := fixture.install(); code != 0 {
+			t.Fatalf("install code after the advice = %d", code)
+		}
+	})
+}
+
+// The journal is in the tool's folder, Witself's record in WITSELF_HOME. With
+// another WITSELF_HOME nothing may be finished: the record would stay, or a
+// second one would be written, while Witself reports that all is done.
+func TestInterruptedChangeNeedsItsWitselfHome(t *testing.T) {
+	forEachHalfConnected(t, func(t *testing.T, fixture halfConnectedFixture) {
+		before := fixture.files(t)
+		first := os.Getenv("WITSELF_HOME")
+		for _, kind := range []string{"first connection", "reconnection", "removal"} {
+			if code := fixture.install(); code != 0 {
+				t.Fatalf("install code = %d", code)
+			}
+			record, err := transcriptcapture.LoadConfig(fixture.runtime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			operation, previous, desired := "install", &record, &record
+			switch kind {
+			case "first connection":
+				previous = nil
+			case "removal":
+				operation, desired = "uninstall", nil
+			}
+			if fixture.runtime == transcriptcapture.RuntimeCopilot {
+				_, err = beginCopilotTransaction(operation, previous, desired)
+			} else {
+				_, err = beginOpenClawTransaction(operation, previous, desired)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			left := fixture.files(t)
+			for command, run := range map[string]func() int{"uninstall": fixture.uninstall, "install": fixture.install} {
+				t.Setenv("WITSELF_HOME", filepath.Join(t.TempDir(), "other"))
+				code, output := captureCommandError(t, run)
+				if code != 1 || !strings.Contains(output, "set WITSELF_HOME to "+first+" and try again") {
+					t.Fatalf("%s after an interrupted %s with another WITSELF_HOME: code = %d: %s", command, kind, code, output)
+				}
+				assertIntegrationConfigAbsent(t, fixture.runtime)
+				t.Setenv("WITSELF_HOME", first)
+				fixture.assertFiles(t, left)
+			}
+			// Another spelling of the same folder is accepted.
+			if link := filepath.Join(t.TempDir(), "link"); os.Symlink(first, link) == nil {
+				t.Setenv("WITSELF_HOME", link)
+			}
+			if code := fixture.uninstall(); code != 0 {
+				t.Fatalf("uninstall code after an interrupted %s = %d", kind, code)
+			}
+			t.Setenv("WITSELF_HOME", first)
+			fixture.assertFiles(t, before)
 		}
 	})
 }

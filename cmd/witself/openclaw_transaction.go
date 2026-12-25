@@ -416,6 +416,9 @@ func recoverOpenClawTransactionForUninstall(configRoot string) error {
 	if err != nil || journal.Operation != openClawTransactionInstall {
 		return recoverOpenClawTransaction(configRoot)
 	}
+	if err := requireTransactionWitselfHome(journal.Previous, journal.Desired); err != nil {
+		return err
+	}
 	if err := preflightRuntimeMemoryRoutingRemovalAt(transcriptcapture.RuntimeOpenClaw, journal.Desired.RuntimeWorkspace); err != nil {
 		return err
 	}
@@ -460,6 +463,9 @@ func recoverOpenClawTransaction(configRoot string) error {
 	if err != nil {
 		return err
 	}
+	if err := requireTransactionWitselfHome(journal.Previous, journal.Desired); err != nil {
+		return err
+	}
 	switch journal.Operation {
 	case openClawTransactionInstall:
 		if err := recoverOpenClawInstallTransaction(journal); err != nil {
@@ -487,7 +493,7 @@ func recoverOpenClawInstallTransaction(journal openClawTransactionJournal) error
 		return errors.New("OpenClaw integration config changed during the interrupted install transaction")
 	}
 	if errors.Is(configErr, os.ErrNotExist) && journal.Previous != nil {
-		return errors.New("prior OpenClaw integration config disappeared during the interrupted install transaction")
+		return errors.New("prior OpenClaw integration config disappeared during the interrupted install transaction; run `witself uninstall openclaw` and try again")
 	}
 	if _, err := installRuntimeMemoryRoutingInstructionsAt(transcriptcapture.RuntimeOpenClaw, desired.RuntimeWorkspace); err != nil {
 		return err

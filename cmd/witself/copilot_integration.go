@@ -1169,17 +1169,14 @@ func runCopilotCLICommand(runtimeCLI, configRoot string, timeout time.Duration, 
 		return nil, fmt.Errorf("GitHub Copilot CLI timed out after %s: %w", timeout, ctx.Err())
 	}
 	if err != nil {
-		// Copilot explains a failure on stderr. Its stdout can hold the list with
-		// the environment values of the user's other servers.
+		// Copilot explains a failure on stderr. Its stdout is never shown: it can
+		// hold the list with the tokens of the user's other servers, also when
+		// Copilot itself succeeded but a process it started kept the output open.
 		reason, _ := warnings.snapshot()
-		message := strings.TrimSpace(string(reason))
-		if message == "" {
-			message = strings.TrimSpace(string(raw))
+		if message := strings.TrimSpace(string(reason)); message != "" {
+			return nil, errors.New(message)
 		}
-		if message == "" {
-			message = err.Error()
-		}
-		return nil, errors.New(message)
+		return nil, fmt.Errorf("GitHub Copilot gave no reason: %w", err)
 	}
 	return raw, nil
 }

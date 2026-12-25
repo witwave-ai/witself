@@ -421,9 +421,17 @@ func verifyGrokNativeMCPBinding(runtimeCLI string, serveArgs []string) (bool, er
 }
 
 func runGrokJSONCLI(runtimeCLI string, timeout time.Duration, args ...string) ([]byte, error) {
+	return runGrokJSONCLIWithEnvironment(runtimeCLI, nil, timeout, args...)
+}
+
+// runGrokJSONCLIWithEnvironment returns only standard output, and never shows it
+// in an error: it can hold the tokens of the user's other servers. Without an
+// environment Grok inherits the one of Witself.
+func runGrokJSONCLIWithEnvironment(runtimeCLI string, environment []string, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, runtimeCLI, args...)
+	cmd.Env = environment
 	cleanup, err := isolateProviderCLIWorkingDirectory(cmd, "Grok")
 	if err != nil {
 		return nil, err
