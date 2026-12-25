@@ -648,9 +648,35 @@ file fsync, rename and directory sync; concurrent or interrupted fences refuse
 without guessed stale-lock takeover. Package success is never written as cell
 success. The lifecycle progression is `staged` → `activating` intent →
 `activated` → `superseded` → `retired`, with `faulted` reached only from
-`activating`. The next operation reconciles an interrupted activation by
-re-verifying the generation and completing or faulting it. A previous active
-generation is superseded and retained, never automatically retired.
+`activating`, by a discard. A previous active generation is superseded and
+retained, never automatically retired.
+
+An interrupted activation stays `activating`. The next staging, activation,
+inspection or retirement settles it before its own work: it verifies the pending
+generation again and completes the activation if the generation passes. If not,
+the journal stays as it is and the operation ends. Its answer names the way out,
+not what the verification found:
+
+| Answer | Case | Way out |
+|---|---|---|
+| `activation_pending_retry` | The activation would replace another generation, and the cause can pass: a file that could not be read, an untrusted clock, a release outside its validity period or a declared package path that covers the payload. | Repeat the operation. If it keeps failing, discard the activation. |
+| `activation_pending_discard` | The activation would replace another generation, and the cause is any other, such as a changed file. | Discard the activation. |
+| `activation_pending_reinstall` | The activation is the first one, whatever the cause. | Remove the installation and install again. |
+
+Staging and retirement therefore also refuse while the activation of a
+generation that they do not concern stays pending. They check the declared
+package paths themselves first, and then answer `ownership_overlap`. A row that
+is bound to an update, or whose claim does not name the activated generation and
+its activation revision, is not verified and answers
+`handoff_transition_invalid`. Staging settles before it saves the trust of the
+new release, so a staging that is refused here changes neither the trust nor the
+journal and adds no generation. A staging that completes a pending activation
+and then fails for a reason of its own leaves that activation completed.
+
+The verification also reads what the generations share, such as the package
+receipt. If the start or a staging still refuses after a discard, the damage was
+not in the discarded generation, and the installation must be removed and
+installed again. The leftovers described below stop only a staging.
 
 `DiscardPendingActivation` gives up a pending activation on request; nothing
 calls it automatically. The caller names the pending generation and the exact

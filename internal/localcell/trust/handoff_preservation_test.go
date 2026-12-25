@@ -159,12 +159,12 @@ func TestHandoffPreservation(t *testing.T) {
 		}
 	})
 
-	t.Run("anchor_through_return_to_staged", func(t *testing.T) {
+	t.Run("anchor_through_transient_error", func(t *testing.T) {
 		// Stage A, record activating intent on A, then cause a transient
 		// check error during reconcile (a channel receipt whose owned path
-		// overlaps the installation's payload lifecycle). The row returns
-		// to staged with its anchor preserved (reconcileHandoff D.7(d)
-		// transient branch).
+		// overlaps the installation's payload lifecycle). The row stays as
+		// it is, its anchor included (M567 C.2). A discard's fault keeps the
+		// anchor too (TestDiscardPendingActivation, changes_one_state).
 		f := payloadInput(t)
 		g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
 		if err != nil {
@@ -175,7 +175,7 @@ func TestHandoffPreservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("intent journal read failed: %s", reasonOf(err))
 		}
-		anchor := j.Generations[g.Name].StagingAnchor
+		want := j.Generations[g.Name]
 		receipt := ChannelReceipt{
 			Channel:            "shell",
 			OwnedPaths:         []string{filepath.Join(f.root, "payload", g.Name)},
@@ -186,27 +186,24 @@ func TestHandoffPreservation(t *testing.T) {
 		if WriteChannelReceipt(t.Context(), f.root, receipt) != nil {
 			t.Fatal("fixture channel receipt write failed")
 		}
-		if _, err := InspectHandoff(t.Context(), f.root); err != nil {
+		if _, err := InspectHandoff(t.Context(), f.root); err != ReasonActivationPendingReinstall {
 			t.Fatalf("inspect after transient error: %s", reasonOf(err))
 		}
 		j, err = loadHandoff(f.root)
 		if err != nil {
-			t.Fatalf("recovered journal read failed: %s", reasonOf(err))
+			t.Fatalf("pending journal read failed: %s", reasonOf(err))
 		}
 		r := j.Generations[g.Name]
-		if r.State != "staged" {
-			t.Fatalf("row did not return to staged (state=%s)", r.State)
+		if r.State != "activating" {
+			t.Fatalf("row did not stay pending (state=%s)", r.State)
 		}
-		if r.StagingAnchor != anchor {
-			t.Fatal("return to staged changed the staging anchor")
-		}
+		requireRowEqual(t, "transient error", r, want)
 	})
 
-	t.Run("anchor_through_check_error_fault", func(t *testing.T) {
+	t.Run("anchor_through_check_error", func(t *testing.T) {
 		// Stage A, record activating intent on A, tamper A's host
-		// executable to change its digest, inspect: the non-transient
-		// check error faults the row with the anchor preserved
-		// (reconcileHandoff D.7(d) default branch).
+		// executable to change its digest, inspect: a check error that
+		// stays keeps the row as it is too (M567 C.2).
 		f := payloadInput(t)
 		g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
 		if err != nil {
@@ -217,25 +214,23 @@ func TestHandoffPreservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("intent journal read failed: %s", reasonOf(err))
 		}
-		anchor := j.Generations[g.Name].StagingAnchor
+		want := j.Generations[g.Name]
 		host := filepath.Join(f.root, "payload", g.Name, filepath.FromSlash(g.Host))
 		if os.WriteFile(host, []byte("evil"), 0755) != nil {
 			t.Fatal("fixture host tamper failed")
 		}
-		if _, err := InspectHandoff(t.Context(), f.root); err != nil {
+		if _, err := InspectHandoff(t.Context(), f.root); err != ReasonActivationPendingReinstall {
 			t.Fatalf("inspect after tamper: %s", reasonOf(err))
 		}
 		j, err = loadHandoff(f.root)
 		if err != nil {
-			t.Fatalf("faulted journal read failed: %s", reasonOf(err))
+			t.Fatalf("pending journal read failed: %s", reasonOf(err))
 		}
 		r := j.Generations[g.Name]
-		if r.State != "faulted" {
-			t.Fatalf("row did not fault (state=%s)", r.State)
+		if r.State != "activating" {
+			t.Fatalf("row did not stay pending (state=%s)", r.State)
 		}
-		if r.StagingAnchor != anchor {
-			t.Fatal("fault changed the staging anchor")
-		}
+		requireRowEqual(t, "check error", r, want)
 	})
 
 	t.Run("anchor_through_retirement", func(t *testing.T) {

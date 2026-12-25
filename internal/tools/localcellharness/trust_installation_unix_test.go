@@ -178,6 +178,11 @@ func TestPayloadHarnessDiscard(t *testing.T) {
 		t.Fatal("cannot remove the pending generation")
 	}
 
+	// Every other action points to the discard and leaves the row pending.
+	if output, err := trustHarnessRun(t, clock, trustHarnessArgs("payload", "inspect", root, directory, key)); err != trust.ReasonActivationPendingDiscard || output != "" {
+		t.Logf("trust cause=%s", harnessTrustDiagnostic(err))
+		t.Fatal("inspection did not point to the discard")
+	}
 	if output, err := discard("1"); err != trust.ReasonHandoffTransition || output != "" {
 		t.Fatal("consent to another activation discarded this one")
 	}

@@ -218,9 +218,6 @@ func stageAcceptedGeneration(ctx context.Context, s *writerSession, g Generation
 	if err := checkPayloadOwnership(root); err != nil {
 		return err
 	}
-	if err := persistGenerationTrust(ctx, s, g); err != nil {
-		return err
-	}
 	// Preserve the cancellation point at entry to the journal work.
 	if ctx.Err() != nil {
 		return ReasonStateIO
@@ -229,7 +226,13 @@ func stageAcceptedGeneration(ctx context.Context, s *writerSession, g Generation
 	if err != nil {
 		return err
 	}
+	// A pending activation is settled before this staging advances the trust. It
+	// is judged against the state that every earlier command would have judged it
+	// against, and a staging refused for it has advanced nothing.
 	if err := reconcileHandoff(ctx, s, &journal, clock); err != nil {
+		return err
+	}
+	if err := persistGenerationTrust(ctx, s, g); err != nil {
 		return err
 	}
 	if _, exists := journal.Generations[g.Name]; exists {

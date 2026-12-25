@@ -53,7 +53,7 @@ func TestActivationObservationFailures(t *testing.T) {
 	}
 	t.Run("host-limits", func(t *testing.T) { sweepActivationLimits(t, true) })
 	t.Run("one-shot", func(t *testing.T) {
-		op := newWriterOperation(t, "reconcile")
+		op := newPendingPair(t)
 		root, name, clock := op.input.root, op.generation.Name, op.input.clock
 		pass := observeActivationCall
 		defer func() { observeActivationCall = pass }()
@@ -67,7 +67,7 @@ func TestActivationObservationFailures(t *testing.T) {
 		p, r, err := Activate(t.Context(), root, name, clock)
 		j, loadErr := loadHandoff(root)
 		requireInstallationPublishFixture(t, loadErr)
-		if err != ReasonStateIO || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, name, "staged") {
+		if err != ReasonActivationPendingRetry || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, name, "activating") {
 			t.Fatal("one failed read allowed handoff in the same call")
 		}
 		if _, _, err := Activate(t.Context(), root, name, clock); err != nil {
@@ -90,7 +90,7 @@ func TestActivationObservationFailures(t *testing.T) {
 }
 
 func checkObservationFailure(t *testing.T, site observationSite) {
-	op := newWriterOperation(t, "reconcile")
+	op := newPendingPair(t)
 	root, name, clock := op.input.root, op.generation.Name, op.input.clock
 	if site.launch == "" {
 		requireInstallationPublishFixture(t, WriteChannelReceipt(t.Context(), root, channelTestReceipt(channelTestRoot(t), "shell")))
@@ -121,19 +121,29 @@ func checkObservationFailure(t *testing.T, site observationSite) {
 	}
 	pass := observeActivationCall
 	defer func() { observeActivationCall = pass }()
-	observeActivationCall = fail
-	p, r, err := Activate(t.Context(), root, name, clock)
-	observeActivationCall = pass
+	// The settlement names only the way out, so the check is asked for its own
+	// reason first.
 	want := ReasonStateIO
 	if site.launch == ExtractEntryType {
 		want = ExtractFilesystem
 	}
+	observeActivationCall = fail
+	err := withWriterSession(t.Context(), root, func(s *writerSession) error {
+		_, _, err := checkActivation(t.Context(), s, name, clock, false)
+		return err
+	})
+	if hits == 0 || err != want {
+		t.Fatalf("%s: %d failures, the check gave %s, want %s", site.name, hits, reasonOf(err), want)
+	}
+	hits = 0
+	p, r, err := Activate(t.Context(), root, name, clock)
+	observeActivationCall = pass
 	j, loadErr := loadHandoff(root)
 	requireInstallationPublishFixture(t, loadErr)
-	if hits == 0 || err != want || !funnelHandoffAt(j, name, "staged") || !reflect.DeepEqual(p, ServicePayload{}) || !reflect.DeepEqual(r, ActivationReceipt{}) {
-		t.Fatalf("%s: %d failures, got %s and %s, want %s and staged without receipt", site.name, hits, reasonOf(err), j.Generations[name].State, want)
+	if hits == 0 || err != ReasonActivationPendingRetry || !funnelHandoffAt(j, name, "activating") || !reflect.DeepEqual(p, ServicePayload{}) || !reflect.DeepEqual(r, ActivationReceipt{}) {
+		t.Fatalf("%s: %d failures, got %s and %s, want a retry and activating without receipt", site.name, hits, reasonOf(err), j.Generations[name].State)
 	}
-	t.Logf("%s: %d failures, staged", site.name, hits)
+	t.Logf("%s: %d failures, still pending", site.name, hits)
 	p, r, err = Activate(t.Context(), root, name, clock)
 	if err != nil || p.Generation != name || r.Generation != name || VerifyPayloadIdentity(p, r) != nil {
 		t.Fatal("normal retry failed")
@@ -153,7 +163,7 @@ func checkObservationFailure(t *testing.T, site observationSite) {
 // each read in turn, so that one of them is the read of a file inside it.
 func checkObservationLink(t *testing.T, at string) {
 	for read := 1; ; read++ {
-		op := newWriterOperation(t, "reconcile")
+		op := newPendingPair(t)
 		root, g := op.input.root, op.generation
 		parent := filepath.Dir(filepath.Join(root, "payload", g.Name, g.Host))
 		pass, hits := observeActivationCall, 0
@@ -181,7 +191,7 @@ func checkObservationLink(t *testing.T, at string) {
 		if j.Generations[g.Name].State == "activated" && err != nil && p.Host == "" {
 			continue // refused at the last look, after the activation was recorded
 		}
-		if err != ReasonHandoffTransition || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, g.Name, "faulted") {
+		if err != ReasonActivationPendingDiscard || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, g.Name, "activating") {
 			t.Fatalf("exchange at read %d gave %s and %s", read, reasonOf(err), j.Generations[g.Name].State)
 		}
 	}
@@ -190,7 +200,7 @@ func checkObservationLink(t *testing.T, at string) {
 // Another file in place of a checked one is damage even with the same bytes,
 // and so is a directory. No call fails when it happens.
 func checkObservationReplaced(t *testing.T, at string) {
-	op := newWriterOperation(t, "reconcile")
+	op := newPendingPair(t)
 	root, g := op.input.root, op.generation
 	container := filepath.Join(root, "payload", g.Name)
 	pass := observeActivationCall
@@ -234,7 +244,7 @@ func checkObservationReplaced(t *testing.T, at string) {
 	p, r, err := Activate(t.Context(), root, g.Name, op.input.clock)
 	j, loadErr := loadHandoff(root)
 	requireInstallationPublishFixture(t, loadErr)
-	if err != ReasonHandoffTransition || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, g.Name, "faulted") {
+	if err != ReasonActivationPendingDiscard || p.Host != "" || r.Version != 0 || !funnelHandoffAt(j, g.Name, "activating") {
 		t.Fatalf("replacement gave %s and %s", reasonOf(err), j.Generations[g.Name].State)
 	}
 }

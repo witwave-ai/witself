@@ -42,8 +42,8 @@ func TestWriterSessionRegressed(t *testing.T) {
 		writeTrustState(t, f.root, a.Trust)
 		requireWritersRefused(t.Context(), t, payloadNext(t, f, 3), f.root, f.root, ReasonInstallationRegressed)
 	})
-	// Without the admission a settlement would fault this row, and a staging
-	// would take the caller's state whole.
+	// Without the admission a settlement would judge this row against the empty
+	// state, and a staging would take the caller's state whole.
 	t.Run("empty_state_beside_pending_row", func(t *testing.T) {
 		f, _, b := claimFixture(t)
 		funnelRecordActivatingIntent(t, f.root, b.Name)

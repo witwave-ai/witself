@@ -159,7 +159,6 @@ func activate(ctx context.Context, s *writerSession, generation string, clock Cl
 	if err != nil {
 		return ServicePayload{}, ActivationReceipt{}, err
 	}
-	recovering := j.Generations[generation].State == "activating"
 	if err = reconcileHandoff(ctx, s, &j, clock); err != nil {
 		return ServicePayload{}, ActivationReceipt{}, err
 	}
@@ -172,12 +171,6 @@ func activate(ctx context.Context, s *writerSession, generation string, clock Cl
 		return ServicePayload{}, ActivationReceipt{}, err
 	}
 	if r.State == "staged" {
-		// A failed recovery may have been transient even across the two
-		// checks above. Preserve a continuing refusal, but require a fresh
-		// call before recording another intent if the failure has cleared.
-		if recovering {
-			return ServicePayload{}, ActivationReceipt{}, ReasonStateIO
-		}
 		// Headroom: the two-save path needs the journal's revision to be at
 		// most 2^64-3 so neither save wraps. Refuse before the intent and
 		// write nothing.

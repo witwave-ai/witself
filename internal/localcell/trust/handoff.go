@@ -21,6 +21,13 @@ const (
 	ReasonProcessObservationUnavailable Reason = "process_observation_unavailable"
 	// ReasonNothingToDiscard means that the journal has no pending activation.
 	ReasonNothingToDiscard Reason = "nothing_to_discard"
+	// ReasonActivationPendingRetry means that the pending activation did not pass
+	// its check for a cause that can pass. The same command again completes it
+	// then. If that keeps failing, the activation can be discarded.
+	ReasonActivationPendingRetry Reason = "activation_pending_retry"
+	// ReasonActivationPendingDiscard means that the pending activation did not
+	// pass its check for a cause that stays. DiscardPendingActivation gives it up.
+	ReasonActivationPendingDiscard Reason = "activation_pending_discard"
 	// ReasonActivationPendingReinstall means that the pending activation would
 	// replace no generation. Without it nothing is left to run, so it is never
 	// discarded: the installation must be removed and installed again.
@@ -394,6 +401,14 @@ func handoffTransition(j *HandoffJournal, name, next string) error {
 	return nil
 }
 
+// reconcileHandoff settles a pending activation. It has two outcomes: the check
+// passes and the activation completes, or the row stays pending, nothing is
+// written to the journal and the caller ends with one of the three reasons that
+// name the way out. It never gives an activation up: only a discard does that.
+//
+// The check's own error is neither returned nor recorded. A lost installation
+// and a cancelled context keep their own reasons, because neither says anything
+// about the pending generation.
 func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, clock Clock) error {
 	for name, r := range j.Generations {
 		if r.State != "activating" {
@@ -440,26 +455,26 @@ func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, 
 		if ctx.Err() != nil {
 			return ReasonStateIO
 		}
-		switch err {
-		case nil:
-			completeActivation(j, name, receipt)
-		case ReasonStateIO, ExtractFilesystem, ReasonUnknownClock, ReasonNotYetValid, ReasonExpired, ReasonOwnershipOverlap:
-			// Only recovery may return an interrupted intent to staged. These
-			// conditions can pass, and leaving the intent pending would block
-			// later staging. Activation checks everything again before a new
-			// intent. The staging anchor is kept; everything else is zeroed.
-			j.Generations[name] = HandoffRecord{State: "staged", StagingAnchor: r.StagingAnchor}
-		default:
-			// A non-transient check error faults the row. The claim is kept as
-			// the predecessor; the staging anchor and (nil) binding are kept.
-			faulted := HandoffRecord{
-				State:         "faulted",
-				Predecessor:   r.Predecessor,
-				UpdateBinding: r.UpdateBinding,
-				StagingAnchor: r.StagingAnchor,
+		if err != nil {
+			// The check reads by path, so it can meet another installation, or
+			// none, and answer for that. Then no way out is named.
+			if lost := s.revalidate(context.WithoutCancel(ctx)); lost != nil {
+				return lost
 			}
-			j.Generations[name] = faulted
+			// The empty pair is a first activation. There is nothing to fall
+			// back to, and no command resumes an interrupted installation, so
+			// the way out is the same whatever the error.
+			if empty {
+				return ReasonActivationPendingReinstall
+			}
+			switch err {
+			case ReasonStateIO, ExtractFilesystem, ReasonUnknownClock, ReasonNotYetValid, ReasonExpired, ReasonOwnershipOverlap:
+				return ReasonActivationPendingRetry
+			default:
+				return ReasonActivationPendingDiscard
+			}
 		}
+		completeActivation(j, name, receipt)
 		if err := saveHandoff(ctx, s, j); err != nil {
 			return err
 		}
@@ -467,7 +482,8 @@ func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, 
 	return nil
 }
 
-// InspectHandoff reconciles interrupted activation intents before observing state.
+// InspectHandoff settles a pending activation before observing state. Beside the
+// reason of one that stays pending it still returns the journal.
 func InspectHandoff(ctx context.Context, root string) (HandoffJournal, error) {
 	var j HandoffJournal
 	err := withWriterSession(ctx, root, func(s *writerSession) error {
@@ -550,6 +566,7 @@ func discardPendingActivation(ctx context.Context, s *writerSession, generation 
 
 // Retire removes only an unreferenced superseded generation. Unknown process
 // visibility refuses retirement; it never claims that a failed probe found none.
+// Another generation's activation that stays pending refuses it too.
 func Retire(ctx context.Context, root, generation string) error {
 	return withWriterSession(ctx, root, func(s *writerSession) error {
 		if err := checkPayloadOwnership(s.root); err != nil {
