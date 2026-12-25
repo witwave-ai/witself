@@ -791,6 +791,23 @@ func TestInstallationEntryResult(t *testing.T) {
 			requireEntry(t, root, text)
 		})
 	}
+	// The rows above call that function themselves. This one reads that Republish
+	// ends with it too, and does not hand out the step's own result.
+	t.Run("T9/source", func(t *testing.T) {
+		var returns []string
+		ast.Inspect(entrySourceFunc(entrySourceFiles(t)["entry_unix.go"], "Republish").Body, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.FuncLit:
+				return false // the session's body
+			case *ast.ReturnStmt:
+				returns = append(returns, handoffGuardSyntax(node))
+			}
+			return true
+		})
+		if want := []string{"return result, ReasonStateIO", "return republishOutcome(result, err), err"}; !slices.Equal(returns, want) {
+			t.Fatalf("Republish returns %q, want %q", returns, want)
+		}
+	})
 	t.Run("T9/leaf", func(t *testing.T) {
 		blocked := RepublishResult{Leaf: entryTestLeafEntry}
 		require(t, republishOutcome(blocked, ReasonEntryInvalid), nil, blocked, nil)

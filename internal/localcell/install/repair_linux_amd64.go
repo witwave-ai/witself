@@ -61,10 +61,7 @@ func Repair(ctx context.Context, root string) RepairResult {
 	var noDescriptor bool
 	if republish {
 		republished, refused = trust.Republish(ctx, root, id)
-		if republished.Written {
-			exists, err := removeHasDescriptor(root)
-			noDescriptor = err == nil && !exists
-		}
+		noDescriptor = republished.Written && repairEntryUndescribed(root)
 	}
 	entry, ended := repairEntryOutcome(republish, cause, republished, refused, ctx.Err() != nil)
 	entry.NoDescriptor = noDescriptor
@@ -119,6 +116,13 @@ func repairEntryLook(root, name string, absent RepairEntryCause) (there bool, ca
 		return false, absent
 	}
 	return false, RepairCauseUnreadable
+}
+
+// repairEntryUndescribed says that the root has no service record. A look that
+// fails is no proof of that.
+func repairEntryUndescribed(root string) bool {
+	exists, err := removeHasDescriptor(root)
+	return err == nil && !exists
 }
 
 // repairBinaries maps the stop programs of the recorded generation. The caller

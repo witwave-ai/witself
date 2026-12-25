@@ -118,7 +118,12 @@ func localRepairAnswer(got install.RepairResult) (message string, known bool) {
 	}
 	switch got.Reason {
 	case install.RepairRepaired:
-		return "The fault is cleared. Nothing was started. " + written + localRepairNext(got), true
+		cleared := "The fault is cleared. Nothing was started. " + written
+		if got.Entry.Cause == install.RepairCauseReinstall {
+			// The way out is a removal, so no command that starts the cell is named.
+			return strings.TrimSpace(cleared), true
+		}
+		return cleared + localRepairNext(got), true
 	case install.RepairNone, install.RepairEntryBlocked, install.RepairReinstallRequired:
 		const last = "No fault was recorded when this command read the records last, and it did not clear one. "
 		switch {

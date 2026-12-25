@@ -165,9 +165,11 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 // host. It never starts or stops anything. A root whose fences are held
 // answers with the session's own ReasonInstallationBusy.
 //
-// The id is the installation the caller means. A root that by now holds another
-// one is refused with ReasonInstallationInvalid before anything else of it is
-// judged, so nothing is written to an installation the caller never saw.
+// The id is the installation the caller means. The session checks the root's
+// structure and takes its fences first. A root that by then holds another
+// installation is refused with ReasonInstallationInvalid before its journal, its
+// trust records or its entry are judged, so nothing is written to an
+// installation the caller never saw.
 //
 // The result says whether the entry was right or was written, whether a write
 // may have happened, and which name refused. An error alone does not say that

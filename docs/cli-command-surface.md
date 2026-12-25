@@ -7370,7 +7370,9 @@ enabled unit starts the service host at login; the host starts the cell only if
 
 Both commands request `running` themselves. The command reads only the record of
 the registration, not the service manager, so a recorded unit can still be
-disabled or gone. If that record cannot be read, the message names no command.
+disabled or gone. If that record cannot be read, the message names no command. If
+the installation has to be removed and installed again, the message says that
+instead of how to start the cell.
 
 **When a write was cut off.** Every answer that follows a change can report
 `record_write_finished`. It names that one step and does not say that a fault is
@@ -7394,11 +7396,13 @@ fault. If it cannot, the fault repair still runs, and its answer stands. Only
 every other answer the message says what the entry needs, unless the answer
 already says it:
 
-| The entry was not checked because | What to do |
+| The entry was not checked, or not replaced, because | What to do |
 |---|---|
 | A service host or other work is using the installation. A healthy cell that runs answers `none` with this sentence. | Run the command again when no service host is running. |
 | The cell is under maintenance. | Nothing. This command does not end maintenance. |
 | An installation or a removal of this cell did not finish. | Run `witself local status`. |
+| What stands at the name of the entry, or at `.witself-service-host.next`, is not a link of this user. | Remove the name that the message gives by hand, and then run the command again. |
+| An earlier build made the installation, or its trust records are older than the installation. | Remove the installation with `witself local remove`, and then install again. The removal deletes the database and every checkpoint below `recovery/`. |
 | A record or the installation could not be read. | Run `witself local status`. |
 | The command was cancelled. The message says this beside `none` only. | Run the command again. |
 

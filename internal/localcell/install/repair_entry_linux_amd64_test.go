@@ -64,10 +64,14 @@ func repairEntryAbsent(t *testing.T, root string, names ...string) {
 }
 
 // repairEntryRun repairs the cell and requires the whole result, and a tree that
-// differs in nothing but the named files. It fills in what every row shares.
+// differs in nothing but the named files. It fills in what the rows share: the
+// installation, and no registration unless the row names one.
 func repairEntryRun(ctx context.Context, t *testing.T, root string, want RepairResult, changed ...string) {
 	t.Helper()
-	want.InstallationID, want.Registration = removeID, RepairUnregistered
+	want.InstallationID = removeID
+	if want.Registration == "" {
+		want.Registration = RepairUnregistered
+	}
 	before := removeSnapshot(t, root)
 	if got := Repair(ctx, root); got != want {
 		t.Fatalf("result = %+v, want %+v", got, want)
@@ -512,6 +516,12 @@ func TestRepairEntry(t *testing.T) {
 				t.Fatalf("an absent %s gives %v and %q", name, there, got)
 			}
 		}
+		if repairEntryUndescribed(file) {
+			t.Fatal("a failed look at the service record proves that there is none")
+		}
+		if !repairEntryUndescribed(t.TempDir()) {
+			t.Fatal("an absent service record is not seen")
+		}
 	})
 
 	// A cancelled command.
@@ -552,27 +562,38 @@ func TestRepairEntry(t *testing.T) {
 			}
 		})
 	}
-	for _, fault := range []bool{false, true} {
-		name, next := "E29/a", healthy(RepairNone, right)
-		if fault {
-			name, next = "E29/b", faulted(RepairRepaired, right)
-		}
-		t.Run(name, func(t *testing.T) {
+	// ended is the answer of a command that is cancelled while it writes the
+	// entry. It carries what every other answer carries.
+	ended := func(entry RepairEntry) RepairResult {
+		return RepairResult{Reason: RepairNotStopped, MayHaveChanged: true, Entry: entry, EndedAtEntry: true}
+	}
+	recorded := func(result RepairResult) RepairResult {
+		result.Registration, result.Unit = RepairRegistered, removeUnit
+		return result
+	}
+	for _, row := range []struct {
+		name       string
+		prepare    func(*testing.T, string)
+		want, next RepairResult
+		changed    []string // by the next run
+	}{
+		{"a", func(*testing.T, string) {}, ended(written), healthy(RepairNone, right), nil},
+		{"b", func(t *testing.T, root string) { repairFault(t, root, "running", true) }, ended(written), faulted(RepairRepaired, right), repairEntryRecords},
+		{"c", func(t *testing.T, root string) { repairEntryGone(t, root, removeDescriptor) }, ended(undescribed), RepairResult{Reason: RepairNone, Entry: right}, nil},
+		{"d", repairRecorded, recorded(ended(written)), recorded(healthy(RepairNone, right)), nil},
+	} {
+		t.Run("E29/"+row.name, func(t *testing.T) {
 			root, text := repairEntryCell(t)
-			changed := []string{}
-			if fault {
-				repairFault(t, root, "running", true)
-				changed = repairEntryRecords
-			}
+			row.prepare(t, root)
 			repairEntryGone(t, root, repairEntryName)
 			ctx := &repairEntryContext{Context: t.Context(), found: func() bool {
 				_, err := os.Lstat(filepath.Join(root, repairEntryName))
 				return err == nil
 			}}
-			repairEntryRun(ctx, t, root, RepairResult{Reason: RepairNotStopped, MayHaveChanged: true, Entry: written, EndedAtEntry: true}, repairEntryName)
+			repairEntryRun(ctx, t, root, row.want, repairEntryName)
 			repairEntryIs(t, root, text)
 			repairEntryAbsent(t, root, repairEntryTemporary)
-			repairEntryRun(t.Context(), t, root, next, changed...)
+			repairEntryRun(t.Context(), t, root, row.next, row.changed...)
 		})
 	}
 
