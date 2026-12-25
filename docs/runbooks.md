@@ -114,7 +114,10 @@ still deploy the legal Worker and control plane from the same tag. See the
 ## Check account status
 
 New accounts stay **pending** until the owner clicks the emailed verification
-link. Run `witself account resend-verification` to send a fresh one. If the
+link. The time to do so begins with that first email, which names it; an account
+that is not verified by then is closed, and its owner can sign up again. Run
+`witself account resend-verification` to send a fresh link. It names the time
+that is left and does not extend it. If the
 server redirects the request, the CLI stops and shows only the destination
 scheme and host when available. Check the address independently before
 retrying with `--endpoint`.

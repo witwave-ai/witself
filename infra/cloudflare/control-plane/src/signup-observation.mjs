@@ -220,7 +220,7 @@ async function signupCountLines(env) {
   gauge("witself_signup_pending_scan_complete", "Whether all pending keys were scanned within the read and time limits.", Number(document.pending.complete));
   if (document.pending.accounts !== null) {
     gauge("witself_signup_pending_accounts", "Non-null pending accounts observed in the bounded scan; may be partial.", document.pending.accounts);
-    gauge("witself_signup_pending_oldest_age_seconds", "Age of the oldest observed pending creation time; zero means no pending account with a parseable time.",
+    gauge("witself_signup_pending_oldest_age_seconds", "Age of the oldest observed window to verify an account; zero means no pending account with a parseable window start.",
       document.pending.oldest_created_at === null ? 0 : Math.max(0, (Date.now() - Date.parse(document.pending.oldest_created_at)) / 1000));
   }
   return lines;

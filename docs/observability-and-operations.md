@@ -1883,7 +1883,7 @@ container is called to collect these observations.
 Every five-minute maintenance tick reads that singleton, scans pending accounts
 sequentially, and writes one value-free `config:signup_observation` KV document.
 The document contains only schema version, observation time, the counts
-and the pending scan's aggregate count, oldest creation time and completeness.
+and the pending scan's aggregate count, oldest window start and completeness.
 The public scrape reads only that document, with its own five-second deadline.
 A missing, invalid or unreadable document emits only `witself_signup_metrics_up
 0`; it does not turn healthy probe HTTP 200 into 503. A failed singleton read
@@ -1920,7 +1920,7 @@ and the answer is 1 without a read.
 | `witself_signup_verification_email_total{context="resend",outcome="failed"}` | Failed verification-email resends. |
 | `witself_signup_pending_scan_complete` | All listed pending keys fit within the scan's bounds and the listing ended. |
 | `witself_signup_pending_accounts` | Non-null pending values observed; omitted if the first list failed. |
-| `witself_signup_pending_oldest_age_seconds` | Age at scrape time of the earliest parseable pending creation time observed, clamped to zero; omitted when the count is unknown. |
+| `witself_signup_pending_oldest_age_seconds` | Age at scrape time of the earliest parseable window start observed, clamped to zero; omitted when the count is unknown. The window to verify begins with the first verification email, or with the account while a signup has stopped before that email. It is the time the reaper compares with its TTL. |
 
 Counters are totals since the singleton was created. Record calls are
 best-effort: increments can be lost when a record times out, and a timed-out

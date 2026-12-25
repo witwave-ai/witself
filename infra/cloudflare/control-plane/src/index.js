@@ -28,7 +28,9 @@
 //   acct:<account_id>    -> {"cell":"<name>","endpoint":"https://...",
 //                            "region","region_code"}
 //   pending:<account_id> -> {"cell":"<name>","created_at":"<iso>"}
-//                           reap candidate; dropped on activation/close/reap
+//                           reap candidate; dropped on activation/close/reap.
+//                           created_at is where the window to confirm the
+//                           address begins: signup's own email
 //   verify:<sha256(token)> -> {"account_id","cell","created_at"}
 //                           email-verification token (hash only, KV TTL 7d)
 //   verify-cooldown:<account_id> -> {"last_email_at"} (KV TTL 2m)
@@ -3222,10 +3224,11 @@ async function handleClose(request, env, accountId) {
 }
 
 // handleReaper is the fleet-wide pending-account expiry policy: GET returns
-// it, POST sets it ({enabled, ttl_minutes}). Accounts pending longer than the
-// TTL are closed by the scheduled sweep. Disabled until configured — which
-// also makes rollout ordering safe (cells must serve :reap before the sweep
-// may run).
+// it, POST sets it ({enabled, ttl_minutes}). Accounts whose window to confirm
+// the address (created_at of the pending: entry) began longer ago than the TTL
+// are closed by the scheduled sweep. Disabled until configured — which also
+// makes rollout ordering safe (cells must serve :reap before the sweep may
+// run).
 async function handleReaper(request, env) {
   if (!fleetAuthorized(request, env)) {
     return err("unauthorized", 401);
@@ -5107,7 +5110,7 @@ async function handleFetch(request, env, ctx) {
           { "Cache-Control": "max-age=30" },
         );
       }
-      return err("unknown account", 404);
+      return err("unknown account. If its email address was not confirmed in time, it was closed: sign up again", 404);
     }
 
     // Fleet registry (fleet-token authorized).

@@ -452,7 +452,8 @@ running it may move live or archived accounts.
 Reaper enablement requires finite `--ttl-minutes` of at least `1`, accepts
 fractional minutes such as `1.5`, and prints a stderr reminder that cells must
 serve `:reap` first. Reads and output preserve fractional values. The reaper
-closes accounts that never activated within that window. Placement strategy is `weighted` or
+closes accounts that never activated within that window, which
+[begins with the first verification email](witself-admin.md#settings). Placement strategy is `weighted` or
 `pinned`; pinned placement requires a valid `--pinned-cell` name. Invalid
 arguments and missing `--yes` fail before any request. These verbs expose no
 `--force` or direct restore, rebalance, purge, or evacuation commands.
@@ -1267,6 +1268,12 @@ with its invite if it had one, to finish it.
 Create takes no arguments besides its flags. An unexpected word, such as the
 second word of a display name without quotes, makes it exit 2 before it saves
 or sends anything, because the flags after that word would be ignored.
+
+A saved signup can be finished hours later: the time to verify the email
+address begins with the verification email, not with the first attempt. If
+that time has passed and the account was closed, create says so. The same
+command cannot finish that signup any more; use another `--name` to start
+again.
 
 If the settings lock is unavailable, create keeps the sign-up record and
 leaves the binding and owner file untouched. Run the same

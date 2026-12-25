@@ -1,6 +1,6 @@
-// A hosted sign-up from the first refusal to a changed e-mail address, the same
-// account when KV refuses to delete, and an administrator's credentials, in
-// workerd, through the bundle a deployment uploads and the settings of the
+// A hosted sign-up from the first refusal to a changed e-mail address, one that is
+// finished late and then not confirmed, the same account when KV refuses to
+// delete, and an administrator's credentials, in workerd, through the bundle a deployment uploads and the settings of the
 // deployment template. The other tests of these routes run in Node, which
 // accepts requests that Workers refuses.
 //
@@ -68,6 +68,9 @@ function standIns(limited) {
     if (path === "/v1/accounts:provision-exact") {
       const { provision_id, email, consent_terms_version, consent_privacy_version } = body;
       const replayed = accounts.has(provision_id);
+      if (accounts.get(provision_id)?.status === "closed") {
+        return Response.json({ error: "provision request is no longer safely replayable" }, { status: 409 });
+      }
       const number = accounts.size + 1;
       if (!replayed) {
         accounts.set(provision_id, { id: `acct_${number}`, operator: `opr_${number}`, email, status: "pending" });
@@ -82,7 +85,12 @@ function standIns(limited) {
     if (verb === "events") return Response.json({ logged: "true" });
     if (verb === "contact") return Response.json({ account_id: id, email: account.email, status: account.status });
     if (verb === "recover") return Response.json({ account: withToken(account) });
+    if (verb === "reap") {
+      account.status = "closed";
+      return Response.json({ account_id: id, status: "closed", reaped: true });
+    }
     if (verb === "activate") {
+      if (account.status === "closed") return Response.json({ error: "account cannot be activated" }, { status: 409 });
       const activated = account.status === "pending";
       account.status = "active";
       return Response.json({ account_id: id, status: "active", activated });
@@ -243,7 +251,7 @@ async function start(t, limited) {
   const consent = {
     consent_terms_version: published.terms.version, consent_privacy_version: published.privacy.version,
   };
-  return { server, step, consent, ...deletes };
+  return { server, step, received, consent, ...deletes };
 }
 const codeIn = (mail) => mail.text.match(/^Code: +(\d{3}-\d{3}-\d{3})$/m)[1];
 
@@ -359,6 +367,43 @@ test("a complete hosted sign-up works in the Workers runtime", { timeout: 180_00
   }
   // No step asked the container, not even one whose failure the Worker ignores.
   assert.deepEqual(await controlPlane.listDurableObjectIds("CONTROL_PLANE"), []);
+});
+
+test("a sign-up finished long after it began has the whole time to confirm the address", { timeout: 180_000 }, async (t) => {
+  const { server, step, received, consent } = await start(t);
+  // An hour in production, six seconds here.
+  const seconds = 6;
+  const windowPasses = () => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  const { KV } = await server.getWorker("stand-ins").getEnv();
+  await KV.put("config:reaper", JSON.stringify({ enabled: true, ttl_minutes: seconds / 60 }));
+  const cleanUp = async () => {
+    await server.getWorker("witself-control-plane").scheduled({ cron: "*/5 * * * *", scheduledTime: new Date() });
+    return received().calls;
+  };
+
+  // The attempt saves the human check and stops: no cell accepts accounts.
+  const cell = { bearer: FLEET_TOKEN, method: "PATCH" };
+  await step(200, "/v1/cells/cell-1", { ...cell, body: { accepting: false } });
+  const signup = { body: { ...OWNER, ...consent, turnstile_token: "challenge-1" } };
+  const stopped = await step(503, "/v1/accounts", signup);
+  assert.equal(stopped.body.error, "no capacity: no accepting cells");
+  await windowPasses();
+  await step(200, "/v1/cells/cell-1", { ...cell, body: { accepting: true } });
+
+  // The same request finishes it, and the clean-up leaves the account alone.
+  const finished = await step(201, "/v1/accounts", signup);
+  assert.match(finished.mails[0].text, /closed automatically after 0\.1 minutes\./);
+  assert.deepEqual(await cleanUp(), []);
+  await step(200, "/v1/directory/acct_1");
+  assert.notEqual(await KV.get("pending:acct_1"), null);
+
+  // Nobody clicks. Then every answer says to sign up again.
+  await windowPasses();
+  assert.deepEqual(await cleanUp(), ["POST /v1/accounts/acct_1:reap"]);
+  assert.equal(await KV.get("pending:acct_1"), null);
+  assert.match((await step(404, "/v1/directory/acct_1")).body.error, /was closed: sign up again$/);
+  assert.match((await step(410, finished.mails[0].text.match(/\S+\/verify\/[0-9a-f]{64}/)[0])).body, /Sign up again/);
+  assert.match((await step(409, "/v1/accounts", signup)).body.error, /is closed: .* repeat the command with --name /);
 });
 
 test("a delete that KV holds and then refuses hides no new credentials and no changed address", { timeout: 180_000 }, async (t) => {

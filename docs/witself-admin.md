@@ -339,7 +339,11 @@ Reaper `enable` requires a finite `--ttl-minutes` value of at least `1`;
 fractional minutes such as `1.5` are accepted and preserved in configuration
 reads and output. It prints a reminder to stderr that cells must serve `:reap`
 before enabling the sweep.
-The reaper closes accounts that never activated within that window.
+The reaper closes accounts that never activated within that window. The window
+begins with the account's first verification email, however long before that
+the signup was started. If a signup stopped before that email, the window
+begins when the account was recorded. Neither a repeated signup request nor a
+resent email extends it once the first email was attempted.
 `disable` sends only `{"enabled":false}` and the control plane drops the TTL.
 Placement `set` requires `--strategy weighted` or `--strategy pinned`;
 `pinned` additionally requires `--pinned-cell NAME` with 1–64 lowercase
