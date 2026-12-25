@@ -120,7 +120,9 @@ export async function readCanonicalLegal(env, signal) {
     if (signal?.aborted || typeof env.LEGAL_DOCUMENTS?.fetch !== "function") throw new Error();
     const response = await awaitLegalAbort(env.LEGAL_DOCUMENTS.fetch(new Request(
       "https://legal.internal/legal/versions.json",
-      { redirect: "error", signal: controller.signal },
+      // Workers accepts only follow and manual here and throws on "error". A
+      // redirect then has a status other than 200 and is refused below.
+      { redirect: "manual", signal: controller.signal },
     )), controller.signal);
     if (response.status !== 200 || response.redirected) throw new Error();
     const { value, bytes } = await readLegalJSON(response, controller.signal);

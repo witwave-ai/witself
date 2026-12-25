@@ -2017,7 +2017,7 @@ function legalCluster({ controls = false } = {}) {
   const env = { CP_SIGNUP_LEGAL_ENFORCEMENT: "true", ACCOUNT_SIGNUP: binding,
     LEGAL_DOCUMENTS: { fetch: async (request) => {
       legalReads++; assert.equal(request.url, "https://legal.internal/legal/versions.json");
-      assert.equal(request.redirect, "error"); return authority.response(request);
+      assert.equal(request.redirect, "manual"); return authority.response(request);
     } },
     ...(controls ? { CP_SIGNUP_TURNSTILE_ENABLED: "true", CP_SIGNUP_TURNSTILE_SECRET_KEY: "fixture",
       CP_SIGNUP_DAILY_LIMIT_PER_IP: "1", CP_SIGNUP_DAILY_LIMIT_GLOBAL: "1" } : {}),

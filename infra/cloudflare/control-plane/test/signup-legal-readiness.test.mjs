@@ -125,7 +125,7 @@ test("legal readiness reads the fixed service once even with enforcement off and
       const f = fixture(t, (incoming) => {
         assert.equal(incoming.url, "https://legal.internal/legal/versions.json");
         assert.equal(incoming.method, "GET");
-        assert.equal(incoming.redirect, "error");
+        assert.equal(incoming.redirect, "manual");
         assert.deepEqual([...incoming.headers], []);
         assert.equal(incoming.body, null);
         assert.equal(incoming.signal.aborted, false);
