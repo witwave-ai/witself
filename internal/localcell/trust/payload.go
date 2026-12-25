@@ -341,7 +341,7 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 	if err := RecheckGeneration(root, g); err != nil {
 		return activationFailure(err)
 	}
-	if err := stageHandoff(ctx, s, g.Name); err != nil {
+	if err := stageHandoff(ctx, s, g); err != nil {
 		// A post-rename directory-sync error can leave a complete committed
 		// receipt. Never remove the generation named by that visible receipt,
 		// nor guess after a failed reload whether publication took place.

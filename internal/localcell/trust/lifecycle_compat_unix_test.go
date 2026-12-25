@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -35,8 +34,11 @@ func TestInstallationWriterCompatibility(t *testing.T) {
 		}
 		e := tree[name]
 		if name == "payload/handoff.json" {
-			var j HandoffJournal
-			if json.Unmarshal([]byte(e.data), &j) != nil {
+			// Through the version 2 codec: the struct's own JSON form
+			// leaves out the claim, the own revision, the update binding
+			// and the staging anchor.
+			j, err := decodeHandoffJournal([]byte(e.data))
+			if err != nil {
 				t.Fatal("invalid journal")
 			}
 			for _, r := range j.Generations {
@@ -46,7 +48,7 @@ func TestInstallationWriterCompatibility(t *testing.T) {
 					a.Identity.Inode = 0
 				}
 			}
-			b, err := json.Marshal(j)
+			b, err := encodeHandoffJournal(j)
 			if err != nil {
 				t.Fatal("cannot normalize journal")
 			}
@@ -54,7 +56,10 @@ func TestInstallationWriterCompatibility(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(sum, "%q %o %q\n", name, e.mode, e.data)
 	}
-	if got := base64.StdEncoding.EncodeToString(sum.Sum(nil)); got != "6FMMHj4cCgr8YYNowVBaTLpqbqxJhq1SIckolFmqr/8=" {
+	// LC-JOURNAL-SWAP1 computed this hash on darwin/arm64 (Go 1.27.5). With
+	// the identity fields above cleared, no input is meant to differ between
+	// platforms; this test's run on Linux is what proves that.
+	if got := base64.StdEncoding.EncodeToString(sum.Sum(nil)); got != "i+JKXeIwMz25vkcvGAlxQoomI+2Vq0LCj4bnmS0zYSk=" {
 		t.Fatalf("lifecycle differs: %s", got)
 	}
 }

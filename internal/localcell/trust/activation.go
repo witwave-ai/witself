@@ -101,6 +101,21 @@ func checkActivation(ctx context.Context, s *writerSession, name string, clock C
 	return payload, receipt, nil
 }
 
+// recordActivatingIntent moves a staged row to activating with the given claim
+// as its predecessor. Every other member of the row is kept.
+func recordActivatingIntent(j *HandoffJournal, name string, claim HandoffPredecessor) {
+	r := j.Generations[name]
+	r.State = "activating"
+	c := claim
+	r.Predecessor = &c
+	j.Generations[name] = r
+}
+
+// completeActivation applies only to a row that is activating. The previously
+// activated row changes its state to superseded and nothing else. The pending
+// row gets state activated, the receipt, and own revision J+1 where J is the
+// journal's revision before this save; its predecessor stays the claim the
+// intent recorded; binding and anchor are not touched.
 func completeActivation(j *HandoffJournal, name string, receipt ActivationReceipt) {
 	for other, record := range j.Generations {
 		if other != name && record.State == "activated" {
@@ -108,7 +123,11 @@ func completeActivation(j *HandoffJournal, name string, receipt ActivationReceip
 			j.Generations[other] = record
 		}
 	}
-	j.Generations[name] = HandoffRecord{State: "activated", Receipt: &receipt}
+	r := j.Generations[name]
+	r.State = "activated"
+	r.Receipt = &receipt
+	r.Revision = j.Revision + 1
+	j.Generations[name] = r
 }
 
 // Activate authenticates/rechecks a whole generation and durably records the
@@ -156,19 +175,44 @@ func activate(ctx context.Context, s *writerSession, generation string, clock Cl
 		if recovering {
 			return ServicePayload{}, ActivationReceipt{}, ReasonStateIO
 		}
-		if err = handoffTransition(&j, generation, "activating"); err != nil {
-			return ServicePayload{}, ActivationReceipt{}, err
+		// Headroom: the two-save path needs the journal's revision to be at
+		// most 2^64-3 so neither save wraps. Refuse before the intent and
+		// write nothing.
+		if j.Revision > ^uint64(0)-2 {
+			return ServicePayload{}, ActivationReceipt{}, ReasonStateInvalid
 		}
+		// Build the pair-match claim: the (name, own revision) of the row that
+		// is activated now, or the empty pair when there is none.
+		var claim HandoffPredecessor
+		for other, record := range j.Generations {
+			if record.State == "activated" {
+				claim = HandoffPredecessor{Generation: other, Revision: record.Revision}
+				break
+			}
+		}
+		recordActivatingIntent(&j, generation, claim)
 		if err = saveHandoff(ctx, s, &j); err != nil {
 			return ServicePayload{}, ActivationReceipt{}, err
 		}
+		// Identity is checked once more after the durable intent write,
+		// immediately before recording acceptance. The caller must also
+		// perform launch-check.
+		if err = VerifyPayloadIdentity(p, a); err != nil {
+			return ServicePayload{}, ActivationReceipt{}, err
+		}
+		completeActivation(&j, generation, a)
+		if err = saveHandoff(ctx, s, &j); err != nil {
+			return ServicePayload{}, ActivationReceipt{}, err
+		}
+		return p, a, nil
 	}
-	// Identity is checked once more after the durable intent write, immediately
-	// before recording acceptance. The caller must also perform launch-check.
+	// Refresh: the row is activated. Replace the receipt in place and nothing
+	// else of the row changes; the journal's revision advances by the save.
 	if err = VerifyPayloadIdentity(p, a); err != nil {
 		return ServicePayload{}, ActivationReceipt{}, err
 	}
-	completeActivation(&j, generation, a)
+	r.Receipt = &a
+	j.Generations[generation] = r
 	if err = saveHandoff(ctx, s, &j); err != nil {
 		return ServicePayload{}, ActivationReceipt{}, err
 	}

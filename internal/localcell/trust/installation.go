@@ -21,7 +21,12 @@ const (
 	ReasonInstallationBusy        Reason = "installation_busy"
 	ReasonInstallationIncomplete  Reason = "installation_incomplete"
 	ReasonInstallationUnconfirmed Reason = "installation_unconfirmed"
-	ReasonEntryInvalid            Reason = "entry_invalid"
+	// ReasonInstallationOutdated means the journal was written by an earlier
+	// build: the installation must be removed and installed again. It is the
+	// value loadHandoff returns when its probe reports version 1, and travels
+	// through every trust entry unchanged.
+	ReasonInstallationOutdated Reason = "installation_outdated"
+	ReasonEntryInvalid         Reason = "entry_invalid"
 )
 
 func withWriterSession(ctx context.Context, root string, work func(*writerSession) error) (result error) {

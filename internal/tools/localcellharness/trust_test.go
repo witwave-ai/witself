@@ -149,7 +149,8 @@ func harnessTrustDiagnostic(err error) string {
 		trust.ReasonGenerationReferenced, trust.ReasonProcessObservationUnavailable,
 		trust.ReasonPayloadRetention, trust.ReasonPayloadBudget, trust.ReasonGenerationExists,
 		trust.ReasonGenerationInvalid, trust.ReasonInstallationBusy, trust.ReasonInstallationInvalid,
-		trust.ReasonInstallationIncomplete, trust.ReasonInstallationUnconfirmed, trust.ReasonInstallationManaged:
+		trust.ReasonInstallationIncomplete, trust.ReasonInstallationUnconfirmed, trust.ReasonInstallationManaged,
+		trust.ReasonInstallationOutdated:
 		return string(reason)
 	default:
 		return "unclassified"

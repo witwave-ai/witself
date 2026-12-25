@@ -99,13 +99,39 @@ func TestHalfmadeC2LiveWithoutSelection(t *testing.T) {
 	handoffInfo := halfmadeC2Path(t, handoffPath, 0600)
 	original := fixtureBytes(t, handoffPath)
 	var handoff trust.HandoffJournal
-	if json.Unmarshal(original, &handoff) != nil || handoff.Version != 1 ||
+	if json.Unmarshal(original, &handoff) != nil || handoff.Version != 2 ||
 		len(handoff.Generations) != 1 || handoff.Generations[name].State != "activated" ||
 		handoff.Generations[name].Receipt == nil || handoff.Generations[name].Receipt.Generation != name {
 		t.Fatal("initial handoff did not select its sole generation")
 	}
-	handoff.Generations[name] = trust.HandoffRecord{State: "staged"}
-	staged, err := json.Marshal(handoff)
+	// SWAP1: build the staged flip as an anonymous map with all six wire
+	// members. The original row's staging_anchor is kept so the flip does
+	// not change the staging anchor.
+	var originalFields map[string]json.RawMessage
+	var originalRows map[string]map[string]json.RawMessage
+	if json.Unmarshal(original, &originalFields) != nil ||
+		json.Unmarshal(originalFields["generations"], &originalRows) != nil {
+		t.Fatal("initial handoff: raw generation parse failed")
+	}
+	anchor := originalRows[name]["staging_anchor"]
+	if len(anchor) == 0 {
+		t.Fatal("initial handoff: missing staging anchor")
+	}
+	flipped := map[string]any{
+		"version":  handoff.Version,
+		"revision": handoff.Revision,
+		"generations": map[string]any{
+			name: map[string]any{
+				"state":               "staged",
+				"receipt":             nil,
+				"activation_revision": uint64(0),
+				"predecessor":         nil,
+				"update_binding":      nil,
+				"staging_anchor":      json.RawMessage(anchor),
+			},
+		},
+	}
+	staged, err := json.Marshal(flipped)
 	if err != nil {
 		t.Fatal("could not encode the staged handoff")
 	}
@@ -160,10 +186,21 @@ func TestHalfmadeC2LiveWithoutSelection(t *testing.T) {
 		}
 		// Read the file independently and verify the activation lookup left it intact.
 		var snapshot trust.HandoffJournal
-		if json.Unmarshal(checkHandoff(staged), &snapshot) != nil ||
+		stagedRaw := checkHandoff(staged)
+		if json.Unmarshal(stagedRaw, &snapshot) != nil ||
 			snapshot.Version != handoff.Version || snapshot.Revision != handoff.Revision ||
-			len(snapshot.Generations) != 1 || snapshot.Generations[name] != handoff.Generations[name] {
+			len(snapshot.Generations) != 1 || snapshot.Generations[name] != (trust.HandoffRecord{State: "staged"}) {
 			t.Fatal("staged handoff snapshot changed")
+		}
+		// The struct-tag unmarshal drops the staging anchor (json:"-");
+		// compare it on the raw bytes so the flip keeps the same
+		// staging_anchor as the original record.
+		var stagedFields map[string]json.RawMessage
+		var stagedRows map[string]map[string]json.RawMessage
+		if json.Unmarshal(stagedRaw, &stagedFields) != nil ||
+			json.Unmarshal(stagedFields["generations"], &stagedRows) != nil ||
+			!bytes.Equal(stagedRows[name]["staging_anchor"], anchor) {
+			t.Fatal("staged handoff staging anchor changed")
 		}
 	}
 

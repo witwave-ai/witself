@@ -42,8 +42,8 @@ func TestHandoffPlatformBoundary(t *testing.T) {
 			if err != ReasonStateIO || !reflect.DeepEqual(journal, HandoffJournal{}) {
 				t.Fatal("Windows InspectHandoff must return ReasonStateIO and a zero journal")
 			}
-		} else if err != nil || journal.Version != 1 || journal.Revision != 0 || journal.Generations == nil || len(journal.Generations) != 0 {
-			t.Fatal("InspectHandoff must return an empty version 1 journal at revision zero")
+		} else if err != nil || journal.Version != 2 || journal.Revision != 0 || journal.Generations == nil || len(journal.Generations) != 0 {
+			t.Fatal("InspectHandoff must return an empty version 2 journal at revision zero")
 		}
 	})
 

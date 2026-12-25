@@ -195,11 +195,20 @@ func TestInstalledCommitmentSensitivity(t *testing.T) {
 	}
 }
 
-func TestInstalledCommitmentDark(t *testing.T) {
+// TestInstalledCommitmentExclusivity refuses any non-test source file that
+// names the installed-record commitment's internals outside the small closed
+// set of production files that may call them. It replaces the dark test now
+// that SWAP1's stageHandoff is the first caller.
+func TestInstalledCommitmentExclusivity(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal("package sources are unavailable")
 	}
+	allowed := map[string]bool{
+		"anchor_commit.go": true,
+		"handoff.go":       true,
+	}
+	preimageAllowed := map[string]bool{"anchor_commit.go": true}
 	scanned := false
 	for _, entry := range entries {
 		name := entry.Name()
@@ -212,7 +221,6 @@ func TestInstalledCommitmentDark(t *testing.T) {
 		}
 		if name == "anchor_commit.go" {
 			scanned = true
-			continue
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			id, ok := node.(*ast.Ident)
@@ -220,8 +228,14 @@ func TestInstalledCommitmentDark(t *testing.T) {
 				return true
 			}
 			switch id.Name {
-			case "installedCommitment", "installedCommitmentPreimage", "installedCommitmentDomain":
-				t.Fatalf("%s names %s: the first caller's slice replaces this test", name, id.Name)
+			case "installedCommitment":
+				if !allowed[name] {
+					t.Errorf("%s names %s: only anchor_commit.go and handoff.go may", name, id.Name)
+				}
+			case "installedCommitmentPreimage", "installedCommitmentDomain":
+				if !preimageAllowed[name] {
+					t.Errorf("%s names %s: only anchor_commit.go may", name, id.Name)
+				}
 			}
 			return true
 		})

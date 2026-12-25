@@ -397,7 +397,7 @@ func o1Inspect(ctx context.Context, t *testing.T, cell *localcell.Cell, root, id
 	var handoff trust.HandoffJournal
 	raw := o1Read(t, filepath.Join(root, "payload", "handoff.json"), 64<<10)
 	name, err := trust.ReadActivatedGeneration(ctx, root)
-	if err != nil || json.Unmarshal(raw, &handoff) != nil || handoff.Version != 1 || len(handoff.Generations) != 1 {
+	if err != nil || json.Unmarshal(raw, &handoff) != nil || handoff.Version != 2 || len(handoff.Generations) != 1 {
 		t.Fatal("fixture does not have a sole activated generation")
 	}
 	record := handoff.Generations[name]

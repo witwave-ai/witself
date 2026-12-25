@@ -3,6 +3,7 @@ package trust
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -95,6 +96,10 @@ func pendingHostStartFixture(t *testing.T) hostStartFixture {
 		if handoffTransition(j, pending.Name, "activating") != nil {
 			t.Fatal("fixture pending transition failed")
 		}
+		// SWAP1: an activating row needs a predecessor; recordActivatingIntent
+		// is the production helper that records the claim.
+		claim := HandoffPredecessor{Generation: active.Name, Revision: j.Generations[active.Name].Revision}
+		recordActivatingIntent(j, pending.Name, claim)
 	})
 	return fixture
 }
@@ -108,6 +113,30 @@ func editHostStartJournal(t *testing.T, f hostStartFixture, edit func(*HandoffJo
 	edit(&j)
 	if fixtureSaveHandoff(t, f.root, &j) != nil {
 		t.Fatal("fixture journal write failed")
+	}
+}
+
+// editHostStartJournalBytes edits the journal as raw JSON and writes the bytes
+// directly so that a deliberately invalid journal (which the codec would
+// refuse to encode) can land on disk for the loader to see.
+func editHostStartJournalBytes(t *testing.T, f hostStartFixture, edit func(map[string]any)) {
+	t.Helper()
+	path := filepath.Join(f.root, "payload", "handoff.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal("fixture bytes read failed")
+	}
+	var fields map[string]any
+	if json.Unmarshal(raw, &fields) != nil {
+		t.Fatal("fixture bytes parse failed")
+	}
+	edit(fields)
+	out, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal("fixture bytes marshal failed")
+	}
+	if os.WriteFile(path, out, 0600) != nil {
+		t.Fatal("fixture bytes write failed")
 	}
 }
 
@@ -222,15 +251,39 @@ func TestHostStartObservation(t *testing.T) {
 
 		for _, test := range []struct {
 			name string
-			edit func(*ActivationReceipt)
 			want Reason
 		}{
-			{"receipt generation", func(r *ActivationReceipt) { r.Generation = active.Name }, ReasonStateInvalid},
-			{"receipt version", func(r *ActivationReceipt) { r.Version++ }, ReasonPayloadIdentity},
-			{"receipt path", func(r *ActivationReceipt) { r.Host += ".other" }, ReasonPayloadIdentity},
+			// The codec refuses another generation or version in a receipt:
+			// the bytes land on disk via a raw edit, then observeHostStart
+			// reports state_invalid at load.
+			{"receipt generation", ReasonStateInvalid},
+			{"receipt version", ReasonStateInvalid},
+			{"receipt path", ReasonPayloadIdentity},
 		} {
 			f := activatedHostStartFixture(t)
-			editHostStartJournal(t, f, func(j *HandoffJournal) { test.edit(j.Generations[f.generation.Name].Receipt) })
+			switch test.name {
+			case "receipt generation":
+				editHostStartJournalBytes(t, f, func(fields map[string]any) {
+					generations := fields["generations"].(map[string]any)
+					row := generations[f.generation.Name].(map[string]any)
+					receipt := row["receipt"].(map[string]any)
+					receipt["generation"] = active.Name
+				})
+			case "receipt version":
+				editHostStartJournalBytes(t, f, func(fields map[string]any) {
+					generations := fields["generations"].(map[string]any)
+					row := generations[f.generation.Name].(map[string]any)
+					receipt := row["receipt"].(map[string]any)
+					receipt["version"] = 2
+				})
+			case "receipt path":
+				// A host-path change keeps the receipt codec-valid: the
+				// bridge writes it and observeHostStart refuses at the
+				// payload-identity check instead.
+				editHostStartJournal(t, f, func(j *HandoffJournal) {
+					j.Generations[f.generation.Name].Receipt.Host += ".other"
+				})
+			}
 			got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
 			assertHostStartRefused(t, test.name, got, err, test.want)
 		}

@@ -315,6 +315,26 @@ func checkInterruptedJournal(t *testing.T, op writerOperation, want HandoffJourn
 	root, name := op.input.root, op.generation.Name
 	got, err := loadHandoff(root)
 	requireInstallationPublishFixture(t, err)
+	// SWAP1: the model starts from the journal as it was before the writer
+	// ran and computes each value that the writer records. The staging anchor
+	// comes from the generation's document and its installed record. The claim
+	// is the empty pair when no row is activated in want at the intent save,
+	// else the activated row's name and own revision. The own revision equals
+	// the journal's revision after the completion save. One value is read from
+	// got: the receipt time of a reconciliation, which is the wall clock's.
+	anchor := func() HandoffAnchor {
+		t.Helper()
+		state, err := ReadInstallationTrust(root)
+		requireInstallationPublishFixture(t, err)
+		record, ok := state.Installed[digestBytes(op.generation.Document)]
+		if !ok {
+			t.Fatal("staged generation has no installed record")
+		}
+		return HandoffAnchor{Document: digestBytes(op.generation.Document), Installed: installedCommitment(record)}
+	}
+	if r, present := want.Generations[name]; present && r.StagingAnchor != anchor() {
+		t.Fatal("fixture row does not carry the anchor of its document and installed record")
+	}
 	for _, step := range steps {
 		if step != "published handoff.json" {
 			continue
@@ -322,13 +342,36 @@ func checkInterruptedJournal(t *testing.T, op writerOperation, want HandoffJourn
 		want.Revision++
 		switch op.action {
 		case "stage":
-			want.Generations[name] = HandoffRecord{State: "staged"}
+			want.Generations[name] = HandoffRecord{State: "staged", StagingAnchor: anchor()}
 		case "retire":
-			requireInstallationPublishFixture(t, handoffTransition(&want, name, "retired"))
+			r := want.Generations[name]
+			r.State = "retired"
+			want.Generations[name] = r
 		case "activate", "reconcile":
-			if want.Generations[name].State == "staged" {
-				requireInstallationPublishFixture(t, handoffTransition(&want, name, "activating"))
+			r := want.Generations[name]
+			if r.State == "staged" {
+				// Intent save: compute the pair-match claim from want.
+				var claim HandoffPredecessor
+				for other, record := range want.Generations {
+					if other != name && record.State == "activated" {
+						claim = HandoffPredecessor{Generation: other, Revision: record.Revision}
+						break
+					}
+				}
+				c := claim
+				r.State = "activating"
+				r.Predecessor = &c
+				want.Generations[name] = r
 				continue
+			}
+			// Completion save: the previously activated row becomes
+			// superseded (state only) and the pending row becomes activated
+			// with its own revision equal to want.Revision after this save.
+			for other, record := range want.Generations {
+				if other != name && record.State == "activated" {
+					record.State = "superseded"
+					want.Generations[other] = record
+				}
 			}
 			host := filepath.Join(root, "payload", name, op.generation.Host)
 			identity, err := readHostIdentity(host)
@@ -341,8 +384,14 @@ func checkInterruptedJournal(t *testing.T, op writerOperation, want HandoffJourn
 				}
 				when = receipt.ActivatedAt
 			}
-			want.Generations[name] = HandoffRecord{State: "activated", Receipt: &ActivationReceipt{Version: 1, Generation: name, Host: host, Identity: identity, ActivatedAt: when}}
+			r.State = "activated"
+			r.Receipt = &ActivationReceipt{Version: 1, Generation: name, Host: host, Identity: identity, ActivatedAt: when}
+			r.Revision = want.Revision
+			want.Generations[name] = r
 		}
+	}
+	if got.Generations[name].StagingAnchor != want.Generations[name].StagingAnchor {
+		t.Fatal("interruption left another staging anchor than the model's")
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatal("interruption left an unexpected journal")

@@ -366,7 +366,7 @@ func TestWriterSessionReasons(t *testing.T) {
 	for reason, want := range map[Reason]string{
 		ReasonInstallationInvalid: "installation_invalid", ReasonInstallationBusy: "installation_busy",
 		ReasonInstallationIncomplete: "installation_incomplete", ReasonInstallationUnconfirmed: "installation_unconfirmed",
-		ReasonInstallationManaged: "installation_managed",
+		ReasonInstallationManaged: "installation_managed", ReasonInstallationOutdated: "installation_outdated",
 	} {
 		if reason.Error() != want {
 			t.Error("unexpected installation reason")
