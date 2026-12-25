@@ -367,6 +367,7 @@ func TestWriterSessionReasons(t *testing.T) {
 		ReasonInstallationInvalid: "installation_invalid", ReasonInstallationBusy: "installation_busy",
 		ReasonInstallationIncomplete: "installation_incomplete", ReasonInstallationUnconfirmed: "installation_unconfirmed",
 		ReasonInstallationManaged: "installation_managed", ReasonInstallationOutdated: "installation_outdated",
+		ReasonInstallationRegressed: "installation_regressed",
 	} {
 		if reason.Error() != want {
 			t.Error("unexpected installation reason")

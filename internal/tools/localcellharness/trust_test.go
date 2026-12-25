@@ -150,7 +150,7 @@ func harnessTrustDiagnostic(err error) string {
 		trust.ReasonPayloadRetention, trust.ReasonPayloadBudget, trust.ReasonGenerationExists,
 		trust.ReasonGenerationInvalid, trust.ReasonInstallationBusy, trust.ReasonInstallationInvalid,
 		trust.ReasonInstallationIncomplete, trust.ReasonInstallationUnconfirmed, trust.ReasonInstallationManaged,
-		trust.ReasonInstallationOutdated:
+		trust.ReasonInstallationOutdated, trust.ReasonInstallationRegressed:
 		return string(reason)
 	default:
 		return "unclassified"
@@ -166,6 +166,7 @@ func TestHarnessTrustDiagnostic(t *testing.T) {
 		{"nil", nil, "none"},
 		{"known", trust.ReasonStateIO, "state_io"},
 		{"generation", trust.ReasonGenerationReferenced, "generation_referenced"},
+		{"regressed", trust.ReasonInstallationRegressed, "installation_regressed"},
 		{"exact_text", errors.New("no_trust_root"), "no_trust_root"},
 		{"unknown_lowercase", errors.New("private_value"), "unclassified"},
 		{"forged_reason", trust.Reason("private_value"), "unclassified"},

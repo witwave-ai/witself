@@ -465,6 +465,9 @@ func reconcileHandoff(ctx context.Context, s *writerSession, j *HandoffJournal, 
 func InspectHandoff(ctx context.Context, root string) (HandoffJournal, error) {
 	var j HandoffJournal
 	err := withWriterSession(ctx, root, func(s *writerSession) error {
+		if err := admitWriterSession(ctx, s); err != nil {
+			return err
+		}
 		var err error
 		j, err = inspectHandoff(ctx, s)
 		return err
@@ -488,6 +491,12 @@ func inspectHandoff(ctx context.Context, s *writerSession) (HandoffJournal, erro
 // visibility refuses retirement; it never claims that a failed probe found none.
 func Retire(ctx context.Context, root, generation string) error {
 	return withWriterSession(ctx, root, func(s *writerSession) error {
+		if err := checkPayloadOwnership(s.root); err != nil {
+			return err
+		}
+		if err := admitWriterSession(ctx, s); err != nil {
+			return err
+		}
 		return retireGeneration(ctx, s, generation, generationProcessReferenced)
 	})
 }

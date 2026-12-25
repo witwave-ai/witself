@@ -197,8 +197,9 @@ func TestInstalledCommitmentSensitivity(t *testing.T) {
 
 // TestInstalledCommitmentExclusivity refuses any non-test source file that
 // names the installed-record commitment's internals outside the small closed
-// set of production files that may call them. It replaces the dark test now
-// that SWAP1's stageHandoff is the first caller.
+// set of production files that may call them. SWAP1's stageHandoff, which
+// records the value, was the first caller; ADMIT1's admitWriterSession, which
+// compares it, is the second.
 func TestInstalledCommitmentExclusivity(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -207,6 +208,7 @@ func TestInstalledCommitmentExclusivity(t *testing.T) {
 	allowed := map[string]bool{
 		"anchor_commit.go": true,
 		"handoff.go":       true,
+		"installation.go":  true, // admitWriterSession compares every row with it
 	}
 	preimageAllowed := map[string]bool{"anchor_commit.go": true}
 	scanned := false
@@ -230,7 +232,7 @@ func TestInstalledCommitmentExclusivity(t *testing.T) {
 			switch id.Name {
 			case "installedCommitment":
 				if !allowed[name] {
-					t.Errorf("%s names %s: only anchor_commit.go and handoff.go may", name, id.Name)
+					t.Errorf("%s names %s: only anchor_commit.go, handoff.go and installation.go may", name, id.Name)
 				}
 			case "installedCommitmentPreimage", "installedCommitmentDomain":
 				if !preimageAllowed[name] {

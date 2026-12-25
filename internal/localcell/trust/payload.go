@@ -148,6 +148,12 @@ func stageGeneration(ctx context.Context, verifier *Verifier, state TrustState, 
 		return Generation{}, err
 	}
 	err = withWriterSession(ctx, root, func(s *writerSession) error {
+		if err := checkPayloadOwnership(s.root); err != nil {
+			return err
+		}
+		if err := admitWriterSession(ctx, s); err != nil {
+			return err
+		}
 		return stageAcceptedGeneration(ctx, s, g, archives, verifier.options.Clock, budget)
 	})
 	if err != nil {

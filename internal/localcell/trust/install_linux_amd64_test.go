@@ -2,6 +2,7 @@ package trust
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -55,4 +56,36 @@ func TestInstallGenerationSession(t *testing.T) {
 		t.Fatal("installation callback failed")
 	}
 	requireWriterRoundTrip(t, f.root)
+}
+
+// The install's session is admitted after its identity check and before its
+// first write, the channel receipt (ruling M567 B.1).
+func TestInstallGenerationAdmission(t *testing.T) {
+	for _, row := range []struct {
+		name, id string
+		want     Reason
+	}{
+		{"regressed", testInstallationID, ReasonInstallationRegressed},
+		{"other_identity", "other", ReasonInstallationInvalid},
+		{"outdated", testInstallationID, ReasonInstallationOutdated},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f, b := entryTestBundle(t)
+			_, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+			requireInstallationPublishFixture(t, err)
+			if row.name == "outdated" {
+				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(f.root, "payload", "handoff.json"), []byte(`{"version":1,"revision":0,"generations":{}}`), 0600))
+			} else {
+				writeTrustState(t, f.root, emptyState())
+			}
+			before := installationSnapshot(t, f.root)
+			if err := InstallGeneration(t.Context(), f.root, row.id, b, func(Generation) error {
+				t.Fatal("refused install reached the callback")
+				return nil
+			}); err != row.want {
+				t.Fatalf("install returned %s, want %s", reasonOf(err), row.want)
+			}
+			requireUnchangedInstallation(t, f.root, before)
+		})
+	}
 }

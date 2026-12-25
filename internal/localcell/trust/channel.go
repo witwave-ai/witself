@@ -87,6 +87,9 @@ func WriteChannelReceipt(ctx context.Context, root string, receipt ChannelReceip
 		return err
 	}
 	return withWriterSession(ctx, root, func(s *writerSession) error {
+		if err := admitWriterSession(ctx, s); err != nil {
+			return err
+		}
 		return writeChannelReceipt(ctx, s, receipt)
 	})
 }

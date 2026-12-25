@@ -32,6 +32,9 @@ func InstallGeneration(ctx context.Context, root, id string, b SetBundle, instal
 		if s.id != id {
 			return ReasonInstallationInvalid
 		}
+		if err := admitWriterSession(ctx, s); err != nil {
+			return err
+		}
 		if err := writeChannelReceipt(ctx, s, receipt); err != nil {
 			return err
 		}

@@ -631,7 +631,15 @@ failed extraction removes only its own new directory. If a journal write may
 already have committed, the complete recorded generation is retained for reload.
 
 `<root>/payload/handoff.json` is a separate lifecycle journal. Its form on disk
-is version 2; a version 1 journal answers `installation_outdated`. Receipt and
+is version 2; a version 1 journal answers `installation_outdated`. Every
+operation that opens the installation for writing first compares each journal row
+with the live trust state, before it writes anything. The one exception is the
+read of the activated generation, which removal and the service host use. If the
+state no longer holds the installed record that a row was staged with, or its
+root or delegation sequence is below that record's, an older trust state has
+replaced a newer one. The operation then answers `installation_regressed`; the
+installation must be removed and installed again. Trust that advanced without a
+staged generation leaves no row, so its loss is not noticed. Receipt and
 journal transactions use exclusive writer fences, private temporary files,
 file fsync, rename and directory sync; concurrent or interrupted fences refuse
 without guessed stale-lock takeover. Package success is never written as cell

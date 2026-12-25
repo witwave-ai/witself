@@ -161,6 +161,9 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 // answers with the session's own ReasonInstallationBusy.
 func Republish(ctx context.Context, root string) error {
 	return withWriterSession(ctx, root, func(s *writerSession) error {
+		if err := admitWriterSession(ctx, s); err != nil {
+			return err
+		}
 		return republishInstallationEntry(ctx, s)
 	})
 }

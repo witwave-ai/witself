@@ -137,6 +137,9 @@ func Activate(ctx context.Context, root, generation string, clock Clock) (Servic
 	var payload ServicePayload
 	var receipt ActivationReceipt
 	err := withWriterSession(ctx, root, func(s *writerSession) error {
+		if err := admitWriterSession(ctx, s); err != nil {
+			return err
+		}
 		var err error
 		payload, receipt, err = activate(ctx, s, generation, clock)
 		return err

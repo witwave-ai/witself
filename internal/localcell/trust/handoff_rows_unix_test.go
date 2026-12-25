@@ -257,7 +257,8 @@ func TestHandoffRowContents(t *testing.T) {
 			t.Fatal("retirement changed more than the state")
 		}
 	})
-	// D.2: every trust entry returns the loader's reason unchanged.
+	// D.2: every trust entry returns the loader's reason unchanged, and since
+	// the admission (M567 B.3) before it writes anything.
 	t.Run("version_1_every_entry", func(t *testing.T) {
 		f, a, b := claimFixture(t)
 		path := filepath.Join(f.root, "payload", "handoff.json")
@@ -273,6 +274,7 @@ func TestHandoffRowContents(t *testing.T) {
 			"retire":    func() error { return Retire(t.Context(), f.root, a.Name) },
 			"republish": func() error { return Republish(t.Context(), f.root) },
 			"read":      func() error { _, err := ReadActivatedGeneration(t.Context(), f.root); return err },
+			"receipt":   func() error { return WriteChannelReceipt(t.Context(), f.root, channelTestReceipt(f.root, "shell")) },
 			"stage": func() error {
 				_, err := StageGeneration(t.Context(), n.v, n.state, n.set, n.components, n.archives, n.root)
 				return err
@@ -282,17 +284,7 @@ func TestHandoffRowContents(t *testing.T) {
 				t.Errorf("%s on a version 1 journal: %v", name, err)
 			}
 		}
-		after := installationSnapshot(t, f.root)
-		for k, v := range after {
-			if k != "trust/trust-state.json" && before[k].data != v.data { // staging persists trust first: 8(c)
-				t.Errorf("changed %s", k)
-			}
-		}
-		for k := range before {
-			if _, ok := after[k]; !ok {
-				t.Errorf("removed %s", k)
-			}
-		}
+		requireUnchangedInstallation(t, f.root, before)
 	})
 }
 
