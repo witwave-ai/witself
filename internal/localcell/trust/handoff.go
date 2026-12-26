@@ -672,28 +672,49 @@ func removeGeneration(ctx context.Context, s *writerSession, path string) error 
 	return nil
 }
 
-func descriptorReferences(root, generation string) error {
-	dir := filepath.Join(root, "service")
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	// Keep trust standard-library-only: inspect the stable descriptor JSON seam,
-	// conservatively retaining even a stopped descriptor's referenced generation.
-	var fields map[string]json.RawMessage
-	if err := readPrivateJSON(dir, "descriptor.json", &fields); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	var payload struct {
+// serviceDescriptor holds the members of service/descriptor.json that this
+// package looks at. Adapter is empty when the member is missing or is no text.
+type serviceDescriptor struct {
+	Adapter string
+	Payload struct {
 		Generation string   `json:"generation"`
 		Host       string   `json:"host"`
 		Args       []string `json:"args"`
 	}
-	if json.Unmarshal(fields["payload"], &payload) != nil || strings.TrimSpace(payload.Generation) == "" {
-		return ReasonStateInvalid
+}
+
+// readServiceDescriptor answers os.ErrNotExist when the folder or the file is
+// absent. A payload that does not decode or names no generation is refused, an
+// adapter never.
+func readServiceDescriptor(root string) (serviceDescriptor, error) {
+	var descriptor serviceDescriptor
+	dir := filepath.Join(root, "service")
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return descriptor, os.ErrNotExist
 	}
-	if payload.Generation == generation {
+	// Keep trust standard-library-only: inspect the stable descriptor JSON seam.
+	var fields map[string]json.RawMessage
+	if err := readPrivateJSON(dir, "descriptor.json", &fields); err != nil {
+		return descriptor, err
+	}
+	if json.Unmarshal(fields["payload"], &descriptor.Payload) != nil || strings.TrimSpace(descriptor.Payload.Generation) == "" {
+		return serviceDescriptor{}, ReasonStateInvalid
+	}
+	_ = json.Unmarshal(fields["adapter"], &descriptor.Adapter)
+	return descriptor, nil
+}
+
+// descriptorReferences conservatively retains even a stopped descriptor's
+// referenced generation.
+func descriptorReferences(root, generation string) error {
+	descriptor, err := readServiceDescriptor(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if descriptor.Payload.Generation == generation {
 		return ReasonGenerationReferenced
 	}
 	return nil

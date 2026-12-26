@@ -278,6 +278,7 @@ func TestHandoffJournalCodecExclusivity(t *testing.T) {
 		"handoff_bridge.go": true,
 	}
 	bytesWriteAllowed := map[string]bool{
+		"binding_unix.go":  true,
 		"handoff.go":       true,
 		"session_state.go": true,
 	}
@@ -308,7 +309,7 @@ func TestHandoffJournalCodecExclusivity(t *testing.T) {
 					}
 				case "writeJSONBytesRecord":
 					if !bytesWriteAllowed[name] {
-						t.Errorf("%s names the exact-bytes write %s: only handoff.go and session_state.go may", name, id.Name)
+						t.Errorf("%s names the exact-bytes write %s: only handoff.go, session_state.go and binding_unix.go may", name, id.Name)
 					}
 				case "writeRecordBytes":
 					if name != "session_state.go" && name != "handoff.go" {

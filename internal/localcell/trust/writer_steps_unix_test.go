@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 )
 
 type writerOperation struct {
@@ -42,6 +44,13 @@ func newWriterOperation(t *testing.T, action string) writerOperation {
 			_, _, err = Activate(t.Context(), f.root, second.Name, f.clock)
 			requireInstallationPublishFixture(t, err)
 		}
+	case "republish":
+		// The entry is missing, and the record names a generation that is gone.
+		_, err = StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+		requireInstallationPublishFixture(t, err)
+		_, _, err = Activate(t.Context(), f.root, g.Name, f.clock)
+		requireInstallationPublishFixture(t, err)
+		bindingTestPut(t, f.root, servicebinding.FileName, bindingTestStale)
 	case "discard":
 		// The pending row is the first generation's, as in every other action.
 		// The second one is activated, so that the claim is a pair. The first
@@ -81,6 +90,9 @@ func (op writerOperation) run(ctx context.Context, t *testing.T, s *writerSessio
 		return retireGeneration(ctx, s, g.Name, noGenerationProcess)
 	case "receipt":
 		return writeChannelReceipt(ctx, s, channelTestReceipt(s.root, "shell"))
+	case "republish":
+		_, err := republishInstallationEntry(ctx, s)
+		return err
 	default:
 		t.Fatal("unknown writer fixture")
 		return nil
@@ -115,12 +127,14 @@ func expectedWriterSteps(action string) []string {
 		return append(journal, "unseal generation", "remove generation")
 	case "receipt":
 		return recordSteps("receipt.json")
+	case "republish":
+		return append([]string{"entry link", "entry rename", "entry sync"}, recordSteps("binding.json")...)
 	}
 	return nil
 }
 
 func TestInstallationWriterOrder(t *testing.T) {
-	for _, action := range []string{"stage", "activate", "reconcile", "discard", "retire", "receipt"} {
+	for _, action := range []string{"stage", "activate", "reconcile", "discard", "retire", "receipt", "republish"} {
 		t.Run(action, func(t *testing.T) {
 			op := newWriterOperation(t, action)
 			var got []string
@@ -212,7 +226,7 @@ func checkPendingDirectoryEffect(t *testing.T, dir, step string) {
 }
 
 func TestInstallationWriterCancellation(t *testing.T) {
-	for _, action := range []string{"activate", "reconcile", "discard", "retire", "receipt", "stage"} {
+	for _, action := range []string{"activate", "reconcile", "discard", "retire", "receipt", "stage", "republish"} {
 		t.Run("between/"+action, func(t *testing.T) {
 			op := newWriterOperation(t, action)
 			root := op.input.root
@@ -249,7 +263,7 @@ func TestInstallationWriterCancellation(t *testing.T) {
 			}
 		})
 	}
-	for _, action := range []string{"activate", "discard", "retire", "stage"} {
+	for _, action := range []string{"activate", "discard", "retire", "stage", "republish"} {
 		t.Run(action, func(t *testing.T) {
 			op := newWriterOperation(t, action)
 			root := op.input.root
@@ -369,7 +383,7 @@ func TestInstallationWriterExchange(t *testing.T) {
 		}
 		requireUnchangedInstallation(t, root, before)
 	})
-	for _, action := range []string{"stage", "activate", "discard", "retire", "receipt", "reconcile", "cleanup"} {
+	for _, action := range []string{"stage", "activate", "discard", "retire", "receipt", "reconcile", "republish", "cleanup"} {
 		steps := expectedWriterSteps(action)
 		if action == "cleanup" {
 			steps = []string{"remove component app", "unseal generation", "remove generation"}

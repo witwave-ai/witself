@@ -27,8 +27,9 @@ const (
 	RepairBinariesUnavailable RepairReason = "binaries_unavailable"
 	RepairNotStopped          RepairReason = "not_stopped"
 	RepairWriteFailed         RepairReason = "write_failed"
-	// These two say what the entry needs. They stand in place of RepairNone when
-	// the repair changed nothing, so they never hide a fault.
+	// These two say what the entry or the record service/binding.json needs. They
+	// stand in place of RepairNone when the repair changed nothing, so they never
+	// hide a fault.
 	RepairEntryBlocked      RepairReason = "entry_blocked"
 	RepairReinstallRequired RepairReason = "reinstall_required"
 )
@@ -46,7 +47,9 @@ const (
 )
 
 // RepairEntryState says what a repair knows about the installation's entry, the
-// link directly below the root that names the activated generation's host.
+// link directly below the root that names the activated generation's host. It is
+// RepairEntryWritten also when the repair wrote the record service/binding.json,
+// with or without the entry; RepairEntry's Binding and Alone tell them apart.
 type RepairEntryState string
 
 // The zero value is RepairEntryNotChecked.
@@ -56,8 +59,9 @@ const (
 	RepairEntryWritten    RepairEntryState = "written"
 )
 
-// RepairEntryCause says why the entry was not checked. It is no reason of the
-// repair: the fault repair runs after every one of them.
+// RepairEntryCause says why the entry was not checked, or beside RepairEntryRight
+// why the record service/binding.json was not. It is no reason of the repair: the
+// fault repair runs after every one of them.
 type RepairEntryCause string
 
 // RepairCauseNone is the zero value. It also stands for a root without a
@@ -76,15 +80,41 @@ const (
 	RepairCauseIncomplete  RepairEntryCause = "incomplete"
 )
 
-// RepairEntry is the entry's part of a RepairResult.
+// RepairBindingLeaf is RepairEntry's Leaf when RepairCauseBlocked is about the
+// record in the installation's service folder and not about a name directly below
+// the root.
+const RepairBindingLeaf = trust.ServiceBindingLeaf
+
+// RepairBindingState says what a repair knows about the record
+// service/binding.json, when there is something to say about it.
+type RepairBindingState string
+
+// RepairBindingUnsaid is the zero value: the result is about the entry alone.
+// RepairBindingUnsure means that the record's writing began, so it may have been
+// changed. RepairBindingRefused means that the record could not be checked or
+// written and was not touched. A cancelled command never has it.
+const (
+	RepairBindingUnsaid  RepairBindingState = ""
+	RepairBindingWritten RepairBindingState = "written"
+	RepairBindingUnsure  RepairBindingState = "unsure"
+	RepairBindingRefused RepairBindingState = "refused"
+)
+
+// RepairEntry is the part of a RepairResult about the installation's entry and
+// about the record service/binding.json.
 type RepairEntry struct {
 	State RepairEntryState
 	Cause RepairEntryCause
-	// Leaf is the name directly below the root that RepairCauseBlocked is about,
-	// never a path.
-	Leaf string
+	// Leaf is the name that RepairCauseBlocked is about, never a path: one
+	// directly below the root, or RepairBindingLeaf.
+	Leaf    string
+	Binding RepairBindingState
+	// Alone says that this repair did not touch the entry, so what it wrote or
+	// may have changed is the record only.
+	Alone bool
 	// Cancelled says that the command was cancelled before the entry was
-	// checked. It is set beside RepairNone only.
+	// checked, or beside RepairEntryRight before the record was written. It is
+	// set beside RepairNone only.
 	Cancelled bool
 	// NoDescriptor says that the entry was written below a root without a
 	// service record, as a removal that was cut off leaves it.
@@ -115,8 +145,8 @@ type RepairResult struct {
 	Registration RepairRegistration
 	// Unit is the recorded unit's name, validated against the installation ID.
 	Unit string
-	// Entry says what happened to the installation's entry before the fault
-	// repair.
+	// Entry says what happened to the installation's entry and to the record
+	// service/binding.json before the fault repair.
 	Entry RepairEntry
 	// EndedAtEntry says that the repair ended before the fault repair, so it
 	// says nothing about a fault.
@@ -124,26 +154,47 @@ type RepairResult struct {
 }
 
 // repairEntryOutcome is what the step before the fault repair knows about the
-// entry. The cause is the one found before the republication was tried; without
-// one, a republication that was not tried has nothing to say. A reason that is
-// not empty ends the repair: the entry was written or may have been, and the
-// command failed or was cancelled.
+// entry and the record. The cause is the one found before the republication was
+// tried; without one, a republication that was not tried has nothing to say. A
+// reason that is not empty ends the repair: the entry or the record was written
+// or may have been, and the command failed or was cancelled.
 func repairEntryOutcome(tried bool, cause RepairEntryCause, got trust.RepublishResult, err error, cancelled bool) (RepairEntry, RepairReason) {
+	var entry RepairEntry
+	switch {
+	case got.BindingWritten:
+		entry.Binding = RepairBindingWritten
+	case got.BindingMayHaveWritten:
+		entry.Binding = RepairBindingUnsure
+	case got.BindingRefused && !cancelled:
+		entry.Binding = RepairBindingRefused
+	}
 	switch {
 	case !tried && cause == RepairCauseNone:
 		return RepairEntry{}, ""
-	case err != nil && got.MayHaveWritten && cancelled:
-		return RepairEntry{}, RepairNotStopped
-	case err != nil && got.MayHaveWritten:
-		return RepairEntry{}, RepairWriteFailed
-	case got.Written && cancelled:
-		return RepairEntry{State: RepairEntryWritten}, RepairNotStopped
-	case got.Written:
-		return RepairEntry{State: RepairEntryWritten}, ""
-	case got.Right:
-		return RepairEntry{State: RepairEntryRight}, ""
+	case got.Written, got.BindingWritten, err != nil && (got.MayHaveWritten || got.BindingMayHaveWritten):
+		if got.Written || got.BindingWritten {
+			entry.State = RepairEntryWritten
+		}
+		entry.Alone = !got.Written && !got.MayHaveWritten
+		switch {
+		case cancelled:
+			return entry, RepairNotStopped
+		case err != nil:
+			return entry, RepairWriteFailed
+		}
+		return entry, ""
 	case got.Leaf != "":
-		return RepairEntry{Cause: RepairCauseBlocked, Leaf: got.Leaf}, ""
+		entry.Cause, entry.Leaf = RepairCauseBlocked, got.Leaf
+		return entry, ""
+	case got.Right:
+		entry.State = RepairEntryRight
+		switch {
+		case err != nil && cancelled:
+			entry.Cancelled = got.BindingDue
+		case err != nil:
+			entry.Cause = RepairCauseUnreadable
+		}
+		return entry, ""
 	case cancelled:
 		return RepairEntry{Cancelled: true}, ""
 	case !tried:
@@ -159,7 +210,8 @@ func repairEntryOutcome(tried bool, cause RepairEntryCause, got trust.RepublishR
 	default:
 		cause = RepairCauseUnreadable
 	}
-	return RepairEntry{Cause: cause}, ""
+	entry.Cause = cause
+	return entry, ""
 }
 
 // withEntry adds the entry to the fault repair's result. Only a RepairNone that

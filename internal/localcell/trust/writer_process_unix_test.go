@@ -251,13 +251,15 @@ func TestInstallationWriterKill(t *testing.T) {
 			t.Fatal("repeated activation did not commit its receipt")
 		}
 	})
-	for _, action := range []string{"stage", "activate", "reconcile", "discard", "retire", "receipt"} {
+	for _, action := range []string{"stage", "activate", "reconcile", "discard", "retire", "receipt", "republish"} {
 		steps := expectedWriterSteps(action)
 		for i, step := range steps {
 			record := strings.HasPrefix(step, "rename ") || strings.HasPrefix(step, "published ")
 			extracting := action == "stage" && (step == "chmod component postgresql" || step == "temporary handoff.json")
 			removing := action == "retire" && step == "remove generation"
-			if !record && !extracting && !removing {
+			// Before it the entry is right and nothing of the record has begun.
+			binding := action == "republish" && step == "temporary binding.json"
+			if !record && !extracting && !removing && !binding {
 				continue
 			}
 			cut := fmt.Sprintf("%02d-%s", i, step)
@@ -294,6 +296,9 @@ func TestInstallationWriterKill(t *testing.T) {
 				}
 				if action == "stage" {
 					checkInterruptedStage(t, op, committed)
+				}
+				if action == "republish" {
+					checkInterruptedRepublication(t, op, step)
 				}
 				if action == "activate" && step == "rename handoff.json" {
 					// The interrupted intent leaves a journal temporary file but neither
@@ -465,6 +470,45 @@ func checkInterruptedStage(t *testing.T, op writerOperation, steps []string) {
 	next := payloadNext(t, f, 2)
 	if _, err := StageGeneration(t.Context(), next.v, next.state, next.set, next.components, next.archives, f.root); err != other {
 		t.Fatalf("other set after interruption returned %s", reasonOf(err))
+	}
+}
+
+func checkInterruptedRepublication(t *testing.T, op writerOperation, step string) {
+	t.Helper()
+	root := op.input.root
+	if text, _ := entryTestLeaf(t, root, installationEntryName); text != installationEntryText(op.generation.Name, op.generation.Host) {
+		t.Fatal("interruption lost the entry that was written before the record")
+	}
+	pair := bindingTestPair(t, root)
+	written := pair
+	written.Revision = bindingTestStaleRevision + 1
+	leftovers := func() []string {
+		names, err := filepath.Glob(filepath.Join(root, "service", ".handoff-tmp-*"))
+		requireInstallationPublishFixture(t, err)
+		return names
+	}
+	want, left := RepublishResult{Right: true, BindingWritten: true, BindingMayHaveWritten: true, BindingDue: true}, 0
+	switch step {
+	case "rename binding.json":
+		left = 1
+	case "published binding.json":
+		want = RepublishResult{Right: true, BindingRight: true}
+	}
+	if want.BindingRight {
+		bindingTestIs(t, root, written)
+	} else if raw, err := os.ReadFile(bindingTestPath(root)); err != nil || string(raw) != bindingTestStale {
+		t.Fatalf("interruption at %q left the record %q", step, raw)
+	}
+	before := leftovers()
+	if len(before) != left {
+		t.Fatalf("interruption at %q left %d temporary files, want %d", step, len(before), left)
+	}
+	if got, err := Republish(t.Context(), root, testInstallationID); err != nil || got != want {
+		t.Fatalf("the next republication gives %+v and %v, want %+v", got, err, want)
+	}
+	bindingTestIs(t, root, written)
+	if !slices.Equal(leftovers(), before) {
+		t.Fatal("the next republication swept the interrupted one's temporary file")
 	}
 }
 

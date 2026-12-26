@@ -369,6 +369,7 @@ func TestWriterSessionReasons(t *testing.T) {
 		ReasonInstallationManaged: "installation_managed", ReasonInstallationOutdated: "installation_outdated",
 		ReasonInstallationRegressed: "installation_regressed", ReasonActivationPendingRetry: "activation_pending_retry",
 		ReasonActivationPendingDiscard: "activation_pending_discard", ReasonActivationPendingReinstall: "activation_pending_reinstall",
+		ReasonServiceBindingInvalid: "service_binding_invalid", ReasonServiceBindingWrite: "service_binding_write_failed",
 	} {
 		if reason.Error() != want {
 			t.Error("unexpected installation reason")
