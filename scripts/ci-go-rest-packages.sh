@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Prints one side of CI's split of the non-store Go packages, one import path
-# per line, for the test steps of the jobs go-rest and go-rest-localcell.
+# Prints one side of the split of the non-store Go packages, one import path per
+# line, for the test steps of the jobs go-rest and go-rest-localcell in ci.yml
+# and release.yml.
 #
 #   bash scripts/ci-go-rest-packages.sh rest       every non-store package but one
 #   bash scripts/ci-go-rest-packages.sh localcell  that one package
 #
-# Both sides come from one checked `go list ./...`, with the store packages
-# dropped by the rule the release workflow's go-rest applies inline
-# (grep -vE '/internal/store(/|$)'). The split is by whole import path: the
-# packages below internal/localcell (its trust package and any later one)
-# belong to rest. rest keeps the listing's order.
+# Both sides come from one checked `go list ./...`, with internal/store and the
+# packages below it dropped: the job go-store tests those. The split is by whole
+# import path: the packages below internal/localcell (its trust package and any
+# later one) belong to rest. rest keeps the listing's order.
 #
 # A listing that fails (even after printing some lines), an empty line in it,
 # the split-out package absent or listed more than once, an empty side, or a
