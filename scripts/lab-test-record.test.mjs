@@ -666,12 +666,42 @@ test('the workflow test turns red for each of these changes, for its own reason'
   });
 });
 
-test('pull requests and main run this test in CI', () => {
+function assertCI(ci) {
+  assert.ok(Object.hasOwn(ci.on, 'pull_request') && ci.on.push.branches.includes('main'), 'CI runs for pull requests and main');
+  const runsIt = step => String(step.run).includes('scripts/lab-test-record.test.mjs');
+  assert.deepEqual(Object.keys(ci.jobs).filter(job => ci.jobs[job].steps?.some(runsIt)), ['changes'], 'one job runs it, the one with the other script tests');
+  const {steps, ...job} = ci.jobs.changes;
+  assert.deepEqual([job.if, job['continue-on-error']], [undefined, undefined], 'that job always runs, and its failure counts');
+  assert.deepEqual(steps.filter(runsIt), [{name: 'lab test record and its workflow contract checks', 'timeout-minutes': 5, run: 'node --test scripts/lab-test-record.test.mjs'}],
+    'the step always runs, and its failure counts');
+  const node = steps.findIndex(step => /^actions\/setup-node@[0-9a-f]{40}$/.test(step.uses));
+  assert.ok(node >= 0 && node < steps.findIndex(runsIt), 'the pinned Node is there before it');
+  assert.deepEqual([steps[node].if, steps[node].with], [undefined, {'node-version': 22}], 'the pinned Node is the one the workflow uses');
+}
+
+test('pull requests and main run this test in CI, on the pinned Node', () => {
   const [ci] = parse([read('.github/workflows/ci.yml')]);
-  assert.ok(Object.hasOwn(ci.on, 'pull_request') && ci.on.push.branches.includes('main'));
-  const found = Object.entries(ci.jobs).flatMap(([job, {steps = []}]) => steps.filter(step => String(step.run).includes('scripts/lab-test-record.test.mjs')).map(step => [job, step]));
-  assert.deepEqual(found.map(([job]) => job), ['helm-full']);
-  assert.deepEqual([found[0][1].run, found[0][1].if, found[0][1]['continue-on-error']], ['node --test scripts/lab-test-record.test.mjs', undefined, undefined]);
+  assertCI(ci);
+  const at = steps => steps.findIndex(step => String(step.run).includes('lab-test-record'));
+  const node = steps => steps.findIndex(step => String(step.uses).startsWith('actions/setup-node@'));
+  for (const [name, message, change] of [
+    ['no pull requests', 'CI runs for pull requests and main', ({on}) => { delete on.pull_request; }],
+    ['not there', 'one job runs it, the one with the other script tests', (_, steps) => { steps.splice(at(steps), 1); }],
+    ['in the job without the pinned Node', 'one job runs it, the one with the other script tests', ({jobs}, steps) => { jobs['helm-full'].steps.push(...steps.splice(at(steps), 1)); }],
+    ['in a job that can be skipped', 'that job always runs, and its failure counts', ({jobs}) => { jobs.changes.if = "github.event_name == 'push'"; }],
+    ['a step that can be skipped', 'the step always runs, and its failure counts', (_, steps) => { steps[at(steps)].if = 'false'; }],
+    ['a failure that does not count', 'the step always runs, and its failure counts', (_, steps) => { steps[at(steps)]['continue-on-error'] = true; }],
+    ['a failure that is hidden', 'the step always runs, and its failure counts', (_, steps) => { steps[at(steps)].run += ' || true'; }],
+    ['no limit on its time', 'the step always runs, and its failure counts', (_, steps) => { delete steps[at(steps)]['timeout-minutes']; }],
+    ['no pinned Node', 'the pinned Node is there before it', (_, steps) => { steps.splice(node(steps), 1); }],
+    ['a Node that is not pinned', 'the pinned Node is there before it', (_, steps) => { steps[node(steps)].uses = 'actions/setup-node@v7'; }],
+    ['the pinned Node after it', 'the pinned Node is there before it', (_, steps) => { steps.push(...steps.splice(node(steps), 1)); }],
+    ['another Node', 'the pinned Node is the one the workflow uses', (_, steps) => { steps[node(steps)].with['node-version'] = 20; }],
+  ]) {
+    const changed = structuredClone(ci);
+    change(changed, changed.jobs.changes.steps);
+    assert.throws(() => assertCI(changed), error => { assert.equal(error.message.split('\n')[0], message, name); return true; }, name);
+  }
 });
 
 test('no program this test starts can wait without end', () => {
