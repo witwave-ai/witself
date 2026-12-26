@@ -103,6 +103,9 @@ func TestProducerScript(t *testing.T) {
 		run := newRun(t, "volume", "", large, short, free)
 		id := run.requireVerified(t, "container volume", digest)
 		container, volume := producerNames(id)
+		if !strings.Contains(run.output, "Restoring into Docker volume "+volume+" (plaintext until removed)...") {
+			t.Fatalf("producer did not announce restore volume %s", volume)
+		}
 		if !slices.ContainsFunc(run.docker, func(call []string) bool {
 			return slices.Equal(call, []string{"volume", "create", "--label", producerLabel + id, volume})
 		}) {
@@ -143,6 +146,9 @@ func TestProducerScript(t *testing.T) {
 		run := newRun(t, "volume", "volume_collision", large, fit, free)
 		_, volume := producerNames(run.requireStatus(t, "pending"))
 		run.requireFailure(t, "could not prove restore volume "+volume+" is absent before creation")
+		if strings.Contains(run.output, "may hold a plaintext restore") {
+			t.Fatal("pre-existing volume refusal reported a leftover restore")
+		}
 		if run.volumeCreated() {
 			t.Fatal("attempted creation over the pre-existing volume")
 		}
@@ -192,7 +198,13 @@ func TestProducerScript(t *testing.T) {
 	for _, signal := range []struct {
 		name string
 		exit int
-	}{{"TERM", 143}, {"INT", 130}} {
+	}{
+		{"TERM", 143},
+		// A test binary started with SIGINT ignored cannot observe exit 130.
+		{"INT", 130},
+		{"HUP", 129},
+		{"QUIT", 131},
+	} {
 		t.Run("14_signal_"+signal.name, func(t *testing.T) {
 			run := newRun(t, "volume", signal.name, large, fit, free)
 			if run.exit != signal.exit {
@@ -209,6 +221,185 @@ func TestProducerScript(t *testing.T) {
 			t.Fatalf("invalid storage flag reached Docker or kubectl: docker=%q kubectl=%q", run.docker, run.kube)
 		}
 	})
+	t.Run("16_typed_inspect_failure", func(t *testing.T) {
+		t.Run("volume", func(t *testing.T) {
+			run := newRun(t, "volume", "volume_inspect_fails", large, fit, free)
+			id := run.requireStatus(t, "pending")
+			_, volume := producerNames(id)
+			run.requireFailure(t, "could not prove restore volume "+volume+" is absent")
+			run.requireFailure(t, "Docker volume "+volume+" may hold a plaintext restore")
+			run.requireFailure(t, "docker volume rm "+volume)
+			run.requireNoVolumeRemoval(t)
+			if label := run.volumeLabel(t, volume); label != id {
+				t.Fatalf("uninspectable restore volume label = %q, want %q", label, id)
+			}
+			if len(run.entries(t, "containers")) != 0 {
+				t.Fatal("volume inspect failure left the restore container")
+			}
+		})
+		t.Run("container", func(t *testing.T) {
+			run := newRun(t, "tmpfs", "container_inspect_fails", large, fit, free)
+			id := run.requireStatus(t, "pending")
+			container, _ := producerNames(id)
+			run.requireFailure(t, "could not prove restore container "+container+" is absent")
+			run.requireFailure(t, containerCleanupWarning(container))
+			if _, err := os.Stat(filepath.Join(run.root, "containers", container)); err != nil {
+				t.Fatalf("uninspectable restore container was not preserved: %v", err)
+			}
+		})
+	})
+	t.Run("17_second_term", func(t *testing.T) {
+		run := newRun(t, "volume", "second_term", large, fit, free)
+		if run.exit != 143 {
+			t.Fatalf("two TERM signals exited %d, want 143:\n%s", run.exit, run.output)
+		}
+		run.requireStatus(t, "pending")
+		if _, err := os.Stat(filepath.Join(run.root, "second-term-sent")); err != nil {
+			t.Fatalf("docker stop did not send the second TERM: %v", err)
+		}
+		run.requireRemoved(t)
+	})
+	t.Run("18_volume_creation", func(t *testing.T) {
+		t.Run("unexpected_label", func(t *testing.T) {
+			run := newRun(t, "volume", "create_wrong_label", large, fit, free)
+			_, volume := producerNames(run.requireStatus(t, "pending"))
+			run.requireFailure(t, "restore volume "+volume+" has an unexpected backup-id label")
+			run.requireNoVolumeRemoval(t)
+			if label := run.volumeLabel(t, volume); label != "another-backup" {
+				t.Fatalf("volume created with a foreign label was not preserved: label=%q", label)
+			}
+		})
+		t.Run("partial_creation", func(t *testing.T) {
+			run := newRun(t, "volume", "create_then_fail", large, fit, free)
+			_, volume := producerNames(run.requireStatus(t, "pending"))
+			run.requireFailure(t, "could not create restore volume "+volume)
+			if !slices.ContainsFunc(run.docker, func(call []string) bool {
+				return slices.Equal(call, []string{"volume", "rm", volume})
+			}) {
+				t.Fatalf("partial creation did not trigger removal of volume %s", volume)
+			}
+			run.requireRemoved(t)
+		})
+	})
+	t.Run("19_container_label_changed", func(t *testing.T) {
+		run := newRun(t, "volume", "container_label_changed", large, fit, free)
+		container, volume := producerNames(run.requireStatus(t, "pending"))
+		run.requireFailure(t, "refusing to remove unverified container "+container)
+		warning := containerCleanupWarning(container)
+		run.requireFailure(t, warning)
+		volumeWarning := "Docker volume " + volume + " may hold a plaintext restore"
+		run.requireFailure(t, volumeWarning)
+		if strings.Index(run.output, warning) >= strings.Index(run.output, volumeWarning) {
+			t.Fatal("container cleanup instructions must precede the volume warning")
+		}
+		if contents, err := os.ReadFile(filepath.Join(run.root, "containers", container)); err != nil ||
+			string(contents) != "another-backup\n"+volume {
+			t.Fatalf("relabeled container was not preserved: state=%q err=%v", contents, err)
+		}
+	})
+	t.Run("20_data_directory_outside_mount", func(t *testing.T) {
+		for _, scenario := range []string{"unrelated_path", "sibling_path"} {
+			t.Run(scenario, func(t *testing.T) {
+				run := newRun(t, "volume", scenario, large, fit, free)
+				run.requireFailure(t, "restore PostgreSQL data_directory is outside "+producerMount)
+				run.requireStatus(t, "pending")
+				run.requireRemoved(t)
+			})
+		}
+	})
+	// With WAL capped, these source sizes need exactly 4 GiB and 4 GiB + 1 byte.
+	const exactSource, aboveSource = "1860406841", "1860406842"
+	t.Run("21_tmpfs_threshold", func(t *testing.T) {
+		t.Run("exact", func(t *testing.T) {
+			run := newRun(t, "tmpfs", "", exactSource, fit, free)
+			run.requireMount(t, "--tmpfs", producerMount+":rw,nosuid,nodev,noexec,size=4g")
+			run.requireVerified(t, "container tmpfs", digest)
+			run.requireRemoved(t)
+		})
+		t.Run("one_byte_over", func(t *testing.T) {
+			run := newRun(t, "tmpfs", "", aboveSource, fit, free)
+			run.requireMount(t, "--tmpfs", producerMount+":rw,nosuid,nodev,noexec,size=4097m")
+			run.requireVerified(t, "container tmpfs", digest)
+			run.requireRemoved(t)
+		})
+	})
+	t.Run("22_volume_threshold", func(t *testing.T) {
+		t.Run("exact", func(t *testing.T) {
+			run := newRun(t, "volume", "", exactSource, fit, "4194304")
+			run.requireVerified(t, "container volume", digest)
+			run.requireRemoved(t)
+		})
+		t.Run("one_kib_short", func(t *testing.T) {
+			run := newRun(t, "volume", "", exactSource, fit, "4194303")
+			run.requireEarlyRefusal(t, "restore needs 4096 MiB; Docker volume has 4095 MiB available")
+			run.requireRemoved(t)
+		})
+	})
+	t.Run("23_failed_capture_with_output", func(t *testing.T) {
+		t.Run("memory", func(t *testing.T) {
+			run := newRun(t, "tmpfs", "memory_capture_fails", small, fit, free)
+			run.requireEarlyRefusal(t, "could not read Docker MemTotal")
+		})
+		t.Run("source_size", func(t *testing.T) {
+			run := newRun(t, "tmpfs", "size_capture_fails", small, fit, free)
+			run.requireEarlyRefusal(t, "could not read pg_database_size from the source PostgreSQL")
+		})
+		t.Run("volume_space", func(t *testing.T) {
+			run := newRun(t, "volume", "df_capture_fails", small, fit, free)
+			run.requireEarlyRefusal(t, "could not read Docker volume free space (expected two df -Pk lines)")
+		})
+		t.Run("pgvector", func(t *testing.T) {
+			run := newRun(t, "volume", "pgvector_capture_fails", small, fit, free)
+			run.requireFailure(t, "could not read pgvector availability from the restore image")
+			run.requireStatus(t, "pending")
+			run.requireRemoved(t)
+		})
+	})
+	t.Run("24_force_rm_fallback", func(t *testing.T) {
+		run := newRun(t, "volume", "force_rm", large, fit, free)
+		container, _ := producerNames(run.requireVerified(t, "container volume", digest))
+		plain := slices.IndexFunc(run.docker, func(call []string) bool {
+			return slices.Equal(call, []string{"rm", "--volumes", container})
+		})
+		if plain < 0 || !slices.ContainsFunc(run.docker[plain+1:], func(call []string) bool {
+			return slices.Equal(call, []string{"rm", "--volumes", "--force", container})
+		}) {
+			t.Fatalf("plain removal of %s was not followed by forced removal", container)
+		}
+		run.requireRemoved(t)
+	})
+	t.Run("25_dead_output_reader", func(t *testing.T) {
+		for _, scenario := range []string{"dead_stdout", "dead_stdout_and_stderr"} {
+			t.Run(scenario, func(t *testing.T) {
+				run := newRun(t, "volume", scenario, large, fit, free)
+				if run.exit != 141 {
+					t.Fatalf("closing the output pipe after detach exited %d, want 141:\n%s", run.exit, run.output)
+				}
+				run.requireStatus(t, "pending")
+				run.requireRemoved(t)
+			})
+		}
+	})
+	t.Run("26_missing_tmpdir", func(t *testing.T) {
+		run := newRun(t, "tmpfs", "missing_tmpdir", large, fit, free)
+		if run.exit == 0 {
+			t.Fatal("missing TMPDIR allowed verification with a still-listed container")
+		}
+		if len(run.entries(t, "output")) == 0 {
+			run.requireFailure(t, "expected exactly one ready PostgreSQL primary pod")
+			t.Log("the earlier pod-selection here-string failed before a manifest could be written")
+			return
+		}
+		container, _ := producerNames(run.requireStatus(t, "pending"))
+		run.requireFailure(t, "could not prove restore container "+container+" is absent")
+		if _, err := os.Stat(filepath.Join(run.root, "containers", container)); err != nil {
+			t.Fatalf("missing TMPDIR row did not preserve the uninspectable container: %v", err)
+		}
+	})
+}
+
+func containerCleanupWarning(name string) string {
+	return "restore container " + name + " may still hold a plaintext restore; verify its backup-id label, then remove it with: docker rm --force --volumes " + name
 }
 
 func producerTools(t *testing.T) (string, []string) {
@@ -296,17 +487,27 @@ exec "$@"
 	if mode != "" {
 		args = append(args, "--restore-storage", mode)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bash, args...)
+	cmd.WaitDelay = 5 * time.Second
+	tmp := filepath.Join(root, "tmp")
+	if scenario == "missing_tmpdir" {
+		tmp = filepath.Join(root, "missing-tmp")
+	}
 	cmd.Env = []string{
 		"PATH=" + strings.Join(append([]string{bin}, toolDirs...), string(os.PathListSeparator)),
-		"HOME=" + filepath.Join(root, "home"), "TMPDIR=" + filepath.Join(root, "tmp"),
+		"HOME=" + filepath.Join(root, "home"), "TMPDIR=" + tmp,
 		"STUB_DIR=" + bin, "STUB_ROOT=" + root, "STUB_BINARY=" + binary, "STUB_SCENARIO=" + scenario,
 		"STUB_SIZE=" + size, "STUB_MEMORY=" + memory, "STUB_AVAILABLE=" + available,
 		"GORACE=atexit_sleep_ms=0",
 	}
-	output, err := cmd.CombinedOutput()
+	var output []byte
+	if scenario == "dead_stdout" || scenario == "dead_stdout_and_stderr" {
+		output, err = runProducerClosingOutput(t, ctx, cancel, cmd, root, scenario == "dead_stdout_and_stderr")
+	} else {
+		output, err = cmd.CombinedOutput()
+	}
 	run := producerRun{root: root, output: string(output)}
 	if err != nil {
 		var exit *exec.ExitError
@@ -326,6 +527,70 @@ exec "$@"
 	run.docker = run.readCalls(t, "docker")
 	run.kube = run.readCalls(t, "kubectl")
 	return run
+}
+
+func runProducerClosingOutput(t *testing.T, ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, root string, closeStderr bool) ([]byte, error) {
+	t.Helper()
+	fifo := filepath.Join(root, "resume-detach")
+	if output, err := exec.CommandContext(ctx, "mkfifo", fifo).CombinedOutput(); err != nil {
+		t.Fatalf("create detach FIFO: %v\n%s", err, output)
+	}
+	resume, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resume.Close()
+
+	newPipe := func() (*os.File, *os.File) {
+		t.Helper()
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			reader.Close()
+			writer.Close()
+		})
+		return reader, writer
+	}
+	ready, notify := newPipe()
+	stdout, stdoutWriter := newPipe()
+	cmd.ExtraFiles = []*os.File{notify}
+	cmd.Stdout = stdoutWriter
+	var stderrOutput bytes.Buffer
+	var stderr, stderrWriter *os.File
+	cmd.Stderr = &stderrOutput
+	if closeStderr {
+		stderr, stderrWriter = newPipe()
+		cmd.Stderr = stderrWriter
+	}
+	deadline, _ := ctx.Deadline()
+	if err := ready.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	notify.Close()
+	stdoutWriter.Close()
+	if closeStderr {
+		stderrWriter.Close()
+	}
+	var token [1]byte
+	_, readyErr := io.ReadFull(ready, token[:])
+	stdout.Close()
+	if closeStderr {
+		stderr.Close()
+	}
+	_, releaseErr := resume.Write([]byte{1})
+	if readyErr != nil || token[0] != 1 || releaseErr != nil {
+		cancel()
+		err := cmd.Wait()
+		t.Fatalf("detach did not rendezvous with the output reader: ready=%v token=%d release=%v wait=%v\n%s",
+			readyErr, token[0], releaseErr, err, &stderrOutput)
+	}
+	err = cmd.Wait()
+	return stderrOutput.Bytes(), err
 }
 
 func (run producerRun) readCalls(t *testing.T, name string) [][]string {
@@ -578,37 +843,45 @@ func (s producerStub) docker(args []string) int {
 	case slices.Equal(args, []string{"info"}):
 		return 0
 	case slices.Equal(args, []string{"info", "--format", "{{.MemTotal}}"}):
-		return stubPrint(os.Getenv("STUB_MEMORY"))
+		fmt.Println(os.Getenv("STUB_MEMORY"))
+		if s.scenario == "memory_capture_fails" {
+			return 1
+		}
+		return 0
 	case slices.Equal(args, []string{"image", "inspect", "--format", "{{.Id}}", producerImage}):
 		return stubPrint(imageID)
 	case slices.Equal(args, []string{"ps", "--all", "--format", namesFormat}):
 		return s.list("containers")
 	case slices.Equal(args, []string{"volume", "ls", "--quiet"}):
 		return s.list("volumes")
-	case len(args) == 2 && args[0] == "inspect":
-		// Docker's untyped inspect falls through to a volume of the same name.
-		return s.inspect(false, args[1], true, false)
-	case len(args) == 4 && slices.Equal(args[:3], []string{"inspect", "--format", labelFormat}):
-		return s.inspect(false, args[3], true, true)
 	case len(args) == 3 && slices.Equal(args[:2], []string{"container", "inspect"}):
-		return s.inspect(false, args[2], false, false)
+		return s.inspect("containers", args[2], false)
 	case len(args) == 5 && slices.Equal(args[:4], []string{"container", "inspect", "--format", labelFormat}):
-		return s.inspect(false, args[4], false, true)
+		return s.inspect("containers", args[4], true)
 	case len(args) == 5 && slices.Equal(args[:4], []string{"volume", "inspect", "--format", volumeLabelFormat}):
-		return s.inspect(true, args[4], false, true)
+		return s.inspect("volumes", args[4], true)
 	case len(args) == 5 && slices.Equal(args[:3], []string{"volume", "create", "--label"}):
 		return s.createVolume(args[3], args[4])
 	case len(args) == 3 && slices.Equal(args[:2], []string{"volume", "rm"}):
 		return s.removeVolume(args[2])
 	case len(args) == 4 && slices.Equal(args[:3], []string{"stop", "--time", "10"}):
-		return s.inspect(false, args[3], false, false)
+		if s.scenario == "second_term" {
+			s.signalScript(syscall.SIGTERM)
+			s.write("second-term-sent", "")
+		}
+		return s.inspect("containers", args[3], false)
 	case len(args) >= 2 && args[0] == "rm":
 		name := args[len(args)-1]
 		if !validStubName(name, containerPrefix) {
 			return 97
 		}
-		switch strings.Join(args[1:len(args)-1], " ") {
-		case "", "--volumes", "--force", "--volumes --force":
+		switch {
+		case slices.Equal(args[1:len(args)-1], []string{"--volumes"}):
+			if s.scenario == "force_rm" {
+				return 1
+			}
+			return s.remove("containers", name)
+		case slices.Equal(args[1:len(args)-1], []string{"--volumes", "--force"}):
 			return s.remove("containers", name)
 		}
 	case len(args) >= 2 && args[0] == "run":
@@ -624,20 +897,25 @@ func validStubName(name, prefix string) bool {
 	return ok && len(suffix) == 12 && strings.Trim(suffix, "0123456789abcdef") == ""
 }
 
-func (s producerStub) inspect(volume bool, name string, fallback, formatted bool) int {
-	kind := "containers"
-	if volume {
-		kind = "volumes"
+func (s producerStub) inspect(kind, name string, formatted bool) int {
+	prefix := containerPrefix
+	if kind == "volumes" {
+		prefix = volumePrefix
 	}
-	if !validStubName(name, containerPrefix) && !validStubName(name, volumePrefix) {
+	if !validStubName(name, prefix) {
 		return 97
 	}
 	value, found := s.read(filepath.Join(kind, name))
-	if !found && fallback {
-		value, found = s.read(filepath.Join("volumes", name))
-	}
 	if !found {
 		return 1
+	}
+	if _, restored := s.read("restored"); restored {
+		if kind == "volumes" && s.scenario == "volume_inspect_fails" {
+			return 1
+		}
+		if kind == "containers" && (s.scenario == "container_inspect_fails" || s.scenario == "missing_tmpdir") {
+			return 1
+		}
 	}
 	if formatted {
 		label, _, _ := strings.Cut(value, "\n")
@@ -685,7 +963,13 @@ func (s producerStub) createVolume(labelArg, name string) int {
 		return 97
 	}
 	if _, exists := s.read(filepath.Join("volumes", name)); !exists {
+		if s.scenario == "create_wrong_label" {
+			label = "another-backup"
+		}
 		s.write(filepath.Join("volumes", name), label)
+	}
+	if s.scenario == "create_then_fail" {
+		return 1
 	}
 	return stubPrint(name)
 }
@@ -728,6 +1012,9 @@ func (s producerStub) run(args []string, imageID string) int {
 		if s.scenario == "three_df_lines" {
 			fmt.Println("unexpected third line")
 		}
+		if s.scenario == "df_capture_fails" {
+			return 1
+		}
 		return 0
 	}
 	if len(args) != 15 || !slices.Equal(args[:3], []string{"--detach", "--pull=never", "--name"}) ||
@@ -768,7 +1055,33 @@ func (s producerStub) run(args []string, imageID string) int {
 	if s.scenario == "10b_partial_detach" {
 		return 125
 	}
+	if s.scenario == "dead_stdout" || s.scenario == "dead_stdout_and_stderr" {
+		resume, err := os.Open(filepath.Join(s.root, "resume-detach"))
+		s.must(err)
+		notify := os.NewFile(3, "detach-ready")
+		_, err = notify.Write([]byte{1})
+		s.must(err)
+		s.must(notify.Close())
+		var token [1]byte
+		_, err = io.ReadFull(resume, token[:])
+		s.must(err)
+		s.must(resume.Close())
+		if token[0] != 1 {
+			return 97
+		}
+	}
 	return stubPrint(container)
+}
+
+func (s producerStub) signalScript(signal os.Signal) {
+	pid, err := strconv.Atoi(os.Getenv("STUB_SCRIPT_PID"))
+	s.must(err)
+	if pid <= 1 {
+		s.must(fmt.Errorf("invalid producer script PID %d", pid))
+	}
+	process, err := os.FindProcess(pid)
+	s.must(err)
+	s.must(process.Signal(signal))
 }
 
 func (s producerStub) execDocker(args []string) int {
@@ -789,19 +1102,17 @@ func (s producerStub) execDocker(args []string) int {
 		case "volume_label_changed":
 			_, volume, _ := strings.Cut(state, "\n")
 			s.write(filepath.Join("volumes", volume), "another-backup")
-		case "TERM", "INT":
-			pid, err := strconv.Atoi(os.Getenv("STUB_SCRIPT_PID"))
-			s.must(err)
-			if pid <= 1 {
-				return 97
-			}
-			process, err := os.FindProcess(pid)
-			s.must(err)
-			var signal os.Signal = syscall.SIGTERM
-			if s.scenario == "INT" {
-				signal = os.Interrupt
-			}
-			s.must(process.Signal(signal))
+		case "container_label_changed":
+			_, volume, _ := strings.Cut(state, "\n")
+			s.write(filepath.Join("containers", args[1]), "another-backup\n"+volume)
+		case "TERM", "second_term":
+			s.signalScript(syscall.SIGTERM)
+		case "INT":
+			s.signalScript(os.Interrupt)
+		case "HUP":
+			s.signalScript(syscall.SIGHUP)
+		case "QUIT":
+			s.signalScript(syscall.SIGQUIT)
 		}
 		return 0
 	}
@@ -825,8 +1136,18 @@ func (s producerStub) execDocker(args []string) int {
 	case slices.Equal(options[4:], []string{"--set=ON_ERROR_STOP=1", "--command=SHOW server_version_num;"}):
 		return stubPrint("180004")
 	case slices.Equal(options[4:], []string{"--set=ON_ERROR_STOP=1", "--command=SHOW data_directory;"}):
+		switch s.scenario {
+		case "unrelated_path":
+			return stubPrint("/elsewhere")
+		case "sibling_path":
+			return stubPrint(producerMount + "-other/x")
+		}
 		return stubPrint(producerMount + "/18/docker")
 	case slices.Equal(options[4:], []string{"--set=ON_ERROR_STOP=1", "--command=SELECT count(*) FROM pg_available_extensions WHERE name = 'vector';"}):
+		if s.scenario == "pgvector_capture_fails" {
+			fmt.Println("1")
+			return 1
+		}
 		return stubPrint("1")
 	case len(options) == 7 && slices.Equal(options[4:6], []string{"--field-separator=|", "--set=ON_ERROR_STOP=1"}) &&
 		strings.HasPrefix(options[6], "--command=\n") && strings.Contains(options[6], "FROM public.accounts"):
@@ -870,7 +1191,11 @@ func (s producerStub) kubectl(args []string) int {
 	case "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'vector';":
 		return stubPrint("1")
 	case "SELECT pg_database_size(current_database());":
-		return stubPrint(os.Getenv("STUB_SIZE"))
+		fmt.Println(os.Getenv("STUB_SIZE"))
+		if s.scenario == "size_capture_fails" {
+			return 1
+		}
+		return 0
 	}
 	return 97
 }

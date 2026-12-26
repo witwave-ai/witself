@@ -1301,7 +1301,8 @@ dispose of the target after a failure too and never reuse it.
 
 Before running `scripts/roll-cell.sh` for a release that can advance the
 database schema, run the encrypted logical backup and disposable restore drill
-for **both** reviewed Civo production databases. `civo-sandbox-use1-serving` is the
+for **both** databases in the selected pair. The backup script accepts three
+reviewed Civo cells. `civo-sandbox-use1-serving` is the
 serving cell in NYC1. `civo-sandbox-use1-backup` is an isolated
 rollback-only drill target registered `backup_validation_target=true` and
 `accepting=false`, with no registered accounts; do not move or import accounts
@@ -1312,8 +1313,7 @@ periodic R2 backup path.
 Use an explicit owner-only kubeconfig/context for each cell, an existing
 mode-0700 output directory outside the checkout, a separate age recipient and
 identity, and a preloaded pgvector image matching the live PostgreSQL major.
-Then follow the two
-exact invocations in
+Then follow the invocations for the selected pair in
 [Civo PostgreSQL pre-migration backup](backup-and-recovery.md#civo-postgresql-pre-migration-backup).
 
 Do not change either GitOps values file until there are two current manifests,
@@ -1339,20 +1339,22 @@ a plaintext dump file. It checks Docker capacity before dumping and restores
 into a local tmpfs by default. `--restore-storage volume` puts the restored
 plaintext database on Docker's disk until the named volume is removed. Use it
 only on a machine with full-disk encryption. Removal does not securely erase
-the data, and an interrupted run can leave the volume behind. Follow the
-[Docker volume cleanup procedure](backup-and-recovery.md#civo-postgresql-pre-migration-backup)
+the data. An interrupted run can leave the restore container and, in volume
+mode, the volume. Follow the
+[Docker volume cleanup procedure](backup-and-recovery.md#clean-up-after-an-interrupted-restore-check)
 if cleanup fails. A `pending` manifest or any nonzero exit blocks the rollout.
 Do not run a live restore as part of this procedure.
 
 `scripts/roll-cell.sh` enforces this gate before it delegates the release pin update
 to the values generator.
 Pass each verified artifact directory with `--backup-evidence` (one per
-reviewed cell); the helper first runs `witself-admin backup-evidence verify
+cell in the selected pair); the helper first runs `witself-admin backup-evidence verify
 --release "$RELEASE_VERSION" --max-age 24h` on those directories and aborts with
 the values file untouched on any nonzero exit, or when no verifier binary is executable.
 `WITSELF_ADMIN_BIN` overrides the binary resolved from `PATH`. For volume-mode
-evidence, build it from a main checkout with volume-mode support, export its
-absolute path, and verify the evidence before starting the release chain.
+evidence, use the `WITSELF_ADMIN_BIN` binary described in
+[Scripted verification of retained pre-migration evidence](backup-and-recovery.md#scripted-verification-of-retained-pre-migration-evidence)
+and verify the evidence before starting the release chain.
 Start the chain only on PASS and use the same binary for both waves. For a release
 that cannot advance the database schema, attest that explicitly with
 `--no-schema-change` instead; the two options are mutually exclusive, and
@@ -1661,6 +1663,8 @@ add `--evidence-max-age DURATION` only to choose another allowed bound.
 The production cell must be provisioned, reachable through its kube context
 and answering `/v1/version`, and
 `witself-admin` must be 0.0.315 or newer.
+For volume-mode evidence, use the `WITSELF_ADMIN_BIN` binary described in
+[Scripted verification of retained pre-migration evidence](backup-and-recovery.md#scripted-verification-of-retained-pre-migration-evidence).
 
 Wave 1 is still `civo-sandbox-use1-backup`. Wave 2 is `civo-prod-use1-serving`,
 read through the kube context `witself-civo-prod-use1-serving`, and the serving
@@ -2009,6 +2013,8 @@ Before an upgrade:
   operation changes K3s, not the application/schema release. Verify the
   artifacts and checksums with `witself-admin backup-evidence verify`, using
   `--cell CELL --release VERSION --max-age 24h` for each artifact directory.
+  For volume-mode evidence, use the `WITSELF_ADMIN_BIN` binary described in
+  [Scripted verification of retained pre-migration evidence](backup-and-recovery.md#scripted-verification-of-retained-pre-migration-evidence).
   This runbook requires evidence from the current maintenance window and at
   most 24 hours old; recreate it if the window slips. Retain the exact backup
   IDs, checksums, age identity access, and a reviewed rebuild/restore plan.

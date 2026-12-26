@@ -1686,9 +1686,10 @@ restore-verified manifest contract.
 
 ### Civo PostgreSQL pre-migration backup
 
-The two reviewed Civo production databases use standalone PostgreSQL on an
-in-cluster persistent volume. `civo-sandbox-use1-serving` in NYC1 is the serving
-cell. `civo-sandbox-use1-backup` is the empty, isolated rollback-only
+The backup script accepts three reviewed Civo cells. The two sandbox cells use
+standalone PostgreSQL on in-cluster persistent volumes.
+`civo-sandbox-use1-serving` in NYC1 is the serving cell.
+`civo-sandbox-use1-backup` is the empty, isolated rollback-only
 drill target, registered `backup_validation_target=true` and `accepting=false`;
 do not place or commit restored accounts there unless it is deliberately
 reclassified.
@@ -1750,10 +1751,12 @@ one eighth of the source size for growth, twice the source size plus 64 MiB
 for WAL (capped at 2048 MiB), and 52 MiB for initialization and filesystem
 overhead to the source size.
 
-Use `--restore-storage tmpfs` (the default) when Docker has enough memory for
-the estimate plus a 512 MiB PostgreSQL server allowance. The script keeps the
-4 GiB tmpfs for smaller restores and rounds larger estimates up to whole MiB
-for the mount size. Tmpfs pages can also be swapped inside the Docker VM.
+Use `--restore-storage tmpfs` (the default) when Docker's total memory covers
+the estimate plus 512 MiB. The check does not subtract memory used by other
+containers, so stop them first or use volume mode. The script keeps the 4 GiB
+tmpfs for smaller restores and rounds larger estimates up to whole MiB for the
+mount size. Tmpfs pages can be swapped to disk, inside the VM on Docker Desktop
+or to host swap on Linux.
 
 Use `--restore-storage volume` when the database exceeds the tmpfs memory
 budget and Docker has enough free disk space for the estimate. Use this mode
@@ -1764,15 +1767,10 @@ space. On Linux the database lives at `<DockerRootDir>/volumes/<name>/_data`.
 Removing the volume does not securely erase its contents. Deleted blocks can
 persist in the disk file, snapshots, or host backups.
 
-SIGKILL, power loss, or a Docker daemon failure can leave the volume behind.
-Once Docker is available, run
-`docker volume ls --filter label=com.witwave.witself.backup-id` to find it.
-Confirm that the volume's label matches the failed run's backup ID and remove
-its disposable container if it still holds the volume. Then run
-`docker volume rm <name>` for that volume.
-
 Run the procedure once per cell immediately before changing GitOps. Store the
-output outside the repository on a protected backup volume:
+output outside the repository on a protected backup volume.
+The serving database exceeds a typical Docker Desktop memory budget, so its
+command selects volume mode while the small backup cell uses the tmpfs default.
 
 ```sh
 VERSION="${RELEASE_VERSION:?set release version without the v prefix}"
@@ -1803,6 +1801,8 @@ scripts/civo-pre-migration-backup.sh \
   --restore-storage volume
 ```
 
+For `civo-prod-use1-serving`, substitute its cell name, kubeconfig and context. Start with tmpfs and use volume mode if the preflight refuses.
+
 For each cell, preserve the `.dump.age`, `.sha256`, and `.json` files together
 and record the manifest's exact `backup_id` and `ciphertext_sha256` in the
 private rollout record. The gate passes only when both manifests report
@@ -1816,6 +1816,24 @@ freeze, a separately reviewed restore plan, and a new destination. After the
 rollout and its rollback window, retain or expire the encrypted bundle under
 the reviewed backup-retention policy; never commit it to Git.
 
+#### Clean up after an interrupted restore check
+
+An interrupted run can leave the restore container (either mode) and, in volume mode, the volume.
+Once Docker is available, look up the objects using the interrupted run's backup ID:
+
+```sh
+docker ps --all --filter "label=com.witwave.witself.backup-id=<backup id>"
+docker volume ls --filter "label=com.witwave.witself.backup-id=<backup id>"
+```
+
+Confirm each leftover's backup-id label. Remove the matching container first,
+then the matching volume in volume mode:
+
+```sh
+docker rm --force --volumes <container>
+docker volume rm <volume>
+```
+
 #### Scripted verification of retained pre-migration evidence
 
 `witself-admin backup-evidence verify` is the scripted, fail-closed form of
@@ -1823,18 +1841,22 @@ the manifest gate above. It re-validates retained artifact directories
 offline — no network, cluster, database, or control-plane access, and it
 never decrypts an artifact.
 
-Volume-mode evidence requires a `witself-admin` built from a main checkout
-that includes volume-mode evidence support. Before starting the release
-chain, build from that checkout and export the binary's absolute path as
-`WITSELF_ADMIN_BIN` because the train changes directory before verification.
-Run `backup-evidence verify` on the evidence with that binary, start the chain
-only on PASS, and keep the same binary for both waves.
+Volume-mode evidence requires a `witself-admin` that accepts `container volume`
+evidence. Use a release that includes this change or, until then, a build
+from a main checkout that does. An older binary reports
+`restore_verification.plaintext_storage` as invalid. Export the binary's
+absolute path as `WITSELF_ADMIN_BIN` because the train changes directory before
+verification. If building it, run the snippet from the root of that checkout.
+Start the release chain only on PASS and keep the same binary for both waves.
+For `--max-age`, use the same value as `--evidence-max-age` if you override it.
+The evidence must still be younger than the limit when the second wave runs.
 
 ```sh
 export WITSELF_ADMIN_BIN=/absolute/path/to/witself-admin
-go build -o "$WITSELF_ADMIN_BIN" ./cmd/witself-admin
+go build -o "$WITSELF_ADMIN_BIN" ./cmd/witself-admin &&
 "$WITSELF_ADMIN_BIN" backup-evidence verify \
   --release "${RELEASE_VERSION:?without the v prefix}" \
+  --max-age 24h \
   --cell civo-sandbox-use1-backup --cell civo-sandbox-use1-serving \
   "$BACKUP_ROOT/${BACKUP_ID:?set the backup-cell backup ID}" \
   "$BACKUP_ROOT/${SERVING_BACKUP_ID:?set the serving-cell backup ID}"
@@ -1864,7 +1886,7 @@ limit exceeds the largest volume currently provisioned for a reviewed cell
 JSON summary create-only with mode 0600 and never overwrites an existing
 file; record it alongside the manifest's `backup_id` and
 `ciphertext_sha256` in the private rollout record. `--cell CELL` (repeatable)
-narrows the required-cell set within the reviewed pair for partial checks;
+narrows the required-cell set within the three reviewed cells for partial checks;
 other cell names are rejected. `--max-age DURATION`
 optionally rejects evidence older than an operator-chosen bound; the standalone
 verifier has no default age limit. The roll scripts apply a 24-hour bound by

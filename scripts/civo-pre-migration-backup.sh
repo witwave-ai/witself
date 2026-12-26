@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Create and restore-verify an encrypted logical PostgreSQL backup before a
-# schema-changing rollout to one of Witself's two serving Civo cells.
+# schema-changing rollout to one of Witself's three reviewed Civo cells.
 #
 # The source path is deliberately read-only. The script performs Kubernetes
 # GETs plus psql/pg_dump reads inside the existing PostgreSQL pod. Restore
@@ -20,7 +20,7 @@ usage: civo-pre-migration-backup.sh \
   --restore-image POSTGRES_IMAGE \
   [--restore-storage tmpfs|volume]
 
-Supported serving cells:
+Reviewed Civo cells:
   civo-sandbox-use1-backup
   civo-sandbox-use1-serving
   civo-prod-use1-serving
@@ -323,17 +323,14 @@ VERIFY_CONTAINER=""
 VERIFY_CONTAINER_CREATED=false
 VERIFY_VOLUME=""
 VERIFY_VOLUME_CREATED=false
+COMPLETED=false
 
 prove_name_absent() {
-  local name="$1"
-  local names
+  local name="$1" names nl=$'\n'
   shift
   names="$("$@")" || return 1
-  if grep -Fxq -- "$name" <<<"$names"; then
-    return 1
-  else
-    [ "$?" -eq 1 ]
-  fi
+  case "$nl$names$nl" in *"$nl$name$nl"*) return 1 ;; esac
+  return 0
 }
 
 inspect_volume_label() {
@@ -341,9 +338,9 @@ inspect_volume_label() {
 }
 
 report_volume_cleanup_needed() {
-  if [ -n "$VERIFY_VOLUME" ]; then
-    printf 'error: Docker volume %s may hold a plaintext restore. Verify its backup-id label before removing it with: docker volume rm %s\n' \
-      "$VERIFY_VOLUME" "$VERIFY_VOLUME" >&2
+  if [ "$VERIFY_VOLUME_CREATED" = true ]; then
+    ( printf 'error: Docker volume %s may hold a plaintext restore. Verify its backup-id label before removing it with: docker volume rm %s\n' \
+      "$VERIFY_VOLUME" "$VERIFY_VOLUME" >&3 ) 3>&2 2>/dev/null || true
   fi
 }
 
@@ -354,7 +351,7 @@ cleanup_verify_container() {
   local label
   if label="$(docker container inspect --format '{{index .Config.Labels "com.witwave.witself.backup-id"}}' "$VERIFY_CONTAINER" 2>/dev/null)"; then
     if [ "$label" != "$BACKUP_ID" ]; then
-      printf 'error: refusing to remove unverified container %s\n' "$VERIFY_CONTAINER" >&2
+      ( printf 'error: refusing to remove unverified container %s\n' "$VERIFY_CONTAINER" >&3 ) 3>&2 2>/dev/null || true
       return 1
     fi
     docker stop --time 10 "$VERIFY_CONTAINER" >/dev/null 2>&1 || true
@@ -362,7 +359,7 @@ cleanup_verify_container() {
       docker rm --volumes --force "$VERIFY_CONTAINER" >/dev/null 2>&1 || return 1
   fi
   if ! prove_name_absent "$VERIFY_CONTAINER" docker ps --all --format '{{.Names}}'; then
-    printf 'error: could not prove restore container %s is absent\n' "$VERIFY_CONTAINER" >&2
+    ( printf 'error: could not prove restore container %s is absent\n' "$VERIFY_CONTAINER" >&3 ) 3>&2 2>/dev/null || true
     return 1
   fi
   VERIFY_CONTAINER_CREATED=false
@@ -375,13 +372,13 @@ cleanup_verify_volume() {
   local label
   if label="$(inspect_volume_label 2>/dev/null)"; then
     if [ "$label" != "$BACKUP_ID" ]; then
-      printf 'error: refusing to remove unverified volume %s\n' "$VERIFY_VOLUME" >&2
+      ( printf 'error: refusing to remove unverified volume %s\n' "$VERIFY_VOLUME" >&3 ) 3>&2 2>/dev/null || true
       return 1
     fi
     docker volume rm "$VERIFY_VOLUME" >/dev/null 2>&1 || return 1
   fi
   if ! prove_name_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
-    printf 'error: could not prove restore volume %s is absent\n' "$VERIFY_VOLUME" >&2
+    ( printf 'error: could not prove restore volume %s is absent\n' "$VERIFY_VOLUME" >&3 ) 3>&2 2>/dev/null || true
     return 1
   fi
   VERIFY_VOLUME_CREATED=false
@@ -389,7 +386,11 @@ cleanup_verify_volume() {
 
 cleanup_verify_target() {
   local failed=false
-  cleanup_verify_container || failed=true
+  if ! cleanup_verify_container; then
+    ( printf 'error: restore container %s may still hold a plaintext restore; verify its backup-id label, then remove it with: docker rm --force --volumes %s\n' \
+      "$VERIFY_CONTAINER" "$VERIFY_CONTAINER" >&3 ) 3>&2 2>/dev/null || true
+    failed=true
+  fi
   cleanup_verify_volume || failed=true
   if [ "$failed" = true ]; then
     report_volume_cleanup_needed
@@ -399,8 +400,14 @@ cleanup_verify_target() {
 
 cleanup() {
   local status=$?
-  trap '' HUP INT TERM
+  trap '' HUP INT QUIT TERM PIPE
   trap - EXIT
+  exec >/dev/null
+  # Drain any failed stdout write before capturing Docker labels.
+  printf '\n'
+  if [ "$COMPLETED" != true ] && [ "$status" -eq 0 ]; then
+    status=1
+  fi
   if ! cleanup_verify_target && [ "$status" -eq 0 ]; then
     status=1
   fi
@@ -414,7 +421,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
+trap 'exit 131' QUIT
 trap 'exit 143' TERM
+trap 'exit 141' PIPE
 
 printf 'Creating encrypted backup %s from %s...\n' "$BACKUP_ID" "$CELL"
 if ! {
@@ -551,9 +560,9 @@ if [ "$RESTORE_STORAGE" = tmpfs ]; then
 else
   VERIFY_VOLUME="witself-pgverify-data-$CONTAINER_SUFFIX"
   if ! prove_name_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
-    report_volume_cleanup_needed
     die "could not prove restore volume $VERIFY_VOLUME is absent before creation"
   fi
+  printf 'Restoring into Docker volume %s (plaintext until removed)...\n' "$VERIFY_VOLUME"
   VERIFY_VOLUME_CREATED=true
   docker volume create --label "com.witwave.witself.backup-id=$BACKUP_ID" "$VERIFY_VOLUME" >/dev/null ||
     die "could not create restore volume $VERIFY_VOLUME"
@@ -607,7 +616,7 @@ PGVECTOR_AVAILABLE="$(
     --set=ON_ERROR_STOP=1 \
     --command="SELECT count(*) FROM pg_available_extensions WHERE name = 'vector';" |
     tr -d '[:space:]'
-)"
+)" || die "could not read pgvector availability from the restore image"
 [ "$PGVECTOR_AVAILABLE" = 1 ] || die "restore image does not expose the pgvector extension"
 
 printf 'Restore-verifying %s in disposable PostgreSQL...\n' "$BACKUP_ID"
@@ -650,6 +659,7 @@ cleanup_verify_target || die "could not clean up the disposable restore target"
 
 VERIFIED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 write_manifest verified "$VERIFIED_AT" "$RESTORED_SCHEMA_VERSION" "$PUBLIC_TABLE_COUNT" "$ACCOUNT_COUNT" "$INVALID_INDEX_COUNT" "$UNVALIDATED_CONSTRAINT_COUNT" "$PGVECTOR_RESTORED"
+COMPLETED=true
 
 printf 'Verified pre-migration backup:\n'
 printf '  backup_id: %s\n' "$BACKUP_ID"

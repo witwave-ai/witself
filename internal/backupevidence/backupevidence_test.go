@@ -814,6 +814,10 @@ func TestDirectoryFloodIsRejectedWithoutListingIt(t *testing.T) {
 }
 
 func TestArtifactSizeBoundBoundaries(t *testing.T) {
+	if maxArtifactBytes != 34359738368 {
+		t.Fatalf("maxArtifactBytes = %d, want 34359738368", maxArtifactBytes)
+	}
+
 	// At the bound: accepted at the manifest stage (the later integrity
 	// check fails only because the real fixture file is small).
 	a, b := makePair(t)
