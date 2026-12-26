@@ -711,25 +711,28 @@ holds. After that a root that holds another installation answers
 judged. The result says whether the entry was right or was written, whether a
 write may have happened, and which name refused. Only a link of the same user is
 ever replaced; anything else found at the entry's name, or at the temporary name
-when the entry has to be written, answers `entry_invalid` with that name. While
-an activation is pending, or without an activated generation, the answer is
+when the entry has to be written, answers `entry_invalid` with that name. If
+something is in the way at `service/binding.json` as well as at the temporary
+name, the answer names `binding.json`, as described below. While an activation
+is pending, or without an activated generation, the answer is
 `handoff_transition_invalid`. Nothing calls `Republish` automatically: its only
 caller is `witself local repair`, before it looks for a fault. Removal deletes
 the entry first.
 
-After the entry, and in every run, `Republish` compares the record
-`service/binding.json` with the activated generation. The record is one JSON
-object with four members: `version` (1), `generation`, `activation_revision`
-(that generation's own, from the journal) and `record_revision` (the record's
-own). It selects nothing either: the journal alone does. A record that names the
-activated generation and its activation revision is right. One that names another
-pair gets the activated generation's pair and the next `record_revision`,
-whatever it named before. One that is missing or damaged, or that names another
-pair and has the greatest `record_revision`, is written new with
-`record_revision` 1, but only if `service/descriptor.json` has the adapter
-`systemd-user` and names the root's entry as its host; otherwise it is left
-alone. No command writes such a descriptor or a first record yet, so
-installations made so far have neither. The folder `service` is never created.
+In every run that gets as far as the entry and is not refused there, `Republish`
+also compares the record `service/binding.json` with the activated generation.
+The record is one JSON object with four members: `version` (1), `generation`,
+`activation_revision` (that generation's own, from the journal) and
+`record_revision` (the record's own). It selects nothing either: the journal
+alone does. A record that names the activated generation and its activation
+revision is right. One that names another pair gets the activated generation's
+pair and the next `record_revision`, whatever it named before. One that is
+missing or damaged, or that names another pair and has the greatest
+`record_revision`, is written new with `record_revision` 1, but only if
+`service/descriptor.json` has the adapter `systemd-user` and names the root's
+entry as its host; otherwise it is left alone. No command writes such a
+descriptor or a first record yet, so installations made so far have neither. The
+folder `service` is never created.
 
 `Republish` looks at the record twice. The first look stands before the entry is
 changed and only refuses. If what stands at the name is not a regular file of
@@ -740,9 +743,11 @@ Either way a missing entry is not restored in that run. The second look stands
 after the entry is right and decides. A write that fails after it began answers
 `service_binding_write_failed`: the record is then the old one or the new one,
 and the next run settles it. When only the record refused, the result still says
-what is known of the entry. Removal deletes the record with the folder `service`.
-A run that is killed during the write can leave a file `.handoff-tmp-*` in
-`service`, which every reader ignores and nothing sweeps.
+what is known of the entry, except when the first look finds a name in the way:
+the result then has only that name. Removal deletes the record with the folder
+`service`. A run that is killed during the write, or whose folder or root
+changes during it, can leave a file `.handoff-tmp-*` in `service`, which every
+reader ignores and nothing sweeps.
 
 Retirement refuses an activated generation, a matching private service
 descriptor, or a running process with the generation host's executable identity.

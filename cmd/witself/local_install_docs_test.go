@@ -217,6 +217,7 @@ func TestLocalInstallGuide(t *testing.T) {
 			"By then the command may have written the entry `witself-service-host` or the record `binding.json`, added journal records,",
 			"It then looks after the record `binding.json` in the folder `service`, which names the activated generation. Installations made so far have no such record, and then there is nothing to write.",
 			"A `binding.json` that names another activation is brought up to date. One that is missing or damaged is written new if the service record names the entry as its host, and is otherwise left alone; in today's installations no service record does.",
+			"If `binding.json` is in the way, an entry that is missing or out of date is not restored either until that name is removed, and the message then names only `binding.json`.",
 			"| The entry or `binding.json` was not checked, or not replaced, because | What to do |",
 			"| The command was cancelled before it checked the entry, or before it wrote `binding.json` again. The message says this beside `none` only. | Run the command again. |",
 			"| A record or the installation could not be read. | Run `witself local status`. If the message tells you to run the command again, do that first. |",

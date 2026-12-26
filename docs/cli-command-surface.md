@@ -7419,7 +7419,10 @@ needs, unless the answer already says it:
 The message does not mention an entry that is right. It is also silent when there
 is none to restore: while no generation is activated, while an activation is
 pending, or when the installation has no manifest. Without a manifest it still
-says that the cell is under maintenance or that a record could not be read.
+says that the cell is under maintenance or that a record could not be read. If
+`binding.json` is in the way, an entry that is missing or out of date is not
+restored either until that name is removed, and the message then names only
+`binding.json`.
 
 A removal deletes the entry first. If a removal of this cell was cut off, a
 repair can restore the entry over a database that is already partly deleted. Do
