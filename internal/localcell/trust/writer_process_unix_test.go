@@ -496,7 +496,7 @@ func checkInterruptedRepublication(t *testing.T, op writerOperation, step string
 	}
 	if want.BindingRight {
 		bindingTestIs(t, root, written)
-	} else if raw := bindingTestRaw(t, root); raw != bindingTestStale {
+	} else if raw, err := os.ReadFile(bindingTestPath(root)); err != nil || string(raw) != bindingTestStale {
 		t.Fatalf("interruption at %q left the record %q", step, raw)
 	}
 	before := leftovers()
