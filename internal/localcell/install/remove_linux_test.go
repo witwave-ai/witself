@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1248,6 +1249,21 @@ func TestRemoveIgnoresBinding(t *testing.T) {
 			}
 		})
 	}
+	// A PostgreSQL that somebody started by hand over a stopped cell can be
+	// missing from its older record. Nothing is open and nothing seems to be
+	// alive, so no repair is due, and the hold refuses the removal.
+	for _, foreign := range []removeForeign{rows[0], rows[1]} {
+		t.Run("unseen_postgres/"+foreign.name, func(t *testing.T) {
+			r, _, _ := removeStopFixture(t)
+			pid := removeUnseenPostgres(t, r.Root)
+			removeMust(t, os.Remove(filepath.Join(r.Root, "journal/operations.jsonl")))
+			foreign.put(t, r.Root)
+			removeKept(t, r, RemoveBusy, RemoveResult{AccountID: "account"})
+			if !removeLives(t, pid) {
+				t.Fatal("the refusal ended PostgreSQL")
+			}
+		})
+	}
 	// Without a descriptor nothing asks for the record, whatever else is there.
 	for _, foreign := range []removeForeign{rows[0], rows[1]} {
 		t.Run("open_install/"+foreign.name, func(t *testing.T) {
@@ -1365,6 +1381,123 @@ func TestRemoveBindingNotInstalled(t *testing.T) {
 	removeGone(t, r, "account")
 	if removeLives(t, pid) {
 		t.Fatal("PostgreSQL survived the second removal")
+	}
+}
+
+// Some cells cannot be settled, whatever programs a removal has. A good record
+// changes none of these answers, and the next removal gives the same one.
+func TestRemoveUnsettled(t *testing.T) {
+	const previous = "linux:previous:1"
+	maintenance := func(t *testing.T, root string) {
+		t.Helper()
+		removeJSON(t, root, "journal/maintenance.json", map[string]any{"generation": 1, "operation_id": "update-1", "since": "2026-01-01T00:00:00Z"})
+	}
+	for _, row := range []struct {
+		name    string
+		put     func(t *testing.T, root string) []int // What has to live on.
+		want    RemoveReason
+		stopped bool // The requested state was written, and nothing else.
+	}{
+		{"server_and_previous_boot", func(t *testing.T, root string) []int {
+			removeProcess(t, root, "worker", exitedRemovalPID(t), previous)
+			return []int{removeLiveServer(t, root)}
+		}, RemoveBusy, false},
+		{"unseen_postgres_and_previous_boot", func(t *testing.T, root string) []int {
+			pid := removeUnseenPostgres(t, root)
+			removeProcess(t, root, "postgres", exitedRemovalPID(t), previous)
+			return []int{pid}
+		}, RemoveBusy, false},
+		{"unreadable_postmaster_and_previous_boot", func(t *testing.T, root string) []int {
+			removeOpenStart(t, root, "postgres")
+			removeProcess(t, root, "postgres", exitedRemovalPID(t), previous)
+			removeWrite(t, root, "pg/postmaster.pid", []byte("invalid"))
+			return nil
+		}, RemoveFailed, false},
+		{"maintenance", func(t *testing.T, root string) []int {
+			maintenance(t, root)
+			return []int{removeLivePostgres(t, root)}
+		}, RemoveBusy, true},
+		{"maintenance_and_nothing_alive", func(t *testing.T, root string) []int {
+			maintenance(t, root)
+			removeOpenOperation(t, root, "start")
+			return nil
+		}, RemoveFailed, true},
+		{"unmatched_server", func(t *testing.T, root string) []int {
+			other := removeChild(t)
+			removeProcess(t, root, "server", other, "wrong")
+			return []int{removeLivePostgres(t, root), other}
+		}, RemoveBusy, true},
+		{"unseen_postgres_at_another_step", func(t *testing.T, root string) []int {
+			pid := removeUnseenPostgres(t, root)
+			removeOpenStart(t, root, "server")
+			return []int{pid}
+		}, RemoveFailed, true},
+		{"unseen_postgres_at_another_step_and_server", func(t *testing.T, root string) []int {
+			pid := removeUnseenPostgres(t, root)
+			removeOpenStart(t, root, "server")
+			return []int{pid, removeLiveServer(t, root)}
+		}, RemoveBusy, true},
+		{"unseen_postgres_without_operation_and_server", func(t *testing.T, root string) []int {
+			pid := removeUnseenPostgres(t, root)
+			removeMust(t, os.Remove(filepath.Join(root, "journal/operations.jsonl")))
+			return []int{pid, removeLiveServer(t, root)}
+		}, RemoveBusy, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, _, d := removeStopFixture(t)
+			removeBinding(t, r.Root, bindingTestRecord(t, d.Payload.Generation))
+			pids := row.put(t, r.Root)
+			before := removeSnapshot(t, filepath.Dir(r.Root))
+			for run := 1; run <= 2; run++ {
+				got, err := Remove(t.Context(), r)
+				if want := (RemoveResult{AccountID: "account"}); err != row.want || got != want {
+					t.Fatalf("removal %d gave %v with %+v, want %v with %+v", run, err, got, row.want, want)
+				}
+				after := removeSnapshot(t, filepath.Dir(r.Root))
+				if name := filepath.Join(r.Root, removeDescriptor); row.stopped {
+					if now := removeDecodeDescriptor(t, after[name].data); now.DesiredState != "stopped" {
+						t.Fatalf("removal %d left the requested state %q", run, now.DesiredState)
+					}
+					after[name] = before[name]
+				}
+				if !maps.Equal(before, after) {
+					t.Fatalf("removal %d changed something else", run)
+				}
+			}
+			for _, pid := range pids {
+				if !removeLives(t, pid) {
+					t.Fatal("a refusal ended a process")
+				}
+			}
+		})
+	}
+}
+
+// removeStopContext ends at the look that removeStopService takes at it. The
+// programs are chosen then, and nothing has been written.
+type removeStopContext struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c removeStopContext) Err() error {
+	var pc [1]uintptr
+	frame, _ := runtime.CallersFrames(pc[:runtime.Callers(2, pc[:])]).Next()
+	if strings.HasSuffix(frame.Function, "/install.removeStopService") {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestRemoveCancelledBeforeRepair(t *testing.T) {
+	r, manager, d := removeStopFixture(t)
+	removeBinding(t, r.Root, bindingTestRecord(t, d.Payload.Generation))
+	pid := removeLivePostgres(t, r.Root)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	removeUnchanged(removeStopContext{ctx, cancel}, t, r, RemoveCancelled, "account")
+	if !removeLives(t, pid) || !slices.Equal(manager.calls, []string{"inspect"}) {
+		t.Fatal("a cancelled removal went on")
 	}
 }
 
