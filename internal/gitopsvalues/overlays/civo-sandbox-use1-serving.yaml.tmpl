@@ -12,7 +12,12 @@ apps:
 {{- end }}
     backup:
       enabled: {{.PostgresBackup}}
-    storage: 8Gi
+    # Grown from 8Gi on 2026-12-26 by an offline expansion of the live claim
+    # (the Civo driver refuses an attached one). A StatefulSet's claim template
+    # is immutable, so this value reaches the live StatefulSet only through an
+    # orphaning replace of that object inside a verified-backup step (runbook
+    # rule R1); the claim itself already holds 30Gi and can never shrink.
+    storage: 30Gi
     # Nano's 192Mi limit exhausted this cell's measured PostgreSQL working set,
     # and micro's 384Mi limit was OOM-killed on 2026-11-10. Small raises the
     # memory limit to 768Mi and the request to 512Mi.

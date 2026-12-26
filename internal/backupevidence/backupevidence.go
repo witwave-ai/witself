@@ -52,8 +52,10 @@ const (
 	// the backup script's fixed 4 GiB tmpfs
 	// (scripts/civo-pre-migration-backup.sh, RESTORE_TMPFS size=4g), so a
 	// genuine verified artifact's compressed dump is necessarily below
-	// 4 GiB — and the source database volume itself is provisioned at 8Gi
-	// (.gitops/charts/apps/values.yaml, apps.civoPostgres.storage). An
+	// 4 GiB — and the source database volume is provisioned at 8Gi by
+	// default (.gitops/charts/apps/values.yaml, apps.civoPostgres.storage;
+	// one cell's overlay raises it to 30Gi, which does not move this bound:
+	// the tmpfs does). An
 	// artifact or manifest claiming more is contradictory evidence, never
 	// data worth hashing. Only verified-status manifests reach hashing at
 	// all; pending or malformed evidence fails before any artifact IO.

@@ -776,7 +776,7 @@ for recovery_phase in restore serving; do
     >"$recovery_apps"
   extract_document Application witself-postgresql "$recovery_apps" "$recovery_postgres"
   require_line "          resourcesPreset: small" "$recovery_postgres"
-  require_line '            size: "8Gi"' "$recovery_postgres"
+  require_line '            size: "30Gi"' "$recovery_postgres"
   # PostgreSQL metrics are off during monitoring phase 1; subsequent phases
   # enable its selected ServiceMonitor. The phase helper verifies both forms.
   extract_document Application witself-server "$recovery_apps" "$recovery_application"
