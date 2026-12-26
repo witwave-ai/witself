@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hermetic self-test for scripts/ci-go-rest-packages.sh, the helper that lists
-# the two sides of CI's non-store Go package split (go-rest and
+# the two sides of the non-store Go package split (go-rest and
 # go-rest-localcell). A stand-in `go` first on PATH prints a fixture listing,
 # and can fail after printing it; the real go command never runs. Every row
 # must pass against the helper; then each row runs against a scratch copy of

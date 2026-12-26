@@ -2147,6 +2147,9 @@ function assertReleaseGoRestSplit(sources) {
   const split = 'go-rest-localcell';
   assert.deepEqual(release.jobs[split].steps.map(commands), ci.jobs[split].steps.map(commands),
     `release.yml ${split}: the steps are those of ci.yml, comments apart`);
+  // CI's lint step also lints for Windows; every other step of go-rest is CI's.
+  const shared = workflow => workflow.jobs['go-rest'].steps.filter(step => step.name !== 'golangci-lint').map(commands);
+  assert.deepEqual(shared(release), shared(ci), 'release.yml go-rest: the steps but golangci-lint are those of ci.yml, comments apart');
 
   // `go` is what the publishing jobs wait for.
   const gate = release.jobs.go;
@@ -2157,6 +2160,8 @@ function assertReleaseGoRestSplit(sources) {
   const [check] = gate.steps;
   assert.equal(check.if, undefined, 'release.yml go: the check of the results cannot be skipped');
   assert.equal(check['continue-on-error'], undefined, 'release.yml go: the check of the results cannot ignore a failure');
+  assert.equal(expression(gate.if), 'always()', 'release.yml go: reports when a gate did not succeed');
+  assert.deepEqual(sorted(Object.keys(check)), ['env', 'name', 'run'], 'release.yml go: the check runs in the default shell, whose exit fails the job');
   const lines = commandLines(check.run);
   const loop = /^for result in (.*); do$/.exec(lines[0])?.[1].split(' ') ?? [];
   for (const [id, variable] of Object.entries(releaseGoGates)) {
@@ -2166,6 +2171,12 @@ function assertReleaseGoRestSplit(sources) {
   assert.deepEqual(lines.slice(1), ['if [ "$result" != success ]; then',
     'echo "A required Go gate did not succeed: $result" >&2', 'exit 1', 'fi', 'done'],
     'release.yml go: a result other than success fails the check');
+
+  // A status function in a publishing job's condition would run it past a failed gate.
+  const {goreleaser, 'promote-latest': promote} = release.jobs;
+  assert(list(goreleaser.needs).includes('go') && goreleaser.if === undefined, 'release.yml goreleaser: waits for go and has no condition');
+  assert(isDeepStrictEqual(list(promote.needs), ['goreleaser']) && expression(promote.if) === "github.event_name == 'push'",
+    'release.yml promote-latest: waits for goreleaser and has no status function in its condition');
 }
 
 function assertWorkflowContracts(sources) {
@@ -3062,6 +3073,22 @@ const mutations = [
         new RegExp(`^release\\.yml go: the loop tests the result of ${escapeRegExp(id)}(?:\\n|$)`)],
     ];
   }),
+  ...[
+    ['selects another Go version', steps => { steps.find(step => step.uses?.startsWith('actions/setup-go@')).with = {'go-version': '1.26.0'}; }],
+    ['loses its Node set-up', steps => { steps.splice(steps.findIndex(step => step.uses?.startsWith('actions/setup-node@')), 1); }],
+    ['tests another ref', steps => { steps[0].with = {ref: 'main'}; }],
+    ['loses its build step', steps => { steps.splice(steps.findIndex(step => step.name === 'build'), 1); }],
+    ['sets a variable in an earlier step', steps => { steps.splice(3, 0, {name: 'prepare', run: 'echo WITSELF_TEST_X=1 >> "$GITHUB_ENV"'}); }],
+  ].map(([name, edit]) => [`release go-rest ${name}`, data => edit(data['release.yml'].jobs['go-rest'].steps),
+    /^release\.yml go-rest: the steps but golangci-lint are those of ci\.yml, comments apart(?:\n|$)/]),
+  ['release go does not report a failed gate', data => { delete data['release.yml'].jobs.go.if; },
+    /^release\.yml go: reports when a gate did not succeed(?:\n|$)/],
+  ['release go checks its results in a shell that runs nothing', data => { data['release.yml'].jobs.go.steps[0].shell = 'bash -n {0}'; },
+    /^release\.yml go: the check runs in the default shell/],
+  ['release goreleaser runs past a failed gate', data => { data['release.yml'].jobs.goreleaser.if = '${{ always() }}'; },
+    /^release\.yml goreleaser: waits for go and has no condition(?:\n|$)/],
+  ['release promote-latest runs past a failed release', data => { data['release.yml'].jobs['promote-latest'].if = "always() && github.event_name == 'push'"; },
+    /^release\.yml promote-latest: waits for goreleaser and has no status function/],
   ['release go passes a skipped gate', data => {
     const [check] = data['release.yml'].jobs.go.steps;
     check.run = check.run.replace('if [ "$result" != success ]; then', 'if [ "$result" = failure ]; then');
