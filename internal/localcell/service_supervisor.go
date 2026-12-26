@@ -105,6 +105,7 @@ type supervisor struct {
 	startupFaulted       bool
 	completingStop       bool
 	queryStep            bool
+	admittedGeneration   string
 }
 
 // Run hosts exactly one owned tree. The lifetime lease is distinct from the
@@ -433,7 +434,20 @@ func newSupervisor(c *Cell, policy SupervisorPolicy) *supervisor {
 		h.shutdownContext = context.WithTimeout
 	}
 	h.windowsShutdownPolicy = h.windowsShutdownPolicy || runtime.GOOS == "windows"
-	return &supervisor{cell: c, hooks: h, phase: "startup", operation: "none"}
+	s := &supervisor{cell: c, hooks: h, phase: "startup", operation: "none"}
+	if policy.held != nil {
+		s.admittedGeneration = policy.held.admission.Generation
+	}
+	return s
+}
+
+// generation is the one the status names: the generation this host was admitted
+// with, or the descriptor's when it runs without an admission.
+func (s *supervisor) generation(d ServiceDescriptor) string {
+	if s.admittedGeneration != "" {
+		return s.admittedGeneration
+	}
+	return d.Payload.Generation
 }
 
 // load reads and validates a copy of the held record (an absent file keeps it,
@@ -464,7 +478,7 @@ func (s *supervisor) load(ctx context.Context, d ServiceDescriptor) (result erro
 	}
 	record.Version = 1
 	s.record = record
-	s.status = ServiceStatus{DesiredState: d.DesiredState, State: d.DesiredState, Generation: d.Payload.Generation, LastStepOutcome: "not_run", Processes: s.status.Processes}
+	s.status = ServiceStatus{DesiredState: d.DesiredState, State: d.DesiredState, Generation: s.generation(d), LastStepOutcome: "not_run", Processes: s.status.Processes}
 	s.startupFaulted = d.Faulted || len(record.Failures) >= 5
 	return nil
 }
@@ -640,7 +654,7 @@ func (s *supervisor) step(ctx context.Context) (result error) {
 			return err
 		}
 	}
-	s.status = ServiceStatus{DesiredState: d.DesiredState, State: d.DesiredState, Restarts: max(0, s.record.Attempts-1), Generation: d.Payload.Generation, Processes: s.status.Processes}
+	s.status = ServiceStatus{DesiredState: d.DesiredState, State: d.DesiredState, Restarts: max(0, s.record.Attempts-1), Generation: s.generation(d), Processes: s.status.Processes}
 	if held {
 		defer func() {
 			if result == nil && s.status.State != "busy" && !s.maintenanceBusy {
