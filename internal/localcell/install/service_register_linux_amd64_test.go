@@ -536,6 +536,10 @@ func TestServiceRegister(t *testing.T) {
 				}
 				if tc.name == "payload-edit" {
 					removeDescribe(t, plan.Spec, removeOtherPayload(root))
+					// The rows share this root and prepare it again, which needs
+					// the installed generation.
+					applied := plan.Spec
+					t.Cleanup(func() { removeDescribe(t, applied, applied.Payload) })
 				}
 				var child context.Context
 				child, expire = context.WithCancel(parent)
