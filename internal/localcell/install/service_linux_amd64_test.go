@@ -394,20 +394,21 @@ func TestServiceObserveGeneration(t *testing.T) {
 	removeMust(t, err)
 	removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
 	d := serviceDescriptor(t, r.Root)
-	const reported = "stable-7-0123456789abcdef"
-	if d.Payload.Generation != payload.Generation || payload.Generation == reported {
+	const other = "stable-7-0123456789abcdef"
+	if d.Payload.Generation != payload.Generation || payload.Generation == other {
 		t.Fatal("the fixture cannot tell the two generations apart")
 	}
-	for _, row := range []struct{ name, expected, endpoint string }{
-		{"admitted", reported, "ready"},
-		{"descriptor", d.Payload.Generation, ""},
+	for _, row := range []struct{ name, expected, reported, endpoint string }{
+		{"admitted", other, other, "ready"},
+		{"descriptor", d.Payload.Generation, other, ""},
+		{"descriptor_reported", other, d.Payload.Generation, ""},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			c := serviceDefaults()
 			c.mainPID = func(context.Context, string) int { return 42 }
 			c.peer = c.mainPID
 			c.control = func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error) {
-				return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: reported}, nil
+				return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: row.reported}, nil
 			}
 			c.status = func(context.Context, string) (StatusResult, error) {
 				return StatusResult{InstallationID: d.InstallationID, State: "running", Ready: true, Endpoint: "ready"}, nil

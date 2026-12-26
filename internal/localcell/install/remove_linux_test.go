@@ -1021,6 +1021,16 @@ func TestRemoveStopsPostgres(t *testing.T) {
 			good(t, d)
 			removeDescribe(t, d, removeEntryPayload(d.Root))
 		}},
+		// The first record of an installation has the revision 1, whatever the
+		// revision of the activation is.
+		{"entry_and_first_record", func(t *testing.T, d localcell.ServiceDescriptor) {
+			raw, ok := servicebinding.Encode(servicebinding.Record{Generation: d.Payload.Generation, ActivationRevision: 3, Revision: 1})
+			if !ok {
+				t.Fatal("the fixture's record is refused")
+			}
+			removeBinding(t, d.Root, raw)
+			removeDescribe(t, d, removeEntryPayload(d.Root))
+		}},
 		{"outdated_journal", func(t *testing.T, d localcell.ServiceDescriptor) {
 			removeOutdate(t, RemoveRequest{Root: d.Root, InstallationID: d.InstallationID})
 		}},
@@ -1282,6 +1292,33 @@ func TestRemoveIgnoresBinding(t *testing.T) {
 			removeMust(t, err)
 			defer func() { _ = host.Close() }()
 			manager.onRemove = func(localcell.ServiceDescriptor) { removeMust(t, host.Close()) }
+			removeGone(t, r, "account")
+			if !slices.Equal(manager.calls, []string{"inspect", "remove", "inspect"}) {
+				t.Fatalf("the manager was asked %q", manager.calls)
+			}
+		})
+	}
+	// While a registered host runs, its programs are alive and it can be in the
+	// middle of a start. The manager ends both with the host, so the removal
+	// needs no programs and does not look at the name, also beside a descriptor
+	// that names the installation's entry.
+	for _, foreign := range []removeForeign{rows[0], rows[1]} {
+		t.Run("registered_host_and_start/"+foreign.name, func(t *testing.T) {
+			r, manager, d := removeStopFixture(t)
+			manager.registered = true
+			removeDescribe(t, d, removeEntryPayload(r.Root))
+			removeOpenOperation(t, r.Root, "start")
+			pid := removeLivePostgres(t, r.Root)
+			foreign.put(t, r.Root)
+			host, err := lockfile.AcquireExisting(t.Context(), r.Root, ".service-host.lock")
+			removeMust(t, err)
+			defer func() { _ = host.Close() }()
+			manager.onRemove = func(localcell.ServiceDescriptor) {
+				removeMust(t, unix.Kill(pid, unix.SIGKILL))
+				removeMust(t, unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil))
+				removeMust(t, os.Remove(filepath.Join(r.Root, "journal/operations.jsonl")))
+				removeMust(t, host.Close())
+			}
 			removeGone(t, r, "account")
 			if !slices.Equal(manager.calls, []string{"inspect", "remove", "inspect"}) {
 				t.Fatalf("the manager was asked %q", manager.calls)
