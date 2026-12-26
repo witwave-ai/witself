@@ -315,8 +315,9 @@ func TestServiceAdmission(t *testing.T) {
 							t.Fatal("unexpected prepared descriptor")
 						}
 						if tc.name == "trust-fence" {
-							// After the preparation only the question for the
-							// activated generation needs this lock.
+							// The question for the activated generation meets
+							// this first. Open looks at the lock too, so a start
+							// that did not ask would give the same answer.
 							const fence = "trust/.trust-state.lock"
 							removeMust(t, os.Remove(filepath.Join(root, fence)))
 							t.Cleanup(func() { removeWrite(t, root, fence, nil) })
