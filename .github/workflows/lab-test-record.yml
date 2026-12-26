@@ -1,0 +1,53 @@
+name: lab-test-record
+
+# Signs one test record of a released version: which download was tested, on
+# what system, and what came out. The lab machines are not GitHub runners, so
+# the record is an input; scripts/lab-test-record.mjs refuses anything but the
+# expected form and anything about a file release.yml did not build. The
+# signature proves that this repository accepted the record for exactly that
+# file. It gates nothing. See docs/release-and-build.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version, such as 0.0.347
+        required: true
+        type: string
+      record:
+        description: The record, an in-toto Test Result statement as JSON
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Self-test the record check
+        run: node --test scripts/lab-test-record.test.mjs
+
+      - name: Check the record against the release
+        env:
+          LAB_VERSION: ${{ inputs.version }}
+          LAB_RECORD: ${{ inputs.record }}
+        run: node scripts/lab-test-record.mjs "$RUNNER_TEMP/lab-test-record"
+
+      - name: Sign the record
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/lab-test-record/subjects.txt
+          predicate-type: https://in-toto.io/attestation/test-result/v0.1
+          predicate-path: ${{ runner.temp }}/lab-test-record/predicate.json
