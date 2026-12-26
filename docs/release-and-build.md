@@ -941,8 +941,11 @@ What a signed record proves, and what it does not:
   been tested, the record may not have been signed, or the run gave none. A run gives
   none when installing or updating fails and leaves no program or another one on the
   machine. It also gives none when it did not reach the product: the machine was not
-  clean at the start, or the run ended before the installation did. So the signed
-  records of a release are not a complete list of its failures.
+  clean at the start, or the run ended before the installation did. And it gives none
+  when a command or the machine said something that is not on the lists, such as an
+  error nobody has seen before. The same goes for an error of `curl` that is no part of
+  the test, and for a record that was not made within an hour after the run started.
+  So the signed records of a release are not a complete list of its failures.
 
 List the signed records of a downloaded archive, or of a `witself` that the public
 installer installed:
@@ -955,9 +958,9 @@ gh attestation verify "$(command -v witself)" --repo witwave-ai/witself \
   --jq '.[].verificationResult.statement.predicate | [.result, .configuration[0].annotations.os, .configuration[0].annotations.build, .configuration[4].annotations.finished, (.warnedTests | length)] | @tsv'
 ```
 
-It prints one line for each record: the result, the system, its build, when the
-run ended, and the number of notes. Read the first word: for a `FAILED` record the
-command prints `FAILED` and still succeeds, because the signature is good. For a
+It prints one line for each record: the result, the system, its build, about when
+the run ended, and the number of notes. Read the first word: for a `FAILED` record
+the command prints `FAILED` and still succeeds, because the signature is good. For a
 file without a signed record it prints `Error: HTTP 404: Not Found` and ends with
 exit code 1. Keep `--source-ref`: without it, a record that a changed copy of the
 workflow signed on another branch would pass as well.
@@ -978,9 +981,16 @@ before you start the next, because a third start replaces one that waits. A
 signature is public and cannot be taken back.
 
 The record is not in the log of a normal run. Debug logging would show it, also one
-that is refused, and that log is public. So never start or re-run this workflow with
-debug logging. A re-run does nothing, because both jobs run in the first attempt
-only. If a run fails, read the reason in its log and start a new one.
+that is refused, and that log is public. So the workflow does nothing while the
+variable `ACTIONS_RUNNER_DEBUG` or `ACTIONS_STEP_DEBUG` is `true`, and nothing in a
+re-run, because a re-run can switch debug logging on. A secret with one of these names
+switches it on too, and the workflow cannot see that: make sure there is none before
+you start a run.
+
+A re-run does nothing, because both jobs run in the first attempt only. GitHub may
+then show the run as successful although nothing was signed; the command above says
+whether a record is signed. If a run fails, read the reason in its log and start a
+new one.
 
 ## Helm Chart
 
