@@ -40,9 +40,7 @@ jobs:
         run: node --test scripts/lab-test-record.test.mjs
 
       - name: Check the record against the release
-        env:
-          LAB_VERSION: ${{ inputs.version }}
-          LAB_RECORD: ${{ inputs.record }}
+        # The runner prints `env:` in the public log, so the script reads the inputs from $GITHUB_EVENT_PATH.
         run: node scripts/lab-test-record.mjs "$RUNNER_TEMP/lab-test-record"
 
       - name: Sign the record
