@@ -169,7 +169,7 @@ unset DECRYPTED_PROBE ENCRYPTION_PROBE
 if [ "$RESTORE_STORAGE" = tmpfs ]; then
   docker info >/dev/null 2>&1 || die "Docker is unavailable"
 fi
-if [ "$RESTORE_STORAGE" = volume ] && [ "${DOCKER_HOST+x}" = x ]; then
+if [ "$RESTORE_STORAGE" = volume ] && [ -n "${DOCKER_HOST:-}" ]; then
   DOCKER_ENDPOINT="$DOCKER_HOST"
   unset DOCKER_CONTEXT
 elif [ -z "${DOCKER_HOST:-}" ]; then
@@ -180,7 +180,7 @@ elif [ -z "${DOCKER_HOST:-}" ]; then
   export DOCKER_CONTEXT
 fi
 if [ "$RESTORE_STORAGE" = volume ]; then
-  if [ -z "${DOCKER_HOST+x}" ]; then
+  if [ -z "${DOCKER_HOST:-}" ]; then
     DOCKER_ENDPOINT="$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$DOCKER_CONTEXT" 2>/dev/null)" ||
       DOCKER_ENDPOINT=""
   fi
