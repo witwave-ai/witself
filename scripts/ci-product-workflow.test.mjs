@@ -30,8 +30,8 @@ const workflows = JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', `
 // package. scripts/ci-go-rest-packages.sh lists both sides from one checked
 // `go list`: go-rest tests every non-store package but internal/localcell, and
 // go-rest-localcell tests that one package with the same flags, environment
-// and service. Release keeps its one go-rest job, which selects inline.
-const releaseNonStoreSelection = 'go list ./... | grep -vE \'/internal/store(/|$)\' > "$RUNNER_TEMP/go-test-packages.txt"';
+// and service. CI-WALL-8: the release workflow runs the same two jobs.
+const inlineNonStoreSelection = 'go list ./... | grep -vE \'/internal/store(/|$)\' > "$RUNNER_TEMP/go-test-packages.txt"';
 const goRestList = '"$RUNNER_TEMP/go-test-packages.txt"';
 const goRestSelection = mode => `bash scripts/ci-go-rest-packages.sh ${mode} > ${goRestList}`;
 const goRestSides = [
@@ -43,6 +43,14 @@ const goRestRequirements = ['WITSELF_TEST_REQUIRE_PACKAGE_DATABASE', 'WITSELF_TE
 const goRestFlags = ['-race', '-shuffle=on', '-timeout=60m', '-covermode=atomic'];
 const goRestProfile = artifact => `-coverprofile="$RUNNER_TEMP/${artifact}.out"`;
 const goRestSelfTest = 'bash scripts/test-ci-go-rest-packages.sh';
+// The jobs release's required gate `go` waits for, each with the variable that
+// carries its result into the gate's loop.
+const releaseGoGates = {
+  'go-rest': 'GO_REST_RESULT',
+  'go-rest-localcell': 'GO_REST_LOCALCELL_RESULT',
+  'go-store': 'GO_STORE_RESULT',
+  'go-infra': 'GO_INFRA_RESULT',
+};
 
 function goInstrumentation(recipe, label) {
   const commands = [...recipe.matchAll(/(?:^|[;&])[ \t]*(?:exec[ \t]+)?go[ \t]+test[ \t]+(?=([^\r\n]*))/gm)];
@@ -307,18 +315,17 @@ test('CI and release store tests require accounting and keep store out of the no
     const upload = job.steps.find(step => step.name === 'Upload Go store coverage');
     const paths = upload?.with?.path?.trim().split(/\r?\n/) ?? [];
     assert.ok(paths.includes(storeLedger) && paths.includes(storeCoverage), `${label} must upload the coverage and ledger`);
-    // Release selects the non-store packages inline; CI selects them through
-    // scripts/ci-go-rest-packages.sh, which applies the same store rule.
+    // Both workflows select the non-store packages through
+    // scripts/ci-go-rest-packages.sh, whose rule is checked below.
     const rest = workflows[file].jobs['go-rest']?.steps.find(step => step.name === 'test non-store');
-    const selection = file === 'release.yml' ? releaseNonStoreSelection : goRestSelection('rest');
-    assert.ok(rest?.run.includes(selection), `${file} go-rest must exclude the store package`);
+    assert.ok(rest?.run.includes(goRestSelection('rest')), `${file} go-rest must exclude the store package`);
   }
   assertStoreSteps(workflows);
   const helper = readFileSync(join(root, 'scripts/ci-go-rest-packages.sh'), 'utf8').replace(/\r\n/g, '\n');
-  assert.equal(helper.match(/^readonly store_rule='([^']*)'$/m)?.[1], /grep -vE '([^']*)'/.exec(releaseNonStoreSelection)[1],
-    'CI\'s package helper drops the store packages by the rule release applies inline');
+  assert.equal(helper.match(/^readonly store_rule='([^']*)'$/m)?.[1], '/internal/store(/|$)',
+    'the package helper drops exactly the packages go-store tests, ./internal/store/...');
   assert.equal(helper.match(/^readonly split_package='([^']*)'$/m)?.[1], 'github.com/witwave-ai/witself/internal/localcell',
-    'CI\'s package helper splits out exactly the package internal/localcell');
+    'the package helper splits out exactly the package internal/localcell');
 });
 
 test('database-backed workflow env maps require package databases', () => {
@@ -2003,8 +2010,8 @@ function commandLines(run) {
     .map(line => line.replace(/[ \t]+/g, ' ').trim()).filter(line => line && !line.startsWith('#'));
 }
 
-function goRestTestStep(ci, {job: id, step: name}) {
-  const job = ci.jobs[id];
+function goRestTestStep(workflow, {job: id, step: name}) {
+  const job = workflow.jobs[id];
   assert(job, `Missing non-store Go job: ${id}`);
   const steps = (job.steps ?? []).filter(step => step.name === name);
   assert.equal(steps.length, 1, `${id}: exactly one step ${name}`);
@@ -2107,11 +2114,58 @@ function assertGoRestSplit(sources) {
   assert.equal(selfTests[0].step.if, undefined, 'the package helper\'s self-test cannot be skipped');
   assert.equal(selfTests[0].step['continue-on-error'], undefined, 'the package helper\'s self-test cannot ignore a failure');
 
+  assertReleaseGoRestSplit(sources);
+}
+
+// Release runs CI's two non-store jobs on the tagged commit. A side's test step
+// may differ from CI's only in its comments. Release classifies no changes, so
+// its two jobs neither wait for the classifier nor carry its condition.
+function assertReleaseGoRestSplit(sources) {
+  const ci = sources['ci.yml'];
   const release = sources['release.yml'];
-  assert.equal(release.jobs[id], undefined, 'release.yml keeps one go-rest job for the non-store packages');
-  const releaseRest = release.jobs['go-rest']?.steps.find(step => step.name === 'test non-store');
-  assert(releaseRest?.run.includes(releaseNonStoreSelection) && !releaseRest.run.includes('ci-go-rest-packages.sh'),
-    'release.yml go-rest selects the non-store packages inline, the Local Cell package among them');
+  const commands = step => step.run === undefined ? step : {...step, run: commandLines(step.run)};
+  const goTest = step => commandLines(step.run).filter(line => /^go test\b/.test(line));
+  for (const key of ['env', 'defaults']) assert.deepEqual(release[key], ci[key], `release.yml: the workflow's ${key} is that of ci.yml`);
+  for (const side of goRestSides) {
+    const {job: id, step: name, mode} = side;
+    const label = `release.yml ${id}`;
+    const job = release.jobs[id];
+    assert(job, `Missing non-store Go job in release.yml: ${id}`);
+    const step = goRestTestStep(release, side);
+    const ciStep = goRestTestStep(ci, side);
+    assert.deepEqual(commandLines(step.run).filter(line => /\bgo list\b|ci-go-rest-packages\.sh/.test(line)), [goRestSelection(mode)],
+      `${label}: ${name} lists its packages only through scripts/ci-go-rest-packages.sh ${mode}`);
+    assert.deepEqual(goTest(step), goTest(ciStep), `${label}: ${name} runs go test with the flags of ci.yml`);
+    assert.deepEqual(step.env, ciStep.env, `${label}: ${name} has the environment of ci.yml`);
+    assert.deepEqual(commands(step), commands(ciStep), `${label}: ${name} is the step of ci.yml, comments apart`);
+    assert.deepEqual(goRestUpload(release, id), goRestUpload(ci, id), `${label}: uploads its coverage as ci.yml does`);
+    const {needs: _needs, if: _condition, steps: _steps, ...settings} = ci.jobs[id];
+    const {steps: _releaseSteps, ...releaseSettings} = job;
+    assert.deepEqual(releaseSettings, settings,
+      `${label}: the job has the runner, service and permissions of ci.yml, waits for no job and has no condition`);
+  }
+  const split = 'go-rest-localcell';
+  assert.deepEqual(release.jobs[split].steps.map(commands), ci.jobs[split].steps.map(commands),
+    `release.yml ${split}: the steps are those of ci.yml, comments apart`);
+
+  // `go` is what the publishing jobs wait for.
+  const gate = release.jobs.go;
+  for (const id of Object.keys(releaseGoGates)) assert(list(gate.needs).includes(id), `release.yml go: needs ${id}`);
+  needs(gate, Object.keys(releaseGoGates), 'release.yml go');
+  assert.equal(gate['continue-on-error'], undefined, 'release.yml go: the job cannot ignore a failure');
+  assert.equal(gate.steps.length, 1, 'release.yml go: one step');
+  const [check] = gate.steps;
+  assert.equal(check.if, undefined, 'release.yml go: the check of the results cannot be skipped');
+  assert.equal(check['continue-on-error'], undefined, 'release.yml go: the check of the results cannot ignore a failure');
+  const lines = commandLines(check.run);
+  const loop = /^for result in (.*); do$/.exec(lines[0])?.[1].split(' ') ?? [];
+  for (const [id, variable] of Object.entries(releaseGoGates)) {
+    assert.equal(check.env?.[variable], `\${{ needs.${id}.result }}`, `release.yml go: ${variable} is the result of ${id}`);
+    assert(loop.includes(`"$${variable}"`), `release.yml go: the loop tests the result of ${id}`);
+  }
+  assert.deepEqual(lines.slice(1), ['if [ "$result" != success ]; then',
+    'echo "A required Go gate did not succeed: $result" >&2', 'exit 1', 'fi', 'done'],
+    'release.yml go: a result other than success fails the check');
 }
 
 function assertWorkflowContracts(sources) {
@@ -2514,8 +2568,24 @@ test('exact launch shell guard rejects disabled, case-changed, and non-main sett
   }
 });
 
+test('release go refuses every result but success from each Go gate', () => {
+  const [check] = workflows['release.yml'].jobs.go.steps;
+  const run = results => {
+    const env = Object.fromEntries(Object.entries(check.env).map(([name, value]) =>
+      [name, results[/^\$\{\{ needs\.([\w-]+)\.result \}\}$/.exec(value)?.[1]] ?? '']));
+    return spawnSync('bash', ['-e', '-c', check.run], {env: {...process.env, ...env}}).status;
+  };
+  const passing = Object.fromEntries(Object.keys(releaseGoGates).map(id => [id, 'success']));
+  assert.equal(run(passing), 0, 'four successful gates pass');
+  for (const id of Object.keys(releaseGoGates)) {
+    for (const result of ['failure', 'cancelled', 'skipped', '']) {
+      assert.equal(run({...passing, [id]: result}), 1, `${id}: ${result || 'no result'}`);
+    }
+  }
+});
+
 const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-const goRestStepOf = (data, id) => goRestTestStep(data['ci.yml'], goRestSides.find(side => side.job === id));
+const goRestStepOf = (data, id, file = 'ci.yml') => goRestTestStep(data[file], goRestSides.find(side => side.job === id));
 const storeStepOf = (data, file) => storeTestStep(data, file).step;
 const storeRejection = text => new RegExp(`^${escapeRegExp(text)}(?:\\n|$)`);
 
@@ -2883,7 +2953,7 @@ const mutations = [
   }),
   ['go-rest back on the inline package listing', data => {
     const step = goRestStepOf(data, 'go-rest');
-    step.run = step.run.replace(goRestSelection('rest'), releaseNonStoreSelection);
+    step.run = step.run.replace(goRestSelection('rest'), inlineNonStoreSelection);
   }, /^go-rest: test non-store lists no packages inline/],
   ['go-rest-localcell names its package literally', data => {
     const step = goRestStepOf(data, 'go-rest-localcell');
@@ -2942,10 +3012,60 @@ const mutations = [
     const job = data['ci.yml'].jobs['helm-full'];
     job.steps = job.steps.filter(step => step.run !== goRestSelfTest);
   }, /^ci\.yml runs the package helper's self-test once, in helm-full(?:\n|$)/],
-  ['release go-rest selects through the CI helper', data => {
-    const step = data['release.yml'].jobs['go-rest'].steps.find(step => step.name === 'test non-store');
-    step.run = step.run.replace(releaseNonStoreSelection, goRestSelection('rest'));
-  }, /^release\.yml go-rest selects the non-store packages inline/],
+  // CI-WALL-8: release runs the same split, and its go gate waits for both sides.
+  ...goRestSides.flatMap(({job: id, step: name, mode}) => {
+    const job = escapeRegExp(`release.yml ${id}`);
+    const label = `${job}: ${escapeRegExp(name)}`;
+    const selects = new RegExp(`^${label} lists its packages only through scripts\\/ci-go-rest-packages\\.sh ${mode}(?:\\n|$)`);
+    const flags = new RegExp(`^${label} runs go test with the flags of ci\\.yml(?:\\n|$)`);
+    const environment = new RegExp(`^${label} has the environment of ci\\.yml(?:\\n|$)`);
+    const settings = new RegExp(`^${job}: the job has the runner, service and permissions of ci\\.yml`);
+    const other = mode === 'rest' ? 'localcell' : 'rest';
+    const change = (data, edit) => { const step = goRestStepOf(data, id, 'release.yml'); step.run = edit(step.run); };
+    return [
+      [`release loses ${id}`, data => { delete data['release.yml'].jobs[id]; },
+        new RegExp(`^Missing non-store Go job in release\\.yml: ${escapeRegExp(id)}(?:\\n|$)`)],
+      [`release ${id} selects mode ${other}`, data => change(data, run => run.replace(goRestSelection(mode), goRestSelection(other))), selects],
+      [`release ${id} back on the inline package listing`, data => change(data, run => run.replace(goRestSelection(mode), inlineNonStoreSelection)), selects],
+      ...goRestFlags.map(flag => [`release ${id} drops ${flag}`, data => change(data, run => dropRunLine(run, flag)), flags]),
+      [`release ${id} back on a 45-minute limit`, data => change(data, run => run.replace('-timeout=60m', '-timeout=45m')), flags],
+      [`release ${id} filters its tests with -run`, data => change(data, run => run.replace('go test "${packages[@]}"', 'go test "${packages[@]}" -run TestLocal')), flags],
+      ...['WITSELF_TEST_DATABASE_URL', ...goRestRequirements].map(variable => [`release ${id} loses ${variable}`, data => {
+        delete goRestStepOf(data, id, 'release.yml').env[variable];
+      }, environment]),
+      [`release ${id} gains a variable`, data => { goRestStepOf(data, id, 'release.yml').env.WITSELF_TEST_DISPOSABLE_CLUSTER = '1'; }, environment],
+      [`release ${id} ignores a test failure`, data => { goRestStepOf(data, id, 'release.yml')['continue-on-error'] = true; },
+        new RegExp(`^${label} is the step of ci\\.yml, comments apart(?:\\n|$)`)],
+      [`release ${id} uploads without failing on a missing profile`, data => {
+        delete goRestUpload(data['release.yml'], id).with['if-no-files-found'];
+      }, new RegExp(`^${job}: uploads its coverage as ci\\.yml does(?:\\n|$)`)],
+      [`release ${id} loses its database service`, data => { delete data['release.yml'].jobs[id].services; }, settings],
+      [`release ${id} can be skipped`, data => { data['release.yml'].jobs[id].if = "github.event_name == 'push'"; }, settings],
+      [`release ${id} inherits the workflow's write permissions`, data => { delete data['release.yml'].jobs[id].permissions; }, settings],
+    ];
+  }),
+  ['release sets a variable for every job', data => { data['release.yml'].env = {WITSELF_TEST_DISPOSABLE_CLUSTER: '1'}; },
+    /^release\.yml: the workflow's env is that of ci\.yml(?:\n|$)/],
+  ['release go-rest-localcell loses its build step', data => {
+    const job = data['release.yml'].jobs['go-rest-localcell'];
+    job.steps = job.steps.filter(step => step.name !== 'build');
+  }, /^release\.yml go-rest-localcell: the steps are those of ci\.yml, comments apart(?:\n|$)/],
+  ...Object.entries(releaseGoGates).flatMap(([id, variable]) => {
+    const check = data => data['release.yml'].jobs.go.steps[0];
+    return [
+      [`release go stops needing ${id}`, data => {
+        data['release.yml'].jobs.go.needs = data['release.yml'].jobs.go.needs.filter(dependency => dependency !== id);
+      }, new RegExp(`^release\\.yml go: needs ${escapeRegExp(id)}(?:\\n|$)`)],
+      [`release go stops reading the result of ${id}`, data => { delete check(data).env[variable]; },
+        new RegExp(`^release\\.yml go: ${variable} is the result of ${escapeRegExp(id)}(?:\\n|$)`)],
+      [`release go stops testing the result of ${id}`, data => { check(data).run = check(data).run.replace(` "$${variable}"`, ''); },
+        new RegExp(`^release\\.yml go: the loop tests the result of ${escapeRegExp(id)}(?:\\n|$)`)],
+    ];
+  }),
+  ['release go passes a skipped gate', data => {
+    const [check] = data['release.yml'].jobs.go.steps;
+    check.run = check.run.replace('if [ "$result" != success ]; then', 'if [ "$result" = failure ]; then');
+  }, /^release\.yml go: a result other than success fails the check(?:\n|$)/],
   // CI and release both run the store tests with two workers.
   // The allocator creates the second worker's database before the tests run.
   ['store step loses create', data => { spliceStoreRunLines(data, ciStoreCreate, 1, []); }, storeRejection(storeText.oneCreate)],
