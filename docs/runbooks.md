@@ -1352,7 +1352,7 @@ cell in the selected pair); the helper first runs `witself-admin backup-evidence
 --release "$RELEASE_VERSION" --max-age 24h` on those directories and aborts with
 the values file untouched on any nonzero exit, or when no verifier binary is executable.
 `WITSELF_ADMIN_BIN` overrides the binary resolved from `PATH`. For volume-mode
-evidence, use the `WITSELF_ADMIN_BIN` binary described in
+evidence or any artifact above 4 GiB, use the `WITSELF_ADMIN_BIN` binary described in
 [Scripted verification of retained pre-migration evidence](backup-and-recovery.md#scripted-verification-of-retained-pre-migration-evidence)
 and verify the evidence before starting the release chain.
 Start the chain only on PASS and use the same binary for both waves. For a release
@@ -1663,7 +1663,7 @@ add `--evidence-max-age DURATION` only to choose another allowed bound.
 The production cell must be provisioned, reachable through its kube context
 and answering `/v1/version`, and
 `witself-admin` must be 0.0.315 or newer.
-For volume-mode evidence, use the `WITSELF_ADMIN_BIN` binary described in
+For volume-mode evidence or any artifact above 4 GiB, use the `WITSELF_ADMIN_BIN` binary described in
 [Scripted verification of retained pre-migration evidence](backup-and-recovery.md#scripted-verification-of-retained-pre-migration-evidence).
 
 Wave 1 is still `civo-sandbox-use1-backup`. Wave 2 is `civo-prod-use1-serving`,
@@ -2013,7 +2013,7 @@ Before an upgrade:
   operation changes K3s, not the application/schema release. Verify the
   artifacts and checksums with `witself-admin backup-evidence verify`, using
   `--cell CELL --release VERSION --max-age 24h` for each artifact directory.
-  For volume-mode evidence, use the `WITSELF_ADMIN_BIN` binary described in
+  For volume-mode evidence or any artifact above 4 GiB, use the `WITSELF_ADMIN_BIN` binary described in
   [Scripted verification of retained pre-migration evidence](backup-and-recovery.md#scripted-verification-of-retained-pre-migration-evidence).
   This runbook requires evidence from the current maintenance window and at
   most 24 hours old; recreate it if the window slips. Retain the exact backup

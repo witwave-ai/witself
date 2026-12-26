@@ -197,7 +197,7 @@ native recovery contract. Sources:
 [Windows verification](../../../install.ps1#L520),
 [shell products](../../../install.sh#L63),
 [Homebrew products](../../../tools/homebrew-formula/main.go#L40),
-[custom dump](../../../scripts/civo-pre-migration-backup.sh#L444),
+[custom dump](../../../scripts/civo-pre-migration-backup.sh#L483),
 [SQL backup](../../../.gitops/charts/apps/files/postgres-backup.sh#L103),
 [rollback-only archive validation](../../../internal/store/import.go#L7073).
 

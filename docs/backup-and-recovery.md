@@ -1737,7 +1737,8 @@ The restore image must already be present locally. The script resolves the
 supplied reference to its immutable Docker image ID and runs with
 `--pull=never`; image acquisition and review are a separate operator step.
 Provide a reviewed pgvector image for the source PostgreSQL major, preferably
-by digest (for example, `pgvector/pgvector:pg18` for a PostgreSQL 18 source).
+by digest. The example `pgvector/pgvector:pg18` is a tag for PostgreSQL 18. The
+manifest records the immutable image ID.
 The script discovers the live source major and verifies that the local image
 matches it, and verifies `vector.control`, before dumping. It then verifies the
 extension is available and that its installed state in the disposable database
@@ -1760,10 +1761,11 @@ or to host swap on Linux.
 
 Use `--restore-storage volume` when the database exceeds the tmpfs memory
 budget and Docker has enough free disk space for the estimate. Use this mode
-only on a machine with full-disk encryption. On Docker Desktop the plaintext
-database lives inside the VM disk file under the user's home directory. The
-preflight checks free space inside that VM disk, so also check the Mac's free
-space. On Linux the database lives at `<DockerRootDir>/volumes/<name>/_data`.
+only on a machine with full-disk encryption. The plaintext database lives inside
+the VM disk on Docker Desktop. Docker Desktop keeps that disk under the user's
+home by default, and its location is configurable. The preflight checks free
+space inside the VM disk, so also check the Mac's free space. On Linux the
+database lives at `<DockerRootDir>/volumes/<name>/_data`.
 Removing the volume does not securely erase its contents. Deleted blocks can
 persist in the disk file, snapshots, or host backups.
 
@@ -1819,6 +1821,12 @@ the reviewed backup-retention policy; never commit it to Git.
 #### Clean up after an interrupted restore check
 
 An interrupted run can leave the restore container (either mode) and, in volume mode, the volume.
+
+The script pins the Docker context for the run unless `DOCKER_HOST` is set, and
+it refuses to certify cleanup if the daemon changes. If Docker stops answering,
+the script waits. Interrupt it, and if the script still does not end, kill it
+and follow the cleanup procedure below.
+
 Once Docker is available, look up the objects using the interrupted run's backup ID:
 
 ```sh
@@ -1841,15 +1849,15 @@ the manifest gate above. It re-validates retained artifact directories
 offline — no network, cluster, database, or control-plane access, and it
 never decrypts an artifact.
 
-Volume-mode evidence requires a `witself-admin` that accepts `container volume`
-evidence. Use a release that includes this change or, until then, a build
-from a main checkout that does. An older binary reports
-`restore_verification.plaintext_storage` as invalid. Export the binary's
-absolute path as `WITSELF_ADMIN_BIN` because the train changes directory before
+An older `witself-admin` rejects volume-mode evidence and rejects any artifact
+above 4 GiB in either mode. For both cases, use a release that includes the
+updated verifier or, until then, a build from a main checkout that does. Export
+the binary's absolute path as `WITSELF_ADMIN_BIN` because the train changes directory before
 verification. If building it, run the snippet from the root of that checkout.
 Start the release chain only on PASS and keep the same binary for both waves.
 For `--max-age`, use the same value as `--evidence-max-age` if you override it.
 The evidence must still be younger than the limit when the second wave runs.
+The verification example shows the default sandbox pair.
 
 ```sh
 export WITSELF_ADMIN_BIN=/absolute/path/to/witself-admin
@@ -1861,6 +1869,8 @@ go build -o "$WITSELF_ADMIN_BIN" ./cmd/witself-admin &&
   "$BACKUP_ROOT/${BACKUP_ID:?set the backup-cell backup ID}" \
   "$BACKUP_ROOT/${SERVING_BACKUP_ID:?set the serving-cell backup ID}"
 ```
+
+For the production pair, use `--cell civo-sandbox-use1-backup --cell civo-prod-use1-serving "$BACKUP_ROOT/$BACKUP_ID" "$PRODUCTION_SERVING_EVIDENCE_DIR"`, where `PRODUCTION_SERVING_EVIDENCE_DIR` is the production cell's evidence directory.
 
 The command exits 0 only when every gate property holds for every selected
 cell (by default every reviewed cell; `roll-cell.sh` selects the pair it rolls): the exact `witself.civo-pre-migration-backup.v1` schema with no

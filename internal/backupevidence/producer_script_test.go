@@ -1,3 +1,6 @@
+//go:build !windows
+
+// The backup producer is a Bash tool for macOS and Linux operators.
 package backupevidence
 
 import (
@@ -21,20 +24,20 @@ import (
 )
 
 const (
-	producerCell    = "civo-sandbox-use1-serving"
-	producerRelease = "1.2.3"
-	producerImage   = "pgvector/pgvector:pg18"
-	producerContext = "civo-hermetic-test"
-	producerMount   = "/var/lib/postgresql"
-	producerLabel   = "com.witwave.witself.backup-id="
-	containerPrefix = "witself-pgverify-"
-	volumePrefix    = "witself-pgverify-data-"
+	producerCell      = "civo-sandbox-use1-serving"
+	producerRelease   = "1.2.3"
+	producerImage     = "pgvector/pgvector:pg18"
+	producerContext   = "civo-hermetic-test"
+	producerMount     = "/var/lib/postgresql"
+	producerLabel     = "com.witwave.witself.backup-id="
+	containerPrefix   = "witself-pgverify-"
+	volumePrefix      = "witself-pgverify-data-"
+	stubContainerID   = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	stubOtherID       = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	stubDockerContext = "hermetic-docker+1"
 )
 
 func TestProducerScript(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the producer and its command stubs require a Unix shell")
-	}
 	script, err := filepath.Abs("../../scripts/civo-pre-migration-backup.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +47,7 @@ func TestProducerScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256(scriptBytes))
-	bash, dirs := producerTools(t)
+	bash, perl, dirs := producerTools(t)
 
 	const MiB = 1024 * 1024
 	small := strconv.Itoa(256 * MiB)
@@ -56,7 +59,7 @@ func TestProducerScript(t *testing.T) {
 	free := "8192000"
 	newRun := func(t *testing.T, mode, scenario, size, memory, available string) producerRun {
 		t.Helper()
-		return runProducer(t, bash, dirs, script, mode, scenario, size, memory, available)
+		return runProducer(t, bash, perl, dirs, script, mode, scenario, size, memory, available)
 	}
 
 	t.Run("01_default_tmpfs", func(t *testing.T) {
@@ -133,11 +136,7 @@ func TestProducerScript(t *testing.T) {
 		for _, scenario := range []string{"one_df_line", "three_df_lines", "invalid_df_number"} {
 			t.Run(scenario, func(t *testing.T) {
 				run := newRun(t, "volume", scenario, large, fit, free)
-				message := "could not read Docker volume free space (expected two df -Pk lines)"
-				if scenario == "invalid_df_number" {
-					message = "Docker volume available KiB is invalid"
-				}
-				run.requireEarlyRefusal(t, message)
+				run.requireEarlyRefusal(t, "could not read Docker volume free space")
 				run.requireRemoved(t)
 			})
 		}
@@ -200,7 +199,7 @@ func TestProducerScript(t *testing.T) {
 		exit int
 	}{
 		{"TERM", 143},
-		// A test binary started with SIGINT ignored cannot observe exit 130.
+		// The Perl launcher resets inherited dispositions before Bash installs its traps.
 		{"INT", 130},
 		{"HUP", 129},
 		{"QUIT", 131},
@@ -293,7 +292,7 @@ func TestProducerScript(t *testing.T) {
 			t.Fatal("container cleanup instructions must precede the volume warning")
 		}
 		if contents, err := os.ReadFile(filepath.Join(run.root, "containers", container)); err != nil ||
-			string(contents) != "another-backup\n"+volume {
+			string(contents) != "another-backup\n"+volume+"\n"+stubContainerID {
 			t.Fatalf("relabeled container was not preserved: state=%q err=%v", contents, err)
 		}
 	})
@@ -346,7 +345,7 @@ func TestProducerScript(t *testing.T) {
 		})
 		t.Run("volume_space", func(t *testing.T) {
 			run := newRun(t, "volume", "df_capture_fails", small, fit, free)
-			run.requireEarlyRefusal(t, "could not read Docker volume free space (expected two df -Pk lines)")
+			run.requireEarlyRefusal(t, "could not read Docker volume free space")
 		})
 		t.Run("pgvector", func(t *testing.T) {
 			run := newRun(t, "volume", "pgvector_capture_fails", small, fit, free)
@@ -357,14 +356,14 @@ func TestProducerScript(t *testing.T) {
 	})
 	t.Run("24_force_rm_fallback", func(t *testing.T) {
 		run := newRun(t, "volume", "force_rm", large, fit, free)
-		container, _ := producerNames(run.requireVerified(t, "container volume", digest))
+		run.requireVerified(t, "container volume", digest)
 		plain := slices.IndexFunc(run.docker, func(call []string) bool {
-			return slices.Equal(call, []string{"rm", "--volumes", container})
+			return slices.Equal(call, []string{"rm", "--volumes", stubContainerID})
 		})
 		if plain < 0 || !slices.ContainsFunc(run.docker[plain+1:], func(call []string) bool {
-			return slices.Equal(call, []string{"rm", "--volumes", "--force", container})
+			return slices.Equal(call, []string{"rm", "--volumes", "--force", stubContainerID})
 		}) {
-			t.Fatalf("plain removal of %s was not followed by forced removal", container)
+			t.Fatal("plain removal by container ID was not followed by forced removal")
 		}
 		run.requireRemoved(t)
 	})
@@ -396,13 +395,145 @@ func TestProducerScript(t *testing.T) {
 			t.Fatalf("missing TMPDIR row did not preserve the uninspectable container: %v", err)
 		}
 	})
+	t.Run("27_daemon_identity_at_proof", func(t *testing.T) {
+		for _, test := range []struct{ scenario, message string }{
+			{"daemon_changed", "Docker daemon changed during the backup"},
+			{"daemon_unreadable", "could not read the Docker daemon ID"},
+		} {
+			t.Run(test.scenario, func(t *testing.T) {
+				run := newRun(t, "volume", test.scenario, large, fit, free)
+				if _, err := os.Stat(filepath.Join(run.root, "untrusted-daemon-listing")); !os.IsNotExist(err) {
+					t.Fatalf("absence proof listed objects without a matching daemon ID: %v", err)
+				}
+				run.requireFailure(t, test.message)
+				id := run.requireStatus(t, "pending")
+				container, volume := producerNames(id)
+				run.requireFailure(t, "could not prove restore container "+container+" is absent")
+				run.requireFailure(t, "could not prove restore volume "+volume+" is absent")
+				if strings.Contains(run.output, "Verified pre-migration backup:") {
+					t.Fatal("untrusted daemon result was reported as verified")
+				}
+				if len(run.entries(t, "containers")) != 1 || run.volumeLabel(t, volume) != id {
+					t.Fatal("original daemon did not retain the restore objects")
+				}
+			})
+		}
+	})
+	t.Run("28_container_identity", func(t *testing.T) {
+		t.Run("renamed", func(t *testing.T) {
+			run := newRun(t, "tmpfs", "container_renamed", large, fit, free)
+			container, _ := producerNames(run.requireStatus(t, "pending"))
+			run.requireFailure(t, "could not prove restore container "+container+" is absent")
+			entries := run.entries(t, "containers")
+			if len(entries) != 1 || entries[0].Name() != container+"-renamed" {
+				t.Fatal("renamed container did not survive the failed typed inspection")
+			}
+			state, err := os.ReadFile(filepath.Join(run.root, "containers", entries[0].Name()))
+			if err != nil || !strings.HasSuffix(string(state), "\n"+stubContainerID) {
+				t.Fatalf("renamed container lost its original ID: state=%q err=%v", state, err)
+			}
+		})
+		t.Run("name_reused", func(t *testing.T) {
+			run := newRun(t, "volume", "container_replaced", large, fit, free)
+			container, _ := producerNames(run.requireStatus(t, "pending"))
+			run.requireFailure(t, "could not prove restore container "+container+" is absent")
+			entries := run.entries(t, "containers")
+			if len(entries) != 1 || entries[0].Name() != container {
+				t.Fatal("original container was not removed or the replacement did not survive")
+			}
+			state, err := os.ReadFile(filepath.Join(run.root, "containers", container))
+			if err != nil || string(state) != "replacement-backup\n\n"+stubOtherID {
+				t.Fatalf("replacement container changed: state=%q err=%v", state, err)
+			}
+			if len(run.entries(t, "volumes")) != 0 {
+				t.Fatal("name reuse blocked cleanup of the original container's volume")
+			}
+		})
+	})
+	t.Run("29_container_name_collision", func(t *testing.T) {
+		for _, mode := range []string{"volume", "tmpfs"} {
+			for _, label := range []string{"matching", "other"} {
+				t.Run(mode+"/"+label, func(t *testing.T) {
+					run := newRun(t, mode, "container_collision_"+label, large, fit, free)
+					if slices.ContainsFunc(run.docker, func(call []string) bool {
+						return call[0] == "stop" || call[0] == "rm" ||
+							(len(call) > 1 && call[0] == "run" && call[1] == "--detach")
+					}) {
+						t.Fatal("pre-existing restore container was started, stopped, or removed")
+					}
+					id := run.requireStatus(t, "pending")
+					container, _ := producerNames(id)
+					run.requireFailure(t, "could not prove restore container "+container+" is absent before creation")
+					wantLabel := "pre-existing-backup"
+					if label == "matching" {
+						wantLabel = id
+					}
+					state, err := os.ReadFile(filepath.Join(run.root, "containers", container))
+					if err != nil || string(state) != wantLabel+"\n\n"+stubOtherID {
+						t.Fatalf("pre-existing container changed: state=%q err=%v", state, err)
+					}
+					if mode == "volume" && (!run.volumeCreated() || len(run.entries(t, "volumes")) != 0) {
+						t.Fatal("fresh restore volume was not created and removed")
+					}
+				})
+			}
+		}
+	})
+	t.Run("30_mount_identity", func(t *testing.T) {
+		for _, test := range []struct{ scenario, mode, message string }{
+			{"wrong_mounted_volume", "volume", "unexpected restore container mounts in volume mode"},
+			{"nested_extra_mount", "volume", "unexpected restore container mounts in volume mode"},
+			{"tmpfs_extra_mount", "tmpfs", "unexpected restore container mounts in tmpfs mode"},
+			{"mount_label_changed", "volume", "has an unexpected backup-id label at mount verification"},
+		} {
+			t.Run(test.scenario, func(t *testing.T) {
+				run := newRun(t, test.mode, test.scenario, large, fit, free)
+				if slices.ContainsFunc(run.docker, func(call []string) bool {
+					return len(call) > 3 && slices.Equal(call[:2], []string{"exec", "-i"}) && call[3] == "pg_restore"
+				}) {
+					t.Fatal("pg_restore ran before mount identity was verified")
+				}
+				run.requireFailure(t, test.message)
+				_, volume := producerNames(run.requireStatus(t, "pending"))
+				if test.scenario == "mount_label_changed" {
+					run.requireNoVolumeRemoval(t)
+					if run.volumeLabel(t, volume) != "another-backup" || len(run.entries(t, "containers")) != 0 {
+						t.Fatal("mount-time relabel did not preserve only the relabeled volume")
+					}
+				} else {
+					run.requireRemoved(t)
+				}
+			})
+		}
+	})
+	t.Run("31_df_row_shape", func(t *testing.T) {
+		for _, scenario := range []string{"five_df_fields", "spaces_in_df_filesystem", "wrong_df_mount", "invalid_df_blocks", "invalid_df_used"} {
+			t.Run(scenario, func(t *testing.T) {
+				run := newRun(t, "volume", scenario, large, fit, free)
+				run.requireEarlyRefusal(t, "could not read Docker volume free space")
+				run.requireRemoved(t)
+			})
+		}
+	})
+	t.Run("32_empty_restore_stream", func(t *testing.T) {
+		run := newRun(t, "volume", "empty_stream", large, fit, free)
+		run.requireFailure(t, "restore verification failed; encrypted artifact remains marked pending")
+		run.requireStatus(t, "pending")
+		if _, err := os.Stat(filepath.Join(run.root, "restored")); !os.IsNotExist(err) {
+			t.Fatalf("empty stream was recorded as restored: %v", err)
+		}
+		run.requireRemoved(t)
+	})
+	t.Run("33_prove_name_absent_without_tempfile", func(t *testing.T) {
+		testProducerAbsenceProof(t, bash, dirs, string(scriptBytes))
+	})
 }
 
 func containerCleanupWarning(name string) string {
 	return "restore container " + name + " may still hold a plaintext restore; verify its backup-id label, then remove it with: docker rm --force --volumes " + name
 }
 
-func producerTools(t *testing.T) (string, []string) {
+func producerTools(t *testing.T) (string, string, []string) {
 	t.Helper()
 	var dirs []string
 	find := func(name string) string {
@@ -432,16 +563,17 @@ func producerTools(t *testing.T) (string, []string) {
 	} else {
 		find("shasum")
 	}
-	return bash, dirs
+	perl := find("perl")
+	return bash, perl, dirs
 }
 
 type producerRun struct {
-	root, output string
-	exit         int
-	docker, kube [][]string
+	root, output      string
+	exit              int
+	docker, kube, age [][]string
 }
 
-func runProducer(t *testing.T, bash string, toolDirs []string, script, mode, scenario, size, memory, available string) producerRun {
+func runProducer(t *testing.T, bash, perl string, toolDirs []string, script, mode, scenario, size, memory, available string) producerRun {
 	t.Helper()
 	// The producer resolves its output directory with pwd -P.
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -478,19 +610,23 @@ done
 export STUB_SCRIPT_PID=$$
 exec "$@"
 `
-	args := []string{"-c", driver, "producer-test", bash, script,
+	args := []string{"-c", driver, "producer-test"}
+	switch scenario {
+	case "HUP", "INT", "QUIT", "TERM", "second_term", "dead_stdout", "dead_stdout_and_stderr":
+		args = append(args, perl, "-e", `$SIG{$_}="DEFAULT" for qw(HUP INT QUIT TERM PIPE); exec @ARGV or die`)
+	}
+	args = append(args, bash, script,
 		"--cell", producerCell, "--kubeconfig", filepath.Join(root, "kubeconfig"), "--context", producerContext,
 		"--release", producerRelease, "--output-dir", filepath.Join(root, "output"),
 		"--age-recipient-file", filepath.Join(root, "recipients"), "--age-identity-file", filepath.Join(root, "identity"),
 		"--restore-image", producerImage,
-	}
+	)
 	if mode != "" {
 		args = append(args, "--restore-storage", mode)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bash, args...)
-	cmd.WaitDelay = 5 * time.Second
+	cmd := producerCommand(ctx, bash, args...)
 	tmp := filepath.Join(root, "tmp")
 	if scenario == "missing_tmpdir" {
 		tmp = filepath.Join(root, "missing-tmp")
@@ -526,20 +662,91 @@ exec "$@"
 	}
 	run.docker = run.readCalls(t, "docker")
 	run.kube = run.readCalls(t, "kubectl")
+	run.age = run.readCalls(t, "age")
 	return run
+}
+
+func producerCommand(ctx context.Context, executable string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, executable, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
+func testProducerAbsenceProof(t *testing.T, bash string, toolDirs []string, script string) {
+	t.Helper()
+	const opening = "\nprove_name_absent() {\n"
+	_, body, found := strings.Cut(script, opening)
+	body, _, closed := strings.Cut(body, "\n}\n")
+	if !found || !closed || body == "" {
+		t.Fatal("could not extract prove_name_absent from the producer script")
+	}
+	// A long listing forces a tempfile even on Bash versions that use pipes
+	// for short here-strings. Listing via command substitution still works.
+	const driver = `
+trap '' XFSZ || exit 97
+ulimit -f 0 || exit 97
+printf -v padding '%*s' 131072 ''
+listing() {
+  local status="$1"
+  shift
+  printf '%s\n' "$@" "$padding"
+  return "$status"
+}
+prove_name_absent target listing "$@"
+`
+	for _, test := range []struct {
+		name, listingStatus string
+		lines               []string
+		want                int
+	}{
+		{"listed", "0", []string{"another", "target", "unrelated"}, 1},
+		{"absent", "0", []string{"another"}, 0},
+		{"listing_fails", "2", []string{"another"}, 1},
+		{"near_matches", "0", []string{"target-suffix", "prefix-target"}, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			args := []string{"-c", opening + body + "\n}\n" + driver, "prove-name-absent-test", test.listingStatus}
+			cmd := producerCommand(ctx, bash, append(args, test.lines...)...)
+			root := t.TempDir()
+			cmd.Env = []string{"PATH=" + strings.Join(toolDirs, string(os.PathListSeparator)), "HOME=" + root, "TMPDIR=" + root}
+			output, err := cmd.CombinedOutput()
+			got := 0
+			if err != nil {
+				var exit *exec.ExitError
+				if ctx.Err() != nil || !errors.As(err, &exit) {
+					t.Fatalf("isolated prove_name_absent: %v (context: %v)\n%s", err, ctx.Err(), output)
+				}
+				got = exit.ExitCode()
+			}
+			if got != test.want {
+				t.Fatalf("prove_name_absent with ulimit -f 0 returned %d, want %d:\n%s", got, test.want, output)
+			}
+		})
+	}
 }
 
 func runProducerClosingOutput(t *testing.T, ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, root string, closeStderr bool) ([]byte, error) {
 	t.Helper()
 	fifo := filepath.Join(root, "resume-detach")
-	if output, err := exec.CommandContext(ctx, "mkfifo", fifo).CombinedOutput(); err != nil {
-		t.Fatalf("create detach FIFO: %v\n%s", err, output)
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatalf("create detach FIFO: %v", err)
 	}
-	resume, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	// Open both ends without waiting for the child. The FIFO carries one byte.
+	resume, err := syscall.Open(fifo, syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resume.Close()
+	defer syscall.Close(resume)
 
 	newPipe := func() (*os.File, *os.File) {
 		t.Helper()
@@ -582,7 +789,7 @@ func runProducerClosingOutput(t *testing.T, ctx context.Context, cancel context.
 	if closeStderr {
 		stderr.Close()
 	}
-	_, releaseErr := resume.Write([]byte{1})
+	_, releaseErr := syscall.Write(resume, []byte{1})
 	if readyErr != nil || token[0] != 1 || releaseErr != nil {
 		cancel()
 		err := cmd.Wait()
@@ -747,6 +954,11 @@ func (run producerRun) requireVerified(t *testing.T, storage, digest string) str
 	if manifest.Procedure.Digest != digest {
 		t.Fatalf("procedure.script_sha256 = %q, want %q", manifest.Procedure.Digest, digest)
 	}
+	if !slices.ContainsFunc(run.age, func(call []string) bool {
+		return slices.Equal(call, []string{"--decrypt", "-i", filepath.Join(run.root, "identity"), filepath.Join(dir, manifest.BackupID+".dump.age")})
+	}) {
+		t.Fatal("verified run never decrypted its retained artifact")
+	}
 	report, findings := Verify([]string{dir}, Options{
 		Release: producerRelease, RequiredCells: []string{producerCell}, MaxAge: time.Hour,
 	})
@@ -839,9 +1051,27 @@ func (s producerStub) docker(args []string) int {
 	const namesFormat = "{{.Names}}"
 	imageID := "sha256:" + strings.Repeat("ab", 32)
 
-	switch {
-	case slices.Equal(args, []string{"info"}):
+	if slices.Equal(args, []string{"info"}) {
 		return 0
+	}
+	if slices.Equal(args, []string{"context", "show"}) {
+		return stubPrint(stubDockerContext)
+	}
+	if os.Getenv("DOCKER_CONTEXT") != stubDockerContext {
+		s.append("stub-errors", []byte("Docker call did not use the pinned context\n"))
+		return 97
+	}
+	switch {
+	case slices.Equal(args, []string{"info", "--format", "{{.ID}}"}):
+		if s.afterCatalog() {
+			switch s.scenario {
+			case "daemon_changed":
+				return stubPrint("daemon-b")
+			case "daemon_unreadable":
+				return 1
+			}
+		}
+		return stubPrint("daemon-a")
 	case slices.Equal(args, []string{"info", "--format", "{{.MemTotal}}"}):
 		fmt.Println(os.Getenv("STUB_MEMORY"))
 		if s.scenario == "memory_capture_fails" {
@@ -851,29 +1081,46 @@ func (s producerStub) docker(args []string) int {
 	case slices.Equal(args, []string{"image", "inspect", "--format", "{{.Id}}", producerImage}):
 		return stubPrint(imageID)
 	case slices.Equal(args, []string{"ps", "--all", "--format", namesFormat}):
-		return s.list("containers")
+		s.seedContainerCollision()
+		return s.list("containers", false)
+	case slices.Equal(args, []string{"ps", "--all", "--no-trunc", "--format", "{{.ID}}"}):
+		return s.list("containers", true)
 	case slices.Equal(args, []string{"volume", "ls", "--quiet"}):
-		return s.list("volumes")
+		return s.list("volumes", false)
 	case len(args) == 3 && slices.Equal(args[:2], []string{"container", "inspect"}):
-		return s.inspect("containers", args[2], false)
+		return s.inspectContainer(args[2], "")
 	case len(args) == 5 && slices.Equal(args[:4], []string{"container", "inspect", "--format", labelFormat}):
-		return s.inspect("containers", args[4], true)
+		return s.inspectContainer(args[4], "label")
+	case len(args) == 5 && slices.Equal(args[:4], []string{"container", "inspect", "--format", "{{json .Mounts}}"}):
+		return s.inspectContainer(args[4], "mounts")
 	case len(args) == 5 && slices.Equal(args[:4], []string{"volume", "inspect", "--format", volumeLabelFormat}):
-		return s.inspect("volumes", args[4], true)
+		if !validStubName(args[4], volumePrefix) {
+			return 97
+		}
+		label, found := s.read(filepath.Join("volumes", args[4]))
+		_, restored := s.read("restored")
+		if !found || s.proofDaemonUnavailable() || (restored && s.scenario == "volume_inspect_fails") {
+			return 1
+		}
+		return stubPrint(label)
 	case len(args) == 5 && slices.Equal(args[:3], []string{"volume", "create", "--label"}):
 		return s.createVolume(args[3], args[4])
 	case len(args) == 3 && slices.Equal(args[:2], []string{"volume", "rm"}):
 		return s.removeVolume(args[2])
 	case len(args) == 4 && slices.Equal(args[:3], []string{"stop", "--time", "10"}):
+		_, status := s.resolveContainer(args[3])
+		if status != 0 {
+			return status
+		}
 		if s.scenario == "second_term" {
 			s.signalScript(syscall.SIGTERM)
 			s.write("second-term-sent", "")
 		}
-		return s.inspect("containers", args[3], false)
+		return 0
 	case len(args) >= 2 && args[0] == "rm":
-		name := args[len(args)-1]
-		if !validStubName(name, containerPrefix) {
-			return 97
+		name, status := s.resolveContainer(args[len(args)-1])
+		if status != 0 {
+			return status
 		}
 		switch {
 		case slices.Equal(args[1:len(args)-1], []string{"--volumes"}):
@@ -897,34 +1144,126 @@ func validStubName(name, prefix string) bool {
 	return ok && len(suffix) == 12 && strings.Trim(suffix, "0123456789abcdef") == ""
 }
 
-func (s producerStub) inspect(kind, name string, formatted bool) int {
-	prefix := containerPrefix
-	if kind == "volumes" {
-		prefix = volumePrefix
+func (s producerStub) afterCatalog() bool {
+	_, checked := s.read("catalog-checked")
+	return checked
+}
+
+func (s producerStub) proofDaemonUnavailable() bool {
+	return s.afterCatalog() && (s.scenario == "daemon_changed" || s.scenario == "daemon_unreadable")
+}
+
+func (s producerStub) entries(kind string) []os.DirEntry {
+	entries, err := os.ReadDir(filepath.Join(s.root, kind))
+	s.must(err)
+	return entries
+}
+
+func (s producerStub) containerState(name string) (label, volume, id string) {
+	value, _ := s.read(filepath.Join("containers", name))
+	fields := strings.Split(value, "\n")
+	if len(fields) != 3 {
+		s.must(fmt.Errorf("invalid state for stub container %s", name))
 	}
-	if !validStubName(name, prefix) {
-		return 97
+	return fields[0], fields[1], fields[2]
+}
+
+func (s producerStub) resolveContainer(ref string) (string, int) {
+	_, issued := s.read("container-id-issued")
+	switch {
+	case len(ref) == 64 && strings.Trim(ref, "0123456789abcdef") == "":
+	case validStubName(ref, containerPrefix) && !issued:
+	default:
+		return "", 97
 	}
-	value, found := s.read(filepath.Join(kind, name))
-	if !found {
-		return 1
+	if s.proofDaemonUnavailable() {
+		return "", 1
+	}
+	for _, entry := range s.entries("containers") {
+		name := entry.Name()
+		_, _, id := s.containerState(name)
+		if ref == id || ref == name {
+			return name, 0
+		}
+	}
+	return "", 1
+}
+
+func (s producerStub) inspectContainer(ref, format string) int {
+	name, status := s.resolveContainer(ref)
+	if status != 0 {
+		return status
 	}
 	if _, restored := s.read("restored"); restored {
-		if kind == "volumes" && s.scenario == "volume_inspect_fails" {
-			return 1
-		}
-		if kind == "containers" && (s.scenario == "container_inspect_fails" || s.scenario == "missing_tmpdir") {
+		switch s.scenario {
+		case "container_inspect_fails", "missing_tmpdir", "container_renamed":
 			return 1
 		}
 	}
-	if formatted {
-		label, _, _ := strings.Cut(value, "\n")
+	label, volume, _ := s.containerState(name)
+	switch format {
+	case "label":
+		if s.scenario == "container_replaced" && s.afterCatalog() {
+			if _, replaced := s.read("container-name-reused"); !replaced {
+				s.renameContainer(name)
+				s.write(filepath.Join("containers", name), "replacement-backup\n\n"+stubOtherID)
+				s.write("container-name-reused", "")
+			}
+		}
 		return stubPrint(label)
+	case "mounts":
+		mount := func(name, path string) string {
+			return fmt.Sprintf(`{"Type":"volume","Name":%q,"Destination":%q}`, name, path)
+		}
+		switch s.scenario {
+		case "wrong_mounted_volume", "tmpfs_extra_mount":
+			return stubPrint("[" + mount("some-other-volume", producerMount) + "]")
+		case "nested_extra_mount":
+			return stubPrint("[" + mount(volume, producerMount) + "," + mount("nested-volume", producerMount+"/18") + "]")
+		case "mount_label_changed":
+			s.write(filepath.Join("volumes", volume), "another-backup")
+		}
+		if volume == "" {
+			return stubPrint("[]")
+		}
+		return stubPrint("[" + mount(volume, producerMount) + "]")
 	}
 	return 0
 }
 
-func (s producerStub) list(kind string) int {
+func (s producerStub) renameContainer(name string) {
+	path := filepath.Join(s.root, "containers", name)
+	s.must(os.Rename(path, path+"-renamed"))
+}
+
+func (s producerStub) seedContainerCollision() {
+	label := "pre-existing-backup"
+	switch s.scenario {
+	case "container_collision_matching", "container_collision_other":
+	default:
+		return
+	}
+	if _, seeded := s.read("container-collision-seeded"); seeded {
+		return
+	}
+	backups := s.entries("output")
+	if len(backups) != 1 {
+		s.must(fmt.Errorf("expected backup directory before seeding container collision"))
+	}
+	id := backups[0].Name()
+	name, _ := producerNames(id)
+	if s.scenario == "container_collision_matching" {
+		label = id
+	}
+	s.write(filepath.Join("containers", name), label+"\n\n"+stubOtherID)
+	s.write("container-collision-seeded", "")
+}
+
+func (s producerStub) list(kind string, ids bool) int {
+	if s.proofDaemonUnavailable() {
+		s.write("untrusted-daemon-listing", "")
+		return 0
+	}
 	if _, done := s.read("restored"); done && s.scenario == "listings_fail" {
 		return 1
 	}
@@ -939,10 +1278,12 @@ func (s producerStub) list(kind string) int {
 			s.write(filepath.Join(kind, name), "pre-existing-backup")
 		}
 	}
-	entries, err := os.ReadDir(filepath.Join(s.root, kind))
-	s.must(err)
-	for _, entry := range entries {
-		fmt.Println(entry.Name())
+	for _, entry := range s.entries(kind) {
+		value := entry.Name()
+		if ids {
+			_, _, value = s.containerState(value)
+		}
+		fmt.Println(value)
 	}
 	return 0
 }
@@ -981,9 +1322,8 @@ func (s producerStub) removeVolume(name string) int {
 	if s.scenario == "volume_rm_fails" {
 		return 1
 	}
-	container := containerPrefix + strings.TrimPrefix(name, volumePrefix)
-	if state, exists := s.read(filepath.Join("containers", container)); exists {
-		_, mounted, _ := strings.Cut(state, "\n")
+	for _, entry := range s.entries("containers") {
+		_, mounted, _ := s.containerState(entry.Name())
 		if mounted == name {
 			return 1
 		}
@@ -1007,7 +1347,21 @@ func (s producerStub) run(args []string, imageID string) int {
 			if s.scenario == "invalid_df_number" {
 				available = "invalid"
 			}
-			fmt.Printf("/dev/test 9000000 1 %s 1%% %s\n", available, producerMount)
+			row := []string{"/dev/test", "9000000", "1", available, "1%", producerMount}
+			switch s.scenario {
+			case "five_df_fields":
+				row = row[:5]
+			case "spaces_in_df_filesystem":
+				// Both the old parser's $4 and the actual available field look large enough.
+				row[0], row[2] = "/dev/test disk", available
+			case "wrong_df_mount":
+				row[5] = producerMount + "-other"
+			case "invalid_df_blocks":
+				row[1] = "invalid"
+			case "invalid_df_used":
+				row[2] = "invalid"
+			}
+			fmt.Println(strings.Join(row, " "))
 		}
 		if s.scenario == "three_df_lines" {
 			fmt.Println("unexpected third line")
@@ -1048,10 +1402,11 @@ func (s producerStub) run(args []string, imageID string) int {
 	if s.scenario == "10_detach_failure" {
 		return 125
 	}
+	s.seedContainerCollision()
 	if _, exists := s.read(filepath.Join("containers", container)); exists {
 		return 125
 	}
-	s.write(filepath.Join("containers", container), label+"\n"+mountedVolume)
+	s.write(filepath.Join("containers", container), label+"\n"+mountedVolume+"\n"+stubContainerID)
 	if s.scenario == "10b_partial_detach" {
 		return 125
 	}
@@ -1070,7 +1425,8 @@ func (s producerStub) run(args []string, imageID string) int {
 			return 97
 		}
 	}
-	return stubPrint(container)
+	s.write("container-id-issued", "")
+	return stubPrint(stubContainerID)
 }
 
 func (s producerStub) signalScript(signal os.Signal) {
@@ -1086,25 +1442,26 @@ func (s producerStub) signalScript(signal os.Signal) {
 
 func (s producerStub) execDocker(args []string) int {
 	const db = "--dbname=witself_restore_verify"
-	if len(args) == 9 && args[0] == "-i" && validStubName(args[1], containerPrefix) &&
+	if len(args) == 9 && args[0] == "-i" &&
 		slices.Equal(args[2:], []string{"pg_restore", "--username=postgres", db, "--exit-on-error",
 			"--single-transaction", "--no-owner", "--no-privileges"}) {
-		_, err := io.Copy(io.Discard, os.Stdin)
+		data, err := io.ReadAll(os.Stdin)
 		s.must(err)
-		state, exists := s.read(filepath.Join("containers", args[1]))
-		if !exists {
+		name, status := s.resolveContainer(args[1])
+		if status != 0 {
+			return status
+		}
+		dump, exists := s.read("dump-bytes")
+		if !exists || len(data) == 0 || !bytes.Equal(data, []byte(dump)) || s.scenario == "restore_failure" {
 			return 1
 		}
+		_, volume, id := s.containerState(name)
 		s.write("restored", "")
 		switch s.scenario {
-		case "restore_failure":
-			return 1
 		case "volume_label_changed":
-			_, volume, _ := strings.Cut(state, "\n")
 			s.write(filepath.Join("volumes", volume), "another-backup")
 		case "container_label_changed":
-			_, volume, _ := strings.Cut(state, "\n")
-			s.write(filepath.Join("containers", args[1]), "another-backup\n"+volume)
+			s.write(filepath.Join("containers", name), "another-backup\n"+volume+"\n"+id)
 		case "TERM", "second_term":
 			s.signalScript(syscall.SIGTERM)
 		case "INT":
@@ -1117,11 +1474,12 @@ func (s producerStub) execDocker(args []string) int {
 		return 0
 	}
 
-	if !validStubName(args[0], containerPrefix) || args[1] != "psql" {
+	if args[1] != "psql" {
 		return 97
 	}
-	if _, exists := s.read(filepath.Join("containers", args[0])); !exists {
-		return 1
+	name, status := s.resolveContainer(args[0])
+	if status != 0 {
+		return status
 	}
 	options := args[2:]
 	if slices.Equal(options, []string{"--host=127.0.0.1", "--username=postgres", db,
@@ -1151,6 +1509,13 @@ func (s producerStub) execDocker(args []string) int {
 		return stubPrint("1")
 	case len(options) == 7 && slices.Equal(options[4:6], []string{"--field-separator=|", "--set=ON_ERROR_STOP=1"}) &&
 		strings.HasPrefix(options[6], "--command=\n") && strings.Contains(options[6], "FROM public.accounts"):
+		if _, restored := s.read("restored"); !restored {
+			return 1
+		}
+		s.write("catalog-checked", "")
+		if s.scenario == "container_renamed" {
+			s.renameContainer(name)
+		}
 		return stubPrint("91|120|3|0|0|1")
 	}
 	return 97
@@ -1178,7 +1543,14 @@ func (s producerStub) kubectl(args []string) int {
 	}
 	body := args[n]
 	if len(args) == n+1 && strings.Contains(body, "exec pg_dump") && strings.Contains(body, "--format=custom") {
-		return stubPrint("synthetic archive bytes for offline verification")
+		data := "synthetic archive\x00bytes for offline verification\n"
+		if s.scenario == "empty_stream" {
+			data = ""
+		}
+		s.write("dump-bytes", data)
+		_, err := io.WriteString(os.Stdout, data)
+		s.must(err)
+		return 0
 	}
 	if len(args) != n+3 || args[n+1] != "sh" || !strings.Contains(body, "exec psql") {
 		return 97
@@ -1201,6 +1573,7 @@ func (s producerStub) kubectl(args []string) int {
 }
 
 func (s producerStub) age(args []string) int {
+	const emptyCiphertext = "synthetic age framing for an empty stream"
 	recipients := []string{"-R", filepath.Join(s.root, "recipients")}
 	identity := []string{"--decrypt", "-i", filepath.Join(s.root, "identity")}
 	switch {
@@ -1214,6 +1587,10 @@ func (s producerStub) age(args []string) int {
 		// The stub copies synthetic dump bytes; production age is never used.
 		data, err := io.ReadAll(os.Stdin)
 		s.must(err)
+		if len(data) == 0 {
+			// Keep a non-empty artifact, as real age does for empty plaintext.
+			data = []byte(emptyCiphertext)
+		}
 		s.must(os.WriteFile(args[3], data, 0600))
 		return 0
 	case len(args) == 4 && slices.Equal(args[:3], identity) &&
@@ -1221,6 +1598,9 @@ func (s producerStub) age(args []string) int {
 		strings.HasSuffix(args[3], ".dump.age"):
 		data, err := os.ReadFile(args[3])
 		s.must(err)
+		if string(data) == emptyCiphertext {
+			return 0
+		}
 		_, err = os.Stdout.Write(data)
 		s.must(err)
 		return 0

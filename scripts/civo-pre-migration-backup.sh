@@ -167,6 +167,33 @@ DECRYPTED_PROBE="$({
 unset DECRYPTED_PROBE ENCRYPTION_PROBE
 
 docker info >/dev/null 2>&1 || die "Docker is unavailable"
+if [ -z "${DOCKER_HOST:-}" ]; then
+  if [ -z "${DOCKER_CONTEXT:-}" ]; then
+    DOCKER_CONTEXT="$(docker context show)" || die "could not read the Docker context"
+  fi
+  [[ "$DOCKER_CONTEXT" =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*$ ]] || die "Docker returned an invalid context name"
+  export DOCKER_CONTEXT
+fi
+read_docker_daemon_id() {
+  local id
+  id="$(docker info --format '{{.ID}}' 2>/dev/null)" || return 1
+  [[ -n "$id" && ! "$id" =~ [[:space:]] ]] || return 1
+  printf '%s\n' "$id"
+}
+DOCKER_DAEMON_ID="$(read_docker_daemon_id)" || die "could not read the Docker daemon ID"
+
+require_same_docker_daemon() {
+  local id
+  if ! id="$(read_docker_daemon_id)"; then
+    ( printf 'error: could not read the Docker daemon ID\n' >&3 ) 3>&2 2>/dev/null || true
+    return 1
+  fi
+  if [ "$id" != "$DOCKER_DAEMON_ID" ]; then
+    ( printf 'error: Docker daemon changed during the backup\n' >&3 ) 3>&2 2>/dev/null || true
+    return 1
+  fi
+}
+
 RESTORE_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$RESTORE_IMAGE" 2>/dev/null)" ||
   die "restore image is not present locally: $RESTORE_IMAGE"
 [[ "$RESTORE_IMAGE_ID" == sha256:* ]] || die "Docker returned an unexpected restore image ID"
@@ -296,8 +323,12 @@ preflight_restore_space() {
     available_kib="$(
       docker run --rm --pull=never --network none --mount "type=volume,target=$RESTORE_MOUNT_PATH" \
         "$RESTORE_IMAGE_ID" df -Pk "$RESTORE_MOUNT_PATH" |
-        awk 'NR == 2 { available = $4 } END { if (NR != 2) exit 1; print available }'
-    )" || die "could not read Docker volume free space (expected two df -Pk lines)"
+        awk -v mount="$RESTORE_MOUNT_PATH" '
+          NR == 2 && NF == 6 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ &&
+            $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+%$/ && $6 == mount { available = $4 }
+          END { if (NR != 2 || available == "") exit 1; print available }
+        '
+    )" || die "could not read Docker volume free space (expected a header and a six-field df -Pk row for $RESTORE_MOUNT_PATH)"
     [[ "$available_kib" = 0 || "$available_kib" =~ $positive_decimal ]] ||
       die "Docker volume available KiB is invalid"
     if ((need > available_kib * 1024)); then
@@ -320,6 +351,7 @@ MANIFEST_FILE="$SESSION_DIR/$BACKUP_ID.json"
 MANIFEST_PART="$MANIFEST_FILE.part"
 DUMP_LOG="$SESSION_DIR/pg_dump.stderr"
 VERIFY_CONTAINER=""
+VERIFY_CONTAINER_ID=""
 VERIFY_CONTAINER_CREATED=false
 VERIFY_VOLUME=""
 VERIFY_VOLUME_CREATED=false
@@ -331,6 +363,11 @@ prove_name_absent() {
   names="$("$@")" || return 1
   case "$nl$names$nl" in *"$nl$name$nl"*) return 1 ;; esac
   return 0
+}
+
+prove_docker_object_absent() {
+  require_same_docker_daemon || return 1
+  prove_name_absent "$@"
 }
 
 inspect_volume_label() {
@@ -348,17 +385,19 @@ cleanup_verify_container() {
   if [ "$VERIFY_CONTAINER_CREATED" != true ]; then
     return 0
   fi
-  local label
-  if label="$(docker container inspect --format '{{index .Config.Labels "com.witwave.witself.backup-id"}}' "$VERIFY_CONTAINER" 2>/dev/null)"; then
+  local label target="${VERIFY_CONTAINER_ID:-$VERIFY_CONTAINER}"
+  if label="$(docker container inspect --format '{{index .Config.Labels "com.witwave.witself.backup-id"}}' "$target" 2>/dev/null)"; then
     if [ "$label" != "$BACKUP_ID" ]; then
       ( printf 'error: refusing to remove unverified container %s\n' "$VERIFY_CONTAINER" >&3 ) 3>&2 2>/dev/null || true
       return 1
     fi
-    docker stop --time 10 "$VERIFY_CONTAINER" >/dev/null 2>&1 || true
-    docker rm --volumes "$VERIFY_CONTAINER" >/dev/null 2>&1 ||
-      docker rm --volumes --force "$VERIFY_CONTAINER" >/dev/null 2>&1 || return 1
+    docker stop --time 10 "$target" >/dev/null 2>&1 || true
+    docker rm --volumes "$target" >/dev/null 2>&1 ||
+      docker rm --volumes --force "$target" >/dev/null 2>&1 || return 1
   fi
-  if ! prove_name_absent "$VERIFY_CONTAINER" docker ps --all --format '{{.Names}}'; then
+  if ! prove_docker_object_absent "$VERIFY_CONTAINER" docker ps --all --format '{{.Names}}' ||
+    { [ -n "$VERIFY_CONTAINER_ID" ] &&
+      ! prove_docker_object_absent "$VERIFY_CONTAINER_ID" docker ps --all --no-trunc --format '{{.ID}}'; }; then
     ( printf 'error: could not prove restore container %s is absent\n' "$VERIFY_CONTAINER" >&3 ) 3>&2 2>/dev/null || true
     return 1
   fi
@@ -377,7 +416,7 @@ cleanup_verify_volume() {
     fi
     docker volume rm "$VERIFY_VOLUME" >/dev/null 2>&1 || return 1
   fi
-  if ! prove_name_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
+  if ! prove_docker_object_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
     ( printf 'error: could not prove restore volume %s is absent\n' "$VERIFY_VOLUME" >&3 ) 3>&2 2>/dev/null || true
     return 1
   fi
@@ -559,7 +598,7 @@ if [ "$RESTORE_STORAGE" = tmpfs ]; then
   RESTORE_MOUNT_ARGS=(--tmpfs "$RESTORE_TMPFS")
 else
   VERIFY_VOLUME="witself-pgverify-data-$CONTAINER_SUFFIX"
-  if ! prove_name_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
+  if ! prove_docker_object_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
     die "could not prove restore volume $VERIFY_VOLUME is absent before creation"
   fi
   printf 'Restoring into Docker volume %s (plaintext until removed)...\n' "$VERIFY_VOLUME"
@@ -570,20 +609,30 @@ else
   [ "$VOLUME_LABEL" = "$BACKUP_ID" ] || die "restore volume $VERIFY_VOLUME has an unexpected backup-id label"
   RESTORE_MOUNT_ARGS=(--mount "type=volume,source=$VERIFY_VOLUME,target=$RESTORE_MOUNT_PATH")
 fi
+if ! prove_docker_object_absent "$VERIFY_CONTAINER" docker ps --all --format '{{.Names}}'; then
+  die "could not prove restore container $VERIFY_CONTAINER is absent before creation"
+fi
+require_same_docker_daemon || die "could not confirm the Docker daemon before restore container creation"
+DETACH_STATUS=0
 VERIFY_CONTAINER_CREATED=true
-docker run --detach --pull=never \
+DETACHED_CONTAINER="$(docker run --detach --pull=never \
   --name "$VERIFY_CONTAINER" \
   --label "com.witwave.witself.backup-id=$BACKUP_ID" \
   --network none \
   "${RESTORE_MOUNT_ARGS[@]}" \
   --env POSTGRES_HOST_AUTH_METHOD=trust \
   --env POSTGRES_DB=witself_restore_verify \
-  "$RESTORE_IMAGE_ID" >/dev/null || die "could not start the disposable restore container"
+  "$RESTORE_IMAGE_ID")" || DETACH_STATUS=$?
+if [[ "$DETACHED_CONTAINER" =~ ^[0-9a-f]{64}$ ]]; then
+  VERIFY_CONTAINER_ID="$DETACHED_CONTAINER"
+fi
+[ "$DETACH_STATUS" -eq 0 ] || die "could not start the disposable restore container"
+[ -n "$VERIFY_CONTAINER_ID" ] || die "Docker returned an invalid restore container ID"
 
 ready=false
 for ((attempt = 1; attempt <= 60; attempt++)); do
   # The entrypoint's temporary initialization server does not listen on TCP.
-  if docker exec "$VERIFY_CONTAINER" psql --host=127.0.0.1 --username=postgres \
+  if docker exec "$VERIFY_CONTAINER_ID" psql --host=127.0.0.1 --username=postgres \
       --dbname=witself_restore_verify --tuples-only --no-align \
       --command='SELECT 1;' >/dev/null 2>&1; then
     ready=true
@@ -594,7 +643,7 @@ done
 [ "$ready" = true ] || die "disposable PostgreSQL did not become ready"
 
 RESTORE_VERSION_NUM="$(
-  docker exec "$VERIFY_CONTAINER" psql --username=postgres \
+  docker exec "$VERIFY_CONTAINER_ID" psql --username=postgres \
     --dbname=witself_restore_verify --tuples-only --no-align \
     --set=ON_ERROR_STOP=1 --command='SHOW server_version_num;' |
     tr -d '[:space:]'
@@ -604,14 +653,14 @@ RESTORE_MAJOR=$((RESTORE_VERSION_NUM / 10000))
 [ "$RESTORE_MAJOR" -eq "$SOURCE_MAJOR" ] ||
   die "restore image PostgreSQL major $RESTORE_MAJOR does not match source major $SOURCE_MAJOR"
 RESTORE_DATA_DIRECTORY="$(
-  docker exec "$VERIFY_CONTAINER" psql --username=postgres \
+  docker exec "$VERIFY_CONTAINER_ID" psql --username=postgres \
     --dbname=witself_restore_verify --tuples-only --no-align \
     --set=ON_ERROR_STOP=1 --command='SHOW data_directory;'
 )" || die "could not read the restore PostgreSQL data_directory"
 [[ "$RESTORE_DATA_DIRECTORY" == "$RESTORE_MOUNT_PATH" || "$RESTORE_DATA_DIRECTORY" == "$RESTORE_MOUNT_PATH/"* ]] ||
   die "restore PostgreSQL data_directory is outside $RESTORE_MOUNT_PATH"
 PGVECTOR_AVAILABLE="$(
-  docker exec "$VERIFY_CONTAINER" psql --username=postgres \
+  docker exec "$VERIFY_CONTAINER_ID" psql --username=postgres \
     --dbname=witself_restore_verify --tuples-only --no-align \
     --set=ON_ERROR_STOP=1 \
     --command="SELECT count(*) FROM pg_available_extensions WHERE name = 'vector';" |
@@ -619,10 +668,24 @@ PGVECTOR_AVAILABLE="$(
 )" || die "could not read pgvector availability from the restore image"
 [ "$PGVECTOR_AVAILABLE" = 1 ] || die "restore image does not expose the pgvector extension"
 
+RESTORE_MOUNTS="$(docker container inspect --format '{{json .Mounts}}' "$VERIFY_CONTAINER_ID")" ||
+  die "could not inspect the disposable restore container mounts"
+if [ "$RESTORE_STORAGE" = tmpfs ]; then
+  printf '%s\n' "$RESTORE_MOUNTS" | jq -es '. == [[]]' >/dev/null ||
+    die "unexpected restore container mounts in tmpfs mode; expected an empty mount list"
+else
+  printf '%s\n' "$RESTORE_MOUNTS" | jq -es --arg volume "$VERIFY_VOLUME" --arg path "$RESTORE_MOUNT_PATH" '
+    length == 1 and (.[0] | type == "array" and length == 1 and (.[0] |
+      .Type == "volume" and .Name == $volume and .Destination == $path))
+  ' >/dev/null || die "unexpected restore container mounts in volume mode; expected only $VERIFY_VOLUME at $RESTORE_MOUNT_PATH"
+  VOLUME_LABEL="$(inspect_volume_label)" || die "could not re-inspect restore volume $VERIFY_VOLUME"
+  [ "$VOLUME_LABEL" = "$BACKUP_ID" ] || die "restore volume $VERIFY_VOLUME has an unexpected backup-id label at mount verification"
+fi
+
 printf 'Restore-verifying %s in disposable PostgreSQL...\n' "$BACKUP_ID"
 if ! {
   age --decrypt -i "$AGE_IDENTITY_FILE" "$ARTIFACT" |
-    docker exec -i "$VERIFY_CONTAINER" pg_restore \
+    docker exec -i "$VERIFY_CONTAINER_ID" pg_restore \
       --username=postgres --dbname=witself_restore_verify \
       --exit-on-error --single-transaction --no-owner --no-privileges
 }; then
@@ -630,7 +693,7 @@ if ! {
 fi
 
 VERIFY_ROW="$(
-  docker exec "$VERIFY_CONTAINER" psql --username=postgres \
+  docker exec "$VERIFY_CONTAINER_ID" psql --username=postgres \
     --dbname=witself_restore_verify --tuples-only --no-align --field-separator='|' \
     --set=ON_ERROR_STOP=1 --command="
       SELECT
@@ -658,6 +721,7 @@ done
 cleanup_verify_target || die "could not clean up the disposable restore target"
 
 VERIFIED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+require_same_docker_daemon || die "could not confirm the Docker daemon before writing the verified manifest"
 write_manifest verified "$VERIFIED_AT" "$RESTORED_SCHEMA_VERSION" "$PUBLIC_TABLE_COUNT" "$ACCOUNT_COUNT" "$INVALID_INDEX_COUNT" "$UNVALIDATED_CONSTRAINT_COUNT" "$PGVECTOR_RESTORED"
 COMPLETED=true
 
