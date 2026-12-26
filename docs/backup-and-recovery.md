@@ -1829,17 +1829,23 @@ the reviewed backup-retention policy; never commit it to Git.
 
 An interrupted run can leave the restore container (either mode) and, in volume mode, the volume.
 
-The script pins the Docker context for the run unless `DOCKER_HOST` is set, and
-it refuses to certify cleanup if the daemon changes. If Docker stops answering,
-the script waits. Interrupt it, and if the script still does not end, kill it
-and follow the cleanup procedure below.
+The script pins the Docker context for the run unless `DOCKER_HOST` is
+nonempty, and it refuses to certify cleanup if the daemon changes. With a
+nonempty `DOCKER_HOST`, volume mode uses that host and ignores
+`DOCKER_CONTEXT`; tmpfs mode does not require a local socket. If Docker stops
+answering, the script waits. Interrupt it. If the script still does not end,
+stop it with `kill -9 <script PID>`, because its cleanup ignores ordinary
+signals. Once Docker answers again, follow the cleanup procedure below.
 
 Before treating an empty listing as proof of absence or removing any object,
 confirm that your commands reach the same Docker daemon the run used. Compare
 `docker context show` (or the `DOCKER_HOST` value if the run used one) and
 `docker info --format '{{.ID}}'` with the run's `Docker context:` and
 `Docker daemon:` lines. Once they match, look up the objects using the
-interrupted run's backup ID.
+interrupted run's backup ID. The backup ID is in the run's
+`Creating encrypted backup <backup id> from <cell>...` line and is the name of
+its directory under the output directory; a wrong ID lists nothing, which is
+not proof of absence.
 
 ```sh
 docker ps --all --filter "label=com.witwave.witself.backup-id=<backup id>"
@@ -1865,8 +1871,13 @@ An older `witself-admin` rejects volume-mode evidence and rejects any artifact
 above 4 GiB in either mode. For both cases, use a release that includes the
 updated verifier or, until then, a build from a main checkout that does. Export
 the binary's absolute path as `WITSELF_ADMIN_BIN` because the train changes directory before
-verification. If building it, run the snippet from the root of that checkout.
-Start the release chain only on PASS and keep the same binary for both waves.
+verification. If building it, run the snippet from the root of that checkout;
+with a release binary, omit the `go build` line.
+Verify both selected databases before starting the rollout, proceed only on
+PASS, and keep the same binary for both waves. A schema-changing release
+follows the founder-approved two-wave procedure in the runbook, with its
+maintenance-window and database-setting requirements; the release chain covers
+only the sandbox pair under its documented prerequisites.
 For `--max-age`, use the same value as `--evidence-max-age` if you override it.
 The evidence age must be at or below the limit when the second wave runs.
 The verification example shows the default sandbox pair.
@@ -1882,7 +1893,7 @@ go build -o "$WITSELF_ADMIN_BIN" ./cmd/witself-admin &&
   "$BACKUP_ROOT/${SERVING_BACKUP_ID:?set the serving-cell backup ID}"
 ```
 
-For the production pair, use `--cell civo-sandbox-use1-backup --cell civo-prod-use1-serving "$BACKUP_ROOT/$BACKUP_ID" "$PRODUCTION_SERVING_EVIDENCE_DIR"`, where `PRODUCTION_SERVING_EVIDENCE_DIR` is the production cell's evidence directory.
+For the production pair, use `--cell civo-sandbox-use1-backup --cell civo-prod-use1-serving "$BACKUP_ROOT/$BACKUP_ID" "$PRODUCTION_SERVING_EVIDENCE_DIR"`, where `PRODUCTION_SERVING_EVIDENCE_DIR` is the production cell's evidence directory. A manual roll of the shared backup cell for the production pair must pass `--evidence-cells civo-sandbox-use1-backup,civo-prod-use1-serving` to `scripts/roll-cell.sh`; without it the helper verifies the default sandbox pair.
 
 The command exits 0 only when every gate property holds for every selected
 cell (by default every reviewed cell; `roll-cell.sh` selects the pair it rolls): the exact `witself.civo-pre-migration-backup.v1` schema with no

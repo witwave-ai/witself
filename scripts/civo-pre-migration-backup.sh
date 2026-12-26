@@ -490,11 +490,11 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 131' QUIT
-trap 'exit 143' TERM
-trap 'exit 141' PIPE
+trap 'trap "" HUP INT QUIT TERM PIPE; exit 129' HUP
+trap 'trap "" HUP INT QUIT TERM PIPE; exit 130' INT
+trap 'trap "" HUP INT QUIT TERM PIPE; exit 131' QUIT
+trap 'trap "" HUP INT QUIT TERM PIPE; exit 143' TERM
+trap 'trap "" HUP INT QUIT TERM PIPE; exit 141' PIPE
 
 printf 'Creating encrypted backup %s from %s...\n' "$BACKUP_ID" "$CELL"
 if ! {

@@ -1341,8 +1341,8 @@ plaintext database on Docker's disk until the named volume is removed. Use it
 only on a machine with full-disk encryption. Removal does not securely erase
 the data. An interrupted run can leave the restore container and, in volume
 mode, the volume. Follow the
-[Docker volume cleanup procedure](backup-and-recovery.md#clean-up-after-an-interrupted-restore-check)
-if cleanup fails. A `pending` manifest or any nonzero exit blocks the rollout.
+[Docker cleanup procedure](backup-and-recovery.md#clean-up-after-an-interrupted-restore-check)
+if a run is interrupted or cleanup fails. A `pending` manifest or any nonzero exit blocks the rollout.
 Do not run a live restore as part of this procedure.
 
 `scripts/roll-cell.sh` enforces this gate before it delegates the release pin update
@@ -1354,8 +1354,10 @@ the values file untouched on any nonzero exit, or when no verifier binary is exe
 `WITSELF_ADMIN_BIN` overrides the binary resolved from `PATH`. For volume-mode
 evidence or any artifact above 4 GiB, use the `WITSELF_ADMIN_BIN` binary described in
 [Scripted verification of retained pre-migration evidence](backup-and-recovery.md#scripted-verification-of-retained-pre-migration-evidence)
-and verify the evidence before starting the release chain.
-Start the chain only on PASS and use the same binary for both waves. For a release
+and verify the evidence before starting the rollout.
+Proceed only on PASS and use the same binary for both waves. A schema-changing
+release follows the founder-approved two-wave procedure below; the release chain
+covers only the sandbox pair under its documented prerequisites. For a release
 that cannot advance the database schema, attest that explicitly with
 `--no-schema-change` instead; the two options are mutually exclusive, and
 omitting both fails closed.

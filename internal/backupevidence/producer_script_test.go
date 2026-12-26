@@ -36,7 +36,8 @@ const (
 	stubOtherID        = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 	stubDockerContext  = "hermetic-docker+1"
 	stubRemoteHost     = "ssh://example.invalid"
-	stubLocalHost      = "unix:///hermetic/docker.sock"
+	stubLocalHost      = "unix:///fixture.sock"
+	stubEndpointFormat = "{{.Endpoints.docker.Host}}"
 	stubIDLabelFormat  = `{{.Id}} {{index .Config.Labels "com.witwave.witself.backup-id"}}`
 	stubMountsFormat   = "{{json .Mounts}}"
 	stubVolLabelFormat = `{{index .Labels "com.witwave.witself.backup-id"}}`
@@ -204,9 +205,18 @@ func TestProducerScript(t *testing.T) {
 	})
 	t.Run("12_volume_rm_fails", func(t *testing.T) {
 		run := newRun(t, "volume", "volume_rm_fails", large, fit, free)
-		_, volume := producerNames(run.requireStatus(t, "pending"))
+		id := run.requireStatus(t, "pending")
+		_, volume := producerNames(id)
 		run.requireFailure(t, volume+" may hold a plaintext restore")
 		run.requireFailure(t, "docker volume rm "+volume)
+		if !slices.ContainsFunc(run.docker, func(call []string) bool {
+			return slices.Equal(call, []string{"volume", "rm", volume})
+		}) {
+			t.Fatalf("docker volume rm was never attempted for %s", volume)
+		}
+		if label := run.volumeLabel(t, volume); label != id {
+			t.Fatalf("volume left after failed removal has label %q, want %q", label, id)
+		}
 	})
 	t.Run("13_listings_fail", func(t *testing.T) {
 		run := newRun(t, "volume", "listings_fail", large, fit, free)
@@ -271,15 +281,21 @@ func TestProducerScript(t *testing.T) {
 		})
 	})
 	t.Run("17_second_term", func(t *testing.T) {
-		run := newRun(t, "volume", "second_term", large, fit, free)
-		if run.exit != 143 {
-			t.Fatalf("two TERM signals exited %d, want 143:\n%s", run.exit, run.output)
+		for _, signal := range []string{"TERM", "INT", "HUP"} {
+			t.Run(signal, func(t *testing.T) {
+				scenario := "second_" + strings.ToLower(signal)
+				run := newRun(t, "volume", scenario, large, fit, free)
+				if run.exit != 143 {
+					t.Fatalf("TERM followed by %s exited %d, want 143:\n%s", signal, run.exit, run.output)
+				}
+				run.requireStatus(t, "pending")
+				sent, err := os.ReadFile(filepath.Join(run.root, "second-signal-sent"))
+				if err != nil || string(sent) != scenario {
+					t.Fatalf("docker stop did not send %s as the second signal: marker=%q err=%v", signal, sent, err)
+				}
+				run.requireRemoved(t)
+			})
 		}
-		run.requireStatus(t, "pending")
-		if _, err := os.Stat(filepath.Join(run.root, "second-term-sent")); err != nil {
-			t.Fatalf("docker stop did not send the second TERM: %v", err)
-		}
-		run.requireRemoved(t)
 	})
 	t.Run("18_volume_creation", func(t *testing.T) {
 		t.Run("unexpected_label", func(t *testing.T) {
@@ -394,7 +410,22 @@ func TestProducerScript(t *testing.T) {
 		for _, scenario := range []string{"dead_stdout", "dead_stdout_and_stderr"} {
 			t.Run(scenario, func(t *testing.T) {
 				run := newRun(t, "volume", scenario, large, fit, free)
-				_, volume := producerNames(run.requireStatus(t, "pending"))
+				dir, manifest := run.readManifest(t)
+				_, volume := producerNames(manifest.BackupID)
+				artifact := filepath.Join(dir, manifest.BackupID+".dump.age")
+				if slices.ContainsFunc(run.age, func(call []string) bool {
+					return slices.Equal(call, []string{"--decrypt", "-i", filepath.Join(run.root, "identity"), artifact})
+				}) {
+					t.Fatal("closing the output pipe did not prevent decryption of the retained artifact")
+				}
+				if slices.ContainsFunc(run.docker, func(call []string) bool {
+					return len(call) > 3 && slices.Equal(call[:2], []string{"exec", "-i"}) && call[3] == "pg_restore"
+				}) {
+					t.Fatal("closing the output pipe did not prevent pg_restore")
+				}
+				if manifest.Restore.Status != "pending" {
+					t.Fatalf("manifest status = %q, want pending", manifest.Restore.Status)
+				}
 				detach := slices.IndexFunc(run.docker, func(call []string) bool {
 					return len(call) > 1 && call[0] == "run" && call[1] == "--detach"
 				})
@@ -412,6 +443,10 @@ func TestProducerScript(t *testing.T) {
 					!slices.Equal(afterMount[0], []string{"volume", "inspect", "--format", stubVolLabelFormat, volume}) {
 					t.Fatal("closing the output pipe interrupted the run before the mount-time volume-label check")
 				}
+				label, err := os.ReadFile(filepath.Join(run.root, "mount-volume-label-inspect-completed"))
+				if err != nil || string(label) != manifest.BackupID {
+					t.Fatalf("mount-time volume-label inspect did not complete: label=%q err=%v", label, err)
+				}
 				if run.exit != 141 {
 					t.Fatalf("closing the output pipe after detach exited %d, want 141:\n%s", run.exit, run.output)
 				}
@@ -420,6 +455,8 @@ func TestProducerScript(t *testing.T) {
 		}
 	})
 	t.Run("26_missing_tmpdir", func(t *testing.T) {
+		// Bash 5.1+ uses a pipe for short here-strings. This row checks that the
+		// run stays fail-closed. Row 33 isolates the temporary-file case.
 		run := newRun(t, "tmpfs", "missing_tmpdir", large, fit, free)
 		if run.exit == 0 {
 			t.Fatal("missing TMPDIR allowed verification with a still-listed container")
@@ -556,6 +593,8 @@ func TestProducerScript(t *testing.T) {
 		}
 	})
 	t.Run("32_empty_restore_stream", func(t *testing.T) {
+		// The stub models the assumption that real pg_restore rejects an empty
+		// archive. The script keeps the manifest pending when the pipeline fails.
 		run := newRun(t, "volume", "empty_stream", large, fit, free)
 		run.requireFailure(t, "restore verification failed; encrypted artifact remains marked pending")
 		run.requireStatus(t, "pending")
@@ -588,6 +627,7 @@ func TestProducerScript(t *testing.T) {
 	})
 	t.Run("35_docker_endpoint", func(t *testing.T) {
 		const refusal = "--restore-storage volume requires a local Docker endpoint (unix socket); got a remote or unreadable endpoint"
+		inspectContext := []string{"context", "inspect", "--format", stubEndpointFormat, stubDockerContext}
 		t.Run("remote_host_volume", func(t *testing.T) {
 			run := newRun(t, "volume", "remote_host", large, fit, free)
 			run.requireEarlyRefusal(t, refusal)
@@ -607,8 +647,40 @@ func TestProducerScript(t *testing.T) {
 			run := newRun(t, "volume", "remote_context", large, fit, free)
 			run.requireEarlyRefusal(t, refusal)
 			if len(run.docker) != 2 || !slices.Equal(run.docker[0], []string{"context", "show"}) ||
-				!slices.Equal(run.docker[1], []string{"context", "inspect", "--format", "{{.Endpoints.docker.Host}}", stubDockerContext}) {
+				!slices.Equal(run.docker[1], inspectContext) {
 				t.Fatalf("remote context refusal invoked Docker beyond endpoint lookup: %q", run.docker)
+			}
+		})
+		t.Run("empty_host_discovers_context", func(t *testing.T) {
+			run := newRun(t, "volume", "empty_host", large, fit, free)
+			run.requireVerified(t, "container volume", digest)
+			if len(run.docker) < 2 || !slices.Equal(run.docker[0], []string{"context", "show"}) ||
+				!slices.Equal(run.docker[1], inspectContext) {
+				t.Fatalf("empty DOCKER_HOST did not discover and inspect its context: %q", run.docker)
+			}
+			run.requireRemoved(t)
+		})
+		t.Run("empty_host_remote_preset_context", func(t *testing.T) {
+			run := newRun(t, "volume", "empty_host_remote_context", large, fit, free)
+			run.requireEarlyRefusal(t, refusal)
+			if len(run.docker) != 1 || !slices.Equal(run.docker[0], inspectContext) {
+				t.Fatalf("remote preset context was not the only Docker endpoint checked: %q", run.docker)
+			}
+		})
+		t.Run("local_host_overrides_preset_context", func(t *testing.T) {
+			run := newRun(t, "volume", "local_host_conflicting_context", large, fit, free)
+			run.requireVerified(t, "container volume", digest)
+			if len(run.docker) == 0 || !slices.Equal(run.docker[0], []string{"info"}) {
+				t.Fatalf("explicit local Docker host did not bypass context lookup: %q", run.docker)
+			}
+			run.requireRemoved(t)
+		})
+		t.Run("context_inspect_nonzero_with_unix_endpoint", func(t *testing.T) {
+			run := newRun(t, "volume", "context_inspect_fails", large, fit, free)
+			run.requireEarlyRefusal(t, refusal)
+			if len(run.docker) != 2 || !slices.Equal(run.docker[0], []string{"context", "show"}) ||
+				!slices.Equal(run.docker[1], inspectContext) {
+				t.Fatalf("failing context inspect reached Docker beyond endpoint lookup: %q", run.docker)
 			}
 		})
 	})
@@ -697,7 +769,7 @@ exec "$@"
 `
 	args := []string{"-c", driver, "producer-test"}
 	switch scenario {
-	case "HUP", "INT", "QUIT", "TERM", "second_term", "dead_stdout", "dead_stdout_and_stderr":
+	case "HUP", "INT", "QUIT", "TERM", "second_term", "second_int", "second_hup", "dead_stdout", "dead_stdout_and_stderr":
 		args = append(args, perl, "-e", `$SIG{$_}="DEFAULT" for qw(HUP INT QUIT TERM PIPE); exec @ARGV or die`)
 	}
 	args = append(args, bash, script,
@@ -730,12 +802,19 @@ exec "$@"
 		}
 		cmd.Env = append(cmd.Env, "GOCOVERDIR="+coverDir)
 	}
-	if scenario == "remote_host" {
+	switch scenario {
+	case "remote_host":
 		cmd.Env = append(cmd.Env, "DOCKER_HOST="+stubRemoteHost)
+	case "empty_host":
+		cmd.Env = append(cmd.Env, "DOCKER_HOST=")
+	case "empty_host_remote_context":
+		cmd.Env = append(cmd.Env, "DOCKER_HOST=", "DOCKER_CONTEXT="+stubDockerContext)
+	case "local_host_conflicting_context":
+		cmd.Env = append(cmd.Env, "DOCKER_HOST="+stubLocalHost, "DOCKER_CONTEXT=conflicting-context")
 	}
 	var output []byte
 	if scenario == "dead_stdout" || scenario == "dead_stdout_and_stderr" {
-		output, err = runProducerClosingOutput(t, ctx, cancel, cmd, root, scenario == "dead_stdout_and_stderr")
+		output, err = runProducerClosingOutput(ctx, t, cancel, cmd, root, scenario == "dead_stdout_and_stderr")
 	} else {
 		output, err = cmd.CombinedOutput()
 	}
@@ -830,7 +909,7 @@ prove_name_absent target listing "$@"
 	}
 }
 
-func runProducerClosingOutput(t *testing.T, ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, root string, closeStderr bool) ([]byte, error) {
+func runProducerClosingOutput(ctx context.Context, t *testing.T, cancel context.CancelFunc, cmd *exec.Cmd, root string, closeStderr bool) ([]byte, error) {
 	t.Helper()
 	fifo := filepath.Join(root, "resume-detach")
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {
@@ -841,7 +920,7 @@ func runProducerClosingOutput(t *testing.T, ctx context.Context, cancel context.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer syscall.Close(resume)
+	defer func() { _ = syscall.Close(resume) }()
 
 	newPipe := func() (*os.File, *os.File) {
 		t.Helper()
@@ -850,8 +929,8 @@ func runProducerClosingOutput(t *testing.T, ctx context.Context, cancel context.
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			reader.Close()
-			writer.Close()
+			_ = reader.Close()
+			_ = writer.Close()
 		})
 		return reader, writer
 	}
@@ -873,16 +952,16 @@ func runProducerClosingOutput(t *testing.T, ctx context.Context, cancel context.
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	notify.Close()
-	stdoutWriter.Close()
+	_ = notify.Close()
+	_ = stdoutWriter.Close()
 	if closeStderr {
-		stderrWriter.Close()
+		_ = stderrWriter.Close()
 	}
 	var token [1]byte
 	_, readyErr := io.ReadFull(ready, token[:])
-	stdout.Close()
+	_ = stdout.Close()
 	if closeStderr {
-		stderr.Close()
+		_ = stderr.Close()
 	}
 	_, releaseErr := syscall.Write(resume, []byte{1})
 	if readyErr != nil || token[0] != 1 || releaseErr != nil {
@@ -1071,7 +1150,7 @@ func producerNames(id string) (container, volume string) {
 
 // TestProducerScriptCommandStub is re-executed by the three private tool
 // wrappers. Exit directly so the testing harness never writes to a pipeline.
-func TestProducerScriptCommandStub(t *testing.T) {
+func TestProducerScriptCommandStub(_ *testing.T) {
 	root := os.Getenv("STUB_ROOT")
 	args := os.Args
 	if root == "" || len(args) < 4 || args[2] != "--" {
@@ -1145,20 +1224,38 @@ func (s producerStub) docker(args []string) int {
 	const namesFormat = "{{.Names}}"
 	imageID := "sha256:" + strings.Repeat("ab", 32)
 
+	showContext := slices.Equal(args, []string{"context", "show"})
+	switch s.scenario {
+	case "empty_host":
+		if !showContext && os.Getenv("DOCKER_CONTEXT") != stubDockerContext {
+			s.append("stub-errors", []byte("Docker call after context discovery did not use the pinned context\n"))
+			return 97
+		}
+	case "local_host_conflicting_context":
+		if _, set := os.LookupEnv("DOCKER_CONTEXT"); set {
+			s.append("stub-errors", []byte("Docker call for the explicit local host still had DOCKER_CONTEXT set\n"))
+			return 97
+		}
+	}
 	if slices.Equal(args, []string{"info"}) {
 		return 0
 	}
-	if slices.Equal(args, []string{"context", "show"}) {
+	if showContext {
 		return stubPrint(stubDockerContext)
 	}
-	if os.Getenv("DOCKER_HOST") != stubRemoteHost && os.Getenv("DOCKER_CONTEXT") != stubDockerContext {
+	if host := os.Getenv("DOCKER_HOST"); host != stubRemoteHost && host != stubLocalHost && os.Getenv("DOCKER_CONTEXT") != stubDockerContext {
 		s.append("stub-errors", []byte("Docker call did not use the pinned context\n"))
 		return 97
 	}
 	switch {
-	case slices.Equal(args, []string{"context", "inspect", "--format", "{{.Endpoints.docker.Host}}", stubDockerContext}):
-		if s.scenario == "remote_context" {
+	case slices.Equal(args, []string{"context", "inspect", "--format", stubEndpointFormat, stubDockerContext}):
+		switch s.scenario {
+		case "remote_context", "empty_host_remote_context":
 			return stubPrint("tcp://example.invalid:2376")
+		case "context_inspect_fails":
+			_, err := fmt.Println(stubLocalHost)
+			s.must(err)
+			return 1
 		}
 		return stubPrint(stubLocalHost)
 	case slices.Equal(args, []string{"info", "--format", "{{.ID}}"}):
@@ -1204,7 +1301,17 @@ func (s producerStub) docker(args []string) int {
 		if !found || s.proofDaemonUnavailable() || missingAtCleanup || (restored && s.scenario == "volume_inspect_fails") {
 			return 1
 		}
-		return stubPrint(label)
+		_, err := fmt.Println(label)
+		s.must(err)
+		if s.scenario == "dead_stdout" || s.scenario == "dead_stdout_and_stderr" {
+			// The creation read-back precedes the container, and cleanup removes
+			// the container before inspecting the volume again.
+			container, _ := producerNames(label)
+			if _, running := s.read(filepath.Join("containers", container)); running {
+				s.write("mount-volume-label-inspect-completed", label)
+			}
+		}
+		return 0
 	case len(args) == 5 && slices.Equal(args[:3], []string{"volume", "create", "--label"}):
 		return s.createVolume(args[3], args[4])
 	case len(args) == 3 && slices.Equal(args[:2], []string{"volume", "rm"}):
@@ -1214,9 +1321,18 @@ func (s producerStub) docker(args []string) int {
 		if status != 0 {
 			return status
 		}
-		if s.scenario == "second_term" {
-			s.signalScript(syscall.SIGTERM)
-			s.write("second-term-sent", "")
+		var secondSignal os.Signal
+		switch s.scenario {
+		case "second_term":
+			secondSignal = syscall.SIGTERM
+		case "second_int":
+			secondSignal = os.Interrupt
+		case "second_hup":
+			secondSignal = syscall.SIGHUP
+		}
+		if secondSignal != nil {
+			s.signalScript(secondSignal)
+			s.write("second-signal-sent", s.scenario)
 		}
 		return 0
 	case len(args) >= 2 && args[0] == "rm":
@@ -1580,7 +1696,7 @@ func (s producerStub) execDocker(args []string) int {
 			s.write(filepath.Join("volumes", volume), "another-backup")
 		case "container_label_changed":
 			s.write(filepath.Join("containers", name), "another-backup\n"+volume+"\n"+id)
-		case "TERM", "second_term":
+		case "TERM", "second_term", "second_int", "second_hup":
 			s.signalScript(syscall.SIGTERM)
 		case "INT":
 			s.signalScript(os.Interrupt)
