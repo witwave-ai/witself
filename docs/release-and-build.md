@@ -935,11 +935,14 @@ What a signed record proves, and what it does not:
   [`scripts/lab-test-record.mjs`](../scripts/lab-test-record.mjs), with the meaning
   of each code in `warnedTests`.
 - A signed record can also say `FAILED`. `failedTests` then names the steps that
-  failed, and `reached the end` if the run was cut off. A step in neither list did
-  not run.
+  failed, and `reached the end` if the run hung or was cut off. A step in neither
+  list did not run to its end: it may have hung, been cut off, or never started.
 - A missing record means only that there is no signed record. The file may not have
-  been tested, the record may not have been signed, or the run gave none, which is
-  also what happens when the installation itself fails.
+  been tested, the record may not have been signed, or the run gave none. A run gives
+  none when installing or updating fails and leaves no program or another one on the
+  machine. It also gives none when it did not reach the product: the machine was not
+  clean at the start, or the run ended before the installation did. So the signed
+  records of a release are not a complete list of its failures.
 
 List the signed records of a downloaded archive, or of a `witself` that the public
 installer installed:
@@ -970,9 +973,14 @@ gh workflow run lab-test-record.yml --repo witwave-ai/witself \
 The first command needs no network. A refusal names the field and the rule, never
 the value. The workflow repeats that check and then asks GitHub: both versions must
 be public releases, published before the run started, and the archive must have
-`release.yml` provenance for that tag and its commit. The record is not printed in
-the run log. Wait for a run to finish before you start the next, because a third
-start replaces one that waits. A signature is public and cannot be taken back.
+`release.yml` provenance for that tag and its commit. Wait for a run to finish
+before you start the next, because a third start replaces one that waits. A
+signature is public and cannot be taken back.
+
+The record is not in the log of a normal run. Debug logging would show it, also one
+that is refused, and that log is public. So never start or re-run this workflow with
+debug logging. A re-run does nothing, because both jobs run in the first attempt
+only. If a run fails, read the reason in its log and start a new one.
 
 ## Helm Chart
 
