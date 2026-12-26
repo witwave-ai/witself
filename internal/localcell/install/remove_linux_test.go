@@ -783,3 +783,12 @@ func TestRemoveStopsPostgres(t *testing.T) {
 		t.Fatal("PostgreSQL survived the removal, or a unit was removed")
 	}
 }
+
+// No installation of these tests has this generation.
+const removeOtherGeneration = "stable-9-0000000000000009"
+
+// removeOtherPayload names the program of a generation that is not installed.
+func removeOtherPayload(root string) localcell.ServicePayload {
+	host := filepath.Join(root, "payload", removeOtherGeneration, "service_host", "service_host", "witself-service-host")
+	return localcell.ServicePayload{Generation: removeOtherGeneration, Host: host, Args: []string{}}
+}

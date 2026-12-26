@@ -283,6 +283,14 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 		}
 		return err
 	}
+	// The journal alone names the activated generation. Ask it here, after the
+	// preparation and before the handoff fence: behind that fence this call
+	// would find this process itself in its way and answer busy. A busy answer
+	// is not waited out.
+	name, err := trust.ReadActivatedGeneration(ctx, root)
+	if err != nil {
+		return err
+	}
 	handoff, err := lockfile.AcquireExisting(ctx, filepath.Join(root, "payload"), ".handoff.lock")
 	if err != nil {
 		return err
@@ -292,12 +300,19 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 	if err != nil {
 		return ServiceConflict
 	}
-	host, err := hostentry.Open(ctx, root, d.Payload.Generation, d.Payload.Host)
+	// Another process can activate a generation between the preparation and the
+	// question for its name. While the descriptor itself names a generation,
+	// this comparison notices that switch. LC-ADAPT-ENROLL1 replaces it.
+	if d.Payload.Generation != name {
+		return ServiceConflict
+	}
+	executable := hostentry.HostExecutable(root, name)
+	host, err := hostentry.Open(ctx, root, name, executable)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = host.Close() }()
-	want := localcell.ServiceHostAdmission{InstallationID: s.result.InstallationID, Generation: d.Payload.Generation, Host: d.Payload.Host}
+	want := localcell.ServiceHostAdmission{InstallationID: s.result.InstallationID, Generation: name, Host: executable}
 	if host.Admission != want {
 		return ServiceConflict
 	}
@@ -367,6 +382,7 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 	if _, err := recordRegistration(ctx, plan.Spec, s.adapter, s.launchWait, func() error { return nil }); err != nil {
 		return err
 	}
+	generation := host.Admission.Generation
 	// Release the host lock for the manager's new host.
 	// Keep the handoff fence until Apply has returned, never during health.
 	if err := host.Close(); err != nil {
@@ -394,7 +410,7 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 	if err := handoff.Close(); err != nil {
 		return err
 	}
-	_, err = s.confirm(ctx, fresh)
+	_, err = s.confirm(ctx, fresh, generation)
 	return err
 }
 
@@ -447,16 +463,19 @@ func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescripto
 	if !o.Registered || d.DesiredState != "running" || d.Faulted {
 		return false, nil
 	}
-	return s.confirm(ctx, d)
+	// This path compares with the descriptor's own generation until
+	// LC-ADAPT-ENROLL1. It does not read the binding.
+	return s.confirm(ctx, d, d.Payload.Generation)
 }
 
 // confirm brackets the authenticated observation with live manager and socket
 // evidence. An inactive owned file alone must never identify a foreground host.
-func (s *serviceLaunch) confirm(parent context.Context, d localcell.ServiceDescriptor) (bool, error) {
+// The host has to report the generation that the caller expects.
+func (s *serviceLaunch) confirm(parent context.Context, d localcell.ServiceDescriptor, generation string) (bool, error) {
 	ctx, cancel := s.timeout(parent, 5*time.Minute)
 	defer cancel()
 	for ctx.Err() == nil {
-		retry, err := s.observe(ctx, d)
+		retry, err := s.observe(ctx, d, generation)
 		// A decided fault stands even if this limit ends right after it. run
 		// clears the evidence when the caller has cancelled.
 		if err != nil && s.result.Faulted {
@@ -494,7 +513,7 @@ func (s *serviceLaunch) livePID(ctx context.Context) int {
 	return pid
 }
 
-func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescriptor) (retry bool, err error) {
+func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescriptor, generation string) (retry bool, err error) {
 	pid := s.livePID(ctx)
 	if s.applied && pid == unitFailed {
 		return false, ServiceRegisteredUnhealthy
@@ -529,7 +548,7 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 	}
 	// The host's own fault still has to pass every guard below.
 	faulted := h.State == "faulted"
-	if !faulted && (!h.Healthy || h.State != "running") || h.DesiredState != "running" || h.Generation != d.Payload.Generation {
+	if !faulted && (!h.Healthy || h.State != "running") || h.DesiredState != "running" || h.Generation != generation {
 		return false, nil
 	}
 	o, err := s.adapter.Inspect(ctx, d)

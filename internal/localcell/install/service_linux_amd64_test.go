@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"golang.org/x/sys/unix"
 )
@@ -236,6 +238,7 @@ func TestServiceAdmission(t *testing.T) {
 		{"cancel-prepare", ServiceCancelled, true}, {"late-open", ServiceUnfinished, true},
 		{"transition", ServiceExecFailed, true}, {"interrupted", ServiceExecFailed, true},
 		{"changed", ServiceConflict, true}, {"after-prepare", ServiceConflict, true},
+		{"switched", ServiceConflict, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(ctx)
@@ -300,6 +303,15 @@ func TestServiceAdmission(t *testing.T) {
 						removeOpenOperation(t, root, "install")
 					case "after-prepare":
 						serviceChangeMember(t, payload.Host)
+					case "switched":
+						// The descriptor agrees with itself, but not with the
+						// activated generation.
+						fresh := serviceDescriptor(t, root)
+						if fresh.DesiredState != "stopped" || fresh.Revision != 1 {
+							t.Fatal("unexpected prepared descriptor")
+						}
+						fresh.Payload = removeOtherPayload(root)
+						removeJSON(t, root, removeDescriptor, fresh)
 					}
 					before = serviceTree(t, root)
 				}
@@ -345,5 +357,108 @@ func TestServiceAdmission(t *testing.T) {
 		if got := serviceFailure(fmt.Errorf("wrapped: %w", err)); got != want {
 			t.Fatalf("wrapped %v gave %s, want %s", err, got, want)
 		}
+	}
+}
+
+// The health check compares the host's generation with the one its caller
+// expects, not with the descriptor's. A host of another generation is not taken
+// for the expected one, whatever the descriptor names.
+func TestServiceObserveGeneration(t *testing.T) {
+	r, _ := serviceFixture(t)
+	payload := removeStage(t, r.Root)
+	ctx := t.Context()
+	removeMust(t, serviceDefaults().prepare(ctx, r.Root, r.InstallationID))
+	cell, err := localcell.New(localcell.Config{Root: r.Root})
+	removeMust(t, err)
+	removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
+	d := serviceDescriptor(t, r.Root)
+	const reported = "stable-7-0123456789abcdef"
+	if d.Payload.Generation != payload.Generation || payload.Generation == reported {
+		t.Fatal("the fixture cannot tell the two generations apart")
+	}
+	for _, row := range []struct{ name, expected, endpoint string }{
+		{"admitted", reported, "ready"},
+		{"descriptor", d.Payload.Generation, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c := serviceDefaults()
+			c.mainPID = func(context.Context, string) int { return 42 }
+			c.peer = c.mainPID
+			c.control = func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error) {
+				return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: reported}, nil
+			}
+			c.status = func(context.Context, string) (StatusResult, error) {
+				return StatusResult{InstallationID: d.InstallationID, State: "running", Ready: true, Endpoint: "ready"}, nil
+			}
+			s := serviceLaunch{serviceCalls: c, root: r.Root, cell: cell, applied: true, result: ServiceResult{InstallationID: r.InstallationID}}
+			s.adapter = testServiceManager{inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+				return localcell.ServiceObservation{Available: true, Registered: true, Owned: true}, nil
+			}}
+			if retry, err := s.observe(ctx, d, row.expected); retry || err != nil || s.result.Endpoint != row.endpoint {
+				t.Fatalf("the health check gave %t, %v and the endpoint %q, want the endpoint %q", retry, err, s.result.Endpoint, row.endpoint)
+			}
+		})
+	}
+}
+
+// Nothing in a start reads the service record binding.json, whatever it says or
+// is. The record of another generation does not hold a start up.
+func TestServiceStartBinding(t *testing.T) {
+	r, _ := serviceFixture(t)
+	payload := removeStage(t, r.Root)
+	record := func(generation string) []byte {
+		raw, ok := servicebinding.Encode(servicebinding.Record{Generation: generation, ActivationRevision: 1, Revision: 1})
+		if !ok {
+			t.Fatal("fixture record refused")
+		}
+		return raw
+	}
+	binding := filepath.Join(r.Root, "service", servicebinding.FileName)
+	for _, row := range []struct {
+		name string
+		put  func(*testing.T)
+	}{
+		{"absent", func(*testing.T) {}},
+		{"activated", func(t *testing.T) {
+			removeWrite(t, r.Root, "service/"+servicebinding.FileName, record(payload.Generation))
+		}},
+		{"other", func(t *testing.T) {
+			removeWrite(t, r.Root, "service/"+servicebinding.FileName, record(removeOtherGeneration))
+		}},
+		{"damaged", func(t *testing.T) { removeWrite(t, r.Root, "service/"+servicebinding.FileName, []byte("{")) }},
+		{"link", func(t *testing.T) { removeMust(t, os.Symlink("missing", binding)) }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if err := os.Remove(binding); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			row.put(t)
+			look := func() removeEntry {
+				info, err := os.Lstat(binding)
+				if errors.Is(err, fs.ErrNotExist) {
+					return removeEntry{}
+				}
+				removeMust(t, err)
+				if info.Mode()&os.ModeSymlink != 0 {
+					target, err := os.Readlink(binding)
+					removeMust(t, err)
+					return removeEntry{mode: info.Mode(), data: target}
+				}
+				return removeEntry{mode: info.Mode(), data: string(fixtureBytes(t, binding))}
+			}
+			before := look()
+			c := serviceDefaults()
+			var started []string
+			c.exec = func(host string, _, _ []string) error {
+				started = append(started, host)
+				return unix.ENOEXEC
+			}
+			if _, err := c.run(t.Context(), r.Root, false); err != ServiceExecFailed || !slices.Equal(started, []string{payload.Host}) {
+				t.Fatalf("the start gave %v and ran %q, want one run of the activated generation's host", err, started)
+			}
+			if before != look() {
+				t.Fatal("the start changed what stands at the record's name")
+			}
+		})
 	}
 }

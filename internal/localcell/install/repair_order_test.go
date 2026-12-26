@@ -174,9 +174,10 @@ func look(root, name string) bool { _, err := os.Lstat(filepath.Join(root, name)
 	}
 }
 
-// repairOrderCallers names every declaration of a file that mentions the
-// republication, so a function value or another import name cannot hide one.
-func repairOrderCallers(file *ast.File) []string {
+// repairOrderCallers names every declaration of a file that mentions a function
+// of the trust package, so a function value or another import name cannot hide
+// one.
+func repairOrderCallers(file *ast.File, function string) []string {
 	var callers []string
 	for _, declaration := range file.Decls {
 		where := "package level"
@@ -184,7 +185,7 @@ func repairOrderCallers(file *ast.File) []string {
 			where = fn.Name.Name
 		}
 		ast.Inspect(declaration, func(node ast.Node) bool {
-			if name, ok := node.(*ast.Ident); ok && name.Name == "Republish" {
+			if name, ok := node.(*ast.Ident); ok && name.Name == function {
 				callers = append(callers, where)
 			}
 			return true
@@ -193,12 +194,11 @@ func repairOrderCallers(file *ast.File) []string {
 	return callers
 }
 
-// The repair is the one carrier of the republication. A second caller is added
-// here on purpose, with its own answer to the maintenance fence.
-//
-// The walk reads every non-test Go file outside the trust package, whatever its
-// build constraint is. A dot directory can hold another checkout.
-func TestRepairEntryCallers(t *testing.T) {
+// repairOrderRepository gives the callers by file. The walk reads every non-test
+// Go file outside the trust package, whatever its build constraint is. A dot
+// directory can hold another checkout.
+func repairOrderRepository(t *testing.T, function string) map[string][]string {
+	t.Helper()
 	root := filepath.Join("..", "..", "..")
 	got := map[string][]string{}
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -215,11 +215,11 @@ func TestRepairEntryCallers(t *testing.T) {
 			return nil
 		}
 		source, err := os.ReadFile(path)
-		if err != nil || !bytes.Contains(source, []byte("Republish")) {
+		if err != nil || !bytes.Contains(source, []byte(function)) {
 			return err
 		}
 		name, err := filepath.Rel(root, path)
-		if callers := repairOrderCallers(repairOrderParse(t, path, source)); callers != nil {
+		if callers := repairOrderCallers(repairOrderParse(t, path, source), function); callers != nil {
 			got[filepath.ToSlash(name)] = callers
 		}
 		return err
@@ -227,8 +227,14 @@ func TestRepairEntryCallers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("could not read the repository's sources: %v", err)
 	}
+	return got
+}
+
+// The repair is the one carrier of the republication. A second caller is added
+// here on purpose, with its own answer to the maintenance fence.
+func TestRepairEntryCallers(t *testing.T) {
 	want := map[string][]string{"internal/localcell/install/" + repairOrderFile: {"Repair"}}
-	if !reflect.DeepEqual(got, want) {
+	if got := repairOrderRepository(t, "Republish"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("callers of the republication: %v, want %v", got, want)
 	}
 	for name, body := range map[string]string{
@@ -237,8 +243,116 @@ func TestRepairEntryCallers(t *testing.T) {
 		"function value": "func Repair() { trust.Republish(ctx, root, id) }\nvar republish = trust.Republish",
 		"other import":   "func Repair() { trust.Republish(ctx, root, id) }\nfunc Start() { other.Republish(ctx, root, id) }",
 	} {
-		if callers := repairOrderCallers(repairOrderParse(t, "other.go", "package install\n"+body)); slices.Equal(callers, []string{"Repair"}) {
+		if callers := repairOrderCallers(repairOrderParse(t, "other.go", "package install\n"+body), "Republish"); slices.Equal(callers, []string{"Repair"}) {
 			t.Errorf("the check misses a %s", name)
+		}
+	}
+}
+
+// Three places ask the journal for the activated generation. A fourth is added
+// here on purpose, with its own answer to an outdated journal and to a fence
+// that another process holds.
+func TestActivatedGenerationCallers(t *testing.T) {
+	const function, launch = "ReadActivatedGeneration", "internal/localcell/install/service_linux_amd64.go"
+	want := map[string][]string{
+		"internal/localcell/hostentry/start_linux.go": {"Prepare"},
+		"internal/localcell/install/remove_linux.go":  {"removeStopInstall"},
+		launch: {"prepareLaunch"},
+	}
+	if got := repairOrderRepository(t, function); !reflect.DeepEqual(got, want) {
+		t.Fatalf("L2 callers of the activated generation's name: %v, want %v", got, want)
+	}
+	const call = "func prepareLaunch() { trust.ReadActivatedGeneration(ctx, root) }"
+	for name, body := range map[string]string{
+		"second call":    "func prepareLaunch() { trust.ReadActivatedGeneration(ctx, root); trust.ReadActivatedGeneration(ctx, root) }",
+		"second caller":  call + "\nfunc repeat() { trust.ReadActivatedGeneration(ctx, root) }",
+		"function value": call + "\nvar activated = trust.ReadActivatedGeneration",
+		"other import":   call + "\nfunc repeat() { other.ReadActivatedGeneration(ctx, root) }",
+		"removed call":   "func prepareLaunch() {}",
+	} {
+		if callers := repairOrderCallers(repairOrderParse(t, "other.go", "package install\n"+body), function); slices.Equal(callers, want[launch]) {
+			t.Errorf("L2 the check misses a %s", name)
+		}
+	}
+}
+
+// launchOrder lists where the launch first mentions each of its steps, every
+// question for the activated generation, and what each call of confirm is told
+// to expect.
+func launchOrder(file *ast.File) []string {
+	const question = "trust.ReadActivatedGeneration"
+	steps := map[string][]string{
+		"prepareLaunch": {"s.prepare", question, "lockfile.AcquireExisting", "s.descriptor", "hostentry.Open", "s.cell.SetServiceDesiredState"},
+		"launchFresh":   {"host.Admission.Generation", "host.Close"},
+	}
+	var order []string
+	for _, declaration := range file.Decls {
+		fn, ok := declaration.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		seen := map[string]bool{}
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.CallExpr:
+				if repairOrderName(node.Fun) == "s.confirm" && len(node.Args) != 0 {
+					order = append(order, fn.Name.Name+" confirms "+repairOrderName(node.Args[len(node.Args)-1]))
+				}
+			case *ast.SelectorExpr:
+				if name := repairOrderName(node); slices.Contains(steps[fn.Name.Name], name) && (!seen[name] || name == question) {
+					seen[name] = true
+					order = append(order, fn.Name.Name+" "+name)
+				}
+			}
+			return true
+		})
+	}
+	return order
+}
+
+// Behind .handoff.lock the question for the activated generation would find the
+// launch itself in its way. Before the preparation its answer could be older
+// than the descriptor. What a started host has to report is read from the
+// admission while the launch still holds it.
+func TestServiceLaunchOrder(t *testing.T) {
+	want := []string{
+		"prepareLaunch s.prepare", "prepareLaunch trust.ReadActivatedGeneration", "prepareLaunch lockfile.AcquireExisting",
+		"prepareLaunch s.descriptor", "prepareLaunch hostentry.Open", "prepareLaunch s.cell.SetServiceDesiredState",
+		"launchFresh host.Admission.Generation", "launchFresh host.Close", "launchFresh confirms generation",
+		"repeat confirms d.Payload.Generation",
+	}
+	if got := launchOrder(repairOrderParse(t, "service_linux_amd64.go", nil)); !slices.Equal(got, want) {
+		t.Fatalf("L1 the launch makes %q, want %q", got, want)
+	}
+
+	const (
+		prepare  = "s.prepare()\n"
+		question = "name := trust.ReadActivatedGeneration()\n"
+		lock     = "lockfile.AcquireExisting()\n"
+		rest     = "s.descriptor()\nhostentry.Open()\ns.cell.SetServiceDesiredState()\n"
+		keep     = "generation := host.Admission.Generation\n"
+		release  = "host.Close()\n"
+		confirm  = "s.confirm(ctx, d, generation)\n"
+		again    = "s.confirm(ctx, d, d.Payload.Generation)\n"
+	)
+	launch := func(first, second, third string) []string {
+		return launchOrder(repairOrderParse(t, "other.go", "package install\nfunc (s *serviceLaunch) prepareLaunch() {\n"+first+
+			"}\nfunc (s *serviceLaunch) launchFresh() {\n"+second+"}\nfunc (s *serviceLaunch) repeat() {\n"+third+"}\n"))
+	}
+	if got := launch(prepare+question+lock+rest, keep+release+confirm, again); !slices.Equal(got, want) {
+		t.Fatalf("L1 the check reads the right order as %q", got)
+	}
+	for name, got := range map[string][]string{
+		"the question behind the lock":       launch(prepare+lock+question+rest, keep+release+confirm, again),
+		"the question before the first step": launch(question+prepare+lock+rest, keep+release+confirm, again),
+		"a second question":                  launch(prepare+question+lock+question+rest, keep+release+confirm, again),
+		"no question":                        launch(prepare+lock+rest, keep+release+confirm, again),
+		"the generation kept too late":       launch(prepare+question+lock+rest, release+keep+confirm, again),
+		"another generation after Apply":     launch(prepare+question+lock+rest, keep+release+again, again),
+		"another generation in repeat":       launch(prepare+question+lock+rest, keep+release+confirm, confirm),
+	} {
+		if slices.Equal(got, want) {
+			t.Errorf("L1 the check accepts a launch with %s", name)
 		}
 	}
 }
