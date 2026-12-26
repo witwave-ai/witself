@@ -770,6 +770,15 @@ func removeLivePostgres(t *testing.T, root string) int {
 	return pid
 }
 
+// removeLiveServer starts a process that the server's record names.
+func removeLiveServer(t *testing.T, root string) int {
+	t.Helper()
+	pid := removeChild(t)
+	start, _ := removeChildIdentity(t, pid)
+	removeProcess(t, root, "server", pid, start)
+	return pid
+}
+
 func removeLives(t *testing.T, pid int) bool {
 	t.Helper()
 	_, alive := removeChildIdentity(t, pid)
@@ -788,21 +797,44 @@ func removeUnseenPostgres(t *testing.T, root string) int {
 	}
 	removeWrite(t, root, "pg/postmaster.pid", fmt.Appendf(nil, "%d\n%s\n%d\n", pid, filepath.Join(root, "pg"), time.Now().Unix()))
 	removeProcess(t, root, "postgres", exitedRemovalPID(t), start[:strings.LastIndexByte(start, ':')]+":1")
+	removeOpenStart(t, root, "postgres")
+	removeMust(t, os.Mkdir(filepath.Join(root, "logs"), 0700))
+	seen := removeFirstLook(t, root)
+	if seen.Processes["postgres"].Alive || seen.Interrupted == nil || seen.Interrupted.Operation != "start" || seen.Interrupted.Step != "postgres" {
+		t.Fatalf("the fixture's PostgreSQL is not unseen: %+v, %+v", seen.Processes["postgres"], seen.Interrupted)
+	}
+	return pid
+}
+
+// removeOpenStart leaves an operation start open at the named step.
+func removeOpenStart(t *testing.T, root, last string) {
+	t.Helper()
 	var journal []byte
-	for _, step := range []string{"operation", "postgres"} {
+	for _, step := range []string{"operation", last} {
 		line, err := json.Marshal(map[string]any{"operation": "start", "step": step, "state": "started", "at": time.Now().UTC()})
 		removeMust(t, err)
 		journal = append(append(journal, line...), '\n')
 	}
 	removeWrite(t, root, "journal/operations.jsonl", journal)
-	removeMust(t, os.Mkdir(filepath.Join(root, "logs"), 0700))
+}
+
+// removeFirstLook is what a removal that begins now sees of the cell.
+func removeFirstLook(t *testing.T, root string) localcell.Inspection {
+	t.Helper()
 	cell, err := localcell.New(localcell.Config{Root: root})
 	removeMust(t, err)
 	seen, err := cell.Inspect(t.Context())
-	if err != nil || seen.Processes["postgres"].Alive || seen.Interrupted == nil || seen.Interrupted.Operation != "start" || seen.Interrupted.Step != "postgres" {
-		t.Fatalf("the fixture's PostgreSQL is not unseen: %+v, %+v, %v", seen.Processes["postgres"], seen.Interrupted, err)
+	removeMust(t, err)
+	return seen
+}
+
+// removeUnmatchedPostgres requires that the first look finds PostgreSQL alive
+// and does not know it for this installation's.
+func removeUnmatchedPostgres(t *testing.T, root string, pid int) {
+	t.Helper()
+	if state := removeFirstLook(t, root).Processes["postgres"]; state.PID != pid || !state.Alive || state.Matches {
+		t.Fatalf("the fixture's PostgreSQL %d is not alive without a match: %+v", pid, state)
 	}
-	return pid
 }
 
 // No installation of these tests has this generation.
@@ -961,7 +993,7 @@ func TestRemoveStopsPostgres(t *testing.T) {
 	record := func(raw func(t *testing.T) []byte) func(*testing.T, localcell.ServiceDescriptor) {
 		return func(t *testing.T, d localcell.ServiceDescriptor) { removeBinding(t, d.Root, raw(t)) }
 	}
-	for _, row := range []struct {
+	rows := []struct {
 		name string
 		put  func(*testing.T, localcell.ServiceDescriptor)
 	}{
@@ -980,7 +1012,8 @@ func TestRemoveStopsPostgres(t *testing.T) {
 		{"outdated_journal", func(t *testing.T, d localcell.ServiceDescriptor) {
 			removeOutdate(t, RemoveRequest{Root: d.Root, InstallationID: d.InstallationID})
 		}},
-	} {
+	}
+	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			r, manager, d := removeStopFixture(t)
 			pid := removeLivePostgres(t, r.Root)
@@ -988,6 +1021,25 @@ func TestRemoveStopsPostgres(t *testing.T) {
 			removeGone(t, r, "account")
 			if removeLives(t, pid) || slices.Contains(manager.calls, "remove") {
 				t.Fatal("PostgreSQL survived the removal, or a unit was removed")
+			}
+		})
+	}
+	// A unit whose host is dead stays registered. The removal ends PostgreSQL in
+	// the same way, and only then asks the manager to remove the unit.
+	for _, row := range rows[:2] {
+		t.Run("registered/"+row.name, func(t *testing.T) {
+			r, manager, d := removeStopFixture(t)
+			manager.registered = true
+			pid := removeLivePostgres(t, r.Root)
+			row.put(t, d)
+			manager.onRemove = func(localcell.ServiceDescriptor) {
+				if removeLives(t, pid) {
+					t.Error("the unit was removed before PostgreSQL had ended")
+				}
+			}
+			removeGone(t, r, "account")
+			if removeLives(t, pid) || !slices.Contains(manager.calls, "remove") {
+				t.Fatal("PostgreSQL or the unit survived the removal")
 			}
 		})
 	}
@@ -1011,11 +1063,47 @@ func TestRemoveStopsUnseenPostgres(t *testing.T) {
 			}
 		})
 	}
+	// Without a reachable manager a removal settles only a cell that seems dead.
+	// It needs the programs for the same reason.
+	t.Run("without_manager", func(t *testing.T) {
+		r, manager, d := removeStopFixture(t)
+		removeLogin(t, r.Root)
+		manager.inspectErr = localcell.ErrServiceManagerUnavailable
+		removeBinding(t, r.Root, bindingTestRecord(t, d.Payload.Generation))
+		removeDescribe(t, d, removeOtherPayload(r.Root))
+		pid := removeUnseenPostgres(t, r.Root)
+		got, err := Remove(t.Context(), r)
+		if want := (RemoveResult{AccountID: "account", Offline: true}); err != nil || got != want {
+			t.Fatalf("the removal gave %v with %+v, want success with %+v", err, got, want)
+		}
+		if _, err := os.Lstat(r.Root); !errors.Is(err, os.ErrNotExist) || removeLives(t, pid) {
+			t.Fatal("the installation or PostgreSQL survived the removal")
+		}
+	})
+	// An interrupted first start leaves no older record. PostgreSQL is then seen
+	// from pg/postmaster.pid alone, and it matches no record until the repair has
+	// written one.
+	t.Run("never_recorded", func(t *testing.T) {
+		r, _, d := removeStopFixture(t)
+		removeBinding(t, r.Root, bindingTestRecord(t, d.Payload.Generation))
+		removeDescribe(t, d, removeOtherPayload(r.Root))
+		pid := removeUnseenPostgres(t, r.Root)
+		removeMust(t, os.Remove(filepath.Join(r.Root, "run/postgres.json")))
+		removeUnmatchedPostgres(t, r.Root, pid)
+		removeGone(t, r, "account")
+		if removeLives(t, pid) {
+			t.Fatal("PostgreSQL survived the removal")
+		}
+	})
 	// Without the record the first removal has no programs either, but only the
 	// next one sees that PostgreSQL runs.
-	t.Run("entry_without_record", func(t *testing.T) {
+	withoutRecord := func(t *testing.T, installed bool) {
 		r, _, d := removeStopFixture(t)
-		removeDescribe(t, d, removeEntryPayload(r.Root))
+		payload := removeEntryPayload(r.Root)
+		if installed {
+			payload.Generation = d.Payload.Generation
+		}
+		removeDescribe(t, d, payload)
 		pid := removeUnseenPostgres(t, r.Root)
 		start, _ := removeChildIdentity(t, pid)
 		got, err := Remove(t.Context(), r)
@@ -1038,7 +1126,11 @@ func TestRemoveStopsUnseenPostgres(t *testing.T) {
 		if !removeLives(t, pid) {
 			t.Fatal("the second removal ended PostgreSQL without its programs")
 		}
-	})
+	}
+	t.Run("entry_without_record", func(t *testing.T) { withoutRecord(t, false) })
+	// So it is, too, if somebody wrote the name of the installed generation into
+	// such a descriptor by hand.
+	t.Run("entry_and_generation_without_record", func(t *testing.T) { withoutRecord(t, true) })
 }
 
 // What stands at the record's name and is not a private file of this user stops
@@ -1047,13 +1139,6 @@ func TestRemoveForeignBinding(t *testing.T) {
 	type situation struct {
 		name string
 		put  func(t *testing.T, root string) int
-	}
-	server := func(t *testing.T, root string) int {
-		t.Helper()
-		pid := removeChild(t)
-		start, _ := removeChildIdentity(t, pid)
-		removeProcess(t, root, "server", pid, start)
-		return pid
 	}
 	refused := func(t *testing.T, at situation, foreign removeForeign) {
 		t.Helper()
@@ -1067,7 +1152,7 @@ func TestRemoveForeignBinding(t *testing.T) {
 	}
 	for _, at := range []situation{
 		{"postgres", removeLivePostgres},
-		{"server", server},
+		{"server", removeLiveServer},
 		{"operation", func(t *testing.T, root string) int { removeOpenOperation(t, root, "start"); return 0 }},
 	} {
 		for _, foreign := range removeForeignBindings() {
@@ -1088,6 +1173,38 @@ func TestRemoveForeignBinding(t *testing.T) {
 		}},
 	} {
 		t.Run(at.name, func(t *testing.T) { refused(t, at, nothing) })
+	}
+	// Neither a registered unit, nor a descriptor that names the installation's
+	// entry, nor a manager that cannot be reached gives another answer.
+	for _, row := range []struct {
+		name string
+		put  func(*testing.T, *removeManager, localcell.ServiceDescriptor) int
+	}{
+		{"registered", func(t *testing.T, manager *removeManager, d localcell.ServiceDescriptor) int {
+			manager.registered = true
+			return removeLivePostgres(t, d.Root)
+		}},
+		{"entry_descriptor", func(t *testing.T, _ *removeManager, d localcell.ServiceDescriptor) int {
+			removeDescribe(t, d, removeEntryPayload(d.Root))
+			return removeLivePostgres(t, d.Root)
+		}},
+		{"operation_without_manager", func(t *testing.T, manager *removeManager, d localcell.ServiceDescriptor) int {
+			removeLogin(t, d.Root)
+			manager.inspectErr = localcell.ErrServiceManagerUnavailable
+			removeOpenOperation(t, d.Root, "start")
+			return 0
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, manager, d := removeStopFixture(t)
+			pid := row.put(t, manager, d)
+			registered := manager.registered
+			nothing.put(t, r.Root)
+			removeKept(t, r, RemoveBindingUnreadable, RemoveResult{AccountID: "account"})
+			if pid != 0 && !removeLives(t, pid) || !slices.Equal(manager.calls, []string{"inspect"}) || manager.registered != registered {
+				t.Fatalf("the refusal ended a process or a registration, or asked the manager %q", manager.calls)
+			}
+		})
 	}
 	t.Run("cancelled", func(t *testing.T) {
 		for _, foreign := range []removeForeign{nothing, {"none", func(*testing.T, string) {}}} {
@@ -1181,6 +1298,29 @@ func TestRemoveEntryDescriptor(t *testing.T) {
 			}
 		})
 	}
+	t.Run("registered", func(t *testing.T) {
+		r, manager, d := removeStopFixture(t)
+		manager.registered = true
+		removeDescribe(t, d, removeEntryPayload(r.Root))
+		pid := removeLivePostgres(t, r.Root)
+		removeKept(t, r, RemoveBusy, RemoveResult{AccountID: "account", BindingUnusable: true})
+		if !removeLives(t, pid) || !slices.Equal(manager.calls, []string{"inspect"}) || !manager.registered {
+			t.Fatalf("the refusal ended PostgreSQL or the registration, or asked the manager %q", manager.calls)
+		}
+	})
+	// A live process counts, whether or not it is the recorded one.
+	t.Run("unmatched", func(t *testing.T) {
+		r, manager, d := removeStopFixture(t)
+		removeDescribe(t, d, removeEntryPayload(r.Root))
+		pid := removeChild(t)
+		removeProcess(t, r.Root, "postgres", pid, "wrong")
+		removeProcess(t, r.Root, "postmaster", pid, "")
+		removeUnmatchedPostgres(t, r.Root, pid)
+		removeKept(t, r, RemoveBusy, RemoveResult{AccountID: "account", BindingUnusable: true})
+		if !removeLives(t, pid) || slices.Contains(manager.calls, "remove") {
+			t.Fatal("the refusal ended the process or removed a unit")
+		}
+	})
 	// Without a live PostgreSQL no program is needed.
 	t.Run("nothing_runs", func(t *testing.T) {
 		r, _, d := removeStopFixture(t)
