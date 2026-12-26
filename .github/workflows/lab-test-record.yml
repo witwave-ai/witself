@@ -32,12 +32,14 @@ jobs:
   # The runner prints the `env:` and `with:` of every step in the public log, so
   # neither ever holds an input: the script reads both from $GITHUB_EVENT_PATH.
   #
-  # Both jobs run in the first attempt only. A re-run can switch on debug logging,
-  # which puts the inputs, so also a refused record, into the public log archive;
-  # and it would sign the same record twice. So a re-run does nothing: start a new
-  # run instead, and never while debug logging is on for this repository.
+  # Debug logging puts the inputs, so also a refused record, into the public log
+  # archive. A re-run can switch it on, and it would sign the same record twice. So
+  # both jobs run in the first attempt only: a re-run does nothing, start a new run
+  # instead. They also do nothing while one of the two variables that switch debug
+  # logging on is set to `true`. A secret with one of these names switches it on
+  # too, and nothing here can see that: look before you start a run.
   check:
-    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.ACTIONS_RUNNER_DEBUG != 'true' && vars.ACTIONS_STEP_DEBUG != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -68,7 +70,7 @@ jobs:
   # Signs the two files of the job above, and runs no code of this repository.
   sign:
     needs: check
-    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.ACTIONS_RUNNER_DEBUG != 'true' && vars.ACTIONS_STEP_DEBUG != 'true'
     # An `environment:` with a required reviewer would go here. It is a setting of
     # the repository, so its owner decides; until then a start signs at once.
     runs-on: ubuntu-24.04

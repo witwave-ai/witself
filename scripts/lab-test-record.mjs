@@ -345,8 +345,8 @@ export function prepare({version, record, output, now, gh = runGitHub}) {
 }
 
 // The runner prints every `env:` and `with:` of a step, but not this file, so the record is not in the log of a normal
-// run. Debug logging would show it, also a refused one. So a run is never started or re-run with debug logging, and a
-// re-run does nothing: both jobs of the workflow run in the first attempt only.
+// run. Debug logging would show it, also a refused one. So both jobs of the workflow run in the first attempt only, and not
+// while a variable of the repository switches debug logging on. A secret can do the same, and the workflow cannot see that.
 function workflowInputs(path) {
   let event;
   try { event = JSON.parse(readFileSync(path, 'utf8')); } catch { fail('the event file is missing or not JSON'); }
