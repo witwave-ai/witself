@@ -179,8 +179,8 @@ func validateExclusiveManagedInstructionsContent(raw []byte, spec managedInstruc
 	if !found {
 		if requireManaged {
 			return fmt.Errorf(
-				"refuse to install %s because the existing dedicated file is not managed by Witself",
-				spec.fileName,
+				"refuse to install %s because the existing dedicated file is not managed by Witself; move its content to another file, or delete this file, and try again",
+				spec.path,
 			)
 		}
 		return nil
@@ -188,8 +188,8 @@ func validateExclusiveManagedInstructionsContent(raw []byte, spec managedInstruc
 	trailing := raw[end:]
 	if start != 0 || (len(trailing) != 0 && !bytes.Equal(trailing, []byte("\n"))) {
 		return fmt.Errorf(
-			"refuse to modify %s because the dedicated file contains content outside the Witself managed block",
-			spec.fileName,
+			"refuse to modify %s because the dedicated file contains content outside the Witself managed block; move that content to another file, or delete this file, and try again",
+			spec.path,
 		)
 	}
 	return nil

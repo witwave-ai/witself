@@ -573,7 +573,7 @@ func TestStandaloneMCPEnumeration(t *testing.T) {
 		for _, wire := range []struct{ runtime, self, curator string }{
 			{"", "witself.self.show", "witself.memory.curation.status"},
 			{"grok-build", "witself_self_show", "witself_memory_curation_status"},
-			{"antigravity", "witself.self.show", "witself.memory.curation.status"},
+			{"antigravity", "witself_self_show", "witself_memory_curation_status"},
 		} {
 			for _, opts := range mcpExpectedOptions() {
 				name := wire.self

@@ -161,8 +161,9 @@ workspace `AGENTS.md` must fit within Witself's conservative 20,000-byte
 OpenClaw bootstrap guard; installation fails without changing the file rather
 than risk OpenClaw silently truncating the policy.
 
-The OpenClaw MCP registration pins a 60-second connection timeout and only the
-non-secret environment needed to preserve the selected local namespace:
+The OpenClaw MCP registration pins a 60-second connection timeout, which
+OpenClaw stores as `connectTimeout` up to 2026.7 and as `connectionTimeoutMs`
+since 2026.8.1, and only the non-secret environment needed to preserve the selected local namespace:
 the effective absolute `WITSELF_HOME`, the exact absolute
 `OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` (including their default
 values), and an optional non-empty `OPENCLAW_PROFILE`.
@@ -277,10 +278,14 @@ its memory tools.
 
 The Antigravity preview uses its native plugin format for an always-on rule and
 the canonical shared MCP file for the server Antigravity actually loads.
-Antigravity automatically discovers the owned plugin directory and exposes
-dotted declared tool names under its collision-resistant per-binding namespace
-`mcp_ws-<server-id>_`, such as
-`mcp_ws-<server-id>_witself.memory.recall`. The 16-hex server id is a shortened
+The rule starts with the `trigger: always_on` frontmatter that Antigravity
+requires; it ignores a rule without one, and refuses its plugin since 1.4.1.
+Antigravity automatically discovers the owned plugin directory. For Antigravity
+Witself declares its tools with underscores, because Antigravity drops a tool
+whose name contains a dot. Their full names carry the collision-resistant
+per-binding namespace `mcp_ws-<server-id>_`, such as
+`mcp_ws-<server-id>_witself_memory_recall`; versions that load tools on demand
+call them through `call_mcp_tool` instead. The 16-hex server id is a shortened
 form of the plugin's 24-hex binding id, preventing an
 ordinary workspace or global plugin named `witself` from shadowing this binding.
 Atomic install, upgrade, and uninstall are fenced by a 0600 transaction journal;
@@ -303,7 +308,13 @@ recorded binding. The 24 lowercase hex characters are derived from the stable
 account, realm, agent, and location identifiers, not their display names.
 Witself pins the exact effective `COPILOT_HOME`, uses Copilot's persisted MCP
 CLI for add/remove/list, and accepts the CLI's `type: local` spelling as the
-documented stdio transport. Those provider CLI calls run from an isolated
+documented stdio transport. Since 1.0.115 `copilot mcp list --json` leaves out
+`type` for such a server; Witself accepts that in the list, never in the file.
+When Copilot adds or removes a server it saves the whole file in its own form:
+it fills in missing `tools` and `args`, writes `streamable-http` as `http` and
+drops fields it does not know. Witself accepts this only when Copilot's list
+shows each of the user's servers unchanged. Copilot also deletes comments, so
+Witself refuses to connect while the file has any. Those provider CLI calls run from an isolated
 temporary directory so workspace configuration cannot shadow the user registry.
 Reinstall and uninstall require the exact recorded
 managed MCP entry. The dedicated instruction lifecycle refuses an unmarked file

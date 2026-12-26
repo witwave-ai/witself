@@ -137,7 +137,7 @@ func TestAntigravitySharedMCPDriftFailsClosed(t *testing.T) {
 		}},
 		{"insecure mode", func(t *testing.T, cfg transcriptcapture.Config) {
 			t.Helper()
-			if err := os.Chmod(cfg.RuntimeMCPConfigPath, 0o644); err != nil {
+			if err := os.Chmod(cfg.RuntimeMCPConfigPath, 0o664); err != nil {
 				t.Fatal(err)
 			}
 		}},

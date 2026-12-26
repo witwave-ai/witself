@@ -45,7 +45,12 @@ const (
 	fakeProviderStateEnv       = "WITSELF_FAKE_PROVIDER_STATE"
 	fakeProviderFailNextAddEnv = "WITSELF_FAKE_PROVIDER_FAIL_NEXT_MCP_ADD"
 	fakeProviderKindEnv        = "WITSELF_FAKE_PROVIDER_KIND"
+	fakeProviderVersionEnv     = "WITSELF_FAKE_PROVIDER_VERSION"
+	fakeProviderConfigBytesEnv = "WITSELF_FAKE_PROVIDER_CONFIG_BYTES"
+	fakeProviderAddedFieldsEnv = "WITSELF_FAKE_PROVIDER_ADDED_FIELDS"
 	fakeProviderWorkspaceEnv   = "WITSELF_FAKE_PROVIDER_WORKSPACE"
+	fakeProviderGatewayEnv     = "WITSELF_FAKE_PROVIDER_GATEWAY"
+	fakeProviderEditedEnv      = "WITSELF_FAKE_PROVIDER_EDITED_COMMAND"
 )
 
 type fakeProviderInvocation struct {
@@ -207,10 +212,20 @@ func (fixture fakeProviderCLI) useKind(t *testing.T, kind string) {
 	t.Setenv(fakeProviderKindEnv, kind)
 }
 
+// useVersion selects the version whose real output and files the fake follows.
+// Without it the fake answers as the oldest version Witself supports.
+func (fixture fakeProviderCLI) useVersion(t *testing.T, version string) {
+	t.Helper()
+	t.Setenv(fakeProviderVersionEnv, version)
+}
+
 func (fixture fakeProviderCLI) writeRawState(t *testing.T, state map[string]any) {
 	t.Helper()
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(fixture.StatePath), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(fixture.StatePath, append(raw, '\n'), 0o600); err != nil {
@@ -229,4 +244,41 @@ func (fixture fakeProviderCLI) readRawState(t *testing.T) map[string]json.RawMes
 		t.Fatal(err)
 	}
 	return state
+}
+
+func mustJSON(t *testing.T, value any) string {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// captureCommandError runs a command and returns its exit code and what it
+// wrote to standard error.
+func captureCommandError(t *testing.T, run func() int) (int, string) {
+	t.Helper()
+	code := 0
+	output := captureExportStderr(t, func() { code = run() })
+	return code, output
+}
+
+func integrationVerification(t *testing.T, runtimeName string) integrationVerificationStatus {
+	t.Helper()
+	for _, status := range collectIntegrationsReportWithVerification(true).Runtimes {
+		if status.Runtime == runtimeName && status.Verification != nil {
+			return *status.Verification
+		}
+	}
+	t.Fatalf("integrations verification omitted %s", runtimeName)
+	return integrationVerificationStatus{}
+}
+
+// runProvider runs the fake program as the user would.
+func (fixture fakeProviderCLI) runProvider(t *testing.T, args ...string) {
+	t.Helper()
+	if output, err := exec.Command(fixture.Path, args...).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, output)
+	}
 }

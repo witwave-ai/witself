@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -312,5 +315,32 @@ func TestGrokAbsenceIgnoresTheServerImportedFromCursor(t *testing.T) {
 				t.Fatalf("Grok's own entry was not reported: %v", err)
 			}
 		})
+	}
+}
+
+// Grok's list holds the environment values of the user's other servers, so a
+// failure shows only what Grok says on standard error.
+func TestGrokFailureDoesNotShowTheList(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake Grok is a shell script")
+	}
+	const list = `echo '[{"name":"mine","env":{"TOKEN":"value of the user"}}]'; `
+	cfg := transcriptcapture.Config{Runtime: transcriptcapture.RuntimeGrokBuild}
+	for _, test := range []struct{ script, want string }{
+		{list + "echo 'Error: no answer' >&2; exit 1", "Error: no answer"},
+		{list + "exit 1", "exit status 1"},
+		{list + "/bin/sleep 5 &\nexit 0", exec.ErrWaitDelay.Error()},
+	} {
+		cli := filepath.Join(t.TempDir(), "grok")
+		if err := os.WriteFile(cli, []byte("#!/bin/sh\n"+test.script+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, bindingErr := verifyGrokNativeMCPBindingForConfig(cli, cfg, genericMCPBinding{})
+		for _, err := range []error{bindingErr, verifyGrokNativeMCPAbsenceForConfig(cli, cfg)} {
+			var unavailable *genericProviderEffectiveProbeError
+			if !errors.As(err, &unavailable) || err.Error() != "run grok mcp list --json: "+test.want {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+		}
 	}
 }

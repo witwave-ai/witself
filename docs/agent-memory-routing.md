@@ -32,7 +32,7 @@ classifier.
 | Grok Build preview | `$GROK_HOME/AGENTS.md`, normally `~/.grok/AGENTS.md` | The Grok-specific policy plus an operational suffix, with MCP tool names rewritten to Grok's underscore-safe namespace. |
 | Cursor preview | `~/.cursor/rules/witself-memory-routing.mdc` | The Cursor-specific policy plus the operational suffix, retaining Cursor's supported dotted MCP tool names. |
 | OpenClaw preview | `AGENTS.md` in the sole default agent's configured workspace | OpenClaw exposes the full configured stdio MCP catalog under its own transformed names; the managed workspace block carries its safety and routing contract because no Witself prompt hook injects it automatically. |
-| Antigravity preview | A rules-only plugin at `~/.gemini/config/plugins/witself-managed-<binding-id>/` with `plugin.json` and `rules/witself.md`, plus one exact server entry in `~/.gemini/config/mcp_config.json` | Antigravity loads the native plugin's always-on rule and the collision-resistant shared MCP entry. The rule uses names such as `mcp_ws-<server-id>_witself.memory.recall`; the server entry pins the absolute Witself binary and identity. |
+| Antigravity preview | A rules-only plugin at `~/.gemini/config/plugins/witself-managed-<binding-id>/` with `plugin.json` and `rules/witself.md`, plus one exact server entry in `~/.gemini/config/mcp_config.json` | Antigravity loads the native plugin's always-on rule and the collision-resistant shared MCP entry. The rule uses names such as `mcp_ws-<server-id>_witself_memory_recall`; the server entry pins the absolute Witself binary and identity. |
 | GitHub Copilot preview | `$COPILOT_HOME/instructions/witself-memory-routing.instructions.md`, normally `~/.copilot/instructions/witself-memory-routing.instructions.md`, plus one exact `witself-managed-<24-hex>` server entry in `$COPILOT_HOME/mcp-config.json` | Copilot loads the dedicated global instruction file and collision-resistant user MCP entry. The server entry pins the absolute Witself binary and identity; phase 1 uses guided MCP fallback. |
 
 Codex's installed block and MCP policy use the same Codex-specific contract.
@@ -69,7 +69,8 @@ in that workspace's `AGENTS.md`. It deliberately refuses multi-agent selection
 in this preview. This is a CLI/MCP adapter, not a native OpenClaw plugin, and it
 does not install an OpenClaw transcript, session, or prompt hook.
 
-The MCP definition includes a 60-second connection timeout and a strict
+The MCP definition includes a 60-second connection timeout (`connectTimeout` up
+to OpenClaw 2026.7, `connectionTimeoutMs` since 2026.8.1) and a strict
 non-secret environment allowlist: the effective absolute `WITSELF_HOME`, exact
 absolute `OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` (including resolved
 defaults), and an optional non-empty `OPENCLAW_PROFILE`. This preserves the same
@@ -85,9 +86,10 @@ unsupported in phase 1 and fail closed.
 The OpenClaw block is intentionally broader than memory routing. It carries the
 guided safety and lifecycle policy for identity, facts, narrative memory,
 curation, messaging and agent email, avatars, and client-custodied secrets
-across the full configured Witself MCP catalog. Because current OpenClaw does
-not consume the MCP server's initialization instructions, that managed file is
-the phase-1 policy surface. Against OpenClaw's default 20,000-character
+across the full configured Witself MCP catalog. Older OpenClaw versions do not
+consume the MCP server's initialization instructions, and current ones pass on
+at most the first 2,000 characters, so that managed file is the phase-1 policy
+surface. Against OpenClaw's default 20,000-character
 per-bootstrap-file limit, Witself applies a more conservative 20,000-byte guard
 to the complete resulting `AGENTS.md`. If the existing file plus the managed
 block would exceed the guard, installation fails closed before changing the file
@@ -122,9 +124,16 @@ the exact account/realm/agent and optional location arguments, and an absolute
 non-secret `WITSELF_HOME`. Credentials, `HOME`, `PATH`, and arbitrary ambient
 variables are never copied. The plugin's always-on rule carries the full safety
 and lifecycle policy for facts, narrative memory, curation, messaging and agent
-email, avatars, and client-custodied secrets. Antigravity retains Witself's
-dotted declared names behind the runtime prefix, for example
-`mcp_ws-<server-id>_witself.self.show`.
+email, avatars, and client-custodied secrets. The rule file begins with
+`trigger: always_on`. Antigravity never shows the model a rule that names no
+trigger, and since 1.4.1 its plugin validation refuses one. Antigravity accepts
+only letters, digits, `_`, and `-` in a tool name, so Witself declares its tools
+to Antigravity with underscores, for example
+`mcp_ws-<server-id>_witself_self_show`. Versions that load tools on demand call
+the same tool through `call_mcp_tool` with the server name and
+`witself_self_show`. Witself 0.0.346 and earlier wrote a rule without a trigger
+and with dotted names; `integrations --verify` reports such an installation as
+incomplete, and `witself install antigravity` replaces it.
 
 GitHub Copilot phase 1 requires GitHub Copilot CLI 1.0.73 or newer. Witself
 discovers `copilot` on `PATH` or honors `COPILOT_CLI_PATH`, parses its semantic
@@ -147,7 +156,8 @@ account/realm/agent and optional location arguments, and an absolute non-secret
 ambient variables. Unrelated root fields and sibling user MCP servers are
 preserved. Witself pins the exact canonical `COPILOT_HOME` used at install and
 accepts Copilot's persisted `type: local` form as the documented stdio
-transport. Provider CLI operations run in an isolated temporary directory so
+transport. `copilot mcp list --json` omits `type` for such a server since
+1.0.115, which Witself accepts in the list only. Provider CLI operations run in an isolated temporary directory so
 workspace MCP files cannot shadow the user registry. A collision-resistant server name avoids claiming an ordinary
 server named `witself`; workspace MCP configuration may coexist without
 becoming Witself-owned. The dedicated instruction file carries the complete
@@ -168,10 +178,14 @@ Codex installation also refuses to write when a non-empty global
 
 The Copilot instruction file and managed user MCP entry are exact-owned. The
 live MCP binding must match its recorded command, arguments, environment, tool
-allowlist, source, and enabled state; malformed or duplicate-key JSON, unknown
+allowlist, and source; malformed or duplicate-key JSON, comments, unknown
 fields, selector drift, or case-insensitive foreign exact-key ownership fail
-closed. A symlinked MCP registry is refused, and pre/post snapshots verify that
-unrelated root fields and sibling servers remain byte-semantically unchanged.
+closed. A server that the user turned off in Copilot stays Witself's own: it can
+be repaired and removed, and `witself integrations --verify` names the command
+that turns it on. A symlinked MCP registry is refused, and pre/post snapshots
+verify that unrelated root fields are unchanged and that every sibling server
+has either the same definition or, where Copilot saved it in its own form, the
+same entry in Copilot's list.
 The dedicated instruction path may contain only the marked Witself
 block; an unmarked file or content outside that block is refused.
 Provider content mutations are limited to the managed entry and dedicated
@@ -189,9 +203,14 @@ coexist; install refuses only a foreign entry using the exact derived plugin or
 server name, including case- or whitespace-equivalent server keys. Reinstall
 and uninstall require the recorded two-file plugin shape, 0600 files, 0700
 directories, exact SHA-256-bound content, and the exact managed server entry in
-a real 0600 shared config. Malformed JSON, duplicate JSON keys, a non-object
+a real shared config with mode 0600, or 0644 as Antigravity 1.1.16 to 1.5.28
+saved it. Malformed JSON, comments, duplicate JSON keys, a non-object
 `mcpServers`, symlinks, local edits, permission drift, and foreign exact-key
-ownership fail closed. Shared-config mutation uses an atomic compare-before-
+ownership fail closed. A plugin directory or server entry that is wholly
+missing, as after `agy plugin uninstall` or `agy mcp remove`, is put back by the
+next install and does not stop an uninstall. A server that was turned off with
+`agy mcp disable` stays as the user left it: Witself names the command that
+turns it on again and changes nothing. Shared-config mutation uses an atomic compare-before-
 replace write and preserves every unrelated root field and sibling server.
 
 A v0.0.198 integration whose exact three-file plugin still contains
@@ -224,7 +243,11 @@ the provider CLI or changing the existing MCP registration.
 
 OpenClaw reinstall owns only the exact `witself` MCP registration recorded in
 the local integration, including its allowlisted environment and connection
-timeout. It is idempotent when the live definition already
+timeout. Since 2026.10.9 OpenClaw prints every environment value of a server as
+`__OPENCLAW_REDACTED__`. Witself never treats a hidden value as a match: it asks
+OpenClaw to compare the stored entry with the recorded one, through a
+conditional `openclaw config set` that cannot change anything. Reinstall is
+idempotent when the live definition already
 matches, but refuses to claim an unrecorded registration or replace one that no
 longer matches the recorded or requested binding. Uninstall removes the MCP
 registration only when it still matches; otherwise it fails closed and restores
@@ -232,7 +255,9 @@ the managed routing block. A changed default workspace also requires uninstall
 before reinstall so the old managed block is not orphaned.
 
 Installation and removal use atomic file replacement and restore the previous
-routing state if a later integration step fails. After installation or upgrade,
+routing state if a later integration step fails. For Copilot and OpenClaw this
+includes the server that `mcp add` has just stored, if a check then fails;
+uninstall also removes an interrupted first installation. After installation or upgrade,
 restart the runtime and start a new task so its available file guidance and MCP
 tool surface are refreshed.
 

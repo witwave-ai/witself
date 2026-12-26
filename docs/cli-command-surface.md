@@ -4474,7 +4474,9 @@ conservative 20,000-byte guard for OpenClaw's default per-bootstrap-file limit.
 If the existing content plus the managed policy exceeds that guard, install
 fails before changing the file rather than risk a truncated safety contract.
 
-The registered MCP server has a 60-second connection timeout. Its persisted
+The registered MCP server has a 60-second connection timeout, stored as
+`connectTimeout` up to OpenClaw 2026.7 and as `connectionTimeoutMs` since
+2026.8.1. An entry with both names is refused. Its persisted
 environment contains only the effective absolute `WITSELF_HOME`, the exact
 absolute `OPENCLAW_CONFIG_PATH` and `OPENCLAW_STATE_DIR` (including their
 resolved defaults), and an optional non-empty `OPENCLAW_PROFILE`. This lets
@@ -4505,7 +4507,9 @@ The managed shared entry pins the absolute Witself executable, exact agent
 identity and optional location, and only an absolute non-secret
 `WITSELF_HOME`. Reinstall and uninstall require the recorded two-file plugin
 shape, permissions, contents, and SHA-256 digest plus the exact managed server
-entry in a real 0600 shared config. A foreign entry using the exact derived
+entry in a real shared config with mode 0600, or 0644 as Antigravity 1.1.16 to
+1.5.28 saved it. Reinstall puts back a plugin directory or server entry that is
+wholly missing, as after `agy plugin uninstall` or `agy mcp remove`. A foreign entry using the exact derived
 plugin or MCP server name, disabled manifest, malformed or duplicate-key JSON,
 symlinked owned state, local edit, permission drift, or extra plugin file fails
 closed. Shared-config writes compare the file again before atomic replacement
@@ -4552,15 +4556,25 @@ are never persisted.
 
 Copilot installation pins the canonical effective `COPILOT_HOME`, uses
 Copilot's persisted MCP CLI for list/add/remove, and accepts its `type: local`
-spelling as the documented stdio transport. Provider CLI calls run from an
+spelling as the documented stdio transport. From 1.0.115 `copilot mcp list
+--json` omits `type` for such a server; only the list may do so. Provider CLI calls run from an
 isolated temporary directory so workspace MCP configuration cannot shadow the
 user registry. It preserves unrelated MCP root
 fields, sibling servers, and every other instruction file. A foreign or
 case-colliding managed key,
-malformed or duplicate-key JSON, unknown binding field, disabled or non-user
-binding, or selector drift fails closed rather than being overwritten. An
+malformed or duplicate-key JSON, a comment, unknown binding field, non-user
+binding, or selector drift fails closed rather than being overwritten. A changed
+entry is refused with the `copilot mcp remove` command that helps. A server
+turned off with `copilot mcp disable` stays off on a reinstall with the same
+settings, with a warning. A reinstall that changes the agent, the location or
+the program removes the server and adds it again, and Copilot decides whether
+the new one is on. `witself integrations --verify` reports a server that is
+off, and uninstall removes it. An
 MCP registry symlink is refused, and semantic snapshots verify preservation of
-every unrelated root field and sibling server. An existing instruction file
+every unrelated root field and sibling server. Copilot saves all entries in its
+own form (defaults for `tools` and `args`, `http` for `streamable-http`, no
+unknown fields); a sibling changed that way counts as preserved only when
+Copilot's list shows it unchanged. An existing instruction file
 must contain only the marked Witself block. The
 `--capture`, `--managed-hooks`, and `--user-hooks` flags are rejected because
 phase 1 has no
@@ -4703,10 +4717,11 @@ focused `memory.recall`. This is static agent safety guidance, not automatic
 session hydration or prompt injection.
 
 Antigravity reports the same honest `guided_mcp_fallback`. Its native plugin
-rule uses model-visible names such as
-`mcp_ws-<server-id>_witself.self.show` and
-`mcp_ws-<server-id>_witself.memory.recall` across the full safety
-contract. First-party
+rule carries the `trigger: always_on` frontmatter that Antigravity requires and
+uses model-visible names such as `mcp_ws-<server-id>_witself_self_show` and
+`mcp_ws-<server-id>_witself_memory_recall` across the full safety contract. The
+names have underscores because Antigravity drops a tool with a dot in its name.
+First-party
 Antigravity hooks are deferred until their synchronous payload and transcript
 path have a validated direct-message and prompt-context contract; phase 1 does
 not infer automatic capture or injection from hook availability.
@@ -4854,9 +4869,48 @@ and connection timeout. It refuses to claim an
 unrecorded registration, replace a foreign or changed one, or silently move the
 managed block to a changed default workspace. Uninstall likewise removes only
 the exact recorded MCP binding and managed block. If the MCP binding changed,
-uninstall fails closed and restores the routing block instead of deleting
-user-owned state. This ownership fence is part of the preview contract, not a
-claim of native OpenClaw plugin support.
+uninstall fails closed, restores the routing block instead of deleting
+user-owned state, and names the commands that remove the entry. Where
+OpenClaw hides environment values, it is asked to compare the stored entry, so
+that a changed value is still noticed.
+
+OpenClaw refuses a write that shrinks its config by over half. In a small config
+Witself then removes its own entry in several writes: the larger of environment
+and arguments, the other one if OpenClaw still refuses, and then the rest. If
+OpenClaw refuses to lose all of the environment or all arguments at once, the
+longest value or the second half of the arguments goes first. Before each
+further write it lists the entry again and stops, keeping what is left, if the
+command, the arguments or a visible environment value changed. An added field,
+another timeout or another hidden value is not noticed between these writes and
+goes with the entry. By hand the same takes
+`openclaw config unset mcp.servers.witself.env`,
+`openclaw config unset mcp.servers.witself.args`, and
+`openclaw mcp unset witself`; if OpenClaw refuses those too, delete
+`mcp.servers.witself` in an editor from its config file, `openclaw.json` or the
+one that `OPENCLAW_CONFIG_PATH` names, and run `witself uninstall openclaw`. Such
+a removal can take a minute. The next
+`witself uninstall openclaw` or `witself install openclaw` finishes one that was
+interrupted. For each refused write OpenClaw saves a file
+`openclaw.json.rejected.<time>` beside its config; Witself does not delete it.
+
+If an OpenClaw update made the config invalid, Witself passes on OpenClaw's
+advice to run `openclaw doctor --fix`, after which the integration can be
+verified, reinstalled, and removed. This ownership fence is part of the preview
+contract, not a claim of native OpenClaw plugin support.
+
+When a check fails after `witself install copilot` or `witself install openclaw`
+added its server, Witself removes that server at once, but only if it still starts
+exactly the command that Witself added; the instructions and the record go too.
+Otherwise it keeps what is there and names the next command. `witself uninstall
+copilot` and `witself uninstall openclaw` also remove an installation that was
+interrupted or left half connected, such as by Witself 0.0.346 or earlier with a newer
+version of either tool, while its parts are still exactly what Witself wrote.
+That includes a new connection that failed over an earlier one. Other servers
+that came or went meanwhile do not matter. A server that the user changed is
+kept, and the message names the command that removes it. An interrupted change
+is finished only with the `WITSELF_HOME` with which it started, because the
+record is there; with another one installing and uninstalling both stop and name
+that folder.
 
 Cursor uninstall works when the recorded `cursor-agent` no longer exists, can no
 longer run, or now runs Grok Build. A record from an older Witself that did not
@@ -4869,7 +4923,8 @@ Antigravity uninstall never requires the runtime CLI. For a current binding it
 removes only the exact managed server entry from the shared MCP file, preserving
 unrelated fields and servers, and then removes only the exact recorded plugin.
 For a recorded v0.0.198 binding it removes the exact three-file plugin without
-touching the shared file. Any ownership mismatch retains the binding. If a
+touching the shared file. A plugin directory or server entry that is wholly
+missing does not stop it. Any other ownership mismatch retains the binding. If a
 later step fails, transaction rollback or recovery restores the complete exact
 plugin-and-server tuple before the journal is cleared.
 
@@ -4891,9 +4946,10 @@ entry, or unrelated
 operator's dotfiles is written and committed through its target. Because the
 patch file is Witself-owned
 rather than provider-mutated, uninstall succeeds even when `dsh` has been
-removed from the machine. A `.witself-dsh-operation.lock` remains under
-`DSH_HOME` as the stable cross-process fence for future install, uninstall, and
-routing-only operations.
+removed from the machine. As with GitHub Copilot and OpenClaw, an interrupted
+change is finished only with the `WITSELF_HOME` with which it started. A
+`.witself-dsh-operation.lock` remains under `DSH_HOME` as the stable
+cross-process fence for future install, uninstall, and routing-only operations.
 
 ## `witself _managed-hooks`
 

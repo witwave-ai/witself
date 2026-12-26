@@ -55,6 +55,7 @@ func TestProviderCLICommandsUseIsolatedWorkingDirectories(t *testing.T) {
 		provider := buildFakeProviderCLI(t, t.TempDir())
 		provider.useKind(t, "openclaw")
 		t.Setenv("OPENCLAW_CLI_PATH", provider.Path)
+		t.Setenv("OPENCLAW_CONFIG_PATH", "")
 		t.Setenv(fakeProviderWorkspaceEnv, t.TempDir())
 		if _, err := openClawCLIJSONWithEnvironment(provider.Path, nil, "agents", "list", "--json"); err != nil {
 			t.Fatalf("run OpenClaw inspection: %v", err)

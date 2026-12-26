@@ -103,6 +103,10 @@ func readAntigravitySharedMCPDocument(path string) (antigravitySharedMCPDocument
 		return document, nil
 	}
 	if err := rejectDuplicateJSONKeys(raw); err != nil {
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			err = fmt.Errorf("%w; Witself reads and writes this file only as plain JSON, so take out comments and trailing commas and try again", err)
+		}
 		return document, fmt.Errorf("parse Antigravity shared MCP config %s: %w", path, err)
 	}
 	if err := json.Unmarshal(raw, &document.root); err != nil || document.root == nil {
@@ -210,11 +214,49 @@ func antigravitySharedMCPDocumentMatches(
 	if err != nil {
 		return false, err
 	}
-	return present && integrationFileModeMatches(document.mode, 0o600) && antigravitySharedMCPEntryIsExact(raw, expectedServer), nil
+	return present && antigravitySharedMCPModeAccepted(document.mode) && antigravitySharedMCPEntryIsExact(raw, expectedServer), nil
+}
+
+// antigravitySharedMCPModeAccepted knows the two modes in which this file is
+// saved: 0600 by Witself and Antigravity, 0644 by Antigravity 1.1.16 to 1.5.28.
+// Neither lets another user change which program Antigravity starts.
+func antigravitySharedMCPModeAccepted(mode os.FileMode) bool {
+	return integrationFileModeMatches(mode, 0o600) || integrationFileModeMatches(mode, 0o644)
+}
+
+// antigravitySharedMCPMismatch says what differs from the entry Witself wrote
+// for cfg and how the user can go on. Witself never changes such an entry.
+func antigravitySharedMCPMismatch(cfg transcriptcapture.Config) error {
+	path, name, err := antigravitySharedMCPTransitionIdentity(&cfg, nil)
+	if err != nil {
+		return err
+	}
+	document, err := readAntigravitySharedMCPDocument(path)
+	if err != nil {
+		return err
+	}
+	raw, present := document.servers[name]
+	if !present {
+		if absent, err := antigravitySharedMCPDocumentMatches(document, nil, &cfg); err != nil {
+			return err
+		} else if absent {
+			return incompleteIntegrationTopology(fmt.Errorf("antigravity managed shared MCP entry %s is missing in %s; run `witself install antigravity` again to put it back", name, path))
+		}
+		return fmt.Errorf("antigravity managed shared MCP entry %s has another spelling in %s; undo that change and try again", name, path)
+	}
+	if !antigravitySharedMCPModeAccepted(document.mode) {
+		return fmt.Errorf("antigravity shared MCP config %s has mode %04o; run `chmod 600 %s` and try again", path, document.mode, path)
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) == nil && string(fields["disabled"]) == "true" {
+		return fmt.Errorf("the server %s is turned off in Antigravity; run `agy mcp enable %s` and try again", name, name)
+	}
+	return fmt.Errorf("antigravity managed shared MCP entry %s in %s has drifted from what Witself wrote, and Witself does not touch an entry that someone else changed; undo that change, or remove the entry with `agy mcp remove %s`, and try again", name, path, name)
 }
 
 func preflightAntigravitySharedMCPTransition(previous, desired *transcriptcapture.Config) error {
-	if _, _, err := antigravitySharedMCPTransitionIdentity(previous, desired); err != nil {
+	path, name, err := antigravitySharedMCPTransitionIdentity(previous, desired)
+	if err != nil {
 		return err
 	}
 	reference := desired
@@ -226,7 +268,10 @@ func preflightAntigravitySharedMCPTransition(previous, desired *transcriptcaptur
 		return err
 	}
 	if !matches {
-		return errors.New("antigravity shared MCP entry is missing, drifted, or already owned outside this integration")
+		if previous != nil && previous.RuntimeMCPConfigPath != "" {
+			return antigravitySharedMCPMismatch(*previous)
+		}
+		return fmt.Errorf("antigravity shared MCP entry %s in %s exists without a Witself integration record; if you do not need it, run `agy mcp remove %s` and try again", name, path, name)
 	}
 	return nil
 }
@@ -240,7 +285,7 @@ func verifyAntigravitySharedMCPState(cfg transcriptcapture.Config) error {
 		if cfg.RuntimeMCPConfigPath == "" {
 			return errors.New("antigravity legacy plugin collides with a shared MCP entry")
 		}
-		return errors.New("antigravity managed shared MCP entry is missing or drifted")
+		return antigravitySharedMCPMismatch(cfg)
 	}
 	return nil
 }

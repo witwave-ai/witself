@@ -79,12 +79,36 @@ func (fixture portableProviderContract) installArgs(runtimeName string) []string
 	}
 }
 
-func TestProviderIntegrationContractOpenClaw(t *testing.T) {
+// setupPortableOpenClaw prepares the given version of the fake OpenClaw and
+// returns the workspace of its only agent.
+func setupPortableOpenClaw(t *testing.T, version string) (portableProviderContract, string) {
+	t.Helper()
 	fixture := setupPortableProviderContract(t, "openclaw")
+	fixture.provider.useVersion(t, version)
 	workspace := filepath.Join(fixture.home, "openclaw-workspace")
 	if err := os.MkdirAll(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv(fakeProviderWorkspaceEnv, workspace)
+	t.Setenv("OPENCLAW_CLI_PATH", fixture.provider.Path)
+	fixture.provider.StatePath = filepath.Join(fixture.home, "openclaw-state", "openclaw.json")
+	t.Setenv("OPENCLAW_STATE_DIR", filepath.Dir(fixture.provider.StatePath))
+	t.Setenv("OPENCLAW_CONFIG_PATH", fixture.provider.StatePath)
+	t.Setenv("OPENCLAW_PROFILE", "contract")
+	for _, key := range openClawUnsupportedSelectorEnvironment {
+		t.Setenv(key, "")
+	}
+	return fixture, workspace
+}
+
+func TestProviderIntegrationContractOpenClaw(t *testing.T) {
+	for _, version := range []string{"2026.7.1-2", "2026.9.5", "2026.12.20"} {
+		t.Run(version, func(t *testing.T) { testProviderIntegrationContractOpenClaw(t, version) })
+	}
+}
+
+func testProviderIntegrationContractOpenClaw(t *testing.T, version string) {
+	fixture, workspace := setupPortableOpenClaw(t, version)
 	instructionsPath := filepath.Join(workspace, "AGENTS.md")
 	originalInstructions := []byte("# User-owned OpenClaw guidance\n")
 	if err := os.WriteFile(instructionsPath, originalInstructions, 0o600); err != nil {
@@ -92,14 +116,6 @@ func TestProviderIntegrationContractOpenClaw(t *testing.T) {
 	}
 	sibling := map[string]any{"command": "foreign-provider", "args": []string{"serve"}}
 	fixture.provider.writeRawState(t, map[string]any{"sibling": sibling})
-	t.Setenv(fakeProviderWorkspaceEnv, workspace)
-	t.Setenv("OPENCLAW_CLI_PATH", fixture.provider.Path)
-	t.Setenv("OPENCLAW_STATE_DIR", filepath.Join(fixture.home, "openclaw-state"))
-	t.Setenv("OPENCLAW_CONFIG_PATH", filepath.Join(fixture.home, "openclaw-state", "openclaw.json"))
-	t.Setenv("OPENCLAW_PROFILE", "contract")
-	for _, key := range openClawUnsupportedSelectorEnvironment {
-		t.Setenv(key, "")
-	}
 
 	installArgs := fixture.installArgs(transcriptcapture.RuntimeOpenClaw)
 	if code := runGenericProviderContractCLI(t, fixture.witselfExecutable, "install", installArgs...); code != 0 {
@@ -113,7 +129,7 @@ func TestProviderIntegrationContractOpenClaw(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.RuntimeCLICommand != fixture.provider.Path || cfg.RuntimeWorkspace != workspace ||
-		cfg.RuntimeAgentID != "main" || cfg.HookMode != transcriptcapture.HookModeNone ||
+		cfg.RuntimeVersion != version || cfg.RuntimeAgentID != "main" || cfg.HookMode != transcriptcapture.HookModeNone ||
 		cfg.MCPEnvironment["WITSELF_HOME"] != fixture.witselfHome {
 		t.Fatalf("persisted OpenClaw binding = %#v", cfg)
 	}
@@ -123,6 +139,15 @@ func TestProviderIntegrationContractOpenClaw(t *testing.T) {
 	var installedBinding openClawMCPBinding
 	if err := json.Unmarshal(state["witself"], &installedBinding); err != nil {
 		t.Fatal(err)
+	}
+	var stored struct {
+		ConnectionTimeoutMs int `json:"connectionTimeoutMs"`
+	}
+	if err := json.Unmarshal(state["witself"], &stored); err != nil {
+		t.Fatal(err)
+	}
+	if version != "2026.7.1-2" {
+		installedBinding.ConnectTimeout = stored.ConnectionTimeoutMs / 1000
 	}
 	expectedBinding, err := openClawMCPBindingFromConfig(cfg.MCPCommand, cfg)
 	if err != nil {
@@ -145,7 +170,7 @@ func TestProviderIntegrationContractOpenClaw(t *testing.T) {
 	}
 	reinstalledState := fixture.provider.readRawState(t)
 	assertJSONEquivalent(t, reinstalledState["sibling"], sibling)
-	assertJSONEquivalent(t, reinstalledState["witself"], installedBinding)
+	assertJSONEquivalent(t, reinstalledState["witself"], state["witself"])
 	if current, err := os.ReadFile(instructionsPath); err != nil || !bytes.Equal(current, installedInstructions) {
 		t.Fatalf("reinstall changed OpenClaw instructions: %q, %v", current, err)
 	}
@@ -168,7 +193,14 @@ func TestProviderIntegrationContractOpenClaw(t *testing.T) {
 }
 
 func TestProviderIntegrationContractAntigravity(t *testing.T) {
+	for _, version := range []string{"1.1.5", "1.6.4"} {
+		t.Run(version, func(t *testing.T) { testProviderIntegrationContractAntigravity(t, version) })
+	}
+}
+
+func testProviderIntegrationContractAntigravity(t *testing.T, version string) {
 	fixture := setupPortableProviderContract(t, "antigravity")
+	fixture.provider.useVersion(t, version)
 	t.Setenv("ANTIGRAVITY_CLI_PATH", fixture.provider.Path)
 	configRoot := filepath.Join(fixture.home, ".gemini", "config")
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
@@ -205,7 +237,7 @@ func TestProviderIntegrationContractAntigravity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.RuntimeCLICommand != fixture.provider.Path || cfg.RuntimeConfigRoot != configRoot ||
-		cfg.HookMode != transcriptcapture.HookModeNone ||
+		cfg.RuntimeVersion != version || cfg.HookMode != transcriptcapture.HookModeNone ||
 		cfg.MCPEnvironment["WITSELF_HOME"] != fixture.witselfHome {
 		t.Fatalf("persisted Antigravity binding = %#v", cfg)
 	}
@@ -264,12 +296,21 @@ func TestProviderIntegrationContractAntigravity(t *testing.T) {
 }
 
 func TestProviderIntegrationContractCopilot(t *testing.T) {
+	for _, version := range []string{"1.0.73", "1.0.129"} {
+		t.Run(version, func(t *testing.T) { testProviderIntegrationContractCopilot(t, version) })
+	}
+}
+
+func testProviderIntegrationContractCopilot(t *testing.T, version string) {
 	fixture := setupPortableProviderContract(t, "copilot")
+	fixture.provider.useVersion(t, version)
 	t.Setenv("COPILOT_CLI_PATH", fixture.provider.Path)
 	copilotHome := filepath.Join(fixture.home, ".copilot-contract")
 	t.Setenv("COPILOT_HOME", copilotHome)
 	configPath := filepath.Join(copilotHome, "mcp-config.json")
 	sibling := map[string]any{"type": "http", "url": "https://example.test/mcp"}
+	// Copilot adds the default of a missing field whenever it saves the file.
+	savedSibling := map[string]any{"type": "http", "url": "https://example.test/mcp", "tools": []string{"*"}}
 	initial := map[string]any{
 		"registryMetadata": map[string]any{"owner": "user", "revision": 7},
 		"mcpServers":       map[string]any{"sibling": sibling},
@@ -298,7 +339,7 @@ func TestProviderIntegrationContractCopilot(t *testing.T) {
 	}
 	if cfg.RuntimeCLICommand != fixture.provider.Path || cfg.RuntimeConfigRoot != copilotHome ||
 		cfg.RuntimeMCPConfigPath != configPath || cfg.HookMode != transcriptcapture.HookModeNone ||
-		cfg.MCPEnvironment["WITSELF_HOME"] != fixture.witselfHome {
+		cfg.RuntimeVersion != version || cfg.MCPEnvironment["WITSELF_HOME"] != fixture.witselfHome {
 		t.Fatalf("persisted Copilot binding = %#v", cfg)
 	}
 	assertPortableProviderVerification(t, fixture, transcriptcapture.RuntimeCopilot, integrationVerificationHealthy)
@@ -308,7 +349,7 @@ func TestProviderIntegrationContractCopilot(t *testing.T) {
 	}
 	installedMCP := readContractJSONObject(t, configPath)
 	servers := installedMCP["mcpServers"].(map[string]any)
-	assertJSONEquivalent(t, servers["sibling"], sibling)
+	assertJSONEquivalent(t, servers["sibling"], savedSibling)
 	var installedBinding copilotMCPBinding
 	bindingRaw, err := json.Marshal(servers[serverName])
 	if err != nil {
@@ -348,7 +389,7 @@ func TestProviderIntegrationContractCopilot(t *testing.T) {
 	if _, exists := uninstalledServers[serverName]; exists {
 		t.Fatal("managed Copilot MCP server remains after uninstall")
 	}
-	assertJSONEquivalent(t, uninstalledServers["sibling"], sibling)
+	assertJSONEquivalent(t, uninstalledServers["sibling"], savedSibling)
 	assertJSONEquivalent(t, uninstalledMCP["registryMetadata"], initial["registryMetadata"])
 	if _, err := os.Stat(managedInstructions); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("managed Copilot instructions remain after uninstall: %v", err)

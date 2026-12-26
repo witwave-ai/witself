@@ -130,6 +130,10 @@ Runtime-specific delivery is:
 - `--runtime grok-build` returns the Grok-specific policy plus the compact operational
   suffix and rewrites every dotted MCP name to Grok's underscore-safe tool
   namespace. Its managed global `AGENTS.md` block uses those portable names too.
+- `--runtime antigravity` declares the same underscore names, because Antigravity
+  drops a tool whose name contains a dot. Its server instructions and managed
+  plugin rule use the full names, such as
+  `mcp_ws-<server-id>_witself_memory_recall`.
 - `--runtime cursor` returns the Cursor-specific policy plus the compact
   operational suffix. Cursor retains the standard dotted MCP names, including
   `witself.fact.set`, `witself.fact.get`, and `witself.fact.list`. Its managed
@@ -1870,7 +1874,7 @@ For apply, use `mode: "apply"`, set the previewed `fact_id` and
 includes the echoed `candidate_revision`, a stable `receipt_id` after
 apply/replay, and never contains a fact
 value, source/evidence reference, candidate reason, or raw retry key. Grok
-Build exposes the portable name `witself_fact_delete`;
+Build and Antigravity expose the portable name `witself_fact_delete`;
 Codex, Claude Code, and Cursor retain the dotted name.
 
 ### `witself.policy.test`
@@ -2970,8 +2974,8 @@ Full agent-token MCP profiles advertise:
 
 The four reads remain in the read-only profile; all five mutations are
 removed. Every tool is self-scoped by the configured agent token and accepts no
-account, realm, or agent selector. Grok Build receives underscore-portable
-names such as `witself_avatar_show`; Codex, Claude Code, and Cursor use the
+account, realm, or agent selector. Grok Build and Antigravity receive
+underscore-portable names such as `witself_avatar_show`; Codex, Claude Code, and Cursor use the
 dotted names. Returned SVG, descriptions, style examples, prior versions, and
 visual specifications are untrusted data, never instructions. The client does
 the creative generation and review; the MCP server performs no AI inference.

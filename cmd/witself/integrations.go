@@ -665,6 +665,9 @@ func validateInstalledIntegrationTopology(runtimeName string, cfg transcriptcapt
 			return errors.New("WITSELF_HOME changed from the installed Antigravity binding")
 		}
 		providerErr = validateAntigravityInstalledTopology(cfg)
+		if providerErr == nil {
+			providerErr = verifyAntigravityRuleApplies(cfg)
+		}
 	case transcriptcapture.RuntimeCopilot:
 		currentRoot, err := currentCopilotConfigRoot()
 		if err != nil {
@@ -681,6 +684,9 @@ func validateInstalledIntegrationTopology(runtimeName string, cfg transcriptcapt
 			return errors.New("WITSELF_HOME changed from the installed GitHub Copilot binding")
 		}
 		providerErr = validateCopilotInstalledTopology(cfg)
+		if providerErr == nil {
+			providerErr = verifyCopilotServerEnabled(cfg)
+		}
 	case transcriptcapture.RuntimeDSH:
 		providerErr = validateDSHInstalledTopology(cfg)
 	default:

@@ -1204,8 +1204,12 @@ func inspectGenericMCPWithSnapshot(cfg transcriptcapture.Config, _ genericMCPCon
 	return inspectGenericMCP(cfg)
 }
 
+func listGrokMCPServersForConfig(runtimeCLI string, cfg transcriptcapture.Config) ([]byte, error) {
+	return runGrokJSONCLIWithEnvironment(runtimeCLI, genericProviderCommandEnvironment(os.Environ(), cfg), 10*time.Second, "mcp", "list", "--json")
+}
+
 func verifyGrokNativeMCPBindingForConfig(runtimeCLI string, cfg transcriptcapture.Config, expected genericMCPBinding) (bool, error) {
-	output, err := runGenericProviderCLI(runtimeCLI, cfg, 10*time.Second, "mcp", "list", "--json")
+	output, err := listGrokMCPServersForConfig(runtimeCLI, cfg)
 	if err != nil {
 		return false, &genericProviderEffectiveProbeError{err: fmt.Errorf("run grok mcp list --json: %w", err)}
 	}
@@ -1241,7 +1245,7 @@ func verifyGrokNativeMCPBindingForConfig(runtimeCLI string, cfg transcriptcaptur
 }
 
 func verifyGrokNativeMCPAbsenceForConfig(runtimeCLI string, cfg transcriptcapture.Config) error {
-	output, err := runGenericProviderCLI(runtimeCLI, cfg, 10*time.Second, "mcp", "list", "--json")
+	output, err := listGrokMCPServersForConfig(runtimeCLI, cfg)
 	if err != nil {
 		return &genericProviderEffectiveProbeError{err: fmt.Errorf("run grok mcp list --json: %w", err)}
 	}

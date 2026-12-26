@@ -286,21 +286,21 @@ func TestManagedInstructionsExclusiveFileRejectsUnmanagedOrExtraContent(t *testi
 			original: func(managedInstructionsSpec) []byte {
 				return []byte("personal rule\n")
 			},
-			want: "existing dedicated file is not managed by Witself",
+			want: "dedicated.md because the existing dedicated file is not managed by Witself; move its content to another file, or delete this file, and try again",
 		},
 		{
 			name: "prefix",
 			original: func(spec managedInstructionsSpec) []byte {
 				return append([]byte("personal prefix\n"), spec.block...)
 			},
-			want: "dedicated file contains content outside the Witself managed block",
+			want: "dedicated.md because the dedicated file contains content outside the Witself managed block; move that content to another file, or delete this file, and try again",
 		},
 		{
 			name: "suffix",
 			original: func(spec managedInstructionsSpec) []byte {
 				return append(append(append([]byte{}, spec.block...), '\n'), []byte("personal suffix\n")...)
 			},
-			want: "dedicated file contains content outside the Witself managed block",
+			want: "dedicated.md because the dedicated file contains content outside the Witself managed block; move that content to another file, or delete this file, and try again",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,7 +316,7 @@ func TestManagedInstructionsExclusiveFileRejectsUnmanagedOrExtraContent(t *testi
 			if err := os.Chmod(path, 0o640); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := installManagedInstructions(spec); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := installManagedInstructions(spec); err == nil || !strings.Contains(err.Error(), filepath.Join(filepath.Dir(path), tc.want)) {
 				t.Fatalf("install error = %v, want %q", err, tc.want)
 			}
 			got, err := os.ReadFile(path)

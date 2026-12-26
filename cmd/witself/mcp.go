@@ -2573,7 +2573,8 @@ func parseMCPFactTimes(observedAtRaw, validFromRaw, validUntilRaw string) (time.
 }
 
 func mcpToolName(runtimeName, name string) string {
-	if runtimeName == transcriptcapture.RuntimeGrokBuild {
+	// Antigravity 1.5.13 and newer drop a tool whose name contains a dot.
+	if runtimeName == transcriptcapture.RuntimeGrokBuild || runtimeName == transcriptcapture.RuntimeAntigravity {
 		return strings.ReplaceAll(name, ".", "_")
 	}
 	return name

@@ -441,14 +441,16 @@ message, and direct narrative-memory protocol documented in
   suffix, kept within its 2 KiB MCP server-instruction limit.
 - Grok Build receives its provider policy plus the suffix, with tool names
   rewritten to the runtime's underscore-safe namespace.
-- OpenClaw does not consume the MCP initialization string. Its managed workspace
+- OpenClaw does not consume the MCP initialization string, or passes on at most
+  its first 2,000 characters in current versions. Its managed workspace
   `AGENTS.md` carries the guided safety and lifecycle policy for the full
   configured MCP catalog under OpenClaw's exposed tool names.
 - Antigravity receives the protocol through its canonical shared MCP entry and
-  also loads an always-on plugin rule for the full catalog. Its model-visible
-  names retain dotted declared names behind the collision-resistant per-binding
+  also loads an always-on plugin rule for the full catalog. Witself declares its
+  tools with underscores there, because Antigravity drops a name with a dot. The
+  model sees them behind the collision-resistant per-binding
   `mcp_ws-<server-id>_` prefix, such as
-  `mcp_ws-<server-id>_witself.memory.recall`.
+  `mcp_ws-<server-id>_witself_memory_recall`.
 - GitHub Copilot receives the protocol through a collision-resistant
   `witself-managed-<24-hex>` user MCP entry and exact-owned global instruction
   file at

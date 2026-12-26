@@ -591,7 +591,7 @@ func TestReadOnlyMCPRemovesEveryMutatingTool(t *testing.T) {
 	} {
 		t.Run(runtimeName, func(t *testing.T) {
 			portable := func(name string) string {
-				if runtimeName == transcriptcapture.RuntimeGrokBuild {
+				if runtimeName == transcriptcapture.RuntimeGrokBuild || runtimeName == transcriptcapture.RuntimeAntigravity {
 					return strings.ReplaceAll(name, ".", "_")
 				}
 				return name

@@ -50,7 +50,7 @@ func TestSecretMCPProfilesCoverEverySupportedRuntime(t *testing.T) {
 	for _, runtimeName := range runtimes {
 		t.Run(runtimeName, func(t *testing.T) {
 			portable := func(name string) string {
-				if runtimeName == transcriptcapture.RuntimeGrokBuild {
+				if runtimeName == transcriptcapture.RuntimeGrokBuild || runtimeName == transcriptcapture.RuntimeAntigravity {
 					return strings.ReplaceAll(name, ".", "_")
 				}
 				return name
@@ -98,7 +98,7 @@ func TestProviderManagedRoutingContractsCarryEveryPolicyLane(t *testing.T) {
 			name: "antigravity",
 			body: antigravityRoutingInstructions(serverName),
 			tool: func(name string) string {
-				return "mcp_" + serverName + "_" + name
+				return "mcp_" + serverName + "_" + strings.ReplaceAll(name, ".", "_")
 			},
 		},
 	}

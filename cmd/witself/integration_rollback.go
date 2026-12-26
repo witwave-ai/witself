@@ -63,19 +63,21 @@ func restoreRuntimeMCPBinding(runtimeName, runtimeCLI, executable string, previo
 		if err != nil {
 			return err
 		}
-		current, exists, err := inspectOpenClawMCPWithEnvironment(runtimeCLI, attemptedBinding.Env)
-		if err != nil {
-			return err
-		}
+		candidates := []openClawMCPBinding{attemptedBinding}
 		var previousBinding openClawMCPBinding
 		if previous != nil {
 			previousBinding, err = openClawMCPBindingFromConfig(executable, *previous)
 			if err != nil {
 				return err
 			}
-			if exists && equalOpenClawMCPBinding(current, previousBinding) {
-				return nil
-			}
+			candidates = append(candidates, previousBinding)
+		}
+		current, exists, err := inspectOpenClawMCPWithEnvironment(runtimeCLI, attemptedBinding.Env, candidates...)
+		if err != nil {
+			return err
+		}
+		if previous != nil && exists && equalOpenClawMCPBinding(current, previousBinding) {
+			return nil
 		}
 		if exists {
 			if !equalOpenClawMCPBinding(current, attemptedBinding) {

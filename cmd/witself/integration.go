@@ -750,6 +750,9 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 			fmt.Fprintf(os.Stderr, "witself: inspect interrupted OpenClaw transaction: %v\n", pendingErr)
 			return 1
 		}
+		if pendingOperation != "" {
+			announceOpenClawChange()
+		}
 		if recoveryErr := recoverOpenClawTransaction(configRoot); recoveryErr != nil {
 			fmt.Fprintf(os.Stderr, "witself: recover interrupted OpenClaw transaction: %v\n", recoveryErr)
 			return 1
@@ -1049,7 +1052,7 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 				return 1
 			}
 			if exists {
-				fmt.Fprintln(os.Stderr, "witself: OpenClaw-managed mcp.servers.witself exists without a Witself integration record; refusing to claim or replace it")
+				fmt.Fprintln(os.Stderr, "witself: OpenClaw-managed mcp.servers.witself exists without a Witself integration record; refusing to claim or replace it; "+openClawUnrecordedServerAdvice)
 				return 1
 			}
 		}
@@ -1323,6 +1326,7 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 			previous = &previousCopy
 		}
 		desired := cfg
+		announceOpenClawChange()
 		journal, journalErr := beginOpenClawTransaction(openClawTransactionInstall, previous, &desired)
 		if journalErr != nil {
 			fmt.Fprintf(os.Stderr, "witself: begin OpenClaw transaction: %v\n", journalErr)
@@ -1868,6 +1872,9 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 			fmt.Fprintf(os.Stderr, "witself: finalize Antigravity transaction: %v\n", err)
 			return 1
 		}
+		if err := verifyAntigravityRuleApplies(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: warning: %v\n", err)
+		}
 	}
 	if runtime == transcriptcapture.RuntimeOpenClaw {
 		if err := validateOpenClawInstalledIntegration(cfg); err != nil {
@@ -1902,6 +1909,9 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 		if err := clearCopilotTransaction(cfg.RuntimeConfigRoot, *copilotJournal); err != nil {
 			fmt.Fprintf(os.Stderr, "witself: finalize GitHub Copilot transaction: %v\n", err)
 			return 1
+		}
+		if err := verifyCopilotServerEnabled(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: warning: %v\n", err)
 		}
 	}
 	if runtime == transcriptcapture.RuntimeDSH {
@@ -2142,14 +2152,17 @@ func uninstallCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: inspect interrupted OpenClaw transaction: %v\n", pendingErr)
 			return 1
 		}
-		if recoveryErr := recoverOpenClawTransaction(configRoot); recoveryErr != nil {
+		if pendingOperation != "" {
+			announceOpenClawChange()
+		}
+		if recoveryErr := recoverOpenClawTransactionForUninstall(configRoot); recoveryErr != nil {
 			fmt.Fprintf(os.Stderr, "witself: recover interrupted OpenClaw transaction: %v\n", recoveryErr)
 			return 1
 		}
-		if pendingOperation == openClawTransactionUninstall {
+		if pendingOperation != "" {
 			if _, loadErr := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw); errors.Is(loadErr, os.ErrNotExist) {
 				if !suppressIntegrationSuccessOutput {
-					fmt.Println("recovered and completed interrupted openclaw uninstall; tokens and pending transcript events were preserved")
+					fmt.Printf("recovered and removed interrupted openclaw %s; tokens and pending transcript events were preserved\n", pendingOperation)
 				}
 				return 0
 			}
@@ -2168,14 +2181,14 @@ func uninstallCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: inspect interrupted GitHub Copilot transaction: %v\n", pendingErr)
 			return 1
 		}
-		if recoveryErr := recoverCopilotTransaction(configRoot); recoveryErr != nil {
+		if recoveryErr := recoverCopilotTransactionForUninstall(configRoot); recoveryErr != nil {
 			fmt.Fprintf(os.Stderr, "witself: recover interrupted GitHub Copilot transaction: %v\n", recoveryErr)
 			return 1
 		}
-		if pendingOperation == copilotTransactionUninstall {
+		if pendingOperation != "" {
 			if _, loadErr := transcriptcapture.LoadConfig(transcriptcapture.RuntimeCopilot); errors.Is(loadErr, os.ErrNotExist) {
 				if !suppressIntegrationSuccessOutput {
-					fmt.Println("recovered and completed interrupted copilot uninstall; tokens and pending transcript events were preserved")
+					fmt.Printf("recovered and removed interrupted copilot %s; tokens and pending transcript events were preserved\n", pendingOperation)
 				}
 				return 0
 			}
@@ -2225,10 +2238,10 @@ func uninstallCmd(args []string) int {
 			fmt.Fprintf(os.Stderr, "witself: recover interrupted Antigravity transaction: %v\n", recoveryErr)
 			return 1
 		}
-		if pendingOperation == antigravityTransactionUninstall {
+		if pendingOperation != "" {
 			if _, loadErr := transcriptcapture.LoadConfig(transcriptcapture.RuntimeAntigravity); errors.Is(loadErr, os.ErrNotExist) {
 				if !suppressIntegrationSuccessOutput {
-					fmt.Println("recovered and completed interrupted antigravity uninstall; tokens and pending transcript events were preserved")
+					fmt.Printf("recovered and removed interrupted antigravity %s; tokens and pending transcript events were preserved\n", pendingOperation)
 				}
 				return 0
 			}
@@ -2256,6 +2269,10 @@ func uninstallCmd(args []string) int {
 	if runtime == transcriptcapture.RuntimeAntigravity {
 		if cfg.RuntimeConfigRoot != antigravityCurrentConfigRoot {
 			fmt.Fprintf(os.Stderr, "witself: Antigravity config root changed from %s to %s; restore the HOME used for installation before uninstalling\n", cfg.RuntimeConfigRoot, antigravityCurrentConfigRoot)
+			return 1
+		}
+		if err := restoreMissingAntigravityPieces(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "witself: restore missing Antigravity plugin or server entry: %v\n", err)
 			return 1
 		}
 		if err := validateAntigravityInstalledTopology(cfg); err != nil {
@@ -2564,6 +2581,7 @@ func uninstallCmd(args []string) int {
 	}
 	if runtime == transcriptcapture.RuntimeOpenClaw {
 		previous := cfg
+		announceOpenClawChange()
 		journal, journalErr := beginOpenClawTransaction(openClawTransactionUninstall, &previous, nil)
 		if journalErr != nil {
 			rollbackUninstall(hooksTouched, false)
