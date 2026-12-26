@@ -105,6 +105,8 @@ jobs:
           WITSELF_TEST_REQUIRE_PACKAGE_DATABASE: "1"
           WITSELF_TEST_REQUIRE_DATABASE: "1"
           WITSELF_TEST_REQUIRE_NODE: "1"
+          WITSELF_TEST_REQUIRE_OPENSSL: "1"
+          WITSELF_TEST_REQUIRE_BOOTSTRAP_PARITY: "1"
         run: |
           # Keep package discovery in a checked pipeline: a failed go list
           # must fail this gate, not leave a partial package list to test.
