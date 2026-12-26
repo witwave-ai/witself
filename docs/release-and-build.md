@@ -916,29 +916,63 @@ targets.
 ### Lab test records
 
 After a release is public, the install test can run on lab machines that are not
-GitHub runners. Each run writes one record per machine as an in-toto
+GitHub runners. A run can write one record per machine as an in-toto
 [Test Result](https://github.com/in-toto/attestation/blob/main/spec/predicates/test-result.md)
 statement: the archive and the program inside it, the system, the version of the
-test, and every step that passed, failed or gave a note. The manually started
-`lab-test-record` workflow signs one record at a time with `actions/attest`.
-`scripts/lab-test-record.mjs` first refuses any other form, any text that may be
-private, a program that is not the one in the archive, and an archive without
-`release.yml` provenance for that tag.
+test, and which steps passed, failed or gave a note. The manually started
+`lab-test-record` workflow checks one record and signs it with `actions/attest`.
+No release step waits for one.
 
-List the signed records of a downloaded archive or of an installed `witself`:
+What a signed record proves, and what it does not:
+
+- GitHub signed the text that this workflow accepted, for exactly that archive
+  and that program, and `release.yml` built them for that version.
+- GitHub neither ran nor saw the test. The result is the lab's own word, not an
+  independent audit. The test scripts and the full text of a run are not public;
+  the record names them by hash and by a commit you cannot look up here.
+- Every field is from a closed list or matches a strict pattern, so a record holds
+  no free text. The lists are in
+  [`scripts/lab-test-record.mjs`](../scripts/lab-test-record.mjs), with the meaning
+  of each code in `warnedTests`.
+- A signed record can also say `FAILED`. `failedTests` then names the steps that
+  failed, and `reached the end` if the run was cut off. A step in neither list did
+  not run.
+- A missing record means only that there is no signed record. The file may not have
+  been tested, the record may not have been signed, or the run gave none, which is
+  also what happens when the installation itself fails.
+
+List the signed records of a downloaded archive, or of a `witself` that the public
+installer installed:
 
 ```sh
 gh attestation verify "$(command -v witself)" --repo witwave-ai/witself \
   --predicate-type https://in-toto.io/attestation/test-result/v0.1 \
   --signer-workflow witwave-ai/witself/.github/workflows/lab-test-record.yml \
   --source-ref refs/heads/main --format json \
-  --jq '.[].verificationResult.statement.predicate | [.result, .configuration[0].annotations.os, .configuration[0].annotations.build] | @tsv'
+  --jq '.[].verificationResult.statement.predicate | [.result, .configuration[0].annotations.os, .configuration[0].annotations.build, .configuration[4].annotations.finished, (.warnedTests | length)] | @tsv'
 ```
 
-Read the printed result: a signed record can also say `FAILED`. The signature
-proves that this repository accepted the record for exactly that file. It is not
-an independent audit, a missing record means "not tested in the lab", and no
-release step waits for one.
+It prints one line for each record: the result, the system, its build, when the
+run ended, and the number of notes. Read the first word: for a `FAILED` record the
+command prints `FAILED` and still succeeds, because the signature is good. For a
+file without a signed record it prints `Error: HTTP 404: Not Found` and ends with
+exit code 1. Keep `--source-ref`: without it, a record that a changed copy of the
+workflow signed on another branch would pass as well.
+
+To sign a record, check it first, then start the workflow:
+
+```sh
+node scripts/lab-test-record.mjs --check RECORD.json
+gh workflow run lab-test-record.yml --repo witwave-ai/witself \
+  -f version=0.0.347 -F record=@RECORD.json
+```
+
+The first command needs no network. A refusal names the field and the rule, never
+the value. The workflow repeats that check and then asks GitHub: both versions must
+be public releases, published before the run started, and the archive must have
+`release.yml` provenance for that tag and its commit. The record is not printed in
+the run log. Wait for a run to finish before you start the next, because a third
+start replaces one that waits. A signature is public and cannot be taken back.
 
 ## Helm Chart
 
