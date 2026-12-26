@@ -937,6 +937,7 @@ What a signed record proves, and what it does not:
 - A signed record can also say `FAILED`. `failedTests` then names the steps that
   failed, and `reached the end` if the run hung or was cut off. A step in neither
   list did not run to its end: it may have hung, been cut off, or never started.
+  The cause can also be the lab's own network or machine.
 - A missing record means only that there is no signed record. The file may not have
   been tested, the record may not have been signed, or the run gave none. A run gives
   none when installing or updating fails and leaves no program or another one on the

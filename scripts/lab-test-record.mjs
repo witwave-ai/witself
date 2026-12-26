@@ -54,6 +54,7 @@ const stepList = [
 
 // What a newcomer may stumble over; it never changes the result. A record carries only the code, this is its meaning. The
 // third value is the last step before the note: a run without a result of that step did not get as far as the note.
+// Windows says the two about the removal before that step, see checkRecord.
 const noteList = [
   ['fact-list-names-no-sign-up', 'Before sign-in, "witself fact list" does not tell a newcomer to create an account.', factList],
   ['self-show-names-no-sign-up', 'Before sign-in, "witself self show" does not tell a newcomer to create an account.', selfShow],

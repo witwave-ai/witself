@@ -179,7 +179,7 @@ for (const [name, message, change, family = 'linux'] of [
   ['a note twice', 'predicate.warnedTests[1] is repeated or out of order', (_, p) => { p.warnedTests[1] = p.warnedTests[0]; }],
   ['a note of the other system', 'predicate.warnedTests[7] is not on the closed list', (_, p) => { p.warnedTests.push('claude-folder-left-after-removal'); }],
   ['the notes of a run that was cut off before them', 'predicate.warnedTests[0] is about a step without a result', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 5); p.failedTests = ['reached the end']; }],
-  ['one note more than the run got to', 'predicate.warnedTests[1] is about a step without a result', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 8); p.failedTests = ['reached the end']; p.warnedTests = notes.slice(0, 2); }],
+  ['one note more than the run got to', 'predicate.warnedTests[6] is about a step without a result', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 10); p.failedTests = ['reached the end']; p.warnedTests = notes; }],
   ['a line break in a note', 'predicate.warnedTests[0] is not on the closed list', (_, p) => { p.warnedTests[0] = 'x\n::notice::y'; }],
 
   ['a missing part', 'predicate.configuration does not have its five parts', (_, p) => { p.configuration.pop(); }],
