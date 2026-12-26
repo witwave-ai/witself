@@ -155,6 +155,11 @@ func TestLocalInstallGuide(t *testing.T) {
 			"unauthorized: invalid token", "keeps running and reports ready",
 			"The first two sign-ins cannot be extended. Before they end, the owner sign-in can create further tokens with `witself token create`. Remove the installation and install again only if no owner sign-in still works, including any owner tokens created with `witself token create`.",
 		}},
+		{"### `witself local remove`", "### `witself local start`", []string{
+			"`manager_unavailable`, `service_binding_unreadable`, `service_conflict`,",
+			"`service_binding_unreadable` means that the removal had to settle this cell first, because a program of it still ran without its host or an operation on it was open, and that what stands at `binding.json` in the folder `service` is not a private file of this user or could not be read. Nothing was changed.",
+			"Run the command again. If it says the same, remove the name `binding.json` by hand, and then run the command again.",
+		}},
 		{"### `witself local start`", "### `witself local register`", []string{
 			"After a forced kill, `state` stays `running` while the children survive, but `ready` is false until a host runs again. Then `ready` can briefly be true for the previous server until the new host stops it.",
 			"Before restarting, note the `pid` in `ROOT/run/server.json`; then wait until `status` shows `running`, after any `busy` period, with a different `pid`.",
@@ -165,6 +170,11 @@ func TestLocalInstallGuide(t *testing.T) {
 			"With `manager_unavailable`, you can use `witself local start` in the foreground when the installation is free.",
 			"check `witself local status`, run `witself local repair` if the cell is still `faulted`, end the host as that command explains, and then run the removal again.",
 			"The removal itself names no command that stops a host.",
+			"When removal has to stop programs of a cell that has a service record but no host, it uses the programs of the generation that `binding.json` in the folder `service` names, and if that record is missing or damaged those of the generation that the service record names.",
+			"If removal finds that PostgreSQL still runs without its host, the service record names the installation's entry as its host and `binding.json` is missing or damaged, the removal changes nothing and answers `busy`.",
+			"Where `witself local repair` exists, run it, and then run the removal again. If the removal then says the same, or if that command does not exist on this platform, make sure that the PostgreSQL process is this installation's, end it by hand, and then run the removal again.",
+			"In today's installations no service record names the entry, and there is no `binding.json`.",
+			"If the cell cannot be started and has a service record, run the removal from a login where the user manager is reachable.",
 			"Other reasons have these messages, with two exceptions.",
 			"When either command confirms a fault, it adds how to use [`witself local repair`](#witself-local-repair) to the message for `state_refused`, and `register` also to the one for `registered_unhealthy`.",
 		}},

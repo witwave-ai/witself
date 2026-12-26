@@ -110,6 +110,8 @@ func (r localCellReceipt) problem(out io.Writer, reason string) int {
 		r.Message = "The cell is installed, but its sign-in could not be saved. Remove it with witself local remove and this installation ID, then install again."
 	case "manager_unavailable":
 		r.Message = "The systemd user manager of this login cannot be reached, and a unit for this installation may exist. Run the removal from a login where systemctl --user show --property=Version works."
+	case "service_binding_unreadable":
+		r.Message = "The installation's record binding.json in the folder service is not a private file of this user, or it could not be read. Nothing was changed. Run this command again. If it says the same, remove the name binding.json by hand, and then run this command again."
 	case "account_mismatch":
 		r.Message = "The local account cannot be matched to this installation. To remove the installation and keep the account, give --account an unused name."
 	case "not_installed":
@@ -486,14 +488,21 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 					r.Message = "The host lock file is missing and the service descriptor is gone, so removal cannot rule out a running host. Nothing was deleted."
 				case got.ProcessRunning:
 					r.Message = "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it."
+					if got.ManagerCanStop {
+						r.Message += " If it cannot be started, run the removal from a login where the systemd user manager is available."
+					}
 				case got.ProcessUnverified:
 					r.Message = "A process with a number this installation recorded is running, but it cannot be identified as this installation's. Check that process before removing."
+				case got.BindingUnusable && install.RepairSupported:
+					r.Message = localRemoveBindingRepairAdvice
+				case got.BindingUnusable:
+					r.Message = localRemoveBindingAdvice
 				}
 			}
 			switch reason {
 			case install.RemoveUnsupported, install.RemoveRequestInvalid, install.RemoveNotInstalled, install.RemoveOtherInstallation,
 				install.RemoveForeignContent, install.RemoveUnreadable, install.RemoveUnfinished, install.RemoveManagerUnavailable,
-				install.RemoveServiceConflict, install.RemoveBusy, install.RemoveCancelled, install.RemoveFailed:
+				install.RemoveBindingUnreadable, install.RemoveServiceConflict, install.RemoveBusy, install.RemoveCancelled, install.RemoveFailed:
 				return r.problem(out, string(reason))
 			}
 		}
@@ -545,6 +554,13 @@ func localRemoveCommand(ctx context.Context, args []string, a localCellActions, 
 // registration record first.
 const localRemoveFaultAdvice = "A service host of this installation is still running, and the cell had a fault when this removal began. " +
 	"Check it with witself local status. If it still shows faulted, run witself local repair, which explains how to end the host. Then run witself local remove again."
+
+// The removal needs the record only while PostgreSQL runs, so ending PostgreSQL
+// by hand is a way out that needs no other command.
+const (
+	localRemoveBindingRepairAdvice = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	localRemoveBindingAdvice       = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+)
 
 // Without the manager, removal sees only the unit folders this login searches.
 func localRemoveOfflineNote(id string) string {

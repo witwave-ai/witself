@@ -393,7 +393,7 @@ func TestLocalInstallReasons(t *testing.T) {
 			})
 		}
 	}
-	for _, reason := range []install.RemoveReason{install.RemoveUnsupported, install.RemoveRequestInvalid, install.RemoveNotInstalled, install.RemoveOtherInstallation, install.RemoveForeignContent, install.RemoveUnreadable, install.RemoveUnfinished, install.RemoveManagerUnavailable, install.RemoveServiceConflict, install.RemoveBusy, install.RemoveCancelled, install.RemoveFailed} {
+	for _, reason := range []install.RemoveReason{install.RemoveUnsupported, install.RemoveRequestInvalid, install.RemoveNotInstalled, install.RemoveOtherInstallation, install.RemoveForeignContent, install.RemoveUnreadable, install.RemoveUnfinished, install.RemoveManagerUnavailable, install.RemoveBindingUnreadable, install.RemoveServiceConflict, install.RemoveBusy, install.RemoveCancelled, install.RemoveFailed} {
 		t.Run("remove/"+string(reason), func(t *testing.T) {
 			f := liSetup(t)
 			liSave(t, "test")
@@ -409,6 +409,8 @@ func TestLocalInstallReasons(t *testing.T) {
 				want.Message = "The systemd user manager of this login cannot be reached, and a unit for this installation may exist. Run the removal from a login where systemctl --user show --property=Version works."
 			case install.RemoveUnfinished:
 				want.Message = "Another operation on this cell did not finish, so nothing was removed."
+			case install.RemoveBindingUnreadable:
+				want.Message = liBindingUnreadable
 			case install.RemoveBusy, install.RemoveCancelled:
 				want.Outcome, want.Message = "failed", liRetry
 			case install.RemoveFailed:
@@ -940,9 +942,22 @@ func TestLocalRemove(t *testing.T) {
 	}
 }
 
+// The answers of a removal that has to stop programs without their host.
+const (
+	liProcessRunning    = "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it."
+	liManagerCanStop    = "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it. If it cannot be started, run the removal from a login where the systemd user manager is available."
+	liBindingRepair     = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	liBindingByHand     = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	liBindingUnreadable = "The installation's record binding.json in the folder service is not a private file of this user, or it could not be read. Nothing was changed. Run this command again. If it says the same, remove the name binding.json by hand, and then run this command again."
+)
+
 // Each busy refusal names what removal saw, and only a verified process with a
 // free host lock gets the start-then-Ctrl-C advice.
 func TestLocalRemoveBusyAdvice(t *testing.T) {
+	unusable := liBindingByHand
+	if install.RepairSupported {
+		unusable = liBindingRepair
+	}
 	for _, row := range []struct {
 		name    string
 		result  install.RemoveResult
@@ -952,7 +967,9 @@ func TestLocalRemoveBusyAdvice(t *testing.T) {
 		{"lock", install.RemoveResult{HostLockMissing: true}, "The host lock file is missing. Retry removal from a login where the systemd user manager is available."},
 		{"record-lock", install.RemoveResult{RecordLockMissing: true}, "The host lock file is missing and the service descriptor is gone, so removal cannot rule out a running host. Nothing was deleted."},
 		{"verified", install.RemoveResult{ProcessRunning: true}, "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it."},
+		{"manager", install.RemoveResult{ProcessRunning: true, ManagerCanStop: true}, liManagerCanStop},
 		{"unverified", install.RemoveResult{ProcessUnverified: true}, "A process with a number this installation recorded is running, but it cannot be identified as this installation's. Check that process before removing."},
+		{"binding", install.RemoveResult{BindingUnusable: true}, unusable},
 		{"plain", install.RemoveResult{}, liRetry},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -1056,8 +1073,9 @@ func TestLocalFaultRecoveryAdvice(t *testing.T) {
 		}
 	}
 
-	busy := running
+	busy, unusable := running, liBindingByHand
 	if install.RepairSupported {
+		unusable = liBindingRepair
 		busy = "A service host of this installation is still running, and the cell had a fault when this removal began. Check it with witself local status. If it still shows faulted, run witself local repair, which explains how to end the host. Then run witself local remove again."
 	}
 	for _, tc := range []struct {
@@ -1076,6 +1094,13 @@ func TestLocalFaultRecoveryAdvice(t *testing.T) {
 		{"replaced-later", "faulted", liID, install.RemoveResult{HostRunning: true}, install.RemoveOtherInstallation, "other_installation", "", 1},
 		{"conflict", "faulted", liID, install.RemoveResult{HostRunning: true}, install.RemoveServiceConflict, "service_conflict", "", 1},
 		{"cancelled", "faulted", liID, install.RemoveResult{HostRunning: true}, install.RemoveCancelled, "cancelled", "", 1},
+		// A record that cannot name the programs leads to the repair, whatever the
+		// cell's state is. No other new answer does.
+		{"binding-stopped", "stopped", liID, install.RemoveResult{BindingUnusable: true}, install.RemoveBusy, "busy", unusable, 1},
+		{"binding-faulted", "faulted", liID, install.RemoveResult{BindingUnusable: true}, install.RemoveBusy, "busy", unusable, 1},
+		{"verified", "faulted", liID, install.RemoveResult{ProcessRunning: true}, install.RemoveBusy, "busy", liProcessRunning, 1},
+		{"manager", "faulted", liID, install.RemoveResult{ProcessRunning: true, ManagerCanStop: true}, install.RemoveBusy, "busy", liManagerCanStop, 1},
+		{"binding-unreadable", "faulted", liID, install.RemoveResult{}, install.RemoveBindingUnreadable, "service_binding_unreadable", liBindingUnreadable, 1},
 		{"removed", "faulted", liID, install.RemoveResult{AccountID: liAccount}, nil, "", "", 1},
 	} {
 		t.Run("remove/"+tc.name, func(t *testing.T) {
@@ -1103,7 +1128,8 @@ func TestLocalFaultRecoveryAdvice(t *testing.T) {
 				if got.Reason != tc.reason || got.Outcome == "succeeded" || tc.message != "" && got.Message != tc.message {
 					t.Fatalf("busy message or reason differs: %s %q", got.Reason, got.Message)
 				}
-				if tc.message == "" && strings.Contains(got.Message, "repair") {
+				names := tc.name == "faulted-host" || strings.HasPrefix(tc.name, "binding-") && tc.result.BindingUnusable
+				if strings.Contains(got.Message, "repair") != (names && install.RepairSupported) {
 					t.Fatalf("%s message contains wrong advice", tc.name)
 				}
 				if install.RepairSupported && tc.name == "faulted-host" && (strings.Contains(got.Message, "Ctrl-C") || strings.Contains(got.Message, "systemctl")) {
