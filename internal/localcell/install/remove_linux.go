@@ -89,6 +89,11 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		result.BindingUnusable = service.bindingUnusable
 		return result, err
 	}
+	// The read of the service record looks at no context, and the reconciliation
+	// below can delete the records of an earlier start of the computer.
+	if ctx.Err() != nil {
+		return result, RemoveCancelled
+	}
 	// Only a descriptor-free install may remain open through deletion.
 	var pending *localcell.Interruption
 	if first.Interrupted != nil && first.Interrupted.Operation == "install" {

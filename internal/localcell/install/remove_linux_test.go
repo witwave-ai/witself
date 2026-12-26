@@ -1542,6 +1542,52 @@ func TestRemoveCancelledBeforeRepair(t *testing.T) {
 	}
 }
 
+// removeChosenContext ends at the first look that Remove or removeStopService
+// takes at it after the manager was asked. Nothing looks at it between the read
+// of the record and that look, so it stands for a cancellation during the read.
+type removeChosenContext struct {
+	context.Context
+	cancel  context.CancelFunc
+	manager *removeManager
+}
+
+func (c removeChosenContext) Err() error {
+	var pc [1]uintptr
+	frame, _ := runtime.CallersFrames(pc[:runtime.Callers(2, pc[:])]).Next()
+	if len(c.manager.calls) != 0 && (strings.HasSuffix(frame.Function, "/install.Remove") || strings.HasSuffix(frame.Function, "/install.removeStopService")) {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+// The reconciliation after a restart of the computer deletes the records of the
+// earlier start. A removal that was cancelled before it leaves them.
+func TestRemoveCancelledBeforeReconciliation(t *testing.T) {
+	state := func(t *testing.T) (RemoveRequest, *removeManager) {
+		r, manager, d := removeStopFixture(t)
+		removeBinding(t, r.Root, bindingTestRecord(t, d.Payload.Generation))
+		removeOpenOperation(t, r.Root, "start")
+		pid := exitedRemovalPID(t)
+		removeProcess(t, r.Root, "postgres", pid, "linux:previous:1")
+		removeProcess(t, r.Root, "postmaster", pid, "")
+		removeProcess(t, r.Root, "server", exitedRemovalPID(t), "linux:previous:1")
+		return r, manager
+	}
+	t.Run("cancelled", func(t *testing.T) {
+		r, manager := state(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		removeUnchanged(removeChosenContext{ctx, cancel, manager}, t, r, RemoveCancelled, "account")
+		if !slices.Equal(manager.calls, []string{"inspect"}) {
+			t.Fatalf("a cancelled removal asked the manager %q", manager.calls)
+		}
+	})
+	t.Run("not_cancelled", func(t *testing.T) {
+		r, _ := state(t)
+		removeGone(t, r, "account")
+	})
+}
+
 // Nothing but a removal can end the programs of an outdated installation, and
 // without the user manager not even that. The result says that the manager could.
 func TestRemoveOutdatedOffline(t *testing.T) {
