@@ -1,0 +1,93 @@
+name: lab-test-record
+
+# Signs one test record of a released version: which download was tested, on
+# what system, and what came out. The lab machines are not GitHub runners, so
+# the record is an input. scripts/lab-test-record.mjs refuses every record that
+# is not from its closed lists and patterns, that contradicts itself, or that is
+# about a file release.yml did not build. The signature proves that this
+# workflow accepted the record for exactly that file; GitHub neither ran nor saw
+# the test. It gates nothing. See docs/release-and-build.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version, such as 0.0.347
+        required: true
+        type: string
+      record:
+        description: The record as JSON; run lab-test-record.mjs --check on it first
+        required: true
+        type: string
+
+permissions: {}
+
+# A second start waits. A third one replaces the one that waits, so start the
+# next record when the one before has finished.
+concurrency:
+  group: lab-test-record
+  cancel-in-progress: false
+
+jobs:
+  # Everything that reads the untrusted text runs here, without any right to sign.
+  # The runner prints the `env:` and `with:` of every step in the public log, so
+  # neither ever holds an input: the script reads both from $GITHUB_EVENT_PATH.
+  #
+  # Debug logging puts the inputs, so also a refused record, into the public log
+  # archive. A re-run can switch it on, and it would sign the same record twice. So
+  # both jobs run in the first attempt only: a re-run does nothing, start a new run
+  # instead. They also do nothing while one of the two variables that switch debug
+  # logging on is set to `true`. A secret with one of these names switches it on
+  # too, and nothing here can see that: look before you start a run.
+  check:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.ACTIONS_RUNNER_DEBUG != 'true' && vars.ACTIONS_STEP_DEBUG != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Actions string comparisons ignore case; this one does not.
+      - name: Require the exact main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Self-test the record check
+        run: node --test scripts/lab-test-record.test.mjs
+      - name: Check the record against the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/lab-test-record.mjs "$RUNNER_TEMP/lab-test-record"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: lab-test-record
+          path: ${{ runner.temp }}/lab-test-record
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs the two files of the job above, and runs no code of this repository.
+  sign:
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.ACTIONS_RUNNER_DEBUG != 'true' && vars.ACTIONS_STEP_DEBUG != 'true'
+    # An `environment:` with a required reviewer would go here. It is a setting of
+    # the repository, so its owner decides; until then a start signs at once.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Require the exact main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lab-test-record
+          path: ${{ runner.temp }}/lab-test-record
+      - name: Sign the record
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/lab-test-record/subjects.txt
+          predicate-type: https://in-toto.io/attestation/test-result/v0.1
+          predicate-path: ${{ runner.temp }}/lab-test-record/predicate.json

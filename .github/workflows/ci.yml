@@ -47,6 +47,10 @@ jobs:
           printf 'merge_sha=%s\n' "$merge_sha" >> "$GITHUB_OUTPUT"
       - name: Test change classification and required gates
         run: node --test scripts/ci-product-scope.test.mjs scripts/ci-product-gate.test.mjs scripts/ci-product-workflow.test.mjs scripts/check-docs.test.mjs scripts/run-docs-check.test.mjs
+      # In this job, and not beside the shell contract checks, because it has the pinned Node.
+      - name: lab test record and its workflow contract checks
+        timeout-minutes: 5
+        run: node --test scripts/lab-test-record.test.mjs
       - name: Classify the complete change set
         id: scope
         env:

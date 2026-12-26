@@ -913,6 +913,86 @@ before retrying.
 Machine-readable release metadata and shell completions remain hardening
 targets.
 
+### Lab test records
+
+After a release is public, the install test can run on lab machines that are not
+GitHub runners. A run can write one record per machine as an in-toto
+[Test Result](https://github.com/in-toto/attestation/blob/main/spec/predicates/test-result.md)
+statement: the archive and the program inside it, the system, the version of the
+test, and which steps passed, failed or gave a note. The manually started
+`lab-test-record` workflow checks one record and signs it with `actions/attest`.
+No release step waits for one.
+
+What a signed record proves, and what it does not:
+
+- GitHub signed the text that this workflow accepted, for exactly that archive
+  and that program, and `release.yml` built them for that version.
+- GitHub neither ran nor saw the test. The result is the lab's own word, not an
+  independent audit. The test scripts and the full text of a run are not public;
+  the record names them by hash and by a commit you cannot look up here.
+- Every field is from a closed list or matches a strict pattern, so a record holds
+  no free text. The lists are in
+  [`scripts/lab-test-record.mjs`](../scripts/lab-test-record.mjs), with the meaning
+  of each code in `warnedTests`.
+- A signed record can also say `FAILED`. `failedTests` then names the steps that
+  failed, and `reached the end` if the run hung or was cut off. A step in neither
+  list did not run to its end: it may have hung, been cut off, or never started.
+  The cause can also be the lab's own network or machine.
+- A missing record means only that there is no signed record. The file may not have
+  been tested, the record may not have been signed, or the run gave none. A run gives
+  none when installing or updating fails and leaves no program or another one on the
+  machine. It also gives none when it did not reach the product: the machine was not
+  clean at the start, or the run ended before the installation did. And it gives none
+  when a command or the machine said something that is not on the lists, such as an
+  error nobody has seen before. The same goes for an error of `curl` that is no part of
+  the test, and for a record that was not made within an hour after the run started.
+  So the signed records of a release are not a complete list of its failures.
+
+List the signed records of a downloaded archive, or of a `witself` that the public
+installer installed:
+
+```sh
+gh attestation verify "$(command -v witself)" --repo witwave-ai/witself \
+  --predicate-type https://in-toto.io/attestation/test-result/v0.1 \
+  --signer-workflow witwave-ai/witself/.github/workflows/lab-test-record.yml \
+  --source-ref refs/heads/main --format json \
+  --jq '.[].verificationResult.statement.predicate | [.result, .configuration[0].annotations.os, .configuration[0].annotations.build, .configuration[4].annotations.finished, (.warnedTests | length)] | @tsv'
+```
+
+It prints one line for each record: the result, the system, its build, about when
+the run ended, and the number of notes. Read the first word: for a `FAILED` record
+the command prints `FAILED` and still succeeds, because the signature is good. For a
+file without a signed record it prints `Error: HTTP 404: Not Found` and ends with
+exit code 1. Keep `--source-ref`: without it, a record that a changed copy of the
+workflow signed on another branch would pass as well.
+
+To sign a record, check it first, then start the workflow:
+
+```sh
+node scripts/lab-test-record.mjs --check RECORD.json
+gh workflow run lab-test-record.yml --repo witwave-ai/witself \
+  -f version=0.0.347 -F record=@RECORD.json
+```
+
+The first command needs no network. A refusal names the field and the rule, never
+the value. The workflow repeats that check and then asks GitHub: both versions must
+be public releases, published before the run started, and the archive must have
+`release.yml` provenance for that tag and its commit. Wait for a run to finish
+before you start the next, because a third start replaces one that waits. A
+signature is public and cannot be taken back.
+
+The record is not in the log of a normal run. Debug logging would show it, also one
+that is refused, and that log is public. So the workflow does nothing while the
+variable `ACTIONS_RUNNER_DEBUG` or `ACTIONS_STEP_DEBUG` is `true`, and nothing in a
+re-run, because a re-run can switch debug logging on. A secret with one of these names
+switches it on too, and the workflow cannot see that: make sure there is none before
+you start a run.
+
+A re-run does nothing, because both jobs run in the first attempt only. GitHub may
+then show the run as successful although nothing was signed; the command above says
+whether a record is signed. If a run fails, read the reason in its log and start a
+new one.
+
 ## Helm Chart
 
 Witself publishes a public Helm chart for `witself-server` on every stable tag.
