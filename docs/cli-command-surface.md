@@ -7203,7 +7203,8 @@ again. The removal itself names no command that stops a host.
 When removal has to stop programs of a cell that has a service record but no
 host, it uses the programs of the generation that `binding.json` in the folder
 `service` names, and if that record is missing or damaged those of the
-generation that the service record names. If removal finds that PostgreSQL still
+generation that the service record names, unless that record names the
+installation's entry as its host. If removal finds that PostgreSQL still
 runs without its host, the service record names the installation's entry as its
 host and `binding.json` is missing or damaged, the removal changes nothing and
 answers `busy`. Where `witself local repair` exists, run it, and then run the
