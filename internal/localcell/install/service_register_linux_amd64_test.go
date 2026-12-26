@@ -344,6 +344,7 @@ func TestServiceRegister(t *testing.T) {
 		{"unhealthy", ServiceRegisteredUnhealthy, 1, false}, {"desired", ServiceRegisteredUnhealthy, 1, false}, {"state", ServiceRegisteredUnhealthy, 1, false},
 		{"inflight", ServiceRegisteredUnhealthy, 1, false}, {"status-busy", "", 1, false}, {"status-not-ready", "", 1, false}, {"status-error", ServiceStatusUnavailable, 1, false},
 		{"no-endpoint", ServiceStatusUnavailable, 1, false}, {"id", ServiceConflict, 1, false}, {"descriptor", ServiceConflict, 1, false},
+		{"payload-edit", ServiceConflict, 1, false},
 		{"manager-gap", "", 1, false}, {"cancel-control", ServiceRegisteredUnhealthy, 1, false},
 		{"cancel-pid", ServiceRegisteredUnhealthy, 1, false}, {"cancel-peer", ServiceRegisteredUnhealthy, 1, false},
 		{"lost-unit", ServiceRegisteredUnhealthy, 1, false}, {"lost-owner", ServiceConflict, 1, false},
@@ -386,7 +387,12 @@ func TestServiceRegister(t *testing.T) {
 			m := testServiceManager{}
 			m.inspect = func(d localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
 				events = append(events, "inspect")
-				if !reflect.DeepEqual(d, serviceDescriptor(t, root)) {
+				want := serviceDescriptor(t, root)
+				if tc.name == "payload-edit" && applies == 1 {
+					// The loaded unit still uses the payload from Apply.
+					want = plan.Spec
+				}
+				if !reflect.DeepEqual(d, want) {
 					t.Fatal("stale inspect")
 				}
 				o := localcell.ServiceObservation{Available: true, Registered: true, Owned: true}
@@ -527,6 +533,9 @@ func TestServiceRegister(t *testing.T) {
 				clocks++
 				if d != 5*time.Minute || parent != ctx || (!owned && applies != 1) {
 					t.Fatal("incorrect confirmation deadline")
+				}
+				if tc.name == "payload-edit" {
+					removeDescribe(t, plan.Spec, removeOtherPayload(root))
 				}
 				var child context.Context
 				child, expire = context.WithCancel(parent)
@@ -669,6 +678,9 @@ func TestServiceRegister(t *testing.T) {
 			}
 			if tc.name == "first" && !slices.Equal(events, []string{"status", "prepare", "plan", "apply", "pid", "peer", "health", "pid", "peer", "inspect", "status"}) {
 				t.Fatalf("registration order %v", events)
+			}
+			if tc.name == "payload-edit" && !slices.Equal(events, []string{"status", "inspect", "prepare", "plan", "apply", "pid", "peer", "health", "pid", "peer", "inspect"}) {
+				t.Fatalf("registration with an edited payload reached unexpected steps %v", events)
 			}
 			if tc.name == "repeat" && !slices.Equal(events, []string{"status", "inspect", "pid", "peer", "observe", "pid", "peer", "inspect", "status"}) {
 				t.Fatalf("repeat order %v", events)

@@ -556,10 +556,10 @@ const localRemoveFaultAdvice = "A service host of this installation is still run
 	"Check it with witself local status. If it still shows faulted, run witself local repair, which explains how to end the host. Then run witself local remove again."
 
 // A removal gives one of these while a process with the number recorded for
-// PostgreSQL lives and no usable record names the programs that stop it. Once
-// that process has ended the removal needs no programs, so ending it by hand is
-// a way out that needs no other command. The number can belong to another
-// program by now, so both texts say to make sure first.
+// PostgreSQL lives and no usable record names the programs that stop it. If no
+// PostgreSQL of the installation remains, the removal needs no programs, so
+// ending it by hand is a way out that needs no other command. The number can
+// belong to another program by now, so both texts say to make sure first.
 const (
 	localRemoveBindingRepairAdvice = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
 	localRemoveBindingAdvice       = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."

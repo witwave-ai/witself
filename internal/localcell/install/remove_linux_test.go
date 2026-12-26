@@ -898,9 +898,14 @@ func removeForeignBindings() []removeForeign {
 // it was.
 func removeKept(t *testing.T, r RemoveRequest, reason RemoveReason, want RemoveResult) {
 	t.Helper()
+	removeKeptContext(t.Context(), t, r, reason, want)
+}
+
+func removeKeptContext(ctx context.Context, t *testing.T, r RemoveRequest, reason RemoveReason, want RemoveResult) {
+	t.Helper()
 	parent := filepath.Dir(r.Root)
 	before := removeSnapshot(t, parent)
-	got, err := Remove(t.Context(), r)
+	got, err := Remove(ctx, r)
 	if err != reason || got != want {
 		t.Fatalf("the removal gave %v with %+v, want %v with %+v", err, got, reason, want)
 	}
@@ -1325,6 +1330,37 @@ func TestRemoveIgnoresBinding(t *testing.T) {
 			}
 		})
 	}
+	// The same holds with only a live server or only an open start.
+	for _, name := range []string{"live_server", "open_start"} {
+		t.Run(name, func(t *testing.T) {
+			r, manager, d := removeStopFixture(t)
+			manager.registered = true
+			removeDescribe(t, d, removeEntryPayload(r.Root))
+			rows[1].put(t, r.Root) // dangling binding link
+			var pid int
+			if name == "live_server" {
+				pid = removeLiveServer(t, r.Root)
+			} else {
+				removeOpenOperation(t, r.Root, "start")
+			}
+			host, err := lockfile.AcquireExisting(t.Context(), r.Root, ".service-host.lock")
+			removeMust(t, err)
+			defer func() { _ = host.Close() }()
+			manager.onRemove = func(localcell.ServiceDescriptor) {
+				if pid != 0 {
+					removeMust(t, unix.Kill(pid, unix.SIGKILL))
+					removeMust(t, unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil))
+				} else {
+					removeMust(t, os.Remove(filepath.Join(r.Root, "journal/operations.jsonl")))
+				}
+				removeMust(t, host.Close())
+			}
+			removeGone(t, r, "account")
+			if !slices.Equal(manager.calls, []string{"inspect", "remove", "inspect"}) {
+				t.Fatalf("the manager was asked %q", manager.calls)
+			}
+		})
+	}
 	// A PostgreSQL that somebody started by hand over a stopped cell can be
 	// missing from its older record. Nothing is open and nothing seems to be
 	// alive, so no repair is due, and the hold refuses the removal.
@@ -1597,12 +1633,44 @@ func (c removeChosenContext) Err() error {
 	return c.Context.Err()
 }
 
+func TestRemoveLateCancel(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		reason   RemoveReason
+		unusable bool
+	}{
+		{"dangling", RemoveBindingUnreadable, false},
+		{"missing", RemoveBusy, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, manager, d := removeStopFixture(t)
+			removeDescribe(t, d, removeEntryPayload(r.Root))
+			pid := removeLivePostgres(t, r.Root)
+			if row.name == "dangling" {
+				removeForeignBindings()[0].put(t, r.Root)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			want := RemoveResult{AccountID: "account", BindingUnusable: row.unusable}
+			removeKeptContext(removeChosenContext{ctx, cancel, manager}, t, r, row.reason, want)
+			if !removeLives(t, pid) || !slices.Equal(manager.calls, []string{"inspect"}) {
+				t.Fatal("the refusal ended PostgreSQL or asked the manager to remove the unit")
+			}
+		})
+	}
+}
+
 // The reconciliation after a restart of the computer deletes the records of the
 // earlier start. A removal that was cancelled before it leaves them.
 func TestRemoveCancelledBeforeReconciliation(t *testing.T) {
-	state := func(t *testing.T) (RemoveRequest, *removeManager) {
+	state := func(t *testing.T, entry bool) (RemoveRequest, *removeManager) {
 		r, manager, d := removeStopFixture(t)
-		removeBinding(t, r.Root, bindingTestRecord(t, d.Payload.Generation))
+		if entry {
+			removeDescribe(t, d, removeEntryPayload(r.Root))
+			removeBinding(t, r.Root, []byte("{"))
+		} else {
+			removeBinding(t, r.Root, bindingTestRecord(t, d.Payload.Generation))
+		}
 		removeOpenOperation(t, r.Root, "start")
 		pid := exitedRemovalPID(t)
 		removeProcess(t, r.Root, "postgres", pid, "linux:previous:1")
@@ -1610,17 +1678,25 @@ func TestRemoveCancelledBeforeReconciliation(t *testing.T) {
 		removeProcess(t, r.Root, "server", exitedRemovalPID(t), "linux:previous:1")
 		return r, manager
 	}
-	t.Run("cancelled", func(t *testing.T) {
-		r, manager := state(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		removeUnchanged(removeChosenContext{ctx, cancel, manager}, t, r, RemoveCancelled, "account")
-		if !slices.Equal(manager.calls, []string{"inspect"}) {
-			t.Fatalf("a cancelled removal asked the manager %q", manager.calls)
-		}
-	})
+	for _, row := range []struct {
+		name  string
+		entry bool
+	}{
+		{"cancelled", false},
+		{"no_gen", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, manager := state(t, row.entry)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			removeUnchanged(removeChosenContext{ctx, cancel, manager}, t, r, RemoveCancelled, "account")
+			if !slices.Equal(manager.calls, []string{"inspect"}) {
+				t.Fatalf("a cancelled removal asked the manager %q", manager.calls)
+			}
+		})
+	}
 	t.Run("not_cancelled", func(t *testing.T) {
-		r, _ := state(t)
+		r, _ := state(t, false)
 		removeGone(t, r, "account")
 	})
 }
