@@ -7206,18 +7206,19 @@ host, it uses the programs of the generation that `binding.json` in the folder
 generation that the service record names, unless that is a `systemd-user` record
 that names the installation's entry as its host. If the service record is of
 that kind, `binding.json` is missing or damaged and a process with the number
-recorded for PostgreSQL is alive, that step changes nothing and answers `busy`.
-An unfinished update, a user manager that cannot be reached while a unit is
-recorded, or a process that removal cannot check can make the removal refuse
-before it reaches that step, with their own answers. Where
-`witself local repair` exists, run it, and then run the removal again. If the
-removal then says the same, or if that command does not exist on this platform,
-make sure that the PostgreSQL process is this installation's, end it by hand,
-and then run the removal again. If the number belongs to another program by now,
-leave that program alone and run the removal again after it has ended or after
-the computer was restarted. If PostgreSQL of this installation still runs then,
-the removal still needs the programs that stop it. In today's installations no
-service record names the entry, and there is no `binding.json`.
+recorded for PostgreSQL is alive, the step that chooses these programs changes
+nothing and answers `busy`. Where `witself local repair` exists, run it, and
+then run the removal again. If the removal then says the same, or if that
+command does not exist on this platform, make sure that the PostgreSQL process
+is this installation's, end it by hand, and then run the removal again. If the
+number belongs to another program by now, leave that program alone and run the
+removal again after it has ended or after the computer was restarted. If
+PostgreSQL of this installation still runs then, the removal still needs the
+programs that stop it. An unfinished update, a user manager that cannot be
+reached while a unit is recorded, or a process that removal cannot check can
+make the removal refuse before it reaches that step, with their own answers. In
+today's installations no service record names the entry, and there is no
+`binding.json`.
 
 If the manager is unreachable, removal can proceed only when there is
 no `service/registered` record or both recorded entries are gone. All unit

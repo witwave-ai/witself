@@ -1615,8 +1615,8 @@ func TestRemoveCancelledBeforeRepair(t *testing.T) {
 	}
 }
 
-// removeChosenContext ends at the first look that Remove or removeStopService
-// takes at it after the manager was asked. Nothing looks at it between the read
+// removeChosenContext ends at the first look that Remove, removeInspectService
+// or removeStopService takes at it after the manager was asked. Nothing looks at it between the read
 // of the record and that look, so it stands for a cancellation during the read.
 type removeChosenContext struct {
 	context.Context
@@ -1627,7 +1627,7 @@ type removeChosenContext struct {
 func (c removeChosenContext) Err() error {
 	var pc [1]uintptr
 	frame, _ := runtime.CallersFrames(pc[:runtime.Callers(2, pc[:])]).Next()
-	if len(c.manager.calls) != 0 && (strings.HasSuffix(frame.Function, "/install.Remove") || strings.HasSuffix(frame.Function, "/install.removeStopService")) {
+	if len(c.manager.calls) != 0 && (strings.HasSuffix(frame.Function, "/install.Remove") || strings.HasSuffix(frame.Function, "/install.removeInspectService") || strings.HasSuffix(frame.Function, "/install.removeStopService")) {
 		c.cancel()
 	}
 	return c.Context.Err()
