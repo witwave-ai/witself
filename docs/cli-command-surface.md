@@ -7021,7 +7021,8 @@ Named operator tokens remain. For a live account, revoke them first with
 Usage errors exit 2. Exit 1 reasons are `request_invalid`, `sign_in_unavailable`,
 `account_mismatch`, `unsupported`, `not_installed`, `other_installation`,
 `foreign_content`, `unreadable`, `unfinished`, `manager_unavailable`,
-`service_conflict`, `busy`, `cancelled`, `failed` or `sign_in_not_cleared`.
+`service_binding_unreadable`, `service_conflict`, `busy`, `cancelled`,
+`failed` or `sign_in_not_cleared`.
 Cancellation during inspection is a refusal. Once removal begins, `busy` or
 `cancelled` can follow a service stop, and `failed` can follow partial
 deletion. Retry with the same arguments, unless the message names a step to
@@ -7029,6 +7030,13 @@ take first. For `sign_in_not_cleared` the
 installation is gone. Use `witself account forget` to finish local cleanup.
 An empty root directory stays if it is a mount point, or if you may not change
 the directory above it.
+
+`service_binding_unreadable` means that the removal had to settle this cell
+first, because a process with a number that this installation recorded still ran
+without its host or an operation on the cell was open, and that what stands at
+`binding.json` in the folder `service` is not a private file of this user or
+could not be read. Nothing was changed. Run the command again. If it says the
+same, remove the name `binding.json` by hand, and then run the command again.
 
 If removal names an unsafe systemd directory, follow the directory guidance
 below before retrying with the same arguments. A check during unregistering can
@@ -7192,6 +7200,26 @@ If the cell was `faulted` when this removal began, and this platform has
 `faulted`, end the host as that command explains, and then run the removal
 again. The removal itself names no command that stops a host.
 
+When removal has to stop programs of a cell that has a service record but no
+host, it uses the programs of the generation that `binding.json` in the folder
+`service` names, and if that record is missing or damaged those of the
+generation that the service record names, unless that is a `systemd-user` record
+that names the installation's entry as its host. If the service record is of
+that kind, `binding.json` is missing or damaged and a process with the number
+recorded for PostgreSQL is alive, the step that chooses these programs changes
+nothing and answers `busy`. Where `witself local repair` exists, run it, and
+then run the removal again. If the removal then says the same, or if that
+command does not exist on this platform, make sure that the PostgreSQL process
+is this installation's, end it by hand, and then run the removal again. If the
+number belongs to another program by now, leave that program alone and run the
+removal again after it has ended or after the computer was restarted. If
+PostgreSQL of this installation still runs then, the removal still needs the
+programs that stop it. An unfinished update, a user manager that cannot be
+reached while a unit is recorded, or a process that removal cannot check can
+make the removal refuse before it reaches that step, with their own answers. In
+today's installations no service record names the entry, and there is no
+`binding.json`.
+
 If the manager is unreachable, removal can proceed only when there is
 no `service/registered` record or both recorded entries are gone. All unit
 and enablement directories must also be searchable and clear of entries for
@@ -7201,11 +7229,12 @@ be able to take the host lock and confirm that no cell process is alive.
 A held or missing lock or a live child reports `busy`.
 Stop a managed host through its service manager. Only if the lock is free
 and every survivor is verified as this installation's, run
-`witself local start`, stop it with Ctrl-C, then retry removal. For a missing
-host lock or `manager_unavailable`, retry from a login where
-`systemctl --user show --property=Version` works. If a registration record
-remains but both the descriptor and lock are missing, removal still cannot
-rule out a running host.
+`witself local start`, stop it with Ctrl-C, then retry removal. If the cell
+cannot be started and has a service record, run the removal from a login where
+the user manager is reachable. For a missing host lock or `manager_unavailable`,
+retry from a login where `systemctl --user show --property=Version` works. If a
+registration record remains but both the descriptor and lock are missing,
+removal still cannot rule out a running host.
 
 Removal refuses to signal a process it cannot identify as this
 installation's. Check that process before retrying. Removal can report

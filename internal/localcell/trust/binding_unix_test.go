@@ -961,9 +961,9 @@ func bindingSourceNames(files map[string]*ast.File) (spelled, importers []string
 	return slices.Compact(spelled), slices.Compact(importers)
 }
 
-// One function writes the record, one function reaches it, and nothing outside
-// this package can read or write the record. A later reader is added here on
-// purpose.
+// One function writes the record and one function reaches it. Nothing outside
+// this package writes the record; a removal, in the install package, reads it.
+// A later reader is added here on purpose.
 func TestServiceBindingSource(t *testing.T) {
 	files := entrySourceFiles(t)
 	writer := []string{"binding_unix.go republishServiceBinding"}
@@ -1014,16 +1014,16 @@ func TestServiceBindingSource(t *testing.T) {
 		repository[filepath.ToSlash(name)] = entrySourceParse(t, path, source)
 		return err
 	}))
-	wantSpelled, wantImporters := []string{"internal/localcell/servicebinding/binding.go"}, []string{"internal/localcell/trust"}
+	wantSpelled, wantImporters := []string{"internal/localcell/servicebinding/binding.go"}, []string{"internal/localcell/install", "internal/localcell/trust"}
 	if spelled, importers := bindingSourceNames(repository); !slices.Equal(spelled, wantSpelled) || !slices.Equal(importers, wantImporters) {
 		t.Fatalf("B32 the record's name is spelled in %q, and its package is imported by %q", spelled, importers)
 	}
 	for name, source := range map[string]string{
-		"spelling": "package install\nconst leaf = `binding.json`",
-		"importer": "package install\nimport record \"github.com/witwave-ai/witself/internal/localcell/servicebinding\"\nvar decode = record.Decode",
+		"spelling": "package hostentry\nconst leaf = `binding.json`",
+		"importer": "package hostentry\nimport record \"github.com/witwave-ai/witself/internal/localcell/servicebinding\"\nvar decode = record.Decode",
 	} {
 		with := maps.Clone(repository)
-		with["internal/localcell/install/other.go"] = entrySourceParse(t, "other.go", source)
+		with["internal/localcell/hostentry/other.go"] = entrySourceParse(t, "other.go", source)
 		if spelled, importers := bindingSourceNames(with); slices.Equal(spelled, wantSpelled) && slices.Equal(importers, wantImporters) {
 			t.Fatalf("B32 the check misses a second %s", name)
 		}

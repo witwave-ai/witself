@@ -58,7 +58,7 @@ func Prepare(ctx context.Context, root, installationID string) error {
 	if err != nil {
 		return err
 	}
-	host := memberPath(filepath.Join(root, "payload", generation), hostRole, roleExecutable(hostRole))
+	host := HostExecutable(root, generation)
 	start, err := Open(ctx, root, generation, host)
 	if errors.Is(err, lockfile.ErrBusy) {
 		return trust.ReasonInstallationBusy

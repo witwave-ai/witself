@@ -1236,7 +1236,7 @@ var maintenanceHostSupervisorPins = map[string]string{
 	}
 	record.Version = 1
 	s.record = record
-	s.status = ServiceStatus{DesiredState: d.DesiredState, State: d.DesiredState, Generation: d.Payload.Generation, LastStepOutcome: "not_run", Processes: s.status.Processes}
+	s.status = ServiceStatus{DesiredState: d.DesiredState, State: d.DesiredState, Generation: s.generation(d), LastStepOutcome: "not_run", Processes: s.status.Processes}
 	s.startupFaulted = d.Faulted || len(record.Failures) >= 5
 	return nil
 }`,
@@ -1352,7 +1352,7 @@ var maintenanceHostSupervisorPins = map[string]string{
 			return err
 		}
 	}
-	s.status = ServiceStatus{DesiredState: d.DesiredState, State: d.DesiredState, Restarts: max(0, s.record.Attempts-1), Generation: d.Payload.Generation, Processes: s.status.Processes}
+	s.status = ServiceStatus{DesiredState: d.DesiredState, State: d.DesiredState, Restarts: max(0, s.record.Attempts-1), Generation: s.generation(d), Processes: s.status.Processes}
 	if held {
 		defer func() {
 			if result == nil && s.status.State != "busy" && !s.maintenanceBusy {

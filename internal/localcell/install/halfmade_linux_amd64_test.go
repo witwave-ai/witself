@@ -219,7 +219,7 @@ func TestHalfmadeC3StoppedWithoutSelection(t *testing.T) {
 	case nil:
 	case RemoveUnsupported, RemoveRequestInvalid, RemoveNotInstalled, RemoveOtherInstallation,
 		RemoveForeignContent, RemoveUnreadable, RemoveUnfinished, RemoveManagerUnavailable,
-		RemoveServiceConflict, RemoveBusy, RemoveCancelled, RemoveFailed:
+		RemoveBindingUnreadable, RemoveServiceConflict, RemoveBusy, RemoveCancelled, RemoveFailed:
 		t.Fatalf("remove: %s", err.(RemoveReason))
 	default:
 		t.Fatal("remove: unclassified refusal")

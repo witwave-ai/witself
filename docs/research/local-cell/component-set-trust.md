@@ -724,15 +724,17 @@ also compares the record `service/binding.json` with the activated generation.
 The record is one JSON object with four members: `version` (1), `generation`,
 `activation_revision` (that generation's own, from the journal) and
 `record_revision` (the record's own). It selects nothing either: the journal
-alone does. A record that names the activated generation and its activation
-revision is right. One that names another pair gets the activated generation's
-pair and the next `record_revision`, whatever it named before. One that is
-missing or damaged, or that names another pair and has the greatest
-`record_revision`, is written new with `record_revision` 1, but only if
-`service/descriptor.json` has the adapter `systemd-user` and names the root's
-entry as its host; otherwise it is left alone. No command writes such a
-descriptor or a first record yet, so installations made so far have neither. The
-folder `service` is never created.
+alone does. A removal that finds `service/descriptor.json` and has to stop
+programs of the cell without its host takes the programs that stop them from the
+generation that the record names, if there is a usable record. A record that
+names the activated generation and its activation revision is right. One that
+names another pair gets the activated generation's pair and the next
+`record_revision`, whatever it named before. One that is missing or damaged, or
+that names another pair and has the greatest `record_revision`, is written new
+with `record_revision` 1, but only if `service/descriptor.json` has the adapter
+`systemd-user` and names the root's entry as its host; otherwise it is left
+alone. No command writes such a descriptor or a first record yet, so
+installations made so far have neither. The folder `service` is never created.
 
 `Republish` looks at the record twice. The first look stands before the entry is
 changed and only refuses. If what stands at the name is not a regular file of

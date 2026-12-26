@@ -174,7 +174,7 @@ func TestServiceLockWait(t *testing.T) {
 			})
 		}
 	}
-	for _, site := range []string{"cancel", "changed", "empty", "unfinished", "unreadable", "host", "trust", "handoff", "late", "joined", "wrapped", "other-busy"} {
+	for _, site := range []string{"cancel", "changed", "empty", "unfinished", "unreadable", "host", "trust", "handoff", "trust-state", "late", "joined", "wrapped", "other-busy"} {
 		t.Run(site, func(t *testing.T) {
 			r := retryFixture(t)
 			synctest.Test(t, func(t *testing.T) { launchWaitRefusal(t, r, site) })
@@ -363,16 +363,21 @@ func launchWaitRefusal(t *testing.T, r RemoveRequest, site string) {
 			}
 			return err
 		}
-	case "handoff", "late":
+	case "handoff", "trust-state", "late":
 		result.MayHaveChanged = true
 		want.prepares, want.prepared = 1, 1
 		prepare := c.prepare
 		c.prepare = func(ctx context.Context, root, id string) error {
 			removeMust(t, prepare(ctx, root, id))
-			if site == "late" {
+			switch site {
+			case "late":
 				return errors.New("uncertain publication")
+			case "trust-state":
+				// Only the question for the activated generation takes this lock.
+				removeHeld(t, filepath.Join(root, "trust"), ".trust-state.lock")
+			default:
+				removeHeld(t, filepath.Join(root, "payload"), ".handoff.lock")
 			}
-			removeHeld(t, filepath.Join(root, "payload"), ".handoff.lock")
 			return nil
 		}
 		if site == "late" {
@@ -403,6 +408,11 @@ func launchWaitRefusal(t *testing.T, r RemoveRequest, site string) {
 	got, err := c.run(ctx, r.Root, register)
 	if n != want || err != refusal || got != result || time.Since(start) != elapsed {
 		t.Fatalf("refusal phases got %+v want %+v, result matches=%t refusal matches=%t elapsed=%v", n, want, got == result, err == refusal, time.Since(start))
+	}
+	if site == "trust-state" {
+		if d := serviceDescriptor(t, r.Root); d.DesiredState != "stopped" || d.Revision != 1 {
+			t.Fatal("the refusal changed the prepared descriptor")
+		}
 	}
 }
 

@@ -52,6 +52,8 @@ func TestRemoveRecordHostGuard(t *testing.T) {
 							removeProcess(t, r.Root, "worker", other, "unrelated")
 						}
 						want.ProcessRunning = guard == "verified"
+						// Without a descriptor the manager stops nothing.
+						want.ManagerCanStop = service == "managed" && guard == "verified"
 						want.ProcessUnverified = guard != "verified"
 					}
 					parent := filepath.Dir(r.Root)

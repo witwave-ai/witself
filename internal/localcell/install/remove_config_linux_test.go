@@ -24,6 +24,13 @@ func removeStage(t *testing.T, root string) localcell.ServicePayload {
 
 func removeStageHost(t *testing.T, root string, image []byte) localcell.ServicePayload {
 	t.Helper()
+	return removeStageImages(t, root, map[string][]byte{"service_host/witself-service-host": image})
+}
+
+// removeStageImages stages and activates one generation. A member without an
+// image of its own holds the fixture's bytes.
+func removeStageImages(t *testing.T, root string, images map[string][]byte) localcell.ServicePayload {
+	t.Helper()
 	raw, err := os.ReadFile("../trust/testdata/vectors/positive-built-dist.json")
 	removeMust(t, err)
 	set, err := trust.ParseComponentSet(raw)
@@ -50,9 +57,9 @@ func removeStageHost(t *testing.T, root string, image []byte) localcell.ServiceP
 			header.SetMode(0755)
 			writer, err := archive.CreateHeader(header)
 			removeMust(t, err)
-			body := []byte("fixture")
-			if component.Role == "service_host" {
-				body = image
+			body, ok := images[member]
+			if !ok {
+				body = []byte("fixture")
 			}
 			_, err = writer.Write(body)
 			removeMust(t, err)
@@ -112,7 +119,7 @@ func TestRemoveConfig(t *testing.T) {
 	r, _ := removeFixture(t)
 	d := localcell.ServiceDescriptor{Root: r.Root, Payload: removeStage(t, r.Root)}
 	want := filepath.Join(r.Root, "payload", d.Payload.Generation, "postgresql/postgresql/bin")
-	if cfg := removeConfig(d); cfg.Binaries.PostgresDir != want || cfg.Timeout != 60*time.Second {
+	if cfg := removeGenerationConfig(d.Root, d.Payload.Generation); cfg.Binaries.PostgresDir != want || cfg.Timeout != 60*time.Second {
 		t.Fatal("missing checked PostgreSQL directory or timeout")
 	}
 	program := filepath.Join(want, "pg_ctl")
@@ -124,7 +131,7 @@ func TestRemoveConfig(t *testing.T) {
 	if _, err := trust.LoadGeneration(r.Root, d.Payload.Generation); err != nil {
 		t.Fatal("byte change also invalidated generation metadata")
 	}
-	if cfg := removeConfig(d); cfg.Binaries != (localcell.Binaries{}) {
+	if cfg := removeGenerationConfig(d.Root, d.Payload.Generation); cfg.Binaries != (localcell.Binaries{}) {
 		t.Fatal("changed byte admitted unchecked programs")
 	}
 }

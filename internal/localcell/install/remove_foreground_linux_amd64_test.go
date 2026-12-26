@@ -56,7 +56,7 @@ func TestRemoveOfflineChildReceipt(t *testing.T) {
 	parent := filepath.Dir(r.Root)
 	before := removeSnapshot(t, parent)
 	got := s.local(1, "remove", "--installation-id", r.InstallationID, "--account", "test")
-	if got.Outcome != "failed" || got.Reason != "busy" || got.Message != "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it." {
+	if got.Outcome != "failed" || got.Reason != "busy" || got.Message != "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it. If it cannot be started, run the removal from a login where the systemd user manager is available." {
 		t.Fatal("missing live child guidance")
 	}
 	if !maps.Equal(before, removeSnapshot(t, parent)) {

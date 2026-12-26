@@ -69,6 +69,56 @@ func TestServiceSupervisorObserveUsesLastSnapshotWithoutHooks(t *testing.T) {
 	}
 }
 
+// The status names the generation the host was admitted with. Without an
+// admission, or with one that names no generation, it names the descriptor's.
+func TestServiceSupervisorGeneration(t *testing.T) {
+	const admitted = "stable-7-0123456789abcdef"
+	for _, row := range []struct {
+		name string
+		held *heldServiceLease
+	}{
+		{"admitted", &heldServiceLease{admission: ServiceHostAdmission{Generation: admitted}}},
+		{"unadmitted", nil},
+		{"unnamed", &heldServiceLease{}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := unitCell(t)
+			d := prepareSupervisorTest(t, c)
+			if d.Payload.Generation == "" || d.Payload.Generation == admitted {
+				t.Fatal("the fixture's descriptor cannot tell the two generations apart")
+			}
+			want := d.Payload.Generation
+			if row.name == "admitted" {
+				want = admitted
+			}
+			h, _, starts, _, _ := supervisorTestHooks()
+			s := newSupervisor(c, SupervisorPolicy{hooks: &h, held: row.held})
+			if err := s.load(t.Context(), d); err != nil {
+				t.Fatal(err)
+			}
+			if s.status.Generation != want {
+				t.Errorf("P1 load gave the status the generation %q, want %q", s.status.Generation, want)
+			}
+			if s.status.DesiredState != d.DesiredState || s.status.State != d.DesiredState || s.status.LastStepOutcome != "not_run" {
+				t.Fatalf("P1 load left %+v", s.status)
+			}
+			for step := 1; step <= 2; step++ {
+				// observe answers from the last completed step, as the control path does.
+				if err := s.step(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				status, err := s.command(t.Context(), "observe")
+				if err != nil || !status.Healthy || status.State != "running" || status.LastStepOutcome != "ok" || *starts != 1 {
+					t.Fatalf("P2 step %d left %+v, %v after %d starts", step, status, err, *starts)
+				}
+				if status.Generation != want {
+					t.Fatalf("P2 step %d gave the status the generation %q, want %q", step, status.Generation, want)
+				}
+			}
+		})
+	}
+}
+
 func supervisorSnapshotInventory(t *testing.T, root string) map[string]string {
 	t.Helper()
 	files := make(map[string]string)
