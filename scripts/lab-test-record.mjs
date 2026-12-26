@@ -17,13 +17,16 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-export const repository = 'witwave-ai/witself';
-export const predicateType = 'https://in-toto.io/attestation/test-result/v0.1';
+const repository = 'witwave-ai/witself';
+const predicateType = 'https://in-toto.io/attestation/test-result/v0.1';
 
+// The first two steps. Without them a run says nothing about the release.
+const cleanStart = 'starts clean';
+const installation = 'install with the public command';
 // The steps of the lab's install test in the order they run. The second value names the only system that has the step.
 const stepList = [
-  ['starts clean'],
-  ['install with the public command'],
+  [cleanStart],
+  [installation],
   ['a new terminal finds the right version', 'linux'],
   ['a new window finds the right version', 'windows'],
   ['the short name ws works'],
@@ -64,14 +67,13 @@ const families = {
   windows: {program: 'witself.exe', installer: 'install.ps1', script: 'customer-windows.ps1', processors: ['amd64'], archive: 'zip'},
 };
 
-// The systems of the lab. The number inside an Ubuntu version is its build. Mac has no lab machine and no steps yet.
-const ubuntu = version => ({
-  family: 'linux', id: 'ubuntu', version, kernel: /^\d{1,2}\.\d{1,2}\.\d{1,2}-\d{1,4}-generic$/, kind: 'new virtual machine, thrown away afterwards',
-});
+// The systems of the lab, with what belongs together: an Ubuntu and its kernel, a Windows version and the first part of
+// its build. The number inside an Ubuntu version is its build. Mac has no lab machine and no steps yet.
+const ubuntu = (version, kernel) => ({family: 'linux', id: 'ubuntu', version, kernel, kind: 'new virtual machine, thrown away afterwards'});
 const systems = {
-  'Ubuntu 24.04': ubuntu(/^(24\.04(?:\.\d{1,2})?) LTS$/),
-  'Ubuntu 26.04': ubuntu(/^(26\.04(?:\.\d{1,2})?) LTS$/),
-  'Windows 11 Pro': {family: 'windows', id: 'windows', version: /^\d\dH[12]$/, build: /^\d{5}\.\d{1,5}$/, kind: 'laptop'},
+  'Ubuntu 24.04': ubuntu(/^(24\.04(?:\.\d{1,2})?) LTS$/, /^6\.8\.0-\d{1,4}-generic$/),
+  'Ubuntu 26.04': ubuntu(/^(26\.04(?:\.\d{1,2})?) LTS$/, /^7\.0\.0-\d{1,4}-generic$/),
+  'Windows 11 Pro': {family: 'windows', id: 'windows', builds: {'26H2': /^26300\.\d{1,5}$/}, kind: 'laptop'},
 };
 
 // What a record says about the run, in this order, each with exactly these fields.
@@ -226,10 +228,14 @@ export function checkRecord(record, version, now) {
   exact(about, familyName === 'linux' ? ['os', 'version', 'build', 'kernel', 'arch', 'kind', 'image_sha256'] : ['os', 'version', 'build', 'arch', 'kind'], inAbout);
   const system = systems[listed(about.os, Object.keys(systems), `${inAbout}.os`)];
   equal(system.family, familyName, `${inAbout}.os`, 'a system for that download');
-  const [, build] = matching(about.version, system.version, `${inAbout}.version`, 'a version of that system');
-  if (system.build) matching(about.build, system.build, `${inAbout}.build`, 'a build of that system');
-  else equal(about.build, build, `${inAbout}.build`, 'the build of that version');
-  if (system.kernel) matching(about.kernel, system.kernel, `${inAbout}.kernel`, 'a kernel of that system');
+  if (familyName === 'windows') {
+    if (typeof about.version !== 'string' || !Object.hasOwn(system.builds, about.version)) fail(`${inAbout}.version is not a version of that system`);
+    matching(about.build, system.builds[about.version], `${inAbout}.build`, 'a build of that version');
+  } else {
+    const [, build] = matching(about.version, system.version, `${inAbout}.version`, 'a version of that system');
+    equal(about.build, build, `${inAbout}.build`, 'the build of that version');
+    matching(about.kernel, system.kernel, `${inAbout}.kernel`, 'a kernel of that system');
+  }
   equal(about.arch, processor, `${inAbout}.arch`, 'the processor of that download');
   equal(about.kind, system.kind, `${inAbout}.kind`, 'the kind of machine the lab has for that system');
   if (familyName === 'linux') hash(about.image_sha256, 64, `${inAbout}.image_sha256`, 'a SHA-256');
@@ -258,12 +264,19 @@ export function checkRecord(record, version, now) {
   inOrder(predicate.warnedTests, notesOf(familyName), 'predicate.warnedTests');
   equal(predicate.result, failed.length === 0 ? 'PASSED' : 'FAILED', 'predicate.result', 'the result of its steps');
   if (passed.some(step => failed.includes(step))) fail('predicate.failedTests has a step that also passed');
-  // A step in neither list did not run. That is so only in a run that was cut off: one gap, and the end was not reached.
+  // A step in neither list did not run to its end: the test says something about a step only after it. That is so only in
+  // a run that hung or was cut off: one gap, and the end was not reached.
   const missing = steps.filter(step => !passed.includes(step) && !failed.includes(step));
   if (missing.length > 0) {
     if (failed.at(-1) !== steps.at(-1)) fail('predicate.passedTests lacks a step and predicate.failedTests does not name it');
     const first = steps.indexOf(missing[0]);
     if (missing.some((step, index) => step !== steps[first + index])) fail('predicate.passedTests lacks steps in more than one place');
+  }
+  // Trouble of the lab itself is no result of the release: a machine that was not clean, or was lost before the end of the
+  // installation. An installer that hangs looks the same, so it gives no signed record either.
+  if (!passed.includes(cleanStart)) fail(`predicate.passedTests lacks "${cleanStart}", so the run says nothing about the release`);
+  if (!passed.includes(installation) && !failed.includes(installation)) {
+    fail(`predicate has no result of "${installation}", so the run did not reach the product`);
   }
   return {version: tested, older, archive, program, predicate, started};
 }

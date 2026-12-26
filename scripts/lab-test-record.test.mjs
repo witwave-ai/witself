@@ -1,18 +1,35 @@
 import assert from 'node:assert/strict';
-import {execFileSync, spawnSync} from 'node:child_process';
+import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {checkFiles, checkRecord, notesOf, predicateType, prepare, privateShapes, programInside, repository, stepsOf} from './lab-test-record.mjs';
+import {checkFiles, checkRecord, notesOf, prepare, privateShapes, programInside, stepsOf} from './lab-test-record.mjs';
 
 const script = fileURLToPath(new URL('./lab-test-record.mjs', import.meta.url));
 const version = '1.2.3';
 const now = Date.parse('2026-12-22T03:00:00Z');
 const sum = data => createHash('sha256').update(data).digest('hex');
 const commit = createHash('sha1').update('commit').digest('hex');
+// Written out here and not taken from the script or the workflow, so that a change there is seen.
+const repository = 'witwave-ai/witself';
+const predicateType = 'https://in-toto.io/attestation/test-result/v0.1';
+const signingAction = 'actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6';
+
+// Everything this file makes lies in one folder below $TMPDIR. Every program it starts goes through child(): it is stopped
+// after a minute, and it gets no input it could wait for. (tar and unzip, which the script itself starts, get names of files.)
+const own = mkdtempSync(join(tmpdir(), 'lab-test-record-test-'));
+process.env.TMPDIR = own; // for the functions that are called here directly
+process.on('exit', () => rmSync(own, {recursive: true, force: true}));
+const child = (program, args, options = {}, timeout = 60_000) =>
+  spawnSync(program, args, {encoding: 'utf8', ...options, input: undefined, stdio: ['ignore', 'pipe', 'pipe'], timeout, killSignal: 'SIGKILL'});
+function run(program, args, options) {
+  const {error, status, stdout, stderr} = child(program, args, options);
+  assert.deepEqual([error, status], [undefined, 0], `${program} ends well: ${stderr}`);
+  return stdout;
+}
 
 const steps = {
   linux: ['starts clean', 'install with the public command', 'a new terminal finds the right version', 'the short name ws works', 'help works',
@@ -99,7 +116,8 @@ for (const [name, change] of [
   ['a run that was cut off', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 5); p.failedTests = ['reached the end']; }],
   ['a run that was cut off after a failure', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 5); p.failedTests = ['lists the AI tools', 'reached the end']; }],
   ['a run that stopped in the middle and still cleaned up', (_, p) => { p.result = 'FAILED'; p.passedTests = [...steps.linux.slice(0, 5), 'after removing it, it is gone']; p.failedTests = ['reached the end']; }],
-  ['a run that never began', (_, p) => { p.result = 'FAILED'; p.passedTests = []; p.failedTests = ['starts clean', 'reached the end']; p.warnedTests = []; }],
+  ['a run whose installation failed', (_, p) => { p.result = 'FAILED'; p.passedTests = ['starts clean']; p.failedTests = ['install with the public command', 'reached the end']; p.warnedTests = []; }],
+  ['a run that was cut off right after the installation', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 2); p.failedTests = ['reached the end']; p.warnedTests = []; }],
   ['a version updated from an older line', (_, _p, c) => { c[3].uri = `https://github.com/${repository}/releases/tag/v0.99.100`; }],
   ['a clock that is a little ahead', (_, _p, c) => { c[4].annotations.finished = '2026-12-22T03:05:00Z'; }],
 ]) test(`accepted: ${name}`, () => { assert.deepEqual(checkRecord(record('linux', change), version, now).predicate, statement('linux', change).predicate); });
@@ -136,6 +154,11 @@ for (const [name, message, change, family = 'linux'] of [
   ['no steps', 'predicate.passedTests lacks a step and predicate.failedTests does not name it', (_, p) => { p.passedTests = []; }],
   ['a failed run that does not name a missing step', 'predicate.passedTests lacks a step and predicate.failedTests does not name it', (_, p) => { p.result = 'FAILED'; p.failedTests = p.passedTests.splice(4, 1); p.passedTests.splice(4, 1); }],
   ['a failed run with two gaps', 'predicate.passedTests lacks steps in more than one place', (_, p) => { p.result = 'FAILED'; p.failedTests = [p.passedTests.pop()]; p.passedTests.splice(9, 1); p.passedTests.splice(4, 1); }],
+  ['a machine that was not clean', 'predicate.passedTests lacks "starts clean", so the run says nothing about the release', (_, p) => { p.result = 'FAILED'; p.passedTests = []; p.failedTests = ['starts clean', 'reached the end']; p.warnedTests = []; }],
+  ['a machine that was not clean, though the test went on', 'predicate.passedTests lacks "starts clean", so the run says nothing about the release', (_, p) => { p.result = 'FAILED'; p.failedTests = [p.passedTests.shift()]; }],
+  ['a machine that was lost before the first step', 'predicate.passedTests lacks "starts clean", so the run says nothing about the release', (_, p) => { p.result = 'FAILED'; p.passedTests = []; p.failedTests = ['reached the end']; p.warnedTests = []; }],
+  ['a machine that was lost before the installation', 'predicate has no result of "install with the public command", so the run did not reach the product', (_, p) => { p.result = 'FAILED'; p.passedTests = ['starts clean']; p.failedTests = ['reached the end']; p.warnedTests = []; }],
+  ['a run that skipped the installation and still cleaned up', 'predicate has no result of "install with the public command", so the run did not reach the product', (_, p) => { p.result = 'FAILED'; p.passedTests = ['starts clean', 'after removing it, it is gone']; p.failedTests = ['reached the end']; }, 'windows'],
   ['a step on both sides', 'predicate.failedTests has a step that also passed', (_, p) => { p.result = 'FAILED'; p.failedTests = ['help works']; }],
   ['a step twice', 'predicate.passedTests[5] is repeated or out of order', (_, p) => { p.passedTests.splice(5, 0, 'help works'); }],
   ['steps in another order', 'predicate.passedTests[1] is repeated or out of order', (_, p) => { p.passedTests.reverse(); }],
@@ -165,7 +188,13 @@ for (const [name, message, change, family = 'linux'] of [
   ['the other Ubuntu with this version', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { c[0].annotations.os = 'Ubuntu 26.04'; }],
   ['a Windows version nobody knows', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { c[0].annotations.version = '26H3'; }, 'windows'],
   ['a build that is not the one of the version', `${part(0)}.annotations.build is not the build of that version`, (_, _p, c) => { c[0].annotations.build = '24.04.4'; }],
-  ['a Windows build with a name', `${part(0)}.annotations.build is not a build of that system`, (_, _p, c) => { c[0].annotations.build = '26300.10251-lab'; }, 'windows'],
+  ['a Windows version without a line in the table', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { c[0].annotations.version = '23H2'; }, 'windows'],
+  ['a name every object has as a Windows version', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { c[0].annotations.version = 'constructor'; }, 'windows'],
+  ['a Windows build of another version', `${part(0)}.annotations.build is not a build of that version`, (_, _p, c) => { c[0].annotations.build = '22631.10251'; c[0].uri = 'pkg:generic/windows@22631.10251?arch=amd64'; }, 'windows'],
+  ['a Windows build that nobody made', `${part(0)}.annotations.build is not a build of that version`, (_, _p, c) => { c[0].annotations.build = '00000.1'; c[0].uri = 'pkg:generic/windows@00000.1?arch=amd64'; }, 'windows'],
+  ['a Windows build with a name', `${part(0)}.annotations.build is not a build of that version`, (_, _p, c) => { c[0].annotations.build = '26300.10251-lab'; }, 'windows'],
+  ['the kernel of the other Ubuntu', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { c[0].annotations.kernel = '7.0.0-48-generic'; }],
+  ['the other Ubuntu with this kernel', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { Object.assign(c[0].annotations, {os: 'Ubuntu 26.04', version: '26.04.1 LTS', build: '26.04.1'}); c[0].uri = 'pkg:generic/ubuntu@26.04.1?arch=amd64'; }],
   ['a kernel with a name', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { c[0].annotations.kernel = '6.8.0-155-generic-lab'; }],
   ['a platform of another processor', `${part(0)}.annotations.arch is not the processor of that download`, (_, _p, c) => { c[0].annotations.arch = 'arm64'; }],
   ['a Linux record from a laptop', `${part(0)}.annotations.kind is not the kind of machine the lab has for that system`, (_, _p, c) => { c[0].annotations.kind = 'laptop'; }],
@@ -182,6 +211,7 @@ for (const [name, message, change, family = 'linux'] of [
   ['a test that was changed', `${part(2)}.annotations.changedSinceCommit is not false`, (_, _p, c) => { c[2].annotations.changedSinceCommit = true; }],
   ['a test that may have been changed', `${part(2)}.annotations.changedSinceCommit is not false`, (_, _p, c) => { c[2].annotations.changedSinceCommit = 'false'; }],
   ['an update from elsewhere', `${part(3)}.uri is not the page of a release`, (_, _p, c) => { c[3].uri = 'https://example.test/releases/tag/v1.2.2'; }],
+  ['an update from an address that only looks the same', `${part(3)}.uri is not the page of a release`, (_, _p, c) => { c[3].uri = `https://githubXcom/${repository}/releases/tag/v1.2.2`; }],
   ['an update from no version', `${part(3)}.uri is not the page of a release`, (_, _p, c) => { c[3].uri += '-rc1'; }],
   ['an update from itself', `${part(3)}.uri is not lower than the tested version`, (_, _p, c) => { c[3].uri = `https://github.com/${repository}/releases/tag/v${version}`; }],
   ['an update from a newer version', `${part(3)}.uri is not lower than the tested version`, (_, _p, c) => { c[3].uri = `https://github.com/${repository}/releases/tag/v1.10.0`; }],
@@ -271,9 +301,9 @@ test('refused in any field, before anything else is looked at: text that may be 
   const samples = {
     'IPv4 address': ['192.168.4.1', 'seen at 100.101.102.103', '203.0.113.77:22'],
     'IPv6 or hardware address': ['[fd12::1]:22', '2601:281:c000:1:2:3:4:5', '00:1a:2B:3c:4d:5e', '00-1a-2b-3c-4d-5e'],
-    'name in a local network': ['printer.local', 'nas.lan'],
+    'name in a local network': ['printer.local', 'nas.lan', 'server.home', 'db.internal'],
     'e-mail address or sign-in in an address': ['mail to someone@example.com', 'postgres://someone:word@db/x'],
-    'folder of a user or a machine': ['C:\\Program', 'C:\\Users\\someone', '\\\\server\\share', '/home/someone', '/Users/someone', '/root', '/private/var/folders', '/srv/lab', '~someone'],
+    'folder of a user or a machine': ['C:\\Program', 'C:\\Users\\someone', '\\\\server\\share', '/home/someone', '/Users/someone', '/root', '/private/etc', '/srv/lab', '/var/lib', '/tmp/x', '~someone'],
     'Witself token': [`witself_agt_${'Ab-Cd_Ef'.repeat(4)}`, `witself_opr_a-${'b'.repeat(10)}`],
     'Witself id': [`acc_${'ab2c'.repeat(4)}`],
     'key of another service': [`gh${'p_'}${'a1B2'.repeat(9)}`, `github${'_pat_'}x`, `AK${'IA'}${'Z9'.repeat(8)}`, `sk${'-'}ant-${'a1'.repeat(8)}`, `ey${'J'}${'hbGci'.repeat(3)}`, `-----BEG${'IN'} X`],
@@ -294,15 +324,22 @@ test('refused in any field, before anything else is looked at: text that may be 
 
 const released = {'1.2.3': '2026-12-22T02:00:00Z', '1.2.2': '2026-12-18T18:18:05Z'};
 
-function scratch(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'lab-test-record-test-'));
-  t.after(() => rmSync(directory, {recursive: true, force: true}));
-  return directory;
-}
+const scratch = () => mkdtempSync(join(own, 'scratch-'));
+
+// What a step writes into one of these files, the runner shows on the public page of the run or gives to the next step.
+const published = ['GITHUB_STEP_SUMMARY', 'GITHUB_OUTPUT', 'GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_STATE'];
 
 function command(args, env = {}) {
-  const {status, stdout, stderr} = spawnSync(process.execPath, args, {encoding: 'utf8', env: {PATH: '', ...env}});
+  const directory = scratch();
+  const TMPDIR = join(directory, 'tmp');
+  mkdirSync(TMPDIR);
+  const files = Object.fromEntries(published.map(name => [name, join(directory, name)]));
+  for (const path of Object.values(files)) writeFileSync(path, '');
+  const {error, status, stdout, stderr} = child(process.execPath, args, {env: {PATH: '', TMPDIR, ...files, ...env}});
+  assert.equal(error, undefined, 'the command ends in time');
   assert.ok(!`${stdout}${stderr}`.includes('zebra'), 'no output ever repeats a refused text');
+  for (const [name, path] of Object.entries(files)) assert.equal(readFileSync(path, 'utf8'), '', `nothing is written to ${name}`);
+  assert.deepEqual(readdirSync(TMPDIR), [], 'nothing is left in the temporary folder');
   return [status, stdout, stderr];
 }
 
@@ -310,8 +347,8 @@ function pack(directory, family, content = 'the released program') {
   const name = machines[family].program;
   writeFileSync(join(directory, name), content);
   const path = join(directory, machines[family].archive);
-  if (family === 'windows') execFileSync('zip', ['-q', '-j', path, join(directory, name)]);
-  else execFileSync('tar', ['-czf', path, '-C', directory, name]);
+  if (family === 'windows') run('zip', ['-q', '-j', path, join(directory, name)]);
+  else run('tar', ['-czf', path, '-C', directory, name]);
   return {path, digests: {archive: sum(readFileSync(path)), program: sum(content)}};
 }
 
@@ -328,8 +365,8 @@ const questions = family => [
 const subjects = (family, digests) => `${digests.archive}  ${machines[family].archive}\n${digests.program}  ${machines[family].program}\n`;
 
 for (const family of ['linux', 'windows']) {
-  test(`the command proves a ${family} download, then writes exactly the two files to sign`, t => {
-    const directory = scratch(t);
+  test(`the command proves a ${family} download, then writes exactly the two files to sign`, () => {
+    const directory = scratch();
     const {path, digests} = pack(directory, family);
     const bin = join(directory, 'bin');
     mkdirSync(bin);
@@ -351,6 +388,7 @@ for (const family of ['linux', 'windows']) {
     assert.deepEqual(start(), [0, `lab test record: ${machines[family].archive} PASSED, ready to sign\n`, '']);
     const asked = readFileSync(join(directory, 'asked'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const folder = asked[3].at(-1);
+    assert.ok(folder.startsWith(own), 'the archive is downloaded into the scratch folder of this test');
     assert.deepEqual(asked.map(args => args.map(arg => arg.replace(folder, 'DIRECTORY'))), questions(family));
     assert.ok(!existsSync(folder), 'the downloaded archive is removed again');
     assert.deepEqual(readdirSync(output).sort(), ['predicate.json', 'subjects.txt']);
@@ -360,8 +398,8 @@ for (const family of ['linux', 'windows']) {
     assert.deepEqual(start(), [1, '', 'lab test record refused: unexpected EEXIST\n']);
   });
 
-  test(`a ${family} record that the release does not bear out writes nothing`, t => {
-    const directory = scratch(t);
+  test(`a ${family} record that the release does not bear out writes nothing`, () => {
+    const directory = scratch();
     const {path, digests} = pack(directory, family);
     const failedRun = (_, p) => { p.result = 'FAILED'; p.failedTests = [p.passedTests.pop()]; };
     // Each case changes the answer to one question (undefined: the question fails), the clock or the record.
@@ -383,7 +421,7 @@ for (const family of ['linux', 'windows']) {
       };
       let message;
       try { prepare({version, record: record(family, change, sums), output, now, gh}); } catch (error) { message = error.message; }
-      assert.ok(folder === undefined || !existsSync(folder), 'the downloaded archive is removed again');
+      assert.ok(folder === undefined || (folder.startsWith(own) && !existsSync(folder)), 'the archive is downloaded into the scratch folder of this test and removed again');
       assert.equal(existsSync(output), message === undefined, 'files exist only after every check has passed');
       return [message, asked.length, output];
     };
@@ -412,8 +450,8 @@ for (const family of ['linux', 'windows']) {
     ]) assert.deepEqual(attempt(options).slice(0, 2), [message, questionsAsked], name);
   });
 
-  test(`a ${family} archive holds the program once, at the top`, t => {
-    const directory = scratch(t);
+  test(`a ${family} archive holds the program once, at the top`, () => {
+    const directory = scratch();
     const {path, digests} = pack(directory, family);
     const {program: name, archive} = machines[family];
     assert.equal(programInside(path, name).toString(), 'the released program');
@@ -424,8 +462,8 @@ for (const family of ['linux', 'windows']) {
     writeFileSync(join(directory, 'other'), 'other');
     for (const [label, ...members] of [['without', 'other'], ['deeper', `folder/${name}`], ['twice', name, `folder/${name}`]]) {
       const bad = join(directory, `${label}-${archive}`);
-      if (family === 'windows') execFileSync('zip', ['-q', bad, ...members], {cwd: directory});
-      else execFileSync('tar', ['-czf', bad, ...members], {cwd: directory});
+      if (family === 'windows') run('zip', ['-q', bad, ...members], {cwd: directory});
+      else run('tar', ['-czf', bad, ...members], {cwd: directory});
       assert.throws(() => programInside(bad, name), {message: 'the archive does not hold the program once'}, label);
     }
   });
@@ -433,8 +471,8 @@ for (const family of ['linux', 'windows']) {
 
 // ---- The command itself.
 
-test('the check-only mode asks nobody, writes nothing and says why it refuses', t => {
-  const directory = scratch(t);
+test('the check-only mode asks nobody, writes nothing and says why it refuses', () => {
+  const directory = scratch();
   const file = join(directory, 'record.json');
   const check = (text, ...more) => { writeFileSync(file, text); return command([script, '--check', file, ...more]); };
   assert.deepEqual(check(record()), [0, `lab test record: ${machines.linux.archive} PASSED, passed every check that needs no network\n`, '']);
@@ -451,8 +489,8 @@ test('the check-only mode asks nobody, writes nothing and says why it refuses', 
   assert.deepEqual(readdirSync(directory), ['record.json']);
 });
 
-test('the workflow mode refuses before it asks GitHub anything, and never repeats the event', t => {
-  const directory = scratch(t);
+test('the workflow mode refuses before it asks GitHub anything, and never repeats the event', () => {
+  const directory = scratch();
   const event = join(directory, 'event.json');
   const start = text => { writeFileSync(event, text); return command([script, join(directory, 'output')], {GITHUB_EVENT_PATH: event}); };
   const refused = message => [1, '', `lab test record refused: ${message}\n`];
@@ -464,14 +502,16 @@ test('the workflow mode refuses before it asks GitHub anything, and never repeat
   assert.deepEqual(start(JSON.stringify({inputs: {version: 'zebra', record: 'zebra'}})), refused('the version is not a released version'));
   assert.deepEqual(start(JSON.stringify({inputs: {version, record: '{"zebra":1}'}})), refused('the record has no _type'));
   assert.deepEqual(start(JSON.stringify({inputs: {version: '1.2.4', record: record()}})), refused('subject[0].name is not a download of the version to sign for'));
+  // The clock is the real one, also when it is about signing.
+  assert.deepEqual(start(JSON.stringify({inputs: {version, record: record('linux', (_, _p, c) => { c[4].annotations.finished = '2999-01-01T00:00:00Z'; })}})), refused(`${part(4)}.annotations.finished is in the future`));
   // No program called gh can be found here: the first question fails, and no file is written.
   const [status, stdout, stderr] = start(JSON.stringify({inputs: {version, record: record()}}));
   assert.deepEqual([status, stdout, stderr], refused('the tested version has no public release'));
   assert.deepEqual(readdirSync(directory), ['event.json']);
 });
 
-test('the command works through a link to its folder', t => {
-  const directory = scratch(t);
+test('the command works through a link to its folder', () => {
+  const directory = scratch();
   symlinkSync(dirname(script), join(directory, 'link'));
   writeFileSync(join(directory, 'record.json'), '{}');
   assert.deepEqual(command([join(directory, 'link', 'lab-test-record.mjs'), '--check', join(directory, 'record.json')]), [1, '', 'lab test record refused: the record has no _type\n']);
@@ -482,9 +522,18 @@ test('the command works through a link to its folder', t => {
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 const workflowText = read('.github/workflows/lab-test-record.yml');
 // Ruby reads YAML here as in the other workflow checks of this repository. YAML 1.1 takes the name `on` for true.
-const parse = texts => JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', `
-  puts JSON.generate(JSON.parse(STDIN.read).map { |text| data = YAML.safe_load(text, aliases: false); data['on'] = data.delete(true); data })
-`], {encoding: 'utf8', input: JSON.stringify(texts)}));
+// It gets the names of files: with the texts on its standard input it once waited without end.
+function parse(texts) {
+  const directory = scratch();
+  const paths = texts.map((text, index) => {
+    const path = join(directory, `${index}.yml`);
+    writeFileSync(path, text);
+    return path;
+  });
+  return JSON.parse(run('ruby', ['-rjson', '-ryaml', '-e', `
+    puts JSON.generate(ARGV.map { |path| data = YAML.safe_load(File.read(path, encoding: 'UTF-8'), aliases: false); data['on'] = data.delete(true); data })
+  `, ...paths]));
+}
 
 const exactMain = {name: 'Require the exact main branch', run: 'test "$GITHUB_REF" = refs/heads/main'};
 const files = '${{ runner.temp }}/lab-test-record';
@@ -520,8 +569,9 @@ function assertWorkflow(text, workflow) {
   const uses = text.split('\n').filter(line => /^\s*(?:-\s+)?uses:/.test(line)).map(line => line.replace(/^\s*(?:-\s+)?uses:\s*/, ''));
   same(uses.length, steps.filter(step => step.uses).length, 'every action is on a line of its own');
   for (const use of uses) assert.match(use, /^actions\/[a-z-]+@[0-9a-f]{40} # v\d+(?:\.\d+\.\d+)?$/, 'every action is pinned by commit, with its version');
+  same(steps.map(step => step.uses).filter(name => name?.startsWith('actions/attest@')), [signingAction], 'the action that signs has the commit that was reviewed');
   const ci = read('.github/workflows/ci.yml');
-  for (const step of steps.filter(({uses: name}) => name && !name.startsWith('actions/attest@'))) assert.ok(ci.includes(`uses: ${step.uses} `), `${step.uses.split('@')[0]} has the commit CI uses`);
+  for (const step of steps.filter(({uses: name}) => name && name !== signingAction)) assert.ok(ci.includes(`uses: ${step.uses} `), `${step.uses.split('@')[0]} has the commit CI uses`);
   same(steps.filter(step => step.env).map(step => [step.name, step.env]), [['Check the record against the release', {GH_TOKEN: '${{ github.token }}'}]], 'only the check against the release gets the token');
 
   const action = step => ({...step, uses: step.uses?.split('@')[0]});
@@ -550,12 +600,14 @@ test('the workflow test turns red for each of these changes, for its own reason'
   const release = '      - name: Check the record against the release\n        env:\n';
   const main = '      - name: Require the exact main branch\n        run: test "$GITHUB_REF" = refs/heads/main\n';
   const ifMain = "    if: github.ref == 'refs/heads/main'\n";
+  const ofSign = '    needs: check\n';
   const selfTest = '        run: node --test scripts/lab-test-record.test.mjs\n';
   const command = '        run: node scripts/lab-test-record.mjs "$RUNNER_TEMP/lab-test-record"\n';
   const rows = [
     ['a tag instead of a commit', /actions\/attest@[0-9a-f]{40} # v4\.2\.2/, 'actions/attest@v4', 'every action is pinned by commit, with its version'],
     ['a branch instead of a commit', /actions\/checkout@[0-9a-f]{40} # v7\.0\.1/, 'actions/checkout@main', 'every action is pinned by commit, with its version'],
     ['another commit of a shared action', /setup-node@949feb24/, 'setup-node@949feb25', 'actions/setup-node has the commit CI uses'],
+    ['another commit of the action that signs', /attest@1e69f48a/, 'attest@1e69f48b', 'the action that signs has the commit that was reviewed'],
     ['more rights for the check', '      contents: read\n', '      contents: write\n', 'the job that reads the record may only read'],
     ['the right to sign for the check', '      contents: read\n', '      contents: read\n      id-token: write\n', 'the job that reads the record may only read'],
     ['the right to store signatures for the check', '      contents: read\n', '      contents: read\n      attestations: write\n', 'the job that reads the record may only read'],
@@ -564,8 +616,8 @@ test('the workflow test turns red for each of these changes, for its own reason'
     ['all rights for every job', 'permissions: {}\n', 'permissions: write-all\n', 'no right is given to every job'],
     ['a check that may fail', command, `${command}        continue-on-error: true\n`, 'no failure is ignored'],
     ['a check job that may fail', '  check:\n', '  check:\n    continue-on-error: true\n', 'no failure is ignored'],
-    ['a signing after a failed check', `    needs: check\n${ifMain}`, "    needs: check\n    if: always() && github.ref == 'refs/heads/main'\n", 'no failure is ignored'],
-    ['a signing beside the check', '    needs: check\n', '', 'nothing is signed before the check has passed'],
+    ['a signing after a failed check', `${ofSign}${ifMain}`, `${ofSign}${ifMain.replace('if: ', 'if: always() && ')}`, 'no failure is ignored'],
+    ['a signing beside the check', ofSign, '', 'nothing is signed before the check has passed'],
     ['the record in env', release, `${release}          LAB_RECORD: \${{ inputs.record }}\n`, 'no expression can hold an input'],
     ['the record in the env of every job', 'jobs:\n', 'env:\n  LAB_RECORD: ${{ github.event.inputs.record }}\njobs:\n', 'no expression can hold an input'],
     ['the record in the title of the run', 'name: lab-test-record\n\n', 'name: lab-test-record\nrun-name: ${{ inputs.record }}\n\n', 'no expression can hold an input'],
@@ -614,12 +666,21 @@ test('pull requests and main run this test in CI', () => {
   assert.deepEqual([found[0][1].run, found[0][1].if, found[0][1]['continue-on-error']], ['node --test scripts/lab-test-record.test.mjs', undefined, undefined]);
 });
 
+test('no program this test starts can wait without end', () => {
+  const text = read('scripts/lab-test-record.test.mjs');
+  assert.deepEqual(text.match(/^import .*child_process.*$/gm), ["import {spawnSync} from 'node:child_process';"], 'nothing else can start a program');
+  const [before, after, ...more] = text.split('spawnSync' + '(');
+  assert.deepEqual([more, before.endsWith('timeout = 60_000) =>\n  ')], [[], true], 'one place starts it, and its limit is a minute');
+  assert.match(after, /^program, args, \{encoding: 'utf8', \.\.\.options, input: undefined, stdio: \['ignore', 'pipe', 'pipe'\], timeout, killSignal: 'SIGKILL'\}\);\n/, 'nobody can take the limit away or give it an input');
+  assert.equal(child(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {}, 200).error?.code, 'ETIMEDOUT', 'one that never ends is stopped');
+});
+
 // ---- Asks GitHub, reads only: WITSELF_LAB_RECORD_NETWORK=1 with a signed-in gh.
 
 test('the real release 0.0.346 passes, and its signatures can be read without a right', {
   skip: process.env.WITSELF_LAB_RECORD_NETWORK === '1' ? false : 'NOT RUN: reads the network, set WITSELF_LAB_RECORD_NETWORK=1',
-}, async t => {
-  const directory = scratch(t);
+}, async () => {
+  const directory = scratch();
   for (const [family, name, digests] of [
     ['linux', 'witself_0.0.346_linux_amd64.tar.gz', {archive: 'e09ce7d4d2639414924be270e10a4f73aa34e04393c7f799e3c827d87b4d22d1', program: '0e49689cd0d6cfb4b7a8f8784db022c5a55eb0b8dfc0b4635c72d8c1ca308296'}],
     ['windows', 'witself_0.0.346_windows_amd64.zip', {archive: '6f0cfb5e297d070c807b674dc73c532c25ade46e086b9c368156a22018828843', program: '49cb010cf4b81c27f7ce696da02fc2fe7ca739a5e86fee17b65f7af819abaf94'}],
