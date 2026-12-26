@@ -24,6 +24,13 @@ func removeStage(t *testing.T, root string) localcell.ServicePayload {
 
 func removeStageHost(t *testing.T, root string, image []byte) localcell.ServicePayload {
 	t.Helper()
+	return removeStageImages(t, root, map[string][]byte{"service_host/witself-service-host": image})
+}
+
+// removeStageImages stages and activates one generation. A member without an
+// image of its own holds the fixture's bytes.
+func removeStageImages(t *testing.T, root string, images map[string][]byte) localcell.ServicePayload {
+	t.Helper()
 	raw, err := os.ReadFile("../trust/testdata/vectors/positive-built-dist.json")
 	removeMust(t, err)
 	set, err := trust.ParseComponentSet(raw)
@@ -50,9 +57,9 @@ func removeStageHost(t *testing.T, root string, image []byte) localcell.ServiceP
 			header.SetMode(0755)
 			writer, err := archive.CreateHeader(header)
 			removeMust(t, err)
-			body := []byte("fixture")
-			if component.Role == "service_host" {
-				body = image
+			body, ok := images[member]
+			if !ok {
+				body = []byte("fixture")
 			}
 			_, err = writer.Write(body)
 			removeMust(t, err)

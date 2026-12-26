@@ -732,3 +732,54 @@ func TestRemoveBootIdentity(t *testing.T) {
 		})
 	}
 }
+
+// removeStopFixture is an installation whose activated generation has a pg_ctl
+// that ends the process of pg/postmaster.pid. Its descriptor names that
+// generation, as an installation of today does, and its manager is reachable
+// and has no unit.
+func removeStopFixture(t *testing.T) (RemoveRequest, *removeManager, localcell.ServiceDescriptor) {
+	t.Helper()
+	r, manager := removeFixture(t)
+	removeServiceRecord(t, r.Root, "systemd-user")
+	cell, err := localcell.New(localcell.Config{Root: r.Root})
+	removeMust(t, err)
+	d, err := cell.ServiceDescriptor()
+	removeMust(t, err)
+	// The program's environment has no folder of the system in its PATH, so it
+	// uses nothing but the shell itself: pg_ctl stop -D ROOT/pg ...
+	d.Payload = removeStageImages(t, r.Root, map[string][]byte{
+		"postgresql/bin/pg_ctl": []byte("#!/bin/sh\nread -r pid < \"$3/postmaster.pid\" && kill \"$pid\"\n"),
+	})
+	removeJSON(t, r.Root, removeDescriptor, d)
+	return r, manager, d
+}
+
+// removeLivePostgres starts a process that both records of PostgreSQL name.
+func removeLivePostgres(t *testing.T, root string) int {
+	t.Helper()
+	pid := removeChild(t)
+	start, alive := removeChildIdentity(t, pid)
+	if !alive {
+		t.Fatal("child not started")
+	}
+	removeProcess(t, root, "postgres", pid, start)
+	removeProcess(t, root, "postmaster", pid, "")
+	return pid
+}
+
+func removeLives(t *testing.T, pid int) bool {
+	t.Helper()
+	_, alive := removeChildIdentity(t, pid)
+	return alive
+}
+
+// A removal that finds a live PostgreSQL without its host ends it with the
+// programs of the generation that the descriptor names.
+func TestRemoveStopsPostgres(t *testing.T) {
+	r, manager, _ := removeStopFixture(t)
+	pid := removeLivePostgres(t, r.Root)
+	removeGone(t, r, "account")
+	if removeLives(t, pid) || slices.Contains(manager.calls, "remove") {
+		t.Fatal("PostgreSQL survived the removal, or a unit was removed")
+	}
+}
