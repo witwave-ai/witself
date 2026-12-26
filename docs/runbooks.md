@@ -1335,7 +1335,13 @@ From inside each artifact directory, verify its ciphertext checksum with
 `sha256sum -c <backup-id>.sha256` (or `shasum -a 256 -c` on a host without
 `sha256sum`). Record the exact two backup IDs and SHA-256 values in the private
 rollout record. The script never writes to the source database and never leaves
-a plaintext dump; a `pending` manifest or any nonzero exit blocks the rollout.
+a plaintext dump file. It checks Docker capacity before dumping and restores
+into a local tmpfs by default. `--restore-storage volume` puts the restored
+plaintext database on Docker's disk until the named volume is removed. Use it
+only on a machine with full-disk encryption. Removal does not securely erase
+the data, and an interrupted run can leave the volume behind. Follow the
+[Docker volume cleanup procedure](backup-and-recovery.md#civo-postgresql-pre-migration-backup)
+if cleanup fails. A `pending` manifest or any nonzero exit blocks the rollout.
 Do not run a live restore as part of this procedure.
 
 `scripts/roll-cell.sh` enforces this gate before it delegates the release pin update
@@ -1343,8 +1349,11 @@ to the values generator.
 Pass each verified artifact directory with `--backup-evidence` (one per
 reviewed cell); the helper first runs `witself-admin backup-evidence verify
 --release "$RELEASE_VERSION" --max-age 24h` on those directories and aborts with
-the values file untouched on any nonzero exit, or when no verifier binary is executable
-(`WITSELF_ADMIN_BIN` overrides the binary resolved from `PATH`). For a release
+the values file untouched on any nonzero exit, or when no verifier binary is executable.
+`WITSELF_ADMIN_BIN` overrides the binary resolved from `PATH`. For volume-mode
+evidence, build it from a main checkout with volume-mode support, export its
+absolute path, and verify the evidence before starting the release chain.
+Start the chain only on PASS and use the same binary for both waves. For a release
 that cannot advance the database schema, attest that explicitly with
 `--no-schema-change` instead; the two options are mutually exclusive, and
 omitting both fails closed.

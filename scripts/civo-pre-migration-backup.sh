@@ -17,7 +17,8 @@ usage: civo-pre-migration-backup.sh \
   --output-dir DIRECTORY \
   --age-recipient-file FILE \
   --age-identity-file FILE \
-  --restore-image POSTGRES_IMAGE
+  --restore-image POSTGRES_IMAGE \
+  [--restore-storage tmpfs|volume]
 
 Supported serving cells:
   civo-sandbox-use1-backup
@@ -27,6 +28,9 @@ Supported serving cells:
 POSTGRES_IMAGE must already exist in the local Docker image store. The script
 runs its immutable image ID with --pull=never; it never pulls during a backup.
 It must match the source PostgreSQL major and include the pgvector extension.
+The default, tmpfs, keeps the restored plaintext database in Docker memory
+(which may be swapped). Volume mode writes it to Docker's disk until cleanup;
+use volume mode only on a machine with full-disk encryption.
 EOF
 }
 
@@ -79,6 +83,7 @@ OUTPUT_DIR=""
 AGE_RECIPIENT_FILE=""
 AGE_IDENTITY_FILE=""
 RESTORE_IMAGE=""
+RESTORE_STORAGE=tmpfs
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -90,6 +95,7 @@ while [ "$#" -gt 0 ]; do
     --age-recipient-file) [ "$#" -ge 2 ] || die "$1 requires a value"; AGE_RECIPIENT_FILE="$2"; shift 2 ;;
     --age-identity-file) [ "$#" -ge 2 ] || die "$1 requires a value"; AGE_IDENTITY_FILE="$2"; shift 2 ;;
     --restore-image) [ "$#" -ge 2 ] || die "$1 requires a value"; RESTORE_IMAGE="$2"; shift 2 ;;
+    --restore-storage) [ "$#" -ge 2 ] || die "$1 requires a value"; RESTORE_STORAGE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown or incomplete argument: $1" ;;
   esac
@@ -104,6 +110,10 @@ done
 [ -n "$AGE_IDENTITY_FILE" ] || { usage >&2; die "--age-identity-file is required"; }
 [ -n "$RESTORE_IMAGE" ] || { usage >&2; die "--restore-image is required"; }
 
+case "$RESTORE_STORAGE" in
+  tmpfs|volume) ;;
+  *) die "--restore-storage must be tmpfs or volume" ;;
+esac
 case "$CELL" in
   civo-sandbox-use1-backup|civo-sandbox-use1-serving|civo-prod-use1-serving) ;;
   *) die "unsupported source cell $CELL; this guard intentionally excludes drill and non-Civo cells" ;;
@@ -242,6 +252,61 @@ RESTORE_IMAGE_MAJOR="$(
 [ "$RESTORE_IMAGE_MAJOR" -eq "$SOURCE_MAJOR" ] ||
   die "restore image PostgreSQL major $RESTORE_IMAGE_MAJOR does not match source major $SOURCE_MAJOR"
 
+if [ "$RESTORE_IMAGE_MAJOR" -ge 18 ]; then
+  # PostgreSQL 18+ images use a major-versioned directory under this parent.
+  RESTORE_MOUNT_PATH=/var/lib/postgresql
+else
+  RESTORE_MOUNT_PATH=/var/lib/postgresql/data
+fi
+
+MIB=$((1024 * 1024))
+positive_decimal='^[1-9][0-9]{0,14}$'
+restore_space_needed() {
+  local size="$1"
+  local wal=$((2 * size + 64 * MIB))
+  local wal_cap=$((2048 * MIB))
+  if ((wal > wal_cap)); then
+    wal=$wal_cap
+  fi
+  # Source database, 12.5% growth allowance, capped WAL, and 52 MiB for
+  # initialization and filesystem overhead.
+  printf '%s\n' "$((size + size / 8 + wal + 52 * MIB))"
+}
+
+preflight_restore_space() {
+  local source_size need need_mib mem_total available_kib tmpfs_size
+  source_size="$(live_sql 'SELECT pg_database_size(current_database());')" ||
+    die "could not read pg_database_size from the source PostgreSQL"
+  [[ "$source_size" =~ $positive_decimal ]] || die "source pg_database_size is invalid"
+  need="$(restore_space_needed "$source_size")" || die "could not calculate required restore space"
+  need_mib=$(((need + MIB - 1) / MIB))
+
+  if [ "$RESTORE_STORAGE" = tmpfs ]; then
+    mem_total="$(docker info --format '{{.MemTotal}}')" || die "could not read Docker MemTotal"
+    [[ "$mem_total" =~ $positive_decimal ]] || die "Docker MemTotal is invalid"
+    if ((need + 512 * MIB > mem_total)); then
+      die "restore needs ${need_mib} MiB plus a 512 MiB server allowance; Docker MemTotal is $((mem_total / MIB)) MiB. Use --restore-storage volume."
+    fi
+    tmpfs_size=4g
+    if ((need > 4096 * MIB)); then
+      tmpfs_size="${need_mib}m"
+    fi
+    RESTORE_TMPFS="$RESTORE_MOUNT_PATH:rw,nosuid,nodev,noexec,size=$tmpfs_size"
+  else
+    available_kib="$(
+      docker run --rm --pull=never --network none --mount "type=volume,target=$RESTORE_MOUNT_PATH" \
+        "$RESTORE_IMAGE_ID" df -Pk "$RESTORE_MOUNT_PATH" |
+        awk 'NR == 2 { available = $4 } END { if (NR != 2) exit 1; print available }'
+    )" || die "could not read Docker volume free space (expected two df -Pk lines)"
+    [[ "$available_kib" = 0 || "$available_kib" =~ $positive_decimal ]] ||
+      die "Docker volume available KiB is invalid"
+    if ((need > available_kib * 1024)); then
+      die "restore needs ${need_mib} MiB; Docker volume has $((available_kib / 1024)) MiB available"
+    fi
+  fi
+}
+preflight_restore_space
+
 UTC_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 CREATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RANDOM_SUFFIX="$(openssl rand -hex 4)"
@@ -256,31 +321,87 @@ MANIFEST_PART="$MANIFEST_FILE.part"
 DUMP_LOG="$SESSION_DIR/pg_dump.stderr"
 VERIFY_CONTAINER=""
 VERIFY_CONTAINER_CREATED=false
+VERIFY_VOLUME=""
+VERIFY_VOLUME_CREATED=false
+
+prove_name_absent() {
+  local name="$1"
+  local names
+  shift
+  names="$("$@")" || return 1
+  if grep -Fxq -- "$name" <<<"$names"; then
+    return 1
+  else
+    [ "$?" -eq 1 ]
+  fi
+}
+
+inspect_volume_label() {
+  docker volume inspect --format '{{index .Labels "com.witwave.witself.backup-id"}}' "$VERIFY_VOLUME"
+}
+
+report_volume_cleanup_needed() {
+  if [ -n "$VERIFY_VOLUME" ]; then
+    printf 'error: Docker volume %s may hold a plaintext restore. Verify its backup-id label before removing it with: docker volume rm %s\n' \
+      "$VERIFY_VOLUME" "$VERIFY_VOLUME" >&2
+  fi
+}
 
 cleanup_verify_container() {
   if [ "$VERIFY_CONTAINER_CREATED" != true ]; then
     return 0
   fi
   local label
-  if ! docker inspect "$VERIFY_CONTAINER" >/dev/null 2>&1; then
-    VERIFY_CONTAINER_CREATED=false
-    return 0
+  if label="$(docker container inspect --format '{{index .Config.Labels "com.witwave.witself.backup-id"}}' "$VERIFY_CONTAINER" 2>/dev/null)"; then
+    if [ "$label" != "$BACKUP_ID" ]; then
+      printf 'error: refusing to remove unverified container %s\n' "$VERIFY_CONTAINER" >&2
+      return 1
+    fi
+    docker stop --time 10 "$VERIFY_CONTAINER" >/dev/null 2>&1 || true
+    docker rm --volumes "$VERIFY_CONTAINER" >/dev/null 2>&1 ||
+      docker rm --volumes --force "$VERIFY_CONTAINER" >/dev/null 2>&1 || return 1
   fi
-  label="$(docker inspect --format '{{index .Config.Labels "com.witwave.witself.backup-id"}}' "$VERIFY_CONTAINER" 2>/dev/null || true)"
-  if [ "$label" != "$BACKUP_ID" ]; then
-    printf 'error: refusing to remove unverified container %s\n' "$VERIFY_CONTAINER" >&2
+  if ! prove_name_absent "$VERIFY_CONTAINER" docker ps --all --format '{{.Names}}'; then
+    printf 'error: could not prove restore container %s is absent\n' "$VERIFY_CONTAINER" >&2
     return 1
   fi
-  docker stop --time 10 "$VERIFY_CONTAINER" >/dev/null 2>&1 || true
-  docker rm "$VERIFY_CONTAINER" >/dev/null 2>&1 ||
-    docker rm --force "$VERIFY_CONTAINER" >/dev/null 2>&1 || return 1
   VERIFY_CONTAINER_CREATED=false
+}
+
+cleanup_verify_volume() {
+  if [ "$VERIFY_VOLUME_CREATED" != true ]; then
+    return 0
+  fi
+  local label
+  if label="$(inspect_volume_label 2>/dev/null)"; then
+    if [ "$label" != "$BACKUP_ID" ]; then
+      printf 'error: refusing to remove unverified volume %s\n' "$VERIFY_VOLUME" >&2
+      return 1
+    fi
+    docker volume rm "$VERIFY_VOLUME" >/dev/null 2>&1 || return 1
+  fi
+  if ! prove_name_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
+    printf 'error: could not prove restore volume %s is absent\n' "$VERIFY_VOLUME" >&2
+    return 1
+  fi
+  VERIFY_VOLUME_CREATED=false
+}
+
+cleanup_verify_target() {
+  local failed=false
+  cleanup_verify_container || failed=true
+  cleanup_verify_volume || failed=true
+  if [ "$failed" = true ]; then
+    report_volume_cleanup_needed
+    return 1
+  fi
 }
 
 cleanup() {
   local status=$?
-  trap - EXIT INT TERM
-  if ! cleanup_verify_container; then
+  trap '' HUP INT TERM
+  trap - EXIT
+  if ! cleanup_verify_target && [ "$status" -eq 0 ]; then
     status=1
   fi
   rm -f "$ARTIFACT_PART" "$MANIFEST_PART"
@@ -290,7 +411,10 @@ cleanup() {
   fi
   exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 printf 'Creating encrypted backup %s from %s...\n' "$BACKUP_ID" "$CELL"
 if ! {
@@ -352,6 +476,7 @@ write_manifest() {
     --arg script_sha256 "$SCRIPT_SHA256" \
     --arg restore_image_ref "$RESTORE_IMAGE" \
     --arg restore_image_id "$RESTORE_IMAGE_ID" \
+    --arg plaintext_storage "container $RESTORE_STORAGE" \
     --arg verification_status "$verification_status" \
     --arg verified_at "$verified_at" \
     --argjson artifact_bytes "$ARTIFACT_BYTES" \
@@ -389,7 +514,7 @@ write_manifest() {
         status: $verification_status,
         verified_at: (if $verified_at == "" then null else $verified_at end),
         network: "none",
-        plaintext_storage: "container tmpfs",
+        plaintext_storage: $plaintext_storage,
         image_ref: $restore_image_ref,
         image_id: $restore_image_id,
         schema_version: $restored_schema_version,
@@ -417,30 +542,39 @@ write_manifest pending "" 0 0 0 0 0 0
 CURRENT_SHA256="$(sha256_file "$ARTIFACT")"
 [ "$CURRENT_SHA256" = "$CIPHERTEXT_SHA256" ] || die "artifact checksum changed before restore verification"
 
-CONTAINER_SUFFIX="$(printf '%s' "$BACKUP_ID" | openssl dgst -sha256 | awk '{print substr($NF,1,12)}')"
+CONTAINER_SUFFIX="$(printf '%s' "$BACKUP_ID" | openssl dgst -sha256 | awk '{print substr($NF,1,12)}')" ||
+  die "could not derive the restore container name"
+[[ "$CONTAINER_SUFFIX" =~ ^[0-9a-f]{12}$ ]] || die "invalid restore container name suffix"
 VERIFY_CONTAINER="witself-pgverify-$CONTAINER_SUFFIX"
-if [ "$RESTORE_IMAGE_MAJOR" -ge 18 ]; then
-  # PostgreSQL 18+ images place a major-versioned data directory beneath this
-  # parent. Mounting the parent keeps the whole disposable cluster in tmpfs.
-  RESTORE_TMPFS='/var/lib/postgresql:rw,nosuid,nodev,noexec,size=4g'
+if [ "$RESTORE_STORAGE" = tmpfs ]; then
+  RESTORE_MOUNT_ARGS=(--tmpfs "$RESTORE_TMPFS")
 else
-  RESTORE_TMPFS='/var/lib/postgresql/data:rw,nosuid,nodev,noexec,size=4g'
+  VERIFY_VOLUME="witself-pgverify-data-$CONTAINER_SUFFIX"
+  if ! prove_name_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
+    report_volume_cleanup_needed
+    die "could not prove restore volume $VERIFY_VOLUME is absent before creation"
+  fi
+  VERIFY_VOLUME_CREATED=true
+  docker volume create --label "com.witwave.witself.backup-id=$BACKUP_ID" "$VERIFY_VOLUME" >/dev/null ||
+    die "could not create restore volume $VERIFY_VOLUME"
+  VOLUME_LABEL="$(inspect_volume_label)" || die "could not inspect restore volume $VERIFY_VOLUME"
+  [ "$VOLUME_LABEL" = "$BACKUP_ID" ] || die "restore volume $VERIFY_VOLUME has an unexpected backup-id label"
+  RESTORE_MOUNT_ARGS=(--mount "type=volume,source=$VERIFY_VOLUME,target=$RESTORE_MOUNT_PATH")
 fi
+VERIFY_CONTAINER_CREATED=true
 docker run --detach --pull=never \
   --name "$VERIFY_CONTAINER" \
   --label "com.witwave.witself.backup-id=$BACKUP_ID" \
   --network none \
-  --tmpfs "$RESTORE_TMPFS" \
+  "${RESTORE_MOUNT_ARGS[@]}" \
   --env POSTGRES_HOST_AUTH_METHOD=trust \
   --env POSTGRES_DB=witself_restore_verify \
-  "$RESTORE_IMAGE_ID" >/dev/null
-VERIFY_CONTAINER_CREATED=true
+  "$RESTORE_IMAGE_ID" >/dev/null || die "could not start the disposable restore container"
 
 ready=false
 for ((attempt = 1; attempt <= 60; attempt++)); do
-  # pg_isready can report accepting connections while the entrypoint's
-  # temporary initialization server is up but before POSTGRES_DB exists.
-  if docker exec "$VERIFY_CONTAINER" psql --username=postgres \
+  # The entrypoint's temporary initialization server does not listen on TCP.
+  if docker exec "$VERIFY_CONTAINER" psql --host=127.0.0.1 --username=postgres \
       --dbname=witself_restore_verify --tuples-only --no-align \
       --command='SELECT 1;' >/dev/null 2>&1; then
     ready=true
@@ -455,11 +589,18 @@ RESTORE_VERSION_NUM="$(
     --dbname=witself_restore_verify --tuples-only --no-align \
     --set=ON_ERROR_STOP=1 --command='SHOW server_version_num;' |
     tr -d '[:space:]'
-)"
+)" || die "could not read the restore PostgreSQL version"
 [[ "$RESTORE_VERSION_NUM" =~ ^[0-9]{5,6}$ ]] || die "restore PostgreSQL returned an invalid version"
 RESTORE_MAJOR=$((RESTORE_VERSION_NUM / 10000))
 [ "$RESTORE_MAJOR" -eq "$SOURCE_MAJOR" ] ||
   die "restore image PostgreSQL major $RESTORE_MAJOR does not match source major $SOURCE_MAJOR"
+RESTORE_DATA_DIRECTORY="$(
+  docker exec "$VERIFY_CONTAINER" psql --username=postgres \
+    --dbname=witself_restore_verify --tuples-only --no-align \
+    --set=ON_ERROR_STOP=1 --command='SHOW data_directory;'
+)" || die "could not read the restore PostgreSQL data_directory"
+[[ "$RESTORE_DATA_DIRECTORY" == "$RESTORE_MOUNT_PATH" || "$RESTORE_DATA_DIRECTORY" == "$RESTORE_MOUNT_PATH/"* ]] ||
+  die "restore PostgreSQL data_directory is outside $RESTORE_MOUNT_PATH"
 PGVECTOR_AVAILABLE="$(
   docker exec "$VERIFY_CONTAINER" psql --username=postgres \
     --dbname=witself_restore_verify --tuples-only --no-align \
@@ -505,10 +646,7 @@ done
 [ "$PGVECTOR_RESTORED" -eq "$SOURCE_PGVECTOR_INSTALLED" ] ||
   die "restored pgvector extension state does not match the source"
 
-cleanup_verify_container || die "could not clean up disposable restore container"
-if docker inspect "$VERIFY_CONTAINER" >/dev/null 2>&1; then
-  die "disposable restore container still exists after cleanup"
-fi
+cleanup_verify_target || die "could not clean up the disposable restore target"
 
 VERIFIED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 write_manifest verified "$VERIFIED_AT" "$RESTORED_SCHEMA_VERSION" "$PUBLIC_TABLE_COUNT" "$ACCOUNT_COUNT" "$INVALID_INDEX_COUNT" "$UNVALIDATED_CONSTRAINT_COUNT" "$PGVECTOR_RESTORED"

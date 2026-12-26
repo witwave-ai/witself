@@ -46,20 +46,11 @@ const (
 	// maxDirEntries+1 entries, so a flooded directory is rejected without
 	// ever loading or sorting its contents.
 	maxDirEntries = 3
-	// maxArtifactBytes bounds ciphertext hashing with the producer's own
-	// contract rather than an invented policy: every VERIFIED manifest
-	// attests a restore of the complete disposable PostgreSQL cluster into
-	// the backup script's fixed 4 GiB tmpfs
-	// (scripts/civo-pre-migration-backup.sh, RESTORE_TMPFS size=4g), so a
-	// genuine verified artifact's compressed dump is necessarily below
-	// 4 GiB — and the source database volume is provisioned at 8Gi by
-	// default (.gitops/charts/apps/values.yaml, apps.civoPostgres.storage;
-	// one cell's overlay raises it to 30Gi, which does not move this bound:
-	// the tmpfs does). An
-	// artifact or manifest claiming more is contradictory evidence, never
-	// data worth hashing. Only verified-status manifests reach hashing at
-	// all; pending or malformed evidence fails before any artifact IO.
-	maxArtifactBytes = int64(4) << 30
+	// maxArtifactBytes bounds the work of streaming ciphertext hashing, which
+	// uses constant memory. It exceeds the largest volume provisioned for a
+	// reviewed cell at the time of writing (30 GiB). Review this bound before
+	// provisioning a larger volume.
+	maxArtifactBytes = int64(32) << 30
 	// The producer accepts any positive goose version id, including a
 	// possible future timestamped id such as 20260820120000, so this is a
 	// pure overflow sanity bound, not a policy fence.
@@ -680,7 +671,9 @@ func validateManifest(doc *manifestDoc, dirBase, release string, maxAge time.Dur
 	if requireString(rv.Network, "restore_verification.network") != "none" {
 		field(ReasonManifestFieldInvalid, "restore_verification.network")
 	}
-	if requireString(rv.PlaintextStorage, "restore_verification.plaintext_storage") != "container tmpfs" {
+	switch requireString(rv.PlaintextStorage, "restore_verification.plaintext_storage") {
+	case "container tmpfs", "container volume":
+	default:
 		field(ReasonManifestFieldInvalid, "restore_verification.plaintext_storage")
 	}
 	if ref := requireString(rv.ImageRef, "restore_verification.image_ref"); ref != "" && !imageRefPattern.MatchString(ref) {

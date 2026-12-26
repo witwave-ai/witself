@@ -1702,7 +1702,7 @@ persistent volume does not satisfy it.
 The script is intentionally narrower than a general database administration
 tool:
 
-- it accepts only the two reviewed Civo cell names and an explicit kubeconfig
+- it accepts only the reviewed Civo cell names and an explicit kubeconfig
   plus context, then verifies that context against the cell label on the Argo
   CD PostgreSQL Application;
 - it selects exactly one Ready PostgreSQL primary and runs only read-only
@@ -1712,21 +1712,25 @@ tool:
 - it reads the database password only inside the PostgreSQL container from the
   chart's mounted password file. The password is never copied to the operator
   host, placed in an argument, printed, or written to the artifact;
-- dump bytes stream directly through `age`. No plaintext dump is written to
-  disk. The artifact directory, encrypted dump, checksum, and manifest are
-  owner-only, and the script refuses a source-checkout destination, a symlink,
-  or a group/world-accessible destination or key file;
+- dump bytes stream directly through `age` without writing a plaintext dump
+  file. With `--restore-storage volume`, the restored plaintext database lives
+  on Docker's disk until the volume is removed. The artifact directory,
+  encrypted dump, checksum, and manifest are owner-only, and the script
+  refuses a source-checkout destination, a symlink, or a group/world-accessible
+  destination or key file;
 - it calculates the SHA-256 of the completed ciphertext and writes an exact
   backup identifier, checksum, source schema version, target release, script
   checksum, and restore-image ID to a JSON manifest; and
 - it decrypts the artifact directly into `pg_restore` in a network-isolated
   local PostgreSQL container whose major version exactly matches the source
-  and whose data directory is a tmpfs. The restore image must make pgvector
-  available, while the restored database's installed-extension state must
-  exactly match the source. The restore must match the source schema version
-  and have no invalid indexes or unvalidated constraints.
-  The exact labeled container is removed before the manifest changes from
-  `pending` to `verified`.
+  and whose data directory is on a tmpfs or a named Docker volume. The restore
+  image must make pgvector available, while the restored database's
+  installed-extension state must exactly match the source. The restore must
+  match the source schema version and have no invalid indexes or unvalidated
+  constraints.
+  The script removes the exact labeled container and, in volume mode, the
+  exact labeled volume. It proves their absence before the manifest changes
+  from `pending` to `verified`.
 
 The restore image must already be present locally. The script resolves the
 supplied reference to its immutable Docker image ID and runs with
@@ -1739,6 +1743,33 @@ extension is available and that its installed state in the disposable database
 matches the live source. The age
 identity must be held separately from the encrypted backup. A public recipient
 file containing a private key is rejected.
+
+Before creating the backup directory or running `pg_dump`, the script reads
+the source database size and estimates the required restore space. It adds
+one eighth of the source size for growth, twice the source size plus 64 MiB
+for WAL (capped at 2048 MiB), and 52 MiB for initialization and filesystem
+overhead to the source size.
+
+Use `--restore-storage tmpfs` (the default) when Docker has enough memory for
+the estimate plus a 512 MiB PostgreSQL server allowance. The script keeps the
+4 GiB tmpfs for smaller restores and rounds larger estimates up to whole MiB
+for the mount size. Tmpfs pages can also be swapped inside the Docker VM.
+
+Use `--restore-storage volume` when the database exceeds the tmpfs memory
+budget and Docker has enough free disk space for the estimate. Use this mode
+only on a machine with full-disk encryption. On Docker Desktop the plaintext
+database lives inside the VM disk file under the user's home directory. The
+preflight checks free space inside that VM disk, so also check the Mac's free
+space. On Linux the database lives at `<DockerRootDir>/volumes/<name>/_data`.
+Removing the volume does not securely erase its contents. Deleted blocks can
+persist in the disk file, snapshots, or host backups.
+
+SIGKILL, power loss, or a Docker daemon failure can leave the volume behind.
+Once Docker is available, run
+`docker volume ls --filter label=com.witwave.witself.backup-id` to find it.
+Confirm that the volume's label matches the failed run's backup ID and remove
+its disposable container if it still holds the volume. Then run
+`docker volume rm <name>` for that volume.
 
 Run the procedure once per cell immediately before changing GitOps. Store the
 output outside the repository on a protected backup volume:
@@ -1768,7 +1799,8 @@ scripts/civo-pre-migration-backup.sh \
   --output-dir "$BACKUP_ROOT" \
   --age-recipient-file "$AGE_RECIPIENTS" \
   --age-identity-file "$AGE_IDENTITY" \
-  --restore-image "$RESTORE_IMAGE"
+  --restore-image "$RESTORE_IMAGE" \
+  --restore-storage volume
 ```
 
 For each cell, preserve the `.dump.age`, `.sha256`, and `.json` files together
@@ -1789,13 +1821,23 @@ the reviewed backup-retention policy; never commit it to Git.
 `witself-admin backup-evidence verify` is the scripted, fail-closed form of
 the manifest gate above. It re-validates retained artifact directories
 offline — no network, cluster, database, or control-plane access, and it
-never decrypts an artifact:
+never decrypts an artifact.
+
+Volume-mode evidence requires a `witself-admin` built from a main checkout
+that includes volume-mode evidence support. Before starting the release
+chain, build from that checkout and export the binary's absolute path as
+`WITSELF_ADMIN_BIN` because the train changes directory before verification.
+Run `backup-evidence verify` on the evidence with that binary, start the chain
+only on PASS, and keep the same binary for both waves.
 
 ```sh
-witself-admin backup-evidence verify \
+export WITSELF_ADMIN_BIN=/absolute/path/to/witself-admin
+go build -o "$WITSELF_ADMIN_BIN" ./cmd/witself-admin
+"$WITSELF_ADMIN_BIN" backup-evidence verify \
   --release "${RELEASE_VERSION:?without the v prefix}" \
-  "$BACKUP_ROOT"/<use1-backup-id> \
-  "$BACKUP_ROOT"/<use1-serving-backup-id>
+  --cell civo-sandbox-use1-backup --cell civo-sandbox-use1-serving \
+  "$BACKUP_ROOT/${BACKUP_ID:?set the backup-cell backup ID}" \
+  "$BACKUP_ROOT/${SERVING_BACKUP_ID:?set the serving-cell backup ID}"
 ```
 
 The command exits 0 only when every gate property holds for every selected
@@ -1813,12 +1855,12 @@ missing cell all fail closed with a nonzero exit.
 
 Output is deliberately count-only — no path, backup id, cell name,
 checksum, or manifest value appears — so it is safe to keep with rollout
-evidence, and failure output uses only bounded classifications. Work is
-bounded by the producer's own contract: directories are streamed against
-the exact three-file layout, and an artifact or manifest claiming
-4&nbsp;GiB or more of ciphertext is rejected as contradictory evidence,
-because every verified manifest attests a restore of the complete
-disposable cluster into the backup script's fixed 4&nbsp;GiB tmpfs. `--evidence-out FILE` additionally writes the same count-only
+evidence, and failure output uses only bounded classifications. The verifier
+checks the exact three-file layout and streams ciphertext hashing in constant
+memory. It rejects more than 32 GiB of ciphertext to bound hashing work. That
+limit exceeds the largest volume currently provisioned for a reviewed cell
+(30 GiB). Review the bound before provisioning a larger volume.
+`--evidence-out FILE` additionally writes the same count-only
 JSON summary create-only with mode 0600 and never overwrites an existing
 file; record it alongside the manifest's `backup_id` and
 `ciphertext_sha256` in the private rollout record. `--cell CELL` (repeatable)

@@ -290,6 +290,17 @@ func TestPendingWithVerifiedDataIsContradictory(t *testing.T) {
 	requireReason(t, findings, ReasonManifestFieldInvalid)
 }
 
+func TestManifestContainerVolume(t *testing.T) {
+	a, b := makePair(t)
+	b.mutate(t, func(doc map[string]any) {
+		doc["restore_verification"].(map[string]any)["plaintext_storage"] = "container volume"
+	})
+	report, findings := verifyDirs([]string{a.dir, b.dir}, nil)
+	if report.Result != "pass" || len(findings) != 0 {
+		t.Fatalf("container volume evidence must pass: report=%+v findings=%v", report, findings)
+	}
+}
+
 func TestManifestMutations(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -817,8 +828,7 @@ func TestArtifactSizeBoundBoundaries(t *testing.T) {
 		}
 	}
 
-	// One past the bound: contradictory evidence, rejected before any
-	// artifact IO could begin.
+	// One past the work bound: rejected before any artifact IO could begin.
 	a2, b2 := makePair(t)
 	b2.mutate(t, func(doc map[string]any) {
 		doc["artifact"].(map[string]any)["bytes"] = json.Number(fmt.Sprint(maxArtifactBytes + 1))

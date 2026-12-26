@@ -1,0 +1,904 @@
+package backupevidence
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const (
+	producerCell    = "civo-sandbox-use1-serving"
+	producerRelease = "1.2.3"
+	producerImage   = "pgvector/pgvector:pg18"
+	producerContext = "civo-hermetic-test"
+	producerMount   = "/var/lib/postgresql"
+	producerLabel   = "com.witwave.witself.backup-id="
+	containerPrefix = "witself-pgverify-"
+	volumePrefix    = "witself-pgverify-data-"
+)
+
+func TestProducerScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the producer and its command stubs require a Unix shell")
+	}
+	script, err := filepath.Abs("../../scripts/civo-pre-migration-backup.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptBytes, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(scriptBytes))
+	bash, dirs := producerTools(t)
+
+	const MiB = 1024 * 1024
+	small := strconv.Itoa(256 * MiB)
+	// 3456 MiB + 1 byte for source and growth, 2048 MiB WAL and 52 MiB
+	// overhead. The extra byte requires rounding up to 5557 MiB.
+	large := strconv.FormatInt(3072*int64(MiB)+1, 10)
+	fit := strconv.FormatInt(7000*int64(MiB), 10)
+	short := strconv.FormatInt(6000*int64(MiB), 10)
+	free := "8192000"
+	newRun := func(t *testing.T, mode, scenario, size, memory, available string) producerRun {
+		t.Helper()
+		return runProducer(t, bash, dirs, script, mode, scenario, size, memory, available)
+	}
+
+	t.Run("01_default_tmpfs", func(t *testing.T) {
+		// The uncapped estimate is 916 MiB, making 1428 MiB an exact fit.
+		run := newRun(t, "", "", small, strconv.Itoa(1428*MiB), free)
+		run.requireVerified(t, "container tmpfs", digest)
+		run.requireMount(t, "--tmpfs", producerMount+":rw,nosuid,nodev,noexec,size=4g")
+		if run.volumeCreated() {
+			t.Fatal("default tmpfs restore created a named volume")
+		}
+		run.requireRemoved(t)
+	})
+	t.Run("02_larger_tmpfs", func(t *testing.T) {
+		run := newRun(t, "tmpfs", "", large, fit, free)
+		run.requireVerified(t, "container tmpfs", digest)
+		run.requireMount(t, "--tmpfs", producerMount+":rw,nosuid,nodev,noexec,size=5557m")
+		run.requireRemoved(t)
+	})
+	t.Run("03_tmpfs_too_small", func(t *testing.T) {
+		run := newRun(t, "tmpfs", "", large, short, free)
+		run.requireEarlyRefusal(t, "restore needs 5557 MiB plus a 512 MiB server allowance; Docker MemTotal is 6000 MiB. Use --restore-storage volume.")
+	})
+
+	invalidNumbers := []struct{ name, value string }{
+		{"empty", ""}, {"zero", "0"}, {"non_numeric", "invalid"}, {"16_digits", "1000000000000000"},
+	}
+	t.Run("04_invalid_memory", func(t *testing.T) {
+		for _, input := range invalidNumbers {
+			t.Run(input.name, func(t *testing.T) {
+				run := newRun(t, "tmpfs", "", small, input.value, free)
+				run.requireEarlyRefusal(t, "Docker MemTotal is invalid")
+			})
+		}
+	})
+	t.Run("05_invalid_source_size", func(t *testing.T) {
+		for _, input := range invalidNumbers {
+			t.Run(input.name, func(t *testing.T) {
+				run := newRun(t, "tmpfs", "", input.value, fit, free)
+				run.requireEarlyRefusal(t, "source pg_database_size is invalid")
+			})
+		}
+	})
+	t.Run("06_volume", func(t *testing.T) {
+		run := newRun(t, "volume", "", large, short, free)
+		id := run.requireVerified(t, "container volume", digest)
+		container, volume := producerNames(id)
+		if !slices.ContainsFunc(run.docker, func(call []string) bool {
+			return slices.Equal(call, []string{"volume", "create", "--label", producerLabel + id, volume})
+		}) {
+			t.Fatalf("missing named volume creation with the backup label: %s", volume)
+		}
+		run.requireMount(t, "--mount", "type=volume,source="+volume+",target="+producerMount)
+		if !slices.ContainsFunc(run.docker, func(call []string) bool {
+			return len(call) > 4 && call[0] == "run" && call[1] == "--detach" && slices.Contains(call, container)
+		}) {
+			t.Fatalf("named volume suffix does not match restore container %s", container)
+		}
+		for _, call := range run.docker {
+			if slices.Contains(call, "--tmpfs") {
+				t.Fatalf("volume mode used --tmpfs: %q", call)
+			}
+		}
+		run.requireRemoved(t)
+	})
+	t.Run("07_volume_preflight", func(t *testing.T) {
+		t.Run("too_small", func(t *testing.T) {
+			run := newRun(t, "volume", "", large, fit, "5242880")
+			run.requireEarlyRefusal(t, "restore needs 5557 MiB; Docker volume has 5120 MiB available")
+			run.requireRemoved(t)
+		})
+		for _, scenario := range []string{"one_df_line", "three_df_lines", "invalid_df_number"} {
+			t.Run(scenario, func(t *testing.T) {
+				run := newRun(t, "volume", scenario, large, fit, free)
+				message := "could not read Docker volume free space (expected two df -Pk lines)"
+				if scenario == "invalid_df_number" {
+					message = "Docker volume available KiB is invalid"
+				}
+				run.requireEarlyRefusal(t, message)
+				run.requireRemoved(t)
+			})
+		}
+	})
+	t.Run("08_volume_collision", func(t *testing.T) {
+		run := newRun(t, "volume", "volume_collision", large, fit, free)
+		_, volume := producerNames(run.requireStatus(t, "pending"))
+		run.requireFailure(t, "could not prove restore volume "+volume+" is absent before creation")
+		if run.volumeCreated() {
+			t.Fatal("attempted creation over the pre-existing volume")
+		}
+		if label := run.volumeLabel(t, volume); label != "pre-existing-backup" {
+			t.Fatalf("pre-existing volume label changed to %q", label)
+		}
+		run.requireNoVolumeRemoval(t)
+	})
+	t.Run("09_restore_failure", func(t *testing.T) {
+		run := newRun(t, "volume", "restore_failure", large, fit, free)
+		run.requireFailure(t, "restore verification failed; encrypted artifact remains marked pending")
+		run.requireStatus(t, "pending")
+		run.requireRemoved(t)
+	})
+	for _, scenario := range []string{"10_detach_failure", "10b_partial_detach"} {
+		t.Run(scenario, func(t *testing.T) {
+			run := newRun(t, "volume", scenario, large, fit, free)
+			run.requireFailure(t, "could not start the disposable restore container")
+			run.requireStatus(t, "pending")
+			run.requireRemoved(t)
+		})
+	}
+	t.Run("11_volume_label_changed", func(t *testing.T) {
+		run := newRun(t, "volume", "volume_label_changed", large, fit, free)
+		_, volume := producerNames(run.requireStatus(t, "pending"))
+		run.requireFailure(t, "refusing to remove unverified volume "+volume)
+		run.requireNoVolumeRemoval(t)
+		if label := run.volumeLabel(t, volume); label != "another-backup" {
+			t.Fatalf("relabeled volume was not preserved: label=%q", label)
+		}
+	})
+	t.Run("12_volume_rm_fails", func(t *testing.T) {
+		run := newRun(t, "volume", "volume_rm_fails", large, fit, free)
+		_, volume := producerNames(run.requireStatus(t, "pending"))
+		run.requireFailure(t, volume+" may hold a plaintext restore")
+		run.requireFailure(t, "docker volume rm "+volume)
+	})
+	t.Run("13_listings_fail", func(t *testing.T) {
+		run := newRun(t, "volume", "listings_fail", large, fit, free)
+		// Check refusal before pending, so a fail-open proof mutation has a
+		// diagnostic that identifies the missing cleanup refusal.
+		run.requireFailure(t, "could not prove restore container "+containerPrefix)
+		run.requireFailure(t, "could not prove restore volume "+volumePrefix)
+		_, volume := producerNames(run.requireStatus(t, "pending"))
+		run.requireFailure(t, volume+" may hold a plaintext restore")
+	})
+	for _, signal := range []struct {
+		name string
+		exit int
+	}{{"TERM", 143}, {"INT", 130}} {
+		t.Run("14_signal_"+signal.name, func(t *testing.T) {
+			run := newRun(t, "volume", signal.name, large, fit, free)
+			if run.exit != signal.exit {
+				t.Fatalf("%s exit = %d, want %d:\n%s", signal.name, run.exit, signal.exit, run.output)
+			}
+			run.requireStatus(t, "pending")
+			run.requireRemoved(t)
+		})
+	}
+	t.Run("15_bad_storage_flag", func(t *testing.T) {
+		run := newRun(t, "disk", "", small, fit, free)
+		run.requireFailure(t, "--restore-storage must be tmpfs or volume")
+		if len(run.docker) != 0 || len(run.kube) != 0 {
+			t.Fatalf("invalid storage flag reached Docker or kubectl: docker=%q kubectl=%q", run.docker, run.kube)
+		}
+	})
+}
+
+func producerTools(t *testing.T) (string, []string) {
+	t.Helper()
+	var dirs []string
+	find := func(name string) string {
+		t.Helper()
+		path, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatalf("producer test requires %s: %v", name, err)
+		}
+		dir := filepath.Dir(path)
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+		return path
+	}
+	bash := find("bash")
+	if runtime.GOOS == "darwin" {
+		bash = "/bin/bash"
+		if _, err := os.Stat(bash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"jq", "openssl", "awk", "basename", "chmod", "date", "dirname", "grep", "mkdir", "mv", "rm", "rmdir", "stat", "tr", "wc"} {
+		find(name)
+	}
+	if _, err := exec.LookPath("sha256sum"); err == nil {
+		find("sha256sum")
+	} else {
+		find("shasum")
+	}
+	return bash, dirs
+}
+
+type producerRun struct {
+	root, output string
+	exit         int
+	docker, kube [][]string
+}
+
+func runProducer(t *testing.T, bash string, toolDirs []string, script, mode, scenario, size, memory, available string) producerRun {
+	t.Helper()
+	// The producer resolves its output directory with pwd -P.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"bin", "home", "tmp", "output", "containers", "volumes"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := filepath.Join(root, "bin")
+	const wrapper = "#!/bin/sh\nexec \"$STUB_BINARY\" -test.run=^TestProducerScriptCommandStub$ -- \"${0##*/}\" \"$@\"\n"
+	for _, name := range []string{"docker", "kubectl", "age"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(wrapper), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"kubeconfig", "recipients", "identity"} {
+		// Deliberately synthetic placeholder material consumed only by the stubs.
+		writePrivate(t, filepath.Join(root, name), []byte("hermetic-test-placeholder\n"))
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const driver = `
+for tool in age docker kubectl; do
+  if [ "$(command -v "$tool")" != "$STUB_DIR/$tool" ]; then
+    printf 'wrong executable for %s\n' "$tool" >&2
+    exit 97
+  fi
+done
+export STUB_SCRIPT_PID=$$
+exec "$@"
+`
+	args := []string{"-c", driver, "producer-test", bash, script,
+		"--cell", producerCell, "--kubeconfig", filepath.Join(root, "kubeconfig"), "--context", producerContext,
+		"--release", producerRelease, "--output-dir", filepath.Join(root, "output"),
+		"--age-recipient-file", filepath.Join(root, "recipients"), "--age-identity-file", filepath.Join(root, "identity"),
+		"--restore-image", producerImage,
+	}
+	if mode != "" {
+		args = append(args, "--restore-storage", mode)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bash, args...)
+	cmd.Env = []string{
+		"PATH=" + strings.Join(append([]string{bin}, toolDirs...), string(os.PathListSeparator)),
+		"HOME=" + filepath.Join(root, "home"), "TMPDIR=" + filepath.Join(root, "tmp"),
+		"STUB_DIR=" + bin, "STUB_ROOT=" + root, "STUB_BINARY=" + binary, "STUB_SCENARIO=" + scenario,
+		"STUB_SIZE=" + size, "STUB_MEMORY=" + memory, "STUB_AVAILABLE=" + available,
+		"GORACE=atexit_sleep_ms=0",
+	}
+	output, err := cmd.CombinedOutput()
+	run := producerRun{root: root, output: string(output)}
+	if err != nil {
+		var exit *exec.ExitError
+		if ctx.Err() != nil || !errors.As(err, &exit) {
+			t.Fatalf("run producer: %v (context: %v)\n%s", err, ctx.Err(), output)
+		}
+		run.exit = exit.ExitCode()
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "stub-errors")); err == nil {
+		t.Fatalf("unexpected command or stub failure:\n%s%s", data, output)
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if run.exit == 97 {
+		t.Fatalf("producer stub resolution failed:\n%s", output)
+	}
+	run.docker = run.readCalls(t, "docker")
+	run.kube = run.readCalls(t, "kubectl")
+	return run
+}
+
+func (run producerRun) readCalls(t *testing.T, name string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(run.root, name+".jsonl"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		var call []string
+		if err := json.Unmarshal(line, &call); err != nil {
+			t.Fatalf("decode %s call: %v", name, err)
+		}
+		calls = append(calls, call)
+	}
+	return calls
+}
+
+func (run producerRun) requireFailure(t *testing.T, message string) {
+	t.Helper()
+	if run.exit == 0 || !strings.Contains(run.output, message) {
+		t.Fatalf("expected refusal containing %q, exit=%d:\n%s", message, run.exit, run.output)
+	}
+}
+
+func (run producerRun) requireEarlyRefusal(t *testing.T, message string) {
+	t.Helper()
+	for _, call := range run.kube {
+		if slices.ContainsFunc(call, func(arg string) bool { return strings.Contains(arg, "exec pg_dump") }) {
+			t.Fatal("pg_dump ran before the restore-space refusal")
+		}
+	}
+	run.requireFailure(t, message)
+	if entries := run.entries(t, "output"); len(entries) != 0 {
+		t.Fatalf("early refusal left backup directory %s", entries[0].Name())
+	}
+}
+
+func (run producerRun) entries(t *testing.T, dir string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(run.root, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entries
+}
+
+func (run producerRun) requireRemoved(t *testing.T) {
+	t.Helper()
+	if entries := run.entries(t, "containers"); len(entries) != 0 {
+		t.Fatalf("restore container was not removed: %s", entries[0].Name())
+	}
+	if entries := run.entries(t, "volumes"); len(entries) != 0 {
+		t.Fatalf("restore volume was not removed: %s", entries[0].Name())
+	}
+}
+
+func (run producerRun) requireNoVolumeRemoval(t *testing.T) {
+	t.Helper()
+	if slices.ContainsFunc(run.docker, func(call []string) bool {
+		return len(call) >= 2 && call[0] == "volume" && call[1] == "rm"
+	}) {
+		t.Fatalf("attempted to remove a volume belonging to another backup: %q", run.docker)
+	}
+}
+
+func (run producerRun) volumeLabel(t *testing.T, volume string) string {
+	t.Helper()
+	label, err := os.ReadFile(filepath.Join(run.root, "volumes", volume))
+	if err != nil {
+		t.Fatalf("read preserved volume label: %v", err)
+	}
+	return string(label)
+}
+
+func (run producerRun) volumeCreated() bool {
+	return slices.ContainsFunc(run.docker, func(call []string) bool {
+		return len(call) > 1 && call[0] == "volume" && call[1] == "create"
+	})
+}
+
+func (run producerRun) requireMount(t *testing.T, option, value string) {
+	t.Helper()
+	for _, call := range run.docker {
+		if len(call) < 2 || call[0] != "run" || call[1] != "--detach" {
+			continue
+		}
+		if i := slices.Index(call, option); i >= 0 && i+1 < len(call) && call[i+1] == value {
+			return
+		}
+		t.Fatalf("restore mount: want %s %s, got %q", option, value, call)
+	}
+	t.Fatal("no docker run --detach call")
+}
+
+type producerManifest struct {
+	BackupID string `json:"backup_id"`
+	Restore  struct {
+		Status  string `json:"status"`
+		Storage string `json:"plaintext_storage"`
+	} `json:"restore_verification"`
+	Procedure struct {
+		Digest string `json:"script_sha256"`
+	} `json:"procedure"`
+}
+
+func (run producerRun) readManifest(t *testing.T) (string, producerManifest) {
+	t.Helper()
+	entries := run.entries(t, "output")
+	if len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatalf("expected one backup directory, got %d entries:\n%s", len(entries), run.output)
+	}
+	id := entries[0].Name()
+	dir := filepath.Join(run.root, "output", id)
+	data, err := os.ReadFile(filepath.Join(dir, id+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest producerManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.BackupID != id {
+		t.Fatalf("manifest backup_id = %q, want %q", manifest.BackupID, id)
+	}
+	return dir, manifest
+}
+
+func (run producerRun) requireStatus(t *testing.T, status string) string {
+	t.Helper()
+	_, manifest := run.readManifest(t)
+	if manifest.Restore.Status != status {
+		t.Fatalf("manifest status = %q, want %q", manifest.Restore.Status, status)
+	}
+	return manifest.BackupID
+}
+
+func (run producerRun) requireVerified(t *testing.T, storage, digest string) string {
+	t.Helper()
+	if run.exit != 0 {
+		t.Fatalf("producer exited %d:\n%s", run.exit, run.output)
+	}
+	dir, manifest := run.readManifest(t)
+	if manifest.Restore.Status != "verified" {
+		t.Fatalf("manifest status = %q, want verified", manifest.Restore.Status)
+	}
+	if manifest.Restore.Storage != storage {
+		t.Fatalf("manifest plaintext_storage = %q, want %q", manifest.Restore.Storage, storage)
+	}
+	if manifest.Procedure.Digest != digest {
+		t.Fatalf("procedure.script_sha256 = %q, want %q", manifest.Procedure.Digest, digest)
+	}
+	report, findings := Verify([]string{dir}, Options{
+		Release: producerRelease, RequiredCells: []string{producerCell}, MaxAge: time.Hour,
+	})
+	if report.Result != "pass" || len(findings) != 0 {
+		t.Fatalf("verifier refused producer evidence: report=%+v findings=%v", report, findings)
+	}
+	return manifest.BackupID
+}
+
+func producerNames(id string) (container, volume string) {
+	digest := sha256.Sum256([]byte(id))
+	suffix := fmt.Sprintf("%x", digest[:6])
+	return containerPrefix + suffix, volumePrefix + suffix
+}
+
+// TestProducerScriptCommandStub is re-executed by the three private tool
+// wrappers. Exit directly so the testing harness never writes to a pipeline.
+func TestProducerScriptCommandStub(t *testing.T) {
+	root := os.Getenv("STUB_ROOT")
+	args := os.Args
+	if root == "" || len(args) < 4 || args[2] != "--" {
+		return
+	}
+	stub := producerStub{root: root, scenario: os.Getenv("STUB_SCENARIO")}
+	tool, call := args[3], args[4:]
+	record, err := json.Marshal(call)
+	stub.must(err)
+	stub.append(tool+".jsonl", append(record, '\n'))
+
+	status := 97
+	switch tool {
+	case "docker":
+		status = stub.docker(call)
+	case "kubectl":
+		status = stub.kubectl(call)
+	case "age":
+		status = stub.age(call)
+	}
+	if status == 97 {
+		stub.append("stub-errors", []byte(tool+" "+string(record)+"\n"))
+	}
+	os.Exit(status)
+}
+
+type producerStub struct {
+	root, scenario string
+}
+
+func (s producerStub) must(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		s.append("stub-errors", []byte(err.Error()+"\n"))
+		os.Exit(97)
+	}
+}
+
+func (s producerStub) append(name string, data []byte) {
+	f, err := os.OpenFile(filepath.Join(s.root, name), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err == nil {
+		_, err = f.Write(data)
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(97)
+	}
+}
+
+func (s producerStub) write(path, value string) {
+	s.must(os.WriteFile(filepath.Join(s.root, path), []byte(value), 0600))
+}
+
+func (s producerStub) read(path string) (string, bool) {
+	data, err := os.ReadFile(filepath.Join(s.root, path))
+	if os.IsNotExist(err) {
+		return "", false
+	}
+	s.must(err)
+	return string(data), true
+}
+
+func stubPrint(value string) int {
+	fmt.Println(value)
+	return 0
+}
+
+func (s producerStub) docker(args []string) int {
+	const labelFormat = `{{index .Config.Labels "com.witwave.witself.backup-id"}}`
+	const volumeLabelFormat = `{{index .Labels "com.witwave.witself.backup-id"}}`
+	const namesFormat = "{{.Names}}"
+	imageID := "sha256:" + strings.Repeat("ab", 32)
+
+	switch {
+	case slices.Equal(args, []string{"info"}):
+		return 0
+	case slices.Equal(args, []string{"info", "--format", "{{.MemTotal}}"}):
+		return stubPrint(os.Getenv("STUB_MEMORY"))
+	case slices.Equal(args, []string{"image", "inspect", "--format", "{{.Id}}", producerImage}):
+		return stubPrint(imageID)
+	case slices.Equal(args, []string{"ps", "--all", "--format", namesFormat}):
+		return s.list("containers")
+	case slices.Equal(args, []string{"volume", "ls", "--quiet"}):
+		return s.list("volumes")
+	case len(args) == 2 && args[0] == "inspect":
+		// Docker's untyped inspect falls through to a volume of the same name.
+		return s.inspect(false, args[1], true, false)
+	case len(args) == 4 && slices.Equal(args[:3], []string{"inspect", "--format", labelFormat}):
+		return s.inspect(false, args[3], true, true)
+	case len(args) == 3 && slices.Equal(args[:2], []string{"container", "inspect"}):
+		return s.inspect(false, args[2], false, false)
+	case len(args) == 5 && slices.Equal(args[:4], []string{"container", "inspect", "--format", labelFormat}):
+		return s.inspect(false, args[4], false, true)
+	case len(args) == 5 && slices.Equal(args[:4], []string{"volume", "inspect", "--format", volumeLabelFormat}):
+		return s.inspect(true, args[4], false, true)
+	case len(args) == 5 && slices.Equal(args[:3], []string{"volume", "create", "--label"}):
+		return s.createVolume(args[3], args[4])
+	case len(args) == 3 && slices.Equal(args[:2], []string{"volume", "rm"}):
+		return s.removeVolume(args[2])
+	case len(args) == 4 && slices.Equal(args[:3], []string{"stop", "--time", "10"}):
+		return s.inspect(false, args[3], false, false)
+	case len(args) >= 2 && args[0] == "rm":
+		name := args[len(args)-1]
+		if !validStubName(name, containerPrefix) {
+			return 97
+		}
+		switch strings.Join(args[1:len(args)-1], " ") {
+		case "", "--volumes", "--force", "--volumes --force":
+			return s.remove("containers", name)
+		}
+	case len(args) >= 2 && args[0] == "run":
+		return s.run(args[1:], imageID)
+	case len(args) >= 4 && args[0] == "exec":
+		return s.execDocker(args[1:])
+	}
+	return 97
+}
+
+func validStubName(name, prefix string) bool {
+	suffix, ok := strings.CutPrefix(name, prefix)
+	return ok && len(suffix) == 12 && strings.Trim(suffix, "0123456789abcdef") == ""
+}
+
+func (s producerStub) inspect(volume bool, name string, fallback, formatted bool) int {
+	kind := "containers"
+	if volume {
+		kind = "volumes"
+	}
+	if !validStubName(name, containerPrefix) && !validStubName(name, volumePrefix) {
+		return 97
+	}
+	value, found := s.read(filepath.Join(kind, name))
+	if !found && fallback {
+		value, found = s.read(filepath.Join("volumes", name))
+	}
+	if !found {
+		return 1
+	}
+	if formatted {
+		label, _, _ := strings.Cut(value, "\n")
+		return stubPrint(label)
+	}
+	return 0
+}
+
+func (s producerStub) list(kind string) int {
+	if _, done := s.read("restored"); done && s.scenario == "listings_fail" {
+		return 1
+	}
+	if kind == "volumes" && s.scenario == "volume_collision" {
+		backups, err := os.ReadDir(filepath.Join(s.root, "output"))
+		s.must(err)
+		if len(backups) != 1 {
+			return 97
+		}
+		_, name := producerNames(backups[0].Name())
+		if _, exists := s.read(filepath.Join(kind, name)); !exists {
+			s.write(filepath.Join(kind, name), "pre-existing-backup")
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(s.root, kind))
+	s.must(err)
+	for _, entry := range entries {
+		fmt.Println(entry.Name())
+	}
+	return 0
+}
+
+func (s producerStub) remove(kind, name string) int {
+	err := os.Remove(filepath.Join(s.root, kind, name))
+	if os.IsNotExist(err) {
+		return 1
+	}
+	s.must(err)
+	return 0
+}
+
+func (s producerStub) createVolume(labelArg, name string) int {
+	label, ok := strings.CutPrefix(labelArg, producerLabel)
+	_, expected := producerNames(label)
+	if !ok || label == "" || name != expected {
+		return 97
+	}
+	if _, exists := s.read(filepath.Join("volumes", name)); !exists {
+		s.write(filepath.Join("volumes", name), label)
+	}
+	return stubPrint(name)
+}
+
+func (s producerStub) removeVolume(name string) int {
+	if !validStubName(name, volumePrefix) {
+		return 97
+	}
+	if s.scenario == "volume_rm_fails" {
+		return 1
+	}
+	container := containerPrefix + strings.TrimPrefix(name, volumePrefix)
+	if state, exists := s.read(filepath.Join("containers", container)); exists {
+		_, mounted, _ := strings.Cut(state, "\n")
+		if mounted == name {
+			return 1
+		}
+	}
+	return s.remove("volumes", name)
+}
+
+func (s producerStub) run(args []string, imageID string) int {
+	var isolated = []string{"--rm", "--pull=never", "--network", "none"}
+	if len(args) == 9 && slices.Equal(args[:4], isolated) &&
+		slices.Equal(args[4:8], []string{imageID, "sh", "-eu", "-c"}) &&
+		strings.Contains(args[8], "postgres --version") && strings.Contains(args[8], "/extension/vector.control") {
+		return stubPrint("postgres (PostgreSQL) 18.4")
+	}
+	if len(args) == 10 && slices.Equal(args[:4], isolated) &&
+		slices.Equal(args[4:], []string{"--mount", "type=volume,target=" + producerMount, imageID, "df", "-Pk", producerMount}) {
+		const header = "Filesystem 1024-blocks Used Available Capacity Mounted on"
+		fmt.Println(header)
+		if s.scenario != "one_df_line" {
+			available := os.Getenv("STUB_AVAILABLE")
+			if s.scenario == "invalid_df_number" {
+				available = "invalid"
+			}
+			fmt.Printf("/dev/test 9000000 1 %s 1%% %s\n", available, producerMount)
+		}
+		if s.scenario == "three_df_lines" {
+			fmt.Println("unexpected third line")
+		}
+		return 0
+	}
+	if len(args) != 15 || !slices.Equal(args[:3], []string{"--detach", "--pull=never", "--name"}) ||
+		args[4] != "--label" || !slices.Equal(args[6:8], []string{"--network", "none"}) ||
+		!slices.Equal(args[10:], []string{"--env", "POSTGRES_HOST_AUTH_METHOD=trust", "--env", "POSTGRES_DB=witself_restore_verify", imageID}) {
+		return 97
+	}
+	label, ok := strings.CutPrefix(args[5], producerLabel)
+	container, volume := producerNames(label)
+	if !ok || label == "" || args[3] != container {
+		return 97
+	}
+	mountedVolume := ""
+	switch args[8] {
+	case "--tmpfs":
+		prefix := producerMount + ":rw,nosuid,nodev,noexec,size="
+		if size, ok := strings.CutPrefix(args[9], prefix); !ok || size == "" {
+			return 97
+		}
+	case "--mount":
+		if args[9] != "type=volume,source="+volume+",target="+producerMount {
+			return 97
+		}
+		if owner, exists := s.read(filepath.Join("volumes", volume)); !exists || owner != label {
+			return 1
+		}
+		mountedVolume = volume
+	default:
+		return 97
+	}
+	if s.scenario == "10_detach_failure" {
+		return 125
+	}
+	if _, exists := s.read(filepath.Join("containers", container)); exists {
+		return 125
+	}
+	s.write(filepath.Join("containers", container), label+"\n"+mountedVolume)
+	if s.scenario == "10b_partial_detach" {
+		return 125
+	}
+	return stubPrint(container)
+}
+
+func (s producerStub) execDocker(args []string) int {
+	const db = "--dbname=witself_restore_verify"
+	if len(args) == 9 && args[0] == "-i" && validStubName(args[1], containerPrefix) &&
+		slices.Equal(args[2:], []string{"pg_restore", "--username=postgres", db, "--exit-on-error",
+			"--single-transaction", "--no-owner", "--no-privileges"}) {
+		_, err := io.Copy(io.Discard, os.Stdin)
+		s.must(err)
+		state, exists := s.read(filepath.Join("containers", args[1]))
+		if !exists {
+			return 1
+		}
+		s.write("restored", "")
+		switch s.scenario {
+		case "restore_failure":
+			return 1
+		case "volume_label_changed":
+			_, volume, _ := strings.Cut(state, "\n")
+			s.write(filepath.Join("volumes", volume), "another-backup")
+		case "TERM", "INT":
+			pid, err := strconv.Atoi(os.Getenv("STUB_SCRIPT_PID"))
+			s.must(err)
+			if pid <= 1 {
+				return 97
+			}
+			process, err := os.FindProcess(pid)
+			s.must(err)
+			var signal os.Signal = syscall.SIGTERM
+			if s.scenario == "INT" {
+				signal = os.Interrupt
+			}
+			s.must(process.Signal(signal))
+		}
+		return 0
+	}
+
+	if !validStubName(args[0], containerPrefix) || args[1] != "psql" {
+		return 97
+	}
+	if _, exists := s.read(filepath.Join("containers", args[0])); !exists {
+		return 1
+	}
+	options := args[2:]
+	if slices.Equal(options, []string{"--host=127.0.0.1", "--username=postgres", db,
+		"--tuples-only", "--no-align", "--command=SELECT 1;"}) {
+		return stubPrint("1")
+	}
+	common := []string{"--username=postgres", db, "--tuples-only", "--no-align"}
+	if len(options) < len(common) || !slices.Equal(options[:len(common)], common) {
+		return 97
+	}
+	switch {
+	case slices.Equal(options[4:], []string{"--set=ON_ERROR_STOP=1", "--command=SHOW server_version_num;"}):
+		return stubPrint("180004")
+	case slices.Equal(options[4:], []string{"--set=ON_ERROR_STOP=1", "--command=SHOW data_directory;"}):
+		return stubPrint(producerMount + "/18/docker")
+	case slices.Equal(options[4:], []string{"--set=ON_ERROR_STOP=1", "--command=SELECT count(*) FROM pg_available_extensions WHERE name = 'vector';"}):
+		return stubPrint("1")
+	case len(options) == 7 && slices.Equal(options[4:6], []string{"--field-separator=|", "--set=ON_ERROR_STOP=1"}) &&
+		strings.HasPrefix(options[6], "--command=\n") && strings.Contains(options[6], "FROM public.accounts"):
+		return stubPrint("91|120|3|0|0|1")
+	}
+	return 97
+}
+
+func (s producerStub) kubectl(args []string) int {
+	prefix := []string{"--kubeconfig", filepath.Join(s.root, "kubeconfig"), "--context", producerContext}
+	if len(args) < len(prefix) || !slices.Equal(args[:len(prefix)], prefix) {
+		return 97
+	}
+	args = args[len(prefix):]
+	if slices.Equal(args, []string{"-n", "argocd", "get", "applications.argoproj.io", "witself-postgresql",
+		"-o", `jsonpath={.metadata.labels.witself\.io/cell}`}) {
+		return stubPrint(producerCell)
+	}
+	if slices.Equal(args, []string{"-n", "witself", "get", "pods", "-l",
+		"app.kubernetes.io/instance=witself-postgresql,app.kubernetes.io/component=primary", "-o", "json"}) {
+		return stubPrint(`{"items":[{"metadata":{"name":"postgres-0"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]},"spec":{"containers":[{"name":"postgresql"}]}}]}`)
+	}
+	execPrefix := []string{"-n", "witself", "exec", "postgres-0", "-c", "postgresql", "--", "env",
+		"PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=0", "sh", "-eu", "-c"}
+	n := len(execPrefix)
+	if len(args) < n+1 || !slices.Equal(args[:n], execPrefix) {
+		return 97
+	}
+	body := args[n]
+	if len(args) == n+1 && strings.Contains(body, "exec pg_dump") && strings.Contains(body, "--format=custom") {
+		return stubPrint("synthetic archive bytes for offline verification")
+	}
+	if len(args) != n+3 || args[n+1] != "sh" || !strings.Contains(body, "exec psql") {
+		return 97
+	}
+	switch args[len(args)-1] {
+	case "SHOW server_version_num;":
+		return stubPrint("180004")
+	case "SELECT COALESCE(MAX(version_id) FILTER (WHERE is_applied), 0) FROM public.goose_db_version;":
+		return stubPrint("91")
+	case "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'vector';":
+		return stubPrint("1")
+	case "SELECT pg_database_size(current_database());":
+		return stubPrint(os.Getenv("STUB_SIZE"))
+	}
+	return 97
+}
+
+func (s producerStub) age(args []string) int {
+	recipients := []string{"-R", filepath.Join(s.root, "recipients")}
+	identity := []string{"--decrypt", "-i", filepath.Join(s.root, "identity")}
+	switch {
+	case slices.Equal(args, recipients), slices.Equal(args, identity):
+		_, err := io.Copy(os.Stdout, os.Stdin)
+		s.must(err)
+		return 0
+	case len(args) == 4 && slices.Equal(args[:2], recipients) && args[2] == "-o" &&
+		strings.HasPrefix(args[3], filepath.Join(s.root, "output")+string(os.PathSeparator)) &&
+		strings.HasSuffix(args[3], ".dump.age.part"):
+		// The stub copies synthetic dump bytes; production age is never used.
+		data, err := io.ReadAll(os.Stdin)
+		s.must(err)
+		s.must(os.WriteFile(args[3], data, 0600))
+		return 0
+	case len(args) == 4 && slices.Equal(args[:3], identity) &&
+		strings.HasPrefix(args[3], filepath.Join(s.root, "output")+string(os.PathSeparator)) &&
+		strings.HasSuffix(args[3], ".dump.age"):
+		data, err := os.ReadFile(args[3])
+		s.must(err)
+		_, err = os.Stdout.Write(data)
+		s.must(err)
+		return 0
+	}
+	return 97
+}
