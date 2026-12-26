@@ -559,7 +559,9 @@ function assertWorkflow(text, workflow) {
   same(jobs.check?.permissions, {contents: 'read'}, 'the job that reads the record may only read');
   same(jobs.sign?.permissions, {'id-token': 'write', attestations: 'write'}, 'the job that signs may only sign');
   for (const [name, job] of Object.entries(jobs)) {
-    same(job.if, "github.ref == 'refs/heads/main'", `${name} runs on main only`);
+    const [branch, ...more] = String(job.if).split(' && ');
+    same(branch, "github.ref == 'refs/heads/main'", `${name} runs on main only`);
+    same(more, ['github.run_attempt == 1'], `${name} runs in the first attempt only, never in a re-run`);
     same(job.steps[0], exactMain, `${name} first asks for exactly main`);
     same(job['runs-on'], 'ubuntu-24.04', `${name} runs on a pinned hosted runner`);
     same(job['timeout-minutes'], 10, `${name} ends in time`);
@@ -599,7 +601,7 @@ test('the workflow checks without the right to sign, and signs only what was che
 test('the workflow test turns red for each of these changes, for its own reason', () => {
   const release = '      - name: Check the record against the release\n        env:\n';
   const main = '      - name: Require the exact main branch\n        run: test "$GITHUB_REF" = refs/heads/main\n';
-  const ifMain = "    if: github.ref == 'refs/heads/main'\n";
+  const ifMain = "    if: github.ref == 'refs/heads/main' && github.run_attempt == 1\n";
   const ofSign = '    needs: check\n';
   const selfTest = '        run: node --test scripts/lab-test-record.test.mjs\n';
   const command = '        run: node scripts/lab-test-record.mjs "$RUNNER_TEMP/lab-test-record"\n';
@@ -631,6 +633,12 @@ test('the workflow test turns red for each of these changes, for its own reason'
     ['no exact test before the signing', new RegExp(`(?<=attestations: write\\n {4}steps:\\n)${main.replace(/[$()]/g, '\\$&')}`), '', 'sign first asks for exactly main'],
     ['an exact test that lets everything through', 'run: test "$GITHUB_REF" = refs/heads/main\n', 'run: test "$GITHUB_REF" = refs/heads/main || true\n', 'check first asks for exactly main'],
     ['a check on any branch', ifMain, '', 'check runs on main only'],
+    ['a check on any branch, once', ifMain, '    if: github.run_attempt == 1\n', 'check runs on main only'],
+    ['a signing on any branch, once', `${ofSign}${ifMain}`, `${ofSign}    if: github.run_attempt == 1\n`, 'sign runs on main only'],
+    ['a check in a re-run', ifMain, "    if: github.ref == 'refs/heads/main'\n", 'check runs in the first attempt only, never in a re-run'],
+    ['a signing in a re-run', `${ofSign}${ifMain}`, `${ofSign}    if: github.ref == 'refs/heads/main'\n`, 'sign runs in the first attempt only, never in a re-run'],
+    ['a check in the second attempt', 'github.run_attempt == 1', 'github.run_attempt <= 2', 'check runs in the first attempt only, never in a re-run'],
+    ['a check in a re-run that asks for it', 'github.run_attempt == 1', "github.run_attempt == 1 || github.actor == 'example'", 'check runs in the first attempt only, never in a re-run'],
     ['no concurrency group', /concurrency:\n.*\n.*\n/, '', 'one run at a time, and a running one is never cancelled'],
     ['a start that cancels a running one', 'cancel-in-progress: false', 'cancel-in-progress: true', 'one run at a time, and a running one is never cancelled'],
     ['a group for each run', 'group: lab-test-record', 'group: lab-test-record-${{ github.run_id }}', 'no expression can hold an input'],

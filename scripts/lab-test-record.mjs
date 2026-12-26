@@ -327,7 +327,9 @@ export function prepare({version, record, output, now, gh = runGitHub}) {
   return checked;
 }
 
-// The runner prints every `env:` and `with:` of a step, but not this file. So the record is in no log before it passed.
+// The runner prints every `env:` and `with:` of a step, but not this file, so the record is not in the log of a normal
+// run. Debug logging would show it, also a refused one. So a run is never started or re-run with debug logging, and a
+// re-run does nothing: both jobs of the workflow run in the first attempt only.
 function workflowInputs(path) {
   let event;
   try { event = JSON.parse(readFileSync(path, 'utf8')); } catch { fail('the event file is missing or not JSON'); }
