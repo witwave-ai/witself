@@ -17,7 +17,7 @@ type RemoveResult struct {
 	HostLockMissing   bool // Offline inspection could not take a missing lock.
 	RecordLockMissing bool // A unit is recorded without a descriptor, and the host lock is missing.
 	ProcessRunning    bool // The host lock was free and every live child matched.
-	ManagerCanStop    bool // Beside ProcessRunning: a removal that reaches the user manager can stop the process.
+	ManagerCanStop    bool // Beside ProcessRunning: the cell has a descriptor, so a removal that reaches the user manager may be able to stop the process.
 	ProcessUnverified bool // A live recorded process could not be identified as this installation's.
 	BindingUnusable   bool // PostgreSQL may run, and the only record that could name its programs is missing or damaged.
 	Offline           bool // Removal finished without the systemd user manager.
