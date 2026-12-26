@@ -238,7 +238,9 @@ func TestServiceAdmission(t *testing.T) {
 		{"cancel-prepare", ServiceCancelled, true}, {"late-open", ServiceUnfinished, true},
 		{"transition", ServiceExecFailed, true}, {"interrupted", ServiceExecFailed, true},
 		{"changed", ServiceConflict, true}, {"after-prepare", ServiceConflict, true},
-		{"switched", ServiceConflict, true},
+		{"switched", ServiceConflict, true}, {"trust-fence", ServiceConflict, true},
+		{"entry", ServiceConflict, false}, {"other-generation", ServiceConflict, true},
+		{"late-activation", ServiceConflict, true}, {"late-host", ServiceBusy, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(ctx)
@@ -255,6 +257,10 @@ func TestServiceAdmission(t *testing.T) {
 				d.Payload.Args = nil
 			case "generation":
 				d.Payload.Generation = "wrong"
+			case "entry":
+				d.Payload = removeEntryPayload(root)
+			case "other-generation":
+				d.Payload = removeOtherPayload(root)
 			case "maintenance-fence":
 				removeJSON(t, root, "journal/maintenance.json", map[string]any{"generation": 1, "operation_id": "update-1", "since": "2026-01-01T00:00:00Z"})
 			case "maintenance":
@@ -303,15 +309,30 @@ func TestServiceAdmission(t *testing.T) {
 						removeOpenOperation(t, root, "install")
 					case "after-prepare":
 						serviceChangeMember(t, payload.Host)
-					case "switched":
-						// The descriptor agrees with itself, but not with the
-						// activated generation.
+					case "switched", "trust-fence":
 						fresh := serviceDescriptor(t, root)
 						if fresh.DesiredState != "stopped" || fresh.Revision != 1 {
 							t.Fatal("unexpected prepared descriptor")
 						}
+						if tc.name == "trust-fence" {
+							// After the preparation only the question for the
+							// activated generation needs this lock.
+							const fence = "trust/.trust-state.lock"
+							removeMust(t, os.Remove(filepath.Join(root, fence)))
+							t.Cleanup(func() { removeWrite(t, root, fence, nil) })
+							break
+						}
+						// The descriptor agrees with itself, but not with the
+						// activated generation.
 						fresh.Payload = removeOtherPayload(root)
 						removeJSON(t, root, removeDescriptor, fresh)
+					case "late-activation":
+						const name = "payload/handoff.json"
+						journal := fixtureBytes(t, filepath.Join(root, name))
+						t.Cleanup(func() { removeWrite(t, root, name, journal) })
+						repairEntryActivating(t, root)
+					case "late-host":
+						removeHeld(t, root, ".service-host.lock")
 					}
 					before = serviceTree(t, root)
 				}
