@@ -337,12 +337,53 @@ func (c *Cell) readRepairState(d *ServiceDescriptor) (*Manifest, journalProgress
 }
 
 // repairMaintenanceAdmission is the fault repair's ordinary maintenance
-// admission. Its callers hold the operation lock.
+// admission. The fault repair's own calls hold the operation lock. The one of
+// MaintenanceAdvice holds nothing, so its answer is advice only.
 func (c *Cell) repairMaintenanceAdmission() error {
 	if err := c.maintenanceFenceAllows(context.Background(), 0); err != nil {
 		return err
 	}
 	return nil
+}
+
+// MaintenanceAdvice is one closed answer of Cell.MaintenanceAdvice.
+type MaintenanceAdvice string
+
+// Only MaintenanceClear lets the entry be republished.
+const (
+	MaintenanceClear      MaintenanceAdvice = "clear"
+	MaintenanceActive     MaintenanceAdvice = "maintenance"
+	MaintenanceUnreadable MaintenanceAdvice = "unreadable"
+)
+
+// MaintenanceAdvice reads, in the order of the fault repair's decision, the
+// records and the fence that say that the cell is under maintenance. A fence
+// that is damaged or cannot be read counts as one that stands. A record that is
+// absent says nothing.
+//
+// It holds no lock and writes nothing, so its answer is advice, and only for the
+// republication of the installation's entry before a fault repair. A fence that
+// appears after the read is not seen. That cannot happen while no production
+// code writes the fence.
+func (c *Cell) MaintenanceAdvice() MaintenanceAdvice {
+	records, unreadable := c.readFaultRecords()
+	if unreadable != "" {
+		return MaintenanceUnreadable
+	}
+	for _, d := range []*ServiceDescriptor{records.descriptor, records.transition} {
+		if d != nil && d.DesiredState == "maintenance" {
+			return MaintenanceActive
+		}
+	}
+	err := c.repairMaintenanceAdmission()
+	switch {
+	case err == nil:
+		return MaintenanceClear
+	case errors.Is(err, errMaintenanceFenceActive):
+		return MaintenanceActive
+	}
+	// The journal is no private directory. No fence was seen in it.
+	return MaintenanceUnreadable
 }
 
 // repairOperationOpen says whether an operation other than an unattended start

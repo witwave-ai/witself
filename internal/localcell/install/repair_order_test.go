@@ -1,0 +1,347 @@
+package install
+
+import (
+	"bytes"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+)
+
+const repairOrderFile = "repair_linux_amd64.go"
+
+func repairOrderParse(t *testing.T, name string, source any) *ast.File {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), name, source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("could not parse a source file (%T)", err)
+	}
+	return file
+}
+
+// repairOrderName spells an identifier or a chain of selectors.
+func repairOrderName(node ast.Expr) string {
+	switch node := node.(type) {
+	case *ast.Ident:
+		return node.Name
+	case *ast.SelectorExpr:
+		return repairOrderName(node.X) + "." + node.Sel.Name
+	}
+	return ""
+}
+
+// repairOrderSteps are the calls that must stand in Repair itself.
+var repairOrderSteps = map[string]string{
+	"cell.MaintenanceAdvice": "the maintenance read",
+	"trust.Republish":        "the republication",
+	"ctx.Err":                "the look at the context",
+	"cell.RepairFault":       "the fault repair",
+}
+
+// repairOrder lists the steps of Repair in the order in which they stand. It
+// follows the functions of the same file and gives their looks at a name with
+// what the call hands them, so a look cannot hide in a helper, nor can a step.
+func repairOrder(file *ast.File) []string {
+	functions := map[string]*ast.FuncDecl{}
+	for _, declaration := range file.Decls {
+		if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Body != nil {
+			functions[fn.Name.Name] = fn
+		}
+	}
+	var order []string
+	var follow func(*ast.FuncDecl, map[string]string)
+	follow = func(fn *ast.FuncDecl, known map[string]string) {
+		value := func(argument ast.Expr) string {
+			if literal, ok := argument.(*ast.BasicLit); ok && literal.Kind == token.STRING {
+				text, _ := strconv.Unquote(literal.Value)
+				return text
+			}
+			name := repairOrderName(argument)
+			if text, ok := known[name]; ok {
+				return text
+			}
+			return "<" + name + ">"
+		}
+		visit := func(call *ast.CallExpr) {
+			name := repairOrderName(call.Fun)
+			switch callee := functions[name]; {
+			case repairOrderSteps[name] != "" && fn.Name.Name == "Repair":
+				order = append(order, repairOrderSteps[name])
+			case repairOrderSteps[name] != "":
+				order = append(order, repairOrderSteps[name]+" in "+fn.Name.Name)
+			case name == "removeHasDescriptor":
+				order = append(order, "the look at the service record")
+			case name == "os.Lstat":
+				look := "a look at an unknown name"
+				if join, ok := call.Args[0].(*ast.CallExpr); ok && repairOrderName(join.Fun) == "filepath.Join" {
+					var parts []string
+					for _, argument := range join.Args {
+						parts = append(parts, value(argument))
+					}
+					look = "the look at " + strings.Join(parts, "/")
+				}
+				order = append(order, look)
+			case callee != nil && callee != fn:
+				handed, i := map[string]string{}, 0
+				for _, field := range callee.Type.Params.List {
+					for _, parameter := range field.Names {
+						handed[parameter.Name] = value(call.Args[i])
+						i++
+					}
+				}
+				follow(callee, handed)
+			}
+		}
+		// A call comes after the calls in its own arguments.
+		var open []ast.Node
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			if node != nil {
+				open = append(open, node)
+				return true
+			}
+			if call, ok := open[len(open)-1].(*ast.CallExpr); ok {
+				visit(call)
+			}
+			open = open[:len(open)-1]
+			return true
+		})
+	}
+	if repair := functions["Repair"]; repair != nil {
+		follow(repair, map[string]string{"root": "root"})
+	}
+	return order
+}
+
+// Nothing is held between the steps, so their order is all that keeps the
+// republication away from a cell under maintenance or one that is cut off.
+func TestRepairEntryOrder(t *testing.T) {
+	want := []string{
+		"the maintenance read", "the look at root/manifest.json", "the look at root/pg", "the republication",
+		"the look at the service record", "the look at the context", "the fault repair",
+	}
+	if got := repairOrder(repairOrderParse(t, repairOrderFile, nil)); !slices.Equal(got, want) {
+		t.Fatalf("Repair makes %q, want %q", got, want)
+	}
+
+	const (
+		advice  = "cell.MaintenanceAdvice()\n"
+		looks   = "looks(root)\n"
+		publish = "trust.Republish(ctx, root, id)\n"
+		record  = "removeHasDescriptor(root)\n"
+		context = "outcome(ctx.Err() != nil)\n"
+		fault   = "cell.RepairFault(ctx)\n"
+		helpers = `
+func looks(root string) bool { return look(root, "manifest.json") && look(root, "pg") }
+func look(root, name string) bool { _, err := os.Lstat(filepath.Join(root, name)); return err == nil }
+`
+	)
+	repair := func(body, helpers string) []string {
+		return repairOrder(repairOrderParse(t, "other.go", "package install\nfunc Repair(ctx context.Context, root string) {\n"+body+"}\n"+helpers))
+	}
+	if got := repair(advice+looks+publish+record+context+fault, helpers); !slices.Equal(got, want) {
+		t.Fatalf("the check reads the right order as %q", got)
+	}
+	for name, got := range map[string][]string{
+		"no maintenance read":       repair(looks+publish+record+context+fault, helpers),
+		"no looks":                  repair(advice+publish+record+context+fault, helpers),
+		"one look":                  repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, ` && look(root, "pg")`, "", 1)),
+		"looks swapped":             repair(advice+looks+publish+record+context+fault, strings.NewReplacer("manifest.json", "pg", "pg", "manifest.json").Replace(helpers)),
+		"no republication":          repair(advice+looks+record+context+fault, helpers),
+		"no look at the record":     repair(advice+looks+publish+context+fault, helpers),
+		"no look at the context":    repair(advice+looks+publish+record+"outcome(false)\n"+fault, helpers),
+		"no fault repair":           repair(advice+looks+publish+record+context, helpers),
+		"republication first":       repair(publish+advice+looks+record+context+fault, helpers),
+		"looks first":               repair(looks+advice+publish+record+context+fault, helpers),
+		"looks after":               repair(advice+publish+looks+record+context+fault, helpers),
+		"fault repair first":        repair(advice+looks+fault+publish+record+context, helpers),
+		"context before":            repair(advice+looks+context+publish+record+fault, helpers),
+		"two republications":        repair(advice+looks+publish+publish+record+context+fault, helpers),
+		"republication in a helper": repair(advice+looks+"publish(ctx, root, id)\n"+record+context+fault, helpers+"func publish(ctx context.Context, root, id string) {\n"+publish+"}\n"),
+	} {
+		if slices.Equal(got, want) {
+			t.Errorf("the check accepts a repair with %s", name)
+		}
+	}
+}
+
+// repairOrderCallers names every declaration of a file that mentions the
+// republication, so a function value or another import name cannot hide one.
+func repairOrderCallers(file *ast.File) []string {
+	var callers []string
+	for _, declaration := range file.Decls {
+		where := "package level"
+		if fn, ok := declaration.(*ast.FuncDecl); ok {
+			where = fn.Name.Name
+		}
+		ast.Inspect(declaration, func(node ast.Node) bool {
+			if name, ok := node.(*ast.Ident); ok && name.Name == "Republish" {
+				callers = append(callers, where)
+			}
+			return true
+		})
+	}
+	return callers
+}
+
+// The repair is the one carrier of the republication. A second caller is added
+// here on purpose, with its own answer to the maintenance fence.
+//
+// The walk reads every non-test Go file outside the trust package, whatever its
+// build constraint is. A dot directory can hold another checkout.
+func TestRepairEntryCallers(t *testing.T) {
+	root := filepath.Join("..", "..", "..")
+	got := map[string][]string{}
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != root && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules" || path == filepath.Join(root, "internal", "localcell", "trust")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		source, err := os.ReadFile(path)
+		if err != nil || !bytes.Contains(source, []byte("Republish")) {
+			return err
+		}
+		name, err := filepath.Rel(root, path)
+		if callers := repairOrderCallers(repairOrderParse(t, path, source)); callers != nil {
+			got[filepath.ToSlash(name)] = callers
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatalf("could not read the repository's sources: %v", err)
+	}
+	want := map[string][]string{"internal/localcell/install/" + repairOrderFile: {"Repair"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("callers of the republication: %v, want %v", got, want)
+	}
+	for name, body := range map[string]string{
+		"second call":    "func Repair() { trust.Republish(ctx, root, id); trust.Republish(ctx, root, id) }",
+		"second caller":  "func Repair() { trust.Republish(ctx, root, id) }\nfunc Start() { trust.Republish(ctx, root, id) }",
+		"function value": "func Repair() { trust.Republish(ctx, root, id) }\nvar republish = trust.Republish",
+		"other import":   "func Repair() { trust.Republish(ctx, root, id) }\nfunc Start() { other.Republish(ctx, root, id) }",
+	} {
+		if callers := repairOrderCallers(repairOrderParse(t, "other.go", "package install\n"+body)); slices.Equal(callers, []string{"Repair"}) {
+			t.Errorf("the check misses a %s", name)
+		}
+	}
+}
+
+// What the step before the fault repair makes of the republication's answer.
+// The rows after a possible write have no seam at the command itself.
+func TestRepairEntryOutcome(t *testing.T) {
+	const leaf = ".witself-service-host.next"
+	written := trust.RepublishResult{Written: true, MayHaveWritten: true}
+	marked := trust.RepublishResult{MayHaveWritten: true}
+	cause := func(cause RepairEntryCause) RepairEntry { return RepairEntry{Cause: cause} }
+	for _, row := range []struct {
+		name      string
+		tried     bool
+		cause     RepairEntryCause
+		got       trust.RepublishResult
+		err       error
+		entry     RepairEntry
+		ended     RepairReason
+		cancelled RepairEntry // the same for a cancelled command
+		stopped   RepairReason
+	}{
+		{name: "right", tried: true, got: trust.RepublishResult{Right: true}, entry: RepairEntry{State: RepairEntryRight}, cancelled: RepairEntry{State: RepairEntryRight}},
+		{name: "written", tried: true, got: written, entry: RepairEntry{State: RepairEntryWritten}, cancelled: RepairEntry{State: RepairEntryWritten}, stopped: RepairNotStopped},
+
+		// An error after a possible write ends the repair, whatever its reason is.
+		{name: "write_state_io", tried: true, got: marked, err: trust.ReasonStateIO, ended: RepairWriteFailed, stopped: RepairNotStopped},
+		{name: "write_entry_invalid", tried: true, got: marked, err: trust.ReasonEntryInvalid, ended: RepairWriteFailed, stopped: RepairNotStopped},
+		{name: "write_installation_invalid", tried: true, got: marked, err: trust.ReasonInstallationInvalid, ended: RepairWriteFailed, stopped: RepairNotStopped},
+
+		// Refusals before a write.
+		{name: "leaf", tried: true, got: trust.RepublishResult{Leaf: leaf}, err: trust.ReasonEntryInvalid,
+			entry: RepairEntry{Cause: RepairCauseBlocked, Leaf: leaf}, cancelled: RepairEntry{Cause: RepairCauseBlocked, Leaf: leaf}},
+		{name: "entry_invalid", tried: true, err: trust.ReasonEntryInvalid, entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
+		{name: "installation_busy", tried: true, err: trust.ReasonInstallationBusy, entry: cause(RepairCauseBusy), cancelled: RepairEntry{Cancelled: true}},
+		{name: "handoff_transition_invalid", tried: true, err: trust.ReasonHandoffTransition, entry: cause(RepairCauseNothing), cancelled: RepairEntry{Cancelled: true}},
+		{name: "installation_outdated", tried: true, err: trust.ReasonInstallationOutdated, entry: cause(RepairCauseReinstall), cancelled: RepairEntry{Cancelled: true}},
+		{name: "installation_regressed", tried: true, err: trust.ReasonInstallationRegressed, entry: cause(RepairCauseReinstall), cancelled: RepairEntry{Cancelled: true}},
+		{name: "installation_invalid", tried: true, err: trust.ReasonInstallationInvalid, entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
+		{name: "state_io", tried: true, err: trust.ReasonStateIO, entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
+		{name: "state_invalid", tried: true, err: trust.ReasonStateInvalid, entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
+		{name: "generation_invalid", tried: true, err: trust.ReasonGenerationInvalid, entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
+		{name: "wrong_platform", tried: true, err: trust.ReasonWrongPlatform, entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
+		{name: "unnamed", tried: true, err: errors.New("other"), entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
+
+		// The republication was not tried.
+		{name: "maintenance", cause: RepairCauseMaintenance, entry: cause(RepairCauseMaintenance), cancelled: RepairEntry{Cancelled: true}},
+		{name: "unreadable", cause: RepairCauseUnreadable, entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
+		{name: "incomplete", cause: RepairCauseIncomplete, entry: cause(RepairCauseIncomplete), cancelled: RepairEntry{Cancelled: true}},
+		{name: "no_manifest"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if entry, ended := repairEntryOutcome(row.tried, row.cause, row.got, row.err, false); entry != row.entry || ended != row.ended {
+				t.Fatalf("the outcome is %+v and %q, want %+v and %q", entry, ended, row.entry, row.ended)
+			}
+			if entry, ended := repairEntryOutcome(row.tried, row.cause, row.got, row.err, true); entry != row.cancelled || ended != row.stopped {
+				t.Fatalf("the outcome of a cancelled command is %+v and %q, want %+v and %q", entry, ended, row.cancelled, row.stopped)
+			}
+		})
+	}
+}
+
+// What becomes of the fault repair's answer beside the entry.
+func TestRepairEntryReason(t *testing.T) {
+	blocked, reinstall := RepairEntry{Cause: RepairCauseBlocked, Leaf: "witself-service-host"}, RepairEntry{Cause: RepairCauseReinstall}
+	for _, row := range []struct {
+		name    string
+		answer  RepairResult
+		entry   RepairEntry
+		reason  RepairReason
+		changed bool
+	}{
+		{"blocked", RepairResult{Reason: RepairNone}, blocked, RepairEntryBlocked, false},
+		{"reinstall", RepairResult{Reason: RepairNone}, reinstall, RepairReinstallRequired, false},
+		{"blocked_changed", RepairResult{Reason: RepairNone, MayHaveChanged: true}, blocked, RepairNone, true},
+		{"reinstall_changed", RepairResult{Reason: RepairNone, MayHaveChanged: true}, reinstall, RepairNone, true},
+		{"written", RepairResult{Reason: RepairNone}, RepairEntry{State: RepairEntryWritten}, RepairNone, true},
+		{"written_refused", RepairResult{Reason: RepairRecordWritePending}, RepairEntry{State: RepairEntryWritten}, RepairRecordWritePending, true},
+		{"right", RepairResult{Reason: RepairNone}, RepairEntry{State: RepairEntryRight}, RepairNone, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got := row.answer.withEntry(row.entry); got != (RepairResult{Reason: row.reason, MayHaveChanged: row.changed, Entry: row.entry}) {
+				t.Fatalf("result = %+v", got)
+			}
+		})
+	}
+	// Every other answer stands, and no other cause replaces one.
+	for _, reason := range []RepairReason{RepairRepaired, RepairRecordWritePending, RepairBusy, RepairHostRunning, RepairMaintenance,
+		RepairOperationOpen, RepairStateUnreadable, RepairBinariesUnavailable, RepairNotStopped, RepairWriteFailed} {
+		for _, entry := range []RepairEntry{blocked, reinstall} {
+			if got := (RepairResult{Reason: reason}).withEntry(entry); got != (RepairResult{Reason: reason, Entry: entry}) {
+				t.Errorf("%s beside %s became %+v", reason, entry.Cause, got)
+			}
+		}
+		// The cancellation is said beside none only.
+		if got := (RepairResult{Reason: reason}).withEntry(RepairEntry{Cancelled: true}); got != (RepairResult{Reason: reason}) {
+			t.Errorf("%s of a cancelled command became %+v", reason, got)
+		}
+	}
+	for _, entry := range []RepairEntry{{Cause: RepairCauseBusy}, {Cause: RepairCauseMaintenance}, {Cause: RepairCauseNothing},
+		{Cause: RepairCauseUnreadable}, {Cause: RepairCauseIncomplete}, {Cancelled: true}, {}} {
+		if got := (RepairResult{Reason: RepairNone}).withEntry(entry); got != (RepairResult{Reason: RepairNone, Entry: entry}) {
+			t.Errorf("none beside %q became %+v", entry.Cause, got)
+		}
+	}
+}

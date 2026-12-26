@@ -151,7 +151,8 @@ func ordinaryMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
 }
 
 // The fault repair's gate is one whole pinned declaration. The decision,
-// recovery and clearing write each read it under their owner pair.
+// recovery and clearing write each read it under their owner pair. The advice
+// before the republication of the entry reads it under no lock.
 const repairMaintenanceAdmissionText = `func (c *Cell) repairMaintenanceAdmission() error {
 	if err := c.maintenanceFenceAllows(context.Background(), 0); err != nil {
 		return err
@@ -161,6 +162,7 @@ const repairMaintenanceAdmissionText = `func (c *Cell) repairMaintenanceAdmissio
 
 var repairMaintenanceAdmissionCallers = map[string]int{
 	serviceRepairFile + ":decide": 1, serviceRepairFile + ":clearServiceFault": 1, serviceRepairFile + ":recover": 1,
+	serviceRepairFile + ":MaintenanceAdvice": 1,
 }
 
 func repairMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {

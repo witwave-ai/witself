@@ -13,15 +13,17 @@ import (
 )
 
 // repairOtherTree has every name below the parent with its mode, its time and
-// its bytes. It uses nothing that only one platform has.
+// its bytes. It uses nothing that only one platform has. Each entry is asked
+// itself: the listing of an NTFS directory can still give an entry's earlier
+// time, and it catches up when the entry is opened, which this inventory does.
 func repairOtherTree(t *testing.T, parent string) map[string]string {
 	t.Helper()
 	tree := map[string]string{}
-	err := filepath.WalkDir(parent, func(path string, entry fs.DirEntry, err error) error {
+	err := filepath.WalkDir(parent, func(path string, _ fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		info, err := entry.Info()
+		info, err := os.Lstat(path)
 		if err != nil {
 			return err
 		}
@@ -70,7 +72,13 @@ func TestRepairUnsupported(t *testing.T) {
 		if got := Repair(t.Context(), path); got != (RepairResult{Reason: RepairUnsupported}) {
 			t.Fatal("a platform without the service host did not refuse the repair")
 		}
-		if !maps.Equal(before, repairOtherTree(t, parent)) {
+		after := repairOtherTree(t, parent)
+		for name, was := range before {
+			if is, ok := after[name]; !ok || is != was {
+				t.Errorf("the refusal changed %s", name)
+			}
+		}
+		if !maps.Equal(before, after) {
 			t.Fatal("the refusal changed the tree")
 		}
 	}

@@ -90,7 +90,8 @@ func entryTestSteps(t *testing.T, root string, at func(string), work func(*write
 func entryTestPublish(t *testing.T, root string, expected *string, text string, at func(string)) ([]string, error) {
 	t.Helper()
 	return entryTestSteps(t, root, at, func(s *writerSession) error {
-		return publishInstallationEntry(t.Context(), s, expected, text)
+		_, err := publishInstallationEntry(t.Context(), s, expected, text)
+		return err
 	})
 }
 
@@ -426,7 +427,8 @@ func TestInstallationEntryPublication(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		steps, err := entryTestSteps(t, root, nil, func(s *writerSession) error {
-			return publishInstallationEntry(ctx, s, nil, entryTestText)
+			_, err := publishInstallationEntry(ctx, s, nil, entryTestText)
+			return err
 		})
 		if err != ReasonStateIO {
 			t.Fatalf("P11 a cancelled context gave %v, want state_io", err)
@@ -450,7 +452,8 @@ func TestInstallationEntryRepublish(t *testing.T) {
 	republish := func(t *testing.T, root string) ([]string, error) {
 		t.Helper()
 		return entryTestSteps(t, root, nil, func(s *writerSession) error {
-			return republishInstallationEntry(t.Context(), s)
+			_, err := republishInstallationEntry(t.Context(), s)
+			return err
 		})
 	}
 	requireLeaf := func(t *testing.T, root, want string) {
@@ -549,12 +552,12 @@ func TestInstallationEntryRepublish(t *testing.T) {
 	}
 	t.Run("R8", func(t *testing.T) {
 		root, want := entryTestActivated(t)
-		if err := Republish(t.Context(), root); err != nil {
+		if _, err := Republish(t.Context(), root, testInstallationID); err != nil {
 			t.Fatalf("R8 the operation did not publish a missing entry: %v", err)
 		}
 		requireLeaf(t, root, want)
 		before := entryTestStat(t, root, installationEntryName)
-		if err := Republish(t.Context(), root); err != nil {
+		if _, err := Republish(t.Context(), root, testInstallationID); err != nil {
 			t.Fatalf("R8 the operation refused a right entry: %v", err)
 		}
 		if after := entryTestStat(t, root, installationEntryName); after.Ino != before.Ino || after.Ctim != before.Ctim {
@@ -562,7 +565,7 @@ func TestInstallationEntryRepublish(t *testing.T) {
 		}
 		s, err := openWriterSession(t.Context(), root)
 		requireInstallationPublishFixture(t, err)
-		err = Republish(t.Context(), root)
+		_, err = Republish(t.Context(), root, testInstallationID)
 		requireInstallationPublishFixture(t, s.close())
 		if err != ReasonInstallationBusy {
 			t.Fatalf("R8 a root with held fences gave %v, want installation_busy", err)
@@ -591,6 +594,251 @@ func TestInstallationEntryRepublish(t *testing.T) {
 		if _, err := republish(t, root); loadErr == nil || err != loadErr {
 			t.Fatalf("R10 an unloadable generation gave %v, want the loader's own %v", err, loadErr)
 		}
+		requireUnchangedInstallation(t, root, before)
+	})
+}
+
+// The two names as a caller sees them in RepublishResult.Leaf.
+const (
+	entryTestLeafEntry     = "witself-service-host"
+	entryTestLeafTemporary = ".witself-service-host.next"
+)
+
+func TestInstallationEntryResult(t *testing.T) {
+	require := func(t *testing.T, got RepublishResult, err error, want RepublishResult, reason error) {
+		t.Helper()
+		if err != reason {
+			t.Fatalf("the republication gave %v, want %v", err, reason)
+		}
+		if got != want {
+			t.Fatalf("the result is %+v, want %+v", got, want)
+		}
+	}
+	requireEntry := func(t *testing.T, root, want string) {
+		t.Helper()
+		if text, _ := entryTestLeaf(t, root, installationEntryName); text != want {
+			t.Fatal("the entry does not name the activated generation")
+		}
+	}
+	file := func(t *testing.T, root, leaf string) {
+		t.Helper()
+		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, leaf), nil, 0600))
+	}
+	// republish runs the step of Republish in a session of its own, with an
+	// observer that Republish itself does not offer.
+	republish := func(t *testing.T, root string, at func(string)) (result RepublishResult, err error) {
+		t.Helper()
+		_, err = entryTestSteps(t, root, at, func(s *writerSession) (err error) {
+			result, err = republishInstallationEntry(t.Context(), s)
+			return err
+		})
+		return result, err
+	}
+	written := RepublishResult{Written: true, MayHaveWritten: true}
+	marked := RepublishResult{MayHaveWritten: true}
+
+	t.Run("T1", func(t *testing.T) {
+		root, want := entryTestActivated(t)
+		entryTestLink(t, root, installationEntryName, want)
+		before := installationSnapshot(t, root)
+		got, err := Republish(t.Context(), root, testInstallationID)
+		require(t, got, err, RepublishResult{Right: true}, nil)
+		requireUnchangedInstallation(t, root, before)
+	})
+	t.Run("T2", func(t *testing.T) {
+		root, want := entryTestActivated(t)
+		got, err := Republish(t.Context(), root, testInstallationID)
+		require(t, got, err, written, nil)
+		requireEntry(t, root, want)
+	})
+	t.Run("T3", func(t *testing.T) {
+		root, first, next := handoffSupersededFixture(t)
+		entryTestLink(t, root, installationEntryName, "payload/"+first.Name+"/"+first.Host)
+		got, err := Republish(t.Context(), root, testInstallationID)
+		require(t, got, err, written, nil)
+		requireEntry(t, root, "payload/"+next.Name+"/"+next.Host)
+	})
+	for name, leaf := range map[string]string{"T4": entryTestLeafEntry, "T5": entryTestLeafTemporary} {
+		t.Run(name, func(t *testing.T) {
+			root, _ := entryTestActivated(t)
+			file(t, root, leaf)
+			before := installationSnapshot(t, root)
+			got, err := Republish(t.Context(), root, testInstallationID)
+			require(t, got, err, RepublishResult{Leaf: leaf}, ReasonEntryInvalid)
+			requireUnchangedInstallation(t, root, before)
+		})
+	}
+	t.Run("T6", func(t *testing.T) {
+		root, want := entryTestActivated(t)
+		entryTestLink(t, root, installationEntryName, want)
+		file(t, root, entryTestLeafTemporary)
+		before := installationSnapshot(t, root)
+		got, err := Republish(t.Context(), root, testInstallationID)
+		require(t, got, err, RepublishResult{Right: true}, nil)
+		requireUnchangedInstallation(t, root, before)
+	})
+
+	// Only what stands at one of the two names is a leaf to remove by hand. The
+	// other causes of the same reason name none.
+	expected := entryTestText
+	for _, row := range []struct {
+		name     string
+		foreign  bool // what replaced the entry after the read is no link
+		expected *string
+	}{{"changed", false, &expected}, {"appeared", false, nil}, {"foreign", true, nil}} {
+		t.Run("T7/"+row.name, func(t *testing.T) {
+			root, _ := entryTestActivated(t)
+			if row.foreign {
+				file(t, root, installationEntryName)
+			} else {
+				entryTestLink(t, root, installationEntryName, entryTestLeftover)
+			}
+			before := installationSnapshot(t, root)
+			var got RepublishResult
+			_, err := entryTestSteps(t, root, nil, func(s *writerSession) (err error) {
+				got, err = publishInstallationEntry(t.Context(), s, row.expected, entryTestNext)
+				return err
+			})
+			require(t, got, err, RepublishResult{}, ReasonEntryInvalid)
+			requireUnchangedInstallation(t, root, before)
+		})
+	}
+	t.Run("T7/readback", func(t *testing.T) {
+		root, _ := entryTestActivated(t)
+		got, err := republish(t, root, func(step string) {
+			if step == "entry sync" {
+				requireInstallationPublishFixture(t, os.Remove(filepath.Join(root, installationEntryName)))
+				file(t, root, installationEntryName)
+			}
+		})
+		require(t, got, err, marked, ReasonEntryInvalid)
+	})
+
+	// The mark stands from the point where the first change is about to run.
+	for _, row := range []struct {
+		step     string
+		leftover bool
+		want     RepublishResult
+	}{
+		{"entry link", false, RepublishResult{}},
+		{"entry rename", false, marked},
+		{"entry sync", false, marked},
+		{"entry clear", true, RepublishResult{}},
+		{"entry link", true, marked},
+		{"entry rename", true, marked},
+		{"entry sync", true, marked},
+	} {
+		name := "T8/" + strings.TrimPrefix(row.step, "entry ")
+		if row.leftover {
+			name += "_leftover"
+		}
+		t.Run(name, func(t *testing.T) {
+			root, _ := entryTestActivated(t)
+			if row.leftover {
+				entryTestLink(t, root, installationEntryTemporary, entryTestLeftover)
+			}
+			// As in P8, a moved root makes the session refuse at this step.
+			aside := root + ".aside"
+			got, err := republish(t, root, func(step string) {
+				if step == row.step {
+					requireInstallationPublishFixture(t, os.Rename(root, aside))
+				}
+			})
+			requireInstallationPublishFixture(t, os.Rename(aside, root))
+			require(t, got, err, row.want, ReasonInstallationInvalid)
+		})
+	}
+	t.Run("T8/clear_fails", func(t *testing.T) {
+		root, _ := entryTestActivated(t)
+		entryTestLink(t, root, installationEntryTemporary, entryTestLeftover)
+		got, err := republish(t, root, func(step string) {
+			if step == "entry clear" {
+				requireInstallationPublishFixture(t, os.Remove(filepath.Join(root, installationEntryTemporary)))
+			}
+		})
+		require(t, got, err, marked, ReasonStateIO)
+	})
+	t.Run("T8/link_fails", func(t *testing.T) {
+		root, _ := entryTestActivated(t)
+		got, err := republish(t, root, func(step string) {
+			if step == "entry link" {
+				file(t, root, installationEntryTemporary)
+			}
+		})
+		require(t, got, err, marked, ReasonStateIO)
+	})
+
+	// The session's closing check can still fail after the step has succeeded.
+	// Republish has no seam for that: this row runs its step in a session of its
+	// own and hands both answers to the function that Republish ends with.
+	for name, right := range map[string]bool{"written": false, "right": true} {
+		t.Run("T9/"+name, func(t *testing.T) {
+			root, text := entryTestActivated(t)
+			step, want := written, marked
+			if right {
+				entryTestLink(t, root, installationEntryName, text)
+				step, want = RepublishResult{Right: true}, RepublishResult{}
+			}
+			var got RepublishResult
+			err := withWriterSession(t.Context(), root, func(s *writerSession) error {
+				var err error
+				got, err = republishInstallationEntry(t.Context(), s)
+				require(t, got, err, step, nil)
+				requireInstallationPublishFixture(t, s.fences.guards[0].Close())
+				return nil
+			})
+			require(t, republishOutcome(got, err), err, want, ReasonInstallationInvalid)
+			requireEntry(t, root, text)
+		})
+	}
+	// The rows above call that function themselves. This one reads that Republish
+	// ends with it too, and does not hand out the step's own result.
+	t.Run("T9/source", func(t *testing.T) {
+		var returns []string
+		ast.Inspect(entrySourceFunc(entrySourceFiles(t)["entry_unix.go"], "Republish").Body, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.FuncLit:
+				return false // the session's body
+			case *ast.ReturnStmt:
+				returns = append(returns, handoffGuardSyntax(node))
+			}
+			return true
+		})
+		if want := []string{"return result, ReasonStateIO", "return republishOutcome(result, err), err"}; !slices.Equal(returns, want) {
+			t.Fatalf("Republish returns %q, want %q", returns, want)
+		}
+	})
+	t.Run("T9/leaf", func(t *testing.T) {
+		blocked := RepublishResult{Leaf: entryTestLeafEntry}
+		require(t, republishOutcome(blocked, ReasonEntryInvalid), nil, blocked, nil)
+	})
+
+	for name, outdated := range map[string]bool{"current": false, "outdated": true} {
+		t.Run("T10/"+name, func(t *testing.T) {
+			root, _ := entryTestActivated(t)
+			if outdated {
+				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "payload", "handoff.json"), []byte(`{"version":1,"revision":3,"generations":{}}`+"\n"), 0600))
+			}
+			before := installationSnapshot(t, root)
+			got, err := Republish(t.Context(), root, "lc_ponmlkjihgfedcba")
+			require(t, got, err, RepublishResult{}, ReasonInstallationInvalid)
+			requireUnchangedInstallation(t, root, before)
+			if outdated {
+				got, err := Republish(t.Context(), root, testInstallationID)
+				require(t, got, err, RepublishResult{}, ReasonInstallationOutdated)
+				requireUnchangedInstallation(t, root, before)
+			}
+		})
+	}
+	// The open of the session, its fences and the admission look at the context
+	// too, so this row cannot show that Republish looks first.
+	t.Run("T11", func(t *testing.T) {
+		root, _ := entryTestActivated(t)
+		before := installationSnapshot(t, root)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		got, err := Republish(ctx, root, testInstallationID)
+		require(t, got, err, RepublishResult{}, ReasonStateIO)
 		requireUnchangedInstallation(t, root, before)
 	})
 }

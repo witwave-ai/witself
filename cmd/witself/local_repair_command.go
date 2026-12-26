@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/witwave-ai/witself/internal/localcell/install"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
@@ -93,12 +94,37 @@ func localRepairReceiptFor(got install.RepairResult) localRepairReceipt {
 	return r
 }
 
-// localRepairMessage gives the advice for one closed reason.
+// localRepairMessage gives the advice for one closed reason, and what the entry
+// needs. A message that ends with the check of the status still ends with it.
 func localRepairMessage(got install.RepairResult) (message string, known bool) {
+	message, known = localRepairAnswer(got)
+	entry := localRepairEntry(got)
+	if !known || entry == "" {
+		return message, known
+	}
+	if answer, check := strings.CutSuffix(message, localRepairCheck); check {
+		return answer + entry + " " + localRepairCheck, true
+	}
+	return message + " " + entry, true
+}
+
+func localRepairAnswer(got install.RepairResult) (message string, known bool) {
+	// The answers that say that nothing was changed name the entry instead when
+	// this command wrote it.
+	written := localRepairEntryWritten(got)
+	unchanged := "Nothing was changed. "
+	if written != "" {
+		unchanged = written
+	}
 	switch got.Reason {
 	case install.RepairRepaired:
-		return "The fault is cleared. Nothing was started. " + localRepairNext(got), true
-	case install.RepairNone:
+		cleared := "The fault is cleared. Nothing was started. " + written
+		if got.Entry.Cause == install.RepairCauseReinstall {
+			// The way out is a removal, so no command that starts the cell is named.
+			return strings.TrimSpace(cleared), true
+		}
+		return cleared + localRepairNext(got), true
+	case install.RepairNone, install.RepairEntryBlocked, install.RepairReinstallRequired:
 		const last = "No fault was recorded when this command read the records last, and it did not clear one. "
 		switch {
 		case got.Marked || got.Failures:
@@ -108,15 +134,21 @@ func localRepairMessage(got install.RepairResult) (message string, known bool) {
 		}
 		return last + "Nothing was changed.", true
 	case install.RepairRecordWritePending:
-		return "Nothing was changed. A write of the service record was interrupted, and it is not this command's own. " + localRepairPending(got), true
+		interrupted := unchanged + "A write of the service record was interrupted, and it is not this command's own. "
+		if got.Entry.Cause == install.RepairCauseReinstall {
+			// witself local start refuses such an installation before it drops
+			// anything, so it is not named; the way out is a removal.
+			return strings.TrimSpace(interrupted), true
+		}
+		return interrupted + localRepairPending(got), true
 	case install.RepairBusy:
-		return "Nothing was changed. Another command or a service host that does not answer is using this cell. Try again when it has ended.", true
+		return unchanged + "Another command or a service host that does not answer is using this cell. Try again when it has ended.", true
 	case install.RepairHostRunning:
-		return "Nothing was changed. A service host is running. " + localRepairStopHost(got), true
+		return unchanged + "A service host is running. " + localRepairStopHost(got), true
 	case install.RepairUnsupported:
 		return "", true
 	case install.RepairMaintenance:
-		return "Nothing was changed. The cell is under maintenance, which this command does not end.", true
+		return unchanged + "The cell is under maintenance, which this command does not end.", true
 	case install.RepairOperationOpen:
 		const unfinished = "The installation is incomplete or an operation on it did not finish, and this command does not finish it. "
 		const ownershipOrRecordsChanged = "a lock of this cell was held or no longer valid, or the records of this cell changed. "
@@ -136,9 +168,14 @@ func localRepairMessage(got install.RepairResult) (message string, known bool) {
 		}
 		return "Nothing was changed. " + unreadable, true
 	case install.RepairBinariesUnavailable:
-		return "Nothing was changed. A program of this cell may still be running, and the installed programs that would stop it could not be verified.", true
+		return unchanged + "A program of this cell may still be running, and the installed programs that would stop it could not be verified.", true
 	case install.RepairNotStopped:
-		if !got.MayHaveChanged {
+		switch {
+		case got.EndedAtEntry && written != "":
+			return written + "The command was then cancelled and did nothing else. Run it again.", true
+		case got.EndedAtEntry:
+			return "The installation's entry witself-service-host may have been changed. The command was then cancelled and did nothing else. Run it again.", true
+		case !got.MayHaveChanged:
 			return "Nothing was changed. The command was cancelled before it stopped anything. Run it again.", true
 		}
 		fault := "The fault is still recorded. "
@@ -147,16 +184,65 @@ func localRepairMessage(got install.RepairResult) (message string, known bool) {
 		}
 		return fault + localRepairChanges(got) + "The command was cancelled, or a process that a record of this cell names could not be proven stopped. A process that does not match its record is never signalled. Run witself local status, and then this command again.", true
 	case install.RepairWriteFailed:
-		return "A record of this cell could not be written, and the fault may still be recorded. Run witself local status. If the disk is full, free some space. Then run this command again.", true
+		if got.EndedAtEntry {
+			return "The installation's entry witself-service-host could not be written completely and may have been changed. Run witself local status. If the disk is full, free some space. Then run this command again.", true
+		}
+		return written + "A record of this cell could not be written, and the fault may still be recorded. Run witself local status. If the disk is full, free some space. Then run this command again.", true
 	}
 	return "", false
 }
 
 const localRepairCheck = "Check witself local status before running this command again."
 
+// localRepairEntryWritten names the entry when this command wrote it.
+func localRepairEntryWritten(got install.RepairResult) string {
+	if got.Entry.State != install.RepairEntryWritten {
+		return ""
+	}
+	return "The installation's entry witself-service-host was missing or out of date and was written again. "
+}
+
+// localRepairEntry says why the entry was not checked and what to do about it.
+// It is empty when there is nothing to do, and when the answer beside it says
+// the same.
+func localRepairEntry(got install.RepairResult) string {
+	const unchecked = "The installation's entry witself-service-host was not checked, because "
+	switch got.Entry.Cause {
+	case install.RepairCauseBusy:
+		if got.Reason == install.RepairBusy || got.Reason == install.RepairHostRunning {
+			return ""
+		}
+		return unchecked + "a service host or another command is using this installation. Run this command again when no service host is running."
+	case install.RepairCauseMaintenance:
+		if got.Reason == install.RepairMaintenance {
+			return ""
+		}
+		return unchecked + "the cell is under maintenance."
+	case install.RepairCauseBlocked:
+		return "The name " + got.Entry.Leaf + " in the installation folder is not a link of this user, so this command did not replace it. Remove it by hand, and then run this command again."
+	case install.RepairCauseReinstall:
+		return "An earlier build made this installation, or its trust records are older than the installation, so its entry cannot be checked. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+	case install.RepairCauseUnreadable:
+		return "The installation's entry witself-service-host could not be checked. Run witself local status."
+	case install.RepairCauseIncomplete:
+		if got.Reason == install.RepairOperationOpen && got.Unfinished {
+			return ""
+		}
+		return unchecked + "an installation or a removal of this cell did not finish. Run witself local status."
+	}
+	switch {
+	case got.Entry.Cancelled:
+		return "The command was cancelled before the entry witself-service-host was checked. Run it again."
+	case got.Entry.NoDescriptor:
+		return "If a removal of this cell was cut off, do not start the cell; run witself local remove again."
+	}
+	return "" // RepairCauseNothing has no sentence
+}
+
 // localRepairChanges names what this command changed itself: the changes it
 // saw, and after its first step those it cannot rule out.
 func localRepairChanges(got install.RepairResult) (changes string) {
+	changes = localRepairEntryWritten(got)
 	if got.RecordWriteFinished {
 		changes += "An interrupted write of the service record was finished. "
 	}

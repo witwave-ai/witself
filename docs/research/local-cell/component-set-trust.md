@@ -697,6 +697,26 @@ replaces nothing and is never discarded: it answers
 `activation_pending_reinstall`, and the installation must be removed and
 installed again.
 
+The root holds one more name, the entry: the symbolic link
+`witself-service-host` directly below it. Its text is `payload/`, the activated
+generation and the path of its service-host member. The installation writes it
+before the first activation. The entry selects nothing: the journal alone says
+which generation is activated. `Republish` restores an entry that is missing or
+names anything else, in one writer session, through the temporary name
+`.witself-service-host.next`. The caller gives the ID of the installation that it
+means. The session first checks the root's structure and takes its fences, so a
+root whose fences are held answers `installation_busy`, whichever installation it
+holds. After that a root that holds another installation answers
+`installation_invalid` before its journal, its trust records or its entry are
+judged. The result says whether the entry was right or was written, whether a
+write may have happened, and which name refused. Only a link of the same user is
+ever replaced; anything else found at the entry's name, or at the temporary name
+when the entry has to be written, answers `entry_invalid` with that name. While
+an activation is pending, or without an activated generation, the answer is
+`handoff_transition_invalid`. Nothing calls `Republish` automatically: its only
+caller is `witself local repair`, before it looks for a fault. Removal deletes
+the entry first.
+
 Retirement refuses an activated generation, a matching private service
 descriptor, or a running process with the generation host's executable identity.
 B3 native process-reference observation is Linux-only; unsupported hosts refuse retirement; their native process fixture is NOT RUN.

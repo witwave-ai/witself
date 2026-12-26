@@ -21,9 +21,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// repairFixture is a stopped cell with a verified, activated generation and
-// the service record that the released preparation writes. Its path is short,
-// because the control socket below it is limited to 107 bytes.
+// repairFixture is a stopped cell with a verified, activated generation, the
+// entry that names its host and the service record that the released preparation
+// writes. Its path is short, because the control socket below it is limited to
+// 107 bytes.
 func repairFixture(t *testing.T) string {
 	t.Helper()
 	for _, name := range []string{"WITSELF_HOME", "DSH_HOME"} {
@@ -44,6 +45,8 @@ func repairFixture(t *testing.T) string {
 	removeWrite(t, root, ".owner.lock", nil)
 	removeWrite(t, root, "run/operation.lock", nil)
 	removeStage(t, root)
+	_, err = trust.Republish(t.Context(), root, removeID)
+	removeMust(t, err)
 	removeMust(t, serviceDefaults().prepare(t.Context(), root, removeID))
 	removeMust(t, os.Mkdir(filepath.Join(root, "pg"), 0o700))
 	for _, name := range []string{"spool", "run", "journal", "logs", "tmp", "home"} {
@@ -172,6 +175,7 @@ func TestRepairNoHost(t *testing.T) {
 				want := RepairResult{
 					Reason: RepairRepaired, InstallationID: removeID, DesiredState: desired, Marked: true,
 					MayHaveChanged: true, StepsTaken: true, Registration: registration,
+					Entry: RepairEntry{State: RepairEntryRight},
 				}
 				switch registration {
 				case RepairRegistered:

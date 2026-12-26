@@ -327,8 +327,9 @@ func (r *Removal) removeFile(name string) error {
 	return err
 }
 
-// The entry goes first and durably, so nothing that a later step deletes is
-// ever missing below a root that still offers its entry.
+// The entry goes first and durably, so removal never leaves its own entry in
+// place below a root that it has begun to delete. A later local repair can
+// restore the entry.
 func (r *Removal) deleteEntry() error {
 	if err := r.removeFile(installationEntryName); err != nil {
 		return err

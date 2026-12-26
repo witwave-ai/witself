@@ -56,7 +56,8 @@ func TestInstallationEntryCreation(t *testing.T) {
 			if err := stageAcceptedGeneration(t.Context(), s, g, b.Archives, clock, DefaultPayloadBudget); err != nil {
 				return err
 			}
-			return publishInstallationEntry(t.Context(), s, nil, installationEntryText(g.Name, g.Host))
+			_, err := publishInstallationEntry(t.Context(), s, nil, installationEntryText(g.Name, g.Host))
+			return err
 		}))
 		j, err := loadHandoff(f.root)
 		requireInstallationPublishFixture(t, err)
@@ -70,7 +71,7 @@ func TestInstallationEntryCreation(t *testing.T) {
 		if _, err := ReadActivatedGeneration(t.Context(), f.root); err != ReasonHandoffTransition {
 			t.Fatalf("I2 reading the activated generation gave %v, want handoff_transition_invalid", err)
 		}
-		if err := Republish(t.Context(), f.root); err != ReasonHandoffTransition {
+		if _, err := Republish(t.Context(), f.root, testInstallationID); err != ReasonHandoffTransition {
 			t.Fatalf("I2 republishing gave %v, want handoff_transition_invalid", err)
 		}
 		requireUnchangedInstallation(t, f.root, before)
