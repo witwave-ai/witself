@@ -166,13 +166,27 @@ DECRYPTED_PROBE="$({
 [ "$DECRYPTED_PROBE" = "$ENCRYPTION_PROBE" ] || die "age recipient/identity preflight returned unexpected bytes"
 unset DECRYPTED_PROBE ENCRYPTION_PROBE
 
-docker info >/dev/null 2>&1 || die "Docker is unavailable"
-if [ -z "${DOCKER_HOST:-}" ]; then
+if [ "$RESTORE_STORAGE" = tmpfs ]; then
+  docker info >/dev/null 2>&1 || die "Docker is unavailable"
+fi
+if [ "$RESTORE_STORAGE" = volume ] && [ "${DOCKER_HOST+x}" = x ]; then
+  DOCKER_ENDPOINT="$DOCKER_HOST"
+  unset DOCKER_CONTEXT
+elif [ -z "${DOCKER_HOST:-}" ]; then
   if [ -z "${DOCKER_CONTEXT:-}" ]; then
     DOCKER_CONTEXT="$(docker context show)" || die "could not read the Docker context"
   fi
   [[ "$DOCKER_CONTEXT" =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*$ ]] || die "Docker returned an invalid context name"
   export DOCKER_CONTEXT
+fi
+if [ "$RESTORE_STORAGE" = volume ]; then
+  if [ -z "${DOCKER_HOST+x}" ]; then
+    DOCKER_ENDPOINT="$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$DOCKER_CONTEXT" 2>/dev/null)" ||
+      DOCKER_ENDPOINT=""
+  fi
+  [[ "$DOCKER_ENDPOINT" == unix://* ]] ||
+    die "--restore-storage volume requires a local Docker endpoint (unix socket); got a remote or unreadable endpoint"
+  docker info >/dev/null 2>&1 || die "Docker is unavailable"
 fi
 read_docker_daemon_id() {
   local id
@@ -181,6 +195,8 @@ read_docker_daemon_id() {
   printf '%s\n' "$id"
 }
 DOCKER_DAEMON_ID="$(read_docker_daemon_id)" || die "could not read the Docker daemon ID"
+printf 'Docker context: %s\n' "${DOCKER_HOST:-$DOCKER_CONTEXT}"
+printf 'Docker daemon: %s\n' "$DOCKER_DAEMON_ID"
 
 require_same_docker_daemon() {
   local id
@@ -322,8 +338,9 @@ preflight_restore_space() {
   else
     available_kib="$(
       docker run --rm --pull=never --network none --mount "type=volume,target=$RESTORE_MOUNT_PATH" \
-        "$RESTORE_IMAGE_ID" df -Pk "$RESTORE_MOUNT_PATH" |
+        --env LC_ALL=C "$RESTORE_IMAGE_ID" df -Pk "$RESTORE_MOUNT_PATH" |
         awk -v mount="$RESTORE_MOUNT_PATH" '
+          NR == 1 && $0 !~ /^Filesystem/ { exit 1 }
           NR == 2 && NF == 6 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ &&
             $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+%$/ && $6 == mount { available = $4 }
           END { if (NR != 2 || available == "") exit 1; print available }
@@ -353,8 +370,10 @@ DUMP_LOG="$SESSION_DIR/pg_dump.stderr"
 VERIFY_CONTAINER=""
 VERIFY_CONTAINER_ID=""
 VERIFY_CONTAINER_CREATED=false
+CONTAINER_REMOVED_BY_US=false
 VERIFY_VOLUME=""
 VERIFY_VOLUME_CREATED=false
+VOLUME_REMOVED_BY_US=false
 COMPLETED=false
 
 prove_name_absent() {
@@ -385,15 +404,27 @@ cleanup_verify_container() {
   if [ "$VERIFY_CONTAINER_CREATED" != true ]; then
     return 0
   fi
-  local label target="${VERIFY_CONTAINER_ID:-$VERIFY_CONTAINER}"
-  if label="$(docker container inspect --format '{{index .Config.Labels "com.witwave.witself.backup-id"}}' "$target" 2>/dev/null)"; then
+  local label identity id inspected=false
+  if [ -n "$VERIFY_CONTAINER_ID" ]; then
+    if label="$(docker container inspect --format '{{index .Config.Labels "com.witwave.witself.backup-id"}}' "$VERIFY_CONTAINER_ID" 2>/dev/null)"; then
+      inspected=true
+    fi
+  elif identity="$(docker container inspect --format '{{.Id}} {{index .Config.Labels "com.witwave.witself.backup-id"}}' "$VERIFY_CONTAINER" 2>/dev/null)"; then
+    id="${identity%% *}"
+    [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+    VERIFY_CONTAINER_ID="$id"
+    label="${identity#* }"
+    inspected=true
+  fi
+  if [ "$inspected" = true ]; then
     if [ "$label" != "$BACKUP_ID" ]; then
       ( printf 'error: refusing to remove unverified container %s\n' "$VERIFY_CONTAINER" >&3 ) 3>&2 2>/dev/null || true
       return 1
     fi
-    docker stop --time 10 "$target" >/dev/null 2>&1 || true
-    docker rm --volumes "$target" >/dev/null 2>&1 ||
-      docker rm --volumes --force "$target" >/dev/null 2>&1 || return 1
+    docker stop --time 10 "$VERIFY_CONTAINER_ID" >/dev/null 2>&1 || true
+    docker rm --volumes "$VERIFY_CONTAINER_ID" >/dev/null 2>&1 ||
+      docker rm --volumes --force "$VERIFY_CONTAINER_ID" >/dev/null 2>&1 || return 1
+    CONTAINER_REMOVED_BY_US=true
   fi
   if ! prove_docker_object_absent "$VERIFY_CONTAINER" docker ps --all --format '{{.Names}}' ||
     { [ -n "$VERIFY_CONTAINER_ID" ] &&
@@ -415,6 +446,7 @@ cleanup_verify_volume() {
       return 1
     fi
     docker volume rm "$VERIFY_VOLUME" >/dev/null 2>&1 || return 1
+    VOLUME_REMOVED_BY_US=true
   fi
   if ! prove_docker_object_absent "$VERIFY_VOLUME" docker volume ls --quiet; then
     ( printf 'error: could not prove restore volume %s is absent\n' "$VERIFY_VOLUME" >&3 ) 3>&2 2>/dev/null || true
@@ -719,6 +751,10 @@ done
   die "restored pgvector extension state does not match the source"
 
 cleanup_verify_target || die "could not clean up the disposable restore target"
+if [ "$CONTAINER_REMOVED_BY_US" != true ] ||
+  { [ "$RESTORE_STORAGE" = volume ] && [ "$VOLUME_REMOVED_BY_US" != true ]; }; then
+  die "could not confirm removal of the disposable restore target"
+fi
 
 VERIFIED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 require_same_docker_daemon || die "could not confirm the Docker daemon before writing the verified manifest"

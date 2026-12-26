@@ -1316,9 +1316,9 @@ identity, and a preloaded pgvector image matching the live PostgreSQL major.
 Then follow the invocations for the selected pair in
 [Civo PostgreSQL pre-migration backup](backup-and-recovery.md#civo-postgresql-pre-migration-backup).
 
-Do not change either GitOps values file until there are two current manifests,
-one for `civo-sandbox-use1-backup` and one for `civo-sandbox-use1-serving`, with all
-of these properties:
+Do not change either GitOps values file until there are two current manifests
+with all of these properties, one for each cell in the selected pair (by
+default, `civo-sandbox-use1-backup` and `civo-sandbox-use1-serving`).
 
 ```sh
 jq -e --arg version "$RELEASE_VERSION" '
@@ -1516,9 +1516,10 @@ scripts/roll-train.sh "$VERSION" \
 The host needs Bash, Git, authenticated `gh`, `jq`, Mike Farah's `yq`,
 `kubectl`, and `curl`, plus a configured Git author for signed-off commits.
 The backup-evidence route also requires the verifier and age bound described
-above and accepts only a reviewed cell pair in `BACKUP,SERVING` order: the default pair,
-or `civo-sandbox-use1-backup,civo-prod-use1-serving` for the production serving
-cell. Each wave forwards the selected pair to `roll-cell.sh` as
+above and accepts only a reviewed cell pair in `BACKUP,SERVING` order, either
+the default sandbox pair shown in the examples or
+`civo-sandbox-use1-backup,civo-prod-use1-serving` for the production serving cell.
+Each wave forwards the selected pair to `roll-cell.sh` as
 `--evidence-cells`, so the verifier checks those two databases. Any other
 `--cells` pair requires `--no-schema-change`.
 The script checks `gh auth status`, namespace access to `argocd` in each context
@@ -1658,8 +1659,9 @@ scripts/roll-train.sh "$VERSION" \
 ```
 
 Read the plan with `--dry-run` first, and pass `--serving-url` when the live
-host differs from the cell values. The same 24-hour evidence bound applies;
-add `--evidence-max-age DURATION` only to choose another allowed bound.
+host differs from the cell values. The same 24-hour evidence bound applies to
+the selected pair's manifests, including the production serving cell's
+manifest. Add `--evidence-max-age DURATION` only to choose another allowed bound.
 The production cell must be provisioned, reachable through its kube context
 and answering `/v1/version`, and
 `witself-admin` must be 0.0.315 or newer.
@@ -1715,10 +1717,11 @@ nothing. Add `--execute` to act. Each script ends with one line,
 `<script>: PASS ...` or `<script>: FAIL ...`, and exits nonzero on failure.
 Read that line, not a wrapper's exit code.
 
-This path covers the sandbox pair only: `civo-sandbox-use1-backup` and
-`civo-sandbox-use1-serving`. `release-chain.sh` stops at preflight while
-`civo-prod-use1-serving` is registered with the control plane. Roll that
-cell as "Two-wave roll (automated)" describes for the production pair.
+This path covers only the default sandbox pair shown in the rollout examples,
+`civo-sandbox-use1-backup` and `civo-sandbox-use1-serving`. `release-chain.sh`
+stops at preflight while `civo-prod-use1-serving` is registered with the
+control plane. Roll that cell as "Two-wave roll (automated)" describes for the
+production pair.
 This section is for releases without a schema change. A release that adds
 migrations needs the backups of [Back up both reviewed Civo databases before a migration](runbooks.md#back-up-both-reviewed-civo-databases-before-a-migration).
 It also needs a window and database settings that the founder approves for

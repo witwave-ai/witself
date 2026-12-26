@@ -24,17 +24,22 @@ import (
 )
 
 const (
-	producerCell      = "civo-sandbox-use1-serving"
-	producerRelease   = "1.2.3"
-	producerImage     = "pgvector/pgvector:pg18"
-	producerContext   = "civo-hermetic-test"
-	producerMount     = "/var/lib/postgresql"
-	producerLabel     = "com.witwave.witself.backup-id="
-	containerPrefix   = "witself-pgverify-"
-	volumePrefix      = "witself-pgverify-data-"
-	stubContainerID   = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	stubOtherID       = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-	stubDockerContext = "hermetic-docker+1"
+	producerCell       = "civo-sandbox-use1-serving"
+	producerRelease    = "1.2.3"
+	producerImage      = "pgvector/pgvector:pg18"
+	producerContext    = "civo-hermetic-test"
+	producerMount      = "/var/lib/postgresql"
+	producerLabel      = "com.witwave.witself.backup-id="
+	containerPrefix    = "witself-pgverify-"
+	volumePrefix       = "witself-pgverify-data-"
+	stubContainerID    = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	stubOtherID        = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	stubDockerContext  = "hermetic-docker+1"
+	stubRemoteHost     = "ssh://example.invalid"
+	stubLocalHost      = "unix:///hermetic/docker.sock"
+	stubIDLabelFormat  = `{{.Id}} {{index .Config.Labels "com.witwave.witself.backup-id"}}`
+	stubMountsFormat   = "{{json .Mounts}}"
+	stubVolLabelFormat = `{{index .Labels "com.witwave.witself.backup-id"}}`
 )
 
 func TestProducerScript(t *testing.T) {
@@ -105,6 +110,9 @@ func TestProducerScript(t *testing.T) {
 	t.Run("06_volume", func(t *testing.T) {
 		run := newRun(t, "volume", "", large, short, free)
 		id := run.requireVerified(t, "container volume", digest)
+		if !strings.HasPrefix(run.output, "Docker context: "+stubDockerContext+"\nDocker daemon: daemon-a\n") {
+			t.Fatalf("producer did not announce its Docker context and daemon:\n%s", run.output)
+		}
 		container, volume := producerNames(id)
 		if !strings.Contains(run.output, "Restoring into Docker volume "+volume+" (plaintext until removed)...") {
 			t.Fatalf("producer did not announce restore volume %s", volume)
@@ -166,8 +174,23 @@ func TestProducerScript(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			run := newRun(t, "volume", scenario, large, fit, free)
 			run.requireFailure(t, "could not start the disposable restore container")
-			run.requireStatus(t, "pending")
+			id := run.requireStatus(t, "pending")
 			run.requireRemoved(t)
+			if scenario == "10b_partial_detach" {
+				container, _ := producerNames(id)
+				if !slices.ContainsFunc(run.docker, func(call []string) bool {
+					return slices.Equal(call, []string{"container", "inspect", "--format", stubIDLabelFormat, container})
+				}) {
+					t.Fatal("partial detach cleanup did not inspect ID and label together by name")
+				}
+				if !slices.ContainsFunc(run.docker, func(call []string) bool {
+					return slices.Equal(call, []string{"stop", "--time", "10", stubContainerID})
+				}) || !slices.ContainsFunc(run.docker, func(call []string) bool {
+					return slices.Equal(call, []string{"rm", "--volumes", stubContainerID})
+				}) {
+					t.Fatal("partial detach cleanup did not stop and remove the inspected container ID")
+				}
+			}
 		})
 	}
 	t.Run("11_volume_label_changed", func(t *testing.T) {
@@ -371,10 +394,27 @@ func TestProducerScript(t *testing.T) {
 		for _, scenario := range []string{"dead_stdout", "dead_stdout_and_stderr"} {
 			t.Run(scenario, func(t *testing.T) {
 				run := newRun(t, "volume", scenario, large, fit, free)
+				_, volume := producerNames(run.requireStatus(t, "pending"))
+				detach := slices.IndexFunc(run.docker, func(call []string) bool {
+					return len(call) > 1 && call[0] == "run" && call[1] == "--detach"
+				})
+				if detach < 0 {
+					t.Fatal("closing the output pipe did not reach detach")
+				}
+				mount := slices.IndexFunc(run.docker[detach+1:], func(call []string) bool {
+					return slices.Equal(call, []string{"container", "inspect", "--format", stubMountsFormat, stubContainerID})
+				})
+				if mount < 0 {
+					t.Fatal("closing the output pipe interrupted the run before the mount check")
+				}
+				afterMount := run.docker[detach+1+mount+1:]
+				if len(afterMount) == 0 ||
+					!slices.Equal(afterMount[0], []string{"volume", "inspect", "--format", stubVolLabelFormat, volume}) {
+					t.Fatal("closing the output pipe interrupted the run before the mount-time volume-label check")
+				}
 				if run.exit != 141 {
 					t.Fatalf("closing the output pipe after detach exited %d, want 141:\n%s", run.exit, run.output)
 				}
-				run.requireStatus(t, "pending")
 				run.requireRemoved(t)
 			})
 		}
@@ -507,7 +547,7 @@ func TestProducerScript(t *testing.T) {
 		}
 	})
 	t.Run("31_df_row_shape", func(t *testing.T) {
-		for _, scenario := range []string{"five_df_fields", "spaces_in_df_filesystem", "wrong_df_mount", "invalid_df_blocks", "invalid_df_used"} {
+		for _, scenario := range []string{"five_df_fields", "spaces_in_df_filesystem", "wrong_df_mount", "invalid_df_blocks", "invalid_df_used", "two_df_rows_without_header"} {
 			t.Run(scenario, func(t *testing.T) {
 				run := newRun(t, "volume", scenario, large, fit, free)
 				run.requireEarlyRefusal(t, "could not read Docker volume free space")
@@ -526,6 +566,51 @@ func TestProducerScript(t *testing.T) {
 	})
 	t.Run("33_prove_name_absent_without_tempfile", func(t *testing.T) {
 		testProducerAbsenceProof(t, bash, dirs, string(scriptBytes))
+	})
+	t.Run("34_positive_removal", func(t *testing.T) {
+		t.Run("tmpfs_reversible_daemon", func(t *testing.T) {
+			run := newRun(t, "tmpfs", "tmpfs_reversible_daemon", large, fit, free)
+			run.requireFailure(t, "could not confirm removal of the disposable restore target")
+			run.requireStatus(t, "pending")
+			if len(run.entries(t, "containers")) != 1 {
+				t.Fatal("the restore container on daemon B did not survive")
+			}
+		})
+		t.Run("volume_missing_at_cleanup", func(t *testing.T) {
+			run := newRun(t, "volume", "volume_missing_at_cleanup", large, fit, free)
+			run.requireFailure(t, "could not confirm removal of the disposable restore target")
+			run.requireStatus(t, "pending")
+			if len(run.entries(t, "containers")) != 0 {
+				t.Fatal("the restore container was not removed before the unavailable volume")
+			}
+			run.requireNoVolumeRemoval(t)
+		})
+	})
+	t.Run("35_docker_endpoint", func(t *testing.T) {
+		const refusal = "--restore-storage volume requires a local Docker endpoint (unix socket); got a remote or unreadable endpoint"
+		t.Run("remote_host_volume", func(t *testing.T) {
+			run := newRun(t, "volume", "remote_host", large, fit, free)
+			run.requireEarlyRefusal(t, refusal)
+			if len(run.docker) != 0 {
+				t.Fatalf("remote DOCKER_HOST refusal invoked Docker: %q", run.docker)
+			}
+		})
+		t.Run("remote_host_tmpfs", func(t *testing.T) {
+			run := newRun(t, "tmpfs", "remote_host", large, fit, free)
+			run.requireVerified(t, "container tmpfs", digest)
+			if !strings.HasPrefix(run.output, "Docker context: "+stubRemoteHost+"\nDocker daemon: daemon-a\n") {
+				t.Fatalf("producer did not announce its Docker host and daemon:\n%s", run.output)
+			}
+			run.requireRemoved(t)
+		})
+		t.Run("remote_context_volume", func(t *testing.T) {
+			run := newRun(t, "volume", "remote_context", large, fit, free)
+			run.requireEarlyRefusal(t, refusal)
+			if len(run.docker) != 2 || !slices.Equal(run.docker[0], []string{"context", "show"}) ||
+				!slices.Equal(run.docker[1], []string{"context", "inspect", "--format", "{{.Endpoints.docker.Host}}", stubDockerContext}) {
+				t.Fatalf("remote context refusal invoked Docker beyond endpoint lookup: %q", run.docker)
+			}
+		})
 	})
 }
 
@@ -637,6 +722,16 @@ exec "$@"
 		"STUB_DIR=" + bin, "STUB_ROOT=" + root, "STUB_BINARY=" + binary, "STUB_SCENARIO=" + scenario,
 		"STUB_SIZE=" + size, "STUB_MEMORY=" + memory, "STUB_AVAILABLE=" + available,
 		"GORACE=atexit_sleep_ms=0",
+	}
+	if testing.CoverMode() != "" {
+		coverDir := filepath.Join(root, "cover")
+		if err := os.Mkdir(coverDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Env = append(cmd.Env, "GOCOVERDIR="+coverDir)
+	}
+	if scenario == "remote_host" {
+		cmd.Env = append(cmd.Env, "DOCKER_HOST="+stubRemoteHost)
 	}
 	var output []byte
 	if scenario == "dead_stdout" || scenario == "dead_stdout_and_stderr" {
@@ -1047,7 +1142,6 @@ func stubPrint(value string) int {
 
 func (s producerStub) docker(args []string) int {
 	const labelFormat = `{{index .Config.Labels "com.witwave.witself.backup-id"}}`
-	const volumeLabelFormat = `{{index .Labels "com.witwave.witself.backup-id"}}`
 	const namesFormat = "{{.Names}}"
 	imageID := "sha256:" + strings.Repeat("ab", 32)
 
@@ -1057,11 +1151,16 @@ func (s producerStub) docker(args []string) int {
 	if slices.Equal(args, []string{"context", "show"}) {
 		return stubPrint(stubDockerContext)
 	}
-	if os.Getenv("DOCKER_CONTEXT") != stubDockerContext {
+	if os.Getenv("DOCKER_HOST") != stubRemoteHost && os.Getenv("DOCKER_CONTEXT") != stubDockerContext {
 		s.append("stub-errors", []byte("Docker call did not use the pinned context\n"))
 		return 97
 	}
 	switch {
+	case slices.Equal(args, []string{"context", "inspect", "--format", "{{.Endpoints.docker.Host}}", stubDockerContext}):
+		if s.scenario == "remote_context" {
+			return stubPrint("tcp://example.invalid:2376")
+		}
+		return stubPrint(stubLocalHost)
 	case slices.Equal(args, []string{"info", "--format", "{{.ID}}"}):
 		if s.afterCatalog() {
 			switch s.scenario {
@@ -1091,15 +1190,18 @@ func (s producerStub) docker(args []string) int {
 		return s.inspectContainer(args[2], "")
 	case len(args) == 5 && slices.Equal(args[:4], []string{"container", "inspect", "--format", labelFormat}):
 		return s.inspectContainer(args[4], "label")
-	case len(args) == 5 && slices.Equal(args[:4], []string{"container", "inspect", "--format", "{{json .Mounts}}"}):
+	case len(args) == 5 && slices.Equal(args[:4], []string{"container", "inspect", "--format", stubIDLabelFormat}):
+		return s.inspectContainer(args[4], "id_and_label")
+	case len(args) == 5 && slices.Equal(args[:4], []string{"container", "inspect", "--format", stubMountsFormat}):
 		return s.inspectContainer(args[4], "mounts")
-	case len(args) == 5 && slices.Equal(args[:4], []string{"volume", "inspect", "--format", volumeLabelFormat}):
+	case len(args) == 5 && slices.Equal(args[:4], []string{"volume", "inspect", "--format", stubVolLabelFormat}):
 		if !validStubName(args[4], volumePrefix) {
 			return 97
 		}
 		label, found := s.read(filepath.Join("volumes", args[4]))
 		_, restored := s.read("restored")
-		if !found || s.proofDaemonUnavailable() || (restored && s.scenario == "volume_inspect_fails") {
+		missingAtCleanup := s.scenario == "volume_missing_at_cleanup" && s.afterCatalog()
+		if !found || s.proofDaemonUnavailable() || missingAtCleanup || (restored && s.scenario == "volume_inspect_fails") {
 			return 1
 		}
 		return stubPrint(label)
@@ -1176,7 +1278,9 @@ func (s producerStub) resolveContainer(ref string) (string, int) {
 	default:
 		return "", 97
 	}
-	if s.proofDaemonUnavailable() {
+	// The restore commands reach daemon B through the catalog query. Daemon A
+	// answers the initial and cleanup queries and never had this container.
+	if s.proofDaemonUnavailable() || (s.scenario == "tmpfs_reversible_daemon" && s.afterCatalog()) {
 		return "", 1
 	}
 	for _, entry := range s.entries("containers") {
@@ -1200,8 +1304,14 @@ func (s producerStub) inspectContainer(ref, format string) int {
 			return 1
 		}
 	}
-	label, volume, _ := s.containerState(name)
+	label, volume, id := s.containerState(name)
 	switch format {
+	case "id_and_label":
+		if !validStubName(ref, containerPrefix) {
+			return 97
+		}
+		s.write("container-id-issued", "")
+		return stubPrint(id + " " + label)
 	case "label":
 		if s.scenario == "container_replaced" && s.afterCatalog() {
 			if _, replaced := s.read("container-name-reused"); !replaced {
@@ -1262,6 +1372,10 @@ func (s producerStub) seedContainerCollision() {
 func (s producerStub) list(kind string, ids bool) int {
 	if s.proofDaemonUnavailable() {
 		s.write("untrusted-daemon-listing", "")
+		return 0
+	}
+	if (kind == "containers" && s.scenario == "tmpfs_reversible_daemon") ||
+		(kind == "volumes" && s.scenario == "volume_missing_at_cleanup" && s.afterCatalog()) {
 		return 0
 	}
 	if _, done := s.read("restored"); done && s.scenario == "listings_fail" {
@@ -1338,10 +1452,14 @@ func (s producerStub) run(args []string, imageID string) int {
 		strings.Contains(args[8], "postgres --version") && strings.Contains(args[8], "/extension/vector.control") {
 		return stubPrint("postgres (PostgreSQL) 18.4")
 	}
-	if len(args) == 10 && slices.Equal(args[:4], isolated) &&
-		slices.Equal(args[4:], []string{"--mount", "type=volume,target=" + producerMount, imageID, "df", "-Pk", producerMount}) {
+	if len(args) == 12 && slices.Equal(args[:4], isolated) &&
+		slices.Equal(args[4:], []string{"--mount", "type=volume,target=" + producerMount, "--env", "LC_ALL=C", imageID, "df", "-Pk", producerMount}) {
 		const header = "Filesystem 1024-blocks Used Available Capacity Mounted on"
-		fmt.Println(header)
+		if s.scenario == "two_df_rows_without_header" {
+			fmt.Printf("/dev/other 9000000 1 %s 1%% %s\n", os.Getenv("STUB_AVAILABLE"), producerMount)
+		} else {
+			fmt.Println(header)
+		}
 		if s.scenario != "one_df_line" {
 			available := os.Getenv("STUB_AVAILABLE")
 			if s.scenario == "invalid_df_number" {

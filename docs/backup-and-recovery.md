@@ -1696,9 +1696,10 @@ reclassified.
 Before changing either cell's GitOps image or chart to a release that may
 advance the schema, create a separate logical
 backup with [`scripts/civo-pre-migration-backup.sh`](../scripts/civo-pre-migration-backup.sh).
-This is a hard gate for both `civo-sandbox-use1-backup` and
-`civo-sandbox-use1-serving`; an account-level R2 snapshot or the existence of the
-persistent volume does not satisfy it.
+This is a hard gate for both databases in the selected pair, including its
+serving cell. The examples show the default pair of `civo-sandbox-use1-backup`
+and `civo-sandbox-use1-serving`. An account-level R2 snapshot or the existence
+of the persistent volume does not satisfy it.
 
 The script is intentionally narrower than a general database administration
 tool:
@@ -1751,6 +1752,12 @@ the source database size and estimates the required restore space. It adds
 one eighth of the source size for growth, twice the source size plus 64 MiB
 for WAL (capped at 2048 MiB), and 52 MiB for initialization and filesystem
 overhead to the source size.
+
+The procedure assumes the operator has exclusive control of one local Docker
+daemon for the run, with nothing else creating, renaming, or removing
+`witself-pgverify-*` containers or volumes on it. Volume mode refuses a
+non-local endpoint. Run the script in the foreground with normal signal
+handling, without `nohup` or backgrounding.
 
 Use `--restore-storage tmpfs` (the default) when Docker's total memory covers
 the estimate plus 512 MiB. The check does not subtract memory used by other
@@ -1827,7 +1834,12 @@ it refuses to certify cleanup if the daemon changes. If Docker stops answering,
 the script waits. Interrupt it, and if the script still does not end, kill it
 and follow the cleanup procedure below.
 
-Once Docker is available, look up the objects using the interrupted run's backup ID:
+Before treating an empty listing as proof of absence or removing any object,
+confirm that your commands reach the same Docker daemon the run used. Compare
+`docker context show` (or the `DOCKER_HOST` value if the run used one) and
+`docker info --format '{{.ID}}'` with the run's `Docker context:` and
+`Docker daemon:` lines. Once they match, look up the objects using the
+interrupted run's backup ID.
 
 ```sh
 docker ps --all --filter "label=com.witwave.witself.backup-id=<backup id>"
@@ -1856,7 +1868,7 @@ the binary's absolute path as `WITSELF_ADMIN_BIN` because the train changes dire
 verification. If building it, run the snippet from the root of that checkout.
 Start the release chain only on PASS and keep the same binary for both waves.
 For `--max-age`, use the same value as `--evidence-max-age` if you override it.
-The evidence must still be younger than the limit when the second wave runs.
+The evidence age must be at or below the limit when the second wave runs.
 The verification example shows the default sandbox pair.
 
 ```sh
@@ -1879,22 +1891,23 @@ drill whose restored schema version equals the source schema version, with
 zero invalid indexes, zero unvalidated constraints, a matching pgvector
 state, and a cleaned disposable target; the intended `target_release`; a
 ciphertext whose size and SHA-256 match both the manifest and the sidecar
-checksum file; internally consistent, non-future timestamps; and owner-only
-permissions on the artifact directory and all three files. A `pending`
-manifest, a tampered or truncated artifact, a renamed directory, an extra
-file in the artifact directory, duplicate evidence for one cell, or a
-missing cell all fail closed with a nonzero exit.
+checksum file; internally consistent timestamps up to five minutes in the
+future; and owner-only permissions on the artifact directory and all three
+files. A `pending` manifest, a tampered or truncated artifact, a renamed
+directory, an extra file in the artifact directory, duplicate evidence for one
+cell, or a missing cell all fail closed with a nonzero exit.
 
-Output is deliberately count-only — no path, backup id, cell name,
-checksum, or manifest value appears — so it is safe to keep with rollout
-evidence, and failure output uses only bounded classifications. The verifier
-checks the exact three-file layout and streams ciphertext hashing in constant
-memory. It rejects more than 32 GiB of ciphertext to bound hashing work. That
+The output includes the report schema, the intended release, the result,
+counts, and bounded failure classifications. It omits artifact paths, backup
+IDs, cell names, checksums, and manifest contents, so it is safe to keep with
+rollout evidence. The verifier checks the exact three-file layout and streams
+ciphertext hashing in constant memory. It rejects more than 32 GiB of
+ciphertext to bound hashing work. That
 limit exceeds the largest volume currently provisioned for a reviewed cell
 (30 GiB). Review the bound before provisioning a larger volume.
-`--evidence-out FILE` additionally writes the same count-only
-JSON summary create-only with mode 0600 and never overwrites an existing
-file; record it alongside the manifest's `backup_id` and
+`--evidence-out FILE` additionally writes the same report as JSON, creates
+the file with mode 0600, and never overwrites an existing file. Record it
+alongside the manifest's `backup_id` and
 `ciphertext_sha256` in the private rollout record. `--cell CELL` (repeatable)
 narrows the required-cell set within the three reviewed cells for partial checks;
 other cell names are rejected. `--max-age DURATION`
