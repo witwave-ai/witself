@@ -107,18 +107,23 @@ for (const family of ['linux', 'windows']) {
   });
 }
 
+const otherUbuntu = c => {
+  Object.assign(c[0].annotations, {os: 'Ubuntu 26.04', version: '26.04.1 LTS', build: '26.04.1', kernel: '7.0.0-48-generic'});
+  c[0].uri = 'pkg:generic/ubuntu@26.04.1?arch=amd64';
+};
 for (const [name, change] of [
   ['no notes', (_, p) => { p.warnedTests = []; }],
-  ['the other Ubuntu', (_, _p, c) => { Object.assign(c[0].annotations, {os: 'Ubuntu 26.04', version: '26.04.1 LTS', build: '26.04.1', kernel: '7.0.0-48-generic'}); c[0].uri = 'pkg:generic/ubuntu@26.04.1?arch=amd64'; }],
+  ['the other Ubuntu', (_, _p, c) => { otherUbuntu(c); }],
   ['an Ubuntu before its first update', (_, _p, c) => { Object.assign(c[0].annotations, {version: '24.04 LTS', build: '24.04'}); c[0].uri = 'pkg:generic/ubuntu@24.04?arch=amd64'; }],
   ['the other processor', (s, _p, c) => { s.subject[0].name = `witself_${version}_linux_arm64.tar.gz`; c[0].annotations.arch = 'arm64'; c[0].uri = 'pkg:generic/ubuntu@24.04.5?arch=arm64'; }],
   ['a step that failed', (_, p) => { p.result = 'FAILED'; p.failedTests = p.passedTests.splice(4, 1); }],
-  ['a run that was cut off', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 5); p.failedTests = ['reached the end']; }],
-  ['a run that was cut off after a failure', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 5); p.failedTests = ['lists the AI tools', 'reached the end']; }],
-  ['a run that stopped in the middle and still cleaned up', (_, p) => { p.result = 'FAILED'; p.passedTests = [...steps.linux.slice(0, 5), 'after removing it, it is gone']; p.failedTests = ['reached the end']; }],
+  ['a run that was cut off', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 5); p.failedTests = ['reached the end']; p.warnedTests = []; }],
+  ['a run that was cut off after a failure', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 5); p.failedTests = ['lists the AI tools', 'reached the end']; p.warnedTests = []; }],
+  ['a run that stopped in the middle and still cleaned up', (_, p) => { p.result = 'FAILED'; p.passedTests = [...steps.linux.slice(0, 5), 'after removing it, it is gone']; p.failedTests = ['reached the end']; p.warnedTests = ['files-left-after-removal']; }],
   ['a run whose installation failed', (_, p) => { p.result = 'FAILED'; p.passedTests = ['starts clean']; p.failedTests = ['install with the public command', 'reached the end']; p.warnedTests = []; }],
   ['a run that was cut off right after the installation', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 2); p.failedTests = ['reached the end']; p.warnedTests = []; }],
   ['a version updated from an older line', (_, _p, c) => { c[3].uri = `https://github.com/${repository}/releases/tag/v0.99.100`; }],
+  ['a run of an hour', (_, _p, c) => { c[4].annotations.started = '2026-12-22T01:14:44Z'; }],
   ['a clock that is a little ahead', (_, _p, c) => { c[4].annotations.finished = '2026-12-22T03:05:00Z'; }],
 ]) test(`accepted: ${name}`, () => { assert.deepEqual(checkRecord(record('linux', change), version, now).predicate, statement('linux', change).predicate); });
 
@@ -173,6 +178,8 @@ for (const [name, message, change, family = 'linux'] of [
   ['a code and more', 'predicate.warnedTests[6] is not on the closed list', (_, p) => { p.warnedTests[6] += ': 5 items'; }],
   ['a note twice', 'predicate.warnedTests[1] is repeated or out of order', (_, p) => { p.warnedTests[1] = p.warnedTests[0]; }],
   ['a note of the other system', 'predicate.warnedTests[7] is not on the closed list', (_, p) => { p.warnedTests.push('claude-folder-left-after-removal'); }],
+  ['the notes of a run that was cut off before them', 'predicate.warnedTests[0] is about a step without a result', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 5); p.failedTests = ['reached the end']; }],
+  ['one note more than the run got to', 'predicate.warnedTests[1] is about a step without a result', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 8); p.failedTests = ['reached the end']; p.warnedTests = notes.slice(0, 2); }],
   ['a line break in a note', 'predicate.warnedTests[0] is not on the closed list', (_, p) => { p.warnedTests[0] = 'x\n::notice::y'; }],
 
   ['a missing part', 'predicate.configuration does not have its five parts', (_, p) => { p.configuration.pop(); }],
@@ -198,6 +205,20 @@ for (const [name, message, change, family = 'linux'] of [
   ['a kernel with a name', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { c[0].annotations.kernel = '6.8.0-155-generic-lab'; }],
   ['a platform of another processor', `${part(0)}.annotations.arch is not the processor of that download`, (_, _p, c) => { c[0].annotations.arch = 'arm64'; }],
   ['a Linux record from a laptop', `${part(0)}.annotations.kind is not the kind of machine the lab has for that system`, (_, _p, c) => { c[0].annotations.kind = 'laptop'; }],
+  ['a name in front of the kernel', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { c[0].annotations.kernel = 'zebra 6.8.0-155-generic'; }],
+  ['a name in front of the kernel of the other Ubuntu', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { otherUbuntu(c); c[0].annotations.kernel = 'zebra 7.0.0-48-generic'; }],
+  ['a name behind the kernel of the other Ubuntu', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { otherUbuntu(c); c[0].annotations.kernel = '7.0.0-48-generic-lab'; }],
+  ['a kernel without its first dot', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { c[0].annotations.kernel = '6x8.0-155-generic'; }],
+  ['a kernel without its second dot', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { c[0].annotations.kernel = '6.8x0-155-generic'; }],
+  ['a kernel of the other Ubuntu without its first dot', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { otherUbuntu(c); c[0].annotations.kernel = '7x0.0-48-generic'; }],
+  ['a kernel of the other Ubuntu without its second dot', `${part(0)}.annotations.kernel is not a kernel of that system`, (_, _p, c) => { otherUbuntu(c); c[0].annotations.kernel = '7.0x0-48-generic'; }],
+  ['an Ubuntu version without its first dot', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { Object.assign(c[0].annotations, {version: '24x04.5 LTS', build: '24x04.5'}); c[0].uri = 'pkg:generic/ubuntu@24x04.5?arch=amd64'; }],
+  ['an Ubuntu version without its second dot', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { Object.assign(c[0].annotations, {version: '24.04x5 LTS', build: '24.04x5'}); c[0].uri = 'pkg:generic/ubuntu@24.04x5?arch=amd64'; }],
+  ['the other Ubuntu version without its first dot', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { otherUbuntu(c); Object.assign(c[0].annotations, {version: '26x04.1 LTS', build: '26x04.1'}); c[0].uri = 'pkg:generic/ubuntu@26x04.1?arch=amd64'; }],
+  ['the other Ubuntu version without its second dot', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { otherUbuntu(c); Object.assign(c[0].annotations, {version: '26.04x1 LTS', build: '26.04x1'}); c[0].uri = 'pkg:generic/ubuntu@26.04x1?arch=amd64'; }],
+  ['a name in front of the version of the other Ubuntu', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { otherUbuntu(c); c[0].annotations.version = 'zebra 26.04.1 LTS'; }],
+  ['a name behind the version of the other Ubuntu', `${part(0)}.annotations.version is not a version of that system`, (_, _p, c) => { otherUbuntu(c); c[0].annotations.version = '26.04.1 LTS zebra'; }],
+  ['a Windows build without its dot', `${part(0)}.annotations.build is not a build of that version`, (_, _p, c) => { c[0].annotations.build = '26300x10251'; c[0].uri = 'pkg:generic/windows@26300x10251?arch=amd64'; }, 'windows'],
   ['an image that is no digest', `${part(0)}.annotations.image_sha256 is not a SHA-256`, (_, _p, c) => { c[0].annotations.image_sha256 = 'not a digest'; }],
   ['a kernel on Windows', `${part(0)}.annotations has an unknown field`, (_, _p, c) => { c[0].annotations.kernel = '6.8.0-155-generic'; }, 'windows'],
   ['the day Windows was installed', `${part(0)}.annotations has an unknown field`, (_, _p, c) => { c[0].annotations.installed = '2026-12-20T01:14:12Z'; }, 'windows'],
@@ -212,6 +233,7 @@ for (const [name, message, change, family = 'linux'] of [
   ['a test that may have been changed', `${part(2)}.annotations.changedSinceCommit is not false`, (_, _p, c) => { c[2].annotations.changedSinceCommit = 'false'; }],
   ['an update from elsewhere', `${part(3)}.uri is not the page of a release`, (_, _p, c) => { c[3].uri = 'https://example.test/releases/tag/v1.2.2'; }],
   ['an update from an address that only looks the same', `${part(3)}.uri is not the page of a release`, (_, _p, c) => { c[3].uri = `https://githubXcom/${repository}/releases/tag/v1.2.2`; }],
+  ['an update from the releases of somebody else', `${part(3)}.uri is not the page of a release`, (_, _p, c) => { c[3].uri = 'https://github.com/zebra/witself/releases/tag/v1.2.2'; }],
   ['an update from no version', `${part(3)}.uri is not the page of a release`, (_, _p, c) => { c[3].uri += '-rc1'; }],
   ['an update from itself', `${part(3)}.uri is not lower than the tested version`, (_, _p, c) => { c[3].uri = `https://github.com/${repository}/releases/tag/v${version}`; }],
   ['an update from a newer version', `${part(3)}.uri is not lower than the tested version`, (_, _p, c) => { c[3].uri = `https://github.com/${repository}/releases/tag/v1.10.0`; }],
@@ -221,8 +243,36 @@ for (const [name, message, change, family = 'linux'] of [
   ['a time without a zone', `${part(4)}.annotations.started is not a time in the form 2026-12-26T02:13:15Z`, (_, _p, c) => { c[4].annotations.started = '2026-12-22T02:13:15'; }],
   ['a run that ends before it starts', `${part(4)}.annotations.finished is not after started`, (_, _p, c) => { c[4].annotations.finished = '2026-12-22T02:13:14Z'; }],
   ['a run that ends when it starts', `${part(4)}.annotations.finished is not after started`, (_, _p, c) => { c[4].annotations.finished = c[4].annotations.started; }],
+  ['a record made later from a kept text', `${part(4)}.annotations.finished is more than an hour after started`, (_, _p, c) => { c[4].annotations.started = '2026-12-22T01:14:43Z'; }],
   ['a run that ends in the future', `${part(4)}.annotations.finished is in the future`, (_, _p, c) => { c[4].annotations.finished = '2026-12-22T03:05:01Z'; }],
 ]) test(`refused: ${name}`, () => { assert.equal(refusal(record(family, change)), message); });
+
+test('a note is accepted only in a run that got as far as the note', () => {
+  const last = {'fact-list-names-no-sign-up': 'before sign-in: fact list stops cleanly', 'self-show-names-no-sign-up': 'before sign-in: self show stops cleanly',
+    'install-claude-names-no-sign-up': 'before sign-in: install claude stops cleanly', 'account-help-not-accepted': 'before sign-in: install claude stops cleanly',
+    'install-help-not-accepted': 'before sign-in: install claude stops cleanly', 'update-not-accepted': 'before sign-in: install claude stops cleanly',
+    'files-left-after-removal': 'after removing it, it is gone', 'claude-folder-left-after-removal': 'after removing it, it is gone'};
+  for (const family of ['linux', 'windows']) {
+    // The run stopped after each step in turn. Its last step passed or failed: both are a result.
+    for (let done = 2; done < steps[family].length; done += 1) {
+      for (const lastStep of ['passed', 'failed']) {
+        for (const code of machines[family].notes) {
+          const text = record(family, (_, p) => {
+            p.result = 'FAILED';
+            p.passedTests = steps[family].slice(0, lastStep === 'passed' ? done : done - 1);
+            p.failedTests = [...steps[family].slice(p.passedTests.length, done), 'reached the end'];
+            p.warnedTests = [code];
+          });
+          // Windows cleans up before its removal step, also after a run that stopped in the middle.
+          const fits = steps[family].indexOf(last[code]) < done || (family === 'windows' && code.endsWith('-after-removal'));
+          const about = `${code}, ${family}, ${done} steps, the last one ${lastStep}`;
+          if (fits) assert.doesNotThrow(() => checkRecord(text, version, now), about);
+          else assert.equal(refusal(text), 'predicate.warnedTests[0] is about a step without a result', about);
+        }
+      }
+    }
+  }
+});
 
 // Every place of a record, as [path, value, change-it function], so that no field can be left out of the closed lists.
 function places(root) {
@@ -504,6 +554,8 @@ test('the workflow mode refuses before it asks GitHub anything, and never repeat
   assert.deepEqual(start(JSON.stringify({inputs: {version: '1.2.4', record: record()}})), refused('subject[0].name is not a download of the version to sign for'));
   // The clock is the real one, also when it is about signing.
   assert.deepEqual(start(JSON.stringify({inputs: {version, record: record('linux', (_, _p, c) => { c[4].annotations.finished = '2999-01-01T00:00:00Z'; })}})), refused(`${part(4)}.annotations.finished is in the future`));
+  const soon = new Date(Date.now() + 10 * 60_000).toISOString().replace(/\.\d+Z$/, 'Z');
+  assert.deepEqual(start(JSON.stringify({inputs: {version, record: record('linux', (_, _p, c) => { c[4].annotations.finished = soon; })}})), refused(`${part(4)}.annotations.finished is in the future`));
   // No program called gh can be found here: the first question fails, and no file is written.
   const [status, stdout, stderr] = start(JSON.stringify({inputs: {version, record: record()}}));
   assert.deepEqual([status, stdout, stderr], refused('the tested version has no public release'));

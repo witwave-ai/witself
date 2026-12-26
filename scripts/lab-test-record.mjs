@@ -23,6 +23,11 @@ const predicateType = 'https://in-toto.io/attestation/test-result/v0.1';
 // The first two steps. Without them a run says nothing about the release.
 const cleanStart = 'starts clean';
 const installation = 'install with the public command';
+// The steps with a note.
+const factList = 'before sign-in: fact list stops cleanly';
+const selfShow = 'before sign-in: self show stops cleanly';
+const installClaude = 'before sign-in: install claude stops cleanly';
+const removal = 'after removing it, it is gone';
 // The steps of the lab's install test in the order they run. The second value names the only system that has the step.
 const stepList = [
   [cleanStart],
@@ -33,9 +38,9 @@ const stepList = [
   ['help works'],
   ['lists the AI tools'],
   ['a wrong command is refused by name'],
-  ['before sign-in: fact list stops cleanly'],
-  ['before sign-in: self show stops cleanly'],
-  ['before sign-in: install claude stops cleanly'],
+  [factList],
+  [selfShow],
+  [installClaude],
   ['installing twice works'],
   ['a version that does not exist is refused'],
   ['and the installed one still works'],
@@ -43,24 +48,25 @@ const stepList = [
   ['updating from the older version works'],
   ['the installer leaves nothing extra behind'],
   ['one entry in PATH, not several', 'windows'],
-  ['after removing it, it is gone'],
+  [removal],
   ['reached the end'],
 ];
 
-// What a newcomer may stumble over; it never changes the result. A record carries only the code, this is its meaning.
+// What a newcomer may stumble over; it never changes the result. A record carries only the code, this is its meaning. The
+// third value is the last step before the note: a run without a result of that step did not get as far as the note.
 const noteList = [
-  ['fact-list-names-no-sign-up', 'Before sign-in, "witself fact list" does not tell a newcomer to create an account.'],
-  ['self-show-names-no-sign-up', 'Before sign-in, "witself self show" does not tell a newcomer to create an account.'],
-  ['install-claude-names-no-sign-up', 'Before sign-in, "witself install claude" does not tell a newcomer to create an account.'],
-  ['account-help-not-accepted', '"witself account --help" is not accepted.'],
-  ['install-help-not-accepted', '"witself install --help" is not accepted.'],
-  ['update-not-accepted', '"witself update" is not accepted.'],
-  ['files-left-after-removal', 'After the program was removed, files it had made were still in the user folder.'],
-  ['claude-folder-left-after-removal', 'After the program was removed, a .claude folder it had made was still there, without Claude Code.', 'windows'],
+  ['fact-list-names-no-sign-up', 'Before sign-in, "witself fact list" does not tell a newcomer to create an account.', factList],
+  ['self-show-names-no-sign-up', 'Before sign-in, "witself self show" does not tell a newcomer to create an account.', selfShow],
+  ['install-claude-names-no-sign-up', 'Before sign-in, "witself install claude" does not tell a newcomer to create an account.', installClaude],
+  ['account-help-not-accepted', '"witself account --help" is not accepted.', installClaude],
+  ['install-help-not-accepted', '"witself install --help" is not accepted.', installClaude],
+  ['update-not-accepted', '"witself update" is not accepted.', installClaude],
+  ['files-left-after-removal', 'After the program was removed, files it had made were still in the user folder.', removal],
+  ['claude-folder-left-after-removal', 'After the program was removed, a .claude folder it had made was still there, without Claude Code.', removal, 'windows'],
 ];
 
 export const stepsOf = family => stepList.filter(([, only]) => !only || only === family).map(([name]) => name);
-export const notesOf = family => noteList.filter(([, , only]) => !only || only === family).map(([code]) => code);
+export const notesOf = family => noteList.filter(([, , , only]) => !only || only === family).map(([code]) => code);
 
 const families = {
   linux: {program: 'witself', installer: 'install.sh', script: 'customer-linux.sh', processors: ['amd64', 'arm64'], archive: 'tar.gz'},
@@ -87,6 +93,7 @@ const parts = [
 
 const maximumBytes = 32 * 1024;
 const clockSkew = 5 * 60 * 1000;
+const longestRun = 60 * 60 * 1000;
 const number = String.raw`(?:0|[1-9]\d{0,4})`;
 const releaseNumber = String.raw`${number}\.${number}\.${number}`;
 const releasedVersion = new RegExp(`^${releaseNumber}$`);
@@ -257,11 +264,14 @@ export function checkRecord(record, version, now) {
   const finished = time(full.annotations.finished, `${where[4]}.annotations.finished`);
   if (started >= finished) fail(`${where[4]}.annotations.finished is not after started`);
   if (finished > now + clockSkew) fail(`${where[4]}.annotations.finished is in the future`);
+  // The lab stops a test after eight minutes. So after more than an hour the record was not made right after its run, but later, from
+  // a kept text: then its end is not the end of the run, and its commit and its test may be others too.
+  if (finished - started > longestRun) fail(`${where[4]}.annotations.finished is more than an hour after started`);
 
   const steps = stepsOf(familyName);
   const passed = inOrder(predicate.passedTests, steps, 'predicate.passedTests');
   const failed = inOrder(predicate.failedTests, steps, 'predicate.failedTests');
-  inOrder(predicate.warnedTests, notesOf(familyName), 'predicate.warnedTests');
+  const warned = inOrder(predicate.warnedTests, notesOf(familyName), 'predicate.warnedTests');
   equal(predicate.result, failed.length === 0 ? 'PASSED' : 'FAILED', 'predicate.result', 'the result of its steps');
   if (passed.some(step => failed.includes(step))) fail('predicate.failedTests has a step that also passed');
   // A step in neither list did not run to its end: the test says something about a step only after it. That is so only in
@@ -278,6 +288,13 @@ export function checkRecord(record, version, now) {
   if (!passed.includes(installation) && !failed.includes(installation)) {
     fail(`predicate has no result of "${installation}", so the run did not reach the product`);
   }
+  // A note is about something that ran. The Windows test cleans up before its removal step, also after a run that stopped in the
+  // middle. So there a machine that was lost right after that leaves the note without the step.
+  warned.forEach((code, index) => {
+    const [, , step] = noteList.find(([name]) => name === code);
+    if (passed.includes(step) || failed.includes(step) || (step === removal && familyName === 'windows')) return;
+    fail(`predicate.warnedTests[${index}] is about a step without a result`);
+  });
   return {version: tested, older, archive, program, predicate, started};
 }
 
