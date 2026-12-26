@@ -606,6 +606,14 @@ test('the workflow test turns red for each of these changes, for its own reason'
   });
 });
 
+test('pull requests and main run this test in CI', () => {
+  const [ci] = parse([read('.github/workflows/ci.yml')]);
+  assert.ok(Object.hasOwn(ci.on, 'pull_request') && ci.on.push.branches.includes('main'));
+  const found = Object.entries(ci.jobs).flatMap(([job, {steps = []}]) => steps.filter(step => String(step.run).includes('scripts/lab-test-record.test.mjs')).map(step => [job, step]));
+  assert.deepEqual(found.map(([job]) => job), ['helm-full']);
+  assert.deepEqual([found[0][1].run, found[0][1].if, found[0][1]['continue-on-error']], ['node --test scripts/lab-test-record.test.mjs', undefined, undefined]);
+});
+
 // ---- Asks GitHub, reads only: WITSELF_LAB_RECORD_NETWORK=1 with a signed-in gh.
 
 test('the real release 0.0.346 passes, and its signatures can be read without a right', {

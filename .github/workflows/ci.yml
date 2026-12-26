@@ -1774,6 +1774,9 @@ jobs:
       - name: security scan workflow contract checks
         timeout-minutes: 5
         run: bash scripts/test-security-scan-workflow.sh
+      - name: lab test record and its workflow contract checks
+        timeout-minutes: 5
+        run: node --test scripts/lab-test-record.test.mjs
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
