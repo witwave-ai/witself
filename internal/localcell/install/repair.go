@@ -27,8 +27,9 @@ const (
 	RepairBinariesUnavailable RepairReason = "binaries_unavailable"
 	RepairNotStopped          RepairReason = "not_stopped"
 	RepairWriteFailed         RepairReason = "write_failed"
-	// These two say what the entry needs. They stand in place of RepairNone when
-	// the repair changed nothing, so they never hide a fault.
+	// These two say what the entry or the record service/binding.json needs. They
+	// stand in place of RepairNone when the repair changed nothing, so they never
+	// hide a fault.
 	RepairEntryBlocked      RepairReason = "entry_blocked"
 	RepairReinstallRequired RepairReason = "reinstall_required"
 )
