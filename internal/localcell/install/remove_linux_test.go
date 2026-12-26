@@ -973,6 +973,17 @@ func removeDecodeDescriptor(t *testing.T, raw string) localcell.ServiceDescripto
 	return d
 }
 
+// removeOnlyStopped requires that the descriptor asks for the stopped state now
+// and that nothing else in it changed but its revision.
+func removeOnlyStopped(t *testing.T, before, after string) {
+	t.Helper()
+	want, now := removeDecodeDescriptor(t, before), removeDecodeDescriptor(t, after)
+	want.DesiredState, want.Revision = "stopped", now.Revision
+	if !reflect.DeepEqual(now, want) {
+		t.Fatalf("the service record is %+v, want %+v", now, want)
+	}
+}
+
 // removeOutdate replaces the journal by one of an earlier build.
 func removeOutdate(t *testing.T, r RemoveRequest) {
 	t.Helper()
@@ -1096,6 +1107,23 @@ func TestRemoveStopsUnseenPostgres(t *testing.T) {
 			t.Fatal("PostgreSQL survived the removal")
 		}
 	})
+	// A record of a generation that is not installed gives no programs, and the
+	// descriptor's generation is not tried in its place.
+	for _, recorded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("not_installed/recorded_%t", recorded), func(t *testing.T) {
+			r, _, _ := removeStopFixture(t)
+			removeBinding(t, r.Root, bindingTestRecord(t, removeOtherGeneration))
+			pid := removeUnseenPostgres(t, r.Root)
+			if !recorded {
+				removeMust(t, os.Remove(filepath.Join(r.Root, "run/postgres.json")))
+				removeUnmatchedPostgres(t, r.Root, pid)
+			}
+			got, err := Remove(t.Context(), r)
+			if want := (RemoveResult{AccountID: "account"}); err != RemoveBusy || got != want || !removeLives(t, pid) {
+				t.Fatalf("the removal gave %v with %+v, want busy with %+v and a live PostgreSQL", err, got, want)
+			}
+		})
+	}
 	// Without the record the first removal has no programs either, but only the
 	// next one sees that PostgreSQL runs.
 	withoutRecord := func(t *testing.T, installed bool) {
@@ -1107,6 +1135,7 @@ func TestRemoveStopsUnseenPostgres(t *testing.T) {
 		removeDescribe(t, d, payload)
 		pid := removeUnseenPostgres(t, r.Root)
 		start, _ := removeChildIdentity(t, pid)
+		before := removeSnapshot(t, filepath.Dir(r.Root))
 		got, err := Remove(t.Context(), r)
 		if want := (RemoveResult{AccountID: "account"}); err != RemoveBusy || got != want || !removeLives(t, pid) {
 			t.Fatalf("the first removal gave %v with %+v, want busy with %+v and a live PostgreSQL", err, got, want)
@@ -1116,12 +1145,17 @@ func TestRemoveStopsUnseenPostgres(t *testing.T) {
 		if record.PID != pid || record.StartTime != start {
 			t.Fatal("the repair did not record the PostgreSQL that it found")
 		}
-		if now := removeDecodeDescriptor(t, string(fixtureBytes(t, filepath.Join(r.Root, removeDescriptor)))); now.DesiredState != "stopped" {
-			t.Fatalf("the requested state is %q", now.DesiredState)
-		}
+		removeOnlyStopped(t, before[filepath.Join(r.Root, removeDescriptor)].data, string(fixtureBytes(t, filepath.Join(r.Root, removeDescriptor))))
 		steps := removeSteps(t, string(fixtureBytes(t, filepath.Join(r.Root, "journal/operations.jsonl"))))
 		if !slices.Equal(steps, []string{"start operation started", "start postgres started", "start revert_stop started", "start revert_stop failed"}) {
 			t.Fatalf("the journal holds %q", steps)
+		}
+		after := removeSnapshot(t, filepath.Dir(r.Root))
+		for _, name := range []string{"run/postgres.json", removeDescriptor, "journal/operations.jsonl"} {
+			after[filepath.Join(r.Root, name)] = before[filepath.Join(r.Root, name)]
+		}
+		if !maps.Equal(before, after) {
+			t.Fatal("the first removal changed something else")
 		}
 		removeKept(t, r, RemoveBusy, RemoveResult{AccountID: "account", BindingUnusable: true})
 		if !removeLives(t, pid) {
@@ -1188,6 +1222,11 @@ func TestRemoveForeignBinding(t *testing.T) {
 		{"entry_descriptor", func(t *testing.T, _ *removeManager, d localcell.ServiceDescriptor) int {
 			removeDescribe(t, d, removeEntryPayload(d.Root))
 			return removeLivePostgres(t, d.Root)
+		}},
+		{"entry_descriptor_and_operation", func(t *testing.T, _ *removeManager, d localcell.ServiceDescriptor) int {
+			removeDescribe(t, d, removeEntryPayload(d.Root))
+			removeOpenOperation(t, d.Root, "start")
+			return 0
 		}},
 		{"operation_without_manager", func(t *testing.T, manager *removeManager, d localcell.ServiceDescriptor) int {
 			removeLogin(t, d.Root)
@@ -1325,18 +1364,22 @@ func TestRemoveEntryDescriptor(t *testing.T) {
 		}
 	})
 	// A live process counts, whether or not it is the recorded one.
-	t.Run("unmatched", func(t *testing.T) {
-		r, manager, d := removeStopFixture(t)
-		removeDescribe(t, d, removeEntryPayload(r.Root))
-		pid := removeChild(t)
-		removeProcess(t, r.Root, "postgres", pid, "wrong")
-		removeProcess(t, r.Root, "postmaster", pid, "")
-		removeUnmatchedPostgres(t, r.Root, pid)
-		removeKept(t, r, RemoveBusy, RemoveResult{AccountID: "account", BindingUnusable: true})
-		if !removeLives(t, pid) || slices.Contains(manager.calls, "remove") {
-			t.Fatal("the refusal ended the process or removed a unit")
-		}
-	})
+	for _, recorded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unmatched/recorded_%t", recorded), func(t *testing.T) {
+			r, manager, d := removeStopFixture(t)
+			removeDescribe(t, d, removeEntryPayload(r.Root))
+			pid := removeChild(t)
+			if recorded {
+				removeProcess(t, r.Root, "postgres", pid, "wrong")
+			}
+			removeProcess(t, r.Root, "postmaster", pid, "")
+			removeUnmatchedPostgres(t, r.Root, pid)
+			removeKept(t, r, RemoveBusy, RemoveResult{AccountID: "account", BindingUnusable: true})
+			if !removeLives(t, pid) || slices.Contains(manager.calls, "remove") {
+				t.Fatal("the refusal ended the process or removed a unit")
+			}
+		})
+	}
 	// Without a live PostgreSQL no program is needed.
 	t.Run("nothing_runs", func(t *testing.T) {
 		r, _, d := removeStopFixture(t)
@@ -1455,9 +1498,7 @@ func TestRemoveUnsettled(t *testing.T) {
 				}
 				after := removeSnapshot(t, filepath.Dir(r.Root))
 				if name := filepath.Join(r.Root, removeDescriptor); row.stopped {
-					if now := removeDecodeDescriptor(t, after[name].data); now.DesiredState != "stopped" {
-						t.Fatalf("removal %d left the requested state %q", run, now.DesiredState)
-					}
+					removeOnlyStopped(t, before[name].data, after[name].data)
 					after[name] = before[name]
 				}
 				if !maps.Equal(before, after) {
