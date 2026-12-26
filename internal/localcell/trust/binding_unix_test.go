@@ -232,6 +232,12 @@ func bindingTestOnly(t *testing.T, root string, before map[string]installationEn
 	}
 }
 
+// bindingTestLeftover says whether a name below the root is a temporary file of
+// a write in the service folder.
+func bindingTestLeftover(name string) bool {
+	return strings.HasPrefix(name, "service/.handoff-tmp-")
+}
+
 // bindingTestTimes is every name below the root with its identity and its times.
 func bindingTestTimes(t *testing.T, root string) map[string][3]any {
 	t.Helper()
@@ -384,6 +390,12 @@ func TestServiceBindingRepublish(t *testing.T) {
 			}
 		})
 	}
+	// The greatest size of a record is no damage: 4096 bytes, one less than the
+	// file of B5 that is over the limit.
+	t.Run("B8b", func(t *testing.T) {
+		c.reset(t, entryRight, good+strings.Repeat(" ", 4096-len(good)), c.cut())
+		run(t, RepublishResult{Right: true, BindingRight: true}, nil, nil)
+	})
 	for _, e := range entries[1:] {
 		t.Run("B9/"+e.name, func(t *testing.T) {
 			c.reset(t, e.name, bindingTestStale, "")
@@ -402,8 +414,13 @@ func TestServiceBindingRepublish(t *testing.T) {
 			t.Fatal("the fixture's journal is not ahead of the activated row")
 		}
 		bindingTestPut(t, f.root, servicebinding.FileName, bindingTestStale)
-		_, got, err := bindingTestRun(t.Context(), t, f.root, nil)
+		before := installationSnapshot(t, f.root)
+		steps, got, err := bindingTestRun(t.Context(), t, f.root, nil)
 		bindingTestRequire(t, got, err, bound(entries[1].result), nil)
+		if !slices.Equal(steps, slices.Concat(entrySteps, bindingTestSteps)) {
+			t.Fatalf("the republication announced %q", steps)
+		}
+		bindingTestOnly(t, f.root, before, entry, record)
 		pair.Revision = bindingTestStaleRevision + 1
 		bindingTestIs(t, f.root, pair)
 		if text, _ := entryTestLeaf(t, f.root, entry); text != installationEntryText(a.Name, a.Host) {
@@ -430,11 +447,13 @@ func TestServiceBindingRepublish(t *testing.T) {
 			t.Fatal("the fixture is not two switches ahead")
 		}
 		bindingTestPut(t, f.root, servicebinding.FileName, bindingTestEncode(t, first))
+		before := installationSnapshot(t, f.root)
 		steps, got, err := bindingTestRun(t.Context(), t, f.root, nil)
 		bindingTestRequire(t, got, err, bound(entries[1].result), nil)
 		if !slices.Equal(steps, slices.Concat(entrySteps, bindingTestSteps)) {
 			t.Fatalf("the republication announced %q", steps)
 		}
+		bindingTestOnly(t, f.root, before, entry, record)
 		pair.Revision = 2
 		bindingTestIs(t, f.root, pair)
 	})
@@ -483,20 +502,28 @@ func TestServiceBindingRepublish(t *testing.T) {
 	})
 
 	// A failed read is not repeated and is never an absence. The entry is not
-	// restored then, and one that was right is still said to be right.
+	// restored then, and one that was right is still said to be right. The folder
+	// is judged before the name in it, so a link there is not what refuses.
 	for _, row := range []struct {
 		name, record, descriptor, path string
 		mode                           os.FileMode
+		put                            func(*testing.T)
 	}{
-		{"B14/descriptor", "", c.cut(), "service/" + bindingTestDescriptorName, 0644},
-		{"B14/folder_absent", "", "", "service", 0755},
-		{"B14/folder_stale", bindingTestStale, "", "service", 0755},
-		{"B14b/stale", bindingTestStale, "", "service", 0500},
-		{"B14b/absent", "", c.cut(), "service", 0500},
+		{"B14/descriptor", "", c.cut(), "service/" + bindingTestDescriptorName, 0644, nil},
+		{"B14/descriptor_damaged", "{", c.cut(), "service/" + bindingTestDescriptorName, 0644, nil},
+		{"B14/descriptor_greatest", greatest(other), c.cut(), "service/" + bindingTestDescriptorName, 0644, nil},
+		{"B14/folder_absent", "", "", "service", 0755, nil},
+		{"B14/folder_stale", bindingTestStale, "", "service", 0755, nil},
+		{"B14b/stale", bindingTestStale, "", "service", 0500, nil},
+		{"B14b/absent", "", c.cut(), "service", 0500, nil},
+		{"B14b/link", "", c.cut(), "service", 0500, foreign["link"]},
 	} {
 		for i, want := range []RepublishResult{refused(right), refused(RepublishResult{})} {
 			t.Run(row.name+"/"+entries[i].name, func(t *testing.T) {
 				c.reset(t, entries[i].name, row.record, row.descriptor)
+				if row.put != nil {
+					row.put(t)
+				}
 				c.chmod(t, row.path, row.mode)
 				run(t, want, ReasonStateIO, nil)
 			})
@@ -561,6 +588,7 @@ func TestServiceBindingRepublish(t *testing.T) {
 	for _, at := range bindingTestSteps[:2] {
 		t.Run("B24/"+at, func(t *testing.T) {
 			c.reset(t, entryRight, bindingTestStale, "")
+			before := installationSnapshot(t, c.root)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			steps, got, err := bindingTestRun(ctx, t, c.root, func(step string) {
@@ -572,12 +600,14 @@ func TestServiceBindingRepublish(t *testing.T) {
 			if ctx.Err() == nil || !slices.Equal(steps, bindingTestSteps) {
 				t.Fatalf("the cancellation at %q left the steps %q", at, steps)
 			}
+			bindingTestOnly(t, c.root, before, record)
 			bindingTestIs(t, c.root, c.advanced())
 		})
 	}
 	for _, e := range entries[:2] {
 		t.Run("B25/"+e.name, func(t *testing.T) {
 			c.reset(t, e.name, bindingTestStale, "")
+			before := installationSnapshot(t, c.root)
 			var got RepublishResult
 			err := withWriterSession(t.Context(), c.root, func(s *writerSession) error {
 				var err error
@@ -588,6 +618,7 @@ func TestServiceBindingRepublish(t *testing.T) {
 			})
 			want := RepublishResult{MayHaveWritten: e.result.MayHaveWritten, BindingMayHaveWritten: true, BindingDue: true}
 			bindingTestRequire(t, republishOutcome(got, err), err, want, ReasonInstallationInvalid)
+			bindingTestOnly(t, c.root, before, slices.Concat(e.changed, []string{record})...)
 			bindingTestIs(t, c.root, c.advanced())
 		})
 	}
@@ -643,7 +674,7 @@ func TestServiceBindingFailures(t *testing.T) {
 		failing,
 		{"B19/refused", begun, mode(0500), ReasonStateIO, RepublishResult{BindingDue: true, BindingRefused: true}},
 	}
-	// attempt gives the answer, the announced steps, and the service folder as the
+	// attempt gives the answer, the announced steps, and the whole root as the
 	// change left it.
 	attempt := func(t *testing.T, f failure, entry string) (got RepublishResult, steps []string, changed map[string]installationEntry, err error) {
 		t.Helper()
@@ -651,7 +682,7 @@ func TestServiceBindingFailures(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
 		change := func() {
 			f.change(t)
-			changed = installationSnapshot(t, dir)
+			changed = installationSnapshot(t, c.root)
 		}
 		ctx := &bindingTestContext{Context: t.Context()}
 		if f.at == second && entry == entryRight {
@@ -693,29 +724,27 @@ func TestServiceBindingFailures(t *testing.T) {
 				if !slices.Equal(steps, announced) {
 					t.Fatalf("the republication announced %q, want %q", steps, announced)
 				}
-				// The step leaves the folder as the change made it, without a
-				// temporary file of its own.
-				after := installationSnapshot(t, dir)
-				maps.DeleteFunc(changed, func(name string, _ installationEntry) bool { return strings.HasPrefix(name, ".handoff-tmp-") })
-				for _, tree := range []map[string]installationEntry{changed, after} {
-					folder := tree["."]
-					folder.links = 0
-					tree["."] = folder
+				// The step leaves the root as the change made it, without a temporary
+				// file of its own.
+				if len(changed) == 0 {
+					t.Fatal("the row made no change")
 				}
-				if len(changed) == 0 || !maps.Equal(changed, after) {
-					t.Fatal("the failed republication changed the service folder")
-				}
+				maps.DeleteFunc(changed, func(name string, _ installationEntry) bool { return bindingTestLeftover(name) })
+				bindingTestOnly(t, c.root, changed)
 				if text, _ := entryTestLeaf(t, c.root, installationEntryName); text != c.text {
 					t.Fatal("the entry is not right after the failed republication")
 				}
 			})
 		}
 	}
-	// A moved root makes the session refuse at the step, as in T8.
+	// A moved root makes the session refuse at the step, as in T8. The writer has
+	// made its temporary file by the rename, and it cannot remove the file while
+	// the root is away: exactly that one stays.
 	for i, step := range bindingTestSteps[:2] {
 		for _, entry := range []string{entryRight, entryMissing} {
 			t.Run("B19/"+step+"/"+entry, func(t *testing.T) {
 				c.reset(t, entry, bindingTestStale, "")
+				before := installationSnapshot(t, c.root)
 				aside := c.root + ".aside"
 				_, got, err := bindingTestRun(t.Context(), t, c.root, func(current string) {
 					if current == step {
@@ -727,6 +756,22 @@ func TestServiceBindingFailures(t *testing.T) {
 				bindingTestRequire(t, got, err, want, ReasonInstallationInvalid)
 				if raw := bindingTestRaw(t, c.root); raw != bindingTestStale {
 					t.Fatalf("the refused republication left the record %q", raw)
+				}
+				var changed []string
+				for name := range installationSnapshot(t, c.root) {
+					if bindingTestLeftover(name) {
+						changed = append(changed, name)
+					}
+				}
+				if len(changed) != i {
+					t.Fatalf("the refused republication left the temporary files %q, want %d", changed, i)
+				}
+				if entry == entryMissing {
+					changed = append(changed, installationEntryName)
+				}
+				bindingTestOnly(t, c.root, before, changed...)
+				if text, _ := entryTestLeaf(t, c.root, installationEntryName); text != c.text {
+					t.Fatal("the entry is not right after the refused republication")
 				}
 			})
 		}
