@@ -479,13 +479,131 @@ test('the command works through a link to its folder', t => {
 
 // ---- The workflow.
 
-test('the workflow signs what this script checked, as the type it checked', () => {
-  const workflow = readFileSync(new URL('../.github/workflows/lab-test-record.yml', import.meta.url), 'utf8');
-  assert.ok(workflow.includes(`predicate-type: ${predicateType}\n`));
-  assert.ok(workflow.includes('subject-checksums: ${{ runner.temp }}/lab-test-record/subjects.txt\n'));
-  assert.ok(workflow.includes('predicate-path: ${{ runner.temp }}/lab-test-record/predicate.json\n'));
-  assert.ok(workflow.includes("if: github.ref == 'refs/heads/main'\n"));
-  assert.ok(!/run:.*\$\{\{/.test(workflow), 'an input must reach a command only through the environment');
+const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+const workflowText = read('.github/workflows/lab-test-record.yml');
+// Ruby reads YAML here as in the other workflow checks of this repository. YAML 1.1 takes the name `on` for true.
+const parse = texts => JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', `
+  puts JSON.generate(JSON.parse(STDIN.read).map { |text| data = YAML.safe_load(text, aliases: false); data['on'] = data.delete(true); data })
+`], {encoding: 'utf8', input: JSON.stringify(texts)}));
+
+const exactMain = {name: 'Require the exact main branch', run: 'test "$GITHUB_REF" = refs/heads/main'};
+const files = '${{ runner.temp }}/lab-test-record';
+
+function assertWorkflow(text, workflow) {
+  const same = (actual, expected, message) => assert.deepEqual(actual, expected, message);
+  const jobs = workflow.jobs ?? {};
+  const steps = Object.values(jobs).flatMap(job => job.steps ?? []);
+  const strings = value => (typeof value === 'string' ? [value] : value !== null && typeof value === 'object' ? Object.values(value).flatMap(strings) : []);
+
+  same(Object.keys(workflow.on), ['workflow_dispatch'], 'it is started by hand only');
+  same(Object.entries(workflow.on.workflow_dispatch.inputs).map(([name, input]) => [name, input.required, input.type, Object.keys(input).length]),
+    [['version', true, 'string', 3], ['record', true, 'string', 3]], 'its inputs are the version and the record, both without a default');
+  // The runner prints env and with, and an expression inside a command is put into it as text.
+  const expressions = strings(workflow).flatMap(value => value.match(/\$\{\{.*?\}\}/gs) ?? []);
+  same(expressions.filter(value => !['${{ github.token }}', '${{ runner.temp }}'].includes(value)), [], 'no expression can hold an input');
+  assert.ok(steps.every(step => !String(step.run ?? '').includes('${{')), 'no command holds an expression');
+  assert.ok(!/GITHUB_EVENT_PATH|github\.event|inputs\./.test(strings(jobs).join('\n')), 'no step names an input or the event');
+  assert.ok(!/continue-on-error|always\(\)|cancelled\(\)|failure\(\)/.test(strings(jobs).concat(places(jobs).map(({path}) => path)).join('\n')), 'no failure is ignored');
+  same(workflow.concurrency, {group: 'lab-test-record', 'cancel-in-progress': false}, 'one run at a time, and a running one is never cancelled');
+
+  same(workflow.permissions, {}, 'no right is given to every job');
+  same(jobs.check?.permissions, {contents: 'read'}, 'the job that reads the record may only read');
+  same(jobs.sign?.permissions, {'id-token': 'write', attestations: 'write'}, 'the job that signs may only sign');
+  for (const [name, job] of Object.entries(jobs)) {
+    same(job.if, "github.ref == 'refs/heads/main'", `${name} runs on main only`);
+    same(job.steps[0], exactMain, `${name} first asks for exactly main`);
+    same(job['runs-on'], 'ubuntu-24.04', `${name} runs on a pinned hosted runner`);
+    same(job['timeout-minutes'], 10, `${name} ends in time`);
+  }
+  same(jobs.sign?.needs, 'check', 'nothing is signed before the check has passed');
+
+  const uses = text.split('\n').filter(line => /^\s*(?:-\s+)?uses:/.test(line)).map(line => line.replace(/^\s*(?:-\s+)?uses:\s*/, ''));
+  same(uses.length, steps.filter(step => step.uses).length, 'every action is on a line of its own');
+  for (const use of uses) assert.match(use, /^actions\/[a-z-]+@[0-9a-f]{40} # v\d+(?:\.\d+\.\d+)?$/, 'every action is pinned by commit, with its version');
+  const ci = read('.github/workflows/ci.yml');
+  for (const step of steps.filter(({uses: name}) => name && !name.startsWith('actions/attest@'))) assert.ok(ci.includes(`uses: ${step.uses} `), `${step.uses.split('@')[0]} has the commit CI uses`);
+  same(steps.filter(step => step.env).map(step => [step.name, step.env]), [['Check the record against the release', {GH_TOKEN: '${{ github.token }}'}]], 'only the check against the release gets the token');
+
+  const action = step => ({...step, uses: step.uses?.split('@')[0]});
+  same(jobs.check.steps.slice(1).map(action), [
+    {uses: 'actions/checkout', with: {'persist-credentials': false}},
+    {uses: 'actions/setup-node', with: {'node-version': 22}},
+    {name: 'Self-test the record check', run: 'node --test scripts/lab-test-record.test.mjs', uses: undefined},
+    {name: 'Check the record against the release', env: {GH_TOKEN: '${{ github.token }}'}, run: 'node scripts/lab-test-record.mjs "$RUNNER_TEMP/lab-test-record"', uses: undefined},
+    {uses: 'actions/upload-artifact', with: {name: 'lab-test-record', path: files, 'if-no-files-found': 'error', 'retention-days': 1}},
+  ], 'the first job tests, checks and hands over');
+  same(jobs.sign.steps.slice(1).map(action), [
+    {uses: 'actions/download-artifact', with: {name: 'lab-test-record', path: files}},
+    {name: 'Sign the record', uses: 'actions/attest', with: {'subject-checksums': `${files}/subjects.txt`, 'predicate-type': predicateType, 'predicate-path': `${files}/predicate.json`}},
+  ], 'the second job signs what was handed over, and runs no script of ours');
+  same([Object.keys(workflow).sort(), Object.keys(jobs), Object.keys(jobs.check).sort(), Object.keys(jobs.sign).sort()], [
+    ['concurrency', 'jobs', 'name', 'on', 'permissions'], ['check', 'sign'],
+    ['if', 'permissions', 'runs-on', 'steps', 'timeout-minutes'], ['if', 'needs', 'permissions', 'runs-on', 'steps', 'timeout-minutes'],
+  ], 'nothing else is set');
+}
+
+test('the workflow checks without the right to sign, and signs only what was checked', () => {
+  assertWorkflow(workflowText, parse([workflowText])[0]);
+});
+
+test('the workflow test turns red for each of these changes, for its own reason', () => {
+  const release = '      - name: Check the record against the release\n        env:\n';
+  const main = '      - name: Require the exact main branch\n        run: test "$GITHUB_REF" = refs/heads/main\n';
+  const ifMain = "    if: github.ref == 'refs/heads/main'\n";
+  const selfTest = '        run: node --test scripts/lab-test-record.test.mjs\n';
+  const command = '        run: node scripts/lab-test-record.mjs "$RUNNER_TEMP/lab-test-record"\n';
+  const rows = [
+    ['a tag instead of a commit', /actions\/attest@[0-9a-f]{40} # v4\.2\.2/, 'actions/attest@v4', 'every action is pinned by commit, with its version'],
+    ['a branch instead of a commit', /actions\/checkout@[0-9a-f]{40} # v7\.0\.1/, 'actions/checkout@main', 'every action is pinned by commit, with its version'],
+    ['another commit of a shared action', /setup-node@949feb24/, 'setup-node@949feb25', 'actions/setup-node has the commit CI uses'],
+    ['more rights for the check', '      contents: read\n', '      contents: write\n', 'the job that reads the record may only read'],
+    ['the right to sign for the check', '      contents: read\n', '      contents: read\n      id-token: write\n', 'the job that reads the record may only read'],
+    ['the right to store signatures for the check', '      contents: read\n', '      contents: read\n      attestations: write\n', 'the job that reads the record may only read'],
+    ['more rights for the signing', '      attestations: write\n', '      attestations: write\n      contents: write\n', 'the job that signs may only sign'],
+    ['all rights for the signing', /permissions:\n {6}id-token: write\n {6}attestations: write\n/, 'permissions: write-all\n', 'the job that signs may only sign'],
+    ['all rights for every job', 'permissions: {}\n', 'permissions: write-all\n', 'no right is given to every job'],
+    ['a check that may fail', command, `${command}        continue-on-error: true\n`, 'no failure is ignored'],
+    ['a check job that may fail', '  check:\n', '  check:\n    continue-on-error: true\n', 'no failure is ignored'],
+    ['a signing after a failed check', `    needs: check\n${ifMain}`, "    needs: check\n    if: always() && github.ref == 'refs/heads/main'\n", 'no failure is ignored'],
+    ['a signing beside the check', '    needs: check\n', '', 'nothing is signed before the check has passed'],
+    ['the record in env', release, `${release}          LAB_RECORD: \${{ inputs.record }}\n`, 'no expression can hold an input'],
+    ['the record in the env of every job', 'jobs:\n', 'env:\n  LAB_RECORD: ${{ github.event.inputs.record }}\njobs:\n', 'no expression can hold an input'],
+    ['the record in the title of the run', 'name: lab-test-record\n\n', 'name: lab-test-record\nrun-name: ${{ inputs.record }}\n\n', 'no expression can hold an input'],
+    ['the whole event in env', release, `${release}          EVENT: \${{ toJSON(github) }}\n`, 'no expression can hold an input'],
+    ['the record in with', '          node-version: 22\n', '          node-version: 22\n          cache: ${{ inputs.record }}\n', 'no expression can hold an input'],
+    ['the record in a command', selfTest, '        run: echo "${{ inputs.record }}"\n', 'no expression can hold an input'],
+    ['the record in a command of several lines', selfTest, `        run: |\n          echo \${{ inputs.record }}\n          node --test scripts/lab-test-record.test.mjs\n`, 'no expression can hold an input'],
+    ['another expression in a command', selfTest, '        run: echo ${{ runner.temp }}\n', 'no command holds an expression'],
+    ['the event printed', selfTest, '        run: cat "$GITHUB_EVENT_PATH"\n', 'no step names an input or the event'],
+    ['no exact test in the check', new RegExp(main.replace(/[$()]/g, '\\$&')), '', 'check first asks for exactly main'],
+    ['no exact test before the signing', new RegExp(`(?<=attestations: write\\n {4}steps:\\n)${main.replace(/[$()]/g, '\\$&')}`), '', 'sign first asks for exactly main'],
+    ['an exact test that lets everything through', 'run: test "$GITHUB_REF" = refs/heads/main\n', 'run: test "$GITHUB_REF" = refs/heads/main || true\n', 'check first asks for exactly main'],
+    ['a check on any branch', ifMain, '', 'check runs on main only'],
+    ['no concurrency group', /concurrency:\n.*\n.*\n/, '', 'one run at a time, and a running one is never cancelled'],
+    ['a start that cancels a running one', 'cancel-in-progress: false', 'cancel-in-progress: true', 'one run at a time, and a running one is never cancelled'],
+    ['a group for each run', 'group: lab-test-record', 'group: lab-test-record-${{ github.run_id }}', 'no expression can hold an input'],
+    ['also on push', 'on:\n', 'on:\n  push:\n    branches: [main]\n', 'it is started by hand only'],
+    ['a record that may be left out', "        description: The record as JSON; run lab-test-record.mjs --check on it first\n        required: true\n", "        description: The record\n        required: false\n", 'its inputs are the version and the record, both without a default'],
+    ['the token for a whole job', '    timeout-minutes: 10\n    permissions:\n      contents: read\n', '    timeout-minutes: 10\n    env:\n      GH_TOKEN: ${{ github.token }}\n    permissions:\n      contents: read\n', 'nothing else is set'],
+    ['the token for the self-test', selfTest, `        env:\n          GH_TOKEN: \${{ github.token }}\n${selfTest}`, 'only the check against the release gets the token'],
+    ['no self-test', `      - name: Self-test the record check\n${selfTest}`, '', 'the first job tests, checks and hands over'],
+    ['no check', /      - name: Check the record against the release\n(?: {8}.*\n)+/, '', 'only the check against the release gets the token'],
+    ['a checkout that keeps its token', '          persist-credentials: false\n', '          persist-credentials: true\n', 'the first job tests, checks and hands over'],
+    ['another Node', 'node-version: 22', 'node-version: latest', 'the first job tests, checks and hands over'],
+    ['another file to sign', 'lab-test-record/predicate.json', 'lab-test-record/other.json', 'the second job signs what was handed over, and runs no script of ours'],
+    ['another type of record', `predicate-type: ${predicateType}`, 'predicate-type: https://slsa.dev/provenance/v1', 'the second job signs what was handed over, and runs no script of ours'],
+    ['a script in the signing job', '      - name: Sign the record\n', '      - run: node scripts/lab-test-record.mjs x\n      - name: Sign the record\n', 'the second job signs what was handed over, and runs no script of ours'],
+    ['a runner that moves', 'runs-on: ubuntu-24.04', 'runs-on: ubuntu-latest', 'check runs on a pinned hosted runner'],
+  ];
+  const changed = rows.map(([name, from, to]) => {
+    const text = workflowText.replace(from, () => to);
+    assert.notEqual(text, workflowText, `${name}: nothing was changed`);
+    return text;
+  });
+  parse(changed).forEach((workflow, index) => {
+    const [name, , , message] = rows[index];
+    assert.throws(() => assertWorkflow(changed[index], workflow), error => { assert.equal(error.message.split('\n')[0], message, name); return true; }, name);
+  });
 });
 
 // ---- Asks GitHub, reads only: WITSELF_LAB_RECORD_NETWORK=1 with a signed-in gh.
