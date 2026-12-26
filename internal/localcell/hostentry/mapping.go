@@ -128,6 +128,18 @@ func roleExecutable(role string) string {
 	return role + "/witself-" + role
 }
 
+// HostExecutable is the path of the service host's program below a generation's
+// folder. It only joins texts: it reads nothing and checks nothing.
+func HostExecutable(root, generation string) string {
+	return memberPath(filepath.Join(root, "payload", generation), hostRole, roleExecutable(hostRole))
+}
+
+// EntryPath is the path of the link in the root that names an installation's
+// service host. It only joins texts: it reads nothing and checks nothing.
+func EntryPath(root string) string {
+	return filepath.Join(root, BinaryName)
+}
+
 // ExecutableLayout derives the physical root and generation from an executable
 // path supplied by the OS. It performs no filesystem reads.
 func ExecutableLayout(executable string) (root, generation string, ok bool) {

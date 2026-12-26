@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
@@ -219,6 +220,9 @@ func TestGenerationBinariesInitAgreement(t *testing.T) {
 	if !ok || derivedRoot != root || derivedGeneration != generation.Name || got.Host != expectedHost {
 		t.Fatal("entry point and mapper disagree on the fixed host layout")
 	}
+	if HostExecutable(root, generation.Name) != expectedHost {
+		t.Fatal("E1 the host's path below a generation is not the mapped member")
+	}
 	for _, row := range []struct{ role, mapped, name string }{
 		{"server", got.Config.Binaries.Server, "witself-server"},
 		{"worker", got.Config.Binaries.Worker, "witself-worker"},
@@ -229,6 +233,42 @@ func TestGenerationBinariesInitAgreement(t *testing.T) {
 				t.Fatal("entry point and mapper disagree on the fixed component layout")
 			}
 		})
+	}
+}
+
+func TestEntryPath(t *testing.T) {
+	root := mappingRoot(t)
+	entry := EntryPath(root)
+	if entry != filepath.Join(root, "witself-service-host") {
+		t.Fatal("E2 the entry is not the fixed name in the root")
+	}
+	if _, _, ok := ExecutableLayout(entry); ok {
+		t.Fatal("E2 the entry has the layout of a generation's member")
+	}
+}
+
+// The form of a generation's name is held here and in the service record's
+// package. The names are those that the trust package's test judges.
+func TestGenerationNameForm(t *testing.T) {
+	const digest = "0123456789abcdef"
+	valid := 0
+	names := []string{
+		"stable-1-" + digest, "stable-9-" + digest, "stable-10-ffffffffffffffff", "stable-12345678901234567890-" + digest,
+		"stable-0-" + digest, "stable-01-" + digest, "stable--" + digest, "stable-123456789012345678901-" + digest, "stable-1a-" + digest,
+		"stable-1-" + digest[:15], "stable-1-" + digest + "0", "stable-1-" + digest[:15] + "g", "stable-1-0123456789ABCDEF", "stable-1", "stable-1-",
+		"Stable-1-" + digest, "beta-1-" + digest, "-1-" + digest, "1-" + digest, "stable-1-" + digest + "\n", "\nstable-1-" + digest,
+		"stable-1-" + digest + "-" + digest, "stable-1/" + digest, "stable-1-01234567/9abcdef", "..", "../stable-1-" + digest, "",
+	}
+	for _, name := range names {
+		if servicebinding.ValidGeneration(name) != generationName.MatchString(name) {
+			t.Errorf("E3 the two forms judge %q differently", name)
+		}
+		if generationName.MatchString(name) {
+			valid++
+		}
+	}
+	if len(names) != 27 || valid != 4 {
+		t.Fatalf("E3 %d of %d names are valid, want 4 of 27", valid, len(names))
 	}
 }
 
