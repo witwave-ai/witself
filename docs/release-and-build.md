@@ -834,6 +834,55 @@ cannot push formula updates across repositories.
 Manual `workflow_dispatch` builds a snapshot and skips stable publication and
 signing.
 
+## Component set archives
+
+Each release can have only one set. Wait for the ordinary release workflow
+to finish checking its 55 assets and succeed.
+Keep GitHub immutable releases off. The [component set workflow](../.github/workflows/component-set.yml)
+requires a stable release with no set files. Replace the example tag and branch
+below with the release and branch you want to use.
+
+- To rehearse, run `gh workflow run component-set.yml --ref my-branch -f tag=v1.2.3`.
+  Use v0.0.345 or later. Older tags lack [the service host](../cmd/witself-service-host).
+  The branch supplies the tools and signing identity. The tag supplies the
+  ordinary programs, host source and license. The publish job stays off.
+- To publish, run `gh workflow run component-set.yml --ref v1.2.3 -f tag=v1.2.3`.
+  The tag must contain the workflow. You can omit the input on a tag run.
+  The workflow adds 14 files to the release. They are five Linux amd64 archives
+  (app, service host, server, worker and PostgreSQL), their five SBOMs,
+  `component-set.sbom.json`, `component-set-licenses.txt`,
+  `component-set-checksums.txt` and `component-set-checksums.txt.sigstore.json`.
+
+Once a set run has started, never run the ordinary release of that version
+again. Before the first set file, a rebuild replaces the programs used to
+make the set. If that happens, start a new set run. After the first file,
+the ordinary release refuses the rebuild. That run stays red and blocks
+`publish` and every rollout of that version.
+
+Before `publish`, you may repeat a failed set run in any way. If `publish`
+fails, finish with **Re-run failed jobs** within 30 days of signing to reuse
+the signed files. Re-run only the run whose files are on the release. Do not
+run `pack` or `sign` alone again. Once a set file exists, a single
+**Re-run all jobs** ends the set run because the guard refuses every attempt
+from then on. Every job that fails or is cancelled adds the diagnostics it
+has to the run's artifacts. The PostgreSQL build also keeps its own logs there.
+
+If GitHub left an asset in a state other than `uploaded`, the release
+owner may delete just that unfinished set file by hand before retrying, only
+while no set document has been signed for this release. No script deletes a
+release asset. Once a set file exists, any other correction requires a new
+release.
+
+A person creates and signs the set document separately, outside GitHub.
+Sign only after the set run is green. The owner's tool does not read the run
+and does not check the five per-archive SBOMs. Once a set document is on the
+release, `publish` uploads nothing and only compares the 14 files.
+Anyone with repository write access can run a changed workflow from a branch
+or edit release files by hand. They can also push or move a release tag to
+a commit of their own. The files then carry the normal tag identity. Compare
+the commit with `main` as well as checking the tag. Only the external
+signature protects against these changes.
+
 ## Release Artifacts
 
 Current releases include the tenant CLI/MCP binary `witself` (with `ws` as an
