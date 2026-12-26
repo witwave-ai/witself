@@ -119,7 +119,7 @@ func TestRemoveConfig(t *testing.T) {
 	r, _ := removeFixture(t)
 	d := localcell.ServiceDescriptor{Root: r.Root, Payload: removeStage(t, r.Root)}
 	want := filepath.Join(r.Root, "payload", d.Payload.Generation, "postgresql/postgresql/bin")
-	if cfg := removeConfig(d); cfg.Binaries.PostgresDir != want || cfg.Timeout != 60*time.Second {
+	if cfg := removeGenerationConfig(d.Root, d.Payload.Generation); cfg.Binaries.PostgresDir != want || cfg.Timeout != 60*time.Second {
 		t.Fatal("missing checked PostgreSQL directory or timeout")
 	}
 	program := filepath.Join(want, "pg_ctl")
@@ -131,7 +131,7 @@ func TestRemoveConfig(t *testing.T) {
 	if _, err := trust.LoadGeneration(r.Root, d.Payload.Generation); err != nil {
 		t.Fatal("byte change also invalidated generation metadata")
 	}
-	if cfg := removeConfig(d); cfg.Binaries != (localcell.Binaries{}) {
+	if cfg := removeGenerationConfig(d.Root, d.Payload.Generation); cfg.Binaries != (localcell.Binaries{}) {
 		t.Fatal("changed byte admitted unchecked programs")
 	}
 }

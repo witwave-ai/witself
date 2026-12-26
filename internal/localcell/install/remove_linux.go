@@ -12,6 +12,7 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/hostentry"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"golang.org/x/sys/unix"
 )
@@ -83,7 +84,9 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		result.HostLockMissing = service.hostLockMissing
 		result.RecordLockMissing = service.recordLockMissing
 		result.ProcessRunning = service.processRunning
+		result.ManagerCanStop = service.managerCanStop
 		result.ProcessUnverified = service.processUnverified
+		result.BindingUnusable = service.bindingUnusable
 		return result, err
 	}
 	// Only a descriptor-free install may remain open through deletion.
@@ -169,6 +172,8 @@ type removeService struct {
 	hostRunning, hostLockMissing      bool
 	recordLockMissing                 bool
 	processRunning, processUnverified bool
+	managerCanStop, bindingUnusable   bool
+	stopGeneration                    string // Whose programs stop the cell, if any do.
 	descriptor                        localcell.ServiceDescriptor
 	adapter                           localcell.ServiceAdapter
 	registered                        bool
@@ -229,7 +234,42 @@ func removeInspectService(ctx context.Context, root, id string, cell *localcell.
 	if err := s.checkUnit(ctx, root, s.descriptor, false); err != nil {
 		return s, err
 	}
-	return s, s.hostGuard(ctx, root, first, true)
+	err = s.hostGuard(ctx, root, first, true)
+	if err == nil && s.repair {
+		err = s.chooseStopGeneration(root, first.Processes["postgres"].Alive)
+	}
+	return s, err
+}
+
+// chooseStopGeneration names the generation whose programs settle the cell. It
+// runs once, whenever a repair is due and before the first step that can write.
+// The condition is the repair itself, not whether Inspect sees PostgreSQL
+// alive: after an interrupted start a live PostgreSQL can be missing from its
+// record. The repair finds it and then needs the programs.
+//
+// An empty name gives no programs, as the name of a generation that does not
+// load does.
+func (s *removeService) chooseStopGeneration(root string, postgresAlive bool) error {
+	record, state, err := readServiceBinding(root)
+	switch {
+	case err != nil:
+		return RemoveBindingUnreadable
+	case state == bindingRecord:
+		s.stopGeneration = record.Generation
+	case s.descriptor.Adapter != "systemd-user" || s.descriptor.Payload.Host != hostentry.EntryPath(root):
+		// This descriptor names the program of one generation, so its own name
+		// counts. A record that is damaged says no more than one that is
+		// missing: no command writes a new one beside such a descriptor.
+		if name := s.descriptor.Payload.Generation; servicebinding.ValidGeneration(name) {
+			s.stopGeneration = name
+		}
+	case postgresAlive:
+		// The descriptor names the installation's entry, so only the record
+		// could have named the programs that end this PostgreSQL.
+		s.bindingUnusable = true
+		return RemoveBusy
+	}
+	return nil
 }
 
 // hostGuard refuses while a host of this installation may run. Only a
@@ -257,6 +297,8 @@ func (s *removeService) hostGuard(ctx context.Context, root string, first localc
 			// Restart advice needs every live process verified as ours.
 			s.processRunning = removeVerified(first)
 			s.processUnverified = !s.processRunning
+			// Without a descriptor a reachable manager stops nothing either.
+			s.managerCanStop = s.processRunning && described
 			return RemoveBusy
 		}
 		s.repair = described && (first.Interrupted != nil || removeAlive(first))
@@ -284,10 +326,6 @@ func removeVerified(inspection localcell.Inspection) bool {
 		}
 	}
 	return true
-}
-
-func removeConfig(d localcell.ServiceDescriptor) localcell.Config {
-	return removeGenerationConfig(d.Root, d.Payload.Generation)
 }
 
 func removeGenerationConfig(root, name string) localcell.Config {
@@ -336,7 +374,7 @@ func removeStopService(ctx context.Context, cell *localcell.Cell, s *removeServi
 		return RemoveCancelled
 	}
 	if s.repair {
-		repair, err := localcell.New(removeConfig(s.descriptor))
+		repair, err := localcell.New(removeGenerationConfig(s.descriptor.Root, s.stopGeneration))
 		if err != nil {
 			return RemoveFailed
 		}
