@@ -412,7 +412,7 @@ the component manifest needs an explicit trust contract.
 [`install.sh` rejects the worker](../../../install.sh#L63), and
 [Homebrew ships no server or worker](../../../tools/homebrew-formula/main.go#L40).
 None of the three existing backup formats is a native desktop restore
-([pre-migration dump](../../../scripts/civo-pre-migration-backup.sh#L311),
+([pre-migration dump](../../../scripts/civo-pre-migration-backup.sh#L515),
 [scheduled backup](../../../.gitops/charts/apps/files/postgres-backup.sh#L103),
 [archive validation](../../../internal/store/import.go#L7073)), so basic local
 restore is new work.
