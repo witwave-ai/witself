@@ -61,7 +61,7 @@ elsewhere the same windows are the declared policy awaiting activation. This is
 an operational rollout control, not
 a change to the retention windows themselves.
 
-As of 2026-09-29, the checked-in configuration of the three Civo cells is:
+As of 2026-12-29, the checked-in configuration of the three Civo cells is:
 
 | Retention class / chart flags | `civo-sandbox-use1-serving` (serving) | `civo-sandbox-use1-backup` (backup) | `civo-prod-use1-serving` (serving; configuration checked in, cell not yet created; see note) |
 |---|---|---|---|
@@ -76,7 +76,7 @@ All three cells set `worker.enabled: true`. Cell overrides live under
 defaults. The table records checked-in configuration, not what a cell has
 applied or run: values take effect on a cell only once that cell has been
 created and the values have been applied to it. Note: the configuration of
-`civo-prod-use1-serving` was first checked in on 2026-09-28 and, as of 2026-09-29,
+`civo-prod-use1-serving` was first checked in on 2026-09-28 and, as of 2026-12-29,
 that cell has not yet been created;
 [deployment-cells.md](deployment-cells.md) records its current status.
 A worker in `preview` mode reports counts and deletes nothing; a disabled
