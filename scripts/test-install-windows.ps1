@@ -497,6 +497,14 @@ function Test-WSBootstrapVerifier {
         if ((& $rootResult (Join-Path $TemporaryRoot 'nonexistent-root.pem')) -cne 'state_io') {
             throw 'TestComponentSetMissingOverrideDoesNotFallBack gave the wrong refusal'
         }
+        # The other rows stop at a refusal. This one takes a whole valid set through the built-in root.
+        try {
+            $builtin = [WSB2Verifier]::FromSpki((Get-WSProductionRootSpki))
+            $null = $builtin.Verify((Join-Path $bundle 'delegation.json'), (Join-Path $bundle 'delegation.json.sig.json'), 'delegation', $now, $true, '', '', '', $false)
+            $null = $builtin.Verify((Join-Path $bundle 'component-set.json'), (Join-Path $bundle 'component-set.json.sig.json'), 'component_set', $now, $true, '', 'windows', 'amd64', $false)
+            $builtinApp = $builtin.App('windows', 'amd64')
+        } catch { throw "TestComponentSetBuiltinRootAccepts was refused: $(Get-WSComponentRefusal $_)" }
+        if ([uint64]$builtinApp['size'] -lt 1) { throw 'TestComponentSetBuiltinRootAccepts selected no app archive' }
     }
     $priorClock = $env:WS_UNTRUSTED_CLOCK
     try {
@@ -550,7 +558,7 @@ function Test-WSBootstrapVerifier {
     Assert-WSBootstrapRefusal 'TestComponentSetMixedManifest' 'mixed_set' { $v.CheckArchive($payload, $otherArchive) }
     $archive['size'] = [uint64]1
     Assert-WSBootstrapRefusal 'TestComponentSetMutatedReceipt' 'mixed_set' { $v.CheckArchive($payload, $archive) }
-    Write-Host "PowerShell bootstrap units: $(24 + $unavailableVerifierCases) cases passed."
+    Write-Host "PowerShell bootstrap units: $(25 + $unavailableVerifierCases) cases passed."
 }
 
 

@@ -96,6 +96,7 @@ func TestNoPublicPointerToSignedSet(t *testing.T) {
 		{"shell default if unset", `echo "${WS_COMPONENT_SET_DIR=/x}"`, true},
 		{"PowerShell no spaces", `$env:WS_COMPONENT_SET_DIR='/x'`, true},
 		{"PowerShell mixed spacing and case", "$Env:Ws_Component_Set_Dir \t = '/x'", true},
+		{"PowerShell braces", "${env:WS_COMPONENT_SET_DIR} = '/x'", true},
 		{"shell check", `[ -n "${WS_COMPONENT_SET_DIR:-}" ]`, false},
 		{"PowerShell check", `[string]::IsNullOrWhiteSpace($env:WS_COMPONENT_SET_DIR)`, false},
 		{"comments", "  # WS_COMPONENT_SET_DIR=/x\n\t# $env:WS_COMPONENT_SET_DIR = '/x'\r\n", false},
@@ -108,7 +109,7 @@ func TestNoPublicPointerToSignedSet(t *testing.T) {
 	}
 }
 
-var setDirectoryAssignment = regexp.MustCompile(`(?i)\bWS_COMPONENT_SET_DIR=|\$\{WS_COMPONENT_SET_DIR:?=|\$env:WS_COMPONENT_SET_DIR\s*=`)
+var setDirectoryAssignment = regexp.MustCompile(`(?i)\bWS_COMPONENT_SET_DIR=|\$\{WS_COMPONENT_SET_DIR:?=|\$\{?env:WS_COMPONENT_SET_DIR\}?\s*=`)
 
 func assignsSetDirectory(source string) bool {
 	var code strings.Builder

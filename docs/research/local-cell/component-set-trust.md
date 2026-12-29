@@ -24,10 +24,11 @@ Windows production packaging remains gated by the S7-F1 follow-up.
 `1d208e3ccc1c25118e645abfc59b622b87e85b095171f70e5a04f85f70ca6a22`, and a test
 pins it. `install.sh`, `install.ps1` and the Homebrew helper each hold the
 same key as one line, and a test compares them with that file.
-Tests and offline tools explicitly supply public fixture roots. The Go verifier
+Tests and rehearsals explicitly supply public fixture roots. The Go verifier
 without explicit roots returns `no_trust_root`. The installers and the Homebrew
 helper use their built-in root when no file is named. There is no ambient root
-discovery, unsigned fallback or network operation.
+discovery or unsigned fallback. Checking a set uses no network. An installer can
+still download the app archive that an accepted set names.
 
 ## Exact bytes and cryptography
 
@@ -501,7 +502,10 @@ the signed root sequences are checked separately.
 `WS_TRUST_ROOT_PEM_FILE` names a public root file that is used instead of the
 built-in root, never beside it. A file that cannot be used is a refusal. There is
 no return to the built-in root. `accepted` then speaks about the named root only
-and says nothing about the built-in one. There is no ambient root discovery or
+and says nothing about the built-in one. An installer takes an empty value as no
+name. Of a value with only spaces, PowerShell answers `no_trust_root` and Unix
+takes it as a path. The Homebrew helper uses the built-in root only when the
+argument is left out or `nil`, and refuses an empty one. There is no ambient root discovery or
 unsigned fallback. `WS_UNTRUSTED_CLOCK=1` refuses acquisition with `unknown_clock`.
 Normal acquisition uses the system UTC clock; corpus clocks are injected only
 through the sourceable test interfaces.
@@ -536,9 +540,9 @@ printed by the selected path.
 Bootstrap scope is deliberately bounded. Its trust state lasts for one invocation;
 it does not provide durable rollback protection across separate invocations or an
 installed-generation receipt. Because nothing is kept between runs, an
-installer that is given a set without the rotation files still accepts documents
-signed by its built-in root until they expire, also after a rotation has
-replaced that root. Shell path validation accepts printable ASCII and NFC-safe Latin-1
+installer that is given a set without the rotation files still accepts an
+unexpired delegation signed by its built-in root, and an unexpired set signed by
+the key that it delegates to, also after a rotation has replaced that root. Shell path validation accepts printable ASCII and NFC-safe Latin-1
 paths; Ruby and .NET refuse characters unknown to their runtime Unicode tables
 before checking NFC. These checks do not replace Go's frozen Unicode 16 inventory
 validation. Full component extraction, inventory recheck, durable state and the

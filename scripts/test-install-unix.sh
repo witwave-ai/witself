@@ -894,6 +894,12 @@ SET_TAR
     check_set_files "TestBuiltinSetRoot"
     printf 'TestBuiltinSetRoot %s passed\n' "$builtin_shell"
   done
+  WS_TRUST_ROOT_PEM_FILE='' run_set_install builtin-empty "$substituted_installer"
+  if [[ $status != 0 || -s $work_dir/set.err ]] || ! printf 'accepted\n' | cmp -s - "$work_dir/set.out"; then
+    fail "TestBuiltinSetRoot refused with an empty override"
+  fi
+  rm "$WS_TEST_TAR_RAN" "$WS_TEST_APP_RAN"
+  printf 'TestBuiltinSetRoot empty override passed\n'
 
   run_set_install local
   assert_set_refusal TestProductionSetRootRefusesFixture unknown_key
@@ -911,6 +917,10 @@ SET_TAR
 
   WS_TRUST_ROOT_PEM_FILE="$work_dir/nonexistent-root.pem" run_set_install local "$substituted_installer"
   assert_set_refusal TestSetRootMissingOverrideDoesNotFallBack invalid_key
+
+  : >"$work_dir/empty-root.pem"
+  WS_TRUST_ROOT_PEM_FILE="$work_dir/empty-root.pem" run_set_install local "$substituted_installer"
+  assert_set_refusal TestSetRootEmptyOverrideFile invalid_encoding
 
   run_set_install local "$empty_root_installer"
   assert_set_refusal TestEmptyBuiltinRoot invalid_encoding

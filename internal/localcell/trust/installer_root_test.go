@@ -36,10 +36,10 @@ func TestInstallerRoots(t *testing.T) {
 	}
 	canonical := base64.StdEncoding.EncodeToString(block.Bytes)
 	rehearsal := rehearsalKeyIDs()
-	for _, file := range []struct{ path, holder string }{
-		{"install.sh", "ws_cs_production_root"},
-		{"install.ps1", "Get-WSProductionRootSpki"},
-		{"packaging/homebrew/component_set_verifier.rb", "PRODUCTION_ROOT_SPKI"},
+	for _, file := range []struct{ path, holder, before, after string }{
+		{"install.sh", "ws_cs_production_root", "\nws_cs_production_root() {\n  printf '%s\\n' '", "'\n}\n"},
+		{"install.ps1", "Get-WSProductionRootSpki", "\nfunction Get-WSProductionRootSpki {\n    return '", "'\n}\n"},
+		{"packaging/homebrew/component_set_verifier.rb", "PRODUCTION_ROOT_SPKI", "\n    PRODUCTION_ROOT_SPKI = '", "'.freeze\n"},
 	} {
 		t.Run(filepath.Base(file.path), func(t *testing.T) {
 			source, err := os.ReadFile(filepath.Join("..", "..", "..", file.path))
@@ -60,6 +60,9 @@ func TestInstallerRoots(t *testing.T) {
 			}
 			if slices.Contains(rehearsal[:], digest) {
 				t.Fatal("installer root is a rehearsal key")
+			}
+			if !bytes.Contains(bytes.ReplaceAll(source, []byte("\r\n"), []byte("\n")), []byte(file.before+canonical+file.after)) {
+				t.Fatal("installer root is not the whole value of its holder")
 			}
 			uses := 0
 			for line := range bytes.SplitSeq(source, []byte("\n")) {
@@ -84,7 +87,7 @@ func TestInstallerRootReader(t *testing.T) {
 		{"missing", "no key"},
 		{"identical pair", line + "\n" + line},
 		{"different pair", line + "\n" + changed},
-		{"invalid base64 padding bits", strings.Repeat("A", 59) + "B=="},
+		{"invalid base64 padding bits", strings.Repeat("A", 61) + "B=="},
 		{"split line", line[:282] + "\n" + line[282:]},
 		{"second PEM key", line + "\n-----BEGIN PUBLIC KEY-----\n" + secondKey + "\n-----END PUBLIC KEY-----\n"},
 	} {
@@ -115,7 +118,13 @@ func TestInstallerRootCaller(t *testing.T) {
 		t.Fatal("PowerShell installer source could not be read")
 	}
 	const call = "Get-WSVerifiedComponentSet $env:WS_COMPONENT_SET_DIR $env:WS_TRUST_ROOT_PEM_FILE $expectedTag"
-	if bytes.Count(source, []byte(call)) != 1 {
+	calls := 0
+	for line := range bytes.SplitSeq(source, []byte("\n")) {
+		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("#")) {
+			calls += bytes.Count(line, []byte("Get-WSVerifiedComponentSet $"))
+		}
+	}
+	if calls != 1 || bytes.Count(source, []byte(call)) != 1 {
 		t.Fatal("PowerShell set mode must pass the caller's root override")
 	}
 }

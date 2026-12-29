@@ -75,6 +75,7 @@ Dir.mktmpdir("witself-bootstrap-root-") do |dir|
     ENV["WS_UNTRUSTED_CLOCK"] = "1"
     raise "substituted_builtin_root_reason" unless root_result.call(dir) == "unknown_clock"
     raise "override_replaces_builtin_root_reason" unless root_result.call(dir, wrong_root) == "unknown_key"
+    raise "missing_override_reason" unless root_result.call(dir, File.join(dir, "missing.pem")) == "filesystem_error"
   ensure
     prior_clock.nil? ? ENV.delete("WS_UNTRUSTED_CLOCK") : ENV["WS_UNTRUSTED_CLOCK"] = prior_clock
     verifier_class.send(:remove_const, :PRODUCTION_ROOT_SPKI)
