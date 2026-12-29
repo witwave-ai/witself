@@ -113,13 +113,13 @@ func TestWriterSessionMarker(t *testing.T) {
 				requireInstallationPublishFixture(t, err)
 				raw = string(b)
 			case "format":
-				raw = strings.Replace(raw, `"format":1`, `"format":2`, 1)
+				raw = strings.Replace(raw, `"format":2`, `"format":1`, 1)
 			case "extra":
 				raw = `{"other":"",` + raw[1:]
 			case "missing":
-				raw = strings.Replace(raw, `"format":1,`, "", 1)
+				raw = strings.Replace(raw, `"format":2,`, "", 1)
 			case "duplicate":
-				raw = `{"format":1,` + raw[1:]
+				raw = `{"format":2,` + raw[1:]
 			case "oversize":
 				raw += strings.Repeat(" ", lockfile.InstallationRecordMaxBytes+1-len(raw))
 			case "moved":

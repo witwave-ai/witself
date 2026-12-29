@@ -18,7 +18,7 @@ func TestInstallationRecordIDEquivalence(t *testing.T) {
 	decode := func(t *testing.T, original string) (string, error) {
 		t.Helper()
 		raw, err := json.Marshal(map[string]any{
-			"format":          1,
+			"format":          2,
 			"root":            root,
 			"uid":             uid,
 			"installation_id": original,
