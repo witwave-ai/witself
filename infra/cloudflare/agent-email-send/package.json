@@ -4,6 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "description": "Signed, durable Cloudflare Email Sending adapter for Witself agent email",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
     "bundle:check": "node scripts/bundle-check.mjs",
     "test": "node --test test/*.test.mjs"
