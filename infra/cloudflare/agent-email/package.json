@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "description": "Production Cloudflare Email Worker for Witself inbound agent email",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
     "assert:custom-domain-dark": "node scripts/assert-custom-domain-dark.mjs",
     "assert:release-source": "node scripts/assert-release-source.mjs",
@@ -30,6 +33,6 @@
     "verify:route-signing-readiness": "node scripts/route-signing-readiness.mjs"
   },
   "devDependencies": {
-    "wrangler": "4.157.0"
+    "wrangler": "4.177.0"
   }
 }

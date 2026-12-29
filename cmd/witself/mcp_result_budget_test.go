@@ -124,6 +124,63 @@ func TestMCPResultSizeGuardPassesOrdinaryResults(t *testing.T) {
 	}
 }
 
+// TestMCPResultSizeGuardLeavesRoomForSDKLabels measures the labels the SDK adds
+// after the guard, on the largest result the guard lets through.
+func TestMCPResultSizeGuardLeavesRoomForSDKLabels(t *testing.T) {
+	ctx := context.Background()
+	frame, err := json.Marshal(&mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		bytes int
+		pass  bool
+	}{
+		{"largest", maxMCPGuardedBytes, true},
+		{"one more", maxMCPGuardedBytes + 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := mcp.NewServer(&mcp.Implementation{Name: "witself", Version: strings.Repeat("9", 64)}, nil)
+			server.AddReceivingMiddleware(mcpResultSizeGuard())
+			server.AddTool(&mcp.Tool{Name: "fat", InputSchema: json.RawMessage(`{"type":"object"}`)},
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{Content: []mcp.Content{
+						&mcp.TextContent{Text: strings.Repeat("z", test.bytes-len(frame))},
+					}}, nil
+				})
+			clientTransport, serverTransport := mcp.NewInMemoryTransports()
+			serverSession, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = serverSession.Close() }()
+			clientSession, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, clientTransport, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = clientSession.Close() }()
+			result, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "fat"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.IsError == test.pass {
+				t.Fatalf("IsError = %v for %d bytes", result.IsError, test.bytes)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.pass && len(encoded) <= test.bytes {
+				t.Fatal("the SDK added no label, so this row measures nothing")
+			}
+			if len(encoded) > maxMCPToolResultBytes {
+				t.Fatalf("labelled result is %d bytes, over %d", len(encoded), maxMCPToolResultBytes)
+			}
+		})
+	}
+}
+
 // TestWitselfMCPTranscriptGetStaysTransportSized proves the full tool path:
 // a page whose stored entries are several megabytes comes back elided,
 // membership-complete, and small enough for frame-limited MCP clients.
