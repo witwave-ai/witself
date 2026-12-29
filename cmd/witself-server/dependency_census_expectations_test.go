@@ -467,7 +467,7 @@ var censusPackageReviews = []censusReviewedPackage{
 	censusComputed("github.com/jackc/pgx/v5/internal/pgio", "read.go:12", "Creates short-input error sentinels."),
 	censusComputed("github.com/jackc/pgx/v5/internal/sanitize", "sanitize.go:34", "Sets parser sentinels and a local pool."),
 	{"github.com/jackc/pgx/v5/pgconn", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusDeferred, "config.go:132, defaults.go:15, errors.go:109, require_auth.go:22, saslprep_unassigned.go:12", "Creates matching and default data. Environment, file and network operations in configuration and connection functions run later."},
+		{censusEvaluated, censusLocal | censusDeferred, "config.go:136, defaults.go:15,29, errors.go:109, require_auth.go:22, saslprep_unassigned.go:12", "Builds connection aliases, matching data and error values, and stores user and home lookup functions. Environment, file and network operations in configuration and connection functions run later."},
 		{censusBlankTarget, censusImport, "pgx/v5/doc.go:238", "Receives the documentation import. Its ordinary imports share the same initialization."},
 	}},
 	{"github.com/jackc/pgx/v5/pgtype", censusAll, []censusSourceReview{
@@ -482,20 +482,15 @@ var censusPackageReviews = []censusReviewedPackage{
 		{censusEvaluated, censusLocal | censusObserve, "nanotime.go:16, pool.go:24", "Samples time.Now as a duration baseline and creates error sentinels."},
 	}},
 	{"github.com/pressly/goose/v3", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusDeferred, "dialect.go:34, globals.go:10, create.go:19, goose.go:22, osfs.go:24", "NewStore selects the legacy query implementation. Regex and template parsing and migration maps are local. The default filesystem and logger are called later."},
+		{censusEvaluated, censusLocal | censusDeferred, "dialect.go:34, globals.go:10, create.go:84,91, migration_sql.go:108, goose.go:22, log.go:7", "Constructs the legacy Postgres query store, migration map, regexes and templates. The default filesystem, logger and provider retry logic are used on later calls."},
 	}},
-	censusComputed("github.com/pressly/goose/v3/database", "dialects.go:85, sql_extended.go:20, store.go:12", "Creates dialect mappings, type checks and errors. SQL methods execute on later calls."),
+	censusComputed("github.com/pressly/goose/v3/database", "dialects.go:85,194, sql_extended.go:20, store.go:12,15", "Creates error sentinels and checks interface conformance. Dialect selection and SQL methods execute on later calls."),
 	censusComputed("github.com/pressly/goose/v3/internal/controller", "store.go:15", "Checks the store interface and represents the later controller."),
 	censusComputed("github.com/pressly/goose/v3/internal/dialects", "postgres.go:17 and dialect interface assertions", "Initializes interface checks. The dialect constructors supply query objects to NewStore."),
 	censusComputed("github.com/pressly/goose/v3/internal/legacystore", "legacystore.go:51,98", "Checks the implementation and builds an in-memory query wrapper when called by the parent initializer."),
-	censusComputed("github.com/pressly/goose/v3/internal/sqlparser", "parser.go:86", "Sets parser error and annotation data."),
-	{"github.com/pressly/goose/v3/lock", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusDeferred, "locker.go:12, postgres.go:107, session_locker_options.go:92", "Creates errors and stores option callbacks. The lock actions run when called."},
-	}},
+	censusComputed("github.com/pressly/goose/v3/internal/sqlparser", "parser.go:292,303,304", "Builds the annotation set and two error sentinels. Each parse uses its own scanner buffer and looks up environment values only when substitution is enabled."),
+	censusComputed("github.com/pressly/goose/v3/lock", "locker.go:12,14, postgres.go:101, session_locker_options.go:85", "Creates two lock error sentinels and checks interface conformance. Constructors and options build retry policies when called."),
 	censusComputed("github.com/pressly/goose/v3/lock/internal/store", "mysql.go:24, postgres.go:24", "Checks the private lock-store interface. Query methods run later."),
-	{"github.com/sethvargo/go-retry", censusAll, []censusSourceReview{
-		{censusEvaluated, censusDeferred, "backoff.go:16", "Converts a callback into the no-retry backoff value. The callback runs on use."},
-	}},
 	censusComputed("github.com/srwiley/rasterx", "matrix.go:82, scan.go:54, stroke.go:129", "Sets matrix, cap, join and stroking defaults."),
 	{"github.com/witwave-ai/witself", censusAll, []censusSourceReview{
 		{censusEmbedded, censusCompiler, "plans.go:16", "The compiler supplies plan data for later consumers."},
@@ -545,11 +540,11 @@ var censusPackageReviews = []censusReviewedPackage{
 	censusComputed("golang.org/x/net/html/atom", "table.go:383", "Initializes the generated atom index."),
 	censusComputed("golang.org/x/net/html/charset", "charset.go:250", "Sets lookup and parser tables for later charset detection."),
 	{"golang.org/x/sys/cpu", censusAMD64, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusEnvironment | censusObserve | censusDeferred, "cpu.go:265,289, cpu_x86.go:70, cpu_gc_x86.s, asm_darwin_x86_gc.s, runtime_auxv_go121.go:16", "Reads processor and OS feature data and controlled runtime options. Bad options can emit a diagnostic. The auxv hook stores a function for later use."},
+		{censusEvaluated, censusLocal | censusEnvironment | censusObserve | censusDeferred, "cpu.go:266,290, cpu_x86.go:13,60,71,156,227, cpu_gc_x86.s, asm_darwin_x86_gc.s, runtime_auxv_go121.go:16", "Reads processor and OS feature data and GODEBUG. Detects VPCLMULQDQ, adds its option to the CPU table and clears the AVX-512 VPCLMULQDQ flag if the base capability is off. Bad options can emit a diagnostic. The auxv hook stores a function for later use."},
 		{censusBlankImporter, censusImport, "runtime_auxv_go121.go:10", "Imports the compiler builtin needed by the auxv link binding."},
 	}},
 	{"golang.org/x/sys/unix", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusDeferred, "syscall_unix.go:18, syscall_linux.go:970, fcntl.go:13, mmap_nomremap.go:9, mremap.go:16", "Builds errno values and syscall and mapper state. Mapped operations and the assembler trampolines execute on later calls."},
+		{censusEvaluated, censusLocal | censusDeferred, "syscall_unix.go:18,26, syscall_linux.go:980, fcntl.go:13, mmap_nomremap.go:9, mremap.go:16", "Sets file descriptor defaults, boxes errno values and prepares mapper state. The Linux socket protocol callback and mapping operations issue syscalls only when called."},
 		{censusBlankImporter, censusImport, "syscall_darwin_libSystem.go:9, vgetrandom_linux.go:9", "Uses compiler-builtin imports for platform-specific linkage."},
 	}},
 	censusComputed("golang.org/x/text/cases", "map.go:40,59, trieval.go:176", "Sets Unicode case matchers and tries through language coverage and inheritance construction."),
@@ -637,10 +632,10 @@ var censusInitializerReview = censusExpectation{
 	requiredTargets:    censusAll,
 	requiredRegistrars: censusRequiredRegistrars[:],
 	targets: []censusTargetReview{
-		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "dfae9235d0dc4a18bbb938a2"}}},
-		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "5d8d969c3a91f6ec14f6746f"}}},
-		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "93baf23b389c741dbdd7f2a9"}}},
-		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "49fabef03f014787ee29c7a4"}}},
+		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "25691938a2db3ea7c18f12ff"}}},
+		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "28d80a7897b7bbf4f845d136"}}},
+		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "21b781a87022572e731c5a8f"}}},
+		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "e4f33a04bdb66d56fd62bf84"}}},
 	},
 	packages:   censusPackageReviews,
 	registrars: censusRegistrarReviews,
