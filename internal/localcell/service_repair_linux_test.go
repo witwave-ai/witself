@@ -363,7 +363,9 @@ func TestRepairFaultAdmission(t *testing.T) {
 		{"run_pending", func(t *testing.T, c *Cell) {
 			repairFaultJSON(t, c, "run/worker.json", ProcessRecord{PID: os.Getpid(), StartTime: "linux:old-boot:7", Root: c.cfg.Root, Component: "worker", LaunchPending: true})
 		}, FaultStateUnreadable, "run", 0},
-		{"postmaster", damage("pg/postmaster.pid"), FaultStateUnreadable, "run", 0},
+		{"postmaster", func(t *testing.T, c *Cell) {
+			repairFaultWrite(t, c, "pg/postmaster.pid", []byte("1234\n/foreign\n1\n"))
+		}, FaultStateUnreadable, "run", 0},
 		{"boot", damage("service/boot.json"), FaultStateUnreadable, "boot", 0},
 		{"maintenance_record", func(t *testing.T, c *Cell) { maintenance(t, c, repairFaultRecord, nil) }, FaultMaintenance, "", 0},
 		{"maintenance_transition", func(t *testing.T, c *Cell) {

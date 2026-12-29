@@ -78,7 +78,7 @@ golang.org/x/sys/windows.CertOpenStore
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateMkdir github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresMkdir github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresRename
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRemoveSameFile github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRemove github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRename
 (*Cell).appendUpdateJournalEntry (*Cell).copyCheckpoint (*Cell).deleteDrillLocked (*Cell).discardJournalTail (*Cell).discardOwnCheckpoint (*Cell).finishRemoval (*Cell).journal (*Cell).journalCause (*Cell).listenRunServiceControl (*Cell).listenServiceControl (*Cell).preparePostgresDirectory
-(*Cell).completeServiceLease (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).publishServiceLease removeServiceEndpointFile (*Cell).reconcileOldBoot (*Cell).removeCheckpointHeld (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeServiceControlEndpoint (*Cell).stopChildOutcomeWithBudget (*Cell).sweepPostgresPending (*Cell).unsealCheckpointHeld
+(*Cell).completeServiceLease (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).publishServiceLease removeServiceEndpointFile (*Cell).reconcileOldBoot (*Cell).reconcileStartBoot (*Cell).removeCheckpointHeld (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeServiceControlEndpoint (*Cell).stopChildOutcomeWithBudget (*Cell).sweepPostgresPending (*Cell).unsealCheckpointHeld
 (*Cell).writePostgresConfig (*Cell).writeServiceDescriptor (*Cell).retireServiceTransition (*launchdAgentAdapter).inspectDirectories (*launchdAgentAdapter).removePlistIdentity (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit acquireLock createWindowsTaskRecord
 drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile writeAtomic writeAtomicBytes writeAtomicBytesOnce writeAtomicOnce
 (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader (*Cell).deleteCheckpointLocked (*Cell).inventoryCheckpoint (*Cell).launchChild (*Cell).launchWindows
@@ -497,7 +497,7 @@ removal_hold.go
 	import context errors os strconv strings
 	(*Cell).ReconcileRemovalBoot (*Cell).reconcileOldBoot acquireLock
 	(*Cell).HoldForRemoval acquireLock
-	(*Cell).StopInterruptedInstall acquireLock
+	(*Cell).StopInterruptedInstall acquireLock openPostgresReader readRegular removePrivateFile
 	(*Cell).proveStopped (*Cell).postmaster readJSON
 removal_retention.go
 	import context errors os time
@@ -516,7 +516,8 @@ service_boot.go
 	(*Cell).bindServiceProcessBootWithReader readJSON writeAtomic
 	(*Cell).checkOldPostmaster openPostgresReader readRegular
 	(*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).postmaster readJSON removePrivateFile x2 syncDirectory x2
-	(*Cell).reconcileServiceBootLocked (*Cell).reconcileOldBoot readJSON writeAtomic
+	(*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot readJSON writeAtomic
+	(*Cell).reconcileStartBoot (*Cell).postmaster (*Cell).reconcileOldBoot readJSON removePrivateFile x2 syncDirectory x2
 	(*Cell).startServicePostgres (*Cell).bindServiceProcessBoot
 service_boot_darwin.go
 	import errors fmt golang.org/x/sys/unix
@@ -677,7 +678,7 @@ service_systemd.go
 	import context path/filepath strconv strings unicode
 service_systemd_adapter.go
 	import bytes context encoding/json errors fmt io os path/filepath reflect strings time
-	(*systemdUserAdapter).Apply (*os.File).Write (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x2 os.OpenFile syncDirectory
+	(*systemdUserAdapter).Apply (*os.File).Write (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2 syncDirectory
 	(*systemdUserAdapter).Remove os.Remove syncDirectory
 	(*systemdUserAdapter).capabilityForRoot (*systemdUserAdapter).inspectDirectories
 	(*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).removeCreatedUnit

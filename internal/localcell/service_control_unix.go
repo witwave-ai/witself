@@ -14,21 +14,27 @@ func serviceControlCapability() error { return nil }
 
 func (c *Cell) validateServiceControlEndpoint(_ context.Context) error {
 	info, err := os.Lstat(c.path("service", "control.sock"))
-	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 {
-		return ErrServiceControlRefused
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != uint32(os.Geteuid()) {
+	if err != nil || !ownServiceControlSocket(info) || info.Mode().Perm() != 0o600 {
 		return ErrServiceControlRefused
 	}
 	return nil
 }
 
-func (c *Cell) listenServiceControl(ctx context.Context) (net.Listener, error) {
+// ownServiceControlSocket says whether info is a socket of this user, whatever
+// its mode.
+func ownServiceControlSocket(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode()&os.ModeSocket != 0 && stat.Uid == uint32(os.Geteuid())
+}
+
+// The caller holds the host's lifetime lock, so no other host serves a socket
+// at this name. A kill between bind and chmod leaves one without its private
+// mode, and the next host replaces it.
+func (c *Cell) listenServiceControl(_ context.Context) (net.Listener, error) {
 	path := c.path("service", "control.sock")
-	if _, err := os.Lstat(path); err == nil {
-		if err := c.validateServiceControlEndpoint(ctx); err != nil {
-			return nil, err
+	if info, err := os.Lstat(path); err == nil {
+		if !ownServiceControlSocket(info) {
+			return nil, ErrServiceControlRefused
 		}
 		if err := removePrivateFile(path); err != nil {
 			return nil, ErrServiceControlRefused

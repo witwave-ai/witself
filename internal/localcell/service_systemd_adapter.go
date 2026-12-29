@@ -153,6 +153,13 @@ func (a *systemdUserAdapter) unitPath(d ServiceDescriptor) string {
 	return filepath.Join(a.unitDir, serviceUnitLabel(d))
 }
 
+// pendingUnitPath is the private name under which Apply writes a unit before it
+// links it to its final name. systemd ignores the suffix, and no reader of this
+// program opens the name.
+func (a *systemdUserAdapter) pendingUnitPath(d ServiceDescriptor) string {
+	return filepath.Join(a.unitDir, "."+serviceUnitLabel(d)+".pending")
+}
+
 // SystemdUnitPaths returns the unit and enablement link for this adapter's
 // captured configuration, even if the caller's environment has since changed.
 func (a *systemdUserAdapter) SystemdUnitPaths(d ServiceIdentity) (unit, link string) {
@@ -561,9 +568,13 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 		return err
 	}
 	var created os.FileInfo
+	// An older private file is a cut registration's.
+	pending := a.pendingUnitPath(d)
+	_ = os.Remove(pending)
 	if !exists {
-		// Exclusive creation cannot overwrite a registration that appeared after Plan.
-		file, err := os.OpenFile(a.unitPath(d), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		// The unit gets its final name when it is whole; the link cannot overwrite
+		// a registration that appeared after Plan.
+		file, err := os.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return a.commandError(ErrServiceOwnershipConflict, "unit_file:create", err, d.Root)
 		}
@@ -593,6 +604,15 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 			return a.commandError(ErrServiceRegistrationFailed, step, writeErr, d.Root)
 		}
 		created = identity
+		if err := os.Link(pending, a.unitPath(d)); err != nil {
+			a.removeCreatedUnit(d, identity)
+			reason := ErrServiceRegistrationFailed
+			if errors.Is(err, os.ErrExist) {
+				reason = ErrServiceOwnershipConflict
+			}
+			return a.commandError(reason, "unit_file:link", errors.Unwrap(err), d.Root) // The cause alone: a link's error holds both paths.
+		}
+		_ = os.Remove(pending)
 		if err := syncDirectory(a.unitDir); err != nil {
 			a.removeCreatedUnit(d, identity)
 			return a.commandError(ErrServiceRegistrationFailed, "unit_dir:sync_created", err, d.Root)
@@ -639,12 +659,14 @@ func (a *systemdUserAdapter) removeCreatedUnit(d ServiceDescriptor, identity os.
 	if identity == nil {
 		return
 	}
-	info, err := os.Lstat(a.unitPath(d))
-	if err != nil || !info.Mode().IsRegular() || !os.SameFile(identity, info) {
-		return
-	}
-	if os.Remove(a.unitPath(d)) == nil {
-		_ = syncDirectory(a.unitDir)
+	for _, path := range []string{a.pendingUnitPath(d), a.unitPath(d)} {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || !os.SameFile(identity, info) {
+			continue
+		}
+		if os.Remove(path) == nil {
+			_ = syncDirectory(a.unitDir)
+		}
 	}
 }
 

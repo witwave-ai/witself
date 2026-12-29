@@ -936,15 +936,189 @@ func TestServiceSystemdFailedUnitWriteRemovesOnlyCreatedInode(t *testing.T) {
 			if err := a.Apply(context.Background(), plan); err == nil {
 				t.Fatal("write failure accepted")
 			}
-			data, err := os.ReadFile(a.unitPath(d))
+			if _, err := os.Lstat(a.unitPath(d)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("failed write left a final unit name")
+			}
+			pending := filepath.Join(a.unitDir, ".witself-cell-fixture-install.service.pending")
+			data, err := os.ReadFile(pending)
 			if replacement {
 				if err != nil || string(data) != "foreign replacement" {
-					t.Fatal("foreign replacement removed")
+					t.Fatal("failed write did not preserve the foreign private replacement")
 				}
 			} else if !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("owned partial file retained")
+				t.Fatal("failed write retained its owned partial private file")
 			}
 		})
+	}
+}
+
+func TestServiceSystemdPendingLeftover(t *testing.T) {
+	a, d, _ := systemdFixture(t)
+	want, err := RenderSystemdUserUnit(d)
+	if err != nil || a.inspectDirectories(true) != nil {
+		t.Fatal("cannot prepare a partial private unit fixture")
+	}
+	pending := filepath.Join(a.unitDir, ".witself-cell-fixture-install.service.pending")
+	if os.WriteFile(pending, want[:len(want)/2], 0o600) != nil {
+		t.Fatal("cannot write the partial private unit")
+	}
+	if a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"}) != nil {
+		t.Fatal("registration did not replace a leftover private unit")
+	}
+	final := a.unitPath(d)
+	if data, err := os.ReadFile(final); err != nil || !bytes.Equal(data, want) {
+		t.Fatal("registration published incorrect final unit bytes")
+	}
+	if info, err := os.Lstat(final); err != nil || info.Mode() != 0o600 {
+		t.Fatal("registration published incorrect final unit mode")
+	}
+	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("registration retained a private unit after success")
+	}
+}
+
+func TestServiceSystemdPendingWrite(t *testing.T) {
+	a, d, m := systemdFixture(t)
+	pending := filepath.Join(a.unitDir, ".witself-cell-fixture-install.service.pending")
+	wrote, reloaded := false, false
+	a.writeUnit = func(file *os.File, data []byte) error {
+		wrote = true
+		if file.Name() != pending {
+			t.Fatal("registration did not write under the private unit name")
+		}
+		if _, err := os.Lstat(a.unitPath(d)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("final unit was visible during its write")
+		}
+		if _, err := file.Write(data); err != nil {
+			return err
+		}
+		return file.Sync()
+	}
+	a.command = func(ctx context.Context, binary string, args ...string) ([]byte, error) {
+		if !reloaded && binary == a.systemctl && len(args) > 1 && args[1] == "daemon-reload" {
+			reloaded = true
+			if _, err := os.Lstat(a.unitPath(d)); err != nil {
+				t.Fatal("daemon reload ran before final unit publication")
+			}
+			if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("daemon reload ran with a private unit still present")
+			}
+		}
+		return m.command(ctx, binary, args...)
+	}
+	if a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"}) != nil {
+		t.Fatal("registration of the staged unit failed")
+	}
+	if !wrote || !reloaded {
+		t.Fatal("staged unit test did not observe both write and reload")
+	}
+}
+
+func TestServiceSystemdPendingLink(t *testing.T) {
+	for _, name := range []string{"appeared", "failed"} {
+		t.Run(name, func(t *testing.T) {
+			a, d, m := systemdFixture(t)
+			final := a.unitPath(d)
+			pending := filepath.Join(a.unitDir, ".witself-cell-fixture-install.service.pending")
+			const foreign = "foreign unit"
+			a.writeUnit = func(file *os.File, data []byte) error {
+				if _, err := file.Write(data); err != nil || file.Sync() != nil {
+					t.Fatal("cannot write the link fixture unit")
+				}
+				if name == "appeared" {
+					if err := os.WriteFile(final, []byte(foreign), 0o600); err != nil {
+						t.Fatal("cannot publish the competing final unit")
+					}
+				} else if os.Remove(file.Name()) != nil {
+					t.Fatal("cannot remove the link fixture source")
+				}
+				return nil
+			}
+			err := a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"})
+			if name == "appeared" {
+				if !errors.Is(err, ErrServiceOwnershipConflict) {
+					t.Fatal("competing final unit did not produce an ownership conflict")
+				}
+				if !strings.Contains(err.Error(), "unit_file:link: file exists") {
+					t.Fatal("competing final unit lost the path-free link error")
+				}
+				if data, err := os.ReadFile(final); err != nil || string(data) != foreign {
+					t.Fatal("link failure removed or changed the competing final unit")
+				}
+			} else {
+				if !errors.Is(err, ErrServiceRegistrationFailed) || errors.Is(err, ErrServiceOwnershipConflict) {
+					t.Fatal("missing private link source did not produce registration failure")
+				}
+				if !strings.Contains(err.Error(), "unit_file:link: no such file or directory") {
+					t.Fatal("missing private link source lost the path-free link error")
+				}
+				if _, err := os.Lstat(final); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("missing private link source left a final unit")
+				}
+			}
+			if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("link failure retained its owned private unit")
+			}
+			for _, call := range m.calls {
+				if len(call) > 2 && call[0] == a.systemctl && (call[2] == "daemon-reload" || call[2] == "enable") {
+					t.Fatal("link failure mutated the service manager")
+				}
+			}
+		})
+	}
+}
+
+func TestServiceSystemdPendingAlone(t *testing.T) {
+	a, d, _ := systemdFixture(t)
+	want, err := RenderSystemdUserUnit(d)
+	if err != nil || a.inspectDirectories(true) != nil {
+		t.Fatal("cannot prepare the unlinked private unit fixture")
+	}
+	partial := want[:len(want)/2]
+	pending := filepath.Join(a.unitDir, ".witself-cell-fixture-install.service.pending")
+	if os.WriteFile(pending, partial, 0o600) != nil {
+		t.Fatal("cannot write the unlinked private unit")
+	}
+	if observed, err := a.Inspect(t.Context(), d); err != nil || observed.Registered {
+		t.Fatal("inspection treated an unlinked private unit as registered")
+	}
+	if a.Remove(t.Context(), d) != nil {
+		t.Fatal("removal refused beside an unlinked private unit")
+	}
+	if data, err := os.ReadFile(pending); err != nil || !bytes.Equal(data, partial) {
+		t.Fatal("removal changed the unlinked private unit")
+	}
+}
+
+func TestServiceSystemdPendingLinked(t *testing.T) {
+	a, d, _ := systemdFixture(t)
+	plan := ServicePlan{Spec: d, RequiredPrivilege: "user"}
+	if a.Apply(t.Context(), plan) != nil {
+		t.Fatal("cannot register the linked private unit fixture")
+	}
+	final := a.unitPath(d)
+	pending := filepath.Join(a.unitDir, ".witself-cell-fixture-install.service.pending")
+	if os.Link(final, pending) != nil {
+		t.Fatal("cannot simulate a cut after linking the unit")
+	}
+	if a.Apply(t.Context(), plan) != nil {
+		t.Fatal("registration refused a linked private leftover")
+	}
+	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("registration retained a linked private leftover")
+	}
+	if os.Link(final, pending) != nil {
+		t.Fatal("cannot simulate a cut before removing the published unit")
+	}
+	if a.Remove(t.Context(), d) != nil {
+		t.Fatal("removal refused a linked private leftover")
+	}
+	if _, err := os.Lstat(final); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("removal retained the final unit name")
+	}
+	want, err := RenderSystemdUserUnit(d)
+	if data, readErr := os.ReadFile(pending); err != nil || readErr != nil || !bytes.Equal(data, want) {
+		t.Fatal("removal changed the linked private leftover")
 	}
 }
 

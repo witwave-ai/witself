@@ -60,8 +60,8 @@ err = readJSON(ctx, c.path("service", "boot.json"), &previous)
 if err != nil && !errors.Is(err, os.ErrNotExist) { return err }
 if err == nil && (previous.InstallationID != d.InstallationID || previous.BootID == "") { return ErrServiceOwnershipConflict }
 ` + maintenanceReleasedAdmissionStatement + `
-if previous.BootID != "" && previous.BootID != boot {
- if err := c.reconcileOldBoot(ctx, previous.BootID, boot); err != nil { return err }
+if previous.BootID != boot {
+ if err := c.reconcileStartBoot(ctx, previous.BootID, boot); err != nil { return err }
 }`,
 	"Reinstall": `lock, err := c.own(context.Background(), false)
 if err != nil { return err }
