@@ -1,6 +1,9 @@
 package sealed
 
-import "crypto/rand"
+import (
+	"crypto/rand"
+	"io"
+)
 
 const (
 	// DefaultPasswordLength is the generated password length used by the
@@ -133,20 +136,26 @@ func containsByte(set string, value byte) bool {
 	return false
 }
 
-// randomIndex uses rejection sampling so byte-to-alphabet reduction is not
-// biased. Every v1 alphabet is smaller than 256 characters.
+// randomIndex draws a uniform index below size by rejecting samples outside
+// a whole multiple of size in the 16-bit sample space.
 func randomIndex(size int) (int, error) {
-	if size < 1 || size > 256 {
+	if size < 1 || size > MaxPasswordLength {
 		return 0, ErrInvalidPasswordPolicy
 	}
-	limit := 256 - (256 % size)
-	var sample [1]byte
+	limit := randomIndexLimit(size)
+	var sample [2]byte
 	for {
-		if _, err := rand.Read(sample[:]); err != nil {
+		if _, err := io.ReadFull(rand.Reader, sample[:]); err != nil {
 			return 0, ErrRandomSource
 		}
-		if int(sample[0]) < limit {
-			return int(sample[0]) % size, nil
+		value := int(sample[0])<<8 | int(sample[1])
+		if value < limit {
+			return value % size, nil
 		}
 	}
+}
+
+func randomIndexLimit(size int) int {
+	const sampleCount = 1 << 16
+	return sampleCount - sampleCount%size
 }

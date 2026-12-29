@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -22,6 +24,30 @@ func TestPasswordGenerateCLI(t *testing.T) {
 	}
 	if strings.ContainsAny(password, "!@#$%^&*()-_=+[]{}:,.?01IOilo|") {
 		t.Fatalf("password contains an excluded character")
+	}
+}
+
+func TestPasswordGenerateCLILongLengths(t *testing.T) {
+	for _, length := range []int{4096, 257} {
+		lengthArg := strconv.Itoa(length)
+		t.Run(lengthArg, func(t *testing.T) {
+			// Drain stdout during the command so the longest line can exceed the pipe capacity.
+			code, stdout, stderr := localMessageRouteRun(t, []string{"password", "generate", "--length", lengthArg})
+			defer clear(stdout)
+			if code != 0 {
+				t.Fatalf("length %d: exit code = %d, want 0", length, code)
+			}
+			if len(stderr) != 0 {
+				t.Fatalf("length %d: wrote to stderr", length)
+			}
+			line, terminated := bytes.CutSuffix(stdout, []byte("\n"))
+			if !terminated || bytes.IndexByte(line, '\n') >= 0 {
+				t.Fatalf("length %d: expected one newline-terminated line", length)
+			}
+			if len(line) != length {
+				t.Fatalf("length %d: printed line length = %d", length, len(line))
+			}
+		})
 	}
 }
 
