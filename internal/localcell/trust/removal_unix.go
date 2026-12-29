@@ -32,6 +32,7 @@ type Removal struct {
 	view       *installationView
 	tree       *os.Root
 	guards     []*lockfile.Guard
+	record     *lockfile.Guard // Holds the record lock from HoldRecord until Lock takes it over.
 	before     func(int) error
 	rootDevice uint64
 	device     func(*os.File) (uint64, error)
@@ -219,8 +220,29 @@ func (r *Removal) walkDirectory(parent *os.File, name string, writable bool) err
 	return nil
 }
 
-// Lock takes the record first. It outlives every session lock, so even
-// removers opened before a cut cannot enter a replacement installation.
+// HoldRecord pins the installation for the rest of removal. Installations
+// cannot nest, and only removal can delete this record, under this lock.
+// Replacement must wait until we delete it. A replaced record never returns,
+// so the earlier path reads were of this installation but may be stale.
+func (r *Removal) HoldRecord(ctx context.Context) error {
+	if r.tree == nil || r.record != nil || len(r.guards) != 0 || !r.view.matches() {
+		return ReasonInstallationInvalid
+	}
+	if err := r.acquire(ctx, r.view.root, installationMarker, false); err != nil {
+		return err
+	}
+	r.record = r.guards[0]
+	r.guards = nil
+	if !r.view.matches() {
+		_ = r.unlock()
+		return ReasonInstallationInvalid
+	}
+	return nil
+}
+
+// Lock takes the record first unless HoldRecord already holds it. It outlives
+// every session lock, so even removers opened before a cut cannot enter a
+// replacement installation.
 func (r *Removal) Lock(ctx context.Context) (err error) {
 	if r.tree == nil || len(r.guards) != 0 || !r.view.matches() {
 		return ReasonInstallationInvalid
@@ -230,7 +252,10 @@ func (r *Removal) Lock(ctx context.Context) (err error) {
 			_ = r.unlock()
 		}
 	}()
-	if err := r.acquire(ctx, r.view.root, installationMarker, false); err != nil {
+	if r.record != nil {
+		r.guards = append(r.guards, r.record)
+		r.record = nil
+	} else if err := r.acquire(ctx, r.view.root, installationMarker, false); err != nil {
 		return err
 	}
 	for _, lock := range InstallationFenceLocations(r.view.root) {
@@ -270,6 +295,8 @@ func (r *Removal) unlock() error {
 		err = errors.Join(err, r.guards[i].Close())
 	}
 	r.guards = nil
+	err = errors.Join(err, r.record.Close())
+	r.record = nil
 	return err
 }
 
