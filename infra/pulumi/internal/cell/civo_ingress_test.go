@@ -267,10 +267,10 @@ func TestProgramCivoRejectsBadIngressConfig(t *testing.T) {
 			config := civoShapeCases()[0].config
 			config[test.key] = test.value
 			shape, err := runCivoShape(t, "civo-fixture-use1-serving", config, &civoShapeMocks{})
-			// Pulumi wraps a program failure in a multi-error. Require exactly
-			// one wrapped error and compare its message without weakening it.
-			wrapped, ok := err.(interface{ WrappedErrors() []error })
-			if !ok || len(wrapped.WrappedErrors()) != 1 || wrapped.WrappedErrors()[0].Error() != test.want {
+			// Pulumi joins the program and output errors with errors.Join.
+			// Require the program refusal to be the only error in the join.
+			joined, ok := err.(interface{ Unwrap() []error })
+			if !ok || len(joined.Unwrap()) != 1 || joined.Unwrap()[0].Error() != test.want {
 				t.Fatalf("program refusal must contain exactly the error %q", test.want)
 			}
 			for _, item := range shape.Resources {

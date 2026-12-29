@@ -460,26 +460,33 @@ var censusPackageReviews = []censusReviewedPackage{
 	censusComputed("github.com/fyne-io/oksvg", "path_cursor.go:47, path_style.go:33, utils.go:20", "Builds path and style defaults and an error sentinel."),
 	censusComputed("github.com/jackc/pgpassfile", "pgpass.go:54", "Compiles the line matcher. The password-file reader is a later call."),
 	{"github.com/jackc/pgx/v5", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal, "conn.go:108, large_objects.go:14, tx.go:58", "Creates error values and the transaction SQL cache through renderBeginSQL."},
+		{censusEvaluated, censusLocal | censusDeferred, "conn.go:124,147, large_objects.go:14, rows.go:518,974,1105, tx.go:57,65,112,117", "Creates error values, sets the large-object size limit, and caches transaction SQL through renderBeginSQL. Prepares the row pool and zero-value struct field caches. The pool allocates row collectors on demand."},
 		{censusBlankImporter, censusImport, "doc.go:238", "Includes pgconn for documentation links and its package initialization."},
 	}},
+	censusComputed("github.com/jackc/pgx/v5/internal/connstring", "keyword.go:9", "Sets the ASCII whitespace lookup table for keyword parsing."),
 	censusComputed("github.com/jackc/pgx/v5/internal/iobufpool", "iobufpool.go:16", "Constructs size classes and supplies allocation functions to the pools."),
 	censusComputed("github.com/jackc/pgx/v5/internal/pgio", "read.go:12", "Creates short-input error sentinels."),
-	censusComputed("github.com/jackc/pgx/v5/internal/sanitize", "sanitize.go:34", "Sets parser sentinels and a local pool."),
+	{"github.com/jackc/pgx/v5/internal/sanitize", censusAll, []censusSourceReview{
+		{censusEvaluated, censusLocal | censusDeferred, "sanitize.go:40,51,142,611", "Sets the SQL null bytes and prepares local buffer, lexer, and query pools. The pool callbacks allocate and reset objects on demand."},
+	}},
+	{"github.com/jackc/pgx/v5/internal/sqlscanner", censusAll, []censusSourceReview{
+		{censusEvaluated, censusLocal | censusDeferred, "sqlscanner.go:6", "Stores a fallback Unwrap function that reports no match when called. The pgtype initializer replaces it."},
+	}},
 	{"github.com/jackc/pgx/v5/pgconn", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusDeferred, "config.go:136, defaults.go:15,29, errors.go:109, require_auth.go:22, saslprep_unassigned.go:12", "Builds connection aliases, matching data and error values, and stores user and home lookup functions. Environment, file and network operations in configuration and connection functions run later."},
+		{censusEvaluated, censusLocal | censusDeferred, "config.go:137,1223, connect2.go:61, connect2_settings.go:38, defaults.go:15,29, errors.go:111, require_auth.go:22, saslprep_tables.go:15,29,45,89,495,537", "Builds connection aliases, setting key lists, authentication method names, SASLprep Unicode tables, and error values. The stored user and home lookup functions and configuration and connection I/O run on later calls."},
 		{censusBlankTarget, censusImport, "pgx/v5/doc.go:238", "Receives the documentation import. Its ordinary imports share the same initialization."},
 	}},
+	censusComputed("github.com/jackc/pgx/v5/pgproto3", "raw_receive.go:13", "Creates the error sentinel for an unavailable raw receive."),
 	{"github.com/jackc/pgx/v5/pgtype", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusDeferred, "convert.go:91, datetime_text.go:40, numeric.go:39, pgtype.go:536, pgtype_default.go:16", "Populates kindTypes via reflect.TypeFor, builds replacers and number and date values. Default codec map construction runs through the later once path."},
+		{censusEvaluated, censusLocal | censusDeferred | censusRegister, "convert.go:91, datetime_text.go:39, numeric.go:38,45,255, pgtype.go:539,1191,1410,1427,2096,2186, pgtype_default.go:13", "Builds type lookup maps, date bounds, numeric values including a powers-of-ten table, and a scan error. Registers a scanner-unwrapping function in sqlscanner.Unwrap. Scanner unwrapping and the once-guarded default codec map construction run on later calls."},
 	}},
 	censusComputed("github.com/jackc/pgx/v5/pgxpool", "pool.go:19", "Sets integer and duration defaults. Connection creation is a later pool operation."),
 	{"github.com/jackc/pgx/v5/stdlib", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusRegister, "sql.go:108, sql_go1.27.go:18", "Creates the driver configuration map and registers driver names via sql.Register. The migration code later uses database/sql driver lookup."},
+		{censusEvaluated, censusLocal | censusRegister, "sql.go:108, sql_go1.27.go:19", "Creates the driver configuration and result format maps and registers driver names via sql.Register. Checks the Go 1.27 row scanner interface. The migration code later uses database/sql driver lookup."},
 		{censusBlankTarget, censusImport, "witself/internal/store/migrate.go:13", "The migration import selects the driver registration."},
 	}},
 	{"github.com/jackc/puddle/v2", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusObserve, "nanotime.go:16, pool.go:24", "Samples time.Now as a duration baseline and creates error sentinels."},
+		{censusEvaluated, censusLocal | censusObserve, "nanotime.go:16, pool.go:24,28", "Samples time.Now as a duration baseline and creates the closed-pool and resource-unavailable error sentinels."},
 	}},
 	{"github.com/pressly/goose/v3", censusAll, []censusSourceReview{
 		{censusEvaluated, censusLocal | censusDeferred, "dialect.go:34, globals.go:10, create.go:84,91, migration_sql.go:108, goose.go:22, log.go:7", "Constructs the legacy Postgres query store, migration map, regexes and templates. The default filesystem, logger and provider retry logic are used on later calls."},
@@ -547,7 +554,6 @@ var censusPackageReviews = []censusReviewedPackage{
 		{censusEvaluated, censusLocal | censusDeferred, "syscall_unix.go:18,26, syscall_linux.go:980, fcntl.go:13, mmap_nomremap.go:9, mremap.go:16", "Sets file descriptor defaults, boxes errno values and prepares mapper state. The Linux socket protocol callback and mapping operations issue syscalls only when called."},
 		{censusBlankImporter, censusImport, "syscall_darwin_libSystem.go:9, vgetrandom_linux.go:9", "Uses compiler-builtin imports for platform-specific linkage."},
 	}},
-	censusComputed("golang.org/x/text/cases", "map.go:40,59, trieval.go:176", "Sets Unicode case matchers and tries through language coverage and inheritance construction."),
 	censusComputed("golang.org/x/text/encoding", "encoding.go:132", "Supplies transformer values and error sentinels."),
 	censusComputed("golang.org/x/text/encoding/charmap", "charmap.go:24, tables.go:11", "Constructs generated character maps and encodings."),
 	censusComputed("golang.org/x/text/encoding/htmlindex", "htmlindex.go:35, map.go:19, tables.go:51", "Creates the encoding index and constructs the UTF-16 option values."),
@@ -561,14 +567,8 @@ var censusPackageReviews = []censusReviewedPackage{
 	censusComputed("golang.org/x/text/internal/language/compact", "compact.go:55, tags.go:8", "Parses language tags and fills the compact index."),
 	censusComputed("golang.org/x/text/internal/utf8internal", "utf8internal.go:47", "Supplies UTF-8 decoding data."),
 	censusComputed("golang.org/x/text/language", "language.go:219, match.go:715, tags.go:62", "Builds and canonicalizes language tags and match data."),
-	censusComputed("golang.org/x/text/secure/bidirule", "bidirule.go:47", "Sets bidirectional rule data."),
-	{"golang.org/x/text/secure/precis", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusDeferred, "context.go:39, options.go:52, profiles.go:17", "Builds property data and Unicode profile options. Transformation callbacks are applied to later inputs."},
-	}},
 	censusComputed("golang.org/x/text/transform", "transform.go:21", "Creates transformer values and error sentinels."),
-	censusComputed("golang.org/x/text/unicode/bidi", "prop.go:15, tables17.0.0.go:12", "Constructs the generated bidi trie."),
 	censusComputed("golang.org/x/text/unicode/norm", "forminfo.go:64, tables17.0.0.go:20, trie.go:17", "Constructs generated normalization tries and metadata."),
-	censusComputed("golang.org/x/text/width", "width.go:70, tables17.0.0.go:197", "Constructs generated character width metadata."),
 }
 
 var censusRegistrarReviews = []censusRegistrarReview{
@@ -632,10 +632,10 @@ var censusInitializerReview = censusExpectation{
 	requiredTargets:    censusAll,
 	requiredRegistrars: censusRequiredRegistrars[:],
 	targets: []censusTargetReview{
-		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "25691938a2db3ea7c18f12ff"}}},
-		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "28d80a7897b7bbf4f845d136"}}},
-		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "21b781a87022572e731c5a8f"}}},
-		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "e4f33a04bdb66d56fd62bf84"}}},
+		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "a3921ec7e6f556e042624c65"}}},
+		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "786bf63a175d22a8e9786af0"}}},
+		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "b231bb7ee2f62c7ecd88bf6b"}}},
+		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "2b746a6f83ed4af5da24a2aa"}}},
 	},
 	packages:   censusPackageReviews,
 	registrars: censusRegistrarReviews,
