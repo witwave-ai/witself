@@ -797,11 +797,12 @@ List published legal documents and versions, or read one selected document.
 
 **Family status: implemented.**
 
-Print the CLI version and build metadata.
+Print the CLI version and build metadata. `witself --version` and `witself -v`
+print the same line. The output is one human-readable line; there is no JSON
+form.
 
 ```sh
 witself version
-witself version --json
 ```
 
 Target flags (not implemented):
@@ -3354,27 +3355,34 @@ suspended account. Realm deletion already requires its agents to be removed.
 
 **Family status: implemented.**
 
-Generate a password or passphrase. This is a sealed-plane utility used most often
-to populate a sensitive secret field (see `secret create --generate-sensitive`),
-but it also works standalone. Generated values are returned to the caller and are
-not stored unless written into a secret.
+Generate a password. This is a sealed-plane utility used most often
+to populate a sensitive secret field (see `generate_password` in the JSON
+document that `secret create` reads, described in the
+[client-custodied vault plan](client-custodied-agent-vault.md#cli)), but it also
+works standalone. Generated values are returned to the caller and are not
+stored unless written into a secret.
 
 ```sh
 witself password generate
 witself password generate --length 40 --no-ambiguous
-witself password generate --words 5
+witself password generate --json
 ```
 
 Flags:
 
 | Flag | Description |
 |---|---|
-| `--length N` | Password length. Default: `32`. |
-| `--lowercase` | Include lowercase letters. Default: true. |
-| `--uppercase` | Include uppercase letters. Default: true. |
-| `--digits` | Include digits. Default: true. |
-| `--symbols` | Include symbols. Default: true. |
-| `--no-ambiguous` | Avoid ambiguous characters such as `O`, `0`, `I`, `l`, and `1`. |
+| `--length N` | Password length. Default: `32`. The length must be at least the number of enabled character classes. |
+| `--lowercase` | Include lowercase letters. Default: true. Pass `--lowercase=false` to omit them. |
+| `--uppercase` | Include uppercase letters. Default: true. Pass `--uppercase=false` to omit them. |
+| `--digits` | Include digits. Default: true. Pass `--digits=false` to omit them. |
+| `--symbols` | Include symbols. Default: true. Pass `--symbols=false` to omit them. |
+| `--exclude-ambiguous` | Avoid `0`, `1`, `I`, `O`, `i`, `l`, `o`, and the pipe character. Default: false. |
+| `--no-ambiguous` | Alias for `--exclude-ambiguous`. |
+| `--json` | Print `password` and `length` as JSON. |
+
+At least one character class must stay enabled. An impossible policy exits 2,
+prints `witself: invalid password policy`, and writes no password.
 
 Target flags (not implemented):
 
@@ -4358,7 +4366,8 @@ integration. Copilot is included in both the detected target set for `install
 all` and the installed target set for `uninstall all`.
 
 DeepSeek Harness is reported under its canonical `dsh` runtime name and is
-detected when a `dsh` executable resolves. The `deepseek` and
+detected when a `dsh` executable resolves and its `--version` command succeeds.
+The `deepseek` and
 `deepseek-harness` aliases resolve to that same integration, which is included
 in both the detected target set for `install all` and the installed target set
 for `uninstall all`.
@@ -4368,9 +4377,10 @@ for `uninstall all`.
 **Family status: implemented.**
 
 Install MCP access and managed memory routing for a supported local agent
-runtime. Codex, Claude Code, Grok Build, Cursor, and DeepSeek Harness also
-install transcript hooks; the OpenClaw, Antigravity, and GitHub Copilot
-previews do not:
+runtime. On macOS and Linux, Codex, Claude Code, Grok Build, Cursor, and
+DeepSeek Harness also install transcript hooks. Native Windows Codex installs
+user-scoped transcript hooks. The OpenClaw, Antigravity, and GitHub Copilot
+previews install no transcript hooks:
 
 ```sh
 witself install codex
@@ -4414,12 +4424,16 @@ runtime gets its replacement connection from its account's local route or
 the directory. Omit `--endpoint` to clear pairs for every selected runtime.
 
 `--user-hooks` requests user-scoped hooks on every hook-capable target.
-`--managed-hooks` requests
+On `install all`, `--managed-hooks` requests
 administrator-managed hooks where that capability exists and leaves other
-hook-capable targets user-scoped. Without either flag, refreshes preserve each
-installed runtime's hook mode, while new integrations retain their normal
-provider defaults. In particular, new Codex and Claude Code integrations on
-macOS and Linux may request administrator access unless `--user-hooks` is
+hook-capable targets user-scoped. Without either flag, `install all` refreshes
+preserve each installed runtime's hook mode, while new integrations retain
+their normal provider defaults. A single runtime or a comma-separated list
+does not preserve hook mode: omitted hook flags use that runtime's default, so
+a Codex or Claude Code refresh on macOS or Linux requests administrator-managed
+hooks unless `--user-hooks` is supplied. Both forms refuse a hook flag that a
+runtime does not support. New Codex and Claude Code integrations on
+macOS and Linux may also request administrator access unless `--user-hooks` is
 supplied. Native Windows Codex uses user-scoped hooks.
 Provider-specific capture and routing flags are rejected with `all`; use an
 explicit runtime selector for those controls. `--dry-run` reports the detected
@@ -4433,8 +4447,9 @@ a known account lookup failure in that runtime's `detail`.
 Targets run sequentially through the same ownership and safety checks as an
 individual install. Witself continues after a per-runtime failure, retains any
 earlier successful installs, prints a final per-runtime result summary, and
-returns the highest exit code across all selected targets. If no installation
-matches the requested address for a new file, the command returns 1.
+returns the highest exit code across all selected targets. If `install all`
+detects no supported runtime, or no installation matches the requested address
+for a new file or for clearing a pair, the command returns 1.
 
 An explicit identity applies to every target, including one that is already
 integrated. For example, `witself install all --agent scott` is a rebind request
@@ -4447,9 +4462,14 @@ The installer reuses an existing binding or the only local agent credential. If
 selection is ambiguous, pass `--agent NAME`; the resolved account, realm, and
 agent are pinned in the installed hook and MCP commands. The token-bound
 identity is verified before runtime configuration changes. `--capture` accepts
-`messages`, `trace`, or `raw`; `--location` is an optional human label paired
-with a stable generated local id. A supplied label is pinned in both commands;
-when omitted, no `--location` argument is written. `--endpoint` and
+`messages`, `trace`, or `raw`: a new integration defaults to `raw`, and a
+reinstall without the flag keeps the recorded mode. `--location` is an optional
+human label paired with a stable generated local id. A supplied label is pinned
+in both commands.
+When the flag is omitted, `WITSELF_LOCATION`, the label of the existing
+integration, or the label already saved on this machine is pinned instead, in
+that order; only when none of them exists is no `--location` argument written.
+`--endpoint` and
 `--token-file` are optional and otherwise use the normal managed endpoint and
 token-file conventions. No token is copied into MCP or hook configuration.
 
@@ -4459,7 +4479,7 @@ Windows, Cursor is `wsl_only`; install both Witself and Cursor inside the same
 WSL distribution, where the pair is treated as Linux. On Linux, discovery also
 refuses a selected Windows PE provider executable, preventing a Linux Witself
 process from binding through Windows interop to a different provider namespace.
-The other six runtime integrations expose their core MCP/routing surface on
+The other seven runtime integrations expose their core MCP/routing surface on
 native Windows, subject to the hook limits below.
 
 OpenClaw phase 1 requires an installed `openclaw` CLI on `PATH`, or selected
@@ -4533,6 +4553,8 @@ Codex, Claude Code, Grok Build, and Cursor use the provider's canonical
 user-scoped MCP registry but do not infer ownership from the server name alone.
 The integration record pins the exact provider CLI, configuration root, MCP
 file, Witself command/arguments, and absolute non-secret `WITSELF_HOME`.
+`CODEX_CLI_PATH`, `CLAUDE_CLI_PATH`, `GROK_CLI_PATH`, or `CURSOR_CLI_PATH` names
+the provider executable to try before `PATH`.
 Installation refuses a pre-existing foreign `witself` entry. Reinstall,
 uninstall, startup validation, and `integrations --verify` compare the live
 provider entry with the recorded binding and fail closed on provider selector,
@@ -4676,7 +4698,11 @@ patch file or hooks.
 `--routing-only` atomically refreshes only the runtime's managed static
 instruction block. It does not resolve credentials, contact Witself, invoke a
 provider CLI, change the integration binding, register MCP, or install/remove
-hooks. It intentionally conflicts with every binding and hook flag. Use it
+hooks, with two exceptions. An interrupted install or uninstall of that runtime
+is recovered first, and the recovery can do what its own command does to the
+provider and the binding. OpenClaw without an integration record runs the
+OpenClaw CLI to find the default workspace. `--routing-only` intentionally
+conflicts with every binding and hook flag. Use it
 when the installed binary contains newer routing policy but administrator-
 managed hooks and the existing MCP registration are already correct; restart
 the runtime or begin a new task afterward so it reloads the file.
@@ -4685,10 +4711,13 @@ The installer also reports the runtime's automatic-hydration delivery modes.
 The transcript hook durably queues capture first, then uses the exact installed
 account/realm/agent binding for a bounded, fail-open open-plane read. Codex and
 Claude Code inject `self.show` at session start, focused lexical
-`memory.recall` context for deterministically history-dependent prompts, and an
-authenticated value-free `memory_checkpoint` plus content-free
+`memory.recall` context for deterministically history-dependent prompts, and
+authenticated value-free `memory_checkpoint`, `email_checkpoint`, and
+`avatar_checkpoint` plus content-free
 `message_checkpoint` on any prompt when attention is already pending at read
-time. The active client then uses non-blocking `message.listen` to retrieve
+time. A prompt also gets `fact_capacity` or `memory_capacity` when that limit is
+near or reached, or its status is unavailable.
+The active client then uses non-blocking `message.listen` to retrieve
 unread metadata. Focused automatic recall is a bounded `OR` query over
 distinct meaningful keywords, not the raw or literal whole prompt. The managed
 rule tells the foreground model to process at most one fenced request near turn
@@ -4830,16 +4859,21 @@ witself uninstall all --json
 ```
 
 The literal `all` selector chooses runtimes with an installed Witself
-integration record. Selection does not depend on current provider detection, so
+integration record, and runtimes whose interrupted uninstall still has to be
+finished. Selection does not depend on current provider detection, so
 an integration remains eligible for cleanup when its provider executable is no
-longer discoverable. `--dry-run` reports the target set and intended removals
+longer discoverable. A comma-separated runtime list uninstalls those runtimes
+in order and accepts `--managed-hooks`. `--dry-run` and `--json` apply to
+`uninstall all`. `--dry-run` reports the target set and intended removals
 without changing integration state.
 
-Bulk uninstall processes targets sequentially, continues after an individual
+`uninstall all` processes targets sequentially, continues after an individual
 failure, preserves successful removals, and prints a final per-runtime summary.
 It exits nonzero when any target fails and does not roll successful removals
-back merely because a later runtime could not be uninstalled. Bulk install and
-uninstall accept `--json` and emit the stable
+back merely because a later runtime could not be uninstalled. A comma-separated
+uninstall also continues after a failure and exits nonzero when any runtime
+fails, but prints no final summary.
+Bulk install and `uninstall all` accept `--json` and emit the stable
 `witself.integration-operation.v1` envelope with the operation, dry-run flag,
 per-runtime results, and summary counts.
 
@@ -4847,17 +4881,19 @@ per-runtime results, and summary counts.
 `witself uninstall all --help` are also successful, side-effect-free help
 paths.
 
-Each runtime mutation holds one provider-root, value-free operation lock across
-the entire install or uninstall transaction, including MCP, routing, hook, and
-integration-record changes. The lock is a private persistent regular file:
+Each runtime mutation holds two value-free operation locks, one under
+`WITSELF_HOME` and one in the provider root, across the entire install or
+uninstall transaction, including MCP, routing, hook, and integration-record
+changes. Each lock is a private persistent regular file:
 macOS/Linux use nonblocking advisory locking, while Windows uses a protected
 user DACL and refuses reparse points. A competing operation fails without
 partially changing the provider.
 
 For hook-capable runtimes, uninstall infers user versus managed hook mode from
-the local integration record and preserves tokens and pending transcript events.
-`--managed-hooks` forces removal of the administrator-managed policy for a
-supported runtime.
+the local integration record, removes the hooks of that mode, and preserves
+tokens and pending transcript events. `--managed-hooks` is not needed for that
+and forces nothing: it only makes uninstall refuse when the record does not own
+administrator-managed hooks. `uninstall all` rejects the flag.
 If the integration record is missing, uninstall fails closed without changing
 MCP, hook, or routing state because it cannot reconstruct a rollback-safe
 binding. Reinstall the runtime integration to rebuild that record, then
