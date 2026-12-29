@@ -662,7 +662,7 @@ test('the workflow test turns red for each of these changes, for its own reason'
   const rows = [
     ['a tag instead of a commit', /actions\/attest@[0-9a-f]{40} # v4\.2\.2/, 'actions/attest@v4', 'every action is pinned by commit, with its version'],
     ['a branch instead of a commit', /actions\/checkout@[0-9a-f]{40} # v7\.0\.1/, 'actions/checkout@main', 'every action is pinned by commit, with its version'],
-    ['another commit of a shared action', /setup-node@949feb24/, 'setup-node@949feb25', 'actions/setup-node has the commit CI uses'],
+    ['another commit of a shared action', /setup-node@8fccf151/, 'setup-node@8fccf152', 'actions/setup-node has the commit CI uses'],
     ['another commit of the action that signs', /attest@1e69f48a/, 'attest@1e69f48b', 'the action that signs has the commit that was reviewed'],
     ['more rights for the check', '      contents: read\n', '      contents: write\n', 'the job that reads the record may only read'],
     ['the right to sign for the check', '      contents: read\n', '      contents: read\n      id-token: write\n', 'the job that reads the record may only read'],

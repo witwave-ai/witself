@@ -3581,10 +3581,10 @@ test('Go flag text matching covers environment spellings and word boundaries', (
 
 const standaloneJob = 'go-standalone-restart';
 const standaloneNeighbors = {
-  "go-capture-principals": "805a84f9eee180011959b7f088e5cb5f3a07a8c99d1626e332f9416f1b4a632f",
-  "go-capture-mixed": "bdce38be0f279d6f498a72393faef343fbdcf7ee34c48529113a898b10567681"
+  "go-capture-principals": "d99d4a96e6657f2b311c709a7e04ee32032b42bb25404397d88a3f5fbb259bf9",
+  "go-capture-mixed": "c6b0d0b442326b269e054a42ee830839bb976e4ac8c3b2880cf3035b2837e956"
 };
-const standaloneSetup = "18ace7e552d0ec42c7d213c8e3505088c213d9d2bab6e18e04c41ebbf6bdc020";
+const standaloneSetup = "faf4103886cbc1f775847e5b172cfb9070c1f3008651e5ffeb40a3355e657ad5";
 const standaloneService = {
   "postgres": {
     "image": "pgvector/pgvector:pg16",
