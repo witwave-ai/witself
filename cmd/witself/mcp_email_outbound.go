@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -256,7 +257,17 @@ func mcpAgentEmailOutboundToolError(err error) (*mcp.CallToolResult, *mcpAgentEm
 	case errors.Is(err, client.ErrBadRequest):
 		toolErr.Code, toolErr.Retryable = "invalid_request", false
 	}
-	return &mcp.CallToolResult{IsError: true}, toolErr
+	// The SDK leaves the typed output of an error result unencoded, so the
+	// envelope goes in here: as structured content and as its text fallback.
+	result := &mcp.CallToolResult{IsError: true}
+	envelope, marshalErr := json.Marshal(mcpAgentEmailOutboundOutput{Error: toolErr})
+	if marshalErr != nil {
+		result.Content = []mcp.Content{&mcp.TextContent{Text: toolErr.Message}}
+		return result, toolErr
+	}
+	result.StructuredContent = json.RawMessage(envelope)
+	result.Content = []mcp.Content{&mcp.TextContent{Text: string(envelope)}}
+	return result, toolErr
 }
 
 func mcpAgentEmailOutboundRetryAfterSeconds(retryAfter time.Duration) int64 {

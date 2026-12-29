@@ -22,6 +22,10 @@ import (
 const (
 	maxMCPTranscriptPageBytes = 512 * 1024
 	maxMCPToolResultBytes     = 8 << 20
+	// The SDK labels a result after the middleware has run, with its type and
+	// the server's name and version. The guard keeps this much room for that.
+	mcpToolResultLabelBytes = 1024
+	maxMCPGuardedBytes      = maxMCPToolResultBytes - mcpToolResultLabelBytes
 )
 
 // boundMCPTranscriptEntries elides oversized entry content from one
@@ -75,7 +79,7 @@ func isElidableMCPJSONArray(raw json.RawMessage) bool {
 }
 
 // mcpResultSizeGuard converts any tools/call result whose serialized size
-// exceeds maxMCPToolResultBytes into an in-band tool error. This is the
+// exceeds maxMCPGuardedBytes into an in-band tool error. This is the
 // backstop for tools without their own byte budget: a structured error keeps
 // the session alive and tells the caller how to narrow the read, where an
 // oversized frame would read as a dead connection.
@@ -94,13 +98,13 @@ func mcpResultSizeGuard() mcp.Middleware {
 				return res, err
 			}
 			encoded, marshalErr := json.Marshal(result)
-			if marshalErr != nil || len(encoded) <= maxMCPToolResultBytes {
+			if marshalErr != nil || len(encoded) <= maxMCPGuardedBytes {
 				return res, err
 			}
 			oversized := &mcp.CallToolResult{IsError: true, Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf(
 					"witself: tool result was %d bytes, over the %d-byte transport budget; retry with a smaller limit or narrower filters, or use the witself CLI for bulk reads",
-					len(encoded), maxMCPToolResultBytes)},
+					len(encoded), maxMCPGuardedBytes)},
 			}}
 			return oversized, nil
 		}
