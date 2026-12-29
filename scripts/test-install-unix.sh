@@ -643,6 +643,41 @@ cmp -s "$work_dir/baseline.err" "$work_dir/current.err" || fail "default stderr 
 [[ $(sha256_file "$identity_dir/witself") == "$identity_hash" && $(readlink "$identity_dir/ws") == "$identity_alias" ]] \
   || fail "default installed bytes or alias changed"
 
+# TestDefaultBuiltinRootUnused also runs in set mode below as a positive control.
+marker_installer="$work_dir/root-marker-install.sh"
+export WS_TEST_BUILTIN_ROOT_MARKER="$work_dir/builtin-root-called"
+awk '
+  { print }
+  /^ws_cs_production_root\(\) \{$/ {
+    print "  : >\"$WS_TEST_BUILTIN_ROOT_MARKER\" || return 1"
+    count++
+  }
+  END { if (count != 1) exit 1 }
+' "$installer" >"$marker_installer" || fail "TestDefaultBuiltinRootUnused could not instrument the root function"
+rm -rf "$identity_dir"
+HOME="$home" WS_COMPONENT_SET_DIR='' WS_TRUST_ROOT_PEM_FILE='' WS_INSTALL_DIR="$identity_dir" WS_RELEASE_DIR="$good_release" \
+  sh "$marker_installer" witself "v$good_version" >"$work_dir/marker.out" 2>"$work_dir/marker.err" \
+  || fail "TestDefaultBuiltinRootUnused default install failed"
+if [[ -e $WS_TEST_BUILTIN_ROOT_MARKER ]] ||
+  ! cmp -s "$work_dir/baseline.out" "$work_dir/marker.out" ||
+  ! cmp -s "$work_dir/baseline.err" "$work_dir/marker.err"; then
+  fail "TestDefaultBuiltinRootUnused changed default output or called the root function"
+fi
+printf 'TestDefaultBuiltinRootUnused default passed\n'
+
+# TestDefaultMissingRootIgnored uses the same install path and account as the baseline.
+rm -rf "$identity_dir"
+HOME="$home" WS_COMPONENT_SET_DIR='' WS_TRUST_ROOT_PEM_FILE="$work_dir/nonexistent-root.pem" \
+  WS_INSTALL_DIR="$identity_dir" WS_RELEASE_DIR="$good_release" \
+  sh "$installer" witself "v$good_version" >"$work_dir/missing-override.out" 2>"$work_dir/missing-override.err" \
+  || fail "TestDefaultMissingRootIgnored default install failed"
+if ! cmp -s "$work_dir/baseline.out" "$work_dir/missing-override.out" ||
+  ! cmp -s "$work_dir/baseline.err" "$work_dir/missing-override.err" ||
+  [[ $(sha256_file "$identity_dir/witself") != "$identity_hash" || $(readlink "$identity_dir/ws") != "$identity_alias" ]]; then
+  fail "TestDefaultMissingRootIgnored changed default output or installed files"
+fi
+printf 'TestDefaultMissingRootIgnored passed\n'
+
 # TestNewcomerHint: without a local account the same install says how to sign
 # up, and that is the only difference. The state directory is found through
 # WITSELF_HOME, or through HOME when that is empty.
@@ -684,6 +719,26 @@ printf '%s\n' "$release_url/$good_asset" "$release_url/checksums.txt" | cmp -s -
 [[ $(sha256_file "$work_dir/remote-install/witself") == "$expected_binary_sha" ]] \
   || fail "remote mock install changed client bytes"
 [[ ! -e $WS_TEST_BOUNDARY_MARKER ]] || fail "remote-only install crossed service or payload boundary"
+
+# TestDefaultDownloadFailure checks the downloader's original status and diagnostic.
+download_failure_shells=(sh)
+if [[ -x /bin/dash ]]; then download_failure_shells+=(/bin/dash); fi
+for failure_shell in "${download_failure_shells[@]}"; do
+  failure_target="$work_dir/failed-download-${failure_shell##*/}"
+  failure_log="$work_dir/failed-download-${failure_shell##*/}.requests"
+  status=0
+  HOME="$home" WS_COMPONENT_SET_DIR='' WS_INSTALL_DIR="$failure_target" WS_RELEASE_DIR='' \
+    WS_TEST_REQUEST_LOG="$failure_log" WS_TEST_FAIL_DOWNLOAD=curl \
+    "$failure_shell" "$installer" witself "v$good_version" >"$work_dir/failed-download.out" 2>"$work_dir/failed-download.err" || status=$?
+  if [[ $status != 22 ]] ||
+    ! grep -Fxq 'download failed' "$work_dir/failed-download.err" ||
+    grep -Fq 'install: filesystem_error' "$work_dir/failed-download.err" ||
+    [[ -e $failure_target || -L $failure_target ]] ||
+    ! printf '%s\n' "$release_url/$good_asset" | cmp -s - "$failure_log"; then
+    fail "TestDefaultDownloadFailure changed the download failure or install target"
+  fi
+  printf 'TestDefaultDownloadFailure %s passed\n' "$failure_shell"
+done
 
 rm "$boundary_bin/openssl"
 # shellcheck disable=SC1090 # install.sh is the POSIX-sh fixture under test; it is linted on its own
@@ -762,7 +817,7 @@ SET_TAR
     fi
     : >"$WS_TEST_REQUEST_LOG"
     status=0
-    sh "$installer" witself v1.2.3 >"$work_dir/set.out" 2>"$work_dir/set.err" || status=$?
+    "${3:-sh}" "${2:-$installer}" witself v1.2.3 >"$work_dir/set.out" 2>"$work_dir/set.err" || status=$?
     cmp -s "$work_dir/want.requests" "$WS_TEST_REQUEST_LOG" || fail "TestSignedSetInstall/$1 unexpected requests"
   }
   check_set_files() {
@@ -786,6 +841,106 @@ SET_TAR
     check_set_files "$source"
     set_target_metadata >"$work_dir/$source.before"
   done
+
+  # Substitute only the key literal in private copies and verify the changed line.
+  substituted_installer="$work_dir/substituted-root-install.sh"
+  empty_root_installer="$work_dir/empty-root-install.sh"
+  fixture_spki=$(sed '/^-----/d' "$bootstrap_root" | tr -d '\r\n')
+  substitute_root() {
+    awk -F "'" -v replacement="$2" -v quote="'" '
+      $2 == "%s\\n" && length($4) == 564 && $4 ~ /^[A-Za-z0-9+\/=]+$/ {
+        $0 = $1 quote $2 quote $3 quote replacement quote $5
+        count++
+      }
+      { print }
+      END { if (count != 1) exit 1 }
+    ' "$installer" >"$1" || fail "TestBuiltinSetRoot could not substitute the root line"
+    local diff_status=0
+    diff -U 0 "$installer" "$1" >"$work_dir/root-substitution.diff" || diff_status=$?
+    if [[ $diff_status != 1 ]] || ! awk '
+      NR > 2 && /^-/ { deleted++ }
+      NR > 2 && /^\+/ { added++ }
+      END { exit !(deleted == 1 && added == 1) }
+    ' "$work_dir/root-substitution.diff"; then
+      fail "TestBuiltinSetRoot substitution did not change exactly one line"
+    fi
+  }
+  substitute_root "$substituted_installer" "$fixture_spki"
+  substitute_root "$empty_root_installer" ''
+
+  assert_set_refusal() {
+    local name=$1 expected=$2
+    if [[ $status != 1 || -s $work_dir/set.out ]] || ! printf 'install: %s\n' "$expected" | cmp -s - "$work_dir/set.err"; then
+      fail "$name gave the wrong refusal"
+    fi
+    [[ ! -e $WS_TEST_TAR_RAN && ! -e $WS_TEST_APP_RAN ]] || fail "$name reached tar or execution"
+    set_target_metadata | cmp -s - "$work_dir/local.before" || fail "$name changed installed file metadata"
+    check_set_files "$name"
+    printf '%s passed\n' "$name"
+  }
+
+  unset WS_TRUST_ROOT_PEM_FILE
+  builtin_shells=(sh)
+  if [[ -x /bin/dash ]]; then builtin_shells+=(/bin/dash); fi
+  for builtin_shell in "${builtin_shells[@]}"; do
+    builtin_target=builtin
+    if [[ $builtin_shell == /bin/dash ]]; then builtin_target=builtin-dash; fi
+    run_set_install "$builtin_target" "$substituted_installer" "$builtin_shell"
+    if [[ $status != 0 || -s $work_dir/set.err ]] || ! printf 'accepted\n' | cmp -s - "$work_dir/set.out"; then
+      fail "TestBuiltinSetRoot expected only accepted"
+    fi
+    [[ -f $WS_TEST_TAR_RAN && -f $WS_TEST_APP_RAN ]] || fail "TestBuiltinSetRoot probes did not run"
+    rm "$WS_TEST_TAR_RAN" "$WS_TEST_APP_RAN"
+    check_set_files "TestBuiltinSetRoot"
+    printf 'TestBuiltinSetRoot %s passed\n' "$builtin_shell"
+  done
+  WS_TRUST_ROOT_PEM_FILE='' run_set_install builtin-empty "$substituted_installer"
+  if [[ $status != 0 || -s $work_dir/set.err ]] || ! printf 'accepted\n' | cmp -s - "$work_dir/set.out"; then
+    fail "TestBuiltinSetRoot refused with an empty override"
+  fi
+  rm "$WS_TEST_TAR_RAN" "$WS_TEST_APP_RAN"
+  printf 'TestBuiltinSetRoot empty override passed\n'
+
+  run_set_install local
+  assert_set_refusal TestProductionSetRootRefusesFixture unknown_key
+
+  : >"$WS_TEST_REQUEST_LOG"
+  status=0
+  export WS_INSTALL_DIR="$work_dir/set-local"
+  WS_TRUST_ROOT_PEM_FILE='' WS_VERSION='' WS_RELEASE_DIR='' \
+    sh "$installer" >"$work_dir/set.out" 2>"$work_dir/set.err" || status=$?
+  [[ ! -s $WS_TEST_REQUEST_LOG ]] || fail "TestBootstrapBuiltinRootBeforeNetwork requested a release"
+  assert_set_refusal TestBootstrapBuiltinRootBeforeNetwork unknown_key
+
+  WS_TRUST_ROOT_PEM_FILE="$keys/TEST-ONLY-root-b.public.pem" run_set_install local "$substituted_installer"
+  assert_set_refusal TestSetRootOverrideReplacesBuiltin unknown_key
+
+  WS_TRUST_ROOT_PEM_FILE="$work_dir/nonexistent-root.pem" run_set_install local "$substituted_installer"
+  assert_set_refusal TestSetRootMissingOverrideDoesNotFallBack invalid_key
+
+  : >"$work_dir/empty-root.pem"
+  WS_TRUST_ROOT_PEM_FILE="$work_dir/empty-root.pem" run_set_install local "$substituted_installer"
+  assert_set_refusal TestSetRootEmptyOverrideFile invalid_encoding
+
+  run_set_install local "$empty_root_installer"
+  assert_set_refusal TestEmptyBuiltinRoot invalid_encoding
+
+  run_set_install local "$marker_installer"
+  [[ -f $WS_TEST_BUILTIN_ROOT_MARKER ]] || fail "TestDefaultBuiltinRootUnused set mode did not call the root function"
+  printf 'TestDefaultBuiltinRootUnused set mode passed\n'
+
+  mkdir "$work_dir/failing-root-bin"
+  cat >"$work_dir/failing-root-bin/mktemp" <<'ROOT_MKTEMP'
+#!/bin/sh
+scratch=$(PATH=${PATH#*:} mktemp "$@") || exit "$?"
+mkdir "$scratch/builtin-root" || exit "$?"
+printf '%s\n' "$scratch"
+ROOT_MKTEMP
+  chmod +x "$work_dir/failing-root-bin/mktemp"
+  PATH="$work_dir/failing-root-bin:$PATH" run_set_install local
+  assert_set_refusal TestBuiltinRootWriteFailure filesystem_error
+
+  export WS_TRUST_ROOT_PEM_FILE="$bootstrap_root"
 
   # Expose one mock at a time, even on hosts with a system curl.
   fetch_bin="$work_dir/set-fetch"
@@ -844,6 +999,35 @@ for bootstrap_shell in "${bootstrap_shells[@]}"; do
     "$installer" "$work_dir/bootstrap-positive-${bootstrap_shell##*/}" "$bootstrap_root" "$bootstrap_vectors") || status=$?
   [[ $status == 0 && $result == accepted ]] || fail "TestBootstrapPOSIXPositive $bootstrap_shell refused"
   printf 'TestBootstrapPOSIXPositive %s passed\n' "$bootstrap_shell"
+done
+# Check the sourceable library with the same root bytes in Bash and POSIX shells.
+production_root="$repo_root/internal/localcell/trust/production_root.txt"
+production_root_id=$(openssl pkey -pubin -in "$production_root" -outform DER | openssl dgst -sha256 | awk '{print $NF}')
+cat >"$work_dir/bootstrap-root.sh" <<'BOOTSTRAP_ROOT'
+WS_BOOTSTRAP_LIBRARY=1
+. "$1"
+if [ "$3" = empty ]; then
+  ws_cs_init "$2" ''
+else
+  ws_cs_production_root >"$2.input"
+  ws_cs_init "$2" "$2.input"
+fi
+BOOTSTRAP_ROOT
+for bootstrap_shell in bash "${bootstrap_shells[@]}"; do
+  root_state="$work_dir/bootstrap-root-${bootstrap_shell##*/}"
+  status=0
+  result=$("$bootstrap_shell" -eu "$work_dir/bootstrap-root.sh" "$installer" "$root_state" empty) || status=$?
+  [[ $status == 1 && $result == no_trust_root ]] || fail "TestBootstrapLibraryEmptyRoot changed the library refusal"
+  printf 'TestBootstrapLibraryEmptyRoot %s passed\n' "$bootstrap_shell"
+
+  "$bootstrap_shell" -eu "$work_dir/bootstrap-root.sh" "$installer" "$root_state" builtin \
+    >"$work_dir/bootstrap-root.out" 2>"$work_dir/bootstrap-root.err" \
+    || fail "TestBootstrapLibraryBuiltinRoot refused the production root"
+  if [[ -s $work_dir/bootstrap-root.out || -s $work_dir/bootstrap-root.err ]] ||
+    ! printf '%s\n' "$production_root_id" | cmp -s - "$root_state/root.id"; then
+    fail "TestBootstrapLibraryBuiltinRoot did not initialize silently with the production root"
+  fi
+  printf 'TestBootstrapLibraryBuiltinRoot %s passed\n' "$bootstrap_shell"
 done
 # shellcheck disable=SC2034 # read by the sourced verifier functions
 WS_CS_NOW=2026-10-27T12:00:00Z WS_CS_TAG='' WS_CS_OS='' WS_CS_ARCH='' WS_UNTRUSTED_CLOCK=0
@@ -1008,13 +1192,6 @@ for entry in Init Installer; do
     || fail "TestBootstrapMissingVerifier$entry changed target type or mode"
   printf 'TestBootstrapMissingVerifier%s passed\n' "$entry"
 done
-# TestBootstrapNoRootBeforeNetwork: a supplied bundle alone has no implicit trust.
-status=0
-HOME="$home" WS_COMPONENT_SET_DIR="$bootstrap_vectors" WS_TRUST_ROOT_PEM_FILE='' WS_VERSION='' \
-  sh "$installer" >"$work_dir/no-root.out" 2>"$work_dir/no-root.err" || status=$?
-if ! [[ $status != 0 ]] || ! grep -Fxq 'install: no_trust_root' "$work_dir/no-root.err"; then
-  fail "TestBootstrapNoRootBeforeNetwork failed"
-fi
 # TestBootstrapArchiveSize/Digest uses metadata authenticated by the shared verifier.
 ws_cs_apply "$bootstrap_state" component_set "$bootstrap_vectors/positive-base.json" "$bootstrap_vectors/positive-base.json.sig.json" >"$work_dir/bootstrap-accepted.out" \
   || fail "bootstrap refused positive component"

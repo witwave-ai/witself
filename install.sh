@@ -25,7 +25,8 @@
 #                    an explicit version, its archive and checksums.txt. With
 #                    WS_COMPONENT_SET_DIR only the signed app archive is needed.
 #   WS_COMPONENT_SET_DIR   explicit signed bundle; unset by default
-#   WS_TRUST_ROOT_PEM_FILE explicit TEST-ONLY public root; no production root
+#   WS_TRUST_ROOT_PEM_FILE explicit public root used instead of the built-in one;
+#                    for tests and the release owner's check
 #   WS_UNTRUSTED_CLOCK     1 refuses component-set acquisition
 #   WS_INSTALL_LOCK_TIMEOUT
 #                    seconds to wait for another installer; default: 30
@@ -265,7 +266,7 @@ ws_cs_key() { # SPKI base64 file, output PEM, output id
   grep -Eq '^[0-9a-f]{64}$' "$3" || { ws_cs_reason invalid_key; return 1; }
 }
 
-ws_cs_init_impl() { # private state directory, explicit test-only root PEM
+ws_cs_init_impl() { # private state directory, explicit root PEM
   command -v openssl >/dev/null 2>&1 || { printf '%s\n' 'bootstrap verification requires openssl' >&2; ws_cs_reason invalid_key; return 1; }
   [ -n "$2" ] || { ws_cs_reason no_trust_root; return 1; }
   ws_cs_size "$2" 8192 || { ws_cs_reason invalid_key; return 1; }
@@ -405,7 +406,7 @@ ws_cs_apply_impl() { # state, kind, exact document, envelope (fresh acquisition 
   printf 'accepted\n'
 }
 
-ws_cs_bundle_impl() { # component-set dir, private scratch, explicit test root, tag, os, arch
+ws_cs_bundle_impl() { # component-set dir, private scratch, explicit root, tag, os, arch
   WS_CS_TAG=$4; WS_CS_OS=$5; WS_CS_ARCH=$6; WS_CS_ALLOW_ROLLBACK=0
   WS_CS_NOW=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || { ws_cs_reason unknown_clock; return 1; }
   ws_cs_bundle_dir=$1; ws_cs_bundle_state=$2
@@ -475,6 +476,11 @@ ws_cs_bundle() {
   ws_cs_guard ws_cs_bundle_impl "$@"
 }
 ws_cs_archive() { ws_cs_guard ws_cs_archive_impl "$@"; }
+
+# A test compares this key with internal/localcell/trust/production_root.txt.
+ws_cs_production_root() {
+  printf '%s\n' 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA3UnATMcnS8nZyMbzkf0Cn7RDiRP4ai0uCE1Q/WzWrVtB6hMudhC81NKspq5z1jBiqUUemLZRr3SPBxTY4dZO5o33oRNFfa6TxgL3iQpJZxloROplq+S5oQnW+Hc+hE5mPm4KkysmRl52ZISZV0T7gY5N2Uz/4tFIhJL1f+V6mlmUAf9S/wbonzGqjzCRcpdAs9Qn0wFA6fEnDT72DOAqc9l6okcVx0F7bZIrbPg32e9RAccyIWKEqZJZDx6KA1rCLy4DTg2CkgPhP8IimrdAVUnLvBaQdOmNs90kyOSCR9XkG2SI/2YKvwnT9kCSLGBFZ7xhNWUMDJk+EJoiK07zYv3ZumAhNqkmBQZ1rO+WUS37qs5bc+aoAf2RwVRlg0wSIGDmPs1Eey3u4blOCVpoclVZoqWTOj7xUywCkLeYkudkic8TG/yETgEmC2gUR4PvaA8UXC5Xkiw+Um8obJ5uYFZjcBrBL9BcYoZI2mRPdJ7YEDQq+FJ/VLqiUE/UO/NLAgMBAAE='
+}
 
 # Parity tests source precisely these functions without running an installation.
 if [ "${WS_BOOTSTRAP_LIBRARY:-0}" = 1 ]; then return 0; fi
@@ -564,7 +570,12 @@ if [ -n "${WS_COMPONENT_SET_DIR:-}" ]; then
   if [ -n "$component_tag" ]; then
     printf '%s\n' "$component_tag" | LC_ALL=C grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || err wrong_tag
   fi
-  component_reason=$(ws_cs_bundle "$WS_COMPONENT_SET_DIR" "$component_scratch" "${WS_TRUST_ROOT_PEM_FILE:-}" "$component_tag" "$os" "$arch") \
+  component_root=${WS_TRUST_ROOT_PEM_FILE:-}
+  if [ -z "$component_root" ]; then
+    ws_cs_production_root >"$component_scratch/builtin-root" || err filesystem_error
+    component_root="$component_scratch/builtin-root"
+  fi
+  component_reason=$(ws_cs_bundle "$WS_COMPONENT_SET_DIR" "$component_scratch" "$component_root" "$component_tag" "$os" "$arch") \
     || err "${component_reason:-invalid_document}"
   version=$(cat "$component_scratch/stage/tag")
 fi

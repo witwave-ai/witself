@@ -22,10 +22,13 @@ Windows production packaging remains gated by the S7-F1 follow-up.
 `ProductionRoots()` returns the one production root in
 `internal/localcell/trust/production_root.txt`. Its key ID is
 `1d208e3ccc1c25118e645abfc59b622b87e85b095171f70e5a04f85f70ca6a22`, and a test
-pins it. `install.sh`, `install.ps1` and the Homebrew helper hold no root yet.
-Tests and offline tools explicitly supply public
-fixture roots; there is no ambient root discovery, unsigned fallback or network
-operation. A verifier without explicit roots returns `no_trust_root`.
+pins it. `install.sh`, `install.ps1` and the Homebrew helper each hold the
+same key as one line, and a test compares them with that file.
+Tests and rehearsals explicitly supply public fixture roots. The Go verifier
+without explicit roots returns `no_trust_root`. The installers and the Homebrew
+helper use their built-in root when no file is named. There is no ambient root
+discovery or unsigned fallback. Checking a set uses no network. An installer can
+still download the app archive that an accepted set names.
 
 ## Exact bytes and cryptography
 
@@ -489,15 +492,20 @@ LC-S7B2 adds an off-by-default bootstrap path to `install.sh` and `install.ps1`
 and a dormant helper for an explicitly opted-in Homebrew formula. This updates
 B1's historical statement above that installer verification was still pending;
 the frozen format, Go acceptance and vector bytes remain unchanged. No component
-manifest is published, and these bootstrap verifiers hold no production root.
+manifest is published.
 
 Only `WS_COMPONENT_SET_DIR` selects installer verification. It names a local
 bundle containing `component-set.json`, `delegation.json`, their adjacent
 `.sig.json` envelopes, and at most 32 optional consecutive
 `root-rotation-N.json` pairs. Numbering starts at 1 for the first transition;
 the signed root sequences are checked separately.
-`WS_TRUST_ROOT_PEM_FILE` explicitly supplies a public test root; without it the
-selected path refuses with `no_trust_root`. There is no ambient root discovery or
+`WS_TRUST_ROOT_PEM_FILE` names a public root file that is used instead of the
+built-in root, never beside it. A file that cannot be used is a refusal. There is
+no return to the built-in root. `accepted` then speaks about the named root only
+and says nothing about the built-in one. An installer takes an empty value as no
+name. Of a value with only spaces, PowerShell answers `no_trust_root` and Unix
+takes it as a path. The Homebrew helper uses the built-in root only when the
+argument is left out or `nil`, and refuses an empty one. There is no ambient root discovery or
 unsigned fallback. `WS_UNTRUSTED_CLOCK=1` refuses acquisition with `unknown_clock`.
 Normal acquisition uses the system UTC clock; corpus clocks are injected only
 through the sourceable test interfaces.
@@ -511,7 +519,7 @@ PowerShell 7 with those .NET APIs. The default Windows PowerShell 5.1 installer
 path retains its existing behavior. Ruby uses standard-library JSON parsing
 primitives and OpenSSL RSA verification. The Homebrew `LocalCell` template flag
 adds `depends_on "openssl@3"` and the private `verify_component_set!(dir,
-root_pem)` helper only when true. Every current product leaves it false, and
+root_pem = nil)` helper only when true. Every current product leaves it false, and
 render tests compare all three current formulae byte-for-byte with their pre-B2
 template output.
 
@@ -531,7 +539,10 @@ printed by the selected path.
 
 Bootstrap scope is deliberately bounded. Its trust state lasts for one invocation;
 it does not provide durable rollback protection across separate invocations or an
-installed-generation receipt. Shell path validation accepts printable ASCII and NFC-safe Latin-1
+installed-generation receipt. Because nothing is kept between runs, an
+installer that is given a set without the rotation files still accepts an
+unexpired delegation signed by its built-in root, and an unexpired set signed by
+the key that it delegates to, also after a rotation has replaced that root. Shell path validation accepts printable ASCII and NFC-safe Latin-1
 paths; Ruby and .NET refuse characters unknown to their runtime Unicode tables
 before checking NFC. These checks do not replace Go's frozen Unicode 16 inventory
 validation. Full component extraction, inventory recheck, durable state and the

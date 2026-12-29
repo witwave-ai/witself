@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"text/template"
@@ -50,6 +51,77 @@ func TestRemoteOnlyFormulaBytesUnchanged(t *testing.T) {
 	}
 }
 
+func TestNoPublicPointerToSignedSet(t *testing.T) {
+	t.Parallel()
+	dist, out := t.TempDir(), t.TempDir()
+	writeFixtureArchives(t, dist, "1.2.3", "")
+	if err := renderFormulas("1.2.3", dist, out, homebrewtemplate.FormulaTemplate); err != nil {
+		t.Fatal("current formulae could not be rendered")
+	}
+	public := []string{filepath.Join("..", "..", "README.md")}
+	for _, product := range products {
+		public = append(public, filepath.Join(out, "Formula", product.FormulaName+".rb"))
+	}
+	for _, path := range public {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal("public install source could not be read")
+			}
+			lower := bytes.ToLower(content)
+			for _, pointer := range []string{"witself-set-", "component-set", "ws_component_set_dir", "witself local install"} {
+				if bytes.Contains(lower, []byte(pointer)) {
+					t.Fatal("public install source contains a signed-set pointer")
+				}
+			}
+		})
+	}
+	for _, name := range []string{"install.sh", "install.ps1"} {
+		t.Run(name, func(t *testing.T) {
+			content, err := os.ReadFile(filepath.Join("..", "..", name))
+			if err != nil {
+				t.Fatal("installer source could not be read")
+			}
+			if assignsSetDirectory(string(content)) {
+				t.Fatal("installer assigns a signed-set directory")
+			}
+		})
+	}
+	for _, test := range []struct {
+		name, source string
+		assigns      bool
+	}{
+		{"shell assignment", `WS_COMPONENT_SET_DIR="${WS_COMPONENT_SET_DIR:-/x}"`, true},
+		{"shell default if empty", `echo "${WS_COMPONENT_SET_DIR:=/x}"`, true},
+		{"shell default if unset", `echo "${WS_COMPONENT_SET_DIR=/x}"`, true},
+		{"PowerShell no spaces", `$env:WS_COMPONENT_SET_DIR='/x'`, true},
+		{"PowerShell mixed spacing and case", "$Env:Ws_Component_Set_Dir \t = '/x'", true},
+		{"PowerShell braces", "${env:WS_COMPONENT_SET_DIR} = '/x'", true},
+		{"shell check", `[ -n "${WS_COMPONENT_SET_DIR:-}" ]`, false},
+		{"PowerShell check", `[string]::IsNullOrWhiteSpace($env:WS_COMPONENT_SET_DIR)`, false},
+		{"comments", "  # WS_COMPONENT_SET_DIR=/x\n\t# $env:WS_COMPONENT_SET_DIR = '/x'\r\n", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if assignsSetDirectory(test.source) != test.assigns {
+				t.Fatal("signed-set assignment detector gave the wrong answer")
+			}
+		})
+	}
+}
+
+var setDirectoryAssignment = regexp.MustCompile(`(?i)\bWS_COMPONENT_SET_DIR=|\$\{WS_COMPONENT_SET_DIR:?=|\$\{?env:WS_COMPONENT_SET_DIR\}?\s*=`)
+
+func assignsSetDirectory(source string) bool {
+	var code strings.Builder
+	for line := range strings.SplitSeq(source, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			code.WriteString(line)
+			code.WriteByte('\n')
+		}
+	}
+	return setDirectoryAssignment.MatchString(code.String())
+}
+
 func TestLocalCellFormulaRubyVectorParity(t *testing.T) {
 	ruby, err := exec.LookPath("ruby")
 	if err != nil {
@@ -75,7 +147,7 @@ func TestLocalCellFormulaRubyVectorParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Count(rendered.String(), `depends_on "openssl@3"`) != 1 ||
-		!strings.Contains(rendered.String(), "def verify_component_set!(dir, root_pem)") {
+		!strings.Contains(rendered.String(), "def verify_component_set!(dir, root_pem = nil)") {
 		t.Fatal("opted-in formula missing trusted verifier dependency or private helper")
 	}
 	formulaPath := filepath.Join(t.TempDir(), "witself.rb")

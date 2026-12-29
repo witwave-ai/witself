@@ -435,6 +435,7 @@ function Test-WSBootstrapVerifier {
     . $Installer -VerifierOnly
     Assert-WSBootstrapRefusal 'TestComponentSetClosedRefusal' 'invalid_document' { throw 'synthetic_unlisted_refusal' }
     # Simulate an unsuitable trusted runtime before Add-Type has loaded the type.
+    $unavailableVerifierCases = 0
     if (-not ('WSB2Verifier' -as [type])) {
         & {
             function Deny-WSTypeLoad { throw 'synthetic_dependency_unavailable' }
@@ -445,6 +446,7 @@ function Test-WSBootstrapVerifier {
             }
             if (-not $refused) { throw 'TestComponentSetUnavailableVerifier did not fail closed' }
         }
+        $unavailableVerifierCases = 1
     }
     Initialize-WSComponentVerifier
     $vectors = Join-Path $RepositoryRoot 'internal/localcell/trust/testdata/vectors'
@@ -457,7 +459,53 @@ function Test-WSBootstrapVerifier {
     Copy-Item (Join-Path $vectors 'setup-delegation.json.sig.json') (Join-Path $bundle 'delegation.json.sig.json')
     Copy-Item (Join-Path $vectors 'positive-windows.json') (Join-Path $bundle 'component-set.json')
     Copy-Item (Join-Path $vectors 'positive-windows.json.sig.json') (Join-Path $bundle 'component-set.json.sig.json')
-    Assert-WSBootstrapRefusal 'TestComponentSetNoRoot' 'no_trust_root' { Get-WSVerifiedComponentSet $bundle '' '' }
+    $rootResult = {
+        param([string]$RootPath)
+        try {
+            $null = Get-WSVerifiedComponentSet $bundle $RootPath ''
+            return 'accepted'
+        } catch { return (Get-WSComponentRefusal $_) }
+    }
+    if ((& $rootResult '') -cne 'wrong_signer') { throw 'TestComponentSetProductionRoot gave the wrong refusal' }
+    if ((& $rootResult ' ') -cne 'no_trust_root') { throw 'TestComponentSetWhitespaceRoot gave the wrong refusal' }
+
+    $productionPem = [IO.File]::ReadAllText((Join-Path $RepositoryRoot 'internal/localcell/trust/production_root.txt'))
+    $productionSpki = $productionPem -replace '(?m)^-----[^\r\n]*', '' -replace '\s', ''
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $expectedHash = [BitConverter]::ToString($sha.ComputeHash([Convert]::FromBase64String($productionSpki)))
+        $actualHash = [BitConverter]::ToString($sha.ComputeHash([Convert]::FromBase64String((Get-WSProductionRootSpki))))
+    } catch { throw 'TestComponentSetProductionRootDigest could not hash the root' }
+    finally { $sha.Dispose() }
+    if ($actualHash -cne $expectedHash) { throw 'TestComponentSetProductionRootDigest differs from the production root' }
+
+    $source = [IO.File]::ReadAllText($Installer)
+    $rootLines = [regex]::Matches($source, '[A-Za-z0-9+/]{60,}={0,2}')
+    if ($rootLines.Count -ne 1) { throw 'TestComponentSetSubstitutedRoot expected one installer root line' }
+    $fixtureSpki = [IO.File]::ReadAllText($root) -replace '(?m)^-----[^\r\n]*', '' -replace '\s', ''
+    if ($fixtureSpki -ceq $rootLines[0].Value) { throw 'TestComponentSetSubstitutedRoot expected a different fixture key' }
+    $substituted = Join-Path $TemporaryRoot 'substituted-root-install.ps1'
+    [IO.File]::WriteAllText($substituted, $source.Replace($rootLines[0].Value, $fixtureSpki))
+    & {
+        . $substituted -VerifierOnly
+        $priorClock = $env:WS_UNTRUSTED_CLOCK
+        try {
+            $env:WS_UNTRUSTED_CLOCK = '1'
+            if ((& $rootResult '') -cne 'unknown_clock') { throw 'TestComponentSetSubstitutedRoot gave the wrong refusal' }
+        } finally { $env:WS_UNTRUSTED_CLOCK = $priorClock }
+        if ((& $rootResult $wrongRoot) -cne 'wrong_signer') { throw 'TestComponentSetOverrideReplacesBuiltin gave the wrong refusal' }
+        if ((& $rootResult (Join-Path $TemporaryRoot 'nonexistent-root.pem')) -cne 'state_io') {
+            throw 'TestComponentSetMissingOverrideDoesNotFallBack gave the wrong refusal'
+        }
+        # The other rows stop at a refusal. This one takes a whole valid set through the built-in root.
+        try {
+            $builtin = [WSB2Verifier]::FromSpki((Get-WSProductionRootSpki))
+            $null = $builtin.Verify((Join-Path $bundle 'delegation.json'), (Join-Path $bundle 'delegation.json.sig.json'), 'delegation', $now, $true, '', '', '', $false)
+            $null = $builtin.Verify((Join-Path $bundle 'component-set.json'), (Join-Path $bundle 'component-set.json.sig.json'), 'component_set', $now, $true, '', 'windows', 'amd64', $false)
+            $builtinApp = $builtin.App('windows', 'amd64')
+        } catch { throw "TestComponentSetBuiltinRootAccepts was refused: $(Get-WSComponentRefusal $_)" }
+        if ([uint64]$builtinApp['size'] -lt 1) { throw 'TestComponentSetBuiltinRootAccepts selected no app archive' }
+    }
     $priorClock = $env:WS_UNTRUSTED_CLOCK
     try {
         $env:WS_UNTRUSTED_CLOCK = '1'
@@ -510,7 +558,7 @@ function Test-WSBootstrapVerifier {
     Assert-WSBootstrapRefusal 'TestComponentSetMixedManifest' 'mixed_set' { $v.CheckArchive($payload, $otherArchive) }
     $archive['size'] = [uint64]1
     Assert-WSBootstrapRefusal 'TestComponentSetMutatedReceipt' 'mixed_set' { $v.CheckArchive($payload, $archive) }
-    Write-Host 'PowerShell bootstrap units: 20 cases passed.'
+    Write-Host "PowerShell bootstrap units: $(25 + $unavailableVerifierCases) cases passed."
 }
 
 

@@ -192,7 +192,7 @@ func renderRubyPlatformPathFormula(t *testing.T) string {
 		t.Fatal(err)
 	}
 	if strings.Count(rendered.String(), `depends_on "openssl@3"`) != 1 ||
-		!strings.Contains(rendered.String(), "def verify_component_set!(dir, root_pem)") ||
+		!strings.Contains(rendered.String(), "def verify_component_set!(dir, root_pem = nil)") ||
 		!strings.Contains(rendered.String(), strings.TrimSpace(homebrewtemplate.BootstrapVerifier)) {
 		t.Fatal("opted-in formula missing trusted verifier dependency, private helper or verifier class")
 	}
