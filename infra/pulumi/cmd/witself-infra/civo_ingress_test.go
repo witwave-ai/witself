@@ -707,7 +707,7 @@ func TestCivoAPIHostGuardRunsBeforeAnyStackChange(t *testing.T) {
 			err := run(append(args, test.args...))
 			wantCalls := [][]string{{"stack", "select", "--stack", "civo-spike-use1-dev"}}
 			if test.missing {
-				wantCalls = append(wantCalls, []string{"stack", "init", "civo-spike-use1-dev"})
+				wantCalls = append(wantCalls, []string{"stack", "init", "--", "civo-spike-use1-dev"})
 			}
 			wantCalls = append(wantCalls,
 				[]string{"stack", "output", "--json", "--stack", "civo-spike-use1-dev"},

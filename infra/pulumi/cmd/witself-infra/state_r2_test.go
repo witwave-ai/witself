@@ -385,7 +385,7 @@ func TestOpenCellStackSelectOnlyOnR2(t *testing.T) {
 			_, err := openCellStack(context.Background(), tc.kind, tc.cmd, r2TestCell, r2TestSettings.Bucket, auto.WorkDir(t.TempDir()), auto.Pulumi(f), auto.EnvVars(backend.R2WorkspaceEnv(r2TestSettings, r2TestSecrets(t))))
 			want := [][]string{{"stack", "select", "--stack", r2TestCell}}
 			if tc.creates {
-				want = append(want, []string{"stack", "init", r2TestCell})
+				want = append(want, []string{"stack", "init", "--", r2TestCell})
 				if err != nil {
 					t.Fatal("stack creation failed")
 				}

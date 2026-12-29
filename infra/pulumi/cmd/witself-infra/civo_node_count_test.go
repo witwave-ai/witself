@@ -307,9 +307,9 @@ func TestRunWritesCivoNodeCountStackSetting(t *testing.T) {
 			if !reflect.DeepEqual(fake.calls[len(fake.calls)-1], wantLast) {
 				t.Fatal("last command was not the exact bootstrap config read")
 			}
-			want := []string{"config", "rm", "witself:civoNodeCount", "--stack", stack}
+			want := []string{"config", "rm", "--stack", stack, "--", "witself:civoNodeCount"}
 			if tc.count != "" {
-				want = []string{"config", "set", "--stack", stack, "witself:civoNodeCount", "--plaintext", "--", tc.count}
+				want = []string{"config", "set", "--stack", stack, "--plaintext", "--", "witself:civoNodeCount", tc.count}
 			}
 			count := 0
 			for i, args := range fake.calls {
@@ -321,7 +321,7 @@ func TestRunWritesCivoNodeCountStackSetting(t *testing.T) {
 					if !reflect.DeepEqual(args, want) {
 						t.Fatal("node-count command differs from exact expected argv")
 					}
-					if i == 0 || !reflect.DeepEqual(fake.calls[i-1], []string{"config", "rm", "witself:cloudflareDNS", "--stack", stack}) {
+					if i == 0 || !reflect.DeepEqual(fake.calls[i-1], []string{"config", "rm", "--stack", stack, "--", "witself:cloudflareDNS"}) {
 						t.Fatal("node-count command did not immediately follow the last clear key")
 					}
 				}
