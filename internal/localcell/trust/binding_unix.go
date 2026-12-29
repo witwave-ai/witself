@@ -61,6 +61,23 @@ func readServiceBinding(root string) (serviceBindingKind, servicebinding.Record,
 	return kind, record, nil
 }
 
+func serviceBindingReferences(root, generation string) error {
+	kind, record, err := readServiceBinding(root)
+	if err != nil {
+		return err
+	}
+	switch {
+	case kind == serviceBindingDamaged:
+		return ReasonStateInvalid
+	case kind == serviceBindingForeign:
+		return ReasonServiceBindingInvalid
+	case kind == serviceBindingRecord && record.Generation == generation:
+		return ReasonGenerationReferenced
+	default:
+		return nil
+	}
+}
+
 // judgeServiceBinding says whether the record is right, and if not, what has to
 // be written: nothing when next is nil. The record always gets the activated
 // generation's pair, never a step from its old value. ReasonServiceBindingInvalid

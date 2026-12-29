@@ -147,7 +147,33 @@ func ordinaryMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
 	if fn.Name.Name == "repairMaintenanceAdmission" {
 		return repairMaintenanceAdmissionOwner(file, fn)
 	}
+	if fn.Name.Name == "AdmitServicePreparation" {
+		return servicePreparationAdmissionOwner(file, fn)
+	}
 	return maintenanceAdmissionOwner(file, fn)
+}
+
+const servicePreparationAdmissionText = `func (c *Cell) AdmitServicePreparation(ctx context.Context) error {
+	if os.Getenv("WITSELF_RUNTIME") != "local" {
+		return errors.New("service_local_runtime_required")
+	}
+	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
+		return err
+	}
+	return nil
+}`
+
+func servicePreparationAdmissionOwner(file string, fn *ast.FuncDecl) string {
+	if file != "service_binding.go" {
+		return "file"
+	}
+	bare := *fn
+	bare.Doc = nil
+	pin, err := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+servicePreparationAdmissionText, 0)
+	if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
+		return "declaration"
+	}
+	return ""
 }
 
 // The fault repair's gate is one whole pinned declaration. The decision,
@@ -385,6 +411,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 	failures = append(failures, maintenanceUnixAdapterAdmissionContract(sources)...)
 	totalReferences := 0
 	drillOwners, drillReferences := 0, 0
+	preparationOwners := 0
 	repairOwners, repairCallers := 0, map[string]int{}
 	drillFirstStatement := admissionStatements(`if err := c.drillMaintenanceAdmission(ctx); err != nil { return drillStartupRefusal(ctx, "source_intent") }`)[0]
 	drillCallerPinned := false
@@ -432,7 +459,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			expectedReferences = 3
 		case "service_systemd_adapter.go", "service_launchd.go":
 			expectedReferences = 2
-		case "service_boot.go", "service_health.go", "service_maintenance.go", "reinstall.go":
+		case "service_binding.go", "service_boot.go", "service_health.go", "service_maintenance.go", "reinstall.go":
 			expectedReferences = 1
 		case "checkpoint.go":
 			expectedReferences = 2
@@ -457,6 +484,13 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 				}
 			case "repairMaintenanceAdmission":
 				repairOwners++
+				if invariant := ordinaryMaintenanceAdmissionOwner(name, fn); invariant != "" {
+					failures = append(failures, fn.Name.Name+"_"+invariant)
+				} else if len(updateOrdinaryAdmissions(name, fn)) != 1 {
+					failures = append(failures, fn.Name.Name+"_literal_zero_direct_error_return")
+				}
+			case "AdmitServicePreparation":
+				preparationOwners++
 				if invariant := ordinaryMaintenanceAdmissionOwner(name, fn); invariant != "" {
 					failures = append(failures, fn.Name.Name+"_"+invariant)
 				} else if len(updateOrdinaryAdmissions(name, fn)) != 1 {
@@ -492,7 +526,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			}
 		}
 	}
-	if totalReferences != 22 {
+	if totalReferences != 23 {
 		failures = append(failures, "global_count")
 	}
 	if drillOwners != 1 {
@@ -503,6 +537,9 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 	}
 	if repairOwners != 1 {
 		failures = append(failures, "repairMaintenanceAdmission_owner_count")
+	}
+	if preparationOwners != 1 {
+		failures = append(failures, "AdmitServicePreparation_owner_count")
 	}
 	if !maps.Equal(repairCallers, repairMaintenanceAdmissionCallers) {
 		failures = append(failures, "repairMaintenanceAdmission_caller_count")

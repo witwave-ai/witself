@@ -581,6 +581,9 @@ service_control_windows.go
 	windowsDialPipe golang.org/x/sys/windows.CreateFile
 	windowsListenPipe golang.org/x/sys/windows.CreateNamedPipe
 	windowsPipeValidateDescriptor unsafe.Pointer
+service_binding.go
+	import context errors github.com/witwave-ai/witself/internal/localcell/servicebinding io os
+	(*Cell).readServiceBinding openRegularBy
 service_descriptor.go
 	import context crypto/rand encoding/base64 errors io os os/user path/filepath reflect strconv strings
 	(*Cell).PrepareService (*Cell).writeServiceDescriptor privateDir writeAtomicBytes
@@ -601,6 +604,7 @@ service_foreground.go
 	import context errors os runtime
 	(*Cell).acquireServiceLeaseForPlatform openLockFile privateDir
 	(*Cell).recordServiceLease (*Cell).publishServiceLease
+	(*heldServiceLease).admit openPrivateReader
 service_health.go
 	import context crypto/rand encoding/base64 encoding/json errors github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io net/http net/url os time
 	(*Cell).serviceAPICredential readJSON writeAtomic

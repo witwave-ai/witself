@@ -19,7 +19,7 @@ var serviceFailureSitesReviewed = []string{
 	"host_config", "host_descriptor", "host_prepare", "host_persisted_config",
 	"initial_descriptor", "lease_directory", "lease_record", "lease_write",
 	"control_secret", "control_transport", "control_cancelled", "endpoint_descriptor", "endpoint_read", "endpoint_write", "endpoint_lease", "endpoint_remove",
-	"supervisor_load", "supervisor_traversal", "supervisor_save", "supervisor_start", "supervisor_stop", "supervisor_repair", "supervisor_reconcile", "supervisor_health", "supervisor_command",
+	"supervisor_load", "supervisor_traversal", "supervisor_save", "supervisor_start", "supervisor_stop", "supervisor_repair", "supervisor_reconcile", "supervisor_health", "supervisor_command", "binding_read",
 	"health_lock", "health_tree", "health_database", "health_credential", "health_probe", "health_ready",
 	"startup_reconcile", "startup_repair", "startup_stop", "shutdown_repair", "shutdown_stop", "boot_binding", "descriptor_write",
 }
@@ -421,6 +421,7 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 		},
 		"service_boot.go": {`func (c *Cell) bindServiceProcessBootWithReader(ctx context.Context, component string, readBoot func() (string, error)) (result error) {
 	defer func() { result = serviceFailureFallback(result, "boot_binding") }()`},
+		"service_binding.go": {`failed := serviceFailureAt(errors.New("localcell: service binding could not be read"), "binding_read")`},
 		"service_descriptor.go": {`return ctx.Err() != nil && errors.As(err, &cut) && errors.Is(cut, ctx.Err())`,
 			`func serviceContextReadFailure(ctx context.Context, err, refusal error) error {
 	if serviceContextLeaseCut(ctx, err) {
@@ -514,7 +515,7 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 			return true
 		})
 	}
-	want := []string{"boot_binding", "control_cancelled", "control_secret", "control_transport", "descriptor_write", "endpoint_descriptor", "endpoint_descriptor", "endpoint_descriptor", "endpoint_descriptor", "endpoint_lease", "endpoint_lease", "endpoint_lease", "endpoint_read", "endpoint_read", "endpoint_read", "endpoint_read", "endpoint_remove", "endpoint_write", "initial_descriptor", "lease_directory", "lease_record", "lease_write", "lease_write", "shutdown_repair", "shutdown_stop", "startup_reconcile", "startup_repair", "startup_stop", "supervisor_command", "supervisor_load", "supervisor_save", "supervisor_traversal", "supervisor_traversal", "supervisor_traversal"}
+	want := []string{"binding_read", "boot_binding", "control_cancelled", "control_secret", "control_transport", "descriptor_write", "endpoint_descriptor", "endpoint_descriptor", "endpoint_descriptor", "endpoint_descriptor", "endpoint_lease", "endpoint_lease", "endpoint_lease", "endpoint_read", "endpoint_read", "endpoint_read", "endpoint_read", "endpoint_remove", "endpoint_write", "initial_descriptor", "lease_directory", "lease_record", "lease_write", "lease_write", "shutdown_repair", "shutdown_stop", "startup_reconcile", "startup_repair", "startup_stop", "supervisor_command", "supervisor_load", "supervisor_save", "supervisor_traversal", "supervisor_traversal", "supervisor_traversal"}
 	sort.Strings(attached)
 	sort.Strings(want)
 	if !reflect.DeepEqual(attached, want) {
@@ -531,7 +532,11 @@ func TestServiceFailureSiteProducerInventory(t *testing.T) {
 	for _, producer := range producers {
 		selected[producer] = true
 	}
+	selected["readServiceBinding"] = true
 	want := map[string]map[string]string{
+		"service_binding.go": {
+			"readServiceBinding": "openRegularBy",
+		},
 		"service_shutdown_supervisor.go": {
 			"commitShutdownFault":         "commitServiceFault",
 			"blockedServiceShutdown":      "persistServiceShutdownFault",
@@ -548,7 +553,7 @@ func TestServiceFailureSiteProducerInventory(t *testing.T) {
 			"acquireServiceLeaseForPlatform": "openLockFile privateDir recordServiceLease servicePrivateRecord",
 			"recordServiceLease":             "publishServiceLease",
 			"RunAdmitted":                    "Run",
-			"admit":                          "recordServiceLease",
+			"admit":                          "readServiceBinding recordServiceLease",
 			"ObserveServiceHost":             "serviceDescriptor",
 		},
 		"service_supervisor.go": {

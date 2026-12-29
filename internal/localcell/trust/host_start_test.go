@@ -171,8 +171,17 @@ func assertHostStartRefused(t *testing.T, scenario string, got hostStartObservat
 
 func TestObserveHostStart(t *testing.T) {
 	f := activatedHostStartFixture(t)
+	editHostStartJournal(t, f, func(j *HandoffJournal) { j.Revision += 7 })
+	j, err := loadHandoff(f.root)
+	if err != nil {
+		t.Fatal("could not read fixture journal")
+	}
+	wantRevision := j.Generations[f.generation.Name].Revision
+	if wantRevision == 0 || wantRevision == j.Revision {
+		t.Fatal("fixture does not distinguish the row and journal revisions")
+	}
 	got, err := ObserveHostStart(t.Context(), f.root, f.generation.Name, f.host)
-	if err != nil || got.InstallationID != "lc_abcdefghijklmnop" || !reflect.DeepEqual(got.Generation, f.generation) {
+	if err != nil || got.InstallationID != "lc_abcdefghijklmnop" || !reflect.DeepEqual(got.Generation, f.generation) || got.Revision != wantRevision {
 		t.Fatal("host start lost the installation or generation")
 	}
 	got, err = ObserveHostStart(t.Context(), f.root, f.generation.Name, f.host+".other")

@@ -152,7 +152,8 @@ func harnessTrustDiagnostic(err error) string {
 		trust.ReasonPayloadRetention, trust.ReasonPayloadBudget, trust.ReasonGenerationExists,
 		trust.ReasonGenerationInvalid, trust.ReasonInstallationBusy, trust.ReasonInstallationInvalid,
 		trust.ReasonInstallationIncomplete, trust.ReasonInstallationUnconfirmed, trust.ReasonInstallationManaged,
-		trust.ReasonInstallationOutdated, trust.ReasonInstallationRegressed:
+		trust.ReasonInstallationOutdated, trust.ReasonInstallationRegressed,
+		trust.ReasonEntryInvalid, trust.ReasonServiceBindingInvalid, trust.ReasonServiceBindingWrite:
 		return string(reason)
 	default:
 		return "unclassified"
@@ -169,6 +170,9 @@ func TestHarnessTrustDiagnostic(t *testing.T) {
 		{"known", trust.ReasonStateIO, "state_io"},
 		{"generation", trust.ReasonGenerationReferenced, "generation_referenced"},
 		{"regressed", trust.ReasonInstallationRegressed, "installation_regressed"},
+		{"entry", trust.ReasonEntryInvalid, "entry_invalid"},
+		{"binding_invalid", trust.ReasonServiceBindingInvalid, "service_binding_invalid"},
+		{"binding_write", trust.ReasonServiceBindingWrite, "service_binding_write_failed"},
 		{"nothing_to_discard", trust.ReasonNothingToDiscard, "nothing_to_discard"},
 		{"pending_retry", trust.ReasonActivationPendingRetry, "activation_pending_retry"},
 		{"pending_discard", trust.ReasonActivationPendingDiscard, "activation_pending_discard"},

@@ -101,23 +101,36 @@ type ServiceHostAdmission struct {
 }
 
 type heldServiceLease struct {
-	cell      *Cell
-	lock      ServiceHostLock
-	admission ServiceHostAdmission
-	admitted  bool
+	cell          *Cell
+	lock          ServiceHostLock
+	admission     ServiceHostAdmission
+	entry         string
+	pair          ServiceBindingPair
+	bindingOpener func(context.Context, string) (*os.File, error)
+	admitted      bool
 }
 
 // RunAdmitted runs the supervisor under a lifetime lock held by the caller
 // until this method returns. Admission precedes publication of the lease.
-func (c *Cell) RunAdmitted(ctx context.Context, lock ServiceHostLock, admission ServiceHostAdmission) (admitted bool, err error) {
-	held := &heldServiceLease{cell: c, lock: lock, admission: admission}
+func (c *Cell) RunAdmitted(ctx context.Context, lock ServiceHostLock, admission ServiceHostAdmission, entry string, pair ServiceBindingPair) (admitted bool, err error) {
+	held := &heldServiceLease{cell: c, lock: lock, admission: admission, entry: entry, pair: pair}
 	err = c.Run(ctx, SupervisorPolicy{held: held})
 	return held.admitted, err
 }
 
 func (h *heldServiceLease) admit(ctx context.Context, d ServiceDescriptor) (*operationLock, error) {
-	if d.InstallationID != h.admission.InstallationID || d.Payload.Generation != h.admission.Generation ||
-		d.Payload.Host != h.admission.Host || len(d.Payload.Args) != 0 {
+	if d.InstallationID != h.admission.InstallationID || d.Payload.Host != h.entry || len(d.Payload.Args) != 0 {
+		return nil, ErrServiceOwnershipConflict
+	}
+	opener := h.bindingOpener
+	if opener == nil {
+		opener = openPrivateReader
+	}
+	pair, err := h.cell.readServiceBinding(ctx, opener)
+	if err != nil {
+		return nil, err
+	}
+	if pair != h.pair {
 		return nil, ErrServiceOwnershipConflict
 	}
 	if err := h.lock.Revalidate(ctx); err != nil {

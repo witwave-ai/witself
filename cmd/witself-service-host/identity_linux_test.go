@@ -96,7 +96,7 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	}
 	d := localcell.ServiceDescriptor{Version: 1, InstallationID: other, UID: strconv.Itoa(os.Getuid()), Root: fixture.root,
 		Scope: "user", Adapter: "systemd-user", Runtime: "local", DesiredState: "running", ResourceProfile: "unconfigured", Revision: 1,
-		Payload: localcell.ServicePayload{Generation: fixture.generation, Host: fixture.host, Args: []string{}}}
+		Payload: localcell.ServicePayload{Generation: other + "-1", Host: filepath.Join(fixture.root, "witself-service-host"), Args: []string{}}}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*hostProcessLimit)
 	defer cancel()
 	plan, err := localcell.NewServiceAdapter().Plan(ctx, d)

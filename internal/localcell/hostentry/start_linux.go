@@ -16,6 +16,8 @@ import (
 type Start struct {
 	Config    localcell.Config
 	Admission localcell.ServiceHostAdmission
+	Entry     string
+	Pair      localcell.ServiceBindingPair
 	*lockfile.Guard
 }
 
@@ -42,6 +44,8 @@ func Open(ctx context.Context, root, generation, executable string) (*Start, err
 		Admission: localcell.ServiceHostAdmission{
 			InstallationID: observed.InstallationID, Generation: observed.Generation.Name, Host: layout.Host,
 		},
+		Entry: EntryPath(root),
+		Pair:  localcell.ServiceBindingPair{Generation: observed.Generation.Name, ActivationRevision: observed.Revision},
 		Guard: guard,
 	}, nil
 }
@@ -58,6 +62,10 @@ func Prepare(ctx context.Context, root, installationID string) error {
 	if err != nil {
 		return err
 	}
+	return prepareObservedGeneration(ctx, root, installationID, generation, nil)
+}
+
+func prepareObservedGeneration(ctx context.Context, root, installationID, generation string, bindingStep func(string) error) error {
 	host := HostExecutable(root, generation)
 	start, err := Open(ctx, root, generation, host)
 	if errors.Is(err, lockfile.ErrBusy) {
@@ -82,9 +90,32 @@ func Prepare(ctx context.Context, root, installationID string) error {
 	if state.Manifest == nil || state.Manifest.InstallationID != start.Admission.InstallationID {
 		return errors.New("localcell: installation identity differs")
 	}
+	_, err = os.Lstat(filepath.Join(root, "service", "descriptor.json"))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if err := cell.AdmitServicePreparation(ctx); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(start.Entry); errors.Is(err, os.ErrNotExist) {
+			return localcell.ErrServiceOwnershipConflict
+		} else if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := start.Revalidate(ctx); err != nil {
+			return err
+		}
+		if err := prepareBinding(root, start.Pair, bindingStep); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	}
 	if err := cell.PrepareService(ctx, localcell.ServiceDescriptor{
 		Adapter: "systemd-user", DesiredState: "stopped",
-		Payload: localcell.ServicePayload{Generation: generation, Host: host, Args: []string{}},
+		Payload: localcell.ServicePayload{Host: start.Entry, Args: []string{}},
 	}); err != nil {
 		return err
 	}

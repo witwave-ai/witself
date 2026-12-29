@@ -276,13 +276,96 @@ func TestActivatedGenerationCallers(t *testing.T) {
 	}
 }
 
+func serviceBindingCallers(file *ast.File) []string {
+	return slices.DeleteFunc(repairOrderCallers(file, "readServiceBinding"), func(name string) bool {
+		return name == "readServiceBinding"
+	})
+}
+
+func usesBindingAsLaunchArgument(file *ast.File) bool {
+	for _, declaration := range file.Decls {
+		fn, ok := declaration.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "prepareLaunch" || fn.Body == nil {
+			continue
+		}
+		records := map[string]bool{}
+		var calls []*ast.CallExpr
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.AssignStmt:
+				if len(node.Rhs) == 1 && len(node.Lhs) > 0 {
+					if call, ok := node.Rhs[0].(*ast.CallExpr); ok && repairOrderName(call.Fun) == "readServiceBinding" {
+						records[repairOrderName(node.Lhs[0])] = true
+					}
+				}
+			case *ast.CallExpr:
+				calls = append(calls, node)
+			}
+			return true
+		})
+		for _, call := range calls {
+			for _, arg := range call.Args {
+				usesRecord := false
+				ast.Inspect(arg, func(node ast.Node) bool {
+					if field, ok := node.(*ast.SelectorExpr); ok && records[repairOrderName(field.X)] {
+						usesRecord = true
+					}
+					return !usesRecord
+				})
+				if usesRecord {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func TestServiceBindingCallers(t *testing.T) {
+	names, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callers []string
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file := repairOrderParse(t, name, nil)
+		callers = append(callers, serviceBindingCallers(file)...)
+		if usesBindingAsLaunchArgument(file) {
+			t.Fatal("launch passed a member of the binding as a call argument")
+		}
+	}
+	slices.Sort(callers)
+	want := []string{"chooseStopGeneration", "prepareLaunch", "repairBinaries", "repeat"}
+	if !slices.Equal(callers, want) {
+		t.Fatalf("binding readers %q, want %q", callers, want)
+	}
+	const fixture = `package install
+func chooseStopGeneration() { readServiceBinding() }
+func prepareLaunch() { record, _, _ := readServiceBinding(); hostentry.Open(ctx, root, generation, host) }
+func repairBinaries() { readServiceBinding() }
+func repeat() { readServiceBinding() }
+`
+	extra := serviceBindingCallers(repairOrderParse(t, "extra.go", fixture+"func unexpected() { readServiceBinding() }\n"))
+	if slices.Equal(extra, want) {
+		t.Fatal("binding inventory accepted a fifth reader")
+	}
+	bad := strings.Replace(fixture, "root, generation, host", "root, record.Generation, host", 1)
+	if usesBindingAsLaunchArgument(repairOrderParse(t, "good.go", fixture)) ||
+		!usesBindingAsLaunchArgument(repairOrderParse(t, "bad.go", bad)) {
+		t.Fatal("argument check did not distinguish the journal from the binding")
+	}
+}
+
 // launchOrder lists where the launch first mentions each of its steps, every
 // question for the activated generation, and what each call of confirm is told
 // to expect.
 func launchOrder(file *ast.File) []string {
 	const question = "trust.ReadActivatedGeneration"
 	steps := map[string][]string{
-		"prepareLaunch": {"s.prepare", question, "lockfile.AcquireExisting", "s.descriptor", "hostentry.Open", "s.cell.SetServiceDesiredState"},
+		"prepareLaunch": {"s.prepare", question, "lockfile.AcquireExisting", "s.descriptor", "hostentry.Open", "readServiceBinding", "s.cell.SetServiceDesiredState"},
 		"launchFresh":   {"host.Admission.Generation", "host.Close"},
 	}
 	var order []string
@@ -295,7 +378,12 @@ func launchOrder(file *ast.File) []string {
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
 			switch node := node.(type) {
 			case *ast.CallExpr:
-				if repairOrderName(node.Fun) == "s.confirm" && len(node.Args) != 0 {
+				name := repairOrderName(node.Fun)
+				if _, plain := node.Fun.(*ast.Ident); plain && slices.Contains(steps[fn.Name.Name], name) && !seen[name] {
+					seen[name] = true
+					order = append(order, fn.Name.Name+" "+name)
+				}
+				if name == "s.confirm" && len(node.Args) != 0 {
 					order = append(order, fn.Name.Name+" confirms "+repairOrderName(node.Args[len(node.Args)-1]))
 				}
 			case *ast.SelectorExpr:
@@ -317,9 +405,9 @@ func launchOrder(file *ast.File) []string {
 func TestServiceLaunchOrder(t *testing.T) {
 	want := []string{
 		"prepareLaunch s.prepare", "prepareLaunch trust.ReadActivatedGeneration", "prepareLaunch lockfile.AcquireExisting",
-		"prepareLaunch s.descriptor", "prepareLaunch hostentry.Open", "prepareLaunch s.cell.SetServiceDesiredState",
+		"prepareLaunch s.descriptor", "prepareLaunch hostentry.Open", "prepareLaunch readServiceBinding", "prepareLaunch s.cell.SetServiceDesiredState",
 		"launchFresh host.Admission.Generation", "launchFresh host.Close", "launchFresh confirms generation",
-		"repeat confirms d.Payload.Generation",
+		"repeat confirms binding.Generation",
 	}
 	if got := launchOrder(repairOrderParse(t, "service_linux_amd64.go", nil)); !slices.Equal(got, want) {
 		t.Fatalf("L1 the launch makes %q, want %q", got, want)
@@ -329,11 +417,14 @@ func TestServiceLaunchOrder(t *testing.T) {
 		prepare  = "s.prepare()\n"
 		question = "name := trust.ReadActivatedGeneration()\n"
 		lock     = "lockfile.AcquireExisting()\n"
-		rest     = "s.descriptor()\nhostentry.Open()\ns.cell.SetServiceDesiredState()\n"
+		open     = "s.descriptor()\nhostentry.Open()\n"
+		binding  = "readServiceBinding()\n"
+		state    = "s.cell.SetServiceDesiredState()\n"
+		rest     = open + binding + state
 		keep     = "generation := host.Admission.Generation\n"
 		release  = "host.Close()\n"
 		confirm  = "s.confirm(ctx, d, generation)\n"
-		again    = "s.confirm(ctx, d, d.Payload.Generation)\n"
+		again    = "s.confirm(ctx, d, binding.Generation)\n"
 	)
 	launch := func(first, second, third string) []string {
 		return launchOrder(repairOrderParse(t, "other.go", "package install\nfunc (s *serviceLaunch) prepareLaunch() {\n"+first+
@@ -347,9 +438,11 @@ func TestServiceLaunchOrder(t *testing.T) {
 		"the question before the first step": launch(question+prepare+lock+rest, keep+release+confirm, again),
 		"a second question":                  launch(prepare+question+lock+question+rest, keep+release+confirm, again),
 		"no question":                        launch(prepare+lock+rest, keep+release+confirm, again),
+		"binding read after requested state": launch(prepare+question+lock+open+state+binding, keep+release+confirm, again),
 		"the generation kept too late":       launch(prepare+question+lock+rest, release+keep+confirm, again),
 		"another generation after Apply":     launch(prepare+question+lock+rest, keep+release+again, again),
 		"another generation in repeat":       launch(prepare+question+lock+rest, keep+release+confirm, confirm),
+		"placeholder in repeat":              launch(prepare+question+lock+rest, keep+release+confirm, "s.confirm(ctx, d, d.Payload.Generation)"),
 	} {
 		if slices.Equal(got, want) {
 			t.Errorf("L1 the check accepts a launch with %s", name)

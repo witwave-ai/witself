@@ -11,6 +11,8 @@ import (
 type HostStart struct {
 	InstallationID string
 	Generation     Generation
+	// Revision is the activated row's revision in the handoff journal.
+	Revision uint64
 }
 
 // ObserveHostStart checks the selected executable and installation without
@@ -98,7 +100,8 @@ func observeInstalledHost(ctx context.Context, root, generation, executable stri
 
 	member, ok := hostStartMember(g)
 	host := filepath.Join(root, "payload", generation, filepath.FromSlash(g.Host))
-	receipt := before.handoff.Generations[generation].Receipt
+	row := before.handoff.Generations[generation]
+	receipt := row.Receipt
 	if !ok || executable != host || receipt.Version != 1 || receipt.Host != host || len(receipt.Args) != 0 {
 		return zero, ReasonPayloadIdentity
 	}
@@ -130,7 +133,7 @@ func observeInstalledHost(ctx context.Context, root, generation, executable stri
 	if ctx.Err() != nil {
 		return zero, ReasonStateIO
 	}
-	return hostStartObservation{HostStart: HostStart{Generation: g}, identity: last}, nil
+	return hostStartObservation{HostStart: HostStart{Generation: g, Revision: row.Revision}, identity: last}, nil
 }
 
 func readHostStartRecords(root, generation string, readChannel func(string) (ChannelReceipt, error)) (hostStartRecords, error) {

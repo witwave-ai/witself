@@ -191,6 +191,7 @@ func TestServiceRetryWindow(t *testing.T) {
 
 func checkRetryWindow(t *testing.T, r RemoveRequest, scenario string) {
 	scenario, exhausted := strings.CutSuffix(scenario, "-exhausted")
+	activation := serviceActiveRecord(t, r.Root)
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	var n retryCounts
@@ -275,7 +276,7 @@ func checkRetryWindow(t *testing.T, r RemoveRequest, scenario string) {
 		if n.controls != 2 || action != "health" || observed != health || observed.Err() != nil || n.applies != 1 {
 			t.Fatal("unexpected health")
 		}
-		return localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: serviceDescriptor(t, r.Root).Payload.Generation}, nil
+		return localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: activation.Generation}, nil
 	}
 	c.pause = func(wait context.Context, d time.Duration) {
 		if wait != ctx || held == nil || d != launchWaitTick || !ended || clocks != 1 || n.inspects != 1 || n.controls != 1 || n.prepares != 0 || n.pauses >= 20 {
@@ -325,13 +326,13 @@ func checkRetryWindow(t *testing.T, r RemoveRequest, scenario string) {
 		if scenario == "caller" {
 			refusal, pauses, duration = ServiceCancelled, 1, launchWaitTick/2
 		}
-		if err != refusal || got != (ServiceResult{InstallationID: r.InstallationID}) || elapsed != work+duration ||
+		if err != refusal || got != (ServiceResult{InstallationID: r.InstallationID, DescriptorKind: ServiceDescriptorCut}) || elapsed != work+duration ||
 			n != (retryCounts{inspects: 1, controls: 1, pauses: pauses}) || statuses != 1 || clocks != 1 || pids != 2 || peers != 2 || !maps.Equal(before, serviceTree(t, r.Root)) || !maps.Equal(contents, removeSnapshot(t, r.Root)) {
 			t.Fatalf("unexpected effects after observation refusal: elapsed=%v counts=%+v", elapsed, n)
 		}
 		return
 	}
-	if err != nil || got != (ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, Endpoint: "ready"}) || elapsed != work+launchWaitTick ||
+	if err != nil || got != (ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, Endpoint: "ready", DescriptorKind: ServiceDescriptorCut}) || elapsed != work+launchWaitTick ||
 		n != (retryCounts{inspects: 2, prepares: 1, plans: 1, applies: 1, controls: 2, pauses: 1}) || statuses != 2 || clocks != 2 || pids != 4 || peers != 4 || health.Err() == nil {
 		t.Fatalf("unexpected observation or launch phases: elapsed=%v counts=%+v", elapsed, n)
 	}
@@ -391,7 +392,7 @@ func TestServiceRetryInspection(t *testing.T) {
 				got, err := c.run(t.Context(), r.Root, true)
 				elapsed := time.Since(start)
 				// Exhausting the status wait still permits one manager refusal.
-				if err != tc.issue || got != (ServiceResult{InstallationID: r.InstallationID}) {
+				if err != tc.issue || got != (ServiceResult{InstallationID: r.InstallationID, DescriptorKind: ServiceDescriptorCut}) {
 					t.Errorf("expected first manager refusal %s without changes", tc.issue)
 				}
 				if n != (retryCounts{inspects: 1, pauses: 20}) || elapsed != 20*launchWaitTick || managers != 1 || statuses != 21 {
@@ -510,7 +511,12 @@ func TestServiceRegisterCause(t *testing.T) {
 				if err != tc.reason {
 					t.Errorf("expected %s after the shared wait", tc.reason)
 				}
-				if got != (ServiceResult{InstallationID: r.InstallationID, DirectoryAdvice: tc.advice}) {
+				kind := ServiceDescriptorCut
+				switch tc.name {
+				case "descriptor-invalid", "record-other-login", "start":
+					kind = ServiceDescriptorUnknown
+				}
+				if got != (ServiceResult{InstallationID: r.InstallationID, DirectoryAdvice: tc.advice, DescriptorKind: kind}) {
 					t.Error("unexpected result fields or directory advice")
 				}
 				if elapsed := time.Since(start); elapsed != 20*launchWaitTick || statuses != 21 || managers != wantManagers ||

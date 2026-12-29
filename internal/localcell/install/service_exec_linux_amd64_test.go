@@ -108,9 +108,35 @@ func TestServiceExec(t *testing.T) {
 	}
 	cli := buildServiceBinary(t, "witself")
 	host := buildServiceBinary(t, "witself-service-host")
+	t.Run("entry", func(t *testing.T) {
+		for _, name := range []string{"missing", "directory", "file", "dangling"} {
+			t.Run(name, func(t *testing.T) {
+				r, _ := serviceFixture(t)
+				removeStageHost(t, r.Root, fixtureBytes(t, "/bin/true"))
+				removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
+				entry := filepath.Join(r.Root, repairEntryName)
+				removeMust(t, os.Remove(entry))
+				switch name {
+				case "directory":
+					removeMust(t, os.Mkdir(entry, 0700))
+				case "file":
+					removeMust(t, os.WriteFile(entry, nil, 0600))
+				case "dangling":
+					removeMust(t, os.Symlink("payload/"+removeOtherGeneration+"/service_host/service_host/witself-service-host", entry))
+				}
+				s := managedService{t: t, cli: cli, root: r.Root, id: r.InstallationID}
+				got := s.local(1, "start")
+				d := serviceDescriptor(t, r.Root)
+				if got.Reason != "exec_failed" || got.Outcome != "failed" || !strings.Contains(got.Message, "witself local repair") ||
+					d.DesiredState != "running" || d.Revision != 2 {
+					t.Fatal("unusable entry did not fail at the native exec after writing running intent")
+				}
+			})
+		}
+	})
 	t.Run("failure", func(t *testing.T) {
 		r, _ := serviceFixture(t)
-		p := removeStage(t, r.Root)
+		removeStage(t, r.Root)
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var saved unix.Sigset_t
@@ -166,7 +192,7 @@ func TestServiceExec(t *testing.T) {
 		called := false
 		c.exec = func(path string, argv, environment []string) error {
 			called = true
-			if path != p.Host || !slices.Equal(argv, []string{path}) || !slices.Equal(environment, []string{"WITSELF_RUNTIME=local", "HOME=" + os.Getenv("HOME"), "USER=synthetic"}) {
+			if path != filepath.Join(r.Root, repairEntryName) || !slices.Equal(argv, []string{path}) || !slices.Equal(environment, []string{"WITSELF_RUNTIME=local", "HOME=" + os.Getenv("HOME"), "USER=synthetic"}) {
 				t.Fatal("exec argv or environment mismatch")
 			}
 			serviceGuards(t, r.Root, true, true)
@@ -187,10 +213,25 @@ func TestServiceExec(t *testing.T) {
 			t.Fatal("inert program must fail exec")
 		}
 	})
-	t.Run("probe", func(t *testing.T) {
+	probe := func(t *testing.T, described bool) {
 		r, _ := serviceFixture(t)
 		// cat blocks on stdin without a runtime changing the inherited signal state.
 		payload := removeStageHost(t, r.Root, fixtureBytes(t, "/bin/cat"))
+		want := "service_conflict"
+		if described {
+			removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
+			want = "exec_failed"
+		}
+		entry := filepath.Join(r.Root, repairEntryName)
+		removeMust(t, os.Remove(entry))
+		s := managedService{t: t, cli: cli, root: r.Root, id: r.InstallationID}
+		if got := s.local(1, "start"); got.Reason != want {
+			t.Fatal("native foreground start bypassed the missing entry")
+		}
+		if result := Repair(t.Context(), r.Root); result.Reason != RepairNone || result.Entry.State != RepairEntryWritten ||
+			result.Entry.NoDescriptor == described {
+			t.Fatal("repair did not restore the entry after the foreground refusal")
+		}
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		self, err := os.Executable()
@@ -221,7 +262,7 @@ func TestServiceExec(t *testing.T) {
 		}
 		proc := filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid))
 		serviceWait(ctx, t, "exec probe", func() bool { target, _ := os.Readlink(filepath.Join(proc, "exe")); return target == payload.Host })
-		if string(fixtureBytes(t, filepath.Join(proc, "cmdline"))) != payload.Host+"\x00" {
+		if string(fixtureBytes(t, filepath.Join(proc, "cmdline"))) != entry+"\x00" {
 			t.Fatal("extra exec arguments")
 		}
 		fds, err := os.ReadDir(filepath.Join(proc, "fd"))
@@ -249,7 +290,9 @@ func TestServiceExec(t *testing.T) {
 		serviceGuards(t, r.Root, false, false)
 		removeMust(t, input.Close())
 		removeMust(t, cmd.Wait())
-	})
+	}
+	t.Run("probe", func(t *testing.T) { probe(t, true) })
+	t.Run("probe_fresh", func(t *testing.T) { probe(t, false) })
 	for _, name := range []string{"host", "lease-blocked"} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := serviceFixture(t)

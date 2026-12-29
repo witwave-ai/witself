@@ -125,8 +125,10 @@ func (c *Cell) Run(ctx context.Context, policy SupervisorPolicy) (result error) 
 		}
 		return serviceFailureAt(err, "initial_descriptor")
 	}
-	if err := validateServiceHost(d); err != nil {
-		return err
+	if policy.held == nil {
+		if err := validateServiceHost(d); err != nil {
+			return err
+		}
 	}
 	s := newSupervisor(c, policy)
 	acquireLease := c.acquireServiceLease

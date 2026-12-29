@@ -11,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
@@ -34,7 +36,7 @@ var repairEntryRecords = []string{removeDescriptor, "service/boot.json", "journa
 func repairEntryCell(t *testing.T) (root, text string) {
 	t.Helper()
 	root = repairFixture(t)
-	text, err := filepath.Rel(root, serviceDescriptor(t, root).Payload.Host)
+	text, err := filepath.Rel(root, fixtureServiceMember(root, serviceActiveRecord(t, root).Generation))
 	removeMust(t, err)
 	repairEntryIs(t, root, text)
 	return root, text
@@ -116,7 +118,7 @@ func repairEntryEdit(t *testing.T, root, name string, change func(map[string]any
 
 func repairEntryJournal(t *testing.T, root string, change func(active string, rows map[string]any)) {
 	t.Helper()
-	active := serviceDescriptor(t, root).Payload.Generation
+	active := serviceActiveRecord(t, root).Generation
 	repairEntryEdit(t, root, "payload/handoff.json", func(journal map[string]any) {
 		change(active, journal["generations"].(map[string]any))
 	})
@@ -188,15 +190,6 @@ func repairEntryFenced(t *testing.T, root string) {
 	t.Helper()
 	removeJSON(t, root, repairEntryFence, map[string]any{
 		"generation": 1, "operation_id": "update-1", "since": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
-	})
-}
-
-// repairBindingCut makes the service record name the entry as its host, as no
-// build writes it yet.
-func repairBindingCut(t *testing.T, root string) {
-	t.Helper()
-	repairEntryEdit(t, root, removeDescriptor, func(d map[string]any) {
-		d["payload"].(map[string]any)["host"] = filepath.Join(root, repairEntryName)
 	})
 }
 
@@ -473,6 +466,17 @@ func TestRepairEntry(t *testing.T) {
 				t.Fatal("the recorded program was stopped without verified programs")
 			}
 		})
+		t.Run(row.name+"/no_binding", func(t *testing.T) {
+			root, _ := repairEntryCell(t)
+			repairFault(t, root, "running", true)
+			alive := repairEntryLive(t, root)
+			repairEntryGone(t, root, repairBinding)
+			row.prepare(t, root)
+			repairEntryRun(t.Context(), t, root, faulted(RepairBinariesUnavailable, reinstall))
+			if !alive() {
+				t.Fatal("regressed or outdated cell lost its program without verified stop programs")
+			}
+		})
 	}
 	t.Run("E20/live", func(t *testing.T) {
 		root, _ := repairEntryCell(t)
@@ -485,6 +489,17 @@ func TestRepairEntry(t *testing.T) {
 			t.Fatal("the recorded program survived the repair")
 		}
 		repairEntryRun(t.Context(), t, root, settled(RepairReinstallRequired, reinstall))
+	})
+	t.Run("E20/live_no_binding", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		repairFault(t, root, "running", true)
+		alive := repairEntryLive(t, root)
+		repairEntryGone(t, root, repairBinding)
+		repairEntrySuperseded(t, root)
+		repairEntryRun(t.Context(), t, root, faulted(RepairBinariesUnavailable, reinstall))
+		if !alive() {
+			t.Fatal("repair selected the activated generation without a binding")
+		}
 	})
 
 	// Roots that an installation or a removal left unfinished.
@@ -675,19 +690,19 @@ func TestRepairEntry(t *testing.T) {
 	alone := bound
 	alone.Alone = true
 	inTheWay := RepairEntry{Cause: RepairCauseBlocked, Leaf: "binding.json"}
-	// No build writes the record or a service record that names the entry, so
-	// nothing changes for an installation of this build.
+	// A prepared cell already has a cut descriptor and a right binding.
 	t.Run("V1", func(t *testing.T) {
 		root, text := repairEntryCell(t)
-		if host, err := filepath.Rel(filepath.Join(root, "payload"), serviceDescriptor(t, root).Payload.Host); err != nil || !filepath.IsLocal(host) {
-			t.Fatal("this build's service record names a host outside its generation")
+		d := serviceDescriptor(t, root)
+		if d.Payload.Host != filepath.Join(root, repairEntryName) || d.Payload.Generation != d.InstallationID+"-1" {
+			t.Fatal("this build's service record does not name the entry and placeholder")
 		}
-		repairEntryAbsent(t, root, repairBinding)
+		repairBindingIs(t, root, repairBindingText(t, root, 1))
 		repairEntryRun(t.Context(), t, root, healthy(RepairNone, right))
 		repairEntryGone(t, root, repairEntryName)
 		repairEntryRun(t.Context(), t, root, healthy(RepairNone, written), repairEntryName)
 		repairEntryIs(t, root, text)
-		repairEntryAbsent(t, root, repairBinding)
+		repairBindingIs(t, root, repairBindingText(t, root, 1))
 	})
 	t.Run("V2", func(t *testing.T) {
 		root, _ := repairEntryCell(t)
@@ -715,7 +730,7 @@ func TestRepairEntry(t *testing.T) {
 	})
 	t.Run("V5", func(t *testing.T) {
 		root, _ := repairEntryCell(t)
-		repairBindingCut(t, root)
+		repairEntryGone(t, root, repairBinding)
 		for _, damaged := range []string{"", "{"} {
 			if damaged != "" {
 				removeWrite(t, root, repairBinding, []byte(damaged))
@@ -727,6 +742,7 @@ func TestRepairEntry(t *testing.T) {
 	})
 	t.Run("V6", func(t *testing.T) {
 		root, _ := repairEntryCell(t)
+		servicePreCut(t, root)
 		removeWrite(t, root, repairBinding, []byte("{"))
 		repairEntryRun(t.Context(), t, root, healthy(RepairNone, right))
 	})
@@ -734,6 +750,7 @@ func TestRepairEntry(t *testing.T) {
 		foreign := func(t *testing.T) string {
 			root, _ := repairEntryCell(t)
 			removeWrite(t, root, "service/other.json", []byte(repairBindingText(t, root, advanced)))
+			repairEntryGone(t, root, repairBinding)
 			removeMust(t, os.Symlink("other.json", filepath.Join(root, repairBinding)))
 			if name == "missing" {
 				repairEntryGone(t, root, repairEntryName)
@@ -807,7 +824,6 @@ func TestRepairEntry(t *testing.T) {
 	})
 	t.Run("V12", func(t *testing.T) {
 		root, _ := repairEntryCell(t)
-		repairBindingCut(t, root)
 		removeWrite(t, root, repairBinding, []byte(repairBindingText(t, root, advanced)))
 		repairEntryRun(t.Context(), t, root, healthy(RepairNone, right))
 	})
@@ -838,4 +854,92 @@ func TestRepairEntry(t *testing.T) {
 		}
 		repairEntryRun(t.Context(), t, root, healthy(RepairNone, alone), repairBinding)
 	})
+}
+
+func TestRepairBeforeFirstPreparation(t *testing.T) {
+	for _, name := range []string{"lost_entry", "remove", "rem_reg", "register", "cut"} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := serviceFixture(t)
+			removeLogin(t, r.Root)
+			payload := removeStage(t, r.Root)
+			root := r.Root
+			c := serviceDefaults()
+			if name == "cut" {
+				removeMust(t, c.prepare(t.Context(), root, r.InstallationID))
+			}
+			if name == "remove" || name == "rem_reg" {
+				removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
+				removeWrite(t, root, "pg/base/1/1", []byte("data"))
+				repairEntryGone(t, root, "pg/base")
+			}
+			repairEntryGone(t, root, repairEntryName)
+			before := serviceTree(t, root)
+			var execs, plans, applies int
+			c.exec = func(host string, argv, _ []string) error {
+				execs++
+				if host != filepath.Join(root, repairEntryName) || len(argv) != 1 || argv[0] != host {
+					t.Fatal("foreground command did not execute the entry")
+				}
+				return syscall.ENOENT
+			}
+			c.manager = func() localcell.ServiceAdapter {
+				return testServiceManager{
+					inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+						owned := applies != 0
+						return localcell.ServiceObservation{Available: true, Registered: owned, Owned: owned}, nil
+					},
+					plan: func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+						plans++
+						return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}, nil
+					},
+					apply: func(localcell.ServicePlan) error { applies++; return nil },
+				}
+			}
+			c.mainPID = func(context.Context, string) int { return 42 }
+			c.peer = c.mainPID
+			c.control = func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error) {
+				return localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: payload.Generation}, nil
+			}
+			status := c.status
+			c.status = func(ctx context.Context, path string) (StatusResult, error) {
+				if applies != 0 {
+					return StatusResult{InstallationID: r.InstallationID, State: "running", Ready: true, Endpoint: "ready"}, nil
+				}
+				return status(ctx, path)
+			}
+			register := name == "register" || name == "rem_reg"
+			got, err := c.run(t.Context(), root, register)
+			kind, want, executions := ServiceDescriptorNone, ServiceConflict, 0
+			if name == "cut" {
+				kind, want, executions = ServiceDescriptorCut, ServiceExecFailed, 1
+			}
+			if err != want || !got.MayHaveChanged || got.DescriptorKind != kind || plans+applies != 0 || execs != executions {
+				t.Fatalf("start without entry got %+v, %v", got, err)
+			}
+			if kind == ServiceDescriptorNone && !maps.Equal(before, serviceTree(t, root)) {
+				t.Fatal("first refusal wrote a descriptor or binding over a missing entry")
+			}
+			repaired := RepairResult{Reason: RepairNone, MayHaveChanged: true,
+				Entry: RepairEntry{State: RepairEntryWritten, NoDescriptor: kind == ServiceDescriptorNone}}
+			if name == "cut" {
+				repaired.DesiredState = "running"
+			}
+			repairEntryRun(t.Context(), t, root, repaired, repairEntryName)
+			text, err := filepath.Rel(root, payload.Host)
+			removeMust(t, err)
+			repairEntryIs(t, root, text)
+			if name == "remove" {
+				removeGone(t, r, "account")
+				return
+			}
+			_, err = c.run(t.Context(), root, name == "register")
+			if name == "register" {
+				if err != nil || plans != 1 || applies != 1 || execs != 0 {
+					t.Fatal("registration did not proceed after repair")
+				}
+			} else if err != ServiceExecFailed || execs != executions+1 {
+				t.Fatal("foreground execution did not proceed after repair")
+			}
+		})
+	}
 }

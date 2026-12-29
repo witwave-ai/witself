@@ -1101,7 +1101,7 @@ func TestLocalFaultRecoveryAdvice(t *testing.T) {
 			{"prepared", install.ServiceStateRefused, true, true, "failed", cannot + repair},
 			{"applied", install.ServiceRegisteredUnhealthy, true, true, "failed", unhealthy + repair},
 			{"maintenance", install.ServiceStateRefused, false, true, "failed", cannot},
-			{"no-evidence", install.ServiceRegisteredUnhealthy, false, true, "failed", unhealthy},
+			{"no-evidence", install.ServiceRegisteredUnhealthy, false, true, "failed", unhealthy + wantServiceRepairHint},
 			// A result that names another cause never leads to a repair.
 			{"conflict", install.ServiceConflict, true, false, "refused", "The service or its program could not be matched to this installation."},
 			{"busy", install.ServiceBusy, true, false, "refused", "The installation is busy. If a foreground host is running, end it before trying again."},

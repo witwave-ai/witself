@@ -90,7 +90,7 @@ func TestServiceRegisterStatus(t *testing.T) {
 			}
 			bound := func(d localcell.ServiceDescriptor) bool {
 				return d.Root == root && d.InstallationID == r.InstallationID && d.DesiredState == "running" &&
-					d.Payload.Host == payload.Host && d.Payload.Generation == payload.Generation
+					d.Payload.Host == filepath.Join(root, "witself-service-host") && d.Payload.Generation == r.InstallationID+"-1"
 			}
 			m := retryManager{dir: filepath.Join(t.TempDir(), "systemd", "user")}
 			m.inspect = func(d localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
@@ -163,7 +163,7 @@ func TestServiceRegisterStatus(t *testing.T) {
 				if callCtx != confirmCtx || err != nil || !bound(d) {
 					t.Fatal("incorrect control binding")
 				}
-				return localcell.ServiceStatus{State: "running", DesiredState: d.DesiredState, Healthy: true, Generation: d.Payload.Generation}, nil
+				return localcell.ServiceStatus{State: "running", DesiredState: d.DesiredState, Healthy: true, Generation: payload.Generation}, nil
 			}
 			defaultStatus := c.status
 			var admission, confirmation StatusResult
@@ -244,6 +244,117 @@ func (m testServiceManager) Apply(_ context.Context, p localcell.ServicePlan) er
 }
 func (testServiceManager) Remove(context.Context, localcell.ServiceIdentity) error {
 	panic("unexpected removal")
+}
+
+func TestServiceRegisterBindingRepeat(t *testing.T) {
+	for _, row := range []struct {
+		name, binding, host string
+		want                error
+		prepare, changed    bool
+	}{
+		{"healthy", "right", "healthy", nil, false, false},
+		{"old_revision", "revision", "healthy", nil, false, false},
+		{"no_binding", "absent", "healthy", ServiceConflict, false, false},
+		{"damaged", "damaged", "healthy", ServiceConflict, false, false},
+		{"foreign", "link", "healthy", ServiceConflict, false, false},
+		{"other", "generation", "healthy", ServiceBusy, true, false},
+		{"edited", "right", "edited", nil, false, false},
+		{"dead", "right", "dead", ServiceRegisteredUnhealthy, true, true},
+		{"dead_absent", "absent", "dead", ServiceConflict, false, false},
+		{"dead_damaged", "damaged", "dead", ServiceConflict, false, false},
+		{"dead_foreign", "link", "dead", ServiceConflict, false, false},
+		{"dead_other", "generation", "dead", ServiceConflict, true, true},
+		{"dead_revision", "revision", "dead", ServiceConflict, true, true},
+		{"manager_down", "absent", "unavailable", ServiceManagerUnavailable, false, false},
+		{"busy", "absent", "busy", ServiceBusy, false, false},
+		{"fault", "right", "fault", ServiceStateRefused, false, false},
+		{"lost_fault", "absent", "fault", ServiceConflict, false, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, _ := serviceFixture(t)
+			payload := removeStage(t, r.Root)
+			removeLogin(t, r.Root)
+			c := serviceDefaults()
+			removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
+			d := serviceDescriptor(t, r.Root)
+			d.DesiredState, d.Revision = "running", d.Revision+1
+			if row.host == "edited" {
+				d.Payload.Generation = "edited-placeholder"
+			}
+			removeJSON(t, r.Root, removeDescriptor, d)
+			changeServiceBinding(t, r.Root, row.binding)
+			var prepares, plans, applies, controls int
+			if row.host == "healthy" || row.host == "fault" {
+				removeHeld(t, r.Root, ".service-host.lock")
+			}
+			manager := testServiceManager{
+				inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+					return localcell.ServiceObservation{Available: row.host != "unavailable", Registered: true, Owned: true}, nil
+				},
+				plan: func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+					plans++
+					if row.name != "dead" {
+						t.Fatal("unexpected Plan after a binding refusal or healthy repeat")
+					}
+					return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}, nil
+				},
+				apply: func(localcell.ServicePlan) error { applies++; return nil },
+			}
+			paths := plannedPaths(manager, d)
+			removeWrite(t, r.Root, registrationRecord, []byte("v1\x00"+paths.unit+"\x00"+paths.link))
+			before := serviceTree(t, r.Root)
+			c.manager = func() localcell.ServiceAdapter { return manager }
+			prepare := c.prepare
+			c.prepare = func(ctx context.Context, path, id string) error {
+				prepares++
+				if !row.prepare {
+					t.Fatal("repeat refused or confirmed too late")
+				}
+				return prepare(ctx, path, id)
+			}
+			c.pause = func(context.Context, time.Duration) {}
+			c.status = func(context.Context, string) (StatusResult, error) {
+				state := "running"
+				if row.host == "busy" {
+					state = "busy"
+				}
+				return StatusResult{InstallationID: r.InstallationID, State: state, Ready: true, Endpoint: "ready"}, nil
+			}
+			c.mainPID = func(context.Context, string) int {
+				if applies != 0 {
+					return unitFailed
+				}
+				if row.host == "dead" {
+					return 0
+				}
+				return 42
+			}
+			c.peer = c.mainPID
+			c.control = func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error) {
+				controls++
+				if row.binding == "absent" || row.binding == "damaged" || row.binding == "link" {
+					t.Fatal("repeat queried a host without a usable binding")
+				}
+				state := "running"
+				if row.host == "fault" {
+					state = "faulted"
+				}
+				return localcell.ServiceStatus{State: state, DesiredState: "running", Healthy: state == "running", Generation: payload.Generation}, nil
+			}
+			got, err := c.run(t.Context(), r.Root, true)
+			if err != row.want || (prepares != 0) != row.prepare || got.MayHaveChanged != row.changed ||
+				got.DescriptorKind != ServiceDescriptorCut || got.AlreadyHealthy != (row.want == nil) || got.Faulted != (row.name == "fault") {
+				t.Fatalf("repeat got %+v, %v after %d observations", got, err, controls)
+			}
+			if row.name == "dead" {
+				if plans != 1 || applies != 1 {
+					t.Fatal("dead registered host did not reach Apply exactly once")
+				}
+			} else if plans+applies != 0 || !maps.Equal(before, serviceTree(t, r.Root)) {
+				t.Fatal("repeat changed the existing registration or requested state")
+			}
+		})
+	}
 }
 
 func TestServiceRegister(t *testing.T) {
@@ -472,7 +583,7 @@ func TestServiceRegister(t *testing.T) {
 					t.Fatal("Apply handoff not exclusive")
 				}
 				raw, err := localcell.RenderSystemdUserUnit(p.Spec)
-				want := "[Unit]\nDescription=Witself local cell witself-cell-" + removeID + ".service\n\n[Service]\nType=simple\nEnvironment=WITSELF_RUNTIME=local\nEnvironment=WITSELF_LOCALCELL_INSTALLATION=" + removeID + "\nExecStart=\"" + payload.Host + "\"\nRestart=no\nKillMode=mixed\nTimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"
+				want := "[Unit]\nDescription=Witself local cell witself-cell-" + removeID + ".service\n\n[Service]\nType=simple\nEnvironment=WITSELF_RUNTIME=local\nEnvironment=WITSELF_LOCALCELL_INSTALLATION=" + removeID + "\nExecStart=\"" + filepath.Join(root, "witself-service-host") + "\"\nRestart=no\nKillMode=mixed\nTimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"
 				if err != nil || string(raw) != want {
 					t.Fatal("rendered unit differs")
 				}
@@ -535,9 +646,10 @@ func TestServiceRegister(t *testing.T) {
 					t.Fatal("incorrect confirmation deadline")
 				}
 				if tc.name == "payload-edit" {
-					removeDescribe(t, plan.Spec, removeOtherPayload(root))
-					// The rows share this root and prepare it again, which needs
-					// the installed generation.
+					edited := removeEntryPayload(root)
+					edited.Generation = removeOtherGeneration
+					removeDescribe(t, plan.Spec, edited)
+					// The next row prepares this root again with the cut payload.
 					applied := plan.Spec
 					t.Cleanup(func() { removeDescribe(t, applied, applied.Payload) })
 				}
@@ -709,7 +821,7 @@ func TestServiceRegister(t *testing.T) {
 func TestServiceRegistrationRecord(t *testing.T) {
 	r, manager := serviceFixture(t)
 	home := removeLogin(t, r.Root)
-	removeStage(t, r.Root)
+	payload := removeStage(t, r.Root)
 	c := serviceDefaults()
 	path := filepath.Join(r.Root, "service", "registered")
 	unit := filepath.Join(home, "old-session", "systemd", "user", removeUnit)
@@ -788,7 +900,7 @@ func TestServiceRegistrationRecord(t *testing.T) {
 		c.mainPID = func(context.Context, string) int { return 42 }
 		c.peer = c.mainPID
 		c.control = func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error) {
-			return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: serviceDescriptor(t, r.Root).Payload.Generation}, nil
+			return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: payload.Generation}, nil
 		}
 		c.status = func(context.Context, string) (StatusResult, error) {
 			return StatusResult{InstallationID: r.InstallationID, Ready: true, State: "running", Endpoint: "http://127.0.0.1:29991"}, nil
@@ -1101,7 +1213,11 @@ func TestServiceFaultAdvice(t *testing.T) {
 			before := serviceTree(t, r.Root)
 			got, err := c.run(ctx, r.Root, true)
 			healthy := tc.want == ""
-			want := ServiceResult{InstallationID: removeID, Faulted: tc.faulted, MayHaveChanged: tc.applied || healthy, AlreadyHealthy: healthy && !tc.applied}
+			kind := ServiceDescriptorCut
+			if tc.applied {
+				kind = ServiceDescriptorNone
+			}
+			want := ServiceResult{InstallationID: removeID, Faulted: tc.faulted, MayHaveChanged: tc.applied || healthy, AlreadyHealthy: healthy && !tc.applied, DescriptorKind: kind}
 			if healthy {
 				want.Endpoint = endpoint
 			}
@@ -1148,7 +1264,7 @@ func TestServiceFaultAdvice(t *testing.T) {
 				})
 				c.pause = func(context.Context, time.Duration) { t.Fatal("unexpected pause") }
 				got, err := c.run(t.Context(), r.Root, register)
-				want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, Faulted: tc.desired != "maintenance"}
+				want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, Faulted: tc.desired != "maintenance", DescriptorKind: ServiceDescriptorCut}
 				if got != want {
 					t.Fatalf("wrong immediate result %+v, want %+v", got, want)
 				}

@@ -1,6 +1,7 @@
 package install
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -46,7 +48,7 @@ func TestServiceTokenRows(t *testing.T) {
  defer cancel()
  root:=os.Getenv("LC_ROW_ROOT")
  d:=serviceDescriptor(t,root)
- g,err:=trust.LoadGeneration(root,d.Payload.Generation)
+ g,err:=trust.LoadGeneration(root,os.Getenv("LC_ROW_GENERATION"))
  removeMust(t,err)
  cfg,err:=configuration(root,g)
  removeMust(t,err)
@@ -283,8 +285,12 @@ func (s *managedService) host(pid int, repeat bool) {
 	d := serviceDescriptor(t, s.root)
 	secret, err := os.Lstat(filepath.Join(s.root, "service/control.secret"))
 	removeMust(t, err)
-	if !secret.Mode().IsRegular() || d.InstallationID != s.id || d.Adapter != "systemd-user" || d.Payload.Args == nil || len(d.Payload.Args) != 0 || d.Payload.Host != target || d.Payload.Generation != s.activation.Generation || d.DesiredState != "running" || d.Faulted {
+	entry := filepath.Join(s.root, "witself-service-host")
+	if !secret.Mode().IsRegular() || d.InstallationID != s.id || d.Adapter != "systemd-user" || d.Payload.Args == nil || len(d.Payload.Args) != 0 || d.Payload.Host != entry || d.Payload.Generation != s.id+"-1" || d.DesiredState != "running" || d.Faulted {
 		t.Fatal("wrong service descriptor")
+	}
+	if string(fixtureBytes(t, filepath.Join(filepath.Dir(path), "cmdline"))) != entry+"\x00" {
+		t.Fatal("systemd did not start the host through the installation entry")
 	}
 	if s.control != nil {
 		want := s.descriptor
@@ -344,7 +350,7 @@ func (s *managedService) use(previous, value string) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.rows, "-test.run=^TestServiceTokenRows$")
-	cmd.Env = append(os.Environ(), "LC_ROW_ROOT="+s.root, "LC_ROW_RESULT="+path)
+	cmd.Env = append(os.Environ(), "LC_ROW_ROOT="+s.root, "LC_ROW_GENERATION="+s.activation.Generation, "LC_ROW_RESULT="+path)
 	if cmd.Run() != nil {
 		t.Fatal("row proof failed")
 	}
@@ -801,11 +807,14 @@ func TestManagedService(t *testing.T) {
 	cli, rows := buildServiceBinary(t, "witself"), buildServiceRows(t)
 	config, err := os.UserConfigDir()
 	removeMust(t, err)
-	req, _ := fixture(t, pg)
-	for _, name := range []string{"lifecycle", "immediate-exit"} {
+	req, set := fixture(t, pg)
+	for _, name := range []string{"exec-start", "lifecycle", "immediate-exit", "lost-binding", "stale-entry", "lost-entry-cut", "lost-entry-new"} {
 		t.Run(name, func(t *testing.T) {
 			s, account, got := managedInstallation(t, req, cli, rows, config)
-			if name == "lifecycle" {
+			switch name {
+			case "exec-start":
+				s.checkNativeEntryStart()
+			case "lifecycle":
 				s.exercise()
 				if s.remove().SignIn != "cleared" {
 					t.Fatal("lifecycle removal did not report a cleared sign-in")
@@ -813,10 +822,229 @@ func TestManagedService(t *testing.T) {
 				if local.LocalSignInFree("test") != nil {
 					t.Fatal("lifecycle removal did not free the saved sign-in name")
 				}
-			} else {
+			case "immediate-exit":
 				s.blocked()
 				s.removeBeforeStart(account, got)
+			case "lost-binding":
+				s.local(0, "register")
+				s.manager(t.Context(), "stop")
+				repairEntryGone(t, s.root, repairBinding)
+				s.expectUnitRefusal("service_mismatch")
+				s.local(0, "repair")
+				s.local(0, "register")
+				s.registered(false)
+			case "stale-entry":
+				s.checkNativeStaleEntry(req, set)
+			case "lost-entry-cut", "lost-entry-new":
+				if name == "lost-entry-cut" {
+					removeMust(t, serviceDefaults().prepare(t.Context(), s.root, s.id))
+				}
+				repairEntryGone(t, s.root, repairEntryName)
+				refusal := s.local(1, "register")
+				want := "registered_unhealthy"
+				if name == "lost-entry-new" {
+					want = "service_conflict"
+					managedAbsent(t, s.unit, s.link)
+					if !strings.HasSuffix(refusal.Message, managedRepairHint+managedEarlierInstallHint) {
+						t.Fatal("first registration did not give both repair and earlier-build guidance")
+					}
+				} else if unitPID(t.Context(), s.id) != unitFailed || !strings.HasSuffix(refusal.Message, managedRepairHint) {
+					t.Fatal("missing entry did not leave a failed unit and repair guidance")
+				}
+				if refusal.Reason != want {
+					t.Fatalf("missing entry registration gave %s, want %s", refusal.Reason, want)
+				}
+				s.local(0, "repair")
+				s.local(0, "register")
+				s.registered(false)
 			}
+		})
+	}
+}
+
+const (
+	managedRepairHint         = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
+	managedEarlierInstallHint = " If this cell was installed by an earlier build and has never been started, and the same refusal comes again after the repair, remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+	managedPreCutMessage      = "An earlier build prepared the service of this installation, and this build cannot start it. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+)
+
+func (s *managedService) checkNativeEntryStart() {
+	t := s.t
+	s.local(0, "register")
+	pid, unit, link := s.registered(false)
+	show := unitShow(t.Context(), s.id, "ExecStart")
+	if show == nil {
+		t.Fatal("cannot ask systemd about ExecStart")
+	}
+	raw, err := show.Output()
+	entry := filepath.Join(s.root, repairEntryName)
+	if err != nil || !bytes.Contains(raw, []byte("path="+entry+" ;")) || !bytes.Contains(raw, []byte("argv[]="+entry+" ;")) {
+		t.Fatal("systemd did not report the enrolled entry as its program and first argument")
+	}
+	adapter := localcell.NewServiceAdapter()
+	plan, err := adapter.Plan(t.Context(), s.descriptor)
+	removeMust(t, err)
+	removeMust(t, adapter.Apply(t.Context(), plan))
+	after, afterUnit, afterLink := s.registered(true)
+	if after != pid || !os.SameFile(unit, afterUnit) || !os.SameFile(link, afterLink) ||
+		unit.ModTime() != afterUnit.ModTime() || link.ModTime() != afterLink.ModTime() {
+		t.Fatal("second Apply changed the registered host or unit")
+	}
+	s.remove()
+}
+
+func (s *managedService) expectUnitRefusal(word string) {
+	t := s.t
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	show := unitShow(ctx, s.id, "ExecMainStatus")
+	if show == nil {
+		t.Fatal("cannot ask systemd about the failed host")
+	}
+	start := exec.CommandContext(ctx, show.Path, "--user", "start", filepath.Base(s.unit))
+	start.Env = show.Env
+	before, err := unitShow(ctx, s.id, "ExecMainStartTimestampMonotonic").Output()
+	removeMust(t, err)
+	_ = start.Run()
+	serviceWait(ctx, t, "unit admission refusal", func() bool {
+		raw, err := unitShow(ctx, s.id, "ExecMainStatus").Output()
+		if err != nil || string(raw) != "ExecMainStatus=6\n" || unitPID(ctx, s.id) != unitFailed {
+			return false
+		}
+		current, err := unitShow(ctx, s.id, "ExecMainStartTimestampMonotonic").Output()
+		return err == nil && !bytes.Equal(before, current)
+	})
+	restarts, err := unitShow(ctx, s.id, "NRestarts").Output()
+	if err != nil || string(restarts) != "NRestarts=0\n" {
+		t.Fatal("systemd restarted the refused host")
+	}
+	log := exec.CommandContext(ctx, "journalctl", "--user-unit", filepath.Base(s.unit), "--no-pager", "-n", "25", "-o", "cat")
+	log.Env = show.Env
+	raw, err := log.Output()
+	if err != nil || !bytes.Contains(raw, []byte("witself-service-host: start refused: "+word+"\n")) {
+		t.Fatal("unit journal did not carry the host's admission refusal")
+	}
+}
+
+func requireNativeForegroundRefusal(t *testing.T, cli, root, word string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, cli, "local", "start", "--root", root)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	var failure *exec.ExitError
+	if !errors.As(err, &failure) || failure.ExitCode() != 6 || len(raw) != 0 ||
+		stderr.String() != "witself-service-host: start refused: "+word+"\n" {
+		t.Fatal("foreground host did not return its admission refusal")
+	}
+}
+
+func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentSet) {
+	t := s.t
+	s.local(0, "register")
+	s.manager(t.Context(), "stop")
+	old := serviceActiveRecord(t, s.root)
+	before, err := os.Readlink(filepath.Join(s.root, repairEntryName))
+	removeMust(t, err)
+	for _, leaf := range []string{"component-set.json", "component-set.json.sig.json"} {
+		path := filepath.Join(req.SetDir, leaf)
+		raw := fixtureBytes(t, path)
+		t.Cleanup(func() { fixtureWrite(t, path, raw) })
+	}
+	set.ReleaseSequence++
+	set.ReleaseTag = "v1.2.4"
+	writeSet(t, req.SetDir, set)
+	bundle, err := trust.ReadSetDirectory(req.SetDir, s.root, req.Roots, req.Clock, "", "linux", "amd64", true)
+	removeMust(t, err)
+	g, err := trust.StageGeneration(t.Context(), bundle.Verifier, bundle.State, bundle.Set, bundle.Platform.Components, bundle.Archives, s.root)
+	removeMust(t, err)
+	_, s.activation, err = trust.Activate(t.Context(), s.root, g.Name, req.Clock)
+	removeMust(t, err)
+	s.local(0, "repair")
+	entry := filepath.Join(s.root, repairEntryName)
+	repairEntryGone(t, s.root, repairEntryName)
+	removeMust(t, os.Symlink(before, entry))
+	s.expectUnitRefusal("handoff_transition_invalid")
+	requireNativeForegroundRefusal(t, s.cli, s.root, "handoff_transition_invalid")
+	serviceWriteBinding(t, s.root, old)
+	s.expectUnitRefusal("handoff_transition_invalid")
+	// With the stale pair the CLI refuses before exec. The unit still starts
+	// the predecessor image directly, as shown by the refusal above.
+	if got := s.local(1, "start"); got.Reason != "service_conflict" {
+		t.Fatal("foreground launch accepted the predecessor binding")
+	}
+	s.local(0, "repair")
+	s.local(0, "register")
+	s.registered(false)
+}
+
+func TestManagedPreCutHosts(t *testing.T) {
+	pg := managedPreflight(t)
+	oldCLI, oldHost := os.Getenv("WITSELF_ENROLL1_PREDECESSOR_CLI"), os.Getenv("WITSELF_ENROLL1_PREDECESSOR_HOST")
+	if !filepath.IsAbs(oldCLI) || !filepath.IsAbs(oldHost) {
+		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN TestManagedPreCutHosts: predecessor binaries are required")
+		t.Skip("predecessor binaries are required")
+	}
+	config, err := os.UserConfigDir()
+	removeMust(t, err)
+	cli := buildServiceBinary(t, "witself")
+	req, set := fixture(t, pg)
+	for i := range set.Platforms[0].Components {
+		component := &set.Platforms[0].Components[i]
+		if component.Role != "service_host" {
+			continue
+		}
+		path := filepath.Join(req.SetDir, "service_host.zip")
+		archive, err := os.Create(path)
+		removeMust(t, err)
+		writer := zip.NewWriter(archive)
+		header := zip.FileHeader{Name: "service_host/witself-service-host", Method: zip.Store}
+		header.SetMode(0755)
+		member, err := writer.CreateHeader(&header)
+		removeMust(t, err)
+		_, err = member.Write(fixtureBytes(t, oldHost))
+		removeMust(t, err)
+		removeMust(t, writer.Close())
+		removeMust(t, archive.Close())
+		component.Archive, component.Inventory, err = trust.InspectArchive(t.Context(), path, "zip")
+		removeMust(t, err)
+	}
+	writeSet(t, req.SetDir, set)
+	for _, name := range []string{"first_start", "first_register", "registered"} {
+		t.Run(name, func(t *testing.T) {
+			s, _, _ := managedInstallation(t, req, cli, "", config)
+			switch name {
+			case "first_start":
+				requireNativeForegroundRefusal(t, cli, s.root, "service_mismatch")
+			case "first_register":
+				got := s.local(1, "register")
+				if got.Reason != "registered_unhealthy" || !strings.HasSuffix(got.Message, managedRepairHint+managedEarlierInstallHint) {
+					t.Fatal("first register without a descriptor lost the earlier-build guidance")
+				}
+				got = s.local(1, "register")
+				if got.Reason != "registered_unhealthy" || !strings.HasSuffix(got.Message, managedRepairHint) {
+					t.Fatal("second register did not give only the repair hint")
+				}
+			case "registered":
+				earlier := *s
+				earlier.cli = oldCLI
+				earlier.local(0, "register")
+				pid := unitPID(t.Context(), s.id)
+				tree := serviceTree(t, s.root)
+				for _, verb := range []string{"register", "start"} {
+					got := s.local(1, verb)
+					if got.Reason != "service_conflict" || got.Outcome != "refused" || got.Message != managedPreCutMessage ||
+						pid <= 1 || unitPID(t.Context(), s.id) != pid || !maps.Equal(tree, serviceTree(t, s.root)) {
+						t.Fatal("pre-cut refusal changed the running unit or failed to give its own guidance")
+					}
+				}
+			}
+			if name != "registered" && s.local(0, "repair").Reason != "none" {
+				t.Fatal("repair did not leave the earlier host unchanged")
+			}
+			s.remove()
 		})
 	}
 }

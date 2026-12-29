@@ -751,8 +751,8 @@ names another pair gets the activated generation's pair and the next
 that names another pair and has the greatest `record_revision`, is written new
 with `record_revision` 1, but only if `service/descriptor.json` has the adapter
 `systemd-user` and names the root's entry as its host; otherwise it is left
-alone. No command writes such a descriptor or a first record yet, so
-installations made so far have neither. The folder `service` is never created.
+alone. The first preparation of a start writes the binding and then the
+descriptor that names the entry. `Republish` never creates the folder `service`.
 
 `Republish` looks at the record twice. The first look stands before the entry is
 changed and only refuses. If what stands at the name is not a regular file of
@@ -769,8 +769,13 @@ the result then has only that name. Removal deletes the record with the folder
 changes during it, can leave a file `.handoff-tmp-*` in `service`, which every
 reader ignores and nothing sweeps.
 
-Retirement refuses an activated generation, a matching private service
-descriptor, or a running process with the generation host's executable identity.
+Retirement refuses an activated generation, a generation named by the private
+service descriptor, binding or entry, or a running process with the
+generation host's executable identity. A binding or entry that cannot be read
+or has no valid form also prevents retirement. `witself local repair` writes a
+damaged binding again beside a descriptor of this build. Without a descriptor
+the first start does so. Beside a descriptor of an earlier build the binding
+stays damaged until removal.
 B3 native process-reference observation is Linux-only; unsupported hosts refuse retirement; their native process fixture is NOT RUN.
 Linux observes executable device/inode identities through `/proc`. Missing or
 denied process visibility refuses retirement; macOS has no standard-library

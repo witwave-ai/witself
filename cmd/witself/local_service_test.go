@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/install"
 )
 
@@ -103,6 +104,12 @@ func TestLocalServiceUsage(t *testing.T) {
 	}
 }
 
+const (
+	wantServiceRepairHint    = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
+	wantEarlierInstallHint   = " If this cell was installed by an earlier build and has never been started, and the same refusal comes again after the repair, remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+	wantPreCutServiceMessage = "An earlier build prepared the service of this installation, and this build cannot start it. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+)
+
 func TestLocalServiceReceipts(t *testing.T) {
 	f := liSetup(t)
 	for _, verb := range []string{"start", "register"} {
@@ -160,7 +167,37 @@ func TestLocalServiceReceipts(t *testing.T) {
 				if changed || reason == "failed" {
 					outcome = "failed"
 				}
-				check(result, fmt.Errorf("%s: %w", liOperator, install.ServiceReason(reason)), outcome, reason, message)
+				failure := fmt.Errorf("%s: %w", liOperator, install.ServiceReason(reason))
+				for _, kind := range []install.ServiceDescriptorKind{
+					install.ServiceDescriptorUnknown, install.ServiceDescriptorNone, install.ServiceDescriptorCut, install.ServiceDescriptorPreCut,
+				} {
+					for _, faulted := range []bool{false, true} {
+						for _, directory := range []bool{false, true} {
+							with := result
+							with.DescriptorKind, with.Faulted = kind, faulted
+							if directory {
+								with.DirectoryAdvice = localcell.ServiceDirectoryAdvice{Directory: localcell.ServiceSystemd, Owned: true}
+							}
+							want := message
+							switch {
+							case directory && verb == "register" && reason == "service_conflict":
+								want = with.DirectoryAdvice.Message()
+							case faulted && (reason == "state_refused" || reason == "registered_unhealthy"):
+								want += " The service has a fault. When no service host is running, clear it with witself local repair and the same --root. If a host is still running, that command explains how to end it. Then run this command again."
+							case faulted:
+							case reason == "service_conflict" && kind == install.ServiceDescriptorPreCut:
+								want = wantPreCutServiceMessage
+							case reason == "exec_failed" || reason == "registered_unhealthy" ||
+								reason == "service_conflict" && (kind == install.ServiceDescriptorNone || kind == install.ServiceDescriptorCut):
+								want += wantServiceRepairHint
+								if kind == install.ServiceDescriptorNone {
+									want += wantEarlierInstallHint
+								}
+							}
+							check(with, failure, outcome, reason, want)
+						}
+					}
+				}
 			}
 			for _, err := range []error{errors.New(liAgent), install.ServiceReason(liOperator)} {
 				check(result, err, "failed", "failed", "")
@@ -175,6 +212,18 @@ func TestLocalServiceReceipts(t *testing.T) {
 				msg = "The unit was already registered and healthy."
 			}
 			check(result, nil, "succeeded", "", msg+" The saved route was not changed. Before using this account, compare witself account route show NAME with this endpoint. If different, run witself account route set --local-endpoint URL NAME with this endpoint.")
+		}
+	}
+}
+
+func TestLocalServiceDescriptorKindJSON(t *testing.T) {
+	want, err := json.Marshal(install.ServiceResult{InstallationID: liID})
+	liMust(t, err)
+	for _, kind := range []install.ServiceDescriptorKind{install.ServiceDescriptorNone, install.ServiceDescriptorPreCut, install.ServiceDescriptorCut} {
+		got, err := json.Marshal(install.ServiceResult{InstallationID: liID, DescriptorKind: kind})
+		liMust(t, err)
+		if !bytes.Equal(got, want) {
+			t.Fatal("initial descriptor kind changed the JSON form")
 		}
 	}
 }

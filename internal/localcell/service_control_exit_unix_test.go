@@ -45,6 +45,11 @@ func TestServiceEndpointValidationWithoutSocket(t *testing.T) {
 
 func hostExitSocketFixture(t *testing.T, bounds ...time.Duration) (*Cell, chan serviceCommand) {
 	t.Helper()
+	return hostExitSocketFixtureWithDescriptor(t, false, bounds...)
+}
+
+func hostExitSocketFixtureWithDescriptor(t *testing.T, cut bool, bounds ...time.Duration) (*Cell, chan serviceCommand) {
+	t.Helper()
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())
 	c := shortServiceTestCell(t)
@@ -54,6 +59,12 @@ func hostExitSocketFixture(t *testing.T, bounds ...time.Duration) (*Cell, chan s
 	d, err := c.ServiceDescriptor()
 	if err != nil {
 		t.Fatal("descriptor unavailable")
+	}
+	if cut {
+		d.Adapter, d.Payload.Host, d.Payload.Args = "systemd-user", c.path("witself-service-host"), []string{}
+		if c.writeServiceDescriptor(d) != nil {
+			t.Fatal("could not write cut descriptor fixture")
+		}
 	}
 	lease, err := c.acquireServiceLease(t.Context(), d)
 	if err != nil {
@@ -131,6 +142,26 @@ func hostExitHealthyResponder(t *testing.T, commands <-chan serviceCommand) *ato
 }
 
 func TestServiceHostExitEnvelopeUnix(t *testing.T) {
+	t.Run("cut", func(t *testing.T) {
+		c, commands := hostExitSocketFixtureWithDescriptor(t, true)
+		deliveries := hostExitHealthyResponder(t, commands)
+		envelope, _, err := c.newHostExitEnvelope(t.Context())
+		if err != nil || envelope.Generation != envelope.InstallationID+"-1" {
+			t.Fatal("exit client did not use the descriptor placeholder")
+		}
+		stale := envelope
+		stale.Generation = admittedFixtureGeneration
+		body, _ := json.Marshal(stale)
+		code, _, detail := hostExitRawRequest(t, c, body)
+		if code != http.StatusConflict || detail != "service_control_refused: host_exit:envelope" || deliveries.Load() != 0 {
+			t.Fatal("the exit host accepted a generation instead of the placeholder")
+		}
+		body, _ = json.Marshal(envelope)
+		code, receipt, _ := hostExitRawRequest(t, c, body)
+		if code != http.StatusOK || receipt.Disposition != "accepted" || deliveries.Load() != 1 {
+			t.Fatal("the exit host did not accept matching placeholders")
+		}
+	})
 	for _, site := range []string{"installation", "generation", "pid", "boot", "challenge", "oversize", "unknown", "trailing"} {
 		t.Run(site, func(t *testing.T) {
 			c, commands := hostExitSocketFixture(t)

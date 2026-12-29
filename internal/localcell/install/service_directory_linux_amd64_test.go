@@ -19,12 +19,11 @@ func TestInstallDirectoryAdvice(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			r, _ := serviceFixture(t)
 			removeLogin(t, r.Root)
-			removeStage(t, r.Root)
+			payload := removeStage(t, r.Root)
 			c := serviceDefaults()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			removeMust(t, c.prepare(ctx, r.Root, r.InstallationID))
-			d := serviceDescriptor(t, r.Root)
 			changed := stage == "plan" || stage == "apply" || stage == "confirm"
 			var reached, applied bool
 			manager := testServiceManager{}
@@ -75,7 +74,7 @@ func TestInstallDirectoryAdvice(t *testing.T) {
 			c.mainPID = func(context.Context, string) int { return 42 }
 			c.peer = c.mainPID
 			c.control = func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error) {
-				return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: d.Payload.Generation}, nil
+				return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: payload.Generation}, nil
 			}
 			got, err := c.run(ctx, r.Root, true)
 			want, detail := ServiceConflict, advice
@@ -85,7 +84,7 @@ func TestInstallDirectoryAdvice(t *testing.T) {
 			case "plain":
 				detail = localcell.ServiceDirectoryAdvice{}
 			}
-			if !reached || err != want || got != (ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: changed, DirectoryAdvice: detail}) {
+			if !reached || err != want || got != (ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: changed, DirectoryAdvice: detail, DescriptorKind: ServiceDescriptorCut}) {
 				t.Fatal("registration lost reason, change state or directory evidence")
 			}
 		})
