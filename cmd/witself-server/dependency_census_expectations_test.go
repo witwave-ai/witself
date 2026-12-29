@@ -464,8 +464,10 @@ var censusPackageReviews = []censusReviewedPackage{
 		{censusBlankImporter, censusImport, "doc.go:238", "Includes pgconn for documentation links and its package initialization."},
 	}},
 	censusComputed("github.com/jackc/pgx/v5/internal/connstring", "keyword.go:9", "Sets the ASCII whitespace lookup table for keyword parsing."),
-	censusComputed("github.com/jackc/pgx/v5/internal/iobufpool", "iobufpool.go:16", "Constructs size classes and supplies allocation functions to the pools."),
-	censusComputed("github.com/jackc/pgx/v5/internal/pgio", "read.go:12", "Creates short-input error sentinels."),
+	{"github.com/jackc/pgx/v5/internal/iobufpool", censusAll, []censusSourceReview{
+		{censusEvaluated, censusLocal | censusDeferred, "iobufpool.go:16", "Initializes 18 size-class pools whose New callbacks allocate buffers on demand."},
+	}},
+	censusComputed("github.com/jackc/pgx/v5/internal/pgio", "read.go:12,213", "Creates insufficient-byte and invalid-length error sentinels."),
 	{"github.com/jackc/pgx/v5/internal/sanitize", censusAll, []censusSourceReview{
 		{censusEvaluated, censusLocal | censusDeferred, "sanitize.go:40,51,142,611", "Sets the SQL null bytes and prepares local buffer, lexer, and query pools. The pool callbacks allocate and reset objects on demand."},
 	}},
@@ -478,7 +480,7 @@ var censusPackageReviews = []censusReviewedPackage{
 	}},
 	censusComputed("github.com/jackc/pgx/v5/pgproto3", "raw_receive.go:13", "Creates the error sentinel for an unavailable raw receive."),
 	{"github.com/jackc/pgx/v5/pgtype", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal | censusDeferred | censusRegister, "convert.go:91, datetime_text.go:39, numeric.go:38,45,255, pgtype.go:539,1191,1410,1427,2096,2186, pgtype_default.go:13", "Builds type lookup maps, date bounds, numeric values including a powers-of-ten table, and a scan error. Registers a scanner-unwrapping function in sqlscanner.Unwrap. Scanner unwrapping and the once-guarded default codec map construction run on later calls."},
+		{censusEvaluated, censusLocal | censusDeferred | censusRegister, "array.go:361, composite.go:603, convert.go:91, datetime_text.go:39, hstore.go:326, numeric.go:38,45,255, pgtype.go:539,1191,1410,1427,2096,2186, pgtype_default.go:13, tsvector.go:241", "Builds type lookup maps, date bounds, numeric values including a powers-of-ten table, and a scan error. Creates quoting replacers for arrays, composites and tsvector lexemes, and an unterminated-quote error for hstore. Registers a scanner-unwrapping function in sqlscanner.Unwrap. Scanner unwrapping and the once-guarded default codec map construction run on later calls."},
 	}},
 	censusComputed("github.com/jackc/pgx/v5/pgxpool", "pool.go:19", "Sets integer and duration defaults. Connection creation is a later pool operation."),
 	{"github.com/jackc/pgx/v5/stdlib", censusAll, []censusSourceReview{
