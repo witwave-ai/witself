@@ -258,8 +258,8 @@ func vectorCaseAliases(raw []byte) []byte {
 
 func TestFixtureKeysHaveNoProductionAuthority(t *testing.T) {
 	roots := trust.ProductionRoots()
-	if len(roots) != 0 {
-		t.Fatal("production roots must remain empty")
+	if len(roots) != 1 {
+		t.Fatal("this build must hold exactly one production root")
 	}
 	for _, name := range []string{"root-a", "root-b", "release-1", "release-2", "revoked-1"} {
 		key := fixturePublic(t, name)

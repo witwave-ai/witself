@@ -64,7 +64,7 @@ func TestAuthorityRehearsal(t *testing.T) {
 		if accepted.RootSequence != 2 || accepted.DelegationSequence != 2 || accepted.ReleaseSequence != 2 {
 			t.Fatal("persisted Go rehearsal did not reach release 2/2/2")
 		}
-		assertNoProductionRoots(t)
+		assertNoRehearsalAuthority(t)
 	})
 
 	t.Run("fresh", func(t *testing.T) {
@@ -78,7 +78,7 @@ func TestAuthorityRehearsal(t *testing.T) {
 		if accepted.RootSequence != 2 || accepted.DelegationSequence != 2 || accepted.ReleaseSequence != 2 {
 			t.Fatal("fresh Go rehearsal did not reach release 2/2/2")
 		}
-		assertNoProductionRoots(t)
+		assertNoRehearsalAuthority(t)
 	})
 
 	t.Run("refusal_atomicity", func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestAuthorityRehearsal(t *testing.T) {
 		if err != nil || after.RootSequence != 2 || after.Root != fixturePublicKey(t, "root-b") {
 			t.Fatal("valid rotation did not advance the state after an atomic refusal")
 		}
-		assertNoProductionRoots(t)
+		assertNoRehearsalAuthority(t)
 	})
 
 	t.Run("bootstrap", func(t *testing.T) {
@@ -129,7 +129,7 @@ func TestAuthorityRehearsal(t *testing.T) {
 		requireTrustOutcome(t, applyTrust(t, v.VerifyDelegation, initial), true, trust.ReasonAccepted, trust.Fresh)
 		requireTrustOutcome(t, applyTrust(t, v.VerifyRotation, rotation), true, trust.ReasonAccepted, trust.Fresh)
 		requireTrustOutcome(t, applyTrust(t, v.VerifyDelegation, next), true, trust.ReasonAccepted, trust.Fresh)
-		assertNoProductionRoots(t)
+		assertNoRehearsalAuthority(t)
 		if runtime.GOOS == "windows" {
 			t.Log("NOT_RUN bash_bootstrap_unavailable")
 			return
@@ -238,10 +238,16 @@ func requireTrustOutcome(t *testing.T, out trust.Outcome, accepted bool, reason 
 	}
 }
 
-func assertNoProductionRoots(t *testing.T) {
+func assertNoRehearsalAuthority(t *testing.T) {
 	t.Helper()
-	if trust.ProductionRoots() != nil {
-		t.Fatal("production roots must remain nil")
+	roots := trust.ProductionRoots()
+	if len(roots) != 1 {
+		t.Fatal("this build must hold exactly one production root")
+	}
+	for _, name := range []string{"root-a", "root-b", "release-1", "release-2", "revoked-1"} {
+		if roots[0].KeyID == fixturePublicKey(t, name).KeyID {
+			t.Fatal("a rehearsal key has production authority")
+		}
 	}
 }
 

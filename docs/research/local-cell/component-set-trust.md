@@ -10,14 +10,19 @@ A reviewed installer, trusted package or trusted tap is the initial trust anchor
 A compromised script fetched and executed directly can replace its own key; no
 downstream signature authenticates an already-compromised script. Existing
 Sigstore release evidence remains independent evidence, not replaced by this
-format. Root custody and production signing require S7-F2 approval.
+format. Root custody and production signing require S7-F2 approval. The owner
+gave the root-custody part and made the root keys on 2026-12-29 UTC.
 
-The following are **not yet true**: there is no production root, no published
+The following are **not yet true**: there is no release key, no published
 component manifest, no LC-S7D update/restore flow or supervisor launch-check
 wiring, and no Windows MSI build. B2 bootstrap verification and B3 channel
 ownership/private payload handoff exist only through their explicit dark paths.
 Windows production packaging remains gated by the S7-F1 follow-up.
-`ProductionRoots()` is empty. Tests and offline tools explicitly supply public
+`ProductionRoots()` returns the one production root in
+`internal/localcell/trust/production_root.txt`. Its key ID is
+`1d208e3ccc1c25118e645abfc59b622b87e85b095171f70e5a04f85f70ca6a22`, and a test
+pins it. `install.sh`, `install.ps1` and the Homebrew helper hold no root yet.
+Tests and offline tools explicitly supply public
 fixture roots; there is no ambient root discovery, unsigned fallback or network
 operation. A verifier without explicit roots returns `no_trust_root`.
 
@@ -413,8 +418,8 @@ root to authenticate the delegation and verify the signed set before release.
 
 Build `component-set-owner` and `trust-ceremony` together in a clean checkout
 and build `component-release` at the release commit. Put all three programs
-in one directory. Run the owner tool on Linux or macOS. There is no production
-root in this build yet. Authenticate the initial root independently and
+in one directory. Run the owner tool on Linux or macOS. It accepts only the
+production root of its own build. Authenticate that root independently and
 check the printed key ID.
 
 1. Run `component-set-owner prepare` with the full commit from the owner's
@@ -482,8 +487,8 @@ Extraction reasons:
 LC-S7B2 adds an off-by-default bootstrap path to `install.sh` and `install.ps1`
 and a dormant helper for an explicitly opted-in Homebrew formula. This updates
 B1's historical statement above that installer verification was still pending;
-the frozen format, Go acceptance and vector bytes remain unchanged. No production
-root or component manifest is published, and `ProductionRoots()` is still empty.
+the frozen format, Go acceptance and vector bytes remain unchanged. No component
+manifest is published, and these bootstrap verifiers hold no production root.
 
 Only `WS_COMPONENT_SET_DIR` selects installer verification. It names a local
 bundle containing `component-set.json`, `delegation.json`, their adjacent

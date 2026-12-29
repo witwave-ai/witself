@@ -30,8 +30,8 @@ type Verifier struct {
 	rootError Reason
 }
 
-// ProductionRoots remains empty until the separate S7-F2 custody decision. It
-// also returns nil when the embedded input is refused, so use it only where
+// ProductionRoots returns the production root compiled into this build. It
+// returns nil when the embedded input is empty or refused, so use it only where
 // having no roots is a refusal. Otherwise use CheckedProductionRoots.
 func ProductionRoots() []PublicKey {
 	roots, err := CheckedProductionRoots()

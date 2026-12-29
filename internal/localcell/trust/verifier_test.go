@@ -90,9 +90,9 @@ func verifierAssertReason(t *testing.T, out Outcome, expected Reason) {
 	}
 }
 
-func TestProductionRootsEmptyAndFixturesUnauthorized(t *testing.T) {
-	if len(ProductionRoots()) != 0 {
-		t.Fatal("production roots must remain empty")
+func TestProductionRootAndFixturesUnauthorized(t *testing.T) {
+	if len(ProductionRoots()) != 1 {
+		t.Fatal("this build must hold exactly one production root")
 	}
 	for _, label := range []string{"root-a", "root-b", "release-1", "release-2", "revoked-1"} {
 		_, fixture := verifierFixtureKey(t, label)

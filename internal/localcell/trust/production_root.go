@@ -14,7 +14,8 @@ import (
 // maxEmbeddedRootBytes is the component-set owner's limit for a public key file.
 const maxEmbeddedRootBytes = 8192
 
-// embeddedProductionRoot stays at zero bytes until the owner checks in the root.
+// embeddedProductionRoot is the owner's production root: one public key block,
+// checked in by the owner. The matching private key never leaves its device.
 //
 //go:embed production_root.txt
 var embeddedProductionRoot string
