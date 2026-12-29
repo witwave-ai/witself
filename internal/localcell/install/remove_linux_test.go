@@ -204,6 +204,7 @@ func TestRemoveRefusals(t *testing.T) {
 		{"root_link", RemoveRequestInvalid, ""},
 		{"record_link", RemoveUnreadable, ""},
 		{"damaged", RemoveUnreadable, ""},
+		{"format_one", RemoveUnreadable, ""},
 		{"other_root", RemoveUnreadable, ""},
 		{"other_user", RemoveUnreadable, ""},
 		{"other_id", RemoveOtherInstallation, ""},
@@ -252,6 +253,9 @@ func TestRemoveRefusals(t *testing.T) {
 				removeWrite(t, root, removeDescriptor, []byte("{"))
 			case "damaged":
 				removeWrite(t, root, removeMarker, []byte("{"))
+			case "format_one":
+				raw := strings.Replace(string(fixtureBytes(t, marker)), `"format":2`, `"format":1`, 1)
+				removeWrite(t, root, removeMarker, []byte(raw))
 			case "other_root", "other_user":
 				path, uid := root, os.Geteuid()
 				if tc.name == "other_root" {
