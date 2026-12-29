@@ -45,9 +45,10 @@ func DefaultPasswordPolicy() PasswordPolicy {
 	}
 }
 
-// GeneratePassword returns an unbiased cryptographically random password with
-// at least one character from every enabled class. Call GeneratePasswordBytes
-// when the password will be sealed immediately and should remain clearable.
+// GeneratePassword returns a password made with cryptographically random,
+// unbiased index draws. It has at least one character from every enabled class.
+// Call GeneratePasswordBytes when the password will be sealed immediately and
+// should remain clearable.
 func GeneratePassword(policy PasswordPolicy) (string, error) {
 	password, err := GeneratePasswordBytes(policy)
 	if err != nil {

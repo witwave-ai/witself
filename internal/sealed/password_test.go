@@ -2,8 +2,10 @@ package sealed
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -191,6 +193,56 @@ func TestRandomIndexRejectionLimit(t *testing.T) {
 			t.Fatalf("randomIndexLimit(%d) = %d, discards at least %d samples", size, limit, size)
 		}
 	}
+}
+
+func TestMaxPasswordLength(t *testing.T) {
+	if MaxPasswordLength != 4096 {
+		t.Fatalf("MaxPasswordLength = %d, want 4096", MaxPasswordLength)
+	}
+}
+
+func TestRandomIndexDiscardsTheLimitSample(t *testing.T) {
+	// 0xfff0 is the limit at size 4095. 0xffef is the last accepted sample.
+	replaceRandomSource(t, bytes.NewReader([]byte{0xff, 0xef, 0xff, 0xf0, 0x01, 0x00}))
+	for _, want := range []int{4094, 256} {
+		index, err := randomIndex(4095)
+		if err != nil || index != want {
+			t.Fatalf("randomIndex(4095) = %d, %v, want %d", index, err, want)
+		}
+	}
+}
+
+func TestRandomIndexRejectsHalfASample(t *testing.T) {
+	replaceRandomSource(t, bytes.NewReader([]byte{0x01}))
+	if index, err := randomIndex(4095); !errors.Is(err, ErrRandomSource) {
+		t.Fatalf("randomIndex(4095) = %d, %v, want ErrRandomSource", index, err)
+	}
+}
+
+func TestGeneratePasswordBytesRandomSourceFails(t *testing.T) {
+	// Three bytes are one whole draw and half of the next.
+	for _, available := range []int{0, 1, 3} {
+		t.Run(strconv.Itoa(available), func(t *testing.T) {
+			replaceRandomSource(t, bytes.NewReader(make([]byte, available)))
+			password, err := GeneratePasswordBytes(DefaultPasswordPolicy())
+			defer clear(password)
+			if !errors.Is(err, ErrRandomSource) {
+				t.Errorf("GeneratePasswordBytes error = %v, want ErrRandomSource", err)
+			}
+			if password != nil {
+				t.Errorf("GeneratePasswordBytes returned %d bytes with its error", len(password))
+			}
+		})
+	}
+}
+
+// replaceRandomSource swaps the process-wide reader, so its callers must not
+// run in parallel.
+func replaceRandomSource(t *testing.T, source io.Reader) {
+	t.Helper()
+	previous := rand.Reader
+	rand.Reader = source
+	t.Cleanup(func() { rand.Reader = previous })
 }
 
 func containsAny(value, set string) bool {
