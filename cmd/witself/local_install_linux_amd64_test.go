@@ -46,7 +46,9 @@ func TestLocalInstallOwnRelease(t *testing.T) {
 		t.Fatal("cannot prepare the public trust fixture")
 	}
 	for _, tc := range []struct{ label, reason, detail string }{
+		{"1.2.2", "set_refused", "wrong_tag"},
 		{"1.2.4", "set_refused", "wrong_tag"},
+		{"1.2.3 ", "set_refused", "wrong_tag"},
 		{"1.2.3-rc.1", "set_refused", "wrong_tag"},
 		{"1.2.3", "archive_refused", ""},
 		{"dev", "archive_refused", ""},

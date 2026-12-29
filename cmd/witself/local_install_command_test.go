@@ -191,6 +191,9 @@ func TestLocalInstallReleaseTag(t *testing.T) {
 		{"1.2.4-SNAPSHOT-0123abc", "1.2.4-SNAPSHOT-0123abc", "v1.2.4-SNAPSHOT-0123abc"},
 		{"v1.2.3", "v1.2.3", "vv1.2.3"},
 		{"devel", "devel", "vdevel"},
+		{"DEV", "DEV", "vDEV"},
+		{"dev_space", "dev ", "vdev "},
+		{"1.2.3_space", "1.2.3 ", "v1.2.3 "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			original := version.Version
