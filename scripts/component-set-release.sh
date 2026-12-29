@@ -48,7 +48,7 @@ api() {
   for attempt in 1 2 3; do
     if gh api "$@" "repos/$repo/$path" > "$dest" 2> "$scratch/api-error"; then
       if jq -es 'length == 1' "$dest"; then return 0; fi
-    elif grep -Eq '(^gh: |\()HTTP 404(\)|$)' "$scratch/api-error"; then
+    elif grep -Eq '\(HTTP 404\)|^gh: HTTP 404$' "$scratch/api-error"; then
       if [[ $verb == rebuild-guard && $path == releases/tags/* ]]; then exit 0; fi
       cat "$scratch/api-error" >&2
       refuse "not found ($path, HTTP 404)"

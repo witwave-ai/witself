@@ -71,8 +71,8 @@ when 'api'
       warn "gh: failed (HTTP #{scenario == 'transient' ? '500' : scenario})"
       exit 1
     end
-    if scenario == 'bare-404'
-      warn 'gh: HTTP 404'
+    if %w[bare-404 mixed-404].include?(scenario)
+      warn scenario == 'bare-404' ? 'gh: HTTP 404' : 'gh: HTTP 404) (HTTP 502)'
       exit 1
     end
     answer = {id: 7, tag_name: scenario == 'wrong-tag' ? 'other' : tag, draft: scenario == 'draft',
@@ -430,6 +430,7 @@ scenario=bare-404 exact_refusal "not found (releases/tags/$TAG, HTTP 404)" guard
   [[ $(wc -l < "$work/calls") -eq 1 && ! -s $work/pauses ]] || fail 'rebuild retried 404'
   scenario=bare-404 pass rebuild-guard
   [[ $(wc -l < "$work/calls") -eq 1 && ! -s $work/pauses ]] || fail 'rebuild retried a bare 404'
+  scenario=mixed-404 invoke 'API read failed' rebuild-guard
   scenario=asset-404 invoke 'not found' rebuild-guard
   [[ $(wc -l < "$work/calls") -eq 2 && ! -s $work/pauses ]] || fail 'asset 404 retry'
   scenario=asset-500 exact_refusal 'API read failed (releases/7/assets?per_page=100, HTTP 500)' rebuild-guard
