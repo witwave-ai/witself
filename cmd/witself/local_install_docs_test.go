@@ -157,7 +157,7 @@ func TestLocalInstallGuide(t *testing.T) {
 		}},
 		{"### `witself local remove`", "### `witself local start`", []string{
 			"`manager_unavailable`, `service_binding_unreadable`, `service_conflict`,",
-			"Only one removal works on an installation at a time. While one is stopping or deleting the installation, also while that removal is suspended, another `witself local remove` for the same installation changes nothing and ends with `busy`, or with another of the reasons above if it finds that first. Let the first removal end, and run the command again if the installation is still there.",
+			"Only one removal can change an installation at a time. If another `witself local remove` reaches the installation while the first is still stopping or deleting it, even while that one is suspended, it changes nothing and ends with `busy`. An earlier check can end it with another of the reasons above. Let the first removal end, and run the command again if the installation is still there.",
 			"`service_binding_unreadable` means that the removal had to settle this cell first, because a process with a number that this installation recorded still ran without its host or an operation on the cell was open, and that what stands at `binding.json` in the folder `service` is not a private file of this user or could not be read. Nothing was changed.",
 			"Run the command again. If it says the same, remove the name `binding.json` by hand, and then run the command again.",
 		}},

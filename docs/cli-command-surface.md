@@ -7032,11 +7032,11 @@ installation is gone. Use `witself account forget` to finish local cleanup.
 An empty root directory stays if it is a mount point, or if you may not change
 the directory above it.
 
-Only one removal works on an installation at a time. While one is stopping or
-deleting the installation, also while that removal is suspended, another
-`witself local remove` for the same installation changes nothing and ends with
-`busy`, or with another of the reasons above if it finds that first. Let the
-first removal end, and run the command again if the installation is still there.
+Only one removal can change an installation at a time. If another `witself local
+remove` reaches the installation while the first is still stopping or deleting
+it, even while that one is suspended, it changes nothing and ends with `busy`.
+An earlier check can end it with another of the reasons above. Let the first
+removal end, and run the command again if the installation is still there.
 
 `service_binding_unreadable` means that the removal had to settle this cell
 first, because a process with a number that this installation recorded still ran

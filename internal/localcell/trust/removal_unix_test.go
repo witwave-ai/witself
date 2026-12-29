@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
@@ -129,6 +130,7 @@ func TestRemovalHoldRecord(t *testing.T) {
 		root := installedRoot(t)
 		a := openTestRemoval(t, root)
 		requireInstallationPublishFixture(t, a.HoldRecord(ctx))
+		held := a.record
 		probe := openTestRemoval(t, root)
 		var inside error
 		look := &removalLockLook{Context: ctx, first: func() {
@@ -140,6 +142,9 @@ func TestRemovalHoldRecord(t *testing.T) {
 		}
 		if look.first != nil {
 			t.Fatal("Lock did not reach the contention probe")
+		}
+		if held == nil || a.record != nil || a.guards[0] != held {
+			t.Fatal("Lock did not keep the guard that HoldRecord acquired")
 		}
 		if inside != ReasonInstallationBusy {
 			t.Fatalf("Lock let another removal hold the record during takeover: %v", inside)
@@ -184,12 +189,13 @@ func TestRemovalHoldRecord(t *testing.T) {
 		}
 	})
 	t.Run("replaced", func(t *testing.T) {
-		for _, name := range []string{"before", "while_locking"} {
+		for _, name := range []string{"before", "before_busy", "while_locking", "while_locking_busy"} {
 			t.Run(name, func(t *testing.T) {
 				ctx := t.Context()
 				root := installedRoot(t)
 				parent := filepath.Dir(root)
 				a := openTestRemoval(t, root)
+				var rival *Removal // A removal of the replacement, which holds its record.
 				marker := filepath.Join(filepath.Base(root), installationMarker)
 				original := installationSnapshot(t, parent)[marker]
 				var replacement map[string]installationEntry
@@ -215,21 +221,32 @@ func TestRemovalHoldRecord(t *testing.T) {
 					if replacement[marker].inode == original.inode {
 						t.Fatal("replacement reused the original record inode")
 					}
+					if strings.HasSuffix(name, "_busy") {
+						rival = openTestRemoval(t, root)
+						requireInstallationPublishFixture(t, rival.HoldRecord(ctx))
+					}
 				}
 				holdCtx := ctx
-				if name == "before" {
+				want := ReasonInstallationInvalid
+				if name == "while_locking_busy" {
+					want = ReasonInstallationBusy // The lock is asked for before the second look.
+				}
+				if strings.HasPrefix(name, "before") {
 					replace()
 				} else {
 					holdCtx = &removalLockLook{Context: ctx, first: replace}
 				}
-				if err := a.HoldRecord(holdCtx); err != ReasonInstallationInvalid {
-					t.Fatalf("HoldRecord admitted a replacement: %v", err)
+				if err := a.HoldRecord(holdCtx); err != want {
+					t.Fatalf("HoldRecord of a replaced record returned %v, want %v", err, want)
 				}
 				if replacement == nil {
 					t.Fatal("replacement did not happen during acquisition")
 				}
 				if !maps.Equal(replacement, installationSnapshot(t, parent)) {
 					t.Fatal("refused HoldRecord changed the replacement tree")
+				}
+				if rival != nil {
+					requireInstallationPublishFixture(t, rival.Close())
 				}
 				b := openTestRemoval(t, root)
 				if err := b.HoldRecord(ctx); err != nil {

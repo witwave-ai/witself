@@ -220,9 +220,9 @@ func (r *Removal) walkDirectory(parent *os.File, name string, writable bool) err
 	return nil
 }
 
-// HoldRecord pins the installation for the rest of removal. Installations
-// cannot nest, and only removal can delete this record, under this lock.
-// Replacement must wait until we delete it. A replaced record never returns,
+// HoldRecord pins the installation until this removal deletes its record or
+// ends. Only a removal deletes the record, under this lock, or an outer one
+// where installations were nested by mistake. A replaced record never returns,
 // so the earlier path reads were of this installation but may be stale.
 func (r *Removal) HoldRecord(ctx context.Context) error {
 	if r.tree == nil || r.record != nil || len(r.guards) != 0 || !r.view.matches() {

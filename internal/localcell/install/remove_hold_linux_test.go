@@ -21,7 +21,7 @@ import (
 )
 
 func TestRemoveRecordHeld(t *testing.T) {
-	for _, name := range []string{"repair", "registered", "earlier_start", "interrupted_install"} {
+	for _, name := range []string{"repair", "registered", "earlier_start", "earlier_start_only", "interrupted_install"} {
 		t.Run(name, func(t *testing.T) {
 			var r RemoveRequest
 			var manager *removeManager
@@ -43,9 +43,11 @@ func TestRemoveRecordHeld(t *testing.T) {
 					pid = removeLivePostgres(t, r.Root)
 				case "registered":
 					manager.registered = true
-				case "earlier_start":
+				case "earlier_start", "earlier_start_only":
 					removeBinding(t, r.Root, bindingTestRecord(t, d.Payload.Generation))
-					removeOpenOperation(t, r.Root, "start")
+					if name == "earlier_start" {
+						removeOpenOperation(t, r.Root, "start")
+					}
 					exited := exitedRemovalPID(t)
 					removeProcess(t, r.Root, "postgres", exited, previous)
 					removeProcess(t, r.Root, "postmaster", exited, "")
@@ -91,6 +93,60 @@ func TestRemoveSecondRemoval(t *testing.T) {
 	}
 }
 
+// A removal that ends early must let the record go itself. The test keeps the
+// removal reachable, so that no garbage collection closes its files first.
+func TestRemoveHoldReleased(t *testing.T) {
+	for _, name := range []string{"cancelled", "adapter_error"} {
+		t.Run(name, func(t *testing.T) {
+			r, manager, _ := removeStopFixture(t)
+			manager.registered = true
+			var opened []*trust.Removal
+			old := removeOpen
+			t.Cleanup(func() { removeOpen = old })
+			removeOpen = func(root string) (*trust.Removal, error) {
+				removal, err := old(root)
+				opened = append(opened, removal)
+				return removal, err
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			want := RemoveCancelled
+			manager.onRemove = func(localcell.ServiceDescriptor) {
+				if err := removeRecordFree(t, r.Root); !errors.Is(err, lockfile.ErrBusy) {
+					t.Errorf("record lock while the manager removes: got %v, want busy", err)
+				}
+				if name == "cancelled" {
+					cancel()
+				}
+			}
+			if name == "adapter_error" {
+				want, manager.removeErr = RemoveFailed, errors.New("adapter detail")
+			}
+			got, err := Remove(ctx, r)
+			if err != want || got.AccountID != "account" {
+				t.Fatalf("the removal gave %v with %+v, want %v", err, got, want)
+			}
+			if err := removeRecordFree(t, r.Root); err != nil {
+				t.Fatalf("a removal that ended early kept the record lock: %v", err)
+			}
+			if len(opened) != 1 || opened[0] == nil {
+				t.Fatalf("the removal opened %d installations, want 1", len(opened))
+			}
+			runtime.KeepAlive(opened)
+			manager.onRemove, manager.removeErr = nil, nil
+			removeGone(t, r, "account")
+		})
+	}
+}
+
+// removeRecordFree tries the record's lock once and lets it go again.
+func removeRecordFree(t *testing.T, root string) error {
+	t.Helper()
+	guard, err := lockfile.AcquireExisting(context.Background(), root, removeMarker)
+	removeMust(t, guard.Close())
+	return err
+}
+
 func removeHoldPipe(t *testing.T, path string) *os.File {
 	t.Helper()
 	removeMust(t, unix.Mkfifo(path, 0600))
@@ -121,7 +177,8 @@ kill "$pid"
 	}))
 	pid := removeLivePostgres(t, r.Root)
 
-	removeMust(t, ready.SetReadDeadline(time.Now().Add(15*time.Second)))
+	// Inside the 60 seconds that a stop may take. The whole removal gets more.
+	removeMust(t, ready.SetReadDeadline(time.Now().Add(45*time.Second)))
 	signal := make(chan error, 1)
 	go func() {
 		line, err := bufio.NewReader(ready).ReadString('\n')
@@ -132,7 +189,7 @@ kill "$pid"
 	}()
 	defer func() { _ = ready.SetReadDeadline(time.Now()) }()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	done := make(chan struct{})
 	var result RemoveResult
 	var removeErr error
@@ -153,8 +210,7 @@ kill "$pid"
 			t.Fatalf("pg_ctl did not reach its wait: %v", err)
 		}
 	}
-	guard, err := lockfile.AcquireExisting(t.Context(), r.Root, removeMarker)
-	removeMust(t, guard.Close())
+	err = removeRecordFree(t, r.Root)
 	if !errors.Is(err, lockfile.ErrBusy) {
 		t.Fatalf("record lock during pg_ctl wait: got %v, want busy", err)
 	}

@@ -94,8 +94,8 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
 	}
-	// Steps from here on can write below the path. The record lock keeps
-	// another removal from replacing the installation until this one ends.
+	// Steps from here on can write below the path. The record lock keeps other
+	// removals out until this one deletes the record or ends.
 	if err := removal.HoldRecord(ctx); err != nil {
 		return result, removeLockError(ctx, err)
 	}
