@@ -71,6 +71,10 @@ when 'api'
       warn "gh: failed (HTTP #{scenario == 'transient' ? '500' : scenario})"
       exit 1
     end
+    if scenario == 'bare-404'
+      warn 'gh: HTTP 404'
+      exit 1
+    end
     answer = {id: 7, tag_name: scenario == 'wrong-tag' ? 'other' : tag, draft: scenario == 'draft',
               prerelease: scenario == 'prerelease', immutable: scenario.start_with?('immutable')}
     answer[:id] = 8 if scenario == 'replaced' && File.size?('uploads')
@@ -99,6 +103,8 @@ when 'api'
     when 'string-size' then assets.last[:size] = assets.last[:size].to_s
     when 'digest' then assets.last[:digest] = 'sha256:' + '0' * 64
     when 'extra' then assets << assets.last.merge(name: 'component-set-unknown')
+    when 'late-archive'
+      assets << assets.last.merge(name: 'postgresql-16.99-linux-amd64.zip') if File.size?('uploads')
     when 'duplicate' then assets << assets.last.dup
     when 'two-conflicts'
       assets << {name: 'component-set-First_1.zip', state: 'uploaded'}
@@ -360,7 +366,7 @@ invoke() {
   fi
   [[ ! -s $work/invalid && ! -s $work/stdout ]] || fail "unexpected command or output from $1"
   case $1:$expected:$scenario in
-    publish::*|publish:*:third|publish:*:different-download|publish:*:unlisted-upload|publish:*:replaced) ;;
+    publish::*|publish:*:third|publish:*:different-download|publish:*:unlisted-upload|publish:*:replaced|publish:*:late-archive) ;;
     *) [[ ! -s $work/uploads ]] || fail 'uploaded before preflight' ;;
   esac
 }
@@ -414,12 +420,16 @@ scenario=nameless exact_refusal 'invalid release assets' guard
 scenario=404 exact_refusal "not found (releases/tags/$TAG, HTTP 404)" guard
 grep -Fxq 'gh: failed (HTTP 404)' "$diagnostics/guard.log" || fail 'missing 404 diagnostic'
 [[ $(wc -l < calls) -eq 2 && ! -s pauses ]] || fail 'guard retried 404'
+scenario=bare-404 exact_refusal "not found (releases/tags/$TAG, HTTP 404)" guard
+[[ $(wc -l < calls) -eq 2 && ! -s pauses ]] || fail 'guard retried a bare 404'
 
 # Run from inside a committed repository, with all refusal logs outside it.
 (
   cd "$source_dir"
   scenario=404 pass rebuild-guard
   [[ $(wc -l < "$work/calls") -eq 1 && ! -s $work/pauses ]] || fail 'rebuild retried 404'
+  scenario=bare-404 pass rebuild-guard
+  [[ $(wc -l < "$work/calls") -eq 1 && ! -s $work/pauses ]] || fail 'rebuild retried a bare 404'
   scenario=asset-404 invoke 'not found' rebuild-guard
   [[ $(wc -l < "$work/calls") -eq 2 && ! -s $work/pauses ]] || fail 'asset 404 retry'
   scenario=asset-500 exact_refusal 'API read failed (releases/7/assets?per_page=100, HTTP 500)' rebuild-guard
@@ -805,6 +815,11 @@ for bad in unlisted-upload replaced; do
   cmp -s order uploads || fail "read the release again before the last upload for $bad"
   [[ $(wc -l < downloads) -eq 1 ]] || fail "downloaded before reading the release again for $bad"
 done
+# A second PostgreSQL archive that appears during the uploads is named.
+rm remote/*
+scenario=late-archive exact_refusal "$conflict postgresql-16.99-linux-amd64.zip $different" publish "$signed"
+cmp -s order uploads || fail 'judged the late archive before the last upload'
+[[ $(wc -l < downloads) -eq 1 ]] || fail 'downloaded despite the late archive'
 rm remote/*
 scenario=different-download invoke 'published bytes differ' publish "$signed"
 cmp -s order uploads || fail 'fresh publication order'

@@ -856,8 +856,10 @@ below with the release and branch you want to use.
 Once a set run has started, never run the ordinary release of that version
 again. Before the first set file, a rebuild replaces the programs used to
 make the set. If that happens, start a new set run. After the first file,
-the ordinary release refuses the rebuild. That run stays red and blocks
-`publish` and every rollout of that version.
+the ordinary release refuses the rebuild. That run stays red. It blocks
+`publish`, and `scripts/roll-train.sh` refuses the version.
+`scripts/roll-cell.sh` does not read the release run, so do not use it alone
+to roll that version.
 
 Before `publish`, you may repeat a failed set run in any way. If `publish`
 fails, finish with **Re-run failed jobs** within 30 days of signing to reuse
@@ -935,7 +937,9 @@ Current release artifacts include:
 The stable release inventory is fail-closed at exactly 25 executable archives,
 25 per-archive SPDX SBOMs, one provider contract JSON and four checksum/signing
 assets (`checksums.txt`, its Sigstore bundle, compatibility certificate, and
-detached signature): 55 nonempty GitHub Release assets total. `checksums.txt`
+detached signature): 55 nonempty GitHub Release assets when the release run
+verifies it. The files of a [component set](#component-set-archives) come later and are
+not part of this count. `checksums.txt`
 binds all 51 archive, SBOM and provider evidence payloads, and GitHub build
 provenance continues to cover the 25 archives. The JSON is covered by the
 checksum signature, not by an archive provenance attestation. The
