@@ -5,6 +5,8 @@
 name = "witself-legal"
 main = "index.js"
 compatibility_date = "2026-06-01"
+# Wrangler uploads source maps by default only for Workers with observability.
+upload_source_maps = true
 
 routes = [
   { pattern = "self.witwave.ai/legal*", zone_name = "witwave.ai" },

@@ -4,6 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "description": "Dark Cloudflare Email Worker bridge for Witself support intake",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
     "bundle:check": "node scripts/bundle-check.mjs",
     "config": "node scripts/render-wrangler.mjs",

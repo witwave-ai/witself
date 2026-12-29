@@ -78,7 +78,8 @@ npm run deploy:legal
 npm run deploy
 ```
 
-All three commands use the committed Wrangler lock. `npm run deploy:legal`
+All three commands use the committed Wrangler lock, which needs Node 22.19 or
+later. `npm run deploy:legal`
 runs `wrangler deploy --config ../../../web/legal/wrangler.toml` independently
 of the control-plane config renderer; a control-plane deploy does not publish
 `self.witwave.ai/legal*`. After publication, verify both Version/Effective lines:
