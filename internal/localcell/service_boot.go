@@ -44,14 +44,76 @@ func (c *Cell) reconcileServiceBootLocked(ctx context.Context) error {
 	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
 		return err
 	}
-	if previous.BootID != "" && previous.BootID != boot {
-		if err := c.reconcileOldBoot(ctx, previous.BootID, boot); err != nil {
+	if previous.BootID != boot {
+		if err := c.reconcileStartBoot(ctx, previous.BootID, boot); err != nil {
 			return err
 		}
 	}
 	// writeAtomic carries the one bounded retry of a transient Windows private
 	// refusal; a retry here would nest inside it.
 	return writeAtomic(c.path("service", "boot.json"), serviceBootRecord{d.InstallationID, boot}, nil)
+}
+
+// reconcileStartBoot is the rule of a host's start and of the fault repair. This
+// release writes boot.json before it starts PostgreSQL, so while boot.json names
+// an older boot nothing of this cell runs. The removal has no such proof and
+// keeps reconcileOldBoot, and so do the systems other than Linux.
+func (c *Cell) reconcileStartBoot(ctx context.Context, oldBoot, boot string) error {
+	if !strings.HasPrefix(boot, "linux:") {
+		if oldBoot == "" {
+			return nil
+		}
+		return c.reconcileOldBoot(ctx, oldBoot, boot)
+	}
+	var stale []string
+	for _, component := range []string{"postgres", "server", "worker"} {
+		var record ProcessRecord
+		path := c.path("run", component+".json")
+		err := readJSON(ctx, path, &record)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		recorded := linuxRecordBoot(record.StartTime)
+		if err != nil || record.Root != c.cfg.Root || record.Component != component || record.PID <= 1 || record.LaunchPending || recorded == "" || recorded == boot {
+			if oldBoot == "" {
+				// The first start: these can be the install's own records of this boot.
+				return serviceReadFailure(err, nil)
+			}
+			return serviceReadFailure(err, ErrServiceOwnershipConflict)
+		}
+		stale = append(stale, path)
+	}
+	if oldBoot != "" {
+		pid, err := c.postmaster(ctx)
+		torn := errors.Is(err, postmasterTorn{})
+		if err != nil && !torn {
+			return err
+		}
+		if pid != 0 {
+			// The start time is not asked: PostgreSQL works in pg, whoever else
+			// has the number does not.
+			if works, err := processWorksIn(pid, c.path("pg")); err != nil || works {
+				return ErrServiceOwnershipConflict
+			}
+		}
+		if torn || pid != 0 {
+			if err := removePrivateFile(c.path("pg", "postmaster.pid")); err != nil {
+				return err
+			}
+			if err := syncDirectory(c.path("pg")); err != nil {
+				return err
+			}
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	for _, path := range stale {
+		if err := removePrivateFile(path); err != nil {
+			return err
+		}
+	}
+	return syncDirectory(c.path("run"))
 }
 
 func (c *Cell) reconcileOldBoot(ctx context.Context, oldBoot, currentBoot string) error {

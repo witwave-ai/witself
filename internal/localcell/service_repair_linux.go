@@ -325,7 +325,8 @@ func (c *Cell) readRepairState(d *ServiceDescriptor) (*Manifest, journalProgress
 			return nil, progress, "run"
 		}
 	}
-	if _, err := c.postmaster(context.Background()); err != nil {
+	// A torn file passes: after a change of boot the reconciliation deletes it.
+	if _, err := c.postmaster(context.Background()); err != nil && !errors.Is(err, postmasterTorn{}) {
 		return nil, progress, "run"
 	}
 	var boot serviceBootRecord

@@ -160,3 +160,7 @@ func windowsValidateProcessExecutable(handle windows.Handle, expected string) er
 	}
 	return nil
 }
+
+func processWorksIn(int, string) (bool, error) {
+	return false, errors.New("localcell: process working directory is unsupported on this platform")
+}

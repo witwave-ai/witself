@@ -122,3 +122,34 @@ func linuxClockTicks(auxv []byte) (uint64, error) {
 	}
 	return 0, errors.New("localcell: missing process clock frequency")
 }
+
+// processWorksIn reports whether the process pid of this user works in dir, by
+// device and inode. A process that is gone, one of another user and one that
+// hides its links (procfs shows them as root's) do not. An error means that the
+// link cannot be judged.
+func processWorksIn(pid int, dir string) (bool, error) {
+	unjudged := errors.New("localcell: cannot verify process working directory")
+	link := "/proc/" + strconv.Itoa(pid) + "/cwd"
+	info, err := os.Lstat(link)
+	if err == nil {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return false, unjudged
+		}
+		if stat.Uid != uint32(os.Geteuid()) {
+			return false, nil
+		}
+		info, err = os.Stat(link)
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return false, nil
+	}
+	if err != nil {
+		return false, unjudged
+	}
+	own, err := os.Stat(dir)
+	if err != nil {
+		return false, unjudged
+	}
+	return os.SameFile(info, own), nil
+}

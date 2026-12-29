@@ -182,7 +182,7 @@ var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).
 (*Cell).readServiceControlEndpointRecord (*Cell).readServiceControlEndpoint (*Cell).readServiceControlEndpointWithBoot (*Cell).serviceListenerDescriptor (*Cell).completeServiceLease
 (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeOwnedServiceControlEndpointBy
 (*Cell).validateHostExitEndpoint (*Cell).readHostExitEndpoint (*Cell).validateServiceControlEndpoint (*Cell).listenRunServiceControl (*Cell).listenServiceControl
-(*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileServiceBootLocked (*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).proveStopped (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
+(*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).proveStopped (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
 serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionForStep (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).cleanupPartial
 (*launchdAgentAdapter).ownedPlist (*launchdAgentAdapter).cleanupPartial
 (*Cell).serviceHostExitIdentity (*Cell).validateHostExitEnvelope (*Cell).newHostExitEnvelope (*Cell).serviceHostLeaseHeld (*Cell).retainServiceExitHost (*Cell).exitServiceHostForRemoval
@@ -193,7 +193,7 @@ serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionFo
 
 var leaseWaitServiceCalls = map[string]string{
 	"removal_hold.go:(*Cell).ReconcileRemovalBoot":              "acquireLock proveStopped reconcileOldBoot",
-	"removal_hold.go:(*Cell).StopInterruptedInstall":            "acquireLock readJournal recoverPostgresRecord",
+	"removal_hold.go:(*Cell).StopInterruptedInstall":            "acquireLock readJournal readRegular recoverPostgresRecord",
 	"removal_hold.go:(*Cell).HoldForRemoval":                    "acquireLock proveStopped",
 	"removal_hold.go:(*Cell).proveStopped":                      "postmaster readJSON",
 	drillProcessAdmissionFile + ":(*Cell).admitDrillProcess":    "checkDrillCopyBindings checkDrillProfileRecord drillCopyOpen drillCopySameName drillProfileBytesMatch drillSourceCold drillSourceIntent verifyClone",
@@ -288,7 +288,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_boot.go:(*Cell).startServicePostgres": "bindServiceProcessBoot",
 
 	"service_boot.go:(*Cell).reconcileServiceBoot":                     "own reconcileServiceBootLocked",
-	"service_boot.go:(*Cell).reconcileServiceBootLocked":               "maintenanceFenceAllows readJSON reconcileOldBoot serviceDescriptor",
+	"service_boot.go:(*Cell).reconcileServiceBootLocked":               "maintenanceFenceAllows readJSON reconcileStartBoot serviceDescriptor",
+	"service_boot.go:(*Cell).reconcileStartBoot":                       "postmaster readJSON reconcileOldBoot",
 	"service_boot.go:(*Cell).reconcileOldBoot":                         "checkOldPostmaster postmaster readJSON",
 	"service_boot.go:(*Cell).checkOldPostmaster":                       "readRegular",
 	"service_boot.go:(*Cell).bindServiceProcessBoot":                   "bindServiceProcessBootWithReader",
@@ -336,7 +337,6 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_control_exit_windows.go:(*Cell).readHostExitEndpoint":              "readServiceControlEndpoint",
 	"service_control_exit_windows.go:(*Cell).validateHostExitEndpoint":          "readHostExitEndpoint",
 	"service_control_host_other.go:(*Cell).listenRunServiceControl":             "listenServiceControl",
-	"service_control_unix.go:(*Cell).listenServiceControl":                      "validateServiceControlEndpoint",
 	"service_control_unix.go:(*Cell).removeServiceControlEndpoint":              "validateServiceControlEndpoint",
 	"service_control_windows.go:(*Cell).dialServiceControl":                     "readServiceControlEndpoint",
 	"service_control_windows.go:(*Cell).listenRunServiceControl":                "completeServiceLease publishServiceControlEndpoint serviceListenerDescriptor",
@@ -454,7 +454,7 @@ var leaseWaitValueUses = map[string]int{
 	"service_control_endpoint.go:(*Cell).readServiceControlEndpointRecord": 1, "service_control_endpoint.go:(*Cell).readServiceControlEndpointWithBoot": 1,
 	"service_descriptor.go:(*Cell).readServiceDescriptorForOwner": 1, "service_descriptor.go:(*Cell).serviceControlSecret": 1,
 	"checkpoint.go:(*Cell).admitCheckpoint": 1, "commands.go:(*Cell).password": 1, "files.go:openRegular": 1,
-	"lifecycle.go:(*Cell).observePostmaster": 1, "lifecycle.go:(*Cell).recoverPostgresRecord": 1, "reinstall.go:(*Cell).reinstallAvailable": 1, "service_descriptor.go:openServiceRecord": 1}
+	"lifecycle.go:(*Cell).observePostmaster": 1, "lifecycle.go:(*Cell).recoverPostgresRecord": 1, "reinstall.go:(*Cell).reinstallAvailable": 1, "removal_hold.go:(*Cell).StopInterruptedInstall": 1, "service_descriptor.go:openServiceRecord": 1}
 var leaseWaitReleasedCallers = map[string]int{"lifecycle.go:(*Cell).Status": 1}
 
 // leaseWaitCall is one use of an opener or a released declaration: its site

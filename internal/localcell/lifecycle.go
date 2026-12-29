@@ -934,6 +934,12 @@ func (c *Cell) postmaster(ctx context.Context) (int, error) {
 	return pid, err
 }
 
+// postmasterTorn is a postmaster.pid whose first write was cut: it has fewer
+// than two line ends. Only the reconciliation after a change of boot deletes it.
+type postmasterTorn struct{}
+
+func (postmasterTorn) Error() string { return "PostgreSQL data directory identity mismatch" }
+
 // observePostmaster distinguishes a missing file from a present, partial PID
 // file, which can name no live process on Windows.
 func (c *Cell) observePostmaster(ctx context.Context) (int, bool, error) {
@@ -950,7 +956,10 @@ func (c *Cell) observePostmaster(ctx context.Context) (int, bool, error) {
 		return pid, false, err
 	}
 	lines := postmasterLines(data)
-	if len(lines) < 3 || filepath.Clean(lines[1]) != c.path("pg") {
+	if len(lines) < 3 {
+		return 0, false, postmasterTorn{}
+	}
+	if filepath.Clean(lines[1]) != c.path("pg") {
 		return 0, false, errors.New("PostgreSQL data directory identity mismatch")
 	}
 	pid, err := strconv.Atoi(lines[0])
