@@ -1,8 +1,9 @@
 # Component-set trust v1
 
-Status: frozen B1 wire format and offline harness contract, 2026-10-27. This
-package is not linked into shipped commands. The owner application gate remains
-pending. [Implementation plan](implementation-plan.md) records the remaining gates.
+Status: frozen B1 wire format and offline harness contract, 2026-10-27. The
+`witself` command links this package for `witself local`. The owner application
+gate remains pending. [Implementation plan](implementation-plan.md) records the
+remaining gates.
 
 ## Bootstrap and delivery boundary
 
@@ -13,9 +14,9 @@ Sigstore release evidence remains independent evidence, not replaced by this
 format. Root custody and production signing require S7-F2 approval. The owner
 gave the root-custody part and made the root keys on 2026-12-29 UTC.
 
-The following are **not yet true**: there is no release key, no published
-component manifest, no LC-S7D update/restore flow or supervisor launch-check
-wiring, and no Windows MSI build. B2 bootstrap verification and B3 channel
+The following **do not exist yet**: a release key, a published component
+manifest, an LC-S7D update/restore flow or supervisor launch-check
+wiring, and a Windows MSI build. B2 bootstrap verification and B3 channel
 ownership/private payload handoff exist only through their explicit dark paths.
 Windows production packaging remains gated by the S7-F1 follow-up.
 `ProductionRoots()` returns the one production root in
@@ -565,8 +566,9 @@ publication is changed by B2.
 ## Channel ownership and payload handoff
 
 LC-S7B3 adds harness-only ownership receipts, private generations and lifecycle
-handoff records. No shipped command imports this package, no adapter executes a
-package manager, and no service is registered or launched by these operations.
+handoff records. When it landed, no shipped command imported this package. No
+adapter executes a package manager, and no service is registered or launched by
+these operations.
 The frozen format and vectors above are unchanged. Historical references above
 to B3 work describe the B1/B2 boundary; the following contract records what B3
 implements and what still requires LC-S7D integration.

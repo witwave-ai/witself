@@ -236,7 +236,12 @@ func TestNative(t *testing.T) {
 		t.Log(action, strings.Fields(last)[0], testTag)
 		return out
 	}
-	invoke("prepare", "--commit", commit, "--clone", repoDir, "--root", rootPath, "--release-key", keyPath, "--delegation", dPath)
+	prepared := invoke("prepare", "--commit", commit, "--clone", repoDir, "--root", rootPath, "--release-key", keyPath, "--delegation", dPath)
+	// A build without a root would accept the same file on the owner's word.
+	if !strings.Contains(prepared, "root key ID: "+rootPub.KeyID+"\nThis key is a production root of this build.\n") ||
+		strings.Contains(prepared, "This build holds no production root.") {
+		t.Fatal("the owner's program did not match the root of its build")
+	}
 	invoke("rehearse")
 	work := filepath.Join(bin, testTag)
 	install := func(dir string) string {
