@@ -154,6 +154,10 @@ func TestLocalInstallGuide(t *testing.T) {
 			"at most 86 bytes after links are resolved", "at most 24 hours after creation",
 			"unauthorized: invalid token", "keeps running and reports ready",
 			"The first two sign-ins cannot be extended. Before they end, the owner sign-in can create further tokens with `witself token create`. Remove the installation and install again only if no owner sign-in still works, including any owner tokens created with `witself token create`.",
+			"The program also accepts only the set of its own release. `witself version` names that release, without the `v` of its tag. " +
+				"The set of another release is refused with `set_reason` of `wrong_tag`, and nothing is created. " +
+				"Each set contains the `witself` program of its release: use that program to install from it. A release without a set cannot install a cell. " +
+				"A program that you built from source, and for which `witself version` says `dev`, belongs to no release and takes the set of any release.",
 		}},
 		{"### `witself local remove`", "### `witself local start`", []string{
 			"`manager_unavailable`, `service_binding_unreadable`, `service_conflict`,",

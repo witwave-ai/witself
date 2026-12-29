@@ -18,6 +18,7 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/install"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/version"
 )
 
 type localCellActions struct {
@@ -261,6 +262,16 @@ func (r localCellReceipt) nestedHome(out io.Writer) int {
 	return r.write(out)
 }
 
+// localReleaseTag names the release this program belongs to, as component sets
+// spell it. A build that nobody labelled belongs to none and takes the set of
+// any release. Every other label has to match, so a snapshot's matches no set.
+func localReleaseTag() string {
+	if version.Version == "dev" {
+		return ""
+	}
+	return "v" + version.Version
+}
+
 func localInstallCommand(ctx context.Context, args []string, a localCellActions, roots []trust.PublicKey, out io.Writer) int {
 	now := time.Now().UTC()
 	fs := flag.NewFlagSet("local install", flag.ContinueOnError)
@@ -292,7 +303,7 @@ func localInstallCommand(ctx context.Context, args []string, a localCellActions,
 		}
 		return r.problem(out, "sign_in_unavailable")
 	}
-	got, err := a.install(ctx, install.Request{Root: *root, SetDir: *dir, Roots: roots, Clock: trust.Clock{Now: now, Trusted: true}, Expiry: now.Add(*d).Truncate(time.Microsecond)})
+	got, err := a.install(ctx, install.Request{Root: *root, SetDir: *dir, Roots: roots, Clock: trust.Clock{Now: now, Trusted: true}, Expiry: now.Add(*d).Truncate(time.Microsecond), ReleaseTag: localReleaseTag()})
 	if err != nil {
 		return r.installError(out, err)
 	}

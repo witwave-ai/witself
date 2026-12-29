@@ -188,7 +188,7 @@ func preflight(ctx context.Context, r Request, location string, host prerequisit
 	if info, err := os.Lstat(r.SetDir); err != nil || !info.IsDir() {
 		return empty, &Error{Reason: SetRefused, SetReason: SetUnreadable}
 	}
-	b, err := trust.ReadSetDirectory(r.SetDir, "", r.Roots, r.Clock, "linux", "amd64", true)
+	b, err := trust.ReadSetDirectory(r.SetDir, "", r.Roots, r.Clock, r.ReleaseTag, "linux", "amd64", true)
 	if err != nil {
 		var reason trust.Reason
 		if !errors.As(err, &reason) {

@@ -14,6 +14,8 @@ type Request struct {
 	Roots        []trust.PublicKey
 	Clock        trust.Clock
 	Expiry       time.Time
+	// ReleaseTag is the only release whose set is accepted. Empty accepts the set of any release.
+	ReleaseTag string
 }
 
 // Token requires an explicit Reveal to obtain the bearer.

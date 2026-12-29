@@ -22,6 +22,7 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/install"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/store"
+	"github.com/witwave-ai/witself/internal/version"
 )
 
 const (
@@ -178,6 +179,66 @@ func TestLocalInstallReleased(t *testing.T) {
 	liExpect(t, r, want)
 	if !maps.Equal(before, lcaTree(t, f.parent)) {
 		t.Fatal("release changed home or root parent")
+	}
+}
+
+func TestLocalInstallReleaseTag(t *testing.T) {
+	for _, tc := range []struct{ name, label, tag string }{
+		{"1.2.3", "1.2.3", "v1.2.3"},
+		{"dev", "dev", ""},
+		{"empty", "", "v"},
+		{"1.2.3-rc.1", "1.2.3-rc.1", "v1.2.3-rc.1"},
+		{"1.2.4-SNAPSHOT-0123abc", "1.2.4-SNAPSHOT-0123abc", "v1.2.4-SNAPSHOT-0123abc"},
+		{"v1.2.3", "v1.2.3", "vv1.2.3"},
+		{"devel", "devel", "vdevel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := version.Version
+			version.Version = tc.label
+			t.Cleanup(func() { version.Version = original })
+			f := liSetup(t)
+			var request install.Request
+			var calls int
+			f.a.install = func(_ context.Context, req install.Request) (localInstallResult, error) {
+				request = req
+				calls++
+				return localInstallResult{}, &install.Error{Reason: install.Cancelled}
+			}
+			f.call(t.Context(), t, "install", "test", 1)
+			if calls != 1 {
+				t.Fatalf("install adapter calls = %d, want 1", calls)
+			}
+			if request.ReleaseTag != tc.tag {
+				t.Fatalf("install request ReleaseTag = %q, want %q", request.ReleaseTag, tc.tag)
+			}
+		})
+	}
+}
+
+func TestLocalInstallReleaseStamp(t *testing.T) {
+	raw, err := os.ReadFile("../../.goreleaser.yaml")
+	if err != nil {
+		t.Fatal("cannot read the release build configuration")
+	}
+	config := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	_, builds, ok := strings.Cut("\n"+config, "\nbuilds:\n")
+	if !ok {
+		t.Fatal("release build configuration is missing builds:")
+	}
+	_, witself, ok := strings.Cut("\n"+builds, "\n  - id: witself\n")
+	if !ok {
+		t.Fatal("builds has no witself entry")
+	}
+	entry, _, ok := strings.Cut(witself, "\n  - id: ")
+	if !ok {
+		t.Fatal("witself entry has no following build ID")
+	}
+	const stamp = "      - -X github.com/witwave-ai/witself/internal/version.Version={{ .Version }}"
+	if count := strings.Count("\n"+entry+"\n", "\n"+stamp+"\n"); count != 1 {
+		t.Fatalf("witself build .Version stamp lines = %d, want 1", count)
+	}
+	if count := strings.Count(entry, "internal/version.Version="); count != 1 {
+		t.Fatalf("witself build version assignments = %d, want 1", count)
 	}
 }
 

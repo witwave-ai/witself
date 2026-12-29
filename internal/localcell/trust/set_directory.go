@@ -61,7 +61,8 @@ type SetBundle struct {
 // ReadSetDirectory verifies a signed directory with explicit roots and clock.
 // An empty installation root starts with fresh memory. For an existing
 // installation use a private snapshot, never the live writer state.
-func ReadSetDirectory(directory, installationRoot string, roots []PublicKey, clock Clock, targetOS, arch string, acquire bool) (SetBundle, error) {
+// An expected tag refuses the set of every other release, and an empty one accepts any.
+func ReadSetDirectory(directory, installationRoot string, roots []PublicKey, clock Clock, expectedTag, targetOS, arch string, acquire bool) (SetBundle, error) {
 	var bundle SetBundle
 	doc, envelope, err := readSetPair(directory, "component-set.json", MaxComponentSetBytes)
 	if err != nil {
@@ -89,7 +90,7 @@ func ReadSetDirectory(directory, installationRoot string, roots []PublicKey, clo
 			return bundle, err
 		}
 	}
-	opts := Options{Roots: roots, State: state, Clock: clock, OS: targetOS, Arch: arch}
+	opts := Options{Roots: roots, State: state, Clock: clock, ExpectedTag: expectedTag, OS: targetOS, Arch: arch}
 	v := NewVerifier(opts)
 	if !acquire {
 		outcome := v.AcceptForOfflineStart(doc, envelope)

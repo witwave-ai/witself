@@ -6846,6 +6846,14 @@ the production trust root compiled into it, and refuses any other set with
 `set_refused`. **No such set is published yet.** A build without a root refuses
 with `set_reason` of `no_trust_root`. There is no flag to supply a trust root.
 
+The program also accepts only the set of its own release. `witself version`
+names that release, without the `v` of its tag. The set of another release is
+refused with `set_reason` of `wrong_tag`, and nothing is created. Each set
+contains the `witself` program of its release: use that program to install from
+it. A release without a set cannot install a cell. A program that you built
+from source, and for which `witself version` says `dev`, belongs to no release
+and takes the set of any release.
+
 | Flag | Description |
 |---|---|
 | `--root` | Required absolute path for the installation, at most 86 bytes after links are resolved. It must be absent, or an empty directory that you own with mode 0700, and not a link. |
