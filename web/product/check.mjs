@@ -19,6 +19,12 @@ export function validateSite(files, {production, catalog}) {
   for (const name of [...requiredFiles, ...(production ? ['sitemap.xml'] : [])]) {
     assert(files.has(name) && files.get(name).length > 0, `Missing site file: ${name}`);
   }
+  const signedSetPointers = ['witself-set-', 'component-set', 'ws_component_set_dir', 'witself local install'];
+  for (const [name, content] of files) {
+    if (name.startsWith('assets/')) continue;
+    const lower = content.toString('utf8').toLowerCase();
+    assert(!signedSetPointers.some(pointer => lower.includes(pointer)), `Public signed-set pointer in ${name}`);
+  }
   const read = name => files.get(name).toString('utf8');
   const html = read('index.html');
   if (production) {

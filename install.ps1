@@ -31,7 +31,11 @@ param(
 )
 
 # BEGIN WITSELF COMPONENT VERIFIER
-# This sourceable verifier is dark. It never discovers roots or fetches a verifier.
+# This sourceable verifier is dark. It holds one built-in root and never fetches a verifier.
+function Get-WSProductionRootSpki {
+    return 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA3UnATMcnS8nZyMbzkf0Cn7RDiRP4ai0uCE1Q/WzWrVtB6hMudhC81NKspq5z1jBiqUUemLZRr3SPBxTY4dZO5o33oRNFfa6TxgL3iQpJZxloROplq+S5oQnW+Hc+hE5mPm4KkysmRl52ZISZV0T7gY5N2Uz/4tFIhJL1f+V6mlmUAf9S/wbonzGqjzCRcpdAs9Qn0wFA6fEnDT72DOAqc9l6okcVx0F7bZIrbPg32e9RAccyIWKEqZJZDx6KA1rCLy4DTg2CkgPhP8IimrdAVUnLvBaQdOmNs90kyOSCR9XkG2SI/2YKvwnT9kCSLGBFZ7xhNWUMDJk+EJoiK07zYv3ZumAhNqkmBQZ1rO+WUS37qs5bc+aoAf2RwVRlg0wSIGDmPs1Eey3u4blOCVpoclVZoqWTOj7xUywCkLeYkudkic8TG/yETgEmC2gUR4PvaA8UXC5Xkiw+Um8obJ5uYFZjcBrBL9BcYoZI2mRPdJ7YEDQq+FJ/VLqiUE/UO/NLAgMBAAE='
+}
+
 function Initialize-WSComponentVerifier {
     if ('WSB2Verifier' -as [type]) { return }
     try {
@@ -146,13 +150,22 @@ public sealed class WSB2Verifier {
         var d=Obj(o); Exact(d,"key_id","spki"); byte[] der=B64(S(d,"spki")); string id=S(d,"key_id");
         Need(Hex(id,64)&&Hash(der)==id,"invalid_key"); return new KeyValuePair<string,RSA>(id,Key(der));
     }
+    private WSB2Verifier() {}
+    private void AddRoot(byte[] der) {
+        string id=Hash(der); Need(!roots.ContainsKey(id),"invalid_key"); roots.Add(id,Key(der));
+    }
+    public static WSB2Verifier FromSpki(string spki) {
+        var verifier=new WSB2Verifier();
+        verifier.AddRoot(B64(spki));
+        return verifier;
+    }
     public WSB2Verifier(string[] pemFiles) {
         Need(pemFiles!=null && pemFiles.Length>0,"no_trust_root");
         foreach(string path in pemFiles) {
             string pem=Utf8.GetString(Read(path,16384,"document_too_large"));
             var m=Regex.Match(pem,@"\A-----BEGIN (?<label>PUBLIC KEY|TEST-ONLY PUBLIC KEY)-----\s*(?<der>[A-Za-z0-9+/=\r\n]+)\s*-----END \k<label>-----\s*\z");
             Need(m.Success,"invalid_key"); byte[] der=B64(Regex.Replace(m.Groups["der"].Value,@"\s", ""));
-            string id=Hash(der); Need(!roots.ContainsKey(id),"invalid_key"); roots.Add(id,Key(der));
+            AddRoot(der);
         }
     }
     static void VerifySig(RSA key,byte[] doc,byte[] sig) { Need(key.VerifyData(doc,sig,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1),"signature_invalid"); }
@@ -312,10 +325,14 @@ function Get-WSComponentRefusal {
 
 function Get-WSVerifiedComponentSet {
     param([string]$Directory, [string]$RootPEM, [string]$ExpectedTag)
-    if ([string]::IsNullOrWhiteSpace($RootPEM)) { throw 'no_trust_root' }
+    if (-not [string]::IsNullOrEmpty($RootPEM) -and [string]::IsNullOrWhiteSpace($RootPEM)) { throw 'no_trust_root' }
     Initialize-WSComponentVerifier
     try {
-        $verifier = New-Object WSB2Verifier -ArgumentList (,[string[]]@($RootPEM))
+        if ([string]::IsNullOrEmpty($RootPEM)) {
+            $verifier = [WSB2Verifier]::FromSpki((Get-WSProductionRootSpki))
+        } else {
+            $verifier = New-Object WSB2Verifier -ArgumentList (,[string[]]@($RootPEM))
+        }
         $now = [DateTime]::UtcNow
         $trusted = $env:WS_UNTRUSTED_CLOCK -ne '1'
         $rotations = @(Get-ChildItem -LiteralPath $Directory -Filter 'root-rotation-*.json' | Where-Object { $_.Name -notlike '*.sig.json' })

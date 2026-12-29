@@ -66,3 +66,22 @@ test('production rejects missing discovery, pricing drift, and invalid assets', 
   files.set('index.html', Buffer.from(files.get('index.html').toString().replace('{"@context":"https://schema.org"}', '{bad json')));
   assert.throws(() => check(files), SyntaxError);
 });
+
+for (const production of [false, true]) {
+  test(`${production ? 'production' : 'preview'} rejects public signed-set pointers`, () => {
+    check(fixture(production), production);
+    for (const [name, pointer] of [
+      ['index.html', 'WitSelf-SeT-'],
+      ['index.html', 'ComPonent-SeT'],
+      ['index.html', 'Ws_ComPonent_SeT_Dir'],
+      ['index.html', 'WitSelf LOCAL Install'],
+      ['product.md', 'ComPonent-SeT'],
+      ['llms.txt', 'Ws_ComPonent_SeT_Dir'],
+      ['app.js', 'WitSelf-SeT-'],
+    ]) {
+      const files = fixture(production);
+      files.set(name, Buffer.concat([files.get(name), Buffer.from(pointer)]));
+      assert.throws(() => check(files, production), {message: `Public signed-set pointer in ${name}`});
+    }
+  });
+}

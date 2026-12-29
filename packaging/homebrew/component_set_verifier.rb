@@ -1,7 +1,8 @@
-  # This helper is dark: current release products never render or call it.
-  # Metadata acceptance is not extraction, activation, or durable installed state.
+  # Current products neither render nor call this helper.
+  # It uses the built-in root unless the formula names a root file.
   class ComponentSetVerifier
     class Refusal < StandardError; end
+    PRODUCTION_ROOT_SPKI = 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA3UnATMcnS8nZyMbzkf0Cn7RDiRP4ai0uCE1Q/WzWrVtB6hMudhC81NKspq5z1jBiqUUemLZRr3SPBxTY4dZO5o33oRNFfa6TxgL3iQpJZxloROplq+S5oQnW+Hc+hE5mPm4KkysmRl52ZISZV0T7gY5N2Uz/4tFIhJL1f+V6mlmUAf9S/wbonzGqjzCRcpdAs9Qn0wFA6fEnDT72DOAqc9l6okcVx0F7bZIrbPg32e9RAccyIWKEqZJZDx6KA1rCLy4DTg2CkgPhP8IimrdAVUnLvBaQdOmNs90kyOSCR9XkG2SI/2YKvwnT9kCSLGBFZ7xhNWUMDJk+EJoiK07zYv3ZumAhNqkmBQZ1rO+WUS37qs5bc+aoAf2RwVRlg0wSIGDmPs1Eey3u4blOCVpoclVZoqWTOj7xUywCkLeYkudkic8TG/yETgEmC2gUR4PvaA8UXC5Xkiw+Um8obJ5uYFZjcBrBL9BcYoZI2mRPdJ7YEDQq+FJ/VLqiUE/UO/NLAgMBAAE='.freeze
     JSONNumber = Struct.new(:text)
     UINT64 = (1 << 64) - 1
     DIGEST = /\A[0-9a-f]{64}\z/
@@ -480,11 +481,16 @@
 
   private
 
-  # An opting-in future formula supplies its reviewed root explicitly. Current
-  # products expose no root, no invocation and no production local-cell variant.
-  def verify_component_set!(dir, root_pem)
-    raise ComponentSetVerifier::Refusal, "no_trust_root" if root_pem.nil? || root_pem.empty?
-    verifier = ComponentSetVerifier.new([ComponentSetVerifier.read_bounded(root_pem, 16_384, "document_too_large")], trusted_clock: ENV["WS_UNTRUSTED_CLOCK"] != "1")
+  # Use the built-in root when the formula omits the root file.
+  # Current products render and call neither this helper nor its verifier.
+  def verify_component_set!(dir, root_pem = nil)
+    pem = if root_pem.nil?
+      "-----BEGIN PUBLIC KEY-----\n#{ComponentSetVerifier::PRODUCTION_ROOT_SPKI}\n-----END PUBLIC KEY-----\n"
+    else
+      raise ComponentSetVerifier::Refusal, "no_trust_root" if root_pem.empty?
+      ComponentSetVerifier.read_bounded(root_pem, 16_384, "document_too_large")
+    end
+    verifier = ComponentSetVerifier.new([pem], trusted_clock: ENV["WS_UNTRUSTED_CLOCK"] != "1")
     rotations = Dir.glob(File.join(dir, "root-rotation-*.json")).reject { |path| path.end_with?(".sig.json") }
     raise ComponentSetVerifier::Refusal, "sequence_invalid" if rotations.length > 32
     numbered_rotations = rotations.sort_by do |path|

@@ -42,14 +42,44 @@ unless failures.empty?
   warn failures.join("\n")
   exit 1
 end
-# The entry point itself is private and has no production/ambient-root fallback.
+# The entry point is private. Without a named file it uses the built-in root.
 instance = Witself.new
 raise "helper_not_private" unless instance.private_methods.include?(:verify_component_set!)
-begin
-  instance.send(:verify_component_set!, base, nil)
-  raise "missing_root_accepted"
+verifier_class = Witself::ComponentSetVerifier
+production_spki = verifier_class::PRODUCTION_ROOT_SPKI
+production_pem = File.read(File.join(base, "..", "production_root.txt"))
+root_der = production_pem.lines.reject { |line| line.start_with?("-----") }.join.gsub(/\s/, "").unpack1("m0")
+raise "builtin_root_digest" unless OpenSSL::Digest::SHA256.digest(production_spki.unpack1("m0")) == OpenSSL::Digest::SHA256.digest(root_der)
+
+root_result = lambda do |dir, *args|
+  instance.send(:verify_component_set!, dir, *args)
+  "accepted"
 rescue Witself::ComponentSetVerifier::Refusal => e
-  raise "missing_root_reason" unless e.message == "no_trust_root"
+  e.message
+end
+Dir.mktmpdir("witself-bootstrap-root-") do |dir|
+  %w[.json .json.sig.json].each do |extension|
+    File.binwrite(File.join(dir, "delegation#{extension}"),
+                  File.binread(File.join(base, "vectors", "setup-delegation#{extension}")))
+  end
+  raise "builtin_root_reason" unless root_result.call(dir) == "unknown_key"
+  raise "empty_root_reason" unless root_result.call(dir, "") == "no_trust_root"
+
+  fixture_pem = File.read(File.join(base, "keys", "TEST-ONLY-root-a.public.pem"))
+  fixture_spki = fixture_pem.lines.reject { |line| line.start_with?("-----") }.join.gsub(/\s/, "")
+  wrong_root = File.join(base, "keys", "TEST-ONLY-root-b.public.pem")
+  prior_clock = ENV["WS_UNTRUSTED_CLOCK"]
+  verifier_class.send(:remove_const, :PRODUCTION_ROOT_SPKI)
+  verifier_class.const_set(:PRODUCTION_ROOT_SPKI, fixture_spki.freeze)
+  begin
+    ENV["WS_UNTRUSTED_CLOCK"] = "1"
+    raise "substituted_builtin_root_reason" unless root_result.call(dir) == "unknown_clock"
+    raise "override_replaces_builtin_root_reason" unless root_result.call(dir, wrong_root) == "unknown_key"
+  ensure
+    prior_clock.nil? ? ENV.delete("WS_UNTRUSTED_CLOCK") : ENV["WS_UNTRUSTED_CLOCK"] = prior_clock
+    verifier_class.send(:remove_const, :PRODUCTION_ROOT_SPKI)
+    verifier_class.const_set(:PRODUCTION_ROOT_SPKI, production_spki)
+  end
 end
 Dir.mktmpdir("witself-bootstrap-") do |dir|
   root = File.join(base, "keys", "TEST-ONLY-root-a.public.pem")
