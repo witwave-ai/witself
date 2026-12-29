@@ -6841,9 +6841,10 @@ tree; the witness's access list is not re-checked at removal.
 ### `witself local install`
 
 Prepare a stopped cell on Linux amd64 and save its sign-in under a new local
-account name. **A released program has no production trust root** and refuses
-installation with `set_refused` and `set_reason` of `no_trust_root` after the
-initial checks. There is no flag to supply a trust root.
+account name. The program accepts only a component set whose signatures lead to
+the production trust root compiled into it, and refuses any other set with
+`set_refused`. **No such set is published yet.** A build without a root refuses
+with `set_reason` of `no_trust_root`. There is no flag to supply a trust root.
 
 | Flag | Description |
 |---|---|

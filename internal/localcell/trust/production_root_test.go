@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"go/ast"
 	"go/parser"
@@ -19,6 +20,10 @@ import (
 )
 
 const embeddedRootLabel = "PUBLIC KEY"
+
+// productionRootKeyID is the SHA-256 of the production root's public key, as the
+// owner recorded it when the key was made. The owner compares it by eye.
+const productionRootKeyID = "1d208e3ccc1c25118e645abfc59b622b87e85b095171f70e5a04f85f70ca6a22"
 
 func embeddedRootPEM(label string, der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: label, Bytes: der})
@@ -79,21 +84,34 @@ func embeddedRootAccepted(t *testing.T, purpose rootPurpose, raw, der []byte) []
 	return roots
 }
 
-// This is the pin that the later root addition must change on purpose.
-func TestEmbeddedProductionRootEmpty(t *testing.T) {
+// This pins the one production root. Another key needs a deliberate change here.
+func TestEmbeddedProductionRoot(t *testing.T) {
 	const input, source, symbol = "production_root.txt", "production_root.go", "embeddedProductionRoot"
 	info, err := os.Lstat(input)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
-		t.Fatal("the production root input is not a regular file of zero bytes")
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatal("the production root input is not a regular file")
 	}
-	if len(embeddedProductionRoot) != 0 {
-		t.Fatal("the embedded production root is not empty")
+	raw, err := os.ReadFile(input)
+	if err != nil || string(raw) != embeddedProductionRoot {
+		t.Fatal("the embedded production root is not the checked-in file")
 	}
-	if roots, err := CheckedProductionRoots(); roots != nil || err != nil {
-		t.Fatal("zero bytes did not give nil roots and no error")
+	// The digest is taken from the decoded key here, not from the parser.
+	block, rest := pem.Decode(raw)
+	if block == nil || block.Type != embeddedRootLabel || len(rest) != 0 {
+		t.Fatal("the production root input is not exactly one public key block")
 	}
-	if ProductionRoots() != nil {
-		t.Fatal("the production roots are not nil")
+	if digest := sha256.Sum256(block.Bytes); hex.EncodeToString(digest[:]) != productionRootKeyID {
+		t.Fatal("the production root is not the key that the owner recorded")
+	}
+	roots := embeddedRootAccepted(t, rootPurposeProduction, raw, block.Bytes)
+	if roots[0].KeyID != productionRootKeyID {
+		t.Fatal("the parser gives the production root another key ID")
+	}
+	if got, err := CheckedProductionRoots(); err != nil || !slices.Equal(got, roots) {
+		t.Fatal("the checked provider does not return exactly the production root")
+	}
+	if !slices.Equal(ProductionRoots(), roots) {
+		t.Fatal("the command line provider does not return exactly the production root")
 	}
 
 	// The bytes above do not show which file supplied them. Pin the exact

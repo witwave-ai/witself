@@ -173,7 +173,7 @@ func TestLocalInstallReleased(t *testing.T) {
 	r := liReceipt(t, code, out, stderr, 1)
 	want := localCellReceipt{Operation: "install", Outcome: "refused", Reason: "unsupported"}
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
-		want.Reason, want.SetReason, want.Message = "set_refused", "no_trust_root", liNoTrust
+		want.Reason, want.SetReason = "set_refused", "set_unreadable"
 	}
 	liExpect(t, r, want)
 	if !maps.Equal(before, lcaTree(t, f.parent)) {

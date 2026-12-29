@@ -193,8 +193,18 @@ func TestNative(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())
 	t.Setenv("CGO_ENABLED", "0")
+	root, _, err := newKey()
+	must(t, err)
+	rootPath := filepath.Join(bin, rootFile)
+	must(t, write(rootPath, keyPEM(t, root)))
+	// The owner's program accepts only its build's production root. This test
+	// holds no such private key, so its build gets the test's root instead.
+	overlay := filepath.Join(bin, "overlay.json")
+	must(t, write(overlay, encode(t, map[string]map[string]string{"Replace": {
+		filepath.Join(repoDir, "internal", "localcell", "trust", "production_root.txt"): rootPath,
+	}})))
 	for _, name := range []string{command, builder, ceremony} {
-		nativeRun(t, repoDir, "go", "build", "-o", filepath.Join(bin, name), "./tools/"+name)
+		nativeRun(t, repoDir, "go", "build", "-overlay", overlay, "-o", filepath.Join(bin, name), "./tools/"+name)
 	}
 	nativeAssets(t, repoDir, bin, archive, commit)
 	exe, err := os.Executable()
@@ -204,12 +214,9 @@ func TestNative(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	must(t, write(filepath.Join(bin, "commit"), []byte(commit)))
-	root, _, err := newKey()
-	must(t, err)
 	signer, pub, err := newKey()
 	must(t, err)
-	rootPath, keyPath, dPath := filepath.Join(bin, rootFile), filepath.Join(bin, releaseFile), filepath.Join(bin, delegationFile)
-	must(t, write(rootPath, keyPEM(t, root)))
+	keyPath, dPath := filepath.Join(bin, releaseFile), filepath.Join(bin, delegationFile)
 	must(t, write(keyPath, keyPEM(t, signer)))
 	now := time.Now().UTC()
 	d := trust.Delegation{FormatVersion: 1, Critical: []string{}, Kind: "delegation", RootSequence: 1, DelegationSequence: 2,
@@ -229,7 +236,12 @@ func TestNative(t *testing.T) {
 		t.Log(action, strings.Fields(last)[0], testTag)
 		return out
 	}
-	invoke("prepare", "--commit", commit, "--clone", repoDir, "--root", rootPath, "--release-key", keyPath, "--delegation", dPath)
+	prepared := invoke("prepare", "--commit", commit, "--clone", repoDir, "--root", rootPath, "--release-key", keyPath, "--delegation", dPath)
+	// A build without a root would accept the same file on the owner's word.
+	if !strings.Contains(prepared, "root key ID: "+rootPub.KeyID+"\nThis key is a production root of this build.\n") ||
+		strings.Contains(prepared, "This build holds no production root.") {
+		t.Fatal("the owner's program did not match the root of its build")
+	}
 	invoke("rehearse")
 	work := filepath.Join(bin, testTag)
 	install := func(dir string) string {

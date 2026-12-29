@@ -38,7 +38,7 @@ func TestLocalInstallPhysicalLimit(t *testing.T) {
 	liMust(t, os.Symlink(target, alias))
 	before := lcaTree(t, parent)
 	for _, tc := range []struct{ name, reason, detail, message string }{
-		{"é", "set_refused", "no_trust_root", liNoTrust},
+		{"é", "set_refused", "set_unreadable", ""},
 		{"éx", "request_invalid", "", "The installation path is too long: it can have at most 86 bytes after links are resolved."},
 		{"$x", "request_invalid", "", ""},
 	} {
