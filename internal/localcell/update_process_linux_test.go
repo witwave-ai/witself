@@ -216,7 +216,7 @@ func TestUpdateProcessVerified(t *testing.T) {
 	if !effect.Clean {
 		t.Fatal("candidate inherited a private pipe or an update lock descriptor")
 	}
-	for _, name := range []string{"intent", "binding", "permission"} {
+	for _, name := range []string{"intent", "bound", "permission"} {
 		raw, err := os.ReadFile(f.store.cell.path("journal", "updates", f.intent.Scope.Operation, "permits", f.intent.Attempt, name+".json"))
 		updateHoldCheck(t, err)
 		if bytes.Contains(raw, []byte(updateProcessTestArg)) || bytes.Contains(raw, []byte(updateProcessTestSecret)) || bytes.Contains(raw, []byte(f.store.cell.cfg.Root)) {

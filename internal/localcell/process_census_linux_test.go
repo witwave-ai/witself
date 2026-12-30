@@ -164,7 +164,14 @@ func TestProcessSurveyUpdatePass(t *testing.T) {
 		want  censusResult
 		lists int
 	}{
-		{"empty_pass_once", func(*censusFake) {}, censusResult{Answer: censusEmpty}, 1},
+		{"empty_every_pass", func(*censusFake) {}, censusResult{Answer: censusEmpty}, processCensusPasses},
+		{"seen_only_in_the_last_pass", func(f *censusFake) {
+			f.before = func(path string, lists int) {
+				if path == "list" && lists == processCensusPasses {
+					f.processesByID[200] = censusFakeOwn(operation, "/bin/other", "/bin/other")
+				}
+			}
+		}, censusResult{Answer: censusFound, PID: 200, Identity: "s", Fact: censusFactFolder}, processCensusPasses},
 		{"operation_root", func(f *censusFake) {
 			f.processesByID[200] = censusFakeOwn(operation+"-other/data", "/bin/other", "/bin/other")
 		}, censusResult{Answer: censusEmpty}, -1},

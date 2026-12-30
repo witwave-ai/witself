@@ -297,7 +297,7 @@ func TestUpdateExitSweep(t *testing.T) {
 			case "permission":
 				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, "permission.json"), []byte("{}"), 0o600))
 			case "binding":
-				updateHoldCheck(t, os.Remove(filepath.Join(dir, "binding.json")))
+				updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePermitFiles[1])))
 			}
 			original := readUpdateExitFixtureRecords(t, dir)
 			switch row.census {

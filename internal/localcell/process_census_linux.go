@@ -117,10 +117,12 @@ func (s *processSurvey) runWithHold(ctx context.Context, checkHold func(context.
 	return result, err
 }
 
-// runUpdatePass checks the operation's private root once after the permit
-// observations. Only this coordinator may be excluded, even if another
-// process that names the operation is its parent or child.
-func (s *processSurvey) runUpdatePass(ctx context.Context) (censusResult, error) {
+// runUpdatePass checks the operation's private root after the permit
+// observations, with as many complete passes as the source's own census: one
+// list can miss a program that another one starts while it is read. Only this
+// coordinator may be excluded, even if another process that names the operation
+// is its parent or child.
+func (s *processSurvey) runUpdatePass(ctx context.Context) (result censusResult, err error) {
 	if reason := s.blind(); reason != "" {
 		return censusResult{Answer: censusUnknown, Reason: reason}, nil
 	}
@@ -129,7 +131,12 @@ func (s *processSurvey) runUpdatePass(ctx context.Context) (censusResult, error)
 		return censusResult{Answer: censusUnknown, PID: s.self, Reason: censusReasonProcess}, nil
 	}
 	s.family = map[int]string{s.self: identity}
-	return s.pass(ctx)
+	for range processCensusPasses {
+		if result, err = s.pass(ctx); err != nil || result.Answer != censusEmpty {
+			break
+		}
+	}
+	return result, err
 }
 
 // blind names the reason why /proc cannot show every process of this user. A
