@@ -234,12 +234,11 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 		}
 	}
 	healthy, err := s.repeat(ctx, d, o)
-	if !healthy || err != nil {
-		// A matched fault is final. An earlier busy status must not replace it.
-		return s.result.Faulted, err
+	if healthy {
+		return true, err
 	}
-	s.result.MayHaveChanged, err = recordRegistration(ctx, d, s.adapter, s.launchWait, func() error { return s.unchanged(d) })
-	return true, err
+	// A matched fault is final. An earlier busy status must not replace it.
+	return s.result.Faulted, err
 }
 
 // unchanged runs under the owner lock: the installation and its descriptor
@@ -459,6 +458,10 @@ func checkObservation(o localcell.ServiceObservation) error {
 	return nil
 }
 
+type systemdEnablementRepairer interface {
+	RepairEnablement(context.Context, localcell.ServiceDescriptor) (bool, error)
+}
+
 func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescriptor, o localcell.ServiceObservation) (bool, error) {
 	if !o.Registered || d.DesiredState != "running" || d.Faulted {
 		return false, nil
@@ -467,7 +470,24 @@ func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescripto
 	if err != nil || kind != bindingRecord {
 		return false, ServiceConflict
 	}
-	return s.confirm(ctx, d, binding.Generation)
+	healthy, err := s.confirm(ctx, d, binding.Generation)
+	if err != nil || !healthy {
+		return healthy, err
+	}
+	s.result.MayHaveChanged, err = recordRegistration(ctx, d, s.adapter, s.launchWait, func() error { return s.unchanged(d) })
+	if err != nil {
+		return true, err
+	}
+	if repairer, ok := s.adapter.(systemdEnablementRepairer); ok {
+		for {
+			changed, err := repairer.RepairEnablement(ctx, d)
+			s.result.MayHaveChanged = s.result.MayHaveChanged || changed
+			if changed || err != localcell.ErrLocked || !s.launchWait(ctx) {
+				return true, err
+			}
+		}
+	}
+	return true, nil
 }
 
 // confirm brackets the authenticated observation with live manager and socket

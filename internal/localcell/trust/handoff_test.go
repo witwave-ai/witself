@@ -285,33 +285,65 @@ func TestHandoffRefusesAmbiguousIntents(t *testing.T) {
 }
 
 func TestHandoffRechecksOwnershipAndRetirementIdentity(t *testing.T) {
-	for _, kind := range []string{"ownership", "identity"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		edit func([]byte) []byte
+		want error
+	}{
+		{"ownership", nil, ReasonOwnershipOverlap},
+		{"same_size_changed_bytes", func(data []byte) []byte { data[0] ^= 1; return data }, ReasonPayloadIdentity},
+		{"different_size", func(data []byte) []byte { return append(data, 0) }, ReasonPayloadIdentity},
+		{"same_bytes_and_mode_new_file", func(data []byte) []byte { return data }, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			root, first, next := handoffSupersededFixture(t)
-			want := ReasonOwnershipOverlap
-			if kind == "ownership" {
-				receipt := ChannelReceipt{Channel: "shell", OwnedPaths: []string{filepath.Join(root, "payload", first.Name)}, InstallingIdentity: strconv.Itoa(os.Getuid()), DeclaredAt: first.StagedAt, Revision: 1}
+			generation := filepath.Join(root, "payload", first.Name)
+			host := filepath.Join(generation, filepath.FromSlash(first.Host))
+			if test.edit == nil {
+				receipt := ChannelReceipt{Channel: "shell", OwnedPaths: []string{generation}, InstallingIdentity: strconv.Itoa(os.Getuid()), DeclaredAt: first.StagedAt, Revision: 1}
 				if WriteChannelReceipt(t.Context(), root, receipt) != nil {
 					t.Fatal("fixture ownership revision")
 				}
-				if p, _, err := Activate(t.Context(), root, next.Name, Clock{Now: next.StagedAt, Trusted: true}); err != want || p.Host != "" {
+				if p, _, err := Activate(t.Context(), root, next.Name, Clock{Now: next.StagedAt, Trusted: true}); err != test.want || p.Host != "" {
 					t.Fatal("activation ignored changed package ownership")
 				}
 			} else {
-				want = ReasonPayloadIdentity
-				host := filepath.Join(root, "payload", first.Name, filepath.FromSlash(first.Host))
-				replacement := host + ".replacement"
-				if os.WriteFile(replacement, []byte("data"), 0755) != nil || os.Rename(replacement, host) != nil {
-					t.Fatal("fixture host identity swap")
+				data, err := os.ReadFile(host)
+				if err != nil || len(data) == 0 {
+					t.Fatal("fixture original host bytes unavailable")
+				}
+				before, err := os.Stat(host)
+				if err != nil {
+					t.Fatal("fixture original host mode unavailable")
+				}
+				replacement := filepath.Join(root, "replacement")
+				mode := before.Mode().Perm()
+				if os.WriteFile(replacement, test.edit(data), mode) != nil || os.Chmod(replacement, mode) != nil || os.Rename(replacement, host) != nil {
+					t.Fatal("fixture host replacement failed")
+				}
+				if after, err := os.Stat(host); err != nil || os.SameFile(before, after) || before.Mode() != after.Mode() {
+					t.Fatal("fixture host must be a new file with the original mode")
 				}
 			}
 			called := false
 			err := fixtureRetire(t.Context(), root, first.Name, func(context.Context, string) (bool, error) { called = true; return false, nil })
-			if err != want || called {
-				t.Fatal("retirement failed to fence ownership or original executable identity before process observation")
+			if err != test.want {
+				t.Fatalf("retirement returned %v, want %v", err, test.want)
 			}
-			if _, err := os.Lstat(filepath.Join(root, "payload", first.Name)); err != nil {
-				t.Fatal("refused retirement removed generation")
+			if called != (test.want == nil) {
+				t.Fatalf("retirement process observation called = %t", called)
+			}
+			wantState := "superseded"
+			if test.want == nil {
+				wantState = "retired"
+				if _, err := os.Lstat(generation); !os.IsNotExist(err) {
+					t.Fatal("successful retirement left the generation on disk")
+				}
+			} else if _, err := os.Lstat(host); err != nil {
+				t.Fatal("refused retirement removed the host")
+			}
+			if j, err := loadHandoff(root); err != nil || j.Generations[first.Name].State != wantState {
+				t.Fatalf("retirement did not leave the generation in state %s", wantState)
 			}
 		})
 	}

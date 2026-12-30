@@ -248,6 +248,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_launchd.go:(*launchdAgentAdapter).Apply":             "cleanupPartial maintenanceFenceAllows ownedPlist ownedPlist serviceAdapterAdmission",
 	"service_launchd.go:(*launchdAgentAdapter).Remove":            "exitServiceHostForRemoval maintenanceFenceAllows ownedPlist serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
 	"service_launchd.go:(*launchdAgentAdapter).ownedPlist":        "openPlainReader",
+
+	"service_systemd_adapter.go:(*systemdUserAdapter).repairEnablement": "ownedUnit",
 	// The removal drain's lease waits end with the remover's own context (LC-LEASE-2E2-F1, N9).
 	"service_windows_task.go:(*windowsLogonTaskAdapter).Remove": "exitServiceHostForRemoval",
 	"lifecycle.go:(*Cell).Remove":                               "exitServiceHostForRemoval",

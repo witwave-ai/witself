@@ -678,13 +678,14 @@ service_systemd.go
 	import context path/filepath strconv strings unicode
 service_systemd_adapter.go
 	import bytes context encoding/json errors fmt io os path/filepath reflect strings time
-	(*systemdUserAdapter).Apply (*os.File).Write (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2 syncDirectory
-	(*systemdUserAdapter).Remove os.Remove syncDirectory
+	(*systemdUserAdapter).Apply (*os.File).Write (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2
+	(*systemdUserAdapter).Remove os.Remove
 	(*systemdUserAdapter).capabilityForRoot (*systemdUserAdapter).inspectDirectories
 	(*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).removeCreatedUnit
 	(*systemdUserAdapter).inspectDirectories os.Mkdir
 	(*systemdUserAdapter).ownedUnit (*systemdUserAdapter).inspectDirectories openPlainReader
-	(*systemdUserAdapter).removeCreatedUnit os.Remove syncDirectory
+	(*systemdUserAdapter).removeCreatedUnit os.Remove
+	(*systemdUserAdapter).sync syncDirectory
 	systemdUserDirectories path/filepath.EvalSymlinks
 service_systemd_errors.go
 	import errors fmt os os/exec regexp strings unicode unicode/utf8

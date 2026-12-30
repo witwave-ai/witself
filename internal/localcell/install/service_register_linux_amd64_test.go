@@ -360,6 +360,142 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 	}
 }
 
+type testEnablementManager struct {
+	retryManager
+	repair func(context.Context, localcell.ServiceDescriptor) (bool, error)
+}
+
+func (m testEnablementManager) RepairEnablement(ctx context.Context, d localcell.ServiceDescriptor) (bool, error) {
+	return m.repair(ctx, d)
+}
+
+func TestServiceRegisterEnablement(t *testing.T) {
+	for _, row := range []struct {
+		name           string
+		publish, retry bool
+		changed        bool
+		repairErr      error
+		wantErr        error
+	}{
+		{name: "existing"},
+		{name: "repaired", changed: true},
+		{name: "published", publish: true},
+		{name: "wait", retry: true, changed: true},
+		{name: "failed", changed: true, repairErr: localcell.ErrServiceRegistrationFailed, wantErr: ServiceRegistrationFailed},
+		{name: "refused", repairErr: localcell.ErrServiceOwnershipConflict, wantErr: ServiceConflict},
+		{name: "start", wantErr: ServiceBusy},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := t.Context()
+			r, _ := serviceFixture(t)
+			home := removeLogin(t, r.Root)
+			payload := removeStage(t, r.Root)
+			c := serviceDefaults()
+			removeMust(t, c.prepare(ctx, r.Root, r.InstallationID))
+			cell, err := localcell.New(localcell.Config{Root: r.Root})
+			removeMust(t, err)
+			removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
+			d := serviceDescriptor(t, r.Root)
+			removeHeld(t, r.Root, ".service-host.lock")
+
+			register := row.name != "start"
+			m := testEnablementManager{retryManager: retryManager{dir: filepath.Join(home, "config", "systemd", "user")}}
+			paths := plannedPaths(m, d)
+			if !row.publish {
+				removeWrite(t, r.Root, registrationRecord, []byte(paths.encode()))
+			}
+			var observations, repairs, pauses int
+			var owner *lockfile.Guard
+			m.inspect = func(got localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+				if !reflect.DeepEqual(got, d) || repairs != 0 {
+					t.Fatal("unexpected ownership observation")
+				}
+				return localcell.ServiceObservation{Available: true, Registered: true, Owned: true}, nil
+			}
+			m.plan = func(localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+				t.Fatal("healthy register planned a new launch")
+				return localcell.ServicePlan{}, nil
+			}
+			m.apply = func(localcell.ServicePlan) error {
+				t.Fatal("healthy register applied a new launch")
+				return nil
+			}
+			m.repair = func(callCtx context.Context, got localcell.ServiceDescriptor) (bool, error) {
+				if callCtx != ctx || !reflect.DeepEqual(got, d) || observations != 1 {
+					t.Fatal("repaired enablement without the confirmed host and descriptor")
+				}
+				if record, err := readRegistration(r.Root, r.InstallationID); err != nil || record != paths {
+					t.Fatal("repaired enablement before publishing the registration paths")
+				}
+				serviceGuard(t, r.Root, ".service-host.lock", true)
+				repairs++
+				if row.retry && repairs == 1 {
+					// Model an owner arriving between publication and adapter admission.
+					var err error
+					owner, err = lockfile.AcquireExisting(callCtx, r.Root, ".owner.lock")
+					removeMust(t, err)
+					t.Cleanup(func() { removeMust(t, owner.Close()) })
+					return false, localcell.ErrLocked
+				}
+				serviceGuard(t, r.Root, ".owner.lock", false)
+				return row.changed, row.repairErr
+			}
+			c.manager = func() localcell.ServiceAdapter {
+				if !register {
+					t.Fatal("foreground start consulted the service manager")
+				}
+				return m
+			}
+			c.prepare = func(context.Context, string, string) error {
+				if register {
+					t.Fatal("healthy register prepared a new launch")
+				}
+				return trust.ReasonInstallationBusy
+			}
+			c.mainPID = func(context.Context, string) int { return 42 }
+			c.peer = c.mainPID
+			c.control = func(_ *localcell.Cell, _ context.Context, action string) (localcell.ServiceStatus, error) {
+				if action != "observe" {
+					t.Fatal("changed the running host while confirming enablement")
+				}
+				observations++
+				return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: payload.Generation}, nil
+			}
+			const endpoint = "http://127.0.0.1:29991"
+			c.status = func(context.Context, string) (StatusResult, error) {
+				return StatusResult{InstallationID: r.InstallationID, Ready: true, State: "running", Endpoint: endpoint}, nil
+			}
+			c.pause = func(wait context.Context, delay time.Duration) {
+				if !row.retry || wait != ctx || delay != launchWaitTick || repairs != 1 || pauses != 0 {
+					t.Fatal("unexpected pause while repairing enablement")
+				}
+				serviceGuard(t, r.Root, ".owner.lock", true)
+				removeMust(t, owner.Close())
+				pauses++
+			}
+
+			got, err := c.run(ctx, r.Root, register)
+			want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: row.changed || row.publish, DescriptorKind: ServiceDescriptorCut}
+			if row.wantErr == nil {
+				want.AlreadyHealthy, want.Endpoint = true, endpoint
+			}
+			if err != row.wantErr || got != want {
+				t.Fatalf("registration result = %+v, %v, want %+v, %v", got, err, want, row.wantErr)
+			}
+			wantObservations, wantPauses := 1, 0
+			if !register {
+				wantObservations = 0
+			}
+			if row.retry {
+				wantPauses = 1
+			}
+			if observations != wantObservations || repairs != wantObservations+wantPauses || pauses != wantPauses {
+				t.Fatalf("got %d observations, %d repairs and %d pauses", observations, repairs, pauses)
+			}
+		})
+	}
+}
+
 func TestServiceRegister(t *testing.T) {
 	t.Run("unavailable-session", func(t *testing.T) {
 		r, _ := serviceFixture(t)

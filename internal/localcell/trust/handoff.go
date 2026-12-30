@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -637,14 +638,20 @@ func retireGeneration(ctx context.Context, s *writerSession, generation string, 
 	if err = installationEntryReferences(s, generation); err != nil {
 		return err
 	}
-	if r.Receipt == nil {
+	receipt := r.Receipt
+	if receipt == nil {
 		return ReasonStateInvalid
 	}
-	payload := ServicePayload{Generation: generation, Host: filepath.Join(root, "payload", generation, filepath.FromSlash(g.Host)), Args: g.Args}
-	if err = VerifyPayloadIdentity(payload, *r.Receipt); err != nil {
-		return err
+	if receipt.Version != 1 || !validGenerationName(generation) || generation != receipt.Generation || !slices.Equal(g.Args, receipt.Args) {
+		return ReasonPayloadIdentity
 	}
-	referenced, err := probe(ctx, filepath.Join(root, "payload", generation, filepath.FromSlash(g.Host)))
+	host := filepath.Join(path, filepath.FromSlash(g.Host))
+	identity, err := readHostIdentity(host)
+	// A restart or restore can change the stored device and inode numbers.
+	if err != nil || !recordedHost(receipt, host, identity) {
+		return ReasonPayloadIdentity
+	}
+	referenced, err := probe(ctx, host)
 	if err != nil {
 		return err
 	}
