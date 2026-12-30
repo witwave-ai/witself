@@ -121,7 +121,7 @@ func TestServiceRetryTarget(t *testing.T) {
 				removeManifest(t, b, id)
 				removeWrite(t, b, ".owner.lock", nil)
 				removeWrite(t, b, "run/operation.lock", nil)
-				removeMust(t, os.Mkdir(filepath.Join(b, "pg"), 0700))
+				removeWrite(t, b, "pg/PG_VERSION", []byte("16\n"))
 				removeStage(t, b)
 				status, err := Status(t.Context(), b)
 				if err != nil || status.State != "stopped" || status.InstallationID != id || id == a.InstallationID {

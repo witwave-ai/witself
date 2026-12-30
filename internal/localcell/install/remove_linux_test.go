@@ -209,6 +209,7 @@ func TestRemoveRefusals(t *testing.T) {
 		{"other_id", RemoveOtherInstallation, ""},
 		{"manifest_id", RemoveOtherInstallation, "account"},
 		{"unknown", RemoveForeignContent, ""},
+		{"nested", RemoveForeignContent, ""},
 		{"empty_pending", RemoveForeignContent, ""},
 		{"bad_pending", RemoveForeignContent, ""},
 		{"link", RemoveForeignContent, ""},
@@ -268,6 +269,8 @@ func TestRemoveRefusals(t *testing.T) {
 				removeManifest(t, root, "different")
 			case "unknown":
 				removeWrite(t, root, "unknown", nil)
+			case "nested":
+				removeWrite(t, root, "spool/cell/"+removeMarker, []byte("{}"))
 			case "empty_pending":
 				removeWrite(t, root, ".pending-", nil)
 			case "bad_pending":
@@ -412,7 +415,7 @@ func removeDataTree(t *testing.T) RemoveRequest {
 	t.Helper()
 	r, _ := removeFixture(t)
 	removeServiceRecord(t, r.Root, "foreground")
-	for _, name := range []string{".pending-1", "pg/one", "pg/two", "spool/file", "tmp/file", "logs/file", "home/file", "journal/file"} {
+	for _, name := range []string{".pending-1", "pg/PG_VERSION", "pg/one", "pg/two", "spool/file", "tmp/file", "logs/file", "home/file", "journal/file"} {
 		removeWrite(t, r.Root, name, []byte("fixture"))
 	}
 	removeMust(t, os.Mkdir(filepath.Join(r.Root, "recovery"), 0700))
@@ -472,7 +475,7 @@ func TestRemoveComplete(t *testing.T) {
 
 func TestRemoveContinues(t *testing.T) {
 	order := []string{
-		removeDescriptor, "service", "pg", "spool", "tmp", "logs", "home", "recovery", "run", "journal",
+		removeDescriptor, "pg/PG_VERSION", "service", "pg", "spool", "tmp", "logs", "home", "recovery", "run", "journal",
 		".pending-1", "manifest.json", "payload", "trust", "channel", ".owner.lock", ".service-host.lock",
 	}
 	for count := 0; count <= len(order); count++ {
@@ -511,6 +514,24 @@ func TestRemoveContinues(t *testing.T) {
 		removeMust(t, os.Chmod(filepath.Join(r.Root, "payload/generation"), 0700))
 		removeGone(t, r, "account")
 	})
+}
+
+// Two installs that start in the same moment can leave one installation inside
+// the other. The outer removal refuses, and the inner installation goes first.
+func TestRemoveInnerInstallation(t *testing.T) {
+	r, manager := removeFixture(t)
+	inner := RemoveRequest{Root: filepath.Join(r.Root, "spool"), InstallationID: removeID[:len(removeID)-1] + "z"}
+	// The creation refuses a folder below a record, so the outer one is away.
+	record, away := filepath.Join(r.Root, removeMarker), r.Root+".record"
+	removeMust(t, os.Rename(record, away))
+	removeMust(t, trust.CreateInstallation(t.Context(), inner.Root, inner.InstallationID))
+	removeMust(t, os.Rename(away, record))
+	removeUnchanged(t.Context(), t, r, RemoveForeignContent, "")
+	if len(manager.calls) != 0 {
+		t.Fatal("the refusal asked the service manager")
+	}
+	removeGone(t, inner, "")
+	removeGone(t, r, "account")
 }
 
 func TestRemoveRegistered(t *testing.T) {
@@ -676,7 +697,7 @@ func TestRemoveBootIdentity(t *testing.T) {
 	for _, name := range []string{"server", "worker", "postgres", "postmaster", "interrupted", "registered", "mixed", "current", "pending", "held"} {
 		t.Run(name, func(t *testing.T) {
 			r, manager := removeFixture(t)
-			removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
+			removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
 			pid := removeChild(t)
 			start, _ := removeChildIdentity(t, pid)
 			defer func() {

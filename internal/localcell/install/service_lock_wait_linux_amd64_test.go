@@ -434,7 +434,7 @@ func waitFixture(t *testing.T, parent string) RemoveRequest {
 	removeManifest(t, root, removeID)
 	removeWrite(t, root, ".owner.lock", nil)
 	removeWrite(t, root, "run/operation.lock", nil)
-	removeMust(t, os.Mkdir(filepath.Join(root, "pg"), 0700))
+	removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
 	return RemoveRequest{Root: root, InstallationID: removeID}
 }
 
@@ -487,7 +487,7 @@ func TestServiceWaitIdentity(t *testing.T) {
 							switch tc.state {
 							case "stopped":
 								removeManifest(t, r.Root, id)
-								removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
+								removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
 							case "busy":
 								removeWrite(t, r.Root, ".owner.lock", nil)
 								removeHeld(t, r.Root, ".owner.lock")

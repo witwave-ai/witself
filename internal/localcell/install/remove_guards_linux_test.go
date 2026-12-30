@@ -101,6 +101,38 @@ func removeDeviceLook(t *testing.T, look func(string, uint64) uint64) {
 	}
 }
 
+// A removal that is cut off after its mark leaves an unfinished cell whose other
+// data still stands, and the next removal finishes.
+func TestRemoveCutAfterMark(t *testing.T) {
+	r, _ := removeFixture(t)
+	removeServiceRecord(t, r.Root, "foreground")
+	removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
+	removeWrite(t, r.Root, "pg/base/1", []byte("data"))
+	gone := func(name string) bool {
+		_, err := os.Lstat(filepath.Join(r.Root, name))
+		return errors.Is(err, os.ErrNotExist)
+	}
+	cut, reached := true, false
+	removeDeviceLook(t, func(path string, device uint64) uint64 {
+		if cut && path == filepath.Join(r.Root, "pg") && gone("pg/PG_VERSION") {
+			reached = true
+			return device + 1
+		}
+		return device
+	})
+	if _, err := Remove(t.Context(), r); err != RemoveFailed || !reached {
+		t.Fatalf("the removal was not cut off after its mark: %v", err)
+	}
+	if !gone(removeDescriptor) || string(fixtureBytes(t, filepath.Join(r.Root, "pg/base/1"))) != "data" {
+		t.Fatal("the cut left a service record or took other data")
+	}
+	if s, err := Status(t.Context(), r.Root); err != nil || s.State != "unfinished" {
+		t.Fatalf("state after the cut = %q, error %v", s.State, err)
+	}
+	cut = false
+	removeGone(t, r, "account")
+}
+
 func TestRemoveForeignDevice(t *testing.T) {
 	for _, name := range []string{"logs", "home/a/b/shared", "pg/base/1", "payload/generation/bin"} {
 		t.Run(name, func(t *testing.T) {

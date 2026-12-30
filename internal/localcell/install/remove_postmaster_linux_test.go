@@ -42,6 +42,7 @@ func TestRemoveStandaloneBackend(t *testing.T) {
 		for _, owner := range []string{"dead", "live", "wrong_directory", "zero", "minus_one"} {
 			t.Run(phase+"/"+owner, func(t *testing.T) {
 				r, _ := removeFixture(t)
+				removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
 				refusal := RemoveBusy
 				if phase == "unfinished" {
 					removeOpenOperation(t, r.Root, "install")
@@ -154,6 +155,7 @@ func TestRemoveCutInstall(t *testing.T) {
 			state := "unfinished"
 			if tc.name == "finished" {
 				state = "stopped"
+				removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
 			} else {
 				removeOpenOperation(t, r.Root, "install")
 			}
