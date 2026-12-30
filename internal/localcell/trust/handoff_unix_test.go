@@ -22,6 +22,23 @@ var handoffHostBuild struct {
 	err  error
 }
 
+const handoffFixtureHostSource = `package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+)
+
+func main() {
+	fmt.Println("ready")
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		os.Exit(1)
+	}
+	fmt.Println("input closed")
+}
+`
+
 func handoffFixtureHost(t *testing.T) []byte {
 	t.Helper()
 	goTool, err := exec.LookPath("go")
@@ -32,8 +49,7 @@ func handoffFixtureHost(t *testing.T) []byte {
 		dir := t.TempDir()
 		source := filepath.Join(dir, "fixture.go")
 		binary := filepath.Join(dir, "fixture-host")
-		program := "package main\nimport (\"fmt\"; \"time\")\nfunc main() { fmt.Println(\"ready\"); time.Sleep(time.Minute) }\n"
-		if err := os.WriteFile(source, []byte(program), 0600); err != nil {
+		if err := os.WriteFile(source, []byte(handoffFixtureHostSource), 0600); err != nil {
 			handoffHostBuild.err = errors.New("fixture_source_write_failed")
 			return
 		}
@@ -176,26 +192,43 @@ func testRetireRunningFixtureHostIdentity(t *testing.T, body []byte, runRecorded
 
 func startHandoffFixtureHost(t *testing.T, payload ServicePayload) *exec.Cmd {
 	t.Helper()
-	child := exec.CommandContext(t.Context(), payload.Host, payload.Args...)
+	// The cleanup releases the child through stdin after the test context ends.
+	child := exec.Command(payload.Host, payload.Args...)
+	child.Env = []string{}
+	input, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal("fixture host input pipe failed")
+	}
 	stdout, err := child.StdoutPipe()
 	if err != nil {
-		t.Fatal("fixture host pipe failed")
+		_ = input.Close()
+		t.Fatal("fixture host output pipe failed")
 	}
 	if err := child.Start(); err != nil {
+		_ = input.Close()
 		t.Fatal("fixture host start failed")
 	}
+	scanner := bufio.NewScanner(stdout)
+	readyConfirmed := false
 	t.Cleanup(func() {
-		_ = child.Process.Kill()
-		_ = child.Wait()
+		closeErr := input.Close()
+		if !readyConfirmed {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+			return
+		}
+		closed := scanner.Scan() && scanner.Text() == "input closed"
+		if waitErr := child.Wait(); closeErr != nil || !closed || waitErr != nil {
+			t.Error("fixture host did not acknowledge input closure and exit cleanly")
+		}
 	})
 	ready := make(chan bool, 1)
 	go func() {
-		scanner := bufio.NewScanner(stdout)
 		ready <- scanner.Scan() && scanner.Text() == "ready"
 	}()
 	select {
-	case ok := <-ready:
-		if !ok {
+	case readyConfirmed = <-ready:
+		if !readyConfirmed {
 			t.Fatal("fixture host did not report ready")
 		}
 	case <-time.After(2 * time.Second):
