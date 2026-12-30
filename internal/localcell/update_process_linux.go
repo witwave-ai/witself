@@ -261,7 +261,7 @@ func (p updateLaunchedProcess) verifyUpdateProofPeer(dev, ino uint64) bool {
 			endpoint.Mode&unix.S_IFMT != unix.S_IFSOCK || uint64(endpoint.Dev) != dev || endpoint.Ino != ino {
 			return
 		}
-		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
+		n, err := pollUpdateNow([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}})
 		verified = err == nil && n == 0
 	}) == nil && verified
 }

@@ -83,7 +83,7 @@ func openUpdateExitProcess(boot, current string, pid int, birth string, inspect 
 	state := updateExitUnknown
 	if err == nil && (!alive || valid) {
 		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-		n, pollErr := unix.Poll(fds, 0)
+		n, pollErr := pollUpdateNow(fds)
 		switch {
 		case alive && seen != birth, pollErr == nil && fds[0].Revents&unix.POLLIN != 0:
 			state = updateExitDeparted

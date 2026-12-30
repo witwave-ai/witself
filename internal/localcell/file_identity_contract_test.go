@@ -506,7 +506,7 @@ func TestFileIdentitySourceContract(t *testing.T) {
 			`strings.Contains(string(info), "\nPid:\t"+pid+"\n")`,
 			"processIdentity(p.PID)", "identity != p.Identity", `unix.Stat("/proc/"+pid+"/fd/3", &endpoint)`,
 			"endpoint.Mode&unix.S_IFMT != unix.S_IFSOCK", "uint64(endpoint.Dev) != dev", "endpoint.Ino != ino",
-			"unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)",
+			"pollUpdateNow([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}})",
 		} {
 			position := strings.Index(body, check)
 			if strings.Count(body, check) != 1 || position <= previous {

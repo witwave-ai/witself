@@ -1008,7 +1008,7 @@ func checkUpdateSwitchHandleReferences(report func(string, ...any), fset *token.
 		if selector, ok := node.(*ast.SelectorExpr); ok {
 			if namespace, ok := selector.X.(*ast.Ident); ok {
 				name := selector.Sel.Name
-				if namespace.Name == "os" && name != "File" || namespace.Name == "unix" && !slices.Contains([]string{"Poll", "PollFd", "POLLIN", "Getrandom", "GRND_NONBLOCK"}, name) {
+				if namespace.Name == "os" && name != "File" || namespace.Name == "unix" && !slices.Contains([]string{"Poll", "PollFd", "POLLIN", "EINTR", "Getrandom", "GRND_NONBLOCK"}, name) {
 					report("%s: private switch gate uses %s.%s", fset.PositionFor(selector.Pos(), false), namespace.Name, name)
 				}
 			}

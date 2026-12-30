@@ -144,6 +144,9 @@ func (g *switchGate) processesAlive() bool {
 		if raw.Control(func(fd uintptr) {
 			fds := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 			n, err := unix.Poll(fds[:], 0)
+			for err == unix.EINTR { // A signal to this thread says nothing about the process.
+				n, err = unix.Poll(fds[:], 0)
+			}
 			alive = err == nil && n == 0
 		}) != nil || !alive {
 			return false

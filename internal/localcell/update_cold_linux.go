@@ -261,8 +261,18 @@ func confirmUpdateDeparture(pid int) bool {
 	}
 	defer func() { _ = unix.Close(fd) }()
 	events := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	_, err = unix.Poll(events, 0)
+	_, err = pollUpdateNow(events)
 	return err == nil && events[0].Revents&unix.POLLIN != 0
+}
+
+// pollUpdateNow never waits. The kernel may answer EINTR even then, when a
+// signal is pending for this thread, and that says nothing about the handle.
+func pollUpdateNow(fds []unix.PollFd) (int, error) {
+	for {
+		if n, err := unix.Poll(fds, 0); err != unix.EINTR {
+			return n, err
+		}
+	}
 }
 
 func (c *Cell) observeUpdateService(ctx context.Context, installationID string) error {
