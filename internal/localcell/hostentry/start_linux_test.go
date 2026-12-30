@@ -93,6 +93,52 @@ func TestOpenHost(t *testing.T) {
 	}
 }
 
+func TestOpenRunning(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want error
+	}{
+		{"busy", lockfile.ErrBusy},
+		{"foreign", trust.ReasonPayloadIdentity},
+		{"journal", trust.ReasonStateInvalid},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, admission := startFixture(t)
+			if row.name == "journal" && os.WriteFile(filepath.Join(root, "payload", "handoff.json"), []byte("{"), 0600) != nil {
+				t.Fatal("O3 could not damage the journal")
+			}
+			var held *lockfile.Guard
+			if row.name == "busy" {
+				var err error
+				held, err = lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
+				if err != nil {
+					t.Fatal("O1 could not hold the host lock")
+				}
+				defer func() { _ = held.Close() }()
+			}
+			before := startTree(t, root)
+			start, err := OpenRunning(t.Context(), root, admission.Generation, admission.Host)
+			if start != nil {
+				_ = start.Close()
+				t.Fatalf("TestOpenRunning/%s returned a usable start", row.name)
+			}
+			if !errors.Is(err, row.want) {
+				t.Fatalf("TestOpenRunning/%s did not refuse with %v", row.name, row.want)
+			}
+			if !maps.Equal(before, startTree(t, root)) {
+				t.Fatalf("TestOpenRunning/%s changed the installation tree", row.name)
+			}
+			if held != nil && held.Close() != nil {
+				t.Fatal("O1 could not close the fixture lock")
+			}
+			free, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
+			if err != nil || free.Close() != nil {
+				t.Fatalf("TestOpenRunning/%s left the host lock unavailable", row.name)
+			}
+		})
+	}
+}
+
 func TestOpenHostRowRevision(t *testing.T) {
 	root, a := startFixture(t)
 	path := filepath.Join(root, "payload", "handoff.json")

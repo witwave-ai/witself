@@ -799,6 +799,19 @@ it names the installation's entry and a placeholder generation. `binding.json`
 names the activated generation once its publication has succeeded; until then
 the activation journal decides.
 
+A start compares less. It checks the host's path, its generation, its size and
+its SHA-256 against the activation receipt and the signed inventory, and no
+longer the stored device and inode numbers: a restart of the computer or a
+restore can change those. Within one start both readings of the host file must
+agree in all four values. On Linux a host that starts itself first reads the
+program that it was loaded from, through the kernel's link `/proc/self/exe`,
+and then the journal of `payload`. While an activation is pending, or when no
+generation is activated, every program refuses with
+`handoff_transition_invalid`. Otherwise only the activated generation's own
+program goes on to the full check. The program of the generation that the
+activated one replaced refuses with `handoff_transition_invalid`, and any
+other program refuses with `payload_identity_changed`.
+
 Replacement and symlink refusal at check time are the proven properties.
 Execution-time atomicity is deferred to the LC-S7D supervisor. A check followed
 by a separate pathname-based execution cannot atomically prevent a later

@@ -24,11 +24,21 @@ type Start struct {
 // Open locks the installation before reading its trust records. The caller
 // must close the returned Start after the supervisor has finished shutdown.
 func Open(ctx context.Context, root, generation, executable string) (*Start, error) {
+	return openObserved(ctx, root, generation, executable, trust.ObserveHostStart)
+}
+
+// OpenRunning is Open for the service host's own start: the program that this
+// process was loaded from has to be the activated generation's.
+func OpenRunning(ctx context.Context, root, generation, executable string) (*Start, error) {
+	return openObserved(ctx, root, generation, executable, trust.ObserveRunningHost)
+}
+
+func openObserved(ctx context.Context, root, generation, executable string, observe func(context.Context, string, string, string) (trust.HostStart, error)) (*Start, error) {
 	guard, err := lockfile.AcquireExisting(ctx, root, ".service-host.lock")
 	if err != nil {
 		return nil, err
 	}
-	observed, err := trust.ObserveHostStart(ctx, root, generation, executable)
+	observed, err := observe(ctx, root, generation, executable)
 	if err != nil {
 		_ = guard.Close()
 		return nil, err

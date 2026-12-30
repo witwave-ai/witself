@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -344,7 +345,7 @@ func TestHostStartObservation(t *testing.T) {
 		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
 		assertHostStartRefused(t, "same-size non-host content change", got, err, ExtractEntryDigest)
 	})
-	t.Run("identity", func(t *testing.T) {
+	t.Run("replaced", func(t *testing.T) {
 		f := activatedHostStartFixture(t)
 		candidate := filepath.Join(f.root, "replacement")
 		if os.WriteFile(candidate, []byte("data"), 0755) != nil {
@@ -362,7 +363,10 @@ func TestHostStartObservation(t *testing.T) {
 			t.Fatal("fixture replacement did not isolate file identity")
 		}
 		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
-		assertHostStartRefused(t, "same bytes at replaced identity", got, err, ReasonPayloadIdentity)
+		if err != nil {
+			t.Fatalf("R2 replaced host refused: %s", reasonOf(err))
+		}
+		assertHostStartAccepted(t, f, got, err)
 	})
 	t.Run("offline", func(t *testing.T) {
 		for _, test := range []struct {
@@ -437,6 +441,76 @@ func TestHostStartObservation(t *testing.T) {
 		}
 		got, err = observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
 		assertHostStartAccepted(t, f, got, err)
+	})
+	t.Run("renumbered", func(t *testing.T) {
+		for _, row := range []struct {
+			name string
+			edit func(*HostIdentity)
+		}{
+			{"device", func(id *HostIdentity) { id.Device++ }},
+			{"inode", func(id *HostIdentity) { id.Inode++ }},
+			{"both", func(id *HostIdentity) { id.Device++; id.Inode++ }},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				f := activatedHostStartFixture(t)
+				editHostStartJournal(t, f, func(j *HandoffJournal) {
+					row.edit(&j.Generations[f.generation.Name].Receipt.Identity)
+				})
+				got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+				if err != nil {
+					t.Fatalf("R1 renumbered %s refused: %s", row.name, reasonOf(err))
+				}
+				assertHostStartAccepted(t, f, got, err)
+			})
+		}
+	})
+	t.Run("receipt", func(t *testing.T) {
+		for _, row := range []struct {
+			name string
+			edit func(*HostIdentity)
+		}{
+			{"size", func(id *HostIdentity) { id.Size++ }},
+			{"digest", func(id *HostIdentity) { id.Digest = strings.Repeat("0", 64) }},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				f := activatedHostStartFixture(t)
+				editHostStartJournal(t, f, func(j *HandoffJournal) {
+					row.edit(&j.Generations[f.generation.Name].Receipt.Identity)
+				})
+				got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+				assertHostStartRefused(t, "R3 receipt "+row.name, got, err, ReasonPayloadIdentity)
+			})
+		}
+	})
+	t.Run("other_bytes", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		if os.WriteFile(f.host, []byte("edit"), 0755) != nil {
+			t.Fatal("R4 could not change host bytes in place")
+		}
+		got, err := observeHostStart(t.Context(), f.root, f.generation.Name, f.host)
+		assertHostStartRefused(t, "R4 other bytes", got, err, ExtractEntryDigest)
+	})
+	t.Run("journal_revision", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		journal, err := loadHandoff(f.root)
+		if err != nil {
+			t.Fatal("R6 could not read fixture journal")
+		}
+		initialRevision := journal.Revision
+		reads := 0
+		got, err := observeHostStartWithReaders(t.Context(), f.root, f.generation.Name, f.host, readHostIdentity,
+			func(root string) (ChannelReceipt, error) {
+				reads++
+				receipt, err := ReadChannelReceipt(root)
+				if err == nil && reads == 2 && fixtureSaveHandoff(t, root, &journal) != nil {
+					t.Fatal("R6 could not advance journal revision")
+				}
+				return receipt, err
+			})
+		assertHostStartRefused(t, "R6 changed journal revision", got, err, ReasonStateInvalid)
+		if reads != 2 || journal.Revision != initialRevision+1 {
+			t.Fatal("R6 did not advance the journal on the second read")
+		}
 	})
 }
 
@@ -572,5 +646,34 @@ func TestHostStartObservationReadOnly(t *testing.T) {
 			t.Fatal("observation removed, replaced, or changed the fence")
 		}
 		assertHostStartFixtureUnchanged(t, before, after)
+	})
+	t.Run("drift_numbers", func(t *testing.T) {
+		for _, row := range []struct {
+			name string
+			edit func(*HostIdentity)
+		}{
+			{"device", func(id *HostIdentity) { id.Device++ }},
+			{"inode", func(id *HostIdentity) { id.Inode++ }},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				f := activatedHostStartFixture(t)
+				before := hostStartFixtureSnapshot(t, f.root)
+				reads := 0
+				got, err := observeHostStartWithIdentity(t.Context(), f.root, f.generation.Name, f.host,
+					func(name string) (HostIdentity, error) {
+						reads++
+						id, err := readHostIdentity(name)
+						if reads == 2 {
+							row.edit(&id)
+						}
+						return id, err
+					})
+				assertHostStartRefused(t, "R5 changed final "+row.name, got, err, ReasonPayloadIdentity)
+				if reads != 2 {
+					t.Fatalf("R5 %s did not perform both identity reads", row.name)
+				}
+				assertHostStartFixtureUnchanged(t, before, hostStartFixtureSnapshot(t, f.root))
+			})
+		}
 	})
 }

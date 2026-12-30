@@ -37,7 +37,7 @@ func launch(stderr io.Writer) int {
 	if !ok {
 		return finish(ctx, stderr, false, errLocation)
 	}
-	start, err := hostentry.Open(ctx, root, generation, executable)
+	start, err := hostentry.OpenRunning(ctx, root, generation, executable)
 	if err != nil {
 		return finish(ctx, stderr, false, err)
 	}
