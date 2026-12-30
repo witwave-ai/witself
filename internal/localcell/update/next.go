@@ -21,7 +21,7 @@ type (
 	NextSelection string
 	// NextPrograms describes the remaining departure phase.
 	NextPrograms string
-	// NextCandidate describes the private copy or reserve.
+	// NextCandidate describes the private copy.
 	NextCandidate string
 	// NextLayout describes the proved inventory locations.
 	NextLayout string
@@ -92,8 +92,9 @@ type NextCount uint8
 // fields are unread. Open and closed operations require authentication under
 // the holds, even before prefix durability is known. Selection requires
 // definitive readback. Admission covers fresh exclusion and barrier checks.
+// An exact reserve is this operation's own disk space, whole or partly released.
 // Reserve pending means an exact release has been authorized after exhaustion.
-// On abort, absence without a ticket requires proof of no candidate or reserve.
+// On abort, absence without a ticket requires proof of no candidate.
 // An implicit first reference can count as a durable original reference.
 type NextFacts struct {
 	Mark, Prefix, Suffix, Admission, Reserve NextProof
@@ -129,6 +130,7 @@ const (
 	NextReplayFence
 	NextSyncFence
 	NextReleaseReserve
+	NextDisposeReserve
 	NextRecordAbort
 	NextEndRestricted
 	NextEndPrivatePG
@@ -277,7 +279,7 @@ func (f NextFacts) nextSettlement(count int, forward, closed bool) (NextStep, Ne
 		nextRule{f.Binding != NextOriginal && f.Binding != NextResult && f.Binding != NextNotApplicable, NextHold, nextBinding},
 		nextRule{f.Reserve == 0, NextUnfinished, nextReserve}, // 49f
 		nextRule{!closed && f.Reserve == NextPending, NextReleaseReserve, nextReserve},
-		nextRule{f.Reserve != NextAbsent, NextHold, nextReserve},
+		nextRule{f.Reserve != NextAbsent && f.Reserve != NextExact, NextHold, nextReserve},
 	)
 	if step != NextDone {
 		return step, reason
@@ -299,6 +301,7 @@ func (f NextFacts) nextSettlement(count int, forward, closed bool) (NextStep, Ne
 		nextRule{f.Asker != NextCommand && f.Asker != NextHost && f.Asker != NextDirect, NextHold, nextAsker},
 		nextRule{f.Asker == NextCommand && f.Entry != want, NextWriteEntry, nextEntry},
 		nextRule{f.Asker == NextCommand && f.Binding != want && f.Binding != NextNotApplicable, NextWriteBinding, nextBinding},
+		nextRule{!closed && f.Reserve == NextExact, NextDisposeReserve, nextReserve}, // M637
 		nextRule{!closed && terminal == NextAbsent, publish, nextTerminal},
 		nextRule{!closed && f.Fence == NextFenceExact, NextRemoveFence, nextFence},
 		nextRule{!closed && f.Fence == NextUnlinkUnsynced, NextSyncFenceRemoval, nextFence},

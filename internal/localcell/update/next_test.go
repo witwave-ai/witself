@@ -98,7 +98,7 @@ func nextAdmissionCuts() []nextCut {
 	rows = appendNextCuts(rows, open, NextRecordAbort, "08", "08a", "08b")
 	open.Events = 10
 	rows = append(rows, nextCut{"09/absent", open, NextRecordAbort})
-	open.Candidate = NextPartial
+	open.Candidate, open.Reserve = NextPartial, NextExact
 	rows = appendNextCuts(rows, open, NextRecordAbort, "09/partial", "09a")
 	open.Candidate = NextWhole
 	rows = appendNextCuts(rows, open, NextRecordAbort,
@@ -142,7 +142,7 @@ func nextOldInput() NextFacts {
 func nextCommitInput() NextFacts {
 	facts := nextOldInput()
 	facts.Selection, facts.Events = NextCommit, 17
-	facts.Programs, facts.Candidate = NextRestricted, NextDirty
+	facts.Programs, facts.Candidate, facts.Reserve = NextRestricted, NextDirty, NextExact
 	return facts
 }
 
@@ -201,10 +201,14 @@ func nextForwardTerminalCuts(facts NextFacts) []nextCut {
 	rows := []nextCut{{"33", facts, NextWriteEntry}}
 	host := facts
 	host.Asker = NextHost
+	rows = appendNextCuts(rows, host, NextDisposeReserve, "33a/reserve", "35a/reserve")
+	host.Reserve = NextAbsent
 	rows = appendNextCuts(rows, host, NextPublishForwardTerminal, "33a", "35a")
 	facts.Entry = NextResult
 	rows = append(rows, nextCut{"34", facts, NextWriteBinding})
 	facts.Binding = NextResult
+	rows = append(rows, nextCut{"35/reserve", facts, NextDisposeReserve})
+	facts.Reserve = NextAbsent
 	rows = append(rows, nextCut{"35", facts, NextPublishForwardTerminal})
 	optional := facts
 	optional.Binding = NextNotApplicable
@@ -240,6 +244,7 @@ func nextAbortCuts() []nextCut {
 	facts := nextOldInput()
 	facts.Selection, facts.Events, facts.Abort = NextDiscarded, 17, NextExact
 	facts.Programs, facts.Candidate, facts.Claims = NextRestricted, NextDirty, NextPending
+	facts.Reserve = NextExact
 	rows := appendNextCuts(nil, facts, NextEndRestricted, "39", "39a", "39b")
 	facts.Programs = NextPrivatePG
 	rows = append(rows, nextCut{"39b/private", facts, NextEndPrivatePG})
@@ -268,10 +273,14 @@ func nextAbortTerminalCuts(facts NextFacts) []nextCut {
 	rows := []nextCut{{"41b", facts, NextWriteEntry}}
 	host := facts
 	host.Asker = NextHost
+	rows = appendNextCuts(rows, host, NextDisposeReserve, "41c/reserve", "43a/reserve")
+	host.Reserve = NextAbsent
 	rows = appendNextCuts(rows, host, NextPublishAbortTerminal, "41c", "43a")
 	facts.Entry = NextOriginal
 	rows = append(rows, nextCut{"42", facts, NextWriteBinding})
 	facts.Binding = NextOriginal
+	rows = append(rows, nextCut{"43/reserve", facts, NextDisposeReserve})
+	facts.Reserve = NextAbsent
 	rows = append(rows, nextCut{"43", facts, NextPublishAbortTerminal})
 
 	host.TerminalAbort = NextExact
@@ -434,6 +443,8 @@ func nextEffect(t *testing.T, facts NextFacts, step NextStep) NextFacts {
 	case NextReplayFence, NextSyncFence:
 		facts.Fence = NextFenceExact
 	case NextReleaseReserve:
+		facts.Reserve = NextExact // Some of its pieces are left.
+	case NextDisposeReserve:
 		facts.Reserve = NextAbsent
 	case NextRecordAbort:
 		facts.Abort = NextExact
@@ -639,6 +650,13 @@ func TestNextUpdateRuleOrder(t *testing.T) {
 		{"unowned reserve", func(f *NextFacts) {
 			f.Reserve = NextOther
 		}, NextHold, nextReserve},
+		{"reserve asked last", func(f *NextFacts) {
+			f.Reserve = NextExact
+		}, NextRecordAbort, nextAbort},
+		{"closed journal ignores a reserve", func(f *NextFacts) {
+			f.Operation, f.Fence, f.Reserve = NextClosedAbort, NextFenceAbsent, NextExact
+			f.Abort, f.TerminalAbort, f.Disposal = NextExact, NextExact, NextDisposalComplete
+		}, NextDone, nextSettled},
 		{"closed journal with orphan fence", func(f *NextFacts) {
 			f.Operation = NextClosedAbort
 		}, NextUnfinished, nextFence},
