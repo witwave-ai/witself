@@ -5,6 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +42,39 @@ func TestHealthHandlerSeparatesLivenessStartupAndReadiness(t *testing.T) {
 	state.ready = func(context.Context) error { return nil }
 	if status, _ := requestHealth(t, handler, "/readyz"); status != http.StatusOK {
 		t.Fatalf("/readyz with healthy dependency = %d, want 200", status)
+	}
+}
+
+// The local cell that started this program reads its process ID from the
+// readiness answer, ready or not. Hosted answers stay without it.
+func TestReadinessNamesTheProcessOnlyInTheLocalRuntime(t *testing.T) {
+	for _, runtime := range []string{"", "local"} {
+		t.Run("runtime_"+runtime, func(t *testing.T) {
+			t.Setenv("WITSELF_RUNTIME", runtime)
+			var dependency error
+			state := &healthState{ready: func(context.Context) error { return dependency }}
+			handler := healthHandler(state)
+			answer := func(path string, status int, named bool) {
+				t.Helper()
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+				var want []string
+				if named && runtime == "local" {
+					want = []string{strconv.Itoa(os.Getpid())}
+				}
+				if w.Code != status || !slices.Equal(w.Header().Values("X-Witself-Process-ID"), want) {
+					t.Fatalf("%s with status %d names the wrong process, or names one where it must not", path, w.Code)
+				}
+			}
+			answer("/readyz", http.StatusServiceUnavailable, true) // before startup
+			state.started.Store(true)
+			answer("/readyz", http.StatusOK, true)
+			dependency = errors.New("database secret details")
+			answer("/readyz", http.StatusServiceUnavailable, true)
+			for _, path := range []string{"/livez", "/startupz", "/healthz"} {
+				answer(path, http.StatusOK, false)
+			}
+		})
 	}
 }
 

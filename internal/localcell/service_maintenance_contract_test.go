@@ -31,7 +31,8 @@ site = serviceHealthStep(ctx, "health_tree")
 d, err := c.serviceDescriptor(ctx)
 if err != nil || d.DesiredState != "running" || d.Faulted { return serviceContextReadFailure(ctx, err, errServiceHealth) }
 if err := c.serviceStartFence(ctx); err != nil { return serviceContextReadFailure(ctx, err, errServiceHealth) }
-if err := c.serviceLiveTree(ctx); err != nil { return err }
+live, err := c.serviceLiveTree(ctx)
+if err != nil { return err }
 m, err := readManifest(ctx, c.cfg.Root)
 if err != nil || m.AccountID == "" { return serviceContextReadFailure(ctx, err, errServiceHealth) }
 ` + maintenanceReleasedAdmissionStatement + `

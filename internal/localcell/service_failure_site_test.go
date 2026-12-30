@@ -168,9 +168,10 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 			`site = serviceHealthStep(ctx, "health_probe")
 	client := localHTTPClient()`,
 			`site = serviceHealthStep(ctx, "health_ready")
-	if !ready(ctx, client, m.Ports.ServerHealth) || !ready(ctx, client, m.Ports.WorkerHealth)`,
+	if !ready(ctx, client, m.Ports.ServerHealth, live["server"]) || !ready(ctx, client, m.Ports.WorkerHealth, live["worker"])`,
 			`site = serviceHealthStep(ctx, "health_tree")
-	return c.serviceLiveTree(ctx)`,
+	_, err = c.serviceLiveTree(ctx)
+	return err`,
 			`role, password, err := c.healthPrincipal(ctx, m)
 	if err != nil {
 		return serviceContextReadFailure(ctx, err, errServiceHealth)`,
@@ -182,10 +183,10 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 	if err != nil {
 		return nil, serviceContextReadFailure(ctx, err, errServiceHealth)`,
 			`if err := c.verifyAll(ctx); err != nil {
-		return serviceContextReadFailure(ctx, err, errServiceHealth)`,
+		return nil, serviceContextReadFailure(ctx, err, errServiceHealth)`,
 			`s, err := c.processState(ctx, component)
 		if err != nil || !s.Alive || !s.Matches {
-			return serviceContextReadFailure(ctx, err, errServiceHealth)`,
+			return nil, serviceContextReadFailure(ctx, err, errServiceHealth)`,
 			`if err := readJSON(ctx, path, &credential); err != nil {
 			return credential, serviceContextReadFailure(ctx, err, errServiceHealth)`,
 			`func serviceHealthStep(ctx context.Context, site string) string {

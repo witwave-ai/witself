@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,6 +149,7 @@ type healthLeaseFixture struct {
 	wire   *installerMaintenanceWire
 	whoami *atomic.Int32
 	arm    *atomic.Bool
+	named  map[string]*atomic.Int64 // the process ID that a component's ready answer carries, or 0 for none
 }
 
 func (f healthLeaseFixture) counts() (int, int) {
@@ -184,7 +186,16 @@ func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) he
 	requireServiceLease(t, os.WriteFile(profile, []byte("[health]\ndefault_query_exec_mode=simple_protocol\n"), 0600) == nil, "cannot select the health fixture wire protocol")
 	t.Setenv("PGSERVICE", "health")
 	t.Setenv("PGSERVICEFILE", profile)
-	f := healthLeaseFixture{m: m, wire: newInstallerMaintenanceWire(t), whoami: new(atomic.Int32), arm: new(atomic.Bool)}
+	f := healthLeaseFixture{m: m, wire: newInstallerMaintenanceWire(t), whoami: new(atomic.Int32), arm: new(atomic.Bool), named: map[string]*atomic.Int64{}}
+	for _, component := range []string{"server", "worker"} {
+		f.named[component] = new(atomic.Int64)
+		f.named[component].Store(int64(os.Getpid()))
+	}
+	name := func(w http.ResponseWriter, component string) {
+		if pid := f.named[component].Load(); pid != 0 {
+			w.Header().Set("X-Witself-Process-ID", strconv.FormatInt(pid, 10))
+		}
+	}
 	f.wire.mu.Lock()
 	f.wire.healthAccount = m.AccountID
 	f.wire.mu.Unlock()
@@ -204,8 +215,9 @@ func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) he
 		f.whoami.Add(1)
 		_, _ = fmt.Fprintf(w, `{"principal":{"kind":"operator","account_id":%q,"operator_id":%q}}`, credential.AccountID, credential.OperatorID)
 	})
-	m.Ports.ServerHealth = server(func(http.ResponseWriter, *http.Request) {})
+	m.Ports.ServerHealth = server(func(w http.ResponseWriter, _ *http.Request) { name(w, "server") })
 	m.Ports.WorkerHealth = server(func(w http.ResponseWriter, _ *http.Request) {
+		name(w, "worker")
 		if final && f.arm.Swap(false) {
 			if holder.take(c.path("pg", "postmaster.pid")); !holder.do(func(uintptr) {}) {
 				t.Error("this kernel or sandbox refused the final health lease")
@@ -215,6 +227,29 @@ func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) he
 	})
 	requireServiceLease(t, writeAtomic(c.path("manifest.json"), m, nil) == nil, "cannot route health to the test servers")
 	return f
+}
+
+// The supervisor's health takes a component's ready answer only from the program
+// that the cell's own record names, as a start does. Another program's answer on
+// the same port is a failed health, at the site of the ready question.
+func TestServiceHealthCountsOnlyTheRecordedProgramsAnswer(t *testing.T) {
+	c, _ := serviceMaintenanceHostHealthCell(t)
+	f := plantHealthLease(t, c, nil, false)
+	own := int64(os.Getpid())
+	requireServiceLease(t, c.ServiceHealth(t.Context()) == nil, "health refused its own programs")
+	for _, component := range []string{"server", "worker"} {
+		for name, pid := range map[string]int64{"foreign": own + 1, "unnamed": 0} {
+			t.Run(component+"/"+name, func(t *testing.T) {
+				f.named[component].Store(pid)
+				defer f.named[component].Store(own)
+				var progress serviceHealthProgress
+				err := c.ServiceHealth(withServiceHealthProgress(t.Context(), &progress))
+				requireServiceLease(t, errors.Is(err, errServiceHealth), "health took another program's ready answer")
+				requireServiceLease(t, progress.site == "health_ready", "health refused before the ready question")
+			})
+		}
+	}
+	requireServiceLease(t, c.ServiceHealth(t.Context()) == nil, "health did not recover with its own programs")
 }
 
 // Both supervisor health branches return the operation's own cut before the

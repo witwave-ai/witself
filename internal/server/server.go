@@ -7568,11 +7568,22 @@ func healthMux(ready func(context.Context) error) http.Handler {
 	return healthMuxWithSync(ready, nil)
 }
 
+// localProcessIDHeader names the answering program. Two local cells can choose
+// the same free port, and the one that started this program must know whose
+// answer it reads. Hosted programs do not send it.
+const localProcessIDHeader = "X-Witself-Process-ID"
+
 func runtimeHealthMux(cfg Config) http.Handler {
-	if cfg.LocalRuntime {
-		return healthMuxWithSync(cfg.Ready, cfg.SyncSchemaReady)
+	if !cfg.LocalRuntime {
+		return healthMux(cfg.Ready)
 	}
-	return healthMux(cfg.Ready)
+	health := healthMuxWithSync(cfg.Ready, cfg.SyncSchemaReady)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" {
+			w.Header().Set(localProcessIDHeader, strconv.Itoa(os.Getpid()))
+		}
+		health.ServeHTTP(w, r)
+	})
 }
 
 func healthMuxWithSync(ready, syncReady func(context.Context) error) http.Handler {

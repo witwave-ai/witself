@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -317,7 +318,16 @@ func runConcurrentStartIndependentRoots(fixture *testing.T, t concurrentStartRep
 		status, err := cell.Status(fixture.Context())
 		if err != nil || !status.ServerReady || !status.WorkerReady || status.Manifest == nil {
 			t.Logf("%s", formatPostStartReadinessDiagnostic("concurrent_start", rootIndex, time.Since(probeStarted), status, err, fixture.Context().Err() != nil))
+			logPostStartChildExits(t, cell, status)
 			t.Fatalf("both local readiness endpoints must be ready when start returns")
+		}
+	}
+}
+
+func logPostStartChildExits(t concurrentStartReporter, cell *localcell.Cell, status localcell.Status) {
+	for _, component := range []string{"server", "worker"} {
+		if line := cell.PostStartChildExitForTest(component, status.Processes[component]); line != "" {
+			t.Logf("%s", line)
 		}
 	}
 }
@@ -454,6 +464,14 @@ func testMigrationWaitReadiness(t *testing.T, binaries localcell.Binaries) {
 			if status.ServerReady {
 				t.Fatal("exited server remained ready")
 			}
+			line := cell.PostStartChildExitForTest("server", status.Processes["server"])
+			want := "post_start_child=server exit_class=signaled signal=9 log_class=none"
+			if runtime.GOOS == "windows" {
+				want = "post_start_child=server exit_class=exited exit_code=1 log_class=none"
+			}
+			if line != want {
+				t.Fatalf("unexpected value-free killed child observation: %s", line)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -479,6 +497,9 @@ func testEarlyExitCause(t *testing.T, binaries localcell.Binaries) {
 	component, fixedCause, state, observationFailed, ok := localcell.ReadinessFailureForTest(err)
 	if !ok || component != "server" || fixedCause != "local cell server exited before readiness" || state.PID <= 1 || state.Alive || state.Matches || observationFailed {
 		t.Fatal("early exit detail lost the pre-rollback process observation")
+	}
+	if line := cell.PostStartChildExitForTest(component, state); line != "post_start_child=server exit_class=exited exit_code=7 log_class=migration_timeout" {
+		t.Fatalf("unexpected value-free exited child observation: %s", line)
 	}
 	journal, err := os.ReadFile(filepath.Join(root, "journal", "operations.jsonl"))
 	if err != nil {

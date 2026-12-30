@@ -897,8 +897,8 @@ func (c *Cell) Status(ctx context.Context) (Status, error) {
 		}
 	}
 	server, worker := inspection.Processes["server"], inspection.Processes["worker"]
-	result.ServerReady = server.Alive && server.Matches && ready(ctx, client, m.Ports.ServerHealth)
-	result.WorkerReady = worker.Alive && worker.Matches && ready(ctx, client, m.Ports.WorkerHealth)
+	result.ServerReady = server.Alive && server.Matches && ready(ctx, client, m.Ports.ServerHealth, server.PID)
+	result.WorkerReady = worker.Alive && worker.Matches && ready(ctx, client, m.Ports.WorkerHealth, worker.PID)
 	// Readiness cannot survive a process exit or identity change during HTTP.
 	for _, component := range []struct {
 		name  string

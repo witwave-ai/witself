@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -307,7 +308,12 @@ func (m *jobRestartMetrics) writePrometheus(w io.Writer) {
 	}
 }
 
+// localProcessIDHeader names the answering program to the local cell that
+// started it, as the server's does. Hosted programs do not send it.
+const localProcessIDHeader = "X-Witself-Process-ID"
+
 func healthHandler(state *healthState) http.Handler {
+	local := os.Getenv("WITSELF_RUNTIME") == "local"
 	mux := http.NewServeMux()
 	ok := func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -323,6 +329,9 @@ func healthHandler(state *healthState) http.Handler {
 		ok(w, nil)
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, request *http.Request) {
+		if local {
+			w.Header().Set(localProcessIDHeader, strconv.Itoa(os.Getpid()))
+		}
 		if !state.started.Load() {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return

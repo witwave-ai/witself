@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/listenerdiagnostic"
@@ -277,6 +278,9 @@ func serveComponent(component string) error {
 	if component == "server" {
 		addresses = append(addresses, os.Getenv("WITSELF_API_ADDR"))
 	}
+	if err := fixtureHoldBind(component); err != nil {
+		return err
+	}
 	listeners := make([]net.Listener, 0, len(addresses))
 	defer func() {
 		for _, listener := range listeners {
@@ -301,10 +305,12 @@ func serveComponent(component string) error {
 	if err := record(component + "-start"); err != nil {
 		return err
 	}
-	for _, listener := range listeners {
-		server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})}
+	for index, listener := range listeners {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		if index == 0 {
+			handler = fixtureHealth(component)
+		}
+		server := &http.Server{ReadHeaderTimeout: time.Second, Handler: handler}
 		go func() { _ = server.Serve(listener) }()
 	}
 	select {
@@ -312,6 +318,38 @@ func serveComponent(component string) error {
 	case <-ctx.Done():
 	}
 	return record(component + "-stop")
+}
+
+// fixtureHealth names this program on /readyz as the product does: with the
+// local runtime only. A row that has to know that somebody asked plants the
+// note marker, and each answer then leaves one numbered file.
+func fixtureHealth(component string) http.HandlerFunc {
+	var answers atomic.Int32
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" {
+			if os.Getenv("WITSELF_RUNTIME") == "local" {
+				w.Header().Set("X-Witself-Process-ID", strconv.Itoa(os.Getpid()))
+			}
+			if _, err := os.Stat("fixture-note-ready-" + component); err == nil {
+				_ = fixtureWriteFile(fmt.Sprintf("fixture-ready-answer-%s-%d", component, answers.Add(1)), nil)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// fixtureHoldBind keeps a marked program alive in front of its listeners until
+// the row releases it, so that another program can take its port in between.
+func fixtureHoldBind(component string) error {
+	if _, err := os.Stat("fixture-hold-bind-" + component); os.IsNotExist(err) {
+		return nil
+	}
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat("fixture-release-bind-" + component); err == nil {
+			return nil
+		}
+	}
+	return errors.New("fixture bind hold expired")
 }
 
 // Only errors from the actual listener setup (or its explicit lost-port

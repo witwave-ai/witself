@@ -352,7 +352,14 @@ func (c *Cell) startChildPrepared(ctx context.Context, m *Manifest, component st
 	return c.bindServiceProcessBoot(bindOperation(ctx), component)
 }
 
-func ready(ctx context.Context, client *http.Client, port int) bool {
+// processIDHeader is the name under which the server and the worker of a local
+// cell send their own process ID with every readiness answer.
+const processIDHeader = "X-Witself-Process-ID"
+
+// ready accepts an answer only from the program that the caller's record names.
+// Another cell's program can hold the port while this cell's own one is alive
+// and has not failed on it yet. This is no proof against a hostile program.
+func ready(ctx context.Context, client *http.Client, port, pid int) bool {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr(port)+"/readyz", nil)
 	if err != nil {
 		return false
@@ -363,7 +370,8 @@ func ready(ctx context.Context, client *http.Client, port int) bool {
 	}
 	defer func() { _ = res.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 128))
-	return res.StatusCode == http.StatusOK
+	named := res.Header.Values(processIDHeader)
+	return res.StatusCode == http.StatusOK && len(named) == 1 && named[0] == strconv.Itoa(pid)
 }
 
 // readinessError retains the observation made before Start rolls back its
@@ -407,7 +415,7 @@ func (c *Cell) waitReady(ctx context.Context, component string, port int) error 
 			}
 			return &readinessError{component: component, state: state, observationFailed: err != nil}
 		}
-		if ready(ctx, client, port) {
+		if ready(ctx, client, port, record.PID) {
 			// A ready response must not outlive the process fence that owns it.
 			current, err := c.processState(context.Background(), component)
 			if err == nil && current.Alive && current.Matches && current.PID == state.PID {

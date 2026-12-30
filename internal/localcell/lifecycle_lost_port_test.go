@@ -41,6 +41,7 @@ func TestLostPortLifecycle(t *testing.T) {
 			assertPortRecoveryCauses(t, root, component, true)
 			assertFixtureBindLog(t, root, component, 1)
 		})
+		t.Run(component+"/ForeignReadyAnswer", func(t *testing.T) { testForeignReadyAnswer(t, binaries, component) })
 		t.Run(component+"/ConflictExhausted", func(t *testing.T) {
 			cell, root := installedLostPortCell(t, binaries)
 			writeLostPortMarker(t, root, "fixture-steal-port-"+component, "always")
