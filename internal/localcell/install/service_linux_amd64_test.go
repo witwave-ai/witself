@@ -699,6 +699,7 @@ func TestServicePreCut(t *testing.T) {
 					removeHeld(t, r.Root, ".owner.lock")
 				case "registered":
 					d.DesiredState = "running"
+					d.Revision = 2
 					paths := plannedPaths(testServiceManager{}, d)
 					removeWrite(t, r.Root, registrationRecord, []byte("v1\x00"+paths.unit+"\x00"+paths.link))
 					removeHeld(t, r.Root, ".service-host.lock")
@@ -718,6 +719,10 @@ func TestServicePreCut(t *testing.T) {
 						t.Fatal("pre-cut descriptor reached manager inspection")
 						return localcell.ServiceObservation{}, nil
 					}}
+				}
+				c.mainPID = func(context.Context, string) int {
+					t.Fatal("pre-cut descriptor queried the unit's main process")
+					return 0
 				}
 				c.prepare = func(context.Context, string, string) error {
 					t.Fatal("pre-cut descriptor reached preparation")
@@ -884,7 +889,8 @@ func TestServiceDescriptorRefusals(t *testing.T) {
 			case "member_elsewhere":
 				d.Payload.Host = fixtureServiceMember(root+".other", serviceActiveRecord(t, root).Generation)
 			case "member_root", "member_id", "member_adapter":
-				d.Payload.Host = fixtureServiceMember(root, serviceActiveRecord(t, root).Generation)
+				servicePreCut(t, root)
+				d = serviceDescriptor(t, root)
 				switch name {
 				case "member_root":
 					d.Root = root + ".other"
@@ -934,7 +940,7 @@ func TestServiceDescriptorRefusals(t *testing.T) {
 				}
 				if err != ServiceConflict || got.DescriptorKind != kind || got.MayHaveChanged != (kind == ServiceDescriptorNone) ||
 					!maps.Equal(before, serviceTree(t, root)) {
-					t.Fatalf("unusable descriptor or binding got %+v, %v", got, err)
+					t.Fatalf("%s with register=%t got %+v, %v", name, register, got, err)
 				}
 			}
 		})

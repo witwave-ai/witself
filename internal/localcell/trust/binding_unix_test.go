@@ -156,38 +156,41 @@ func (c bindingTestCell) advanced() servicebinding.Record {
 	return record
 }
 
-func bindingTestDescriptor(adapter, host string) string {
-	return `{` + adapter + `"payload":{"generation":"stable-1-0123456789abcdef","host":` + strconv.Quote(host) + `,"args":[]}}`
+func bindingTestDescriptor(adapter, generation, host string) string {
+	return `{` + adapter + `"payload":{"generation":` + strconv.Quote(generation) + `,"host":` + strconv.Quote(host) + `,"args":[]}}`
 }
 
 const bindingTestSystemd = `"adapter":"systemd-user",`
 
-// cut is a descriptor that names the entry, as no build writes one yet.
+// cut is the entry descriptor with the placeholder that this build writes at
+// first preparation.
 func (c bindingTestCell) cut() string {
-	return bindingTestDescriptor(bindingTestSystemd, filepath.Join(c.root, installationEntryName))
+	return bindingTestDescriptor(bindingTestSystemd, testInstallationID+"-1", filepath.Join(c.root, installationEntryName))
 }
 
-// member is the descriptor that today's preparation writes.
+// member is the descriptor that the preceding build writes with the staged
+// member's path and generation.
 func (c bindingTestCell) member() string {
-	return bindingTestDescriptor(bindingTestSystemd, filepath.Join(c.root, filepath.FromSlash(c.text)))
+	return bindingTestDescriptor(bindingTestSystemd, c.pair.Generation, filepath.Join(c.root, filepath.FromSlash(c.text)))
 }
 
 // plain lists the descriptors that do not name the entry as systemd's host.
 func (c bindingTestCell) plain() map[string]string {
 	entry := filepath.Join(c.root, installationEntryName)
+	descriptor := func(adapter, host string) string { return bindingTestDescriptor(adapter, c.pair.Generation, host) }
 	return map[string]string{
 		"none":                "",
 		"member":              c.member(),
-		"foreground":          bindingTestDescriptor(`"adapter":"foreground",`, entry),
-		"launchd":             bindingTestDescriptor(`"adapter":"launchd-agent",`, entry),
-		"windows":             bindingTestDescriptor(`"adapter":"windows-logon-task",`, entry),
-		"unknown_adapter":     bindingTestDescriptor(`"adapter":"systemd",`, entry),
-		"no_adapter":          bindingTestDescriptor("", entry),
-		"adapter_number":      bindingTestDescriptor(`"adapter":7,`, entry),
-		"host_trailing_slash": bindingTestDescriptor(bindingTestSystemd, entry+"/"),
-		"host_relative":       bindingTestDescriptor(bindingTestSystemd, installationEntryName),
-		"host_other_root":     bindingTestDescriptor(bindingTestSystemd, filepath.Join(c.root+"-other", installationEntryName)),
-		"host_not_clean":      bindingTestDescriptor(bindingTestSystemd, c.root+"/./"+installationEntryName),
+		"foreground":          descriptor(`"adapter":"foreground",`, entry),
+		"launchd":             descriptor(`"adapter":"launchd-agent",`, entry),
+		"windows":             descriptor(`"adapter":"windows-logon-task",`, entry),
+		"unknown_adapter":     descriptor(`"adapter":"systemd",`, entry),
+		"no_adapter":          descriptor("", entry),
+		"adapter_number":      descriptor(`"adapter":7,`, entry),
+		"host_trailing_slash": descriptor(bindingTestSystemd, entry+"/"),
+		"host_relative":       descriptor(bindingTestSystemd, installationEntryName),
+		"host_other_root":     descriptor(bindingTestSystemd, filepath.Join(c.root+"-other", installationEntryName)),
+		"host_not_clean":      descriptor(bindingTestSystemd, c.root+"/./"+installationEntryName),
 		"no_json":             "{",
 		"payload_list":        `{"adapter":"systemd-user","payload":["` + entry + `"]}`,
 		"blank_generation":    `{"adapter":"systemd-user","payload":{"generation":" ","host":` + strconv.Quote(entry) + `}}`,
@@ -337,6 +340,9 @@ func TestServiceBindingRepublish(t *testing.T) {
 	}
 	t.Run("B4", func(t *testing.T) {
 		c.reset(t, entryRight, "", c.cut())
+		if enrolled, err := serviceNamesEntry(c.root); err != nil || !enrolled {
+			t.Fatalf("the first-preparation placeholder did not identify the entry descriptor: %v", err)
+		}
 		run(t, bound(right), nil, bindingTestSteps, record)
 		bindingTestIs(t, c.root, c.pair)
 	})
@@ -1293,7 +1299,7 @@ func TestRetireSettlesBeforeProjectionReferences(t *testing.T) {
 	}
 	text, err := os.Readlink(filepath.Join(root, installationEntryName))
 	requireInstallationPublishFixture(t, err)
-	if want := installationEntryText(pending, op.generation.Host); text != want {
+	if want := "payload/" + pending + "/" + op.generation.Host; text != want {
 		t.Fatalf("republished entry names %q, want %q", text, want)
 	}
 	binding, ok := servicebinding.Decode([]byte(bindingTestRaw(t, root)))

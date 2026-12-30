@@ -138,10 +138,12 @@ func TestServiceExec(t *testing.T) {
 			})
 		}
 	})
-	t.Run("failure", func(t *testing.T) {
+	failExec := func(t *testing.T, kind ServiceDescriptorKind) {
 		r, _ := serviceFixture(t)
 		removeStage(t, r.Root)
-		removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
+		if kind == ServiceDescriptorCut {
+			removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
+		}
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var saved unix.Sigset_t
@@ -210,9 +212,9 @@ func TestServiceExec(t *testing.T) {
 			return unix.ENOEXEC
 		}
 		got, err := c.run(t.Context(), r.Root, false)
-		want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, DescriptorKind: ServiceDescriptorCut}
+		want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, DescriptorKind: kind}
 		if got != want {
-			t.Fatalf("exec failure beside a cut descriptor returned %+v, want %+v", got, want)
+			t.Fatalf("exec failure returned %+v, want %+v", got, want)
 		}
 		if err != ServiceExecFailed || !got.MayHaveChanged || !called || serviceBlocked(t) != mask.Val[0] {
 			t.Fatal("exec return or mask restoration")
@@ -221,6 +223,10 @@ func TestServiceExec(t *testing.T) {
 		if _, err := Start(t.Context(), r.Root); err != ServiceExecFailed {
 			t.Fatal("inert program must fail exec")
 		}
+	}
+	t.Run("failure", func(t *testing.T) {
+		t.Run("fresh", func(t *testing.T) { failExec(t, ServiceDescriptorNone) })
+		t.Run("cut", func(t *testing.T) { failExec(t, ServiceDescriptorCut) })
 	})
 	probe := func(t *testing.T, described, repair bool) {
 		r, _ := serviceFixture(t)

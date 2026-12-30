@@ -116,7 +116,7 @@ func TestPrepareBinding(t *testing.T) {
 				}
 				requireFixtureOK(t, os.WriteFile(path, append(raw, '\n'), 0600))
 				var err error
-				saved, err = os.Stat(path)
+				saved, err = os.Lstat(path)
 				requireFixtureOK(t, err)
 				savedBytes, err = os.ReadFile(path)
 				requireFixtureOK(t, err)
@@ -129,9 +129,9 @@ func TestPrepareBinding(t *testing.T) {
 				t.Fatal("preparation did not preserve or replace the binding at the expected revision")
 			}
 			if saved != nil {
-				info, err := os.Stat(path)
+				info, err := os.Lstat(path)
 				requireFixtureOK(t, err)
-				if statInode(saved) != statInode(info) {
+				if !os.SameFile(saved, info) || info.Mode() != saved.Mode() {
 					t.Fatal("preparation rewrote the right binding")
 				}
 				raw, err := os.ReadFile(path)

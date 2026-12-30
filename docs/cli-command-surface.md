@@ -7063,11 +7063,12 @@ files may already be gone.
 
 Run `witself local start --root PATH` on Linux amd64 to launch the installed
 generation in this terminal. The command verifies the program of the activated
-generation, compares `binding.json` with it, and replaces itself with what the
-installation's entry names. It keeps the same PID, process group and standard
-streams. It prints no success receipt. Press Ctrl-C to request a clean shutdown
-of the host and its children. A forced kill can leave children running. The
-next host reconciles the journal and stops surviving children before startup.
+generation, checks that `binding.json` names that generation and its activation,
+and replaces itself with what the installation's entry names. It keeps the same
+PID, process group and standard streams. It prints no success receipt. Press
+Ctrl-C to request a clean shutdown of the host and its children. A forced kill
+can leave children running. The next host reconciles the journal and stops
+surviving children before startup.
 After a forced kill, `state` stays `running` while the children survive, but
 `ready` is false until a host runs again. Then `ready` can briefly be true for
 the previous server until the new host stops it. Before restarting, note the
@@ -7100,12 +7101,12 @@ adds how to use [`witself local repair`](#witself-local-repair) to the message
 for `state_refused`, and `register` also to the one for `registered_unhealthy`.
 When the refusal can come from a lost entry or a lost `binding.json`, both
 commands add that `witself local repair` may fix it if the cell is stopped.
-This follows `service_conflict` when the command has read a service record that
-names the installation's entry or has found none, as well as `exec_failed` and
-`registered_unhealthy` without a confirmed fault. For a systemd service record
-that an earlier build wrote, `service_conflict` says that this build cannot
-start the cell. Remove the installation and install again. The removal
-deletes the database and every checkpoint below `recovery/`.
+This follows `service_conflict` when the command has recognized the service
+record as one of this installation that names its entry, or has found none, as
+well as `exec_failed` and `registered_unhealthy` without a confirmed fault. For
+a systemd service record that an earlier build wrote, `service_conflict` says
+that this build cannot start the cell. Remove the installation and install
+again. The removal deletes the database and every checkpoint below `recovery/`.
 
 | Reason | Message |
 |---|---|
@@ -7160,11 +7161,12 @@ record. `start` and `register` then answer `service_conflict` before they write
 anything, and the repair that writes the entry again says not to start the
 cell if a removal was cut off. Once a repair has written the entry, a start
 can no longer see that a removal was cut off. If the entry still names an
-earlier generation that is installed, and `binding.json` is right, a
-foreground start ends with that program's own words,
-`witself-service-host: start refused: handoff_transition_invalid`, and exit
-code 6. The command has already been replaced. Run the same repair before
-trying again.
+earlier generation that is installed, `binding.json` is right and nothing else
+refuses the start first, the command runs that earlier program, which ends with
+its own words,
+`witself-service-host: start refused: handoff_transition_invalid`, and exit code
+6. The command has already been replaced. Run the same repair before trying
+again.
 
 If an earlier build installed the cell and nobody ever started it, its own
 host refuses with `witself-service-host: start refused: service_mismatch` and
@@ -7274,7 +7276,7 @@ programs that stop it. An unfinished update, a user manager that cannot be
 reached while a unit is recorded, or a process that removal cannot check can
 make the removal refuse before it reaches that step, with their own answers.
 From the first start, the service record names the entry and `binding.json`
-names the activation. Earlier builds write neither.
+names the activation.
 
 If the manager is unreachable, removal can proceed only when there is
 no `service/registered` record or both recorded entries are gone. All unit
@@ -7349,7 +7351,8 @@ Ctrl-C ends only the wait: the unit stays registered and may still be starting,
 and the same command can be repeated. Repeating it on a healthy unit observes
 the host without rewriting intent or restarting it. On a registered cell
 that is to run and has no fault, a repeat answers `service_conflict` when
-`binding.json` is missing or damaged, even while the host runs. Registration
+`binding.json` is missing or damaged, even while the host runs, unless the user
+manager cannot be reached or another command holds the cell. Registration
 refuses a unit that an earlier build registered and leaves it alone.
 
 The message begins “The unit is registered and healthy.” or “The unit was
@@ -7380,12 +7383,11 @@ fault. The entry is the link `witself-service-host` directly in the installation
 folder; it names the service host of the activated generation. It then looks
 after the record `binding.json` in the folder `service`, which names the
 activated generation. The first start writes `binding.json` and a service
-record naming the entry. Earlier builds write neither. After checking the
-entry and binding, the command settles an interrupted start or stop, stops the
-programs of this cell that still run, and clears the fault. It starts nothing,
-deletes no user data, does not contact systemd and never changes
-the requested state. It does not remove the cause of the fault: find that first,
-or the cell can fault again.
+record naming the entry. After checking the entry and binding, the command
+settles an interrupted start or stop, stops the programs of this cell that still
+run, and clears the fault. It starts nothing, deletes no user data, does not
+contact systemd and never changes the requested state. It does not remove the
+cause of the fault: find that first, or the cell can fault again.
 
 | Flag | Description |
 |---|---|
@@ -7529,9 +7531,10 @@ no unit is recorded, ending the process by hand also frees the removal.
 The same limits apply when an earlier build prepared the service and a
 recorded program of the cell still runs. If the trust records are older than
 the installation, the service record names the entry and the cell has lost
-`binding.json`, repair cannot restore it, and removal has no programs to stop
-the cell even with the user manager. End the process by hand, then remove the
-installation.
+`binding.json`, repair cannot restore it, and removal has no programs to stop a
+PostgreSQL that still runs without its host, even with the user manager. Make
+sure that the PostgreSQL process is this installation's, end it by hand, and
+then remove the installation.
 
 **After a failure, or `none` after a change.** By then the command may have
 written the entry `witself-service-host` or the record `binding.json`, added

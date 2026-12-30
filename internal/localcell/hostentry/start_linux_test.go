@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -252,9 +253,17 @@ func requireStoppedPreparation(t *testing.T, root, installation string, revision
 	if err != nil || !bytes.Contains(raw, []byte(`"args": []`)) {
 		t.Fatal("stored payload arguments are not an empty array")
 	}
-	info, err := os.Lstat(filepath.Join(dir, "control.secret"))
+	secret := filepath.Join(dir, "control.secret")
+	info, err := os.Lstat(secret)
 	if err != nil || info.Mode() != 0600 {
 		t.Fatal("prepared control secret is absent or has the wrong mode")
+	}
+	encoded, err := os.ReadFile(secret)
+	if err != nil || len(encoded) != 43 {
+		t.Fatal("prepared control secret must contain 43 encoded bytes")
+	}
+	if decoded, err := base64.RawURLEncoding.DecodeString(string(encoded)); err != nil || len(decoded) != 32 {
+		t.Fatal("prepared control secret must decode to 32 bytes")
 	}
 	if got := bindingAt(t, dir); got != binding {
 		t.Fatal("preparation did not preserve or replace the binding at the expected revision")

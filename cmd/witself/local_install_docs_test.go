@@ -166,7 +166,7 @@ func TestLocalInstallGuide(t *testing.T) {
 			"Run the command again. If it says the same, remove the name `binding.json` by hand, and then run the command again.",
 		}},
 		{"### `witself local start`", "### `witself local register`", []string{
-			"The command verifies the program of the activated generation, compares `binding.json` with it, and replaces itself with what the installation's entry names.",
+			"Run `witself local start --root PATH` on Linux amd64 to launch the installed generation in this terminal. The command verifies the program of the activated generation, checks that `binding.json` names that generation and its activation, and replaces itself with what the installation's entry names.",
 			"After a forced kill, `state` stays `running` while the children survive, but `ready` is false until a host runs again. Then `ready` can briefly be true for the previous server until the new host stops it.",
 			"Before restarting, note the `pid` in `ROOT/run/server.json`; then wait until `status` shows `running`, after any `busy` period, with a different `pid`.",
 			"no `service/registered` record or both recorded entries are gone",
@@ -183,18 +183,16 @@ func TestLocalInstallGuide(t *testing.T) {
 			"If PostgreSQL of this installation still runs then, the removal still needs the programs that stop it.",
 			"An unfinished update, a user manager that cannot be reached while a unit is recorded, or a process that removal cannot check can make the removal refuse before it reaches that step, with their own answers.",
 			"From the first start, the service record names the entry and `binding.json` names the activation.",
-			"Earlier builds write neither.",
 			"If the cell cannot be started and has a service record, run the removal from a login where the user manager is reachable.",
 			"Other reasons have these messages, with three exceptions.",
 			"When either command confirms a fault, it adds how to use [`witself local repair`](#witself-local-repair) to the message for `state_refused`, and `register` also to the one for `registered_unhealthy`.",
-			"When the refusal can come from a lost entry or a lost `binding.json`, both commands add that `witself local repair` may fix it if the cell is stopped.",
-			"This follows `service_conflict` when the command has read a service record that names the installation's entry or has found none, as well as `exec_failed` and `registered_unhealthy` without a confirmed fault.",
+			"When the refusal can come from a lost entry or a lost `binding.json`, both commands add that `witself local repair` may fix it if the cell is stopped. This follows `service_conflict` when the command has recognized the service record as one of this installation that names its entry, or has found none, as well as `exec_failed` and `registered_unhealthy` without a confirmed fault.",
 			"For a systemd service record that an earlier build wrote, `service_conflict` says that this build cannot start the cell. Remove the installation and install again. The removal deletes the database and every checkpoint below `recovery/`.",
 			"It also covers a missing or damaged `service/binding.json` or one that names another activation, a service prepared by an earlier build, and a cell with neither the entry nor a service record.",
 			"The command executes the installation's entry, the link `witself-service-host` in the installation folder. If the entry or `binding.json` is lost, end a host that still runs, run `witself local repair`, and start again.",
 			"If a removal of this cell was cut off, do not start the cell. Run `witself local remove` again. Once such a removal has begun to delete data, the cell has neither the entry nor a service record.",
 			"`start` and `register` then answer `service_conflict` before they write anything, and the repair that writes the entry again says not to start the cell if a removal was cut off. Once a repair has written the entry, a start can no longer see that a removal was cut off.",
-			"If the entry still names an earlier generation that is installed, and `binding.json` is right, a foreground start ends with that program's own words, `witself-service-host: start refused: handoff_transition_invalid`, and exit code 6.",
+			"Once a repair has written the entry, a start can no longer see that a removal was cut off. If the entry still names an earlier generation that is installed, `binding.json` is right and nothing else refuses the start first, the command runs that earlier program, which ends with its own words, `witself-service-host: start refused: handoff_transition_invalid`, and exit code 6.",
 			"The command has already been replaced. Run the same repair before trying again.",
 			"If an earlier build installed the cell and nobody ever started it, its own host refuses with `witself-service-host: start refused: service_mismatch` and exit code 6. The repair answers `none`. Remove the installation with `witself local remove` and install again. The removal deletes the database and every checkpoint below `recovery/`.",
 			"Start and register an installation with the `witself` that installed it, or with a newer one. An older `witself` can write a service record of an earlier kind at the first start, and the installed host refuses that record. A first foreground start then ends with `service_mismatch`, and a first registration with `registered_unhealthy`. The cell has never run and holds nothing that you stored. Remove it with `witself local remove` and install it again.",
@@ -202,7 +200,7 @@ func TestLocalInstallGuide(t *testing.T) {
 		{"### `witself local register`", "### `witself local repair`", []string{
 			"If the unit’s own host or its service records show a fault while the command confirms that host, the message names [`witself local repair`](#witself-local-repair). The reason is `registered_unhealthy` if this command registered the unit, which then stays registered. Otherwise it is `state_refused`. Run `register` again after the repair.",
 			"If the manager reports the unit that this command registered as failed, the reason is `registered_unhealthy` and the message says that `witself local repair` may help if the cell is stopped. `witself local status` still shows whether the cell is `faulted`.",
-			"On a registered cell that is to run and has no fault, a repeat answers `service_conflict` when `binding.json` is missing or damaged, even while the host runs.",
+			"Repeating it on a healthy unit observes the host without rewriting intent or restarting it. On a registered cell that is to run and has no fault, a repeat answers `service_conflict` when `binding.json` is missing or damaged, even while the host runs, unless the user manager cannot be reached or another command holds the cell.",
 			"Registration refuses a unit that an earlier build registered and leaves it alone.",
 			"The command does not confirm a fault that the service record already held when it began. While the host of that cell still runs, the reason is `busy` and the message does not name `witself local repair`, but `witself local status` shows `faulted`.",
 		}},
@@ -249,11 +247,8 @@ func TestLocalInstallGuide(t *testing.T) {
 			"`witself local repair` cannot end that program. `witself local start` is refused for such a cell. Remove the cell from a login where the systemd user manager is reachable. Without that manager the removal answers `manager_unavailable` if a unit is recorded and `busy` if none is. Where no unit is recorded, ending the process by hand also frees the removal.",
 			"By then the command may have written the entry `witself-service-host` or the record `binding.json`, added journal records,",
 			"It then looks after the record `binding.json` in the folder `service`, which names the activated generation. The first start writes `binding.json` and a service record naming the entry.",
-			"Earlier builds write neither.",
 			"A `binding.json` that names another activation is brought up to date. One that is missing or damaged is written new if the service record names the entry as its host, and is otherwise left alone.",
-			"The same limits apply when an earlier build prepared the service and a recorded program of the cell still runs.",
-			"If the trust records are older than the installation, the service record names the entry and the cell has lost `binding.json`, repair cannot restore it, and removal has no programs to stop the cell even with the user manager.",
-			"End the process by hand, then remove the installation.",
+			"The same limits apply when an earlier build prepared the service and a recorded program of the cell still runs. If the trust records are older than the installation, the service record names the entry and the cell has lost `binding.json`, repair cannot restore it, and removal has no programs to stop a PostgreSQL that still runs without its host, even with the user manager. Make sure that the PostgreSQL process is this installation's, end it by hand, and then remove the installation.",
 			"If `binding.json` is in the way, an entry that is missing or out of date is not restored either until that name is removed, and the message then names only `binding.json`.",
 			"| The entry or `binding.json` was not checked, or not replaced, because | What to do |",
 			"| The command was cancelled before it checked the entry, or before it wrote `binding.json` again. The message says this beside `none` only. | Run the command again. |",
@@ -281,8 +276,10 @@ func TestLocalInstallGuide(t *testing.T) {
 	}
 	research, err := os.ReadFile("../../docs/research/local-cell/component-set-trust.md")
 	liMust(t, err)
-	if !strings.Contains(strings.Join(strings.Fields(string(research)), " "), "The service record of an installed cell does not hold this payload: it names the installation's entry and a placeholder generation, and `binding.json` names the activated one.") {
-		t.Error("component-set guide missing the service record and binding distinction")
+	_, activation, found := strings.Cut(strings.ReplaceAll(string(research), "\r\n", "\n"), "\n\n`Activate` is the sole generation producer")
+	activation, _, ended := strings.Cut(activation, "\n\n")
+	if !found || !ended || !strings.Contains(strings.Join(strings.Fields(activation), " "), "It does not execute the host. The service record that a first start writes does not hold this payload: it names the installation's entry and a placeholder generation. `binding.json` names the activated generation once its publication has succeeded; until then the activation journal decides.") {
+		t.Error("component-set guide activation paragraph missing the service record and binding distinction")
 	}
 	repair := installGuide(t, "### `witself local repair`", "## First Implementation Slice")
 	for _, claim := range localRepairUnproven {

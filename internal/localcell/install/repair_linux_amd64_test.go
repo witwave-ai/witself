@@ -172,11 +172,18 @@ func TestRepairStopProgramsFromBinding(t *testing.T) {
 			if row.live {
 				alive = repairEntryLive(t, root)
 			} else if row.name == "old_absent_dead" || row.name == "old_damaged_dead" {
-				pid := exitedRemovalPID(t)
-				if _, alive := removeChildIdentity(t, pid); alive {
-					t.Fatal("earlier installation's process fixture did not exit")
+				pid := removeChild(t)
+				identity, running := removeChildIdentity(t, pid)
+				if !running {
+					t.Fatal("earlier installation's process fixture did not start")
 				}
-				removeProcess(t, root, "server", pid, "exited-fixture")
+				removeProcess(t, root, "server", pid, identity)
+				removeMust(t, unix.Kill(pid, unix.SIGKILL))
+				// Leave reaping to removeChild's cleanup so the PID cannot be reused during repair.
+				removeMust(t, unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil))
+				if after, running := removeChildIdentity(t, pid); running || after != identity {
+					t.Fatal("earlier installation's process fixture did not exit with its recorded identity")
+				}
 			}
 			tree := removeSnapshot(t, root)
 			got := Repair(t.Context(), root)

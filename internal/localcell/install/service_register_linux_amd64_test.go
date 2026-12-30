@@ -453,7 +453,8 @@ func TestServiceRegister(t *testing.T) {
 		{"apply-error", ServiceRegistrationFailed, 1, false}, {"apply-lost", ServiceRegistrationFailed, 1, false}, {"apply-owner", ServiceConflict, 1, false},
 		{"cancel-inspect", ServiceCancelled, 0, false}, {"cancel-plan", ServiceCancelled, 0, false}, {"cancel-apply-error", ServiceCancelled, 1, false},
 		{"cancel-apply", ServiceRegisteredUnhealthy, 1, false}, {"cancel-status", ServiceRegisteredUnhealthy, 1, false},
-		{"early-exit", ServiceRegisteredUnhealthy, 1, false}, {"unit-failed", ServiceRegisteredUnhealthy, 1, false}, {"fails-late", ServiceRegisteredUnhealthy, 1, false}, {"deferred", "", 1, false}, {"generation", ServiceRegisteredUnhealthy, 1, false},
+		{"early-exit", ServiceRegisteredUnhealthy, 1, false}, {"early-exit-cut", ServiceRegisteredUnhealthy, 1, false},
+		{"unit-failed", ServiceRegisteredUnhealthy, 1, false}, {"fails-late", ServiceRegisteredUnhealthy, 1, false}, {"deferred", "", 1, false}, {"generation", ServiceRegisteredUnhealthy, 1, false},
 		{"peer", ServiceRegisteredUnhealthy, 1, false}, {"last-peer", ServiceRegisteredUnhealthy, 1, false}, {"replaced", ServiceRegisteredUnhealthy, 1, false},
 		{"unhealthy", ServiceRegisteredUnhealthy, 1, false}, {"desired", ServiceRegisteredUnhealthy, 1, false}, {"state", ServiceRegisteredUnhealthy, 1, false},
 		{"inflight", ServiceRegisteredUnhealthy, 1, false}, {"status-busy", "", 1, false}, {"status-not-ready", "", 1, false}, {"status-error", ServiceStatusUnavailable, 1, false},
@@ -465,13 +466,15 @@ func TestServiceRegister(t *testing.T) {
 		{"inactive", "", 1, false}, {"inactive-foreground", ServiceBusy, 0, false}, {"busy-unregistered", ServiceBusy, 0, false},
 		{"failed-before", "", 1, false}, {"repeat", "", 0, true}, {"repeat-busy", "", 0, true}, {"repeat-tick", "", 0, true}, {"repeat-timeout", ServiceBusy, 0, true},
 	} {
+		earlyExit := tc.name == "early-exit" || tc.name == "early-exit-cut"
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			root, payload := root, payload
-			if tc.name == "early-exit" {
-				r, _ := serviceFixture(t)
-				root, payload = r.Root, removeStage(t, r.Root)
+			if earlyExit {
+				fresh, _ := serviceFixture(t)
+				root, payload = fresh.Root, removeStage(t, fresh.Root)
+				defer serviceGuards(t, root, false, false)
 			}
 			home := t.TempDir()
 			t.Setenv("WITSELF_HOME", home)
@@ -481,19 +484,24 @@ func TestServiceRegister(t *testing.T) {
 			owned := tc.repeat || inactive || tc.name == "failed-before"
 			var old localcell.ServiceDescriptor
 			if tc.name != "first" && tc.name != "early-exit" {
-				// Focused -run cases also start with settled running intent.
 				removeMust(t, base.prepare(ctx, root, r.InstallationID))
-				cell, err := localcell.New(localcell.Config{Root: root})
-				removeMust(t, err)
-				removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
+				if !earlyExit {
+					// Focused -run cases also start with settled running intent.
+					cell, err := localcell.New(localcell.Config{Root: root})
+					removeMust(t, err)
+					removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
+				}
 				old = serviceDescriptor(t, root)
 				if tc.name == "inactive-foreground" || tc.repeat {
 					removeHeld(t, root, ".service-host.lock")
 				}
 			}
 			before := serviceTree(t, root)
-			if tc.name == "early-exit" {
-				repairEntryAbsent(t, root, registrationRecord, removeDescriptor)
+			if earlyExit {
+				repairEntryAbsent(t, root, registrationRecord)
+				if tc.name == "early-exit" {
+					repairEntryAbsent(t, root, removeDescriptor)
+				}
 			}
 			c := base
 			var events []string
@@ -598,7 +606,7 @@ func TestServiceRegister(t *testing.T) {
 				if err != nil || string(raw) != want {
 					t.Fatal("rendered unit differs")
 				}
-				if tc.name == "early-exit" {
+				if earlyExit {
 					paths := plannedPaths(m, p.Spec)
 					if got, err := readRegistration(root, removeID); err != nil || got != paths || got == (unitPaths{}) {
 						t.Fatal("first registration did not publish its record before Apply")
@@ -702,7 +710,7 @@ func TestServiceRegister(t *testing.T) {
 				if applies == 1 {
 					serviceGuards(t, root, false, false)
 				}
-				if inactive && applies == 0 || tc.name == "early-exit" {
+				if inactive && applies == 0 || earlyExit {
 					return 0
 				}
 				if tc.name == "unit-failed" || tc.name == "failed-before" && applies == 0 || tc.name == "fails-late" && pids > 1 {
@@ -786,14 +794,21 @@ func TestServiceRegister(t *testing.T) {
 			if applies != tc.applies || got.InstallationID != removeID || got.MayHaveChanged != (backfill || prepares != 0 && tc.name != "inactive-foreground") {
 				t.Fatalf("unexpected effects %v", events)
 			}
-			if tc.name == "early-exit" {
-				want := ServiceResult{InstallationID: removeID, MayHaveChanged: true, DescriptorKind: ServiceDescriptorNone}
+			if earlyExit {
+				kind := ServiceDescriptorNone
+				if tc.name == "early-exit-cut" {
+					kind = ServiceDescriptorCut
+				}
+				want := ServiceResult{InstallationID: removeID, MayHaveChanged: true, DescriptorKind: kind}
 				if got != want {
 					t.Fatalf("first registration with early exit returned %+v, want %+v", got, want)
 				}
 				paths := plannedPaths(m, plan.Spec)
 				if raw := string(fixtureBytes(t, path)); raw != "v1\x00"+paths.unit+"\x00"+paths.link {
 					t.Fatal("first registration did not retain its record after the early exit")
+				}
+				if pids != 2 || pauses != 2 || peers != 0 || controls != 0 {
+					t.Fatalf("early exit confirmation made %d process queries, %d pauses, %d peer queries and %d control calls, want 2, 2, 0 and 0", pids, pauses, peers, controls)
 				}
 			}
 			wantClocks := 1
@@ -841,7 +856,9 @@ func TestServiceRegister(t *testing.T) {
 				t.Fatal("saved sign-in changed")
 			}
 		})
-		serviceGuards(t, root, false, false)
+		if !earlyExit {
+			serviceGuards(t, root, false, false)
+		}
 	}
 }
 
