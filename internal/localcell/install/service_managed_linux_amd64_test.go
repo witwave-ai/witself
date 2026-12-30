@@ -1356,21 +1356,6 @@ func (s *managedService) expectUnitRefusal(word string) {
 	})
 }
 
-func requireNativeForegroundRefusal(t *testing.T, cli, root, word string) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, cli, "local", "start", "--root", root)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	raw, err := cmd.Output()
-	var failure *exec.ExitError
-	if !errors.As(err, &failure) || failure.ExitCode() != 6 || len(raw) != 0 ||
-		stderr.String() != "witself-service-host: start refused: "+word+"\n" {
-		t.Fatal("foreground host did not return its admission refusal")
-	}
-}
-
 func (s *managedService) checkUnchangedRefusal(action string, refuse func()) {
 	t := s.t
 	t.Helper()
@@ -1408,15 +1393,29 @@ func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentS
 	entry := filepath.Join(s.root, repairEntryName)
 	repairEntryGone(t, s.root, repairEntryName)
 	removeMust(t, os.Symlink(before, entry))
-	s.checkUnchangedRefusal("unit refusal with the activated binding", func() {
-		s.expectUnitRefusal("handoff_transition_invalid")
-	})
-	s.checkUnchangedRefusal("foreground refusal with the activated binding", func() {
-		requireNativeForegroundRefusal(t, s.cli, s.root, "handoff_transition_invalid")
-	})
+	active := nativeHandoverBinding(t, s.root)
+	pair := serviceActiveRecord(t, s.root)
+	if active.Generation != pair.Generation || active.ActivationRevision != pair.ActivationRevision {
+		t.Fatal("fixture binding did not name the activated pair")
+	}
+	cfg, err := configuration(s.root, g)
+	removeMust(t, err)
+	s.cell, err = localcell.New(cfg)
+	removeMust(t, err)
+	s.manager(t.Context(), "start")
+	s.observed("running")
+	s.registered(true)
+	requireNativeHandoverProjection(t, s.root, before, active)
+	s.recordChildren(t.Context())
+	s.manager(t.Context(), "stop")
+	s.childrenLive(false)
+	cmd := s.foreground()
+	requireNativeHandoverProjection(t, s.root, before, active)
+	s.recordChildren(t.Context())
+	s.reap(cmd, false)
 	serviceWriteBinding(t, s.root, old)
 	s.checkUnchangedRefusal("unit refusal with the predecessor binding", func() {
-		s.expectUnitRefusal("handoff_transition_invalid")
+		s.expectUnitRefusal("service_mismatch")
 	})
 	// With the stale pair the CLI refuses before exec. The unit still starts
 	// the predecessor image directly, as shown by the refusal above.

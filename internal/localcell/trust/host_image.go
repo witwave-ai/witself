@@ -6,24 +6,38 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 )
 
 // The kernel link follows this process's loaded file even after its name changes.
 // The reader checks the open file. Systems without this link refuse.
 const loadedHostLink = "/proc/self/exe"
 
-// ObserveRunningHost checks the loaded service host and journal before the full
-// observation of the activated generation. The caller must hold
-// .service-host.lock throughout and pass the executable name the kernel gives
-// for this process. That name distinguishes generations with identical bytes.
-// Commands use ObserveHostStart.
-func ObserveRunningHost(ctx context.Context, root, generation, executable string) (HostStart, error) {
-	return observeRunningHost(ctx, root, generation, executable, func() (HostIdentity, error) {
+const (
+	// ReasonHandoverRepeated refuses a second replacement in one start.
+	ReasonHandoverRepeated Reason = "handover_repeated"
+	// ReasonHandoverFailed refuses an unusable target or a failed replacement.
+	ReasonHandoverFailed Reason = "handover_failed"
+)
+
+type hostJournalRead struct {
+	id      string
+	journal HandoffJournal
+}
+
+// ObserveRunningHost checks the loaded host under the caller's lifetime lock.
+// The caller passes the executable name the kernel gives for this process,
+// which distinguishes generations with identical bytes. A handover result
+// permits only replacement with the named program. Commands use ObserveHostStart.
+func ObserveRunningHost(ctx context.Context, root, generation, executable string, marked bool) (HostStart, error) {
+	return observeRunningHost(ctx, root, generation, executable, marked, func() (HostIdentity, error) {
 		return readLoadedHost(loadedHostLink)
 	})
 }
 
-func observeRunningHost(ctx context.Context, root, generation, executable string, loaded func() (HostIdentity, error)) (HostStart, error) {
+func observeRunningHost(ctx context.Context, root, generation, executable string, marked bool, loaded func() (HostIdentity, error)) (HostStart, error) {
 	if ctx.Err() != nil {
 		return HostStart{}, ReasonStateIO
 	}
@@ -31,12 +45,16 @@ func observeRunningHost(ctx context.Context, root, generation, executable string
 	if err != nil {
 		return HostStart{}, ReasonPayloadIdentity
 	}
-	journal, err := readHostJournal(root)
+	before, err := readHostJournal(root)
 	if err != nil {
 		return HostStart{}, err
 	}
-	if err := decideHostStart(journal, generation, executable, image); err != nil {
+	target, err := decideHostStart(before.journal, generation, executable, image, marked)
+	if err != nil {
 		return HostStart{}, err
+	}
+	if target != nil {
+		return checkHandover(root, before, target)
 	}
 	observed, err := observeHostStart(ctx, root, generation, executable)
 	if err != nil {
@@ -83,47 +101,74 @@ func readLoadedHost(name string) (HostIdentity, error) {
 
 // readHostJournal checks the installation's structure around one journal read.
 // The channel receipt and trust state are checked by metadata alone.
-func readHostJournal(root string) (HandoffJournal, error) {
-	var journal HandoffJournal
-	err := readInstallation(root, func(string) error {
+func readHostJournal(root string) (hostJournalRead, error) {
+	var result hostJournalRead
+	err := readInstallation(root, func(id string) error {
+		result.id = id
 		var err error
-		journal, err = loadHandoff(root)
+		result.journal, err = loadHandoff(root)
 		return err
 	})
 	if err != nil {
-		return HandoffJournal{}, reasonOf(err)
+		return hostJournalRead{}, reasonOf(err)
 	}
-	return journal, nil
+	return result, nil
 }
 
-// decideHostStart accepts the activated generation's own program. The journal
-// reader has verified that previously activated rows have receipts and pairs.
-func decideHostStart(journal HandoffJournal, generation, executable string, image HostIdentity) error {
+// decideHostStart returns S's receipt only when the caller must hand over.
+// Two nil results mean that the full observation must follow.
+func decideHostStart(journal HandoffJournal, generation, executable string, image HostIdentity, marked bool) (*ActivationReceipt, error) {
 	active := ""
 	for name, row := range journal.Generations {
 		switch row.State {
 		case "activating":
-			return ReasonHandoffTransition
+			return nil, ReasonHandoffTransition
 		case "activated":
 			active = name
 		}
 	}
 	if active == "" {
-		return ReasonHandoffTransition
+		return nil, ReasonHandoffTransition
 	}
 	row := journal.Generations[active]
 	if generation == active && recordedHost(row.Receipt, executable, image) {
-		return nil
+		return nil, nil
 	}
-	// The preceding generation's own program refuses until LC-HOST-HANDOVER1.
 	if p := row.Predecessor; p.Generation == generation {
 		previous := journal.Generations[generation]
 		if (previous.State == "superseded" || previous.State == "retired") && previous.Revision == p.Revision &&
 			len(previous.Receipt.Args) == 0 && recordedHost(previous.Receipt, executable, image) {
-			return ReasonHandoffTransition
+			if marked {
+				return nil, ReasonHandoverRepeated
+			}
+			return row.Receipt, nil
 		}
 	}
-	return ReasonPayloadIdentity
+	return nil, ReasonPayloadIdentity
+}
+
+func handoverReceipt(root string, receipt *ActivationReceipt) bool {
+	dir := filepath.Join(root, "payload", receipt.Generation) + string(filepath.Separator)
+	return len(receipt.Args) == 0 && filepath.IsAbs(receipt.Host) &&
+		filepath.Clean(receipt.Host) == receipt.Host && strings.HasPrefix(receipt.Host, dir)
+}
+
+func checkHandover(root string, before hostJournalRead, receipt *ActivationReceipt) (HostStart, error) {
+	if !handoverReceipt(root, receipt) {
+		return HostStart{}, ReasonHandoverFailed
+	}
+	image, err := readHostIdentity(receipt.Host)
+	if err != nil || !recordedHost(receipt, receipt.Host, image) {
+		return HostStart{}, ReasonHandoverFailed
+	}
+	after, err := readHostJournal(root)
+	if err != nil {
+		return HostStart{}, err
+	}
+	if !reflect.DeepEqual(before, after) {
+		return HostStart{}, ReasonStateInvalid
+	}
+	return HostStart{Handover: receipt.Host}, nil
 }
 
 // The receipt's path distinguishes generations with identical bytes. A

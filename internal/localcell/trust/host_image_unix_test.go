@@ -77,7 +77,7 @@ type runningHostClaim struct {
 }
 
 func (claim runningHostClaim) observe(ctx context.Context, root string) (HostStart, error) {
-	return observeRunningHost(ctx, root, claim.generation, claim.executable, func() (HostIdentity, error) {
+	return observeRunningHost(ctx, root, claim.generation, claim.executable, false, func() (HostIdentity, error) {
 		return claim.image, nil
 	})
 }
@@ -108,7 +108,7 @@ func TestHostDecision(t *testing.T) {
 		}
 		return row
 	}
-	run := func(label, generation string, journal HandoffJournal, edit func(*runningHostClaim), want error) {
+	run := func(label, generation string, journal HandoffJournal, edit func(*runningHostClaim), want error, marked bool, replace bool) {
 		t.Run(label, func(t *testing.T) {
 			raw, err := encodeHandoffJournal(journal)
 			if err != nil {
@@ -127,8 +127,12 @@ func TestHostDecision(t *testing.T) {
 			if edit != nil {
 				edit(&claim)
 			}
-			if err := decideHostStart(journal, generation, claim.executable, claim.image); err != want {
-				t.Fatalf("D1 %s decision was %v, want %v", label, err, want)
+			var receipt *ActivationReceipt
+			if replace {
+				receipt = journal.Generations[active].Receipt
+			}
+			if got, err := decideHostStart(journal, generation, claim.executable, claim.image, marked); got != receipt || err != want {
+				t.Fatalf("D1 %s decision was %v with target present %t, want %v with target present %t", label, err, got != nil, want, receipt != nil)
 			}
 		})
 	}
@@ -142,7 +146,7 @@ func TestHostDecision(t *testing.T) {
 		journal.Generations[active] = acceptedRow(active, "activated", 12, HandoffPredecessor{Generation: previous, Revision: 7})
 		return journal
 	}
-	run("6_empty", other, empty(), nil, ReasonHandoffTransition)
+	run("6_empty", other, empty(), nil, ReasonHandoffTransition, false, false)
 	for _, state := range []string{"staged", "activating", "faulted"} {
 		journal := empty()
 		row := terminal(state, false)
@@ -150,49 +154,51 @@ func TestHostDecision(t *testing.T) {
 			row.Predecessor = &HandoffPredecessor{}
 		}
 		journal.Generations[other] = row
-		run("6_"+state, other, journal, nil, ReasonHandoffTransition)
+		run("6_"+state, other, journal, nil, ReasonHandoffTransition, false, false)
 	}
 	for _, mode := range []string{"bound", "unbound"} {
 		journal := base()
 		journal.Generations[other] = terminal("activating", mode == "bound")
-		run("7_own_"+mode, active, journal, nil, ReasonHandoffTransition)
-		run("7_previous_"+mode, previous, journal, nil, ReasonHandoffTransition)
-		run("7_other_"+mode, other, journal, nil, ReasonHandoffTransition)
+		run("7_own_"+mode, active, journal, nil, ReasonHandoffTransition, false, false)
+		run("7_previous_"+mode, previous, journal, nil, ReasonHandoffTransition, false, false)
+		run("7_other_"+mode, other, journal, nil, ReasonHandoffTransition, false, false)
 	}
-	run("8_own", active, base(), nil, nil)
+	run("8_own", active, base(), nil, nil, false, false)
 	withFault := base()
 	withFault.Generations[other] = terminal("faulted", true)
-	run("8_faulted", active, withFault, nil, nil)
-	run("10_superseded", previous, base(), nil, ReasonHandoffTransition)
+	run("8_faulted", active, withFault, nil, nil, false, false)
+	run("10_superseded", previous, base(), nil, nil, false, true)
+	run("9_superseded", previous, base(), nil, ReasonHandoverRepeated, true, false)
 	retired := base()
 	for _, name := range []string{older, previous} {
 		row := retired.Generations[name]
 		row.State = "retired"
 		retired.Generations[name] = row
 	}
-	run("10_retired", previous, retired, nil, ReasonHandoffTransition)
+	run("10_retired", previous, retired, nil, nil, false, true)
+	run("9_retired", previous, retired, nil, ReasonHandoverRepeated, true, false)
 	staged := base()
 	staged.Generations[other] = terminal("staged", false)
-	run("11_staged", other, staged, nil, ReasonPayloadIdentity)
-	run("11_faulted", other, withFault, nil, ReasonPayloadIdentity)
-	run("11_older", older, base(), nil, ReasonPayloadIdentity)
+	run("11_staged", other, staged, nil, ReasonPayloadIdentity, false, false)
+	run("11_faulted", other, withFault, nil, ReasonPayloadIdentity, false, false)
+	run("11_older", older, base(), nil, ReasonPayloadIdentity, false, false)
 	sameRevision := base()
 	sameRevision.Generations[older] = acceptedRow(older, "superseded", 7, HandoffPredecessor{})
-	run("11_older_same_revision", older, sameRevision, nil, ReasonPayloadIdentity)
-	run("11_older_retired", older, retired, nil, ReasonPayloadIdentity)
-	run("11_unknown", other, base(), nil, ReasonPayloadIdentity)
+	run("11_older_same_revision", older, sameRevision, nil, ReasonPayloadIdentity, false, false)
+	run("11_older_retired", older, retired, nil, ReasonPayloadIdentity, false, false)
+	run("11_unknown", other, base(), nil, ReasonPayloadIdentity, false, false)
 	otherPath := base()
 	otherPath.Generations[active].Receipt.Host = "/srv/cell/payload/" + other + "/host"
-	run("11_other_with_active_receipt_path", other, otherPath, nil, ReasonPayloadIdentity)
+	run("11_other_with_active_receipt_path", other, otherPath, nil, ReasonPayloadIdentity, false, false)
 	missingPrevious := base()
 	delete(missingPrevious.Generations, previous)
-	run("11_previous_missing_row", previous, missingPrevious, nil, ReasonPayloadIdentity)
+	run("11_previous_missing_row", previous, missingPrevious, nil, ReasonPayloadIdentity, false, false)
 	wrongRevision := base()
 	wrongRevision.Generations[active].Predecessor.Revision--
-	run("11_previous_revision", previous, wrongRevision, nil, ReasonPayloadIdentity)
+	run("11_previous_revision", previous, wrongRevision, nil, ReasonPayloadIdentity, false, false)
 	wrongArgs := base()
 	wrongArgs.Generations[previous].Receipt.Args = []string{"argument"}
-	run("11_previous_argument", previous, wrongArgs, nil, ReasonPayloadIdentity)
+	run("11_previous_argument", previous, wrongArgs, nil, ReasonPayloadIdentity, false, false)
 	for _, row := range []struct {
 		name string
 		edit func(*runningHostClaim)
@@ -201,12 +207,12 @@ func TestHostDecision(t *testing.T) {
 		{"size", func(c *runningHostClaim) { c.image.Size++ }},
 		{"path", func(c *runningHostClaim) { c.executable += ".different" }},
 	} {
-		run("11_previous_"+row.name, previous, base(), row.edit, ReasonPayloadIdentity)
-		run("11_own_"+row.name, active, base(), row.edit, ReasonPayloadIdentity)
+		run("11_previous_"+row.name, previous, base(), row.edit, ReasonPayloadIdentity, false, false)
+		run("11_own_"+row.name, active, base(), row.edit, ReasonPayloadIdentity, false, false)
 	}
 	noPrevious := base()
 	*noPrevious.Generations[active].Predecessor = HandoffPredecessor{}
-	run("11_no_previous", older, noPrevious, nil, ReasonPayloadIdentity)
+	run("11_no_previous", older, noPrevious, nil, ReasonPayloadIdentity, false, false)
 	t.Run("11_active_argument", func(t *testing.T) {
 		f := activatedHostStartFixture(t)
 		editHostStartJournal(t, f, func(j *HandoffJournal) {
@@ -220,7 +226,7 @@ func TestHostDecision(t *testing.T) {
 		if err != nil {
 			t.Fatal("D1 active argument: could not read fixture host image")
 		}
-		if err := decideHostStart(journal, f.generation.Name, f.host, image); err != nil {
+		if target, err := decideHostStart(journal.journal, f.generation.Name, f.host, image, false); err != nil || target != nil {
 			t.Fatalf("D1 active argument: narrow decision refused: %s", reasonOf(err))
 		}
 		// The full observation rejects the activated receipt's arguments.
@@ -275,12 +281,12 @@ func TestHostDecisionOrder(t *testing.T) {
 		{"damaged", ReasonStateInvalid},
 		{"outdated", ReasonInstallationOutdated},
 		{"too_large", ReasonStateIO},
-		{"largest", ReasonHandoffTransition},
+		{"largest", ""},
 		{"written", ReasonStateInvalid},
 		{"ended", ReasonStateIO},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			root, _, prior, _ := hostDecisionFixture(t)
+			root, own, prior, _ := hostDecisionFixture(t)
 			path := filepath.Join(root, "payload", "handoff.json")
 			write := func(data []byte) {
 				if os.WriteFile(path, data, 0600) != nil {
@@ -315,7 +321,7 @@ func TestHostDecisionOrder(t *testing.T) {
 				wantReads = 0
 			}
 			reads := 0
-			got, err := observeRunningHost(ctx, root, prior.generation, prior.executable, func() (HostIdentity, error) {
+			got, err := observeRunningHost(ctx, root, prior.generation, prior.executable, false, func() (HostIdentity, error) {
 				reads++
 				switch row.name {
 				case "image", "image_first":
@@ -325,7 +331,11 @@ func TestHostDecisionOrder(t *testing.T) {
 				}
 				return prior.image, nil
 			})
-			requireRunningRefusal(t, "D2 "+row.name, got, err, row.want)
+			if row.name == "largest" {
+				requireHandoverStart(t, got, err, own.executable)
+			} else {
+				requireRunningRefusal(t, "D2 "+row.name, got, err, row.want)
+			}
 			if reads != wantReads {
 				t.Fatalf("D2 %s made %d image reads, want %d", row.name, reads, wantReads)
 			}
@@ -348,7 +358,7 @@ func TestHostDecisionNarrow(t *testing.T) {
 		want  Reason
 	}{
 		{"own", own, ReasonStateInvalid},
-		{"previous", prior, ReasonHandoffTransition},
+		{"previous", prior, ""},
 		{"foreign", foreign, ReasonPayloadIdentity},
 	}
 	t.Run("unreadable", func(t *testing.T) {
@@ -380,7 +390,11 @@ func TestHostDecisionNarrow(t *testing.T) {
 					t.Run(program.name, func(t *testing.T) {
 						before := installationSnapshot(t, root)
 						got, err := program.claim.observe(t.Context(), root)
-						requireRunningRefusal(t, "D3 unreadable "+row.name+"/"+program.name, got, err, program.want)
+						if program.name == "previous" {
+							requireHandoverStart(t, got, err, own.executable)
+						} else {
+							requireRunningRefusal(t, "D3 unreadable "+row.name+"/"+program.name, got, err, program.want)
+						}
 						requireUnchangedInstallation(t, root, before)
 					})
 				}
@@ -446,7 +460,7 @@ func TestHostDecisionNarrow(t *testing.T) {
 		}
 		before := installationSnapshot(t, root)
 		got, err := prior.observe(t.Context(), root)
-		requireRunningRefusal(t, "D3 retired", got, err, ReasonHandoffTransition)
+		requireHandoverStart(t, got, err, own.executable)
 		requireUnchangedInstallation(t, root, before)
 	})
 }
@@ -589,7 +603,7 @@ func TestHostDecisionAcrossFullObservation(t *testing.T) {
 				}
 				exchanges++
 			}}
-			got, err := observeRunningHost(ctx, root, own.generation, own.executable, func() (HostIdentity, error) {
+			got, err := observeRunningHost(ctx, root, own.generation, own.executable, false, func() (HostIdentity, error) {
 				if ctx.checks != 1 || exchanges != 0 {
 					t.Fatal("P1 loaded image read did not precede the journal exchange")
 				}
@@ -655,7 +669,7 @@ func TestHostDecisionBinding(t *testing.T) {
 			t.Run("previous", func(t *testing.T) {
 				before := installationSnapshot(t, root)
 				got, err := prior.observe(t.Context(), root)
-				requireRunningRefusal(t, "D5 "+row.name+" binding for preceding program", got, err, ReasonHandoffTransition)
+				requireHandoverStart(t, got, err, own.executable)
 				requireUnchangedInstallation(t, root, before)
 			})
 		})

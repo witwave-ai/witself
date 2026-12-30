@@ -18,6 +18,8 @@ type Start struct {
 	Admission localcell.ServiceHostAdmission
 	Entry     string
 	Pair      localcell.ServiceBindingPair
+	// Handover is set instead of the admission for a replacement.
+	Handover string
 	*lockfile.Guard
 }
 
@@ -27,10 +29,12 @@ func Open(ctx context.Context, root, generation, executable string) (*Start, err
 	return openObserved(ctx, root, generation, executable, trust.ObserveHostStart)
 }
 
-// OpenRunning is Open for the service host's own start: the program that this
-// process was loaded from has to be the activated generation's.
-func OpenRunning(ctx context.Context, root, generation, executable string) (*Start, error) {
-	return openObserved(ctx, root, generation, executable, trust.ObserveRunningHost)
+// OpenRunning holds the lifetime lock for admission or replacement.
+// The caller closes the returned Start on every return.
+func OpenRunning(ctx context.Context, root, generation, executable string, marked bool) (*Start, error) {
+	return openObserved(ctx, root, generation, executable, func(ctx context.Context, root, generation, executable string) (trust.HostStart, error) {
+		return trust.ObserveRunningHost(ctx, root, generation, executable, marked)
+	})
 }
 
 func openObserved(ctx context.Context, root, generation, executable string, observe func(context.Context, string, string, string) (trust.HostStart, error)) (*Start, error) {
@@ -42,6 +46,9 @@ func openObserved(ctx context.Context, root, generation, executable string, obse
 	if err != nil {
 		_ = guard.Close()
 		return nil, err
+	}
+	if observed.Handover != "" {
+		return &Start{Handover: observed.Handover, Guard: guard}, nil
 	}
 	layout, err := Map(root, observed.Generation)
 	if err != nil {

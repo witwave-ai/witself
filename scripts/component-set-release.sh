@@ -365,9 +365,38 @@ pack_program() {
   archive_sbom "$out" "$archive" "$member"
 }
 
+prove_handover() {
+  local tree_path=$1 pack_path=$2 stream=$scratch/handover.json
+  local suite=TestHostHandoverRelease
+  local pkg=github.com/witwave-ai/witself/internal/localcell/install
+  local leaf row status=0
+  (
+    cd "$root" || exit 1
+    WITSELF_HANDOVER_TREE="$tree_path" WITSELF_HANDOVER_PACK="$pack_path" \
+      go test -mod=readonly -json -count=1 -timeout=15m -run '^TestHostHandoverRelease$' ./internal/localcell/install
+  ) 3>&- > "$stream" 2> "$scratch/handover.err" || status=$?
+  for leaf in own previous marked repeated bad_marker other exec_failure; do
+    row=$suite/$leaf
+    jq -es --arg pkg "$pkg" --arg row "$row" '
+      map(select(.Package == $pkg)) |
+      ([.[] | select(.Test == $row and .Action != "output") | .Action] == ["run","pass"]) and
+      all(.[]; (((.Test // "") | startswith($row + "/")) and
+        (.Action == "skip" or .Action == "fail")) | not)
+    ' "$stream" 2> "$scratch/handover-jq.err" || refuse "handover proof failed for $row"
+  done
+  jq -es --arg pkg "$pkg" --arg suite "$suite" '
+    map(select(.Package == $pkg)) |
+    ([.[] | select(.Test == $suite and .Action != "output") | .Action] == ["run","pass"]) and
+    ([.[] | select(.Test == null and .Action != "output") | .Action] == ["start","pass"]) and
+    all(.[]; .Action != "skip" and .Action != "fail")
+  ' "$stream" 2> "$scratch/handover-jq.err" || refuse "handover proof failed for $suite"
+  [[ $status == 0 ]] || refuse "go test failed for $suite"
+}
+
 pack() {
   local input=$1 hosts=$2 postgres=$3 out=$4 records=$5
   local tool=$scratch/component-release tree=$scratch/unpacked member
+  [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || refuse 'handover proof requires Linux amd64'
   receive "$input" "$ORDINARY_SUMS"
   receive "$hosts" "$HOST_SUMS"
   receive "$postgres" "$POSTGRESQL_SUMS"
@@ -404,6 +433,10 @@ pack() {
     if grep -Fxq 'component-release: set refused: program' "$scratch/trial"; then refuse 'assembler refused program'; fi
     refuse 'assembler refused set'
   fi
+  cmp -s "$hosts/witself-service-host" "$tree/service_host/witself-service-host" ||
+    refuse 'packed service host differs from host artifact'
+  prove_handover "$tree" "$out"
+  check_set "$out"
   handover "$out"
 }
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/witwave-ai/witself/internal/localcell"
@@ -20,9 +21,11 @@ var (
 	errIdentity = errors.New("localcell: installation identity differs")
 )
 
-func launch(stderr io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
+func launch(stderr io.Writer, marked bool) int {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stops, end := notifyStops(cancel)
+	defer end()
 	// A broken stderr pipe must not interrupt shutdown or change the exit status.
 	// Ignoring SIGPIPE would also affect child processes.
 	pipe := make(chan os.Signal, 1)
@@ -37,11 +40,15 @@ func launch(stderr io.Writer) int {
 	if !ok {
 		return finish(ctx, stderr, false, errLocation)
 	}
-	start, err := hostentry.OpenRunning(ctx, root, generation, executable)
+	start, err := hostentry.OpenRunning(ctx, root, generation, executable, marked)
 	if err != nil {
 		return finish(ctx, stderr, false, err)
 	}
 	defer func() { _ = start.Close() }()
+	if start.Handover != "" {
+		end()
+		return finish(ctx, stderr, false, handOver(ctx, stops, start.Handover, syscall.Exec))
+	}
 	// A unit names the installation it was rendered for. A unit left behind
 	// must not start a later installation at the same root.
 	if id, ok := os.LookupEnv(localcell.ServiceInstallationEnvironment); ok && id != start.Admission.InstallationID {
@@ -54,6 +61,26 @@ func launch(stderr io.Writer) int {
 	}
 	admitted, err := cell.RunAdmitted(ctx, start.Guard, start.Admission, start.Entry, start.Pair)
 	return finish(ctx, stderr, admitted, err)
+}
+
+func notifyStops(cancel context.CancelFunc) (<-chan os.Signal, func()) {
+	stops := make(chan os.Signal, 1)
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	signal.Notify(stops, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		defer close(done)
+		select {
+		case <-stops:
+			cancel()
+		case <-quit:
+		}
+	}()
+	return stops, sync.OnceFunc(func() {
+		signal.Stop(stops)
+		close(quit)
+		<-done
+	})
 }
 
 func finish(ctx context.Context, stderr io.Writer, admitted bool, err error) int {

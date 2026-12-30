@@ -7181,13 +7181,15 @@ anything, and the repair does not write the entry. A cell whose removal was
 cut off before that has lost no data. Without the entry and the service
 record its `start` and `register` answer `service_conflict` before they write
 anything, and the repair that writes the entry again says not to start the
-cell if a removal was cut off. If the entry still names an earlier generation
-that is installed, `binding.json` is right and nothing else refuses the start
-first, the command runs that earlier program, which ends with its own words
-and exit code 6. The generation directly before the activated one says
-`witself-service-host: start refused: handoff_transition_invalid`. An older
-one ends with `payload_identity_changed` instead. The command has already been
-replaced. Run the same repair before trying again.
+cell if a removal was cut off. A start through an entry that still names the
+generation directly before the activated one, in the foreground or at login,
+hands the start over to the activated generation's host. The binding must
+already name the activated generation. If the earlier program cannot check or
+start the activated one, it refuses with `handover_failed` and exit code 6.
+Check the disk, run `witself local repair` and start again. With an older entry
+the host refuses with `payload_identity_changed` and exit code 6. If the entry
+or binding is stale, stop the host and run `witself local repair` before
+starting again.
 
 The activated generation's own program can also say `payload_identity_changed`
 if its file has changed or it cannot read it. Repair leaves the program file
