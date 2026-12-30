@@ -50,6 +50,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/set_directory.go":             {3, 1}, // Pin the initial pathname before opening the document.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
 	"update_hold_linux.go":               {3, 0}, // Linux compares the initial directory and lock identities with the held and current names.
+	"update_log.go":                      {5, 0}, // Linux-only journal file and directory identity checks.
 	"update_record.go":                   {2, 1},
 }
 

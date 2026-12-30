@@ -93,11 +93,15 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner openUpdateOwnerRecord
 newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes (updateStore).canInitializeUpdateCounter (*updateStore).spendUpdateGeneration
 (updateStore).writeUpdateStoreRecord observeUpdatePreparation (*updateStore).publishUpdatePreparation
+(*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
+(*Cell).sameUpdateLogDirectory
+(*UpdateHold).check (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd writeUpdateJournalLine
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
 // paths on one "import" line, then each of its declarations that references a
-// guarded object, with the count.
+// guarded object, with the count. The journal digest writes are included under
+// (*os.File).Write because the inventory also checks matching interfaces.
 var packageReferencesList = `
 checkpoint.go
 	import bytes context crypto/sha256 encoding/hex encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/runtimeconfig io io/fs math os os/exec path path/filepath regexp runtime slices sort strings sync time unicode/utf16 unicode/utf8
@@ -307,17 +311,17 @@ environment_unix.go
 environment_windows.go
 	import errors golang.org/x/sys/windows path/filepath strings
 files.go
-	import bufio bytes context encoding/json errors fmt github.com/witwave-ai/witself/internal/runtimeconfig io os path/filepath runtime strings time
+	import bufio bytes context encoding/json errors fmt github.com/witwave-ai/witself/internal/runtimeconfig hash io os path/filepath runtime strings time
 	(*Cell).discardJournalTail (*os.File).Truncate openRegularWriter
 	(*Cell).journal (*Cell).journalCause
 	(*Cell).journalCause (*os.File).Write openRegularWriter syncDirectory x2
 	(*Cell).layout privateDir
 	(*Cell).readJournal openRegular
-	(*Cell).readUpdateJournal openRegular
 	(*Cell).step (*Cell).journal x3 (*Cell).journalCause x2
 	(*Cell).validateRoot path/filepath.EvalSymlinks privateDir x2
 	openRegular openPrivateReader openRegularBy
 	openRegularWriter openPrivateWriter
+	parseJournalFile (*os.File).Write
 	privateDir makePrivateDir syncDirectory
 	readJSON openRegular
 	readManifest readJSON readManifestBy
@@ -740,7 +744,15 @@ update_hold_linux.go
 	import context errors os sync syscall
 	(*Cell).HoldUpdate (*Cell).holdUpdate
 	(*Cell).HoldUpdateForStart (*Cell).holdUpdate
-	(*Cell).holdUpdate acquireLock
+	(*Cell).holdUpdate (*UpdateHold).check acquireLock
+	(*UpdateHold).Revalidate (*UpdateHold).check
+update_log.go
+	import bytes context crypto/sha256 errors io os strings
+	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).writeUpdateJournalEnd (*UpdateHold).check x3 (*os.File).Truncate (*os.File).Write openRegularWriter syncDirectory
+	(*Cell).closeUpdateLog (*Cell).changeUpdateLog
+	(*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).sameUpdateLogDirectory
+	(*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup openRegular
+	(*Cell).settleUpdateLog (*Cell).changeUpdateLog
 update_owner.go
 	import context github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update io os time
 	(*Cell).loadUpdateStableOwner openUpdateOwnerRecord x2 readManifestBy
@@ -748,15 +760,17 @@ update_owner.go
 	openUpdateOwnerRecord openPrivateReader openRegularBy
 update_record.go
 	import bytes context encoding/hex encoding/json errors io os strings time
-	(*Cell).appendUpdateJournalEntry (*os.File).Write openPrivateFile syncDirectory
+	(*Cell).appendUpdateJournalEntry (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd openPrivateFile syncDirectory x2 writeUpdateJournalLine
 	(*Cell).authenticateUpdateInstallation privateDir
 	(*Cell).readDerivedUpdateRecord openServiceRecord
 	(*Cell).readUpdateIntent readJSON
 	(*Cell).reconcileUpdateRecord (*Cell).writeUpdateRecord
 	(*Cell).updateStep (*Cell).appendUpdateJournalEntry x2 (*Cell).writeUpdateRecord
+	(*Cell).writeUpdateJournalEnd (*Cell).updateFenceAbsent writeUpdateJournalLine
 	(*Cell).writeUpdateRecord writeAtomic
 	openUpdateJournalFile openPrivateFile
 	syncUpdateJournalDirectory syncDirectory
+	writeUpdateJournalLine (*os.File).Write
 update_selector.go
 	import math
 update_store.go

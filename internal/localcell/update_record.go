@@ -181,20 +181,45 @@ func (c *Cell) appendUpdateJournalEntry(record *updateRecord, entry updateJourna
 		c.authenticateUpdateRecord(record) != nil {
 		return errUpdatePartialState
 	}
-	entry.At = time.Now().UTC()
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return errUpdatePartialState
+	// The older private record helper runs under the root operation lock.
+	if entry.Step == "operation" && entry.State == "done" {
+		if !c.updateFenceAbsent() || syncUpdateJournalDirectory(c.path("journal")) != nil {
+			return errUpdatePartialState
+		}
+		_, err = c.writeUpdateJournalEnd(f, progress, record.OperationID)
+	} else {
+		_, err = writeUpdateJournalLine(f, entry)
 	}
-	data = append(data, '\n')
-	n, err := f.Write(data)
-	if err != nil || n != len(data) || syncFile(f) != nil {
-		return errUpdatePartialState
-	}
-	if syncUpdateJournalDirectory(c.path("journal")) != nil {
+	if err != nil || syncFile(f) != nil || syncUpdateJournalDirectory(c.path("journal")) != nil {
 		return errUpdatePartialState
 	}
 	return nil
+}
+
+func (c *Cell) writeUpdateJournalEnd(f *os.File, progress journalProgress, id string) ([]byte, error) {
+	if progress.pending == nil || progress.pending.Operation != "update" || progress.updateID != id ||
+		progress.tornTail || !c.updateFenceAbsent() {
+		return nil, errUpdatePartialState
+	}
+	return writeUpdateJournalLine(f, updateJournalEntry{Operation: "update", Step: "operation", State: "done"})
+}
+
+func (c *Cell) updateFenceAbsent() bool {
+	_, err := os.Lstat(c.path("journal", "maintenance.json"))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func writeUpdateJournalLine(f *os.File, entry updateJournalEntry) ([]byte, error) {
+	entry.At = time.Now().UTC()
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return nil, errUpdatePartialState
+	}
+	data = append(data, '\n')
+	if n, err := f.Write(data); err != nil || n != len(data) {
+		return nil, errUpdatePartialState
+	}
+	return data, nil
 }
 
 func (c *Cell) readUpdateIntent(id string) (*updateRecord, error) {

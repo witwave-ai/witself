@@ -290,12 +290,12 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 	}
 }
 
-// Catch calls, method values, and direct construction of either hold outside
-// the slice's definitions. The private pair acquisition has two callers, both
-// pinned by TestPackageReferencesSourceContract.
+// Catch acquisition calls, method values and direct construction of either
+// hold. The operation log can borrow the pair at the named type positions.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
+	const log = "internal/localcell/update_log.go"
 	repo := os.DirFS(filepath.Join("..", ".."))
 	fset := token.NewFileSet()
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
@@ -322,6 +322,25 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
+				var borrowed *ast.Ident
+				if path == log {
+					var fields []*ast.Field
+					switch part := node.(type) {
+					case *ast.FuncDecl:
+						if slices.Contains([]string{"(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog"}, owner) {
+							fields = part.Type.Params.List
+						}
+					case *ast.TypeSpec:
+						if proof, ok := part.Type.(*ast.StructType); ok && owner == "updateLogClosure" {
+							fields = proof.Fields.List
+						}
+					}
+					for _, field := range fields {
+						if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == "hold" {
+							borrowed, _ = pointer.X.(*ast.Ident)
+						}
+					}
+				}
 				if function, ok := node.(*ast.FuncDecl); ok && (path == pair || path == record) {
 					if function.Body == nil {
 						return
@@ -340,7 +359,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "UpdateHold":
-						referenced = path != pair && id != retainedHoldType
+						referenced = path != pair && id != retainedHoldType && id != borrowed
 					case "InstallationHold":
 						referenced = path != record
 					}

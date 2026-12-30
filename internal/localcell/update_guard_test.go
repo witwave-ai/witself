@@ -53,7 +53,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	}
 	isUpdateFile := func(name string) bool {
 		switch name {
-		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_owner.go", "update_store.go":
+		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go":
 			return true
 		default:
 			return false
@@ -307,6 +307,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"initializer_function_literal", `var result = func(c *Cell) error { return c.maintenanceFenceAllows(0) }`, "", true},
 		{"body_method_value", `func shipped(c *Cell) { result := c.maintenanceFenceAllows; _ = result }`, "", true},
 		{"body_direct_call", `func shipped(c *Cell) { _ = c.maintenanceFenceAllows(0) }`, "", true},
+		{"shipped_log_reader", `func shipped(c *Cell) { c.readUpdateLog() }`, "", true},
 		{"foundation_init", "", `func init() {}`, true},
 		{"foundation_initializer_call", "", `var ran = (&Cell{}).maintenanceFenceAllows(0)`, true},
 		{"foundation_initializer_invoked_literal", "", `var ran = func() error { return nil }()`, true},
@@ -324,6 +325,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		t.Run(tc.name, func(t *testing.T) {
 			sources := map[string]string{
 				"update_fence.go": foundation + tc.extraFoundation,
+				"update_log.go":   "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
 				"shipped.go":      "package localcell\n" + tc.shipped,
 			}
 			for _, ending := range []string{"LF", "CRLF"} {
