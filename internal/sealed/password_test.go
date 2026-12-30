@@ -12,14 +12,15 @@ import (
 )
 
 func TestGeneratePasswordDefaultPolicy(t *testing.T) {
+	policy := DefaultPasswordPolicy()
 	seen := map[string]bool{}
 	for range 128 {
-		password, err := GeneratePassword(DefaultPasswordPolicy())
+		password, err := GeneratePassword(policy)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("GeneratePassword(%+v) returned length %d and error type %T", policy, len(password), err)
 		}
 		if len(password) != DefaultPasswordLength {
-			t.Fatalf("password length = %d", len(password))
+			t.Fatalf("password length = %d for policy %+v", len(password), policy)
 		}
 		for name, class := range map[string]string{
 			"lowercase": lowercaseCharacters,
@@ -28,7 +29,7 @@ func TestGeneratePasswordDefaultPolicy(t *testing.T) {
 			"symbol":    symbolCharacters,
 		} {
 			if !containsAny(password, class) {
-				t.Fatalf("password lacks required %s character: %q", name, password)
+				t.Fatalf("password of length %d lacks required %s character for policy %+v", len(password), name, policy)
 			}
 		}
 		seen[password] = true
@@ -43,10 +44,10 @@ func TestGeneratePasswordExcludesAmbiguousAndHonorsSelectedClasses(t *testing.T)
 	for range 64 {
 		password, err := GeneratePassword(policy)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("GeneratePassword(%+v) returned length %d and error type %T", policy, len(password), err)
 		}
 		if containsAny(password, ambiguousCharacters) || containsAny(password, symbolCharacters) {
-			t.Fatalf("password contains excluded character: %q", password)
+			t.Fatalf("password of length %d contains an excluded character for policy %+v", len(password), policy)
 		}
 		for _, class := range []string{
 			filteredClass(lowercaseCharacters, true),
@@ -54,7 +55,7 @@ func TestGeneratePasswordExcludesAmbiguousAndHonorsSelectedClasses(t *testing.T)
 			filteredClass(digitCharacters, true),
 		} {
 			if !containsAny(password, class) {
-				t.Fatalf("password lacks selected class: %q", password)
+				t.Fatalf("password of length %d lacks a selected class for policy %+v", len(password), policy)
 			}
 		}
 	}
@@ -69,18 +70,19 @@ func TestGeneratePasswordRejectsImpossiblePolicies(t *testing.T) {
 		{Length: MaxPasswordLength + 1, Lowercase: true},
 	} {
 		if password, err := GeneratePassword(policy); password != "" || !errors.Is(err, ErrInvalidPasswordPolicy) {
-			t.Fatalf("GeneratePassword(%+v) = %q, %v", policy, password, err)
+			t.Fatalf("GeneratePassword(%+v) returned length %d and error type %T, want empty and ErrInvalidPasswordPolicy", policy, len(password), err)
 		}
 	}
 }
 
 func TestGeneratePasswordBytesReturnsCallerOwnedClearableBuffer(t *testing.T) {
-	password, err := GeneratePasswordBytes(DefaultPasswordPolicy())
+	policy := DefaultPasswordPolicy()
+	password, err := GeneratePasswordBytes(policy)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("GeneratePasswordBytes(%+v) returned length %d and error type %T", policy, len(password), err)
 	}
 	if len(password) != DefaultPasswordLength {
-		t.Fatalf("password length = %d", len(password))
+		t.Fatalf("password length = %d for policy %+v", len(password), policy)
 	}
 	clear(password)
 	for _, value := range password {
@@ -118,7 +120,7 @@ func TestGeneratePasswordBytesLongLengths(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/%d", className, test.length), func(t *testing.T) {
 			password, err := GeneratePasswordBytes(policy)
 			if err != nil {
-				t.Fatalf("length %d (%s): GeneratePasswordBytes failed: %v", test.length, className, err)
+				t.Fatalf("length %d (%s): GeneratePasswordBytes returned length %d and error type %T", test.length, className, len(password), err)
 			}
 			defer clear(password)
 			if len(password) != test.length {
@@ -224,10 +226,11 @@ func TestGeneratePasswordBytesRandomSourceFails(t *testing.T) {
 	for _, available := range []int{0, 1, 3} {
 		t.Run(strconv.Itoa(available), func(t *testing.T) {
 			replaceRandomSource(t, bytes.NewReader(make([]byte, available)))
-			password, err := GeneratePasswordBytes(DefaultPasswordPolicy())
+			policy := DefaultPasswordPolicy()
+			password, err := GeneratePasswordBytes(policy)
 			defer clear(password)
 			if !errors.Is(err, ErrRandomSource) {
-				t.Errorf("GeneratePasswordBytes error = %v, want ErrRandomSource", err)
+				t.Errorf("GeneratePasswordBytes(%+v) returned length %d and error type %T, want ErrRandomSource", policy, len(password), err)
 			}
 			if password != nil {
 				t.Errorf("GeneratePasswordBytes returned %d bytes with its error", len(password))

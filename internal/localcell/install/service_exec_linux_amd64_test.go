@@ -62,6 +62,13 @@ func serviceWait(ctx context.Context, t *testing.T, what string, ready func() bo
 	}
 }
 
+const (
+	serviceExecPhaseWait   = 45 * time.Second
+	serviceExecPipeWait    = 5 * time.Second
+	serviceExecCleanupWait = 10 * time.Second
+	serviceExecReserve     = serviceExecCleanupWait + 5*time.Second
+)
+
 func serviceLease(t *testing.T, root string, pid int, id string) {
 	t.Helper()
 	var lease struct {
@@ -344,32 +351,49 @@ func TestServiceExec(t *testing.T) {
 			if name == "lease-blocked" {
 				removeMust(t, os.MkdirAll(filepath.Join(r.Root, "service", "lease.json"), 0700))
 			}
-			cmd := exec.Command(cli, "local", "start", "--root", r.Root)
-			cmd.WaitDelay = 45 * time.Second
+			end := time.Now().Add(3 * serviceExecPhaseWait)
+			if deadline, ok := t.Deadline(); ok && deadline.Add(-serviceExecReserve).Before(end) {
+				end = deadline.Add(-serviceExecReserve)
+			}
+			rowCtx, cancelRow := context.WithDeadline(t.Context(), end)
+			defer cancelRow()
+			cmd := exec.CommandContext(rowCtx, cli, "local", "start", "--root", r.Root)
+			cmd.Cancel = func() error {
+				err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				if errors.Is(err, syscall.ESRCH) {
+					return os.ErrProcessDone
+				}
+				return err
+			}
+			cmd.WaitDelay = serviceExecPipeWait
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			removeMust(t, cmd.Start())
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			waited := false
 			defer func() {
-				if cmd.ProcessState == nil {
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-					_ = cmd.Wait()
+				if !waited || t.Failed() {
+					_ = cmd.Cancel()
+				}
+				if waited {
+					return
+				}
+				select {
+				case <-done:
+				case <-time.After(serviceExecCleanupWait):
+					t.Error("could not reap the foreground process group after SIGKILL")
 				}
 			}()
 			waitExit := func(phase string) error {
-				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+				ctx, cancel := context.WithTimeout(rowCtx, serviceExecPhaseWait)
 				defer cancel()
-				done := make(chan error, 1)
-				go func() { done <- cmd.Wait() }()
 				select {
 				case err := <-done:
-					if errors.Is(err, exec.ErrWaitDelay) {
-						_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-					}
+					waited = true
 					return err
 				case <-ctx.Done():
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-					<-done
 					t.Fatal("timed out waiting for " + phase)
 					return ctx.Err()
 				}
@@ -384,7 +408,7 @@ func TestServiceExec(t *testing.T) {
 			pid := cmd.Process.Pid
 			cell, err := localcell.New(localcell.Config{Root: r.Root, Timeout: time.Second})
 			removeMust(t, err)
-			readyCtx, cancelReady := context.WithTimeout(t.Context(), 45*time.Second)
+			readyCtx, cancelReady := context.WithTimeout(rowCtx, serviceExecPhaseWait)
 			defer cancelReady()
 			serviceWait(readyCtx, t, "idle foreground", func() bool {
 				if socketPeer(readyCtx, r.Root) != pid {
@@ -402,11 +426,24 @@ func TestServiceExec(t *testing.T) {
 			}
 			checkServiceExecEnvironment(t, proc, r.InstallationID)
 			serviceGuards(t, r.Root, true, false)
-			t.Run("remove", func(t *testing.T) {
+			if !t.Run("remove", func(t *testing.T) {
 				removeLogin(t, r.Root)
 				t.Setenv("XDG_RUNTIME_DIR", "")
-				checkBusyReceipt(t, cli, r, runningHostMessage)
-			})
+				ctx, cancel := context.WithTimeout(rowCtx, serviceExecPhaseWait)
+				defer cancel()
+				// The host keeps its lifetime lock while stopped. Pause its
+				// writes so even its own records stay in the full comparison.
+				removeMust(t, cmd.Process.Signal(syscall.SIGSTOP))
+				defer func() { removeMust(t, cmd.Process.Signal(syscall.SIGCONT)) }()
+				serviceWait(ctx, t, "foreground pause", func() bool {
+					var info unix.Siginfo
+					removeMust(t, unix.Waitid(unix.P_PID, pid, &info, unix.WSTOPPED|unix.WNOHANG, nil))
+					return info.Signo != 0
+				})
+				checkBusyReceipt(ctx, t, cli, r, runningHostMessage)
+			}) {
+				return
+			}
 			removeMust(t, syscall.Kill(-pid, syscall.SIGINT))
 			if waitExit("foreground shutdown") != nil || stdout.Len() != 0 {
 				t.Fatalf("group INT exit %d or receipt", cmd.ProcessState.ExitCode())

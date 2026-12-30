@@ -122,7 +122,7 @@ func assertGenerationBinariesLayout(t *testing.T, root string, generation trust.
 }
 
 func TestGenerationBinariesInvalid(t *testing.T) {
-	root := mappingRoot(t)
+	root := mappingRoot(t, t.TempDir())
 	refused := func(t *testing.T, supplied string, generation trust.Generation) {
 		t.Helper()
 		got, err := Map(supplied, generation)
@@ -208,7 +208,7 @@ func TestGenerationBinariesInvalid(t *testing.T) {
 }
 
 func TestGenerationBinariesInitAgreement(t *testing.T) {
-	root := mappingRoot(t)
+	root := mappingRoot(t, t.TempDir())
 	generation := exampleGeneration()
 	got, err := Map(root, generation)
 	if err != nil {
@@ -237,7 +237,7 @@ func TestGenerationBinariesInitAgreement(t *testing.T) {
 }
 
 func TestEntryPath(t *testing.T) {
-	root := mappingRoot(t)
+	root := mappingRoot(t, t.TempDir())
 	entry := EntryPath(root)
 	if entry != filepath.Join(root, "witself-service-host") {
 		t.Fatal("E2 the entry is not the fixed name in the root")
@@ -273,7 +273,7 @@ func TestGenerationNameForm(t *testing.T) {
 }
 
 func TestGenerationJobsEmpty(t *testing.T) {
-	got, err := Map(mappingRoot(t), exampleGeneration())
+	got, err := Map(mappingRoot(t, t.TempDir()), exampleGeneration())
 	if err != nil || got.Config.Jobs == nil || len(got.Config.Jobs) != 0 ||
 		got.Config.Timeout != 0 || got.Config.MigrationWait != 0 || got.Config.JobRestartPolicy != "" {
 		t.Fatal("service configuration must use the fixed empty jobs list and existing runtime defaults")
@@ -294,9 +294,23 @@ func mappingComponent(g *trust.Generation, role string) *trust.Component {
 	panic("unknown fixture role")
 }
 
-func mappingRoot(t *testing.T) string {
+func shortMappingTempDir(t *testing.T) string {
 	t.Helper()
-	root := filepath.Join(t.TempDir(), "local cell")
+	parent, err := os.MkdirTemp("/tmp", "lche-")
+	if err != nil {
+		t.Fatal("could not create a short mapping fixture parent")
+	}
+	t.Cleanup(func() {
+		if os.RemoveAll(parent) != nil {
+			t.Error("could not remove the short mapping fixture parent")
+		}
+	})
+	return parent
+}
+
+func mappingRoot(t *testing.T, parent string) string {
+	t.Helper()
+	root := filepath.Join(parent, "local cell")
 	if os.Mkdir(root, 0700) != nil {
 		t.Fatal("could not create private mapping fixture")
 	}
@@ -317,7 +331,7 @@ func mappingRoot(t *testing.T) string {
 
 func inertMappingFixture(t *testing.T, example trust.Generation) (string, trust.Generation) {
 	t.Helper()
-	root := mappingRoot(t)
+	root := mappingRoot(t, t.TempDir())
 	dir := filepath.Join(root, "payload", example.Name)
 	example.Components = slices.Clone(example.Components)
 	for i := range example.Components {
@@ -348,7 +362,7 @@ func stageMappingFixture(t *testing.T, example trust.Generation) (string, trust.
 	if err != nil {
 		t.Fatal("could not parse the component-set template")
 	}
-	root := mappingRoot(t)
+	root := mappingRoot(t, shortMappingTempDir(t))
 	if trust.CreateInstallation(t.Context(), root, "lc_abcdefghijklmnop") != nil {
 		t.Fatal("could not create mapping installation")
 	}
