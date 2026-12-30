@@ -60,6 +60,8 @@ func TestRegistrationLifecycle(t *testing.T) {
 					return nil, os.Symlink(unit, link)
 				case slices.Contains(args, "disable"):
 					return nil, os.Remove(link)
+				case slices.Equal(args, []string{"--user", "reset-failed", removeUnit}):
+					return nil, errors.New("unit is not loaded")
 				default:
 					t.Fatal("unexpected manager command")
 					return nil, nil

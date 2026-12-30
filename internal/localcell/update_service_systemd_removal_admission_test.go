@@ -25,7 +25,7 @@ func serviceRemovalSystemdFixture(t *testing.T, loaded bool) (*systemdUserAdapte
 func serviceRemovalSystemdNoEffects(t *testing.T, m *systemdFixtureManager) {
 	t.Helper()
 	for _, call := range m.calls {
-		if len(call) > 2 && (call[2] == "disable" || call[2] == "daemon-reload") {
+		if len(call) > 2 && (call[2] == "disable" || call[2] == "daemon-reload" || call[2] == "reset-failed") {
 			t.Fatal("Systemd refusal issued a destructive command")
 		}
 	}
@@ -247,7 +247,7 @@ func TestServiceAdapterRemovalHostExclusionSystemd(t *testing.T) {
 		var order []string
 		removing := false
 		a.command = func(ctx context.Context, binary string, args ...string) ([]byte, error) {
-			if binary == a.systemctl && len(args) > 1 && (args[1] == "disable" || args[1] == "daemon-reload") {
+			if binary == a.systemctl && len(args) > 1 && (args[1] == "disable" || args[1] == "daemon-reload" || args[1] == "reset-failed") {
 				serviceRemovalLocksHeld(t, m.cell)
 				seen[args[1]] = true
 				order = append(order, args[1])
@@ -272,12 +272,12 @@ func TestServiceAdapterRemovalHostExclusionSystemd(t *testing.T) {
 		if a.Remove(t.Context(), d) != nil {
 			t.Fatal("Systemd continuous lock removal failed")
 		}
-		for _, site := range []string{"disable", "owned_unit_check", "final_unlink", "daemon-reload"} {
+		for _, site := range []string{"disable", "owned_unit_check", "final_unlink", "daemon-reload", "reset-failed"} {
 			if !seen[site] {
 				t.Fatal("Systemd continuous lock callback was not reached")
 			}
 		}
-		if !reflect.DeepEqual(order, []string{"disable", "owned_unit_check", "final_unlink", "daemon-reload"}) {
+		if !reflect.DeepEqual(order, []string{"disable", "owned_unit_check", "final_unlink", "daemon-reload", "reset-failed"}) {
 			t.Fatal("Systemd removal callbacks changed order")
 		}
 		after := serviceMaintenanceSnapshot(t, m.cell)
