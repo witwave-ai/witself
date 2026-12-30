@@ -74,14 +74,33 @@ type updateTxnIntent struct {
 	highWaterScope, priorDescriptor       string
 	platform, principal, account          string
 	source, target                        updateComponentSetIdentity
-	layout, pg, schemaFrom, schemaTo      int
+	layout, pg                            int
+	schemaFrom, schemaTo                  update.Schemas
 	channel, channelAction                string
 	service                               updateTxnServicePolicy
 	stopEpoch                             uint64
 	sourceLineage, sourceData, stagedData string
-	spaceReservation, custody, migration  string
+	spaceReservation, custody             string
+	migration                             updateTxnMigration
 	reservedBytes                         uint64
 	handoff                               updateTxnHandoffPlan
+	sourceBinding                         update.Binding
+}
+
+// The zero value is unknown. A no-migration decision must be explicit.
+type updateTxnMigration struct {
+	none   bool
+	digest string
+}
+
+func updateTxnValidSchemas(from, to update.Schemas, migration updateTxnMigration) bool {
+	if from.Core < 0 || from.Sync < 0 || to.Core < from.Core || to.Sync < from.Sync {
+		return false
+	}
+	if migration.none {
+		return migration.digest == "" && from == to
+	}
+	return update.ValidDigest(migration.digest)
 }
 
 func updateTxnIDs(values ...string) bool {
@@ -98,7 +117,8 @@ func updateTxnValidIntent(intent updateTxnIntent) bool {
 		intent.priorHighWater <= 0 || intent.priorHighWater == math.MaxInt ||
 		intent.key.generation != intent.priorHighWater+1 ||
 		!updateTxnIDs(intent.id, intent.highWaterScope, intent.priorDescriptor, intent.principal, intent.account,
-			intent.sourceLineage, intent.sourceData, intent.stagedData, intent.spaceReservation, intent.custody, intent.migration) ||
+			intent.sourceLineage, intent.sourceData, intent.stagedData, intent.spaceReservation, intent.custody) ||
+		!updateTxnValidSchemas(intent.schemaFrom, intent.schemaTo, intent.migration) ||
 		intent.stagedData == intent.sourceData || intent.highWaterScope == intent.stagedData ||
 		intent.highWaterScope == intent.sourceData || intent.reservedBytes == 0 || intent.stopEpoch != intent.handoff.old.revision {
 		return false
@@ -116,17 +136,29 @@ func updateTxnValidIntent(intent updateTxnIntent) bool {
 	record := updateRecord{
 		OperationID: intent.key.operation, InstallationID: intent.key.installation,
 		MaintenanceGeneration: intent.key.generation, Source: intent.source, Target: intent.target,
-		LayoutVersion: intent.layout, PGMajor: intent.pg, SchemaFrom: intent.schemaFrom, SchemaTo: intent.schemaTo,
+		LayoutVersion: intent.layout, PGMajor: intent.pg,
 		Channel: intent.channel, ChannelAction: intent.channelAction, RecoveryPoint: intent.custody, State: updatePrepared,
 	}
 	if validateUpdateRecord(&record) != nil || !updateTxnValidHandoffPlan(intent.handoff) ||
 		intent.handoff.old.rows.source.id.components != intent.source || intent.handoff.target.components != intent.target {
 		return false
 	}
-	previous := intent.handoff.old.rows.source.binding
-	return previous == (updateTxnBinding{}) || (previous.key.installation == intent.key.installation &&
-		previous.key.operation != intent.key.operation && previous.key.generation <= intent.priorHighWater &&
-		previous.data == intent.sourceData)
+	return updateTxnSourceBindingMatches(intent)
+}
+
+func updateTxnSourceBindingMatches(intent updateTxnIntent) bool {
+	previous := intent.sourceBinding
+	commitment := intent.handoff.old.rows.source.binding
+	if previous == (update.Binding{}) {
+		return commitment == ""
+	}
+	return previous.Installation == intent.key.installation && previous.Operation != intent.key.operation &&
+		previous.Generation > 0 && previous.Generation <= uint64(intent.priorHighWater) &&
+		previous.HealthRevision > 0 && previous.CandidateData == intent.sourceData &&
+		updateTxnIDs(previous.Intent, previous.Operation, previous.HealthLink) &&
+		(previous.HealthProof == "" || (updateTxnIDs(previous.HealthProof) &&
+			previous.HealthProof != previous.Intent && previous.HealthProof != previous.HealthLink)) &&
+		update.BindingCommitment(previous) == commitment
 }
 
 type updateTxnOwner struct {
@@ -309,6 +341,9 @@ func updateTxnScanPrefix(expected updateTxnSubject, progress updateTxnProgress) 
 			result.begun = event.state
 		case updateTxnCompleted:
 			if result.begun == result.completed || event.state != result.begun {
+				return result, false
+			}
+			if event.state == updateHealthVerified && !update.ValidDigest(event.proof) {
 				return result, false
 			}
 			result.completed = event.state

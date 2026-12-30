@@ -18,6 +18,19 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update/bridge"
 )
 
+func updateTxnTestBinding(input updateTxnTestInput) update.Binding {
+	intent := input.preparation.expected
+	proof := input.progress.entries[15].proof
+	if proof == "" {
+		// Premature images still carry a well-formed commitment.
+		proof = updateTxnTestHealthProof
+	}
+	return update.Binding{
+		Intent: intent.id, Installation: intent.key.installation, Operation: intent.key.operation, Generation: uint64(intent.key.generation),
+		HealthLink: "event-16", HealthRevision: 16, HealthProof: proof, CandidateData: intent.stagedData,
+	}
+}
+
 // The fixture supplies separate snapshots for the previous and observed journal.
 func updateTxnObserve(input *updateTxnTestInput, state updateTxnRowState) {
 	intent := input.preparation.expected
@@ -31,15 +44,12 @@ func updateTxnObserve(input *updateTxnTestInput, state updateTxnRowState) {
 	}
 	selection := updateTxnSelection{journal: staged}
 	if state != updateTxnRowStaged {
-		binding := updateTxnBinding{
-			intent: "intent", key: intent.key, health: updateTxnLink{id: "event-16", revision: 16}, data: "staged-data",
-			healthProof: "proof-16",
-		}
+		binding := update.BindingCommitment(updateTxnTestBinding(*input))
 		activating := staged
 		activating.revision++
 		activating.rows.target.state = updateTxnRowActivating
 		activating.rows.target.binding = binding
-		selection = updateTxnSelection{journal: activating, binding: binding}
+		selection = updateTxnSelection{journal: activating}
 		continuity.previous = staged
 		switch state {
 		case updateTxnRowFaulted:
@@ -59,13 +69,13 @@ func updateTxnObserve(input *updateTxnTestInput, state updateTxnRowState) {
 	}
 	input.selection, input.continuity = selection, continuity
 	input.exclusion.journalRevision = selection.journal.revision
+	updateTxnSetBridge(input)
 }
 
-func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
+func updateTxnBridgedFixture(t *testing.T, root string, continuous bool, operation string) updateTxnTestInput {
 	t.Helper()
 	const source, target = "stable-13-aaaaaaaaaaaaaaaa", "stable-14-bbbbbbbbbbbbbbbb"
 	const installed = "1d79846711a71b078173e8cd66708a1d" + "f0ef2525aeb8aac9a6a83ce76b4f9dd4"
-	root := t.TempDir()
 	sourceAnchor := trust.HandoffAnchor{Document: strings.Repeat("a", 64), Installed: installed}
 	targetAnchor := trust.HandoffAnchor{Document: strings.Repeat("b", 64), Installed: installed}
 	member := trust.HandoffHostMember{Path: "host", Role: "service_host", Size: 10, Digest: strings.Repeat("c", 64)}
@@ -82,8 +92,8 @@ func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
 		}},
 		Source: source, Target: target, TargetAnchor: targetAnchor, Limit: 23,
 	}
-	binding := update.Binding{Intent: "intent", Installation: "installation", Operation: "operation", Generation: 7,
-		HealthLink: "event-16", HealthRevision: 16, HealthProof: "proof-16", CandidateData: "staged-data"}
+	binding := update.Binding{Intent: "intent", Installation: "installation", Operation: operation, Generation: 7,
+		HealthLink: "event-16", HealthRevision: 16, HealthProof: updateTxnTestHealthProof, CandidateData: "staged-data"}
 	bound := update.BindingCommitment(binding)
 	before := plan.Old
 	before.Generations = maps.Clone(plan.Old.Generations)
@@ -135,16 +145,9 @@ func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
 			if r.Generation == "" {
 				return updateTxnRow{}
 			}
-			projected := updateTxnRow{
-				id: updateTxnRowID{r.Generation, r.Entry, components}, state: states[r.State], receipt: r.Receipt,
+			return updateTxnRow{
+				id: updateTxnRowID{r.Generation, r.Entry, components}, state: states[r.State], receipt: r.Receipt, binding: r.Binding,
 			}
-			if r.Binding != "" {
-				if r.Binding != bound {
-					t.Fatal("journal projection lost the binding commitment")
-				}
-				projected.binding = input.selection.binding
-			}
-			return projected
 		}
 		return updateTxnProjection{image.Revision, updateTxnRows{row(image.Source, intent.source), row(image.Target, intent.target), image.Other}}
 	}
@@ -153,7 +156,8 @@ func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
 }
 
 func TestUpdateTxnBridgeSelection(t *testing.T) {
-	fresh, retained := updateTxnBridgedFixture(t, false), updateTxnBridgedFixture(t, true)
+	root := t.TempDir()
+	fresh, retained := updateTxnBridgedFixture(t, root, false, "operation"), updateTxnBridgedFixture(t, root, true, "operation")
 	updateTxnWant(t, updateTxnEvaluate(fresh.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	updateTxnWant(t, updateTxnEvaluateContinuous(retained), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	for _, row := range []struct {
@@ -173,9 +177,58 @@ func TestUpdateTxnBridgeSelection(t *testing.T) {
 			updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 		})
 	}
+	for _, row := range []struct {
+		name     string
+		input    updateTxnTestInput
+		observer updateTxnObserver
+	}{
+		{"missing_fresh", fresh, updateTxnFresh{}},
+		{"missing_continuous", retained, retained.continuity},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			row.input.selection.bridge = nil
+			updateTxnWant(t, updateTxnEvaluate(row.input.updateTxnInput, row.observer), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+		})
+	}
+	t.Run("foreign_operation", func(t *testing.T) {
+		foreign := updateTxnBridgedFixture(t, root, false, "other-operation")
+		input := fresh
+		input.selection.bridge = foreign.selection.bridge
+		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+
+		// The foreign journal agrees with its bridge but commits a different operation.
+		input.selection.journal.rows.target.binding = foreign.selection.bridge.current.rows.target.binding
+		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+	})
 	t.Run("continuous_needs_retained_before_read", func(t *testing.T) {
 		retained.selection.bridge = fresh.selection.bridge
 		updateTxnWant(t, updateTxnEvaluateContinuous(retained), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+	})
+}
+
+func TestUpdateTxnHealthProofShape(t *testing.T) {
+	for _, row := range []struct{ name, proof string }{
+		{"word", "proof-16"},
+		{"upper_case", strings.ToUpper(updateTxnTestHealthProof)},
+		{"prefixed", "sha256-" + updateTxnTestHealthProof},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input := updateTxnFixture(16)
+			updateTxnObserve(&input, updateTxnRowStaged)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updateHealthVerified, updateTxnSelectedSource)
+			input.progress.entries[15].proof = row.proof
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateActivated, updateTxnInvalidProgress)
+		})
+	}
+	t.Run("commit_without_health_event", func(t *testing.T) {
+		input := updateTxnFixture(15)
+		updateTxnObserve(&input, updateTxnRowActivated)
+		binding := updateTxnTestBinding(input)
+		binding.HealthLink, binding.HealthRevision, binding.HealthProof = "", 0, ""
+		input.selection.journal.rows.target.binding = update.BindingCommitment(binding)
+		input.continuity.previous.rows.target.binding = input.selection.journal.rows.target.binding
+		updateTxnSetBridge(&input)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateActivated, updateTxnUnsettledSelection)
 	})
 }
 
@@ -191,50 +244,56 @@ func TestUpdateTxnSelector(t *testing.T) {
 		input.preparation.expected.handoff.limit = 24
 		input.preparation.observed = input.preparation.expected
 		input.continuity.previous = updateTxnProjection{}
+		updateTxnSetBridge(&input)
 		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updateActivated, updateTxnSelectedSource)
 	})
 	t.Run("prior update binding on stable source", func(t *testing.T) {
 		input := updateTxnFixture(2)
 		intent := &input.preparation.expected
-		intent.handoff.old.rows.source.binding = updateTxnBinding{
-			intent: "earlier-intent", key: updateTxnKey{installation: "installation", operation: "earlier-operation", generation: 6},
-			health: updateTxnLink{id: "earlier-health", revision: 16}, data: "source-data",
+		intent.sourceBinding = update.Binding{
+			Intent: "earlier-intent", Installation: "installation", Operation: "earlier-operation", Generation: 6,
+			HealthLink: "earlier-health", HealthRevision: 16, CandidateData: "source-data",
 		}
+		intent.handoff.old.rows.source.binding = update.BindingCommitment(intent.sourceBinding)
 		input.preparation.observed = *intent
 		input.selection.journal = intent.handoff.old
+		updateTxnSetBridge(&input)
 		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
 	})
 
 	for _, row := range []struct {
 		name  string
-		alias func(updateTxnBinding) string
+		alias func(update.Binding) string
 	}{
-		{"role_binding_intent", func(binding updateTxnBinding) string { return binding.intent }},
-		{"role_binding_health", func(binding updateTxnBinding) string { return binding.health.id }},
+		{"role_binding_intent", func(binding update.Binding) string { return binding.Intent }},
+		{"role_binding_health", func(binding update.Binding) string { return binding.HealthLink }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			input := updateTxnFixture(2)
-			prior := &input.preparation.expected.handoff.old.rows.source.binding
-			*prior = updateTxnBinding{
-				intent: "earlier-intent", key: updateTxnKey{installation: "installation", operation: "earlier-operation", generation: 6},
-				health: updateTxnLink{id: "earlier-health", revision: 16}, healthProof: "earlier-proof", data: "source-data",
+			intent := &input.preparation.expected
+			intent.sourceBinding = update.Binding{
+				Intent: "earlier-intent", Installation: "installation", Operation: "earlier-operation", Generation: 6,
+				HealthLink: "earlier-health", HealthRevision: 16, HealthProof: "earlier-proof", CandidateData: "source-data",
 			}
+			intent.handoff.old.rows.source.binding = update.BindingCommitment(intent.sourceBinding)
 			input.preparation.observed = input.preparation.expected
 			input.selection.journal = input.preparation.expected.handoff.old
+			updateTxnSetBridge(&input)
 			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
 
-			prior.healthProof = row.alias(*prior)
-			input.preparation.observed.handoff.old.rows.source.binding = *prior
-			input.selection.journal.rows.source.binding = *prior
+			intent.sourceBinding.HealthProof = row.alias(intent.sourceBinding)
+			intent.handoff.old.rows.source.binding = update.BindingCommitment(intent.sourceBinding)
+			input.preparation.observed = *intent
+			input.selection.journal = intent.handoff.old
+			updateTxnSetBridge(&input)
 			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, "", updateTxnInvalidPreparation)
 
-			activeInput := updateTxnFixture(16)
-			updateTxnObserve(&activeInput, updateTxnRowActivated)
-			active := activeInput.selection.journal.rows.target.binding
+			cut, _, _ := updateTxnPublicationFixture(updateTxnPublishCommitEvidence)
+			active := cut.binding
 			if !updateTxnValidBinding(active) {
 				t.Fatal("valid active binding refused")
 			}
-			active.healthProof = row.alias(active)
+			active.healthProof = row.alias(updateTxnTestBinding(updateTxnFixture(16)))
 			if updateTxnValidBinding(active) {
 				t.Fatal("active binding accepted a reused health proof")
 			}
@@ -273,16 +332,24 @@ func TestUpdateTxnSelector(t *testing.T) {
 		name   string
 		change func(*updateTxnSelection)
 	}{
-		{"missing binding observation", func(s *updateTxnSelection) { s.binding = updateTxnBinding{} }},
-		{"mismatched operation binding", func(s *updateTxnSelection) { s.binding.key.operation = "other-operation" }},
-		{"mismatched health binding", func(s *updateTxnSelection) { s.binding.health.id = "other-health" }},
-		{"unbound fault", func(s *updateTxnSelection) { s.journal.rows.target.binding = updateTxnBinding{} }},
+		{"mismatched operation binding", func(s *updateTxnSelection) {
+			binding := updateTxnTestBinding(discarded)
+			binding.Operation = "other-operation"
+			s.journal.rows.target.binding = update.BindingCommitment(binding)
+		}},
+		{"mismatched health binding", func(s *updateTxnSelection) {
+			binding := updateTxnTestBinding(discarded)
+			binding.HealthLink = "other-health"
+			s.journal.rows.target.binding = update.BindingCommitment(binding)
+		}},
+		{"unbound fault", func(s *updateTxnSelection) { s.journal.rows.target.binding = "" }},
 		{"unrelated faulted entry", func(s *updateTxnSelection) { s.journal.rows.target.id.entry = "other-target-entry" }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			input := discarded
 			row.change(&input.selection)
 			input.exclusion.journalRevision = input.selection.journal.revision
+			updateTxnSetBridge(&input)
 			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 		})
 	}
@@ -308,28 +375,28 @@ func TestUpdateTxnSelector(t *testing.T) {
 
 			changed := row.input
 			// The completed event link and all switch bindings remain unchanged.
-			changed.progress.entries[15].proof = "unused-health-proof"
+			changed.progress.entries[15].proof = update.Digest([]byte("unused-health-proof"))
 			updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 
 			missing := row.input
 			missing.progress.entries[15].proof = ""
 			updateTxnWant(t, updateTxnEvaluateContinuous(missing), updateTxnHold, updateActivated, updateTxnInvalidProgress)
 
-			missing = row.input
-			missing.selection.binding.healthProof = ""
-			updateTxnWant(t, updateTxnEvaluateContinuous(missing), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
-
-			drift := row.input
-			drift.selection.binding.healthProof = "unused-health-proof"
-			updateTxnWant(t, updateTxnEvaluateContinuous(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
-
-			drift = row.input
-			drift.selection.journal.rows.target.binding.healthProof = "unused-health-proof"
-			updateTxnWant(t, updateTxnEvaluateContinuous(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			for _, proof := range []string{"", update.Digest([]byte("unused-health-proof"))} {
+				drift := row.input
+				binding := updateTxnTestBinding(drift)
+				binding.HealthProof = proof
+				drift.selection.journal.rows.target.binding = update.BindingCommitment(binding)
+				updateTxnSetBridge(&drift)
+				updateTxnWant(t, updateTxnEvaluateContinuous(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			}
 
 			if row.input.continuity.settlement != updateTxnNoSettlement {
-				drift = row.input
-				drift.continuity.previous.rows.target.binding.healthProof = "unused-health-proof"
+				drift := row.input
+				binding := updateTxnTestBinding(drift)
+				binding.HealthProof = update.Digest([]byte("unused-health-proof"))
+				drift.continuity.previous.rows.target.binding = update.BindingCommitment(binding)
+				updateTxnSetBridge(&drift)
 				updateTxnWant(t, updateTxnEvaluateContinuous(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 			}
 		}
@@ -350,12 +417,17 @@ func TestUpdateTxnSelector(t *testing.T) {
 			updateTxnWant(t, updateTxnEvaluateContinuous(input), row.outcome, updateHealthVerified, row.reason)
 
 			health := &input.progress.entries[16-1]
-			health.proof = health.link.id
-			input.selection.binding.healthProof = health.proof
-			input.selection.journal.rows.target.binding.healthProof = health.proof
+			// Use a digest-shaped link to isolate role aliasing from proof syntax.
+			health.link.id = health.proof
+			input.progress.head = health.link
+			input.exclusion.head = health.link
+			binding := updateTxnTestBinding(input)
+			binding.HealthLink = health.link.id
+			input.selection.journal.rows.target.binding = update.BindingCommitment(binding)
 			if row.state != updateTxnRowActivating {
-				input.continuity.previous.rows.target.binding.healthProof = health.proof
+				input.continuity.previous.rows.target.binding = input.selection.journal.rows.target.binding
 			}
+			updateTxnSetBridge(&input)
 			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateActivated, updateTxnInvalidProgress)
 		})
 	}
@@ -364,6 +436,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 		input := committed
 		input.selection.journal.revision--
 		input.exclusion.journalRevision--
+		updateTxnSetBridge(&input)
 		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 	})
 	for _, row := range []struct {
@@ -375,13 +448,18 @@ func TestUpdateTxnSelector(t *testing.T) {
 		{"unrelated rows revision", func(s *updateTxnSelection) { s.journal.rows.other = "changed-other-rows" }},
 		{"replaced source receipt", func(s *updateTxnSelection) { s.journal.rows.source.receipt = "other-source-receipt" }},
 		{"replaced target receipt", func(s *updateTxnSelection) { s.journal.rows.target.receipt = "other-target-receipt" }},
-		{"mismatched target data", func(s *updateTxnSelection) { s.journal.rows.target.binding.data = "other-data" }},
+		{"mismatched target data", func(s *updateTxnSelection) {
+			binding := updateTxnTestBinding(committed)
+			binding.CandidateData = "other-data"
+			s.journal.rows.target.binding = update.BindingCommitment(binding)
+		}},
 		{"missing independent receipt", func(s *updateTxnSelection) { s.receipt = "" }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			input := committed
 			row.change(&input.selection)
 			input.exclusion.journalRevision = input.selection.journal.revision
+			updateTxnSetBridge(&input)
 			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 		})
 	}
@@ -391,6 +469,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 		change func(*updateTxnContinuous)
 	}{
 		{"fault without definitive discard", discarded, func(s *updateTxnContinuous) { s.settlement = updateTxnNoSettlement }},
+		{"missing binding observation", discarded, func(s *updateTxnContinuous) { s.previous.rows.target.binding = "" }},
 		{"discard lacks activating predecessor", discarded, func(s *updateTxnContinuous) { s.previous = updateTxnProjection{} }},
 		{"unrelated change before activation", committed, func(s *updateTxnContinuous) { s.previous.rows.other = "changed-other-rows" }},
 		{"unconfirmed settlement", committed, func(s *updateTxnContinuous) { s.settlement = updateTxnNoSettlement }},
@@ -398,6 +477,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			input := row.input
 			row.change(&input.continuity)
+			updateTxnSetBridge(&input)
 			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 		})
 	}
@@ -430,6 +510,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 		input.continuity.previous.revision = math.MaxUint64 - 1
 		input.selection.journal.revision = math.MaxUint64
 		input.exclusion.journalRevision = math.MaxUint64
+		updateTxnSetBridge(&input)
 		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	})
 }
@@ -446,7 +527,7 @@ func updateTxnPublicationFixture(kind updateTxnPublicationKind) (updateTxnPublic
 	case updateTxnPublishCommitEvidence:
 		cut.previous = updateTxnLink{id: "event-16", revision: 16}
 		cut.next = updateTxnLink{id: "commit-evidence", revision: 17}
-		cut.binding = updateTxnBinding{intent: "intent", key: key, health: cut.previous, healthProof: "proof-16", data: "staged-data"}
+		cut.binding = updateTxnBinding{intent: "intent", key: key, health: cut.previous, healthProof: updateTxnTestHealthProof, data: "staged-data"}
 	}
 	old := updateTxnPublicationObservation{
 		cut: cut, effect: updateTxnNoEffect, view: updateTxnViewOld,
@@ -898,6 +979,8 @@ func TestUpdateTxnUnwired(t *testing.T) {
 		name, receiver, identifier string
 	}{
 		{"update_transaction.go", "", "updateTxnEvaluate"},
+		{"update_transaction.go", "", "updateTxnValidSchemas"},
+		{"update_transaction.go", "", "updateTxnSourceBindingMatches"},
 		{"update_transaction.go", "", "updateTxnCompareOwner"},
 		{"update_transaction.go", "", "updateTxnObserverReport"},
 		{"update_transaction.go", "updateTxnContinuous", "updateTxnObserver"},

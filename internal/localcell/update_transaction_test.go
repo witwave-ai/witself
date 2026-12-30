@@ -14,6 +14,20 @@ import (
 const updateTxnTestBoot = "linux-993dec2a-a76a-43a5-a4a2-639b6af30237"
 const updateTxnRestartBoot = "linux-993dec2a-a76a-43a5-a4a2-639b6af30238"
 
+// TestUpdateTxnWrittenHealthProof checks this envelope against the Linux writer.
+var updateTxnTestHealthProof = update.Digest([]byte(`{"Version":1,"Event":"event-16","Kind":"test-proof","Body":"AP8B"}`))
+
+func TestUpdateFixedCauses(t *testing.T) {
+	for cause, want := range map[fixedCause]string{
+		errMaintenanceFenceActive: "local_maintenance_fence_active",
+		errUpdatePartialState:     "local_update_partial_state",
+	} {
+		if cause.Error() != want {
+			t.Fatal("update fixed cause changed")
+		}
+	}
+}
+
 type updateTxnTestInput struct {
 	updateTxnInput
 	continuity updateTxnContinuous
@@ -31,10 +45,10 @@ func updateTxnFixture(count int) updateTxnTestInput {
 		platform: "linux", principal: "managed-layout", account: "local-account",
 		source: updateComponentSetIdentity{ManifestDigest: strings.Repeat("a", 64), Channel: "stable", Sequence: 13, Tag: "before"},
 		target: updateComponentSetIdentity{ManifestDigest: strings.Repeat("b", 64), Channel: "stable", Sequence: 14, Tag: "after"},
-		layout: 1, pg: 16, schemaFrom: 70, schemaTo: 71,
+		layout: 1, pg: 16, schemaFrom: update.Schemas{Core: 70, Sync: 30}, schemaTo: update.Schemas{Core: 71, Sync: 31},
 		channel: "linux_package", channelAction: "managed", service: updateTxnServiceEnabled,
 		stopEpoch: 20, sourceLineage: "source-lineage", sourceData: "source-data", stagedData: "staged-data",
-		spaceReservation: "space", custody: "custody", migration: "migration", reservedBytes: 4096,
+		spaceReservation: "space", custody: "custody", migration: updateTxnMigration{digest: strings.Repeat("c", 64)}, reservedBytes: 4096,
 	}
 	intent.handoff = updateTxnHandoffPlan{
 		old: updateTxnProjection{revision: 20, rows: updateTxnRows{
@@ -70,10 +84,13 @@ func updateTxnFixture(count int) updateTxnTestInput {
 			link:  updateTxnLink{id: "event-" + step, revision: uint64(index + 1)},
 			state: states[index/2], kind: kind, proof: "proof-" + step,
 		}
+		if event.state == updateHealthVerified && event.kind == updateTxnCompleted {
+			event.proof = updateTxnTestHealthProof
+		}
 		progress.entries[index], progress.head = event, event.link
 	}
 	retained := updateTxnRetention{highWaterScope: "retained-counter", sourceLineage: "source-lineage", sourceData: "source-data", highWater: 7}
-	return updateTxnTestInput{
+	input := updateTxnTestInput{
 		updateTxnInput: updateTxnInput{
 			presence: updateTxnPresent,
 			preparation: updateTxnPreparation{
@@ -90,6 +107,8 @@ func updateTxnFixture(count int) updateTxnTestInput {
 			exclusionProof: "observed-exclusion",
 		},
 	}
+	updateTxnSetBridge(&input)
+	return input
 }
 
 func updateTxnWant(t *testing.T, got updateTxnDecision, outcome updateTxnOutcome, boundary updateState, reason updateTxnReason) {
@@ -132,8 +151,10 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		{"target tag", func(v *updateTxnIntent) { v.target.Tag = "other-tag" }},
 		{"layout", func(v *updateTxnIntent) { v.layout++ }},
 		{"PostgreSQL major", func(v *updateTxnIntent) { v.pg++ }},
-		{"schema from", func(v *updateTxnIntent) { v.schemaFrom-- }},
-		{"schema to", func(v *updateTxnIntent) { v.schemaTo++ }},
+		{"schema from", func(v *updateTxnIntent) { v.schemaFrom.Core-- }},
+		{"sync schema from", func(v *updateTxnIntent) { v.schemaFrom.Sync-- }},
+		{"schema to", func(v *updateTxnIntent) { v.schemaTo.Core++ }},
+		{"sync schema to", func(v *updateTxnIntent) { v.schemaTo.Sync++ }},
 		{"channel", func(v *updateTxnIntent) { v.channel = "shell" }},
 		{"channel action", func(v *updateTxnIntent) { v.channelAction = "other-action" }},
 		{"service policy", func(v *updateTxnIntent) { v.service = updateTxnServiceDisabled }},
@@ -144,7 +165,7 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		{"space reservation", func(v *updateTxnIntent) { v.spaceReservation = "other-space" }},
 		{"space size", func(v *updateTxnIntent) { v.reservedBytes++ }},
 		{"custody", func(v *updateTxnIntent) { v.custody = "other-custody" }},
-		{"migration", func(v *updateTxnIntent) { v.migration = "other-migration" }},
+		{"migration", func(v *updateTxnIntent) { v.migration.digest = strings.Repeat("d", 64) }},
 		{"handoff revision", func(v *updateTxnIntent) { v.handoff.old.revision-- }},
 		{"source receipt", func(v *updateTxnIntent) { v.handoff.old.rows.source.receipt = "other-receipt" }},
 		{"handoff reservation", func(v *updateTxnIntent) { v.handoff.limit++ }},
@@ -176,7 +197,7 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		{"generation bound", func(v *updateTxnIntent) { v.priorHighWater = math.MaxInt }},
 		{"generation zero", func(v *updateTxnIntent) { v.key.generation = 0 }},
 		{"downgrade", func(v *updateTxnIntent) { v.target.Sequence = 12 }},
-		{"schema reversal", func(v *updateTxnIntent) { v.schemaTo = 69 }},
+		{"schema reversal", func(v *updateTxnIntent) { v.schemaTo.Core = 69 }},
 	}
 	for _, row := range equalInvalid {
 		t.Run(row.name, func(t *testing.T) {
@@ -263,7 +284,7 @@ func TestUpdateTxnRetainedReference(t *testing.T) {
 		changed := input
 		changed.preparation.currentRetained = successor
 		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnRollForward, updateCommitted, updateTxnCommitObserved)
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateCommitted, updateTxnCommitObserved)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnRollForward, updateCommitted, updateTxnCommitObserved)
 	})
 	t.Run("preparation reference overwritten", func(t *testing.T) {
 		changed := input
@@ -293,7 +314,7 @@ func TestUpdateTxnPIDBinding(t *testing.T) {
 		changed := input
 		changed.preparation.owner.pid++
 		changed.exclusion.pid = changed.preparation.owner.pid
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
 	})
 }
 
@@ -360,6 +381,9 @@ func TestUpdateTxnJournal(t *testing.T) {
 		input := updateTxnFixture(0)
 		completion := updateTxnFixture(2).progress.entries[1]
 		for _, observer := range []updateTxnObserver{updateTxnFresh{}, input.continuity} {
+			bridge := *input.selection.bridge
+			_, bridge.continuous = observer.(updateTxnContinuous)
+			input.selection.bridge = &bridge
 			input.cache = updateTxnCache{presence: updateTxnAbsent}
 			updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, observer), updateTxnAbort, "", updateTxnSelectedSource)
 			input.cache = updateTxnCache{presence: updateTxnPresent, event: completion}
@@ -457,9 +481,8 @@ func TestUpdateTxnPreparedCache(t *testing.T) {
 				updateTxnObserve(&input, updateTxnRowActivated)
 			}
 			input.cache = updateTxnCache{presence: updateTxnPresent, base: input.exclusion.subject}
-			for _, observer := range []updateTxnObserver{updateTxnFresh{}, input.continuity} {
-				updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, observer), row.outcome, row.boundary, row.reason)
-			}
+			updateTxnWant(t, updateTxnEvaluateFresh(input), row.outcome, row.boundary, row.reason)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), row.outcome, row.boundary, row.reason)
 		})
 	}
 	for _, row := range []struct {
@@ -496,7 +519,91 @@ func TestUpdateTxnRejectsObservedTail(t *testing.T) {
 	if _, valid := updateTxnScan(input.exclusion.subject, input.progress); valid {
 		t.Fatal("observed prefix passed the settled scan")
 	}
-	for _, observer := range []updateTxnObserver{updateTxnFresh{}, input.continuity} {
-		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, observer), updateTxnHold, updateHealthVerified, updateTxnInvalidProgress)
+	updateTxnWant(t, updateTxnEvaluateFresh(input), updateTxnHold, updateHealthVerified, updateTxnInvalidProgress)
+	updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnInvalidProgress)
+}
+
+func TestUpdateTxnSchemas(t *testing.T) {
+	from := update.Schemas{Core: 70, Sync: 30}
+	digest := updateTxnMigration{digest: strings.Repeat("c", 64)}
+	none := updateTxnMigration{none: true}
+	negativeCore := update.Schemas{Core: -1, Sync: 30}
+	negativeSync := update.Schemas{Core: 70, Sync: -1}
+	tests := []struct {
+		name      string
+		from      update.Schemas
+		targets   []update.Schemas
+		migration updateTxnMigration
+		valid     bool
+	}{
+		{"digest_forward", from, []update.Schemas{{Core: 71, Sync: 30}, {Core: 70, Sync: 31}, {Core: 71, Sync: 31}}, digest, true},
+		{"digest_equal", from, []update.Schemas{from}, digest, true},
+		{"none_equal", from, []update.Schemas{from}, none, true},
+		{"core_reversal", from, []update.Schemas{{Core: 69, Sync: 30}, {Core: 69, Sync: 31}}, digest, false},
+		{"sync_reversal", from, []update.Schemas{{Core: 70, Sync: 29}, {Core: 71, Sync: 29}}, digest, false},
+		{"negative_core", negativeCore, []update.Schemas{negativeCore}, digest, false},
+		{"negative_sync", negativeSync, []update.Schemas{negativeSync}, digest, false},
+		{"none_schema_change", from, []update.Schemas{{Core: 71, Sync: 30}, {Core: 70, Sync: 31}}, none, false},
+		{"none_with_digest", from, []update.Schemas{from}, updateTxnMigration{none: true, digest: digest.digest}, false},
+		{"digest_empty", from, []update.Schemas{from}, updateTxnMigration{}, false},
+		{"digest_short", from, []update.Schemas{from}, updateTxnMigration{digest: strings.Repeat("c", 63)}, false},
+		{"digest_uppercase", from, []update.Schemas{from}, updateTxnMigration{digest: strings.Repeat("C", 64)}, false},
+		{"digest_nonhex", from, []update.Schemas{from}, updateTxnMigration{digest: strings.Repeat("g", 64)}, false},
+	}
+	for _, row := range tests {
+		t.Run(row.name, func(t *testing.T) {
+			for _, to := range row.targets {
+				input := updateTxnFixture(2)
+				intent := &input.preparation.expected
+				intent.schemaFrom, intent.schemaTo, intent.migration = row.from, to, row.migration
+				input.preparation.observed = *intent
+				if row.valid {
+					updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
+				} else {
+					updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, "", updateTxnInvalidPreparation)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateTxnSetLabels(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(source, target *updateComponentSetIdentity)
+		valid  bool
+	}{
+		{"at_bounds", func(source, target *updateComponentSetIdentity) {
+			source.Channel = strings.Repeat("c", 63) + "~"
+			target.Channel = source.Channel
+			source.Tag = "!" + strings.Repeat("s", 127)
+			target.Tag = "v" + strings.Repeat("t", 126) + "~"
+			source.Sequence, target.Sequence = 1, math.MaxUint64
+		}, true},
+		{"channel_above_bound", func(_, target *updateComponentSetIdentity) { target.Channel = strings.Repeat("c", 65) }, false},
+		{"tag_above_bound", func(source, _ *updateComponentSetIdentity) { source.Tag = strings.Repeat("s", 129) }, false},
+		{"digest_above_bound", func(_, target *updateComponentSetIdentity) { target.ManifestDigest += "b" }, false},
+		{"sequence_below_bound", func(source, _ *updateComponentSetIdentity) { source.Sequence = 0 }, false},
+		{"channel_below_printable", func(source, _ *updateComponentSetIdentity) { source.Channel += " " }, false},
+		{"tag_above_printable", func(_, target *updateComponentSetIdentity) { target.Tag += "\x7f" }, false},
+		{"forward_separator", func(_, target *updateComponentSetIdentity) { target.Tag += "/" }, false},
+		{"back_separator", func(_, target *updateComponentSetIdentity) { target.Tag += "\\" }, false},
+	}
+	for _, row := range tests {
+		t.Run(row.name, func(t *testing.T) {
+			input := updateTxnFixture(2)
+			intent := &input.preparation.expected
+			row.change(&intent.source, &intent.target)
+			intent.handoff.old.rows.source.id.components = intent.source
+			intent.handoff.target.components = intent.target
+			input.preparation.observed = *intent
+			input.selection.journal = intent.handoff.old
+			updateTxnSetBridge(&input)
+			if row.valid {
+				updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
+			} else {
+				updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, "", updateTxnInvalidPreparation)
+			}
+		})
 	}
 }

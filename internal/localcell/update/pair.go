@@ -154,7 +154,7 @@ func compare(entry Pair, observed Observed) Reason {
 }
 
 func sound(entry Pair) bool {
-	if !validSet(entry.Source) || !validSet(entry.Target) ||
+	if !ValidSet(entry.Source) || !ValidSet(entry.Target) ||
 		entry.Source.Channel != entry.Target.Channel || entry.Source.Sequence >= entry.Target.Sequence ||
 		entry.OldestSourceSequence == 0 || entry.OldestSourceSequence >= entry.Target.Sequence ||
 		entry.Source.ManifestDigest == entry.Target.ManifestDigest ||
@@ -174,8 +174,22 @@ func sound(entry Pair) bool {
 	return true
 }
 
-func validSet(set Set) bool {
-	return ValidDigest(set.ManifestDigest) && set.Channel != "" && set.Sequence != 0 && set.Tag != ""
+// ValidSet reports whether a component set fits the stored identity format.
+func ValidSet(set Set) bool {
+	return ValidDigest(set.ManifestDigest) && set.Sequence != 0 &&
+		validSetLabel(set.Channel, 64) && validSetLabel(set.Tag, 128)
+}
+
+func validSetLabel(value string, limit int) bool {
+	if value == "" || len(value) > limit {
+		return false
+	}
+	for _, ch := range value {
+		if ch < 0x21 || ch > 0x7e || ch == '/' || ch == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidDigest reports whether digest is a lowercase SHA-256 in hexadecimal.

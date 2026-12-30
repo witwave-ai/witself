@@ -1,6 +1,10 @@
 package localcell
 
-import "math"
+import (
+	"math"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
+)
 
 type updateTxnRowState uint8
 
@@ -45,7 +49,7 @@ type updateTxnRow struct {
 	id      updateTxnRowID
 	state   updateTxnRowState
 	receipt string
-	binding updateTxnBinding
+	binding string
 }
 
 type updateTxnRows struct {
@@ -74,14 +78,14 @@ func updateTxnValidHandoffPlan(plan updateTxnHandoffPlan) bool {
 		target.generation != source.id.generation && target.entry != source.id.entry &&
 		updateTxnIDs(old.rows.other, source.receipt) &&
 		source.state == updateTxnRowActivated &&
-		(source.binding == (updateTxnBinding{}) || updateTxnValidPriorBinding(source.binding)) &&
+		(source.binding == "" || update.ValidDigest(source.binding)) &&
 		(old.rows.target == (updateTxnRow{}) || old.rows.target == (updateTxnRow{id: target, state: updateTxnRowStaged}))
 }
 
 func updateTxnValidProjection(observed updateTxnProjection) bool {
 	source, target := observed.rows.source, observed.rows.target
 	if observed.revision == 0 || !updateTxnIDs(observed.rows.other, source.receipt) ||
-		!updateTxnValidRowID(source.id) || (source.binding != (updateTxnBinding{}) && !updateTxnValidPriorBinding(source.binding)) {
+		!updateTxnValidRowID(source.id) || (source.binding != "" && !update.ValidDigest(source.binding)) {
 		return false
 	}
 	if target == (updateTxnRow{}) {
@@ -92,12 +96,12 @@ func updateTxnValidProjection(observed updateTxnProjection) bool {
 	}
 	switch target.state {
 	case updateTxnRowStaged:
-		return source.state == updateTxnRowActivated && target.receipt == "" && target.binding == (updateTxnBinding{})
+		return source.state == updateTxnRowActivated && target.receipt == "" && target.binding == ""
 	case updateTxnRowActivating, updateTxnRowFaulted:
-		return source.state == updateTxnRowActivated && target.receipt == "" && updateTxnValidBinding(target.binding)
+		return source.state == updateTxnRowActivated && target.receipt == "" && update.ValidDigest(target.binding)
 	case updateTxnRowActivated:
 		return source.state == updateTxnRowSuperseded && updateTxnIDs(target.receipt) &&
-			target.receipt != source.receipt && updateTxnValidBinding(target.binding)
+			target.receipt != source.receipt && update.ValidDigest(target.binding)
 	default:
 		return false
 	}
@@ -118,8 +122,7 @@ const (
 
 type updateTxnSelection struct {
 	journal updateTxnProjection
-	binding updateTxnBinding // Independent observation for this operation and completed health proof.
-	receipt string           // Independent observation of the commit receipt.
+	receipt string // Independent observation of the commit receipt.
 
 	bridge *updateTxnBridgeEvidence // Admitted projections from the offline trust bridge.
 }
@@ -146,7 +149,7 @@ func updateTxnRebuildPrevious(plan updateTxnHandoffPlan, journal updateTxnProjec
 		}
 		*target = updateTxnRow{}
 	case updateTxnRowActivating:
-		target.state, target.binding = updateTxnRowStaged, updateTxnBinding{}
+		target.state, target.binding = updateTxnRowStaged, ""
 	case updateTxnRowActivated:
 		settlement = updateTxnDefinitiveCommit
 		previous.rows.source.state = updateTxnRowActivated
@@ -179,8 +182,8 @@ func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, obser
 		return updateTxnSelectionUnknown
 	}
 	_, retained := observer.(updateTxnContinuous)
-	if bridge := observed.bridge; bridge != nil && (bridge.count != progress.head.revision ||
-		retained != bridge.continuous || bridge.old != plan.old || bridge.current != observed.journal) {
+	if bridge := observed.bridge; bridge == nil || bridge.count != progress.head.revision ||
+		retained != bridge.continuous || bridge.old != plan.old || bridge.current != observed.journal {
 		return updateTxnSelectionUnknown
 	}
 	switch observer := observer.(type) {
@@ -196,7 +199,7 @@ func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, obser
 }
 
 func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection, previous updateTxnProjection, settlement updateTxnSettlement) updateTxnSelectionResult {
-	if observed.bridge != nil && observed.bridge.previous != previous {
+	if observed.bridge.previous != previous {
 		return updateTxnSelectionUnknown
 	}
 	const stageBoundary = 9
@@ -214,26 +217,23 @@ func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResul
 		updateTxnMatches(plan.old, previous)
 	if old || staging {
 		inWindow := (old && (prestaged || count <= stageBoundary)) || (staging && count >= stageBoundary)
-		if inWindow && count <= healthBoundary && settlement == updateTxnNoSettlement &&
-			observed.binding == (updateTxnBinding{}) && observed.receipt == "" {
+		if inWindow && count <= healthBoundary && settlement == updateTxnNoSettlement && observed.receipt == "" {
 			return updateTxnSourceSelected
 		}
 		return updateTxnSelectionUnknown
 	}
-	bound := updateTxnBinding{
-		intent: intent.id, key: intent.key, health: progress.health.link,
-		healthProof: progress.health.proof, data: intent.stagedData,
-	}
-	if !updateTxnValidBinding(bound) || !updateTxnValidBinding(observed.binding) ||
-		bound.intent != observed.binding.intent || bound.key != observed.binding.key ||
-		bound.health != observed.binding.health || bound.data != observed.binding.data ||
-		bound.healthProof != observed.binding.healthProof {
+	if progress.health == (updateTxnEvent{}) {
 		return updateTxnSelectionUnknown
 	}
+	bound := update.BindingCommitment(update.Binding{
+		Intent: intent.id, Installation: intent.key.installation, Operation: intent.key.operation, Generation: uint64(intent.key.generation),
+		HealthLink: progress.health.link.id, HealthRevision: progress.health.link.revision,
+		HealthProof: progress.health.proof, CandidateData: intent.stagedData,
+	})
 	activating := staged
 	activating.revision++
 	activating.rows.target.state = updateTxnRowActivating
-	activating.rows.target.binding = observed.binding
+	activating.rows.target.binding = bound
 	if updateTxnMatches(activating, observed.journal) {
 		if settlement == updateTxnNoSettlement && observed.receipt == "" && count == healthBoundary &&
 			updateTxnMatches(staged, previous) {

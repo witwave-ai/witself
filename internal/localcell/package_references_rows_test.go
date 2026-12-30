@@ -49,6 +49,10 @@ var packageReferencesRows = []struct {
 	edits [][4]string
 	keys  []string
 }{
+	{"update_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryBinding() { _ = update.BindingCommitment }\n"}},
+		[]string{"ref:update_selector.go:ordinaryBinding:github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment"}},
+	{"update_set_ordinary_reference", [][4]string{{"update_record.go", "append", "", "\nfunc ordinarySet() { _ = update.ValidSet }\n"}},
+		[]string{"ref:update_record.go:ordinarySet:github.com/witwave-ai/witself/internal/localcell/update.ValidSet"}},
 	{"update_barrier_boot_reader_swap", [][4]string{{"update_barrier.go", "replace", "openRegularBy(ctx, openUpdateColdReader, ", "openRegularBy(ctx, openPrivateReader, "}},
 		[]string{"ref:update_barrier.go:(*Cell).readUpdateBarrierBoot:openPrivateReader"}},
 	{"update_process_pidfd_lookup", [][4]string{{"update_process_linux.go", "after", "p.PID = cmd.Process.Pid\n", "\t_, _ = unix.PidfdOpen(p.PID, 0)\n"}},

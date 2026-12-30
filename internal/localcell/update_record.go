@@ -3,13 +3,13 @@ package localcell
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
-	"strings"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 var syncUpdateJournalDirectory = syncDirectory
@@ -50,21 +50,7 @@ func validUpdateSetIdentity(identity updateComponentSetIdentity, allowEmpty bool
 	if allowEmpty && identity == (updateComponentSetIdentity{}) {
 		return true
 	}
-	digest, err := hex.DecodeString(identity.ManifestDigest)
-	return err == nil && len(digest) == 32 && identity.ManifestDigest == strings.ToLower(identity.ManifestDigest) &&
-		identity.Sequence > 0 && safeUpdateLabel(identity.Channel, 64) && safeUpdateLabel(identity.Tag, 128)
-}
-
-func safeUpdateLabel(value string, limit int) bool {
-	if value == "" || len(value) > limit {
-		return false
-	}
-	for _, ch := range value {
-		if ch < 0x21 || ch > 0x7e || ch == '/' || ch == '\\' {
-			return false
-		}
-	}
-	return true
+	return update.ValidSet(update.Set(identity))
 }
 
 func validateUpdateRecord(record *updateRecord) error {

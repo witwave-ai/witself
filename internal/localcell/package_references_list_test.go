@@ -126,6 +126,7 @@ observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdate
 (updateStore).withUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
 (*updateReserveSession).allocateReserveFile (*updateReserveSession).removeReserveFile (*updateReserveSession).reserveFileBytes (*updateReserveSession).syncReserveWorking
 openUpdateCapacityEntry publishUpdateReserveRecord
+github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -860,7 +861,7 @@ update_process_linux.go
 	runUpdateProcessHelper (*os.File).Write golang.org/x/sys/unix.Openat2 x2 os.NewFile x2 readUpdatePermit x2
 	updateProcessHolds (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore
 update_record.go
-	import bytes context encoding/hex encoding/json errors io os strings time
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os time
 	(*Cell).appendUpdateJournalEntry openPrivateFile syncDirectory writeUpdateJournalLine
 	(*Cell).authenticateUpdateInstallation privateDir
 	(*Cell).readDerivedUpdateRecord openServiceRecord
@@ -870,6 +871,7 @@ update_record.go
 	(*Cell).writeUpdateRecord writeAtomic
 	openUpdateJournalFile openPrivateFile
 	syncUpdateJournalDirectory syncDirectory
+	validUpdateSetIdentity github.com/witwave-ai/witself/internal/localcell/update.ValidSet
 	writeUpdateJournalBytes (*os.File).Write
 	writeUpdateJournalLine writeUpdateJournalBytes
 update_reserve_linux.go
@@ -888,7 +890,8 @@ update_reserve_linux.go
 	(updateStore).shrinkUpdateReserve (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve
 	(updateStore).withUpdateReserve (*updateReserveSession).observeReserve (updateStore).checkUpdateStore openUpdateCapacityEntry x2 privateDir x2 readUpdateStoreBytes
 update_selector.go
-	import math
+	import github.com/witwave-ai/witself/internal/localcell/update math
+	updateTxnSelectObserved github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 update_store.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath strings time
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
@@ -908,4 +911,5 @@ update_terminal.go
 	(updateStore).advanceUpdateTerminal (*Cell).closeUpdateLog (*Cell).observeUpdateProgress (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateFenceAbsent (updateStore).checkUpdateMaintenancePreparation (updateStore).checkUpdateStore x3 (updateStore).publishUpdateMaintenance (updateStore).settleUpdateStoreRecord (updateStore).writeUpdateStoreRecord readUpdateProgressRecord readUpdateStoreBytes x3 removePrivateFile syncDirectory
 update_transaction.go
 	import fmt github.com/witwave-ai/witself/internal/localcell/update math
+	updateTxnSourceBindingMatches github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 `

@@ -110,6 +110,47 @@ func TestAdmitPairSourceBelowCompatibilityFloor(t *testing.T) {
 	checkResult(t, got, reason, Pair{}, ReasonSource)
 }
 
+func TestAdmitPairSetLabels(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*Pair)
+		want   Reason
+	}{
+		{"at_bounds", func(p *Pair) {
+			p.Source.Channel = strings.Repeat("c", 63) + "~"
+			p.Target.Channel = p.Source.Channel
+			p.Source.Tag = "!" + strings.Repeat("s", 127)
+			p.Target.Tag = "v" + strings.Repeat("t", 126) + "~"
+			p.Target.Sequence = math.MaxUint64
+		}, ReasonAllowed},
+		{"channel_above_bound", func(p *Pair) {
+			p.Source.Channel = strings.Repeat("c", 65)
+			p.Target.Channel = p.Source.Channel
+		}, ReasonInvalidEntry},
+		{"tag_above_bound", func(p *Pair) { p.Target.Tag = "v" + strings.Repeat("t", 128) }, ReasonInvalidEntry},
+		{"digest_above_bound", func(p *Pair) { p.Target.ManifestDigest += "b" }, ReasonInvalidEntry},
+		{"channel_below_printable", func(p *Pair) {
+			p.Source.Channel = "stable "
+			p.Target.Channel = p.Source.Channel
+		}, ReasonInvalidEntry},
+		{"tag_above_printable", func(p *Pair) { p.Target.Tag += "\x7f" }, ReasonInvalidEntry},
+		{"forward_separator", func(p *Pair) { p.Target.Tag += "/" }, ReasonInvalidEntry},
+		{"back_separator", func(p *Pair) { p.Target.Tag += "\\" }, ReasonInvalidEntry},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pairFixture()
+			tc.change(&p)
+			var want Pair
+			if tc.want == ReasonAllowed {
+				want = p
+			}
+			got, reason := AdmitPair([]Pair{p}, observePair(p))
+			checkResult(t, got, reason, want, tc.want)
+		})
+	}
+}
+
 func TestAdmitPairObservation(t *testing.T) {
 	tests := []struct {
 		name   string

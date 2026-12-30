@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 type updateTxnObserverImage struct {
@@ -26,6 +28,22 @@ var (
 	}
 )
 
+func updateTxnSetBridge(input *updateTxnTestInput) {
+	input.selection.bridge = &updateTxnBridgeEvidence{
+		current: input.selection.journal, previous: input.continuity.previous,
+		old: input.preparation.expected.handoff.old, count: input.progress.head.revision, continuous: true,
+	}
+}
+
+func updateTxnEvaluateFresh(input updateTxnTestInput) updateTxnDecision {
+	if input.selection.bridge != nil {
+		bridge := *input.selection.bridge
+		bridge.continuous = false
+		input.selection.bridge = &bridge
+	}
+	return updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{})
+}
+
 func updateTxnObserverFixture(count int, image updateTxnObserverImage) updateTxnTestInput {
 	input := updateTxnFixture(count)
 	if image.prestaged {
@@ -37,6 +55,7 @@ func updateTxnObserverFixture(count int, image updateTxnObserverImage) updateTxn
 	if image.state != 0 {
 		updateTxnObserve(&input, image.state)
 	}
+	updateTxnSetBridge(&input)
 	return input
 }
 
@@ -86,7 +105,7 @@ func TestUpdateTxnObserverMatrix(t *testing.T) {
 				updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, input.continuity), want.outcome, cut.completed, want.reason)
 			})
 			t.Run(name+"/fresh", func(t *testing.T) {
-				updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), want.outcome, cut.completed, want.reason)
+				updateTxnWant(t, updateTxnEvaluateFresh(input), want.outcome, cut.completed, want.reason)
 			})
 		}
 	}
@@ -94,7 +113,7 @@ func TestUpdateTxnObserverMatrix(t *testing.T) {
 		input := updateTxnFixture(18)
 		input.cache = updateTxnCache{presence: updateTxnPresent, event: input.progress.entries[17]}
 		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, input.continuity), updateTxnHold, updateCommitted, updateTxnUnsettledSelection)
-		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateCommitted, updateTxnUnsettledSelection)
+		updateTxnWant(t, updateTxnEvaluateFresh(input), updateTxnHold, updateCommitted, updateTxnUnsettledSelection)
 	})
 }
 
@@ -118,7 +137,7 @@ func TestUpdateTxnObserverRestart(t *testing.T) {
 			t.Run(image.name+"/"+row.name, func(t *testing.T) {
 				restarted := input
 				updateTxnRestartObserver(&restarted, row.boot, "85", input.preparation.expectedOwner.pid+1)
-				updateTxnWant(t, updateTxnEvaluate(restarted.updateTxnInput, updateTxnFresh{}), before.outcome, before.completed, before.reason)
+				updateTxnWant(t, updateTxnEvaluateFresh(restarted), before.outcome, before.completed, before.reason)
 			})
 		}
 	}
@@ -149,7 +168,7 @@ func TestUpdateTxnObserverRestart(t *testing.T) {
 			changed := input
 			updateTxnRestartObserver(&changed, updateTxnRestartBoot, "85", input.preparation.expectedOwner.pid+1)
 			row.change(&changed.progress.entries[15].subject.owner)
-			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateActivated, updateTxnInvalidProgress)
+			updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateActivated, updateTxnInvalidProgress)
 		})
 	}
 }
@@ -178,7 +197,7 @@ func TestUpdateTxnObserverStableMembers(t *testing.T) {
 				changed := input
 				*member.field(&changed.preparation.owner) = row.value
 				updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, changed.continuity), updateTxnHold, "", row.want)
-				updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, "", row.want)
+				updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, "", row.want)
 			})
 		}
 		t.Run(member.name+"/both_unreadable", func(t *testing.T) {
@@ -186,7 +205,7 @@ func TestUpdateTxnObserverStableMembers(t *testing.T) {
 			*member.field(&changed.preparation.owner) = ""
 			*member.field(&changed.preparation.expectedOwner) = ""
 			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, changed.continuity), updateTxnHold, "", updateTxnStableMemberUnreadable)
-			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, "", updateTxnStableMemberUnreadable)
+			updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, "", updateTxnStableMemberUnreadable)
 		})
 	}
 }
@@ -198,7 +217,7 @@ func TestUpdateTxnObserverExclusion(t *testing.T) {
 			input := updateTxnObserverFixture(16, image)
 			input.exclusion = updateTxnExclusion{}
 			updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, input.continuity), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
-			updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+			updateTxnWant(t, updateTxnEvaluateFresh(input), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 		})
 	}
 	input := updateTxnObserverFixture(16, updateTxnObserverActivated)
@@ -235,34 +254,34 @@ func TestUpdateTxnObserverExclusion(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			changed := input
 			row.change(&changed.exclusion)
-			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+			updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 		})
 	}
 	t.Run("expected_proof_absent", func(t *testing.T) {
 		changed := input
 		changed.exclusionProof = ""
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 	})
 	t.Run("matching_malformed_proof", func(t *testing.T) {
 		changed := input
 		changed.exclusionProof, changed.exclusion.proof = "invalid/proof", "invalid/proof"
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 	})
 	t.Run("matching_malformed_boot", func(t *testing.T) {
 		changed := input
 		changed.preparation.owner.boot, changed.exclusion.boot = "invalid-boot", "invalid-boot"
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, "", updateTxnInvalidPreparation)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("matching_malformed_process", func(t *testing.T) {
 		changed := input
 		changed.preparation.owner.process, changed.exclusion.process = changed.preparation.owner.boot+"-085", changed.preparation.owner.boot+"-085"
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, "", updateTxnInvalidPreparation)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("unsettled_without_exclusion", func(t *testing.T) {
 		changed := input
 		changed.selection.journal.revision--
 		changed.exclusion = updateTxnExclusion{}
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 	})
 	t.Run("proved_absence", func(t *testing.T) {
 		proof := updateTxnAbsence{installation: "installation", directory: "directory", status: updateTxnAbsent}
@@ -294,15 +313,37 @@ func TestUpdateTxnObserverReport(t *testing.T) {
 	})
 }
 
-func TestUpdateTxnObserverRows(t *testing.T) {
+func updateTxnObserverBindingFixture() updateTxnTestInput {
 	input := updateTxnFixture(16)
-	input.preparation.expected.handoff.old.rows.source.binding = updateTxnBinding{
-		intent: "earlier-intent", key: updateTxnKey{installation: "installation", operation: "earlier-operation", generation: 6},
-		health: updateTxnLink{id: "earlier-health", revision: 16}, healthProof: "earlier-proof", data: "source-data",
+	intent := &input.preparation.expected
+	intent.sourceBinding = update.Binding{
+		Intent: "earlier-intent", Installation: intent.key.installation, Operation: "earlier-operation", Generation: uint64(intent.priorHighWater),
+		HealthLink: "earlier-health", HealthRevision: 16, HealthProof: update.Digest([]byte("earlier-proof")), CandidateData: intent.sourceData,
 	}
-	input.preparation.observed = input.preparation.expected
+	intent.handoff.old.rows.source.binding = update.BindingCommitment(intent.sourceBinding)
+	input.preparation.observed = *intent
 	updateTxnObserve(&input, updateTxnRowActivated)
-	updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
+	return input
+}
+
+var updateTxnObserverBindingMembers = [...]struct {
+	name   string
+	change func(*update.Binding)
+}{
+	{"intent", func(b *update.Binding) { b.Intent = "different-intent" }},
+	{"installation", func(b *update.Binding) { b.Installation = "different-installation" }},
+	{"operation", func(b *update.Binding) { b.Operation = "different-operation" }},
+	{"generation", func(b *update.Binding) { b.Generation-- }},
+	{"health_id", func(b *update.Binding) { b.HealthLink = "different-health" }},
+	{"health_revision", func(b *update.Binding) { b.HealthRevision-- }},
+	{"health_proof", func(b *update.Binding) { b.HealthProof = update.Digest([]byte("different-proof")) }},
+	{"data", func(b *update.Binding) { b.CandidateData = "different-data" }},
+}
+
+func TestUpdateTxnObserverRows(t *testing.T) {
+	input := updateTxnObserverBindingFixture()
+	updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
+	updateTxnWant(t, updateTxnEvaluateFresh(input), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	for _, row := range []struct {
 		name   string
 		change func(*updateTxnRows)
@@ -315,7 +356,7 @@ func TestUpdateTxnObserverRows(t *testing.T) {
 		{"source_tag", func(rows *updateTxnRows) { rows.source.id.components.Tag = "different" }},
 		{"source_state", func(rows *updateTxnRows) { rows.source.state = updateTxnRowActivated }},
 		{"source_receipt", func(rows *updateTxnRows) { rows.source.receipt = "different-receipt" }},
-		{"source_binding", func(rows *updateTxnRows) { rows.source.binding = updateTxnBinding{} }},
+		{"source_binding", func(rows *updateTxnRows) { rows.source.binding = "" }},
 		{"target_generation", func(rows *updateTxnRows) { rows.target.id.generation = "different-generation" }},
 		{"target_entry", func(rows *updateTxnRows) { rows.target.id.entry = "different-entry" }},
 		{"target_digest", func(rows *updateTxnRows) { rows.target.id.components.ManifestDigest = strings.Repeat("d", 64) }},
@@ -324,34 +365,163 @@ func TestUpdateTxnObserverRows(t *testing.T) {
 		{"target_tag", func(rows *updateTxnRows) { rows.target.id.components.Tag = "different" }},
 		{"target_state", func(rows *updateTxnRows) { rows.target.state = updateTxnRowFaulted }},
 		{"target_receipt", func(rows *updateTxnRows) { rows.target.receipt = "different-receipt" }},
-		{"target_binding_intent", func(rows *updateTxnRows) { rows.target.binding.intent = "different-intent" }},
-		{"target_binding_installation", func(rows *updateTxnRows) { rows.target.binding.key.installation = "different-installation" }},
-		{"target_binding_operation", func(rows *updateTxnRows) { rows.target.binding.key.operation = "different-operation" }},
-		{"target_binding_generation", func(rows *updateTxnRows) { rows.target.binding.key.generation++ }},
-		{"target_binding_health_id", func(rows *updateTxnRows) { rows.target.binding.health.id = "different-health" }},
-		{"target_binding_health_revision", func(rows *updateTxnRows) { rows.target.binding.health.revision-- }},
-		{"target_binding_health_proof", func(rows *updateTxnRows) { rows.target.binding.healthProof = "different-proof" }},
-		{"target_binding_data", func(rows *updateTxnRows) { rows.target.binding.data = "different-data" }},
 		{"other", func(rows *updateTxnRows) { rows.other = "different-other-rows" }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			changed := input
 			row.change(&changed.selection.journal.rows)
+			updateTxnSetBridge(&changed)
 			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, changed.continuity), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
-			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+		})
+	}
+	for _, member := range updateTxnObserverBindingMembers {
+		t.Run("source_binding_"+member.name, func(t *testing.T) {
+			changed := input
+			binding := changed.preparation.expected.sourceBinding
+			member.change(&binding)
+			changed.selection.journal.rows.source.binding = update.BindingCommitment(binding)
+			updateTxnSetBridge(&changed)
+			updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			changed.selection.bridge.previous.rows.source.binding = changed.selection.journal.rows.source.binding
+			updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+		})
+		t.Run("target_binding_"+member.name, func(t *testing.T) {
+			changed := input
+			binding := updateTxnTestBinding(input)
+			member.change(&binding)
+			changed.selection.journal.rows.target.binding = update.BindingCommitment(binding)
+			updateTxnSetBridge(&changed)
+			updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			changed.selection.bridge.previous.rows.target.binding = changed.selection.journal.rows.target.binding
+			updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 		})
 	}
 	t.Run("current_revision", func(t *testing.T) {
 		changed := input
 		changed.selection.journal.revision--
 		changed.exclusion.journalRevision = changed.selection.journal.revision
+		updateTxnSetBridge(&changed)
 		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, changed.continuity), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 	})
 	t.Run("continuous_previous_revision", func(t *testing.T) {
 		changed := input
 		changed.continuity.previous.revision--
+		updateTxnSetBridge(&changed)
 		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, changed.continuity), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+	})
+}
+
+func TestUpdateTxnObserverSourceBinding(t *testing.T) {
+	input := updateTxnObserverBindingFixture()
+	updateTxnWant(t, updateTxnEvaluateFresh(input), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
+	for _, member := range updateTxnObserverBindingMembers {
+		t.Run("preimage_"+member.name, func(t *testing.T) {
+			changed := input
+			member.change(&changed.preparation.expected.sourceBinding)
+			changed.preparation.observed = changed.preparation.expected
+			updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+		})
+	}
+	for _, row := range []struct {
+		name   string
+		change func(*updateTxnIntent)
+	}{
+		{"installation", func(intent *updateTxnIntent) { intent.sourceBinding.Installation = "different-installation" }},
+		{"operation", func(intent *updateTxnIntent) { intent.sourceBinding.Operation = intent.key.operation }},
+		{"generation", func(intent *updateTxnIntent) { intent.sourceBinding.Generation = uint64(intent.priorHighWater) + 1 }},
+		{"zero_generation", func(intent *updateTxnIntent) { intent.sourceBinding.Generation = 0 }},
+		{"data", func(intent *updateTxnIntent) { intent.sourceBinding.CandidateData = intent.stagedData }},
+		{"zero_health_revision", func(intent *updateTxnIntent) { intent.sourceBinding.HealthRevision = 0 }},
+		{"malformed_intent", func(intent *updateTxnIntent) { intent.sourceBinding.Intent = "invalid/intent" }},
+		{"malformed_operation", func(intent *updateTxnIntent) { intent.sourceBinding.Operation = "invalid/operation" }},
+		{"malformed_health_link", func(intent *updateTxnIntent) { intent.sourceBinding.HealthLink = "invalid/health" }},
+		{"malformed_health_proof", func(intent *updateTxnIntent) { intent.sourceBinding.HealthProof = "invalid/proof" }},
+	} {
+		t.Run("committed_"+row.name, func(t *testing.T) {
+			changed := input
+			intent := &changed.preparation.expected
+			row.change(intent)
+			intent.handoff.old.rows.source.binding = update.BindingCommitment(intent.sourceBinding)
+			changed.preparation.observed = *intent
+			updateTxnObserve(&changed, updateTxnRowActivated)
+			updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+		})
+	}
+	t.Run("commitment_without_preimage", func(t *testing.T) {
+		changed := input
+		changed.preparation.expected.sourceBinding = update.Binding{}
+		changed.preparation.observed = changed.preparation.expected
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+	})
+	t.Run("preimage_without_commitment", func(t *testing.T) {
+		changed := input
+		changed.preparation.expected.handoff.old.rows.source.binding = ""
+		changed.preparation.observed = changed.preparation.expected
+		updateTxnObserve(&changed, updateTxnRowActivated)
+		updateTxnWant(t, updateTxnEvaluateFresh(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+	})
+}
+
+func TestUpdateTxnObserverBindingShape(t *testing.T) {
+	input := updateTxnObserverBindingFixture()
+	plan := input.preparation.expected.handoff
+	if !updateTxnValidHandoffPlan(plan) {
+		t.Fatal("handoff plan refused a valid source commitment")
+	}
+	for _, row := range []struct {
+		name, commitment string
+	}{
+		{"short", strings.Repeat("a", 63)},
+		{"uppercase", strings.Repeat("A", 64)},
+		{"nonhex", strings.Repeat("g", 64)},
+	} {
+		t.Run("plan_source_"+row.name, func(t *testing.T) {
+			changed := plan
+			changed.old.rows.source.binding = row.commitment
+			if updateTxnValidHandoffPlan(changed) {
+				t.Fatal("handoff plan accepted a malformed source commitment")
+			}
+		})
+	}
+	for _, image := range updateTxnObserverImages {
+		if image.state == 0 || image.state == updateTxnRowStaged {
+			continue
+		}
+		updateTxnObserve(&input, image.state)
+		projection := input.selection.journal
+		if !updateTxnValidProjection(projection) {
+			t.Fatalf("projection refused valid commitments in %s", image.name)
+		}
+		for _, row := range []struct {
+			name, commitment string
+			target           bool
+		}{
+			{"source_malformed", strings.Repeat("A", 64), false},
+			{"target_malformed", strings.Repeat("A", 64), true},
+			{"target_missing", "", true},
+		} {
+			t.Run(image.name+"/"+row.name, func(t *testing.T) {
+				changed := projection
+				if row.target {
+					changed.rows.target.binding = row.commitment
+				} else {
+					changed.rows.source.binding = row.commitment
+				}
+				if updateTxnValidProjection(changed) {
+					t.Fatal("projection accepted an invalid commitment")
+				}
+			})
+		}
+	}
+	t.Run("staged_target_bound", func(t *testing.T) {
+		updateTxnObserve(&input, updateTxnRowStaged)
+		projection := input.selection.journal
+		projection.rows.target.binding = update.BindingCommitment(updateTxnTestBinding(input))
+		if updateTxnValidProjection(projection) {
+			t.Fatal("staged projection accepted a target commitment")
+		}
 	})
 }
 
@@ -387,7 +557,8 @@ func TestUpdateTxnObserverPrevious(t *testing.T) {
 		if !ok || got != input.continuity.previous || settlement != updateTxnDefinitiveCommit {
 			t.Fatalf("rebuilt previous or settlement differs for a previously staged target (ok %t)", ok)
 		}
-		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
+		updateTxnSetBridge(&input)
+		updateTxnWant(t, updateTxnEvaluateFresh(input), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	})
 	for _, row := range []struct {
 		name string
@@ -411,8 +582,9 @@ func TestUpdateTxnObserverPrevious(t *testing.T) {
 					if input.continuity.previous.revision != 0 {
 						input.continuity.previous.revision = row.base + (input.continuity.previous.revision - old)
 					}
+					updateTxnSetBridge(&input)
 					updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, input.continuity), before.outcome, before.completed, before.reason)
-					updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), before.outcome, before.completed, before.reason)
+					updateTxnWant(t, updateTxnEvaluateFresh(input), before.outcome, before.completed, before.reason)
 				})
 			}
 		})
@@ -431,7 +603,8 @@ func TestUpdateTxnObserverPrevious(t *testing.T) {
 			if _, _, ok := updateTxnRebuildPrevious(input.preparation.expected.handoff, input.selection.journal); ok {
 				t.Fatal("rebuilt an out-of-range previous revision")
 			}
-			updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			updateTxnSetBridge(&input)
+			updateTxnWant(t, updateTxnEvaluateFresh(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 		})
 	}
 }
