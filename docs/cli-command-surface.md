@@ -7183,10 +7183,11 @@ record its `start` and `register` answer `service_conflict` before they write
 anything, and the repair that writes the entry again says not to start the
 cell if a removal was cut off. If the entry still names an earlier generation
 that is installed, `binding.json` is right and nothing else refuses the start
-first, the command runs that earlier program, which ends with its own words,
-`witself-service-host: start refused: handoff_transition_invalid`, and exit
-code 6. The command has already been replaced. Run the same repair before
-trying again.
+first, the command runs that earlier program, which ends with its own words
+and exit code 6. The generation directly before the activated one says
+`witself-service-host: start refused: handoff_transition_invalid`. An older
+one ends with `payload_identity_changed` instead. The command has already been
+replaced. Run the same repair before trying again.
 
 Use the `witself` that installed the cell, or a newer one. An older one may not
 be able to open the installation. Its `witself local status`, `start`,
