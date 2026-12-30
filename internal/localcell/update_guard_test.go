@@ -411,6 +411,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
+		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},
 		{"shipped_cold_host_revalidation", `func shipped(s any) { _ = s.RevalidateHostSession(nil, "") }`, "", true},
 		{"foundation_init", "", `func init() {}`, true},
 		{"foundation_initializer_call", "", `var ran = (&Cell{}).maintenanceFenceAllows(0)`, true},

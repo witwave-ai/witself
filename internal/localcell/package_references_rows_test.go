@@ -498,6 +498,7 @@ const (
 	updateProbePath        = "internal/localcell/update/probe"
 	updateProbeImport      = "github.com/witwave-ai/witself/" + updateProbePath
 	updateLiveProbeFile    = updateProbePath + "/live.go"
+	updateProbeSupplier    = updateProbePath + "/dial_linux.go"
 	updateProbeServerEntry = "cmd/witself-server/update_restricted_entry.go"
 	updateProbeServerRole  = "cmd/witself-server/update_restricted_probe.go"
 	updateProbeWorkerEntry = "cmd/witself-worker/update_restricted_entry.go"
@@ -590,6 +591,14 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 	switch directory {
 	case updateProbePath + "/":
 		checkUpdateLiveProbeReferences(report, fset, path, declaration)
+		if path != updateProbeSupplier {
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				if id, ok := node.(*ast.Ident); ok && slices.Contains(updateProbeSupplierNames[:], id.Name) {
+					report("%s: private probe supplier %s outside its defining file", fset.PositionFor(id.Pos(), false), id.Name)
+				}
+				return true
+			})
+		}
 		return
 	case "cmd/witself-server/":
 		wrapper, role = "runServerEntry", "updateProbeServerRole"
@@ -685,11 +694,29 @@ return ordinary()
 		rows = append(rows, fixture{member, updateProbeWorkerEntry, forward + declaration + member + "\n", "private proof member " + member + " outside its role's restricted entry"})
 	}
 	rows = append(rows, fixture{"live_judge", updateProbeWorkerEntry, forward + "var _ = probe.NewLiveJudge\n", "private proof member NewLiveJudge outside its role's restricted entry"})
+	for _, member := range []string{"Dial", "DialInput"} {
+		declaration := "var _ = "
+		if member == "DialInput" {
+			declaration = "var _ "
+		}
+		rows = append(rows,
+			fixture{"entry_" + member, updateProbeWorkerEntry, forward + declaration + "probe." + member + "\n", "private proof member " + member + " outside its role's restricted entry"},
+			fixture{"probe_" + member, updateProbePath + "/entry.go", declaration + member + "\n", "private probe supplier " + member + " outside its defining file"},
+			fixture{"supplier_" + member, updateProbeSupplier, declaration + member + "\n", ""},
+		)
+	}
+	for _, member := range []string{"dialProbe", "probeSocket", "probeNode", "probeProcess"} {
+		rows = append(rows, fixture{"probe_" + member, updateProbePath + "/entry.go", "var _ = " + member + "\n", "private probe supplier " + member + " outside its defining file"})
+	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
+			source := header + row.statements
+			if strings.HasPrefix(row.path, updateProbePath+"/") {
+				source = "package probe\n" + row.statements
+			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				fset := token.NewFileSet()
-				file, err := parser.ParseFile(fset, row.path, strings.ReplaceAll(header+row.statements, "\n", ending), parser.SkipObjectResolution)
+				file, err := parser.ParseFile(fset, row.path, strings.ReplaceAll(source, "\n", ending), parser.SkipObjectResolution)
 				if err != nil {
 					t.Fatal(err)
 				}

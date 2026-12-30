@@ -13,6 +13,12 @@ var updateLiveProbeImports = strings.Fields(`
 bytes crypto/sha256 encoding/base64 encoding/json io math time
 `)
 
+// The supplier may be referenced only in the probe file that defines it.
+var updateProbeSupplierNames = [...]string{
+	"Dial", "DialInput", "dialProbe", "probeDialError", "errProbeDial", "probeConnString", "probeSocket", "probeNode", "probePeer", "probePostmaster", "probeProcess",
+	"probeStartupConn", "probeStartupReader", "probeBufferedConn",
+}
+
 // packageReferencesGuarded is the closed guarded set, by declaration. Openers
 // open or read a name and can wait on or follow what stands there, or return a
 // handle no check has seen; escape hatches reach code by value, name or
