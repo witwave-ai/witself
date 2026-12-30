@@ -93,7 +93,7 @@ func (r Reason) String() string {
 	}[r]
 }
 
-var production = []Pair{}
+var production []Pair
 
 // AdmitProductionPair applies the shipped allowlist.
 func AdmitProductionPair(observed Observed) (Pair, Reason) {
