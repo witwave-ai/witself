@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/version"
 )
 
@@ -163,6 +164,7 @@ func TestHostHandoverSource(t *testing.T) {
 		{"pipe", "signal.Notify(pipe, syscall.SIGPIPE)", "touch()"},
 		{"early_code", "return 6", "return 3"},
 		{"forward", "launch(stderr, marked)", "launch(stderr, false)"},
+		{"second_lookup", "return launch(stderr, marked)", "_, _ = os.LookupEnv(key); return launch(stderr, marked)"},
 		{"literal_in_init", "func run(", "func init() { os.LookupEnv(`" + markerName + "`) }; func run("},
 		{"alias_in_init", "func run(", "func init() { os.LookupEnv(handoverMarker) }; func run("},
 	} {
@@ -251,6 +253,19 @@ func checkMarkerEntrySource(fset *token.FileSet, files []*ast.File) error {
 	got := []string{sourceText(fset, body[0]), sourceText(fset, body[1]), sourceText(fset, body[2])}
 	if strings.Join(got, "\n") != markerEntryPrefix {
 		return errors.New("run must remove and validate the marker before inspecting the arguments or runtime")
+	}
+	alias := body[0].(*ast.AssignStmt).Lhs[0].(*ast.Ident).Name
+	for _, stmt := range body[3:] {
+		found := false
+		ast.Inspect(stmt, func(node ast.Node) bool {
+			if id, ok := node.(*ast.Ident); ok && id.Name == alias {
+				found = true
+			}
+			return !found
+		})
+		if found {
+			return errors.New("run must use the marker key only to look it up and unset it at the gate")
+		}
 	}
 	if sourceText(fset, body[len(body)-1]) != "return launch(stderr, marked)" {
 		return errors.New("run must pass marker presence to launch")
@@ -428,7 +443,30 @@ func checkLinuxHandoverOrder(fset *token.FileSet, statements []ast.Stmt) bool {
 			cell = i
 		}
 	}
-	return notification >= 0 && notification < guard && guard < branch && branch < identity && identity < cell
+	if notification < 0 || notification >= guard || guard >= branch || branch >= identity || identity >= cell {
+		return false
+	}
+	for _, stmt := range statements[:branch] {
+		early := false
+		ast.Inspect(stmt, func(node ast.Node) bool {
+			if early {
+				return false
+			}
+			switch node := node.(type) {
+			case *ast.SelectorExpr:
+				pkg, ok := ast.Unparen(node.X).(*ast.Ident)
+				early = ok && pkg.Name == "localcell" && (node.Sel.Name == "ServiceInstallationEnvironment" || node.Sel.Name == "New")
+			case *ast.BasicLit:
+				value, err := strconv.Unquote(node.Value)
+				early = node.Kind == token.STRING && err == nil && value == localcell.ServiceInstallationEnvironment
+			}
+			return !early
+		})
+		if early {
+			return false
+		}
+	}
+	return true
 }
 
 func TestHostHandoverExecutionSourceControls(t *testing.T) {
@@ -457,7 +495,10 @@ func TestHostHandoverExecutionSourceControls(t *testing.T) {
 		{"second_exec", "cell, err :=", "_ = syscall.Exec; cell, err :="},
 		{"end", "end()", "cancel()"},
 		{"identity_first", launchHandoverBranch, "if id, ok := os.LookupEnv(localcell.ServiceInstallationEnvironment); ok { return 6 }; " + launchHandoverBranch},
+		{"identity_alias_first", launchHandoverBranch, "key := localcell.ServiceInstallationEnvironment; _ = os.Getenv(key); " + launchHandoverBranch},
+		{"identity_literal_first", launchHandoverBranch, "_ = os.Getenv(" + strconv.Quote(localcell.ServiceInstallationEnvironment) + "); " + launchHandoverBranch},
 		{"cell_first", launchHandoverBranch + "\n\tif id", "cell, err := localcell.New(start.Config)\n\t" + launchHandoverBranch + "\n\tif id"},
+		{"cell_nested_first", launchHandoverBranch, "if _, err := (localcell.New)(start.Config); err != nil { return 6 }; " + launchHandoverBranch},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			fset := token.NewFileSet()

@@ -134,6 +134,10 @@ func TestHostHandoverReleaseSystemd(t *testing.T) {
 		binding.Generation != active.Generation || binding.ActivationRevision != active.ActivationRevision {
 		t.Fatal("need the active binding")
 	}
+	g, err := trust.LoadGeneration(s.root, s.activation.Generation)
+	removeMust(t, err)
+	cfg, err := configuration(s.root, g)
+	removeMust(t, err)
 	show := unitShow(ctx, s.id, "MainPID")
 	if show == nil {
 		t.Fatal("no user manager tool")
@@ -166,13 +170,7 @@ func TestHostHandoverReleaseSystemd(t *testing.T) {
 	}
 	t.Logf("T main PID %d", pid)
 	removeMust(t, start.Wait())
-	health, end := context.WithTimeout(ctx, 5*time.Minute)
-	defer end()
-	serviceWait(health, t, "healthy activated host", func() bool {
-		h, err := s.cell.Control(health, "health")
-		return err == nil && h.Healthy && !h.WorkInFlight && h.State == "running" &&
-			h.DesiredState == "running" && h.Generation == s.activation.Generation
-	})
+	s.waitHealthy(ctx, "healthy activated host", 5*time.Minute)
 	after, _, _ := s.registered(true)
 	if after != pid || !managedAlive(t, fd) {
 		t.Fatal("handover changed the main process")
@@ -185,7 +183,8 @@ func TestHostHandoverReleaseSystemd(t *testing.T) {
 	}
 	serviceGuards(t, s.root, true, false)
 	s.recordChildren(ctx)
-	s.manager(ctx, "stop")
+	s.requireActivatedChildren(cfg.Binaries)
+	s.stopMainCleanly(ctx, pid)
 	if managedAlive(t, fd) {
 		t.Fatal("main process survived stop")
 	}
