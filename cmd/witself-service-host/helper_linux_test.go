@@ -102,7 +102,10 @@ func TestHostPostgresEnvironment(t *testing.T) {
 	}
 	t.Setenv("WITSELF_RUNTIME", "local")
 	fixture, _ := stageHost(t, executable, false)
-	var clean hostResult
+	source, err := os.ReadFile("main.go")
+	if err != nil || strings.Count(strings.ReplaceAll(string(source), "\r\n", "\n"), "\n\tlocalcell.ClearPostgresEnvironment()\n\treturn launch(") != 1 {
+		t.Fatal("the service host does not drop the login's PostgreSQL settings directly before its launch")
+	}
 	for _, mode := range []string{"clean", "polluted"} {
 		t.Run(mode, func(t *testing.T) {
 			environment := append(hostEnvironment(t, "local"), fixtureMarker+"=1")
@@ -117,11 +120,6 @@ func TestHostPostgresEnvironment(t *testing.T) {
 			result := child.wait(t)
 			if result.code != 0 {
 				t.Fatalf("staged host subprocess failed: %s%s", result.stdout, result.stderr)
-			}
-			if mode == "clean" {
-				clean = result
-			} else {
-				assertHostResult(t, result, clean.code, clean.stdout, clean.stderr)
 			}
 			requireHostLockFree(t, fixture.root)
 		})

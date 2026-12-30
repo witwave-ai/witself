@@ -2,14 +2,17 @@ package trust
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -176,6 +179,9 @@ func TestObserveRunningHostProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal("could not read the observation helper executable")
 	}
+	// The signed program and the other one differ in their last byte only.
+	other := append(bytes.Clone(data), 1)
+	data = append(data, 0)
 	previous, active := runningHostProcessFixtures(t, data)
 	before, err := readHostIdentity(previous.host)
 	now, activeErr := readHostIdentity(active.host)
@@ -196,7 +202,7 @@ func TestObserveRunningHostProcess(t *testing.T) {
 			t.Fatal("could not open the fixture directory for replacement")
 		}
 		if os.Rename(active.host, original) != nil ||
-			os.WriteFile(active.host, append(data, 0), 0700) != nil ||
+			os.WriteFile(active.host, other, 0700) != nil ||
 			os.Chmod(dir, info.Mode().Perm()) != nil {
 			t.Fatal("could not install the different program")
 		}
@@ -256,10 +262,12 @@ func runHostObservationHelper(t *testing.T, f hostStartFixture, original string)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, f.host, "-test.run=^TestHostObservationHelper$", "--", "observe-running-host", f.root, f.generation.Name, original)
 	cmd.Env = []string{"TMPDIR=" + f.root}
-	if output, err := cmd.CombinedOutput(); err != nil {
+	if output, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(output), hostObservationDone+"\n") {
 		t.Fatalf("host observation helper failed: %s", output)
 	}
 }
+
+const hostObservationDone = "host observation compared"
 
 func TestHostObservationHelper(t *testing.T) {
 	if len(os.Args) != 7 || os.Args[2] != "--" || os.Args[3] != "observe-running-host" {
@@ -290,4 +298,5 @@ func TestHostObservationHelper(t *testing.T) {
 	}
 	got, err := ObserveRunningHost(t.Context(), root, generation, name)
 	requireRunningRefusal(t, "loaded program", got, err, want)
+	fmt.Println(hostObservationDone)
 }

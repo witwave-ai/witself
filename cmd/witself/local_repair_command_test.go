@@ -149,7 +149,7 @@ func TestLocalRepairReceipts(t *testing.T) {
 		s3        = "The installation's entry witself-service-host was not checked, because the cell is under maintenance."
 		s4        = "The name witself-service-host in the installation folder is not a link of this user, so this command did not replace it. Remove it by hand, and then run this command again."
 		s4next    = "The name .witself-service-host.next in the installation folder is not a link of this user, so this command did not replace it. Remove it by hand, and then run this command again."
-		s5        = "The installation's trust records and its installation record do not fit together, so its entry cannot be checked. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+		s5        = "The installation's record of its versions has a form that this program does not read, or its trust records do not match it, so its entry cannot be checked. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
 		s6        = "The installation's entry witself-service-host could not be checked. Run witself local status."
 		s7        = "The installation's entry witself-service-host was not checked, because an installation or a removal of this cell did not finish. Run witself local status."
 		s8        = "The command was cancelled before the entry witself-service-host was checked. Run it again."
