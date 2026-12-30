@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,18 +30,26 @@ import (
 )
 
 const (
-	probePostgresAdmin   = "probe_fixture_admin"
-	probePostgresHost    = "127.0.0.1"
-	probePostgresAccount = "probe_fixture_default"
+	probePostgresAdmin         = "probe_fixture_admin"
+	probePostgresHost          = "127.0.0.1"
+	probePostgresAccount       = "probe_fixture_default"
+	probePostgresSocketLimit   = 103 // Darwin's usable sockaddr_un path bytes.
+	probePostgresChildEnv      = "WITSELF_PROBE_POSTGRES_CHILD"
+	probePostgresExitedReceipt = "postgres-exited"
 )
 
-func TestUpdateRestrictedProbePostgres(t *testing.T) {
+func requireProbePostgres(t *testing.T) string {
+	t.Helper()
 	pgbin := os.Getenv("WITSELF_LOCALCELL_PGBIN")
 	if pgbin == "" {
 		_, _ = fmt.Fprintf(os.Stderr, "NOT RUN %s: no PostgreSQL binaries\n", t.Name())
 		t.Skip("no PostgreSQL binaries")
 	}
-	pg := startProbePostgres(t, pgbin)
+	return pgbin
+}
+
+func TestUpdateRestrictedProbePostgres(t *testing.T) {
+	pg := startProbePostgres(t, requireProbePostgres(t), "s")
 	for _, row := range []struct {
 		name string
 		want updateProbeOutcome
@@ -61,6 +71,9 @@ func TestUpdateRestrictedProbePostgres(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			f := newProbePostgresDatabase(t, pg, row.name)
 			f.run(t, row.name, row.want)
+			if row.name == "tcp_address" {
+				f.run(t, "wrong_tcp_address", updateProbeSessionMismatch)
+			}
 		})
 	}
 }
@@ -72,30 +85,144 @@ type probePostgres struct {
 	control            *pgx.Conn
 }
 
-func startProbePostgres(t *testing.T, pgbin string) *probePostgres {
+func TestUpdateRestrictedProbePostgresFixture(t *testing.T) {
+	t.Run("socket_length", func(t *testing.T) {
+		const ciTemp = "/Users/runner/work/_temp/lc-pg16/testtmp"
+		socket := filepath.Join(ciTemp, "p4294967295", "s")
+		if _, err := probePostgresSocketPath(socket, "65535"); err != nil {
+			t.Fatal(err)
+		}
+		separator := string(filepath.Separator)
+		boundary := strings.Repeat("a", probePostgresSocketLimit-len(separator+".s.PGSQL.65535"))
+		if _, err := probePostgresSocketPath(boundary, "65535"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probePostgresSocketPath(boundary+"a", "65535"); err == nil {
+			t.Fatal("oversized PostgreSQL socket path was accepted")
+		}
+	})
+	t.Run("inherited_settings", func(t *testing.T) {
+		pgbin := requireProbePostgres(t)
+		t.Setenv("PGSSLCERTMODE", "allow")
+		t.Setenv("PGSERVICE", "probe-fixture-missing-service")
+		t.Run("private_cluster", func(t *testing.T) {
+			startProbePostgres(t, pgbin, "s")
+			for _, name := range []string{"PGSSLCERTMODE", "PGSERVICE"} {
+				if _, exists := os.LookupEnv(name); exists {
+					t.Fatalf("inherited %s was left in the environment", name)
+				}
+			}
+		})
+		if os.Getenv("PGSSLCERTMODE") != "allow" || os.Getenv("PGSERVICE") != "probe-fixture-missing-service" {
+			t.Fatal("inherited PostgreSQL settings were not restored")
+		}
+	})
+	t.Run("space_and_plus", func(t *testing.T) {
+		startProbePostgres(t, requireProbePostgres(t), "s + x")
+	})
+	t.Run("parent_exit", testProbePostgresParentExit)
+}
+
+func testProbePostgresParentExit(t *testing.T) {
+	pgbin := requireProbePostgres(t)
+	root, err := os.MkdirTemp("", "p")
+	if err != nil {
+		t.Fatal("fixture child temporary directory could not be created")
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Error("fixture child temporary directory could not be removed")
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	cmd := probePostgresChildCommand(ctx, t)
+	cmd.Env = []string{"TMPDIR=" + root, "WITSELF_LOCALCELL_PGBIN=" + pgbin, probePostgresChildEnv + "=exit"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("fixture child could not start PostgreSQL and exit: %v", err)
+	}
+	dir, port, found := strings.Cut(strings.TrimSuffix(string(out), "\n"), "\n")
+	portNumber, portErr := strconv.ParseUint(port, 10, 16)
+	if !found || filepath.Dir(dir) != root || portErr != nil || portNumber == 0 {
+		t.Fatal("fixture child did not identify its private ready socket")
+	}
+	socketPath, err := probePostgresSocketPath(filepath.Join(dir, "s"), port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		// The owner writes the receipt only after reaping its exact postmaster.
+		if _, err := os.Stat(filepath.Join(dir, probePostgresExitedReceipt)); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("fixture child exit receipt could not be inspected")
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("postmaster remained after its starting test process exited")
+		case <-ticker.C:
+		}
+	}
+	conn, err := net.DialTimeout("unix", socketPath, time.Second)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("private PostgreSQL socket still answered after parent exit")
+	}
+	if !probePostgresRuntimeFilesGone(filepath.Join(dir, "data"), socketPath) {
+		t.Fatal("private PostgreSQL runtime files remained after parent exit")
+	}
+}
+
+func probePostgresSocketPath(socket, port string) (string, error) {
+	path := filepath.Join(socket, ".s.PGSQL."+port)
+	if len(path) > probePostgresSocketLimit {
+		return path, fmt.Errorf("PostgreSQL socket path is %d bytes, maximum is %d", len(path), probePostgresSocketLimit)
+	}
+	return path, nil
+}
+
+func startProbePostgres(t *testing.T, pgbin, socketDir string) *probePostgres {
 	t.Helper()
 	if !filepath.IsAbs(pgbin) {
 		t.Fatal("PostgreSQL binary directory must be absolute")
 	}
+	root, err := os.MkdirTemp("", "p")
+	if err != nil {
+		t.Fatal("private PostgreSQL directory could not be created")
+	}
+	// Register first so the process and connection cleanups run before removal.
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Error("private PostgreSQL directory could not be removed")
+		}
+	})
 	for _, item := range os.Environ() {
-		key, _, _ := strings.Cut(item, "=")
+		key, value, _ := strings.Cut(item, "=")
 		if strings.HasPrefix(key, "PG") {
-			t.Setenv(key, "")
+			t.Setenv(key, value) // Register restoration, including values that were already empty.
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal("inherited PostgreSQL setting could not be unset")
+			}
 		}
 	}
 
-	root := t.TempDir()
-	t.Setenv("HOME", root)
-	t.Setenv("USERPROFILE", root)
-	t.Setenv("WITSELF_HOME", root)
-	socket := filepath.Join(root, "s")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("WITSELF_HOME", home)
+	socket := filepath.Join(root, socketDir)
 	if err := os.Mkdir(socket, 0o700); err != nil {
 		t.Fatal("private PostgreSQL socket directory could not be created")
 	}
 	data := filepath.Join(root, "data")
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	processEnv := []string{"HOME=" + root, "TMPDIR=" + root, "LC_ALL=C", "TZ=UTC"}
+	processEnv := []string{"HOME=" + home, "TMPDIR=" + root, "LC_ALL=C", "TZ=UTC"}
 	for _, name := range []string{"postgres", "initdb"} {
 		cmd := exec.CommandContext(ctx, filepath.Join(pgbin, name), "--version")
 		cmd.Dir, cmd.Env = root, processEnv
@@ -132,24 +259,21 @@ func startProbePostgres(t *testing.T, pgbin string) *probePostgres {
 		t.Fatal("fixture TCP port could not be selected")
 	}
 	port := strconv.Itoa(portLease.Addr().(*net.TCPAddr).Port)
-	cmd := exec.Command(filepath.Join(pgbin, "postgres"), "-D", data, "-h", probePostgresHost, "-p", port, "-k", socket,
-		"-c", "cluster_name="+string(marker), "-c", "unix_socket_permissions=0700", "-c", "statement_timeout=15000")
-	cmd.Dir, cmd.Env = root, processEnv
+	socketPath, err := probePostgresSocketPath(socket, port)
+	if err != nil {
+		_ = portLease.Close()
+		t.Fatal(err)
+	}
 	if portLease.Close() != nil {
 		t.Fatal("fixture TCP port lease could not be released")
 	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal("private PostgreSQL process could not start")
-	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	shutdown, exited := launchProbePostgresOwner(t, root, processEnv, filepath.Join(pgbin, "postgres"),
+		"-D", data, "-h", probePostgresHost, "-p", port, "-k", socket,
+		"-c", "cluster_name="+string(marker), "-c", "unix_socket_permissions=0700", "-c", "statement_timeout=15000")
 	t.Cleanup(func() {
-		stopProbePostgres(t, cmd.Process, exited)
-		for _, name := range []string{filepath.Join(data, "postmaster.pid"),
-			filepath.Join(socket, ".s.PGSQL."+port), filepath.Join(socket, ".s.PGSQL."+port+".lock")} {
-			if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
-				t.Error("private PostgreSQL left runtime files")
-			}
+		stopProbePostgres(t, shutdown, exited)
+		if !probePostgresRuntimeFilesGone(data, socketPath) {
+			t.Error("private PostgreSQL left runtime files")
 		}
 	})
 
@@ -193,7 +317,9 @@ func (pg *probePostgres) dsn(host, user, db string) string {
 		"host": {host}, "port": {pg.port}, "sslmode": {"disable"},
 		"passfile": {filepath.Join(pg.root, "absent.pgpass")},
 	}
-	u := url.URL{Scheme: "postgresql", User: url.User(user), Host: probePostgresHost, Path: "/" + db, RawQuery: options.Encode()}
+	// pgx decodes percent escapes and preserves literal plus signs in query values.
+	u := url.URL{Scheme: "postgresql", User: url.User(user), Host: probePostgresHost, Path: "/" + db,
+		RawQuery: strings.ReplaceAll(options.Encode(), "+", "%20")}
 	return u.String()
 }
 
@@ -220,11 +346,82 @@ func waitProbePostgres(ctx context.Context, t *testing.T, pg *probePostgres, exi
 	}
 }
 
-func stopProbePostgres(t *testing.T, process *os.Process, exited <-chan error) {
+func probePostgresChildCommand(ctx context.Context, t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
-	err := process.Signal(os.Interrupt)
-	if err != nil && !errors.Is(err, os.ErrProcessDone) {
-		t.Error("private PostgreSQL stop signal failed")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal("fixture test executable could not be found")
+	}
+	return exec.CommandContext(ctx, executable,
+		append([]string{"-test.run=^TestUpdateRestrictedProbePostgresChild$", "--"}, args...)...)
+}
+
+func launchProbePostgresOwner(t *testing.T, root string, processEnv []string, args ...string) (*os.File, chan error) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal("private PostgreSQL shutdown pipe could not be created")
+	}
+	defer func() { _ = reader.Close() }()
+	// Keep the owner alive through test cancellation so it can reap PostgreSQL.
+	cmd := probePostgresChildCommand(context.Background(), t, args...)
+	cmd.Dir, cmd.Env, cmd.Stdin = root, append(processEnv, probePostgresChildEnv+"=owner"), reader
+	if err := cmd.Start(); err != nil {
+		_ = writer.Close()
+		t.Fatal("private PostgreSQL owner could not start")
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	return writer, exited
+}
+
+func TestUpdateRestrictedProbePostgresChild(t *testing.T) {
+	switch os.Getenv(probePostgresChildEnv) {
+	case "owner":
+		ownProbePostgres(t, flag.Args())
+	case "exit":
+		pg := startProbePostgres(t, requireProbePostgres(t), "s")
+		if _, err := fmt.Fprintln(os.Stdout, pg.root); err != nil {
+			t.Fatal("fixture child could not report its ready socket")
+		}
+		if _, err := fmt.Fprintln(os.Stdout, pg.port); err != nil {
+			t.Fatal("fixture child could not report its ready socket port")
+		}
+		// A timeout or external exit can leave the folder for the runner to remove.
+		os.Exit(0)
+	}
+}
+
+func ownProbePostgres(t *testing.T, args []string) {
+	t.Helper()
+	if len(args) == 0 || !filepath.IsAbs(args[0]) {
+		t.Fatal("private PostgreSQL owner needs an absolute executable path")
+	}
+	// Ensure exec resets SIGINT to its default disposition even if this owner
+	// inherited it ignored from an asynchronous launcher.
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	defer signal.Stop(interrupts)
+	cmd := exec.Command(args[0], args[1:]...)
+	if err := cmd.Start(); err != nil {
+		t.Fatal("private PostgreSQL process could not start")
+	}
+	_, pipeErr := io.Copy(io.Discard, os.Stdin)
+	// Wait only after signaling so a reaped child's PID cannot be reused here.
+	signalErr := cmd.Process.Signal(os.Interrupt)
+	waitErr := cmd.Wait()
+	if pipeErr != nil || (signalErr != nil && !errors.Is(signalErr, os.ErrProcessDone)) || waitErr != nil {
+		t.Fatal("private PostgreSQL owner could not shut down its child cleanly")
+	}
+	if err := os.WriteFile(probePostgresExitedReceipt, nil, 0o600); err != nil {
+		t.Fatal("private PostgreSQL owner could not record that it reaped its child")
+	}
+}
+
+func stopProbePostgres(t *testing.T, shutdown *os.File, exited <-chan error) {
+	t.Helper()
+	if err := shutdown.Close(); err != nil {
+		t.Error("private PostgreSQL shutdown pipe could not be closed")
 	}
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
@@ -233,19 +430,18 @@ func stopProbePostgres(t *testing.T, process *os.Process, exited <-chan error) {
 		if err != nil {
 			t.Error("private PostgreSQL did not exit cleanly")
 		}
-		return
 	case <-timer.C:
 		t.Error("private PostgreSQL shutdown deadline expired")
 	}
-	if err := process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		t.Error("private PostgreSQL owned process could not be killed")
+}
+
+func probePostgresRuntimeFilesGone(data, socketPath string) bool {
+	for _, name := range []string{filepath.Join(data, "postmaster.pid"), socketPath, socketPath + ".lock"} {
+		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
 	}
-	timer.Reset(5 * time.Second)
-	select {
-	case <-exited:
-	case <-timer.C:
-		t.Error("private PostgreSQL owned process could not be reaped")
-	}
+	return true
 }
 
 func closeProbePostgresConnection(t *testing.T, conn *pgx.Conn) {
@@ -434,6 +630,19 @@ func (f *probePostgresDatabase) assertNoRoleSessions(t *testing.T) {
 	}
 }
 
+type probePostgresDeadlineObserver struct {
+	context.Context
+	channel          *fixtureProbeChannel
+	checkedAfterTake bool
+}
+
+func (ctx *probePostgresDeadlineObserver) Deadline() (time.Time, bool) {
+	if ctx.channel.takes > 0 {
+		ctx.checkedAfterTake = true
+	}
+	return ctx.Context.Deadline()
+}
+
 func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOutcome) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -474,9 +683,17 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 
 	ch := newFixtureProbeChannel(binding)
 	wantAcquisitions := 1
+	var expiry *probePostgresDeadlineObserver
 	if row == "expired" {
 		ch.grant.Expires = time.Now().Add(-time.Second)
 		wantAcquisitions = 0
+		// Give the caller the earlier live deadline so the probe's outer timeout
+		// delegates Deadline. An expired grant must return before the probe tries
+		// to derive a deadline from it, which would independently refuse the call.
+		shorter, cancel := context.WithTimeout(ctx, updateProbeTimeout/2)
+		defer cancel()
+		expiry = &probePostgresDeadlineObserver{Context: shorter, channel: ch}
+		ctx = expiry
 	}
 	var conn *probePostgresWireConn
 	var retained updateProbeRetained
@@ -493,6 +710,9 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 			Candidate: binding.Candidate.Identity, BackendPID: pid, PostmasterStart: start,
 			Peer: updateProbePeer{Network: remote.Network(), Address: remote.String()},
 		}
+		if row == "wrong_tcp_address" {
+			retained.Peer.Address = net.JoinHostPort("127.0.0.2", f.pg.port)
+		}
 		var role, database string
 		err := f.admin.QueryRow(ctx, `SELECT usename, datname FROM pg_catalog.pg_stat_activity WHERE pid = $1`,
 			int32(pid)).Scan(&role, &database)
@@ -504,6 +724,9 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 	}
 	got := runUpdateRestrictedProbe(ctx, binding, binding.Process, ch, acquire)
 	assertFixtureProbeOutcome(t, got, want)
+	if expiry != nil && expiry.checkedAfterTake {
+		t.Fatal("expired grant reached deadline setup instead of immediate refusal")
+	}
 	if acquisitions != wantAcquisitions || (wantAcquisitions == 1 && (conn == nil || conn.closes != 1)) ||
 		(wantAcquisitions == 0 && conn != nil) {
 		t.Fatal("fixture probe acquisition or owned close count differs")
@@ -513,6 +736,9 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 	}
 	if row == "wrong_marker" && conn.writes != 5 {
 		t.Fatal("marker refusal did not stop after the session read and cleanup")
+	}
+	if row == "wrong_tcp_address" && conn.writes != 0 {
+		t.Fatal("wrong retained TCP address reached SQL")
 	}
 	if want != updateProbeDelivered {
 		assertFixtureProbeChannel(t, ch, 1, 0, 0, 0)
@@ -726,6 +952,12 @@ func (f *probePostgresDatabase) assertSequenceControl(ctx context.Context, t *te
 			t.Fatal("read-only sequence refusal changed the sequence")
 		}
 	})
+	probePostgresExec(ctx, t, f.admin, "REVOKE USAGE ON SEQUENCE public.probe_control_sequence FROM "+id)
+	var granted bool
+	if err := f.admin.QueryRow(ctx, `SELECT pg_catalog.has_sequence_privilege($1,
+'public.probe_control_sequence', 'USAGE, SELECT, UPDATE')`, f.name).Scan(&granted); err != nil || granted {
+		t.Fatal("fixture sequence control grant was not removed")
+	}
 }
 
 func (f *probePostgresDatabase) observeTCP(ctx context.Context, t *testing.T) updateProbePeer {
