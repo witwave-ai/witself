@@ -55,6 +55,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_process_linux.go:launchUpdateProcess:golang.org/x/sys/unix.PidfdOpen"}},
 	{"update_process_pidfd_signal_outside_exit", [][4]string{{"update_process_linux.go", "append", "", "\nvar signalWithoutDepartureProof = unix.PidfdSendSignal\n"}},
 		[]string{"ref:update_process_linux.go:signalWithoutDepartureProof:golang.org/x/sys/unix.PidfdSendSignal"}},
+	{"update_process_pidfd_info_omitted", [][4]string{{"update_process_linux.go", "replace", `info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))`, "var info []byte\n\t\tvar err error"}},
+		[]string{"ref:update_process_linux.go:(updateLaunchedProcess).verifyUpdateProofPeer:os.ReadFile"}},
 	{"update_cold_pair_as_host", [][4]string{{"update_cold_linux.go", "append", "", "\nvar _ = updateColdSource{hostSession: updateColdPairHold(nil)}\n"}},
 		[]string{"types:linux:update_cold_linux.go"}},
 	{"update_cold_host_as_pair", [][4]string{{"update_cold_linux.go", "append", "", "\nvar _ = updateColdSource{hold: updateColdHostSession(nil)}\n"}},
@@ -499,6 +501,7 @@ const (
 	updateProbeImport      = "github.com/witwave-ai/witself/" + updateProbePath
 	updateLiveProbeFile    = updateProbePath + "/live.go"
 	updateProbeSupplier    = updateProbePath + "/dial_linux.go"
+	updateProbeLink        = updateProbePath + "/link_linux.go"
 	updateProbeServerEntry = "cmd/witself-server/update_restricted_entry.go"
 	updateProbeServerRole  = "cmd/witself-server/update_restricted_probe.go"
 	updateProbeWorkerEntry = "cmd/witself-worker/update_restricted_entry.go"
@@ -599,6 +602,35 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 				return true
 			})
 		}
+		switch {
+		case path != updateProbeLink:
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				if id, ok := node.(*ast.Ident); ok {
+					switch id.Name {
+					case "NewLink", "OpenProgramLink", "UpdateLink", "ProgramLink", "SendGrant", "SendRequest", "ReceiveAnswer", "ReceiveSample",
+						"proofLink", "linkError", "linkGrant", "linkAnswer", "linkSample", "linkPacket", "linkTurns", "maxLinkPacket",
+						"linkExchange", "readLinkPacket", "linkNetwork", "bindingDigest",
+						"errLinkClosed", "errLinkPacket", "errLinkOrder", "errLinkLimit", "errLinkPeer":
+						report("%s: private proof link member %s is reachable from %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
+					}
+				}
+				return true
+			})
+		case owner == "init":
+			report("%s: private proof link declares init", fset.PositionFor(declaration.Pos(), false))
+		default:
+			if value, ok := declaration.(*ast.ValueSpec); ok {
+				ast.Inspect(value, func(node ast.Node) bool {
+					switch node.(type) {
+					case *ast.FuncLit:
+						return false
+					case *ast.CallExpr:
+						report("%s: private proof link calls from a package initializer", fset.PositionFor(node.Pos(), false))
+					}
+					return true
+				})
+			}
+		}
 		return
 	case "cmd/witself-server/":
 		wrapper, role = "runServerEntry", "updateProbeServerRole"
@@ -678,6 +710,8 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 	rows := []fixture{
 		{"forward", updateProbeWorkerEntry, forward, ""},
 		{"caller_import", "cmd/witself/main.go", "var _ probe.Sample\n", "private update probe import outside its restricted entry"},
+		{"link_init", updateProbeLink, "func init() { NewLink() }\n", "private proof link declares init"},
+		{"link_initializer", updateProbeLink, "var link, file, err = NewLink()\n", "private proof link calls from a package initializer"},
 		{"wrong_forward", updateProbeWorkerEntry, strings.Replace(forward, "probe.RunEntry", "other.RunEntry", 1), wrongForward},
 		{"hold_in_wrapper", updateProbeWorkerEntry, wrapper + `
 request := probe.Request{HoldDeadline: time.Now()}
@@ -686,9 +720,10 @@ _ = request.Channel.SendSample
 return ordinary()
 }`, wrongForward},
 	}
-	for _, member := range []string{"HoldRequest", "Sample", "RequestSample", "RequestRelease", "Released", "ChannelLost", "SessionLost", "SampleDisagreed", "HoldExpired"} {
+	for _, member := range []string{"HoldRequest", "Sample", "RequestSample", "RequestRelease", "Released", "ChannelLost", "SessionLost", "SampleDisagreed", "HoldExpired",
+		"NewLink", "OpenProgramLink", "UpdateLink", "ProgramLink"} {
 		declaration := "var _ = probe."
-		if member == "HoldRequest" || member == "Sample" {
+		if slices.Contains([]string{"HoldRequest", "Sample", "UpdateLink", "ProgramLink"}, member) {
 			declaration = "var _ probe."
 		}
 		rows = append(rows, fixture{member, updateProbeWorkerEntry, forward + declaration + member + "\n", "private proof member " + member + " outside its role's restricted entry"})
@@ -707,6 +742,9 @@ return ordinary()
 	}
 	for _, member := range []string{"dialProbe", "probeSocket", "probeNode", "probeProcess"} {
 		rows = append(rows, fixture{"probe_" + member, updateProbePath + "/entry.go", "var _ = " + member + "\n", "private probe supplier " + member + " outside its defining file"})
+	}
+	for _, name := range []string{"NewLink", "OpenProgramLink", "UpdateLink", "ProgramLink", "SendGrant", "SendRequest", "ReceiveAnswer", "ReceiveSample", "linkExchange"} {
+		rows = append(rows, fixture{"link_in_probe_" + name, updateProbePath + "/probe.go", "var reachable = " + name + "\n", "private proof link member " + name + " is reachable from reachable"})
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {

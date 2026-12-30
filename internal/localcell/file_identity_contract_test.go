@@ -492,6 +492,26 @@ func TestFileIdentitySourceContract(t *testing.T) {
 			t.Fatal("update departure must open a fresh pidfd before rereading its creation identity")
 		}
 	})
+	t.Run("update_proof_peer_order", func(t *testing.T) {
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		_, body, _ := strings.Cut(source, "func (p updateLaunchedProcess) verifyUpdateProofPeer(")
+		body, _, _ = strings.Cut(body, "\n}\n")
+		previous := -1
+		for _, check := range []string{
+			"p.Handle.SyscallConn()", "control.Control(func(fd uintptr)",
+			`os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))`,
+			`strings.Contains(string(info), "\nPid:\t"+pid+"\n")`,
+			"processIdentity(p.PID)", "identity != p.Identity", `unix.Stat("/proc/"+pid+"/fd/3", &endpoint)`,
+			"endpoint.Mode&unix.S_IFMT != unix.S_IFSOCK", "uint64(endpoint.Dev) != dev", "endpoint.Ino != ino",
+			"unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)",
+		} {
+			position := strings.Index(body, check)
+			if strings.Count(body, check) != 1 || position <= previous {
+				t.Fatalf("proof peer identity check is absent or out of order: %s", check)
+			}
+			previous = position
+		}
+	})
 	_, inventory := fileIdentityInventory(sources, fileIdentityExpected)
 	problems := append(inventory, fileIdentityPinnedSites(sources, fileIdentitySites)...)
 	for _, problem := range problems {

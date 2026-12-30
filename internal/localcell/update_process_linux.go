@@ -50,8 +50,9 @@ func updateProcessHolds(ctx context.Context, s updateStore) bool {
 	return s.checkUpdateStore(ctx) && s.hold.RevalidatePair(ctx, s.cell.cfg.Root) == nil
 }
 
-// Once started, the returned pidfd belongs to the caller, including on error.
-func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermitIntent, args, environment []string, cut func(string, updateLaunchedProcess)) (updateLaunchedProcess, error) {
+// Launch consumes proof. The caller owns any pidfd returned, even on error.
+func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermitIntent, args, environment []string, proof *os.File, cut func(string, updateLaunchedProcess)) (updateLaunchedProcess, error) {
+	defer func() { _ = proof.Close() }()
 	p := updateLaunchedProcess{Attempt: intent.Attempt}
 	step := func(name string) {
 		if cut != nil {
@@ -104,7 +105,8 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	}
 	pidfd := -1
 	cmd := exec.Command("/proc/self/exe", updateProcessHelperArgument, s.cell.cfg.Root, intent.Scope.Operation, intent.Attempt)
-	cmd.Env, cmd.Stdin, cmd.ExtraFiles = []string{}, input, []*os.File{output}
+	// A nil proof leaves descriptor 3 closed. The helper's ready pipe uses 4.
+	cmd.Env, cmd.Stdin, cmd.ExtraFiles = []string{}, input, []*os.File{proof, output}
 	cmd.Dir = s.cell.path("journal", "updates", intent.Scope.Operation)
 	cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd}
 	if cmd.Start() != nil {
@@ -112,6 +114,7 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	}
 	p.PID = cmd.Process.Pid
 	go func() { _ = cmd.Wait() }()
+	_ = proof.Close()
 	_ = input.Close()
 	_ = output.Close()
 	if pidfd < 0 {
@@ -171,6 +174,30 @@ func observeUpdateProcess(ctx context.Context, p updateLaunchedProcess, child up
 	return false
 }
 
+// This checks the live launch handle and the inherited endpoint after exec.
+func (p updateLaunchedProcess) verifyUpdateProofPeer(dev, ino uint64) bool {
+	control, err := p.Handle.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var verified bool
+	return control.Control(func(fd uintptr) {
+		pid := strconv.Itoa(p.PID)
+		info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))
+		if err != nil || !strings.Contains(string(info), "\nPid:\t"+pid+"\n") {
+			return
+		}
+		identity, alive, err := processIdentity(p.PID)
+		var endpoint unix.Stat_t
+		if err != nil || !alive || identity != p.Identity || unix.Stat("/proc/"+pid+"/fd/3", &endpoint) != nil ||
+			endpoint.Mode&unix.S_IFMT != unix.S_IFSOCK || uint64(endpoint.Dev) != dev || endpoint.Ino != ino {
+			return
+		}
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
+		verified = err == nil && n == 0
+	}) == nil && verified
+}
+
 func dispatchUpdateProcessHelper(ctx context.Context) {
 	if len(os.Args) >= 2 && os.Args[1] == updateProcessHelperArgument {
 		if len(os.Args) == 5 {
@@ -211,7 +238,7 @@ func runUpdateProcessHelper(ctx context.Context, root, operation, attempt string
 	if err != nil || !alive {
 		return
 	}
-	ready := os.NewFile(3, "update identity")
+	ready := os.NewFile(4, "update identity")
 	raw, _ := json.Marshal(updateProcessReady{pid, identity, uint64(file.Dev), file.Ino})
 	_, err = ready.Write(raw)
 	if ready.Close() != nil || err != nil {

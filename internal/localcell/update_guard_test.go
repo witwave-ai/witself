@@ -406,6 +406,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"body_direct_call", `func shipped(c *Cell) { _ = c.maintenanceFenceAllows(0) }`, "", true},
 		{"shipped_log_reader", `func shipped(c *Cell) { c.readUpdateLog() }`, "", true},
 		{"shipped_held_census", `func shipped(s *processSurvey) { s.runWithHold(nil, nil) }`, "", true},
+		{"shipped_update_launch", `func shipped() { _ = launchUpdateProcess }`, "", true},
+		{"shipped_update_proof_peer", `func shipped(process updateLaunchedProcess) { _ = process.verifyUpdateProofPeer }`, "", true},
 		{"shipped_update_exit", `func shipped(s updateStore) { _ = s.proveUpdateExit }`, "", true},
 		{"shipped_update_census", `func shipped(s *processSurvey) { _ = s.runUpdatePass }`, "", true},
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
@@ -429,10 +431,11 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sources := map[string]string{
-				"update_fence.go":      foundation + tc.extraFoundation,
-				"update_log.go":        "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
-				"update_exit_linux.go": "package localcell\nfunc (s updateStore) proveUpdateExit() {}\n",
-				"shipped.go":           "package localcell\n" + tc.shipped,
+				"update_fence.go":         foundation + tc.extraFoundation,
+				"update_log.go":           "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
+				"update_exit_linux.go":    "package localcell\nfunc (s updateStore) proveUpdateExit() {}\n",
+				"update_process_linux.go": "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\n",
+				"shipped.go":              "package localcell\n" + tc.shipped,
 			}
 			for _, ending := range []string{"LF", "CRLF"} {
 				t.Run(ending, func(t *testing.T) {

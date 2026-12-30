@@ -1,0 +1,344 @@
+package probe
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const maxLinkPacket = 32 << 10
+
+type linkError string
+
+func (err linkError) Error() string { return string(err) }
+
+const (
+	errLinkClosed linkError = "proof_link_closed"
+	errLinkPacket linkError = "proof_link_packet"
+	errLinkOrder  linkError = "proof_link_order"
+	errLinkLimit  linkError = "proof_link_limit"
+	errLinkPeer   linkError = "proof_link_peer"
+)
+
+type linkGrant struct {
+	Binding [32]byte
+	Expires time.Time
+}
+
+type linkAnswer struct {
+	Version                     uint16
+	Network                     string
+	Address                     [32]byte
+	BackendPID, PostmasterStart int64
+	Core, Sync                  int
+	ReadOnly                    bool
+}
+
+type linkSample struct {
+	Version                     uint16
+	Sequence                    uint64
+	BackendPID, PostmasterStart int64
+	ReadOnly                    bool
+}
+
+type linkPacket[T any] struct {
+	Kind string `json:"kind"`
+	Data T      `json:"data"`
+}
+
+var linkTurns = [...]string{"grant", "answer", "request", "sample"}
+
+type proofLink struct {
+	conn    *net.UnixConn
+	file    *os.File
+	mu      sync.Mutex
+	turn    int
+	binding Binding
+}
+
+// UpdateLink is the coordinator's end of a single proof attempt.
+type UpdateLink struct {
+	*proofLink
+	dev, ino uint64
+}
+
+// ProgramLink owns the restricted program's end of a single proof attempt.
+type ProgramLink struct{ *proofLink }
+
+// NewLink returns the coordinator endpoint and the file to transfer to the launcher.
+func NewLink() (*UpdateLink, *os.File, error) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, errLinkPeer
+	}
+	var stat unix.Stat_t
+	if unix.Fstat(fds[1], &stat) != nil {
+		_ = unix.Close(fds[0])
+		_ = unix.Close(fds[1])
+		return nil, nil, errLinkPeer
+	}
+	local, err := OpenProgramLink(os.NewFile(uintptr(fds[0]), "proof endpoint"), Binding{})
+	if err != nil {
+		_ = unix.Close(fds[1])
+		return nil, nil, err
+	}
+	return &UpdateLink{local.proofLink, uint64(stat.Dev), stat.Ino}, os.NewFile(uintptr(fds[1]), "proof endpoint"), nil
+}
+
+// OpenProgramLink takes ownership, retaining the original fd for the launch check.
+func OpenProgramLink(file *os.File, expected Binding) (*ProgramLink, error) {
+	if file == nil {
+		return nil, errLinkPeer
+	}
+	unix.CloseOnExec(int(file.Fd()))
+	conn, err := net.FileConn(file)
+	if err == nil {
+		if socket, ok := conn.(*net.UnixConn); ok && socket.LocalAddr().Network() == "unixpacket" &&
+			socket.LocalAddr().String() == "@" && socket.RemoteAddr() != nil && socket.RemoteAddr().String() == "@" {
+			return &ProgramLink{&proofLink{conn: socket, file: file, binding: expected}}, nil
+		}
+		_ = conn.Close()
+	}
+	_ = file.Close()
+	return nil, errLinkPeer
+}
+
+// Close ends the attempt and interrupts I/O at both ends.
+func (l *proofLink) Close() error {
+	_ = l.conn.Close()
+	_ = l.file.Close()
+	return nil
+}
+
+func (l *proofLink) fail(err error) error {
+	_ = l.Close()
+	return err
+}
+
+func (l *proofLink) run(ctx context.Context, operation func() error) error {
+	if !l.mu.TryLock() {
+		return l.fail(errLinkOrder)
+	}
+	defer l.mu.Unlock()
+	deadline, _ := ctx.Deadline()
+	if ctx.Err() != nil {
+		return l.fail(errLinkLimit)
+	}
+	if l.conn.SetDeadline(deadline) != nil {
+		return errLinkClosed
+	}
+	stop := interruptProbeWire(ctx, l.conn)
+	err := operation()
+	stop()
+	switch {
+	case ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded):
+		return l.fail(errLinkLimit)
+	case err == nil:
+		return nil
+	}
+	if cause, ok := err.(linkError); ok {
+		return l.fail(cause)
+	}
+	return l.fail(errLinkClosed)
+}
+
+func linkExchange[T any](ctx context.Context, l *proofLink, turn int, send bool, data *T, verify func() bool) error {
+	return l.run(ctx, func() error {
+		if l.turn != turn {
+			return errLinkOrder
+		}
+		kind := linkTurns[turn]
+		if send {
+			if err := l.idle(); err != nil {
+				return err
+			}
+		} else if err := readLinkPacket(l.conn, kind, data); err != nil {
+			return err
+		}
+		if verify != nil && !verify() {
+			return errLinkPeer
+		}
+		request, isRequest := any(*data).(HoldRequest)
+		switch {
+		case isRequest && request == RequestRelease:
+			l.turn = len(linkTurns)
+		case isRequest && request != RequestSample:
+			return errLinkPacket
+		case turn == 3:
+			l.turn = 2
+		default:
+			l.turn++
+		}
+		if send {
+			if ctx.Err() != nil {
+				return errLinkLimit
+			}
+			raw, err := json.Marshal(linkPacket[T]{kind, *data})
+			if err != nil || len(raw) > maxLinkPacket {
+				return errLinkPacket
+			}
+			_, err = l.conn.Write(raw)
+			return err
+		}
+		return nil
+	})
+}
+
+func readLinkPacket[T any](conn *net.UnixConn, kind string, data *T) error {
+	var buf [maxLinkPacket]byte
+	// Linux discards passed rights and sets MSG_CTRUNC with no control buffer.
+	n, _, flags, _, err := conn.ReadMsgUnix(buf[:], nil)
+	switch {
+	case flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0:
+		return errLinkPacket
+	case err != nil:
+		return err
+	case n == 0:
+		return errLinkClosed
+	}
+	var packet linkPacket[T]
+	decodeErr := json.Unmarshal(buf[:n], &packet)
+	if packet.Kind != kind && slices.Contains(linkTurns[:], packet.Kind) {
+		return errLinkOrder
+	}
+	canonical, err := json.Marshal(packet)
+	if decodeErr != nil || err != nil || packet.Kind != kind || !bytes.Equal(buf[:n], canonical) {
+		return errLinkPacket
+	}
+	*data = packet.Data
+	return nil
+}
+
+func (l *proofLink) idle() error {
+	raw, err := l.conn.SyscallConn()
+	if err != nil {
+		return errLinkClosed
+	}
+	var result error = errLinkClosed
+	if raw.Control(func(fd uintptr) {
+		var buf [1]byte
+		n, _, flags, _, err := unix.Recvmsg(int(fd), buf[:], nil, unix.MSG_DONTWAIT|unix.MSG_PEEK)
+		switch {
+		case err == unix.EAGAIN:
+			result = nil
+		case flags&unix.MSG_CTRUNC != 0:
+			result = errLinkPacket
+		case n > 0:
+			result = errLinkOrder
+		}
+	}) != nil {
+		return errLinkClosed
+	}
+	return result
+}
+func bindingDigest(b Binding) [32]byte { return sha256.Sum256(fmt.Appendf(nil, "%#v", b)) }
+
+// SendGrant checks the pair creator and then the launched child's ownership
+// of the endpoint through the launcher's verifier.
+func (l *UpdateLink) SendGrant(ctx context.Context, grant Grant, verify func(dev, ino uint64) bool) error {
+	wire := linkGrant{bindingDigest(grant.Binding), grant.Expires}
+	return linkExchange(ctx, l.proofLink, 0, true, &wire, func() bool {
+		l.binding = grant.Binding
+		raw, err := l.conn.SyscallConn()
+		if err != nil || verify == nil {
+			return false
+		}
+		var cred *unix.Ucred
+		if raw.Control(func(fd uintptr) { cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }) != nil {
+			return false
+		}
+		return cred != nil && int(cred.Pid) == os.Getpid() && int(cred.Uid) == os.Geteuid() && int(cred.Gid) == os.Getegid() && verify(l.dev, l.ino)
+	})
+}
+
+// Channel provides the operations used by Run.
+func (l *ProgramLink) Channel() Channel {
+	return Channel{l.takeGrant, l.checkCurrent, l.sendAnswer, l.nextRequest, l.sendSample}
+}
+
+func (l *ProgramLink) takeGrant(ctx context.Context) (Grant, error) {
+	var wire linkGrant
+	err := linkExchange(ctx, l.proofLink, 0, false, &wire, func() bool { return wire.Binding == bindingDigest(l.binding) })
+	return Grant{l.binding, wire.Expires}, err
+}
+
+func (l *ProgramLink) checkCurrent(ctx context.Context, binding Binding) bool {
+	current := false
+	err := l.run(ctx, func() error {
+		current = l.turn == 1 && binding == l.binding
+		if current {
+			return l.idle()
+		}
+		return nil
+	})
+	return current && err == nil
+}
+
+// SendRequest requests one sample or releases the program.
+func (l *UpdateLink) SendRequest(ctx context.Context, request HoldRequest) error {
+	return linkExchange(ctx, l.proofLink, 2, true, &request, nil)
+}
+
+func (l *ProgramLink) nextRequest(ctx context.Context) (HoldRequest, error) {
+	var request HoldRequest
+	err := linkExchange(ctx, l.proofLink, 2, false, &request, nil)
+	return request, err
+}
+func (w linkAnswer) answer(b Binding, address string) Answer {
+	c := b.Candidate
+	return Answer{w.Version, b, b.Process, Proof{c.Identity, c.Marker, Peer{w.Network, address}, c.Database, c.Role, c.Role,
+		w.ReadOnly, w.BackendPID, w.PostmasterStart, w.Core, w.Sync, c.DefaultAccount}}
+}
+
+func (w linkSample) sample(b Binding) Sample {
+	c := b.Candidate
+	return Sample{w.Version, b, w.Sequence, w.BackendPID, w.PostmasterStart, c.Marker, c.Database, c.Role, c.Role, w.ReadOnly}
+}
+
+func linkNetwork(network string) bool {
+	return network == "unix" || network == "tcp" || network == "pipe"
+}
+
+func (l *ProgramLink) sendAnswer(ctx context.Context, answer Answer) error {
+	v, peer := answer.Proof, answer.Proof.Peer
+	wire := linkAnswer{answer.Version, peer.Network, sha256.Sum256([]byte(peer.Address)), v.BackendPID, v.PostmasterStart, v.Core, v.Sync, v.ReadOnly}
+	return linkExchange(ctx, l.proofLink, 1, true, &wire, func() bool {
+		return linkNetwork(peer.Network) && answer == wire.answer(l.binding, peer.Address)
+	})
+}
+
+// ReceiveAnswer preserves the observed address as a base64url SHA-256 fingerprint.
+func (l *UpdateLink) ReceiveAnswer(ctx context.Context) (Answer, error) {
+	var wire linkAnswer
+	err := linkExchange(ctx, l.proofLink, 1, false, &wire, func() bool { return linkNetwork(wire.Network) })
+	if err != nil {
+		return Answer{}, err
+	}
+	return wire.answer(l.binding, base64.RawURLEncoding.EncodeToString(wire.Address[:])), nil
+}
+
+func (l *ProgramLink) sendSample(ctx context.Context, sample Sample) error {
+	wire := linkSample{sample.Version, sample.Sequence, sample.BackendPID, sample.PostmasterStart, sample.ReadOnly}
+	return linkExchange(ctx, l.proofLink, 3, true, &wire, func() bool { return sample == wire.sample(l.binding) })
+}
+
+// ReceiveSample reads the response to the outstanding sample request.
+func (l *UpdateLink) ReceiveSample(ctx context.Context) (Sample, error) {
+	var wire linkSample
+	err := linkExchange(ctx, l.proofLink, 3, false, &wire, nil)
+	if err != nil {
+		return Sample{}, err
+	}
+	return wire.sample(l.binding), nil
+}

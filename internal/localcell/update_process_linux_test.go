@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,6 +31,7 @@ const (
 	updateProcessTestRelay  = "LOCALCELL_UPDATE_TEST_REEXEC"
 	updateProcessTestSource = "launch-test.json"
 	updateProcessTestLimit  = 12 * time.Second
+	updateProcessTestPacket = "proof packet"
 )
 
 type updateProcessFixture struct {
@@ -95,6 +97,7 @@ func (f updateProcessFixture) read(t *testing.T, want updatePermitState) updateP
 type updateProcessEffect struct {
 	PID                   int
 	Arguments, Env, Clean bool
+	Proof                 bool
 }
 
 // This is the image that receives the grant. The test waits until it records
@@ -123,6 +126,11 @@ func TestUpdateProcessCandidate(t *testing.T) {
 	observation := updateProcessEffect{
 		PID: os.Getpid(), Arguments: len(os.Args) == 4 && os.Args[3] == updateProcessTestArg,
 		Env: len(os.Environ()) == 2 && os.Getenv("LOCALCELL_UPDATE_TEST_VALUE") == "program-environment", Clean: clean,
+	}
+	if len(os.Args) == 5 && os.Args[4] == "read-proof" {
+		var packet [32]byte
+		n, _, err := unix.Recvfrom(3, packet[:], unix.MSG_DONTWAIT)
+		observation.Proof = err == nil && string(packet[:n]) == updateProcessTestPacket
 	}
 	data, err := json.Marshal(observation)
 	updateHoldCheck(t, err)
@@ -172,7 +180,7 @@ func stopUpdateProcess(t *testing.T, p updateLaunchedProcess) {
 func TestUpdateProcessVerified(t *testing.T) {
 	f := newUpdateProcessFixture(t)
 	var opened updateLaunchedProcess
-	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(stage string, child updateLaunchedProcess) {
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, child updateLaunchedProcess) {
 		if stage != "opened" {
 			return
 		}
@@ -225,6 +233,191 @@ func TestUpdateProcessVerified(t *testing.T) {
 	}
 }
 
+func TestUpdateProcessProofFile(t *testing.T) {
+	t.Run("no_file", func(t *testing.T) {
+		f := newUpdateProcessFixture(t)
+		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, nil)
+		stopUpdateProcess(t, p)
+		updateHoldCheck(t, err)
+		waitUpdateProcessEffect(t, f.marker())
+		checkUpdateProcessFiles(t, p.PID, "")
+	})
+	t.Run("file", func(t *testing.T) {
+		f := newUpdateProcessFixture(t)
+		pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { _ = unix.Close(pair[0]) })
+		proof := os.NewFile(uintptr(pair[1]), "candidate proof")
+		t.Cleanup(func() { _ = proof.Close() })
+		var socket unix.Stat_t
+		updateHoldCheck(t, unix.Fstat(pair[1], &socket))
+		_, err = unix.Write(pair[0], []byte(updateProcessTestPacket))
+		updateHoldCheck(t, err)
+		args := append(f.args(), "read-proof")
+		var released bool
+		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, args, f.environment(), proof, func(stage string, _ updateLaunchedProcess) {
+			if stage == "started" {
+				released = proof.Fd() == ^uintptr(0)
+			}
+		})
+		stopUpdateProcess(t, p)
+		updateHoldCheck(t, err)
+		effect := waitUpdateProcessEffect(t, f.marker())
+		t.Run("descriptor_census", func(t *testing.T) {
+			checkUpdateProcessFiles(t, p.PID, fmt.Sprintf("socket:[%d]", socket.Ino))
+		})
+		t.Run("parent_released_at_start", func(t *testing.T) {
+			if !released {
+				t.Fatal("coordinator retained proof descriptor after starting the helper")
+			}
+		})
+		t.Run("helper_did_not_read", func(t *testing.T) {
+			if !effect.Proof {
+				t.Fatal("queued proof packet did not reach the program through descriptor 3")
+			}
+		})
+		checkUpdateProcessProofPeer(t, p, uint64(socket.Dev), socket.Ino)
+		t.Run("child_ends_line", func(t *testing.T) {
+			updateHoldCheck(t, unix.PidfdSendSignal(int(p.Handle.Fd()), unix.SIGKILL, nil, 0))
+			if n, err := unix.Poll([]unix.PollFd{{Fd: int32(pair[0]), Events: unix.POLLIN}}, 1000); err != nil || n != 1 {
+				t.Fatal("peer did not close after killing the candidate")
+			}
+			var packet [32]byte
+			if n, _, err := unix.Recvfrom(pair[0], packet[:], unix.MSG_DONTWAIT); err != nil || n != 0 {
+				t.Fatal("peer did not report EOF after killing the candidate")
+			}
+			if p.verifyUpdateProofPeer(uint64(socket.Dev), socket.Ino) {
+				t.Fatal("proof peer accepted a dead candidate")
+			}
+		})
+	})
+	t.Run("failed_launch_consumes_file", func(t *testing.T) {
+		f := newUpdateProcessFixture(t)
+		proof, writer, err := os.Pipe()
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { _ = proof.Close(); _ = writer.Close() })
+		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, nil, nil, proof, nil)
+		stopUpdateProcess(t, p)
+		if !errors.Is(err, errUpdateProcess) || proof.Fd() != ^uintptr(0) {
+			t.Fatal("failed launch did not consume the optional file")
+		}
+	})
+	t.Run("wrong_endpoint_type", func(t *testing.T) {
+		f := newUpdateProcessFixture(t)
+		proof, writer, err := os.Pipe()
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { _ = proof.Close(); _ = writer.Close() })
+		var pipe unix.Stat_t
+		updateHoldCheck(t, unix.Fstat(int(proof.Fd()), &pipe))
+		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), proof, nil)
+		stopUpdateProcess(t, p)
+		updateHoldCheck(t, err)
+		waitUpdateProcessEffect(t, f.marker())
+		if p.verifyUpdateProofPeer(uint64(pipe.Dev), pipe.Ino) {
+			t.Fatal("proof peer accepted a pipe with a matching descriptor identity")
+		}
+	})
+	t.Run("opened_program_link", func(t *testing.T) {
+		f := newUpdateProcessFixture(t)
+		line, file, err := probe.NewLink()
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { _ = line.Close(); _ = file.Close() })
+		args := []string{f.intent.Program, "-test.run=^TestUpdateProcessLinkCandidate$"}
+		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, args, f.environment(), file, nil)
+		stopUpdateProcess(t, p)
+		updateHoldCheck(t, err)
+		waitUpdateProcessEffect(t, f.marker())
+		ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
+		defer cancel()
+		grant := probe.Grant{Binding: updateProcessProofBinding(), Expires: time.Now().Add(updateProcessTestLimit)}
+		if err := line.SendGrant(ctx, grant, p.verifyUpdateProofPeer); err != nil {
+			t.Fatal("opened candidate link did not retain the inherited descriptor for grant verification")
+		}
+		answer, err := line.ReceiveAnswer(ctx)
+		if err != nil || answer.Binding != grant.Binding || answer.Version != probe.Version {
+			t.Fatal("launched program did not answer on its verified proof line")
+		}
+	})
+}
+
+func updateProcessProofBinding() probe.Binding {
+	return probe.Binding{Installation: "fixture", Operation: "operation", Attempt: "attempt", Challenge: "challenge", Generation: 2}
+}
+
+func TestUpdateProcessLinkCandidate(t *testing.T) {
+	marker := os.Getenv(updateProcessTestMark)
+	if marker == "" {
+		return
+	}
+	binding := updateProcessProofBinding()
+	line, err := probe.OpenProgramLink(os.NewFile(3, "candidate proof"), binding)
+	updateHoldCheck(t, err)
+	defer func() { _ = line.Close() }()
+	updateHoldCheck(t, os.WriteFile(marker+".tmp", []byte("{}"), 0o600))
+	updateHoldCheck(t, os.Rename(marker+".tmp", marker))
+	ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
+	defer cancel()
+	channel := line.Channel()
+	grant, err := channel.TakeGrant(ctx)
+	updateHoldCheck(t, err)
+	answer := probe.Answer{Version: probe.Version, Binding: grant.Binding, Proof: probe.Proof{Peer: probe.Peer{Network: "unix"}}}
+	updateHoldCheck(t, channel.SendAnswer(ctx, answer))
+}
+
+func checkUpdateProcessFiles(t *testing.T, pid int, socket string) {
+	t.Helper()
+	dir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
+	entries, err := os.ReadDir(dir)
+	updateHoldCheck(t, err)
+	found := false
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join(dir, entry.Name()))
+		updateHoldCheck(t, err)
+		switch {
+		case target == socket && entry.Name() == "3":
+			found = true
+		case target == "/dev/null" && len(entry.Name()) == 1 && entry.Name() <= "2":
+			// Standard descriptors.
+		case target == "anon_inode:[eventpoll]" || target == "anon_inode:[eventfd]":
+			// The Go runtime's own files.
+		default:
+			t.Errorf("candidate inherited an unexpected descriptor at %s", entry.Name())
+		}
+	}
+	if found != (socket != "") {
+		t.Fatal("candidate descriptor 3 does not match the optional socket")
+	}
+}
+
+func checkUpdateProcessProofPeer(t *testing.T, p updateLaunchedProcess, dev, ino uint64) {
+	t.Helper()
+	if !p.verifyUpdateProofPeer(dev, ino) {
+		t.Fatal("proof peer refused the verified candidate with its inherited socket")
+	}
+	coordinator, err := unix.PidfdOpen(os.Getpid(), 0)
+	updateHoldCheck(t, err)
+	other := os.NewFile(uintptr(coordinator), "coordinator handle")
+	t.Cleanup(func() { _ = other.Close() })
+	for _, row := range []struct {
+		name string
+		p    updateLaunchedProcess
+		dev  uint64
+		ino  uint64
+	}{
+		{"missing_handle", updateLaunchedProcess{nil, p.PID, p.Identity, p.Attempt}, dev, ino},
+		{"foreign_handle", updateLaunchedProcess{other, p.PID, p.Identity, p.Attempt}, dev, ino},
+		{"wrong_birth", updateLaunchedProcess{p.Handle, p.PID, "wrong-birth", p.Attempt}, dev, ino},
+		{"wrong_device", p, dev + 1, ino},
+		{"wrong_inode", p, dev, ino + 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.p.verifyUpdateProofPeer(row.dev, row.ino) {
+				t.Fatal("proof peer accepted a mismatched process or descriptor identity")
+			}
+		})
+	}
+}
+
 func TestUpdateProcessController(t *testing.T) {
 	if len(os.Args) != 5 || os.Args[2] != "--" {
 		return
@@ -237,7 +430,7 @@ func TestUpdateProcessController(t *testing.T) {
 	updateHoldCheck(t, json.Unmarshal(raw, &intent))
 	s := openUpdateStoreFixture(t, c)
 	f := updateProcessFixture{s, intent}
-	p, err := launchUpdateProcess(t.Context(), s, intent, f.args(), f.environment(), func(stage string, child updateLaunchedProcess) {
+	p, err := launchUpdateProcess(t.Context(), s, intent, f.args(), f.environment(), nil, func(stage string, child updateLaunchedProcess) {
 		if stage == os.Args[4] {
 			_, _ = fmt.Fprintln(os.Stdout, child.PID)
 			_, _ = io.Copy(io.Discard, os.Stdin)
@@ -419,7 +612,7 @@ func TestUpdateProcessSwappedProgram(t *testing.T) {
 			original, err := os.Stat(f.program())
 			updateHoldCheck(t, err)
 			swapped := false
-			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(at string, _ updateLaunchedProcess) {
+			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(at string, _ updateLaunchedProcess) {
 				if at == stage {
 					updateHoldCheck(t, os.Rename(f.program(), f.program()+".kept"))
 					updateHoldCheck(t, os.WriteFile(f.program(), []byte("replacement"), 0o700))
@@ -445,7 +638,7 @@ func TestUpdateProcessSwappedProgram(t *testing.T) {
 func TestUpdateProcessChangedProgramBytes(t *testing.T) {
 	f := newUpdateProcessFixture(t)
 	changed := false
-	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(stage string, _ updateLaunchedProcess) {
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, _ updateLaunchedProcess) {
 		if stage == "permitted" {
 			// Appending bytes changes the digest but leaves this ELF executable.
 			file, err := os.OpenFile(f.program(), os.O_WRONLY|os.O_APPEND, 0)
@@ -475,7 +668,7 @@ func TestUpdateProcessLostHolds(t *testing.T) {
 		t.Run(row.stage, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
 			var childPID int
-			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(stage string, child updateLaunchedProcess) {
+			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, child updateLaunchedProcess) {
 				if stage == "opened" {
 					childPID = child.PID
 				}
@@ -527,7 +720,7 @@ func startRawUpdateProcess(t *testing.T, f updateProcessFixture) (int, io.WriteC
 	updateHoldCheck(t, err)
 	defer func() { _ = ready.Close() }()
 	defer func() { _ = writer.Close() }()
-	cmd.ExtraFiles = []*os.File{writer}
+	cmd.ExtraFiles = []*os.File{nil, writer}
 	updateHoldCheck(t, cmd.Start())
 	done := make(chan error, 1)
 	go func() {
@@ -619,7 +812,7 @@ func TestUpdateProcessRefusesGrant(t *testing.T) {
 func TestUpdateProcessUnverified(t *testing.T) {
 	f := newUpdateProcessFixture(t)
 	killed := false
-	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(stage string, child updateLaunchedProcess) {
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, child updateLaunchedProcess) {
 		if stage == "released" {
 			fd := int(child.Handle.Fd())
 			updateHoldCheck(t, unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0))
@@ -638,13 +831,13 @@ func TestUpdateProcessUnverified(t *testing.T) {
 
 func TestUpdateProcessAttemptBudget(t *testing.T) {
 	f := newUpdateProcessFixture(t)
-	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil)
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, nil)
 	stopUpdateProcess(t, p)
 	updateHoldCheck(t, err)
 	waitUpdateProcessEffect(t, f.marker())
 	original := f.read(t, updatePermitPermitted)
 	t.Run("reuse", func(t *testing.T) {
-		other, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil)
+		other, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, nil)
 		stopUpdateProcess(t, other)
 		if err == nil || other.PID != 0 || f.read(t, updatePermitPermitted) != original {
 			t.Fatal("reused attempt launched a child or replaced the first binding")
@@ -659,7 +852,7 @@ func TestUpdateProcessAttemptBudget(t *testing.T) {
 		}
 		next := f.intent
 		next.Attempt = "attempt_zzzzzzzzzzzzzzzz"
-		other, err := launchUpdateProcess(t.Context(), f.store, next, f.args(), f.environment(), nil)
+		other, err := launchUpdateProcess(t.Context(), f.store, next, f.args(), f.environment(), nil, nil)
 		stopUpdateProcess(t, other)
 		if err == nil || other.PID != 0 {
 			t.Fatal("attempt budget was exceeded by a real launch")
@@ -694,7 +887,7 @@ func TestUpdateProcessWrongObservedImage(t *testing.T) {
 	copyUpdateProcessTestImage(t, other)
 	environment := append(f.environment(), updateProcessTestRelay+"="+other)
 	replaced := false
-	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), environment, func(stage string, child updateLaunchedProcess) {
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), environment, nil, func(stage string, child updateLaunchedProcess) {
 		if stage == "released" {
 			if effect := waitUpdateProcessEffect(t, f.marker()); effect.PID != child.PID {
 				t.Fatal("fixture did not replace the original candidate process")

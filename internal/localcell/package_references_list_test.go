@@ -853,6 +853,7 @@ update_reap.go
 	syncUpdateReap syncDirectory
 update_process_linux.go
 	import context crypto/sha256 encoding/hex encoding/json golang.org/x/sys/unix io os os/exec runtime strconv strings syscall unicode/utf8
+	(updateLaunchedProcess).verifyUpdateProofPeer os.ReadFile
 	execUpdateProcess syscall.Exec
 	launchUpdateProcess (*os.File).Write (updateStore).beginUpdatePermit (updateStore).writeUpdatePermit x2 os.NewFile
 	runUpdateProcessHelper (*os.File).Write golang.org/x/sys/unix.Openat2 x2 os.NewFile x2 readUpdatePermit x2
