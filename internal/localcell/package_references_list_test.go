@@ -29,7 +29,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHold github.c
 openPrivateFile openPrivateReader openPrivateWriter openPlainReader openPostgresReader readPrivateFile readPostgresFile createPrivateTemp
 openLockFile openRegular openRegularBy openRegularWriter readRegular openServiceRecord openAdmissionRecord openWindowsServiceSnapshot readServiceRecordJSON readManifestJSON readManifestBy readWindowsTaskRecord readJSON readMaintenanceFenceJSON
 (*Cell).observePostmaster (*Cell).postmaster (*Cell).checkOldPostmaster
-syncDirectory (*Cell).openCheckpointSource (*Cell).holdCheckpoint (*Cell).holdRecovery
+syncDirectory installPostgresSyncForTest (*Cell).openCheckpointSource (*Cell).holdCheckpoint (*Cell).holdRecovery
 (reflect.Value).Call (reflect.Value).CallSlice (reflect.Value).Method (reflect.Value).MethodByName (reflect.Type).Method (reflect.Type).MethodByName
 unsafe.Pointer unsafe.Add unsafe.Slice unsafe.String unsafe.StringData unsafe.SliceData
 golang.org/x/sys/windows.NewLazySystemDLL golang.org/x/sys/windows.NewLazyDLL golang.org/x/sys/windows.LoadDLL golang.org/x/sys/windows.MustLoadDLL
@@ -388,7 +388,7 @@ initdb_unix.go
 lifecycle.go
 	import context errors fmt os path/filepath runtime strconv time
 	(*Cell).Inspect (*Cell).observePostmaster acquireLock
-	(*Cell).Install (*Cell).journal (*Cell).preparePostgresDirectory os.ReadDir x2 writeAtomic x2
+	(*Cell).Install (*Cell).journal (*Cell).preparePostgresDirectory installPostgresSyncForTest os.ReadDir x2 syncDirectory writeAtomic x2
 	(*Cell).Remove (*Cell).finishRemoval x2 (*Cell).journal os.RemoveAll x2 writeAtomic x2
 	(*Cell).Repair (*Cell).discardJournalTail (*Cell).finishRemoval (*Cell).journal writeAtomic
 	(*Cell).Start (*Cell).bindServiceProcessBoot (*Cell).startChildPrepared x3 (*Cell).waitReadyWithPortRecovery x2

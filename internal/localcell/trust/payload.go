@@ -347,6 +347,9 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 	if err := os.Chmod(dir, 0500); err != nil && runtime.GOOS != "windows" {
 		return ReasonStateIO
 	}
+	if err := syncPayloadDirectory(dir); err != nil {
+		return ReasonStateIO
+	}
 	if err := RecheckGeneration(root, g); err != nil {
 		return activationFailure(err)
 	}

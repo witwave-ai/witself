@@ -153,7 +153,7 @@ func createInstallation(ctx context.Context, proposed, id string, uid int, hook 
 		if err != nil {
 			return nil, err
 		}
-		if err := file.Close(); err != nil {
+		if err := errors.Join(syncHook.run(file), file.Close()); err != nil {
 			return nil, err
 		}
 		return lockfile.AcquireExisting(ctx, parent, name)

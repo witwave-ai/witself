@@ -282,7 +282,8 @@ func installationSteps() []string {
 // Every sync of a creation in order, named below the parent of the root. The
 // marker is synced under its temporary name and keeps its identity afterwards.
 func installationSyncs() []string {
-	return []string{"cell/payload/handoff.json", "cell/trust/trust-state.json", "cell/channel/receipt.json",
+	return []string{"cell/payload/.handoff.lock", "cell/trust/.trust-state.lock", "cell/channel/.channel-receipt.lock", "cell/.service-host.lock",
+		"cell/payload/handoff.json", "cell/trust/trust-state.json", "cell/channel/receipt.json",
 		"cell/payload", "cell/trust", "cell/channel", "cell", ".", "cell/" + installationMarker, "cell"}
 }
 
@@ -301,6 +302,9 @@ func TestCreateInstallationOrder(t *testing.T) {
 			var synced []os.FileInfo
 			var last installationSyncTarget
 			locks := 0
+			// Make the chmod observable on every file.
+			oldMask := unix.Umask(0o777)
+			defer unix.Umask(oldMask)
 			err := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), func(step string) error {
 				seen = append(seen, step)
 				for _, name := range sessionFenceTestNames()[:locks] {
@@ -337,7 +341,7 @@ func TestCreateInstallationOrder(t *testing.T) {
 				if !os.SameFile(synced[i], info) {
 					t.Fatalf("sync %d reached the wrong file or directory", i+1)
 				}
-				if info.Mode().IsRegular() && synced[i].Size() != info.Size() {
+				if info.Mode().IsRegular() && (synced[i].Size() != info.Size() || synced[i].Mode() != info.Mode()) {
 					t.Fatalf("sync %d came before the file was complete", i+1)
 				}
 			}

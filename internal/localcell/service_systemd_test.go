@@ -625,6 +625,89 @@ func TestServiceSystemdDirectoryWalkRefusalsAgree(t *testing.T) {
 	}
 }
 
+func TestServiceSystemdDirectoryWalkSyncsParents(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		create   bool
+		existing bool
+	}{
+		{name: "create_missing", create: true},
+		{name: "create_existing", create: true, existing: true},
+		{name: "inspect_missing"},
+		{name: "inspect_existing", existing: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			t.Setenv("WITSELF_HOME", t.TempDir())
+			base := t.TempDir()
+			unitDir := filepath.Join(base, ".config", "systemd", "user")
+			if row.existing {
+				if err := os.MkdirAll(unitDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var checked string
+			var synced []string
+			a := &systemdUserAdapter{
+				home: base, unitDir: unitDir,
+				owned: func(string, os.FileInfo) bool { return true },
+				accessible: func(path string, _ bool) bool {
+					checked = path
+					return true
+				},
+				syncDir: func(path string) error {
+					if filepath.Dir(checked) != path || checked == base {
+						t.Fatal("systemd directory sync did not follow its child's access check")
+					}
+					rel, err := filepath.Rel(base, path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					synced = append(synced, rel)
+					return syncDirectory(path)
+				},
+			}
+			if err := a.inspectDirectories(row.create); err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			if row.create {
+				want = []string{".", ".config", filepath.Join(".config", "systemd")}
+			}
+			if !slices.Equal(synced, want) {
+				t.Fatalf("systemd directory walk synced %v, want %v", synced, want)
+			}
+			if !row.create && !row.existing {
+				if _, err := os.Lstat(filepath.Join(base, ".config")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("inspection created a configuration directory")
+				}
+			}
+		})
+	}
+}
+
+func TestServiceSystemdDirectoryWalkSyncFailure(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	base := t.TempDir()
+	configDir := filepath.Join(base, ".config")
+	a := &systemdUserAdapter{
+		home: base, unitDir: filepath.Join(configDir, "systemd", "user"),
+		owned: func(string, os.FileInfo) bool { return true },
+		syncDir: func(path string) error {
+			if path == base {
+				return os.ErrPermission
+			}
+			return syncDirectory(path)
+		},
+	}
+	err := a.inspectDirectories(true)
+	if !errors.Is(err, ErrServiceRegistrationFailed) || !strings.Contains(err.Error(), "unit_dir_walk:1:sync: permission denied") {
+		t.Fatalf("systemd directory walk lost the parent sync error: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(configDir, "systemd")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the directory walk continued after the parent sync failed")
+	}
+}
+
 func TestServiceSystemdCapabilityCauseSurvivesPlan(t *testing.T) {
 	for _, failure := range []struct{ name, step string }{
 		{"runtime-mode", "runtime_dir_mode"},

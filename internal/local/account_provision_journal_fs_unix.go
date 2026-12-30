@@ -47,26 +47,67 @@ func accountProvisionJournalDirectories(home, directory string) []string {
 }
 
 func ensureAccountProvisionJournalDirectories(home, directory string) error {
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		return ErrAccountProvisionJournalStorage
+	if err := ensureAccountProvisionHome(home); err != nil {
+		return err
 	}
 	for _, path := range accountProvisionJournalDirectories(home, directory) {
-		info, err := os.Lstat(path)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-				return ErrAccountProvisionJournalStorage
-			}
-			info, err = os.Lstat(path)
-			if err != nil {
-				return ErrAccountProvisionJournalStorage
-			}
-		case err != nil:
+		if err := ensurePrivateProvisionPath(path, path != home); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A pre-existing home needs no sync of its parent, which may be inaccessible.
+// Sync each missing ancestor as it is created, before creating its child.
+func ensureAccountProvisionHome(directory string) error {
+	info, err := os.Stat(directory)
+	if err == nil && info.IsDir() {
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return ErrAccountProvisionJournalStorage
+	}
+
+	// Retain the path as MkdirAll does, including any symlink/.. pairs.
+	path := strings.TrimRight(directory, string(filepath.Separator))
+	parent := "."
+	if separator := strings.LastIndexByte(path, filepath.Separator); separator >= 0 {
+		parent = path[:separator+1]
+	}
+	if err := ensureAccountProvisionHome(parent); err != nil {
+		return err
+	}
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		if info, err := os.Lstat(directory); err != nil || !info.IsDir() {
 			return ErrAccountProvisionJournalStorage
 		}
-		if !privateAccountProvisionJournalDirectory(info) {
-			return ErrAccountProvisionJournalUnsafe
+		return nil
+	}
+	if syncAccountProvisionParentDirectory(parent) != nil {
+		return ErrAccountProvisionJournalStorage
+	}
+	return nil
+}
+
+func ensurePrivateProvisionPath(path string, syncExisting bool) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		mkdirErr := os.Mkdir(path, 0o700)
+		if mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
+			return ErrAccountProvisionJournalStorage
 		}
+		syncExisting = syncExisting || mkdirErr == nil
+		info, err = os.Lstat(path)
+	}
+	if err != nil {
+		return ErrAccountProvisionJournalStorage
+	}
+	if !privateAccountProvisionJournalDirectory(info) {
+		return ErrAccountProvisionJournalUnsafe
+	}
+	if syncExisting && syncAccountProvisionParentDirectory(filepath.Dir(path)) != nil {
+		return ErrAccountProvisionJournalStorage
 	}
 	return nil
 }
@@ -106,6 +147,8 @@ func syncAccountProvisionJournalDirectory(directory string) error {
 	return dir.Close()
 }
 
+var syncAccountProvisionParentDirectory = syncAccountProvisionJournalDirectory
+
 func ensurePrivateProvisionDirectory(home, directory string) error {
 	relative, err := filepath.Rel(home, directory)
 	if err != nil || relative == "." || relative == ".." ||
@@ -115,22 +158,8 @@ func ensurePrivateProvisionDirectory(home, directory string) error {
 	current := home
 	for _, component := range strings.Split(relative, string(filepath.Separator)) {
 		current = filepath.Join(current, component)
-		info, err := os.Lstat(current)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			if err := os.Mkdir(current, 0o700); err != nil &&
-				!errors.Is(err, os.ErrExist) {
-				return ErrAccountProvisionJournalStorage
-			}
-			info, err = os.Lstat(current)
-			if err != nil {
-				return ErrAccountProvisionJournalStorage
-			}
-		case err != nil:
-			return ErrAccountProvisionJournalStorage
-		}
-		if !privateAccountProvisionJournalDirectory(info) {
-			return ErrAccountProvisionJournalUnsafe
+		if err := ensurePrivateProvisionPath(current, true); err != nil {
+			return err
 		}
 	}
 	return nil

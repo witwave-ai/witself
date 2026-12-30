@@ -62,6 +62,66 @@ func lifecycleWriterFixture(t *testing.T, op string, binaries Binaries) (*retain
 // PostgreSQL tools while recording the actual sync calls inside the package.
 func CheckLifecycleInstallBarrierForTest(t *testing.T, binaries Binaries) {
 	checkLifecycleWriterBarrier(t, "install", binaries)
+	t.Run("pg-stop-durability", func(t *testing.T) {
+		for _, fail := range []bool{false, true} {
+			name := "success"
+			if fail {
+				name = "sync-failure"
+			}
+			t.Run(name, func(t *testing.T) { checkInstallPostgresStopSync(t, binaries, fail) })
+		}
+	})
+}
+
+func checkInstallPostgresStopSync(t *testing.T, binaries Binaries, fail bool) {
+	t.Helper()
+	f, install := lifecycleWriterFixture(t, "install", binaries)
+	c := f.cell
+	previous := installPostgresSyncForTest
+	t.Cleanup(func() { installPostgresSyncForTest = previous })
+	calls := 0
+	installPostgresSyncForTest = func(path string) error {
+		calls++
+		if path != c.path("pg") {
+			t.Fatal("install stop synced a directory other than pg")
+		}
+		if got := retainedRead(t, c, "fixture-events"); string(got) != "postgres-start\npostgres-stop\n" {
+			t.Fatal("install synced pg before PostgreSQL stopped")
+		}
+		if _, err := os.Lstat(c.path("pg", "postmaster.pid")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("install synced pg before postmaster.pid disappeared")
+		}
+		progress, err := c.readJournal(t.Context())
+		if err != nil || progress.pending == nil || progress.pending.Operation != "install" || progress.pending.Step != "stop" || progress.done["stop"] {
+			t.Fatal("install did not sync pg between the stop's started and done lines")
+		}
+		if fail {
+			return errors.New("injected pg directory sync failure")
+		}
+		return syncDirectory(path)
+	}
+	err := install()
+	if fail && !checkpointSameError(err, "local cell install: stop failed") {
+		t.Fatalf("install returned %v after a pg sync failure, want stop failure", err)
+	}
+	if calls != 1 {
+		t.Fatalf("install stop synced pg %d times, want once", calls)
+	}
+	if !fail {
+		if err != nil {
+			t.Fatalf("install failed after successfully syncing pg: %v", err)
+		}
+		assertLifecycleRecords(t, f, "install")
+		return
+	}
+	entries, ok := journalDirectorySyncLines(retainedRead(t, c, repairLog)[len(f.prefix):])
+	if !ok || len(entries) == 0 || entries[len(entries)-1].Step != "stop" || entries[len(entries)-1].State != "failed" {
+		t.Fatal("install did not end its journal with a stop failure")
+	}
+	manifest, err := readManifest(t.Context(), c.cfg.Root)
+	if err != nil || manifest.Installed {
+		t.Fatal("install published a completed manifest after a pg sync failure")
+	}
 }
 
 func TestLifecycleJournalBarrier(t *testing.T) {

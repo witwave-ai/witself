@@ -230,6 +230,12 @@ func (a *systemdUserAdapter) inspectDirectories(create bool) error {
 		if !a.directoryAccessible(path, i == len(parts)-1) {
 			return serviceSystemdError(ErrServiceManagerUnavailable, step+"access", "required_access_denied")
 		}
+		if create && path != base {
+			// A previous registration can have created this name without persisting it.
+			if err := a.sync(parent); err != nil {
+				return a.commandError(ErrServiceRegistrationFailed, step+"sync", err, "")
+			}
+		}
 	}
 	return nil
 }
