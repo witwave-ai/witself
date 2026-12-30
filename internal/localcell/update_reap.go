@@ -36,6 +36,7 @@ type updateReapMember struct {
 
 type updateReapInventory struct {
 	parent, counter, tickets os.FileInfo
+	reference                updateReferenceRecord
 	log                      updateLog
 	folders                  []updateReapFolder
 	pending                  string
@@ -77,6 +78,14 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 	for _, entry := range names {
 		name := entry.Name()
 		if name == "high-water.json" && view.counter != nil {
+			continue
+		}
+		if name == updateReferenceName && view.counter != nil {
+			var found bool
+			view.reference, found, err = s.readUpdateReference(ctx)
+			if err != nil || !found || view.reference.Generation > counter.Value {
+				return view, errUpdateStoreRecord
+			}
 			continue
 		}
 		dir := filepath.Join(parent, name)
@@ -303,7 +312,7 @@ func (s updateStore) removeUpdateCounterPending(ctx context.Context, view update
 }
 
 func (view updateReapInventory) sameUpdateReapInventory(now updateReapInventory) bool {
-	return now.log.updateReapIdle() && view.log.absent == now.log.absent && view.log.digest == now.log.digest &&
+	return now.log.updateReapIdle() && view.log.absent == now.log.absent && view.log.digest == now.log.digest && view.reference == now.reference &&
 		(view.log.absent || sameUpdateLogFile(view.log.nameFile, now.log.nameFile) && os.SameFile(view.log.directory, now.log.directory)) &&
 		(view.parent == nil && now.parent == nil || now.parent != nil && os.SameFile(view.parent, now.parent)) &&
 		(view.tickets == nil && now.tickets == nil || view.tickets != nil && now.tickets != nil && os.SameFile(view.tickets, now.tickets)) &&

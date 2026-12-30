@@ -67,7 +67,7 @@ func (s updateStore) readUpdateStageClaims(ctx context.Context) (map[string]upda
 	members := make(map[string]update.StageMember)
 	remaining := updateStageLimit
 	for _, op := range names {
-		if op == "high-water.json" || op == "tickets" || updateCounterPendingName(op) {
+		if op == "high-water.json" || op == updateReferenceName || op == "tickets" || updateCounterPendingName(op) {
 			continue
 		}
 		dir := filepath.Join(root, op, "claims")

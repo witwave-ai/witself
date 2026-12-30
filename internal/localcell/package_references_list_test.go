@@ -134,7 +134,7 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateSto
 observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).writeUpdatePermit
 openUpdateProcessLog openUpdatePGDir (*Cell).readUpdatePGControl
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
-(updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory
+(updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory
 (updateStore).canInitializeUpdateJournalNames (*Cell).matchesUpdatePreparation decodeUpdateLocalRecord
 (updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
 (updateStore).withUpdateOperation (updateStore).withUpdateReserve (updateStore).useUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
@@ -924,13 +924,17 @@ update_progress.go
 update_reap.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath strconv strings
 	(updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile readUpdateStoreFileLimited
-	(updateStore).readUpdateReapInventory (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).checkUpdateStore x2 (updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile
+	(updateStore).readUpdateReapInventory (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).checkUpdateStore x2 (updateStore).readUpdateReapFolder (updateStore).readUpdateReference os.ReadDir readUpdateStoreFile
 	(updateStore).reapUpdatePreparations (*Cell).settleUpdateLog (updateStore).canInitializeUpdateCounter (updateStore).readUpdateReapInventory x2 (updateStore).removeUpdateCounterPending (updateStore).removeUpdateReapMember x2 (updateStore).syncUpdateReapDirectory x4
 	(updateStore).removeUpdateCounterPending (updateStore).checkUpdateStore (updateStore).readUpdateReapInventory (updateStore).syncUpdateReapDirectory os.Remove
 	(updateStore).syncUpdateReapDirectory (updateStore).checkUpdateStore syncDirectory
 	(updateStore).removeUpdateReapMember (updateStore).checkUpdateStore (updateStore).readUpdateReapInventory os.Remove
 	removeUpdateReap os.Remove
 	syncUpdateReap syncDirectory
+update_reference.go
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os
+	(updateStore).currentUpdateReference (updateStore).checkUpdateStore x2 (updateStore).readUpdateReference readUpdateStoreBytes
+	(updateStore).readUpdateReference readUpdateStoreBytes
 update_process_linux.go
 	import context crypto/sha256 encoding/hex encoding/json golang.org/x/sys/unix io os os/exec runtime strconv strings syscall unicode/utf8
 	(updateLaunchedProcess).verifyUpdateProofPeer os.ReadFile
