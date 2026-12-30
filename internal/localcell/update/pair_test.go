@@ -1,8 +1,11 @@
 package update
 
 import (
+	"bytes"
+	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"math"
 	"os"
 	"reflect"
@@ -420,10 +423,12 @@ func TestPairImports(t *testing.T) {
 	want := map[string][]string{
 		"binding.go":    {"crypto/sha256", "encoding/binary", "encoding/hex"},
 		"budget.go":     {"math"},
+		"discard.go":    nil,
 		"identifier.go": {"math"},
 		"owner.go":      {"strconv", "strings"},
 		"pair.go":       {"slices", "strconv", "strings"},
 		"projection.go": nil,
+		"result.go":     nil,
 	}
 	files, err := os.ReadDir(".")
 	if err != nil {
@@ -454,5 +459,57 @@ func TestPairImports(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing production files in import inventory: %v", want)
+	}
+}
+
+func TestDiscardAndResultRemainUnwired(t *testing.T) {
+	const discard = "internal/localcell/update/discard.go"
+	const result = "internal/localcell/update/result.go"
+	entries := map[string]string{
+		"ConsentToDiscard":    discard,
+		"AdmitDiscard":        discard,
+		"ReadDiscard":         discard,
+		"OperationForDiscard": discard,
+		"matchesDiscard":      discard,
+		"FinalUpdateResult":   result,
+	}
+	repo := os.DirFS("../../..")
+	fset := token.NewFileSet()
+	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != "." && (strings.HasPrefix(entry.Name(), ".") || slices.Contains([]string{"node_modules", "secrets", "testdata", "vendor"}, entry.Name())) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		source, err := fs.ReadFile(repo, path)
+		if err != nil {
+			return err
+		}
+		for name, owner := range entries {
+			if path == owner || !bytes.Contains(source, []byte(name)) {
+				continue
+			}
+			file, err := parser.ParseFile(fset, path, source, parser.SkipObjectResolution)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(file, func(node ast.Node) bool {
+				if id, ok := node.(*ast.Ident); ok && id.Name == name {
+					t.Errorf("%s references unwired decision %s", fset.Position(id.Pos()), name)
+				}
+				return true
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
