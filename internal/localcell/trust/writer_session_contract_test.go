@@ -100,6 +100,10 @@ func updateObservationEffect(entry, name string) string {
 		return "publication holds"
 	case "MeasureUpdateHandoff", "MeasureUpdateTrust":
 		return "budget computation"
+	case "ProjectEntry", "projectEntry", "writeInstallationEntry":
+		return "entry projection"
+	case "ProjectBinding", "projectBinding", "publishServiceBinding":
+		return "binding projection"
 	case "reconcileHandoff", "inspectHandoff", "activate", "checkActivation", "republishInstallationEntry", "removeGeneration":
 		return "reconcile"
 	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting", "AcquireFirstUse", "Flock":
@@ -172,11 +176,19 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "publication session", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).withUpdatePublication\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"observe", "publication holds", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).checkUpdatePublicationHolds\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"observe", "budget computation", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = MeasureUpdateHandoff\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "entry projection", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).projectEntry\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "binding projection", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).projectBinding\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "entry projection", "handoff.go", "var j HandoffJournal", "_ = writeInstallationEntry\n\tvar j HandoffJournal", ""},
+		{"observe", "binding projection", "handoff.go", "var j HandoffJournal", "_ = publishServiceBinding\n\tvar j HandoffJournal", ""},
 		{"WithUpdateHost", "save", "update_read.go", "actual, err := loadHandoff(root)", "_ = saveHandoff\n\tactual, err := loadHandoff(root)", ""},
 		{"WithUpdateHost", "session", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = openWriterSessionView }\n"},
 		{"WithUpdateHost", "start decision", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = readHostStartRecords }\n"},
 		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishUpdateRecord() }) { s.publishUpdateRecord() }\n"},
 		{"WithUpdateHost", "budget computation", "update_host_linux.go", "view, err := openInstallationView(", "_ = MeasureUpdateTrust\n\tview, err := openInstallationView(", ""},
+		{"WithUpdateHost", "entry projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectEntry() }) { _ = s.ProjectEntry }\n"},
+		{"WithUpdateHost", "binding projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectBinding() }) { _ = s.ProjectBinding }\n"},
+		{"WithUpdateHost", "entry projection", "update_read.go", "actual, err := loadHandoff(root)", "hostProjectionReversal()\n\tactual, err := loadHandoff(root)", "\nfunc hostProjectionReversal(s interface{ projectEntry() }) { _ = s.projectEntry }\n"},
+		{"WithUpdateHost", "binding projection", "update_read.go", "actual, err := loadHandoff(root)", "hostProjectionReversal()\n\tactual, err := loadHandoff(root)", "\nfunc hostProjectionReversal(s interface{ projectBinding() }) { _ = s.projectBinding }\n"},
 	} {
 		t.Run("reversal/"+row.entry+"/"+row.name+"/"+row.file, func(t *testing.T) {
 			raw, err := os.ReadFile(row.file)
@@ -246,8 +258,8 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	raw, err := os.ReadFile(name)
 	requireInstallationPublishFixture(t, err)
 	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	wantFields := []string{"Observe", "Revalidate"}
-	wantWiring := []string{"Observe=s.observe", "Revalidate=s.revalidate"}
+	wantFields := []string{"Observe", "Revalidate", "ProjectEntry", "ProjectBinding"}
+	wantWiring := []string{"Observe=s.observe", "Revalidate=s.revalidate", "ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding"}
 	fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, source))
 	if !slices.Equal(fields, wantFields) || !slices.Equal(wiring, wantWiring) {
 		t.Fatalf("callback capabilities fields=%q wiring=%q", fields, wiring)
@@ -256,7 +268,9 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		name, before, after string
 	}{
 		{"second_capability", "type UpdateSession struct {", "type UpdateSession struct {\n\tSave func() error"},
-		{"unreviewed_observer", "Observe: s.observe", "Observe: s.uncheckedObservation"},
+		{"unreviewed_observer", "s.observe,", "s.uncheckedObservation,"},
+		{"entry_wired_to_binding", "s.projectEntry", "s.projectBinding"},
+		{"binding_wired_to_entry", "s.projectBinding", "s.projectEntry"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			mutant := strings.Replace(source, row.before, row.after, 1)

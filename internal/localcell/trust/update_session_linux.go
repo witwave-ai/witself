@@ -8,16 +8,20 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // UpdateSession carries the capabilities of one command callback.
 type UpdateSession struct {
-	Observe    func() (UpdateObservation, error)
-	Revalidate func(expected HandoffJournal) error
+	Observe        func() (UpdateObservation, error)
+	Revalidate     func(expected HandoffJournal) error
+	ProjectEntry   func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
+	ProjectBinding func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
 }
 
-// AdvanceTrust, Sweep, Materialize, Stage, BindActivation, Commit, FaultBound,
-// ProjectEntry and ProjectBinding are reserved for later guarded steps.
+// AdvanceTrust, Sweep, Materialize, Stage, BindActivation, Commit and FaultBound
+// are reserved for later guarded steps.
 
 // WithUpdateSession admits one callback under the caller's existing marker
 // and operation holds. The operation hold's owner supplies validateOperation,
@@ -60,18 +64,22 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, vali
 		return err
 	}
 	s.verification.state = cloneState(initial.Trust)
-	return work(UpdateSession{Observe: s.observe, Revalidate: s.revalidate}, s)
+	return work(UpdateSession{
+		Observe: s.observe, Revalidate: s.revalidate,
+		ProjectEntry: s.projectEntry, ProjectBinding: s.projectBinding,
+	}, s)
 }
 
 type updateSession struct {
-	mu           sync.Mutex
-	ctx          context.Context
-	closed       atomic.Bool
-	writer       *writerSession
-	checkOuter   func(context.Context) error
-	failed       error
-	verification MemoryState
-	authored     bool
+	mu              sync.Mutex
+	ctx             context.Context
+	closed          atomic.Bool
+	writer          *writerSession
+	checkOuter      func(context.Context) error
+	failed          error
+	verification    MemoryState
+	authored        bool
+	projectionProbe func(string) error
 }
 
 var updatePublicationAttempt atomic.Uint64

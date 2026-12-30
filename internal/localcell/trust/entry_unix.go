@@ -106,6 +106,21 @@ func installationEntryReferences(s *writerSession, generation string) error {
 // publishInstallationEntry replaces what the caller expects at the leaf, or
 // nothing when expected is nil, with a link of the given text.
 func publishInstallationEntry(ctx context.Context, s *writerSession, expected *string, text string) (RepublishResult, error) {
+	return writeInstallationEntry(ctx, s, expected, text, nil)
+}
+
+func expectInstallationEntry(dir *os.File, leaf string, text *string) error {
+	found, err := readInstallationEntry(dir, leaf)
+	if err != nil {
+		return err
+	}
+	if text == nil && found.kind != installationEntryAbsent || text != nil && (!found.link() || found.text != *text) {
+		return ReasonEntryInvalid
+	}
+	return nil
+}
+
+func writeInstallationEntry(ctx context.Context, s *writerSession, expected *string, text string, before func(string) error) (RepublishResult, error) {
 	var result RepublishResult
 	if ctx.Err() != nil {
 		return result, ReasonStateIO
@@ -113,12 +128,14 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 	if !installationEntryShape(text) {
 		return result, ReasonEntryInvalid
 	}
-	found, err := readInstallationEntry(s.dir, installationEntryName)
-	if err != nil {
+	if err := expectInstallationEntry(s.dir, installationEntryName, expected); err != nil {
 		return result, err
 	}
-	if expected == nil && found.kind != installationEntryAbsent || expected != nil && (!found.link() || found.text != *expected) {
-		return result, ReasonEntryInvalid
+	check := func(step string) error {
+		if err := s.before(ctx, step); err != nil || before == nil {
+			return err
+		}
+		return before(step)
 	}
 	left, err := readInstallationEntry(s.dir, installationEntryTemporary)
 	if err != nil {
@@ -130,39 +147,53 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 	}
 	root := int(s.dir.Fd())
 	if left.link() {
-		if err := s.before(ctx, "entry clear"); err != nil {
+		if err := check("entry clear"); err != nil {
 			return result, err
+		}
+		if before != nil {
+			if err := expectInstallationEntry(s.dir, installationEntryTemporary, &left.text); err != nil {
+				return result, err
+			}
 		}
 		result.MayHaveWritten = true
 		if unix.Unlinkat(root, installationEntryTemporary, 0) != nil {
 			return result, ReasonStateIO
 		}
 	}
-	if err := s.before(ctx, "entry link"); err != nil {
+	if err := check("entry link"); err != nil {
 		return result, err
 	}
 	result.MayHaveWritten = true
 	if unix.Symlinkat(text, root, installationEntryTemporary) != nil {
 		return result, ReasonStateIO
 	}
-	if err := s.before(ctx, "entry rename"); err != nil {
+	if err := check("entry rename"); err != nil {
 		return result, err
+	}
+	if before != nil {
+		if err := expectInstallationEntry(s.dir, installationEntryName, expected); err != nil {
+			return result, err
+		}
+		if err := expectInstallationEntry(s.dir, installationEntryTemporary, &text); err != nil {
+			return result, err
+		}
 	}
 	if unix.Renameat(root, installationEntryTemporary, root, installationEntryName) != nil {
 		return result, ReasonStateIO
 	}
-	if err := s.before(ctx, "entry sync"); err != nil {
+	if err := check("entry sync"); err != nil {
 		return result, err
 	}
 	if s.dir.Sync() != nil {
 		return result, ReasonStateIO
 	}
-	found, err = readInstallationEntry(s.dir, installationEntryName)
-	if err != nil {
-		return result, err
+	if before != nil {
+		if err := check("entry readback"); err != nil {
+			return result, err
+		}
 	}
-	if !found.link() || found.text != text {
-		return result, ReasonEntryInvalid
+	if err := expectInstallationEntry(s.dir, installationEntryName, &text); err != nil {
+		return result, err
 	}
 	result.Written = true
 	return result, nil

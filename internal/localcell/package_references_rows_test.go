@@ -292,10 +292,10 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 	}
 }
 
-// Catch calls and function values of the hold, session, publication, switch and
-// budget entry points, and direct construction of the hold and session types. The named
-// files of the unwired update may keep, borrow and check a hold which their
-// caller took.
+// Catch calls and function values of the hold, session, publication, switch,
+// budget and projection entry points, and direct construction of the hold and
+// session types. The named files of the unwired update may keep, borrow and check
+// a hold which their caller took.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
@@ -305,10 +305,17 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const switchSet = "internal/localcell/trust/update_switch.go"
 	const trustBudget = "internal/localcell/trust/update_budget.go"
 	const pairBudget = "internal/localcell/update/budget.go"
+	const projection = "internal/localcell/trust/update_project_linux.go"
+	const entryWriter = "internal/localcell/trust/entry_unix.go"
+	const bindingWriter = "internal/localcell/trust/binding_unix.go"
 	const stableLock = "internal/localcell/lockfile/lock.go"
 	const log = "internal/localcell/update_log.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const progress = "internal/localcell/update_progress.go"
+	projectionOwners := []string{
+		"(*updateSession).projectEntry", "(*updateSession).projectBinding", "(*updateSession).projectUpdateName", "(*updateSession).projectionCheck",
+		"(*updateSession).projectServiceBinding", "projectionPair", "projectionRelease", "projectionEntryState", "projectionBindingState", "settleProjection",
+	}
 	repo := os.DirFS(filepath.Join("..", ".."))
 	fset := token.NewFileSet()
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
@@ -387,7 +394,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "readUpdateTrust":
 						referenced = (path != session || owner != "(*updateSession).observe") && (path != host || owner != "WithUpdateHost")
 					case "revalidateUpdateJournal":
-						referenced = (path != session || owner != "(*updateSession).revalidate") && (path != host || owner != "WithUpdateHost")
+						referenced = (path != session || owner != "(*updateSession).revalidate") &&
+							(path != host || owner != "WithUpdateHost") && (path != projection || owner != "(*updateSession).projectionCheck")
 					case "publishUpdateRecord", "settleUpdateRecord":
 						referenced = path != session || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name
 					case "withUpdatePublication":
@@ -397,6 +405,34 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "checkUpdatePublicationHolds":
 						referenced = path != session || (owner != "(*updateSession).withUpdatePublication" &&
 							(owner != "(*updateSession).checkUpdatePublicationHolds" || !isFunction || id != function.Name))
+					case "ProjectEntry", "ProjectBinding":
+						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
+					case "projectEntry", "projectBinding":
+						referenced = (path != session || owner != "WithUpdateSession") &&
+							(path != projection || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name)
+					case "projectionProbe":
+						referenced = (path != session || owner != "updateSession") && (path != projection || owner != "(*updateSession).projectionCheck")
+					case "projectionPair", "projectionRelease", "projectionEntryState", "projectionBindingState", "projectionCheck",
+						"projectUpdateName", "projectServiceBinding", "settleProjection":
+						referenced = path != projection || !slices.Contains(projectionOwners, owner)
+					case "writeInstallationEntry":
+						referenced = (path != entryWriter || owner != "publishInstallationEntry" &&
+							(owner != id.Name || !isFunction || id != function.Name)) &&
+							(path != projection || owner != "(*updateSession).projectUpdateName")
+					case "expectInstallationEntry":
+						referenced = (path != entryWriter || owner != "writeInstallationEntry" &&
+							(owner != id.Name || !isFunction || id != function.Name)) &&
+							(path != projection || owner != "(*updateSession).projectUpdateName")
+					case "publishServiceBinding":
+						referenced = (path != bindingWriter || owner != "republishServiceBinding" &&
+							(owner != id.Name || !isFunction || id != function.Name)) &&
+							(path != projection || owner != "(*updateSession).projectServiceBinding")
+					case "writeServiceBindingRecord":
+						referenced = path != bindingWriter || owner != "publishServiceBinding" &&
+							(owner != id.Name || !isFunction || id != function.Name)
+					case "projectedBindingOps":
+						referenced = path != bindingWriter || owner != "writeServiceBindingRecord" &&
+							owner != "projectedBindingOps" && owner != "(projectedBindingOps).complete"
 					}
 					if referenced {
 						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)

@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -438,6 +439,51 @@ func TestInstallationEntryPublication(t *testing.T) {
 		}
 		requireUnchangedInstallation(t, root, before)
 	})
+}
+
+func TestGuardedInstallationEntryReplacement(t *testing.T) {
+	for _, row := range []struct {
+		name, step, leaf, temporary string
+		absent                      bool
+	}{
+		{"changed_old", "entry rename", installationEntryName, "", false},
+		{"new_at_absent", "entry rename", installationEntryName, "", true},
+		{"changed_temporary", "entry rename", installationEntryTemporary, "", false},
+		{"changed_before_clear", "entry clear", installationEntryTemporary, entryTestLeftover, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := installedRoot(t)
+			var expected *string
+			if !row.absent {
+				old := entryTestText
+				expected = &old
+				entryTestLink(t, root, installationEntryName, old)
+			}
+			if row.temporary != "" {
+				entryTestLink(t, root, installationEntryTemporary, row.temporary)
+			}
+			_, err := entryTestSteps(t, root, nil, func(s *writerSession) error {
+				_, err := writeInstallationEntry(t.Context(), s, expected, entryTestNext, func(step string) error {
+					if step == row.step {
+						leaf := filepath.Join(root, row.leaf)
+						if !row.absent {
+							requireInstallationPublishFixture(t, os.Remove(leaf))
+						}
+						requireInstallationPublishFixture(t, os.WriteFile(leaf, []byte("foreign"), 0600))
+					}
+					return nil
+				})
+				return err
+			})
+			if err != ReasonEntryInvalid {
+				t.Fatalf("substituted publication name gave %v, want entry_invalid", err)
+			}
+			got, err := os.ReadFile(filepath.Join(root, row.leaf))
+			if err != nil || string(got) != "foreign" {
+				t.Fatal("the publication changed the substituted file")
+			}
+		})
+	}
 }
 
 func entryTestActivated(t *testing.T) (string, string) {
@@ -1119,6 +1165,15 @@ func republishInstallationEntry() { publishInstallationEntry() }
 func activate() { step := publishInstallationEntry; step() }`)
 		if got := entrySourcePublishers(map[string]*ast.File{"third.go": third}); slices.Equal(got, want) {
 			t.Fatal("S2 the check misses a third user")
+		}
+		shared := []string{"entry_unix.go publishInstallationEntry", "update_project_linux.go updateSession.projectUpdateName"}
+		if got := bindingSourceUsers(files, "writeInstallationEntry"); !slices.Equal(got, shared) {
+			t.Fatalf("S2 the shared writer is used by %q", got)
+		}
+		with := maps.Clone(files)
+		with["third.go"] = entrySourceParse(t, "third.go", "package trust\nvar step = writeInstallationEntry")
+		if got := bindingSourceUsers(with, "writeInstallationEntry"); slices.Equal(got, shared) {
+			t.Fatal("S2 the check misses a third user of the shared writer")
 		}
 	})
 	t.Run("S3", func(t *testing.T) {

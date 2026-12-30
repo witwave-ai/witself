@@ -992,13 +992,14 @@ func bindingSourceNames(files map[string]*ast.File) (spelled, importers []string
 	return slices.Compact(spelled), slices.Compact(importers)
 }
 
-// One function in trust writes the record and one function reaches it. Host
-// preparation has its own writer. The codec serves each of the private readers.
+// One function in trust writes the record for both repair and projection.
+// Host preparation has its own writer. The codec serves each private reader.
 func TestServiceBindingSource(t *testing.T) {
 	files := entrySourceFiles(t)
-	writer := []string{"binding_unix.go republishServiceBinding"}
+	writer := []string{"binding_unix.go writeServiceBindingRecord"}
 	users := func(files map[string]*ast.File) []string {
-		return slices.DeleteFunc(bindingSourceUsers(files, "writeJSONBytesRecord"), func(user string) bool { return !strings.HasPrefix(user, "binding_unix.go ") })
+		writers := append(bindingSourceUsers(files, "writePrivateRecord"), bindingSourceUsers(files, "writeJSONBytesRecord")...)
+		return slices.DeleteFunc(writers, func(user string) bool { return !strings.HasPrefix(user, "binding_unix.go ") })
 	}
 	if got := users(files); !slices.Equal(got, writer) {
 		t.Fatalf("B32 the record's write is used by %q", got)
@@ -1006,6 +1007,13 @@ func TestServiceBindingSource(t *testing.T) {
 	caller := []string{"entry_unix.go republishInstallationEntry"}
 	if got := bindingSourceUsers(files, "republishServiceBinding"); !slices.Equal(got, caller) {
 		t.Fatalf("B32 the record's step is used by %q", got)
+	}
+	shared := []string{"binding_unix.go republishServiceBinding", "update_project_linux.go updateSession.projectServiceBinding"}
+	if got := bindingSourceUsers(files, "publishServiceBinding"); !slices.Equal(got, shared) {
+		t.Fatalf("B32 the shared writer is used by %q", got)
+	}
+	if got := bindingSourceUsers(files, "writeServiceBindingRecord"); !slices.Equal(got, []string{"binding_unix.go publishServiceBinding"}) {
+		t.Fatalf("B32 the record's private writer is used by %q", got)
 	}
 	extra := func(file, source string) map[string]*ast.File {
 		with := maps.Clone(files)
@@ -1015,7 +1023,10 @@ func TestServiceBindingSource(t *testing.T) {
 	if got := bindingSourceUsers(extra("other.go", "var step = republishServiceBinding"), "republishServiceBinding"); slices.Equal(got, caller) {
 		t.Fatal("B32 the check misses a second caller")
 	}
-	if got := users(extra("binding_unix.go", "func republishServiceBinding() { writeJSONBytesRecord() }\nfunc other() { writeJSONBytesRecord() }")); slices.Equal(got, writer) {
+	if got := bindingSourceUsers(extra("other.go", "var step = publishServiceBinding"), "publishServiceBinding"); slices.Equal(got, shared) {
+		t.Fatal("B32 the check misses a third user of the shared writer")
+	}
+	if got := users(extra("binding_unix.go", "func writeServiceBindingRecord() { writePrivateRecord() }\nfunc other() { writeJSONBytesRecord() }")); slices.Equal(got, writer) {
 		t.Fatal("B32 the check misses a second writer")
 	}
 
@@ -1064,11 +1075,18 @@ func TestServiceBindingSource(t *testing.T) {
 func TestServiceBindingProjectionReaders(t *testing.T) {
 	files := entrySourceFiles(t)
 	for reader, want := range map[string][]string{
-		"readInstallationEntry": {
-			"entry_unix.go installationEntryReferences", "entry_unix.go publishInstallationEntry",
-			"entry_unix.go readRunningHostEntry", "entry_unix.go republishInstallationEntry", "removal_unix.go Removal.checkEntries",
+		"expectInstallationEntry": {
+			"entry_unix.go writeInstallationEntry", "update_project_linux.go updateSession.projectUpdateName",
 		},
-		"readServiceBinding":   {"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences"},
+		"readInstallationEntry": {
+			"entry_unix.go expectInstallationEntry", "entry_unix.go installationEntryReferences", "entry_unix.go readRunningHostEntry",
+			"entry_unix.go republishInstallationEntry", "entry_unix.go writeInstallationEntry", "removal_unix.go Removal.checkEntries",
+			"update_project_linux.go updateSession.projectUpdateName",
+		},
+		"readServiceBinding": {
+			"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences",
+			"update_project_linux.go projectionBindingState",
+		},
 		"readRunningHostEntry": {"activation_pairs.go ReadRegistrationActivation", "host_start.go readHostStartRecords"},
 	} {
 		if got := slices.Compact(bindingSourceUsers(files, reader)); !slices.Equal(got, want) {

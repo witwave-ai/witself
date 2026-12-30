@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 func updateSessionHolds(t *testing.T, root string) (*InstallationHold, func(context.Context, string) error) {
@@ -291,4 +292,84 @@ func TestUpdateSessionScopeAndVerification(t *testing.T) {
 	requireInstallationPublishFixture(t, marker.RevalidateInstallation(t.Context(), root))
 	requireInstallationPublishFixture(t, pair(t.Context(), root))
 	requireWriterRoundTrip(t, root)
+}
+
+func TestUpdateProjectionSelection(t *testing.T) {
+	const source, target = updateReadActivated, updateReadActivating
+	binding := "update binding"
+	for _, row := range []struct {
+		name, targetState string
+		side              update.ProjectionSide
+		want              error
+	}{
+		{"old", "", update.ProjectionSource, nil},
+		{"staged", "staged", update.ProjectionSource, nil},
+		{"faulted", "faulted", update.ProjectionSource, nil},
+		{"committed", "activated", update.ProjectionTarget, nil},
+		{"old-wrong-side", "", update.ProjectionTarget, ReasonHandoffTransition},
+		{"committed-wrong-side", "activated", update.ProjectionSource, ReasonHandoffTransition},
+		{"activating-source", "activating", update.ProjectionSource, ReasonHandoffTransition},
+		{"activating-target", "activating", update.ProjectionTarget, ReasonHandoffTransition},
+		{"unrelated-activating", "staged", update.ProjectionSource, ReasonHandoffTransition},
+		{"foreign-commit", "activated", update.ProjectionTarget, ReasonHandoffTransition},
+		{"later-journal", "activated", update.ProjectionTarget, ReasonHandoffTransition},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			j := HandoffJournal{Revision: 5, Generations: map[string]HandoffRecord{source: {State: "activated", Revision: 2}}}
+			if row.targetState != "" {
+				next := HandoffRecord{State: row.targetState}
+				switch row.targetState {
+				case "faulted", "activated":
+					next.Predecessor = &HandoffPredecessor{Generation: source, Revision: 2}
+					next.UpdateBinding = &binding
+				}
+				if row.targetState == "activated" {
+					next.Revision = j.Revision
+					j.Generations[source] = HandoffRecord{State: "superseded", Revision: 2}
+				}
+				if row.name == "foreign-commit" {
+					next.UpdateBinding = nil
+				}
+				j.Generations[target] = next
+			}
+			if row.name == "unrelated-activating" {
+				j.Generations[updateReadStaged] = HandoffRecord{State: "activating"}
+			}
+			if row.name == "later-journal" {
+				j.Revision++
+			}
+			if _, err := projectionPair(j, source, target, row.side); err != row.want {
+				t.Fatalf("projection selection returned %v, want %v", err, row.want)
+			}
+		})
+	}
+}
+
+func TestUpdateProjectionCapabilityScope(t *testing.T) {
+	root, journal, _, _ := updateReadFixture(t)
+	marker, pair := updateSessionHolds(t, root)
+	var escaped UpdateSession
+	checks := 0
+	proof := func(ctx context.Context, physical string) error {
+		checks++
+		return pair(ctx, physical)
+	}
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, proof, marker.ID(), func(s UpdateSession, _ TrustState) error {
+		escaped = s
+		return nil
+	}))
+	for name, step := range map[string]func(HandoffJournal, string, string, update.ProjectionSide) error{
+		"entry":   escaped.ProjectEntry,
+		"binding": escaped.ProjectBinding,
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := checks
+			if err := step(journal, updateReadActivated, updateReadActivating, update.ProjectionSource); err != ReasonInstallationInvalid {
+				t.Fatalf("escaped projection returned %v, want installation_invalid", err)
+			}
+			if checks != before {
+				t.Fatal("escaped projection reached the operation proof")
+			}
+		})
+	}
 }
