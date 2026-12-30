@@ -51,6 +51,7 @@ type updateColdObservation struct {
 type updateColdWitness struct {
 	initial updateColdObservation
 	barrier updateBarrierRecord
+	plan    *updateCopyPlan
 }
 
 func (s updateColdSource) checkUpdateColdHolds(ctx context.Context) error {
@@ -122,10 +123,14 @@ func (o updateColdObservation) syncUpdateColdWith(ctx context.Context, survey *p
 	if err := o.pg.syncUpdateColdPG(ctx); err != nil {
 		return updateColdWitness{}, err
 	}
+	plan, planErr := planUpdateCopy(ctx, o.source.cell, o.source.installationID)
 	if err := o.recheckUpdateCold(ctx, nil); err != nil {
 		return updateColdWitness{}, err
 	}
-	return updateColdWitness{initial: o, barrier: barrier.record}, nil
+	if planErr != nil {
+		return updateColdWitness{}, planErr
+	}
+	return updateColdWitness{initial: o, barrier: barrier.record, plan: plan}, nil
 }
 
 func (o updateColdObservation) recheckUpdateCold(ctx context.Context, fence *maintenanceFence) error {

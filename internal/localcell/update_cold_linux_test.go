@@ -379,7 +379,11 @@ func TestUpdateColdSourceContinuity(t *testing.T) {
 	for _, row := range []string{"flush_cut", "changed_after_flush", "changed_after_copy", "changed_before_activation", "wrong_fence", "unknown_barrier", "launch_after_census", "unchanged"} {
 		t.Run(row, func(t *testing.T) {
 			cell := updateColdNativeFixture(t)
+			updateHoldCheck(t, os.WriteFile(cell.path("run", "postgres.password"), []byte("fixture-password"), 0o600))
 			source, _ := holdUpdateColdSource(t, cell)
+			m, err := readManifest(t.Context(), cell.cfg.Root)
+			updateHoldCheck(t, err)
+			source.installationID = m.InstallationID
 			updateHoldCheck(t, os.MkdirAll(cell.path("service"), 0o700))
 			updateHoldCheck(t, writeAtomic(cell.path("service", "boot.json"), serviceBootRecord{source.installationID, updateStoppedEarlierBoot}, nil))
 			fake := newCensusFake()

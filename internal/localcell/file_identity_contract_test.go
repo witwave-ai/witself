@@ -557,6 +557,34 @@ func TestFileIdentitySourceContractUpdateCapacity(t *testing.T) {
 	})
 }
 
+func TestFileIdentitySourceContractUpdateCopy(t *testing.T) {
+	const lastRead = `if n, err := in.Read(buffer[:1]); n != 0 || err != io.EOF ||
+		unix.Fstat(int(in.Fd()), &st) != nil || !sameUpdateCopySource(st, expected) {`
+	const namedAgain = "if named, err := updateCopyStat(root, e.path); err != nil || !sameUpdateCopySource(named, expected) {"
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_copy_linux.go"]), "\r\n", "\n")
+	checks := []struct{ name, required, withoutProof string }{
+		{"held_source_after_last_byte", lastRead, "if n, err := in.Read(buffer[:1]); n != 0 || err != io.EOF {"},
+		{"named_source_after_last_byte", namedAgain, "if _, err := updateCopyStat(root, e.path); err != nil {"},
+	}
+	inspect := func(source, required string) bool {
+		lf := strings.ReplaceAll(source, "\r\n", "\n")
+		return strings.Count(lf, required) == 1 && strings.Index(lf, lastRead) < strings.Index(lf, namedAgain)
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			mutant := strings.Replace(source, check.required, check.withoutProof, 1)
+			for _, ending := range []string{"\n", "\r\n"} {
+				if !inspect(strings.ReplaceAll(source, "\n", ending), check.required) {
+					t.Fatal("copy lost its source identity proof after the last byte")
+				}
+				if inspect(strings.ReplaceAll(mutant, "\n", ending), check.required) {
+					t.Fatal("copy accepted a missing source identity proof")
+				}
+			}
+		})
+	}
+}
+
 func TestFileIdentitySourceContractDrillCopyMutations(t *testing.T) {
 	sources := fileIdentityReadSources(t)
 	record := strings.ReplaceAll(string(sources[drillCopyRecordFile]), "\r\n", "\n")

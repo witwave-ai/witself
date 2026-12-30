@@ -79,6 +79,54 @@ func (s updateStore) checkUpdateStore(ctx context.Context) bool {
 	return true
 }
 
+// withUpdateOperation binds a prepared operation to a directory under the held root.
+func (s updateStore) withUpdateOperation(ctx context.Context, key updateTxnKey, use func(*os.File, updatePreparation) error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !updateTxnValidKey(key) || !validUpdateOperationID(key.operation) || key.installation != s.scope.InstallationID || !s.checkUpdateStore(ctx) {
+		return errUpdateStoreScope
+	}
+	rel := filepath.Join("journal", "updates", key.operation)
+	if privateDir(s.cell.path(filepath.Dir(rel)), false) != nil || privateDir(s.cell.path(rel), false) != nil {
+		return errUpdateReserveInvalid
+	}
+	parent, err := openUpdateCapacityEntry(s.hold.directories[0], rel, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return errUpdateReserveInvalid
+	}
+	defer func() { _ = parent.Close() }()
+	const name = "preparation.json"
+	pinned, err := openUpdateCapacityEntry(parent, name, unix.O_PATH)
+	if err != nil {
+		return errUpdateReserveInvalid
+	}
+	defer func() { _ = pinned.Close() }()
+	info, err := pinned.Stat()
+	if err != nil || !privateUpdateLockFile(info) || info.Size() > updateStoreMaxBytes {
+		return errUpdateReserveInvalid
+	}
+	f, err := openUpdateCapacityEntry(parent, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_NOATIME)
+	if err != nil {
+		return errUpdateReserveInvalid
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil || !privateUpdateLockFile(opened) || !sameUpdateLogFile(info, opened) {
+		return errUpdateReserveInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(f, updateStoreMaxBytes+1))
+	after, afterErr := f.Stat()
+	prep, decodeErr := s.decodeUpdatePreparation(data)
+	if err != nil || afterErr != nil || !privateUpdateLockFile(after) || !sameUpdateLogFile(info, after) ||
+		!updateCopyNamed(parent, name, f, false) || len(data) > updateStoreMaxBytes ||
+		decodeErr != nil || prep.Fence.OperationID != key.operation ||
+		prep.Fence.Generation != key.generation || prep.Owner.Evidence() != s.owner {
+		return errUpdateReserveInvalid
+	}
+	return use(parent, prep)
+}
+
 func readUpdateStoreBytes(ctx context.Context, path string) ([]byte, error) {
 	data, _, err := readUpdateStoreFile(ctx, path)
 	return data, err

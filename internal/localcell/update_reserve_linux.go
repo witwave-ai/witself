@@ -69,31 +69,18 @@ type updateReserveSession struct {
 	parent, dir *os.File
 	path        string
 	block       uint64
+	guard       func() error
 }
 
 func (s updateStore) withUpdateReserve(ctx context.Context, key updateTxnKey, use func(*updateReserveSession, updateReserveState) error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if !updateTxnValidKey(key) || !validUpdateOperationID(key.operation) || key.installation != s.scope.InstallationID || !s.checkUpdateStore(ctx) {
-		return errUpdateStoreScope
-	}
-	rel := filepath.Join("journal", "updates", key.operation)
-	if privateDir(s.cell.path(filepath.Dir(rel)), false) != nil || privateDir(s.cell.path(rel), false) != nil {
-		return errUpdateReserveInvalid
-	}
-	parent, err := openUpdateCapacityEntry(s.hold.directories[0], rel, unix.O_RDONLY|unix.O_DIRECTORY)
-	if err != nil {
-		return errUpdateReserveInvalid
-	}
-	defer func() { _ = parent.Close() }()
-	data, err := readUpdateStoreBytes(ctx, s.cell.path(rel, "preparation.json"))
-	prep, decodeErr := s.decodeUpdatePreparation(data)
-	if err != nil || decodeErr != nil || prep.Fence.OperationID != key.operation ||
-		prep.Fence.Generation != key.generation || prep.Owner.Evidence() != s.owner {
-		return errUpdateReserveInvalid
-	}
-	r := updateReserveSession{store: s, parent: parent, path: s.cell.path(rel, "reserve")}
+	return s.withUpdateOperation(ctx, key, func(parent *os.File, _ updatePreparation) error {
+		return s.useUpdateReserve(ctx, key, parent, use)
+	})
+}
+
+func (s updateStore) useUpdateReserve(ctx context.Context, key updateTxnKey, parent *os.File, use func(*updateReserveSession, updateReserveState) error) error {
+	r := updateReserveSession{store: s, parent: parent, path: s.cell.path("journal", "updates", key.operation, "reserve")}
+	var err error
 	r.block, err = updateReserveVolume(parent)
 	if err != nil {
 		return err
@@ -133,8 +120,13 @@ func (r *updateReserveSession) reserveEffect(ctx context.Context, stage string, 
 		r.err = errUpdateStoreScope
 	case !r.reserveNamed(r.parent, filepath.Dir(r.path)) || r.dir != nil && !r.reserveNamed(r.dir, r.path):
 		r.err = errUpdateReserveInvalid
-	case fn() != nil:
-		r.err = errUpdateReserveEffect
+	default:
+		if r.guard != nil {
+			r.err = r.guard()
+		}
+		if r.err == nil && fn() != nil {
+			r.err = errUpdateReserveEffect
+		}
 	}
 }
 
@@ -271,13 +263,16 @@ func (r *updateReserveSession) allocateReserveFile(name string, size uint64, eff
 }
 
 // returned is cumulative from the original working reservation.
-func (s updateStore) shrinkUpdateReserve(ctx context.Context, key updateTxnKey, returned uint64) error {
+func (s updateStore) shrinkUpdateReserve(ctx context.Context, key updateTxnKey, returned uint64, guard ...func() error) error {
 	return s.withUpdateReserve(ctx, key, func(r *updateReserveSession, seen updateReserveState) error {
 		total := seen.record.WorkingBytes
 		size, present := seen.files[updateReserveNames[4]]
 		want := total - returned
 		if !present || returned > total || returned%r.block != 0 || want > size {
 			return errUpdateReserveInvalid
+		}
+		if len(guard) != 0 {
+			r.guard = guard[0]
 		}
 		return r.syncReserveWorking(ctx, size, want)
 	})
@@ -292,10 +287,18 @@ func (r *updateReserveSession) syncReserveWorking(ctx context.Context, size, wan
 	if err != nil || !privateUpdateLockFile(info) || info.Size() < 0 || uint64(info.Size()) < want {
 		return errUpdateReserveInvalid
 	}
-	if want != size {
-		r.reserveEffect(ctx, "truncate", func() error { return f.Truncate(int64(want)) })
+	namedEffect := func(fn func() error) func() error {
+		return func() error {
+			if !updateCopyNamed(r.dir, updateReserveNames[4], f, false) {
+				return errUpdateReserveInvalid
+			}
+			return fn()
+		}
 	}
-	r.reserveEffect(ctx, "file-sync", f.Sync)
+	if want != size {
+		r.reserveEffect(ctx, "truncate", namedEffect(func() error { return f.Truncate(int64(want)) }))
+	}
+	r.reserveEffect(ctx, "file-sync", namedEffect(f.Sync))
 	if r.err == nil {
 		r.err = updateReserveExtent(f, want)
 	}

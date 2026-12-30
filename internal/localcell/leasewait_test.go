@@ -192,8 +192,9 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).updateStageWriteView", "(updateStore).removeUpdateStageRecord", "(updateStore).consumeUpdateStageClaim", "(updateStore).advanceUpdateStageRecords",
 	"(updateStageInstallationHold).RevalidateInstallation",
 	"(updateStore).readUpdateReapInventory", "(updateStore).readUpdateReapFolder", "(updateStore).reapUpdatePreparations", "(updateStore).removeUpdateReapMember", "(updateStore).removeUpdateCounterPending", "(updateStore).syncUpdateReapDirectory",
-	"(updateStore).withUpdateReserve", "(updateStore).createUpdateReserve", "(updateStore).readUpdateReserve", "(updateStore).shrinkUpdateReserve", "(updateStore).releaseUpdateReserve", "(updateStore).disposeUpdateReserve",
+	"(updateStore).withUpdateOperation", "(updateStore).withUpdateReserve", "(updateStore).useUpdateReserve", "(updateStore).createUpdateReserve", "(updateStore).readUpdateReserve", "(updateStore).shrinkUpdateReserve", "(updateStore).releaseUpdateReserve", "(updateStore).disposeUpdateReserve",
 	"(updateStore).clearUpdateReserve", "(*updateReserveSession).observeReserve", "(*updateReserveSession).reserveEffect", "(*updateReserveSession).removeReserveFile", "(*updateReserveSession).syncReserveWorking",
+	"planUpdateCopy", "(updateStore).withUpdateCopy", "(updateStore).copyUpdateCold", "(updateStore).readUpdateCopy", "(updateStore).removeUpdateCopy", "(*updateCopySession).admitCopyEffects",
 	"(*Cell).checkUpdateDerived", "(*Cell).readUpdateDerivedIntent", "(updateStore).writeUpdateDerived", "(updateStore).advanceUpdateTerminal",
 	"observeUpdatePermit", "readUpdatePermit", "readUpdatePermits", "(updateStore).beginUpdatePermit", "(updateStore).checkUpdatePermitScope", "(updateStore).writeUpdatePermit", "updateProcessHolds", "runUpdateProcessHelper",
 	"(updateStore).proveUpdateExit", "(updateStore).proveUpdateExitWith", "(updateStore).observeUpdateExitAttempt", "(updateStore).stopUpdateExitProcess", "(*processSurvey).runUpdatePass",
@@ -343,6 +344,19 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_launchd.go:(*launchdAgentAdapter).Apply":             "cleanupPartial maintenanceFenceAllows ownedPlist ownedPlist serviceAdapterAdmission",
 	"service_launchd.go:(*launchdAgentAdapter).Remove":            "exitServiceHostForRemoval maintenanceFenceAllows ownedPlist serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
 	"service_launchd.go:(*launchdAgentAdapter).ownedPlist":        "openPlainReader",
+
+	"update_cold_linux.go:(updateColdObservation).syncUpdateColdWith": "planUpdateCopy proveUpdateBarrier recheckUpdateCold syncUpdateColdPG",
+	"update_copy_linux.go:planUpdateCopy":                             "openUpdateColdReader readManifestBy walkUpdateColdPG",
+	"update_copy_linux.go:(updateStore).withUpdateCopy":               "withUpdateOperation",
+	"update_copy_linux.go:(updateStore).copyUpdateCold":               "admitCopyEffects readUpdateReserve withUpdateCopy",
+	"update_copy_linux.go:(updateStore).readUpdateCopy":               "withUpdateCopy",
+	"update_copy_linux.go:(updateStore).removeUpdateCopy":             "admitCopyEffects withUpdateCopy",
+	"update_copy_linux.go:(*updateCopySession).admitCopyEffects":      "readUpdateLog",
+	"update_copy_linux.go:(*updateCopySession).checkCopyHolds":        "checkUpdateColdHolds checkUpdateStore readUpdateColdRecord",
+	"update_copy_linux.go:(*updateCopySession).giveBack":              "shrinkUpdateReserve",
+	"update_copy_linux.go:(*updateCopySession).verifySource":          "checkUpdateColdAfterCopy",
+	"update_reserve_linux.go:(updateStore).withUpdateReserve":         "useUpdateReserve withUpdateOperation",
+	"update_store.go:(updateStore).withUpdateOperation":               "checkUpdateStore",
 
 	"update_barrier.go:(*Cell).readUpdateBarrierBoot":               "openRegularBy",
 	"update_barrier.go:(updateColdObservation).proveUpdateBarrier":  "checkUpdateColdHolds readUpdateBarrierBoot",
@@ -522,6 +536,7 @@ var leaseWaitDetachedTexts = map[string][]string{"files.go": {"type leaseWaitDet
 // its own context into each step's, once, by these texts and these helpers.
 var leaseWaitCarried = []string{"lifecycle.go:(*Cell).Start", "reinstall.go:(*Cell).reinstallLocked"}
 var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\t\tstepCtx = withBindOperation(stepCtx, ctx)\n", "reinstall.go": "defer cancel()\n\t\t\tstepCtx = withBindOperation(stepCtx, ctx)\n",
+	"update_copy_linux.go": "c := updateCopySession{ctx: ctx,",
 	"service_boot.go": "type bindOperationKey struct{}\n\n// Nothing nests: a step loop run inside another's step would carry its own\n" +
 		"// operation, the outer step's context, over the outer one, so its bindings\n// would end at the outer step's deadline (LC-LEASE-2E7, n3).\n" +
 		"func withBindOperation(step, operation context.Context) context.Context {\n\treturn context.WithValue(step, bindOperationKey{}, operation)\n}\n\n" +
@@ -558,6 +573,7 @@ var leaseWaitValueUses = map[string]int{
 	"update_store.go:readUpdateStoreFile":             1,
 	"update_cold_linux.go:readUpdateColdRecord":       1,
 	"update_barrier.go:(*Cell).readUpdateBarrierBoot": 1,
+	"update_copy_linux.go:planUpdateCopy":             1,
 	// The census asks for the holds between its passes.
 	"update_barrier.go:(updateColdObservation).proveUpdateBarrier": 1,
 	"service_foreground.go:(*heldServiceLease).admit":              1,
@@ -705,6 +721,12 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						own = leaseWaitUpdateCallbackContext(info, self, holder, call, "retryServiceContention", 2)
 					case "update_owner.go:(*Cell).loadUpdateStableOwner/openUpdateOwnerRecord":
 						own = own || leaseWaitUpdateCallbackContext(info, self, holder, call, "readManifestBy", 3)
+					case "update_copy_linux.go:(*updateCopySession).checkCopyHolds/checkUpdateStore",
+						"update_copy_linux.go:(*updateCopySession).checkCopyHolds/checkUpdateColdHolds",
+						"update_copy_linux.go:(*updateCopySession).checkCopyHolds/readUpdateColdRecord",
+						"update_copy_linux.go:(*updateCopySession).giveBack/shrinkUpdateReserve",
+						"update_copy_linux.go:(*updateCopySession).verifySource/checkUpdateColdAfterCopy":
+						own = leaseWaitBoundContext(info, holder, call, "ctx := c.ctx")
 					case "service_supervisor.go:(*Cell).Run/acquireServiceLeaseWithBoot", "lifecycle.go:(*Cell).Start/account":
 						// Run's exact closure and its dispatch with Run's own ctx are also pinned in maintenanceHostSupervisorPins;
 						// Start's account step passes the step's own context, its innermost literal's.
@@ -1454,7 +1476,9 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_retry_callback_detached", "update_hold_linux.go", "hold, err = c.holdUpdate(ctx)", "hold, err = c.holdUpdate(context.Background())", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"update_reap_recheck_detached", "update_reap.go", "now, err := s.readUpdateReapInventory(ctx)\n\tif err != nil || !view.sameUpdateReapInventory(now) {",
 			"now, err := s.readUpdateReapInventory(context.Background())\n\tif err != nil || !view.sameUpdateReapInventory(now) {", "lease_wait_live:update_reap.go:(updateStore).removeUpdateReapMember"},
-		{"update_reserve_scope_detached", "update_reserve_linux.go", "!s.checkUpdateStore(ctx)", "!s.checkUpdateStore(context.Background())", "lease_wait_placeholder:update_reserve_linux.go:(updateStore).withUpdateReserve"},
+		{"update_operation_scope_detached", "update_store.go", "key.installation != s.scope.InstallationID || !s.checkUpdateStore(ctx)", "key.installation != s.scope.InstallationID || !s.checkUpdateStore(context.Background())", "lease_wait_placeholder:update_store.go:(updateStore).withUpdateOperation"},
+		{"update_copy_session_detached", "update_copy_linux.go", "c := updateCopySession{ctx: ctx,", "c := updateCopySession{ctx: context.Background(),", "lease_wait_carry"},
+		{"update_copy_fence_detached", "update_copy_linux.go", "return readUpdateColdRecord(ctx, name, dst)", "return readUpdateColdRecord(context.Background(), name, dst)", "lease_wait_placeholder:update_copy_linux.go:(*updateCopySession).checkCopyHolds"},
 		{"endpoint_cleanup_attached", "service_control.go", "c.removeServiceControlEndpoint(context.WithoutCancel(ctx))", "c.removeServiceControlEndpoint(ctx)", "lease_wait_live:service_control.go:(*Cell).serveServiceControlForPlatform"},
 		{"wait_any_error", "files_other.go", "!errors.Is(err, syscall.EWOULDBLOCK)", "false", "lease_wait_body"},
 		{"wait_no_lstat", "files_other.go", "info, statErr := lstat(path); statErr != nil || !info.Mode().IsRegular() || ", "", "lease_wait_body"},

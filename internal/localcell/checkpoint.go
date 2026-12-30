@@ -536,22 +536,48 @@ func (c *Cell) checkpointCold(ctx context.Context) error {
 // planCheckpoint lists the copy set: PGDATA in lexical walk order (directories
 // and regular files, pg_tblspc empty), the manifest and the layout's custody.
 func (c *Cell) planCheckpoint(m *Manifest) (*checkpointPlan, error) {
-	plan := &checkpointPlan{manifest: m}
-	err := filepath.WalkDir(c.path("pg"), func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	plan, err := c.planCheckpointWith(m, func(add func(string, bool, bool, int64) error) error {
+		return filepath.WalkDir(c.path("pg"), func(name string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(c.path("pg"), name)
+			info, infoErr := entry.Info()
+			if err != nil || infoErr != nil {
+				return errCheckpointSource
+			}
+			return add(path.Join("pg", filepath.ToSlash(rel)), entry.IsDir(), entry.Type().IsRegular(), info.Size())
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	_, err = os.Lstat(c.recoveryDir())
+	plan.createRecovery = errors.Is(err, fs.ErrNotExist)
+	if runtime.GOOS == "windows" {
+		sample := filepath.Join(c.recoveryDir(), "ckpt_"+strings.Repeat("a", 16))
+		fits := checkpointPathFits(sample, true)
+		for _, entry := range plan.entries {
+			fits = fits && checkpointPathFits(filepath.Join(sample, filepath.FromSlash(entry.path)), entry.directory)
 		}
-		rel, err := filepath.Rel(c.path("pg"), name)
-		item := checkpointEntry{path: path.Join("pg", filepath.ToSlash(rel)), directory: entry.IsDir()}
-		info, infoErr := entry.Info()
-		if err != nil || infoErr != nil || strings.HasPrefix(item.path, "pg/pg_tblspc/") || (!item.directory && !entry.Type().IsRegular()) ||
-			!checkpointNameSupported(item.path) {
+		if !fits {
+			return nil, errCheckpointSource
+		}
+	}
+	return plan, nil
+}
+
+func (c *Cell) planCheckpointWith(m *Manifest, walk func(func(string, bool, bool, int64) error) error) (*checkpointPlan, error) {
+	plan := &checkpointPlan{manifest: m}
+	err := walk(func(name string, directory, regular bool, size int64) error {
+		if strings.HasPrefix(name, "pg/pg_tblspc/") || (!directory && !regular) || !checkpointNameSupported(name) {
 			return errCheckpointSource
 		}
-		if !item.directory {
-			item.size = info.Size()
+		entry := checkpointEntry{path: name, directory: directory}
+		if !directory {
+			entry.size = size
 		}
-		plan.entries = append(plan.entries, item)
+		plan.entries = append(plan.entries, entry)
 		return nil
 	})
 	info, statErr := os.Lstat(c.path("manifest.json"))
@@ -574,18 +600,6 @@ func (c *Cell) planCheckpoint(m *Manifest) (*checkpointPlan, error) {
 			return nil, errCheckpointSource
 		}
 		plan.entries = append(plan.entries, checkpointEntry{path: filepath.ToSlash(rel), size: info.Size(), custody: true, purpose: purpose})
-	}
-	_, err = os.Lstat(c.recoveryDir())
-	plan.createRecovery = errors.Is(err, fs.ErrNotExist)
-	if runtime.GOOS == "windows" {
-		sample := filepath.Join(c.recoveryDir(), "ckpt_"+strings.Repeat("a", 16))
-		fits := checkpointPathFits(sample, true)
-		for _, entry := range plan.entries {
-			fits = fits && checkpointPathFits(filepath.Join(sample, filepath.FromSlash(entry.path)), entry.directory)
-		}
-		if !fits {
-			return nil, errCheckpointSource
-		}
 	}
 	return plan, nil
 }

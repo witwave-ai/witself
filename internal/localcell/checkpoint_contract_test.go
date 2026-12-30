@@ -1636,9 +1636,25 @@ func checkpointSourceContract(sources map[string]string) []string {
 		// The measure of an update asks the checkpoint's own rule about names. The
 		// reserve of an update shares the drill's allocation and its proof, not its ownership.
 		"update_capacity.go:walkUpdateCapacityTree:checkpointNameSupported": 1,
-		"update_reserve_linux.go:withUpdateReserve:updateReserveVolume":     1, "update_reserve_linux.go:reserveNamed:drillReserveSame": 1,
+		"update_reserve_linux.go:useUpdateReserve:updateReserveVolume":      1, "update_reserve_linux.go:reserveNamed:drillReserveSame": 1,
 		"update_reserve_linux.go:reserveFileBytes:updateReserveAllocation": 1, "update_reserve_linux.go:allocateReserveFile:drillPlatformAllocate": 1,
 		"update_reserve_linux.go:syncReserveWorking:updateReserveExtent": 1,
+
+		// The private copy shares the plan and inventory format.
+		"update_copy_linux.go:planUpdateCopy:planCheckpointWith":            1,
+		"update_copy_linux.go:planUpdateCopy:checkpointVerifyPath":          1,
+		"update_copy_linux.go::checkpointEntry":                             1,
+		"update_copy_linux.go:copyUpdateFile:checkpointEntry":               1,
+		"update_copy_linux.go:bottomUp:checkpointEntry":                     2,
+		"update_copy_linux.go::checkpointInventory":                         2,
+		"update_copy_linux.go:withUpdateCopy:checkpointInventory":           1,
+		"update_copy_linux.go:withUpdateCopy:checkpointInventoryEntry":      2,
+		"update_copy_linux.go:observe:checkpointInventoryEntry":             2,
+		"update_copy_linux.go:scan:checkpointInventoryEntry":                1,
+		"update_copy_linux.go:sizeUpdateCopyEntry:checkpointInventoryEntry": 1,
+		"update_copy_linux.go:observe:checkpointInventoryName":              3,
+		"update_copy_linux.go:publishInventory:checkpointInventoryName":     1,
+		"update_copy_linux.go:removeUpdateCopy:checkpointInventoryName":     1,
 	}
 	documentReads := map[string]int{}
 	wantedReads := map[string]int{"witness_read:checkpoint.go:checkpointComplete": 1,
@@ -1648,6 +1664,9 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"checkpointWitnessName:checkpoint.go:witnessCheckpoint": 1, "checkpointWitnessName:checkpoint_root_windows.go:discardOwnCheckpoint": 1, "checkpointWitnessName:checkpoint_tree_unix.go:discard": 1,
 		"checkpointWitnessName:checkpoint_root_windows.go:unsealCheckpointHeld": 1, "checkpointWitnessName:checkpoint_tree_unix.go:unseal": 1, "checkpointWitnessName:checkpoint.go:checkpointComplete": 1, "checkpointWitnessName:checkpoint_tree_unix.go:witness": 2,
 		"checkpointInventoryName:checkpoint.go:inventoryCheckpoint":                1,
+		"checkpointInventoryName:update_copy_linux.go:observe":                     3,
+		"checkpointInventoryName:update_copy_linux.go:publishInventory":            1,
+		"checkpointInventoryName:update_copy_linux.go:removeUpdateCopy":            1,
 		"checkpointWitnessName:checkpoint_verify.go:verifyCheckpointDocumentsFrom": 1, "checkpointInventoryName:checkpoint_verify.go:verifyCheckpointDocumentsFrom": 1,
 		"checkpointWitnessName:drill_copy_admission.go:drillCopyCheckTree": 1, "checkpointInventoryName:drill_copy_admission.go:drillCopyCheckTree": 1,
 		"checkpointWitnessName:checkpoint_verify.go:checkpointVerifyPath": 1, "checkpointInventoryName:checkpoint_verify.go:checkpointVerifyPath": 1,
@@ -2344,6 +2363,7 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"drill_reserve_system", "drill_reserve_linux.go", reserveTail, "func drillReserveProbe(f *os.File) { _ = unix.Ftruncate(int(f.Fd()), 0) }\n\n" + reserveTail, "system_call:drill_reserve_linux.go:unix.Ftruncate"},
 		{"update_reserve_extra", "update_reserve_linux.go", "func (r *updateReserveSession) removeReserveFile(", "var _ = updateReserveExtent\n\nfunc (r *updateReserveSession) removeReserveFile(", "drill_reserve_reference:update_reserve_linux.go:updateReserveExtent"},
 		{"update_reserve_second", "update_reserve_linux.go", "if !r.reserveNamed(r.dir, r.path) {", "_, _ = updateReserveVolume(parent)\n\tif !r.reserveNamed(r.dir, r.path) {", "reference:update_reserve_linux.go:updateReserveVolume"},
+		{"update_copy_extra_planner", "update_copy_linux.go", "plan, err := c.planCheckpointWith(m,", "_ = c.planCheckpointWith\n\tplan, err := c.planCheckpointWith(m,", "reference:update_copy_linux.go:planCheckpointWith"},
 		{"drill_reserve_caller", "lifecycle.go", "func (c *Cell) begin(", "func (c *Cell) drillReserveCaller() { _ = drillPlatformAllocate(nil, 0, 0) }\n\nfunc (c *Cell) begin(", "reference:lifecycle.go:drillPlatformAllocate"},
 		{"drill_reserve_openroot", "drill_reserve_linux.go", reserveTail, "func (c *Cell) drillReserveProbe() { _, _ = os.OpenRoot(c.recoveryDir() + drillRootHere) }\n\n" + reserveTail, "forbidden_call:drill_reserve_linux.go:os.OpenRoot"},
 		{"drill_reserve_windows_system", "drill_reserve_windows.go", reserveTail, "func drillReserveProbe() { _ = windows.CloseHandle(0) }\n\n" + reserveTail, "system_call:drill_reserve_windows.go:windows.CloseHandle"},

@@ -127,10 +127,11 @@ observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdate
 (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory
 (updateStore).canInitializeUpdateJournalNames (*Cell).matchesUpdatePreparation decodeUpdateLocalRecord
 (updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
-(updateStore).withUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
+(updateStore).withUpdateOperation (updateStore).withUpdateReserve (updateStore).useUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
 (*updateReserveSession).allocateReserveFile (*updateReserveSession).removeReserveFile (*updateReserveSession).reserveFileBytes (*updateReserveSession).syncReserveWorking
 openUpdateCapacityEntry publishUpdateReserveRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
+(updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).removeUpdateCopy (updateStore).withUpdateCopy (*updateCopySession).admitCopyEffects
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -809,6 +810,25 @@ update_cold_linux.go
 	openUpdateColdReader os.OpenFile
 	readUpdateColdRecord decodeUpdateLocalRecord openRegularBy
 	walkUpdateColdPG golang.org/x/sys/unix.Openat2 os.NewFile
+update_copy_linux.go
+	import bytes cmp context crypto/sha256 encoding/hex encoding/json errors golang.org/x/sys/unix io math os path slices strings syscall
+	(*updateCopySession).admitCopyEffects (*Cell).readUpdateLog
+	(*updateCopySession).checkCopyHolds (updateColdSource).checkUpdateColdHolds (updateStore).checkUpdateStore
+	(*updateCopySession).copyUpdateFile (*os.File).Write openUpdateCapacityEntry
+	(*updateCopySession).createCopyFile golang.org/x/sys/unix.Openat os.NewFile
+	(*updateCopySession).giveBack (updateStore).shrinkUpdateReserve
+	(*updateCopySession).makeDirectory golang.org/x/sys/unix.Mkdirat
+	(*updateCopySession).observe openUpdateCapacityEntry
+	(*updateCopySession).openDirectory openUpdateCapacityEntry
+	(*updateCopySession).publishInventory golang.org/x/sys/unix.Renameat2
+	(*updateCopySession).removeMember golang.org/x/sys/unix.Unlinkat
+	(*updateCopySession).writeUpdateCopyChunk (*os.File).Write golang.org/x/sys/unix.Fallocate
+	(updateStore).copyUpdateCold (*updateCopySession).admitCopyEffects (updateStore).readUpdateReserve (updateStore).withUpdateCopy
+	(updateStore).readUpdateCopy (updateStore).withUpdateCopy
+	(updateStore).removeUpdateCopy (*updateCopySession).admitCopyEffects (updateStore).withUpdateCopy
+	(updateStore).withUpdateCopy (updateStore).withUpdateOperation
+	planUpdateCopy readManifestBy
+	updateCopyStat openUpdateCapacityEntry
 update_exit_linux.go
 	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices time
 	(updateStore).proveUpdateExit golang.org/x/sys/unix.PidfdSendSignal
@@ -906,7 +926,8 @@ update_reserve_linux.go
 	(updateStore).readUpdateReserve (updateStore).withUpdateReserve
 	(updateStore).releaseUpdateReserve (updateStore).clearUpdateReserve
 	(updateStore).shrinkUpdateReserve (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve
-	(updateStore).withUpdateReserve (*updateReserveSession).observeReserve (updateStore).checkUpdateStore openUpdateCapacityEntry x2 privateDir x2 readUpdateStoreBytes
+	(updateStore).withUpdateReserve (updateStore).useUpdateReserve (updateStore).withUpdateOperation
+	(updateStore).useUpdateReserve (*updateReserveSession).observeReserve openUpdateCapacityEntry
 update_selector.go
 	import github.com/witwave-ai/witself/internal/localcell/update math
 	updateTxnSelectObserved github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
@@ -918,6 +939,7 @@ update_store.go
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord os.Mkdir privateDir readUpdateStoreBytes syncDirectory
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
+	(updateStore).withUpdateOperation (updateStore).checkUpdateStore openUpdateCapacityEntry x3 privateDir x2
 	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicRecord
 	newUpdateStore (*Cell).readUpdateStableOwner
 	publishUpdateReserveRecord (*os.File).Write createPrivateTemp golang.org/x/sys/unix.Renameat2

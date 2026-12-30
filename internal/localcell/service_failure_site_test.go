@@ -632,6 +632,9 @@ func TestServiceFailureSiteProducerInventory(t *testing.T) {
 		"../tools/localcellharness/service.go": {
 			"runServiceCommandForGOOS": "Control New New PrepareService RepairService Run ServiceDescriptor ServiceDescriptor SetServiceDesiredState Stop",
 		},
+		"update_copy_linux.go": {
+			"planUpdateCopy": "readManifestBy",
+		},
 	}
 	for path, expected := range want {
 		source, err := os.ReadFile(path)
