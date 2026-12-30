@@ -53,7 +53,7 @@ func (f *disposalFixture) renew(t *testing.T) {
 func (f disposalFixture) gone(t *testing.T) *updateAllGone {
 	t.Helper()
 	survey := &processSurvey{proc: newCensusFake(), root: filepath.Dir(f.copyDir), uid: censusFakeUser, self: censusFakeSelf}
-	result := f.store.proveUpdateExitWith(t.Context(), f.scope, updateExitAbort, survey, unix.PidfdSendSignal, f.store.cell.cfg.Timeout)
+	result := f.store.proveUpdateExitWith(t.Context(), f.scope, updateExitAbort, nil, nil, survey, unix.PidfdSendSignal, f.store.cell.cfg.Timeout, true)
 	if result.allGone == nil {
 		t.Fatal("fixture has no departure proof")
 	}
