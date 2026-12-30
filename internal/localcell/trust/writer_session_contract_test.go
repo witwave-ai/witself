@@ -112,8 +112,14 @@ func updateObservationEffect(entry, name string) string {
 		return "save"
 	case "publishRecord":
 		return "publication primitive"
-	case "publishUpdateRecord":
+	case "publishUpdateRecord", "publishUpdateRecordWith":
 		return "publication"
+	case "PublishActivationIntent", "publishActivationIntent":
+		return "activation intent"
+	case "PublishActivationCommit", "publishActivationCommit":
+		return "activation commit"
+	case "switchActivation":
+		return "activation switch"
 	case "settleUpdateRecord":
 		return "settle"
 	case "withUpdatePublication":
@@ -212,6 +218,9 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "session", "update_read.go", trustRead, "func() { _ = openWriterSessionView }()\n\t" + trustRead, ""},
 		{"observe", "publication primitive", "update_read.go", trustRead, "_ = (*managedRecordTarget).publishRecord\n\t" + trustRead, ""},
 		{"observe", "publication", "update_read.go", trustRead, "_ = (*updateSession).publishUpdateRecord\n\t" + trustRead, ""},
+		{"observe", "publication", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).publishUpdateRecordWith", ""},
+		{"observe", "activation intent", "update_read.go", trustRead, "_ = (*updateSession).publishActivationIntent\n\t" + trustRead, ""},
+		{"observe", "activation switch", "update_read.go", trustRead, "_ = (*updateSession).switchActivation\n\t" + trustRead, ""},
 		{"observe", "settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
 		{"observe", "publication session", "update_read.go", trustRead, "_ = (*updateSession).withUpdatePublication\n\t" + trustRead, ""},
 		{"observe", "publication holds", "update_read.go", trustRead, "_ = (*updateSession).checkPublicationEffect\n\t" + trustRead, ""},
@@ -225,6 +234,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"WithUpdateHost", "session", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = openWriterSessionView }\n"},
 		{"WithUpdateHost", "start decision", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = readHostStartRecords }\n"},
 		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishUpdateRecord() }) { s.publishUpdateRecord() }\n"},
+		{"WithUpdateHost", "activation commit", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ PublishActivationCommit() }) { _ = s.PublishActivationCommit }\n"},
 		{"WithUpdateHost", "budget computation", "update_host_linux.go", "view, err := openInstallationView(", "_ = MeasureUpdateTrust\n\tview, err := openInstallationView(", ""},
 		{"WithUpdateHost", "entry projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectEntry() }) { _ = s.ProjectEntry }\n"},
 		{"WithUpdateHost", "binding projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectBinding() }) { _ = s.ProjectBinding }\n"},
@@ -271,13 +281,15 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 		case *ast.TypeSpec:
 			if shape, ok := node.Type.(*ast.StructType); ok && node.Name.Name == "UpdateSession" {
 				for _, field := range shape.Fields.List {
-					if _, ok := field.Type.(*ast.FuncType); ok && len(field.Names) == 1 {
-						fields = append(fields, field.Names[0].Name)
-					} else if len(field.Names) == 1 {
-						fields = append(fields, field.Names[0].Name+" "+types.ExprString(field.Type))
-					} else {
+					if len(field.Names) != 1 {
 						fields = append(fields, "unexpected field")
+						continue
 					}
+					name := field.Names[0].Name
+					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" {
+						name += " " + types.ExprString(field.Type)
+					}
+					fields = append(fields, name)
 				}
 			}
 		case *ast.CompositeLit:
@@ -302,8 +314,11 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	raw, err := os.ReadFile(name)
 	requireInstallationPublishFixture(t, err)
 	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	wantFields := []string{"HostSession UpdateHostSession", "Observe", "Revalidate", "ProjectEntry", "ProjectBinding"}
-	wantWiring := []string{"HostSession=s", "Observe=s.observe", "Revalidate=s.revalidate", "ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding"}
+	const switchSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult"
+	wantFields := []string{"HostSession UpdateHostSession", "Observe", "Revalidate", "ProjectEntry", "ProjectBinding",
+		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature}
+	wantWiring := []string{"HostSession=s", "Observe=s.observe", "Revalidate=s.revalidate", "ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
+		"PublishActivationIntent=s.publishActivationIntent", "PublishActivationCommit=s.publishActivationCommit"}
 	fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, source))
 	if !slices.Equal(fields, wantFields) || !slices.Equal(wiring, wantWiring) {
 		t.Fatalf("callback capabilities fields=%q wiring=%q", fields, wiring)
@@ -312,10 +327,14 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		name, before, after string
 	}{
 		{"second_capability", "type UpdateSession struct {", "type UpdateSession struct {\n\tSave func() error"},
-		{"untyped_host_session", "HostSession    UpdateHostSession", "HostSession    any"},
+		{"untyped_host_session", "UpdateHostSession\n", "any\n"},
 		{"unreviewed_observer", "s.observe,", "s.uncheckedObservation,"},
 		{"entry_wired_to_binding", "s.projectEntry", "s.projectBinding"},
 		{"binding_wired_to_entry", "s.projectBinding", "s.projectEntry"},
+		{"intent_wired_to_commit", "s.publishActivationIntent", "s.publishActivationCommit"},
+		{"commit_wired_to_intent", "s.publishActivationCommit", "s.publishActivationIntent"},
+		{"caller_supplies_receipt", "PublishActivationCommit " + switchSignature,
+			"PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, ActivationReceipt, func() error) UpdateSwitchResult"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			mutant := strings.Replace(source, row.before, row.after, 1)

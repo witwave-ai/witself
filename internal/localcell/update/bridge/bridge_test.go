@@ -253,6 +253,21 @@ func TestBridgeHandoffBuiltSwitchImages(t *testing.T) {
 	}
 }
 
+func TestBridgeHandoffReceiptIdentity(t *testing.T) {
+	plan, journal, evidence := bridgeFixture(HandoffCommitted, false)
+	result, reason := Handoff(plan, journal, evidence)
+	if reason != "" {
+		t.Fatalf("commit fixture refused: %q", reason)
+	}
+	current, previous, _, _, _, _ := result.Projection()
+	if want := trust.HandoffReceiptIdentity(evidence.Receipt); want == "" || current.Target.Receipt != want {
+		t.Fatal("committed target does not carry the shared receipt identity")
+	}
+	if previous.Target.Receipt != "" {
+		t.Fatal("activating target has a receipt identity")
+	}
+}
+
 type bridgeMutation func(*HandoffPlan, *trust.HandoffJournal, *HandoffEvidence)
 
 func bridgeChangeRow(name string, mutate func(*trust.HandoffRecord)) bridgeMutation {

@@ -481,7 +481,8 @@ func TestManagedPublicationHoldLoss(t *testing.T) {
 			Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Check: UpdatePublicationOld, Reopened: true,
 		}},
 		{"directory-sync", "", managedDirectoryOpened, false, false, UpdatePublicationStages{
-			Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, Check: UpdatePublicationNew,
+			Attempted: true, FullWrite: true, FileSynced: true, Closed: true, RenameTried: true, Renamed: true,
+			ParentOpened: true, Check: UpdatePublicationNew,
 		}},
 		{"cleanup", managedTestNext, managedSourceSynced, false, true, UpdatePublicationStages{
 			Attempted: true, FullWrite: true, FileSynced: true, Check: UpdatePublicationOld, Reopened: true,

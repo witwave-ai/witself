@@ -44,7 +44,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/extract.go":                   {2, 0},  // The inventory file open, shared by every system: each name is observed in the confined root before and after the handle.
 	"trust/installation_hold_linux.go":   {1, 0},  // Confirms the marker opened for flock is the named private inode.
 	"trust/installation_unix.go":         {2, 0},  // Linux and Darwin compare the held root and its held parent with their current names.
-	"trust/managed_publication_unix.go":  {13, 0}, // Unix-only. The update readbacks compare the current name with the pinned replacement inode.
+	"trust/managed_publication_unix.go":  {14, 0}, // Unix-only. The switches bind the old inode after the final sample and the readbacks bind the replacement inode.
 	"trust/path_windows.go":              {2, 0},
 	"trust/private_record_unix.go":       {5, 0},
 	"trust/removal_unix.go":              {1, 0}, // Linux and Darwin compare the removal Root handle with the held installation directory.
@@ -665,6 +665,8 @@ func TestFileIdentitySourceContractRejectsMutations(t *testing.T) {
 		{"inventory_update_author_reopen_removed", "trust/managed_publication_unix.go", "err == nil && (named == nil || !os.SameFile(identity, named))", "err == nil && named == nil",
 			nil, true, false, false, false},
 		{"inventory_update_author_failure_reopen_removed", "trust/managed_publication_unix.go", "stages.Check == UpdatePublicationNew && !os.SameFile(identity, named)", "stages.Check == UpdatePublicationNew",
+			nil, true, false, false, false},
+		{"inventory_update_switch_prior_reopen_removed", "trust/managed_publication_unix.go", " || !os.SameFile(prior, named)", "",
 			nil, true, false, false, false},
 		{"inventory_update_closure_directory_removed", "update_log.go", "!os.SameFile(current.directory, after.directory) || ", "",
 			nil, true, false, false, false},

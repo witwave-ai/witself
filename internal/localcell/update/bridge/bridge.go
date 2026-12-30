@@ -4,7 +4,6 @@
 package bridge
 
 import (
-	"encoding/json"
 	"maps"
 	"math"
 	"slices"
@@ -178,13 +177,6 @@ func matchesBefore(read trust.HandoffJournal, expected string) bool {
 	return err == nil && actual == expected
 }
 
-func receiptIdentity(receipt *trust.ActivationReceipt) string {
-	if encoded, err := json.Marshal(receipt); receipt != nil && err == nil {
-		return update.Digest(encoded)
-	}
-	return ""
-}
-
 func handoffProjection(journal trust.HandoffJournal, evidence HandoffEvidence, other string) HandoffProjection {
 	if journal.Version == 0 {
 		return HandoffProjection{}
@@ -194,7 +186,7 @@ func handoffProjection(journal trust.HandoffJournal, evidence HandoffEvidence, o
 		if !exists {
 			return HandoffRow{}
 		}
-		row := HandoffRow{Generation: member.Generation, State: record.State, Receipt: receiptIdentity(record.Receipt),
+		row := HandoffRow{Generation: member.Generation, State: record.State, Receipt: trust.HandoffReceiptIdentity(record.Receipt),
 			Entry: update.EntryIdentity(member.Generation, record.StagingAnchor.Document, member.Path, member.Role, member.Size, member.Digest)}
 		if record.UpdateBinding != nil {
 			row.Binding = *record.UpdateBinding
@@ -242,7 +234,7 @@ func Handoff(plan HandoffPlan, observed trust.HandoffJournal, evidence HandoffEv
 		!trust.HandoffReceiptMatches(evidence.Root, source.Receipt, evidence.Source),
 		!committed && evidence.Receipt != nil, committed && (source.State != "superseded" ||
 			!trust.HandoffReceiptMatches(evidence.Root, target.Receipt, evidence.Target) ||
-			evidence.Receipt == nil || receiptIdentity(target.Receipt) != receiptIdentity(evidence.Receipt)):
+			evidence.Receipt == nil || trust.HandoffReceiptIdentity(target.Receipt) != trust.HandoffReceiptIdentity(evidence.Receipt)):
 		return HandoffBridge{}, RefusedPreservation
 	}
 	var before trust.HandoffJournal

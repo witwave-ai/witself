@@ -15,6 +15,8 @@ package trust
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
 )
@@ -151,4 +153,13 @@ func HandoffReceiptMatches(root string, receipt *ActivationReceipt, member Hando
 	return receipt != nil && receipt.Version == 1 && receipt.Generation == member.Generation && handoverReceipt(root, receipt) &&
 		receipt.Host == filepath.Join(root, "payload", receipt.Generation, member.Role, filepath.FromSlash(member.Path)) &&
 		receipt.Identity.Size >= 0 && uint64(receipt.Identity.Size) == member.Size && receipt.Identity.Digest == member.Digest
+}
+
+// HandoffReceiptIdentity returns the selection identity of a receipt.
+func HandoffReceiptIdentity(receipt *ActivationReceipt) string {
+	if encoded, err := json.Marshal(receipt); receipt != nil && err == nil {
+		digest := sha256.Sum256(encoded)
+		return hex.EncodeToString(digest[:])
+	}
+	return ""
 }

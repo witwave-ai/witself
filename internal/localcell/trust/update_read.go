@@ -31,6 +31,13 @@ type UpdateObservation struct {
 	Activating     string
 	handoffRecord  updateObservedRecord
 	trustRecord    updateObservedRecord
+	switchSeal     *updateObservationSeal
+}
+
+type updateObservationSeal struct {
+	issuer         *byte
+	fields         [32]byte
+	handoff, trust updateObservedRecord
 }
 
 type updateObservedRecord struct {

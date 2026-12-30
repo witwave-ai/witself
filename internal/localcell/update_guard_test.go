@@ -98,6 +98,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["settleUpdateRecord"] = true
 	helpers["withUpdatePublication"] = true
 	helpers["checkPublicationEffect"] = true
+	helpers["PublishActivationIntent"] = true
+	helpers["PublishActivationCommit"] = true
 	helpers["ValidOperationIdentifier"] = true
 	helpers["ValidSet"] = true
 	helpers["BindingCommitment"] = true
@@ -416,6 +418,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_census", `func shipped(s *processSurvey) { _ = s.runUpdatePass }`, "", true},
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
+		{"shipped_activation_intent", `func shipped(session any) { _ = session.PublishActivationIntent }`, "", true},
+		{"shipped_activation_commit", `func shipped(session any) { _ = session.PublishActivationCommit }`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
 		{"shipped_stage_claim_classifier", `var result = update.ClassifyStageClaim`, "", true},
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},

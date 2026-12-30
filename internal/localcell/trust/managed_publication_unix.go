@@ -266,6 +266,10 @@ type managedPublicationProbe struct {
 	checkHolds  func() error
 	holdErr     error
 	update      bool
+
+	beforeRename  func() error
+	rename        func(*os.Root, string, string) error
+	priorIdentity *[2]uint64
 }
 
 func (p managedPublicationProbe) reach(point managedPublicationPoint) error {
@@ -404,7 +408,7 @@ func (t *managedRecordTarget) afterFailure(change managedPublicationChange, stag
 		return managedPublishedWithError
 	}
 	observed := change.observe(current)
-	if probe.holdErr == nil && !stages.Renamed && identity != nil && observed == managedUnchanged &&
+	if probe.holdErr == nil && !stages.RenameTried && !stages.Renamed && identity != nil && observed == managedUnchanged &&
 		t.checkPending(identity) == nil && probe.revalidateHolds() == nil {
 		_ = t.dir.Remove(t.pending)
 	}
@@ -430,6 +434,12 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 	}
 	if exact && change.compare(current, nil) != UpdatePublicationOld {
 		return managedConflicting, ReasonStateInvalid
+	}
+	if probe.priorIdentity != nil {
+		info, err := unixPrivateRecordInfo(prior)
+		if err != nil || [2]uint64(info.identity[:2]) != *probe.priorIdentity {
+			return managedConflicting, ReasonStateInvalid
+		}
 	}
 	switch observed := change.observe(current); observed {
 	case managedPublished, managedSatisfied:
@@ -522,7 +532,26 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 	if err := probe.revalidateHolds(); err != nil {
 		return managedInconclusive, err
 	}
-	if t.dir.Rename(t.pending, t.name) != nil {
+	rename := probe.rename
+	if rename == nil {
+		rename = (*os.Root).Rename
+	}
+	if probe.beforeRename != nil {
+		if err := probe.beforeRename(); err != nil {
+			return managedInconclusive, err
+		}
+	}
+	if probe.priorIdentity != nil {
+		current, named, err := t.read()
+		if err != nil || named == nil || !os.SameFile(prior, named) || !bytes.Equal(current, change.previous) {
+			return managedInconclusive, ReasonStateIO
+		}
+		if err := probe.revalidateHolds(); err != nil {
+			return managedInconclusive, err
+		}
+	}
+	stages.RenameTried = exact
+	if rename(t.dir, t.pending, t.name) != nil {
 		return managedInconclusive, ReasonStateIO
 	}
 	stages.Renamed = true

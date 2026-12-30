@@ -668,3 +668,27 @@ func TestHandoffBridgeReceipt(t *testing.T) {
 		})
 	}
 }
+
+func TestHandoffReceiptIdentity(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		receipt := bridgeTestReceipt(bridgeTestFirst)
+		wire := `{"version":1,"generation":"stable-1-aaaaaaaaaaaaaaaa","host":"bin/host","args":["serve","--quiet"],` +
+			`"identity":{"device":7,"inode":13,"size":42,"digest":"` + bridgeTestDigest("9") + `"},"activated_at":"2026-12-01T02:03:04Z"}`
+		digest := sha256.Sum256([]byte(wire))
+		if HandoffReceiptIdentity(receipt) != hex.EncodeToString(digest[:]) {
+			t.Fatal("receipt identity changed from SHA-256 over legacy JSON")
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		if HandoffReceiptIdentity(nil) != "" {
+			t.Fatal("absent receipt has an identity")
+		}
+	})
+	t.Run("unencodable", func(t *testing.T) {
+		receipt := bridgeTestReceipt(bridgeTestFirst)
+		receipt.ActivatedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+		if HandoffReceiptIdentity(receipt) != "" {
+			t.Fatal("unencodable receipt has an identity")
+		}
+	})
+}

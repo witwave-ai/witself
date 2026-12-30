@@ -156,7 +156,7 @@ func TestUpdateRecordPublicationExact(t *testing.T) {
 						return nil
 					}
 					want := UpdatePublicationStages{
-						Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true,
+						Attempted: true, FullWrite: true, FileSynced: true, Closed: true, RenameTried: true, Renamed: true,
 						ParentOpened: true, ParentSynced: true, Reopened: true, Check: UpdatePublicationNew,
 					}
 					if evidence.FirstError != nil || !evidence.Holds || evidence.Stages != want {
@@ -256,10 +256,10 @@ func TestUpdateRecordPublicationCuts(t *testing.T) {
 		{"closed", managedClosed, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Reopened: true, Check: UpdatePublicationOld}},
 		{"before-rename", managedBeforeRename, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Reopened: true, Check: UpdatePublicationOld}},
 		{"rename-ready", managedRenameReady, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Reopened: true, Check: UpdatePublicationOld}},
-		{"renamed", managedRenamed, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, Check: UpdatePublicationNew}},
-		{"parent-opened", managedDirectoryOpened, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, Check: UpdatePublicationNew}},
-		{"parent-synced", managedDirectorySynced, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, ParentSynced: true, Check: UpdatePublicationNew}},
-		{"acknowledgement-lost", managedReopened, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, ParentSynced: true, Reopened: true, Check: UpdatePublicationNew}},
+		{"renamed", managedRenamed, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, RenameTried: true, Renamed: true, Check: UpdatePublicationNew}},
+		{"parent-opened", managedDirectoryOpened, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, RenameTried: true, Renamed: true, ParentOpened: true, Check: UpdatePublicationNew}},
+		{"parent-synced", managedDirectorySynced, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, RenameTried: true, Renamed: true, ParentOpened: true, ParentSynced: true, Check: UpdatePublicationNew}},
+		{"acknowledgement-lost", managedReopened, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, RenameTried: true, Renamed: true, ParentOpened: true, ParentSynced: true, Reopened: true, Check: UpdatePublicationNew}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newUpdatePublicationFixture(t, UpdatePublicationHandoff)

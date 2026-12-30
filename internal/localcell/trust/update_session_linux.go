@@ -35,9 +35,12 @@ type UpdateSession struct {
 	Revalidate     func(expected HandoffJournal) error
 	ProjectEntry   func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
 	ProjectBinding func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
+
+	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult
+	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult
 }
 
-// AdvanceTrust, Sweep, Materialize, Stage, BindActivation, Commit and FaultBound
+// AdvanceTrust, Sweep, Materialize, Stage and FaultBound
 // are reserved for later guarded steps.
 
 // WithUpdateSession admits one callback under the caller's existing marker
@@ -83,6 +86,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		HostSession: s,
 		Observe:     s.observe, Revalidate: s.revalidate,
 		ProjectEntry: s.projectEntry, ProjectBinding: s.projectBinding,
+		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
 	}, s)
 }
 
@@ -113,13 +117,22 @@ type updateSession struct {
 	failed          error
 	verification    MemoryState
 	projectionProbe func(string) error
+	switchProbe     managedPublicationProbe
+	switchBlocked   atomic.Bool
+	switchIssuer    byte
+	switchTried     [2]bool
+	intentAfter     *updateObservationSeal
 }
 
 var updatePublicationAttempt atomic.Uint64
 
 func (s *updateSession) publishUpdateRecord(record UpdatePublicationRecord, previous, next []byte, probe managedPublicationProbe) UpdatePublicationEvidence {
+	return s.publishUpdateRecordWith(s.use, record, previous, next, probe)
+}
+
+func (s *updateSession) publishUpdateRecordWith(use func(func() error) error, record UpdatePublicationRecord, previous, next []byte, probe managedPublicationProbe) UpdatePublicationEvidence {
 	probe.checkHolds = s.checkPublicationEffect
-	return s.withUpdatePublication(record, previous, next, true, func(target *managedRecordTarget, change managedPublicationChange, evidence *UpdatePublicationEvidence) error {
+	return s.withUpdatePublication(use, record, previous, next, true, func(target *managedRecordTarget, change managedPublicationChange, evidence *UpdatePublicationEvidence) error {
 		_, stages, err := target.publish(change, probe, true)
 		evidence.Stages = stages
 		return err
@@ -129,7 +142,7 @@ func (s *updateSession) publishUpdateRecord(record UpdatePublicationRecord, prev
 func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previous, next []byte, probe managedPublicationProbe) UpdatePublicationEvidence {
 	probe.update = true
 	probe.checkHolds = s.checkPublicationEffect
-	return s.withUpdatePublication(record, previous, next, false, settleManagedUpdateRecord(nil, updateSettlementProbe{managedPublicationProbe: probe}))
+	return s.withUpdatePublication(s.use, record, previous, next, false, settleManagedUpdateRecord(nil, updateSettlementProbe{managedPublicationProbe: probe}))
 }
 
 const managedSettlementBeforeFileSync = managedReopened + 1
@@ -222,7 +235,7 @@ func settleManagedUpdateRecord(observed *updateObservedRecord, probe updateSettl
 	}
 }
 
-func (s *updateSession) withUpdatePublication(record UpdatePublicationRecord, previous, next []byte, author bool, work func(*managedRecordTarget, managedPublicationChange, *UpdatePublicationEvidence) error) (evidence UpdatePublicationEvidence) {
+func (s *updateSession) withUpdatePublication(use func(func() error) error, record UpdatePublicationRecord, previous, next []byte, author bool, work func(*managedRecordTarget, managedPublicationChange, *UpdatePublicationEvidence) error) (evidence UpdatePublicationEvidence) {
 	evidence = UpdatePublicationEvidence{Record: record, PriorPresent: previous != nil}
 	if len(previous) > maxStateBytes || len(next) == 0 || len(next) > maxStateBytes || bytes.Equal(previous, next) {
 		evidence.FirstError = ReasonStateInvalid
@@ -237,7 +250,7 @@ func (s *updateSession) withUpdatePublication(record UpdatePublicationRecord, pr
 		evidence.FirstError = ReasonStateInvalid
 		return evidence
 	}
-	evidence.FirstError = s.use(func() (err error) {
+	evidence.FirstError = use(func() (err error) {
 		if author {
 			s.pair.MarkPublicationAttempted()
 			evidence.Attempt = updatePublicationAttempt.Add(1)
@@ -296,6 +309,9 @@ func openUpdateRecordTarget(view *installationView, record UpdatePublicationReco
 }
 
 func (s *updateSession) checkPublicationEffect() error {
+	if s.closed.Load() || s.switchBlocked.Load() {
+		return ReasonInstallationInvalid
+	}
 	s.failed = s.check(s.ctx)
 	return s.failed
 }
@@ -320,9 +336,11 @@ func (s *updateSession) check(ctx context.Context) error {
 }
 
 func (s *updateSession) use(fn func() error) error {
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		return ReasonInstallationInvalid
+	}
 	defer s.mu.Unlock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.switchBlocked.Load() {
 		return ReasonInstallationInvalid
 	}
 	if s.failed != nil {
@@ -332,10 +350,20 @@ func (s *updateSession) use(fn func() error) error {
 }
 
 func (s *updateSession) observe() (view UpdateObservation, result error) {
-	result = s.use(func() error {
-		view, s.failed = readUpdateTrust(s.ctx, s.writer.installationView, s.check)
-		return s.failed
-	})
+	if !s.mu.TryLock() {
+		return view, ReasonInstallationInvalid
+	}
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return view, ReasonInstallationInvalid
+	}
+	if s.failed != nil && !s.switchBlocked.Load() {
+		return view, s.failed
+	}
+	view, result = s.issueSwitchObservation()
+	if s.failed == nil {
+		s.failed = result
+	}
 	return view, result
 }
 
