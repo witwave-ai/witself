@@ -32,7 +32,23 @@ func grokOrphanStopFixture(t *testing.T) PendingEvent {
 }
 
 func TestGrokOrphanStopRetrySurvivesReloadAndSettlesValueFree(t *testing.T) {
-	pending := grokOrphanStopFixture(t)
+	t.Run("without_transcript", func(t *testing.T) {
+		settleGrokOrphanStop(t, grokOrphanStopFixture(t), "end_turn", "unresolved_prompt_without_transcript")
+	})
+	t.Run("session_shutdown", func(t *testing.T) {
+		pending := grokOrphanStopFixture(t)
+		// The Stop that Grok Build 2.0.31 sends when a session ends.
+		pending.Event.SourceTranscriptPath = "/unreadable/native/updates.jsonl"
+		pending.Event.Data = json.RawMessage(`{"reason":"shutdown"}`)
+		if err := writeJSONAtomic(pending.Path, pending.Event); err != nil {
+			t.Fatal(err)
+		}
+		settleGrokOrphanStop(t, pending, "shutdown", "session_shutdown_without_prompt")
+	})
+}
+
+func settleGrokOrphanStop(t *testing.T, pending PendingEvent, reason, finalization string) {
+	t.Helper()
 	initial, ready, err := FinalizePending(pending)
 	if err != nil || ready {
 		t.Fatalf("orphan Stop must enter a bounded retry: ready=%t err=%v", ready, err)
@@ -63,7 +79,7 @@ func TestGrokOrphanStopRetrySurvivesReloadAndSettlesValueFree(t *testing.T) {
 	// synthetic content to prove the terminal fallback drops every content field.
 	past := time.Now().UTC().Add(-time.Second)
 	retried.Event.Data, _ = json.Marshal(map[string]any{
-		"grok_native_retry_deadline": past, "reason": "orphan-content-canary",
+		"grok_native_retry_deadline": past, "reason": reason, "status": "orphan-content-canary",
 		"usage": map[string]any{"input_tokens": 7},
 	})
 	retried.Event.Body = "orphan-content-canary"
@@ -85,7 +101,7 @@ func TestGrokOrphanStopRetrySurvivesReloadAndSettlesValueFree(t *testing.T) {
 		t.Fatal("settling changed event identity")
 	}
 	var details map[string]any
-	if json.Unmarshal(final.Event.Data, &details) != nil || len(details) != 1 || details["grok_native_finalization"] != "unresolved_prompt_without_transcript" {
+	if json.Unmarshal(final.Event.Data, &details) != nil || len(details) != 1 || details["grok_native_finalization"] != finalization {
 		t.Fatal("terminal reason missing or extra content retained")
 	}
 	persisted, err := os.ReadFile(final.Path)
@@ -115,6 +131,10 @@ func TestGrokOrphanStopKeepsIdentifiableAndProtectedStopsUnchanged(t *testing.T)
 		{"turn", func(e *Event) { e.TurnID = "known-turn" }},
 		{"prompt", func(e *Event) { e.Data = json.RawMessage(`{"prompt_id":"known-prompt"}`) }},
 		{"transcript", func(e *Event) { e.SourceTranscriptPath = "/unreadable/native/updates.jsonl" }},
+		{"shutdown with a prompt", func(e *Event) {
+			e.SourceTranscriptPath = "/unreadable/native/updates.jsonl"
+			e.Data = json.RawMessage(`{"reason":"shutdown","prompt_id":"known-prompt"}`)
+		}},
 		{"invalid data", func(e *Event) { e.Data = json.RawMessage(`{"prompt_id":17}`) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

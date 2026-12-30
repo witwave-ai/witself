@@ -546,7 +546,10 @@ contains the exact matching Stop execution, assistant chunks, and subsequent
 `turn_completed` fence. Finalization atomically rewrites the original event
 before upload, preserving its event, turn, reply, and retry identities. An
 incomplete or unsafe native file remains pending and blocks only later events
-for that same transcript; other Grok sessions can continue to flush.
+for that same transcript; other Grok sessions can continue to flush. When a
+session ends, Grok sends one more `Stop` with the reason `shutdown` that names no
+prompt. It belongs to no turn, so the flusher closes it without content after
+the same bounded wait.
 
 Normal use is automatic: the Stop-triggered one-shot flusher usually observes
 the post-hook append, and every later Grok hook retries any prior pending turn.
