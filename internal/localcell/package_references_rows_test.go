@@ -519,6 +519,50 @@ func TestUpdateNextReferenceFixtures(t *testing.T) {
 	}
 }
 
+// The installer laboratory reserves these names for test-only code. The check
+// also catches declarations promoted into a shipped file along with a caller.
+func laboratoryReferences(file *ast.File) []*ast.Ident {
+	var references []*ast.Ident
+	ast.Inspect(file, func(node ast.Node) bool {
+		id, ok := node.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		name := id.Name
+		switch {
+		case strings.HasPrefix(name, "updatePair"), strings.Contains(name, "UpdatePair"),
+			strings.HasPrefix(name, "updatePicture"), strings.Contains(name, "UpdatePicture"),
+			strings.HasPrefix(name, "updateCut"), strings.Contains(name, "UpdateCut"):
+			references = append(references, id)
+		}
+		return true
+	})
+	return references
+}
+
+func TestUpdateLaboratoryProductionReferenceRows(t *testing.T) {
+	for _, row := range []struct{ name, source, want string }{
+		{"pair_call", `func shipped() { newUpdatePair() }`, "newUpdatePair"},
+		{"picture_selector", `var picture = install.UpdatePicture`, "UpdatePicture"},
+		{"cut_declaration", `func TestUpdateCutChild() {}`, "TestUpdateCutChild"},
+		{"ordinary_activation", `var activation = trust.Activate`, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			file, err := parser.ParseFile(token.NewFileSet(), "shipped.go", "package install\n"+row.source, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, id := range laboratoryReferences(file) {
+				names = append(names, id.Name)
+			}
+			if got := strings.Join(names, ", "); got != row.want {
+				t.Fatalf("installer laboratory references = %q, want %q", got, row.want)
+			}
+		})
+	}
+}
+
 // Catch production references to the update entry points. The named files of
 // the unwired update may keep, borrow and check a hold which their caller took.
 // Only the server and worker main calls supply the restricted order readers.
@@ -595,6 +639,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		file, err := parser.ParseFile(fset, path, source, parser.SkipObjectResolution)
 		if err != nil {
 			return err
+		}
+		for _, id := range laboratoryReferences(file) {
+			t.Errorf("%s: production reference to installer laboratory member %s", fset.PositionFor(id.Pos(), false), id.Name)
 		}
 		checkUpdateProbeBoundary(t.Errorf, fset, path, file)
 		nextRefs := updateNextReferences(path, file, nextNames)

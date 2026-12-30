@@ -243,7 +243,13 @@ func stageNativeHandover(ctx context.Context, t *testing.T, req Request, set tru
 		set.ReleaseTag = fmt.Sprintf("v%d.%d.%d", sequence/(base*base), sequence/base%base, sequence%base)
 	}
 	writeSet(t, req.SetDir, set)
-	bundle, err := trust.ReadSetDirectory(req.SetDir, req.Root, req.Roots, req.Clock, set.ReleaseTag, "linux", "amd64", true)
+	req.ReleaseTag = set.ReleaseTag
+	return stageHandoverSet(ctx, t, req)
+}
+
+func stageHandoverSet(ctx context.Context, t *testing.T, req Request) trust.Generation {
+	t.Helper()
+	bundle, err := trust.ReadSetDirectory(req.SetDir, req.Root, req.Roots, req.Clock, req.ReleaseTag, "linux", "amd64", true)
 	removeMust(t, err)
 	g, err := trust.StageGeneration(ctx, bundle.Verifier, bundle.State, bundle.Set, bundle.Platform.Components, bundle.Archives, req.Root)
 	removeMust(t, err)

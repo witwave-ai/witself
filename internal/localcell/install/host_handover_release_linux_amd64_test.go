@@ -34,12 +34,6 @@ func releaseHandoverSet(t *testing.T, manager bool) (Request, trust.ComponentSet
 	if tree == "" && pack == "" {
 		t.Skip("NOT RUN: no unpacked release set")
 	}
-	for _, dir := range []string{tree, pack} {
-		info, err := os.Lstat(dir)
-		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || err != nil || !info.IsDir() {
-			t.Fatal("invalid release set directory")
-		}
-	}
 	shortRootParent(t)
 	t.Setenv("WITSELF_RUNTIME", "local")
 	t.Setenv("WITSELF_HOME", t.TempDir())
@@ -48,12 +42,38 @@ func releaseHandoverSet(t *testing.T, manager bool) (Request, trust.ComponentSet
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("XDG_RUNTIME_DIR", "")
 	}
+	req, set := packedHandoverSet(t, tree, pack)
+	if set.ReleaseTag != os.Getenv("TAG") || set.Source.Commit != os.Getenv("COMMIT") {
+		t.Fatal("wrong release set")
+	}
+	root := filepath.Join(shortTempDir(t), "cell")
+	if manager {
+		root = filepath.Join(filepath.Dir(tree), "cell")
+		if _, err := os.Lstat(root); !os.IsNotExist(err) {
+			t.Fatal("owner needs a fresh cell path")
+		}
+	} else {
+		cleanupGeneration(t, root)
+	}
+	req.Root = root
+	req.Clock.Now = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	return req, set
+}
+
+// packedHandoverSet uses real release payloads with the handover test's
+// delegation and signing authority in a scratch set directory.
+func packedHandoverSet(t *testing.T, tree, pack string) (Request, trust.ComponentSet) {
+	t.Helper()
+	for _, dir := range []string{tree, pack} {
+		info, err := os.Lstat(dir)
+		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || err != nil || !info.IsDir() {
+			t.Fatal("invalid release set directory")
+		}
+	}
 	dir := t.TempDir()
-	raw := fixtureBytes(t, filepath.Join(filepath.Dir(tree), "component-set.json"))
-	set, err := trust.ParseComponentSet(raw)
+	set, err := trust.ParseComponentSet(fixtureBytes(t, filepath.Join(filepath.Dir(tree), "component-set.json")))
 	removeMust(t, err)
-	if set.ReleaseTag != os.Getenv("TAG") || set.Source.Commit != os.Getenv("COMMIT") ||
-		len(set.Platforms) != 1 || set.Platforms[0].OS != "linux" ||
+	if len(set.Platforms) != 1 || set.Platforms[0].OS != "linux" ||
 		set.Platforms[0].Arch != "amd64" || len(set.Platforms[0].Components) != 5 {
 		t.Fatal("wrong release set")
 	}
@@ -73,18 +93,11 @@ func releaseHandoverSet(t *testing.T, manager bool) (Request, trust.ComponentSet
 	fixtureWrite(t, filepath.Join(dir, "delegation.json"), delegation)
 	fixtureWrite(t, filepath.Join(dir, "delegation.json.sig.json"), sig)
 	writeSet(t, dir, set)
-	root := filepath.Join(shortTempDir(t), "cell")
-	if manager {
-		root = filepath.Join(filepath.Dir(tree), "cell")
-		if _, err := os.Lstat(root); !os.IsNotExist(err) {
-			t.Fatal("owner needs a fresh cell path")
-		}
-	} else {
-		cleanupGeneration(t, root)
-	}
+	issued, err := time.Parse(time.RFC3339, set.IssuedAt)
+	removeMust(t, err)
 	return Request{
-		Root: root, SetDir: dir, Roots: []trust.PublicKey{key}, ReleaseTag: set.ReleaseTag,
-		Clock:  trust.Clock{Trusted: true, Now: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)},
+		SetDir: dir, Roots: []trust.PublicKey{key}, ReleaseTag: set.ReleaseTag,
+		Clock:  trust.Clock{Trusted: true, Now: issued},
 		Expiry: time.Now().UTC().Truncate(time.Second).Add(48 * time.Hour),
 	}, set
 }
