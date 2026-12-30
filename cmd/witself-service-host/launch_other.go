@@ -7,7 +7,7 @@ import (
 	"io"
 )
 
-func launch(stderr io.Writer) int {
+func launch(stderr io.Writer, _ bool) int {
 	_, _ = fmt.Fprintln(stderr, "witself-service-host: launch is closed")
 	return 5
 }

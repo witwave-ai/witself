@@ -212,6 +212,7 @@ func main() {
 
 func TestChildrenReceiveOnlyAllowlistedEnvironmentNames(t *testing.T) {
 	binary := buildEnvironmentNamesChild(t)
+	t.Setenv("WITSELF_HOST_HANDOVER", "1")
 	t.Setenv("WITSELF_PROVISION_TOKEN", "synthetic-parent-only")
 	t.Setenv("LOCALCELL_PARENT_SENTINEL", "synthetic-parent-only")
 	t.Setenv("PGHOST", "synthetic-parent-only")
@@ -289,6 +290,7 @@ func TestChildrenReceiveOnlyAllowlistedEnvironmentNames(t *testing.T) {
 
 func TestInstallerPrincipalsChildEnvironmentNames(t *testing.T) {
 	binary := buildEnvironmentNamesChild(t)
+	t.Setenv("WITSELF_HOST_HANDOVER", "1")
 	for _, component := range []string{"server", "worker"} {
 		t.Run(component, func(t *testing.T) {
 			c, m, _ := selectedCredentialFixture(t)
@@ -431,6 +433,7 @@ func TestEnvironmentFixtureCleanup(t *testing.T) {
 }
 
 func TestPostgresCommandsUseCLocale(t *testing.T) {
+	t.Setenv("WITSELF_HOST_HANDOVER", "1")
 	t.Setenv("LC_ALL", "synthetic-parent-only")
 	t.Setenv("LANG", "synthetic-parent-only")
 	directory := t.TempDir()
@@ -439,6 +442,7 @@ func TestPostgresCommandsUseCLocale(t *testing.T) {
 import "os"
 func main() {
   if os.Getenv("LC_ALL") != "C" || os.Getenv("LANG") != "C" { os.Exit(1) }
+  if _, ok := os.LookupEnv("WITSELF_HOST_HANDOVER"); ok { os.Exit(2) }
 }
 `
 	if err := os.WriteFile(source, []byte(child), 0o600); err != nil {
@@ -464,7 +468,7 @@ func main() {
 				_, err = c.databaseCommand(t.Context(), m, "locale-check")
 			}
 			if err != nil {
-				t.Fatal("PostgreSQL tool did not receive both C locale settings")
+				t.Fatal("PostgreSQL tool failed the locale or handover marker check")
 			}
 		})
 	}
