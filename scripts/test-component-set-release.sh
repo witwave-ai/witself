@@ -246,6 +246,50 @@ SH
 cat > "$work/bin/go" <<'SH'
 #!/bin/bash
 set -eu
+if [[ $1 == test ]]; then
+  [[ $# == 7 && $2 == -json && $3 == -count=1 && $4 == -timeout=15m ]] || exit 1
+  [[ $5 == -run && $6 == '^TestHostHandoverRelease$' && $7 == ./internal/localcell/install ]] || exit 1
+  [[ $PWD == "$work/source" && $GOFLAGS == -mod=readonly ]] || exit 1
+  [[ $WITSELF_HANDOVER_TREE == "$RUNNER_TEMP/component-set."*/unpacked ]] || exit 1
+  [[ $WITSELF_HANDOVER_PACK == "$work/pack" && ! -e $work/pack/SHA256SUMS ]] || exit 1
+  [[ $(cat "${WITSELF_HANDOVER_TREE%/*}/component-set.json") == trial ]] || exit 1
+  for f in witself service_host/witself-service-host server/witself-server worker/witself-worker postgresql/bin/postgres; do
+    [[ -s $WITSELF_HANDOVER_TREE/$f ]] || exit 1
+  done
+  echo proof >> "$work/proofs"
+  if [[ $scenario == proof-empty ]]; then exit 0; fi
+  if [[ $scenario == proof-json ]]; then echo '{'; exit 0; fi
+  pkg=github.com/witwave-ai/witself/internal/localcell/install
+  suite=TestHostHandoverRelease
+  event() {
+    printf '{"Package":"%s","Action":"%s","Test":"%s"}\n' "$pkg" "$1" "$2"
+  }
+  printf '{"Package":"%s","Action":"start"}\n' "$pkg"
+  event run "$suite"
+  result=pass
+  for leaf in own previous marked repeated bad_marker other exec_failure; do
+    name=$suite/$leaf
+    action=pass
+    case $scenario:$leaf in
+      proof-skip:previous) action=skip ;;
+      proof-rename:marked) name=$suite/renamed ;;
+      proof-fail:exec_failure) action=fail; result=fail ;;
+      proof-missing:other) continue ;;
+      proof-wrong-package:repeated)
+        pkg=example.invalid/other event run "$name"
+        pkg=example.invalid/other event pass "$name"
+        continue ;;
+    esac
+    event run "$name"
+    event output "$name"
+    event "$action" "$name"
+  done
+  if [[ $scenario == proof-parent ]]; then result=skip; fi
+  event "$result" "$suite"
+  printf '{"Package":"%s","Action":"%s"}\n' "$pkg" "$result"
+  if [[ $scenario == proof-status || $scenario == proof-fail ]]; then exit 1; fi
+  exit 0
+fi
 symbol=github.com/witwave-ai/witself/internal/version
 if [[ $2 == -buildvcs=false ]]; then
   [[ $# == 5 && $1 == build && $3 == -o && $4 == "$RUNNER_TEMP/"* && $5 == ./tools/component-release ]] || exit 1
@@ -316,6 +360,9 @@ else
   dest=$RUNNER_TEMP/packer-$$
   mkdir -p "$dest/${role/-/_}"
   cp "$3" "$dest/${role/-/_}/"
+  if [[ $role == service-host && $scenario == proof-host ]]; then
+    echo replacement >> "$dest/service_host/witself-service-host"
+  fi
   (cd "$dest" && zip -q "$5" "${role/-/_}/${3##*/}")
 fi
 revision=$COMMIT
@@ -338,6 +385,17 @@ if [[ $scenario == pg-size ]]; then size=1; fi
 if [[ $scenario == pg-digest ]]; then sum=wrong; fi
 printf '%s %d %s\n' "$name" "$size" "${sum%% *}"
 if [[ $scenario == two-lines ]]; then echo extra; fi
+SH
+cat > "$work/bin/uname" <<'SH'
+#!/bin/bash
+set -eu
+case $1:$scenario in
+  -s:proof-mac) echo Darwin ;;
+  -m:proof-arm) echo aarch64 ;;
+  -s:*) echo Linux ;;
+  -m:*) echo x86_64 ;;
+  *) exit 1 ;;
+esac
 SH
 chmod +x "$work/bin/"*
 cd "$source_dir"
@@ -638,7 +696,44 @@ for bad in set-app service-host server worker modified revision INTERP DYNAMIC e
   esac
   rm -rf "$pack" "$records"
 done
+suite=TestHostHandoverRelease
+for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-wrong-package \
+  proof-json proof-parent proof-mac proof-arm proof-host proof-status; do
+  case $bad in
+    proof-skip) expected="handover proof failed for $suite/previous" ;;
+    proof-rename) expected="handover proof failed for $suite/marked" ;;
+    proof-fail) expected="handover proof failed for $suite/exec_failure" ;;
+    proof-empty|proof-json) expected="handover proof failed for $suite/own" ;;
+    proof-missing) expected="handover proof failed for $suite/other" ;;
+    proof-wrong-package) expected="handover proof failed for $suite/repeated" ;;
+    proof-parent) expected="handover proof failed for $suite" ;;
+    proof-mac|proof-arm) expected='handover proof requires Linux amd64' ;;
+    proof-host) expected='packed service host differs from host artifact' ;;
+    proof-status) expected="go test failed for $suite" ;;
+  esac
+  : > "$work/proofs"
+  scenario=$bad exact_refusal "$expected" "${pack_args[@]}"
+  [[ ! -e $pack/SHA256SUMS ]] || fail 'handed over a failed proof'
+  case $bad in
+    proof-mac|proof-arm|proof-host) [[ ! -s $work/proofs ]] || fail 'ran a refused proof' ;;
+    *) [[ $(wc -l < "$work/proofs") -eq 1 ]] || fail 'missing or repeated proof' ;;
+  esac
+  rm -rf "$pack" "$records"
+done
+GITHUB_REF_TYPE=branch GITHUB_REF_NAME=topic GITHUB_REF=refs/heads/topic GITHUB_SHA=$other \
+  scenario=proof-skip exact_refusal "handover proof failed for $suite/previous" "${pack_args[@]}"
+rm -rf "$pack" "$records"
+GITHUB_REF_TYPE=branch GITHUB_REF_NAME=topic GITHUB_REF=refs/heads/topic GITHUB_SHA=$other \
+  pass "${pack_args[@]}"
+sums "$pack" > /dev/null
+rm -rf "$pack" "$records"
+grep -Fxq '  Use the first stable tag containing LC-HOST-HANDOVER1 or a later tag containing it.' \
+  "$root/docs/release-and-build.md" || fail 'missing rehearsal tag floor'
+grep -Fxq "Before the first public upload, run the systemd handover on a rehearsal's pack." \
+  "$root/docs/release-and-build.md" || fail 'missing owner handover'
+: > "$work/proofs"
 pass "${pack_args[@]}"
+[[ $(wc -l < "$work/proofs") -eq 1 ]] || fail 'need one release proof'
 PACK_SUMS=$(sums "$pack")
 export PACK_SUMS
 checks=component-set-checksums.txt
