@@ -62,6 +62,45 @@ func TestBindingCommitsEachMember(t *testing.T) {
 	}
 }
 
+func TestFirstReferenceVectors(t *testing.T) {
+	// Calculated like the vectors above.
+	const installation, generation = "installation-B", "stable-7-0123456789abcdef"
+	receipt := strings.Repeat("a", 64)
+	lineage, data := FirstReference(installation, generation, receipt)
+	if lineage != "b13c6b85780fb70f0b50390002639e8f"+"3bbd17d73a85ce752eaaff9cf733258c" ||
+		data != "aeab11aceb4d6fa93eb81186edeb9e96"+"1785fe5ea86e6be204d6b81ec54e8c56" {
+		t.Fatal("first reference differs from the independent vector")
+	}
+	for name, members := range map[string][3]string{
+		"installation": {"installation-C", generation, receipt},
+		"generation":   {installation, "stable-8-0123456789abcdef", receipt},
+		"receipt":      {installation, generation, strings.Repeat("b", 64)},
+	} {
+		otherLineage, otherData := FirstReference(members[0], members[1], members[2])
+		if otherLineage == lineage || otherData == data {
+			t.Fatalf("a changed %s did not change both identities", name)
+		}
+	}
+}
+
+func TestCustodyIdentifierVector(t *testing.T) {
+	source := strings.Repeat("b", 64)
+	want := CustodyIdentifier("installation-B", "operation-C", 258, source)
+	if want != "3af051b9bda631ab7c6585340e14308d"+"7f4f2ccf4e58d39bd633a0864797d57b" {
+		t.Fatal("custody identifier differs from the independent vector")
+	}
+	for name, got := range map[string]string{
+		"installation": CustodyIdentifier("installation-C", "operation-C", 258, source),
+		"operation":    CustodyIdentifier("installation-B", "operation-D", 258, source),
+		"generation":   CustodyIdentifier("installation-B", "operation-C", 259, source),
+		"source":       CustodyIdentifier("installation-B", "operation-C", 258, strings.Repeat("c", 64)),
+	} {
+		if got == want {
+			t.Fatalf("a changed %s did not change the identifier", name)
+		}
+	}
+}
+
 func TestBindingCommitmentFraming(t *testing.T) {
 	left := bindingVectorEvidence()
 	right := left
