@@ -26,7 +26,8 @@ const (
 	hostBusy     = "witself-service-host: installation is busy\n"
 	hostFailed   = "witself-service-host: service failed\n"
 	entryRefused = startRefused + "entry_invalid\n" +
-		"witself-service-host: run witself local repair with the same root while stopped\n"
+		"witself-service-host: if removal was interrupted, finish it with witself local remove\n" +
+		"witself-service-host: otherwise, run witself local repair with the same root while stopped\n"
 )
 
 func TestHostFinish(t *testing.T) {

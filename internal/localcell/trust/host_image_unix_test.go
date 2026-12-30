@@ -754,7 +754,7 @@ func TestRunningHostEntry(t *testing.T) {
 			case "directory":
 				requireInstallationPublishFixture(t, os.Mkdir(entry, 0700))
 			case "too_long":
-				if !entryTestLongLink(t, root, text+strings.Repeat("a", installationEntryBuffer)) {
+				if !entryTestLongLink(t, root, text+strings.Repeat("a", 1025)) {
 					t.Skip("NOT RUN: filesystem cannot store an overlong entry")
 				}
 			default:
@@ -801,26 +801,41 @@ func TestRunningHostEntry(t *testing.T) {
 		got, err = claim.observe(t.Context(), f.root)
 		requireRunningRefusal(t, "first activation with another entry", got, err, ReasonEntryInvalid)
 	})
-	for _, name := range []string{"valid_to_valid", "invalid_to_valid", "invalid_text_changed"} {
+	for _, name := range []string{"valid_to_valid", "invalid_to_valid", "invalid_text_changed", "absent_to_plain_file", "overlong_text_changed"} {
 		t.Run(name, func(t *testing.T) {
 			root, own, prior, _ := hostDecisionFixture(t)
 			first := runningHostMember(t, root, own)
 			second := runningHostMember(t, root, prior)
-			if name != "valid_to_valid" {
+			switch name {
+			case "absent_to_plain_file":
+			case "valid_to_valid":
+				entryTestLink(t, root, installationEntryName, first)
+			case "invalid_to_valid", "invalid_text_changed":
 				first = "invalid-first"
+				if name == "invalid_text_changed" {
+					second = "invalid-second"
+				}
+				entryTestLink(t, root, installationEntryName, first)
+			case "overlong_text_changed":
+				prefix := first + strings.Repeat("a", 1025)
+				if !entryTestLongLink(t, root, prefix+"1") {
+					t.Skip("NOT RUN: filesystem cannot store an overlong entry")
+				}
+				second = prefix + "2"
 			}
-			if name == "invalid_text_changed" {
-				second = "invalid-second"
-			}
-			entryTestLink(t, root, installationEntryName, first)
 			holdHandoverLock(t, root)
 			reads := 0
 			got, err := observeHostStartWithReaders(t.Context(), root, own.generation, own.executable, readHostIdentity,
 				func(root string) (ChannelReceipt, error) {
 					reads++
 					if reads == 2 {
-						requireInstallationPublishFixture(t, os.Remove(filepath.Join(root, installationEntryName)))
-						entryTestLink(t, root, installationEntryName, second)
+						entry := filepath.Join(root, installationEntryName)
+						if name == "absent_to_plain_file" {
+							requireInstallationPublishFixture(t, os.WriteFile(entry, nil, 0600))
+						} else {
+							requireInstallationPublishFixture(t, os.Remove(entry))
+							entryTestLink(t, root, installationEntryName, second)
+						}
 					}
 					return ReadChannelReceipt(root)
 				}, &own.image)
@@ -829,6 +844,68 @@ func TestRunningHostEntry(t *testing.T) {
 				t.Fatalf("observation read the records %d times, want 2", reads)
 			}
 		})
+	}
+}
+
+func TestRunningHostPredecessorChange(t *testing.T) {
+	root, own, _, _ := hostDecisionFixture(t)
+	entryTestLink(t, root, installationEntryName, runningHostMember(t, root, own))
+	journal := handoverJournalFixture(t, root).journal
+	row := journal.Generations[own.generation]
+	changed := *row.Predecessor
+	changed.Revision--
+	if changed.Revision == 0 {
+		t.Fatal("fixture needs a nonzero changed predecessor revision")
+	}
+	row.Predecessor = &changed
+	journal.Generations[own.generation] = row
+	replacement, err := encodeHandoffJournal(journal)
+	requireInstallationPublishFixture(t, err)
+	holdHandoverLock(t, root)
+	reads := 0
+	got, err := observeHostStartWithReaders(t.Context(), root, own.generation, own.executable, readHostIdentity,
+		func(root string) (ChannelReceipt, error) {
+			reads++
+			if reads == 2 {
+				writeHandoverFixture(t, filepath.Join(root, "payload", "handoff.json"), replacement)
+			}
+			return ReadChannelReceipt(root)
+		}, &own.image)
+	assertHostStartRefused(t, "changed predecessor at the same journal revision", got, err, ReasonStateInvalid)
+	if reads != 2 {
+		t.Fatalf("observation read the records %d times, want 2", reads)
+	}
+}
+
+func TestReadRegistrationActivationEntryFailure(t *testing.T) {
+	root, own, _, _ := hostDecisionFixture(t)
+	missing, err := ReadRegistrationActivation(root, testInstallationID)
+	if err != nil || !missing.EntryRead || missing.EntryMatches() {
+		t.Fatalf("missing entry was not read as absent: %v", err)
+	}
+	entryTestLink(t, root, installationEntryName, runningHostMember(t, root, own))
+	control, err := ReadRegistrationActivation(root, testInstallationID)
+	if err != nil || !control.EntryRead || !control.EntryMatches() {
+		t.Fatalf("active entry was not explained: %v", err)
+	}
+	failed, err := readRegistrationActivation(root, testInstallationID, func(string) (installationEntryFound, error) {
+		// Preserve the value to check that a failed read cannot explain it.
+		return control.entry, ReasonStateIO
+	})
+	if err != nil || failed.EntryRead || failed.EntryMatches() || failed.ActivationPairs != control.ActivationPairs || failed == missing {
+		t.Fatalf("unreadable entry was not distinguished from absence and success: %v", err)
+	}
+}
+
+func TestReadRegistrationActivationInvalidJournal(t *testing.T) {
+	root, own, _, _ := hostDecisionFixture(t)
+	writeHandoverFixture(t, filepath.Join(root, "payload", "handoff.json"), []byte("{"))
+	before, beforeErr := ReadRegistrationActivation(root, testInstallationID)
+	entryTestLink(t, root, installationEntryName, runningHostMember(t, root, own))
+	after, afterErr := ReadRegistrationActivation(root, testInstallationID)
+	if beforeErr != ReasonStateInvalid || afterErr != beforeErr || !before.EntryRead || !after.EntryRead ||
+		before.EntryMatches() || after.EntryMatches() || before == after {
+		t.Fatalf("the refused journal hid an entry change: first %v, second %v", beforeErr, afterErr)
 	}
 }
 

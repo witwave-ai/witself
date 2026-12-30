@@ -23,11 +23,12 @@ const (
 	installationEntryTemporary = ".witself-service-host.next"
 )
 
-// One byte more than ValidPath allows, so a longer text cannot look complete.
-const installationEntryBuffer = 1024 + 1
-
 func (f installationEntryFound) link() bool {
 	return f.kind == installationEntryValid || f.kind == installationEntryShapeless
+}
+
+func installationEntryText(generation, host string) string {
+	return "payload/" + generation + "/" + host
 }
 
 func installationEntryShape(text string) bool {
@@ -61,16 +62,17 @@ func readInstallationEntry(root *os.File, leaf string) (installationEntryFound, 
 		found.kind = installationEntryForeign
 		return found, nil
 	}
-	buffer := make([]byte, installationEntryBuffer)
-	n, err := unix.Readlinkat(int(root.Fd()), leaf, buffer)
+	// Compare the full text even when it exceeds the length ValidPath accepts.
+	var buffer [unix.PathMax + 1]byte
+	n, err := unix.Readlinkat(int(root.Fd()), leaf, buffer[:])
 	if errors.Is(err, unix.ENOENT) {
 		return found, nil
 	}
-	if err != nil {
+	if err != nil || n == len(buffer) {
 		return found, ReasonStateIO
 	}
 	found.kind, found.text = installationEntryShapeless, string(buffer[:n])
-	if n < len(buffer) && installationEntryShape(found.text) {
+	if installationEntryShape(found.text) {
 		found.kind = installationEntryValid
 	}
 	return found, nil

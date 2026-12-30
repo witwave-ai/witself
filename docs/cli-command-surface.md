@@ -7098,11 +7098,11 @@ installation is gone. Use `witself account forget` to finish local cleanup.
 An empty root directory stays if it is a mount point, or if you may not change
 the directory above it.
 
-Only one removal can change an installation at a time. If another `witself local
-remove` reaches the installation while the first is still stopping or deleting
-it, even while that one is suspended, it changes nothing and ends with `busy`.
-An earlier check can end it with another of the reasons above. Let the first
-removal end, and run the command again if the installation is still there.
+Only one removal can change an installation at a time. While a removal holds
+the installation's record, another `witself local remove` that reaches that
+record answers `busy` before checking the binding. An earlier check can give
+another of the reasons above. Let the first removal end, then run the command
+again if the installation is still there.
 
 `service_binding_unreadable` means that the removal had to settle this cell
 first, because a process with a number that this installation recorded still ran
@@ -7200,9 +7200,11 @@ user manager is restarting, retry `register` when it finishes.
   the checkpoints. No repair ends maintenance. Removing the installation deletes the database and the checkpoints.
 - `service_conflict` can mean that the program or unit changed, the unit
   belongs to a different installation, or a systemd directory is unsafe. It
-  also covers a missing or damaged `service/binding.json` or one that names
-  neither accepted activation, and a cell with neither the entry nor a service
-  record.
+  also covers an entry or `service/binding.json` that cannot be read, is
+  missing, or names neither accepted activation when the command checks it.
+  For a refusal about the entry or binding, stop the cell and run
+  `witself local repair`, then try again. If a removal was cut off, finish it
+  with `witself local remove`.
 - With `manager_unavailable`, you can use `witself local start` in the
   foreground when the installation is free.
 
@@ -7220,26 +7222,30 @@ record its `start` and `register` answer `service_conflict` before they write
 anything, and the repair that writes the entry again says not to start the
 cell if a removal was cut off.
 
-A start through an entry that still names the generation directly before the
-activated one, in the foreground or at login, hands the start over to the
-activated generation's host. The entry and binding can each still name the
-generation that was directly replaced. Starting the host leaves both as they
-were. If the earlier program cannot check or start the activated one, it refuses
-with `handover_failed` and exit code 6. Check the disk, run `witself local repair`
-and start again.
+If a start through the entry loads the host of the generation that was directly
+replaced and that host passes its checks, it hands the start over to the
+activated generation's host. This works in the foreground and at login.
+The entry and binding can each still name the generation that was directly
+replaced. Later starts leave both as they were.
+An invalid handover target or failed replacement gives `handover_failed` and
+exit code 6. If the journal cannot be read or has no settled activation, the
+host gives the journal's refusal. Check the disk before trying again.
 
-Running the activated host by its own path also requires an entry that names one
-of those two hosts. If the entry is missing, damaged or points elsewhere, the
-activated host reports `entry_invalid` and exits with code 6. An older host that
-loads reports `payload_identity_changed` and exits with code 6. A link whose
-target is gone cannot start a host. To restore the entry and binding to the
-activated generation, stop the host and run `witself local repair`.
+Running the activated host by its own path also requires an entry that names
+one of those two hosts. If the other checks pass and the entry is missing, is
+the wrong kind of file or has the wrong text, the host reports `entry_invalid`
+and exits with code 6. A link with the right text can pass this check even if
+its target is gone. Starting through a broken link fails before that host runs.
+With a settled journal, a host older than the directly replaced generation
+reports `payload_identity_changed` and exits with code 6. To restore the entry
+and binding to the activated generation, stop the host and run
+`witself local repair`.
 
 The activated generation's own program can also say `payload_identity_changed`
-if its file has changed or it cannot read it. Repair leaves the program file
-as it is. Check the disk and the rights on the file, and start again: a read
-error can pass. If the answer stays, the file is damaged. Then only
-`witself local remove` and a new installation help, and the removal deletes
+if its file has changed or it cannot read it. Repair leaves damaged or missing
+program files as they are. Check the disk and the rights on the file before
+trying again. If the installed program is damaged and cannot be recovered,
+remove the cell with `witself local remove` and install again. Removal deletes
 the database and every checkpoint below `recovery/`.
 
 Use the `witself` that installed the cell, or a newer one. An older one may not
@@ -7332,12 +7338,12 @@ If the cell was `faulted` when this removal began, and this platform has
 again. The removal itself names no command that stops a host.
 
 When removal has to stop programs of a cell that has a service record but no
-host, it checks `binding.json` in the folder `service`. If the settled activation
-journal shows that the record names the activated generation or the one it
-directly replaced, at that generation's activation revision, removal uses the
-activated generation's programs. Otherwise it uses the programs of the
-generation that `binding.json` names. If the chosen generation cannot be verified,
-removal has no programs to stop PostgreSQL.
+host, it checks `binding.json` in the folder `service`. When the installation's
+records and the journal can be verified and the binding names the activated
+generation or the one it directly replaced at that generation's activation
+revision, removal uses the activated generation's programs. Otherwise a usable
+binding selects the generation it names. If the chosen generation cannot be
+verified, removal has no programs to stop PostgreSQL.
 
 If `binding.json` is missing or damaged, removal uses the programs of the
 generation named by the service record, unless it is a `systemd-user` record
@@ -7354,8 +7360,9 @@ PostgreSQL of this installation still runs then, the removal still needs the
 programs that stop it. An unfinished update, a user manager that cannot be
 reached while a unit is recorded, or a process that removal cannot check can
 make the removal refuse before it reaches that step, with their own answers.
-The first start writes `binding.json` with the activation and the service record
-with the entry as its host.
+The first preparation by `start` or `register` writes `binding.json` with the
+activation and the service record with the entry as its host. Later starts
+leave the binding as it is.
 
 If the manager is unreachable, removal can proceed only when there is
 no `service/registered` record or both recorded entries are gone. All unit
@@ -7428,12 +7435,16 @@ message does not name `witself local repair`, but `witself local status` shows
 
 Ctrl-C ends only the wait: the unit stays registered and may still be starting,
 and the same command can be repeated. Repeating it on a healthy unit observes
-the host without rewriting intent or restarting it. On a registered cell that
-is to run and has no fault, a repeat answers `service_conflict` when
-`binding.json` is missing or damaged, even while the host runs, unless the user
-manager cannot be reached or another command holds the cell. Confirming a live
-host also checks that it reports the activated generation and that the binding
-names either that activation or the one it directly replaced.
+the host without rewriting intent or restarting it. To confirm a live host,
+registration checks that it reports the activated generation. It checks that
+the entry names the activated host or the host it directly replaced, and that
+the binding names either exact activation. If the same host answers while
+that evidence changes, registration tries again. If the evidence stays the
+same and either record fails the check,
+registration answers `service_conflict` for an already registered unit it
+is checking, or `registered_unhealthy` after applying the registration. A repeat
+can also refuse a missing or damaged binding before it asks the host.
+For these refusals, stop the cell and run `witself local repair`, then retry.
 
 The message begins “The unit is registered and healthy.” or “The unit was
 already registered and healthy.” It continues “The saved route was not
@@ -7449,7 +7460,7 @@ Check status before trying again. Additional messages are as follows.
 |---|---|
 | `manager_unavailable` | The systemd user manager is unavailable. You can run witself local start in the foreground. You can remove a cell without the manager if it was never registered or its unit files are gone. |
 | `registration_failed` | Registration could not be confirmed. The unit may already exist. |
-| `registered_unhealthy` | The unit is registered, but its host did not become healthy. |
+| `registered_unhealthy` | Witself could not confirm the host's health. |
 | `status_unavailable` | The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in. |
 
 ### `witself local repair`
@@ -7462,8 +7473,9 @@ installation's entry if it is missing or out of date, also when the cell has no
 fault. The entry is the link `witself-service-host` directly in the installation
 folder; it names the service host of the activated generation. It then looks
 after the record `binding.json` in the folder `service`, which names the
-activated generation. The first start writes `binding.json` and a service
-record naming the entry. After checking the entry and binding, the command
+activated generation. The first preparation by `start` or `register` writes
+`binding.json` and a service record naming the entry. Later starts leave the
+binding as it is. After checking the entry and binding, the command
 settles an interrupted start or stop, stops the programs of this cell that still
 run, and clears the fault. It starts nothing, deletes no user data, does not
 contact systemd and never changes the requested state. It does not remove the
@@ -7611,12 +7623,17 @@ still runs, the answer for a fault is `binaries_unavailable`:
 refused for such a cell. Remove the cell from a login where the systemd user
 manager is reachable. Without that manager the removal answers
 `manager_unavailable` if a unit is recorded and `busy` if none is. Where no
-unit is recorded, ending the process by hand also frees the removal. If this
-program does not read the installation's record of its versions, or its trust
-records do not match it, the service record names the entry and the cell has
-lost `binding.json`, repair cannot restore it, and removal has no programs to
-stop a PostgreSQL that still runs without its host, even with the user manager. Make sure that the PostgreSQL
-process is this installation's, end it by hand, and then remove the installation.
+unit is recorded, ending the process by hand can free the removal.
+
+Even with the user manager, removal may have no programs to stop a PostgreSQL
+that survives its host. When the service record names the entry, a missing
+binding can leave removal without a generation to use. Repair cannot restore
+that binding if it cannot read the installation's record of its versions or
+verify its trust records. Even with a good binding, the chosen generation's
+programs may be damaged or missing. This can also happen with a registered,
+inactive unit. Make sure the PostgreSQL process is this installation's, end it
+by hand, then run the removal again. Do not use PostgreSQL programs from
+elsewhere.
 
 **After a failure, or `none` after a change.** By then the command may have
 written the entry `witself-service-host` or the record `binding.json`, added

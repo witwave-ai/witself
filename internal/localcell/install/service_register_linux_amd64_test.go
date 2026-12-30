@@ -384,6 +384,143 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 	}
 }
 
+func registerEntryLink(t *testing.T, root string, payload localcell.ServicePayload) {
+	t.Helper()
+	text, err := filepath.Rel(root, payload.Host)
+	removeMust(t, err)
+	entry := filepath.Join(root, "witself-service-host")
+	removeMust(t, os.Remove(entry))
+	removeMust(t, os.Symlink(text, entry))
+}
+
+func TestRegisterEntry(t *testing.T) {
+	for _, phase := range []struct {
+		name    string
+		applies int
+		refused error
+	}{
+		{"repeat", 0, ServiceConflict},
+		{"applied", 1, ServiceRegisteredUnhealthy},
+	} {
+		applied := phase.applies > 0
+		for _, row := range []struct {
+			name    string
+			healthy bool
+		}{
+			{"active", true},
+			{"predecessor", true},
+			{"dangling", true},
+			{"missing", false},
+			{"foreign", false},
+			{"wrong_text", false},
+			{"older", false},
+			{"unreadable", false},
+		} {
+			t.Run(phase.name+"/"+row.name, func(t *testing.T) {
+				r, _ := serviceFixture(t)
+				root, ctx := r.Root, t.Context()
+				oldest, next := removeStageWithSuccessor(t, root, nil)
+				previous := next()
+				active := next()
+				registerEntryLink(t, root, active)
+				c := serviceDefaults()
+				var tree map[string]removeEntry
+				changeEntry := func() {
+					entry := filepath.Join(root, "witself-service-host")
+					switch row.name {
+					case "predecessor":
+						registerEntryLink(t, root, previous)
+					case "dangling":
+						dir := filepath.Dir(active.Host)
+						info, err := os.Stat(dir)
+						removeMust(t, err)
+						removeMust(t, os.Chmod(dir, 0700))
+						removeMust(t, os.Remove(active.Host))
+						removeMust(t, os.Chmod(dir, info.Mode().Perm()))
+					case "missing":
+						removeMust(t, os.Remove(entry))
+					case "foreign":
+						removeMust(t, os.Remove(entry))
+						removeWrite(t, root, "witself-service-host", nil)
+					case "wrong_text":
+						other := active
+						other.Host += ".other"
+						registerEntryLink(t, root, other)
+					case "older":
+						registerEntryLink(t, root, oldest)
+					}
+					removeHeld(t, root, ".service-host.lock")
+					tree = serviceTree(t, root)
+				}
+				var applies, controls int
+				m := retryManager{dir: filepath.Join(t.TempDir(), "systemd", "user")}
+				m.inspect = func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+					registered := !applied || applies > 0
+					return localcell.ServiceObservation{Available: true, Registered: registered, Owned: registered}, nil
+				}
+				m.plan = func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+					return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}, nil
+				}
+				m.apply = func(localcell.ServicePlan) error {
+					applies++
+					changeEntry()
+					return nil
+				}
+				if !applied {
+					removeMust(t, c.prepare(ctx, root, r.InstallationID))
+					d := serviceDescriptor(t, root)
+					d.DesiredState, d.Revision = "running", d.Revision+1
+					removeJSON(t, root, removeDescriptor, d)
+					removeWrite(t, root, registrationRecord, []byte(plannedPaths(m, d).encode()))
+					changeEntry()
+				}
+				if row.name == "unreadable" {
+					read := c.activation
+					c.activation = func(path, id string) (trust.RegistrationActivation, error) {
+						pair, err := read(path, id)
+						if err != nil || !pair.EntryMatches() {
+							t.Fatal("fixture did not supply an accepted entry and journal")
+						}
+						pair.EntryRead = false
+						return pair, nil
+					}
+				}
+				c.manager = func() localcell.ServiceAdapter { return m }
+				c.mainPID = func(context.Context, string) int { return 42 }
+				c.peer = c.mainPID
+				c.status = func(context.Context, string) (StatusResult, error) {
+					return StatusResult{InstallationID: r.InstallationID, State: "running", Ready: true, Endpoint: "ready"}, nil
+				}
+				c.control = func(_ *localcell.Cell, _ context.Context, action string) (localcell.ServiceStatus, error) {
+					controls++
+					if action != "observe" && action != "health" || (action == "health") != applied {
+						t.Fatal("unexpected host question")
+					}
+					return localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: active.Generation}, nil
+				}
+				c.pause = func(context.Context, time.Duration) { t.Fatal("stable entry triggered a retry") }
+
+				got, err := c.run(ctx, root, true)
+				want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: applied, DescriptorKind: ServiceDescriptorCut}
+				if applied {
+					want.DescriptorKind = ServiceDescriptorNone
+				}
+				wantErr := phase.refused
+				if row.healthy {
+					want.Endpoint, want.AlreadyHealthy, wantErr = "ready", !applied, nil
+				}
+				if err != wantErr || got != want || controls != 1 || applies != phase.applies {
+					t.Fatalf("registration gave %+v, %v with %d applies and %d questions, want %+v, %v",
+						got, err, applies, controls, want, wantErr)
+				}
+				if !maps.Equal(tree, serviceTree(t, root)) {
+					t.Fatal("confirmation changed the entry or installation records")
+				}
+			})
+		}
+	}
+}
+
 type testEnablementManager struct {
 	retryManager
 	repair func(context.Context, localcell.ServiceDescriptor) (bool, error)
@@ -551,17 +688,31 @@ func TestRegisterSelectionChanges(t *testing.T) {
 		{"binding_foreign", false, ServiceConflict, 2, 1},
 		{"journal_intent", false, ServiceConflict, 2, 1},
 		{"installation", false, ServiceConflict, 2, 1},
+		{"entry_text", false, nil, 2, 1},
+		{"entry_kind", false, ServiceConflict, 2, 1},
 		{"repeat_limit", false, ServiceBusy, 2, 2},
 		{"pid", true, ServiceRegisteredUnhealthy, 1, 1},
 		{"peer", true, ServiceRegisteredUnhealthy, 1, 1},
 		{"switched", true, ServiceRegisteredUnhealthy, 1, 0},
 		{"changed_pair", true, ServiceRegisteredUnhealthy, 1, 0},
+		{"applied_entry_text", true, nil, 2, 1},
+		{"applied_generation", true, ServiceRegisteredUnhealthy, 2, 1},
+		{"applied_predecessor", true, nil, 2, 1},
 		{"fault_fallback", true, ServiceRegisteredUnhealthy, 4, 1},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			r, _ := serviceFixture(t)
 			root, ctx := r.Root, t.Context()
 			first, activateNext := removeStageWithSuccessor(t, root, nil)
+			payload := first
+			switch row.name {
+			case "applied_generation":
+				// Leave the entry on the predecessor, which both samples accept.
+				payload = activateNext()
+			case "entry_text", "applied_entry_text", "applied_predecessor":
+				payload = activateNext()
+				registerEntryLink(t, root, payload)
+			}
 			removeLogin(t, root)
 			c := serviceDefaults()
 			removeMust(t, c.prepare(ctx, root, r.InstallationID))
@@ -583,6 +734,9 @@ func TestRegisterSelectionChanges(t *testing.T) {
 				removeJSON(t, root, removeDescriptor, d)
 				removeWrite(t, root, registrationRecord, []byte(plannedPaths(m, d).encode()))
 				removeHeld(t, root, ".service-host.lock")
+				if row.name == "entry_kind" {
+					removeMust(t, os.Remove(filepath.Join(root, "witself-service-host")))
+				}
 			}
 			lastTree := serviceTree(t, root)
 			c.manager = func() localcell.ServiceAdapter { return m }
@@ -615,7 +769,7 @@ func TestRegisterSelectionChanges(t *testing.T) {
 					expire()
 				}
 			}
-			reported := first.Generation
+			reported := payload.Generation
 			const journal = "payload/handoff.json"
 			advanceRevision := func(record map[string]any, field string) uint64 {
 				t.Helper()
@@ -689,6 +843,32 @@ func TestRegisterSelectionChanges(t *testing.T) {
 						record, err := lockfile.EncodeInstallationRecord(root, strconv.Itoa(os.Geteuid()), "lc_bbcdefghijklmnop")
 						removeMust(t, err)
 						removeWrite(t, root, removeMarker, record)
+					case "entry_text", "applied_entry_text":
+						// Both texts match the same activation. Only the entry text changes.
+						registerEntryLink(t, root, first)
+					case "entry_kind":
+						// The absent entry and foreign file both have empty link text.
+						removeWrite(t, root, "witself-service-host", nil)
+					case "applied_generation":
+						repairEntryJournal(t, root, func(active string, rows map[string]any) {
+							// Change just the generation name in the observed activation pairs.
+							const renamed = "stable-99-0000000000000000"
+							record := rows[active].(map[string]any)
+							receipt := record["receipt"].(map[string]any)
+							receipt["generation"] = renamed
+							receipt["host"] = fixtureServiceMember(root, renamed)
+							delete(rows, active)
+							rows[renamed] = record
+						})
+					case "applied_predecessor":
+						repairEntryJournal(t, root, func(active string, rows map[string]any) {
+							// Keep the active pair, its publication revision and the entry.
+							pred := rows[active].(map[string]any)["predecessor"].(map[string]any)
+							n, err := strconv.ParseUint(string(pred["activation_revision"].(json.Number)), 10, 64)
+							removeMust(t, err)
+							pred["activation_revision"] = n - 1
+							rows[pred["generation"].(string)].(map[string]any)["activation_revision"] = n - 1
+						})
 					}
 					if !row.applied {
 						lastTree = serviceTree(t, root)

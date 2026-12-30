@@ -157,7 +157,7 @@ func removeHoldPipe(t *testing.T, path string) *os.File {
 	return pipe
 }
 
-func TestRemoveReadsBindingAfterHold(t *testing.T) {
+func TestRemoveReadsSelectionAfterHold(t *testing.T) {
 	r, _, activateNext := removePairFixture(t)
 	cell, err := localcell.New(localcell.Config{Root: r.Root})
 	removeMust(t, err)
@@ -219,18 +219,18 @@ func TestRemoveReadsBindingAfterHold(t *testing.T) {
 		t.Fatalf("writer did not hold the record lock when removal reached it: %v", err)
 	}
 
-	// Publish the interrupted switch before advancing again. The binding read
-	// before HoldRecord now explains neither the active pair nor its predecessor.
+	// Publish the middle generation, then activate the newest without publishing
+	// it. Either a binding or a journal read before HoldRecord would keep removal
+	// from choosing the newest generation.
 	publish()
 	active := activateNext()
-	publish()
 	pairs, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
 	removeMust(t, err)
 	bound, state, err := readServiceBinding(r.Root)
 	removeMust(t, err)
-	if state != bindingRecord || bound.Generation != active.Generation || bound.ActivationRevision != pairs.Active.Revision ||
+	if state != bindingRecord || bound.Generation != middle.Generation || bound.ActivationRevision != pairs.Predecessor.Revision ||
 		pairs.Active.Generation != active.Generation || pairs.Predecessor.Generation != middle.Generation || old.Generation == middle.Generation {
-		t.Fatal("writer did not switch the journal and binding beyond the original pair")
+		t.Fatal("writer did not leave the middle binding beside the newest activation")
 	}
 	removeMust(t, writer.Close())
 	close(resume)

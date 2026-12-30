@@ -21,16 +21,28 @@ const removeHandoffJournal = "payload/handoff.json"
 
 func watchRemovalJournal(t *testing.T, root string) func(int) {
 	t.Helper()
+	opened := watchRemovalOpens(t, filepath.Join(root, removeHandoffJournal))
+	return func(want int) {
+		t.Helper()
+		if opens := opened(); opens != want {
+			t.Fatalf("removal opened the activation journal %d times, want %d", opens, want)
+		}
+	}
+}
+
+// watchRemovalOpens counts opens of a single file since the watch began.
+func watchRemovalOpens(t *testing.T, path string) func() int {
+	t.Helper()
 	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
 	removeMust(t, err)
 	t.Cleanup(func() { _ = unix.Close(fd) })
 	// Observe closes too so successive opens cannot coalesce into one event.
-	_, err = unix.InotifyAddWatch(fd, filepath.Join(root, removeHandoffJournal), unix.IN_OPEN|unix.IN_CLOSE_NOWRITE)
+	_, err = unix.InotifyAddWatch(fd, path, unix.IN_OPEN|unix.IN_CLOSE_NOWRITE)
 	removeMust(t, err)
-	return func(want int) {
+	opens := 0
+	return func() int {
 		t.Helper()
 		var events [4096]byte
-		opens := 0
 		for {
 			n, err := unix.Read(fd, events[:])
 			if errors.Is(err, unix.EAGAIN) {
@@ -44,9 +56,7 @@ func watchRemovalJournal(t *testing.T, root string) func(int) {
 				offset += unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(events[offset+12:]))
 			}
 		}
-		if opens != want {
-			t.Fatalf("removal opened the activation journal %d times, want %d", opens, want)
-		}
+		return opens
 	}
 }
 
@@ -115,14 +125,14 @@ func testRemoveStopPairs(t *testing.T, livePostgres func(*testing.T, string) int
 	t.Helper()
 	for _, name := range []string{
 		"predecessor_intact", "predecessor_corrupt", "predecessor_absent", "active", "older_pair",
-		"wrong_revision", "open_intent", "no_active", "damaged_journal", "damaged_active", "damaged_active_without_children",
+		"legacy_descriptor", "wrong_revision", "open_intent", "no_active", "damaged_journal", "damaged_active", "damaged_active_without_children",
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, manager, activateNext := removePairFixture(t)
 			first, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
 			removeMust(t, err)
-			activateNext()
-			if name == "older_pair" {
+			next := activateNext()
+			if name == "older_pair" || name == "legacy_descriptor" {
 				activateNext()
 			}
 			pairs, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
@@ -167,7 +177,11 @@ func testRemoveStopPairs(t *testing.T, livePostgres func(*testing.T, string) int
 			removeMust(t, err)
 			descriptor, err := cell.ServiceDescriptor()
 			removeMust(t, err)
-			removeDescribe(t, descriptor, removeEntryPayload(r.Root))
+			payload := removeEntryPayload(r.Root)
+			if name == "legacy_descriptor" {
+				payload = next
+			}
+			removeDescribe(t, descriptor, payload)
 			removePairBinding(t, r.Root, bound)
 			var pid int
 			if name == "damaged_active_without_children" {
@@ -200,6 +214,58 @@ func testRemoveStopPairs(t *testing.T, livePostgres func(*testing.T, string) int
 				t.Fatal("the removal asked the manager to remove an unregistered unit")
 			}
 		})
+	}
+}
+
+func TestRemoveDamagedStopPrograms(t *testing.T) {
+	r, manager, activateNext := removePairFixture(t)
+	manager.registered = true
+	active := activateNext()
+	pairs, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
+	removeMust(t, err)
+	removePairBinding(t, r.Root, pairs.Predecessor)
+	cell, err := localcell.New(localcell.Config{Root: r.Root})
+	removeMust(t, err)
+	descriptor, err := cell.ServiceDescriptor()
+	removeMust(t, err)
+	removeDescribe(t, descriptor, removeEntryPayload(r.Root))
+
+	// Damage a listed program other than pg_ctl so launching pg_ctl would
+	// still work if the removal skipped the complete inventory check.
+	program := filepath.Join(r.Root, "payload", active.Generation, "postgresql/postgresql/bin/psql")
+	info, err := os.Stat(program)
+	removeMust(t, err)
+	removeMust(t, os.Chmod(program, 0700))
+	removeMust(t, os.WriteFile(program, []byte("Fixture"), 0700))
+	removeMust(t, os.Chmod(program, info.Mode()))
+	generation, err := trust.LoadGeneration(r.Root, active.Generation)
+	removeMust(t, err)
+	if trust.RecheckGeneration(r.Root, generation) == nil {
+		t.Fatal("damaged program still verifies")
+	}
+
+	pid := removeLivePostgres(t, r.Root)
+	checkJournal := watchRemovalJournal(t, r.Root)
+	for attempt := 1; attempt <= 2; attempt++ {
+		result, err := Remove(t.Context(), r)
+		checkStopProgram(t, r.Root, "", err)
+		if err != RemoveBusy || result != (RemoveResult{AccountID: "account"}) {
+			t.Fatalf("removal %d: %v with %+v, want busy with the account", attempt, err, result)
+		}
+		if !removeLives(t, pid) || !manager.registered || slices.Contains(manager.calls, "remove") {
+			t.Fatalf("removal %d ended PostgreSQL or unregistered the unit", attempt)
+		}
+		checkJournal(attempt)
+	}
+	if !slices.Equal(manager.calls, []string{"inspect", "inspect"}) {
+		t.Fatalf("the manager was asked %q before PostgreSQL ended", manager.calls)
+	}
+	removeMust(t, unix.Kill(pid, unix.SIGKILL))
+	removeMust(t, unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil))
+	removeGone(t, r, "account")
+	checkStopProgram(t, r.Root, "", nil)
+	if manager.registered || !slices.Contains(manager.calls, "remove") {
+		t.Fatal("the unit survived removal after PostgreSQL ended")
 	}
 }
 

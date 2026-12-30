@@ -572,8 +572,8 @@ const localRemoveFaultAdvice = "A service host of this installation is still run
 // ending it by hand is a way out that needs no other command. The number can
 // belong to another program by now, so both texts say to make sure first.
 const (
-	localRemoveBindingRepairAdvice = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
-	localRemoveBindingAdvice       = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	localRemoveBindingRepairAdvice = "PostgreSQL of this installation may still be running. The record binding.json is missing or damaged. It is one of the records removal uses to choose the programs that stop PostgreSQL. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	localRemoveBindingAdvice       = "PostgreSQL of this installation may still be running. The record binding.json is missing or damaged. It is one of the records removal uses to choose the programs that stop PostgreSQL. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
 )
 
 // Without the manager, removal sees only the unit folders this login searches.
@@ -593,7 +593,7 @@ var localServiceMessages = map[install.ServiceReason]string{
 	install.ServiceManagerUnavailable:  "The systemd user manager is unavailable. You can run witself local start in the foreground. You can remove a cell without the manager if it was never registered or its unit files are gone.",
 	install.ServiceRegistrationFailed:  "Registration could not be confirmed. The unit may already exist.",
 	install.ServiceExecFailed:          "The service host could not be launched.",
-	install.ServiceRegisteredUnhealthy: "The unit is registered, but its host did not become healthy.",
+	install.ServiceRegisteredUnhealthy: "Witself could not confirm the host's health.",
 	install.ServiceStatusUnavailable:   "The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in.",
 }
 

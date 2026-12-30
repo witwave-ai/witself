@@ -382,8 +382,9 @@ func repeat() { readServiceBinding() }
 
 func TestServiceSelectionReaders(t *testing.T) {
 	for name, want := range map[string]map[string][]string{
-		"ReadActivationPairs":  {"internal/localcell/install/binding_linux.go": {"readServiceSelection"}, "internal/localcell/install/remove_linux.go": {"chooseStopGeneration"}},
-		"readServiceSelection": {"internal/localcell/install/binding_linux.go": {"readServiceSelection"}, "internal/localcell/install/service_linux_amd64.go": {"observe", "observe"}},
+		"ReadActivationPairs":        {"internal/localcell/install/remove_linux.go": {"chooseStopGeneration"}},
+		"ReadRegistrationActivation": {"internal/localcell/install/service_linux_amd64.go": {"serviceDefaults"}},
+		"readServiceSelection":       {"internal/localcell/install/binding_linux.go": {"readServiceSelection"}, "internal/localcell/install/service_linux_amd64.go": {"observe", "observe"}},
 	} {
 		if got := repairOrderRepository(t, name); !reflect.DeepEqual(got, want) {
 			t.Errorf("callers of %s: %v, want %v", name, got, want)

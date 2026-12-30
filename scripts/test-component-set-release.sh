@@ -275,6 +275,7 @@ if [[ $1 == test ]]; then
       proof-rename:marked) name=$suite/renamed ;;
       proof-fail:exec_failure) action=fail; result=fail ;;
       proof-missing:other) continue ;;
+      proof-missing-previous-binding:previous_binding) continue ;;
       proof-missing-previous-pair:previous_binding_and_entry) continue ;;
       proof-wrong-package:repeated)
         pkg=example.invalid/other event run "$name"
@@ -705,7 +706,7 @@ for bad in set-app service-host server worker modified revision INTERP DYNAMIC e
   rm -rf "$pack" "$records"
 done
 suite=TestHostHandoverRelease
-for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-missing-previous-pair \
+for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-missing-previous-binding proof-missing-previous-pair \
   proof-wrong-package proof-json proof-parent proof-parent-missing proof-mac proof-arm proof-host \
   proof-status proof-archive-changed; do
   case $bad in
@@ -714,6 +715,7 @@ for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-mi
     proof-fail) expected="handover proof failed for $suite/exec_failure" ;;
     proof-empty|proof-json) expected="handover proof failed for $suite/own" ;;
     proof-missing) expected="handover proof failed for $suite/other" ;;
+    proof-missing-previous-binding) expected="handover proof failed for $suite/previous_binding" ;;
     proof-missing-previous-pair) expected="handover proof failed for $suite/previous_binding_and_entry" ;;
     proof-wrong-package) expected="handover proof failed for $suite/repeated" ;;
     proof-parent|proof-parent-missing) expected="handover proof failed for $suite" ;;

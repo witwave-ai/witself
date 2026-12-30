@@ -745,12 +745,11 @@ The record is one JSON object with four members: `version` (1), `generation`,
 generation.
 
 When removal has to stop programs of the cell without its host, it uses the
-activated generation's programs if the settled journal confirms that the binding
-names the activated generation or the one it directly replaced, at that
-generation's activation revision. With any other usable binding, removal uses
-the programs of the generation that the binding names.
-If the chosen generation cannot be verified, removal has no programs to stop
-PostgreSQL.
+activated generation's programs when the installation's records and the journal
+can be verified and the binding names the activated generation or the one it
+directly replaced at that generation's activation revision. Otherwise a usable
+binding selects the generation it names. If the chosen generation cannot be
+verified, removal has no programs to stop PostgreSQL.
 
 For `Republish`, a record that names the activated generation and its activation
 revision is right. One that names another pair gets the activated generation's
@@ -758,8 +757,9 @@ pair and the next `record_revision`, whatever it named before. One that is
 missing or damaged, or that names another pair and has the greatest
 `record_revision`, is written new with `record_revision` 1, but only if
 `service/descriptor.json` has the adapter `systemd-user` and names the root's
-entry as its host. The first preparation of a start writes the binding and then the
-descriptor that names the entry. `Republish` never creates the folder `service`.
+entry as its host. The first preparation by `start` or `register` writes the
+binding and then the descriptor that names the entry. Later starts leave the
+binding as it is. `Republish` never creates the folder `service`.
 
 `Republish` looks at the record twice. The first look stands before the entry is
 changed and only refuses. If what stands at the name is not a regular file of
@@ -783,7 +783,8 @@ inode numbers. An unreadable or invalid binding or entry also prevents
 retirement. Retirement checks the generation, host path, arguments, file size
 and SHA-256 against the saved record. `witself local repair`
 writes a damaged binding again when the `systemd-user` descriptor names the
-installation's entry. Without a descriptor the first start writes the binding.
+installation's entry. The first preparation writes the binding before publishing
+the descriptor.
 For a descriptor that names a generation's host, the damaged binding stays
 until removal.
 B3 native process-reference observation is Linux-only; unsupported hosts refuse retirement; their native process fixture is NOT RUN.
@@ -804,8 +805,8 @@ does not resolve PATH. The harness's `payload activate --launch-check` calls
 `VerifyPayloadIdentity` to reopen the host and reject a changed identity,
 observed content change or symlink substitution. `Activate` reopens and checks
 the host, closes its handle, and returns a pathname. It does not execute the
-host. The service record that a first start writes does not hold this payload:
-it names the installation's entry and a placeholder generation. `binding.json`
+host. The first preparation writes a service record naming the installation's
+entry and a placeholder generation. `binding.json`
 names the activated generation once its publication has succeeded; until then
 the activation journal decides.
 
@@ -840,6 +841,11 @@ follows the link to make that check. When the link target is gone, starting
 through the link itself fails before the host can run. The binding can name
 either exact activation. Starting leaves the entry and binding as they were.
 While the cell is stopped, `witself local repair` can bring both up to date.
+
+Registration reads the entry's kind and exact text along with the activation
+and binding before and after asking the live host. It retries a change between
+the readings. For equal readings, it checks the entry against the active and
+directly replaced host receipts by the same rule as the running host.
 
 `VerifyPayloadIdentity` proves at check time that it refuses a host file whose
 identity differs from the receipt's, and a symlink.

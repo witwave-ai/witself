@@ -156,18 +156,20 @@ func predecessorReceipt(journal HandoffJournal, predecessor HandoffPredecessor) 
 	return nil
 }
 
-func hostEntryMatches(root string, active Generation, entry installationEntryFound, previous *ActivationReceipt) bool {
+func hostEntryMatches(root string, entry installationEntryFound, active, previous *ActivationReceipt) bool {
 	if entry.kind != installationEntryValid {
 		return false
 	}
-	if entry.text == installationEntryText(active.Name, active.Host) {
-		return true
+	for _, receipt := range []*ActivationReceipt{active, previous} {
+		if receipt == nil || !handoverReceipt(root, receipt) {
+			continue
+		}
+		member, ok := strings.CutPrefix(receipt.Host, root+string(filepath.Separator))
+		if ok && entry.text == filepath.ToSlash(member) {
+			return true
+		}
 	}
-	if previous == nil || !handoverReceipt(root, previous) {
-		return false
-	}
-	member, ok := strings.CutPrefix(previous.Host, root+string(filepath.Separator))
-	return ok && entry.text == member
+	return false
 }
 
 func handoverReceipt(root string, receipt *ActivationReceipt) bool {
