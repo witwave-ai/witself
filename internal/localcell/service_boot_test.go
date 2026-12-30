@@ -4,8 +4,46 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
 )
+
+func TestServiceBootStartUpdateAdmission(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux update admission")
+	}
+	for _, bootKind := range []string{"old", "first", "same"} {
+		for _, state := range []string{"open", "fence", "both", "torn"} {
+			t.Run(bootKind+"/"+state, func(t *testing.T) {
+				c, d, boot := serviceMaintenanceBootFixture(t, bootKind)
+				want := seedServiceStartUpdate(t, c, state)
+				before := serviceMaintenanceSnapshot(t, c)
+				if got := c.reconcileServiceBoot(t.Context()); got != want {
+					t.Fatalf("boot reconciliation returned %v, want %v", got, want)
+				}
+				if want != nil {
+					serviceMaintenanceUnchanged(t, c, before)
+					return
+				}
+				var record serviceBootRecord
+				if err := readJSON(t.Context(), c.path("service", "boot.json"), &record); err != nil ||
+					record != (serviceBootRecord{d.InstallationID, boot}) {
+					t.Fatal("torn opener prevented completion of boot reconciliation")
+				}
+				if bootKind == "old" {
+					for _, name := range []string{"postgres.json", "server.json", "worker.json"} {
+						if _, err := os.Lstat(c.path("run", name)); !errors.Is(err, os.ErrNotExist) {
+							t.Fatal("stale boot process record survived")
+						}
+					}
+					if _, err := os.Lstat(c.path("pg", "postmaster.pid")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("stale postmaster record survived")
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestServiceWindowsOldBootRecordPermutations(t *testing.T) {
 	const oldBoot = "windows:11111111-1111-1111-1111-111111111111"

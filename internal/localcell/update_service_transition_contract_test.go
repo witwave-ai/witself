@@ -21,6 +21,7 @@ if state == "running" {
  if d.DesiredState == "maintenance" { return ErrServiceDesiredState }
  if _, err := os.Lstat(c.path("service", "transition.json")); !errors.Is(err, os.ErrNotExist) { return ErrServiceDesiredState }
  ` + maintenanceReleasedAdmissionStatement + `
+ ` + linuxStartUpdateLineAdmissionStatement + `
 }
 d.DesiredState, d.Revision = state, d.Revision+1
 return c.writeServiceDescriptor(d)`

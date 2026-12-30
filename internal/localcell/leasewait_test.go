@@ -225,7 +225,7 @@ var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).
 (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeOwnedServiceControlEndpointBy
 (*Cell).validateHostExitEndpoint (*Cell).readHostExitEndpoint (*Cell).validateServiceControlEndpoint (*Cell).listenRunServiceControl (*Cell).listenServiceControl
 (*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).proveStopped (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
-serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterRepairAdmission serviceAdapterAdmissionForStep serviceAdapterExistingLocks (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).cleanupPartial
+serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterRepairAdmission serviceAdapterAdmissionForStep serviceAdapterExistingLocks (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).admitStartEffect
 (*launchdAgentAdapter).ownedPlist (*launchdAgentAdapter).cleanupPartial
 (*Cell).serviceHostExitIdentity (*Cell).validateHostExitEnvelope (*Cell).newHostExitEnvelope (*Cell).serviceHostLeaseHeld (*Cell).retainServiceExitHost (*Cell).exitServiceHostForRemoval
 (*Cell).acquireServiceLease (*Cell).acquireServiceLeaseWithBoot (*Cell).acquireServiceLeaseForPlatform
@@ -355,7 +355,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_process_linux.go:runUpdateProcessHelper":              "readUpdatePermit readUpdatePermit",
 	"update_process_linux.go:updateProcessHolds":                  "checkUpdateStore",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Inspect":    "ownedUnit",
-	"service_systemd_adapter.go:(*systemdUserAdapter).Apply":      "cleanupPartial maintenanceFenceAllows ownedUnit serviceAdapterAdmission",
+	"service_systemd_adapter.go:(*systemdUserAdapter).Apply":      "admitStartEffect admitStartEffect admitStartEffect admitStartEffect admitStartEffect admitStartEffect cleanupPartial maintenanceFenceAllows ownedUnit serviceAdapterAdmission updateLineAllows",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Remove":     "exitServiceHostForRemoval maintenanceFenceAllows ownedUnit serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
 	"service_systemd_adapter.go:(*systemdUserAdapter).ownedUnit":  "openPlainReader",
 	"service_launchd.go:(*launchdAgentAdapter).Inspect":           "ownedPlist",
@@ -405,7 +405,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_progress.go:(updateStore).writeUpdateDerived":           "checkUpdateStore readUpdateDerivedIntent readUpdateLog settleUpdateProgress writeUpdateStoreRecord",
 	"update_terminal.go:(updateStore).advanceUpdateTerminal":        "checkUpdateMaintenancePreparation checkUpdateStore checkUpdateStore checkUpdateStore closeUpdateLog observeUpdateProgress publishUpdateMaintenance readUpdateLog readUpdateProgressRecord readUpdateStoreBytes readUpdateStoreBytes readUpdateStoreBytes settleUpdateLog settleUpdateStoreRecord writeUpdateStoreRecord",
 
-	"service_systemd_adapter.go:(*systemdUserAdapter).RepairEnablement": "maintenanceFenceAllows ownedUnit serviceAdapterRepairAdmission",
+	"service_systemd_adapter.go:(*systemdUserAdapter).admitStartEffect": "maintenanceFenceAllows updateLineAllows",
+	"service_systemd_adapter.go:(*systemdUserAdapter).RepairEnablement": "admitStartEffect admitStartEffect admitStartEffect maintenanceFenceAllows ownedUnit serviceAdapterRepairAdmission updateLineAllows",
 	// The removal drain's lease waits end with the remover's own context (LC-LEASE-2E2-F1, N9).
 	"service_windows_task.go:(*windowsLogonTaskAdapter).Remove": "exitServiceHostForRemoval",
 	"lifecycle.go:(*Cell).Remove":                               "exitServiceHostForRemoval",
@@ -446,7 +447,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_boot.go:(*Cell).startServicePostgres": "bindServiceProcessBoot",
 
 	"service_boot.go:(*Cell).reconcileServiceBoot":                     "own reconcileServiceBootLocked",
-	"service_boot.go:(*Cell).reconcileServiceBootLocked":               "maintenanceFenceAllows readJSON reconcileStartBoot serviceDescriptor",
+	"service_boot.go:(*Cell).reconcileServiceBootLocked":               "maintenanceFenceAllows readJSON reconcileStartBoot serviceDescriptor updateLineAllows",
 	"service_boot.go:(*Cell).reconcileStartBoot":                       "postmaster readJSON reconcileOldBoot",
 	"service_boot.go:(*Cell).reconcileOldBoot":                         "checkOldPostmaster postmaster readJSON",
 	"service_boot.go:(*Cell).checkOldPostmaster":                       "readRegular",
@@ -456,10 +457,10 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_control.go:(*Cell).readServiceControlSecret":              "serviceControlSecretBy",
 	"service_control.go:(*Cell).serveServiceControlForPlatform":        "listenRunServiceControl readServiceControlSecret removeServiceControlEndpoint",
 	"service_control_exit.go:(*Cell).startHostExitRequest":             "readServiceControlSecret validateHostExitEndpoint",
-	"service_descriptor.go:(*Cell).PrepareService":                     "maintenanceFenceAllows own readManifest serviceControlSecret serviceControlSecret serviceDescriptor",
+	"service_descriptor.go:(*Cell).PrepareService":                     "maintenanceFenceAllows own readManifest serviceControlSecret serviceControlSecret serviceDescriptor updateLineAllows",
 	"service_descriptor.go:(*Cell).RepairService":                      "maintenanceFenceAllows own serviceDescriptor",
 	"service_descriptor.go:(*Cell).SetServiceDesiredState":             "own setServiceDesiredStateLocked",
-	"service_binding.go:(*Cell).AdmitServicePreparation":               "maintenanceFenceAllows",
+	"service_binding.go:(*Cell).AdmitServicePreparation":               "maintenanceFenceAllows updateLineAllows",
 	"service_binding.go:(*Cell).readServiceBinding":                    "openRegularBy",
 	"service_foreground.go:(*heldServiceLease).admit":                  "readServiceBinding",
 	"service_descriptor.go:(*Cell).commitServiceFault":                 "own serviceDescriptor",
@@ -469,7 +470,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_descriptor.go:(*Cell).serviceDescriptor":                  "readServiceDescriptor",
 	"service_descriptor.go:(*Cell).serviceDescriptorForOwner":          "readServiceDescriptorForOwner",
 	"service_descriptor.go:(*Cell).serviceStartFence":                  "serviceDescriptor",
-	"service_descriptor.go:(*Cell).setServiceDesiredStateLocked":       "maintenanceFenceAllows serviceDescriptor",
+	"service_descriptor.go:(*Cell).setServiceDesiredStateLocked":       "maintenanceFenceAllows serviceDescriptor updateLineAllows",
+	"update_writer.go:(*Cell).AdmitServiceRegistration":                "maintenanceFenceAllows updateLineAllows",
 	"update_writer.go:(*Cell).updateLineAllows":                        "readJournal",
 	"service_descriptor.go:(*Cell).setServiceFaulted":                  "commitServiceFault",
 	"service_maintenance.go:(*Cell).serviceMaintenanceObservation":     "maintenanceFenceAllows own readServiceDescriptor",

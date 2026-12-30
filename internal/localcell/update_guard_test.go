@@ -90,6 +90,9 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	for key := range inventory {
 		helpers[key.name] = true
 	}
+	for _, name := range []string{"updateLineAllows", "ErrUpdateOpen", "AdmitServiceRegistration", "admitStartEffect"} {
+		helpers[name] = true
+	}
 	// Only a dark caller can construct the survey receiver. Its test wrapper
 	// uses the held runner without an operation hold.
 	inventory[updateDeclarationKey{"process_census_linux.go", "processSurvey", "run"}] = true
@@ -261,13 +264,13 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			}
 			return true
 		})
-		inspect := func(node ast.Node, owner string, admissions map[*ast.SelectorExpr]bool) {
+		inspect := func(node ast.Node, owner string, admissions map[ast.Node]bool) {
 			ast.Inspect(node, func(child ast.Node) bool {
+				if admissions[child] {
+					return false
+				}
 				switch child := child.(type) {
 				case *ast.SelectorExpr:
-					if admissions[child] {
-						return false
-					}
 					if helpers[child.Sel.Name] {
 						violations = append(violations, fmt.Sprintf("%s: %s selects update helper %s", name, owner, child.Sel.Name))
 						if child.Sel.Name == "maintenanceFenceAllows" {
@@ -303,16 +306,23 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 				if declaration.Name.Name == "Update" || declaration.Name.Name == "repairUpdate" {
 					violations = append(violations, name+": public update or Repair bridge was reintroduced")
 				}
-				if inventory[updateDeclarationKey{name, updateReceiverName(declaration), declaration.Name.Name}] {
+				key := updateDeclarationKey{name, updateReceiverName(declaration), declaration.Name.Name}
+				if inventory[key] {
 					continue
 				}
-				if helpers[declaration.Name.Name] {
+				startReader := key == (updateDeclarationKey{"update_writer.go", "Cell", "updateLineAllows"})
+				registration := key == (updateDeclarationKey{"update_writer.go", "Cell", "AdmitServiceRegistration"})
+				startEffect := key == (updateDeclarationKey{"service_systemd_adapter.go", "systemdUserAdapter", "admitStartEffect"})
+				if helpers[key.name] && !startReader && !registration && !startEffect {
 					violations = append(violations, name+": non-inventoried declaration reuses update helper "+declaration.Name.Name)
 				}
 				if declaration.Body != nil {
-					admissions := updateOrdinaryAdmissions(name, declaration)
+					admissions := updateAllOrdinaryAdmissions(name, declaration)
 					if declaration.Name.Name == "setServiceDesiredStateLocked" && !transitionClosureValid {
 						admissions = nil
+					}
+					if startReader {
+						admissions = updateStartOpenAnswer(declaration)
 					}
 					inspect(declaration.Body, declaration.Name.Name, admissions)
 				}
@@ -411,8 +421,8 @@ func updateExitProofViolations(name string, declaration ast.Decl) []string {
 	return violations
 }
 
-// Keep update execution unreachable. The eight existing admissions, health and
-// the negative scheduling observation have individually pinned owner holds.
+// Keep update execution unreachable. Start gates may read the update journal at
+// individually pinned sites under the existing holds.
 func TestUpdateFoundationsRemainUnwired(t *testing.T) {
 	sources := admissionReadSources(t)
 	if failures := maintenanceAdmissionOwnerInventory(sources); len(failures) != 0 {
@@ -525,6 +535,35 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 						t.Fatalf("flagged = %v, want %v: %v", got, tc.flagged, violations)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestUpdateStartAdmissionGuardFixtures(t *testing.T) {
+	const shipped = "unexpected.go"
+	for _, row := range []struct {
+		name, body, violation string
+	}{
+		{"health_borrows_reader", `func (c *Cell) health() { _ = c.updateLineAllows }`, "health selects update helper updateLineAllows"},
+		{"repair_borrows_registration", `func (c *Cell) repair() { _ = c.AdmitServiceRegistration }`, "repair selects update helper AdmitServiceRegistration"},
+		{"stop_borrows_adapter_admission", `func (a *systemdUserAdapter) stop() { _ = a.admitStartEffect }`, "stop selects update helper admitStartEffect"},
+		{"status_borrows_open_answer", `func status() error { return ErrUpdateOpen }`, "status references update helper ErrUpdateOpen"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n",
+				shipped:           "package localcell\n" + row.body + "\n",
+			}
+			want := []string{shipped + ": " + row.violation}
+			if strings.Contains(row.violation, " selects ") {
+				reference := strings.Replace(row.violation, " selects ", " references ", 1)
+				want = append([]string{shipped + ": " + reference}, want...)
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("unexpected admission references %v, want %v", got, want)
+				}
 			}
 		})
 	}
@@ -858,9 +897,33 @@ func TestUpdateCleanTailSourceContract(t *testing.T) {
 	}
 }
 
-// updateOrdinaryAdmissions exempts only one direct, literal-zero admission in
-// each explicitly owned lifecycle or service body. It never exempts the body itself.
+// updateOrdinaryAdmissions supplies the fence nodes for the separate fence
+// contracts, which count these admissions independent of journal reads.
 func updateOrdinaryAdmissions(file string, fn *ast.FuncDecl) map[*ast.SelectorExpr]bool {
+	fences := make(map[*ast.SelectorExpr]bool)
+	for node := range updateAllOrdinaryAdmissions(file, fn) {
+		if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "maintenanceFenceAllows" {
+			fences[selector] = true
+		}
+	}
+	return fences
+}
+
+// updateAllOrdinaryAdmissions exempts the pinned fence and, for a start owner,
+// its immediately following journal admission. It never exempts the body itself.
+func updateAllOrdinaryAdmissions(file string, fn *ast.FuncDecl) map[ast.Node]bool {
+	key := updateDeclarationKey{file, updateReceiverName(fn), fn.Name.Name}
+	if key == (updateDeclarationKey{"update_writer.go", "Cell", "AdmitServiceRegistration"}) {
+		return updateStartHelperAdmissions(fn, maintenanceReleasedAdmissionStatement+`
+if err := c.updateLineAllows(ctx); err != nil { return err }
+return nil`, "c")
+	}
+	if key == (updateDeclarationKey{"service_systemd_adapter.go", "systemdUserAdapter", "admitStartEffect"}) {
+		return updateStartHelperAdmissions(fn, `
+if a.beforeStartEffect != nil { a.beforeStartEffect(effect) }
+if err := cell.maintenanceFenceAllows(ctx, 0); err != nil { return err }
+return cell.updateLineAllows(ctx)`, "cell")
+	}
 	if ordinaryMaintenanceAdmissionOwner(file, fn) != "" {
 		return nil
 	}
@@ -877,13 +940,14 @@ func updateOrdinaryAdmissions(file string, fn *ast.FuncDecl) map[*ast.SelectorEx
 			return nil
 		}
 	}
-	var admitted []*ast.SelectorExpr
+	var fenceIndex int
+	var fence *ast.SelectorExpr
 	statements := fn.Body.List
 	if fn.Name.Name == "setServiceDesiredStateLocked" {
-		// Only the exact six-statement setter predicate permits this one nested path.
+		// Only the full setter predicate permits this one nested path.
 		statements = fn.Body.List[3].(*ast.IfStmt).Body.List
 	}
-	for _, statement := range statements {
+	for index, statement := range statements {
 		conditional, ok := statement.(*ast.IfStmt)
 		if !ok || conditional.Else != nil || len(conditional.Body.List) != 1 {
 			continue
@@ -933,12 +997,109 @@ func updateOrdinaryAdmissions(file string, fn *ast.FuncDecl) map[*ast.SelectorEx
 		if !ok || result.Obj != errIdent.Obj {
 			continue
 		}
-		admitted = append(admitted, selector)
+		if fence != nil {
+			return nil
+		}
+		fenceIndex, fence = index, selector
 	}
-	if len(admitted) != 1 {
+	if fence == nil {
 		return nil
 	}
-	return map[*ast.SelectorExpr]bool{admitted[0]: true}
+	admissions := map[ast.Node]bool{fence: true}
+	if fenceIndex+1 >= len(statements) {
+		return admissions
+	}
+	switch key {
+	case updateDeclarationKey{"service_binding.go", "Cell", "AdmitServicePreparation"}:
+		addUpdateStartSelectors(admissions, fn, statements[fenceIndex+1], "c", "updateLineAllows",
+			`if err := c.updateLineAllows(ctx); err != nil { return err }`)
+	case updateDeclarationKey{"service_descriptor.go", "Cell", "PrepareService"},
+		updateDeclarationKey{"service_descriptor.go", "Cell", "setServiceDesiredStateLocked"},
+		updateDeclarationKey{"service_boot.go", "Cell", "reconcileServiceBootLocked"}:
+		addUpdateStartSelectors(admissions, fn, statements[fenceIndex+1], "c", "updateLineAllows",
+			`if runtime.GOOS == "linux" { if err := c.updateLineAllows(ctx); err != nil { return err } }`)
+	case updateDeclarationKey{"service_systemd_adapter.go", "systemdUserAdapter", "Apply"}:
+		addUpdateStartSelectors(admissions, fn, statements[fenceIndex+1], "cell", "updateLineAllows",
+			`if err := cell.updateLineAllows(ctx); err != nil { return err }`)
+		collectUpdateStartEffects(admissions, fn, ownerBinding)
+	case updateDeclarationKey{"service_systemd_adapter.go", "systemdUserAdapter", "RepairEnablement"}:
+		addUpdateStartSelectors(admissions, fn, statements[fenceIndex+1], "cell", "updateLineAllows",
+			`if err := cell.updateLineAllows(ctx); err != nil { return false, err }`)
+		collectUpdateStartEffects(admissions, fn, ownerBinding)
+	}
+	return admissions
+}
+
+func updateStartOpenAnswer(fn *ast.FuncDecl) map[ast.Node]bool {
+	admissions := make(map[ast.Node]bool)
+	want := admissionStatements(`
+if progress.pending != nil && progress.pending.Operation == "update" { return ErrUpdateOpen }`)[0]
+	for _, statement := range fn.Body.List {
+		if admissionNodeText(statement) == want {
+			conditional := statement.(*ast.IfStmt)
+			admissions[conditional.Body.List[0].(*ast.ReturnStmt).Results[0]] = true
+		}
+	}
+	return admissions
+}
+
+func updateStartHelperAdmissions(fn *ast.FuncDecl, body, receiver string) map[ast.Node]bool {
+	want := admissionStatements(body)
+	if len(fn.Body.List) != len(want) {
+		return nil
+	}
+	admissions := make(map[ast.Node]bool)
+	for index, statement := range fn.Body.List {
+		if admissionNodeText(statement) != want[index] {
+			return nil
+		}
+		addUpdateStartSelectors(admissions, fn, statement, receiver, "maintenanceFenceAllows", "")
+		addUpdateStartSelectors(admissions, fn, statement, receiver, "updateLineAllows", "")
+	}
+	return admissions
+}
+
+func addUpdateStartSelectors(admissions map[ast.Node]bool, fn *ast.FuncDecl, statement ast.Stmt, receiver, name, shape string) {
+	if shape != "" && admissionNodeText(statement) != admissionStatements(shape)[0] {
+		return
+	}
+	ast.Inspect(statement, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok || len(call.Args) == 0 || !leaseWaitOwnContext(fn, call.Args[0]) {
+			return true
+		}
+		selector, ok := call.Fun.(*ast.SelectorExpr)
+		if ok && selector.Sel.Name == name && admissionNodeText(selector.X) == receiver {
+			admissions[selector] = true
+		}
+		return true
+	})
+}
+
+// The adapter's source contract pins every effect and its refusal. This
+// inventory only grants direct calls on the admitted adapter and cell.
+func collectUpdateStartEffects(admissions map[ast.Node]bool, fn *ast.FuncDecl, cell *ast.Ident) {
+	ast.Inspect(fn.Body, func(node ast.Node) bool {
+		if _, closure := node.(*ast.FuncLit); closure {
+			return false
+		}
+		call, ok := node.(*ast.CallExpr)
+		if !ok || len(call.Args) != 3 || !leaseWaitOwnContext(fn, call.Args[0]) {
+			return true
+		}
+		selector, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || selector.Sel.Name != "admitStartEffect" {
+			return true
+		}
+		adapter, adapterOK := selector.X.(*ast.Ident)
+		bound, boundOK := call.Args[1].(*ast.Ident)
+		effect, effectOK := call.Args[2].(*ast.BasicLit)
+		if adapterOK && adapter.Obj == fn.Recv.List[0].Names[0].Obj && boundOK && bound.Obj == cell.Obj &&
+			effectOK && effect.Kind == token.STRING {
+			admissions[selector] = true
+		}
+		return true
+	})
 }
 
 // Only released checkpoint owners and the context-aware service admissions pass their own context.

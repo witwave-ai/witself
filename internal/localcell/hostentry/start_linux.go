@@ -77,6 +77,7 @@ func Prepare(ctx context.Context, root, installationID string) error {
 	if len(filepath.Join(root, "service", "control.sock")) > 107 {
 		return errors.New("localcell: control socket path is too long")
 	}
+	// Update recovery belongs here before preparation chooses a generation.
 	// InspectHandoff can reconcile an interrupted activation. Keep this lookup
 	// read-only until Open pins the installation and confirms its identity.
 	generation, err := trust.ReadActivatedGeneration(ctx, root)
@@ -125,6 +126,9 @@ func prepareObservedGeneration(ctx context.Context, root, installationID, genera
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := cell.AdmitServicePreparation(ctx); err != nil {
+			return err
+		}
 		if err := start.Revalidate(ctx); err != nil {
 			return err
 		}
@@ -133,6 +137,10 @@ func prepareObservedGeneration(ctx context.Context, root, installationID, genera
 		}
 	case err != nil:
 		return err
+	case state.Interrupted != nil && state.Interrupted.Operation == "update":
+		if err := cell.AdmitServicePreparation(ctx); err != nil {
+			return err
+		}
 	}
 	if err := cell.PrepareService(ctx, localcell.ServiceDescriptor{
 		Adapter: "systemd-user", DesiredState: "stopped",

@@ -139,6 +139,10 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:copyProbe:(updateStore).readUpdateCopy"}},
 	{"update_copy_removal_alias", [][4]string{{"process_linux.go", "append", "", "\nvar copyProbe = (updateStore).removeUpdateCopy\n"}},
 		[]string{"ref:process_linux.go:copyProbe:(updateStore).removeUpdateCopy"}},
+	{"start_guard_reader_alias", [][4]string{{"service_health.go", "append", "", "\nvar startReader = (*Cell).updateLineAllows\n"}},
+		[]string{"ref:service_health.go:startReader:(*Cell).updateLineAllows"}},
+	{"start_guard_registration_alias", [][4]string{{"service_health.go", "append", "", "\nvar registrationGuard = (*Cell).AdmitServiceRegistration\n"}},
+		[]string{"ref:service_health.go:registrationGuard:(*Cell).AdmitServiceRegistration"}},
 	{"update_stage_ticket_place_alias", [][4]string{{"update_selector.go", "append", "", "\nvar stageTicketPlaceProbe = update.StageTicket.SweepPlace\n"}},
 		[]string{"ref:update_selector.go:stageTicketPlaceProbe:(github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace"}},
 	{"file_removed", [][4]string{{"doc.go", "-", "", ""}}, []string{"file:doc.go"}},
@@ -496,6 +500,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const sqlEvidence = "internal/localcell/update/sql_evidence.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const terminal = "internal/localcell/update_terminal.go"
+	const startGuard = "internal/localcell/update_writer.go"
+	const registration = "internal/localcell/install/registration_linux.go"
+	const serviceLaunch = "internal/localcell/install/service_linux_amd64.go"
 	projectionOwners := []string{
 		"(*updateSession).projectEntry", "(*updateSession).projectBinding", "(*updateSession).projectUpdateName", "(*updateSession).projectionCheck",
 		"(*updateSession).projectServiceBinding", "projectionPair", "projectionRelease", "projectionEntryState", "projectionBindingState", "settleProjection",
@@ -539,6 +546,13 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
 					path == stableLock && owner == "(*Guard).RevalidateAt"
 				function, isFunction := node.(*ast.FuncDecl)
+				var registrationAdmission *ast.Ident
+				if path == registration && owner == "recordRegistration" && isFunction {
+					registrationAdmission = registrationStartAdmission(function)
+					if registrationAdmission == nil {
+						t.Errorf("%s: missing registration admission under the owner lock", path)
+					}
+				}
 				if isFunction && (path == pair || path == record || entryDeclaration) {
 					if function.Body == nil {
 						return
@@ -552,6 +566,12 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					}
 					var referenced bool
 					switch id.Name {
+					case "AdmitServiceRegistration":
+						declaration := path == startGuard && owner == "(*Cell).AdmitServiceRegistration" && isFunction && id == function.Name
+						referenced = !declaration && id != registrationAdmission
+					case "ErrUpdateOpen":
+						referenced = (path != startGuard || owner != "ErrUpdateOpen" && owner != "(*Cell).updateLineAllows") &&
+							(path != serviceLaunch || owner != "serviceFailure")
 					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession", "WithUpdateHost", "PublishUpdateRecord", "SettleUpdateRecord":
 						referenced = true
 					case "PublishActivationIntent", "PublishActivationCommit":
@@ -782,6 +802,65 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The single registration admission belongs immediately after the owner lock
+// and before either inspecting or publishing the registration record.
+const registrationStartPrefix = `
+root := d.Root
+paths := plannedPaths(adapter, d)
+if !paths.valid(d.InstallationID) { return false, ServiceConflict }
+owner, err := lockfile.AcquireExisting(ctx, root, ".owner.lock")
+for err == lockfile.ErrBusy && wait != nil && wait(ctx) {
+ owner, err = lockfile.AcquireExisting(ctx, root, ".owner.lock")
+}
+if err != nil { return false, err }
+defer func() { _ = owner.Close() }()
+cell, err := localcell.New(localcell.Config{Root: root})
+if err != nil { return false, ServiceConflict }
+if err := cell.AdmitServiceRegistration(ctx); err != nil { return false, err }
+`
+
+func registrationStartAdmission(fn *ast.FuncDecl) *ast.Ident {
+	want := admissionStatements(registrationStartPrefix)
+	if fn.Body == nil || len(fn.Body.List) < len(want) {
+		return nil
+	}
+	for index, statement := range want {
+		if admissionNodeText(fn.Body.List[index]) != statement {
+			return nil
+		}
+	}
+	last := fn.Body.List[len(want)-1].(*ast.IfStmt)
+	return last.Init.(*ast.AssignStmt).Rhs[0].(*ast.CallExpr).Fun.(*ast.SelectorExpr).Sel
+}
+
+func TestRegistrationStartAdmissionRows(t *testing.T) {
+	const gate = "if err := cell.AdmitServiceRegistration(ctx); err != nil { return false, err }"
+	for _, row := range []struct {
+		name, source string
+		accepted     bool
+	}{
+		{"held", registrationStartPrefix, true},
+		{"missing", strings.Replace(registrationStartPrefix, gate, "", 1), false},
+		{"late", strings.Replace(registrationStartPrefix, gate, "readExistingRecord()\n"+gate, 1), false},
+		{"released", strings.Replace(registrationStartPrefix, gate, "_ = owner.Close()\n"+gate, 1), false},
+		{"not_propagated", strings.Replace(registrationStartPrefix, gate, "_ = cell.AdmitServiceRegistration(ctx)", 1), false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				source := "package install\nfunc recordRegistration() (bool, error) {" + row.source + "}"
+				file, err := parser.ParseFile(token.NewFileSet(), "registration_linux.go", strings.ReplaceAll(source, "\n", ending), parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fn := file.Decls[0].(*ast.FuncDecl)
+				if accepted := registrationStartAdmission(fn) != nil; accepted != row.accepted {
+					t.Fatalf("registration admission accepted = %t, want %t", accepted, row.accepted)
+				}
+			}
+		})
 	}
 }
 

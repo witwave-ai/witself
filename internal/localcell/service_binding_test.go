@@ -85,3 +85,18 @@ func TestServiceBindingPreparationFence(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceBindingPreparationUpdateLine(t *testing.T) {
+	for _, state := range []string{"open", "fence", "both", "torn"} {
+		t.Run(state, func(t *testing.T) {
+			c, _ := unitCell(t)
+			t.Setenv("WITSELF_RUNTIME", "local")
+			want := seedServiceStartUpdate(t, c, state)
+			before := serviceMaintenanceSnapshot(t, c)
+			if got := c.AdmitServicePreparation(t.Context()); got != want {
+				t.Fatalf("binding preparation admission returned %v, want %v", got, want)
+			}
+			serviceMaintenanceUnchanged(t, c, before)
+		})
+	}
+}

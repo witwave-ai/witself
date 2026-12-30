@@ -1266,6 +1266,193 @@ func systemdEnablementFixture(t *testing.T) (*systemdUserAdapter, ServiceDescrip
 	return a, d, m
 }
 
+func systemdStartCut(t *testing.T, c *Cell, kind string) error {
+	t.Helper()
+	if kind == "fence" {
+		serviceMaintenanceFence(t, c, "Valid")
+		return errMaintenanceFenceActive
+	}
+	line := journalUpdateTestOpen(journalUpdateTestID)
+	if kind == "torn" {
+		line = strings.TrimSuffix(line, "\n")
+	}
+	if err := os.WriteFile(c.path("journal", "operations.jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if kind == "torn" {
+		return nil
+	}
+	return ErrUpdateOpen
+}
+
+func systemdObserveStartEffects(a *systemdUserAdapter, m *systemdFixtureManager, events *[]string) {
+	a.writeUnit = func(file *os.File, data []byte) error {
+		*events = append(*events, "stage")
+		if _, err := file.Write(data); err != nil {
+			return err
+		}
+		return file.Sync()
+	}
+	a.command = func(ctx context.Context, binary string, args ...string) ([]byte, error) {
+		if binary == a.systemctl && (args[1] == "daemon-reload" || args[1] == "enable" || args[1] == "disable") {
+			*events = append(*events, strings.Join(args[1:], " "))
+		}
+		return m.command(ctx, binary, args...)
+	}
+	a.syncDir = func(path string) error {
+		name := filepath.Base(path)
+		if path == a.home {
+			name = "home"
+		}
+		*events = append(*events, "sync "+name)
+		return syncDirectory(path)
+	}
+}
+
+func systemdEffectPathPresent(t *testing.T, path string) bool {
+	t.Helper()
+	_, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+func systemdArmStartCut(t *testing.T, a *systemdUserAdapter, c *Cell, at, kind string) (*error, *[]string) {
+	t.Helper()
+	var refused error
+	var boundaries []string
+	if at == "early" || kind == "torn" {
+		refused = systemdStartCut(t, c, kind)
+	}
+	other := unixServiceContender(t, c)
+	a.beforeStartEffect = func(effect string) {
+		boundaries = append(boundaries, effect)
+		if effect != at {
+			return
+		}
+		lock, err := other.own(t.Context(), false)
+		if lock != nil {
+			_ = lock.Close()
+		}
+		if err != ErrLocked {
+			t.Fatal("Adapter released ownership before the effect")
+		}
+		refused = systemdStartCut(t, c, kind)
+	}
+	return &refused, &boundaries
+}
+
+func TestServiceSystemdApplyStartGuards(t *testing.T) {
+	for _, row := range []struct {
+		name                              string
+		dirs, pending, unit, loaded, live bool
+		effects                           int
+	}{
+		{name: "early"},
+		{name: "unit_directories"},
+		{name: "unit_stage", dirs: true, effects: 3},
+		{name: "unit_publish", dirs: true, pending: true, effects: 4},
+		{name: "unit_reload", dirs: true, unit: true, effects: 5},
+		{name: "unit_enable_start", dirs: true, unit: true, loaded: true, effects: 6},
+		{name: "unit_enable_sync", dirs: true, unit: true, loaded: true, live: true, effects: 7},
+		{name: "healthy", dirs: true, unit: true, loaded: true, live: true, effects: 9},
+	} {
+		kinds := []string{"line", "fence"}
+		if row.name == "healthy" {
+			kinds = []string{"clear", "torn"}
+		}
+		for _, kind := range kinds {
+			t.Run(row.name+"/"+kind, func(t *testing.T) {
+				a, d, m := systemdEnablementFixture(t)
+				unit, link := a.SystemdUnitPaths(d)
+				refused, boundaries := systemdArmStartCut(t, a, m.cell, row.name, kind)
+				var events []string
+				systemdObserveStartEffects(a, m, &events)
+				err := a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"})
+				wantEvents := []string{"sync home", "sync .config", "sync systemd", "stage", "sync user", "daemon-reload", "enable --now " + serviceUnitLabel(d), "sync default.target.wants", "sync user"}
+				if !slices.Equal(events, wantEvents[:row.effects]) || systemdEffectPathPresent(t, a.unitDir) != row.dirs ||
+					systemdEffectPathPresent(t, a.pendingUnitPath(d)) != row.pending || systemdEffectPathPresent(t, unit) != row.unit ||
+					systemdEffectPathPresent(t, link) != row.live || m.loaded != row.loaded || m.active != row.live || m.disabled {
+					t.Fatalf("Apply effects crossed %s: %v", row.name, events)
+				}
+				if row.name == "early" && len(*boundaries) != 0 {
+					t.Fatal("Apply passed early admission")
+				}
+				if row.name != "healthy" && *refused == nil {
+					t.Fatal("Apply did not reach the selected refusal boundary")
+				}
+				if !errors.Is(err, *refused) {
+					t.Fatalf("Apply returned %v, want %v", err, *refused)
+				}
+			})
+		}
+	}
+}
+
+func TestServiceSystemdRepairStartGuards(t *testing.T) {
+	for _, row := range []struct {
+		name, at                string
+		existing, dirs, enabled bool
+		changed, syncs          bool
+	}{
+		{name: "early", at: "early"},
+		{name: "repair_directories", at: "repair_directories"},
+		{name: "repair_enable", at: "repair_enable", dirs: true, changed: true},
+		{name: "repair_enable_sync", at: "repair_enable_sync", dirs: true, enabled: true, changed: true},
+		{name: "repair_existing_sync", at: "repair_enable_sync", existing: true, dirs: true, enabled: true},
+		{name: "healthy_repair", dirs: true, enabled: true, changed: true, syncs: true},
+		{name: "healthy_existing", existing: true, dirs: true, enabled: true, syncs: true},
+	} {
+		kinds := []string{"line", "fence"}
+		if row.syncs {
+			kinds = []string{"clear", "torn"}
+		}
+		for _, kind := range kinds {
+			t.Run(row.name+"/"+kind, func(t *testing.T) {
+				a, d, m := systemdEnablementFixture(t)
+				if err := a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"}); err != nil {
+					t.Fatal(err)
+				}
+				unit, link := a.SystemdUnitPaths(d)
+				if !row.existing {
+					for _, path := range []string{link, filepath.Dir(link)} {
+						if err := os.Remove(path); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				refused, boundaries := systemdArmStartCut(t, a, m.cell, row.at, kind)
+				var events []string
+				systemdObserveStartEffects(a, m, &events)
+				changed, err := a.RepairEnablement(t.Context(), d)
+				var wantEvents []string
+				if row.syncs {
+					wantEvents = []string{"sync default.target.wants", "sync user"}
+				}
+				if !slices.Equal(events, wantEvents) || systemdEffectPathPresent(t, filepath.Dir(link)) != row.dirs ||
+					systemdEffectPathPresent(t, link) != row.enabled || !m.active || m.disabled {
+					t.Fatalf("Repair effects crossed %s: %v", row.name, events)
+				}
+				if row.enabled {
+					if target, err := os.Readlink(link); err != nil || target != unit {
+						t.Fatal("Repair did not preserve the owned link")
+					}
+				}
+				if row.name == "early" && len(*boundaries) != 0 {
+					t.Fatal("Repair passed early admission")
+				}
+				if row.at != "" && *refused == nil {
+					t.Fatal("Repair did not reach the selected refusal boundary")
+				}
+				if changed != row.changed || !errors.Is(err, *refused) {
+					t.Fatalf("Repair returned %t, %v, want %t, %v", changed, err, row.changed, *refused)
+				}
+			})
+		}
+	}
+}
+
 func TestServiceSystemdSyncAfterEnable(t *testing.T) {
 	for _, row := range []struct{ name, failure, step string }{
 		{name: "success"},

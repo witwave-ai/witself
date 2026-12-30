@@ -538,6 +538,7 @@ func TestServiceRegisterEnablement(t *testing.T) {
 		publish, changed        bool
 		wantPauses, wantRepairs int
 		repairErr, wantErr      error
+		cut                     string
 	}{
 		{name: "existing", wantRepairs: 1},
 		{name: "repaired", changed: true, wantRepairs: 1},
@@ -552,6 +553,10 @@ func TestServiceRegisterEnablement(t *testing.T) {
 		{name: "failed", changed: true, wantRepairs: 1, repairErr: localcell.ErrServiceRegistrationFailed, wantErr: ServiceRegistrationFailed},
 		{name: "refused", wantRepairs: 1, repairErr: localcell.ErrServiceOwnershipConflict, wantErr: ServiceConflict},
 		{name: "publish_refused", publish: true, wantRepairs: 1, repairErr: localcell.ErrServiceOwnershipConflict, wantErr: ServiceConflict},
+		{name: "sync_line", cut: "line", wantErr: ServiceUnfinished},
+		{name: "sync_fence", cut: "fence", wantErr: ServiceStateRefused},
+		{name: "publish_line", publish: true, cut: "line", wantErr: ServiceUnfinished},
+		{name: "publish_fence", publish: true, cut: "fence", wantErr: ServiceStateRefused},
 		{name: "start", wantErr: ServiceBusy},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -635,7 +640,12 @@ func TestServiceRegisterEnablement(t *testing.T) {
 				return localcell.ServiceStatus{Healthy: true, State: "running", DesiredState: "running", Generation: payload.Generation}, nil
 			}
 			const endpoint = "http://127.0.0.1:29991"
+			var beforeCut map[string]removeEntry
 			c.status = func(context.Context, string) (StatusResult, error) {
+				if observations == 1 && row.cut != "" {
+					writeStartUpdateCut(t, r.Root, row.cut)
+					beforeCut = removeSnapshot(t, filepath.Dir(r.Root))
+				}
 				return StatusResult{InstallationID: r.InstallationID, Ready: true, State: "running", Endpoint: endpoint}, nil
 			}
 			c.pause = func(wait context.Context, delay time.Duration) {
@@ -654,7 +664,7 @@ func TestServiceRegisterEnablement(t *testing.T) {
 			}
 
 			got, err := c.run(ctx, r.Root, register)
-			want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: row.changed || row.publish, DescriptorKind: ServiceDescriptorCut}
+			want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: row.changed || row.publish && row.cut == "", DescriptorKind: ServiceDescriptorCut}
 			if row.wantErr == nil {
 				want.AlreadyHealthy, want.Endpoint = true, endpoint
 			}
@@ -668,7 +678,11 @@ func TestServiceRegisterEnablement(t *testing.T) {
 			if observations != wantObservations || repairs != row.wantRepairs || pauses != row.wantPauses {
 				t.Fatalf("got %d observations, %d repairs and %d pauses", observations, repairs, pauses)
 			}
-			if row.publish {
+			if row.cut != "" {
+				if beforeCut == nil || !maps.Equal(beforeCut, removeSnapshot(t, filepath.Dir(r.Root))) {
+					t.Fatal("healthy registration changed the cell or login after admission closed")
+				}
+			} else if row.publish {
 				if record, err := readRegistration(r.Root, r.InstallationID); err != nil || record != paths {
 					t.Fatal("repair did not preserve the published registration record")
 				}
@@ -1444,6 +1458,45 @@ func TestServiceRegistrationRecord(t *testing.T) {
 			t.Fatal("published outside descriptor exclusion")
 		}
 	})
+	for _, row := range []struct {
+		state string
+		want  ServiceReason
+	}{
+		{"line", ServiceUnfinished},
+		{"fence", ServiceStateRefused},
+	} {
+		t.Run("publication_"+row.state, func(t *testing.T) {
+			r, _ := serviceFixture(t)
+			removeLogin(t, r.Root)
+			removeStage(t, r.Root)
+			var before map[string]removeEntry
+			m := testServiceManager{
+				inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+					return localcell.ServiceObservation{Available: true}, nil
+				},
+				plan: func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+					serviceGuards(t, r.Root, true, true)
+					if d.DesiredState != "running" {
+						t.Fatal("registration cut came before the running wish")
+					}
+					writeStartUpdateCut(t, r.Root, row.state)
+					before = removeSnapshot(t, filepath.Dir(r.Root))
+					return plan(d)
+				},
+				apply: func(localcell.ServicePlan) error {
+					t.Fatal("attempted unit write or enable after registration admission closed")
+					return nil
+				},
+			}
+			calls := serviceDefaults()
+			calls.manager = func() localcell.ServiceAdapter { return m }
+			got, err := calls.run(t.Context(), r.Root, true)
+			if err != row.want || !got.MayHaveChanged || got.Endpoint != "" || before == nil ||
+				!maps.Equal(before, removeSnapshot(t, filepath.Dir(r.Root))) {
+				t.Fatalf("registration at the %s returned %+v, %v or changed the cell after the cut", row.state, got, err)
+			}
+		})
+	}
 	t.Run("publication", func(t *testing.T) {
 		var before map[string]removeEntry
 		m := testServiceManager{

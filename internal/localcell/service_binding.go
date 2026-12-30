@@ -25,14 +25,17 @@ func ServiceBindingMatches(bound, active, predecessor ServiceBindingPair) bool {
 		servicebinding.ValidGeneration(predecessor.Generation))
 }
 
-// AdmitServicePreparation reads the maintenance fence while the caller holds
-// the lifetime lock, which prevents the fence from appearing before publication.
-// PrepareService checks it again under the owner lock.
+// AdmitServicePreparation reads the maintenance fence and the operation journal
+// while the caller holds the lifetime lock. PrepareService checks them again
+// under the owner lock before publishing the descriptor.
 func (c *Cell) AdmitServicePreparation(ctx context.Context) error {
 	if os.Getenv("WITSELF_RUNTIME") != "local" {
 		return errors.New("service_local_runtime_required")
 	}
 	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
+		return err
+	}
+	if err := c.updateLineAllows(ctx); err != nil {
 		return err
 	}
 	return nil

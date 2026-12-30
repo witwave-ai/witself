@@ -129,6 +129,7 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource (*Cell).publishDrillConfig (*Cell).stageDrillConfig (*drillPortGuard).release
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal drillLaunchArgs
 (*Cell).HoldUpdate (*Cell).HoldUpdateForStart (*Cell).holdUpdate
+(*Cell).AdmitServiceRegistration (*Cell).updateLineAllows (*systemdUserAdapter).admitStartEffect
 (*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner openUpdateOwnerRecord
 (*Cell).readUpdateBarrierBoot
 newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateStoreFile readUpdateStoreFileLimited (updateStore).canInitializeUpdateCounter (*updateStore).spendUpdateGeneration
@@ -589,12 +590,12 @@ service_adapter_admission.go
 	serviceAdapterExistingLocks acquireLock
 	serviceAdapterRemovalHostLock openLockFile
 service_boot.go
-	import context errors os strings
+	import context errors os runtime strings
 	(*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
 	(*Cell).bindServiceProcessBootWithReader readJSON writeAtomic
 	(*Cell).checkOldPostmaster openPostgresReader readRegular
 	(*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).postmaster readJSON removePrivateFile x2 syncDirectory x2
-	(*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot readJSON writeAtomic
+	(*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).updateLineAllows readJSON writeAtomic
 	(*Cell).reconcileStartBoot (*Cell).postmaster (*Cell).reconcileOldBoot readJSON removePrivateFile x2 syncDirectory x2
 	(*Cell).startServicePostgres (*Cell).bindServiceProcessBoot
 service_boot_darwin.go
@@ -662,16 +663,17 @@ service_control_windows.go
 	windowsPipeValidateDescriptor unsafe.Pointer
 service_binding.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/servicebinding io os
+	(*Cell).AdmitServicePreparation (*Cell).updateLineAllows
 	(*Cell).readServiceBinding openRegularBy
 service_descriptor.go
-	import context crypto/rand encoding/base64 errors io os os/user path/filepath reflect strconv strings
-	(*Cell).PrepareService (*Cell).writeServiceDescriptor privateDir writeAtomicBytes
+	import context crypto/rand encoding/base64 errors io os os/user path/filepath reflect runtime strconv strings
+	(*Cell).PrepareService (*Cell).updateLineAllows (*Cell).writeServiceDescriptor privateDir writeAtomicBytes
 	(*Cell).RepairService (*Cell).writeServiceDescriptor
 	(*Cell).commitServiceFault (*Cell).writeServiceDescriptor
 	(*Cell).readServiceDescriptorForOwner privateDir readManifestBy readManifestJSON readServiceRecordJSON
 	(*Cell).serviceControlSecret openServiceRecord
 	(*Cell).serviceControlSecretBy privateDir
-	(*Cell).setServiceDesiredStateLocked (*Cell).writeServiceDescriptor
+	(*Cell).setServiceDesiredStateLocked (*Cell).updateLineAllows (*Cell).writeServiceDescriptor
 	(*Cell).writeServiceDescriptor removePrivateFile syncDirectory writeAtomic x2
 	openServiceRecord openPrivateReader openRegularBy
 	validateServiceHost path/filepath.EvalSymlinks x2
@@ -756,9 +758,10 @@ service_systemd.go
 	import context path/filepath strconv strings unicode
 service_systemd_adapter.go
 	import bytes context encoding/json errors fmt io os path/filepath reflect strings syscall time
-	(*systemdUserAdapter).Apply (*os.File).Write (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2
+	(*systemdUserAdapter).Apply (*Cell).updateLineAllows (*os.File).Write (*systemdUserAdapter).admitStartEffect x6 (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2
 	(*systemdUserAdapter).Remove os.Remove
-	(*systemdUserAdapter).RepairEnablement os.Mkdir os.Symlink
+	(*systemdUserAdapter).RepairEnablement (*Cell).updateLineAllows (*systemdUserAdapter).admitStartEffect x3 os.Mkdir os.Symlink
+	(*systemdUserAdapter).admitStartEffect (*Cell).updateLineAllows
 	(*systemdUserAdapter).capabilityForRoot (*systemdUserAdapter).inspectDirectories
 	(*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).removeCreatedUnit
 	(*systemdUserAdapter).inspectDirectories os.Mkdir
@@ -1030,4 +1033,5 @@ update_transaction.go
 	updateTxnSourceBindingMatches github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 update_writer.go
 	import context errors
+	(*Cell).AdmitServiceRegistration (*Cell).updateLineAllows
 `

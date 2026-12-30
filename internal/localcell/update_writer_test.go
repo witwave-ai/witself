@@ -70,3 +70,49 @@ func TestUpdateLineAllows(t *testing.T) {
 		}
 	})
 }
+
+func seedServiceStartUpdate(t *testing.T, c *Cell, state string) error {
+	t.Helper()
+	line := journalUpdateTestOpen(journalUpdateTestID)
+	switch state {
+	case "open", "both":
+		if err := testWriteFile(c.path("journal", "operations.jsonl"), []byte(line), 0o600); err != nil {
+			t.Fatal("cannot plant open update")
+		}
+		if state == "both" {
+			updateTestFence(t, c)
+			return errMaintenanceFenceActive
+		}
+		return ErrUpdateOpen
+	case "fence":
+		updateTestFence(t, c)
+		return errMaintenanceFenceActive
+	case "torn":
+		if err := testWriteFile(c.path("journal", "operations.jsonl"), []byte(strings.TrimSuffix(line, "\n")), 0o600); err != nil {
+			t.Fatal("cannot plant torn opener")
+		}
+		return nil
+	default:
+		t.Fatalf("invalid update fixture %q", state)
+		return nil
+	}
+}
+
+func TestServiceRegistrationAdmissionReadsOnly(t *testing.T) {
+	for _, state := range []string{"open", "fence", "both", "torn"} {
+		t.Run(state, func(t *testing.T) {
+			c, _ := unitCell(t)
+			want := seedServiceStartUpdate(t, c, state)
+			lock, err := c.own(t.Context(), false)
+			if err != nil {
+				t.Fatal("cannot take registration owner lock")
+			}
+			defer func() { _ = lock.Close() }()
+			before := serviceMaintenanceSnapshot(t, c)
+			if got := c.AdmitServiceRegistration(t.Context()); got != want {
+				t.Fatalf("registration admission returned %v, want %v", got, want)
+			}
+			serviceMaintenanceUnchanged(t, c, before)
+		})
+	}
+}

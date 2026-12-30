@@ -116,6 +116,8 @@ func serviceFailure(err error) ServiceReason {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return ServiceCancelled
+	case errors.Is(err, localcell.ErrUpdateOpen):
+		return ServiceUnfinished
 	case errors.Is(err, localcell.ErrLocked), errors.Is(err, lockfile.ErrBusy), errors.Is(err, trust.ReasonInstallationBusy):
 		return ServiceBusy
 	case errors.Is(err, localcell.ErrServiceDesiredState),
@@ -162,6 +164,7 @@ func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) 
 		return ServiceRequestInvalid
 	}
 	s.root = root
+	// Update recovery belongs here before status can refuse an unfinished installation.
 	current, err := s.status(ctx, root)
 	s.result.InstallationID = current.InstallationID
 	for {
@@ -393,6 +396,9 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 		return err
 	}
 	if !register {
+		if err := s.cell.AdmitServicePreparation(ctx); err != nil {
+			return err
+		}
 		return s.replace(ctx, fresh.Payload.Host, fresh.InstallationID)
 	}
 	// The handoff lock has held since the descriptor was confirmed.
@@ -792,6 +798,9 @@ func (s *serviceLaunch) replace(ctx context.Context, host, installationID string
 	case <-s.stops:
 		return context.Canceled
 	default:
+	}
+	if err := s.cell.AdmitServicePreparation(ctx); err != nil {
+		return err
 	}
 	_ = s.exec(host, []string{host}, environment)
 	return ServiceExecFailed

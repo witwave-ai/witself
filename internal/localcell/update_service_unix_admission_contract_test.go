@@ -11,6 +11,7 @@ import (
 )
 
 const maintenanceUnixAdapterFence = `if err := cell.maintenanceFenceAllows(ctx, 0); err != nil { return err }`
+const systemdAdapterLine = `if err := cell.updateLineAllows(ctx); err != nil { return err }`
 
 const maintenanceUnixAdapterBlock = `cell, fresh, unlock, err := serviceAdapterAdmission(ctx, a.uid, d, a.ARTIFACT)
 if err != nil { return err }
@@ -29,7 +30,11 @@ var maintenanceUnixAdapterBoundaries = map[string]string{
 	"systemdUserAdapter": `if plan.RequiredPrivilege != "user" { return serviceSystemdError(ErrServiceOwnershipConflict, "apply:privilege", "not_user") }
 if _, err := a.Inspect(ctx, plan.Spec); err != nil { return err }
 d := plan.Spec
-` + strings.ReplaceAll(maintenanceUnixAdapterBlock, "ARTIFACT", "unitDir") + `
+cell, fresh, unlock, err := serviceAdapterAdmission(ctx, a.uid, d, a.unitDir)
+if err != nil { return err }
+defer unlock()
+` + maintenanceUnixAdapterFence + "\n" + systemdAdapterLine + `
+if !reflect.DeepEqual(fresh, d) { return serviceSystemdError(ErrServiceOwnershipConflict, "apply:descriptor", "stale_plan") }
 want, err := RenderSystemdUserUnit(d)`,
 	"launchdAgentAdapter": `if plan.RequiredPrivilege != "user" { return serviceSystemdError(ErrServiceOwnershipConflict, "apply:privilege", "not_user") }
 d := plan.Spec
@@ -46,7 +51,108 @@ cell, fresh, unlock, err := serviceAdapterRepairAdmission(ctx, a.uid, d, a.unitD
 if err != nil { return false, err }
 defer unlock()
 if err := cell.maintenanceFenceAllows(ctx, 0); err != nil { return false, err }
+if err := cell.updateLineAllows(ctx); err != nil { return false, err }
 if !reflect.DeepEqual(fresh, d) { return false, serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:descriptor", "stale_plan") }`
+
+const systemdAdapterEffectDeclaration = `func (a *systemdUserAdapter) admitStartEffect(ctx context.Context, cell *Cell, effect string) error {
+ if a.beforeStartEffect != nil { a.beforeStartEffect(effect) }
+ if err := cell.maintenanceFenceAllows(ctx, 0); err != nil { return err }
+ return cell.updateLineAllows(ctx)
+}`
+
+var systemdAdapterEffectSites = map[string]map[string]string{
+	"Apply": {
+		"unit_directories":  `if err := a.inspectDirectories(true);`,
+		"unit_stage":        `_ = os.Remove(pending)`,
+		"unit_publish":      `if err := os.Link(pending, a.unitPath(d));`,
+		"unit_reload":       `if _, err := a.command(ctx, a.systemctl, "--user", "daemon-reload");`,
+		"unit_enable_start": `if _, err := a.command(ctx, a.systemctl, "--user", "enable", "--now", serviceUnitLabel(d));`,
+		"unit_enable_sync":  `if err := a.syncEnabled(d);`,
+	},
+	"RepairEnablement": {
+		"repair_directories": `switch err := os.Mkdir(filepath.Dir(link), 0o755);`,
+		"repair_enable":      `if err := os.Symlink(unit, link);`,
+		"repair_enable_sync": `if err := a.syncEnabled(d);`,
+	},
+}
+
+func systemdAdapterEffectCheck(owner, name string) string {
+	refusal := "err"
+	if owner == "RepairEnablement" {
+		refusal = "changed, err"
+		if name == "repair_directories" {
+			refusal = "false, err"
+		}
+	}
+	return admissionStatements(`if err := a.admitStartEffect(ctx, cell, "` + name + `"); err != nil { return ` + refusal + ` }`)[0]
+}
+
+func systemdAdapterEffectFailures(fn *ast.FuncDecl) []string {
+	sites := systemdAdapterEffectSites[fn.Name.Name]
+	var failures []string
+	for name, effect := range sites {
+		gate := systemdAdapterEffectCheck(fn.Name.Name, name)
+		occurrences, admitted := 0, 0
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			if block, ok := node.(*ast.BlockStmt); ok {
+				// Apply also retires the pending link after publication. The
+				// staging removal is the one in the outer block.
+				if name == "unit_stage" && block != fn.Body {
+					return true
+				}
+				for i, stmt := range block.List {
+					if !strings.HasPrefix(admissionNodeText(stmt), effect) {
+						continue
+					}
+					occurrences++
+					if i != 0 && admissionNodeText(block.List[i-1]) == gate {
+						admitted++
+					}
+				}
+			}
+			return true
+		})
+		if occurrences != 1 || admitted != 1 {
+			failures = append(failures, "systemd_"+name)
+		}
+	}
+	return failures
+}
+
+func TestSystemdStartEffectSourceContract(t *testing.T) {
+	const filename = "service_systemd_adapter.go"
+	sources := admissionReadSources(t)
+	for owner, sites := range systemdAdapterEffectSites {
+		for name := range sites {
+			t.Run(name, func(t *testing.T) {
+				original := serviceAdmissionFunction(t, filename, sources[filename], owner)
+				guard := systemdAdapterEffectCheck(owner, name)
+				for _, ending := range []string{"LF", "CRLF"} {
+					t.Run(ending, func(t *testing.T) {
+						input := serviceAdmissionClone(sources)
+						before := admissionNodeText(original)
+						stmt := admissionIndent(guard)
+						if name == "unit_publish" || name == "repair_directories" || name == "repair_enable" {
+							stmt = "\t" + strings.ReplaceAll(stmt, "\n", "\n\t")
+						}
+						after := strings.Replace(before, stmt, "", 1)
+						if after == before {
+							t.Fatal("Missing the named start effect guard")
+						}
+						input[filename] = admissionMutateFunction(t, sources[filename], owner, func(string) string { return after })
+						if ending == "CRLF" {
+							input[filename] = strings.ReplaceAll(strings.ReplaceAll(input[filename], "\r\n", "\n"), "\n", "\r\n")
+						}
+						mutated := serviceAdmissionFunction(t, filename, input[filename], owner)
+						if got := systemdAdapterEffectFailures(mutated); !slices.Equal(got, []string{"systemd_" + name}) {
+							t.Fatalf("Start effect failures = %v, want only %s", got, name)
+						}
+					})
+				}
+			})
+		}
+	}
+}
 
 func maintenanceSystemdRepair(fn *ast.FuncDecl) bool {
 	return fn.Name.Name == "RepairEnablement" && updateReceiverName(fn) == "systemdUserAdapter"
@@ -133,6 +239,8 @@ func maintenanceUnixAdapterAdmissionOwner(filename string, fn *ast.FuncDecl) str
 			switch node.Sel.Name {
 			case "maintenanceFenceAllows":
 				counts["fence"]++
+			case "updateLineAllows", "admitStartEffect":
+				counts[node.Sel.Name]++
 			case "own", "ownExisting":
 				valid = false
 			}
@@ -147,7 +255,12 @@ func maintenanceUnixAdapterAdmissionOwner(filename string, fn *ast.FuncDecl) str
 		}
 		return true
 	})
-	if !valid || counts["cell"] != 2 || counts["fresh"] != 2 || counts["unlock"] != 2 || counts["helper"] != 1 || counts["fence"] != 1 || counts["defer"] != 1 {
+	late, line := 0, 0
+	if receiverName == "systemdUserAdapter" {
+		late, line = len(systemdAdapterEffectSites[fn.Name.Name]), 1
+	}
+	if !valid || counts["cell"] != 2+late+line || counts["fresh"] != 2 || counts["unlock"] != 2 || counts["helper"] != 1 || counts["fence"] != 1 || counts["defer"] != 1 ||
+		counts["updateLineAllows"] != line || counts["admitStartEffect"] != late {
 		return "continuous_hold"
 	}
 	return ""
@@ -189,7 +302,7 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 			continue
 		}
 		methods := map[string]*ast.FuncDecl{}
-		owners, repairs := 0, 0
+		owners, repairs, startEffects := 0, 0, 0
 		for _, declaration := range file.Decls {
 			fn, ok := declaration.(*ast.FuncDecl)
 			if !ok {
@@ -204,6 +317,16 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 			if updateReceiverName(fn) == receiver {
 				methods[fn.Name.Name] = fn
 			}
+			if fn.Name.Name == "admitStartEffect" && updateReceiverName(fn) == receiver && receiver == "systemdUserAdapter" {
+				startEffects++
+				bare := *fn
+				bare.Doc = nil
+				pin, err := admissionReadOnlyParse(filename, "package localcell\n"+systemdAdapterEffectDeclaration)
+				if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
+					failures = append(failures, "systemd_effect_declaration")
+				}
+				continue
+			}
 			if fn.Name.Name == "Apply" && updateReceiverName(fn) == receiver {
 				owners++
 				if invariant := maintenanceUnixAdapterAdmissionOwner(filename, fn); invariant != "" {
@@ -212,6 +335,9 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 				if len(updateOrdinaryAdmissions(filename, fn)) != 1 {
 					failures = append(failures, receiver+"_admission")
 				}
+				if receiver == "systemdUserAdapter" {
+					failures = append(failures, systemdAdapterEffectFailures(fn)...)
+				}
 				continue
 			}
 			if maintenanceSystemdRepair(fn) {
@@ -219,12 +345,20 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 				if maintenanceUnixAdapterAdmissionOwner(filename, fn) != "" || len(updateOrdinaryAdmissions(filename, fn)) != 1 {
 					failures = append(failures, receiver+"_repair_admission")
 				}
+				failures = append(failures, systemdAdapterEffectFailures(fn)...)
 				continue
 			}
 			removalOwner := fn.Name.Name == "Remove" && updateReceiverName(fn) == receiver && maintenanceRemovalAdmissionOwner(filename, fn) == ""
 			ast.Inspect(fn, func(node ast.Node) bool {
-				if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "maintenanceFenceAllows" && !removalOwner {
-					failures = append(failures, receiver+"_unexpected_fence")
+				if selector, ok := node.(*ast.SelectorExpr); ok {
+					switch selector.Sel.Name {
+					case "maintenanceFenceAllows":
+						if !removalOwner {
+							failures = append(failures, receiver+"_unexpected_fence")
+						}
+					case "updateLineAllows", "admitStartEffect":
+						failures = append(failures, receiver+"_unexpected_start_effect")
+					}
 				}
 				if identifier, ok := node.(*ast.Ident); ok && (identifier.Name == "serviceAdapterAdmission" || identifier.Name == "serviceAdapterRepairAdmission") {
 					failures = append(failures, receiver+"_unexpected_helper")
@@ -238,6 +372,9 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 		wantRepairs := 0
 		if receiver == "systemdUserAdapter" {
 			wantRepairs = 1
+			if startEffects != 1 {
+				failures = append(failures, "systemd_effect_owner_count")
+			}
 		}
 		if repairs != wantRepairs {
 			failures = append(failures, receiver+"_repair_owner_count")

@@ -6,8 +6,64 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 )
+
+func TestServiceDescriptorStartUpdateAdmission(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux update admission")
+	}
+	for _, state := range []string{"open", "fence", "both", "torn"} {
+		t.Run("prepare/"+state, func(t *testing.T) {
+			c, d := serviceMaintenanceCell(t, false)
+			want := seedServiceStartUpdate(t, c, state)
+			before := serviceMaintenanceSnapshot(t, c)
+			var stages []string
+			c.observeServiceDescriptor = func(stage string, _ ServiceDescriptor) { stages = append(stages, stage) }
+			if got := c.PrepareService(t.Context(), d); got != want {
+				t.Fatalf("descriptor publication returned %v, want %v", got, want)
+			}
+			if want != nil {
+				if len(stages) != 0 {
+					t.Fatal("refused preparation began descriptor publication")
+				}
+				serviceMaintenanceUnchanged(t, c, before)
+			} else if !reflect.DeepEqual(stages, []string{"journal", "descriptor", "retired"}) {
+				t.Fatalf("preparation publication order = %v", stages)
+			}
+		})
+		t.Run("desire/"+state, func(t *testing.T) {
+			c, d := serviceMaintenanceCell(t, true)
+			want := seedServiceStartUpdate(t, c, state)
+			before := serviceMaintenanceSnapshot(t, c)
+			var stages []string
+			c.observeServiceDescriptor = func(stage string, _ ServiceDescriptor) { stages = append(stages, stage) }
+			if got := c.SetServiceDesiredState(t.Context(), "running"); got != want {
+				t.Fatalf("running intent returned %v, want %v", got, want)
+			}
+			if want != nil {
+				if len(stages) != 0 {
+					t.Fatal("refused running intent began descriptor publication")
+				}
+				serviceMaintenanceUnchanged(t, c, before)
+			} else if !reflect.DeepEqual(stages, []string{"journal", "descriptor", "retired"}) {
+				t.Fatalf("running intent publication order = %v", stages)
+			}
+			stages = nil
+			beforeStop := serviceMaintenanceSnapshot(t, c)
+			if err := c.SetServiceDesiredState(t.Context(), "stopped"); err != nil {
+				t.Fatalf("protective stopped intent returned %v", err)
+			}
+			stopped, err := c.ServiceDescriptor()
+			if err != nil || stopped.DesiredState != "stopped" || stopped.Revision <= d.Revision ||
+				!reflect.DeepEqual(stages, []string{"journal", "descriptor", "retired"}) {
+				t.Fatal("protective stop did not finish its descriptor transition")
+			}
+			serviceMaintenanceParityUnchanged(t, c, beforeStop, "service/descriptor.json")
+		})
+	}
+}
 
 func descriptorTestCell(t *testing.T) (*Cell, ServiceDescriptor) {
 	t.Helper()

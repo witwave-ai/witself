@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -14,8 +15,89 @@ import (
 	"testing"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell"
 	"golang.org/x/sys/unix"
 )
+
+func TestForegroundStartUpdateAdmission(t *testing.T) {
+	for _, row := range []struct {
+		name, state string
+		want        ServiceReason
+	}{
+		{"early", "line", ServiceUnfinished},
+		{"handoff_line", "line", ServiceUnfinished},
+		{"handoff_fence", "fence", ServiceStateRefused},
+		{"exec_line", "line", ServiceUnfinished},
+		{"exec_fence", "fence", ServiceStateRefused},
+		{"torn", "torn", ServiceExecFailed},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, _ := serviceFixture(t)
+			removeStage(t, r.Root)
+			calls := serviceDefaults()
+			var prepared, protected, execs int
+			prepare := calls.prepare
+			calls.prepare = func(ctx context.Context, root, id string) error {
+				prepared++
+				return prepare(ctx, root, id)
+			}
+			calls.closeRange = func(uint, uint, uint) error {
+				protected++
+				return nil
+			}
+			calls.exec = func(string, []string, []string) error {
+				execs++
+				return unix.ENOEXEC
+			}
+			var before map[string]removeEntry
+			cut := func() {
+				writeStartUpdateCut(t, r.Root, row.state)
+				before = serviceTree(t, r.Root)
+			}
+			ctx := t.Context()
+			if row.name == "early" || row.name == "torn" {
+				cut()
+			} else if strings.HasPrefix(row.name, "exec_") {
+				calls.closeRange = func(uint, uint, uint) error {
+					protected++
+					serviceGuards(t, r.Root, true, true)
+					cut()
+					return nil
+				}
+			} else {
+				ctx = &removeCutContext{Context: ctx, at: "/install.(*serviceLaunch).launchFresh", afterFlock: true, cut: func() {
+					serviceGuards(t, r.Root, true, true)
+					if serviceDescriptor(t, r.Root).DesiredState != "running" {
+						t.Fatal("handoff cut came before the running wish")
+					}
+					cut()
+				}}
+			}
+			got, err := calls.run(ctx, r.Root, false)
+			if before == nil || err != row.want || got.Faulted || got.Endpoint != "" {
+				t.Fatalf("foreground start returned %+v, %v, want %v at the selected cut", got, err, row.want)
+			}
+			after := serviceTree(t, r.Root)
+			if row.name == "torn" {
+				journal := filepath.Join(r.Root, "journal", "operations.jsonl")
+				if prepared != 1 || protected != 1 || execs != 1 || before[journal] != after[journal] ||
+					serviceDescriptor(t, r.Root).DesiredState != "running" {
+					t.Fatal("a torn suffix changed the foreground launch or was rewritten")
+				}
+				return
+			}
+			wantProtected := 0
+			if strings.HasPrefix(row.name, "exec_") {
+				wantProtected = 1
+			}
+			if row.name == "early" && (prepared != 0 || got.MayHaveChanged) ||
+				row.name != "early" && (prepared != 1 || !got.MayHaveChanged) ||
+				protected != wantProtected || execs != 0 || !maps.Equal(before, after) {
+				t.Fatal("foreground refusal prepared or changed the cell beyond the selected cut")
+			}
+		})
+	}
+}
 
 func TestServiceStartStops(t *testing.T) {
 	if mode := os.Getenv("LC_START_STOP_PROBE"); mode != "" {
@@ -104,6 +186,9 @@ func serviceStartStopProbe(t *testing.T, mode string, sig unix.Signal, root stri
 		return
 	}
 
+	cell, err := localcell.New(localcell.Config{Root: t.TempDir()})
+	removeMust(t, err)
+	s.cell = cell
 	s.stops = make(chan os.Signal, 1)
 	signal.Notify(s.stops, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(s.stops)

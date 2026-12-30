@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -242,6 +243,11 @@ func (c *Cell) PrepareService(ctx context.Context, d ServiceDescriptor) error {
 	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
 		return err
 	}
+	if runtime.GOOS == "linux" {
+		if err := c.updateLineAllows(ctx); err != nil {
+			return err
+		}
+	}
 	if err := privateDir(c.path("service"), true); err != nil {
 		return err
 	}
@@ -361,6 +367,11 @@ func (c *Cell) setServiceDesiredStateLocked(ctx context.Context, state string) e
 		}
 		if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
 			return err
+		}
+		if runtime.GOOS == "linux" {
+			if err := c.updateLineAllows(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	d.DesiredState, d.Revision = state, d.Revision+1
