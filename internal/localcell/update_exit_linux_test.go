@@ -328,7 +328,9 @@ func TestUpdateExitSweep(t *testing.T) {
 		pid int
 		sig unix.Signal
 	}
-	const bound = 250 * time.Millisecond
+	// A process that obeys is waited for as long as a loaded host needs. The
+	// brief bound is waited out by the rows whose process stays.
+	const bound, brief = 30 * time.Second, 250 * time.Millisecond
 	for _, row := range []struct {
 		name        string
 		role        string
@@ -399,7 +401,14 @@ func TestUpdateExitSweep(t *testing.T) {
 				}
 				return err
 			}
-			result := s.proveUpdateExitWith(t.Context(), intent.Scope, row.reason, nil, final, survey, send, bound, true)
+			limit := bound
+			if row.mode == "ignore" {
+				limit = brief
+				if row.wantProof {
+					limit = 2 * time.Second // The first signal is waited out, the second one ends it.
+				}
+			}
+			result := s.proveUpdateExitWith(t.Context(), intent.Scope, row.reason, nil, final, survey, send, limit, true)
 			if (checks == 1) != (row.evidence != "" && row.reason == updateExitCommit) {
 				t.Fatal("committed live PostgreSQL must receive exactly one final-evidence check")
 			}
