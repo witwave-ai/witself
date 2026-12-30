@@ -55,12 +55,22 @@ func assertUpdateWitnessRefused(t *testing.T, f updateCopyTestFixture) {
 }
 
 func TestUpdateCopyWitnessCustody(t *testing.T) {
-	f := completeUpdateWitnessFixture(t, func(p *updatePreparationInput) {
-		p.plan.Custody = update.CustodyIdentifier(p.Initial.Scope.InstallationID, p.OperationID,
-			uint64(p.Initial.Counter), update.Digest([]byte("another stopped source")))
-	})
+	f := completeUpdateWitnessFixture(t)
+	dir := f.store.cell.path("journal", "updates", f.key.operation)
+	prep, plan, err := f.store.readUpdatePreparationSet(t.Context(), dir)
+	updateHoldCheck(t, err)
+	journal, err := os.ReadFile(filepath.Join(dir, updateOldJournalName))
+	updateHoldCheck(t, err)
+	plan.Custody = update.CustodyIdentifier(prep.Initial.Scope.InstallationID, prep.OperationID,
+		uint64(prep.Initial.Counter), update.Digest([]byte("another stopped source")))
+	bindUpdatePlanFixture(t, &prep, plan, journal)
+	planned, err := plan.updatePlanBytes(journal)
+	updateHoldCheck(t, err)
+	prepared, err := f.store.updatePreparationBytes(prep)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePlanName), planned, 0o600))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePreparationName), prepared, 0o600))
 	assertUpdateWitnessRefused(t, f)
-	f.expect(t, updateCopyComplete)
 }
 
 func TestUpdateCopyWitnessReopens(t *testing.T) {

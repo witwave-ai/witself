@@ -1116,7 +1116,7 @@ func addUpdateSQLStorePermit(t *testing.T, s updateStore, p updatePreparationInp
 	i := updatePermitIntent{
 		Scope: updatePermitScope{s.scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data},
 		Role:  updatePGPermitRole(recovery), Program: "private/postgres", ProgramDigest: strings.Repeat("a", 64),
-		Endpoint: "private/socket", Boot: p.Barrier.BootID, Attempt: start.Attempt,
+		Endpoint: "private/socket", Boot: p.Barrier.BootID, Namespace: "pid:[4026531836]", Attempt: start.Attempt,
 		ParentPID: 46, ParentIdentity: p.Barrier.BootID + ":10",
 	}
 	updateHoldCheck(t, s.beginUpdatePermit(t.Context(), i))

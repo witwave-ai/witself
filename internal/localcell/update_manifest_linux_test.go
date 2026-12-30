@@ -179,7 +179,7 @@ func prepareUpdateManifestFixture(t *testing.T, s updateStore, original Manifest
 	if prior {
 		binding := &update.Binding{
 			Intent: "previous-intent", Installation: s.scope.InstallationID, Operation: updateReferenceTestPrior,
-			Generation: 2, HealthLink: "previous-health", HealthRevision: 16, CandidateData: input.Initial.Data,
+			Generation: 2, HealthLink: "previous-health", HealthRevision: 16, HealthProof: update.Digest([]byte("previous-proof")), CandidateData: input.Initial.Data,
 		}
 		input.plan.SourceBinding = binding
 		record := updateReferenceRecord{s.scope, binding.Operation, int(binding.Generation), input.Initial.Lineage, input.Initial.Data}

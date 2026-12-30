@@ -27,10 +27,14 @@ type updateEvidenceFixture struct {
 
 func newUpdateEvidenceFixture(t *testing.T, prestaged bool) updateEvidenceFixture {
 	t.Helper()
-	return newUpdateEvidenceSourceFixture(t, prestaged, false)
+	f := openUpdateEvidenceFixture(t, prestaged, false)
+	f.appendThrough(t, 1)
+	return f
 }
 
-func newUpdateEvidenceSourceFixture(t *testing.T, prestaged, bound bool) updateEvidenceFixture {
+// The opened update has neither an event nor the maintenance mark: event one is
+// accepted only without the mark, and every later event only with it.
+func openUpdateEvidenceFixture(t *testing.T, prestaged, bound bool) updateEvidenceFixture {
 	t.Helper()
 	store := newUpdateStoreFixture(t)
 	if bound {
@@ -51,7 +55,7 @@ func newUpdateEvidenceSourceFixture(t *testing.T, prestaged, bound bool) updateE
 		plan.SourceBinding = &update.Binding{
 			Intent: "prior-intent", Installation: store.scope.InstallationID, Operation: prior.Operation,
 			Generation: uint64(prior.Generation), CandidateData: prior.Data,
-			HealthLink: "prior-health", HealthRevision: 16, HealthProof: "prior-proof",
+			HealthLink: "prior-health", HealthRevision: 16, HealthProof: update.Digest([]byte("prior-proof")),
 		}
 	}
 	journal := makeUpdatePlanJournal(&plan, prepared.updatePreparation, 0)
@@ -90,7 +94,6 @@ func newUpdateEvidenceSourceFixture(t *testing.T, prestaged, bound bool) updateE
 	}
 	updateHoldCheck(t, beginUpdateRecordFixture(t, f.cell, &f.intent))
 	f.open = updateLogContents(t, f.cell.path(repairLog))
-	updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
 	return f
 }
 
@@ -115,6 +118,9 @@ func (f *updateEvidenceFixture) appendEvent(t *testing.T, number int) {
 		updateHoldCheck(t, err)
 	}
 	updateHoldCheck(t, f.appendUpdateProgress(t.Context(), event, progressTestLine(event), progressProofKind, progressProofBody, ack))
+	if number == 1 {
+		updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
+	}
 	if event.kind == updateTxnCompleted {
 		updateHoldCheck(t, f.writeUpdateDerived(t.Context(), event.subject))
 	}
@@ -225,7 +231,7 @@ func TestUpdateEvidenceWrittenImages(t *testing.T) {
 				imageRow{"committed", update.HandoffCommitted, 16, 18, updateTxnRollForward, updateTxnCommitObserved},
 				imageRow{"faulted", update.HandoffFaulted, 16, 16, updateTxnAbort, updateTxnSelectedSource},
 			)
-			for count := range updateTxnEventLimit + 1 {
+			for count := 1; count <= updateTxnEventLimit; count++ {
 				if count == updateTxnEventLimit {
 					f.landReference(t)
 				}
@@ -272,6 +278,26 @@ func TestUpdateEvidenceWrittenImages(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUpdateEvidenceBeforeMaintenanceMark(t *testing.T) {
+	f := openUpdateEvidenceFixture(t, false, false)
+	reader := f.reader(update.HandoffOld, false)
+	refused := func() {
+		t.Helper()
+		expectUpdateEvidenceReason(t, f.cell.observeUpdateEvidence(t.Context(), reader), updateEvidenceFence)
+		expectUpdateEvidenceReason(t, f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader), updateEvidenceFence)
+	}
+	refused()
+	event := f.events[0]
+	updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+	refused()
+	updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
+	got := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+	expectUpdateEvidenceReason(t, got, updateEvidenceComplete)
+	if got.input.progress.head != event.link {
+		t.Fatal("the marked update lost its first event")
 	}
 }
 
@@ -326,7 +352,8 @@ func TestUpdateEvidenceRetainedReferenceImages(t *testing.T) {
 }
 
 func TestUpdateEvidenceBoundSourceReference(t *testing.T) {
-	f := newUpdateEvidenceSourceFixture(t, false, true)
+	f := openUpdateEvidenceFixture(t, false, true)
+	f.appendThrough(t, 1)
 	reader := f.reader(update.HandoffOld, false)
 	bound := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
 	if bound.reason != updateEvidenceComplete || bound.input.preparation.currentRetained.sourceData != f.plan.SourceBinding.CandidateData {
@@ -367,6 +394,20 @@ func TestUpdateEvidenceContinuityNeedsOriginalHold(t *testing.T) {
 	for _, name := range []string{"unproven_hold", "reacquired_hold", "older_witness", "observer_unproven"} {
 		t.Run(name, func(t *testing.T) {
 			f := newUpdateEvidenceFixture(t, false)
+			if name == "older_witness" {
+				f = openUpdateEvidenceFixture(t, false, false)
+				prep := f.preparation
+				prep.Witness.PID++
+				prep.Barrier.Observer = prep.Witness
+				raw, err := f.updatePreparationBytes(prep)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(filepath.Join(f.dir, updatePreparationName), raw, 0o600))
+				f.preparation = prep
+				for index := range f.events {
+					f.events[index].subject.owner = prep.updateTxnOwner()
+				}
+				f.appendThrough(t, 1)
+			}
 			hold, prepared := f.hold, f.hold
 			switch name {
 			case "unproven_hold":
@@ -374,13 +415,6 @@ func TestUpdateEvidenceContinuityNeedsOriginalHold(t *testing.T) {
 			case "reacquired_hold":
 				updateHoldCheck(t, hold.Close())
 				hold = openUpdateStoreFixture(t, f.cell).hold
-			case "older_witness":
-				prep := f.preparation
-				prep.Witness.PID++
-				prep.Barrier.Observer = prep.Witness
-				raw, err := f.updatePreparationBytes(prep)
-				updateHoldCheck(t, err)
-				updateHoldCheck(t, os.WriteFile(f.cell.path("journal", "updates", prep.OperationID, updatePreparationName), raw, 0o600))
 			}
 			got := f.cell.readUpdateEvidence(t.Context(), hold, prepared, f.reader(update.HandoffOld, name != "observer_unproven"))
 			if _, fresh := got.observer.(updateTxnFresh); got.reason != updateEvidenceComplete || !fresh {
@@ -446,9 +480,10 @@ func TestUpdateEvidenceSettlesOnlyHeldEntry(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newUpdateEvidenceFixture(t, false)
-			event := f.events[0]
+			event := f.events[1]
 			line := progressTestLine(event)
 			path := f.cell.path(repairLog)
+			before := updateLogContents(t, path)
 			realSync := syncFile
 			t.Cleanup(func() { syncFile = realSync })
 			const cutSize = 1
@@ -456,7 +491,7 @@ func TestUpdateEvidenceSettlesOnlyHeldEntry(t *testing.T) {
 				cut := errors.New("interrupted append")
 				syncFile = func(file *os.File) error {
 					info, err := file.Stat()
-					if err != nil || file.Name() != path || info.Size() <= int64(len(f.open)) {
+					if err != nil || file.Name() != path || info.Size() <= int64(len(before)) {
 						return realSync(file)
 					}
 					if row.torn {
@@ -472,10 +507,10 @@ func TestUpdateEvidenceSettlesOnlyHeldEntry(t *testing.T) {
 				updateHoldCheck(t, f.append(t, event, line))
 			}
 			updateHoldCheck(t, f.hold.Close())
-			wantPrefix := f.open + line
-			wantObserved, wantCount := wantPrefix, uint64(1)
+			wantPrefix := before + line
+			wantObserved, wantCount, wantState := wantPrefix, uint64(2), event.state
 			if row.torn {
-				wantObserved, wantPrefix, wantCount = wantPrefix[:len(wantPrefix)-cutSize], f.open, 0
+				wantObserved, wantPrefix, wantCount, wantState = wantPrefix[:len(wantPrefix)-cutSize], before, 1, ""
 			}
 			reader := f.reader(update.HandoffOld, false)
 			syncs := 0
@@ -507,7 +542,7 @@ func TestUpdateEvidenceSettlesOnlyHeldEntry(t *testing.T) {
 				t.Fatalf("held read did not flush and join the surviving prefix once (reason %v, count %d, tail %v, syncs %d)",
 					settled.reason, settled.input.progress.head.revision, settled.input.progress.tail, syncs)
 			}
-			updateTxnWant(t, updateTxnEvaluate(settled.input, settled.observer), updateTxnAbort, "", updateTxnSelectedSource)
+			updateTxnWant(t, updateTxnEvaluate(settled.input, settled.observer), updateTxnAbort, wantState, updateTxnSelectedSource)
 		})
 	}
 }
@@ -640,15 +675,12 @@ func TestUpdateEvidenceReasons(t *testing.T) {
 	}{
 		{"unopened", updateEvidenceUnopenedPreparation, func(t *testing.T, f updateEvidenceFixture) {
 			updateHoldCheck(t, os.Remove(f.cell.path(repairLog)))
-			updateHoldCheck(t, os.Remove(f.cell.path("journal", "maintenance.json")))
 		}},
 		{"incomplete_opener", updateEvidenceIncompleteOpener, func(t *testing.T, f updateEvidenceFixture) {
-			updateHoldCheck(t, os.Remove(f.cell.path("journal", "maintenance.json")))
 			repairSeed(t, f.cell, f.open[:len(f.open)-1])
 		}},
 		{"unexplained_preparation", updateEvidencePreparation, func(t *testing.T, f updateEvidenceFixture) {
 			updateHoldCheck(t, os.Remove(f.cell.path(repairLog)))
-			updateHoldCheck(t, os.Remove(f.cell.path("journal", "maintenance.json")))
 			updateHoldCheck(t, os.WriteFile(filepath.Join(f.dir, "unexplained"), nil, 0o600))
 		}},
 		{"owner_missing", updateEvidenceStableOwner, func(t *testing.T, f updateEvidenceFixture) {
@@ -666,7 +698,10 @@ func TestUpdateEvidenceReasons(t *testing.T) {
 		}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			f := newUpdateEvidenceFixture(t, false)
+			f := openUpdateEvidenceFixture(t, false, false)
+			if row.reason == updateEvidenceStableOwner || row.reason == updateEvidenceHoldLost {
+				f.appendThrough(t, 1)
+			}
 			row.mutate(t, f)
 			expectUpdateEvidenceReason(t, f.cell.readUpdateEvidence(t.Context(), f.hold, nil, updateEvidenceReader{}), row.reason)
 		})
@@ -717,10 +752,13 @@ func TestUpdateEvidenceChangedDuringSelection(t *testing.T) {
 			selection := reader.selection
 			selections, confirmations := 0, 0
 			journal := readUpdateEvidenceTestFile(t, filepath.Join(f.dir, updateOldJournalName))
+			planned := readUpdateEvidenceTestFile(t, filepath.Join(f.dir, updatePlanName))
 			reader.selection = func(ctx context.Context, operation int, prepared updatePreparationInput, seen updateProgressObservation) update.HandoffSelection {
 				selections++
+				plan, err := prepared.plan.updatePlanBytes(prepared.journal)
+				updateHoldCheck(t, err)
 				if ctx != t.Context() || operation != f.preparation.Initial.Counter ||
-					!reflect.DeepEqual(prepared.plan, f.plan) || !reflect.DeepEqual(prepared.updatePreparation, f.preparation) ||
+					!bytes.Equal(plan, planned) || !reflect.DeepEqual(prepared.updatePreparation, f.preparation) ||
 					!bytes.Equal(prepared.journal, journal) || seen.progress.head != f.events[0].link || seen.progress.tail != updateTxnCleanTail {
 					t.Fatal("selection received other than the held operation, plan and settled progress")
 				}
@@ -758,7 +796,9 @@ func TestUpdateEvidenceChangedDuringSelection(t *testing.T) {
 }
 
 func TestUpdateEvidenceChangedDuringSettlement(t *testing.T) {
-	for _, record := range []string{"fence", "preparation"} {
+	// The settled prefix is read against the preparation again, so a changed
+	// preparation is refused there; the mark is compared by the join itself.
+	for record, want := range map[string]updateEvidenceReason{"fence": updateEvidenceChanged, "preparation": updateEvidenceProgress} {
 		t.Run(record, func(t *testing.T) {
 			f := newUpdateEvidenceFixture(t, false)
 			sync := syncFile
@@ -785,7 +825,7 @@ func TestUpdateEvidenceChangedDuringSettlement(t *testing.T) {
 			}
 			reader := f.reader(update.HandoffOld, false)
 			result := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
-			if !changed || result.reason != updateEvidenceChanged {
+			if !changed || result.reason != want {
 				t.Fatalf("settlement lost the %s change (reason %v)", record, result.reason)
 			}
 		})
@@ -798,6 +838,7 @@ func TestUpdateEvidenceSettlesClosedLogBeforeAbsence(t *testing.T) {
 	sync := syncFile
 	t.Cleanup(func() { syncFile = sync })
 	path := f.cell.path(repairLog)
+	before := updateLogContents(t, path)
 	syncFile = func(file *os.File) error {
 		if file.Name() == path {
 			return errors.New("outer closure sync interrupted")
@@ -809,7 +850,7 @@ func TestUpdateEvidenceSettlesClosedLogBeforeAbsence(t *testing.T) {
 		t.Fatal("closure write did not meet the injected sync cut")
 	}
 	visible := updateLogContents(t, path)
-	if visible != f.open+proof.line {
+	if visible != before+proof.line {
 		t.Fatal("closure never became visible")
 	}
 	updateHoldCheck(t, f.hold.Close())
