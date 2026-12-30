@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,15 +47,38 @@ func TestUpdatePGPIDFile(t *testing.T) {
 			if tc.field >= 0 {
 				lines[tc.field] = tc.value
 			}
-			got, err := updatePGReadPID([]byte(strings.Join(lines, "\n")), dir, pid)
+			got, err := updatePGReadPID([]byte(strings.Join(lines, "\n")), nil, dir, pid)
 			if got != tc.epoch || err != tc.want {
 				t.Fatalf("PID file gives %d and %v, want %d and %v", got, err, tc.epoch, tc.want)
 			}
 		})
 	}
 	t.Run("partial_record", func(t *testing.T) {
-		if epoch, err := updatePGReadPID([]byte(strings.Join(header[:7], "\n")), dir, pid); epoch != 0 || err != nil {
+		if epoch, err := updatePGReadPID([]byte(strings.Join(header[:7], "\n")), nil, dir, pid); epoch != 0 || err != nil {
 			t.Fatal("partial PID write supplied readiness")
+		}
+	})
+	t.Run("left_by_the_ended_server", func(t *testing.T) {
+		// The number can be another one, or by chance the new server's own.
+		for _, number := range []int{pid + 1, pid} {
+			lines := slices.Clone(header)
+			lines[0] = strconv.Itoa(number)
+			left := []byte(strings.Join(lines, "\n"))
+			if epoch, err := updatePGReadPID(left, left, dir, pid); epoch != 0 || err != nil {
+				t.Fatal("the file of the ended server was not waited out")
+			}
+		}
+	})
+	t.Run("foreign_beside_the_left_file", func(t *testing.T) {
+		lines := slices.Clone(header)
+		lines[0] = strconv.Itoa(pid + 1)
+		left := []byte(strings.Join(lines, "\n"))
+		lines[0] = strconv.Itoa(pid + 2)
+		if _, err := updatePGReadPID([]byte(strings.Join(lines, "\n")), left, dir, pid); err != errUpdatePGReadyPID {
+			t.Fatal("the file of a third server was waited out")
+		}
+		if epoch, err := updatePGReadPID([]byte(strings.Join(header, "\n")), left, dir, pid); epoch == 0 || err != nil {
+			t.Fatal("the new server's own file was not read")
 		}
 	})
 }
@@ -232,7 +256,7 @@ func TestUpdatePGReadinessEnvelope(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		if got, err := f.store.waitUpdatePG(ctx, updateLaunchedProcess{PID: os.Getpid()}, dir, nil, nil, "12345", false); got != (updatePGIncarnation{}) || err != errUpdatePGReady {
+		if got, err := f.store.waitUpdatePG(ctx, updateLaunchedProcess{PID: os.Getpid()}, dir, nil, nil, nil, "12345", false); got != (updatePGIncarnation{}) || err != errUpdatePGReady {
 			t.Fatalf("missing PID file returned %v", err)
 		}
 		if elapsed := time.Since(start); elapsed < 120*time.Millisecond || elapsed > 2*time.Second {

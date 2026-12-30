@@ -183,7 +183,7 @@ func waitUpdateSQLNativeBackend(ctx context.Context, t *testing.T, backend int) 
 	}
 }
 
-func testUpdateSQLNativeCatalogRefusals(ctx context.Context, t *testing.T, session *pgconn.PgConn, check func(*testing.T)) {
+func testUpdateSQLNativeCatalogRefusals(ctx context.Context, t *testing.T, session *pgconn.PgConn, readable, check func(*testing.T)) {
 	t.Helper()
 	for _, row := range []struct {
 		name, edit, reset string
@@ -200,7 +200,10 @@ func testUpdateSQLNativeCatalogRefusals(ctx context.Context, t *testing.T, sessi
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			updateSQLNativeExec(ctx, t, session, row.edit)
-			t.Cleanup(func() { updateSQLNativeExec(ctx, t, session, row.reset) })
+			t.Cleanup(func() {
+				updateSQLNativeExec(ctx, t, session, row.reset)
+				readable(t)
+			})
 			check(t)
 		})
 	}
@@ -216,7 +219,14 @@ func testUpdateSQLNative(ctx context.Context, t *testing.T, store updateStore, s
 		readTarget := func() (update.SQLEvidence, error) {
 			return store.recordUpdateSQL(ctx, start, process, inc, false, nil)
 		}
-		testUpdateSQLNativeCatalogRefusals(ctx, t, bootstrap, func(t *testing.T) {
+		readable := func(t *testing.T) {
+			t.Helper()
+			if _, _, err := observeUpdateSQL(ctx, bootstrap, 0); err != nil {
+				t.Fatal("the unchanged candidate catalog could not be read")
+			}
+		}
+		readable(t)
+		testUpdateSQLNativeCatalogRefusals(ctx, t, bootstrap, readable, func(t *testing.T) {
 			t.Helper()
 			if _, err := readTarget(); err == nil {
 				t.Fatal("invalid candidate catalog supplied target evidence")

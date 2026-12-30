@@ -40,7 +40,7 @@ SELECT json_build_object('Version',current_setting('server_version_num')::int,'S
   FROM public.witself_sync_schema_version ORDER BY version_id,id DESC) v WHERE is_applied)),
  'Principals',attributes,'Settings',ARRAY[current_setting('max_connections')::int,current_setting('max_worker_processes')::int,
   current_setting('max_wal_senders')::int,current_setting('max_prepared_transactions')::int,current_setting('max_locks_per_transaction')::int],
- 'ProofOID',COALESCE((SELECT oid FROM proof),0::oid),
+ 'ProofOID',COALESCE((SELECT oid::bigint FROM proof),0),
  'OtherSessions',(SELECT count(*) FROM pg_stat_activity WHERE pid<>pg_backend_pid()
   AND (datid IS NOT NULL OR usesysid IS NOT NULL OR backend_type IN ('client backend','walsender'))))
 FROM pg_control_system(), principals WHERE current_user='localcell' AND session_user='localcell' AND current_database()='witself'

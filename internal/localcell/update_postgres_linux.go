@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -100,7 +101,7 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	}
 	defer func() { _ = copyDir.Close() }()
 	dir := filepath.Join(op, "copy", "pg")
-	if err := s.checkUpdatePGCopy(startCtx, start, departed, dir); err != nil {
+	if _, err := s.checkUpdatePGCopy(startCtx, start, departed, dir); err != nil {
 		return p, ready, err
 	}
 	profile, err := renderUpdatePGConfig(start.inventory.settings, start.roles)
@@ -122,7 +123,8 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 		return p, ready, err
 	}
 	defer func() { _ = socketDir.Close() }()
-	if err := s.checkUpdatePGCopy(startCtx, start, departed, dir); err != nil {
+	left, err := s.checkUpdatePGCopy(startCtx, start, departed, dir)
+	if err != nil {
 		return p, ready, err
 	}
 	if !sameUpdatePGDir(opDir, op) || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
@@ -134,7 +136,7 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	if err != nil {
 		return p, ready, err
 	}
-	ready, err = s.waitUpdatePG(startCtx, p, dir, socketDir, cfg, start.inventory.system, recovering)
+	ready, err = s.waitUpdatePG(startCtx, p, dir, left, socketDir, cfg, start.inventory.system, recovering)
 	if err == nil {
 		working, workErr := processWorksIn(p.PID, dir)
 		if workErr != nil || !working || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
@@ -205,36 +207,36 @@ func openUpdatePGDir(base int, name string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), "update PostgreSQL directory"), nil
 }
 
-func (s updateStore) checkUpdatePGCopy(ctx context.Context, start updatePGStart, departed []string, dir string) error {
+func (s updateStore) checkUpdatePGCopy(ctx context.Context, start updatePGStart, departed []string, dir string) ([]byte, error) {
 	for _, leaf := range []string{"standby.signal", "recovery.signal", "recovery.conf", "backup_label", "tablespace_map"} {
 		if _, err := os.Lstat(filepath.Join(dir, leaf)); !errors.Is(err, os.ErrNotExist) {
-			return errUpdatePGLayout
+			return nil, errUpdatePGLayout
 		}
 	}
 	version, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "PG_VERSION"))
 	if err != nil || strings.TrimSuffix(string(version), "\n") != "16" {
-		return errUpdatePGVersion
+		return nil, errUpdatePGVersion
 	}
 	auto, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "postgresql.auto.conf"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) || !updatePGAutomaticAllowed(auto) {
-		return errUpdatePGConfig
+		return nil, errUpdatePGConfig
 	}
 	pidFile, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "postmaster.pid"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errUpdatePGForeign
+		return nil, errUpdatePGForeign
 	}
 	attempts, err := readUpdatePermits(ctx, s.cell.cfg.Root, start.intent.Scope)
 	if err != nil {
-		return errUpdatePGForeign
+		return nil, errUpdatePGForeign
 	}
 	if err := checkUpdatePGPrevious(start.intent, departed, dir, pidFile, attempts); err != nil {
-		return err
+		return nil, err
 	}
 	control, settings, err := s.cell.readUpdatePGControl(ctx, dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkUpdatePGControl(control, settings, start.inventory, start.intent.Role, attempts)
+	return pidFile, checkUpdatePGControl(control, settings, start.inventory, start.intent.Role, attempts)
 }
 
 func checkUpdatePGControl(control pgControlData, settings updatePGSettings, inventory updatePGInventory, role string, attempts map[string]updatePermitObservation) error {
@@ -311,7 +313,13 @@ func checkUpdatePGPrevious(intent updatePermitIntent, departed []string, dir str
 	return nil
 }
 
-func updatePGReadPID(raw []byte, dir string, pid int) (int64, error) {
+// updatePGReadPID reads the file of the server that was just started. Until that
+// server replaces it, the file can be the one that a killed server left; left
+// holds those bytes, whose server checkUpdatePGCopy has proved to be gone.
+func updatePGReadPID(raw, left []byte, dir string, pid int) (int64, error) {
+	if left != nil && bytes.Equal(raw, left) {
+		return 0, nil
+	}
 	lines := strings.Split(string(raw), "\n")
 	if len(lines) > 1 && lines[0] != strconv.Itoa(pid) || len(lines) > 2 && lines[1] != dir {
 		return 0, errUpdatePGReadyPID
@@ -327,7 +335,7 @@ func updatePGReadPID(raw []byte, dir string, pid int) (int64, error) {
 	return epoch, nil
 }
 
-func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedProcess, dir string, socket *os.File, config *pgconn.Config, system string, recovering bool) (updatePGIncarnation, error) {
+func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedProcess, dir string, left []byte, socket *os.File, config *pgconn.Config, system string, recovering bool) (updatePGIncarnation, error) {
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -345,7 +353,7 @@ func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedPro
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return updatePGIncarnation{}, errUpdatePGReadyPID
 		}
-		started, err := updatePGReadPID(raw, dir, process.PID)
+		started, err := updatePGReadPID(raw, left, dir, process.PID)
 		if err != nil {
 			return updatePGIncarnation{}, err
 		}
@@ -353,7 +361,7 @@ func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedPro
 			id, sqlStart, err := connectUpdatePG(ctx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system, recovering)
 			if err == nil {
 				next, nextErr := readUpdateStoreBytes(ctx, name)
-				epoch, pidErr := updatePGReadPID(next, dir, process.PID)
+				epoch, pidErr := updatePGReadPID(next, left, dir, process.PID)
 				if nextErr != nil || pidErr != nil || epoch != started {
 					return updatePGIncarnation{}, errUpdatePGReadyPID
 				}

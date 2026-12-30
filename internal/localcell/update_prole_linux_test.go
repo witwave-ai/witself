@@ -499,6 +499,17 @@ func testUpdateProofNativeRights(ctx context.Context, t *testing.T, bootstrap *p
 	if !validateUpdateProofRights(ctx, bootstrap) {
 		t.Fatal("the expected effective role rights failed catalogue verification")
 	}
+	// Revoking a right on a whole table also takes the same right on its columns.
+	restore := func(t *testing.T, sql string) {
+		t.Helper()
+		updateSQLNativeExec(ctx, t, bootstrap, sql)
+		for _, grant := range updateProofGrants {
+			updateSQLNativeExec(ctx, t, bootstrap, grant)
+		}
+		if !validateUpdateProofRights(ctx, bootstrap) {
+			t.Fatal("the expected effective role rights were not restored")
+		}
+	}
 	for _, row := range []struct{ name, action string }{
 		{"database", "CREATE ON DATABASE witself"},
 		{"schema", "CREATE ON SCHEMA public"},
@@ -510,7 +521,7 @@ func testUpdateProofNativeRights(ctx context.Context, t *testing.T, bootstrap *p
 	} {
 		t.Run("extra_"+row.name, func(t *testing.T) {
 			updateSQLNativeExec(ctx, t, bootstrap, "GRANT "+row.action+" TO witself_update_proof")
-			defer updateSQLNativeExec(ctx, t, bootstrap, "REVOKE "+row.action+" FROM witself_update_proof")
+			defer restore(t, "REVOKE "+row.action+" FROM witself_update_proof")
 			if validateUpdateProofRights(ctx, bootstrap) {
 				t.Fatal("catalogue verification accepted an extra effective privilege")
 			}
@@ -522,7 +533,7 @@ func testUpdateProofNativeRights(ctx context.Context, t *testing.T, bootstrap *p
 	} {
 		t.Run("public_"+row.name, func(t *testing.T) {
 			updateSQLNativeExec(ctx, t, bootstrap, "GRANT "+row.action+" TO PUBLIC")
-			defer updateSQLNativeExec(ctx, t, bootstrap, "REVOKE "+row.action+" FROM PUBLIC")
+			defer restore(t, "REVOKE "+row.action+" FROM PUBLIC")
 			if validateUpdateProofRights(ctx, bootstrap) {
 				t.Fatal("catalogue verification accepted an unsafe PUBLIC privilege")
 			}
@@ -530,14 +541,14 @@ func testUpdateProofNativeRights(ctx context.Context, t *testing.T, bootstrap *p
 	}
 	t.Run("public_right_preserved", func(t *testing.T) {
 		updateSQLNativeExec(ctx, t, bootstrap, "GRANT USAGE ON TYPE public.proof_fixture_type TO PUBLIC")
-		defer updateSQLNativeExec(ctx, t, bootstrap, "REVOKE USAGE ON TYPE public.proof_fixture_type FROM PUBLIC")
+		defer restore(t, "REVOKE USAGE ON TYPE public.proof_fixture_type FROM PUBLIC")
 		if !validateUpdateProofRights(ctx, bootstrap) {
 			t.Fatal("catalogue verification refused a shared type right")
 		}
 	})
 	t.Run("grant_option_refused", func(t *testing.T) {
 		updateSQLNativeExec(ctx, t, bootstrap, "GRANT SELECT (id) ON TABLE public.accounts TO witself_update_proof WITH GRANT OPTION")
-		defer updateSQLNativeExec(ctx, t, bootstrap, "REVOKE GRANT OPTION FOR SELECT (id) ON TABLE public.accounts FROM witself_update_proof")
+		defer restore(t, "REVOKE GRANT OPTION FOR SELECT (id) ON TABLE public.accounts FROM witself_update_proof")
 		if validateUpdateProofRights(ctx, bootstrap) {
 			t.Fatal("catalogue verification accepted an unexpected grant option")
 		}
