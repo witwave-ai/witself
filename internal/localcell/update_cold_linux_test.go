@@ -476,3 +476,53 @@ func TestUpdateColdSourceContinuity(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdatePGMeasuredControlSettings(t *testing.T) {
+	const sample = "max_connections setting: 83\nmax_worker_processes setting: 7\nmax_wal_senders setting: 5\nmax_prepared_xacts setting: 3\nmax_locks_per_xact setting: 42\n"
+	want := updatePGSettings{connections: 83, workers: 7, walSenders: 5, prepared: 3, locks: 42}
+	if got, err := parseUpdatePGSettings(sample); err != nil || got != want {
+		t.Fatal("could not recover the five measured source values")
+	}
+	for _, row := range []struct{ name, value string }{
+		{"missing", strings.Replace(sample, "max_worker_processes setting: 7\n", "", 1)},
+		{"duplicate", sample + "max_connections setting: 73\n"},
+		{"negative", strings.Replace(sample, ": 7", ": -7", 1)},
+		{"not_numeric", strings.Replace(sample, ": 7", ": missing", 1)},
+		{"out_of_range", strings.Replace(sample, ": 7", ": 2147483648", 1)},
+		{"zero_connections", strings.Replace(sample, ": 83", ": 0", 1)},
+		{"zero_locks", strings.Replace(sample, ": 42", ": 0", 1)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got, err := parseUpdatePGSettings(row.value); got != (updatePGSettings{}) || err != errUpdatePGSetting {
+				t.Fatal("unmeasured source setting was accepted")
+			}
+		})
+	}
+}
+
+func TestUpdatePGMeasureWitness(t *testing.T) {
+	cell, _ := unitCell(t)
+	writeUpdateBarrierPG(t, cell)
+	source, _ := holdUpdateColdSource(t, cell)
+	ctx := t.Context()
+	initial, err := source.observeUpdateCold(ctx, nil)
+	updateHoldCheck(t, err)
+	witness := updateColdWitness{initial: initial}
+	if got, err := witness.measureUpdatePGSource(ctx); got != (updatePGInventory{}) || err != errUpdatePGSetting {
+		t.Fatal("cold observation without the five measured startup values was accepted for private launch")
+	}
+	tool := filepath.Join(cell.cfg.Binaries.PostgresDir, "pg_controldata")
+	file, err := os.OpenFile(tool, os.O_WRONLY|os.O_APPEND, 0)
+	updateHoldCheck(t, err)
+	_, err = file.WriteString("printf '%s\\n' 'max_connections setting: 83' 'max_worker_processes setting: 7' 'max_wal_senders setting: 5' 'max_prepared_xacts setting: 3' 'max_locks_per_xact setting: 42'\n")
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, file.Close())
+	want := updatePGInventory{system: initial.pg.control.system, settings: updatePGSettings{connections: 83, workers: 7, walSenders: 5, prepared: 3, locks: 42}}
+	if got, err := witness.measureUpdatePGSource(ctx); got != want || err != nil {
+		t.Fatal("the exact cold witness did not supply its five measured startup values")
+	}
+	updateHoldCheck(t, os.WriteFile(cell.path("pg", "base", "100"), []byte("modified relation"), 0o600))
+	if got, err := witness.measureUpdatePGSource(ctx); got != (updatePGInventory{}) || err != errUpdateColdChanged {
+		t.Fatal("a different source passed the private startup measurement")
+	}
+}

@@ -184,6 +184,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateColdSource).checkUpdateColdHolds", "(updateStore).checkUpdateMaintenancePreparation", "(updateStore).publishUpdateMaintenance", "(updateStore).acknowledgeUpdateMaintenance",
 	"(updateStore).settleUpdateStoreRecord",
 	"(*Cell).readUpdateColdPG", "(*Cell).readUpdateColdPGWithStat", "(updateColdPG).syncUpdateColdPG", "(updateColdSource).observeUpdateCold",
+	"(*Cell).readUpdatePGControl", "(*Cell).readUpdateColdPGTree", "(updateColdWitness).measureUpdatePGSource",
 	"(updateColdObservation).syncUpdateCold", "(updateColdObservation).recheckUpdateCold", "(updateColdWitness).checkUpdateColdAfterCopy", "(updateColdWitness).checkUpdateColdBeforeActivation",
 	"(updateColdObservation).proveUpdateBarrier", "(updateColdObservation).syncUpdateColdWith", "(*Cell).readUpdateBarrierBoot",
 	"(*Cell).observeUpdateProgress", "(*Cell).settleUpdateProgress", "(updateStore).appendUpdateProgress", "readUpdateProgressRecord",
@@ -197,6 +198,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"planUpdateCopy", "(updateStore).withUpdateCopy", "(updateStore).copyUpdateCold", "(updateStore).readUpdateCopy", "(updateStore).removeUpdateCopy", "(*updateCopySession).admitCopyEffects",
 	"(*Cell).checkUpdateDerived", "(*Cell).readUpdateDerivedIntent", "(updateStore).writeUpdateDerived", "(updateStore).advanceUpdateTerminal",
 	"observeUpdatePermit", "readUpdatePermit", "readUpdatePermits", "(updateStore).beginUpdatePermit", "(updateStore).checkUpdatePermitScope", "(updateStore).writeUpdatePermit", "updateProcessHolds", "runUpdateProcessHelper",
+	"launchUpdateProcess", "(updateStore).runUpdatePostgres", "(updateStore).prepareUpdatePGProfile", "(updateStore).checkUpdatePGCopy", "(updateStore).waitUpdatePG", "connectUpdatePG", "dialUpdatePG",
 	"(updateStore).proveUpdateExit", "(updateStore).proveUpdateExitWith", "(updateStore).observeUpdateExitAttempt", "(updateStore).stopUpdateExitProcess", "(*processSurvey).runUpdatePass",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
 	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).updateLineAllows", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment",
@@ -325,7 +327,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_permit.go:observeUpdatePermit":                        "readUpdateStoreBytes",
 	"update_permit.go:readUpdatePermit":                           "observeUpdatePermit",
 	"update_permit.go:readUpdatePermits":                          "observeUpdatePermit",
-	"update_permit.go:(updateStore).beginUpdatePermit":            "checkUpdatePermitScope checkUpdateStore ensureUpdateStoreRecord",
+	"update_permit.go:(updateStore).beginUpdatePermit":            "checkUpdatePermitScope checkUpdateStore checkUpdateStore checkUpdateStore checkUpdateStore ensureUpdateStoreRecord",
 	"update_permit.go:(updateStore).checkUpdatePermitScope":       "readUpdateStoreBytes",
 	"update_permit.go:(updateStore).writeUpdatePermit":            "ensureUpdateStoreRecord readUpdatePermit",
 	"update_exit_linux.go:(updateStore).proveUpdateExit":          "proveUpdateExitWith",
@@ -333,7 +335,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_exit_linux.go:(updateStore).observeUpdateExitAttempt": "stopUpdateExitProcess",
 	"update_exit_linux.go:(updateStore).stopUpdateExitProcess":    "updateProcessHolds",
 	"update_process_linux.go:dispatchUpdateProcessHelper":         "runUpdateProcessHelper",
-	"update_process_linux.go:launchUpdateProcess":                 "beginUpdatePermit updateProcessHolds updateProcessHolds writeUpdatePermit writeUpdatePermit",
+	"update_process_linux.go:launchUpdateProcess":                 "beginUpdatePermit updateProcessHolds updateProcessHolds updateProcessHolds updateProcessHolds updateProcessHolds writeUpdatePermit writeUpdatePermit",
 	"update_process_linux.go:runUpdateProcessHelper":              "readUpdatePermit readUpdatePermit",
 	"update_process_linux.go:updateProcessHolds":                  "checkUpdateStore",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Inspect":    "ownedUnit",
@@ -357,6 +359,15 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_copy_linux.go:(*updateCopySession).verifySource":          "checkUpdateColdAfterCopy",
 	"update_reserve_linux.go:(updateStore).withUpdateReserve":         "useUpdateReserve withUpdateOperation",
 	"update_store.go:(updateStore).withUpdateOperation":               "checkUpdateStore",
+	"update_cold_linux.go:(*Cell).readUpdateColdPGTree":               "readUpdatePGControl walkUpdateColdPG",
+	"update_cold_linux.go:(updateColdWitness).measureUpdatePGSource":  "checkUpdateColdHolds checkUpdateColdHolds readUpdateColdPGTree",
+	"update_postgres_linux.go:(updateStore).startUpdatePostgres":      "runUpdatePostgres",
+	"update_postgres_linux.go:(updateStore).recoverUpdatePostgres":    "runUpdatePostgres",
+	"update_postgres_linux.go:(updateStore).runUpdatePostgres":        "checkUpdatePGCopy checkUpdatePGCopy checkUpdatePermitScope launchUpdateProcess prepareUpdatePGProfile updateProcessHolds waitUpdatePG",
+	"update_postgres_linux.go:(updateStore).prepareUpdatePGProfile":   "ensureUpdateStoreRecord updateProcessHolds updateProcessHolds",
+	"update_postgres_linux.go:(updateStore).checkUpdatePGCopy":        "readUpdatePGControl readUpdatePermits readUpdateStoreBytes readUpdateStoreBytes readUpdateStoreBytes",
+	"update_postgres_linux.go:(updateStore).waitUpdatePG":             "connectUpdatePG readUpdateStoreBytes readUpdateStoreBytes updateProcessHolds updateProcessHolds",
+	"update_postgres_linux.go:connectUpdatePG":                        "dialUpdatePG",
 
 	"update_barrier.go:(*Cell).readUpdateBarrierBoot":               "openRegularBy",
 	"update_barrier.go:(updateColdObservation).proveUpdateBarrier":  "checkUpdateColdHolds readUpdateBarrierBoot",
@@ -704,6 +715,9 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 					if use.site == drillProcessAdmissionFile+":(*Cell).admitDrillProcess" {
 						own = leaseWaitBoundContext(info, holder, call, "ctx := h.ctx")
 					}
+					if use.site == "update_postgres_linux.go:(updateStore).runUpdatePostgres" {
+						own = own || leaseWaitBoundContext(info, holder, call, "startCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
+					}
 					switch use.site + "/" + use.target {
 					case drillPublishFile + ":(*Cell).prepareDrillStartupWithSource/allocateDrillPort",
 						drillPublishFile + ":(*Cell).prepareDrillStartupWithSource/publishDrillConfig",
@@ -720,6 +734,8 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						own = leaseWaitBoundContext(info, holder, call, "drainCtx, cancel := s.hooks.shutdownContext(ctx, serviceHostExitPhaseBudget(ctx, ServiceShutdownTimeout))")
 					case "update_hold_linux.go:(*Cell).HoldUpdateForStart/holdUpdate":
 						own = leaseWaitUpdateCallbackContext(info, self, holder, call, "retryServiceContention", 2)
+					case "update_process_linux.go:launchUpdateProcess/updateProcessHolds":
+						own = own || leaseWaitBoundContext(info, holder, call, "launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
 					case "update_owner.go:(*Cell).loadUpdateStableOwner/openUpdateOwnerRecord":
 						own = own || leaseWaitUpdateCallbackContext(info, self, holder, call, "readManifestBy", 3)
 					case "update_copy_linux.go:(*updateCopySession).checkCopyHolds/checkUpdateStore",
@@ -1468,11 +1484,14 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_hold_detached", "update_hold_linux.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(context.Background(), c.cfg.Root, false)", "lease_wait_live:update_hold_linux.go:(*Cell).holdUpdate"},
 		{"update_barrier_boot_detached", "update_barrier.go", "openRegularBy(ctx, openUpdateColdReader,", "openRegularBy(context.Background(), openUpdateColdReader,", "lease_wait_live:update_barrier.go:(*Cell).readUpdateBarrierBoot"},
 		{"update_process_intent_detached", "update_process_linux.go", "s.beginUpdatePermit(ctx, intent)", "s.beginUpdatePermit(context.Background(), intent)", "lease_wait_live:update_process_linux.go:launchUpdateProcess"},
+		{"update_process_start_detached", "update_process_linux.go", "if !updateProcessHolds(launchCtx, s) {\n\t\tcloseLog()", "if !updateProcessHolds(context.Background(), s) {\n\t\tcloseLog()", "lease_wait_live:update_process_linux.go:launchUpdateProcess"},
+		{"update_postgres_ready_detached", "update_postgres_linux.go", "s.waitUpdatePG(startCtx,", "s.waitUpdatePG(context.Background(),", "lease_wait_live:update_postgres_linux.go:(updateStore).runUpdatePostgres"},
 		{"update_permit_scope_detached", "update_permit.go", `readUpdateStoreBytes(ctx, filepath.Join(operation, "preparation.json"))`, `readUpdateStoreBytes(context.Background(), filepath.Join(operation, "preparation.json"))`, "lease_wait_live:update_permit.go:(updateStore).checkUpdatePermitScope"},
 		{"update_exit_permits_detached", "update_exit_linux.go", `readUpdatePermits(ctx, root, scope)`, `readUpdatePermits(context.Background(), root, scope)`, "lease_wait_live:update_exit_linux.go:(updateStore).proveUpdateExitWith"},
 		{"update_stage_ticket_read_detached", "update_claim.go", `readUpdateProgressRecord(ctx, path, &t)`, `readUpdateProgressRecord(context.Background(), path, &t)`, "lease_wait_live:update_claim.go:(updateStore).readUpdateStageTickets"},
 		{"update_stage_installation_hold_detached", "update_store.go", `s.stageInstallation.RevalidateInstallation(ctx, s.scope.Root)`, `s.stageInstallation.RevalidateInstallation(context.Background(), s.scope.Root)`, "lease_wait_live:update_store.go:(updateStore).checkUpdateStore"},
 		{"update_cold_stat_reader_detached", "update_cold_linux.go", "return c.readUpdateColdPGWithStat(ctx,", "return c.readUpdateColdPGWithStat(context.Background(),", "lease_wait_placeholder:update_cold_linux.go:(*Cell).readUpdateColdPG"},
+		{"update_cold_profile_reader_detached", "update_cold_linux.go", "source.cell.readUpdateColdPGTree(ctx, syscall.Fstat, true)", "source.cell.readUpdateColdPGTree(context.Background(), syscall.Fstat, true)", "lease_wait_live:update_cold_linux.go:(updateColdWitness).measureUpdatePGSource"},
 		{"update_retry_detached", "update_hold_linux.go", "retryServiceContention(ctx,", "retryServiceContention(context.Background(),", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"update_retry_callback_detached", "update_hold_linux.go", "hold, err = c.holdUpdate(ctx)", "hold, err = c.holdUpdate(context.Background())", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"update_reap_recheck_detached", "update_reap.go", "now, err := s.readUpdateReapInventory(ctx)\n\tif err != nil || !view.sameUpdateReapInventory(now) {",

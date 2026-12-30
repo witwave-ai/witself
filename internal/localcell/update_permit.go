@@ -22,6 +22,21 @@ const (
 	updatePermitRecordMax = 4096
 )
 
+// The PostgreSQL role vocabulary is shared by permit validation and launch.
+const updatePGPermitRoles = "postmaster recovery"
+
+func updatePGPermitRole(recovering bool) string {
+	postmaster, recovery, _ := strings.Cut(updatePGPermitRoles, " ")
+	if recovering {
+		return recovery
+	}
+	return postmaster
+}
+
+func isUpdatePGPermitRole(role string) bool {
+	return role == updatePGPermitRole(false) || role == updatePGPermitRole(true)
+}
+
 type updatePermitScope struct {
 	Installation, Operation string
 	Generation              int
@@ -90,7 +105,7 @@ func classifyUpdatePermit(scope updatePermitScope, attempt string, raw [3][]byte
 		scope != (updatePermitScope{Operation: scope.Operation}) && i.Scope != scope ||
 		i.Scope.Generation < 2 || !updateTxnIDs(i.Scope.Installation, i.Scope.Candidate) ||
 		!validUpdatePermitPath(i.Program) || !validUpdatePermitPath(i.Endpoint) || !validUpdateBarrierBoot(i.Boot) ||
-		!slices.Contains(strings.Fields("helper migrator postmaster server worker recovery"), i.Role) ||
+		!slices.Contains(strings.Fields("helper migrator server worker "+updatePGPermitRoles), i.Role) ||
 		len(i.ProgramDigest) != 64 || strings.Trim(i.ProgramDigest, "0123456789abcdef") != "" {
 		return updatePermitObservation{}
 	}
@@ -220,13 +235,19 @@ func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitI
 		return errUpdateStoreRecord
 	}
 	operation := filepath.Dir(dir)
-	if !s.checkUpdatePermitScope(ctx, operation, scope) ||
-		!s.checkUpdateStore(ctx) || privateDir(dir, true) != nil || syncDirectory(operation) != nil {
+	if !s.checkUpdatePermitScope(ctx, operation, scope) || !s.checkUpdateStore(ctx) {
+		return errUpdateStoreRecord
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return errUpdateStoreRecord
+	}
+	if privateDir(dir, false) != nil || !s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(operation) != nil {
 		return errUpdateStoreRecord
 	}
 	names, err := updatePermitNames(dir, updatePermitLimit)
 	attemptDir := filepath.Join(dir, intent.Attempt)
-	if err != nil || len(names) >= updatePermitLimit || os.Mkdir(attemptDir, 0o700) != nil || syncDirectory(dir) != nil {
+	if err != nil || len(names) >= updatePermitLimit || !s.checkUpdateStore(ctx) || os.Mkdir(attemptDir, 0o700) != nil ||
+		!s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(dir) != nil {
 		return errUpdateStoreRecord
 	}
 	return s.ensureUpdateStoreRecord(ctx, filepath.Join(attemptDir, updatePermitFiles[0]), raw)

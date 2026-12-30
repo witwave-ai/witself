@@ -55,6 +55,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"update_cold_linux.go":               {1, 0}, // Linux compares run directory identities before and after reading launch records.
 	"update_hold_linux.go":               {4, 0}, // Linux compares the pinned directories during partial acquisition and revalidation, and each lock against its before-open and current name.
 	"update_log.go":                      {5, 0}, // Linux-only journal file and directory checks, including terminal closure settlement.
+	"update_postgres_linux.go":           {1, 0}, // Linux compares held directories with the descriptors reopened without following links.
 	"update_reap.go":                     {4, 0}, // Linux pins the updates parent and the operation directory and rechecks them before removing names.
 	"update_record.go":                   {2, 1},
 }
@@ -677,6 +678,8 @@ func TestFileIdentitySourceContractRejectsMutations(t *testing.T) {
 		{"inventory_update_reap_folder_check_removed", "update_reap.go", "!os.SameFile(want.dir, got.dir)", "false",
 			nil, true, false, false, false},
 		{"inventory_update_claim_directory_check_removed", "update_claim.go", "if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {", "if _, err := f.Stat(); err != nil {",
+			nil, true, false, false, false},
+		{"inventory_update_postgres_directory_check_removed", "update_postgres_linux.go", "os.SameFile(old, current)", "true",
 			nil, true, false, false, false},
 	} {
 		t.Run(mutant.name, func(t *testing.T) {

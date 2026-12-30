@@ -20,8 +20,11 @@ import (
 const (
 	updateProcessHelperArgument            = "--localcell-update-exec"
 	updateProcessMaxBytes                  = 64 << 10
+	updateProcessLogName                   = "postgres.log"
+	updateProcessLogLimit                  = 1 << 20
 	errUpdateProcess            fixedCause = "update_process_launch"
 	errUpdateProcessUnverified  fixedCause = "update_process_permitted_not_verified"
+	errUpdateProcessLog         fixedCause = "update_process_log"
 )
 
 type updateLaunchedProcess struct {
@@ -39,6 +42,46 @@ type updateProcessReady struct {
 type updateProcessGrant struct {
 	Permission string
 	Args, Env  []string
+}
+
+type updateProcessLog struct {
+	file *os.File
+	left int
+}
+
+func openUpdateProcessLog(dir string) (*updateProcessLog, error) {
+	operation, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
+		Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return nil, errUpdateProcessLog
+	}
+	defer func() { _ = unix.Close(operation) }()
+	fd, err := unix.Openat(operation, updateProcessLogName,
+		unix.O_WRONLY|unix.O_CREAT|unix.O_APPEND|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, errUpdateProcessLog
+	}
+	file := os.NewFile(uintptr(fd), updateProcessLogName)
+	info, err := file.Stat()
+	if err != nil || !privateUpdateLockFile(info) || info.Size() > updateProcessLogLimit {
+		_ = file.Close()
+		return nil, errUpdateProcessLog
+	}
+	return &updateProcessLog{file: file, left: updateProcessLogLimit - int(info.Size())}, nil
+}
+
+// Both streams share a single exec copier. Keep draining after the cap so a
+// long diagnostic cannot block the postmaster or close its output pipe.
+func (log *updateProcessLog) Write(p []byte) (int, error) {
+	if n := min(log.left, len(p)); n > 0 {
+		written, err := log.file.Write(p[:n])
+		log.left -= written
+		if err != nil {
+			return written, err
+		}
+	}
+	return len(p), nil
 }
 
 func readUpdateProcessMessage(r io.Reader, message any, limit int64) bool {
@@ -109,11 +152,33 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	cmd.Env, cmd.Stdin, cmd.ExtraFiles = []string{}, input, []*os.File{proof, output}
 	cmd.Dir = s.cell.path("journal", "updates", intent.Scope.Operation)
 	cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd}
+	var log *updateProcessLog
+	if isUpdatePGPermitRole(intent.Role) {
+		if !updateProcessHolds(launchCtx, s) {
+			return p, errUpdateStoreScope
+		}
+		log, err = openUpdateProcessLog(cmd.Dir)
+		if err != nil {
+			return p, err
+		}
+		cmd.Stdout, cmd.Stderr = log, log
+		step("logged")
+	}
+	closeLog := func() {
+		if log != nil {
+			_ = log.file.Close()
+		}
+	}
+	if !updateProcessHolds(launchCtx, s) {
+		closeLog()
+		return p, errUpdateStoreScope
+	}
 	if cmd.Start() != nil {
+		closeLog()
 		return p, errUpdateProcess
 	}
 	p.PID = cmd.Process.Pid
-	go func() { _ = cmd.Wait() }()
+	go func() { _ = cmd.Wait(); closeLog() }()
 	_ = proof.Close()
 	_ = input.Close()
 	_ = output.Close()
@@ -143,6 +208,9 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 		return p, errUpdateProcessUnverified
 	}
 	step("permitted")
+	if !updateProcessHolds(launchCtx, s) {
+		return p, errUpdateStoreScope
+	}
 	packet, _ = json.Marshal(grant)
 	if n, err := permit.Write(packet); err != nil || n != len(packet) || permit.Close() != nil {
 		return p, errUpdateProcessUnverified

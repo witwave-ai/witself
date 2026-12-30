@@ -29,6 +29,7 @@ const (
 	updateProcessTestSecret = "LOCALCELL_UPDATE_TEST_VALUE=program-environment"
 	updateProcessTestArg    = "candidate-private-argument"
 	updateProcessTestRelay  = "LOCALCELL_UPDATE_TEST_REEXEC"
+	updateProcessTestLog    = "LOCALCELL_UPDATE_TEST_LOG=1"
 	updateProcessTestSource = "launch-test.json"
 	updateProcessTestLimit  = 12 * time.Second
 	updateProcessTestPacket = "proof packet"
@@ -131,6 +132,12 @@ func TestUpdateProcessCandidate(t *testing.T) {
 		var packet [32]byte
 		n, _, err := unix.Recvfrom(3, packet[:], unix.MSG_DONTWAIT)
 		observation.Proof = err == nil && string(packet[:n]) == updateProcessTestPacket
+	}
+	if os.Getenv("LOCALCELL_UPDATE_TEST_LOG") == "1" {
+		_, err := io.WriteString(os.Stdout, "stdout\n")
+		updateHoldCheck(t, err)
+		_, err = io.WriteString(os.Stderr, "stderr\n"+strings.Repeat("a", 2*updateProcessLogLimit))
+		updateHoldCheck(t, err)
 	}
 	data, err := json.Marshal(observation)
 	updateHoldCheck(t, err)
@@ -418,6 +425,73 @@ func checkUpdateProcessProofPeer(t *testing.T, p updateLaunchedProcess, dev, ino
 	}
 }
 
+func TestUpdateProcessPostgresLog(t *testing.T) {
+	for _, role := range []string{"postmaster", "recovery"} {
+		t.Run(role, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			f.intent.Role = role
+			path := f.store.cell.path("journal", "updates", f.intent.Scope.Operation, updateProcessLogName)
+			if role == "recovery" {
+				updateHoldCheck(t, os.WriteFile(path, []byte("prior attempt\n"), 0o600))
+			}
+			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), append(f.environment(), updateProcessTestLog), nil, nil)
+			stopUpdateProcess(t, p)
+			updateHoldCheck(t, err)
+			waitUpdateProcessEffect(t, f.marker())
+			info, err := os.Lstat(path)
+			if err != nil || !privateUpdateLockFile(info) {
+				t.Fatal("PostgreSQL output did not go to the private operation log")
+			}
+			logged, err := os.ReadFile(path)
+			updateHoldCheck(t, err)
+			if role == "recovery" {
+				var kept bool
+				logged, kept = bytes.CutPrefix(logged, []byte("prior attempt\n"))
+				if !kept {
+					t.Fatal("recovery discarded the prior attempt's log")
+				}
+			}
+			if !bytes.HasPrefix(logged, []byte("stdout\nstderr\n")) {
+				t.Fatal("PostgreSQL output did not append both streams to the log")
+			}
+			if info.Size() != updateProcessLogLimit {
+				t.Fatal("PostgreSQL output did not stop at the log limit")
+			}
+		})
+	}
+}
+
+func TestUpdateProcessUnsafePostgresLog(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		plant func(t *testing.T, path, other string)
+	}{
+		{"symlink", func(t *testing.T, path, other string) { updateHoldCheck(t, os.Symlink(other, path)) }},
+		{"hardlink", func(t *testing.T, path, other string) { updateHoldCheck(t, os.Link(other, path)) }},
+		{"public", func(t *testing.T, path, _ string) {
+			updateHoldCheck(t, os.WriteFile(path, nil, 0o600))
+			updateHoldCheck(t, os.Chmod(path, 0o644))
+		}},
+		{"oversized", func(t *testing.T, path, _ string) {
+			updateHoldCheck(t, os.WriteFile(path, make([]byte, updateProcessLogLimit+1), 0o600))
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			f.intent.Role = "postmaster"
+			path := f.store.cell.path("journal", "updates", f.intent.Scope.Operation, updateProcessLogName)
+			other := f.store.cell.path("other-log")
+			updateHoldCheck(t, os.WriteFile(other, nil, 0o600))
+			row.plant(t, path, other)
+			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, nil)
+			stopUpdateProcess(t, p)
+			if err != errUpdateProcessLog || p.PID != 0 {
+				t.Fatal("unsafe log crossed the child start boundary")
+			}
+		})
+	}
+}
+
 func TestUpdateProcessController(t *testing.T) {
 	if len(os.Args) != 5 || os.Args[2] != "--" {
 		return
@@ -661,37 +735,44 @@ func TestUpdateProcessLostHolds(t *testing.T) {
 		stage string
 		state updatePermitState
 		path  string
+		child bool
+		err   error
 	}{
-		{"intent", updatePermitIntentOnly, updateHoldOwnerFile},
-		{"bound", updatePermitBound, updateHoldRunFile},
+		{"intent", updatePermitIntentOnly, updateHoldOwnerFile, false, errUpdateStoreScope},
+		{"held", updatePermitIntentOnly, updateHoldOwnerFile, false, errUpdateStoreScope},
+		{"logged", updatePermitIntentOnly, updateHoldRunFile, false, errUpdateStoreScope},
+		{"opened", updatePermitIntentOnly, updateHoldRunFile, true, errUpdateStoreRecord},
+		{"bound", updatePermitBound, updateHoldRunFile, true, errUpdateStoreScope},
+		{"rechecked", updatePermitBound, updateHoldOwnerFile, true, errUpdateProcessUnverified},
+		{"permitted", updatePermitPermitted, updateHoldOwnerFile, true, errUpdateStoreScope},
 	} {
 		t.Run(row.stage, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
-			var childPID int
-			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, child updateLaunchedProcess) {
-				if stage == "opened" {
-					childPID = child.PID
-				}
+			f.intent.Role = "postmaster"
+			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, _ updateLaunchedProcess) {
 				if stage == row.stage {
 					path := f.store.cell.path(row.path)
 					updateHoldCheck(t, os.Rename(path, path+".moved"))
 				}
 			})
 			stopUpdateProcess(t, p)
-			if err == nil || errors.Is(err, errUpdateProcessUnverified) {
+			if row.stage == "held" {
+				path := f.store.cell.path("journal", "updates", f.intent.Scope.Operation, updateProcessLogName)
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("private log opened after losing the hold")
+				}
+			}
+			if row.child != (p.PID > 0) {
+				t.Fatal("inert child started without the hold or did not reach the cut")
+			}
+			if err != row.err {
 				t.Fatal("lost hold crossed the permission boundary")
 			}
 			f.read(t, row.state)
-			if row.stage == "intent" && childPID != 0 {
-				t.Fatal("inert child started after the first hold check failed")
-			}
-			if row.stage == "bound" {
-				if childPID <= 0 {
-					t.Fatal("second hold-loss test never started a child")
-				}
+			if row.child {
 				deadline := time.Now().Add(updateProcessTestLimit)
 				for {
-					_, alive, err := processIdentity(childPID)
+					_, alive, err := processIdentity(p.PID)
 					updateHoldCheck(t, err)
 					if !alive {
 						break

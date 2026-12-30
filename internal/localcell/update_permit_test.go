@@ -3,10 +3,13 @@
 package localcell
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -224,5 +227,67 @@ func TestUpdatePermitStore(t *testing.T) {
 	direct := readUpdatePermit(ctx, s.cell.cfg.Root, updatePermitScope{Operation: intent.Scope.Operation}, intent.Attempt)
 	if direct.State != updatePermitPermitted || direct.PermissionDigest != digest {
 		t.Fatal("helper lookup did not recover the durable permission")
+	}
+}
+
+func TestUpdatePermitLostHostBeforeEffects(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		check   int
+		permit  bool
+		attempt bool
+		syncs   []string
+	}{
+		{"permit_directory", 1, false, false, nil},
+		{"sync_operation", 2, true, false, nil},
+		{"attempt_directory", 3, true, false, []string{"operation"}},
+		{"sync_permits", 4, true, true, []string{"operation"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			p := updateStorePreparationFixture(t, &s)
+			updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
+			intent := updatePermitFixtureIntent()
+			intent.Scope = updatePermitScope{s.scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data}
+			var checks int
+			host := updateColdTestHost(func(context.Context, string) error {
+				checks++
+				if checks >= row.check {
+					return errUpdateColdHold
+				}
+				return nil
+			})
+			bound, err := s.underUpdateColdSource(updateColdSource{s.cell, s.hold, s.scope.InstallationID, host})
+			updateHoldCheck(t, err)
+			operation := s.cell.path("journal", "updates", p.OperationID)
+			permits := filepath.Join(operation, "permits")
+			attempt := filepath.Join(permits, intent.Attempt)
+			var syncs []string
+			original := syncUpdateJournalDirectory
+			t.Cleanup(func() { syncUpdateJournalDirectory = original })
+			syncUpdateJournalDirectory = func(dir string) error {
+				if dir == operation {
+					syncs = append(syncs, "operation")
+				} else {
+					syncs = append(syncs, filepath.Base(dir))
+				}
+				return original(dir)
+			}
+			if err := bound.beginUpdatePermit(t.Context(), intent); err != errUpdateStoreRecord {
+				t.Fatal("permit intent survived loss of the host hold")
+			}
+			for _, dir := range []struct {
+				path string
+				want bool
+			}{{permits, row.permit}, {attempt, row.attempt}} {
+				_, err := os.Lstat(dir.path)
+				if dir.want && err != nil || !dir.want && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("permit directory changed after losing the host hold")
+				}
+			}
+			if !slices.Equal(syncs, row.syncs) {
+				t.Fatal("permit directory synced after losing the host hold")
+			}
+		})
 	}
 }

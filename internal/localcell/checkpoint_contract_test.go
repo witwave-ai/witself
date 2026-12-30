@@ -1655,6 +1655,13 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"update_copy_linux.go:observe:checkpointInventoryName":              3,
 		"update_copy_linux.go:publishInventory:checkpointInventoryName":     1,
 		"update_copy_linux.go:removeUpdateCopy:checkpointInventoryName":     1,
+
+		// Read the copy or its source projection with the same bounded control-data parser.
+		"update_cold_linux.go:readUpdatePGControl:checkpointControlOutput": 1,
+		"update_cold_linux.go:readUpdatePGControl:parseCheckpointControl":  1,
+		"update_cold_linux.go:readUpdatePGControl:pgControlData":           4,
+		"update_cold_linux.go:readUpdateColdPGTree:pgControlData":          2,
+		"update_postgres_linux.go:checkUpdatePGControl:pgControlData":      1,
 	}
 	documentReads := map[string]int{}
 	wantedReads := map[string]int{"witness_read:checkpoint.go:checkpointComplete": 1,
@@ -2252,6 +2259,8 @@ func TestCheckpointSourceContract(t *testing.T) {
 	const writerSync = "if err := drillCopyWriterSync(writer); err != nil {"
 	const recordSync = "if err := drillCopyRecordSync(staged); err != nil {"
 	mutations := []mutation{
+		{"update_control_duplicate_parser", "update_cold_linux.go", "control, err := parseCheckpointControl(output.data)",
+			"_, _ = parseCheckpointControl(output.data)\n\tcontrol, err := parseCheckpointControl(output.data)", "reference:update_cold_linux.go:parseCheckpointControl"},
 		{"process_declaration", drillProcessAdmissionFile, "context.Context", "any", "drill_process_declarations:" + drillProcessAdmissionFile},
 		{"process_context", drillProcessAdmissionFile, "c.drillSourceCold(ctx)", "c.drillSourceCold(h.ctx)", "drill_process_calls:" + drillProcessAdmissionFile + ":admitDrillProcess"},
 		{"process_outside", "lifecycle.go", "func (c *Cell) begin(", "var _ = (*Cell).admitDrillProcess\nfunc (c *Cell) begin(", "reference:lifecycle.go:admitDrillProcess"},

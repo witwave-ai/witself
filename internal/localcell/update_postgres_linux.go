@@ -1,0 +1,490 @@
+package localcell
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	errUpdatePGDirty    fixedCause = "update_postgres_dirty"
+	errUpdatePGClean    fixedCause = "update_postgres_recovery_clean"
+	errUpdatePGForeign  fixedCause = "update_postgres_foreign_postmaster"
+	errUpdatePGReadyPID fixedCause = "update_postgres_pid_file_mismatch"
+	errUpdatePGSecond   fixedCause = "update_postgres_already_started"
+	errUpdatePGReady    fixedCause = "update_postgres_readiness_timeout"
+	errUpdatePGPeer     fixedCause = "update_postgres_listener_mismatch"
+	errUpdatePGBackend  fixedCause = "update_postgres_backend_mismatch"
+	errUpdatePGLogin    fixedCause = "update_postgres_login_unproved"
+	errUpdatePGSystem   fixedCause = "update_postgres_system_mismatch"
+)
+
+type updatePGInventory struct {
+	system   string
+	settings updatePGSettings
+}
+
+type updatePGSocketID struct{ device, inode uint64 }
+
+type updatePGIncarnation struct {
+	PID     int
+	Birth   string
+	Started int64
+	Socket  updatePGSocketID
+}
+
+type updatePGStart struct {
+	intent    updatePermitIntent
+	inventory updatePGInventory
+	roles     []updatePGRole
+	password  string // retained bootstrap password, only for the readiness session
+}
+
+func (s updateStore) startUpdatePostgres(ctx context.Context, start updatePGStart) (updateLaunchedProcess, updatePGIncarnation, error) {
+	return s.runUpdatePostgres(ctx, start, nil)
+}
+
+func (s updateStore) recoverUpdatePostgres(ctx context.Context, start updatePGStart, gone *updateAllGone) (updateLaunchedProcess, updatePGIncarnation, error) {
+	if gone == nil || gone.scope != start.intent.Scope {
+		return updateLaunchedProcess{}, updatePGIncarnation{}, errUpdatePGForeign
+	}
+	return s.runUpdatePostgres(ctx, start, gone)
+}
+
+func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart, gone *updateAllGone) (p updateLaunchedProcess, ready updatePGIncarnation, err error) {
+	if s.cell == nil || s.cold == nil || !updateProcessHolds(ctx, s) {
+		return p, ready, errUpdateStoreScope
+	}
+	startCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+	defer cancel()
+	intent := start.intent
+	intent.Role = updatePGPermitRole(gone != nil)
+	var departed []string
+	if gone != nil {
+		departed = gone.attempts
+	}
+	permitDir := updatePermitDir(s.cell.cfg.Root, intent.Scope.Operation)
+	if permitDir == "" {
+		return p, ready, errUpdateStoreRecord
+	}
+	op := filepath.Dir(permitDir)
+	config := filepath.Join(op, updatePGConfigDir)
+	endpoint := filepath.Join(config, updatePGSocketDir)
+	intent.Endpoint, _ = filepath.Rel(s.cell.cfg.Root, endpoint)
+	start.intent = intent
+	boot, bootErr := serviceBootID()
+	if bootErr != nil || boot != intent.Boot || !s.checkUpdatePermitScope(startCtx, op, intent.Scope) ||
+		!validUpdatePermitPath(intent.Program) || filepath.Base(intent.Program) != "postgres" {
+		return p, ready, errUpdateStoreRecord
+	}
+	opDir, err := openUpdatePGDir(unix.AT_FDCWD, op)
+	if err != nil {
+		return p, ready, err
+	}
+	defer func() { _ = opDir.Close() }()
+	copyDir, err := openUpdatePGDir(int(opDir.Fd()), "copy/pg")
+	if err != nil {
+		return p, ready, err
+	}
+	defer func() { _ = copyDir.Close() }()
+	dir := filepath.Join(op, "copy", "pg")
+	if err := s.checkUpdatePGCopy(startCtx, start, departed, dir); err != nil {
+		return p, ready, err
+	}
+	profile, err := renderUpdatePGConfig(start.inventory.settings, start.roles)
+	if err != nil {
+		return p, ready, err
+	}
+	cfg, err := updatePGClientConfig(start.password)
+	if err != nil {
+		return p, ready, err
+	}
+	if !slices.Contains(start.roles, updatePGBootstrap) {
+		return p, ready, errUpdatePGProfile
+	}
+	if err := s.prepareUpdatePGProfile(startCtx, config, endpoint, profile); err != nil {
+		return p, ready, err
+	}
+	socketDir, err := openUpdatePGDir(int(opDir.Fd()), updatePGConfigDir+"/"+updatePGSocketDir)
+	if err != nil {
+		return p, ready, err
+	}
+	defer func() { _ = socketDir.Close() }()
+	if err := s.checkUpdatePGCopy(startCtx, start, departed, dir); err != nil {
+		return p, ready, err
+	}
+	if !sameUpdatePGDir(opDir, op) || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
+		return p, ready, errUpdatePGLayout
+	}
+	args := append([]string{s.cell.path(intent.Program)}, updatePGArgs(dir, config)...)
+	p, err = launchUpdateProcess(startCtx, s, intent, args, []string{"LC_ALL=C", "LANG=C"}, nil, nil)
+	if err != nil {
+		return p, ready, err
+	}
+	ready, err = s.waitUpdatePG(startCtx, p, dir, socketDir, cfg, start.inventory.system)
+	if err == nil {
+		working, workErr := processWorksIn(p.PID, dir)
+		if workErr != nil || !working || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
+			return p, updatePGIncarnation{}, errUpdatePGLayout
+		}
+	}
+	return p, ready, err
+}
+
+func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoint string, profile updatePGConfig) error {
+	for _, name := range []string{config, endpoint} {
+		if !updateProcessHolds(ctx, s) {
+			return errUpdateStoreScope
+		}
+		if err := os.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return errUpdatePGProfile
+		}
+		if privateDir(name, false) != nil {
+			return errUpdatePGProfile
+		}
+		if !updateProcessHolds(ctx, s) {
+			return errUpdateStoreScope
+		}
+		if syncUpdateJournalDirectory(filepath.Dir(name)) != nil {
+			return errUpdatePGProfile
+		}
+	}
+	for _, file := range []struct {
+		name string
+		data []byte
+	}{
+		{updatePGMain, profile.main}, {updatePGHBA, profile.hba}, {updatePGIdent, profile.ident},
+	} {
+		if err := s.ensureUpdateStoreRecord(ctx, filepath.Join(config, file.name), file.data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sameUpdatePGDir(held *os.File, path string) bool {
+	old, oldErr := held.Stat()
+	named, err := openUpdatePGDir(unix.AT_FDCWD, path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = named.Close() }()
+	current, err := named.Stat()
+	return oldErr == nil && err == nil && os.SameFile(old, current)
+}
+
+func openUpdatePGDir(base int, name string) (*os.File, error) {
+	resolve := uint64(unix.RESOLVE_NO_SYMLINKS)
+	if base != unix.AT_FDCWD {
+		resolve |= unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV
+	}
+	fd, err := unix.Openat2(base, name, &unix.OpenHow{
+		Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: resolve,
+	})
+	if err != nil {
+		return nil, errUpdatePGLayout
+	}
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFDIR|0o700 || st.Uid != uint32(os.Geteuid()) {
+		_ = unix.Close(fd)
+		return nil, errUpdatePGLayout
+	}
+	return os.NewFile(uintptr(fd), "update PostgreSQL directory"), nil
+}
+
+func (s updateStore) checkUpdatePGCopy(ctx context.Context, start updatePGStart, departed []string, dir string) error {
+	for _, leaf := range []string{"standby.signal", "recovery.signal", "recovery.conf", "backup_label", "tablespace_map"} {
+		if _, err := os.Lstat(filepath.Join(dir, leaf)); !errors.Is(err, os.ErrNotExist) {
+			return errUpdatePGLayout
+		}
+	}
+	version, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "PG_VERSION"))
+	if err != nil || strings.TrimSuffix(string(version), "\n") != "16" {
+		return errUpdatePGVersion
+	}
+	auto, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "postgresql.auto.conf"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) || !updatePGAutomaticAllowed(auto) {
+		return errUpdatePGConfig
+	}
+	pidFile, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "postmaster.pid"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errUpdatePGForeign
+	}
+	attempts, err := readUpdatePermits(ctx, s.cell.cfg.Root, start.intent.Scope)
+	if err != nil {
+		return errUpdatePGForeign
+	}
+	if err := checkUpdatePGPrevious(start.intent, departed, dir, pidFile, attempts); err != nil {
+		return err
+	}
+	control, settings, err := s.cell.readUpdatePGControl(ctx, dir)
+	if err != nil {
+		return err
+	}
+	return checkUpdatePGControl(control, settings, start.inventory, start.intent.Role, attempts)
+}
+
+func checkUpdatePGControl(control pgControlData, settings updatePGSettings, inventory updatePGInventory, role string, attempts map[string]updatePermitObservation) error {
+	if control.SystemIdentifier != inventory.system || settings != inventory.settings {
+		return errUpdatePGSystem
+	}
+	switch control.State {
+	case "shut down":
+		if role == updatePGPermitRole(true) {
+			return errUpdatePGClean
+		}
+		for _, previous := range attempts {
+			if isUpdatePGPermitRole(previous.Intent.Role) {
+				return errUpdatePGSecond
+			}
+		}
+	case "in production", "in crash recovery", "starting up", "shutting down":
+		if role != updatePGPermitRole(true) {
+			return errUpdatePGDirty
+		}
+	default:
+		return errUpdatePGControl
+	}
+	return nil
+}
+
+func checkUpdatePGPrevious(intent updatePermitIntent, departed []string, dir string, file []byte, attempts map[string]updatePermitObservation) error {
+	recorded := 0
+	if file != nil {
+		lines := strings.SplitN(string(file), "\n", 4)
+		pid, err := strconv.Atoi(lines[0])
+		if err != nil || len(lines) < 3 || pid <= 1 || lines[1] != dir {
+			return errUpdatePGForeign
+		}
+		recorded = pid
+	}
+	if _, exists := attempts[intent.Attempt]; exists {
+		return errUpdatePGSecond
+	}
+	if intent.Role == updatePGPermitRole(true) && len(attempts) != len(departed) {
+		return errUpdatePGForeign
+	}
+	matched := recorded == 0
+	for name, prior := range attempts {
+		if prior.State == updatePermitInvalid || (intent.Role == updatePGPermitRole(true) && !slices.Contains(departed, name)) {
+			return errUpdatePGForeign
+		}
+		if !isUpdatePGPermitRole(prior.Intent.Role) {
+			continue
+		}
+		if prior.State < updatePermitBound {
+			// An exact recovery departure proof already established that
+			// an interrupted and unbound attempt never gained permission.
+			if intent.Role == updatePGPermitRole(true) {
+				continue
+			}
+			return errUpdatePGSecond
+		}
+		state, fd := openUpdateExitProcess(prior.Intent.Boot, intent.Boot, prior.Binding.PID, prior.Binding.Identity, processIdentity)
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+		if state != updateExitDeparted {
+			return errUpdatePGSecond
+		}
+		matched = matched || prior.State == updatePermitPermitted && prior.Binding.PID == recorded && confirmUpdateDeparture(recorded)
+	}
+	if !matched {
+		return errUpdatePGForeign
+	}
+	return nil
+}
+
+func updatePGReadPID(raw []byte, dir string, pid int) (int64, error) {
+	lines := strings.Split(string(raw), "\n")
+	if len(lines) > 1 && lines[0] != strconv.Itoa(pid) || len(lines) > 2 && lines[1] != dir {
+		return 0, errUpdatePGReadyPID
+	}
+	if len(lines) < 9 || strings.TrimRight(lines[7], " ") != "ready" {
+		return 0, nil
+	}
+	epoch, err := strconv.ParseInt(lines[2], 10, 64)
+	if err != nil || epoch <= 0 || lines[3] != strconv.Itoa(updatePGPort) ||
+		lines[4] != updatePGSocketRelative || lines[5] != "" {
+		return 0, errUpdatePGReadyPID
+	}
+	return epoch, nil
+}
+
+func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedProcess, dir string, socket *os.File, config *pgconn.Config, system string) (updatePGIncarnation, error) {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		if !updateProcessHolds(ctx, s) {
+			if ctx.Err() != nil {
+				return updatePGIncarnation{}, errUpdatePGReady
+			}
+			return updatePGIncarnation{}, errUpdateStoreScope
+		}
+		name := filepath.Join(dir, "postmaster.pid")
+		raw, err := readUpdateStoreBytes(ctx, name)
+		if ctx.Err() != nil {
+			return updatePGIncarnation{}, errUpdatePGReady
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return updatePGIncarnation{}, errUpdatePGReadyPID
+		}
+		started, err := updatePGReadPID(raw, dir, process.PID)
+		if err != nil {
+			return updatePGIncarnation{}, err
+		}
+		if started != 0 {
+			id, err := connectUpdatePG(ctx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system)
+			if err == nil {
+				next, nextErr := readUpdateStoreBytes(ctx, name)
+				epoch, pidErr := updatePGReadPID(next, dir, process.PID)
+				if nextErr != nil || pidErr != nil || epoch != started {
+					return updatePGIncarnation{}, errUpdatePGReadyPID
+				}
+				if !updateProcessHolds(ctx, s) {
+					return updatePGIncarnation{}, errUpdateStoreScope
+				}
+				return updatePGIncarnation{PID: process.PID, Birth: process.Identity, Started: started, Socket: id}, nil
+			}
+			if ctx.Err() == nil {
+				return updatePGIncarnation{}, err
+			}
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+		}
+	}
+	return updatePGIncarnation{}, errUpdatePGReady
+}
+
+func updatePGClientConfig(password string) (*pgconn.Config, error) {
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "PG") {
+			return nil, errUpdatePGLogin
+		}
+	}
+	user, ok := updatePGRoleName(updatePGBootstrap)
+	if !ok || password == "" {
+		return nil, errUpdatePGLogin
+	}
+	// Supply a nonempty placeholder to prevent pgpass lookup. The private
+	// credential is installed only into the parsed in-memory configuration.
+	config, err := pgconn.ParseConfig("host=/private port=5432 user=" + user + " dbname=" + localDatabaseName +
+		" password=placeholder sslmode=disable sslrootcert=''")
+	if err != nil || config.Host != "/private" || config.Port != updatePGPort || config.User != user ||
+		config.Database != localDatabaseName || config.TLSConfig != nil || len(config.Fallbacks) != 0 ||
+		len(config.RuntimeParams) != 0 {
+		return nil, errUpdatePGLogin
+	}
+	config.Password = password
+	config.MaxProtocolMessageBodyLen = 16 << 10
+	return config, nil
+}
+
+func updatePGSocketPath(dir *os.File) string {
+	return "/proc/self/fd/" + strconv.FormatUint(uint64(dir.Fd()), 10) + "/" + updatePGSocketName
+}
+
+func updatePGSocket(dir *os.File) (updatePGSocketID, bool) {
+	var st unix.Stat_t
+	if unix.Fstatat(int(dir.Fd()), updatePGSocketName, &st, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+		st.Mode != unix.S_IFSOCK|0o700 || st.Uid != uint32(os.Geteuid()) {
+		return updatePGSocketID{}, false
+	}
+	return updatePGSocketID{uint64(st.Dev), st.Ino}, true
+}
+
+func dialUpdatePG(ctx context.Context, dir *os.File, process updateLaunchedProcess) (net.Conn, updatePGSocketID, error) {
+	id, ok := updatePGSocket(dir)
+	if !ok {
+		return nil, id, errUpdatePGPeer
+	}
+	dialer := net.Dialer{}
+	conn, err := dialer.DialContext(ctx, "unix", updatePGSocketPath(dir))
+	if err != nil {
+		return nil, id, errUpdatePGPeer
+	}
+	raw, err := conn.(*net.UnixConn).SyscallConn()
+	var cred *unix.Ucred
+	if err == nil {
+		err = raw.Control(func(fd uintptr) { cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
+	}
+	current, still := updatePGSocket(dir)
+	birth, alive, birthErr := processIdentity(process.PID)
+	if err != nil || cred == nil || int(cred.Pid) != process.PID || cred.Uid != uint32(os.Geteuid()) ||
+		!still || id != current || birthErr != nil || !alive || birth != process.Identity {
+		_ = conn.Close()
+		return nil, id, errUpdatePGPeer
+	}
+	return conn, id, nil
+}
+
+func checkUpdatePGBackend(pid, postmaster int) bool {
+	if pid <= 1 || pid == postmaster {
+		return false
+	}
+	birth, alive, err := processIdentity(pid)
+	status, readErr := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	uid := strconv.Itoa(os.Geteuid())
+	uids, parent := statusField(status, "Uid"), statusField(status, "PPid")
+	after, still, afterErr := processIdentity(pid)
+	return err == nil && readErr == nil && afterErr == nil && alive && still && birth == after &&
+		len(uids) == 4 && uids[0] == uid && uids[1] == uid && len(parent) == 1 && parent[0] == strconv.Itoa(postmaster)
+}
+
+func connectUpdatePG(ctx context.Context, dir *os.File, config *pgconn.Config, process updateLaunchedProcess, profile, system string) (updatePGSocketID, error) {
+	conn, id, err := dialUpdatePG(ctx, dir, process)
+	if err != nil {
+		return id, err
+	}
+	defer func() { _ = conn.Close() }()
+	config = config.Copy()
+	var used atomic.Bool
+	config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		if used.Swap(true) {
+			return nil, errUpdatePGLogin
+		}
+		return conn, nil
+	}
+	session, err := pgconn.ConnectConfig(ctx, config)
+	if err != nil {
+		return id, errUpdatePGLogin
+	}
+	defer func() { _ = session.Close(ctx) }()
+	if !checkUpdatePGBackend(int(session.PID()), process.PID) {
+		return id, errUpdatePGBackend
+	}
+	results, err := session.Exec(ctx, `SELECT system_identifier::pg_catalog.text, pg_catalog.current_setting('config_file'),
+		pg_catalog.current_setting('hba_file'), pg_catalog.current_setting('ident_file'),
+		(NOT EXISTS (SELECT FROM pg_catalog.pg_settings WHERE sourcefile IS NOT NULL AND sourcefile <> pg_catalog.current_setting('config_file')))::pg_catalog.text
+		FROM pg_catalog.pg_control_system()`).ReadAll()
+	if err != nil || len(results) != 1 || len(results[0].Rows) != 1 {
+		return id, errUpdatePGSystem
+	}
+	row := results[0].Rows[0]
+	if len(row) != 5 || string(row[0]) != system {
+		return id, errUpdatePGSystem
+	}
+	if string(row[1]) != filepath.Join(profile, updatePGMain) || string(row[2]) != filepath.Join(profile, updatePGHBA) ||
+		string(row[3]) != filepath.Join(profile, updatePGIdent) || string(row[4]) != "true" {
+		return id, errUpdatePGConfig
+	}
+	current, still := updatePGSocket(dir)
+	birth, alive, err := processIdentity(process.PID)
+	if !still || id != current || err != nil || !alive || birth != process.Identity ||
+		!checkUpdatePGBackend(int(session.PID()), process.PID) {
+		return id, errUpdatePGBackend
+	}
+	return id, nil
+}

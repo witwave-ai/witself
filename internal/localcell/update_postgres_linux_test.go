@@ -1,0 +1,646 @@
+package localcell
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"golang.org/x/sys/unix"
+)
+
+func TestUpdatePGPIDFile(t *testing.T) {
+	dir := t.TempDir()
+	const pid = 678
+	header := []string{strconv.Itoa(pid), dir, "1790000123", "5432", updatePGSocketRelative, "", "83 10", "ready   ", ""}
+	for _, tc := range []struct {
+		name  string
+		field int
+		value string
+		epoch int64
+		want  error
+	}{
+		{"ready", -1, "", 1790000123, nil},
+		{"foreign_pid", 0, "679", 0, errUpdatePGReadyPID},
+		{"other_pgdata", 1, dir + "/foreign", 0, errUpdatePGReadyPID},
+		{"invalid_start", 2, "0", 0, errUpdatePGReadyPID},
+		{"port", 3, "5433", 0, errUpdatePGReadyPID},
+		{"socket", 4, "../../foreign", 0, errUpdatePGReadyPID},
+		{"network_address", 5, "127.0.0.1", 0, errUpdatePGReadyPID},
+		{"still_starting", 7, "starting", 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := append([]string(nil), header...)
+			if tc.field >= 0 {
+				lines[tc.field] = tc.value
+			}
+			got, err := updatePGReadPID([]byte(strings.Join(lines, "\n")), dir, pid)
+			if got != tc.epoch || err != tc.want {
+				t.Fatalf("PID file gives %d and %v, want %d and %v", got, err, tc.epoch, tc.want)
+			}
+		})
+	}
+	t.Run("partial_record", func(t *testing.T) {
+		if epoch, err := updatePGReadPID([]byte(strings.Join(header[:7], "\n")), dir, pid); epoch != 0 || err != nil {
+			t.Fatal("partial PID write supplied readiness")
+		}
+	})
+}
+
+func TestUpdatePGControlState(t *testing.T) {
+	measure := updatePGSettings{connections: 75, workers: 4, walSenders: 2, prepared: 5, locks: 95}
+	inventory := updatePGInventory{system: "12345", settings: measure}
+	for _, row := range []struct {
+		name, state, role string
+		edit              func(*pgControlData, *updatePGSettings)
+		want              error
+	}{
+		{"clean_start", "shut down", "postmaster", nil, nil},
+		{"dirty_start", "in production", "postmaster", nil, errUpdatePGDirty},
+		{"dirty_recovery", "in crash recovery", "recovery", nil, nil},
+		{"clean_recovery", "shut down", "recovery", nil, errUpdatePGClean},
+		{"standby", "shut down in recovery", "recovery", nil, errUpdatePGControl},
+		{"system", "shut down", "postmaster", func(c *pgControlData, _ *updatePGSettings) { c.SystemIdentifier = "54321" }, errUpdatePGSystem},
+		{"settings", "shut down", "postmaster", func(_ *pgControlData, s *updatePGSettings) { s.locks++ }, errUpdatePGSystem},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			control, settings := pgControlData{SystemIdentifier: inventory.system, State: row.state}, measure
+			if row.edit != nil {
+				row.edit(&control, &settings)
+			}
+			if err := checkUpdatePGControl(control, settings, inventory, row.role, nil); err != row.want {
+				t.Fatalf("control refused with %v, want %v", err, row.want)
+			}
+		})
+	}
+}
+
+func TestUpdatePGPrevious(t *testing.T) {
+	dir := t.TempDir()
+	boot, err := serviceBootID()
+	updateHoldCheck(t, err)
+	intent := updatePermitIntent{Boot: boot, Attempt: "attempt_aaaaaaaaaaaaaaaa"}
+	prior := updatePermitIntent{Boot: boot, Attempt: "attempt_bbbbbbbbbbbbbbbb", Role: "postmaster"}
+	pid := os.Getpid()
+	identity, alive, err := processIdentity(pid)
+	if err != nil || !alive {
+		t.Fatal("cannot identify fixture process")
+	}
+	named := []byte(fmt.Sprintf("%d\n%s\n", pid, dir))
+	bound := updatePermitObservation{Intent: prior, State: updatePermitPermitted, Binding: updatePermitBinding{PID: pid, Identity: identity}}
+	t.Run("unbound_postmaster_file", func(t *testing.T) {
+		if got := checkUpdatePGPrevious(intent, nil, dir, named, nil); got != errUpdatePGForeign {
+			t.Fatalf("foreign file returned %v", got)
+		}
+	})
+	t.Run("already_live", func(t *testing.T) {
+		if got := checkUpdatePGPrevious(intent, nil, dir, named, map[string]updatePermitObservation{prior.Attempt: bound}); got != errUpdatePGSecond {
+			t.Fatalf("second start returned %v", got)
+		}
+	})
+	t.Run("attempt_reused", func(t *testing.T) {
+		if got := checkUpdatePGPrevious(intent, nil, dir, nil, map[string]updatePermitObservation{intent.Attempt: {State: updatePermitBound, Intent: updatePermitIntent{Role: "helper"}}}); got != errUpdatePGSecond {
+			t.Fatalf("reused attempt returned %v", got)
+		}
+	})
+	t.Run("recovery_proof_missing_attempt", func(t *testing.T) {
+		recovery := intent
+		recovery.Role = "recovery"
+		if got := checkUpdatePGPrevious(recovery, []string{"attempt_cccccccccccccccc"}, dir, named, map[string]updatePermitObservation{prior.Attempt: bound}); got != errUpdatePGForeign {
+			t.Fatalf("unproved attempt returned %v", got)
+		}
+	})
+	t.Run("recovery_lost_permit_record", func(t *testing.T) {
+		recovery := intent
+		recovery.Role = "recovery"
+		if got := checkUpdatePGPrevious(recovery, []string{prior.Attempt}, dir, nil, nil); got != errUpdatePGForeign {
+			t.Fatalf("missing permit record returned %v", got)
+		}
+	})
+	t.Run("recovery_after_unbound_attempt", func(t *testing.T) {
+		recovery := intent
+		recovery.Role = "recovery"
+		unbound := map[string]updatePermitObservation{prior.Attempt: {Intent: prior, State: updatePermitIntentOnly}}
+		if got := checkUpdatePGPrevious(recovery, []string{prior.Attempt}, dir, nil, unbound); got != nil {
+			t.Fatalf("proved unbound attempt prevented recovery: %v", got)
+		}
+	})
+	t.Run("initial_after_unbound_attempt", func(t *testing.T) {
+		unbound := map[string]updatePermitObservation{prior.Attempt: {Intent: prior, State: updatePermitIntentOnly}}
+		if got := checkUpdatePGPrevious(intent, nil, dir, nil, unbound); got != errUpdatePGSecond {
+			t.Fatalf("an unbound attempt did not block an initial start: %v", got)
+		}
+	})
+}
+
+func TestUpdatePGPeerAndBackend(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	updateHoldCheck(t, err)
+	defer func() { _ = dir.Close() }()
+	listener, err := net.Listen("unix", updatePGSocketPath(dir))
+	updateHoldCheck(t, err)
+	defer func() { _ = listener.Close() }()
+	updateHoldCheck(t, os.Chmod(updatePGSocketPath(dir), 0o700))
+	child := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^TestUpdatePGIdleChild$")
+	child.Env = []string{"WITSELF_UPDATE_PG_IDLE_TEST=1"}
+	updateHoldCheck(t, child.Start())
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	self, pid := os.Getpid(), child.Process.Pid
+	birth, alive, err := processIdentity(self)
+	if err != nil || !alive {
+		t.Fatal("cannot identify fixture listener")
+	}
+	other, alive, err := processIdentity(pid)
+	if err != nil || !alive {
+		t.Fatal("cannot identify other process")
+	}
+	t.Run("listener", func(t *testing.T) {
+		conn, id, err := dialUpdatePG(t.Context(), dir, updateLaunchedProcess{PID: self, Identity: birth})
+		updateHoldCheck(t, err)
+		_ = conn.Close()
+		if id.inode == 0 {
+			t.Fatal("listener evidence lacks a socket inode")
+		}
+	})
+	t.Run("foreign_listener", func(t *testing.T) {
+		conn, _, err := dialUpdatePG(t.Context(), dir, updateLaunchedProcess{PID: pid, Identity: other})
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err != errUpdatePGPeer || conn != nil {
+			t.Fatal("socket whose listener was a different live process was accepted")
+		}
+	})
+	t.Run("changed_birth", func(t *testing.T) {
+		conn, _, err := dialUpdatePG(t.Context(), dir, updateLaunchedProcess{PID: self, Identity: other})
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err != errUpdatePGPeer || conn != nil {
+			t.Fatal("listener PID without its exact birth identity was accepted")
+		}
+	})
+	t.Run("backend", func(t *testing.T) {
+		if !checkUpdatePGBackend(pid, self) {
+			t.Fatal("live child of this user was refused")
+		}
+	})
+	t.Run("foreign_backend_parent", func(t *testing.T) {
+		if checkUpdatePGBackend(pid, os.Getppid()) {
+			t.Fatal("live backend with a foreign parent was accepted")
+		}
+	})
+	t.Run("backend_is_listener", func(t *testing.T) {
+		if checkUpdatePGBackend(self, self) {
+			t.Fatal("the listener was accepted as its own backend")
+		}
+	})
+}
+
+func TestUpdatePGIdleChild(_ *testing.T) {
+	if os.Getenv("WITSELF_UPDATE_PG_IDLE_TEST") == "1" {
+		time.Sleep(20 * time.Second)
+	}
+}
+
+func TestUpdatePGReadinessEnvelope(t *testing.T) {
+	t.Run("timeout", func(t *testing.T) {
+		f := newUpdateProcessFixture(t)
+		dir := t.TempDir()
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if got, err := f.store.waitUpdatePG(ctx, updateLaunchedProcess{PID: os.Getpid()}, dir, nil, nil, "12345"); got != (updatePGIncarnation{}) || err != errUpdatePGReady {
+			t.Fatalf("missing PID file returned %v", err)
+		}
+		if elapsed := time.Since(start); elapsed < 120*time.Millisecond || elapsed > 2*time.Second {
+			t.Fatal("readiness did not wait within the context bound")
+		}
+	})
+	t.Run("ambient_pg_settings", func(t *testing.T) {
+		t.Setenv("PGOPTIONS", "")
+		if cfg, err := updatePGClientConfig("fixture"); cfg != nil || err != errUpdatePGLogin {
+			t.Fatal("ambient PostgreSQL service was admitted")
+		}
+	})
+	t.Run("rebound_directory", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "held")
+		updateHoldCheck(t, os.Mkdir(dir, 0o700))
+		held, err := openUpdatePGDir(unix.AT_FDCWD, dir)
+		updateHoldCheck(t, err)
+		defer func() { _ = held.Close() }()
+		updateHoldCheck(t, os.Rename(dir, dir+".old"))
+		updateHoldCheck(t, os.Mkdir(dir, 0o700))
+		if sameUpdatePGDir(held, dir) {
+			t.Fatal("replacement directory matched the held directory")
+		}
+	})
+	t.Run("symlink_to_held_directory", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "held")
+		updateHoldCheck(t, os.Mkdir(dir, 0o700))
+		held, err := openUpdatePGDir(unix.AT_FDCWD, dir)
+		updateHoldCheck(t, err)
+		defer func() { _ = held.Close() }()
+		updateHoldCheck(t, os.Rename(dir, dir+".old"))
+		updateHoldCheck(t, os.Symlink(dir+".old", dir))
+		if sameUpdatePGDir(held, dir) {
+			t.Fatal("a symlink to the held directory was accepted")
+		}
+	})
+}
+
+func TestUpdatePGProfileLostHold(t *testing.T) {
+	for i, name := range []string{"settings_mkdir", "settings_sync", "socket_mkdir", "socket_sync", "main_record"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			checks := 0
+			host := updateColdTestHost(func(context.Context, string) error {
+				checks++
+				if checks == i+1 {
+					return errUpdateColdHold
+				}
+				return nil
+			})
+			store, err := f.store.underUpdateColdSource(updateColdSource{f.store.cell, f.store.hold, f.store.scope.InstallationID, host})
+			updateHoldCheck(t, err)
+			config := f.store.cell.path("journal", "updates", f.intent.Scope.Operation, updatePGConfigDir)
+			endpoint := filepath.Join(config, updatePGSocketDir)
+			syncs := 0
+			syncDir := syncUpdateJournalDirectory
+			t.Cleanup(func() { syncUpdateJournalDirectory = syncDir })
+			syncUpdateJournalDirectory = func(name string) error {
+				syncs++
+				return syncDir(name)
+			}
+			profile := updatePGConfig{main: []byte("main"), hba: []byte("access")}
+			if err := store.prepareUpdatePGProfile(t.Context(), config, endpoint, profile); err == nil {
+				t.Fatal("profile was published after the host hold failed")
+			}
+			if want := i / 2; syncs != want {
+				t.Fatalf("profile synced %d parents after hold loss, want %d", syncs, want)
+			}
+
+			for _, artifact := range []struct {
+				path      string
+				permitted bool
+			}{
+				{config, i > 0}, {endpoint, i > 2}, {filepath.Join(config, updatePGMain), false},
+			} {
+				_, err := os.Lstat(artifact.path)
+				if artifact.permitted && err != nil || !artifact.permitted && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("profile changed beyond the last held boundary")
+				}
+			}
+		})
+	}
+}
+func TestUpdatePGDescriptorPath(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal("cannot hold the socket directory fixture")
+	}
+	defer func() { _ = dir.Close() }()
+	want := fmt.Sprintf("/proc/self/fd/%d/.s.PGSQL.5432", dir.Fd())
+	if got := updatePGSocketPath(dir); got != want || len(got) > 107 {
+		t.Fatal("client address must fit the Linux socket limit and name the held directory")
+	}
+}
+
+func TestUpdatePostgresNativeLifecycle(t *testing.T) {
+	bin := updateColdNativeBin(t, os.Getenv("WITSELF_LOCALCELL_PGBIN"), "initdb", "postgres", "pg_controldata")
+	if os.Geteuid() == 0 {
+		t.Skip("the native PostgreSQL lifecycle requires an ordinary user")
+	}
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	base, err := os.MkdirTemp("/tmp", "upg-")
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, os.RemoveAll(base)) })
+	const rootLimit = 107 - len("/service/control.sock")
+	root := filepath.Join(base, strings.Repeat("r", rootLimit-len(base)-1))
+	cell, err := New(Config{Root: root, Binaries: Binaries{PostgresDir: bin}, Timeout: 20 * time.Second})
+	updateHoldCheck(t, err)
+	if cell.processSurvey(processCensusProc{}).blind() != "" {
+		t.Skip("native departure requires a complete Linux process census")
+	}
+	for _, name := range []string{".", "run", "journal"} {
+		updateHoldCheck(t, os.Mkdir(cell.path(name), 0o700))
+	}
+	for _, name := range []string{updateHoldOwnerFile, updateHoldRunFile, updateHoldHostFile} {
+		updateHoldCheck(t, os.WriteFile(cell.path(name), nil, 0o600))
+	}
+	const installation = "native-pg-installation"
+	writeUpdateStoreFixtureOwner(t, cell, installation)
+	store := openUpdateStoreFixture(t, cell)
+	host, err := lockfile.AcquireExisting(t.Context(), root, updateHoldHostFile)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
+	store, err = store.underUpdateColdSource(updateColdSource{cell: cell, hold: store.hold,
+		installationID: installation, hostSession: updateColdTestHost(func(ctx context.Context, root string) error {
+			return host.RevalidateAt(ctx, root, updateHoldHostFile)
+		})})
+	updateHoldCheck(t, err)
+	prep := updateStorePreparationFixture(t, &store)
+	updateHoldCheck(t, store.publishUpdatePreparation(t.Context(), prep))
+	scope := updatePermitScope{store.scope.InstallationID, prep.OperationID, prep.Initial.Counter, prep.Data}
+	op := cell.path("journal", "updates", scope.Operation)
+	copyDir := filepath.Join(op, "copy", "pg")
+	profileDir := filepath.Join(op, updatePGConfigDir)
+	socketDir := filepath.Join(profileDir, updatePGSocketDir)
+	if len(root) != rootLimit || len(filepath.Join(socketDir, updatePGSocketName)) <= 107 {
+		t.Fatal("native fixture must require the short socket name at the Linux installation limit")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	const fixturePassword = "native-pg-only-fixture-password"
+	source := filepath.Join(base, "source")
+	run := func(tool, input string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, filepath.Join(bin, tool), args...)
+		cmd.Env = []string{"LC_ALL=C", "LANG=C"}
+		cmd.Stdin = strings.NewReader(input)
+		if err := cmd.Run(); err != nil {
+			t.Fatal("native PostgreSQL fixture command failed")
+		}
+	}
+	run("initdb", "", "-D", source, "--username=localcell", "--auth=trust", "--no-locale", "--encoding=UTF8")
+	run("postgres", "ALTER ROLE localcell PASSWORD '"+fixturePassword+"';\nCREATE DATABASE witself;\n", "--single", "-D", source,
+		"-c", "max_connections=31", "-c", "max_worker_processes=5", "-c", "max_wal_senders=3", "-c", "max_locks_per_transaction=71", "postgres")
+	control, settings, err := cell.readUpdatePGControl(ctx, source)
+	if err != nil || control.State != "shut down" || control.SystemIdentifier == "" {
+		t.Fatal("fixture source has no clean measured PostgreSQL control state")
+	}
+	updateHoldCheck(t, os.Mkdir(filepath.Dir(copyDir), 0o700))
+	updateHoldCheck(t, filepath.WalkDir(source, func(name string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(source, name)
+		if err != nil {
+			return err
+		}
+		out := filepath.Join(copyDir, rel)
+		if entry.IsDir() {
+			return os.Mkdir(out, 0o700)
+		}
+		if !entry.Type().IsRegular() {
+			return errors.New("unexpected object in native PostgreSQL source")
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(out, data, 0o600)
+	}))
+	poison := map[string]string{
+		updatePGMain:           "listen_addresses='127.0.0.1'\ninclude='missing.conf'\n",
+		updatePGHBA:            "local all all reject\n",
+		updatePGIdent:          "invalid identity fixture\n",
+		"postgresql.auto.conf": "# inert configuration from the source\n",
+	}
+	for name, data := range poison {
+		updateHoldCheck(t, os.WriteFile(filepath.Join(copyDir, name), []byte(data), 0o600))
+	}
+	image, err := os.ReadFile(filepath.Join(bin, "postgres"))
+	updateHoldCheck(t, err)
+	digest := sha256.Sum256(image)
+	updateHoldCheck(t, os.WriteFile(cell.path("postgres"), image, 0o700))
+	boot, err := serviceBootID()
+	updateHoldCheck(t, err)
+	start := updatePGStart{intent: updatePermitIntent{Scope: scope, Program: "postgres", ProgramDigest: hex.EncodeToString(digest[:]),
+		Attempt: "attempt_aaaaaaaaaaaaaaaa", Boot: boot}, inventory: updatePGInventory{control.SystemIdentifier, settings},
+		roles: []updatePGRole{updatePGBootstrap}, password: fixturePassword}
+	prove := func() *updateAllGone {
+		t.Helper()
+		for {
+			if done := store.proveUpdateExit(ctx, scope, updateExitAbort); done.allGone != nil {
+				return done.allGone
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("native PostgreSQL departure was unproved")
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	register := func(process updateLaunchedProcess) {
+		t.Helper()
+		if process.Handle == nil {
+			return
+		}
+		// Keep the durable departure protocol available even after a fatal row.
+		t.Cleanup(func() {
+			cleanupCtx, stop := context.WithTimeout(context.Background(), 25*time.Second)
+			defer stop()
+			for {
+				if result := store.proveUpdateExit(cleanupCtx, scope, updateExitAbort); result.allGone != nil {
+					break
+				}
+				select {
+				case <-cleanupCtx.Done():
+					t.Error("native fixture cleanup could not prove departure")
+				case <-time.After(25 * time.Millisecond):
+					continue
+				}
+				break
+			}
+			updateHoldCheck(t, process.Handle.Close())
+		})
+	}
+	first, firstID, err := store.startUpdatePostgres(ctx, start)
+	register(first)
+	updateHoldCheck(t, err)
+	assertUpdatePGNativeSession(ctx, t, first, firstID, socketDir, profileDir, start)
+	assertUpdatePGNativeNoTCP(t, first.PID)
+
+	second := start
+	second.intent.Attempt = "attempt_bbbbbbbbbbbbbbbb"
+	unexpected, _, err := store.startUpdatePostgres(ctx, second)
+	register(unexpected)
+	if err != errUpdatePGSecond {
+		t.Fatal("a second postmaster was not refused")
+	}
+	// This is the deliberate power-loss fault. Both normal cleanup and proof
+	// of the dirty postmaster's departure use the production exit protocol.
+	updateHoldCheck(t, unix.PidfdSendSignal(int(first.Handle.Fd()), unix.SIGKILL, nil, 0))
+	departed := prove()
+	unexpected, _, err = store.startUpdatePostgres(ctx, second)
+	register(unexpected)
+	if err != errUpdatePGDirty {
+		t.Fatal("a killed PostgreSQL was not classified as dirty")
+	}
+	recovery, recoveredID, err := store.recoverUpdatePostgres(ctx, second, departed)
+	register(recovery)
+	updateHoldCheck(t, err)
+	if firstID == recoveredID {
+		t.Fatal("recovery reused the previous startup incarnation")
+	}
+	assertUpdatePGNativeSession(ctx, t, recovery, recoveredID, socketDir, profileDir, start)
+	assertUpdatePGNativeNoTCP(t, recovery.PID)
+	departed = prove()
+	clean, after, err := cell.readUpdatePGControl(ctx, copyDir)
+	if err != nil || clean.State != "shut down" || clean.SystemIdentifier != control.SystemIdentifier || after != settings {
+		t.Fatal("native recovery did not leave the original clean control identity")
+	}
+	second.intent.Attempt = "attempt_cccccccccccccccc"
+	unexpected, _, err = store.recoverUpdatePostgres(ctx, second, departed)
+	register(unexpected)
+	if err != errUpdatePGClean {
+		t.Fatal("recovery accepted a clean PostgreSQL copy")
+	}
+	for name, data := range poison {
+		actual, err := os.ReadFile(filepath.Join(copyDir, name))
+		if err != nil || string(actual) != data {
+			t.Fatal("copied PostgreSQL configuration changed")
+		}
+	}
+}
+
+func assertUpdatePGNativeSession(ctx context.Context, t *testing.T, process updateLaunchedProcess, incarnation updatePGIncarnation, socketDir, profileDir string, start updatePGStart) {
+	t.Helper()
+	held, err := openUpdatePGDir(unix.AT_FDCWD, socketDir)
+	updateHoldCheck(t, err)
+	defer func() { _ = held.Close() }()
+	conn, socket, err := dialUpdatePG(ctx, held, process)
+	updateHoldCheck(t, err)
+	defer func() { _ = conn.Close() }()
+	if socket != incarnation.Socket || process.PID != incarnation.PID || process.Identity != incarnation.Birth || incarnation.Started <= 0 {
+		t.Fatal("private socket does not identify the ready postmaster")
+	}
+	config, err := updatePGClientConfig(start.password)
+	updateHoldCheck(t, err)
+	config.DialFunc = func(context.Context, string, string) (net.Conn, error) { return conn, nil }
+	session, err := pgconn.ConnectConfig(ctx, config)
+	if err != nil {
+		t.Fatal("authenticated PostgreSQL fixture session failed")
+	}
+	defer func() { _ = session.Close(ctx) }()
+	if !checkUpdatePGBackend(int(session.PID()), process.PID) {
+		t.Fatal("native authenticated backend is not a postmaster child")
+	}
+	result, err := session.Exec(ctx, "SELECT name, setting, source, coalesce(sourcefile,'') FROM pg_catalog.pg_settings").ReadAll()
+	if err != nil || len(result) != 1 {
+		t.Fatal("could not observe effective native PostgreSQL settings")
+	}
+	profile, err := renderUpdatePGConfig(start.inventory.settings, start.roles)
+	updateHoldCheck(t, err)
+	rendered := make(map[string]string)
+	for line := range strings.SplitSeq(string(profile.main), "\n") {
+		if name, value, ok := strings.Cut(line, "="); ok {
+			rendered[name] = strings.Trim(value, "'")
+		}
+	}
+	selectors := map[string]string{"config_file": updatePGMain, "hba_file": updatePGHBA, "ident_file": updatePGIdent}
+	for _, row := range result[0].Rows {
+		name, value, source, file := string(row[0]), string(row[1]), string(row[2]), string(row[3])
+		if file != "" && file != filepath.Join(profileDir, updatePGMain) {
+			t.Fatal("running PostgreSQL used a setting from an unexpected file")
+		}
+		if want, ok := rendered[name]; ok {
+			if name == "archive_command" && value == "(disabled)" {
+				value = "" // The show hook reports the archive_mode state.
+			}
+			if name == "unix_socket_permissions" && value == "448" {
+				value = "0700" // An integer GUC may be reported in decimal.
+			}
+			if value != want || source != "configuration file" || file != filepath.Join(profileDir, updatePGMain) {
+				t.Fatalf("native PostgreSQL setting %s or its source differs", name)
+			}
+			delete(rendered, name)
+		}
+		if want, ok := selectors[name]; ok {
+			if value != filepath.Join(profileDir, want) || (source != "command line" && source != "override") || file != "" {
+				t.Fatalf("native PostgreSQL file selector %s or its source differs", name)
+			}
+			delete(selectors, name)
+		}
+	}
+	if len(rendered) != 0 || len(selectors) != 0 {
+		t.Fatal("native PostgreSQL did not expose every private setting")
+	}
+}
+
+func assertUpdatePGNativeNoTCP(t *testing.T, pid int) {
+	t.Helper()
+	proc := filepath.Join("/proc", strconv.Itoa(pid))
+	fds, err := os.ReadDir(filepath.Join(proc, "fd"))
+	updateHoldCheck(t, err)
+	owned := make(map[string]bool)
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join(proc, "fd", fd.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		updateHoldCheck(t, err)
+		if num, ok := strings.CutPrefix(target, "socket:["); ok {
+			owned[strings.TrimSuffix(num, "]")] = true
+		}
+	}
+	if len(owned) == 0 {
+		t.Fatal("postmaster has no live socket descriptor")
+	}
+	for _, name := range []string{"tcp", "tcp6", "udp", "udp6"} {
+		table, err := os.ReadFile(filepath.Join(proc, "net", name))
+		if strings.HasSuffix(name, "6") && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		updateHoldCheck(t, err)
+		for line := range strings.SplitSeq(string(table), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 10 && owned[fields[9]] {
+				t.Fatal("private PostgreSQL process owns a network socket")
+			}
+		}
+	}
+}
+
+func TestUpdatePGStartRefusesBeforeCreatingProfile(t *testing.T) {
+	for _, row := range []struct {
+		name, file, value string
+		want              error
+	}{
+		{"automatic_setting", "postgresql.auto.conf", "listen_addresses = '127.0.0.1'\n", errUpdatePGConfig},
+		{"foreign_pid_file", "postmaster.pid", "", errUpdatePGForeign},
+		{"archive_recovery_signal", "recovery.signal", "", errUpdatePGLayout},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			store, err := f.store.underUpdateColdSource(updateColdSource{
+				cell: f.store.cell, hold: f.store.hold, installationID: f.store.scope.InstallationID,
+				hostSession: updateColdTestHost(func(context.Context, string) error { return nil }),
+			})
+			updateHoldCheck(t, err)
+			op := store.cell.path("journal", "updates", f.intent.Scope.Operation)
+			copyDir := filepath.Join(op, "copy", "pg")
+			updateHoldCheck(t, os.MkdirAll(copyDir, 0o700))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(copyDir, "PG_VERSION"), []byte("16\n"), 0o600))
+			value := row.value
+			if row.file == "postmaster.pid" {
+				value = fmt.Sprintf("%d\n%s\n", os.Getpid(), copyDir)
+			}
+			updateHoldCheck(t, os.WriteFile(filepath.Join(copyDir, row.file), []byte(value), 0o600))
+			f.intent.Program = "postgres"
+			start := updatePGStart{intent: f.intent}
+			process, ready, err := store.startUpdatePostgres(t.Context(), start)
+			if process.Handle != nil || ready != (updatePGIncarnation{}) || err != row.want {
+				t.Fatalf("preflight returned %v, want %v", err, row.want)
+			}
+			if _, err := os.Lstat(filepath.Join(op, updatePGConfigDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("a refused start created the private configuration")
+			}
+		})
+	}
+}

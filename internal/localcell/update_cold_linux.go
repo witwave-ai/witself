@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -303,6 +304,7 @@ type updateColdPG struct {
 	directory                      uint64
 	tree, inventory, controlDigest [sha256.Size]byte
 	control                        updateColdControl
+	settings                       updatePGSettings
 }
 
 // This inventory reads metadata for relations. The copy hashes their contents,
@@ -381,6 +383,31 @@ func (c *Cell) readUpdateColdPG(ctx context.Context) (updateColdPG, error) {
 }
 
 func (c *Cell) readUpdateColdPGWithStat(ctx context.Context, statFile func(int, *syscall.Stat_t) error) (updateColdPG, error) {
+	return c.readUpdateColdPGTree(ctx, statFile, false)
+}
+
+// The private launch consumes settings from exactly the already witnessed source.
+func (w updateColdWitness) measureUpdatePGSource(ctx context.Context) (updatePGInventory, error) {
+	source := w.initial.source
+	if err := source.checkUpdateColdHolds(ctx); err != nil {
+		return updatePGInventory{}, err
+	}
+	pg, err := source.cell.readUpdateColdPGTree(ctx, syscall.Fstat, true)
+	if err != nil {
+		return updatePGInventory{}, err
+	}
+	settings := pg.settings
+	pg.settings = updatePGSettings{}
+	if pg != w.initial.pg {
+		return updatePGInventory{}, errUpdateColdChanged
+	}
+	if err := source.checkUpdateColdHolds(ctx); err != nil {
+		return updatePGInventory{}, err
+	}
+	return updatePGInventory{system: pg.control.system, settings: settings}, nil
+}
+
+func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *syscall.Stat_t) error, measureSettings bool) (updateColdPG, error) {
 	p := updateColdPG{root: c.cfg.Root}
 	if _, err := os.Lstat(c.path("pg", "postmaster.pid")); !errors.Is(err, os.ErrNotExist) {
 		return p, errUpdatePGPID
@@ -458,7 +485,62 @@ func (c *Cell) readUpdateColdPGWithStat(ctx context.Context, statFile func(int, 
 	copy(p.tree[:], tree.Sum(nil))
 	copy(p.inventory[:], inventory.Sum(nil))
 	p.control, err = (updateColdProbe{c}).measureUpdateColdPostgres(ctx, dir)
+	if err == nil && measureSettings {
+		var control pgControlData
+		control, p.settings, err = c.readUpdatePGControl(ctx, dir)
+		if err == nil && control != (pgControlData{p.control.version, p.control.catalog, p.control.system, p.control.state, p.control.checkpoint}) {
+			return p, errUpdatePGControl
+		}
+	}
 	return p, err
+}
+
+// pg_controldata reports the lower bounds recorded in WAL as well as the
+// cluster identity and state. It does not load PostgreSQL configuration.
+func (c *Cell) readUpdatePGControl(ctx context.Context, dir string) (pgControlData, updatePGSettings, error) {
+	bin := c.cfg.Binaries.PostgresDir
+	if !filepath.IsAbs(bin) {
+		return pgControlData{}, updatePGSettings{}, errUpdatePGControl
+	}
+	controlCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(controlCtx, filepath.Join(bin, "pg_controldata"), "-D", dir)
+	cmd.Env = []string{"LC_ALL=C", "LANG=C"}
+	var output checkpointControlOutput
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if cmd.Run() != nil {
+		return pgControlData{}, updatePGSettings{}, errUpdatePGControl
+	}
+	control, err := parseCheckpointControl(output.data)
+	if err != nil {
+		return pgControlData{}, updatePGSettings{}, errUpdatePGControl
+	}
+	settings, err := parseUpdatePGSettings(string(output.data))
+	return control, settings, err
+}
+
+func parseUpdatePGSettings(control string) (updatePGSettings, error) {
+	keys := [...]string{"max_connections setting", "max_worker_processes setting", "max_wal_senders setting",
+		"max_prepared_xacts setting", "max_locks_per_xact setting"}
+	var values [len(keys)]int
+	var seen [len(keys)]bool
+	for line := range strings.SplitSeq(control, "\n") {
+		key, value, _ := strings.Cut(line, ":")
+		i := slices.Index(keys[:], key)
+		if i < 0 {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		number, err := strconv.ParseInt(value, 10, 32)
+		if seen[i] || err != nil || number < 0 || strconv.FormatInt(number, 10) != value {
+			return updatePGSettings{}, errUpdatePGSetting
+		}
+		seen[i], values[i] = true, int(number)
+	}
+	if slices.Contains(seen[:], false) || values[0] == 0 || values[4] == 0 {
+		return updatePGSettings{}, errUpdatePGSetting
+	}
+	return updatePGSettings{connections: values[0], workers: values[1], walSenders: values[2], prepared: values[3], locks: values[4]}, nil
 }
 
 func updateColdConfigAllowed(data []byte, automatic bool) bool {
