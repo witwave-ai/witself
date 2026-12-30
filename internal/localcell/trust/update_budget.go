@@ -23,6 +23,9 @@ func MeasureUpdateHandoff(observation UpdateObservation, member HandoffHostMembe
 	if member.Size > MaxArchiveBytes || !ValidPath(member.Path) || !digestPattern.MatchString(member.Digest) {
 		return UpdateHandoffSizes{}, ReasonPayloadIdentity
 	}
+	if !installationEntryShape(installationEntryText(member.Generation, member.Role+"/"+member.Path)) {
+		return UpdateHandoffSizes{}, ReasonPayloadIdentity
+	}
 	prior, target := observation.Journal, member.Generation
 	source := HandoffPredecessor{Generation: observation.Activated, Revision: prior.Generations[observation.Activated].Revision}
 	staged := prior

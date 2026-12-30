@@ -85,6 +85,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"process_census_linux.go", "processSurvey", "runUpdatePass"}:      true,
 		{"update_hold_linux.go", "UpdateHold", "MarkPublicationAttempted"}: true,
 		{"update_hold_linux.go", "UpdateHold", "PublicationAttempted"}:     true,
+		{"update_hold_linux.go", "UpdateHold", "MarkPublicationUnproved"}:  true,
+		{"update_hold_linux.go", "UpdateHold", "PublicationUnproved"}:      true,
 		{"drill_reserve_linux.go", "", "updateReserveVolume"}:              true,
 		{"drill_reserve_linux.go", "", "updateReserveExtent"}:              true,
 		{"drill_reserve_linux.go", "", "updateReserveAllocation"}:          true,
@@ -112,6 +114,11 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["checkPublicationEffect"] = true
 	helpers["PublishActivationIntent"] = true
 	helpers["PublishActivationCommit"] = true
+	helpers["NewSwitchProof"] = true
+	helpers["SwitchMoment"] = true
+	helpers["SwitchIntent"] = true
+	helpers["SwitchChecks"] = true
+	helpers["UpdateSwitchPublicationEvidence"] = true
 	for _, name := range updateProbeSwitchNames {
 		if name == "NewSwitchGate" || strings.HasPrefix(name, "Switch") {
 			helpers[name] = true
@@ -499,9 +506,12 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_pg_exclusion", `func shipped(s *processSurvey) { _ = s.isUpdatePostgres }`, "", true},
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
+		{"shipped_unproved_author", `func shipped(h *UpdateHold) { h.MarkPublicationUnproved() }`, "", true},
+		{"shipped_unproved_query", `var result = (*UpdateHold).PublicationUnproved`, "", true},
 		{"shipped_activation_intent", `func shipped(session any) { _ = session.PublishActivationIntent }`, "", true},
 		{"shipped_activation_commit", `func shipped(session any) { _ = session.PublishActivationCommit }`, "", true},
 		{"shipped_switch_gate", `func shipped() { _ = probe.NewSwitchGate }`, "", true},
+		{"shipped_switch_proof", `var proof = update.NewSwitchProof`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
 		{"shipped_update_attempt", `var result = update.ValidAttemptIdentifier`, "", true},
 		{"shipped_update_pid", `var result = update.ValidProcessNumber`, "", true},

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
 
@@ -19,12 +20,13 @@ type switchLineFixture struct {
 }
 
 type switchGateFixture struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	judge  *LiveJudge
-	lines  [2]switchLineFixture
-	pidfds [3]*os.File
-	gate   *SwitchGate
+	ctx     context.Context
+	cancel  context.CancelFunc
+	judge   *LiveJudge
+	binding update.Binding
+	lines   [2]switchLineFixture
+	pidfds  [3]*os.File
+	gate    *SwitchGate
 
 	checkProcesses, checkHolds func(context.Context) error
 	checks                     []string
@@ -47,6 +49,11 @@ func newSwitchGateFixture(t *testing.T, accepted int) *switchGateFixture {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	t.Cleanup(cancel)
 	f := &switchGateFixture{ctx: ctx, cancel: cancel, judge: live.judge}
+	f.binding = update.Binding{
+		Installation: live.plan.Installation, Operation: live.plan.Operation, Generation: live.plan.Generation,
+		CandidateData: live.plan.Candidate.Identity, HealthRevision: 16,
+		Intent: "intent", HealthLink: "event-16", HealthProof: "health-proof",
+	}
 	now := time.Now()
 	f.judge.delivery, f.judge.hold = now.Add(4*time.Second), now.Add(6*time.Second)
 	for i, role := range [2]string{ServerRole, WorkerRole} {
@@ -84,7 +91,7 @@ func newSwitchGateFixture(t *testing.T, accepted int) *switchGateFixture {
 
 func (f *switchGateFixture) open(t *testing.T) {
 	t.Helper()
-	gate, err := NewSwitchGate(f.ctx, f.judge, f.lines[0].update, f.lines[1].update, f.pidfds,
+	gate, err := NewSwitchGate(f.ctx, f.judge, f.binding, f.lines[0].update, f.lines[1].update, f.pidfds,
 		func(ctx context.Context) error {
 			f.checks = append(f.checks, "processes")
 			return f.checkProcesses(ctx)
@@ -146,9 +153,22 @@ func (f *switchGateFixture) await(t *testing.T, done <-chan error) error {
 	}
 }
 
+func (f *switchGateFixture) proofChecks(t *testing.T, moment LiveMoment) (func() error, func() error) {
+	t.Helper()
+	publication := update.SwitchIntent
+	if moment == BeforeCommit {
+		publication = update.SwitchCommit
+	}
+	full, final := f.gate.SwitchProof(moment).SwitchChecks(update.BindingCommitment(f.binding), publication)
+	if full == nil || final == nil {
+		t.Fatal("gate proof did not carry both checks for its binding and moment")
+	}
+	return full, final
+}
+
 func (f *switchGateFixture) full(t *testing.T, moment LiveMoment) (func() error, func() error) {
 	t.Helper()
-	full, final := f.gate.Checks(moment)
+	full, final := f.proofChecks(t, moment)
 	peers := f.round(moment, [2]switchPeerReply{})
 	if err := full(); err != nil {
 		t.Fatal("complete switch round:", err)
@@ -220,7 +240,7 @@ func TestSwitchGateAdmission(t *testing.T) {
 			if row.change != nil {
 				row.change(f)
 			}
-			gate, err := NewSwitchGate(f.ctx, f.judge, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses, f.checkHolds)
+			gate, err := NewSwitchGate(f.ctx, f.judge, f.binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses, f.checkHolds)
 			if gate != nil || err == nil {
 				t.Fatal("gate admitted unusable live proof")
 			}
@@ -229,7 +249,7 @@ func TestSwitchGateAdmission(t *testing.T) {
 	t.Run("judge_cannot_be_reused", func(t *testing.T) {
 		f := newSwitchGateFixture(t, 2)
 		f.open(t)
-		gate, err := NewSwitchGate(f.ctx, f.judge, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses, f.checkHolds)
+		gate, err := NewSwitchGate(f.ctx, f.judge, f.binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses, f.checkHolds)
 		if gate != nil || err == nil {
 			t.Fatal("a second gate acquired the same live judgement")
 		}
@@ -244,10 +264,60 @@ func TestSwitchGateAdmission(t *testing.T) {
 	})
 }
 
+func TestSwitchGateBinding(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*update.Binding)
+	}{
+		{"other_installation", func(b *update.Binding) { b.Installation = "installation-2" }},
+		{"other_operation", func(b *update.Binding) { b.Operation = "update-2" }},
+		{"other_generation", func(b *update.Binding) { b.Generation++ }},
+		{"other_candidate", func(b *update.Binding) { b.CandidateData = "candidate-2" }},
+		{"other_event", func(b *update.Binding) { b.HealthRevision-- }},
+		{"missing_intent", func(b *update.Binding) { b.Intent = "" }},
+		{"missing_health_link", func(b *update.Binding) { b.HealthLink = "" }},
+		{"missing_health_proof", func(b *update.Binding) { b.HealthProof = "" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newSwitchGateFixture(t, 2)
+			binding := f.binding
+			row.change(&binding)
+			gate, err := NewSwitchGate(f.ctx, f.judge, binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses, f.checkHolds)
+			if gate != nil || !errors.Is(err, errSwitchProof) {
+				t.Fatal("gate accepted a mismatched or incomplete binding")
+			}
+			f.open(t)
+		})
+	}
+}
+
+func TestSwitchGateProofScope(t *testing.T) {
+	f := newSwitchGateFixture(t, 2)
+	f.open(t)
+	other := f.binding
+	other.HealthProof = "other-proof"
+	for _, row := range []struct {
+		name        string
+		round       LiveMoment
+		publication update.SwitchMoment
+	}{
+		{"intent", BeforeIntent, update.SwitchIntent},
+		{"commit", BeforeCommit, update.SwitchCommit},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f.proofChecks(t, row.round)
+			full, final := f.gate.SwitchProof(row.round).SwitchChecks(update.BindingCommitment(other), row.publication)
+			if full != nil || final != nil {
+				t.Fatal("gate proof returned checks for another health proof")
+			}
+		})
+	}
+}
+
 func TestSwitchGateBothQuestionsBeforeEitherAnswer(t *testing.T) {
 	f := newSwitchGateFixture(t, 2)
 	f.open(t)
-	full, final := f.gate.Checks(BeforeIntent)
+	full, final := f.proofChecks(t, BeforeIntent)
 	slowAsked, fastSent := make(chan struct{}), make(chan struct{})
 	peers := f.round(BeforeIntent, [2]switchPeerReply{
 		func(ch Channel, sample Sample) error {
@@ -356,7 +426,7 @@ func TestSwitchGateRoundRefusals(t *testing.T) {
 				if row.worker != nil {
 					worker = row.worker(f)
 				}
-				full, final := f.gate.Checks(moment)
+				full, final := f.proofChecks(t, moment)
 				peers := f.round(moment, [2]switchPeerReply{nil, worker})
 				if err := full(); err == nil {
 					t.Fatal("full switch round accepted a loss")
@@ -496,7 +566,7 @@ func TestSwitchGateLossBetweenMoments(t *testing.T) {
 				}
 			}
 			lose()
-			full, final := f.gate.Checks(BeforeCommit)
+			full, final := f.proofChecks(t, BeforeCommit)
 			f.round(BeforeCommit, [2]switchPeerReply{})
 			if err := full(); err == nil {
 				t.Fatal("commit round regained lost authority")
@@ -520,7 +590,7 @@ func TestSwitchGateRejectsIntentSampleReplay(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newSwitchGateFixture(t, 2)
 			f.open(t)
-			full, final := f.gate.Checks(BeforeIntent)
+			full, final := f.proofChecks(t, BeforeIntent)
 			var first Sample
 			peers := f.round(BeforeIntent, [2]switchPeerReply{
 				nil,
@@ -535,7 +605,7 @@ func TestSwitchGateRejectsIntentSampleReplay(t *testing.T) {
 			if got := f.gate.Resolve(BeforeIntent, SwitchReplaced); got != SwitchCommit {
 				t.Fatalf("next = %v, want commit", got)
 			}
-			full, final = f.gate.Checks(BeforeCommit)
+			full, final = f.proofChecks(t, BeforeCommit)
 			peers = f.round(BeforeCommit, [2]switchPeerReply{
 				nil,
 				func(ch Channel, sample Sample) error {
@@ -564,7 +634,7 @@ func TestSwitchGateChecksAreSingleUse(t *testing.T) {
 	t.Run("final_before_full", func(t *testing.T) {
 		f := newSwitchGateFixture(t, 2)
 		f.open(t)
-		full, final := f.gate.Checks(BeforeIntent)
+		full, final := f.proofChecks(t, BeforeIntent)
 		if err := final(); err == nil {
 			t.Fatal("final check passed before full round")
 		}
@@ -607,7 +677,7 @@ func TestSwitchGateChecksAreSingleUse(t *testing.T) {
 		f.open(t)
 		_, final := f.full(t, BeforeIntent)
 		proofLinkErr(t, final(), nil)
-		full, _ := f.gate.Checks(BeforeCommit)
+		full, _ := f.proofChecks(t, BeforeCommit)
 		if err := full(); err == nil {
 			t.Fatal("commit sampled before definitive intent readback")
 		}
@@ -677,7 +747,7 @@ func TestSwitchGateTerminalRelease(t *testing.T) {
 	t.Run("context_interrupts_sampling", func(t *testing.T) {
 		f := newSwitchGateFixture(t, 2)
 		f.open(t)
-		full, _ := f.gate.Checks(BeforeIntent)
+		full, _ := f.proofChecks(t, BeforeIntent)
 		peers := f.round(BeforeIntent, [2]switchPeerReply{nil, func(Channel, Sample) error {
 			f.cancel()
 			return nil

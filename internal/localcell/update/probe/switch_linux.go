@@ -7,13 +7,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
 
 const errSwitchProof linkError = "switch_live_proof_refused"
 
 // SwitchGate owns one live judge and its coordinator endpoints. The caller
-// serializes its calls, including the callbacks returned by Checks.
+// serializes its calls, including the checks carried by its proofs.
 type SwitchGate struct{ *switchGate }
 
 type switchGate struct {
@@ -22,6 +23,7 @@ type switchGate struct {
 	lines                            [2]*UpdateLink
 	processes                        [3]*os.File
 	checkProcesses, checkSwitchHolds func(context.Context) error
+	binding                          string
 	stop                             func() bool
 	released                         atomic.Bool
 	moment                           LiveMoment
@@ -29,15 +31,22 @@ type switchGate struct {
 	finalCalled, finalOK             bool
 }
 
-// NewSwitchGate takes the lines that delivered the judge's accepted answers.
+// NewSwitchGate binds the lines that delivered the judge's accepted answers to
+// the complete binding for event 16.
 // The caller retains the two program pidfds and the postmaster pidfd, and
 // supplies bounded checks of their recorded identities and the held locks.
-func NewSwitchGate(ctx context.Context, judge *LiveJudge, server, worker *UpdateLink, processes [3]*os.File,
+func NewSwitchGate(ctx context.Context, judge *LiveJudge, binding update.Binding, server, worker *UpdateLink, processes [3]*os.File,
 	checkProcesses, checkSwitchHolds func(context.Context) error,
 ) (*SwitchGate, error) {
 	if ctx.Err() != nil || judge == nil || judge.liveJudgement == nil || checkProcesses == nil || checkSwitchHolds == nil ||
 		judge.switchClaimed || judge.moment != 0 || !judge.bothAnswered() || judge.Status(time.Now()).Reason != LivePending ||
 		!server.switchReady(judge.want[0]) || !worker.switchReady(judge.want[1]) {
+		return nil, errSwitchProof
+	}
+	record := judge.record
+	if binding.Installation != record.Installation || binding.Operation != record.Operation ||
+		binding.Generation != record.Generation || binding.CandidateData != record.Candidate ||
+		binding.HealthRevision != 16 || binding.Intent == "" || binding.HealthLink == "" || binding.HealthProof == "" {
 		return nil, errSwitchProof
 	}
 	for _, pidfd := range processes {
@@ -47,14 +56,25 @@ func NewSwitchGate(ctx context.Context, judge *LiveJudge, server, worker *Update
 	}
 	judge.switchClaimed = true
 	g := &switchGate{ctx: ctx, judge: judge.liveJudgement, lines: [2]*UpdateLink{server, worker},
-		processes: processes, checkProcesses: checkProcesses, checkSwitchHolds: checkSwitchHolds, moment: BeforeIntent}
+		processes: processes, checkProcesses: checkProcesses, checkSwitchHolds: checkSwitchHolds,
+		binding: update.BindingCommitment(binding), moment: BeforeIntent}
 	g.stop = context.AfterFunc(ctx, g.release)
 	return &SwitchGate{g}, nil
 }
 
-// Checks returns the full round and the final nonblocking check for moment.
-func (g *switchGate) Checks(moment LiveMoment) (full, final func() error) {
-	return func() error { return g.full(moment) }, func() error { return g.final(moment) }
+// SwitchProof returns the full round and the final nonblocking check for moment,
+// scoped to the gate's binding.
+func (g *switchGate) SwitchProof(moment LiveMoment) update.SwitchProof {
+	var publication update.SwitchMoment
+	switch moment {
+	case BeforeIntent:
+		publication = update.SwitchIntent
+	case BeforeCommit:
+		publication = update.SwitchCommit
+	default:
+		return update.SwitchProof{}
+	}
+	return update.NewSwitchProof(g.binding, publication, func() error { return g.full(moment) }, func() error { return g.final(moment) })
 }
 
 func (g *switchGate) refuse() error {

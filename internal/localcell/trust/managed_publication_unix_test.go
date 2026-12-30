@@ -470,8 +470,12 @@ func TestManagedPublicationFinalCheck(t *testing.T) {
 			identity := [2]uint64(info.identity[:2])
 			var full, heldAfterFull, finalAccepted, renamed bool
 			var finalCalls int
+			var publishedIdentity UpdateFileIdentity
+			var publishedPin *os.File
 			probe := managedPublicationProbe{
-				priorIdentity: &identity,
+				priorIdentity:     &identity,
+				publishedIdentity: &publishedIdentity,
+				publishedPin:      &publishedPin,
 				at: func(managedPublicationPoint) error {
 					if finalAccepted && !renamed {
 						t.Fatal("publication hook ran between the final check and rename")
@@ -507,6 +511,9 @@ func TestManagedPublicationFinalCheck(t *testing.T) {
 			}
 			target := destination.open(t, root)
 			outcome, stages, err := target.publish(managedTestChange(), probe, true)
+			if publishedPin != nil {
+				t.Cleanup(func() { _ = publishedPin.Close() })
+			}
 			if finalCalls != 1 || err != row.err {
 				t.Fatalf("final check calls = %d, error = %v", finalCalls, err)
 			}
@@ -514,13 +521,77 @@ func TestManagedPublicationFinalCheck(t *testing.T) {
 				if !renamed || outcome != managedPublished || !stages.Renamed || !stages.RenameTried {
 					t.Fatal("accepted final check lost replacement evidence")
 				}
-				managedTestFile(t, named, managedTestNext, nil)
+				published := managedTestFile(t, named, managedTestNext, nil)
+				info, err := unixPrivateRecordInfo(published)
+				managedTestOK(t, err)
+				if publishedIdentity != (UpdateFileIdentity{Device: info.identity[0], Inode: info.identity[1]}) {
+					t.Fatal("publication evidence did not identify the written inode")
+				}
+				if publishedPin == nil {
+					t.Fatal("publication did not transfer its inode pin")
+				}
+				pinInfo, err := publishedPin.Stat()
+				if err != nil || !os.SameFile(pinInfo, published) {
+					t.Fatal("publication transferred a closed or unrelated inode pin")
+				}
 			} else {
-				if renamed || outcome != managedUnchanged || stages.Renamed || stages.RenameTried || stages.Check != UpdatePublicationOld {
+				if publishedPin != nil || renamed || outcome != managedUnchanged || stages.Renamed || stages.RenameTried || stages.Check != UpdatePublicationOld {
 					t.Fatal("refused final check lost old-image evidence")
 				}
 				managedTestFile(t, named, managedTestPrevious, prior)
 			}
+			verifyEvidence()
+		})
+	}
+}
+
+func TestManagedPublicationRechecksPendingAfterFullRound(t *testing.T) {
+	d := managedTestDestinations[2]
+	for _, row := range []struct {
+		name string
+		edit func(*testing.T, string)
+	}{
+		{"same_bytes_new_inode", func(t *testing.T, pending string) {
+			managedTestOK(t, os.Rename(pending, pending+".saved"))
+			managedTestWrite(t, pending, managedTestNext)
+		}},
+		{"different_bytes_same_inode", func(t *testing.T, pending string) {
+			info := managedTestStat(t, pending)
+			managedTestWrite(t, pending, managedTestConflict)
+			managedTestFile(t, pending, managedTestConflict, info)
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, verifyEvidence := managedTestFixture(t, d)
+			dir := filepath.Join(root, d.dir)
+			named, pending := filepath.Join(dir, d.name), filepath.Join(dir, d.pending)
+			prior := managedTestStat(t, named)
+			info, err := unixPrivateRecordInfo(prior)
+			managedTestOK(t, err)
+			priorIdentity := [2]uint64(info.identity[:2])
+			var round, final bool
+			probe := managedPublicationProbe{
+				priorIdentity: &priorIdentity,
+				beforeRename: func() error {
+					round = true
+					managedTestFile(t, pending, managedTestNext, nil)
+					row.edit(t, pending)
+					return nil
+				},
+				finalCheck: func() error {
+					final = true
+					return nil
+				},
+			}
+			target := d.open(t, root)
+			outcome, stages, err := target.publish(managedTestChange(), probe, true)
+			if !round || final || stages.RenameTried || stages.Renamed {
+				t.Fatal("changed pending source reached the final check or rename")
+			}
+			if err != ReasonStateIO || outcome != managedUnchanged || stages.Check != UpdatePublicationOld {
+				t.Fatal("pending refusal did not retain evidence of the old record")
+			}
+			managedTestFile(t, named, managedTestPrevious, prior)
 			verifyEvidence()
 		})
 	}

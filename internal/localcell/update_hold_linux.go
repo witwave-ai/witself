@@ -28,6 +28,7 @@ type UpdateHold struct {
 	files       [2]updateHoldPath
 	failure     error
 	attempted   bool
+	unproved    bool
 }
 
 // HoldUpdate makes one attempt to take the complete, existing operation lock
@@ -226,6 +227,20 @@ func (h *UpdateHold) PublicationAttempted() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.attempted
+}
+
+// MarkPublicationUnproved records that this acquisition lost authorship.
+func (h *UpdateHold) MarkPublicationUnproved() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.unproved = true
+}
+
+// PublicationUnproved reports whether this acquisition lost authorship.
+func (h *UpdateHold) PublicationUnproved() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.unproved
 }
 
 // Close releases both locks in reverse acquisition order. It is idempotent.

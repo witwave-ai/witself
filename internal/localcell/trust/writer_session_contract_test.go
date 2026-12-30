@@ -112,7 +112,7 @@ func updateObservationEffect(entry, name string) string {
 	case "saveHandoff", "writeRecord", "writeRecordBytes", "writeJSONRecord", "writeJSONBytesRecord", "writeProducedRecord", "writePrivateRecord", "persistGenerationTrust",
 		"WriteFile", "Write", "WriteAt", "WriteString", "Truncate", "Create", "CreateTemp", "Rename", "Unlink", "Unlinkat", "Remove", "RemoveAll", "Link", "Symlink",
 		"O_WRONLY", "O_RDWR", "O_CREAT", "O_CREATE", "O_TRUNC", "O_APPEND",
-		"MarkPublicationAttempted":
+		"MarkPublicationAttempted", "MarkPublicationUnproved":
 		return "save"
 	case "publishRecord":
 		return "publication primitive"
@@ -622,7 +622,7 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	raw, err := os.ReadFile(name)
 	requireInstallationPublishFixture(t, err)
 	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	const switchSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error, func() error) UpdateSwitchResult"
+	const switchSignature = "func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult"
 	const singleCheckSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult"
 	wantFields := []string{"HostSession UpdateHostSession", "Observe", "Revalidate", "ProjectEntry", "ProjectBinding",
 		"ObserveStages func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)",
@@ -648,8 +648,10 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"commit_wired_to_intent", "s.publishActivationCommit", "s.publishActivationIntent"},
 		{"intent_single_check", "PublishActivationIntent " + switchSignature, "PublishActivationIntent " + singleCheckSignature},
 		{"commit_single_check", "PublishActivationCommit " + switchSignature, "PublishActivationCommit " + singleCheckSignature},
+		{"intent_two_loose_checks", "PublishActivationIntent " + switchSignature,
+			"PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, func() error, func() error) UpdateSwitchResult"},
 		{"caller_supplies_receipt", "PublishActivationCommit " + switchSignature,
-			"PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, ActivationReceipt, func() error, func() error) UpdateSwitchResult"},
+			"PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, ActivationReceipt, update.SwitchProof) UpdateSwitchResult"},
 		{"unreviewed_stage_observer", "s.observeStages", "s.uncheckedStageObservation"},
 		{"unreviewed_sweep", "s.sweepStage", "s.uncheckedSweep"},
 		{"unreviewed_generation_capacity", "s.generationCapacity", "s.uncheckedGenerationCapacity"},

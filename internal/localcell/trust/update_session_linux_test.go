@@ -29,6 +29,8 @@ type permissiveNilUpdatePair struct{}
 func (*permissiveNilUpdatePair) RevalidatePair(context.Context, string) error { return nil }
 func (*permissiveNilUpdatePair) MarkPublicationAttempted()                    {}
 func (*permissiveNilUpdatePair) PublicationAttempted() bool                   { return false }
+func (*permissiveNilUpdatePair) MarkPublicationUnproved()                     {}
+func (*permissiveNilUpdatePair) PublicationUnproved() bool                    { return false }
 
 func updateSessionHolds(t *testing.T, root string) (*InstallationHold, *localcell.UpdateHold) {
 	t.Helper()
@@ -162,24 +164,44 @@ func TestUpdateSessionRootExchange(t *testing.T) {
 }
 
 func TestUpdateHostSessionBoundToFences(t *testing.T) {
-	for _, mode := range []string{"wrong-root", "replaced-host-fence"} {
+	for _, mode := range []string{"wrong-root", "replaced-host-fence", "lost-installation-lock", "lost-operation-pair"} {
 		t.Run(mode, func(t *testing.T) {
 			root := installedRoot(t)
 			foreign := installedRoot(t)
 			marker, pair := updateSessionHolds(t, root)
+			want := error(ReasonInstallationInvalid)
 			err := WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(session UpdateSession, _ TrustState) error {
 				requireInstallationPublishFixture(t, session.HostSession.RevalidateHostSession(t.Context(), root))
-				if mode == "replaced-host-fence" {
+				switch mode {
+				case "replaced-host-fence":
 					restore := changeUpdateHostName(t, filepath.Join(root, ".service-host.lock"), true)
 					defer restore()
 					foreign = root
+				case "lost-installation-lock":
+					path := filepath.Join(root, installationMarker)
+					raw := switchNamedBytes(t, path)
+					info := managedTestStat(t, path)
+					requireInstallationPublishFixture(t, marker.Close())
+					if raw != switchNamedBytes(t, path) || !os.SameFile(info, managedTestStat(t, path)) {
+						t.Fatal("fixture changed the marker along with the installation lock")
+					}
+					foreign = root
+				case "lost-operation-pair":
+					requireInstallationPublishFixture(t, pair.Close())
+					foreign = root
 				}
-				if err := session.HostSession.RevalidateHostSession(t.Context(), foreign); err != ReasonInstallationInvalid {
+				if mode == "lost-operation-pair" {
+					want = pair.RevalidatePair(t.Context(), root)
+					if want == nil {
+						t.Fatal("operation pair remained valid after closing")
+					}
+				}
+				if err := session.HostSession.RevalidateHostSession(t.Context(), foreign); err != want {
 					t.Fatalf("host session accepted %s: %v", mode, err)
 				}
 				return nil
 			})
-			if err != ReasonInstallationInvalid {
+			if err != want {
 				t.Fatalf("session lost the host proof failure: %v", err)
 			}
 		})

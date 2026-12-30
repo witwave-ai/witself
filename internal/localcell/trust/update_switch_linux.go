@@ -3,41 +3,60 @@ package trust
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"reflect"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // UpdateSwitchResult keeps the writer's evidence and the independent observations.
 // ReceiptIdentity is derived from the target member during commit preparation.
 type UpdateSwitchResult struct {
 	Outcome         UpdateSwitchOutcome
-	Publication     UpdatePublicationEvidence
+	Publication     UpdateSwitchPublicationEvidence
 	Before, After   UpdateObservation
 	ReceiptIdentity string
 }
 
-func (s *updateSession) publishActivationIntent(expected UpdateObservation, source HandoffPredecessor, target, binding string, check, finalCheck func() error) UpdateSwitchResult {
-	return s.switchActivation(expected, source, target, binding, check, finalCheck, 0)
+// UpdateSwitchPublicationEvidence includes the identity pinned by the author.
+type UpdateSwitchPublicationEvidence struct {
+	UpdatePublicationEvidence
+	PublishedIdentity UpdateFileIdentity
 }
 
-func (s *updateSession) publishActivationCommit(expected UpdateObservation, source HandoffPredecessor, target, binding string, check, finalCheck func() error) UpdateSwitchResult {
-	return s.switchActivation(expected, source, target, binding, check, finalCheck, 1)
+func (s *updateSession) publishActivationIntent(expected UpdateObservation, source HandoffPredecessor, target, binding string, proof update.SwitchProof) UpdateSwitchResult {
+	return s.switchActivation(expected, source, target, binding, proof, update.SwitchIntent)
 }
 
-func (s *updateSession) switchActivation(expected UpdateObservation, source HandoffPredecessor, target, binding string, check, finalCheck func() error, step int) (result UpdateSwitchResult) {
-	result.Publication = UpdatePublicationEvidence{Record: UpdatePublicationHandoff, FirstError: ReasonInstallationInvalid}
+func (s *updateSession) publishActivationCommit(expected UpdateObservation, source HandoffPredecessor, target, binding string, proof update.SwitchProof) UpdateSwitchResult {
+	return s.switchActivation(expected, source, target, binding, proof, update.SwitchCommit)
+}
+
+func (s *updateSession) switchActivation(expected UpdateObservation, source HandoffPredecessor, target, binding string, proof update.SwitchProof, moment update.SwitchMoment) (result UpdateSwitchResult) {
+	result.Publication.Record = UpdatePublicationHandoff
+	check, finalCheck := proof.SwitchChecks(binding, moment)
+	if check == nil {
+		result.Outcome = UpdateSwitchNotReplaced
+		result.Publication.FirstError = ReasonStateInvalid
+		return result
+	}
+	result.Publication.FirstError = ReasonInstallationInvalid
 	if !s.mu.TryLock() {
 		s.switchBlocked.Store(true)
 		return result
 	}
 	defer s.mu.Unlock()
-	if s.closed.Load() || s.switchBlocked.Load() {
+	if s.closed.Load() || s.switchBlocked.Load() || s.pair.PublicationUnproved() {
 		return result
 	}
 	defer func() {
 		if result.Outcome == UpdateSwitchUnproved {
 			s.switchBlocked.Store(true)
+			if result.Publication.Attempt != 0 {
+				s.pair.MarkPublicationUnproved()
+			}
 		}
 	}()
 	if s.failed != nil {
@@ -58,19 +77,21 @@ func (s *updateSession) switchActivation(expected UpdateObservation, source Hand
 	}
 
 	var next string
-	if check == nil || finalCheck == nil {
-		result.Publication.FirstError = ReasonStateInvalid
-	} else {
-		next, result.ReceiptIdentity, result.Publication.FirstError = s.activationSwitchImage(before, source, target, binding, step)
-	}
+	next, result.ReceiptIdentity, result.Publication.FirstError = s.activationSwitchImage(before, source, target, binding, moment)
 	if result.Publication.FirstError == nil {
 		probe := s.switchProbe
 		probe.beforeRename = check
 		probe.finalCheck = finalCheck
+		var publishedPin *os.File
+		probe.publishedIdentity = &result.Publication.PublishedIdentity
+		probe.publishedPin = &publishedPin
 		id := before.handoffRecord.identity
 		probe.priorIdentity = &[2]uint64{id.Device, id.Inode}
-		result.Publication = s.publishUpdateRecordWith(func(work func() error) error { return work() },
+		result.Publication.UpdatePublicationEvidence = s.publishUpdateRecordWith(func(work func() error) error { return work() },
 			UpdatePublicationHandoff, []byte(before.handoffRecord.bytes), []byte(next), probe)
+		if publishedPin != nil {
+			defer func() { _ = publishedPin.Close() }()
+		}
 	}
 
 	after, err := s.issueSwitchObservation()
@@ -79,10 +100,12 @@ func (s *updateSession) switchActivation(expected UpdateObservation, source Hand
 		switch {
 		case !result.Publication.Stages.RenameTried && reflect.DeepEqual(before, after):
 			result.Outcome = UpdateSwitchNotReplaced
-		case !s.closed.Load() && !s.switchBlocked.Load() && completeUpdateReplacement(result.Publication) &&
+		case !s.closed.Load() && !s.switchBlocked.Load() && !s.pair.PublicationUnproved() &&
+			completeUpdateReplacement(result.Publication.UpdatePublicationEvidence) &&
+			after.handoffRecord.identity == result.Publication.PublishedIdentity &&
 			after.handoffRecord.bytes == next && sameUpdateSwitchContext(before, after):
 			result.Outcome = UpdateSwitchReplaced
-			if step == 0 {
+			if moment == update.SwitchIntent {
 				s.intentAfter = after.switchSeal
 			}
 		}
@@ -90,18 +113,19 @@ func (s *updateSession) switchActivation(expected UpdateObservation, source Hand
 	return result
 }
 
-func (s *updateSession) activationSwitchImage(before UpdateObservation, source HandoffPredecessor, target, binding string, step int) (string, string, error) {
+func (s *updateSession) activationSwitchImage(before UpdateObservation, source HandoffPredecessor, target, binding string, moment update.SwitchMoment) (string, string, error) {
+	step := moment - update.SwitchIntent
 	if s.switchTried[step] && s.pair.PublicationAttempted() {
 		return "", "", ReasonHandoffTransition
 	}
 	s.switchTried[step] = true
-	if step == 1 && (s.intentAfter == nil || *s.intentAfter != *before.switchSeal) {
+	if moment == update.SwitchCommit && (s.intentAfter == nil || *s.intentAfter != *before.switchSeal) {
 		return "", "", ReasonHandoffTransition
 	}
 
 	var next HandoffJournal
 	var err error
-	if step == 0 {
+	if moment == update.SwitchIntent {
 		next, err = HandoffUpdateIntent(before.Journal, source, target, binding)
 	}
 	if err != nil {
@@ -111,8 +135,11 @@ func (s *updateSession) activationSwitchImage(before UpdateObservation, source H
 	if err != nil {
 		return "", "", err
 	}
+	if !installationEntryShape(installationEntryText(target, member.Role+"/"+member.Path)) {
+		return "", "", ReasonPayloadIdentity
+	}
 	var identity string
-	if step == 1 {
+	if moment == update.SwitchCommit {
 		next, err = HandoffUpdateCommit(before.Journal, source, target, binding, before.Root, receipt, member)
 		if err != nil {
 			return "", "", err

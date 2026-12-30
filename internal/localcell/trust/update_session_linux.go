@@ -21,6 +21,8 @@ type UpdateOperationPair interface {
 	RevalidatePair(context.Context, string) error
 	MarkPublicationAttempted()
 	PublicationAttempted() bool
+	MarkPublicationUnproved()
+	PublicationUnproved() bool
 }
 
 // UpdateHostSession proves the session still holds the host fence for a root.
@@ -39,8 +41,8 @@ type UpdateSession struct {
 	Sweep              func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)
 	GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)
 
-	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, func() error, func() error) UpdateSwitchResult
-	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, func() error, func() error) UpdateSwitchResult
+	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult
+	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult
 }
 
 // AdvanceTrust, Materialize, Stage and FaultBound
@@ -313,7 +315,7 @@ func openUpdateRecordTarget(view *installationView, record UpdatePublicationReco
 }
 
 func (s *updateSession) checkPublicationEffect() error {
-	if s.closed.Load() || s.switchBlocked.Load() {
+	if s.closed.Load() || s.switchBlocked.Load() || s.pair.PublicationUnproved() {
 		return ReasonInstallationInvalid
 	}
 	s.failed = s.check(s.ctx)
@@ -326,7 +328,7 @@ func (s *updateSession) RevalidateHostSession(ctx context.Context, root string) 
 		if err != nil || physical != s.writer.root {
 			s.failed = ReasonInstallationInvalid
 		} else {
-			s.failed = s.writer.revalidate(ctx)
+			s.failed = s.check(ctx)
 		}
 		return s.failed
 	})
@@ -344,7 +346,7 @@ func (s *updateSession) use(fn func() error) error {
 		return ReasonInstallationInvalid
 	}
 	defer s.mu.Unlock()
-	if s.closed.Load() || s.switchBlocked.Load() {
+	if s.closed.Load() || s.switchBlocked.Load() || s.pair.PublicationUnproved() {
 		return ReasonInstallationInvalid
 	}
 	if s.failed != nil {
@@ -361,7 +363,7 @@ func (s *updateSession) observe() (view UpdateObservation, result error) {
 	if s.closed.Load() {
 		return view, ReasonInstallationInvalid
 	}
-	if s.failed != nil && !s.switchBlocked.Load() {
+	if s.failed != nil && !s.switchBlocked.Load() && !s.pair.PublicationUnproved() {
 		return view, s.failed
 	}
 	view, result = s.issueSwitchObservation()

@@ -16,11 +16,11 @@ bytes crypto/sha256 encoding/base64 encoding/json github.com/witwave-ai/witself/
 // The switch gate is private to the coordinator's unused driver.
 var updateProbeSwitchNames = strings.Fields(`
 NewSwitchGate SwitchGate switchGate errSwitchProof SwitchPublication SwitchUnproved SwitchNotReplaced SwitchReplaced nextSwitch
-SwitchNext SwitchStopHere SwitchGiveUp SwitchCommit SwitchForward SwitchHold Checks Resolve Abandon checkSwitchHolds
+SwitchNext SwitchStopHere SwitchGiveUp SwitchCommit SwitchForward SwitchHold SwitchProof Resolve Abandon checkSwitchHolds
 `)
 
 var updateProbeSwitchLinuxImports = strings.Fields(`
-context golang.org/x/sys/unix os sync sync/atomic time
+context github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os sync sync/atomic time
 `)
 
 // The order can construct the supplier. Its internals stay in the dial file.

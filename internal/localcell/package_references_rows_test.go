@@ -480,6 +480,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const publicationEvidence = "internal/localcell/trust/update_publication.go"
 	const trustBudget = "internal/localcell/trust/update_budget.go"
 	const pairBudget = "internal/localcell/update/budget.go"
+	const switchProof = "internal/localcell/update/switch_proof.go"
 	const migrationEvidence = "internal/localcell/update/migration.go"
 	const reserve = "internal/localcell/update_reserve_linux.go"
 	const identifier = "internal/localcell/update/identifier.go"
@@ -610,6 +611,29 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateSwitchResult", "UpdateSwitchOutcome", "UpdateSwitchUnproved", "UpdateSwitchNotReplaced", "UpdateSwitchReplaced":
 						referenced = path != switchStep && (path != session || owner != "UpdateSession") &&
 							(path != publicationEvidence || owner != id.Name && owner != "UpdateSwitchUnproved")
+					case "UpdateSwitchPublicationEvidence", "PublishedIdentity":
+						referenced = path != switchStep || !slices.Contains([]string{"UpdateSwitchResult", "UpdateSwitchPublicationEvidence",
+							"(*updateSession).switchActivation"}, owner)
+					case "publishedIdentity", "publishedPin":
+						referenced = (path != switchStep || owner != "(*updateSession).switchActivation") &&
+							(path != publication || owner != "managedPublicationProbe" && owner != "(*managedRecordTarget).publishRecord")
+					case "NewSwitchProof":
+						referenced = (path != switchProof || owner != id.Name) &&
+							(path != updateProbeSwitchLinux || owner != "(*switchGate).SwitchProof")
+					case "SwitchProof", "SwitchMoment", "SwitchIntent":
+						referenced = (path != switchProof || !slices.Contains([]string{id.Name, "SwitchIntent", "SwitchProof", "NewSwitchProof", "(SwitchProof).SwitchChecks"}, owner)) &&
+							(path != updateProbeSwitchLinux || owner != "(*switchGate).SwitchProof") &&
+							(path != session || owner != "UpdateSession") && (path != switchStep ||
+							!slices.Contains([]string{"(*updateSession).publishActivationIntent", "(*updateSession).publishActivationCommit",
+								"(*updateSession).switchActivation", "(*updateSession).activationSwitchImage"}, owner))
+					case "SwitchCommit":
+						referenced = (path != switchProof || owner != id.Name && owner != "(SwitchProof).SwitchChecks") &&
+							(path != updateProbeSwitch || owner != id.Name && owner != "nextSwitch") &&
+							(path != updateProbeSwitchLinux || owner != "(*switchGate).SwitchProof" && owner != "(*switchGate).Resolve") &&
+							(path != switchStep || owner != "(*updateSession).publishActivationCommit" && owner != "(*updateSession).activationSwitchImage")
+					case "SwitchChecks":
+						referenced = (path != switchProof || owner != "(SwitchProof).SwitchChecks") &&
+							(path != switchStep || owner != "(*updateSession).switchActivation")
 					case "RenameTried":
 						referenced = (path != publicationEvidence || owner != "UpdatePublicationStages") &&
 							(path != publication || owner != "(*managedRecordTarget).publishRecord" && owner != "(*managedRecordTarget).afterFailure") && path != switchStep
@@ -684,6 +708,13 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "PublicationAttempted":
 						referenced = (path != session || owner != "UpdateOperationPair" && owner != "(*updateSession).withUpdatePublication") &&
 							(path != host || owner != "withUpdateHost") && (path != switchStep || owner != "(*updateSession).activationSwitchImage")
+					case "MarkPublicationUnproved":
+						referenced = (path != session || owner != "UpdateOperationPair") &&
+							(path != switchStep || owner != "(*updateSession).switchActivation")
+					case "PublicationUnproved":
+						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair",
+							"(*updateSession).checkPublicationEffect", "(*updateSession).use", "(*updateSession).observe"}, owner)) &&
+							(path != switchStep || owner != "(*updateSession).switchActivation")
 					case "UpdateOperationPair":
 						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair", "missingUpdateOperationPair", "revalidateUpdateOperationPair", "WithUpdateSession", "updateSession"}, owner)) &&
 							(path != host || owner != "WithUpdateHost" && owner != "withUpdateHost")
@@ -1038,11 +1069,11 @@ func updateSwitchUsesLive(path, owner, member string) bool {
 	case "liveJudgement":
 		return owner == "NewSwitchGate" || owner == "switchGate"
 	case "LiveMoment":
-		return slices.Contains([]string{"switchGate", "(*switchGate).Checks", "(*switchGate).full", "(*switchGate).final", "(*switchGate).Resolve"}, owner)
+		return slices.Contains([]string{"switchGate", "(*switchGate).SwitchProof", "(*switchGate).full", "(*switchGate).final", "(*switchGate).Resolve"}, owner)
 	case "BeforeIntent":
-		return owner == "NewSwitchGate"
+		return owner == "NewSwitchGate" || owner == "(*switchGate).SwitchProof"
 	case "BeforeCommit":
-		return owner == "(*switchGate).Resolve"
+		return owner == "(*switchGate).Resolve" || owner == "(*switchGate).SwitchProof"
 	case "LiveOK":
 		return slices.Contains([]string{"(*switchGate).full", "(*switchGate).sample", "(*switchGate).final"}, owner)
 	case "ask":
@@ -1463,6 +1494,7 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 		{"switch_historical_evidence", updateProbeSwitchLinux, "func NewSwitchGate() { _ = ReadLiveEvidence }\n", "live update judgement member ReadLiveEvidence outside live.go"},
 		{"switch_open_program_endpoint", updateProbeSwitchLinux, "func NewSwitchGate() { _ = OpenProgramLink }\n", "private proof link member OpenProgramLink is reachable from NewSwitchGate"},
 		{"switch_in_program_order", updateProbeOrderLinux, "func readProgramOrder() { _ = NewSwitchGate }\n", "private switch gate member NewSwitchGate is reachable from readProgramOrder"},
+		{"switch_proof_in_program_order", updateProbeOrderLinux, "func readProgramOrder(g any) { _ = g.SwitchProof }\n", "private switch gate member SwitchProof is reachable from readProgramOrder"},
 		{"switch_in_worker_entry", updateProbeWorkerEntry, forward + "var gate = probe.NewSwitchGate\n", "private proof member NewSwitchGate outside its role's restricted entry"},
 		{"order_init", updateProbeOrderLinux, "func init() {}\n", "private program order declares init"},
 		{"order_initializer", updateProbeOrder, "var order = decodeOrder()\n", "private program order calls from a package initializer"},

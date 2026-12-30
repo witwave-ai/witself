@@ -267,10 +267,12 @@ type managedPublicationProbe struct {
 	holdErr     error
 	update      bool
 
-	beforeRename  func() error
-	finalCheck    func() error
-	rename        func(*os.Root, string, string) error
-	priorIdentity *[2]uint64
+	beforeRename      func() error
+	finalCheck        func() error
+	rename            func(*os.Root, string, string) error
+	priorIdentity     *[2]uint64
+	publishedIdentity *UpdateFileIdentity
+	publishedPin      **os.File
 }
 
 func (p managedPublicationProbe) reach(point managedPublicationPoint) error {
@@ -506,6 +508,13 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 		if err != nil || t.verifySource(pin, identity, t.pending, len(change.next)) != nil {
 			return managedInconclusive, ReasonStateIO
 		}
+		if probe.publishedIdentity != nil {
+			info, err := unixPrivateRecordInfo(identity)
+			if err != nil {
+				return managedInconclusive, err
+			}
+			*probe.publishedIdentity = UpdateFileIdentity{Device: info.identity[0], Inode: info.identity[1]}
+		}
 		err = source.Close()
 		source = nil
 		if err != nil {
@@ -539,6 +548,13 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 	}
 	if probe.beforeRename != nil {
 		if err := probe.beforeRename(); err != nil {
+			return managedInconclusive, err
+		}
+		held, err := io.ReadAll(io.NewSectionReader(pin, 0, int64(len(change.next))+1))
+		if err != nil || !bytes.Equal(held, change.next) {
+			return managedInconclusive, ReasonStateIO
+		}
+		if err := t.verifySource(pin, identity, t.pending, len(change.next)); err != nil {
 			return managedInconclusive, err
 		}
 	}
@@ -586,5 +602,12 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 		return managedInconclusive, ReasonStateIO
 	}
 	stages.Reopened = true
-	return managedPublished, probe.reach(managedReopened)
+	if err := probe.reach(managedReopened); err != nil {
+		return managedPublished, err
+	}
+	if probe.publishedPin != nil {
+		// The independent read must compare while this inode is still pinned.
+		*probe.publishedPin, pin = pin, nil
+	}
+	return managedPublished, nil
 }

@@ -121,6 +121,34 @@ func TestUpdateHandoffBudgetRefusals(t *testing.T) {
 	}
 }
 
+func switchEntryLimitPath(generation, role string, extra int) string {
+	prefix := strings.Repeat(strings.Repeat("a", 199)+"/", 4)
+	length := 1024 + extra - len(installationEntryText(generation, role+"/"))
+	return prefix + strings.Repeat("b", length-len(prefix))
+}
+
+func TestUpdateHandoffBudgetEntryShape(t *testing.T) {
+	for _, extra := range []int{0, 1} {
+		t.Run(fmt.Sprintf("entry_bytes_%d", 1024+extra), func(t *testing.T) {
+			input := switchTestFixture(t.TempDir(), "I")
+			member := input.member
+			member.Path = switchEntryLimitPath(member.Generation, member.Role, extra)
+			if !ValidPath(member.Path) || len(installationEntryText(member.Generation, member.Role+"/"+member.Path)) != 1024+extra {
+				t.Fatal("fixture did not supply a valid member at the requested entry length")
+			}
+			observation := UpdateObservation{Root: input.root, Activated: input.source.Generation, Journal: input.prior}
+			sizes, err := MeasureUpdateHandoff(observation, member, input.anchor, input.binding)
+			if extra == 0 {
+				managedTestOK(t, err)
+				return
+			}
+			if sizes != (UpdateHandoffSizes{}) || err != ReasonPayloadIdentity {
+				t.Fatalf("budget admitted an unpublishable entry: %v", err)
+			}
+		})
+	}
+}
+
 func budgetTrustFixture(t *testing.T) (prior, next StateSnapshot, root PublicKey, anchor HandoffAnchor) {
 	t.Helper()
 	rootKey, root := verifierFixtureKey(t, "root-a")

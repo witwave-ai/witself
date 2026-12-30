@@ -393,6 +393,31 @@ func TestUpdateHoldCloseReleasesPair(t *testing.T) {
 	other.finish(t, false)
 }
 
+func TestUpdateHoldUnprovedPublicationLastsUntilReacquisition(t *testing.T) {
+	cell := updateHoldPairFixture(t)
+	hold, err := cell.HoldUpdate(t.Context())
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { _ = hold.Close() })
+
+	hold.MarkPublicationAttempted()
+	if hold.PublicationUnproved() {
+		t.Fatal("an attempt alone marked the hold unproved")
+	}
+	hold.MarkPublicationUnproved()
+	updateHoldCheck(t, hold.RevalidatePair(t.Context(), cell.cfg.Root))
+	if !hold.PublicationUnproved() {
+		t.Fatal("the pair forgot the unproved publication while still held")
+	}
+	updateHoldCheck(t, hold.Close())
+
+	reacquired, err := cell.HoldUpdate(t.Context())
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { _ = reacquired.Close() })
+	if reacquired.PublicationUnproved() || reacquired.PublicationAttempted() {
+		t.Fatal("a separate acquisition inherited publication history")
+	}
+}
+
 func TestUpdateHoldRevalidationCancellationIsSticky(t *testing.T) {
 	cell := updateHoldPairFixture(t)
 	hold, err := cell.HoldUpdate(t.Context())

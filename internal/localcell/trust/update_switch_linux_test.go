@@ -3,8 +3,10 @@ package trust
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,11 +25,17 @@ type updateSwitchFixture struct {
 	source                        HandoffPredecessor
 	target                        Generation
 	binding                       string
+	proofBinding                  update.Binding
 	marker                        *InstallationHold
 	pair                          UpdateOperationPair
 }
 
 func newUpdateSwitchFixture(t *testing.T) updateSwitchFixture {
+	t.Helper()
+	return updateSwitchFixtureWithHostPath(t, nil)
+}
+
+func updateSwitchFixtureWithHostPath(t *testing.T, hostPath func(string) string) updateSwitchFixture {
 	t.Helper()
 	installationHoldUser(t)
 	t.Setenv("WITSELF_HOME", t.TempDir())
@@ -36,7 +44,11 @@ func newUpdateSwitchFixture(t *testing.T) updateSwitchFixture {
 	managedTestOK(t, err)
 	_, _, err = Activate(t.Context(), f.root, source.Name, f.clock)
 	managedTestOK(t, err)
-	f = payloadNext(t, f, 2)
+	if hostPath == nil {
+		f = payloadNext(t, f, 2)
+	} else {
+		f = switchLongHostPayload(t, f, hostPath)
+	}
 	target, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
 	managedTestOK(t, err)
 
@@ -48,7 +60,7 @@ func newUpdateSwitchFixture(t *testing.T) updateSwitchFixture {
 	managedTestOK(t, err)
 	retired := journal.Generations[updateReadRetired]
 	retired.Revision = 1
-	history := InstalledRecord{ReleaseTag: updateReadRetired, RootSequence: state.RootSequence, DelegationSequence: state.DelegationSequence}
+	history := state.Installed[digestBytes(source.Document)]
 	state.Installed[retired.StagingAnchor.Document] = history
 	retired.StagingAnchor.Installed = installedCommitment(history)
 	journal.Generations[updateReadRetired] = retired
@@ -58,11 +70,16 @@ func newUpdateSwitchFixture(t *testing.T) updateSwitchFixture {
 	managedTestOK(t, WriteChannelReceipt(t.Context(), f.root, channel))
 
 	marker, pair := updateSessionHolds(t, f.root)
+	binding := update.Binding{
+		Installation: marker.ID(), Operation: "update-1", Generation: 2, CandidateData: "candidate",
+		Intent: digestBytes([]byte("intent")), HealthLink: digestBytes([]byte("health link")),
+		HealthRevision: 16, HealthProof: digestBytes([]byte("health proof")),
+	}
 	return updateSwitchFixture{
 		root: f.root, journal: filepath.Join(f.root, "payload", "handoff.json"),
 		trust: filepath.Join(f.root, "trust", "trust-state.json"), channel: filepath.Join(f.root, "channel", "receipt.json"),
 		source: HandoffPredecessor{Generation: source.Name, Revision: journal.Generations[source.Name].Revision},
-		target: target, binding: digestBytes([]byte("switch fixture binding")), marker: marker, pair: pair,
+		target: target, binding: update.BindingCommitment(binding), proofBinding: binding, marker: marker, pair: pair,
 	}
 }
 
@@ -72,6 +89,35 @@ func (f updateSwitchFixture) run(t *testing.T, work func(UpdateSession, *updateS
 		work(s, state.(*updateSession))
 		return nil
 	})
+}
+
+func switchLongHostPayload(t *testing.T, f payloadFixtureInput, hostPath func(string) string) payloadFixtureInput {
+	t.Helper()
+	set, err := ParseComponentSet(f.set.Document)
+	managedTestOK(t, err)
+	set.ReleaseSequence = 2
+	for i := range set.Platforms[0].Components {
+		component := &set.Platforms[0].Components[i]
+		if component.Role != "service_host" {
+			continue
+		}
+		// The final generation suffix is always 16 hex digits.
+		member := hostPath("stable-2-" + strings.Repeat("0", 16))
+		archive := extractZipBytes(t, []extractFixtureEntry{{name: member, body: []byte("data"), mode: 0755}})
+		component.Inventory[0].Path = member
+		component.Ownership.PrivatePayloadPaths[0] = member
+		component.Archive.Name, component.Archive.Format = "service-host.zip", "zip"
+		component.Archive.Size, component.Archive.SHA256 = uint64(len(archive)), digestBytes(archive)
+		f.archives[component.Role] = filepath.Join(filepath.Dir(f.archives[component.Role]), component.Archive.Name)
+		managedTestOK(t, os.WriteFile(f.archives[component.Role], archive, 0600))
+	}
+	release, _ := verifierFixtureKey(t, "release-1")
+	f.set.Document, f.set.Envelope = verifierSign(t, set, "component_set", release)
+	parsed, err := ParseComponentSet(f.set.Document)
+	managedTestOK(t, err)
+	f.components = parsed.Platforms[0].Components
+	verifierAssertReason(t, f.v.AcceptSet(f.set.Document, f.set.Envelope, f.components), ReasonAccepted)
+	return f
 }
 
 func (f updateSwitchFixture) apply(s UpdateSession, commit bool, o UpdateObservation, check func() error) UpdateSwitchResult {
@@ -84,10 +130,21 @@ func (f updateSwitchFixture) apply(s UpdateSession, commit bool, o UpdateObserva
 func switchTestAccept() error { return nil }
 
 func (f updateSwitchFixture) applyChecks(s UpdateSession, commit bool, o UpdateObservation, check, finalCheck func() error) UpdateSwitchResult {
+	return f.applyProof(s, commit, o, update.NewSwitchProof(f.binding, switchTestProofMoment(commit), check, finalCheck))
+}
+
+func switchTestProofMoment(commit bool) update.SwitchMoment {
 	if commit {
-		return s.PublishActivationCommit(o, f.source, f.target.Name, f.binding, check, finalCheck)
+		return update.SwitchCommit
 	}
-	return s.PublishActivationIntent(o, f.source, f.target.Name, f.binding, check, finalCheck)
+	return update.SwitchIntent
+}
+
+func (f updateSwitchFixture) applyProof(s UpdateSession, commit bool, o UpdateObservation, proof update.SwitchProof) UpdateSwitchResult {
+	if commit {
+		return s.PublishActivationCommit(o, f.source, f.target.Name, f.binding, proof)
+	}
+	return s.PublishActivationIntent(o, f.source, f.target.Name, f.binding, proof)
 }
 
 func (f updateSwitchFixture) ready(t *testing.T, s UpdateSession, commit bool) UpdateObservation {
@@ -166,10 +223,11 @@ func checkSwitchImage(t *testing.T, f updateSwitchFixture, result UpdateSwitchRe
 	t.Helper()
 	encoded, err := HandoffCanonical(want)
 	managedTestOK(t, err)
-	requireUpdatePublicationImages(t, result.Publication, UpdatePublicationHandoff, []byte(before.handoffRecord.bytes), []byte(encoded))
+	requireUpdatePublicationImages(t, result.Publication.UpdatePublicationEvidence, UpdatePublicationHandoff, []byte(before.handoffRecord.bytes), []byte(encoded))
 	if !reflect.DeepEqual(result.Before, before) || result.After.handoffRecord.bytes != encoded ||
 		switchNamedBytes(t, f.journal) != encoded || !reflect.DeepEqual(result.After.Journal, want) ||
-		result.After.handoffRecord.identity == result.Before.handoffRecord.identity {
+		result.After.handoffRecord.identity == result.Before.handoffRecord.identity ||
+		result.After.handoffRecord.identity != result.Publication.PublishedIdentity {
 		t.Fatal("switch evidence lost the independently read before or after image")
 	}
 	if result.After.trustRecord != before.trustRecord || !reflect.DeepEqual(result.After.Trust, before.Trust) ||
@@ -356,14 +414,50 @@ func TestUpdateSwitchRequiresBothChecks(t *testing.T) {
 					}
 					result := f.applyChecks(s, step.commit, before, full, final)
 					requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
-					if result.Publication.Attempt != 0 || result.Publication.FirstError == nil ||
-						result.After.handoffRecord != before.handoffRecord || switchNamedBytes(t, f.journal) != before.handoffRecord.bytes {
+					if result.Publication.Attempt != 0 || result.Publication.FirstError != ReasonStateInvalid ||
+						result.Before.Root != "" || result.After.Root != "" ||
+						switchNamedBytes(t, f.journal) != before.handoffRecord.bytes {
 						t.Fatal("missing check counted as a publication attempt or changed the old journal")
 					}
 				})
 				managedTestOK(t, err)
 			})
 		}
+	}
+}
+
+func TestUpdateSwitchRejectsForeignProof(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*update.Binding)
+	}{
+		{"installation", func(b *update.Binding) { b.Installation = "another-installation" }},
+		{"operation", func(b *update.Binding) { b.Operation = "update-2" }},
+		{"generation", func(b *update.Binding) { b.Generation++ }},
+		{"candidate", func(b *update.Binding) { b.CandidateData = "other-candidate" }},
+		{"commit_with_intent_proof", nil},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateSwitchFixture(t)
+			binding := f.proofBinding
+			if row.change != nil {
+				row.change(&binding)
+			}
+			gate, _, _ := switchPublisherGate(t, binding, func(context.Context) error { return nil }, false)
+			commit := row.change == nil
+			managedTestOK(t, f.run(t, func(s UpdateSession, _ *updateSession) {
+				before := f.ready(t, s, commit)
+				proof := gate.SwitchProof(probe.BeforeIntent)
+				result := f.applyProof(s, commit, before, proof)
+				requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
+				if result.Publication.FirstError != ReasonStateInvalid || result.Publication.Attempt != 0 ||
+					result.Before.Root != "" || result.After.Root != "" ||
+					switchNamedBytes(t, f.journal) != before.handoffRecord.bytes {
+					t.Fatal("foreign proof reached observation or publication")
+				}
+				requireSwitchOutcome(t, f.apply(s, commit, before, nil), UpdateSwitchReplaced)
+			}))
+		})
 	}
 }
 
@@ -450,6 +544,9 @@ func TestUpdateSwitchAfterObservation(t *testing.T) {
 			held   bool
 			change func(*testing.T, updateSwitchFixture) func()
 		}{
+			{"handoff-identity", true, func(t *testing.T, f updateSwitchFixture) func() {
+				return changeUpdateHostName(t, f.journal, true)
+			}},
 			{"other-row", true, func(t *testing.T, f updateSwitchFixture) func() {
 				j, err := loadHandoff(f.root)
 				managedTestOK(t, err)
@@ -509,6 +606,11 @@ func TestUpdateSwitchAfterObservation(t *testing.T) {
 					}
 					result := f.apply(s, step.commit, before, nil)
 					requireSwitchOutcome(t, result, UpdateSwitchUnproved)
+					if row.name == "handoff-identity" && (result.Publication.PublishedIdentity == (UpdateFileIdentity{}) ||
+						result.After.handoffRecord.identity == result.Publication.PublishedIdentity ||
+						sha256.Sum256([]byte(result.After.handoffRecord.bytes)) != result.Publication.Next) {
+						t.Fatal("readback did not distinguish the same-byte replacement from the published inode")
+					}
 					if !result.Publication.Stages.Reopened || result.Publication.Stages.Check != UpdatePublicationNew ||
 						result.Publication.Holds != row.held {
 						t.Fatal("fixture did not interrupt after the publisher's new-image proof")
@@ -680,7 +782,8 @@ func TestUpdateSwitchSequence(t *testing.T) {
 			current := f.ready(t, s, false)
 			wrong := f.source
 			wrong.Revision++
-			result := s.PublishActivationIntent(current, wrong, f.target.Name, f.binding, switchTestAccept, switchTestAccept)
+			proof := update.NewSwitchProof(f.binding, update.SwitchIntent, switchTestAccept, switchTestAccept)
+			result := s.PublishActivationIntent(current, wrong, f.target.Name, f.binding, proof)
 			requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
 			if result.Publication.Attempt != 0 || f.pair.PublicationAttempted() {
 				t.Fatal("invalid intent marked an attempt")
@@ -731,6 +834,51 @@ func TestUpdateSwitchUnprovedBlocksEffects(t *testing.T) {
 		requireUnchangedInstallation(t, f.root, snapshot)
 	})
 	managedTestOK(t, err)
+}
+
+func TestUpdateSwitchRenameErrorBlocksNextCallback(t *testing.T) {
+	f := newUpdateSwitchFixture(t)
+	managedTestOK(t, f.run(t, func(s UpdateSession, private *updateSession) {
+		staged := f.ready(t, s, false)
+		private.switchProbe.rename = func(*os.Root, string, string) error { return errors.New("rename failure") }
+		result := f.apply(s, false, staged, nil)
+		requireSwitchOutcome(t, result, UpdateSwitchUnproved)
+		if !result.Publication.Stages.RenameTried || result.Publication.Stages.Renamed ||
+			result.After.handoffRecord != staged.handoffRecord {
+			t.Fatal("fixture did not leave the old image after a failed rename")
+		}
+	}))
+	snapshot := installationSnapshot(t, f.root)
+	managedTestOK(t, f.run(t, func(s UpdateSession, private *updateSession) {
+		staged := f.ready(t, s, false)
+		result := f.apply(s, false, staged, nil)
+		if result.Publication.Attempt != 0 || result.Outcome == UpdateSwitchReplaced {
+			t.Fatal("new callback exercised authorship after the unproved rename")
+		}
+		if private.checkPublicationEffect() != ReasonInstallationInvalid {
+			t.Fatal("effect check permitted authorship after the unproved rename")
+		}
+		evidence := private.publishUpdateRecord(UpdatePublicationTrustState,
+			[]byte(staged.trustRecord.bytes), []byte(staged.trustRecord.bytes+"\n"), managedPublicationProbe{})
+		if evidence.FirstError == nil || evidence.Attempt != 0 {
+			t.Fatal("new callback exercised trust-state authorship after the unproved rename")
+		}
+		evidence = private.settleUpdateRecord(UpdatePublicationHandoff,
+			[]byte(staged.handoffRecord.bytes), []byte(staged.handoffRecord.bytes+"\n"), managedPublicationProbe{})
+		if evidence.FirstError == nil || evidence.Stages != (UpdatePublicationStages{}) {
+			t.Fatal("new callback independently settled after the unproved rename")
+		}
+	}))
+	host := updateHostGuard(t, f.root)
+	err := WithUpdateHost(t.Context(), host, f.pair, f.root, f.marker.ID(),
+		func(_ UpdateObservation, _ func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+			requireUpdateHostSettlementRefusal(t, settle(UpdatePublicationHandoff), ReasonStateInvalid)
+			return nil
+		})
+	if err != ReasonStateInvalid {
+		t.Fatalf("starting host did not retain the settlement refusal: %v", err)
+	}
+	requireUnchangedInstallation(t, f.root, snapshot)
 }
 
 func TestUpdateSwitchEscaped(t *testing.T) {
@@ -888,6 +1036,34 @@ func TestUpdateSwitchTarget(t *testing.T) {
 		})
 		managedTestOK(t, err)
 	})
+}
+
+func TestUpdateSwitchEntryShape(t *testing.T) {
+	for _, extra := range []int{0, 1} {
+		t.Run(fmt.Sprintf("entry_bytes_%d", 1024+extra), func(t *testing.T) {
+			f := updateSwitchFixtureWithHostPath(t, func(generation string) string {
+				return switchEntryLimitPath(generation, "service_host", extra)
+			})
+			member, err := HandoffSignedHost(f.target)
+			managedTestOK(t, err)
+			if !ValidPath(member.Path) || len(installationEntryText(f.target.Name, f.target.Host)) != 1024+extra {
+				t.Fatal("fixture did not stage a valid member with the requested entry length")
+			}
+			managedTestOK(t, f.run(t, func(s UpdateSession, _ *updateSession) {
+				before := f.ready(t, s, false)
+				result := f.apply(s, false, before, nil)
+				if extra == 0 {
+					requireSwitchOutcome(t, result, UpdateSwitchReplaced)
+					return
+				}
+				requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
+				if result.Publication.FirstError != ReasonPayloadIdentity || result.Publication.Attempt != 0 ||
+					switchNamedBytes(t, f.journal) != before.handoffRecord.bytes {
+					t.Fatal("unpublishable entry reached the intent's first effect")
+				}
+			}))
+		})
+	}
 }
 
 func TestUpdateSwitchPriorIdentityRace(t *testing.T) {
@@ -1145,15 +1321,17 @@ func TestUpdateSwitchWithLiveGate(t *testing.T) {
 					var refuseFull bool
 					var deadline time.Time
 					refused := errors.New("recorded process changed")
-					gate, programs, kill := switchPublisherGate(t, func(ctx context.Context) error {
+					var afterRound func()
+					var checkAfterRound func()
+					gate, programs, kill := switchPublisherGate(t, f.proofBinding, func(ctx context.Context) error {
 						deadline, _ = ctx.Deadline()
 						if refuseFull {
 							return refused
 						}
+						afterRound = checkAfterRound
 						return nil
 					}, loss == "process_ended" || loss == "after_commit")
 					pair := f.pair
-					var afterRound func()
 					f.pair = updatePairTestAdapter{pair, func(ctx context.Context, root string) error {
 						if afterRound != nil {
 							step := afterRound
@@ -1165,8 +1343,7 @@ func TestUpdateSwitchWithLiveGate(t *testing.T) {
 					err := f.run(t, func(s UpdateSession, private *updateSession) {
 						before := f.ready(t, s, false)
 						if moment.step == probe.BeforeCommit {
-							full, final := gate.Checks(probe.BeforeIntent)
-							intent := f.applyChecks(s, false, before, full, final)
+							intent := f.applyProof(s, false, before, gate.SwitchProof(probe.BeforeIntent))
 							requireSwitchOutcome(t, intent, UpdateSwitchReplaced)
 							if next := gate.Resolve(probe.BeforeIntent, switchGatePublication(intent.Outcome)); next != probe.SwitchCommit {
 								t.Fatalf("intent next step = %v, want commit", next)
@@ -1175,7 +1352,14 @@ func TestUpdateSwitchWithLiveGate(t *testing.T) {
 						}
 						old := switchNamedBytes(t, f.journal)
 						refuseFull = loss == "full_refusal"
-						full, final := gate.Checks(moment.step)
+						switch loss {
+						case "process_ended":
+							checkAfterRound = kill
+						case "line_closed":
+							checkAfterRound = func() { managedTestOK(t, programs[1].Close()) }
+						case "round_expired":
+							checkAfterRound = func() { time.Sleep(time.Until(deadline)) }
+						}
 						if loss == "after_commit" {
 							private.switchProbe.at = func(point managedPublicationPoint) error {
 								if point == managedRenamed {
@@ -1184,20 +1368,7 @@ func TestUpdateSwitchWithLiveGate(t *testing.T) {
 								return nil
 							}
 						}
-						result := f.applyChecks(s, moment.step == probe.BeforeCommit, before, func() error {
-							if err := full(); err != nil {
-								return err
-							}
-							switch loss {
-							case "process_ended":
-								afterRound = kill
-							case "line_closed":
-								afterRound = func() { managedTestOK(t, programs[1].Close()) }
-							case "round_expired":
-								afterRound = func() { time.Sleep(time.Until(deadline)) }
-							}
-							return nil
-						}, final)
+						result := f.applyProof(s, moment.step == probe.BeforeCommit, before, gate.SwitchProof(moment.step))
 						next := gate.Resolve(moment.step, switchGatePublication(result.Outcome))
 						if loss == "after_commit" {
 							requireSwitchOutcome(t, result, UpdateSwitchReplaced)
@@ -1232,7 +1403,7 @@ func switchGatePublication(outcome UpdateSwitchOutcome) probe.SwitchPublication 
 	}
 }
 
-func switchPublisherGate(t *testing.T, checkProcesses func(context.Context) error, child bool) (*probe.SwitchGate, [2]*probe.ProgramLink, func()) {
+func switchPublisherGate(t *testing.T, binding update.Binding, checkProcesses func(context.Context) error, child bool) (*probe.SwitchGate, [2]*probe.ProgramLink, func()) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
@@ -1241,8 +1412,8 @@ func switchPublisherGate(t *testing.T, checkProcesses func(context.Context) erro
 	role := probe.LiveRole{Image: "program", Instance: "instance", Attempt: "attempt_abcdefghijklmnop",
 		Peer: probe.Peer{Network: peer.Network, Address: probe.AddressFingerprint(peer.Address)}}
 	plan := probe.LivePlan{
-		Installation: "installation", Operation: "update-1", Generation: 2,
-		Candidate: probe.Candidate{Identity: "candidate", Database: "private_db", Role: "proof_reader",
+		Installation: binding.Installation, Operation: binding.Operation, Generation: binding.Generation,
+		Candidate: probe.Candidate{Identity: binding.CandidateData, Database: "private_db", Role: "proof_reader",
 			DefaultAccount: "99d3d288-9be3-4d78-88ef-e8160d3aaf59", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
 		Core: 18, Sync: 9, PostmasterStart: 1730000000000000,
 		Server: role, Worker: role, DeliveryDeadline: now.Add(3 * time.Second), HoldDeadline: now.Add(9 * time.Second),
@@ -1305,7 +1476,7 @@ func switchPublisherGate(t *testing.T, checkProcesses func(context.Context) erro
 		t.Cleanup(func() { _ = handle.Close() })
 		handles[i] = handle
 	}
-	gate, err := probe.NewSwitchGate(ctx, judge, lines[0], lines[1], handles, checkProcesses, func(context.Context) error { return nil })
+	gate, err := probe.NewSwitchGate(ctx, judge, binding, lines[0], lines[1], handles, checkProcesses, func(context.Context) error { return nil })
 	managedTestOK(t, err)
 	t.Cleanup(func() { gate.Abandon() })
 	return gate, programs, kill

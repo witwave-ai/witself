@@ -567,6 +567,27 @@ func requireUpdateHostSettlementRefusal(t *testing.T, evidence UpdatePublication
 	}
 }
 
+func TestUpdateSwitchOrdinaryHostStart(t *testing.T) {
+	f := newUpdateSwitchFixture(t)
+	host := hostStartFixtureFor(f.root, f.target).host
+	managedTestOK(t, f.run(t, func(s UpdateSession, _ *updateSession) {
+		before := f.ready(t, s, true)
+		if _, err := ObserveHostStart(t.Context(), f.root, f.target.Name, host); err != ReasonHandoffTransition {
+			t.Fatalf("ordinary host admitted the target before commit: %v", err)
+		}
+		committed := f.apply(s, true, before, nil)
+		requireSwitchOutcome(t, committed, UpdateSwitchReplaced)
+		got, err := ObserveHostStart(t.Context(), f.root, f.target.Name, host)
+		if err != nil {
+			t.Fatalf("ordinary host refused the proved committed target: %v", err)
+		}
+		if got.Generation.Name != f.target.Name || got.InstallationID != f.marker.ID() ||
+			got.Revision != committed.After.Journal.Generations[f.target.Name].Revision || got.Predecessor != f.source {
+			t.Fatal("ordinary host did not observe the committed generation and predecessor")
+		}
+	}))
+}
+
 func TestUpdateHostSettleAuthorship(t *testing.T) {
 	root, _, _, _ := updateReadFixture(t)
 	host, pair := updateHostFixture(t, root)

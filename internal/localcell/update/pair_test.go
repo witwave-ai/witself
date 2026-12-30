@@ -493,6 +493,7 @@ func TestPairImports(t *testing.T) {
 		"projection.go":   nil,
 		"result.go":       nil,
 		"sql_evidence.go": {"bytes", "encoding/json", "errors", "path", "strconv", "strings", "unicode/utf8"},
+		"switch_proof.go": nil,
 		"migration.go":    {"encoding/json", "slices"},
 	}
 	files, err := os.ReadDir(".")
