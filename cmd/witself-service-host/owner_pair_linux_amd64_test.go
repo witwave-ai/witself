@@ -11,7 +11,7 @@ import (
 )
 
 func TestOwnerPairFinish(t *testing.T) {
-	// launch passes errors from hostentry.Open to finish before admission.
+	// launch passes errors from hostentry.OpenRunning to finish before admission.
 	for _, row := range []struct {
 		name   string
 		err    error

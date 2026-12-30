@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell"
@@ -22,6 +23,54 @@ func TestLocalServiceAdapter(t *testing.T) {
 	if reflect.ValueOf(a.start).Pointer() != reflect.ValueOf(install.Start).Pointer() ||
 		reflect.ValueOf(a.register).Pointer() != reflect.ValueOf(install.Register).Pointer() {
 		t.Fatal("local service adapter must bind start to Start and register to Register")
+	}
+}
+
+func TestLocalPostgresEnvironment(t *testing.T) {
+	const fixture = "WITSELF_TEST_CLI_POSTGRES_ENVIRONMENT"
+	if mode := os.Getenv(fixture); mode != "" {
+		_, service := os.LookupEnv("PGSERVICE")
+		_, file := os.LookupEnv("PGSERVICEFILE")
+		if service != (mode == "polluted") || file != service {
+			t.Fatal("wrong starting PostgreSQL environment")
+		}
+		_, _, code := capturePlanCLI(t, func() int { return run([]string{"version"}) })
+		_, serviceAfterVersion := os.LookupEnv("PGSERVICE")
+		_, fileAfterVersion := os.LookupEnv("PGSERVICEFILE")
+		if code != 0 || serviceAfterVersion != service || fileAfterVersion != file {
+			t.Fatal("the version command changed the PostgreSQL environment")
+		}
+		stdout, stderr, code := capturePlanCLI(t, func() int { return run([]string{"local", "start", "--help"}) })
+		if code != 0 || stdout != "" || !strings.HasPrefix(stderr, "usage: witself local start ") {
+			t.Fatal("local start help returned an unexpected result")
+		}
+		for _, name := range []string{"PGSERVICE", "PGSERVICEFILE"} {
+			if _, present := os.LookupEnv(name); present {
+				t.Fatalf("local command retained %s", name)
+			}
+		}
+		return
+	}
+	liSetup(t)
+	executable, err := os.Executable()
+	liMust(t, err)
+	for _, mode := range []string{"clean", "polluted"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestLocalPostgresEnvironment$")
+			cmd.Env = []string{fixture + "=" + mode}
+			for _, entry := range os.Environ() {
+				name, _, _ := strings.Cut(entry, "=")
+				if !strings.HasPrefix(strings.ToUpper(name), "PG") {
+					cmd.Env = append(cmd.Env, entry)
+				}
+			}
+			if mode == "polluted" {
+				cmd.Env = append(cmd.Env, "PGSERVICE=missing-cell-service", "PGSERVICEFILE="+filepath.Join(t.TempDir(), "missing.conf"))
+			}
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("CLI subprocess failed: %v\n%s", err, output)
+			}
+		})
 	}
 }
 
@@ -104,11 +153,14 @@ func TestLocalServiceUsage(t *testing.T) {
 	}
 }
 
-const (
-	wantServiceRepairHint    = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
-	wantEarlierInstallHint   = " If this cell was installed by an earlier build and has never been started, and the same refusal comes again after the repair, remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
-	wantPreCutServiceMessage = "An earlier build prepared the service of this installation, and this build cannot start it. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
-)
+const wantServiceRepairHint = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
+
+func assertLocalNoEarlierBuild(t *testing.T, verb, row, output string) {
+	t.Helper()
+	if strings.Contains(strings.ToLower(output), "earlier build") {
+		t.Fatalf("%s %s speaks of an earlier build", verb, row)
+	}
+}
 
 func TestLocalServiceReceipts(t *testing.T) {
 	f := liSetup(t)
@@ -131,6 +183,7 @@ func TestLocalServiceReceipts(t *testing.T) {
 				a.register = call
 			}
 			stdout, stderr, code := capturePlanCLI(t, func() int { return localServiceCommand(verb, []string{"--root", f.root}, a, &out) })
+			assertLocalNoEarlierBuild(t, verb, reason, out.String())
 			want := `{"operation":"` + verb + `","outcome":"` + outcome + `"`
 			exit := 1
 			if reason != "" {
@@ -169,7 +222,7 @@ func TestLocalServiceReceipts(t *testing.T) {
 				}
 				failure := fmt.Errorf("%s: %w", liOperator, install.ServiceReason(reason))
 				for _, kind := range []install.ServiceDescriptorKind{
-					install.ServiceDescriptorUnknown, install.ServiceDescriptorNone, install.ServiceDescriptorCut, install.ServiceDescriptorPreCut,
+					install.ServiceDescriptorUnknown, install.ServiceDescriptorNone, install.ServiceDescriptorCut,
 				} {
 					for _, faulted := range []bool{false, true} {
 						for _, directory := range []bool{false, true} {
@@ -185,14 +238,9 @@ func TestLocalServiceReceipts(t *testing.T) {
 							case faulted && (reason == "state_refused" || reason == "registered_unhealthy"):
 								want += " The service has a fault. When no service host is running, clear it with witself local repair and the same --root. If a host is still running, that command explains how to end it. Then run this command again."
 							case faulted:
-							case reason == "service_conflict" && kind == install.ServiceDescriptorPreCut:
-								want = wantPreCutServiceMessage
 							case reason == "exec_failed" || reason == "registered_unhealthy" ||
 								reason == "service_conflict" && (kind == install.ServiceDescriptorNone || kind == install.ServiceDescriptorCut):
 								want += wantServiceRepairHint
-								if kind == install.ServiceDescriptorNone {
-									want += wantEarlierInstallHint
-								}
 							}
 							check(with, failure, outcome, reason, want)
 						}
@@ -216,10 +264,22 @@ func TestLocalServiceReceipts(t *testing.T) {
 	}
 }
 
+func TestLocalRepairBuildAdvice(t *testing.T) {
+	for _, reason := range localRepairReasons() {
+		for _, cause := range []install.RepairEntryCause{
+			install.RepairCauseNone, install.RepairCauseBusy, install.RepairCauseMaintenance, install.RepairCauseNothing,
+			install.RepairCauseBlocked, install.RepairCauseReinstall, install.RepairCauseUnreadable, install.RepairCauseIncomplete,
+		} {
+			got := localRepairReceiptFor(install.RepairResult{Reason: reason, Entry: install.RepairEntry{Cause: cause}})
+			assertLocalNoEarlierBuild(t, "repair", string(reason)+"/"+string(cause), got.Message)
+		}
+	}
+}
+
 func TestLocalServiceDescriptorKindJSON(t *testing.T) {
 	want, err := json.Marshal(install.ServiceResult{InstallationID: liID})
 	liMust(t, err)
-	for _, kind := range []install.ServiceDescriptorKind{install.ServiceDescriptorNone, install.ServiceDescriptorPreCut, install.ServiceDescriptorCut} {
+	for _, kind := range []install.ServiceDescriptorKind{install.ServiceDescriptorNone, install.ServiceDescriptorCut} {
 		got, err := json.Marshal(install.ServiceResult{InstallationID: liID, DescriptorKind: kind})
 		liMust(t, err)
 		if !bytes.Equal(got, want) {

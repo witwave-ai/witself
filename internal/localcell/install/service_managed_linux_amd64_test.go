@@ -1,7 +1,6 @@
 package install
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -10,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -398,12 +396,6 @@ func (s *managedService) ownsUnit(info os.FileInfo) bool {
 		Payload: localcell.ServicePayload{Generation: s.id + "-1", Host: filepath.Join(s.root, repairEntryName)},
 	}
 	want, err := localcell.RenderSystemdUserUnit(d)
-	if err == nil && bytes.Equal(raw, want) {
-		return true
-	}
-	// The predecessor itself can also register its generation member.
-	d.Payload = localcell.ServicePayload{Generation: s.activation.Generation, Host: s.activation.Host, Args: s.activation.Args}
-	want, err = localcell.RenderSystemdUserUnit(d)
 	return err == nil && bytes.Equal(raw, want)
 }
 
@@ -863,67 +855,33 @@ func managedUnchanged(t *testing.T, prior []managedFile, action string) {
 	}
 }
 
-func (s *managedService) registrationFiles(preCut bool) []managedFile {
+func (s *managedService) registrationFiles() []managedFile {
 	t := s.t
 	t.Helper()
-	paths := []string{filepath.Join(s.root, removeDescriptor), filepath.Join(s.root, repairEntryName), s.unit, s.link}
-	if preCut {
-		paths = append(paths, filepath.Join(s.root, "manifest.json"), filepath.Join(s.root, registrationRecord))
-	} else {
-		paths = append(paths, filepath.Join(s.root, repairBinding))
-	}
+	paths := []string{filepath.Join(s.root, removeDescriptor), filepath.Join(s.root, repairEntryName), s.unit, s.link, filepath.Join(s.root, repairBinding)}
 	files := managedSnapshot(t, paths)
 	for _, file := range files {
 		if file.info == nil {
 			t.Fatalf("registration fixture is missing %s", filepath.Base(file.path))
 		}
 	}
-	if preCut {
-		binding := filepath.Join(s.root, repairBinding)
-		managedAbsent(t, binding)
-		files = append(files, managedFile{path: binding})
-	}
 	return files
-}
-
-func TestManagedPreCutRegistrationSnapshot(t *testing.T) {
-	r, _ := serviceFixture(t)
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	removeStage(t, r.Root)
-	removeLogin(t, r.Root)
-	c := serviceDefaults()
-	ctx := t.Context()
-	removeMust(t, c.prepare(ctx, r.Root, r.InstallationID))
-	servicePreCut(t, r.Root)
-	repairEntryGone(t, r.Root, repairBinding)
-	d := serviceDescriptor(t, r.Root)
-	d.DesiredState, d.Revision = "running", 2
-	removeJSON(t, r.Root, removeDescriptor, d)
-	manager := testServiceManager{}
-	paths := plannedPaths(manager, d)
-	removeWrite(t, r.Root, registrationRecord, []byte(paths.encode()))
-	rendered, err := localcell.RenderSystemdUserUnit(d)
-	removeMust(t, err)
-	removeMust(t, os.MkdirAll(filepath.Dir(paths.link), 0700))
-	fixtureWrite(t, paths.unit, rendered)
-	removeMust(t, os.Symlink(paths.unit, paths.link))
-	s := &managedService{t: t, root: r.Root, unit: paths.unit, link: paths.link}
-	c.manager = func() localcell.ServiceAdapter { return manager }
-	c.status = func(context.Context, string) (StatusResult, error) {
-		return StatusResult{InstallationID: r.InstallationID, Ready: true, State: "running", Endpoint: "ready"}, nil
-	}
-	snapshot := s.registrationFiles(true)
-	got, err := c.run(ctx, r.Root, true)
-	if err != ServiceConflict || got.DescriptorKind != ServiceDescriptorPreCut || got.MayHaveChanged {
-		t.Fatal("pre-cut registration did not refuse without changes")
-	}
-	managedUnchanged(t, snapshot, "pre-cut registration refusal")
 }
 
 func (s *managedService) exercise() {
 	t := s.t
 	ctx := t.Context()
 	first := s.foreground()
+	environ := fixtureBytes(t, filepath.Join("/proc", strconv.Itoa(first.Process.Pid), "environ"))
+	var installationIDs []string
+	for entry := range strings.SplitSeq(string(environ), "\x00") {
+		if value, ok := strings.CutPrefix(entry, localcell.ServiceInstallationEnvironment+"="); ok {
+			installationIDs = append(installationIDs, value)
+		}
+	}
+	if !slices.Equal(installationIDs, []string{s.id}) {
+		t.Fatal("foreground host did not receive its installation ID exactly once")
+	}
 	s.use("", "first-service")
 	busy := s.local(1, "register")
 	if busy.Outcome != "refused" || busy.Reason != "busy" {
@@ -980,7 +938,7 @@ func (s *managedService) exercise() {
 	}
 	s.command(0, "account", "route", "set", "--local-endpoint", r.Endpoint, "test")
 	s.use("second-service", "registered-service")
-	registration := s.registrationFiles(false)
+	registration := s.registrationFiles()
 	again := s.local(0, "register")
 	if again.Message != "The unit was already registered and healthy."+warning || again.Endpoint != r.Endpoint || !again.Ready || again.State != "running" {
 		t.Fatal("repeat registration not confirmed")
@@ -1297,8 +1255,8 @@ func TestManagedService(t *testing.T) {
 				if name == "lost-entry-new" {
 					want = "service_conflict"
 					managedAbsent(t, s.unit, s.link)
-					if !strings.HasSuffix(refusal.Message, managedRepairHint+managedEarlierInstallHint) {
-						t.Fatal("first registration did not give both repair and earlier-build guidance")
+					if !strings.HasSuffix(refusal.Message, managedRepairHint) {
+						t.Fatal("first registration did not end with repair guidance")
 					}
 				} else if unitPID(t.Context(), s.id) != unitFailed || !strings.HasSuffix(refusal.Message, managedRepairHint) {
 					t.Fatal("missing entry did not leave a failed unit and repair guidance")
@@ -1321,10 +1279,7 @@ func (s *managedService) recoverRegistration() {
 	s.waitHealthy("authenticated health of the recovered generation")
 }
 
-const (
-	managedRepairHint         = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
-	managedEarlierInstallHint = " If this cell was installed by an earlier build and has never been started, and the same refusal comes again after the repair, remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
-)
+const managedRepairHint = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
 
 func (s *managedService) checkNativeEntryStart() {
 	t := s.t
@@ -1471,81 +1426,4 @@ func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentS
 		}
 	})
 	s.recoverRegistration()
-}
-
-func TestManagedPreCutHosts(t *testing.T) {
-	pg := managedPreflight(t)
-	oldCLI, oldHost := os.Getenv("WITSELF_ENROLL1_PREDECESSOR_CLI"), os.Getenv("WITSELF_ENROLL1_PREDECESSOR_HOST")
-	if !filepath.IsAbs(oldCLI) || !filepath.IsAbs(oldHost) {
-		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN TestManagedPreCutHosts: predecessor binaries are required")
-		t.Skip("predecessor binaries are required")
-	}
-	config, err := os.UserConfigDir()
-	removeMust(t, err)
-	cli := buildServiceBinary(t, "witself")
-	req, set := fixture(t, pg)
-	for i := range set.Platforms[0].Components {
-		component := &set.Platforms[0].Components[i]
-		if component.Role != "service_host" {
-			continue
-		}
-		path := filepath.Join(req.SetDir, "service_host.zip")
-		archive, err := os.Create(path)
-		removeMust(t, err)
-		writer := zip.NewWriter(archive)
-		header := zip.FileHeader{Name: "service_host/witself-service-host", Method: zip.Store}
-		header.SetMode(0755)
-		member, err := writer.CreateHeader(&header)
-		removeMust(t, err)
-		_, err = member.Write(fixtureBytes(t, oldHost))
-		removeMust(t, err)
-		removeMust(t, writer.Close())
-		removeMust(t, archive.Close())
-		component.Archive, component.Inventory, err = trust.InspectArchive(t.Context(), path, "zip")
-		removeMust(t, err)
-	}
-	writeSet(t, req.SetDir, set)
-	for _, name := range []string{"first_start", "first_register", "older_cli"} {
-		t.Run(name, func(t *testing.T) {
-			s, _, _ := managedInstallation(t, req, cli, "", config)
-			switch name {
-			case "first_start":
-				requireNativeForegroundRefusal(t, cli, s.root, "installation_invalid")
-			case "first_register":
-				got := s.local(1, "register")
-				if got.Reason != "registered_unhealthy" || !strings.HasSuffix(got.Message, managedRepairHint+managedEarlierInstallHint) {
-					t.Fatal("first register without a descriptor lost the earlier-build guidance")
-				}
-				got = s.local(1, "register")
-				if got.Reason != "registered_unhealthy" || !strings.HasSuffix(got.Message, managedRepairHint) {
-					t.Fatal("second register did not give only the repair hint")
-				}
-			case "older_cli":
-				home := os.Getenv("WITSELF_HOME")
-				cell, login := removeSnapshot(t, s.root), removeSnapshot(t, home)
-				for _, args := range [][]string{{"status"}, {"register"}, {"start"}, {"repair"}, {"remove", "--installation-id", s.id, "--account", "test"}} {
-					reason := "unreadable"
-					if args[0] == "repair" {
-						reason = "state_unreadable"
-					}
-					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-					raw, err := exec.CommandContext(ctx, oldCLI, append([]string{"local", args[0], "--root", s.root}, args[1:]...)...).Output()
-					cancel()
-					var failure *exec.ExitError
-					var got managedReceipt
-					if !errors.As(err, &failure) || failure.ExitCode() != 1 || json.Unmarshal(raw, &got) != nil || got.Operation != args[0] || got.Outcome != "refused" || got.Reason != reason {
-						t.Fatalf("a witself of an earlier format did not refuse %s", args[0])
-					}
-					if !maps.Equal(cell, removeSnapshot(t, s.root)) || !maps.Equal(login, removeSnapshot(t, home)) {
-						t.Fatalf("a witself of an earlier format changed the cell or the login at %s", args[0])
-					}
-					managedAbsent(t, s.unit, s.link)
-				}
-			}
-			if s.local(0, "repair").Reason != "none" {
-				t.Fatal("repair did not leave the earlier host unchanged")
-			}
-			s.remove()
-		})
-	}
 }

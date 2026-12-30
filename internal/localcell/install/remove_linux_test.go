@@ -1428,16 +1428,19 @@ func TestRemoveIgnoresBinding(t *testing.T) {
 }
 
 func TestRemoveEnrolledService(t *testing.T) {
-	for _, mode := range []string{"binding_only", "cut_descriptor"} {
+	for _, mode := range []string{"binding_only", "cut_descriptor", "changed_host"} {
 		t.Run(mode, func(t *testing.T) {
 			r, _ := removeFixture(t)
 			payload := removeStage(t, r.Root)
-			if mode == "cut_descriptor" {
+			if mode != "binding_only" {
 				removeServiceRecord(t, r.Root, "systemd-user")
 				cell, err := localcell.New(localcell.Config{Root: r.Root})
 				removeMust(t, err)
 				descriptor, err := cell.ServiceDescriptor()
 				removeMust(t, err)
+				if mode == "changed_host" {
+					descriptor.DesiredState = "stopped"
+				}
 				removeDescribe(t, descriptor, removeEntryPayload(r.Root))
 			}
 			j, err := trust.InspectHandoff(t.Context(), r.Root)
@@ -1449,6 +1452,21 @@ func TestRemoveEnrolledService(t *testing.T) {
 				t.Fatal("fixture binding did not encode")
 			}
 			removeBinding(t, r.Root, record)
+			if mode == "changed_host" {
+				removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
+				info, err := os.Stat(payload.Host)
+				removeMust(t, err)
+				removeMust(t, os.Chmod(payload.Host, 0700))
+				removeMust(t, os.WriteFile(payload.Host, []byte("changed"), 0700))
+				removeMust(t, os.Chmod(payload.Host, info.Mode().Perm()))
+				if err := trust.VerifyPayloadIdentity(payload, *j.Generations[payload.Generation].Receipt); err != trust.ReasonPayloadIdentity {
+					t.Fatalf("changed host still verified or gave another reason: %v", err)
+				}
+				status, err := Status(t.Context(), r.Root)
+				if err != nil || status.State != "stopped" {
+					t.Fatalf("changed host fixture is not stopped: state %q, error %v", status.State, err)
+				}
+			}
 			removeGone(t, r, "account")
 		})
 	}

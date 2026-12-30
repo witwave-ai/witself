@@ -765,7 +765,7 @@ func TestRepairEntry(t *testing.T) {
 	})
 	t.Run("V6", func(t *testing.T) {
 		root, _ := repairEntryCell(t)
-		servicePreCut(t, root)
+		serviceUseGenerationMember(t, root)
 		removeWrite(t, root, repairBinding, []byte("{"))
 		repairEntryRun(t.Context(), t, root, healthy(RepairNone, right))
 	})

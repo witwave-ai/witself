@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -89,7 +90,7 @@ func waitForStopped(t *testing.T, fixture stagedHost, child *stagedProcess) {
 	if err != nil {
 		t.Fatal("could not construct control client")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), hostProcessLimit)
+	ctx, cancel := context.WithTimeout(t.Context(), hostHangLimit)
 	defer cancel()
 	for {
 		if status, err := cell.Control(ctx, "observe"); err == nil && status.State == "stopped" {
@@ -122,7 +123,7 @@ func startHostWithoutReader(t *testing.T, fixture stagedHost) *stagedProcess {
 	cmd := exec.CommandContext(t.Context(), fixture.host)
 	cmd.Dir = t.TempDir()
 	cmd.Env = hostEnvironment(t, "local")
-	cmd.WaitDelay = hostProcessLimit
+	cmd.WaitDelay = hostHangLimit
 	child := &stagedProcess{command: cmd, done: make(chan struct{})}
 	cmd.Stdout = &child.stdout
 	reader, err := cmd.StderrPipe()
@@ -132,14 +133,14 @@ func startHostWithoutReader(t *testing.T, fixture stagedHost) *stagedProcess {
 	if cmd.Start() != nil {
 		t.Fatal("could not start the host with a closed stderr reader")
 	}
-	child.timer = time.NewTimer(hostProcessLimit)
 	go func() {
 		child.err = cmd.Wait()
 		close(child.done)
 	}()
 	t.Cleanup(func() {
-		child.timer.Stop()
-		<-child.done
+		if !child.waitForExit() {
+			t.Fatal("could not reap the service host with a closed stderr reader")
+		}
 		assertNoStagedProcesses(t, []string{fixture.root})
 	})
 	return child
@@ -192,7 +193,7 @@ func TestHostSignals(t *testing.T) {
 	}
 	t.Run("repeated", func(t *testing.T) {
 		child := observeStopped(t, fixture, fixture.host)
-		ctx, cancel := context.WithTimeout(t.Context(), hostProcessLimit)
+		ctx, cancel := context.WithTimeout(t.Context(), hostHangLimit)
 		defer cancel()
 		var owner *lockfile.Guard
 		for {
@@ -274,7 +275,7 @@ func TestHostRefusals(t *testing.T) {
 		stderr string
 	}{
 		{"copy", 6, startRefused + "location_invalid\n"},
-		{"staged", 6, startRefused + "handoff_transition_invalid\n"},
+		{"staged", 6, startRefused + "payload_identity_changed\n"},
 		{"member", 6, startRefused + "entry_digest_mismatch\n"},
 		{"absent", 6, startRefused + "lock_absent\n"},
 		{"busy", 7, hostBusy},
@@ -285,16 +286,29 @@ func TestHostRefusals(t *testing.T) {
 		{"binding-revision", 6, startRefused + "service_mismatch\n"},
 		{"binding-damaged", 6, startRefused + "service_mismatch\n"},
 		{"binding-foreign", 6, startRefused + "service_mismatch\n"},
-		{"precut", 6, startRefused + "service_mismatch\n"},
+		{"member-descriptor", 6, startRefused + "service_mismatch\n"},
 		{"host", 6, startRefused + "service_mismatch\n"},
 		{"argument", 6, startRefused + "service_mismatch\n"},
 		{"invalid", 6, startRefused + "service_invalid\n"},
+		{"unsafe", 6, startRefused + "lock_invalid\n"},
+		{"structure", 6, startRefused + "installation_invalid\n"},
+		{"staged-unreadable", 6, startRefused + "payload_identity_changed\n"},
+		{"unreadable", 6, startRefused + "state_invalid\n"},
+		{"longer", 6, startRefused + "payload_identity_changed\n"},
+		{"renumbered", 6, startRefused + "service_unprepared\n"},
+		{"predecessor", 6, startRefused + "handoff_transition_invalid\n"},
+		{"pending", 6, startRefused + "handoff_transition_invalid\n"},
+		{"faulted", 6, startRefused + "service_unprepared\n"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			fixture, alternate := stageHost(t, binary, row.name == "staged")
+			withAlternate := row.name == "staged" || row.name == "staged-unreadable" ||
+				row.name == "predecessor" || row.name == "pending" || row.name == "faulted"
+			fixture, alternate := stageHost(t, binary, withAlternate)
 			host := fixture.host
 			descriptor := filepath.Join(fixture.root, "service", "descriptor.json")
 			binding := filepath.Join(fixture.root, "service", servicebinding.FileName)
+			alternateDir := filepath.Dir(filepath.Dir(filepath.Dir(alternate)))
+			alternateHost := filepath.Join(alternateDir, "service_host", "service_host", "witself-service-host")
 			switch row.name {
 			case "copy":
 				host = filepath.Join(fixture.root, "witself-service-host")
@@ -303,8 +317,7 @@ func TestHostRefusals(t *testing.T) {
 					t.Fatal("could not copy staged host")
 				}
 			case "staged":
-				dir := filepath.Dir(filepath.Dir(filepath.Dir(alternate)))
-				host = filepath.Join(dir, "service_host", "service_host", "witself-service-host")
+				host = alternateHost
 			case "member":
 				data, err := os.ReadFile(fixture.server)
 				if err != nil || len(data) == 0 {
@@ -352,8 +365,78 @@ func TestHostRefusals(t *testing.T) {
 				if os.Remove(binding) != nil || os.Symlink("missing", binding) != nil {
 					t.Fatal("could not replace the binding with a link")
 				}
+			case "unsafe":
+				if os.Chmod(filepath.Join(fixture.root, ".service-host.lock"), 0644) != nil {
+					t.Fatal("P2 could not make the host lock unsafe")
+				}
+			case "structure":
+				if os.Remove(filepath.Join(fixture.root, "trust", "trust-state.json")) != nil {
+					t.Fatal("P3 could not remove the trust state")
+				}
+			case "staged-unreadable", "unreadable":
+				if row.name == "staged-unreadable" {
+					host = alternateHost
+				}
+				for _, record := range []string{"channel/receipt.json", "trust/trust-state.json"} {
+					if os.WriteFile(filepath.Join(fixture.root, record), []byte(`{"format_version":99}`), 0600) != nil {
+						t.Fatalf("P4 %s could not replace a private record", row.name)
+					}
+				}
+			case "longer":
+				image, err := os.OpenFile(host, os.O_WRONLY|os.O_APPEND, 0)
+				if err != nil {
+					t.Fatal("P5 could not open the host image to append")
+				}
+				n, writeErr := image.Write([]byte{0})
+				if closeErr := image.Close(); n != 1 || writeErr != nil || closeErr != nil {
+					t.Fatal("P5 could not append one byte to the host image")
+				}
+			case "renumbered":
+				editRefusalJournal(t, fixture, func(_, active map[string]any) {
+					identity := active["receipt"].(map[string]any)["identity"].(map[string]any)
+					for _, field := range []string{"device", "inode"} {
+						number, err := strconv.ParseUint(identity[field].(json.Number).String(), 10, 64)
+						if err != nil {
+							t.Fatal("P6 could not read the stored file number")
+						}
+						identity[field] = number + 1
+					}
+				})
+				if os.Remove(descriptor) != nil {
+					t.Fatal("P6 could not remove the descriptor")
+				}
+			case "predecessor":
+				clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+				if _, _, err := trust.Activate(t.Context(), fixture.root, filepath.Base(alternateDir), clock); err != nil {
+					t.Fatal("P7 could not activate the second generation")
+				}
+			case "pending", "faulted":
+				editRefusalJournal(t, fixture, func(journal, active map[string]any) {
+					next := journal["generations"].(map[string]any)[filepath.Base(alternateDir)].(map[string]any)
+					next["state"] = "activating"
+					next["predecessor"] = map[string]any{
+						"generation": fixture.generation, "activation_revision": active["activation_revision"],
+					}
+					if row.name == "faulted" {
+						next["state"] = "faulted"
+						next["update_binding"] = strings.Repeat("d", 64)
+						revision, err := strconv.ParseUint(journal["revision"].(json.Number).String(), 10, 64)
+						if err != nil {
+							t.Fatal("P9 could not read journal revision")
+						}
+						journal["revision"] = revision + 2
+					}
+				})
+				if row.name == "faulted" && os.Remove(descriptor) != nil {
+					t.Fatal("P9 could not remove the descriptor")
+				}
 			default:
 				changeHostDescriptor(t, fixture, row.name)
+			}
+			if row.name == "predecessor" || row.name == "pending" {
+				if err := os.WriteFile(filepath.Join(fixture.root, "channel", "receipt.json"), []byte(`{"format_version":99}`), 0600); err != nil {
+					t.Fatal("could not damage the channel receipt for early refusal")
+				}
 			}
 			before := fixtureTree(t, fixture.root)
 			assertHostResult(t, runHost(t, host, "local"), row.code, "", row.stderr)
@@ -361,10 +444,31 @@ func TestHostRefusals(t *testing.T) {
 			if _, err := os.Lstat(filepath.Join(fixture.root, "service", "lease.json")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("refused service host published a lease")
 			}
-			if row.name != "busy" && row.name != "absent" {
+			if row.name != "busy" && row.name != "absent" && row.name != "unsafe" {
 				requireHostLockFree(t, fixture.root)
 			}
 		})
+	}
+}
+
+func editRefusalJournal(t *testing.T, fixture stagedHost, edit func(journal, active map[string]any)) {
+	t.Helper()
+	path := filepath.Join(fixture.root, "payload", "handoff.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("%s could not read the fixture journal", t.Name())
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var journal map[string]any
+	if decoder.Decode(&journal) != nil {
+		t.Fatalf("%s could not decode the fixture journal", t.Name())
+	}
+	active := journal["generations"].(map[string]any)[fixture.generation].(map[string]any)
+	edit(journal, active)
+	data, err := json.Marshal(journal)
+	if err != nil || os.WriteFile(path, data, 0600) != nil {
+		t.Fatalf("%s could not write the fixture journal", t.Name())
 	}
 }
 
@@ -392,7 +496,7 @@ func changeHostDescriptor(t *testing.T, fixture stagedHost, field string) {
 		}
 	case "host":
 		d.Payload.Host = fixture.server
-	case "precut":
+	case "member-descriptor":
 		d.Payload.Host, d.Payload.Generation = fixture.host, fixture.generation
 	case "argument":
 		d.Payload.Args = []string{"unexpected"}

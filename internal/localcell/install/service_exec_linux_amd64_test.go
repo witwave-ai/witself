@@ -25,9 +25,14 @@ import (
 func buildServiceBinary(t *testing.T, name string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", path, "./cmd/"+name)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	build := exec.CommandContext(ctx, "go", "build", "-o", path, "./cmd/"+name)
 	build.Dir = "../../.."
 	if build.Run() != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("build %s: %v", name, ctx.Err())
+		}
 		t.Fatal("could not build " + name)
 	}
 	return path
@@ -68,6 +73,18 @@ func serviceLease(t *testing.T, root string, pid int, id string) {
 	}
 }
 
+func wantServiceExecEnvironment(id, home, user string) []string {
+	return []string{"WITSELF_RUNTIME=local", "WITSELF_LOCALCELL_INSTALLATION=" + id, "HOME=" + home, "USER=" + user}
+}
+
+func checkServiceExecEnvironment(t *testing.T, proc, id string) {
+	t.Helper()
+	want := strings.Join(wantServiceExecEnvironment(id, os.Getenv("HOME"), os.Getenv("USER")), "\x00") + "\x00"
+	if string(fixtureBytes(t, filepath.Join(proc, "environ"))) != want {
+		t.Fatal("exec child environment differs from the four launch values")
+	}
+}
+
 func TestServiceExec(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "")
 	if os.Getenv("LC_EXEC_PROBE") == "1" {
@@ -101,7 +118,7 @@ func TestServiceExec(t *testing.T) {
 				called = true
 				return unix.ENOEXEC
 			}
-			if err := s.replace(ctx, "host"); err != tc.want || called {
+			if err := s.replace(ctx, "host", removeID); err != tc.want || called {
 				t.Fatalf("replace returned %v, want %v without exec, called=%t", err, tc.want, called)
 			}
 		})
@@ -199,8 +216,11 @@ func TestServiceExec(t *testing.T) {
 		called := false
 		c.exec = func(path string, argv, environment []string) error {
 			called = true
-			if path != filepath.Join(r.Root, repairEntryName) || !slices.Equal(argv, []string{path}) || !slices.Equal(environment, []string{"WITSELF_RUNTIME=local", "HOME=" + os.Getenv("HOME"), "USER=synthetic"}) {
-				t.Fatal("exec argv or environment mismatch")
+			if path != filepath.Join(r.Root, repairEntryName) || !slices.Equal(argv, []string{path}) {
+				t.Fatal("exec path or argv mismatch")
+			}
+			if !slices.Equal(environment, wantServiceExecEnvironment(r.InstallationID, os.Getenv("HOME"), "synthetic")) {
+				t.Fatal("exec environment mismatch")
 			}
 			serviceGuards(t, r.Root, true, true)
 			serviceGuard(t, r.Root, ".owner.lock", false)
@@ -284,6 +304,7 @@ func TestServiceExec(t *testing.T) {
 		if string(fixtureBytes(t, filepath.Join(proc, "cmdline"))) != entry+"\x00" {
 			t.Fatal("extra exec arguments")
 		}
+		checkServiceExecEnvironment(t, proc, r.InstallationID)
 		fds, err := os.ReadDir(filepath.Join(proc, "fd"))
 		removeMust(t, err)
 		for _, fd := range fds {
@@ -312,7 +333,10 @@ func TestServiceExec(t *testing.T) {
 	}
 	t.Run("probe", func(t *testing.T) { probe(t, true, true) })
 	t.Run("probe_fresh", func(t *testing.T) { probe(t, false, true) })
-	t.Run("probe_clean", func(t *testing.T) { probe(t, false, false) })
+	t.Run("probe_clean", func(t *testing.T) {
+		t.Setenv("WITSELF_LOCALCELL_INSTALLATION", "foreign-installation")
+		probe(t, false, false)
+	})
 	for _, name := range []string{"host", "lease-blocked"} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := serviceFixture(t)
@@ -320,21 +344,38 @@ func TestServiceExec(t *testing.T) {
 			if name == "lease-blocked" {
 				removeMust(t, os.MkdirAll(filepath.Join(r.Root, "service", "lease.json"), 0700))
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, cli, "local", "start", "--root", r.Root)
+			cmd := exec.Command(cli, "local", "start", "--root", r.Root)
+			cmd.WaitDelay = 45 * time.Second
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			removeMust(t, cmd.Start())
 			defer func() {
 				if cmd.ProcessState == nil {
-					_ = cmd.Process.Kill()
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 					_ = cmd.Wait()
 				}
 			}()
+			waitExit := func(phase string) error {
+				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- cmd.Wait() }()
+				select {
+				case err := <-done:
+					if errors.Is(err, exec.ErrWaitDelay) {
+						_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					}
+					return err
+				case <-ctx.Done():
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					<-done
+					t.Fatal("timed out waiting for " + phase)
+					return ctx.Err()
+				}
+			}
 			if name == "lease-blocked" {
-				if cmd.Wait() == nil || cmd.ProcessState.ExitCode() != 8 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "service failed") {
+				if waitExit("lease refusal") == nil || cmd.ProcessState.ExitCode() != 8 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "service failed") {
 					t.Fatal("admitted lease failure must exit 8 without receipt")
 				}
 				serviceGuards(t, r.Root, false, false)
@@ -343,18 +384,23 @@ func TestServiceExec(t *testing.T) {
 			pid := cmd.Process.Pid
 			cell, err := localcell.New(localcell.Config{Root: r.Root, Timeout: time.Second})
 			removeMust(t, err)
-			serviceWait(ctx, t, "idle foreground", func() bool {
-				if socketPeer(ctx, r.Root) != pid {
+			readyCtx, cancelReady := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancelReady()
+			serviceWait(readyCtx, t, "idle foreground", func() bool {
+				if socketPeer(readyCtx, r.Root) != pid {
 					return false
 				}
-				h, err := cell.Control(ctx, "observe")
+				h, err := cell.Control(readyCtx, "observe")
 				return err == nil && !h.WorkInFlight
 			})
+			cancelReady()
 			serviceLease(t, r.Root, pid, removeID)
-			target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+			proc := filepath.Join("/proc", strconv.Itoa(pid))
+			target, err := os.Readlink(filepath.Join(proc, "exe"))
 			if err != nil || target != payload.Host {
 				t.Fatal("foreground executable changed")
 			}
+			checkServiceExecEnvironment(t, proc, r.InstallationID)
 			serviceGuards(t, r.Root, true, false)
 			t.Run("remove", func(t *testing.T) {
 				removeLogin(t, r.Root)
@@ -362,7 +408,7 @@ func TestServiceExec(t *testing.T) {
 				checkBusyReceipt(t, cli, r, runningHostMessage)
 			})
 			removeMust(t, syscall.Kill(-pid, syscall.SIGINT))
-			if cmd.Wait() != nil || stdout.Len() != 0 {
+			if waitExit("foreground shutdown") != nil || stdout.Len() != 0 {
 				t.Fatalf("group INT exit %d or receipt", cmd.ProcessState.ExitCode())
 			}
 			if _, err := os.Lstat(filepath.Join(r.Root, "service/control.sock")); !errors.Is(err, os.ErrNotExist) {

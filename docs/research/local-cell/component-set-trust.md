@@ -772,10 +772,12 @@ reader ignores and nothing sweeps.
 Retirement refuses an activated generation, a generation named by the private
 service descriptor, binding or entry, or a running process with the
 generation host's executable identity. A binding or entry that cannot be read
-or has no valid form also prevents retirement. `witself local repair` writes a
-damaged binding again beside a descriptor of this build. Without a descriptor
-the first start does so. Beside a descriptor of an earlier build the binding
-stays damaged until removal.
+or has no valid form also prevents retirement. Retirement still compares the
+stored device and inode numbers of the host file too. `witself local repair`
+writes a damaged binding again when the `systemd-user` descriptor names the
+installation's entry. Without a descriptor the first start writes the binding.
+For a descriptor that names a generation's host, the damaged binding stays
+until removal.
 B3 native process-reference observation is Linux-only; unsupported hosts refuse retirement; their native process fixture is NOT RUN.
 Linux observes executable device/inode identities through `/proc`. Missing or
 denied process visibility refuses retirement; macOS has no standard-library
@@ -799,7 +801,28 @@ it names the installation's entry and a placeholder generation. `binding.json`
 names the activated generation once its publication has succeeded; until then
 the activation journal decides.
 
-Replacement and symlink refusal at check time are the proven properties.
+A start compares less. It checks the host's path, its generation, its size and
+its SHA-256 against the activation receipt and the signed inventory, and no
+longer the stored device and inode numbers: a restart of the computer or a
+restore can change those. Within one full check both readings of the host file
+must agree in all four values. On Linux a host that starts itself first reads
+the program that it was loaded from, through the kernel's link `/proc/self/exe`.
+If it cannot read that program, a disk error included, it refuses with
+`payload_identity_changed`. Then it reads the journal of `payload`. While an
+activation is pending, or when no generation is activated, every program that
+got this far refuses with `handoff_transition_invalid`. Otherwise only the
+activated generation's own program goes on to the full check, and its size and
+SHA-256 have to agree with that check too. A preceding generation's program
+refuses with `handoff_transition_invalid` when the activated row names it as
+the predecessor at the same revision, its row is superseded or retired, and
+its own receipt records no arguments and matches the program's path, size and
+SHA-256. All other programs at this decision refuse with
+`payload_identity_changed`.
+
+`VerifyPayloadIdentity` proves at check time that it refuses a host file whose
+identity differs from the receipt's, and a symlink.
+A start accepts a replacement with identical bytes at the same path when the
+rest of its startup checks pass.
 Execution-time atomicity is deferred to the LC-S7D supervisor. A check followed
 by a separate pathname-based execution cannot atomically prevent a later
 replacement. Same-user in-place rewriting also

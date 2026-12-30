@@ -7183,10 +7183,18 @@ record its `start` and `register` answer `service_conflict` before they write
 anything, and the repair that writes the entry again says not to start the
 cell if a removal was cut off. If the entry still names an earlier generation
 that is installed, `binding.json` is right and nothing else refuses the start
-first, the command runs that earlier program, which ends with its own words,
-`witself-service-host: start refused: handoff_transition_invalid`, and exit
-code 6. The command has already been replaced. Run the same repair before
-trying again.
+first, the command runs that earlier program, which ends with its own words
+and exit code 6. The generation directly before the activated one says
+`witself-service-host: start refused: handoff_transition_invalid`. An older
+one ends with `payload_identity_changed` instead. The command has already been
+replaced. Run the same repair before trying again.
+
+The activated generation's own program can also say `payload_identity_changed`
+if its file has changed or it cannot read it. Repair leaves the program file
+as it is. Check the disk and the rights on the file, and start again: a read
+error can pass. If the answer stays, the file is damaged. Then only
+`witself local remove` and a new installation help, and the removal deletes
+the database and every checkpoint below `recovery/`.
 
 Use the `witself` that installed the cell, or a newer one. An older one may not
 be able to open the installation. Its `witself local status`, `start`,
@@ -7256,10 +7264,11 @@ one. Repeating registration from a different configuration directory returns
 one runs. A healthy repeat adds the record if it is missing, after checking
 again that the installation and its descriptor are the ones it confirmed.
 
-The unit names its installation in `WITSELF_LOCALCELL_INSTALLATION`. A host
-started with a different installation ID exits with status 6 and
-`localcell: installation identity differs` before it starts anything, so a unit
-left behind never starts a later installation at the same root.
+The unit names its installation in `WITSELF_LOCALCELL_INSTALLATION`. After a
+host reads and verifies its own program, a different installation ID makes
+it exit with status 6 and `localcell: installation identity differs` before
+it starts anything. A unit left behind never starts a later installation at
+the same root.
 
 Removal checks the recorded paths even if the descriptor is missing. If the
 manager reports no unit but either entry remains, removal returns
@@ -7441,7 +7450,7 @@ they are empty or false.
 | `not_stopped` | With `refused`, the command was cancelled before it stopped anything. With `failed`, there are two cases. If the message speaks only of the entry or of `binding.json`, the command was cancelled after it wrote one of them, or may have, and it did not look for a fault. Otherwise the fault is still recorded, unless the message says that it may be: the command was cancelled, or a process named in this cell’s records could not be proven stopped. |
 | `write_failed` | The entry, the record `binding.json` or another record could not be written, or `binding.json` could not be checked after the entry was written; the message says which. After a failed write of the entry or of `binding.json`, and after that failed check, the command did not look for a fault. After a failed write of another record the fault may still be recorded. If the disk is full, free some space before running the command again. Run `witself local status`. |
 | `entry_blocked` | The records had no fault as for `none`, and what stands at the name of the entry, or at `.witself-service-host.next`, is not a link of this user, or what stands at `binding.json` in the folder `service` is not a private file of this user. The command does not replace it. Remove the name that the message gives by hand, and then run the command again. |
-| `reinstall_required` | The records had no fault as for `none`, and the entry cannot be checked: the installation's trust records are older than the installation. Remove the installation with `witself local remove`, and then install again. The removal deletes the database and every checkpoint below `recovery/`. |
+| `reinstall_required` | The records had no fault as for `none`. The installation's record of its versions has a form that this program does not read, or its trust records do not match it, so its entry cannot be checked. Remove the installation with `witself local remove`, and then install again. The removal deletes the database and every checkpoint below `recovery/`. |
 | `unsupported` | This platform has no service host. The receipt has no message. |
 
 **End the service host first.** A faulted host stays alive, and `repair` does not
@@ -7518,7 +7527,7 @@ needs, unless the answer already says it:
 | The cell is under maintenance. | Nothing. This command does not end maintenance. |
 | An installation or a removal of this cell did not finish. | Run `witself local status`. |
 | What stands at the name of the entry, or at `.witself-service-host.next`, is not a link of this user, or what stands at `binding.json` in the folder `service` is not a private file of this user. | Remove the name that the message gives by hand, and then run the command again. |
-| The installation's trust records are older than the installation. | Remove the installation with `witself local remove`, and then install again. The removal deletes the database and every checkpoint below `recovery/`. |
+| The installation's record of its versions has a form that this program does not read, or its trust records do not match it, so its entry cannot be checked. | Remove the installation with `witself local remove`, and then install again. The removal deletes the database and every checkpoint below `recovery/`. |
 | A record or the installation could not be read. | Run `witself local status`. If the message tells you to run the command again, do that first. |
 | The command was cancelled before it checked the entry, or before it wrote `binding.json` again. The message says this beside `none` only. | Run the command again. |
 
@@ -7539,19 +7548,19 @@ same command wrote the entry and the cell has no service record. A later
 repair finds the entry right and does not say it. Run the removal again in
 that case too.
 
-**An outdated installation with a live program.** If the trust record of the
+**Trust records and a live program.** If the trust record of the
 installation's activated generation is lost and a recorded program of the cell
 still runs, the answer for a fault is `binaries_unavailable`:
 `witself local repair` cannot end that program. `witself local start` is
 refused for such a cell. Remove the cell from a login where the systemd user
 manager is reachable. Without that manager the removal answers
 `manager_unavailable` if a unit is recorded and `busy` if none is. Where no
-unit is recorded, ending the process by hand also frees the removal. If the
-trust records are older than the installation, the service record names the
-entry and the cell has lost `binding.json`, repair cannot restore it, and
-removal has no programs to stop a PostgreSQL that still runs without its host,
-even with the user manager. Make sure that the PostgreSQL process is this
-installation's, end it by hand, and then remove the installation.
+unit is recorded, ending the process by hand also frees the removal. If this
+program does not read the installation's record of its versions, or its trust
+records do not match it, the service record names the entry and the cell has
+lost `binding.json`, repair cannot restore it, and removal has no programs to
+stop a PostgreSQL that still runs without its host, even with the user manager. Make sure that the PostgreSQL
+process is this installation's, end it by hand, and then remove the installation.
 
 **After a failure, or `none` after a change.** By then the command may have
 written the entry `witself-service-host` or the record `binding.json`, added

@@ -180,7 +180,7 @@ checkpoint_windows.go
 	import context github.com/witwave-ai/witself/internal/runtimeconfig golang.org/x/sys/windows os path/filepath
 	(*Cell).openCheckpointSource github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresOpen
 commands.go
-	import bytes context crypto/rand encoding/base64 errors fmt io net net/http net/url os os/exec path/filepath regexp runtime strconv strings time
+	import bytes context crypto/rand encoding/base64 errors fmt io net net/http os os/exec path/filepath regexp runtime strconv strings time
 	(*Cell).configurePostgres (*Cell).sweepPostgresPending (*Cell).writePostgresConfig
 	(*Cell).logFile openRegularWriter
 	(*Cell).makePassword writeAtomicBytes
@@ -365,7 +365,7 @@ fixed_cause.go
 installation_identity.go
 	import github.com/witwave-ai/witself/internal/id strings
 installer_principal_credentials.go
-	import context crypto/rand encoding/base64 errors github.com/witwave-ai/witself/internal/store io net/url os reflect runtime strings
+	import context crypto/rand encoding/base64 errors github.com/witwave-ai/witself/internal/store io os reflect runtime strings
 	(*Cell).credentialPassword openPrivateReader privateDir
 	(*Cell).makePrincipalPasswords os.ReadDir privateDir x3 writeAtomicBytes
 	(*Cell).validatePrincipalPasswords os.ReadDir privateDir
@@ -607,7 +607,7 @@ service_foreground.go
 	(*Cell).recordServiceLease (*Cell).publishServiceLease
 	(*heldServiceLease).admit openPrivateReader
 service_health.go
-	import context crypto/rand encoding/base64 encoding/json errors github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io net/http net/url os time
+	import context crypto/rand encoding/base64 encoding/json errors github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io net/http os time
 	(*Cell).serviceAPICredential readJSON writeAtomic
 	serviceAuthenticatedProbe (*net.UnixListener).Close
 service_launchd.go
@@ -722,7 +722,7 @@ stop_windows.go
 	freeConsoleProc (*golang.org/x/sys/windows.LazyDLL).NewProc golang.org/x/sys/windows.NewLazySystemDLL
 	windowsConsoleBreak (*golang.org/x/sys/windows.LazyProc).Call x2
 types.go
-	import context errors github.com/witwave-ai/witself/internal/runtimeconfig net/http os path/filepath sync time
+	import context errors github.com/witwave-ai/witself/internal/runtimeconfig net/http net/url os path/filepath runtime strings sync time
 	CanonicalRoot path/filepath.EvalSymlinks
 update_fence.go
 	import bytes context encoding/json errors io os time

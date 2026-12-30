@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,8 +80,7 @@ func (c *Cell) childEnvironment(ctx context.Context, m *Manifest, component stri
 		if err != nil {
 			return nil, err
 		}
-		dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + localDatabaseName, User: url.UserPassword(m.Role, password), RawQuery: "sslmode=disable"}
-		databaseURL = dsn.String()
+		databaseURL = localDatabaseURL(m.Ports.Postgres, localDatabaseName, m.Role, password, false)
 	}
 	health, metrics := m.Ports.ServerHealth, m.Ports.ServerMetrics
 	if component == "worker" {

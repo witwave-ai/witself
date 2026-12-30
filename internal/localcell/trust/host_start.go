@@ -106,7 +106,9 @@ func observeInstalledHost(ctx context.Context, root, generation, executable stri
 		return zero, ReasonPayloadIdentity
 	}
 	first, err := readIdentity(host)
-	if err != nil || first != receipt.Identity || first.Digest != member.SHA256 || first.Size != int64(member.Size) {
+	// A restart or restore can change the stored device and inode numbers.
+	if err != nil || first.Size != receipt.Identity.Size || first.Digest != receipt.Identity.Digest ||
+		first.Digest != member.SHA256 || first.Size != int64(member.Size) {
 		return zero, ReasonPayloadIdentity
 	}
 
