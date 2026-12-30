@@ -22,10 +22,9 @@ import (
 // private_tree_boundary.go the walk boundary (R2). The trust literal is a stage
 // label its generation seal passes to its own check, never a path.
 // checkpoint.go holds recoveryDir, the one checkpoint spelling (LC-S7D2E1 RD).
-// Removal deletes the directory by name and never reads it. The literal of an
-// update's exit order is the role of a launched PostgreSQL, never a path.
+// Removal deletes the directory by name and never reads it. The update's exit
+// order uses the same role vocabulary as the PostgreSQL permit writer.
 var recoveryBoundaryLiteralSites = map[string]int{
-	"update_exit_linux.go":             1,
 	"trust/removal_unix.go":            1,
 	"checkpoint.go":                    1,
 	"files.go":                         1,
@@ -287,6 +286,7 @@ func TestRecoveryBoundarySourceContract(t *testing.T) {
 		{"trailing_dot_literal", "checkpoint_scan.go", "", "package localcell\n\nimport \"path/filepath\"\n\nfunc checkpointRoot(root string) string { return filepath.Join(root, \"recovery.\") }\n", "literal:checkpoint_scan.go"},
 		{"trust_read_site", "trust/payload.go", `entries, err := os.ReadDir(payloadDir)`, `entries, err := os.ReadDir(filepath.Join(root, "recovery"))`, "literal:trust/payload.go"},
 		{"trust_second_stage_label", "trust/private_generation_seal.go", `recovery.handle, "rollback", false)`, `recovery.handle, "recovery", false)`, "literal:trust/private_generation_seal.go"},
+		{"update_exit_private_role_literal", "update_exit_linux.go", "case updatePGPermitRole(false), updatePGPermitRole(true):", `case "postmaster", "recovery":`, "literal:update_exit_linux.go"},
 		{"testdata_read_site", "testdata/lifecyclefixture/scan.go", "", "package main\n\nimport \"os\"\n\nfunc scan() { _, _ = os.ReadDir(\"cell/recovery\") }\n", "literal:testdata/lifecyclefixture/scan.go"},
 		// Only the boundary helper may end a walk early.
 		{"skipdir_in_other_function", "checkpoint_scan.go", "", "package localcell\n\nimport \"io/fs\"\n\nfunc skipCheckpoint() error { return fs.SkipDir }\n", "skip_outside_boundary:checkpoint_scan.go"},

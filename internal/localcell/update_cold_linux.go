@@ -649,7 +649,7 @@ func (c *Cell) readUpdatePGControl(ctx context.Context, dir string) (pgControlDa
 	controlCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(controlCtx, filepath.Join(bin, "pg_controldata"), "-D", dir)
-	cmd.Env = []string{"LC_ALL=C", "LANG=C"}
+	cmd.Dir, cmd.Env = dir, []string{"LC_ALL=C", "LANG=C"}
 	var output checkpointControlOutput
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if cmd.Run() != nil {

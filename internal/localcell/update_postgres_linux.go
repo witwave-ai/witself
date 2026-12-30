@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -130,8 +131,7 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	if !sameUpdatePGDir(opDir, op) || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
 		return p, ready, errUpdatePGLayout
 	}
-	args := append([]string{s.cell.path(intent.Program)}, updatePGArgs(dir, config, recovering)...)
-	args = append(args, "-c", "cluster_name="+updateSQLMarker(intent.Scope))
+	args := s.updatePGCommand(intent, dir, config)
 	p, err = launchUpdateProcess(startCtx, s, intent, args, []string{"LC_ALL=C", "LANG=C"}, nil, nil)
 	if err != nil {
 		return p, ready, err
@@ -177,6 +177,129 @@ func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoin
 	return nil
 }
 
+func (s updateStore) updatePGCommand(intent updatePermitIntent, dir, config string) []string {
+	args := append([]string{s.cell.path(intent.Program)}, updatePGArgs(dir, config, intent.Role == updatePGPermitRole(true))...)
+	return append(args, "-c", "cluster_name="+updateSQLMarker(intent.Scope))
+}
+
+func updatePGInventoryMatches(inventory checkpointInventory, name string, data []byte) bool {
+	index, found := slices.BinarySearchFunc(inventory.Entries, "pg/"+name, func(e checkpointInventoryEntry, p string) int { return strings.Compare(e.Path, p) })
+	if !found {
+		return data == nil && name == "postgresql.auto.conf"
+	}
+	entry := inventory.Entries[index]
+	return data != nil && entry.Type == "file" && entry.Size != nil && *entry.Size == int64(len(data)) && entry.SHA256 == updateProgressDigest(data)
+}
+
+func (s updateStore) removeUpdatePGSettings(ctx context.Context, scope updatePermitScope, result updatePGStopResult, inventory checkpointInventory) error {
+	return s.withUpdateOperation(ctx, updateTxnKey{scope.Installation, scope.Operation, scope.Generation}, func(op *os.File, prep updatePreparation) error {
+		gone := result.allGone
+		if result.state != updatePGStopClean || gone == nil || gone.scope != scope ||
+			prep.Data != scope.Candidate || inventory.Format != 1 || inventory.CheckpointID != scope.Operation {
+			return errUpdatePGProfile
+		}
+		dir := s.cell.path("journal", "updates", scope.Operation)
+		return removeUpdatePGProfile(ctx, op, inventory, func() bool {
+			return updateProcessHolds(ctx, s) && sameUpdatePGDir(op, dir)
+		}, func(raw []byte) bool {
+			return slices.ContainsFunc(gone.postgres, func(permit updatePermitObservation) bool {
+				args := s.updatePGCommand(permit.Intent, filepath.Join(dir, "copy", "pg"), filepath.Join(dir, updatePGConfigDir))
+				return string(raw) == args[0]+" \""+strings.Join(args[1:], "\" \"")+"\"\n"
+			})
+		})
+	})
+}
+
+func removeUpdatePGProfile(ctx context.Context, op *os.File, inventory checkpointInventory, held func() bool, ownOptions func([]byte) bool) error {
+	pg, err := openUpdatePGDir(int(op.Fd()), "copy/pg")
+	if err != nil {
+		return errUpdatePGProfile
+	}
+	defer func() { _ = pg.Close() }()
+	read := func(dir *os.File, name string) ([]byte, error) {
+		data, _, err := readUpdateStoreFileLimited(ctx, "/proc/self/fd/"+strconv.FormatUint(uint64(dir.Fd()), 10)+"/"+name, drillConfigMax)
+		return data, err
+	}
+	for _, name := range []string{updatePGMain, "postgresql.auto.conf", updatePGHBA, updatePGIdent} {
+		data, err := read(pg, name)
+		if err != nil && !errors.Is(err, os.ErrNotExist) || !updatePGInventoryMatches(inventory, name, data) {
+			return errUpdatePGProfile
+		}
+	}
+	for _, name := range []string{"postmaster.pid", updatePGRecoveryHBA, updatePGConfigDir, updatePGSocketDir, updatePGSocketName, updatePGSocketName + ".lock"} {
+		var st unix.Stat_t
+		if unix.Fstatat(int(pg.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW) != unix.ENOENT {
+			return errUpdatePGProfile
+		}
+	}
+	options, err := read(pg, "postmaster.opts")
+	removeOptions := err == nil && !updatePGInventoryMatches(inventory, "postmaster.opts", options)
+	if err != nil && !errors.Is(err, os.ErrNotExist) || removeOptions && !ownOptions(options) {
+		return errUpdatePGProfile
+	}
+	config, err := openUpdatePGDir(int(op.Fd()), updatePGConfigDir)
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		return errUpdatePGProfile
+	}
+	var names []string
+	if config != nil {
+		defer func(dir *os.File) { _ = dir.Close() }(config)
+		names, err = config.Readdirnames(6)
+		if err != nil && err != io.EOF {
+			return errUpdatePGProfile
+		}
+		bootstrap, _ := updatePGRoleName(updatePGBootstrap)
+		for _, name := range names {
+			switch name {
+			case updatePGSocketDir:
+				if socket, err := openUpdatePGDir(int(config.Fd()), name); err == nil {
+					_, err = socket.Readdirnames(1)
+					_ = socket.Close()
+					if err == io.EOF {
+						continue
+					}
+				}
+			case updatePGMain, updatePGHBA, updatePGIdent, updatePGRecoveryHBA:
+				data, err := read(config, name)
+				if err == nil && (name != updatePGRecoveryHBA || string(data) == updatePGAccessLine(bootstrap)) {
+					continue
+				}
+			}
+			return errUpdatePGProfile
+		}
+	}
+	current := func() bool {
+		return held() && updateCopyNamed(op, "copy/pg", pg, true) &&
+			(config == nil || updateCopyNamed(op, updatePGConfigDir, config, true))
+	}
+	remove := func(dir *os.File, name string) bool {
+		flags := 0
+		if name == updatePGSocketDir || name == updatePGConfigDir {
+			flags = unix.AT_REMOVEDIR
+		}
+		return current() && unix.Unlinkat(int(dir.Fd()), name, flags) == nil
+	}
+	sync := func(dir *os.File) bool { return current() && dir.Sync() == nil }
+	if removeOptions && !remove(pg, "postmaster.opts") || !sync(pg) {
+		return errUpdatePGProfile
+	}
+	if config != nil {
+		for _, name := range names {
+			if !remove(config, name) {
+				return errUpdatePGProfile
+			}
+		}
+		if !sync(config) || !remove(op, updatePGConfigDir) {
+			return errUpdatePGProfile
+		}
+		config = nil
+	}
+	if !sync(op) {
+		return errUpdatePGProfile
+	}
+	return nil
+}
+
 func sameUpdatePGDir(held *os.File, path string) bool {
 	old, oldErr := held.Stat()
 	named, err := openUpdatePGDir(unix.AT_FDCWD, path)
@@ -194,10 +317,10 @@ func openUpdatePGDir(base int, name string) (*os.File, error) {
 		resolve |= unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV
 	}
 	fd, err := unix.Openat2(base, name, &unix.OpenHow{
-		Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: resolve,
+		Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: resolve,
 	})
 	if err != nil {
-		return nil, errUpdatePGLayout
+		return nil, err
 	}
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFDIR|0o700 || st.Uid != uint32(os.Geteuid()) {

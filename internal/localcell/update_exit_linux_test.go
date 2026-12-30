@@ -323,6 +323,16 @@ func permitUpdateExitChild(t *testing.T, s updateStore, intent updatePermitInten
 	return s.cell.path("journal", "updates", intent.Scope.Operation, "permits", intent.Attempt)
 }
 
+func (s updateStore) proveUpdateExitWith(ctx context.Context, scope updatePermitScope, reason updateExitReason,
+	expected []updateExitExpectation, final updateExitFinalCheck, survey *processSurvey,
+	send func(int, unix.Signal, *unix.Siginfo, int) error, bound time.Duration, everything bool) updateExitResult {
+	mode := updateExitRestricted
+	if everything {
+		mode = updateExitFast
+	}
+	return s.proveUpdateExitWithMode(ctx, scope, reason, expected, final, survey, send, bound, mode)
+}
+
 func TestUpdateExitSweep(t *testing.T) {
 	type signalEvent struct {
 		pid int
@@ -553,6 +563,132 @@ func TestUpdateExitSweep(t *testing.T) {
 	})
 }
 
+func TestUpdateExitHardAbortSweep(t *testing.T) {
+	for _, row := range []struct {
+		name, interruption string
+		reason             updateExitReason
+		mode               updateExitMode
+		wantState          updateExitState
+		wantSignals        []unix.Signal
+		wantGone           bool
+	}{
+		{name: "hard_after_fast_wait", reason: updateExitAbort, mode: updateExitHardAbort, wantSignals: []unix.Signal{unix.SIGINT, unix.SIGKILL}, wantGone: true},
+		{name: "fast_abort_has_no_hard_signal", reason: updateExitAbort, mode: updateExitFast, wantState: updateExitStillThere, wantSignals: []unix.Signal{unix.SIGINT}},
+		{name: "hard_abort_only", reason: updateExitCommit, mode: updateExitHardAbort},
+		{name: "fast_refused", interruption: "send_error", reason: updateExitAbort, mode: updateExitHardAbort, wantSignals: []unix.Signal{unix.SIGINT}},
+		{name: "cut_after_fast", interruption: "cancel", reason: updateExitAbort, mode: updateExitHardAbort, wantSignals: []unix.Signal{unix.SIGINT}},
+		{name: "hold_lost_after_fast", interruption: "hold", reason: updateExitAbort, mode: updateExitHardAbort, wantSignals: []unix.Signal{unix.SIGINT}},
+		{name: "foreign_restricted_process", interruption: "foreign", reason: updateExitAbort, mode: updateExitHardAbort},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, intent, survey, fake := newUpdateExitFixture(t)
+			p := startUpdateExitChild(t, "ignore")
+			intent.Role = "postmaster"
+			permitUpdateExitChild(t, s, intent, p)
+			if row.interruption == "foreign" {
+				fake.processesByID[300] = censusFakeOwn(survey.root, "/usr/bin/helper", "helper")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var signals []unix.Signal
+			var sentFast time.Time
+			bound := 30 * time.Millisecond
+			if row.wantGone {
+				bound = 500 * time.Millisecond
+			}
+			send := func(fd int, sig unix.Signal, info *unix.Siginfo, flags int) error {
+				if updateExitHandlePID(t, fd) != p.pid {
+					t.Fatal("signal did not use the launch binding")
+				}
+				signals = append(signals, sig)
+				if sig == unix.SIGKILL && time.Since(sentFast) < bound {
+					t.Fatal("hard shutdown did not wait out fast shutdown")
+				}
+				if sig == unix.SIGINT {
+					sentFast = time.Now()
+					switch row.interruption {
+					case "send_error":
+						return unix.EPERM
+					case "cancel":
+						cancel()
+					case "hold":
+						updateHoldCheck(t, s.hold.Close())
+					}
+				}
+				return unix.PidfdSendSignal(fd, sig, info, flags)
+			}
+			got := s.proveUpdateExitWithMode(ctx, intent.Scope, row.reason, nil, nil, survey, send, bound, row.mode)
+			if !slices.Equal(signals, row.wantSignals) {
+				t.Fatalf("shutdown signals = %v, want %v", signals, row.wantSignals)
+			}
+			if got.state != row.wantState || (got.allGone != nil) != row.wantGone {
+				t.Fatalf("shutdown state = %d, all gone = %t", got.state, got.allGone != nil)
+			}
+			if got.allGone != nil && (len(got.allGone.postgres) != 1 || got.allGone.postgres[0].Intent != intent ||
+				got.allGone.postgres[0].Binding.PID != p.pid || got.allGone.postgres[0].Binding.Identity != p.birth) {
+				t.Fatal("departure proof lost the authoritative PostgreSQL binding")
+			}
+		})
+	}
+}
+
+func TestUpdateExitProofCarriesOnlyPermittedPostgres(t *testing.T) {
+	s, intent, survey, _ := newUpdateExitFixture(t)
+	intent.Role = "postmaster"
+	pg := startUpdateExitChild(t, "ordinary")
+	permitUpdateExitChild(t, s, intent, pg)
+	pg.end(t)
+	for i, role := range []string{"recovery", "worker"} {
+		other := intent
+		other.Attempt = "attempt_" + strings.Repeat(string(rune('p'+i)), 16)
+		other.Role = role
+		child := startUpdateExitChild(t, "ordinary")
+		dir := permitUpdateExitChild(t, s, other, child)
+		if role == "recovery" {
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePermitFiles[2])))
+		}
+		child.end(t)
+	}
+	got := s.proveUpdateExitWithMode(t.Context(), intent.Scope, updateExitAbort, nil, nil, survey, unix.PidfdSendSignal, time.Second, updateExitFast)
+	if got.allGone == nil || len(got.allGone.attempts) != 3 || len(got.allGone.postgres) != 1 || got.allGone.postgres[0].Intent != intent {
+		t.Fatal("departure proof must identify exactly the permitted PostgreSQL attempts")
+	}
+}
+
+func TestUpdateExitWaitCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	fd, err := unix.Eventfd(0, unix.EFD_CLOEXEC)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	if waitUpdateExitProcess(ctx, fd, time.Millisecond) {
+		t.Fatal("cancelled wait reported a completed observation window")
+	}
+}
+
+func TestUpdateExitHardAbortReobserves(t *testing.T) {
+	s, _, _, _ := newUpdateExitFixture(t)
+	fd, err := unix.Eventfd(0, unix.EFD_CLOEXEC)
+	updateHoldCheck(t, err)
+	var observations int
+	var signals []unix.Signal
+	observe := func() (updateExitState, int) {
+		observations++
+		if observations == 1 {
+			return updateExitStillThere, fd
+		}
+		return updateExitDeparted, -1
+	}
+	send := func(_ int, sig unix.Signal, _ *unix.Siginfo, _ int) error {
+		signals = append(signals, sig)
+		return nil
+	}
+	got := s.stopUpdateExitProcess(t.Context(), updateExitAbort, updateExitHardAbort, observe, send, 10*time.Millisecond, nil)
+	if got != updateExitDeparted || observations != 2 || !slices.Equal(signals, []unix.Signal{unix.SIGINT}) {
+		t.Fatal("hard abort must freshly observe the binding before escalation")
+	}
+}
+
 func updateExitHandlePID(t *testing.T, fd int) int {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("/proc/self/fdinfo", strconv.Itoa(fd)))
@@ -597,7 +733,7 @@ func TestUpdateExitWaitReobserves(t *testing.T) {
 		delivered = append(delivered, time.Now())
 		return nil // Delivery alone never makes the process exit.
 	}
-	got := s.stopUpdateExitProcess(t.Context(), updateExitAbort, false, observe, send, bound, nil)
+	got := s.stopUpdateExitProcess(t.Context(), updateExitAbort, updateExitRestricted, observe, send, bound, nil)
 	if observations != 3 || signals != 2 || got != updateExitStillThere {
 		t.Fatalf("after both waits: observations=%d, signals=%d, state=%d", observations, signals, got)
 	}

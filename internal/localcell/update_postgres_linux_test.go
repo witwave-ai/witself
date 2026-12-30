@@ -22,6 +22,137 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestUpdatePGSettingsCleanup(t *testing.T) {
+	const ownOptions = "private launch options\n"
+	makeFixture := func(t *testing.T) (*os.File, string, string, checkpointInventory) {
+		t.Helper()
+		op := t.TempDir()
+		updateHoldCheck(t, os.Chmod(op, 0o700))
+		pg := filepath.Join(op, "copy", "pg")
+		config := filepath.Join(op, updatePGConfigDir)
+		updateHoldCheck(t, os.MkdirAll(pg, 0o700))
+		updateHoldCheck(t, os.MkdirAll(filepath.Join(config, updatePGSocketDir), 0o700))
+		files := map[string]string{
+			updatePGMain: "# ordinary config\n", updatePGHBA: "# ordinary access\n", updatePGIdent: "",
+		}
+		for name, data := range files {
+			updateHoldCheck(t, os.WriteFile(filepath.Join(pg, name), []byte(data), 0o600))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(config, name), []byte("private"), 0o600))
+		}
+		bootstrap, _ := updatePGRoleName(updatePGBootstrap)
+		updateHoldCheck(t, os.WriteFile(filepath.Join(config, updatePGRecoveryHBA), []byte(updatePGAccessLine(bootstrap)), 0o600))
+		updateHoldCheck(t, os.WriteFile(filepath.Join(pg, "postmaster.opts"), []byte(ownOptions), 0o600))
+		updateHoldCheck(t, os.WriteFile(filepath.Join(op, "postgres.log"), []byte("keep the log"), 0o600))
+		folder, err := openUpdatePGDir(unix.AT_FDCWD, op)
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { updateHoldCheck(t, folder.Close()) })
+		return folder, pg, config, testUpdatePGConfigInventory(files)
+	}
+	knownOptions := func(data []byte) bool { return string(data) == ownOptions }
+	alwaysHeld := func() bool { return true }
+	for cut := range 11 {
+		t.Run(fmt.Sprintf("cut_%d", cut), func(t *testing.T) {
+			op, pg, config, inventory := makeFixture(t)
+			effects := 0
+			held := func() bool { effects++; return effects <= cut }
+			err := removeUpdatePGProfile(t.Context(), op, inventory, held, knownOptions)
+			if cut < 10 && (err != errUpdatePGProfile || effects != cut+1) || cut == 10 && (err != nil || effects != 10) {
+				t.Fatal("cleanup did not stop immediately at the cut")
+			}
+			_, err = os.Lstat(filepath.Join(pg, "postmaster.opts"))
+			if cut == 0 && err != nil || cut > 0 && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("cleanup removed command options on the wrong side of the cut")
+			}
+			children, err := os.ReadDir(config)
+			if cut < 9 && (err != nil || len(children) != 5-min(max(cut-2, 0), 5)) ||
+				cut >= 9 && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("cleanup removed configuration on the wrong side of the cut")
+			}
+			updateHoldCheck(t, removeUpdatePGProfile(t.Context(), op, inventory, alwaysHeld, knownOptions))
+			updateHoldCheck(t, removeUpdatePGProfile(t.Context(), op, inventory, alwaysHeld, knownOptions))
+			for _, name := range []string{config, filepath.Join(pg, "postmaster.opts")} {
+				if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("an operation-owned file survived replay")
+				}
+			}
+			if data, err := os.ReadFile(filepath.Join(filepath.Dir(config), "postgres.log")); err != nil || string(data) != "keep the log" {
+				t.Fatal("cleanup changed the operation log")
+			}
+		})
+	}
+	t.Run("retained_ordinary_options", func(t *testing.T) {
+		op, pg, _, inventory := makeFixture(t)
+		name := filepath.Join(pg, "postmaster.opts")
+		const ordinaryOptions = "ordinary options\n"
+		updateHoldCheck(t, os.WriteFile(name, []byte(ordinaryOptions), 0o600))
+		more := testUpdatePGConfigInventory(map[string]string{"postmaster.opts": ordinaryOptions})
+		inventory.Entries = append(inventory.Entries, more.Entries...)
+		slices.SortFunc(inventory.Entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
+		if err := removeUpdatePGProfile(t.Context(), op, inventory, alwaysHeld, knownOptions); err != nil {
+			t.Fatal("cleanup refused the inventory-matched ordinary options")
+		}
+		if data, err := os.ReadFile(name); err != nil || string(data) != ordinaryOptions {
+			t.Fatal("cleanup changed the inventory-matched ordinary options")
+		}
+	})
+	for _, row := range []struct {
+		name string
+		file func(pg, config string) string
+	}{
+		{"main_bytes", func(pg, _ string) string { return filepath.Join(pg, updatePGMain) }},
+		{"hba_bytes", func(pg, _ string) string { return filepath.Join(pg, updatePGHBA) }},
+		{"ident_bytes", func(pg, _ string) string { return filepath.Join(pg, updatePGIdent) }},
+		{"unrecorded_auto", func(pg, _ string) string { return filepath.Join(pg, "postgresql.auto.conf") }},
+		{"private_copy_file", func(pg, _ string) string { return filepath.Join(pg, updatePGRecoveryHBA) }},
+		{"foreign_options", func(pg, _ string) string { return filepath.Join(pg, "postmaster.opts") }},
+		{"foreign_name", func(_, config string) string { return filepath.Join(config, "foreign") }},
+		{"foreign_socket_member", func(_, config string) string { return filepath.Join(config, updatePGSocketDir, "foreign") }},
+		{"foreign_recovery_hba", func(_, config string) string { return filepath.Join(config, updatePGRecoveryHBA) }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			op, pg, config, inventory := makeFixture(t)
+			updateHoldCheck(t, os.WriteFile(row.file(pg, config), []byte("foreign"), 0o600))
+			effects := 0
+			if err := removeUpdatePGProfile(t.Context(), op, inventory, func() bool { effects++; return true }, knownOptions); err != errUpdatePGProfile || effects != 0 {
+				t.Fatal("cleanup accepted a foreign file or began an effect before refusal")
+			}
+		})
+	}
+	for _, row := range []string{"copy/pg", updatePGConfigDir} {
+		t.Run("rebound_"+row, func(t *testing.T) {
+			op, pg, config, inventory := makeFixture(t)
+			target := filepath.Join(filepath.Dir(config), row)
+			rebound := false
+			if err := removeUpdatePGProfile(t.Context(), op, inventory, func() bool {
+				if !rebound {
+					updateHoldCheck(t, os.Rename(target, target+"-away"))
+					updateHoldCheck(t, os.Mkdir(target, 0o700))
+					rebound = true
+				}
+				return true
+			}, knownOptions); err != errUpdatePGProfile {
+				t.Fatal("cleanup used a rebound directory")
+			}
+			if row == "copy/pg" {
+				pg += "-away"
+			}
+			if _, err := os.Lstat(filepath.Join(pg, "postmaster.opts")); err != nil {
+				t.Fatal("cleanup changed a held directory after its name was rebound")
+			}
+		})
+	}
+}
+
+func testUpdatePGConfigInventory(files map[string]string) checkpointInventory {
+	var entries []checkpointInventoryEntry
+	for name, data := range files {
+		size := int64(len(data))
+		entries = append(entries, checkpointInventoryEntry{Path: "pg/" + name, Size: &size, SHA256: update.Digest([]byte(data)), Type: "file"})
+	}
+	slices.SortFunc(entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
+	return checkpointInventory{Format: 1, Entries: entries}
+}
+
 func TestUpdatePGPIDFile(t *testing.T) {
 	dir := t.TempDir()
 	const pid = 678
@@ -609,7 +740,44 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 	// This is the deliberate power-loss fault. Both normal cleanup and proof
 	// of the dirty postmaster's departure use the production exit protocol.
 	updateHoldCheck(t, unix.PidfdSendSignal(int(first.Handle.Fd()), unix.SIGKILL, nil, 0))
-	departed := f.prove()
+	f.prove()
+	pidPath := filepath.Join(f.copyDir, "postmaster.pid")
+	pidBytes, err := os.ReadFile(pidPath)
+	updateHoldCheck(t, err)
+	_, suffix, ok := strings.Cut(string(pidBytes), "\n")
+	if !ok {
+		t.Fatal("killed PostgreSQL left no lock record")
+	}
+	otherPID := strconv.Itoa(os.Getpid()) + "\n" + suffix
+	updateHoldCheck(t, os.WriteFile(pidPath, []byte(otherPID), 0o600))
+	foreign := store.stopUpdatePostgres(ctx, start.intent.Scope, updateExitAbort, nil, nil)
+	if foreign.state != updateExitUnknown || foreign.allGone == nil {
+		t.Fatal("foreign postmaster file promoted a departed process to a stopped copy")
+	}
+	retained, err := os.ReadFile(pidPath)
+	updateHoldCheck(t, err)
+	if string(retained) != otherPID {
+		t.Fatal("private stop changed a foreign postmaster file")
+	}
+	updateHoldCheck(t, os.WriteFile(pidPath, pidBytes, 0o600))
+	finish := func(want updateExitState) updatePGStopResult {
+		t.Helper()
+		for {
+			result := store.stopUpdatePostgres(ctx, start.intent.Scope, updateExitAbort, nil, nil)
+			if result.state == want && result.allGone != nil {
+				return result
+			}
+			if result.allGone != nil {
+				t.Fatalf("private database disposition = %v, want %v", result.state, want)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("could not prove the private database stopped")
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	departed := finish(updatePGStopDirty).allGone
 	unexpected, _, err = store.startUpdatePostgres(ctx, second)
 	f.register(unexpected)
 	if err != errUpdatePGDirty {
@@ -630,7 +798,7 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 	assertUpdatePGNativeSession(ctx, t, recovery, recoveredID, f.socketDir, f.profileDir, second, true)
 	assertUpdatePGNativeNoTCP(t, recovery.PID)
 	testUpdateSQLNativeRecovery(ctx, t, store, second, recovery, recoveredID, final)
-	departed = f.prove()
+	departed = finish(updatePGStopClean).allGone
 	clean, after, err := store.cell.readUpdatePGControl(ctx, f.copyDir)
 	if err != nil || clean.State != "shut down" || clean.SystemIdentifier != start.inventory.system || after != start.inventory.settings {
 		t.Fatal("native recovery did not leave the original clean control identity")
@@ -646,6 +814,50 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 		if err != nil || string(actual) != data {
 			t.Fatal("copied PostgreSQL configuration changed")
 		}
+	}
+	inventory := testUpdatePGConfigInventory(f.poison)
+	inventory.CheckpointID = start.intent.Scope.Operation
+	result := store.stopUpdatePostgres(ctx, start.intent.Scope, updateExitAbort, nil, nil)
+	if result.state != updatePGStopClean {
+		t.Fatal("clean native copy could not be certified before removing its private settings")
+	}
+	optionsPath := filepath.Join(f.copyDir, "postmaster.opts")
+	options, err := os.ReadFile(optionsPath)
+	updateHoldCheck(t, err)
+	profile := make(map[string][]byte)
+	for _, name := range []string{updatePGMain, updatePGHBA, updatePGRecoveryHBA, updatePGIdent} {
+		profile[name], err = os.ReadFile(filepath.Join(f.profileDir, name))
+		updateHoldCheck(t, err)
+	}
+	for cut := range 11 {
+		t.Run(fmt.Sprintf("settings_cut_%d", cut), func(t *testing.T) {
+			if cut > 0 {
+				// Restore the exact pre-removal settings image of this clean
+				// private run so the next row cuts at a different effect.
+				updateHoldCheck(t, os.MkdirAll(f.socketDir, 0o700))
+				for name, data := range profile {
+					updateHoldCheck(t, os.WriteFile(filepath.Join(f.profileDir, name), data, 0o600))
+				}
+				updateHoldCheck(t, os.WriteFile(optionsPath, options, 0o600))
+			}
+			op, err := openUpdatePGDir(unix.AT_FDCWD, filepath.Dir(f.profileDir))
+			updateHoldCheck(t, err)
+			effects := 0
+			err = removeUpdatePGProfile(ctx, op, inventory, func() bool {
+				effects++
+				return effects <= cut
+			}, func(raw []byte) bool { return slices.Equal(raw, options) })
+			updateHoldCheck(t, op.Close())
+			if cut < 10 && (err != errUpdatePGProfile || effects != cut+1) || cut == 10 && (err != nil || effects != 10) {
+				t.Fatal("native cleanup did not reach its cut")
+			}
+			updateHoldCheck(t, store.removeUpdatePGSettings(ctx, start.intent.Scope, result, inventory))
+			for _, name := range []string{f.profileDir, optionsPath} {
+				if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("an operation-owned file survived native cleanup replay")
+				}
+			}
+		})
 	}
 }
 

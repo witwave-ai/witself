@@ -69,7 +69,7 @@ func renderUpdatePGConfig(settings updatePGSettings, roles []updatePGRole) (upda
 			return updatePGConfig{}, errUpdatePGProfile
 		}
 		seen[role] = true
-		hba = fmt.Appendf(hba, "local %s %s scram-sha-256\n", localDatabaseName, name)
+		hba = append(hba, updatePGAccessLine(name)...)
 	}
 	main := fmt.Sprintf(`listen_addresses=''
 port=%d
@@ -111,4 +111,8 @@ func updatePGArgs(pgDir, configDir string, recovering bool) []string {
 		"-c", "hba_file=" + filepath.Join(configDir, updatePGHBAName(recovering)),
 		"-c", "ident_file=" + filepath.Join(configDir, updatePGIdent),
 	}
+}
+
+func updatePGAccessLine(role string) string {
+	return fmt.Sprintf("local %s %s scram-sha-256\n", localDatabaseName, role)
 }
