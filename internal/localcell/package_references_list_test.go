@@ -374,9 +374,8 @@ installer_principals.go
 	import context github.com/jackc/pgx/v5 github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io slices strings time
 	(*Cell).prepareSelectedHealthCredential privateDir
 launch_unix.go
-	import context errors io os os/exec syscall time
-	(*Cell).launchChild (*net.UnixListener).Close (*os.File).Write x3
-	DispatchProcessHelper writeAtomic
+	import context errors io os os/exec syscall
+	(*Cell).launchChild (*net.UnixListener).Close (*os.File).Write x3 writeAtomic
 launch_windows.go
 	import context errors golang.org/x/sys/windows os path/filepath runtime slices strings unicode/utf16 unsafe
 	(*Cell).launchChild (*Cell).launchWindows
