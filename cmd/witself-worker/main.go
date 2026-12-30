@@ -338,6 +338,7 @@ func serveWorker(ctx context.Context, jobStore *store.Store, st runtimeconfig.Bo
 	fmt.Fprintf(os.Stderr, "witself-worker: health listening on %s\n", healthAddr)
 	fmt.Fprintf(os.Stderr, "witself-worker: metrics listening on %s\n", metricsAddr)
 	if err := runRegistry(registry, ctx, worker.Config{
+		LocalRuntime:     runtime.Local,
 		HealthAddr:       healthAddr,
 		MetricsAddr:      metricsAddr,
 		Ready:            ready,

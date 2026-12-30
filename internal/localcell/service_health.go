@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"time"
@@ -118,7 +119,11 @@ func (c *Cell) ServiceHealth(parent context.Context) (result error) {
 		return errServiceHealth
 	}
 	site = serviceHealthStep(ctx, "health_tree")
-	_, err = c.serviceLiveTree(ctx)
+	last, err := c.serviceLiveTree(ctx)
+	if err == nil && !maps.Equal(live, last) {
+		// A record that changed in between names a program that did not answer.
+		return errServiceHealth
+	}
 	return err
 }
 

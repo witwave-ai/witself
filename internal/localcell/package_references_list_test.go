@@ -608,7 +608,7 @@ service_foreground.go
 	(*Cell).recordServiceLease (*Cell).publishServiceLease
 	(*heldServiceLease).admit openPrivateReader
 service_health.go
-	import context crypto/rand encoding/base64 encoding/json errors github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io net/http os time
+	import context crypto/rand encoding/base64 encoding/json errors github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io maps net/http os time
 	(*Cell).serviceAPICredential readJSON writeAtomic
 	serviceAuthenticatedProbe (*net.UnixListener).Close
 service_launchd.go

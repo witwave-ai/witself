@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -150,6 +151,21 @@ type healthLeaseFixture struct {
 	whoami *atomic.Int32
 	arm    *atomic.Bool
 	named  map[string]*atomic.Int64 // the process ID that a component's ready answer carries, or 0 for none
+	during *atomic.Pointer[func()]  // runs once inside the worker's next ready answer, the last question before the final tree
+}
+
+// healthLiveProgram starts a live program that only waits, and returns its valid
+// record as the component. It ends with its input, so also with this process.
+func healthLiveProgram(t *testing.T, c *Cell, component string) ProcessRecord {
+	t.Helper()
+	child := exec.Command("cat")
+	child.Env = []string{}
+	_, err := child.StdinPipe()
+	requireServiceLease(t, err == nil && child.Start() == nil, "cannot start the health fixture's program")
+	StartJoinedTestRunForTest(t, func() { _ = child.Process.Kill() }, 10*time.Second, child.Wait)
+	identity, alive, err := processIdentity(child.Process.Pid)
+	requireServiceLease(t, err == nil && alive, "cannot identify the health fixture's program")
+	return ProcessRecord{PID: child.Process.Pid, StartTime: identity, BootID: serviceMaintenanceNativeBoot(t), Root: c.cfg.Root, Component: component}
 }
 
 func (f healthLeaseFixture) counts() (int, int) {
@@ -173,7 +189,9 @@ func healthLeaseFiles(t *testing.T, c *Cell) map[string][]byte {
 // plantHealthLease routes the health fixture to a test-only PostgreSQL wire and
 // three loopback HTTP servers, with a cached API identity. When final is set,
 // an armed worker readiness probe takes the lease on the postmaster record, so
-// it is held after both authorisations and before the final tree check.
+// it is held after both authorisations and before the final tree check. Each
+// component is another live process, so an answer or a record of one never
+// stands for the other.
 func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) healthLeaseFixture {
 	t.Helper()
 	m, err := readManifest(t.Context(), c.cfg.Root)
@@ -186,10 +204,12 @@ func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) he
 	requireServiceLease(t, os.WriteFile(profile, []byte("[health]\ndefault_query_exec_mode=simple_protocol\n"), 0600) == nil, "cannot select the health fixture wire protocol")
 	t.Setenv("PGSERVICE", "health")
 	t.Setenv("PGSERVICEFILE", profile)
-	f := healthLeaseFixture{m: m, wire: newInstallerMaintenanceWire(t), whoami: new(atomic.Int32), arm: new(atomic.Bool), named: map[string]*atomic.Int64{}}
+	f := healthLeaseFixture{m: m, wire: newInstallerMaintenanceWire(t), whoami: new(atomic.Int32), arm: new(atomic.Bool), named: map[string]*atomic.Int64{}, during: new(atomic.Pointer[func()])}
 	for _, component := range []string{"server", "worker"} {
+		record := healthLiveProgram(t, c, component)
+		requireServiceLease(t, writeAtomic(c.path("run", component+".json"), record, nil) == nil, "cannot record the health fixture's program")
 		f.named[component] = new(atomic.Int64)
-		f.named[component].Store(int64(os.Getpid()))
+		f.named[component].Store(int64(record.PID))
 	}
 	name := func(w http.ResponseWriter, component string) {
 		if pid := f.named[component].Load(); pid != 0 {
@@ -218,6 +238,9 @@ func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) he
 	m.Ports.ServerHealth = server(func(w http.ResponseWriter, _ *http.Request) { name(w, "server") })
 	m.Ports.WorkerHealth = server(func(w http.ResponseWriter, _ *http.Request) {
 		name(w, "worker")
+		if during := f.during.Swap(nil); during != nil {
+			(*during)()
+		}
 		if final && f.arm.Swap(false) {
 			if holder.take(c.path("pg", "postmaster.pid")); !holder.do(func(uintptr) {}) {
 				t.Error("this kernel or sandbox refused the final health lease")
@@ -235,9 +258,9 @@ func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) he
 func TestServiceHealthCountsOnlyTheRecordedProgramsAnswer(t *testing.T) {
 	c, _ := serviceMaintenanceHostHealthCell(t)
 	f := plantHealthLease(t, c, nil, false)
-	own := int64(os.Getpid())
 	requireServiceLease(t, c.ServiceHealth(t.Context()) == nil, "health refused its own programs")
 	for _, component := range []string{"server", "worker"} {
+		own := f.named[component].Load()
 		for name, pid := range map[string]int64{"foreign": own + 1, "unnamed": 0} {
 			t.Run(component+"/"+name, func(t *testing.T) {
 				f.named[component].Store(pid)
@@ -250,6 +273,31 @@ func TestServiceHealthCountsOnlyTheRecordedProgramsAnswer(t *testing.T) {
 		}
 	}
 	requireServiceLease(t, c.ServiceHealth(t.Context()) == nil, "health did not recover with its own programs")
+}
+
+// A program that took a component's record after the answers has not answered
+// itself. The final tree finds it alive under a valid record and still refuses.
+func TestServiceHealthRefusesAProgramReplacedAfterItsAnswer(t *testing.T) {
+	c, _ := serviceMaintenanceHostHealthCell(t)
+	f := plantHealthLease(t, c, nil, false)
+	for _, component := range []string{"server", "worker"} {
+		replacement := healthLiveProgram(t, c, component) // stays the component's program for the next row
+		t.Run(component, func(t *testing.T) {
+			requireServiceLease(t, c.ServiceHealth(t.Context()) == nil, "health refused its own programs")
+			var wrote atomic.Bool
+			replace := func() { // the answers of this round are already named; the next ones are the replacement's
+				wrote.Store(writeAtomic(c.path("run", component+".json"), replacement, nil) == nil)
+				f.named[component].Store(int64(replacement.PID))
+			}
+			f.during.Store(&replace)
+			var progress serviceHealthProgress
+			err := c.ServiceHealth(withServiceHealthProgress(t.Context(), &progress))
+			requireServiceLease(t, wrote.Load(), "the replacement was not recorded during the last answer")
+			requireServiceLease(t, errors.Is(err, errServiceHealth), "health counted an answer for the program's replacement")
+			requireServiceLease(t, progress.site == "health_tree", "health refused the replacement at another site")
+			requireServiceLease(t, c.ServiceHealth(t.Context()) == nil, "health refused the replacement's own answer")
+		})
+	}
 }
 
 // Both supervisor health branches return the operation's own cut before the

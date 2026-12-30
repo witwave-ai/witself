@@ -267,27 +267,21 @@ func TestStatusCountsOnlyTheRecordedProgramsAnswer(t *testing.T) {
 	if err != nil || !alive {
 		t.Fatal("cannot identify test process")
 	}
-	var named [2]string
-	for index, component := range []string{"server", "worker"} {
+	for _, component := range []string{"server", "worker"} {
 		record := ProcessRecord{PID: os.Getpid(), StartTime: identity, Root: c.cfg.Root, Component: component}
 		if err := writeAtomic(c.path("run", component+".json"), &record, nil); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Each row has its own listeners, whose answers never change.
+	health := func(t *testing.T, named string) int {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			if named[index] != "" {
-				w.Header().Set("X-Witself-Process-ID", named[index])
+			if named != "" {
+				w.Header().Set("X-Witself-Process-ID", named)
 			}
 		}))
-		defer server.Close()
-		port := server.Listener.Addr().(*net.TCPAddr).Port
-		if component == "server" {
-			m.Ports.ServerHealth = port
-		} else {
-			m.Ports.WorkerHealth = port
-		}
-	}
-	if err := writeAtomic(c.path("manifest.json"), m, nil); err != nil {
-		t.Fatal(err)
+		t.Cleanup(server.Close)
+		return server.Listener.Addr().(*net.TCPAddr).Port
 	}
 	own, foreign := strconv.Itoa(os.Getpid()), strconv.Itoa(os.Getpid()+1)
 	for _, tc := range []struct{ name, server, worker string }{
@@ -295,7 +289,10 @@ func TestStatusCountsOnlyTheRecordedProgramsAnswer(t *testing.T) {
 		{"unnamed_server", "", own}, {"unnamed_worker", own, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			named = [2]string{tc.server, tc.worker}
+			m.Ports.ServerHealth, m.Ports.WorkerHealth = health(t, tc.server), health(t, tc.worker)
+			if err := writeAtomic(c.path("manifest.json"), m, nil); err != nil {
+				t.Fatal(err)
+			}
 			status, err := c.Status(t.Context())
 			if err != nil || status.ServerReady != (tc.server == own) || status.WorkerReady != (tc.worker == own) {
 				t.Fatal("status took another program's ready answer for its own, or lost its own one")

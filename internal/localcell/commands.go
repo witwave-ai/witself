@@ -358,7 +358,9 @@ const processIDHeader = "X-Witself-Process-ID"
 
 // ready accepts an answer only from the program that the caller's record names.
 // Another cell's program can hold the port while this cell's own one is alive
-// and has not failed on it yet. This is no proof against a hostile program.
+// and has not failed on it yet. This is no proof against a hostile program, and
+// the number counts within one PID namespace: two cells in different ones that
+// share loopback, the port and the number are not told apart.
 func ready(ctx context.Context, client *http.Client, port, pid int) bool {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr(port)+"/readyz", nil)
 	if err != nil {

@@ -170,7 +170,11 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 			`site = serviceHealthStep(ctx, "health_ready")
 	if !ready(ctx, client, m.Ports.ServerHealth, live["server"]) || !ready(ctx, client, m.Ports.WorkerHealth, live["worker"])`,
 			`site = serviceHealthStep(ctx, "health_tree")
-	_, err = c.serviceLiveTree(ctx)
+	last, err := c.serviceLiveTree(ctx)
+	if err == nil && !maps.Equal(live, last) {
+		// A record that changed in between names a program that did not answer.
+		return errServiceHealth
+	}
 	return err`,
 			`role, password, err := c.healthPrincipal(ctx, m)
 	if err != nil {

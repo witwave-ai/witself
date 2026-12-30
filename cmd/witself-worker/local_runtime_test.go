@@ -202,6 +202,9 @@ func TestWorkerLocalServeWiring(t *testing.T) {
 					if cfg.HealthAddr != wantHealth || cfg.MetricsAddr != wantMetrics {
 						t.Fatal("selected listener configuration did not reach registry.Run")
 					}
+					if cfg.LocalRuntime != tc.local {
+						t.Fatal("the runtime selection did not reach registry.Run")
+					}
 					if cfg.JobRestartPolicy != wantPolicy {
 						t.Fatalf("registry restart policy = %q, want %q", cfg.JobRestartPolicy, wantPolicy)
 					}

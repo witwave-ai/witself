@@ -46,12 +46,14 @@ type Config struct {
 	SyncSchemaReady   func(context.Context) error
 	ShutdownTimeout   time.Duration
 	JobRestartPolicy  string
+	LocalRuntime      bool // a local cell started this program: its readiness answers name its process
 }
 
 type healthState struct {
 	started   atomic.Bool
 	ready     func(context.Context) error
 	syncReady func(context.Context) error
+	local     bool
 }
 
 type runtimeEvent struct {
@@ -122,7 +124,7 @@ func (r *Registry) run(ctx context.Context, cfg Config, timing jobRestartTiming)
 		}
 	}
 
-	state := &healthState{ready: cfg.Ready, syncReady: cfg.SyncSchemaReady}
+	state := &healthState{ready: cfg.Ready, syncReady: cfg.SyncSchemaReady, local: cfg.LocalRuntime}
 	servers := []struct {
 		name string
 		srv  *http.Server
@@ -313,7 +315,6 @@ func (m *jobRestartMetrics) writePrometheus(w io.Writer) {
 const localProcessIDHeader = "X-Witself-Process-ID"
 
 func healthHandler(state *healthState) http.Handler {
-	local := os.Getenv("WITSELF_RUNTIME") == "local"
 	mux := http.NewServeMux()
 	ok := func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -329,7 +330,7 @@ func healthHandler(state *healthState) http.Handler {
 		ok(w, nil)
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, request *http.Request) {
-		if local {
+		if state.local {
 			w.Header().Set(localProcessIDHeader, strconv.Itoa(os.Getpid()))
 		}
 		if !state.started.Load() {
