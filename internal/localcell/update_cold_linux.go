@@ -1,0 +1,398 @@
+package localcell
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	errUpdateColdHold        fixedCause = "localcell: update source exclusion is not held"
+	errUpdateColdChanged     fixedCause = "localcell: stopped update source changed"
+	errUpdateColdMaintenance fixedCause = "localcell: update source maintenance fence differs"
+)
+
+// revalidateHost proves that the caller's session still owns H for this root.
+type updateColdSource struct {
+	cell           *Cell
+	hold           *UpdateHold
+	installationID string
+	revalidateHost func(context.Context, string) error
+}
+
+type updateColdObservation struct {
+	source                 updateColdSource
+	host                   updateHostLeaseState
+	pg                     updateColdPG
+	lateLaunchProofMissing bool
+}
+
+// updateColdWitness records synchronization and a matching reread. Admission
+// requires a separate late-launch proof, which this type cannot supply.
+type updateColdWitness struct{ initial updateColdObservation }
+
+func (s updateColdSource) checkUpdateColdHolds(ctx context.Context) error {
+	if s.cell == nil || s.hold == nil || s.revalidateHost == nil || s.installationID == "" {
+		return errUpdateColdHold
+	}
+	if err := errors.Join(s.hold.RevalidatePair(ctx, s.cell.cfg.Root), s.revalidateHost(ctx, s.cell.cfg.Root), ctx.Err()); err != nil {
+		return errors.Join(errUpdateColdHold, err)
+	}
+	return nil
+}
+
+func (s updateColdSource) observeUpdateCold(ctx context.Context, expected *maintenanceFence) (updateColdObservation, error) {
+	if err := s.checkUpdateColdHolds(ctx); err != nil {
+		return updateColdObservation{}, err
+	}
+	fence, err := s.cell.readMaintenanceFenceWith(func(path string, dst any) error { return readUpdateColdRecord(ctx, path, dst) })
+	if err != nil || (fence == nil) != (expected == nil) || (expected != nil &&
+		(fence.Generation != expected.Generation || fence.OperationID != expected.OperationID || !fence.Since.Equal(expected.Since))) {
+		return updateColdObservation{}, errUpdateColdMaintenance
+	}
+	host, err := s.cell.observeUpdateStopped(ctx, s.installationID, updateColdProcessIdentity)
+	if err != nil {
+		return updateColdObservation{}, err
+	}
+	pg, err := s.cell.readUpdateColdPG(ctx)
+	if err != nil {
+		return updateColdObservation{}, err
+	}
+	if err := s.checkUpdateColdHolds(ctx); err != nil {
+		return updateColdObservation{}, err
+	}
+	return updateColdObservation{source: s, host: host, pg: pg, lateLaunchProofMissing: true}, nil
+}
+
+func (o updateColdObservation) syncUpdateCold(ctx context.Context) (updateColdWitness, error) {
+	if err := o.source.checkUpdateColdHolds(ctx); err != nil {
+		return updateColdWitness{}, err
+	}
+	if err := o.pg.syncUpdateColdPG(ctx); err != nil {
+		return updateColdWitness{}, err
+	}
+	if err := o.recheckUpdateCold(ctx, nil); err != nil {
+		return updateColdWitness{}, err
+	}
+	return updateColdWitness{initial: o}, nil
+}
+
+func (o updateColdObservation) recheckUpdateCold(ctx context.Context, fence *maintenanceFence) error {
+	examined, err := o.source.observeUpdateCold(ctx, fence)
+	if err == nil && (examined.host != o.host || examined.pg != o.pg) {
+		return errUpdateColdChanged
+	}
+	return err
+}
+
+func (w updateColdWitness) checkUpdateColdAfterCopy(ctx context.Context, fence maintenanceFence) error {
+	return w.initial.recheckUpdateCold(ctx, &fence)
+}
+
+func (w updateColdWitness) checkUpdateColdBeforeActivation(ctx context.Context, fence maintenanceFence) error {
+	return w.initial.recheckUpdateCold(ctx, &fence)
+}
+
+type updateHostLeaseState uint8
+
+const (
+	updateHostLeaseUnproven updateHostLeaseState = iota
+	updateHostLeaseAbsent
+	updateHostLeaseStale
+)
+
+const (
+	errUpdateHostUnproven      fixedCause = "localcell: update host is live or unverified"
+	errUpdateProcessUnproven   fixedCause = "localcell: update component identity is unverified"
+	errUpdateProcessAlive      fixedCause = "localcell: update component is still live"
+	errUpdateProcessPending    fixedCause = "localcell: update component launch is pending"
+	errUpdateServiceUnverified fixedCause = "localcell: update service state is unverified"
+	errUpdateServiceFault      fixedCause = "localcell: update service has a fault"
+	errUpdateServiceCircuit    fixedCause = "localcell: update service circuit is open"
+	errUpdateServiceMaint      fixedCause = "localcell: update service is in maintenance"
+	errUpdateServiceTransition fixedCause = "localcell: update service transition is present or unreadable"
+)
+
+func openUpdateColdReader(ctx context.Context, path string) (*os.File, error) {
+	return waitOutLease(ctx, path, os.Lstat, func() (*os.File, error) {
+		return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_NOATIME, 0)
+	})
+}
+
+func readUpdateColdRecord(ctx context.Context, path string, dst any) error {
+	const refusal = errUpdateServiceUnverified
+	f, err := openRegularBy(ctx, openUpdateColdReader, privateUpdateLockFile, path, refusal, refusal, refusal)
+	if err != nil {
+		return err
+	}
+	if _, fence := dst.(*maintenanceFence); fence {
+		defer func() { _ = f.Close() }()
+		return decodeMaintenanceFence(f, dst)
+	}
+	return decodeLocalRecord(f, dst)
+}
+
+func (c *Cell) observeUpdateStopped(ctx context.Context, installationID string, inspect func(int) (string, bool, error)) (updateHostLeaseState, error) {
+	if _, err := updateLockDirectory(c.path("service")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return updateHostLeaseUnproven, errUpdateHostUnproven
+	}
+	host := updateHostLeaseStale
+	var lease serviceLeaseIdentity
+	switch err := readUpdateColdRecord(ctx, c.path("service", "lease.json"), &lease); {
+	case errors.Is(err, os.ErrNotExist):
+		host = updateHostLeaseAbsent
+	case err != nil || lease.Version != 1 || lease.InstallationID != installationID || lease.Owner != strconv.Itoa(os.Geteuid()) ||
+		lease.BootID == "" || updateProcessDeparture(lease.PID, lease.StartIdentity, lease.BootID, inspect) != nil:
+		return updateHostLeaseUnproven, errUpdateHostUnproven
+	}
+	for _, component := range [...]string{"postgres", "server", "worker"} {
+		var record ProcessRecord
+		switch err := readUpdateColdRecord(ctx, c.path("run", component+".json"), &record); {
+		case errors.Is(err, os.ErrNotExist):
+			continue
+		case err != nil || record.Root != c.cfg.Root || record.Component != component:
+			return host, errUpdateProcessUnproven
+		case record.LaunchPending:
+			return host, errUpdateProcessPending
+		}
+		if err := updateProcessDeparture(record.PID, record.StartTime, record.BootID, inspect); err != nil {
+			return host, err
+		}
+	}
+	return host, c.observeUpdateService(ctx, installationID)
+}
+
+func updateProcessDeparture(pid int, start, boot string, inspect func(int) (string, bool, error)) error {
+	validBirth := regexp.MustCompile(`^linux:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[1-9][0-9]*$`)
+	recorded := linuxRecordBoot(start)
+	if pid <= 1 || recorded == "" || !validBirth.MatchString(start) || (boot != "" && boot != recorded) {
+		return errUpdateProcessUnproven
+	}
+	found, live, err := inspect(pid)
+	switch {
+	case err != nil || (live && !validBirth.MatchString(found)):
+		return errUpdateProcessUnproven
+	case live && found == start:
+		return errUpdateProcessAlive
+	}
+	return nil
+}
+
+func updateColdProcessIdentity(pid int) (string, bool, error) {
+	id, alive, err := processIdentity(pid)
+	if err == nil && !alive && !confirmUpdateDeparture(pid) {
+		err = errUpdateProcessUnproven
+	}
+	return id, alive, err
+}
+
+// A hidden procfs entry can also look absent. A pidfd confirms departure
+// through the kernel without sending a signal, including for a zombie.
+func confirmUpdateDeparture(pid int) bool {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return errors.Is(err, unix.ESRCH)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	events := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	_, err = unix.Poll(events, 0)
+	return err == nil && events[0].Revents&unix.POLLIN != 0
+}
+
+func (c *Cell) observeUpdateService(ctx context.Context, installationID string) error {
+	if _, err := os.Lstat(c.path("service", "transition.json")); !errors.Is(err, os.ErrNotExist) {
+		return errUpdateServiceTransition
+	}
+	var d ServiceDescriptor
+	switch err := readUpdateColdRecord(ctx, c.path("service", "descriptor.json"), &d); {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil || validateServiceDescriptor(d) != nil || d.Root != c.cfg.Root || d.InstallationID != installationID:
+		return errUpdateServiceUnverified
+	case d.Faulted:
+		return errUpdateServiceFault
+	case d.DesiredState == "maintenance":
+		return errUpdateServiceMaint
+	}
+	var record supervisorRecord
+	switch err := readUpdateColdRecord(ctx, c.path("service", "supervisor.json"), &record); {
+	case (err != nil && !errors.Is(err, os.ErrNotExist)) || !validSupervisorRecord(record):
+		return errUpdateServiceUnverified
+	case serviceFaulted(d, record):
+		return errUpdateServiceCircuit
+	}
+	return nil
+}
+
+const (
+	errUpdatePGLayout   fixedCause = "localcell: update PGDATA layout is unsupported"
+	errUpdatePGPID      fixedCause = "localcell: update postmaster.pid is present or unreadable"
+	errUpdatePGVersion  fixedCause = "localcell: update PGDATA version is not 16"
+	errUpdatePGPrepared fixedCause = "localcell: update pg_twophase is not empty"
+	errUpdatePGConfig   fixedCause = "localcell: update PostgreSQL configuration is unsupported"
+	errUpdatePGSync     fixedCause = "localcell: update PGDATA sync failed"
+)
+
+type updateColdPG struct {
+	root                string
+	directory           uint64
+	tree, controlDigest [sha256.Size]byte
+	control             updateColdControl
+}
+
+// Visit the root first and flush children before their parent. Openat2 also
+// excludes bind mounts, symlink ancestors and escaping the opened cell root.
+func walkUpdateColdPG(ctx context.Context, root string, visit func(*os.File, *syscall.Stat_t) error, flush func(*os.File) error) error {
+	held, err := openUpdateColdReader(ctx, root)
+	if err != nil {
+		return errUpdatePGLayout
+	}
+	defer func() { _ = held.Close() }()
+	var walk func(string) error
+	walk = func(name string) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		fd, err := unix.Openat2(int(held.Fd()), name, &unix.OpenHow{
+			Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOATIME | unix.O_NOCTTY,
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+		})
+		if err != nil {
+			return errUpdatePGLayout
+		}
+		f := os.NewFile(uintptr(fd), name)
+		defer func() { _ = f.Close() }()
+		var stat syscall.Stat_t
+		if syscall.Fstat(fd, &stat) != nil || stat.Uid != uint32(os.Geteuid()) ||
+			(stat.Mode != syscall.S_IFDIR|0o700 && (stat.Mode != syscall.S_IFREG|0o600 || stat.Nlink != 1)) {
+			return errUpdatePGLayout
+		}
+		if err := visit(f, &stat); err != nil {
+			return err
+		}
+		if stat.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+			names, err := f.Readdirnames(-1)
+			if len(names) != 0 && name == "pg/pg_twophase" {
+				return errUpdatePGPrepared
+			}
+			if err != nil || (len(names) != 0 && name == "pg/pg_tblspc") {
+				return errUpdatePGLayout
+			}
+			slices.Sort(names)
+			for _, child := range names {
+				if err := walk(name + "/" + child); err != nil {
+					return err
+				}
+			}
+		}
+		if flush != nil && flush(f) != nil {
+			return errUpdatePGSync
+		}
+		return nil
+	}
+	return walk("pg")
+}
+
+func (p updateColdPG) syncUpdateColdPG(ctx context.Context) error {
+	return walkUpdateColdPG(ctx, p.root, func(f *os.File, stat *syscall.Stat_t) error {
+		if f.Name() == "pg" && stat.Ino != p.directory {
+			return errUpdateColdChanged
+		}
+		return nil
+	}, syncFile)
+}
+
+func (c *Cell) readUpdateColdPG(ctx context.Context) (updateColdPG, error) {
+	p := updateColdPG{root: c.cfg.Root}
+	if _, err := os.Lstat(c.path("pg", "postmaster.pid")); !errors.Is(err, os.ErrNotExist) {
+		return p, errUpdatePGPID
+	}
+	if !filepath.IsAbs(c.cfg.Binaries.PostgresDir) {
+		return p, errUpdatePGLayout
+	}
+	// The packaged tools can touch atime. Read exact bytes without access-time
+	// updates and use a private projection of the location-independent inputs.
+	dir, err := os.MkdirTemp("/tmp", "witself-cold-")
+	if err != nil {
+		return p, errUpdatePGLayout
+	}
+	defer func() {
+		for _, name := range []string{"global/pg_control", "global", "PG_VERSION", "postgresql.conf",
+			"postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "."} {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}()
+	if os.Mkdir(filepath.Join(dir, "global"), 0o700) != nil ||
+		os.WriteFile(filepath.Join(dir, "postgresql.auto.conf"), nil, 0o600) != nil {
+		return p, errUpdatePGLayout
+	}
+	// Values give the required object type (directory or file).
+	needed := map[string]bool{
+		"pg": true, "pg/pg_twophase": true, "pg/pg_tblspc": true,
+		"pg/PG_VERSION": false, "pg/global/pg_control": false,
+		"pg/postgresql.conf": false, "pg/pg_hba.conf": false, "pg/pg_ident.conf": false,
+	}
+	tree := sha256.New()
+	err = walkUpdateColdPG(ctx, p.root, func(f *os.File, stat *syscall.Stat_t) error {
+		name := f.Name()
+		if !utf8.ValidString(name) || strings.HasPrefix(filepath.Base(name), ".pending-") || strings.Count(name, "/") == 1 && drillStartupLeaf(filepath.Base(name)) != "" {
+			return errUpdatePGLayout
+		}
+		_, _ = fmt.Fprintf(tree, "%q %d %d %d %d %v %v\n", name, stat.Dev, stat.Ino, stat.Mode, stat.Size, stat.Mtim, stat.Ctim)
+		directory, required := needed[name]
+		delete(needed, name)
+		if name == "pg" {
+			p.directory = stat.Ino
+		}
+		automatic := name == "pg/postgresql.auto.conf"
+		if (required || automatic) && directory != (stat.Mode&syscall.S_IFMT == syscall.S_IFDIR) {
+			return errUpdatePGLayout
+		}
+		if directory || !required && !automatic {
+			return nil
+		}
+		data, err := io.ReadAll(io.LimitReader(f, drillConfigMax+1))
+		if err != nil || len(data) > drillConfigMax {
+			return errUpdatePGConfig
+		}
+		digest := sha256.Sum256(data)
+		switch {
+		case name == "pg/PG_VERSION" && strings.TrimSuffix(string(data), "\n") != "16":
+			return errUpdatePGVersion
+		case name == "pg/global/pg_control" && len(data) != 8192:
+			return errUpdatePGControl
+		case name == "pg/global/pg_control":
+			p.controlDigest = digest
+		case (name == "pg/postgresql.conf" || automatic) && !updateColdConfigAllowed(data, automatic):
+			return errUpdatePGConfig
+		}
+		_, _ = tree.Write(digest[:])
+		return os.WriteFile(filepath.Join(dir, strings.TrimPrefix(name, "pg/")), data, 0o600)
+	}, nil)
+	if err != nil {
+		return p, err
+	}
+	if len(needed) != 0 {
+		return p, errUpdatePGLayout
+	}
+	copy(p.tree[:], tree.Sum(nil))
+	p.control, err = (updateColdProbe{c}).measureUpdateColdPostgres(ctx, dir)
+	return p, err
+}
+
+func updateColdConfigAllowed(data []byte, automatic bool) bool {
+	prepared := regexp.MustCompile(`(?im)^[ \t]*max_prepared_transactions[ \t]*=[ \t]*([0-9]+|'[0-9]+')[ \t]*(#[^\r\n]*)?\r?$`)
+	return drillOldConfig(prepared.ReplaceAll(data, nil), automatic) == ""
+}

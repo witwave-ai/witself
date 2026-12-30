@@ -299,6 +299,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const reader = "internal/localcell/trust/update_read.go"
 	const log = "internal/localcell/update_log.go"
+	const cold = "internal/localcell/update_cold_linux.go"
 	repo := os.DirFS(filepath.Join("..", ".."))
 	fset := token.NewFileSet()
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
@@ -342,7 +343,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession":
 						referenced = true
 					case "RevalidatePair":
-						referenced = path != "internal/localcell/update_owner.go" || owner != "(*Cell).readUpdateStableOwner"
+						referenced = (path != "internal/localcell/update_owner.go" || owner != "(*Cell).readUpdateStableOwner") &&
+							(path != cold || owner != "(updateColdSource).checkUpdateColdHolds")
 					case "updateSettled":
 						// No step settles an operation yet, so nothing may attest it.
 						referenced = path != log || owner != "updateSettled" && owner != "updateLogClosure"
@@ -351,7 +353,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "RevalidateInstallation":
 						referenced = (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession")
 					case "UpdateHold":
-						referenced = path != pair && id != retainedHoldType
+						referenced = path != pair && id != retainedHoldType && (path != cold || owner != "updateColdSource")
 					case "InstallationHold":
 						referenced = path != record && id != retainedHoldType
 					case "UpdateSession":

@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"context"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -9,8 +10,15 @@ import (
 	"testing"
 )
 
+var _ func(updateColdProbe, context.Context, string) (updateColdControl, error) = updateColdProbe.measureUpdateColdPostgres
+
 type updateDeclarationKey struct {
 	file, receiver, name string
+}
+
+func init() {
+	// The cold observer is allowed one read of the transition name.
+	serviceTransitionMentions["update_cold_linux.go:(*Cell).observeUpdateService"] = []string{"os.Lstat"}
 }
 
 func updateReceiverName(fn *ast.FuncDecl) string {
@@ -44,16 +52,18 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	sources := make(map[string]*ast.File)
 	helpers := make(map[string]bool)
 	inventory := map[updateDeclarationKey]bool{
-		{"files.go", "Cell", "readUpdateJournal"}:  true,
-		{"files.go", "", "validUpdateJournalStep"}: true,
-		{"types.go", "updateState", "valid"}:       true,
+		{"files.go", "Cell", "readUpdateJournal"}:                         true,
+		{"files.go", "", "validUpdateJournalStep"}:                        true,
+		{"types.go", "updateState", "valid"}:                              true,
+		{"checkpoint.go", "updateColdProbe", "measureUpdateColdPostgres"}: true,
 	}
 	for key := range inventory {
 		helpers[key.name] = true
 	}
 	isUpdateFile := func(name string) bool {
 		switch name {
-		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go":
+		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
+			"update_cold.go", "update_cold_linux.go":
 			return true
 		default:
 			return false

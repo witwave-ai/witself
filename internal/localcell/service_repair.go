@@ -26,10 +26,14 @@ func (c *Cell) readSupervisorRecord() (supervisorRecord, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return supervisorRecord{}, nil
 	}
-	if err == nil && (record.Version != 0 && record.Version != 1 || record.Attempts < 0 || len(record.Failures) > 5) {
+	if err == nil && !validSupervisorRecord(record) {
 		err = errors.New("localcell: invalid_supervisor_record")
 	}
 	return record, err
+}
+
+func validSupervisorRecord(record supervisorRecord) bool {
+	return (record.Version == 0 || record.Version == 1) && record.Attempts >= 0 && len(record.Failures) <= 5
 }
 
 // ServiceFaulted observes the fault without a lock and changes nothing. The

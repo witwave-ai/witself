@@ -739,6 +739,13 @@ stop_windows.go
 types.go
 	import context errors github.com/witwave-ai/witself/internal/runtimeconfig net/http net/url os path/filepath runtime strings sync time
 	CanonicalRoot path/filepath.EvalSymlinks
+update_cold.go
+update_cold_linux.go
+	import context crypto/sha256 errors fmt golang.org/x/sys/unix io os path/filepath regexp slices strconv strings syscall unicode/utf8
+	(*Cell).readUpdateColdPG (*os.File).Write os.Mkdir os.MkdirTemp os.Remove os.WriteFile x2
+	openUpdateColdReader os.OpenFile
+	readUpdateColdRecord openRegularBy
+	walkUpdateColdPG golang.org/x/sys/unix.Openat2 os.NewFile
 update_fence.go
 	import bytes context encoding/json errors io os time
 	(*Cell).readMaintenanceFence readMaintenanceFenceJSON

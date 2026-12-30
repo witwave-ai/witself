@@ -23,7 +23,7 @@ import (
 // drill record open is excluded (OQ9). The checkpoint tree's open reaches it
 // through the private beneath walk (LC-CKPT-WALK-1C1).
 var leaseWaitSites = []string{"files_other.go:openPrivateReader", "files_other.go:openPrivateWriter", "checkpoint_unix.go:openCheckpointSource", "lock_unix.go:openLockFile",
-	"checkpoint_tree_unix.go:open", "checkpoint_journal_binding_unix.go:openCheckpointJournalFile", leaseWaitDrillCopySite}
+	"checkpoint_tree_unix.go:open", "checkpoint_journal_binding_unix.go:openCheckpointJournalFile", "update_cold_linux.go:openUpdateColdReader", leaseWaitDrillCopySite}
 
 // leaseWaitExcluded: the dark drill record open (OQ9); leaseWaitPlain: the one
 // plain open in a file holding a site, pinned to pass its caller's flags only.
@@ -166,6 +166,9 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"newUpdateStore", "(updateStore).checkUpdateStore", "readUpdateStoreBytes", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
 	"(updateStore).writeUpdateStoreRecord", "observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
 	"(*Cell).readUpdateLog", "(*Cell).observeUpdateLog", "(*Cell).observeUpdateLogCleanup", "(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog",
+	"openUpdateColdReader", "readUpdateColdRecord", "walkUpdateColdPG", "(*Cell).observeUpdateStopped", "(*Cell).observeUpdateService",
+	"(*Cell).readUpdateColdPG", "(updateColdPG).syncUpdateColdPG", "(updateColdSource).observeUpdateCold",
+	"(updateColdObservation).syncUpdateCold", "(updateColdObservation).recheckUpdateCold", "(updateColdWitness).checkUpdateColdAfterCopy", "(updateColdWitness).checkUpdateColdBeforeActivation",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
 	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment",
 	"(*Cell).prepareComponentPorts", "(*Cell).prepareComponentPortsFor", "(*Cell).credentialPassword", "(*Cell).validatePrincipalPasswords", "(*Cell).makePrincipalPasswords",
@@ -476,6 +479,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 var leaseWaitValueUses = map[string]int{
 	"update_owner.go:openUpdateOwnerRecord":           1,
 	"update_store.go:readUpdateStoreBytes":            1,
+	"update_cold_linux.go:readUpdateColdRecord":       1,
 	"service_foreground.go:(*heldServiceLease).admit": 1,
 	"service_boot.go:(*Cell).checkOldPostmaster":      1,
 	// LC-LEASE-2E3-F1 (m2): principalStartOperations, the account field's key and the method value c.verifyStartAccount.

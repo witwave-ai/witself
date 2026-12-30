@@ -1329,3 +1329,30 @@ func parseCheckpointControl(raw []byte) (pgControlData, error) {
 func checkpointDigits(value string, limit int) bool {
 	return len(value) >= 1 && len(value) <= limit && strings.Trim(value, "0123456789") == ""
 }
+
+func (p updateColdProbe) measureUpdateColdPostgres(ctx context.Context, dir string) (updateColdControl, error) {
+	read := func(tool string, args ...string) ([]byte, error) {
+		ctx, cancel := p.cell.deadline(ctx)
+		defer cancel()
+		cmd, err := p.cell.command(ctx, filepath.Join(p.cell.cfg.Binaries.PostgresDir, tool), args...)
+		if err != nil {
+			return nil, err
+		}
+		cmd.Env = appendEnvironment(cmd.Env, "LC_ALL=C", "LC_MESSAGES=C", "LANG=C")
+		var output checkpointControlOutput
+		cmd.Stdout, cmd.Stderr = &output, &output
+		err = cmd.Run()
+		return output.data, err
+	}
+	raw, err := read("pg_controldata", "-D", dir)
+	control, parseErr := parseCheckpointControl(raw)
+	clear(raw)
+	if err != nil || parseErr != nil || control.State != "shut down" {
+		return updateColdControl{}, errUpdatePGControl
+	}
+	raw, err = read("postgres", "-D", dir, "-C", "max_prepared_transactions")
+	if err != nil || string(raw) != "0\n" {
+		return updateColdControl{}, errUpdatePGSetting
+	}
+	return updateColdControl{control.ControlVersion, control.CatalogVersion, control.SystemIdentifier, control.State, control.CheckpointLSN}, nil
+}
