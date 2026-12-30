@@ -172,7 +172,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"WithUpdateHost", "save", "update_read.go", "actual, err := loadHandoff(root)", "_ = saveHandoff\n\tactual, err := loadHandoff(root)", ""},
 		{"WithUpdateHost", "session", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = openWriterSessionView }\n"},
 		{"WithUpdateHost", "start decision", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = readHostStartRecords }\n"},
-		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = (*updateSession).publishUpdateRecord }\n"},
+		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishUpdateRecord() }) { s.publishUpdateRecord() }\n"},
 	} {
 		t.Run("reversal/"+row.entry+"/"+row.name+"/"+row.file, func(t *testing.T) {
 			raw, err := os.ReadFile(row.file)

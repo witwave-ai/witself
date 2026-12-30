@@ -744,6 +744,7 @@ update_cold.go
 update_cold_linux.go
 	import context crypto/sha256 errors fmt golang.org/x/sys/unix io os path/filepath regexp slices strconv strings syscall unicode/utf8
 	(*Cell).readUpdateColdPG (*os.File).Write os.Mkdir os.MkdirTemp os.Remove os.WriteFile x2
+	(updateColdSource).checkUpdateColdHolds (*UpdateHold).RevalidatePair
 	openUpdateColdReader os.OpenFile
 	readUpdateColdRecord openRegularBy
 	walkUpdateColdPG golang.org/x/sys/unix.Openat2 os.NewFile
