@@ -414,10 +414,12 @@ func TestPairReasonTokens(t *testing.T) {
 	}
 }
 
+// The server and the worker carry this package through package localcell, so it
+// stays free of the trust records. Package bridge holds what needs them.
 func TestPairImports(t *testing.T) {
 	want := map[string][]string{
 		"binding.go": {"crypto/sha256", "encoding/binary", "encoding/hex"},
-		"bridge.go":  {"encoding/json", "github.com/witwave-ai/witself/internal/localcell/trust", "maps", "math", "slices"},
+		"owner.go":   {"strconv", "strings"},
 		"pair.go":    {"slices", "strconv", "strings"},
 	}
 	files, err := os.ReadDir(".")

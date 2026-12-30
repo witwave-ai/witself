@@ -98,7 +98,8 @@ func HandoffAnchorPresent(anchor HandoffAnchor) bool {
 	return handoffV2Opaque(anchor.Document) && handoffV2Opaque(anchor.Installed)
 }
 
-// HandoffAnchorAdmitted checks the anchor against independently loaded trust values.
+// HandoffAnchorAdmitted checks the anchor against independently loaded trust
+// values. It is the one rule for the writer, the complete reader and the bridge.
 func HandoffAnchorAdmitted(anchor HandoffAnchor, state StateSnapshot) bool {
 	record, ok := state.Installed[anchor.Document]
 	return ok && installedCommitment(record) == anchor.Installed &&

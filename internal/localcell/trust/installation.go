@@ -109,9 +109,7 @@ func admitWriterSession(ctx context.Context, s *writerSession) error {
 // admitInstalledRows compares every journal row against the loaded trust state.
 func admitInstalledRows(journal HandoffJournal, state StateSnapshot) error {
 	for _, row := range journal.Generations {
-		installed, ok := state.Installed[row.StagingAnchor.Document]
-		if !ok || installedCommitment(installed) != row.StagingAnchor.Installed ||
-			state.RootSequence < installed.RootSequence || state.DelegationSequence < installed.DelegationSequence {
+		if !HandoffAnchorAdmitted(row.StagingAnchor, state) {
 			return ReasonInstallationRegressed
 		}
 	}

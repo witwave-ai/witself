@@ -34,14 +34,15 @@ func commitMembers(members ...string) string {
 	for _, member := range members {
 		preimage = append(binary.BigEndian.AppendUint64(preimage, uint64(len(member))), member...)
 	}
-	return commitmentDigest(preimage)
+	return Digest(preimage)
 }
 
 func numberMember(number uint64) string {
 	return string(binary.BigEndian.AppendUint64(nil, number))
 }
 
-func commitmentDigest(preimage []byte) string {
+// Digest encodes the SHA-256 of a preimage in lowercase hexadecimal.
+func Digest(preimage []byte) string {
 	digest := sha256.Sum256(preimage)
 	return hex.EncodeToString(digest[:])
 }

@@ -127,11 +127,15 @@ type updateLogSuffix struct {
 	line        string
 }
 
+// updateSettled attests the terminal settlement of one operation. The step
+// that settles will be its only maker.
+type updateSettled struct{ operationID string }
+
 // The caller supplies this after terminal settlement and durable fence
 // removal under the same uninterrupted hold.
 type updateLogClosure struct {
-	hold        *UpdateHold
-	operationID string
+	hold    *UpdateHold
+	settled updateSettled
 }
 
 const errUpdateLogTornOpener fixedCause = "torn local cell journal opener requires whole-cell repair"
@@ -157,20 +161,20 @@ func (c *Cell) settleUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 }
 
 func (c *Cell) closeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, proof updateLogClosure) (updateLog, error) {
-	if proof.hold == nil || proof.hold != hold || proof.operationID == "" {
+	if proof.hold == nil || proof.hold != hold || proof.settled.operationID == "" {
 		return updateLog{}, errUpdatePartialState
 	}
-	return c.changeUpdateLog(ctx, hold, seen, proof.operationID)
+	return c.changeUpdateLog(ctx, hold, seen, proof.settled.operationID)
 }
 
 func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, endID string) (updateLog, error) {
-	if hold == nil || hold.directories[0].name != c.cfg.Root {
+	if hold == nil || hold.root != c.cfg.Root {
 		return updateLog{}, errUpdatePartialState
 	}
 	hold.mu.Lock()
 	defer hold.mu.Unlock()
 	if hold.failure == nil {
-		hold.failure = hold.check(ctx)
+		hold.failure = hold.check(ctx, hold.root)
 	}
 	if hold.failure != nil {
 		return updateLog{}, hold.failure
@@ -188,7 +192,7 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		seen.length != current.length || seen.digest != current.digest || seen.tail != current.tail {
 		return updateLog{}, errUpdatePartialState
 	}
-	if hold.failure = hold.check(ctx); hold.failure != nil {
+	if hold.failure = hold.check(ctx, hold.root); hold.failure != nil {
 		return updateLog{}, hold.failure
 	}
 	if named, err := os.Lstat(f.Name()); err != nil ||
@@ -217,7 +221,7 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		!bytes.Equal(after.digest[:], current.prefix.Sum(nil)) {
 		return updateLog{}, errUpdatePartialState
 	}
-	if hold.failure = hold.check(ctx); hold.failure != nil {
+	if hold.failure = hold.check(ctx, hold.root); hold.failure != nil {
 		return updateLog{}, hold.failure
 	}
 	return after, nil

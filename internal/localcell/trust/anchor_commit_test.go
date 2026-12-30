@@ -209,7 +209,6 @@ func TestInstalledCommitmentExclusivity(t *testing.T) {
 		"anchor_commit.go":  true,
 		"handoff.go":        true,
 		"handoff_bridge.go": true, // HandoffAnchorAdmitted checks the loaded value
-		"installation.go":   true, // admitInstalledRows compares every row with it
 	}
 	preimageAllowed := map[string]bool{"anchor_commit.go": true}
 	scanned := false

@@ -461,11 +461,11 @@ func TestUpdateLogClosureRequiresProofAndOpenOperation(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			c, _ := unitCell(t)
 			hold := updateLogHoldFixture(t, c)
-			proof := updateLogClosure{hold: hold, operationID: journalUpdateTestID}
+			proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}}
 			contents := open
 			switch kind {
 			case "wrong_operation":
-				proof.operationID = "different"
+				proof.settled.operationID = "different"
 			case "wrong_hold":
 				other, _ := unitCell(t)
 				proof.hold = updateLogHoldFixture(t, other)
@@ -502,7 +502,7 @@ func TestUpdateLogClosureWritesExactlyOneEnd(t *testing.T) {
 	path := c.path(repairLog)
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	repairSeed(t, c, open)
-	proof := updateLogClosure{hold: hold, operationID: journalUpdateTestID}
+	proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}}
 	closed, err := c.closeUpdateLog(t.Context(), hold, updateLogObserve(t, c), proof)
 	if err != nil || closed.pending != nil || closed.tornTail || !closed.updateComplete || closed.updateID != journalUpdateTestID {
 		t.Fatalf("closer did not return the settled end: %v", err)
@@ -527,7 +527,7 @@ func TestUpdateLogClosureSettlesVisibleEndAfterSyncFails(t *testing.T) {
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	repairSeed(t, c, open)
 	seen := updateLogObserve(t, c)
-	proof := updateLogClosure{hold: hold, operationID: journalUpdateTestID}
+	proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}}
 	save := syncFile
 	t.Cleanup(func() { syncFile = save })
 	fail := true

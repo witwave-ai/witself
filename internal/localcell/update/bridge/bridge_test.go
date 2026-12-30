@@ -1,4 +1,4 @@
-package update
+package bridge
 
 import (
 	"crypto/sha256"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const (
@@ -102,9 +103,9 @@ func bridgeFixture(meaning HandoffMeaning, prestaged bool) (HandoffPlan, trust.H
 	}
 	if meaning >= HandoffActivating {
 		evidence.Count = 16
-		evidence.Binding = Binding{Intent: "intent", Installation: "install", Operation: "update", Generation: 8,
+		evidence.Binding = update.Binding{Intent: "intent", Installation: "install", Operation: "update", Generation: 8,
 			HealthLink: "health", HealthRevision: 16, HealthProof: "proof", CandidateData: "data"}
-		binding := BindingCommitment(evidence.Binding)
+		binding := update.BindingCommitment(evidence.Binding)
 		staged.State, staged.UpdateBinding = "activating", &binding
 		staged.Predecessor = &trust.HandoffPredecessor{Generation: bridgeSource, Revision: 7}
 		current.Generations[bridgeTarget] = staged
@@ -143,10 +144,10 @@ func TestBridgeHandoffMeaningMatrix(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%02d", row.name, count), func(t *testing.T) {
 				plan, journal, evidence := bridgeFixture(row.meaning, row.prestaged)
 				evidence.Count = count
-				result, reason := BridgeHandoff(plan, journal, evidence)
+				result, reason := Handoff(plan, journal, evidence)
 				_, _, _, meaning, gotCount, continuous := result.Projection()
 				if count < row.minimum || count > row.limit {
-					if reason != BridgeProgress || meaning != 0 {
+					if reason != RefusedProgress || meaning != 0 {
 						t.Fatalf("inadmissible journal/count accepted or wrong reason %q", reason)
 					}
 					return
@@ -190,7 +191,7 @@ func TestBridgeHandoffIndependentPrevious(t *testing.T) {
 				}
 			}
 			evidence.Before = &before
-			bridge, reason := BridgeHandoff(plan, observed, evidence)
+			bridge, reason := Handoff(plan, observed, evidence)
 			_, projection, _, _, _, continuous := bridge.Projection()
 			_, gotBefore, foreign := bridge.Images()
 			if reason != "" || !continuous || gotBefore != expected || projection.Revision != before.Revision ||
@@ -214,42 +215,42 @@ func bridgeChangeRow(name string, mutate func(*trust.HandoffRecord)) bridgeMutat
 func TestBridgeHandoffRejections(t *testing.T) {
 	for _, row := range []struct {
 		name   string
-		reason BridgeReason
+		reason Reason
 		change bridgeMutation
 	}{
-		{"anchor-document-shape", BridgeAnchorPresence, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.StagingAnchor.Document = "" })},
-		{"anchor-installed-shape", BridgeAnchorPresence, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.StagingAnchor.Installed = "" })},
-		{"anchor-document-match", BridgeAnchorAdmission, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.StagingAnchor.Document = strings.Repeat("a", 64) })},
-		{"anchor-installed-match", BridgeAnchorAdmission, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.StagingAnchor.Installed = strings.Repeat("a", 64) })},
-		{"root-floor", BridgeAnchorAdmission, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) { e.Trust.RootSequence-- }},
-		{"delegation-floor", BridgeAnchorAdmission, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) { e.Trust.DelegationSequence-- }},
-		{"current-own-revision", BridgeOwnRevision, bridgeChangeRow(bridgeTarget, func(r *trust.HandoffRecord) { r.Revision-- })},
-		{"history-own-revision", BridgeOwnRevision, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.Revision = 15 })},
-		{"absent-predecessor", BridgePredecessor, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.Predecessor = nil })},
-		{"wrong-predecessor", BridgePredecessor, bridgeChangeRow(bridgeTarget, func(r *trust.HandoffRecord) { r.Predecessor.Revision-- })},
-		{"candidate-data", BridgeBinding, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) {
+		{"anchor-document-shape", RefusedAnchorPresence, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.StagingAnchor.Document = "" })},
+		{"anchor-installed-shape", RefusedAnchorPresence, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.StagingAnchor.Installed = "" })},
+		{"anchor-document-match", RefusedAnchorAdmission, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.StagingAnchor.Document = strings.Repeat("a", 64) })},
+		{"anchor-installed-match", RefusedAnchorAdmission, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.StagingAnchor.Installed = strings.Repeat("a", 64) })},
+		{"root-floor", RefusedAnchorAdmission, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) { e.Trust.RootSequence-- }},
+		{"delegation-floor", RefusedAnchorAdmission, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) { e.Trust.DelegationSequence-- }},
+		{"current-own-revision", RefusedOwnRevision, bridgeChangeRow(bridgeTarget, func(r *trust.HandoffRecord) { r.Revision-- })},
+		{"history-own-revision", RefusedOwnRevision, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.Revision = 15 })},
+		{"absent-predecessor", RefusedPredecessor, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.Predecessor = nil })},
+		{"wrong-predecessor", RefusedPredecessor, bridgeChangeRow(bridgeTarget, func(r *trust.HandoffRecord) { r.Predecessor.Revision-- })},
+		{"candidate-data", RefusedBinding, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) {
 			e.Binding.CandidateData = "different"
 		}},
-		{"empty-binding-proof", BridgeBinding, func(_ *HandoffPlan, j *trust.HandoffJournal, e *HandoffEvidence) {
+		{"empty-binding-proof", RefusedBinding, func(_ *HandoffPlan, j *trust.HandoffJournal, e *HandoffEvidence) {
 			e.Binding.HealthProof = ""
-			*j.Generations[bridgeTarget].UpdateBinding = BindingCommitment(e.Binding)
+			*j.Generations[bridgeTarget].UpdateBinding = update.BindingCommitment(e.Binding)
 		}},
-		{"actual-history-state", BridgePreservation, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.State = "retired" })},
-		{"actual-history-receipt", BridgePreservation, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.Receipt.Args = []string{} })},
-		{"source-receipt", BridgePreservation, bridgeChangeRow(bridgeSource, func(r *trust.HandoffRecord) { r.Receipt.Identity.Inode++ })},
-		{"target-receipt", BridgePreservation, bridgeChangeRow(bridgeTarget, func(r *trust.HandoffRecord) { r.Receipt.Args = []string{} })},
-		{"earlier-binding", BridgePreservation, bridgeChangeRow(bridgeSource, func(r *trust.HandoffRecord) { *r.UpdateBinding = strings.Repeat("a", 64) })},
-		{"signed-entry", BridgeAnchorAdmission, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) {
+		{"actual-history-state", RefusedPreservation, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.State = "retired" })},
+		{"actual-history-receipt", RefusedPreservation, bridgeChangeRow(bridgeOther, func(r *trust.HandoffRecord) { r.Receipt.Args = []string{} })},
+		{"source-receipt", RefusedPreservation, bridgeChangeRow(bridgeSource, func(r *trust.HandoffRecord) { r.Receipt.Identity.Inode++ })},
+		{"target-receipt", RefusedPreservation, bridgeChangeRow(bridgeTarget, func(r *trust.HandoffRecord) { r.Receipt.Args = []string{} })},
+		{"earlier-binding", RefusedPreservation, bridgeChangeRow(bridgeSource, func(r *trust.HandoffRecord) { *r.UpdateBinding = strings.Repeat("a", 64) })},
+		{"signed-entry", RefusedAnchorAdmission, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) {
 			e.Target.Document = strings.Repeat("a", 64)
 		}},
-		{"continuous-before", BridgePreservation, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) { e.Before = &trust.HandoffJournal{} }},
-		{"extra-refresh", BridgeOwnRevision, func(_ *HandoffPlan, j *trust.HandoffJournal, e *HandoffEvidence) {
+		{"continuous-before", RefusedPreservation, func(_ *HandoffPlan, _ *trust.HandoffJournal, e *HandoffEvidence) { e.Before = &trust.HandoffJournal{} }},
+		{"extra-refresh", RefusedOwnRevision, func(_ *HandoffPlan, j *trust.HandoffJournal, e *HandoffEvidence) {
 			j.Revision++
 			r := j.Generations[bridgeTarget]
 			r.Receipt.ActivatedAt = r.Receipt.ActivatedAt.Add(time.Second)
 			e.Receipt = new(*r.Receipt)
 		}},
-		{"rewritten-commit-revision", BridgePreservation, func(_ *HandoffPlan, j *trust.HandoffJournal, _ *HandoffEvidence) {
+		{"rewritten-commit-revision", RefusedPreservation, func(_ *HandoffPlan, j *trust.HandoffJournal, _ *HandoffEvidence) {
 			j.Revision++
 			r := j.Generations[bridgeTarget]
 			r.Revision++
@@ -259,7 +260,7 @@ func TestBridgeHandoffRejections(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			plan, journal, evidence := bridgeFixture(HandoffCommitted, false)
 			row.change(&plan, &journal, &evidence)
-			bridge, reason := BridgeHandoff(plan, journal, evidence)
+			bridge, reason := Handoff(plan, journal, evidence)
 			_, _, _, meaning, _, _ := bridge.Projection()
 			if reason != row.reason || meaning != 0 {
 				t.Fatalf("got reason %q and meaning %d, want reason %q and no evidence", reason, meaning, row.reason)
@@ -273,7 +274,7 @@ func TestBridgeHandoffReasonOrder(t *testing.T) {
 	bridgeChangeRow(bridgeOther, func(row *trust.HandoffRecord) { row.StagingAnchor.Document = "" })(&plan, &journal, &evidence)
 	bridgeChangeRow(bridgeSource, func(row *trust.HandoffRecord) { row.Receipt = nil })(&plan, &journal, &evidence)
 	for range 100 {
-		if _, reason := BridgeHandoff(plan, journal, evidence); reason != BridgeAnchorPresence {
+		if _, reason := Handoff(plan, journal, evidence); reason != RefusedAnchorPresence {
 			t.Fatalf("first row's reason changed to %q", reason)
 		}
 	}
@@ -301,8 +302,8 @@ func TestBridgeHandoffForeignActivation(t *testing.T) {
 			if _, err := trust.HandoffCanonical(observed); err != nil {
 				t.Fatal("foreign activation fixture should satisfy the v2 codec")
 			}
-			if _, reason := BridgeHandoff(plan, observed, evidence); reason != BridgePreservation {
-				t.Fatalf("foreign activation reason = %q, want %q", reason, BridgePreservation)
+			if _, reason := Handoff(plan, observed, evidence); reason != RefusedPreservation {
+				t.Fatalf("foreign activation reason = %q, want %q", reason, RefusedPreservation)
 			}
 		})
 	}
@@ -312,16 +313,16 @@ func TestBridgeHandoffHeadroom(t *testing.T) {
 	for _, row := range []struct {
 		name            string
 		revision, limit uint64
-		want            BridgeReason
+		want            Reason
 	}{
 		{"boundary", math.MaxUint64 - 3, math.MaxUint64, ""},
-		{"overflow", math.MaxUint64 - 2, math.MaxUint64, BridgePreservation},
-		{"reserve-three-even-pre-staged", 12, 14, BridgePreservation},
+		{"overflow", math.MaxUint64 - 2, math.MaxUint64, RefusedPreservation},
+		{"reserve-three-even-pre-staged", 12, 14, RefusedPreservation},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			plan, current, evidence := bridgeFixture(HandoffPreStaged, true)
 			plan.Old.Revision, current.Revision, plan.Limit = row.revision, row.revision, row.limit
-			if _, reason := BridgeHandoff(plan, current, evidence); reason != row.want {
+			if _, reason := Handoff(plan, current, evidence); reason != row.want {
 				t.Fatalf("got reason %q, want %q", reason, row.want)
 			}
 		})
@@ -334,19 +335,19 @@ func TestBridgeHandoffStagedHistoryAndCopy(t *testing.T) {
 	r := current.Generations[bridgeTarget]
 	r.Predecessor = &trust.HandoffPredecessor{}
 	current.Generations[bridgeTarget] = r
-	if _, reason := BridgeHandoff(plan, current, evidence); reason != BridgePredecessor {
+	if _, reason := Handoff(plan, current, evidence); reason != RefusedPredecessor {
 		t.Fatalf("explicit empty staged predecessor yielded %q", reason)
 	}
 	r.Predecessor = nil
 	binding := strings.Repeat("d", 64)
 	r.UpdateBinding = &binding
 	current.Generations[bridgeTarget] = r
-	if _, reason := BridgeHandoff(plan, current, evidence); reason != BridgeBinding {
+	if _, reason := Handoff(plan, current, evidence); reason != RefusedBinding {
 		t.Fatalf("non-null staged binding yielded %q", reason)
 	}
 	r.UpdateBinding = nil
 	current.Generations[bridgeTarget] = r
-	bridge, reason := BridgeHandoff(plan, current, evidence)
+	bridge, reason := Handoff(plan, current, evidence)
 	if reason != "" {
 		t.Fatalf("absent staged predecessor yielded %q", reason)
 	}

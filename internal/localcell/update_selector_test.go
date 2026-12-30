@@ -14,6 +14,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/bridge"
 )
 
 // The fixture supplies separate snapshots for the previous and observed journal.
@@ -73,7 +74,7 @@ func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
 			Identity: trust.HostIdentity{Size: int64(member.Size), Digest: member.Digest},
 		}
 	}
-	plan := update.HandoffPlan{
+	plan := bridge.HandoffPlan{
 		Old: trust.HandoffJournal{Version: 2, Revision: 20, Generations: map[string]trust.HandoffRecord{
 			source: {State: "activated", Revision: 11, Predecessor: &trust.HandoffPredecessor{},
 				Receipt: receipt(source), StagingAnchor: sourceAnchor},
@@ -101,7 +102,7 @@ func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
 	sourceMember, targetMember := member, member
 	sourceMember.Generation, sourceMember.Document = source, sourceAnchor.Document
 	targetMember.Generation, targetMember.Document = target, targetAnchor.Document
-	evidence := update.HandoffEvidence{
+	evidence := bridge.HandoffEvidence{
 		Trust: trust.StateSnapshot{Installed: map[string]trust.InstalledRecord{
 			sourceAnchor.Document: {}, targetAnchor.Document: {},
 		}},
@@ -111,11 +112,11 @@ func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
 	if continuous {
 		evidence.Before = &before
 	}
-	bridge, reason := update.BridgeHandoff(plan, journal, evidence)
+	admitted, reason := bridge.Handoff(plan, journal, evidence)
 	if reason != "" {
 		t.Fatalf("constructing a bridge: %s", reason)
 	}
-	current, previous, old, _, count, retained := bridge.Projection()
+	current, previous, old, _, count, retained := admitted.Projection()
 	input := updateTxnFixture(16)
 	intent := &input.preparation.expected
 	model := &intent.handoff
@@ -128,8 +129,8 @@ func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
 	input.selection.receipt = current.Target.Receipt
 	states := map[string]updateTxnRowState{"activated": updateTxnRowActivated, "activating": updateTxnRowActivating,
 		"superseded": updateTxnRowSuperseded}
-	project := func(image update.HandoffProjection) updateTxnProjection {
-		row := func(r update.HandoffRow, components updateComponentSetIdentity) updateTxnRow {
+	project := func(image bridge.HandoffProjection) updateTxnProjection {
+		row := func(r bridge.HandoffRow, components updateComponentSetIdentity) updateTxnRow {
 			if r.Generation == "" {
 				return updateTxnRow{}
 			}
@@ -152,8 +153,8 @@ func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
 
 func TestUpdateTxnBridgeSelection(t *testing.T) {
 	fresh, retained := updateTxnBridgedFixture(t, false), updateTxnBridgedFixture(t, true)
-	updateTxnWant(t, updateTxnEvaluate(fresh.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
-	updateTxnWant(t, updateTxnEvaluateContinuous(retained), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+	updateTxnWant(t, updateTxnEvaluate(fresh.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
+	updateTxnWant(t, updateTxnEvaluateContinuous(retained), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	for _, row := range []struct {
 		name   string
 		change func(*updateTxnBridgeEvidence)

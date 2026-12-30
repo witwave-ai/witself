@@ -40,7 +40,7 @@ func openWriterSessionWith(ctx context.Context, root string, acquire func(contex
 	return openWriterSessionLooking(ctx, root, os.Lstat, acquire)
 }
 
-func openWriterSessionLooking(ctx context.Context, root string, lstat installationLook, acquire func(context.Context, string) (*sessionFences, error)) (_ *writerSession, err error) {
+func openWriterSessionLooking(ctx context.Context, root string, lstat installationLook, acquire func(context.Context, string) (*sessionFences, error)) (*writerSession, error) {
 	if ctx.Err() != nil {
 		return nil, ReasonStateIO
 	}
@@ -55,6 +55,11 @@ func openWriterSessionLooking(ctx context.Context, root string, lstat installati
 		}
 		return nil, err
 	}
+	return openWriterSessionView(ctx, view, acquire)
+}
+
+// openWriterSessionView takes ownership of the opened root and marker.
+func openWriterSessionView(ctx context.Context, view *installationView, acquire func(context.Context, string) (*sessionFences, error)) (_ *writerSession, err error) {
 	s := &writerSession{installationView: view}
 	defer func() {
 		if err != nil {
@@ -66,7 +71,7 @@ func openWriterSessionLooking(ctx context.Context, root string, lstat installati
 			}
 		}
 	}()
-	s.fences, err = acquire(ctx, physical)
+	s.fences, err = acquire(ctx, view.root)
 	if err != nil {
 		switch {
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

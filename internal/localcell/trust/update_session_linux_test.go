@@ -1,0 +1,294 @@
+package trust
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell"
+)
+
+func updateSessionHolds(t *testing.T, root string) (*InstallationHold, func(context.Context, string) error) {
+	t.Helper()
+	installationHoldUser(t)
+	requireInstallationPublishFixture(t, os.Mkdir(filepath.Join(root, "run"), 0o700))
+	for _, file := range []string{".owner.lock", "run/operation.lock"} {
+		writeSessionFenceFile(t, filepath.Join(root, file))
+	}
+	cell, err := localcell.New(localcell.Config{Root: root})
+	requireInstallationPublishFixture(t, err)
+	marker, err := HoldInstallation(t.Context(), root)
+	requireInstallationPublishFixture(t, err)
+	t.Cleanup(func() { requireInstallationPublishFixture(t, marker.Close()) })
+	pair, err := cell.HoldUpdate(t.Context())
+	requireInstallationPublishFixture(t, err)
+	t.Cleanup(func() { requireInstallationPublishFixture(t, pair.Close()) })
+	return marker, pair.RevalidatePair
+}
+
+func TestUpdateSessionAdmission(t *testing.T) {
+	root := installedRoot(t)
+	marker, pair := updateSessionHolds(t, root)
+	for _, row := range []struct {
+		name   string
+		marker *InstallationHold
+		pair   func(context.Context, string) error
+		id     string
+	}{
+		{"no-marker-hold", nil, pair, marker.ID()},
+		{"no-operation-proof", marker, nil, marker.ID()},
+		{"wrong-installation", marker, pair, "wrong installation"},
+		{"wrong-operation-root", marker, func(_ context.Context, got string) error {
+			if got == root {
+				return ReasonInstallationInvalid
+			}
+			return nil
+		}, marker.ID()},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			err := WithUpdateSession(t.Context(), row.marker, row.pair, row.id, func(UpdateSession, TrustState) error {
+				t.Fatal("callback entered without the expected outer holds")
+				return nil
+			})
+			if err != ReasonInstallationInvalid {
+				t.Fatalf("admission returned %v, want installation_invalid", err)
+			}
+		})
+	}
+}
+
+func TestUpdateSessionMissingFenceAtAdmission(t *testing.T) {
+	for _, name := range sessionFenceTestNames() {
+		t.Run(filepath.Base(name), func(t *testing.T) {
+			root := installedRoot(t)
+			marker, pair := updateSessionHolds(t, root)
+			path := filepath.Join(root, name)
+			requireInstallationPublishFixture(t, os.Remove(path))
+			before := installationSnapshot(t, root)
+			err := WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(UpdateSession, TrustState) error {
+				t.Fatal("callback entered without every session fence")
+				return nil
+			})
+			if err != ReasonInstallationInvalid {
+				t.Fatalf("admission returned %v, want installation_invalid", err)
+			}
+			requireUnchangedInstallation(t, root, before)
+		})
+	}
+}
+
+func TestUpdateSessionGuardLoss(t *testing.T) {
+	names := append([]string{installationMarker, ".owner.lock", "run/operation.lock"}, sessionFenceTestNames()...)
+	for _, name := range names {
+		for _, change := range []string{"missing", "exchanged"} {
+			t.Run(filepath.Base(name)+"/"+change, func(t *testing.T) {
+				root := installedRoot(t)
+				marker, pair := updateSessionHolds(t, root)
+				err := WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(session UpdateSession, _ TrustState) error {
+					prior, err := session.Observe()
+					requireInstallationPublishFixture(t, err)
+					path, saved := filepath.Join(root, name), filepath.Join(filepath.Dir(root), "saved")
+					raw, err := os.ReadFile(path)
+					requireInstallationPublishFixture(t, err)
+					requireInstallationPublishFixture(t, os.Rename(path, saved))
+					if change == "exchanged" {
+						requireInstallationPublishFixture(t, os.WriteFile(path, raw, 0o600))
+					}
+					changed := session.Revalidate(prior.Journal)
+					requireInstallationPublishFixture(t, os.Rename(saved, path))
+					if changed == nil {
+						t.Fatal("revalidation accepted the changed guard")
+					}
+					if _, err := session.Observe(); err != changed {
+						t.Fatal("restoring the original guard revived the session")
+					}
+					return changed
+				})
+				if err == nil {
+					t.Fatal("scope returned success after losing a guard")
+				}
+				requireWriterRoundTrip(t, root)
+			})
+		}
+	}
+}
+
+func TestUpdateSessionRootExchange(t *testing.T) {
+	root := installedRoot(t)
+	marker, pair := updateSessionHolds(t, root)
+	err := WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(session UpdateSession, _ TrustState) error {
+		before, err := session.Observe()
+		requireInstallationPublishFixture(t, err)
+		old := root + "-old"
+		requireInstallationPublishFixture(t, os.Rename(root, old))
+		requireInstallationPublishFixture(t, CreateInstallation(t.Context(), root, marker.ID()))
+		changed := session.Revalidate(before.Journal)
+		requireInstallationPublishFixture(t, os.Rename(root, root+"-replacement"))
+		requireInstallationPublishFixture(t, os.Rename(old, root))
+		if changed != ReasonInstallationInvalid {
+			t.Fatalf("revalidation returned %v for the exchanged physical root", changed)
+		}
+		if _, err := session.Observe(); err != changed {
+			t.Fatal("restoring the physical root revived the session")
+		}
+		return changed
+	})
+	if err != ReasonInstallationInvalid {
+		t.Fatalf("scope returned %v after exchanging the physical root", err)
+	}
+}
+
+func TestUpdateSessionJournalImage(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*HandoffJournal)
+	}{
+		{"revision", func(j *HandoffJournal) { j.Revision++ }},
+		{"membership", func(j *HandoffJournal) { delete(j.Generations, updateReadStaged) }},
+		{"unrelated-row", func(j *HandoffJournal) {
+			j.Generations[updateReadRetired].Receipt.Args = []string{"changed historical row"}
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _, _, _ := updateReadFixture(t)
+			marker, pair := updateSessionHolds(t, root)
+			err := WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(session UpdateSession, verify TrustState) error {
+				before, err := session.Observe()
+				requireInstallationPublishFixture(t, err)
+				requireInstallationPublishFixture(t, session.Revalidate(before.Journal))
+				actual, err := loadHandoff(root)
+				requireInstallationPublishFixture(t, err)
+				row.change(&actual)
+				data, err := encodeHandoffJournal(actual)
+				requireInstallationPublishFixture(t, err)
+				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "payload", "handoff.json"), data, 0o600))
+				if err := session.Revalidate(before.Journal); err != ReasonStateInvalid {
+					t.Fatalf("revalidation returned %v for the changed journal image", err)
+				}
+				if _, err := session.Observe(); err != ReasonStateInvalid {
+					t.Fatal("observation remained usable after exact-image refusal")
+				}
+				if _, err := verify.Load(); err != ReasonStateInvalid {
+					t.Fatal("verification remained usable after exact-image refusal")
+				}
+				return nil
+			})
+			if err != ReasonStateInvalid {
+				t.Fatalf("scope did not preserve the failed comparison: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateSessionRevalidatesBothSides(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		fail int
+	}{
+		{"before", 1}, {"after", 2},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := installedRoot(t)
+			marker, pair := updateSessionHolds(t, root)
+			armed, checks := false, 0
+			lost := errors.New("operation proof expired")
+			proof := func(ctx context.Context, physical string) error {
+				if armed {
+					checks++
+					if checks == row.fail {
+						return lost
+					}
+				}
+				return pair(ctx, physical)
+			}
+			err := WithUpdateSession(t.Context(), marker, proof, marker.ID(), func(session UpdateSession, _ TrustState) error {
+				before, err := session.Observe()
+				requireInstallationPublishFixture(t, err)
+				if row.fail == 1 {
+					path := filepath.Join(root, "payload", "handoff.json")
+					requireInstallationPublishFixture(t, os.WriteFile(path, []byte("invalid journal"), 0o600))
+				}
+				armed = true
+				if err := session.Revalidate(before.Journal); err != lost {
+					t.Fatalf("journal check returned %v instead of the operation proof failure", err)
+				}
+				return nil
+			})
+			if err != lost {
+				t.Fatalf("scope returned %v instead of the operation proof failure", err)
+			}
+		})
+	}
+}
+
+func TestUpdateSessionScopeAndVerification(t *testing.T) {
+	root, journal, state, _ := updateReadFixture(t)
+	marker, pair := updateSessionHolds(t, root)
+	before := installationSnapshot(t, root)
+	var escaped UpdateSession
+	var verifier TrustState
+	checks := 0
+	checkPair := func(ctx context.Context, physical string) error {
+		checks++
+		return pair(ctx, physical)
+	}
+	workErr := errors.New("callback result")
+	err := WithUpdateSession(t.Context(), marker, checkPair, marker.ID(), func(session UpdateSession, verify TrustState) error {
+		escaped, verifier = session, verify
+		got, err := verify.Load()
+		requireInstallationPublishFixture(t, err)
+		if !reflect.DeepEqual(got, state) {
+			t.Fatal("verification state was not seeded from admitted trust")
+		}
+		requireInstallationPublishFixture(t, verify.Update(func(next *StateSnapshot) error {
+			next.RootSequence++
+			clear(next.Installed)
+			return nil
+		}))
+		installed, err := loadTrustState(filepath.Join(root, "trust"), true)
+		requireInstallationPublishFixture(t, err)
+		if !reflect.DeepEqual(installed, state) {
+			t.Fatal("verification transaction persisted installed trust")
+		}
+		updated, err := verify.Load()
+		requireInstallationPublishFixture(t, err)
+		if updated.RootSequence != state.RootSequence+1 || len(updated.Installed) != 0 {
+			t.Fatal("isolated verification transaction did not keep its result")
+		}
+		observed, err := session.Observe()
+		requireInstallationPublishFixture(t, err)
+		if !reflect.DeepEqual(observed.Trust, state) {
+			t.Fatal("verification state changed the committed trust observation")
+		}
+		return workErr
+	})
+	if err != workErr {
+		t.Fatalf("scope returned %v instead of its callback's result", err)
+	}
+	checksAtReturn := checks
+	if _, err := escaped.Observe(); err != ReasonInstallationInvalid {
+		t.Errorf("escaped Observe returned %v", err)
+	}
+	if err := escaped.Revalidate(journal); err != ReasonInstallationInvalid {
+		t.Errorf("escaped Revalidate returned %v", err)
+	}
+	if _, err := verifier.Load(); err != ReasonInstallationInvalid {
+		t.Errorf("escaped verifier Load returned %v", err)
+	}
+	if err := verifier.Update(func(*StateSnapshot) error {
+		t.Error("escaped verifier entered its transaction")
+		return nil
+	}); err != ReasonInstallationInvalid {
+		t.Errorf("escaped verifier Update returned %v", err)
+	}
+	if checks != checksAtReturn {
+		t.Error("escaped capabilities reached the caller's operation proof")
+	}
+	requireUnchangedInstallation(t, root, before)
+	requireInstallationPublishFixture(t, marker.RevalidateInstallation(t.Context(), root))
+	requireInstallationPublishFixture(t, pair(t.Context(), root))
+	requireWriterRoundTrip(t, root)
+}

@@ -161,7 +161,7 @@ func sound(entry Pair) bool {
 		entry.Platform.OS != "linux" || entry.Platform.Arch != "amd64" ||
 		entry.PostgreSQLMajor != 16 || entry.TargetMinMinor < entry.SourceMinMinor ||
 		entry.LayoutVersion <= 0 || entry.PrincipalLayoutVersion < 1 ||
-		len(entry.EligibleSourceSchemas) == 0 || (entry.MigrationDigest != "" && !validDigest(entry.MigrationDigest)) {
+		len(entry.EligibleSourceSchemas) == 0 || (entry.MigrationDigest != "" && !ValidDigest(entry.MigrationDigest)) {
 		return false
 	}
 	for _, source := range entry.EligibleSourceSchemas {
@@ -175,10 +175,11 @@ func sound(entry Pair) bool {
 }
 
 func validSet(set Set) bool {
-	return validDigest(set.ManifestDigest) && set.Channel != "" && set.Sequence != 0 && set.Tag != ""
+	return ValidDigest(set.ManifestDigest) && set.Channel != "" && set.Sequence != 0 && set.Tag != ""
 }
 
-func validDigest(digest string) bool {
+// ValidDigest reports whether digest is a lowercase SHA-256 in hexadecimal.
+func ValidDigest(digest string) bool {
 	if len(digest) != 64 {
 		return false
 	}

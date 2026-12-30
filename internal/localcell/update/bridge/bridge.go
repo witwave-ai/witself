@@ -1,4 +1,7 @@
-package update
+// Package bridge reads one generation journal as evidence about one update. It
+// is apart from package update, which the server and the worker carry, because
+// it needs the trust records.
+package bridge
 
 import (
 	"encoding/json"
@@ -7,20 +10,21 @@ import (
 	"slices"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
-// BridgeReason identifies the first failed journal check.
-type BridgeReason string
+// Reason identifies the first failed journal check.
+type Reason string
 
-// BridgeAnchorPresence through BridgeProgress identify journal refusal reasons.
+// RefusedAnchorPresence through RefusedProgress identify journal refusal reasons.
 const (
-	BridgeAnchorPresence  BridgeReason = "anchor_presence"
-	BridgeAnchorAdmission BridgeReason = "anchor_admission"
-	BridgeOwnRevision     BridgeReason = "own_revision"
-	BridgePredecessor     BridgeReason = "predecessor"
-	BridgeBinding         BridgeReason = "binding"
-	BridgePreservation    BridgeReason = "preservation"
-	BridgeProgress        BridgeReason = "progress"
+	RefusedAnchorPresence  Reason = "anchor_presence"
+	RefusedAnchorAdmission Reason = "anchor_admission"
+	RefusedOwnRevision     Reason = "own_revision"
+	RefusedPredecessor     Reason = "predecessor"
+	RefusedBinding         Reason = "binding"
+	RefusedPreservation    Reason = "preservation"
+	RefusedProgress        Reason = "progress"
 )
 
 // HandoffMeaning identifies the journal's role in this particular operation.
@@ -49,7 +53,7 @@ type HandoffEvidence struct {
 	Trust          trust.StateSnapshot
 	Root           string
 	Source, Target trust.HandoffHostMember
-	Binding        Binding
+	Binding        update.Binding
 	Receipt        *trust.ActivationReceipt
 	Count          uint64
 	Before         *trust.HandoffJournal // Nil for fresh, empty image when continuous without a replacement.
@@ -84,7 +88,7 @@ func (b HandoffBridge) Images() (observed, before, rows string) {
 	return b.journal, b.before, b.rows
 }
 
-func checkHandoffRows(journal trust.HandoffJournal, state trust.StateSnapshot, target string, active uint64) BridgeReason {
+func checkHandoffRows(journal trust.HandoffJournal, state trust.StateSnapshot, target string, active uint64) Reason {
 	for _, name := range slices.Sorted(maps.Keys(journal.Generations)) {
 		row := journal.Generations[name]
 		p, receipt, limit := row.Predecessor, row.Receipt, row.Revision
@@ -98,19 +102,19 @@ func checkHandoffRows(journal trust.HandoffJournal, state trust.StateSnapshot, t
 		staged := row.State == "staged"
 		switch {
 		case !trust.HandoffAnchorPresent(row.StagingAnchor):
-			return BridgeAnchorPresence
+			return RefusedAnchorPresence
 		case !trust.HandoffAnchorAdmitted(row.StagingAnchor, state):
-			return BridgeAnchorAdmission
+			return RefusedAnchorAdmission
 		case completed && (receipt == nil || receipt.Version != 1 || receipt.Generation != name ||
 			row.Revision == 0 || row.Revision > journal.Revision), !completed && (receipt != nil || row.Revision != 0),
 			(row.State == "superseded" || row.State == "retired") && row.Revision >= active:
-			return BridgeOwnRevision
+			return RefusedOwnRevision
 		case staged && p != nil, !staged && (p == nil || p.Revision >= limit):
-			return BridgePredecessor
-		case row.UpdateBinding != nil && (staged || !validDigest(*row.UpdateBinding)):
-			return BridgeBinding
+			return RefusedPredecessor
+		case row.UpdateBinding != nil && (staged || !update.ValidDigest(*row.UpdateBinding)):
+			return RefusedBinding
 		case row.State == "activating" && name != target:
-			return BridgePreservation
+			return RefusedPreservation
 		}
 	}
 	return ""
@@ -176,7 +180,7 @@ func matchesBefore(read trust.HandoffJournal, expected string) bool {
 
 func receiptIdentity(receipt *trust.ActivationReceipt) string {
 	if encoded, err := json.Marshal(receipt); receipt != nil && err == nil {
-		return commitmentDigest(encoded)
+		return update.Digest(encoded)
 	}
 	return ""
 }
@@ -191,7 +195,7 @@ func handoffProjection(journal trust.HandoffJournal, evidence HandoffEvidence, o
 			return HandoffRow{}
 		}
 		row := HandoffRow{Generation: member.Generation, State: record.State, Receipt: receiptIdentity(record.Receipt),
-			Entry: EntryIdentity(member.Generation, record.StagingAnchor.Document, member.Path, member.Role, member.Size, member.Digest)}
+			Entry: update.EntryIdentity(member.Generation, record.StagingAnchor.Document, member.Path, member.Role, member.Size, member.Digest)}
 		if record.UpdateBinding != nil {
 			row.Binding = *record.UpdateBinding
 		}
@@ -200,46 +204,46 @@ func handoffProjection(journal trust.HandoffJournal, evidence HandoffEvidence, o
 	return HandoffProjection{journal.Revision, project(evidence.Source), project(evidence.Target), other}
 }
 
-// BridgeHandoff checks one complete journal and rebuilds its actual before-image.
-func BridgeHandoff(plan HandoffPlan, observed trust.HandoffJournal, evidence HandoffEvidence) (HandoffBridge, BridgeReason) {
+// Handoff checks one complete journal and rebuilds its actual before-image.
+func Handoff(plan HandoffPlan, observed trust.HandoffJournal, evidence HandoffEvidence) (HandoffBridge, Reason) {
 	source, target := observed.Generations[plan.Source], observed.Generations[plan.Target]
 	oldSource, oldTarget := plan.Old.Generations[plan.Source], plan.Old.Generations[plan.Target]
 	old, err := trust.HandoffCanonical(plan.Old)
 	if err != nil || plan.Source == plan.Target || oldSource.State != "activated" ||
 		(oldTarget.State != "" && (oldTarget.State != "staged" || oldTarget.StagingAnchor != plan.TargetAnchor)) ||
 		plan.Old.Revision == 0 || plan.Old.Revision > math.MaxUint64-3 || plan.Limit < plan.Old.Revision+3 {
-		return HandoffBridge{}, BridgePreservation
+		return HandoffBridge{}, RefusedPreservation
 	}
 	if reason := checkHandoffRows(observed, evidence.Trust, plan.Target, max(source.Revision, target.Revision)); reason != "" {
 		return HandoffBridge{}, reason
 	}
 	meaning := handoffMeaning(target.State, oldTarget.State == "staged", evidence.Count)
 	if meaning == 0 {
-		return HandoffBridge{}, BridgeProgress
+		return HandoffBridge{}, RefusedProgress
 	}
 	claim := trust.HandoffPredecessor{Generation: plan.Source, Revision: oldSource.Revision}
 	b := evidence.Binding
-	binding := BindingCommitment(b)
+	binding := update.BindingCommitment(b)
 	bound, committed := meaning >= HandoffActivating, meaning == HandoffCommitted
 	current, canonicalErr := trust.HandoffCanonical(observed)
 	switch {
 	case evidence.Source.Generation != plan.Source || evidence.Target.Generation != plan.Target ||
 		evidence.Source.Document != source.StagingAnchor.Document || evidence.Target.Document != plan.TargetAnchor.Document:
-		return HandoffBridge{}, BridgeAnchorAdmission
+		return HandoffBridge{}, RefusedAnchorAdmission
 	case bound && (target.Predecessor == nil || *target.Predecessor != claim):
-		return HandoffBridge{}, BridgePredecessor
-	case !bound && b != (Binding{}), bound && (target.UpdateBinding == nil || *target.UpdateBinding != binding ||
+		return HandoffBridge{}, RefusedPredecessor
+	case !bound && b != (update.Binding{}), bound && (target.UpdateBinding == nil || *target.UpdateBinding != binding ||
 		b.Generation == 0 || b.HealthRevision != 16 || b.Intent == "" || b.Installation == "" || b.Operation == "" ||
 		b.HealthLink == "" || b.HealthProof == "" || b.CandidateData == "" || b.HealthProof == b.Intent || b.HealthProof == b.HealthLink):
-		return HandoffBridge{}, BridgeBinding
+		return HandoffBridge{}, RefusedBinding
 	case committed && target.Revision != observed.Revision:
-		return HandoffBridge{}, BridgeOwnRevision
+		return HandoffBridge{}, RefusedOwnRevision
 	case canonicalErr != nil, meaning != HandoffOld && target.StagingAnchor != plan.TargetAnchor,
 		!trust.HandoffReceiptMatches(evidence.Root, source.Receipt, evidence.Source),
 		!committed && evidence.Receipt != nil, committed && (source.State != "superseded" ||
 			!trust.HandoffReceiptMatches(evidence.Root, target.Receipt, evidence.Target) ||
 			evidence.Receipt == nil || receiptIdentity(target.Receipt) != receiptIdentity(evidence.Receipt)):
-		return HandoffBridge{}, BridgePreservation
+		return HandoffBridge{}, RefusedPreservation
 	}
 	var before trust.HandoffJournal
 	previous, actual, expected := "", current, old
@@ -251,13 +255,13 @@ func BridgeHandoff(plan HandoffPlan, observed trust.HandoffJournal, evidence Han
 		actual = previous
 	}
 	if actual == "" || actual != expected || (evidence.Before != nil && !matchesBefore(*evidence.Before, previous)) {
-		return HandoffBridge{}, BridgePreservation
+		return HandoffBridge{}, RefusedPreservation
 	}
 	rows, err := trust.HandoffRemaining(current, plan.Source, plan.Target)
 	if err != nil {
-		return HandoffBridge{}, BridgePreservation
+		return HandoffBridge{}, RefusedPreservation
 	}
-	other := commitmentDigest([]byte(rows))
+	other := update.Digest([]byte(rows))
 	return HandoffBridge{
 		current: handoffProjection(observed, evidence, other), previous: handoffProjection(before, evidence, other),
 		old: handoffProjection(plan.Old, evidence, other), journal: current, before: previous, rows: rows,

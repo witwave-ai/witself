@@ -290,11 +290,14 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 	}
 }
 
-// Catch acquisition calls, method values and direct construction of either
-// hold. The operation log can borrow the pair at the named type positions.
+// Catch calls and function values of the hold and session entry points, and
+// direct construction of their types. The named files of the unwired update may
+// keep, borrow and check a hold which their caller took.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
+	const session = "internal/localcell/trust/update_session_linux.go"
+	const reader = "internal/localcell/trust/update_read.go"
 	const log = "internal/localcell/update_log.go"
 	repo := os.DirFS(filepath.Join("..", ".."))
 	fset := token.NewFileSet()
@@ -322,26 +325,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
-				var borrowed *ast.Ident
-				if path == log {
-					var fields []*ast.Field
-					switch part := node.(type) {
-					case *ast.FuncDecl:
-						if slices.Contains([]string{"(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog"}, owner) {
-							fields = part.Type.Params.List
-						}
-					case *ast.TypeSpec:
-						if proof, ok := part.Type.(*ast.StructType); ok && owner == "updateLogClosure" {
-							fields = proof.Fields.List
-						}
-					}
-					for _, field := range fields {
-						if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == "hold" {
-							borrowed, _ = pointer.X.(*ast.Ident)
-						}
-					}
-				}
-				if function, ok := node.(*ast.FuncDecl); ok && (path == pair || path == record) {
+				entryDeclaration := path == session && owner == "WithUpdateSession" || path == reader && owner == "readUpdateTrust"
+				if function, ok := node.(*ast.FuncDecl); ok && (path == pair || path == record || entryDeclaration) {
 					if function.Body == nil {
 						return
 					}
@@ -354,16 +339,25 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					}
 					var referenced bool
 					switch id.Name {
-					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "RevalidatePair":
+					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession":
 						referenced = true
+					case "RevalidatePair":
+						referenced = path != "internal/localcell/update_owner.go" || owner != "(*Cell).readUpdateStableOwner"
+					case "updateSettled":
+						// No step settles an operation yet, so nothing may attest it.
+						referenced = path != log || owner != "updateSettled" && owner != "updateLogClosure"
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "RevalidateInstallation":
-						referenced = path != record || owner != "HoldInstallation"
+						referenced = (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession")
 					case "UpdateHold":
-						referenced = path != pair && id != retainedHoldType && id != borrowed
+						referenced = path != pair && id != retainedHoldType
 					case "InstallationHold":
-						referenced = path != record
+						referenced = path != record && id != retainedHoldType
+					case "UpdateSession":
+						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
+					case "readUpdateTrust":
+						referenced = path != session || owner != "(*updateSession).observe"
 					}
 					if referenced {
 						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
@@ -386,11 +380,13 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 	switch declaration := node.(type) {
 	case *ast.FuncDecl:
 		if path == "internal/localcell/update_store.go" && owner == "newUpdateStore" ||
-			path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner" {
+			path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner" ||
+			path == "internal/localcell/update_log.go" && slices.Contains([]string{"(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog"}, owner) {
 			fields = declaration.Type.Params.List
 		}
 	case *ast.TypeSpec:
-		if structure, ok := declaration.Type.(*ast.StructType); ok && path == "internal/localcell/update_store.go" && owner == "updateStore" {
+		if structure, ok := declaration.Type.(*ast.StructType); ok && (path == "internal/localcell/update_store.go" && owner == "updateStore" ||
+			path == "internal/localcell/update_log.go" && owner == "updateLogClosure") {
 			fields = structure.Fields.List
 		}
 	}
