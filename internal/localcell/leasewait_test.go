@@ -1303,8 +1303,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	for _, row := range []struct{ name, file, before, after, want string }{
 		{"exit_admission_transaction", "service_control_exit.go", "c.validateHostExitEnvelope(admissionCtx, envelope, listener)", "c.validateHostExitEnvelope(ctx, envelope, listener)", "lease_wait_live:service_control_exit.go:(*Cell).serveHostExit"},
 		{"exit_drain_reassigned", "service_control_exit.go", "defer cancel()\n\terr := retryServiceContention(drainCtx", "defer cancel()\n\tdrainCtx = ctx\n\terr := retryServiceContention(drainCtx", "lease_wait_live:service_control_exit.go:(*supervisor).finishHostExit"},
-		{"health_first_tree_detached", "service_health.go", "if err := c.serviceLiveTree(ctx);", "if err := c.serviceLiveTree(context.Background());", "lease_wait_placeholder:service_health.go:(*Cell).ServiceHealth"},
-		{"health_last_tree_parent", "service_health.go", "return c.serviceLiveTree(ctx)", "return c.serviceLiveTree(parent)", "lease_wait_placeholder:service_health.go:(*Cell).ServiceHealth"},
+		{"health_first_tree_detached", "service_health.go", "live, err := c.serviceLiveTree(ctx)", "live, err := c.serviceLiveTree(context.Background())", "lease_wait_placeholder:service_health.go:(*Cell).ServiceHealth"},
+		{"health_last_tree_parent", "service_health.go", "last, err := c.serviceLiveTree(ctx)", "last, err := c.serviceLiveTree(parent)", "lease_wait_placeholder:service_health.go:(*Cell).ServiceHealth"},
 		{"health_timeout_detached", "service_health.go", "ctx, cancel := c.deadline(parent)", "ctx, cancel := c.deadline(context.Background())", "lease_wait_live:service_health.go:(*Cell).ServiceHealth"},
 		{"boot_closure_detached", "service_supervisor.go", "c.acquireServiceLeaseWithBoot(ctx, d, s.hooks.boot)", "c.acquireServiceLeaseWithBoot(context.Background(), d, s.hooks.boot)", "lease_wait_live:service_supervisor.go:(*Cell).Run"},
 		{"admission_lock", "service_adapter_admission.go", "lock, err = cell.own(ctx, false)", "lock, err = cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},

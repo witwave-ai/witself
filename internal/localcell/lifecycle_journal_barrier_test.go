@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 func lifecycleWriterFixture(t *testing.T, op string, binaries Binaries) (*retainedFixture, func() error) {
@@ -62,6 +66,194 @@ func lifecycleWriterFixture(t *testing.T, op string, binaries Binaries) (*retain
 // PostgreSQL tools while recording the actual sync calls inside the package.
 func CheckLifecycleInstallBarrierForTest(t *testing.T, binaries Binaries) {
 	checkLifecycleWriterBarrier(t, "install", binaries)
+	t.Run("pg-stop-durability", func(t *testing.T) {
+		for _, fail := range []bool{false, true} {
+			name := "success"
+			if fail {
+				name = "sync-failure"
+			}
+			t.Run(name, func(t *testing.T) { checkInstallPostgresStopSync(t, binaries, fail, false) })
+		}
+		t.Run("managed-first-owner", func(t *testing.T) { checkInstallPostgresStopSync(t, binaries, false, true) })
+		t.Run("managed-first-owner-sync-failure", func(t *testing.T) { checkInstallPostgresStopSync(t, binaries, true, true) })
+	})
+}
+
+func checkInstallPostgresStopSync(t *testing.T, binaries Binaries, fail, managed bool) {
+	t.Helper()
+	f, install := lifecycleWriterFixture(t, "install", binaries)
+	c := f.cell
+	var extraSteps []string
+	if managed {
+		options := managedBarrierInstallOptions(t, c)
+		install = func() error { return c.Install(t.Context(), options) }
+		extraSteps = append(slices.Clone(selectedInstallSteps), "first_owner")
+	}
+	previous := installPostgresSyncForTest
+	t.Cleanup(func() { installPostgresSyncForTest = previous })
+	calls := 0
+	installPostgresSyncForTest = func(path string) error {
+		calls++
+		if path != c.path("pg") {
+			t.Fatal("install stop synced a directory other than pg")
+		}
+		if got := retainedRead(t, c, "fixture-events"); string(got) != "postgres-start\npostgres-stop\n" {
+			t.Fatal("install synced pg before PostgreSQL stopped")
+		}
+		if _, err := os.Lstat(c.path("pg", "postmaster.pid")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("install synced pg before postmaster.pid disappeared")
+		}
+		progress, err := c.readJournal(t.Context())
+		if err != nil || progress.pending == nil || progress.pending.Operation != "install" || progress.pending.Step != "stop" || progress.done["stop"] {
+			t.Fatal("install did not sync pg between the stop's started and done lines")
+		}
+		if managed && !progress.done["first_owner"] {
+			t.Fatal("managed install synced pg before the first-owner transaction completed")
+		}
+		if fail {
+			return errors.New("injected pg directory sync failure")
+		}
+		return syncDirectory(path)
+	}
+	err := install()
+	if fail && !checkpointSameError(err, "local cell install: stop failed") {
+		t.Fatalf("install returned %v after a pg sync failure, want stop failure", err)
+	}
+	if !fail && err != nil {
+		t.Fatalf("install failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("install stop synced pg %d times, want once", calls)
+	}
+	if !fail {
+		assertLifecycleRecords(t, f, "install", extraSteps...)
+		return
+	}
+	entries, ok := journalDirectorySyncLines(retainedRead(t, c, repairLog)[len(f.prefix):])
+	if !ok || len(entries) == 0 || entries[len(entries)-1].Step != "stop" || entries[len(entries)-1].State != "failed" {
+		t.Fatal("install did not end its journal with a stop failure")
+	}
+	manifest, err := readManifest(t.Context(), c.cfg.Root)
+	if err != nil || manifest.Installed {
+		t.Fatal("install published a completed manifest after a pg sync failure")
+	}
+}
+
+func managedBarrierInstallOptions(t *testing.T, c *Cell) InstallOptions {
+	t.Helper()
+	if testWriteFile(c.path(".witself-installation.json"), []byte("record"), 0o600) != nil {
+		t.Fatal("cannot mark the fixture as a recorded install")
+	}
+	profile := filepath.Join(t.TempDir(), "pg_service.conf")
+	if err := os.WriteFile(profile, []byte("[first-owner]\ndefault_query_exec_mode=simple_protocol\n"), 0o600); err != nil {
+		t.Fatal("cannot select the first-owner wire protocol")
+	}
+	t.Setenv("PGSERVICE", "first-owner")
+	t.Setenv("PGSERVICEFILE", profile)
+	port := firstOwnerBarrierWire(t)
+	var calls int
+	c.installerPrincipals = recordingPrincipalOperations(&calls)
+	var restorePort func()
+	c.installerPrincipals.verify = func(_ context.Context, m *Manifest) error {
+		// The process fixture holds the actual postmaster port. Route only the
+		// first-owner database connection to the separate transaction fixture.
+		previous := m.Ports.Postgres
+		m.Ports.Postgres = port
+		restorePort = func() { m.Ports.Postgres = previous }
+		return nil
+	}
+	return InstallOptions{
+		ManagedPrincipals: true,
+		InstallationID:    "lc_test",
+		FirstOwner: func(_ context.Context, tx pgx.Tx) error {
+			if tx.Conn().PgConn().TxStatus() != 'T' {
+				return errors.New("first owner did not run in a transaction")
+			}
+			restorePort()
+			return nil
+		},
+	}
+}
+
+func firstOwnerBarrierWire(t *testing.T) int {
+	t.Helper()
+	var config net.ListenConfig
+	listener, err := config.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("cannot listen for the synthetic first-owner transaction")
+	}
+	done := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			defer func() { _ = conn.Close() }()
+			err = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			if err == nil {
+				err = serveFirstOwnerBarrier(conn)
+			}
+		}
+		done <- err
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		if err := <-done; err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("first-owner wire: %v", err)
+		}
+	})
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+func serveFirstOwnerBarrier(conn net.Conn) error {
+	wire := pgproto3.NewBackend(conn, conn)
+	message, err := wire.ReceiveStartupMessage()
+	if err != nil {
+		return err
+	}
+	startup, ok := message.(*pgproto3.StartupMessage)
+	if !ok || startup.Parameters["user"] != "localcell" || startup.Parameters["database"] != localDatabaseName {
+		return errors.New("unexpected first-owner startup")
+	}
+	wire.Send(&pgproto3.AuthenticationOk{})
+	wire.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
+	wire.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
+	status := byte('I')
+	for {
+		wire.Send(&pgproto3.ReadyForQuery{TxStatus: status})
+		if err := wire.Flush(); err != nil {
+			return err
+		}
+		message, err := wire.Receive()
+		if err != nil {
+			return err
+		}
+		if _, ok := message.(*pgproto3.Terminate); ok {
+			return nil
+		}
+		query, ok := message.(*pgproto3.Query)
+		if !ok {
+			return errors.New("expected a simple first-owner query")
+		}
+		var tag string
+		switch {
+		case query.String == "SELECT current_user, session_user, current_database()":
+			var fields []pgproto3.FieldDescription
+			for _, name := range []string{"current_user", "session_user", "current_database"} {
+				fields = append(fields, pgproto3.FieldDescription{Name: []byte(name), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1})
+			}
+			wire.Send(&pgproto3.RowDescription{Fields: fields})
+			wire.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("localcell"), []byte("localcell"), []byte(localDatabaseName)}})
+			tag = "SELECT 1"
+		case status == 'I' && query.String == "begin":
+			tag, status = "BEGIN", 'T'
+		case status == 'T' && strings.HasPrefix(query.String, "SET LOCAL "):
+			tag = "SET"
+		case status == 'T' && query.String == "commit":
+			tag, status = "COMMIT", 'I'
+		default:
+			return errors.New("unexpected first-owner query")
+		}
+		wire.Send(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
+	}
 }
 
 func TestLifecycleJournalBarrier(t *testing.T) {
@@ -149,7 +341,7 @@ func assertWriterPrefix(t *testing.T, f *retainedFixture, trace *barrierTrace) {
 	drillAssert(t, trace.prefix, "writer settled the prefix through the wrong descriptor")
 }
 
-func assertLifecycleRecords(t *testing.T, f *retainedFixture, op string) {
+func assertLifecycleRecords(t *testing.T, f *retainedFixture, op string, beforeInstallStop ...string) {
 	t.Helper()
 	steps := map[string][]string{
 		"install":   {"manifest", "password", "initdb", "configure", "postgres", "database", "stop"},
@@ -158,6 +350,7 @@ func assertLifecycleRecords(t *testing.T, f *retainedFixture, op string) {
 		"remove":    {"stop", "runtime_cleanup"},
 		"reinstall": {"postgres", "verified", "stop", "readmitted"},
 	}
+	steps["install"] = slices.Insert(steps["install"], len(steps["install"])-1, beforeInstallStop...)
 	want := []string{op + "/operation/started"}
 	for _, step := range steps[op] {
 		want = append(want, op+"/"+step+"/started", op+"/"+step+"/done")

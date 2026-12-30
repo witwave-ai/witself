@@ -1233,7 +1233,11 @@ runs for 10 minutes. Both settings apply only with `WITSELF_RUNTIME=local`.
 Under the local runtime configuration, `GET /readyz` returns HTTP 200 with
 `ok\n` only when the store pings, the attached database's applied Goose schema
 version equals the compiled store schema version, and the bootstrap account
-exists and is active. A failed check returns HTTP 503. When
+exists and is active. A failed check returns HTTP 503. Both answers, of the
+server and of the worker, carry the header `X-Witself-Process-ID` with the
+decimal process ID of the answering program: a local cell counts only the answer
+of the program that it started itself, because another cell's program can hold
+the same port. The header is no proof against a hostile local program. When
 `WITSELF_LOCAL_ACCOUNT_ID` is set, startup also requires the bootstrap account
 id to match it; a refusal names the variable without exposing its value.
 The worker requires an already-created active default account; start the server
@@ -1246,10 +1250,10 @@ that version differs from the compiled version and readiness fails. If the
 applied schema cannot be read, the local version endpoint returns HTTP 503
 with a value-free error instead of substituting the compiled version.
 
-Hosted server health and version behavior remains unchanged: `/readyz` uses the
-existing readiness callback (a store ping when a database is configured and
-unconditional readiness otherwise), and `/v1/version` reports the compiled
-store schema version. `/livez`, `/startupz`, and `/healthz` remain independent
+Hosted server health and version behavior remains unchanged: `/readyz` does not
+name its process and uses the existing readiness callback (a store ping when a
+database is configured and unconditional readiness otherwise), and
+`/v1/version` reports the compiled store schema version. `/livez`, `/startupz`, and `/healthz` remain independent
 of database readiness in both configurations.
 
 Auth session routes are for CLI-initiated browser/device-code login when

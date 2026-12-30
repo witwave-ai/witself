@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -63,6 +65,40 @@ func TestHostedRuntimeConfigAndEndpointSnapshots(t *testing.T) {
 				t.Fatal("hosted readiness response bytes changed")
 			}
 		})
+	}
+}
+
+// The local cell that started this program reads its process ID from the
+// readiness answer, ready or not. Hosted answers stay without it.
+func TestReadinessNamesTheProcessOnlyInTheLocalRuntime(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+			t.Run(fmt.Sprintf("local_%t/%d", local, status), func(t *testing.T) {
+				handler := runtimeHealthMux(Config{LocalRuntime: local, Ready: func(context.Context) error {
+					if status != http.StatusOK {
+						return errors.New("db down")
+					}
+					return nil
+				}})
+				var want []string
+				if local {
+					want = []string{strconv.Itoa(os.Getpid())}
+				}
+				for _, path := range []string{"/readyz", "/livez", "/startupz", "/healthz"} {
+					w := httptest.NewRecorder()
+					handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+					if path == "/readyz" && w.Code != status {
+						t.Fatal("the process ID changed the readiness status")
+					}
+					if path != "/readyz" {
+						want = nil
+					}
+					if !slices.Equal(w.Header().Values("X-Witself-Process-ID"), want) {
+						t.Fatalf("%s names the wrong process, or names one where it must not", path)
+					}
+				}
+			})
+		}
 	}
 }
 

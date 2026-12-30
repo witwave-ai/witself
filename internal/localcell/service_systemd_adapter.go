@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -73,6 +74,7 @@ type systemdUserAdapter struct {
 	removeFile                                        func(string) error
 	writeUnit                                         func(*os.File, []byte) error
 	syncDir                                           func(string) error
+	openDirForSync                                    func(string) (*os.File, error)
 	unavailable                                       bool
 }
 
@@ -104,6 +106,18 @@ func (a *systemdUserAdapter) sync(path string) error {
 		return a.syncDir(path)
 	}
 	return syncDirectory(path)
+}
+
+func (a *systemdUserAdapter) openSyncDirectory(path string, existing bool) (*os.File, error) {
+	open := a.openDirForSync
+	if open == nil {
+		open = os.Open
+	}
+	dir, err := open(path + string(filepath.Separator) + ".")
+	if err != nil && (!existing || !errors.Is(err, os.ErrPermission)) {
+		return nil, errors.New("cannot open local cell directory for sync")
+	}
+	return dir, nil
 }
 
 func (a *systemdUserAdapter) capability(ctx context.Context) error {
@@ -195,6 +209,9 @@ func (a *systemdUserAdapter) inspectDirectories(create bool) error {
 	}
 	path := base
 	parts := append([]string{""}, strings.Split(rel, string(filepath.Separator))...)
+	external := base != a.home
+	var held *os.File
+	defer func() { _ = held.Close() }()
 	for i, part := range parts {
 		step := fmt.Sprintf("unit_dir_walk:%d:", i)
 		parent := path
@@ -210,7 +227,13 @@ func (a *systemdUserAdapter) inspectDirectories(create bool) error {
 			if !create {
 				return nil
 			}
-			if err := os.Mkdir(path, 0o700); err != nil {
+			if external {
+				held, err = a.openSyncDirectory(parent, false)
+				if err != nil {
+					return a.commandError(ErrServiceRegistrationFailed, step+"sync", err, "")
+				}
+			}
+			if err := os.Mkdir(path, 0o700); err != nil && (!external || !errors.Is(err, os.ErrExist)) {
 				return a.commandError(ErrServiceManagerUnavailable, step+"mkdir", err, "")
 			}
 			info, err = a.lstat(path)
@@ -229,6 +252,43 @@ func (a *systemdUserAdapter) inspectDirectories(create bool) error {
 		}
 		if !a.directoryAccessible(path, i == len(parts)-1) {
 			return serviceSystemdError(ErrServiceManagerUnavailable, step+"access", "required_access_denied")
+		}
+		if create && (path != base || external) {
+			// A previous registration can have created this name without persisting it.
+			if external && held == nil {
+				if i == 0 {
+					parent = filepath.Dir(base)
+				}
+				held, err = a.openSyncDirectory(parent, true)
+				if err == nil && held == nil {
+					continue
+				}
+			}
+			if held != nil {
+				if i == 0 {
+					parentInfo, statErr := held.Stat()
+					if statErr != nil {
+						return a.commandError(ErrServiceRegistrationFailed, step+"sync", errors.New("cannot sync local cell directory"), "")
+					}
+					if info.Sys().(*syscall.Stat_t).Dev != parentInfo.Sys().(*syscall.Stat_t).Dev {
+						_ = held.Close()
+						held = nil
+						continue
+					}
+				}
+				if a.syncDir != nil {
+					err = a.syncDir(parent)
+				} else if err = held.Sync(); err != nil {
+					err = errors.New("cannot sync local cell directory")
+				}
+				_ = held.Close()
+				held = nil
+			} else if err == nil {
+				err = a.sync(parent)
+			}
+			if err != nil {
+				return a.commandError(ErrServiceRegistrationFailed, step+"sync", err, "")
+			}
 		}
 	}
 	return nil

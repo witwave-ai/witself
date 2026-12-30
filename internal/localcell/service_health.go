@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"time"
@@ -74,7 +75,8 @@ func (c *Cell) ServiceHealth(parent context.Context) (result error) {
 	if err := c.serviceStartFence(ctx); err != nil {
 		return serviceContextReadFailure(ctx, err, errServiceHealth)
 	}
-	if err := c.serviceLiveTree(ctx); err != nil {
+	live, err := c.serviceLiveTree(ctx)
+	if err != nil {
 		return err
 	}
 	m, err := readManifest(ctx, c.cfg.Root)
@@ -113,11 +115,16 @@ func (c *Cell) ServiceHealth(parent context.Context) (result error) {
 		return err
 	}
 	site = serviceHealthStep(ctx, "health_ready")
-	if !ready(ctx, client, m.Ports.ServerHealth) || !ready(ctx, client, m.Ports.WorkerHealth) {
+	if !ready(ctx, client, m.Ports.ServerHealth, live["server"]) || !ready(ctx, client, m.Ports.WorkerHealth, live["worker"]) {
 		return errServiceHealth
 	}
 	site = serviceHealthStep(ctx, "health_tree")
-	return c.serviceLiveTree(ctx)
+	last, err := c.serviceLiveTree(ctx)
+	if err == nil && !maps.Equal(live, last) {
+		// A record that changed in between names a program that did not answer.
+		return errServiceHealth
+	}
+	return err
 }
 
 func (c *Cell) healthDSN(ctx context.Context, m *Manifest) (string, error) {
@@ -157,17 +164,21 @@ func (c *Cell) healthStore(ctx context.Context, m *Manifest) (*store.Store, erro
 	return st, nil
 }
 
-func (c *Cell) serviceLiveTree(ctx context.Context) error {
+// serviceLiveTree returns the process ID of every component, each of which it
+// found alive under its own record.
+func (c *Cell) serviceLiveTree(ctx context.Context) (map[string]int, error) {
 	if err := c.verifyAll(ctx); err != nil {
-		return serviceContextReadFailure(ctx, err, errServiceHealth)
+		return nil, serviceContextReadFailure(ctx, err, errServiceHealth)
 	}
+	live := make(map[string]int, 3)
 	for _, component := range []string{"postgres", "server", "worker"} {
 		s, err := c.processState(ctx, component)
 		if err != nil || !s.Alive || !s.Matches {
-			return serviceContextReadFailure(ctx, err, errServiceHealth)
+			return nil, serviceContextReadFailure(ctx, err, errServiceHealth)
 		}
+		live[component] = s.PID
 	}
-	return nil
+	return live, nil
 }
 
 // The current API has no health-only token profile. Use the existing operator

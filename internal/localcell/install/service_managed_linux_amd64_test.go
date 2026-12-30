@@ -451,7 +451,12 @@ func managedAlive(t *testing.T, fd int) bool {
 
 func managedProcessAlive(fd, timeoutMS int) (bool, error) {
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	deadline := time.Now().Add(time.Duration(timeoutMS) * time.Millisecond)
 	n, err := unix.Poll(poll, timeoutMS)
+	// The Go runtime interrupts its own threads, so also a poll that waits for nothing.
+	for errors.Is(err, unix.EINTR) {
+		n, err = unix.Poll(poll, int(max(0, time.Until(deadline).Milliseconds())))
+	}
 	if err == nil && n > 0 && poll[0].Revents&unix.POLLIN == 0 {
 		err = errors.New("unexpected process handle event")
 	}
@@ -562,8 +567,15 @@ func (s *managedService) openChild(ctx context.Context, name string, p localcell
 	observed, inspectErr := s.cell.Inspect(ctx)
 	after, readErr := os.ReadFile(path)
 	alive, pollErr := managedProcessAlive(fd, 0)
-	if inspectErr != nil || observed.Processes[name] != p || readErr != nil || !bytes.Equal(before, after) || pollErr != nil || !alive {
-		t.Fatal("fixture process record or handle changed during proof for " + name)
+	switch {
+	case inspectErr != nil:
+		t.Fatalf("could not inspect the fixture during the proof for %s: %v", name, inspectErr)
+	case observed.Processes[name] != p:
+		t.Fatalf("fixture process state changed during the proof for %s: %+v, then %+v", name, p, observed.Processes[name])
+	case readErr != nil || !bytes.Equal(before, after):
+		t.Fatal("fixture process record changed during the proof for " + name)
+	case pollErr != nil || !alive:
+		t.Fatalf("fixture process handle during the proof for %s: alive %t, error %v", name, alive, pollErr)
 	}
 	proven = true
 	return managedChild{record: record, fd: fd}

@@ -347,7 +347,8 @@ func removeChild(t *testing.T) int {
 func removeChildIdentity(t *testing.T, pid int) (string, bool) {
 	t.Helper()
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if errors.Is(err, os.ErrNotExist) {
+	// A process that ends between the open and the read is ESRCH, not ENOENT.
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
 		return "", false
 	}
 	removeMust(t, err)

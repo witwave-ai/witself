@@ -238,7 +238,17 @@ func (c *Cell) Install(ctx context.Context, options InstallOptions) error {
 		steps = append(steps, installStep{"first_owner", func() error { return c.installFirstOwner(ctx, m, options.FirstOwner) }})
 	}
 	if !options.LeaveRunning {
-		steps = append(steps, installStep{"stop", func() error { return c.stopAll(ctx) }})
+		steps = append(steps, installStep{"stop", func() error {
+			if err := c.stopAll(ctx); err != nil {
+				return err
+			}
+			// Acknowledge the stop only after PostgreSQL's PID-file removal is durable.
+			sync := installPostgresSyncForTest
+			if sync == nil {
+				sync = syncDirectory
+			}
+			return sync(c.path("pg"))
+		}})
 	}
 	for _, step := range steps {
 		if err := c.step(context.Background(), "install", step.name, step.run); err != nil {
@@ -274,6 +284,8 @@ func (c *Cell) Install(ctx context.Context, options InstallOptions) error {
 	}
 	return c.journal(context.Background(), "install", "operation", "done")
 }
+
+var installPostgresSyncForTest func(string) error
 
 // installerStartOperations replaces only external startup boundaries in package
 // tests. Nil per-Cell state uses the same production operations for every phase.
@@ -885,8 +897,8 @@ func (c *Cell) Status(ctx context.Context) (Status, error) {
 		}
 	}
 	server, worker := inspection.Processes["server"], inspection.Processes["worker"]
-	result.ServerReady = server.Alive && server.Matches && ready(ctx, client, m.Ports.ServerHealth)
-	result.WorkerReady = worker.Alive && worker.Matches && ready(ctx, client, m.Ports.WorkerHealth)
+	result.ServerReady = server.Alive && server.Matches && ready(ctx, client, m.Ports.ServerHealth, server.PID)
+	result.WorkerReady = worker.Alive && worker.Matches && ready(ctx, client, m.Ports.WorkerHealth, worker.PID)
 	// Readiness cannot survive a process exit or identity change during HTTP.
 	for _, component := range []struct {
 		name  string

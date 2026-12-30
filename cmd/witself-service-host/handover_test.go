@@ -368,7 +368,7 @@ const handoverExecutionBody = `{
 	if protectDescriptors(unix.CloseRange) != nil {
 		return trust.ReasonHandoverFailed
 	}
-	if restoreStopDefaults() != nil {
+	if hostentry.RestoreStopDefaults() != nil {
 		return trust.ReasonHandoverFailed
 	}
 	_ = execute(host, os.Args, append(os.Environ(), handoverMarker+"=1"))
@@ -487,7 +487,7 @@ func TestHostHandoverExecutionSourceControls(t *testing.T) {
 		{"restore", "&saved, nil", "nil, nil"},
 		{"mask", "&unix.Sigset_t{}, &saved", "nil, &saved"},
 		{"sweep", "protectDescriptors(unix.CloseRange)", "skipSweep()"},
-		{"stop_defaults", "restoreStopDefaults()", "skipDefaults()"},
+		{"stop_defaults", "hostentry.RestoreStopDefaults()", "skipDefaults()"},
 		{"argv", "os.Args,", "[]string{host},"},
 		{"environment", "os.Environ()", "[]string{}"},
 		{"marker", "handoverMarker+\"=1\"", "\"other=1\""},

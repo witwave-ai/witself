@@ -168,9 +168,14 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 			`site = serviceHealthStep(ctx, "health_probe")
 	client := localHTTPClient()`,
 			`site = serviceHealthStep(ctx, "health_ready")
-	if !ready(ctx, client, m.Ports.ServerHealth) || !ready(ctx, client, m.Ports.WorkerHealth)`,
+	if !ready(ctx, client, m.Ports.ServerHealth, live["server"]) || !ready(ctx, client, m.Ports.WorkerHealth, live["worker"])`,
 			`site = serviceHealthStep(ctx, "health_tree")
-	return c.serviceLiveTree(ctx)`,
+	last, err := c.serviceLiveTree(ctx)
+	if err == nil && !maps.Equal(live, last) {
+		// A record that changed in between names a program that did not answer.
+		return errServiceHealth
+	}
+	return err`,
 			`role, password, err := c.healthPrincipal(ctx, m)
 	if err != nil {
 		return serviceContextReadFailure(ctx, err, errServiceHealth)`,
@@ -182,10 +187,10 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 	if err != nil {
 		return nil, serviceContextReadFailure(ctx, err, errServiceHealth)`,
 			`if err := c.verifyAll(ctx); err != nil {
-		return serviceContextReadFailure(ctx, err, errServiceHealth)`,
+		return nil, serviceContextReadFailure(ctx, err, errServiceHealth)`,
 			`s, err := c.processState(ctx, component)
 		if err != nil || !s.Alive || !s.Matches {
-			return serviceContextReadFailure(ctx, err, errServiceHealth)`,
+			return nil, serviceContextReadFailure(ctx, err, errServiceHealth)`,
 			`if err := readJSON(ctx, path, &credential); err != nil {
 			return credential, serviceContextReadFailure(ctx, err, errServiceHealth)`,
 			`func serviceHealthStep(ctx context.Context, site string) string {
@@ -275,6 +280,7 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 	}`,
 			`return serviceFailureAt(writeAtomic(s.cell.path("service", "supervisor.json"), s.record, nil), "supervisor_save")`,
 			`func (s *supervisor) call(ctx context.Context, operation string, hook func(context.Context) error) (result error) {
+	defer func() { s.hostCut = serviceHostEnded(ctx) && errors.Is(result, ctx.Err()) }()
 	// No operation receipt may claim a hook which never ran.
 	if err := ctx.Err(); err != nil {
 		if cancellation := serviceControlCancellation(ctx); cancellation != nil {

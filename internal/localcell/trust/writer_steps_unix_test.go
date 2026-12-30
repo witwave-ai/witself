@@ -180,6 +180,17 @@ func TestInstallationWriterOrder(t *testing.T) {
 		op := newWriterOperation(t, "stage")
 		root, name := op.input.root, op.generation.Name
 		dir := filepath.Join(root, "payload", name)
+		var flushed bool
+		previous := syncPayload
+		defer func() { syncPayload = previous }()
+		syncPayload = func(file *os.File) error {
+			if file.Name() == dir {
+				info, err := file.Stat()
+				requireInstallationPublishFixture(t, err)
+				flushed = info.Mode() == os.ModeDir|0500
+			}
+			return previous(file)
+		}
 		err := withWriterSession(t.Context(), root, func(s *writerSession) error {
 			s.observe = func(step string) {
 				if step == "seal generation" {
@@ -193,6 +204,9 @@ func TestInstallationWriterOrder(t *testing.T) {
 		})
 		if err != ExtractUndeclared {
 			t.Fatalf("sealed generation with extra file returned %s", reasonOf(err))
+		}
+		if !flushed {
+			t.Fatal("sealed generation directory was not flushed before recheck")
 		}
 		j, err := loadHandoff(root)
 		requireInstallationPublishFixture(t, err)
@@ -781,24 +795,30 @@ func TestInstallationWriterExpiredState(t *testing.T) {
 }
 
 func TestPayloadDurability(t *testing.T) {
-	for _, fail := range []string{"none", "file", "directory", "payload"} {
+	for _, fail := range []string{"none", "file", "directory", "payload", "seal"} {
 		t.Run(fail, func(t *testing.T) {
 			op := newWriterOperation(t, "stage")
 			parent := filepath.Join(op.input.root, "payload")
 			dir := filepath.Join(parent, op.generation.Name)
 			synced := map[string]int{}
-			recorded, failed := false, false
+			var recorded, sealing, sealed, handoffAfterSeal, failed bool
 			previous := syncPayload
 			defer func() { syncPayload = previous }()
 			lastDepth := int(^uint(0) >> 1)
 			syncPayload = func(file *os.File) error {
 				info, err := file.Stat()
-				if err != nil || recorded {
-					t.Fatal("flush after close or generation record")
+				if err != nil {
+					t.Fatal("flush after close")
 				}
 				name := file.Name()
 				kind := "file"
-				if info.IsDir() {
+				if recorded {
+					if !sealing || sealed || name != dir || info.Mode() != os.ModeDir|0500 {
+						t.Fatal("unexpected flush after generation record")
+					}
+					sealed = true
+					kind = "seal"
+				} else if info.IsDir() {
 					kind = "directory"
 					if name == parent {
 						kind = "payload"
@@ -818,10 +838,18 @@ func TestPayloadDurability(t *testing.T) {
 			}
 			err := withWriterSession(t.Context(), op.input.root, func(s *writerSession) error {
 				s.observe = func(step string) {
-					if step != "temporary generation.json" {
+					switch step {
+					case "seal generation":
+						sealing = true
+						return
+					case "temporary handoff.json":
+						handoffAfterSeal = sealed
+						return
+					case "temporary generation.json":
+						recorded = true
+					default:
 						return
 					}
-					recorded = true
 					if synced[parent] != 1 {
 						t.Fatal("payload directory not flushed before generation record")
 					}
@@ -836,12 +864,30 @@ func TestPayloadDurability(t *testing.T) {
 				}
 				return op.run(t.Context(), t, s)
 			})
-			if fail == "none" {
+			switch fail {
+			case "none":
 				if err != nil || !recorded {
 					t.Fatal("missing durable generation")
 				}
-			} else if !failed || err != ExtractFilesystem || recorded {
-				t.Fatal("flush failure allowed publication or lost filesystem_error")
+				if !handoffAfterSeal {
+					t.Fatal("sealed generation directory was not flushed before handoff")
+				}
+			case "seal":
+				if !failed || err != ReasonStateIO {
+					t.Fatalf("sealed-directory flush failure returned %s, want %s", reasonOf(err), ReasonStateIO)
+				}
+				if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+					t.Fatal("generation survived a failed seal flush")
+				}
+				j, err := loadHandoff(op.input.root)
+				requireInstallationPublishFixture(t, err)
+				if _, recorded := j.Generations[op.generation.Name]; recorded {
+					t.Fatal("handoff named a generation whose seal flush failed")
+				}
+			default:
+				if !failed || err != ExtractFilesystem || recorded {
+					t.Fatal("flush failure allowed publication or lost filesystem_error")
+				}
 			}
 		})
 	}

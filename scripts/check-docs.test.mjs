@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -13,6 +13,46 @@ import {cleanupGitFixture, configureFixtureGit, fixtureGitArgs} from './test-sup
 const script = fileURLToPath(new URL('./check-docs.mjs', import.meta.url));
 const repository = resolve(dirname(script), '..');
 const research = 'docs/research/local-cell/README.md';
+
+const signedSetPointer = /WS_COMPONENT_SET_DIR|component-set|witself-set-|postgresql-16\.[0-9]+-linux-amd64\.zip|witself local install/iu;
+
+function assertNoPublicSignedSetPointer(path, source) {
+  const pointer = signedSetPointer.exec(source)?.[0];
+  assert.ok(pointer === undefined, `${path}: public signed-set pointer ${pointer}`);
+}
+
+test('public install sources have no signed-set pointer', () => {
+  const site = 'web/product';
+  const pages = readdirSync(join(repository, site), {withFileTypes: true})
+    .filter(entry => entry.isFile() && /\.(html|md|txt)$/u.test(entry.name))
+    .map(entry => `${site}/${entry.name}`);
+  // GoReleaser provides the default release notes without a separate template.
+  // The product-site and Homebrew tests also inspect their rendered output.
+  const sources = [
+    'README.md',
+    '.goreleaser.yaml',
+    'packaging/homebrew/formula.rb.tmpl',
+    'tools/homebrew-formula/main.go',
+    ...['build.mjs', 'content.mjs', 'app.js', 'styles.css', 'favicon.svg'].map(name => `${site}/${name}`),
+    ...pages,
+  ];
+  for (const path of sources) {
+    const source = readFileSync(join(repository, path), 'utf8');
+    assertNoPublicSignedSetPointer(path, source);
+    for (const [addition, pointer] of [
+      ['Ws_Component_Set_Dir', 'Ws_Component_Set_Dir'],
+      ['component-set-checksums.txt.sigstore.json', 'component-set'],
+      ['witself-set-app_1.2.3_linux_amd64.tar.gz.sbom.json', 'witself-set-'],
+      ['postgresql-16.7-linux-amd64.zip.sbom.json', 'postgresql-16.7-linux-amd64.zip'],
+      ['witself local install', 'witself local install'],
+    ]) {
+      assert.throws(() => assertNoPublicSignedSetPointer(path, `${source}\n${addition}`), {
+        message: `${path}: public signed-set pointer ${pointer}`,
+      });
+    }
+  }
+});
+
 function fixture(t, body = '# Research\n', extras = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'witself-docs-[fixture]-'));
   t.after(() => cleanupGitFixture(cwd, t.name));

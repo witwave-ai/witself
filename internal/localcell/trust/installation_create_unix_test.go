@@ -282,7 +282,8 @@ func installationSteps() []string {
 // Every sync of a creation in order, named below the parent of the root. The
 // marker is synced under its temporary name and keeps its identity afterwards.
 func installationSyncs() []string {
-	return []string{"cell/payload/handoff.json", "cell/trust/trust-state.json", "cell/channel/receipt.json",
+	return []string{"cell/payload/.handoff.lock", "cell/trust/.trust-state.lock", "cell/channel/.channel-receipt.lock", "cell/.service-host.lock",
+		"cell/payload/handoff.json", "cell/trust/trust-state.json", "cell/channel/receipt.json",
 		"cell/payload", "cell/trust", "cell/channel", "cell", ".", "cell/" + installationMarker, "cell"}
 }
 
@@ -301,6 +302,9 @@ func TestCreateInstallationOrder(t *testing.T) {
 			var synced []os.FileInfo
 			var last installationSyncTarget
 			locks := 0
+			// Make the chmod observable on every file.
+			oldMask := unix.Umask(0o777)
+			defer unix.Umask(oldMask)
 			err := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), func(step string) error {
 				seen = append(seen, step)
 				for _, name := range sessionFenceTestNames()[:locks] {
@@ -337,7 +341,7 @@ func TestCreateInstallationOrder(t *testing.T) {
 				if !os.SameFile(synced[i], info) {
 					t.Fatalf("sync %d reached the wrong file or directory", i+1)
 				}
-				if info.Mode().IsRegular() && synced[i].Size() != info.Size() {
+				if info.Mode().IsRegular() && (synced[i].Size() != info.Size() || synced[i].Mode() != info.Mode()) {
 					t.Fatalf("sync %d came before the file was complete", i+1)
 				}
 			}
@@ -346,9 +350,43 @@ func TestCreateInstallationOrder(t *testing.T) {
 	}
 }
 
+func TestCreateInstallationLockSyncFailures(t *testing.T) {
+	for _, name := range sessionFenceTestNames() {
+		t.Run(filepath.Base(name), func(t *testing.T) {
+			root := filepath.Join(installationParent(t), "cell")
+			path := filepath.Join(root, name)
+			injected := false
+			err := createInstallation(t.Context(), root, testInstallationID, os.Geteuid(), nil, func(target installationSyncTarget) error {
+				if injected {
+					t.Fatalf("creation continued syncing after the sync of %s failed", name)
+				}
+				want, err := os.Lstat(path)
+				if errors.Is(err, os.ErrNotExist) {
+					return target.Sync()
+				}
+				requireInstallationPublishFixture(t, err)
+				info, err := target.Stat()
+				requireInstallationPublishFixture(t, err)
+				if os.SameFile(want, info) {
+					injected = true
+					return unix.EIO
+				}
+				return target.Sync()
+			})
+			if !injected {
+				t.Fatalf("creation did not sync the lock file %s", name)
+			}
+			if err != ReasonInstallationIncomplete {
+				t.Fatalf("failed sync of %s: got %v, want %v", name, err, ReasonInstallationIncomplete)
+			}
+			requireWriterRefusal(t, root, ReasonInstallationInvalid)
+		})
+	}
+}
+
 func TestCreateInstallationSyncFailures(t *testing.T) {
 	last := len(installationSyncs())
-	for failing := 1; failing <= last; failing++ {
+	for failing := len(sessionFenceTestNames()) + 1; failing <= last; failing++ {
 		t.Run(strconv.Itoa(failing), func(t *testing.T) {
 			root := filepath.Join(installationParent(t), "cell")
 			calls := 0

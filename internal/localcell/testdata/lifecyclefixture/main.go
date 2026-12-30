@@ -277,6 +277,9 @@ func serveComponent(component string) error {
 	if component == "server" {
 		addresses = append(addresses, os.Getenv("WITSELF_API_ADDR"))
 	}
+	if err := fixtureHoldBind(ctx, component); err != nil {
+		return err
+	}
 	listeners := make([]net.Listener, 0, len(addresses))
 	defer func() {
 		for _, listener := range listeners {
@@ -301,10 +304,12 @@ func serveComponent(component string) error {
 	if err := record(component + "-start"); err != nil {
 		return err
 	}
-	for _, listener := range listeners {
-		server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})}
+	for index, listener := range listeners {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		if index == 0 {
+			handler = fixtureHealth
+		}
+		server := &http.Server{ReadHeaderTimeout: time.Second, Handler: handler}
 		go func() { _ = server.Serve(listener) }()
 	}
 	select {
@@ -312,6 +317,37 @@ func serveComponent(component string) error {
 	case <-ctx.Done():
 	}
 	return record(component + "-stop")
+}
+
+// fixtureHealth names this program on /readyz as the product does: with the
+// local runtime only.
+func fixtureHealth(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/readyz" && os.Getenv("WITSELF_RUNTIME") == "local" {
+		w.Header().Set("X-Witself-Process-ID", strconv.Itoa(os.Getpid()))
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// fixtureHoldBind keeps a marked program alive in front of its listeners until
+// the row releases it, so that another program can take its port in between.
+// The marker holds the row's own limit in Unix milliseconds: this program never
+// gives up before the row does, and never stays behind it.
+func fixtureHoldBind(ctx context.Context, component string) error {
+	data, err := os.ReadFile("fixture-hold-bind-" + component)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	limit, parseErr := strconv.ParseInt(string(data), 10, 64)
+	if err != nil || parseErr != nil {
+		return errors.New("fixture bind hold is invalid")
+	}
+	for ctx.Err() == nil && time.Now().UnixMilli() < limit {
+		if _, err := os.Stat("fixture-release-bind-" + component); err == nil {
+			return nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return errors.New("fixture bind hold expired")
 }
 
 // Only errors from the actual listener setup (or its explicit lost-port

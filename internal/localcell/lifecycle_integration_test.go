@@ -318,10 +318,13 @@ func testWaitsForReadiness(t *testing.T, binaries localcell.Binaries, databasePr
 	buildDir := t.TempDir()
 	source := filepath.Join(buildDir, "notready.go")
 	const program = `package main
-import ("fmt"; "net/http"; "os")
+import ("fmt"; "net/http"; "os"; "strconv")
 func main() {
  if len(os.Args)>1 && os.Args[1]=="--version" { fmt.Println("localcell readiness fixture"); return }
- handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+ handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+  w.Header().Set("X-Witself-Process-ID", strconv.Itoa(os.Getpid()))
+  w.WriteHeader(http.StatusServiceUnavailable)
+ })
  if http.ListenAndServe(os.Getenv("WITSELF_HEALTH_ADDR"), handler)!=nil { os.Exit(1) }
 }`
 	if err := os.WriteFile(source, []byte(program), 0o600); err != nil {
@@ -367,6 +370,7 @@ func assertReady(t *testing.T, cell *localcell.Cell, parents ...context.Context)
 	status, err := cell.Status(ctx)
 	if err != nil || !status.ServerReady || !status.WorkerReady || status.Manifest == nil {
 		t.Logf("%s", formatPostStartReadinessDiagnostic("assert_ready", -1, time.Since(probeStarted), status, err, ctx.Err() != nil))
+		logPostStartChildExits(t, cell, status)
 		t.Fatal("both local readiness endpoints must be ready when start returns")
 	}
 	return status.Manifest

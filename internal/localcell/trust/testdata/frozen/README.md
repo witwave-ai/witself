@@ -23,6 +23,9 @@ The frozen-record test also covers `channel/receipt.json` and
 `trust/trust-state.json`. A new installation-record format number needs its
 reader in one release before a writer uses that number in a later release.
 
-What is no byte of a record is not here: the modes and links of the files and
-folders, and the locks. `TestHostDecisionNarrow` has them. The owner of these
-files and folders has no row.
+`TestFreezeLimits` builds the larger boundary examples and reads them from disk.
+It also checks the modes, links, and required names of the installation marker,
+records, folders, and locks. `TestHostDecisionNarrow` covers the old host's
+decision when the layout changes. `TestInstallationOwnership` supplies foreign
+ownership through a file-info seam. Changing the actual owner of each required
+path needs root.

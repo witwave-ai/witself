@@ -497,7 +497,8 @@ func TestServiceRetriedLockQuiet(t *testing.T) {
 	}
 }
 
-// drain runs the accepted exit drain below its transport.
+// drain runs the accepted exit drain below its transport, the way of a command
+// whose host is still running.
 func (h *serviceContentionHost) drain(t *testing.T) (bool, *supervisor, string) {
 	t.Helper()
 	s := h.supervisor(t)
@@ -505,7 +506,10 @@ func (h *serviceContentionHost) drain(t *testing.T) (bool, *supervisor, string) 
 	delivered := make(chan struct{})
 	close(delivered)
 	var exited bool
-	receipts, _ := serviceMaintenanceCaptureReceipt(t, func() error { exited = s.finishHostExit(t.Context(), delivered); return nil })
+	receipts, _ := serviceMaintenanceCaptureReceipt(t, func() error {
+		exited = s.finishHostExitCommand(t.Context(), serviceCommand{ctx: t.Context(), delivered: delivered})
+		return nil
+	})
 	return exited, s, string(receipts)
 }
 
@@ -751,15 +755,17 @@ func TestServiceRetriedLockTerminal(t *testing.T) {
 	// The drain bound ends while the lock is still held. No retry follows and
 	// no later boundary reports the refusal, so the last attempt does.
 	t.Run("exit_drain_bound", func(t *testing.T) {
-		parent, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		bound := &serviceMaintenanceIdleContext{Context: parent, cancel: cancel}
+		var bound *serviceMaintenanceIdleContext
 		h := newServiceContentionHost(t, false, map[string][]serviceContentionOutcome{"stop": {serviceContentionLocked, {"contended", func(h *serviceContentionHost, ctx context.Context, operation string) error {
 			err := h.contend(ctx, operation)
 			bound.ready.Store(true) // The retry wait is the next reader of Done.
 			return err
 		}}}})
-		h.hooks.shutdownContext = func(context.Context, time.Duration) (context.Context, context.CancelFunc) { return bound, cancel }
+		h.hooks.shutdownContext = func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			bound = &serviceMaintenanceIdleContext{Context: ctx, cancel: cancel}
+			return bound, cancel
+		}
 		exited, s, receipts := h.drain(t)
 		if exited || s.exitDrained || !s.running || s.status.HostExit != "refused" {
 			t.Fatal("an exhausted contended drain was accepted")

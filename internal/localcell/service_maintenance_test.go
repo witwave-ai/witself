@@ -351,7 +351,10 @@ func serviceMaintenanceHostHealthCell(t *testing.T) (*Cell, ServiceDescriptor) {
 		t.Fatal("Health fixture could not read its owned manifest")
 	}
 	m.AccountID = "health_fixture_account"
-	if writeAtomic(c.path("manifest.json"), m, nil) != nil || c.serviceLiveTree(t.Context()) != nil {
+	if writeAtomic(c.path("manifest.json"), m, nil) != nil {
+		t.Fatal("Health fixture did not establish an eligible live tree")
+	}
+	if _, err := c.serviceLiveTree(t.Context()); err != nil {
 		t.Fatal("Health fixture did not establish an eligible live tree")
 	}
 	return c, d
