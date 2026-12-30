@@ -61,6 +61,11 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	for key := range inventory {
 		helpers[key.name] = true
 	}
+	// The trust package's publication entries have no caller in Local Cell.
+	helpers["publishUpdateRecord"] = true
+	helpers["settleUpdateRecord"] = true
+	helpers["withUpdatePublication"] = true
+	helpers["checkUpdatePublicationHolds"] = true
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",

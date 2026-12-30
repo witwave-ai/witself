@@ -44,11 +44,12 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/extract.go":                   {2, 0},  // The inventory file open, shared by every system: each name is observed in the confined root before and after the handle.
 	"trust/installation_hold_linux.go":   {1, 0},  // Confirms the marker opened for flock is the named private inode.
 	"trust/installation_unix.go":         {2, 0},  // Linux and Darwin compare the held root and its held parent with their current names.
-	"trust/managed_publication_unix.go":  {11, 0}, // Unix-only. Windows lazy pathname resolution does not apply. The owner check classified all eleven comparisons.
+	"trust/managed_publication_unix.go":  {13, 0}, // Unix-only. The update readbacks compare the current name with the pinned replacement inode.
 	"trust/path_windows.go":              {2, 0},
 	"trust/private_record_unix.go":       {5, 0},
 	"trust/removal_unix.go":              {1, 0}, // Linux and Darwin compare the removal Root handle with the held installation directory.
 	"trust/set_directory.go":             {3, 1}, // Pin the initial pathname before opening the document.
+	"trust/update_session_linux.go":      {2, 0}, // Linux binds the settled name to the synced file and the publication root to the held installation root.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
 	"update_hold_linux.go":               {3, 0}, // Linux compares the pinned directories and each lock against its before-open and current name.
 	"update_log.go":                      {5, 0}, // Linux-only journal file and directory identity checks.
@@ -530,6 +531,14 @@ func TestFileIdentitySourceContractRejectsMutations(t *testing.T) {
 			nil, true, false, true, false},
 		{"inventory_stale_entry", "service_systemd_adapter.go", "", "", nil, true, false, false, true},
 		{"inventory_call_removed", "service_launchd.go", "!os.SameFile(info, opened)", "false", nil, true, false, false, false},
+		{"inventory_update_author_reopen_removed", "trust/managed_publication_unix.go", "err == nil && (named == nil || !os.SameFile(identity, named))", "err == nil && named == nil",
+			nil, true, false, false, false},
+		{"inventory_update_author_failure_reopen_removed", "trust/managed_publication_unix.go", "stages.Check == UpdatePublicationNew && !os.SameFile(identity, named)", "stages.Check == UpdatePublicationNew",
+			nil, true, false, false, false},
+		{"inventory_update_settlement_reopen_removed", "trust/update_session_linux.go", " || !os.SameFile(identity, reopened)", "",
+			nil, true, false, false, false},
+		{"inventory_update_publication_root_removed", "trust/update_session_linux.go", " || !os.SameFile(pinned, opened)", "",
+			nil, true, false, false, false},
 	} {
 		t.Run(mutant.name, func(t *testing.T) {
 			changed := make(map[string][]byte, len(sources))

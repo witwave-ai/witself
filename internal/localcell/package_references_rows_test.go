@@ -290,9 +290,10 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 	}
 }
 
-// Catch calls and function values of the hold, session and switch entry points,
-// and direct construction of the hold and session types. The named files of
-// the unwired update may keep, borrow and check a hold which their caller took.
+// Catch calls and function values of the hold, session, publication and switch
+// entry points, and direct construction of the hold and session types. The named
+// files of the unwired update may keep, borrow and check a hold which their
+// caller took.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
@@ -343,7 +344,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					}
 					var referenced bool
 					switch id.Name {
-					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession":
+					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession", "PublishUpdateRecord", "SettleUpdateRecord":
 						referenced = true
 					case "HandoffUpdateStage", "HandoffUpdateIntent", "HandoffUpdateCommit", "HandoffUpdateFault":
 						referenced = path != switchSet || !isFunction || function.Recv != nil || id != function.Name
@@ -367,6 +368,15 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
 					case "readUpdateTrust":
 						referenced = path != session || owner != "(*updateSession).observe"
+					case "publishUpdateRecord", "settleUpdateRecord":
+						referenced = path != session || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name
+					case "withUpdatePublication":
+						referenced = path != session || (owner != "(*updateSession).publishUpdateRecord" &&
+							owner != "(*updateSession).settleUpdateRecord" &&
+							(owner != "(*updateSession).withUpdatePublication" || !isFunction || id != function.Name))
+					case "checkUpdatePublicationHolds":
+						referenced = path != session || (owner != "(*updateSession).withUpdatePublication" &&
+							(owner != "(*updateSession).checkUpdatePublicationHolds" || !isFunction || id != function.Name))
 					}
 					if referenced {
 						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)

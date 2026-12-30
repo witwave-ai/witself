@@ -83,6 +83,16 @@ func updateObservationEffect(name string) string {
 	switch name {
 	case "saveHandoff", "writeRecord", "writeRecordBytes", "writeJSONRecord", "writeJSONBytesRecord", "writeProducedRecord", "writePrivateRecord", "persistGenerationTrust", "WriteFile", "Create", "Rename":
 		return "save"
+	case "publishRecord":
+		return "publication primitive"
+	case "publishUpdateRecord":
+		return "publication"
+	case "settleUpdateRecord":
+		return "settle"
+	case "withUpdatePublication":
+		return "publication session"
+	case "checkUpdatePublicationHolds":
+		return "publication holds"
 	case "reconcileHandoff", "inspectHandoff", "activate", "checkActivation", "republishInstallationEntry", "removeGeneration":
 		return "reconcile"
 	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting":
@@ -105,7 +115,7 @@ func updateObservationEffects(files map[string]*ast.File) []string {
 func TestUpdateObservationReachability(t *testing.T) {
 	files := entrySourceFiles(t)
 	references := updateObservationReferences(files)
-	for _, required := range []string{"readUpdateTrust", "loadHandoff", "loadTrustState", "checkHandoffAnchors", "ReadChannelReceipt"} {
+	for _, required := range []string{"readUpdateTrust", "loadHandoff", "loadTrustState", "admitInstalledRows", "HandoffAnchorAdmitted", "ReadChannelReceipt"} {
 		if !references[required] {
 			t.Fatalf("Observe does not reach %s", required)
 		}
@@ -114,13 +124,18 @@ func TestUpdateObservationReachability(t *testing.T) {
 		t.Fatalf("Observe reaches forbidden effects %q", got)
 	}
 
-	// Mutate real reachable bodies under both line endings. The first references
-	// a save by value, the second traverses a new helper, the third a closure.
+	// Mutate real reachable bodies under both line endings, including function
+	// values, method expressions, helpers and closures.
 	for _, row := range []struct{ name, file, boundary, replacement, helper string }{
 		{"save", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = saveHandoff\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"save", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = saveHandoff", ""},
+		{"publication primitive", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*managedRecordTarget).publishRecord\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"reconcile", "handoff.go", "var j HandoffJournal", "observeReversal()\n\tvar j HandoffJournal", "\nfunc observeReversal() { _ = reconcileHandoff }\n"},
 		{"session", "update_read.go", "journal, err := loadHandoff(view.root)", "func() { _ = openWriterSessionView }()\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"publication", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).publishUpdateRecord\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
+		{"publication session", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).withUpdatePublication\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"publication holds", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).checkUpdatePublicationHolds\n\tjournal, err := loadHandoff(view.root)", ""},
 	} {
 		t.Run(row.name+"/"+row.file, func(t *testing.T) {
 			raw, err := os.ReadFile(row.file)

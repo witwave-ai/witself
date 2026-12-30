@@ -1,0 +1,480 @@
+//go:build linux
+
+package trust
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell"
+)
+
+type updatePublicationFixture struct {
+	root, named, pending string
+	record               UpdatePublicationRecord
+	previous, next       []byte
+}
+
+func newUpdatePublicationFixture(t *testing.T, record UpdatePublicationRecord) updatePublicationFixture {
+	t.Helper()
+	installationHoldUser(t)
+	root, journal, state, _ := updateReadFixture(t)
+	f := updatePublicationFixture{root: root, record: record}
+	var err error
+	if record == UpdatePublicationHandoff {
+		f.named = filepath.Join(root, "payload", "handoff.json")
+		journal.Revision++
+		f.next, err = encodeHandoffJournal(journal)
+	} else {
+		f.named = filepath.Join(root, "trust", "trust-state.json")
+		state.RootSequence++
+		f.next, err = json.Marshal(state)
+	}
+	managedTestOK(t, err)
+	f.pending = filepath.Join(filepath.Dir(f.named), "."+filepath.Base(f.named)+".pending")
+	f.previous, err = os.ReadFile(f.named)
+	managedTestOK(t, err)
+	managedTestOK(t, os.Mkdir(filepath.Join(root, "run"), 0700))
+	for _, file := range []string{".owner.lock", "run/operation.lock"} {
+		writeSessionFenceFile(t, filepath.Join(root, file))
+	}
+	return f
+}
+
+func (f updatePublicationFixture) session(t *testing.T, check func() error, work func(*updateSession) error) error {
+	t.Helper()
+	cell, err := localcell.New(localcell.Config{Root: f.root})
+	managedTestOK(t, err)
+	installation, err := HoldInstallation(t.Context(), f.root)
+	managedTestOK(t, err)
+	defer func() { managedTestOK(t, installation.Close()) }()
+	pair, err := cell.HoldUpdate(t.Context())
+	managedTestOK(t, err)
+	defer func() { managedTestOK(t, pair.Close()) }()
+	return WithUpdateSession(t.Context(), installation, func(ctx context.Context, root string) error {
+		if err := pair.RevalidatePair(ctx, root); err != nil {
+			return err
+		}
+		if check != nil {
+			return check()
+		}
+		return nil
+	}, installation.ID(), func(_ UpdateSession, verification TrustState) error {
+		return work(verification.(*updateSession))
+	})
+}
+
+func requireUpdatePublicationImages(t *testing.T, evidence UpdatePublicationEvidence, record UpdatePublicationRecord, previous, next []byte) {
+	t.Helper()
+	if evidence.Record != record || evidence.PriorPresent != (previous != nil) ||
+		(previous != nil && evidence.Prior != sha256.Sum256(previous)) || evidence.Next != sha256.Sum256(next) {
+		t.Fatal("publication evidence lost the record or exact image commitment")
+	}
+}
+
+func TestUpdateRecordPublicationExact(t *testing.T) {
+	for _, record := range []struct {
+		name string
+		typ  UpdatePublicationRecord
+	}{{"handoff", UpdatePublicationHandoff}, {"trust", UpdatePublicationTrustState}} {
+		for _, row := range []struct {
+			name string
+			prep func(*testing.T, updatePublicationFixture) []byte
+			want bool
+		}{
+			{"wrong-prior", func(_ *testing.T, _ updatePublicationFixture) []byte { return []byte("wrong") }, false},
+			{"already-next", func(t *testing.T, f updatePublicationFixture) []byte {
+				managedTestWrite(t, f.named, string(f.next))
+				managedTestWrite(t, f.pending, managedTestAbandoned)
+				return f.previous
+			}, false},
+			{"empty-is-not-absence", func(t *testing.T, f updatePublicationFixture) []byte {
+				managedTestWrite(t, f.named, "")
+				return nil
+			}, false},
+			{"proved-absence", func(t *testing.T, f updatePublicationFixture) []byte {
+				managedTestOK(t, os.Remove(f.named))
+				return nil
+			}, true},
+			{"private-remnant", func(t *testing.T, f updatePublicationFixture) []byte {
+				managedTestWrite(t, f.pending, managedTestAbandoned)
+				return f.previous
+			}, true},
+			{"linked-remnant", func(t *testing.T, f updatePublicationFixture) []byte {
+				managedTestWrite(t, f.pending, managedTestAbandoned)
+				managedTestOK(t, os.Link(f.pending, f.pending+".other"))
+				return f.previous
+			}, false},
+		} {
+			t.Run(record.name+"/"+row.name, func(t *testing.T) {
+				f := newUpdatePublicationFixture(t, record.typ)
+				err := f.session(t, nil, func(session *updateSession) error {
+					prior := row.prep(t, f)
+					before := installationSnapshot(t, f.root)
+					evidence := session.publishUpdateRecord(f.record, prior, f.next, managedPublicationProbe{})
+					requireUpdatePublicationImages(t, evidence, f.record, prior, f.next)
+					if evidence.Attempt == 0 {
+						t.Fatal("author evidence lacks attempt identity")
+					}
+					if !row.want {
+						if evidence.FirstError == nil || evidence.Stages.FullWrite || evidence.Stages.Renamed {
+							t.Fatal("refused publication supplied write evidence")
+						}
+						if row.name != "linked-remnant" && evidence.Stages.Attempted {
+							t.Fatal("prior mismatch reached the pending path")
+						}
+						requireUnchangedInstallation(t, f.root, before)
+						return nil
+					}
+					want := UpdatePublicationStages{
+						Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true,
+						ParentOpened: true, ParentSynced: true, Reopened: true, Check: UpdatePublicationNew,
+					}
+					if evidence.FirstError != nil || !evidence.Holds || evidence.Stages != want {
+						t.Fatalf("successful publication had stages %+v and error %v", evidence.Stages, evidence.FirstError)
+					}
+					managedTestFile(t, f.named, string(f.next), nil)
+					managedTestMissing(t, f.pending)
+					return nil
+				})
+				managedTestOK(t, err)
+			})
+		}
+	}
+}
+
+func TestUpdateRecordPublicationInputs(t *testing.T) {
+	f := newUpdatePublicationFixture(t, UpdatePublicationHandoff)
+	err := f.session(t, nil, func(session *updateSession) error {
+		for _, row := range []struct {
+			name           string
+			record         UpdatePublicationRecord
+			previous, next []byte
+		}{
+			{"unknown-record", 0, f.previous, f.next},
+			{"same-image", f.record, f.previous, f.previous},
+			{"missing-next", f.record, f.previous, nil},
+			{"oversize-prior", f.record, make([]byte, maxStateBytes+1), f.next},
+			{"oversize-next", f.record, f.previous, make([]byte, maxStateBytes+1)},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				before := installationSnapshot(t, f.root)
+				evidence := session.publishUpdateRecord(row.record, row.previous, row.next, managedPublicationProbe{
+					at: func(managedPublicationPoint) error {
+						t.Fatal("invalid publication reached its pending name")
+						return nil
+					},
+				})
+				if evidence.FirstError != ReasonStateInvalid || evidence.Stages != (UpdatePublicationStages{}) {
+					t.Fatalf("invalid publication returned %v and stages %+v", evidence.FirstError, evidence.Stages)
+				}
+				if row.record != 0 && evidence.Attempt != 0 {
+					t.Fatal("an invalid image pair entered the attempt")
+				}
+				requireUnchangedInstallation(t, f.root, before)
+			})
+		}
+		return nil
+	})
+	managedTestOK(t, err)
+}
+
+func TestUpdateRecordPublicationCuts(t *testing.T) {
+	interrupted := errors.New("publication cut")
+	for _, row := range []struct {
+		name  string
+		point managedPublicationPoint
+		want  UpdatePublicationStages
+	}{
+		{"pending", managedPendingObserved, UpdatePublicationStages{Attempted: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"created", managedCreated, UpdatePublicationStages{Attempted: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"partial", 0, UpdatePublicationStages{Attempted: true, PartialWrite: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"written", managedWritten, UpdatePublicationStages{Attempted: true, FullWrite: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"synced", managedSourceSynced, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"close-error", managedSourceSynced, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"closed", managedClosed, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"before-rename", managedBeforeRename, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"rename-ready", managedRenameReady, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Reopened: true, Check: UpdatePublicationOld}},
+		{"renamed", managedRenamed, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, Check: UpdatePublicationNew}},
+		{"parent-opened", managedDirectoryOpened, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, Check: UpdatePublicationNew}},
+		{"parent-synced", managedDirectorySynced, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, ParentSynced: true, Check: UpdatePublicationNew}},
+		{"acknowledgement-lost", managedReopened, UpdatePublicationStages{Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, ParentSynced: true, Reopened: true, Check: UpdatePublicationNew}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdatePublicationFixture(t, UpdatePublicationHandoff)
+			var remnant os.FileInfo
+			if row.name == "pending" || row.name == "created" {
+				managedTestWrite(t, f.pending, managedTestAbandoned)
+				remnant = managedTestStat(t, f.pending)
+			}
+			err := f.session(t, nil, func(session *updateSession) error {
+				var source *os.File
+				probe := managedPublicationProbe{at: func(point managedPublicationPoint) error {
+					if point == row.point {
+						switch row.name {
+						case "close-error":
+							managedTestOK(t, source.Close())
+							return nil
+						case "before-rename":
+							if _, err := source.Stat(); !errors.Is(err, os.ErrClosed) {
+								t.Fatal("writable source was still open at the rename boundary")
+							}
+						}
+						return interrupted
+					}
+					return nil
+				}, write: func(file *os.File, image []byte) (int, error) {
+					source = file
+					return file.Write(image)
+				}}
+				wantErr := error(interrupted)
+				if row.name == "close-error" {
+					wantErr = ReasonStateIO
+				}
+				if row.name == "partial" {
+					probe.write = func(file *os.File, image []byte) (int, error) {
+						n, err := file.Write(image[:len(image)/2])
+						managedTestOK(t, err)
+						return n, interrupted
+					}
+					wantErr = ReasonStateIO
+				}
+				evidence := session.publishUpdateRecord(f.record, f.previous, f.next, probe)
+				if evidence.FirstError != wantErr || !evidence.Holds || evidence.Stages != row.want {
+					t.Fatalf("cut evidence = %+v, %v, holds %t, want %+v, %v with holds", evidence.Stages, evidence.FirstError, evidence.Holds, row.want, wantErr)
+				}
+				image := f.previous
+				if row.want.Renamed {
+					image = f.next
+				}
+				managedTestFile(t, f.named, string(image), nil)
+				if row.name == "pending" {
+					managedTestFile(t, f.pending, managedTestAbandoned, remnant)
+				} else {
+					managedTestMissing(t, f.pending)
+				}
+				return nil
+			})
+			managedTestOK(t, err)
+		})
+	}
+}
+
+func TestUpdateRecordAuthorRereadsExactImage(t *testing.T) {
+	f := newUpdatePublicationFixture(t, UpdatePublicationHandoff)
+	f.next = append(f.next, '\n')
+	other := append(bytes.Clone(f.next[:len(f.next)-1]), ' ')
+	err := f.session(t, nil, func(session *updateSession) error {
+		probe := managedPublicationProbe{at: func(point managedPublicationPoint) error {
+			if point == managedDirectorySynced {
+				managedTestWrite(t, f.named, string(other))
+			}
+			return nil
+		}}
+		evidence := session.publishUpdateRecord(f.record, f.previous, f.next, probe)
+		if evidence.FirstError == nil || !evidence.Stages.ParentSynced || evidence.Stages.Reopened || evidence.Stages.Check != UpdatePublicationOther {
+			t.Fatal("completed syncs hid different bytes on the author's original reread")
+		}
+		return nil
+	})
+	managedTestOK(t, err)
+}
+
+func TestUpdateRecordFreshSettlement(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		cut  managedPublicationPoint
+		want UpdatePublicationCheck
+	}{
+		{"old", managedSourceSynced, UpdatePublicationOld},
+		{"new", managedRenamed, UpdatePublicationNew},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdatePublicationFixture(t, UpdatePublicationTrustState)
+			interrupt := errors.New("interrupted author")
+			err := f.session(t, nil, func(session *updateSession) error {
+				evidence := session.publishUpdateRecord(f.record, f.previous, f.next, managedPublicationProbe{
+					at: func(point managedPublicationPoint) error {
+						if point == row.cut {
+							return interrupt
+						}
+						return nil
+					},
+				})
+				if evidence.FirstError != interrupt || evidence.Attempt == 0 {
+					t.Fatal("fixture did not leave an interrupted attempt")
+				}
+				before := installationSnapshot(t, f.root)
+				rejected := session.settleUpdateRecord(f.record, f.previous, f.next, managedPublicationProbe{})
+				if rejected.FirstError == nil || rejected.Holds || rejected.Stages != (UpdatePublicationStages{}) {
+					t.Fatal("the author settled its own interrupted attempt")
+				}
+				requireUnchangedInstallation(t, f.root, before)
+				return nil
+			})
+			managedTestOK(t, err)
+
+			err = f.session(t, nil, func(session *updateSession) error {
+				before := installationSnapshot(t, f.root)
+				evidence := session.settleUpdateRecord(f.record, f.previous, f.next, managedPublicationProbe{
+					at: func(point managedPublicationPoint) error {
+						if point == managedDirectorySynced {
+							return interrupt
+						}
+						return nil
+					},
+				})
+				if evidence.FirstError != interrupt || evidence.Stages.Reopened || !evidence.Stages.ParentSynced {
+					t.Fatal("an interrupted later holder reported a completed reread")
+				}
+				requireUnchangedInstallation(t, f.root, before)
+				return nil
+			})
+			managedTestOK(t, err)
+
+			err = f.session(t, nil, func(session *updateSession) error {
+				before := installationSnapshot(t, f.root)
+				evidence := session.settleUpdateRecord(f.record, f.previous, f.next, managedPublicationProbe{})
+				requireUpdatePublicationImages(t, evidence, f.record, f.previous, f.next)
+				want := UpdatePublicationStages{FileSynced: true, ParentOpened: true, ParentSynced: true, Reopened: true, Check: row.want}
+				if evidence.FirstError != nil || evidence.Attempt != 0 || !evidence.Holds || evidence.Stages != want {
+					t.Fatalf("fresh holder evidence = %+v, %v, holds %t", evidence.Stages, evidence.FirstError, evidence.Holds)
+				}
+				requireUnchangedInstallation(t, f.root, before)
+				return nil
+			})
+			managedTestOK(t, err)
+		})
+	}
+}
+
+func TestUpdateRecordSettlementReread(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*testing.T, updatePublicationFixture)
+	}{
+		{"same-bytes-substitution", func(t *testing.T, f updatePublicationFixture) {
+			managedTestOK(t, os.Rename(f.named, f.named+".moved"))
+			managedTestWrite(t, f.named, string(f.previous))
+		}},
+		{"same-handle-different-bytes", func(t *testing.T, f updatePublicationFixture) {
+			other := append(bytes.Clone(f.previous[:len(f.previous)-1]), ' ')
+			managedTestWrite(t, f.named, string(other))
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdatePublicationFixture(t, UpdatePublicationHandoff)
+			f.previous = append(f.previous, '\n')
+			managedTestWrite(t, f.named, string(f.previous))
+			err := f.session(t, nil, func(session *updateSession) error {
+				evidence := session.settleUpdateRecord(f.record, f.previous, f.next, managedPublicationProbe{
+					at: func(point managedPublicationPoint) error {
+						if point == managedDirectorySynced {
+							row.change(t, f)
+						}
+						return nil
+					},
+				})
+				if evidence.FirstError == nil || !evidence.Stages.ParentSynced || evidence.Stages.Reopened ||
+					evidence.Stages.Check == UpdatePublicationOld || evidence.Stages.Check == UpdatePublicationNew {
+					t.Fatal("fresh holder accepted a changed named file after sync")
+				}
+				return nil
+			})
+			managedTestOK(t, err)
+		})
+	}
+
+	t.Run("other", func(t *testing.T) {
+		f := newUpdatePublicationFixture(t, UpdatePublicationHandoff)
+		err := f.session(t, nil, func(session *updateSession) error {
+			evidence := session.settleUpdateRecord(f.record, []byte("unrelated"), f.next, managedPublicationProbe{})
+			if evidence.FirstError != ReasonStateIO || evidence.Stages != (UpdatePublicationStages{Check: UpdatePublicationOther}) {
+				t.Fatal("readable unrelated image was not reported separately")
+			}
+			return nil
+		})
+		managedTestOK(t, err)
+	})
+}
+
+func TestUpdateRecordPublicationHolds(t *testing.T) {
+	lost := errors.New("operation proof expired")
+	cut := errors.New("interrupted before acknowledgement")
+	for _, row := range []struct {
+		name   string
+		settle bool
+		before bool
+		cut    bool
+		absent bool
+	}{
+		{name: "publish-before", before: true},
+		{name: "publish-after"},
+		{name: "publish-first-error", cut: true},
+		{name: "publish-absent-before", absent: true, before: true},
+		{name: "publish-absent-after", absent: true},
+		{name: "settle-before", settle: true, before: true},
+		{name: "settle-after", settle: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdatePublicationFixture(t, UpdatePublicationHandoff)
+			armed := false
+			err := f.session(t, func() error {
+				if armed {
+					return lost
+				}
+				return nil
+			}, func(session *updateSession) error {
+				prior := f.previous
+				if row.absent {
+					managedTestOK(t, os.Remove(f.named))
+					prior = nil
+				}
+				before := installationSnapshot(t, f.root)
+				armed = row.before
+				probe := managedPublicationProbe{at: func(point managedPublicationPoint) error {
+					if row.before {
+						t.Fatal("record operation reached a filesystem stage without the outer hold")
+					}
+					if point == managedDirectorySynced {
+						armed = true
+						if row.cut {
+							return cut
+						}
+					}
+					return nil
+				}}
+				operation := session.publishUpdateRecord
+				if row.settle {
+					operation = session.settleUpdateRecord
+				}
+				evidence := operation(f.record, prior, f.next, probe)
+				want := error(lost)
+				if row.cut {
+					want = cut
+				}
+				if evidence.FirstError != want || evidence.Holds {
+					t.Fatalf("record operation kept a failed hold or replaced the first error: %v", evidence.FirstError)
+				}
+				if row.before {
+					requireUnchangedInstallation(t, f.root, before)
+					if row.absent {
+						managedTestWrite(t, f.named, string(f.previous))
+					}
+				} else if !evidence.Stages.ParentSynced {
+					t.Fatal("fixture did not reach the final hold check after syncing")
+				}
+				return nil
+			})
+			if err != lost {
+				t.Fatalf("session returned %v after losing an outer hold", err)
+			}
+		})
+	}
+}

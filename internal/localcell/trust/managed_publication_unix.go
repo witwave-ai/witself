@@ -229,6 +229,19 @@ func (c managedPublicationChange) observe(current []byte) managedPublicationOutc
 	return managedConflicting
 }
 
+func (c managedPublicationChange) compare(current []byte, err error) UpdatePublicationCheck {
+	switch {
+	case err != nil:
+		return UpdatePublicationUnreadable
+	case (current == nil) == (c.previous == nil) && bytes.Equal(current, c.previous):
+		return UpdatePublicationOld
+	case bytes.Equal(current, c.next):
+		return UpdatePublicationNew
+	default:
+		return UpdatePublicationOther
+	}
+}
+
 type managedPublicationPoint uint8
 
 const (
@@ -239,16 +252,22 @@ const (
 	managedRenamed
 	managedDirectorySynced
 	managedRenameReady
+	managedWritten // This checkpoint and those following it are update-only.
+	managedClosed
+	managedDirectoryOpened
+	managedReopened
 )
 
 // Observation and interruption seams are local to a single call.
 type managedPublicationProbe struct {
 	pendingStat func(string) (os.FileInfo, error)
 	at          func(managedPublicationPoint) error
+	write       func(*os.File, []byte) (int, error)
+	update      bool
 }
 
 func (p managedPublicationProbe) reach(point managedPublicationPoint) error {
-	if p.at != nil {
+	if p.at != nil && (p.update || point < managedWritten) {
 		return p.at(point)
 	}
 	return nil
@@ -323,7 +342,7 @@ func (t *managedRecordTarget) verifySource(f *os.File, identity os.FileInfo, nam
 	return nil
 }
 
-func (t *managedRecordTarget) syncDirectory() error {
+func (t *managedRecordTarget) syncDirectory(stages *UpdatePublicationStages, probe managedPublicationProbe) error {
 	dir, err := t.dir.Open(".")
 	if err != nil {
 		return ReasonStateIO
@@ -333,24 +352,36 @@ func (t *managedRecordTarget) syncDirectory() error {
 		_ = dir.Close()
 		return ReasonStateIO
 	}
+	stages.ParentOpened = true
+	if err := probe.reach(managedDirectoryOpened); err != nil {
+		_ = dir.Close()
+		return err
+	}
 	syncErr := dir.Sync()
-	closeErr := dir.Close()
-	if syncErr != nil || closeErr != nil {
+	stages.ParentSynced = syncErr == nil
+	if closeErr := dir.Close(); syncErr != nil || closeErr != nil {
 		return ReasonStateIO
 	}
 	return nil
 }
 
-func (t *managedRecordTarget) afterFailure(change managedPublicationChange, renamed bool, identity os.FileInfo) managedPublicationOutcome {
-	current, _, err := t.read()
+func (t *managedRecordTarget) afterFailure(change managedPublicationChange, stages *UpdatePublicationStages, identity os.FileInfo) managedPublicationOutcome {
+	current, named, err := t.read()
+	if stages.Check == 0 {
+		stages.Check = change.compare(current, err)
+		stages.Reopened = !stages.Renamed && stages.Check == UpdatePublicationOld
+		if stages.Renamed && stages.Check == UpdatePublicationNew && !os.SameFile(identity, named) {
+			stages.Check = UpdatePublicationUnreadable
+		}
+	}
 	if err != nil {
 		return managedInconclusive
 	}
-	if renamed && bytes.Equal(current, change.next) {
+	if stages.Renamed && bytes.Equal(current, change.next) {
 		return managedPublishedWithError
 	}
 	observed := change.observe(current)
-	if !renamed && identity != nil && observed == managedUnchanged {
+	if !stages.Renamed && identity != nil && observed == managedUnchanged {
 		_ = t.removePending(identity)
 	}
 	return observed
@@ -358,7 +389,13 @@ func (t *managedRecordTarget) afterFailure(change managedPublicationChange, rena
 
 // publish attempts one replacement. The outcome describes visible bytes,
 // while the error still belongs to the original attempt.
-func (t *managedRecordTarget) publish(change managedPublicationChange, probe managedPublicationProbe) (outcome managedPublicationOutcome, result error) {
+func (t *managedRecordTarget) publish(change managedPublicationChange, probe managedPublicationProbe, exact bool) (outcome managedPublicationOutcome, stages UpdatePublicationStages, err error) {
+	probe.update = exact
+	outcome, err = t.publishRecord(change, probe, exact, &stages)
+	return outcome, stages, err
+}
+
+func (t *managedRecordTarget) publishRecord(change managedPublicationChange, probe managedPublicationProbe, exact bool, stages *UpdatePublicationStages) (outcome managedPublicationOutcome, result error) {
 	if len(change.next) == 0 || len(change.next) > maxStateBytes || len(change.previous) > maxStateBytes {
 		return managedInconclusive, ReasonStateInvalid
 	}
@@ -366,6 +403,9 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 	current, prior, err := t.read()
 	if err != nil {
 		return managedInconclusive, err
+	}
+	if exact && change.compare(current, nil) != UpdatePublicationOld {
+		return managedConflicting, ReasonStateInvalid
 	}
 	switch observed := change.observe(current); observed {
 	case managedPublished, managedSatisfied:
@@ -375,15 +415,23 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 		return observed, ReasonStateIO
 	}
 
+	stages.Attempted = true
 	source, identity, err := t.createPending(probe)
-	renamed := false
+	pin := source
 	defer func() {
 		if result != nil {
-			outcome = t.afterFailure(change, renamed, identity)
+			outcome = t.afterFailure(change, stages, identity)
 		}
-		if source != nil && source.Close() != nil && result == nil {
-			result = ReasonStateIO
-			outcome = t.afterFailure(change, renamed, identity)
+		if source != nil {
+			closeErr := source.Close()
+			stages.Closed = closeErr == nil && result == nil
+			if closeErr != nil && result == nil {
+				result = ReasonStateIO
+				outcome = t.afterFailure(change, stages, identity)
+			}
+		}
+		if pin != nil && pin != source {
+			_ = pin.Close()
 		}
 	}()
 	if err != nil {
@@ -392,14 +440,40 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 	if err := probe.reach(managedCreated); err != nil {
 		return managedInconclusive, err
 	}
-	if n, err := source.Write(change.next); err != nil || n != len(change.next) {
+	write := probe.write
+	if write == nil {
+		write = (*os.File).Write
+	}
+	n, err := write(source, change.next)
+	stages.FullWrite = n == len(change.next)
+	stages.PartialWrite = n > 0 && !stages.FullWrite
+	if err != nil || !stages.FullWrite {
 		return managedInconclusive, ReasonStateIO
+	}
+	if err := probe.reach(managedWritten); err != nil {
+		return managedInconclusive, err
 	}
 	if source.Sync() != nil {
 		return managedInconclusive, ReasonStateIO
 	}
+	stages.FileSynced = true
 	if err := probe.reach(managedSourceSynced); err != nil {
 		return managedInconclusive, err
+	}
+	if exact {
+		pin, err = openInventoryFile(t.dir, t.pending)
+		if err != nil || t.verifySource(pin, identity, t.pending, len(change.next)) != nil {
+			return managedInconclusive, ReasonStateIO
+		}
+		err = source.Close()
+		source = nil
+		if err != nil {
+			return managedInconclusive, ReasonStateIO
+		}
+		stages.Closed = true
+		if err := probe.reach(managedClosed); err != nil {
+			return managedInconclusive, err
+		}
 	}
 	if err := probe.reach(managedBeforeRename); err != nil {
 		return managedInconclusive, err
@@ -409,7 +483,7 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 		(prior == nil) != (target == nil) || (prior != nil && !os.SameFile(prior, target)) {
 		return managedInconclusive, ReasonStateIO
 	}
-	if err := t.verifySource(source, identity, t.pending, len(change.next)); err != nil {
+	if err := t.verifySource(pin, identity, t.pending, len(change.next)); err != nil {
 		return managedInconclusive, err
 	}
 	if err := probe.reach(managedRenameReady); err != nil {
@@ -418,21 +492,30 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 	if t.dir.Rename(t.pending, t.name) != nil {
 		return managedInconclusive, ReasonStateIO
 	}
-	renamed = true
+	stages.Renamed = true
 	if err := probe.reach(managedRenamed); err != nil {
 		return managedInconclusive, err
 	}
-	if err := t.verifySource(source, identity, t.name, len(change.next)); err != nil {
+	if err := t.verifySource(pin, identity, t.name, len(change.next)); err != nil {
 		return managedInconclusive, err
 	}
-	if err := t.syncDirectory(); err != nil {
+	if err := t.syncDirectory(stages, probe); err != nil {
 		return managedInconclusive, err
 	}
 	if err := probe.reach(managedDirectorySynced); err != nil {
 		return managedInconclusive, err
 	}
-	if err := t.verifySource(source, identity, t.name, len(change.next)); err != nil {
-		return managedInconclusive, err
+	if !exact {
+		return managedPublished, t.verifySource(pin, identity, t.name, len(change.next))
 	}
-	return managedPublished, nil
+	current, named, err := t.read()
+	stages.Check = change.compare(current, err)
+	if err == nil && (named == nil || !os.SameFile(identity, named)) {
+		stages.Check = UpdatePublicationUnreadable
+	}
+	if stages.Check != UpdatePublicationNew {
+		return managedInconclusive, ReasonStateIO
+	}
+	stages.Reopened = true
+	return managedPublished, probe.reach(managedReopened)
 }

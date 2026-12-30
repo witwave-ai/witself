@@ -392,9 +392,65 @@ func testManagedRandomScratch(t *testing.T, d managedTestDestination, dir, pendi
 
 func managedTestPublish(t *testing.T, target *managedRecordTarget, change managedPublicationChange, probe managedPublicationProbe, want managedPublicationOutcome, wantErr error) {
 	t.Helper()
-	got, err := target.publish(change, probe)
+	got, _, err := target.publish(change, probe, false)
 	if got != want || err != wantErr {
 		t.Fatalf("publication outcome/error = %d/%v, want %d/%v", got, err, want, wantErr)
+	}
+}
+
+func TestManagedPublicationLegacyStages(t *testing.T) {
+	destination := managedTestDestinations[2]
+	for _, row := range []struct {
+		name string
+		stop managedPublicationPoint
+		want UpdatePublicationStages
+	}{
+		{"no_write", managedCreated, UpdatePublicationStages{
+			Attempted: true, Check: UpdatePublicationOld, Reopened: true,
+		}},
+		{"source_synced", managedSourceSynced, UpdatePublicationStages{
+			Attempted: true, FullWrite: true, FileSynced: true, Check: UpdatePublicationOld, Reopened: true,
+		}},
+		{"renamed", managedRenamed, UpdatePublicationStages{
+			Attempted: true, FullWrite: true, FileSynced: true, Renamed: true, Check: UpdatePublicationNew,
+		}},
+		{"complete", 0, UpdatePublicationStages{
+			Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, ParentSynced: true,
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, verifyEvidence := managedTestFixture(t, destination)
+			target := destination.open(t, root)
+			points := []managedPublicationPoint{
+				managedPendingObserved, managedCreated, managedSourceSynced, managedBeforeRename, managedRenameReady,
+				managedRenamed, managedDirectorySynced,
+			}
+			cut := errors.New("modeled cut")
+			var seen []managedPublicationPoint
+			probe := managedPublicationProbe{at: func(point managedPublicationPoint) error {
+				seen = append(seen, point)
+				if point == row.stop {
+					return cut
+				}
+				return nil
+			}}
+			_, stages, err := target.publish(managedTestChange(), probe, false)
+			if row.stop != 0 {
+				points = points[:slices.Index(points, row.stop)+1]
+				if err != cut {
+					t.Fatal("legacy call lost its first error")
+				}
+			} else {
+				managedTestOK(t, err)
+			}
+			if !slices.Equal(seen, points) {
+				t.Fatalf("legacy cut points = %v, want %v", seen, points)
+			}
+			if stages != row.want {
+				t.Fatalf("legacy stages = %+v, want %+v", stages, row.want)
+			}
+			verifyEvidence()
+		})
 	}
 }
 

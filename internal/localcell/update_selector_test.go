@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -728,6 +729,154 @@ func TestUpdateTxnPublicationOrigin(t *testing.T) {
 	}
 }
 
+func updateTxnTrustPublicationView(check trust.UpdatePublicationCheck) updateTxnPublicationView {
+	switch check {
+	case trust.UpdatePublicationOld:
+		return updateTxnViewOld
+	case trust.UpdatePublicationNew:
+		return updateTxnViewNew
+	case trust.UpdatePublicationUnreadable:
+		return updateTxnViewReopenFailed
+	default:
+		return 0
+	}
+}
+
+func updateTxnTrustPublicationObservation(cut updateTxnPublicationCut, author, seen trust.UpdatePublicationEvidence) (updateTxnPublicationOrigin, updateTxnPublicationObservation) {
+	observation := updateTxnPublicationObservation{authorCheck: updateTxnTrustPublicationView(author.Stages.Check)}
+	if !seen.Holds || seen.Record != author.Record || seen.Prior != author.Prior || seen.PriorPresent != author.PriorPresent || seen.Next != author.Next {
+		return 0, observation
+	}
+	var origin updateTxnPublicationOrigin
+	switch {
+	case seen.Attempt == 0 && seen.FirstError == nil:
+		origin = updateTxnPublicationLaterHolder
+	case seen.Attempt != 0 && seen.Attempt == author.Attempt:
+		origin = updateTxnPublicationAuthor
+		observation.effect = updateTxnNoEffect
+		if seen.Stages.Renamed {
+			observation.effect = updateTxnFullEffect
+		}
+	default:
+		return 0, observation
+	}
+	observation.cut = cut
+	stages := seen.Stages
+	observation.proof = updateTxnPublicationProof{
+		fullWrite: stages.FullWrite, fileSync: stages.FileSynced, closed: stages.Closed, replaced: stages.Renamed,
+		parentOpened: stages.ParentOpened, parentSync: stages.ParentSynced, reopened: stages.Reopened, partial: stages.PartialWrite,
+	}
+	switch updateTxnTrustPublicationView(stages.Check) {
+	case updateTxnViewOld:
+		observation.view, observation.reopened = updateTxnViewOld, cut.previous
+	case updateTxnViewNew:
+		observation.view, observation.reopened = updateTxnViewNew, cut.next
+	}
+	return origin, observation
+}
+
+func TestUpdateTxnTrustPublicationEvidence(t *testing.T) {
+	for _, record := range []struct {
+		name string
+		kind trust.UpdatePublicationRecord
+	}{
+		{"handoff", trust.UpdatePublicationHandoff},
+		{"trust_state", trust.UpdatePublicationTrustState},
+	} {
+		t.Run(record.name, func(t *testing.T) {
+			cut, _, _ := updateTxnPublicationFixture(updateTxnAppendEvidence)
+			evidence := trust.UpdatePublicationEvidence{
+				Record: record.kind, Prior: [32]byte{1}, Next: [32]byte{2},
+				PriorPresent: true, Attempt: 1, Holds: true,
+			}
+			cutErr := errors.New("publication interrupted")
+			check := func(name string, author, seen trust.UpdatePublicationEvidence, primary updateTxnFailure, want updateTxnPublicationClass) {
+				t.Run(name, func(t *testing.T) {
+					origin, observed := updateTxnTrustPublicationObservation(cut, author, seen)
+					got := updateTxnClassifyPublication(cut, origin, observed, primary)
+					updateTxnWantPublication(t, got, want, primary)
+					if got.authorCheck != updateTxnTrustPublicationView(author.Stages.Check) {
+						t.Fatal("publication lost the author's original check")
+					}
+				})
+			}
+			authorCut := func(name string, primary updateTxnFailure, want updateTxnPublicationClass) {
+				author := evidence
+				if primary != 0 {
+					author.FirstError = cutErr
+				}
+				check(name, author, author, primary, want)
+			}
+
+			authorCut("before_attempt", updateTxnWriteFailed, updateTxnInconclusive)
+			evidence.Stages.Attempted, evidence.Stages.Reopened, evidence.Stages.Check = true, true, trust.UpdatePublicationOld
+			authorCut("pending_created", updateTxnWriteFailed, updateTxnDefinitelyOld)
+			unreadable := evidence
+			unreadable.Stages.Reopened, unreadable.Stages.Check, unreadable.FirstError = false, trust.UpdatePublicationUnreadable, cutErr
+			check("author_reads_old_again", unreadable, evidence, updateTxnWriteFailed, updateTxnInconclusive)
+			evidence.Stages.PartialWrite = true
+			authorCut("partial_write", updateTxnWriteFailed, updateTxnInconclusive)
+			evidence.Stages.PartialWrite, evidence.Stages.FullWrite = false, true
+			authorCut("full_write", updateTxnSyncFailed, updateTxnDefinitelyOld)
+			evidence.Stages.FileSynced = true
+			authorCut("file_synced", updateTxnCloseFailed, updateTxnDefinitelyOld)
+			evidence.Stages.Closed = true
+			authorCut("closed", updateTxnReplaceFailed, updateTxnDefinitelyOld)
+			evidence.Stages.Renamed, evidence.Stages.Reopened, evidence.Stages.Check = true, false, trust.UpdatePublicationNew
+			authorCut("renamed", updateTxnParentOpenFailed, updateTxnInconclusive)
+			evidence.Stages.ParentOpened = true
+			authorCut("parent_opened", updateTxnParentSyncFailed, updateTxnInconclusive)
+			evidence.Stages.ParentSynced = true
+			authorCut("diagnostic_read_with_lost_acknowledgement", updateTxnAcknowledgementLost, updateTxnInconclusive)
+			evidence.Stages.Check = trust.UpdatePublicationUnreadable
+			authorCut("parent_synced_without_read", updateTxnReopenFailed, updateTxnInconclusive)
+			author := evidence
+			author.FirstError = cutErr
+			evidence.Stages.Reopened, evidence.Stages.Check = true, trust.UpdatePublicationNew
+			authorCut("original_read", 0, updateTxnDefinitelyNew)
+			authorCut("lost_acknowledgement", updateTxnAcknowledgementLost, updateTxnDefinitelyNew)
+			check("author_reads_new_again", author, evidence, updateTxnReopenFailed, updateTxnInconclusive)
+			differentAttempt := evidence
+			differentAttempt.Attempt++
+			check("different_attempt", evidence, differentAttempt, 0, updateTxnInconclusive)
+
+			later := evidence
+			later.Attempt = 0
+			later.Stages = trust.UpdatePublicationStages{
+				FileSynced: true, ParentOpened: true, ParentSynced: true, Reopened: true, Check: trust.UpdatePublicationNew,
+			}
+			check("independent_holder_new", author, later, updateTxnReopenFailed, updateTxnDefinitelyNew)
+			later.Stages.Check = trust.UpdatePublicationOld
+			check("independent_holder_old", author, later, updateTxnReopenFailed, updateTxnDefinitelyOld)
+			later.Stages.Check = trust.UpdatePublicationOther
+			check("independent_holder_other", author, later, updateTxnReopenFailed, updateTxnInconclusive)
+			later.Stages.Check = trust.UpdatePublicationUnreadable
+			check("independent_holder_read_failed", author, later, updateTxnReopenFailed, updateTxnInconclusive)
+
+			later.Stages.Check = trust.UpdatePublicationNew
+			for _, row := range []struct {
+				name   string
+				change func(*trust.UpdatePublicationEvidence)
+			}{
+				{"lost_holds", func(v *trust.UpdatePublicationEvidence) { v.Holds = false }},
+				{"unrecognized_record", func(v *trust.UpdatePublicationEvidence) { v.Record = 0 }},
+				{"different_prior", func(v *trust.UpdatePublicationEvidence) { v.Prior[0]++ }},
+				{"different_prior_presence", func(v *trust.UpdatePublicationEvidence) { v.PriorPresent = false }},
+				{"different_next", func(v *trust.UpdatePublicationEvidence) { v.Next[0]++ }},
+				{"independent_error", func(v *trust.UpdatePublicationEvidence) { v.FirstError = cutErr }},
+				{"independent_file_unsynced", func(v *trust.UpdatePublicationEvidence) { v.Stages.FileSynced = false }},
+				{"independent_parent_unopened", func(v *trust.UpdatePublicationEvidence) { v.Stages.ParentOpened = false }},
+				{"independent_parent_unsynced", func(v *trust.UpdatePublicationEvidence) { v.Stages.ParentSynced = false }},
+				{"independent_reread_unverified", func(v *trust.UpdatePublicationEvidence) { v.Stages.Reopened = false }},
+			} {
+				wrong := later
+				row.change(&wrong)
+				check(row.name, author, wrong, updateTxnReopenFailed, updateTxnInconclusive)
+			}
+		})
+	}
+}
+
 func TestUpdateTxnUnwired(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -793,6 +942,22 @@ func TestUpdateTxnUnwired(t *testing.T) {
 			t.Fatalf("%s init fixture failed to flag initialization", file.name)
 		}
 		sources[file.name] = original
+	}
+	for _, name := range []string{"publishUpdateRecord", "settleUpdateRecord", "withUpdatePublication", "checkUpdatePublicationHolds"} {
+		t.Run(name, func(t *testing.T) {
+			const file = "ordinary_reference.go"
+			sources[file] = "package localcell\nfunc ordinaryReference(session any) { _ = session." + name + " }\n"
+			defer delete(sources, file)
+			want := []string{
+				file + ": ordinaryReference references update helper " + name,
+				file + ": ordinaryReference selects update helper " + name,
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if violations := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(violations, want) {
+					t.Fatalf("trust publication reference yielded %q, want %q", violations, want)
+				}
+			}
+		})
 	}
 	if violations := updateFoundationViolations(sources); len(violations) != 0 {
 		t.Fatalf("original production sources have %d update foundation violations", len(violations))
