@@ -135,7 +135,9 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateSto
 (updateStore).writeUpdateStoreRecord (updateStore).readUpdatePreparationSet (updateStore).observeUpdatePreparation (*updateStore).publishUpdatePreparation
 (updateStore).writeUpdateStageClaim (updateStore).readUpdateStageClaims (updateStore).writeUpdateStageTicket (updateStore).advanceUpdateStageTicket
 (updateStore).updateStageClaimPath (updateStore).readUpdateStageTickets (updateStore).ensureUpdateStageDir readUpdateStageNames (updateStore).readUpdateStageTemporary
+(updateStore).readUpdateStageMembers updateStageObligations
 (updateStore).updateStageWriteView (updateStore).removeUpdateStageRecord (updateStore).consumeUpdateStageClaim (updateStore).advanceUpdateStageRecords
+(updateStore).settleUpdateStageOpener (updateStore).settleUpdateStageTicket (updateStore).consumeUpdateStageClaimOnAbort
 (updateStageInstallationHold).RevalidateInstallation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
 (*Cell).sameUpdateLogDirectory
@@ -146,7 +148,7 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateSto
 observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).writeUpdatePermit
 openUpdateProcessLog openUpdatePGDir (*Cell).readUpdatePGControl
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
-(updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory
+(updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory readUpdateHistoryNames
 (updateStore).canInitializeUpdateJournalNames (*Cell).matchesUpdatePreparation decodeUpdateLocalRecord
 (updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
 (updateStore).withUpdateOperation (updateStore).withUpdateReserve (updateStore).useUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
@@ -811,19 +813,23 @@ update_capacity.go
 	openUpdateCapacityEntry golang.org/x/sys/unix.Openat2 os.NewFile
 	walkUpdateCapacityTree openUpdateCapacityEntry x2
 update_claim.go
-	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath slices strings
-	(updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2 (updateStore).removeUpdateStageRecord x4 (updateStore).settleUpdateStoreRecord x3 (updateStore).updateStageClaimPath golang.org/x/sys/unix.Renameat2
-	(updateStore).advanceUpdateStageTicket (updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).updateStageWriteView syncDirectory
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath slices strings
+	(updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2 (updateStore).removeUpdateStageRecord x4 (updateStore).settleUpdateStoreRecord x2 (updateStore).updateStageClaimPath golang.org/x/sys/unix.Renameat2
+	(updateStore).advanceUpdateStageTicket (updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).settleUpdateStageTicket syncDirectory
 	(updateStore).consumeUpdateStageClaim (updateStore).checkUpdateStore x2 (updateStore).removeUpdateStageRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView syncDirectory x2
+	(updateStore).consumeUpdateStageClaimOnAbort (updateStore).checkUpdateStore (updateStore).readUpdateStageClaims (updateStore).removeUpdateStageRecord (updateStore).settleUpdateStageOpener (updateStore).updateStageClaimPath syncDirectory
 	(updateStore).ensureUpdateStageDir (updateStore).checkUpdateStore x2 os.Mkdir privateDir x2 syncDirectory
-	(updateStore).readUpdateStageClaims (updateStore).checkUpdateStore x2 (updateStore).readUpdateStageTemporary (updateStore).readUpdateStageTickets (updateStore).updateStageClaimPath privateDir readUpdateProgressRecord readUpdateStageNames x2
+	(updateStore).readUpdateStageClaims (updateStore).checkUpdateStore x2 (updateStore).readUpdateStageMembers readUpdateStageNames
+	(updateStore).readUpdateStageMembers (updateStore).readUpdateStageTemporary (updateStore).readUpdateStageTickets (updateStore).updateStageClaimPath privateDir readUpdateProgressRecord readUpdateStageNames updateStageObligations
 	(updateStore).readUpdateStageTemporary readUpdateStoreBytes
-	(updateStore).readUpdateStageTickets (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace (updateStore).readUpdateStageTemporary readUpdateProgressRecord readUpdateStageNames
-	(updateStore).removeUpdateStageRecord (updateStore).checkUpdateStore x2 readUpdateStoreBytes removePrivateFile syncDirectory
+	(updateStore).readUpdateStageTickets (updateStore).readUpdateStageTemporary readUpdateProgressRecord readUpdateStageNames
+	(updateStore).removeUpdateStageRecord (updateStore).checkUpdateStore readUpdateStoreBytes removePrivateFile syncDirectory
+	(updateStore).settleUpdateStageOpener (*Cell).readUpdateLog (*Cell).settleUpdateLog
+	(updateStore).settleUpdateStageTicket (updateStore).settleUpdateStoreRecord (updateStore).updateStageWriteView
 	(updateStore).updateStageWriteView (updateStore).readUpdateStageClaims
-	(updateStore).writeUpdateStageClaim (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateStore (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).updateStageClaimPath privateDir x2 readUpdateStoreBytes
-	(updateStore).writeUpdateStageTicket (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).settleUpdateStoreRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView
-	readUpdateStageNames os.Open
+	(updateStore).writeUpdateStageClaim (updateStore).checkUpdateStore (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).settleUpdateStageOpener (updateStore).updateStageClaimPath (updateStore).updateStageWriteView privateDir x2 readUpdateStoreBytes updateStageObligations
+	(updateStore).writeUpdateStageTicket (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).settleUpdateStageOpener (updateStore).settleUpdateStoreRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView
+	readUpdateStageNames readUpdateHistoryNames
 update_cold.go
 update_cold_linux.go
 	import context crypto/sha256 errors fmt golang.org/x/sys/unix io os os/exec path/filepath reflect regexp slices strconv strings syscall unicode/utf8
@@ -934,13 +940,14 @@ update_progress.go
 	(updateStore).writeUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).checkUpdateStore (updateStore).writeUpdateStoreRecord
 	readUpdateProgressRecord readUpdateStoreBytes
 update_reap.go
-	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath strconv strings
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath slices strconv strings
 	(updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile readUpdateStoreFileLimited
-	(updateStore).readUpdateReapInventory (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).checkUpdateStore x2 (updateStore).readUpdateReapFolder (updateStore).readUpdateReference os.ReadDir readUpdateStoreFile
+	(updateStore).readUpdateReapInventory (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).checkUpdateStore x2 (updateStore).readUpdateReapFolder (updateStore).readUpdateReference readUpdateStoreFile (updateStore).readUpdateStageMembers readUpdateHistoryNames
 	(updateStore).reapUpdatePreparations (*Cell).settleUpdateLog (updateStore).canInitializeUpdateCounter (updateStore).readUpdateReapInventory x2 (updateStore).removeUpdateCounterPending (updateStore).removeUpdateReapMember x2 (updateStore).syncUpdateReapDirectory x4
 	(updateStore).removeUpdateCounterPending (updateStore).checkUpdateStore (updateStore).readUpdateReapInventory (updateStore).syncUpdateReapDirectory os.Remove
 	(updateStore).syncUpdateReapDirectory (updateStore).checkUpdateStore syncDirectory
 	(updateStore).removeUpdateReapMember (updateStore).checkUpdateStore (updateStore).readUpdateReapInventory os.Remove
+	readUpdateHistoryNames os.Open
 	removeUpdateReap os.Remove
 	syncUpdateReap syncDirectory
 update_reference.go

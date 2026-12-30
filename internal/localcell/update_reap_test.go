@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -16,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 func updateReapAbsent(t *testing.T, path string) {
@@ -526,6 +529,75 @@ func TestUpdateReapPreservesClosedHistory(t *testing.T) {
 	updateReapAbsent(t, remove)
 	updateReapAbsent(t, pending)
 	assertUpdateStoreGeneration(t, fresh, closed.Initial.Counter+2)
+}
+
+func TestUpdateReapSeparatesHistoryFromObligations(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	seedUpdateStoreCounter(t, s, updateCounter{Scope: s.scope, Value: 301})
+	var journal strings.Builder
+	operations := make([]string, 300)
+	root := s.cell.path("journal", "updates")
+	for i := range operations {
+		op := fmt.Sprintf("update_aaaaaaaaaaaaaa%c%c", 'a'+i/26, 'a'+i%26)
+		operations[i] = op
+		updateHoldCheck(t, os.Mkdir(filepath.Join(root, op), 0o700))
+		journal.WriteString(journalUpdateTestOpen(op) + journalUpdateTestStep("operation", "done"))
+	}
+	repairSeed(t, s.cell, journal.String())
+	claim := func(op string, maintenance int) {
+		document := update.Digest([]byte("reaper history fixture"))
+		record := update.StageClaim{
+			Installation: s.scope.InstallationID, Operation: op, Maintenance: uint64(maintenance),
+			Generation: "stable-2-" + document[:16], Document: document, Location: update.StageBuilder,
+		}
+		file := s.updateStageClaimPath(record)
+		updateHoldCheck(t, os.Mkdir(filepath.Dir(file), 0o700))
+		stageClaimTestWriteJSON(t, file, record)
+	}
+	claim(operations[299], 301)
+	if view, err := s.readUpdateReapInventory(t.Context()); err != nil || len(view.folders) != len(operations) {
+		t.Fatal("reaper counted finished operations as open obligations or lost part of history")
+	}
+	updateHoldCheck(t, s.reapUpdatePreparations(t.Context()))
+	for i, op := range operations[:255] {
+		claim(op, i+2)
+	}
+	if _, err := s.readUpdateReapInventory(t.Context()); err != nil {
+		t.Fatal("reaper refused exactly 256 open claims")
+	}
+	pending := filepath.Join(root, operations[0], "claims", ".pending-1234")
+	partial := []byte(`{"Installation":"`)
+	updateHoldCheck(t, os.WriteFile(pending, partial, 0o600))
+	if _, err := s.readUpdateReapInventory(t.Context()); err != nil {
+		t.Fatal("reaper counted an attributable pending publication as an open claim")
+	}
+	if members, err := s.readUpdateStageClaims(t.Context()); err != nil || !members[pending].Temporary || members[pending].Invalid {
+		t.Fatal("claim census did not preserve the attributable pending publication at capacity")
+	}
+	updateHoldCheck(t, s.reapUpdatePreparations(t.Context()))
+	updateReapFileUnchanged(t, pending, partial)
+	claim(operations[255], 257)
+	if _, err := s.readUpdateReapInventory(t.Context()); !errors.Is(err, errUpdateStoreRecord) {
+		t.Fatal("reaper accepted 257 open claims")
+	}
+}
+
+func TestUpdateReapHistoryListingLimit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "history")
+	updateHoldCheck(t, os.Mkdir(dir, 0o700))
+	for i := range 65_536 {
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%04x", i)), nil, 0o600))
+	}
+	info, err := updateLockDirectory(dir)
+	updateHoldCheck(t, err)
+	names, err := readUpdateHistoryNames(t.Context(), dir, info)
+	if err != nil || len(names) != 65_536 {
+		t.Fatal("history reader refused or truncated a listing at its high bound")
+	}
+	updateHoldCheck(t, os.WriteFile(filepath.Join(dir, "overflow"), nil, 0o600))
+	if names, err := readUpdateHistoryNames(t.Context(), dir, info); !errors.Is(err, errUpdateStoreRecord) || names != nil {
+		t.Fatal("history reader accepted or returned an incomplete listing above its high bound")
+	}
 }
 
 func TestUpdateReapStopsOnUnsettledLog(t *testing.T) {

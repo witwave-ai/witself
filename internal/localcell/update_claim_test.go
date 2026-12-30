@@ -14,6 +14,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
@@ -113,6 +114,22 @@ func stageClaimTestFixture(t *testing.T, location update.StageLocation) (updateS
 	return s, claim, ticket
 }
 
+func stageClaimTestWhole(t update.StageTicket) update.StageObservation {
+	return update.StageObservation{Kind: update.StageWhole, TicketKind: update.StageAbsent, Object: t.Claims[0].Object(), Digest: t.Digest}
+}
+
+func stageClaimTestAbsence(object, id string) update.StageObservation {
+	return update.StageObservation{Kind: update.StageAbsent, TicketKind: update.StageAbsent, Object: object, StageTicketID: id,
+		OriginalSynced: true, TicketSynced: true}
+}
+
+func stageClaimTestSettle(t *testing.T, s updateStore, c update.StageClaim) update.StageMember {
+	t.Helper()
+	m, err := s.settleUpdateStageTicket(t.Context(), c.Object())
+	updateHoldCheck(t, err)
+	return m
+}
+
 func stageClaimTestRead(t *testing.T, s updateStore, c update.StageClaim) update.StageMember {
 	t.Helper()
 	members, err := s.readUpdateStageClaims(t.Context())
@@ -163,7 +180,7 @@ func TestUpdateStageClaimSeparateOperations(t *testing.T) {
 	if !bytes.Equal(before, after) {
 		t.Fatal("the later claim changed the earlier durable binding")
 	}
-	whole := update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}
+	whole := stageClaimTestWhole(ticket)
 	updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, whole, false))
 	if member := stageClaimTestRead(t, s, later); member.Ticket != nil || !slices.Equal(member.Claims, []update.StageClaim{later}) {
 		t.Fatal("a ticket for the earlier builder took the later builder")
@@ -209,10 +226,10 @@ func TestUpdateStageClaimRecoveryCuts(t *testing.T) {
 		step update.StageStep
 	}{
 		{"claim_published", update.StageWhole, update.StageWR, update.StageIssue},
-		{"ticket_published", update.StageWhole, update.StageWT, update.StageDelete},
+		{"ticket_published", update.StageWhole, update.StageWT, update.StageMove},
 		{"object_partially_deleted", update.StagePartial, update.StageWX, update.StageDelete},
 		{"object_absent_before_parent_sync", update.StageAbsent, update.StageWA, update.StageSync},
-		{"object_parent_synced", update.StageAbsentSynced, update.StageWS, update.StageConsume},
+		{"object_parents_synced", update.StageAbsent, update.StageWS, update.StageConsume},
 		{"absence_mark_published", update.StageAbsent, update.StageWS, update.StageConsume},
 		{"claim_unlinked_before_parent_sync", update.StageAbsent, update.StageWS, update.StageConsume},
 		{"claim_parent_synced", update.StageAbsent, update.StageWS, update.StageConsume},
@@ -224,7 +241,7 @@ func TestUpdateStageClaimRecoveryCuts(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
-			whole := update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}
+			whole := stageClaimTestWhole(ticket)
 			claimFile := stageClaimTestFile(s, claim)
 			ticketFile := stageClaimTestTicketFile(s, ticket, "ticket")
 			absentFile := stageClaimTestTicketFile(s, ticket, "absent")
@@ -267,36 +284,34 @@ func TestUpdateStageClaimRecoveryCuts(t *testing.T) {
 			} else {
 				s = stageClaimTestResume(t, s)
 			}
-			obs := update.StageObservation{Kind: row.kind}
-			if row.kind == update.StageWhole {
-				obs.Digest = ticket.Digest
+			absence := stageClaimTestAbsence(claim.Object(), ticket.ID)
+			obs := absence
+			switch row.kind {
+			case update.StageWhole:
+				obs = stageClaimTestWhole(ticket)
+				if cut != 0 {
+					obs.StageTicketID = ticket.ID
+				}
+			case update.StagePartial:
+				obs.TicketKind = update.StagePartial
 			}
-			obs.AtTicket = row.kind == update.StagePartial
-			stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), obs, false, row.form, row.step)
-			stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), obs, true, row.form, update.StageKeep)
+			if row.step == update.StageSync {
+				obs.OriginalSynced, obs.TicketSynced = false, false
+			}
 			if cut == 12 {
-				updateHoldCheck(t, s.advanceUpdateStageTicket(t.Context(), ticket.ID,
-					update.StageObservation{Kind: update.StageAbsentSynced}, false))
+				obs.StageTicketID = ""
 			}
+			m := stageClaimTestSettle(t, s, claim)
+			stageClaimTestClassify(t, m, obs, false, row.form, row.step)
+			stageClaimTestClassify(t, m, obs, true, row.form, update.StageKeep)
 			if row.step == update.StageIssue {
 				updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, whole, false))
 			}
-			if row.step == update.StageIssue || row.step == update.StageDelete || row.step == update.StageSync {
-				// The separate payload sweep establishes absence before record settlement.
-				obs = update.StageObservation{Kind: update.StageAbsentSynced}
+			for range 3 {
+				updateHoldCheck(t, s.advanceUpdateStageTicket(t.Context(), ticket.ID, absence, false))
+				s = stageClaimTestResume(t, s)
 			}
-			for range 8 {
-				m := stageClaimTestRead(t, s, claim)
-				_, step := update.ClassifyStageClaim(m, obs, false)
-				if step == update.StageKeep {
-					break
-				}
-				if step != update.StageConsume && step != update.StageRetire {
-					t.Fatalf("recovery stopped at step %d", step)
-				}
-				updateHoldCheck(t, s.advanceUpdateStageTicket(t.Context(), ticket.ID, obs, false))
-			}
-			stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), obs, false, update.StageOutside, update.StageKeep)
+			stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), stageClaimTestAbsence(claim.Object(), ""), false, update.StageOutside, update.StageKeep)
 			for _, path := range []string{claimFile, ticketFile, absentFile, consumedFile, retiringFile} {
 				stageClaimTestAbsent(t, path)
 			}
@@ -308,7 +323,7 @@ func TestUpdateStageClaimTicketPlace(t *testing.T) {
 	t.Run("existing_ticket_tree_is_not_a_record", func(t *testing.T) {
 		s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
 		updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket,
-			update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}, false))
+			stageClaimTestWhole(ticket), false))
 		place := s.cell.path("journal", "updates", ticket.Operation, "sweep", ticket.ID)
 		updateHoldCheck(t, os.MkdirAll(place, 0o700))
 		updateHoldCheck(t, os.WriteFile(filepath.Join(place, "remnant"), nil, 0o600))
@@ -322,7 +337,7 @@ func TestUpdateStageClaimTicketPlace(t *testing.T) {
 	t.Run("one_place_cannot_own_two_objects", func(t *testing.T) {
 		s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
 		updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket,
-			update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}, false))
+			stageClaimTestWhole(ticket), false))
 		other := claim
 		other.Location = update.StageBuilder
 		collision := ticket
@@ -393,10 +408,12 @@ func TestUpdateStageClaimUnexplainedRecords(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
-			whole := update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}
+			whole := stageClaimTestWhole(ticket)
 			if row.ticketed {
 				updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, whole, false))
-				stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), whole, false, update.StageWT, update.StageDelete)
+				ticketed := whole
+				ticketed.StageTicketID = ticket.ID
+				stageClaimTestClassify(t, stageClaimTestSettle(t, s, claim), ticketed, false, update.StageWT, update.StageMove)
 			} else {
 				stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), whole, false, update.StageWR, update.StageIssue)
 				updateHoldCheck(t, os.MkdirAll(filepath.Dir(stageClaimTestTicketFile(s, ticket, "ticket")), 0o700))
@@ -405,7 +422,10 @@ func TestUpdateStageClaimUnexplainedRecords(t *testing.T) {
 			members, err := s.readUpdateStageClaims(t.Context())
 			updateHoldCheck(t, err)
 			for _, m := range members {
-				form, step := update.ClassifyStageClaim(m, update.StageObservation{Kind: row.observe, Digest: ticket.Digest}, false)
+				if !m.Invalid {
+					continue
+				}
+				form, step := update.ClassifyStageClaim(m, update.StageObservation{Kind: row.observe, TicketKind: update.StageAbsent, Object: claim.Object(), StageTicketID: ticket.ID, Digest: ticket.Digest}, false)
 				if form == update.StageUnexplained && step == update.StageRefuse {
 					return
 				}
@@ -482,9 +502,8 @@ func TestUpdateStageClaimPendingPublication(t *testing.T) {
 func TestUpdateStageClaimLostHold(t *testing.T) {
 	type effectFixture func(*testing.T) (updateStore, func(updateStore) error)
 	whole := func(ticket update.StageTicket) update.StageObservation {
-		return update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}
+		return stageClaimTestWhole(ticket)
 	}
-	absence := update.StageObservation{Kind: update.StageAbsentSynced}
 	for _, row := range []struct {
 		name    string
 		fixture effectFixture
@@ -503,14 +522,14 @@ func TestUpdateStageClaimLostHold(t *testing.T) {
 		{"consume_without_ticket", func(t *testing.T) (updateStore, func(updateStore) error) {
 			s, claim, _ := stageClaimTestFixture(t, update.StageIntroduced)
 			return s, func(s updateStore) error {
-				return s.consumeUpdateStageClaim(t.Context(), claim, absence, false)
+				return s.consumeUpdateStageClaim(t.Context(), claim, stageClaimTestAbsence(claim.Object(), ""), false)
 			}
 		}},
 		{"consume_under_ticket", func(t *testing.T) (updateStore, func(updateStore) error) {
 			s, _, ticket := stageClaimTestFixture(t, update.StageIntroduced)
 			updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, whole(ticket), false))
 			return s, func(s updateStore) error {
-				return s.advanceUpdateStageTicket(t.Context(), ticket.ID, absence, false)
+				return s.advanceUpdateStageTicket(t.Context(), ticket.ID, stageClaimTestAbsence(ticket.Claims[0].Object(), ticket.ID), false)
 			}
 		}},
 		{"retire_ticket", func(t *testing.T) (updateStore, func(updateStore) error) {
@@ -520,7 +539,7 @@ func TestUpdateStageClaimLostHold(t *testing.T) {
 			updateHoldCheck(t, os.Remove(stageClaimTestFile(s, claim)))
 			stageClaimTestWriteJSON(t, stageClaimTestTicketFile(s, ticket, "consumed"), ticket)
 			return s, func(s updateStore) error {
-				return s.advanceUpdateStageTicket(t.Context(), ticket.ID, absence, false)
+				return s.advanceUpdateStageTicket(t.Context(), ticket.ID, stageClaimTestAbsence(ticket.Claims[0].Object(), ticket.ID), false)
 			}
 		}},
 	} {
@@ -563,8 +582,8 @@ func TestUpdateStageClaimLostHold(t *testing.T) {
 
 func TestUpdateStageClaimRefusesOutOfOrderEffects(t *testing.T) {
 	s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
-	whole := update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}
-	absent := update.StageObservation{Kind: update.StageAbsentSynced}
+	whole := stageClaimTestWhole(ticket)
+	absent := stageClaimTestAbsence(claim.Object(), ticket.ID)
 	before := updateHoldTree(t, s.cell)
 	if err := s.writeUpdateStageTicket(t.Context(), ticket, whole, true); err == nil {
 		t.Fatal("abort issued a ticket")
@@ -584,6 +603,11 @@ func TestUpdateStageClaimRefusesOutOfOrderEffects(t *testing.T) {
 	if err := s.advanceUpdateStageTicket(t.Context(), ticket.ID, update.StageObservation{Kind: update.StageAbsent}, false); err == nil {
 		t.Fatal("the unsynced absence advanced without a parent sync")
 	}
+	slotPresent := absent
+	slotPresent.TicketKind = update.StagePartial
+	if err := s.advanceUpdateStageTicket(t.Context(), ticket.ID, slotPresent, false); err == nil {
+		t.Fatal("absent original authorized claim removal while the ticket site held a remainder")
+	}
 	if err := s.advanceUpdateStageTicket(t.Context(), ticket.ID, absent, true); err == nil {
 		t.Fatal("abort consumed a ticket's claim")
 	}
@@ -592,8 +616,8 @@ func TestUpdateStageClaimRefusesOutOfOrderEffects(t *testing.T) {
 
 func TestUpdateStageClaimInterruptedUnlinkSync(t *testing.T) {
 	s, claim, ticket := stageClaimTestFixture(t, update.StageBuilder)
-	whole := update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}
-	absence := update.StageObservation{Kind: update.StageAbsentSynced}
+	whole := stageClaimTestWhole(ticket)
+	absence := stageClaimTestAbsence(claim.Object(), ticket.ID)
 	updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, whole, false))
 	claimPath := stageClaimTestFile(s, claim)
 	claimDir := filepath.Dir(claimPath)
@@ -621,18 +645,18 @@ func TestUpdateStageClaimInterruptedUnlinkSync(t *testing.T) {
 		}
 		return originalSync(dir)
 	}
-	stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), absence, false, update.StageWS, update.StageConsume)
+	stageClaimTestClassify(t, stageClaimTestSettle(t, s, claim), absence, false, update.StageWS, update.StageConsume)
 	updateHoldCheck(t, s.advanceUpdateStageTicket(t.Context(), ticket.ID, absence, false))
 	if seen == 0 {
 		t.Fatal("the next holder did not settle the already-visible claim unlink")
 	}
-	stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), absence, false, update.StageWC, update.StageRetire)
+	stageClaimTestClassify(t, stageClaimTestSettle(t, s, claim), absence, false, update.StageWC, update.StageRetire)
 }
 
 func TestUpdateStageClaimRevalidatesAfterLeasedRead(t *testing.T) {
 	s, claim, ticket := stageClaimTestFixture(t, update.StageBuilder)
-	whole := update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}
-	absence := update.StageObservation{Kind: update.StageAbsentSynced}
+	whole := stageClaimTestWhole(ticket)
+	absence := stageClaimTestAbsence(claim.Object(), ticket.ID)
 	updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, whole, false))
 	claimPath := stageClaimTestFile(s, claim)
 	ticketDir := filepath.Dir(stageClaimTestTicketFile(s, ticket, "ticket"))
@@ -694,7 +718,7 @@ func TestUpdateStageClaimMarkerLossBeforeRename(t *testing.T) {
 
 func TestUpdateStageClaimTicketNeedsDurableClaim(t *testing.T) {
 	s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
-	whole := update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}
+	whole := stageClaimTestWhole(ticket)
 	claimDir := filepath.Dir(stageClaimTestFile(s, claim))
 	originalSync := syncUpdateJournalDirectory
 	t.Cleanup(func() { syncUpdateJournalDirectory = originalSync })
@@ -712,7 +736,7 @@ func TestUpdateStageClaimTicketNeedsDurableClaim(t *testing.T) {
 
 func TestUpdateStageClaimStandaloneUnlinkSync(t *testing.T) {
 	s, claim, _ := stageClaimTestFixture(t, update.StageBuilder)
-	absence := update.StageObservation{Kind: update.StageAbsentSynced}
+	absence := stageClaimTestAbsence(claim.Object(), "")
 	claimPath := stageClaimTestFile(s, claim)
 	claimDir := filepath.Dir(claimPath)
 	originalSync := syncUpdateJournalDirectory
@@ -737,4 +761,190 @@ func TestUpdateStageClaimStandaloneUnlinkSync(t *testing.T) {
 		t.Fatal("the next holder did not sync the standalone claim's already-visible unlink")
 	}
 	stageClaimTestAbsent(t, claimPath)
+}
+
+func TestUpdateStageClaimTicketNeedsSettledIssuer(t *testing.T) {
+	for _, form := range []string{"missing", "earlier", "closed", "torn", "sync_cut"} {
+		t.Run(form, func(t *testing.T) {
+			s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
+			logPath := s.cell.path(repairLog)
+			switch form {
+			case "missing":
+				updateHoldCheck(t, os.Remove(logPath))
+			case "earlier":
+				stageClaimTestSeedLog(t, s, journalUpdateTestOpen(claim.Operation))
+			case "closed":
+				stageClaimTestSeedLog(t, s, journalUpdateTestOpen(ticket.Operation)+journalUpdateTestStep("operation", "done"))
+			case "torn":
+				opener := journalUpdateTestOpen(ticket.Operation)
+				stageClaimTestSeedLog(t, s, opener[:len(opener)-1])
+			case "sync_cut":
+				syncLog := syncFile
+				t.Cleanup(func() { syncFile = syncLog })
+				syncFile = func(f *os.File) error {
+					if f.Name() == logPath {
+						return errors.New("issuer opener sync cut")
+					}
+					return syncLog(f)
+				}
+			}
+			if err := s.writeUpdateStageTicket(t.Context(), ticket, stageClaimTestWhole(ticket), false); err == nil {
+				t.Fatal("ticket issuance accepted an unsettled issuer opener")
+			}
+			stageClaimTestAbsent(t, stageClaimTestTicketFile(s, ticket, "ticket"))
+		})
+	}
+}
+
+func TestUpdateStageClaimVisibleTicketNeedsIndependentSettlement(t *testing.T) {
+	s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
+	path := stageClaimTestTicketFile(s, ticket, "ticket")
+	dir := filepath.Dir(path)
+	updateHoldCheck(t, os.Mkdir(dir, 0o700))
+	stageClaimTestWriteJSON(t, path, ticket)
+	obs := stageClaimTestWhole(ticket)
+	obs.StageTicketID = ticket.ID
+	stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), obs, false, update.StageWT, update.StageSettle)
+	originalSync := syncUpdateJournalDirectory
+	t.Cleanup(func() { syncUpdateJournalDirectory = originalSync })
+	for range 2 {
+		s = stageClaimTestResume(t, s)
+		syncUpdateJournalDirectory = func(path string) error {
+			if path == dir {
+				return errors.New("visible ticket directory sync cut")
+			}
+			return originalSync(path)
+		}
+		if member, err := s.settleUpdateStageTicket(t.Context(), claim.Object()); err == nil || member.TicketDurable {
+			t.Fatal("visible ticket acquired durability across a failed directory sync")
+		}
+	}
+	s = stageClaimTestResume(t, s)
+	syncUpdateJournalDirectory = func(dir string) error {
+		if err := originalSync(dir); err != nil {
+			return err
+		}
+		if dir == filepath.Dir(path) {
+			changed := ticket
+			changed.Digest = update.Digest([]byte("different tree"))
+			stageClaimTestWriteJSON(t, path, changed)
+		}
+		return nil
+	}
+	if m, err := s.settleUpdateStageTicket(t.Context(), claim.Object()); err == nil || m.TicketDurable {
+		t.Fatal("ticket durability was reported without rereading the exact record")
+	}
+	s = stageClaimTestResume(t, s)
+	stageClaimTestWriteJSON(t, path, ticket)
+	syncUpdateJournalDirectory = originalSync
+	stageClaimTestClassify(t, stageClaimTestSettle(t, s, claim), obs, false, update.StageWT, update.StageMove)
+}
+
+func TestUpdateStageClaimAbortOwnEmpty(t *testing.T) {
+	s := stageClaimTestNew(t)
+	claim := stageClaimTestPrepare(t, &s, update.StageIntroduced)
+	updateHoldCheck(t, s.writeUpdateStageClaim(t.Context(), claim))
+	s = stageClaimTestResume(t, s)
+	s.stageInstallation = nil
+	payload := s.cell.path("payload")
+	updateHoldCheck(t, os.MkdirAll(payload, 0o700))
+	absence := stageClaimTestAbsence(claim.Object(), "")
+	called := false
+	if err := s.consumeUpdateStageClaimOnAbort(t.Context(), claim, func() (update.StageObservation, error) {
+		called = true
+		return absence, nil
+	}); err == nil || called {
+		t.Fatal("the abort asked for absence without acquiring the existing publication lock")
+	}
+	guard, err := lockfile.AcquireFirstUse(t.Context(), payload, ".handoff.lock")
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, guard.Close())
+	t.Run("other_active_opener", func(t *testing.T) {
+		log, err := os.ReadFile(s.cell.path(repairLog))
+		updateHoldCheck(t, err)
+		stageClaimTestSeedLog(t, s, journalUpdateTestOpen("another-operation"))
+		t.Cleanup(func() { stageClaimTestSeedLog(t, s, string(log)) })
+		if err := s.consumeUpdateStageClaimOnAbort(t.Context(), claim, func() (update.StageObservation, error) {
+			t.Fatal("abort asked for an older claim's absence under another operation")
+			return absence, nil
+		}); err == nil {
+			t.Fatal("abort adopted the older operation's claim")
+		}
+	})
+	t.Run("reopened_original", func(t *testing.T) {
+		target := filepath.Join(payload, claim.Generation)
+		t.Cleanup(func() { updateHoldCheck(t, os.Remove(target)) })
+		if err := s.consumeUpdateStageClaimOnAbort(t.Context(), claim, func() (update.StageObservation, error) {
+			updateHoldCheck(t, os.Mkdir(target, 0o700))
+			return absence, nil
+		}); err == nil {
+			t.Fatal("abort ignored a newly present original")
+		}
+	})
+	for _, row := range []struct {
+		name   string
+		mutate func(*update.StageObservation)
+	}{
+		{"present", func(o *update.StageObservation) { o.Kind = update.StageWhole }},
+		{"unclear", func(o *update.StageObservation) { o.Kind = update.StageUnknown }},
+		{"ticket_unclear", func(o *update.StageObservation) { o.TicketKind = update.StageUnknown }},
+		{"original_unsynced", func(o *update.StageObservation) { o.OriginalSynced = false }},
+		{"ticket_unsynced", func(o *update.StageObservation) { o.TicketSynced = false }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			err := s.consumeUpdateStageClaimOnAbort(t.Context(), claim, func() (update.StageObservation, error) {
+				o := absence
+				row.mutate(&o)
+				return o, nil
+			})
+			if err == nil {
+				t.Fatal("abort consumed a claim without proved durable absence")
+			}
+			if _, err := os.Stat(stageClaimTestFile(s, claim)); err != nil {
+				t.Fatal("abort lost the claim after refusing the observation")
+			}
+		})
+	}
+	observe := func() (update.StageObservation, error) {
+		other, err := lockfile.AcquireExisting(t.Context(), payload, ".handoff.lock")
+		if other != nil {
+			_ = other.Close()
+		}
+		if !errors.Is(err, lockfile.ErrBusy) {
+			t.Fatal("absence was read outside the publication lock")
+		}
+		return absence, nil
+	}
+	updateHoldCheck(t, s.consumeUpdateStageClaimOnAbort(t.Context(), claim, observe))
+	stageClaimTestAbsent(t, stageClaimTestFile(s, claim))
+	updateHoldCheck(t, s.consumeUpdateStageClaimOnAbort(t.Context(), claim, observe))
+	s = stageClaimTestBind(t, updateReapResume(t, s), func() bool { return false })
+	later := stageClaimTestPrepare(t, &s, update.StageIntroduced)
+	updateHoldCheck(t, s.writeUpdateStageClaim(t.Context(), later))
+	if later.Object() != claim.Object() || !slices.Equal(stageClaimTestRead(t, s, later).Claims, []update.StageClaim{later}) {
+		t.Fatal("the empty claim obstructed a later claim for the same generation")
+	}
+	if err := s.consumeUpdateStageClaimOnAbort(t.Context(), claim, observe); err == nil {
+		t.Fatal("abort consumed another operation's claim")
+	}
+}
+
+func TestUpdateStageClaimPublicationAtCapacity(t *testing.T) {
+	s := stageClaimTestNew(t)
+	current := stageClaimTestPrepare(t, &s, update.StageBuilder)
+	var retired string
+	for i := range updateStageLimit {
+		old := current
+		old.Operation = fmt.Sprintf("update_aaaaaaaaaaaaaa%c%c", 'a'+i/26, 'a'+i%26)
+		retired = stageClaimTestFile(s, old)
+		updateHoldCheck(t, os.MkdirAll(filepath.Dir(retired), 0o700))
+		stageClaimTestWriteJSON(t, retired, old)
+	}
+	if err := s.writeUpdateStageClaim(t.Context(), current); err == nil {
+		t.Fatal("the writer published a 257th open claim")
+	}
+	stageClaimTestAbsent(t, stageClaimTestFile(s, current))
+	updateHoldCheck(t, os.Remove(retired))
+	updateHoldCheck(t, s.writeUpdateStageClaim(t.Context(), current))
+	updateHoldCheck(t, s.writeUpdateStageClaim(t.Context(), current))
 }

@@ -720,15 +720,18 @@ func updateSweepProductionReference(path, owner, name string) bool {
 	case "SweepPlace":
 		return (path != claim || owner != "(StageTicket).SweepPlace") &&
 			(path != claimStore || owner != "(updateStore).readUpdateStageTickets") && path != updateSweepFile
-	case "AtTicket", "PayloadTemporary":
+	case "PayloadTemporary":
 		return (path != claim || owner != "StageObservation" && owner != "ClassifyStageClaim") && path != updateSweepFile
+	case "StageAbsence", "StageMove", "StageSettle", "TicketDurable", "TicketKind", "StageTicketID", "OriginalSynced", "TicketSynced":
+		return path != claim && path != claimStore && path != updateSweepFile
 	}
 	return false
 }
 
 func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 	for _, name := range []string{"ObserveStages", "Sweep", "GenerationCapacity", "observeStages", "sweepStage", "readGenerationCapacity", "PayloadCapacity",
-		"SweepPlace", "AtTicket", "PayloadTemporary", "stageTree", "generationCapacity"} {
+		"SweepPlace", "PayloadTemporary", "stageTree", "generationCapacity",
+		"StageAbsence", "StageMove", "StageSettle", "TicketDurable", "TicketKind", "StageTicketID", "OriginalSynced", "TicketSynced"} {
 		t.Run(name, func(t *testing.T) {
 			if !updateSweepProductionReference("internal/localcell/start.go", "(*Cell).Start", name) {
 				t.Fatalf("start can reach the stage sweep through %s", name)

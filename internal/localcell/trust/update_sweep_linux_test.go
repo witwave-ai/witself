@@ -3,6 +3,7 @@ package trust
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,21 +29,26 @@ type sweepFixture struct {
 
 func newSweepFixture(t *testing.T, root string, g Generation, location update.StageLocation) sweepFixture {
 	t.Helper()
-	if g.Name == "" {
-		g.ManifestDigest = strings.Repeat("a", 64)
-		g.Name = "stable-1-" + g.ManifestDigest[:16]
+	var source string
+	if location == update.StageBuilder {
+		prepared, actual, _ := payloadFixture(t)
+		if g.Name != "" && g.Name != actual.Name {
+			t.Fatal("the private builder fixture must use the same generation")
+		}
+		g, source = actual, filepath.Join(prepared, "payload", actual.Name)
 	}
 	claim := update.StageClaim{Installation: testInstallationID, Operation: sweepOrigin, Maintenance: 2,
 		Generation: g.Name, Document: g.ManifestDigest, Location: location}
 	ticket := &update.StageTicket{Claims: []update.StageClaim{claim}, ID: sweepID, Operation: sweepIssuer}
 	f := sweepFixture{root: root, object: claim.Object(), slot: filepath.Join(root, "journal", "updates", ticket.SweepPlace()),
-		member: update.StageMember{Claims: ticket.Claims, Ticket: ticket}}
+		member: update.StageMember{Claims: ticket.Claims, Ticket: ticket, TicketDurable: true}}
 	dir, leaf, _ := stageObjectName(f.object)
 	f.old = filepath.Join(root, dir, leaf)
 	requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(root, "journal", "updates", sweepIssuer), 0700))
 	if location == update.StageBuilder {
-		requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(f.old, "app", "bin"), 0700))
-		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(f.old, "app", "bin", "program"), []byte("abc"), 0755))
+		requireInstallationPublishFixture(t, os.MkdirAll(filepath.Dir(f.old), 0700))
+		requireInstallationPublishFixture(t, os.Chmod(source, 0700))
+		requireInstallationPublishFixture(t, os.Rename(source, f.old))
 		requireInstallationPublishFixture(t, os.Chmod(f.old, 0500))
 		t.Cleanup(func() { _ = os.Chmod(f.old, 0700); _ = os.Chmod(f.slot, 0700) })
 	}
@@ -51,8 +57,9 @@ func newSweepFixture(t *testing.T, root string, g Generation, location update.St
 		m := update.StageMember{Claims: []update.StageClaim{claim}}
 		all, err := s.ObserveStages([]string{sweepOrigin}, map[string]update.StageMember{f.object: m})
 		if err == nil {
-			f.member.Ticket.Digest = all[f.object].Digest
-			if !f.member.Ticket.Valid() {
+			obs := all[f.object]
+			f.member.Ticket.Digest = obs.Digest
+			if obs.Kind != update.StageWhole || !f.member.Ticket.Valid() {
 				t.Fatal("fixture did not produce a ticketable fingerprint")
 			}
 		}
@@ -87,46 +94,61 @@ func sweepExists(t *testing.T, name string) bool {
 	return true
 }
 
+func (f sweepFixture) cut(t *testing.T, index int) {
+	t.Helper()
+	arm, seen := false, 0
+	lost := errors.New("sweep hold lost")
+	proof := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
+		if arm {
+			seen++
+			if seen == index {
+				return lost
+			}
+		}
+		return f.pair.RevalidatePair(ctx, root)
+	}}
+	err := WithUpdateSession(t.Context(), f.marker, proof, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+		arm = true
+		_, _, obs, err := s.Sweep(f.object, f.read, false)
+		if err != lost || obs != (update.StageObservation{}) {
+			t.Fatal("hold loss returned an observation or missed its effect")
+		}
+		_, _, _, err = s.Sweep(f.object, f.read, false)
+		return err
+	})
+	if err != lost {
+		t.Fatal("the failed writer session revived")
+	}
+}
+
+func sweepAbsence(obs update.StageObservation) bool {
+	return obs.Kind == update.StageAbsent && obs.TicketKind == update.StageAbsent && obs.OriginalSynced && obs.TicketSynced
+}
+
 func TestUpdateSweepCuts(t *testing.T) {
-	effects := []string{"read", "mkdir sweep", "issuer sync", "chmod", "top sync", "rename recheck", "rename",
-		"slot sync", "old sync", "file unlink", "bin unlink", "app unlink", "tree unlink",
+	effects := []string{"read", "post-read check", "mkdir sweep", "issuer sync", "chmod", "top sync", "rename recheck", "rename",
+		"slot sync", "old sync", "app executable unlink", "postgres executable unlink", "server executable unlink",
+		"host executable unlink", "worker executable unlink", "app bin unlink", "postgres bin unlink", "server bin unlink",
+		"host bin unlink", "worker bin unlink", "app unlink", "receipt unlink", "postgres unlink", "server unlink",
+		"host unlink", "worker unlink", "tree unlink",
 		"absence old sync", "absence slot sync", "remove sweep", "absence issuer sync", "return"}
 	for i, effect := range effects {
 		t.Run(effect, func(t *testing.T) {
 			f := newSweepFixture(t, installedRoot(t), Generation{}, update.StageBuilder)
-			arm, seen := false, 0
-			lost := errors.New("sweep hold lost")
-			proof := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
-				if arm {
-					seen++
-					if seen == i+1 {
-						return lost
-					}
-				}
-				return f.pair.RevalidatePair(ctx, root)
-			}}
-			err := WithUpdateSession(t.Context(), f.marker, proof, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
-				arm = true
-				_, _, obs, err := s.Sweep(f.object, f.read, false)
-				if err != lost || obs.Kind != update.StageUnknown {
-					t.Fatal("hold loss returned an observation or missed its effect")
-				}
-				_, _, _, err = s.Sweep(f.object, f.read, false)
-				return err
-			})
-			if err != lost {
-				t.Fatal("the failed writer session revived")
-			}
-			want, step := update.StageWT, update.StageDelete
+			f.cut(t, i+1)
+			want, step := update.StageWT, update.StageMove
 			switch {
-			case i <= 6:
-				if !sweepExists(t, filepath.Join(f.old, "app", "bin", "program")) || sweepExists(t, f.slot) {
+			case i <= 7:
+				if !sweepExists(t, filepath.Join(f.old, "app", "bin", "app")) || sweepExists(t, f.slot) {
 					t.Fatal("an effect moved or removed contents before the rename")
 				}
-			case i <= 12:
-				want = update.StageWX
+			case i <= 26:
+				want, step = update.StageWX, update.StageSync
 				if sweepExists(t, f.old) || !sweepExists(t, f.slot) {
 					t.Fatal("the whole renaming step did not precede deletion")
+				}
+				if i <= 10 && !sweepExists(t, filepath.Join(f.slot, "app", "bin", "app")) {
+					t.Fatal("the ticket lost bytes before both move parents were synced")
 				}
 			default:
 				want, step = update.StageWA, update.StageSync
@@ -134,7 +156,9 @@ func TestUpdateSweepCuts(t *testing.T) {
 					t.Fatal("object was present after its guarded unlink")
 				}
 			}
-			if obs := f.sweep(t, f.pair, want, step); obs.Kind != update.StageAbsentSynced {
+			// Cut the recovering holder after its first effect as well.
+			f.cut(t, 4)
+			if obs := f.sweep(t, f.pair, want, step); !sweepAbsence(obs) {
 				t.Fatal("fresh session did not settle absence")
 			}
 			if sweepExists(t, f.old) || sweepExists(t, filepath.Dir(f.slot)) {
@@ -148,16 +172,17 @@ func TestUpdateSweepDigest(t *testing.T) {
 	for _, row := range []struct {
 		name   string
 		change func(string) error
+		kind   update.StageObject
 	}{
-		{"mode", func(file string) error { return os.Chmod(file, 0744) }},
+		{"mode", func(file string) error { return os.Chmod(file, 0744) }, update.StageWhole},
 		{"size", func(file string) error {
 			st, err := os.Stat(file)
 			if err != nil {
 				return err
 			}
 			return os.Truncate(file, st.Size()+1)
-		}},
-		{"name", func(file string) error { return os.Rename(file, file+".other") }},
+		}, update.StageWhole},
+		{"name", func(file string) error { return os.Rename(file, file+".other") }, update.StageForeign},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			root, g, _ := payloadFixture(t)
@@ -169,7 +194,7 @@ func TestUpdateSweepDigest(t *testing.T) {
 			requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "payload", "handoff.json"), raw, 0600))
 			f := newSweepFixture(t, root, g, update.StageIntroduced)
 			requireInstallationPublishFixture(t, row.change(filepath.Join(f.old, filepath.FromSlash(g.Host))))
-			if obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse); obs.Kind != update.StageWhole ||
+			if obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse); obs.Kind != row.kind ||
 				obs.Digest == f.member.Ticket.Digest {
 				t.Fatal("changed whole object did not produce distinct evidence")
 			}
@@ -216,30 +241,32 @@ func TestUpdateSweepForeign(t *testing.T) {
 	for _, row := range []struct {
 		name   string
 		change func(*testing.T, sweepFixture)
+		kind   update.StageObject
+		slot   update.StageObject
 	}{
 		{"unexplained name", func(t *testing.T, f sweepFixture) {
 			requireInstallationPublishFixture(t, os.Chmod(f.old, 0700))
 			requireInstallationPublishFixture(t, os.Mkdir(filepath.Join(f.old, "unexpected"), 0700))
-		}},
+		}, update.StageForeign, update.StageAbsent},
 		{"link", func(t *testing.T, f sweepFixture) {
 			requireInstallationPublishFixture(t, os.Symlink("bin/program", filepath.Join(f.old, "app", "alias")))
-		}},
+		}, update.StageForeign, update.StageAbsent},
 		{"hard link", func(t *testing.T, f sweepFixture) {
-			requireInstallationPublishFixture(t, os.Link(filepath.Join(f.old, "app", "bin", "program"), filepath.Join(f.old, "app", "alias")))
-		}},
+			requireInstallationPublishFixture(t, os.Link(filepath.Join(f.old, "app", "bin", "app"), filepath.Join(f.old, "app", "alias")))
+		}, update.StageForeign, update.StageAbsent},
 		{"fifo", func(t *testing.T, f sweepFixture) {
 			requireInstallationPublishFixture(t, unix.Mkfifo(filepath.Join(f.old, "app", "fifo"), 0600))
-		}},
+		}, update.StageForeign, update.StageAbsent},
 		{"foreign ancestor", func(t *testing.T, f sweepFixture) {
 			requireInstallationPublishFixture(t, os.Chmod(filepath.Dir(filepath.Dir(f.old)), 0750))
-		}},
+		}, update.StageForeign, update.StageAbsent},
 		{"both places", func(t *testing.T, f sweepFixture) {
 			requireInstallationPublishFixture(t, os.MkdirAll(f.slot, 0700))
-		}},
+		}, update.StageWhole, update.StagePartial},
 		{"non-directory slot", func(t *testing.T, f sweepFixture) {
 			requireInstallationPublishFixture(t, os.Mkdir(filepath.Dir(f.slot), 0700))
 			requireInstallationPublishFixture(t, os.WriteFile(f.slot, nil, 0600))
-		}},
+		}, update.StageWhole, update.StageForeign},
 		{"bind mount", func(t *testing.T, f sweepFixture) {
 			dir := filepath.Join(f.old, "app", "bin")
 			if err := unix.Mount(t.TempDir(), dir, "", unix.MS_BIND, ""); err != nil {
@@ -249,12 +276,13 @@ func TestUpdateSweepForeign(t *testing.T) {
 				requireInstallationPublishFixture(t, err)
 			}
 			t.Cleanup(func() { requireInstallationPublishFixture(t, unix.Unmount(dir, 0)) })
-		}},
+		}, update.StageForeign, update.StageAbsent},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newSweepFixture(t, installedRoot(t), Generation{}, update.StageBuilder)
 			row.change(t, f)
-			if obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse); obs.Kind != update.StageForeign || !sweepExists(t, f.old) {
+			obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse)
+			if obs.Kind != row.kind || obs.TicketKind != row.slot || !sweepExists(t, f.old) {
 				t.Fatal("foreign staging footprint was not protected")
 			}
 		})
@@ -268,7 +296,7 @@ func TestUpdateSweepRechecksBeforeRename(t *testing.T) {
 		if arm {
 			checks++
 			if checks == 7 {
-				requireInstallationPublishFixture(t, os.Truncate(filepath.Join(f.old, "app", "bin", "program"), 4))
+				requireInstallationPublishFixture(t, os.Truncate(filepath.Join(f.old, "app", "bin", "app"), 5))
 			}
 		}
 		return f.pair.RevalidatePair(ctx, root)
@@ -281,6 +309,33 @@ func TestUpdateSweepRechecksBeforeRename(t *testing.T) {
 		}
 		if !sweepExists(t, f.old) || sweepExists(t, f.slot) {
 			t.Fatal("pre-rename edit left the old name")
+		}
+		return nil
+	}))
+}
+
+func TestUpdateSweepPinsRenamedSource(t *testing.T) {
+	f := newSweepFixture(t, installedRoot(t), Generation{}, update.StageBuilder)
+	arm, checks := false, 0
+	parked := f.old + ".parked"
+	proof := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
+		if arm {
+			checks++
+			if checks == 8 {
+				requireInstallationPublishFixture(t, os.Rename(f.old, parked))
+				requireInstallationPublishFixture(t, os.Mkdir(f.old, 0700))
+			}
+		}
+		return f.pair.RevalidatePair(ctx, root)
+	}}
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, proof, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+		arm = true
+		_, _, obs, err := s.Sweep(f.object, f.read, false)
+		if err != ReasonStateIO || obs != (update.StageObservation{}) || !sweepExists(t, f.old) || sweepExists(t, f.slot) {
+			t.Fatal("the move accepted a replacement after measuring the original")
+		}
+		if !sweepExists(t, filepath.Join(parked, "app", "bin", "app")) {
+			t.Fatal("the parked source was altered")
 		}
 		return nil
 	}))
@@ -302,7 +357,7 @@ func TestUpdateSweepCensus(t *testing.T) {
 			return err
 		}
 		for name, kind := range map[string]update.StageObject{
-			f.object: update.StagePartial, ".handoff.json.pending": update.StageWhole, ".handoff-tmp-21": update.StageWhole,
+			f.object: update.StageWhole, ".handoff.json.pending": update.StageWhole, ".handoff-tmp-21": update.StageWhole,
 			".legacy-tmp-21": update.StageForeign, ".handoff-tmp-22": update.StageForeign, ".handoff-tmp-unrecognized": update.StageForeign,
 			sweepIssuer + "/sweep/unclaimed": update.StageForeign,
 		} {
@@ -318,13 +373,33 @@ func TestUpdateSweepCensus(t *testing.T) {
 		for _, name := range []string{".handoff.json.pending", ".handoff-tmp-21"} {
 			for _, want := range []update.StageStep{update.StageDelete, update.StageSync} {
 				form, step, obs, err := s.Sweep(name, func() (update.StageMember, error) { return update.StageMember{}, nil }, false)
-				if err != nil || form != update.StageWP || step != want || obs.Kind != update.StageAbsentSynced {
+				if err != nil || form != update.StageWP || step != want || !sweepAbsence(obs) {
 					t.Fatal("temporary sweep did not remove and settle the eligible file")
 				}
 			}
 			if sweepExists(t, filepath.Join(payload, name)) {
 				t.Fatal("temporary file survived the sweep")
 			}
+		}
+		return nil
+	}))
+}
+
+func TestUpdateSweepCensusOpenLimit(t *testing.T) {
+	root := installedRoot(t)
+	marker, pair := updateSessionHolds(t, root)
+	members := map[string]update.StageMember{"journal/updates/tickets/.pending": {Temporary: true}}
+	for n := 1; n <= 256; n++ {
+		members[fmt.Sprintf("stable-%d-0123456789abcdef", n)] = update.StageMember{}
+	}
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(s UpdateSession, _ TrustState) error {
+		found, err := s.ObserveStages(nil, members)
+		if err != nil || len(found) != 257 {
+			t.Fatal("a pending record prevented observing the 256 named objects")
+		}
+		members["stable-257-0123456789abcdef"] = update.StageMember{}
+		if _, err := s.ObserveStages(nil, members); err != ReasonStateInvalid {
+			t.Fatal("the census admitted a 257th named object")
 		}
 		return nil
 	}))
@@ -343,7 +418,7 @@ func TestUpdateSweepThenInstall(t *testing.T) {
 			t.Fatal("capacity admitted a pending publication")
 		}
 		_, step, obs, err := s.Sweep(temp, func() (update.StageMember, error) { return update.StageMember{}, nil }, false)
-		if err != nil || step != update.StageDelete || obs.Kind != update.StageAbsentSynced {
+		if err != nil || step != update.StageDelete || !sweepAbsence(obs) {
 			t.Fatal("temporary was not swept before capacity")
 		}
 		capacity, err := s.GenerationCapacity(g, DefaultPayloadBudget)
@@ -372,7 +447,7 @@ func TestUpdateSweepNoReplace(t *testing.T) {
 	proof := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
 		if arm {
 			checks++
-			if checks == 7 {
+			if checks == 8 {
 				requireInstallationPublishFixture(t, os.Mkdir(f.slot, 0700))
 			}
 		}
@@ -396,7 +471,7 @@ func TestUpdateSweepSealedRemainder(t *testing.T) {
 	requireInstallationPublishFixture(t, os.Mkdir(filepath.Dir(f.slot), 0700))
 	requireInstallationPublishFixture(t, os.Chmod(f.old, 0700))
 	requireInstallationPublishFixture(t, os.Rename(f.old, f.slot))
-	requireInstallationPublishFixture(t, os.Remove(filepath.Join(f.slot, "app", "bin", "program")))
+	requireInstallationPublishFixture(t, os.Remove(filepath.Join(f.slot, "app", "bin", "app")))
 	requireInstallationPublishFixture(t, os.Chmod(filepath.Join(f.slot, "app"), 0500))
 	requireInstallationPublishFixture(t, os.Chmod(f.slot, 0500))
 	t.Cleanup(func() {
@@ -408,7 +483,7 @@ func TestUpdateSweepSealedRemainder(t *testing.T) {
 	proof := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
 		if armed {
 			checks++
-			if checks == 5 {
+			if checks == 6 {
 				return lost
 			}
 		}
@@ -425,7 +500,7 @@ func TestUpdateSweepSealedRemainder(t *testing.T) {
 	if err != lost || !sweepExists(t, f.slot) {
 		t.Fatal("second cut did not leave the remainder")
 	}
-	if obs := f.sweep(t, f.pair, update.StageWX, update.StageDelete); obs.Kind != update.StageAbsentSynced {
+	if obs := f.sweep(t, f.pair, update.StageWX, update.StageSync); !sweepAbsence(obs) {
 		t.Fatal("a sealed remainder did not reach durable absence")
 	}
 }
@@ -444,6 +519,54 @@ func TestUpdateSweepFreshRecords(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func TestUpdateSweepRequiresSettledTicket(t *testing.T) {
+	f := newSweepFixture(t, installedRoot(t), Generation{}, update.StageBuilder)
+	f.member.TicketDurable = false
+	obs := f.sweep(t, f.pair, update.StageWT, update.StageSettle)
+	if obs.Object != f.object || obs.StageTicketID != sweepID || obs.Kind != update.StageWhole || obs.TicketKind != update.StageAbsent {
+		t.Fatal("the observation did not name the visible ticket and its two places")
+	}
+	if !sweepExists(t, f.old) || sweepExists(t, filepath.Dir(f.slot)) {
+		t.Fatal("the visible ticket authorized an effect before settlement")
+	}
+	mode, err := os.Stat(f.old)
+	requireInstallationPublishFixture(t, err)
+	if mode.Mode().Perm() != 0500 {
+		t.Fatal("the visible ticket unsealed the original before settlement")
+	}
+}
+
+func TestUpdateSweepReaderRevalidatesHost(t *testing.T) {
+	f := newSweepFixture(t, installedRoot(t), Generation{}, update.StageBuilder)
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+		read := func() (update.StageMember, error) {
+			return f.member, s.HostSession.RevalidateHostSession(t.Context(), f.root)
+		}
+		_, step, obs, err := s.Sweep(f.object, read, false)
+		if err != nil || step != update.StageMove || !sweepAbsence(obs) {
+			t.Fatal("the ticket read could not revalidate the held host session")
+		}
+		return nil
+	}))
+}
+
+func TestUpdateSweepDoesNotMovePartialOriginal(t *testing.T) {
+	f := newSweepFixture(t, installedRoot(t), Generation{}, update.StageBuilder)
+	requireInstallationPublishFixture(t, os.Remove(filepath.Join(f.old, "app", "bin", "app")))
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+		found, err := s.ObserveStages(nil, map[string]update.StageMember{f.object: f.member})
+		if err == nil {
+			// Even an exact fingerprint cannot make an unfinished builder whole.
+			f.member.Ticket.Digest = found[f.object].Digest
+		}
+		return err
+	}))
+	obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse)
+	if obs.Kind != update.StagePartial || obs.TicketKind != update.StageAbsent || !sweepExists(t, f.old) || sweepExists(t, f.slot) {
+		t.Fatal("a partial builder left its owner's original place")
+	}
 }
 
 func TestUpdateSweepReceiptShape(t *testing.T) {
@@ -466,6 +589,44 @@ func TestUpdateSweepReceiptShape(t *testing.T) {
 }
 
 func TestUpdateSweepDoesNotCertifyNewOccupancy(t *testing.T) {
+	t.Run("original", testSweepNewOriginalOccupancy)
+	for _, kind := range []string{"partial", "foreign", "unknown"} {
+		t.Run(kind+" ticket", func(t *testing.T) {
+			if kind == "unknown" && os.Geteuid() == 0 {
+				t.Skip("unreadable contents require an unprivileged filesystem reader")
+			}
+			f := newSweepFixture(t, installedRoot(t), Generation{}, update.StageBuilder)
+			arm, checks := false, 0
+			proof := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
+				if arm {
+					checks++
+					if checks == 32 {
+						if kind == "foreign" {
+							requireInstallationPublishFixture(t, os.MkdirAll(filepath.Dir(f.slot), 0700))
+							requireInstallationPublishFixture(t, os.WriteFile(f.slot, nil, 0600))
+						} else {
+							requireInstallationPublishFixture(t, os.MkdirAll(f.slot, 0700))
+						}
+						if kind == "unknown" {
+							requireInstallationPublishFixture(t, os.Mkdir(filepath.Join(f.slot, "unreadable"), 0))
+						}
+					}
+				}
+				return f.pair.RevalidatePair(ctx, root)
+			}}
+			requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, proof, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+				arm = true
+				_, _, obs, err := s.Sweep(f.object, f.read, false)
+				if err != ReasonStateIO || obs != (update.StageObservation{}) || !sweepExists(t, f.slot) {
+					t.Fatal("the newly occupied ticket slot received an absence certificate")
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func testSweepNewOriginalOccupancy(t *testing.T) {
 	root := installedRoot(t)
 	marker, pair := updateSessionHolds(t, root)
 	name := ".handoff.json.pending"
@@ -475,7 +636,7 @@ func TestUpdateSweepDoesNotCertifyNewOccupancy(t *testing.T) {
 	proof := updatePairTestAdapter{pair, func(ctx context.Context, root string) error {
 		if arm {
 			checks++
-			if checks == 4 {
+			if checks == 5 {
 				requireInstallationPublishFixture(t, os.WriteFile(file, nil, 0600))
 			}
 		}
@@ -509,7 +670,7 @@ func TestUpdateSweepBounds(t *testing.T) {
 				deep := app + strings.Repeat("/d", 128)
 				requireInstallationPublishFixture(t, os.MkdirAll(deep, 0700))
 			case "bytes":
-				requireInstallationPublishFixture(t, os.Truncate(filepath.Join(app, "bin", "program"), int64(DefaultPayloadBudget)+maxStateBytes+1))
+				requireInstallationPublishFixture(t, os.Truncate(filepath.Join(app, "bin", "app"), int64(DefaultPayloadBudget)+maxStateBytes+1))
 			}
 			if obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse); obs.Kind != update.StageForeign {
 				t.Fatal("object census exceeded its tree bound")

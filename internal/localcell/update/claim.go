@@ -81,27 +81,35 @@ func (t StageTicket) Valid() bool {
 type StageMember struct {
 	Claims                     []StageClaim
 	Ticket                     *StageTicket
+	TicketDurable              bool // The current holder synced and reread the ticket.
 	Absent, Consumed, Retiring bool
 	Temporary, Invalid         bool
 }
 
-// Stage observations distinguish durable absence from an unconfirmed unlink.
+// Stage objects describe a name independently of its parent's sync.
 const (
 	StageUnknown StageObject = iota
 	StageAbsent
-	StageAbsentSynced
 	StageWhole
 	StagePartial
 	StageForeign
 )
 
-// StageObservation also accounts for journal retention and other claim dependencies.
+// StageObservation names one object and, when issued, its ticket. Kind and
+// TicketKind describe the two places. Digest describes the measured tree.
 type StageObservation struct {
-	Kind             StageObject
-	Digest           string
-	Retained, Needed bool
-	AtTicket         bool // A directory at the ticket's place and none at its old name.
-	PayloadTemporary bool // A recognized pending name in payload.
+	Kind, TicketKind              StageObject
+	Object, StageTicketID, Digest string
+	Actor                         string // The operation whose abort is being settled.
+	OriginalSynced, TicketSynced  bool
+	Retained, Needed              bool
+	PayloadTemporary              bool // A recognized pending name in payload.
+}
+
+// StageAbsence reports durable absence at both places for the named object.
+func (o StageObservation) StageAbsence(object, ticket string) bool {
+	return o.Object == object && o.StageTicketID == ticket && o.Kind == StageAbsent && o.TicketKind == StageAbsent &&
+		o.OriginalSynced && o.TicketSynced
 }
 
 // Stage forms match the staging recovery table.
@@ -128,26 +136,29 @@ const (
 	StageConsume
 	StageRetire
 	StageSweep
+	StageSettle
+	StageMove
 )
 
 // ClassifyStageClaim only grants actions on a positively explained observation.
 func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form StageForm, step StageStep) {
 	defer func() {
-		if abort && step != StageRefuse {
+		ownEmpty := step == StageConsume && m.Ticket == nil && len(m.Claims) == 1 &&
+			m.Claims[0].Location == StageIntroduced && m.Claims[0].Operation == o.Actor
+		if abort && step != StageRefuse && !ownEmpty {
 			step = StageKeep
 		}
 	}()
-	absent := o.Kind == StageAbsent || o.Kind == StageAbsentSynced
-	if m.Invalid || o.Kind < StageAbsent || o.Kind > StagePartial || o.AtTicket && (m.Ticket == nil || absent) {
-		return StageUnexplained, StageRefuse
-	}
-	if o.PayloadTemporary && !m.Temporary {
+	if m.Invalid || o.Kind < StageAbsent || o.Kind > StagePartial || o.PayloadTemporary && !m.Temporary {
 		return StageUnexplained, StageRefuse
 	}
 	if t := m.Ticket; t != nil {
+		absent := o.Kind == StageAbsent && o.TicketKind == StageAbsent
 		retiring := m.Consumed || m.Retiring
-		if !t.Valid() || m.Temporary || o.Retained || o.Needed || (m.Absent || retiring) && !absent ||
-			retiring && len(m.Claims) != 0 || !m.Absent && !m.Retiring && len(m.Claims) != len(t.Claims) {
+		if !t.Valid() || o.StageTicketID != t.ID || o.Object != t.Claims[0].Object() ||
+			o.TicketKind < StageAbsent || o.TicketKind > StagePartial || m.Temporary || o.Retained || o.Needed ||
+			(m.Absent || retiring) && !absent || retiring && len(m.Claims) != 0 ||
+			!m.Absent && !m.Retiring && len(m.Claims) != len(t.Claims) {
 			return StageUnexplained, StageRefuse
 		}
 		for i, c := range m.Claims {
@@ -155,42 +166,54 @@ func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form Sta
 				return StageUnexplained, StageRefuse
 			}
 		}
+		synced := o.OriginalSynced && o.TicketSynced
+		durableAbsence := o.StageAbsence(t.Claims[0].Object(), t.ID)
 		switch {
-		case retiring:
-			return StageWC, StageRetire
-		case m.Absent || o.Kind == StageAbsentSynced:
-			return StageWS, StageConsume
+		case durableAbsence && retiring:
+			form, step = StageWC, StageRetire
+		case durableAbsence:
+			form, step = StageWS, StageConsume
 		case absent:
-			return StageWA, StageSync
-		case o.AtTicket:
-			return StageWX, StageDelete
-		case o.Digest == t.Digest:
-			return StageWT, StageDelete
+			form, step = StageWA, StageSync
+		case o.Kind == StageAbsent && synced:
+			form, step = StageWX, StageDelete
+		case o.Kind == StageAbsent:
+			form, step = StageWX, StageSync
+		case o.Kind == StageWhole && o.TicketKind == StageAbsent && o.Digest == t.Digest:
+			form, step = StageWT, StageMove
+		default:
+			return StageUnexplained, StageRefuse
 		}
-		return StageUnexplained, StageRefuse
+		if !m.TicketDurable {
+			return form, StageSettle
+		}
+		return form, step
 	}
+	absent := o.Kind == StageAbsent
 	switch {
-	case m.Absent || m.Consumed || m.Retiring || len(m.Claims) > 1,
-		len(m.Claims) == 1 && (!m.Claims[0].Valid() || m.Temporary):
+	case m.Absent || m.Consumed || m.Retiring || m.TicketDurable || o.StageTicketID != "" || len(m.Claims) > 1,
+		len(m.Claims) == 1 && (!m.Claims[0].Valid() || m.Temporary || o.Object != m.Claims[0].Object() || o.TicketKind != StageAbsent):
 	case o.Retained || o.Needed || absent && len(m.Claims) == 0 && !o.PayloadTemporary:
 		return StageOutside, StageKeep
 	case o.PayloadTemporary:
-		switch o.Kind {
-		case StageAbsent:
-			return StageWP, StageSync
-		case StageAbsentSynced:
+		switch {
+		case absent && o.OriginalSynced:
 			return StageWP, StageKeep
-		case StageWhole:
+		case absent:
+			return StageWP, StageSync
+		case o.Kind == StageWhole:
 			return StageWP, StageDelete
 		}
 	case m.Temporary:
 		return StageWP, StageSweep
 	case len(m.Claims) == 0:
-	case o.Kind == StageAbsent:
-		return StageOutside, StageSync
-	case o.Kind == StageAbsentSynced:
+	case o.StageAbsence(m.Claims[0].Object(), ""):
 		return StageOutside, StageConsume
+	case absent:
+		return StageOutside, StageSync
 	case !ValidDigest(o.Digest):
+	case m.Claims[0].Location == StageBuilder && o.Kind == StagePartial:
+		return StageWB, StageKeep
 	case m.Claims[0].Location == StageBuilder:
 		return StageWB, StageIssue
 	case o.Kind == StageWhole:

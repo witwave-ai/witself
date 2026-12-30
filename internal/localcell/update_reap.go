@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -43,6 +44,35 @@ type updateReapInventory struct {
 	pendingFile              os.FileInfo
 }
 
+const updateHistoryLimit = 65_536
+
+func readUpdateHistoryNames(ctx context.Context, dir string, want os.FileInfo) ([]string, error) {
+	f, err := os.Open(dir + "/.")
+	if err != nil {
+		return nil, errUpdateStoreRecord
+	}
+	defer func() { _ = f.Close() }()
+	if opened, err := f.Stat(); err != nil || !os.SameFile(want, opened) {
+		return nil, errUpdateStoreRecord
+	}
+	var names []string
+	for ctx.Err() == nil {
+		page, err := f.Readdirnames(256)
+		if len(names)+len(page) > updateHistoryLimit || err != nil && !errors.Is(err, io.EOF) {
+			return nil, errUpdateStoreRecord
+		}
+		names = append(names, page...)
+		if errors.Is(err, io.EOF) && sameUpdateReapDir(dir, want) {
+			slices.Sort(names)
+			return names, nil
+		}
+		if err != nil {
+			break
+		}
+	}
+	return nil, errUpdateStoreRecord
+}
+
 func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateReapInventory, err error) {
 	if !s.checkUpdateStore(ctx) {
 		return view, errUpdateStoreScope
@@ -59,7 +89,7 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 	if err != nil {
 		return view, errUpdateStoreRecord
 	}
-	names, err := os.ReadDir(parent)
+	names, err := readUpdateHistoryNames(ctx, parent, view.parent)
 	if err != nil {
 		return view, errUpdateStoreRecord
 	}
@@ -75,8 +105,7 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 		}
 	}
 	view.counter = file
-	for _, entry := range names {
-		name := entry.Name()
+	for _, name := range names {
 		if name == "high-water.json" && view.counter != nil {
 			continue
 		}
@@ -120,7 +149,8 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 		}
 		view.folders = append(view.folders, folder)
 	}
-	if !s.checkUpdateStore(ctx) || !sameUpdateReapDir(parent, view.parent) ||
+	if _, err := s.readUpdateStageMembers(ctx, parent, names); err != nil ||
+		!s.checkUpdateStore(ctx) || !sameUpdateReapDir(parent, view.parent) ||
 		view.tickets != nil && !sameUpdateReapDir(filepath.Join(parent, "tickets"), view.tickets) {
 		return view, errUpdateStoreRecord
 	}

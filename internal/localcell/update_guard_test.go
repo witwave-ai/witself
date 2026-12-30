@@ -117,6 +117,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["BindingCommitment"] = true
 	helpers["FirstReference"] = true
 	helpers["ClassifyStageClaim"] = true
+	helpers["StageAbsence"] = true
 	helpers["SweepPlace"] = true
 	helpers["ReserveAllocation"] = true
 	helpers["ReserveLayout"] = true
@@ -466,6 +467,9 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_attempt", `var result = update.ValidAttemptIdentifier`, "", true},
 		{"shipped_update_pid", `var result = update.ValidProcessNumber`, "", true},
 		{"shipped_stage_claim_classifier", `var result = update.ClassifyStageClaim`, "", true},
+		{"shipped_stage_claim_abort", `var result = updateStore.consumeUpdateStageClaimOnAbort`, `func (s updateStore) consumeUpdateStageClaimOnAbort() {}`, true},
+		{"shipped_stage_ticket_settlement", `var result = updateStore.settleUpdateStageTicket`, `func (s updateStore) settleUpdateStageTicket() {}`, true},
+		{"shipped_update_history_listing", `var result = readUpdateHistoryNames`, `func readUpdateHistoryNames() {}`, true},
 		{"shipped_stage_ticket_place", `var result = update.StageTicket.SweepPlace`, "", true},
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},
 		{"shipped_update_set_validator", `var result = update.ValidSet`, "", true},
@@ -675,6 +679,7 @@ var updateProgressWriteEffects = []string{
 	"writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
+	"consumeUpdateStageClaimOnAbort", "settleUpdateStageTicket", "settleUpdateStageOpener",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 }
 

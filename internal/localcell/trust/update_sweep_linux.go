@@ -114,15 +114,19 @@ type stageNode struct {
 	stat unix.Stat_t
 }
 
-// stageTree computes the ticket digest for both issuance and redemption. The
-// top directory can change mode during recovery. Descendant modes are evidence.
-func stageTree(root *os.File, object stageNode, ticketPlace bool) (string, []stageNode, error) {
+// The ticket uses the original name and normalizes the root mode. The mover
+// must make the root writable for a cross-parent rename to update '..'.
+func stageTree(root *os.File, object stageNode, originalName string) (string, []stageNode, error) {
 	hash := sha256.New()
 	mode := object.stat.Mode
 	if root != nil {
 		mode &= unix.S_IFMT
 	}
-	_, _ = fmt.Fprintf(hash, "%q %o %d\n", object.name, mode, object.stat.Size)
+	name := object.name
+	if originalName != "" {
+		name = originalName
+	}
+	_, _ = fmt.Fprintf(hash, "%q %o %d\n", name, mode, object.stat.Size)
 	nodes := []stageNode{object}
 	if root == nil {
 		return hex.EncodeToString(hash.Sum(nil)), nodes, nil
@@ -145,7 +149,7 @@ func stageTree(root *os.File, object stageNode, ticketPlace bool) (string, []sta
 			}
 			_ = child.Close()
 			directory := st.Mode&unix.S_IFMT == unix.S_IFDIR
-			if depth == 0 && !ticketPlace {
+			if depth == 0 && originalName == "" {
 				switch name {
 				case "app", "service_host", "server", "worker", "postgresql", "extension":
 					if !directory {
@@ -212,7 +216,7 @@ func (s *updateSession) stageRetained(j HandoffJournal, generation string) bool 
 		serviceBindingReferences(s.writer.root, generation) != nil || descriptorReferences(s.writer.root, generation) != nil
 }
 
-func observeStageObject(site stageSite, ticketPlace, temporary, ticketed bool, document string) (update.StageObservation, []stageNode, error) {
+func observeStageObject(site stageSite, originalName string, temporary, ticketed bool, document string) (update.StageObservation, []stageNode, error) {
 	obs := update.StageObservation{Kind: update.StageAbsent, PayloadTemporary: temporary}
 	file, st, err := site.object()
 	if errors.Is(err, unix.ENOENT) {
@@ -228,7 +232,7 @@ func observeStageObject(site stageSite, ticketPlace, temporary, ticketed bool, d
 			return obs, nil, ReasonGenerationInvalid
 		}
 		obs.Kind = update.StageWhole
-		digest, nodes, err := stageTree(nil, node, false)
+		digest, nodes, err := stageTree(nil, node, "")
 		obs.Digest = digest
 		return obs, nodes, err
 	}
@@ -243,25 +247,22 @@ func observeStageObject(site stageSite, ticketPlace, temporary, ticketed bool, d
 	if !stageStatMatches(check, st) {
 		return obs, nil, ReasonStateIO
 	}
-	digest, nodes, err := stageTree(dir, node, ticketPlace)
-	obs.Kind, obs.Digest, obs.AtTicket = update.StagePartial, digest, ticketPlace
-	if err != nil || ticketPlace {
+	digest, nodes, err := stageTree(dir, node, originalName)
+	obs.Kind, obs.Digest = update.StagePartial, digest
+	if err != nil || originalName != "" {
 		return obs, nodes, err
 	}
 	g, err := stageMetadata(dir, site.leaf)
 	if errors.Is(err, unix.ENOENT) {
 		return obs, nodes, nil
 	}
-	if err != nil || document != "" && g.ManifestDigest != document {
-		if err == nil {
-			err = ReasonGenerationInvalid
-		}
-		return obs, nil, err
-	}
 	complete := true
-	if !ticketed {
-		// Before a ticket exists, the receipt explains the permitted tree.
-		// After issuance the exact fingerprint is the comparison instead.
+	switch {
+	case err != nil:
+		return obs, nil, err
+	case document != "" && g.ManifestDigest != document:
+		return obs, nil, ReasonGenerationInvalid
+	default:
 		expected := map[string]bool{"generation.json": false}
 		for _, component := range g.Components {
 			for _, file := range component.Component.Inventory {
@@ -292,7 +293,7 @@ func observeStageObject(site stageSite, ticketPlace, temporary, ticketed bool, d
 		}
 		complete = complete && len(expected) == 0
 	}
-	if complete && st.Mode == unix.S_IFDIR|0500 {
+	if complete && (st.Mode == unix.S_IFDIR|0500 || ticketed) {
 		obs.Kind = update.StageWhole
 	}
 	return obs, nodes, nil
@@ -307,11 +308,6 @@ func (s *updateSession) inspectStage(object string, m update.StageMember, j Hand
 		}) {
 		return ReasonGenerationInvalid
 	}
-	old, err := s.openStageSite(parent, leaf)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = old.parent.Close() }()
 	temporary := parent == "payload" && stageTemporary(leaf)
 	document := ""
 	if m.Ticket != nil {
@@ -319,27 +315,44 @@ func (s *updateSession) inspectStage(object string, m update.StageMember, j Hand
 	} else if len(m.Claims) != 0 {
 		document = m.Claims[0].Document
 	}
-	obs, nodes, err := observeStageObject(old, false, temporary, m.Ticket != nil, document)
+	readSite := func(site *stageSite, directory, name, originalName string, pending bool) (update.StageObservation, []stageNode, error) {
+		var obs update.StageObservation
+		var nodes []stageNode
+		var err error
+		*site, err = s.openStageSite(directory, name)
+		if err == nil {
+			obs, nodes, err = observeStageObject(*site, originalName, pending, m.Ticket != nil, document)
+		}
+		if stageForeign(err) {
+			return update.StageObservation{Kind: update.StageForeign}, nil, nil
+		}
+		return obs, nodes, err
+	}
+	var old, slot stageSite
+	obs, nodes, err := readSite(&old, parent, leaf, "", temporary)
+	if old.parent != nil {
+		defer func() { _ = old.parent.Close() }()
+	}
 	if err != nil {
 		return err
 	}
-	var slot stageSite
+	obs.Object, obs.TicketKind = object, update.StageAbsent
 	if m.Ticket != nil {
+		obs.StageTicketID = m.Ticket.ID
 		place := "journal/updates/" + m.Ticket.SweepPlace()
-		slot, err = s.openStageSite(path.Dir(place), path.Base(place))
+		there, remainder, err := readSite(&slot, path.Dir(place), path.Base(place), leaf, false)
+		if slot.parent != nil {
+			defer func() { _ = slot.parent.Close() }()
+		}
 		if err != nil {
 			return err
 		}
-		defer func() { _ = slot.parent.Close() }()
-		there, remainder, err := observeStageObject(slot, true, false, true, "")
-		if err != nil {
-			return err
+		obs.TicketKind = there.Kind
+		if there.Kind == update.StagePartial && there.Digest == m.Ticket.Digest {
+			obs.TicketKind = update.StageWhole
 		}
-		if there.Kind != update.StageAbsent {
-			if obs.Kind != update.StageAbsent {
-				return ReasonGenerationInvalid
-			}
-			obs, nodes = there, remainder
+		if obs.Kind == update.StageAbsent {
+			obs.Digest, nodes = there.Digest, remainder
 		}
 	}
 	obs.Retained = !temporary && s.stageRetained(j, leaf)
@@ -496,16 +509,16 @@ func (s *updateSession) moveStage(old, slot stageSite, issuer, digest string, no
 		return slot, err
 	}
 	err = s.stageEffect(old.parent, old.leaf, root, func() error {
+		if unix.Fstat(int(dir.Fd()), &root.stat) != nil || root.stat.Mode != unix.S_IFDIR|0700 {
+			return ReasonStateIO
+		}
+		current, _, err := stageTree(dir, *root, "")
+		if err != nil || current != digest || s.ctx.Err() != nil {
+			return ReasonStateIO
+		}
 		return s.stageEffect(old.parent, old.leaf, root, func() error {
 			if err := s.checkStageParent(slot.parent); err != nil {
 				return err
-			}
-			if unix.Fstat(int(dir.Fd()), &root.stat) != nil || root.stat.Mode != unix.S_IFDIR|0700 {
-				return ReasonStateIO
-			}
-			current, _, err := stageTree(dir, *root, false)
-			if err != nil || current != digest || s.ctx.Err() != nil {
-				return ReasonStateIO
 			}
 			return unix.Renameat2(int(old.parent.Fd()), old.leaf, int(slot.parent.Fd()), slot.leaf, unix.RENAME_NOREPLACE)
 		})
@@ -513,15 +526,16 @@ func (s *updateSession) moveStage(old, slot stageSite, issuer, digest string, no
 	return slot, err
 }
 
-func (s *updateSession) deleteStage(old, slot stageSite, issuer string, obs update.StageObservation, nodes []stageNode) error {
+func (s *updateSession) deleteStage(old, slot stageSite, issuer string, m update.StageMember, obs update.StageObservation, nodes []stageNode) error {
 	if obs.PayloadTemporary {
 		if err := s.removeStageNode(old.parent, old.leaf, nodes[0]); err != nil {
 			return err
 		}
 		return s.stageSync(old.parent)
 	}
-	if !obs.AtTicket {
-		moved, err := s.moveStage(old, slot, issuer, obs.Digest, nodes)
+	root := nodes[0].stat
+	if obs.Kind == update.StageWhole {
+		moved, err := s.moveStage(old, slot, issuer, m.Ticket.Digest, nodes)
 		if moved.parent != nil && moved.parent != slot.parent {
 			defer func() { _ = moved.parent.Close() }()
 		}
@@ -529,15 +543,31 @@ func (s *updateSession) deleteStage(old, slot stageSite, issuer string, obs upda
 			return err
 		}
 		slot = moved
-		for i := range nodes {
-			nodes[i].name = slot.leaf + strings.TrimPrefix(nodes[i].name, old.leaf)
-		}
 	}
 	if err := s.stageSync(slot.parent); err != nil {
 		return err
 	}
 	if err := s.stageSync(old.parent); err != nil {
 		return err
+	}
+	if file, _, err := old.object(); !errors.Is(err, unix.ENOENT) {
+		if file != nil {
+			_ = file.Close()
+		}
+		return ReasonStateIO
+	}
+	there, nodes, err := observeStageObject(slot, old.leaf, false, true, "")
+	if err != nil || there.Kind == update.StageAbsent || nodes[0].stat.Dev != root.Dev ||
+		nodes[0].stat.Ino != root.Ino || there.Digest != obs.Digest {
+		return ReasonStateIO
+	}
+	obs.Kind, obs.TicketKind = update.StageAbsent, there.Kind
+	if there.Digest == m.Ticket.Digest {
+		obs.TicketKind = update.StageWhole
+	}
+	obs.OriginalSynced, obs.TicketSynced = true, true
+	if _, step := update.ClassifyStageClaim(m, obs, false); step != update.StageDelete {
+		return ReasonStateIO
 	}
 	// A resumed ticket owns this tree. Restore writable directories in
 	// parent-first order so their contents can be unlinked through them.
@@ -598,7 +628,7 @@ func (s *updateSession) stageFolderNames(folder string) ([]string, error) {
 }
 
 func (s *updateSession) stageCensus(operations []string, members map[string]update.StageMember, j HandoffJournal) (map[string]update.StageObservation, error) {
-	if len(operations) > 256 || len(members) > 256 {
+	if len(operations) > 256 {
 		return nil, ReasonStateInvalid
 	}
 	// The fixed pending name also provides a way to sync the payload after a
@@ -611,9 +641,14 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 		}
 		ops[op] = true
 	}
+	count := 0
 	for object, member := range members {
 		if _, _, valid := stageObjectName(object); !valid {
 			continue
+		}
+		count++
+		if count > 256 {
+			return nil, ReasonStateInvalid
 		}
 		keys[object] = true
 		if t := member.Ticket; t != nil && t.Valid() && stageOperation(t.Operation) {
@@ -703,16 +738,20 @@ func (s *updateSession) observeStages(operations []string, members map[string]up
 }
 
 func (s *updateSession) sweepStage(object string, read func() (update.StageMember, error), abort bool) (form update.StageForm, step update.StageStep, observation update.StageObservation, result error) {
+	if read == nil {
+		return update.StageUnexplained, update.StageRefuse, observation, ReasonStateInvalid
+	}
+	if err := s.use(s.checkPublicationEffect); err != nil {
+		return update.StageUnexplained, update.StageRefuse, observation, err
+	}
+	// A store settling a ticket can revalidate this session's host hold.
+	m, err := read()
+	if err != nil {
+		return update.StageUnexplained, update.StageRefuse, observation, ReasonStateIO
+	}
 	result = s.use(func() error {
 		if err := s.checkPublicationEffect(); err != nil {
 			return err
-		}
-		if read == nil {
-			return ReasonStateInvalid
-		}
-		m, err := read()
-		if err != nil {
-			return ReasonStateIO
 		}
 		journal, err := loadHandoff(s.writer.root)
 		if err != nil {
@@ -726,12 +765,13 @@ func (s *updateSession) sweepStage(object string, read func() (update.StageMembe
 			if m.Ticket != nil {
 				issuer = "journal/updates/" + m.Ticket.Operation
 			}
-			switch step {
-			case update.StageDelete:
-				if err := s.deleteStage(old, slot, issuer, obs, nodes); err != nil {
+			switch {
+			case step == update.StageMove || step == update.StageDelete ||
+				step == update.StageSync && obs.TicketKind != update.StageAbsent:
+				if err := s.deleteStage(old, slot, issuer, m, obs, nodes); err != nil {
 					return err
 				}
-			case update.StageSync:
+			case step == update.StageSync:
 				if err := s.syncStageAbsence(old, slot, issuer); err != nil {
 					return err
 				}
@@ -742,10 +782,10 @@ func (s *updateSession) sweepStage(object string, read func() (update.StageMembe
 				return err
 			}
 			err := s.inspectStage(object, m, journal, func(after update.StageObservation, _, _ stageSite, _ []stageNode) error {
-				if after.Kind != update.StageAbsent {
+				if after.Kind != update.StageAbsent || after.TicketKind != update.StageAbsent {
 					return ReasonStateIO
 				}
-				after.Kind = update.StageAbsentSynced
+				after.OriginalSynced, after.TicketSynced = true, true
 				observation = after
 				return nil
 			})
@@ -764,7 +804,7 @@ func (s *updateSession) sweepStage(object string, read func() (update.StageMembe
 			}
 			return ReasonStateIO
 		}
-		if observation.Kind == update.StageAbsentSynced {
+		if observation.OriginalSynced && observation.TicketSynced {
 			return nil
 		}
 		return s.checkPublicationEffect()

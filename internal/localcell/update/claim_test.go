@@ -33,64 +33,113 @@ func assertStageDecision(t *testing.T, member StageMember, observation StageObse
 func TestStageClaimObservationMatrix(t *testing.T) {
 	builder := stageClaimFixture(StageBuilder)
 	introduced := stageClaimFixture(StageIntroduced)
-	claims := []StageClaim{builder}
 	ticket := stageTicketFixture(builder)
-	observations := [9]struct {
-		name string
-		seen StageObservation
-	}{
-		{"unknown", StageObservation{Kind: StageUnknown}},
-		{"absent", StageObservation{Kind: StageAbsent}},
-		{"absent_synced", StageObservation{Kind: StageAbsentSynced}},
-		{"whole", StageObservation{Kind: StageWhole, Digest: ticket.Digest}},
-		{"partial", StageObservation{Kind: StagePartial, Digest: ticket.Digest}},
-		{"whole_at_ticket", StageObservation{Kind: StageWhole, AtTicket: true}},
-		{"remainder_at_ticket", StageObservation{Kind: StagePartial, AtTicket: true}},
-		{"absent_at_ticket", StageObservation{Kind: StageAbsent, AtTicket: true}},
-		{"foreign", StageObservation{Kind: StageForeign}},
-	}
 	refuse := stageDecision{StageUnexplained, StageRefuse}
-	outside := stageDecision{StageOutside, StageKeep}
-	sync := stageDecision{StageOutside, StageSync}
-	consume := stageDecision{StageOutside, StageConsume}
-	ws := stageDecision{StageWS, StageConsume}
-	wc := stageDecision{StageWC, StageRetire}
-	wp := stageDecision{StageWP, StageSweep}
-	wt := stageDecision{StageWT, StageDelete}
-	wx := stageDecision{StageWX, StageDelete}
+	type positionPair struct{ original, slot StageObject }
+	type outcomes [2]stageDecision
+	absent := positionPair{StageAbsent, StageAbsent}
+	original := positionPair{StageWhole, StageAbsent}
+	whole := positionPair{StageAbsent, StageWhole}
+	partial := positionPair{StageAbsent, StagePartial}
+	kinds := map[string]StageObject{
+		"unknown": StageUnknown, "absent": StageAbsent, "whole": StageWhole,
+		"partial": StagePartial, "foreign": StageForeign,
+	}
 	for _, row := range []struct {
 		name   string
 		member StageMember
-		want   [9]stageDecision
+		want   map[positionPair]outcomes
 	}{
-		{"builder", StageMember{Claims: claims}, [9]stageDecision{refuse, sync, consume, {StageWB, StageIssue}, {StageWB, StageIssue}, refuse, refuse, refuse, refuse}},
-		{"introduced", StageMember{Claims: []StageClaim{introduced}}, [9]stageDecision{refuse, sync, consume, {StageWR, StageIssue}, refuse, refuse, refuse, refuse, refuse}},
-		{"ticket", StageMember{Claims: claims, Ticket: ticket}, [9]stageDecision{refuse, {StageWA, StageSync}, ws, wt, wt, wx, wx, refuse, refuse}},
-		{"absence_mark", StageMember{Claims: claims, Ticket: ticket, Absent: true}, [9]stageDecision{refuse, ws, ws, refuse, refuse, refuse, refuse, refuse, refuse}},
-		{"claims_removed", StageMember{Ticket: ticket, Absent: true}, [9]stageDecision{refuse, ws, ws, refuse, refuse, refuse, refuse, refuse, refuse}},
-		{"consumed_mark", StageMember{Ticket: ticket, Absent: true, Consumed: true}, [9]stageDecision{refuse, wc, wc, refuse, refuse, refuse, refuse, refuse, refuse}},
-		{"retiring", StageMember{Ticket: ticket, Retiring: true}, [9]stageDecision{refuse, wc, wc, refuse, refuse, refuse, refuse, refuse, refuse}},
-		{"temporary", StageMember{Temporary: true}, [9]stageDecision{refuse, outside, outside, wp, wp, refuse, refuse, refuse, refuse}},
-		{"unexplained", StageMember{Invalid: true}, [9]stageDecision{refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse}},
-		{"no_member", StageMember{}, [9]stageDecision{refuse, outside, outside, refuse, refuse, refuse, refuse, refuse, refuse}},
+		{"visible", StageMember{Claims: ticket.Claims, Ticket: ticket}, map[positionPair]outcomes{
+			absent:   {{StageWA, StageSettle}, {StageWS, StageSettle}},
+			original: {{StageWT, StageSettle}, {StageWT, StageSettle}},
+			whole:    {{StageWX, StageSettle}, {StageWX, StageSettle}},
+			partial:  {{StageWX, StageSettle}, {StageWX, StageSettle}},
+		}},
+		{"durable", StageMember{Claims: ticket.Claims, Ticket: ticket, TicketDurable: true}, map[positionPair]outcomes{
+			absent:   {{StageWA, StageSync}, {StageWS, StageConsume}},
+			original: {{StageWT, StageMove}, {StageWT, StageMove}},
+			whole:    {{StageWX, StageSync}, {StageWX, StageDelete}},
+			partial:  {{StageWX, StageSync}, {StageWX, StageDelete}},
+		}},
+		{"absence_mark", StageMember{Claims: ticket.Claims, Ticket: ticket, TicketDurable: true, Absent: true}, map[positionPair]outcomes{
+			absent: {{StageWA, StageSync}, {StageWS, StageConsume}},
+		}},
+		{"claims_removed", StageMember{Ticket: ticket, TicketDurable: true, Absent: true}, map[positionPair]outcomes{
+			absent: {{StageWA, StageSync}, {StageWS, StageConsume}},
+		}},
+		{"consumed_mark", StageMember{Ticket: ticket, TicketDurable: true, Absent: true, Consumed: true}, map[positionPair]outcomes{
+			absent: {{StageWA, StageSync}, {StageWC, StageRetire}},
+		}},
+		{"retiring", StageMember{Ticket: ticket, TicketDurable: true, Retiring: true}, map[positionPair]outcomes{
+			absent: {{StageWA, StageSync}, {StageWC, StageRetire}},
+		}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			for i, observation := range observations {
-				t.Run(observation.name, func(t *testing.T) {
-					t.Run("staging", func(t *testing.T) {
-						assertStageDecision(t, row.member, observation.seen, false, row.want[i])
-					})
-					t.Run("abort", func(t *testing.T) {
-						want := row.want[i]
-						if want.step != StageRefuse {
-							want.step = StageKeep
+			for oldName, oldKind := range kinds {
+				for slotName, slotKind := range kinds {
+					t.Run(oldName+"_at_original/"+slotName+"_at_ticket", func(t *testing.T) {
+						for _, syncs := range []struct {
+							name      string
+							old, slot bool
+						}{
+							{"no_sync", false, false}, {"original_only", true, false},
+							{"ticket_only", false, true}, {"both_synced", true, true},
+						} {
+							t.Run(syncs.name, func(t *testing.T) {
+								obs := StageObservation{Kind: oldKind, TicketKind: slotKind, Object: builder.Object(),
+									StageTicketID: ticket.ID, Digest: ticket.Digest, OriginalSynced: syncs.old, TicketSynced: syncs.slot}
+								want := refuse
+								if pair, ok := row.want[positionPair{oldKind, slotKind}]; ok {
+									want = pair[0]
+									if syncs.old && syncs.slot {
+										want = pair[1]
+									}
+								}
+								assertStageDecision(t, row.member, obs, false, want)
+								if want.step != StageRefuse {
+									want.step = StageKeep
+								}
+								assertStageDecision(t, row.member, obs, true, want)
+							})
 						}
-						assertStageDecision(t, row.member, observation.seen, true, want)
 					})
-				})
+				}
 			}
 		})
 	}
+	for _, row := range []struct {
+		name                         string
+		claim                        StageClaim
+		kind                         StageObject
+		originalSynced, ticketSynced bool
+		want                         stageDecision
+	}{
+		{"private_partial", builder, StagePartial, false, false, stageDecision{StageWB, StageKeep}},
+		{"private_whole", builder, StageWhole, false, false, stageDecision{StageWB, StageIssue}},
+		{"introduced_partial", introduced, StagePartial, false, false, refuse},
+		{"introduced_whole", introduced, StageWhole, false, false, stageDecision{StageWR, StageIssue}},
+		{"empty_unsynced", introduced, StageAbsent, false, false, stageDecision{StageOutside, StageSync}},
+		{"empty_original_synced", introduced, StageAbsent, true, false, stageDecision{StageOutside, StageSync}},
+		{"empty_ticket_synced", introduced, StageAbsent, false, true, stageDecision{StageOutside, StageSync}},
+		{"empty_synced", introduced, StageAbsent, true, true, stageDecision{StageOutside, StageConsume}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			observation := StageObservation{Kind: row.kind, TicketKind: StageAbsent, Object: row.claim.Object(),
+				Digest: ticket.Digest, OriginalSynced: row.originalSynced, TicketSynced: row.ticketSynced}
+			assertStageDecision(t, StageMember{Claims: []StageClaim{row.claim}}, observation, false, row.want)
+		})
+	}
+}
+
+func assertCustodyDecision(t *testing.T, m StageMember, obs StageObservation, abort bool, want stageDecision) {
+	t.Helper()
+	if m.Ticket != nil {
+		obs.Object, obs.StageTicketID, m.TicketDurable = m.Ticket.Claims[0].Object(), m.Ticket.ID, true
+	} else if len(m.Claims) != 0 {
+		obs.Object = m.Claims[0].Object()
+	}
+	assertStageDecision(t, m, obs, abort, want)
 }
 
 func TestStageClaimCustody(t *testing.T) {
@@ -98,85 +147,106 @@ func TestStageClaimCustody(t *testing.T) {
 	later := original
 	later.Operation, later.Maintenance = "update-later", original.Maintenance+1
 	ticket := stageTicketFixture(original)
-	whole := StageObservation{Kind: StageWhole, Digest: ticket.Digest}
-	absent := StageObservation{Kind: StageAbsentSynced}
+	whole := StageObservation{Kind: StageWhole, TicketKind: StageAbsent, Object: original.Object(), Digest: ticket.Digest}
+	absent := StageObservation{Kind: StageAbsent, TicketKind: StageAbsent, Object: original.Object(), OriginalSynced: true, TicketSynced: true}
 	refuse := stageDecision{StageUnexplained, StageRefuse}
 	t.Run("later_claim_cannot_replace_origin", func(t *testing.T) {
-		assertStageDecision(t, StageMember{Claims: []StageClaim{later}, Ticket: ticket}, whole, false, refuse)
+		assertCustodyDecision(t, StageMember{Claims: []StageClaim{later}, Ticket: ticket}, whole, false, refuse)
 	})
 	t.Run("same_release_private_builders_are_separate", func(t *testing.T) {
 		for _, claim := range []StageClaim{original, later} {
-			assertStageDecision(t, StageMember{Claims: []StageClaim{claim}}, whole, false, stageDecision{StageWB, StageIssue})
+			assertCustodyDecision(t, StageMember{Claims: []StageClaim{claim}}, whole, false, stageDecision{StageWB, StageIssue})
 		}
 		combined := stageTicketFixture(original, later)
 		combined.Operation = "update-third"
-		assertStageDecision(t, StageMember{Claims: combined.Claims, Ticket: combined}, whole, false, refuse)
+		assertCustodyDecision(t, StageMember{Claims: combined.Claims, Ticket: combined}, whole, false, refuse)
 	})
 	t.Run("whole_component_document_digest_binds_claim", func(t *testing.T) {
 		altered := original
 		altered.Document = original.Document[:16] + strings.Repeat("c", 48)
-		assertStageDecision(t, StageMember{Claims: []StageClaim{altered}, Ticket: ticket}, whole, false, refuse)
+		assertCustodyDecision(t, StageMember{Claims: []StageClaim{altered}, Ticket: ticket}, whole, false, refuse)
 	})
 	t.Run("unsupported_claim_cannot_explain_present_object", func(t *testing.T) {
 		invalid := original
 		invalid.Location = 0
-		assertStageDecision(t, StageMember{Claims: []StageClaim{invalid}}, whole, false, refuse)
+		assertCustodyDecision(t, StageMember{Claims: []StageClaim{invalid}}, whole, false, refuse)
 	})
 	t.Run("issue_requires_measured_object", func(t *testing.T) {
-		assertStageDecision(t, StageMember{Claims: []StageClaim{original}}, StageObservation{Kind: StageWhole}, false, refuse)
+		seen := whole
+		seen.Digest = ""
+		assertCustodyDecision(t, StageMember{Claims: []StageClaim{original}}, seen, false, refuse)
 	})
 	t.Run("ticket_never_backed_by_claims", func(t *testing.T) {
-		assertStageDecision(t, StageMember{Ticket: ticket}, absent, false, refuse)
+		assertCustodyDecision(t, StageMember{Ticket: ticket}, absent, false, refuse)
 	})
 	t.Run("needed_claim_cannot_be_consumed", func(t *testing.T) {
 		seen := absent
 		seen.Needed = true
 		member := StageMember{Claims: []StageClaim{original}}
-		assertStageDecision(t, member, seen, false, stageDecision{StageOutside, StageKeep})
+		assertCustodyDecision(t, member, seen, false, stageDecision{StageOutside, StageKeep})
 		member.Ticket, member.Absent = ticket, true
-		assertStageDecision(t, member, seen, false, refuse)
+		assertCustodyDecision(t, member, seen, false, refuse)
 	})
 	t.Run("after_first_claim_removal_ticket_keeps_authority", func(t *testing.T) {
 		first, second := stageClaimFixture(StageIntroduced), stageClaimFixture(StageIntroduced)
 		second.Operation, second.Maintenance = "update-other", first.Maintenance+1
 		introduction := stageTicketFixture(first, second)
 		member := StageMember{Claims: []StageClaim{second}, Ticket: introduction, Absent: true}
-		assertStageDecision(t, member, absent, false, stageDecision{StageWS, StageConsume})
+		assertCustodyDecision(t, member, absent, false, stageDecision{StageWS, StageConsume})
 		member.Absent = false
-		assertStageDecision(t, member, absent, false, refuse)
+		assertCustodyDecision(t, member, absent, false, refuse)
 	})
 	t.Run("consumed_mark_cannot_override_live_claim", func(t *testing.T) {
 		member := StageMember{Claims: []StageClaim{original}, Ticket: ticket, Absent: true, Consumed: true}
-		assertStageDecision(t, member, absent, false, refuse)
+		assertCustodyDecision(t, member, absent, false, refuse)
 	})
 	t.Run("consumed_mark_requires_absence_mark", func(t *testing.T) {
-		assertStageDecision(t, StageMember{Ticket: ticket, Consumed: true}, absent, false, refuse)
+		assertCustodyDecision(t, StageMember{Ticket: ticket, Consumed: true}, absent, false, refuse)
 	})
 	t.Run("absence_mark_requires_ticket", func(t *testing.T) {
-		assertStageDecision(t, StageMember{Absent: true}, absent, false, refuse)
+		assertCustodyDecision(t, StageMember{Absent: true}, absent, false, refuse)
 	})
 	t.Run("retiring_name_requires_ticket", func(t *testing.T) {
-		assertStageDecision(t, StageMember{Retiring: true}, absent, false, refuse)
+		assertCustodyDecision(t, StageMember{Retiring: true}, absent, false, refuse)
 	})
 	t.Run("whole_object_requires_exact_digest", func(t *testing.T) {
 		member := StageMember{Claims: []StageClaim{original}, Ticket: ticket}
-		seen := StageObservation{Kind: StageWhole, Digest: strings.Repeat("c", 64)}
+		seen := whole
+		seen.Digest = strings.Repeat("c", 64)
+		assertCustodyDecision(t, member, seen, false, refuse)
+	})
+	t.Run("wrong_ticket_cannot_authorize_move", func(t *testing.T) {
+		member := StageMember{Claims: ticket.Claims, Ticket: ticket, TicketDurable: true}
+		seen := whole
+		seen.StageTicketID = "ticket-2"
 		assertStageDecision(t, member, seen, false, refuse)
+	})
+	t.Run("wrong_object_cannot_authorize_consumption", func(t *testing.T) {
+		member := StageMember{Claims: ticket.Claims, Ticket: ticket, TicketDurable: true}
+		seen := absent
+		seen.Object, seen.StageTicketID = later.Object(), ticket.ID
+		assertStageDecision(t, member, seen, false, refuse)
+	})
+	t.Run("wrong_object_cannot_authorize_issue", func(t *testing.T) {
+		seen := whole
+		seen.Object = later.Object()
+		assertStageDecision(t, StageMember{Claims: ticket.Claims}, seen, false, refuse)
 	})
 	t.Run("partial_object_requires_ticket_attribution", func(t *testing.T) {
 		member := StageMember{Claims: []StageClaim{original}, Ticket: ticket}
-		seen := StageObservation{Kind: StagePartial, Digest: strings.Repeat("c", 64)}
-		assertStageDecision(t, member, seen, false, refuse)
+		seen := whole
+		seen.Kind = StagePartial
+		assertCustodyDecision(t, member, seen, false, refuse)
 	})
 	t.Run("untransferred_claim_for_same_introduced_generation_refuses", func(t *testing.T) {
 		first, second := stageClaimFixture(StageIntroduced), stageClaimFixture(StageIntroduced)
 		second.Operation, second.Maintenance = "update-other", first.Maintenance+1
 		member := StageMember{Claims: []StageClaim{first, second}}
-		assertStageDecision(t, member, whole, false, refuse)
+		assertCustodyDecision(t, member, whole, false, refuse)
 		member.Ticket = stageTicketFixture(first)
-		assertStageDecision(t, member, whole, false, refuse)
+		assertCustodyDecision(t, member, whole, false, refuse)
 		member.Ticket = stageTicketFixture(first, second)
-		assertStageDecision(t, member, whole, false, stageDecision{StageWT, StageDelete})
+		assertCustodyDecision(t, member, whole, false, stageDecision{StageWT, StageMove})
 	})
 	t.Run("ticket_place_belongs_to_issuer", func(t *testing.T) {
 		if ticket.SweepPlace() != "update-later/sweep/ticket-1" {
@@ -188,9 +258,52 @@ func TestStageClaimCustody(t *testing.T) {
 		seen.Retained = true
 		claim := stageClaimFixture(StageIntroduced)
 		member := StageMember{Claims: []StageClaim{claim}}
-		assertStageDecision(t, member, seen, false, stageDecision{StageOutside, StageKeep})
+		assertCustodyDecision(t, member, seen, false, stageDecision{StageOutside, StageKeep})
 		member.Ticket = stageTicketFixture(claim)
-		assertStageDecision(t, member, seen, false, refuse)
+		assertCustodyDecision(t, member, seen, false, refuse)
+	})
+}
+
+func TestStageClaimAbortDisposition(t *testing.T) {
+	claim := stageClaimFixture(StageIntroduced)
+	seen := StageObservation{Kind: StageAbsent, TicketKind: StageAbsent, Object: claim.Object(),
+		OriginalSynced: true, TicketSynced: true, Actor: claim.Operation}
+	member := StageMember{Claims: []StageClaim{claim}}
+	keep := stageDecision{StageOutside, StageKeep}
+	refuse := stageDecision{StageUnexplained, StageRefuse}
+	for _, row := range []struct {
+		name   string
+		change func(*StageObservation)
+		want   stageDecision
+	}{
+		{"own_empty", func(*StageObservation) {}, stageDecision{StageOutside, StageConsume}},
+		{"other_operation", func(o *StageObservation) { o.Actor = "other-operation" }, keep},
+		{"missing_actor", func(o *StageObservation) { o.Actor = "" }, keep},
+		{"original_unsynced", func(o *StageObservation) { o.OriginalSynced = false }, keep},
+		{"ticket_unsynced", func(o *StageObservation) { o.TicketSynced = false }, keep},
+		{"unknown_original", func(o *StageObservation) { o.Kind = StageUnknown }, refuse},
+		{"unknown_ticket_place", func(o *StageObservation) { o.TicketKind = StageUnknown }, refuse},
+		{"occupied_original", func(o *StageObservation) { o.Kind, o.Digest = StageWhole, claim.Document }, stageDecision{StageWR, StageKeep}},
+		{"occupied_ticket_place", func(o *StageObservation) { o.TicketKind = StageWhole }, refuse},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			obs := seen
+			row.change(&obs)
+			assertStageDecision(t, member, obs, true, row.want)
+		})
+	}
+	t.Run("builder_claim_survives", func(t *testing.T) {
+		builder := stageClaimFixture(StageBuilder)
+		obs := seen
+		obs.Object = builder.Object()
+		assertStageDecision(t, StageMember{Claims: []StageClaim{builder}}, obs, true, keep)
+	})
+	t.Run("ticket_controls_own_claim", func(t *testing.T) {
+		ticket := stageTicketFixture(claim)
+		obs := seen
+		obs.StageTicketID = ticket.ID
+		assertStageDecision(t, StageMember{Claims: ticket.Claims, Ticket: ticket, TicketDurable: true}, obs, true,
+			stageDecision{StageWS, StageKeep})
 	})
 }
 
@@ -202,19 +315,20 @@ func TestStagePayloadTemporary(t *testing.T) {
 		name   string
 		member StageMember
 		kind   StageObject
+		synced bool
 		want   stageDecision
 	}{
-		{"owned_file", temporary, StageWhole, stageDecision{StageWP, StageDelete}},
-		{"absent", temporary, StageAbsent, stageDecision{StageWP, StageSync}},
-		{"absent_synced", temporary, StageAbsentSynced, stageDecision{StageWP, StageKeep}},
-		{"partial", temporary, StagePartial, refuse},
-		{"foreign", temporary, StageForeign, refuse},
-		{"unexpected_name", StageMember{}, StageAbsent, refuse},
-		{"claimed", StageMember{Temporary: true, Claims: []StageClaim{claim}}, StageWhole, refuse},
-		{"ticketed", StageMember{Temporary: true, Ticket: stageTicketFixture(claim)}, StageWhole, refuse},
+		{"owned_file", temporary, StageWhole, false, stageDecision{StageWP, StageDelete}},
+		{"absent", temporary, StageAbsent, false, stageDecision{StageWP, StageSync}},
+		{"absent_synced", temporary, StageAbsent, true, stageDecision{StageWP, StageKeep}},
+		{"partial", temporary, StagePartial, false, refuse},
+		{"foreign", temporary, StageForeign, false, refuse},
+		{"unexpected_name", StageMember{}, StageAbsent, false, refuse},
+		{"claimed", StageMember{Temporary: true, Claims: []StageClaim{claim}}, StageWhole, false, refuse},
+		{"ticketed", StageMember{Temporary: true, Ticket: stageTicketFixture(claim)}, StageWhole, false, refuse},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			assertStageDecision(t, row.member, StageObservation{Kind: row.kind, PayloadTemporary: true}, false, row.want)
+			assertStageDecision(t, row.member, StageObservation{Kind: row.kind, OriginalSynced: row.synced, PayloadTemporary: true}, false, row.want)
 		})
 	}
 }
