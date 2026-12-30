@@ -1,0 +1,602 @@
+//go:build linux || darwin
+
+package trust
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"go/ast"
+	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestLoadedHostReader(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		requireLoadedHostRefusal(t, "I2 missing", filepath.Join(t.TempDir(), "missing"))
+	})
+	t.Run("folder", func(t *testing.T) {
+		requireLoadedHostRefusal(t, "I2 folder", t.TempDir())
+	})
+	t.Run("other_owner", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("NOT RUN: I3 needs an ordinary user and a root-owned shell")
+		}
+		info, err := os.Stat("/bin/sh")
+		if err != nil || !info.Mode().IsRegular() || privateOwned(info) {
+			t.Fatal("I3 the system shell did not isolate ownership")
+		}
+		requireLoadedHostRefusal(t, "I3 other owner", "/bin/sh")
+	})
+	t.Run("too_large", func(t *testing.T) {
+		const limit = 2147483648
+		if MaxArchiveBytes != limit {
+			t.Fatal("I4 host image limit differs from 2 GiB")
+		}
+		path := filepath.Join(t.TempDir(), "sparse")
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			t.Fatal("I4 could not create the sparse image")
+		}
+		truncateErr := f.Truncate(2147483649)
+		if closeErr := f.Close(); truncateErr != nil || closeErr != nil {
+			t.Fatal("I4 could not size the sparse image")
+		}
+		requireLoadedHostRefusal(t, "I4 too large", path)
+	})
+	t.Run("link", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "image")
+		data := []byte("image")
+		if os.WriteFile(path, data, 0644) != nil || os.Symlink(path, path+".link") != nil {
+			t.Fatal("I5 could not create the image and link")
+		}
+		image, err := readLoadedHost(path + ".link")
+		if err != nil || image.Size != int64(len(data)) || image.Digest != digestBytes(data) {
+			t.Fatal("I5 following the link did not return the image bytes")
+		}
+	})
+}
+
+func requireLoadedHostRefusal(t *testing.T, row, path string) {
+	t.Helper()
+	if image, err := readLoadedHost(path); err != ReasonPayloadIdentity || image != (HostIdentity{}) {
+		t.Fatalf("%s did not refuse with a zero image: %s", row, reasonOf(err))
+	}
+}
+
+type runningHostClaim struct {
+	generation string
+	executable string
+	image      HostIdentity
+}
+
+func (claim runningHostClaim) observe(ctx context.Context, root string) (HostStart, error) {
+	return observeRunningHost(ctx, root, claim.generation, claim.executable, func() (HostIdentity, error) {
+		return claim.image, nil
+	})
+}
+
+func TestHostDecision(t *testing.T) {
+	const (
+		older    = "stable-1-0000000000000001"
+		previous = "stable-2-0000000000000002"
+		active   = "stable-3-0000000000000003"
+		other    = "stable-4-0000000000000004"
+	)
+	pairActive := HandoffPredecessor{Generation: active, Revision: 12}
+	binding := strings.Repeat("d", 64)
+	acceptedRow := func(name, state string, revision uint64, predecessor HandoffPredecessor) HandoffRecord {
+		receipt := funnelFixtureReceipt(name)
+		receipt.Host = "/srv/cell/payload/" + name + "/host"
+		receipt.Identity.Size = 4
+		receipt.Identity.Digest = digestBytes([]byte("data"))
+		return HandoffRecord{State: state, Revision: revision, Predecessor: &predecessor, Receipt: receipt, StagingAnchor: funnelFixtureAnchor(name)}
+	}
+	terminal := func(state string, bound bool) HandoffRecord {
+		row := HandoffRecord{State: state, StagingAnchor: funnelFixtureAnchor(other)}
+		if state != "staged" {
+			row.Predecessor = &pairActive
+		}
+		if bound {
+			row.UpdateBinding = &binding
+		}
+		return row
+	}
+	run := func(label, generation string, journal HandoffJournal, edit func(*runningHostClaim), want error) {
+		t.Run(label, func(t *testing.T) {
+			raw, err := encodeHandoffJournal(journal)
+			if err != nil {
+				t.Fatalf("D1 %s could not encode the decision fixture", label)
+			}
+			journal, err = decodeHandoffJournal(raw)
+			if err != nil {
+				t.Fatalf("D1 %s could not decode the decision fixture", label)
+			}
+			claim := runningHostClaim{generation: generation, executable: "/srv/cell/payload/" + generation + "/host",
+				image: HostIdentity{Device: 10, Inode: 20, Size: 4, Digest: digestBytes([]byte("data"))}}
+			if receipt := journal.Generations[generation].Receipt; receipt != nil {
+				claim.executable = receipt.Host
+				claim.image.Size, claim.image.Digest = receipt.Identity.Size, receipt.Identity.Digest
+			}
+			if edit != nil {
+				edit(&claim)
+			}
+			if err := decideHostStart(journal, generation, claim.executable, claim.image); err != want {
+				t.Fatalf("D1 %s decision was %v, want %v", label, err, want)
+			}
+		})
+	}
+	empty := func() HandoffJournal {
+		return HandoffJournal{Version: 2, Revision: 20, Generations: map[string]HandoffRecord{}}
+	}
+	base := func() HandoffJournal {
+		journal := empty()
+		journal.Generations[older] = acceptedRow(older, "superseded", 3, HandoffPredecessor{})
+		journal.Generations[previous] = acceptedRow(previous, "superseded", 7, HandoffPredecessor{Generation: older, Revision: 3})
+		journal.Generations[active] = acceptedRow(active, "activated", 12, HandoffPredecessor{Generation: previous, Revision: 7})
+		return journal
+	}
+	run("6_empty", other, empty(), nil, ReasonHandoffTransition)
+	for _, state := range []string{"staged", "activating", "faulted"} {
+		journal := empty()
+		row := terminal(state, false)
+		if row.Predecessor != nil {
+			row.Predecessor = &HandoffPredecessor{}
+		}
+		journal.Generations[other] = row
+		run("6_"+state, other, journal, nil, ReasonHandoffTransition)
+	}
+	for _, mode := range []string{"bound", "unbound"} {
+		journal := base()
+		journal.Generations[other] = terminal("activating", mode == "bound")
+		run("7_own_"+mode, active, journal, nil, ReasonHandoffTransition)
+		run("7_previous_"+mode, previous, journal, nil, ReasonHandoffTransition)
+		run("7_other_"+mode, other, journal, nil, ReasonHandoffTransition)
+	}
+	run("8_own", active, base(), nil, nil)
+	withFault := base()
+	withFault.Generations[other] = terminal("faulted", true)
+	run("8_faulted", active, withFault, nil, nil)
+	run("10_superseded", previous, base(), nil, ReasonHandoffTransition)
+	retired := base()
+	for _, name := range []string{older, previous} {
+		row := retired.Generations[name]
+		row.State = "retired"
+		retired.Generations[name] = row
+	}
+	run("10_retired", previous, retired, nil, ReasonHandoffTransition)
+	staged := base()
+	staged.Generations[other] = terminal("staged", false)
+	run("11_staged", other, staged, nil, ReasonPayloadIdentity)
+	run("11_faulted", other, withFault, nil, ReasonPayloadIdentity)
+	run("11_older", older, base(), nil, ReasonPayloadIdentity)
+	run("11_older_retired", older, retired, nil, ReasonPayloadIdentity)
+	run("11_unknown", other, base(), nil, ReasonPayloadIdentity)
+	wrongRevision := base()
+	wrongRevision.Generations[active].Predecessor.Revision--
+	run("11_previous_revision", previous, wrongRevision, nil, ReasonPayloadIdentity)
+	wrongArgs := base()
+	wrongArgs.Generations[previous].Receipt.Args = []string{"argument"}
+	run("11_previous_argument", previous, wrongArgs, nil, ReasonPayloadIdentity)
+	for _, row := range []struct {
+		name string
+		edit func(*runningHostClaim)
+	}{
+		{"digest", func(c *runningHostClaim) { c.image.Digest = digestBytes([]byte("edit")) }},
+		{"size", func(c *runningHostClaim) { c.image.Size++ }},
+		{"path", func(c *runningHostClaim) { c.executable += ".different" }},
+	} {
+		run("11_previous_"+row.name, previous, base(), row.edit, ReasonPayloadIdentity)
+		run("11_own_"+row.name, active, base(), row.edit, ReasonPayloadIdentity)
+	}
+	noPrevious := base()
+	*noPrevious.Generations[active].Predecessor = HandoffPredecessor{}
+	run("11_no_previous", older, noPrevious, nil, ReasonPayloadIdentity)
+}
+
+func hostDecisionFixture(t *testing.T) (string, runningHostClaim, runningHostClaim, runningHostClaim) {
+	t.Helper()
+	root, previous, active := handoffSupersededFixture(t)
+	journal, err := loadHandoff(root)
+	if err != nil {
+		t.Fatal("D2–D5 could not read the fixture journal")
+	}
+	claim := func(g Generation) runningHostClaim {
+		receipt := journal.Generations[g.Name].Receipt
+		return runningHostClaim{generation: g.Name, executable: receipt.Host, image: receipt.Identity}
+	}
+	own, prior := claim(active), claim(previous)
+	other := "stable-9-0000000000000009"
+	foreign := runningHostClaim{generation: other, executable: filepath.Join(root, "payload", other, "host"), image: own.image}
+	return root, own, prior, foreign
+}
+
+func TestHostDecisionOrder(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want Reason
+	}{
+		{"image", ReasonPayloadIdentity},
+		{"image_first", ReasonPayloadIdentity},
+		{"missing", ReasonInstallationInvalid},
+		{"damaged", ReasonStateInvalid},
+		{"outdated", ReasonInstallationOutdated},
+		{"too_large", ReasonStateIO},
+		{"largest", ReasonHandoffTransition},
+		{"written", ReasonStateInvalid},
+		{"ended", ReasonStateIO},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _, prior, _ := hostDecisionFixture(t)
+			path := filepath.Join(root, "payload", "handoff.json")
+			write := func(data []byte) {
+				if os.WriteFile(path, data, 0600) != nil {
+					t.Fatalf("D2 %s could not write the fixture journal", row.name)
+				}
+			}
+			switch row.name {
+			case "image_first", "damaged":
+				write([]byte("{"))
+			case "missing":
+				if os.Remove(path) != nil {
+					t.Fatal("D2 missing could not remove the journal")
+				}
+			case "outdated":
+				write([]byte(`{"version":1}`))
+			case "too_large", "largest":
+				size := 8388608
+				if row.name == "too_large" {
+					size = 8388609
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || len(data) >= size {
+					t.Fatalf("D2 %s could not read a journal to pad", row.name)
+				}
+				write(append(data, bytes.Repeat([]byte(" "), size-len(data))...))
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wantReads := 1
+			if row.name == "ended" {
+				cancel()
+				wantReads = 0
+			}
+			reads := 0
+			got, err := observeRunningHost(ctx, root, prior.generation, prior.executable, func() (HostIdentity, error) {
+				reads++
+				switch row.name {
+				case "image", "image_first":
+					return HostIdentity{}, os.ErrInvalid
+				case "written":
+					write([]byte("{"))
+				}
+				return prior.image, nil
+			})
+			requireRunningRefusal(t, "D2 "+row.name, got, err, row.want)
+			if reads != wantReads {
+				t.Fatalf("D2 %s made %d image reads, want %d", row.name, reads, wantReads)
+			}
+		})
+	}
+}
+
+func requireRunningRefusal(t *testing.T, row string, got HostStart, err error, want Reason) {
+	t.Helper()
+	if err != want || !reflect.DeepEqual(got, HostStart{}) {
+		t.Fatalf("%s observation was %s, want %s with a zero start", row, reasonOf(err), want)
+	}
+}
+
+func TestHostDecisionNarrow(t *testing.T) {
+	root, own, prior, foreign := hostDecisionFixture(t)
+	programs := []struct {
+		name  string
+		claim runningHostClaim
+		want  Reason
+	}{
+		{"own", own, ReasonStateInvalid},
+		{"previous", prior, ReasonHandoffTransition},
+		{"foreign", foreign, ReasonPayloadIdentity},
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		for _, row := range []struct {
+			name  string
+			paths []string
+		}{
+			{"channel", []string{"channel/receipt.json"}},
+			{"trust", []string{"trust/trust-state.json"}},
+			{"both", []string{"channel/receipt.json", "trust/trust-state.json"}},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				for _, path := range row.paths {
+					path := filepath.Join(root, path)
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatalf("D3 %s could not save the fixture record", row.name)
+					}
+					t.Cleanup(func() {
+						if os.WriteFile(path, data, 0600) != nil {
+							t.Errorf("D3 %s could not restore the fixture record", row.name)
+						}
+					})
+					if os.WriteFile(path, []byte(`{"format_version":99}`), 0600) != nil {
+						t.Fatalf("D3 %s could not damage the fixture record", row.name)
+					}
+				}
+				for _, program := range programs {
+					t.Run(program.name, func(t *testing.T) {
+						before := installationSnapshot(t, root)
+						got, err := program.claim.observe(t.Context(), root)
+						requireRunningRefusal(t, "D3 unreadable "+row.name+"/"+program.name, got, err, program.want)
+						requireUnchangedInstallation(t, root, before)
+					})
+				}
+			})
+		}
+	})
+	t.Run("structure", func(t *testing.T) {
+		for _, file := range []string{
+			".witself-installation.json",
+			"payload/handoff.json", "trust/trust-state.json", "channel/receipt.json",
+			"payload/.handoff.lock", "trust/.trust-state.lock", "channel/.channel-receipt.lock", ".service-host.lock",
+		} {
+			for _, fault := range []string{"missing", "mode", "hardlink", "symlink"} {
+				t.Run(file+"/"+fault, func(t *testing.T) {
+					damageHostStructure(t, filepath.Join(root, file), fault, 0600, 0644)
+					for _, program := range programs {
+						t.Run(program.name, func(t *testing.T) {
+							before := installationSnapshot(t, root)
+							got, err := program.claim.observe(t.Context(), root)
+							requireRunningRefusal(t, "D3 structure "+file+"/"+fault+"/"+program.name, got, err, ReasonInstallationInvalid)
+							requireUnchangedInstallation(t, root, before)
+						})
+					}
+				})
+			}
+		}
+		for _, dir := range []string{"payload", "trust", "channel", "root"} {
+			for _, fault := range []string{"mode", "symlink"} {
+				t.Run(dir+"/"+fault, func(t *testing.T) {
+					path, want := filepath.Join(root, dir), ReasonInstallationInvalid
+					if dir == "root" {
+						path, want = root, ReasonStateIO
+					}
+					damageHostStructure(t, path, fault, 0700, 0755)
+					for _, program := range programs {
+						t.Run(program.name, func(t *testing.T) {
+							before := installationSnapshot(t, root)
+							got, err := program.claim.observe(t.Context(), root)
+							requireRunningRefusal(t, "D3 structure "+dir+"/"+fault+"/"+program.name, got, err, want)
+							requireUnchangedInstallation(t, root, before)
+						})
+					}
+				})
+			}
+		}
+	})
+	t.Run("retired", func(t *testing.T) {
+		if fixtureRetire(t.Context(), root, prior.generation, func(context.Context, string) (bool, error) {
+			return false, nil
+		}) != nil {
+			t.Fatal("D3 retired could not retire the preceding generation")
+		}
+		if _, err := os.Lstat(filepath.Join(root, "payload", prior.generation)); !os.IsNotExist(err) {
+			t.Fatal("D3 retired generation folder still exists")
+		}
+		before := installationSnapshot(t, root)
+		got, err := prior.observe(t.Context(), root)
+		requireRunningRefusal(t, "D3 retired", got, err, ReasonHandoffTransition)
+		requireUnchangedInstallation(t, root, before)
+	})
+}
+
+func damageHostStructure(t *testing.T, path, fault string, mode, badMode os.FileMode) {
+	t.Helper()
+	aside := path + ".test-aside"
+	switch fault {
+	case "mode":
+		if os.Chmod(path, badMode) != nil {
+			t.Fatalf("D3 %s could not change fixture mode", t.Name())
+		}
+		t.Cleanup(func() {
+			if os.Chmod(path, mode) != nil {
+				t.Errorf("D3 %s could not restore fixture mode", t.Name())
+			}
+		})
+	case "hardlink":
+		if os.Link(path, aside) != nil {
+			t.Fatalf("D3 %s could not create a second link", t.Name())
+		}
+		t.Cleanup(func() {
+			if os.Remove(aside) != nil {
+				t.Errorf("D3 %s could not remove the second link", t.Name())
+			}
+		})
+	case "missing", "symlink":
+		if os.Rename(path, aside) != nil {
+			t.Fatalf("D3 %s could not move the fixture entry aside", t.Name())
+		}
+		t.Cleanup(func() {
+			if os.Rename(aside, path) != nil {
+				t.Errorf("D3 %s could not restore the fixture entry", t.Name())
+			}
+		})
+		if fault == "symlink" {
+			if os.Symlink(aside, path) != nil {
+				t.Fatalf("D3 %s could not replace the fixture entry with a link", t.Name())
+			}
+			t.Cleanup(func() {
+				if os.Remove(path) != nil {
+					t.Errorf("D3 %s could not remove the symbolic link", t.Name())
+				}
+			})
+		}
+	}
+}
+
+func TestHostDecisionAccepts(t *testing.T) {
+	root, own, _, _ := hostDecisionFixture(t)
+	own.image.Device++
+	own.image.Inode++
+	before := installationSnapshot(t, root)
+	want, err := ObserveHostStart(t.Context(), root, own.generation, own.executable)
+	if err != nil {
+		t.Fatalf("D4 full observation control refused: %s", reasonOf(err))
+	}
+	got, err := own.observe(t.Context(), root)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("D4 running observation differs from the full observation: %s", reasonOf(err))
+	}
+	requireUnchangedInstallation(t, root, before)
+	t.Run("other_file", func(t *testing.T) {
+		if os.WriteFile(own.executable, []byte("edit"), 0755) != nil {
+			t.Fatal("D4 other_file could not change the named executable")
+		}
+		before := installationSnapshot(t, root)
+		got, err := own.observe(t.Context(), root)
+		requireRunningRefusal(t, "D4 other_file", got, err, ExtractEntryDigest)
+		requireUnchangedInstallation(t, root, before)
+	})
+}
+
+func TestHostDecisionBinding(t *testing.T) {
+	root, own, prior, _ := hostDecisionFixture(t)
+	journal, err := loadHandoff(root)
+	if err != nil {
+		t.Fatal("D5 could not load binding fixture pairs")
+	}
+	binding := func(generation string) string {
+		return fmt.Sprintf(`{"version":1,"generation":%q,"activation_revision":%d,"record_revision":1}`,
+			generation, journal.Generations[generation].Revision)
+	}
+	service := filepath.Join(root, "service")
+	if os.Mkdir(service, 0700) != nil {
+		t.Fatal("D5 could not create the service folder")
+	}
+	path := filepath.Join(service, "binding.json")
+	want, err := ObserveHostStart(t.Context(), root, own.generation, own.executable)
+	if err != nil {
+		t.Fatalf("D5 full observation control refused: %s", reasonOf(err))
+	}
+	for _, row := range []struct{ name, record string }{
+		{"previous", binding(prior.generation)},
+		{"active", binding(own.generation)},
+		{"absent", ""},
+		{"damaged", "{"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.record != "" {
+				if os.WriteFile(path, []byte(row.record), 0600) != nil {
+					t.Fatalf("D5 %s could not write the binding", row.name)
+				}
+				t.Cleanup(func() {
+					if os.Remove(path) != nil {
+						t.Errorf("D5 %s could not remove the fixture binding", row.name)
+					}
+				})
+			}
+			t.Run("own", func(t *testing.T) {
+				before := installationSnapshot(t, root)
+				got, err := own.observe(t.Context(), root)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("D5 %s binding affected the activated program: %s", row.name, reasonOf(err))
+				}
+				requireUnchangedInstallation(t, root, before)
+			})
+			t.Run("previous", func(t *testing.T) {
+				before := installationSnapshot(t, root)
+				got, err := prior.observe(t.Context(), root)
+				requireRunningRefusal(t, "D5 "+row.name+" binding for preceding program", got, err, ReasonHandoffTransition)
+				requireUnchangedInstallation(t, root, before)
+			})
+		})
+	}
+}
+
+func TestHostImageSource(t *testing.T) {
+	files := entrySourceFiles(t)
+	for _, name := range []string{"observeRunningHost", "readLoadedHost", "loadedHostLink"} {
+		t.Run(name, func(t *testing.T) {
+			want := []string{"host_image.go ObserveRunningHost"}
+			if name == "loadedHostLink" {
+				want = append(want, "host_image.go a declaration outside functions")
+			}
+			if !slices.Equal(bindingSourceUsers(files, name), want) {
+				t.Fatalf("D6 %s has a use outside its production caller", name)
+			}
+			mutant := entrySourceParse(t, "extra.go", "package trust; func extra() { _ = "+name+" }")
+			probe := map[string]*ast.File{"host_image.go": files["host_image.go"], "extra.go": mutant}
+			if slices.Equal(bindingSourceUsers(probe, name), want) {
+				t.Fatalf("D6 %s check missed a second user", name)
+			}
+		})
+	}
+	t.Run("kernel_link", func(t *testing.T) {
+		if links := countLoadedHostLinks(files); links != 1 {
+			t.Fatalf("D6 found %d kernel link literals, want one", links)
+		}
+		source := "package trust; const first = \"/proc/self/exe\"; const second = \"/proc/self/exe\""
+		if countLoadedHostLinks(map[string]*ast.File{"extra.go": entrySourceParse(t, "extra.go", source)}) != 2 {
+			t.Fatal("D6 kernel link check missed a duplicate literal")
+		}
+	})
+	for _, row := range []struct {
+		name, source string
+		found        func(*ast.File) bool
+	}{
+		{"var", "var extra string", hasHostImageVariable},
+		{"exec", `import "os/exec"`, func(f *ast.File) bool { return hasHostImageImport(f, "os/exec") }},
+		{"syscall", `import "syscall"`, func(f *ast.File) bool { return hasHostImageImport(f, "syscall") }},
+		{"hostentry", `import "github.com/witwave-ai/witself/internal/localcell/hostentry"`, func(f *ast.File) bool {
+			return hasHostImageImport(f, "github.com/witwave-ai/witself/internal/localcell/hostentry")
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.found(files["host_image.go"]) {
+				t.Fatalf("D6 host_image.go declares forbidden %s", row.name)
+			}
+			if !row.found(entrySourceParse(t, "extra.go", "package trust; "+row.source)) {
+				t.Fatalf("D6 source check missed forbidden %s", row.name)
+			}
+		})
+	}
+}
+
+func countLoadedHostLinks(files map[string]*ast.File) int {
+	links := 0
+	for _, file := range files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			if literal, ok := node.(*ast.BasicLit); ok {
+				if value, err := strconv.Unquote(literal.Value); err == nil && value == "/proc/self/exe" {
+					links++
+				}
+			}
+			return true
+		})
+	}
+	return links
+}
+
+func hasHostImageVariable(file *ast.File) bool {
+	for _, declaration := range file.Decls {
+		if group, ok := declaration.(*ast.GenDecl); ok && group.Tok == token.VAR {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHostImageImport(file *ast.File, name string) bool {
+	for _, spec := range file.Imports {
+		if value, _ := strconv.Unquote(spec.Path.Value); value == name {
+			return true
+		}
+	}
+	return false
+}
