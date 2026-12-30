@@ -90,7 +90,7 @@ func waitForStopped(t *testing.T, fixture stagedHost, child *stagedProcess) {
 	if err != nil {
 		t.Fatal("could not construct control client")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), hostProcessLimit)
+	ctx, cancel := context.WithTimeout(t.Context(), hostHangLimit)
 	defer cancel()
 	for {
 		if status, err := cell.Control(ctx, "observe"); err == nil && status.State == "stopped" {
@@ -123,7 +123,7 @@ func startHostWithoutReader(t *testing.T, fixture stagedHost) *stagedProcess {
 	cmd := exec.CommandContext(t.Context(), fixture.host)
 	cmd.Dir = t.TempDir()
 	cmd.Env = hostEnvironment(t, "local")
-	cmd.WaitDelay = hostProcessLimit
+	cmd.WaitDelay = hostHangLimit
 	child := &stagedProcess{command: cmd, done: make(chan struct{})}
 	cmd.Stdout = &child.stdout
 	reader, err := cmd.StderrPipe()
@@ -133,14 +133,14 @@ func startHostWithoutReader(t *testing.T, fixture stagedHost) *stagedProcess {
 	if cmd.Start() != nil {
 		t.Fatal("could not start the host with a closed stderr reader")
 	}
-	child.timer = time.NewTimer(hostProcessLimit)
 	go func() {
 		child.err = cmd.Wait()
 		close(child.done)
 	}()
 	t.Cleanup(func() {
-		child.timer.Stop()
-		<-child.done
+		if !child.waitForExit() {
+			t.Fatal("could not reap the service host with a closed stderr reader")
+		}
 		assertNoStagedProcesses(t, []string{fixture.root})
 	})
 	return child
@@ -193,7 +193,7 @@ func TestHostSignals(t *testing.T) {
 	}
 	t.Run("repeated", func(t *testing.T) {
 		child := observeStopped(t, fixture, fixture.host)
-		ctx, cancel := context.WithTimeout(t.Context(), hostProcessLimit)
+		ctx, cancel := context.WithTimeout(t.Context(), hostHangLimit)
 		defer cancel()
 		var owner *lockfile.Guard
 		for {
@@ -432,6 +432,11 @@ func TestHostRefusals(t *testing.T) {
 				}
 			default:
 				changeHostDescriptor(t, fixture, row.name)
+			}
+			if row.name == "predecessor" || row.name == "pending" {
+				if err := os.WriteFile(filepath.Join(fixture.root, "channel", "receipt.json"), []byte(`{"format_version":99}`), 0600); err != nil {
+					t.Fatal("could not damage the channel receipt for early refusal")
+				}
 			}
 			before := fixtureTree(t, fixture.root)
 			assertHostResult(t, runHost(t, host, "local"), row.code, "", row.stderr)

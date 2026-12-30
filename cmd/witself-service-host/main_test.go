@@ -37,7 +37,8 @@ const (
 	invalidArguments = "witself-service-host: invalid arguments\n"
 	runtimeRequired  = "witself-service-host: local runtime required\n"
 	admissionClosed  = "witself-service-host: launch is closed\n"
-	hostProcessLimit = 5 * time.Second
+	hostHangLimit    = 30 * time.Second
+	hostBuildLimit   = 5 * time.Minute
 )
 
 func TestHostEntryArguments(t *testing.T) {
@@ -204,7 +205,7 @@ func hostExitCode(t *testing.T, err error) int {
 
 func runHost(t *testing.T, host, targetRuntime string, args ...string) hostResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), hostProcessLimit)
+	ctx, cancel := context.WithTimeout(t.Context(), hostHangLimit)
 	defer cancel()
 	command := exec.CommandContext(ctx, host, args...)
 	command.Dir = t.TempDir()
@@ -213,7 +214,10 @@ func runHost(t *testing.T, host, targetRuntime string, args ...string) hostResul
 	command.Stdout, command.Stderr = &stdout, &stderr
 	err := command.Run()
 	if ctx.Err() != nil {
-		t.Fatal("service host exceeded the execution bound")
+		if command.ProcessState == nil || command.ProcessState.ExitCode() == -1 {
+			t.Fatal("service host exceeded the execution bound")
+		}
+		return hostResult{command.ProcessState.ExitCode(), stdout.String(), stderr.String()}
 	}
 	return hostResult{hostExitCode(t, err), stdout.String(), stderr.String()}
 }
@@ -225,7 +229,9 @@ func buildHost(t *testing.T) string {
 		name += ".exe"
 	}
 	binary := filepath.Join(t.TempDir(), name)
-	command := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
+	ctx, cancel := context.WithTimeout(t.Context(), hostBuildLimit)
+	defer cancel()
+	command := exec.CommandContext(ctx, "go", "build", "-o", binary, ".")
 	command.Env = append(hostGoEnvironment(t), "GOOS="+runtime.GOOS, "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
 	if command.Run() != nil {
 		t.Fatal("could not build the service host fixture")

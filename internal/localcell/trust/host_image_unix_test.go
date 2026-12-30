@@ -176,8 +176,17 @@ func TestHostDecision(t *testing.T) {
 	run("11_staged", other, staged, nil, ReasonPayloadIdentity)
 	run("11_faulted", other, withFault, nil, ReasonPayloadIdentity)
 	run("11_older", older, base(), nil, ReasonPayloadIdentity)
+	sameRevision := base()
+	sameRevision.Generations[older] = acceptedRow(older, "superseded", 7, HandoffPredecessor{})
+	run("11_older_same_revision", older, sameRevision, nil, ReasonPayloadIdentity)
 	run("11_older_retired", older, retired, nil, ReasonPayloadIdentity)
 	run("11_unknown", other, base(), nil, ReasonPayloadIdentity)
+	otherPath := base()
+	otherPath.Generations[active].Receipt.Host = "/srv/cell/payload/" + other + "/host"
+	run("11_other_with_active_receipt_path", other, otherPath, nil, ReasonPayloadIdentity)
+	missingPrevious := base()
+	delete(missingPrevious.Generations, previous)
+	run("11_previous_missing_row", previous, missingPrevious, nil, ReasonPayloadIdentity)
 	wrongRevision := base()
 	wrongRevision.Generations[active].Predecessor.Revision--
 	run("11_previous_revision", previous, wrongRevision, nil, ReasonPayloadIdentity)
@@ -198,6 +207,27 @@ func TestHostDecision(t *testing.T) {
 	noPrevious := base()
 	*noPrevious.Generations[active].Predecessor = HandoffPredecessor{}
 	run("11_no_previous", older, noPrevious, nil, ReasonPayloadIdentity)
+	t.Run("11_active_argument", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		editHostStartJournal(t, f, func(j *HandoffJournal) {
+			j.Generations[f.generation.Name].Receipt.Args = []string{"argument"}
+		})
+		journal, err := readHostJournal(f.root)
+		if err != nil {
+			t.Fatalf("D1 active argument: narrow journal reader refused: %s", reasonOf(err))
+		}
+		image, err := readHostIdentity(f.host)
+		if err != nil {
+			t.Fatal("D1 active argument: could not read fixture host image")
+		}
+		if err := decideHostStart(journal, f.generation.Name, f.host, image); err != nil {
+			t.Fatalf("D1 active argument: narrow decision refused: %s", reasonOf(err))
+		}
+		// The full observation rejects the activated receipt's arguments.
+		claim := runningHostClaim{generation: f.generation.Name, executable: f.host, image: image}
+		got, err := claim.observe(t.Context(), f.root)
+		requireRunningRefusal(t, "D1 active argument in full observation", got, err, ReasonPayloadIdentity)
+	})
 }
 
 func hostDecisionFixture(t *testing.T) (string, runningHostClaim, runningHostClaim, runningHostClaim) {
@@ -368,12 +398,20 @@ func TestHostDecisionNarrow(t *testing.T) {
 						path, want = root, ReasonStateIO
 					}
 					damageHostStructure(t, path, fault, 0700, 0755)
+					snapshotRoot := root
+					if dir == "root" && fault == "symlink" {
+						var err error
+						snapshotRoot, err = os.Readlink(root)
+						if err != nil {
+							t.Fatal("D3 could not read the root link target")
+						}
+					}
 					for _, program := range programs {
 						t.Run(program.name, func(t *testing.T) {
-							before := installationSnapshot(t, root)
+							before := installationSnapshot(t, snapshotRoot)
 							got, err := program.claim.observe(t.Context(), root)
 							requireRunningRefusal(t, "D3 structure "+dir+"/"+fault+"/"+program.name, got, err, want)
-							requireUnchangedInstallation(t, root, before)
+							requireUnchangedInstallation(t, snapshotRoot, before)
 						})
 					}
 				})
@@ -465,6 +503,88 @@ func TestHostDecisionAccepts(t *testing.T) {
 	})
 }
 
+type hostDecisionContext struct {
+	context.Context
+	checks     int
+	beforeFull func()
+}
+
+func (c *hostDecisionContext) Err() error {
+	c.checks++
+	if c.checks == 2 {
+		c.beforeFull()
+	}
+	return c.Context.Err()
+}
+
+func TestHostDecisionAcrossFullObservation(t *testing.T) {
+	for _, row := range []struct {
+		name               string
+		changeLoadedDigest bool
+	}{
+		{name: "matching_image"},
+		{name: "different_image", changeLoadedDigest: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, own, _, _ := hostDecisionFixture(t)
+			want, err := ObserveHostStart(t.Context(), root, own.generation, own.executable)
+			if err != nil {
+				t.Fatalf("P1 full observation control refused: %s", reasonOf(err))
+			}
+			path := filepath.Join(root, "payload", "handoff.json")
+			genuine, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal("P1 could not save the fixture journal")
+			}
+			journal, err := decodeHandoffJournal(genuine)
+			if err != nil {
+				t.Fatal("P1 could not decode the fixture journal")
+			}
+			if row.changeLoadedDigest {
+				data, err := os.ReadFile(own.executable)
+				if err != nil || len(data) == 0 || int64(len(data)) != own.image.Size {
+					t.Fatal("P1 could not read the fixture image to preserve its size")
+				}
+				data[0] ^= 1
+				own.image.Digest = digestBytes(data)
+				journal.Generations[own.generation].Receipt.Identity.Digest = own.image.Digest
+			}
+			first, err := encodeHandoffJournal(journal)
+			if err != nil || os.WriteFile(path, first, 0600) != nil {
+				t.Fatal("P1 could not write the journal for the first observation")
+			}
+			loads, exchanges := 0, 0
+			ctx := &hostDecisionContext{Context: t.Context(), beforeFull: func() {
+				if loads != 1 {
+					t.Fatal("P1 journal exchange did not follow the loaded image read")
+				}
+				if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, first) {
+					t.Fatal("P1 first journal was absent at the observation boundary")
+				}
+				if os.WriteFile(path, genuine, 0600) != nil {
+					t.Fatal("P1 could not restore the journal for the full observation")
+				}
+				exchanges++
+			}}
+			got, err := observeRunningHost(ctx, root, own.generation, own.executable, func() (HostIdentity, error) {
+				if ctx.checks != 1 || exchanges != 0 {
+					t.Fatal("P1 loaded image read did not precede the journal exchange")
+				}
+				loads++
+				return own.image, nil
+			})
+			if exchanges != 1 {
+				t.Fatalf("P1 journal exchanged %d times, want 1 between observations", exchanges)
+			}
+			if row.changeLoadedDigest {
+				requireRunningRefusal(t, "P1 different loaded image", got, err, ReasonPayloadIdentity)
+			} else if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("P1 matching loaded image differs from the full observation: %s", reasonOf(err))
+			}
+		})
+	}
+}
+
 func TestHostDecisionBinding(t *testing.T) {
 	root, own, prior, _ := hostDecisionFixture(t)
 	journal, err := loadHandoff(root)
@@ -537,6 +657,19 @@ func TestHostImageSource(t *testing.T) {
 			}
 		})
 	}
+	t.Run("kernel_link_argument", func(t *testing.T) {
+		if !hasLoadedHostLinkCall(files["host_image.go"]) {
+			t.Fatal("D6 ObserveRunningHost must pass loadedHostLink as the sole argument to readLoadedHost")
+		}
+		const source = `package trust
+func ObserveRunningHost(executable string) {
+	_ = loadedHostLink
+	readLoadedHost(executable)
+}`
+		if hasLoadedHostLinkCall(entrySourceParse(t, "host_image.go", source)) {
+			t.Fatal("D6 source check accepted a link mention with a different argument")
+		}
+	})
 	t.Run("kernel_link", func(t *testing.T) {
 		if links := countLoadedHostLinks(files); links != 1 {
 			t.Fatalf("D6 found %d kernel link literals, want one", links)
@@ -566,6 +699,24 @@ func TestHostImageSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func hasLoadedHostLinkCall(file *ast.File) bool {
+	fn := entrySourceFunc(file, "ObserveRunningHost")
+	if fn == nil {
+		return false
+	}
+	calls := 0
+	for _, call := range entrySourceCalls(fn.Body) {
+		if entrySourceName(call.Fun) != "readLoadedHost" {
+			continue
+		}
+		if len(call.Args) != 1 || entrySourceName(call.Args[0]) != "loadedHostLink" {
+			return false
+		}
+		calls++
+	}
+	return calls == 1
 }
 
 func countLoadedHostLinks(files map[string]*ast.File) int {

@@ -100,7 +100,7 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	d := localcell.ServiceDescriptor{Version: 1, InstallationID: other, UID: strconv.Itoa(os.Getuid()), Root: fixture.root,
 		Scope: "user", Adapter: "systemd-user", Runtime: "local", DesiredState: "running", ResourceProfile: "unconfigured", Revision: 1,
 		Payload: localcell.ServicePayload{Generation: other + "-1", Host: filepath.Join(fixture.root, "witself-service-host"), Args: []string{}}}
-	ctx, cancel := context.WithTimeout(t.Context(), 4*hostProcessLimit)
+	ctx, cancel := context.WithTimeout(t.Context(), hostHangLimit)
 	defer cancel()
 	plan, err := localcell.NewServiceAdapter().Plan(ctx, d)
 	if errors.Is(err, localcell.ErrServiceManagerUnavailable) && ctx.Err() == nil {
@@ -125,7 +125,7 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 		return exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
 	}
 	managerStep := func(args ...string) ([]byte, error) {
-		limit := hostProcessLimit
+		limit := hostHangLimit
 		if args[0] == "stop" {
 			limit = 2 * time.Minute
 		}

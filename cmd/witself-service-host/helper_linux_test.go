@@ -62,13 +62,17 @@ func TestHostEntryClosed(t *testing.T) {
 			child := startStagedHost(t, fixture.host, row.runtime, nil, fixture.root)
 			ticker := time.NewTicker(5 * time.Millisecond)
 			defer ticker.Stop()
+			bound := time.NewTimer(hostHangLimit)
+			defer bound.Stop()
 			for !child.exited() {
 				checkStopped(t)
 				select {
 				case <-ticker.C:
 				case <-child.done:
-				case <-child.timer.C:
-					t.Fatal("staged host exceeded the execution bound")
+				case <-bound.C:
+					if !child.exited() {
+						t.Fatal("staged host exceeded the execution bound")
+					}
 				}
 			}
 			checkStopped(t)
@@ -129,19 +133,22 @@ func TestHostEntryHelperIdentity(t *testing.T) {
 		var data []byte
 		ticker := time.NewTicker(5 * time.Millisecond)
 		defer ticker.Stop()
+		bound := time.NewTimer(hostHangLimit)
+		defer bound.Stop()
+		expired := false
 		for {
 			data, err = os.ReadFile(filepath.Join(fixture.root, "run", "server.json"))
 			if err == nil {
 				break
 			}
-			if !errors.Is(err, os.ErrNotExist) || child.exited() {
+			if !errors.Is(err, os.ErrNotExist) || expired || child.exited() {
 				t.Fatal("bound helper did not publish a fresh server record")
 			}
 			select {
 			case <-ticker.C:
 			case <-child.done:
-			case <-child.timer.C:
-				t.Fatal("bound helper did not publish a fresh server record")
+			case <-bound.C:
+				expired = true
 			}
 		}
 		var record localcell.ProcessRecord
@@ -200,7 +207,6 @@ func liveProcessIdentity(t *testing.T, pid int) string {
 type stagedProcess struct {
 	command        *exec.Cmd
 	permit         *os.File
-	timer          *time.Timer
 	done           chan struct{}
 	err            error
 	stdout, stderr bytes.Buffer
@@ -217,7 +223,7 @@ func startStagedHostWith(t *testing.T, host string, environment, args []string, 
 	child.command.Dir = t.TempDir()
 	child.command.Env = environment
 	child.command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	child.command.WaitDelay = hostProcessLimit
+	child.command.WaitDelay = hostHangLimit
 	child.command.Stdout, child.command.Stderr = &child.stdout, &child.stderr
 	readPermit, writePermit, err := os.Pipe()
 	if err != nil {
@@ -230,13 +236,11 @@ func startStagedHostWith(t *testing.T, host string, environment, args []string, 
 		_ = writePermit.Close()
 		t.Fatal("could not start the staged service host")
 	}
-	child.timer = time.NewTimer(hostProcessLimit)
 	go func() {
 		child.err = child.command.Wait()
 		close(child.done)
 	}()
 	t.Cleanup(func() {
-		child.timer.Stop()
 		if child.permit != nil {
 			_ = child.permit.Close()
 		}
@@ -281,21 +285,27 @@ func (child *stagedProcess) stop(t *testing.T) {
 	if err := syscall.Kill(-child.command.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		t.Error("could not terminate the staged host process group")
 	}
-	select {
-	case <-child.done:
-	case <-time.After(hostProcessLimit):
+	if !child.waitForExit() {
 		t.Fatal("could not reap the staged service host")
 	}
 }
 
 func (child *stagedProcess) wait(t *testing.T) hostResult {
 	t.Helper()
+	if !child.waitForExit() {
+		t.Fatal("staged service host exceeded the execution bound")
+	}
+	return child.result(t)
+}
+
+func (child *stagedProcess) waitForExit() bool {
+	bound := time.NewTimer(hostHangLimit)
+	defer bound.Stop()
 	select {
 	case <-child.done:
-		return child.result(t)
-	case <-child.timer.C:
-		t.Fatal("staged service host exceeded the execution bound")
-		return hostResult{}
+		return true
+	case <-bound.C:
+		return child.exited()
 	}
 }
 

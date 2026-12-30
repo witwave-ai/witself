@@ -65,7 +65,11 @@ func checkRunningImageAfterUnlink(t *testing.T, replace bool) {
 	if err != nil {
 		t.Fatalf("I6 %s could not read the executable to copy", t.Name())
 	}
-	path := filepath.Join(t.TempDir(), "image")
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("I6 %s could not resolve the directory of the copy", t.Name())
+	}
+	path := filepath.Join(dir, "image")
 	if os.WriteFile(path, data, 0700) != nil {
 		t.Fatalf("I6 %s could not copy the test executable", t.Name())
 	}
@@ -74,28 +78,36 @@ func checkRunningImageAfterUnlink(t *testing.T, replace bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-test.run=^TestRunningImageHelper$", "--", runningImageHelperArgument)
-	cmd.Env = []string{}
-	input, err := cmd.StdinPipe()
+	cmd.Env = []string{"TMPDIR=" + dir}
+	childInput, input, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("I6 %s could not open helper input", t.Name())
 	}
-	output, err := cmd.StdoutPipe()
-	if err != nil {
+	defer func() {
+		_ = childInput.Close()
 		_ = input.Close()
+	}()
+	output, childOutput, err := os.Pipe()
+	if err != nil {
 		t.Fatalf("I6 %s could not open helper output", t.Name())
 	}
-	if cmd.Start() != nil {
-		_ = input.Close()
+	defer func() {
 		_ = output.Close()
+		_ = childOutput.Close()
+	}()
+	cmd.Stdin, cmd.Stdout = childInput, childOutput
+	if cmd.Start() != nil {
 		t.Fatalf("I6 %s could not start the helper", t.Name())
 	}
+	_ = childInput.Close()
+	_ = childOutput.Close()
 	waited := false
-	t.Cleanup(func() {
-		_ = input.Close()
+	defer func() {
 		if !waited {
+			cancel()
 			_ = cmd.Wait()
 		}
-	})
+	}()
 	scanner := bufio.NewScanner(output)
 	read := func(which string) runningImageReading {
 		var reading runningImageReading
