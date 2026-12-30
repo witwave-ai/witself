@@ -39,6 +39,17 @@ func (c *Cell) StopInterruptedInstall(ctx context.Context) error {
 	if err != nil || !marker.Mode().IsRegular() || progress.pending == nil || progress.pending.Operation != "install" {
 		return errRecordedInstall
 	}
+	// A power cut can end an install while PostgreSQL writes postmaster.pid.
+	// Such an install has never served, so a file without a whole third line goes.
+	invalid := errors.New("invalid PostgreSQL process record")
+	data, err := readRegular(ctx, openPostgresReader, postmasterBounded, c.path("pg", "postmaster.pid"),
+		invalid, invalid, errors.New("cannot read PostgreSQL process record"))
+	if err == nil && len(postmasterLines(data)) < 4 {
+		err = removePrivateFile(c.path("pg", "postmaster.pid"))
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := c.recoverPostgresRecord(ctx); err != nil {
 		return err
 	}

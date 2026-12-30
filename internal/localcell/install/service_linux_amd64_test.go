@@ -38,12 +38,13 @@ func shortTempDir(t *testing.T) string {
 	return dir
 }
 
-// A finished installation has its database directory.
+// A finished installation has its database directory, and in it the version
+// file that a removal deletes before any other data.
 func serviceFixture(t *testing.T) (RemoveRequest, *removeManager) {
 	t.Helper()
 	shortRootParent(t)
 	r, manager := removeFixture(t)
-	removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
+	removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
 	return r, manager
 }
 
@@ -162,7 +163,7 @@ func TestServiceAdmission(t *testing.T) {
 		{"incomplete", ServiceUnfinished}, {"retained", ServiceUnfinished}, {"busy", ServiceBusy},
 		{"late-install", ServiceUnfinished}, {"late-update", ServiceUnfinished}, {"late-id", ServiceConflict},
 		{"late-busy", ServiceBusy}, {"late-incomplete", ServiceUnfinished}, {"late-retained", ServiceUnfinished},
-		{"no-data", ServiceUnfinished}, {"cancel-start", ServiceCancelled}, {"cancel-status", ServiceCancelled},
+		{"no-data", ServiceUnfinished}, {"no-mark", ServiceUnfinished}, {"cancel-start", ServiceCancelled}, {"cancel-status", ServiceCancelled},
 	} {
 		check := func(t *testing.T, register bool) {
 			r, _ := serviceFixture(t)
@@ -220,7 +221,9 @@ func TestServiceAdmission(t *testing.T) {
 			case "incomplete", "retained":
 				changeManifest(tc.name)
 			case "no-data":
-				removeMust(t, os.Remove(filepath.Join(root, "pg")))
+				removeMust(t, os.RemoveAll(filepath.Join(root, "pg")))
+			case "no-mark":
+				removeMust(t, os.Remove(filepath.Join(root, "pg", "PG_VERSION")))
 			case "busy":
 				removeHeld(t, root, ".owner.lock")
 			case "cancel-start":

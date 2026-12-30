@@ -281,6 +281,7 @@ func interruptedInstallFixture(t *testing.T, row string) (liFixture, local.Accou
 	})
 	liMust(t, err)
 	liMust(t, os.MkdirAll(filepath.Join(f.root, "pg"), 0700))
+	liMust(t, os.WriteFile(filepath.Join(f.root, "pg", "PG_VERSION"), []byte("16\n"), 0600))
 	liMust(t, os.MkdirAll(filepath.Join(f.root, "run"), 0700))
 	liMust(t, os.WriteFile(filepath.Join(f.root, "manifest.json"), append(manifest, '\n'), 0600))
 	liMust(t, os.WriteFile(filepath.Join(f.root, ".owner.lock"), nil, 0600))

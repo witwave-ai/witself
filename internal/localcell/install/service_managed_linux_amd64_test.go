@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -1323,7 +1324,6 @@ func (s *managedService) recoverRegistration() {
 const (
 	managedRepairHint         = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
 	managedEarlierInstallHint = " If this cell was installed by an earlier build and has never been started, and the same refusal comes again after the repair, remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
-	managedPreCutMessage      = "An earlier build prepared the service of this installation, and this build cannot start it. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
 )
 
 func (s *managedService) checkNativeEntryStart() {
@@ -1505,12 +1505,12 @@ func TestManagedPreCutHosts(t *testing.T) {
 		removeMust(t, err)
 	}
 	writeSet(t, req.SetDir, set)
-	for _, name := range []string{"first_start", "first_register", "registered"} {
+	for _, name := range []string{"first_start", "first_register", "older_cli"} {
 		t.Run(name, func(t *testing.T) {
 			s, _, _ := managedInstallation(t, req, cli, "", config)
 			switch name {
 			case "first_start":
-				requireNativeForegroundRefusal(t, cli, s.root, "service_mismatch")
+				requireNativeForegroundRefusal(t, cli, s.root, "installation_invalid")
 			case "first_register":
 				got := s.local(1, "register")
 				if got.Reason != "registered_unhealthy" || !strings.HasSuffix(got.Message, managedRepairHint+managedEarlierInstallHint) {
@@ -1520,24 +1520,29 @@ func TestManagedPreCutHosts(t *testing.T) {
 				if got.Reason != "registered_unhealthy" || !strings.HasSuffix(got.Message, managedRepairHint) {
 					t.Fatal("second register did not give only the repair hint")
 				}
-			case "registered":
-				func() {
-					defer func() { s.cli = cli }()
-					s.cli = oldCLI
-					s.local(0, "register")
-				}()
-				pid := unitPID(t.Context(), s.id)
-				registration := s.registrationFiles(true)
-				for _, verb := range []string{"register", "start"} {
-					got := s.local(1, verb)
-					if got.Reason != "service_conflict" || got.Outcome != "refused" || got.Message != managedPreCutMessage ||
-						pid <= 1 || unitPID(t.Context(), s.id) != pid {
-						t.Fatal("pre-cut refusal changed the running unit or failed to give its own guidance")
+			case "older_cli":
+				home := os.Getenv("WITSELF_HOME")
+				cell, login := removeSnapshot(t, s.root), removeSnapshot(t, home)
+				for _, args := range [][]string{{"status"}, {"register"}, {"start"}, {"repair"}, {"remove", "--installation-id", s.id, "--account", "test"}} {
+					reason := "unreadable"
+					if args[0] == "repair" {
+						reason = "state_unreadable"
 					}
-					managedUnchanged(t, registration, "pre-cut "+verb+" refusal")
+					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+					raw, err := exec.CommandContext(ctx, oldCLI, append([]string{"local", args[0], "--root", s.root}, args[1:]...)...).Output()
+					cancel()
+					var failure *exec.ExitError
+					var got managedReceipt
+					if !errors.As(err, &failure) || failure.ExitCode() != 1 || json.Unmarshal(raw, &got) != nil || got.Operation != args[0] || got.Outcome != "refused" || got.Reason != reason {
+						t.Fatalf("a witself of an earlier format did not refuse %s", args[0])
+					}
+					if !maps.Equal(cell, removeSnapshot(t, s.root)) || !maps.Equal(login, removeSnapshot(t, home)) {
+						t.Fatalf("a witself of an earlier format changed the cell or the login at %s", args[0])
+					}
+					managedAbsent(t, s.unit, s.link)
 				}
 			}
-			if name != "registered" && s.local(0, "repair").Reason != "none" {
+			if s.local(0, "repair").Reason != "none" {
 				t.Fatal("repair did not leave the earlier host unchanged")
 			}
 			s.remove()

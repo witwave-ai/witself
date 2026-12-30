@@ -45,7 +45,7 @@ func TestStatus(t *testing.T) {
 			removeMust(t, err)
 			removeMust(t, json.Unmarshal(raw, &m))
 			if tc.name != "no-data" {
-				removeMust(t, os.Mkdir(filepath.Join(root, "pg"), 0700))
+				removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
 			}
 			want := StatusResult{InstallationID: removeID, AccountID: "account", State: tc.state, Endpoint: "http://127.0.0.1:16002"}
 			switch tc.name {
@@ -345,6 +345,51 @@ func TestStatusServiceHost(t *testing.T) {
 	}
 }
 
+// A removal deletes pg/PG_VERSION before any other data. A stopped cell without
+// that file is unfinished, whatever its service record says.
+func TestStatusMark(t *testing.T) {
+	for _, tc := range []struct{ name, state string }{
+		{"whole", "stopped"}, {"marked", "unfinished"}, {"faulted", "unfinished"},
+		{"running", "running"}, {"partial", "partial"}, {"interrupted", "interrupted"}, {"busy", "busy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := removeFixture(t)
+			removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
+			switch tc.name {
+			case "whole":
+				removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
+			case "faulted":
+				removeServiceRecord(t, r.Root, "systemd-user")
+				var d localcell.ServiceDescriptor
+				removeMust(t, json.Unmarshal(fixtureBytes(t, filepath.Join(r.Root, removeDescriptor)), &d))
+				d.Faulted, d.RepairRevision = true, 4
+				removeJSON(t, r.Root, removeDescriptor, d)
+			case "running":
+				start, _ := removeChildIdentity(t, os.Getpid())
+				for _, component := range []string{"server", "worker", "postgres", "postmaster"} {
+					removeProcess(t, r.Root, component, os.Getpid(), start)
+				}
+			case "partial":
+				removeProcess(t, r.Root, "server", os.Getpid(), "wrong")
+			case "interrupted":
+				removeOpenOperation(t, r.Root, "start")
+			case "busy":
+				removeHeld(t, r.Root, ".owner.lock")
+			}
+			if s, err := Status(t.Context(), r.Root); err != nil || s.State != tc.state {
+				t.Fatalf("state = %q, want %q, error %v", s.State, tc.state, err)
+			}
+		})
+	}
+	// The command cannot meet another error than absence, because it has already
+	// read the folder. So this asks the look itself, below a file in place of R.
+	file := filepath.Join(t.TempDir(), "file")
+	removeMust(t, os.WriteFile(file, nil, 0600))
+	if got := statusMark(file, "stopped"); got != "stopped" {
+		t.Fatalf("a look that fails gives %q", got)
+	}
+}
+
 // A fault comes after busy and unfinished and before every other state.
 func TestStatusFaulted(t *testing.T) {
 	const revision = 4
@@ -384,7 +429,7 @@ func TestStatusFaulted(t *testing.T) {
 				})
 			}
 			if tc.name != "no_data" {
-				removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0o700))
+				removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
 			}
 			switch tc.name {
 			case "open_start", "open_start_failures", "earlier_failures_start":

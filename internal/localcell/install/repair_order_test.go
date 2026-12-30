@@ -126,7 +126,7 @@ func repairOrder(file *ast.File) []string {
 // republication away from a cell under maintenance or one that is cut off.
 func TestRepairEntryOrder(t *testing.T) {
 	want := []string{
-		"the maintenance read", "the look at root/manifest.json", "the look at root/pg", "the republication",
+		"the maintenance read", "the look at root/manifest.json", "the look at root/pg/PG_VERSION", "the republication",
 		"the look at the service record", "the look at the context", "the fault repair",
 	}
 	if got := repairOrder(repairOrderParse(t, repairOrderFile, nil)); !slices.Equal(got, want) {
@@ -141,7 +141,7 @@ func TestRepairEntryOrder(t *testing.T) {
 		context = "outcome(ctx.Err() != nil)\n"
 		fault   = "cell.RepairFault(ctx)\n"
 		helpers = `
-func looks(root string) bool { return look(root, "manifest.json") && look(root, "pg") }
+func looks(root string) bool { return look(root, "manifest.json") && look(root, "pg/PG_VERSION") }
 func look(root, name string) bool { _, err := os.Lstat(filepath.Join(root, name)); return err == nil }
 `
 	)
@@ -154,8 +154,8 @@ func look(root, name string) bool { _, err := os.Lstat(filepath.Join(root, name)
 	for name, got := range map[string][]string{
 		"no maintenance read":       repair(looks+publish+record+context+fault, helpers),
 		"no looks":                  repair(advice+publish+record+context+fault, helpers),
-		"one look":                  repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, ` && look(root, "pg")`, "", 1)),
-		"looks swapped":             repair(advice+looks+publish+record+context+fault, strings.NewReplacer("manifest.json", "pg", "pg", "manifest.json").Replace(helpers)),
+		"one look":                  repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, ` && look(root, "pg/PG_VERSION")`, "", 1)),
+		"looks swapped":             repair(advice+looks+publish+record+context+fault, strings.NewReplacer("manifest.json", "pg/PG_VERSION", "pg/PG_VERSION", "manifest.json").Replace(helpers)),
 		"no republication":          repair(advice+looks+record+context+fault, helpers),
 		"no look at the record":     repair(advice+looks+publish+context+fault, helpers),
 		"no look at the context":    repair(advice+looks+publish+record+"outcome(false)\n"+fault, helpers),

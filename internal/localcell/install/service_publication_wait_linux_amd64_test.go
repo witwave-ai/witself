@@ -39,7 +39,7 @@ func TestServicePublicationWait(t *testing.T) {
 			removeManifest(t, root, removeID)
 			removeWrite(t, root, ".owner.lock", nil)
 			removeWrite(t, root, "run/operation.lock", nil)
-			removeMust(t, os.Mkdir(filepath.Join(root, "pg"), 0700))
+			removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
 			payload := removeStage(t, root)
 			if site == "desired" {
 				removeWrite(t, root, registrationRecord, []byte(paths.encode()))

@@ -50,7 +50,7 @@ func repairFixture(t *testing.T) string {
 	_, err = trust.Republish(t.Context(), root, removeID)
 	removeMust(t, err)
 	removeMust(t, serviceDefaults().prepare(t.Context(), root, removeID))
-	removeMust(t, os.Mkdir(filepath.Join(root, "pg"), 0o700))
+	removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
 	for _, name := range []string{"spool", "run", "journal", "logs", "tmp", "home"} {
 		removeMust(t, os.MkdirAll(filepath.Join(root, name), 0o700))
 	}

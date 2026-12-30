@@ -17,7 +17,8 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
 
-// ReasonInstallationForeign identifies an unexpected top-level entry or a mounted tree.
+// ReasonInstallationForeign identifies an unexpected top-level entry, a mounted
+// tree or an installation inside this one.
 const ReasonInstallationForeign Reason = "installation_foreign"
 
 var (
@@ -211,6 +212,10 @@ func (r *Removal) walkDirectory(parent *os.File, name string, writable bool) err
 		return r.walkError(err)
 	}
 	for _, entry := range entries {
+		// An installation inside this one is removed first, by its own command.
+		if entry.Name() == installationMarker {
+			return ReasonInstallationForeign
+		}
 		if entry.IsDir() {
 			if err := r.walkDirectory(dir, entry.Name(), writable); err != nil {
 				return err
@@ -221,9 +226,11 @@ func (r *Removal) walkDirectory(parent *os.File, name string, writable bool) err
 }
 
 // HoldRecord pins the installation until this removal deletes its record or
-// ends. Only a removal deletes the record, under this lock, or an outer one
-// where installations were nested by mistake. A replaced record never returns,
-// so the earlier path reads were of this installation but may be stale.
+// ends. Only a removal deletes the record, under this lock. The removal of an
+// outer installation refuses when it sees this record; one that is published
+// after the last walk of its folder can still go with that folder. A replaced
+// record never returns, so the earlier path reads were of this installation but
+// may be stale.
 func (r *Removal) HoldRecord(ctx context.Context) error {
 	if r.tree == nil || r.record != nil || len(r.guards) != 0 || !r.view.matches() {
 		return ReasonInstallationInvalid
@@ -355,8 +362,8 @@ func (r *Removal) removeFile(name string) error {
 }
 
 // The entry goes first and durably, so removal never leaves its own entry in
-// place below a root that it has begun to delete. A later local repair can
-// restore the entry.
+// place below a root that it has begun to delete. A local repair can restore
+// the entry until pg/PG_VERSION is gone.
 func (r *Removal) deleteEntry() error {
 	if err := r.removeFile(installationEntryName); err != nil {
 		return err
@@ -367,20 +374,30 @@ func (r *Removal) deleteEntry() error {
 	return r.view.dir.Sync()
 }
 
+// The service record goes first and then pg/PG_VERSION, each durably and before
+// any other data. The missing file is the mark of a begun removal: status calls
+// such a cell unfinished, and a local repair writes no entry.
 func (r *Removal) deleteDescriptor() error {
-	if err := r.removeFile("service/descriptor.json"); err != nil {
-		return err
+	for _, file := range []struct{ dir, name string }{{"service", "descriptor.json"}, {"pg", "PG_VERSION"}} {
+		if err := r.removeFile(file.dir + "/" + file.name); err != nil {
+			return err
+		}
+		dir, err := r.tree.Open(file.dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
+			return err
+		}
 	}
-	dir, err := r.tree.Open("service")
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
+	return nil
 }
 
+// The folders are gone durably before a later step deletes the file that
+// explains them: without the manifest a folder that came back would refuse for good.
 func (r *Removal) deleteDirectories(names []string) error {
 	for _, name := range names {
 		if _, err := r.tree.Lstat(name); errors.Is(err, os.ErrNotExist) {
@@ -395,7 +412,7 @@ func (r *Removal) deleteDirectories(names []string) error {
 			return err
 		}
 	}
-	return nil
+	return r.view.dir.Sync()
 }
 
 func (r *Removal) deleteManifest() error {

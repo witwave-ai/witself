@@ -16,6 +16,17 @@ const InstallationRecordMaxBytes = 65536
 
 var errInstallationRecord = errors.New("installation record refused")
 
+// installationRecordFormat is the one number this program writes and reads.
+// Builds before it know only 1. Their commands that open this record refuse
+// every other number before they change anything.
+//
+// Before the first public component set, raise it once more if a release reads
+// this number and removes without the mark of a begun removal or without the
+// look for an installation inside this one. After that set it is frozen: a new
+// number is read by one release before another release writes it, and nothing
+// rewrites the record of an installation.
+const installationRecordFormat = 2
+
 type installationRecord struct {
 	Format         int    `json:"format"`
 	Root           string `json:"root"`
@@ -50,7 +61,7 @@ func DecodeInstallationRecord(raw []byte, expectedRoot, expectedUID string) (str
 		}
 		switch name {
 		case "format":
-			if value != json.Number("1") {
+			if value != json.Number(strconv.Itoa(installationRecordFormat)) {
 				return "", errInstallationRecord
 			}
 			fields[name] = ""
@@ -82,7 +93,7 @@ func EncodeInstallationRecord(root, uid, id string) ([]byte, error) {
 	if !validInstallationRecordIdentity(root, uid, id) {
 		return nil, errInstallationRecord
 	}
-	raw, err := json.Marshal(installationRecord{Format: 1, Root: root, UID: uid, InstallationID: id})
+	raw, err := json.Marshal(installationRecord{Format: installationRecordFormat, Root: root, UID: uid, InstallationID: id})
 	if err != nil || len(raw) > InstallationRecordMaxBytes {
 		return nil, errInstallationRecord
 	}

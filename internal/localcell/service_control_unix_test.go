@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -276,6 +278,207 @@ func TestServiceRunExplicitForegroundLeaseAndGracefulStop(t *testing.T) {
 type foregroundFile struct {
 	mode   os.FileMode
 	digest [sha256.Size]byte
+}
+
+func serviceControlLeftover(t *testing.T, c *Cell, mode os.FileMode) {
+	t.Helper()
+	path := c.path("service", "control.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal("cannot bind leftover socket fixture")
+	}
+	listener.SetUnlinkOnClose(false)
+	if listener.Close() != nil {
+		t.Fatal("cannot close leftover socket fixture")
+	}
+	if os.Chmod(path, mode) != nil {
+		t.Fatal("cannot set leftover socket fixture mode")
+	}
+}
+
+func serviceControlLeftoverMode(t *testing.T, path string, want os.FileMode, failure string) {
+	t.Helper()
+	if info, err := os.Lstat(path); err != nil || info.Mode() != want {
+		t.Fatal(failure)
+	}
+}
+
+func TestServiceControlLeftoverSocket(t *testing.T) {
+	for _, mode := range []os.FileMode{0o755, 0o700, 0o000, 0o600} {
+		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
+			c := shortServiceTestCell(t)
+			serviceControlLeftover(t, c, mode)
+			listener, err := c.listenServiceControl(t.Context())
+			if err != nil {
+				t.Fatal("host refused its own leftover socket")
+			}
+			defer func() { _ = listener.Close() }()
+			serviceControlLeftoverMode(t, c.path("service", "control.sock"), os.ModeSocket|0o600, "new control socket did not get mode 0600")
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			client, err := c.dialServiceControl(ctx)
+			if err != nil {
+				t.Fatal("dial did not reach the replacement listener")
+			}
+			defer func() { _ = client.Close() }()
+			if listener.(*net.UnixListener).SetDeadline(time.Now().Add(10*time.Second)) != nil {
+				t.Fatal("cannot bound replacement listener accept")
+			}
+			accepted, err := listener.Accept()
+			if err != nil {
+				t.Fatal("replacement listener did not accept the dial")
+			}
+			if accepted.Close() != nil {
+				t.Fatal("cannot close the accepted replacement connection")
+			}
+		})
+	}
+}
+
+func TestServiceControlLeftoverRefused(t *testing.T) {
+	for _, name := range []string{"file", "link", "folder"} {
+		t.Run(name, func(t *testing.T) {
+			c := shortServiceTestCell(t)
+			path := c.path("service", "control.sock")
+			target := c.path("service", "target.sock")
+			var setErr error
+			switch name {
+			case "file":
+				setErr = os.WriteFile(path, []byte("other object"), 0o600)
+			case "link":
+				serviceControlLeftover(t, c, 0o600)
+				if os.Rename(path, target) != nil {
+					t.Fatal("cannot move the socket fixture beside the link")
+				}
+				setErr = os.Symlink(target, path)
+			case "folder":
+				setErr = os.Mkdir(path, 0o700)
+			}
+			before, err := os.Lstat(path)
+			if setErr != nil || err != nil {
+				t.Fatal("cannot prepare refused endpoint fixture")
+			}
+			listener, err := c.listenServiceControl(t.Context())
+			if listener != nil {
+				_ = listener.Close()
+				t.Fatal("host listened over a non-socket endpoint")
+			}
+			if err != ErrServiceControlRefused {
+				t.Fatal("non-socket endpoint did not return exact refusal")
+			}
+			serviceControlLeftoverMode(t, path, before.Mode(), "refused endpoint object or mode changed")
+			if name == "link" {
+				if link, err := os.Readlink(path); err != nil || link != target {
+					t.Fatal("refused endpoint link changed its target")
+				}
+				serviceControlLeftoverMode(t, target, os.ModeSocket|0o600, "refused endpoint changed the target socket")
+			}
+		})
+	}
+}
+
+func TestServiceControlSocketOwner(t *testing.T) {
+	c := shortServiceTestCell(t)
+	serviceControlLeftover(t, c, 0o600)
+	info, err := os.Lstat(c.path("service", "control.sock"))
+	if err != nil {
+		t.Fatal("cannot inspect the socket owner fixture")
+	}
+	if !ownServiceControlSocket(info) {
+		t.Fatal("socket predicate rejected the current owner")
+	}
+	stat := *info.Sys().(*syscall.Stat_t)
+	stat.Uid++
+	if ownServiceControlSocket(testOwnedDirectoryInfo{info, stat}) {
+		t.Fatal("socket predicate accepted another owner")
+	}
+	path := c.path("service", "other-file")
+	if os.WriteFile(path, nil, 0o600) != nil {
+		t.Fatal("cannot write the regular file owner fixture")
+	}
+	file, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal("cannot inspect the regular file owner fixture")
+	}
+	if ownServiceControlSocket(file) {
+		t.Fatal("socket predicate accepted a regular file")
+	}
+}
+
+func TestServiceControlClientsKeepMode(t *testing.T) {
+	c := shortServiceTestCell(t)
+	serviceControlLeftover(t, c, 0o755)
+	if c.validateServiceControlEndpoint(t.Context()) != ErrServiceControlRefused {
+		t.Fatal("endpoint validator accepted an incorrectly moded socket")
+	}
+	if c.validateHostExitEndpoint(t.Context(), serviceHostExitBinding{}) != ErrServiceControlRefused {
+		t.Fatal("host exit accepted an incorrectly moded socket")
+	}
+	if c.removeServiceControlEndpoint(t.Context()) != ErrServiceControlRefused {
+		t.Fatal("endpoint cleanup accepted an incorrectly moded socket")
+	}
+	if _, err := c.Control(t.Context(), "status"); !errors.Is(err, ErrServiceControlRefused) {
+		t.Fatal("control client accepted an incorrectly moded socket")
+	}
+	serviceControlLeftoverMode(t, c.path("service", "control.sock"), os.ModeSocket|0o755, "client, exit or cleanup changed the leftover socket")
+}
+
+func TestServiceRunLeftoverSocket(t *testing.T) {
+	c := shortServiceTestCell(t)
+	serviceControlLeftover(t, c, 0o755)
+	started := make(chan struct{})
+	noop := func(context.Context) error { return nil }
+	hooks := supervisorHooks{
+		start: func(context.Context) error { close(started); return nil },
+		stop:  noop, repair: noop, health: noop, reconcile: noop,
+		boot: func() (string, error) { return "synthetic-boot", nil },
+		now:  time.Now, ticks: make(chan time.Time),
+		initialBackoff: time.Second, maxBackoff: time.Minute, failureWindow: 10 * time.Minute,
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = c.Run(ctx, SupervisorPolicy{hooks: &hooks})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("leftover socket host did not exit during cleanup")
+		}
+	})
+	select {
+	case <-started:
+	case <-done:
+		if errors.Is(runErr, ErrServiceControlRefused) {
+			t.Fatal("host rejected its own 0755 leftover socket")
+		}
+		t.Fatal("leftover socket host exited before startup")
+	case <-time.After(10 * time.Second):
+		t.Fatal("leftover socket host did not start")
+	}
+	ready, stopReady := context.WithTimeout(ctx, 10*time.Second)
+	defer stopReady()
+	if serviceHealthyAfterStartup(ready, c) != nil {
+		t.Fatal("replacement socket host did not report healthy startup")
+	}
+	path := c.path("service", "control.sock")
+	serviceControlLeftoverMode(t, path, os.ModeSocket|0o600, "running replacement socket has the wrong mode")
+	cancel()
+	select {
+	case <-done:
+		if runErr != nil {
+			t.Fatal("replacement socket host failed during shutdown")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("replacement socket host did not stop")
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("replacement socket host left the socket behind")
+	}
 }
 
 // Only synthetic fixture trees are inspected. Digests and contents are never

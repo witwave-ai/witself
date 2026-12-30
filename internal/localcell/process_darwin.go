@@ -43,3 +43,7 @@ func processStartedAt(pid int) (time.Time, error) {
 	}
 	return time.Unix(info.Proc.P_starttime.Sec, int64(info.Proc.P_starttime.Usec)*1000).UTC(), nil
 }
+
+func processWorksIn(int, string) (bool, error) {
+	return false, errors.New("localcell: process working directory is unsupported on this platform")
+}

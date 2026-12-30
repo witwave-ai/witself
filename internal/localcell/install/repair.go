@@ -67,8 +67,8 @@ type RepairEntryCause string
 // RepairCauseNone is the zero value. It also stands for a root without a
 // manifest, which has no entry to speak of. RepairCauseNothing means that no
 // generation is activated, or that an activation is pending. RepairCauseIncomplete
-// means that the manifest stands without the database's directory. It says
-// nothing about RepairResult.Unfinished, which is proved under ownership.
+// means that the manifest stands without pg/PG_VERSION. It says nothing about
+// RepairResult.Unfinished, which is proved under ownership.
 const (
 	RepairCauseNone        RepairEntryCause = ""
 	RepairCauseBusy        RepairEntryCause = "busy"

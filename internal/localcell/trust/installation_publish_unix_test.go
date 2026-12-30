@@ -34,7 +34,7 @@ func newInstallationPublishFixture(t *testing.T) installationPublishFixture {
 	t.Cleanup(func() { requireInstallationPublishFixture(t, root.Close()) })
 	const id = "lc_abcdefghijklmnop"
 	marker, err := json.Marshal(map[string]any{
-		"format":          1,
+		"format":          2,
 		"root":            dir,
 		"uid":             strconv.Itoa(os.Geteuid()),
 		"installation_id": id,

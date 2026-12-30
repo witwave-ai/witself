@@ -42,6 +42,7 @@ func TestRemoveStandaloneBackend(t *testing.T) {
 		for _, owner := range []string{"dead", "live", "wrong_directory", "zero", "minus_one"} {
 			t.Run(phase+"/"+owner, func(t *testing.T) {
 				r, _ := removeFixture(t)
+				removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
 				refusal := RemoveBusy
 				if phase == "unfinished" {
 					removeOpenOperation(t, r.Root, "install")
@@ -141,5 +142,48 @@ func TestRemoveMixedBoots(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRemoveCutInstall(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want RemoveReason
+	}{{"empty", ""}, {"number", ""}, {"number_line", ""}, {"cut_path", ""}, {"no_start", ""}, {"no_start_live", RemoveBusy}, {"cut_start", ""}, {"finished", RemoveBusy}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := removeFixture(t)
+			state := "unfinished"
+			if tc.name == "finished" {
+				state = "stopped"
+				removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
+			} else {
+				removeOpenOperation(t, r.Root, "install")
+			}
+			pg, data := filepath.Join(r.Root, "pg"), ""
+			switch tc.name {
+			case "number":
+				data = strconv.Itoa(removalBystander(t))
+			case "number_line":
+				data = strconv.Itoa(removalBystander(t)) + "\n"
+			case "cut_path":
+				data = fmt.Sprintf("%d\n%s", exitedRemovalPID(t), pg[:len(pg)/2])
+			case "no_start":
+				data = fmt.Sprintf("%d\n%s\n", exitedRemovalPID(t), pg)
+			case "no_start_live":
+				data = fmt.Sprintf("%d\n%s\n", removalBystander(t), pg)
+			case "cut_start":
+				data = fmt.Sprintf("%d\n%s\n17", exitedRemovalPID(t), pg)
+			}
+			removeWrite(t, r.Root, "pg/postmaster.pid", []byte(data))
+			s, err := Status(t.Context(), r.Root)
+			if err != nil || s.State != state {
+				t.Fatalf("status = %q, %v", s.State, err)
+			}
+			if tc.want == "" {
+				removeGone(t, r, "account")
+			} else {
+				removeUnchanged(t.Context(), t, r, tc.want, "account")
+			}
+		})
 	}
 }
