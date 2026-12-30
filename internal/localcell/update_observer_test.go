@@ -48,29 +48,29 @@ func TestUpdateTxnObserverMatrix(t *testing.T) {
 	source := expectation{updateTxnAbort, updateTxnSelectedSource}
 	impossible := expectation{updateTxnHold, updateTxnUnsettledSelection}
 	pending := expectation{updateTxnHold, updateTxnPendingSwitch}
-	target := expectation{updateTxnRollForward, updateTxnClosedCommit}
+	target := expectation{updateTxnRollForward, updateTxnCommitObserved}
 	cuts := [...]struct {
 		completed updateState
 		// Unwritten, prestaged, staged by this update, activating, activated, faulted.
 		images [6]expectation
 	}{
-		{"", [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{"", [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updatePrepared, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updatePrepared, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateMaintenanceRequested, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateMaintenanceRequested, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateAcknowledged, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateAcknowledged, [6]expectation{source, source, source, impossible, impossible, impossible}},
+		{"", [6]expectation{source, source, impossible, impossible, impossible, impossible}},
+		{"", [6]expectation{source, source, impossible, impossible, impossible, impossible}},
+		{updatePrepared, [6]expectation{source, source, impossible, impossible, impossible, impossible}},
+		{updatePrepared, [6]expectation{source, source, impossible, impossible, impossible, impossible}},
+		{updateMaintenanceRequested, [6]expectation{source, source, impossible, impossible, impossible, impossible}},
+		{updateMaintenanceRequested, [6]expectation{source, source, impossible, impossible, impossible, impossible}},
+		{updateAcknowledged, [6]expectation{source, source, impossible, impossible, impossible, impossible}},
+		{updateAcknowledged, [6]expectation{source, source, impossible, impossible, impossible, impossible}},
+		{updateQuiesced, [6]expectation{source, source, impossible, impossible, impossible, impossible}},
 		{updateQuiesced, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateQuiesced, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateRecoveryVerified, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateRecoveryVerified, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateMigrating, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateMigrating, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateActivated, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateActivated, [6]expectation{source, source, source, impossible, impossible, impossible}},
-		{updateHealthVerified, [6]expectation{source, source, source, pending, target, source}},
+		{updateRecoveryVerified, [6]expectation{impossible, source, source, impossible, impossible, impossible}},
+		{updateRecoveryVerified, [6]expectation{impossible, source, source, impossible, impossible, impossible}},
+		{updateMigrating, [6]expectation{impossible, source, source, impossible, impossible, impossible}},
+		{updateMigrating, [6]expectation{impossible, source, source, impossible, impossible, impossible}},
+		{updateActivated, [6]expectation{impossible, source, source, impossible, impossible, impossible}},
+		{updateActivated, [6]expectation{impossible, source, source, impossible, impossible, impossible}},
+		{updateHealthVerified, [6]expectation{impossible, source, source, pending, target, source}},
 		{updateHealthVerified, [6]expectation{impossible, impossible, impossible, impossible, target, impossible}},
 		{updateCommitted, [6]expectation{impossible, impossible, impossible, impossible, target, impossible}},
 	}
@@ -98,9 +98,10 @@ func TestUpdateTxnObserverMatrix(t *testing.T) {
 	})
 }
 
-func updateTxnRestartObserver(input *updateTxnTestInput, boot, process string) {
+func updateTxnRestartObserver(input *updateTxnTestInput, boot, process string, pid int) {
 	input.preparation.owner.boot, input.preparation.owner.process = boot, process
 	input.exclusion.boot, input.exclusion.process = boot, process
+	input.preparation.owner.pid, input.exclusion.pid = pid, pid
 }
 
 func TestUpdateTxnObserverRestart(t *testing.T) {
@@ -115,7 +116,7 @@ func TestUpdateTxnObserverRestart(t *testing.T) {
 		} {
 			t.Run(image.name+"/"+row.name, func(t *testing.T) {
 				restarted := input
-				updateTxnRestartObserver(&restarted, row.boot, "restarted-process")
+				updateTxnRestartObserver(&restarted, row.boot, "restarted-process", input.preparation.expectedOwner.pid+1)
 				updateTxnWant(t, updateTxnEvaluate(restarted.updateTxnInput, updateTxnFresh{}), before.outcome, before.completed, before.reason)
 			})
 		}
@@ -130,7 +131,7 @@ func TestUpdateTxnObserverRestart(t *testing.T) {
 	} {
 		t.Run("continuity_changed/"+row.name, func(t *testing.T) {
 			changed := input
-			updateTxnRestartObserver(&changed, row.boot, row.process)
+			updateTxnRestartObserver(&changed, row.boot, row.process, input.preparation.expectedOwner.pid)
 			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, changed.continuity), updateTxnHold, "", updateTxnContinuousMismatch)
 		})
 	}
@@ -143,7 +144,7 @@ func TestUpdateTxnObserverRestart(t *testing.T) {
 	} {
 		t.Run("recorded_witness_changed/"+row.name, func(t *testing.T) {
 			changed := input
-			updateTxnRestartObserver(&changed, "restarted-boot", "restarted-process")
+			updateTxnRestartObserver(&changed, "restarted-boot", "restarted-process", input.preparation.expectedOwner.pid+1)
 			row.change(&changed.progress.entries[15].subject.owner)
 			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateActivated, updateTxnInvalidProgress)
 		})
@@ -197,7 +198,7 @@ func TestUpdateTxnObserverExclusion(t *testing.T) {
 		})
 	}
 	input := updateTxnObserverFixture(16, updateTxnObserverActivated)
-	updateTxnRestartObserver(&input, "restarted-boot", "restarted-process")
+	updateTxnRestartObserver(&input, "restarted-boot", "restarted-process", input.preparation.expectedOwner.pid+1)
 	for _, row := range []struct {
 		name   string
 		change func(*updateTxnExclusion)
@@ -241,6 +242,16 @@ func TestUpdateTxnObserverExclusion(t *testing.T) {
 	t.Run("matching_malformed_proof", func(t *testing.T) {
 		changed := input
 		changed.exclusionProof, changed.exclusion.proof = "invalid/proof", "invalid/proof"
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+	})
+	t.Run("matching_malformed_boot", func(t *testing.T) {
+		changed := input
+		changed.preparation.owner.boot, changed.exclusion.boot = "invalid/boot", "invalid/boot"
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+	})
+	t.Run("matching_malformed_process", func(t *testing.T) {
+		changed := input
+		changed.preparation.owner.process, changed.exclusion.process = "invalid/process", "invalid/process"
 		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 	})
 	t.Run("unsettled_without_exclusion", func(t *testing.T) {
@@ -287,7 +298,7 @@ func TestUpdateTxnObserverRows(t *testing.T) {
 	}
 	input.preparation.observed = input.preparation.expected
 	updateTxnObserve(&input, updateTxnRowActivated)
-	updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+	updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	for _, row := range []struct {
 		name   string
 		change func(*updateTxnRows)
@@ -350,10 +361,21 @@ func TestUpdateTxnObserverPrevious(t *testing.T) {
 			}
 		})
 	}
+	t.Run("preserve_unrelated_rows", func(t *testing.T) {
+		input := updateTxnObserverFixture(16, updateTxnObserverActivated)
+		input.selection.journal.rows.other = "different-journal-rows"
+		want := input.continuity.previous
+		want.rows.other = "different-journal-rows"
+		got, settlement, ok := updateTxnRebuildPrevious(input.preparation.expected.handoff, input.selection.journal)
+		if !ok || got != want || settlement != updateTxnDefinitiveCommit {
+			t.Fatal("rebuilt previous did not preserve the observed unrelated rows")
+		}
+	})
 	t.Run("advancing_a_prestaged_target", func(t *testing.T) {
 		input := updateTxnObserverFixture(16, updateTxnObserverActivated)
 		plan := &input.preparation.expected.handoff
 		plan.old.revision++
+		input.preparation.expected.stopEpoch = plan.old.revision
 		plan.old.rows.target = updateTxnRow{id: plan.target, state: updateTxnRowStaged}
 		plan.limit++
 		input.preparation.observed = input.preparation.expected
@@ -361,7 +383,7 @@ func TestUpdateTxnObserverPrevious(t *testing.T) {
 		if !ok || got != input.continuity.previous || settlement != updateTxnDefinitiveCommit {
 			t.Fatalf("rebuilt previous or settlement differs for a previously staged target (ok %t)", ok)
 		}
-		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	})
 	for _, row := range []struct {
 		name string
@@ -377,6 +399,7 @@ func TestUpdateTxnObserverPrevious(t *testing.T) {
 					old := input.preparation.expected.handoff.old.revision
 					before := updateTxnEvaluate(input.updateTxnInput, input.continuity)
 					input.preparation.expected.handoff.old.revision = row.base
+					input.preparation.expected.stopEpoch = row.base
 					input.preparation.expected.handoff.limit = row.base + 3
 					input.preparation.observed = input.preparation.expected
 					input.selection.journal.revision = row.base + (input.selection.journal.revision - old)

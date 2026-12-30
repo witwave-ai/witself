@@ -354,10 +354,12 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					}
 					var referenced bool
 					switch id.Name {
-					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation":
+					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "RevalidatePair":
 						referenced = true
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
+					case "RevalidateInstallation":
+						referenced = path != record || owner != "HoldInstallation"
 					case "UpdateHold":
 						referenced = path != pair && id != retainedHoldType && id != borrowed
 					case "InstallationHold":
@@ -409,6 +411,12 @@ func TestUpdateHoldReleaseSourceOrder(t *testing.T) {
 	defer h.mu.Unlock()
 	err := h.lock.Close()
 	h.lock = nil
+	for i := len(h.directories) - 1; i >= 0; i-- {
+		if directory := h.directories[i]; directory != nil {
+			err = errors.Join(err, directory.Close())
+			h.directories[i] = nil
+		}
+	}
 	return err
 `)
 	wantRelease := admissionStatements(`
@@ -420,7 +428,7 @@ func TestUpdateHoldReleaseSourceOrder(t *testing.T) {
 		ended := referencesEnding(map[string]string{pair: sources[pair], "lock.go": sources["lock.go"]}, ending)
 		closeHold := serviceAdmissionFunction(t, pair, ended[pair], "Close")
 		if !slices.EqualFunc(closeHold.Body.List, wantClose, func(statement ast.Stmt, want string) bool { return admissionNodeText(statement) == want }) {
-			t.Fatal("UpdateHold.Close must delegate release to operationLock.Close before clearing the hold")
+			t.Fatal("UpdateHold.Close must release the operation lock before closing the pinned directories")
 		}
 		closePair := serviceAdmissionFunction(t, "lock.go", ended["lock.go"], "Close")
 		if !slices.ContainsFunc(closePair.Body.List, func(statement ast.Stmt) bool { return admissionNodeText(statement) == wantRelease }) {

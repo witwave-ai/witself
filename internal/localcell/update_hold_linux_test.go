@@ -3,6 +3,7 @@ package localcell
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -114,6 +116,7 @@ func TestUpdateHoldMissingDoesNotWrite(t *testing.T) {
 		{"purged_owner_only", []string{".", updateHoldOwnerFile}},
 		{"installation_without_run", []string{".", updateHoldMarker, updateHoldOwnerFile}},
 		{"installation_without_operation", []string{".", "run", updateHoldMarker, updateHoldOwnerFile}},
+		{"owner_missing_operation_intact", []string{".", "run", updateHoldRunFile}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			cell := updateHoldCell(t, row.tree...)
@@ -127,6 +130,43 @@ func TestUpdateHoldMissingDoesNotWrite(t *testing.T) {
 			}
 			updateHoldUnchanged(t, cell, before)
 		})
+	}
+}
+
+func TestUpdateHoldDanglingParentIsInvalid(t *testing.T) {
+	cell := updateHoldPairFixture(t)
+	parent := filepath.Dir(cell.cfg.Root)
+	parked := parent + ".parked"
+	updateHoldCheck(t, os.Rename(parent, parked))
+	t.Cleanup(func() {
+		updateHoldCheck(t, os.Remove(parent))
+		updateHoldCheck(t, os.Rename(parked, parent))
+	})
+	updateHoldCheck(t, os.Symlink(parked+".missing", parent))
+	hold, err := cell.HoldUpdate(t.Context())
+	if hold != nil {
+		updateHoldCheck(t, hold.Close())
+	}
+	if hold != nil || err != errLocalParentUnavailable {
+		t.Fatalf("dangling parent returned hold=%t error=%v, want an unavailable parent", hold != nil, err)
+	}
+}
+
+func TestUpdateHoldDanglingRunOnOpenIsInvalid(t *testing.T) {
+	cell := updateHoldPairFixture(t)
+	lease := checkpointLease(t, cell, updateHoldRunFile)
+	run := cell.path("run")
+	pause := &updateHoldPauseContext{Context: t.Context(), onPause: func() {
+		updateHoldCheck(t, os.Rename(run, run+".parked"))
+		updateHoldCheck(t, os.Symlink(run+".missing", run))
+		updateHoldCheck(t, lease.Close())
+	}}
+	hold, err := cell.HoldUpdate(pause)
+	if hold != nil {
+		updateHoldCheck(t, hold.Close())
+	}
+	if hold != nil || err != errLocalDirectoryPrivate {
+		t.Fatalf("dangling run parent returned hold=%t error=%v, want an invalid directory", hold != nil, err)
 	}
 }
 
@@ -201,6 +241,12 @@ func TestUpdateHoldValidatesLayoutAtBothBoundaries(t *testing.T) {
 			if hold != nil || !errors.Is(err, errLocalDirectoryPrivate) {
 				t.Fatalf("unsafe layout at %s returned hold=%t error=%v", row.name, hold != nil, err)
 			}
+			if row.walk == 2 {
+				updateHoldCheck(t, os.Chmod(cell.path("logs"), 0o700))
+				peer := newUpdateHoldChild(t, cell, "update")
+				peer.expect(t, "held")
+				peer.finish(t, false)
+			}
 		})
 	}
 }
@@ -251,7 +297,7 @@ func TestUpdateHoldRevalidateReplacedIdentity(t *testing.T) {
 			hold, err := cell.HoldUpdate(t.Context())
 			updateHoldCheck(t, err)
 			t.Cleanup(func() { updateHoldCheck(t, hold.Close()) })
-			updateHoldCheck(t, hold.Revalidate(t.Context()))
+			updateHoldCheck(t, hold.RevalidatePair(t.Context(), cell.cfg.Root))
 
 			path := cell.path(row.path)
 			parked := path + ".parked"
@@ -266,7 +312,7 @@ func TestUpdateHoldRevalidateReplacedIdentity(t *testing.T) {
 					updateHoldCheck(t, os.Rename(filepath.Join(parked, child), filepath.Join(path, child)))
 				}
 			}
-			if err := hold.Revalidate(t.Context()); err == nil {
+			if err := hold.RevalidatePair(t.Context(), cell.cfg.Root); err == nil {
 				t.Fatal("Revalidate accepted the replacement inode")
 			}
 			for _, child := range row.children {
@@ -274,10 +320,43 @@ func TestUpdateHoldRevalidateReplacedIdentity(t *testing.T) {
 			}
 			updateHoldCheck(t, os.Remove(path))
 			updateHoldCheck(t, os.Rename(parked, path))
-			if err := hold.Revalidate(t.Context()); err == nil {
+			if err := hold.RevalidatePair(t.Context(), cell.cfg.Root); err == nil {
 				t.Error("Revalidate recovered after the original inode returned")
 			}
 		})
+	}
+}
+
+func TestUpdateHoldPinsDeletedRun(t *testing.T) {
+	cell := updateHoldPairFixture(t)
+	hold, err := cell.HoldUpdate(t.Context())
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { _ = hold.Close() })
+	root, run := hold.directories[0], hold.directories[1]
+	rootInfo, err := root.Stat()
+	updateHoldCheck(t, err)
+	currentRoot, err := os.Lstat(cell.cfg.Root)
+	updateHoldCheck(t, err)
+	if !os.SameFile(rootInfo, currentRoot) {
+		t.Fatal("root descriptor did not retain the admitted root")
+	}
+	parked := cell.path("operation.parked")
+	updateHoldCheck(t, os.Rename(cell.path(updateHoldRunFile), parked))
+	updateHoldCheck(t, os.Remove(cell.path("run")))
+	updateHoldCheck(t, os.Mkdir(cell.path("run"), 0o700))
+	updateHoldCheck(t, os.Rename(parked, cell.path(updateHoldRunFile)))
+	unlinked, err := run.Stat()
+	if err != nil || unlinked.Sys().(*syscall.Stat_t).Nlink != 0 {
+		t.Fatalf("hold did not pin the unlinked run directory: %v", err)
+	}
+	if err := hold.RevalidatePair(t.Context(), cell.cfg.Root); err != errUpdateHoldChanged {
+		t.Fatalf("run recreated with its original lock returned %v, want an identity refusal", err)
+	}
+	updateHoldCheck(t, hold.Close())
+	for _, directory := range []*os.File{root, run} {
+		if _, err := directory.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("directory still open after the hold closed: %v", err)
+		}
 	}
 }
 
@@ -288,7 +367,7 @@ func TestUpdateHoldCloseReleasesPair(t *testing.T) {
 	t.Cleanup(func() { _ = hold.Close() })
 	updateHoldCheck(t, hold.Close())
 	updateHoldCheck(t, hold.Close())
-	if err := hold.Revalidate(t.Context()); err == nil {
+	if err := hold.RevalidatePair(t.Context(), cell.cfg.Root); err == nil {
 		t.Fatal("Revalidate accepted a closed hold")
 	}
 	other := newUpdateHoldChild(t, cell, "update")
@@ -304,10 +383,10 @@ func TestUpdateHoldRevalidationCancellationIsSticky(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := hold.Revalidate(ctx); !errors.Is(err, context.Canceled) {
+	if err := hold.RevalidatePair(ctx, cell.cfg.Root); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Revalidate with a canceled context returned %v", err)
 	}
-	if err := hold.Revalidate(t.Context()); err == nil {
+	if err := hold.RevalidatePair(t.Context(), cell.cfg.Root); err == nil {
 		t.Fatal("Revalidate recovered after the canceled check")
 	}
 }
@@ -343,6 +422,24 @@ func TestUpdateHoldDoesNotRepairPairLostDuringAcquisition(t *testing.T) {
 			owner.finish(t, false)
 			probe.finish(t, false)
 		})
+	}
+}
+
+func TestUpdateHoldRejectsOperationReplacementBeforeOpen(t *testing.T) {
+	cell := updateHoldPairFixture(t)
+	lease := checkpointLease(t, cell, updateHoldOwnerFile)
+	operation := cell.path(updateHoldRunFile)
+	pause := &updateHoldPauseContext{Context: t.Context(), onPause: func() {
+		updateHoldCheck(t, os.Rename(operation, operation+".parked"))
+		updateHoldCheck(t, os.WriteFile(operation, []byte("replacement"), 0o600))
+		updateHoldCheck(t, lease.Close())
+	}}
+	hold, err := cell.HoldUpdate(pause)
+	if hold != nil {
+		updateHoldCheck(t, hold.Close())
+	}
+	if hold != nil || err != errUpdateHoldChanged {
+		t.Fatalf("operation lock changed before open: hold=%t error=%v, want an identity refusal", hold != nil, err)
 	}
 }
 
@@ -455,12 +552,84 @@ func TestUpdateHoldInstallationThenPairWithStartingHost(t *testing.T) {
 	t.Cleanup(func() { updateHoldCheck(t, pair.Close()) })
 	host.proceed(t)
 	host.expect(t, "waiting")
-	updateHoldCheck(t, record.Revalidate(t.Context()))
-	updateHoldCheck(t, pair.Revalidate(t.Context()))
+	updateHoldCheck(t, record.RevalidateInstallation(t.Context(), cell.cfg.Root))
+	updateHoldCheck(t, pair.RevalidatePair(t.Context(), cell.cfg.Root))
 	updateHoldCheck(t, pair.Close())
 	host.expect(t, "held")
-	updateHoldCheck(t, record.Revalidate(t.Context()))
+	updateHoldCheck(t, record.RevalidateInstallation(t.Context(), cell.cfg.Root))
 	host.finish(t, false)
+}
+
+func TestUpdateHoldChecksCallerRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("installation records require a nonroot running user")
+	}
+	first, second := updateHoldPairFixture(t), updateHoldPairFixture(t)
+	for i, cell := range []*Cell{first, second} {
+		marker, err := lockfile.EncodeInstallationRecord(cell.cfg.Root, strconv.Itoa(os.Geteuid()), "installation-"+strconv.Itoa(i))
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, os.WriteFile(cell.path(updateHoldMarker), marker, 0o600))
+	}
+	installation, err := trust.HoldInstallation(t.Context(), first.cfg.Root)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, installation.Close()) })
+	pair, err := second.HoldUpdate(t.Context())
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, pair.Close()) })
+	for _, row := range []struct {
+		name, own, foreign string
+		check              func(context.Context, string) error
+		want               error
+	}{
+		{"installation", first.cfg.Root, second.cfg.Root, installation.RevalidateInstallation, trust.ReasonInstallationInvalid},
+		{"operation_pair", second.cfg.Root, first.cfg.Root, pair.RevalidatePair, errUpdateHoldChanged},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			updateHoldCheck(t, row.check(t.Context(), row.own))
+			if err := row.check(t.Context(), row.foreign); err != row.want {
+				t.Fatalf("hold accepted another installation's root: got %v, want %v", err, row.want)
+			}
+			if err := row.check(t.Context(), row.own); err != row.want {
+				t.Fatalf("hold recovered after the root mismatch: got %v, want %v", err, row.want)
+			}
+		})
+	}
+}
+
+func TestUpdateHoldsRejectServiceHostLockAssignments(t *testing.T) {
+	dir := t.TempDir()
+	packageDir, err := os.Getwd()
+	updateHoldCheck(t, err)
+	negative := filepath.Join(dir, "wrong_lock.go")
+	updateHoldCheck(t, os.WriteFile(negative, []byte(`package localcell
+
+import "github.com/witwave-ai/witself/internal/localcell/trust"
+
+var _ ServiceHostLock = (*UpdateHold)(nil)
+var _ ServiceHostLock = (*trust.InstallationHold)(nil)
+`), 0o600))
+	overlayBytes, err := json.Marshal(struct{ Replace map[string]string }{
+		Replace: map[string]string{filepath.Join(packageDir, "role_assignment_test.go"): negative},
+	})
+	updateHoldCheck(t, err)
+	overlay := filepath.Join(dir, "overlay.json")
+	updateHoldCheck(t, os.WriteFile(overlay, overlayBytes, 0o600))
+	command := exec.CommandContext(t.Context(), "go", "test", "-overlay", overlay, "-run", "^$", ".")
+	command.Env = append(command.Environ(), "WITSELF_HOME="+t.TempDir(), "DSH_HOME="+t.TempDir())
+	output, err := command.CombinedOutput()
+	if err == nil {
+		t.Fatal("compiler accepted both holds as host locks")
+	}
+	for _, candidate := range []string{"*UpdateHold", "*trust.InstallationHold"} {
+		t.Run(candidate, func(t *testing.T) {
+			for line := range strings.Lines(string(output)) {
+				if strings.Contains(line, "cannot use ("+candidate+")(nil)") && strings.Contains(line, "missing method Revalidate") {
+					return
+				}
+			}
+			t.Fatalf("compiler did not reject %s as a host lock: %v", candidate, err)
+		})
+	}
 }
 
 type updateHoldPauseContext struct {

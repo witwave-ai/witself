@@ -56,12 +56,13 @@ func updateTxnObserve(input *updateTxnTestInput, state updateTxnRowState) {
 
 func TestUpdateTxnSelector(t *testing.T) {
 	provisional := updateTxnFixture(14)
-	updateTxnWant(t, updateTxnEvaluateContinuous(provisional), updateTxnAbort, updateActivated, updateTxnSelectedSource)
+	updateTxnWant(t, updateTxnEvaluateContinuous(provisional), updateTxnHold, updateActivated, updateTxnUnsettledSelection)
 	updateTxnObserve(&provisional, updateTxnRowStaged)
 	updateTxnWant(t, updateTxnEvaluateContinuous(provisional), updateTxnAbort, updateActivated, updateTxnSelectedSource)
 	t.Run("already staged at preparation", func(t *testing.T) {
 		input := provisional
 		input.preparation.expected.handoff.old = input.selection.journal
+		input.preparation.expected.stopEpoch = input.selection.journal.revision
 		input.preparation.expected.handoff.limit = 24
 		input.preparation.observed = input.preparation.expected
 		input.continuity.previous = updateTxnProjection{}
@@ -163,7 +164,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 
 	committed := updateTxnFixture(16)
 	updateTxnObserve(&committed, updateTxnRowActivated)
-	updateTxnWant(t, updateTxnEvaluateContinuous(committed), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+	updateTxnWant(t, updateTxnEvaluateContinuous(committed), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	committedWithoutExclusion := committed
 	committedWithoutExclusion.exclusion = updateTxnExclusion{}
 	updateTxnWant(t, updateTxnEvaluateContinuous(committedWithoutExclusion), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
@@ -173,7 +174,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 			outcome updateTxnOutcome
 			reason  updateTxnReason
 		}{
-			{committed, updateTxnRollForward, updateTxnClosedCommit},
+			{committed, updateTxnRollForward, updateTxnCommitObserved},
 			{discarded, updateTxnAbort, updateTxnSelectedSource},
 			{pending, updateTxnHold, updateTxnPendingSwitch},
 		}
@@ -214,7 +215,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 		outcome updateTxnOutcome
 		reason  updateTxnReason
 	}{
-		{"role_closed", updateTxnRowActivated, updateTxnRollForward, updateTxnClosedCommit},
+		{"role_commit", updateTxnRowActivated, updateTxnRollForward, updateTxnCommitObserved},
 		{"role_discard", updateTxnRowFaulted, updateTxnAbort, updateTxnSelectedSource},
 		{"role_pending", updateTxnRowActivating, updateTxnHold, updateTxnPendingSwitch},
 	} {
@@ -290,6 +291,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			input := pending
 			row.change(&input.preparation.expected.handoff)
+			input.preparation.expected.stopEpoch = input.preparation.expected.handoff.old.revision
 			input.preparation.observed = input.preparation.expected
 			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, "", updateTxnInvalidPreparation)
 		})
@@ -297,12 +299,13 @@ func TestUpdateTxnSelector(t *testing.T) {
 	t.Run("last representable revision", func(t *testing.T) {
 		input := committed
 		input.preparation.expected.handoff.old.revision = math.MaxUint64 - 3
+		input.preparation.expected.stopEpoch = math.MaxUint64 - 3
 		input.preparation.expected.handoff.limit = math.MaxUint64
 		input.preparation.observed = input.preparation.expected
 		input.continuity.previous.revision = math.MaxUint64 - 1
 		input.selection.journal.revision = math.MaxUint64
 		input.exclusion.journalRevision = math.MaxUint64
-		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	})
 }
 
@@ -322,10 +325,10 @@ func updateTxnPublicationFixture(kind updateTxnPublicationKind) (updateTxnPublic
 	}
 	old := updateTxnPublicationObservation{
 		cut: cut, effect: updateTxnNoEffect, view: updateTxnViewOld,
-		reopened: cut.previous, proof: updateTxnPublicationProof{reopened: true},
+		reopened: cut.previous, proof: updateTxnPublicationProof{reopened: true}, authorCheck: updateTxnViewOld,
 	}
 	landed := updateTxnPublicationObservation{
-		cut: cut, effect: updateTxnFullEffect, view: updateTxnViewNew, reopened: cut.next,
+		cut: cut, effect: updateTxnFullEffect, view: updateTxnViewNew, reopened: cut.next, authorCheck: updateTxnViewNew,
 		proof: updateTxnPublicationProof{
 			fullWrite: true, fileSync: true, closed: true, replaced: true, parentOpened: true, parentSync: true, reopened: true,
 		},
@@ -335,7 +338,7 @@ func updateTxnPublicationFixture(kind updateTxnPublicationKind) (updateTxnPublic
 
 func updateTxnWantPublication(t *testing.T, got updateTxnPublicationResult, class updateTxnPublicationClass, failure updateTxnFailure) {
 	t.Helper()
-	if got != (updateTxnPublicationResult{class: class, primary: failure}) {
+	if got.class != class || got.primary != failure {
 		t.Fatalf("publication (class %d, primary %d), want (%d, %d)", got.class, got.primary, class, failure)
 	}
 }
@@ -343,11 +346,8 @@ func updateTxnWantPublication(t *testing.T, got updateTxnPublicationResult, clas
 func TestUpdateTxnPublication(t *testing.T) {
 	control, _, visible := updateTxnPublicationFixture(updateTxnAppendEvidence)
 	visible.proof.parentSync = false
-	if got := updateTxnClassifyPublication(control, updateTxnPublicationAuthor, visible, updateTxnParentSyncFailed); got != (updateTxnPublicationResult{
-		class: updateTxnInconclusive, primary: updateTxnParentSyncFailed,
-	}) {
-		t.Fatal("visible-only publication without parent sync must remain uncertain and retain its failure")
-	}
+	updateTxnWantPublication(t, updateTxnClassifyPublication(control, updateTxnPublicationAuthor, visible, updateTxnParentSyncFailed),
+		updateTxnInconclusive, updateTxnParentSyncFailed)
 
 	for _, row := range []struct {
 		name string
@@ -411,10 +411,6 @@ func TestUpdateTxnPublication(t *testing.T) {
 			unopened.proof.parentOpened = false
 			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, unopened, updateTxnParentOpenFailed),
 				updateTxnInconclusive, updateTxnParentOpenFailed)
-			for range 2 {
-				updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, updateTxnCloseFailed),
-					updateTxnDefinitelyNew, updateTxnCloseFailed)
-			}
 			equalInvalid := landed
 			equalInvalid.cut.key.generation = 0
 			updateTxnWantPublication(t, updateTxnClassifyPublication(equalInvalid.cut, updateTxnPublicationAuthor, equalInvalid, updateTxnSyncFailed),
@@ -429,7 +425,7 @@ func TestUpdateTxnPublication(t *testing.T) {
 	})
 	t.Run("health_completion_revision", func(t *testing.T) {
 		cut, old, landed := updateTxnPublicationFixture(updateTxnPublishCommitEvidence)
-		primary := updateTxnCloseFailed
+		primary := updateTxnAcknowledgementLost
 		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, primary), updateTxnDefinitelyNew, primary)
 		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, old, primary), updateTxnDefinitelyOld, primary)
 
@@ -478,7 +474,7 @@ func TestUpdateTxnPublication(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			cut, old, landed := updateTxnPublicationFixture(updateTxnPublishCommitEvidence)
-			primary := updateTxnCloseFailed
+			primary := updateTxnAcknowledgementLost
 			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, old, primary), updateTxnDefinitelyOld, primary)
 			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, primary), updateTxnDefinitelyNew, primary)
 
@@ -509,6 +505,44 @@ func TestUpdateTxnPublication(t *testing.T) {
 
 func TestUpdateTxnPublicationOrigin(t *testing.T) {
 	cut, old, landed := updateTxnPublicationFixture(updateTxnAppendEvidence)
+	t.Run("author_write_and_reopen_failed", func(t *testing.T) {
+		attempt := old
+		attempt.view, attempt.reopened, attempt.proof.reopened = 0, updateTxnLink{}, false
+		attempt.authorCheck = updateTxnViewReopenFailed
+		want := updateTxnPublicationResult{
+			class: updateTxnInconclusive, primary: updateTxnWriteFailed, authorCheck: updateTxnViewReopenFailed,
+		}
+		if got := updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, attempt, updateTxnWriteFailed); got != want {
+			t.Fatal("classification did not retain both the write failure and the failed original check")
+		}
+		reread := old
+		reread.authorCheck = attempt.authorCheck
+		if got := updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, reread, updateTxnWriteFailed); got != want {
+			t.Fatal("the author's later read settled the failed original check")
+		}
+		reread.effect = 0
+		reread.proof = updateTxnPublicationProof{fileSync: true, parentOpened: true, parentSync: true, reopened: true}
+		want.class = updateTxnDefinitelyOld
+		if got := updateTxnClassifyPublication(cut, updateTxnPublicationLaterHolder, reread, updateTxnWriteFailed); got != want {
+			t.Fatal("the independent synchronized holder failed to settle while retaining both original failures")
+		}
+	})
+	t.Run("author_close_failed_before_new_read", func(t *testing.T) {
+		want := updateTxnPublicationResult{
+			class: updateTxnInconclusive, primary: updateTxnCloseFailed, authorCheck: updateTxnViewNew,
+		}
+		if got := updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, updateTxnCloseFailed); got != want {
+			t.Fatal("a visible new record overrode the author's failed close")
+		}
+	})
+	t.Run("lost_acknowledgement_preserves_new", func(t *testing.T) {
+		want := updateTxnPublicationResult{
+			class: updateTxnDefinitelyNew, primary: updateTxnAcknowledgementLost, authorCheck: updateTxnViewNew,
+		}
+		if got := updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, updateTxnAcknowledgementLost); got != want {
+			t.Fatal("lost acknowledgement overrode a complete publication")
+		}
+	})
 	for _, row := range []struct {
 		name     string
 		observed updateTxnPublicationObservation
@@ -520,6 +554,7 @@ func TestUpdateTxnPublicationOrigin(t *testing.T) {
 		t.Run(row.name+"_later_holder", func(t *testing.T) {
 			read := row.observed
 			read.effect = 0
+			read.authorCheck = updateTxnViewReopenFailed
 			read.proof = updateTxnPublicationProof{fileSync: true, parentOpened: true, parentSync: true, reopened: true}
 			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationLaterHolder, read, updateTxnReopenFailed),
 				row.want, updateTxnReopenFailed)

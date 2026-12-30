@@ -744,8 +744,8 @@ update_hold_linux.go
 	import context errors os sync syscall
 	(*Cell).HoldUpdate (*Cell).holdUpdate
 	(*Cell).HoldUpdateForStart (*Cell).holdUpdate
-	(*Cell).holdUpdate (*UpdateHold).check acquireLock
-	(*UpdateHold).Revalidate (*UpdateHold).check
+	(*Cell).holdUpdate (*UpdateHold).check acquireLock os.OpenFile
+	(*UpdateHold).RevalidatePair (*UpdateHold).check
 update_log.go
 	import bytes context crypto/sha256 errors io os strings
 	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).writeUpdateJournalEnd (*UpdateHold).check x3 (*os.File).Truncate (*os.File).Write openRegularWriter syncDirectory

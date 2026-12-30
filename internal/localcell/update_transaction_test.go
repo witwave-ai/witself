@@ -28,7 +28,7 @@ func updateTxnFixture(count int) updateTxnTestInput {
 		target: updateComponentSetIdentity{ManifestDigest: strings.Repeat("b", 64), Channel: "stable", Sequence: 14, Tag: "after"},
 		layout: 1, pg: 16, schemaFrom: 70, schemaTo: 71,
 		channel: "linux_package", channelAction: "managed", service: updateTxnServiceEnabled,
-		stopEpoch: 10, sourceLineage: "source-lineage", sourceData: "source-data", stagedData: "staged-data",
+		stopEpoch: 20, sourceLineage: "source-lineage", sourceData: "source-data", stagedData: "staged-data",
 		spaceReservation: "space", custody: "custody", migration: "migration", reservedBytes: 4096,
 	}
 	intent.handoff = updateTxnHandoffPlan{
@@ -43,7 +43,7 @@ func updateTxnFixture(count int) updateTxnTestInput {
 		limit:  23,
 	}
 	owner := updateTxnOwner{
-		identity: "owner", host: "host", boot: "boot", process: "process",
+		identity: "owner", host: "host", boot: "boot", process: "process", pid: 41,
 		directory: "directory", configuration: "configuration",
 		fence: maintenanceFence{OperationID: intent.key.operation, Generation: intent.key.generation, Since: time.Unix(30, 0).UTC()},
 	}
@@ -66,19 +66,20 @@ func updateTxnFixture(count int) updateTxnTestInput {
 		}
 		progress.entries[index], progress.head = event, event.link
 	}
+	retained := updateTxnRetention{highWaterScope: "retained-counter", sourceLineage: "source-lineage", sourceData: "source-data", highWater: 7}
 	return updateTxnTestInput{
 		updateTxnInput: updateTxnInput{
 			presence: updateTxnPresent,
 			preparation: updateTxnPreparation{
 				expected: intent, observed: intent, expectedOwner: owner, owner: owner,
-				retained: updateTxnRetention{highWaterScope: "retained-counter", sourceLineage: "source-lineage", sourceData: "source-data", highWater: 7},
+				retained: retained, currentRetained: retained,
 			},
 			progress:  progress,
 			cache:     updateTxnCache{presence: updateTxnAbsent},
 			selection: updateTxnSelection{journal: intent.handoff.old},
 			exclusion: updateTxnExclusion{
 				status: updateTxnPresent, subject: subject, head: progress.head, journalRevision: 20, proof: "observed-exclusion",
-				boot: owner.boot, process: owner.process,
+				boot: owner.boot, process: owner.process, pid: owner.pid,
 			},
 			exclusionProof: "observed-exclusion",
 		},
@@ -163,7 +164,7 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		{"counter replacement alias", func(v *updateTxnIntent) { v.stagedData = v.highWaterScope }},
 		{"reservation absent", func(v *updateTxnIntent) { v.spaceReservation = "" }},
 		{"reservation empty", func(v *updateTxnIntent) { v.reservedBytes = 0 }},
-		{"stop epoch zero", func(v *updateTxnIntent) { v.stopEpoch = 0 }},
+		{"stop epoch differs from preparation revision", func(v *updateTxnIntent) { v.stopEpoch-- }},
 		{"generation reused", func(v *updateTxnIntent) { v.priorHighWater = v.key.generation }},
 		{"generation skipped", func(v *updateTxnIntent) { v.priorHighWater-- }},
 		{"generation bound", func(v *updateTxnIntent) { v.priorHighWater = math.MaxInt }},
@@ -189,6 +190,7 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		{"owner host", func(v *updateTxnOwner) { v.host = "other-host" }, updateTxnStableMemberMismatch},
 		{"stale boot", func(v *updateTxnOwner) { v.boot = "other-boot" }, updateTxnContinuousMismatch},
 		{"process incarnation", func(v *updateTxnOwner) { v.process = "other-process" }, updateTxnContinuousMismatch},
+		{"same birth different PID", func(v *updateTxnOwner) { v.pid++ }, updateTxnContinuousMismatch},
 		{"directory", func(v *updateTxnOwner) { v.directory = "other-directory" }, updateTxnStableMemberMismatch},
 		{"configuration", func(v *updateTxnOwner) { v.configuration = "other-configuration" }, updateTxnStableMemberMismatch},
 		{"fence operation", func(v *updateTxnOwner) { v.fence.OperationID = "other-operation" }, updateTxnInvalidPreparation},
@@ -206,6 +208,12 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		changed := input
 		changed.preparation.expectedOwner.boot = ""
 		changed.preparation.owner.boot = ""
+		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+	})
+	t.Run("prepared PID absent", func(t *testing.T) {
+		changed := input
+		changed.preparation.expectedOwner.pid = 0
+		changed.preparation.owner.pid = 0
 		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("retained high water advanced", func(t *testing.T) {
@@ -226,9 +234,53 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		changed.preparation.expectedOwner.fence.Generation = math.MaxInt
 		changed.preparation.owner = changed.preparation.expectedOwner
 		changed.preparation.retained.highWater = math.MaxInt
+		changed.preparation.currentRetained = changed.preparation.retained
 		changed.exclusion.subject.key.generation = math.MaxInt
 		changed.exclusion.subject.owner = changed.preparation.owner
 		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnAbort, "", updateTxnSelectedSource)
+	})
+}
+
+func TestUpdateTxnRetainedReference(t *testing.T) {
+	input := updateTxnFixture(18)
+	updateTxnObserve(&input, updateTxnRowActivated)
+	successor := input.preparation.retained
+	successor.sourceData = input.preparation.expected.stagedData
+	t.Run("current reference advanced", func(t *testing.T) {
+		changed := input
+		changed.preparation.currentRetained = successor
+		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnRollForward, updateCommitted, updateTxnCommitObserved)
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateCommitted, updateTxnCommitObserved)
+	})
+	t.Run("preparation reference overwritten", func(t *testing.T) {
+		changed := input
+		changed.preparation.retained = successor
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, "", updateTxnInvalidPreparation)
+	})
+}
+
+func TestUpdateTxnPIDBinding(t *testing.T) {
+	input := updateTxnFixture(2)
+	t.Run("progress subject PID", func(t *testing.T) {
+		changed := input
+		changed.progress.entries[0].subject.owner.pid++
+		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidProgress)
+	})
+	t.Run("exclusion evaluator PID", func(t *testing.T) {
+		changed := input
+		changed.exclusion.pid++
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updatePrepared, updateTxnMissingExclusion)
+	})
+	t.Run("matching absent evaluator PID", func(t *testing.T) {
+		changed := input
+		changed.preparation.owner.pid, changed.exclusion.pid = 0, 0
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updatePrepared, updateTxnMissingExclusion)
+	})
+	t.Run("fresh evaluator PID changed", func(t *testing.T) {
+		changed := input
+		changed.preparation.owner.pid++
+		changed.exclusion.pid = changed.preparation.owner.pid
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
 	})
 }
 
@@ -265,7 +317,7 @@ func TestUpdateTxnJournal(t *testing.T) {
 	updateTxnWant(t, updateTxnEvaluate(updateTxnInput{}, updateTxnFresh{}), updateTxnHold, "", updateTxnUnverified)
 	closed := updateTxnFixture(18)
 	updateTxnObserve(&closed, updateTxnRowActivated)
-	updateTxnWant(t, updateTxnEvaluateContinuous(closed), updateTxnRollForward, updateCommitted, updateTxnClosedCommit)
+	updateTxnWant(t, updateTxnEvaluateContinuous(closed), updateTxnRollForward, updateCommitted, updateTxnCommitObserved)
 	closed.exclusion = updateTxnExclusion{}
 	updateTxnWant(t, updateTxnEvaluateContinuous(closed), updateTxnHold, updateCommitted, updateTxnMissingExclusion)
 
@@ -278,10 +330,13 @@ func TestUpdateTxnJournal(t *testing.T) {
 	for count, boundary := range bounds {
 		t.Run(fmt.Sprintf("prefix-%02d", count), func(t *testing.T) {
 			input := updateTxnFixture(count)
-			if count >= 17 {
+			switch {
+			case count >= 17:
 				updateTxnObserve(&input, updateTxnRowActivated)
-				updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, boundary, updateTxnClosedCommit)
-			} else {
+				updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, boundary, updateTxnCommitObserved)
+			case count >= 10:
+				updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, boundary, updateTxnUnsettledSelection)
+			default:
 				updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, boundary, updateTxnSelectedSource)
 			}
 			input.exclusion.status = updateTxnUnknown

@@ -183,18 +183,23 @@ func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, obser
 }
 
 func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection, previous updateTxnProjection, settlement updateTxnSettlement) updateTxnSelectionResult {
+	const stageBoundary = 9
+	const healthBoundary = updateTxnEventLimit - 2
+	count := progress.head.revision
 	plan := intent.handoff
+	prestaged := plan.old.rows.target != (updateTxnRow{})
 	staged := plan.old
-	if staged.rows.target == (updateTxnRow{}) {
+	if !prestaged {
 		staged.revision++
 		staged.rows.target = updateTxnRow{id: plan.target, state: updateTxnRowStaged}
 	}
 	old := updateTxnMatches(plan.old, observed.journal) && previous == (updateTxnProjection{})
-	staging := plan.old.rows.target == (updateTxnRow{}) && updateTxnMatches(staged, observed.journal) &&
+	staging := !prestaged && updateTxnMatches(staged, observed.journal) &&
 		updateTxnMatches(plan.old, previous)
 	if old || staging {
-		if settlement == updateTxnNoSettlement && observed.binding == (updateTxnBinding{}) &&
-			observed.receipt == "" && progress.begun != updateCommitted {
+		inWindow := (old && (prestaged || count <= stageBoundary)) || (staging && count >= stageBoundary)
+		if inWindow && count <= healthBoundary && settlement == updateTxnNoSettlement &&
+			observed.binding == (updateTxnBinding{}) && observed.receipt == "" {
 			return updateTxnSourceSelected
 		}
 		return updateTxnSelectionUnknown
@@ -214,7 +219,7 @@ func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResul
 	activating.rows.target.state = updateTxnRowActivating
 	activating.rows.target.binding = observed.binding
 	if updateTxnMatches(activating, observed.journal) {
-		if settlement == updateTxnNoSettlement && observed.receipt == "" && progress.begun != updateCommitted &&
+		if settlement == updateTxnNoSettlement && observed.receipt == "" && count == healthBoundary &&
 			updateTxnMatches(staged, previous) {
 			return updateTxnSwitchPending
 		}
@@ -228,7 +233,7 @@ func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResul
 	switch settlement {
 	case updateTxnExplicitDiscard:
 		settled.rows.target.state = updateTxnRowFaulted
-		if observed.receipt == "" && progress.begun != updateCommitted && updateTxnMatches(settled, observed.journal) {
+		if observed.receipt == "" && count == healthBoundary && updateTxnMatches(settled, observed.journal) {
 			return updateTxnSourceSelected
 		}
 	case updateTxnDefinitiveCommit:
@@ -307,6 +312,7 @@ type updateTxnPublicationView uint8
 const (
 	updateTxnViewOld updateTxnPublicationView = iota + 1
 	updateTxnViewNew
+	updateTxnViewReopenFailed // Only the author's original check can record this result.
 )
 
 type updateTxnFailure uint8
@@ -334,11 +340,14 @@ type updateTxnPublicationObservation struct {
 	view     updateTxnPublicationView
 	reopened updateTxnLink
 	proof    updateTxnPublicationProof
+	// The result of the author's original check. Zero means no check was recorded.
+	authorCheck updateTxnPublicationView
 }
 
 type updateTxnPublicationResult struct {
-	class   updateTxnPublicationClass
-	primary updateTxnFailure
+	class       updateTxnPublicationClass
+	primary     updateTxnFailure
+	authorCheck updateTxnPublicationView
 }
 
 type updateTxnPublicationOrigin uint8
@@ -349,7 +358,7 @@ const (
 )
 
 func updateTxnClassifyPublication(expected updateTxnPublicationCut, origin updateTxnPublicationOrigin, observed updateTxnPublicationObservation, primary updateTxnFailure) updateTxnPublicationResult {
-	result := updateTxnPublicationResult{primary: primary}
+	result := updateTxnPublicationResult{primary: primary, authorCheck: observed.authorCheck}
 	if !updateTxnValidPublicationCut(expected) || !updateTxnValidPublicationCut(observed.cut) || expected != observed.cut {
 		return result
 	}
@@ -370,8 +379,8 @@ func updateTxnClassifyPublication(expected updateTxnPublicationCut, origin updat
 		}
 		return result
 	case updateTxnPublicationAuthor:
-		// A retry cannot replace the author's failed validation.
-		if primary == updateTxnReopenFailed {
+		// A later read cannot supply the author's original validation.
+		if observed.view != observed.authorCheck || primary == updateTxnReopenFailed {
 			return result
 		}
 	default:
@@ -385,7 +394,8 @@ func updateTxnClassifyPublication(expected updateTxnPublicationCut, origin updat
 			result.class = updateTxnDefinitelyOld
 		}
 	case updateTxnViewNew:
-		if observed.effect == updateTxnFullEffect && observed.reopened == expected.next &&
+		if (primary == 0 || primary == updateTxnAcknowledgementLost) &&
+			observed.effect == updateTxnFullEffect && observed.reopened == expected.next &&
 			proof.fullWrite && proof.fileSync && proof.closed && proof.replaced && proof.parentOpened && proof.parentSync {
 			result.class = updateTxnDefinitelyNew
 		}

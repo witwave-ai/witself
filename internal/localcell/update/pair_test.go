@@ -16,6 +16,7 @@ func pairFixture() Pair {
 	return Pair{
 		Source:                 Set{ManifestDigest: strings.Repeat("a", 64), Channel: "stable", Sequence: 4, Tag: "v1.2.3"},
 		Target:                 Set{ManifestDigest: strings.Repeat("b", 64), Channel: "stable", Sequence: 6, Tag: "v1.2.5"},
+		OldestSourceSequence:   4,
 		Platform:               Platform{OS: "linux", Arch: "amd64"},
 		EligibleSourceSchemas:  []Schemas{{Core: 21, Sync: 31}, {Core: 23, Sync: 33}},
 		TargetSchemas:          Schemas{Core: 24, Sync: 34},
@@ -63,6 +64,7 @@ func TestAdmitPairAllowed(t *testing.T) {
 		seen  func(*Observed)
 	}{
 		{name: "exact"},
+		{name: "tested_source_above_compatibility_floor", entry: func(p *Pair) { p.OldestSourceSequence-- }},
 		{name: "digits_in_digest", entry: func(p *Pair) { p.Source.ManifestDigest = strings.Repeat("09af", 16) }},
 		{name: "second_eligible_schema_pair", seen: func(o *Observed) { o.InstalledSchemas = Schemas{Core: 23, Sync: 33} }},
 		{name: "dev_program", seen: func(o *Observed) { o.RunningRelease = "dev" }},
@@ -81,7 +83,6 @@ func TestAdmitPairAllowed(t *testing.T) {
 		{name: "largest_minor", entry: func(p *Pair) { p.SourceMinMinor, p.TargetMinMinor = math.MaxUint64, math.MaxUint64 }},
 		{name: "source_above_floor", seen: func(o *Observed) { o.SourcePostgreSQL = "16.10" }},
 		{name: "target_above_floor", seen: func(o *Observed) { o.TargetPostgreSQL = "16.100" }},
-		{name: "zero_principal_layout", entry: func(p *Pair) { p.PrincipalLayoutVersion = 0 }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,6 +98,13 @@ func TestAdmitPairAllowed(t *testing.T) {
 			checkResult(t, got, reason, p, ReasonAllowed)
 		})
 	}
+}
+
+func TestAdmitPairSourceBelowCompatibilityFloor(t *testing.T) {
+	p := pairFixture()
+	p.OldestSourceSequence = 5
+	got, reason := AdmitPair([]Pair{p}, observePair(p))
+	checkResult(t, got, reason, Pair{}, ReasonSource)
 }
 
 func TestAdmitPairObservation(t *testing.T) {
@@ -186,6 +194,8 @@ func TestAdmitPairInvalidEntry(t *testing.T) {
 		{"target_sequence_zero", func(p *Pair) { p.Target.Sequence = 0 }},
 		{"target_sequence_equal", func(p *Pair) { p.Target.Sequence = p.Source.Sequence }},
 		{"target_sequence_earlier", func(p *Pair) { p.Target.Sequence = p.Source.Sequence - 1 }},
+		{"compatibility_floor_unset", func(p *Pair) { p.OldestSourceSequence = 0 }},
+		{"compatibility_floor_at_target", func(p *Pair) { p.OldestSourceSequence = p.Target.Sequence }},
 		{"source_tag_missing", func(p *Pair) { p.Source.Tag = "" }},
 		{"target_tag_missing", func(p *Pair) { p.Target.Tag = "" }},
 		{"platform_os", func(p *Pair) { p.Platform.OS = "darwin" }},
@@ -194,6 +204,7 @@ func TestAdmitPairInvalidEntry(t *testing.T) {
 		{"postgres_major_higher", func(p *Pair) { p.PostgreSQLMajor = 17 }},
 		{"target_minor_floor_earlier", func(p *Pair) { p.TargetMinMinor = p.SourceMinMinor - 1 }},
 		{"layout_zero", func(p *Pair) { p.LayoutVersion = 0 }},
+		{"principal_layout_zero", func(p *Pair) { p.PrincipalLayoutVersion = 0 }},
 		{"principal_layout_negative", func(p *Pair) { p.PrincipalLayoutVersion = -1 }},
 		{"no_eligible_schemas", func(p *Pair) { p.EligibleSourceSchemas = nil }},
 		{"source_core_negative", func(p *Pair) { p.EligibleSourceSchemas[1].Core = -1 }},
@@ -226,6 +237,25 @@ func TestAdmitPairNoMigration(t *testing.T) {
 			p.MigrationDigest = ""
 			p.EligibleSourceSchemas = []Schemas{p.TargetSchemas}
 			tc.change(&p.TargetSchemas)
+			got, reason := AdmitPair([]Pair{p}, observePair(p))
+			checkResult(t, got, reason, Pair{}, ReasonInvalidEntry)
+		})
+	}
+}
+
+func TestAdmitPairNoMigrationSecondEligibleSchema(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Schemas)
+	}{
+		{"core_changes", func(s *Schemas) { s.Core-- }},
+		{"sync_changes", func(s *Schemas) { s.Sync-- }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pairFixture()
+			p.MigrationDigest = ""
+			p.EligibleSourceSchemas = []Schemas{p.TargetSchemas, p.TargetSchemas}
+			tc.change(&p.EligibleSourceSchemas[1])
 			got, reason := AdmitPair([]Pair{p}, observePair(p))
 			checkResult(t, got, reason, Pair{}, ReasonInvalidEntry)
 		})

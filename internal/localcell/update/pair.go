@@ -24,6 +24,7 @@ type Schemas struct{ Core, Sync int }
 // Pair describes a tested update. An empty MigrationDigest means no migrations.
 type Pair struct {
 	Source, Target         Set
+	OldestSourceSequence   uint64 // same-channel compatibility floor for the target's writes
 	Platform               Platform
 	EligibleSourceSchemas  []Schemas
 	TargetSchemas          Schemas
@@ -127,7 +128,7 @@ func compare(entry Pair, observed Observed) Reason {
 		return ReasonInvalidEntry
 	case observed.Platform != entry.Platform:
 		return ReasonPlatform
-	case observed.Source != entry.Source:
+	case observed.Source != entry.Source || observed.Source.Sequence < entry.OldestSourceSequence:
 		return ReasonSource
 	case observed.Target != entry.Target:
 		return ReasonTarget
@@ -155,10 +156,11 @@ func compare(entry Pair, observed Observed) Reason {
 func sound(entry Pair) bool {
 	if !validSet(entry.Source) || !validSet(entry.Target) ||
 		entry.Source.Channel != entry.Target.Channel || entry.Source.Sequence >= entry.Target.Sequence ||
+		entry.OldestSourceSequence == 0 || entry.OldestSourceSequence >= entry.Target.Sequence ||
 		entry.Source.ManifestDigest == entry.Target.ManifestDigest ||
 		entry.Platform.OS != "linux" || entry.Platform.Arch != "amd64" ||
 		entry.PostgreSQLMajor != 16 || entry.TargetMinMinor < entry.SourceMinMinor ||
-		entry.LayoutVersion <= 0 || entry.PrincipalLayoutVersion < 0 ||
+		entry.LayoutVersion <= 0 || entry.PrincipalLayoutVersion < 1 ||
 		len(entry.EligibleSourceSchemas) == 0 || (entry.MigrationDigest != "" && !validDigest(entry.MigrationDigest)) {
 		return false
 	}

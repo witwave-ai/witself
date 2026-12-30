@@ -2,15 +2,19 @@ package trust
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
@@ -165,8 +169,11 @@ func TestInstallationHoldRevalidate(t *testing.T) {
 		name   string
 		change func(t *testing.T, root, marker string, raw []byte) func()
 	}{
-		{"marker_bytes", func(t *testing.T, _, marker string, raw []byte) func() {
-			requireInstallationPublishFixture(t, os.WriteFile(marker, append(raw, '\n'), 0600))
+		{"marker_bytes", func(t *testing.T, root, marker string, raw []byte) func() {
+			replacement := writeHeldInstallationMarker(t, marker, root, strconv.Itoa(os.Geteuid()), strings.Repeat("Z", len(testInstallationID)))
+			if len(replacement) != len(raw) || string(replacement) == string(raw) {
+				t.Fatal("marker fixture did not change only same-length bytes")
+			}
 			return func() { requireInstallationPublishFixture(t, os.WriteFile(marker, raw, 0600)) }
 		}},
 		{"marker_replaced", func(t *testing.T, root, marker string, _ []byte) func() {
@@ -195,17 +202,74 @@ func TestInstallationHoldRevalidate(t *testing.T) {
 			hold, err := HoldInstallation(t.Context(), root)
 			requireInstallationPublishFixture(t, err)
 			t.Cleanup(func() { requireInstallationPublishFixture(t, hold.Close()) })
-			requireInstallationPublishFixture(t, hold.Revalidate(t.Context()))
+			requireInstallationPublishFixture(t, hold.RevalidateInstallation(t.Context(), root))
 			restore := row.change(t, root, marker, raw)
-			if err := hold.Revalidate(t.Context()); err != ReasonInstallationInvalid {
+			if err := hold.RevalidateInstallation(t.Context(), root); err != ReasonInstallationInvalid {
 				t.Fatalf("record revalidation after change returned %v, want %v", err, ReasonInstallationInvalid)
 			}
 			restore()
-			if err := hold.Revalidate(t.Context()); err != ReasonInstallationInvalid {
+			if err := hold.RevalidateInstallation(t.Context(), root); err != ReasonInstallationInvalid {
 				t.Fatalf("record revalidation after restoration returned %v, want %v", err, ReasonInstallationInvalid)
 			}
 		})
 	}
+}
+
+type installationHoldCheckContext struct {
+	context.Context
+	check func()
+}
+
+func (c *installationHoldCheckContext) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func TestInstallationHoldDoesNotReadExchangedMarker(t *testing.T) {
+	installationHoldUser(t)
+	root, marker, _ := installationHoldFixture(t)
+	parked, replacement := marker+".parked", marker+".replacement"
+	writeHeldInstallationMarker(t, replacement, root, strconv.Itoa(os.Geteuid()), "other-installation")
+	peer, err := os.OpenFile(marker, os.O_RDWR, 0)
+	requireInstallationPublishFixture(t, err)
+	t.Cleanup(func() { requireInstallationPublishFixture(t, peer.Close()) })
+	swapped, restored := false, false
+	restore := func() {
+		if swapped && !restored {
+			requireInstallationPublishFixture(t, os.Rename(parked, marker))
+			restored = true
+		}
+	}
+	t.Cleanup(restore)
+	ctx := &installationHoldCheckContext{Context: t.Context(), check: func() {
+		if swapped {
+			restore()
+			return
+		}
+		err := unix.Flock(int(peer.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		switch {
+		case err == nil:
+			requireInstallationPublishFixture(t, unix.Flock(int(peer.Fd()), unix.LOCK_UN))
+		case errors.Is(err, unix.EWOULDBLOCK):
+			requireInstallationPublishFixture(t, os.Rename(marker, parked))
+			requireInstallationPublishFixture(t, os.Rename(replacement, marker))
+			swapped = true
+		default:
+			t.Fatal(err)
+		}
+	}}
+	hold, err := HoldInstallation(ctx, root)
+	if hold != nil {
+		requireInstallationPublishFixture(t, hold.Close())
+	}
+	restore()
+	if !swapped {
+		t.Fatal("fixture did not exchange the marker while the original was locked")
+	}
+	if hold != nil || err != ReasonInstallationInvalid {
+		t.Fatalf("hold admitted a marker exchanged under the lock: hold=%t error=%v", hold != nil, err)
+	}
+	runInstallationHoldPeer(t, root, "open")
 }
 
 func TestInstallationHoldProcess(t *testing.T) {
@@ -243,7 +307,7 @@ func TestInstallationHoldProcess(t *testing.T) {
 	requireInstallationPublishFixture(t, os.WriteFile(marker, raw, 0600))
 	requireInstallationPublishFixture(t, hold.Close())
 	requireInstallationPublishFixture(t, hold.Close())
-	if err := hold.Revalidate(t.Context()); err != ReasonInstallationInvalid {
+	if err := hold.RevalidateInstallation(t.Context(), root); err != ReasonInstallationInvalid {
 		t.Fatalf("closed record revalidation returned %v, want %v", err, ReasonInstallationInvalid)
 	}
 	runInstallationHoldPeer(t, root, "open")

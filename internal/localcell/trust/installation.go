@@ -103,6 +103,11 @@ func admitWriterSession(ctx context.Context, s *writerSession) error {
 	if err != nil {
 		return err
 	}
+	return admitInstalledRows(journal, state)
+}
+
+// admitInstalledRows compares every journal row against the loaded trust state.
+func admitInstalledRows(journal HandoffJournal, state StateSnapshot) error {
 	for _, row := range journal.Generations {
 		installed, ok := state.Installed[row.StagingAnchor.Document]
 		if !ok || installedCommitment(installed) != row.StagingAnchor.Installed ||

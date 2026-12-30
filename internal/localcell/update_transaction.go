@@ -36,7 +36,7 @@ const (
 	updateTxnPendingSwitch
 	updateTxnMissingExclusion
 	updateTxnSelectedSource
-	updateTxnClosedCommit
+	updateTxnCommitObserved
 	updateTxnStableMemberUnreadable
 	updateTxnStableMemberMismatch
 	updateTxnContinuousMismatch
@@ -98,7 +98,7 @@ func updateTxnValidIntent(intent updateTxnIntent) bool {
 		!updateTxnIDs(intent.id, intent.highWaterScope, intent.priorDescriptor, intent.principal, intent.account,
 			intent.sourceLineage, intent.sourceData, intent.stagedData, intent.spaceReservation, intent.custody, intent.migration) ||
 		intent.stagedData == intent.sourceData || intent.highWaterScope == intent.stagedData ||
-		intent.highWaterScope == intent.sourceData || intent.reservedBytes == 0 || intent.stopEpoch == 0 {
+		intent.highWaterScope == intent.sourceData || intent.reservedBytes == 0 || intent.stopEpoch != intent.handoff.old.revision {
 		return false
 	}
 	switch intent.platform {
@@ -129,6 +129,7 @@ func updateTxnValidIntent(intent updateTxnIntent) bool {
 
 type updateTxnOwner struct {
 	identity, host, boot, process string
+	pid                           int
 	directory, configuration      string
 	fence                         maintenanceFence
 }
@@ -159,14 +160,14 @@ func updateTxnCompareOwner(prepared, evaluator updateTxnOwner, observer updateTx
 		return updateTxnStableMemberMismatch
 	}
 	if _, continuous := observer.(updateTxnContinuous); continuous &&
-		(prepared.boot != evaluator.boot || prepared.process != evaluator.process) {
+		(prepared.boot != evaluator.boot || prepared.process != evaluator.process || prepared.pid != evaluator.pid) {
 		return updateTxnContinuousMismatch
 	}
 	return 0
 }
 
 func updateTxnValidOwner(owner updateTxnOwner, key updateTxnKey) bool {
-	return updateTxnIDs(owner.identity, owner.host, owner.boot, owner.process, owner.directory, owner.configuration) &&
+	return owner.pid > 0 && updateTxnIDs(owner.identity, owner.host, owner.boot, owner.process, owner.directory, owner.configuration) &&
 		owner.fence.valid() && owner.fence.Generation == key.generation && owner.fence.OperationID == key.operation
 }
 
@@ -184,7 +185,7 @@ func updateTxnSameSubject(expected, observed updateTxnSubject) bool {
 	}
 	return expected.intent == observed.intent && expected.key == observed.key &&
 		expected.owner.identity == observed.owner.identity && expected.owner.host == observed.owner.host &&
-		expected.owner.boot == observed.owner.boot && expected.owner.process == observed.owner.process &&
+		expected.owner.boot == observed.owner.boot && expected.owner.process == observed.owner.process && expected.owner.pid == observed.owner.pid &&
 		expected.owner.directory == observed.owner.directory && expected.owner.configuration == observed.owner.configuration &&
 		expected.owner.fence == observed.owner.fence
 }
@@ -196,8 +197,9 @@ type updateTxnRetention struct {
 
 type updateTxnPreparation struct {
 	expected, observed   updateTxnIntent
-	expectedOwner, owner updateTxnOwner // Recorded preparer and current evaluator. Both observe the preparation fence.
-	retained             updateTxnRetention
+	expectedOwner, owner updateTxnOwner     // Recorded preparer and current evaluator. Both observe the preparation fence.
+	retained             updateTxnRetention // Immutable reference at preparation.
+	currentRetained      updateTxnRetention // Checked by the step that lands the successor reference.
 }
 
 func updateTxnPrepare(preparation updateTxnPreparation) bool {
@@ -332,6 +334,7 @@ type updateTxnExclusion struct {
 	status          updateTxnPresence
 	subject         updateTxnSubject
 	boot, process   string
+	pid             int
 	head            updateTxnLink
 	journalRevision uint64
 	proof           string
@@ -340,6 +343,7 @@ type updateTxnExclusion struct {
 func updateTxnExcludes(exclusion updateTxnExclusion, expected updateTxnSubject, evaluator updateTxnOwner, head updateTxnLink, revision uint64, proof string) bool {
 	return exclusion.status == updateTxnPresent && updateTxnSameSubject(expected, exclusion.subject) &&
 		exclusion.boot == evaluator.boot && exclusion.process == evaluator.process &&
+		exclusion.pid > 0 && exclusion.pid == evaluator.pid &&
 		exclusion.head == head && exclusion.journalRevision == revision &&
 		exclusion.proof == proof && updateTxnIDs(exclusion.boot, exclusion.process, proof)
 }
@@ -407,7 +411,7 @@ func updateTxnEvaluate(input updateTxnInput, observer updateTxnObserver) updateT
 	}
 	switch updateTxnSelect(intent, progress, input.selection, observer) {
 	case updateTxnCommitSelected:
-		return updateTxnDecision{updateTxnRollForward, progress.completed, updateTxnClosedCommit}
+		return updateTxnDecision{updateTxnRollForward, progress.completed, updateTxnCommitObserved}
 	case updateTxnSwitchPending:
 		return updateTxnDecision{updateTxnHold, progress.completed, updateTxnPendingSwitch}
 	case updateTxnSourceSelected:

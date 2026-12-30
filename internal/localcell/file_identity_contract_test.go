@@ -42,6 +42,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/activation_unix.go":           {1, 0},
 	"trust/channel_windows.go":           {4, 0},
 	"trust/extract.go":                   {2, 0},  // The inventory file open, shared by every system: each name is observed in the confined root before and after the handle.
+	"trust/installation_hold_linux.go":   {1, 0},  // Confirms the marker opened for flock is the named private inode.
 	"trust/installation_unix.go":         {2, 0},  // Linux and Darwin compare the held root and its held parent with their current names.
 	"trust/managed_publication_unix.go":  {11, 0}, // Unix-only. Windows lazy pathname resolution does not apply. The owner check classified all eleven comparisons.
 	"trust/path_windows.go":              {2, 0},
@@ -49,7 +50,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/removal_unix.go":              {1, 0}, // Linux and Darwin compare the removal Root handle with the held installation directory.
 	"trust/set_directory.go":             {3, 1}, // Pin the initial pathname before opening the document.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
-	"update_hold_linux.go":               {3, 0}, // Linux compares the initial directory and lock identities with the held and current names.
+	"update_hold_linux.go":               {3, 0}, // Linux compares the pinned directories and each lock against its before-open and current name.
 	"update_log.go":                      {5, 0}, // Linux-only journal file and directory identity checks.
 	"update_record.go":                   {2, 1},
 }

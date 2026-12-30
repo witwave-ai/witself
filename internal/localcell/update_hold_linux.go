@@ -22,8 +22,9 @@ type updateHoldPath struct {
 // UpdateHold owns the existing operation lock pair. It must not be copied.
 type UpdateHold struct {
 	mu          sync.Mutex
+	root        string
 	lock        *operationLock
-	directories [2]updateHoldPath
+	directories [2]*os.File
 	files       [2]updateHoldPath
 	failure     error
 }
@@ -45,18 +46,26 @@ func (c *Cell) HoldUpdateForStart(ctx context.Context) (*UpdateHold, error) {
 	return hold, err
 }
 
-func (c *Cell) holdUpdate(ctx context.Context) (*UpdateHold, error) {
+func (c *Cell) holdUpdate(ctx context.Context) (_ *UpdateHold, err error) {
 	hold := &UpdateHold{
-		directories: [2]updateHoldPath{{name: c.cfg.Root}, {name: c.path("run")}},
-		files:       [2]updateHoldPath{{name: c.path(".owner.lock")}, {name: c.path("run", "operation.lock")}},
+		root:  c.cfg.Root,
+		files: [2]updateHoldPath{{name: c.path(".owner.lock")}, {name: c.path("run", "operation.lock")}},
 	}
-	for i := range hold.directories {
-		entry := &hold.directories[i]
-		info, err := updateLockDirectory(entry.name)
+	defer func() {
 		if err != nil {
-			return nil, updateHoldAdmissionError(err)
+			_ = hold.Close()
 		}
-		entry.info = info
+	}()
+	for i, name := range [2]string{hold.root, c.path("run")} {
+		directory, err := os.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return nil, hold.admissionError(err)
+		}
+		hold.directories[i] = directory
+		info, err := directory.Stat()
+		if err != nil || !privateOwnedDir(name, info) {
+			return nil, errLocalDirectoryPrivate
+		}
 	}
 	if err := c.validateRoot(false); err != nil {
 		return nil, hold.layoutError(err)
@@ -65,26 +74,23 @@ func (c *Cell) holdUpdate(ctx context.Context) (*UpdateHold, error) {
 		entry := &hold.files[i]
 		info, err := updateLockNamedFile(entry.name)
 		if err != nil {
-			return nil, updateHoldAdmissionError(err)
+			return nil, hold.admissionError(err)
 		}
 		entry.info = info
 	}
 	lock, err := acquireLock(ctx, c.cfg.Root, false)
 	if err != nil {
-		return nil, updateHoldAdmissionError(err)
-	}
-	if lock == nil || len(lock.files) != len(hold.files) {
-		_ = lock.Close()
-		return nil, os.ErrNotExist
+		return nil, hold.admissionError(err)
 	}
 	hold.lock = lock
+	if lock == nil || len(lock.files) != len(hold.files) {
+		return nil, hold.admissionError(os.ErrNotExist)
+	}
 	if err := c.validateRoot(false); err != nil {
-		_ = lock.Close()
 		return nil, hold.layoutError(err)
 	}
-	if err := hold.check(ctx); err != nil {
-		_ = lock.Close()
-		return nil, updateHoldAdmissionError(err)
+	if err := hold.check(ctx, c.cfg.Root); err != nil {
+		return nil, hold.admissionError(err)
 	}
 	return hold, nil
 }
@@ -92,18 +98,25 @@ func (c *Cell) holdUpdate(ctx context.Context) (*UpdateHold, error) {
 func (h *UpdateHold) layoutError(err error) error {
 	// Layout validation groups a vanished directory with other lookup failures.
 	// Recover the missing classification for the two required directories.
-	if err == errLocalDirectory || err == errLocalParentUnavailable {
+	if err == errLocalDirectory {
 		for _, directory := range h.directories {
-			if _, err := os.Lstat(directory.name); errors.Is(err, os.ErrNotExist) {
-				return os.ErrNotExist
+			if _, err := os.Lstat(directory.Name()); errors.Is(err, os.ErrNotExist) {
+				return h.admissionError(err)
 			}
 		}
 	}
 	return err
 }
 
-func updateHoldAdmissionError(err error) error {
+func (h *UpdateHold) admissionError(err error) error {
 	if errors.Is(err, os.ErrNotExist) {
+		physical, err := CanonicalRoot(h.root)
+		if err != nil {
+			return errLocalParentUnavailable
+		}
+		if physical != h.root {
+			return errLocalParentChanged
+		}
 		return os.ErrNotExist
 	}
 	return err
@@ -136,19 +149,26 @@ func privateUpdateLockFile(info os.FileInfo) bool {
 	return ok && info.Mode() == 0o600 && stat.Uid == uint32(os.Geteuid()) && stat.Nlink == 1
 }
 
-func (h *UpdateHold) check(ctx context.Context) error {
+func (h *UpdateHold) check(ctx context.Context, root string) error {
 	if h.lock == nil {
 		return errUpdateHoldClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if physical, err := CanonicalRoot(root); err != nil || physical != h.root {
+		return errUpdateHoldChanged
+	}
 	for _, directory := range h.directories {
-		info, err := updateLockDirectory(directory.name)
+		held, err := directory.Stat()
 		if err != nil {
 			return err
 		}
-		if !os.SameFile(directory.info, info) {
+		info, err := updateLockDirectory(directory.Name())
+		if err != nil {
+			return err
+		}
+		if !privateOwnedDir(directory.Name(), held) || !os.SameFile(held, info) {
 			return errUpdateHoldChanged
 		}
 	}
@@ -168,13 +188,13 @@ func (h *UpdateHold) check(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// Revalidate checks that the files and their directories are still the ones
-// admitted by the hold. A failed check permanently invalidates the hold.
-func (h *UpdateHold) Revalidate(ctx context.Context) error {
+// RevalidatePair checks the caller's root against the held directories and
+// lock files. A failed check permanently invalidates the hold.
+func (h *UpdateHold) RevalidatePair(ctx context.Context, root string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.failure == nil {
-		h.failure = h.check(ctx)
+		h.failure = h.check(ctx, root)
 	}
 	return h.failure
 }
@@ -185,5 +205,11 @@ func (h *UpdateHold) Close() error {
 	defer h.mu.Unlock()
 	err := h.lock.Close()
 	h.lock = nil
+	for i := len(h.directories) - 1; i >= 0; i-- {
+		if directory := h.directories[i]; directory != nil {
+			err = errors.Join(err, directory.Close())
+			h.directories[i] = nil
+		}
+	}
 	return err
 }
