@@ -20,6 +20,7 @@ import (
 var (
 	removeAdapter = localcell.NewServiceAdapter
 	removeOpen    = trust.OpenRemoval
+	removeSyncDir = (*os.File).Sync
 )
 
 const removeTimeout = 60 * time.Second
@@ -157,11 +158,38 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		}
 		return result, RemoveFailed
 	}
+	if syncRemovedUnit(service.record) != nil {
+		return result, RemoveFailed
+	}
+	if ctx.Err() != nil {
+		return result, RemoveCancelled
+	}
 	if removal.Delete() != nil {
 		return result, RemoveFailed
 	}
 	result.Offline = service.offline
 	return result, nil
+}
+
+// A previous removal may have stopped after unlinking the unit and before
+// syncing its directory. The unit directory is also the wants directory's parent.
+func syncRemovedUnit(paths unitPaths) error {
+	if paths == (unitPaths{}) {
+		return nil
+	}
+	for _, path := range []string{filepath.Dir(paths.link), filepath.Dir(paths.unit)} {
+		dir, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY, 0)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(removeSyncDir(dir), dir.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func removeLockError(ctx context.Context, err error) error {

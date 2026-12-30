@@ -144,9 +144,6 @@ func (m *systemdFixtureManager) command(ctx context.Context, binary string, args
 		}
 		return json.Marshal(systemdBusResult{Type: "a(sasbttttuii)", Data: data})
 	}
-	if len(args) > 2 && args[1] == "--no-reload" {
-		args = args[1:]
-	}
 	if len(args) > 1 && args[1] == "show" {
 		if args[2] == "--property=Version" {
 			return []byte("fixture\n"), nil
@@ -1454,14 +1451,15 @@ func TestServiceSystemdRepairEnablement(t *testing.T) {
 	}{
 		{name: "link_present", syncs: []string{"default.target.wants", "user"}},
 		{name: "link_present_sync_fails", wantErr: ErrServiceRegistrationFailed, step: "enablement_dir:sync_enabled", syncs: []string{"default.target.wants"}},
+		{name: "link_present_disappears_after_sync", wantErr: ErrServiceRegistrationFailed, step: "post_enablement_repair:link", syncs: []string{"default.target.wants", "user"}},
+		{name: "link_present_replaced_after_sync", wantErr: ErrServiceOwnershipConflict, step: "enablement_link:target", syncs: []string{"default.target.wants", "user"}},
 		{name: "link_missing", changed: true, syncs: []string{"default.target.wants", "user"}},
 		{name: "link_foreign", wantErr: ErrServiceOwnershipConflict, step: "enablement_link:type"},
-		{name: "enable_fails", changed: true, wantErr: ErrServiceRegistrationFailed},
-		{name: "enable_links_then_errors", changed: true, wantErr: ErrServiceRegistrationFailed, step: "enablement_repair:enable"},
-		{name: "enable_success_without_link", changed: true, wantErr: ErrServiceRegistrationFailed, step: "post_enablement_repair:link", syncs: []string{"default.target.wants", "user"}},
-		{name: "enable_succeeds_sync_fails", changed: true, wantErr: ErrServiceRegistrationFailed, step: "unit_dir:sync_enabled", syncs: []string{"default.target.wants", "user"}},
-		{name: "ownership_lost_before_enable", wantErr: ErrServiceOwnershipConflict, step: "pre_enablement_repair"},
-		{name: "ownership_lost_after_enable", changed: true, wantErr: ErrServiceOwnershipConflict, syncs: []string{"default.target.wants", "user"}},
+		{name: "owned_link_arrives_before_create", syncs: []string{"default.target.wants", "user"}},
+		{name: "link_created_then_disappears_after_sync", changed: true, wantErr: ErrServiceRegistrationFailed, step: "post_enablement_repair:link", syncs: []string{"default.target.wants", "user"}},
+		{name: "link_created_unit_dir_sync_fails", changed: true, wantErr: ErrServiceRegistrationFailed, step: "unit_dir:sync_enabled", syncs: []string{"default.target.wants", "user"}},
+		{name: "ownership_lost_before_create", wantErr: ErrServiceOwnershipConflict, step: "pre_enablement_repair"},
+		{name: "ownership_lost_after_create", changed: true, wantErr: ErrServiceOwnershipConflict, syncs: []string{"default.target.wants", "user"}},
 		{name: "maintenance_refuses", wantErr: errMaintenanceFenceActive},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -1470,11 +1468,7 @@ func TestServiceSystemdRepairEnablement(t *testing.T) {
 				t.Fatal(err)
 			}
 			unit, link := a.SystemdUnitPaths(d)
-			linkBefore, err := os.Lstat(link)
-			if err != nil {
-				t.Fatal(err)
-			}
-			linkPresent := row.name == "link_present" || row.name == "link_present_sync_fails"
+			linkPresent := strings.HasPrefix(row.name, "link_present")
 			if !linkPresent {
 				if err := os.Remove(link); err != nil {
 					t.Fatal(err)
@@ -1482,9 +1476,9 @@ func TestServiceSystemdRepairEnablement(t *testing.T) {
 			}
 			const foreign = "foreign enablement file"
 			switch row.name {
-			case "link_present", "link_present_sync_fails":
+			case "link_present", "link_present_sync_fails", "link_present_disappears_after_sync", "link_present_replaced_after_sync":
 				m.unavailable = true
-			case "link_missing":
+			case "link_missing", "link_created_unit_dir_sync_fails":
 				if err := os.Remove(filepath.Dir(link)); err != nil {
 					t.Fatal(err)
 				}
@@ -1492,31 +1486,33 @@ func TestServiceSystemdRepairEnablement(t *testing.T) {
 				if err := os.WriteFile(link, []byte(foreign), 0o600); err != nil {
 					t.Fatal(err)
 				}
+			case "ownership_lost_before_create":
+				m.mismatch = "drop-in"
+			case "maintenance_refuses":
+				serviceMaintenanceFence(t, m.cell, "Valid")
+			}
+			var linkBefore os.FileInfo
+			if linkPresent || row.name == "link_foreign" {
+				var err error
 				linkBefore, err = os.Lstat(link)
 				if err != nil {
 					t.Fatal(err)
 				}
-			case "enable_fails":
-				m.failEnable = true
-			case "enable_success_without_link":
-				m.manageEnablement = false
-			case "ownership_lost_before_enable":
-				m.mismatch = "drop-in"
-			case "ownership_lost_after_enable":
-				m.mismatchAfterEnable = "arguments"
-			case "maintenance_refuses":
-				serviceMaintenanceFence(t, m.cell, "Valid")
 			}
-			var effects [][]string
 			m.calls = nil
 			a.command = func(ctx context.Context, binary string, args ...string) ([]byte, error) {
-				effect := binary == a.systemctl && args[1] != "show"
-				if effect {
-					effects = append(effects, slices.Clone(args))
+				if binary == a.systemctl && args[1] != "show" {
+					t.Fatalf("repair issued a manager mutation: %v", args)
 				}
 				out, err := m.command(ctx, binary, args...)
-				if err == nil && effect && row.name == "enable_links_then_errors" {
-					return nil, errors.New("fixture enable error after creating the link")
+				if err == nil && row.name == "owned_link_arrives_before_create" && linkBefore == nil && binary == a.busctl && args[len(args)-1] == "ExecStart" {
+					if err := os.Symlink(unit, link); err != nil {
+						t.Fatal(err)
+					}
+					linkBefore, err = os.Lstat(link)
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
 				return out, err
 			}
@@ -1524,24 +1520,36 @@ func TestServiceSystemdRepairEnablement(t *testing.T) {
 			a.syncDir = func(path string) error {
 				syncs = append(syncs, filepath.Base(path))
 				if (row.name == "link_present_sync_fails" && path == filepath.Dir(link)) ||
-					(row.name == "enable_succeeds_sync_fails" && path == a.unitDir) {
+					(row.name == "link_created_unit_dir_sync_fails" && path == a.unitDir) {
 					return errors.New("fixture sync failure")
 				}
-				return syncDirectory(path)
+				if err := syncDirectory(path); err != nil {
+					return err
+				}
+				if path == a.unitDir {
+					switch row.name {
+					case "link_present_disappears_after_sync", "link_created_then_disappears_after_sync", "link_present_replaced_after_sync":
+						if err := os.Remove(link); err != nil {
+							t.Fatal(err)
+						}
+						if row.name == "link_present_replaced_after_sync" {
+							if err := os.Symlink(unit+".foreign", link); err != nil {
+								t.Fatal(err)
+							}
+						}
+						linkBefore = nil
+					case "ownership_lost_after_create":
+						m.mismatch = "arguments"
+					}
+				}
+				return nil
 			}
 
 			changed, err := a.RepairEnablement(t.Context(), d)
 			if linkPresent && len(m.calls) != 0 {
 				t.Fatalf("repair with an existing link issued %d manager commands", len(m.calls))
 			}
-			var wantEffects [][]string
-			if row.changed {
-				wantEffects = [][]string{{"--user", "--no-reload", "enable", serviceUnitLabel(d)}}
-			}
-			if !slices.EqualFunc(effects, wantEffects, slices.Equal[[]string]) {
-				t.Fatalf("repair issued commands %v, want %v", effects, wantEffects)
-			}
-			if changed != row.changed || !errors.Is(err, row.wantErr) || (row.step != "" && !strings.Contains(err.Error(), row.step)) {
+			if changed != row.changed || !errors.Is(err, row.wantErr) || (row.step != "" && (err == nil || !strings.Contains(err.Error(), row.step))) {
 				t.Fatalf("repair returned changed=%t and error %v, want changed=%t and %v", changed, err, row.changed, row.wantErr)
 			}
 			if !slices.Equal(syncs, row.syncs) {
@@ -1551,9 +1559,13 @@ func TestServiceSystemdRepairEnablement(t *testing.T) {
 				t.Fatal("repair changed the running manager state")
 			}
 			switch row.name {
-			case "link_present", "link_present_sync_fails", "link_missing", "enable_links_then_errors", "enable_succeeds_sync_fails", "ownership_lost_after_enable":
+			case "link_present", "link_present_sync_fails", "link_missing", "owned_link_arrives_before_create", "link_created_unit_dir_sync_fails", "ownership_lost_after_create":
 				if target, err := os.Readlink(link); err != nil || target != unit {
 					t.Fatal("repair did not retain the link to the unit")
+				}
+			case "link_present_replaced_after_sync":
+				if target, err := os.Readlink(link); err != nil || target != unit+".foreign" {
+					t.Fatal("repair changed the replacement link")
 				}
 			case "link_foreign":
 				if data, err := os.ReadFile(link); err != nil || string(data) != foreign {
@@ -1564,7 +1576,7 @@ func TestServiceSystemdRepairEnablement(t *testing.T) {
 					t.Fatal("failed repair created an enablement link")
 				}
 			}
-			if linkPresent || row.name == "link_foreign" {
+			if linkBefore != nil {
 				if after, err := os.Lstat(link); err != nil || !os.SameFile(linkBefore, after) {
 					t.Fatal("repair replaced an existing enablement path")
 				}

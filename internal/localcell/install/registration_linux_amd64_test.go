@@ -195,7 +195,7 @@ func TestRegistrationLifecycle(t *testing.T) {
 }
 
 func TestRepairAdmission(t *testing.T) {
-	for _, name := range []string{"empty_root", "missing_owner", "missing_operation", "replaced_unit", "replaced_link"} {
+	for _, name := range []string{"empty_root", "missing_owner", "missing_operation", "held_operation", "replaced_unit", "replaced_link"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			r, _ := serviceFixture(t)
@@ -235,6 +235,8 @@ func TestRepairAdmission(t *testing.T) {
 
 			var removed, replaced string
 			step := "enablement_repair:root"
+			wantErr := localcell.ErrServiceOwnershipConflict
+			run := filepath.Join(r.Root, "run")
 			switch name {
 			case "empty_root":
 				// Leave behind the directory with no installation or locks in it.
@@ -248,7 +250,11 @@ func TestRepairAdmission(t *testing.T) {
 			case "missing_owner":
 				removed = filepath.Join(r.Root, ".owner.lock")
 			case "missing_operation":
-				removed = filepath.Join(r.Root, "run", "operation.lock")
+				removed = filepath.Join(run, "operation.lock")
+			case "held_operation":
+				removeHeld(t, run, "operation.lock")
+				serviceGuard(t, r.Root, ".owner.lock", false)
+				step, wantErr = "", localcell.ErrLocked
 			case "replaced_unit":
 				removeMust(t, os.Remove(unit))
 				removeMust(t, os.WriteFile(unit, []byte("foreign unit"), 0600))
@@ -272,6 +278,12 @@ func TestRepairAdmission(t *testing.T) {
 			before := removeSnapshot(t, filepath.Dir(unit))
 			commands = 0
 			changed, err := adapter.(systemdEnablementRepairer).RepairEnablement(ctx, d)
+			switch name {
+			case "missing_owner":
+				serviceGuard(t, run, "operation.lock", false)
+			case "missing_operation", "held_operation":
+				serviceGuard(t, r.Root, ".owner.lock", false)
+			}
 			if name == "empty_root" {
 				entries, readErr := os.ReadDir(r.Root)
 				if readErr != nil || len(entries) != 0 {
@@ -283,7 +295,7 @@ func TestRepairAdmission(t *testing.T) {
 					t.Fatalf("repair recreated a missing lock: %v", statErr)
 				}
 			}
-			if changed || !errors.Is(err, localcell.ErrServiceOwnershipConflict) || !strings.Contains(err.Error(), step) || commands != 0 {
+			if changed || !errors.Is(err, wantErr) || !strings.Contains(err.Error(), step) || commands != 0 {
 				t.Fatalf("repair returned changed=%t, err=%v after %d manager commands", changed, err, commands)
 			}
 			if !maps.Equal(before, removeSnapshot(t, filepath.Dir(unit))) {
