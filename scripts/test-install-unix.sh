@@ -193,7 +193,9 @@ if [ "${WS_TEST_FAIL_DOWNLOAD:-}" = "${0##*/}" ]; then
   exit 22
 fi
 name=${url##*/}
-case "$name" in checksums.txt|witself_*.tar.gz|witself-set-app_*.tar.gz) cp "$WS_TEST_BOUNDARY_RELEASE/$name" "$dest";; *) exit 98;; esac
+# Only an install that names a component set may fetch the application of one.
+case "$name" in witself-set-app_*.tar.gz) [ -n "${WS_COMPONENT_SET_DIR:-}" ] || exit 98; cp "$WS_TEST_BOUNDARY_RELEASE/$name" "$dest"; exit;; esac
+case "$name" in checksums.txt|witself_*.tar.gz) cp "$WS_TEST_BOUNDARY_RELEASE/$name" "$dest";; *) exit 98;; esac
 BOUNDARY
   chmod +x "$boundary_bin/$fetcher"
 done
