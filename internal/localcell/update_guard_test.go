@@ -407,19 +407,24 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 const updateWriterFile = "update_writer.go"
 
 var updateRemovalNames = map[string]bool{
-	"RemovalAllows": true, "updateLineAllows": true, "ErrUpdateOpen": true,
-	"ErrRemovalBlocked": true, "setServiceDesiredStateForRemoval": true,
+	"RemovalAllows": true, "ErrRemovalBlocked": true, "setServiceDesiredStateForRemoval": true,
 	"WithGuardedRemoval": true, "guardedRemoval": true, "guardedRemovalKey": true,
 }
+
+// The ordinary line guard reads the operation journal and settles a finished
+// update's closing line before it answers.
+const updateLineAdmissionBody = `evidence := journalUpdateEvidence{ctx: ctx, prefix: sha256.New()}
+progress, err := c.readJournal(ctx, &evidence)
+if err != nil { return err }
+if progress.pending != nil && progress.pending.Operation == "update" { return ErrUpdateOpen }
+if evidence.closureLine != "" && evidence.closureEnd == progress.durableBytes { return c.settleUpdateJournalClosure(ctx, progress.readFile, &evidence) }
+return ctx.Err()`
 
 // These bodies connect an otherwise private update observation to removal. A
 // body pin also prevents a caller through that observation reaching an update
 // writer or taking a lock that its caller must already hold.
 var updateRemovalBodyPins = map[updateDeclarationKey]string{
-	{updateWriterFile, "Cell", "updateLineAllows"}: `progress, err := c.readJournal(ctx)
-if err != nil { return err }
-if progress.pending != nil && progress.pending.Operation == "update" { return ErrUpdateOpen }
-return ctx.Err()`,
+	{updateWriterFile, "Cell", "updateLineAllows"}: updateLineAdmissionBody,
 	{updateWriterFile, "Cell", "RemovalAllows"}: `err := c.maintenanceFenceAllows(ctx, 0)
 if err == nil { err = c.updateLineAllows(ctx) }
 if errors.Is(err, errMaintenanceFenceActive) || errors.Is(err, ErrUpdateOpen) { return errors.Join(ErrRemovalBlocked, err) }
@@ -467,7 +472,6 @@ func updateRemovalFoundationViolations(file string, declaration ast.Decl) []stri
 		}
 	}
 	declarations := map[string]string{
-		"ErrUpdateOpen":     `ErrUpdateOpen = errors.New("local cell update unfinished")`,
 		"ErrRemovalBlocked": `ErrRemovalBlocked = errors.New("local cell removal blocked")`,
 		"guardedRemovalKey": "guardedRemovalKey struct{}",
 	}
@@ -701,7 +705,7 @@ func TestUpdateRemovalFoundationGuardFixtures(t *testing.T) {
 	}{
 		{"alias", "service_boot.go", "", `var removalAlias = (*Cell).RemovalAllows`, "unexpected removal admission selector RemovalAllows"},
 		{"marker", "service_boot.go", "", `func qualify(ctx context.Context) { _ = WithGuardedRemoval(ctx) }`, "unexpected removal admission name WithGuardedRemoval"},
-		{"other_foundation", "update_owner.go", "", `func (c *Cell) bad(ctx context.Context) { _ = c.updateLineAllows(ctx) }`, "unexpected removal admission selector updateLineAllows"},
+		{"other_foundation", "update_owner.go", "", `func (c *Cell) bad(ctx context.Context) { _ = c.RemovalAllows(ctx) }`, "unexpected removal admission selector RemovalAllows"},
 		{"fence_order", updateWriterFile, "if err == nil {\n\t\terr = c.updateLineAllows(ctx)", "if err != nil {\n\t\terr = c.updateLineAllows(ctx)", "changed removal admission body RemovalAllows"},
 		{"stop_retry_order", "service_control_exit.go", "repeated = true {", "repeated = false {", "changed removal request admission order"},
 		{"operation_hold", "removal_hold.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(ctx, c.cfg.Root, true)", "changed removal hold admission order StopInterruptedInstall"},
@@ -848,8 +852,8 @@ func (c *Cell) OrdinaryWriterAdvice(ctx context.Context) MaintenanceAdvice {
 	_ = c.updateLineAllows(ctx)
 	return MaintenanceClear
 }
-func (c *Cell) updateLineAllows(context.Context) error { return nil }
-`
+func (c *Cell) updateLineAllows(ctx context.Context) error {
+` + updateLineAdmissionBody + "\n}\n"
 	sources := map[string]string{
 		"update_writer.go": writer,
 		"update_fence.go":  "package localcell\nfunc (c *Cell) readMaintenanceFence(context.Context) (any, error) { return nil, nil }\n",

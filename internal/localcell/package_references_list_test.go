@@ -1008,7 +1008,7 @@ update_reap.go
 	syncUpdateReap syncDirectory
 update_reference.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os path/filepath
-	(updateStore).currentUpdateReference (updateStore).checkUpdateStore x2 (updateStore).readUpdateReference readUpdateStoreBytes
+	(updateStore).currentUpdateReference (updateStore).checkReadUpdateStore x2 (updateStore).readUpdateReference readUpdateStoreBytes
 	(updateStore).readUpdateReference readUpdateStoreBytes
 	(updateStore).updateLandingReference (updateStore).currentUpdateReference
 	(updateStore).readUpdateLandingNames (updateStore).updateLandingReference (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateStoreBytes
@@ -1111,6 +1111,7 @@ update_writer.go
 	import bytes context crypto/sha256 errors os
 	(*Cell).AdmitServiceRegistration (*Cell).updateLineAllows
 	(*Cell).OrdinaryWriterAdvice (*Cell).updateLineAllows
+	(*Cell).RemovalAllows (*Cell).updateLineAllows
 	(*Cell).settleUpdateJournalClosure openRegularWriter
 	(*Cell).updateLineAllows (*Cell).settleUpdateJournalClosure
 `
