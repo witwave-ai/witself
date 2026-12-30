@@ -378,10 +378,10 @@ func checkUpdateProcessFiles(t *testing.T, pid int, socket string) {
 			found = true
 		case target == "/dev/null" && len(entry.Name()) == 1 && entry.Name() <= "2":
 			// Standard descriptors.
-		case target == "anon_inode:[eventpoll]" || target == "anon_inode:[eventfd]":
-			// The Go runtime's own files.
+		case target == "anon_inode:[eventpoll]" || target == "anon_inode:[eventfd]" || strings.HasPrefix(target, "/sys/fs/cgroup/"):
+			// The Go runtime's own files, the CPU limit of its group among them.
 		default:
-			t.Errorf("candidate inherited an unexpected descriptor at %s", entry.Name())
+			t.Errorf("candidate inherited an unexpected descriptor at %s: %s", entry.Name(), target)
 		}
 	}
 	if found != (socket != "") {

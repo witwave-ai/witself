@@ -157,11 +157,16 @@ func (f *updateProgressFixture) append(t *testing.T, event updateTxnEvent, line 
 
 func (f *updateProgressFixture) bindStopped(t *testing.T) {
 	t.Helper()
-	source := updateColdSource{cell: f.cell, hold: f.hold, installationID: f.scope.InstallationID,
-		hostSession: updateColdTestHost(func(context.Context, string) error { return nil })}
-	bound, err := f.underUpdateColdSource(source)
+	f.updateStore = bindStoppedUpdateStore(t, f.updateStore)
+}
+
+// From event 6 on only a store that holds the stopped source may write.
+func bindStoppedUpdateStore(t *testing.T, s updateStore) updateStore {
+	t.Helper()
+	bound, err := s.underUpdateColdSource(updateColdSource{cell: s.cell, hold: s.hold, installationID: s.scope.InstallationID,
+		hostSession: updateColdTestHost(func(context.Context, string) error { return nil })})
 	updateHoldCheck(t, err)
-	f.updateStore = bound
+	return bound
 }
 
 func (f updateProgressFixture) ack() updateFenceAcknowledgment {
@@ -280,7 +285,7 @@ func TestUpdateProgressEveryByteCut(t *testing.T) {
 	for cut := range len(line) + 1 {
 		t.Run(strconv.Itoa(cut), func(t *testing.T) {
 			repairSeed(t, f.cell, prefix+line[:cut])
-			fresh := openUpdateStoreFixture(t, f.cell)
+			fresh := bindStoppedUpdateStore(t, openUpdateStoreFixture(t, f.cell))
 			subject := f.events[0].subject
 			log := updateLogObserve(t, f.cell)
 			observed, err := f.cell.observeUpdateProgress(t.Context(), log, subject)
@@ -288,7 +293,7 @@ func TestUpdateProgressEveryByteCut(t *testing.T) {
 			if _, ok := updateTxnScan(subject, observed.progress); ok || observed.progress.tail != updateTxnTailObserved {
 				t.Fatal("plain observation passed the settled scan")
 			}
-			settled, err := f.cell.settleUpdateProgress(t.Context(), fresh.hold, log, subject, nil)
+			settled, err := f.cell.settleUpdateProgress(t.Context(), fresh.hold, log, subject, &fresh)
 			updateHoldCheck(t, err)
 			if scanned, ok := updateTxnScan(subject, settled.progress); !ok || scanned.head != observed.progress.head {
 				t.Fatal("held settlement did not verify the complete prefix")
@@ -301,7 +306,7 @@ func TestUpdateProgressEveryByteCut(t *testing.T) {
 			_, err = readUpdateProgressRecord(t.Context(), f.path("proof", number), &proof)
 			updateHoldCheck(t, err)
 			updateHoldCheck(t, fresh.appendUpdateProgress(t.Context(), event, replayLine, proof.Kind, proof.Body, updateFenceAcknowledgment{}))
-			settled, err = f.cell.settleUpdateProgress(t.Context(), fresh.hold, updateLogObserve(t, f.cell), subject, nil)
+			settled, err = f.cell.settleUpdateProgress(t.Context(), fresh.hold, updateLogObserve(t, f.cell), subject, &fresh)
 			updateHoldCheck(t, err)
 			if scanned, ok := updateTxnScan(subject, settled.progress); !ok || scanned.head.revision != number || updateLogContents(t, path) != complete {
 				t.Fatal("successor did not settle exactly one replayed progress line")
@@ -324,7 +329,7 @@ func TestUpdateProgressReplaysOnlyExactOrphanProof(t *testing.T) {
 	updateHoldCheck(t, f.hold.Close())
 	repairSeed(t, f.cell, prefix)
 	updateHoldCheck(t, os.Remove(f.path("event", number)))
-	f.updateStore = openUpdateStoreFixture(t, f.cell)
+	f.updateStore = bindStoppedUpdateStore(t, openUpdateStoreFixture(t, f.cell))
 	seen, err := f.observe(t)
 	updateHoldCheck(t, err)
 	if seen.replay.number != number || seen.replay.event != "surviving-link-seventeen" ||
