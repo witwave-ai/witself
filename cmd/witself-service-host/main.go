@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"runtime"
+	"syscall"
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/hostentry"
@@ -17,8 +19,18 @@ func main() {
 }
 
 const internalExecArgument = "--localcell-internal-exec"
+const handoverMarker = "WITSELF_HOST_HANDOVER"
 
 func run(args []string, stdout, stderr io.Writer) int {
+	key := handoverMarker
+	value, marked := os.LookupEnv(key)
+	if marked && (os.Unsetenv(key) != nil || value != "1") {
+		pipe := make(chan os.Signal, 1)
+		signal.Notify(pipe, syscall.SIGPIPE)
+		defer signal.Stop(pipe)
+		_, _ = fmt.Fprintln(stderr, "witself-service-host: start refused: handover_marker")
+		return 6
+	}
 	if len(args) != 0 {
 		switch {
 		case runtime.GOOS != "windows" && len(args) == 1 && args[0] == "--version":
@@ -36,5 +48,5 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 4
 	}
 	localcell.ClearPostgresEnvironment()
-	return launch(stderr)
+	return launch(stderr, marked)
 }
