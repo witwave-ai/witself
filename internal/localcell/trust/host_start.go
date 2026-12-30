@@ -13,6 +13,8 @@ type HostStart struct {
 	Generation     Generation
 	// Revision is the activated row's revision in the handoff journal.
 	Revision uint64
+	// Handover is the next program's path. No admission accompanies it.
+	Handover string
 }
 
 // ObserveHostStart checks the selected executable and installation without

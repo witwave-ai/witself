@@ -296,7 +296,7 @@ func TestHostRefusals(t *testing.T) {
 		{"unreadable", 6, startRefused + "state_invalid\n"},
 		{"longer", 6, startRefused + "payload_identity_changed\n"},
 		{"renumbered", 6, startRefused + "service_unprepared\n"},
-		{"predecessor", 6, startRefused + "handoff_transition_invalid\n"},
+		{"predecessor", 6, startRefused + "service_mismatch\n"},
 		{"pending", 6, startRefused + "handoff_transition_invalid\n"},
 		{"faulted", 6, startRefused + "service_unprepared\n"},
 	} {
@@ -433,7 +433,7 @@ func TestHostRefusals(t *testing.T) {
 			default:
 				changeHostDescriptor(t, fixture, row.name)
 			}
-			if row.name == "predecessor" || row.name == "pending" {
+			if row.name == "pending" {
 				if err := os.WriteFile(filepath.Join(fixture.root, "channel", "receipt.json"), []byte(`{"format_version":99}`), 0600); err != nil {
 					t.Fatal("could not damage the channel receipt for early refusal")
 				}
@@ -547,48 +547,20 @@ func TestHostThroughInstallationEntry(t *testing.T) {
 }
 
 func TestHostStaleInstallationEntry(t *testing.T) {
-	fixture, alternate := stageHost(t, buildHost(t), true)
-	original, err := trust.InspectHandoff(t.Context(), fixture.root)
-	if err != nil || original.Generations[fixture.generation].State != "activated" {
-		t.Fatal("fixture predecessor was not initially activated")
-	}
-	old := hostBinding(t, fixture.root)
-	oldRevision := original.Generations[fixture.generation].Revision
-	next := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(alternate))))
-	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
-	if _, _, err := trust.Activate(t.Context(), fixture.root, next, clock); err != nil {
-		t.Fatal("could not activate the next generation")
-	}
-	if _, err := trust.Republish(t.Context(), fixture.root, "lc_abcdefghijklmnop"); err != nil {
-		t.Fatal("could not move the projections to the activated generation")
-	}
-	entry := filepath.Join(fixture.root, "witself-service-host")
-	rel, err := filepath.Rel(fixture.root, fixture.host)
-	if err != nil || os.Remove(entry) != nil || os.Symlink(rel, entry) != nil {
-		t.Fatal("could not restore the predecessor entry")
-	}
-	for _, name := range []string{"active_binding", "predecessor_binding"} {
+	t.Setenv("WITSELF_RUNTIME", "local")
+	binary := buildHost(t)
+	for _, name := range []string{"active_binding", "predecessor_binding", "binding_absent"} {
 		t.Run(name, func(t *testing.T) {
-			if name == "predecessor_binding" {
-				writeHostBinding(t, fixture.root, old)
+			f := activateHostHandover(t, binary)
+			setHandoverBinding(t, f, name)
+			if name != "active_binding" {
+				requireHandoverRefusal(t, f.stagedHost, f.entry, hostEnvironment(t, "local"), nil, 6, startRefused+"service_mismatch\n")
+				return
 			}
-			before := fixtureTree(t, fixture.root)
-			journal, err := trust.InspectHandoff(t.Context(), fixture.root)
-			active := journal.Generations[next]
-			if err != nil || active.State != "activated" || journal.Generations[fixture.generation].State != "superseded" {
-				t.Fatal("stale-entry launch fixture has the wrong activated generation")
-			}
-			generation, revision := next, active.Revision
-			if name == "predecessor_binding" {
-				generation, revision = fixture.generation, oldRevision
-			}
-			binding := hostBinding(t, fixture.root)
-			if binding.Generation != generation || binding.ActivationRevision != revision {
-				t.Fatal("stale-entry launch fixture has the wrong binding pair")
-			}
-			assertHostResult(t, runHost(t, entry, "local"), 6, "", startRefused+"handoff_transition_invalid\n")
-			assertFixtureTree(t, fixture.root, before)
-			requireHostLockFree(t, fixture.root)
+			child := observeStopped(t, f.stagedHost, f.entry)
+			checkHandoverImage(t, child, f.next.Host, f.entry)
+			checkHandoverLease(t, f.root, child)
+			stopHandoverHost(t, f.root, child, syscall.SIGTERM)
 		})
 	}
 }

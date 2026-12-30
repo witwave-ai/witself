@@ -233,7 +233,7 @@ func checkInstalledFrozenJournal(t *testing.T, data []byte, want HandoffJournal)
 	if err != nil {
 		t.Fatal("F1 installed journal reader refused the accepted journal")
 	}
-	checkFrozenJournal(t, journal, want)
+	checkFrozenJournal(t, journal.journal, want)
 }
 
 func frozenNullArgs(t *testing.T, name string, data []byte) []byte {

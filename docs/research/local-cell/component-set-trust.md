@@ -812,12 +812,16 @@ If it cannot read that program, a disk error included, it refuses with
 activation is pending, or when no generation is activated, every program that
 got this far refuses with `handoff_transition_invalid`. Otherwise only the
 activated generation's own program goes on to the full check, and its size and
-SHA-256 have to agree with that check too. A preceding generation's program
-refuses with `handoff_transition_invalid` when the activated row names it as
-the predecessor at the same revision, its row is superseded or retired, and
-its own receipt records no arguments and matches the program's path, size and
-SHA-256. All other programs at this decision refuse with
-`payload_identity_changed`.
+SHA-256 have to agree with that check too. The program of the generation that
+the activated one replaced checks the activated host file against its receipt,
+reads the installation's structure and the journal again and hands the start
+over once. The activated row has to name that generation as its predecessor at
+the same revision, its row has to be superseded or retired, and its own receipt
+has to record no arguments and to match the program's path, size and SHA-256.
+The handover uses the receipt's path and keeps the original argument vector.
+The new program takes the lifetime lock itself and makes its own full check.
+The binding must name the activated generation. All other programs at this
+decision refuse with `payload_identity_changed`.
 
 `VerifyPayloadIdentity` proves at check time that it refuses a host file whose
 identity differs from the receipt's, and a symlink.

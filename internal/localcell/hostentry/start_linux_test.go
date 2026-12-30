@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -117,7 +118,7 @@ func TestOpenRunning(t *testing.T) {
 				defer func() { _ = held.Close() }()
 			}
 			before := startTree(t, root)
-			start, err := OpenRunning(t.Context(), root, admission.Generation, admission.Host)
+			start, err := OpenRunning(t.Context(), root, admission.Generation, admission.Host, false)
 			if start != nil {
 				_ = start.Close()
 				t.Fatalf("TestOpenRunning/%s returned a usable start", row.name)
@@ -134,6 +135,53 @@ func TestOpenRunning(t *testing.T) {
 			free, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
 			if err != nil || free.Close() != nil {
 				t.Fatalf("TestOpenRunning/%s left the host lock unavailable", row.name)
+			}
+		})
+	}
+}
+
+func TestOpenRunningHandover(t *testing.T) {
+	for _, name := range []string{"handover", "refusal"} {
+		t.Run(name, func(t *testing.T) {
+			root, admission := startFixture(t)
+			target := filepath.Join(root, "next")
+			busy := func() {
+				t.Helper()
+				guard, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
+				if guard != nil {
+					_ = guard.Close()
+				}
+				if !errors.Is(err, lockfile.ErrBusy) {
+					t.Fatal("observation or handover did not hold the lifetime lock")
+				}
+			}
+			start, err := openObserved(t.Context(), root, admission.Generation, admission.Host,
+				func(context.Context, string, string, string) (trust.HostStart, error) {
+					busy()
+					if name == "refusal" {
+						return trust.HostStart{}, trust.ReasonHandoverFailed
+					}
+					return trust.HostStart{Handover: target}, nil
+				})
+			if start != nil {
+				defer func() { _ = start.Close() }()
+			}
+			if name == "refusal" {
+				if start != nil || err != trust.ReasonHandoverFailed {
+					t.Fatal("observation refusal did not propagate")
+				}
+			} else {
+				if err != nil || start == nil || start.Guard == nil || !reflect.DeepEqual(start, &Start{Handover: target, Guard: start.Guard}) {
+					t.Fatal("open did not return only the handover and its guard")
+				}
+				busy()
+				if start.Close() != nil {
+					t.Fatal("could not release the handover guard")
+				}
+			}
+			free, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
+			if err != nil || free.Close() != nil {
+				t.Fatal("guard was unavailable after handover close or refusal")
 			}
 		})
 	}
