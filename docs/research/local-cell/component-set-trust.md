@@ -819,7 +819,8 @@ its own receipt records no arguments and matches the program's path, size and
 SHA-256. All other programs at this decision refuse with
 `payload_identity_changed`.
 
-`VerifyPayloadIdentity` proves replacement and symlink refusal at check time.
+`VerifyPayloadIdentity` proves at check time that it refuses a host file whose
+identity differs from the receipt's, and a symlink.
 A start accepts a replacement with identical bytes at the same path when the
 rest of its startup checks pass.
 Execution-time atomicity is deferred to the LC-S7D supervisor. A check followed

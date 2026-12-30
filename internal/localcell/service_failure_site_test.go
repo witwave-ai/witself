@@ -161,7 +161,8 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 			`site = serviceHealthStep(ctx, "health_tree")
 	d, err := c.serviceDescriptor(ctx)`,
 			`site = serviceHealthStep(ctx, "health_database")
-	dsn := localDatabaseURL(`,
+	dsn := localDatabaseURL(m.Ports.Postgres, m.Database, role, password, false)
+	st, err := store.Open(ctx, dsn)`,
 			`site = serviceHealthStep(ctx, "health_credential")
 	credential, err := c.serviceAPICredential(ctx, st, m)`,
 			`site = serviceHealthStep(ctx, "health_probe")
