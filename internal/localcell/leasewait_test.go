@@ -362,7 +362,7 @@ var leaseWaitPlaceholders = map[string]int{"checkpoint_verify.go:(*Cell).verifyC
 	"installer_principals.go:(*Cell).principalOperations": 1, "installer_principals.go:(*Cell).provisionInstallerPrincipals": 2,
 	"installer_principals.go:(*Cell).runPrincipalMigration": 1, "installer_principals.go:(*Cell).verifyCredentialPurposes": 1,
 	"installer_principals.go:(*Cell).verifyInstallerStartupCatalog": 1, "installer_principals.go:(*Cell).verifyRuntimePrincipalStart": 1,
-	"launch_unix.go:(*Cell).launchChild": 1, "lifecycle.go:(*Cell).Install": 8, "lifecycle.go:(*Cell).Remove": 13, "lifecycle.go:(*Cell).Repair": 12,
+	"lifecycle.go:(*Cell).Install": 8, "lifecycle.go:(*Cell).Remove": 13, "lifecycle.go:(*Cell).Repair": 12,
 	"lifecycle.go:(*Cell).Start": 17, "lifecycle.go:(*Cell).Status": 1,
 	"lifecycle.go:(*Cell).stopSelected": 4, "lifecycle.go:(*Cell).stopSelectedLegacy": 5, "lifecycle.go:(*Cell).stopWithServiceFence": 1, "lifecycle.go:(*Cell).stopWithServiceFenceLocked": 8,
 	"lock_contention.go:classifyOwnershipFailure":        1,

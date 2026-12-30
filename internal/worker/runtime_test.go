@@ -45,22 +45,33 @@ func TestHealthHandlerSeparatesLivenessStartupAndReadiness(t *testing.T) {
 	}
 }
 
+var readinessRuntimeRows = []struct {
+	name    string
+	local   bool
+	runtime string
+}{
+	{name: "hosted/runtime_empty"},
+	{name: "hosted/runtime_local", runtime: "local"},
+	{name: "local/runtime_empty", local: true},
+	{name: "local/runtime_local", local: true, runtime: "local"},
+}
+
 // The local cell that started this program reads its process ID from the
 // readiness answer, ready or not. Hosted answers stay without it, also when the
 // program inherits the local cell's selection in its environment.
 func TestReadinessNamesTheProcessOnlyInTheLocalRuntime(t *testing.T) {
-	t.Setenv("WITSELF_RUNTIME", "local")
-	for _, local := range []bool{false, true} {
-		t.Run("local_"+strconv.FormatBool(local), func(t *testing.T) {
+	for _, row := range readinessRuntimeRows {
+		t.Run(row.name, func(t *testing.T) {
+			t.Setenv("WITSELF_RUNTIME", row.runtime)
 			var dependency error
-			state := &healthState{local: local, ready: func(context.Context) error { return dependency }}
+			state := &healthState{local: row.local, ready: func(context.Context) error { return dependency }}
 			handler := healthHandler(state)
 			answer := func(path string, status int, named bool) {
 				t.Helper()
 				w := httptest.NewRecorder()
 				handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 				var want []string
-				if named && local {
+				if named && row.local {
 					want = []string{strconv.Itoa(os.Getpid())}
 				}
 				if w.Code != status || !slices.Equal(w.Header().Values("X-Witself-Process-ID"), want) {
@@ -81,19 +92,18 @@ func TestReadinessNamesTheProcessOnlyInTheLocalRuntime(t *testing.T) {
 
 // The configuration alone selects the process ID in a running worker.
 func TestRegistryNamesTheProcessOnlyForALocalCell(t *testing.T) {
-	for _, local := range []bool{false, true} {
-		t.Run("local_"+strconv.FormatBool(local), func(t *testing.T) {
+	for _, row := range readinessRuntimeRows {
+		t.Run(row.name, func(t *testing.T) {
+			t.Setenv("WITSELF_RUNTIME", row.runtime)
 			var want []string
-			t.Setenv("WITSELF_RUNTIME", "local")
-			if local {
+			if row.local {
 				want = []string{strconv.Itoa(os.Getpid())}
-				t.Setenv("WITSELF_RUNTIME", "")
 			}
 			healthAddr, metricsAddr := unusedWorkerAddresses(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan error, 1)
 			go func() {
-				done <- NewRegistry().Run(ctx, Config{HealthAddr: healthAddr, MetricsAddr: metricsAddr, ShutdownTimeout: time.Second, LocalRuntime: local})
+				done <- NewRegistry().Run(ctx, Config{HealthAddr: healthAddr, MetricsAddr: metricsAddr, ShutdownTimeout: time.Second, LocalRuntime: row.local})
 			}()
 			defer func() {
 				cancel()
