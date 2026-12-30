@@ -37,6 +37,12 @@ type StageTicket struct {
 	ID, Operation, Digest string
 }
 
+// SweepPlace is the ticket's own name, relative to journal/updates.
+// Callers must validate the ticket before opening that name.
+func (t StageTicket) SweepPlace() string {
+	return t.Operation + "/sweep/" + t.ID
+}
+
 // Valid checks the full identity and the generation name derived from it.
 func (c StageClaim) Valid() bool {
 	name, stable := strings.CutPrefix(c.Generation, "stable-")
@@ -92,8 +98,10 @@ const (
 // StageObservation also accounts for journal retention and other claim dependencies.
 type StageObservation struct {
 	Kind             StageObject
-	Digest           string // For a ticketed partial object, the positively matched ticket digest.
+	Digest           string
 	Retained, Needed bool
+	AtTicket         bool // A directory at the ticket's place and none at its old name.
+	PayloadTemporary bool // A recognized pending name in payload.
 }
 
 // Stage forms match the staging recovery table.
@@ -130,7 +138,10 @@ func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form Sta
 		}
 	}()
 	absent := o.Kind == StageAbsent || o.Kind == StageAbsentSynced
-	if m.Invalid || o.Kind < StageAbsent || o.Kind > StagePartial {
+	if m.Invalid || o.Kind < StageAbsent || o.Kind > StagePartial || o.AtTicket && (m.Ticket == nil || absent) {
+		return StageUnexplained, StageRefuse
+	}
+	if o.PayloadTemporary && !m.Temporary {
 		return StageUnexplained, StageRefuse
 	}
 	if t := m.Ticket; t != nil {
@@ -151,19 +162,27 @@ func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form Sta
 			return StageWS, StageConsume
 		case absent:
 			return StageWA, StageSync
-		case o.Digest != t.Digest:
-			return StageUnexplained, StageRefuse
-		case o.Kind == StageWhole:
-			return StageWT, StageDelete
-		default:
+		case o.AtTicket:
 			return StageWX, StageDelete
+		case o.Digest == t.Digest:
+			return StageWT, StageDelete
 		}
+		return StageUnexplained, StageRefuse
 	}
 	switch {
 	case m.Absent || m.Consumed || m.Retiring || len(m.Claims) > 1,
 		len(m.Claims) == 1 && (!m.Claims[0].Valid() || m.Temporary):
-	case o.Retained || o.Needed || absent && len(m.Claims) == 0:
+	case o.Retained || o.Needed || absent && len(m.Claims) == 0 && !o.PayloadTemporary:
 		return StageOutside, StageKeep
+	case o.PayloadTemporary:
+		switch o.Kind {
+		case StageAbsent:
+			return StageWP, StageSync
+		case StageAbsentSynced:
+			return StageWP, StageKeep
+		case StageWhole:
+			return StageWP, StageDelete
+		}
 	case m.Temporary:
 		return StageWP, StageSweep
 	case len(m.Claims) == 0:

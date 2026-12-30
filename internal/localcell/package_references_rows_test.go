@@ -121,6 +121,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:copyProbe:(updateStore).readUpdateCopy"}},
 	{"update_copy_removal_alias", [][4]string{{"process_linux.go", "append", "", "\nvar copyProbe = (updateStore).removeUpdateCopy\n"}},
 		[]string{"ref:process_linux.go:copyProbe:(updateStore).removeUpdateCopy"}},
+	{"update_stage_ticket_place_alias", [][4]string{{"update_selector.go", "append", "", "\nvar stageTicketPlaceProbe = update.StageTicket.SweepPlace\n"}},
+		[]string{"ref:update_selector.go:stageTicketPlaceProbe:(github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace"}},
 	{"file_removed", [][4]string{{"doc.go", "-", "", ""}}, []string{"file:doc.go"}},
 	{"type_error", [][4]string{{"lifecycle.go", "before", referencesAtRecover, "func zzBroken() { _ = zzUndefined }\n\n"}}, []string{"types:darwin:lifecycle.go", "types:freebsd:lifecycle.go", "types:linux:lifecycle.go", "types:solaris:lifecycle.go", "types:windows:lifecycle.go"}},
 	{"unknown_name", [][4]string{{"", "guard", "", "os.OpenFil"}}, []string{"unknown:os.OpenFil"}},
@@ -385,6 +387,11 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
 				checkUpdateProbeReferences(t.Errorf, fset, path, owner, node)
+				if path == updateSweepFile {
+					if issue := updateSweepInitialization(node); issue != "" {
+						t.Errorf("%s: %s", fset.PositionFor(node.Pos(), false), issue)
+					}
+				}
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				entryDeclaration := path == session && owner == "WithUpdateSession" || path == host && owner == "WithUpdateHost" ||
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
@@ -492,7 +499,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateSession":
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
 					case "readUpdateTrust":
-						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost")
+						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost") &&
+							(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
 					case "revalidateUpdateJournal":
 						referenced = (path != session || owner != "(*updateSession).revalidate") &&
 							(path != host || owner != "withUpdateHost") && (path != projection || owner != "(*updateSession).projectionCheck")
@@ -537,8 +545,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != session || owner != "(*updateSession).publishUpdateRecordWith" && owner != "(*updateSession).settleUpdateRecord") &&
 							(path != host || owner != "withUpdateHost")
 					case "checkPublicationEffect":
-						referenced = path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecordWith",
-							"(*updateSession).settleUpdateRecord", "(*updateSession).checkPublicationEffect"}, owner)
+						sweepEffect := path == updateSweepFile &&
+							slices.Contains([]string{"(*updateSession).stageEffect", "(*updateSession).observeStages", "(*updateSession).sweepStage"}, owner)
+						referenced = !sweepEffect && (path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecordWith",
+							"(*updateSession).settleUpdateRecord", "(*updateSession).checkPublicationEffect"}, owner))
 					case "revalidateHolds":
 						referenced = (path != publication || !slices.Contains([]string{"(*managedPublicationProbe).revalidateHolds", "(*managedRecordTarget).createPending",
 							"(*managedRecordTarget).publishRecord", "(*managedRecordTarget).afterFailure", "(*managedRecordTarget).syncDirectory"}, owner)) &&
@@ -571,6 +581,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "projectedBindingOps":
 						referenced = path != bindingWriter || owner != "writeServiceBindingRecord" &&
 							owner != "projectedBindingOps" && owner != "(projectedBindingOps).complete"
+					default:
+						referenced = updateSweepProductionReference(path, owner, id.Name)
 					}
 					if referenced {
 						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
@@ -583,6 +595,101 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+const updateSweepFile = "internal/localcell/trust/update_sweep_linux.go"
+
+func updateSweepInitialization(node ast.Node) string {
+	switch declaration := node.(type) {
+	case *ast.FuncDecl:
+		if declaration.Recv == nil && declaration.Name.Name == "init" {
+			return "stage sweep declares init"
+		}
+	case *ast.ValueSpec:
+		for _, value := range declaration.Values {
+			called := false
+			ast.Inspect(value, func(node ast.Node) bool {
+				switch node.(type) {
+				case *ast.FuncLit:
+					return false
+				case *ast.CallExpr:
+					called = true
+				}
+				return !called
+			})
+			if called {
+				return "stage sweep calls code at package initialization"
+			}
+		}
+	}
+	return ""
+}
+
+func updateSweepProductionReference(path, owner, name string) bool {
+	const session = "internal/localcell/trust/update_session_linux.go"
+	const payload = "internal/localcell/trust/payload.go"
+	const claim = "internal/localcell/update/claim.go"
+	const claimStore = "internal/localcell/update_claim.go"
+	switch name {
+	case "ObserveStages", "Sweep", "GenerationCapacity":
+		return path != session || owner != "UpdateSession" && owner != "WithUpdateSession"
+	case "observeStages", "sweepStage":
+		return path != updateSweepFile && (path != session || owner != "WithUpdateSession")
+	case "stageEntryLimit", "stageDepthLimit", "openStageName", "stageForeign", "openStageParent", "stageNames", "stageTemporary",
+		"stageOperation", "stageObjectName", "stageStatMatches", "stageNode", "stageTree", "stageSite", "openStageSite", "stageRetained", "observeStageObject", "stageMetadata",
+		"inspectStage", "checkStageParent", "stageEffect", "stageSync", "removeStageNode", "syncStageAbsence", "openStageIssuer", "moveStage", "deleteStage",
+		"stageFolderNames", "stageCensus":
+		return path != updateSweepFile
+	case "generationCapacity":
+		return (path != payload || owner != "stageAcceptedGeneration" && owner != "generationCapacity") &&
+			(path != session || owner != "WithUpdateSession" && owner != "(*updateSession).generationCapacity") &&
+			(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
+	case "PayloadCapacity", "readGenerationCapacity":
+		return (path != payload || owner != name && owner != "readGenerationCapacity") &&
+			(path != session || owner != "UpdateSession" && owner != "(*updateSession).generationCapacity") &&
+			(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
+	case "SweepPlace":
+		return (path != claim || owner != "(StageTicket).SweepPlace") &&
+			(path != claimStore || owner != "(updateStore).readUpdateStageTickets") && path != updateSweepFile
+	case "AtTicket", "PayloadTemporary":
+		return (path != claim || owner != "StageObservation" && owner != "ClassifyStageClaim") && path != updateSweepFile
+	}
+	return false
+}
+
+func TestUpdateSweepProductionReferenceRows(t *testing.T) {
+	for _, name := range []string{"ObserveStages", "Sweep", "GenerationCapacity", "observeStages", "sweepStage", "readGenerationCapacity", "PayloadCapacity",
+		"SweepPlace", "AtTicket", "PayloadTemporary", "stageTree", "generationCapacity"} {
+		t.Run(name, func(t *testing.T) {
+			if !updateSweepProductionReference("internal/localcell/start.go", "(*Cell).Start", name) {
+				t.Fatalf("start can reach the stage sweep through %s", name)
+			}
+		})
+	}
+}
+
+func TestUpdateSweepInitializationRows(t *testing.T) {
+	for _, row := range []struct{ name, source, want string }{
+		{"constant", "const maxNames = 8 * maxInventory", ""},
+		{"init", "func init() { sweepStage() }", "stage sweep declares init"},
+		{"initializer", "var swept = sweepStage()", "stage sweep calls code at package initialization"},
+		{"callback", "var callback = func() { sweepStage() }", ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				source := "package trust" + ending + row.source + ending
+				file, err := parser.ParseFile(token.NewFileSet(), updateSweepFile, source, parser.SkipObjectResolution)
+				if err != nil || len(file.Decls) != 1 {
+					t.Fatal("stage sweep initialization row does not parse")
+				}
+				referencesDeclarations(file.Decls[0], func(_ string, node ast.Node) {
+					if got := updateSweepInitialization(node); got != row.want {
+						t.Fatalf("stage sweep initialization check = %q, want %q", got, row.want)
+					}
+				})
+			}
+		})
 	}
 }
 

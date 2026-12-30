@@ -510,6 +510,8 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const claim = "internal/localcell/update/claim.go"
 	const claimStore = "internal/localcell/update_claim.go"
 	const progress = "internal/localcell/update_progress.go"
+	const sweep = "internal/localcell/trust/update_sweep_linux.go"
+	const session = "internal/localcell/trust/update_session_linux.go"
 	entries := map[string][]string{
 		"ConsentToDiscard":    {discard},
 		"AdmitDiscard":        {discard},
@@ -517,10 +519,14 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"OperationForDiscard": {discard},
 		"matchesDiscard":      {discard},
 		"FinalUpdateResult":   {result},
-		"ClassifyStageClaim":  {claim, claimStore},
-		"StageClaim":          {claim, claimStore, progress},
-		"StageTicket":         {claim, claimStore, progress},
-		"StageMember":         {claim, claimStore},
+		"ClassifyStageClaim":  {claim, claimStore, sweep},
+		"StageClaim":          {claim, claimStore, progress, sweep},
+		"StageTicket":         {claim, claimStore, progress, sweep},
+		"StageMember":         {claim, claimStore, sweep, session},
+		"StageObservation":    {claim, claimStore, sweep, session},
+		"SweepPlace":          {claim, claimStore, sweep},
+		"AtTicket":            {claim, sweep},
+		"PayloadTemporary":    {claim, sweep},
 	}
 	repo := os.DirFS("../../..")
 	fset := token.NewFileSet()

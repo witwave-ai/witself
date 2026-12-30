@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -296,6 +297,64 @@ func generationCapacity(root string, next Generation, budget uint64) error {
 		total += g.InventoryBytes
 	}
 	return nil
+}
+
+// PayloadCapacity is the retained generation inventory after a sweep.
+type PayloadCapacity struct {
+	Generations    int
+	InventoryBytes uint64
+	Fits           bool
+	Staged         bool
+}
+
+func readGenerationCapacity(root string, next Generation, budget uint64, journal HandoffJournal) (PayloadCapacity, error) {
+	if !validGenerationName(next.Name) {
+		return PayloadCapacity{}, ReasonGenerationInvalid
+	}
+	dir, err := os.Open(filepath.Join(root, "payload"))
+	if err != nil {
+		return PayloadCapacity{}, ReasonStateIO
+	}
+	defer func() { _ = dir.Close() }()
+	// Each admitted receipt contributes at most DefaultPayloadBudget. Bounding
+	// the census by the journal limit also bounds the aggregate below uint64's limit.
+	const capacityEntries = 1024 + 2
+	names, err := dir.Readdirnames(capacityEntries + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return PayloadCapacity{}, ReasonStateIO
+	}
+	if len(names) > capacityEntries {
+		return PayloadCapacity{}, ReasonPayloadRetention
+	}
+	var inventory PayloadCapacity
+	row, occupied := journal.Generations[next.Name]
+	for _, name := range names {
+		if name == ".handoff.lock" || name == "handoff.json" {
+			continue
+		}
+		g, err := LoadGeneration(root, name)
+		if err != nil {
+			return PayloadCapacity{}, activationFailure(err)
+		}
+		inventory.Generations++
+		inventory.InventoryBytes += g.InventoryBytes
+		if name == next.Name {
+			occupied = true
+			if row.State == "staged" && row.StagingAnchor.Document == g.ManifestDigest &&
+				g.ManifestDigest == next.ManifestDigest && g.InventoryDigest == next.InventoryDigest &&
+				g.OS == next.OS && g.Arch == next.Arch && g.InventoryBytes == next.InventoryBytes {
+				if err := RecheckGeneration(root, g); err != nil {
+					return PayloadCapacity{}, activationFailure(err)
+				}
+				inventory.Staged = true
+			}
+		}
+	}
+	if inventory.InventoryBytes <= budget {
+		inventory.Fits = inventory.Staged && inventory.Generations <= MaxPayloadGenerations ||
+			!occupied && inventory.Generations < MaxPayloadGenerations && next.InventoryBytes <= budget-inventory.InventoryBytes
+	}
+	return inventory, nil
 }
 
 func extractGeneration(ctx context.Context, s *writerSession, g Generation, archives map[string]string) (result error) {

@@ -104,6 +104,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["ValidSet"] = true
 	helpers["BindingCommitment"] = true
 	helpers["ClassifyStageClaim"] = true
+	helpers["SweepPlace"] = true
 	// The source's host session is a private interface, with no shipped selector.
 	helpers["RevalidateHostSession"] = true
 	helpers["RevalidateInstallation"] = true
@@ -422,6 +423,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_activation_commit", `func shipped(session any) { _ = session.PublishActivationCommit }`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
 		{"shipped_stage_claim_classifier", `var result = update.ClassifyStageClaim`, "", true},
+		{"shipped_stage_ticket_place", `var result = update.StageTicket.SweepPlace`, "", true},
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},
 		{"shipped_update_set_validator", `var result = update.ValidSet`, "", true},
 		{"shipped_update_binding_commitment", `var result = update.BindingCommitment`, "", true},

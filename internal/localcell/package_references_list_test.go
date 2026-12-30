@@ -141,6 +141,7 @@ observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdate
 openUpdateCapacityEntry publishUpdateReserveRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).removeUpdateCopy (updateStore).withUpdateCopy (*updateCopySession).admitCopyEffects
+(github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -803,7 +804,7 @@ update_claim.go
 	(updateStore).ensureUpdateStageDir (updateStore).checkUpdateStore x2 os.Mkdir privateDir x2 syncDirectory
 	(updateStore).readUpdateStageClaims (updateStore).checkUpdateStore x2 (updateStore).readUpdateStageTemporary (updateStore).readUpdateStageTickets (updateStore).updateStageClaimPath privateDir readUpdateProgressRecord readUpdateStageNames x2
 	(updateStore).readUpdateStageTemporary readUpdateStoreBytes
-	(updateStore).readUpdateStageTickets (updateStore).readUpdateStageTemporary readUpdateProgressRecord readUpdateStageNames
+	(updateStore).readUpdateStageTickets (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace (updateStore).readUpdateStageTemporary readUpdateProgressRecord readUpdateStageNames
 	(updateStore).removeUpdateStageRecord (updateStore).checkUpdateStore x2 readUpdateStoreBytes removePrivateFile syncDirectory
 	(updateStore).updateStageWriteView (updateStore).readUpdateStageClaims
 	(updateStore).writeUpdateStageClaim (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateStore (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).updateStageClaimPath privateDir x2 readUpdateStoreBytes

@@ -30,17 +30,20 @@ type UpdateHostSession interface {
 
 // UpdateSession carries the capabilities of one command callback.
 type UpdateSession struct {
-	HostSession    UpdateHostSession
-	Observe        func() (UpdateObservation, error)
-	Revalidate     func(expected HandoffJournal) error
-	ProjectEntry   func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
-	ProjectBinding func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
+	HostSession        UpdateHostSession
+	Observe            func() (UpdateObservation, error)
+	Revalidate         func(expected HandoffJournal) error
+	ProjectEntry       func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
+	ProjectBinding     func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
+	ObserveStages      func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)
+	Sweep              func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)
+	GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)
 
 	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult
 	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult
 }
 
-// AdvanceTrust, Sweep, Materialize, Stage and FaultBound
+// AdvanceTrust, Materialize, Stage and FaultBound
 // are reserved for later guarded steps.
 
 // WithUpdateSession admits one callback under the caller's existing marker
@@ -87,6 +90,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		Observe:     s.observe, Revalidate: s.revalidate,
 		ProjectEntry: s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
+		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
 	}, s)
 }
 

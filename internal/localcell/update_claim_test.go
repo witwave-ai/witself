@@ -268,9 +268,10 @@ func TestUpdateStageClaimRecoveryCuts(t *testing.T) {
 				s = stageClaimTestResume(t, s)
 			}
 			obs := update.StageObservation{Kind: row.kind}
-			if row.kind == update.StageWhole || row.kind == update.StagePartial {
+			if row.kind == update.StageWhole {
 				obs.Digest = ticket.Digest
 			}
+			obs.AtTicket = row.kind == update.StagePartial
 			stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), obs, false, row.form, row.step)
 			stageClaimTestClassify(t, stageClaimTestRead(t, s, claim), obs, true, row.form, update.StageKeep)
 			if cut == 12 {
@@ -281,7 +282,7 @@ func TestUpdateStageClaimRecoveryCuts(t *testing.T) {
 				updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, whole, false))
 			}
 			if row.step == update.StageIssue || row.step == update.StageDelete || row.step == update.StageSync {
-				// The payload observer will be supplied by the next slice.
+				// The separate payload sweep establishes absence before record settlement.
 				obs = update.StageObservation{Kind: update.StageAbsentSynced}
 			}
 			for range 8 {
@@ -301,6 +302,38 @@ func TestUpdateStageClaimRecoveryCuts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateStageClaimTicketPlace(t *testing.T) {
+	t.Run("existing_ticket_tree_is_not_a_record", func(t *testing.T) {
+		s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
+		updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket,
+			update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}, false))
+		place := s.cell.path("journal", "updates", ticket.Operation, "sweep", ticket.ID)
+		updateHoldCheck(t, os.MkdirAll(place, 0o700))
+		updateHoldCheck(t, os.WriteFile(filepath.Join(place, "remnant"), nil, 0o600))
+		s = stageClaimTestResume(t, s)
+		member := stageClaimTestRead(t, s, claim)
+		if member.Invalid || member.Ticket == nil ||
+			s.cell.path("journal", "updates", member.Ticket.SweepPlace()) != place {
+			t.Fatal("record reread did not preserve the ticket's independent sweep place")
+		}
+	})
+	t.Run("one_place_cannot_own_two_objects", func(t *testing.T) {
+		s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
+		updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket,
+			update.StageObservation{Kind: update.StageWhole, Digest: ticket.Digest}, false))
+		other := claim
+		other.Location = update.StageBuilder
+		collision := ticket
+		collision.Claims = []update.StageClaim{other}
+		stageClaimTestWriteJSON(t, stageClaimTestTicketFile(s, collision, "retiring"), collision)
+		members, err := s.readUpdateStageClaims(t.Context())
+		updateHoldCheck(t, err)
+		if !members[claim.Object()].Invalid || !members[other.Object()].Invalid {
+			t.Fatal("two object records were admitted for one ticket place")
+		}
+	})
 }
 
 func TestUpdateStageClaimUnexplainedRecords(t *testing.T) {

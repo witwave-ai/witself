@@ -130,6 +130,7 @@ func (s updateStore) readUpdateStageTickets(ctx context.Context, dir string, mem
 		return err
 	}
 	primary := make(map[string]bool)
+	places := make(map[string]string)
 	for _, name := range names {
 		path := filepath.Join(dir, name)
 		if s.readUpdateStageTemporary(ctx, path, "", members) {
@@ -144,6 +145,14 @@ func (s updateStore) readUpdateStageTickets(ctx context.Context, dir string, mem
 		}
 		key := t.Claims[0].Object()
 		m := members[key]
+		place := t.SweepPlace()
+		if other, exists := places[place]; exists && other != key {
+			prior := members[other]
+			prior.Invalid = true
+			members[other] = prior
+			m.Invalid = true
+		}
+		places[place] = key
 		m.Invalid = m.Invalid || m.Ticket != nil && (t.ID != m.Ticket.ID || t.Operation != m.Ticket.Operation ||
 			t.Digest != m.Ticket.Digest || !slices.Equal(t.Claims, m.Ticket.Claims))
 		m.Ticket = &t

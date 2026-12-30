@@ -35,7 +35,7 @@ func TestStageClaimObservationMatrix(t *testing.T) {
 	introduced := stageClaimFixture(StageIntroduced)
 	claims := []StageClaim{builder}
 	ticket := stageTicketFixture(builder)
-	observations := [6]struct {
+	observations := [9]struct {
 		name string
 		seen StageObservation
 	}{
@@ -44,6 +44,9 @@ func TestStageClaimObservationMatrix(t *testing.T) {
 		{"absent_synced", StageObservation{Kind: StageAbsentSynced}},
 		{"whole", StageObservation{Kind: StageWhole, Digest: ticket.Digest}},
 		{"partial", StageObservation{Kind: StagePartial, Digest: ticket.Digest}},
+		{"whole_at_ticket", StageObservation{Kind: StageWhole, AtTicket: true}},
+		{"remainder_at_ticket", StageObservation{Kind: StagePartial, AtTicket: true}},
+		{"absent_at_ticket", StageObservation{Kind: StageAbsent, AtTicket: true}},
 		{"foreign", StageObservation{Kind: StageForeign}},
 	}
 	refuse := stageDecision{StageUnexplained, StageRefuse}
@@ -53,21 +56,23 @@ func TestStageClaimObservationMatrix(t *testing.T) {
 	ws := stageDecision{StageWS, StageConsume}
 	wc := stageDecision{StageWC, StageRetire}
 	wp := stageDecision{StageWP, StageSweep}
+	wt := stageDecision{StageWT, StageDelete}
+	wx := stageDecision{StageWX, StageDelete}
 	for _, row := range []struct {
 		name   string
 		member StageMember
-		want   [6]stageDecision
+		want   [9]stageDecision
 	}{
-		{"builder", StageMember{Claims: claims}, [6]stageDecision{refuse, sync, consume, {StageWB, StageIssue}, {StageWB, StageIssue}, refuse}},
-		{"introduced", StageMember{Claims: []StageClaim{introduced}}, [6]stageDecision{refuse, sync, consume, {StageWR, StageIssue}, refuse, refuse}},
-		{"ticket", StageMember{Claims: claims, Ticket: ticket}, [6]stageDecision{refuse, {StageWA, StageSync}, ws, {StageWT, StageDelete}, {StageWX, StageDelete}, refuse}},
-		{"absence_mark", StageMember{Claims: claims, Ticket: ticket, Absent: true}, [6]stageDecision{refuse, ws, ws, refuse, refuse, refuse}},
-		{"claims_removed", StageMember{Ticket: ticket, Absent: true}, [6]stageDecision{refuse, ws, ws, refuse, refuse, refuse}},
-		{"consumed_mark", StageMember{Ticket: ticket, Absent: true, Consumed: true}, [6]stageDecision{refuse, wc, wc, refuse, refuse, refuse}},
-		{"retiring", StageMember{Ticket: ticket, Retiring: true}, [6]stageDecision{refuse, wc, wc, refuse, refuse, refuse}},
-		{"temporary", StageMember{Temporary: true}, [6]stageDecision{refuse, outside, outside, wp, wp, refuse}},
-		{"unexplained", StageMember{Invalid: true}, [6]stageDecision{refuse, refuse, refuse, refuse, refuse, refuse}},
-		{"no_member", StageMember{}, [6]stageDecision{refuse, outside, outside, refuse, refuse, refuse}},
+		{"builder", StageMember{Claims: claims}, [9]stageDecision{refuse, sync, consume, {StageWB, StageIssue}, {StageWB, StageIssue}, refuse, refuse, refuse, refuse}},
+		{"introduced", StageMember{Claims: []StageClaim{introduced}}, [9]stageDecision{refuse, sync, consume, {StageWR, StageIssue}, refuse, refuse, refuse, refuse, refuse}},
+		{"ticket", StageMember{Claims: claims, Ticket: ticket}, [9]stageDecision{refuse, {StageWA, StageSync}, ws, wt, wt, wx, wx, refuse, refuse}},
+		{"absence_mark", StageMember{Claims: claims, Ticket: ticket, Absent: true}, [9]stageDecision{refuse, ws, ws, refuse, refuse, refuse, refuse, refuse, refuse}},
+		{"claims_removed", StageMember{Ticket: ticket, Absent: true}, [9]stageDecision{refuse, ws, ws, refuse, refuse, refuse, refuse, refuse, refuse}},
+		{"consumed_mark", StageMember{Ticket: ticket, Absent: true, Consumed: true}, [9]stageDecision{refuse, wc, wc, refuse, refuse, refuse, refuse, refuse, refuse}},
+		{"retiring", StageMember{Ticket: ticket, Retiring: true}, [9]stageDecision{refuse, wc, wc, refuse, refuse, refuse, refuse, refuse, refuse}},
+		{"temporary", StageMember{Temporary: true}, [9]stageDecision{refuse, outside, outside, wp, wp, refuse, refuse, refuse, refuse}},
+		{"unexplained", StageMember{Invalid: true}, [9]stageDecision{refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse}},
+		{"no_member", StageMember{}, [9]stageDecision{refuse, outside, outside, refuse, refuse, refuse, refuse, refuse, refuse}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			for i, observation := range observations {
@@ -163,6 +168,21 @@ func TestStageClaimCustody(t *testing.T) {
 		seen := StageObservation{Kind: StagePartial, Digest: strings.Repeat("c", 64)}
 		assertStageDecision(t, member, seen, false, refuse)
 	})
+	t.Run("untransferred_claim_for_same_introduced_generation_refuses", func(t *testing.T) {
+		first, second := stageClaimFixture(StageIntroduced), stageClaimFixture(StageIntroduced)
+		second.Operation, second.Maintenance = "update-other", first.Maintenance+1
+		member := StageMember{Claims: []StageClaim{first, second}}
+		assertStageDecision(t, member, whole, false, refuse)
+		member.Ticket = stageTicketFixture(first)
+		assertStageDecision(t, member, whole, false, refuse)
+		member.Ticket = stageTicketFixture(first, second)
+		assertStageDecision(t, member, whole, false, stageDecision{StageWT, StageDelete})
+	})
+	t.Run("ticket_place_belongs_to_issuer", func(t *testing.T) {
+		if ticket.SweepPlace() != "update-later/sweep/ticket-1" {
+			t.Fatal("ticket place does not use its issuing operation and ticket ID")
+		}
+	})
 	t.Run("staged_or_faulted_row_retains_folder", func(t *testing.T) {
 		seen := whole
 		seen.Retained = true
@@ -172,4 +192,29 @@ func TestStageClaimCustody(t *testing.T) {
 		member.Ticket = stageTicketFixture(claim)
 		assertStageDecision(t, member, seen, false, refuse)
 	})
+}
+
+func TestStagePayloadTemporary(t *testing.T) {
+	temporary := StageMember{Temporary: true}
+	claim := stageClaimFixture(StageIntroduced)
+	refuse := stageDecision{StageUnexplained, StageRefuse}
+	for _, row := range []struct {
+		name   string
+		member StageMember
+		kind   StageObject
+		want   stageDecision
+	}{
+		{"owned_file", temporary, StageWhole, stageDecision{StageWP, StageDelete}},
+		{"absent", temporary, StageAbsent, stageDecision{StageWP, StageSync}},
+		{"absent_synced", temporary, StageAbsentSynced, stageDecision{StageWP, StageKeep}},
+		{"partial", temporary, StagePartial, refuse},
+		{"foreign", temporary, StageForeign, refuse},
+		{"unexpected_name", StageMember{}, StageAbsent, refuse},
+		{"claimed", StageMember{Temporary: true, Claims: []StageClaim{claim}}, StageWhole, refuse},
+		{"ticketed", StageMember{Temporary: true, Ticket: stageTicketFixture(claim)}, StageWhole, refuse},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			assertStageDecision(t, row.member, StageObservation{Kind: row.kind, PayloadTemporary: true}, false, row.want)
+		})
+	}
 }
