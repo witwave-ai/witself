@@ -104,7 +104,7 @@ func updateCutRepublish(ctx context.Context, input updateCutInput, effect update
 	}
 	updateCutAttach(effect)
 	defer updateCutAttach(nil)
-	if _, err := trust.Republish(ctx, input.Root, input.ID); err != nil {
+	if _, err := trust.Republish(ctx, input.Root, input.ID, func(context.Context) error { return nil }); err != nil {
 		return updateCutUnknown, err
 	}
 	return updateCutFinal, nil
