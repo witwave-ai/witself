@@ -353,6 +353,9 @@ const handoverExecutionBody = `{
 	if protectDescriptors(unix.CloseRange) != nil {
 		return trust.ReasonHandoverFailed
 	}
+	if restoreStopDefaults() != nil {
+		return trust.ReasonHandoverFailed
+	}
 	_ = execute(host, os.Args, append(os.Environ(), handoverMarker+"=1"))
 	return trust.ReasonHandoverFailed
 }`
@@ -398,7 +401,7 @@ func checkHandoverExecutionSource(fset *token.FileSet, files []*ast.File) error 
 		return errors.New("one handover must end stop notification and pass syscall.Exec before checking identity or building a cell")
 	}
 	if execution == nil || sourceText(fset, execution.Body) != handoverExecutionBody {
-		return errors.New("handover must check both stop sources, prepare the thread and descriptors, and execute with the original vector and environment")
+		return errors.New("handover must check both stop sources, prepare the thread, descriptors and stop signals, and execute with the original vector and environment")
 	}
 	return nil
 }
@@ -446,6 +449,7 @@ func TestHostHandoverExecutionSourceControls(t *testing.T) {
 		{"restore", "&saved, nil", "nil, nil"},
 		{"mask", "&unix.Sigset_t{}, &saved", "nil, &saved"},
 		{"sweep", "protectDescriptors(unix.CloseRange)", "skipSweep()"},
+		{"stop_defaults", "restoreStopDefaults()", "skipDefaults()"},
 		{"argv", "os.Args,", "[]string{host},"},
 		{"environment", "os.Environ()", "[]string{}"},
 		{"marker", "handoverMarker+\"=1\"", "\"other=1\""},

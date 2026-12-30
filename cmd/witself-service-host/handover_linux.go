@@ -6,6 +6,8 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"syscall"
+	"unsafe"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"golang.org/x/sys/unix"
@@ -32,8 +34,32 @@ func handOver(ctx context.Context, stops <-chan os.Signal, host string, execute 
 	if protectDescriptors(unix.CloseRange) != nil {
 		return trust.ReasonHandoverFailed
 	}
+	if restoreStopDefaults() != nil {
+		return trust.ReasonHandoverFailed
+	}
 	_ = execute(host, os.Args, append(os.Environ(), handoverMarker+"=1"))
 	return trust.ReasonHandoverFailed
+}
+
+// restoreStopDefaults lets the kernel itself end the process on a stop from here
+// on. signal.Stop leaves Go's handler installed, and that handler ends the process
+// only by raising the signal again. An execve that kills the thread in between
+// would lose the stop.
+func restoreStopDefaults() error {
+	// Both Linux targets take a kernel action of 32 bytes. Zero is SIG_DFL.
+	var action [4]uint64
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		if _, _, errno := unix.RawSyscall6(unix.SYS_RT_SIGACTION, uintptr(sig), uintptr(unsafe.Pointer(&action)), 0, 8, 0, 0); errno != 0 {
+			return errno
+		}
+	}
+	// A handler runs with all signals blocked. This call returns after every
+	// thread has taken it, and so after the handlers that were already running.
+	// Only a binary with cgo cannot do this. The released host has none.
+	if _, _, errno := syscall.AllThreadsSyscall(unix.SYS_GETPID, 0, 0, 0); errno != 0 && errno != syscall.ENOTSUP {
+		return errno
+	}
+	return nil
 }
 
 func protectDescriptors(closeRange func(uint, uint, uint) error) error {
