@@ -120,6 +120,14 @@ type updateTxnSelection struct {
 	journal updateTxnProjection
 	binding updateTxnBinding // Independent observation for this operation and completed health proof.
 	receipt string           // Independent observation of the commit receipt.
+
+	bridge *updateTxnBridgeEvidence // Admitted projections from the offline trust bridge.
+}
+
+type updateTxnBridgeEvidence struct {
+	current, previous, old updateTxnProjection
+	count                  uint64
+	continuous             bool
 }
 
 func updateTxnRebuildPrevious(plan updateTxnHandoffPlan, journal updateTxnProjection) (updateTxnProjection, updateTxnSettlement, bool) {
@@ -170,6 +178,11 @@ func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, obser
 	if !updateTxnValidHandoffPlan(plan) {
 		return updateTxnSelectionUnknown
 	}
+	_, retained := observer.(updateTxnContinuous)
+	if bridge := observed.bridge; bridge != nil && (bridge.count != progress.head.revision ||
+		retained != bridge.continuous || bridge.old != plan.old || bridge.current != observed.journal) {
+		return updateTxnSelectionUnknown
+	}
 	switch observer := observer.(type) {
 	case updateTxnContinuous:
 		return updateTxnSelectObserved(intent, progress, observed, observer.previous, observer.settlement)
@@ -183,6 +196,9 @@ func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, obser
 }
 
 func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection, previous updateTxnProjection, settlement updateTxnSettlement) updateTxnSelectionResult {
+	if observed.bridge != nil && observed.bridge.previous != previous {
+		return updateTxnSelectionUnknown
+	}
 	const stageBoundary = 9
 	const healthBoundary = updateTxnEventLimit - 2
 	count := progress.head.revision

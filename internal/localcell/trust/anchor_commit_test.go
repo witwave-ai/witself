@@ -206,9 +206,10 @@ func TestInstalledCommitmentExclusivity(t *testing.T) {
 		t.Fatal("package sources are unavailable")
 	}
 	allowed := map[string]bool{
-		"anchor_commit.go": true,
-		"handoff.go":       true,
-		"installation.go":  true, // admitInstalledRows compares every row with it
+		"anchor_commit.go":  true,
+		"handoff.go":        true,
+		"handoff_bridge.go": true, // HandoffAnchorAdmitted checks the loaded value
+		"installation.go":   true, // admitInstalledRows compares every row with it
 	}
 	preimageAllowed := map[string]bool{"anchor_commit.go": true}
 	scanned := false

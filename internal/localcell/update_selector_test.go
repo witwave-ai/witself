@@ -4,11 +4,16 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // The fixture supplies separate snapshots for the previous and observed journal.
@@ -52,6 +57,124 @@ func updateTxnObserve(input *updateTxnTestInput, state updateTxnRowState) {
 	}
 	input.selection, input.continuity = selection, continuity
 	input.exclusion.journalRevision = selection.journal.revision
+}
+
+func updateTxnBridgedFixture(t *testing.T, continuous bool) updateTxnTestInput {
+	t.Helper()
+	const source, target = "stable-13-aaaaaaaaaaaaaaaa", "stable-14-bbbbbbbbbbbbbbbb"
+	const installed = "1d79846711a71b078173e8cd66708a1d" + "f0ef2525aeb8aac9a6a83ce76b4f9dd4"
+	root := t.TempDir()
+	sourceAnchor := trust.HandoffAnchor{Document: strings.Repeat("a", 64), Installed: installed}
+	targetAnchor := trust.HandoffAnchor{Document: strings.Repeat("b", 64), Installed: installed}
+	member := trust.HandoffHostMember{Path: "host", Role: "service_host", Size: 10, Digest: strings.Repeat("c", 64)}
+	receipt := func(name string) *trust.ActivationReceipt {
+		return &trust.ActivationReceipt{
+			Version: 1, Generation: name, Host: filepath.Join(root, "payload", name, member.Role, member.Path),
+			Identity: trust.HostIdentity{Size: int64(member.Size), Digest: member.Digest},
+		}
+	}
+	plan := update.HandoffPlan{
+		Old: trust.HandoffJournal{Version: 2, Revision: 20, Generations: map[string]trust.HandoffRecord{
+			source: {State: "activated", Revision: 11, Predecessor: &trust.HandoffPredecessor{},
+				Receipt: receipt(source), StagingAnchor: sourceAnchor},
+		}},
+		Source: source, Target: target, TargetAnchor: targetAnchor, Limit: 23,
+	}
+	binding := update.Binding{Intent: "intent", Installation: "installation", Operation: "operation", Generation: 7,
+		HealthLink: "event-16", HealthRevision: 16, HealthProof: "proof-16", CandidateData: "staged-data"}
+	bound := update.BindingCommitment(binding)
+	before := plan.Old
+	before.Generations = maps.Clone(plan.Old.Generations)
+	before.Revision = 22
+	before.Generations[target] = trust.HandoffRecord{
+		State: "activating", StagingAnchor: targetAnchor, UpdateBinding: &bound,
+		Predecessor: &trust.HandoffPredecessor{Generation: source, Revision: 11},
+	}
+	targetReceipt := receipt(target)
+	committed := before.Generations[target]
+	committed.State, committed.Revision, committed.Receipt = "activated", 23, targetReceipt
+	superseded := before.Generations[source]
+	superseded.State = "superseded"
+	journal := before
+	journal.Generations = maps.Clone(before.Generations)
+	journal.Revision, journal.Generations[source], journal.Generations[target] = 23, superseded, committed
+	sourceMember, targetMember := member, member
+	sourceMember.Generation, sourceMember.Document = source, sourceAnchor.Document
+	targetMember.Generation, targetMember.Document = target, targetAnchor.Document
+	evidence := update.HandoffEvidence{
+		Trust: trust.StateSnapshot{Installed: map[string]trust.InstalledRecord{
+			sourceAnchor.Document: {}, targetAnchor.Document: {},
+		}},
+		Root: root, Source: sourceMember, Target: targetMember,
+		Binding: binding, Receipt: targetReceipt, Count: 16,
+	}
+	if continuous {
+		evidence.Before = &before
+	}
+	bridge, reason := update.BridgeHandoff(plan, journal, evidence)
+	if reason != "" {
+		t.Fatalf("constructing a bridge: %s", reason)
+	}
+	current, previous, old, _, count, retained := bridge.Projection()
+	input := updateTxnFixture(16)
+	intent := &input.preparation.expected
+	model := &intent.handoff
+	model.old.rows.source.id.generation, model.old.rows.source.id.entry = source, old.Source.Entry
+	model.old.rows.source.receipt, model.old.rows.other = old.Source.Receipt, old.Other
+	model.target.generation, model.target.entry = target, current.Target.Entry
+	input.preparation.observed = *intent
+	updateTxnObserve(&input, updateTxnRowActivated)
+	input.selection.journal.rows.target.receipt = current.Target.Receipt
+	input.selection.receipt = current.Target.Receipt
+	states := map[string]updateTxnRowState{"activated": updateTxnRowActivated, "activating": updateTxnRowActivating,
+		"superseded": updateTxnRowSuperseded}
+	project := func(image update.HandoffProjection) updateTxnProjection {
+		row := func(r update.HandoffRow, components updateComponentSetIdentity) updateTxnRow {
+			if r.Generation == "" {
+				return updateTxnRow{}
+			}
+			projected := updateTxnRow{
+				id: updateTxnRowID{r.Generation, r.Entry, components}, state: states[r.State], receipt: r.Receipt,
+			}
+			if r.Binding != "" {
+				if r.Binding != bound {
+					t.Fatal("journal projection lost the binding commitment")
+				}
+				projected.binding = input.selection.binding
+			}
+			return projected
+		}
+		return updateTxnProjection{image.Revision, updateTxnRows{row(image.Source, intent.source), row(image.Target, intent.target), image.Other}}
+	}
+	input.selection.bridge = &updateTxnBridgeEvidence{project(current), project(previous), project(old), count, retained}
+	return input
+}
+
+func TestUpdateTxnBridgeSelection(t *testing.T) {
+	fresh, retained := updateTxnBridgedFixture(t, false), updateTxnBridgedFixture(t, true)
+	updateTxnWant(t, updateTxnEvaluate(fresh.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+	updateTxnWant(t, updateTxnEvaluateContinuous(retained), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+	for _, row := range []struct {
+		name   string
+		change func(*updateTxnBridgeEvidence)
+	}{
+		{"current", func(b *updateTxnBridgeEvidence) { b.current.rows.target.receipt = "changed" }},
+		{"previous", func(b *updateTxnBridgeEvidence) { b.previous.revision-- }},
+		{"old", func(b *updateTxnBridgeEvidence) { b.old.rows.other = "changed" }},
+		{"count", func(b *updateTxnBridgeEvidence) { b.count++ }},
+		{"observer", func(b *updateTxnBridgeEvidence) { b.continuous = true }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input := fresh
+			input.selection.bridge = new(*fresh.selection.bridge)
+			row.change(input.selection.bridge)
+			updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+		})
+	}
+	t.Run("continuous_needs_retained_before_read", func(t *testing.T) {
+		retained.selection.bridge = fresh.selection.bridge
+		updateTxnWant(t, updateTxnEvaluateContinuous(retained), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+	})
 }
 
 func TestUpdateTxnSelector(t *testing.T) {

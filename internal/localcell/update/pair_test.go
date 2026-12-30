@@ -415,11 +415,15 @@ func TestPairReasonTokens(t *testing.T) {
 }
 
 func TestPairImports(t *testing.T) {
+	want := map[string][]string{
+		"binding.go": {"crypto/sha256", "encoding/binary", "encoding/hex"},
+		"bridge.go":  {"encoding/json", "github.com/witwave-ai/witself/internal/localcell/trust", "maps", "math", "slices"},
+		"pair.go":    {"slices", "strconv", "strings"},
+	}
 	files, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var imports []string
 	for _, file := range files {
 		name := file.Name()
 		if file.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -429,6 +433,7 @@ func TestPairImports(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var imports []string
 		for _, item := range parsed.Imports {
 			path, err := strconv.Unquote(item.Path.Value)
 			if err != nil {
@@ -436,9 +441,13 @@ func TestPairImports(t *testing.T) {
 			}
 			imports = append(imports, path)
 		}
+		slices.Sort(imports)
+		if expected, ok := want[name]; !ok || !slices.Equal(imports, expected) {
+			t.Fatalf("%s imports = %q, want %q", name, imports, expected)
+		}
+		delete(want, name)
 	}
-	slices.Sort(imports)
-	if want := []string{"slices", "strconv", "strings"}; !slices.Equal(slices.Compact(imports), want) {
-		t.Fatalf("production imports = %q, want %q", imports, want)
+	if len(want) != 0 {
+		t.Fatalf("missing production files in import inventory: %v", want)
 	}
 }

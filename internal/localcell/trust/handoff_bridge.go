@@ -16,6 +16,7 @@ package trust
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 )
 
 // encodeHandoffJournal returns the codec's bytes for a version 2 journal.
@@ -90,4 +91,63 @@ func handoffVersionProbe(data []byte) bool {
 	}
 	version, present := fields["version"]
 	return present && string(bytes.Trim(version, " \t\n\r")) == "1"
+}
+
+// HandoffAnchorPresent applies the v2 grammar to both staging anchors.
+func HandoffAnchorPresent(anchor HandoffAnchor) bool {
+	return handoffV2Opaque(anchor.Document) && handoffV2Opaque(anchor.Installed)
+}
+
+// HandoffAnchorAdmitted checks the anchor against independently loaded trust values.
+func HandoffAnchorAdmitted(anchor HandoffAnchor, state StateSnapshot) bool {
+	record, ok := state.Installed[anchor.Document]
+	return ok && installedCommitment(record) == anchor.Installed &&
+		state.RootSequence >= record.RootSequence && state.DelegationSequence >= record.DelegationSequence
+}
+
+// HandoffCanonical validates the decoded image and returns immutable v2 bytes.
+func HandoffCanonical(j HandoffJournal) (string, error) {
+	b, err := encodeHandoffJournal(j)
+	return string(b), err
+}
+
+// HandoffRemaining returns the ordered rows outside the participating generations
+// from a complete image encoded by HandoffCanonical.
+func HandoffRemaining(canonical, source, target string) (string, error) {
+	var wire struct {
+		Generations map[string]json.RawMessage `json:"generations"`
+	}
+	if json.Unmarshal([]byte(canonical), &wire) != nil || wire.Generations == nil {
+		return "", ReasonStateInvalid
+	}
+	delete(wire.Generations, source)
+	delete(wire.Generations, target)
+	rows, err := json.Marshal(wire.Generations)
+	return string(rows), err
+}
+
+// HandoffHostMember identifies the executable within its signed inventory.
+type HandoffHostMember struct {
+	Generation, Document, Path, Role, Digest string
+	Size                                     uint64
+}
+
+// HandoffSignedHost derives the entry from authenticated generation metadata,
+// which is available before materialization through SetBundle.GenerationMetadata.
+func HandoffSignedHost(g Generation) (HandoffHostMember, error) {
+	member, ok := hostStartMember(g)
+	if !ok {
+		return HandoffHostMember{}, ReasonGenerationInvalid
+	}
+	return HandoffHostMember{
+		Generation: g.Name, Document: g.ManifestDigest, Path: member.Path, Role: "service_host", Digest: member.SHA256, Size: member.Size,
+	}, nil
+}
+
+// HandoffReceiptMatches checks the executable declaration against a receipt
+// without observing the installed path.
+func HandoffReceiptMatches(root string, receipt *ActivationReceipt, member HandoffHostMember) bool {
+	return receipt != nil && receipt.Version == 1 && receipt.Generation == member.Generation && handoverReceipt(root, receipt) &&
+		receipt.Host == filepath.Join(root, "payload", receipt.Generation, member.Role, filepath.FromSlash(member.Path)) &&
+		receipt.Identity.Size >= 0 && uint64(receipt.Identity.Size) == member.Size && receipt.Identity.Digest == member.Digest
 }
