@@ -48,12 +48,6 @@ func stageClaimTestPrepare(t *testing.T, s *updateStore, loc update.StageLocatio
 	}
 }
 
-type stageClaimTestMarker func(context.Context, string) error
-
-func (hold stageClaimTestMarker) RevalidateInstallation(ctx context.Context, root string) error {
-	return hold(ctx, root)
-}
-
 func stageClaimTestBind(t *testing.T, s updateStore, deny func() bool) updateStore {
 	t.Helper()
 	bound, err := s.underUpdateColdSource(updateColdSource{s.cell, s.hold, s.scope.InstallationID,
@@ -65,12 +59,6 @@ func stageClaimTestBind(t *testing.T, s updateStore, deny func() bool) updateSto
 		}),
 	})
 	updateHoldCheck(t, err)
-	bound.stageInstallation = stageClaimTestMarker(func(ctx context.Context, root string) error {
-		if root != s.scope.Root {
-			return errUpdateStoreScope
-		}
-		return ctx.Err()
-	})
 	return bound
 }
 
@@ -693,7 +681,7 @@ func TestUpdateStageClaimMarkerLossBeforeRename(t *testing.T) {
 	originalSync := syncFile
 	t.Cleanup(func() { syncFile = originalSync })
 	var before map[string]updateHoldTreeEntry
-	s.stageInstallation = stageClaimTestMarker(func(ctx context.Context, _ string) error {
+	s.installation = updateStoreTestInstallation(func(ctx context.Context, _ string) error {
 		if before != nil {
 			return errUpdateStoreScope
 		}
@@ -845,7 +833,6 @@ func TestUpdateStageClaimAbortOwnEmpty(t *testing.T) {
 	claim := stageClaimTestPrepare(t, &s, update.StageIntroduced)
 	updateHoldCheck(t, s.writeUpdateStageClaim(t.Context(), claim))
 	s = stageClaimTestResume(t, s)
-	s.stageInstallation = nil
 	payload := s.cell.path("payload")
 	updateHoldCheck(t, os.MkdirAll(payload, 0o700))
 	absence := stageClaimTestAbsence(claim.Object(), "")
@@ -859,6 +846,16 @@ func TestUpdateStageClaimAbortOwnEmpty(t *testing.T) {
 	guard, err := lockfile.AcquireFirstUse(t.Context(), payload, ".handoff.lock")
 	updateHoldCheck(t, err)
 	updateHoldCheck(t, guard.Close())
+	t.Run("without_installation_hold", func(t *testing.T) {
+		reader := s
+		reader.installation = nil
+		if err := reader.consumeUpdateStageClaimOnAbort(t.Context(), claim, func() (update.StageObservation, error) {
+			t.Fatal("abort asked for absence without the installation hold")
+			return absence, nil
+		}); err == nil {
+			t.Fatal("abort consumed a claim without the installation hold")
+		}
+	})
 	t.Run("other_active_opener", func(t *testing.T) {
 		log, err := os.ReadFile(s.cell.path(repairLog))
 		updateHoldCheck(t, err)

@@ -217,7 +217,7 @@ func TestUpdatePreparationSubjectRequiresCommittedPlan(t *testing.T) {
 		key: updateTxnKey{s.scope.InstallationID, p.OperationID, p.Initial.Counter}, owner: p.updateTxnOwner()}
 	// Opened operations can already have durable progress beside the records.
 	updateHoldCheck(t, os.WriteFile(s.cell.path("journal", "updates", p.OperationID, "event-1.json"), nil, 0o600))
-	if !s.cell.matchesUpdatePreparation(t.Context(), dir, subject) {
+	if got, ok := s.cell.matchesUpdatePreparation(t.Context(), dir, subject); !ok || got.StopEpoch != p.StopEpoch {
 		t.Fatal("opened operation did not match its prepared subject")
 	}
 	t.Run("foreign_directory", func(t *testing.T) {
@@ -228,14 +228,14 @@ func TestUpdatePreparationSubjectRequiresCommittedPlan(t *testing.T) {
 			updateHoldCheck(t, err)
 			updateHoldCheck(t, os.WriteFile(filepath.Join(foreign, name), raw, 0o600))
 		}
-		if s.cell.matchesUpdatePreparation(t.Context(), foreign, subject) {
+		if _, ok := s.cell.matchesUpdatePreparation(t.Context(), foreign, subject); ok {
 			t.Fatal("owner reader accepted the records outside their installation")
 		}
 	})
 	t.Run("intent", func(t *testing.T) {
 		changed := subject
 		changed.intent = "different-intent"
-		if s.cell.matchesUpdatePreparation(t.Context(), dir, changed) {
+		if _, ok := s.cell.matchesUpdatePreparation(t.Context(), dir, changed); ok {
 			t.Fatal("owner reader accepted an intent supplied by its caller")
 		}
 	})
@@ -249,7 +249,7 @@ func TestUpdatePreparationSubjectRequiresCommittedPlan(t *testing.T) {
 		raw, err := changed.updatePlanBytes(p.journal)
 		updateHoldCheck(t, err)
 		updateHoldCheck(t, os.WriteFile(name, raw, 0o600))
-		if s.cell.matchesUpdatePreparation(t.Context(), dir, subject) {
+		if _, ok := s.cell.matchesUpdatePreparation(t.Context(), dir, subject); ok {
 			t.Fatal("owner reader accepted a plan with a different commitment")
 		}
 	})
@@ -260,7 +260,7 @@ func TestUpdatePreparationSubjectRequiresCommittedPlan(t *testing.T) {
 			updateHoldCheck(t, err)
 			t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(path, raw, 0o600)) })
 			updateHoldCheck(t, os.Remove(path))
-			if s.cell.matchesUpdatePreparation(t.Context(), dir, subject) {
+			if _, ok := s.cell.matchesUpdatePreparation(t.Context(), dir, subject); ok {
 				t.Fatal("owner reader accepted an incomplete preparation")
 			}
 		})

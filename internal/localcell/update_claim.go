@@ -21,7 +21,7 @@ import (
 const errUpdateStageClaim fixedCause = "update_stage_claim"
 const updateStageLimit = 256
 
-type updateStageInstallationHold interface {
+type updateInstallationHold interface {
 	RevalidateInstallation(context.Context, string) error
 }
 
@@ -49,7 +49,7 @@ func readUpdateStageNames(ctx context.Context, dir string) ([]string, error) {
 }
 
 func (s updateStore) readUpdateStageClaims(ctx context.Context) (map[string]update.StageMember, error) {
-	if !s.checkUpdateStore(ctx) {
+	if !s.checkReadUpdateStore(ctx) {
 		return nil, errUpdateStageClaim
 	}
 	root := s.cell.path("journal", "updates")
@@ -58,7 +58,7 @@ func (s updateStore) readUpdateStageClaims(ctx context.Context) (map[string]upda
 		return nil, err
 	}
 	members, err := s.readUpdateStageMembers(ctx, root, names)
-	if err != nil || !s.checkUpdateStore(ctx) {
+	if err != nil || !s.checkReadUpdateStore(ctx) {
 		return nil, errUpdateStageClaim
 	}
 	return members, nil
@@ -209,7 +209,7 @@ func (s updateStore) ensureUpdateStageDir(ctx context.Context, dir string) bool 
 }
 
 func (s updateStore) writeUpdateStageClaim(ctx context.Context, c update.StageClaim) (err error) {
-	if s.stageInstallation == nil || s.cold == nil || !s.checkUpdateStore(ctx) || !c.Valid() || c.Installation != s.scope.InstallationID ||
+	if s.cold == nil || !s.checkUpdateStore(ctx) || !c.Valid() || c.Installation != s.scope.InstallationID ||
 		c.Operation != s.operation || int(c.Maintenance) != s.issued {
 		return errUpdateStageClaim
 	}
@@ -307,7 +307,7 @@ func (s updateStore) settleUpdateStageTicket(ctx context.Context, object string)
 }
 
 func (s updateStore) updateStageWriteView(ctx context.Context) (map[string]update.StageMember, bool) {
-	if s.stageInstallation == nil || s.cold == nil {
+	if missingUpdateColdHold(s.installation) || s.cold == nil {
 		return nil, false
 	}
 	members, err := s.readUpdateStageClaims(ctx)

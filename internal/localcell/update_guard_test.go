@@ -77,6 +77,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	inventory := map[updateDeclarationKey]bool{
 		{"files.go", "Cell", "readUpdateJournal"}:                          true,
 		{"files.go", "", "validUpdateJournalStep"}:                         true,
+		{"update_writer.go", "Cell", "updateLineAllows"}:                   true,
+		{"update_writer.go", "Cell", "settleUpdateJournalClosure"}:         true,
 		{"types.go", "updateState", "valid"}:                               true,
 		{"checkpoint.go", "updateColdProbe", "measureUpdateColdPostgres"}:  true,
 		{"process_census_linux.go", "Cell", "processCensus"}:               true,
@@ -487,6 +489,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"body_method_value", `func shipped(c *Cell) { result := c.maintenanceFenceAllows; _ = result }`, "", true},
 		{"body_direct_call", `func shipped(c *Cell) { _ = c.maintenanceFenceAllows(0) }`, "", true},
 		{"shipped_log_reader", `func shipped(c *Cell) { c.readUpdateLog() }`, "", true},
+		{"shipped_update_line_guard", `var result = (*Cell).updateLineAllows`, "", true},
+		{"shipped_update_closure_settlement", `func shipped(c *Cell) { _ = c.settleUpdateJournalClosure }`, "", true},
 		{"shipped_held_census", `func shipped(s *processSurvey) { s.runWithHold(nil, nil) }`, "", true},
 		{"shipped_update_launch", `func shipped() { _ = launchUpdateProcess }`, "", true},
 		{"shipped_update_proof_peer", `func shipped(process updateLaunchedProcess) { _ = process.verifyUpdateProofPeer }`, "", true},
@@ -796,7 +800,7 @@ var updateProgressWriteEffects = []string{
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
 	"consumeUpdateStageClaimOnAbort", "settleUpdateStageTicket", "settleUpdateStageOpener",
-	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
+	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "syncUpdateStoreDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 }
 
 // The package reference inventory pins the lower-level filesystem calls. This
@@ -873,6 +877,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"append_value", "updateStore.appendUpdateProgress", "", "appendUpdateProgress"},
 		{"preparation_writer", "(*updateStore).publishUpdatePreparation", "", "publishUpdatePreparation"},
 		{"store_helper", "progressEffectProbe", "\nfunc progressEffectProbe() { _ = updateStore.ensureUpdateStoreRecord }\n", "ensureUpdateStoreRecord"},
+		{"store_sync_value", "syncUpdateStoreDirectory", "", "syncUpdateStoreDirectory"},
 		{"reap_value", "updateStore.reapUpdatePreparations", "", "reapUpdatePreparations"},
 		{"reap_sync_value", "syncUpdateReap", "", "syncUpdateReap"},
 		{"settled_progress", "(*Cell).settleUpdateProgress", "", "settleUpdateProgress"},

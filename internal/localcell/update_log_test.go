@@ -89,6 +89,17 @@ func TestUpdateLogHistoryDistinguishesUnopened(t *testing.T) {
 	}
 }
 
+func TestUpdateLogClosureSurvivesLaterOrdinaryOperation(t *testing.T) {
+	c, _ := unitCell(t)
+	closing := journalUpdateTestStep("operation", "done")
+	ordinary := journalUpdateTestLine("start", "operation", "started", "") + journalUpdateTestLine("start", "operation", "done", "")
+	repairSeed(t, c, journalUpdateTestOpen(journalUpdateTestID)+closing+ordinary)
+	log := updateLogObserve(t, c)
+	if log.closureID != journalUpdateTestID || log.closureLine != closing {
+		t.Fatal("log replaced the update's close with the ordinary operation's line")
+	}
+}
+
 func TestUpdateLogStrictCompleteLines(t *testing.T) {
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	end := journalUpdateTestStep("operation", "done")
@@ -314,8 +325,12 @@ func TestUpdateLogRefusesExchangedDirectory(t *testing.T) {
 	if err := os.Mkdir(c.path("journal"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(c.path("old-journal", "operations.jsonl"), c.path(repairLog)); err != nil {
+	if err := os.Rename(c.path("old-journal", "operations.jsonl"), c.path(repairLog)); err != nil {
 		t.Fatal(err)
+	}
+	replacement := updateLogObserve(t, c)
+	if !os.SameFile(seen.nameFile, replacement.nameFile) || os.SameFile(seen.directory, replacement.directory) {
+		t.Fatal("fixture did not preserve the journal file and exchange only its directory")
 	}
 	if _, err := c.settleUpdateLog(t.Context(), hold, seen, updateLogSuffix{operationID: journalUpdateTestID, line: step}, nil); err == nil {
 		t.Fatal("truncator accepted the same inode under an exchanged journal directory")
@@ -986,7 +1001,6 @@ func TestUpdateMaintenanceAcknowledgment(t *testing.T) {
 			f := newUpdateProgressFixture(t)
 			s, prep := f.updateStore, f.preparation
 			c := s.cell
-			updateHoldCheck(t, s.publishUpdateMaintenance(t.Context(), prep, updateLogObserve(t, c)))
 			for i, event := range f.events[:5] {
 				if i == 4 && row == "early_mint" {
 					break

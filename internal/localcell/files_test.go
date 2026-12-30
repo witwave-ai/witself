@@ -306,6 +306,66 @@ func TestContextualUpdateJournalLegacyCorpus(t *testing.T) {
 	}
 }
 
+func TestContextualUpdateJournalClosingCounts(t *testing.T) {
+	end := journalUpdateTestStep("operation", "done")
+	for _, row := range []struct {
+		name  string
+		lines int
+	}{
+		{"empty_abort", 0},
+		{"last_abort", 16},
+		{"incomplete_commit", 17},
+		{"complete_commit", 18},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			prefix := journalUpdateTestPrefix(row.lines)
+			var detail journalUpdateEvidence
+			progress, err := parseJournalFile(strings.NewReader(prefix+end), &detail)
+			if row.lines == 17 {
+				if err == nil || err.Error() != "invalid local cell update closing line" {
+					t.Fatal("contextual reader accepted a close at progress line 17")
+				}
+				if progress.durableBytes != int64(len(prefix)) || detail.closureLine != "" || detail.history[journalUpdateTestID] {
+					t.Fatal("contextual reader retained a refused close")
+				}
+			} else if err != nil || progress.pending != nil || detail.closureLine != end ||
+				detail.closureID != journalUpdateTestID || detail.closureEnd != int64(len(prefix+end)) {
+				t.Fatal("contextual reader lost an admissible close")
+			}
+			legacy, err := parseJournalFile(strings.NewReader(prefix + end))
+			if err != nil || legacy.pending != nil || legacy.durableBytes != int64(len(prefix+end)) {
+				t.Fatal("released reader lost an existing accepted close")
+			}
+		})
+	}
+}
+
+func TestContextualUpdateJournalClosureOwnership(t *testing.T) {
+	const end = `{"state":"done","step":"operation","operation":"update","at":"2026-01-02T03:04:05.123Z"}` + "\n"
+	history := journalUpdateTestOpen(journalUpdateTestID) + end
+	ordinary := journalUpdateTestLine("start", "operation", "started", "") + journalUpdateTestLine("start", "operation", "done", "")
+	newOpen := history + ordinary + journalUpdateTestOpen("newer")
+	newClose := journalUpdateTestStep("operation", "done")
+	for _, row := range []struct {
+		name, input, id, close string
+		end                    int
+	}{
+		{"after_ordinary_close", history + ordinary, journalUpdateTestID, end, len(history)},
+		{"after_next_opener", newOpen, journalUpdateTestID, end, len(history)},
+		{"after_next_close", newOpen + newClose, "newer", newClose, len(newOpen + newClose)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var detail journalUpdateEvidence
+			if _, err := parseJournalFile(strings.NewReader(row.input), &detail); err != nil {
+				t.Fatal(err)
+			}
+			if detail.closureID != row.id || detail.closureLine != row.close || detail.closureEnd != int64(row.end) {
+				t.Fatal("closing bytes or owner did not follow the parsed update close")
+			}
+		})
+	}
+}
+
 func TestJournalRejectsUnfencedOrMismatchedRecords(t *testing.T) {
 	now := time.Now().UTC()
 	begin := journalEntry{Operation: "start", Step: "operation", State: "started", At: now}

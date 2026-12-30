@@ -48,11 +48,15 @@ func journalUpdateTestStep(step, state string) string {
 }
 
 func journalUpdateTestClosed() string {
+	return journalUpdateTestPrefix(2*len(journalUpdateTestSteps)) + journalUpdateTestStep("operation", "done")
+}
+
+func journalUpdateTestPrefix(lines int) string {
 	history := journalUpdateTestOpen(journalUpdateTestID)
-	for _, step := range journalUpdateTestSteps {
-		history += journalUpdateTestStep(step, "started") + journalUpdateTestStep(step, "done")
+	for i := range lines {
+		history += journalUpdateTestStep(journalUpdateTestSteps[i/2], [...]string{"started", "done"}[i%2])
 	}
-	return history + journalUpdateTestStep("operation", "done")
+	return history
 }
 
 func assertJournalUpdateProgress(t *testing.T, progress journalProgress, operation, step string, durable int, torn, contentOK bool) {

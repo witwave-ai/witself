@@ -372,6 +372,7 @@ func windowsPrivateTempName(name string) bool {
 type atomicRecordPolicy struct {
 	invalid, create, persist error
 	beforeWrite              func(*os.File)
+	syncRecordDirectory      func(string) error
 }
 
 func writeAtomicBytesOnce(path string, data []byte, beforeRename func() error) error {
@@ -446,6 +447,9 @@ func writeAtomicRecord(path string, data []byte, beforeRename, check func() erro
 	}
 	if err := check(); err != nil {
 		return err
+	}
+	if policy.syncRecordDirectory != nil {
+		return policy.syncRecordDirectory(filepath.Dir(path))
 	}
 	return syncDirectory(filepath.Dir(path))
 }
@@ -591,13 +595,16 @@ func (c *Cell) readJournal(ctx context.Context, evidence ...*journalUpdateEviden
 }
 
 type journalUpdateEvidence struct {
-	ctx     context.Context
-	history map[string]bool // ID to closed, including earlier operations
-	lines   []string        // exact LF-terminated progress lines of the last update
-	tail    string          // bytes before trailing crash zero-fill
-	padding int64
-	prefix  hash.Hash
-	compat  bool // historical private record helpers only
+	ctx         context.Context
+	history     map[string]bool // ID to closed, including earlier operations
+	lines       []string        // exact LF-terminated progress lines of the last update
+	closureID   string          // operation that wrote the most recent update closing line
+	closureLine string
+	closureEnd  int64  // position immediately after that line's LF
+	tail        string // bytes before trailing crash zero-fill
+	padding     int64
+	prefix      hash.Hash
+	compat      bool // historical private record helpers only
 }
 
 const journalUpdateProgressLimit = 18
@@ -746,10 +753,15 @@ func parseJournalFile(r io.Reader, evidence ...*journalUpdateEvidence) (journalP
 			}
 			if detail != nil && update {
 				if end {
-					progress.updateComplete = true
 					if !compat {
+						if len(detail.lines) == journalUpdateProgressLimit-1 {
+							return progress, errors.New("invalid local cell update closing line")
+						}
 						detail.history[progress.updateID] = true
+						detail.closureID, detail.closureLine = progress.updateID, string(line)
+						detail.closureEnd = progress.durableBytes + int64(len(line))
 					}
+					progress.updateComplete = true
 				} else if !compat {
 					detail.lines = append(detail.lines, string(line))
 				}

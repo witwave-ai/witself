@@ -28,8 +28,6 @@ type updateLog struct {
 	cleanup    *Interruption
 	competing  bool
 	tornOpener bool
-
-	closureLine string
 }
 
 // readUpdateLog observes the complete prefix and the cleanup mark. A holder
@@ -91,13 +89,6 @@ func (c *Cell) observeUpdateLog(ctx context.Context, f *os.File) (updateLog, err
 	log.tornOpener = log.tornTail && log.pending == nil
 	if log.length != log.durableBytes+int64(len(log.tail))+log.padding {
 		return log, errUpdatePartialState
-	}
-	if log.updateComplete && log.pending == nil && !log.tornTail {
-		last := make([]byte, min(log.length, 64*1024))
-		if _, err := f.ReadAt(last, log.length-int64(len(last))); err != nil {
-			return log, errUpdatePartialState
-		}
-		log.closureLine = string(last[bytes.LastIndexByte(last[:len(last)-1], '\n')+1:])
 	}
 	if err := c.observeUpdateLogCleanup(ctx, &log); err != nil {
 		return log, err

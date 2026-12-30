@@ -77,18 +77,23 @@ func TestUpdateLineAllows(t *testing.T) {
 		absent        bool
 		want          error
 		unreadable    bool
+		sync          bool
 	}{
 		{name: "journal_absent", absent: true},
 		{name: "journal_empty"},
 		{name: "closed_start", journal: start + journalUpdateTestLine("start", "operation", "done", "")},
 		{name: "open_start", journal: start},
-		{name: "closed_update", journal: journalUpdateTestClosed()},
+		{name: "closed_update", journal: journalUpdateTestClosed(), sync: true},
+		{name: "ordinary_after_close", journal: journalUpdateTestClosed() + start + journalUpdateTestLine("start", "operation", "done", "")},
 		{name: "open_update", journal: open, want: ErrUpdateOpen},
 		{name: "open_update_with_progress", journal: open + journalUpdateTestStep(journalUpdateTestSteps[0], "started"), want: ErrUpdateOpen},
 		{name: "open_update_torn_progress", journal: open + `{"operation":"update","step":`, want: ErrUpdateOpen},
 		{name: "torn_opener", journal: strings.TrimSuffix(open, "\n")},
-		{name: "torn_opener_after_update", journal: journalUpdateTestClosed() + strings.TrimSuffix(open, "\n")},
+		{name: "torn_opener_after_update", journal: journalUpdateTestClosed() + strings.TrimSuffix(open, "\n"), sync: true},
 		{name: "second_update_open", journal: journalUpdateTestClosed() + journalUpdateTestOpen(journalUpdateTestID+"-2"), want: ErrUpdateOpen},
+		{name: "duplicate_opener", journal: journalUpdateTestClosed() + open, unreadable: true},
+		{name: "unpaired_progress", journal: open + journalUpdateTestStep("prepared", "done"), unreadable: true},
+		{name: "invalid_closing_count", journal: journalUpdateTestPrefix(17) + journalUpdateTestStep("operation", "done"), unreadable: true},
 		{name: "damaged", journal: "not a record\n", unreadable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -98,9 +103,21 @@ func TestUpdateLineAllows(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !tc.absent {
-				if err := os.WriteFile(path, []byte(tc.journal), 0o600); err != nil {
+				if err := testWriteFile(path, []byte(tc.journal), 0o600); err != nil {
 					t.Fatal(err)
 				}
+			}
+			original := syncFile
+			t.Cleanup(func() { syncFile = original })
+			syncs := 0
+			syncFile = func(f *os.File) error {
+				syncs++
+				opened, openedErr := f.Stat()
+				named, namedErr := os.Lstat(path)
+				if openedErr != nil || namedErr != nil || !os.SameFile(opened, named) {
+					t.Fatal("guard synced a different file")
+				}
+				return original(f)
 			}
 			err := c.updateLineAllows(t.Context())
 			switch {
@@ -108,6 +125,9 @@ func TestUpdateLineAllows(t *testing.T) {
 				t.Fatalf("a damaged journal answered %v", err)
 			case !tc.unreadable && err != tc.want:
 				t.Fatalf("answer = %v, want %v", err, tc.want)
+			}
+			if syncs > 1 || (syncs == 1) != tc.sync {
+				t.Fatalf("guard synced the journal %d times, want sync=%t", syncs, tc.sync)
 			}
 			if tc.absent {
 				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -173,5 +193,98 @@ func TestServiceRegistrationAdmissionReadsOnly(t *testing.T) {
 			}
 			serviceMaintenanceUnchanged(t, c, before)
 		})
+	}
+}
+
+func TestUpdateLineAllowsSettlesClosure(t *testing.T) {
+	for _, row := range []struct {
+		name, input string
+		sync        func(*testing.T, *os.File)
+	}{
+		{
+			name:  "changed_prefix",
+			input: journalUpdateTestClosed(),
+			sync: func(t *testing.T, f *os.File) {
+				// Change an earlier timestamp without changing the length, parsed
+				// operation, closing line or validity of any progress pair.
+				offset := int64(strings.Index(journalUpdateTestOpen(journalUpdateTestID), ".123Z"))
+				if _, err := f.WriteAt([]byte(".124Z"), offset); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "changed_suffix",
+			input: journalUpdateTestClosed() + "{",
+			sync: func(t *testing.T, f *os.File) {
+				if _, err := f.WriteAt([]byte("["), int64(len(journalUpdateTestClosed()))); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "changed_padding",
+			input: journalUpdateTestClosed() + "{\x00",
+			sync: func(t *testing.T, f *os.File) {
+				if _, err := f.WriteAt([]byte{0}, int64(len(journalUpdateTestClosed())+2)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:  "exchanged_file",
+			input: journalUpdateTestClosed(),
+			sync: func(t *testing.T, f *os.File) {
+				path := f.Name()
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := testWriteFile(path, []byte(journalUpdateTestClosed()), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{name: "sync_failure", input: journalUpdateTestClosed()},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := unitCell(t)
+			repairSeed(t, c, row.input)
+			original := syncFile
+			t.Cleanup(func() { syncFile = original })
+			syncFile = func(f *os.File) error {
+				if row.sync == nil {
+					return errors.New("injected journal sync failure")
+				}
+				row.sync(t, f)
+				return original(f)
+			}
+			if err := c.updateLineAllows(t.Context()); err == nil || err.Error() != "cannot settle local cell journal" {
+				t.Fatalf("guard admitted an unsettled journal: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateJournalClosureRefusesOtherFileBeforeSync(t *testing.T) {
+	c, _ := unitCell(t)
+	repaired := journalUpdateTestClosed()
+	repairSeed(t, c, repaired)
+	path := c.path("journal", "operations.jsonl")
+	seen, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	repairSeed(t, c, repaired)
+	original := syncFile
+	t.Cleanup(func() { syncFile = original })
+	syncFile = func(*os.File) error {
+		t.Fatal("guard synced a file other than the one it first read")
+		return nil
+	}
+	if err := c.settleUpdateJournalClosure(t.Context(), seen, &journalUpdateEvidence{}); err == nil {
+		t.Fatal("guard accepted a different file")
 	}
 }

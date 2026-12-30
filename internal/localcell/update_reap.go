@@ -74,7 +74,7 @@ func readUpdateHistoryNames(ctx context.Context, dir string, want os.FileInfo) (
 }
 
 func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateReapInventory, err error) {
-	if !s.checkUpdateStore(ctx) {
+	if !s.checkReadUpdateStore(ctx) {
 		return view, errUpdateStoreScope
 	}
 	view.log, err = s.cell.readUpdateLog(ctx)
@@ -150,7 +150,7 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 		view.folders = append(view.folders, folder)
 	}
 	if _, err := s.readUpdateStageMembers(ctx, parent, names); err != nil ||
-		!s.checkUpdateStore(ctx) || !sameUpdateReapDir(parent, view.parent) ||
+		!s.checkReadUpdateStore(ctx) || !sameUpdateReapDir(parent, view.parent) ||
 		view.tickets != nil && !sameUpdateReapDir(filepath.Join(parent, "tickets"), view.tickets) {
 		return view, errUpdateStoreRecord
 	}
@@ -217,6 +217,7 @@ func (s updateStore) readUpdateReapFolder(ctx context.Context, dir string, count
 		if err != nil {
 			return false
 		}
+		raw = bytes.TrimRight(raw, "\x00")
 		switch len(names) {
 		case 1:
 			prefix := []byte(`{"version":` + strconv.Itoa(updatePlanVersion) + `,"journal_digest":"` + update.Digest(records[0]) +
@@ -258,6 +259,9 @@ func sameUpdateReapDir(path string, want os.FileInfo) bool {
 
 // reapUpdatePreparations clears the reaping prerequisite for the next spend.
 func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
+	if !s.checkUpdateStore(ctx) {
+		return errUpdateStoreRecord
+	}
 	view, err := s.readUpdateReapInventory(ctx)
 	if err != nil || !view.log.updateReapIdle() {
 		return errUpdateStoreRecord

@@ -87,7 +87,13 @@ func updateReapResume(t *testing.T, s updateStore) updateStore {
 
 func TestUpdateReapWriterCuts(t *testing.T) {
 	for index, name := range updatePreparationNames {
-		for cut, step := range []string{"no_record", "temp_create", "partial_write", "full_write", "temp_sync", "temp_close", "rename", "directory_sync"} {
+		for cut, step := range []string{"no_record", "temp_create", "partial_write", "full_write", "temp_sync", "temp_close", "rename", "directory_sync", "zero_filled_write"} {
+			if step == "zero_filled_write" {
+				if index == 0 {
+					continue // No prior record identifies the pending journal image.
+				}
+				cut = 2
+			}
 			t.Run(name+"/"+step, func(t *testing.T) {
 				s := newUpdateStoreFixture(t)
 				p := updateStorePreparationFixture(t, &s)
@@ -104,7 +110,11 @@ func TestUpdateReapWriterCuts(t *testing.T) {
 					updateHoldCheck(t, err)
 					if cut >= 2 {
 						raw := records[index]
-						if cut == 2 {
+						if step == "zero_filled_write" {
+							padded := make([]byte, len(raw))
+							copy(padded, raw[:len(raw)/2])
+							raw = padded
+						} else if cut == 2 {
 							raw = raw[:len(raw)/2]
 						}
 						_, err := pending.Write(raw)
@@ -812,6 +822,11 @@ func TestUpdateReapUnknownRefusesAll(t *testing.T) {
 		{"foreign_pending_preparation_commitment", func(t *testing.T, p updatePreparation, dir string) {
 			p.BindingPlan = strings.Repeat("e", 64)
 			writeUpdateReapPendingPreparation(t, dir, p)
+		}},
+		{"oversized_zero_filled_preparation", func(t *testing.T, _ updatePreparation, dir string) {
+			path := filepath.Join(dir, ".pending-1")
+			updateHoldCheck(t, os.Rename(filepath.Join(dir, updatePreparationName), path))
+			updateHoldCheck(t, os.Truncate(path, updateStoreMaxBytes+1))
 		}},
 		{"impossible_pending_plan", func(t *testing.T, _ updatePreparation, dir string) {
 			path := filepath.Join(dir, updatePlanName)

@@ -11,7 +11,7 @@ import (
 
 func TestUpdateTxnWrittenHealthProof(t *testing.T) {
 	const healthRevision = updateTxnEventLimit - 2
-	writer := newUpdateProgressFixture(t)
+	writer, updateTxnTestHealthProof := newUpdateProgressHealthFixture(t, healthRevision)
 	for _, event := range writer.events[:healthRevision] {
 		updateHoldCheck(t, writer.append(t, event, progressTestLine(event)))
 	}

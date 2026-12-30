@@ -55,7 +55,7 @@ type updateStore struct {
 	issued    int
 	operation string
 
-	stageInstallation updateStageInstallationHold
+	installation updateInstallationHold
 }
 
 func newUpdateStore(ctx context.Context, c *Cell, hold *UpdateHold) (updateStore, error) {
@@ -77,7 +77,14 @@ func (s updateStore) underUpdateColdSource(source updateColdSource) (updateStore
 }
 
 func (s updateStore) checkUpdateStore(ctx context.Context) bool {
-	if s.stageInstallation != nil && s.stageInstallation.RevalidateInstallation(ctx, s.scope.Root) != nil {
+	return !missingUpdateColdHold(s.installation) && s.checkReadUpdateStore(ctx)
+}
+
+func (s updateStore) checkReadUpdateStore(ctx context.Context) bool {
+	if s.cell == nil || s.hold == nil {
+		return false
+	}
+	if !missingUpdateColdHold(s.installation) && s.installation.RevalidateInstallation(ctx, s.scope.Root) != nil {
 		s.hold.failUpdatePublication(errUpdateStoreScope)
 		return false
 	}
@@ -241,7 +248,10 @@ func (s *updateStore) spendUpdateGeneration(ctx context.Context, minimum int) (i
 	s.issued, s.operation = counter.Value, operation
 	return counter.Value, nil
 }
-func (s updateStore) writeUpdateStoreRecord(ctx context.Context, path string, prior, next []byte) error {
+
+var syncUpdateStoreDirectory = syncDirectory
+
+func (s updateStore) writeUpdateStoreRecord(ctx context.Context, path string, prior, next []byte) (err error) {
 	dir := filepath.Dir(path)
 	lost := false
 	check := func() error {
@@ -258,7 +268,16 @@ func (s updateStore) writeUpdateStoreRecord(ctx context.Context, path string, pr
 		}
 		return errUpdateStoreRecord
 	}
-	policy := atomicRecordPolicy{invalid: errUpdateStoreRecord, create: errUpdateStoreRecord, persist: errUpdateStoreRecord}
+	effected := false
+	defer func() {
+		if effected {
+			s.hold.failUpdatePublication(err)
+		}
+	}()
+	policy := atomicRecordPolicy{
+		invalid: errUpdateStoreRecord, create: errUpdateStoreRecord, persist: errUpdateStoreRecord,
+		beforeWrite: func(*os.File) { effected = true }, syncRecordDirectory: syncUpdateStoreDirectory,
+	}
 	if len(next) > updateStoreMaxBytes || check() != nil || checkPrior() != nil ||
 		writeAtomicRecord(path, next, checkPrior, check, policy) != nil {
 		return errUpdateStoreRecord
@@ -271,7 +290,7 @@ func (s updateStore) writeUpdateStoreRecord(ctx context.Context, path string, pr
 
 // A surviving final image was file-synced before rename. Settle its directory
 // entry and reread it before using it as a prerequisite for another write.
-func (s updateStore) ensureUpdateStoreRecord(ctx context.Context, path string, next []byte) error {
+func (s updateStore) ensureUpdateStoreRecord(ctx context.Context, path string, next []byte) (err error) {
 	dir := filepath.Dir(path)
 	if !s.checkUpdateStore(ctx) || privateDir(dir, false) != nil {
 		return errUpdateStoreRecord
@@ -280,7 +299,11 @@ func (s updateStore) ensureUpdateStoreRecord(ctx context.Context, path string, n
 	if errors.Is(err, os.ErrNotExist) {
 		return s.writeUpdateStoreRecord(ctx, path, nil, next)
 	}
-	if err != nil || !bytes.Equal(got, next) || !s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(dir) != nil {
+	if err != nil || !bytes.Equal(got, next) || !s.checkUpdateStore(ctx) {
+		return errUpdateStoreRecord
+	}
+	defer func() { s.hold.failUpdatePublication(err) }()
+	if syncUpdateJournalDirectory(dir) != nil {
 		return errUpdateStoreRecord
 	}
 	if got, err = readUpdateStoreBytes(ctx, path); !s.checkUpdateStore(ctx) || err != nil || !bytes.Equal(got, next) {
@@ -511,7 +534,7 @@ func (s updateStore) observeUpdatePreparation(ctx context.Context, dir string, e
 	if pending != "" {
 		i := len(entries)
 		raw, _, err := readUpdateStoreFileLimited(ctx, filepath.Join(dir, pending), updateStoreRecordLimit(updatePreparationNames[i]))
-		if err != nil || !bytes.HasPrefix(expected[i], raw) {
+		if err != nil || !bytes.HasPrefix(expected[i], bytes.TrimRight(raw, "\x00")) {
 			return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
 		}
 	}

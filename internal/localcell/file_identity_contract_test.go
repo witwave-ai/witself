@@ -58,6 +58,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"update_postgres_linux.go":           {1, 0}, // Linux compares held directories with the descriptors reopened without following links.
 	"update_reap.go":                     {6, 0}, // Linux pins the paged listing and rechecks the updates parent, tickets and operation directories before removals.
 	"update_record.go":                   {2, 1},
+	"update_writer.go":                   {2, 0}, // Compare the first read's descriptor with the flush descriptor, then the flush descriptor with the journal name.
 }
 
 type fileIdentitySite struct {
@@ -682,6 +683,10 @@ func TestFileIdentitySourceContractRejectsMutations(t *testing.T) {
 		{"inventory_update_switch_prior_reopen_removed", "trust/managed_publication_unix.go", " || !os.SameFile(prior, named)", "",
 			nil, true, false, false, false},
 		{"inventory_update_closure_directory_removed", "update_log.go", "!os.SameFile(current.directory, after.directory) || ", "",
+			nil, true, false, false, false},
+		{"inventory_ordinary_update_closure_file_removed", "update_writer.go", " || !os.SameFile(seen, opened)", "",
+			nil, true, false, false, false},
+		{"inventory_ordinary_update_closure_name_removed", "update_writer.go", " || !os.SameFile(opened, named)", "",
 			nil, true, false, false, false},
 		{"inventory_update_settlement_reopen_removed", "trust/update_session_linux.go", " || !os.SameFile(identity, reopened)", "",
 			nil, true, false, false, false},

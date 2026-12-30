@@ -1,8 +1,11 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"os"
 )
 
 // ErrUpdateOpen says that an update of the installation has begun and has not
@@ -73,12 +76,41 @@ func (c *Cell) OrdinaryWriterAdvice(ctx context.Context, revalidate func(context
 // A journal that cannot be read admits nothing. A torn last line opens
 // nothing. Another open operation is the caller's own matter.
 func (c *Cell) updateLineAllows(ctx context.Context) error {
-	progress, err := c.readJournal(ctx)
+	evidence := journalUpdateEvidence{ctx: ctx, prefix: sha256.New()}
+	progress, err := c.readJournal(ctx, &evidence)
 	if err != nil {
 		return err
 	}
 	if progress.pending != nil && progress.pending.Operation == "update" {
 		return ErrUpdateOpen
+	}
+	if evidence.closureLine != "" && evidence.closureEnd == progress.durableBytes {
+		return c.settleUpdateJournalClosure(ctx, progress.readFile, &evidence)
+	}
+	return ctx.Err()
+}
+
+func (c *Cell) settleUpdateJournalClosure(ctx context.Context, seen os.FileInfo, evidence *journalUpdateEvidence) error {
+	refused := errors.New("cannot settle local cell journal")
+	path := c.path("journal", "operations.jsonl")
+	// Sync needs a write handle on Windows. Open it only for an observed close.
+	f, err := openRegularWriter(ctx, path, os.O_RDWR, 0, refused, refused)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(seen, opened) || syncFile(f) != nil {
+		return refused
+	}
+	again := journalUpdateEvidence{ctx: ctx, prefix: sha256.New()}
+	if _, err := parseJournalFile(f, &again); err != nil {
+		return err
+	}
+	named, err := os.Lstat(path)
+	if err != nil || !os.SameFile(opened, named) || !bytes.Equal(evidence.prefix.Sum(nil), again.prefix.Sum(nil)) ||
+		evidence.tail != again.tail || evidence.padding != again.padding {
+		return refused
 	}
 	return ctx.Err()
 }

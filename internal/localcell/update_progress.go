@@ -65,10 +65,17 @@ func (r updateProgressRecord) event(subject updateTxnSubject) updateTxnEvent {
 type updateProgressProof struct {
 	Version     int
 	Event, Kind string
+	Subject     string
 	Body        []byte
 }
 
 func updateProgressDigest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
+
+func updateProgressProofSubject(event updateTxnEvent, number int) string {
+	subject, previous := event.subject, event.previous
+	return update.Digest(fmt.Appendf(nil, "update-progress-proof-v1 %q %q %d %q %d %q %d",
+		subject.key.installation, subject.key.operation, subject.key.generation, subject.intent, number, previous.id, previous.revision))
+}
 
 func validUpdateProgressLine(event updateTxnEvent, line string) bool {
 	entry, canonical := canonicalUpdateLogLine(line)
@@ -96,13 +103,14 @@ func readUpdateProgressRecord[T updateProgressRecord | updateProgressProof | upd
 }
 
 type updateProgressObservation struct {
-	progress  updateTxnProgress
-	suffix    updateLogSuffix
-	proposed  updateTxnEvent
-	replay    updateProgressReplay
-	acked     bool
-	cache     string
-	completed updateState
+	preparation *updatePreparation
+	progress    updateTxnProgress
+	suffix      updateLogSuffix
+	proposed    updateTxnEvent
+	replay      updateProgressReplay
+	acked       bool
+	cache       string
+	completed   updateState
 }
 
 // A proof without its event records only the bytes and identity available for replay.
@@ -111,30 +119,42 @@ type updateProgressReplay struct {
 	event, proof string
 }
 
-func validateUpdateAcknowledgment(event updateTxnEvent, ack updateFenceAcknowledgment) bool {
+func validateUpdateAcknowledgment(event updateTxnEvent, ack updateFenceAcknowledgment, stopEpoch uint64) bool {
 	return ack.InstallationID == event.subject.key.installation && ack.Fence == event.subject.owner.fence &&
 		ack.Previous == (updateProgressLink{event.previous.id, event.previous.revision}) &&
-		ack.JournalRevision != 0 && update.PreparationWitness(ack.Evaluator).Valid()
+		ack.JournalRevision == stopEpoch && update.PreparationWitness(ack.Evaluator).Valid()
 }
 
-func validateUpdateProgressProof(proof updateProgressProof, event updateTxnEvent, number int) bool {
-	if proof.Version != updateTxnVersion || !updateTxnIDs(proof.Event, proof.Kind) {
+func validateUpdateProgressProof(proof updateProgressProof, event updateTxnEvent, number int, stopEpoch uint64) bool {
+	if proof.Version != updateTxnVersion || !updateTxnIDs(proof.Event, proof.Kind) || proof.Subject != updateProgressProofSubject(event, number) {
 		return false
 	}
 	if number != 6 {
 		return true
 	}
 	var ack updateFenceAcknowledgment
-	if proof.Kind != updateAcknowledgmentProofKind || json.Unmarshal(proof.Body, &ack) != nil || !validateUpdateAcknowledgment(event, ack) {
+	if proof.Kind != updateAcknowledgmentProofKind || json.Unmarshal(proof.Body, &ack) != nil || !validateUpdateAcknowledgment(event, ack, stopEpoch) {
 		return false
 	}
 	body, err := json.Marshal(ack)
 	return err == nil && bytes.Equal(body, proof.Body)
 }
 
+func (c *Cell) updateProgressFenceAllows(ctx context.Context, number uint64, fence maintenanceFence) bool {
+	if number == 1 {
+		return c.updateFenceAbsent()
+	}
+	raw, err := readUpdateStoreBytes(ctx, c.path("journal", "maintenance.json"))
+	return err == nil && bytes.Equal(raw, updateMaintenanceBytes(fence))
+}
+
 // The scan sees only complete lines. An admitted torn proposal is returned
 // separately so a holder can settle the prefix before relying on it.
 func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject updateTxnSubject) (updateProgressObservation, error) {
+	return c.observeUpdateProgressPrefix(ctx, log, subject, false)
+}
+
+func (c *Cell) observeUpdateProgressPrefix(ctx context.Context, log updateLog, subject updateTxnSubject, completeOnly bool) (updateProgressObservation, error) {
 	var seen updateProgressObservation
 	if !updateTxnSameSubject(subject, subject) || log.competing || log.pending == nil ||
 		log.pending.Operation != "update" || log.updateID != subject.key.operation || len(log.lines) > updateTxnEventLimit {
@@ -142,8 +162,11 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 	}
 	parent := c.path("journal", "updates")
 	dir := filepath.Join(parent, subject.key.operation)
-	if privateDir(c.path("journal"), false) != nil || privateDir(parent, false) != nil || privateDir(dir, false) != nil ||
-		!c.matchesUpdatePreparation(ctx, dir, subject) {
+	if privateDir(c.path("journal"), false) != nil || privateDir(parent, false) != nil || privateDir(dir, false) != nil {
+		return seen, errUpdateProgress
+	}
+	prep, matches := c.matchesUpdatePreparation(ctx, dir, subject)
+	if !matches {
 		return seen, errUpdateProgress
 	}
 	names, err := os.ReadDir(dir)
@@ -164,15 +187,23 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 
 	seen.progress.tail, seen.progress.head.id = updateTxnTailObserved, subject.intent
 	for i := range next {
+		if completeOnly && i == len(log.lines) {
+			break
+		}
 		var record updateProgressRecord
 		_, err := readUpdateProgressRecord(ctx, filepath.Join(dir, updateProgressName("event", i+1)), &record)
 		var proof updateProgressProof
 		raw, proofErr := readUpdateProgressRecord(ctx, filepath.Join(dir, updateProgressName("proof", i+1)), &proof)
+		proofScope := updateTxnEvent{subject: subject, previous: seen.progress.head}
+		if i == len(log.lines) && (!errors.Is(err, os.ErrNotExist) || !errors.Is(proofErr, os.ErrNotExist)) &&
+			!c.updateProgressFenceAllows(ctx, uint64(i+1), prep.Fence) {
+			return updateProgressObservation{}, errUpdateProgress
+		}
 		if i == len(log.lines) && errors.Is(err, os.ErrNotExist) {
 			if errors.Is(proofErr, os.ErrNotExist) {
 				break
 			}
-			if proofErr != nil || !validateUpdateProgressProof(proof, updateTxnEvent{subject: subject, previous: seen.progress.head}, i+1) {
+			if proofErr != nil || !validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch) {
 				return updateProgressObservation{}, errUpdateProgress
 			}
 			seen.replay = updateProgressReplay{number: i + 1, event: proof.Event, proof: string(raw)}
@@ -180,7 +211,7 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 		}
 		event := record.event(subject)
 		if err != nil || newUpdateProgressRecord(event, record.Line) != record ||
-			proofErr != nil || !validateUpdateProgressProof(proof, event, i+1) ||
+			proofErr != nil || !validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch) ||
 			proof.Event != event.link.id || updateProgressDigest(raw) != event.proof ||
 			event.link.revision != uint64(i+1) || !validUpdateProgressLine(event, record.Line) {
 			return updateProgressObservation{}, errUpdateProgress
@@ -212,24 +243,51 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 	}
 	seen.cache = string(cache)
 	seen.completed = scanned.completed
+	seen.preparation = &prep
 	return seen, nil
 }
 
 // Only the held flush and subsequent observation establish a settled prefix.
 func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log updateLog, subject updateTxnSubject, store *updateStore) (updateProgressObservation, error) {
+	if !validUpdateOperationID(subject.key.operation) {
+		return updateProgressObservation{}, errUpdateProgress
+	}
 	var suffix updateLogSuffix
-	if log.tornTail {
-		observed, err := c.observeUpdateProgress(ctx, log, subject)
+	closed := log.updateComplete && log.pending == nil
+	path := c.path("journal", "updates", subject.key.operation, "terminal.json")
+	_, terminalErr := os.Lstat(path)
+	terminal := !errors.Is(terminalErr, os.ErrNotExist)
+	if log.tornTail || closed || terminal {
+		prefix := log
+		prefix.tornTail = false
+		if closed {
+			prefix.pending = &Interruption{Operation: "update"}
+		}
+		observed, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal || closed)
 		if err != nil {
 			return updateProgressObservation{}, err
 		}
 		suffix = observed.suffix
+		if terminal || closed {
+			record, _, err := readUpdateTerminal(ctx, path, *observed.preparation, observed.progress.head, "")
+			closing := record.logSuffix()
+			if err != nil || (closed || log.tornTail) && !c.updateFenceAbsent() ||
+				closed && (log.closureID != closing.operationID || log.closureLine != closing.line) {
+				return updateProgressObservation{}, errUpdateProgress
+			}
+			suffix = closing
+		} else if suffix.line == "" {
+			return updateProgressObservation{}, errUpdateProgress
+		}
 	}
 	log, err := c.settleUpdateLog(ctx, hold, log, suffix, store)
 	if err != nil {
 		return updateProgressObservation{}, err
 	}
-	seen, err := c.observeUpdateProgress(ctx, log, subject)
+	if closed {
+		log.pending = &Interruption{Operation: "update"}
+	}
+	seen, err := c.observeUpdateProgressPrefix(ctx, log, subject, terminal)
 	if err != nil {
 		return updateProgressObservation{}, err
 	}
@@ -254,8 +312,22 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 		!validUpdateProgressLine(event, line) || event.link.revision != 6 && (!validUpdateOperationID(kind) || len(body) > updateStoreMaxBytes) {
 		return errUpdateProgress
 	}
-	if event.link.revision == 6 {
-		if ack.source != s.cold || !validateUpdateAcknowledgment(event, ack) {
+	log, err := s.cell.readUpdateLog(ctx)
+	if err != nil {
+		return errUpdateProgress
+	}
+	seen, err := s.cell.observeUpdateProgress(ctx, log, subject)
+	if err != nil {
+		return err
+	}
+	revision, head := event.link.revision, seen.progress.head.revision
+	dir := s.cell.path("journal", "updates", subject.key.operation)
+	if _, err := os.Lstat(filepath.Join(dir, "terminal.json")); !errors.Is(err, os.ErrNotExist) ||
+		!s.cell.updateProgressFenceAllows(ctx, revision, seen.preparation.Fence) {
+		return errUpdateProgress
+	}
+	if revision == 6 {
+		if ack.source != s.cold || !validateUpdateAcknowledgment(event, ack, seen.preparation.StopEpoch) {
 			return errUpdateProgress
 		}
 		kind = updateAcknowledgmentProofKind
@@ -264,7 +336,8 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 			return errUpdateProgress
 		}
 	}
-	proof, err := json.Marshal(updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: kind, Body: body})
+	proof, err := json.Marshal(updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: kind,
+		Subject: updateProgressProofSubject(event, int(revision)), Body: body})
 	if err != nil || len(proof) > updateStoreMaxBytes {
 		return errUpdateProgress
 	}
@@ -277,15 +350,6 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 	if err != nil {
 		return errUpdateProgress
 	}
-	log, err := s.cell.readUpdateLog(ctx)
-	if err != nil {
-		return errUpdateProgress
-	}
-	seen, err := s.cell.observeUpdateProgress(ctx, log, subject)
-	if err != nil {
-		return err
-	}
-	revision, head := event.link.revision, seen.progress.head.revision
 	switch {
 	case revision == head && head > 0 && seen.proposed == (updateTxnEvent{}):
 		if seen.progress.entries[head-1] != event || log.lines[head-1] != line {
@@ -316,7 +380,6 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 	if err != nil {
 		return errUpdatePartialState
 	}
-	dir := s.cell.path("journal", "updates", subject.key.operation)
 	if err := s.ensureUpdateStoreRecord(ctx, filepath.Join(dir, updateProgressName("proof", int(revision))), proof); err != nil {
 		return err
 	}

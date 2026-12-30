@@ -32,6 +32,10 @@ func newUpdateTerminalFixture(t *testing.T, direction string, events int) *updat
 		updateHoldCheck(t, f.append(t, event, line))
 		f.prefix += line
 	}
+	if events >= 2 {
+		// Terminal recovery starts from the surviving prefix with a lost fence.
+		updateHoldCheck(t, os.Remove(f.fence))
+	}
 	return f
 }
 
@@ -211,7 +215,7 @@ func TestUpdateTerminalChecksHoldAfterFenceRemoval(t *testing.T) {
 }
 
 func TestUpdateTerminalRefusals(t *testing.T) {
-	for _, name := range []string{"other_direction", "ahead", "last_link", "foreign_operation", "foreign_data",
+	for _, name := range []string{"missing_direction", "other_direction", "ahead", "last_link", "foreign_operation", "foreign_data",
 		"foreign_generation", "foreign_fence", "foreign_suffix", "foreign_protected_suffix", "foreign_end", "noncanonical", "invalid_writer", "missing_time",
 		"unproved_settlement", "incomplete_commit", "committed_prefix_abort"} {
 		t.Run(name, func(t *testing.T) {
@@ -224,6 +228,8 @@ func TestUpdateTerminalRefusals(t *testing.T) {
 			f.step(t, updateTerminalWritten)
 			record, raw := f.terminal(t)
 			switch name {
+			case "missing_direction":
+				f.direction = ""
 			case "other_direction":
 				record.Direction = updateTerminalCommitted
 			case "ahead":
@@ -306,44 +312,89 @@ func TestUpdateTerminalSuccessorReplaysFence(t *testing.T) {
 }
 
 func TestUpdateTerminalClosingLineEveryByteCut(t *testing.T) {
-	f := newUpdateTerminalFixture(t, updateTerminalAborted, 0)
-	f.step(t, updateTerminalFenceReplayed)
-	f.step(t, updateTerminalWritten)
-	f.step(t, updateTerminalFenceRemoved)
-	f.step(t, updateTerminalClosed)
-	journal := f.cell.path(repairLog)
-	full := updateLogContents(t, journal)
-	line, found := strings.CutPrefix(full, f.prefix)
-	record, protected := f.terminal(t)
-	if !found || line != updateTerminalLine(record.At) {
-		t.Fatal("terminal did not publish the protected closing line")
-	}
-	updateHoldCheck(t, f.hold.Close())
+	for _, row := range []struct {
+		direction string
+		events    int
+	}{
+		{updateTerminalAborted, 0},
+		{updateTerminalCommitted, updateTxnEventLimit},
+	} {
+		t.Run(row.direction, func(t *testing.T) {
+			f := newUpdateTerminalFixture(t, row.direction, row.events)
+			f.step(t, updateTerminalFenceReplayed)
+			f.step(t, updateTerminalWritten)
+			f.step(t, updateTerminalFenceRemoved)
+			f.step(t, updateTerminalClosed)
+			journal := f.cell.path(repairLog)
+			full := updateLogContents(t, journal)
+			line, found := strings.CutPrefix(full, f.prefix)
+			record, protected := f.terminal(t)
+			if !found || line != updateTerminalLine(record.At) {
+				t.Fatal("terminal did not publish the protected closing line")
+			}
+			updateHoldCheck(t, f.hold.Close())
 
-	for cut := 0; cut <= len(line); cut++ {
-		t.Run(fmt.Sprintf("byte_%03d", cut), func(t *testing.T) {
-			repairSeed(t, f.cell, f.prefix+line[:cut])
-			successor := openUpdateStoreFixture(t, f.cell)
-			raw, err := readUpdateStoreBytes(t.Context(), filepath.Join(f.dir, "preparation.json"))
-			updateHoldCheck(t, err)
-			prep, err := successor.decodeUpdatePreparation(raw)
-			updateHoldCheck(t, err)
-			steps := []updateTerminalStep{updateTerminalClosed}
-			if cut < len(line) {
-				steps = []updateTerminalStep{updateTerminalFenceReplayed, updateTerminalFenceRemoved, updateTerminalClosed}
+			for cut := 0; cut <= len(line); cut++ {
+				t.Run(fmt.Sprintf("byte_%03d", cut), func(t *testing.T) {
+					repairSeed(t, f.cell, f.prefix+line[:cut])
+					f.updateStore = openUpdateStoreFixture(t, f.cell)
+					if row.direction == updateTerminalCommitted {
+						f.bindStopped(t)
+					}
+					subject := f.events[0].subject
+					log := updateLogObserve(t, f.cell)
+					seen, err := f.cell.settleUpdateProgress(t.Context(), f.hold, log, subject, &f.updateStore)
+					if err != nil || seen.progress.tail != updateTxnCleanTail || seen.progress.head.revision != uint64(row.events) {
+						t.Fatal("first recovery read did not settle the closing cut")
+					}
+					if cut == len(line) {
+						f.step(t, updateTerminalClosed)
+					} else {
+						assertFileBytes(t, journal, []byte(f.prefix), "first recovery read did not remove exactly the torn close")
+						f.step(t, updateTerminalFenceReplayed)
+						f.step(t, updateTerminalFenceRemoved)
+						f.step(t, updateTerminalClosed)
+					}
+					f.assertFence(t, false)
+					assertFileBytes(t, journal, []byte(full), "successor did not recover the exact closing line")
+					assertFileBytes(t, f.path, protected, "successor rewrote the protected terminal record")
+				})
 			}
-			// A new holder starts with no removal receipt and supplies no timestamp.
-			var removal updateTerminalRemoval
-			for _, want := range steps {
-				got, err := successor.advanceUpdateTerminal(t.Context(), prep, f.events[0].subject,
-					updateSettled{operationID: prep.OperationID}, updateTerminalAborted, &removal)
-				if got != want || err != nil {
-					t.Fatalf("successor terminal step = %d, %v; want %d", got, err, want)
-				}
+		})
+	}
+}
+
+func TestUpdateTerminalFirstReadRefusesInvalidClosingCut(t *testing.T) {
+	for _, row := range []string{"missing_terminal", "foreign_terminal", "different_bytes", "fence_present"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateTerminalFixture(t, updateTerminalAborted, 0)
+			f.step(t, updateTerminalFenceReplayed)
+			f.step(t, updateTerminalWritten)
+			record, _ := f.terminal(t)
+			if row != "fence_present" {
+				f.step(t, updateTerminalFenceRemoved)
 			}
-			f.assertFence(t, false)
-			assertFileBytes(t, journal, []byte(full), "successor did not recover the exact closing line")
-			assertFileBytes(t, f.path, protected, "successor rewrote the protected terminal record")
+			line := updateTerminalLine(record.At)
+			suffix := line[:len(line)-2]
+			switch row {
+			case "missing_terminal":
+				updateHoldCheck(t, os.Remove(f.path))
+			case "foreign_terminal":
+				record.Operation = "another-operation"
+				raw, err := json.Marshal(record)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(f.path, raw, 0o600))
+			case "different_bytes":
+				suffix = line[:len(line)-3] + "1"
+			}
+			journal := f.cell.path(repairLog)
+			before := f.prefix + suffix
+			repairSeed(t, f.cell, before)
+			log := updateLogObserve(t, f.cell)
+			if got, err := f.cell.settleUpdateProgress(t.Context(), f.hold, log, f.events[0].subject, &f.updateStore); err == nil || got != (updateProgressObservation{}) {
+				t.Fatal("first recovery read accepted an unauthenticated closing cut")
+			}
+			assertFileBytes(t, journal, []byte(before), "refusal changed the closing cut")
 		})
 	}
 }
@@ -473,11 +524,11 @@ func TestUpdateTerminalCuts(t *testing.T) {
 
 func TestUpdateTerminalSettlesProposedProgressBeforePublication(t *testing.T) {
 	f := newUpdateTerminalFixture(t, updateTerminalAborted, 0)
-	f.step(t, updateTerminalFenceReplayed)
 	event := f.events[0]
 	line := progressTestLine(event)
 	f.seed(t, event, line, true)
 	repairSeed(t, f.cell, f.prefix+line[:len(line)/2])
+	f.step(t, updateTerminalFenceReplayed)
 	f.step(t, updateTerminalWritten)
 	record, _ := f.terminal(t)
 	f.step(t, updateTerminalFenceRemoved)
@@ -486,4 +537,25 @@ func TestUpdateTerminalSettlesProposedProgressBeforePublication(t *testing.T) {
 	if record.Events != 0 {
 		t.Fatal("a protected proposal advanced the complete prefix")
 	}
+}
+
+func TestUpdateTerminalClosesWithSurvivingOrphanProof(t *testing.T) {
+	f := newUpdateTerminalFixture(t, updateTerminalAborted, 1)
+	f.step(t, updateTerminalFenceReplayed)
+	event := f.events[1]
+	f.seed(t, event, progressTestLine(event), false)
+	if seen, err := f.observe(t); err != nil || seen.replay.number != 2 {
+		t.Fatal("fixture did not create an admissible orphan proof before abort")
+	}
+	f.step(t, updateTerminalWritten)
+	f.step(t, updateTerminalFenceRemoved)
+	record, _ := f.terminal(t)
+	line := updateTerminalLine(record.At)
+	repairSeed(t, f.cell, f.prefix+line[:len(line)/2])
+	seen, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), event.subject, &f.updateStore)
+	if err != nil || seen.progress.head != f.events[0].link || seen.replay.number != 0 {
+		t.Fatal("first recovery read did not settle the close independently of the orphan proof")
+	}
+	f.step(t, updateTerminalClosed)
+	f.assertEnd(t, record)
 }

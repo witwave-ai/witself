@@ -51,11 +51,41 @@ func updateTerminalLine(at time.Time) string {
 	return string(line) + "\n"
 }
 
+func (r updateTerminalRecord) logSuffix() updateLogSuffix {
+	return updateLogSuffix{operationID: r.Operation, line: updateTerminalLine(r.At)}
+}
+
+// With no requested direction, only an existing record can supply it.
+func readUpdateTerminal(ctx context.Context, path string, prep updatePreparation, head updateTxnLink, direction string) (updateTerminalRecord, []byte, error) {
+	var record updateTerminalRecord
+	raw, err := readUpdateProgressRecord(ctx, path, &record)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return updateTerminalRecord{}, nil, errUpdatePartialState
+	}
+	if direction == "" {
+		direction = record.Direction
+	}
+	data := prep.Initial.Data
+	switch {
+	case direction == updateTerminalCommitted && head.revision == updateTxnEventLimit:
+		data = prep.Data
+	case direction == updateTerminalAborted && head.revision <= updateTxnEventLimit-2:
+	default:
+		return updateTerminalRecord{}, nil, errUpdatePartialState
+	}
+	want := updateTerminalRecord{Version: 1, Operation: prep.OperationID, Direction: direction, Events: head.revision,
+		Last: head.id, Generation: prep.Fence.Generation, Data: data, Writer: record.Writer, At: record.At}
+	if raw != nil && (record != want || !record.Writer.Valid() || record.At.IsZero() || record.At.Location() != time.UTC) {
+		return updateTerminalRecord{}, nil, errUpdatePartialState
+	}
+	return want, raw, nil
+}
+
 // advanceUpdateTerminal makes one settlement effect. A successor with an open
 // operation and no receipt must replay an absent fence before proceeding.
 func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePreparation, subject updateTxnSubject,
 	settled updateSettled, direction string, removal *updateTerminalRemoval) (step updateTerminalStep, err error) {
-	if removal == nil || settled.operationID != prep.OperationID ||
+	if removal == nil || direction == "" || settled.operationID != prep.OperationID ||
 		subject.key != (updateTxnKey{installation: s.scope.InstallationID, operation: prep.OperationID, generation: prep.Fence.Generation}) ||
 		subject.owner.fence != prep.Fence || s.checkUpdateMaintenancePreparation(ctx, prep) != nil {
 		return 0, errUpdatePartialState
@@ -71,7 +101,11 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 	if closed {
 		prefix.pending = &Interruption{Operation: "update"}
 	}
-	seen, err := s.cell.observeUpdateProgress(ctx, prefix, subject)
+	path := s.cell.path("journal", "updates", prep.OperationID, "terminal.json")
+	_, terminalErr := os.Lstat(path)
+	// A proposed event without its line never advances a terminal decision.
+	// A torn progress line still needs its protected proposal to be trimmed.
+	seen, err := s.cell.observeUpdateProgressPrefix(ctx, prefix, subject, !log.tornTail || !errors.Is(terminalErr, os.ErrNotExist))
 	if err != nil {
 		return 0, err
 	}
@@ -79,36 +113,25 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 	if head.revision >= 5 && s.cold == nil {
 		return 0, errUpdatePartialState
 	}
-	data := prep.Initial.Data
-	switch {
-	case direction == updateTerminalCommitted && head.revision == updateTxnEventLimit:
-		data = prep.Data
-	case direction == updateTerminalAborted && head.revision <= updateTxnEventLimit-2:
-	default:
-		return 0, errUpdatePartialState
+	record, raw, err := readUpdateTerminal(ctx, path, prep, head, direction)
+	if err != nil {
+		return 0, err
 	}
-
-	path := s.cell.path("journal", "updates", prep.OperationID, "terminal.json")
-	var record updateTerminalRecord
-	raw, readErr := readUpdateProgressRecord(ctx, path, &record)
-	want := updateTerminalRecord{Version: 1, Operation: prep.OperationID, Direction: direction, Events: head.revision,
-		Last: head.id, Generation: prep.Fence.Generation, Data: data, Writer: record.Writer, At: record.At}
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) || raw != nil && (record != want ||
-		!record.Writer.Valid() || record.At.IsZero() || record.At.Location() != time.UTC) {
-		return 0, errUpdatePartialState
-	}
-	line := updateTerminalLine(record.At)
+	closing := record.logSuffix()
 	suffix := seen.suffix
-	if raw != nil && log.tornTail {
-		suffix = updateLogSuffix{operationID: prep.OperationID, line: line}
-	}
 	fencePath := s.cell.path("journal", "maintenance.json")
 	fence, fenceErr := readUpdateStoreBytes(ctx, fencePath)
 	absent := errors.Is(fenceErr, os.ErrNotExist)
 	expected := updateMaintenanceBytes(prep.Fence)
 	if !absent && (fenceErr != nil || !bytes.Equal(fence, expected)) ||
-		closed && (!absent || raw == nil || log.closureLine != line) {
+		closed && (!absent || raw == nil || log.closureID != closing.operationID || log.closureLine != closing.line) {
 		return 0, errUpdatePartialState
+	}
+	if raw != nil && log.tornTail {
+		if !absent || suffix.line != "" {
+			return 0, errUpdatePartialState
+		}
+		suffix = closing
 	}
 
 	defer func() {
@@ -137,14 +160,14 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 		if err != nil {
 			return 0, err
 		}
-		want.Writer, want.At = update.PreparationWitness(writer), time.Now().UTC()
-		body, err := json.Marshal(want)
+		record.Writer, record.At = update.PreparationWitness(writer), time.Now().UTC()
+		body, err := json.Marshal(record)
 		if err != nil {
 			return 0, errUpdatePartialState
 		}
 		return updateTerminalWritten, s.writeUpdateStoreRecord(ctx, path, nil, body)
 	case absent:
-		_, err := s.cell.closeUpdateLog(ctx, s.hold, log, updateLogClosure{hold: s.hold, settled: settled, line: line}, &s)
+		_, err := s.cell.closeUpdateLog(ctx, s.hold, log, updateLogClosure{hold: s.hold, settled: settled, line: closing.line}, &s)
 		return updateTerminalClosed, err
 	default:
 		fence, err := readUpdateStoreBytes(ctx, fencePath)

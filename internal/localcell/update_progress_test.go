@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -60,6 +61,15 @@ func newUpdateProgressFixture(t *testing.T) updateProgressFixture {
 	return f
 }
 
+func newUpdateProgressHealthFixture(t *testing.T, revision int) (updateProgressFixture, string) {
+	t.Helper()
+	f := newUpdateProgressFixture(t)
+	event := f.events[revision-1]
+	subject := updateProgressProofSubject(event, revision)
+	wire := fmt.Appendf(nil, `{"Version":1,"Event":"event-16","Kind":"test-proof","Subject":%q,"Body":"AP8B"}`, subject)
+	return f, update.Digest(wire)
+}
+
 func progressTestLine(event updateTxnEvent) string {
 	state := "started"
 	if event.kind == updateTxnCompleted {
@@ -83,7 +93,7 @@ func (f updateProgressFixture) observe(t *testing.T) (updateProgressObservation,
 
 func (f updateProgressFixture) seed(t *testing.T, event updateTxnEvent, line string, eventVisible bool) {
 	t.Helper()
-	proof, err := json.Marshal(updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: progressProofKind, Body: progressProofBody})
+	proof, err := json.Marshal(progressTestProof(event))
 	updateHoldCheck(t, err)
 	updateHoldCheck(t, os.WriteFile(f.path("proof", int(event.link.revision)), proof, 0o600))
 	if eventVisible {
@@ -92,6 +102,11 @@ func (f updateProgressFixture) seed(t *testing.T, event updateTxnEvent, line str
 		updateHoldCheck(t, err)
 		updateHoldCheck(t, os.WriteFile(f.path("event", int(event.link.revision)), raw, 0o600))
 	}
+}
+
+func progressTestProof(event updateTxnEvent) updateProgressProof {
+	return updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: progressProofKind,
+		Subject: updateProgressProofSubject(event, int(event.link.revision)), Body: progressProofBody}
 }
 
 func TestUpdateProgressBindsPreparation(t *testing.T) {
@@ -145,6 +160,9 @@ func TestUpdateProgressBindsPreparation(t *testing.T) {
 
 func (f *updateProgressFixture) append(t *testing.T, event updateTxnEvent, line string) error {
 	t.Helper()
+	if event.link.revision == 2 && f.cell.updateFenceAbsent() {
+		updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
+	}
 	if event.link.revision >= 6 && f.cold == nil {
 		f.bindStopped(t)
 	}
@@ -375,7 +393,7 @@ func TestUpdateProgressRefusesInvalidOrphanProof(t *testing.T) {
 	for _, field := range []string{"version", "kind", "event", "form", "number", "privacy"} {
 		t.Run(field, func(t *testing.T) {
 			f := newUpdateProgressFixture(t)
-			proof := updateProgressProof{Version: updateTxnVersion, Event: f.events[0].link.id, Kind: progressProofKind, Body: progressProofBody}
+			proof := progressTestProof(f.events[0])
 			number := 1
 			switch field {
 			case "version":
@@ -399,6 +417,178 @@ func TestUpdateProgressRefusesInvalidOrphanProof(t *testing.T) {
 			}
 			if seen, err := f.observe(t); err != errUpdateProgress || seen != (updateProgressObservation{}) {
 				t.Fatal("observer returned invalid replay evidence")
+			}
+		})
+	}
+}
+
+func TestUpdateProgressProofSubject(t *testing.T) {
+	t.Run("domain", func(t *testing.T) {
+		event := updateTxnEvent{
+			subject:  updateTxnSubject{key: updateTxnKey{"installation", "operation", 3}, intent: "intent"},
+			previous: updateTxnLink{id: "head", revision: 6},
+		}
+		want := update.Digest([]byte(`update-progress-proof-v1 "installation" "operation" 3 "intent" 7 "head" 6`))
+		if updateProgressProofSubject(event, 7) != want {
+			t.Fatal("proof subject used a different domain or encoding")
+		}
+	})
+	for _, row := range []struct {
+		name   string
+		change func(*updateTxnEvent, *int)
+	}{
+		{"installation", func(e *updateTxnEvent, _ *int) { e.subject.key.installation = "other-installation" }},
+		{"operation", func(e *updateTxnEvent, _ *int) { e.subject.key.operation = "other-operation" }},
+		{"generation", func(e *updateTxnEvent, _ *int) { e.subject.key.generation++ }},
+		{"intent", func(e *updateTxnEvent, _ *int) { e.subject.intent = "other-intent" }},
+		{"event_number", func(_ *updateTxnEvent, n *int) { *n = 2 }},
+		{"previous_id", func(e *updateTxnEvent, _ *int) { e.previous.id = "other-head" }},
+		{"previous_revision", func(e *updateTxnEvent, _ *int) { e.previous.revision++ }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			event := f.events[0]
+			other, number := event, 1
+			row.change(&other, &number)
+			proof := progressTestProof(event)
+			proof.Subject = updateProgressProofSubject(other, number)
+			raw, err := json.Marshal(proof)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(f.path("proof", 1), raw, 0o600))
+			if got, err := f.observe(t); err != errUpdateProgress || got != (updateProgressObservation{}) {
+				t.Fatal("orphan proof accepted a different subject member")
+			}
+		})
+	}
+}
+
+func TestUpdateProgressTransplantedProof(t *testing.T) {
+	f, foreign := newUpdateProgressFixture(t), newUpdateProgressFixture(t)
+	event, line := f.events[0], progressTestLine(f.events[0])
+	if updateProgressProofSubject(event, 1) == updateProgressProofSubject(foreign.events[0], 1) {
+		t.Fatal("fixture did not create distinct proof subjects")
+	}
+	foreign.seed(t, foreign.events[0], progressTestLine(foreign.events[0]), false)
+	if seen, err := foreign.observe(t); err != nil || seen.replay.number != 1 {
+		t.Fatal("foreign proof did not pass under its own preparation")
+	}
+	raw, err := os.ReadFile(foreign.path("proof", 1))
+	updateHoldCheck(t, err)
+	for _, state := range []string{"orphan", "complete"} {
+		t.Run(state, func(t *testing.T) {
+			updateHoldCheck(t, os.WriteFile(f.path("proof", 1), raw, 0o600))
+			if state == "complete" {
+				event.proof = updateProgressDigest(raw)
+				record, err := json.Marshal(newUpdateProgressRecord(event, line))
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(f.path("event", 1), record, 0o600))
+				repairSeed(t, f.cell, f.open+line)
+			}
+			if got, err := f.observe(t); err != errUpdateProgress || got != (updateProgressObservation{}) {
+				t.Fatal("observer accepted a proof belonging to another preparation")
+			}
+		})
+	}
+}
+
+func TestUpdateProgressFence(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		number int
+		fence  string
+	}{
+		{"first_with_fence", 1, "exact"},
+		{"later_without_fence", 2, ""},
+		{"later_with_other_bytes", 2, "different"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			if row.number == 2 {
+				updateHoldCheck(t, f.append(t, f.events[0], progressTestLine(f.events[0])))
+			}
+			if row.fence != "" {
+				raw := updateMaintenanceBytes(f.preparation.Fence)
+				if row.fence == "different" {
+					raw = append(raw, '\n')
+				}
+				updateHoldCheck(t, os.WriteFile(f.cell.path("journal", "maintenance.json"), raw, 0o600))
+			}
+			event := f.events[row.number-1]
+			line := progressTestLine(event)
+			before := updateLogContents(t, f.cell.path(repairLog))
+			t.Run("publish", func(t *testing.T) {
+				if err := f.appendUpdateProgress(t.Context(), event, line, progressProofKind, progressProofBody, updateFenceAcknowledgment{}); err != errUpdateProgress {
+					t.Fatal("append accepted the wrong fence for this event number")
+				}
+				if _, err := os.Lstat(f.path("proof", row.number)); !errors.Is(err, os.ErrNotExist) ||
+					updateLogContents(t, f.cell.path(repairLog)) != before {
+					t.Fatal("fence refusal published evidence or changed the journal")
+				}
+			})
+			for _, eventVisible := range []bool{false, true} {
+				name := "read_orphan"
+				if eventVisible {
+					name = "read_proposal"
+				}
+				t.Run(name, func(t *testing.T) {
+					f.seed(t, event, line, eventVisible)
+					if got, err := f.observe(t); err != errUpdateProgress || got != (updateProgressObservation{}) {
+						t.Fatal("observer accepted the wrong fence before the event line")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestUpdateProgressRefusesTerminalPublication(t *testing.T) {
+	f := newUpdateTerminalFixture(t, updateTerminalAborted, 1)
+	f.step(t, updateTerminalFenceReplayed)
+	f.step(t, updateTerminalWritten)
+	event := f.events[1]
+	if err := f.appendUpdateProgress(t.Context(), event, progressTestLine(event), progressProofKind, progressProofBody,
+		updateFenceAcknowledgment{}); err != errUpdateProgress {
+		t.Fatal("append accepted an event after the terminal record")
+	}
+	if _, err := os.Lstat(f.updateProgressFixture.path("proof", 2)); !errors.Is(err, os.ErrNotExist) ||
+		updateLogContents(t, f.cell.path(repairLog)) != f.prefix {
+		t.Fatal("append wrote proof or appended a line after the terminal record")
+	}
+}
+
+func TestUpdateProgressReadsAcknowledgmentEpoch(t *testing.T) {
+	for _, state := range []string{"orphan", "proposed", "complete"} {
+		t.Run(state, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			for _, event := range f.events[:6] {
+				updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+			}
+			event := f.events[5]
+			line := progressTestLine(event)
+			ack := f.ack()
+			ack.JournalRevision++
+			proof := progressTestProof(event)
+			proof.Kind = updateAcknowledgmentProofKind
+			var err error
+			proof.Body, err = json.Marshal(ack)
+			updateHoldCheck(t, err)
+			raw, err := json.Marshal(proof)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(f.path("proof", 6), raw, 0o600))
+			if state != "complete" {
+				path := f.cell.path(repairLog)
+				repairSeed(t, f.cell, strings.TrimSuffix(updateLogContents(t, path), line))
+			}
+			if state == "orphan" {
+				updateHoldCheck(t, os.Remove(f.path("event", 6)))
+			} else {
+				event.proof = updateProgressDigest(raw)
+				record, err := json.Marshal(newUpdateProgressRecord(event, line))
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(f.path("event", 6), record, 0o600))
+			}
+			if got, err := f.observe(t); err != errUpdateProgress || got != (updateProgressObservation{}) {
+				t.Fatal("observer accepted a nonzero journal revision different from the stop epoch")
 			}
 		})
 	}
@@ -607,7 +797,7 @@ func TestUpdateProgressWritesProofEventThenLine(t *testing.T) {
 }
 
 func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
-	for _, row := range []string{"missing", "unbound_store", "other_holder", "other_fence", "other_link", "unknown_evaluator", "unknown_revision",
+	for _, row := range []string{"missing", "unbound_store", "other_holder", "other_fence", "other_link", "unknown_evaluator", "unknown_revision", "wrong_epoch",
 		"opaque_on_disk", "host_released", "host_cut_before_line", "typed"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateProgressFixture(t)
@@ -641,6 +831,8 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 				ack.Evaluator = update.EvaluatorIdentity{}
 			case "unknown_revision":
 				ack.JournalRevision = 0
+			case "wrong_epoch":
+				ack.JournalRevision++
 			case "opaque_on_disk":
 				f.seed(t, event, line, true)
 				repairSeed(t, f.cell, before+line)

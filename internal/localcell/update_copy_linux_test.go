@@ -161,8 +161,7 @@ func newUpdateCopyTestFixture(t *testing.T, cell *Cell, working uint64) updateCo
 	updateHoldCheck(t, cell.makePrincipalPasswords(t.Context(), manifest))
 	source, host := holdUpdateColdSource(t, cell)
 	source.installationID = installation
-	store, err := newUpdateStore(t.Context(), cell, source.hold.(*UpdateHold))
-	updateHoldCheck(t, err)
+	store := heldUpdateStoreFixture(t, cell, source.hold.(*UpdateHold))
 	prep := updateStorePreparationFixture(t, &store)
 	updateHoldCheck(t, os.MkdirAll(cell.path("service"), 0o700))
 	updateHoldCheck(t, writeAtomic(cell.path("service", "boot.json"), serviceBootRecord{installation, updateStoppedEarlierBoot}, nil))

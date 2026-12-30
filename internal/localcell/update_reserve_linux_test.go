@@ -1106,6 +1106,8 @@ func updateReservePublishAfterRelease(t *testing.T, f updateReserveTestFixture, 
 		if err := f.store.writeUpdateStoreRecord(ctx, path, nil, data); err == nil {
 			t.Fatalf("test volume admitted durable store record %d before release", i+1)
 		}
+		updateHoldCheck(t, f.store.hold.Close())
+		f.store = openUpdateStoreFixture(t, f.store.cell)
 		updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1))
 		if point != "" {
 			updateReserveTestFree(t, point, 1, 1)

@@ -44,8 +44,28 @@ func openUpdateStoreFixture(t *testing.T, c *Cell) updateStore {
 	hold, err := c.HoldUpdate(t.Context())
 	updateHoldCheck(t, err)
 	t.Cleanup(func() { updateHoldCheck(t, hold.Close()) })
+	return heldUpdateStoreFixture(t, c, hold)
+}
+
+type updateStoreTestInstallation func(context.Context, string) error
+
+func (hold updateStoreTestInstallation) RevalidateInstallation(ctx context.Context, root string) error {
+	if hold == nil {
+		return errUpdateStoreScope
+	}
+	return hold(ctx, root)
+}
+
+func heldUpdateStoreFixture(t *testing.T, c *Cell, hold *UpdateHold) updateStore {
+	t.Helper()
 	s, err := newUpdateStore(t.Context(), c, hold)
 	updateHoldCheck(t, err)
+	s.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+		if root != c.cfg.Root {
+			return errUpdateStoreScope
+		}
+		return ctx.Err()
+	})
 	return s
 }
 
@@ -94,6 +114,102 @@ func TestUpdateStoreCounterFirstAndLater(t *testing.T) {
 			t.Fatalf("generation = %d, %v, want %d", spent, err, want)
 		}
 		assertUpdateStoreGeneration(t, s, want)
+	}
+}
+
+func TestUpdateStoreInstallationHold(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		seedUpdateStoreCounter(t, s, updateCounter{s.scope, 2})
+		reader, err := newUpdateStore(t.Context(), s.cell, s.hold)
+		updateHoldCheck(t, err)
+		if view, err := reader.readUpdateReapInventory(t.Context()); err != nil || view.counter == nil {
+			t.Fatal("reader needed the installation hold")
+		}
+		if n, err := reader.spendUpdateGeneration(t.Context(), 0); n != 0 || err != errUpdateStoreScope {
+			t.Fatal("store without the installation hold spent a generation")
+		}
+		assertUpdateStoreGeneration(t, s, 2)
+		if n, err := s.spendUpdateGeneration(t.Context(), 0); n != 3 || err != nil {
+			t.Fatal("refusal without an installation hold ended the operation pair")
+		}
+	})
+	t.Run("reap_missing", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		s.installation = nil
+		if err := s.reapUpdatePreparations(t.Context()); err != errUpdateStoreRecord {
+			t.Fatal("reap authorized an empty store without the installation hold")
+		}
+	})
+	t.Run("typed_nil", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		s.installation = updateStoreTestInstallation(nil)
+		if n, err := s.spendUpdateGeneration(t.Context(), 0); n != 0 || err != errUpdateStoreScope {
+			t.Fatal("store accepted a typed nil installation hold")
+		}
+		if _, err := s.readUpdateReapInventory(t.Context()); err != nil {
+			t.Fatal("typed nil installation hold prevented reading")
+		}
+	})
+	t.Run("no_pair", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		s.hold = nil
+		s.installation = updateStoreTestInstallation(func(context.Context, string) error {
+			t.Fatal("store asked an installation hold before checking the absent operation pair")
+			return errUpdateStoreScope
+		})
+		if n, err := s.spendUpdateGeneration(t.Context(), 0); n != 0 || err != errUpdateStoreScope {
+			t.Fatal("store accepted a missing operation pair")
+		}
+	})
+	t.Run("lost_after_file_sync", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		seedUpdateStoreCounter(t, s, updateCounter{s.scope, 2})
+		marker, err := lockfile.AcquireExisting(t.Context(), s.scope.Root, updateHoldMarker)
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { updateHoldCheck(t, marker.Close()) })
+		s.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+			return marker.RevalidateAt(ctx, root, updateHoldMarker)
+		})
+		sync := syncFile
+		t.Cleanup(func() { syncFile = sync })
+		syncFile = func(f *os.File) error {
+			updateHoldCheck(t, sync(f))
+			return marker.Close()
+		}
+		n, err := s.spendUpdateGeneration(t.Context(), 0)
+		if n != 0 || err != errUpdateStoreRecord {
+			t.Fatal("counter published after the installation hold ended")
+		}
+		assertUpdateStoreGeneration(t, s, 2)
+	})
+}
+
+func TestUpdateStoreCounterDirectorySyncEndsHold(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	seedUpdateStoreCounter(t, s, updateCounter{s.scope, 2})
+	originalSync := syncUpdateStoreDirectory
+	t.Cleanup(func() { syncUpdateStoreDirectory = originalSync })
+	var reached bool
+	syncUpdateStoreDirectory = func(dir string) error {
+		if dir != s.cell.path("journal", "updates") {
+			t.Fatal("counter synced the wrong directory")
+		}
+		assertUpdateStoreGeneration(t, s, 3)
+		reached = true
+		return errUpdateStoreRecord
+	}
+	if spent, err := s.spendUpdateGeneration(t.Context(), 0); spent != 0 || err != errUpdateStoreRecord || !reached {
+		t.Fatal("counter did not report its failed directory sync after rename")
+	}
+	syncUpdateStoreDirectory = originalSync
+	if spent, err := s.spendUpdateGeneration(t.Context(), 0); spent != 0 || err != errUpdateStoreScope {
+		t.Fatal("counter spent another generation under an uncertain hold")
+	}
+	assertUpdateStoreGeneration(t, s, 3)
+	fresh := updateReapResume(t, s)
+	if spent, err := fresh.spendUpdateGeneration(t.Context(), 3); spent != 4 || err != nil {
+		t.Fatal("fresh hold did not advance beyond the surviving generation")
 	}
 }
 
@@ -696,6 +812,57 @@ func TestUpdateStoreEnsureChecksAfterLeasedRead(t *testing.T) {
 	}
 }
 
+func TestUpdateStoreEnsureDirectorySyncEndsHold(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	path := s.cell.path("journal", "immutable-fixture")
+	image := []byte("visible record")
+	updateHoldCheck(t, os.WriteFile(path, image, 0o600))
+	originalSync := syncUpdateJournalDirectory
+	t.Cleanup(func() { syncUpdateJournalDirectory = originalSync })
+	var reached bool
+	syncUpdateJournalDirectory = func(dir string) error {
+		reached = dir == filepath.Dir(path)
+		return errUpdateStoreRecord
+	}
+	if err := s.ensureUpdateStoreRecord(t.Context(), path, image); err != errUpdateStoreRecord || !reached {
+		t.Fatal("ensure did not report the directory sync failure")
+	}
+	syncUpdateJournalDirectory = originalSync
+	if err := s.ensureUpdateStoreRecord(t.Context(), path, image); err != errUpdateStoreRecord {
+		t.Fatal("ensure settled the record again under an uncertain hold")
+	}
+	fresh := updateReapResume(t, s)
+	updateHoldCheck(t, fresh.ensureUpdateStoreRecord(t.Context(), path, image))
+}
+
+func TestUpdateStoreRefusalBeforeEffectKeepsHold(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		fail func(updateStore, context.Context, string) error
+	}{
+		{"write", func(s updateStore, ctx context.Context, path string) error {
+			return s.writeUpdateStoreRecord(ctx, path, nil, []byte("replacement"))
+		}},
+		{"ensure", func(s updateStore, ctx context.Context, path string) error {
+			return s.ensureUpdateStoreRecord(ctx, path, []byte("replacement"))
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			path := s.cell.path("journal", "existing")
+			prior, next := []byte("prior"), []byte("next")
+			updateHoldCheck(t, os.WriteFile(path, prior, 0o600))
+			if err := row.fail(s, t.Context(), path); err != errUpdateStoreRecord {
+				t.Fatal("store accepted a mismatched prior record")
+			}
+			if err := s.writeUpdateStoreRecord(t.Context(), path, prior, next); err != nil {
+				t.Fatal("a refusal before any effect ended the hold")
+			}
+			updateReapFileUnchanged(t, path, next)
+		})
+	}
+}
+
 func TestUpdateStoreImmutableRetry(t *testing.T) {
 	s := newUpdateStoreFixture(t)
 	path := s.cell.path("journal", "immutable-fixture")
@@ -713,6 +880,41 @@ func TestUpdateStoreImmutableRetry(t *testing.T) {
 	updateHoldCheck(t, err)
 	if !os.SameFile(original, got) || string(raw) != string(first) {
 		t.Fatal("immutable retry replaced the first record")
+	}
+}
+
+func TestUpdateStorePreparationObserverZeroFill(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	expected, err := s.updatePreparationRecords(p.updatePreparation, p.plan, p.journal)
+	updateHoldCheck(t, err)
+	dir := s.cell.path("journal", "updates", p.OperationID)
+	updateHoldCheck(t, os.Mkdir(dir, 0o700))
+	for i, name := range updatePreparationNames[:2] {
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, name), expected[i], 0o600))
+	}
+	partial := expected[2][:len(expected[2])/2]
+	for _, row := range []struct {
+		name string
+		size int
+		tail byte
+		want error
+	}{
+		{"attributable", len(expected[2]), 0, nil},
+		{"foreign", len(expected[2]), 'x', errUpdateStoreRecord},
+		{"oversized", updateStoreMaxBytes + 1, 0, errUpdateStoreRecord},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			raw := make([]byte, row.size)
+			copy(raw, partial)
+			raw[len(raw)-1] = row.tail
+			path := filepath.Join(dir, ".pending-1")
+			updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+			if state, _, err := s.observeUpdatePreparation(t.Context(), dir, expected); state != updateTxnUnknown || err != row.want {
+				t.Fatal("preparation observer misclassified the bounded zero-filled prefix")
+			}
+			updateReapFileUnchanged(t, path, raw)
+		})
 	}
 }
 

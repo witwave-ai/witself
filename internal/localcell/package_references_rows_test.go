@@ -739,7 +739,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "RevalidateInstallation":
 						referenced = (path != repairEntry || owner != "republishRepairEntry") && (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession") &&
-							(path != claimStore || owner != "updateStageInstallationHold") && (path != store || owner != "(updateStore).checkUpdateStore")
+							(path != claimStore || owner != "updateInstallationHold") && (path != store || owner != "(updateStore).checkReadUpdateStore")
 					case "UpdateHold":
 						referenced = path != pair && id != retainedHoldType
 					case "InstallationHold":

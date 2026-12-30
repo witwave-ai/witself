@@ -88,14 +88,17 @@ func (p updatePreparation) updateTxnOwner() updateTxnOwner {
 		pid: p.Witness.PID, fence: p.Fence}
 }
 
-func (c *Cell) matchesUpdatePreparation(ctx context.Context, dir string, subject updateTxnSubject) bool {
+func (c *Cell) matchesUpdatePreparation(ctx context.Context, dir string, subject updateTxnSubject) (updatePreparation, bool) {
 	uid, err := serviceOwner()
 	if err != nil {
-		return false
+		return updatePreparation{}, false
 	}
 	store := updateStore{scope: updateStoreScope{subject.key.installation, c.cfg.Root, uid}}
 	prep, plan, err := store.readUpdatePreparationSet(ctx, dir)
 	prepared := updateTxnSubject{intent: plan.IntentID,
 		key: updateTxnKey{prep.Initial.Scope.InstallationID, prep.OperationID, prep.Initial.Counter}, owner: prep.updateTxnOwner()}
-	return err == nil && updateTxnSameSubject(prepared, subject)
+	if err != nil || !updateTxnSameSubject(prepared, subject) {
+		return updatePreparation{}, false
+	}
+	return prep, true
 }
