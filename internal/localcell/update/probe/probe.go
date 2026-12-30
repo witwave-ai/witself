@@ -63,13 +63,16 @@ type Grant struct {
 	Expires time.Time
 }
 
-// Channel owns consumption and final delivery. TakeGrant consumes even
-// rejected grants. SendAnswer must decline delivery if the bound attempt is no
-// longer current. These functions confer neither OS identity nor durable replay protection.
+// Channel owns grant consumption and communication for one bound attempt.
+// TakeGrant consumes even rejected grants. All operations honor context
+// cancellation. SendAnswer and SendSample decline delivery if the attempt is
+// no longer current. NextRequest returns an error if the channel closes.
 type Channel struct {
 	TakeGrant    func(context.Context) (Grant, error)
 	CheckCurrent func(context.Context, Binding) bool
 	SendAnswer   func(context.Context, Answer) error
+	NextRequest  func(context.Context) (HoldRequest, error)
+	SendSample   func(context.Context, Sample) error
 }
 
 // Peer records the transport network and address of the PostgreSQL session.
@@ -136,8 +139,12 @@ const (
 	Stale
 	SendFailed
 	Observed
-	Delivered
+	Released
 	ReadDenied
+	ChannelLost
+	SessionLost
+	SampleDisagreed
+	HoldExpired
 )
 
 // Run observes the candidate through the single session supplied by the caller.
@@ -155,34 +162,20 @@ func Run(ctx context.Context, declaredRole string, request Request) Outcome {
 	if _, bounded := ctx.Deadline(); !bounded {
 		return Refused
 	}
-	ctx, cancel := context.WithTimeout(ctx, updateProbeTimeout)
+	delivery, cancelDelivery := context.WithDeadline(ctx, request.Deadline)
+	defer cancelDelivery()
+	delivery, cancel := context.WithTimeout(delivery, updateProbeTimeout)
 	defer cancel()
 
-	grant, err := channel.TakeGrant(ctx)
-	if err != nil || ctx.Err() != nil || !time.Now().Before(grant.Expires) ||
+	grant, err := channel.TakeGrant(delivery)
+	if err != nil || delivery.Err() != nil || !time.Now().Before(grant.Expires) ||
 		!validUpdateProbeBinding(expected) || grant.Binding != expected || process != expected.Process {
 		return Refused
 	}
-	ctx, cancelGrant := context.WithDeadline(ctx, grant.Expires)
+	delivery, cancelGrant := context.WithDeadline(delivery, grant.Expires)
 	defer cancelGrant()
 
-	proof, outcome := observeUpdateProbe(ctx, expected.Candidate, request.Acquire, request.Core, request.Sync)
-	if outcome != Observed {
-		return outcome
-	}
-	answer := Answer{
-		Version: Version, Binding: grant.Binding, Process: process, Proof: proof,
-	}
-	if ctx.Err() != nil || !channel.CheckCurrent(ctx, grant.Binding) {
-		return Stale
-	}
-	if ctx.Err() != nil || !time.Now().Before(grant.Expires) {
-		return Stale
-	}
-	if err := channel.SendAnswer(ctx, answer); err != nil {
-		return SendFailed
-	}
-	return Delivered
+	return runUpdateProbe(ctx, delivery, request, grant)
 }
 
 func validUpdateProbeBinding(binding Binding) bool {
@@ -193,74 +186,94 @@ func validUpdateProbeBinding(binding Binding) bool {
 		binding.Candidate.Role != "" && binding.Candidate.DefaultAccount != "" && binding.Candidate.Marker.valid()
 }
 
-func observeUpdateProbe(
-	ctx context.Context,
-	candidate Candidate,
-	acquire func(context.Context) (Session, error),
-	core, sync int,
-) (proof Proof, outcome Outcome) {
-	if ctx.Err() != nil {
-		return proof, Refused
+func runUpdateProbe(ctx, delivery context.Context, request Request, grant Grant) (outcome Outcome) {
+	if delivery.Err() != nil {
+		return Refused
 	}
-	session, err := acquire(ctx)
+	session, err := request.Acquire(delivery)
 	if session.Conn == nil {
-		return proof, AcquisitionFailed
+		return AcquisitionFailed
 	}
 	defer func() {
 		if session.Conn.Close() != nil {
-			proof, outcome = Proof{}, CleanupFailed
+			outcome = CleanupFailed
 		}
 	}()
 	if err != nil {
-		return proof, AcquisitionFailed
+		return AcquisitionFailed
 	}
 	remote := session.Conn.RemoteAddr()
 	retained := session.Retained
+	candidate := request.Binding.Candidate
 	if remote == nil {
-		return proof, SessionMismatch
+		return SessionMismatch
 	}
 	peer := Peer{Network: remote.Network(), Address: remote.String()}
 	if peer.Network == "" || peer.Address == "" || peer != retained.Peer ||
 		retained.Candidate != candidate.Identity || retained.BackendPID <= 0 || retained.PostmasterStart <= 0 {
-		return proof, SessionMismatch
+		return SessionMismatch
 	}
-	deadline, _ := ctx.Deadline()
+	deadline, _ := delivery.Deadline()
 	if session.Conn.SetDeadline(deadline) != nil {
-		return proof, ProtocolFailed
+		return ProtocolFailed
 	}
 
 	// Use pgx framing directly. The higher-level pgconn error cleanup can
 	// open another connection for a PostgreSQL CancelRequest.
 	wire := updateProbeWire{frontend: pgproto3.NewFrontend(session.Conn, session.Conn), status: 'I'}
 	wire.frontend.SetMaxBodyLen(4096)
+	defer func() {
+		if !wire.finish(session.Conn) {
+			outcome = CleanupFailed
+		}
+	}()
+	stop := interruptProbeWire(delivery, session.Conn)
+	proof, outcome := wire.observe(delivery, candidate, retained, peer, request.Core, request.Sync)
+	stop()
+	if outcome != Observed {
+		return outcome
+	}
+	answer := Answer{Version: Version, Binding: grant.Binding, Process: request.Process, Proof: proof}
+	channel := request.Channel
+	if delivery.Err() != nil || !channel.CheckCurrent(delivery, grant.Binding) {
+		return Stale
+	}
+	if delivery.Err() != nil || !time.Now().Before(deadline) {
+		return Stale
+	}
+	if err := channel.SendAnswer(delivery, answer); err != nil || delivery.Err() != nil || !time.Now().Before(deadline) {
+		return SendFailed
+	}
+	return wire.hold(ctx, session.Conn, request, answer)
+}
+
+func interruptProbeWire(ctx context.Context, conn net.Conn) func() {
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		_ = session.Conn.SetDeadline(time.Now())
+		_ = conn.SetDeadline(time.Now())
 		close(interrupted)
 	})
-	defer func() {
+	return func() {
 		if !stop() {
 			<-interrupted
 		}
-		if !wire.finish(session.Conn) {
-			proof, outcome = Proof{}, CleanupFailed
-		}
-	}()
-	if ctx.Err() != nil {
-		return proof, Refused
 	}
-	if _, result := wire.exchange("BEGIN READ ONLY", "BEGIN", 'T', 0); result != Observed {
-		return proof, result
-	}
-	if _, result := wire.exchange("SET LOCAL search_path = pg_catalog, pg_temp", "SET", 'T', 0); result != Observed {
-		return proof, result
-	}
-	return wire.observe(ctx, candidate, retained, peer, core, sync)
 }
+
+const updateProbeSessionRead = `SELECT current_user::text, session_user::text, pg_catalog.current_database()::text,
+pg_catalog.current_setting('transaction_read_only'), pg_catalog.pg_backend_pid()::text,
+(extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint::text,
+pg_catalog.current_setting('cluster_name')`
 
 func (wire *updateProbeWire) observe(
 	ctx context.Context, candidate Candidate, retained Retained, peer Peer, core, sync int,
 ) (Proof, Outcome) {
+	if ctx.Err() != nil {
+		return Proof{}, Refused
+	}
+	if result := wire.beginReadOnly(); result != Observed {
+		return Proof{}, result
+	}
 	// This is the complete, provisional read list. LC-UPDATE-P1 owns
 	// verification of these reads with the actual probe role and database.
 	const (
@@ -273,10 +286,7 @@ func (wire *updateProbeWire) observe(
 		statement string
 		columns   int
 	}{
-		sessionRead: {`SELECT current_user::text, session_user::text, pg_catalog.current_database()::text,
-pg_catalog.current_setting('transaction_read_only'), pg_catalog.pg_backend_pid()::text,
-(extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint::text,
-pg_catalog.current_setting('cluster_name')`, 7},
+		sessionRead: {updateProbeSessionRead, 7},
 		coreRead: {`SELECT max(version_id)::text FROM (
 SELECT DISTINCT ON (version_id) version_id, is_applied
 FROM public.goose_db_version ORDER BY version_id, id DESC
@@ -358,6 +368,9 @@ FROM public.accounts WHERE is_default ORDER BY id LIMIT 2`, 3},
 				return Proof{}, AccountMismatch
 			}
 		}
+	}
+	if !wire.endReadOnly() {
+		return Proof{}, CleanupFailed
 	}
 	return proof, Observed
 }

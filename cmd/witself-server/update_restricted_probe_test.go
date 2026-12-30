@@ -42,7 +42,7 @@ const (
 	updateProbeCleanupFailed   = probe.CleanupFailed
 	updateProbeStale           = probe.Stale
 	updateProbeSendFailed      = probe.SendFailed
-	updateProbeDelivered       = probe.Delivered
+	updateProbeReleased        = probe.Released
 	updateProbeReadDenied      = probe.ReadDenied
 )
 
@@ -50,10 +50,11 @@ func runFixtureProbe(
 	ctx context.Context, role string, binding updateProbeBinding, process updateProbeProcess,
 	channel *fixtureProbeChannel, acquire func(context.Context) (updateProbeSession, error),
 ) updateProbeOutcome {
+	deadline, _ := ctx.Deadline()
 	return probe.Run(ctx, role, probe.Request{
-		Binding: binding, Process: process, Acquire: acquire,
-		Channel: probe.Channel{TakeGrant: channel.take, CheckCurrent: channel.current, SendAnswer: channel.send},
-		Core:    store.SchemaVersion(), Sync: store.SyncSchemaVersion(),
+		Deadline: deadline, HoldDeadline: deadline.Add(time.Minute),
+		Binding: binding, Process: process, Acquire: acquire, Channel: channel.operations(),
+		Core: store.SchemaVersion(), Sync: store.SyncSchemaVersion(),
 	})
 }
 
@@ -113,6 +114,8 @@ type fixtureProbeChannel struct {
 	refuseSend   bool
 	onCurrent    func()
 	afterCurrent func()
+	nextRequest  func(context.Context) (probe.HoldRequest, error)
+	sendSample   func(context.Context, probe.Sample) error
 	takes        int
 	checks       int
 	attempts     int
@@ -122,6 +125,21 @@ type fixtureProbeChannel struct {
 func newFixtureProbeChannel(binding updateProbeBinding) *fixtureProbeChannel {
 	return &fixtureProbeChannel{
 		grant: updateProbeGrant{Binding: binding, Expires: time.Now().Add(time.Minute)}, attempt: binding.Attempt,
+	}
+}
+
+func (ch *fixtureProbeChannel) operations() probe.Channel {
+	next := ch.nextRequest
+	if next == nil {
+		next = func(context.Context) (probe.HoldRequest, error) { return probe.RequestRelease, nil }
+	}
+	send := ch.sendSample
+	if send == nil {
+		send = func(context.Context, probe.Sample) error { return errors.New("unexpected fixture sample") }
+	}
+	return probe.Channel{
+		TakeGrant: ch.take, CheckCurrent: ch.current, SendAnswer: ch.send,
+		NextRequest: next, SendSample: send,
 	}
 }
 
@@ -212,17 +230,13 @@ type fixtureProbeTranscript struct {
 
 type fixtureProbeConn struct {
 	net.Conn
-	closes     int
-	afterClose func()
-	failClose  bool
+	closes    int
+	failClose bool
 }
 
 func (conn *fixtureProbeConn) Close() error {
 	conn.closes++
 	err := conn.Conn.Close()
-	if conn.afterClose != nil {
-		conn.afterClose()
-	}
 	if conn.failClose {
 		return errors.New("fixture transport close failed")
 	}
@@ -492,13 +506,14 @@ func TestUpdateRestrictedProbeRequestedSchemas(t *testing.T) {
 	plan[fixtureProbeCoreRead].rows = fixtureProbeRows(strconv.Itoa(core))
 	plan[fixtureProbeSyncRead].rows = fixtureProbeRows(strconv.Itoa(sync))
 	db := newFixtureProbeDB(ctx, t, plan)
+	deadline, _ := ctx.Deadline()
 	got := probe.Run(ctx, updateProbeServerRole, probe.Request{
-		Binding: binding, Process: binding.Process, Acquire: db.acquire,
-		Channel: probe.Channel{TakeGrant: ch.take, CheckCurrent: ch.current, SendAnswer: ch.send},
-		Core:    core, Sync: sync,
+		Deadline: deadline, HoldDeadline: deadline.Add(time.Minute),
+		Binding: binding, Process: binding.Process, Acquire: db.acquire, Channel: ch.operations(),
+		Core: core, Sync: sync,
 	})
-	if got != probe.Delivered {
-		t.Fatalf("probe outcome with requested schema coordinates: got %d, want delivery", got)
+	if got != probe.Released {
+		t.Fatalf("probe outcome with requested schema coordinates: got %d, want release", got)
 	}
 	assertFixtureProbeChannel(t, ch, 1, 1, 1, 1)
 	proof := ch.delivered[0].Proof
@@ -537,11 +552,11 @@ func testUpdateRestrictedProbeBinding(t *testing.T, role string) {
 		ch := newFixtureProbeChannel(binding)
 		db := newFixtureProbeDB(ctx, t, fixtureProbePlan())
 		ch.onCurrent = func() {
-			if db.conn.closes != 1 {
-				t.Error("delivery authority checked before the connection closed")
+			if db.conn.closes != 0 {
+				t.Error("delivery authority checked after the held connection closed")
 			}
 		}
-		assertFixtureProbeOutcome(t, runFixtureProbe(ctx, role, binding, binding.Process, ch, db.acquire), updateProbeDelivered)
+		assertFixtureProbeOutcome(t, runFixtureProbe(ctx, role, binding, binding.Process, ch, db.acquire), updateProbeReleased)
 		db.assertTranscript(t, 1)
 		assertFixtureProbeChannel(t, ch, 1, 1, 1, 1)
 		assertFixtureProbeAnswer(t, ch, binding, db)
@@ -642,7 +657,7 @@ func testUpdateRestrictedProbeDatabase(t *testing.T, role string) {
 		change func([]fixtureProbeStep, *updateProbeRetained)
 		want   updateProbeOutcome
 	}{
-		{"exact_transcript", fixtureProbeAccountRead, nil, updateProbeDelivered},
+		{"exact_transcript", fixtureProbeAccountRead, nil, updateProbeReleased},
 		{"session", fixtureProbeSessionRead, func(p []fixtureProbeStep, _ *updateProbeRetained) {
 			p[fixtureProbeSessionRead].rows[0][4] = []byte("413")
 		}, updateProbeSessionMismatch},
@@ -734,7 +749,7 @@ func testUpdateRestrictedProbeDatabase(t *testing.T, role string) {
 			} else {
 				db.assertTranscript(t, 1)
 			}
-			if row.want == updateProbeDelivered {
+			if row.want == updateProbeReleased {
 				assertFixtureProbeChannel(t, ch, 1, 1, 1, 1)
 				assertFixtureProbeAnswer(t, ch, binding, db)
 			} else {
@@ -849,11 +864,11 @@ func testUpdateRestrictedProbeLifetime(t *testing.T, role string) {
 		{"cancel_after_observation", updateProbeStale, 1, 1, 0, 0},
 		{"failed_finish", updateProbeCleanupFailed, 0, 0, 0, 0},
 		{"failed_finish_after_denial", updateProbeCleanupFailed, 0, 0, 0, 0},
-		{"failed_close", updateProbeCleanupFailed, 1, 0, 0, 0},
+		{"failed_close", updateProbeCleanupFailed, 1, 1, 1, 1},
 		{"channel_lost", updateProbeStale, 1, 1, 0, 0},
 		{"changed_attempt", updateProbeStale, 1, 1, 0, 0},
 		{"send_refusal", updateProbeSendFailed, 1, 1, 1, 0},
-		{"second_use", updateProbeDelivered, 1, 1, 1, 1},
+		{"second_use", updateProbeReleased, 1, 1, 1, 1},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			ctx, cancel := fixtureProbeContext(t)
@@ -872,16 +887,15 @@ func testUpdateRestrictedProbeLifetime(t *testing.T, role string) {
 				plan[fixtureProbeSessionRead].errorCode, plan[fixtureProbeSessionRead].status = "42501", 'E'
 				plan[fixtureProbeRollback].errorCode, plan[fixtureProbeRollback].status = "42501", 'E'
 				plan = append(plan[:fixtureProbeSessionRead+1], plan[fixtureProbeRollback])
+			case "channel_lost":
+				ch.onCurrent = func() { ch.lost = true }
 			case "changed_attempt":
 				ch.onCurrent = func() { ch.attempt = "next-attempt" }
 			case "send_refusal":
 				ch.refuseSend = true
 			}
 			db := newFixtureProbeDB(ctx, t, plan)
-			switch row.name {
-			case "channel_lost":
-				db.conn.afterClose = func() { ch.lost = true }
-			case "failed_close":
+			if row.name == "failed_close" {
 				db.conn.failClose = true
 			}
 			assertFixtureProbeOutcome(t, runFixtureProbe(ctx, role, binding, binding.Process, ch, db.acquire), row.want)
@@ -907,7 +921,7 @@ func testUpdateRestrictedProbeNoOrdinaryEffects(t *testing.T, role string) {
 		name string
 		want updateProbeOutcome
 	}{
-		{"success", updateProbeDelivered},
+		{"success", updateProbeReleased},
 		{"refusal", updateProbeSessionMismatch},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -947,7 +961,7 @@ func testUpdateRestrictedProbeNoOrdinaryEffects(t *testing.T, role string) {
 				t.Fatal("spool inventory changed")
 			}
 			db.assertTranscript(t, 1)
-			if row.want == updateProbeDelivered {
+			if row.want == updateProbeReleased {
 				assertFixtureProbeChannel(t, ch, 1, 1, 1, 1)
 				assertFixtureProbeAnswer(t, ch, binding, db)
 			} else {

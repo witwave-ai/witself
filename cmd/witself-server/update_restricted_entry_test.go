@@ -67,6 +67,7 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 		name                     string
 		change                   func(*updateEntryRequest)
 		empty, wire, sendFailure bool
+		wantRelease              bool
 		want                     entryProbeCounts
 	}{
 		{name: "empty_supplier", empty: true},
@@ -78,7 +79,7 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 		{name: "invalid_process", change: func(r *updateEntryRequest) { r.Process = updateProbeProcess{} }},
 		{name: "acquisition_failure", want: entryProbeCounts{takes: 1, acquisitions: 1}},
 		{name: "send_failure", wire: true, sendFailure: true, want: entryProbeCounts{1, 1, 1, 1, 0}},
-		{name: "delivered", wire: true, want: entryProbeCounts{1, 1, 1, 1, 1}},
+		{name: "released", wire: true, wantRelease: true, want: entryProbeCounts{1, 1, 1, 1, 1}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			var plan []fixtureProbeStep
@@ -101,7 +102,7 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 			if suppliers != 1 || ordinary != 0 {
 				t.Fatalf("terminal selection: suppliers=%d ordinary=%d, want 1 and 0", suppliers, ordinary)
 			}
-			probe.check(t, status, row.want)
+			probe.check(t, status, row.wantRelease, row.want)
 		})
 	}
 }
@@ -126,22 +127,8 @@ func newEntryProbeFixture(t *testing.T, plan []fixtureProbeStep) *entryProbeFixt
 		f.db = newFixtureProbeDB(ctx, t, plan)
 	}
 	f.request = updateEntryRequest{
-		Deadline: time.Now().Add(4 * time.Second), Binding: binding, Process: binding.Process,
-		Channel: probe.Channel{
-			TakeGrant: func(ctx context.Context) (updateProbeGrant, error) {
-				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
-					t.Error("grant take did not receive the request deadline")
-				}
-				return f.channel.take(ctx)
-			},
-			CheckCurrent: func(ctx context.Context, binding updateProbeBinding) bool {
-				if f.db == nil || f.db.conn.closes != 1 {
-					t.Error("delivery authority checked before closing the acquired session")
-				}
-				return f.channel.current(ctx, binding)
-			},
-			SendAnswer: f.channel.send,
-		},
+		Deadline: time.Now().Add(4 * time.Second), HoldDeadline: time.Now().Add(8 * time.Second),
+		Binding: binding, Process: binding.Process, Channel: f.channel.operations(),
 		Acquire: func(ctx context.Context) (updateProbeSession, error) {
 			f.acquisitions++
 			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
@@ -153,10 +140,22 @@ func newEntryProbeFixture(t *testing.T, plan []fixtureProbeStep) *entryProbeFixt
 			return f.db.acquire(ctx)
 		},
 	}
+	f.request.Channel.TakeGrant = func(ctx context.Context) (updateProbeGrant, error) {
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
+			t.Error("grant take did not receive the request deadline")
+		}
+		return f.channel.take(ctx)
+	}
+	f.request.Channel.CheckCurrent = func(ctx context.Context, binding updateProbeBinding) bool {
+		if f.db == nil || f.db.conn.closes != 0 {
+			t.Error("delivery authority checked without a retained session")
+		}
+		return f.channel.current(ctx, binding)
+	}
 	return f
 }
 
-func (f *entryProbeFixture) check(t *testing.T, status int, want entryProbeCounts) {
+func (f *entryProbeFixture) check(t *testing.T, status int, wantRelease bool, want entryProbeCounts) {
 	t.Helper()
 	if f.acquisitions != want.acquisitions {
 		t.Fatalf("session acquisition calls=%d, want %d", f.acquisitions, want.acquisitions)
@@ -174,8 +173,12 @@ func (f *entryProbeFixture) check(t *testing.T, status int, want entryProbeCount
 	if want.deliveries != 0 {
 		assertFixtureProbeAnswer(t, f.channel, f.request.Binding, f.db)
 	}
-	if status != 1-want.deliveries {
-		t.Fatalf("restricted status=%d with %d deliveries", status, want.deliveries)
+	wantStatus := 1
+	if wantRelease {
+		wantStatus = 0
+	}
+	if status != wantStatus {
+		t.Fatalf("restricted status=%d, want %d", status, wantStatus)
 	}
 }
 
@@ -204,7 +207,7 @@ func TestUpdateRestrictedEntryEffects(t *testing.T) {
 		name string
 		want entryProbeCounts
 	}{
-		{"delivery", entryProbeCounts{1, 1, 1, 1, 1}},
+		{"release", entryProbeCounts{1, 1, 1, 1, 1}},
 		{"early_refusal", entryProbeCounts{takes: 1}},
 		{"post_acquisition_refusal", entryProbeCounts{takes: 1, acquisitions: 1}},
 		{"late_send_refusal", entryProbeCounts{1, 1, 1, 1, 0}},
@@ -231,7 +234,7 @@ func TestUpdateRestrictedEntryEffects(t *testing.T) {
 			})
 			ordinary.check(t, nil, 0, 0)
 			ordinary.checkSpool(t, false)
-			probe.check(t, status, row.want)
+			probe.check(t, status, row.name == "release", row.want)
 		})
 	}
 }

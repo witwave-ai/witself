@@ -58,9 +58,10 @@ func TestUpdateRestrictedWorkerEntry(t *testing.T) {
 			binding := workerProbeBinding()
 			var suppliers, takes, acquisitions int
 			request := &probe.Request{
-				Deadline: time.Now().Add(time.Minute),
-				Binding:  binding,
-				Process:  binding.Process,
+				Deadline:     time.Now().Add(time.Minute),
+				HoldDeadline: time.Now().Add(2 * time.Minute),
+				Binding:      binding,
+				Process:      binding.Process,
 				Channel: probe.Channel{
 					TakeGrant: func(context.Context) (probe.Grant, error) {
 						takes++
@@ -72,6 +73,14 @@ func TestUpdateRestrictedWorkerEntry(t *testing.T) {
 					},
 					SendAnswer: func(context.Context, probe.Answer) error {
 						t.Fatal("failed worker probe attempted to send proof")
+						return nil
+					},
+					NextRequest: func(context.Context) (probe.HoldRequest, error) {
+						t.Fatal("failed worker probe entered the hold")
+						return 0, nil
+					},
+					SendSample: func(context.Context, probe.Sample) error {
+						t.Fatal("failed worker probe attempted to send a sample")
 						return nil
 					},
 				},

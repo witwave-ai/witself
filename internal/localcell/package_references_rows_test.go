@@ -2,6 +2,7 @@ package localcell
 
 import (
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -357,10 +358,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		checkUpdateProbeBoundary(t, fset, path, file)
+		checkUpdateProbeBoundary(t.Errorf, fset, path, file)
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
-				checkUpdateProbeReferences(t, fset, path, owner, node)
+				checkUpdateProbeReferences(t.Errorf, fset, path, owner, node)
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				entryDeclaration := path == session && owner == "WithUpdateSession" || path == host && owner == "WithUpdateHost" ||
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
@@ -501,10 +502,9 @@ const (
 	updateProbeWorkerEntry = "cmd/witself-worker/update_restricted_entry.go"
 )
 
-func checkUpdateProbeBoundary(t *testing.T, fset *token.FileSet, path string, file *ast.File) {
-	t.Helper()
+func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	if path == updateProbeServerRole && !updateProbeServerRoleBound(file) {
-		t.Errorf("%s: server restricted entry must declare the server proof role", fset.PositionFor(file.Pos(), false))
+		report("%s: server restricted entry must declare the server proof role", fset.PositionFor(file.Pos(), false))
 	}
 	for _, imported := range file.Imports {
 		name, _ := strconv.Unquote(imported.Path.Value)
@@ -512,12 +512,12 @@ func checkUpdateProbeBoundary(t *testing.T, fset *token.FileSet, path string, fi
 			switch name {
 			case "github.com/witwave-ai/witself/internal/store", "github.com/witwave-ai/witself/internal/localcell",
 				"github.com/witwave-ai/witself/internal/localcell/trust":
-				t.Errorf("%s: private update probe imports %s", fset.PositionFor(imported.Pos(), false), name)
+				report("%s: private update probe imports %s", fset.PositionFor(imported.Pos(), false), name)
 			}
 		}
 		if name == updateProbeImport && (imported.Name != nil ||
 			path != updateProbeServerEntry && path != updateProbeServerRole && path != updateProbeWorkerEntry) {
-			t.Errorf("%s: private update probe import outside its restricted entry", fset.PositionFor(imported.Pos(), false))
+			report("%s: private update probe import outside its restricted entry", fset.PositionFor(imported.Pos(), false))
 		}
 	}
 }
@@ -539,8 +539,7 @@ func updateProbeServerRoleBound(file *ast.File) bool {
 	return false
 }
 
-func checkUpdateProbeReferences(t *testing.T, fset *token.FileSet, path, owner string, declaration ast.Node) {
-	t.Helper()
+func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
 	slash := strings.LastIndexByte(path, '/') + 1
 	directory, file := path[:slash], path[slash:]
 	var wrapper, role string
@@ -556,14 +555,17 @@ func checkUpdateProbeReferences(t *testing.T, fset *token.FileSet, path, owner s
 	var allowedWrapper *ast.Ident
 	var allowedRunEntry *ast.SelectorExpr
 	main := isFunction && function.Recv == nil && file == "main.go" && owner == "main"
-	if isFunction && function.Recv == nil && function.Body != nil {
-		if file == "update_restricted_entry.go" && owner == wrapper {
-			allowedWrapper = function.Name
+	if isFunction && function.Recv == nil && file == "update_restricted_entry.go" && owner == wrapper {
+		allowedWrapper = function.Name
+		if function.Body != nil {
 			if body := function.Body.List; len(body) == 1 {
 				if ret, ok := body[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
 					allowedRunEntry = updateProbeEntryForwarding(ret.Results[0], role)
 				}
 			}
+		}
+		if allowedRunEntry == nil {
+			report("%s: restricted entry %s must forward directly to probe.RunEntry", fset.PositionFor(function.Pos(), false), wrapper)
 		}
 	}
 	ast.Inspect(declaration, func(node ast.Node) bool {
@@ -576,7 +578,7 @@ func checkUpdateProbeReferences(t *testing.T, fset *token.FileSet, path, owner s
 			}
 		case *ast.Ident:
 			if expression.Name == wrapper && expression != allowedWrapper {
-				t.Errorf("%s: restricted entry %s is reachable outside the nil main call", fset.PositionFor(expression.Pos(), false), wrapper)
+				report("%s: restricted entry %s is reachable outside the nil main call", fset.PositionFor(expression.Pos(), false), wrapper)
 			}
 		case *ast.SelectorExpr:
 			if id, ok := expression.X.(*ast.Ident); ok && id.Name == "probe" {
@@ -586,7 +588,7 @@ func checkUpdateProbeReferences(t *testing.T, fset *token.FileSet, path, owner s
 					path == updateProbeWorkerEntry && member == "WorkerRole") ||
 					path == updateProbeServerRole && owner == "updateProbeServerRole"
 				if !allowed && (path == updateProbeServerEntry || path == updateProbeWorkerEntry || path == updateProbeServerRole) {
-					t.Errorf("%s: private proof member %s outside its role's restricted entry", fset.PositionFor(expression.Pos(), false), member)
+					report("%s: private proof member %s outside its role's restricted entry", fset.PositionFor(expression.Pos(), false), member)
 				}
 			}
 		}
@@ -597,7 +599,7 @@ func checkUpdateProbeReferences(t *testing.T, fset *token.FileSet, path, owner s
 func updateProbeEntryForwarding(expression ast.Expr, role string) *ast.SelectorExpr {
 	want := [...]string{role, "store.SchemaVersion", "store.SyncSchemaVersion", "restricted", "ordinary"}
 	call, ok := expression.(*ast.CallExpr)
-	if !ok || len(call.Args) != len(want) {
+	if !ok || len(call.Args) != len(want) || admissionNodeText(call.Fun) != "probe.RunEntry" {
 		return nil
 	}
 	for index, arg := range call.Args {
@@ -607,6 +609,57 @@ func updateProbeEntryForwarding(expression ast.Expr, role string) *ast.SelectorE
 	}
 	selector, _ := call.Fun.(*ast.SelectorExpr)
 	return selector
+}
+
+func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
+	const header = "package main\nimport \"" + updateProbeImport + "\"\n"
+	const wrapper = "func runWorkerEntry(restricted func() *probe.Request, ordinary func() int) int {\n"
+	const forward = wrapper + "return probe.RunEntry(probe.WorkerRole, store.SchemaVersion, store.SyncSchemaVersion, restricted, ordinary)\n}\n"
+	const wrongForward = "restricted entry runWorkerEntry must forward directly to probe.RunEntry"
+	type fixture struct {
+		name, path, statements, want string
+	}
+	rows := []fixture{
+		{"forward", updateProbeWorkerEntry, forward, ""},
+		{"caller_import", "cmd/witself/main.go", "var _ probe.Sample\n", "private update probe import outside its restricted entry"},
+		{"wrong_forward", updateProbeWorkerEntry, strings.Replace(forward, "probe.RunEntry", "other.RunEntry", 1), wrongForward},
+		{"hold_in_wrapper", updateProbeWorkerEntry, wrapper + `
+request := probe.Request{HoldDeadline: time.Now()}
+_, _ = request.Channel.NextRequest(context.Background())
+_ = request.Channel.SendSample
+return ordinary()
+}`, wrongForward},
+	}
+	for _, member := range []string{"HoldRequest", "Sample", "RequestSample", "RequestRelease", "Released", "ChannelLost", "SessionLost", "SampleDisagreed", "HoldExpired"} {
+		declaration := "var _ = probe."
+		if member == "HoldRequest" || member == "Sample" {
+			declaration = "var _ probe."
+		}
+		rows = append(rows, fixture{member, updateProbeWorkerEntry, forward + declaration + member + "\n", "private proof member " + member + " outside its role's restricted entry"})
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				fset := token.NewFileSet()
+				file, err := parser.ParseFile(fset, row.path, strings.ReplaceAll(header+row.statements, "\n", ending), parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var diagnostics []string
+				report := func(format string, args ...any) { diagnostics = append(diagnostics, fmt.Sprintf(format, args...)) }
+				checkUpdateProbeBoundary(report, fset, row.path, file)
+				for _, declaration := range file.Decls {
+					referencesDeclarations(declaration, func(owner string, node ast.Node) {
+						checkUpdateProbeReferences(report, fset, row.path, owner, node)
+					})
+				}
+				if row.want == "" && len(diagnostics) == 0 || row.want != "" && len(diagnostics) == 1 && strings.HasSuffix(diagnostics[0], ": "+row.want) {
+					continue
+				}
+				t.Errorf("line ending %q: want only %q, got %v", ending, row.want, diagnostics)
+			}
+		})
+	}
 }
 
 // The dark retained store and owner reader accept the actual pair hold. The

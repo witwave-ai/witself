@@ -28,7 +28,8 @@ func fixtureRequest(role string, calls *probeCalls) Request {
 	}
 	deadline := time.Now().Add(time.Minute)
 	return Request{
-		Deadline: deadline, Binding: binding, Process: process, Core: fixtureCore, Sync: fixtureSync,
+		Deadline: deadline, HoldDeadline: deadline.Add(time.Minute),
+		Binding: binding, Process: process, Core: fixtureCore, Sync: fixtureSync,
 		Channel: Channel{
 			TakeGrant: func(context.Context) (Grant, error) {
 				calls.takes++
@@ -42,6 +43,8 @@ func fixtureRequest(role string, calls *probeCalls) Request {
 				calls.sends++
 				return nil
 			},
+			NextRequest: func(context.Context) (HoldRequest, error) { return RequestRelease, nil },
+			SendSample:  func(context.Context, Sample) error { return nil },
 		},
 		Acquire: func(context.Context) (Session, error) {
 			calls.acquisitions++

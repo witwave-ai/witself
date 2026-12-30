@@ -26,9 +26,14 @@ func TestRestrictedEntryIncomplete(t *testing.T) {
 	}{
 		{"no_request", func(*Request) *Request { return nil }},
 		{"no_deadline", func(r *Request) *Request { r.Deadline = time.Time{}; return r }},
+		{"no_hold_deadline", func(r *Request) *Request { r.HoldDeadline = time.Time{}; return r }},
+		{"equal_hold_deadline", func(r *Request) *Request { r.HoldDeadline = r.Deadline; return r }},
+		{"earlier_hold_deadline", func(r *Request) *Request { r.HoldDeadline = r.Deadline.Add(-time.Second); return r }},
 		{"no_take", func(r *Request) *Request { r.Channel.TakeGrant = nil; return r }},
 		{"no_current", func(r *Request) *Request { r.Channel.CheckCurrent = nil; return r }},
 		{"no_send", func(r *Request) *Request { r.Channel.SendAnswer = nil; return r }},
+		{"no_next_request", func(r *Request) *Request { r.Channel.NextRequest = nil; return r }},
+		{"no_send_sample", func(r *Request) *Request { r.Channel.SendSample = nil; return r }},
 		{"no_acquire", func(r *Request) *Request { r.Acquire = nil; return r }},
 	} {
 		t.Run(row.name, func(t *testing.T) {

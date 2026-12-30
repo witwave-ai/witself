@@ -45,29 +45,50 @@ func TestUpdateRestrictedWorkerProbePostgres(t *testing.T) {
 		t.Fatal("fixture startup marker could not be chosen")
 	}
 	binding.Candidate.Marker = probe.Marker("update-" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(entropy[:]))
-	dsn, start := startWorkerProbePostgres(t, pgbin, child, binding.Candidate)
+	pg := startWorkerProbePostgres(t, pgbin, child, binding.Candidate)
 
-	t.Run("happy", func(t *testing.T) {
-		checkWorkerProbePostgres(t, dsn, start, binding, true)
-	})
-	t.Run("wrong_role", func(t *testing.T) {
-		binding.Candidate.Role = "misbound_fixture_role"
-		checkWorkerProbePostgres(t, dsn, start, binding, false)
-	})
+	for _, row := range []workerProbePostgresRow{
+		{name: "happy", requests: 3, samples: 2, writes: 16},
+		{name: "wrong_role", status: 1, writes: 5},
+		{name: "backend_terminated", status: 1, requests: 2, samples: 1},
+		{name: "channel_closed", status: 1, requests: 1, writes: 8},
+		{name: "hold_expired", status: 1, requests: 1, writes: 8},
+		{name: "postmaster_restarted", status: 1, requests: 2, samples: 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			checkWorkerProbePostgres(t, pg, binding, row)
+		})
+	}
 }
 
-func checkWorkerProbePostgres(t *testing.T, dsn string, start int64, binding probe.Binding, happy bool) {
+type workerProbePostgresRow struct {
+	name                              string
+	status, requests, samples, writes int
+}
+
+func checkWorkerProbePostgres(t *testing.T, pg *workerProbePostgres, binding probe.Binding, row workerProbePostgresRow) {
 	t.Helper()
+	start := pg.started
+	if row.name == "wrong_role" {
+		binding.Candidate.Role = "misbound_fixture_role"
+	}
 	var owned *workerProbeConn
 	var retained probe.Retained
 	var answer probe.Answer
-	var takes, checks, sends int
+	var takes, checks, sends, requests int
+	var samples []probe.Sample
+	now := time.Now()
+	deliveryDeadline, holdDeadline := now.Add(15*time.Second), now.Add(time.Minute)
+	if row.name == "hold_expired" {
+		deliveryDeadline, holdDeadline = now.Add(2*time.Second), now.Add(3*time.Second)
+	}
 	request := &probe.Request{
-		Deadline: time.Now().Add(15 * time.Second),
-		Binding:  binding,
-		Process:  binding.Process,
-		Core:     -1,
-		Sync:     -1,
+		Deadline:     deliveryDeadline,
+		HoldDeadline: holdDeadline,
+		Binding:      binding,
+		Process:      binding.Process,
+		Core:         -1,
+		Sync:         -1,
 		Channel: probe.Channel{
 			TakeGrant: func(context.Context) (probe.Grant, error) {
 				takes++
@@ -79,7 +100,57 @@ func checkWorkerProbePostgres(t *testing.T, dsn string, start int64, binding pro
 			},
 			SendAnswer: func(_ context.Context, got probe.Answer) error {
 				sends++
+				pg.assertRoleSession(t, got.Proof.BackendPID)
 				answer = got
+				return nil
+			},
+			NextRequest: func(ctx context.Context) (probe.HoldRequest, error) {
+				requests++
+				if sends != 1 || owned == nil || owned.closes != 0 {
+					t.Fatal("worker began the hold without a delivered answer and the original session")
+				}
+				pg.assertRoleSession(t, retained.BackendPID)
+				switch row.name {
+				case "channel_closed":
+					closed := make(chan probe.HoldRequest)
+					close(closed)
+					next, open := <-closed
+					if !open {
+						return 0, io.EOF
+					}
+					return next, nil
+				case "hold_expired":
+					if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(holdDeadline) {
+						t.Fatal("worker request wait did not use the hold deadline")
+					}
+					<-ctx.Done()
+					return 0, ctx.Err()
+				case "backend_terminated":
+					if requests == 2 {
+						pg.terminateBackend(t, retained.BackendPID)
+					}
+				case "postmaster_restarted":
+					if requests == 2 {
+						pg.stop(t)
+						closeWorkerProbePostgres(t, pg.launch(ctx, t))
+						if pg.started == start {
+							t.Fatal("restarted PostgreSQL did not come up with a new start time")
+						}
+						pg.assertRoleSession(t, 0)
+					}
+				case "happy":
+					if requests == 3 {
+						return probe.RequestRelease, nil
+					}
+				}
+				if requests > row.requests {
+					t.Fatal("worker continued waiting after the terminal request")
+				}
+				return probe.RequestSample, nil
+			},
+			SendSample: func(_ context.Context, sample probe.Sample) error {
+				pg.assertRoleSession(t, retained.BackendPID)
+				samples = append(samples, sample)
 				return nil
 			},
 		},
@@ -87,6 +158,7 @@ func checkWorkerProbePostgres(t *testing.T, dsn string, start int64, binding pro
 			if owned != nil {
 				t.Fatal("worker acquired more than one PostgreSQL session")
 			}
+			dsn := workerProbeDSN(pg.root, pg.candidate.Role, pg.candidate.Database)
 			owned, retained = openWorkerProbeSession(ctx, t, dsn, binding.Candidate.Identity, start)
 			return probe.Session{Conn: owned, Retained: retained}, nil
 		},
@@ -95,11 +167,18 @@ func checkWorkerProbePostgres(t *testing.T, dsn string, start int64, binding pro
 		t.Fatal("worker PostgreSQL probe reached ordinary startup")
 		return 27
 	})
+	pg.assertRoleSession(t, 0)
 	if takes != 1 || owned == nil || owned.closes != 1 {
 		t.Fatal("worker PostgreSQL probe session ownership differs")
 	}
-	if !happy {
-		if status != 1 || checks != 0 || sends != 0 || owned.writes != 5 {
+	if status != row.status || requests != row.requests || len(samples) != row.samples {
+		t.Fatalf("worker hold status=%d requests=%d samples=%d, want %d, %d, %d", status, requests, len(samples), row.status, row.requests, row.samples)
+	}
+	if row.writes != 0 && owned.writes != row.writes {
+		t.Fatalf("worker wrote %d wire messages, want %d", owned.writes, row.writes)
+	}
+	if row.name == "wrong_role" {
+		if checks != 0 || sends != 0 {
 			t.Fatal("worker must refuse the wrong database role at its session read, then clean up")
 		}
 		return
@@ -113,12 +192,31 @@ func checkWorkerProbePostgres(t *testing.T, dsn string, start int64, binding pro
 			Core: store.SchemaVersion(), Sync: store.SyncSchemaVersion(), DefaultAccount: binding.Candidate.DefaultAccount,
 		},
 	}
-	if status != 0 || checks != 1 || sends != 1 || answer != want || owned.writes != 8 {
+	if checks != 1 || sends != 1 || answer != want {
 		t.Fatal("worker proof differs from the private PostgreSQL fixture")
+	}
+	for i, sample := range samples {
+		wantSample := probe.Sample{
+			Version: probe.Version, Binding: binding, Sequence: uint64(i + 1),
+			BackendPID: retained.BackendPID, PostmasterStart: start, Marker: binding.Candidate.Marker,
+			Database: binding.Candidate.Database, Role: binding.Candidate.Role, SessionRole: binding.Candidate.Role, ReadOnly: true,
+		}
+		if sample != wantSample {
+			t.Fatalf("worker sample %d differs from the private PostgreSQL fixture", i+1)
+		}
 	}
 }
 
-func startWorkerProbePostgres(t *testing.T, pgbin, child string, candidate probe.Candidate) (string, int64) {
+type workerProbePostgres struct {
+	root       string
+	candidate  probe.Candidate
+	processEnv []string
+	args       []string
+	started    int64
+	stop       func(*testing.T)
+}
+
+func startWorkerProbePostgres(t *testing.T, pgbin, child string, candidate probe.Candidate) *workerProbePostgres {
 	t.Helper()
 	if !filepath.IsAbs(pgbin) {
 		t.Fatal("PostgreSQL binary directory must be absolute")
@@ -172,22 +270,84 @@ func startWorkerProbePostgres(t *testing.T, pgbin, child string, candidate probe
 	if os.WriteFile(filepath.Join(data, "pg_hba.conf"), []byte(hba), 0o600) != nil {
 		t.Fatal("private PostgreSQL access rules could not be written")
 	}
-	exited := launchWorkerProbePostgres(t, root, append(processEnv, child+"=worker_owner"), filepath.Join(pgbin, "postgres"),
-		"-D", data, "-h", "", "-k", root, "-p", "5432", "-c", "cluster_name="+string(candidate.Marker),
-		"-c", "unix_socket_permissions=0700", "-c", "statement_timeout=15000")
-	admin := waitWorkerProbePostgres(ctx, t, workerProbeDSN(root, workerProbePostgresAdmin, "template1"), exited)
+	pg := &workerProbePostgres{
+		root: root, candidate: candidate, processEnv: append(processEnv, child+"=worker_owner"),
+		args: []string{filepath.Join(pgbin, "postgres"), "-D", data, "-h", "", "-k", root, "-p", "5432",
+			"-c", "cluster_name=" + string(candidate.Marker), "-c", "unix_socket_permissions=0700", "-c", "statement_timeout=15000"},
+	}
+	t.Cleanup(func() {
+		if pg.stop != nil {
+			pg.stop(t)
+		}
+	})
+	admin := pg.launch(ctx, t)
 	defer closeWorkerProbePostgres(t, admin)
+	setupWorkerProbeDatabase(ctx, t, admin, root, candidate)
+	return pg
+}
+
+func (pg *workerProbePostgres) launch(ctx context.Context, t *testing.T) *pgx.Conn {
+	t.Helper()
+	exited, stop := launchWorkerProbePostgres(t, pg.root, pg.processEnv, pg.args...)
+	pg.stop = stop
+	admin := waitWorkerProbePostgres(ctx, t, workerProbeDSN(pg.root, workerProbePostgresAdmin, "template1"), exited)
 	var marker, dataDir, listen string
 	var major int
 	var start time.Time
 	if admin.QueryRow(ctx, `SELECT current_setting('cluster_name'), current_setting('data_directory'),
 current_setting('listen_addresses'), current_setting('server_version_num')::integer / 10000,
 pg_postmaster_start_time()`).Scan(&marker, &dataDir, &listen, &major, &start) != nil ||
-		marker != string(candidate.Marker) || dataDir != data || listen != "" || major != 16 || start.UnixMicro() <= 0 {
+		marker != string(pg.candidate.Marker) || dataDir != filepath.Join(pg.root, "data") || listen != "" || major != 16 || start.UnixMicro() <= 0 {
+		closeWorkerProbePostgres(t, admin)
 		t.Fatal("private PostgreSQL readiness did not establish startup identity")
 	}
-	setupWorkerProbeDatabase(ctx, t, admin, root, candidate)
-	return workerProbeDSN(root, candidate.Role, candidate.Database), start.UnixMicro()
+	pg.started = start.UnixMicro()
+	return admin
+}
+
+func (pg *workerProbePostgres) assertRoleSession(t *testing.T, pid int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, workerProbeDSN(pg.root, workerProbePostgresAdmin, "template1"))
+	if err != nil {
+		t.Fatal("fixture database administration connection failed")
+	}
+	defer closeWorkerProbePostgres(t, admin)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var total, idle int
+		if err := admin.QueryRow(ctx, `SELECT count(*),
+count(*) FILTER (WHERE datname = $2 AND pid = $3 AND state = 'idle' AND xact_start IS NULL)
+FROM pg_catalog.pg_stat_activity WHERE usename = $1`,
+			pg.candidate.Role, pg.candidate.Database, int32(pid)).Scan(&total, &idle); err != nil {
+			t.Fatal("worker role session could not be counted")
+		}
+		if (pid == 0 && total == 0) || (pid != 0 && total == 1 && idle == 1) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("worker role sessions total=%d idle with expected backend=%d", total, idle)
+		case <-ticker.C:
+		}
+	}
+}
+
+func (pg *workerProbePostgres) terminateBackend(t *testing.T, pid int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, workerProbeDSN(pg.root, workerProbePostgresAdmin, "template1"))
+	if err != nil {
+		t.Fatal("fixture database administration connection failed")
+	}
+	defer closeWorkerProbePostgres(t, admin)
+	var terminated bool
+	if admin.QueryRow(ctx, `SELECT pg_catalog.pg_terminate_backend($1, 4000)`, int32(pid)).Scan(&terminated) != nil || !terminated {
+		t.Fatal("worker backend was not terminated by the administrator")
+	}
 }
 
 func setupWorkerProbeDatabase(ctx context.Context, t *testing.T, control *pgx.Conn, root string, candidate probe.Candidate) {
@@ -236,7 +396,7 @@ func workerProbeDSN(root, user, database string) string {
 	return u.String()
 }
 
-func launchWorkerProbePostgres(t *testing.T, root string, processEnv []string, args ...string) chan error {
+func launchWorkerProbePostgres(t *testing.T, root string, processEnv []string, args ...string) (chan error, func(*testing.T)) {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
@@ -256,7 +416,13 @@ func launchWorkerProbePostgres(t *testing.T, root string, processEnv []string, a
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	t.Cleanup(func() {
+	var stopped bool
+	stop := func(t *testing.T) {
+		t.Helper()
+		if stopped {
+			return
+		}
+		stopped = true
 		if writer.Close() != nil {
 			t.Error("private PostgreSQL shutdown pipe could not be closed")
 		}
@@ -273,8 +439,8 @@ func launchWorkerProbePostgres(t *testing.T, root string, processEnv []string, a
 				t.Error("private PostgreSQL left a runtime file")
 			}
 		}
-	})
-	return exited
+	}
+	return exited, stop
 }
 
 func ownWorkerProbePostgres(t *testing.T, args []string) {

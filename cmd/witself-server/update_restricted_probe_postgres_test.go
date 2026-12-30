@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 
+	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"github.com/witwave-ai/witself/internal/store"
 	"github.com/witwave-ai/witself/internal/testenv"
 )
@@ -54,19 +55,23 @@ func TestUpdateRestrictedProbePostgres(t *testing.T) {
 		name string
 		want updateProbeOutcome
 	}{
-		{"happy", updateProbeDelivered},
+		{"happy", updateProbeReleased},
 		{"wrong_start", updateProbeSessionMismatch},
 		{"wrong_account", updateProbeAccountMismatch},
 		{"missing_sync", updateProbeEvidenceAbsent},
 		{"under_granted", updateProbeReadDenied},
 		{"expired", updateProbeRefused},
-		{"aggregate_resolution", updateProbeDelivered},
+		{"aggregate_resolution", updateProbeReleased},
 		{"wrong_marker", updateProbeSessionMismatch},
-		{"sequence", updateProbeDelivered},
-		{"type_resolution", updateProbeDelivered},
+		{"sequence", updateProbeReleased},
+		{"type_resolution", updateProbeReleased},
 		{"transaction_open", updateProbeProtocolFailed},
 		{"transaction_failed", updateProbeProtocolFailed},
-		{"tcp_address", updateProbeDelivered},
+		{"tcp_address", updateProbeReleased},
+		{"backend_ended", probe.SessionLost},
+		{"channel_closed", probe.ChannelLost},
+		{"hold_expired", probe.HoldExpired},
+		{"postmaster_restarted", probe.SessionLost},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newProbePostgresDatabase(t, pg, row.name)
@@ -83,6 +88,9 @@ type probePostgres struct {
 	marker             updateProbeMarker
 	start              int64
 	control            *pgx.Conn
+	launch             func(*testing.T) (*os.File, chan error)
+	shutdown           *os.File
+	exited             chan error
 }
 
 func TestUpdateRestrictedProbePostgresFixture(t *testing.T) {
@@ -243,9 +251,9 @@ func startProbePostgres(t *testing.T, pgbin, socketDir string) *probePostgres {
 	if err != nil || string(version) != "16\n" {
 		t.Fatal("initialized PostgreSQL major differs")
 	}
-	// Bind the administrator to the private socket. A TCP login can only use
-	// its own fixture database, which is named for its synthetic login role.
-	const hba = "local all " + probePostgresAdmin + " trust\nhost sameuser all " + probePostgresHost + "/32 trust\n"
+	// Bind the administrator to the private socket. A fixture login can only
+	// use the database named for its synthetic login role.
+	const hba = "local all " + probePostgresAdmin + " trust\nlocal sameuser all trust\nhost sameuser all " + probePostgresHost + "/32 trust\n"
 	if err := os.WriteFile(filepath.Join(data, "pg_hba.conf"), []byte(hba), 0o600); err != nil {
 		t.Fatal("private PostgreSQL access rules could not be written")
 	}
@@ -267,18 +275,25 @@ func startProbePostgres(t *testing.T, pgbin, socketDir string) *probePostgres {
 	if portLease.Close() != nil {
 		t.Fatal("fixture TCP port lease could not be released")
 	}
-	shutdown, exited := launchProbePostgresOwner(t, root, processEnv, filepath.Join(pgbin, "postgres"),
-		"-D", data, "-h", probePostgresHost, "-p", port, "-k", socket,
-		"-c", "cluster_name="+string(marker), "-c", "unix_socket_permissions=0700", "-c", "statement_timeout=15000")
+	pg := &probePostgres{root: root, socket: socket, port: port, marker: marker}
+	pg.launch = func(t *testing.T) (*os.File, chan error) {
+		t.Helper()
+		return launchProbePostgresOwner(t, root, processEnv, filepath.Join(pgbin, "postgres"),
+			"-D", data, "-h", probePostgresHost, "-p", port, "-k", socket,
+			"-c", "cluster_name="+string(marker), "-c", "unix_socket_permissions=0700", "-c", "statement_timeout=15000")
+	}
 	t.Cleanup(func() {
-		stopProbePostgres(t, shutdown, exited)
+		if pg.control != nil {
+			closeProbePostgresConnection(t, pg.control)
+		}
+		pg.stop(t)
 		if !probePostgresRuntimeFilesGone(data, socketPath) {
 			t.Error("private PostgreSQL left runtime files")
 		}
 	})
 
-	pg := &probePostgres{root: root, socket: socket, port: port, marker: marker}
-	pg.control = waitProbePostgres(ctx, t, pg, exited)
+	pg.shutdown, pg.exited = pg.launch(t)
+	pg.control = waitProbePostgres(ctx, t, pg, pg.exited)
 	var observedMarker, observedAddress, observedData string
 	var observedPort, major int
 	var recovery bool
@@ -300,6 +315,10 @@ pg_catalog.pg_is_in_recovery(), pg_catalog.pg_postmaster_start_time()`).Scan(
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if pg.control == nil {
+			t.Error("fixture migration roles could not be checked after PostgreSQL stopped")
+			return
+		}
 		for _, name := range roles {
 			if _, err := pg.control.Exec(cleanup, "DROP ROLE IF EXISTS "+pgx.Identifier{name}.Sanitize()); err != nil {
 				t.Error("fixture migration role cleanup failed")
@@ -310,6 +329,33 @@ pg_catalog.pg_is_in_recovery(), pg_catalog.pg_postmaster_start_time()`).Scan(
 		t.Fatal("fixture sync migration roles could not be provisioned")
 	}
 	return pg
+}
+
+func (pg *probePostgres) stop(t *testing.T) {
+	t.Helper()
+	if pg.shutdown != nil {
+		stopProbePostgres(t, pg.shutdown, pg.exited)
+		pg.shutdown, pg.exited = nil, nil
+	}
+}
+
+func (pg *probePostgres) restart(ctx context.Context, t *testing.T) {
+	t.Helper()
+	closeProbePostgresConnection(t, pg.control)
+	pg.control = nil
+	pg.stop(t)
+	socket, err := probePostgresSocketPath(pg.socket, pg.port)
+	if err != nil || !probePostgresRuntimeFilesGone(filepath.Join(pg.root, "data"), socket) {
+		t.Fatal("previous PostgreSQL left runtime files before restart")
+	}
+	pg.shutdown, pg.exited = pg.launch(t)
+	pg.control = waitProbePostgres(ctx, t, pg, pg.exited)
+	var start time.Time
+	err = pg.control.QueryRow(ctx, "SELECT pg_catalog.pg_postmaster_start_time()").Scan(&start)
+	if err != nil || start.UnixMicro() <= pg.start {
+		t.Fatal("same socket did not acquire a new postmaster")
+	}
+	pg.start = start.UnixMicro()
 }
 
 func (pg *probePostgres) dsn(host, user, db string) string {
@@ -332,7 +378,6 @@ func waitProbePostgres(ctx context.Context, t *testing.T, pg *probePostgres, exi
 		conn, err := pgx.Connect(dial, pg.dsn(pg.socket, probePostgresAdmin, "postgres"))
 		cancel()
 		if err == nil {
-			t.Cleanup(func() { closeProbePostgresConnection(t, conn) })
 			return conn
 		}
 		select {
@@ -588,6 +633,10 @@ func (f *probePostgresDatabase) cleanup(t *testing.T) {
 	if f.admin != nil {
 		closeProbePostgresConnection(t, f.admin)
 	}
+	if f.pg.control == nil {
+		t.Error("fixture database and role could not be checked after PostgreSQL stopped")
+		return
+	}
 	f.assertNoRoleSessions(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -704,7 +753,7 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 			t.Fatal("unexpected fixture probe acquisition")
 		}
 		var pid int64
-		conn, pid = f.openWire(ctx, t, handoff)
+		conn, pid = f.openWire(ctx, t, handoff, row == "postmaster_restarted")
 		remote := conn.RemoteAddr()
 		retained = updateProbeRetained{
 			Candidate: binding.Candidate.Identity, BackendPID: pid, PostmasterStart: start,
@@ -722,7 +771,29 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 		}
 		return updateProbeSession{Conn: conn, Retained: retained}, nil
 	}
-	got := runFixtureProbe(ctx, updateProbeServerRole, binding, binding.Process, ch, acquire)
+	deliveryDeadline, _ := ctx.Deadline()
+	if expiry != nil {
+		// Preserve delegation to the observed caller deadline so a new deadline
+		// derived from an expired grant is distinguishable from early refusal.
+		deliveryDeadline = deliveryDeadline.Add(time.Second)
+	}
+	holdDeadline := deliveryDeadline.Add(time.Minute)
+	if row == "hold_expired" {
+		deliveryDeadline = time.Now().Add(4 * time.Second)
+		holdDeadline = deliveryDeadline.Add(time.Second)
+	}
+	checkHold := f.configureHold(t, row, ch)
+	channel := ch.operations()
+	if checkHold != nil {
+		channel.SendAnswer = func(ctx context.Context, answer probe.Answer) error {
+			f.assertIdleProbeBackend(ctx, t, int32(answer.Proof.BackendPID))
+			return ch.send(ctx, answer)
+		}
+	}
+	got := probe.Run(ctx, updateProbeServerRole, probe.Request{
+		Deadline: deliveryDeadline, HoldDeadline: holdDeadline, Binding: binding, Process: binding.Process,
+		Channel: channel, Acquire: acquire, Core: store.SchemaVersion(), Sync: store.SyncSchemaVersion(),
+	})
 	assertFixtureProbeOutcome(t, got, want)
 	if expiry != nil && expiry.checkedAfterTake {
 		t.Fatal("expired grant reached deadline setup instead of immediate refusal")
@@ -740,7 +811,7 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 	if row == "wrong_tcp_address" && conn.writes != 0 {
 		t.Fatal("wrong retained TCP address reached SQL")
 	}
-	if want != updateProbeDelivered {
+	if want != updateProbeReleased && checkHold == nil {
 		assertFixtureProbeChannel(t, ch, 1, 0, 0, 0)
 		return
 	}
@@ -748,7 +819,7 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 	answer := updateProbeAnswer{Version: 1, Binding: binding, Process: binding.Process, Proof: updateProbeProof{
 		Candidate: binding.Candidate.Identity, Marker: f.pg.marker, Peer: retained.Peer,
 		Database: f.name, Role: f.name, SessionRole: f.name, ReadOnly: true,
-		BackendPID: retained.BackendPID, PostmasterStart: f.pg.start,
+		BackendPID: retained.BackendPID, PostmasterStart: start,
 		Core: store.SchemaVersion(), Sync: store.SyncSchemaVersion(), DefaultAccount: probePostgresAccount,
 	}}
 	if ch.delivered[0] != answer {
@@ -756,6 +827,122 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 	}
 	if row == "tcp_address" && ch.delivered[0].Proof.Peer != measuredPeer {
 		t.Fatal("probe peer differs from the independently observed TCP server")
+	}
+	if row == "postmaster_restarted" {
+		socket, err := probePostgresSocketPath(f.pg.socket, f.pg.port)
+		if err != nil || retained.Peer != (probe.Peer{Network: "unix", Address: socket}) {
+			t.Fatal("proved backend did not use the restarted PostgreSQL socket")
+		}
+	}
+	if checkHold != nil {
+		checkHold()
+	}
+}
+
+func (f *probePostgresDatabase) configureHold(t *testing.T, row string, ch *fixtureProbeChannel) func() {
+	t.Helper()
+	wantSamples := 0
+	switch row {
+	case "happy":
+		wantSamples = 2
+	case "backend_ended", "postmaster_restarted":
+		wantSamples = 1
+	case "channel_closed", "hold_expired":
+	default:
+		return nil
+	}
+	var samples []probe.Sample
+	nextCalls := 0
+	ch.sendSample = func(ctx context.Context, got probe.Sample) error {
+		f.assertIdleProbeBackend(ctx, t, int32(ch.delivered[0].Proof.BackendPID))
+		samples = append(samples, got)
+		return nil
+	}
+	ch.nextRequest = func(ctx context.Context) (probe.HoldRequest, error) {
+		nextCalls++
+		if len(ch.delivered) != 1 {
+			t.Fatal("coordinator asked for a sample before answer delivery")
+		}
+		pid := int32(ch.delivered[0].Proof.BackendPID)
+		f.assertIdleProbeBackend(ctx, t, pid)
+		switch row {
+		case "happy":
+			if len(samples) == wantSamples {
+				return probe.RequestRelease, nil
+			}
+		case "backend_ended":
+			if len(samples) == wantSamples {
+				var terminated bool
+				err := f.admin.QueryRow(ctx, "SELECT pg_catalog.pg_terminate_backend($1, 5000)", pid).Scan(&terminated)
+				if err != nil || !terminated {
+					t.Fatal("administrator could not terminate the proved backend")
+				}
+			}
+		case "channel_closed":
+			requests := make(chan probe.HoldRequest)
+			close(requests)
+			next, open := <-requests
+			if !open {
+				return 0, io.EOF
+			}
+			return next, nil
+		case "hold_expired":
+			<-ctx.Done()
+			return 0, ctx.Err()
+		case "postmaster_restarted":
+			if len(samples) == wantSamples {
+				closeProbePostgresConnection(t, f.admin)
+				f.admin = nil
+				f.pg.restart(ctx, t)
+			}
+		}
+		return probe.RequestSample, nil
+	}
+	return func() {
+		t.Helper()
+		if nextCalls != wantSamples+1 {
+			t.Fatalf("coordinator requests=%d, want %d", nextCalls, wantSamples+1)
+		}
+		if len(samples) != wantSamples {
+			t.Fatalf("sample deliveries=%d, want %d", len(samples), wantSamples)
+		}
+		answer := ch.delivered[0]
+		for index, sample := range samples {
+			want := probe.Sample{
+				Version: answer.Version, Binding: answer.Binding, Sequence: uint64(index + 1),
+				BackendPID: answer.Proof.BackendPID, PostmasterStart: answer.Proof.PostmasterStart,
+				Marker: answer.Proof.Marker, Database: answer.Proof.Database, Role: answer.Proof.Role,
+				SessionRole: answer.Proof.SessionRole, ReadOnly: answer.Proof.ReadOnly,
+			}
+			if sample != want {
+				t.Fatalf("sample %d changed the binding or proved session", index+1)
+			}
+		}
+	}
+}
+
+func (f *probePostgresDatabase) assertIdleProbeBackend(ctx context.Context, t *testing.T, pid int32) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var idle bool
+		err := f.pg.control.QueryRow(ctx, `SELECT count(*) = 1 AND
+COALESCE(bool_and(pid = $1 AND state = 'idle' AND xact_start IS NULL), false)
+FROM pg_catalog.pg_stat_activity WHERE usename = $2`, pid, f.name).Scan(&idle)
+		if err != nil {
+			t.Fatal("administrator could not observe the held backend")
+		}
+		if idle {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("probe backend did not wait idle and outside a transaction")
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -770,12 +957,20 @@ func (c *probePostgresWireConn) Write(data []byte) (int, error) {
 	return c.Conn.Write(data)
 }
 
-func (f *probePostgresDatabase) openWire(ctx context.Context, t *testing.T, handoff byte) (owned *probePostgresWireConn, pid int64) {
+func (f *probePostgresDatabase) openWire(ctx context.Context, t *testing.T, handoff byte, local bool) (owned *probePostgresWireConn, pid int64) {
 	t.Helper()
+	network, address := "tcp4", net.JoinHostPort(probePostgresHost, f.pg.port)
+	if local {
+		socket, err := probePostgresSocketPath(f.pg.socket, f.pg.port)
+		if err != nil {
+			t.Fatal("private PostgreSQL socket path could not be determined")
+		}
+		network, address = "unix", socket
+	}
 	dialer := net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(probePostgresHost, f.pg.port))
+	conn, err := dialer.DialContext(ctx, network, address)
 	if err != nil {
-		t.Fatal("probe fixture TCP connection failed")
+		t.Fatal("probe fixture connection failed")
 	}
 	defer func() {
 		if owned == nil {
