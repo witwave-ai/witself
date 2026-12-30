@@ -681,6 +681,7 @@ service_systemd_adapter.go
 	import bytes context encoding/json errors fmt io os path/filepath reflect strings time
 	(*systemdUserAdapter).Apply (*os.File).Write (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2
 	(*systemdUserAdapter).Remove os.Remove
+	(*systemdUserAdapter).RepairEnablement os.Mkdir os.Symlink
 	(*systemdUserAdapter).capabilityForRoot (*systemdUserAdapter).inspectDirectories
 	(*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).removeCreatedUnit
 	(*systemdUserAdapter).inspectDirectories os.Mkdir

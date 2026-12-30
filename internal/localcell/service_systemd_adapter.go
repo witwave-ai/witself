@@ -344,11 +344,15 @@ func (a *systemdUserAdapter) ownedUnit(ctx context.Context, d ServiceDescriptor,
 }
 
 func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
+	return a.checkEnablement(d, false)
+}
+
+func (a *systemdUserAdapter) checkEnablement(d ServiceDescriptor, required bool) error {
 	_, link := a.SystemdUnitPaths(d)
 	dir := filepath.Dir(link)
 	info, err := a.lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return a.missingEnablement(d, required, err)
 	}
 	if err != nil {
 		return a.commandError(ErrServiceOwnershipConflict, "enablement_dir:stat", err, d.Root)
@@ -361,7 +365,7 @@ func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
 	}
 	info, err = a.lstat(link)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return a.missingEnablement(d, required, err)
 	}
 	if err != nil {
 		return a.commandError(ErrServiceOwnershipConflict, "enablement_link:stat", err, d.Root)
@@ -373,6 +377,9 @@ func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_link:owner", "not_current_uid")
 	}
 	target, err := os.Readlink(link)
+	if required && errors.Is(err, os.ErrNotExist) {
+		return a.missingEnablement(d, required, err)
+	}
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(dir, target)
 	}
@@ -381,6 +388,13 @@ func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
 	}
 	if filepath.Clean(target) != a.unitPath(d) {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_link:target", "mismatch")
+	}
+	return nil
+}
+
+func (a *systemdUserAdapter) missingEnablement(d ServiceDescriptor, required bool, err error) error {
+	if required {
+		return a.commandError(ErrServiceRegistrationFailed, "post_enablement_repair:link", err, d.Root)
 	}
 	return nil
 }
@@ -708,32 +722,47 @@ func (a *systemdUserAdapter) RepairEnablement(ctx context.Context, d ServiceDesc
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	_, link := a.SystemdUnitPaths(d)
+	unit, link := a.SystemdUnitPaths(d)
 	_, err = a.lstat(link)
-	if err == nil {
-		// A prior enable may have been interrupted before the directory syncs.
-		return false, a.syncEnabled(d)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
 		return false, a.commandError(ErrServiceOwnershipConflict, "enablement_link:stat", err, d.Root)
 	}
-	if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
-		return false, serviceAdapterReadFailure(ctx, err, serviceRegistrationError("pre_enablement_repair", err))
+	var changed bool
+	if missing {
+		if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
+			return false, serviceAdapterReadFailure(ctx, err, serviceRegistrationError("pre_enablement_repair", err))
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		switch err := os.Mkdir(filepath.Dir(link), 0o755); {
+		case err == nil:
+			changed = true
+		case errors.Is(err, os.ErrExist):
+			if err := a.inspectEnablement(d); err != nil {
+				return false, err
+			}
+		default:
+			return false, a.commandError(ErrServiceRegistrationFailed, "enablement_repair:mkdir", err, d.Root)
+		}
+		// At the next login the user manager reads default.target.wants.
+		if err := os.Symlink(unit, link); err == nil {
+			changed = true
+		} else if !errors.Is(err, os.ErrExist) {
+			return changed, a.commandError(ErrServiceRegistrationFailed, "enablement_repair:symlink", errors.Unwrap(err), d.Root)
+		}
 	}
-	// systemctl enable normally reloads the manager even without --now.
-	if _, err := a.command(ctx, a.systemctl, "--user", "--no-reload", "enable", serviceUnitLabel(d)); err != nil {
-		return true, a.commandError(ErrServiceRegistrationFailed, "enablement_repair:enable", err, d.Root)
-	}
+	// An earlier attempt may have been interrupted before the directory syncs.
 	if err := a.syncEnabled(d); err != nil {
-		return true, err
+		return changed, err
 	}
-	if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
-		return true, serviceAdapterReadFailure(ctx, err, serviceRegistrationError("post_enablement_repair", err))
+	if missing {
+		if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
+			return changed, serviceAdapterReadFailure(ctx, err, serviceRegistrationError("post_enablement_repair", err))
+		}
 	}
-	if _, err := a.lstat(link); err != nil {
-		return true, a.commandError(ErrServiceRegistrationFailed, "post_enablement_repair:link", err, d.Root)
-	}
-	return true, nil
+	return changed, a.checkEnablement(d, true)
 }
 
 func serviceRegistrationError(step string, err error) error {

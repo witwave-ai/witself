@@ -380,6 +380,10 @@ func TestServiceRegisterEnablement(t *testing.T) {
 		{name: "repaired", changed: true, wantRepairs: 1},
 		{name: "published", publish: true, wantRepairs: 1},
 		{name: "wait", changed: true, wantPauses: 1, wantRepairs: 2},
+		// After a possible write the loop reports busy and retains MayHaveChanged.
+		{name: "changed_locked", changed: true, wantRepairs: 1, repairErr: localcell.ErrLocked, wantErr: ServiceBusy},
+		// Only an unchanged repair returning the bare sentinel can retry.
+		{name: "wrapped_locked", wantRepairs: 1, repairErr: fmt.Errorf("repair: %w", localcell.ErrLocked), wantErr: ServiceBusy},
 		{name: "exhausted", wantPauses: 20, wantRepairs: 21, wantErr: ServiceBusy},
 		{name: "cancelled", wantPauses: 1, wantRepairs: 1, wantErr: ServiceCancelled},
 		{name: "failed", changed: true, wantRepairs: 1, repairErr: localcell.ErrServiceRegistrationFailed, wantErr: ServiceRegistrationFailed},
