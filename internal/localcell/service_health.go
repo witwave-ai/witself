@@ -90,7 +90,7 @@ func (c *Cell) ServiceHealth(parent context.Context) (result error) {
 		return serviceContextReadFailure(ctx, err, errServiceHealth)
 	}
 	site = serviceHealthStep(ctx, "health_database")
-	dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + m.Database, User: url.UserPassword(role, password), RawQuery: "sslmode=disable"}
+	dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + m.Database, User: url.UserPassword(role, password), RawQuery: localDatabaseQuery}
 	st, err := store.Open(ctx, dsn.String())
 	if err != nil {
 		return errServiceHealth
@@ -126,7 +126,7 @@ func (c *Cell) healthDSN(ctx context.Context, m *Manifest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + m.Database, User: url.UserPassword(role, password), RawQuery: "sslmode=disable"}
+	dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + m.Database, User: url.UserPassword(role, password), RawQuery: localDatabaseQuery}
 	return dsn.String(), nil
 }
 

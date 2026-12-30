@@ -241,7 +241,7 @@ func (c *Cell) principalDSN(ctx context.Context, m *Manifest, purpose credential
 		return "", err
 	}
 	dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + localDatabaseName,
-		User: url.UserPassword(role, password), RawQuery: "sslmode=disable"}
+		User: url.UserPassword(role, password), RawQuery: localDatabaseQuery}
 	if purpose == credentialMigrator {
 		// Goose opens new physical connections from this DSN. The startup option
 		// applies owner custody to every connection, not just the initial pool.

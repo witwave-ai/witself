@@ -81,7 +81,7 @@ func (c *Cell) childEnvironment(ctx context.Context, m *Manifest, component stri
 		if err != nil {
 			return nil, err
 		}
-		dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + localDatabaseName, User: url.UserPassword(m.Role, password), RawQuery: "sslmode=disable"}
+		dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + localDatabaseName, User: url.UserPassword(m.Role, password), RawQuery: localDatabaseQuery}
 		databaseURL = dsn.String()
 	}
 	health, metrics := m.Ports.ServerHealth, m.Ports.ServerMetrics
