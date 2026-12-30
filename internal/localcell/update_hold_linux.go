@@ -84,6 +84,13 @@ func (c *Cell) holdUpdate(ctx context.Context) (_ *UpdateHold, err error) {
 	}
 	hold.lock = lock
 	if lock == nil || len(lock.files) != len(hold.files) {
+		// A lock whose folder was replaced while its lease was waited out looks
+		// absent; the folder itself says that it is not the admitted one.
+		for _, directory := range hold.directories {
+			if _, err := updateLockDirectory(directory.Name()); err != nil {
+				return nil, hold.admissionError(err)
+			}
+		}
 		return nil, hold.admissionError(os.ErrNotExist)
 	}
 	if err := c.validateRoot(false); err != nil {
