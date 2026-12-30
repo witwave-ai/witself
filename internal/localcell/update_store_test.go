@@ -461,3 +461,23 @@ func TestUpdateStorePreparationRevalidatesBeforeRename(t *testing.T) {
 		t.Fatal("preparation was published after losing its operation pair")
 	}
 }
+
+func TestUpdateStoreImmutableRetry(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	path := s.cell.path("journal", "immutable-fixture")
+	first := []byte("first")
+	updateHoldCheck(t, s.ensureUpdateStoreRecord(t.Context(), path, first))
+	original, err := os.Stat(path)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, s.ensureUpdateStoreRecord(t.Context(), path, first))
+	if err := s.ensureUpdateStoreRecord(t.Context(), path, []byte("other")); !errors.Is(err, errUpdateStoreRecord) {
+		t.Fatalf("conflicting immutable write returned %v", err)
+	}
+	got, err := os.Stat(path)
+	updateHoldCheck(t, err)
+	raw, err := os.ReadFile(path)
+	updateHoldCheck(t, err)
+	if !os.SameFile(original, got) || string(raw) != string(first) {
+		t.Fatal("immutable retry replaced the first record")
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -63,7 +64,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_cold.go", "update_cold_linux.go":
+			"update_cold.go", "update_cold_linux.go", "update_progress.go":
 			return true
 		default:
 			return false
@@ -389,7 +390,7 @@ func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -403,6 +404,105 @@ func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
 				violations := updateFoundationViolations(sources)
 				if len(violations) != 1 || violations[0] != "shipped.go: shipped references update helper retainedUpdateFixture" {
 					t.Fatalf("want only the shipped call refused, got %v", violations)
+				}
+			}
+		})
+	}
+}
+
+var updateProgressWriteEffects = []string{
+	"appendUpdateProgress", "ensureUpdateStoreRecord", "writeUpdateStoreRecord",
+	"settleUpdateLog", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
+	"writeUpdateJournalEnd", "writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes",
+	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "HoldUpdate", "HoldUpdateForStart",
+}
+
+// The package reference inventory pins the lower-level filesystem calls. This
+// walk also follows new helpers, method values, and aliases in the update files.
+func updateProgressObservationReferences(t *testing.T, sources map[string]string) (map[string]bool, []string) {
+	t.Helper()
+	bodies := map[string][]ast.Node{}
+	for _, name := range []string{"update_progress.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go"} {
+		file, err := admissionReadOnlyParse(name, sources[name])
+		if err != nil {
+			t.Fatalf("cannot parse observation source %s: %v", name, err)
+		}
+		for _, declaration := range file.Decls {
+			switch declaration := declaration.(type) {
+			case *ast.FuncDecl:
+				if declaration.Body != nil {
+					name := declaration.Name.Name
+					bodies[name] = append(bodies[name], declaration.Body)
+				}
+			case *ast.GenDecl:
+				for _, spec := range declaration.Specs {
+					if value, ok := spec.(*ast.ValueSpec); ok {
+						for _, name := range value.Names {
+							for _, expression := range value.Values {
+								bodies[name.Name] = append(bodies[name.Name], expression)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	references := map[string]bool{}
+	var effects []string
+	var walk func(string)
+	walk = func(name string) {
+		if references[name] {
+			return
+		}
+		references[name] = true
+		if slices.Contains(updateProgressWriteEffects, name) {
+			effects = append(effects, name)
+			return
+		}
+		for _, body := range bodies[name] {
+			ast.Inspect(body, func(node ast.Node) bool {
+				if identifier, ok := node.(*ast.Ident); ok {
+					walk(identifier.Name)
+				}
+				return true
+			})
+		}
+	}
+	walk("observeUpdateProgress")
+	sort.Strings(effects)
+	return references, effects
+}
+
+func TestUpdateObservationReachability(t *testing.T) {
+	sources := admissionReadSources(t)
+	for _, ending := range []string{"\n", "\r\n"} {
+		ended := referencesEnding(sources, ending)
+		references, effects := updateProgressObservationReferences(t, ended)
+		for _, required := range []string{"readUpdateStoreBytes", "updateTxnScan"} {
+			if !references[required] {
+				t.Fatalf("progress observer does not reach %s", required)
+			}
+		}
+		if len(effects) != 0 {
+			t.Fatalf("progress observer reaches forbidden effects %v", effects)
+		}
+	}
+	for _, row := range []struct{ name, reference, helper, effect string }{
+		{"append_value", "updateStore.appendUpdateProgress", "", "appendUpdateProgress"},
+		{"store_helper", "progressEffectProbe", "\nfunc progressEffectProbe() { _ = updateStore.ensureUpdateStoreRecord }\n", "ensureUpdateStoreRecord"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			const file, boundary = "update_progress.go", "var seen updateProgressObservation"
+			for _, ending := range []string{"\n", "\r\n"} {
+				ended := referencesEnding(sources, ending)
+				if !strings.Contains(ended[file], boundary) {
+					t.Fatal("progress observer mutation boundary is missing")
+				}
+				ended[file] = strings.Replace(ended[file], boundary, "_ = "+row.reference+ending+"\t"+boundary, 1) +
+					strings.ReplaceAll(row.helper, "\n", ending)
+				_, effects := updateProgressObservationReferences(t, ended)
+				if !slices.Equal(effects, []string{row.effect}) {
+					t.Fatalf("observer reversal reached %v, want only %s", effects, row.effect)
 				}
 			}
 		})

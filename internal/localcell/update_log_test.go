@@ -565,3 +565,128 @@ func TestUpdateLogClosureSettlesVisibleEndAfterSyncFails(t *testing.T) {
 		t.Fatal("settlement changed the complete closure")
 	}
 }
+
+func TestUpdateLogProgressAppendExactBytes(t *testing.T) {
+	c, _ := unitCell(t)
+	hold := updateLogHoldFixture(t, c)
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	line := " {\"state\":\"started\", \"step\":\"prepared\", \"at\":\"2026-01-02T03:04:05.123Z\", \"operation\":\"update\"}\n"
+	repairSeed(t, c, open)
+	after, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), "", line)
+	if err != nil || !slices.Equal(after.lines, []string{line}) || updateLogContents(t, c.path(repairLog)) != open+line {
+		t.Fatalf("writer did not append and reread the exact proposed line: %v", err)
+	}
+}
+
+func TestUpdateLogProgressAppendRequiresCleanOpenOperation(t *testing.T) {
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	line := journalUpdateTestStep("prepared", "started")
+	for _, row := range []struct{ name, contents string }{
+		{"torn", open + line[:len(line)/2]},
+		{"closed", open + journalUpdateTestStep("operation", "done")},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := unitCell(t)
+			hold := updateLogHoldFixture(t, c)
+			repairSeed(t, c, row.contents)
+			if _, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), "", line); err == nil ||
+				updateLogContents(t, c.path(repairLog)) != row.contents {
+				t.Fatal("writer appended to a journal without a settled open operation")
+			}
+		})
+	}
+}
+
+func TestUpdateLogProgressAppendSettlesVisibleCut(t *testing.T) {
+	for _, boundary := range []string{"file", "directory"} {
+		t.Run(boundary, func(t *testing.T) {
+			c, _ := unitCell(t)
+			hold := updateLogHoldFixture(t, c)
+			open := journalUpdateTestOpen(journalUpdateTestID)
+			line := journalUpdateTestStep("prepared", "started")
+			path := c.path(repairLog)
+			repairSeed(t, c, open)
+			seen := updateLogObserve(t, c)
+			saveFile, saveDirectory := syncFile, syncUpdateJournalDirectory
+			t.Cleanup(func() { syncFile, syncUpdateJournalDirectory = saveFile, saveDirectory })
+			cut := true
+			var flushed []string
+			barrier := func(name string) error {
+				flushed = append(flushed, name)
+				if cut && name == boundary {
+					return errors.New("progress append flush interrupted")
+				}
+				return nil
+			}
+			syncFile = func(file *os.File) error {
+				if err := barrier("file"); err != nil {
+					return err
+				}
+				return saveFile(file)
+			}
+			syncUpdateJournalDirectory = func(path string) error {
+				if err := barrier("directory"); err != nil {
+					return err
+				}
+				return saveDirectory(path)
+			}
+			if _, err := c.changeUpdateLog(t.Context(), hold, seen, "", line); err == nil {
+				t.Fatal("writer acknowledged a complete line before its durability barrier")
+			}
+			wantFlushes := []string{"file"}
+			if boundary == "directory" {
+				wantFlushes = append(wantFlushes, "directory")
+			}
+			visible := updateLogObserve(t, c)
+			if !slices.Equal(flushed, wantFlushes) || !slices.Equal(visible.lines, []string{line}) || visible.tornTail {
+				t.Fatal("the interrupted writer did not leave exactly one visible complete line")
+			}
+			if err := hold.Close(); err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := c.HoldUpdate(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := fresh.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			cut, flushed = false, nil
+			if _, err := c.changeUpdateLog(t.Context(), fresh, seen, "", line); err == nil || len(flushed) != 0 {
+				t.Fatal("writer reused the pre-append observation after the interrupted flush")
+			}
+			if _, err := c.settleUpdateLog(t.Context(), fresh, visible, updateLogSuffix{}); err != nil {
+				t.Fatalf("fresh holder could not settle the complete line: %v", err)
+			}
+			if !slices.Equal(flushed, []string{"file", "directory"}) || updateLogContents(t, path) != open+line {
+				t.Fatal("settlement did not flush exactly one complete line")
+			}
+		})
+	}
+}
+
+func TestUpdateLogProgressAppendRereadsSyncedBytes(t *testing.T) {
+	c, _ := unitCell(t)
+	hold := updateLogHoldFixture(t, c)
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	line := journalUpdateTestStep("prepared", "started")
+	changed := open + strings.Replace(line, "2026-", "2027-", 1)
+	repairSeed(t, c, open)
+	seen := updateLogObserve(t, c)
+	save := syncUpdateJournalDirectory
+	t.Cleanup(func() { syncUpdateJournalDirectory = save })
+	syncUpdateJournalDirectory = func(path string) error {
+		if err := save(path); err != nil {
+			return err
+		}
+		return testWriteFile(c.path(repairLog), []byte(changed), 0o600)
+	}
+	if _, err := c.changeUpdateLog(t.Context(), hold, seen, "", line); err == nil {
+		t.Fatal("writer acknowledged different progress bytes on the synced file")
+	}
+	if updateLogContents(t, c.path(repairLog)) != changed {
+		t.Fatal("test never changed the synced bytes")
+	}
+}

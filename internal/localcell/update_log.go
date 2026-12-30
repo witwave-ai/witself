@@ -157,17 +157,17 @@ func (c *Cell) settleUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 			return updateLog{}, errUpdatePartialState
 		}
 	}
-	return c.changeUpdateLog(ctx, hold, seen, "")
+	return c.changeUpdateLog(ctx, hold, seen, "", "")
 }
 
 func (c *Cell) closeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, proof updateLogClosure) (updateLog, error) {
 	if proof.hold == nil || proof.hold != hold || proof.settled.operationID == "" {
 		return updateLog{}, errUpdatePartialState
 	}
-	return c.changeUpdateLog(ctx, hold, seen, proof.settled.operationID)
+	return c.changeUpdateLog(ctx, hold, seen, proof.settled.operationID, "")
 }
 
-func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, endID string) (updateLog, error) {
+func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, endID, appendLine string) (updateLog, error) {
 	if hold == nil || hold.root != c.cfg.Root {
 		return updateLog{}, errUpdatePartialState
 	}
@@ -205,6 +205,14 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 			return updateLog{}, err
 		}
 		_, _ = current.prefix.Write(data)
+	} else if appendLine != "" {
+		if current.tornTail || current.pending == nil || current.pending.Operation != "update" {
+			return updateLog{}, errUpdatePartialState
+		}
+		if err := writeUpdateJournalBytes(f, []byte(appendLine)); err != nil {
+			return updateLog{}, err
+		}
+		_, _ = current.prefix.Write([]byte(appendLine))
 	} else if current.tornTail {
 		if err := f.Truncate(current.durableBytes); err != nil {
 			return updateLog{}, errUpdatePartialState

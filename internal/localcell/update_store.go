@@ -157,6 +157,26 @@ func (s updateStore) writeUpdateStoreRecord(ctx context.Context, path string, pr
 	return nil
 }
 
+// A surviving final image was file-synced before rename. Settle its directory
+// entry and reread it before using it as a prerequisite for another write.
+func (s updateStore) ensureUpdateStoreRecord(ctx context.Context, path string, next []byte) error {
+	dir := filepath.Dir(path)
+	if !s.checkUpdateStore(ctx) || privateDir(dir, false) != nil {
+		return errUpdateStoreRecord
+	}
+	got, err := readUpdateStoreBytes(ctx, path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s.writeUpdateStoreRecord(ctx, path, nil, next)
+	}
+	if err != nil || !bytes.Equal(got, next) || syncDirectory(dir) != nil {
+		return errUpdateStoreRecord
+	}
+	if got, err = readUpdateStoreBytes(ctx, path); err != nil || !bytes.Equal(got, next) || !s.checkUpdateStore(ctx) {
+		return errUpdateStoreRecord
+	}
+	return nil
+}
+
 // The reference carries the independently observed high-water value.
 type updateRetainedReference struct {
 	Scope         updateStoreScope

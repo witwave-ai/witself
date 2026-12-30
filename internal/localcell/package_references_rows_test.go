@@ -300,6 +300,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const reader = "internal/localcell/trust/update_read.go"
 	const log = "internal/localcell/update_log.go"
 	const cold = "internal/localcell/update_cold_linux.go"
+	const progress = "internal/localcell/update_progress.go"
 	repo := os.DirFS(filepath.Join("..", ".."))
 	fset := token.NewFileSet()
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
@@ -343,8 +344,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession":
 						referenced = true
 					case "RevalidatePair":
-						referenced = (path != "internal/localcell/update_owner.go" || owner != "(*Cell).readUpdateStableOwner") &&
-							(path != cold || owner != "(updateColdSource).checkUpdateColdHolds")
+						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
+						progressWriter := path == progress && owner == "(updateStore).appendUpdateProgress"
+						coldReader := path == cold && owner == "(updateColdSource).checkUpdateColdHolds"
+						referenced = !ownerReader && !progressWriter && !coldReader
 					case "updateSettled":
 						// No step settles an operation yet, so nothing may attest it.
 						referenced = path != log || owner != "updateSettled" && owner != "updateLogClosure"

@@ -95,7 +95,8 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes (updateStore)
 (updateStore).writeUpdateStoreRecord observeUpdatePreparation (*updateStore).publishUpdatePreparation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
 (*Cell).sameUpdateLogDirectory
-(*UpdateHold).check (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd writeUpdateJournalLine
+(*Cell).observeUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord
+(*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd writeUpdateJournalLine writeUpdateJournalBytes
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -759,7 +760,7 @@ update_hold_linux.go
 	(*UpdateHold).RevalidatePair (*UpdateHold).check
 update_log.go
 	import bytes context crypto/sha256 errors io os strings
-	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).writeUpdateJournalEnd (*UpdateHold).check x3 (*os.File).Truncate (*os.File).Write openRegularWriter syncDirectory
+	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).writeUpdateJournalEnd (*UpdateHold).check x3 (*os.File).Truncate (*os.File).Write x2 openRegularWriter syncDirectory writeUpdateJournalBytes
 	(*Cell).closeUpdateLog (*Cell).changeUpdateLog
 	(*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).sameUpdateLogDirectory
 	(*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup openRegular
@@ -767,8 +768,13 @@ update_log.go
 update_owner.go
 	import context github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update io os time
 	(*Cell).loadUpdateStableOwner openUpdateOwnerRecord x2 readManifestBy
-	(*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner
+	(*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner (*UpdateHold).RevalidatePair x2
 	openUpdateOwnerRecord openPrivateReader openRegularBy
+update_progress.go
+	import bytes context crypto/sha256 encoding/json errors fmt os path/filepath strings time
+	(*Cell).observeUpdateProgress os.ReadDir privateDir x3 readUpdateProgressRecord x2
+	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (*UpdateHold).RevalidatePair x2 (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2
+	readUpdateProgressRecord readUpdateStoreBytes
 update_record.go
 	import bytes context encoding/hex encoding/json errors io os strings time
 	(*Cell).appendUpdateJournalEntry (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd openPrivateFile syncDirectory x2 writeUpdateJournalLine
@@ -781,7 +787,8 @@ update_record.go
 	(*Cell).writeUpdateRecord writeAtomic
 	openUpdateJournalFile openPrivateFile
 	syncUpdateJournalDirectory syncDirectory
-	writeUpdateJournalLine (*os.File).Write
+	writeUpdateJournalBytes (*os.File).Write
+	writeUpdateJournalLine writeUpdateJournalBytes
 update_selector.go
 	import math
 update_store.go
@@ -790,6 +797,7 @@ update_store.go
 	(updateStore).checkUpdateStore newUpdateStore privateDir
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord os.Mkdir privateDir readUpdateStoreBytes syncDirectory
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
+	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
 	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicBytes
 	newUpdateStore (*Cell).readUpdateStableOwner
 	observeUpdatePreparation os.ReadDir privateDir readUpdateStoreBytes x2

@@ -216,10 +216,17 @@ func writeUpdateJournalLine(f *os.File, entry updateJournalEntry) ([]byte, error
 		return nil, errUpdatePartialState
 	}
 	data = append(data, '\n')
-	if n, err := f.Write(data); err != nil || n != len(data) {
-		return nil, errUpdatePartialState
+	if err := writeUpdateJournalBytes(f, data); err != nil {
+		return nil, err
 	}
 	return data, nil
+}
+
+func writeUpdateJournalBytes(f *os.File, data []byte) error {
+	if n, err := f.Write(data); err != nil || n != len(data) {
+		return errUpdatePartialState
+	}
+	return nil
 }
 
 func (c *Cell) readUpdateIntent(id string) (*updateRecord, error) {
