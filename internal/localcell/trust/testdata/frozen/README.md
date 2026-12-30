@@ -19,6 +19,10 @@ appends spaces up to that many bytes. `bytes` and `sha256` are those of the resu
 
 An installation record is read for the root `/srv/cell` and the owner `1000`.
 
+The frozen-record test also covers `channel/receipt.json` and
+`trust/trust-state.json`. A new installation-record format number needs its
+reader in one release before a writer uses that number in a later release.
+
 What is no byte of a record is not here: the modes and links of the files and
 folders, and the locks. `TestHostDecisionNarrow` has them. The owner of these
 files and folders has no row.

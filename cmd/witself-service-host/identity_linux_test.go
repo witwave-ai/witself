@@ -32,8 +32,8 @@ func stagedInstallation(t *testing.T, fixture stagedHost) string {
 	return m.InstallationID
 }
 
-// A present identity must name this root's installation. Only the command's
-// own start path leaves it out, and its preparation compares the manifest.
+// A present identity must name this root's installation. The command's own
+// start passes the identity after checking it against the manifest.
 func TestHostInstallationIdentity(t *testing.T) {
 	// The observing control client is a local-runtime client too.
 	t.Setenv("WITSELF_RUNTIME", "local")
@@ -100,10 +100,11 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	d := localcell.ServiceDescriptor{Version: 1, InstallationID: other, UID: strconv.Itoa(os.Getuid()), Root: fixture.root,
 		Scope: "user", Adapter: "systemd-user", Runtime: "local", DesiredState: "running", ResourceProfile: "unconfigured", Revision: 1,
 		Payload: localcell.ServicePayload{Generation: other + "-1", Host: filepath.Join(fixture.root, "witself-service-host"), Args: []string{}}}
-	ctx, cancel := context.WithTimeout(t.Context(), hostHangLimit)
-	defer cancel()
-	plan, err := localcell.NewServiceAdapter().Plan(ctx, d)
-	if errors.Is(err, localcell.ErrServiceManagerUnavailable) && ctx.Err() == nil {
+	preflight, cancelPreflight := context.WithTimeout(t.Context(), hostHangLimit)
+	plan, err := localcell.NewServiceAdapter().Plan(preflight, d)
+	preflightErr := preflight.Err()
+	cancelPreflight()
+	if errors.Is(err, localcell.ErrServiceManagerUnavailable) && preflightErr == nil {
 		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN TestHostUnitOtherInstallation: no user manager")
 		t.Skip("no user manager")
 	}
@@ -124,12 +125,12 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	systemctl := func(ctx context.Context, args ...string) ([]byte, error) {
 		return exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
 	}
-	managerStep := func(args ...string) ([]byte, error) {
+	managerStep := func(parent context.Context, args ...string) ([]byte, error) {
 		limit := hostHangLimit
 		if args[0] == "stop" {
 			limit = 2 * time.Minute
 		}
-		step, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), limit)
+		step, cancel := context.WithTimeout(parent, limit)
 		defer cancel()
 		raw, err := systemctl(step, args...)
 		if step.Err() != nil {
@@ -137,8 +138,8 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 		}
 		return raw, err
 	}
-	proveUnit := func() (loaded, owned bool) {
-		raw, err := managerStep("show", label, "--property=LoadState,FragmentPath,DropInPaths", "--no-pager")
+	proveUnit := func(ctx context.Context) (loaded, owned bool) {
+		raw, err := managerStep(ctx, "show", label, "--property=LoadState,FragmentPath,DropInPaths", "--no-pager")
 		loaded, owned = hostUnitOwned(unit, unitInfo, rendered, raw)
 		if err != nil || !owned {
 			ownershipFailed = true
@@ -153,33 +154,34 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 		if unitInfo == nil || ownershipFailed {
 			return
 		}
-		if loaded, owned := proveUnit(); !owned {
+		cleanup := context.WithoutCancel(t.Context())
+		if loaded, owned := proveUnit(cleanup); !owned {
 			return
 		} else if loaded {
-			if _, err := managerStep("stop", label); err != nil {
+			if _, err := managerStep(cleanup, "stop", label); err != nil {
 				t.Error("could not stop the test unit")
 				return
 			}
 		}
-		if loaded, owned := proveUnit(); !owned {
+		if loaded, owned := proveUnit(cleanup); !owned {
 			return
 		} else if loaded {
-			if raw, err := managerStep("reset-failed", label); err != nil && !hostUnitNotLoaded(label, raw, err) {
+			if raw, err := managerStep(cleanup, "reset-failed", label); err != nil && !hostUnitNotLoaded(label, raw, err) {
 				t.Error("could not reset the test unit's failed state")
 				return
 			}
 		}
-		if _, owned := proveUnit(); !owned {
+		if _, owned := proveUnit(cleanup); !owned {
 			return
 		}
 		if err := os.Remove(unit); err != nil {
 			t.Error("could not remove the test unit file")
 			return
 		}
-		if _, err := managerStep("daemon-reload"); err != nil {
+		if _, err := managerStep(cleanup, "daemon-reload"); err != nil {
 			t.Error("could not reload the manager after removing the test unit")
 		}
-		raw, err := managerStep("show", label, "--property=ActiveState", "--no-pager")
+		raw, err := managerStep(cleanup, "show", label, "--property=ActiveState", "--no-pager")
 		if err != nil || string(raw) != "ActiveState=inactive\n" {
 			t.Error("could not confirm the test unit left the failed state")
 		}
@@ -196,45 +198,53 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	if closeErr := file.Close(); err != nil || writeErr != nil || closeErr != nil {
 		t.Fatal("could not write the unit file")
 	}
-	if _, owned := proveUnit(); !owned {
+	if _, owned := proveUnit(t.Context()); !owned {
 		return
 	}
-	if _, err := systemctl(ctx, "daemon-reload"); err != nil {
+	if _, err := managerStep(t.Context(), "daemon-reload"); err != nil {
 		t.Fatal("manager did not reload")
 	}
 	before := fixtureTree(t, fixture.root)
-	if _, owned := proveUnit(); !owned {
+	if _, owned := proveUnit(t.Context()); !owned {
 		return
 	}
-	_, _ = systemctl(ctx, "start", label) // A simple unit can report its start before the program refuses.
+	// A simple unit can report its start before the program refuses.
+	if _, err := managerStep(t.Context(), "start", label); errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("manager did not finish the start request")
+	}
+	stateCtx, cancelState := context.WithTimeout(t.Context(), hostHangLimit)
+	defer cancelState()
 	var state string
 	for {
-		out, err := exec.CommandContext(ctx, "systemctl", "--user", "show", label, "--property=ActiveState,Result,ExecMainStatus", "--no-pager").Output()
+		out, err := systemctl(stateCtx, "show", label, "--property=ActiveState,Result,ExecMainStatus", "--no-pager")
 		state = string(out)
 		if err == nil && bytes.Contains(out, []byte("ActiveState=failed\n")) {
 			break
 		}
 		select {
-		case <-ctx.Done():
+		case <-stateCtx.Done():
 			t.Fatal("unit for another installation did not end")
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	cancelState()
 	if !bytes.Contains([]byte(state), []byte("ExecMainStatus=6\n")) || !bytes.Contains([]byte(state), []byte("Result=exit-code\n")) {
 		t.Fatal("unit for another installation did not end with the start refusal")
 	}
-	out, err := systemctl(ctx, "show", label, "--property=InvocationID", "--value")
+	out, err := managerStep(t.Context(), "show", label, "--property=InvocationID", "--value")
 	invocation := strings.TrimSpace(string(out))
 	if err != nil || len(invocation) != 32 || strings.Trim(invocation, "0") == "" {
 		t.Fatal("could not identify this start of the test unit")
 	}
+	logCtx, cancelLog := context.WithTimeout(t.Context(), hostHangLimit)
+	defer cancelLog()
 	for {
-		log, err := exec.CommandContext(ctx, "journalctl", "--user-unit", label, "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID="+invocation).Output()
+		log, err := exec.CommandContext(logCtx, "journalctl", "--user-unit", label, "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID="+invocation).Output()
 		if err == nil && strings.Contains("\n"+string(log), "\n"+identityDiffers) {
 			break
 		}
 		select {
-		case <-ctx.Done():
+		case <-logCtx.Done():
 			t.Fatal("this unit start did not print the installation identity diagnostic")
 		case <-time.After(50 * time.Millisecond):
 		}

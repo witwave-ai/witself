@@ -286,7 +286,7 @@ func TestHostRefusals(t *testing.T) {
 		{"binding-revision", 6, startRefused + "service_mismatch\n"},
 		{"binding-damaged", 6, startRefused + "service_mismatch\n"},
 		{"binding-foreign", 6, startRefused + "service_mismatch\n"},
-		{"precut", 6, startRefused + "service_mismatch\n"},
+		{"member-descriptor", 6, startRefused + "service_mismatch\n"},
 		{"host", 6, startRefused + "service_mismatch\n"},
 		{"argument", 6, startRefused + "service_mismatch\n"},
 		{"invalid", 6, startRefused + "service_invalid\n"},
@@ -496,7 +496,7 @@ func changeHostDescriptor(t *testing.T, fixture stagedHost, field string) {
 		}
 	case "host":
 		d.Payload.Host = fixture.server
-	case "precut":
+	case "member-descriptor":
 		d.Payload.Host, d.Payload.Generation = fixture.host, fixture.generation
 	case "argument":
 		d.Payload.Args = []string{"unexpected"}

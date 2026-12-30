@@ -117,7 +117,9 @@ func TestHostEntryDependencies(t *testing.T) {
 	const module = "github.com/witwave-ai/witself/internal/"
 	for _, target := range []string{"linux", "darwin", "windows"} {
 		t.Run(target, func(t *testing.T) {
-			command := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f", "{{.ImportPath}}", ".")
+			ctx, cancel := context.WithTimeout(t.Context(), hostBuildLimit)
+			defer cancel()
+			command := exec.CommandContext(ctx, "go", "list", "-deps", "-f", "{{.ImportPath}}", ".")
 			command.Env = append(hostGoEnvironment(t), "GOOS="+target, "GOARCH=amd64", "CGO_ENABLED=0")
 			raw, err := command.Output()
 			if err != nil {
@@ -244,6 +246,7 @@ func hostEnvironment(t *testing.T, targetRuntime string) []string {
 	home, temp := t.TempDir(), t.TempDir()
 	environment := []string{
 		"HOME=" + home, "USERPROFILE=" + home, "WITSELF_HOME=" + t.TempDir(),
+		"DSH_HOME=" + t.TempDir(),
 		"XDG_CONFIG_HOME=" + t.TempDir(), "APPDATA=" + home, "LOCALAPPDATA=" + home,
 		"TMPDIR=" + temp, "TEMP=" + temp, "TMP=" + temp,
 	}

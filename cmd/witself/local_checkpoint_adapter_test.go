@@ -291,7 +291,7 @@ const lcSignalsEntry = `func localCheckpointSignals() (context.Context, context.
 }`
 
 // The released route: run's one case body, usage's one help line, the namespace.
-const lcRoute, lcHelp = "return localCmd(args[1:])", "  witself local checkpoint create|inspect|delete|repair-journal  Opt-in cold local-cell checkpoints (--checkpoint-mode=cold-v1); not restore-verified"
+const lcRoute, lcHelp = "localcell.ClearPostgresEnvironment()\n\t\treturn localCmd(args[1:])", "  witself local checkpoint create|inspect|delete|repair-journal  Opt-in cold local-cell checkpoints (--checkpoint-mode=cold-v1); not restore-verified"
 
 // Between run and the namespace. Nothing here may add a flag or an alias.
 const lcLocalEntry = `func localCmd(args []string) int {
@@ -401,10 +401,13 @@ func lcFence(module map[string]string) map[string]bool {
 	}
 	// (c) Outside the two files only (g)'s route names a reserved identifier,
 	// and no other command source imports the local cell package.
-	reserved := 0
+	reserved, cellImports, cellRefs := 0, 0, 0
 	for name, file := range files {
 		if name != handler && name != adapter {
 			ast.Inspect(file, func(node ast.Node) bool {
+				if ident, ok := node.(*ast.Ident); ok && name == "cmd/witself/main.go" && ident.Name == "localcell" {
+					cellRefs++
+				}
 				if ident, ok := node.(*ast.Ident); ok && strings.HasPrefix(ident.Name, "localCheckpoint") {
 					reserved++
 					fail("outside", name != "cmd/witself/main.go" || ident.Name != "localCheckpointNamespace")
@@ -413,11 +416,15 @@ func lcFence(module map[string]string) map[string]bool {
 			})
 			fail("outside", path.Dir(name) == "cmd/witself" && slices.ContainsFunc(file.Imports, func(spec *ast.ImportSpec) bool {
 				value, err := strconv.Unquote(spec.Path.Value)
+				if value == cell && name == "cmd/witself/main.go" && spec.Name == nil {
+					cellImports++
+					return cellImports != 1
+				}
 				return err != nil || value == cell
 			}))
 		}
 	}
-	fail("outside", reserved != 1)
+	fail("outside", reserved != 1 || cellImports != 1 || cellRefs != 1)
 	// run's one caller is main in main.go: every other bare run in a command
 	// source is a declaration, a field or key, or a value of a local that its
 	// declaration defines. Only lcSignalFiles may import os/signal.
@@ -577,8 +584,8 @@ func lcFence(module map[string]string) map[string]bool {
 				}) {
 					literal, ok := clause.List[0].(*ast.BasicLit)
 					clauses++
-					fail("route", !ok || literal.Value != `"local"` || len(clause.List) != 1 || len(clause.Body) != 1 ||
-						strings.ReplaceAll(module["cmd/witself/main.go"][lcFset.Position(clause.Body[0].Pos()).Offset:lcFset.Position(clause.Body[0].End()).Offset], "\r\n", "\n") != lcRoute)
+					fail("route", !ok || literal.Value != `"local"` || len(clause.List) != 1 || len(clause.Body) != 2 ||
+						strings.ReplaceAll(module["cmd/witself/main.go"][lcFset.Position(clause.Body[0].Pos()).Offset:lcFset.Position(clause.Body[1].End()).Offset], "\r\n", "\n") != lcRoute)
 				}
 				return true
 			})

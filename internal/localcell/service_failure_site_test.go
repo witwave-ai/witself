@@ -161,7 +161,7 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 			`site = serviceHealthStep(ctx, "health_tree")
 	d, err := c.serviceDescriptor(ctx)`,
 			`site = serviceHealthStep(ctx, "health_database")
-	dsn := url.URL`,
+	dsn := localDatabaseURL(`,
 			`site = serviceHealthStep(ctx, "health_credential")
 	credential, err := c.serviceAPICredential(ctx, st, m)`,
 			`site = serviceHealthStep(ctx, "health_probe")

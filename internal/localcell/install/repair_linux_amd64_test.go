@@ -180,7 +180,18 @@ func TestRepairStopProgramsFromBinding(t *testing.T) {
 				removeProcess(t, root, "server", pid, identity)
 				removeMust(t, unix.Kill(pid, unix.SIGKILL))
 				// Leave reaping to removeChild's cleanup so the PID cannot be reused during repair.
-				removeMust(t, unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil))
+				exitCtx, cancelExit := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancelExit()
+				serviceWait(exitCtx, t, "generation-member process exit", func() bool {
+					var status unix.Siginfo
+					err := unix.Waitid(unix.P_PID, pid, &status, unix.WEXITED|unix.WNOWAIT|unix.WNOHANG, nil)
+					if errors.Is(err, unix.EINTR) {
+						return false
+					}
+					removeMust(t, err)
+					return status.Signo != 0
+				})
+				cancelExit()
 				if after, running := removeChildIdentity(t, pid); running || after != identity {
 					t.Fatal("generation-member row's process fixture did not exit with its recorded identity")
 				}

@@ -14,7 +14,9 @@ const loadedHostLink = "/proc/self/exe"
 
 // ObserveRunningHost checks the loaded service host and journal before the full
 // observation of the activated generation. The caller must hold
-// .service-host.lock throughout. Commands use ObserveHostStart.
+// .service-host.lock throughout and pass the executable name the kernel gives
+// for this process. That name distinguishes generations with identical bytes.
+// Commands use ObserveHostStart.
 func ObserveRunningHost(ctx context.Context, root, generation, executable string) (HostStart, error) {
 	return observeRunningHost(ctx, root, generation, executable, func() (HostIdentity, error) {
 		return readLoadedHost(loadedHostLink)

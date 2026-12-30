@@ -26,6 +26,54 @@ func TestLocalServiceAdapter(t *testing.T) {
 	}
 }
 
+func TestLocalPostgresEnvironment(t *testing.T) {
+	const fixture = "WITSELF_TEST_CLI_POSTGRES_ENVIRONMENT"
+	if mode := os.Getenv(fixture); mode != "" {
+		_, service := os.LookupEnv("PGSERVICE")
+		_, file := os.LookupEnv("PGSERVICEFILE")
+		if service != (mode == "polluted") || file != service {
+			t.Fatal("wrong starting PostgreSQL environment")
+		}
+		_, _, code := capturePlanCLI(t, func() int { return run([]string{"version"}) })
+		_, serviceAfterVersion := os.LookupEnv("PGSERVICE")
+		_, fileAfterVersion := os.LookupEnv("PGSERVICEFILE")
+		if code != 0 || serviceAfterVersion != service || fileAfterVersion != file {
+			t.Fatal("the version command changed the PostgreSQL environment")
+		}
+		stdout, stderr, code := capturePlanCLI(t, func() int { return run([]string{"local", "start", "--help"}) })
+		if code != 0 || stdout != "" || !strings.HasPrefix(stderr, "usage: witself local start ") {
+			t.Fatal("local start help returned an unexpected result")
+		}
+		for _, name := range []string{"PGSERVICE", "PGSERVICEFILE"} {
+			if _, present := os.LookupEnv(name); present {
+				t.Fatalf("local command retained %s", name)
+			}
+		}
+		return
+	}
+	liSetup(t)
+	executable, err := os.Executable()
+	liMust(t, err)
+	for _, mode := range []string{"clean", "polluted"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestLocalPostgresEnvironment$")
+			cmd.Env = []string{fixture + "=" + mode}
+			for _, entry := range os.Environ() {
+				name, _, _ := strings.Cut(entry, "=")
+				if !strings.HasPrefix(strings.ToUpper(name), "PG") {
+					cmd.Env = append(cmd.Env, entry)
+				}
+			}
+			if mode == "polluted" {
+				cmd.Env = append(cmd.Env, "PGSERVICE=missing-cell-service", "PGSERVICEFILE="+filepath.Join(t.TempDir(), "missing.conf"))
+			}
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("CLI subprocess failed: %v\n%s", err, output)
+			}
+		})
+	}
+}
+
 func TestLocalServiceUsage(t *testing.T) {
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		// Pin the temporary parent before liSetup so a long outer path cannot

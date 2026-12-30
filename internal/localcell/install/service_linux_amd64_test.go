@@ -659,7 +659,7 @@ func TestServiceStartFirstPreparation(t *testing.T) {
 	}
 }
 
-func TestServicePreCut(t *testing.T) {
+func TestMemberRefusal(t *testing.T) {
 	for _, row := range []struct {
 		name     string
 		register bool
@@ -885,7 +885,7 @@ func TestServiceMissingEntry(t *testing.T) {
 }
 
 func TestServiceDescriptorRefusals(t *testing.T) {
-	for _, name := range []string{"adapter", "entry_elsewhere", "member_elsewhere", "member_root", "member_id", "member_adapter", "argument", "null", "installation", "damaged", "damaged_precut", "link", "mode", "service_file", "binding_foreign"} {
+	for _, name := range []string{"adapter", "entry_elsewhere", "member_elsewhere", "member_root", "member_id", "member_adapter", "argument", "null", "installation", "damaged", "damaged_member", "link", "mode", "service_file", "binding_foreign"} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := serviceFixture(t)
 			removeStage(t, r.Root)
@@ -922,7 +922,7 @@ func TestServiceDescriptorRefusals(t *testing.T) {
 			switch name {
 			case "damaged":
 				removeMust(t, os.WriteFile(path, []byte("{"), 0600))
-			case "damaged_precut":
+			case "damaged_member":
 				serviceUseGenerationMember(t, root)
 				raw := append(fixtureBytes(t, path), []byte("{}")...)
 				removeMust(t, os.WriteFile(path, raw, 0600))
