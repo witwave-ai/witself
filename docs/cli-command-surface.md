@@ -6846,6 +6846,14 @@ the production trust root compiled into it, and refuses any other set with
 `set_refused`. **No such set is published yet.** A build without a root refuses
 with `set_reason` of `no_trust_root`. There is no flag to supply a trust root.
 
+The program also accepts only the set of its own release. `witself version`
+names that release, without the `v` of its tag. A set that passes the earlier
+checks but belongs to another release is refused with `set_reason` of
+`wrong_tag`, and nothing is created. Each set contains the `witself` program of
+its release: use that program to install from it. A release without a set cannot
+install a cell. A program that you built from source, and for which `witself
+version` says `dev`, belongs to no release and takes the set of any release.
+
 | Flag | Description |
 |---|---|
 | `--root` | Required absolute path for the installation, at most 86 bytes after links are resolved. It must be absent, or an empty directory that you own with mode 0700, and not a link. |
@@ -7031,6 +7039,12 @@ take first. For `sign_in_not_cleared` the
 installation is gone. Use `witself account forget` to finish local cleanup.
 An empty root directory stays if it is a mount point, or if you may not change
 the directory above it.
+
+Only one removal can change an installation at a time. If another `witself local
+remove` reaches the installation while the first is still stopping or deleting
+it, even while that one is suspended, it changes nothing and ends with `busy`.
+An earlier check can end it with another of the reasons above. Let the first
+removal end, and run the command again if the installation is still there.
 
 `service_binding_unreadable` means that the removal had to settle this cell
 first, because a process with a number that this installation recorded still ran

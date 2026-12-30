@@ -154,9 +154,14 @@ func TestLocalInstallGuide(t *testing.T) {
 			"at most 86 bytes after links are resolved", "at most 24 hours after creation",
 			"unauthorized: invalid token", "keeps running and reports ready",
 			"The first two sign-ins cannot be extended. Before they end, the owner sign-in can create further tokens with `witself token create`. Remove the installation and install again only if no owner sign-in still works, including any owner tokens created with `witself token create`.",
+			"The program also accepts only the set of its own release. `witself version` names that release, without the `v` of its tag. " +
+				"A set that passes the earlier checks but belongs to another release is refused with `set_reason` of `wrong_tag`, and nothing is created. " +
+				"Each set contains the `witself` program of its release: use that program to install from it. A release without a set cannot install a cell. " +
+				"A program that you built from source, and for which `witself version` says `dev`, belongs to no release and takes the set of any release.",
 		}},
 		{"### `witself local remove`", "### `witself local start`", []string{
 			"`manager_unavailable`, `service_binding_unreadable`, `service_conflict`,",
+			"Only one removal can change an installation at a time. If another `witself local remove` reaches the installation while the first is still stopping or deleting it, even while that one is suspended, it changes nothing and ends with `busy`. An earlier check can end it with another of the reasons above. Let the first removal end, and run the command again if the installation is still there.",
 			"`service_binding_unreadable` means that the removal had to settle this cell first, because a process with a number that this installation recorded still ran without its host or an operation on the cell was open, and that what stands at `binding.json` in the folder `service` is not a private file of this user or could not be read. Nothing was changed.",
 			"Run the command again. If it says the same, remove the name `binding.json` by hand, and then run the command again.",
 		}},

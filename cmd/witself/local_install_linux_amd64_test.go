@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"maps"
@@ -20,7 +23,80 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/install"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/version"
 )
+
+func TestLocalInstallOwnRelease(t *testing.T) {
+	const fixtures = "../../internal/localcell/trust/testdata"
+	rootPEM, err := os.ReadFile(filepath.Join(fixtures, "keys", "TEST-ONLY-root-a.public.pem"))
+	if err != nil {
+		t.Fatal("cannot read the public trust fixture")
+	}
+	block, rest := pem.Decode(rootPEM)
+	if block == nil || block.Type != "TEST-ONLY PUBLIC KEY" || len(block.Headers) != 0 || len(rest) != 0 {
+		t.Fatal("invalid public trust fixture PEM")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	key, ok := parsed.(*rsa.PublicKey)
+	if err != nil || !ok {
+		t.Fatal("public trust fixture is not an RSA public key")
+	}
+	root, err := trust.PublicKeyFromRSA(key)
+	if err != nil {
+		t.Fatal("cannot prepare the public trust fixture")
+	}
+	for _, tc := range []struct{ label, reason, detail string }{
+		{"1.2.2", "set_refused", "wrong_tag"},
+		{"1.2.4", "set_refused", "wrong_tag"},
+		{"1.2.3 ", "set_refused", "wrong_tag"},
+		{"1.2.3-rc.1", "set_refused", "wrong_tag"},
+		{"1.2.3", "archive_refused", ""},
+		{"dev", "archive_refused", ""},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			short, err := os.MkdirTemp("/tmp", "li-")
+			if err != nil {
+				t.Fatal("cannot create a short parent for the installation path")
+			}
+			t.Cleanup(func() { liMust(t, os.RemoveAll(short)) })
+			t.Setenv("TMPDIR", short)
+			t.Setenv("GOTMPDIR", "")
+			f := liSetup(t)
+			f.a = localCellAdapter()
+			original := version.Version
+			version.Version = tc.label
+			t.Cleanup(func() { version.Version = original })
+
+			for _, doc := range []struct{ source, destination string }{
+				{"positive-built-dist.json", "component-set.json"},
+				{"positive-built-dist.json.sig.json", "component-set.json.sig.json"},
+				{"setup-delegation.json", "delegation.json"},
+				{"setup-delegation.json.sig.json", "delegation.json.sig.json"},
+			} {
+				data, err := os.ReadFile(filepath.Join(fixtures, "vectors", doc.source))
+				if err != nil {
+					t.Fatalf("cannot read signed fixture %s", doc.source)
+				}
+				if err := os.WriteFile(filepath.Join(f.dir, doc.destination), data, 0600); err != nil {
+					t.Fatalf("cannot write staged fixture %s", doc.destination)
+				}
+			}
+			before := lcaTree(t, f.parent)
+			out, stderr, code := capturePlanCLI(t, func() int {
+				return localInstallCommand(t.Context(), f.args("install", "test"), f.a, []trust.PublicKey{root}, os.Stdout)
+			})
+			got := liReceipt(t, code, out, stderr, 1)
+			want := localCellReceipt{Operation: "install", Outcome: "refused", Reason: tc.reason, SetReason: tc.detail}
+			if got != want {
+				t.Fatalf("install receipt differs: got %q/%q/%q/%q (message present %t), want %q/%q/%q/%q and no message or extra fields",
+					got.Operation, got.Outcome, got.Reason, got.SetReason, got.Message != "", want.Operation, want.Outcome, want.Reason, want.SetReason)
+			}
+			if !maps.Equal(before, lcaTree(t, f.parent)) {
+				t.Fatal("install release check changed the root or home parent")
+			}
+		})
+	}
+}
 
 func TestLocalInstallPhysicalLimit(t *testing.T) {
 	f := liSetup(t)

@@ -108,7 +108,7 @@ func loadHarnessBundle(values trustCommandFlags, clock trust.Clock, acquire bool
 	if err != nil {
 		return harnessBundle{}, err
 	}
-	bundle, err := trust.ReadSetDirectory(values.bundle, values.root, []trust.PublicKey{key}, clock, values.os, values.arch, acquire)
+	bundle, err := trust.ReadSetDirectory(values.bundle, values.root, []trust.PublicKey{key}, clock, "", values.os, values.arch, acquire)
 	return harnessBundle{key, bundle}, err
 }
 

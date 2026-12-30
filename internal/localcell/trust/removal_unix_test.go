@@ -3,10 +3,13 @@
 package trust
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
@@ -21,6 +24,12 @@ func openTestRemoval(t *testing.T, root string) *Removal {
 }
 
 func TestRemovalDeleteStops(t *testing.T) {
+	removalDeleteStops(t, false)
+	t.Run("held", func(t *testing.T) { removalDeleteStops(t, true) })
+}
+
+func removalDeleteStops(t *testing.T, held bool) {
+	t.Helper()
 	for cut := 1; cut <= 9; cut++ {
 		t.Run(fmt.Sprint(cut), func(t *testing.T) {
 			root := installedRoot(t)
@@ -32,6 +41,11 @@ func TestRemovalDeleteStops(t *testing.T) {
 				entryTestLink(t, root, name, entryTestText)
 			}
 			r := openTestRemoval(t, root)
+			if held {
+				if err := r.HoldRecord(t.Context()); err != nil {
+					t.Fatalf("could not hold the first removal's record: %v", err)
+				}
+			}
 			requireInstallationPublishFixture(t, r.Lock(t.Context()))
 			stopped := false
 			r.before = func(step int) error {
@@ -65,6 +79,11 @@ func TestRemovalDeleteStops(t *testing.T) {
 				return
 			}
 			next := openTestRemoval(t, root)
+			if held {
+				if err := next.HoldRecord(t.Context()); err != nil {
+					t.Fatalf("could not hold the retry's record: %v", err)
+				}
+			}
 			requireInstallationPublishFixture(t, next.Lock(t.Context()))
 			requireInstallationPublishFixture(t, next.Delete())
 			if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
@@ -72,6 +91,189 @@ func TestRemovalDeleteStops(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Run a fixture action at the first Err check made by the lock acquisition.
+type removalLockLook struct {
+	context.Context
+	first func()
+}
+
+func (c *removalLockLook) Err() error {
+	if first := c.first; first != nil {
+		c.first = nil
+		first()
+	}
+	return c.Context.Err()
+}
+
+func TestRemovalHoldRecord(t *testing.T) {
+	t.Run("excludes", func(t *testing.T) {
+		ctx := t.Context()
+		root := installedRoot(t)
+		a, b := openTestRemoval(t, root), openTestRemoval(t, root)
+		requireInstallationPublishFixture(t, a.HoldRecord(ctx))
+		if err := b.HoldRecord(ctx); err != ReasonInstallationBusy {
+			t.Fatalf("held record admitted a second hold: %v", err)
+		}
+		if err := b.Lock(ctx); err != ReasonInstallationBusy {
+			t.Fatalf("held record admitted a second Lock: %v", err)
+		}
+		requireWriterRoundTrip(t, root)
+		requireInstallationPublishFixture(t, a.Close())
+		if err := b.HoldRecord(ctx); err != nil {
+			t.Fatalf("Close did not release the standalone record hold: %v", err)
+		}
+	})
+	t.Run("taken_over", func(t *testing.T) {
+		ctx := t.Context()
+		root := installedRoot(t)
+		a := openTestRemoval(t, root)
+		requireInstallationPublishFixture(t, a.HoldRecord(ctx))
+		held := a.record
+		probe := openTestRemoval(t, root)
+		var inside error
+		look := &removalLockLook{Context: ctx, first: func() {
+			inside = probe.HoldRecord(ctx)
+			requireInstallationPublishFixture(t, probe.Close())
+		}}
+		if err := a.Lock(look); err != nil {
+			t.Fatalf("Lock did not take over the held record: %v", err)
+		}
+		if look.first != nil {
+			t.Fatal("Lock did not reach the contention probe")
+		}
+		if held == nil || a.record != nil || a.guards[0] != held {
+			t.Fatal("Lock did not keep the guard that HoldRecord acquired")
+		}
+		if inside != ReasonInstallationBusy {
+			t.Fatalf("Lock let another removal hold the record during takeover: %v", inside)
+		}
+		b := openTestRemoval(t, root)
+		if err := b.HoldRecord(ctx); err != ReasonInstallationBusy {
+			t.Fatalf("Lock left the record free after takeover: %v", err)
+		}
+		requireWriterRefusal(t, root, ReasonInstallationBusy)
+		requireInstallationPublishFixture(t, a.Close())
+		if err := b.HoldRecord(ctx); err != nil {
+			t.Fatalf("Close did not release the taken-over record: %v", err)
+		}
+		requireWriterRoundTrip(t, root)
+	})
+	t.Run("not_enough_to_delete", func(t *testing.T) {
+		root := installedRoot(t)
+		r := openTestRemoval(t, root)
+		requireInstallationPublishFixture(t, r.HoldRecord(t.Context()))
+		parent := filepath.Dir(root)
+		before := installationSnapshot(t, parent)
+		if err := r.Delete(); err != ReasonInstallationInvalid {
+			t.Fatalf("standalone record hold admitted Delete: %v", err)
+		}
+		if !maps.Equal(before, installationSnapshot(t, parent)) {
+			t.Fatal("Delete under a standalone record hold changed the tree")
+		}
+	})
+	t.Run("failed_lock", func(t *testing.T) {
+		ctx := t.Context()
+		root := installedRoot(t)
+		host, err := lockfile.AcquireExisting(ctx, root, ".service-host.lock")
+		requireInstallationPublishFixture(t, err)
+		t.Cleanup(func() { requireInstallationPublishFixture(t, host.Close()) })
+		a, b := openTestRemoval(t, root), openTestRemoval(t, root)
+		requireInstallationPublishFixture(t, a.HoldRecord(ctx))
+		if err := a.Lock(ctx); err != ReasonInstallationBusy {
+			t.Fatalf("Lock under a record hold missed the busy host fence: %v", err)
+		}
+		if err := b.HoldRecord(ctx); err != nil {
+			t.Fatalf("failed Lock kept the record while the removal was still open: %v", err)
+		}
+	})
+	t.Run("replaced", func(t *testing.T) {
+		for _, name := range []string{"before", "before_busy", "while_locking", "while_locking_busy"} {
+			t.Run(name, func(t *testing.T) {
+				ctx := t.Context()
+				root := installedRoot(t)
+				parent := filepath.Dir(root)
+				a := openTestRemoval(t, root)
+				var rival *Removal // A removal of the replacement, which holds its record.
+				marker := filepath.Join(filepath.Base(root), installationMarker)
+				original := installationSnapshot(t, parent)[marker]
+				var replacement map[string]installationEntry
+				replace := func() {
+					b := openTestRemoval(t, root)
+					requireInstallationPublishFixture(t, b.Lock(ctx))
+					// Leave the same directory in place after unlinking A's record.
+					b.before = func(step int) error {
+						if step == 9 {
+							return ReasonStateIO
+						}
+						return nil
+					}
+					if err := b.Delete(); err != ReasonStateIO {
+						t.Fatalf("fixture removal did not stop before deleting the root: %v", err)
+					}
+					requireInstallationPublishFixture(t, b.Close())
+					requireInstallationPublishFixture(t, CreateInstallation(ctx, root, testInstallationID))
+					replacement = installationSnapshot(t, parent)
+					if replacement[marker].data != original.data {
+						t.Fatal("replacement record bytes differ from the original")
+					}
+					if replacement[marker].inode == original.inode {
+						t.Fatal("replacement reused the original record inode")
+					}
+					if strings.HasSuffix(name, "_busy") {
+						rival = openTestRemoval(t, root)
+						requireInstallationPublishFixture(t, rival.HoldRecord(ctx))
+					}
+				}
+				holdCtx := ctx
+				want := ReasonInstallationInvalid
+				if name == "while_locking_busy" {
+					want = ReasonInstallationBusy // The lock is asked for before the second look.
+				}
+				if strings.HasPrefix(name, "before") {
+					replace()
+				} else {
+					holdCtx = &removalLockLook{Context: ctx, first: replace}
+				}
+				if err := a.HoldRecord(holdCtx); err != want {
+					t.Fatalf("HoldRecord of a replaced record returned %v, want %v", err, want)
+				}
+				if replacement == nil {
+					t.Fatal("replacement did not happen during acquisition")
+				}
+				if !maps.Equal(replacement, installationSnapshot(t, parent)) {
+					t.Fatal("refused HoldRecord changed the replacement tree")
+				}
+				if rival != nil {
+					requireInstallationPublishFixture(t, rival.Close())
+				}
+				b := openTestRemoval(t, root)
+				if err := b.HoldRecord(ctx); err != nil {
+					t.Fatalf("refused HoldRecord left the replacement record locked: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("twice", func(t *testing.T) {
+		ctx := t.Context()
+		root := installedRoot(t)
+		a, b := openTestRemoval(t, root), openTestRemoval(t, root)
+		requireInstallationPublishFixture(t, a.HoldRecord(ctx))
+		if err := a.HoldRecord(ctx); err != ReasonInstallationInvalid {
+			t.Fatalf("a second HoldRecord on the same removal returned %v, want invalid", err)
+		}
+		if err := b.HoldRecord(ctx); err != ReasonInstallationBusy {
+			t.Fatalf("the second HoldRecord released the original hold: %v", err)
+		}
+		requireInstallationPublishFixture(t, a.Lock(ctx))
+		if err := a.HoldRecord(ctx); err != ReasonInstallationInvalid {
+			t.Fatalf("HoldRecord after Lock returned %v, want invalid", err)
+		}
+		if err := b.HoldRecord(ctx); err != ReasonInstallationBusy {
+			t.Fatalf("the refusal after Lock released the taken-over hold: %v", err)
+		}
+	})
 }
 
 // The parent belongs to somebody else, as below a directory that an
