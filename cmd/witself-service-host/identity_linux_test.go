@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -84,6 +85,7 @@ type unitPather interface {
 // now holds another, must fail under the real user manager and leave the root
 // as it was. The row writes one unit file of the current login and removes it.
 func TestHostUnitOtherInstallation(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
 	adapter, ok := localcell.NewServiceAdapter().(unitPather)
 	if !ok {
 		t.Fatal("native adapter does not name systemd unit paths")
@@ -116,21 +118,31 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	if err != nil {
 		t.Fatal("could not render the unit")
 	}
-	created := missingDirectories(filepath.Dir(unit))
-	systemctl := func(args ...string) error {
-		command := exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...)
-		var output bytes.Buffer
-		command.Stdout, command.Stderr = &output, &output
-		return command.Run()
+	directories := missingDirectories(filepath.Dir(unit))
+	unitCreated := false
+	systemctl := func(ctx context.Context, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
 	}
 	t.Cleanup(func() {
-		_ = systemctl("stop", label)
-		_ = systemctl("disable", label)
-		_ = systemctl("reset-failed", label)
-		_ = os.Remove(unit)
-		_ = systemctl("daemon-reload")
-		for i := len(created) - 1; i >= 0; i-- {
-			_ = os.Remove(created[i])
+		if unitCreated {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), hostProcessLimit)
+			defer cancel()
+			_, _ = systemctl(cleanup, "stop", label)
+			if _, err := systemctl(cleanup, "disable", label); err != nil {
+				t.Error("could not disable the test unit")
+			}
+			if err := os.Remove(unit); err != nil {
+				t.Error("could not remove the test unit file")
+			}
+			if _, err := systemctl(cleanup, "daemon-reload"); err != nil {
+				t.Error("could not reload the manager after removing the test unit")
+			}
+			if out, err := systemctl(cleanup, "reset-failed", label); err != nil && !bytes.Contains(out, []byte("not loaded")) {
+				t.Error("could not reset the test unit's failed state")
+			}
+		}
+		for _, name := range directories {
+			_ = os.Remove(name)
 		}
 	})
 	if os.MkdirAll(filepath.Dir(unit), 0700) != nil {
@@ -140,14 +152,16 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	if err != nil {
 		t.Fatal("unit file already exists")
 	}
-	if _, err := file.Write(rendered); err != nil || file.Close() != nil {
+	unitCreated = true
+	_, writeErr := file.Write(rendered)
+	if closeErr := file.Close(); writeErr != nil || closeErr != nil {
 		t.Fatal("could not write the unit file")
 	}
-	if systemctl("daemon-reload") != nil {
+	if _, err := systemctl(ctx, "daemon-reload"); err != nil {
 		t.Fatal("manager did not reload")
 	}
 	before := fixtureTree(t, fixture.root)
-	_ = systemctl("start", label) // A simple unit can report its start before the program refuses.
+	_, _ = systemctl(ctx, "start", label) // A simple unit can report its start before the program refuses.
 	var state string
 	for {
 		out, err := exec.CommandContext(ctx, "systemctl", "--user", "show", label, "--property=ActiveState,Result,ExecMainStatus", "--no-pager").Output()
@@ -164,19 +178,27 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	if !bytes.Contains([]byte(state), []byte("ExecMainStatus=6\n")) || !bytes.Contains([]byte(state), []byte("Result=exit-code\n")) {
 		t.Fatal("unit for another installation did not end with the start refusal")
 	}
-	assertFixtureTree(t, fixture.root, before)
-	requireHostLockFree(t, fixture.root)
-	for _, step := range [][]string{{"disable", label}, {"reset-failed", label}} {
-		if systemctl(step...) != nil {
-			t.Fatal("could not clean the unit up")
+	out, err := systemctl(ctx, "show", label, "--property=InvocationID", "--value")
+	invocation := strings.TrimSpace(string(out))
+	if err != nil || len(invocation) != 32 || strings.Trim(invocation, "0") == "" {
+		t.Fatal("could not identify this start of the test unit")
+	}
+	for {
+		log, err := exec.CommandContext(ctx, "journalctl", "--user-unit", label, "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID="+invocation).Output()
+		if err == nil && strings.Contains("\n"+string(log), "\n"+identityDiffers) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("this unit start did not print the installation identity diagnostic")
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	if os.Remove(unit) != nil || systemctl("daemon-reload") != nil {
-		t.Fatal("could not remove the unit file")
-	}
+	assertFixtureTree(t, fixture.root, before)
+	requireHostLockFree(t, fixture.root)
 }
 
-// missingDirectories lists the folders MkdirAll would create, outermost first.
+// missingDirectories lists the folders MkdirAll would create, innermost first.
 func missingDirectories(dir string) []string {
 	var missing []string
 	for {

@@ -132,6 +132,11 @@ func removeStageWithSuccessor(t *testing.T, root string, images map[string][]byt
 	removeMust(t, removal.Close())
 	_, err = trust.Republish(t.Context(), root, id)
 	removeMust(t, err)
+	want, err := filepath.Rel(root, payload.Host)
+	removeMust(t, err)
+	if text, err := os.Readlink(filepath.Join(root, "witself-service-host")); err != nil || text != want {
+		t.Fatal("staged entry does not name the staged host member")
+	}
 	return payload, func() localcell.ServicePayload {
 		set.ReleaseSequence++
 		set.ReleaseTag = fmt.Sprintf("v1.3.%d", set.ReleaseSequence)

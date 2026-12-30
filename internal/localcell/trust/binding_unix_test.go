@@ -49,6 +49,17 @@ func bindingTestRaw(t *testing.T, root string) string {
 	return string(raw)
 }
 
+func bindingTestSetSticky(t *testing.T, path string) {
+	t.Helper()
+	const mode = 0600 | os.ModeSticky
+	requireInstallationPublishFixture(t, os.Chmod(path, mode))
+	info, err := os.Lstat(path)
+	requireInstallationPublishFixture(t, err)
+	if info.Mode() != mode {
+		t.Fatalf("sticky binding fixture has mode %v after chmod, want %v", info.Mode(), mode)
+	}
+}
+
 func bindingTestEncode(t *testing.T, record servicebinding.Record) string {
 	t.Helper()
 	raw, ok := servicebinding.Encode(record)
@@ -488,6 +499,14 @@ func TestServiceBindingRepublish(t *testing.T) {
 			})
 		}
 	}
+	for name, raw := range map[string]string{"right": good, "damaged": "{"} {
+		t.Run("B12/sticky/"+name, func(t *testing.T) {
+			c.reset(t, entryRight, raw, c.cut())
+			bindingTestSetSticky(t, path)
+			// The unchanged tree includes the binding's bytes, mode, and inode.
+			run(t, blocked, ReasonServiceBindingInvalid, nil)
+		})
+	}
 	t.Run("B13/entry_first", func(t *testing.T) {
 		c.reset(t, entryMissing, "", "")
 		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(c.root, installationEntryName), nil, 0600))
@@ -910,8 +929,8 @@ func TestServiceBindingGenerationName(t *testing.T) {
 }
 
 // bindingSourceUsers names every declaration that mentions a name, with its
-// file, so a function value cannot hide a caller. The name's own declaration is
-// left out.
+// file and receiver, so a function value cannot hide a caller. The package
+// function with that name is left out.
 func bindingSourceUsers(files map[string]*ast.File, mentioned string) []string {
 	var users []string
 	for file, source := range files {
@@ -919,9 +938,15 @@ func bindingSourceUsers(files map[string]*ast.File, mentioned string) []string {
 			user := "a declaration outside functions"
 			if fn, ok := declaration.(*ast.FuncDecl); ok {
 				user = fn.Name.Name
-			}
-			if user == mentioned {
-				continue
+				if fn.Recv != nil {
+					receiver := fn.Recv.List[0].Type
+					if pointer, ok := receiver.(*ast.StarExpr); ok {
+						receiver = pointer.X
+					}
+					user = entrySourceName(receiver) + "." + user
+				} else if user == mentioned {
+					continue
+				}
 			}
 			ast.Inspect(declaration, func(node ast.Node) bool {
 				if name, ok := node.(*ast.Ident); ok && name.Name == mentioned {
@@ -1035,7 +1060,7 @@ func TestServiceBindingProjectionReaders(t *testing.T) {
 	for reader, want := range map[string][]string{
 		"readInstallationEntry": {
 			"entry_unix.go installationEntryReferences", "entry_unix.go publishInstallationEntry",
-			"entry_unix.go republishInstallationEntry", "removal_unix.go checkEntries",
+			"entry_unix.go republishInstallationEntry", "removal_unix.go Removal.checkEntries",
 		},
 		"readServiceBinding": {"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences"},
 	} {
@@ -1047,6 +1072,22 @@ func TestServiceBindingProjectionReaders(t *testing.T) {
 		if got := slices.Compact(bindingSourceUsers(with, reader)); slices.Equal(got, want) {
 			t.Fatalf("%s inventory accepted an additional reader", reader)
 		}
+	}
+	for _, row := range []struct{ name, file, reader, method, user string }{
+		{"other_receiver", "removal_unix.go", "readInstallationEntry", "func (other) checkEntries() { readInstallationEntry() }", "other.checkEntries"},
+		{"reader_name", "binding_unix.go", "readServiceBinding", "func (other) readServiceBinding() {}", "other.readServiceBinding"},
+	} {
+		t.Run("S8/"+row.name, func(t *testing.T) {
+			source, err := os.ReadFile(row.file)
+			requireInstallationPublishFixture(t, err)
+			with := maps.Clone(files)
+			with[row.file] = entrySourceParse(t, row.file, string(source)+"\n"+row.method)
+			want := append(slices.Compact(bindingSourceUsers(files, row.reader)), row.file+" "+row.user)
+			slices.Sort(want)
+			if got := slices.Compact(bindingSourceUsers(with, row.reader)); !slices.Equal(got, want) {
+				t.Fatalf("%s inventory did not distinguish %s: %q", row.reader, row.user, got)
+			}
+		})
 	}
 }
 
@@ -1079,6 +1120,7 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 		{"binding_dir", ReasonServiceBindingInvalid},
 		{"binding_link", ReasonServiceBindingInvalid},
 		{"binding_mode", ReasonServiceBindingInvalid},
+		{"binding_sticky", ReasonServiceBindingInvalid},
 		{"service_public", ReasonStateIO},
 		{"service_readonly", ReasonStateIO},
 		{"entry_only", ReasonGenerationReferenced},
@@ -1104,6 +1146,13 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 				retireFixtureEntry(t, root, installationEntryName, next)
 			case "binding_other", "service_public", "service_readonly", "entry_temporary_ignored", "cut_other", "descriptor_first":
 				retireFixtureBinding(t, root, next.Name)
+			case "binding_sticky":
+				pair := bindingTestPair(t, root)
+				if pair.Generation != next.Name {
+					t.Fatal("sticky binding fixture lacks the next activation")
+				}
+				bindingTestPut(t, root, servicebinding.FileName, bindingTestEncode(t, pair))
+				bindingTestSetSticky(t, binding)
 			case "retired_referenced":
 				j := claimJournal(t, root)
 				requireInstallationPublishFixture(t, handoffTransition(&j, first.Name, "retired"))
@@ -1191,6 +1240,9 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(root, "payload", first.Name)); !errors.Is(err, os.ErrNotExist) || probes != 1 {
 				t.Fatal("retirement did not complete after checking processes")
 			}
+			if state := claimJournal(t, root).Generations[first.Name].State; state != "retired" {
+				t.Fatalf("retirement recorded state %q, want retired", state)
+			}
 		})
 	}
 	t.Run("entry_root_mode", func(t *testing.T) {
@@ -1232,11 +1284,29 @@ func TestRetireSettlesBeforeProjectionReferences(t *testing.T) {
 	if j.Generations[pending].State != "activated" || j.Generations[first.Name].State != "superseded" {
 		t.Fatal("retirement refused before settling the pending activation")
 	}
+	if err := RecheckGeneration(root, first); err != nil {
+		t.Fatalf("refused retirement did not preserve the complete payload: %v", err)
+	}
 	result, err := Republish(t.Context(), root, "lc_abcdefghijklmnop")
 	if err != nil || !result.Written || !result.BindingWritten {
 		t.Fatalf("could not move the entry and binding after settlement: %v", err)
 	}
+	text, err := os.Readlink(filepath.Join(root, installationEntryName))
+	requireInstallationPublishFixture(t, err)
+	if want := installationEntryText(pending, op.generation.Host); text != want {
+		t.Fatalf("republished entry names %q, want %q", text, want)
+	}
+	binding, ok := servicebinding.Decode([]byte(bindingTestRaw(t, root)))
+	if want := (servicebinding.Record{Generation: pending, ActivationRevision: j.Generations[pending].Revision, Revision: 6}); !ok || binding != want {
+		t.Fatalf("republished binding is %+v (decoded=%t), want %+v", binding, ok, want)
+	}
 	requireInstallationPublishFixture(t, fixtureRetire(t.Context(), root, first.Name, noProcess))
+	if state := claimJournal(t, root).Generations[first.Name].State; state != "retired" {
+		t.Fatalf("final retirement recorded state %q, want retired", state)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "payload", first.Name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("final retirement left the payload folder: %v", err)
+	}
 }
 
 // The retirement's answers about a service descriptor. The descriptor's adapter

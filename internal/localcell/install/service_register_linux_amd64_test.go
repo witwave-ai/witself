@@ -346,6 +346,9 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 				got.DescriptorKind != ServiceDescriptorCut || got.AlreadyHealthy != (row.want == nil) || got.Faulted != (row.name == "fault") {
 				t.Fatalf("repeat got %+v, %v after %d observations", got, err, controls)
 			}
+			if row.name == "edited" && controls != 1 {
+				t.Fatalf("repeat with the edited placeholder queried its host %d times, want once", controls)
+			}
 			if row.name == "dead" {
 				if plans != 1 || applies != 1 {
 					t.Fatal("dead registered host did not reach Apply exactly once")
@@ -465,6 +468,11 @@ func TestServiceRegister(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			root, payload := root, payload
+			if tc.name == "early-exit" {
+				r, _ := serviceFixture(t)
+				root, payload = r.Root, removeStage(t, r.Root)
+			}
 			home := t.TempDir()
 			t.Setenv("WITSELF_HOME", home)
 			dsh := t.TempDir()
@@ -472,7 +480,7 @@ func TestServiceRegister(t *testing.T) {
 			inactive := tc.name == "inactive" || tc.name == "inactive-foreground"
 			owned := tc.repeat || inactive || tc.name == "failed-before"
 			var old localcell.ServiceDescriptor
-			if tc.name != "first" {
+			if tc.name != "first" && tc.name != "early-exit" {
 				// Focused -run cases also start with settled running intent.
 				removeMust(t, base.prepare(ctx, root, r.InstallationID))
 				cell, err := localcell.New(localcell.Config{Root: root})
@@ -484,6 +492,9 @@ func TestServiceRegister(t *testing.T) {
 				}
 			}
 			before := serviceTree(t, root)
+			if tc.name == "early-exit" {
+				repairEntryAbsent(t, root, registrationRecord, removeDescriptor)
+			}
 			c := base
 			var events []string
 			var applies, controls, peers, pids, checks, pauses, prepares, clocks int
@@ -586,6 +597,12 @@ func TestServiceRegister(t *testing.T) {
 				want := "[Unit]\nDescription=Witself local cell witself-cell-" + removeID + ".service\n\n[Service]\nType=simple\nEnvironment=WITSELF_RUNTIME=local\nEnvironment=WITSELF_LOCALCELL_INSTALLATION=" + removeID + "\nExecStart=\"" + filepath.Join(root, "witself-service-host") + "\"\nRestart=no\nKillMode=mixed\nTimeoutStopSec=90s\n\n[Install]\nWantedBy=default.target\n"
 				if err != nil || string(raw) != want {
 					t.Fatal("rendered unit differs")
+				}
+				if tc.name == "early-exit" {
+					paths := plannedPaths(m, p.Spec)
+					if got, err := readRegistration(root, removeID); err != nil || got != paths || got == (unitPaths{}) {
+						t.Fatal("first registration did not publish its record before Apply")
+					}
 				}
 				switch tc.name {
 				case "apply-error":
@@ -768,6 +785,16 @@ func TestServiceRegister(t *testing.T) {
 			}
 			if applies != tc.applies || got.InstallationID != removeID || got.MayHaveChanged != (backfill || prepares != 0 && tc.name != "inactive-foreground") {
 				t.Fatalf("unexpected effects %v", events)
+			}
+			if tc.name == "early-exit" {
+				want := ServiceResult{InstallationID: removeID, MayHaveChanged: true, DescriptorKind: ServiceDescriptorNone}
+				if got != want {
+					t.Fatalf("first registration with early exit returned %+v, want %+v", got, want)
+				}
+				paths := plannedPaths(m, plan.Spec)
+				if raw := string(fixtureBytes(t, path)); raw != "v1\x00"+paths.unit+"\x00"+paths.link {
+					t.Fatal("first registration did not retain its record after the early exit")
+				}
 			}
 			wantClocks := 1
 			if inactive || tc.name == "failed-before" {

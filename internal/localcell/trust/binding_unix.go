@@ -43,7 +43,7 @@ func readServiceBinding(root string) (serviceBindingKind, servicebinding.Record,
 	if err != nil {
 		return serviceBindingAbsent, record, ReasonStateIO
 	}
-	if _, err := (&unixPrivateRecordOps{strict: true}).validate(info); err != nil {
+	if _, err := (&unixPrivateRecordOps{strict: true}).validate(info); err != nil || info.Mode() != 0600 {
 		return serviceBindingForeign, record, nil
 	}
 	if info.Size() > servicebinding.MaxBytes {

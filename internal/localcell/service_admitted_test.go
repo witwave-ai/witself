@@ -83,6 +83,20 @@ func TestServiceAdmissionMismatch(t *testing.T) {
 				return
 			}
 			requireAdmissionMismatch(t, c, held, d)
+			if name == "installation" || name == "arguments" {
+				if name == "arguments" {
+					if err := writeAtomic(c.path("service", "descriptor.json"), d, nil); err != nil {
+						t.Fatal("could not persist the admission fixture argument")
+					}
+				}
+				before := checkpointTreeState(t, c)
+				admitted, err := c.RunAdmitted(t.Context(), held.lock, held.admission, held.entry, held.pair)
+				if admitted || err != ErrServiceOwnershipConflict || held.lock.(*admissionTestLock).calls != 0 {
+					t.Fatalf("RunAdmitted did not refuse %s before lock validation: %v", name, err)
+				}
+				requireNoServiceLease(t, c)
+				checkpointUnchanged(t, c, before)
+			}
 		})
 	}
 }
@@ -195,6 +209,18 @@ func TestServiceAdmissionLock(t *testing.T) {
 	lock.calls = 0
 	held.pair.ActivationRevision++
 	requireAdmissionMismatch(t, c, held, d)
+
+	held.pair.ActivationRevision--
+	lock.refuse = nil
+	admitted, err = c.RunAdmitted(t.Context(), lock, held.admission, held.entry, held.pair)
+	if !admitted || err == nil || lock.calls != 1 {
+		t.Fatal("same cell was not admitted before control setup with a good lock")
+	}
+	var lease serviceLeaseRecord
+	if err := readJSON(t.Context(), c.path("service", "lease.json"), &lease); err != nil ||
+		lease.PID != os.Getpid() || lease.InstallationID != d.InstallationID {
+		t.Fatal("good lock did not reach lease publication after the refusal")
+	}
 }
 
 func TestServiceAdmissionBindingCut(t *testing.T) {

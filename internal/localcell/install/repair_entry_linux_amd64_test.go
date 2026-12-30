@@ -68,6 +68,16 @@ func repairEntryAbsent(t *testing.T, root string, names ...string) {
 	}
 }
 
+// repairEntryMissingBase is E25's partial removal after an earlier start.
+func repairEntryMissingBase(t *testing.T) (root, text string) {
+	t.Helper()
+	root, text = repairEntryCell(t)
+	removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
+	removeWrite(t, root, "pg/base/1/1", []byte("data"))
+	repairEntryGone(t, root, repairEntryName, "service", "pg/base")
+	return root, text
+}
+
 // repairEntryRun repairs the cell and requires the whole result, and a tree that
 // differs in nothing but the named files. It fills in what the rows share: the
 // installation, and no registration unless the row names one.
@@ -539,13 +549,18 @@ func TestRepairEntry(t *testing.T) {
 		{name: "E23", gone: []string{repairEntryName}, want: healthy(RepairNone, written)},
 		{name: "E24/removal", gone: []string{repairEntryName, removeDescriptor}, want: RepairResult{Reason: RepairNone, MayHaveChanged: true, Entry: undescribed}},
 		{name: "E24/never_started", gone: []string{repairEntryName, "service"}, want: RepairResult{Reason: RepairNone, MayHaveChanged: true, Entry: undescribed}},
-		{name: "E25", gone: []string{repairEntryName, "service", "pg/base"}, want: RepairResult{Reason: RepairNone, MayHaveChanged: true, Entry: undescribed}},
+		{name: "E25", want: RepairResult{Reason: RepairNone, MayHaveChanged: true, Entry: undescribed}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			root, text := repairEntryCell(t)
-			removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
-			removeWrite(t, root, "pg/base/1/1", []byte("data"))
-			repairEntryGone(t, root, row.gone...)
+			var root, text string
+			if row.name == "E25" {
+				root, text = repairEntryMissingBase(t)
+			} else {
+				root, text = repairEntryCell(t)
+				removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
+				removeWrite(t, root, "pg/base/1/1", []byte("data"))
+				repairEntryGone(t, root, row.gone...)
+			}
 			repairEntryRun(t.Context(), t, root, row.want, repairEntryName)
 			repairEntryIs(t, root, text)
 			// The next run finds the entry right and says nothing more.
@@ -859,20 +874,29 @@ func TestRepairEntry(t *testing.T) {
 func TestRepairBeforeFirstPreparation(t *testing.T) {
 	for _, name := range []string{"lost_entry", "remove", "rem_reg", "register", "cut"} {
 		t.Run(name, func(t *testing.T) {
-			r, _ := serviceFixture(t)
+			partial := name == "remove" || name == "rem_reg"
+			var r RemoveRequest
+			var payload localcell.ServicePayload
+			if partial {
+				root, text := repairEntryMissingBase(t)
+				r = RemoveRequest{Root: root, InstallationID: removeID}
+				payload = localcell.ServicePayload{Host: filepath.Join(root, text), Generation: serviceActiveRecord(t, root).Generation}
+				old := removeAdapter
+				removeAdapter = func() localcell.ServiceAdapter { return &removeManager{} }
+				t.Cleanup(func() { removeAdapter = old })
+			} else {
+				r, _ = serviceFixture(t)
+				payload = removeStage(t, r.Root)
+			}
 			removeLogin(t, r.Root)
-			payload := removeStage(t, r.Root)
 			root := r.Root
 			c := serviceDefaults()
 			if name == "cut" {
 				removeMust(t, c.prepare(t.Context(), root, r.InstallationID))
 			}
-			if name == "remove" || name == "rem_reg" {
-				removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
-				removeWrite(t, root, "pg/base/1/1", []byte("data"))
-				repairEntryGone(t, root, "pg/base")
+			if !partial {
+				repairEntryGone(t, root, repairEntryName)
 			}
-			repairEntryGone(t, root, repairEntryName)
 			before := serviceTree(t, root)
 			var execs, plans, applies int
 			c.exec = func(host string, argv, _ []string) error {

@@ -127,6 +127,7 @@ func launchWaitCalls(t *testing.T, r RemoveRequest, n *launchWaitTrace) serviceC
 		if n.applies != 1 || action != "health" {
 			t.Fatal("unexpected control")
 		}
+		running()
 		n.controls++
 		return localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: serviceActiveRecord(t, r.Root).Generation}, nil
 	}

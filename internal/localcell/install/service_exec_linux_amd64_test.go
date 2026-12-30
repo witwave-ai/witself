@@ -127,6 +127,10 @@ func TestServiceExec(t *testing.T) {
 				s := managedService{t: t, cli: cli, root: r.Root, id: r.InstallationID}
 				got := s.local(1, "start")
 				d := serviceDescriptor(t, r.Root)
+				const message = "The service host could not be launched. If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
+				if got.Message != message {
+					t.Fatalf("exec failure beside a cut descriptor gave message %q, want %q", got.Message, message)
+				}
 				if got.Reason != "exec_failed" || got.Outcome != "failed" || !strings.Contains(got.Message, "witself local repair") ||
 					d.DesiredState != "running" || d.Revision != 2 {
 					t.Fatal("unusable entry did not fail at the native exec after writing running intent")
@@ -137,6 +141,7 @@ func TestServiceExec(t *testing.T) {
 	t.Run("failure", func(t *testing.T) {
 		r, _ := serviceFixture(t)
 		removeStage(t, r.Root)
+		removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var saved unix.Sigset_t
@@ -205,6 +210,10 @@ func TestServiceExec(t *testing.T) {
 			return unix.ENOEXEC
 		}
 		got, err := c.run(t.Context(), r.Root, false)
+		want := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, DescriptorKind: ServiceDescriptorCut}
+		if got != want {
+			t.Fatalf("exec failure beside a cut descriptor returned %+v, want %+v", got, want)
+		}
 		if err != ServiceExecFailed || !got.MayHaveChanged || !called || serviceBlocked(t) != mask.Val[0] {
 			t.Fatal("exec return or mask restoration")
 		}
@@ -213,7 +222,7 @@ func TestServiceExec(t *testing.T) {
 			t.Fatal("inert program must fail exec")
 		}
 	})
-	probe := func(t *testing.T, described bool) {
+	probe := func(t *testing.T, described, repair bool) {
 		r, _ := serviceFixture(t)
 		// cat blocks on stdin without a runtime changing the inherited signal state.
 		payload := removeStageHost(t, r.Root, fixtureBytes(t, "/bin/cat"))
@@ -223,14 +232,18 @@ func TestServiceExec(t *testing.T) {
 			want = "exec_failed"
 		}
 		entry := filepath.Join(r.Root, repairEntryName)
-		removeMust(t, os.Remove(entry))
-		s := managedService{t: t, cli: cli, root: r.Root, id: r.InstallationID}
-		if got := s.local(1, "start"); got.Reason != want {
-			t.Fatal("native foreground start bypassed the missing entry")
-		}
-		if result := Repair(t.Context(), r.Root); result.Reason != RepairNone || result.Entry.State != RepairEntryWritten ||
-			result.Entry.NoDescriptor == described {
-			t.Fatal("repair did not restore the entry after the foreground refusal")
+		if repair {
+			removeMust(t, os.Remove(entry))
+			s := managedService{t: t, cli: cli, root: r.Root, id: r.InstallationID}
+			if got := s.local(1, "start"); got.Reason != want {
+				t.Fatal("native foreground start bypassed the missing entry")
+			}
+			if result := Repair(t.Context(), r.Root); result.Reason != RepairNone || result.Entry.State != RepairEntryWritten ||
+				result.Entry.NoDescriptor == described {
+				t.Fatal("repair did not restore the entry after the foreground refusal")
+			}
+		} else {
+			repairEntryAbsent(t, r.Root, removeDescriptor, repairBinding)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
@@ -291,8 +304,9 @@ func TestServiceExec(t *testing.T) {
 		removeMust(t, input.Close())
 		removeMust(t, cmd.Wait())
 	}
-	t.Run("probe", func(t *testing.T) { probe(t, true) })
-	t.Run("probe_fresh", func(t *testing.T) { probe(t, false) })
+	t.Run("probe", func(t *testing.T) { probe(t, true, true) })
+	t.Run("probe_fresh", func(t *testing.T) { probe(t, false, true) })
+	t.Run("probe_clean", func(t *testing.T) { probe(t, false, false) })
 	for _, name := range []string{"host", "lease-blocked"} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := serviceFixture(t)

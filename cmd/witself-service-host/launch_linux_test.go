@@ -444,7 +444,12 @@ func TestHostThroughInstallationEntry(t *testing.T) {
 
 func TestHostStaleInstallationEntry(t *testing.T) {
 	fixture, alternate := stageHost(t, buildHost(t), true)
+	original, err := trust.InspectHandoff(t.Context(), fixture.root)
+	if err != nil || original.Generations[fixture.generation].State != "activated" {
+		t.Fatal("fixture predecessor was not initially activated")
+	}
 	old := hostBinding(t, fixture.root)
+	oldRevision := original.Generations[fixture.generation].Revision
 	next := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(alternate))))
 	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
 	if _, _, err := trust.Activate(t.Context(), fixture.root, next, clock); err != nil {
@@ -464,6 +469,19 @@ func TestHostStaleInstallationEntry(t *testing.T) {
 				writeHostBinding(t, fixture.root, old)
 			}
 			before := fixtureTree(t, fixture.root)
+			journal, err := trust.InspectHandoff(t.Context(), fixture.root)
+			active := journal.Generations[next]
+			if err != nil || active.State != "activated" || journal.Generations[fixture.generation].State != "superseded" {
+				t.Fatal("stale-entry launch fixture has the wrong activated generation")
+			}
+			generation, revision := next, active.Revision
+			if name == "predecessor_binding" {
+				generation, revision = fixture.generation, oldRevision
+			}
+			binding := hostBinding(t, fixture.root)
+			if binding.Generation != generation || binding.ActivationRevision != revision {
+				t.Fatal("stale-entry launch fixture has the wrong binding pair")
+			}
 			assertHostResult(t, runHost(t, entry, "local"), 6, "", startRefused+"handoff_transition_invalid\n")
 			assertFixtureTree(t, fixture.root, before)
 			requireHostLockFree(t, fixture.root)

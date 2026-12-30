@@ -10,12 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -97,6 +97,7 @@ type managedService struct {
 	control                         os.FileInfo
 	ids                             []byte
 	children                        []int
+	removeTried                     bool
 	removed                         bool
 }
 
@@ -144,9 +145,11 @@ func managedAbsent(t *testing.T, paths ...string) {
 
 func (s *managedService) cleanup() {
 	t := s.t
-	if !s.removed {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
+	defer cancel()
+	fallback := !s.removed && s.removeTried
+	defer func() { s.finishCleanup(fallback) }()
+	if !s.removed && !s.removeTried {
 		if s.id == "" {
 			if state, err := Status(ctx, s.root); err == nil {
 				s.id = state.InstallationID
@@ -155,25 +158,129 @@ func (s *managedService) cleanup() {
 		if s.id != "" {
 			cmd := exec.CommandContext(ctx, s.cli, "local", "remove", "--root", s.root, "--installation-id", s.id, "--account", "test")
 			if cmd.Run() != nil {
+				fallback = true
 				t.Error("managed cleanup failed")
 			}
 		}
 	}
+	for _, file := range []struct{ name, path string }{{"root", s.root}, {"unit file", s.unit}, {"enable link", s.link}} {
+		if file.path == "" {
+			continue
+		}
+		if _, err := os.Lstat(file.path); !errors.Is(err, os.ErrNotExist) {
+			fallback = true
+			t.Errorf("managed removal left the fixture %s", file.name)
+		}
+	}
+	if fallback && s.unit != "" {
+		s.cleanupUnit()
+	}
 	for _, fd := range s.children {
-		if managedAlive(t, fd) {
+		alive, err := managedProcessAlive(fd, 0)
+		if err != nil {
+			t.Error("could not verify the recorded child during cleanup")
+		} else if alive {
 			t.Error("recorded child survived cleanup")
+			err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
+			if err != nil && !errors.Is(err, unix.ESRCH) {
+				t.Error("could not end the recorded fixture child")
+			} else if alive, err := managedProcessAlive(fd, 5000); err != nil || alive {
+				t.Error("could not verify the recorded fixture child ended")
+			}
 		}
 		_ = unix.Close(fd)
 	}
-	for _, path := range []string{s.root, s.unit, s.link} {
-		if path == "" {
-			continue
-		}
-		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Error("managed installation residue")
-		}
-	}
 	managedPaths(t, s.root)
+}
+
+func (s *managedService) finishCleanup(reload bool) {
+	if s.unit == "" {
+		return
+	}
+	t := s.t
+	if reload {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+		if s.managerCommand(ctx, "daemon-reload") != nil {
+			t.Error("could not reload the manager after fixture cleanup")
+		}
+		cancel()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+	defer cancel()
+	// A unit that was never loaded or was already unloaded may reject reset.
+	_ = s.managerCommand(ctx, "reset-failed", filepath.Base(s.unit))
+	show := unitShow(ctx, s.id, "ActiveState")
+	if show == nil {
+		t.Error("could not verify that the fixture unit left the failed state")
+		return
+	}
+	raw, _ := show.Output()
+	if string(raw) != "ActiveState=inactive\n" {
+		t.Error("could not clear the fixture unit's failed state")
+	}
+}
+
+func (s *managedService) cleanupUnit() {
+	t := s.t
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 2*time.Minute)
+	defer cancel()
+	info, err := os.Lstat(s.unit)
+	if err == nil {
+		if !s.ownsUnit(info) {
+			t.Error("could not prove fixture ownership of the remaining unit file")
+			return
+		}
+		name := filepath.Base(s.unit)
+		if s.managerCommand(ctx, "stop", name) != nil {
+			t.Error("could not stop the fixture unit during cleanup")
+		}
+		if s.managerCommand(ctx, "disable", name) != nil {
+			t.Error("could not disable the fixture unit during cleanup")
+		}
+		if current, err := os.Lstat(s.unit); err != nil || !os.SameFile(info, current) || !s.ownsUnit(current) {
+			t.Error("fixture unit file changed during cleanup")
+			return
+		}
+		if os.Remove(s.unit) != nil {
+			t.Error("could not remove the fixture unit file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Error("could not inspect the remaining fixture unit file")
+		return
+	}
+	if target, err := os.Readlink(s.link); err == nil {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(s.link), target)
+		}
+		if filepath.Clean(target) != s.unit || os.Remove(s.link) != nil {
+			t.Error("could not remove the fixture enable link")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Error("could not inspect the remaining fixture enable link")
+	}
+}
+
+func (s *managedService) ownsUnit(info os.FileInfo) bool {
+	if !info.Mode().IsRegular() || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return false
+	}
+	raw, err := os.ReadFile(s.unit)
+	if err != nil {
+		return false
+	}
+	d := localcell.ServiceDescriptor{
+		InstallationID: s.id, UID: strconv.Itoa(os.Getuid()), Root: s.root,
+		Scope: "user", Adapter: "systemd-user", Runtime: "local",
+		Payload: localcell.ServicePayload{Generation: s.id + "-1", Host: filepath.Join(s.root, repairEntryName)},
+	}
+	want, err := localcell.RenderSystemdUserUnit(d)
+	if err == nil && bytes.Equal(raw, want) {
+		return true
+	}
+	// The predecessor itself can also register its generation member.
+	d.Payload = localcell.ServicePayload{Generation: s.activation.Generation, Host: s.activation.Host, Args: s.activation.Args}
+	want, err = localcell.RenderSystemdUserUnit(d)
+	return err == nil && bytes.Equal(raw, want)
 }
 
 func managedPaths(t *testing.T, root string) {
@@ -219,12 +326,20 @@ func managedPaths(t *testing.T, root string) {
 
 func managedAlive(t *testing.T, fd int) bool {
 	t.Helper()
-	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	n, err := unix.Poll(poll, 0)
-	if err != nil || n > 0 && poll[0].Revents&unix.POLLIN == 0 {
+	alive, err := managedProcessAlive(fd, 0)
+	if err != nil {
 		t.Fatal("cannot prove recorded process identity")
 	}
-	return n == 0
+	return alive
+}
+
+func managedProcessAlive(fd, timeoutMS int) (bool, error) {
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(poll, timeoutMS)
+	if err == nil && n > 0 && poll[0].Revents&unix.POLLIN == 0 {
+		err = errors.New("unexpected process handle event")
+	}
+	return n == 0, err
 }
 
 func (s *managedService) childrenLive(want bool) {
@@ -250,11 +365,12 @@ func (s *managedService) recordChildren(ctx context.Context) {
 		}
 		fd, err := unix.PidfdOpen(p.PID, 0)
 		removeMust(t, err)
-		s.children = append(s.children, fd)
 		current, err := s.cell.Inspect(ctx)
 		if err != nil || current.Processes[name] != p {
+			_ = unix.Close(fd)
 			t.Fatal("recorded process changed during proof")
 		}
+		s.children = append(s.children, fd)
 	}
 	s.childrenLive(true)
 }
@@ -379,16 +495,21 @@ func (s *managedService) launched() *exec.Cmd {
 }
 
 func (s *managedService) foreground() *exec.Cmd {
-	t := s.t
 	cmd := s.launched()
+	s.waitHealthy("authenticated foreground health")
+	s.host(cmd.Process.Pid, false)
+	return cmd
+}
+
+func (s *managedService) waitHealthy(what string) {
+	t := s.t
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	serviceWait(ctx, t, "authenticated foreground health", func() bool {
+	serviceWait(ctx, t, what, func() bool {
 		h, err := s.cell.Control(ctx, "health")
 		return err == nil && h.Healthy && !h.WorkInFlight && h.State == "running" && h.DesiredState == "running" && h.Generation == s.activation.Generation
 	})
-	s.host(cmd.Process.Pid, false)
-	return cmd
 }
 
 func (s *managedService) reap(cmd *exec.Cmd, kill bool) {
@@ -485,6 +606,76 @@ func (s *managedService) registered(repeat bool) (int, os.FileInfo, os.FileInfo)
 	return pid, unit, link
 }
 
+type managedFile struct {
+	path string
+	info os.FileInfo
+	data string
+}
+
+func readManagedFile(t *testing.T, path string) managedFile {
+	t.Helper()
+	f := managedFile{path: path}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return f
+	}
+	removeMust(t, err)
+	f.info = info
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		f.data, err = os.Readlink(path)
+		removeMust(t, err)
+	case info.Mode().IsRegular():
+		f.data = string(fixtureBytes(t, path))
+	default:
+		t.Fatalf("unexpected fixture artifact type for %s", filepath.Base(path))
+	}
+	return f
+}
+
+func managedSnapshot(t *testing.T, paths []string) []managedFile {
+	t.Helper()
+	files := make([]managedFile, 0, len(paths))
+	for _, path := range paths {
+		files = append(files, readManagedFile(t, path))
+	}
+	return files
+}
+
+func managedUnchanged(t *testing.T, prior []managedFile, action string) {
+	t.Helper()
+	for _, before := range prior {
+		after := readManagedFile(t, before.path)
+		if (before.info == nil) != (after.info == nil) || before.info != nil &&
+			(!os.SameFile(before.info, after.info) || before.info.Mode() != after.info.Mode() || before.data != after.data) {
+			t.Fatalf("%s changed %s", action, filepath.Base(before.path))
+		}
+	}
+}
+
+func (s *managedService) registrationFiles(preCut bool) []managedFile {
+	t := s.t
+	t.Helper()
+	paths := []string{filepath.Join(s.root, removeDescriptor), filepath.Join(s.root, repairEntryName), s.unit, s.link}
+	if preCut {
+		paths = append(paths, filepath.Join(s.root, "manifest.json"))
+	} else {
+		paths = append(paths, filepath.Join(s.root, repairBinding))
+	}
+	files := managedSnapshot(t, paths)
+	for _, file := range files {
+		if file.info == nil {
+			t.Fatalf("registration fixture is missing %s", filepath.Base(file.path))
+		}
+	}
+	if preCut {
+		binding := filepath.Join(s.root, repairBinding)
+		managedAbsent(t, binding)
+		files = append(files, managedFile{path: binding})
+	}
+	return files
+}
+
 func (s *managedService) exercise() {
 	t := s.t
 	ctx := t.Context()
@@ -547,6 +738,7 @@ func (s *managedService) exercise() {
 	}
 	s.command(0, "account", "route", "set", "--local-endpoint", r.Endpoint, "test")
 	s.use("second-service", "registered-service")
+	registration := s.registrationFiles(false)
 	again := s.local(0, "register")
 	if again.Message != "The unit was already registered and healthy."+warning || again.Endpoint != r.Endpoint || !again.Ready || again.State != "running" {
 		t.Fatal("repeat registration not confirmed")
@@ -555,6 +747,7 @@ func (s *managedService) exercise() {
 	if next != pid || !os.SameFile(unit, newUnit) || !os.SameFile(link, newLink) || unit.ModTime() != newUnit.ModTime() || link.ModTime() != newLink.ModTime() {
 		t.Fatal("repeat changed host or unit")
 	}
+	managedUnchanged(t, registration, "repeat registration")
 	s.childrenLive(true)
 	s.use("registered-service", "repeat-service")
 	// The manager can stop the unit. It stays enabled, and register starts it.
@@ -578,13 +771,17 @@ func (s *managedService) exercise() {
 // manager starts or stops the unit as the manager itself would.
 func (s *managedService) manager(ctx context.Context, verb string) {
 	s.t.Helper()
+	removeMust(s.t, s.managerCommand(ctx, verb, filepath.Base(s.unit)))
+}
+
+func (s *managedService) managerCommand(ctx context.Context, args ...string) error {
 	show := unitShow(ctx, s.id, "LoadState")
 	if show == nil {
-		s.t.Fatal("no manager tool")
+		return errors.New("no manager tool")
 	}
-	cmd := exec.CommandContext(ctx, show.Path, "--user", verb, filepath.Base(s.unit))
+	cmd := exec.CommandContext(ctx, show.Path, append([]string{"--user"}, args...)...)
 	cmd.Env = show.Env
-	removeMust(s.t, cmd.Run())
+	return cmd.Run()
 }
 
 func (s *managedService) blocked() {
@@ -615,9 +812,10 @@ func (s *managedService) blocked() {
 
 func (s *managedService) remove() managedReceipt {
 	s.t.Helper()
+	s.removeTried = true
 	r := s.local(0, "remove", "--installation-id", s.id, "--account", "test")
-	s.removed = true
 	managedAbsent(s.t, s.root, s.unit, s.link)
+	s.removed = true
 	return r
 }
 
@@ -774,9 +972,10 @@ func managedInstallation(t *testing.T, req Request, cli, rows, config string) (s
 	}
 	s.id = got.InstallationID
 	label := "witself-cell-" + s.id + ".service"
-	s.unit = filepath.Join(config, "systemd/user", label)
-	s.link = filepath.Join(config, "systemd/user/default.target.wants", label)
-	managedAbsent(t, s.unit, s.link)
+	unit := filepath.Join(config, "systemd/user", label)
+	link := filepath.Join(config, "systemd/user/default.target.wants", label)
+	managedAbsent(t, unit, link)
+	s.unit, s.link = unit, link
 	state := s.local(0, "status")
 	if state.State != "stopped" || state.Endpoint == "" {
 		t.Fatal("installation did not finish stopped")
@@ -827,12 +1026,11 @@ func TestManagedService(t *testing.T) {
 				s.removeBeforeStart(account, got)
 			case "lost-binding":
 				s.local(0, "register")
+				s.recordChildren(t.Context())
 				s.manager(t.Context(), "stop")
 				repairEntryGone(t, s.root, repairBinding)
 				s.expectUnitRefusal("service_mismatch")
-				s.local(0, "repair")
-				s.local(0, "register")
-				s.registered(false)
+				s.recoverRegistration()
 			case "stale-entry":
 				s.checkNativeStaleEntry(req, set)
 			case "lost-entry-cut", "lost-entry-new":
@@ -854,12 +1052,20 @@ func TestManagedService(t *testing.T) {
 				if refusal.Reason != want {
 					t.Fatalf("missing entry registration gave %s, want %s", refusal.Reason, want)
 				}
-				s.local(0, "repair")
-				s.local(0, "register")
-				s.registered(false)
+				s.recoverRegistration()
 			}
 		})
 	}
+}
+
+func (s *managedService) recoverRegistration() {
+	t := s.t
+	t.Helper()
+	s.local(0, "repair")
+	s.local(0, "register")
+	s.registered(false)
+	s.waitHealthy("authenticated health of the recovered generation")
+	s.recordChildren(t.Context())
 }
 
 const (
@@ -882,9 +1088,16 @@ func (s *managedService) checkNativeEntryStart() {
 		t.Fatal("systemd did not report the enrolled entry as its program and first argument")
 	}
 	adapter := localcell.NewServiceAdapter()
-	plan, err := adapter.Plan(t.Context(), s.descriptor)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	plan, err := adapter.Plan(ctx, s.descriptor)
 	removeMust(t, err)
-	removeMust(t, adapter.Apply(t.Context(), plan))
+	wait := serviceLaunch{serviceCalls: serviceDefaults()}
+	for err := adapter.Apply(ctx, plan); err != nil; err = adapter.Apply(ctx, plan) {
+		if err != localcell.ErrLocked || !wait.launchWait(ctx) {
+			t.Fatal("second Apply failed within the command's admission retry budget")
+		}
+	}
 	after, afterUnit, afterLink := s.registered(true)
 	if after != pid || !os.SameFile(unit, afterUnit) || !os.SameFile(link, afterLink) ||
 		unit.ModTime() != afterUnit.ModTime() || link.ModTime() != afterLink.ModTime() {
@@ -895,35 +1108,49 @@ func (s *managedService) checkNativeEntryStart() {
 
 func (s *managedService) expectUnitRefusal(word string) {
 	t := s.t
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	show := unitShow(ctx, s.id, "ExecMainStatus")
+	show := unitShow(ctx, s.id, "ExecMainStartTimestampMonotonic")
 	if show == nil {
 		t.Fatal("cannot ask systemd about the failed host")
 	}
-	start := exec.CommandContext(ctx, show.Path, "--user", "start", filepath.Base(s.unit))
-	start.Env = show.Env
-	before, err := unitShow(ctx, s.id, "ExecMainStartTimestampMonotonic").Output()
+	before, err := show.Output()
 	removeMust(t, err)
-	_ = start.Run()
+	_ = s.managerCommand(ctx, "start", filepath.Base(s.unit))
 	serviceWait(ctx, t, "unit admission refusal", func() bool {
-		raw, err := unitShow(ctx, s.id, "ExecMainStatus").Output()
-		if err != nil || string(raw) != "ExecMainStatus=6\n" || unitPID(ctx, s.id) != unitFailed {
+		if unitPID(ctx, s.id) != unitFailed {
 			return false
 		}
 		current, err := unitShow(ctx, s.id, "ExecMainStartTimestampMonotonic").Output()
 		return err == nil && !bytes.Equal(before, current)
 	})
+	exit, err := unitShow(ctx, s.id, "ExecMainCode,ExecMainStatus,InvocationID").Output()
+	removeMust(t, err)
+	lines := strings.Split(string(exit), "\n")
+	// ExecMainCode=1 is Linux CLD_EXITED. A signal can also have status 6.
+	if !slices.Contains(lines, "ExecMainCode=1") || !slices.Contains(lines, "ExecMainStatus=6") {
+		t.Fatal("unit admission refusal was not a normal exit with status 6")
+	}
 	restarts, err := unitShow(ctx, s.id, "NRestarts").Output()
 	if err != nil || string(restarts) != "NRestarts=0\n" {
 		t.Fatal("systemd restarted the refused host")
 	}
-	log := exec.CommandContext(ctx, "journalctl", "--user-unit", filepath.Base(s.unit), "--no-pager", "-n", "25", "-o", "cat")
-	log.Env = show.Env
-	raw, err := log.Output()
-	if err != nil || !bytes.Contains(raw, []byte("witself-service-host: start refused: "+word+"\n")) {
-		t.Fatal("unit journal did not carry the host's admission refusal")
+	invocation := ""
+	for _, line := range lines {
+		if id, ok := strings.CutPrefix(line, "InvocationID="); ok {
+			invocation = id
+		}
 	}
+	if _, err := hex.DecodeString(invocation); err != nil || len(invocation) != 32 || strings.Trim(invocation, "0") == "" {
+		t.Fatal("systemd did not report the refused invocation ID")
+	}
+	serviceWait(ctx, t, "the host's admission refusal in this invocation's journal", func() bool {
+		log := exec.CommandContext(ctx, "journalctl", "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID="+invocation)
+		log.Env = show.Env
+		raw, err := log.Output()
+		return err == nil && slices.Contains(strings.Split(string(raw), "\n"), "witself-service-host: start refused: "+word)
+	})
 }
 
 func requireNativeForegroundRefusal(t *testing.T, cli, root, word string) {
@@ -941,9 +1168,22 @@ func requireNativeForegroundRefusal(t *testing.T, cli, root, word string) {
 	}
 }
 
+func (s *managedService) checkUnchangedRefusal(action string, refuse func()) {
+	t := s.t
+	t.Helper()
+	paths := []string{"service/lease.json", "run/postgres.json", "run/server.json", "run/worker.json", "journal/operations.jsonl"}
+	for i, path := range paths {
+		paths[i] = filepath.Join(s.root, path)
+	}
+	before := managedSnapshot(t, paths)
+	refuse()
+	managedUnchanged(t, before, action)
+}
+
 func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentSet) {
 	t := s.t
 	s.local(0, "register")
+	s.recordChildren(t.Context())
 	s.manager(t.Context(), "stop")
 	old := serviceActiveRecord(t, s.root)
 	before, err := os.Readlink(filepath.Join(s.root, repairEntryName))
@@ -966,18 +1206,24 @@ func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentS
 	entry := filepath.Join(s.root, repairEntryName)
 	repairEntryGone(t, s.root, repairEntryName)
 	removeMust(t, os.Symlink(before, entry))
-	s.expectUnitRefusal("handoff_transition_invalid")
-	requireNativeForegroundRefusal(t, s.cli, s.root, "handoff_transition_invalid")
+	s.checkUnchangedRefusal("unit refusal with the activated binding", func() {
+		s.expectUnitRefusal("handoff_transition_invalid")
+	})
+	s.checkUnchangedRefusal("foreground refusal with the activated binding", func() {
+		requireNativeForegroundRefusal(t, s.cli, s.root, "handoff_transition_invalid")
+	})
 	serviceWriteBinding(t, s.root, old)
-	s.expectUnitRefusal("handoff_transition_invalid")
+	s.checkUnchangedRefusal("unit refusal with the predecessor binding", func() {
+		s.expectUnitRefusal("handoff_transition_invalid")
+	})
 	// With the stale pair the CLI refuses before exec. The unit still starts
 	// the predecessor image directly, as shown by the refusal above.
-	if got := s.local(1, "start"); got.Reason != "service_conflict" {
-		t.Fatal("foreground launch accepted the predecessor binding")
-	}
-	s.local(0, "repair")
-	s.local(0, "register")
-	s.registered(false)
+	s.checkUnchangedRefusal("foreground refusal with the predecessor binding", func() {
+		if got := s.local(1, "start"); got.Reason != "service_conflict" {
+			t.Fatal("foreground launch accepted the predecessor binding")
+		}
+	})
+	s.recoverRegistration()
 }
 
 func TestManagedPreCutHosts(t *testing.T) {
@@ -1032,13 +1278,15 @@ func TestManagedPreCutHosts(t *testing.T) {
 				earlier.cli = oldCLI
 				earlier.local(0, "register")
 				pid := unitPID(t.Context(), s.id)
-				tree := serviceTree(t, s.root)
+				s.recordChildren(t.Context())
+				registration := s.registrationFiles(true)
 				for _, verb := range []string{"register", "start"} {
 					got := s.local(1, verb)
 					if got.Reason != "service_conflict" || got.Outcome != "refused" || got.Message != managedPreCutMessage ||
-						pid <= 1 || unitPID(t.Context(), s.id) != pid || !maps.Equal(tree, serviceTree(t, s.root)) {
+						pid <= 1 || unitPID(t.Context(), s.id) != pid {
 						t.Fatal("pre-cut refusal changed the running unit or failed to give its own guidance")
 					}
+					managedUnchanged(t, registration, "pre-cut "+verb+" refusal")
 				}
 			}
 			if name != "registered" && s.local(0, "repair").Reason != "none" {

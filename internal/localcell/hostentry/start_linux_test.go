@@ -182,10 +182,16 @@ func startTree(t *testing.T, root string) map[string]startEntry {
 	return tree
 }
 
-func publishStartEntry(t *testing.T, root string) {
+func publishStartEntry(t *testing.T, root, member string) {
 	t.Helper()
 	if _, err := trust.Republish(t.Context(), root, fixtureInstallation); err != nil {
 		t.Fatal("could not publish the fixture entry")
+	}
+	want, err := filepath.Rel(root, member)
+	requireFixtureOK(t, err)
+	got, err := os.Readlink(EntryPath(root))
+	if err != nil || got != want {
+		t.Fatal("fixture entry link does not name the staged member")
 	}
 }
 
@@ -193,7 +199,7 @@ func preparedHost(t *testing.T) (string, localcell.ServiceHostAdmission, *localc
 	t.Helper()
 	root, want := startFixture(t)
 	writeStartManifest(t, root, want.InstallationID)
-	publishStartEntry(t, root)
+	publishStartEntry(t, root, want.Host)
 	cell, err := localcell.New(localcell.Config{Root: root})
 	if err != nil || Prepare(t.Context(), root, want.InstallationID) != nil {
 		t.Fatal("initial preparation failed")
@@ -219,7 +225,7 @@ func (p *prepareLockProbe) Err() error {
 func TestPrepareHoldsHostLock(t *testing.T) {
 	root, want := startFixture(t)
 	writeStartManifest(t, root, want.InstallationID)
-	publishStartEntry(t, root)
+	publishStartEntry(t, root, want.Host)
 	ctx := &prepareLockProbe{Context: t.Context(), root: root}
 	if Prepare(ctx, root, want.InstallationID) != nil {
 		t.Fatal("could not prepare the service while checking the host lock")
@@ -229,31 +235,49 @@ func TestPrepareHoldsHostLock(t *testing.T) {
 	}
 }
 
-func TestPrepareHost(t *testing.T) {
-	root, want := startFixture(t)
-	writeStartManifest(t, root, want.InstallationID)
-	publishStartEntry(t, root)
-	initial := startTree(t, root)
-	journal, err := trust.InspectHandoff(t.Context(), root)
-	if err != nil || Prepare(t.Context(), root, want.InstallationID) != nil {
-		t.Fatal("initial preparation failed")
-	}
+func requireStoppedPreparation(t *testing.T, root, installation string, revision uint64, binding servicebinding.Record) {
+	t.Helper()
 	cell, err := localcell.New(localcell.Config{Root: root})
 	if err != nil {
 		t.Fatal("could not open prepared cell")
 	}
 	d, err := cell.ServiceDescriptor()
-	if err != nil || d.Adapter != "systemd-user" || d.DesiredState != "stopped" || d.InstallationID != want.InstallationID ||
-		d.Payload.Generation != want.InstallationID+"-1" || d.Payload.Host != EntryPath(root) || d.Payload.Args == nil || len(d.Payload.Args) != 0 || d.Revision != 1 {
+	if err != nil || d.Adapter != "systemd-user" || d.DesiredState != "stopped" || d.InstallationID != installation ||
+		d.Payload.Generation != installation+"-1" || d.Payload.Host != EntryPath(root) || d.Payload.Args == nil || len(d.Payload.Args) != 0 || d.Revision != revision {
 		t.Fatal("prepared descriptor differs from the activated host")
 	}
-	descriptor := filepath.Join(root, "service", "descriptor.json")
+	dir := filepath.Join(root, "service")
+	descriptor := filepath.Join(dir, "descriptor.json")
 	raw, err := os.ReadFile(descriptor)
 	if err != nil || !bytes.Contains(raw, []byte(`"args": []`)) {
 		t.Fatal("stored payload arguments are not an empty array")
 	}
+	info, err := os.Lstat(filepath.Join(dir, "control.secret"))
+	if err != nil || info.Mode() != 0600 {
+		t.Fatal("prepared control secret is absent or has the wrong mode")
+	}
+	if got := bindingAt(t, dir); got != binding {
+		t.Fatal("preparation did not preserve or replace the binding at the expected revision")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "transition.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("preparation left a pending transition")
+	}
+}
+
+func TestPrepareHost(t *testing.T) {
+	root, want := startFixture(t)
+	writeStartManifest(t, root, want.InstallationID)
+	publishStartEntry(t, root, want.Host)
+	initial := startTree(t, root)
+	pair := preparationPair(t, root, want.Generation)
+	if Prepare(t.Context(), root, want.InstallationID) != nil {
+		t.Fatal("initial preparation failed")
+	}
+	requireStoppedPreparation(t, root, want.InstallationID, 1, pair)
+	cell, err := localcell.New(localcell.Config{Root: root})
+	requireFixtureOK(t, err)
 	binding := filepath.Join(root, "service", servicebinding.FileName)
-	wantBytes, ok := servicebinding.Encode(servicebinding.Record{Generation: want.Generation, ActivationRevision: journal.Generations[want.Generation].Revision, Revision: 1})
+	wantBytes, ok := servicebinding.Encode(pair)
 	gotBytes, err := os.ReadFile(binding)
 	if err != nil || !ok || !bytes.Equal(gotBytes, wantBytes) {
 		t.Fatal("first preparation did not publish the observed pair")
@@ -297,6 +321,7 @@ func TestPrepareHost(t *testing.T) {
 	for _, state := range []string{"stopped", "running", "maintenance"} {
 		t.Run(state, func(t *testing.T) {
 			root, want, cell := preparedHost(t)
+			pair := preparationPair(t, root, want.Generation)
 			if cell.SetServiceDesiredState(t.Context(), state) != nil {
 				t.Fatal("could not set desired state")
 			}
@@ -322,6 +347,7 @@ func TestPrepareHost(t *testing.T) {
 			if d, err := cell.ServiceDescriptor(); err != nil || d.DesiredState != "stopped" {
 				t.Fatal("unconfirmed transition did not settle as stopped")
 			}
+			requireStoppedPreparation(t, root, want.InstallationID, 3, pair)
 			if cell.SetServiceDesiredState(t.Context(), "running") != nil {
 				t.Fatal("settled descriptor still refused running")
 			}

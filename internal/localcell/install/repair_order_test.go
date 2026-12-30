@@ -290,14 +290,21 @@ func usesBindingAsLaunchArgument(file *ast.File) bool {
 		}
 		records := map[string]bool{}
 		var calls []*ast.CallExpr
+		noteBinding := func(name ast.Expr, values []ast.Expr) {
+			if len(values) == 1 {
+				if call, ok := ast.Unparen(values[0]).(*ast.CallExpr); ok && repairOrderName(call.Fun) == "readServiceBinding" {
+					records[repairOrderName(name)] = true
+				}
+			}
+		}
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
 			switch node := node.(type) {
 			case *ast.AssignStmt:
-				if len(node.Rhs) == 1 && len(node.Lhs) > 0 {
-					if call, ok := node.Rhs[0].(*ast.CallExpr); ok && repairOrderName(call.Fun) == "readServiceBinding" {
-						records[repairOrderName(node.Lhs[0])] = true
-					}
+				if len(node.Lhs) > 0 {
+					noteBinding(node.Lhs[0], node.Rhs)
 				}
+			case *ast.ValueSpec:
+				noteBinding(node.Names[0], node.Values)
 			case *ast.CallExpr:
 				calls = append(calls, node)
 			}
@@ -307,7 +314,7 @@ func usesBindingAsLaunchArgument(file *ast.File) bool {
 			for _, arg := range call.Args {
 				usesRecord := false
 				ast.Inspect(arg, func(node ast.Node) bool {
-					if field, ok := node.(*ast.SelectorExpr); ok && records[repairOrderName(field.X)] {
+					if field, ok := node.(*ast.SelectorExpr); ok && records[repairOrderName(ast.Unparen(field.X))] {
 						usesRecord = true
 					}
 					return !usesRecord
@@ -356,6 +363,19 @@ func repeat() { readServiceBinding() }
 	if usesBindingAsLaunchArgument(repairOrderParse(t, "good.go", fixture)) ||
 		!usesBindingAsLaunchArgument(repairOrderParse(t, "bad.go", bad)) {
 		t.Fatal("argument check did not distinguish the journal from the binding")
+	}
+	for _, row := range []struct{ name, declaration, argument string }{
+		{"var", "var binding = readServiceBinding(root)", "binding.Generation"},
+		{"multi_var", "var binding, kind, err = readServiceBinding(root)", "binding.Generation"},
+		{"parenthesized", "binding, _, _ := readServiceBinding(root)", "(binding).Generation"},
+	} {
+		t.Run("S2/"+row.name, func(t *testing.T) {
+			source := "package install\nfunc (*serviceLaunch) prepareLaunch() { " + row.declaration +
+				"; hostentry.Open(ctx, root, " + row.argument + ", host) }"
+			if !usesBindingAsLaunchArgument(repairOrderParse(t, "bad.go", source)) {
+				t.Fatalf("argument check missed %s from %s", row.argument, row.declaration)
+			}
+		})
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -26,13 +27,19 @@ func bindingFixture(t *testing.T, publish bool) (string, localcell.ServiceHostAd
 	root, a := startFixture(t)
 	writeStartManifest(t, root, a.InstallationID)
 	if publish {
-		publishStartEntry(t, root)
+		publishStartEntry(t, root, a.Host)
 	}
+	return root, a, preparationPair(t, root, a.Generation)
+}
+
+func preparationPair(t *testing.T, root, generation string) servicebinding.Record {
+	t.Helper()
 	journal, err := trust.InspectHandoff(t.Context(), root)
-	if err != nil {
+	row := journal.Generations[generation]
+	if err != nil || row.State != "activated" || row.Revision == 0 {
 		t.Fatal("could not read the fixture activation")
 	}
-	return root, a, servicebinding.Record{Generation: a.Generation, ActivationRevision: journal.Generations[a.Generation].Revision, Revision: 1}
+	return servicebinding.Record{Generation: generation, ActivationRevision: row.Revision, Revision: 1}
 }
 
 func requireFixtureOK(t *testing.T, err error) {
@@ -82,6 +89,7 @@ func TestPrepareBinding(t *testing.T) {
 				requireFixtureOK(t, os.Mkdir(dir, 0700))
 			}
 			var saved os.FileInfo
+			var savedBytes []byte
 			record := want
 			record.Revision = 7
 			switch row.name {
@@ -102,9 +110,15 @@ func TestPrepareBinding(t *testing.T) {
 				requireFixtureOK(t, os.WriteFile(path, make([]byte, servicebinding.MaxBytes+1), 0600))
 			case "right":
 				record.Revision = row.revision
-				writePreparationFixture(t, path, record)
+				raw, ok := servicebinding.Encode(record)
+				if !ok {
+					t.Fatal("right fixture binding did not encode")
+				}
+				requireFixtureOK(t, os.WriteFile(path, append(raw, '\n'), 0600))
 				var err error
 				saved, err = os.Stat(path)
+				requireFixtureOK(t, err)
+				savedBytes, err = os.ReadFile(path)
 				requireFixtureOK(t, err)
 			case "pending":
 				requireFixtureOK(t, os.WriteFile(filepath.Join(dir, ".pending-0123"), []byte("interrupted"), 0600))
@@ -120,6 +134,10 @@ func TestPrepareBinding(t *testing.T) {
 				if statInode(saved) != statInode(info) {
 					t.Fatal("preparation rewrote the right binding")
 				}
+				raw, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(savedBytes, raw) {
+					t.Fatal("preparation changed the right binding bytes")
+				}
 			}
 			if row.name == "pending" {
 				raw, err := os.ReadFile(filepath.Join(dir, ".pending-0123"))
@@ -128,12 +146,7 @@ func TestPrepareBinding(t *testing.T) {
 					t.Fatal("preparation touched a prior temporary record")
 				}
 			}
-			cell, err := localcell.New(localcell.Config{Root: root})
-			requireFixtureOK(t, err)
-			d, err := cell.ServiceDescriptor()
-			if err != nil || d.Payload.Host != EntryPath(root) || d.Payload.Generation != a.InstallationID+"-1" {
-				t.Fatal("preparation did not publish the cut descriptor")
-			}
+			requireStoppedPreparation(t, root, a.InstallationID, 1, want)
 		})
 	}
 }
@@ -163,6 +176,11 @@ func TestPrepareBindingForeign(t *testing.T) {
 				requireFixtureOK(t, os.Chmod(path, 0644))
 			case "public_dir":
 				requireFixtureOK(t, os.Mkdir(dir, 0755))
+				requireFixtureOK(t, os.Chmod(dir, 0755))
+				info, err := os.Lstat(dir)
+				if err != nil || info.Mode() != os.ModeDir|0755 {
+					t.Fatal("public service directory fixture did not retain mode 0755")
+				}
 			case "service_file":
 				requireFixtureOK(t, os.WriteFile(dir, nil, 0600))
 			case "service_link":
@@ -176,6 +194,9 @@ func TestPrepareBindingForeign(t *testing.T) {
 				errors.Is(err, trust.ReasonInstallationBusy) || errors.Is(err, trust.ReasonInstallationInvalid) ||
 				!maps.Equal(before, startTree(t, root)) {
 				t.Fatalf("unexpected refusal or tree change: %v", err)
+			}
+			if !foreign && (errors.Is(err, localcell.ErrServiceOwnershipConflict) || errors.Is(err, localcell.ErrLocked)) {
+				t.Fatalf("unusable service directory was classified as ownership conflict or lock: %v", err)
 			}
 		})
 	}
@@ -379,6 +400,7 @@ func TestPrepareBindingEntryExistence(t *testing.T) {
 			if startTree(t, root)[entry] != before || bindingAt(t, filepath.Join(root, "service")) != want {
 				t.Fatal("preparation changed the entry or selected from it")
 			}
+			requireStoppedPreparation(t, root, a.InstallationID, 1, want)
 		})
 	}
 }
@@ -389,6 +411,7 @@ func TestPrepareBindingInterrupted(t *testing.T) {
 			root, a, want := bindingFixture(t, true)
 			dir := filepath.Join(root, "service")
 			path := filepath.Join(dir, servicebinding.FileName)
+			before := startTree(t, root)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			stop := errors.New("binding writer interruption")
@@ -407,6 +430,22 @@ func TestPrepareBindingInterrupted(t *testing.T) {
 			}
 			if !errors.Is(err, stop) {
 				t.Fatalf("could not interrupt publication: %v", err)
+			}
+			var names []string
+			for name := range startTree(t, root) {
+				if _, existed := before[name]; !existed {
+					relative, err := filepath.Rel(root, name)
+					requireFixtureOK(t, err)
+					names = append(names, relative)
+				}
+			}
+			slices.Sort(names)
+			wantNames := []string{"service"}
+			if point == "sync" || point == "published" {
+				wantNames = append(wantNames, filepath.Join("service", servicebinding.FileName))
+			}
+			if !slices.Equal(names, wantNames) {
+				t.Fatalf("interrupted publication left new names %v, want %v", names, wantNames)
 			}
 			for _, name := range []string{"descriptor.json", "control.secret"} {
 				if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
@@ -428,6 +467,7 @@ func TestPrepareBindingInterrupted(t *testing.T) {
 			if bindingAt(t, dir) != want {
 				t.Fatal("second preparation did not settle the record")
 			}
+			requireStoppedPreparation(t, root, a.InstallationID, 1, want)
 			if old != nil {
 				info, err := os.Stat(path)
 				requireFixtureOK(t, err)
@@ -439,6 +479,7 @@ func TestPrepareBindingInterrupted(t *testing.T) {
 	}
 	t.Run("owner_lock", func(t *testing.T) {
 		root, a, _ := preparedHost(t)
+		want := preparationPair(t, root, a.Generation)
 		dir := filepath.Join(root, "service")
 		requireFixtureOK(t, os.RemoveAll(dir))
 		lock, err := lockfile.AcquireExisting(t.Context(), root, ".owner.lock")
@@ -447,11 +488,17 @@ func TestPrepareBindingInterrupted(t *testing.T) {
 		if err := Prepare(t.Context(), root, a.InstallationID); !errors.Is(err, localcell.ErrLocked) {
 			t.Fatalf("owner lock did not refuse the descriptor: %v", err)
 		}
+		for _, name := range []string{"descriptor.json", "control.secret"} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("held owner lock did not prevent publication of %s", name)
+			}
+		}
 		path := filepath.Join(dir, servicebinding.FileName)
 		old, err := os.Stat(path)
 		requireFixtureOK(t, err)
 		requireFixtureOK(t, lock.Close())
 		requireFixtureOK(t, Prepare(t.Context(), root, a.InstallationID))
+		requireStoppedPreparation(t, root, a.InstallationID, 1, want)
 		next, err := os.Stat(path)
 		requireFixtureOK(t, err)
 		if statInode(old) != statInode(next) {
@@ -466,7 +513,7 @@ func TestPrepareBindingInterrupted(t *testing.T) {
 			dir := filepath.Join(root, "service")
 			descriptor := filepath.Join(dir, "descriptor.json")
 			path := filepath.Join(dir, servicebinding.FileName)
-			want := bindingAt(t, dir)
+			want := preparationPair(t, root, a.Generation)
 			before, err := os.ReadFile(path)
 			requireFixtureOK(t, err)
 			if name == "old_transition" {
@@ -490,12 +537,14 @@ func TestPrepareBindingInterrupted(t *testing.T) {
 			if _, err := os.Lstat(transition); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("interrupted preparation left the transition")
 			}
+			requireStoppedPreparation(t, root, a.InstallationID, 1, want)
 		})
 	}
 }
 
 func TestPrepareBindingTwoSwitches(t *testing.T) {
 	root, a, cell := preparedHost(t)
+	oldPair := preparationPair(t, root, a.Generation)
 	dir := filepath.Join(root, "service")
 	descriptor := filepath.Join(dir, "descriptor.json")
 	before := startTree(t, root)
@@ -548,6 +597,7 @@ func TestPrepareBindingTwoSwitches(t *testing.T) {
 	if d, err := cell.ServiceDescriptor(); err != nil || d.Payload.Host != EntryPath(root) {
 		t.Fatal("cut descriptor did not survive the switches")
 	}
+	requireStoppedPreparation(t, root, a.InstallationID, 1, oldPair)
 	requireFixtureOK(t, os.Remove(descriptor))
 	stale := bindingAt(t, dir)
 	stale.Revision = 7
@@ -559,4 +609,5 @@ func TestPrepareBindingTwoSwitches(t *testing.T) {
 	if bindingAt(t, dir) != want {
 		t.Fatal("preparation without a descriptor did not replace the stale pair")
 	}
+	requireStoppedPreparation(t, root, a.InstallationID, 1, want)
 }

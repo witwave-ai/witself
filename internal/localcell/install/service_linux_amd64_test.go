@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -480,6 +481,7 @@ func TestServiceStartBinding(t *testing.T) {
 			t.Run(launch+"/"+name, func(t *testing.T) { testServiceStartBinding(t, launch, name) })
 		}
 	}
+	t.Run("owned_record/right", func(t *testing.T) { testServiceStartBinding(t, "owned_record", "right") })
 }
 
 func changeServiceBinding(t *testing.T, root, name string) {
@@ -521,6 +523,33 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 	c := serviceDefaults()
 	removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
 	changeServiceBinding(t, r.Root, name)
+	owned := launch == "owned" || launch == "owned_record"
+	regPath := filepath.Join(r.Root, registrationRecord)
+	var recorded []byte
+	switch launch {
+	case "owned_record":
+		paths := plannedPaths(testServiceManager{}, serviceDescriptor(t, r.Root))
+		recorded = []byte("v1\x00" + paths.unit + "\x00" + paths.link)
+		removeWrite(t, r.Root, registrationRecord, recorded)
+	case "owned":
+		repairEntryAbsent(t, r.Root, registrationRecord)
+	}
+	binding := filepath.Join(r.Root, repairBinding)
+	var bindingInfo os.FileInfo
+	var bindingBytes []byte
+	if launch == "start" && name == "right" {
+		var err error
+		bindingInfo, err = os.Lstat(binding)
+		removeMust(t, err)
+		bindingBytes = fixtureBytes(t, binding)
+	}
+	checkBinding := func() {
+		t.Helper()
+		info, err := os.Lstat(binding)
+		if err != nil || !os.SameFile(bindingInfo, info) || !bytes.Equal(bindingBytes, fixtureBytes(t, binding)) {
+			t.Fatal("foreground launch replaced or rewrote the right binding")
+		}
+	}
 	before := serviceTree(t, r.Root)
 	var execs, plans, applies int
 	entry := filepath.Join(r.Root, repairEntryName)
@@ -529,20 +558,21 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 		if host != entry || len(argv) != 1 || argv[0] != entry || name != "right" || launch != "start" {
 			t.Fatal("unexpected execution before binding admission")
 		}
+		checkBinding()
 		return unix.ENOEXEC
 	}
 	c.manager = func() localcell.ServiceAdapter {
 		return testServiceManager{
 			inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
-				owned := applies > 0 || launch == "owned"
-				return localcell.ServiceObservation{Available: true, Registered: owned, Owned: owned}, nil
+				present := applies > 0 || owned
+				return localcell.ServiceObservation{Available: true, Registered: present, Owned: present}, nil
 			},
 			plan: func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
 				plans++
 				if name != "right" || d.Payload.Host != entry || d.Payload.Generation != r.InstallationID+"-1" {
 					t.Fatal("manager planned a unit without binding admission and the cut payload")
 				}
-				return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}, nil
+				return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true, Registered: owned, Owned: owned}}, nil
 			},
 			apply: func(localcell.ServicePlan) error {
 				applies++
@@ -571,10 +601,14 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 	}
 	switch {
 	case name != "right":
+		if d := serviceDescriptor(t, r.Root); d.DesiredState != "stopped" || d.Revision != 1 {
+			t.Fatal("refused binding changed the stopped descriptor revision")
+		}
 		if err != ServiceConflict || execs+plans+applies != 0 || !maps.Equal(before, serviceTree(t, r.Root)) {
 			t.Fatalf("bad binding reached a launch effect, result %v", err)
 		}
 	case launch == "start":
+		checkBinding()
 		if err != ServiceExecFailed || execs != 1 {
 			t.Fatal("right binding did not reach foreground execution")
 		}
@@ -585,6 +619,9 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 		paths, err := readRegistration(r.Root, r.InstallationID)
 		if err != nil || paths == (unitPaths{}) {
 			t.Fatal("registration did not record the unit")
+		}
+		if recorded != nil && !bytes.Equal(recorded, fixtureBytes(t, regPath)) {
+			t.Fatal("owned unit registration changed the existing record bytes")
 		}
 	}
 	serviceGuards(t, r.Root, false, false)
@@ -619,7 +656,7 @@ func TestServiceStartFirstPreparation(t *testing.T) {
 	}
 }
 
-func TestServiceRejectsPreCutDescriptor(t *testing.T) {
+func TestServicePreCut(t *testing.T) {
 	for _, row := range []struct {
 		name     string
 		register bool
@@ -637,55 +674,61 @@ func TestServiceRejectsPreCutDescriptor(t *testing.T) {
 		{"registered", true, ServiceConflict, ServiceDescriptorPreCut},
 		{"other_login", true, ServiceConflict, ServiceDescriptorUnknown},
 	} {
-		t.Run(row.name, func(t *testing.T) {
-			r, _ := serviceFixture(t)
-			removeStage(t, r.Root)
-			removeLogin(t, r.Root)
-			c := serviceDefaults()
-			removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
-			servicePreCut(t, r.Root)
-			repairEntryGone(t, r.Root, repairBinding)
-			d := serviceDescriptor(t, r.Root)
-			switch row.name {
-			case "host_held":
-				removeHeld(t, r.Root, ".service-host.lock")
-			case "faulted":
-				d.Faulted = true
-			case "maintenance":
-				d.DesiredState = "maintenance"
-			case "legacy_args":
-				d.Payload.Args = []string{"legacy"}
-			case "empty_gen":
-				d.Payload.Generation = ""
-			case "owner_held":
-				removeHeld(t, r.Root, ".owner.lock")
-			case "registered":
-				d.DesiredState = "running"
-				paths := plannedPaths(testServiceManager{}, d)
-				removeWrite(t, r.Root, registrationRecord, []byte("v1\x00"+paths.unit+"\x00"+paths.link))
-			case "other_login":
-				repairRecorded(t, r.Root)
-			}
-			if row.name != "owner_held" {
-				removeJSON(t, r.Root, removeDescriptor, d)
-			}
-			before := serviceTree(t, r.Root)
-			c.pause = func(context.Context, time.Duration) {}
-			c.manager = func() localcell.ServiceAdapter {
-				return testServiceManager{inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
-					t.Fatal("pre-cut descriptor reached manager inspection")
-					return localcell.ServiceObservation{}, nil
-				}}
-			}
-			c.prepare = func(context.Context, string, string) error {
-				t.Fatal("pre-cut descriptor reached preparation")
-				return nil
-			}
-			got, err := c.run(t.Context(), r.Root, row.register)
-			if err != row.want || got.MayHaveChanged || got.DescriptorKind != row.kind || !maps.Equal(before, serviceTree(t, r.Root)) {
-				t.Fatalf("pre-cut refusal got %+v, %v", got, err)
-			}
-		})
+		for _, binding := range []string{"right", "absent"} {
+			t.Run(row.name+"/"+binding, func(t *testing.T) {
+				r, _ := serviceFixture(t)
+				removeStage(t, r.Root)
+				removeLogin(t, r.Root)
+				c := serviceDefaults()
+				removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
+				servicePreCut(t, r.Root)
+				changeServiceBinding(t, r.Root, binding)
+				d := serviceDescriptor(t, r.Root)
+				switch row.name {
+				case "host_held":
+					removeHeld(t, r.Root, ".service-host.lock")
+				case "faulted":
+					d.Faulted = true
+				case "maintenance":
+					d.DesiredState = "maintenance"
+				case "legacy_args":
+					d.Payload.Args = []string{"legacy"}
+				case "empty_gen":
+					d.Payload.Generation = ""
+				case "owner_held":
+					removeHeld(t, r.Root, ".owner.lock")
+				case "registered":
+					d.DesiredState = "running"
+					paths := plannedPaths(testServiceManager{}, d)
+					removeWrite(t, r.Root, registrationRecord, []byte("v1\x00"+paths.unit+"\x00"+paths.link))
+					removeHeld(t, r.Root, ".service-host.lock")
+					c.status = func(context.Context, string) (StatusResult, error) {
+						return StatusResult{InstallationID: r.InstallationID, Ready: true, State: "running", Endpoint: "ready"}, nil
+					}
+				case "other_login":
+					repairRecorded(t, r.Root)
+				}
+				if row.name != "owner_held" {
+					removeJSON(t, r.Root, removeDescriptor, d)
+				}
+				before := serviceTree(t, r.Root)
+				c.pause = func(context.Context, time.Duration) {}
+				c.manager = func() localcell.ServiceAdapter {
+					return testServiceManager{inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+						t.Fatal("pre-cut descriptor reached manager inspection")
+						return localcell.ServiceObservation{}, nil
+					}}
+				}
+				c.prepare = func(context.Context, string, string) error {
+					t.Fatal("pre-cut descriptor reached preparation")
+					return nil
+				}
+				got, err := c.run(t.Context(), r.Root, row.register)
+				if err != row.want || got.MayHaveChanged || got.DescriptorKind != row.kind || !maps.Equal(before, serviceTree(t, r.Root)) {
+					t.Fatalf("pre-cut refusal got %+v, %v", got, err)
+				}
+			})
+		}
 	}
 }
 
@@ -741,15 +784,15 @@ func TestServiceBindingRefusalOrder(t *testing.T) {
 	}
 }
 
-func TestServiceRequiresEntryWithoutDescriptor(t *testing.T) {
-	for _, name := range []string{"start", "reg", "record", "retry"} {
+func TestServiceMissingEntry(t *testing.T) {
+	for _, name := range []string{"start", "reg", "start_record", "record", "retry"} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := serviceFixture(t)
 			removeLogin(t, r.Root)
 			removeStage(t, r.Root)
 			root := r.Root
 			c := serviceDefaults()
-			if name == "record" {
+			if name == "start_record" || name == "record" {
 				d := localcell.ServiceDescriptor{InstallationID: r.InstallationID}
 				paths := plannedPaths(testServiceManager{}, d)
 				removeWrite(t, root, registrationRecord, []byte("v1\x00"+paths.unit+"\x00"+paths.link))
@@ -778,24 +821,35 @@ func TestServiceRequiresEntryWithoutDescriptor(t *testing.T) {
 				return nil
 			}
 			before := serviceTree(t, root)
+			var prepares, pauses int
 			if name == "retry" {
-				first := true
+				var held *lockfile.Guard
+				t.Cleanup(func() {
+					if held != nil {
+						removeMust(t, held.Close())
+					}
+				})
 				prepare := c.prepare
 				c.prepare = func(ctx context.Context, path, id string) error {
-					if first {
-						first = false
-						lock := retryOperation(t, root)
-						defer func() { removeMust(t, lock.Close()) }()
-						return prepare(ctx, path, id)
+					prepares++
+					if prepares == 1 {
+						held = retryOperation(t, root)
 					}
 					return prepare(ctx, path, id)
 				}
 				c.pause = func(context.Context, time.Duration) {
+					pauses++
+					if prepares != 1 || pauses != 1 || held == nil {
+						t.Fatal("removal must occur in the pause after the first preparation")
+					}
+					serviceGuard(t, filepath.Join(root, "run"), "operation.lock", true)
 					repairEntryAbsent(t, root, removeDescriptor)
 					if _, err := os.Stat(filepath.Join(root, repairBinding)); err != nil {
 						t.Fatal("first preparation did not leave a binding")
 					}
 					repairEntryGone(t, root, repairEntryName, "service")
+					removeMust(t, held.Close())
+					held = nil
 					before = serviceTree(t, root)
 				}
 			}
@@ -804,13 +858,16 @@ func TestServiceRequiresEntryWithoutDescriptor(t *testing.T) {
 				!maps.Equal(before, serviceTree(t, root)) {
 				t.Fatalf("missing entry refusal got %+v, %v", got, err)
 			}
+			if name == "retry" && (prepares != 2 || pauses != 1) {
+				t.Fatalf("removal during preparation took %d preparations and %d pauses, want two and one", prepares, pauses)
+			}
 			serviceGuards(t, root, false, false)
 		})
 	}
 }
 
 func TestServiceDescriptorRefusals(t *testing.T) {
-	for _, name := range []string{"adapter", "entry_elsewhere", "member_elsewhere", "argument", "null", "installation", "damaged", "damaged_precut", "link", "mode", "service_file", "binding_foreign"} {
+	for _, name := range []string{"adapter", "entry_elsewhere", "member_elsewhere", "member_root", "member_id", "member_adapter", "argument", "null", "installation", "damaged", "damaged_precut", "link", "mode", "service_file", "binding_foreign"} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := serviceFixture(t)
 			removeStage(t, r.Root)
@@ -826,6 +883,16 @@ func TestServiceDescriptorRefusals(t *testing.T) {
 				d.Payload.Host = filepath.Join(root+".other", repairEntryName)
 			case "member_elsewhere":
 				d.Payload.Host = fixtureServiceMember(root+".other", serviceActiveRecord(t, root).Generation)
+			case "member_root", "member_id", "member_adapter":
+				d.Payload.Host = fixtureServiceMember(root, serviceActiveRecord(t, root).Generation)
+				switch name {
+				case "member_root":
+					d.Root = root + ".other"
+				case "member_id":
+					d.InstallationID = "lc_bbcdefghijklmnop"
+				case "member_adapter":
+					d.Adapter = "foreground"
+				}
 			case "argument":
 				d.Payload.Args = []string{"unexpected"}
 			case "null":
@@ -885,7 +952,9 @@ func TestServicePartialPreparation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			prepare := c.prepare
+			var prepares, pauses, execs int
 			c.prepare = func(ctx context.Context, root, id string) error {
+				prepares++
 				lock := retryOperation(t, root)
 				defer func() { removeMust(t, lock.Close()) }()
 				err := prepare(ctx, root, id)
@@ -897,11 +966,16 @@ func TestServicePartialPreparation(t *testing.T) {
 				}
 				return err
 			}
-			c.pause = func(context.Context, time.Duration) {}
+			c.pause = func(context.Context, time.Duration) { pauses++ }
 			got, err := c.run(ctx, r.Root, false)
 			want := ServiceBusy
+			wantPrepares, wantPauses := 21, 20
 			if name == "cancel" {
 				want = ServiceCancelled
+				wantPrepares, wantPauses = 1, 0
+			}
+			if prepares != wantPrepares || pauses != wantPauses {
+				t.Fatalf("partial preparation got %d attempts and %d pauses, want %d and %d", prepares, pauses, wantPrepares, wantPauses)
 			}
 			if err != want || got.DescriptorKind != ServiceDescriptorNone || !got.MayHaveChanged {
 				t.Fatalf("partially prepared service got %+v, %v", got, err)
@@ -923,9 +997,12 @@ func TestServicePartialPreparation(t *testing.T) {
 			oldInfo, err := os.Stat(path)
 			removeMust(t, err)
 			c.prepare = prepare
-			c.exec = func(string, []string, []string) error { return unix.ENOEXEC }
+			c.exec = func(string, []string, []string) error { execs++; return unix.ENOEXEC }
 			if got, err := c.run(t.Context(), r.Root, false); err != ServiceExecFailed || got.DescriptorKind != ServiceDescriptorNone {
 				t.Fatal("next start did not accept the partial preparation")
+			}
+			if execs != 1 {
+				t.Fatalf("next start executed %d times, want once", execs)
 			}
 			info, err := os.Stat(path)
 			if err != nil || oldInfo.Sys().(*syscall.Stat_t).Ino != info.Sys().(*syscall.Stat_t).Ino {

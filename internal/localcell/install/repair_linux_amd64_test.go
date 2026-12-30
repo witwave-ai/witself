@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,9 +115,20 @@ func repairStart(t *testing.T, root string) (reached bool, err error) {
 	t.Helper()
 	calls := serviceDefaults()
 	calls.closeRange = func(uint, uint, uint) error { return nil }
-	calls.exec = func(string, []string, []string) error { reached = true; return errors.New("synthetic handoff") }
+	execs := 0
+	calls.exec = func(path string, args, _ []string) error {
+		execs++
+		entry := filepath.Join(root, repairEntryName)
+		if path != entry || !slices.Equal(args, []string{entry}) {
+			t.Fatal("start after repairing the binding must exec the entry with the entry as its only argument")
+		}
+		return errors.New("synthetic handoff")
+	}
 	_, err = calls.run(t.Context(), root, false)
-	return reached, err
+	if err == ServiceExecFailed && execs != 1 || execs > 1 {
+		t.Fatalf("start after repairing the binding executed %d times for %v", execs, err)
+	}
+	return execs == 1, err
 }
 
 func TestRepairStopProgramsFromBinding(t *testing.T) {
@@ -157,6 +171,12 @@ func TestRepairStopProgramsFromBinding(t *testing.T) {
 			var alive func() bool
 			if row.live {
 				alive = repairEntryLive(t, root)
+			} else if row.name == "old_absent_dead" || row.name == "old_damaged_dead" {
+				pid := exitedRemovalPID(t)
+				if _, alive := removeChildIdentity(t, pid); alive {
+					t.Fatal("earlier installation's process fixture did not exit")
+				}
+				removeProcess(t, root, "server", pid, "exited-fixture")
 			}
 			tree := removeSnapshot(t, root)
 			got := Repair(t.Context(), root)
@@ -196,8 +216,39 @@ func TestRepairStopProgramsFromBinding(t *testing.T) {
 	}
 }
 
+// repairPostmasterOnly stamps the synthetic child with its observed Linux start
+// epoch. The PID file alone gives no authority to signal it.
+func repairPostmasterOnly(t *testing.T, root string, pid int) {
+	t.Helper()
+	identity, alive := removeChildIdentity(t, pid)
+	if !alive {
+		t.Fatal("postmaster-only child did not start")
+	}
+	start, err := strconv.ParseUint(identity[strings.LastIndexByte(identity, ':')+1:], 10, 64)
+	removeMust(t, err)
+	var boot, frequency uint64
+	for line := range strings.SplitSeq(string(fixtureBytes(t, "/proc/stat")), "\n") {
+		if value, ok := strings.CutPrefix(line, "btime "); ok {
+			boot, err = strconv.ParseUint(value, 10, 64)
+			removeMust(t, err)
+			break
+		}
+	}
+	auxv := fixtureBytes(t, "/proc/self/auxv")
+	for offset := 0; offset+16 <= len(auxv); offset += 16 {
+		if binary.NativeEndian.Uint64(auxv[offset:]) == 17 { // AT_CLKTCK
+			frequency = binary.NativeEndian.Uint64(auxv[offset+8:])
+			break
+		}
+	}
+	if boot == 0 || frequency == 0 {
+		t.Fatal("could not observe the postmaster-only child's start epoch")
+	}
+	removeWrite(t, root, "pg/postmaster.pid", fmt.Appendf(nil, "%d\n%s\n%d\n", pid, filepath.Join(root, "pg"), boot+start/frequency))
+}
+
 func TestRepairAsksForStopProgramsOnlyOnEvidence(t *testing.T) {
-	for _, name := range []string{"dead", "foreign_pid", "postmaster_only"} {
+	for _, name := range []string{"dead", "foreign_pid", "postmaster_only", "postmaster_real"} {
 		t.Run(name, func(t *testing.T) {
 			root := repairFixture(t)
 			repairFault(t, root, "running", true)
@@ -205,18 +256,24 @@ func TestRepairAsksForStopProgramsOnlyOnEvidence(t *testing.T) {
 			if name != "dead" {
 				pid = removeChild(t)
 			}
-			if name == "postmaster_only" {
-				removeWrite(t, root, "pg/postmaster.pid", fmt.Appendf(nil, "%d\n%s\n%d\n", pid, filepath.Join(root, "pg"), time.Now().Unix()))
+			if name == "postmaster_only" || name == "postmaster_real" {
+				repairPostmasterOnly(t, root, pid)
 			} else {
 				removeProcess(t, root, "server", pid, "mismatched-start")
 			}
 			cell, err := localcell.New(localcell.Config{Root: root})
 			removeMust(t, err)
 			calls := 0
+			var binaries localcell.Binaries
+			var lookupErr error
 			result := cell.RepairFault(t.Context(), localcell.FaultRepairOptions{
 				InstallationID: removeID,
-				Binaries: func(context.Context, localcell.ServiceDescriptor) (localcell.Binaries, error) {
+				Binaries: func(ctx context.Context, d localcell.ServiceDescriptor) (localcell.Binaries, error) {
 					calls++
+					if name == "postmaster_real" {
+						binaries, lookupErr = repairBinaries(ctx, root, removeID, d)
+						return binaries, lookupErr
+					}
 					return localcell.Binaries{}, errors.New("fixture cannot supply stop programs")
 				},
 			})
@@ -229,6 +286,21 @@ func TestRepairAsksForStopProgramsOnlyOnEvidence(t *testing.T) {
 				expected = localcell.FaultNotStopped
 			case "postmaster_only":
 				expected, wantCalls = localcell.FaultBinariesUnavailable, 1
+			case "postmaster_real":
+				expected, wantCalls = localcell.FaultNotStopped, 1
+				base := filepath.Join(root, "payload", serviceActiveRecord(t, root).Generation)
+				want := localcell.Binaries{
+					PostgresDir: filepath.Join(base, "postgresql", "postgresql", "bin"),
+					Server:      filepath.Join(base, "server", "server", "witself-server"),
+					Worker:      filepath.Join(base, "worker", "worker", "witself-worker"),
+				}
+				if lookupErr != nil || binaries != want {
+					t.Fatal("real repair lookup did not supply the activated generation's stop programs")
+				}
+				wantResult := localcell.FaultRepair{Reason: expected, DesiredState: "running", Marked: true, MayHaveChanged: true, StepsTaken: true}
+				if result != wantResult {
+					t.Fatalf("postmaster-only repair returned %+v, want %+v", result, wantResult)
+				}
 			}
 			if result.Reason != expected || calls != wantCalls {
 				t.Fatalf("repair got %s with %d lookups", result.Reason, calls)

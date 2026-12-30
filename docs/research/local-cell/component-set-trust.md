@@ -794,6 +794,9 @@ does not resolve PATH. The harness's `payload activate --launch-check` calls
 `VerifyPayloadIdentity` to reopen the host and reject a changed identity,
 observed content change or symlink substitution. `Activate` reopens and checks
 the host, closes its handle, and returns a pathname. It does not execute the host.
+The service record of an installed cell does not hold this payload: it names
+the installation's entry and a placeholder generation, and `binding.json` names
+the activated one.
 
 Replacement and symlink refusal at check time are the proven properties.
 Execution-time atomicity is deferred to the LC-S7D supervisor. A check followed
