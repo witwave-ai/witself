@@ -246,6 +246,9 @@ func TestHostHandoverStop(t *testing.T) {
 			t.Run(name, func(t *testing.T) { requireExecutionProbe(t, "vector_"+name) })
 		}
 	})
+	t.Run("stop_defaults", func(t *testing.T) {
+		requireExecutionProbe(t, "stop_defaults")
+	})
 	t.Run("mask_and_files", func(t *testing.T) {
 		requireExecutionProbe(t, "mask_and_files")
 	})
@@ -427,6 +430,8 @@ func hostExecutionProbe(mode, executable string) int {
 		}
 	case "mask_and_files":
 		return probeHandoverMask(ctx, executable)
+	case "stop_defaults":
+		return probeStopDefaults(ctx, executable, cancel)
 	case "fallback_enosys", "fallback_einval", "fallback_eperm":
 		return probeDescriptorFallback(mode)
 	}
@@ -488,6 +493,42 @@ func probeHandoverMask(ctx context.Context, executable string) int {
 	if !ready || err != trust.ReasonHandoverFailed ||
 		unix.PthreadSigmask(unix.SIG_SETMASK, nil, &restored) != nil || restored != initial {
 		return 94
+	}
+	return 0
+}
+
+// caughtStops counts the three stops that a handler of this process catches.
+func caughtStops() (int, bool) {
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.Lines(string(status)) {
+		if mask, ok := strings.CutPrefix(line, "SigCgt:"); ok {
+			caught, err := strconv.ParseUint(strings.TrimSpace(mask), 16, 64)
+			count := 0
+			for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+				count += int(caught >> (sig - 1) & 1)
+			}
+			return count, err == nil
+		}
+	}
+	return 0, false
+}
+
+func probeStopDefaults(ctx context.Context, executable string, cancel context.CancelFunc) int {
+	stops, end := notifyStops(cancel)
+	end()
+	if before, ok := caughtStops(); !ok || before != 3 {
+		return 99
+	}
+	after, ok := -1, false
+	err := handOver(ctx, stops, executable, func(string, []string, []string) error {
+		after, ok = caughtStops()
+		return unix.ENOEXEC
+	})
+	if !ok || after != 0 || err != trust.ReasonHandoverFailed {
+		return 100
 	}
 	return 0
 }

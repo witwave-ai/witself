@@ -819,6 +819,9 @@ over once. The activated row has to name that generation as its predecessor at
 the same revision, its row has to be superseded or retired, and its own receipt
 has to record no arguments and to match the program's path, size and SHA-256.
 The handover uses the receipt's path and keeps the original argument vector.
+If the activated host file does not match, or the system refuses to load it,
+the earlier program refuses with `handover_failed`. A program that was handed
+a start and is still not the activated one refuses with `handover_repeated`.
 The new program takes the lifetime lock itself and makes its own full check.
 The binding must name the activated generation. All other programs at this
 decision refuse with `payload_identity_changed`.
