@@ -72,6 +72,8 @@ type systemdUserAdapter struct {
 	inspectFile                                       func(string) (os.FileInfo, error)
 	removeFile                                        func(string) error
 	writeUnit                                         func(*os.File, []byte) error
+	syncDir                                           func(string) error
+	enablementRepair                                  *bool // Only set on the per-call copy used by RepairEnablement.
 	unavailable                                       bool
 }
 
@@ -96,6 +98,13 @@ func (a *systemdUserAdapter) lstat(path string) (os.FileInfo, error) {
 		return a.inspectFile(path)
 	}
 	return os.Lstat(path)
+}
+
+func (a *systemdUserAdapter) sync(path string) error {
+	if a.syncDir != nil {
+		return a.syncDir(path)
+	}
+	return syncDirectory(path)
 }
 
 func (a *systemdUserAdapter) capability(ctx context.Context) error {
@@ -560,6 +569,9 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 	if err != nil {
 		return err
 	}
+	if a.enablementRepair != nil {
+		return a.repairEnablement(ctx, d, want)
+	}
 	if err := a.inspectDirectories(true); err != nil {
 		return err
 	}
@@ -613,7 +625,7 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 			return a.commandError(reason, "unit_file:link", errors.Unwrap(err), d.Root) // The cause alone: a link's error holds both paths.
 		}
 		_ = os.Remove(pending)
-		if err := syncDirectory(a.unitDir); err != nil {
+		if err := a.sync(a.unitDir); err != nil {
 			a.removeCreatedUnit(d, identity)
 			return a.commandError(ErrServiceRegistrationFailed, "unit_dir:sync_created", err, d.Root)
 		}
@@ -637,8 +649,71 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 	if _, err := a.command(ctx, a.systemctl, "--user", "enable", "--now", serviceUnitLabel(d)); err != nil {
 		return a.commandError(ErrServiceRegistrationFailed, "enable_now", err, d.Root)
 	}
+	if err := a.syncEnabled(d); err != nil {
+		return err
+	}
 	if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
 		return serviceAdapterReadFailure(ctx, err, serviceRegistrationError("post_enable", err))
+	}
+	return nil
+}
+
+func (a *systemdUserAdapter) syncEnabled(d ServiceDescriptor) error {
+	if err := a.inspectEnablement(d); err != nil {
+		return err
+	}
+	_, link := a.SystemdUnitPaths(d)
+	if err := a.sync(filepath.Dir(link)); err != nil {
+		return a.commandError(ErrServiceRegistrationFailed, "enablement_dir:sync_enabled", err, d.Root)
+	}
+	if err := a.sync(a.unitDir); err != nil {
+		return a.commandError(ErrServiceRegistrationFailed, "unit_dir:sync_enabled", err, d.Root)
+	}
+	return nil
+}
+
+// RepairEnablement persists automatic start for an already healthy host.
+// The operation lock serializes both the ownership check and the link write
+// with Remove. The host keeps its lifetime lock throughout.
+func (a *systemdUserAdapter) RepairEnablement(ctx context.Context, d ServiceDescriptor) (bool, error) {
+	repair := *a
+	var changed bool
+	repair.enablementRepair = &changed
+	err := repair.Apply(ctx, ServicePlan{Spec: d, RequiredPrivilege: "user"})
+	return changed, err
+}
+
+func (a *systemdUserAdapter) repairEnablement(ctx context.Context, d ServiceDescriptor, want []byte) error {
+	if d.DesiredState != "running" || d.Faulted {
+		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:descriptor", "not_running")
+	}
+	if exists, err := a.ownedUnit(ctx, d, want); err != nil {
+		return err
+	} else if !exists {
+		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:unit_file", "missing")
+	}
+	_, link := a.SystemdUnitPaths(d)
+	_, err := a.lstat(link)
+	if err == nil {
+		// A prior enable may have been interrupted before the directory syncs.
+		return a.syncEnabled(d)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return a.commandError(ErrServiceOwnershipConflict, "enablement_link:stat", err, d.Root)
+	}
+	*a.enablementRepair = true
+	// systemctl enable normally reloads the manager even without --now.
+	if _, err := a.command(ctx, a.systemctl, "--user", "--no-reload", "enable", serviceUnitLabel(d)); err != nil {
+		return a.commandError(ErrServiceRegistrationFailed, "enablement_repair:enable", err, d.Root)
+	}
+	if err := a.syncEnabled(d); err != nil {
+		return err
+	}
+	if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
+		return serviceAdapterReadFailure(ctx, err, serviceRegistrationError("post_enablement_repair", err))
+	}
+	if _, err := a.lstat(link); err != nil {
+		return a.commandError(ErrServiceRegistrationFailed, "post_enablement_repair:link", err, d.Root)
 	}
 	return nil
 }
@@ -665,7 +740,7 @@ func (a *systemdUserAdapter) removeCreatedUnit(d ServiceDescriptor, identity os.
 			continue
 		}
 		if os.Remove(path) == nil {
-			_ = syncDirectory(a.unitDir)
+			_ = a.sync(a.unitDir)
 		}
 	}
 }
@@ -749,6 +824,15 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 	} else if !exists {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "remove:unit_file", "missing")
 	}
+	_, link := a.SystemdUnitPaths(d)
+	enablementDir := filepath.Dir(link)
+	if _, err := a.lstat(enablementDir); err == nil {
+		if err := a.sync(enablementDir); err != nil {
+			return a.commandError(ErrServiceRemovalFailed, "enablement_dir:sync_disabled", err, d.Root)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return a.commandError(ErrServiceRemovalFailed, "enablement_dir:stat_disabled", err, d.Root)
+	}
 	removeFile := a.removeFile
 	if removeFile == nil {
 		removeFile = os.Remove
@@ -756,7 +840,7 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 	if err := removeFile(a.unitPath(d)); err != nil {
 		return a.commandError(ErrServiceRemovalFailed, "unit_file:remove", err, d.Root)
 	}
-	if err := syncDirectory(a.unitDir); err != nil {
+	if err := a.sync(a.unitDir); err != nil {
 		return a.commandError(ErrServiceRemovalFailed, "unit_dir:sync_removed", err, d.Root)
 	}
 	if _, err := a.command(ctx, a.systemctl, "--user", "daemon-reload"); err != nil {

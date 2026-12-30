@@ -1220,7 +1220,7 @@ func TestManagedService(t *testing.T) {
 	config, err := os.UserConfigDir()
 	removeMust(t, err)
 	req, set := fixture(t, pg)
-	for _, name := range []string{"exec-start", "lifecycle", "immediate-exit", "lost-binding", "stale-entry", "lost-entry-cut", "lost-entry-new"} {
+	for _, name := range []string{"exec-start", "lifecycle", "immediate-exit", "lost-binding", "lost-enablement", "stale-entry", "lost-entry-cut", "lost-entry-new"} {
 		t.Run(name, func(t *testing.T) {
 			s, account, got := managedInstallation(t, req, cli, rows, config)
 			switch name {
@@ -1243,6 +1243,8 @@ func TestManagedService(t *testing.T) {
 				repairEntryGone(t, s.root, repairBinding)
 				s.expectUnitRefusal("service_mismatch")
 				s.recoverRegistration()
+			case "lost-enablement":
+				s.checkNativeEnablementRepair()
 			case "stale-entry":
 				s.checkNativeStaleEntry(req, set)
 			case "lost-entry-cut", "lost-entry-new":
@@ -1268,6 +1270,37 @@ func TestManagedService(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (s *managedService) checkNativeEnablementRepair() {
+	t := s.t
+	t.Helper()
+	started := s.local(0, "register")
+	pid, unit, _ := s.registered(false)
+	removeMust(t, os.Remove(s.link))
+	managedAbsent(t, s.link)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	defer cancel()
+	repeat := func(wantChange bool) {
+		t.Helper()
+		// The Go result reports MayHaveChanged on a successful repeat.
+		s.childProofFailed = true
+		got, err := Register(ctx, s.root)
+		s.recordChildren(ctx)
+		if err != nil || !got.AlreadyHealthy || got.MayHaveChanged != wantChange || got.Endpoint != started.Endpoint {
+			t.Fatalf("register with wantChange=%t returned %+v, %v", wantChange, got, err)
+		}
+		current, currentUnit, _ := s.registered(true)
+		if current != pid || !os.SameFile(unit, currentUnit) || unit.ModTime() != currentUnit.ModTime() {
+			t.Fatal("enablement repair changed the host or unit file")
+		}
+	}
+	repeat(true)
+	repaired := s.registrationFiles()
+	repeat(false)
+	managedUnchanged(t, repaired, "repeat after enablement repair")
+	s.remove()
 }
 
 func (s *managedService) recoverRegistration() {
