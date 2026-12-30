@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
@@ -90,14 +89,13 @@ func (p updatePreparation) updateTxnOwner() updateTxnOwner {
 }
 
 func (c *Cell) matchesUpdatePreparation(ctx context.Context, dir string, subject updateTxnSubject) bool {
-	raw, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "preparation.json"))
-	uid, uidErr := serviceOwner()
-	if err != nil || uidErr != nil {
+	uid, err := serviceOwner()
+	if err != nil {
 		return false
 	}
 	store := updateStore{scope: updateStoreScope{subject.key.installation, c.cfg.Root, uid}}
-	prep, err := store.decodeUpdatePreparation(raw)
-	prepared := updateTxnSubject{intent: subject.intent,
+	prep, plan, err := store.readUpdatePreparationSet(ctx, dir)
+	prepared := updateTxnSubject{intent: plan.IntentID,
 		key: updateTxnKey{prep.Initial.Scope.InstallationID, prep.OperationID, prep.Initial.Counter}, owner: prep.updateTxnOwner()}
 	return err == nil && updateTxnSameSubject(prepared, subject)
 }

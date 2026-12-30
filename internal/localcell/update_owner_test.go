@@ -4,6 +4,7 @@ package localcell
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -204,5 +205,64 @@ func TestUpdateStableOwnerUsesLiveLinuxEncodings(t *testing.T) {
 	witness, ok := update.PreparationWitnessFromLinuxLease(boot, start, pid)
 	if !ok || !witness.Valid() || witness.PID != pid {
 		t.Fatal("live lease did not produce a valid update witness")
+	}
+}
+
+func TestUpdatePreparationSubjectRequiresCommittedPlan(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
+	dir := s.cell.path("journal", "updates", p.OperationID)
+	subject := updateTxnSubject{intent: p.plan.IntentID,
+		key: updateTxnKey{s.scope.InstallationID, p.OperationID, p.Initial.Counter}, owner: p.updateTxnOwner()}
+	// Opened operations can already have durable progress beside the records.
+	updateHoldCheck(t, os.WriteFile(s.cell.path("journal", "updates", p.OperationID, "event-1.json"), nil, 0o600))
+	if !s.cell.matchesUpdatePreparation(t.Context(), dir, subject) {
+		t.Fatal("opened operation did not match its prepared subject")
+	}
+	t.Run("foreign_directory", func(t *testing.T) {
+		foreign := filepath.Join(testPrivateRoot(t), p.OperationID)
+		updateHoldCheck(t, os.Mkdir(foreign, 0o700))
+		for _, name := range updatePreparationNames {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(filepath.Join(foreign, name), raw, 0o600))
+		}
+		if s.cell.matchesUpdatePreparation(t.Context(), foreign, subject) {
+			t.Fatal("owner reader accepted the records outside their installation")
+		}
+	})
+	t.Run("intent", func(t *testing.T) {
+		changed := subject
+		changed.intent = "different-intent"
+		if s.cell.matchesUpdatePreparation(t.Context(), dir, changed) {
+			t.Fatal("owner reader accepted an intent supplied by its caller")
+		}
+	})
+	t.Run("plan_commitment", func(t *testing.T) {
+		name := s.cell.path("journal", "updates", p.OperationID, updatePlanName)
+		old, err := os.ReadFile(name)
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(name, old, 0o600)) })
+		changed := p.plan
+		changed.ReservedBytes++
+		raw, err := changed.updatePlanBytes(p.journal)
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, os.WriteFile(name, raw, 0o600))
+		if s.cell.matchesUpdatePreparation(t.Context(), dir, subject) {
+			t.Fatal("owner reader accepted a plan with a different commitment")
+		}
+	})
+	for _, name := range updatePreparationNames {
+		t.Run(name, func(t *testing.T) {
+			path := s.cell.path("journal", "updates", p.OperationID, name)
+			raw, err := os.ReadFile(path)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(path, raw, 0o600)) })
+			updateHoldCheck(t, os.Remove(path))
+			if s.cell.matchesUpdatePreparation(t.Context(), dir, subject) {
+				t.Fatal("owner reader accepted an incomplete preparation")
+			}
+		})
 	}
 }

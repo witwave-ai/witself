@@ -111,7 +111,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_progress.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
+			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go":
 			return true
 		default:
@@ -579,7 +579,7 @@ func (s updateStore) proveUpdateExitWith() updateExitResult { return updateExitR
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -619,7 +619,7 @@ func TestUpdateFoundationGuardReserveProof(t *testing.T) {
 
 var updateProgressWriteEffects = []string{
 	"appendUpdateProgress", "ensureUpdateStoreRecord", "settleUpdateStoreRecord", "writeUpdateStoreRecord", "writeUpdateDerived",
-	"reapUpdatePreparations", "publishUpdateMaintenance", "advanceUpdateTerminal", "removePrivateFile",
+	"reapUpdatePreparations", "publishUpdatePreparation", "publishUpdatePrivateRecord", "publishUpdateMaintenance", "advanceUpdateTerminal", "removePrivateFile",
 	"settleUpdateLog", "settleUpdateProgress", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
 	"writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
@@ -632,7 +632,7 @@ var updateProgressWriteEffects = []string{
 func updateProgressObservationReferences(t *testing.T, sources map[string]string) (map[string]bool, []string) {
 	t.Helper()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_terminal.go", "update_owner.go"} {
+	for _, name := range []string{"update_progress.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_terminal.go", "update_owner.go", "update_plan.go"} {
 		file, err := admissionReadOnlyParse(name, sources[name])
 		if err != nil {
 			t.Fatalf("cannot parse observation source %s: %v", name, err)
@@ -688,7 +688,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 	for _, ending := range []string{"\n", "\r\n"} {
 		ended := referencesEnding(sources, ending)
 		references, effects := updateProgressObservationReferences(t, ended)
-		for _, required := range []string{"checkUpdateDerived", "matchesUpdatePreparation", "readUpdateStoreBytes", "updateTxnScanPrefix"} {
+		for _, required := range []string{"checkUpdateDerived", "matchesUpdatePreparation", "readUpdatePreparationSet", "readUpdateStoreBytes", "decodeUpdatePlan", "updateTxnScanPrefix"} {
 			if !references[required] {
 				t.Fatalf("progress observer does not reach %s", required)
 			}
@@ -699,6 +699,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 	}
 	for _, row := range []struct{ name, reference, helper, effect string }{
 		{"append_value", "updateStore.appendUpdateProgress", "", "appendUpdateProgress"},
+		{"preparation_writer", "(*updateStore).publishUpdatePreparation", "", "publishUpdatePreparation"},
 		{"store_helper", "progressEffectProbe", "\nfunc progressEffectProbe() { _ = updateStore.ensureUpdateStoreRecord }\n", "ensureUpdateStoreRecord"},
 		{"reap_value", "updateStore.reapUpdatePreparations", "", "reapUpdatePreparations"},
 		{"reap_sync_value", "syncUpdateReap", "", "syncUpdateReap"},

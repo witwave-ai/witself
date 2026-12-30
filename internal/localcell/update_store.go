@@ -26,7 +26,19 @@ const (
 	errUpdateCounterFull     fixedCause = "update_counter_exhausted"
 	errUpdateStoreRecord     fixedCause = "update_store_record"
 	updateStoreMaxBytes                 = 1 << 20
+	updateOldJournalName                = "journal-before.json"
+	updatePlanName                      = "plan.json"
+	updatePreparationName               = "preparation.json"
 )
+
+var updatePreparationNames = [...]string{updateOldJournalName, updatePlanName, updatePreparationName}
+
+func updateStoreRecordLimit(name string) int {
+	if name == updateOldJournalName {
+		return updatePlanJournalMaxBytes
+	}
+	return updateStoreMaxBytes
+}
 
 type updateStoreScope struct{ InstallationID, Root, UID string }
 type updateCounter struct {
@@ -133,15 +145,19 @@ func readUpdateStoreBytes(ctx context.Context, path string) ([]byte, error) {
 }
 
 func readUpdateStoreFile(ctx context.Context, path string) ([]byte, os.FileInfo, error) {
+	return readUpdateStoreFileLimited(ctx, path, updateStoreRecordLimit(filepath.Base(path)))
+}
+
+func readUpdateStoreFileLimited(ctx context.Context, path string, limit int) ([]byte, os.FileInfo, error) {
 	file, err := openRegularBy(ctx, openPrivateReader, privateUpdateLockFile, path, errUpdateStoreRecord, errUpdateStoreRecord, errUpdateStoreRecord)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, updateStoreMaxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
 	info, statErr := file.Stat()
 	named, nameErr := updateLockNamedFile(path)
-	if err != nil || len(data) > updateStoreMaxBytes || statErr != nil || nameErr != nil || !sameUpdateLogFile(info, named) {
+	if err != nil || len(data) > limit || statErr != nil || nameErr != nil || !sameUpdateLogFile(info, named) {
 		return nil, nil, errUpdateStoreRecord
 	}
 	return data, named, nil
@@ -290,6 +306,12 @@ type updatePreparation struct {
 	Barrier                              updateBarrierRecord
 }
 
+type updatePreparationInput struct {
+	updatePreparation
+	plan    updatePlan
+	journal []byte
+}
+
 func (p updatePreparation) updateReferenceImage(observed updateRetainedReference) (successor, valid bool) {
 	next := p.Initial
 	next.Data = p.Data
@@ -299,7 +321,8 @@ func (s updateStore) updatePreparationBytes(p updatePreparation) ([]byte, error)
 	if p.Initial.Scope != s.scope || p.Initial.Counter < 2 || p.Fence.Generation != p.Initial.Counter ||
 		p.Fence.OperationID != p.OperationID || !p.Fence.valid() || p.Fence.Since.Location() != time.UTC ||
 		!p.Witness.Valid() || p.StopEpoch == 0 || p.Data == p.Initial.Data ||
-		!updateTxnIDs(p.Initial.Lineage, p.Initial.Data, p.SourceInventory, p.Generation, p.Entry, p.Data, p.BindingPlan) ||
+		!updateTxnIDs(p.Initial.Lineage, p.Initial.Data, p.SourceInventory, p.Generation, p.Entry, p.Data) ||
+		!update.ValidDigest(p.BindingPlan) ||
 		!validUpdateSetIdentity(p.Target, false) || !p.Barrier.validUpdateBarrier() ||
 		p.Barrier.InstallationID != s.scope.InstallationID || p.Barrier.SourceDigest != p.SourceInventory ||
 		p.Witness.BootID != "linux-"+strings.TrimPrefix(p.Barrier.BootID, "linux:") ||
@@ -321,45 +344,98 @@ func (s updateStore) decodeUpdatePreparation(data []byte) (updatePreparation, er
 	return p, nil
 }
 
-// A private prefix is a possible cut, never proof of durable preparation.
-func (s updateStore) observeUpdatePreparation(ctx context.Context, dir string, expected []byte) (updateTxnPresence, updatePreparation, error) {
-	if err := privateDir(dir, false); err != nil {
-		return updateTxnUnknown, updatePreparation{}, err
+func (s updateStore) readUpdatePreparationSet(ctx context.Context, dir string) (updatePreparation, updatePlan, error) {
+	directory, err := updateLockDirectory(dir)
+	if err != nil {
+		return updatePreparation{}, updatePlan{}, errUpdateStoreRecord
 	}
-	final, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "preparation.json"))
-	if err == nil && bytes.Equal(final, expected) {
-		preparation, err := s.decodeUpdatePreparation(final)
+	var raw [3][]byte
+	for i, name := range updatePreparationNames {
+		raw[i], err = readUpdateStoreBytes(ctx, filepath.Join(dir, name))
 		if err != nil {
-			return updateTxnUnknown, updatePreparation{}, err
+			return updatePreparation{}, updatePlan{}, errUpdateStoreRecord
 		}
-		return updateTxnPresent, preparation, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
+	prep, err := s.decodeUpdatePreparation(raw[2])
+	plan, planErr := decodeUpdatePlan(raw[1], raw[0])
+	if err != nil || planErr != nil || dir != filepath.Join(s.scope.Root, "journal", "updates", prep.OperationID) ||
+		prep.BindingPlan != update.Digest(raw[1]) || !plan.matchesUpdatePreparation(prep) ||
+		!sameUpdateReapDir(dir, directory) {
+		return updatePreparation{}, updatePlan{}, errUpdateStoreRecord
+	}
+	return prep, plan, nil
+}
+
+// An existing folder can be an interrupted prefix. An independent holder
+// settles and rereads a complete set before treating it as present.
+func (s updateStore) observeUpdatePreparation(ctx context.Context, dir string, expected [3][]byte) (updateTxnPresence, updatePreparation, error) {
+	parent := s.cell.path("journal", "updates")
+	if filepath.Dir(dir) != parent || privateDir(parent, false) != nil || !s.checkUpdateStore(ctx) {
 		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
 	}
-	names, err := os.ReadDir(dir)
-	switch {
-	case err == nil && len(names) == 0:
+	info, err := updateLockDirectory(dir)
+	if errors.Is(err, os.ErrNotExist) {
 		return updateTxnAbsent, updatePreparation{}, nil
-	case err == nil && len(names) == 1 && privateTempName(names[0].Name()):
-		pending, err := readUpdateStoreBytes(ctx, filepath.Join(dir, names[0].Name()))
-		if err == nil && bytes.HasPrefix(expected, pending) {
-			return updateTxnUnknown, updatePreparation{}, nil
+	}
+	if err != nil {
+		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) > len(expected) {
+		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+	}
+	// ReadDir orders the final names in publication order, after any temp.
+	var pending string
+	if len(entries) != 0 && updateCounterPendingName(entries[0].Name()) {
+		pending, entries = entries[0].Name(), entries[1:]
+	}
+	for i, entry := range entries {
+		name := updatePreparationNames[i]
+		if entry.Name() != name {
+			return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+		}
+		raw, err := readUpdateStoreBytes(ctx, filepath.Join(dir, name))
+		if err != nil || !bytes.Equal(raw, expected[i]) {
+			return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
 		}
 	}
-	return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+	if pending != "" {
+		i := len(entries)
+		raw, _, err := readUpdateStoreFileLimited(ctx, filepath.Join(dir, pending), updateStoreRecordLimit(updatePreparationNames[i]))
+		if err != nil || !bytes.HasPrefix(expected[i], raw) {
+			return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+		}
+	}
+	if len(entries) != len(expected) {
+		return updateTxnUnknown, updatePreparation{}, nil
+	}
+	if !sameUpdateReapDir(dir, info) || !s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(dir) != nil {
+		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+	}
+	prep, _, err := s.readUpdatePreparationSet(ctx, dir)
+	encoded, encodeErr := s.updatePreparationBytes(prep)
+	if err != nil || encodeErr != nil || !bytes.Equal(encoded, expected[2]) ||
+		!sameUpdateReapDir(dir, info) || !s.checkUpdateStore(ctx) {
+		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+	}
+	return updateTxnPresent, prep, nil
 }
-func (s *updateStore) publishUpdatePreparation(ctx context.Context, p updatePreparation) error {
+
+var afterUpdatePreparationEffect func(string, string) error
+
+func (s *updateStore) publishUpdatePreparation(ctx context.Context, input updatePreparationInput) (err error) {
+	p := input.updatePreparation
 	if s.issued != p.Initial.Counter || s.operation != p.OperationID {
 		return errUpdateStoreRecord
 	}
-	data, err := s.updatePreparationBytes(p)
+	data, err := s.updatePreparationRecords(p, input.plan, input.journal)
 	if err != nil {
 		return err
 	}
 	parent := s.cell.path("journal", "updates")
 	dir := filepath.Join(parent, p.OperationID)
-	if !s.checkUpdateStore(ctx) || s.owner != p.Owner.Evidence() || privateDir(parent, false) != nil {
+	parentInfo, err := updateLockDirectory(parent)
+	if err != nil || !s.checkUpdateStore(ctx) || s.owner != p.Owner.Evidence() {
 		return errUpdateStoreScope
 	}
 	wantCounter, _ := json.Marshal(updateCounter{s.scope, p.Initial.Counter})
@@ -367,15 +443,52 @@ func (s *updateStore) publishUpdatePreparation(ctx context.Context, p updatePrep
 	if err != nil || !bytes.Equal(counter, wantCounter) {
 		return errUpdateStoreRecord
 	}
-	if !s.checkUpdateStore(ctx) || os.Mkdir(dir, 0o700) != nil || !s.checkUpdateStore(ctx) || syncDirectory(parent) != nil {
+	if !sameUpdateReapDir(parent, parentInfo) || !s.checkUpdateStore(ctx) || os.Mkdir(dir, 0o700) != nil {
 		return errUpdateStoreRecord
 	}
-	return s.writeUpdateStoreRecord(ctx, filepath.Join(dir, "preparation.json"), nil, data)
+	defer func() { s.hold.failUpdatePublication(err) }()
+	hook := func(record, effect string) bool {
+		return afterUpdatePreparationEffect == nil || afterUpdatePreparationEffect(record, effect) == nil
+	}
+	if !hook("", "mkdir") {
+		return errUpdateStoreRecord
+	}
+	info, err := updateLockDirectory(dir)
+	if err != nil {
+		return errUpdateStoreRecord
+	}
+	check := func() bool {
+		return sameUpdateReapDir(parent, parentInfo) && sameUpdateReapDir(dir, info) && s.checkUpdateStore(ctx)
+	}
+	if !check() || syncUpdateJournalDirectory(parent) != nil || !hook("", "parent-sync") {
+		return errUpdateStoreRecord
+	}
+	for i, name := range updatePreparationNames {
+		publishUpdatePrivateRecord(dir, name, data[i], func() error { return syncUpdateJournalDirectory(dir) },
+			func(site string, effect func() error) {
+				if err == nil && (!check() || effect() != nil || !hook(name, site)) {
+					err = errUpdateStoreRecord
+				}
+			})
+		if err != nil {
+			return err
+		}
+	}
+	stored, _, err := s.readUpdatePreparationSet(ctx, dir)
+	encoded, encodeErr := s.updatePreparationBytes(stored)
+	if err != nil || encodeErr != nil || !bytes.Equal(encoded, data[2]) || !check() {
+		return errUpdateStoreRecord
+	}
+	return nil
 }
 
 // Publish the private canonical record through the store's temporary protocol.
 // A cut leaves the temporary for the next holder to observe.
 func publishUpdateReserveRecord(dir string, data []byte, syncDir func() error, effect func(string, func() error)) {
+	publishUpdatePrivateRecord(dir, updateReserveRecordName, data, syncDir, effect)
+}
+
+func publishUpdatePrivateRecord(dir, name string, data []byte, syncDir func() error, effect func(string, func() error)) {
 	var f *os.File
 	effect("record-create", func() (err error) { f, err = createPrivateTemp(dir); return err })
 	if f == nil {
@@ -385,7 +498,7 @@ func publishUpdateReserveRecord(dir string, data []byte, syncDir func() error, e
 	effect("record-write", func() error { _, err := f.Write(data); return err })
 	effect("record-sync", func() error { return errors.Join(syncFile(f), f.Close()) })
 	effect("record-rename", func() error {
-		return unix.Renameat2(unix.AT_FDCWD, f.Name(), unix.AT_FDCWD, filepath.Join(dir, updateReserveRecordName), unix.RENAME_NOREPLACE)
+		return unix.Renameat2(unix.AT_FDCWD, f.Name(), unix.AT_FDCWD, filepath.Join(dir, name), unix.RENAME_NOREPLACE)
 	})
 	effect("directory-sync", syncDir)
 }

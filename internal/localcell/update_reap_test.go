@@ -41,7 +41,7 @@ func updateReapPublishedFixture(t *testing.T, s *updateStore) (updatePreparation
 	dir := s.cell.path("journal", "updates", p.OperationID)
 	raw, err := os.ReadFile(filepath.Join(dir, "preparation.json"))
 	updateHoldCheck(t, err)
-	return p, dir, raw
+	return p.updatePreparation, dir, raw
 }
 
 func updateReapResume(t *testing.T, s updateStore) updateStore {
@@ -51,58 +51,54 @@ func updateReapResume(t *testing.T, s updateStore) updateStore {
 }
 
 func TestUpdateReapWriterCuts(t *testing.T) {
-	for cut, step := range []string{
-		"counter_spent", "mkdir", "updates_sync", "temp_create", "partial_write",
-		"full_write", "temp_sync", "temp_close", "preparation_rename", "operation_sync",
-	} {
-		t.Run(step, func(t *testing.T) {
-			s := newUpdateStoreFixture(t)
-			p := updateStorePreparationFixture(t, &s)
-			raw, err := s.updatePreparationBytes(p)
-			updateHoldCheck(t, err)
-			dir := s.cell.path("journal", "updates", p.OperationID)
-			// Recreate the observable images of process death. The actual writer
-			// removes its pending file on an ordinary error return.
-			if cut >= 1 {
-				updateHoldCheck(t, os.Mkdir(dir, 0o700))
-			}
-			if cut >= 2 {
-				updateHoldCheck(t, syncDirectory(filepath.Dir(dir)))
-			}
-			if cut >= 3 {
-				pending, err := createPrivateTemp(dir)
+	for index, name := range updatePreparationNames {
+		for cut, step := range []string{"no_record", "temp_create", "partial_write", "full_write", "temp_sync", "temp_close", "rename", "directory_sync"} {
+			t.Run(name+"/"+step, func(t *testing.T) {
+				s := newUpdateStoreFixture(t)
+				p := updateStorePreparationFixture(t, &s)
+				records, err := s.updatePreparationRecords(p.updatePreparation, p.plan, p.journal)
 				updateHoldCheck(t, err)
-				if cut >= 4 {
-					if cut == 4 {
-						raw = raw[:len(raw)/2]
-					}
-					_, err = pending.Write(raw)
+				dir := s.cell.path("journal", "updates", p.OperationID)
+				updateHoldCheck(t, os.Mkdir(dir, 0o700))
+				for i, raw := range records[:index] {
+					updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePreparationNames[i]), raw, 0o600))
+				}
+				// Death leaves the same file bytes as these successive cut images.
+				if cut >= 1 {
+					pending, err := createPrivateTemp(dir)
 					updateHoldCheck(t, err)
+					if cut >= 2 {
+						raw := records[index]
+						if cut == 2 {
+							raw = raw[:len(raw)/2]
+						}
+						_, err := pending.Write(raw)
+						updateHoldCheck(t, err)
+					}
+					if cut >= 4 {
+						updateHoldCheck(t, pending.Sync())
+					}
+					updateHoldCheck(t, pending.Close())
+					if cut >= 6 {
+						updateHoldCheck(t, publishPrivateFile(pending.Name(), filepath.Join(dir, name)))
+					}
+					if cut >= 7 {
+						updateHoldCheck(t, syncDirectory(dir))
+					}
 				}
-				if cut >= 6 {
-					updateHoldCheck(t, pending.Sync())
+				fresh := updateReapResume(t, s)
+				updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
+				updateReapAbsent(t, dir)
+				fresh = updateReapResume(t, fresh)
+				updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
+				assertUpdateStoreGeneration(t, fresh, p.Initial.Counter)
+				next, err := fresh.spendUpdateGeneration(t.Context(), p.Initial.Counter)
+				updateHoldCheck(t, err)
+				if next != p.Initial.Counter+1 {
+					t.Fatal("reap reused the abandoned preparation's spent counter")
 				}
-				// Death of the writer closes an open file descriptor, too.
-				updateHoldCheck(t, pending.Close())
-				if cut >= 8 {
-					updateHoldCheck(t, publishPrivateFile(pending.Name(), filepath.Join(dir, "preparation.json")))
-				}
-				if cut >= 9 {
-					updateHoldCheck(t, syncDirectory(dir))
-				}
-			}
-			fresh := updateReapResume(t, s)
-			updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
-			updateReapAbsent(t, dir)
-			fresh = updateReapResume(t, fresh)
-			updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
-			assertUpdateStoreGeneration(t, fresh, p.Initial.Counter)
-			next, err := fresh.spendUpdateGeneration(t.Context(), p.Initial.Counter)
-			updateHoldCheck(t, err)
-			if next != p.Initial.Counter+1 {
-				t.Fatal("reap reused the abandoned preparation's spent counter")
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -358,7 +354,7 @@ func TestUpdateReapCounterPendingRejectsForeignUID(t *testing.T) {
 }
 
 func TestUpdateReapCounterPendingRechecksBeforeRemoval(t *testing.T) {
-	for _, name := range []string{"file_exchange", "lost_hold", "lost_hold_after_remove"} {
+	for _, name := range []string{"file_exchange", "lost_hold", "lost_hold_at_remove", "lost_hold_after_remove"} {
 		t.Run(name, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
 			seedUpdateStoreCounter(t, s, updateCounter{s.scope, 2})
@@ -377,6 +373,16 @@ func TestUpdateReapCounterPendingRechecksBeforeRemoval(t *testing.T) {
 					updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
 				case "lost_hold":
 					updateHoldCheck(t, os.Rename(lock, savedLock))
+				case "lost_hold_at_remove":
+					checks := 0
+					fresh.cell.observeRootWalk = func(before bool) {
+						if before {
+							checks++
+							if checks == 3 {
+								updateHoldCheck(t, os.Rename(lock, savedLock))
+							}
+						}
+					}
 				}
 			}
 			removeUpdateReap = func(path string) error {
@@ -395,6 +401,7 @@ func TestUpdateReapCounterPendingRechecksBeforeRemoval(t *testing.T) {
 				t.Fatal("reap accepted changed counter residue or a lost hold")
 			}
 			restore()
+			fresh.cell.observeRootWalk = nil
 			if name == "file_exchange" {
 				updateReapFileUnchanged(t, old, raw)
 				updateReapFileUnchanged(t, path, raw)
@@ -492,6 +499,14 @@ func TestUpdateReapPreservesClosedHistory(t *testing.T) {
 	updateHoldCheck(t, os.WriteFile(pending, nil, 0o600))
 	event := filepath.Join(laterDir, "events.jsonl")
 	updateHoldCheck(t, os.WriteFile(event, []byte("retained"), 0o600))
+	claims := filepath.Join(laterDir, "claims")
+	updateHoldCheck(t, os.Mkdir(claims, 0o700))
+	claim := filepath.Join(claims, "introduced.json")
+	updateHoldCheck(t, os.WriteFile(claim, []byte("retained claim"), 0o600))
+	tickets := s.cell.path("journal", "updates", "tickets")
+	updateHoldCheck(t, os.Mkdir(tickets, 0o700))
+	ticket := filepath.Join(tickets, "retained-ticket")
+	updateHoldCheck(t, os.WriteFile(ticket, []byte("retained ticket"), 0o600))
 	root := s.cell.path("reap-sentinel")
 	updateHoldCheck(t, os.Mkdir(root, 0o700))
 	outside := filepath.Join(root, "retained")
@@ -504,6 +519,8 @@ func TestUpdateReapPreservesClosedHistory(t *testing.T) {
 	}
 	updateReapFileUnchanged(t, filepath.Join(keep, "preparation.json"), contents)
 	updateReapFileUnchanged(t, event, []byte("retained"))
+	updateReapFileUnchanged(t, claim, []byte("retained claim"))
+	updateReapFileUnchanged(t, ticket, []byte("retained ticket"))
 	updateReapFileUnchanged(t, s.cell.path(repairLog), []byte(journal))
 	updateReapFileUnchanged(t, outside, []byte("retained"))
 	updateReapAbsent(t, remove)
@@ -534,6 +551,64 @@ func TestUpdateReapStopsOnUnsettledLog(t *testing.T) {
 	updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
 	updateReapAbsent(t, dir)
 	assertUpdateStoreGeneration(t, fresh, p.Initial.Counter)
+}
+
+func TestUpdateReapTicketsHold(t *testing.T) {
+	for _, kind := range []string{"public_directory", "regular_file", "symlink", "exchanged_directory", "changed_during_inventory"} {
+		t.Run(kind, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			_, dir, raw := updateReapPublishedFixture(t, &s)
+			tickets := s.cell.path("journal", "updates", "tickets")
+			changed := false
+			switch kind {
+			case "public_directory":
+				updateHoldCheck(t, os.Mkdir(tickets, 0o700))
+				updateHoldCheck(t, os.Chmod(tickets, 0o755))
+			case "regular_file":
+				updateHoldCheck(t, os.WriteFile(tickets, nil, 0o600))
+			case "symlink":
+				updateHoldCheck(t, os.Symlink(t.TempDir(), tickets))
+			case "exchanged_directory":
+				updateHoldCheck(t, os.Mkdir(tickets, 0o700))
+				saved := s.cell.path("journal", "saved-tickets")
+				preserveUpdateReapHooks(t)
+				beforeUpdateReapRemove = func(string) {
+					if !changed {
+						updateHoldCheck(t, os.Rename(tickets, saved))
+						updateHoldCheck(t, os.Mkdir(tickets, 0o700))
+						changed = true
+					}
+				}
+			case "changed_during_inventory":
+				updateHoldCheck(t, os.Mkdir(tickets, 0o700))
+			}
+			fresh := updateReapResume(t, s)
+			if kind == "changed_during_inventory" {
+				checks := 0
+				fresh.cell.observeRootWalk = func(before bool) {
+					if before {
+						checks++
+						if checks == 2 {
+							updateHoldCheck(t, os.Chmod(tickets, 0o755))
+							changed = true
+						}
+					}
+				}
+				_, err := fresh.readUpdateReapInventory(t.Context())
+				fresh.cell.observeRootWalk = nil
+				if !changed || err == nil {
+					t.Fatal("inventory missed a tickets directory changed during revalidation")
+				}
+			}
+			if err := fresh.reapUpdatePreparations(t.Context()); err == nil {
+				t.Fatal("reap accepted unverified tickets directory")
+			}
+			updateReapFileUnchanged(t, filepath.Join(dir, updatePreparationName), raw)
+			if _, err := os.Lstat(tickets); err != nil {
+				t.Fatal("reap removed unverified tickets directory")
+			}
+		})
+	}
 }
 
 func TestUpdateReapJournalRefusals(t *testing.T) {
@@ -587,11 +662,71 @@ func TestUpdateReapUnknownRefusesAll(t *testing.T) {
 		{"extra_pending", func(t *testing.T, _ updatePreparation, dir string) {
 			updateHoldCheck(t, os.WriteFile(filepath.Join(dir, ".pending-1"), nil, 0o600))
 		}},
+		{"plan_without_journal", func(t *testing.T, _ updatePreparation, dir string) {
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updateOldJournalName)))
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePreparationName)))
+		}},
+		{"preparation_without_plan", func(t *testing.T, _ updatePreparation, dir string) {
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePlanName)))
+		}},
+		{"empty_journal", func(t *testing.T, _ updatePreparation, dir string) {
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePlanName)))
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePreparationName)))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updateOldJournalName), nil, 0o600))
+		}},
+		{"foreign_journal", func(t *testing.T, _ updatePreparation, dir string) {
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePreparationName)))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updateOldJournalName), []byte("foreign journal"), 0o600))
+		}},
+		{"foreign_operation_plan", func(t *testing.T, p updatePreparation, dir string) {
+			updateReapReplacePlanOperation(t, p, dir, false)
+		}},
+		{"foreign_operation_pending_plan", func(t *testing.T, p updatePreparation, dir string) {
+			updateReapReplacePlanOperation(t, p, dir, true)
+		}},
+		{"foreign_plan_commitment", func(t *testing.T, p updatePreparation, dir string) {
+			p.BindingPlan = strings.Repeat("e", 64)
+			writeUpdateReapFixture(t, dir, p)
+		}},
+		{"plan_disagrees_with_preparation", func(t *testing.T, p updatePreparation, dir string) {
+			p.Generation = "foreign-generation"
+			writeUpdateReapFixture(t, dir, p)
+		}},
+		{"foreign_pending_plan", func(t *testing.T, _ updatePreparation, dir string) {
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePlanName)))
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePreparationName)))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(dir, ".pending-1"), []byte(`{"version":1,"journal_digest":"foreign`), 0o600))
+		}},
+		{"foreign_pending_preparation", func(t *testing.T, p updatePreparation, dir string) {
+			p.Initial.Scope.InstallationID = "foreign-installation"
+			writeUpdateReapPendingPreparation(t, dir, p)
+		}},
+		{"foreign_pending_preparation_operation", func(t *testing.T, p updatePreparation, dir string) {
+			p.OperationID = "update_xxxxxxxxxxxxxxxx"
+			writeUpdateReapPendingPreparation(t, dir, p)
+		}},
+		{"foreign_pending_preparation_commitment", func(t *testing.T, p updatePreparation, dir string) {
+			p.BindingPlan = strings.Repeat("e", 64)
+			writeUpdateReapPendingPreparation(t, dir, p)
+		}},
+		{"impossible_pending_plan", func(t *testing.T, _ updatePreparation, dir string) {
+			path := filepath.Join(dir, updatePlanName)
+			raw, err := os.ReadFile(path)
+			updateHoldCheck(t, err)
+			firstFields := bytes.SplitN(raw, []byte(","), 4)
+			broken := append(bytes.Join(firstFields[:3], []byte(",")), ',', '!')
+			updateHoldCheck(t, os.Remove(path))
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePreparationName)))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(dir, ".pending-1"), broken, 0o600))
+		}},
 		{"only_event", func(t *testing.T, _ updatePreparation, dir string) {
 			updateHoldCheck(t, os.Rename(filepath.Join(dir, "preparation.json"), filepath.Join(dir, "events.jsonl")))
 		}},
 		{"foreign_pending", func(t *testing.T, _ updatePreparation, dir string) {
 			updateHoldCheck(t, os.Rename(filepath.Join(dir, "preparation.json"), filepath.Join(dir, ".pending-foreign")))
+		}},
+		{"noncanonical_pending_name", func(t *testing.T, _ updatePreparation, dir string) {
+			updateHoldCheck(t, os.Rename(filepath.Join(dir, updatePreparationName), filepath.Join(dir, ".pending-01")))
 		}},
 		{"foreign_scope", func(t *testing.T, p updatePreparation, dir string) {
 			p.Initial.Scope.InstallationID = "foreign-installation"
@@ -652,6 +787,8 @@ func TestUpdateReapUnknownRefusesAll(t *testing.T) {
 			// Ensure the unopened folder sorts before the unknown folder.
 			known.OperationID = "update_2222222222222222"
 			known.Fence.OperationID, s.operation = known.OperationID, known.OperationID
+			known.plan.OperationDigest = updatePlanOperationDigest(s.scope, known.OperationID)
+			bindUpdatePlanFixture(t, &known.updatePreparation, known.plan, known.journal)
 			updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), known))
 			untouched := s.cell.path("journal", "updates", known.OperationID, "preparation.json")
 			raw, err := os.ReadFile(untouched)
@@ -659,13 +796,18 @@ func TestUpdateReapUnknownRefusesAll(t *testing.T) {
 			p := updateStorePreparationFixture(t, &s)
 			p.OperationID = "update_zzzzzzzzzzzzzzzz"
 			p.Fence.OperationID, s.operation = p.OperationID, p.OperationID
+			p.plan.OperationDigest = updatePlanOperationDigest(s.scope, p.OperationID)
+			bindUpdatePlanFixture(t, &p.updatePreparation, p.plan, p.journal)
 			updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
 			dir := s.cell.path("journal", "updates", p.OperationID)
-			row.change(t, p, dir)
+			row.change(t, p.updatePreparation, dir)
 			if row.name == "foreign_name" {
 				dir += ".foreign"
 			}
 			fresh := updateReapResume(t, s)
+			if _, err := fresh.readUpdateReapInventory(t.Context()); err == nil {
+				t.Fatal("inventory accepted an unknown artifact")
+			}
 			if err := fresh.reapUpdatePreparations(t.Context()); err == nil {
 				t.Fatal("reap accepted an unknown artifact")
 			}
@@ -678,11 +820,37 @@ func TestUpdateReapUnknownRefusesAll(t *testing.T) {
 	}
 }
 
+func updateReapReplacePlanOperation(t *testing.T, p updatePreparation, dir string, pending bool) {
+	t.Helper()
+	path := filepath.Join(dir, updatePlanName)
+	raw, err := os.ReadFile(path)
+	updateHoldCheck(t, err)
+	var plan updatePlan
+	updateHoldCheck(t, json.Unmarshal(raw, &plan))
+	plan.OperationDigest = updatePlanOperationDigest(p.Initial.Scope, "update_xxxxxxxxxxxxxxxx")
+	raw, err = json.Marshal(plan)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePreparationName)))
+	if pending {
+		updateHoldCheck(t, os.Remove(path))
+		path = filepath.Join(dir, ".pending-1")
+	}
+	updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+}
+
 func writeUpdateReapFixture(t *testing.T, dir string, p updatePreparation) {
 	t.Helper()
 	raw, err := json.Marshal(p)
 	updateHoldCheck(t, err)
 	updateHoldCheck(t, os.WriteFile(filepath.Join(dir, "preparation.json"), raw, 0o600))
+}
+
+func writeUpdateReapPendingPreparation(t *testing.T, dir string, p updatePreparation) {
+	t.Helper()
+	raw, err := json.Marshal(p)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePreparationName)))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(dir, ".pending-1"), raw[:len(raw)-1], 0o600))
 }
 
 func TestUpdateReapMissingCounterDoesNotBecomeVirgin(t *testing.T) {
@@ -780,22 +948,48 @@ func TestUpdateReapSettlesEachFolder(t *testing.T) {
 }
 
 func TestUpdateReapEveryRemovalCut(t *testing.T) {
-	steps := []string{"remove_file", "sync_operation", "remove_operation", "sync_updates"}
-	for _, image := range []string{"preparation", "pending"} {
+	for _, image := range []struct {
+		name    string
+		finals  int
+		pending bool
+	}{
+		{"empty", 0, false},
+		{"journal_pending", 0, true},
+		{"journal", 1, false},
+		{"plan_pending", 1, true},
+		{"journal_and_plan", 2, false},
+		{"preparation_pending", 2, true},
+		{"complete", 3, false},
+	} {
+		members := slices.Clone(updatePreparationNames[:image.finals])
+		if image.pending {
+			members = append(members, ".pending-1234")
+		}
+		var steps []string
+		for i := len(members) - 1; i >= 0; i-- {
+			steps = append(steps, "remove_"+members[i], "sync_after_"+members[i])
+		}
+		if len(members) == 0 {
+			steps = append(steps, "sync_empty")
+		}
+		steps = append(steps, "remove_operation", "sync_updates")
 		for cutoff, cut := range steps {
-			t.Run(image+"/"+cut, func(t *testing.T) {
+			t.Run(image.name+"/"+cut, func(t *testing.T) {
 				s := newUpdateStoreFixture(t)
 				p, dir, _ := updateReapPublishedFixture(t, &s)
-				file := filepath.Join(dir, "preparation.json")
-				if image == "pending" {
-					pending := filepath.Join(dir, ".pending-1234")
-					updateHoldCheck(t, os.Rename(file, pending))
-					file = pending
+				for i, name := range updatePreparationNames[image.finals:] {
+					path := filepath.Join(dir, name)
+					if i == 0 && image.pending {
+						updateHoldCheck(t, os.Rename(path, filepath.Join(dir, members[image.finals])))
+					} else {
+						updateHoldCheck(t, os.Remove(path))
+					}
 				}
 				parent := filepath.Dir(dir)
 				fresh := updateReapResume(t, s)
 				restore := preserveUpdateReapHooks(t)
 				var seen []string
+				wantNames := slices.Clone(members)
 				cutError := errors.New("interrupted reap")
 				observe := func(step string) error {
 					seen = append(seen, step)
@@ -808,36 +1002,50 @@ func TestUpdateReapEveryRemovalCut(t *testing.T) {
 					if err := os.Remove(path); err != nil {
 						return err
 					}
-					switch path {
-					case file:
-						return observe("remove_file")
-					case dir:
+					if path == dir {
 						return observe("remove_operation")
-					default:
-						t.Fatal("reap removed an unrelated name")
-						return nil
 					}
+					member := filepath.Base(path)
+					if filepath.Dir(path) != dir || len(wantNames) == 0 || member != wantNames[len(wantNames)-1] {
+						t.Fatal("reap did not remove the last member first")
+					}
+					wantNames = wantNames[:len(wantNames)-1]
+					return observe("remove_" + member)
 				}
 				syncUpdateReap = func(path string) error {
 					if err := syncDirectory(path); err != nil {
 						return err
 					}
-					if path == dir {
-						return observe("sync_operation")
-					}
-					if path == parent && slices.Contains(seen, "remove_operation") {
-						return observe("sync_updates")
+					switch path {
+					case dir:
+						if last := len(seen) - 1; last >= 0 {
+							return observe("sync_after_" + strings.TrimPrefix(seen[last], "remove_"))
+						}
+						return observe("sync_empty")
+					case parent:
+						if slices.Contains(seen, "remove_operation") {
+							return observe("sync_updates")
+						}
 					}
 					return nil
 				}
 				if err := fresh.reapUpdatePreparations(t.Context()); err == nil || !slices.Equal(seen, steps[:cutoff+1]) {
 					t.Fatalf("reap did not stop at the selected cut, steps = %v", seen)
 				}
-				updateReapAbsent(t, file)
-				if cutoff >= 2 {
+				removedFolder := slices.Contains(seen, "remove_operation")
+				if removedFolder {
 					updateReapAbsent(t, dir)
-				} else if names, err := os.ReadDir(dir); err != nil || len(names) != 0 {
-					t.Fatal("cut before folder removal did not leave an empty folder")
+				} else {
+					names, err := os.ReadDir(dir)
+					updateHoldCheck(t, err)
+					slices.Sort(wantNames)
+					got := make([]string, 0, len(names))
+					for _, entry := range names {
+						got = append(got, entry.Name())
+					}
+					if !slices.Equal(got, wantNames) {
+						t.Fatal("cut did not leave a prefix of the private preparation")
+					}
 				}
 
 				restore()
@@ -852,8 +1060,8 @@ func TestUpdateReapEveryRemovalCut(t *testing.T) {
 				if !slices.Contains(freshSyncs, parent) {
 					t.Fatal("fresh hold did not sync the updates directory to settle absence")
 				}
-				if cutoff < 2 && !slices.Contains(freshSyncs, dir) {
-					t.Fatal("fresh hold removed an empty folder without syncing it")
+				if !removedFolder && !slices.Contains(freshSyncs, dir) {
+					t.Fatal("fresh hold removed a folder without syncing it")
 				}
 				updateReapAbsent(t, dir)
 				assertUpdateStoreGeneration(t, fresh, p.Initial.Counter)
@@ -886,8 +1094,10 @@ func TestUpdateReapRechecksBeforeRemoval(t *testing.T) {
 					}
 					updateHoldCheck(t, os.Rename(dir, saved))
 					updateHoldCheck(t, os.Mkdir(dir, 0o700))
-					// Preserve the member's inode while changing the directory.
-					updateHoldCheck(t, os.Rename(filepath.Join(saved, filepath.Base(file)), file))
+					// Preserve the members' inodes while changing the directory.
+					for _, name := range updatePreparationNames {
+						updateHoldCheck(t, os.Rename(filepath.Join(saved, name), filepath.Join(dir, name)))
+					}
 				case "empty_folder_exchange", "lost_hold", "changed_store":
 					if path != dir {
 						return
@@ -910,7 +1120,7 @@ func TestUpdateReapRechecksBeforeRemoval(t *testing.T) {
 				t.Fatal("reap continued after a classified object or authority changed")
 			}
 			restore()
-			if names, err := os.ReadDir(dir); err != nil || ((row == "file_exchange" || row == "folder_exchange") && len(names) != 1) {
+			if names, err := os.ReadDir(dir); err != nil || ((row == "file_exchange" || row == "folder_exchange") && len(names) != len(updatePreparationNames)) {
 				t.Fatal("reap removed an object after identity or authority changed")
 			}
 			switch row {
@@ -933,16 +1143,21 @@ func TestUpdateReapRechecksBeforeRemoval(t *testing.T) {
 }
 
 func TestUpdateReapRechecksAfterStoreValidation(t *testing.T) {
-	for _, row := range []string{"file_exchange", "folder_exchange"} {
+	for _, row := range []string{"file_exchange", "folder_exchange", "lost_effect_hold"} {
 		t.Run(row, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
 			p, dir, raw := updateReapPublishedFixture(t, &s)
 			file := filepath.Join(dir, "preparation.json")
 			saved := s.cell.path("journal", "saved")
+			ownerLock := s.cell.path(updateHoldOwnerFile)
 			fresh := updateReapResume(t, s)
 			restore := preserveUpdateReapHooks(t)
 			t.Cleanup(func() { s.cell.observeRootWalk = nil })
 			checks, exchanged := 0, false
+			checkAt := 2
+			if row == "lost_effect_hold" {
+				checkAt = 3
+			}
 			beforeUpdateReapRemove = func(path string) {
 				if path != file {
 					return
@@ -952,18 +1167,23 @@ func TestUpdateReapRechecksAfterStoreValidation(t *testing.T) {
 						return
 					}
 					checks++
-					if checks != 2 {
+					if checks != checkAt {
 						return
 					}
 					// The second store check follows that inventory's reading of
 					// the folder. Keep the replacement's contents identical.
-					if row == "file_exchange" {
+					switch row {
+					case "file_exchange":
 						updateHoldCheck(t, os.Rename(file, saved))
 						updateHoldCheck(t, os.WriteFile(file, raw, 0o600))
-					} else {
+					case "folder_exchange":
 						updateHoldCheck(t, os.Rename(dir, saved))
 						updateHoldCheck(t, os.Mkdir(dir, 0o700))
-						updateHoldCheck(t, os.Rename(filepath.Join(saved, filepath.Base(file)), file))
+						for _, name := range updatePreparationNames {
+							updateHoldCheck(t, os.Rename(filepath.Join(saved, name), filepath.Join(dir, name)))
+						}
+					case "lost_effect_hold":
+						updateHoldCheck(t, os.Rename(ownerLock, saved))
 					}
 					exchanged = true
 				}
@@ -974,6 +1194,9 @@ func TestUpdateReapRechecksAfterStoreValidation(t *testing.T) {
 			after, readErr := os.ReadFile(file)
 			if !exchanged || err == nil || readErr != nil || !bytes.Equal(after, raw) {
 				t.Fatal("reap accepted an exchange made during store revalidation")
+			}
+			if row == "lost_effect_hold" {
+				updateHoldCheck(t, os.Rename(saved, ownerLock))
 			}
 			fresh = updateReapResume(t, fresh)
 			updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))

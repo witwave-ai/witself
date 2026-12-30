@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -287,7 +288,7 @@ func TestUpdateStoreReferenceImages(t *testing.T) {
 	})
 }
 
-func updateStorePreparationFixture(t *testing.T, s *updateStore) updatePreparation {
+func updateStorePreparationFixture(t *testing.T, s *updateStore) updatePreparationInput {
 	t.Helper()
 	gen, err := s.spendUpdateGeneration(t.Context(), 0)
 	updateHoldCheck(t, err)
@@ -301,15 +302,18 @@ func updateStorePreparationFixture(t *testing.T, s *updateStore) updatePreparati
 		t.Fatal("fixture witness invalid")
 	}
 	inventory := strings.Repeat("b", 64)
-	return updatePreparation{
+	prep := updatePreparation{
 		Initial:     updateRetainedReference{Scope: s.scope, Counter: gen, Lineage: "lineage", Data: "source-data"},
 		OperationID: s.operation, Owner: owner, Witness: witness, StopEpoch: 7, SourceInventory: inventory,
 		Fence:      maintenanceFence{Generation: gen, OperationID: s.operation, Since: time.Unix(1700000001, 0).UTC()},
 		Target:     updateComponentSetIdentity{ManifestDigest: strings.Repeat("a", 64), Sequence: 2, Tag: "v2", Channel: "stable"},
-		Generation: "target-generation", Entry: "target-entry", Data: "target-data", BindingPlan: "target-binding",
+		Generation: "stable-2-aaaaaaaaaaaaaaaa", Entry: strings.Repeat("e", 64), Data: "target-data",
 		Barrier: updateBarrierRecord{Version: 1, Method: updateBarrierCensus, InstallationID: s.scope.InstallationID,
 			BootID: boot, Passes: processCensusPasses, Observer: witness, SourceDigest: inventory},
 	}
+	plan, journal := updatePlanFixture(prep)
+	bindUpdatePlanFixture(t, &prep, plan, journal)
+	return updatePreparationInput{prep, plan, journal}
 }
 
 func TestUpdateStorePreparationPublication(t *testing.T) {
@@ -317,13 +321,17 @@ func TestUpdateStorePreparationPublication(t *testing.T) {
 	first := updateStorePreparationFixture(t, &s)
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), first))
 	dir := s.cell.path("journal", "updates", first.OperationID)
-	raw, err := s.updatePreparationBytes(first)
+	raw, err := s.updatePreparationRecords(first.updatePreparation, first.plan, first.journal)
 	updateHoldCheck(t, err)
-	file := filepath.Join(dir, "preparation.json")
-	info, err := os.Lstat(file)
-	updateHoldCheck(t, err)
-	if info.Mode() != 0o600 {
-		t.Fatal("preparation was not private")
+	for i, name := range updatePreparationNames {
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		updateHoldCheck(t, err)
+		got, err := os.ReadFile(path)
+		updateHoldCheck(t, err)
+		if info.Mode() != 0o600 || !bytes.Equal(got, raw[i]) {
+			t.Fatalf("record %s changed or was published with the wrong mode", name)
+		}
 	}
 	view, preparation, err := s.observeUpdatePreparation(t.Context(), dir, raw)
 	if view != updateTxnPresent || err != nil {
@@ -343,10 +351,12 @@ func TestUpdateStorePreparationPublication(t *testing.T) {
 		t.Fatalf("spent generation reuse returned %v", err)
 	}
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), second))
-	after, err := os.ReadFile(file)
-	updateHoldCheck(t, err)
-	if string(after) != string(raw) {
-		t.Fatal("later preparation modified the first record")
+	for i, name := range updatePreparationNames {
+		after, err := os.ReadFile(filepath.Join(dir, name))
+		updateHoldCheck(t, err)
+		if !bytes.Equal(after, raw[i]) {
+			t.Fatalf("later preparation modified %s", name)
+		}
 	}
 	for _, name := range []string{"operations.jsonl", "maintenance.json"} {
 		if _, err := os.Lstat(s.cell.path("journal", name)); !errors.Is(err, os.ErrNotExist) {
@@ -356,51 +366,50 @@ func TestUpdateStorePreparationPublication(t *testing.T) {
 }
 
 func TestUpdateStorePreparationCuts(t *testing.T) {
-	s := newUpdateStoreFixture(t)
-	p := updateStorePreparationFixture(t, &s)
-	expected, err := s.updatePreparationBytes(p)
-	updateHoldCheck(t, err)
-	foreign := p
-	foreign.OperationID = "foreign-operation"
-	foreignBytes, err := json.Marshal(foreign)
-	updateHoldCheck(t, err)
-	changed := p
-	changed.Barrier.Method = updateBarrierEarlierBoot
-	changed.Barrier.Passes = 0
-	changed.Barrier.Observer = update.PreparationWitness{}
-	changed.Barrier.EarlierBootID = updateStoppedEarlierBoot
-	changedBytes, err := s.updatePreparationBytes(changed)
-	updateHoldCheck(t, err)
-	for _, row := range []struct {
-		name, file string
-		data       []byte
-		mode       fs.FileMode
-		view       updateTxnPresence
-		err        error
-	}{
-		{"before_create", "", nil, 0, updateTxnAbsent, nil},
-		{"temp_empty", ".pending-1", nil, 0o600, updateTxnUnknown, nil},
-		{"temp_partial", ".pending-1", expected[:len(expected)/2], 0o600, updateTxnUnknown, nil},
-		{"full_write", ".pending-1", expected, 0o600, updateTxnUnknown, nil},
-		{"file_synced", ".pending-1", expected, 0o600, updateTxnUnknown, nil},
-		{"file_closed", ".pending-1", expected, 0o600, updateTxnUnknown, nil},
-		{"renamed", "preparation.json", expected, 0o600, updateTxnPresent, nil},
-		{"parent_synced", "preparation.json", expected, 0o600, updateTxnPresent, nil},
-		{"foreign_pending", ".pending-1", foreignBytes, 0o600, updateTxnUnknown, errUpdateStoreRecord},
-		{"foreign_name", "arbitrary", expected, 0o600, updateTxnUnknown, errUpdateStoreRecord},
-		{"foreign_final", "preparation.json", foreignBytes, 0o600, updateTxnUnknown, errUpdateStoreRecord},
-		{"changed_barrier", "preparation.json", changedBytes, 0o600, updateTxnUnknown, errUpdateStoreRecord},
-		{"public_file", "preparation.json", expected, 0o644, updateTxnUnknown, errUpdateStoreRecord},
-	} {
-		t.Run(row.name, func(t *testing.T) {
-			dir := testPrivateRoot(t)
-			if row.file != "" {
-				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, row.file), row.data, row.mode))
+	type cut struct{ file, effect string }
+	cuts := []cut{{"", "mkdir"}, {"", "parent-sync"}}
+	for _, name := range updatePreparationNames {
+		for _, effect := range []string{"record-create", "record-write", "record-sync", "record-rename", "directory-sync"} {
+			cuts = append(cuts, cut{name, effect})
+		}
+	}
+	for i, point := range cuts {
+		t.Run(point.file+"/"+point.effect, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			p := updateStorePreparationFixture(t, &s)
+			expected, err := s.updatePreparationRecords(p.updatePreparation, p.plan, p.journal)
+			updateHoldCheck(t, err)
+			dir := s.cell.path("journal", "updates", p.OperationID)
+			if view, _, err := s.observeUpdatePreparation(t.Context(), dir, expected); view != updateTxnAbsent || err != nil {
+				t.Fatalf("missing operation = %v, %v", view, err)
 			}
-			view, _, err := s.observeUpdatePreparation(t.Context(), dir, expected)
-			if view != row.view || err != row.err {
-				t.Fatalf("preparation observation = %v, %v; want %v, %v", view, err, row.view, row.err)
+			var effected []cut
+			afterUpdatePreparationEffect = func(file, effect string) error {
+				effected = append(effected, cut{file, effect})
+				if (cut{file, effect}) == point {
+					return errUpdateStoreRecord
+				}
+				return nil
 			}
+			t.Cleanup(func() { afterUpdatePreparationEffect = nil })
+			if err := s.publishUpdatePreparation(t.Context(), p); err != errUpdateStoreRecord {
+				t.Fatalf("cut publication returned %v", err)
+			}
+			if !slices.Equal(effected, cuts[:i+1]) {
+				t.Fatal("publication did not stop at the selected effect")
+			}
+			if view, _, _ := s.observeUpdatePreparation(t.Context(), dir, expected); view != updateTxnUnknown {
+				t.Fatalf("interrupted author observation = %v", view)
+			}
+			fresh := updateReapResume(t, s)
+			want := updateTxnUnknown
+			if point.file == updatePreparationName && (point.effect == "record-rename" || point.effect == "directory-sync") {
+				want = updateTxnPresent
+			}
+			if view, _, err := fresh.observeUpdatePreparation(t.Context(), dir, expected); view != want || err != nil {
+				t.Fatalf("independent observation = %v, %v; want %v", view, err, want)
+			}
+			updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
 		})
 	}
 }
@@ -432,7 +441,7 @@ func TestUpdateStorePreparationRefusals(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			changed := p
-			row.edit(&changed)
+			row.edit(&changed.updatePreparation)
 			if row.name == "spend" {
 				seedUpdateStoreCounter(t, s, updateCounter{Scope: s.scope, Value: changed.Initial.Counter})
 				t.Cleanup(func() {
@@ -452,6 +461,13 @@ func TestUpdateStorePreparationRefusals(t *testing.T) {
 func TestUpdateStorePreparationReaderRequiresBarrier(t *testing.T) {
 	s := newUpdateStoreFixture(t)
 	p := updateStorePreparationFixture(t, &s)
+	records, err := s.updatePreparationRecords(p.updatePreparation, p.plan, p.journal)
+	updateHoldCheck(t, err)
+	dir := s.cell.path("journal", "updates", p.OperationID)
+	updateHoldCheck(t, os.Mkdir(dir, 0o700))
+	for i, name := range updatePreparationNames[:2] {
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, name), records[i], 0o600))
+	}
 	for _, row := range []struct {
 		name string
 		edit func(*updatePreparation)
@@ -461,7 +477,7 @@ func TestUpdateStorePreparationReaderRequiresBarrier(t *testing.T) {
 		{"changed_inventory", func(p *updatePreparation) { p.Barrier.SourceDigest = strings.Repeat("c", 64) }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			changed := p
+			changed := p.updatePreparation
 			row.edit(&changed)
 			if _, err := s.updatePreparationBytes(changed); err != errUpdateStoreRecord {
 				t.Fatalf("preparation writer admitted a different barrier: %v", err)
@@ -476,9 +492,10 @@ func TestUpdateStorePreparationReaderRequiresBarrier(t *testing.T) {
 				}
 				raw = append(raw[:fields], '}')
 			}
-			dir := testPrivateRoot(t)
-			updateHoldCheck(t, os.WriteFile(filepath.Join(dir, "preparation.json"), raw, 0o600))
-			if view, got, err := s.observeUpdatePreparation(t.Context(), dir, raw); view != updateTxnUnknown ||
+			updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePreparationName), raw, 0o600))
+			expected := records
+			expected[2] = raw
+			if view, got, err := s.observeUpdatePreparation(t.Context(), dir, expected); view != updateTxnUnknown ||
 				got.Barrier != (updateBarrierRecord{}) || err != errUpdateStoreRecord {
 				t.Fatalf("preparation reader admitted a different barrier: %v, %v", view, err)
 			}
@@ -512,7 +529,7 @@ func TestUpdateStorePreparationRevalidatesBeforeRename(t *testing.T) {
 	if err := s.publishUpdatePreparation(t.Context(), p); err != errUpdateStoreRecord {
 		t.Fatalf("preparation with lost operation pair returned %v", err)
 	}
-	path := s.cell.path("journal", "updates", p.OperationID, "preparation.json")
+	path := s.cell.path("journal", "updates", p.OperationID, updateOldJournalName)
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("preparation was published after losing its operation pair")
 	}
@@ -696,5 +713,65 @@ func TestUpdateStoreImmutableRetry(t *testing.T) {
 	updateHoldCheck(t, err)
 	if !os.SameFile(original, got) || string(raw) != string(first) {
 		t.Fatal("immutable retry replaced the first record")
+	}
+}
+
+func TestUpdateStorePreparationObserverRefusals(t *testing.T) {
+	for _, row := range []string{"wrong_order", "fourth_name", "foreign_pending", "foreign_journal", "foreign_journal_prefix", "public_plan", "unsettled_directory"} {
+		t.Run(row, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			p := updateStorePreparationFixture(t, &s)
+			expected, err := s.updatePreparationRecords(p.updatePreparation, p.plan, p.journal)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
+			dir := s.cell.path("journal", "updates", p.OperationID)
+			path := func(name string) string { return filepath.Join(dir, name) }
+			switch row {
+			case "wrong_order":
+				updateHoldCheck(t, os.Remove(path(updateOldJournalName)))
+			case "fourth_name":
+				updateHoldCheck(t, os.WriteFile(path("another"), nil, 0o600))
+			case "foreign_pending":
+				updateHoldCheck(t, os.Remove(path(updatePreparationName)))
+				updateHoldCheck(t, os.WriteFile(path(".pending-1"), []byte("foreign"), 0o600))
+			case "foreign_journal", "foreign_journal_prefix":
+				if row == "foreign_journal_prefix" {
+					updateHoldCheck(t, os.Remove(path(updatePreparationName)))
+					updateHoldCheck(t, os.Remove(path(updatePlanName)))
+				}
+				updateHoldCheck(t, os.WriteFile(path(updateOldJournalName), []byte("foreign"), 0o600))
+			case "public_plan":
+				updateHoldCheck(t, os.Chmod(path(updatePlanName), 0o644))
+			case "unsettled_directory":
+				sync := syncUpdateJournalDirectory
+				t.Cleanup(func() { syncUpdateJournalDirectory = sync })
+				syncUpdateJournalDirectory = func(string) error { return errUpdateStoreRecord }
+			}
+			if view, _, err := s.observeUpdatePreparation(t.Context(), dir, expected); view != updateTxnUnknown || err != errUpdateStoreRecord {
+				t.Fatalf("refused preparation observation = %v, %v", view, err)
+			}
+		})
+	}
+}
+
+func TestUpdateStorePreparationRereadsSyncedRecords(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	replaced := p.updatePreparation
+	replaced.Fence.Since = replaced.Fence.Since.Add(time.Second)
+	raw, err := s.updatePreparationBytes(replaced)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { afterUpdatePreparationEffect = nil })
+	var didReplace bool
+	afterUpdatePreparationEffect = func(name, effect string) error {
+		if name == updatePreparationName && effect == "directory-sync" {
+			didReplace = true
+			return os.WriteFile(s.cell.path("journal", "updates", p.OperationID, name), raw, 0o600)
+		}
+		return nil
+	}
+	err = s.publishUpdatePreparation(t.Context(), p)
+	if !didReplace || err != errUpdateStoreRecord {
+		t.Fatalf("writer acknowledged different settled preparation bytes: %v", err)
 	}
 }

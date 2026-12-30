@@ -7,10 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 var (
@@ -20,17 +23,23 @@ var (
 )
 
 type updateReapFolder struct {
-	name, member string
-	dir, file    os.FileInfo
-	opened       bool
+	name    string
+	dir     os.FileInfo
+	members []updateReapMember
+	opened  bool
+}
+
+type updateReapMember struct {
+	name string
+	file os.FileInfo
 }
 
 type updateReapInventory struct {
-	parent, counter os.FileInfo
-	log             updateLog
-	folders         []updateReapFolder
-	pending         string
-	pendingFile     os.FileInfo
+	parent, counter, tickets os.FileInfo
+	log                      updateLog
+	folders                  []updateReapFolder
+	pending                  string
+	pendingFile              os.FileInfo
 }
 
 func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateReapInventory, err error) {
@@ -71,6 +80,13 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 			continue
 		}
 		dir := filepath.Join(parent, name)
+		if name == "tickets" {
+			view.tickets, err = updateLockDirectory(dir)
+			if err != nil {
+				return view, errUpdateStoreRecord
+			}
+			continue
+		}
 		if updateCounterPendingName(name) {
 			if view.pending != "" || !view.log.updateReapIdle() ||
 				view.counter == nil && (len(names) != 1 || len(view.log.history) != 0 || !s.canInitializeUpdateJournalNames()) {
@@ -95,7 +111,8 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 		}
 		view.folders = append(view.folders, folder)
 	}
-	if !s.checkUpdateStore(ctx) || !sameUpdateReapDir(parent, view.parent) {
+	if !s.checkUpdateStore(ctx) || !sameUpdateReapDir(parent, view.parent) ||
+		view.tickets != nil && !sameUpdateReapDir(filepath.Join(parent, "tickets"), view.tickets) {
 		return view, errUpdateStoreRecord
 	}
 	return view, nil
@@ -119,30 +136,80 @@ func (s updateStore) readUpdateReapFolder(ctx context.Context, dir string, count
 		return false
 	}
 	names, err := os.ReadDir(dir)
-	if err != nil || len(names) > 1 || !sameUpdateReapDir(dir, folder.dir) {
+	if err != nil || len(names) > len(updatePreparationNames) || !sameUpdateReapDir(dir, folder.dir) {
 		return false
 	}
-	if len(names) == 0 {
-		return true
+	// ReadDir sorts the final names in publication order, after any temporary.
+	var pending string
+	if len(names) > 0 && updateCounterPendingName(names[0].Name()) {
+		pending, names = names[0].Name(), names[1:]
 	}
-	folder.member = names[0].Name()
-	if folder.member != "preparation.json" && !privateTempName(folder.member) {
+	var records [len(updatePreparationNames)][]byte
+	for i, entry := range names {
+		name := entry.Name()
+		if name != updatePreparationNames[i] {
+			return false
+		}
+		raw, file, err := readUpdateStoreFile(ctx, filepath.Join(dir, name))
+		if err != nil || len(raw) == 0 {
+			return false
+		}
+		records[i] = raw
+		folder.members = append(folder.members, updateReapMember{name, file})
+	}
+	var plan updatePlan
+	operationDigest := updatePlanOperationDigest(s.scope, folder.name)
+	if len(names) >= 2 {
+		plan, err = decodeUpdatePlan(records[1], records[0])
+		if err != nil || plan.OperationDigest != operationDigest {
+			return false
+		}
+	}
+	validPreparation := func(raw []byte) bool {
+		p, err := s.decodeUpdatePreparation(raw)
+		return err == nil && p.OperationID == folder.name && p.Initial.Counter <= counter && p.Owner.Evidence() == s.owner &&
+			p.BindingPlan == update.Digest(records[1]) && plan.matchesUpdatePreparation(p)
+	}
+	if len(names) == 3 && !validPreparation(records[2]) {
 		return false
 	}
-	raw, file, err := readUpdateStoreFile(ctx, filepath.Join(dir, folder.member))
-	if err != nil || !sameUpdateReapDir(dir, folder.dir) {
-		return false
+	if pending != "" {
+		raw, file, err := readUpdateStoreFileLimited(ctx, filepath.Join(dir, pending), updateStoreRecordLimit(updatePreparationNames[len(names)]))
+		if err != nil {
+			return false
+		}
+		switch len(names) {
+		case 1:
+			prefix := []byte(`{"version":` + strconv.Itoa(updatePlanVersion) + `,"journal_digest":"` + update.Digest(records[0]) +
+				`","operation_digest":"` + operationDigest + `",`)
+			pendingPlan, err := decodeUpdatePlan(raw, records[0])
+			if (err != nil || pendingPlan.OperationDigest != operationDigest) && !updateReapPendingPrefix(raw, prefix) {
+				return false
+			}
+		case 2:
+			scope, _ := json.Marshal(s.scope)
+			prefix := []byte(`{"Initial":{"Scope":` + string(scope) + `,`)
+			if !validPreparation(raw) && (!updateReapPendingPrefix(raw, prefix) ||
+				!updateReapPendingString(raw, "OperationID", folder.name) ||
+				!updateReapPendingString(raw, "BindingPlan", update.Digest(records[1]))) {
+				return false
+			}
+		}
+		folder.members = append(folder.members, updateReapMember{pending, file})
 	}
-	folder.file = file
-	if folder.member != "preparation.json" {
-		return true
-	}
-	var p updatePreparation
-	if json.Unmarshal(raw, &p) != nil || p.OperationID != folder.name || p.Initial.Counter > counter || p.Owner.Evidence() != s.owner {
-		return false
-	}
-	canonical, err := s.updatePreparationBytes(p)
-	return err == nil && bytes.Equal(raw, canonical)
+	return sameUpdateReapDir(dir, folder.dir)
+}
+
+func updateReapPendingPrefix(raw, prefix []byte) bool {
+	var doc json.RawMessage
+	return bytes.HasPrefix(prefix, raw) || bytes.HasPrefix(raw, prefix) &&
+		errors.Is(json.NewDecoder(bytes.NewReader(raw)).Decode(&doc), io.ErrUnexpectedEOF)
+}
+
+func updateReapPendingString(raw []byte, name, value string) bool {
+	_, after, found := bytes.Cut(raw, []byte(`,"`+name+`":`))
+	want := []byte(`"` + value + `",`)
+	return !found || bytes.HasPrefix(after, want) || bytes.HasPrefix(want, after)
 }
 
 func sameUpdateReapDir(path string, want os.FileInfo) bool {
@@ -177,12 +244,18 @@ func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
 			continue
 		}
 		dir := filepath.Join(parent, folder.name)
-		if folder.member != "" && !s.removeUpdateReapMember(ctx, view, folder, filepath.Join(dir, folder.member)) {
+		if len(folder.members) == 0 && !s.syncUpdateReapDirectory(ctx, dir, folder.dir) {
 			return errUpdateStoreRecord
 		}
-		dirSynced := s.syncUpdateReapDirectory(ctx, dir, folder.dir)
-		folder.member, folder.file = "", nil
-		if !dirSynced || !s.removeUpdateReapMember(ctx, view, folder, dir) ||
+		for len(folder.members) > 0 {
+			last := len(folder.members) - 1
+			if !s.removeUpdateReapMember(ctx, view, folder, filepath.Join(dir, folder.members[last].name)) ||
+				!s.syncUpdateReapDirectory(ctx, dir, folder.dir) {
+				return errUpdateStoreRecord
+			}
+			folder.members = folder.members[:last]
+		}
+		if !s.removeUpdateReapMember(ctx, view, folder, dir) ||
 			!s.syncUpdateReapDirectory(ctx, parent, view.parent) {
 			return errUpdateStoreRecord
 		}
@@ -207,7 +280,7 @@ func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
 }
 
 func (s updateStore) syncUpdateReapDirectory(ctx context.Context, path string, want os.FileInfo) bool {
-	return s.checkUpdateStore(ctx) && sameUpdateReapDir(path, want) && syncUpdateReap(path) == nil
+	return sameUpdateReapDir(path, want) && s.checkUpdateStore(ctx) && syncUpdateReap(path) == nil
 }
 
 func (s updateStore) removeUpdateCounterPending(ctx context.Context, view updateReapInventory, parent string) bool {
@@ -221,7 +294,7 @@ func (s updateStore) removeUpdateCounterPending(ctx context.Context, view update
 		return false
 	}
 	named, err := updateLockNamedFile(path)
-	if err != nil || !sameUpdateLogFile(view.pendingFile, named) || removeUpdateReap(path) != nil ||
+	if err != nil || !sameUpdateLogFile(view.pendingFile, named) || !s.checkUpdateStore(ctx) || removeUpdateReap(path) != nil ||
 		!s.syncUpdateReapDirectory(ctx, parent, view.parent) {
 		return false
 	}
@@ -233,6 +306,7 @@ func (view updateReapInventory) sameUpdateReapInventory(now updateReapInventory)
 	return now.log.updateReapIdle() && view.log.absent == now.log.absent && view.log.digest == now.log.digest &&
 		(view.log.absent || sameUpdateLogFile(view.log.nameFile, now.log.nameFile) && os.SameFile(view.log.directory, now.log.directory)) &&
 		(view.parent == nil && now.parent == nil || now.parent != nil && os.SameFile(view.parent, now.parent)) &&
+		(view.tickets == nil && now.tickets == nil || view.tickets != nil && now.tickets != nil && os.SameFile(view.tickets, now.tickets)) &&
 		(view.counter == nil && now.counter == nil || sameUpdateLogFile(view.counter, now.counter))
 }
 
@@ -245,7 +319,7 @@ func (s updateStore) removeUpdateReapMember(ctx context.Context, view updateReap
 		return false
 	}
 	for _, got := range now.folders {
-		if got.name != want.name || got.opened || got.member != want.member {
+		if got.name != want.name || got.opened || len(got.members) != len(want.members) {
 			continue
 		}
 		parent := s.cell.path("journal", "updates")
@@ -253,11 +327,14 @@ func (s updateStore) removeUpdateReapMember(ctx context.Context, view updateReap
 			!sameUpdateReapDir(filepath.Join(parent, want.name), want.dir) || !os.SameFile(want.dir, got.dir) {
 			return false
 		}
-		if want.file != nil {
-			named, err := updateLockNamedFile(path)
-			return err == nil && sameUpdateLogFile(want.file, got.file) && sameUpdateLogFile(want.file, named) && removeUpdateReap(path) == nil
+		for i, member := range want.members {
+			named, err := updateLockNamedFile(filepath.Join(parent, want.name, member.name))
+			if got.members[i].name != member.name || err != nil || !sameUpdateLogFile(member.file, got.members[i].file) ||
+				!sameUpdateLogFile(member.file, named) {
+				return false
+			}
 		}
-		return removeUpdateReap(path) == nil
+		return s.checkUpdateStore(ctx) && removeUpdateReap(path) == nil
 	}
 	return false
 }

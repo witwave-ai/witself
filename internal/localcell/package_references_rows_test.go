@@ -117,6 +117,8 @@ var packageReferencesRows = []struct {
 			"ref:update_reap.go:(updateStore).removeUpdateReapMember:os.Remove", "ref:update_reap.go:(updateStore).removeUpdateReapMember:os.RemoveAll"}},
 	{"update_reserve_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar reserveProbe = (updateStore).createUpdateReserve\n"}},
 		[]string{"ref:process_linux.go:reserveProbe:(updateStore).createUpdateReserve"}},
+	{"update_preparation_reader_alias", [][4]string{{"process_linux.go", "append", "", "\nvar preparationProbe = readUpdateStoreFileLimited\n"}},
+		[]string{"ref:process_linux.go:preparationProbe:readUpdateStoreFileLimited"}},
 	{"update_stage_ticket_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar stageTicketProbe = (updateStore).advanceUpdateStageTicket\n"}},
 		[]string{"ref:process_linux.go:stageTicketProbe:(updateStore).advanceUpdateStageTicket"}},
 	{"update_copy_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar copyProbe = (updateStore).copyUpdateCold\n"}},
@@ -356,6 +358,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const stableLock = "internal/localcell/lockfile/lock.go"
 	const log = "internal/localcell/update_log.go"
 	const claimStore = "internal/localcell/update_claim.go"
+	const plan = "internal/localcell/update_plan.go"
 	const store = "internal/localcell/update_store.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const terminal = "internal/localcell/update_terminal.go"
@@ -461,6 +464,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "ValidOperationIdentifier":
 						referenced = (path != identifier || !isFunction || function.Recv != nil || id != function.Name) &&
 							(path != bridge || owner != "Handoff") &&
+							(path != plan || owner != "(updatePlan).validUpdatePlan") &&
 							(path != claim || owner != "(StageClaim).Valid" && owner != "(StageTicket).Valid")
 					case "RevalidatePair":
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"

@@ -40,7 +40,7 @@ func newUpdateProgressFixture(t *testing.T) updateProgressFixture {
 		open:        journalUpdateTestOpen(preparation.OperationID),
 		dir:         s.cell.path("journal", "updates", preparation.OperationID),
 		events:      updateTxnFixture(updateTxnEventLimit).progress.entries,
-		preparation: preparation,
+		preparation: preparation.updatePreparation,
 		intent: updateRecord{
 			OperationID: preparation.OperationID, InstallationID: s.scope.InstallationID,
 			MaintenanceGeneration: preparation.Fence.Generation, Target: preparation.Target,

@@ -833,7 +833,7 @@ func updateMaintenanceStoreFixture(t *testing.T) (updateStore, updatePreparation
 	prep := updateStorePreparationFixture(t, &s)
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), prep))
 	repairSeed(t, s.cell, journalUpdateTestOpen(prep.OperationID))
-	return s, prep
+	return s, prep.updatePreparation
 }
 
 func TestUpdateMaintenancePublicationAuthority(t *testing.T) {
