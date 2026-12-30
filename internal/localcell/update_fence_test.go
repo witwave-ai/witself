@@ -21,6 +21,19 @@ func updateTestFence(t *testing.T, c *Cell) maintenanceFence {
 	return fence
 }
 
+func TestUpdateMaintenanceEncodingReleasedReader(t *testing.T) {
+	c, _ := unitCell(t)
+	want := maintenanceFence{Generation: 7, OperationID: "update-encoding", Since: time.Unix(1700000000, 25).UTC()}
+	raw := updateMaintenanceBytes(want)
+	if err := testWriteFile(c.path("journal", "maintenance.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.readMaintenanceFence(t.Context())
+	if err != nil || got == nil || *got != want {
+		t.Fatal("released reader refused the exact maintenance triple")
+	}
+}
+
 func TestUpdateFenceReadResults(t *testing.T) {
 	t.Run("absent_leaf", func(t *testing.T) {
 		c, _ := unitCell(t)

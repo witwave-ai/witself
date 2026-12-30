@@ -13,9 +13,12 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const errUpdateProgress fixedCause = "update_progress_invalid"
+const updateAcknowledgmentProofKind = "host-absence"
 
 type updateProgressLink struct {
 	ID       string
@@ -85,7 +88,7 @@ func updateProgressName(kind string, number int) string {
 	return fmt.Sprintf("%s-%02d.json", kind, number)
 }
 
-func readUpdateProgressRecord[T updateProgressRecord | updateProgressProof](ctx context.Context, path string, record *T) ([]byte, error) {
+func readUpdateProgressRecord[T updateProgressRecord | updateProgressProof | updateTerminalRecord](ctx context.Context, path string, record *T) ([]byte, error) {
 	raw, err := readUpdateStoreBytes(ctx, path)
 	if err != nil {
 		return nil, err
@@ -101,9 +104,18 @@ func readUpdateProgressRecord[T updateProgressRecord | updateProgressProof](ctx 
 }
 
 type updateProgressObservation struct {
-	progress updateTxnProgress
-	suffix   updateLogSuffix
-	proposed updateTxnEvent
+	progress  updateTxnProgress
+	suffix    updateLogSuffix
+	proposed  updateTxnEvent
+	acked     bool
+	cache     string
+	completed updateState
+}
+
+func validateUpdateAcknowledgment(event updateTxnEvent, ack updateFenceAcknowledgment) bool {
+	return ack.InstallationID == event.subject.key.installation && ack.Fence == event.subject.owner.fence &&
+		ack.Previous == (updateProgressLink{event.previous.id, event.previous.revision}) &&
+		ack.JournalRevision != 0 && update.PreparationWitness(ack.Evaluator).Valid()
 }
 
 // The scan sees only complete lines. An admitted torn proposal is returned
@@ -150,6 +162,17 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 			event.link.revision != uint64(i+1) || !validUpdateProgressLine(event, record.Line) {
 			return updateProgressObservation{}, errUpdateProgress
 		}
+		if i == 5 {
+			var ack updateFenceAcknowledgment
+			if proof.Kind != updateAcknowledgmentProofKind || json.Unmarshal(proof.Body, &ack) != nil ||
+				!validateUpdateAcknowledgment(event, ack) {
+				return updateProgressObservation{}, errUpdateProgress
+			}
+			body, err := json.Marshal(ack)
+			if err != nil || !bytes.Equal(body, proof.Body) {
+				return updateProgressObservation{}, errUpdateProgress
+			}
+		}
 
 		prefix := seen.progress
 		seen.progress.entries[i], seen.progress.head = event, event.link
@@ -157,6 +180,7 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 			if record.Line != log.lines[i] {
 				return updateProgressObservation{}, errUpdateProgress
 			}
+			seen.acked = seen.acked || i == 5
 			continue
 		}
 		if _, ok := updateTxnScan(subject, seen.progress); !ok {
@@ -165,23 +189,40 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 		seen.progress, seen.proposed = prefix, event
 		seen.suffix = updateLogSuffix{operationID: subject.key.operation, line: record.Line}
 	}
-	if _, ok := updateTxnScan(subject, seen.progress); !ok ||
+	scanned, ok := updateTxnScan(subject, seen.progress)
+	if !ok ||
 		log.tornTail && (seen.suffix.line == "" || !strings.HasPrefix(seen.suffix.line, log.tail)) {
 		return updateProgressObservation{}, errUpdateProgress
 	}
+	cache, err := c.checkUpdateDerived(ctx, subject.key, scanned.completed, seen.acked)
+	if err != nil {
+		return updateProgressObservation{}, err
+	}
+	seen.cache = string(cache)
+	seen.completed = scanned.completed
 	return seen, nil
 }
 
 // The caller supplies the subject authenticated by preparation and serializes
-// use of its operation pair. The proof body is opaque to this layer.
-func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEvent, line, kind string, body []byte) (err error) {
+// use of its operation pair. Event six requires the held acknowledgment.
+func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEvent, line, kind string, body []byte, ack updateFenceAcknowledgment) (err error) {
 	if s.hold == nil || s.hold.RevalidatePair(ctx, s.cell.cfg.Root) != nil || !s.checkUpdateStore(ctx) {
 		return errUpdateStoreScope
 	}
 	subject := event.subject
 	if subject.key.installation != s.scope.InstallationID || subject.owner.fence.Since.Location() != time.UTC ||
-		!validUpdateProgressLine(event, line) || !validUpdateOperationID(kind) || len(body) > updateStoreMaxBytes {
+		!validUpdateProgressLine(event, line) || event.link.revision != 6 && (!validUpdateOperationID(kind) || len(body) > updateStoreMaxBytes) {
 		return errUpdateProgress
+	}
+	if event.link.revision == 6 {
+		if ack.source == nil || ack.source.hold != s.hold || ack.source.checkUpdateColdHolds(ctx) != nil || !validateUpdateAcknowledgment(event, ack) {
+			return errUpdateProgress
+		}
+		kind = updateAcknowledgmentProofKind
+		body, err = json.Marshal(ack)
+		if err != nil {
+			return errUpdateProgress
+		}
 	}
 	proof, err := json.Marshal(updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: kind, Body: body})
 	if err != nil || len(proof) > updateStoreMaxBytes {
@@ -223,15 +264,7 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 	}
 
 	// An inconclusive publication can be settled only by an independent hold.
-	defer func() {
-		if err != nil {
-			s.hold.mu.Lock()
-			if s.hold.failure == nil {
-				s.hold.failure = err
-			}
-			s.hold.mu.Unlock()
-		}
-	}()
+	defer func() { s.hold.failUpdatePublication(err) }()
 	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, seen.suffix)
 	if err != nil {
 		return errUpdatePartialState
@@ -244,6 +277,9 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 		return err
 	}
 	if revision > head {
+		if revision == 6 && ack.source.checkUpdateColdHolds(ctx) != nil {
+			return errUpdateProgress
+		}
 		log, err = s.cell.changeUpdateLog(ctx, s.hold, log, "", line)
 		if err != nil {
 			return errUpdatePartialState
@@ -257,4 +293,72 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 		return errUpdateStoreScope
 	}
 	return nil
+}
+
+func (c *Cell) checkUpdateDerived(ctx context.Context, key updateTxnKey, completed updateState, acked bool) ([]byte, error) {
+	raw, err := readUpdateStoreBytes(ctx, c.updateRecordPath(key.operation))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errUpdateProgress
+	}
+	record, err := decodeDerivedUpdateRecord(raw, key.operation)
+	intent, intentErr := c.readUpdateDerivedIntent(ctx, key)
+	if err != nil || intentErr != nil || !sameUpdateMetadata(record, intent) ||
+		(record.AckedGeneration != 0) != (acked && updateStateIndex(record.State) >= updateStateIndex(updateAcknowledged)) ||
+		record.State != updatePrepared && updateStateIndex(record.State) > updateStateIndex(completed) {
+		return nil, errUpdateProgress
+	}
+	return raw, nil
+}
+
+func (c *Cell) readUpdateDerivedIntent(ctx context.Context, key updateTxnKey) (*updateRecord, error) {
+	raw, err := readUpdateStoreBytes(ctx, c.updateIntentPath(key.operation))
+	if err != nil {
+		return nil, err
+	}
+	intent, err := decodeDerivedUpdateRecord(raw, key.operation)
+	if err != nil || intent.InstallationID != key.installation || intent.MaintenanceGeneration != key.generation ||
+		intent.State != updatePrepared || intent.AckedGeneration != 0 {
+		return nil, errUpdateProgress
+	}
+	return intent, nil
+}
+
+func (s updateStore) writeUpdateDerived(ctx context.Context, subject updateTxnSubject) error {
+	key := subject.key
+	if !s.checkUpdateStore(ctx) || key.installation != s.scope.InstallationID {
+		return errUpdateStoreScope
+	}
+	log, err := s.cell.readUpdateLog(ctx)
+	if err != nil || log.pending == nil || log.pending.Operation != "update" || log.updateID != key.operation {
+		return errUpdateProgress
+	}
+	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{})
+	if err != nil {
+		return err
+	}
+	seen, err := s.cell.observeUpdateProgress(ctx, log, subject)
+	if err != nil || seen.completed == "" {
+		return err
+	}
+	intent, err := s.cell.readUpdateDerivedIntent(ctx, key)
+	if err != nil {
+		return err
+	}
+	intent.State = seen.completed
+	if seen.acked {
+		intent.AckedGeneration = key.generation
+	}
+	next, err := json.Marshal(intent)
+	if err != nil {
+		return errUpdateProgress
+	}
+	if seen.cache == string(next) {
+		return nil
+	}
+	err = s.writeUpdateStoreRecord(ctx, s.cell.updateRecordPath(key.operation), append([]byte(nil), seen.cache...), next)
+	s.hold.failUpdatePublication(err)
+	return err
 }

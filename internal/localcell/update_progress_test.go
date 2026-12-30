@@ -4,12 +4,16 @@ package localcell
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const progressProofKind = "test-proof"
@@ -18,8 +22,10 @@ var progressProofBody = []byte{0, 0xff, 1}
 
 type updateProgressFixture struct {
 	updateStore
-	open, dir string
-	events    [updateTxnEventLimit]updateTxnEvent
+	open, dir   string
+	events      [updateTxnEventLimit]updateTxnEvent
+	preparation updatePreparation
+	intent      updateRecord
 }
 
 func newUpdateProgressFixture(t *testing.T) updateProgressFixture {
@@ -32,6 +38,12 @@ func newUpdateProgressFixture(t *testing.T) updateProgressFixture {
 		open:        journalUpdateTestOpen(preparation.OperationID),
 		dir:         s.cell.path("journal", "updates", preparation.OperationID),
 		events:      updateTxnFixture(updateTxnEventLimit).progress.entries,
+		preparation: preparation,
+		intent: updateRecord{
+			OperationID: preparation.OperationID, InstallationID: s.scope.InstallationID,
+			MaintenanceGeneration: preparation.Fence.Generation, Target: preparation.Target,
+			Channel: "unmanaged", LayoutVersion: LayoutVersion, PGMajor: 16, State: updatePrepared,
+		},
 	}
 	for i := range f.events {
 		event := &f.events[i]
@@ -39,6 +51,9 @@ func newUpdateProgressFixture(t *testing.T) updateProgressFixture {
 		event.subject.owner.fence = preparation.Fence
 		event.proof = ""
 	}
+	raw, err := json.Marshal(f.intent)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(s.cell.updateIntentPath(preparation.OperationID), raw, 0o600))
 	repairSeed(t, s.cell, f.open)
 	return f
 }
@@ -75,7 +90,21 @@ func (f updateProgressFixture) seed(t *testing.T, event updateTxnEvent, line str
 
 func (f updateProgressFixture) append(t *testing.T, event updateTxnEvent, line string) error {
 	t.Helper()
-	return f.appendUpdateProgress(t.Context(), event, line, progressProofKind, progressProofBody)
+	var ack updateFenceAcknowledgment
+	if event.link.revision == 6 {
+		ack = f.ack()
+	}
+	return f.appendUpdateProgress(t.Context(), event, line, progressProofKind, progressProofBody, ack)
+}
+
+func (f updateProgressFixture) ack() updateFenceAcknowledgment {
+	return updateFenceAcknowledgment{
+		InstallationID: f.scope.InstallationID, Fence: f.preparation.Fence,
+		Evaluator: update.EvaluatorIdentity(f.preparation.Witness), JournalRevision: f.preparation.StopEpoch,
+		Previous: updateProgressLink{f.events[4].link.id, f.events[4].link.revision},
+		source: &updateColdSource{cell: f.cell, hold: f.hold, installationID: f.scope.InstallationID,
+			revalidateHost: func(context.Context, string) error { return nil }},
+	}
 }
 
 func TestUpdateProgressEighteenLines(t *testing.T) {
@@ -265,7 +294,7 @@ func TestUpdateProgressAppendRefuses(t *testing.T) {
 				updateHoldCheck(t, f.hold.Close())
 				want = errUpdateStoreScope
 			}
-			if err := f.appendUpdateProgress(t.Context(), event, line, progressProofKind, body); !errors.Is(err, want) {
+			if err := f.appendUpdateProgress(t.Context(), event, line, progressProofKind, body, updateFenceAcknowledgment{}); !errors.Is(err, want) {
 				t.Fatalf("unadmitted append returned %v", err)
 			}
 			if updateLogContents(t, f.cell.path(repairLog)) != f.open {
@@ -334,6 +363,218 @@ func TestUpdateProgressWritesProofEventThenLine(t *testing.T) {
 			updateHoldCheck(t, f.append(t, event, line))
 			if updateLogContents(t, f.cell.path(repairLog)) != f.open+line {
 				t.Fatal("independent retry did not leave exactly one complete line")
+			}
+		})
+	}
+}
+
+func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
+	for _, row := range []string{"missing", "other_holder", "other_fence", "other_link", "unknown_evaluator", "unknown_revision",
+		"opaque_on_disk", "host_released", "host_cut_before_line", "typed"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			for _, event := range f.events[:5] {
+				updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+			}
+			event := f.events[5]
+			line := progressTestLine(event)
+			before := updateLogContents(t, f.cell.path(repairLog))
+			ack := f.ack()
+			hostCut := false
+			switch row {
+			case "missing":
+				ack = updateFenceAcknowledgment{}
+			case "other_holder":
+				updateHoldCheck(t, f.hold.Close())
+				f.updateStore = openUpdateStoreFixture(t, f.cell)
+			case "other_fence":
+				ack.Fence.Generation++
+			case "other_link":
+				ack.Previous.ID = "other-event"
+			case "unknown_evaluator":
+				ack.Evaluator = update.EvaluatorIdentity{}
+			case "unknown_revision":
+				ack.JournalRevision = 0
+			case "opaque_on_disk":
+				f.seed(t, event, line, true)
+				repairSeed(t, f.cell, before+line)
+				if _, err := f.observe(t); !errors.Is(err, errUpdateProgress) {
+					t.Fatal("opaque proof and six journal lines conferred acknowledgment")
+				}
+				return
+			case "typed", "host_released", "host_cut_before_line":
+				updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
+				const name = ".service-host.lock"
+				updateHoldCheck(t, os.WriteFile(f.cell.path(name), nil, 0o600))
+				host, err := lockfile.AcquireExisting(t.Context(), f.cell.cfg.Root, name)
+				updateHoldCheck(t, err)
+				t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
+				source := updateColdSource{cell: f.cell, hold: f.hold, installationID: f.scope.InstallationID,
+					revalidateHost: func(ctx context.Context, root string) error { return host.RevalidateAt(ctx, root, name) }}
+				ack, err = f.acknowledgeUpdateMaintenance(t.Context(), source, f.preparation, f.preparation.StopEpoch, event.subject)
+				updateHoldCheck(t, err)
+				if row == "host_released" {
+					updateHoldCheck(t, host.Close())
+				}
+				if row == "host_cut_before_line" {
+					save := syncFile
+					t.Cleanup(func() { syncFile = save })
+					syncFile = func(file *os.File) error {
+						if filepath.Dir(file.Name()) == f.dir {
+							hostCut = true
+							updateHoldCheck(t, host.Close())
+						}
+						return save(file)
+					}
+				}
+			}
+			err := f.appendUpdateProgress(t.Context(), event, line, "", nil, ack)
+			if row != "typed" {
+				if !errors.Is(err, errUpdateProgress) || updateLogContents(t, f.cell.path(repairLog)) != before {
+					t.Fatal("unbound acknowledgment changed the prefix")
+				}
+				_, err := os.Lstat(f.path("proof", 6))
+				if row == "host_cut_before_line" {
+					if !hostCut || err != nil {
+						t.Fatal("test did not lose the host lock during protected publication")
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("unbound acknowledgment wrote evidence")
+				}
+				return
+			}
+			updateHoldCheck(t, err)
+			var proof updateProgressProof
+			_, err = readUpdateProgressRecord(t.Context(), f.path("proof", 6), &proof)
+			updateHoldCheck(t, err)
+			body, err := json.Marshal(ack)
+			updateHoldCheck(t, err)
+			seen, err := f.observe(t)
+			updateHoldCheck(t, err)
+			if proof.Kind != updateAcknowledgmentProofKind || !bytes.Equal(proof.Body, body) || !seen.acked {
+				t.Fatal("completed event lost the exact held acknowledgment")
+			}
+		})
+	}
+}
+
+func TestUpdateDerivedCompletePairs(t *testing.T) {
+	f := newUpdateProgressFixture(t)
+	subject := f.events[0].subject
+	updateHoldCheck(t, f.append(t, f.events[0], progressTestLine(f.events[0])))
+	updateHoldCheck(t, f.writeUpdateDerived(t.Context(), subject))
+	if got, missing, err := f.cell.readDerivedUpdateRecord(subject.key.operation); err != nil || !missing || got != nil {
+		t.Fatal("incomplete first pair advanced the cache")
+	}
+	for i := 1; i < 7; i++ {
+		updateHoldCheck(t, f.append(t, f.events[i], progressTestLine(f.events[i])))
+		updateHoldCheck(t, f.writeUpdateDerived(t.Context(), subject))
+		got, missing, err := f.cell.readDerivedUpdateRecord(subject.key.operation)
+		want := f.intent
+		want.State = f.events[i-(i+1)%2].state
+		if i >= 5 {
+			want.AckedGeneration = subject.key.generation
+		}
+		if err != nil || missing || *got != want {
+			t.Fatalf("released reader did not see the last complete pair after event %d", i+1)
+		}
+	}
+}
+
+func TestUpdateDerivedObservation(t *testing.T) {
+	for _, row := range []string{"initial", "missing", "behind", "ahead", "same_stage_started", "foreign", "invented_ack"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			if row != "initial" {
+				prefix := f.open
+				for _, event := range f.events[:5] {
+					line := progressTestLine(event)
+					f.seed(t, event, line, true)
+					prefix += line
+				}
+				repairSeed(t, f.cell, prefix)
+			}
+			subject := f.events[0].subject
+			written := f.intent
+			ok := true
+			switch row {
+			case "ahead":
+				written.State, ok = updateCommitted, false
+			case "same_stage_started":
+				written.State, ok = updateAcknowledged, false
+			case "foreign":
+				written.MaintenanceGeneration++
+				ok = false
+			case "invented_ack":
+				written.AckedGeneration, ok = written.MaintenanceGeneration, false
+			}
+			path := f.cell.updateRecordPath(subject.key.operation)
+			raw, err := json.Marshal(written)
+			updateHoldCheck(t, err)
+			if row != "missing" {
+				updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+			}
+			if _, err := f.observe(t); (err == nil) != ok {
+				t.Fatal("derived cache gave the wrong admission decision")
+			}
+			if err := f.writeUpdateDerived(t.Context(), subject); (err == nil) != ok {
+				t.Fatal("derived cache gave the wrong write decision")
+			}
+			if !ok && updateLogContents(t, path) != string(raw) {
+				t.Fatal("refusal rewrote a derived cache it could not admit")
+			}
+		})
+	}
+}
+
+func TestUpdateDerivedPublicationCuts(t *testing.T) {
+	for _, first := range []string{"before_replace", "empty_pending", "partial_write", "complete_write", "after_file_sync", "after_replace", "after_directory_sync"} {
+		t.Run(first, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			for _, event := range f.events[:4] {
+				updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+			}
+			subject := f.events[0].subject
+			path := f.cell.updateRecordPath(subject.key.operation)
+			save := syncFile
+			t.Cleanup(func() { syncFile = save })
+			image := f.intent
+			image.State = updateMaintenanceRequested
+			raw, err := json.Marshal(image)
+			updateHoldCheck(t, err)
+			pending := f.cell.path("journal", ".pending-91")
+			visible := first == "after_replace" || first == "after_directory_sync"
+			switch first {
+			case "empty_pending":
+				updateHoldCheck(t, os.WriteFile(pending, nil, 0o600))
+			case "partial_write":
+				updateHoldCheck(t, os.WriteFile(pending, raw[:len(raw)/2], 0o600))
+			case "complete_write", "after_file_sync":
+				updateHoldCheck(t, os.WriteFile(pending, raw, 0o600))
+			case "after_replace", "after_directory_sync":
+				updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+			}
+			for cut := range 2 {
+				syncFile = func(file *os.File) error {
+					if (filepath.Base(file.Name()) == "operations.jsonl") == (visible || cut == 1) {
+						return errors.New("derived publication interrupted")
+					}
+					return save(file)
+				}
+				if err := f.writeUpdateDerived(t.Context(), subject); err == nil {
+					t.Fatal("derived writer accepted an inconclusive publication")
+				}
+				syncFile = save
+				if err := f.writeUpdateDerived(t.Context(), subject); err == nil {
+					t.Fatal("derived author settled its own cut")
+				}
+				updateHoldCheck(t, f.hold.Close())
+				f.updateStore = openUpdateStoreFixture(t, f.cell)
+			}
+			updateHoldCheck(t, f.writeUpdateDerived(t.Context(), subject))
+			record, missing, err := f.cell.readDerivedUpdateRecord(subject.key.operation)
+			if err != nil || missing || record.State != updateMaintenanceRequested || record.AckedGeneration != 0 {
+				t.Fatal("independent recovery lost the completed pair")
 			}
 		})
 	}

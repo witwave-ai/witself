@@ -9,7 +9,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 type updateLog struct {
@@ -22,6 +26,8 @@ type updateLog struct {
 	cleanup    *Interruption
 	competing  bool
 	tornOpener bool
+
+	closureLine string
 }
 
 // readUpdateLog observes the complete prefix and the cleanup mark. A holder
@@ -80,6 +86,13 @@ func (c *Cell) observeUpdateLog(ctx context.Context, f *os.File) (updateLog, err
 	if log.length != log.durableBytes+int64(len(log.tail))+log.padding {
 		return log, errUpdatePartialState
 	}
+	if log.updateComplete && log.pending == nil && !log.tornTail {
+		last := make([]byte, min(log.length, 64*1024))
+		if _, err := f.ReadAt(last, log.length-int64(len(last))); err != nil {
+			return log, errUpdatePartialState
+		}
+		log.closureLine = string(last[bytes.LastIndexByte(last[:len(last)-1], '\n')+1:])
+	}
 	if err := c.observeUpdateLogCleanup(ctx, &log); err != nil {
 		return log, err
 	}
@@ -127,6 +140,107 @@ type updateLogSuffix struct {
 	line        string
 }
 
+type updateFenceAcknowledgment struct {
+	InstallationID  string
+	Fence           maintenanceFence
+	Evaluator       update.EvaluatorIdentity
+	JournalRevision uint64
+	Previous        updateProgressLink
+	source          *updateColdSource
+}
+
+func (s updateStore) checkUpdateMaintenancePreparation(ctx context.Context, prep updatePreparation) error {
+	want, err := s.updatePreparationBytes(prep)
+	if err != nil || !s.checkUpdateStore(ctx) || prep.Owner.Evidence() != s.owner ||
+		privateDir(s.cell.path("journal", "updates"), false) != nil ||
+		privateDir(s.cell.path("journal", "updates", prep.OperationID), false) != nil {
+		return errUpdatePartialState
+	}
+	got, err := readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", prep.OperationID, "preparation.json"))
+	if err != nil || !bytes.Equal(got, want) {
+		return errUpdatePartialState
+	}
+	return nil
+}
+
+func (s updateStore) settleUpdateStoreRecord(ctx context.Context, path string, want []byte) error {
+	if syncUpdateJournalDirectory(filepath.Dir(path)) == nil {
+		if got, err := readUpdateStoreBytes(ctx, path); err == nil && bytes.Equal(got, want) && s.checkUpdateStore(ctx) {
+			return nil
+		}
+	}
+	return errUpdatePartialState
+}
+
+func (s updateStore) publishUpdateMaintenance(ctx context.Context, prep updatePreparation, log updateLog) (err error) {
+	if log.pending == nil || log.pending.Operation != "update" || log.updateID != prep.OperationID ||
+		s.checkUpdateMaintenancePreparation(ctx, prep) != nil {
+		return errUpdatePartialState
+	}
+	settled, err := s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{})
+	if err != nil || settled.pending == nil || settled.updateID != prep.OperationID {
+		return errUpdatePartialState
+	}
+	data := updateMaintenanceBytes(prep.Fence)
+	defer func() { s.hold.failUpdatePublication(err) }()
+	path := s.cell.path("journal", "maintenance.json")
+	got, err := readUpdateStoreBytes(ctx, path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s.writeUpdateStoreRecord(ctx, path, nil, data)
+	}
+	if err != nil || !bytes.Equal(got, data) {
+		return errMaintenanceFenceActive
+	}
+	return s.settleUpdateStoreRecord(ctx, path, data)
+}
+
+func currentUpdateEvaluator() (update.EvaluatorIdentity, error) {
+	pid := os.Getpid()
+	start, alive, err := processIdentity(pid)
+	witness, valid := update.PreparationWitnessFromLinuxLease(linuxRecordBoot(start), start, pid)
+	if err != nil || !alive || !valid {
+		return update.EvaluatorIdentity{}, errUpdatePartialState
+	}
+	return update.EvaluatorIdentity(witness), nil
+}
+
+func (s updateStore) acknowledgeUpdateMaintenance(ctx context.Context, source updateColdSource, prep updatePreparation, revision uint64, subject updateTxnSubject) (updateFenceAcknowledgment, error) {
+	var ack updateFenceAcknowledgment
+	if source.cell != s.cell || source.hold != s.hold || source.installationID != s.scope.InstallationID ||
+		subject.key != (updateTxnKey{s.scope.InstallationID, prep.OperationID, prep.Fence.Generation}) || subject.owner.fence != prep.Fence ||
+		revision != prep.StopEpoch || source.checkUpdateColdHolds(ctx) != nil || s.checkUpdateMaintenancePreparation(ctx, prep) != nil {
+		return ack, errUpdatePartialState
+	}
+	log, err := s.cell.readUpdateLog(ctx)
+	if err != nil {
+		return ack, errUpdatePartialState
+	}
+	seen, err := s.cell.observeUpdateProgress(ctx, log, subject)
+	head := seen.progress.head
+	if err != nil || head.revision != 5 {
+		return ack, errUpdatePartialState
+	}
+	if _, err := s.cell.settleUpdateLog(ctx, s.hold, log, seen.suffix); err != nil {
+		return ack, errUpdatePartialState
+	}
+	want := updateMaintenanceBytes(prep.Fence)
+	path := s.cell.path("journal", "maintenance.json")
+	if s.settleUpdateStoreRecord(ctx, path, want) != nil {
+		return ack, errMaintenanceFenceActive
+	}
+	if _, err := s.cell.observeUpdateStopped(ctx, source.installationID, updateColdProcessIdentity, new([3]ProcessRecord)); err != nil {
+		return ack, err
+	}
+	evaluator, err := currentUpdateEvaluator()
+	if err != nil || source.checkUpdateColdHolds(ctx) != nil {
+		return ack, errUpdatePartialState
+	}
+	if got, err := readUpdateStoreBytes(ctx, path); err != nil || !bytes.Equal(got, want) {
+		return ack, errMaintenanceFenceActive
+	}
+	return updateFenceAcknowledgment{s.scope.InstallationID, prep.Fence, evaluator, revision, updateProgressLink{head.id, head.revision}, &source}, nil
+}
+
 // updateSettled attests the terminal settlement of one operation. The step
 // that settles will be its only maker.
 type updateSettled struct{ operationID string }
@@ -136,6 +250,7 @@ type updateSettled struct{ operationID string }
 type updateLogClosure struct {
 	hold    *UpdateHold
 	settled updateSettled
+	line    string
 }
 
 const errUpdateLogTornOpener fixedCause = "torn local cell journal opener requires whole-cell repair"
@@ -161,13 +276,30 @@ func (c *Cell) settleUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 }
 
 func (c *Cell) closeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, proof updateLogClosure) (updateLog, error) {
-	if proof.hold == nil || proof.hold != hold || proof.settled.operationID == "" {
+	if proof.hold == nil || proof.hold != hold || proof.settled.operationID == "" || !validUpdateEndLine(proof.line) {
 		return updateLog{}, errUpdatePartialState
 	}
-	return c.changeUpdateLog(ctx, hold, seen, proof.settled.operationID, "")
+	return c.changeUpdateLog(ctx, hold, seen, proof.settled.operationID, proof.line)
 }
 
-func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, endID, appendLine string) (updateLog, error) {
+func validUpdateEndLine(line string) bool {
+	entry, _, wire := decodeJournalUpdate([]byte(line))
+	return line != "" && len(line) <= 64*1024 && strings.IndexByte(line, '\n') == len(line)-1 &&
+		wire && entry.Operation == "update" && entry.Step == "operation" && entry.State == "done" &&
+		!entry.At.IsZero() && entry.At.Location() == time.UTC
+}
+
+func (h *UpdateHold) failUpdatePublication(err error) {
+	if err != nil {
+		h.mu.Lock()
+		if h.failure == nil {
+			h.failure = err
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, endID, appendLine string) (_ updateLog, err error) {
 	if hold == nil || hold.root != c.cfg.Root {
 		return updateLog{}, errUpdatePartialState
 	}
@@ -199,13 +331,15 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		!sameUpdateLogFile(current.nameFile, named) || !c.sameUpdateLogDirectory(current.directory) {
 		return updateLog{}, errUpdatePartialState
 	}
-	if endID != "" {
-		data, err := c.writeUpdateJournalEnd(f, current.journalProgress, endID)
-		if err != nil {
-			return updateLog{}, err
+	if endID != "" && (current.updateID != endID || !c.updateFenceAbsent()) {
+		return updateLog{}, errUpdatePartialState
+	}
+	defer func() {
+		if err != nil && hold.failure == nil {
+			hold.failure = err
 		}
-		_, _ = current.prefix.Write(data)
-	} else if appendLine != "" {
+	}()
+	if appendLine != "" {
 		if current.tornTail || current.pending == nil || current.pending.Operation != "update" {
 			return updateLog{}, errUpdatePartialState
 		}

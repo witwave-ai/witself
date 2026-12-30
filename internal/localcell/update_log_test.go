@@ -8,8 +8,12 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
 
 func TestUpdateLogEveryPrefixAndTornLine(t *testing.T) {
@@ -419,7 +423,9 @@ func TestUpdateLogSettlementRetriesInterruptedBarrier(t *testing.T) {
 				t.Fatal("interruption destroyed or hid the surviving open prefix")
 			}
 			fail, events = "", nil
-			if _, err := c.settleUpdateLog(t.Context(), hold, surviving, updateLogSuffix{}); err != nil {
+			updateHoldCheck(t, hold.Close())
+			fresh := updateLogHoldFixture(t, c)
+			if _, err := c.settleUpdateLog(t.Context(), fresh, surviving, updateLogSuffix{}); err != nil {
 				t.Fatal(err)
 			}
 			if strings.Join(events, "/") != "file/directory" || updateLogContents(t, c.path(repairLog)) != open {
@@ -457,11 +463,11 @@ func TestUpdateLogSettlementRereadsSyncedBytes(t *testing.T) {
 func TestUpdateLogClosureRequiresProofAndOpenOperation(t *testing.T) {
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	done := journalUpdateTestStep("operation", "done")
-	for _, kind := range []string{"wrong_operation", "wrong_hold", "present_fence", "torn_tail", "competing_operation"} {
+	for _, kind := range []string{"wrong_operation", "wrong_hold", "wrong_line", "present_fence", "torn_tail", "competing_operation"} {
 		t.Run(kind, func(t *testing.T) {
 			c, _ := unitCell(t)
 			hold := updateLogHoldFixture(t, c)
-			proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}}
+			proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}, line: done}
 			contents := open
 			switch kind {
 			case "wrong_operation":
@@ -469,6 +475,8 @@ func TestUpdateLogClosureRequiresProofAndOpenOperation(t *testing.T) {
 			case "wrong_hold":
 				other, _ := unitCell(t)
 				proof.hold = updateLogHoldFixture(t, other)
+			case "wrong_line":
+				proof.line = journalUpdateTestStep("acknowledged", "done")
 			case "present_fence":
 				fence := c.path("journal", "maintenance.json")
 				payload := `{"generation":2,"operation_id":"Update_1-a","since":"2026-01-02T03:04:05Z"}`
@@ -502,13 +510,13 @@ func TestUpdateLogClosureWritesExactlyOneEnd(t *testing.T) {
 	path := c.path(repairLog)
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	repairSeed(t, c, open)
-	proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}}
+	proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}, line: journalUpdateTestStep("operation", "done")}
 	closed, err := c.closeUpdateLog(t.Context(), hold, updateLogObserve(t, c), proof)
 	if err != nil || closed.pending != nil || closed.tornTail || !closed.updateComplete || closed.updateID != journalUpdateTestID {
 		t.Fatalf("closer did not return the settled end: %v", err)
 	}
 	contents := updateLogContents(t, path)
-	if !strings.HasPrefix(contents, open) || !strings.HasSuffix(contents, "\n") ||
+	if contents != open+proof.line || closed.closureLine != proof.line ||
 		strings.Count(contents, "\"update_id\":") != 1 || strings.Count(contents, "\"step\":\"operation\",\"state\":\"done\"") != 1 {
 		t.Fatal("closer did not append a single end line without an ID")
 	}
@@ -527,7 +535,7 @@ func TestUpdateLogClosureSettlesVisibleEndAfterSyncFails(t *testing.T) {
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	repairSeed(t, c, open)
 	seen := updateLogObserve(t, c)
-	proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}}
+	proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}, line: journalUpdateTestStep("operation", "done")}
 	save := syncFile
 	t.Cleanup(func() { syncFile = save })
 	fail := true
@@ -558,7 +566,12 @@ func TestUpdateLogClosureSettlesVisibleEndAfterSyncFails(t *testing.T) {
 		t.Fatal("stale open observation appended an extra outer end")
 	}
 	resynced = false
-	if _, err := c.settleUpdateLog(t.Context(), hold, visible, updateLogSuffix{}); err != nil || !resynced {
+	if _, err := c.settleUpdateLog(t.Context(), hold, visible, updateLogSuffix{}); err == nil || resynced {
+		t.Fatal("closer settled its own inconclusive end")
+	}
+	updateHoldCheck(t, hold.Close())
+	fresh := updateLogHoldFixture(t, c)
+	if _, err := c.settleUpdateLog(t.Context(), fresh, visible, updateLogSuffix{}); err != nil || !resynced {
 		t.Fatal("successor relied on a visible outer end without settling it")
 	}
 	if updateLogContents(t, path) != contents {
@@ -688,5 +701,295 @@ func TestUpdateLogProgressAppendRereadsSyncedBytes(t *testing.T) {
 	}
 	if updateLogContents(t, c.path(repairLog)) != changed {
 		t.Fatal("test never changed the synced bytes")
+	}
+}
+
+func updateMaintenanceStoreFixture(t *testing.T) (updateStore, updatePreparation) {
+	t.Helper()
+	s := newUpdateStoreFixture(t)
+	prep := updateStorePreparationFixture(t, &s)
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), prep))
+	repairSeed(t, s.cell, journalUpdateTestOpen(prep.OperationID))
+	return s, prep
+}
+
+func TestUpdateMaintenancePublicationAuthority(t *testing.T) {
+	for _, row := range []string{"closed", "wrong_operation", "forged_observation", "preparation_mismatch", "changed_prefix", "torn_suffix"} {
+		t.Run(row, func(t *testing.T) {
+			s, prep := updateMaintenanceStoreFixture(t)
+			open := journalUpdateTestOpen(prep.OperationID)
+			switch row {
+			case "closed":
+				repairSeed(t, s.cell, open+journalUpdateTestStep("operation", "done"))
+			case "wrong_operation", "forged_observation":
+				repairSeed(t, s.cell, journalUpdateTestOpen("other-operation"))
+			case "preparation_mismatch":
+				prep.Fence.Since = prep.Fence.Since.Add(time.Second)
+			case "torn_suffix":
+				repairSeed(t, s.cell, open+"{")
+			}
+			log := updateLogObserve(t, s.cell)
+			switch row {
+			case "changed_prefix":
+				repairSeed(t, s.cell, strings.Replace(open, "2026-", "2027-", 1))
+			case "forged_observation":
+				log.updateID = prep.OperationID
+			}
+			if err := s.publishUpdateMaintenance(t.Context(), prep, log); err == nil {
+				t.Fatal("unauthenticated journal or preparation published the fence")
+			}
+			if _, err := os.Lstat(s.cell.path("journal", "maintenance.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("refused fence publication changed the leaf")
+			}
+		})
+	}
+}
+
+func TestUpdateMaintenancePublicationExactBytes(t *testing.T) {
+	for _, row := range []string{"operation", "generation", "time", "byte_spelling"} {
+		t.Run(row, func(t *testing.T) {
+			s, prep := updateMaintenanceStoreFixture(t)
+			fence := prep.Fence
+			switch row {
+			case "operation":
+				fence.OperationID = "other-operation"
+			case "generation":
+				fence.Generation++
+			case "time":
+				fence.Since = fence.Since.Add(time.Nanosecond)
+			}
+			raw := updateMaintenanceBytes(fence)
+			if row == "byte_spelling" {
+				raw = append(raw, '\n')
+			}
+			path := s.cell.path("journal", "maintenance.json")
+			updateHoldCheck(t, testWriteFile(path, raw, 0o600))
+			savedSync := syncUpdateJournalDirectory
+			t.Cleanup(func() { syncUpdateJournalDirectory = savedSync })
+			dirs := 0
+			syncUpdateJournalDirectory = func(dir string) error {
+				dirs++
+				return savedSync(dir)
+			}
+			if err := s.publishUpdateMaintenance(t.Context(), prep, updateLogObserve(t, s.cell)); err == nil {
+				t.Fatal("nonmatching fence bytes were accepted")
+			}
+			if dirs != 1 {
+				t.Fatal("nonmatching fence was synced")
+			}
+			if got := updateLogContents(t, path); got != string(raw) {
+				t.Fatal("fence refusal overwrote observed evidence")
+			}
+		})
+	}
+}
+
+func TestUpdateMaintenanceAcknowledgment(t *testing.T) {
+	for _, row := range []string{"held", "early_mint", "unproven_prefix", "host_released", "pair_released", "live_lease", "stale_lease", "unknown_lease", "wrong_operation", "wrong_revision", "missing_fence", "event5_barrier", "prefix_barrier", "fence_barrier", "fence_replaced"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			s, prep := f.updateStore, f.preparation
+			c := s.cell
+			updateHoldCheck(t, s.publishUpdateMaintenance(t.Context(), prep, updateLogObserve(t, c)))
+			for i, event := range f.events[:5] {
+				if i == 4 && row == "early_mint" {
+					break
+				}
+				updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+			}
+			const name = ".service-host.lock"
+			updateHoldCheck(t, os.WriteFile(c.path(name), nil, 0o600))
+			host, err := lockfile.AcquireExisting(t.Context(), c.cfg.Root, name)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
+			source := updateColdSource{cell: c, hold: s.hold, installationID: s.scope.InstallationID,
+				revalidateHost: func(ctx context.Context, root string) error { return host.RevalidateAt(ctx, root, name) }}
+			rev := prep.StopEpoch
+			want := error(errUpdatePartialState)
+			switch row {
+			case "held":
+				want = nil
+			case "unproven_prefix":
+				updateHoldCheck(t, os.Remove(f.path("proof", 5)))
+			case "host_released":
+				updateHoldCheck(t, host.Close())
+			case "pair_released":
+				updateHoldCheck(t, s.hold.Close())
+			case "live_lease", "stale_lease", "unknown_lease":
+				want = errUpdateHostUnproven
+				updateHoldCheck(t, os.Mkdir(c.path("service"), 0o700))
+				path := c.path("service", "lease.json")
+				if row == "unknown_lease" {
+					updateHoldCheck(t, os.WriteFile(path, []byte("{"), 0o600))
+					break
+				}
+				pid := os.Getpid()
+				start, live, err := processIdentity(pid)
+				updateHoldCheck(t, err)
+				if !live {
+					t.Fatal("fixture process was not live")
+				}
+				lease := serviceLeaseIdentity{Version: 1, BootID: linuxRecordBoot(start), StartIdentity: start, PID: pid,
+					Owner: strconv.Itoa(os.Geteuid()), InstallationID: s.scope.InstallationID}
+				if row == "stale_lease" {
+					want = nil
+					lease.BootID = updateStoppedEarlierBoot
+					lease.StartIdentity = updateStoppedEarlierBoot + ":14"
+				}
+				updateHoldCheck(t, writeAtomic(path, lease, nil))
+			case "wrong_operation":
+				repairSeed(t, c, journalUpdateTestOpen("other-operation"))
+			case "wrong_revision":
+				rev++
+			case "missing_fence":
+				want = errMaintenanceFenceActive
+				updateHoldCheck(t, os.Remove(c.path("journal", "maintenance.json")))
+			case "event5_barrier":
+				savedSync := syncFile
+				t.Cleanup(func() { syncFile = savedSync })
+				syncFile = func(*os.File) error { return errors.New("cut before event five file sync") }
+			case "prefix_barrier", "fence_barrier":
+				cut := 1
+				if row == "fence_barrier" {
+					want, cut = errMaintenanceFenceActive, 2
+				}
+				savedSync := syncUpdateJournalDirectory
+				t.Cleanup(func() { syncUpdateJournalDirectory = savedSync })
+				syncs := 0
+				syncUpdateJournalDirectory = func(dir string) error {
+					syncs++
+					if syncs == cut {
+						return errors.New("cut before maintenance durability")
+					}
+					return savedSync(dir)
+				}
+			case "fence_replaced":
+				want = errMaintenanceFenceActive
+				check, calls := source.revalidateHost, 0
+				source.revalidateHost = func(ctx context.Context, root string) error {
+					calls++
+					if calls == 2 {
+						updateHoldCheck(t, os.Remove(c.path("journal", "maintenance.json")))
+					}
+					return check(ctx, root)
+				}
+			}
+			ack, err := s.acknowledgeUpdateMaintenance(t.Context(), source, prep, rev, f.events[0].subject)
+			if !errors.Is(err, want) {
+				t.Fatalf("acknowledgment refused with %v, want %v", err, want)
+			}
+			if want != nil {
+				if ack != (updateFenceAcknowledgment{}) {
+					t.Fatal("refusal returned acknowledgment authority")
+				}
+				return
+			}
+			previous := f.events[4].link
+			if ack.Fence != prep.Fence || ack.JournalRevision != prep.StopEpoch || ack.InstallationID != s.scope.InstallationID ||
+				ack.Evaluator.PID != os.Getpid() || ack.source == nil || ack.source.hold != s.hold ||
+				ack.Previous != (updateProgressLink{previous.id, previous.revision}) {
+				t.Fatal("acknowledgment omitted fence, evaluator, held pair or journal identity")
+			}
+		})
+	}
+}
+
+func TestUpdateMaintenancePublicationDoubleCut(t *testing.T) {
+	// Disk images around the shared atomic writer's pending name and rename.
+	// The live recovery below interrupts the actual reopen and sync barriers.
+	for _, first := range []string{"before_write", "empty_pending", "partial_write", "complete_write", "after_file_sync", "after_rename", "after_directory_sync"} {
+		t.Run(first, func(t *testing.T) {
+			for _, second := range []string{"log_file", "log_directory", "fence_file", "fence_directory"} {
+				visible := first == "after_rename" || first == "after_directory_sync"
+				if visible && second == "fence_file" || !visible && second == "fence_directory" {
+					continue // Only an absent fence runs the atomic writer.
+				}
+				t.Run(second, func(t *testing.T) {
+					s, prep := updateMaintenanceStoreFixture(t)
+					c := s.cell
+					path := c.path("journal", "maintenance.json")
+					want := updateMaintenanceBytes(prep.Fence)
+					switch first {
+					case "empty_pending":
+						updateHoldCheck(t, os.WriteFile(c.path("journal", ".pending-91"), nil, 0o600))
+					case "partial_write":
+						updateHoldCheck(t, os.WriteFile(c.path("journal", ".pending-91"), want[:len(want)/2], 0o600))
+					case "complete_write", "after_file_sync":
+						updateHoldCheck(t, os.WriteFile(c.path("journal", ".pending-91"), want, 0o600))
+					case "after_rename", "after_directory_sync":
+						updateHoldCheck(t, os.WriteFile(path, want, 0o600))
+					}
+					updateHoldCheck(t, s.hold.Close())
+
+					recovery := openUpdateStoreFixture(t, c)
+					seen := updateLogObserve(t, c)
+					realFile, realDir := syncFile, syncUpdateJournalDirectory
+					t.Cleanup(func() { syncFile, syncUpdateJournalDirectory = realFile, realDir })
+					cut := errors.New("interrupted maintenance publication")
+					files, dirs, hits := 0, 0, 0
+					syncFile = func(f *os.File) error {
+						files++
+						if second == "log_file" && files == 1 || second == "fence_file" && files == 2 {
+							hits++
+							return cut
+						}
+						return realFile(f)
+					}
+					syncUpdateJournalDirectory = func(dir string) error {
+						dirs++
+						if second == "log_directory" && dirs == 1 || second == "fence_directory" && dirs == 2 {
+							hits++
+							return cut
+						}
+						return realDir(dir)
+					}
+					if err := recovery.publishUpdateMaintenance(t.Context(), prep, seen); err == nil || hits != 1 {
+						t.Fatal("interrupted publication bypassed its named durability barrier")
+					}
+					syncFile, syncUpdateJournalDirectory = realFile, realDir
+					if err := recovery.publishUpdateMaintenance(t.Context(), prep, seen); err == nil {
+						t.Fatal("an inconclusive publisher retried under the same hold")
+					}
+					if got, err := os.ReadFile(path); visible && (err != nil || string(got) != string(want)) ||
+						!visible && !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("interruption changed the surviving fence image")
+					}
+					updateHoldCheck(t, recovery.hold.Close())
+
+					last := openUpdateStoreFixture(t, c)
+					updateHoldCheck(t, last.publishUpdateMaintenance(t.Context(), prep, updateLogObserve(t, c)))
+					fence, err := c.readMaintenanceFence(t.Context())
+					if err != nil || fence == nil || *fence != prep.Fence || updateLogContents(t, path) != string(want) {
+						t.Fatal("fresh holder recovered different maintenance evidence")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestUpdateMaintenancePublicationRereadsExistingBytes(t *testing.T) {
+	s, prep := updateMaintenanceStoreFixture(t)
+	c := s.cell
+	seen := updateLogObserve(t, c)
+	updateHoldCheck(t, s.publishUpdateMaintenance(t.Context(), prep, seen))
+	foreign := prep.Fence
+	foreign.Generation++
+	raw := updateMaintenanceBytes(foreign)
+	savedSync := syncUpdateJournalDirectory
+	t.Cleanup(func() { syncUpdateJournalDirectory = savedSync })
+	dirs := 0
+	syncUpdateJournalDirectory = func(dir string) error {
+		dirs++
+		if err := savedSync(dir); err != nil {
+			return err
+		}
+		if dirs == 2 {
+			return os.WriteFile(c.path("journal", "maintenance.json"), raw, 0o600)
+		}
+		return nil
+	}
+	if err := s.publishUpdateMaintenance(t.Context(), prep, seen); err == nil || dirs != 2 {
+		t.Fatal("syncing the existing fence did not require its reopened exact bytes")
 	}
 }

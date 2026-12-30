@@ -315,6 +315,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const log = "internal/localcell/update_log.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const progress = "internal/localcell/update_progress.go"
+	const terminal = "internal/localcell/update_terminal.go"
 	projectionOwners := []string{
 		"(*updateSession).projectEntry", "(*updateSession).projectBinding", "(*updateSession).projectUpdateName", "(*updateSession).projectionCheck",
 		"(*updateSession).projectServiceBinding", "projectionPair", "projectionRelease", "projectionEntryState", "projectionBindingState", "settleProjection",
@@ -385,7 +386,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != host || owner != "WithUpdateHost"
 					case "updateSettled":
 						// No step settles an operation yet, so nothing may attest it.
-						referenced = path != log || owner != "updateSettled" && owner != "updateLogClosure"
+						settledParameter := path == terminal && owner == "(updateStore).advanceUpdateTerminal" && isFunction &&
+							slices.ContainsFunc(function.Type.Params.List, func(field *ast.Field) bool { return field.Type == id })
+						referenced = !settledParameter && (path != log || owner != "updateSettled" && owner != "updateLogClosure")
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "RevalidateInstallation":
@@ -573,6 +576,7 @@ func updateProbeEntryForwarding(expression ast.Expr, role string) *ast.SelectorE
 // approved references are the pointer types on their named fields.
 func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 	var fields []*ast.Field
+	fieldName := "hold"
 	switch declaration := node.(type) {
 	case *ast.FuncDecl:
 		if path == "internal/localcell/update_store.go" && owner == "newUpdateStore" ||
@@ -580,14 +584,18 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 			path == "internal/localcell/update_log.go" && slices.Contains([]string{"(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog"}, owner) {
 			fields = declaration.Type.Params.List
 		}
+		if path == "internal/localcell/update_log.go" && owner == "(*UpdateHold).failUpdatePublication" {
+			fields, fieldName = declaration.Recv.List, "h"
+		}
 	case *ast.TypeSpec:
 		if structure, ok := declaration.Type.(*ast.StructType); ok && (path == "internal/localcell/update_store.go" && owner == "updateStore" ||
-			path == "internal/localcell/update_log.go" && owner == "updateLogClosure") {
+			path == "internal/localcell/update_log.go" && owner == "updateLogClosure" ||
+			path == "internal/localcell/update_terminal.go" && owner == "updateTerminalRemoval") {
 			fields = structure.Fields.List
 		}
 	}
 	for _, field := range fields {
-		if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == "hold" {
+		if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == fieldName {
 			identifier, _ := pointer.X.(*ast.Ident)
 			return identifier
 		}

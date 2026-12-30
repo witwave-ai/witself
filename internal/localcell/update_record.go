@@ -301,13 +301,18 @@ func (c *Cell) readDerivedUpdateRecord(id string) (*updateRecord, bool, error) {
 	if err != nil || len(data) > 1<<20 {
 		return nil, false, errUpdatePartialState
 	}
+	record, err := decodeDerivedUpdateRecord(data, id)
+	return record, false, err
+}
+
+func decodeDerivedUpdateRecord(data []byte, id string) (*updateRecord, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var record updateRecord
 	if err := decoder.Decode(&record); err != nil || decoder.Decode(new(any)) != io.EOF || validateUpdateRecord(&record) != nil || record.OperationID != id {
-		return nil, false, errUpdatePartialState
+		return nil, errUpdatePartialState
 	}
-	return &record, false, nil
+	return &record, nil
 }
 
 // reconcileUpdateRecord requires the root lock and re-reads the durable journal
