@@ -101,6 +101,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["PublishActivationIntent"] = true
 	helpers["PublishActivationCommit"] = true
 	helpers["ValidOperationIdentifier"] = true
+	helpers["ValidAttemptIdentifier"] = true
+	helpers["ValidProcessNumber"] = true
 	helpers["ValidSet"] = true
 	helpers["BindingCommitment"] = true
 	helpers["ClassifyStageClaim"] = true
@@ -440,6 +442,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_activation_intent", `func shipped(session any) { _ = session.PublishActivationIntent }`, "", true},
 		{"shipped_activation_commit", `func shipped(session any) { _ = session.PublishActivationCommit }`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
+		{"shipped_update_attempt", `var result = update.ValidAttemptIdentifier`, "", true},
+		{"shipped_update_pid", `var result = update.ValidProcessNumber`, "", true},
 		{"shipped_stage_claim_classifier", `var result = update.ClassifyStageClaim`, "", true},
 		{"shipped_stage_ticket_place", `var result = update.StageTicket.SweepPlace`, "", true},
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},

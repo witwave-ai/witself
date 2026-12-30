@@ -8,6 +8,8 @@ import (
 	"io"
 	"math"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const liveEvidenceLimit = 16 * 1024
@@ -17,6 +19,11 @@ const liveEvidenceLimit = 16 * 1024
 func AddressFingerprint(address string) string {
 	digest := sha256.Sum256([]byte(address))
 	return base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+func validProofFingerprint(value string) bool {
+	digest, err := base64.RawURLEncoding.DecodeString(value)
+	return err == nil && len(digest) == sha256.Size && base64.RawURLEncoding.EncodeToString(digest) == value
 }
 
 // LiveRole describes one admitted launch and the address its session must have.
@@ -95,6 +102,8 @@ type liveJudgement struct {
 	delivery, hold, last, until, sampledAt time.Time
 	limit                                  time.Duration
 	moment                                 LiveMoment
+	random                                 io.Reader
+	round                                  string
 	reason                                 LiveReason
 	record                                 liveRecord
 }
@@ -102,12 +111,13 @@ type liveJudgement struct {
 // NewLiveJudge produces both bindings together. Challenges use unpadded
 // base64url to carry arbitrary random bytes in the binding's string field.
 func NewLiveJudge(plan LivePlan, random io.Reader) (*LiveJudge, LiveReason) {
-	p := &liveJudgement{delivery: plan.DeliveryDeadline, hold: plan.HoldDeadline, limit: plan.SampleLimit}
+	p := &liveJudgement{delivery: plan.DeliveryDeadline, hold: plan.HoldDeadline, limit: plan.SampleLimit, random: random}
 	c := plan.Candidate
 	p.record = liveRecord{Version: Version, Installation: plan.Installation, Operation: plan.Operation,
 		Generation: plan.Generation, Candidate: c.Identity, Database: c.Database, Marker: c.Marker,
 		DefaultAccount: c.DefaultAccount, Core: plan.Core, Sync: plan.Sync, PostmasterStart: plan.PostmasterStart}
-	if random == nil || p.delivery.IsZero() || !p.delivery.Before(p.hold) || p.limit <= 0 || c.Role == "" {
+	if random == nil || p.delivery.IsZero() || !p.delivery.Before(p.hold) ||
+		p.limit <= 0 || p.limit > updateProbeTimeout || c.Role == "" {
 		return nil, LiveInvalidPlan
 	}
 	var randomBytes [2 * sha256.Size]byte
@@ -118,7 +128,7 @@ func NewLiveJudge(plan LivePlan, random io.Reader) (*LiveJudge, LiveReason) {
 		return nil, LiveRepeatedChallenge
 	}
 	for i, role := range [...]LiveRole{plan.Server, plan.Worker} {
-		if role.Peer.Network == "" || role.Peer.Address == "" {
+		if role.Peer.Network == "" || !validProofFingerprint(role.Peer.Address) {
 			return nil, LiveInvalidPlan
 		}
 		name := [2]string{ServerRole, WorkerRole}[i]
@@ -137,7 +147,7 @@ func NewLiveJudge(plan LivePlan, random io.Reader) (*LiveJudge, LiveReason) {
 	}
 	// Every backend that an answer can name must leave a valid, bounded record.
 	widest := p.record
-	widest.Roles[0].BackendPID, widest.Roles[1].BackendPID = math.MaxInt64, math.MaxInt64-1
+	widest.Roles[0].BackendPID, widest.Roles[1].BackendPID = math.MaxInt32, math.MaxInt32-1
 	raw := widest.canonical()
 	if !widest.valid() || len(raw) > liveEvidenceLimit ||
 		bytes.Contains(raw, []byte(p.want[0].Binding.Challenge)) || bytes.Contains(raw, []byte(p.want[1].Binding.Challenge)) {
@@ -157,12 +167,12 @@ func liveRoleIndex(role string) int {
 	}
 }
 
-// Binding returns the challenge and complete binding for an admitted role.
-func (p *liveJudgement) Binding(role string) (Binding, bool) {
+// Grant returns the binding and delivery deadline for an admitted role.
+func (p *liveJudgement) Grant(role string) (Grant, bool) {
 	if i := liveRoleIndex(role); i >= 0 {
-		return p.want[i].Binding, true
+		return Grant{Binding: p.want[i].Binding, Expires: p.delivery}, true
 	}
-	return Binding{}, false
+	return Grant{}, false
 }
 
 func (p *liveJudgement) fail(reason LiveReason) LiveReason {
@@ -196,7 +206,7 @@ func (p *liveJudgement) AcceptAnswer(role string, answer Answer, now time.Time) 
 	}
 	want, backend := p.want[i], answer.Proof.BackendPID
 	want.Proof.BackendPID = backend
-	if answer != want || backend <= 0 || p.answered[1-i] && backend == p.want[1-i].Proof.BackendPID {
+	if answer != want || !update.ValidProcessNumber(backend) || p.answered[1-i] && backend == p.want[1-i].Proof.BackendPID {
 		return p.fail(LiveWrongAnswer)
 	}
 	p.want[i], p.record.Roles[i].BackendPID, p.answered[i] = want, backend, true
@@ -207,16 +217,25 @@ func (p *liveJudgement) AcceptAnswer(role string, answer Answer, now time.Time) 
 func (p *liveJudgement) Ask(moment LiveMoment, now time.Time) (HoldRequest, LiveReason) {
 	status := p.Status(now)
 	if status.Reason != LivePending && status.Reason != LiveOK {
-		return 0, status.Reason
+		return HoldRequest{}, status.Reason
 	}
 	if !p.bothAnswered() {
-		return 0, p.fail(LiveMissingAnswer)
+		return HoldRequest{}, p.fail(LiveMissingAnswer)
 	}
 	if moment > BeforeCommit || moment != p.moment+1 || p.moment != 0 && (!p.sampled[0] || !p.sampled[1]) {
-		return 0, p.fail(LiveMomentOrder)
+		return HoldRequest{}, p.fail(LiveMomentOrder)
 	}
+	var randomBytes [sha256.Size]byte
+	if _, err := io.ReadFull(p.random, randomBytes[:]); err != nil {
+		return HoldRequest{}, p.fail(LiveChallengeFailed)
+	}
+	round := base64.RawURLEncoding.EncodeToString(randomBytes[:])
+	if round == p.round || round == p.want[0].Binding.Challenge || round == p.want[1].Binding.Challenge {
+		return HoldRequest{}, p.fail(LiveRepeatedChallenge)
+	}
+	p.round = round
 	p.moment, p.until, p.sampled = moment, now.Add(p.limit), [2]bool{}
-	return RequestSample, LiveOK
+	return HoldRequest{Kind: RequestSample, Round: round}, LiveOK
 }
 
 // AcceptSample compares the next observation with the exact answer on the
@@ -242,7 +261,7 @@ func (p *liveJudgement) AcceptSample(role string, sample Sample, now time.Time) 
 	}
 	answer := p.want[i]
 	proof := answer.Proof
-	want := Sample{Version: answer.Version, Binding: answer.Binding, Sequence: uint64(p.moment),
+	want := Sample{Version: answer.Version, Binding: answer.Binding, Sequence: uint64(p.moment), Round: p.round,
 		BackendPID: proof.BackendPID, PostmasterStart: proof.PostmasterStart, Marker: proof.Marker,
 		Database: proof.Database, Role: proof.Role, SessionRole: proof.SessionRole, ReadOnly: proof.ReadOnly}
 	if sample != want {
@@ -348,21 +367,21 @@ func (r liveRecord) canonical() []byte {
 
 func (r liveRecord) valid() bool {
 	s, w := r.Roles[0], r.Roles[1]
-	if r.Version != Version || r.Generation == 0 || !r.Marker.valid() || r.Core <= 0 || r.Sync <= 0 ||
+	if r.Version != Version || !update.ValidOperationIdentifier(r.Operation, r.Generation) ||
+		!r.Marker.valid() || r.Core <= 0 || r.Sync <= 0 ||
 		r.PostmasterStart <= 0 || s.Instance == w.Instance || s.Attempt == w.Attempt ||
 		s.BackendPID == w.BackendPID || s.ChallengeSHA256 == w.ChallengeSHA256 {
 		return false
 	}
-	for _, member := range [...]string{r.Installation, r.Operation, r.Candidate, r.Database, r.DefaultAccount,
-		s.Image, w.Image, s.Instance, w.Instance, s.Attempt, w.Attempt} {
+	for _, member := range [...]string{r.Installation, r.Candidate, r.Database, r.DefaultAccount,
+		s.Image, w.Image, s.Instance, w.Instance} {
 		if !liveRecordMember(member) {
 			return false
 		}
 	}
 	for i, role := range r.Roles {
-		digest, err := base64.RawURLEncoding.Strict().DecodeString(role.ChallengeSHA256)
-		if role.Role != [2]string{ServerRole, WorkerRole}[i] || role.BackendPID <= 0 || err != nil ||
-			len(digest) != sha256.Size || base64.RawURLEncoding.EncodeToString(digest) != role.ChallengeSHA256 {
+		if role.Role != [2]string{ServerRole, WorkerRole}[i] || !update.ValidProcessNumber(role.BackendPID) ||
+			!update.ValidAttemptIdentifier(role.Attempt) || !validProofFingerprint(role.ChallengeSHA256) {
 			return false
 		}
 	}

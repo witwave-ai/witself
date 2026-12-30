@@ -3,6 +3,7 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -318,6 +319,122 @@ func TestProbeDialHandoff(t *testing.T) {
 	var events [4096]byte
 	if n, err := unix.Read(watch, events[:]); n > 0 || !errors.Is(err, unix.EAGAIN) {
 		t.Fatal("configuration opened a hostile home file")
+	}
+}
+
+func TestProbeDialRelativePeerThroughJudge(t *testing.T) {
+	clearDialTestEnvironment(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WITSELF_HOME", home)
+	directory := filepath.Join(t.TempDir(), "s")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal("could not make the relative listener directory private")
+	}
+	t.Chdir(directory)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: dialTestSocket, Net: "unix"})
+	if err != nil {
+		t.Fatal("could not make relative fixture listener")
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	input := dialTestInput(t, directory, os.Getpid(), 123456789)
+	plan, _ := liveFixturePlan()
+	plan.Candidate = Candidate{Identity: input.Candidate, Database: input.Database, Role: input.User,
+		DefaultAccount: "fixture-account", Marker: input.Marker}
+	plan.Core, plan.Sync, plan.PostmasterStart = fixtureCore, fixtureSync, input.PostmasterStart
+	peer := Peer{Network: "unix", Address: AddressFingerprint(dialTestSocket)}
+	plan.Server.Peer, plan.Worker.Peer = peer, peer
+	ctx := proofLinkContext(t)
+	now := time.Now()
+	plan.DeliveryDeadline, plan.HoldDeadline = now.Add(4*time.Second), now.Add(6*time.Second)
+	random := append(liveFixtureRandom(), bytes.Repeat([]byte{'i'}, 32)...)
+	judge, reason := NewLiveJudge(plan, bytes.NewReader(random))
+	if reason != LiveOK {
+		t.Fatalf("judge refused relative peer fixture: %d", reason)
+	}
+	delivery, cancel := context.WithDeadline(ctx, plan.DeliveryDeadline)
+	defer cancel()
+	links := make(map[string]*UpdateLink, 2)
+	outcomes := make(map[string]chan Outcome, 2)
+	listeners := make(map[string]<-chan error, 2)
+	roles := [...]string{ServerRole, WorkerRole}
+	for _, role := range roles {
+		grant, ok := judge.Grant(role)
+		if !ok {
+			t.Fatalf("judge did not grant the %s binding", role)
+		}
+		link, file := proofLinkUpdater(t)
+		identity := proofLinkIdentity(t, file)
+		program := proofLinkProgram(t, file, grant.Binding)
+		links[role] = link
+		pid := startDialTestChild(t, "wait")
+		row := holdRow(strconv.Itoa(pid), strconv.FormatInt(input.PostmasterStart, 10))
+		listeners[role] = serveDialTest(t, listener, func(conn *net.UnixConn) error {
+			wire, err := authenticateDialTest(conn, input)
+			if err != nil {
+				return err
+			}
+			if err := sendDialTestReady(wire, pid, 'I', false); err != nil {
+				return err
+			}
+			var fixture holdFixture
+			return fixture.serve(conn, append(holdProof(row), holdTransaction(holdSessionStep(row))...))
+		})
+		request := Request{
+			Binding: grant.Binding, Process: grant.Binding.Process, Deadline: grant.Expires, HoldDeadline: plan.HoldDeadline,
+			Core: plan.Core, Sync: plan.Sync, Acquire: Dial(input), Channel: program.Channel(),
+		}
+		outcome := make(chan Outcome, 1)
+		outcomes[role] = outcome
+		go func() {
+			defer func() { _ = program.Close() }()
+			outcome <- Run(ctx, role, request)
+		}()
+		proofLinkErr(t, link.SendGrant(delivery, grant, identity), nil)
+		answer, err := link.ReceiveAnswer(delivery)
+		if err != nil {
+			select {
+			case completed := <-outcome:
+				t.Fatalf("%s could not deliver its answer: %v (program outcome %d)", role, err, completed)
+			default:
+				t.Fatalf("%s could not deliver its answer: %v", role, err)
+			}
+		}
+		if answer.Proof.Peer != peer {
+			t.Fatalf("%s answer did not carry the expected relative peer fingerprint", role)
+		}
+		if reason := judge.AcceptAnswer(role, answer, time.Now()); reason != LiveOK {
+			t.Fatalf("judge refused the %s linked answer: %d", role, reason)
+		}
+	}
+	request, reason := judge.Ask(BeforeIntent, time.Now())
+	if reason != LiveOK {
+		t.Fatalf("judge refused linked round: %d", reason)
+	}
+	for _, role := range roles {
+		link := links[role]
+		proofLinkErr(t, link.SendRequest(ctx, request), nil)
+		sample, err := link.ReceiveSample(ctx)
+		proofLinkErr(t, err, nil)
+		if reason := judge.AcceptSample(role, sample, time.Now()); reason != LiveOK {
+			t.Fatalf("judge refused the %s linked sample: %d", role, reason)
+		}
+	}
+	if status := judge.Status(time.Now()); !status.Held || status.Moment != BeforeIntent {
+		t.Fatal("judge never held the round on the relative Unix peer")
+	}
+	for _, role := range roles {
+		proofLinkErr(t, links[role].SendRequest(ctx, HoldRequest{Kind: RequestRelease}), nil)
+		select {
+		case outcome := <-outcomes[role]:
+			if outcome != Released {
+				t.Fatalf("%s linked program did not release: %d", role, outcome)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s linked program waited past the fixture deadline", role)
+		}
+		finishDialTest(t, listeners[role], listener)
 	}
 }
 

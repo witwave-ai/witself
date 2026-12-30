@@ -868,7 +868,7 @@ func (f *probePostgresDatabase) configureHold(t *testing.T, row string, ch *fixt
 		switch row {
 		case "happy":
 			if len(samples) == wantSamples {
-				return probe.RequestRelease, nil
+				return probe.HoldRequest{Kind: probe.RequestRelease}, nil
 			}
 		case "backend_ended":
 			if len(samples) == wantSamples {
@@ -883,12 +883,12 @@ func (f *probePostgresDatabase) configureHold(t *testing.T, row string, ch *fixt
 			close(requests)
 			next, open := <-requests
 			if !open {
-				return 0, io.EOF
+				return probe.HoldRequest{}, io.EOF
 			}
 			return next, nil
 		case "hold_expired":
 			<-ctx.Done()
-			return 0, ctx.Err()
+			return probe.HoldRequest{}, ctx.Err()
 		case "postmaster_restarted":
 			if len(samples) == wantSamples {
 				closeProbePostgresConnection(t, f.admin)
@@ -896,7 +896,7 @@ func (f *probePostgresDatabase) configureHold(t *testing.T, row string, ch *fixt
 				f.pg.restart(ctx, t)
 			}
 		}
-		return probe.RequestSample, nil
+		return probe.HoldRequest{Kind: probe.RequestSample, Round: probe.AddressFingerprint(strconv.Itoa(nextCalls))}, nil
 	}
 	return func() {
 		t.Helper()
@@ -910,6 +910,7 @@ func (f *probePostgresDatabase) configureHold(t *testing.T, row string, ch *fixt
 		for index, sample := range samples {
 			want := probe.Sample{
 				Version: answer.Version, Binding: answer.Binding, Sequence: uint64(index + 1),
+				Round:      probe.AddressFingerprint(strconv.Itoa(index + 1)),
 				BackendPID: answer.Proof.BackendPID, PostmasterStart: answer.Proof.PostmasterStart,
 				Marker: answer.Proof.Marker, Database: answer.Proof.Database, Role: answer.Proof.Role,
 				SessionRole: answer.Proof.SessionRole, ReadOnly: answer.Proof.ReadOnly,

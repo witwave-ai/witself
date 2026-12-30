@@ -5,12 +5,12 @@ import "strings"
 // The coordinator's plan, judgement and evidence stay in live.go. Its Live and
 // live prefixes reserve types, reasons and helpers alongside these entry names.
 var updateLiveProbeNames = strings.Fields(`
-AddressFingerprint BeforeIntent BeforeCommit NewLiveJudge ReadLiveEvidence
+AddressFingerprint BeforeIntent BeforeCommit NewLiveJudge ReadLiveEvidence validProofFingerprint
 `)
 
 // The live judgement reads caller-supplied bytes and times.
 var updateLiveProbeImports = strings.Fields(`
-bytes crypto/sha256 encoding/base64 encoding/json io math time
+bytes crypto/sha256 encoding/base64 encoding/json github.com/witwave-ai/witself/internal/localcell/update io math time
 `)
 
 // The order can construct the supplier. Its internals stay in the dial file.

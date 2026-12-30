@@ -118,6 +118,31 @@ func TestUpdatePermitClassification(t *testing.T) {
 	})
 }
 
+func TestUpdatePermitAttemptIdentifier(t *testing.T) {
+	for _, row := range []struct {
+		name, attempt string
+		want          updatePermitState
+	}{
+		{"exact", "attempt_az234567abcdefgh", updatePermitIntentOnly},
+		{"missing_prefix", "aaaaaaaaaaaaaaaa", updatePermitInvalid},
+		{"short", "attempt_aaaaaaaaaaaaaaa", updatePermitInvalid},
+		{"long", "attempt_aaaaaaaaaaaaaaaaa", updatePermitInvalid},
+		{"uppercase", "attempt_Aaaaaaaaaaaaaaaa", updatePermitInvalid},
+		{"low_digit", "attempt_1aaaaaaaaaaaaaaa", updatePermitInvalid},
+		{"high_digit", "attempt_8aaaaaaaaaaaaaaa", updatePermitInvalid},
+		{"separator", "attempt_/aaaaaaaaaaaaaaa", updatePermitInvalid},
+		{"non_ascii", "attempt_éaaaaaaaaaaaaaa", updatePermitInvalid},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			i := updatePermitFixtureIntent()
+			i.Attempt = row.attempt
+			if got := classifyUpdatePermit(i.Scope, i.Attempt, [3][]byte{updatePermitTestJSON(t, i)}); got.State != row.want {
+				t.Fatalf("permit intent classification = %d, want %d", got.State, row.want)
+			}
+		})
+	}
+}
+
 func updatePermitDiskFixture(t *testing.T, intent updatePermitIntent) (root, dir string) {
 	t.Helper()
 	root = filepath.Join(t.TempDir(), "cell")

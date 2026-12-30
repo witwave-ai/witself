@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const (
@@ -66,8 +68,8 @@ func ProgramOrderReader(args []string) func() *Request {
 
 // BuildProgramOrder returns arguments after argv[0] and the full environment
 // for a restricted program. The caller supplies the rest of the environment.
-func BuildProgramOrder(binding Binding, delivery, hold time.Time, connection ProgramConnection, inherited []string) (args, environment []string, err error) {
-	order := programOrder{orderVersion, binding, delivery.UTC(), hold.UTC(), connection}
+func BuildProgramOrder(grant Grant, hold time.Time, connection ProgramConnection, inherited []string) (args, environment []string, err error) {
+	order := programOrder{orderVersion, grant.Binding, grant.Expires.UTC(), hold.UTC(), connection}
 	if !order.valid() {
 		return nil, nil, errProgramOrder
 	}
@@ -104,7 +106,7 @@ func (order programOrder) valid() bool {
 		order.Deadline.Location() != time.UTC || order.Hold.Location() != time.UTC ||
 		order.Deadline.UnixMicro() <= 0 || !order.Hold.After(order.Deadline) ||
 		!orderText(c.Directory, 4095) || !path.IsAbs(c.Directory) || path.Clean(c.Directory) != c.Directory || c.Directory == "/" ||
-		c.Device == 0 || c.Inode == 0 || c.PostmasterPID <= 0 || c.PostmasterPID > 1<<31-1 ||
+		c.Device == 0 || c.Inode == 0 || !update.ValidProcessNumber(int64(c.PostmasterPID)) ||
 		c.PostmasterStart <= 0 || len(c.Password) == 0 || len(c.Password) > 1024 || bytes.ContainsRune(c.Password, 0) {
 		return false
 	}
@@ -113,7 +115,7 @@ func (order programOrder) valid() bool {
 	if !ok || err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
 		return false
 	}
-	for _, member := range [...]string{b.Installation, b.Operation, b.Attempt, b.Challenge, b.Process.Instance, b.Process.Image,
+	for _, member := range [...]string{b.Installation, b.Challenge, b.Process.Instance, b.Process.Image,
 		b.Candidate.Identity, b.Candidate.DefaultAccount, c.PostmasterCreation} {
 		if len(member) > 256 || !liveRecordMember(member) {
 			return false

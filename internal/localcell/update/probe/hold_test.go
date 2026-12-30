@@ -88,7 +88,7 @@ func newHoldFixture(t *testing.T, first []string, afterProof ...holdStep) *holdF
 	}
 	f := &holdFixture{conn: &holdConn{Conn: client}, done: make(chan error, 1)}
 	f.request = fixtureRequest(ServerRole, &f.calls)
-	pid, _ := strconv.ParseInt(first[4], 10, 32)
+	pid, _ := strconv.ParseInt(first[4], 10, 64)
 	started, _ := strconv.ParseInt(first[5], 10, 64)
 	f.request.Acquire = func(context.Context) (Session, error) {
 		f.calls.acquisitions++
@@ -185,23 +185,29 @@ func TestRestrictedProbeHoldSamples(t *testing.T) {
 		if !ok || !deadline.Equal(f.request.HoldDeadline) {
 			t.Error("waiting did not use the separate hold deadline")
 		}
+		if f.queries.Load() != int32(7+4*samples) {
+			t.Error("sample read began before its request")
+		}
 		requests++
 		if requests == 1 {
 			select {
 			case <-delivery.Done():
 			case <-ctx.Done():
-				return 0, ctx.Err()
+				return HoldRequest{}, ctx.Err()
 			}
 		}
 		if requests > 2 {
-			return RequestRelease, nil
+			return HoldRequest{Kind: RequestRelease}, nil
 		}
-		return RequestSample, nil
+		return HoldRequest{Kind: RequestSample, Round: AddressFingerprint(strconv.Itoa(requests))}, nil
 	}
 	f.request.Channel.SendSample = func(ctx context.Context, got Sample) error {
 		samples++
 		checkFiveSecondBudget(ctx, t)
-		want := Sample{Version: Version, Binding: f.request.Binding, Sequence: uint64(samples),
+		if got.Round != AddressFingerprint(strconv.Itoa(samples)) {
+			t.Fatalf("sample %d did not echo its request round", samples)
+		}
+		want := Sample{Version: Version, Binding: f.request.Binding, Sequence: uint64(samples), Round: got.Round,
 			BackendPID: 42, PostmasterStart: 137, Marker: Marker(row[6]), Database: row[2],
 			Role: row[0], SessionRole: row[1], ReadOnly: true}
 		if got != want {
@@ -262,7 +268,9 @@ func TestRestrictedProbeHoldDisagreement(t *testing.T) {
 				read.repeat, read.tag = true, "SELECT 2"
 			}
 			f := newHoldFixture(t, first, holdTransaction(read)...)
-			f.request.Channel.NextRequest = func(context.Context) (HoldRequest, error) { return RequestSample, nil }
+			f.request.Channel.NextRequest = func(context.Context) (HoldRequest, error) {
+				return HoldRequest{Kind: RequestSample, Round: AddressFingerprint("sample")}, nil
+			}
 			f.request.Channel.SendSample = func(context.Context, Sample) error {
 				t.Error("disagreeing session evidence was sent")
 				return io.ErrClosedPipe
@@ -280,6 +288,33 @@ func (f *holdFixture) run(t *testing.T) Outcome {
 	ctx, cancel := context.WithDeadline(t.Context(), f.request.HoldDeadline)
 	defer cancel()
 	return Run(ctx, ServerRole, f.request)
+}
+
+func TestRestrictedProbeBackendPIDBounds(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		pid  int64
+		want Outcome
+	}{
+		{"below_minimum", 0, SessionMismatch},
+		{"minimum", 1, Released},
+		{"maximum", 2147483647, Released},
+		{"above_maximum", 2147483648, SessionMismatch},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newHoldFixture(t, holdRow(strconv.FormatInt(row.pid, 10), "137"))
+			if got := f.run(t); got != row.want {
+				t.Fatalf("backend PID outcome = %d, want %d", got, row.want)
+			}
+			if row.want == Released {
+				f.checkCleanup(t)
+				return
+			}
+			if f.queries.Load() != 0 || f.calls.sends != 0 || f.conn.closes != 1 {
+				t.Fatal("invalid backend PID reached SQL or delivery, or leaked the connection")
+			}
+		})
+	}
 }
 
 func TestRestrictedProbeHoldEnds(t *testing.T) {
@@ -326,21 +361,21 @@ func TestRestrictedProbeHoldEnds(t *testing.T) {
 				requests++
 				switch row.name {
 				case "closed_channel":
-					return RequestRelease, io.EOF
+					return HoldRequest{Kind: RequestRelease}, io.EOF
 				case "unknown_request":
-					return HoldRequest(3), nil
+					return HoldRequest{Kind: 3}, nil
 				case "cancelled_wait":
 					cancel()
-					return RequestRelease, nil
+					return HoldRequest{Kind: RequestRelease}, nil
 				case "hold_expired":
 					<-ctx.Done()
-					return RequestRelease, nil
+					return HoldRequest{Kind: RequestRelease}, nil
 				case "sample_delivery_failed", "session_lost", "sample_rollback_failed":
 					if requests <= 2 {
-						return RequestSample, nil
+						return HoldRequest{Kind: RequestSample, Round: AddressFingerprint("sample")}, nil
 					}
 				}
-				return RequestRelease, nil
+				return HoldRequest{Kind: RequestRelease}, nil
 			}
 			f.request.Channel.SendSample = func(context.Context, Sample) error {
 				samples++
@@ -365,7 +400,7 @@ func TestRestrictedProbeHoldEnds(t *testing.T) {
 
 func TestRestrictedProbeHoldEntryFailsAfterAnswer(t *testing.T) {
 	f := newHoldFixture(t, holdRow("42", "137"))
-	f.request.Channel.NextRequest = func(context.Context) (HoldRequest, error) { return 0, io.EOF }
+	f.request.Channel.NextRequest = func(context.Context) (HoldRequest, error) { return HoldRequest{}, io.EOF }
 	if status := runHoldEntry(f); status != 1 || f.calls.sends != 1 {
 		t.Errorf("closed-channel entry status = %d after %d answers, want 1 after one answer", status, f.calls.sends)
 	}
@@ -373,22 +408,32 @@ func TestRestrictedProbeHoldEntryFailsAfterAnswer(t *testing.T) {
 }
 
 func TestRestrictedProbeHoldDeliveryDeadline(t *testing.T) {
-	f := newHoldFixture(t, holdRow("42", "137"))
-	f.request.Deadline = time.Now().Add(500 * time.Millisecond)
-	f.request.Channel.SendAnswer = func(ctx context.Context, _ Answer) error {
-		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
-			t.Error("answer did not use the shorter delivery deadline")
-			return io.ErrClosedPipe
-		}
-		<-ctx.Done()
-		return nil
+	for _, name := range []string{"request", "grant"} {
+		t.Run(name, func(t *testing.T) {
+			f := newHoldFixture(t, holdRow("42", "137"))
+			deliveryDeadline := time.Now().Add(500 * time.Millisecond)
+			if name == "request" {
+				f.request.Deadline = deliveryDeadline
+			} else {
+				f.request.Channel.TakeGrant = func(context.Context) (Grant, error) {
+					return Grant{Binding: f.request.Binding, Expires: deliveryDeadline}, nil
+				}
+			}
+			f.request.Channel.SendAnswer = func(ctx context.Context, _ Answer) error {
+				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(deliveryDeadline) {
+					t.Fatal("answer did not use the shorter delivery deadline")
+				}
+				<-ctx.Done()
+				return nil
+			}
+			f.request.Channel.NextRequest = func(context.Context) (HoldRequest, error) {
+				t.Error("hold began after the answer delivery deadline")
+				return HoldRequest{Kind: RequestRelease}, nil
+			}
+			if got := f.run(t); got != SendFailed {
+				t.Errorf("late delivery outcome = %d, want SendFailed", got)
+			}
+			f.checkCleanup(t)
+		})
 	}
-	f.request.Channel.NextRequest = func(context.Context) (HoldRequest, error) {
-		t.Error("hold began after the answer delivery deadline")
-		return RequestRelease, nil
-	}
-	if got := f.run(t); got != SendFailed {
-		t.Errorf("late delivery outcome = %d, want SendFailed", got)
-	}
-	f.checkCleanup(t)
 }

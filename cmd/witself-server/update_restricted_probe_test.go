@@ -97,7 +97,7 @@ const (
 func fixtureProbeBinding(role string) updateProbeBinding {
 	return updateProbeBinding{
 		Installation: "test-installation", Operation: "test-operation", Generation: 3,
-		Attempt: "test-attempt", Challenge: "test-challenge",
+		Attempt: "attempt_abcdefghijklmnop", Challenge: "test-challenge",
 		Process: updateProbeProcess{Role: role, Image: "test-image", Instance: "test-process"},
 		Candidate: updateProbeCandidate{
 			Identity: "test-candidate", Database: fixtureProbeDB, Role: fixtureProbeRole, DefaultAccount: fixtureProbeAccount,
@@ -131,7 +131,9 @@ func newFixtureProbeChannel(binding updateProbeBinding) *fixtureProbeChannel {
 func (ch *fixtureProbeChannel) operations() probe.Channel {
 	next := ch.nextRequest
 	if next == nil {
-		next = func(context.Context) (probe.HoldRequest, error) { return probe.RequestRelease, nil }
+		next = func(context.Context) (probe.HoldRequest, error) {
+			return probe.HoldRequest{Kind: probe.RequestRelease}, nil
+		}
 	}
 	send := ch.sendSample
 	if send == nil {
@@ -585,7 +587,7 @@ func testUpdateRestrictedProbeBinding(t *testing.T, role string) {
 			ch.grant.Binding.Generation++
 		}},
 		{"attempt", func(_ *updateProbeBinding, _ *updateProbeProcess, ch *fixtureProbeChannel) {
-			ch.grant.Binding.Attempt = "another-attempt"
+			ch.grant.Binding.Attempt = "attempt_qrstuvwxyz234567"
 		}},
 		{"image", func(_ *updateProbeBinding, observation *updateProbeProcess, _ *fixtureProbeChannel) {
 			observation.Image = "another-image"

@@ -106,7 +106,7 @@ func TestUpdateRestrictedWorkerEntry(t *testing.T) {
 					},
 					NextRequest: func(context.Context) (probe.HoldRequest, error) {
 						t.Fatal("failed worker probe entered the hold")
-						return 0, nil
+						return probe.HoldRequest{}, nil
 					},
 					SendSample: func(context.Context, probe.Sample) error {
 						t.Fatal("failed worker probe attempted to send a sample")
@@ -141,8 +141,8 @@ func TestUpdateRestrictedWorkerEntry(t *testing.T) {
 func workerProbeBinding() probe.Binding {
 	process := probe.Process{Role: probe.WorkerRole, Image: "fixture-image", Instance: "fixture-process"}
 	return probe.Binding{
-		Installation: "fixture-installation", Operation: "fixture-operation", Attempt: "fixture-attempt",
-		Challenge: "fixture-challenge", Generation: 1, Process: process,
+		Installation: "fixture-installation", Operation: "fixture-operation", Attempt: "attempt_abcdefghijklmnop",
+		Challenge: "fixture-challenge", Generation: 2, Process: process,
 		Candidate: probe.Candidate{
 			Identity: "fixture-candidate", Database: "probe_fixture", Role: "probe_fixture",
 			DefaultAccount: "fixture-account", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ",

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // ServerRole and WorkerRole are the permitted program roles. Version identifies
@@ -179,8 +181,8 @@ func Run(ctx context.Context, declaredRole string, request Request) Outcome {
 }
 
 func validUpdateProbeBinding(binding Binding) bool {
-	return binding.Installation != "" && binding.Operation != "" &&
-		binding.Attempt != "" && binding.Challenge != "" && binding.Generation != 0 &&
+	return binding.Installation != "" && update.ValidOperationIdentifier(binding.Operation, binding.Generation) &&
+		update.ValidAttemptIdentifier(binding.Attempt) && binding.Challenge != "" &&
 		binding.Process.Image != "" && binding.Process.Instance != "" &&
 		binding.Candidate.Identity != "" && binding.Candidate.Database != "" &&
 		binding.Candidate.Role != "" && binding.Candidate.DefaultAccount != "" && binding.Candidate.Marker.valid()
@@ -210,7 +212,7 @@ func runUpdateProbe(ctx, delivery context.Context, request Request, grant Grant)
 	}
 	peer := Peer{Network: remote.Network(), Address: remote.String()}
 	if peer.Network == "" || peer.Address == "" || peer != retained.Peer ||
-		retained.Candidate != candidate.Identity || retained.BackendPID <= 0 || retained.PostmasterStart <= 0 {
+		retained.Candidate != candidate.Identity || !update.ValidProcessNumber(retained.BackendPID) || retained.PostmasterStart <= 0 {
 		return SessionMismatch
 	}
 	deadline, _ := delivery.Deadline()
@@ -325,7 +327,7 @@ FROM public.accounts WHERE is_default ORDER BY id LIMIT 2`, 3},
 		}
 		switch index {
 		case sessionRead:
-			pid, pidErr := strconv.ParseInt(string(row[4]), 10, 32)
+			pid, pidErr := strconv.ParseInt(string(row[4]), 10, 64)
 			started, startErr := strconv.ParseInt(string(row[5]), 10, 64)
 			proof = Proof{
 				Candidate: retained.Candidate, Peer: peer, Role: string(row[0]), Marker: Marker(row[6]),

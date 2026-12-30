@@ -84,8 +84,7 @@ func decodeUpdatePermit(raw []byte, record any) bool {
 }
 
 func validUpdatePermitAttempt(name string) bool {
-	suffix, ok := strings.CutPrefix(name, "attempt_")
-	return ok && len(suffix) == 16 && strings.Trim(suffix, "abcdefghijklmnopqrstuvwxyz234567") == ""
+	return update.ValidAttemptIdentifier(name)
 }
 
 func validUpdatePermitPath(path string) bool {

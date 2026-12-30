@@ -3,6 +3,8 @@ package probe
 import (
 	"context"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,8 +21,8 @@ type probeCalls struct {
 func fixtureRequest(role string, calls *probeCalls) Request {
 	process := Process{Role: role, Image: "candidate-image", Instance: "private-instance"}
 	binding := Binding{
-		Installation: "installation", Operation: "operation", Attempt: "attempt",
-		Challenge: "challenge", Generation: 1, Process: process,
+		Installation: "installation", Operation: "operation", Attempt: "attempt_abcdefghijklmnop",
+		Challenge: "challenge", Generation: 2, Process: process,
 		Candidate: Candidate{
 			Identity: "candidate", Database: "copy", Role: "proof_reader",
 			DefaultAccount: "fixture-account", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -43,13 +45,55 @@ func fixtureRequest(role string, calls *probeCalls) Request {
 				calls.sends++
 				return nil
 			},
-			NextRequest: func(context.Context) (HoldRequest, error) { return RequestRelease, nil },
+			NextRequest: func(context.Context) (HoldRequest, error) { return HoldRequest{Kind: RequestRelease}, nil },
 			SendSample:  func(context.Context, Sample) error { return nil },
 		},
 		Acquire: func(context.Context) (Session, error) {
 			calls.acquisitions++
 			return Session{}, nil
 		},
+	}
+}
+
+func TestRestrictedProbeBindingIdentifiers(t *testing.T) {
+	for _, row := range []struct {
+		name, operation, attempt string
+		generation               uint64
+		want                     Outcome
+	}{
+		{"lower_limits", "a", "attempt_az27az27az27az27", 2, AcquisitionFailed},
+		{"upper_limits", strings.Repeat("z", 128), "attempt_zzzzzzzzzzzzzzzz", math.MaxInt, AcquisitionFailed},
+		{"empty_operation", "", "attempt_abcdefghijklmnop", 2, Refused},
+		{"operation_over_limit", strings.Repeat("a", 129), "attempt_abcdefghijklmnop", 2, Refused},
+		{"operation_alphabet", "operation.name", "attempt_abcdefghijklmnop", 2, Refused},
+		{"generation_under_limit", "operation", "attempt_abcdefghijklmnop", 1, Refused},
+		{"generation_over_limit", "operation", "attempt_abcdefghijklmnop", uint64(math.MaxInt) + 1, Refused},
+		{"attempt_prefix", "operation", "attempt-abcdefghijklmnop", 2, Refused},
+		{"attempt_under_length", "operation", "attempt_abcdefghijklmno", 2, Refused},
+		{"attempt_over_length", "operation", "attempt_abcdefghijklmnopq", 2, Refused},
+		{"attempt_alphabet", "operation", "attempt_abcdefghijklmn01", 2, Refused},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var calls probeCalls
+			request := fixtureRequest(ServerRole, &calls)
+			request.Binding.Operation, request.Binding.Generation, request.Binding.Attempt = row.operation, row.generation, row.attempt
+			request.Channel.TakeGrant = func(context.Context) (Grant, error) {
+				calls.takes++
+				return Grant{Binding: request.Binding, Expires: request.Deadline}, nil
+			}
+			ctx, cancel := context.WithDeadline(t.Context(), request.HoldDeadline)
+			defer cancel()
+			if got := Run(ctx, ServerRole, request); got != row.want {
+				t.Fatalf("matching binding outcome = %d, want %d", got, row.want)
+			}
+			wantAcquisitions := 0
+			if row.want == AcquisitionFailed {
+				wantAcquisitions = 1
+			}
+			if calls != (probeCalls{takes: 1, acquisitions: wantAcquisitions}) {
+				t.Fatalf("matching binding effects = %+v, want one take and %d acquisitions", calls, wantAcquisitions)
+			}
+		})
 	}
 }
 

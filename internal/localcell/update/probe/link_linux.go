@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +37,7 @@ type linkGrant struct {
 
 type linkAnswer struct {
 	Version                     uint16
+	Binding                     [32]byte
 	Network                     string
 	Address                     string
 	BackendPID, PostmasterStart int64
@@ -47,6 +47,8 @@ type linkAnswer struct {
 
 type linkSample struct {
 	Version                     uint16
+	Binding                     [32]byte
+	Round                       string
 	Sequence                    uint64
 	BackendPID, PostmasterStart int64
 	ReadOnly                    bool
@@ -127,11 +129,14 @@ func (l *proofLink) fail(err error) error {
 }
 
 func (l *proofLink) run(ctx context.Context, operation func() error) error {
+	deadline, bounded := ctx.Deadline()
+	if !bounded {
+		return errLinkLimit
+	}
 	if !l.mu.TryLock() {
 		return l.fail(errLinkOrder)
 	}
 	defer l.mu.Unlock()
-	deadline, _ := ctx.Deadline()
 	if ctx.Err() != nil {
 		return l.fail(errLinkLimit)
 	}
@@ -171,9 +176,9 @@ func linkExchange[T any](ctx context.Context, l *proofLink, turn int, send bool,
 		}
 		request, isRequest := any(*data).(HoldRequest)
 		switch {
-		case isRequest && request == RequestRelease:
+		case isRequest && request.Kind == RequestRelease && request.Round == "":
 			l.turn = len(linkTurns)
-		case isRequest && request != RequestSample:
+		case isRequest && (request.Kind != RequestSample || !validProofFingerprint(request.Round)):
 			return errLinkPacket
 		case turn == 3:
 			l.turn = 2
@@ -303,7 +308,9 @@ func (w linkAnswer) answer(b Binding, address string) Answer {
 
 func (w linkSample) sample(b Binding) Sample {
 	c := b.Candidate
-	return Sample{w.Version, b, w.Sequence, w.BackendPID, w.PostmasterStart, c.Marker, c.Database, c.Role, c.Role, w.ReadOnly}
+	return Sample{Version: w.Version, Binding: b, Round: w.Round, Sequence: w.Sequence, BackendPID: w.BackendPID,
+		PostmasterStart: w.PostmasterStart, Marker: c.Marker, Database: c.Database, Role: c.Role,
+		SessionRole: c.Role, ReadOnly: w.ReadOnly}
 }
 
 func linkNetwork(network string) bool {
@@ -312,7 +319,8 @@ func linkNetwork(network string) bool {
 
 func (l *ProgramLink) sendAnswer(ctx context.Context, answer Answer) error {
 	v, peer := answer.Proof, answer.Proof.Peer
-	wire := linkAnswer{answer.Version, peer.Network, AddressFingerprint(peer.Address), v.BackendPID, v.PostmasterStart, v.Core, v.Sync, v.ReadOnly}
+	wire := linkAnswer{answer.Version, bindingDigest(answer.Binding), peer.Network, AddressFingerprint(peer.Address),
+		v.BackendPID, v.PostmasterStart, v.Core, v.Sync, v.ReadOnly}
 	return linkExchange(ctx, l.proofLink, 1, true, &wire, func() bool {
 		return linkNetwork(peer.Network) && answer == wire.answer(l.binding, peer.Address)
 	})
@@ -322,8 +330,7 @@ func (l *ProgramLink) sendAnswer(ctx context.Context, answer Answer) error {
 func (l *UpdateLink) ReceiveAnswer(ctx context.Context) (Answer, error) {
 	var wire linkAnswer
 	err := linkExchange(ctx, l.proofLink, 1, false, &wire, func() bool {
-		digest, err := base64.RawURLEncoding.Strict().DecodeString(wire.Address)
-		return linkNetwork(wire.Network) && err == nil && len(digest) == sha256.Size && base64.RawURLEncoding.EncodeToString(digest) == wire.Address
+		return wire.Binding == bindingDigest(l.binding) && linkNetwork(wire.Network) && validProofFingerprint(wire.Address)
 	})
 	if err != nil {
 		return Answer{}, err
@@ -332,14 +339,15 @@ func (l *UpdateLink) ReceiveAnswer(ctx context.Context) (Answer, error) {
 }
 
 func (l *ProgramLink) sendSample(ctx context.Context, sample Sample) error {
-	wire := linkSample{sample.Version, sample.Sequence, sample.BackendPID, sample.PostmasterStart, sample.ReadOnly}
+	wire := linkSample{sample.Version, bindingDigest(sample.Binding), sample.Round,
+		sample.Sequence, sample.BackendPID, sample.PostmasterStart, sample.ReadOnly}
 	return linkExchange(ctx, l.proofLink, 3, true, &wire, func() bool { return sample == wire.sample(l.binding) })
 }
 
 // ReceiveSample reads the response to the outstanding sample request.
 func (l *UpdateLink) ReceiveSample(ctx context.Context) (Sample, error) {
 	var wire linkSample
-	err := linkExchange(ctx, l.proofLink, 3, false, &wire, nil)
+	err := linkExchange(ctx, l.proofLink, 3, false, &wire, func() bool { return wire.Binding == bindingDigest(l.binding) })
 	if err != nil {
 		return Sample{}, err
 	}

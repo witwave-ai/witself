@@ -29,7 +29,7 @@ func ConsentToDiscard(operation, confirmation string, observed DiscardOperation)
 	switch {
 	case confirmation != "discard-pending-update":
 		return DiscardConsent{}, DiscardConfirmRequired
-	case operation == "", operation != observed.ID, observed.Generation < 2:
+	case operation != observed.ID, !ValidOperationIdentifier(operation, uint64(observed.Generation)):
 		return DiscardConsent{}, DiscardOperationRequired
 	default:
 		return DiscardConsent{operation: observed}, DiscardConsentGranted

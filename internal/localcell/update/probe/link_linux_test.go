@@ -23,6 +23,10 @@ import (
 
 const proofLinkTestLimit = 32 * 1024
 
+func proofLinkSampleRequest(round uint64) HoldRequest {
+	return HoldRequest{Kind: RequestSample, Round: AddressFingerprint(strconv.FormatUint(round, 10))}
+}
+
 func proofLinkContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -246,12 +250,13 @@ func TestProofLinkRunAcrossProcesses(t *testing.T) {
 				t.Fatalf("answer mismatch: %v", err)
 			}
 			for seq := uint64(1); seq <= 2; seq++ {
-				if err := link.SendRequest(ctx, RequestSample); err != nil {
+				request := proofLinkSampleRequest(seq)
+				if err := link.SendRequest(ctx, request); err != nil {
 					t.Fatal(err)
 				}
 				sample, err := link.ReceiveSample(ctx)
 				wantSample := Sample{
-					Version: Version, Binding: grant.Binding, Sequence: seq, BackendPID: 42, PostmasterStart: 137,
+					Version: Version, Binding: grant.Binding, Sequence: seq, Round: request.Round, BackendPID: 42, PostmasterStart: 137,
 					Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ", Database: "copy", Role: "proof_reader",
 					SessionRole: "proof_reader", ReadOnly: true,
 				}
@@ -259,7 +264,7 @@ func TestProofLinkRunAcrossProcesses(t *testing.T) {
 					t.Fatalf("sample %d mismatch: %v", seq, err)
 				}
 			}
-			if err := link.SendRequest(ctx, RequestRelease); err != nil {
+			if err := link.SendRequest(ctx, HoldRequest{Kind: RequestRelease}); err != nil {
 				t.Fatal(err)
 			}
 			if err := cmd.Wait(); err != nil {
@@ -364,7 +369,7 @@ func newProofLinkPair(t *testing.T) proofLinkPair {
 			},
 		},
 		sample: Sample{
-			Version: Version, Binding: g.Binding, Sequence: 1, BackendPID: 42, PostmasterStart: 137,
+			Version: Version, Binding: g.Binding, Sequence: 1, Round: proofLinkSampleRequest(1).Round, BackendPID: 42, PostmasterStart: 137,
 			Marker: g.Binding.Candidate.Marker, Database: g.Binding.Candidate.Database,
 			Role: g.Binding.Candidate.Role, SessionRole: g.Binding.Candidate.Role, ReadOnly: true,
 		},
@@ -389,13 +394,13 @@ func (p proofLinkPair) reach(t *testing.T, stage int) {
 	if stage < 3 {
 		return
 	}
-	next := RequestSample
+	next := proofLinkSampleRequest(1)
 	if stage == 4 {
-		next = RequestRelease
+		next = HoldRequest{Kind: RequestRelease}
 	}
 	proofLinkErr(t, p.update.SendRequest(p.ctx, next), nil)
 	if req, err := p.ch.NextRequest(p.ctx); err != nil || req != next {
-		t.Fatalf("next request = %d, %v, want %d", req, err, next)
+		t.Fatalf("next request = %v, %v, want %v", req, err, next)
 	}
 }
 
@@ -413,10 +418,10 @@ func TestProofLinkOutOfTurnOperations(t *testing.T) {
 		{"repeat_grant_send", 1, func(p proofLinkPair) error { return p.update.SendGrant(p.ctx, p.grant, p.verify) }},
 		{"early_answer_read", 0, func(p proofLinkPair) error { _, err := p.update.ReceiveAnswer(p.ctx); return err }},
 		{"repeat_answer_read", 2, func(p proofLinkPair) error { _, err := p.update.ReceiveAnswer(p.ctx); return err }},
-		{"early_request_send", 1, func(p proofLinkPair) error { return p.update.SendRequest(p.ctx, RequestSample) }},
+		{"early_request_send", 1, func(p proofLinkPair) error { return p.update.SendRequest(p.ctx, proofLinkSampleRequest(1)) }},
 		{"early_sample_read", 2, func(p proofLinkPair) error { _, err := p.update.ReceiveSample(p.ctx); return err }},
 		{"request_while_sample_owed", 3, func(p proofLinkPair) error { _, err := p.ch.NextRequest(p.ctx); return err }},
-		{"request_while_sample_pending", 3, func(p proofLinkPair) error { return p.update.SendRequest(p.ctx, RequestSample) }},
+		{"request_while_sample_pending", 3, func(p proofLinkPair) error { return p.update.SendRequest(p.ctx, proofLinkSampleRequest(1)) }},
 		{"repeat_sample_send", 3, func(p proofLinkPair) error {
 			if err := p.ch.SendSample(p.ctx, p.sample); err != nil {
 				return err
@@ -424,7 +429,7 @@ func TestProofLinkOutOfTurnOperations(t *testing.T) {
 			return p.ch.SendSample(p.ctx, p.sample)
 		}},
 		{"sample_after_release", 4, func(p proofLinkPair) error { return p.ch.SendSample(p.ctx, p.sample) }},
-		{"request_after_release", 4, func(p proofLinkPair) error { return p.update.SendRequest(p.ctx, RequestSample) }},
+		{"request_after_release", 4, func(p proofLinkPair) error { return p.update.SendRequest(p.ctx, proofLinkSampleRequest(1)) }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			p := newProofLinkPair(t)
@@ -464,7 +469,7 @@ func TestProofLinkCurrent(t *testing.T) {
 	t.Run("context_canceled", func(t *testing.T) {
 		p := newProofLinkPair(t)
 		p.reach(t, 1)
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithCancel(p.ctx)
 		cancel()
 		if p.ch.CheckCurrent(ctx, p.grant.Binding) {
 			t.Fatal("canceled check became current")
@@ -526,7 +531,7 @@ func TestProofLinkRefusesNonFingerprintAddress(t *testing.T) {
 			ctx := proofLinkContext(t)
 			link, peer := proofLinkUpdater(t)
 			proofLinkErr(t, link.SendGrant(ctx, proofLinkGrant(ServerRole), proofLinkIdentity(t, peer)), nil)
-			packet := linkPacket[linkAnswer]{Kind: "answer", Data: linkAnswer{Version: Version, Network: "unix", Address: row.address}}
+			packet := linkPacket[linkAnswer]{Kind: "answer", Data: linkAnswer{Version: Version, Binding: bindingDigest(link.binding), Network: "unix", Address: row.address}}
 			proofLinkWrite(t, peer, marshalProofLinkPacket(t, packet), nil)
 			answer, err := link.ReceiveAnswer(ctx)
 			proofLinkErr(t, err, errLinkPeer)
@@ -534,6 +539,47 @@ func TestProofLinkRefusesNonFingerprintAddress(t *testing.T) {
 				t.Fatal("invalid fingerprint returned proof evidence")
 			}
 		})
+	}
+}
+
+func TestProofLinkRefusesCrossedBinding(t *testing.T) {
+	for _, role := range []string{ServerRole, WorkerRole} {
+		for _, reply := range []string{"answer", "sample"} {
+			t.Run(role+"/"+reply, func(t *testing.T) {
+				ctx := proofLinkContext(t)
+				link, peer := proofLinkUpdater(t)
+				grant := proofLinkGrant(role)
+				proofLinkErr(t, link.SendGrant(ctx, grant, proofLinkIdentity(t, peer)), nil)
+				foreign := grant.Binding
+				foreign.Challenge += "-other"
+				answer := linkAnswer{Version: Version, Binding: bindingDigest(grant.Binding), Network: "unix",
+					Address: AddressFingerprint("/private/proof-db/socket"), BackendPID: 42, PostmasterStart: 137,
+					Core: fixtureCore, Sync: fixtureSync, ReadOnly: true}
+				if reply == "answer" {
+					answer.Binding = bindingDigest(foreign)
+				}
+				proofLinkWrite(t, peer, marshalProofLinkPacket(t, linkPacket[linkAnswer]{Kind: "answer", Data: answer}), nil)
+				gotAnswer, err := link.ReceiveAnswer(ctx)
+				if reply == "answer" {
+					if err != errLinkPeer || gotAnswer != (Answer{}) {
+						t.Fatal("crossed answer binding did not refuse the line before returning evidence")
+					}
+				} else {
+					proofLinkErr(t, err, nil)
+					_ = proofLinkReadRaw(t, peer) // Consume grant before issuing the request.
+					request := proofLinkSampleRequest(1)
+					proofLinkErr(t, link.SendRequest(ctx, request), nil)
+					sample := linkSample{Version: Version, Binding: bindingDigest(foreign), Round: request.Round,
+						Sequence: 1, BackendPID: 42, PostmasterStart: 137, ReadOnly: true}
+					proofLinkWrite(t, peer, marshalProofLinkPacket(t, linkPacket[linkSample]{Kind: "sample", Data: sample}), nil)
+					gotSample, err := link.ReceiveSample(ctx)
+					if err != errLinkPeer || gotSample != (Sample{}) {
+						t.Fatal("crossed sample binding did not refuse the line before returning evidence")
+					}
+				}
+				proofLinkPeerClosed(t, peer)
+			})
+		}
 	}
 }
 
@@ -590,7 +636,7 @@ func TestProofLinkRefusesMalformedPackets(t *testing.T) {
 						peer = raw
 						proofLinkErr(t, link.SendGrant(ctx, g, proofLinkIdentity(t, peer)), nil)
 						packet = marshalProofLinkPacket(t, linkPacket[linkAnswer]{Kind: "answer", Data: linkAnswer{
-							Version: Version, Network: "unix", Address: AddressFingerprint("/scripted/peer"),
+							Version: Version, Binding: bindingDigest(g.Binding), Network: "unix", Address: AddressFingerprint("/scripted/peer"),
 							BackendPID: 42, PostmasterStart: 137, Core: fixtureCore, Sync: fixtureSync, ReadOnly: true,
 						}})
 						receive = func() error { _, err := link.ReceiveAnswer(ctx); return err }
@@ -668,13 +714,15 @@ func TestProofLinkContextLimits(t *testing.T) {
 		{"receive_sample", 3, func(p proofLinkPair, ctx context.Context) error { _, err := p.update.ReceiveSample(ctx); return err }},
 		{"send_grant", 0, func(p proofLinkPair, ctx context.Context) error { return p.update.SendGrant(ctx, p.grant, p.verify) }},
 		{"send_answer", 1, func(p proofLinkPair, ctx context.Context) error { return p.ch.SendAnswer(ctx, p.answer) }},
-		{"send_request", 2, func(p proofLinkPair, ctx context.Context) error { return p.update.SendRequest(ctx, RequestSample) }},
+		{"send_request", 2, func(p proofLinkPair, ctx context.Context) error {
+			return p.update.SendRequest(ctx, proofLinkSampleRequest(1))
+		}},
 		{"send_sample", 3, func(p proofLinkPair, ctx context.Context) error { return p.ch.SendSample(ctx, p.sample) }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			p := newProofLinkPair(t)
 			p.reach(t, row.stage)
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithCancel(p.ctx)
 			cancel()
 			proofLinkErr(t, row.act(p, ctx), errLinkLimit)
 			proofLinkErr(t, row.act(p, p.ctx), errLinkClosed)
@@ -730,7 +778,7 @@ func TestProofLinkContextLimits(t *testing.T) {
 	})
 	t.Run("cancel_during_receive", func(t *testing.T) {
 		p := newProofLinkPair(t)
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithCancel(p.ctx)
 		defer cancel()
 		result := make(chan error, 1)
 		go func() { _, err := p.ch.TakeGrant(ctx); result <- err }()
@@ -743,6 +791,94 @@ func TestProofLinkContextLimits(t *testing.T) {
 			t.Fatal("cancel left the link waiting")
 		}
 	})
+}
+
+func TestProofLinkDeadlineRequiredBeforeRead(t *testing.T) {
+	p := newProofLinkPair(t)
+	p.reach(t, 1)
+	proofLinkErr(t, p.ch.SendAnswer(p.ctx, p.answer), nil)
+	answer, err := p.update.ReceiveAnswer(context.Background())
+	if err != errLinkLimit || answer != (Answer{}) {
+		t.Fatal("unbounded receive touched the queued answer")
+	}
+	if _, err := p.update.ReceiveAnswer(p.ctx); err != nil {
+		t.Fatal("unbounded receive changed the socket before rejecting its context")
+	}
+}
+
+func TestProofLinkQueuedAnswerPastDelivery(t *testing.T) {
+	const address = "/private/candidate/.s.PGSQL.5432"
+	for _, row := range []struct {
+		name   string
+		offset time.Duration
+		want   LiveReason
+	}{
+		{"before", -time.Nanosecond, LiveOK},
+		{"after", time.Nanosecond, LiveLateAnswer},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			plan, _ := liveFixturePlan()
+			plan.Server.Peer = Peer{Network: "unix", Address: AddressFingerprint(address)}
+			judge, reason := NewLiveJudge(plan, bytes.NewReader(liveFixtureRandom()))
+			if reason != LiveOK {
+				t.Fatalf("judge refused the linked fixture: %d", reason)
+			}
+			grant, ok := judge.Grant(ServerRole)
+			if !ok {
+				t.Fatal("judge did not issue the server grant")
+			}
+			ctx := proofLinkContext(t)
+			link, peer := proofLinkUpdater(t)
+			identity := proofLinkIdentity(t, peer)
+			ch := proofLinkProgram(t, peer, grant.Binding).Channel()
+			proofLinkErr(t, link.SendGrant(ctx, grant, identity), nil)
+			if supplied, err := ch.TakeGrant(ctx); err != nil || supplied != grant {
+				t.Fatalf("program received a different grant: %v", err)
+			}
+			answer := Answer{Version: Version, Binding: grant.Binding, Process: grant.Binding.Process, Proof: Proof{
+				Candidate: plan.Candidate.Identity, Marker: plan.Candidate.Marker,
+				Peer: Peer{Network: "unix", Address: address}, Database: plan.Candidate.Database,
+				Role: plan.Candidate.Role, SessionRole: plan.Candidate.Role, ReadOnly: true,
+				BackendPID: 42, PostmasterStart: plan.PostmasterStart, Core: plan.Core, Sync: plan.Sync,
+				DefaultAccount: plan.Candidate.DefaultAccount,
+			}}
+			proofLinkErr(t, ch.SendAnswer(ctx, answer), nil)
+			queued, err := link.ReceiveAnswer(ctx)
+			proofLinkErr(t, err, nil)
+			// Model the time the coordinator reads an answer that was already queued.
+			if reason := judge.AcceptAnswer(ServerRole, queued, grant.Expires.Add(row.offset)); reason != row.want {
+				t.Fatalf("queued answer judged as %d, want %d", reason, row.want)
+			}
+		})
+	}
+}
+
+func TestProofLinkSilentOpenPeer(t *testing.T) {
+	for _, reply := range []string{"answer", "sample"} {
+		t.Run(reply, func(t *testing.T) {
+			p := newProofLinkPair(t)
+			receive := func(ctx context.Context) error { _, err := p.update.ReceiveAnswer(ctx); return err }
+			if reply == "answer" {
+				p.reach(t, 1)
+			} else {
+				p.reach(t, 3)
+				receive = func(ctx context.Context) error { _, err := p.update.ReceiveSample(ctx); return err }
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			done := make(chan error, 1)
+			go func() { done <- receive(ctx) }()
+			select {
+			case err := <-done:
+				if err != errLinkLimit || time.Now().Before(deadline) {
+					t.Fatal("open silent peer did not wait until the receive deadline")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("open silent peer kept the coordinator waiting after its deadline")
+			}
+		})
+	}
 }
 
 func proofLinkReady(t *testing.T, ready *os.File) {
@@ -804,17 +940,28 @@ func TestProofLinkWirePrivacy(t *testing.T) {
 	_, err = updater.ReceiveAnswer(p.ctx)
 	proofLinkErr(t, err, nil)
 
-	proofLinkErr(t, updater.SendRequest(p.ctx, RequestSample), nil)
+	proofLinkErr(t, updater.SendRequest(p.ctx, proofLinkSampleRequest(1)), nil)
 	proofLinkWrite(t, programRaw, proofLinkReadRaw(t, updateRaw), nil)
 	request, err := program.NextRequest(p.ctx)
-	if err != nil || request != RequestSample {
-		t.Fatalf("sample request = %d, %v", request, err)
+	if err != nil || request != proofLinkSampleRequest(1) {
+		t.Fatalf("sample request = %v, %v", request, err)
 	}
 	proofLinkErr(t, program.SendSample(p.ctx, p.sample), nil)
 	samplePacket := proofLinkReadRaw(t, programRaw)
 	proofLinkWrite(t, updateRaw, samplePacket, nil)
 	_, err = updater.ReceiveSample(p.ctx)
 	proofLinkErr(t, err, nil)
+
+	release := HoldRequest{Kind: RequestRelease}
+	proofLinkErr(t, updater.SendRequest(p.ctx, release), nil)
+	releasePacket := proofLinkReadRaw(t, updateRaw)
+	if bytes.Contains(releasePacket, []byte(`"round"`)) {
+		t.Fatal("release carried a round value")
+	}
+	proofLinkWrite(t, programRaw, releasePacket, nil)
+	if next, err := program.NextRequest(p.ctx); err != nil || next != release {
+		t.Fatalf("release did not round-trip: %v", err)
+	}
 
 	for kind, packet := range map[string][]byte{"grant": grantPacket, "answer": answerPacket, "sample": samplePacket} {
 		for field, value := range map[string]string{
@@ -836,8 +983,11 @@ func TestProofLinkInvalidHoldRequest(t *testing.T) {
 		data string
 		want error
 	}{
-		{"unknown_request", `{"kind":"request","data":3}`, errLinkPacket},
-		{"zero_request", `{"kind":"request","data":0}`, errLinkPacket},
+		{"unknown_request", `{"kind":"request","data":{"kind":3}}`, errLinkPacket},
+		{"zero_request", `{"kind":"request","data":{"kind":0}}`, errLinkPacket},
+		{"sample_without_round", `{"kind":"request","data":{"kind":1}}`, errLinkPacket},
+		{"sample_malformed_round", `{"kind":"request","data":{"kind":1,"round":"invalid"}}`, errLinkPacket},
+		{"release_with_round", `{"kind":"request","data":{"kind":2,"round":"invalid"}}`, errLinkPacket},
 		{"sample_out_of_turn", `{"kind":"sample","data":1}`, errLinkOrder},
 	} {
 		t.Run(row.name, func(t *testing.T) {

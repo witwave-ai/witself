@@ -94,8 +94,8 @@ func TestProgramOrderPostgres16(t *testing.T) {
 			t.Fatal("could not kill the held worker")
 		}
 		proof.worker.wait(t, -1, syscall.SIGKILL)
-		proof.ask(t, BeforeCommit)
-		if err := proof.worker.link.SendRequest(proof.ctx, RequestSample); !errors.Is(err, errLinkClosed) {
+		request := proof.ask(t, BeforeCommit)
+		if err := proof.worker.link.SendRequest(proof.ctx, request); !errors.Is(err, errLinkClosed) {
 			t.Fatal("second sample did not observe the killed worker")
 		}
 		proof.lose(t)
@@ -136,16 +136,16 @@ type programOrderProcess struct {
 }
 
 func startProgramOrderProcess(ctx context.Context, t *testing.T, out string, connection ProgramConnection,
-	plan LivePlan, binding Binding, inherited []string,
+	hold time.Time, grant Grant, inherited []string,
 ) *programOrderProcess {
 	t.Helper()
 	link, peer := proofLinkUpdater(t)
 	identity := proofLinkIdentity(t, peer)
-	args, environment, err := BuildProgramOrder(binding, plan.DeliveryDeadline, plan.HoldDeadline, connection, inherited)
+	args, environment, err := BuildProgramOrder(grant, hold, connection, inherited)
 	if err != nil {
 		t.Fatal("could not build a proving program order")
 	}
-	role := binding.Process.Role
+	role := grant.Binding.Process.Role
 	cmd := exec.CommandContext(ctx, filepath.Join(out, "witself-"+role), args...)
 	cmd.Dir, cmd.Env, cmd.ExtraFiles = connection.Directory, environment, []*os.File{peer}
 	process := &programOrderProcess{role: role, cmd: cmd, link: link}
@@ -167,8 +167,9 @@ func startProgramOrderProcess(ctx context.Context, t *testing.T, out string, con
 		var stat unix.Stat_t
 		return identity(dev, ino) && unix.Stat(fd3, &stat) == nil && dev == uint64(stat.Dev) && ino == stat.Ino
 	}
-	grant := Grant{Binding: binding, Expires: plan.DeliveryDeadline}
-	if err := link.SendGrant(ctx, grant, verify); err != nil {
+	delivery, cancel := context.WithDeadline(ctx, grant.Expires)
+	defer cancel()
+	if err := link.SendGrant(delivery, grant, verify); err != nil {
 		t.Fatal("could not grant the child holding descriptor 3")
 	}
 	return process
@@ -203,19 +204,23 @@ func newProgramProcessProof(t *testing.T, out string, plan LivePlan, connection 
 	t.Helper()
 	now := time.Now()
 	plan.DeliveryDeadline, plan.HoldDeadline = now.Add(5*time.Second), now.Add(7*time.Second)
-	judge, reason := NewLiveJudge(plan, bytes.NewReader(liveFixtureRandom()))
+	random := append(liveFixtureRandom(), bytes.Repeat([]byte{'i'}, 32)...)
+	random = append(random, bytes.Repeat([]byte{'c'}, 32)...)
+	judge, reason := NewLiveJudge(plan, bytes.NewReader(random))
 	if reason != LiveOK {
 		t.Fatalf("judge rejected fixture plan with reason %d", reason)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
 	t.Cleanup(cancel)
 	proof := &programProcessProof{ctx: ctx, judge: judge, holdDeadline: plan.HoldDeadline}
-	server, _ := judge.Binding(ServerRole)
-	worker, _ := judge.Binding(WorkerRole)
-	proof.server = startProgramOrderProcess(ctx, t, out, connection, plan, server, inherited)
-	proof.worker = startProgramOrderProcess(ctx, t, out, connection, plan, worker, inherited)
+	server, _ := judge.Grant(ServerRole)
+	worker, _ := judge.Grant(WorkerRole)
+	delivery, cancelDelivery := context.WithDeadline(ctx, server.Expires)
+	defer cancelDelivery()
+	proof.server = startProgramOrderProcess(ctx, t, out, connection, plan.HoldDeadline, server, inherited)
+	proof.worker = startProgramOrderProcess(ctx, t, out, connection, plan.HoldDeadline, worker, inherited)
 	for _, program := range []*programOrderProcess{proof.server, proof.worker} {
-		answer, err := program.link.ReceiveAnswer(ctx)
+		answer, err := program.link.ReceiveAnswer(delivery)
 		if err != nil {
 			t.Fatalf("could not receive the %s answer", program.role)
 		}
@@ -228,18 +233,20 @@ func newProgramProcessProof(t *testing.T, out string, plan LivePlan, connection 
 	return proof
 }
 
-func (p *programProcessProof) ask(t *testing.T, moment LiveMoment) {
+func (p *programProcessProof) ask(t *testing.T, moment LiveMoment) HoldRequest {
 	t.Helper()
-	if request, reason := p.judge.Ask(moment, time.Now()); reason != LiveOK || request != RequestSample {
+	request, reason := p.judge.Ask(moment, time.Now())
+	if reason != LiveOK || request.Kind != RequestSample {
 		t.Fatalf("judge refused sample round %d with reason %d", moment, reason)
 	}
+	return request
 }
 
 func (p *programProcessProof) sample(t *testing.T, moment LiveMoment) {
 	t.Helper()
-	p.ask(t, moment)
+	request := p.ask(t, moment)
 	for _, program := range []*programOrderProcess{p.server, p.worker} {
-		if err := program.link.SendRequest(p.ctx, RequestSample); err != nil {
+		if err := program.link.SendRequest(p.ctx, request); err != nil {
 			t.Fatalf("could not request %s sample in round %d", program.role, moment)
 		}
 		sample, err := program.link.ReceiveSample(p.ctx)
@@ -264,7 +271,7 @@ func (p *programProcessProof) lose(t *testing.T) {
 
 func (p *programProcessProof) release(t *testing.T, program *programOrderProcess) {
 	t.Helper()
-	if err := program.link.SendRequest(p.ctx, RequestRelease); err != nil {
+	if err := program.link.SendRequest(p.ctx, HoldRequest{Kind: RequestRelease}); err != nil {
 		t.Fatalf("could not release %s", program.role)
 	}
 	program.wait(t, 0, 0)
@@ -361,7 +368,7 @@ func TestReadProgramOrderLinux(t *testing.T) {
 			var calls probeCalls
 			binding := fixtureRequest(ServerRole, &calls).Binding
 			deadline := time.Now().Add(5 * time.Second)
-			args, environment, err := BuildProgramOrder(binding, deadline, deadline.Add(time.Second), connection, inherited)
+			args, environment, err := BuildProgramOrder(Grant{binding, deadline}, deadline.Add(time.Second), connection, inherited)
 			if err != nil {
 				t.Fatal("could not build the Linux reader fixture")
 			}

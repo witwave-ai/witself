@@ -349,6 +349,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const trustBudget = "internal/localcell/trust/update_budget.go"
 	const pairBudget = "internal/localcell/update/budget.go"
 	const identifier = "internal/localcell/update/identifier.go"
+	const discard = "internal/localcell/update/discard.go"
+	const permit = "internal/localcell/update_permit.go"
 	const claim = "internal/localcell/update/claim.go"
 	const bridge = "internal/localcell/update/bridge/bridge.go"
 	const projection = "internal/localcell/trust/update_project_linux.go"
@@ -461,11 +463,25 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != trustBudget
 					case "CheckBudget":
 						referenced = path != pairBudget || !isFunction || function.Recv != nil || id != function.Name
-					case "ValidOperationIdentifier":
-						referenced = (path != identifier || !isFunction || function.Recv != nil || id != function.Name) &&
-							(path != bridge || owner != "Handoff") &&
-							(path != plan || owner != "(updatePlan).validUpdatePlan") &&
-							(path != claim || owner != "(StageClaim).Valid" && owner != "(StageTicket).Valid")
+					case "ValidOperationIdentifier", "ValidAttemptIdentifier", "ValidProcessNumber":
+						if path == identifier && isFunction && function.Recv == nil && id == function.Name {
+							return true
+						}
+						binding := path == updateProbePath+"/probe.go" && owner == "validUpdateProbeBinding"
+						evidence := path == updateLiveProbeFile && owner == "(liveRecord).valid"
+						switch id.Name {
+						case "ValidOperationIdentifier":
+							referenced = !binding && !evidence && (path != bridge || owner != "Handoff") &&
+								(path != plan || owner != "(updatePlan).validUpdatePlan") &&
+								(path != claim || owner != "(StageClaim).Valid" && owner != "(StageTicket).Valid") &&
+								(path != discard || owner != "ConsentToDiscard")
+						case "ValidAttemptIdentifier":
+							referenced = !binding && !evidence && (path != permit || owner != "validUpdatePermitAttempt")
+						case "ValidProcessNumber":
+							referenced = !evidence && (path != updateLiveProbeFile || owner != "(*liveJudgement).AcceptAnswer") &&
+								(path != updateProbeOrder || owner != "(programOrder).valid") &&
+								(path != updateProbePath+"/probe.go" || owner != "runUpdateProbe")
+						}
 					case "RevalidatePair":
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
 						journalWriter := path == log && owner == "(*Cell).changeUpdateLog"
@@ -747,6 +763,7 @@ func checkUpdateLiveProbeReferences(report func(string, ...any), fset *token.Fil
 		ast.Inspect(declaration, func(node ast.Node) bool {
 			if id, ok := node.(*ast.Ident); ok && updateLiveProbeName(id.Name) {
 				if path == updateProbeLink && owner == "(*ProgramLink).sendAnswer" && id.Name == "AddressFingerprint" ||
+					path == updateProbeLink && (owner == "linkExchange" || owner == "(*UpdateLink).ReceiveAnswer") && id.Name == "validProofFingerprint" ||
 					path == updateProbeOrder && owner == "(programOrder).valid" && id.Name == "liveRecordMember" {
 					return true
 				}
@@ -1030,10 +1047,10 @@ _ = request.Channel.SendSample
 return ordinary()
 }`, wrongForward},
 	}
-	for _, member := range []string{"HoldRequest", "Sample", "RequestSample", "RequestRelease", "Released", "ChannelLost", "SessionLost", "SampleDisagreed", "HoldExpired",
+	for _, member := range []string{"HoldRequest", "HoldRequestKind", "Sample", "RequestSample", "RequestRelease", "Released", "ChannelLost", "SessionLost", "SampleDisagreed", "HoldExpired",
 		"NewLink", "OpenProgramLink", "UpdateLink", "ProgramLink"} {
 		declaration := "var _ = probe."
-		if slices.Contains([]string{"HoldRequest", "Sample", "UpdateLink", "ProgramLink"}, member) {
+		if slices.Contains([]string{"HoldRequest", "HoldRequestKind", "Sample", "UpdateLink", "ProgramLink"}, member) {
 			declaration = "var _ probe."
 		}
 		rows = append(rows, fixture{member, updateProbeWorkerEntry, forward + declaration + member + "\n", "private proof member " + member + " outside its role's restricted entry"})
@@ -1100,6 +1117,8 @@ func TestUpdateLiveProbeReferenceFixtures(t *testing.T) {
 		{"sibling_call", updateProbePath + "/hold.go", `func shipped() { _ = NewLiveJudge }`, "live update judgement member NewLiveJudge outside live.go"},
 		{"link_address", updateProbeLink, `func (l *ProgramLink) sendAnswer() { _ = AddressFingerprint }`, ""},
 		{"sibling_address", updateProbePath + "/hold.go", `func shipped() { _ = AddressFingerprint }`, "live update judgement member AddressFingerprint outside live.go"},
+		{"link_fingerprint", updateProbeLink, `func linkExchange() { _ = validProofFingerprint }`, ""},
+		{"sibling_fingerprint", updateProbePath + "/hold.go", `func shipped() { _ = validProofFingerprint }`, "live update judgement member validProofFingerprint outside live.go"},
 		{"order_member", updateProbeOrder, `func (order programOrder) valid() { _ = liveRecordMember }`, ""},
 		{"sibling_evidence", updateProbePath + "/entry.go", `var _ = LiveEvidence{}`, "live update judgement member LiveEvidence outside live.go"},
 		{"sibling_private", updateProbePath + "/probe.go", `func forged() { _ = liveRecord{} }`, "live update judgement member liveRecord outside live.go"},

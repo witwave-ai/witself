@@ -2,6 +2,7 @@ package probe
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -10,13 +11,13 @@ import (
 	"time"
 )
 
-const goldenProgramOrder = `{"version":1,"binding":{"Installation":"installation","Operation":"operation","Attempt":"attempt","Challenge":"challenge","Generation":9,"Process":{"Role":"server","Image":"image","Instance":"instance"},"Candidate":{"Identity":"candidate","Database":"copy","Role":"proof_reader","DefaultAccount":"account","Marker":"update-ABCDEFGHIJKLMNOPQRSTUVWXYZ"}},"deadline":"2027-01-02T03:04:05.123Z","hold_deadline":"2027-01-02T03:04:35.123Z","connection":{"directory":"/private/candidate","device":17,"inode":19,"socket":".s.PGSQL.5432","password":"Zml4dHVyZS1wdw==","postmaster_pid":23,"postmaster_creation":"boot:29","postmaster_start":31}}`
+const goldenProgramOrder = `{"version":1,"binding":{"Installation":"installation","Operation":"operation","Attempt":"attempt_abcdefghijklmnop","Challenge":"challenge","Generation":9,"Process":{"Role":"server","Image":"image","Instance":"instance"},"Candidate":{"Identity":"candidate","Database":"copy","Role":"proof_reader","DefaultAccount":"account","Marker":"update-ABCDEFGHIJKLMNOPQRSTUVWXYZ"}},"deadline":"2027-01-02T03:04:05.123Z","hold_deadline":"2027-01-02T03:04:35.123Z","connection":{"directory":"/private/candidate","device":17,"inode":19,"socket":".s.PGSQL.5432","password":"Zml4dHVyZS1wdw==","postmaster_pid":23,"postmaster_creation":"boot:29","postmaster_start":31}}`
 
 func fixtureProgramOrder() programOrder {
 	delivery := time.Date(2027, 1, 2, 3, 4, 5, 123_000_000, time.UTC)
 	return programOrder{
 		Version: orderVersion,
-		Binding: Binding{Installation: "installation", Operation: "operation", Attempt: "attempt", Challenge: "challenge", Generation: 9,
+		Binding: Binding{Installation: "installation", Operation: "operation", Attempt: "attempt_abcdefghijklmnop", Challenge: "challenge", Generation: 9,
 			Process:   Process{Role: ServerRole, Image: "image", Instance: "instance"},
 			Candidate: Candidate{Identity: "candidate", Database: "copy", Role: "proof_reader", DefaultAccount: "account", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ"}},
 		Deadline: delivery, Hold: delivery.Add(30 * time.Second),
@@ -40,7 +41,7 @@ func TestProgramOrderGolden(t *testing.T) {
 	order := fixtureProgramOrder()
 	zone := time.FixedZone("caller zone", 60*60)
 	supplied := []string{"HOME=/test-home", "SAFE=PG", "SPARE=caller-slice-tail"}
-	args, environment, err := BuildProgramOrder(order.Binding, order.Deadline.In(zone), order.Hold.In(zone), order.Connection, supplied[:2])
+	args, environment, err := BuildProgramOrder(Grant{order.Binding, order.Deadline.In(zone)}, order.Hold.In(zone), order.Connection, supplied[:2])
 	if err != nil || !reflect.DeepEqual(args, []string{"--localcell-update-probe"}) {
 		t.Fatal("writer did not produce the sole restricted word")
 	}
@@ -87,10 +88,12 @@ func TestProgramOrderRejectsEachInvalidMember(t *testing.T) {
 	}{
 		{"version", func(o *programOrder) { o.Version++ }},
 		{"installation", func(o *programOrder) { o.Binding.Installation = "" }},
-		{"operation", func(o *programOrder) { o.Binding.Operation += "/" }},
-		{"attempt", func(o *programOrder) { o.Binding.Attempt = strings.Repeat("a", 257) }},
+		{"operation", func(o *programOrder) { o.Binding.Operation += "." }},
+		{"operation_too_long", func(o *programOrder) { o.Binding.Operation = strings.Repeat("a", 129) }},
+		{"attempt", func(o *programOrder) { o.Binding.Attempt = "attempt_abcdefghijklmno0" }},
 		{"challenge", func(o *programOrder) { o.Binding.Challenge += "\n" }},
-		{"generation", func(o *programOrder) { o.Binding.Generation = 0 }},
+		{"generation", func(o *programOrder) { o.Binding.Generation = 1 }},
+		{"generation_too_high", func(o *programOrder) { o.Binding.Generation = uint64(math.MaxInt) + 1 }},
 		{"program_role", func(o *programOrder) { o.Binding.Process.Role = "foreign" }},
 		{"program_image", func(o *programOrder) { o.Binding.Process.Image = "" }},
 		{"program_instance", func(o *programOrder) { o.Binding.Process.Instance = "" }},
@@ -128,9 +131,32 @@ func TestProgramOrderRejectsEachInvalidMember(t *testing.T) {
 			if row.name == "version" {
 				return // The writer chooses the form version.
 			}
-			args, environment, err := BuildProgramOrder(order.Binding, order.Deadline, order.Hold, order.Connection, nil)
+			args, environment, err := BuildProgramOrder(Grant{order.Binding, order.Deadline}, order.Hold, order.Connection, nil)
 			if err != errProgramOrder || args != nil || environment != nil {
 				t.Fatal("writer emitted a partial or invalid order")
+			}
+		})
+	}
+}
+
+func TestProgramOrderAcceptsIdentityLimits(t *testing.T) {
+	for _, row := range []struct {
+		name       string
+		operation  string
+		generation uint64
+		pid        int
+	}{
+		{"at_min", "a", 2, 1},
+		{"at_max", strings.Repeat("a", 128), uint64(math.MaxInt), math.MaxInt32},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			order := fixtureProgramOrder()
+			order.Binding.Operation, order.Binding.Generation, order.Connection.PostmasterPID = row.operation, row.generation, row.pid
+			if _, ok := decodeProgramOrder(marshalProgramOrder(t, order)); !ok {
+				t.Fatal("reader refused identity at its permitted limit")
+			}
+			if _, _, err := BuildProgramOrder(Grant{order.Binding, order.Deadline}, order.Hold, order.Connection, nil); err != nil {
+				t.Fatal("writer refused identity at its permitted limit")
 			}
 		})
 	}
@@ -154,7 +180,7 @@ func TestProgramOrderSizeLimit(t *testing.T) {
 			if decoded != row.admitted {
 				t.Fatal("reader did not enforce the exact size limit")
 			}
-			_, _, err := BuildProgramOrder(bound.Binding, bound.Deadline, bound.Hold, bound.Connection, nil)
+			_, _, err := BuildProgramOrder(Grant{bound.Binding, bound.Deadline}, bound.Hold, bound.Connection, nil)
 			if (err == nil) != row.admitted {
 				t.Fatal("writer did not enforce the exact size limit")
 			}
@@ -172,7 +198,7 @@ func TestProgramOrderRejectsPIDOutsideLinuxRange(t *testing.T) {
 	if _, ok := decodeProgramOrder(marshalProgramOrder(t, order)); ok {
 		t.Fatal("reader admitted a PID outside the Linux range")
 	}
-	if _, _, err := BuildProgramOrder(order.Binding, order.Deadline, order.Hold, order.Connection, nil); err != errProgramOrder {
+	if _, _, err := BuildProgramOrder(Grant{order.Binding, order.Deadline}, order.Hold, order.Connection, nil); err != errProgramOrder {
 		t.Fatal("writer admitted a PID outside the Linux range")
 	}
 }
@@ -180,7 +206,7 @@ func TestProgramOrderRejectsPIDOutsideLinuxRange(t *testing.T) {
 func TestProgramOrderWriterRejectsInvalidUTF8(t *testing.T) {
 	order := fixtureProgramOrder()
 	order.Connection.Directory += "\xff"
-	if _, _, err := BuildProgramOrder(order.Binding, order.Deadline, order.Hold, order.Connection, nil); err != errProgramOrder {
+	if _, _, err := BuildProgramOrder(Grant{order.Binding, order.Deadline}, order.Hold, order.Connection, nil); err != errProgramOrder {
 		t.Fatal("writer substituted invalid UTF-8 in the socket directory")
 	}
 }
@@ -207,7 +233,7 @@ func TestProgramOrderRejectsCallerEnvironment(t *testing.T) {
 		{"nul", "INVALID=a\x00b"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			args, environment, err := BuildProgramOrder(order.Binding, order.Deadline, order.Hold, order.Connection, []string{"FIRST=keep", row.entry})
+			args, environment, err := BuildProgramOrder(Grant{order.Binding, order.Deadline}, order.Hold, order.Connection, []string{"FIRST=keep", row.entry})
 			if err != errProgramOrder || args != nil || environment != nil {
 				t.Fatal("writer admitted or disclosed a forbidden caller environment entry")
 			}

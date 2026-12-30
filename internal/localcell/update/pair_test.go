@@ -458,6 +458,25 @@ func TestPairReasonTokens(t *testing.T) {
 	}
 }
 
+func TestValidProcessNumber(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		pid  int64
+		want bool
+	}{
+		{"zero", 0, false},
+		{"first", 1, true},
+		{"last", math.MaxInt32, true},
+		{"too_large", math.MaxInt32 + 1, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got := ValidProcessNumber(row.pid); got != row.want {
+				t.Fatalf("PID %d validity = %t, want %t", row.pid, got, row.want)
+			}
+		})
+	}
+}
+
 // The server and the worker carry this package through package localcell, so it
 // stays free of the trust records. Package bridge holds what needs them.
 func TestPairImports(t *testing.T) {
@@ -466,7 +485,7 @@ func TestPairImports(t *testing.T) {
 		"budget.go":     {"math"},
 		"claim.go":      {"slices", "strings"},
 		"discard.go":    nil,
-		"identifier.go": {"math"},
+		"identifier.go": {"math", "strings"},
 		"owner.go":      {"strconv", "strings"},
 		"pair.go":       {"slices", "strconv", "strings"},
 		"projection.go": nil,

@@ -7,21 +7,30 @@ import (
 	"time"
 )
 
-// HoldRequest is a message from the coordinator after answer delivery.
-type HoldRequest uint8
+// HoldRequest is a message from the coordinator after answer delivery. Only a
+// sample request carries a round value.
+type HoldRequest struct {
+	Kind  HoldRequestKind `json:"kind"`
+	Round string          `json:"round,omitempty"`
+}
+
+// HoldRequestKind identifies the operation requested on the retained session.
+type HoldRequestKind uint8
 
 // RequestSample and RequestRelease are the permitted coordinator messages.
 const (
-	RequestSample HoldRequest = iota + 1
+	RequestSample HoldRequestKind = iota + 1
 	RequestRelease
 )
 
 // Sample binds a fresh observation of the retained session to the answer's
-// attempt. Its session fields come from the sample transaction.
+// attempt and the current request's round. Its session fields come from the
+// sample transaction.
 type Sample struct {
 	Version                     uint16
 	Binding                     Binding
 	Sequence                    uint64
+	Round                       string
 	BackendPID, PostmasterStart int64
 	Marker                      Marker
 	Database, Role, SessionRole string
@@ -42,12 +51,12 @@ func (wire *updateProbeWire) hold(parent context.Context, conn net.Conn, request
 		if err != nil {
 			return ChannelLost
 		}
-		switch next {
+		switch next.Kind {
 		case RequestRelease:
 			// The coordinator releases after definitive channel readback.
 			return Released
 		case RequestSample:
-			outcome := wire.sample(ctx, conn, request.Channel, answer, sequence)
+			outcome := wire.sample(ctx, conn, request.Channel, answer, sequence, next.Round)
 			if status := holdStatus(ctx, request.HoldDeadline); status != Observed && outcome != CleanupFailed {
 				return status
 			}
@@ -70,7 +79,7 @@ func holdStatus(ctx context.Context, deadline time.Time) Outcome {
 	return Observed
 }
 
-func (wire *updateProbeWire) sample(ctx context.Context, conn net.Conn, channel Channel, answer Answer, sequence uint64) Outcome {
+func (wire *updateProbeWire) sample(ctx context.Context, conn net.Conn, channel Channel, answer Answer, sequence uint64, round string) Outcome {
 	ctx, cancel := context.WithTimeout(ctx, updateProbeTimeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -78,7 +87,7 @@ func (wire *updateProbeWire) sample(ctx context.Context, conn net.Conn, channel 
 		return SessionLost
 	}
 	stop := interruptProbeWire(ctx, conn)
-	sample, outcome := wire.readSample(answer, sequence)
+	sample, outcome := wire.readSample(answer, sequence, round)
 	stop()
 	if outcome != Observed {
 		return outcome
@@ -92,7 +101,7 @@ func (wire *updateProbeWire) sample(ctx context.Context, conn net.Conn, channel 
 	return Observed
 }
 
-func (wire *updateProbeWire) readSample(answer Answer, sequence uint64) (Sample, Outcome) {
+func (wire *updateProbeWire) readSample(answer Answer, sequence uint64, round string) (Sample, Outcome) {
 	if wire.beginReadOnly() != Observed {
 		return Sample{}, SessionLost
 	}
@@ -107,10 +116,10 @@ func (wire *updateProbeWire) readSample(answer Answer, sequence uint64) (Sample,
 		return Sample{}, SampleDisagreed
 	}
 	row := rows[0]
-	pid, pidErr := strconv.ParseInt(string(row[4]), 10, 32)
+	pid, pidErr := strconv.ParseInt(string(row[4]), 10, 64)
 	started, startErr := strconv.ParseInt(string(row[5]), 10, 64)
 	sample := Sample{
-		Version: answer.Version, Binding: answer.Binding, Sequence: sequence,
+		Version: answer.Version, Binding: answer.Binding, Sequence: sequence, Round: round,
 		Role: string(row[0]), SessionRole: string(row[1]), Database: string(row[2]),
 		ReadOnly: string(row[3]) == "on", BackendPID: pid, PostmasterStart: started,
 		Marker: Marker(row[6]),

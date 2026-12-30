@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -92,7 +93,7 @@ func checkWorkerProbePostgres(t *testing.T, pg *workerProbePostgres, binding pro
 		Channel: probe.Channel{
 			TakeGrant: func(context.Context) (probe.Grant, error) {
 				takes++
-				return probe.Grant{Binding: binding, Expires: time.Now().Add(10 * time.Second)}, nil
+				return probe.Grant{Binding: binding, Expires: deliveryDeadline}, nil
 			},
 			CheckCurrent: func(_ context.Context, got probe.Binding) bool {
 				checks++
@@ -116,7 +117,7 @@ func checkWorkerProbePostgres(t *testing.T, pg *workerProbePostgres, binding pro
 					close(closed)
 					next, open := <-closed
 					if !open {
-						return 0, io.EOF
+						return probe.HoldRequest{}, io.EOF
 					}
 					return next, nil
 				case "hold_expired":
@@ -124,7 +125,7 @@ func checkWorkerProbePostgres(t *testing.T, pg *workerProbePostgres, binding pro
 						t.Fatal("worker request wait did not use the hold deadline")
 					}
 					<-ctx.Done()
-					return 0, ctx.Err()
+					return probe.HoldRequest{}, ctx.Err()
 				case "backend_terminated":
 					if requests == 2 {
 						pg.terminateBackend(t, retained.BackendPID)
@@ -140,13 +141,13 @@ func checkWorkerProbePostgres(t *testing.T, pg *workerProbePostgres, binding pro
 					}
 				case "happy":
 					if requests == 3 {
-						return probe.RequestRelease, nil
+						return probe.HoldRequest{Kind: probe.RequestRelease}, nil
 					}
 				}
 				if requests > row.requests {
 					t.Fatal("worker continued waiting after the terminal request")
 				}
-				return probe.RequestSample, nil
+				return probe.HoldRequest{Kind: probe.RequestSample, Round: probe.AddressFingerprint(strconv.Itoa(requests))}, nil
 			},
 			SendSample: func(_ context.Context, sample probe.Sample) error {
 				pg.assertRoleSession(t, retained.BackendPID)
@@ -198,6 +199,7 @@ func checkWorkerProbePostgres(t *testing.T, pg *workerProbePostgres, binding pro
 	for i, sample := range samples {
 		wantSample := probe.Sample{
 			Version: probe.Version, Binding: binding, Sequence: uint64(i + 1),
+			Round:      probe.AddressFingerprint(strconv.Itoa(i + 1)),
 			BackendPID: retained.BackendPID, PostmasterStart: start, Marker: binding.Candidate.Marker,
 			Database: binding.Candidate.Database, Role: binding.Candidate.Role, SessionRole: binding.Candidate.Role, ReadOnly: true,
 		}
