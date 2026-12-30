@@ -2,4 +2,4 @@
 
 package probe
 
-func readProgramOrder(programOrder) *Request { return nil }
+func readProgramOrder(programOrder) (*Request, *MigrationRequest) { return nil, nil }

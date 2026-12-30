@@ -1069,18 +1069,13 @@ func updateSwitchUsesLink(owner, member string) bool {
 
 func updateProbeServerForwarding(function *ast.FuncDecl) *ast.SelectorExpr {
 	const body = `{
-	restricted, proof := order.(func() *probe.Request)
-	if read, server := order.(func() (*probe.Request, *probe.MigrationRequest)); server {
-		if read == nil {
-			return ordinary()
-		}
+	var restricted func() *probe.Request
+	if read != nil {
 		request, migration := read()
 		if migration != nil {
 			return migration.Run(runRestrictedMigration)
 		}
 		restricted = func() *probe.Request { return request }
-	} else if order != nil && !proof {
-		return 1
 	}
 	return probe.RunEntry(updateProbeServerRole, store.SchemaVersion, store.SyncSchemaVersion, restricted, ordinary)
 }`

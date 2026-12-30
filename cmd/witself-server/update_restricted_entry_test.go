@@ -23,6 +23,10 @@ import (
 
 type updateEntryRequest = probe.Request
 
+func proofOrder(read func() *updateEntryRequest) func() (*probe.Request, *probe.MigrationRequest) {
+	return func() (*probe.Request, *probe.MigrationRequest) { return read(), nil }
+}
+
 const updateEntryChildSelector = "WITSELF_TEST_UPDATE_ENTRY_CHILD"
 const serverOrderEnv = "WITSELF_LOCALCELL_UPDATE_ORDER"
 const serverOrderWord = "--localcell-update-probe"
@@ -102,13 +106,13 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 			}
 			probe.channel.refuseSend = row.sendFailure
 			var suppliers, ordinary int
-			status := runServerEntry(func() *updateEntryRequest {
+			status := runServerEntry(proofOrder(func() *updateEntryRequest {
 				suppliers++
 				if row.empty {
 					return nil
 				}
 				return &probe.request
-			}, func() int { ordinary++; return 27 })
+			}), func() int { ordinary++; return 27 })
 			if suppliers != 1 || ordinary != 0 {
 				t.Fatalf("terminal selection: suppliers=%d ordinary=%d, want 1 and 0", suppliers, ordinary)
 			}
@@ -157,26 +161,17 @@ func TestUpdateRestrictedServerOrderRefusal(t *testing.T) {
 }
 
 func TestUpdateRestrictedServerMigrationSelection(t *testing.T) {
-	for _, row := range []struct {
-		name  string
-		order any
-	}{
-		{"wrong_supplier_type", struct{}{}},
-		{"incomplete_migration", func() (*probe.Request, *probe.MigrationRequest) {
-			return &probe.Request{}, &probe.MigrationRequest{}
-		}},
-	} {
-		t.Run(row.name, func(t *testing.T) {
-			status := captureEntryStreams(t, func() int {
-				return runServerEntry(row.order, func() int {
-					t.Fatal("restricted migration reached ordinary startup")
-					return 27
-				})
-			})
-			if status != 1 {
-				t.Fatal("restricted migration failure returned a different status")
-			}
+	incomplete := func() (*probe.Request, *probe.MigrationRequest) {
+		return &probe.Request{}, &probe.MigrationRequest{}
+	}
+	status := captureEntryStreams(t, func() int {
+		return runServerEntry(incomplete, func() int {
+			t.Fatal("restricted migration reached ordinary startup")
+			return 27
 		})
+	})
+	if status != 1 {
+		t.Fatal("restricted migration failure returned a different status")
 	}
 }
 
@@ -301,7 +296,7 @@ func TestUpdateRestrictedEntryEffects(t *testing.T) {
 			}
 			probe.channel.refuseSend = row.name == "late_send_refusal"
 			status := captureEntryStreams(t, func() int {
-				return runServerEntry(func() *updateEntryRequest { return &probe.request }, func() int {
+				return runServerEntry(proofOrder(func() *updateEntryRequest { return &probe.request }), func() int {
 					return ordinary.run(t, true)
 				})
 			})

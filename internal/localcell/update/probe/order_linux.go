@@ -12,26 +12,26 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
-func readProgramOrder(order programOrder) *Request {
+func readProgramOrder(order programOrder) (*Request, *MigrationRequest) {
 	for _, entry := range os.Environ() {
 		if strings.HasPrefix(entry, "PG") {
-			return nil
+			return nil, nil
 		}
 	}
 	// Claim the inherited descriptor before opening the directory can reuse it.
 	const endpoint = 3
 	if _, err := unix.FcntlInt(endpoint, unix.F_GETFD, 0); err != nil {
-		return nil
+		return nil, nil
 	}
 	link, err := OpenProgramLink(os.NewFile(endpoint, "proof endpoint"), order.Binding)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	c := order.Connection
 	dir := openProgramDirectory(c)
 	if dir == nil {
 		_ = link.Close()
-		return nil
+		return nil, nil
 	}
 	b := order.Binding
 	dial := DialInput{Directory: dir, Socket: c.Socket, Candidate: b.Candidate.Identity,
@@ -39,21 +39,16 @@ func readProgramOrder(order programOrder) *Request {
 		PostmasterPID: c.PostmasterPID, PostmasterCreation: c.PostmasterCreation, PostmasterStart: c.PostmasterStart}
 	closeOrder := func() { _ = link.Close(); _ = dir.Close() }
 	if order.Migration != nil {
-		if order.migrationRequest == nil {
-			closeOrder()
-			return nil
-		}
-		*order.migrationRequest = &MigrationRequest{run: func(execute migrationExecutor) int {
+		return nil, &MigrationRequest{run: func(execute migrationExecutor) int {
 			defer closeOrder()
 			return runMigration(order, link, dial, execute)
 		}}
-		return nil
 	}
 	return &Request{
 		Deadline: order.Deadline, HoldDeadline: order.Hold, Binding: b, Process: b.Process,
 		Channel: link.Channel(),
 		Acquire: Dial(dial), close: closeOrder,
-	}
+	}, nil
 }
 
 func runMigration(order programOrder, link *ProgramLink, dial DialInput, execute migrationExecutor) int {

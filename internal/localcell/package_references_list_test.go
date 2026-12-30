@@ -37,7 +37,7 @@ var updateProbeOrderFiles = [...]string{
 var updateProbeOrderNames = [...]string{
 	"ProgramConnection", "programOrder", "orderArg", "orderEnv", "orderVersion", "maxOrderSize",
 	"decodeProgramOrder", "orderText", "programOrderError", "errProgramOrder", "openProgramDirectory",
-	"buildProgramOrder", "programOrderReader", "migrationOrder", "migrationRequest", "runMigration",
+	"buildProgramOrder", "programOrderReader", "migrationOrder", "runMigration",
 }
 
 // packageReferencesGuarded is the closed guarded set, by declaration. Openers

@@ -40,13 +40,12 @@ type ProgramConnection struct {
 }
 
 type programOrder struct {
-	Version          int                    `json:"version"`
-	Binding          Binding                `json:"binding"`
-	Deadline         time.Time              `json:"deadline"`
-	Hold             time.Time              `json:"hold_deadline"`
-	Connection       ProgramConnection      `json:"connection"`
-	Migration        *update.MigrationRange `json:"migration,omitempty"`
-	migrationRequest **MigrationRequest
+	Version    int                    `json:"version"`
+	Binding    Binding                `json:"binding"`
+	Deadline   time.Time              `json:"deadline"`
+	Hold       time.Time              `json:"hold_deadline"`
+	Connection ProgramConnection      `json:"connection"`
+	Migration  *update.MigrationRange `json:"migration,omitempty"`
 }
 
 // ProgramOrderReader selects the restricted entry by its sole argument.
@@ -77,10 +76,7 @@ func programOrderReader(args []string, server bool) func() (*Request, *Migration
 		if !ok || (!server && order.Migration != nil) {
 			return nil, nil
 		}
-		var migration *MigrationRequest
-		order.migrationRequest = &migration
-		request := readProgramOrder(order)
-		return request, migration
+		return readProgramOrder(order)
 	}
 }
 
