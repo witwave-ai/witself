@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"io"
 	"os"
-	"reflect"
 	"sync"
 	"sync/atomic"
 )
@@ -235,20 +234,7 @@ func (s *updateSession) observe() (view UpdateObservation, result error) {
 
 func (s *updateSession) revalidate(expected HandoffJournal) error {
 	return s.use(func() error {
-		if s.failed = s.check(s.ctx); s.failed != nil {
-			return s.failed
-		}
-		actual, err := loadHandoff(s.writer.root)
-		if err != nil {
-			s.failed = err
-			return err
-		}
-		if s.failed = s.check(s.ctx); s.failed != nil {
-			return s.failed
-		}
-		if !reflect.DeepEqual(actual, expected) {
-			s.failed = ReasonStateInvalid
-		}
+		s.failed = revalidateUpdateJournal(s.ctx, s.writer.root, expected, s.check)
 		return s.failed
 	})
 }

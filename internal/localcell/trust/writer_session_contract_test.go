@@ -4,6 +4,7 @@ package trust
 
 import (
 	"go/ast"
+	"go/types"
 	"maps"
 	"os"
 	"slices"
@@ -11,11 +12,14 @@ import (
 	"testing"
 )
 
-// Follow package functions, package-level aliases, and the methods of the
-// owned session, its guards, and the private record reader. Inspect references
-// as well as calls so a closure or a function value cannot hide an effect.
-func updateObservationReferences(files map[string]*ast.File) map[string]bool {
-	methodOwners := []string{"updateSession", "writerSession", "InstallationHold", "installationView", "sessionFences", "unixPrivateRecordOps"}
+// Follow package functions, package-level aliases, and methods of the scopes
+// and readers used by each admission. Inspect references as well as calls so
+// a closure or a function value cannot hide an effect.
+func updateObservationReferences(files map[string]*ast.File, entry string) map[string]bool {
+	methodOwners := []string{"installationView", "unixPrivateRecordOps"}
+	if entry == "observe" {
+		methodOwners = append(methodOwners, "updateSession", "writerSession", "InstallationHold", "sessionFences")
+	}
 	bodies := map[string][]ast.Node{}
 	for _, file := range files {
 		for _, declaration := range file.Decls {
@@ -63,7 +67,7 @@ func updateObservationReferences(files map[string]*ast.File) map[string]bool {
 			return
 		}
 		references[name] = true
-		if updateObservationEffect(name) != "" {
+		if updateObservationEffect(entry, name) != "" {
 			return
 		}
 		for _, body := range bodies[name] {
@@ -75,13 +79,14 @@ func updateObservationReferences(files map[string]*ast.File) map[string]bool {
 			})
 		}
 	}
-	walk("observe")
+	walk(entry)
 	return references
 }
 
-func updateObservationEffect(name string) string {
+func updateObservationEffect(entry, name string) string {
 	switch name {
-	case "saveHandoff", "writeRecord", "writeRecordBytes", "writeJSONRecord", "writeJSONBytesRecord", "writeProducedRecord", "writePrivateRecord", "persistGenerationTrust", "WriteFile", "Create", "Rename":
+	case "saveHandoff", "writeRecord", "writeRecordBytes", "writeJSONRecord", "writeJSONBytesRecord", "writeProducedRecord", "writePrivateRecord", "persistGenerationTrust",
+		"WriteFile", "Create", "Rename":
 		return "save"
 	case "publishRecord":
 		return "publication primitive"
@@ -95,16 +100,24 @@ func updateObservationEffect(name string) string {
 		return "publication holds"
 	case "reconcileHandoff", "inspectHandoff", "activate", "checkActivation", "republishInstallationEntry", "removeGeneration":
 		return "reconcile"
-	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting":
+	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting", "AcquireFirstUse", "Flock":
 		return "session"
+	}
+	if entry == "WithUpdateHost" {
+		switch name {
+		case "writerSession", "updateSession", "UpdateSession", "sessionFences":
+			return "session"
+		case "readHostStartRecords":
+			return "start decision"
+		}
 	}
 	return ""
 }
 
-func updateObservationEffects(files map[string]*ast.File) []string {
+func updateObservationEffects(files map[string]*ast.File, entry string) []string {
 	var found []string
-	for name := range updateObservationReferences(files) {
-		if effect := updateObservationEffect(name); effect != "" {
+	for name := range updateObservationReferences(files, entry) {
+		if effect := updateObservationEffect(entry, name); effect != "" {
 			found = append(found, effect)
 		}
 	}
@@ -114,30 +127,54 @@ func updateObservationEffects(files map[string]*ast.File) []string {
 
 func TestUpdateObservationReachability(t *testing.T) {
 	files := entrySourceFiles(t)
-	references := updateObservationReferences(files)
-	for _, required := range []string{"readUpdateTrust", "loadHandoff", "loadTrustState", "admitInstalledRows", "HandoffAnchorAdmitted", "ReadChannelReceipt"} {
-		if !references[required] {
-			t.Fatalf("Observe does not reach %s", required)
-		}
-	}
-	if got := updateObservationEffects(files); len(got) != 0 {
-		t.Fatalf("Observe reaches forbidden effects %q", got)
+	for _, entry := range []string{"observe", "WithUpdateHost"} {
+		t.Run(entry, func(t *testing.T) {
+			references := updateObservationReferences(files, entry)
+			required := []string{"readUpdateTrust", "loadHandoff", "loadTrustState", "admitInstalledRows", "HandoffAnchorAdmitted", "ReadChannelReceipt"}
+			if entry == "WithUpdateHost" {
+				required = append(required, "openInstallationView", "InstallationFenceLocations", "RevalidateAt", "revalidateUpdateJournal")
+				hostFile := files["update_host_linux.go"]
+				if hostFile == nil {
+					t.Fatal("WithUpdateHost source is missing")
+				}
+				host := entrySourceFunc(hostFile, entry)
+				if host == nil || host.Type.Params.NumFields() != 6 {
+					t.Fatal("WithUpdateHost callback declaration changed")
+				}
+				parameters := host.Type.Params.List
+				if got := types.ExprString(parameters[len(parameters)-1].Type); got != "func(UpdateObservation, func(HandoffJournal) error) error" {
+					t.Fatalf("WithUpdateHost callback capabilities changed: %s", got)
+				}
+			}
+			for _, name := range required {
+				if !references[name] {
+					t.Fatalf("%s does not reach %s", entry, name)
+				}
+			}
+			if got := updateObservationEffects(files, entry); len(got) != 0 {
+				t.Fatalf("%s reaches forbidden effects %q", entry, got)
+			}
+		})
 	}
 
-	// Mutate real reachable bodies under both line endings, including function
+	// Mutate reachable bodies under both line endings, including function
 	// values, method expressions, helpers and closures.
-	for _, row := range []struct{ name, file, boundary, replacement, helper string }{
-		{"save", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = saveHandoff\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"save", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = saveHandoff", ""},
-		{"publication primitive", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*managedRecordTarget).publishRecord\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"reconcile", "handoff.go", "var j HandoffJournal", "observeReversal()\n\tvar j HandoffJournal", "\nfunc observeReversal() { _ = reconcileHandoff }\n"},
-		{"session", "update_read.go", "journal, err := loadHandoff(view.root)", "func() { _ = openWriterSessionView }()\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"publication", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).publishUpdateRecord\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
-		{"publication session", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).withUpdatePublication\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"publication holds", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).checkUpdatePublicationHolds\n\tjournal, err := loadHandoff(view.root)", ""},
+	for _, row := range []struct{ entry, name, file, boundary, replacement, helper string }{
+		{"observe", "save", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = saveHandoff\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "save", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = saveHandoff", ""},
+		{"observe", "reconcile", "handoff.go", "var j HandoffJournal", "observeReversal()\n\tvar j HandoffJournal", "\nfunc observeReversal() { _ = reconcileHandoff }\n"},
+		{"observe", "session", "update_read.go", "journal, err := loadHandoff(view.root)", "func() { _ = openWriterSessionView }()\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "publication primitive", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*managedRecordTarget).publishRecord\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "publication", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).publishUpdateRecord\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
+		{"observe", "publication session", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).withUpdatePublication\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "publication holds", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).checkUpdatePublicationHolds\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"WithUpdateHost", "save", "update_read.go", "actual, err := loadHandoff(root)", "_ = saveHandoff\n\tactual, err := loadHandoff(root)", ""},
+		{"WithUpdateHost", "session", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = openWriterSessionView }\n"},
+		{"WithUpdateHost", "start decision", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = readHostStartRecords }\n"},
+		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = (*updateSession).publishUpdateRecord }\n"},
 	} {
-		t.Run(row.name+"/"+row.file, func(t *testing.T) {
+		t.Run("reversal/"+row.entry+"/"+row.name+"/"+row.file, func(t *testing.T) {
 			raw, err := os.ReadFile(row.file)
 			requireInstallationPublishFixture(t, err)
 			source := strings.ReplaceAll(string(raw), "\r\n", "\n")
@@ -148,8 +185,8 @@ func TestUpdateObservationReachability(t *testing.T) {
 			for _, eol := range []string{"\n", "\r\n"} {
 				mutant := maps.Clone(files)
 				mutant[row.file] = entrySourceParse(t, row.file, strings.ReplaceAll(source, "\n", eol))
-				if got := updateObservationEffects(mutant); !slices.Equal(got, []string{row.name}) {
-					t.Fatalf("Observe effect reversal reached %q, want only %s", got, row.name)
+				if got := updateObservationEffects(mutant, row.entry); !slices.Equal(got, []string{row.name}) {
+					t.Fatalf("%s effect reversal reached %q, want only %s", row.entry, got, row.name)
 				}
 			}
 		})

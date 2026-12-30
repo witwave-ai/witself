@@ -408,6 +408,29 @@ func drillCopyRecordLive(source []byte) bool {
 	return strings.Count(lf, drillCopyLiveRecord) == 1 && strings.Count(lf, "staged.Close()") == 2
 }
 
+const updateHostReadFile = "trust/update_host_linux.go"
+const updateHostViewRelease = "defer func() { _ = view.release() }()"
+
+// The view owns the root and marker descriptors through both the first read
+// and the callback's revalidation. Its release is deferred before either.
+func updateHostViewLive(source []byte) bool {
+	lf := strings.ReplaceAll(string(source), "\r\n", "\n")
+	last := -1
+	for _, boundary := range []string{
+		"view, err := openInstallationView(root, os.Lstat)",
+		updateHostViewRelease,
+		"readUpdateTrust(ctx, view, check)",
+		"return work(observation, revalidate)",
+	} {
+		at := strings.Index(lf, boundary)
+		if strings.Count(lf, boundary) != 1 || at <= last {
+			return false
+		}
+		last = at
+	}
+	return strings.Count(lf, "view.release()") == 1
+}
+
 var drillProfileLiveOrder = []struct{ proof, cleanup, early string }{
 	{"drillCopySameName(ctx, s.drill, name, writer)", "defer func() {\n\t\tif staged == nil {\n\t\t\t_ = drillConfigClose(writer)", "writer.Close()"},
 	{"drillReserveSame(staged, info, err)", "defer func() {\n\t\tfor _, f := range [...]*os.File{published, staged, ident, hba} {", "staged.Close()"},
@@ -435,6 +458,9 @@ func TestFileIdentitySourceContractDrillProfile(t *testing.T) {
 
 func TestFileIdentitySourceContract(t *testing.T) {
 	sources := fileIdentityReadSources(t)
+	if !updateHostViewLive(sources[updateHostReadFile]) {
+		t.Error("update host must retain the root and marker handles through the callback")
+	}
 	if !drillCopyRecordLive(sources[drillCopyRecordFile]) {
 		t.Error("drill publication must compare identity while the staged writer is live")
 	}
@@ -451,6 +477,23 @@ func TestFileIdentitySourceContract(t *testing.T) {
 	problems := append(inventory, fileIdentityPinnedSites(sources, fileIdentitySites)...)
 	for _, problem := range problems {
 		t.Errorf("%s %s: %s", problem.file, problem.check, problem.detail)
+	}
+}
+
+func TestFileIdentitySourceContractUpdateHostMutation(t *testing.T) {
+	sources := fileIdentityReadSources(t)
+	lf := strings.ReplaceAll(string(sources[updateHostReadFile]), "\r\n", "\n")
+	if strings.Count(lf, updateHostViewRelease) != 1 {
+		t.Fatal("host view mutation did not match one site")
+	}
+	mutant := strings.Replace(lf, updateHostViewRelease, "_ = view.release()", 1)
+	for _, ending := range []string{"\n", "\r\n"} {
+		if !updateHostViewLive([]byte(strings.ReplaceAll(lf, "\n", ending))) {
+			t.Fatal("host view lost the live descriptor proof")
+		}
+		if updateHostViewLive([]byte(strings.ReplaceAll(mutant, "\n", ending))) {
+			t.Fatal("host view accepted a descriptor release before the read")
+		}
 	}
 }
 

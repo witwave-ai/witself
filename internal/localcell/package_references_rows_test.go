@@ -298,8 +298,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
+	const host = "internal/localcell/trust/update_host_linux.go"
 	const reader = "internal/localcell/trust/update_read.go"
 	const switchSet = "internal/localcell/trust/update_switch.go"
+	const stableLock = "internal/localcell/lockfile/lock.go"
 	const log = "internal/localcell/update_log.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const progress = "internal/localcell/update_progress.go"
@@ -329,7 +331,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
-				entryDeclaration := path == session && owner == "WithUpdateSession" || path == reader && owner == "readUpdateTrust"
+				entryDeclaration := path == session && owner == "WithUpdateSession" || path == host && owner == "WithUpdateHost" ||
+					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
+					path == stableLock && owner == "(*Guard).RevalidateAt"
 				function, isFunction := node.(*ast.FuncDecl)
 				if isFunction && (path == pair || path == record || entryDeclaration) {
 					if function.Body == nil {
@@ -344,7 +348,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					}
 					var referenced bool
 					switch id.Name {
-					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession", "PublishUpdateRecord", "SettleUpdateRecord":
+					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession", "WithUpdateHost", "PublishUpdateRecord", "SettleUpdateRecord":
 						referenced = true
 					case "HandoffUpdateStage", "HandoffUpdateIntent", "HandoffUpdateCommit", "HandoffUpdateFault":
 						referenced = path != switchSet || !isFunction || function.Recv != nil || id != function.Name
@@ -353,6 +357,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						progressWriter := path == progress && owner == "(updateStore).appendUpdateProgress"
 						coldReader := path == cold && owner == "(updateColdSource).checkUpdateColdHolds"
 						referenced = !ownerReader && !progressWriter && !coldReader
+					case "RevalidateAt":
+						referenced = path != host || owner != "WithUpdateHost"
 					case "updateSettled":
 						// No step settles an operation yet, so nothing may attest it.
 						referenced = path != log || owner != "updateSettled" && owner != "updateLogClosure"
@@ -367,7 +373,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateSession":
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
 					case "readUpdateTrust":
-						referenced = path != session || owner != "(*updateSession).observe"
+						referenced = (path != session || owner != "(*updateSession).observe") && (path != host || owner != "WithUpdateHost")
+					case "revalidateUpdateJournal":
+						referenced = (path != session || owner != "(*updateSession).revalidate") && (path != host || owner != "WithUpdateHost")
 					case "publishUpdateRecord", "settleUpdateRecord":
 						referenced = path != session || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name
 					case "withUpdatePublication":

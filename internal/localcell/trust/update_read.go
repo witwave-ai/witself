@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 )
 
 // UpdateFileIdentity identifies a file in an observation without retaining a handle.
@@ -80,6 +81,23 @@ func readUpdateTrust(ctx context.Context, view *installationView, revalidate fun
 		return UpdateObservation{}, err
 	}
 	return result, nil
+}
+
+func revalidateUpdateJournal(ctx context.Context, root string, expected HandoffJournal, check func(context.Context) error) error {
+	if err := check(ctx); err != nil {
+		return err
+	}
+	actual, err := loadHandoff(root)
+	if err != nil {
+		return err
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(actual, expected) {
+		return ReasonStateInvalid
+	}
+	return nil
 }
 
 func updateReadIdentity(file *os.File) (UpdateFileIdentity, error) {

@@ -117,7 +117,7 @@ func (ops unixLockOps) acquire(ctx context.Context, dir, name string, open func(
 		return nil, ErrUnsafe
 	}
 	lock.locked = true
-	guard = &Guard{state: &guardState{lock: lock}}
+	guard = &Guard{state: &guardState{dir: dir, name: name, lock: lock}}
 	if err := guard.Revalidate(ctx); err != nil {
 		return nil, err
 	}

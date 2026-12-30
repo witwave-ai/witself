@@ -167,6 +167,31 @@ func checkFixtureUnlocked(t *testing.T, path string) {
 	mustLockTest(t, file.Close())
 }
 
+func TestGuardRevalidateAt(t *testing.T) {
+	ctx := context.Background()
+	dir := lockTestDir(t)
+	guard, err := AcquireFirstUse(ctx, dir, testLockName)
+	mustLockTest(t, err)
+	t.Cleanup(func() { _ = guard.Close() })
+
+	for _, row := range []struct {
+		label string
+		dir   string
+		name  string
+		want  error
+	}{
+		{label: "exact-location", dir: dir, name: testLockName},
+		{label: "different-directory-spelling", dir: dir + "/.", name: testLockName, want: ErrUnsafe},
+		{label: "different-name", dir: dir, name: ".other.lock", want: ErrUnsafe},
+	} {
+		t.Run(row.label, func(t *testing.T) {
+			if got := guard.RevalidateAt(ctx, row.dir, row.name); got != row.want {
+				t.Fatalf("revalidation at requested location = %v, want %v", got, row.want)
+			}
+		})
+	}
+}
+
 func TestStableLockFirstUseMode(t *testing.T) {
 	ctx := context.Background()
 	t.Run("owner_mask", func(t *testing.T) {
