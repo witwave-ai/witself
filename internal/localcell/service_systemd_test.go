@@ -161,6 +161,9 @@ func (m *systemdFixtureManager) command(ctx context.Context, binary string, args
 		m.failBus = m.busLostAfterReload
 		return nil, nil
 	}
+	if len(args) > 1 && args[1] == "reset-failed" {
+		return nil, errors.New("fixture unit not loaded")
+	}
 	if len(args) > 1 && args[1] == "enable" && m.failEnable {
 		return nil, errors.New("fixture registration failure")
 	}

@@ -65,7 +65,8 @@ func TestServiceAdapterRemovalPostStateSystemd(t *testing.T) {
 						}
 						want := unixSystemdBaseTrace(a, d, loaded)
 						want = append(want, unixSystemdBaseTrace(a, d, loaded)...)
-						want = append(want, []string{a.systemctl, "--user", "disable", "--now", serviceUnitLabel(d)}, []string{a.systemctl, "--user", "daemon-reload"})
+						want = append(want, []string{a.systemctl, "--user", "disable", "--now", serviceUnitLabel(d)}, []string{a.systemctl, "--user", "daemon-reload"},
+							[]string{a.systemctl, "--user", "reset-failed", serviceUnitLabel(d)})
 						if !reflect.DeepEqual(m.calls, want) {
 							t.Fatal("Systemd completed removal changed its command trace")
 						}

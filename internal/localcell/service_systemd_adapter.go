@@ -762,6 +762,9 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 	if _, err := a.command(ctx, a.systemctl, "--user", "daemon-reload"); err != nil {
 		return a.commandError(ErrServiceRemovalFailed, "daemon_reload", err, d.Root)
 	}
+	// systemd lists a service that crashed as failed even when its unit is gone.
+	// It refuses the call for any other removed unit, so the answer is not read.
+	_, _ = a.command(ctx, a.systemctl, "--user", "reset-failed", serviceUnitLabel(d))
 	return nil
 }
 
