@@ -834,3 +834,293 @@ func TestUpdateStoreLandingRequiresBoundTicket(t *testing.T) {
 		})
 	}
 }
+
+func updateSQLStoreFixture(t *testing.T) (updateStore, updatePreparationInput, updateTxnKey, update.SQLEvidence) {
+	t.Helper()
+	s := bindStoppedUpdateStore(t, newUpdateStoreFixture(t))
+	p := updateStorePreparationFixture(t, &s)
+	p.plan.SchemaTo.Core++
+	p.plan.Migration = updatePlanMigration{Digest: strings.Repeat("c", 64)}
+	bindUpdatePlanFixture(t, &p.updatePreparation, p.plan, p.journal)
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
+	key := updateTxnKey{s.scope.InstallationID, p.OperationID, p.Initial.Counter}
+	start := update.SQLStart{Attempt: "attempt_aaaaaaaaaaaaaaaa", Birth: p.Barrier.BootID + ":12", PID: 51, Started: 1700000001000000}
+	e := update.SQLEvidence{
+		Version: 1, Operation: key.operation, Generation: uint64(key.generation), Candidate: p.Data,
+		Start: start, From: p.plan.SchemaFrom, Previous: p.BindingPlan, Migration: p.plan.Migration.Digest,
+		Reading: update.SQLReading{
+			Version: 160010, System: "1234", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ", Directory: s.cell.path("journal", "updates", key.operation, "copy", "pg"),
+			Backend: 52, Account: p.plan.Account, Schemas: p.plan.SchemaTo, ProofOID: 1234,
+			Principals: [8]int{127, 0, 1, 1, 1, 1, 1, 1}, Settings: [5]int{100, 8, 10, 0, 64},
+		},
+	}
+	addUpdateSQLStorePermit(t, s, p, e.Start, false)
+	return s, p, key, e
+}
+
+func addUpdateSQLStorePermit(t *testing.T, s updateStore, p updatePreparationInput, start update.SQLStart, recovery bool) {
+	t.Helper()
+	i := updatePermitIntent{
+		Scope: updatePermitScope{s.scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data},
+		Role:  updatePGPermitRole(recovery), Program: "private/postgres", ProgramDigest: strings.Repeat("a", 64),
+		Endpoint: "private/socket", Boot: p.Barrier.BootID, Attempt: start.Attempt,
+		ParentPID: 46, ParentIdentity: p.Barrier.BootID + ":10",
+	}
+	updateHoldCheck(t, s.beginUpdatePermit(t.Context(), i))
+	raw, err := json.Marshal(i)
+	updateHoldCheck(t, err)
+	binding, err := s.writeUpdatePermit(t.Context(), i, updatePermitBinding{update.Digest(raw), start.PID, start.Birth})
+	updateHoldCheck(t, err)
+	_, err = s.writeUpdatePermit(t.Context(), i, updatePermitPermission{binding})
+	updateHoldCheck(t, err)
+}
+
+func updateSQLStoreFinal(t *testing.T, target update.SQLEvidence) update.SQLEvidence {
+	t.Helper()
+	raw, err := target.Bytes()
+	updateHoldCheck(t, err)
+	target.Previous, target.Final, target.Reading.ProofOID = update.Digest(raw), true, 0
+	return target
+}
+
+func TestUpdateStoreSQLBindings(t *testing.T) {
+	s, _, key, target := updateSQLStoreFixture(t)
+	live := func() bool { return true }
+	path := s.cell.path("journal", "updates", key.operation, updateSQLTargetName)
+	t.Run("host_hold", func(t *testing.T) {
+		unbound := s
+		unbound.cold = nil
+		if err := unbound.publishUpdateSQL(t.Context(), key, target, live); err != errUpdateStoreRecord {
+			t.Fatal("the operation pair was accepted without a host hold")
+		}
+	})
+	for _, row := range []struct {
+		name string
+		edit func(*update.SQLEvidence)
+	}{
+		{"operation", func(e *update.SQLEvidence) { e.Operation = "other" }},
+		{"generation", func(e *update.SQLEvidence) { e.Generation++ }},
+		{"candidate", func(e *update.SQLEvidence) { e.Candidate = "other" }},
+		{"directory", func(e *update.SQLEvidence) { e.Reading.Directory += "-other" }},
+		{"version", func(e *update.SQLEvidence) { e.Reading.Version++ }},
+		{"account", func(e *update.SQLEvidence) { e.Reading.Account = "other" }},
+		{"migration", func(e *update.SQLEvidence) { e.Migration = strings.Repeat("d", 64) }},
+		{"source_schema", func(e *update.SQLEvidence) { e.From.Core-- }},
+		{"target_schema", func(e *update.SQLEvidence) { e.Reading.Schemas.Core++ }},
+		{"predecessor", func(e *update.SQLEvidence) { e.Previous = strings.Repeat("f", 64) }},
+		{"attempt", func(e *update.SQLEvidence) { e.Start.Attempt = "attempt_bbbbbbbbbbbbbbbb" }},
+		{"pid", func(e *update.SQLEvidence) { e.Start.PID += 2 }},
+		{"birth", func(e *update.SQLEvidence) { e.Start.Birth += "1" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			changed := target
+			row.edit(&changed)
+			if _, err := changed.Bytes(); err != nil {
+				t.Fatal("fixture should pass the standalone canonical validator")
+			}
+			if err := s.publishUpdateSQL(t.Context(), key, changed, live); err != errUpdateStoreRecord {
+				t.Fatal("binding mismatch did not refuse")
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("binding mismatch wrote the target record")
+			}
+		})
+	}
+	updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, target, live))
+	before, err := os.Stat(path)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, target, live))
+	changed := target
+	changed.Reading.Backend++
+	if err := s.publishUpdateSQL(t.Context(), key, changed, live); err != errUpdateStoreRecord {
+		t.Fatal("already published target replaced")
+	}
+	after, err := os.Stat(path)
+	updateHoldCheck(t, err)
+	if !os.SameFile(before, after) {
+		t.Fatal("idempotent publication changed the target inode")
+	}
+}
+
+func TestUpdateStoreSQLRecoveryRecords(t *testing.T) {
+	s, p, key, target := updateSQLStoreFixture(t)
+	live := func() bool { return true }
+	updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, target, live))
+	first := updateSQLStoreFinal(t, target)
+	updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, first, live))
+	foreign := first
+	foreign.Start.Started++
+	if err := s.publishUpdateSQL(t.Context(), key, foreign, live); err != errUpdateStoreRecord {
+		t.Fatal("one permit accepted an unrelated PostgreSQL start")
+	}
+	if _, err := s.readUpdateSQL(t.Context(), key, foreign.Start, true); err != errUpdateStoreRecord {
+		t.Fatal("wrong start read the durable final record")
+	}
+	next := first
+	next.Start.Attempt, next.Start.PID, next.Start.Birth, next.Start.Started = "attempt_bbbbbbbbbbbbbbbb", 62, p.Barrier.BootID+":81", first.Start.Started+1000000
+	next.Reading.Backend = 63
+	if err := s.publishUpdateSQL(t.Context(), key, next, live); err != errUpdateStoreRecord {
+		t.Fatal("recovery start without a permit wrote evidence")
+	}
+	wrongRole := next
+	wrongRole.Start.Attempt = "attempt_cccccccccccccccc"
+	addUpdateSQLStorePermit(t, s, p, wrongRole.Start, false)
+	if err := s.publishUpdateSQL(t.Context(), key, wrongRole, live); err != errUpdateStoreRecord {
+		t.Fatal("postmaster permit was accepted for a recovery start")
+	}
+	addUpdateSQLStorePermit(t, s, p, next.Start, true)
+	updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, next, live))
+	for _, want := range []update.SQLEvidence{target, first, next} {
+		got, err := s.readUpdateSQL(t.Context(), key, want.Start, want.Final)
+		updateHoldCheck(t, err)
+		if got != want {
+			t.Fatal("a later start changed earlier evidence")
+		}
+	}
+}
+
+func TestUpdateStoreSQLCuts(t *testing.T) {
+	effects := []string{"record-create", "record-write", "record-sync", "record-rename", "directory-sync"}
+	for _, final := range []bool{false, true} {
+		phase := "target"
+		if final {
+			phase = "final"
+		}
+		for i, cut := range effects {
+			t.Run(phase+"/"+cut, func(t *testing.T) {
+				s, _, key, evidence := updateSQLStoreFixture(t)
+				live := func() bool { return true }
+				if final {
+					updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, evidence, live))
+					evidence = updateSQLStoreFinal(t, evidence)
+				}
+				var seen []string
+				afterUpdateSQLEffect = func(site string) error {
+					seen = append(seen, site)
+					if site == cut {
+						return errUpdateStoreRecord
+					}
+					return nil
+				}
+				t.Cleanup(func() { afterUpdateSQLEffect = nil })
+				if err := s.publishUpdateSQL(t.Context(), key, evidence, live); err != errUpdateStoreRecord || !slices.Equal(seen, effects[:i+1]) {
+					t.Fatal("publication did not stop at the cut")
+				}
+				if _, err := s.readUpdateSQL(t.Context(), key, evidence.Start, final); err == nil {
+					t.Fatal("interrupted author treated its own publication as durable")
+				}
+				fresh := bindStoppedUpdateStore(t, updateReapResume(t, s))
+				got, err := fresh.readUpdateSQL(t.Context(), key, evidence.Start, final)
+				if i < 3 && !errors.Is(err, os.ErrNotExist) || i >= 3 && (err != nil || got != evidence) {
+					t.Fatal("independent observation did not see absence or exact complete evidence")
+				}
+				afterUpdateSQLEffect = nil
+				updateHoldCheck(t, fresh.publishUpdateSQL(t.Context(), key, evidence, live))
+			})
+		}
+	}
+}
+
+func TestUpdateStoreSQLStartLostBeforeRename(t *testing.T) {
+	s, _, key, target := updateSQLStoreFixture(t)
+	live := true
+	afterUpdateSQLEffect = func(site string) error {
+		if site == "record-sync" {
+			live = false
+		}
+		return nil
+	}
+	t.Cleanup(func() { afterUpdateSQLEffect = nil })
+	if err := s.publishUpdateSQL(t.Context(), key, target, func() bool { return live }); err != errUpdateStoreRecord || live {
+		t.Fatal("a foreign start took over the SQL measurement")
+	}
+	if _, err := os.Stat(s.cell.path("journal", "updates", key.operation, updateSQLTargetName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("publication crossed a lost start")
+	}
+}
+
+func TestUpdateStoreSQLRenameDoesNotReplace(t *testing.T) {
+	s, _, key, target := updateSQLStoreFixture(t)
+	file := s.cell.path("journal", "updates", key.operation, updateSQLTargetName)
+	foreign := []byte("unexpected occupied evidence name")
+	afterUpdateSQLEffect = func(site string) error {
+		if site == "record-sync" {
+			return os.WriteFile(file, foreign, 0o600)
+		}
+		return nil
+	}
+	t.Cleanup(func() { afterUpdateSQLEffect = nil })
+	if err := s.publishUpdateSQL(t.Context(), key, target, func() bool { return true }); err != errUpdateStoreRecord {
+		t.Fatal("a racing record was overwritten")
+	}
+	if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, foreign) {
+		t.Fatal("a racing record was overwritten")
+	}
+}
+
+func TestUpdateStoreSQLPendingRetryCut(t *testing.T) {
+	s, _, key, target := updateSQLStoreFixture(t)
+	live := func() bool { return true }
+	path := s.cell.path("journal", "updates", key.operation, ".pending-"+updateSQLTargetName)
+	t.Cleanup(func() { afterUpdateSQLEffect = nil })
+	afterUpdateSQLEffect = func(site string) error {
+		if site == "record-write" {
+			return errUpdateStoreRecord
+		}
+		return nil
+	}
+	if err := s.publishUpdateSQL(t.Context(), key, target, live); err != errUpdateStoreRecord {
+		t.Fatal("initial cut did not interrupt publication")
+	}
+	if _, err := updateLockNamedFile(path); err != nil {
+		t.Fatal("initial cut did not leave a single attributable pending name")
+	}
+	fresh := bindStoppedUpdateStore(t, updateReapResume(t, s))
+	afterUpdateSQLEffect = func(site string) error {
+		if site == "pending-remove" {
+			return errUpdateStoreRecord
+		}
+		return nil
+	}
+	if err := fresh.publishUpdateSQL(t.Context(), key, target, live); err != errUpdateStoreRecord {
+		t.Fatal("cut while removing pending did not interrupt the retry")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the interrupted retry recreated the pending name")
+	}
+	resumed := bindStoppedUpdateStore(t, updateReapResume(t, fresh))
+	afterUpdateSQLEffect = nil
+	updateHoldCheck(t, resumed.publishUpdateSQL(t.Context(), key, target, live))
+}
+
+func TestUpdateStoreSQLForeignPending(t *testing.T) {
+	s, _, key, target := updateSQLStoreFixture(t)
+	path := s.cell.path("journal", "updates", key.operation, ".pending-"+updateSQLTargetName)
+	updateHoldCheck(t, os.WriteFile(path, []byte("unproved staging file"), 0o600))
+	updateHoldCheck(t, os.Chmod(path, 0o644))
+	if err := s.publishUpdateSQL(t.Context(), key, target, func() bool { return true }); err != errUpdateStoreRecord {
+		t.Fatal("the publisher removed an unproved pending file")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "unproved staging file" {
+		t.Fatal("the publisher removed an unproved pending file")
+	}
+}
+
+func TestUpdateStoreSQLRereadsExactBytes(t *testing.T) {
+	s, _, key, target := updateSQLStoreFixture(t)
+	file := s.cell.path("journal", "updates", key.operation, updateSQLTargetName)
+	changed := target
+	changed.Reading.Backend++
+	foreign, err := changed.Bytes()
+	updateHoldCheck(t, err)
+	afterUpdateSQLEffect = func(site string) error {
+		if site == "directory-sync" {
+			return os.WriteFile(file, foreign, 0o600)
+		}
+		return nil
+	}
+	t.Cleanup(func() { afterUpdateSQLEffect = nil })
+	if err := s.publishUpdateSQL(t.Context(), key, target, func() bool { return true }); err != errUpdateStoreRecord {
+		t.Fatal("readback accepted different canonical bytes")
+	}
+}

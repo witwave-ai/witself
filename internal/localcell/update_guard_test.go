@@ -111,6 +111,10 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["ReserveAllocation"] = true
 	helpers["ReserveLayout"] = true
 	helpers["ReservePieces"] = true
+	helpers["ReadSQLEvidence"] = true
+	helpers["SQLEvidence"] = true
+	helpers["SQLReading"] = true
+	helpers["SQLStart"] = true
 	// The source's host session is a private interface, with no shipped selector.
 	helpers["RevalidateHostSession"] = true
 	helpers["RevalidateInstallation"] = true
@@ -118,7 +122,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
-			"update_pgconfig.go", "update_postgres_linux.go", "update_land_linux.go":
+			"update_pgconfig.go", "update_postgres_linux.go", "update_land_linux.go", "update_sql_linux.go":
 			return true
 		default:
 			return false
@@ -439,6 +443,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_exit", `func shipped(s updateStore) { _ = s.proveUpdateExit }`, "", true},
 		{"shipped_update_pg_config", `var render = renderUpdatePGConfig`, "", true},
 		{"shipped_update_pg_start", `func shipped(s updateStore) { _ = s.startUpdatePostgres }`, "", true},
+		{"shipped_update_sql", `func shipped(s updateStore) { _ = s.checkUpdateSQLShutdown }`, "", true},
+		{"shipped_update_sql_evidence", `var read = update.ReadSQLEvidence`, "", true},
 		{"shipped_update_pg_writer", `var write = (*updateProcessLog).Write`, "", true},
 		{"shipped_update_census", `func shipped(s *processSurvey) { _ = s.runUpdatePass }`, "", true},
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
@@ -477,6 +483,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",
 				"update_pgconfig.go":       "package localcell\nfunc renderUpdatePGConfig() {}\n",
 				"update_postgres_linux.go": "package localcell\nfunc (s updateStore) startUpdatePostgres() {}\n",
+				"update_sql_linux.go":      "package localcell\nfunc (s updateStore) checkUpdateSQLShutdown() {}\n",
 				"shipped.go":               "package localcell\n" + tc.shipped,
 			}
 			for _, ending := range []string{"LF", "CRLF"} {

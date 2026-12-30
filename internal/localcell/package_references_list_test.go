@@ -908,9 +908,9 @@ update_postgres_linux.go
 	(updateStore).runUpdatePostgres (updateStore).checkUpdatePermitScope openUpdatePGDir x3
 	(updateStore).waitUpdatePG readUpdateStoreBytes x2
 	checkUpdatePGBackend os.ReadFile
-	connectUpdatePG (*net.UnixListener).Close
 	dialUpdatePG (*net.Dialer).DialContext (*net.UnixListener).Close golang.org/x/sys/unix.GetsockoptUcred
 	openUpdatePGDir golang.org/x/sys/unix.Openat2 os.NewFile
+	withUpdatePGSession (*net.UnixListener).Close
 	sameUpdatePGDir openUpdatePGDir
 update_progress.go
 	import bytes context crypto/sha256 encoding/json errors fmt github.com/witwave-ai/witself/internal/localcell/update os path/filepath strings time
@@ -978,20 +978,25 @@ update_reserve_linux.go
 update_selector.go
 	import github.com/witwave-ai/witself/internal/localcell/update math
 	updateTxnSelectObserved github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
+update_sql_linux.go
+	import context crypto/sha256 encoding/base32 encoding/json errors github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os path/filepath strconv
+	(updateStore).recordUpdateSQL (updateStore).readUpdatePreparationSet openUpdatePGDir
 update_store.go
-	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath strings time
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath strconv strings time
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).canInitializeUpdateJournalNames os.ReadDir
+	(updateStore).checkUpdateSQLRecord readUpdatePermit readUpdateStoreBytes x2
 	(updateStore).checkUpdateStore (updateColdSource).checkUpdateColdHolds (updateStageInstallationHold).RevalidateInstallation newUpdateStore privateDir
 	(updateStore).landUpdateData (updateStore).checkUpdateStore readUpdateStoreBytes runUpdateLanding
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).readUpdatePreparationSet os.Mkdir publishUpdatePrivateRecord readUpdateStoreBytes syncDirectory x2
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
 	(updateStore).withUpdateOperation (updateStore).checkUpdateStore openUpdateCapacityEntry x3 privateDir x2
+	(updateStore).useUpdateSQL (updateStore).withUpdateOperation golang.org/x/sys/unix.Unlinkat publishUpdatePrivateRecord readUpdateStoreBytes x2
 	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicRecord
 	newUpdateStore (*Cell).readUpdateStableOwner
 	publishUpdateReserveRecord publishUpdatePrivateRecord
-	publishUpdatePrivateRecord (*os.File).Write createPrivateTemp golang.org/x/sys/unix.Renameat2
+	publishUpdatePrivateRecord (*os.File).Write createPrivateTemp golang.org/x/sys/unix.Renameat2 os.OpenFile
 	(updateStore).observeUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).readUpdatePreparationSet os.ReadDir privateDir readUpdateStoreBytes readUpdateStoreFileLimited syncDirectory
 	(updateStore).readUpdatePreparationSet readUpdateStoreBytes
 	readUpdateStoreBytes readUpdateStoreFile

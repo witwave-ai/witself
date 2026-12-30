@@ -374,6 +374,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const claimStore = "internal/localcell/update_claim.go"
 	const plan = "internal/localcell/update_plan.go"
 	const store = "internal/localcell/update_store.go"
+	const sqlEvidence = "internal/localcell/update/sql_evidence.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const terminal = "internal/localcell/update_terminal.go"
 	projectionOwners := []string{
@@ -488,7 +489,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							return true
 						}
 						binding := path == updateProbePath+"/probe.go" && owner == "validUpdateProbeBinding"
-						evidence := path == updateLiveProbeFile && owner == "(liveRecord).valid"
+						evidence := path == updateLiveProbeFile && owner == "(liveRecord).valid" || path == sqlEvidence && owner == "(SQLEvidence).Bytes"
 						switch id.Name {
 						case "ValidOperationIdentifier":
 							referenced = !binding && !evidence && (path != bridge || owner != "Handoff") &&
@@ -497,7 +498,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								(path != claim || owner != "(StageClaim).Valid" && owner != "(StageTicket).Valid") &&
 								(path != discard || owner != "ConsentToDiscard")
 						case "ValidAttemptIdentifier":
-							referenced = !binding && !evidence && (path != permit || owner != "validUpdatePermitAttempt")
+							referenced = !binding && !evidence && (path != permit || owner != "validUpdatePermitAttempt") &&
+								(path != store || owner != "(updateStore).useUpdateSQL")
 						case "ValidProcessNumber":
 							referenced = !evidence && (path != updateLiveProbeFile || owner != "(*liveJudgement).AcceptAnswer") &&
 								(path != updateProbeOrder || owner != "(programOrder).valid") &&

@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -288,6 +289,114 @@ func (s updateStore) ensureUpdateStoreRecord(ctx context.Context, path string, n
 	return nil
 }
 
+const updateSQLTargetName = "sql-target.json"
+
+var afterUpdateSQLEffect func(string) error
+
+func (s updateStore) checkUpdateSQLRecord(ctx context.Context, dir string, prep updatePreparation, e update.SQLEvidence) bool {
+	raw, err := readUpdateStoreBytes(ctx, filepath.Join(dir, updatePlanName))
+	var plan updatePlan
+	if err != nil || update.Digest(raw) != prep.BindingPlan || json.Unmarshal(raw, &plan) != nil ||
+		e.Operation != prep.OperationID || e.Generation != uint64(prep.Fence.Generation) || e.Candidate != prep.Data ||
+		e.Reading.Directory != filepath.Join(dir, "copy", "pg") ||
+		plan.TargetPostgreSQL != "16."+strconv.Itoa(e.Reading.Version%10000) || e.Reading.Account != plan.Account ||
+		e.From != plan.SchemaFrom || e.Reading.Schemas != plan.SchemaTo || e.Migration != plan.Migration.Digest {
+		return false
+	}
+	recovery := false
+	if e.Final {
+		raw, err := readUpdateStoreBytes(ctx, filepath.Join(dir, updateSQLTargetName))
+		target, decodeErr := update.ReadSQLEvidence(raw)
+		if err != nil || decodeErr != nil || target.Previous != prep.BindingPlan || !e.Follows(target) {
+			return false
+		}
+		recovery = target.Start.Attempt != e.Start.Attempt
+	} else if e.Previous != prep.BindingPlan {
+		return false
+	}
+	permit := readUpdatePermit(ctx, s.scope.Root, updatePermitScope{s.scope.InstallationID, prep.OperationID, prep.Fence.Generation, prep.Data}, e.Start.Attempt)
+	return permit.State == updatePermitPermitted && permit.Intent.Role == updatePGPermitRole(recovery) &&
+		permit.Binding.PID == e.Start.PID && permit.Binding.Identity == e.Start.Birth
+}
+
+func (s updateStore) readUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool) (update.SQLEvidence, error) {
+	return s.useUpdateSQL(ctx, key, start, final, nil, nil)
+}
+
+func (s updateStore) publishUpdateSQL(ctx context.Context, key updateTxnKey, evidence update.SQLEvidence, live func() bool) error {
+	if s.cold == nil || live == nil {
+		return errUpdateStoreRecord
+	}
+	_, err := s.useUpdateSQL(ctx, key, evidence.Start, evidence.Final, &evidence, live)
+	return err
+}
+
+func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool, next *update.SQLEvidence, live func() bool) (evidence update.SQLEvidence, err error) {
+	name := updateSQLTargetName
+	if final {
+		if !update.ValidAttemptIdentifier(start.Attempt) {
+			return evidence, errUpdateStoreRecord
+		}
+		name = "sql-final-" + start.Attempt + ".json"
+	}
+	err = s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) (err error) {
+		dir := s.cell.path("journal", "updates", key.operation)
+		pinned := "/proc/self/fd/" + strconv.FormatUint(uint64(parent.Fd()), 10)
+		path := filepath.Join(pinned, name)
+		check := func() bool {
+			return (live == nil || live()) && updateProcessHolds(ctx, s) && sameUpdatePGDir(parent, dir)
+		}
+		prior, readErr := readUpdateStoreBytes(ctx, path)
+		raw := prior
+		e, err := update.ReadSQLEvidence(prior)
+		if next != nil {
+			e = *next
+			raw, err = e.Bytes()
+		} else if readErr != nil {
+			return readErr
+		}
+		if err != nil || e.Final != final || (final || start != (update.SQLStart{})) && e.Start != start ||
+			!s.checkUpdateSQLRecord(ctx, dir, prep, e) || !check() {
+			return errUpdateStoreRecord
+		}
+		if errors.Is(readErr, os.ErrNotExist) {
+			if final {
+				if _, err := s.readUpdateSQL(ctx, key, update.SQLStart{}, false); err != nil {
+					return errUpdateStoreRecord
+				}
+			}
+			defer func() { s.hold.failUpdatePublication(err) }()
+			pending := ".pending-" + name
+			pendingPath := filepath.Join(pinned, pending)
+			run := func(site string, effect func() error) {
+				if err == nil && (!check() || effect() != nil || afterUpdateSQLEffect != nil && afterUpdateSQLEffect(site) != nil) {
+					err = errUpdateStoreRecord
+				}
+			}
+			if before, inspectErr := updateLockNamedFile(pendingPath); !errors.Is(inspectErr, os.ErrNotExist) {
+				run("pending-remove", func() error {
+					if current, err := updateLockNamedFile(pendingPath); inspectErr != nil || err != nil || !sameUpdateLogFile(before, current) {
+						return errUpdateStoreRecord
+					}
+					return unix.Unlinkat(int(parent.Fd()), pending, 0)
+				})
+			}
+			publishUpdatePrivateRecord(pinned, name, raw, parent.Sync, run, pending)
+			if err != nil {
+				return err
+			}
+		} else if readErr != nil || !bytes.Equal(prior, raw) || parent.Sync() != nil {
+			return errUpdateStoreRecord
+		}
+		if got, err := readUpdateStoreBytes(ctx, path); err != nil || !bytes.Equal(got, raw) || !check() {
+			return errUpdateStoreRecord
+		}
+		evidence = e
+		return nil
+	})
+	return evidence, err
+}
+
 // The reference carries the independently observed high-water value.
 type updateRetainedReference struct {
 	Scope         updateStoreScope
@@ -488,9 +597,16 @@ func publishUpdateReserveRecord(dir string, data []byte, syncDir func() error, e
 	publishUpdatePrivateRecord(dir, updateReserveRecordName, data, syncDir, effect)
 }
 
-func publishUpdatePrivateRecord(dir, name string, data []byte, syncDir func() error, effect func(string, func() error)) {
+func publishUpdatePrivateRecord(dir, name string, data []byte, syncDir func() error, effect func(string, func() error), pending ...string) {
 	var f *os.File
-	effect("record-create", func() (err error) { f, err = createPrivateTemp(dir); return err })
+	effect("record-create", func() (err error) {
+		if len(pending) == 0 {
+			f, err = createPrivateTemp(dir)
+		} else {
+			f, err = os.OpenFile(filepath.Join(dir, pending[0]), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		}
+		return err
+	})
 	if f == nil {
 		return
 	}

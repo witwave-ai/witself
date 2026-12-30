@@ -47,7 +47,7 @@ type updatePGStart struct {
 	intent    updatePermitIntent
 	inventory updatePGInventory
 	roles     []updatePGRole
-	password  string // retained bootstrap password, only for the readiness session
+	password  string // retained bootstrap password, for private observations
 }
 
 func (s updateStore) startUpdatePostgres(ctx context.Context, start updatePGStart) (updateLaunchedProcess, updatePGIncarnation, error) {
@@ -127,6 +127,7 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 		return p, ready, errUpdatePGLayout
 	}
 	args := append([]string{s.cell.path(intent.Program)}, updatePGArgs(dir, config)...)
+	args = append(args, "-c", "cluster_name="+updateSQLMarker(intent.Scope))
 	p, err = launchUpdateProcess(startCtx, s, intent, args, []string{"LC_ALL=C", "LANG=C"}, nil, nil)
 	if err != nil {
 		return p, ready, err
@@ -344,7 +345,7 @@ func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedPro
 			return updatePGIncarnation{}, err
 		}
 		if started != 0 {
-			id, err := connectUpdatePG(ctx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system)
+			id, sqlStart, err := connectUpdatePG(ctx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system)
 			if err == nil {
 				next, nextErr := readUpdateStoreBytes(ctx, name)
 				epoch, pidErr := updatePGReadPID(next, dir, process.PID)
@@ -354,7 +355,7 @@ func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedPro
 				if !updateProcessHolds(ctx, s) {
 					return updatePGIncarnation{}, errUpdateStoreScope
 				}
-				return updatePGIncarnation{PID: process.PID, Birth: process.Identity, Started: started, Socket: id}, nil
+				return updatePGIncarnation{PID: process.PID, Birth: process.Identity, Started: sqlStart, Socket: id}, nil
 			}
 			if ctx.Err() == nil {
 				return updatePGIncarnation{}, err
@@ -443,7 +444,35 @@ func checkUpdatePGBackend(pid, postmaster int) bool {
 		len(uids) == 4 && uids[0] == uid && uids[1] == uid && len(parent) == 1 && parent[0] == strconv.Itoa(postmaster)
 }
 
-func connectUpdatePG(ctx context.Context, dir *os.File, config *pgconn.Config, process updateLaunchedProcess, profile, system string) (updatePGSocketID, error) {
+func connectUpdatePG(ctx context.Context, dir *os.File, config *pgconn.Config, process updateLaunchedProcess, profile, system string) (updatePGSocketID, int64, error) {
+	var started int64
+	id, err := withUpdatePGSession(ctx, dir, config, process, func(session *pgconn.PgConn) error {
+		results, err := session.Exec(ctx, `SELECT system_identifier::pg_catalog.text, pg_catalog.current_setting('config_file'),
+		pg_catalog.current_setting('hba_file'), pg_catalog.current_setting('ident_file'),
+		(NOT EXISTS (SELECT FROM pg_catalog.pg_settings WHERE sourcefile IS NOT NULL AND sourcefile <> pg_catalog.current_setting('config_file')))::pg_catalog.text,
+		(extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint::text
+		FROM pg_catalog.pg_control_system()`).ReadAll()
+		if err != nil || len(results) != 1 || len(results[0].Rows) != 1 {
+			return errUpdatePGSystem
+		}
+		row := results[0].Rows[0]
+		if len(row) != 6 || string(row[0]) != system {
+			return errUpdatePGSystem
+		}
+		if string(row[1]) != filepath.Join(profile, updatePGMain) || string(row[2]) != filepath.Join(profile, updatePGHBA) ||
+			string(row[3]) != filepath.Join(profile, updatePGIdent) || string(row[4]) != "true" {
+			return errUpdatePGConfig
+		}
+		started, err = strconv.ParseInt(string(row[5]), 10, 64)
+		if err != nil || started <= 0 {
+			return errUpdatePGReadyPID
+		}
+		return nil
+	})
+	return id, started, err
+}
+
+func withUpdatePGSession(ctx context.Context, dir *os.File, config *pgconn.Config, process updateLaunchedProcess, use func(*pgconn.PgConn) error) (updatePGSocketID, error) {
 	conn, id, err := dialUpdatePG(ctx, dir, process)
 	if err != nil {
 		return id, err
@@ -465,20 +494,8 @@ func connectUpdatePG(ctx context.Context, dir *os.File, config *pgconn.Config, p
 	if !checkUpdatePGBackend(int(session.PID()), process.PID) {
 		return id, errUpdatePGBackend
 	}
-	results, err := session.Exec(ctx, `SELECT system_identifier::pg_catalog.text, pg_catalog.current_setting('config_file'),
-		pg_catalog.current_setting('hba_file'), pg_catalog.current_setting('ident_file'),
-		(NOT EXISTS (SELECT FROM pg_catalog.pg_settings WHERE sourcefile IS NOT NULL AND sourcefile <> pg_catalog.current_setting('config_file')))::pg_catalog.text
-		FROM pg_catalog.pg_control_system()`).ReadAll()
-	if err != nil || len(results) != 1 || len(results[0].Rows) != 1 {
-		return id, errUpdatePGSystem
-	}
-	row := results[0].Rows[0]
-	if len(row) != 5 || string(row[0]) != system {
-		return id, errUpdatePGSystem
-	}
-	if string(row[1]) != filepath.Join(profile, updatePGMain) || string(row[2]) != filepath.Join(profile, updatePGHBA) ||
-		string(row[3]) != filepath.Join(profile, updatePGIdent) || string(row[4]) != "true" {
-		return id, errUpdatePGConfig
+	if err := use(session); err != nil {
+		return id, err
 	}
 	current, still := updatePGSocket(dir)
 	birth, alive, err := processIdentity(process.PID)

@@ -354,6 +354,15 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 		})})
 	updateHoldCheck(t, err)
 	prep := updateStorePreparationFixture(t, &store)
+	versionProgram := exec.CommandContext(t.Context(), filepath.Join(bin, "postgres"), "--version")
+	versionProgram.Env = []string{"LC_ALL=C", "LANG=C"}
+	versionLine, err := versionProgram.Output()
+	fields := strings.Fields(string(versionLine))
+	if err != nil || len(fields) < 3 {
+		t.Fatal("could not measure the PostgreSQL fixture version")
+	}
+	prep.plan.SourcePostgreSQL, prep.plan.TargetPostgreSQL = fields[2], fields[2]
+	bindUpdatePlanFixture(t, &prep.updatePreparation, prep.plan, prep.journal)
 	updateHoldCheck(t, store.publishUpdatePreparation(t.Context(), prep))
 	scope := updatePermitScope{store.scope.InstallationID, prep.OperationID, prep.Initial.Counter, prep.Data}
 	op := cell.path("journal", "updates", scope.Operation)
@@ -465,6 +474,7 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 	updateHoldCheck(t, err)
 	assertUpdatePGNativeSession(ctx, t, first, firstID, socketDir, profileDir, start)
 	assertUpdatePGNativeNoTCP(t, first.PID)
+	final := testUpdateSQLNative(ctx, t, store, start, first, firstID, socketDir)
 
 	second := start
 	second.intent.Attempt = "attempt_bbbbbbbbbbbbbbbb"
@@ -490,6 +500,7 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 	}
 	assertUpdatePGNativeSession(ctx, t, recovery, recoveredID, socketDir, profileDir, start)
 	assertUpdatePGNativeNoTCP(t, recovery.PID)
+	testUpdateSQLNativeRecovery(ctx, t, store, second, recovery, recoveredID, final)
 	departed = prove()
 	clean, after, err := cell.readUpdatePGControl(ctx, copyDir)
 	if err != nil || clean.State != "shut down" || clean.SystemIdentifier != control.SystemIdentifier || after != settings {

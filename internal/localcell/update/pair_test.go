@@ -481,16 +481,17 @@ func TestValidProcessNumber(t *testing.T) {
 // stays free of the trust records. Package bridge holds what needs them.
 func TestPairImports(t *testing.T) {
 	want := map[string][]string{
-		"binding.go":    {"crypto/sha256", "encoding/binary", "encoding/hex"},
-		"budget.go":     {"math"},
-		"claim.go":      {"slices", "strings"},
-		"discard.go":    nil,
-		"identifier.go": {"math", "strings"},
-		"land.go":       {"bytes", "encoding/json", "path", "strings", "unicode/utf8"},
-		"owner.go":      {"strconv", "strings"},
-		"pair.go":       {"slices", "strconv", "strings"},
-		"projection.go": nil,
-		"result.go":     nil,
+		"binding.go":      {"crypto/sha256", "encoding/binary", "encoding/hex"},
+		"budget.go":       {"math"},
+		"claim.go":        {"slices", "strings"},
+		"discard.go":      nil,
+		"identifier.go":   {"math", "strings"},
+		"land.go":         {"bytes", "encoding/json", "path", "strings", "unicode/utf8"},
+		"owner.go":        {"strconv", "strings"},
+		"pair.go":         {"slices", "strconv", "strings"},
+		"projection.go":   nil,
+		"result.go":       nil,
+		"sql_evidence.go": {"bytes", "encoding/json", "errors", "path", "strconv", "strings", "unicode/utf8"},
 	}
 	files, err := os.ReadDir(".")
 	if err != nil {
