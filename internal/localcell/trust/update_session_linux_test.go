@@ -520,7 +520,7 @@ func TestUpdateProjectionCapabilityScope(t *testing.T) {
 		escaped = s
 		return nil
 	}))
-	for name, step := range map[string]func(HandoffJournal, string, string, update.ProjectionSide) error{
+	for name, step := range map[string]func(HandoffJournal, string, string, update.ProjectionSide, ...update.HostMember) error{
 		"entry":   escaped.ProjectEntry,
 		"binding": escaped.ProjectBinding,
 	} {

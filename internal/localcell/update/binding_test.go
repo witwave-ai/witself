@@ -9,7 +9,7 @@ import (
 func bindingVectorEvidence() Binding {
 	return Binding{
 		Intent: "intent-A", Installation: "installation-B", Operation: "operation-C", Generation: 258,
-		HealthLink: "health-link-D", HealthRevision: 16, HealthProof: "health-proof-E", CandidateData: "candidate-F",
+		HealthLink: "health-link-D", HealthRevision: 16, HealthProof: strings.Repeat("e", 64), CandidateData: "candidate-F",
 	}
 }
 
@@ -21,7 +21,7 @@ func TestBindingCommitmentVectors(t *testing.T) {
 		binding Binding
 		want    string
 	}{
-		{"ordered_tuple", bindingVectorEvidence(), "78d270724dcf36a80004809ea0fea655" + "db2f86188f685a3e2f12136a05c7c8ad"},
+		{"ordered_tuple", bindingVectorEvidence(), "4f08a819d8d05739ba00934d43e580ad" + "9770806bedc43f00ff0c7f417702342e"},
 		{"maximum_lengths", Binding{
 			Intent: strings.Repeat("i", 128), Installation: strings.Repeat("J", 128),
 			Operation: strings.Repeat("o", 128), Generation: math.MaxInt64,
@@ -32,6 +32,30 @@ func TestBindingCommitmentVectors(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			if BindingCommitment(row.binding) != row.want {
 				t.Fatal("binding commitment differs from the independent vector")
+			}
+		})
+	}
+}
+
+func TestBindingValidHealth(t *testing.T) {
+	if !bindingVectorEvidence().ValidHealth() {
+		t.Fatal("valid health evidence was refused")
+	}
+	for _, row := range []struct {
+		name   string
+		change func(*Binding)
+	}{
+		{"wrong-event", func(b *Binding) { b.HealthRevision-- }},
+		{"proof-is-not-a-digest", func(b *Binding) { b.HealthProof = "proof" }},
+		{"intent-equals-link", func(b *Binding) { b.Intent = b.HealthLink }},
+		{"intent-equals-proof", func(b *Binding) { b.Intent = b.HealthProof }},
+		{"link-equals-proof", func(b *Binding) { b.HealthLink = b.HealthProof }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			binding := bindingVectorEvidence()
+			row.change(&binding)
+			if binding.ValidHealth() {
+				t.Fatal("invalid health evidence was accepted")
 			}
 		})
 	}
@@ -112,19 +136,18 @@ func TestBindingCommitmentFraming(t *testing.T) {
 }
 
 type entryVectorEvidence struct {
-	generation, anchor, path, role string
-	size                           uint64
-	digest                         string
+	generation, anchor string
+	HostMember
 }
 
 func (e entryVectorEvidence) commitment() string {
-	return EntryIdentity(e.generation, e.anchor, e.path, e.role, e.size, e.digest)
+	return e.EntryIdentity(e.generation, e.anchor)
 }
 
 func signedEntryVector() entryVectorEvidence {
 	return entryVectorEvidence{
 		generation: "stable-23-0123456789abcdef", anchor: strings.Repeat("a", 64),
-		path: "bin/café", role: "service_host", size: 4097, digest: strings.Repeat("b", 64),
+		HostMember: HostMember{Path: "bin/café", Role: "service_host", Size: 4097, Digest: strings.Repeat("b", 64)},
 	}
 }
 
@@ -139,7 +162,7 @@ func TestEntryIdentityVectors(t *testing.T) {
 		{"signed_member", signedEntryVector(), "66d20490ef32aec4acf13021c0193d83" + "9313550a3a3d3461ff06dc03e6391afc"},
 		{"maximum_lengths", entryVectorEvidence{
 			generation: "stable-18446744073709551615-0123456789abcdef", anchor: strings.Repeat("c", 64),
-			path: strings.Repeat("x/", 510) + "host", role: "service_host", size: 2 << 30, digest: strings.Repeat("d", 64),
+			HostMember: HostMember{Path: strings.Repeat("x/", 510) + "host", Role: "service_host", Size: 2 << 30, Digest: strings.Repeat("d", 64)},
 		}, "b5f157642ce40c07cfbf9a3122a53212" + "e11352e2cbbc92e7d4a7623e8d6ca3ba"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -150,6 +173,13 @@ func TestEntryIdentityVectors(t *testing.T) {
 	}
 }
 
+func TestHostMemberEntryText(t *testing.T) {
+	entry := signedEntryVector()
+	if got := entry.EntryText(entry.generation); got != "payload/stable-23-0123456789abcdef/service_host/bin/café" {
+		t.Fatal("entry text differs from the exact projected link")
+	}
+}
+
 func TestEntryIdentityCommitsEachMember(t *testing.T) {
 	for _, row := range []struct {
 		name   string
@@ -157,10 +187,10 @@ func TestEntryIdentityCommitsEachMember(t *testing.T) {
 	}{
 		{"generation", func(e *entryVectorEvidence) { e.generation = "stable-24-0123456789abcdef" }},
 		{"document_anchor", func(e *entryVectorEvidence) { e.anchor = strings.Repeat("c", 64) }},
-		{"signed_path", func(e *entryVectorEvidence) { e.path = "sbin/café" }},
-		{"role", func(e *entryVectorEvidence) { e.role = "worker" }},
-		{"size", func(e *entryVectorEvidence) { e.size++ }},
-		{"digest", func(e *entryVectorEvidence) { e.digest = strings.Repeat("d", 64) }},
+		{"signed_path", func(e *entryVectorEvidence) { e.Path = "sbin/café" }},
+		{"role", func(e *entryVectorEvidence) { e.Role = "worker" }},
+		{"size", func(e *entryVectorEvidence) { e.Size++ }},
+		{"digest", func(e *entryVectorEvidence) { e.Digest = strings.Repeat("d", 64) }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			entry := signedEntryVector()

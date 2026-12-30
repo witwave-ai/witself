@@ -542,24 +542,34 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const migration = "internal/localcell/update/migration.go"
 	const landRunner = "internal/localcell/update_land_linux.go"
 	const landStore = "internal/localcell/update_store.go"
+	const binding = "internal/localcell/update/binding.go"
+	const bridge = "internal/localcell/update/bridge/bridge.go"
+	const plan = "internal/localcell/update_plan.go"
+	const projection = "internal/localcell/update/projection.go"
+	const trustProjection = "internal/localcell/trust/update_project_linux.go"
 	entries := map[string][]string{
-		"ConsentToDiscard":    {discard},
-		"AdmitDiscard":        {discard},
-		"ReadDiscard":         {discard},
-		"OperationForDiscard": {discard},
-		"matchesDiscard":      {discard},
-		"FinalUpdateResult":   {result},
-		"MeasureMigration":    {migration},
-		"MigrationProgress":   {migration},
-		"ClassifyStageClaim":  {claim, claimStore, sweep, stage},
-		"StageClaim":          {claim, claimStore, progress, sweep, stage},
-		"StageTicket":         {claim, claimStore, progress, sweep},
-		"StageMember":         {claim, claimStore, sweep, session, stage},
-		"StageObservation":    {claim, claimStore, sweep, session, stage},
-		"StageUnsealed":       {claim, sweep},
-		"SweepPlace":          {claim, claimStore, sweep},
-		"AtTicket":            {claim, sweep},
-		"PayloadTemporary":    {claim, sweep, stage},
+		"ConsentToDiscard":      {discard},
+		"AdmitDiscard":          {discard},
+		"ReadDiscard":           {discard},
+		"OperationForDiscard":   {discard},
+		"matchesDiscard":        {discard},
+		"FinalUpdateResult":     {result},
+		"MeasureMigration":      {migration},
+		"MigrationProgress":     {migration},
+		"ClassifyStageClaim":    {claim, claimStore, sweep, stage},
+		"StageClaim":            {claim, claimStore, progress, sweep, stage},
+		"StageTicket":           {claim, claimStore, progress, sweep},
+		"StageMember":           {claim, claimStore, sweep, session, stage},
+		"StageObservation":      {claim, claimStore, sweep, session, stage},
+		"StageUnsealed":         {claim, sweep},
+		"SweepPlace":            {claim, claimStore, sweep},
+		"AtTicket":              {claim, sweep},
+		"PayloadTemporary":      {claim, sweep, stage},
+		"HostMember":            {binding, plan, session, trustProjection},
+		"EntryIdentity":         {binding, bridge, plan},
+		"EntryText":             {binding, plan, trustProjection},
+		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_transaction.go"},
+		"TargetDiscardRevision": {projection, trustProjection},
 	}
 	for _, name := range strings.Fields(`
 		MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding

@@ -106,6 +106,39 @@ func TestProjectionUnactivatedHistory(t *testing.T) {
 	})
 }
 
+func TestProjectionLostCommitBinding(t *testing.T) {
+	const discard = 12
+	for _, row := range []struct {
+		name                string
+		side                ProjectionSide
+		generation          string
+		revision, discarded uint64
+		change              func(*ProjectionPair)
+		want                ProjectionClass
+	}{
+		{"exact-discard", ProjectionSource, "target", discard, discard, nil, ProjectionExplained},
+		{"wrong-revision", ProjectionSource, "target", discard - 1, discard, nil, ProjectionForeign},
+		{"no-discard", ProjectionSource, "target", 0, 0, nil, ProjectionForeign},
+		{"wrong-generation", ProjectionSource, "unrelated", discard, discard, nil, ProjectionForeign},
+		{"empty-generation", ProjectionSource, "", discard, discard, func(p *ProjectionPair) { p.Target.Release.Generation = "" }, ProjectionForeign},
+		{"target-already-activated", ProjectionSource, "target", discard, discard, func(p *ProjectionPair) { p.Target.Release.Revision = discard - 1 }, ProjectionForeign},
+		{"wrong-side", ProjectionTarget, "source", discard, discard, func(p *ProjectionPair) {
+			p.Source.Release.Revision, p.Target.Release.Revision = 0, discard-1
+		}, ProjectionForeign},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			pair := projectionFixture()
+			pair.Target.Release.Revision, pair.TargetDiscardRevision = 0, row.discarded
+			if row.change != nil {
+				row.change(&pair)
+			}
+			if got := pair.ClassifyBinding(row.side, ProjectionPresent, row.generation, row.revision, ProjectionMissing); got != row.want {
+				t.Fatalf("lost-commit binding class = %d, want %d", got, row.want)
+			}
+		})
+	}
+}
+
 func TestProjectionUnknownSelection(t *testing.T) {
 	pair := projectionFixture()
 	if got := pair.ClassifyEntry(0, ProjectionMissing, ""); got != ProjectionUnknown {

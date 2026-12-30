@@ -424,11 +424,12 @@ func updateStorePreparationFixture(t *testing.T, s *updateStore) updatePreparati
 		OperationID: s.operation, Owner: owner, Witness: witness, StopEpoch: 7, SourceInventory: inventory,
 		Fence:      maintenanceFence{Generation: gen, OperationID: s.operation, Since: time.Unix(1700000001, 0).UTC()},
 		Target:     updateComponentSetIdentity{ManifestDigest: strings.Repeat("a", 64), Sequence: 2, Tag: "v2", Channel: "stable"},
-		Generation: "stable-2-aaaaaaaaaaaaaaaa", Entry: strings.Repeat("e", 64), Data: "target-data",
+		Generation: "stable-2-aaaaaaaaaaaaaaaa", Data: "target-data",
 		Barrier: updateBarrierRecord{Version: 1, Method: updateBarrierCensus, InstallationID: s.scope.InstallationID,
 			BootID: boot, Passes: processCensusPasses, Observer: witness, SourceDigest: inventory},
 	}
 	plan, journal := updatePlanFixture(prep)
+	prep.Entry = plan.TargetMember.EntryIdentity(prep.Generation, plan.TargetAnchor.Document)
 	bindUpdatePlanFixture(t, &prep, plan, journal)
 	return updatePreparationInput{prep, plan, journal}
 }
@@ -615,6 +616,55 @@ func TestUpdateStorePreparationReaderRequiresBarrier(t *testing.T) {
 			if view, got, err := s.observeUpdatePreparation(t.Context(), dir, expected); view != updateTxnUnknown ||
 				got.Barrier != (updateBarrierRecord{}) || err != errUpdateStoreRecord {
 				t.Fatalf("preparation reader admitted a different barrier: %v, %v", view, err)
+			}
+		})
+	}
+}
+
+func TestUpdateStorePreparationRecordAgreement(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	input := updateStorePreparationFixture(t, &s)
+	dir := s.cell.path("journal", "updates", input.OperationID)
+	updateHoldCheck(t, os.Mkdir(dir, 0o700))
+	for _, row := range []struct {
+		name   string
+		change func(*updatePreparationInput)
+	}{
+		{"target_entry", func(p *updatePreparationInput) { p.plan.TargetMember.Path = "bin/other-host" }},
+		{"target_path", func(p *updatePreparationInput) {
+			p.plan.TargetMember.Path = "bin/../host"
+			p.Entry = p.plan.TargetMember.EntryIdentity(p.Generation, p.plan.TargetAnchor.Document)
+		}},
+		{"target_role", func(p *updatePreparationInput) {
+			p.plan.TargetMember.Role = "server"
+			p.Entry = p.plan.TargetMember.EntryIdentity(p.Generation, p.plan.TargetAnchor.Document)
+		}},
+		{"target_digest", func(p *updatePreparationInput) {
+			p.plan.TargetMember.Digest = "member"
+			p.Entry = p.plan.TargetMember.EntryIdentity(p.Generation, p.plan.TargetAnchor.Document)
+		}},
+		{"stop_epoch", func(p *updatePreparationInput) { p.StopEpoch-- }},
+		{"source_custody", func(p *updatePreparationInput) {
+			p.SourceInventory = update.Digest([]byte("different stopped source"))
+			p.Barrier.SourceDigest = p.SourceInventory
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			changed := input
+			row.change(&changed)
+			rawPlan, err := changed.plan.updatePlanBytes(changed.journal)
+			updateHoldCheck(t, err)
+			changed.BindingPlan = update.Digest(rawPlan)
+			rawPrep, err := s.updatePreparationBytes(changed.updatePreparation)
+			updateHoldCheck(t, err)
+			if _, err := s.updatePreparationRecords(changed.updatePreparation, changed.plan, changed.journal); err != errUpdateStoreRecord {
+				t.Errorf("writer admitted disagreeing records: %v", err)
+			}
+			for i, raw := range [3][]byte{changed.journal, rawPlan, rawPrep} {
+				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePreparationNames[i]), raw, 0o600))
+			}
+			if _, _, err := s.readUpdatePreparationSet(t.Context(), dir); err != errUpdateStoreRecord {
+				t.Errorf("reader admitted disagreeing records: %v", err)
 			}
 		})
 	}

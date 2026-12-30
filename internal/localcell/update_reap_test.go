@@ -3,8 +3,12 @@
 package localcell
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +55,146 @@ func TestUpdatePublicationTemporariesInRemovalInventory(t *testing.T) {
 			updateHoldUnchanged(t, c, before)
 		})
 	}
+}
+
+func TestUpdateTxnSwitchRenameError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("installation records require a non-root user")
+	}
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	const installation = "lc_abcdefghijklmnop"
+	cell, err := New(Config{Root: filepath.Join(testPrivateRoot(t), "cell")})
+	updateHoldCheck(t, err)
+	root := cell.cfg.Root
+	updateHoldCheck(t, trust.CreateInstallation(t.Context(), root, installation))
+	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+	source, target := stageUpdateSwitchGenerations(t, root, clock)
+	updateHoldCheck(t, os.Mkdir(cell.path("run"), 0700))
+	updateHoldCheck(t, os.WriteFile(cell.path(updateHoldOwnerFile), nil, 0600))
+	updateHoldCheck(t, os.WriteFile(cell.path(updateHoldRunFile), nil, 0600))
+	hold, err := cell.HoldUpdate(t.Context())
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, hold.Close()) })
+	marker, err := trust.HoldInstallation(t.Context(), root)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, marker.Close()) })
+
+	updateHoldCheck(t, trust.WithUpdateSession(t.Context(), marker, hold, installation, func(session trust.UpdateSession, _ trust.TrustState) error {
+		before, err := session.Observe()
+		updateHoldCheck(t, err)
+		predecessor := trust.HandoffPredecessor{Generation: source, Revision: before.Journal.Generations[source].Revision}
+		binding := update.Digest([]byte("switch binding"))
+		accept := func() error { return nil }
+		intent := session.PublishActivationIntent(before, predecessor, target, binding, update.NewSwitchProof(binding, update.SwitchIntent, accept, accept))
+		if intent.Outcome != trust.UpdateSwitchReplaced {
+			t.Fatal("fixture did not publish the activating journal")
+		}
+		path := cell.path("payload", "handoff.json")
+		old, err := os.ReadFile(path)
+		updateHoldCheck(t, err)
+		failed := session.PublishActivationCommit(intent.After, predecessor, target, binding, update.NewSwitchProof(binding, update.SwitchCommit, accept, func() error {
+			// The old journal stays named while the rename loses its source.
+			updateHoldCheck(t, os.Remove(cell.path("payload", ".handoff.json.pending")))
+			return nil
+		}))
+		evidence := failed.Publication
+		if failed.Outcome != trust.UpdateSwitchUnproved || evidence.FirstError == nil || !evidence.Holds ||
+			!evidence.Stages.RenameTried || evidence.Stages.Renamed || !evidence.Stages.Reopened || evidence.Stages.Check != trust.UpdatePublicationOld {
+			t.Fatal("fixture did not produce an uncertain rename with a successful read of the old journal")
+		}
+		after, err := os.ReadFile(path)
+		updateHoldCheck(t, err)
+		if !bytes.Equal(old, after) {
+			t.Fatal("failed rename changed the old journal bytes")
+		}
+		cut, _, _ := updateTxnPublicationFixture(updateTxnPublishCommitEvidence)
+		origin, observed := updateTxnTrustPublicationObservation(cut, evidence.UpdatePublicationEvidence, evidence.UpdatePublicationEvidence)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, origin, observed, updateTxnReplaceFailed), updateTxnInconclusive, updateTxnReplaceFailed)
+		return nil
+	}))
+}
+
+func stageUpdateSwitchGenerations(t *testing.T, root string, clock trust.Clock) (source, target string) {
+	t.Helper()
+	ctx := t.Context()
+	signer := func() (*rsa.PrivateKey, trust.PublicKey) {
+		key, err := rsa.GenerateKey(rand.Reader, 3072)
+		updateHoldCheck(t, err)
+		public, err := trust.PublicKeyFromRSA(&key.PublicKey)
+		updateHoldCheck(t, err)
+		return key, public
+	}
+	authority, public := signer()
+	release, delegated := signer()
+	state := trust.NewMemoryState()
+	verifier := trust.NewVerifier(trust.Options{Roots: []trust.PublicKey{public}, State: state, Clock: clock, OS: "linux", Arch: "amd64"})
+	sign := func(key *rsa.PrivateKey, value any, kind string) ([]byte, []byte) {
+		data, err := json.Marshal(value)
+		updateHoldCheck(t, err)
+		envelope, err := trust.SignDocument(data, kind, key)
+		updateHoldCheck(t, err)
+		return data, envelope
+	}
+	delegation, signature := sign(authority, trust.Delegation{
+		FormatVersion: 1, Kind: "delegation", Critical: []string{}, RootSequence: 1, DelegationSequence: 1,
+		IssuedAt: "2026-01-01T00:00:00Z", ExpiresAt: "2030-01-01T00:00:00Z",
+		Keys: []trust.PublicKey{delegated}, RevokedKeyIDs: []string{},
+	}, "delegation")
+	if out := verifier.VerifyDelegation(delegation, signature); !out.Accepted {
+		t.Fatalf("fixture delegation refused: %s", out.Reason)
+	}
+	template, err := os.ReadFile(filepath.Join("trust", "testdata", "vectors", "positive-built-dist.json"))
+	updateHoldCheck(t, err)
+	set, err := trust.ParseComponentSet(template)
+	updateHoldCheck(t, err)
+	archives := make(map[string]string)
+	for _, component := range set.Platforms[0].Components {
+		path := filepath.Join(t.TempDir(), component.Archive.Name)
+		writeUpdateSwitchArchive(t, path, component.Inventory[0].Path)
+		archives[component.Role] = path
+	}
+	stage := func() string {
+		data, envelope := sign(release, set, "component_set")
+		parsed, err := trust.ParseComponentSet(data)
+		updateHoldCheck(t, err)
+		components := parsed.Platforms[0].Components
+		if out := verifier.AcceptSet(data, envelope, components); !out.Accepted {
+			t.Fatalf("fixture set refused: %s", out.Reason)
+		}
+		g, err := trust.StageGeneration(ctx, verifier, state, trust.VerifiedSet{Document: data, Envelope: envelope}, components, archives, root)
+		updateHoldCheck(t, err)
+		t.Cleanup(func() {
+			updateHoldCheck(t, filepath.WalkDir(filepath.Join(root, "payload", g.Name), func(path string, entry fs.DirEntry, err error) error {
+				if err == nil && entry.IsDir() {
+					return os.Chmod(path, 0700)
+				}
+				return err
+			}))
+		})
+		return g.Name
+	}
+	source = stage()
+	_, _, err = trust.Activate(ctx, root, source, clock)
+	updateHoldCheck(t, err)
+	set.ReleaseSequence++
+	set.ReleaseTag = "v1.2.4"
+	return source, stage()
+}
+
+// Recreate the small deterministic archives declared by the component-set vector.
+func writeUpdateSwitchArchive(t *testing.T, path, member string) {
+	t.Helper()
+	archive, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	updateHoldCheck(t, err)
+	compressed, err := gzip.NewWriterLevel(archive, gzip.NoCompression)
+	updateHoldCheck(t, err)
+	compressed.ModTime = time.Unix(0, 0).UTC()
+	writer := tar.NewWriter(compressed)
+	const content = "data"
+	updateHoldCheck(t, writer.WriteHeader(&tar.Header{Name: member, Mode: 0755, Size: int64(len(content)), Typeflag: tar.TypeReg, Format: tar.FormatUSTAR, ModTime: time.Unix(0, 0).UTC()}))
+	_, err = writer.Write([]byte(content))
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, errors.Join(writer.Close(), compressed.Close(), archive.Close()))
 }
 
 func updateReapAbsent(t *testing.T, path string) {
@@ -907,6 +1051,7 @@ func TestUpdateReapUnknownRefusesAll(t *testing.T) {
 			known.OperationID = "update_2222222222222222"
 			known.Fence.OperationID, s.operation = known.OperationID, known.OperationID
 			known.plan.OperationDigest = updatePlanOperationDigest(s.scope, known.OperationID)
+			known.plan.Custody = updatePlanFixtureCustody(known.updatePreparation)
 			bindUpdatePlanFixture(t, &known.updatePreparation, known.plan, known.journal)
 			updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), known))
 			untouched := s.cell.path("journal", "updates", known.OperationID, "preparation.json")
@@ -916,6 +1061,7 @@ func TestUpdateReapUnknownRefusesAll(t *testing.T) {
 			p.OperationID = "update_zzzzzzzzzzzzzzzz"
 			p.Fence.OperationID, s.operation = p.OperationID, p.OperationID
 			p.plan.OperationDigest = updatePlanOperationDigest(s.scope, p.OperationID)
+			p.plan.Custody = updatePlanFixtureCustody(p.updatePreparation)
 			bindUpdatePlanFixture(t, &p.updatePreparation, p.plan, p.journal)
 			updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
 			dir := s.cell.path("journal", "updates", p.OperationID)

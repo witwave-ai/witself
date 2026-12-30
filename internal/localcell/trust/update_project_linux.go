@@ -36,21 +36,59 @@ func projectionPair(j HandoffJournal, source, target string, side update.Project
 		}
 		return p
 	}
-	return update.ProjectionPair{Source: project(source, a), Target: project(target, b)}, nil
+	pair := update.ProjectionPair{Source: project(source, a), Target: project(target, b)}
+	if b.State == "faulted" {
+		pair.TargetDiscardRevision = j.Revision
+	}
+	return pair, nil
 }
 
-func projectionRelease(root string, j HandoffJournal, name string) (string, error) {
+func projectionRelease(root string, j HandoffJournal, name, target string, member update.HostMember) (string, error) {
 	g, err := LoadGeneration(root, name)
+	if name == target {
+		text := member.EntryText(target)
+		if member.Role != "service_host" || !update.ValidDigest(member.Digest) || !installationEntryShape(text) {
+			return "", ReasonEntryInvalid
+		}
+		if err != nil {
+			if projectionTargetUnavailable(root, target, err) {
+				return text, nil
+			}
+			return "", err
+		}
+		actual, err := HandoffSignedHost(g)
+		if err != nil || member != (update.HostMember{Path: actual.Path, Role: actual.Role, Size: actual.Size, Digest: actual.Digest}) {
+			return "", ReasonGenerationInvalid
+		}
+	}
 	if err == nil && g.ManifestDigest != j.Generations[name].StagingAnchor.Document {
 		err = ReasonGenerationInvalid
 	}
 	return installationEntryText(name, g.Host), err
 }
 
-func projectionEntryState(root string, j HandoffJournal, pair update.ProjectionPair, side update.ProjectionSide, found installationEntryFound) (update.ProjectionRelease, update.ProjectionClass, error) {
+func projectionTargetUnavailable(root, target string, loadErr error) bool {
+	dir := filepath.Join(root, "payload", target)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission)
+	}
+	if !info.IsDir() || !privateOwned(info) {
+		return false
+	}
+	record, err := os.Lstat(filepath.Join(dir, "generation.json"))
+	if info.Mode().Perm() != 0500 {
+		return errors.Is(err, os.ErrPermission)
+	}
+	return errors.Is(err, os.ErrPermission) || errors.Is(loadErr, os.ErrNotExist) ||
+		errors.Is(loadErr, ReasonStateIO) && err == nil && record.Mode().IsRegular() && record.Mode().Perm() == 0600 && privateOwned(record)
+}
+
+func projectionEntryState(root string, j HandoffJournal, pair update.ProjectionPair, side update.ProjectionSide, found installationEntryFound, member update.HostMember) (update.ProjectionRelease, update.ProjectionClass, error) {
 	selected, other := pair.Rows(side)
 	var err error
-	selected.Release.Entry, err = projectionRelease(root, j, selected.Release.Generation)
+	target := pair.Target.Release.Generation
+	selected.Release.Entry, err = projectionRelease(root, j, selected.Release.Generation, target, member)
 	if err != nil {
 		return selected.Release, update.ProjectionUnknown, err
 	}
@@ -63,7 +101,7 @@ func projectionEntryState(root string, j HandoffJournal, pair update.ProjectionP
 		name := strings.SplitN(found.text, "/", 3)[1]
 		switch name {
 		case other.Release.Generation:
-			other.Release.Entry, err = projectionRelease(root, j, name)
+			other.Release.Entry, err = projectionRelease(root, j, name, target, member)
 		case selected.Predecessor.Generation:
 			receipt := predecessorReceipt(j, HandoffPredecessor{Generation: name, Revision: selected.Predecessor.Revision})
 			if receipt == nil || !handoverReceipt(root, receipt) {
@@ -88,16 +126,23 @@ func (s *updateSession) projectionCheck(expected HandoffJournal, step string) er
 	return s.failed
 }
 
-func (s *updateSession) projectEntry(expected HandoffJournal, source, target string, side update.ProjectionSide) error {
-	return s.projectUpdateName(expected, source, target, side, false)
+func (s *updateSession) projectEntry(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error {
+	return s.projectUpdateName(expected, source, target, side, member, false)
 }
 
-func (s *updateSession) projectBinding(expected HandoffJournal, source, target string, side update.ProjectionSide) error {
-	return s.projectUpdateName(expected, source, target, side, true)
+func (s *updateSession) projectBinding(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error {
+	return s.projectUpdateName(expected, source, target, side, member, true)
 }
 
-func (s *updateSession) projectUpdateName(expected HandoffJournal, source, target string, side update.ProjectionSide, binding bool) error {
+func (s *updateSession) projectUpdateName(expected HandoffJournal, source, target string, side update.ProjectionSide, members []update.HostMember, binding bool) error {
 	return s.use(func() error {
+		var member update.HostMember
+		if len(members) != 0 {
+			if len(members) != 1 {
+				return ReasonEntryInvalid
+			}
+			member = members[0]
+		}
 		check := func(step string) error { return s.projectionCheck(expected, step) }
 		if err := check(""); err != nil {
 			return err
@@ -110,7 +155,7 @@ func (s *updateSession) projectUpdateName(expected HandoffJournal, source, targe
 		if err != nil {
 			return err
 		}
-		selected, class, err := projectionEntryState(s.writer.root, expected, pair, side, found)
+		selected, class, err := projectionEntryState(s.writer.root, expected, pair, side, found, member)
 		if err != nil {
 			return err
 		}

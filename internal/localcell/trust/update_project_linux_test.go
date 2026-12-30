@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
@@ -16,9 +17,10 @@ import (
 type updateProjectionFixture struct {
 	root           string
 	source, target Generation
+	member         update.HostMember
 	journal        HandoffJournal
 	marker         *InstallationHold
-	pair           UpdateOperationPair
+	pair           *localcell.UpdateHold
 }
 
 func newUpdateProjectionFixture(t *testing.T) updateProjectionFixture {
@@ -26,6 +28,9 @@ func newUpdateProjectionFixture(t *testing.T) updateProjectionFixture {
 	installationHoldUser(t)
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	root, source, target := handoffSupersededFixture(t)
+	host, err := HandoffSignedHost(target)
+	requireInstallationPublishFixture(t, err)
+	member := update.HostMember{Path: host.Path, Role: host.Role, Size: host.Size, Digest: host.Digest}
 	j := claimJournal(t, root)
 	row := j.Generations[target.Name]
 	binding := strings.Repeat("c", 64)
@@ -33,7 +38,7 @@ func newUpdateProjectionFixture(t *testing.T) updateProjectionFixture {
 	j.Generations[target.Name] = row
 	updateProjectionPutJournal(t, root, j)
 	marker, pair := updateSessionHolds(t, root)
-	return updateProjectionFixture{root, source, target, j, marker, pair}
+	return updateProjectionFixture{root, source, target, member, j, marker, pair}
 }
 
 func updateProjectionPutJournal(t *testing.T, root string, journal HandoffJournal) {
@@ -52,11 +57,11 @@ func (f updateProjectionFixture) run(t *testing.T, probe func(string) error, wor
 }
 
 func (f updateProjectionFixture) entry(s UpdateSession) error {
-	return s.ProjectEntry(f.journal, f.source.Name, f.target.Name, update.ProjectionTarget)
+	return s.ProjectEntry(f.journal, f.source.Name, f.target.Name, update.ProjectionTarget, f.member)
 }
 
 func (f updateProjectionFixture) binding(s UpdateSession) error {
-	return s.ProjectBinding(f.journal, f.source.Name, f.target.Name, update.ProjectionTarget)
+	return s.ProjectBinding(f.journal, f.source.Name, f.target.Name, update.ProjectionTarget, f.member)
 }
 
 func updateProjectionText(g Generation) string { return installationEntryText(g.Name, g.Host) }
@@ -150,7 +155,7 @@ func TestUpdateProjectionRepairResidues(t *testing.T) {
 		binding := f.record(f.source, 4)
 		f.putRecord(t, binding)
 		requireInstallationPublishFixture(t, f.run(t, nil, func(s UpdateSession) error {
-			return s.ProjectEntry(f.journal, f.source.Name, f.target.Name, update.ProjectionSource)
+			return s.ProjectEntry(f.journal, f.source.Name, f.target.Name, update.ProjectionSource, f.member)
 		}))
 		f.requireEntry(t, f.source)
 		bindingTestIs(t, f.root, binding)
@@ -174,6 +179,101 @@ func TestUpdateProjectionRecordedPredecessor(t *testing.T) {
 		return s.ProjectBinding(f.journal, f.target.Name, absentTarget, update.ProjectionSource)
 	}))
 	bindingTestIs(t, f.root, f.record(f.target, 5))
+}
+
+func TestUpdateProjectionTargetMember(t *testing.T) {
+	for _, name := range []string{"missing-folder", "unreadable-folder", "member-disagrees", "missing-member", "multiple-members", "invalid-member-role", "invalid-member-digest", "malformed-record"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateProjectionFixture(t)
+			f.putEntry(t, updateProjectionText(f.target))
+			source, target := f.journal.Generations[f.source.Name], f.journal.Generations[f.target.Name]
+			source.State = "activated"
+			target.State, target.Receipt, target.Revision = "faulted", nil, 0
+			f.journal.Generations[f.source.Name], f.journal.Generations[f.target.Name] = source, target
+			updateProjectionPutJournal(t, f.root, f.journal)
+			dir := filepath.Join(f.root, "payload", f.target.Name)
+			var want error
+			members := []update.HostMember{f.member}
+			if name == "missing-folder" || name == "invalid-member-role" || name == "invalid-member-digest" {
+				gone := dir + ".discarded"
+				requireInstallationPublishFixture(t, os.Rename(dir, gone))
+				t.Cleanup(func() { requireInstallationPublishFixture(t, os.Rename(gone, dir)) })
+			}
+			wantEntry := updateProjectionText(f.target)
+			switch name {
+			case "unreadable-folder":
+				requireInstallationPublishFixture(t, os.Chmod(dir, 0))
+				t.Cleanup(func() { requireInstallationPublishFixture(t, os.Chmod(dir, 0500)) })
+			case "member-disagrees":
+				members[0].Size++
+				want = ReasonGenerationInvalid
+			case "missing-member":
+				members = nil
+				want = ReasonEntryInvalid
+			case "multiple-members":
+				members = append(members, f.member)
+				want = ReasonEntryInvalid
+			case "invalid-member-role":
+				members[0].Role = "foreign"
+				wantEntry = members[0].EntryText(f.target.Name)
+				f.putEntry(t, wantEntry)
+				want = ReasonEntryInvalid
+			case "invalid-member-digest":
+				members[0].Digest = "invalid"
+				want = ReasonEntryInvalid
+			case "malformed-record":
+				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(dir, "generation.json"), []byte("{"), 0600))
+				want = ReasonStateInvalid
+			}
+			got := f.run(t, nil, func(s UpdateSession) error {
+				return s.ProjectEntry(f.journal, f.source.Name, f.target.Name, update.ProjectionSource, members...)
+			})
+			if got != want {
+				t.Fatalf("target member projection = %v, want %v", got, want)
+			}
+			if want == nil {
+				f.requireEntry(t, f.source)
+			} else if got, _ := entryTestLeaf(t, f.root, installationEntryName); got != wantEntry {
+				t.Fatal("refused target projection changed the entry")
+			}
+		})
+	}
+}
+
+func TestUpdateProjectionLostCommit(t *testing.T) {
+	f := newUpdateProjectionFixture(t)
+	source, target := f.journal.Generations[f.source.Name], f.journal.Generations[f.target.Name]
+	source.State = "activated"
+	staged := HandoffJournal{Version: f.journal.Version, Revision: f.journal.Revision - 2, Generations: map[string]HandoffRecord{
+		f.source.Name: source, f.target.Name: {State: "staged", StagingAnchor: target.StagingAnchor},
+	}}
+	predecessor := HandoffPredecessor{Generation: f.source.Name, Revision: source.Revision}
+	intent, err := HandoffUpdateIntent(staged, predecessor, f.target.Name, *target.UpdateBinding)
+	requireInstallationPublishFixture(t, err)
+	member, err := HandoffSignedHost(f.target)
+	requireInstallationPublishFixture(t, err)
+	f.journal, err = HandoffUpdateCommit(intent, predecessor, f.target.Name, *target.UpdateBinding, f.root, *target.Receipt, member)
+	requireInstallationPublishFixture(t, err)
+	updateProjectionPutJournal(t, f.root, f.journal)
+	f.putEntry(t, updateProjectionText(f.source))
+	f.putRecord(t, f.record(f.source, 7))
+	requireInstallationPublishFixture(t, f.run(t, nil, f.entry))
+	requireInstallationPublishFixture(t, f.run(t, nil, f.binding))
+	bindingTestIs(t, f.root, f.record(f.target, 8))
+
+	// The cut returns the durable intent while the projected names survive.
+	updateProjectionPutJournal(t, f.root, intent)
+	f.journal, err = HandoffUpdateFault(intent, predecessor, f.target.Name, *target.UpdateBinding)
+	requireInstallationPublishFixture(t, err)
+	updateProjectionPutJournal(t, f.root, f.journal)
+	requireInstallationPublishFixture(t, f.run(t, nil, func(s UpdateSession) error {
+		if err := s.ProjectEntry(f.journal, f.source.Name, f.target.Name, update.ProjectionSource, f.member); err != nil {
+			return err
+		}
+		return s.ProjectBinding(f.journal, f.source.Name, f.target.Name, update.ProjectionSource, f.member)
+	}))
+	f.requireEntry(t, f.source)
+	bindingTestIs(t, f.root, f.record(f.source, 9))
 }
 
 func TestUpdateProjectionEntryRefusals(t *testing.T) {
@@ -283,6 +383,8 @@ func TestUpdateProjectionCuts(t *testing.T) {
 		{stage: "settle entry sync", right: true, after: true},
 		{stage: "settle entry readback", right: true, after: true},
 		{stage: "temporary binding.json", binding: true},
+		{stage: "write binding.json", binding: true},
+		{stage: "sync temporary binding.json", binding: true},
 		{stage: "rename binding.json", binding: true},
 		{stage: "sync binding.json", binding: true, after: true},
 		{stage: "binding readback", binding: true, after: true},
@@ -330,8 +432,10 @@ func TestUpdateProjectionCuts(t *testing.T) {
 				t.Fatalf("first projection returned %v, want the injected cut", got)
 			}
 			if pending != "" {
-				// Keep the temporary that a process exit before rename would leave.
-				requireInstallationPublishFixture(t, os.WriteFile(pending, pendingBytes, 0600))
+				got, err := os.ReadFile(pending)
+				if err != nil || string(got) != string(pendingBytes) {
+					t.Fatal("refused rename removed or changed its attributable temporary")
+				}
 			}
 			visible, revision := old, uint64(7)
 			if row.after {
@@ -386,6 +490,56 @@ func TestUpdateProjectionCuts(t *testing.T) {
 				if _, exists := entryTestLeaf(t, f.root, installationEntryTemporary); exists {
 					t.Fatal("temporary entry remains after recovery")
 				}
+			}
+		})
+	}
+}
+
+func TestUpdateProjectionBindingLostHold(t *testing.T) {
+	for _, row := range []struct {
+		stage         string
+		wantTemporary bool
+		wantBytes     bool
+	}{
+		{stage: "temporary binding.json"},
+		{stage: "write binding.json", wantTemporary: true},
+		{stage: "sync temporary binding.json", wantTemporary: true, wantBytes: true},
+		{stage: "rename binding.json", wantTemporary: true, wantBytes: true},
+	} {
+		t.Run(strings.ReplaceAll(row.stage, " ", "-"), func(t *testing.T) {
+			f := newUpdateProjectionFixture(t)
+			f.putEntry(t, updateProjectionText(f.target))
+			prior := f.record(f.source, 7)
+			f.putRecord(t, prior)
+			got := f.run(t, func(stage string) error {
+				if stage == row.stage {
+					return f.pair.Close()
+				}
+				return nil
+			}, f.binding)
+			if got != ReasonInstallationInvalid {
+				t.Fatalf("lost hold at %s returned %v, want installation_invalid", row.stage, got)
+			}
+			bindingTestIs(t, f.root, prior)
+			files, err := filepath.Glob(filepath.Join(f.root, "service", ".handoff-tmp-*"))
+			requireInstallationPublishFixture(t, err)
+			if !row.wantTemporary {
+				if len(files) != 0 {
+					t.Fatal("temporary was created after loss of the hold")
+				}
+				return
+			}
+			if len(files) != 1 {
+				t.Fatal("attributable temporary was removed after loss of the hold")
+			}
+			gotBytes, err := os.ReadFile(files[0])
+			requireInstallationPublishFixture(t, err)
+			var wantBytes string
+			if row.wantBytes {
+				wantBytes = bindingTestEncode(t, f.record(f.target, 8))
+			}
+			if string(gotBytes) != wantBytes {
+				t.Fatal("attributable temporary bytes changed after loss of the hold")
 			}
 		})
 	}

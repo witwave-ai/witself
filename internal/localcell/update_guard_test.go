@@ -137,6 +137,9 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		helpers[name] = true
 	}
 	helpers["BindingCommitment"] = true
+	for _, name := range []string{"HostMember", "EntryIdentity", "EntryText", "CustodyIdentifier", "ValidHealth"} {
+		helpers[name] = true
+	}
 	helpers["FirstReference"] = true
 	helpers["CustodyIdentifier"] = true
 	helpers["ClassifyStageClaim"] = true
@@ -792,6 +795,11 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},
 		{"shipped_update_set_validator", `var result = update.ValidSet`, "", true},
 		{"shipped_update_binding_commitment", `var result = update.BindingCommitment`, "", true},
+		{"shipped_update_host_member", `var result = update.HostMember{}`, "", true},
+		{"shipped_update_entry_identity", `var result = update.EntryIdentity`, "", true},
+		{"shipped_update_entry_text", `func shipped(member any) { _ = member.EntryText }`, "", true},
+		{"shipped_update_custody", `var result = update.CustodyIdentifier`, "", true},
+		{"shipped_update_binding_health", `var result = update.Binding.ValidHealth`, "", true},
 		{"shipped_migration_measurement", `var result = update.MeasureMigration`, "", true},
 		{"shipped_next_update_step", `import candidate "` + updateNextImport + `"; var result = candidate.NextUpdateStep`, "", true},
 		{"unrelated_next_command", `import "` + updateNextImport + `"; var result = receipt.NextCommand`, "", false},

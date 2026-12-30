@@ -149,6 +149,9 @@ func publishServiceBinding(ctx context.Context, s *writerSession, next servicebi
 	}
 	var refusal error
 	check := func(step string) error {
+		if refusal != nil {
+			return refusal
+		}
 		if refusal = s.before(ctx, step); refusal == nil && before != nil {
 			refusal = before(step)
 		}
@@ -179,32 +182,20 @@ func writeServiceBindingRecord(dir string, raw []byte, check func(string) error,
 	if privateDirectory(dir, false) != nil {
 		return ReasonStateIO
 	}
-	ops, err := newPrivateRecordOps(dir, true)
+	ops, err := newUnixPrivateRecordOps(dir, true)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = ops.close() }()
+	if guarded {
+		// A temporary in service with this prefix belongs to binding publication.
+		ops.beforeBindingCleanup = func() error { return check("cleanup " + servicebinding.FileName) }
+		return writeGuardedPrivateRecord(ops, servicebinding.FileName, ".handoff-tmp-", raw, check)
+	}
 	if err := check("temporary " + servicebinding.FileName); err != nil {
 		return err
-	}
-	if guarded {
-		ops = projectedBindingOps{ops, check}
 	}
 	return writePrivateRecord(ops, servicebinding.FileName, ".handoff-tmp-", raw, func() error {
 		return check("rename " + servicebinding.FileName)
 	})
-}
-
-// The guard runs after rename and before syncing the parent, using the private
-// writer's usual order, temporary name and confining operations.
-type projectedBindingOps struct {
-	privateRecordOps
-	check func(string) error
-}
-
-func (o projectedBindingOps) complete(f privateRecordHandle, name string) error {
-	if err := o.check("sync " + servicebinding.FileName); err != nil {
-		return err
-	}
-	return o.privateRecordOps.complete(f, name)
 }

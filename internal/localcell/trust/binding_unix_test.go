@@ -1004,6 +1004,13 @@ func TestServiceBindingSource(t *testing.T) {
 	if got := users(files); !slices.Equal(got, writer) {
 		t.Fatalf("B32 the record's write is used by %q", got)
 	}
+	if got := bindingSourceUsers(files, "writeGuardedPrivateRecord"); !slices.Equal(got, writer) {
+		t.Fatalf("B32 the guarded record's write is used by %q", got)
+	}
+	engineUsers := []string{"private_record.go writeGuardedPrivateRecord", "private_record.go writePrivateRecord"}
+	if got := bindingSourceUsers(files, "writePrivateRecordWithCheck"); !slices.Equal(got, engineUsers) {
+		t.Fatalf("B32 the private writer's shared implementation is used by %q", got)
+	}
 	caller := []string{"entry_unix.go republishInstallationEntry"}
 	if got := bindingSourceUsers(files, "republishServiceBinding"); !slices.Equal(got, caller) {
 		t.Fatalf("B32 the record's step is used by %q", got)
@@ -1025,6 +1032,9 @@ func TestServiceBindingSource(t *testing.T) {
 	}
 	if got := bindingSourceUsers(extra("other.go", "var step = publishServiceBinding"), "publishServiceBinding"); slices.Equal(got, shared) {
 		t.Fatal("B32 the check misses a third user of the shared writer")
+	}
+	if got := bindingSourceUsers(extra("other.go", "var step = writeGuardedPrivateRecord"), "writeGuardedPrivateRecord"); slices.Equal(got, writer) {
+		t.Fatal("B32 the check misses a caller of the guarded writer")
 	}
 	if got := users(extra("binding_unix.go", "func writeServiceBindingRecord() { writePrivateRecord() }\nfunc other() { writeJSONBytesRecord() }")); slices.Equal(got, writer) {
 		t.Fatal("B32 the check misses a second writer")

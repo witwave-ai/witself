@@ -154,10 +154,8 @@ func updateTxnSourceBindingMatches(intent updateTxnIntent) bool {
 	}
 	return previous.Installation == intent.key.installation && previous.Operation != intent.key.operation &&
 		previous.Generation > 0 && previous.Generation <= uint64(intent.priorHighWater) &&
-		previous.HealthRevision > 0 && previous.CandidateData == intent.sourceData &&
+		previous.ValidHealth() && previous.CandidateData == intent.sourceData &&
 		updateTxnIDs(previous.Intent, previous.Operation, previous.HealthLink) &&
-		(previous.HealthProof == "" || (updateTxnIDs(previous.HealthProof) &&
-			previous.HealthProof != previous.Intent && previous.HealthProof != previous.HealthLink)) &&
 		update.BindingCommitment(previous) == commitment
 }
 

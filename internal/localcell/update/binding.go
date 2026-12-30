@@ -18,6 +18,12 @@ type Binding struct {
 	Generation, HealthRevision                                              uint64
 }
 
+// ValidHealth reports whether the binding ties distinct evidence to event 16.
+func (b Binding) ValidHealth() bool {
+	return b.HealthRevision == 16 && ValidDigest(b.HealthProof) &&
+		b.Intent != b.HealthLink && b.Intent != b.HealthProof && b.HealthLink != b.HealthProof
+}
+
 // BindingCommitment encodes the admitted binding in tuple order.
 func BindingCommitment(binding Binding) string {
 	return commitMembers(bindingDomain, binding.Intent, binding.Installation, binding.Operation, numberMember(binding.Generation),
@@ -28,6 +34,24 @@ func BindingCommitment(binding Binding) string {
 // path is the relative path in the signed component's inventory.
 func EntryIdentity(generation, document, path, role string, size uint64, digest string) string {
 	return commitMembers(entryDomain, generation, document, path, role, numberMember(size), digest)
+}
+
+// HostMember is the service host's signed inventory member.
+type HostMember struct {
+	Path   string `json:"path"`
+	Role   string `json:"role"`
+	Size   uint64 `json:"size"`
+	Digest string `json:"digest"`
+}
+
+// EntryIdentity commits this signed member to its generation and document.
+func (m HostMember) EntryIdentity(generation, document string) string {
+	return EntryIdentity(generation, document, m.Path, m.Role, m.Size, m.Digest)
+}
+
+// EntryText returns the installation entry's exact relative link text.
+func (m HostMember) EntryText(generation string) string {
+	return "payload/" + generation + "/" + m.Role + "/" + m.Path
 }
 
 // CustodyIdentifier names the cold copy that an operation will keep before that

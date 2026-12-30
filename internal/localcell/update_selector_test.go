@@ -276,7 +276,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 		intent := &input.preparation.expected
 		intent.sourceBinding = update.Binding{
 			Intent: "earlier-intent", Installation: "installation", Operation: "earlier-operation", Generation: 6,
-			HealthLink: "earlier-health", HealthRevision: 16, CandidateData: "source-data",
+			HealthLink: "earlier-health", HealthRevision: 16, HealthProof: update.Digest([]byte("earlier-proof")), CandidateData: "source-data",
 		}
 		intent.handoff.old.rows.source.binding = update.BindingCommitment(intent.sourceBinding)
 		input.preparation.observed = *intent
@@ -296,8 +296,9 @@ func TestUpdateTxnSelector(t *testing.T) {
 			input := updateTxnFixture(2)
 			intent := &input.preparation.expected
 			intent.sourceBinding = update.Binding{
-				Intent: "earlier-intent", Installation: "installation", Operation: "earlier-operation", Generation: 6,
-				HealthLink: "earlier-health", HealthRevision: 16, HealthProof: "earlier-proof", CandidateData: "source-data",
+				Intent: update.Digest([]byte("earlier-intent")), Installation: "installation", Operation: "earlier-operation", Generation: 6,
+				HealthLink: update.Digest([]byte("earlier-health")), HealthRevision: 16,
+				HealthProof: update.Digest([]byte("earlier-proof")), CandidateData: "source-data",
 			}
 			intent.handoff.old.rows.source.binding = update.BindingCommitment(intent.sourceBinding)
 			input.preparation.observed = input.preparation.expected
@@ -858,9 +859,10 @@ func updateTxnTrustPublicationObservation(cut updateTxnPublicationCut, author, s
 		origin = updateTxnPublicationLaterHolder
 	case seen.Attempt != 0 && seen.Attempt == author.Attempt:
 		origin = updateTxnPublicationAuthor
-		observation.effect = updateTxnNoEffect
 		if seen.Stages.Renamed {
 			observation.effect = updateTxnFullEffect
+		} else if !seen.Stages.RenameTried {
+			observation.effect = updateTxnNoEffect
 		}
 	default:
 		return 0, observation
@@ -927,6 +929,7 @@ func TestUpdateTxnTrustPublicationEvidence(t *testing.T) {
 			authorCut("file_synced", updateTxnCloseFailed, updateTxnDefinitelyOld)
 			evidence.Stages.Closed = true
 			authorCut("closed", updateTxnReplaceFailed, updateTxnDefinitelyOld)
+			evidence.Stages.RenameTried = true
 			evidence.Stages.Renamed, evidence.Stages.Reopened, evidence.Stages.Check = true, false, trust.UpdatePublicationNew
 			authorCut("renamed", updateTxnParentOpenFailed, updateTxnInconclusive)
 			evidence.Stages.ParentOpened = true

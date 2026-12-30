@@ -32,11 +32,12 @@ type UpdateHostSession interface {
 
 // UpdateSession carries the capabilities of one command callback.
 type UpdateSession struct {
-	HostSession        UpdateHostSession
-	Observe            func() (UpdateObservation, error)
-	Revalidate         func(expected HandoffJournal) error
-	ProjectEntry       func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
-	ProjectBinding     func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
+	HostSession UpdateHostSession
+	Observe     func() (UpdateObservation, error)
+	Revalidate  func(expected HandoffJournal) error
+	// Projection requires a signed member when it relies on the target entry.
+	ProjectEntry       func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error
+	ProjectBinding     func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error
 	ObserveStages      func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)
 	Sweep              func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)
 	GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)

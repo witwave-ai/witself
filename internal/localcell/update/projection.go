@@ -10,7 +10,7 @@ const (
 )
 
 // ProjectionRelease carries the generation, its own activation revision and
-// exact entry text. A zero revision cannot explain a binding.
+// exact entry text. A zero revision identifies a release that never activated.
 type ProjectionRelease struct {
 	Generation string
 	Revision   uint64
@@ -20,8 +20,12 @@ type ProjectionRelease struct {
 // ProjectionRow carries the release and its admitted immediate predecessor.
 type ProjectionRow struct{ Release, Predecessor ProjectionRelease }
 
-// ProjectionPair holds the detached source and target rows.
-type ProjectionPair struct{ Source, Target ProjectionRow }
+// ProjectionPair holds the detached source and target rows. A nonzero
+// TargetDiscardRevision is the journal revision that faulted the target.
+type ProjectionPair struct {
+	Source, Target        ProjectionRow
+	TargetDiscardRevision uint64
+}
 
 // ProjectionObservation describes what the reader established at one name.
 type ProjectionObservation uint8
@@ -81,7 +85,8 @@ func (p ProjectionPair) ClassifyEntry(side ProjectionSide, kind ProjectionObserv
 }
 
 // ClassifyBinding compares the observed generation and its own activation
-// revision. Descriptor applicability matters only when the binding is absent.
+// revision. A discarded target can explain a binding from a lost commit at
+// the discard revision. Descriptor applicability matters only when absent.
 func (p ProjectionPair) ClassifyBinding(side ProjectionSide, kind ProjectionObservation, generation string, revision uint64, descriptor ProjectionObservation) ProjectionClass {
 	selected, other := p.Rows(side)
 	switch {
@@ -98,6 +103,9 @@ func (p ProjectionPair) ClassifyBinding(side ProjectionSide, kind ProjectionObse
 	case selected.Release.matchesBinding(generation, revision):
 		return ProjectionRight
 	case other.Release.matchesBinding(generation, revision), selected.Predecessor.matchesBinding(generation, revision):
+		return ProjectionExplained
+	case side == ProjectionSource && other.Release.Revision == 0 && generation != "" &&
+		generation == other.Release.Generation && revision != 0 && revision == p.TargetDiscardRevision:
 		return ProjectionExplained
 	default:
 		return ProjectionForeign

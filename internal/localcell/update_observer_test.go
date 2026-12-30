@@ -438,6 +438,10 @@ func TestUpdateTxnObserverSourceBinding(t *testing.T) {
 		{"malformed_operation", func(intent *updateTxnIntent) { intent.sourceBinding.Operation = "invalid/operation" }},
 		{"malformed_health_link", func(intent *updateTxnIntent) { intent.sourceBinding.HealthLink = "invalid/health" }},
 		{"malformed_health_proof", func(intent *updateTxnIntent) { intent.sourceBinding.HealthProof = "invalid/proof" }},
+		{"health_proof_label", func(intent *updateTxnIntent) { intent.sourceBinding.HealthProof = "proof" }},
+		{"missing_health_proof", func(intent *updateTxnIntent) { intent.sourceBinding.HealthProof = "" }},
+		{"other_health_revision", func(intent *updateTxnIntent) { intent.sourceBinding.HealthRevision++ }},
+		{"reused_intent_link", func(intent *updateTxnIntent) { intent.sourceBinding.HealthLink = intent.sourceBinding.Intent }},
 	} {
 		t.Run("committed_"+row.name, func(t *testing.T) {
 			changed := input

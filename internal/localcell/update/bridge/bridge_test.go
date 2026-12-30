@@ -104,7 +104,7 @@ func bridgeFixture(meaning update.HandoffMeaning, prestaged bool) (HandoffPlan, 
 	if meaning >= update.HandoffActivating {
 		evidence.Count = 16
 		evidence.Binding = update.Binding{Intent: "intent", Installation: "install", Operation: "update", Generation: 8,
-			HealthLink: "health", HealthRevision: 16, HealthProof: "proof", CandidateData: "data"}
+			HealthLink: "health", HealthRevision: 16, HealthProof: strings.Repeat("f", 64), CandidateData: "data"}
 		binding := update.BindingCommitment(evidence.Binding)
 		staged.State, staged.UpdateBinding = "activating", &binding
 		staged.Predecessor = &trust.HandoffPredecessor{Generation: bridgeSource, Revision: 7}
@@ -253,6 +253,39 @@ func TestBridgeHandoffBuiltSwitchImages(t *testing.T) {
 	}
 }
 
+func TestBridgeHandoffCommitAndDiscardRevision(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		prestaged bool
+	}{{"staged-by-update", false}, {"already-staged", true}} {
+		t.Run(row.name, func(t *testing.T) {
+			plan, intent, evidence := bridgeFixture(update.HandoffActivating, row.prestaged)
+			claim := *intent.Generations[plan.Target].Predecessor
+			binding := *intent.Generations[plan.Target].UpdateBinding
+			receipt := bridgeReceipt(evidence.Root, evidence.Target)
+			committed, err := trust.HandoffUpdateCommit(intent, claim, plan.Target, binding, evidence.Root, *receipt, evidence.Target)
+			if err != nil {
+				t.Fatal("could not build commit", err)
+			}
+			discarded, err := trust.HandoffUpdateFault(intent, claim, plan.Target, binding)
+			if err != nil {
+				t.Fatal("could not build discard", err)
+			}
+			evidence.Receipt, evidence.Before = receipt, &intent
+			if _, reason := Handoff(plan, committed, evidence); reason != "" {
+				t.Fatalf("commit refused: %q", reason)
+			}
+			evidence.Receipt = nil
+			if _, reason := Handoff(plan, discarded, evidence); reason != "" {
+				t.Fatalf("discard refused: %q", reason)
+			}
+			if committed.Generations[plan.Target].Revision != discarded.Revision || discarded.Generations[plan.Target].Revision != 0 {
+				t.Fatal("discard revision must match the lost activation with no activation of its own")
+			}
+		})
+	}
+}
+
 func TestBridgeHandoffReceiptIdentity(t *testing.T) {
 	plan, journal, evidence := bridgeFixture(update.HandoffCommitted, false)
 	result, reason := Handoff(plan, journal, evidence)
@@ -367,6 +400,27 @@ func TestBridgeHandoffOperationIdentifier(t *testing.T) {
 			}
 			if reason != row.reason || meaning != wantMeaning {
 				t.Fatalf("got reason %q and meaning %d, want reason %q and meaning %d", reason, meaning, row.reason, wantMeaning)
+			}
+		})
+	}
+}
+
+func TestBridgeHandoffBindingHealth(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*update.Binding)
+	}{
+		{"proof-is-not-a-digest", func(b *update.Binding) { b.HealthProof = "proof" }},
+		{"intent-equals-link", func(b *update.Binding) { b.Intent = b.HealthLink }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			plan, journal, evidence := bridgeFixture(update.HandoffCommitted, false)
+			row.change(&evidence.Binding)
+			*journal.Generations[bridgeTarget].UpdateBinding = update.BindingCommitment(evidence.Binding)
+			result, reason := Handoff(plan, journal, evidence)
+			meaning := result.Projection().Meaning
+			if reason != RefusedBinding || meaning != 0 {
+				t.Fatalf("got reason %q and meaning %d, want binding refusal", reason, meaning)
 			}
 		})
 	}

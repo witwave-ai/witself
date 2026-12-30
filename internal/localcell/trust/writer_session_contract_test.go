@@ -109,7 +109,7 @@ func updateObservationReferences(files map[string]*ast.File, entry string) map[s
 
 func updateObservationEffect(entry, name string) string {
 	switch name {
-	case "saveHandoff", "writeRecord", "writeRecordBytes", "writeJSONRecord", "writeJSONBytesRecord", "writeProducedRecord", "writePrivateRecord", "persistGenerationTrust",
+	case "saveHandoff", "writeRecord", "writeRecordBytes", "writeJSONRecord", "writeJSONBytesRecord", "writeProducedRecord", "writePrivateRecord", "writeGuardedPrivateRecord", "writePrivateRecordWithCheck", "persistGenerationTrust",
 		"WriteFile", "Write", "WriteAt", "WriteString", "Truncate", "Create", "CreateTemp", "Rename", "Unlink", "Unlinkat", "Remove", "RemoveAll", "Link", "Symlink",
 		"O_WRONLY", "O_RDWR", "O_CREAT", "O_CREATE", "O_TRUNC", "O_APPEND",
 		"MarkPublicationAttempted", "MarkPublicationUnproved":
@@ -598,7 +598,7 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 					name := field.Names[0].Name
 					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" || name == "StageUpdate" {
 						name += " " + types.ExprString(field.Type)
-					} else if name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" {
+					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" {
 						name += " " + handoffGuardSyntax(field.Type)
 					}
 					fields = append(fields, name)
@@ -628,7 +628,8 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	const switchSignature = "func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult"
 	const singleCheckSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult"
-	wantFields := []string{"HostSession UpdateHostSession", "Observe", "Revalidate", "ProjectEntry", "ProjectBinding",
+	const projectionSignature = " func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error"
+	wantFields := []string{"HostSession UpdateHostSession", "Observe", "Revalidate", "ProjectEntry" + projectionSignature, "ProjectBinding" + projectionSignature,
 		"ObserveStages func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)",
 		"Sweep func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)",
 		"GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)",
@@ -649,6 +650,8 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"unreviewed_observer", "s.observe,", "s.uncheckedObservation,"},
 		{"entry_wired_to_binding", "s.projectEntry", "s.projectBinding"},
 		{"binding_wired_to_entry", "s.projectBinding", "s.projectEntry"},
+		{"entry_without_member", "ProjectEntry      " + projectionSignature, "ProjectEntry func(HandoffJournal, string, string, update.ProjectionSide) error"},
+		{"binding_without_member", "ProjectBinding    " + projectionSignature, "ProjectBinding func(HandoffJournal, string, string, update.ProjectionSide) error"},
 		{"intent_wired_to_commit", "s.publishActivationIntent", "s.publishActivationCommit"},
 		{"commit_wired_to_intent", "s.publishActivationCommit", "s.publishActivationIntent"},
 		{"intent_single_check", "PublishActivationIntent " + switchSignature, "PublishActivationIntent " + singleCheckSignature},

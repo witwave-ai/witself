@@ -390,6 +390,8 @@ type updateTxnPublicationProof struct {
 	partial                               bool
 }
 
+// updateTxnPublicationObservation leaves effect unknown (zero) when a rename
+// was attempted and did not succeed, even if reopening finds the old bytes.
 type updateTxnPublicationObservation struct {
 	cut      updateTxnPublicationCut
 	effect   updateTxnPublicationEffect

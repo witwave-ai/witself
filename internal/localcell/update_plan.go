@@ -16,6 +16,8 @@ const (
 	updatePlanVersion = 1
 	// The opaque image keeps the generation journal's own wire limit.
 	updatePlanJournalMaxBytes = 8 << 20
+	// updatePlanNoPriorDescriptor records that no service descriptor existed.
+	updatePlanNoPriorDescriptor = "none"
 )
 
 type updatePlanAnchor struct {
@@ -53,24 +55,21 @@ type updatePlan struct {
 	SourceGeneration string                     `json:"source_generation"`
 	SourceEntry      string                     `json:"source_entry"`
 	TargetAnchor     updatePlanAnchor           `json:"target_anchor"`
+	TargetMember     update.HostMember          `json:"target_member"`
 	RevisionLimit    uint64                     `json:"revision_limit"`
 	SourceBinding    *update.Binding            `json:"source_binding"`
 	// The caller projects the previously verified image for the decision model.
 	SourceReceipt string `json:"source_receipt"`
 	OtherRows     string `json:"other_rows"`
 	TargetStaged  bool   `json:"target_staged"`
+
+	// Read from the digest-checked journal image, never from the plan wire.
+	journalRevision uint64
 }
 
 func updatePlanOperationDigest(scope updateStoreScope, operation string) string {
 	raw, _ := json.Marshal([5]string{"witself-localcell-update-plan-operation-v1", scope.InstallationID, scope.Root, scope.UID, operation})
 	return update.Digest(raw)
-}
-
-func (p updatePlan) updateSourceBinding() update.Binding {
-	if p.SourceBinding == nil {
-		return update.Binding{}
-	}
-	return *p.SourceBinding
 }
 
 func (p updatePlan) updatePlanBytes(journal []byte) ([]byte, error) {
@@ -88,7 +87,8 @@ func (p updatePlan) updatePlanBytes(journal []byte) ([]byte, error) {
 func (p updatePlan) validUpdatePlan() bool {
 	sourceMinor, sourceExact := updatePlanPostgreSQLMinor(p.SourcePostgreSQL)
 	targetMinor, targetExact := updatePlanPostgreSQLMinor(p.TargetPostgreSQL)
-	if !updateTxnIDs(p.IntentID, p.ChannelAction, p.Account, p.PriorDescriptor, p.SpaceReservation, p.Custody) ||
+	if !updateTxnIDs(p.IntentID, p.ChannelAction, p.Account, p.SpaceReservation, p.Custody) ||
+		(p.PriorDescriptor != updatePlanNoPriorDescriptor && !update.ValidDigest(p.PriorDescriptor)) ||
 		!update.ValidSet(update.Set(p.Source)) || !matchesUpdatePlanGeneration(p.SourceGeneration, p.Source) ||
 		!update.ValidDigest(p.SourceEntry) ||
 		!update.ValidDigest(p.SourceReceipt) || !update.ValidDigest(p.OtherRows) ||
@@ -105,8 +105,7 @@ func (p updatePlan) validUpdatePlan() bool {
 		return false
 	}
 	if b := p.SourceBinding; b != nil && (!update.ValidOperationIdentifier(b.Operation, b.Generation) ||
-		!updateTxnIDs(b.Intent, b.Installation, b.HealthLink, b.CandidateData) || b.HealthRevision == 0 ||
-		b.HealthProof != "" && (!updateTxnIDs(b.HealthProof) || b.HealthProof == b.Intent || b.HealthProof == b.HealthLink)) {
+		!updateTxnIDs(b.Intent, b.Installation, b.HealthLink, b.CandidateData) || !b.ValidHealth()) {
 		return false
 	}
 
@@ -129,17 +128,33 @@ func decodeUpdatePlan(data, journal []byte) (updatePlan, error) {
 		return updatePlan{}, errUpdateStoreRecord
 	}
 	canonical, err := p.updatePlanBytes(journal)
-	if err != nil || !bytes.Equal(canonical, data) {
+	if err != nil || !bytes.Equal(canonical, data) || !p.readUpdatePlanJournalRevision(journal) {
 		return updatePlan{}, errUpdateStoreRecord
 	}
 	return p, nil
 }
 
+func (p *updatePlan) readUpdatePlanJournalRevision(journal []byte) bool {
+	var image struct {
+		Revision uint64 `json:"revision"`
+	}
+	if json.Unmarshal(journal, &image) != nil || image.Revision == 0 {
+		return false
+	}
+	p.journalRevision = image.Revision
+	return true
+}
+
 func (p updatePlan) matchesUpdatePreparation(prep updatePreparation) bool {
 	if p.OperationDigest != updatePlanOperationDigest(prep.Initial.Scope, prep.OperationID) ||
+		p.journalRevision != prep.StopEpoch ||
+		p.Custody != update.CustodyIdentifier(prep.Initial.Scope.InstallationID, prep.OperationID, uint64(prep.Initial.Counter), prep.SourceInventory) ||
 		p.TargetAnchor.Document != prep.Target.ManifestDigest || !update.ValidSet(update.Set(prep.Target)) ||
 		!matchesUpdatePlanGeneration(prep.Generation, prep.Target) ||
-		!update.ValidDigest(prep.Entry) || !updateTxnValidIntent(p.updatePlanIntent(prep)) {
+		p.TargetMember.Role != "service_host" || !update.ValidDigest(p.TargetMember.Digest) ||
+		!validUpdatePermitPath(p.TargetMember.EntryText(prep.Generation)) ||
+		prep.Entry != p.TargetMember.EntryIdentity(prep.Generation, p.TargetAnchor.Document) ||
+		!updateTxnValidIntent(p.updatePlanIntent(prep)) {
 		return false
 	}
 	// Reuse the pair grammar for both exact PostgreSQL versions and for the
@@ -160,7 +175,8 @@ func (p updatePlan) matchesUpdatePreparation(prep updatePreparation) bool {
 // updatePreparationRecords returns the exact publication bytes in effect order.
 func (s updateStore) updatePreparationRecords(p updatePreparation, plan updatePlan, journal []byte) ([3][]byte, error) {
 	rawPlan, err := plan.updatePlanBytes(journal)
-	if err != nil || p.BindingPlan != update.Digest(rawPlan) || !plan.matchesUpdatePreparation(p) {
+	if err != nil || p.BindingPlan != update.Digest(rawPlan) ||
+		!plan.readUpdatePlanJournalRevision(journal) || !plan.matchesUpdatePreparation(p) {
 		return [3][]byte{}, errUpdateStoreRecord
 	}
 	rawPrep, err := s.updatePreparationBytes(p)
@@ -189,17 +205,19 @@ func (p updatePlan) updatePlanIntent(prep updatePreparation) updateTxnIntent {
 	if p.ServiceEnabled {
 		service = updateTxnServiceEnabled
 	}
-	source := updateTxnRowID{p.SourceGeneration, p.SourceEntry, p.Source}
+	retainedSource := p.updateReferenceSource()
+	source := updateTxnRowID{retainedSource.generation, p.SourceEntry, p.Source}
 	target := updateTxnRowID{prep.Generation, prep.Entry, prep.Target}
-	previousBinding := p.updateSourceBinding()
+	var previousBinding update.Binding
 	rows := updateTxnRows{
-		source: updateTxnRow{id: source, state: updateTxnRowActivated, receipt: p.SourceReceipt},
+		source: updateTxnRow{id: source, state: updateTxnRowActivated, receipt: retainedSource.receipt},
 		other:  p.OtherRows,
 	}
 	if p.TargetStaged {
 		rows.target = updateTxnRow{id: target, state: updateTxnRowStaged}
 	}
-	if p.SourceBinding != nil {
+	if retainedSource.binding != nil {
+		previousBinding = *retainedSource.binding
 		rows.source.binding = update.BindingCommitment(previousBinding)
 	}
 	return updateTxnIntent{

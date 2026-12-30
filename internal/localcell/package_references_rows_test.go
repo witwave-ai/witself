@@ -552,6 +552,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const publication = "internal/localcell/trust/managed_publication_unix.go"
 	const entryWriter = "internal/localcell/trust/entry_unix.go"
 	const bindingWriter = "internal/localcell/trust/binding_unix.go"
+	const privateWriter = "internal/localcell/trust/private_record.go"
+	const privateWriterUnix = "internal/localcell/trust/private_record_unix.go"
 	const stableLock = "internal/localcell/lockfile/lock.go"
 	const log = "internal/localcell/update_log.go"
 	const claimStore = "internal/localcell/update_claim.go"
@@ -568,7 +570,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const repairOutcome = "internal/localcell/install/repair.go"
 	projectionOwners := []string{
 		"(*updateSession).projectEntry", "(*updateSession).projectBinding", "(*updateSession).projectUpdateName", "(*updateSession).projectionCheck",
-		"(*updateSession).projectServiceBinding", "projectionPair", "projectionRelease", "projectionEntryState", "projectionBindingState", "settleProjection",
+		"(*updateSession).projectServiceBinding", "projectionPair", "projectionRelease", "projectionTargetUnavailable", "projectionEntryState", "projectionBindingState", "settleProjection",
 	}
 	const process = "internal/localcell/update_process_linux.go"
 	repo := os.DirFS(filepath.Join("..", ".."))
@@ -877,7 +879,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != projection || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name)
 					case "projectionProbe":
 						referenced = (path != session || owner != "updateSession") && (path != projection || owner != "(*updateSession).projectionCheck")
-					case "projectionPair", "projectionRelease", "projectionEntryState", "projectionBindingState", "projectionCheck",
+					case "projectionPair", "projectionRelease", "projectionTargetUnavailable", "projectionEntryState", "projectionBindingState", "projectionCheck",
 						"projectUpdateName", "projectServiceBinding", "settleProjection":
 						referenced = path != projection || !slices.Contains(projectionOwners, owner)
 					case "writeInstallationEntry":
@@ -895,9 +897,15 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "writeServiceBindingRecord":
 						referenced = path != bindingWriter || owner != "publishServiceBinding" &&
 							(owner != id.Name || !isFunction || id != function.Name)
-					case "projectedBindingOps":
-						referenced = path != bindingWriter || owner != "writeServiceBindingRecord" &&
-							owner != "projectedBindingOps" && owner != "(projectedBindingOps).complete"
+					case "writeGuardedPrivateRecord":
+						referenced = (path != bindingWriter || owner != "writeServiceBindingRecord") &&
+							(path != privateWriter || owner != id.Name || !isFunction || id != function.Name)
+					case "writePrivateRecordWithCheck":
+						referenced = path != privateWriter || owner != "writePrivateRecord" && owner != "writeGuardedPrivateRecord" &&
+							(owner != id.Name || !isFunction || id != function.Name)
+					case "beforeBindingCleanup":
+						referenced = (path != bindingWriter || owner != "writeServiceBindingRecord") &&
+							(path != privateWriterUnix || owner != "unixPrivateRecordOps" && owner != "(*unixPrivateRecordOps).removeOwned")
 					default:
 						referenced = nextRefs[id] && !updateNextDisposalReference(path, owner, id.Name) || updateSweepProductionReference(path, owner, id.Name)
 					}

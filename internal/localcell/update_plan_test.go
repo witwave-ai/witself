@@ -22,12 +22,19 @@ func updatePlanFixture(prep updatePreparation) (updatePlan, []byte) {
 		SchemaFrom: update.Schemas{Core: 70, Sync: 30}, SchemaTo: update.Schemas{Core: 70, Sync: 30},
 		Migration:        updatePlanMigration{None: true},
 		SourcePostgreSQL: "16.9", TargetPostgreSQL: "16.10", Channel: "linux_package", ChannelAction: "managed", ServiceEnabled: true,
-		Account: "account", PriorDescriptor: "descriptor", SpaceReservation: "reserve", ReservedBytes: 4096, Custody: "custody",
+		Account: "account", PriorDescriptor: update.Digest([]byte("descriptor")), SpaceReservation: "reserve", ReservedBytes: 4096,
+		Custody:      updatePlanFixtureCustody(prep),
 		SourceEntry:  strings.Repeat("c", 64),
 		TargetAnchor: updatePlanAnchor{Document: prep.Target.ManifestDigest, Installed: strings.Repeat("d", 64)}, RevisionLimit: prep.StopEpoch + 3,
+		TargetMember: update.HostMember{Path: "bin/host", Role: "service_host", Size: 3, Digest: strings.Repeat("e", 64)},
 	}
 	plan.SourceGeneration = "stable-" + strconv.FormatUint(plan.Source.Sequence, 10) + "-" + plan.Source.ManifestDigest[:16]
-	return plan, makeUpdatePlanJournal(&plan, prep, 0)
+	journal := makeUpdatePlanJournal(&plan, prep, 0)
+	return plan, journal
+}
+
+func updatePlanFixtureCustody(prep updatePreparation) string {
+	return update.CustodyIdentifier(prep.Initial.Scope.InstallationID, prep.OperationID, uint64(prep.Initial.Counter), prep.SourceInventory)
 }
 
 func bindUpdatePlanFixture(t *testing.T, prep *updatePreparation, plan updatePlan, journal []byte) {
@@ -99,16 +106,21 @@ func TestUpdatePlanCanonicalText(t *testing.T) {
 	plan, journal := updatePlanFixture(prep)
 	raw, err := plan.updatePlanBytes(journal)
 	updateHoldCheck(t, err)
-	golden := `{"version":1,"journal_digest":"@JOURNAL@","operation_digest":"@OPERATION@","intent_id":"intent","platform":{"OS":"linux","Arch":"amd64"},"source":{"manifest_digest":"@B@","channel":"stable","sequence":1,"tag":"v1"},"schema_from":{"Core":70,"Sync":30},"schema_to":{"Core":70,"Sync":30},"migration":{"none":true,"digest":""},"source_postgresql":"16.9","target_postgresql":"16.10","channel":"linux_package","channel_action":"managed","service_enabled":true,"account":"account","prior_descriptor":"descriptor","space_reservation":"reserve","reserved_bytes":4096,"custody":"custody","source_generation":"stable-1-bbbbbbbbbbbbbbbb","source_entry":"@C@","target_anchor":{"document":"@A@","installed":"@D@"},"revision_limit":10,"source_binding":null,"source_receipt":"@RECEIPT@","other_rows":"@OTHER@","target_staged":false}`
+	golden := `{"version":1,"journal_digest":"@JOURNAL@","operation_digest":"@OPERATION@","intent_id":"intent","platform":{"OS":"linux","Arch":"amd64"},"source":{"manifest_digest":"@B@","channel":"stable","sequence":1,"tag":"v1"},"schema_from":{"Core":70,"Sync":30},"schema_to":{"Core":70,"Sync":30},"migration":{"none":true,"digest":""},"source_postgresql":"16.9","target_postgresql":"16.10","channel":"linux_package","channel_action":"managed","service_enabled":true,"account":"account","prior_descriptor":"@DESCRIPTOR@","space_reservation":"reserve","reserved_bytes":4096,"custody":"@CUSTODY@","source_generation":"stable-1-bbbbbbbbbbbbbbbb","source_entry":"@C@","target_anchor":{"document":"@A@","installed":"@D@"},"target_member":{"path":"bin/host","role":"service_host","size":3,"digest":"@E@"},"revision_limit":10,"source_binding":null,"source_receipt":"@RECEIPT@","other_rows":"@OTHER@","target_staged":false}`
 	golden = strings.NewReplacer("@JOURNAL@", update.Digest(journal), "@OPERATION@", plan.OperationDigest, "@RECEIPT@", plan.SourceReceipt,
 		"@OTHER@", update.Digest([]byte("{}")), "@A@", strings.Repeat("a", 64), "@B@", strings.Repeat("b", 64),
-		"@C@", strings.Repeat("c", 64), "@D@", strings.Repeat("d", 64)).Replace(golden)
+		"@C@", strings.Repeat("c", 64), "@D@", strings.Repeat("d", 64), "@E@", strings.Repeat("e", 64),
+		"@DESCRIPTOR@", plan.PriorDescriptor, "@CUSTODY@", plan.Custody).Replace(golden)
 	if !bytes.Equal(raw, []byte(golden)) {
 		t.Fatal("canonical plan text changed")
 	}
 	got, err := decodeUpdatePlan([]byte(golden), journal)
-	if err != nil || got != plan {
+	if err != nil || got.journalRevision != prep.StopEpoch {
 		t.Fatal("canonical plan failed to decode")
+	}
+	got.journalRevision = 0
+	if got != plan {
+		t.Fatal("decoded plan changed its wire fields")
 	}
 }
 
@@ -128,7 +140,7 @@ func TestUpdatePlanStrictWire(t *testing.T) {
 	}{
 		{"unknown", `"version":1`, `"future":1,"version":1`},
 		{"duplicate", `"version":1`, `"version":1,"version":1`},
-		{"wrong_order", `"account":"account","prior_descriptor":"descriptor"`, `"prior_descriptor":"descriptor","account":"account"`},
+		{"wrong_order", `"account":"account","prior_descriptor":"` + plan.PriorDescriptor + `"`, `"prior_descriptor":"` + plan.PriorDescriptor + `","account":"account"`},
 		{"second_document", `"target_staged":false}`, `"target_staged":false}{}`},
 		{"non_canonical_space", `"version":1`, `"version": 1`},
 		{"unknown_nested", `"none":true`, `"unknown":false,"none":true`},
@@ -178,6 +190,7 @@ func TestUpdatePlanBounds(t *testing.T) {
 		{"channel_action", func(p *updatePlan) { p.ChannelAction = "" }},
 		{"account", func(p *updatePlan) { p.Account = "" }},
 		{"prior_descriptor", func(p *updatePlan) { p.PriorDescriptor = "" }},
+		{"prior_descriptor_label", func(p *updatePlan) { p.PriorDescriptor = "descriptor" }},
 		{"reservation", func(p *updatePlan) { p.SpaceReservation = "" }},
 		{"no_reservation_bytes", func(p *updatePlan) { p.ReservedBytes = 0 }},
 		{"oversize_reservation", func(p *updatePlan) { p.ReservedBytes = math.MaxInt64 + 1 }},
@@ -221,10 +234,12 @@ func TestUpdatePlanPreparationAgreement(t *testing.T) {
 		}},
 		{"target_channel", func(v *updatePreparationInput) { v.Target.Channel = "different" }},
 		{"target_generation", func(v *updatePreparationInput) { v.Generation = "different-generation" }},
-		{"target_entry", func(v *updatePreparationInput) { v.Entry = "different-entry" }},
 		{"owner_layout", func(v *updatePreparationInput) { v.Owner.LayoutVersion++ }},
 		{"owner_principal_layout", func(v *updatePreparationInput) { v.Owner.PrincipalLayoutVersion = 0 }},
-		{"revision_headroom", func(v *updatePreparationInput) { v.StopEpoch++ }},
+		{"revision_headroom", func(v *updatePreparationInput) {
+			v.plan.RevisionLimit--
+			bindUpdatePlanFixture(t, &v.updatePreparation, v.plan, v.journal)
+		}},
 		{"service_enablement_commitment", func(v *updatePreparationInput) { v.plan.ServiceEnabled = false }},
 		{"pre_staged_commitment", func(v *updatePreparationInput) { v.plan.TargetStaged = true }},
 		{"second_anchor_commitment", func(v *updatePreparationInput) { v.plan.TargetAnchor.Installed = strings.Repeat("c", 64) }},
@@ -236,6 +251,18 @@ func TestUpdatePlanPreparationAgreement(t *testing.T) {
 				t.Fatal("admitted mismatched preparation and plan")
 			}
 		})
+	}
+}
+
+func TestUpdatePlanAbsentPriorDescriptor(t *testing.T) {
+	s := newUpdatePlanTestStore(t)
+	input := updateStorePreparationFixture(t, s)
+	input.plan.PriorDescriptor = updatePlanNoPriorDescriptor
+	bindUpdatePlanFixture(t, &input.updatePreparation, input.plan, input.journal)
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), input))
+	_, plan, err := s.readUpdatePreparationSet(t.Context(), s.cell.path("journal", "updates", input.OperationID))
+	if err != nil || plan.PriorDescriptor != updatePlanNoPriorDescriptor {
+		t.Fatal("explicit descriptor absence did not survive publication")
 	}
 }
 
@@ -253,7 +280,7 @@ func TestUpdatePlanModelConversion(t *testing.T) {
 				input.plan.Migration = updatePlanMigration{Digest: strings.Repeat("e", 64)}
 				input.plan.SourceBinding = &update.Binding{
 					Intent: "previous-intent", Installation: s.scope.InstallationID, Operation: "previous-operation",
-					Generation: 2, HealthLink: "previous-health", HealthRevision: 16, HealthProof: "previous-proof",
+					Generation: 2, HealthLink: "previous-health", HealthRevision: 16, HealthProof: update.Digest([]byte("previous-proof")),
 					CandidateData: input.Initial.Data,
 				}
 				input.plan.ServiceEnabled, input.plan.TargetStaged = false, true
@@ -287,12 +314,12 @@ func TestUpdatePlanModelConversion(t *testing.T) {
 			}
 			intent := updateTxnIntent{
 				version: 1, id: "intent", key: updateTxnKey{s.scope.InstallationID, input.OperationID, input.Initial.Counter},
-				priorHighWater: input.Initial.Counter - 1, highWaterScope: scope, priorDescriptor: "descriptor", account: "account",
+				priorHighWater: input.Initial.Counter - 1, highWaterScope: scope, priorDescriptor: input.plan.PriorDescriptor, account: "account",
 				platform: "linux", principal: "1", source: input.plan.Source, target: input.Target, layout: 1, pg: 16,
 				schemaFrom: update.Schemas{Core: 70, Sync: 30}, schemaTo: input.plan.SchemaTo,
 				channel: "linux_package", channelAction: "managed", service: service, stopEpoch: 7,
 				sourceLineage: input.Initial.Lineage, sourceData: input.Initial.Data, stagedData: input.Data,
-				spaceReservation: "reserve", custody: "custody", reservedBytes: 4096,
+				spaceReservation: "reserve", custody: updatePlanFixtureCustody(input.updatePreparation), reservedBytes: 4096,
 				migration: updateTxnMigration{!bound, input.plan.Migration.Digest}, sourceBinding: previousBinding,
 				handoff: updateTxnHandoffPlan{
 					old: updateTxnProjection{7, updateTxnRows{
@@ -329,23 +356,25 @@ func TestUpdatePlanRecordBudgetLimits(t *testing.T) {
 	plan.OperationDigest = updatePlanOperationDigest(s.scope, input.OperationID)
 	longID := strings.Repeat("x", 128)
 	plan.IntentID, plan.ChannelAction, plan.Account = longID, longID, longID
-	plan.PriorDescriptor, plan.SpaceReservation, plan.Custody = longID, longID, longID
+	plan.SpaceReservation = longID
 	plan.Source.Channel, input.Target.Channel = strings.Repeat("<", 64), strings.Repeat("<", 64)
 	plan.Source.Tag, input.Target.Tag = strings.Repeat("<", 128), strings.Repeat("<", 128)
 	plan.Source.Sequence, input.Target.Sequence = math.MaxUint64-1, math.MaxUint64
 	plan.SourceGeneration = "stable-18446744073709551614-bbbbbbbbbbbbbbbb"
 	input.Generation = "stable-18446744073709551615-aaaaaaaaaaaaaaaa"
+	input.Entry = plan.TargetMember.EntryIdentity(input.Generation, plan.TargetAnchor.Document)
 	plan.SchemaFrom, plan.SchemaTo = update.Schemas{Core: math.MaxInt, Sync: math.MaxInt}, update.Schemas{Core: math.MaxInt, Sync: math.MaxInt}
 	plan.SourcePostgreSQL, plan.TargetPostgreSQL = "16.18446744073709551615", "16.18446744073709551615"
 	plan.Migration = updatePlanMigration{Digest: strings.Repeat("e", 64)}
 	plan.ServiceEnabled, plan.ReservedBytes = false, math.MaxInt64
 	plan.RevisionLimit, input.StopEpoch = math.MaxUint64, math.MaxUint64-3
 	plan.SourceBinding = &update.Binding{
-		Intent: longID, Operation: longID, HealthLink: longID, HealthProof: strings.Repeat("y", 128),
+		Intent: longID, Operation: longID, HealthLink: strings.Repeat("y", 128), HealthProof: update.Digest([]byte("max-proof")),
 		Installation: input.Initial.Scope.InstallationID, CandidateData: longID,
-		Generation: math.MaxInt - 1, HealthRevision: math.MaxUint64,
+		Generation: math.MaxInt - 1, HealthRevision: 16,
 	}
 	input.Initial.Data = longID
+	plan.Custody = updatePlanFixtureCustody(input.updatePreparation)
 	input.journal = makeUpdatePlanJournal(plan, input.updatePreparation, updatePlanJournalMaxBytes)
 	bindUpdatePlanFixture(t, &input.updatePreparation, *plan, input.journal)
 	budgetSizes, err := s.updatePreparationRecordBytes(input.updatePreparation, *plan, input.journal)
@@ -361,6 +390,7 @@ func TestUpdatePlanRecordBudgetLimits(t *testing.T) {
 	}
 	input.OperationID, input.Fence.OperationID = s.operation, s.operation
 	plan.OperationDigest = updatePlanOperationDigest(s.scope, input.OperationID)
+	plan.Custody = updatePlanFixtureCustody(input.updatePreparation)
 	bindUpdatePlanFixture(t, &input.updatePreparation, *plan, input.journal)
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), input))
 	dir := s.cell.path("journal", "updates", input.OperationID)
@@ -392,8 +422,20 @@ func TestUpdatePlanPriorBinding(t *testing.T) {
 	input := updateStorePreparationFixture(t, s)
 	prior := update.Binding{
 		Intent: "older-intent", Installation: s.scope.InstallationID, Operation: "older-update", Generation: 2,
-		HealthLink: "health-link", HealthRevision: 16, HealthProof: "proof", CandidateData: input.Initial.Data,
+		HealthLink: "health-link", HealthRevision: 16, HealthProof: update.Digest([]byte("proof")), CandidateData: input.Initial.Data,
 	}
+	t.Run("plan_health", func(t *testing.T) {
+		plan := input.plan
+		b := prior
+		b.HealthLink = b.Intent
+		plan.SourceBinding = &b
+		journal := makeUpdatePlanJournal(&plan, input.updatePreparation, 0)
+		raw, err := json.Marshal(plan)
+		updateHoldCheck(t, err)
+		if _, err := decodeUpdatePlan(raw, journal); err == nil {
+			t.Fatal("plan reader admitted identical intent and health links")
+		}
+	})
 	for _, row := range []struct {
 		name   string
 		change func(*update.Binding)
