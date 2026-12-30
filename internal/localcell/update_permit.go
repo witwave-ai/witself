@@ -142,7 +142,7 @@ func updatePermitNames(dir string, limit int) ([]string, error) {
 	return names, nil
 }
 
-var updatePermitFiles = [3]string{"intent.json", "binding.json", "permission.json"}
+var updatePermitFiles = [3]string{"intent.json", "bound.json", "permission.json"}
 
 func observeUpdatePermit(ctx context.Context, dir string, scope updatePermitScope, attempt string, allowMissing bool) updatePermitObservation {
 	if !validUpdatePermitAttempt(attempt) || ctx.Err() != nil {

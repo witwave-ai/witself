@@ -318,7 +318,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_launchd.go:(*launchdAgentAdapter).ownedPlist":        "openPlainReader",
 
 	"update_barrier.go:(*Cell).readUpdateBarrierBoot":               "openRegularBy",
-	"update_barrier.go:(updateColdObservation).proveUpdateBarrier":  "readUpdateBarrierBoot",
+	"update_barrier.go:(updateColdObservation).proveUpdateBarrier":  "checkUpdateColdHolds readUpdateBarrierBoot",
 	"update_log.go:(updateStore).acknowledgeUpdateMaintenance":      "checkUpdateColdHolds checkUpdateColdHolds checkUpdateMaintenancePreparation observeUpdateProgress observeUpdateStopped readUpdateLog readUpdateStoreBytes settleUpdateLog settleUpdateStoreRecord",
 	"update_log.go:(updateStore).checkUpdateMaintenancePreparation": "checkUpdateStore readUpdateStoreBytes",
 	"update_log.go:(updateStore).publishUpdateMaintenance":          "checkUpdateMaintenancePreparation readUpdateStoreBytes settleUpdateLog settleUpdateStoreRecord writeUpdateStoreRecord",
@@ -531,8 +531,10 @@ var leaseWaitValueUses = map[string]int{
 	"update_store.go:readUpdateStoreFile":             1,
 	"update_cold_linux.go:readUpdateColdRecord":       1,
 	"update_barrier.go:(*Cell).readUpdateBarrierBoot": 1,
-	"service_foreground.go:(*heldServiceLease).admit": 1,
-	"service_boot.go:(*Cell).checkOldPostmaster":      1,
+	// The census asks for the holds between its passes.
+	"update_barrier.go:(updateColdObservation).proveUpdateBarrier": 1,
+	"service_foreground.go:(*heldServiceLease).admit":              1,
+	"service_boot.go:(*Cell).checkOldPostmaster":                   1,
 	// LC-LEASE-2E3-F1 (m2): principalStartOperations, the account field's key and the method value c.verifyStartAccount.
 	"service_supervisor.go:newSupervisor": 2, "service_supervisor.go:(*Cell).Run": 1, "lifecycle.go:(*Cell).principalStartOperations": 2,
 	"files.go:readManifest": 1, "service_control.go:(*Cell).readServiceControlSecret": 1,

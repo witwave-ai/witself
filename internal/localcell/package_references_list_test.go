@@ -750,7 +750,7 @@ types.go
 update_barrier.go
 	import bytes context encoding/json github.com/witwave-ai/witself/internal/localcell/update io strings
 	(*Cell).readUpdateBarrierBoot openRegularBy
-	(updateColdObservation).proveUpdateBarrier (*Cell).readUpdateBarrierBoot
+	(updateColdObservation).proveUpdateBarrier (*Cell).readUpdateBarrierBoot (updateColdSource).checkUpdateColdHolds x2
 update_capacity.go
 	import context golang.org/x/sys/unix io/fs maps math math/bits os path
 	openUpdateCapacityEntry golang.org/x/sys/unix.Openat2 os.NewFile
