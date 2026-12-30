@@ -89,6 +89,7 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).publishDrillProcessRecord drillProduceArm drillProduceLaunch drillProduceStop
 (*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource (*Cell).publishDrillConfig (*Cell).stageDrillConfig (*drillPortGuard).release
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal drillLaunchArgs
+(*Cell).HoldUpdate (*Cell).HoldUpdateForStart (*Cell).holdUpdate
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -732,6 +733,11 @@ update_fence.go
 	(*Cell).readMaintenanceFence readMaintenanceFenceJSON
 	(*Cell).readMaintenanceFenceWith privateDir
 	readMaintenanceFenceJSON openRegular
+update_hold_linux.go
+	import context errors os sync syscall
+	(*Cell).HoldUpdate (*Cell).holdUpdate
+	(*Cell).HoldUpdateForStart (*Cell).holdUpdate
+	(*Cell).holdUpdate acquireLock
 update_record.go
 	import bytes context encoding/hex encoding/json errors io os strings time
 	(*Cell).appendUpdateJournalEntry (*os.File).Write openPrivateFile syncDirectory

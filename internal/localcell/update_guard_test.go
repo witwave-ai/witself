@@ -153,7 +153,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			case *ast.FuncLit:
 				registerLocals(node)
 			case *ast.TypeSpec:
-				if strings.HasPrefix(node.Name.Name, "Update") {
+				reviewedPairHold := name == "update_hold_linux.go" && node.Name.Name == "UpdateHold" && !locals[node]
+				if strings.HasPrefix(node.Name.Name, "Update") && !reviewedPairHold {
 					violations = append(violations, name+": public update type was reintroduced")
 				}
 			}
@@ -336,6 +337,35 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 						t.Fatalf("flagged = %v, want %v: %v", got, tc.flagged, violations)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
+	for _, row := range []struct {
+		name, path, declaration string
+		wantViolation           bool
+	}{
+		{"reviewed_hold", "update_hold_linux.go", "type UpdateHold struct{}", false},
+		{"wrong_file", "shipped.go", "type UpdateHold struct{}", true},
+		{"other_type", "update_hold_linux.go", "type UpdateBridge struct{}", true},
+		{"local_type", "update_hold_linux.go", "func f() { type UpdateHold struct{} }", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				sources := map[string]string{
+					"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n",
+					row.path:          strings.ReplaceAll("package localcell\n"+row.declaration+"\n", "\n", ending),
+				}
+				violations := updateFoundationViolations(sources)
+				if row.wantViolation {
+					if len(violations) != 1 || violations[0] != row.path+": public update type was reintroduced" {
+						t.Fatalf("want one public update type violation, got %v", violations)
+					}
+				} else if len(violations) != 0 {
+					t.Fatalf("reviewed UpdateHold type was refused: %v", violations)
+				}
 			}
 		})
 	}

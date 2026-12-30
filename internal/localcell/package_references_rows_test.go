@@ -2,6 +2,10 @@ package localcell
 
 import (
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -283,6 +287,101 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 			t.Fatal("postmaster references differ from the package inventory")
 		}
 		t.Errorf("package references contract key %s%s", key, details[key])
+	}
+}
+
+// Catch calls, method values, and direct construction of either hold outside
+// the slice's definitions. The private pair acquisition has two callers, both
+// pinned by TestPackageReferencesSourceContract.
+func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
+	const pair = "internal/localcell/update_hold_linux.go"
+	const record = "internal/localcell/trust/installation_hold_linux.go"
+	repo := os.DirFS(filepath.Join("..", ".."))
+	fset := token.NewFileSet()
+	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != "." && (strings.HasPrefix(entry.Name(), ".") || slices.Contains([]string{"node_modules", "secrets", "testdata", "vendor"}, entry.Name())) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		source, err := fs.ReadFile(repo, path)
+		if err != nil {
+			return err
+		}
+		file, err := parser.ParseFile(fset, path, source, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		for _, declaration := range file.Decls {
+			referencesDeclarations(declaration, func(owner string, node ast.Node) {
+				if function, ok := node.(*ast.FuncDecl); ok && (path == pair || path == record) {
+					if function.Body == nil {
+						return
+					}
+					node = function.Body
+				}
+				ast.Inspect(node, func(node ast.Node) bool {
+					id, ok := node.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					var referenced bool
+					switch id.Name {
+					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation":
+						referenced = true
+					case "holdUpdate":
+						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
+					case "UpdateHold":
+						referenced = path != pair
+					case "InstallationHold":
+						referenced = path != record
+					}
+					if referenced {
+						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
+					}
+					return true
+				})
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateHoldReleaseSourceOrder(t *testing.T) {
+	const pair = "update_hold_linux.go"
+	sources := admissionReadSources(t)
+	wantClose := admissionStatements(`
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	err := h.lock.Close()
+	h.lock = nil
+	return err
+`)
+	wantRelease := admissionStatements(`
+	for i := len(lock.files) - 1; i >= 0; i-- {
+		result = errors.Join(result, unlockFile(lock.files[i]), lock.files[i].Close())
+	}
+`)[0]
+	for _, ending := range []string{"\n", "\r\n"} {
+		ended := referencesEnding(map[string]string{pair: sources[pair], "lock.go": sources["lock.go"]}, ending)
+		closeHold := serviceAdmissionFunction(t, pair, ended[pair], "Close")
+		if !slices.EqualFunc(closeHold.Body.List, wantClose, func(statement ast.Stmt, want string) bool { return admissionNodeText(statement) == want }) {
+			t.Fatal("UpdateHold.Close must delegate release to operationLock.Close before clearing the hold")
+		}
+		closePair := serviceAdmissionFunction(t, "lock.go", ended["lock.go"], "Close")
+		if !slices.ContainsFunc(closePair.Body.List, func(statement ast.Stmt) bool { return admissionNodeText(statement) == wantRelease }) {
+			t.Fatal("operationLock.Close must unlock and close files in reverse acquisition order")
+		}
 	}
 }
 

@@ -161,6 +161,7 @@ func leaseWaitOwnContext(function *ast.FuncDecl, argument ast.Expr) bool {
 var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutLease", "openPrivateReader", "openPrivateWriter", "openPostgresReader", "openPlainReader", "openLockFile",
 	"(*Cell).openCheckpointSource", "(*Cell).repairOwnedJournal", "(*Cell).syncCheckpointJournalPrefix", "openCheckpointJournalFile", "openRegularBy", "readRegular", "openRegular", "openRegularWriter", "openServiceRecord", "checkpointComplete",
 	"readMaintenanceFenceJSON", "(*Cell).readMaintenanceFence", "acquireLock", "(*Cell).readJournal", "(*Cell).journal", "(*Cell).journalCause",
+	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
 	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment",
 	"(*Cell).prepareComponentPorts", "(*Cell).prepareComponentPortsFor", "(*Cell).credentialPassword", "(*Cell).validatePrincipalPasswords", "(*Cell).makePrincipalPasswords",
@@ -242,6 +243,9 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_adapter_admission.go:serviceAdapterRepairAdmission":  "serviceAdapterAdmissionForStep",
 	"service_adapter_admission.go:serviceAdapterAdmissionForStep": "own serviceAdapterExistingLocks serviceDescriptorForOwner",
 	"service_adapter_admission.go:serviceAdapterExistingLocks":    "acquireLock",
+	"update_hold_linux.go:(*Cell).HoldUpdate":                     "holdUpdate",
+	"update_hold_linux.go:(*Cell).HoldUpdateForStart":             "holdUpdate",
+	"update_hold_linux.go:(*Cell).holdUpdate":                     "acquireLock",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Inspect":    "ownedUnit",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Apply":      "cleanupPartial maintenanceFenceAllows ownedUnit serviceAdapterAdmission",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Remove":     "exitServiceHostForRemoval maintenanceFenceAllows ownedUnit serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
@@ -591,6 +595,8 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						own = leaseWaitBoundContext(info, holder, call, "admissionCtx, admissionCancel := context.WithTimeout(ctx, serviceHostExitPhaseBudget(ctx, budgets.admission))")
 					case "service_control_exit.go:(*supervisor).finishHostExit/readJournal":
 						own = leaseWaitBoundContext(info, holder, call, "drainCtx, cancel := s.hooks.shutdownContext(ctx, serviceHostExitPhaseBudget(ctx, ServiceShutdownTimeout))")
+					case "update_hold_linux.go:(*Cell).HoldUpdateForStart/holdUpdate":
+						own = leaseWaitUpdateRetryContext(info, self, holder, call)
 					case "service_supervisor.go:(*Cell).Run/acquireServiceLeaseWithBoot", "lifecycle.go:(*Cell).Start/account":
 						// Run's exact closure and its dispatch with Run's own ctx are also pinned in maintenanceHostSupervisorPins;
 						// Start's account step passes the step's own context, its innermost literal's.
@@ -646,6 +652,26 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 		}
 	}
 	return calls, resolved, failed
+}
+
+// The startup hold uses the retry's own callback parameter. The retry receives
+// the startup context directly, and the callback passes it through unchanged.
+func leaseWaitUpdateRetryContext(info *types.Info, self *types.Package, holder *ast.FuncDecl, acquire *ast.CallExpr) bool {
+	valid := false
+	ast.Inspect(holder.Body, func(node ast.Node) bool {
+		retry, ok := node.(*ast.CallExpr)
+		if !ok || len(retry.Args) != 2 || !leaseWaitOwnTyped(info, holder, retry.Args) {
+			return true
+		}
+		helper, _ := referencesNamed(info, retry.Fun).(*types.Func)
+		callback, _ := retry.Args[1].(*ast.FuncLit)
+		if helper != nil && helper.Pkg() == self && helper.Name() == "retryServiceContention" &&
+			callback != nil && callback.Pos() < acquire.Pos() && acquire.End() < callback.End() {
+			valid = leaseWaitOwnTyped(info, &ast.FuncDecl{Type: callback.Type}, acquire.Args) && !leaseWaitExposed(info, callback, acquire.Args)
+		}
+		return true
+	})
+	return valid
 }
 
 // The exit reads use one reviewed top-level timeout binding. Its context object
@@ -1308,6 +1334,9 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"health_timeout_detached", "service_health.go", "ctx, cancel := c.deadline(parent)", "ctx, cancel := c.deadline(context.Background())", "lease_wait_live:service_health.go:(*Cell).ServiceHealth"},
 		{"boot_closure_detached", "service_supervisor.go", "c.acquireServiceLeaseWithBoot(ctx, d, s.hooks.boot)", "c.acquireServiceLeaseWithBoot(context.Background(), d, s.hooks.boot)", "lease_wait_live:service_supervisor.go:(*Cell).Run"},
 		{"admission_lock", "service_adapter_admission.go", "lock, err = cell.own(ctx, false)", "lock, err = cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},
+		{"update_hold_detached", "update_hold_linux.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(context.Background(), c.cfg.Root, false)", "lease_wait_live:update_hold_linux.go:(*Cell).holdUpdate"},
+		{"update_retry_detached", "update_hold_linux.go", "retryServiceContention(ctx,", "retryServiceContention(context.Background(),", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
+		{"update_retry_callback_detached", "update_hold_linux.go", "hold, err = c.holdUpdate(ctx)", "hold, err = c.holdUpdate(context.Background())", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"endpoint_cleanup_attached", "service_control.go", "c.removeServiceControlEndpoint(context.WithoutCancel(ctx))", "c.removeServiceControlEndpoint(ctx)", "lease_wait_live:service_control.go:(*Cell).serveServiceControlForPlatform"},
 		{"wait_any_error", "files_other.go", "!errors.Is(err, syscall.EWOULDBLOCK)", "false", "lease_wait_body"},
 		{"wait_no_lstat", "files_other.go", "info, statErr := lstat(path); statErr != nil || !info.Mode().IsRegular() || ", "", "lease_wait_body"},
