@@ -1,6 +1,7 @@
 package localcell_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net"
@@ -41,7 +42,9 @@ func TestLostPortLifecycle(t *testing.T) {
 			assertPortRecoveryCauses(t, root, component, true)
 			assertFixtureBindLog(t, root, component, 1)
 		})
-		t.Run(component+"/ForeignReadyAnswer", func(t *testing.T) { testForeignReadyAnswer(t, binaries, component) })
+		t.Run(component+"/ForeignReadyAnswer", func(t *testing.T) {
+			testForeignReadyAnswer(t, binaries, buildForeignReadyPeer(t, binaries), component)
+		})
 		t.Run(component+"/ConflictExhausted", func(t *testing.T) {
 			cell, root := installedLostPortCell(t, binaries)
 			writeLostPortMarker(t, root, "fixture-steal-port-"+component, "always")
@@ -105,6 +108,66 @@ func TestLostPortLifecycle(t *testing.T) {
 	})
 	t.Run("ReadinessBudget", func(t *testing.T) { testLostPortReadinessBudget(t, binaries) })
 }
+
+// Only the peer's synthetic health listener can move behind the relay. The
+// component still publishes readiness through its advertised manifest port.
+func buildForeignReadyPeer(t *testing.T, binaries localcell.Binaries) localcell.Binaries {
+	t.Helper()
+	buildDir := t.TempDir()
+	fixture := filepath.Join(buildDir, lifecycleExecutableName("fixture"))
+	data, err := foreignReadyPeerImage.image(func() ([]byte, error) {
+		source, err := filepath.Abs("testdata/lifecyclefixture/main.go")
+		if err != nil {
+			return nil, err
+		}
+		input, err := os.ReadFile(source)
+		if err != nil {
+			return nil, err
+		}
+		const health = `os.Getenv("WITSELF_HEALTH_ADDR")`
+		if bytes.Count(input, []byte(health)) != 1 {
+			return nil, errors.New("synthetic fixture health listener changed")
+		}
+		input = bytes.Replace(input, []byte(health), []byte("fixtureHealthAddress(component)"), 1)
+		input = append(input, []byte(`
+func fixtureHealthAddress(component string) string {
+	address := os.Getenv("WITSELF_HEALTH_ADDR")
+	data, _ := os.ReadFile("fixture-health-relay-" + component)
+	if front, backend, found := strings.Cut(string(data), "="); found && front == address {
+		return backend
+	}
+	return address
+}
+`)...)
+		alternate := filepath.Join(buildDir, "main.go")
+		if err := os.WriteFile(alternate, input, 0o600); err != nil {
+			return nil, err
+		}
+		overlay, err := json.Marshal(struct{ Replace map[string]string }{map[string]string{source: alternate}})
+		if err != nil {
+			return nil, err
+		}
+		overlayPath := filepath.Join(buildDir, "overlay.json")
+		if err := os.WriteFile(overlayPath, overlay, 0o600); err != nil {
+			return nil, err
+		}
+		if err := offlineBuildCommand(t.Context(), "build", "-overlay", overlayPath, "-o", fixture, "./testdata/lifecyclefixture").Run(); err != nil {
+			return nil, err
+		}
+		return os.ReadFile(fixture)
+	})
+	if err != nil || os.WriteFile(fixture, data, 0o755) != nil {
+		t.Fatal("cannot build the synthetic fixture behind the readiness relay")
+	}
+	binaries.Server = filepath.Join(buildDir, lifecycleExecutableName("witself-server"))
+	binaries.Worker = filepath.Join(buildDir, lifecycleExecutableName("witself-worker"))
+	if os.Link(fixture, binaries.Server) != nil || os.Link(fixture, binaries.Worker) != nil {
+		t.Fatal("cannot prepare synthetic components behind the readiness relay")
+	}
+	return binaries
+}
+
+var foreignReadyPeerImage lifecycleFixtureMemoizer
 
 // Start's entry snapshot is not a lifetime guarantee. Kill an owned child only
 // after that snapshot to require attributable recovery and replacement rollback
