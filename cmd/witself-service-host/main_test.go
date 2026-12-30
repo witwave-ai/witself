@@ -325,11 +325,21 @@ func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string)
 	if runtime.GOOS == "windows" {
 		return inertRefusalFixture(t), ""
 	}
-	root := filepath.Join(t.TempDir(), "local cell")
+	// The staged host binds a Unix socket below the installation root.
+	parent, err := os.MkdirTemp("/tmp", "lcsh-")
+	if err != nil {
+		t.Fatal("could not create a short cell fixture parent")
+	}
+	t.Cleanup(func() {
+		if os.RemoveAll(parent) != nil {
+			t.Error("could not remove the short cell fixture parent")
+		}
+	})
+	root := filepath.Join(parent, "local cell")
 	if os.Mkdir(root, 0700) != nil {
 		t.Fatal("could not create private cell fixture")
 	}
-	root, err := localcell.CanonicalRoot(root)
+	root, err = localcell.CanonicalRoot(root)
 	if err != nil {
 		t.Fatal("could not canonicalize the cell fixture")
 	}

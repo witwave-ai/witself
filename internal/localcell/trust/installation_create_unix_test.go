@@ -138,6 +138,37 @@ func TestCreateInstallationLayout(t *testing.T) {
 	}
 }
 
+func TestCreateInstallationSetGroupIDParent(t *testing.T) {
+	for _, row := range []string{"new", "new_masked", "existing"} {
+		t.Run(row, func(t *testing.T) {
+			parent := installationParent(t)
+			requireInstallationPublishFixture(t, os.Chmod(parent, os.ModeSetgid|0o755))
+			root := filepath.Join(parent, "cell")
+			if row == "existing" {
+				requireInstallationPublishFixture(t, os.Mkdir(root, 0o700))
+				requireInstallationPublishFixture(t, os.Chmod(root, os.ModeSetgid|0o700))
+				before := installationSnapshot(t, parent)
+				if err := CreateInstallation(t.Context(), root, testInstallationID); err != ReasonInstallationInvalid {
+					t.Fatalf("existing set-group-ID root: got %v, want installation_invalid", err)
+				}
+				requireUnchangedInstallation(t, parent, before)
+				return
+			}
+			mask := 0o077
+			if row == "new_masked" {
+				mask = 0o777
+			}
+			withInstallationMask(mask, func() {
+				requireInstallationPublishFixture(t, CreateInstallation(t.Context(), root, testInstallationID))
+			})
+			checkInstallationLayout(t, root)
+			if info, err := os.Stat(parent); err != nil || info.Mode() != os.ModeDir|os.ModeSetgid|0o755 {
+				t.Fatal("creation changed the parent or the fixture did not retain set-group-ID")
+			}
+		})
+	}
+}
+
 func checkInstallationLayout(t *testing.T, root string) {
 	t.Helper()
 	records, err := InitialInstallationRecords()

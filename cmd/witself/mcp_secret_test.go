@@ -282,12 +282,12 @@ func TestMCPSecretSearchShowAndCreateStayRedacted(t *testing.T) {
 			map[string]any{"name": "totp", "kind": "totp", "otpauth_uri": otpauthURI},
 		},
 	})
-	if backend.lastCreate.IdempotencyKey != "create-mcp-secret-1" || backend.createdValues["api_key"] != explicitValue {
-		t.Fatalf("captured create = %#v / values %#v", backend.lastCreate, backend.createdValues)
-	}
 	generatedPassword := backend.createdValues["password"]
+	if backend.lastCreate.IdempotencyKey != "create-mcp-secret-1" || backend.createdValues["api_key"] != explicitValue {
+		t.Fatalf("secret create did not preserve the retry key and explicit API key, generated password length %d (requested length 24, symbols=false)", len(generatedPassword))
+	}
 	if len(generatedPassword) != 24 {
-		t.Fatalf("generated password length = %d, want 24", len(generatedPassword))
+		t.Fatalf("secret create generated password length = %d, want 24 with symbols=false", len(generatedPassword))
 	}
 	payload, err := sealed.ParseTOTPPayload([]byte(backend.createdValues["totp"]))
 	if err != nil || payload.Metadata().Issuer != "Witself" || payload.Metadata().Account != "scott@example.com" {
@@ -375,7 +375,7 @@ func TestMCPSecretValueToolsAreExactLocalAndTOTPSafe(t *testing.T) {
 	var generated mcpPasswordGenerateOutput
 	decodeMCPSecretStructured(t, password, &generated)
 	if len(generated.Password) != 20 || generated.Length != 20 {
-		t.Fatalf("generated password = %#v", generated)
+		t.Fatalf("password length = %d, reported length = %d, want both 20 with symbols=false and exclude_ambiguous=true", len(generated.Password), generated.Length)
 	}
 
 	codeResult := callSecretMCPTool(t, session, "witself.totp.code", map[string]any{
@@ -463,10 +463,10 @@ func callSecretMCPTool(t *testing.T, session *mcp.ClientSession, name string, ar
 	t.Helper()
 	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: arguments})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s call error type %T", name, err)
 	}
 	if result.IsError {
-		t.Fatalf("%s returned tool error: %s", name, marshalMCPSecretResult(t, result))
+		t.Fatalf("%s returned a tool error", name)
 	}
 	return result
 }
@@ -475,7 +475,7 @@ func marshalMCPSecretResult(t *testing.T, result *mcp.CallToolResult) string {
 	t.Helper()
 	raw, err := json.Marshal(result)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("marshal MCP result error type %T", err)
 	}
 	return string(raw)
 }
@@ -484,19 +484,19 @@ func decodeMCPSecretStructured(t *testing.T, result *mcp.CallToolResult, target 
 	t.Helper()
 	raw, err := json.Marshal(result.StructuredContent)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("marshal MCP structured result error type %T", err)
 	}
 	if err := json.Unmarshal(raw, target); err != nil {
-		t.Fatalf("decode structured result %s: %v", raw, err)
+		t.Fatalf("decode MCP structured result into %T: error type %T, JSON length %d", target, err, len(raw))
 	}
 }
 
 func assertMCPResultExcludes(t *testing.T, result *mcp.CallToolResult, forbidden ...string) {
 	t.Helper()
 	raw := marshalMCPSecretResult(t, result)
-	for _, value := range forbidden {
+	for index, value := range forbidden {
 		if value != "" && strings.Contains(raw, value) {
-			t.Errorf("MCP result leaked %q: %s", value, raw)
+			t.Errorf("MCP result included forbidden value at index %d (length %d)", index, len(value))
 		}
 	}
 }

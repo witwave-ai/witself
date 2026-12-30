@@ -541,7 +541,7 @@ func TestPrepareRefuses(t *testing.T) {
 }
 
 func TestPrepareSocket(t *testing.T) {
-	base := t.TempDir()
+	base := shortMappingTempDir(t)
 	if len(base) >= 85 {
 		t.Fatal("temporary directory too long for socket boundary")
 	}
