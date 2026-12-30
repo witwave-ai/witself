@@ -25,6 +25,7 @@ import (
 	"github.com/witwave-ai/witself/internal/id"
 	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"golang.org/x/sys/unix"
 )
@@ -1185,6 +1186,12 @@ func managedPreflight(t *testing.T) string {
 		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN "+t.Name()+": no PostgreSQL binaries")
 		t.Skip("no PostgreSQL binaries")
 	}
+	managedPreflightFor(t, pg, false)
+	return pg
+}
+
+func managedPreflightFor(t *testing.T, pg string, requireManager bool) {
+	t.Helper()
 	if !filepath.IsAbs(pg) {
 		t.Fatal("absolute PostgreSQL directory required")
 	}
@@ -1210,7 +1217,7 @@ func managedPreflight(t *testing.T) string {
 	d := localcell.ServiceDescriptor{Version: 1, InstallationID: prospective, UID: strconv.Itoa(os.Getuid()), Root: temp, Scope: "user", Adapter: "systemd-user", Runtime: "local", DesiredState: "running", ResourceProfile: "unconfigured", Revision: 1,
 		Payload: localcell.ServicePayload{Generation: generation, Host: filepath.Join(temp, "payload", generation, "service_host/service_host/witself-service-host"), Args: []string{}}}
 	plan, err := localcell.NewServiceAdapter().Plan(ctx, d)
-	if errors.Is(err, localcell.ErrServiceManagerUnavailable) && ctx.Err() == nil {
+	if !requireManager && errors.Is(err, localcell.ErrServiceManagerUnavailable) && ctx.Err() == nil {
 		_, _ = fmt.Fprintln(os.Stderr, "NOT RUN "+t.Name()+": no user manager")
 		t.Skip("no user manager")
 	}
@@ -1220,7 +1227,6 @@ func managedPreflight(t *testing.T) string {
 		}
 		t.Fatal("user manager preflight failed")
 	}
-	return pg
 }
 
 // managedInstallation installs one cell below a private root and saves its
@@ -1488,45 +1494,87 @@ func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentS
 	removeMust(t, err)
 	_, s.activation, err = trust.Activate(t.Context(), s.root, g.Name, req.Clock)
 	removeMust(t, err)
-	s.local(0, "repair")
-	entry := filepath.Join(s.root, repairEntryName)
-	repairEntryGone(t, s.root, repairEntryName)
-	removeMust(t, os.Symlink(before, entry))
-	active := nativeHandoverBinding(t, s.root)
-	pair := serviceActiveRecord(t, s.root)
-	if active.Generation != pair.Generation || active.ActivationRevision != pair.ActivationRevision {
-		t.Fatal("fixture binding did not name the activated pair")
-	}
+	requireNativeHandoverProjection(t, s.root, before, old)
 	cfg, err := configuration(s.root, g)
 	removeMust(t, err)
 	s.cell, err = localcell.New(cfg)
 	removeMust(t, err)
-	s.manager(t.Context(), "start")
-	s.waitHealthy(t.Context(), "authenticated health of the activated unit", 2*time.Minute)
-	pid, _, _ := s.registered(true)
-	requireNativeHandoverProjection(t, s.root, before, active)
-	s.recordChildren(t.Context())
-	s.requireActivatedChildren(cfg.Binaries)
-	s.stopMainCleanly(t.Context(), pid)
-	s.childrenLive(false)
-	cmd := s.foreground()
-	requireNativeHandoverProjection(t, s.root, before, active)
-	s.requireActivatedChildren(cfg.Binaries)
-	s.reap(cmd, false)
-	serviceWriteBinding(t, s.root, old)
-	written, kind, err := readServiceBinding(s.root)
-	if err != nil || kind != bindingRecord || written != old {
-		t.Fatal("fixture binding did not name the predecessor pair")
-	}
-	s.checkUnchangedRefusal("unit refusal with the predecessor binding", func() {
-		s.expectUnitRefusal("service_mismatch")
-	})
-	// With the stale pair the CLI refuses before exec. The unit still starts
-	// the predecessor image directly, as shown by the refusal above.
-	s.checkUnchangedRefusal("foreground refusal with the predecessor binding", func() {
-		if got := s.local(1, "start"); got.Reason != "service_conflict" {
-			t.Fatal("foreground launch accepted the predecessor binding")
+	entry := filepath.Join(s.root, repairEntryName)
+	projectionPaths := []string{entry, filepath.Join(s.root, repairBinding)}
+	checkStarts := func(what string, binding servicebinding.Record) {
+		t.Helper()
+		requireNativeHandoverProjection(t, s.root, before, binding)
+		projections := managedSnapshot(t, projectionPaths)
+		s.childProofFailed = true
+		s.manager(t.Context(), "start")
+		s.waitHealthy(t.Context(), what, 2*time.Minute)
+		pid, _, _ := s.registered(true)
+		requireNativeHandoverProjection(t, s.root, before, binding)
+		s.recordChildren(t.Context())
+		s.requireActivatedChildren(cfg.Binaries)
+		if binding == old {
+			files := s.registrationFiles()
+			repeat := s.local(0, "register")
+			if !repeat.Ready || !strings.HasPrefix(repeat.Message, "The unit was already registered and healthy.") {
+				t.Fatal("register repeat did not accept the healthy activated host")
+			}
+			if after, _, _ := s.registered(true); after != pid {
+				t.Fatal("register repeat replaced the activated host")
+			}
+			managedUnchanged(t, files, "register repeat")
 		}
-	})
+		s.stopMainCleanly(t.Context(), pid)
+		s.childrenLive(false)
+		cmd := s.foreground()
+		requireNativeHandoverProjection(t, s.root, before, binding)
+		s.requireActivatedChildren(cfg.Binaries)
+		s.reap(cmd, false)
+		managedUnchanged(t, projections, "start and stop")
+	}
+	checkStarts("activated host with the previous entry and binding", old)
+
+	s.local(0, "repair")
+	repairEntryGone(t, s.root, repairEntryName)
+	removeMust(t, os.Symlink(before, entry))
+	activeBinding := nativeHandoverBinding(t, s.root)
+	pair := serviceActiveRecord(t, s.root)
+	if activeBinding.Generation != pair.Generation || activeBinding.ActivationRevision != pair.ActivationRevision {
+		t.Fatal("fixture binding did not name the activated pair")
+	}
+	checkStarts("activated host with the previous entry and active binding", activeBinding)
+
+	wrongRevision := old
+	wrongRevision.ActivationRevision++
+	older := old
+	older.Generation = removeOtherGeneration
+	for _, row := range []struct {
+		name string
+		pair servicebinding.Record
+	}{{"wrong_revision", wrongRevision}, {"older", older}} {
+		t.Run(row.name, func(t *testing.T) {
+			serviceWriteBinding(t, s.root, row.pair)
+			requireNativeHandoverProjection(t, s.root, before, row.pair)
+			s.checkUnchangedRefusal("unit refusal with an unexplained binding", func() {
+				s.expectUnitRefusal("service_mismatch")
+			})
+			s.checkUnchangedRefusal("foreground refusal with an unexplained binding", func() {
+				if got := s.local(1, "start"); got.Reason != "service_conflict" {
+					t.Fatal("foreground launch accepted an unexplained binding")
+				}
+			})
+		})
+	}
+	serviceWriteBinding(t, s.root, old)
+	requireNativeHandoverProjection(t, s.root, before, old)
+	// The refusal invocations count toward the manager's start limit.
+	s.manager(t.Context(), "reset-failed")
 	s.recoverRegistration()
+	active, err := filepath.Rel(s.root, s.activation.Host)
+	removeMust(t, err)
+	binding := nativeHandoverBinding(t, s.root)
+	pair = serviceActiveRecord(t, s.root)
+	if binding.Generation != pair.Generation || binding.ActivationRevision != pair.ActivationRevision {
+		t.Fatal("stopped repair did not restore the activated binding")
+	}
+	requireNativeHandoverProjection(t, s.root, active, binding)
 }

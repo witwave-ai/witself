@@ -13,6 +13,8 @@ type HostStart struct {
 	Generation     Generation
 	// Revision is the activated row's revision in the handoff journal.
 	Revision uint64
+	// Predecessor is the pair the activated row replaced, empty at first activation.
+	Predecessor HandoffPredecessor
 	// Handover is the next program's path. No admission accompanies it.
 	Handover string
 }
@@ -35,6 +37,7 @@ type hostStartRecords struct {
 	channel ChannelReceipt
 	handoff HandoffJournal
 	state   StateSnapshot
+	entry   installationEntryFound
 }
 
 // observeHostStart reads without fencing or reconciling. Its caller holds
@@ -45,10 +48,12 @@ func observeHostStart(ctx context.Context, root, generation, executable string) 
 }
 
 func observeHostStartWithIdentity(ctx context.Context, root, generation, executable string, readIdentity func(string) (HostIdentity, error)) (hostStartObservation, error) {
-	return observeHostStartWithReaders(ctx, root, generation, executable, readIdentity, ReadChannelReceipt)
+	return observeHostStartWithReaders(ctx, root, generation, executable, readIdentity, ReadChannelReceipt, nil)
 }
 
-func observeHostStartWithReaders(ctx context.Context, root, generation, executable string, readIdentity func(string) (HostIdentity, error), readChannel func(string) (ChannelReceipt, error)) (hostStartObservation, error) {
+// A loaded identity opts into the running observation. Named observers do not
+// need the entry, even if they use the result to prepare a service launch.
+func observeHostStartWithReaders(ctx context.Context, root, generation, executable string, readIdentity func(string) (HostIdentity, error), readChannel func(string) (ChannelReceipt, error), loaded *HostIdentity) (hostStartObservation, error) {
 	var zero hostStartObservation
 	if ctx.Err() != nil {
 		return zero, ReasonStateIO
@@ -62,7 +67,7 @@ func observeHostStartWithReaders(ctx context.Context, root, generation, executab
 	var observed hostStartObservation
 	err := readInstallation(root, func(installationID string) error {
 		var err error
-		observed, err = observeInstalledHost(ctx, root, generation, executable, readIdentity, readChannel)
+		observed, err = observeInstalledHost(ctx, root, generation, executable, readIdentity, readChannel, loaded)
 		observed.InstallationID = installationID
 		return err
 	})
@@ -72,9 +77,9 @@ func observeHostStartWithReaders(ctx context.Context, root, generation, executab
 	return observed, nil
 }
 
-func observeInstalledHost(ctx context.Context, root, generation, executable string, readIdentity func(string) (HostIdentity, error), readChannel func(string) (ChannelReceipt, error)) (hostStartObservation, error) {
+func observeInstalledHost(ctx context.Context, root, generation, executable string, readIdentity func(string) (HostIdentity, error), readChannel func(string) (ChannelReceipt, error), loaded *HostIdentity) (hostStartObservation, error) {
 	var zero hostStartObservation
-	before, err := readHostStartRecords(root, generation, readChannel)
+	before, err := readHostStartRecords(root, generation, readChannel, loaded != nil)
 	if err != nil {
 		return zero, err
 	}
@@ -127,7 +132,7 @@ func observeInstalledHost(ctx context.Context, root, generation, executable stri
 	if err != nil || last != first {
 		return zero, ReasonPayloadIdentity
 	}
-	after, err := readHostStartRecords(root, generation, readChannel)
+	after, err := readHostStartRecords(root, generation, readChannel, loaded != nil)
 	if err != nil {
 		return zero, err
 	}
@@ -137,10 +142,20 @@ func observeInstalledHost(ctx context.Context, root, generation, executable stri
 	if ctx.Err() != nil {
 		return zero, ReasonStateIO
 	}
-	return hostStartObservation{HostStart: HostStart{Generation: g, Revision: row.Revision}, identity: last}, nil
+	if loaded != nil {
+		// The loaded image must agree with the full observation as well as the
+		// earlier journal decision.
+		if last.Size != loaded.Size || last.Digest != loaded.Digest {
+			return zero, ReasonPayloadIdentity
+		}
+		if !hostEntryMatches(root, g, before.entry, predecessorReceipt(before.handoff, *row.Predecessor)) {
+			return zero, ReasonEntryInvalid
+		}
+	}
+	return hostStartObservation{HostStart: HostStart{Generation: g, Revision: row.Revision, Predecessor: *row.Predecessor}, identity: last}, nil
 }
 
-func readHostStartRecords(root, generation string, readChannel func(string) (ChannelReceipt, error)) (hostStartRecords, error) {
+func readHostStartRecords(root, generation string, readChannel func(string) (ChannelReceipt, error), running bool) (hostStartRecords, error) {
 	var records hostStartRecords
 	channel, err := readChannel(root)
 	if err != nil {
@@ -168,7 +183,11 @@ func readHostStartRecords(root, generation string, readChannel func(string) (Cha
 	if err != nil {
 		return records, reasonOf(err)
 	}
-	return hostStartRecords{channel: channel, handoff: journal, state: state}, nil
+	records = hostStartRecords{channel: channel, handoff: journal, state: state}
+	if running {
+		records.entry, err = readRunningHostEntry(root)
+	}
+	return records, err
 }
 
 func hostStartMember(g Generation) (InventoryEntry, bool) {

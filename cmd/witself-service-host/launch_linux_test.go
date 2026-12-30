@@ -25,6 +25,8 @@ const (
 	startRefused = "witself-service-host: start refused: "
 	hostBusy     = "witself-service-host: installation is busy\n"
 	hostFailed   = "witself-service-host: service failed\n"
+	entryRefused = startRefused + "entry_invalid\n" +
+		"witself-service-host: run witself local repair with the same root while stopped\n"
 )
 
 func TestHostFinish(t *testing.T) {
@@ -41,11 +43,14 @@ func TestHostFinish(t *testing.T) {
 		{"clean", true, false, nil, 0, ""},
 		{"early", false, false, nil, 0, ""},
 		{"cancelled", false, true, lockfile.ErrBusy, 0, ""},
+		{"cancelled_entry", false, true, trust.ReasonEntryInvalid, 0, ""},
 		{"admitted", true, false, private, 8, "native service host site=unknown\n" + hostFailed},
+		{"admitted_entry", true, false, trust.ReasonEntryInvalid, 8, "native service host site=unknown\n" + hostFailed},
 		{"shutdown", true, true, lockfile.ErrBusy, 8, "native service host site=unknown\n" + hostFailed},
 		{"busy", false, false, errors.Join(trust.ReasonStateIO, lockfile.ErrBusy), 7, hostBusy},
 		{"location", false, false, errors.Join(errLocation, trust.ReasonStateIO), 6, startRefused + "location_invalid\n"},
 		{"trust", false, false, fmt.Errorf("private: %w", errors.Join(trust.ReasonStateIO, lockfile.ErrAbsent)), 6, startRefused + "state_io\n"},
+		{"entry", false, false, fmt.Errorf("private: %w", trust.ReasonEntryInvalid), 6, entryRefused},
 		{"absent", false, false, errors.Join(lockfile.ErrUnsafe, lockfile.ErrAbsent), 6, startRefused + "lock_absent\n"},
 		{"unsafe", false, false, errors.Join(lockfile.ErrUnsafe, os.ErrNotExist), 6, startRefused + "lock_invalid\n"},
 		{"unprepared", false, false, errors.Join(localcell.ErrServiceOwnershipConflict, os.ErrNotExist), 6, startRefused + "service_unprepared\n"},
@@ -81,7 +86,7 @@ func observeStopped(t *testing.T, fixture stagedHost, path string) *stagedProces
 	return child
 }
 
-func waitForStopped(t *testing.T, fixture stagedHost, child *stagedProcess) {
+func waitForStopped(t *testing.T, fixture stagedHost, child *stagedProcess) localcell.ServiceStatus {
 	t.Helper()
 	if len(fixture.root) > 86 {
 		t.Fatal("fixture root too long for control socket")
@@ -94,7 +99,7 @@ func waitForStopped(t *testing.T, fixture stagedHost, child *stagedProcess) {
 	defer cancel()
 	for {
 		if status, err := cell.Control(ctx, "observe"); err == nil && status.State == "stopped" {
-			return
+			return status
 		}
 		select {
 		case <-child.done:
@@ -296,13 +301,12 @@ func TestHostRefusals(t *testing.T) {
 		{"unreadable", 6, startRefused + "state_invalid\n"},
 		{"longer", 6, startRefused + "payload_identity_changed\n"},
 		{"renumbered", 6, startRefused + "service_unprepared\n"},
-		{"predecessor", 6, startRefused + "service_mismatch\n"},
 		{"pending", 6, startRefused + "handoff_transition_invalid\n"},
 		{"faulted", 6, startRefused + "service_unprepared\n"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			withAlternate := row.name == "staged" || row.name == "staged-unreadable" ||
-				row.name == "predecessor" || row.name == "pending" || row.name == "faulted"
+				row.name == "pending" || row.name == "faulted"
 			fixture, alternate := stageHost(t, binary, withAlternate)
 			host := fixture.host
 			descriptor := filepath.Join(fixture.root, "service", "descriptor.json")
@@ -404,11 +408,6 @@ func TestHostRefusals(t *testing.T) {
 				})
 				if os.Remove(descriptor) != nil {
 					t.Fatal("P6 could not remove the descriptor")
-				}
-			case "predecessor":
-				clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
-				if _, _, err := trust.Activate(t.Context(), fixture.root, filepath.Base(alternateDir), clock); err != nil {
-					t.Fatal("P7 could not activate the second generation")
 				}
 			case "pending", "faulted":
 				setHostHandoffTransition(t, fixture, alternate, row.name == "faulted", row.name == "faulted")
@@ -527,28 +526,24 @@ func writeHostBinding(t *testing.T, root string, record servicebinding.Record) {
 func TestHostThroughInstallationEntry(t *testing.T) {
 	t.Setenv("WITSELF_RUNTIME", "local")
 	binary := buildHost(t)
-	for _, name := range []string{"entry", "member"} {
+	for _, name := range []string{"entry", "member", "member_without_entry"} {
 		t.Run(name, func(t *testing.T) {
 			fixture, _ := stageHost(t, binary, false)
 			entry := filepath.Join(fixture.root, "witself-service-host")
 			program := entry
-			if name == "member" {
+			if name != "entry" {
+				program = fixture.host
+			}
+			if name == "member_without_entry" {
 				if os.Remove(entry) != nil {
 					t.Fatal("could not remove the fixture entry")
 				}
-				program = fixture.host
+				requireHandoverRefusal(t, fixture, program, hostEnvironment(t, "local"), nil, 6, entryRefused)
+				return
 			}
 			child := observeStopped(t, fixture, program)
-			proc := filepath.Join("/proc", fmt.Sprint(child.command.Process.Pid))
-			image, err := os.Readlink(filepath.Join(proc, "exe"))
-			line, lineErr := os.ReadFile(filepath.Join(proc, "cmdline"))
-			if err != nil || lineErr != nil || image != fixture.host || string(line) != program+"\x00" {
-				t.Fatal("process image or invocation did not match the staged member and entry")
-			}
-			if child.command.Process.Signal(syscall.SIGTERM) != nil {
-				t.Fatal("could not end the fixture host")
-			}
-			requireHostShutdown(t, fixture.root, child)
+			checkHandoverImage(t, child, fixture.host, program)
+			stopHandoverHost(t, fixture.root, child, syscall.SIGTERM)
 		})
 	}
 }
@@ -556,18 +551,125 @@ func TestHostThroughInstallationEntry(t *testing.T) {
 func TestHostStaleInstallationEntry(t *testing.T) {
 	t.Setenv("WITSELF_RUNTIME", "local")
 	binary := buildHost(t)
-	for _, name := range []string{"active_binding", "predecessor_binding", "binding_absent"} {
-		t.Run(name, func(t *testing.T) {
-			f := activateHostHandover(t, binary)
-			setHandoverBinding(t, f, name)
-			if name != "active_binding" {
-				requireHandoverRefusal(t, f.stagedHost, f.entry, hostEnvironment(t, "local"), nil, 6, startRefused+"service_mismatch\n")
-				return
-			}
-			child := observeStopped(t, f.stagedHost, f.entry)
-			checkHandoverImage(t, child, f.next.Host, f.entry)
-			checkHandoverLease(t, f.root, child)
-			stopHandoverHost(t, f.root, child, syscall.SIGTERM)
-		})
+	mismatch := startRefused + "service_mismatch\n"
+	entries := []struct{ name, state string }{
+		{"S", "active"}, {"T", "predecessor"}, {"O", "wrong"}, {"M", "absent"}, {"F", "foreign"},
 	}
+	for _, binding := range []struct {
+		name, state string
+		refusals    [5]string
+	}{
+		{"S", "active_binding", [5]string{"", "", entryRefused, entryRefused, entryRefused}},
+		{"T", "predecessor_binding", [5]string{"", "", entryRefused, entryRefused, entryRefused}},
+		{"O", "older_binding", [5]string{mismatch, mismatch, entryRefused, entryRefused, entryRefused}},
+		{"M", "binding_absent", [5]string{mismatch, mismatch, entryRefused, entryRefused, entryRefused}},
+		{"D", "binding_damaged", [5]string{mismatch, mismatch, entryRefused, entryRefused, entryRefused}},
+	} {
+		for i, entry := range entries {
+			t.Run(binding.name+entry.name, func(t *testing.T) {
+				f := activateHostHandover(t, binary)
+				setHandoverBinding(t, f, binding.state)
+				setTestHostEntry(t, f, entry.state)
+				if refusal := binding.refusals[i]; refusal != "" {
+					for _, host := range []struct{ name, path string }{{"S", f.next.Host}, {"T", f.host}} {
+						t.Run(host.name, func(t *testing.T) {
+							requireHandoverRefusal(t, f.stagedHost, host.path, hostEnvironment(t, "local"), nil, 6, refusal)
+						})
+					}
+					return
+				}
+				requireProjectionHost(t, f, f.entry)
+			})
+		}
+	}
+	t.Run("wrong_predecessor_revision", func(t *testing.T) {
+		f := activateHostHandover(t, binary)
+		setHandoverBinding(t, f, "wrong_predecessor_revision")
+		requireHandoverRefusal(t, f.stagedHost, f.entry, hostEnvironment(t, "local"), nil, 6, mismatch)
+	})
+	t.Run("dangling_TT", func(t *testing.T) {
+		f := activateHostHandover(t, binary)
+		setHandoverBinding(t, f, "predecessor_binding")
+		if os.Remove(f.host) != nil {
+			t.Fatal("could not make the predecessor entry dangling")
+		}
+		requireProjectionHost(t, f, f.next.Host)
+	})
+	t.Run("two_switches", func(t *testing.T) {
+		clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+		var active trust.ActivationReceipt
+		var before [2]string
+		f, _ := stageHostWithAlternate(t, binary, "", func(root, name string) {
+			if active.Generation == "" {
+				before = readHostProjections(t, root)
+			}
+			_, next, err := trust.Activate(t.Context(), root, name, clock)
+			if err != nil {
+				t.Fatalf("could not commit a fixture successor: %v", err)
+			}
+			active = next
+		}, "v1.2.4", "v1.2.5")
+		entry := filepath.Join(f.root, "witself-service-host")
+		if readHostProjections(t, f.root) != before {
+			t.Fatal("activation moved a projection in the two-switch fixture")
+		}
+		environment := hostEnvironment(t, "local")
+		requireHandoverRefusal(t, f, entry, environment, nil, 6, startRefused+"payload_identity_changed\n")
+		requireHandoverRefusal(t, f, active.Host, environment, nil, 6, entryRefused)
+		pointHandoverEntry(t, f.root, entry, active.Host)
+		requireHandoverRefusal(t, f, entry, environment, nil, 6, mismatch)
+		if _, err := trust.Republish(t.Context(), f.root, handoverInstallation); err != nil {
+			t.Fatal("could not republish the two-switch fixture while stopped")
+		}
+		requireProjectionHost(t, hostHandoverFixture{stagedHost: f, entry: entry, next: active}, entry)
+	})
+}
+
+func setTestHostEntry(t *testing.T, f hostHandoverFixture, state string) {
+	t.Helper()
+	switch state {
+	case "active":
+		pointHandoverEntry(t, f.root, f.entry, f.next.Host)
+	case "predecessor":
+	case "wrong":
+		pointHandoverEntry(t, f.root, f.entry, f.host+"-other")
+	case "absent":
+		if os.Remove(f.entry) != nil {
+			t.Fatal("could not remove the fixture entry")
+		}
+	case "foreign":
+		if os.Remove(f.entry) != nil || os.WriteFile(f.entry, nil, 0700) != nil {
+			t.Fatal("could not replace the fixture entry with a regular file")
+		}
+	default:
+		t.Fatal("unknown fixture entry state")
+	}
+}
+
+func requireProjectionHost(t *testing.T, f hostHandoverFixture, program string) {
+	t.Helper()
+	before := readHostProjections(t, f.root)
+	child := startStagedHost(t, program, "local", nil, f.root)
+	status := requireStoppedImage(t, f.stagedHost, child, f.next.Host, program)
+	if status.Generation != f.next.Generation {
+		t.Fatal("supervisor reported a generation other than the activated generation")
+	}
+	requireHandoverBusy(t, f.root)
+	if readHostProjections(t, f.root) != before {
+		t.Fatal("the running host changed the entry or binding")
+	}
+	stopHandoverHost(t, f.root, child, syscall.SIGTERM)
+	if readHostProjections(t, f.root) != before {
+		t.Fatal("host shutdown changed the entry or binding")
+	}
+}
+
+func readHostProjections(t *testing.T, root string) [2]string {
+	t.Helper()
+	entry, err := os.Readlink(filepath.Join(root, "witself-service-host"))
+	binding, bindingErr := os.ReadFile(filepath.Join(root, "service", servicebinding.FileName))
+	if err != nil || bindingErr != nil {
+		t.Fatal("could not snapshot the fixture entry and binding")
+	}
+	return [2]string{entry, string(binding)}
 }

@@ -275,6 +275,45 @@ func TestRepairEntry(t *testing.T) {
 		return ctx
 	}
 
+	for _, row := range []struct {
+		name               string
+		entryCurrent, busy bool
+	}{
+		{"previous_entry_and_binding", false, false},
+		{"previous_binding", true, false},
+		{"previous_entry_and_binding_busy", false, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, _ := serviceFixture(t)
+			prior, activateNext := removeStageWithSuccessor(t, r.Root, nil)
+			removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
+			binding := nativeHandoverBinding(t, r.Root)
+			next := activateNext()
+			priorText, err := filepath.Rel(r.Root, prior.Host)
+			removeMust(t, err)
+			nextText, err := filepath.Rel(r.Root, next.Host)
+			removeMust(t, err)
+			requireNativeHandoverProjection(t, r.Root, priorText, binding)
+			if row.entryCurrent {
+				setNativeHandoverEntry(t, filepath.Join(r.Root, repairEntryName), nextText)
+			}
+			if row.busy {
+				removeHeld(t, r.Root, ".service-host.lock")
+				repairEntryRun(t.Context(), t, r.Root, healthy(RepairNone, cause(RepairCauseBusy)))
+				requireNativeHandoverProjection(t, r.Root, priorText, binding)
+				return
+			}
+			got := Repair(t.Context(), r.Root)
+			pair := serviceActiveRecord(t, r.Root)
+			if got.Reason != RepairNone || !got.MayHaveChanged || got.Entry.Binding != RepairBindingWritten {
+				t.Fatalf("stopped repair did not restore the activated binding: %+v", got)
+			}
+			pair.Revision = binding.Revision + 1
+			requireNativeHandoverProjection(t, r.Root, nextText, pair)
+			repairEntryRun(t.Context(), t, r.Root, healthy(RepairNone, right))
+		})
+	}
+
 	t.Run("E1", func(t *testing.T) {
 		root, text := repairEntryCell(t)
 		before, err := os.Lstat(filepath.Join(root, repairEntryName))

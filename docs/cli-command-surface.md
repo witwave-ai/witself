@@ -7121,12 +7121,12 @@ files may already be gone.
 
 Run `witself local start --root PATH` on Linux amd64 to launch the installed
 generation in this terminal. The command verifies the program of the activated
-generation, checks that `binding.json` names that generation and its activation,
-and replaces itself with what the installation's entry names. It keeps the same
-PID, process group and standard streams. It prints no success receipt. Press
-Ctrl-C to request a clean shutdown of the host and its children. A forced kill
-can leave children running. The next host reconciles the journal and stops
-surviving children before startup.
+generation, checks that `binding.json` names the exact activation of that
+generation or the one it directly replaced, and replaces itself with what the
+installation's entry names. It keeps the same PID, process group and standard
+streams. It prints no success receipt. Press Ctrl-C to request a clean shutdown
+of the host and its children. A forced kill can leave children running. The
+next host reconciles the journal and stops surviving children before startup.
 After a forced kill, `state` stays `running` while the children survive, but
 `ready` is false until a host runs again. Then `ready` can briefly be true for
 the previous server until the new host stops it. Before restarting, note the
@@ -7201,7 +7201,8 @@ user manager is restarting, retry `register` when it finishes.
 - `service_conflict` can mean that the program or unit changed, the unit
   belongs to a different installation, or a systemd directory is unsafe. It
   also covers a missing or damaged `service/binding.json` or one that names
-  another activation, and a cell with neither the entry nor a service record.
+  neither accepted activation, and a cell with neither the entry nor a service
+  record.
 - With `manager_unavailable`, you can use `witself local start` in the
   foreground when the installation is free.
 
@@ -7217,15 +7218,22 @@ anything, and the repair does not write the entry. A cell whose removal was
 cut off before that has lost no data. Without the entry and the service
 record its `start` and `register` answer `service_conflict` before they write
 anything, and the repair that writes the entry again says not to start the
-cell if a removal was cut off. A start through an entry that still names the
-generation directly before the activated one, in the foreground or at login,
-hands the start over to the activated generation's host. The binding must
-already name the activated generation. If the earlier program cannot check or
-start the activated one, it refuses with `handover_failed` and exit code 6.
-Check the disk, run `witself local repair` and start again. With an older entry
-the host refuses with `payload_identity_changed` and exit code 6. If the entry
-or binding is stale, stop the host and run `witself local repair` before
-starting again.
+cell if a removal was cut off.
+
+A start through an entry that still names the generation directly before the
+activated one, in the foreground or at login, hands the start over to the
+activated generation's host. The entry and binding can each still name the
+generation that was directly replaced. Starting the host leaves both as they
+were. If the earlier program cannot check or start the activated one, it refuses
+with `handover_failed` and exit code 6. Check the disk, run `witself local repair`
+and start again.
+
+Running the activated host by its own path also requires an entry that names one
+of those two hosts. If the entry is missing, damaged or points elsewhere, the
+activated host reports `entry_invalid` and exits with code 6. An older host that
+loads reports `payload_identity_changed` and exits with code 6. A link whose
+target is gone cannot start a host. To restore the entry and binding to the
+activated generation, stop the host and run `witself local repair`.
 
 The activated generation's own program can also say `payload_identity_changed`
 if its file has changed or it cannot read it. Repair leaves the program file
@@ -7417,7 +7425,9 @@ and the same command can be repeated. Repeating it on a healthy unit observes
 the host without rewriting intent or restarting it. On a registered cell that
 is to run and has no fault, a repeat answers `service_conflict` when
 `binding.json` is missing or damaged, even while the host runs, unless the user
-manager cannot be reached or another command holds the cell.
+manager cannot be reached or another command holds the cell. Confirming a live
+host also checks that it reports the activated generation and that the binding
+names either that activation or the one it directly replaced.
 
 The message begins “The unit is registered and healthy.” or “The unit was
 already registered and healthy.” It continues “The saved route was not

@@ -36,7 +36,7 @@ func activateHostHandover(t *testing.T, binary string) hostHandoverFixture {
 
 func activateHostHandoverWithTarget(t *testing.T, binary, target string) hostHandoverFixture {
 	t.Helper()
-	f, alternate := stageHostWithAlternate(t, binary, true, target)
+	f, successors := stageHostWithAlternate(t, binary, target, nil, "v1.2.4")
 	entry := filepath.Join(f.root, "witself-service-host")
 	prior, err := os.Readlink(entry)
 	expected, relErr := filepath.Rel(f.root, f.host)
@@ -44,7 +44,7 @@ func activateHostHandoverWithTarget(t *testing.T, binary, target string) hostHan
 		t.Fatal("original entry did not name the predecessor")
 	}
 	old := hostBinding(t, f.root)
-	next := alternateHostGeneration(alternate)
+	next := successors[0]
 	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
 	_, receipt, err := trust.Activate(t.Context(), f.root, next, clock)
 	if err != nil {
@@ -88,6 +88,14 @@ func setHandoverBinding(t *testing.T, f hostHandoverFixture, name string) {
 		if hostBinding(t, f.root) != f.old {
 			t.Fatal("written binding does not match the predecessor record")
 		}
+	case "wrong_predecessor_revision":
+		record := f.old
+		record.ActivationRevision++
+		writeHostBinding(t, f.root, record)
+	case "older_binding":
+		record := f.old
+		record.Generation = "stable-1-0000000000000001"
+		writeHostBinding(t, f.root, record)
 	case "binding_absent":
 		path := filepath.Join(f.root, "service", servicebinding.FileName)
 		if err := os.Remove(path); err != nil {
@@ -95,6 +103,10 @@ func setHandoverBinding(t *testing.T, f hostHandoverFixture, name string) {
 		}
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("fixture binding is still present")
+		}
+	case "binding_damaged":
+		if err := os.WriteFile(filepath.Join(f.root, "service", servicebinding.FileName), []byte("{"), 0600); err != nil {
+			t.Fatal("could not damage the fixture binding")
 		}
 	default:
 		t.Fatal("unknown binding case")
@@ -154,11 +166,12 @@ func stopHandoverHost(t *testing.T, root string, child *stagedProcess, sig sysca
 	requireHostShutdown(t, root, child)
 }
 
-func requireStoppedImage(t *testing.T, f stagedHost, child *stagedProcess, image, argv0 string) {
+func requireStoppedImage(t *testing.T, f stagedHost, child *stagedProcess, image, argv0 string) localcell.ServiceStatus {
 	t.Helper()
-	waitForStopped(t, f, child)
+	status := waitForStopped(t, f, child)
 	checkHandoverImage(t, child, image, argv0)
 	checkHandoverLease(t, f.root, child)
+	return status
 }
 
 func TestHostStartTable(t *testing.T) {

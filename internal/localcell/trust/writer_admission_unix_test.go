@@ -304,7 +304,7 @@ func TestInstallationWriterHostRead(t *testing.T) {
 					}
 				}
 				return r, err
-			})
+			}, nil)
 			if calls != 2 {
 				t.Fatal("host did not finish exactly two receipt reads")
 			}
@@ -321,7 +321,7 @@ func TestInstallationWriterHostRead(t *testing.T) {
 			got, err := observeHostStartWithReaders(t.Context(), f.root, f.generation.Name, f.host, readHostIdentity, func(string) (ChannelReceipt, error) {
 				calls++
 				return ChannelReceipt{}, reason
-			})
+			}, nil)
 			if calls != 1 {
 				t.Fatal("host retried a fenced read")
 			}
@@ -349,7 +349,7 @@ func TestInstallationWriterHostRead(t *testing.T) {
 					invalidate()
 				}
 				return ReadChannelReceipt(root)
-			})
+			}, nil)
 			if err != ReasonInstallationInvalid || (!late && calls != 0) || (late && calls != 2) {
 				t.Fatal("lock metadata was not checked around host reads")
 			}
@@ -365,7 +365,7 @@ func TestInstallationWriterHostRead(t *testing.T) {
 			before = installationSnapshot(t, root)
 		}
 		return ReadChannelReceipt(root)
-	})
+	}, nil)
 	if calls != 2 {
 		t.Fatal("did not reach final host reads")
 	}

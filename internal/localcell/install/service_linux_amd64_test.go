@@ -435,9 +435,8 @@ func TestServiceAdmission(t *testing.T) {
 	}
 }
 
-// The health check compares the host's generation with the one its caller
-// expects, not with the descriptor's. A host of another generation is not taken
-// for the expected one, whatever the descriptor names.
+// The health check binds the reported generation to the activated pair and
+// the launch's saved pair. The descriptor still has its stable placeholder.
 func TestServiceObserveGeneration(t *testing.T) {
 	r, _ := serviceFixture(t)
 	payload := removeStage(t, r.Root)
@@ -452,10 +451,14 @@ func TestServiceObserveGeneration(t *testing.T) {
 		d.Payload.Generation == payload.Generation || d.Payload.Generation == other {
 		t.Fatal("the fixture cannot tell the two generations apart")
 	}
-	for _, row := range []struct{ name, expected, reported, endpoint string }{
-		{"admitted", other, other, "ready"},
-		{"descriptor", d.Payload.Generation, other, ""},
-		{"descriptor_reported", other, d.Payload.Generation, ""},
+	active := serviceActiveRecord(t, r.Root)
+	for _, row := range []struct {
+		name, expected, reported, endpoint string
+		want                               error
+	}{
+		{"admitted", payload.Generation, payload.Generation, "ready", nil},
+		{"descriptor", d.Payload.Generation, payload.Generation, "", ServiceRegisteredUnhealthy},
+		{"descriptor_reported", payload.Generation, d.Payload.Generation, "", nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			c := serviceDefaults()
@@ -471,7 +474,8 @@ func TestServiceObserveGeneration(t *testing.T) {
 			s.adapter = testServiceManager{inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
 				return localcell.ServiceObservation{Available: true, Registered: true, Owned: true}, nil
 			}}
-			if retry, err := s.observe(ctx, d, row.expected); retry || err != nil || s.result.Endpoint != row.endpoint {
+			want := localcell.ServiceBindingPair{Generation: row.expected, ActivationRevision: active.ActivationRevision}
+			if retry, err := s.observe(ctx, d, &want); retry || err != row.want || s.result.Endpoint != row.endpoint {
 				t.Fatalf("the health check gave %t, %v and the endpoint %q, want the endpoint %q", retry, err, s.result.Endpoint, row.endpoint)
 			}
 		})
@@ -480,7 +484,7 @@ func TestServiceObserveGeneration(t *testing.T) {
 
 func TestServiceStartBinding(t *testing.T) {
 	for _, launch := range []string{"start", "register", "owned"} {
-		for _, name := range []string{"right", "absent", "revision", "generation", "damaged", "empty", "oversized", "link", "dir", "mode"} {
+		for _, name := range []string{"right", "predecessor", "pred_rev", "absent", "revision", "generation", "damaged", "empty", "oversized", "link", "dir", "mode"} {
 			t.Run(launch+"/"+name, func(t *testing.T) { testServiceStartBinding(t, launch, name) })
 		}
 	}
@@ -521,11 +525,22 @@ func changeServiceBinding(t *testing.T, root, name string) {
 func testServiceStartBinding(t *testing.T, launch, name string) {
 	t.Helper()
 	r, _ := serviceFixture(t)
-	payload := removeStage(t, r.Root)
+	payload, activateNext := removeStageWithSuccessor(t, r.Root, nil)
 	removeLogin(t, r.Root)
 	c := serviceDefaults()
 	removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
-	changeServiceBinding(t, r.Root, name)
+	accepted := name == "right" || name == "predecessor"
+	switch name {
+	case "predecessor", "pred_rev":
+		previous := serviceActiveRecord(t, r.Root)
+		payload = activateNext()
+		if name == "pred_rev" {
+			previous.ActivationRevision++
+			serviceWriteBinding(t, r.Root, previous)
+		}
+	default:
+		changeServiceBinding(t, r.Root, name)
+	}
 	owned := launch == "owned" || launch == "owned_record"
 	regPath := filepath.Join(r.Root, registrationRecord)
 	var recorded []byte
@@ -540,7 +555,7 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 	binding := filepath.Join(r.Root, repairBinding)
 	var bindingInfo os.FileInfo
 	var bindingBytes []byte
-	if launch == "start" && name == "right" {
+	if accepted {
 		var err error
 		bindingInfo, err = os.Lstat(binding)
 		removeMust(t, err)
@@ -550,15 +565,19 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 		t.Helper()
 		info, err := os.Lstat(binding)
 		if err != nil || !os.SameFile(bindingInfo, info) || !bytes.Equal(bindingBytes, fixtureBytes(t, binding)) {
-			t.Fatal("foreground launch replaced or rewrote the right binding")
+			t.Fatal("launch replaced or rewrote the binding")
 		}
 	}
 	before := serviceTree(t, r.Root)
 	var execs, plans, applies int
 	entry := filepath.Join(r.Root, repairEntryName)
+	entryInfo, err := os.Lstat(entry)
+	removeMust(t, err)
+	entryText, err := os.Readlink(entry)
+	removeMust(t, err)
 	c.exec = func(host string, argv, _ []string) error {
 		execs++
-		if host != entry || len(argv) != 1 || argv[0] != entry || name != "right" || launch != "start" {
+		if host != entry || len(argv) != 1 || argv[0] != entry || !accepted || launch != "start" {
 			t.Fatal("unexpected execution before binding admission")
 		}
 		checkBinding()
@@ -572,14 +591,14 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 			},
 			plan: func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
 				plans++
-				if name != "right" || d.Payload.Host != entry || d.Payload.Generation != r.InstallationID+"-1" {
+				if !accepted || d.Payload.Host != entry || d.Payload.Generation != r.InstallationID+"-1" {
 					t.Fatal("manager planned a unit without binding admission and the cut payload")
 				}
 				return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true, Registered: owned, Owned: owned}}, nil
 			},
 			apply: func(localcell.ServicePlan) error {
 				applies++
-				if name != "right" || plans != 1 {
+				if !accepted || plans != 1 {
 					t.Fatal("manager applied a unit without binding admission")
 				}
 				return nil
@@ -603,7 +622,7 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 		t.Fatal("launch lost the cut descriptor kind or preparation effects")
 	}
 	switch {
-	case name != "right":
+	case !accepted:
 		if d := serviceDescriptor(t, r.Root); d.DesiredState != "stopped" || d.Revision != 1 {
 			t.Fatal("refused binding changed the stopped descriptor revision")
 		}
@@ -625,6 +644,16 @@ func testServiceStartBinding(t *testing.T, launch, name string) {
 		}
 		if recorded != nil && !bytes.Equal(recorded, fixtureBytes(t, regPath)) {
 			t.Fatal("owned unit registration changed the existing record bytes")
+		}
+	}
+	if accepted {
+		checkBinding()
+		info, err := os.Lstat(entry)
+		removeMust(t, err)
+		text, err := os.Readlink(entry)
+		removeMust(t, err)
+		if !os.SameFile(entryInfo, info) || text != entryText {
+			t.Fatal("launch replaced the entry or changed its text")
 		}
 	}
 	serviceGuards(t, r.Root, false, false)
@@ -1044,6 +1073,11 @@ func TestServiceBindingAfterActivationSwitch(t *testing.T) {
 	c := serviceDefaults()
 	removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
 	before := serviceDescriptor(t, r.Root)
+	entry := filepath.Join(r.Root, repairEntryName)
+	entryText, err := os.Readlink(entry)
+	removeMust(t, err)
+	oldName, err := trust.ReadActivatedGeneration(t.Context(), r.Root)
+	removeMust(t, err)
 	prepare := c.prepare
 	var second localcell.ServicePayload
 	c.prepare = func(ctx context.Context, root, id string) error {
@@ -1053,16 +1087,31 @@ func TestServiceBindingAfterActivationSwitch(t *testing.T) {
 		second = activateNext()
 		return nil
 	}
-	c.exec = func(string, []string, []string) error {
-		t.Fatal("the predecessor binding authorized the successor")
-		return nil
+	execs := 0
+	c.exec = func(path string, args, _ []string) error {
+		execs++
+		if path != entry || len(args) != 1 || args[0] != entry {
+			t.Fatal("launch bypassed the entry after the activation switch")
+		}
+		return unix.ENOEXEC
 	}
 	got, err := c.run(t.Context(), r.Root, false)
 	binding, kind, readErr := readServiceBinding(r.Root)
-	if err != ServiceConflict || !got.MayHaveChanged || got.DescriptorKind != ServiceDescriptorCut ||
+	before.DesiredState, before.Revision = "running", before.Revision+1
+	if err != ServiceExecFailed || execs != 1 || !got.MayHaveChanged || got.DescriptorKind != ServiceDescriptorCut ||
 		readErr != nil || kind != bindingRecord || binding.Generation != first.Generation ||
 		second.Generation != serviceActiveRecord(t, r.Root).Generation || second.Generation == first.Generation ||
 		!reflect.DeepEqual(serviceDescriptor(t, r.Root), before) {
-		t.Fatalf("launch did not refuse a switch after preparation: %+v, %v", got, err)
+		t.Fatalf("launch did not admit the predecessor binding after preparation: %+v, %v", got, err)
+	}
+	if text, err := os.Readlink(entry); err != nil || text != entryText {
+		t.Fatal("launch moved the entry")
+	}
+	// Exercise the same named observation under the launch's two locks with a
+	// name captured before the switch. This models the cut after the lookup.
+	removeHeld(t, filepath.Join(r.Root, "payload"), ".handoff.lock")
+	removeHeld(t, r.Root, ".service-host.lock")
+	if _, err := trust.ObserveHostStart(t.Context(), r.Root, oldName, first.Host); !errors.Is(err, trust.ReasonHandoffTransition) {
+		t.Fatalf("obsolete named admission got %v", err)
 	}
 }

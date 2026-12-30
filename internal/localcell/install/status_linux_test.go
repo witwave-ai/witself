@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
 func TestStatus(t *testing.T) {
@@ -147,6 +149,15 @@ func statusLease(t *testing.T, pid int) map[string]any {
 // The recorded children stay alive in every row, and answer their probes as
 // ready unless the row says otherwise.
 func TestStatusServiceHost(t *testing.T) {
+	testStatusServiceHost(t, false)
+}
+
+func TestStatusWithPredecessorProjections(t *testing.T) {
+	testStatusServiceHost(t, true)
+}
+
+func testStatusServiceHost(t *testing.T, predecessor bool) {
+	t.Helper()
 	const lease = "service/lease.json"
 	for _, tc := range []struct {
 		name, state string
@@ -155,6 +166,7 @@ func TestStatusServiceHost(t *testing.T) {
 	}{
 		{"unconfigured", "running", true, ""}, {"no_descriptor", "running", true, ""},
 		{"live", "running", true, ""}, {"live_busy", "busy", true, ""},
+		{"live_faulted", "faulted", true, ""},
 		{"dead", "running", false, ""}, {"reused_pid", "running", false, ""}, {"old_boot", "running", false, ""},
 		{"wrong_owner", "running", false, ""}, {"wrong_installation", "running", false, ""},
 		{"no_lease", "running", false, ""}, {"no_lease_busy", "busy", false, ""},
@@ -167,6 +179,9 @@ func TestStatusServiceHost(t *testing.T) {
 		{"bad_manifest", "", false, StatusUnreadable}, {"wrong_id", "", false, StatusUnreadable},
 		{"cancelled", "", false, StatusCancelled}, {"cancelled_during", "", false, StatusCancelled},
 	} {
+		if predecessor && !slices.Contains([]string{"live", "live_busy", "live_faulted", "dead"}, tc.name) {
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			r, _ := removeFixture(t)
 			root, parent := r.Root, filepath.Dir(r.Root)
@@ -211,6 +226,13 @@ func TestStatusServiceHost(t *testing.T) {
 				removeServiceRecord(t, root, "systemd-user")
 				removeJSON(t, root, lease, record)
 			}
+			if predecessor {
+				d, err := cell.ServiceDescriptor()
+				removeMust(t, err)
+				removeDescribe(t, d, localcell.ServicePayload{Host: filepath.Join(root, "witself-service-host"),
+					Generation: removeID + "-1", Args: []string{}})
+				prepareStatusPredecessor(t, root)
+			}
 			// A staged change replaces one record by rename, as the host does.
 			stages, changed := t.TempDir(), map[string]removeEntry{}
 			stage := func(name string, value any) {
@@ -222,6 +244,11 @@ func TestStatusServiceHost(t *testing.T) {
 			want := StatusResult{InstallationID: removeID, AccountID: "account", State: tc.state, Ready: tc.ready, Endpoint: "http://127.0.0.1:16002"}
 			probes := int32(2)
 			switch tc.name {
+			case "live_faulted":
+				d, err := cell.ServiceDescriptor()
+				removeMust(t, err)
+				d.Faulted = true
+				removeJSON(t, root, removeDescriptor, d)
 			case "no_descriptor":
 				removeMust(t, os.Remove(filepath.Join(root, removeDescriptor)))
 			case "live_busy", "no_lease_busy":
@@ -343,6 +370,20 @@ func TestStatusServiceHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+func prepareStatusPredecessor(t *testing.T, root string) {
+	t.Helper()
+	prior, activateNext := removeStageWithSuccessor(t, root, nil)
+	journal, err := trust.InspectHandoff(t.Context(), root)
+	removeMust(t, err)
+	raw, ok := servicebinding.Encode(servicebinding.Record{Generation: prior.Generation,
+		ActivationRevision: journal.Generations[prior.Generation].Revision, Revision: 1})
+	if !ok {
+		t.Fatal("could not encode predecessor binding")
+	}
+	removeBinding(t, root, raw)
+	activateNext()
 }
 
 // A removal deletes pg/PG_VERSION before any other data. A stopped cell without

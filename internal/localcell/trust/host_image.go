@@ -56,14 +56,9 @@ func observeRunningHost(ctx context.Context, root, generation, executable string
 	if target != nil {
 		return checkHandover(root, before, target)
 	}
-	observed, err := observeHostStart(ctx, root, generation, executable)
+	observed, err := observeHostStartWithReaders(ctx, root, generation, executable, readHostIdentity, ReadChannelReceipt, &image)
 	if err != nil {
 		return HostStart{}, err
-	}
-	// The full observation read the records again, so the loaded program has to
-	// agree with that reading as well.
-	if observed.identity.Size != image.Size || observed.identity.Digest != image.Digest {
-		return HostStart{}, ReasonPayloadIdentity
 	}
 	return observed.HostStart, nil
 }
@@ -115,29 +110,35 @@ func readHostJournal(root string) (hostJournalRead, error) {
 	return result, nil
 }
 
-// decideHostStart returns S's receipt only when the caller must hand over.
-// Two nil results mean that the full observation must follow.
-func decideHostStart(journal HandoffJournal, generation, executable string, image HostIdentity, marked bool) (*ActivationReceipt, error) {
+func settledHostActivation(journal HandoffJournal) (string, HandoffRecord, error) {
 	active := ""
 	for name, row := range journal.Generations {
 		switch row.State {
 		case "activating":
-			return nil, ReasonHandoffTransition
+			return "", HandoffRecord{}, ReasonHandoffTransition
 		case "activated":
 			active = name
 		}
 	}
 	if active == "" {
-		return nil, ReasonHandoffTransition
+		return "", HandoffRecord{}, ReasonHandoffTransition
 	}
-	row := journal.Generations[active]
+	return active, journal.Generations[active], nil
+}
+
+// decideHostStart returns S's receipt only when the caller must hand over.
+// Two nil results mean that the full observation must follow.
+func decideHostStart(journal HandoffJournal, generation, executable string, image HostIdentity, marked bool) (*ActivationReceipt, error) {
+	active, row, err := settledHostActivation(journal)
+	if err != nil {
+		return nil, err
+	}
 	if generation == active && recordedHost(row.Receipt, executable, image) {
 		return nil, nil
 	}
 	if p := row.Predecessor; p.Generation == generation {
-		previous := journal.Generations[generation]
-		if (previous.State == "superseded" || previous.State == "retired") && previous.Revision == p.Revision &&
-			len(previous.Receipt.Args) == 0 && recordedHost(previous.Receipt, executable, image) {
+		if previous := predecessorReceipt(journal, *p); previous != nil &&
+			len(previous.Args) == 0 && recordedHost(previous, executable, image) {
 			if marked {
 				return nil, ReasonHandoverRepeated
 			}
@@ -145,6 +146,28 @@ func decideHostStart(journal HandoffJournal, generation, executable string, imag
 		}
 	}
 	return nil, ReasonPayloadIdentity
+}
+
+func predecessorReceipt(journal HandoffJournal, predecessor HandoffPredecessor) *ActivationReceipt {
+	row := journal.Generations[predecessor.Generation]
+	if (row.State == "superseded" || row.State == "retired") && row.Revision == predecessor.Revision {
+		return row.Receipt
+	}
+	return nil
+}
+
+func hostEntryMatches(root string, active Generation, entry installationEntryFound, previous *ActivationReceipt) bool {
+	if entry.kind != installationEntryValid {
+		return false
+	}
+	if entry.text == installationEntryText(active.Name, active.Host) {
+		return true
+	}
+	if previous == nil || !handoverReceipt(root, previous) {
+		return false
+	}
+	member, ok := strings.CutPrefix(previous.Host, root+string(filepath.Separator))
+	return ok && entry.text == member
 }
 
 func handoverReceipt(root string, receipt *ActivationReceipt) bool {
