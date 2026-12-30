@@ -34,7 +34,10 @@ type UpdateHostSession interface {
 type UpdateSession struct {
 	HostSession UpdateHostSession
 	Observe     func() (UpdateObservation, error)
-	Revalidate  func(expected HandoffJournal) error
+	// Names read the entry and the binding against the target's signed member.
+	ObserveNames  func(expected UpdateObservation, source, target string, member update.HostMember) (update.NextVersion, update.NextVersion, error)
+	SettleHandoff func(UpdateObservation) UpdateHandoffSettlement
+	Revalidate    func(expected HandoffJournal) error
 	// Projection requires a signed member when it relies on the target entry.
 	ProjectEntry       func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error
 	ProjectBinding     func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error
@@ -92,8 +95,9 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 	s.verification.state = cloneState(initial.Trust)
 	return work(UpdateSession{
 		HostSession: s,
-		Observe:     s.observe, Revalidate: s.revalidate,
-		ProjectEntry: s.projectEntry, ProjectBinding: s.projectBinding,
+		Observe:     s.observe, ObserveNames: s.observeNames, Revalidate: s.revalidate,
+		SettleHandoff: s.settleHandoff,
+		ProjectEntry:  s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
 		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
 		StageUpdate: s.stageUpdate,
@@ -177,6 +181,40 @@ func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previ
 	probe.update = true
 	probe.checkHolds = s.checkPublicationEffect
 	return s.withUpdatePublication(s.use, record, previous, next, false, settleManagedUpdateRecord(nil, updateSettlementProbe{managedPublicationProbe: probe}))
+}
+
+func (s *updateSession) settleHandoff(observation UpdateObservation) UpdateHandoffSettlement {
+	evidence := UpdatePublicationEvidence{Record: UpdatePublicationHandoff}
+	evidence.FirstError = s.use(func() error {
+		if observation.switchSeal == nil || observation.switchSeal.issuer != &s.switchIssuer || s.pair.PublicationAttempted() {
+			return ReasonStateInvalid
+		}
+		probe := updateSettlementProbe{managedPublicationProbe: managedPublicationProbe{update: true, checkHolds: s.checkPublicationEffect}}
+		return settleObservedUpdateRecord(s.writer.installationView, observation.handoffRecord, probe, &evidence)
+	})
+	return sealUpdateHandoff(observation, s.writer.root, evidence, s.use, s.checkPublicationEffect)
+}
+
+func settleObservedUpdateRecord(view *installationView, observed updateObservedRecord, probe updateSettlementProbe, evidence *UpdatePublicationEvidence) (err error) {
+	if err := probe.revalidateHolds(); err != nil {
+		return err
+	}
+	defer func() {
+		holdErr := probe.revalidateHolds()
+		evidence.Holds = holdErr == nil
+		if err == nil {
+			err = holdErr
+		}
+	}()
+	target, err := openUpdateRecordTarget(view, evidence.Record)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = target.root.Close() }()
+	defer func() { _ = target.dir.Close() }()
+	evidence.PriorPresent = true
+	evidence.Prior = sha256.Sum256([]byte(observed.bytes))
+	return settleManagedUpdateRecord(&observed, probe)(target, managedPublicationChange{}, evidence)
 }
 
 const managedSettlementBeforeFileSync = managedReopened + 1

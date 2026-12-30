@@ -1091,7 +1091,7 @@ func TestServiceBindingProjectionReaders(t *testing.T) {
 		"readInstallationEntry": {
 			"entry_unix.go expectInstallationEntry", "entry_unix.go installationEntryReferences", "entry_unix.go readRunningHostEntry",
 			"entry_unix.go republishInstallationEntry", "entry_unix.go writeInstallationEntry", "removal_unix.go Removal.checkEntries",
-			"update_project_linux.go updateSession.projectUpdateName",
+			"update_names_linux.go readUpdateNames", "update_project_linux.go updateSession.projectUpdateName",
 		},
 		"readServiceBinding": {
 			"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences",

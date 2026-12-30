@@ -163,6 +163,9 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	// The source's host session is a private interface, with no shipped selector.
 	helpers["RevalidateHostSession"] = true
 	helpers["RevalidateInstallation"] = true
+	for _, name := range []string{"ObserveNames", "SettleHandoff", "SettledHandoff"} {
+		helpers[name] = true
+	}
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
@@ -245,6 +248,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	transitionClosureValid := len(maintenanceTransitionContract(sourceText)) == 0
 	for name, file := range sources {
 		nextRefs := updateNextReferences(name, file, nextNames)
+		factRefs := updateBridgeFactReferences(file)
 		// The parser resolves lexical bindings even for snippets without imports
 		// or complete package types. Register declarations inside functions only;
 		// a package variable alias is never mistaken for a permitted local.
@@ -334,7 +338,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 					if child.Obj != nil {
 						declaration, _ = child.Obj.Decl.(ast.Node)
 					}
-					if (helpers[child.Name] || nextRefs[child]) && !locals[declaration] {
+					if (helpers[child.Name] || nextRefs[child] || factRefs[child]) && !locals[declaration] {
 						violations = append(violations, fmt.Sprintf("%s: %s references update helper %s", name, owner, child.Name))
 					}
 				}
@@ -802,6 +806,13 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_binding_health", `var result = update.Binding.ValidHealth`, "", true},
 		{"shipped_migration_measurement", `var result = update.MeasureMigration`, "", true},
 		{"shipped_next_update_step", `import candidate "` + updateNextImport + `"; var result = candidate.NextUpdateStep`, "", true},
+		{"shipped_handoff_selection_fact", `import facts "` + updateFactImport + `"; var result = facts.Selection`, "", true},
+		{"shipped_fact_through_selector", `import facts "` + updateFactImport + `"; var result = facts.Selection().Reason`, "", true},
+		{"shipped_stage_claims_fact", `import . "` + updateFactImport + `"; var result = Claims`, "", true},
+		{"shipped_name_facts", `func shipped(session any) { _ = session.ObserveNames }`, "", true},
+		{"shipped_handoff_settlement", `func shipped(session any) { _ = session.SettleHandoff }`, "", true},
+		{"shipped_settled_handoff", `func shipped(observation any) { _ = observation.SettledHandoff }`, "", true},
+		{"unrelated_fact_names", `func shipped(other any) { _, _ = other.Selection, other.Claims }`, "", false},
 		{"unrelated_next_command", `import "` + updateNextImport + `"; var result = receipt.NextCommand`, "", false},
 		{"shipped_update_custody_identifier", `var result = update.CustodyIdentifier`, "", true},
 		{"shipped_cold_host_revalidation", `func shipped(s any) { _ = s.RevalidateHostSession(nil, "") }`, "", true},

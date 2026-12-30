@@ -2,12 +2,12 @@ package trust
 
 import (
 	"context"
-	"crypto/sha256"
 	"os"
 	"sync"
 	"sync/atomic"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // WithUpdateHost reads the complete trust records of a starting installation.
@@ -65,40 +65,35 @@ func withUpdateHost(ctx context.Context, host *lockfile.Guard, pair UpdateOperat
 	revalidate := func(expected HandoffJournal) error {
 		return use(func() error { return revalidateUpdateJournal(ctx, root, expected, check) })
 	}
+	expectedNames := observation
+	observation.observeNames = func(source, target string, member update.HostMember) (entry, binding update.NextVersion, err error) {
+		err = use(func() error {
+			entry, binding, err = readUpdateNames(ctx, view, expectedNames, source, target, member, check)
+			return err
+		})
+		return entry, binding, err
+	}
 	probe.update = true
 	probe.checkHolds = func() error {
-		failed = check(ctx)
+		if pair.PublicationUnproved() {
+			return ReasonStateInvalid
+		}
+		if failed == nil {
+			failed = check(ctx)
+		}
 		return failed
 	}
 	settle := func(record UpdatePublicationRecord) (evidence UpdatePublicationEvidence) {
 		evidence.Record = record
-		evidence.FirstError = use(func() (err error) {
+		evidence.FirstError = use(func() error {
 			if pair.PublicationAttempted() {
 				return ReasonStateInvalid
 			}
-			if err := check(ctx); err != nil {
-				return err
-			}
-			defer func() {
-				holdErr := check(ctx)
-				evidence.Holds = failed == nil && holdErr == nil
-				if err == nil {
-					err = holdErr
-				}
-			}()
-			target, err := openUpdateRecordTarget(view, record)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = target.root.Close() }()
-			defer func() { _ = target.dir.Close() }()
 			observed := observation.trustRecord
 			if record == UpdatePublicationHandoff {
 				observed = observation.handoffRecord
 			}
-			evidence.PriorPresent = true
-			evidence.Prior = sha256.Sum256([]byte(observed.bytes))
-			return settleManagedUpdateRecord(&observed, probe)(target, managedPublicationChange{}, &evidence)
+			return settleObservedUpdateRecord(view, observed, probe, &evidence)
 		})
 		return evidence
 	}
@@ -114,5 +109,9 @@ func withUpdateHost(ctx context.Context, host *lockfile.Guard, pair UpdateOperat
 			result = failed
 		}
 	}()
+	observation.switchSeal = &updateObservationSeal{issuer: new(byte)}
+	observation.settleHandoff = func() UpdateHandoffSettlement {
+		return sealUpdateHandoff(observation, view.root, settle(UpdatePublicationHandoff), use, probe.checkHolds)
+	}
 	return work(observation, revalidate, settle)
 }

@@ -533,6 +533,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const discard = "internal/localcell/update/discard.go"
 	const result = "internal/localcell/update/result.go"
 	const claim = "internal/localcell/update/claim.go"
+	const bridge = "internal/localcell/update/bridge/bridge.go"
 	const claimStore = "internal/localcell/update_claim.go"
 	const progress = "internal/localcell/update_progress.go"
 	const sweep = "internal/localcell/trust/update_sweep_linux.go"
@@ -543,7 +544,6 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const landRunner = "internal/localcell/update_land_linux.go"
 	const landStore = "internal/localcell/update_store.go"
 	const binding = "internal/localcell/update/binding.go"
-	const bridge = "internal/localcell/update/bridge/bridge.go"
 	const plan = "internal/localcell/update_plan.go"
 	const projection = "internal/localcell/update/projection.go"
 	const trustProjection = "internal/localcell/trust/update_project_linux.go"
@@ -556,16 +556,16 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"FinalUpdateResult":     {result},
 		"MeasureMigration":      {migration},
 		"MigrationProgress":     {migration},
-		"ClassifyStageClaim":    {claim, claimStore, sweep, stage},
-		"StageClaim":            {claim, claimStore, progress, sweep, stage},
+		"ClassifyStageClaim":    {claim, claimStore, sweep, stage, bridge},
+		"StageClaim":            {claim, claimStore, progress, sweep, stage, bridge},
 		"StageTicket":           {claim, claimStore, progress, sweep},
-		"StageMember":           {claim, claimStore, sweep, session, stage},
-		"StageObservation":      {claim, claimStore, sweep, session, stage},
+		"StageMember":           {claim, claimStore, sweep, session, stage, bridge},
+		"StageObservation":      {claim, claimStore, sweep, session, stage, bridge},
 		"StageUnsealed":         {claim, sweep},
 		"SweepPlace":            {claim, claimStore, sweep},
 		"AtTicket":              {claim, sweep},
-		"PayloadTemporary":      {claim, sweep, stage},
-		"HostMember":            {binding, plan, session, trustProjection},
+		"PayloadTemporary":      {claim, sweep, stage, bridge},
+		"HostMember":            {binding, plan, session, trustProjection, "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
 		"EntryIdentity":         {binding, bridge, plan},
 		"EntryText":             {binding, plan, trustProjection},
 		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_transaction.go"},

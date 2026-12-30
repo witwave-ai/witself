@@ -24,7 +24,7 @@ import (
 // a closure or a function value cannot hide an effect. Follow methods through
 // selectors so the create parameter of a reader does not lead to a creator.
 func updateObservationReferences(files map[string]*ast.File, entry string) map[string]bool {
-	methodOwners := []string{"installationView", "unixPrivateRecordOps", "updateObservedRecordOps"}
+	methodOwners := []string{"installationView", "unixPrivateRecordOps", "updateObservedRecordOps", "UpdateObservation"}
 	if entry == "observe" {
 		methodOwners = append(methodOwners, "updateSession", "writerSession", "InstallationHold", "sessionFences")
 	} else {
@@ -114,6 +114,8 @@ func updateObservationEffect(entry, name string) string {
 		"O_WRONLY", "O_RDWR", "O_CREAT", "O_CREATE", "O_TRUNC", "O_APPEND",
 		"MarkPublicationAttempted", "MarkPublicationUnproved":
 		return "save"
+	case "Chtimes", "Utimes", "UtimesNano", "UtimesNanoAt":
+		return "set time"
 	case "publishRecord":
 		return "publication primitive"
 	case "publishUpdateRecord", "publishUpdateRecordWith":
@@ -147,9 +149,9 @@ func updateObservationEffect(entry, name string) string {
 	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting", "AcquireFirstUse", "Flock":
 		return "session"
 	}
-	if entry == "observe" {
+	if entry == "observe" || entry == "readUpdateNames" {
 		switch name {
-		case "WithUpdateHost", "withUpdateHost", "openUpdateRecordTarget", "settleManagedUpdateRecord", "updateSettlementProbe", "managedSettlementBeforeFileSync", "Sync", "syncDirectory":
+		case "WithUpdateHost", "withUpdateHost", "openUpdateRecordTarget", "settleManagedUpdateRecord", "settleObservedUpdateRecord", "SettleHandoff", "settleHandoff", "updateSettlementProbe", "managedSettlementBeforeFileSync", "Sync", "syncDirectory":
 			return "host settlement"
 		}
 	}
@@ -598,7 +600,7 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 					name := field.Names[0].Name
 					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" || name == "StageUpdate" {
 						name += " " + types.ExprString(field.Type)
-					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" {
+					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" {
 						name += " " + handoffGuardSyntax(field.Type)
 					}
 					fields = append(fields, name)
@@ -621,6 +623,45 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 	return fields, wiring
 }
 
+func TestUpdateNamesReadOnlyReachability(t *testing.T) {
+	const entry = "readUpdateNames"
+	files := entrySourceFiles(t)
+	references := updateObservationReferences(files, entry)
+	for _, name := range []string{"checkUpdateHandoff", "readObservedUpdateRecord", "decodeInstalledHandoff",
+		"projectionPair", "readInstallationEntry", "projectionEntryState", "projectionBindingState", "readServiceBinding", "readServiceDescriptor"} {
+		if !references[name] {
+			t.Errorf("%s does not reach %s", entry, name)
+		}
+	}
+	if got := updateObservationEffects(files, entry); len(got) != 0 {
+		t.Fatalf("%s reaches forbidden effects %q", entry, got)
+	}
+	const file = "update_names_linux.go"
+	raw, err := os.ReadFile(file)
+	requireInstallationPublishFixture(t, err)
+	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	const read = "if err := expected.checkUpdateHandoff(view.root); err != nil {"
+	for _, row := range []struct{ name, effect, want string }{
+		{"write", "_ = saveHandoff", "save"},
+		{"sync", "_ = syncDirectory", "host settlement"},
+		{"time", "_ = os.Chtimes", "set time"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			mutant := strings.Replace(source, read, row.effect+"\n\t"+read, 1)
+			if mutant == source {
+				t.Fatal("names read boundary is missing")
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				mutated := maps.Clone(files)
+				mutated[file] = entrySourceParse(t, file, strings.ReplaceAll(mutant, "\n", ending))
+				if got := updateObservationEffects(mutated, entry); !slices.Equal(got, []string{row.want}) {
+					t.Fatalf("names mutation effects = %q, want %q", got, row.want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	const name = "update_session_linux.go"
 	raw, err := os.ReadFile(name)
@@ -629,13 +670,16 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	const switchSignature = "func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult"
 	const singleCheckSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult"
 	const projectionSignature = " func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error"
-	wantFields := []string{"HostSession UpdateHostSession", "Observe", "Revalidate", "ProjectEntry" + projectionSignature, "ProjectBinding" + projectionSignature,
+	wantFields := []string{"HostSession UpdateHostSession", "Observe",
+		"ObserveNames func(expected UpdateObservation, source, target string, member update.HostMember) (update.NextVersion, update.NextVersion, error)",
+		"SettleHandoff func(UpdateObservation) UpdateHandoffSettlement", "Revalidate", "ProjectEntry" + projectionSignature, "ProjectBinding" + projectionSignature,
 		"ObserveStages func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)",
 		"Sweep func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)",
 		"GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)",
 		"StageUpdate func(UpdateStageRequest) (Generation, error)",
 		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature}
-	wantWiring := []string{"HostSession=s", "Observe=s.observe", "Revalidate=s.revalidate", "ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
+	wantWiring := []string{"HostSession=s", "Observe=s.observe", "ObserveNames=s.observeNames", "Revalidate=s.revalidate", "SettleHandoff=s.settleHandoff",
+		"ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
 		"PublishActivationIntent=s.publishActivationIntent", "PublishActivationCommit=s.publishActivationCommit",
 		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity", "StageUpdate=s.stageUpdate"}
 	fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, source))
@@ -648,6 +692,8 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"second_capability", "type UpdateSession struct {", "type UpdateSession struct {\n\tSave func() error"},
 		{"untyped_host_session", "UpdateHostSession\n", "any\n"},
 		{"unreviewed_observer", "s.observe,", "s.uncheckedObservation,"},
+		{"unreviewed_names_observer", "s.observeNames", "s.uncheckedNames"},
+		{"unreviewed_handoff_settlement", "s.settleHandoff", "s.uncheckedSettlement"},
 		{"entry_wired_to_binding", "s.projectEntry", "s.projectBinding"},
 		{"binding_wired_to_entry", "s.projectBinding", "s.projectEntry"},
 		{"entry_without_member", "ProjectEntry      " + projectionSignature, "ProjectEntry func(HandoffJournal, string, string, update.ProjectionSide) error"},

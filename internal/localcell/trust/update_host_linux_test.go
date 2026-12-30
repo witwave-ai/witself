@@ -836,3 +836,33 @@ func TestUpdateHostSettleSyncFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateHostHandoffSettlementScope(t *testing.T) {
+	root, _, _, _ := updateReadFixture(t)
+	host, pair := updateHostFixture(t, root)
+	var first UpdateObservation
+	var settlement UpdateHandoffSettlement
+	requireInstallationPublishFixture(t, WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
+		func(obs UpdateObservation, _ func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+			first, settlement = obs, obs.SettleHandoff()
+			requireInstallationPublishFixture(t, settlement.FirstError)
+			if _, ok := obs.SettledHandoff(settlement); !ok {
+				t.Fatal("host did not recognize its own active settlement")
+			}
+			t.Run("other_holder", func(t *testing.T) {
+				requireInstallationPublishFixture(t, WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
+					func(other UpdateObservation, _ func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+						if _, ok := other.SettledHandoff(settlement); ok {
+							t.Fatal("host accepted another active callback's settlement of the same file")
+						}
+						return nil
+					}))
+			})
+			return nil
+		}))
+	t.Run("closed_callback", func(t *testing.T) {
+		if _, ok := first.SettledHandoff(settlement); ok {
+			t.Fatal("host settlement escaped its closed callback")
+		}
+	})
+}

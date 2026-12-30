@@ -53,6 +53,7 @@ const (
 	NextIntent            NextSelection = "intent"
 	NextCommit            NextSelection = "commit"
 	NextDiscarded         NextSelection = "explicit discard"
+	NextOtherSelection    NextSelection = "other"
 	NextNever             NextPrograms  = "never launched"
 	NextRestricted        NextPrograms  = "restricted departure due"
 	NextPrivatePG         NextPrograms  = "private departure due"
@@ -232,6 +233,8 @@ func NextUpdateStep(f NextFacts) (NextStep, NextReason) {
 		f.Selection == NextDiscarded && count == 16 ||
 		forward && count >= 16 && count <= 18
 	switch {
+	case f.Selection == NextOtherSelection:
+		return NextHold, nextSelection
 	case f.Selection == "" || count < 0:
 		return NextUnfinished, nextSelection
 	case f.Selection == NextIntent && count == 16:

@@ -535,3 +535,63 @@ func TestUpdateProjectionCapabilityScope(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateSessionHandoffSettlementScope(t *testing.T) {
+	root, _, _, _ := updateReadFixture(t)
+	marker, pair := updateSessionHolds(t, root)
+	path := filepath.Join(root, "payload", "handoff.json")
+	var first UpdateObservation
+	var firstSettlement UpdateHandoffSettlement
+	err := WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(session UpdateSession, _ TrustState) error {
+		var err error
+		first, err = session.Observe()
+		requireInstallationPublishFixture(t, err)
+		firstSettlement = session.SettleHandoff(first)
+		requireInstallationPublishFixture(t, firstSettlement.FirstError)
+		edited := first
+		edited.Journal.Revision++
+		if journal, ok := edited.SettledHandoff(firstSettlement); !ok || journal.Revision != first.Journal.Revision {
+			t.Fatal("settlement did not identify the exact decoded bytes")
+		}
+		raw, err := os.ReadFile(path)
+		requireInstallationPublishFixture(t, err)
+		temp, old := path+".replacement", path+".old"
+		requireInstallationPublishFixture(t, os.WriteFile(temp, raw, 0o600))
+		requireInstallationPublishFixture(t, os.Rename(path, old))
+		requireInstallationPublishFixture(t, os.Rename(temp, path))
+
+		second, err := session.Observe()
+		requireInstallationPublishFixture(t, err)
+		secondSettlement := session.SettleHandoff(second)
+		requireInstallationPublishFixture(t, secondSettlement.FirstError)
+		if _, ok := second.SettledHandoff(secondSettlement); !ok {
+			t.Fatal("replacement did not settle under its own observation")
+		}
+		t.Run("replaced_after_settlement", func(t *testing.T) {
+			if _, ok := first.SettledHandoff(firstSettlement); ok {
+				t.Fatal("the first settlement survived exchange of the file")
+			}
+		})
+		t.Run("other_file_evidence", func(t *testing.T) {
+			requireInstallationPublishFixture(t, os.Rename(path, temp))
+			requireInstallationPublishFixture(t, os.Rename(old, path))
+			if _, ok := second.SettledHandoff(firstSettlement); ok {
+				t.Fatal("observation of a different inode accepted the first settlement")
+			}
+			requireInstallationPublishFixture(t, os.Rename(temp, path))
+		})
+		t.Run("publication_unproved", func(t *testing.T) {
+			pair.MarkPublicationUnproved()
+			if _, ok := second.SettledHandoff(secondSettlement); ok {
+				t.Fatal("settlement gave a reading under a publication-unproved hold")
+			}
+		})
+		return nil
+	})
+	requireInstallationPublishFixture(t, err)
+	t.Run("closed_callback", func(t *testing.T) {
+		if _, ok := first.SettledHandoff(firstSettlement); ok {
+			t.Fatal("command settlement survived the end of the callback")
+		}
+	})
+}

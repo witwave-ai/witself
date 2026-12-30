@@ -32,6 +32,24 @@ func TestNextUpdateCuts(t *testing.T) {
 	}
 }
 
+func TestNextUpdateOtherSelection(t *testing.T) {
+	for _, operation := range []NextOperation{NextOpen, NextClosedAbort, NextClosedForward} {
+		t.Run(string(operation), func(t *testing.T) {
+			facts := nextOldInput()
+			facts.Operation, facts.Selection = operation, NextOtherSelection
+			if operation != NextOpen {
+				facts.Fence = NextFenceAbsent
+			}
+			for _, count := range []NextCount{facts.Events, 0} {
+				facts.Events = count
+				if step, reason := NextUpdateStep(facts); step != NextHold || reason != nextSelection {
+					t.Fatalf("selection refusal with %d encoded events gave %v (%q), want hold (%q)", count, step, reason, nextSelection)
+				}
+			}
+		})
+	}
+}
+
 func TestNextUpdateUnobservedFacts(t *testing.T) {
 	for _, row := range nextCuts() {
 		t.Run(row.id, func(t *testing.T) {

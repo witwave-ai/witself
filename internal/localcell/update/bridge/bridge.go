@@ -237,3 +237,35 @@ func Handoff(plan HandoffPlan, observed trust.HandoffJournal, evidence HandoffEv
 		journal: current, before: previous, rows: rows,
 	}, ""
 }
+
+// Claims reduces a complete staging census to the first obligation of an abort.
+// A nil census represents an unread observation.
+func Claims(operation string, members map[string]update.StageMember, observations map[string]update.StageObservation) update.NextProof {
+	if observations == nil || operation == "" {
+		return 0
+	}
+	for name := range members {
+		if _, observed := observations[name]; !observed {
+			return update.NextOther
+		}
+	}
+	proof := update.NextExact
+	for name, obs := range observations {
+		member := members[name]
+		member.Temporary = member.Temporary || obs.PayloadTemporary
+		obs.Actor = operation
+		_, step := update.ClassifyStageClaim(member, obs, true)
+		if step == update.StageRefuse {
+			return update.NextOther
+		}
+		if !slices.ContainsFunc(member.Claims, func(claim update.StageClaim) bool { return claim.Operation == operation }) {
+			continue
+		}
+		if !obs.OriginalSynced || !obs.TicketSynced {
+			proof = update.NextUnsynced
+		} else if step == update.StageConsume && proof != update.NextUnsynced {
+			proof = update.NextPending
+		}
+	}
+	return proof
+}

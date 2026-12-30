@@ -4,10 +4,13 @@ package trust
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // UpdateFileIdentity identifies a file in an observation without retaining a handle.
@@ -31,7 +34,66 @@ type UpdateObservation struct {
 	Activating     string
 	handoffRecord  updateObservedRecord
 	trustRecord    updateObservedRecord
+	observeNames   func(string, string, update.HostMember) (update.NextVersion, update.NextVersion, error)
 	switchSeal     *updateObservationSeal
+	settleHandoff  func() UpdateHandoffSettlement
+}
+
+// UpdateHandoffSettlement binds publication evidence to the settled file and callback.
+type UpdateHandoffSettlement struct {
+	UpdatePublicationEvidence
+	issuer *byte
+	record updateObservedRecord
+	check  func() error
+}
+
+// SettleHandoff settles the starting host's observed journal.
+func (o UpdateObservation) SettleHandoff() UpdateHandoffSettlement {
+	if o.settleHandoff == nil {
+		return UpdateHandoffSettlement{UpdatePublicationEvidence: UpdatePublicationEvidence{FirstError: ReasonStateInvalid}}
+	}
+	return o.settleHandoff()
+}
+
+// SettledHandoff decodes the exact settled journal under the current hold.
+func (o UpdateObservation) SettledHandoff(settlement UpdateHandoffSettlement) (HandoffJournal, bool) {
+	want := UpdatePublicationEvidence{Record: UpdatePublicationHandoff, PriorPresent: true, Holds: true,
+		Prior: sha256.Sum256([]byte(o.handoffRecord.bytes)), Stages: UpdatePublicationStages{
+			FileSynced: true, ParentOpened: true, ParentSynced: true, Reopened: true,
+		}}
+	if o.switchSeal == nil || settlement.issuer != o.switchSeal.issuer || settlement.record != o.handoffRecord ||
+		settlement.check == nil || settlement.UpdatePublicationEvidence != want {
+		return HandoffJournal{}, false
+	}
+	journal, err := decodeInstalledHandoff([]byte(o.handoffRecord.bytes))
+	if err != nil || settlement.check() != nil {
+		return HandoffJournal{}, false
+	}
+	return journal, true
+}
+
+func sealUpdateHandoff(o UpdateObservation, root string, evidence UpdatePublicationEvidence, use func(func() error) error, check func() error) UpdateHandoffSettlement {
+	s := UpdateHandoffSettlement{UpdatePublicationEvidence: evidence}
+	if evidence.FirstError == nil {
+		s.issuer, s.record = o.switchSeal.issuer, o.handoffRecord
+		s.check = func() error {
+			return use(func() error {
+				if err := check(); err != nil {
+					return err
+				}
+				return errors.Join(o.checkUpdateHandoff(root), check())
+			})
+		}
+	}
+	return s
+}
+
+func (o UpdateObservation) checkUpdateHandoff(root string) error {
+	bytes, identity, err := readObservedUpdateRecord(filepath.Join(root, "payload"), "handoff.json")
+	if err == nil && o.handoffRecord != (updateObservedRecord{bytes: string(bytes), identity: identity}) {
+		return ReasonStateInvalid
+	}
+	return err
 }
 
 type updateObservationSeal struct {

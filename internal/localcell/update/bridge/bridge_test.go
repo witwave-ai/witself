@@ -61,12 +61,17 @@ func bridgeReceipt(root string, member trust.HandoffHostMember) *trust.Activatio
 }
 
 func bridgeFixture(meaning update.HandoffMeaning, prestaged bool) (HandoffPlan, trust.HandoffJournal, HandoffEvidence) {
-	evidence := HandoffEvidence{
-		Root:  "/install",
-		Trust: trust.StateSnapshot{RootSequence: 5, DelegationSequence: 8, Installed: make(map[string]trust.InstalledRecord)},
-	}
+	root := "/install"
 	if runtime.GOOS == "windows" {
-		evidence.Root = `C:\install`
+		root = `C:\install`
+	}
+	return bridgeFixtureAt(meaning, prestaged, root)
+}
+
+func bridgeFixtureAt(meaning update.HandoffMeaning, prestaged bool, root string) (HandoffPlan, trust.HandoffJournal, HandoffEvidence) {
+	evidence := HandoffEvidence{
+		Root:  root,
+		Trust: trust.StateSnapshot{RootSequence: 5, DelegationSequence: 8, Installed: make(map[string]trust.InstalledRecord)},
 	}
 	source := bridgeAnchor(evidence.Trust, "2", 2)
 	target := bridgeAnchor(evidence.Trust, "3", 3)
@@ -518,5 +523,18 @@ func TestBridgeHandoffStagedHistoryAndCopy(t *testing.T) {
 	afterCurrent, afterBefore, afterRows := bridge.Images()
 	if gotCurrent != afterCurrent || gotBefore != afterBefore || gotRows != afterRows {
 		t.Fatal("returned evidence shares input storage")
+	}
+}
+
+func TestClaimsCensusCoverage(t *testing.T) {
+	members := map[string]update.StageMember{"one": {}}
+	if got := Claims("update", members, nil); got != 0 {
+		t.Fatalf("unread census = %d, want unread", got)
+	}
+	if got := Claims("update", nil, map[string]update.StageObservation{}); got != update.NextExact {
+		t.Fatalf("empty census = %d, want exact", got)
+	}
+	if got := Claims("update", members, map[string]update.StageObservation{}); got != update.NextOther {
+		t.Fatalf("unread named member = %d, want other", got)
 	}
 }
