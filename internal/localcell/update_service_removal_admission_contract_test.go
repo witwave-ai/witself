@@ -32,7 +32,7 @@ func removalDestructiveCall(call *ast.CallExpr) bool {
 	case "command":
 		for _, argument := range call.Args {
 			switch admissionNodeText(argument) {
-			case `"disable"`, `"bootout"`, `"/Delete"`, `"daemon-reload"`:
+			case `"disable"`, `"bootout"`, `"/Delete"`, `"daemon-reload"`, `"reset-failed"`:
 				return true
 			}
 		}
