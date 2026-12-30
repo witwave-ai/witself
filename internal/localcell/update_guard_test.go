@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -121,6 +122,11 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			continue
 		}
 		sources[name] = file
+		for _, imported := range file.Imports {
+			if path, _ := strconv.Unquote(imported.Path.Value); path == updateProbeImport {
+				violations = append(violations, name+": imports the private update probe")
+			}
+		}
 		if !isUpdateFile(name) {
 			continue
 		}
@@ -443,6 +449,23 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 						t.Fatalf("flagged = %v, want %v: %v", got, tc.flagged, violations)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestUpdateFoundationGuardProbeImport(t *testing.T) {
+	for _, row := range []struct{ name, alias string }{{"default", ""}, {"renamed", "private "}, {"dot", ". "}, {"blank", "_ "}} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n",
+				"shipped.go":      "package localcell\nimport " + row.alias + strconv.Quote(updateProbeImport) + "\n",
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				violations := updateFoundationViolations(referencesEnding(sources, ending))
+				if !slices.Equal(violations, []string{"shipped.go: imports the private update probe"}) {
+					t.Fatalf("line ending %q: want the private probe import violation, got %v", ending, violations)
+				}
 			}
 		})
 	}

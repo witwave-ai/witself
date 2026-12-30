@@ -497,6 +497,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 const (
 	updateProbePath        = "internal/localcell/update/probe"
 	updateProbeImport      = "github.com/witwave-ai/witself/" + updateProbePath
+	updateLiveProbeFile    = updateProbePath + "/live.go"
 	updateProbeServerEntry = "cmd/witself-server/update_restricted_entry.go"
 	updateProbeServerRole  = "cmd/witself-server/update_restricted_probe.go"
 	updateProbeWorkerEntry = "cmd/witself-worker/update_restricted_entry.go"
@@ -508,6 +509,9 @@ func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, 
 	}
 	for _, imported := range file.Imports {
 		name, _ := strconv.Unquote(imported.Path.Value)
+		if path == updateLiveProbeFile && (imported.Name != nil || !slices.Contains(updateLiveProbeImports, name)) {
+			report("%s: live update judgement imports %s", fset.PositionFor(imported.Pos(), false), name)
+		}
 		if strings.HasPrefix(path, updateProbePath+"/") {
 			switch name {
 			case "github.com/witwave-ai/witself/internal/store", "github.com/witwave-ai/witself/internal/localcell",
@@ -520,6 +524,46 @@ func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, 
 			report("%s: private update probe import outside its restricted entry", fset.PositionFor(imported.Pos(), false))
 		}
 	}
+}
+
+func updateLiveProbeName(name string) bool {
+	return strings.HasPrefix(name, "Live") || strings.HasPrefix(name, "live") || slices.Contains(updateLiveProbeNames, name)
+}
+
+func checkUpdateLiveProbeReferences(report func(string, ...any), fset *token.FileSet, path string, declaration ast.Node) {
+	if path != updateLiveProbeFile {
+		ast.Inspect(declaration, func(node ast.Node) bool {
+			if id, ok := node.(*ast.Ident); ok && updateLiveProbeName(id.Name) {
+				report("%s: live update judgement member %s outside live.go", fset.PositionFor(id.Pos(), false), id.Name)
+			}
+			return true
+		})
+		return
+	}
+	if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "init" {
+		report("%s: live update judgement has init", fset.PositionFor(fn.Pos(), false))
+	}
+	if value, ok := declaration.(*ast.ValueSpec); ok {
+		for _, initializer := range value.Values {
+			ast.Inspect(initializer, func(node ast.Node) bool {
+				switch node := node.(type) {
+				case *ast.FuncLit:
+					return false
+				case *ast.CallExpr:
+					report("%s: live update judgement calls code at package initialization", fset.PositionFor(node.Pos(), false))
+				}
+				return true
+			})
+		}
+	}
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok {
+			if id, ok := selector.X.(*ast.Ident); ok && id.Name == "time" && selector.Sel.Name != "Time" && selector.Sel.Name != "Duration" {
+				report("%s: live update judgement uses time.%s", fset.PositionFor(selector.Pos(), false), selector.Sel.Name)
+			}
+		}
+		return true
+	})
 }
 
 func updateProbeServerRoleBound(file *ast.File) bool {
@@ -544,6 +588,9 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 	directory, file := path[:slash], path[slash:]
 	var wrapper, role string
 	switch directory {
+	case updateProbePath + "/":
+		checkUpdateLiveProbeReferences(report, fset, path, declaration)
+		return
 	case "cmd/witself-server/":
 		wrapper, role = "runServerEntry", "updateProbeServerRole"
 	case "cmd/witself-worker/":
@@ -637,11 +684,51 @@ return ordinary()
 		}
 		rows = append(rows, fixture{member, updateProbeWorkerEntry, forward + declaration + member + "\n", "private proof member " + member + " outside its role's restricted entry"})
 	}
+	rows = append(rows, fixture{"live_judge", updateProbeWorkerEntry, forward + "var _ = probe.NewLiveJudge\n", "private proof member NewLiveJudge outside its role's restricted entry"})
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				fset := token.NewFileSet()
 				file, err := parser.ParseFile(fset, row.path, strings.ReplaceAll(header+row.statements, "\n", ending), parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var diagnostics []string
+				report := func(format string, args ...any) { diagnostics = append(diagnostics, fmt.Sprintf(format, args...)) }
+				checkUpdateProbeBoundary(report, fset, row.path, file)
+				for _, declaration := range file.Decls {
+					referencesDeclarations(declaration, func(owner string, node ast.Node) {
+						checkUpdateProbeReferences(report, fset, row.path, owner, node)
+					})
+				}
+				if row.want == "" && len(diagnostics) == 0 || row.want != "" && len(diagnostics) == 1 && strings.HasSuffix(diagnostics[0], ": "+row.want) {
+					continue
+				}
+				t.Errorf("line ending %q: want only %q, got %v", ending, row.want, diagnostics)
+			}
+		})
+	}
+}
+
+func TestUpdateLiveProbeReferenceFixtures(t *testing.T) {
+	for _, row := range []struct{ name, path, source, want string }{
+		{"pure", updateLiveProbeFile, `import "time"; func judge(now time.Time) { _ = now }`, ""},
+		{"file", updateLiveProbeFile, `import "os"`, "live update judgement imports os"},
+		{"network", updateLiveProbeFile, `import "net"`, "live update judgement imports net"},
+		{"process", updateLiveProbeFile, `import "os/exec"`, "live update judgement imports os/exec"},
+		{"alias", updateLiveProbeFile, `import clock "time"`, "live update judgement imports time"},
+		{"clock", updateLiveProbeFile, `import "time"; func judge() { _ = time.Now }`, "live update judgement uses time.Now"},
+		{"init", updateLiveProbeFile, `func init() {}`, "live update judgement has init"},
+		{"initializer", updateLiveProbeFile, `var judge = makeJudge()`, "live update judgement calls code at package initialization"},
+		{"sibling_call", updateProbePath + "/hold.go", `func shipped() { _ = NewLiveJudge }`, "live update judgement member NewLiveJudge outside live.go"},
+		{"sibling_evidence", updateProbePath + "/entry.go", `var _ = LiveEvidence{}`, "live update judgement member LiveEvidence outside live.go"},
+		{"sibling_private", updateProbePath + "/probe.go", `func forged() { _ = liveRecord{} }`, "live update judgement member liveRecord outside live.go"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				fset := token.NewFileSet()
+				source := "package probe" + ending + row.source + ending
+				file, err := parser.ParseFile(fset, row.path, source, parser.SkipObjectResolution)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -2,6 +2,17 @@ package localcell
 
 import "strings"
 
+// The coordinator's plan, judgement and evidence stay in live.go. Its Live and
+// live prefixes reserve types, reasons and helpers alongside these entry names.
+var updateLiveProbeNames = strings.Fields(`
+BeforeIntent BeforeCommit NewLiveJudge ReadLiveEvidence
+`)
+
+// The live judgement reads caller-supplied bytes and times.
+var updateLiveProbeImports = strings.Fields(`
+bytes crypto/sha256 encoding/base64 encoding/json io math time
+`)
+
 // packageReferencesGuarded is the closed guarded set, by declaration. Openers
 // open or read a name and can wait on or follow what stands there, or return a
 // handle no check has seen; escape hatches reach code by value, name or
