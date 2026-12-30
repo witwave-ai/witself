@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 )
 
 type updatePublicationFixture struct {
@@ -422,6 +423,58 @@ func TestUpdateRecordFreshSettlement(t *testing.T) {
 				return nil
 			})
 			managedTestOK(t, err)
+		})
+	}
+}
+
+func TestUpdateHostSettlesPublicationInterruptedAfterRename(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		record UpdatePublicationRecord
+	}{
+		{"handoff", UpdatePublicationHandoff},
+		{"trust", UpdatePublicationTrustState},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdatePublicationFixture(t, row.record)
+			cut := errors.New("publication interrupted after rename")
+			managedTestOK(t, f.session(t, nil, func(session *updateSession) error {
+				evidence := session.publishUpdateRecord(f.record, f.previous, f.next, managedPublicationProbe{at: func(point managedPublicationPoint) error {
+					if point == managedRenamed {
+						return cut
+					}
+					return nil
+				}})
+				if evidence.FirstError != cut || !evidence.Stages.Renamed || evidence.Stages.ParentSynced {
+					t.Fatal("the cut did not leave a visible rename without a parent sync")
+				}
+				return nil
+			}))
+
+			cell, err := localcell.New(localcell.Config{Root: f.root})
+			managedTestOK(t, err)
+			host, pair := updateHostGuard(t, f.root), updateHostPair(t, cell)
+			locations := InstallationFenceLocations(f.root)
+			for _, location := range locations[:len(locations)-1] {
+				guard, err := lockfile.AcquireExisting(t.Context(), location.Dir, location.Name)
+				managedTestOK(t, err)
+				t.Cleanup(func() { managedTestOK(t, guard.Close()) })
+			}
+
+			before := installationSnapshot(t, f.root)
+			managedTestOK(t, WithUpdateHost(t.Context(), host, pair, f.root, testInstallationID,
+				func(_ UpdateObservation, _ func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+					evidence := settle(f.record)
+					want := UpdatePublicationStages{FileSynced: true, ParentOpened: true, ParentSynced: true, Reopened: true}
+					if evidence.FirstError != nil || !evidence.Holds || evidence.Attempt != 0 || evidence.Stages != want {
+						t.Fatal("the starting host could not settle the surviving rename under its holds")
+					}
+					if evidence.Prior != sha256.Sum256(f.next) {
+						t.Fatal("the starting host certified a different image from the surviving rename")
+					}
+					return nil
+				}))
+			requireUnchangedInstallation(t, f.root, before)
 		})
 	}
 }

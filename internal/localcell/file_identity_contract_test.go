@@ -413,8 +413,8 @@ func drillCopyRecordLive(source []byte) bool {
 const updateHostReadFile = "trust/update_host_linux.go"
 const updateHostViewRelease = "defer func() { _ = view.release() }()"
 
-// The view owns the root and marker descriptors through both the first read
-// and the callback's revalidation. Its release is deferred before either.
+// The view owns the root and marker descriptors through the first read and
+// both scoped steps. Its release is deferred before the first read.
 func updateHostViewLive(source []byte) bool {
 	lf := strings.ReplaceAll(string(source), "\r\n", "\n")
 	last := -1
@@ -422,7 +422,7 @@ func updateHostViewLive(source []byte) bool {
 		"view, err := openInstallationView(root, os.Lstat)",
 		updateHostViewRelease,
 		"readUpdateTrust(ctx, view, check)",
-		"return work(observation, revalidate)",
+		"return work(observation, revalidate, settle)",
 	} {
 		at := strings.Index(lf, boundary)
 		if strings.Count(lf, boundary) != 1 || at <= last {

@@ -319,6 +319,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const host = "internal/localcell/trust/update_host_linux.go"
 	const reader = "internal/localcell/trust/update_read.go"
+	const handoff = "internal/localcell/trust/handoff.go"
 	const switchSet = "internal/localcell/trust/update_switch.go"
 	const trustBudget = "internal/localcell/trust/update_budget.go"
 	const pairBudget = "internal/localcell/update/budget.go"
@@ -405,19 +406,22 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						trustEntry := path == session && (owner == "revalidateUpdateOperationPair" || owner == "UpdateOperationPair")
 						processLauncher := path == process && owner == "updateProcessHolds"
 						referenced = !ownerReader && !journalWriter && !progressSettlement && !coldReader && !trustEntry && !processLauncher
-					case "MarkPublicationAttempted", "PublicationAttempted":
+					case "MarkPublicationAttempted":
 						referenced = path != session || owner != "UpdateOperationPair" && owner != "(*updateSession).withUpdatePublication"
+					case "PublicationAttempted":
+						referenced = (path != session || owner != "UpdateOperationPair" && owner != "(*updateSession).withUpdatePublication") &&
+							(path != host || owner != "withUpdateHost")
 					case "UpdateOperationPair":
 						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair", "missingUpdateOperationPair", "revalidateUpdateOperationPair", "WithUpdateSession", "updateSession"}, owner)) &&
-							(path != host || owner != "WithUpdateHost")
+							(path != host || owner != "WithUpdateHost" && owner != "withUpdateHost")
 					case "missingUpdateOperationPair", "revalidateUpdateOperationPair":
 						referenced = (path != session || owner != id.Name && owner != "WithUpdateSession") &&
-							(path != host || owner != "WithUpdateHost")
+							(path != host || owner != "withUpdateHost")
 					case "UpdateHostSession", "HostSession", "RevalidateHostSession":
 						coldHost := id.Name == "RevalidateHostSession" && path == cold && (owner == "updateColdHostSession" || owner == "(updateColdSource).checkUpdateColdHolds")
 						referenced = !coldHost && (path != session || !slices.Contains([]string{"UpdateHostSession", "UpdateSession", "WithUpdateSession", "(*updateSession).RevalidateHostSession"}, owner))
 					case "RevalidateAt":
-						referenced = path != host || owner != "WithUpdateHost"
+						referenced = path != host || owner != "withUpdateHost"
 					case "updateSettled":
 						// No step settles an operation yet, so nothing may attest it.
 						settledParameter := path == terminal && owner == "(updateStore).advanceUpdateTerminal" && isFunction &&
@@ -434,10 +438,35 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateSession":
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
 					case "readUpdateTrust":
-						referenced = (path != session || owner != "(*updateSession).observe") && (path != host || owner != "WithUpdateHost")
+						referenced = (path != session || owner != "(*updateSession).observe") && (path != host || owner != "withUpdateHost")
 					case "revalidateUpdateJournal":
 						referenced = (path != session || owner != "(*updateSession).revalidate") &&
-							(path != host || owner != "WithUpdateHost") && (path != projection || owner != "(*updateSession).projectionCheck")
+							(path != host || owner != "withUpdateHost") && (path != projection || owner != "(*updateSession).projectionCheck")
+					case "withUpdateHost":
+						referenced = path != host || owner != "WithUpdateHost" && (owner != id.Name || !isFunction || id != function.Name)
+					case "openUpdateRecordTarget", "settleManagedUpdateRecord":
+						sessionCaller := owner == "(*updateSession).withUpdatePublication" && id.Name == "openUpdateRecordTarget" ||
+							owner == "(*updateSession).settleUpdateRecord" && id.Name == "settleManagedUpdateRecord"
+						referenced = (path != session || !sessionCaller && (owner != id.Name || !isFunction || id != function.Name)) &&
+							(path != host || owner != "withUpdateHost")
+					case "updateSettlementProbe":
+						referenced = (path != session || !slices.Contains([]string{id.Name, "settleManagedUpdateRecord", "(*updateSession).settleUpdateRecord"}, owner)) &&
+							(path != host || owner != "WithUpdateHost" && owner != "withUpdateHost")
+					case "managedSettlementBeforeFileSync":
+						referenced = path != session || owner != id.Name && owner != "settleManagedUpdateRecord"
+					case "updateObservedRecord":
+						referenced = (path != reader || !slices.Contains([]string{id.Name, "UpdateObservation", "readUpdateTrust"}, owner)) &&
+							(path != host || owner != "withUpdateHost") && (path != session || owner != "settleManagedUpdateRecord")
+					case "updateObservedRecordOps":
+						referenced = path != reader || !slices.Contains([]string{id.Name, "(*updateObservedRecordOps).inspectHandle", "readObservedUpdateRecord"}, owner)
+					case "handoffRecord", "trustRecord":
+						referenced = (path != reader || owner != "UpdateObservation" && owner != "readUpdateTrust") &&
+							(path != host || owner != "withUpdateHost")
+					case "readObservedUpdateRecord", "decodeObservedUpdateTrust":
+						referenced = path != reader || owner != "readUpdateTrust" && (owner != id.Name || !isFunction || id != function.Name)
+					case "decodeInstalledHandoff":
+						referenced = (path != handoff || owner != "loadHandoff" && (owner != id.Name || !isFunction || id != function.Name)) &&
+							(path != reader || owner != "readUpdateTrust")
 					case "publishUpdateRecord", "settleUpdateRecord":
 						referenced = path != session || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name
 					case "withUpdatePublication":
@@ -446,14 +475,15 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(owner != "(*updateSession).withUpdatePublication" || !isFunction || id != function.Name))
 					case "checkHolds":
 						referenced = (path != publication || owner != "managedPublicationProbe" && owner != "(*managedPublicationProbe).revalidateHolds") &&
-							(path != session || owner != "(*updateSession).publishUpdateRecord" && owner != "(*updateSession).settleUpdateRecord")
+							(path != session || owner != "(*updateSession).publishUpdateRecord" && owner != "(*updateSession).settleUpdateRecord") &&
+							(path != host || owner != "withUpdateHost")
 					case "checkPublicationEffect":
 						referenced = path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecord",
 							"(*updateSession).settleUpdateRecord", "(*updateSession).checkPublicationEffect"}, owner)
 					case "revalidateHolds":
 						referenced = (path != publication || !slices.Contains([]string{"(*managedPublicationProbe).revalidateHolds", "(*managedRecordTarget).createPending",
 							"(*managedRecordTarget).publishRecord", "(*managedRecordTarget).afterFailure", "(*managedRecordTarget).syncDirectory"}, owner)) &&
-							(path != session || owner != "(*updateSession).settleUpdateRecord")
+							(path != session || owner != "settleManagedUpdateRecord")
 					case "ProjectEntry", "ProjectBinding":
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
 					case "projectEntry", "projectBinding":

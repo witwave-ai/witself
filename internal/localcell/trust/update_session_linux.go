@@ -129,14 +129,40 @@ func (s *updateSession) publishUpdateRecord(record UpdatePublicationRecord, prev
 func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previous, next []byte, probe managedPublicationProbe) UpdatePublicationEvidence {
 	probe.update = true
 	probe.checkHolds = s.checkPublicationEffect
-	return s.withUpdatePublication(record, previous, next, false, func(target *managedRecordTarget, change managedPublicationChange, evidence *UpdatePublicationEvidence) error {
+	return s.withUpdatePublication(record, previous, next, false, settleManagedUpdateRecord(nil, updateSettlementProbe{managedPublicationProbe: probe}))
+}
+
+const managedSettlementBeforeFileSync = managedReopened + 1
+
+type updateSettlementProbe struct {
+	managedPublicationProbe
+	syncFile   func(*os.File) error
+	syncParent func(*managedRecordTarget, *UpdatePublicationStages, *managedPublicationProbe) error
+}
+
+// settleManagedUpdateRecord supplies the synchronization-only work shared by
+// the command and starting host, with each caller retaining its own holds.
+func settleManagedUpdateRecord(observed *updateObservedRecord, probe updateSettlementProbe) func(*managedRecordTarget, managedPublicationChange, *UpdatePublicationEvidence) error {
+	return func(target *managedRecordTarget, change managedPublicationChange, evidence *UpdatePublicationEvidence) error {
 		stages := &evidence.Stages
 		current, identity, err := target.read()
 		if err != nil || identity == nil {
 			stages.Check = UpdatePublicationUnreadable
 			return ReasonStateIO
 		}
-		if change.compare(current, nil) == UpdatePublicationOther {
+		check := change.compare(current, nil)
+		if observed != nil {
+			info, err := unixPrivateRecordInfo(identity)
+			if err != nil || (UpdateFileIdentity{Device: info.identity[0], Inode: info.identity[1]}) != observed.identity {
+				stages.Check = UpdatePublicationUnreadable
+				return ReasonStateIO
+			}
+			check = 0
+			if string(current) != observed.bytes {
+				check = UpdatePublicationOther
+			}
+		}
+		if check == UpdatePublicationOther {
 			stages.Check = UpdatePublicationOther
 			return ReasonStateIO
 		}
@@ -148,17 +174,35 @@ func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previ
 		if err := target.verifySource(file, identity, target.name, len(current)); err != nil {
 			return err
 		}
+		syncFile := probe.syncFile
+		if syncFile == nil {
+			syncFile = (*os.File).Sync
+		}
+		if observed != nil {
+			if err := probe.reach(managedSettlementBeforeFileSync); err != nil {
+				return err
+			}
+			held, err := io.ReadAll(io.NewSectionReader(file, 0, maxStateBytes+1))
+			if err != nil || !bytes.Equal(current, held) || target.verifySource(file, identity, target.name, len(current)) != nil {
+				stages.Check = UpdatePublicationUnreadable
+				return ReasonStateIO
+			}
+		}
 		if err := probe.revalidateHolds(); err != nil {
 			return err
 		}
-		if file.Sync() != nil {
+		if syncFile(file) != nil {
 			return ReasonStateIO
 		}
 		stages.FileSynced = true
 		if err := probe.reach(managedSourceSynced); err != nil {
 			return err
 		}
-		if err := target.syncDirectory(stages, &probe); err != nil {
+		syncParent := probe.syncParent
+		if syncParent == nil {
+			syncParent = (*managedRecordTarget).syncDirectory
+		}
+		if err := syncParent(target, stages, &probe.managedPublicationProbe); err != nil {
 			return err
 		}
 		if err := probe.reach(managedDirectorySynced); err != nil {
@@ -172,10 +216,10 @@ func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previ
 			target.verifySource(file, identity, target.name, len(named)) != nil {
 			return ReasonStateIO
 		}
-		stages.Check = change.compare(named, nil)
+		stages.Check = check
 		stages.Reopened = true
 		return nil
-	})
+	}
 }
 
 func (s *updateSession) withUpdatePublication(record UpdatePublicationRecord, previous, next []byte, author bool, work func(*managedRecordTarget, managedPublicationChange, *UpdatePublicationEvidence) error) (evidence UpdatePublicationEvidence) {
@@ -212,34 +256,43 @@ func (s *updateSession) withUpdatePublication(record UpdatePublicationRecord, pr
 				err = s.failed
 			}
 		}()
-		directory, targetRecord := "trust", managedTrustState
-		if record == UpdatePublicationHandoff {
-			directory, targetRecord = "payload", managedHandoff
-		} else if record != UpdatePublicationTrustState {
-			return ReasonStateInvalid
-		}
-		root, err := os.OpenRoot(s.writer.root)
-		if err != nil {
-			return ReasonInstallationInvalid
-		}
-		defer func() { _ = root.Close() }()
-		pinned, pinErr := s.writer.dir.Stat()
-		opened, openErr := root.Stat(".")
-		if pinErr != nil || openErr != nil || !os.SameFile(pinned, opened) {
-			return ReasonInstallationInvalid
-		}
-		dir, err := root.Lstat(directory)
-		if err != nil {
-			return ReasonStateIO
-		}
-		target, err := (managedRecordSite{root: root, directory: dir, record: targetRecord}).open()
+		target, err := openUpdateRecordTarget(s.writer.installationView, record)
 		if err != nil {
 			return err
 		}
+		defer func() { _ = target.root.Close() }()
 		defer func() { _ = target.dir.Close() }()
 		return work(target, change, &evidence)
 	})
 	return evidence
+}
+
+func openUpdateRecordTarget(view *installationView, record UpdatePublicationRecord) (_ *managedRecordTarget, result error) {
+	directory, targetRecord := "trust", managedTrustState
+	if record == UpdatePublicationHandoff {
+		directory, targetRecord = "payload", managedHandoff
+	} else if record != UpdatePublicationTrustState {
+		return nil, ReasonStateInvalid
+	}
+	root, err := os.OpenRoot(view.root)
+	if err != nil {
+		return nil, ReasonInstallationInvalid
+	}
+	defer func() {
+		if result != nil {
+			_ = root.Close()
+		}
+	}()
+	pinned, pinErr := view.dir.Stat()
+	opened, openErr := root.Stat(".")
+	if pinErr != nil || openErr != nil || !os.SameFile(pinned, opened) {
+		return nil, ReasonInstallationInvalid
+	}
+	dir, err := root.Lstat(directory)
+	if err != nil {
+		return nil, ReasonStateIO
+	}
+	return (managedRecordSite{root: root, directory: dir, record: targetRecord}).open()
 }
 
 func (s *updateSession) checkPublicationEffect() error {

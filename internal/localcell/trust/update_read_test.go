@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,6 +177,92 @@ func TestUpdateReadComplete(t *testing.T) {
 		}
 	})
 	requireUnchangedInstallation(t, root, before)
+}
+
+func TestUpdateReadExactRecordEvidence(t *testing.T) {
+	root, journal, state, _ := updateReadFixture(t)
+	for _, row := range []struct {
+		name, directory, file string
+		record                func(UpdateObservation) updateObservedRecord
+	}{
+		{"handoff", "payload", "handoff.json", func(got UpdateObservation) updateObservedRecord { return got.handoffRecord }},
+		{"trust-state", "trust", "trust-state.json", func(got UpdateObservation) updateObservedRecord { return got.trustRecord }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			path := filepath.Join(root, row.directory, row.file)
+			canonical, err := os.ReadFile(path)
+			requireInstallationPublishFixture(t, err)
+			want := " \t" + string(canonical) + "\r\n"
+			requireInstallationPublishFixture(t, os.WriteFile(path, []byte(want), 0600))
+			identity, err := hostFileIdentity(nil, managedTestStat(t, path))
+			requireInstallationPublishFixture(t, err)
+			view, check := updateReadHeld(t, root)
+			got, err := readUpdateTrust(t.Context(), view, check)
+			requireInstallationPublishFixture(t, err)
+			if row.record(got).bytes != want {
+				t.Fatal("observation lost the exact record bytes")
+			}
+			if row.record(got).identity != (UpdateFileIdentity{Device: identity.Device, Inode: identity.Inode}) {
+				t.Fatal("observation lost the identity of the record read")
+			}
+			if !reflect.DeepEqual(got.Journal, journal) || !reflect.DeepEqual(got.Trust, state) {
+				t.Fatal("noncanonical record bytes decoded to different values")
+			}
+			clear(got.Journal.Generations)
+			clear(got.Trust.Installed)
+			if row.record(got).bytes != want {
+				t.Fatal("editing decoded values changed the exact record bytes")
+			}
+		})
+	}
+}
+
+func TestUpdateReadRecordAdmission(t *testing.T) {
+	const validState = `{"format_version":1,"releases":{},"installed":{}}`
+	for _, row := range []struct {
+		name, data string
+		handoff    bool
+		want       error
+	}{
+		{"missing-handoff", "", true, ReasonInstallationInvalid},
+		{"legacy-handoff", `{"version": 1}`, true, ReasonInstallationOutdated},
+		{"missing-trust-state", "", false, ReasonInstallationInvalid},
+		{"noncanonical-trust-state", " \t" + validState + "\r\n", false, nil},
+		{"oversized-profile-string", `{"format_version":1,"releases":{},"installed":{},"initial_root_id":"` + strings.Repeat("x", 4097) + `"}`, false, ReasonStateInvalid},
+		{"unknown-field", `{"format_version":1,"releases":{},"installed":{},"unknown":null}`, false, ReasonStateInvalid},
+		{"trailing-value", validState + `{}`, false, ReasonStateInvalid},
+		{"incorrect-version", `{"format_version":2,"releases":{},"installed":{}}`, false, ReasonStateInvalid},
+		{"missing-releases", `{"format_version":1,"installed":{}}`, false, ReasonStateInvalid},
+		{"missing-installed", `{"format_version":1,"releases":{}}`, false, ReasonStateInvalid},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := installedRoot(t)
+			view, check := updateReadHeld(t, root)
+			path := filepath.Join(root, "trust", "trust-state.json")
+			if row.handoff {
+				path = filepath.Join(root, "payload", "handoff.json")
+			}
+			if row.data == "" {
+				requireInstallationPublishFixture(t, os.Remove(path))
+			} else {
+				requireInstallationPublishFixture(t, os.WriteFile(path, []byte(row.data), 0600))
+			}
+			got, readErr := readUpdateTrust(t.Context(), view, check)
+			var previousErr error
+			var previous StateSnapshot
+			if row.handoff {
+				_, previousErr = loadHandoff(root)
+			} else {
+				previous, previousErr = loadTrustState(filepath.Dir(path), true)
+			}
+			if previousErr != row.want || readErr != row.want {
+				t.Fatalf("record admission changed: update read=%v, existing reader=%v, want=%v", readErr, previousErr, row.want)
+			}
+			if !row.handoff && readErr == nil && !reflect.DeepEqual(got.Trust, previous) {
+				t.Fatal("update read decoded a different state")
+			}
+		})
+	}
 }
 
 func TestUpdateReadAnchorAdmission(t *testing.T) {

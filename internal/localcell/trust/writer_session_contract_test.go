@@ -17,11 +17,14 @@ import (
 
 // Follow package functions, package-level aliases, and methods of the scopes
 // and readers used by each admission. Inspect references as well as calls so
-// a closure or a function value cannot hide an effect.
+// a closure or a function value cannot hide an effect. Follow methods through
+// selectors so the create parameter of a reader does not lead to a creator.
 func updateObservationReferences(files map[string]*ast.File, entry string) map[string]bool {
-	methodOwners := []string{"installationView", "unixPrivateRecordOps"}
+	methodOwners := []string{"installationView", "unixPrivateRecordOps", "updateObservedRecordOps"}
 	if entry == "observe" {
 		methodOwners = append(methodOwners, "updateSession", "writerSession", "InstallationHold", "sessionFences")
+	} else {
+		methodOwners = append(methodOwners, "managedRecordSite", "managedRecordTarget", "managedPublicationProbe")
 	}
 	bodies := map[string][]ast.Node{}
 	for _, file := range files {
@@ -31,6 +34,7 @@ func updateObservationReferences(files map[string]*ast.File, entry string) map[s
 				if declaration.Body == nil {
 					continue
 				}
+				name := declaration.Name.Name
 				if declaration.Recv != nil {
 					receiver := declaration.Recv.List[0].Type
 					if pointer, ok := receiver.(*ast.StarExpr); ok {
@@ -39,14 +43,14 @@ func updateObservationReferences(files map[string]*ast.File, entry string) map[s
 					if !slices.Contains(methodOwners, entrySourceName(receiver)) {
 						continue
 					}
+					name = "." + name
 				}
-				name := declaration.Name.Name
 				bodies[name] = append(bodies[name], declaration.Body)
 				if name == "WithUpdateSession" {
 					for _, statement := range declaration.Body.List {
 						assignment, ok := statement.(*ast.AssignStmt)
 						if ok && len(assignment.Lhs) == 1 && len(assignment.Rhs) == 1 && entrySourceName(assignment.Lhs[0]) == "checkOuter" {
-							bodies["checkOuter"] = append(bodies["checkOuter"], assignment.Rhs[0])
+							bodies[".checkOuter"] = append(bodies[".checkOuter"], assignment.Rhs[0])
 						}
 					}
 				}
@@ -64,32 +68,47 @@ func updateObservationReferences(files map[string]*ast.File, entry string) map[s
 		}
 	}
 	references := map[string]bool{}
-	var walk func(string)
-	walk = func(name string) {
-		if references[name] {
+	visited := map[string]bool{}
+	var inspect func(ast.Node) bool
+	walk := func(key string) {
+		if visited[key] {
 			return
 		}
+		visited[key] = true
+		name := strings.TrimPrefix(key, ".")
 		references[name] = true
 		if updateObservationEffect(entry, name) != "" {
 			return
 		}
-		for _, body := range bodies[name] {
-			ast.Inspect(body, func(node ast.Node) bool {
-				if id, ok := node.(*ast.Ident); ok {
-					walk(id.Name)
-				}
-				return true
-			})
+		for _, body := range bodies[key] {
+			ast.Inspect(body, inspect)
 		}
 	}
-	walk(entry)
+	inspect = func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.SelectorExpr:
+			walk("." + node.Sel.Name)
+			ast.Inspect(node.X, inspect)
+			return false
+		case *ast.Ident:
+			walk(node.Name)
+		}
+		return true
+	}
+	if entry == "observe" {
+		walk(".observe")
+	} else {
+		walk(entry)
+	}
 	return references
 }
 
 func updateObservationEffect(entry, name string) string {
 	switch name {
 	case "saveHandoff", "writeRecord", "writeRecordBytes", "writeJSONRecord", "writeJSONBytesRecord", "writeProducedRecord", "writePrivateRecord", "persistGenerationTrust",
-		"WriteFile", "Create", "Rename":
+		"WriteFile", "Write", "WriteAt", "WriteString", "Truncate", "Create", "CreateTemp", "Rename", "Unlink", "Unlinkat", "Remove", "RemoveAll", "Link", "Symlink",
+		"O_WRONLY", "O_RDWR", "O_CREAT", "O_CREATE", "O_TRUNC", "O_APPEND",
+		"MarkPublicationAttempted":
 		return "save"
 	case "publishRecord":
 		return "publication primitive"
@@ -111,6 +130,12 @@ func updateObservationEffect(entry, name string) string {
 		return "reconcile"
 	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting", "AcquireFirstUse", "Flock":
 		return "session"
+	}
+	if entry == "observe" {
+		switch name {
+		case "WithUpdateHost", "withUpdateHost", "openUpdateRecordTarget", "settleManagedUpdateRecord", "updateSettlementProbe", "managedSettlementBeforeFileSync", "Sync", "syncDirectory":
+			return "host settlement"
+		}
 	}
 	if entry == "WithUpdateHost" {
 		switch name {
@@ -139,9 +164,12 @@ func TestUpdateObservationReachability(t *testing.T) {
 	for _, entry := range []string{"observe", "WithUpdateHost"} {
 		t.Run(entry, func(t *testing.T) {
 			references := updateObservationReferences(files, entry)
-			required := []string{"readUpdateTrust", "loadHandoff", "loadTrustState", "admitInstalledRows", "HandoffAnchorAdmitted", "ReadChannelReceipt"}
+			required := []string{"readUpdateTrust", "readObservedUpdateRecord", "decodeInstalledHandoff", "decodeObservedUpdateTrust",
+				"admitInstalledRows", "HandoffAnchorAdmitted", "ReadChannelReceipt"}
 			if entry == "WithUpdateHost" {
-				required = append(required, "openInstallationView", "InstallationFenceLocations", "RevalidateAt", "revalidateUpdateJournal")
+				required = append(required, "withUpdateHost", "openInstallationView", "InstallationFenceLocations", "RevalidateAt",
+					"revalidateUpdateJournal", "loadHandoff", "PublicationAttempted", "openUpdateRecordTarget", "settleManagedUpdateRecord",
+					"verifySource", "Sync", "syncDirectory")
 				hostFile := files["update_host_linux.go"]
 				if hostFile == nil {
 					t.Fatal("WithUpdateHost source is missing")
@@ -151,7 +179,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 					t.Fatal("WithUpdateHost callback declaration changed")
 				}
 				parameters := host.Type.Params.List
-				if got := types.ExprString(parameters[len(parameters)-1].Type); got != "func(UpdateObservation, func(HandoffJournal) error) error" {
+				if got := types.ExprString(parameters[len(parameters)-1].Type); got != "func(UpdateObservation, func(HandoffJournal) error, func(UpdatePublicationRecord) UpdatePublicationEvidence) error" {
 					t.Fatalf("WithUpdateHost callback capabilities changed: %s", got)
 				}
 			}
@@ -161,28 +189,38 @@ func TestUpdateObservationReachability(t *testing.T) {
 				}
 			}
 			if got := updateObservationEffects(files, entry); len(got) != 0 {
-				t.Fatalf("%s reaches forbidden effects %q", entry, got)
+				var names []string
+				for name := range references {
+					if updateObservationEffect(entry, name) != "" {
+						names = append(names, name)
+					}
+				}
+				slices.Sort(names)
+				t.Fatalf("%s reaches forbidden effects %q through %q", entry, got, names)
 			}
 		})
 	}
 
 	// Mutate reachable bodies under both line endings, including function
 	// values, method expressions, helpers and closures.
+	const trustRead = "rootID, err := updateReadIdentity(view.dir)"
+	const journalDecode = "if handoffVersionProbe(b) {"
 	for _, row := range []struct{ entry, name, file, boundary, replacement, helper string }{
-		{"observe", "save", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = saveHandoff\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "save", "update_read.go", trustRead, "_ = saveHandoff\n\t" + trustRead, ""},
 		{"observe", "save", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = saveHandoff", ""},
-		{"observe", "reconcile", "handoff.go", "var j HandoffJournal", "observeReversal()\n\tvar j HandoffJournal", "\nfunc observeReversal() { _ = reconcileHandoff }\n"},
-		{"observe", "session", "update_read.go", "journal, err := loadHandoff(view.root)", "func() { _ = openWriterSessionView }()\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"observe", "publication primitive", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*managedRecordTarget).publishRecord\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"observe", "publication", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).publishUpdateRecord\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "reconcile", "handoff.go", journalDecode, "observeReversal()\n\t" + journalDecode, "\nfunc observeReversal() { _ = reconcileHandoff }\n"},
+		{"observe", "session", "update_read.go", trustRead, "func() { _ = openWriterSessionView }()\n\t" + trustRead, ""},
+		{"observe", "publication primitive", "update_read.go", trustRead, "_ = (*managedRecordTarget).publishRecord\n\t" + trustRead, ""},
+		{"observe", "publication", "update_read.go", trustRead, "_ = (*updateSession).publishUpdateRecord\n\t" + trustRead, ""},
 		{"observe", "settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
-		{"observe", "publication session", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).withUpdatePublication\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"observe", "publication holds", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).checkPublicationEffect\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"observe", "budget computation", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = MeasureUpdateHandoff\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"observe", "entry projection", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).projectEntry\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"observe", "binding projection", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).projectBinding\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"observe", "entry projection", "handoff.go", "var j HandoffJournal", "_ = writeInstallationEntry\n\tvar j HandoffJournal", ""},
-		{"observe", "binding projection", "handoff.go", "var j HandoffJournal", "_ = publishServiceBinding\n\tvar j HandoffJournal", ""},
+		{"observe", "publication session", "update_read.go", trustRead, "_ = (*updateSession).withUpdatePublication\n\t" + trustRead, ""},
+		{"observe", "publication holds", "update_read.go", trustRead, "_ = (*updateSession).checkPublicationEffect\n\t" + trustRead, ""},
+		{"observe", "budget computation", "update_read.go", trustRead, "_ = MeasureUpdateHandoff\n\t" + trustRead, ""},
+		{"observe", "entry projection", "update_read.go", trustRead, "_ = (*updateSession).projectEntry\n\t" + trustRead, ""},
+		{"observe", "binding projection", "update_read.go", trustRead, "_ = (*updateSession).projectBinding\n\t" + trustRead, ""},
+		{"observe", "host settlement", "update_read.go", trustRead, "_ = settleManagedUpdateRecord\n\t" + trustRead, ""},
+		{"observe", "entry projection", "handoff.go", journalDecode, "_ = writeInstallationEntry\n\t" + journalDecode, ""},
+		{"observe", "binding projection", "handoff.go", journalDecode, "_ = publishServiceBinding\n\t" + journalDecode, ""},
 		{"WithUpdateHost", "save", "update_read.go", "actual, err := loadHandoff(root)", "_ = saveHandoff\n\tactual, err := loadHandoff(root)", ""},
 		{"WithUpdateHost", "session", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = openWriterSessionView }\n"},
 		{"WithUpdateHost", "start decision", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = readHostStartRecords }\n"},
@@ -192,6 +230,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"WithUpdateHost", "binding projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectBinding() }) { _ = s.ProjectBinding }\n"},
 		{"WithUpdateHost", "entry projection", "update_read.go", "actual, err := loadHandoff(root)", "hostProjectionReversal()\n\tactual, err := loadHandoff(root)", "\nfunc hostProjectionReversal(s interface{ projectEntry() }) { _ = s.projectEntry }\n"},
 		{"WithUpdateHost", "binding projection", "update_read.go", "actual, err := loadHandoff(root)", "hostProjectionReversal()\n\tactual, err := loadHandoff(root)", "\nfunc hostProjectionReversal(s interface{ projectBinding() }) { _ = s.projectBinding }\n"},
+		{"WithUpdateHost", "save", "update_session_linux.go", "if syncFile(file) != nil {", "_, _ = file.Write(nil)\n\tif syncFile(file) != nil {", ""},
 	} {
 		t.Run("reversal/"+row.entry+"/"+row.name+"/"+row.file, func(t *testing.T) {
 			raw, err := os.ReadFile(row.file)

@@ -2,6 +2,7 @@ package trust
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -84,7 +85,7 @@ func TestUpdateHostMatchesCommandObservation(t *testing.T) {
 			before := installationSnapshot(t, root)
 			called := false
 			requireInstallationPublishFixture(t, WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
-				func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
+				func(got UpdateObservation, revalidate func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
 					called = true
 					checkUpdateHostObservation(t, got, command)
 					return revalidate(command.Journal)
@@ -131,7 +132,7 @@ func TestUpdateHostReadsBoundActivation(t *testing.T) {
 	}
 	called := false
 	err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
-		func(got UpdateObservation, _ func(HandoffJournal) error) error {
+		func(got UpdateObservation, _ func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
 			called = true
 			row := got.Journal.Generations[updateReadActivating]
 			if got.Activating != updateReadActivating || row.UpdateBinding == nil ||
@@ -180,7 +181,7 @@ func TestUpdateHostDoesNotDisturbPeerHolds(t *testing.T) {
 			before := installationSnapshot(t, root)
 			called := false
 			err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
-				func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
+				func(got UpdateObservation, revalidate func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
 					called = true
 					if !reflect.DeepEqual(got.Journal, journal) {
 						t.Fatal("starting observation under peer holds changed the journal")
@@ -212,7 +213,7 @@ func TestUpdateHostAdmission(t *testing.T) {
 			host, pair := updateHostFixture(t, root)
 			var check UpdateOperationPair = pair
 			expectedID := testInstallationID
-			work := func(UpdateObservation, func(HandoffJournal) error) error {
+			work := func(UpdateObservation, func(HandoffJournal) error, func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
 				t.Fatal("starting observation entered without the required admission")
 				return nil
 			}
@@ -305,7 +306,7 @@ func testUpdateHostHoldLoss(t *testing.T, phase, hold, change string) {
 	called := false
 	var first error
 	err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
-		func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
+		func(got UpdateObservation, revalidate func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
 			called = true
 			if phase == "before" {
 				t.Fatal("starting observation entered after losing the held name")
@@ -382,7 +383,7 @@ func TestUpdateHostChecksBothSidesOfEachRead(t *testing.T) {
 				corrupt()
 			}
 			err := WithUpdateHost(t.Context(), host, updatePairTestAdapter{pair, proof}, root, testInstallationID,
-				func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
+				func(got UpdateObservation, revalidate func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
 					if !row.inScope {
 						t.Fatal("starting observation entered after the boundary check failed")
 					}
@@ -420,7 +421,7 @@ func TestUpdateHostJournalReplacement(t *testing.T) {
 			root, _, _, _ := updateReadFixture(t)
 			host, pair := updateHostFixture(t, root)
 			err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
-				func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
+				func(got UpdateObservation, revalidate func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
 					requireInstallationPublishFixture(t, revalidate(got.Journal))
 					next, err := loadHandoff(root)
 					requireInstallationPublishFixture(t, err)
@@ -467,7 +468,7 @@ func TestUpdateHostCallbackScope(t *testing.T) {
 	var escaped func(HandoffJournal) error
 	callbackErr := errors.New("starting callback result")
 	err := WithUpdateHost(t.Context(), host, updatePairTestAdapter{pair, proof}, root, testInstallationID,
-		func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
+		func(got UpdateObservation, revalidate func(HandoffJournal) error, _ func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
 			escaped = revalidate
 			// Editing the detached observation must not modify the trusted
 			// bytes or change how the expected image is compared.
@@ -485,4 +486,332 @@ func TestUpdateHostCallbackScope(t *testing.T) {
 		t.Fatalf("escaped revalidation returned %v", err)
 	}
 	requireUnchangedInstallation(t, root, before)
+}
+
+func TestUpdateHostSettleExactObservation(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		file   string
+		record UpdatePublicationRecord
+	}{
+		{"handoff", "payload/handoff.json", UpdatePublicationHandoff},
+		{"trust", "trust/trust-state.json", UpdatePublicationTrustState},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _, _, _ := updateReadFixture(t)
+			host, pair := updateHostFixture(t, root)
+			path := filepath.Join(root, row.file)
+			original := noncanonicalUpdateHostRecord(t, path)
+			pending := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".pending")
+			requireInstallationPublishFixture(t, os.WriteFile(pending, []byte("pending evidence"), 0o600))
+			before := installationSnapshot(t, root)
+			requireInstallationPublishFixture(t, WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
+				func(got UpdateObservation, _ func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+					got.Journal.Revision++
+					got.Trust.RootHistory[0] = "edited observation"
+					got.handoffRecord.bytes = "edited observation"
+					got.trustRecord.bytes = "edited observation"
+					evidence := settle(row.record)
+					if evidence.Record != row.record || !evidence.PriorPresent || evidence.Prior != sha256.Sum256(original) || evidence.Next != [32]byte{} {
+						t.Fatal("settlement lost the selected record or the bytes read from disk")
+					}
+					want := UpdatePublicationStages{FileSynced: true, ParentOpened: true, ParentSynced: true, Reopened: true}
+					if evidence.Attempt != 0 || !evidence.Holds || evidence.FirstError != nil || evidence.Stages != want {
+						t.Fatalf("settlement evidence = %+v, holds %t, error %v", evidence.Stages, evidence.Holds, evidence.FirstError)
+					}
+					return nil
+				}))
+			requireUnchangedInstallation(t, root, before)
+			if pair.PublicationAttempted() {
+				t.Fatal("settlement marked the operation pair as an author")
+			}
+		})
+	}
+}
+
+func noncanonicalUpdateHostRecord(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	requireInstallationPublishFixture(t, err)
+	raw = append(raw, '\n', ' ')
+	requireInstallationPublishFixture(t, os.WriteFile(path, raw, 0o600))
+	return raw
+}
+
+func TestUpdateHostSettleCallbackScope(t *testing.T) {
+	root, _, _, _ := updateReadFixture(t)
+	host, pair := updateHostFixture(t, root)
+	returned := false
+	proof := func(ctx context.Context, physical string) error {
+		if returned {
+			t.Fatal("escaped settlement reached the caller's operation pair")
+		}
+		return pair.RevalidatePair(ctx, physical)
+	}
+	before := installationSnapshot(t, root)
+	var escaped func(UpdatePublicationRecord) UpdatePublicationEvidence
+	requireInstallationPublishFixture(t, WithUpdateHost(t.Context(), host, updatePairTestAdapter{pair, proof}, root, testInstallationID,
+		func(_ UpdateObservation, _ func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+			escaped = settle
+			return nil
+		}))
+	returned = true
+	requireUpdateHostSettlementRefusal(t, escaped(UpdatePublicationHandoff), ReasonInstallationInvalid)
+	requireUnchangedInstallation(t, root, before)
+}
+
+func requireUpdateHostSettlementRefusal(t *testing.T, evidence UpdatePublicationEvidence, want error) {
+	t.Helper()
+	if evidence.FirstError != want || evidence.Holds || evidence.Attempt != 0 || evidence.Stages != (UpdatePublicationStages{}) {
+		t.Fatalf("settlement refusal = %+v, holds %t, error %v", evidence.Stages, evidence.Holds, evidence.FirstError)
+	}
+}
+
+func TestUpdateHostSettleAuthorship(t *testing.T) {
+	root, _, _, _ := updateReadFixture(t)
+	host, pair := updateHostFixture(t, root)
+	before := installationSnapshot(t, root)
+	err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
+		func(_ UpdateObservation, _ func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+			pair.MarkPublicationAttempted()
+			requireUpdateHostSettlementRefusal(t, settle(UpdatePublicationHandoff), ReasonStateInvalid)
+			return nil
+		})
+	if err != ReasonStateInvalid {
+		t.Fatalf("starting scope returned %v after refusing its own publication", err)
+	}
+	requireUnchangedInstallation(t, root, before)
+}
+
+func TestUpdateHostSettleAfterFailedJournalCheck(t *testing.T) {
+	root, _, _, _ := updateReadFixture(t)
+	host, pair := updateHostFixture(t, root)
+	before := installationSnapshot(t, root)
+	err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
+		func(got UpdateObservation, revalidate func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+			got.Journal.Revision++
+			if err := revalidate(got.Journal); err != ReasonStateInvalid {
+				t.Fatalf("journal check returned %v instead of refusing the changed revision", err)
+			}
+			requireUpdateHostSettlementRefusal(t, settle(UpdatePublicationTrustState), ReasonStateInvalid)
+			return nil
+		})
+	if err != ReasonStateInvalid {
+		t.Fatalf("starting scope returned %v after a failed journal check", err)
+	}
+	requireUnchangedInstallation(t, root, before)
+}
+
+func TestUpdateHostSettleChangedRecord(t *testing.T) {
+	for _, phase := range []string{"before-sync", "readback"} {
+		for _, change := range []string{"same-bytes", "other-bytes", "symlink", "hardlink"} {
+			t.Run(phase+"/"+change, func(t *testing.T) {
+				testUpdateHostSettleChangedRecord(t, phase, change)
+			})
+		}
+	}
+	for _, change := range []string{"same-bytes", "other-bytes"} {
+		t.Run("held-before-sync/"+change, func(t *testing.T) {
+			testUpdateHostSettleChangedRecord(t, "held-before-sync", change)
+		})
+	}
+}
+
+func testUpdateHostSettleChangedRecord(t *testing.T, phase, change string) {
+	t.Helper()
+	root, _, _, _ := updateReadFixture(t)
+	host, pair := updateHostFixture(t, root)
+	path := filepath.Join(root, "payload", "handoff.json")
+	raw := noncanonicalUpdateHostRecord(t, path)
+	before := installationSnapshot(t, root)
+	var restore func()
+	wantErr := error(ReasonStateIO)
+	want := UpdatePublicationStages{Check: UpdatePublicationUnreadable}
+	switch phase {
+	case "readback":
+		want.FileSynced, want.ParentOpened, want.ParentSynced = true, true, true
+	case "before-sync":
+		switch change {
+		case "other-bytes":
+			want.Check = UpdatePublicationOther
+		case "symlink", "hardlink":
+			wantErr, want = ReasonInstallationInvalid, UpdatePublicationStages{}
+		}
+	}
+	probe := updateSettlementProbe{managedPublicationProbe: managedPublicationProbe{at: func(point managedPublicationPoint) error {
+		if (phase == "readback" && point == managedDirectorySynced) ||
+			(phase == "held-before-sync" && point == managedSettlementBeforeFileSync) {
+			restore = changeUpdateHostRecord(t, path, raw, change)
+		}
+		return nil
+	}}}
+	err := withUpdateHost(t.Context(), host, pair, root, testInstallationID,
+		func(_ UpdateObservation, _ func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+			if phase == "before-sync" {
+				restore = changeUpdateHostRecord(t, path, raw, change)
+			}
+			evidence := settle(UpdatePublicationHandoff)
+			if restore == nil {
+				t.Fatal("settlement never reached the fixture's replacement point")
+			}
+			restore()
+			if evidence.FirstError != wantErr || evidence.Attempt != 0 || evidence.Stages != want {
+				t.Fatalf("changed record evidence = %+v, error %v", evidence.Stages, evidence.FirstError)
+			}
+			return nil
+		}, probe)
+	if err != wantErr {
+		t.Fatalf("starting scope returned %v after a changed record", err)
+	}
+	requireUnchangedInstallation(t, root, before)
+}
+
+func changeUpdateHostRecord(t *testing.T, path string, raw []byte, change string) func() {
+	t.Helper()
+	if change == "other-bytes" {
+		other := append([]byte(nil), raw...)
+		other[len(other)-1] = '\t'
+		requireInstallationPublishFixture(t, os.WriteFile(path, other, 0o600))
+		return func() { requireInstallationPublishFixture(t, os.WriteFile(path, raw, 0o600)) }
+	}
+	saved := path + ".saved"
+	requireInstallationPublishFixture(t, os.Rename(path, saved))
+	switch change {
+	case "same-bytes":
+		requireInstallationPublishFixture(t, os.WriteFile(path, raw, 0o600))
+	case "symlink":
+		requireInstallationPublishFixture(t, os.Symlink(filepath.Base(saved), path))
+	case "hardlink":
+		requireInstallationPublishFixture(t, os.Link(saved, path))
+		return func() {
+			requireInstallationPublishFixture(t, os.Remove(path))
+			requireInstallationPublishFixture(t, os.Rename(saved, path))
+		}
+	}
+	return func() { requireInstallationPublishFixture(t, os.Rename(saved, path)) }
+}
+
+func TestUpdateHostSettleAfterFailedRecord(t *testing.T) {
+	root, _, _, _ := updateReadFixture(t)
+	host, pair := updateHostFixture(t, root)
+	path := filepath.Join(root, "payload", "handoff.json")
+	raw := noncanonicalUpdateHostRecord(t, path)
+	before := installationSnapshot(t, root)
+	err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
+		func(got UpdateObservation, revalidate func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+			restore := changeUpdateHostRecord(t, path, raw, "other-bytes")
+			bad := settle(UpdatePublicationHandoff)
+			restore()
+			if bad.FirstError != ReasonStateIO || bad.Stages != (UpdatePublicationStages{Check: UpdatePublicationOther}) {
+				t.Fatalf("fixture did not refuse the first record: stages %+v, error %v", bad.Stages, bad.FirstError)
+			}
+			requireUpdateHostSettlementRefusal(t, settle(UpdatePublicationTrustState), bad.FirstError)
+			if err := revalidate(got.Journal); err != bad.FirstError {
+				t.Fatalf("journal check ignored the earlier settlement failure: %v", err)
+			}
+			return nil
+		})
+	if err != ReasonStateIO {
+		t.Fatalf("starting scope returned %v after a failed settlement", err)
+	}
+	requireUnchangedInstallation(t, root, before)
+}
+
+func TestUpdateHostSettleEffectHolds(t *testing.T) {
+	for _, phase := range []struct {
+		name  string
+		point managedPublicationPoint
+		want  UpdatePublicationStages
+	}{
+		{"file-sync", managedSettlementBeforeFileSync, UpdatePublicationStages{}},
+		{"directory-sync", managedDirectoryOpened, UpdatePublicationStages{FileSynced: true, ParentOpened: true}},
+		{"end", managedDirectorySynced, UpdatePublicationStages{FileSynced: true, ParentOpened: true, ParentSynced: true, Reopened: true}},
+	} {
+		for _, hold := range []string{"host", "pair"} {
+			t.Run(phase.name+"/"+hold, func(t *testing.T) {
+				root, _, _, _ := updateReadFixture(t)
+				host, pair := updateHostFixture(t, root)
+				path := filepath.Join(root, "run", "operation.lock")
+				if hold == "host" {
+					places := InstallationFenceLocations(root)
+					place := places[len(places)-1]
+					path = filepath.Join(place.Dir, place.Name)
+				}
+				before := installationSnapshot(t, root)
+				var restore func()
+				probe := updateSettlementProbe{managedPublicationProbe: managedPublicationProbe{at: func(point managedPublicationPoint) error {
+					if point == phase.point {
+						restore = changeUpdateHostName(t, path, false)
+					}
+					return nil
+				}}}
+				err := withUpdateHost(t.Context(), host, pair, root, testInstallationID,
+					func(_ UpdateObservation, _ func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+						evidence := settle(UpdatePublicationTrustState)
+						if restore == nil {
+							t.Fatal("settlement never reached the fixture's hold loss")
+						}
+						restore()
+						if evidence.FirstError != ReasonInstallationInvalid || evidence.Holds || evidence.Stages != phase.want {
+							t.Fatalf("settlement crossed the lost %s hold: stages %+v, holds %t, error %v", hold, evidence.Stages, evidence.Holds, evidence.FirstError)
+						}
+						requireUpdateHostSettlementRefusal(t, settle(UpdatePublicationHandoff), evidence.FirstError)
+						return nil
+					}, probe)
+				if err != ReasonInstallationInvalid {
+					t.Fatalf("starting scope returned %v after the lost hold", err)
+				}
+				requireUnchangedInstallation(t, root, before)
+			})
+		}
+	}
+}
+
+func TestUpdateHostSettleSyncFailures(t *testing.T) {
+	for _, name := range []string{"file", "directory"} {
+		t.Run(name, func(t *testing.T) {
+			root, _, _, _ := updateReadFixture(t)
+			host, pair := updateHostFixture(t, root)
+			before := installationSnapshot(t, root)
+			called := false
+			var probe updateSettlementProbe
+			var want UpdatePublicationStages
+			if name == "file" {
+				probe.syncFile = func(file *os.File) error {
+					called = true
+					requireInstallationPublishFixture(t, file.Close())
+					return file.Sync()
+				}
+			} else {
+				want = UpdatePublicationStages{FileSynced: true, ParentOpened: true}
+				probe.syncParent = func(target *managedRecordTarget, stages *UpdatePublicationStages, probe *managedPublicationProbe) error {
+					called = true
+					dir, err := target.dir.Open(".")
+					requireInstallationPublishFixture(t, err)
+					stages.ParentOpened = true
+					if err := probe.revalidateHolds(); err != nil {
+						_ = dir.Close()
+						return err
+					}
+					requireInstallationPublishFixture(t, dir.Close())
+					if dir.Sync() != nil {
+						return ReasonStateIO
+					}
+					return nil
+				}
+			}
+			err := withUpdateHost(t.Context(), host, pair, root, testInstallationID,
+				func(_ UpdateObservation, _ func(HandoffJournal) error, settle func(UpdatePublicationRecord) UpdatePublicationEvidence) error {
+					evidence := settle(UpdatePublicationTrustState)
+					if !called || evidence.FirstError != ReasonStateIO || evidence.Stages != want {
+						t.Fatalf("settlement claimed progress after the failed sync: stages %+v, error %v", evidence.Stages, evidence.FirstError)
+					}
+					return nil
+				}, probe)
+			if err != ReasonStateIO {
+				t.Fatalf("starting scope returned %v after the failed sync", err)
+			}
+			requireUnchangedInstallation(t, root, before)
+		})
+	}
 }

@@ -4,6 +4,7 @@ package trust
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -28,6 +29,13 @@ type UpdateObservation struct {
 	Channel        ChannelReceipt
 	Activated      string
 	Activating     string
+	handoffRecord  updateObservedRecord
+	trustRecord    updateObservedRecord
+}
+
+type updateObservedRecord struct {
+	bytes    string
+	identity UpdateFileIdentity
 }
 
 // readUpdateTrust reads under existing ownership. The caller supplies the pinned
@@ -46,11 +54,19 @@ func readUpdateTrust(ctx context.Context, view *installationView, revalidate fun
 	if err != nil {
 		return UpdateObservation{}, err
 	}
-	journal, err := loadHandoff(view.root)
+	journalBytes, journalID, err := readObservedUpdateRecord(filepath.Join(view.root, "payload"), "handoff.json")
 	if err != nil {
 		return UpdateObservation{}, err
 	}
-	state, err := loadTrustState(filepath.Join(view.root, "trust"), true)
+	journal, err := decodeInstalledHandoff(journalBytes)
+	if err != nil {
+		return UpdateObservation{}, err
+	}
+	stateBytes, stateID, err := readObservedUpdateRecord(filepath.Join(view.root, "trust"), "trust-state.json")
+	if err != nil {
+		return UpdateObservation{}, err
+	}
+	state, err := decodeObservedUpdateTrust(stateBytes)
 	if err != nil {
 		return UpdateObservation{}, err
 	}
@@ -68,6 +84,8 @@ func readUpdateTrust(ctx context.Context, view *installationView, revalidate fun
 		Root: view.root, InstallationID: view.id, UID: os.Geteuid(),
 		RootIdentity: rootID, MarkerIdentity: markerID,
 		Journal: journal, Trust: state, Channel: channel,
+		handoffRecord: updateObservedRecord{bytes: string(journalBytes), identity: journalID},
+		trustRecord:   updateObservedRecord{bytes: string(stateBytes), identity: stateID},
 	}
 	for name, row := range journal.Generations {
 		switch row.State {
@@ -81,6 +99,40 @@ func readUpdateTrust(ctx context.Context, view *installationView, revalidate fun
 		return UpdateObservation{}, err
 	}
 	return result, nil
+}
+
+type updateObservedRecordOps struct {
+	privateRecordOps
+	identity UpdateFileIdentity
+}
+
+func (o *updateObservedRecordOps) inspectHandle(handle privateRecordHandle) (privateRecordInfo, error) {
+	info, err := o.privateRecordOps.inspectHandle(handle)
+	o.identity = UpdateFileIdentity{Device: info.identity[0], Inode: info.identity[1]}
+	return info, err
+}
+
+func readObservedUpdateRecord(dir, name string) ([]byte, UpdateFileIdentity, error) {
+	ops, err := newPrivateRecordOps(dir, true)
+	if err != nil {
+		return nil, UpdateFileIdentity{}, err
+	}
+	defer func() { _ = ops.close() }()
+	observed := updateObservedRecordOps{privateRecordOps: ops}
+	b, err := readPrivateRecord(&observed, name)
+	if errors.Is(err, os.ErrNotExist) {
+		err = ReasonInstallationInvalid
+	}
+	return b, observed.identity, err
+}
+
+func decodeObservedUpdateTrust(b []byte) (StateSnapshot, error) {
+	var state StateSnapshot
+	if StrictProfile(b) != nil || decodePrivateJSON(b, &state) != nil ||
+		state.FormatVersion != 1 || state.Releases == nil || state.Installed == nil {
+		return StateSnapshot{}, ReasonStateInvalid
+	}
+	return state, nil
 }
 
 func revalidateUpdateJournal(ctx context.Context, root string, expected HandoffJournal, check func(context.Context) error) error {
