@@ -347,9 +347,21 @@ func TestHostStartObservation(t *testing.T) {
 	})
 	t.Run("replaced", func(t *testing.T) {
 		f := activatedHostStartFixture(t)
+		member, ok := hostStartMember(f.generation)
+		if !ok {
+			t.Fatal("fixture replacement needs a signed host member")
+		}
+		mode, ok := entryMode(member.Mode)
+		if !ok {
+			t.Fatal("fixture replacement needs a signed host mode")
+		}
 		candidate := filepath.Join(f.root, "replacement")
-		if os.WriteFile(candidate, []byte("data"), 0755) != nil {
+		if os.WriteFile(candidate, []byte("data"), mode) != nil || os.Chmod(candidate, mode) != nil {
 			t.Fatal("fixture replacement write failed")
+		}
+		info, err := os.Stat(candidate)
+		if err != nil || !inventoryModeMatches(info.Mode(), mode) {
+			t.Fatal("fixture replacement does not have its signed mode")
 		}
 		before, err := readHostIdentity(f.host)
 		if err != nil {

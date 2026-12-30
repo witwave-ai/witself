@@ -39,7 +39,7 @@ type ActivationReceipt struct {
 	ActivatedAt time.Time    `json:"activated_at"`
 }
 
-// ReasonPayloadIdentity means the selected host no longer has its accepted identity.
+// ReasonPayloadIdentity means that a host program is not the one that its receipt names, or that it could not be read.
 const ReasonPayloadIdentity Reason = "payload_identity_changed"
 
 var generationNamePattern = regexp.MustCompile(`^stable-[1-9][0-9]{0,19}-[0-9a-f]{16}$`)

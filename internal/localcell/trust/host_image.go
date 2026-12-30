@@ -36,7 +36,16 @@ func observeRunningHost(ctx context.Context, root, generation, executable string
 	if err := decideHostStart(journal, generation, executable, image); err != nil {
 		return HostStart{}, err
 	}
-	return ObserveHostStart(ctx, root, generation, executable)
+	observed, err := observeHostStart(ctx, root, generation, executable)
+	if err != nil {
+		return HostStart{}, err
+	}
+	// The full observation read the records again, so the loaded program has to
+	// agree with that reading as well.
+	if observed.identity.Size != image.Size || observed.identity.Digest != image.Digest {
+		return HostStart{}, ReasonPayloadIdentity
+	}
+	return observed.HostStart, nil
 }
 
 func readLoadedHost(name string) (HostIdentity, error) {
