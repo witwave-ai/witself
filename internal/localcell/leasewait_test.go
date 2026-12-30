@@ -164,11 +164,12 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
 	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord",
 	"newUpdateStore", "(updateStore).checkUpdateStore", "readUpdateStoreBytes", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
-	"(updateStore).writeUpdateStoreRecord", "(updateStore).ensureUpdateStoreRecord", "observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
+	"(updateStore).writeUpdateStoreRecord", "(updateStore).ensureUpdateStoreRecord", "(updateStore).observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
 	"(*Cell).readUpdateLog", "(*Cell).observeUpdateLog", "(*Cell).observeUpdateLogCleanup", "(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog",
 	"openUpdateColdReader", "readUpdateColdRecord", "walkUpdateColdPG", "(*Cell).observeUpdateStopped", "(*Cell).observeUpdateService",
 	"(*Cell).readUpdateColdPG", "(updateColdPG).syncUpdateColdPG", "(updateColdSource).observeUpdateCold",
 	"(updateColdObservation).syncUpdateCold", "(updateColdObservation).recheckUpdateCold", "(updateColdWitness).checkUpdateColdAfterCopy", "(updateColdWitness).checkUpdateColdBeforeActivation",
+	"(updateColdObservation).proveUpdateBarrier", "(updateColdObservation).syncUpdateColdWith", "(*Cell).readUpdateBarrierBoot",
 	"(*Cell).observeUpdateProgress", "(updateStore).appendUpdateProgress", "readUpdateProgressRecord",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
 	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment",
@@ -263,7 +264,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_store.go:(*updateStore).spendUpdateGeneration":        "canInitializeUpdateCounter checkUpdateStore checkUpdateStore readUpdateStoreBytes writeUpdateStoreRecord writeUpdateStoreRecord",
 	"update_store.go:(updateStore).writeUpdateStoreRecord":        "checkUpdateStore readUpdateStoreBytes readUpdateStoreBytes",
 	"update_store.go:newUpdateStore":                              "readUpdateStableOwner",
-	"update_store.go:observeUpdatePreparation":                    "readUpdateStoreBytes readUpdateStoreBytes",
+	"update_store.go:(updateStore).observeUpdatePreparation":      "readUpdateStoreBytes readUpdateStoreBytes",
 	"update_store.go:readUpdateStoreBytes":                        "openRegularBy",
 	"update_log.go:(*Cell).readUpdateLog":                         "observeUpdateLog observeUpdateLogCleanup openRegular",
 	"update_log.go:(*Cell).observeUpdateLog":                      "observeUpdateLogCleanup",
@@ -282,6 +283,9 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_launchd.go:(*launchdAgentAdapter).Apply":             "cleanupPartial maintenanceFenceAllows ownedPlist ownedPlist serviceAdapterAdmission",
 	"service_launchd.go:(*launchdAgentAdapter).Remove":            "exitServiceHostForRemoval maintenanceFenceAllows ownedPlist serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
 	"service_launchd.go:(*launchdAgentAdapter).ownedPlist":        "openPlainReader",
+
+	"update_barrier.go:(*Cell).readUpdateBarrierBoot":              "openRegularBy",
+	"update_barrier.go:(updateColdObservation).proveUpdateBarrier": "readUpdateBarrierBoot",
 
 	"service_systemd_adapter.go:(*systemdUserAdapter).RepairEnablement": "maintenanceFenceAllows ownedUnit serviceAdapterRepairAdmission",
 	// The removal drain's lease waits end with the remover's own context (LC-LEASE-2E2-F1, N9).
@@ -485,6 +489,7 @@ var leaseWaitValueUses = map[string]int{
 	"update_owner.go:openUpdateOwnerRecord":           1,
 	"update_store.go:readUpdateStoreBytes":            1,
 	"update_cold_linux.go:readUpdateColdRecord":       1,
+	"update_barrier.go:(*Cell).readUpdateBarrierBoot": 1,
 	"service_foreground.go:(*heldServiceLease).admit": 1,
 	"service_boot.go:(*Cell).checkOldPostmaster":      1,
 	// LC-LEASE-2E3-F1 (m2): principalStartOperations, the account field's key and the method value c.verifyStartAccount.
@@ -1368,6 +1373,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"boot_closure_detached", "service_supervisor.go", "c.acquireServiceLeaseWithBoot(ctx, d, s.hooks.boot)", "c.acquireServiceLeaseWithBoot(context.Background(), d, s.hooks.boot)", "lease_wait_live:service_supervisor.go:(*Cell).Run"},
 		{"admission_lock", "service_adapter_admission.go", "lock, err = cell.own(ctx, false)", "lock, err = cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},
 		{"update_hold_detached", "update_hold_linux.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(context.Background(), c.cfg.Root, false)", "lease_wait_live:update_hold_linux.go:(*Cell).holdUpdate"},
+		{"update_barrier_boot_detached", "update_barrier.go", "openRegularBy(ctx, openUpdateColdReader,", "openRegularBy(context.Background(), openUpdateColdReader,", "lease_wait_live:update_barrier.go:(*Cell).readUpdateBarrierBoot"},
 		{"update_retry_detached", "update_hold_linux.go", "retryServiceContention(ctx,", "retryServiceContention(context.Background(),", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"update_retry_callback_detached", "update_hold_linux.go", "hold, err = c.holdUpdate(ctx)", "hold, err = c.holdUpdate(context.Background())", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"endpoint_cleanup_attached", "service_control.go", "c.removeServiceControlEndpoint(context.WithoutCancel(ctx))", "c.removeServiceControlEndpoint(ctx)", "lease_wait_live:service_control.go:(*Cell).serveServiceControlForPlatform"},

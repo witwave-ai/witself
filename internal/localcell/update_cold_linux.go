@@ -33,22 +33,29 @@ type updateColdSource struct {
 }
 
 type updateColdObservation struct {
-	source                 updateColdSource
-	host                   updateHostLeaseState
-	pg                     updateColdPG
-	lateLaunchProofMissing bool
+	source   updateColdSource
+	host     updateHostLeaseState
+	pg       updateColdPG
+	launches [3]ProcessRecord
 }
 
-// updateColdWitness records synchronization and a matching reread. Admission
-// requires a separate late-launch proof, which this type cannot supply.
-type updateColdWitness struct{ initial updateColdObservation }
+// A witness combines the stopped-source reread with the clear launch barrier.
+type updateColdWitness struct {
+	initial updateColdObservation
+	barrier updateBarrierRecord
+}
 
 func (s updateColdSource) checkUpdateColdHolds(ctx context.Context) error {
 	if s.cell == nil || s.hold == nil || s.revalidateHost == nil || s.installationID == "" {
 		return errUpdateColdHold
 	}
-	if err := errors.Join(s.hold.RevalidatePair(ctx, s.cell.cfg.Root), s.revalidateHost(ctx, s.cell.cfg.Root), ctx.Err()); err != nil {
+	pairErr := s.hold.RevalidatePair(ctx, s.cell.cfg.Root)
+	hostErr := s.revalidateHost(ctx, s.cell.cfg.Root)
+	if err := ctx.Err(); err != nil {
 		return errors.Join(errUpdateColdHold, err)
+	}
+	if pairErr != nil || hostErr != nil {
+		return errUpdateColdHold
 	}
 	return nil
 }
@@ -62,7 +69,8 @@ func (s updateColdSource) observeUpdateCold(ctx context.Context, expected *maint
 		(fence.Generation != expected.Generation || fence.OperationID != expected.OperationID || !fence.Since.Equal(expected.Since))) {
 		return updateColdObservation{}, errUpdateColdMaintenance
 	}
-	host, err := s.cell.observeUpdateStopped(ctx, s.installationID, updateColdProcessIdentity)
+	var launches [3]ProcessRecord
+	host, err := s.cell.observeUpdateStopped(ctx, s.installationID, updateColdProcessIdentity, &launches)
 	if err != nil {
 		return updateColdObservation{}, err
 	}
@@ -73,12 +81,23 @@ func (s updateColdSource) observeUpdateCold(ctx context.Context, expected *maint
 	if err := s.checkUpdateColdHolds(ctx); err != nil {
 		return updateColdObservation{}, err
 	}
-	return updateColdObservation{source: s, host: host, pg: pg, lateLaunchProofMissing: true}, nil
+	return updateColdObservation{source: s, host: host, pg: pg, launches: launches}, nil
 }
 
-func (o updateColdObservation) syncUpdateCold(ctx context.Context) (updateColdWitness, error) {
+func (o updateColdObservation) syncUpdateCold(ctx context.Context, bootStampedSource bool) (updateColdWitness, error) {
 	if err := o.source.checkUpdateColdHolds(ctx); err != nil {
 		return updateColdWitness{}, err
+	}
+	return o.syncUpdateColdWith(ctx, o.source.cell.processSurvey(processCensusProc{}), serviceBootID, bootStampedSource)
+}
+
+func (o updateColdObservation) syncUpdateColdWith(ctx context.Context, survey *processSurvey, readBoot func() (string, error), bootStampedSource bool) (updateColdWitness, error) {
+	barrier, err := o.proveUpdateBarrier(ctx, survey, readBoot, bootStampedSource)
+	if err != nil {
+		return updateColdWitness{}, err
+	}
+	if barrier.answer != updateBarrierCensus && barrier.answer != updateBarrierEarlierBoot {
+		return updateColdWitness{}, barrier.reason
 	}
 	if err := o.pg.syncUpdateColdPG(ctx); err != nil {
 		return updateColdWitness{}, err
@@ -86,12 +105,12 @@ func (o updateColdObservation) syncUpdateCold(ctx context.Context) (updateColdWi
 	if err := o.recheckUpdateCold(ctx, nil); err != nil {
 		return updateColdWitness{}, err
 	}
-	return updateColdWitness{initial: o}, nil
+	return updateColdWitness{initial: o, barrier: barrier.record}, nil
 }
 
 func (o updateColdObservation) recheckUpdateCold(ctx context.Context, fence *maintenanceFence) error {
 	examined, err := o.source.observeUpdateCold(ctx, fence)
-	if err == nil && (examined.host != o.host || examined.pg != o.pg) {
+	if err == nil && (examined.host != o.host || examined.pg != o.pg || examined.launches != o.launches) {
 		return errUpdateColdChanged
 	}
 	return err
@@ -144,7 +163,7 @@ func readUpdateColdRecord(ctx context.Context, path string, dst any) error {
 	return decodeLocalRecord(f, dst)
 }
 
-func (c *Cell) observeUpdateStopped(ctx context.Context, installationID string, inspect func(int) (string, bool, error)) (updateHostLeaseState, error) {
+func (c *Cell) observeUpdateStopped(ctx context.Context, installationID string, inspect func(int) (string, bool, error), launches *[3]ProcessRecord) (updateHostLeaseState, error) {
 	if _, err := updateLockDirectory(c.path("service")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return updateHostLeaseUnproven, errUpdateHostUnproven
 	}
@@ -157,12 +176,17 @@ func (c *Cell) observeUpdateStopped(ctx context.Context, installationID string, 
 		lease.BootID == "" || updateProcessDeparture(lease.PID, lease.StartIdentity, lease.BootID, inspect) != nil:
 		return updateHostLeaseUnproven, errUpdateHostUnproven
 	}
-	for _, component := range [...]string{"postgres", "server", "worker"} {
+	run, err := updateLockDirectory(c.path("run"))
+	if err != nil {
+		return host, errUpdateProcessUnproven
+	}
+	for i, component := range [...]string{"postgres", "server", "worker"} {
 		var record ProcessRecord
 		switch err := readUpdateColdRecord(ctx, c.path("run", component+".json"), &record); {
 		case errors.Is(err, os.ErrNotExist):
 			continue
-		case err != nil || record.Root != c.cfg.Root || record.Component != component:
+		case err != nil || record.Root != c.cfg.Root || record.Component != component ||
+			record.InstallationID != "" && record.InstallationID != installationID:
 			return host, errUpdateProcessUnproven
 		case record.LaunchPending:
 			return host, errUpdateProcessPending
@@ -170,6 +194,10 @@ func (c *Cell) observeUpdateStopped(ctx context.Context, installationID string, 
 		if err := updateProcessDeparture(record.PID, record.StartTime, record.BootID, inspect); err != nil {
 			return host, err
 		}
+		launches[i] = record
+	}
+	if current, err := updateLockDirectory(c.path("run")); err != nil || !os.SameFile(run, current) {
+		return host, errUpdateProcessUnproven
 	}
 	return host, c.observeUpdateService(ctx, installationID)
 }
@@ -250,6 +278,13 @@ type updateColdPG struct {
 	directory           uint64
 	tree, controlDigest [sha256.Size]byte
 	control             updateColdControl
+}
+
+func (p updateColdPG) updateColdDigest() string {
+	c := p.control
+	evidence := fmt.Appendf(nil, "witself-localcell-update-cold-v1\n%x\n%x\n%q %q %q %q %q\n",
+		p.tree, p.controlDigest, c.version, c.catalog, c.system, c.state, c.checkpoint)
+	return fmt.Sprintf("%x", sha256.Sum256(evidence))
 }
 
 // Visit the root first and flush children before their parent. Openat2 also

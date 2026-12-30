@@ -91,8 +91,9 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal drillLaunchArgs
 (*Cell).HoldUpdate (*Cell).HoldUpdateForStart (*Cell).holdUpdate
 (*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner openUpdateOwnerRecord
+(*Cell).readUpdateBarrierBoot
 newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes (updateStore).canInitializeUpdateCounter (*updateStore).spendUpdateGeneration
-(updateStore).writeUpdateStoreRecord observeUpdatePreparation (*updateStore).publishUpdatePreparation
+(updateStore).writeUpdateStoreRecord (updateStore).observeUpdatePreparation (*updateStore).publishUpdatePreparation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
 (*Cell).sameUpdateLogDirectory
 (*Cell).observeUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord
@@ -740,6 +741,10 @@ stop_windows.go
 types.go
 	import context errors github.com/witwave-ai/witself/internal/runtimeconfig net/http net/url os path/filepath runtime strings sync time
 	CanonicalRoot path/filepath.EvalSymlinks
+update_barrier.go
+	import bytes context encoding/json github.com/witwave-ai/witself/internal/localcell/update io strings
+	(*Cell).readUpdateBarrierBoot openRegularBy
+	(updateColdObservation).proveUpdateBarrier (*Cell).readUpdateBarrierBoot
 update_cold.go
 update_cold_linux.go
 	import context crypto/sha256 errors fmt golang.org/x/sys/unix io os path/filepath regexp slices strconv strings syscall unicode/utf8
@@ -801,7 +806,7 @@ update_store.go
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
 	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicBytes
 	newUpdateStore (*Cell).readUpdateStableOwner
-	observeUpdatePreparation os.ReadDir privateDir readUpdateStoreBytes x2
+	(updateStore).observeUpdatePreparation os.ReadDir privateDir readUpdateStoreBytes x2
 	readUpdateStoreBytes openPrivateReader openRegularBy
 update_transaction.go
 	import fmt math

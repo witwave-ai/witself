@@ -86,6 +86,7 @@ func TestUpdateStoppedProcessEvidence(t *testing.T) {
 		{name: "pending_launch", start: boot + ":14", edit: func(r *ProcessRecord) { r.LaunchPending = true }, inspect: gone, want: errUpdateProcessPending},
 		{name: "wrong_root", start: boot + ":14", edit: func(r *ProcessRecord) { r.Root += ".other" }, inspect: gone, want: errUpdateProcessUnproven},
 		{name: "wrong_component", start: boot + ":14", edit: func(r *ProcessRecord) { r.Component = "other" }, inspect: gone, want: errUpdateProcessUnproven},
+		{name: "wrong_installation", start: boot + ":14", edit: func(r *ProcessRecord) { r.InstallationID = "other" }, inspect: gone, want: errUpdateProcessUnproven},
 		{name: "invalid_pid", start: boot + ":14", edit: func(r *ProcessRecord) { r.PID = 1 }, inspect: gone, want: errUpdateProcessUnproven},
 		{name: "invalid_birth", start: boot + ":014", inspect: live, want: errUpdateProcessUnproven},
 		{name: "inconsistent_boot", start: boot + ":14", recBoot: earlier, inspect: gone, want: errUpdateProcessUnproven},
@@ -206,7 +207,8 @@ func assertUpdateStoppedObservation(t *testing.T, c *Cell, inspect func(int) (st
 		updateHoldCheck(t, os.Chtimes(path, time.Unix(2, 0), info.ModTime()))
 		updateHoldCheck(t, syscall.Lstat(path, &times[i]))
 	}
-	observed, err := c.observeUpdateStopped(t.Context(), updateStoppedInstallation, inspect)
+	var launches [3]ProcessRecord
+	observed, err := c.observeUpdateStopped(t.Context(), updateStoppedInstallation, inspect, &launches)
 	if observed != host || !errors.Is(err, want) {
 		t.Fatalf("stopped observation = (%d, %v), want (%d, %v)", observed, err, host, want)
 	}
@@ -233,11 +235,23 @@ func holdUpdateColdSource(t *testing.T, c *Cell) (updateColdSource, *lockfile.Gu
 	updateHoldCheck(t, err)
 	t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
 	return updateColdSource{cell: c, hold: hold, installationID: updateStoppedInstallation, revalidateHost: func(ctx context.Context, root string) error {
-		if root != c.cfg.Root {
-			return os.ErrInvalid
-		}
-		return host.Revalidate(ctx)
+		return host.RevalidateAt(ctx, root, updateHoldHostFile)
 	}}, host
+}
+
+func TestUpdateStoppedRunDirectoryReplacement(t *testing.T) {
+	cell, _ := unitCell(t)
+	record := ProcessRecord{PID: 24, StartTime: updateStoppedEarlierBoot + ":14", Root: cell.cfg.Root, Component: "postgres"}
+	updateHoldCheck(t, writeAtomic(cell.path("run", "postgres.json"), record, nil))
+	var launches [3]ProcessRecord
+	_, err := cell.observeUpdateStopped(t.Context(), updateStoppedInstallation, func(int) (string, bool, error) {
+		updateHoldCheck(t, os.Rename(cell.path("run"), cell.path("prior-run")))
+		updateHoldCheck(t, os.Mkdir(cell.path("run"), 0o700))
+		return "", false, nil
+	}, &launches)
+	if !errors.Is(err, errUpdateProcessUnproven) {
+		t.Fatalf("accepted a replaced run directory: %v", err)
+	}
 }
 
 func TestUpdateColdRequiresHolds(t *testing.T) {
@@ -267,15 +281,34 @@ func TestUpdateColdRequiresHolds(t *testing.T) {
 			if _, err := source.observeUpdateCold(t.Context(), nil); !errors.Is(err, errUpdateColdHold) {
 				t.Fatalf("unheld observation reached the source: %v", err)
 			}
+			if _, err := (updateColdObservation{source: source}).syncUpdateCold(t.Context(), false); !errors.Is(err, errUpdateColdHold) {
+				t.Fatalf("unheld observation reached the launch proof: %v", err)
+			}
 		})
 	}
 }
 
+func TestUpdateColdHoldRefusalIsValueFree(t *testing.T) {
+	cell, _ := unitCell(t)
+	source, _ := holdUpdateColdSource(t, cell)
+	source.revalidateHost = func(context.Context, string) error {
+		return &os.PathError{Op: "stat", Path: cell.path(updateHoldHostFile), Err: os.ErrNotExist}
+	}
+	if err := source.checkUpdateColdHolds(t.Context()); err != errUpdateColdHold {
+		t.Fatal("hold refusal exposed the underlying filesystem error")
+	}
+}
+
 func TestUpdateColdSourceContinuity(t *testing.T) {
-	for _, row := range []string{"flush_cut", "changed_after_flush", "changed_after_copy", "changed_before_activation", "wrong_fence", "unchanged"} {
+	for _, row := range []string{"flush_cut", "changed_after_flush", "changed_after_copy", "changed_before_activation", "wrong_fence", "unknown_barrier", "launch_after_census", "unchanged"} {
 		t.Run(row, func(t *testing.T) {
 			cell := updateColdNativeFixture(t)
 			source, _ := holdUpdateColdSource(t, cell)
+			updateHoldCheck(t, os.MkdirAll(cell.path("service"), 0o700))
+			updateHoldCheck(t, writeAtomic(cell.path("service", "boot.json"), serviceBootRecord{source.installationID, updateStoppedEarlierBoot}, nil))
+			fake := newCensusFake()
+			fake.namespace = "nested"
+			survey := cell.processSurvey(fake)
 			fence := maintenanceFence{Generation: 42, OperationID: "cold-stop", Since: time.Now().UTC()}
 			changeConfig := func() {
 				updateColdNativeWrite(t, cell.path("pg", "postgresql.auto.conf"), []byte("# changed while staying disabled\n"))
@@ -301,10 +334,14 @@ func TestUpdateColdSourceContinuity(t *testing.T) {
 			}
 			observation, err := source.observeUpdateCold(t.Context(), nil)
 			updateHoldCheck(t, err)
-			if !observation.lateLaunchProofMissing {
-				t.Fatal("stopped observation claims the late-launch proof")
-			}
-			witness, err := observation.syncUpdateCold(t.Context())
+			witness, err := observation.syncUpdateColdWith(t.Context(), survey, func() (string, error) {
+				boot, err := serviceBootID()
+				if row == "launch_after_census" && err == nil {
+					record := ProcessRecord{PID: 1<<31 - 1, StartTime: boot + ":14", BootID: boot, Root: cell.cfg.Root, Component: "postgres"}
+					updateHoldCheck(t, writeAtomic(cell.path("run", "postgres.json"), record, nil))
+				}
+				return boot, err
+			}, row != "unknown_barrier")
 			switch row {
 			case "flush_cut":
 				if err == nil || calls != 2 {
@@ -316,8 +353,21 @@ func TestUpdateColdSourceContinuity(t *testing.T) {
 					t.Fatalf("changed source accepted after sync: %v", err)
 				}
 				return
+			case "launch_after_census":
+				if !errors.Is(err, errUpdateColdChanged) || witness.barrier != (updateBarrierRecord{}) {
+					t.Fatalf("new launch after census was not refused: %v", err)
+				}
+				return
+			case "unknown_barrier":
+				if !errors.Is(err, errUpdateBarrierUnknown) || calls != 0 || witness.barrier != (updateBarrierRecord{}) {
+					t.Fatalf("unknown barrier reached the sync or produced a witness: calls=%d error=%v", calls, err)
+				}
+				return
 			}
 			updateHoldCheck(t, err)
+			if witness.barrier.Method != updateBarrierEarlierBoot || witness.barrier.SourceDigest != observation.pg.updateColdDigest() {
+				t.Fatal("synced source witness did not bind the admitted barrier and inventory")
+			}
 			updateHoldCheck(t, writeAtomic(cell.path("journal", "maintenance.json"), fence, nil))
 			if row == "wrong_fence" {
 				wrong := fence

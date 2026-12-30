@@ -47,6 +47,8 @@ var packageReferencesRows = []struct {
 	edits [][4]string
 	keys  []string
 }{
+	{"update_barrier_boot_reader_swap", [][4]string{{"update_barrier.go", "replace", "openRegularBy(ctx, openUpdateColdReader, ", "openRegularBy(ctx, openPrivateReader, "}},
+		[]string{"ref:update_barrier.go:(*Cell).readUpdateBarrierBoot:openPrivateReader"}},
 	{"same_file_wrapper", [][4]string{{"files.go", "after", referencesAtJournal, "\t_ = f.Close()\n\tif f, err = reopenJournal(path); err != nil {\n\t\treturn err\n\t}\n"},
 		{"files.go", "before", referencesAtProgress, "func reopenJournal(path string) (*os.File, error) {\n\treturn os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)\n}\n\n"}}, []string{"ref:files.go:reopenJournal:os.OpenFile"}},
 	{"package_alias", [][4]string{{"files.go", "before", referencesAtProgress, "var journalOpener = openPrivateFile\n\n"},

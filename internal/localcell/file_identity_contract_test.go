@@ -51,6 +51,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/set_directory.go":             {3, 1}, // Pin the initial pathname before opening the document.
 	"trust/update_session_linux.go":      {2, 0}, // Linux binds the settled name to the synced file and the publication root to the held installation root.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
+	"update_cold_linux.go":               {1, 0}, // Linux compares run directory identities before and after reading launch records.
 	"update_hold_linux.go":               {3, 0}, // Linux compares the pinned directories and each lock against its before-open and current name.
 	"update_log.go":                      {5, 0}, // Linux-only journal file and directory identity checks.
 	"update_record.go":                   {2, 1},

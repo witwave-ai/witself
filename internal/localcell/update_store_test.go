@@ -3,6 +3,7 @@
 package localcell
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -296,12 +297,15 @@ func updateStorePreparationFixture(t *testing.T, s *updateStore) updatePreparati
 	if !ok {
 		t.Fatal("fixture witness invalid")
 	}
+	inventory := strings.Repeat("b", 64)
 	return updatePreparation{
 		Initial:     updateRetainedReference{Scope: s.scope, Counter: gen, Lineage: "lineage", Data: "source-data"},
-		OperationID: s.operation, Owner: owner, Witness: witness, StopEpoch: 7, SourceInventory: "source-inventory",
+		OperationID: s.operation, Owner: owner, Witness: witness, StopEpoch: 7, SourceInventory: inventory,
 		Fence:      maintenanceFence{Generation: gen, OperationID: s.operation, Since: time.Unix(1700000001, 0).UTC()},
 		Target:     updateComponentSetIdentity{ManifestDigest: strings.Repeat("a", 64), Sequence: 2, Tag: "v2", Channel: "stable"},
 		Generation: "target-generation", Entry: "target-entry", Data: "target-data", BindingPlan: "target-binding",
+		Barrier: updateBarrierRecord{Version: 1, Method: updateBarrierCensus, InstallationID: s.scope.InstallationID,
+			BootID: boot, Passes: processCensusPasses, Observer: witness, SourceDigest: inventory},
 	}
 }
 
@@ -318,8 +322,12 @@ func TestUpdateStorePreparationPublication(t *testing.T) {
 	if info.Mode() != 0o600 {
 		t.Fatal("preparation was not private")
 	}
-	if view, err := observeUpdatePreparation(t.Context(), dir, raw); view != updateTxnPresent || err != nil {
+	view, preparation, err := s.observeUpdatePreparation(t.Context(), dir, raw)
+	if view != updateTxnPresent || err != nil {
 		t.Fatalf("whole preparation = %v, %v", view, err)
+	}
+	if preparation.Barrier != first.Barrier {
+		t.Fatal("preparation reader did not return the typed barrier")
 	}
 	if err := s.publishUpdatePreparation(t.Context(), first); err != errUpdateStoreRecord {
 		t.Fatalf("replacement of immutable preparation returned %v", err)
@@ -353,6 +361,13 @@ func TestUpdateStorePreparationCuts(t *testing.T) {
 	foreign.OperationID = "foreign-operation"
 	foreignBytes, err := json.Marshal(foreign)
 	updateHoldCheck(t, err)
+	changed := p
+	changed.Barrier.Method = updateBarrierEarlierBoot
+	changed.Barrier.Passes = 0
+	changed.Barrier.Observer = update.PreparationWitness{}
+	changed.Barrier.EarlierBootID = updateStoppedEarlierBoot
+	changedBytes, err := s.updatePreparationBytes(changed)
+	updateHoldCheck(t, err)
 	for _, row := range []struct {
 		name, file string
 		data       []byte
@@ -371,6 +386,7 @@ func TestUpdateStorePreparationCuts(t *testing.T) {
 		{"foreign_pending", ".pending-1", foreignBytes, 0o600, updateTxnUnknown, errUpdateStoreRecord},
 		{"foreign_name", "arbitrary", expected, 0o600, updateTxnUnknown, errUpdateStoreRecord},
 		{"foreign_final", "preparation.json", foreignBytes, 0o600, updateTxnUnknown, errUpdateStoreRecord},
+		{"changed_barrier", "preparation.json", changedBytes, 0o600, updateTxnUnknown, errUpdateStoreRecord},
 		{"public_file", "preparation.json", expected, 0o644, updateTxnUnknown, errUpdateStoreRecord},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -378,7 +394,7 @@ func TestUpdateStorePreparationCuts(t *testing.T) {
 			if row.file != "" {
 				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, row.file), row.data, row.mode))
 			}
-			view, err := observeUpdatePreparation(t.Context(), dir, expected)
+			view, _, err := s.observeUpdatePreparation(t.Context(), dir, expected)
 			if view != row.view || err != row.err {
 				t.Fatalf("preparation observation = %v, %v; want %v, %v", view, err, row.view, row.err)
 			}
@@ -403,7 +419,7 @@ func TestUpdateStorePreparationRefusals(t *testing.T) {
 		{"fence_time", func(p *updatePreparation) { p.Fence.Since = p.Fence.Since.In(time.FixedZone("UTC", 3600)) }, errUpdateStoreRecord},
 		{"witness", func(p *updatePreparation) { p.Witness.PID = 0 }, errUpdateStoreRecord},
 		{"stop_epoch", func(p *updatePreparation) { p.StopEpoch = 0 }, errUpdateStoreRecord},
-		{"barrier", func(p *updatePreparation) { p.Barrier = json.RawMessage("true") }, errUpdateStoreRecord},
+		{"barrier_observer", func(p *updatePreparation) { p.Barrier.Observer.PID++ }, errUpdateStoreRecord},
 		{"source_inventory", func(p *updatePreparation) { p.SourceInventory = "" }, errUpdateStoreRecord},
 		{"target_set", func(p *updatePreparation) { p.Target.Sequence = 0 }, errUpdateStoreRecord},
 		{"target_generation", func(p *updatePreparation) { p.Generation = "" }, errUpdateStoreRecord},
@@ -425,6 +441,43 @@ func TestUpdateStorePreparationRefusals(t *testing.T) {
 			}
 			if _, err := os.Lstat(s.cell.path("journal", "updates", changed.OperationID)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("refused preparation created its operation directory")
+			}
+		})
+	}
+}
+
+func TestUpdateStorePreparationReaderRequiresBarrier(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	for _, row := range []struct {
+		name string
+		edit func(*updatePreparation)
+	}{
+		{"missing", func(p *updatePreparation) { p.Barrier = updateBarrierRecord{} }},
+		{"foreign", func(p *updatePreparation) { p.Barrier.InstallationID = "foreign" }},
+		{"changed_inventory", func(p *updatePreparation) { p.Barrier.SourceDigest = strings.Repeat("c", 64) }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			changed := p
+			row.edit(&changed)
+			if _, err := s.updatePreparationBytes(changed); err != errUpdateStoreRecord {
+				t.Fatalf("preparation writer admitted a different barrier: %v", err)
+			}
+			// Matching bytes are insufficient when the stored preparation is invalid.
+			raw, err := json.Marshal(changed)
+			updateHoldCheck(t, err)
+			if row.name == "missing" {
+				fields := bytes.LastIndex(raw, []byte(`,"Barrier":`))
+				if fields < 0 {
+					t.Fatal("preparation fixture has no barrier slot")
+				}
+				raw = append(raw[:fields], '}')
+			}
+			dir := testPrivateRoot(t)
+			updateHoldCheck(t, os.WriteFile(filepath.Join(dir, "preparation.json"), raw, 0o600))
+			if view, got, err := s.observeUpdatePreparation(t.Context(), dir, raw); view != updateTxnUnknown ||
+				got.Barrier != (updateBarrierRecord{}) || err != errUpdateStoreRecord {
+				t.Fatalf("preparation reader admitted a different barrier: %v, %v", view, err)
 			}
 		})
 	}

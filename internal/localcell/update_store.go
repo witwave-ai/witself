@@ -192,7 +192,7 @@ type updatePreparation struct {
 	StopEpoch                            uint64
 	Target                               updateComponentSetIdentity
 	Generation, Entry, Data, BindingPlan string
-	Barrier                              json.RawMessage // Reserved for the later barrier proof.
+	Barrier                              updateBarrierRecord
 }
 
 func (p updatePreparation) updateReferenceImage(observed updateRetainedReference) (successor, valid bool) {
@@ -203,37 +203,56 @@ func (p updatePreparation) updateReferenceImage(observed updateRetainedReference
 func (s updateStore) updatePreparationBytes(p updatePreparation) ([]byte, error) {
 	if p.Initial.Scope != s.scope || p.Initial.Counter < 2 || p.Fence.Generation != p.Initial.Counter ||
 		p.Fence.OperationID != p.OperationID || !p.Fence.valid() || p.Fence.Since.Location() != time.UTC ||
-		!p.Witness.Valid() || p.StopEpoch == 0 || p.Barrier != nil || p.Data == p.Initial.Data ||
+		!p.Witness.Valid() || p.StopEpoch == 0 || p.Data == p.Initial.Data ||
 		!updateTxnIDs(p.Initial.Lineage, p.Initial.Data, p.SourceInventory, p.Generation, p.Entry, p.Data, p.BindingPlan) ||
-		!validUpdateSetIdentity(p.Target, false) {
+		!validUpdateSetIdentity(p.Target, false) || !p.Barrier.validUpdateBarrier() ||
+		p.Barrier.InstallationID != s.scope.InstallationID || p.Barrier.SourceDigest != p.SourceInventory ||
+		p.Witness.BootID != "linux-"+strings.TrimPrefix(p.Barrier.BootID, "linux:") ||
+		(p.Barrier.Method == updateBarrierCensus && p.Barrier.Observer != p.Witness) {
 		return nil, errUpdateStoreRecord
 	}
 	return json.Marshal(p)
 }
 
+func (s updateStore) decodeUpdatePreparation(data []byte) (updatePreparation, error) {
+	var p updatePreparation
+	if json.Unmarshal(data, &p) != nil {
+		return updatePreparation{}, errUpdateStoreRecord
+	}
+	canonical, err := s.updatePreparationBytes(p)
+	if err != nil || !bytes.Equal(canonical, data) {
+		return updatePreparation{}, errUpdateStoreRecord
+	}
+	return p, nil
+}
+
 // A private prefix is a possible cut, never proof of durable preparation.
-func observeUpdatePreparation(ctx context.Context, dir string, expected []byte) (updateTxnPresence, error) {
+func (s updateStore) observeUpdatePreparation(ctx context.Context, dir string, expected []byte) (updateTxnPresence, updatePreparation, error) {
 	if err := privateDir(dir, false); err != nil {
-		return updateTxnUnknown, err
+		return updateTxnUnknown, updatePreparation{}, err
 	}
 	final, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "preparation.json"))
 	if err == nil && bytes.Equal(final, expected) {
-		return updateTxnPresent, nil
+		preparation, err := s.decodeUpdatePreparation(final)
+		if err != nil {
+			return updateTxnUnknown, updatePreparation{}, err
+		}
+		return updateTxnPresent, preparation, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return updateTxnUnknown, errUpdateStoreRecord
+		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
 	}
 	names, err := os.ReadDir(dir)
 	switch {
 	case err == nil && len(names) == 0:
-		return updateTxnAbsent, nil
+		return updateTxnAbsent, updatePreparation{}, nil
 	case err == nil && len(names) == 1 && privateTempName(names[0].Name()):
 		pending, err := readUpdateStoreBytes(ctx, filepath.Join(dir, names[0].Name()))
 		if err == nil && bytes.HasPrefix(expected, pending) {
-			return updateTxnUnknown, nil
+			return updateTxnUnknown, updatePreparation{}, nil
 		}
 	}
-	return updateTxnUnknown, errUpdateStoreRecord
+	return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
 }
 func (s *updateStore) publishUpdatePreparation(ctx context.Context, p updatePreparation) error {
 	if s.issued != p.Initial.Counter || s.operation != p.OperationID {

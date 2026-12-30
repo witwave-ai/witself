@@ -90,12 +90,29 @@ func (c *Cell) processSurvey(proc processCensusReader) *processSurvey {
 }
 
 func (s *processSurvey) run(ctx context.Context) (censusResult, error) {
+	return s.runWithHold(ctx, nil)
+}
+
+func (s *processSurvey) runWithHold(ctx context.Context, checkHold func(context.Context) error) (censusResult, error) {
+	if checkHold != nil {
+		if err := checkHold(ctx); err != nil {
+			return censusResult{}, err
+		}
+	}
 	if reason := s.blind(); reason != "" {
 		return censusResult{Answer: censusUnknown, Reason: reason}, nil
 	}
 	result, err := s.excludeFamily(ctx)
 	for pass := 0; pass < processCensusPasses && err == nil && result.Answer == censusEmpty; pass++ {
+		if checkHold != nil {
+			if err := checkHold(ctx); err != nil {
+				return censusResult{}, err
+			}
+		}
 		result, err = s.pass(ctx)
+	}
+	if checkHold != nil {
+		err = errors.Join(err, checkHold(ctx))
 	}
 	return result, err
 }

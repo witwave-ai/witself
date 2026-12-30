@@ -1,0 +1,318 @@
+//go:build linux
+
+package localcell
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/update"
+)
+
+type updateBarrierFixture struct {
+	observation updateColdObservation
+	host        *lockfile.Guard
+	boot        string
+	earlierBoot string
+	readBoot    func() (string, error)
+	bootStamped bool
+}
+
+func newUpdateBarrierFixture(t *testing.T) updateBarrierFixture {
+	t.Helper()
+	cell, _ := unitCell(t)
+	source, host := holdUpdateColdSource(t, cell)
+	boot, err := serviceBootID()
+	updateHoldCheck(t, err)
+	earlier := updateStoppedEarlierBoot
+	if boot == earlier {
+		earlier = "linux:146ec105-b53c-4c08-9e01-d6c571254744"
+	}
+	fixture := updateBarrierFixture{
+		observation: updateColdObservation{source: source, host: updateHostLeaseAbsent, pg: updateColdPG{
+			root: cell.cfg.Root, directory: 1, tree: [32]byte{1}, controlDigest: [32]byte{2},
+			control: updateColdControl{version: "1300", catalog: "202307071", system: "7161146583039329445", state: "shut down", checkpoint: "0/12000"},
+		}},
+		host: host, boot: boot, earlierBoot: earlier, readBoot: serviceBootID, bootStamped: true,
+	}
+	updateHoldCheck(t, os.Mkdir(cell.path("service"), 0o700))
+	fixture.writeBoot(t, updateStoppedInstallation, earlier)
+	return fixture
+}
+
+func (f updateBarrierFixture) writeBoot(t *testing.T, installation, boot string) {
+	t.Helper()
+	updateHoldCheck(t, writeAtomic(f.observation.source.cell.path("service", "boot.json"), serviceBootRecord{installation, boot}, nil))
+}
+
+func (f updateBarrierFixture) survey(proc *censusFake) *processSurvey {
+	proc.processesByID[censusFakeSelf].start = f.boot + ":14"
+	return &processSurvey{proc: proc, root: f.observation.source.cell.cfg.Root, uid: censusFakeUser, self: censusFakeSelf}
+}
+
+func (f updateBarrierFixture) proof(ctx context.Context, proc *censusFake) (updateBarrierResult, error) {
+	return f.observation.proveUpdateBarrier(ctx, f.survey(proc), f.readBoot, f.bootStamped)
+}
+
+func TestUpdateBarrierEarlierBoot(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*testing.T, *updateBarrierFixture)
+	}{
+		{"missing_record", func(t *testing.T, f *updateBarrierFixture) {
+			updateHoldCheck(t, os.Remove(f.observation.source.cell.path("service", "boot.json")))
+		}},
+		{"unprotected_record", func(t *testing.T, f *updateBarrierFixture) {
+			updateHoldCheck(t, os.Chmod(f.observation.source.cell.path("service", "boot.json"), 0o644))
+		}},
+		{"noncanonical_record", func(t *testing.T, f *updateBarrierFixture) {
+			path := f.observation.source.cell.path("service", "boot.json")
+			data, err := os.ReadFile(path)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(path, append(data, '\n'), 0o600))
+		}},
+		{"foreign_installation", func(t *testing.T, f *updateBarrierFixture) {
+			f.writeBoot(t, "foreign-installation", f.earlierBoot)
+		}},
+		{"invalid_recorded_boot", func(t *testing.T, f *updateBarrierFixture) {
+			f.writeBoot(t, updateStoppedInstallation, "linux:not-a-boot")
+		}},
+		{"current_recorded_boot", func(t *testing.T, f *updateBarrierFixture) {
+			f.writeBoot(t, updateStoppedInstallation, f.boot)
+		}},
+		{"kernel_boot_unavailable", func(_ *testing.T, f *updateBarrierFixture) {
+			f.readBoot = func() (string, error) { return f.boot, os.ErrPermission }
+		}},
+		{"kernel_boot_malformed", func(_ *testing.T, f *updateBarrierFixture) {
+			f.readBoot = func() (string, error) { return "linux:not-a-boot", nil }
+		}},
+		{"pending_launch", func(_ *testing.T, f *updateBarrierFixture) {
+			f.observation.launches[0] = ProcessRecord{PID: 24, BootID: f.earlierBoot, StartTime: f.earlierBoot + ":14", LaunchPending: true}
+		}},
+		{"current_launch", func(_ *testing.T, f *updateBarrierFixture) {
+			f.observation.launches[0] = ProcessRecord{PID: 24, StartTime: f.boot + ":14"}
+		}},
+		{"conflicting_launch", func(_ *testing.T, f *updateBarrierFixture) {
+			f.observation.launches[0] = ProcessRecord{PID: 24, BootID: "linux:146ec105-b53c-4c08-9e01-d6c571254745", StartTime: f.earlierBoot + ":14"}
+		}},
+		{"unverified_source_population", func(_ *testing.T, f *updateBarrierFixture) {
+			f.bootStamped = false
+		}},
+		{"unverified_stopped_source", func(_ *testing.T, f *updateBarrierFixture) {
+			f.observation.host = updateHostLeaseUnproven
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			fixture := newUpdateBarrierFixture(t)
+			proc := newCensusFake()
+			proc.namespace = "pid:[42]"
+			admitted, err := fixture.proof(t.Context(), proc)
+			updateHoldCheck(t, err)
+			if admitted.answer != updateBarrierEarlierBoot || admitted.record.EarlierBootID != fixture.earlierBoot {
+				t.Fatal("the intact earlier-boot substitute was not established")
+			}
+			row.change(t, &fixture)
+			got, err := fixture.proof(t.Context(), proc)
+			updateHoldCheck(t, err)
+			if got.answer != updateBarrierUnknown || got.record != (updateBarrierRecord{}) {
+				t.Fatal("earlier-boot proof survived the missing condition")
+			}
+			if got.reason != errUpdateBarrierUnknown && got.reason != errUpdateBarrierReboot {
+				t.Fatal("unknown result did not carry a closed reason")
+			}
+		})
+	}
+}
+
+func TestUpdateBarrierCensusOutcomes(t *testing.T) {
+	t.Run("found_beats_earlier_boot", func(t *testing.T) {
+		fixture := newUpdateBarrierFixture(t)
+		proc := newCensusFake()
+		root := fixture.observation.source.cell.cfg.Root
+		proc.processesByID[101] = censusFakeOwn("/", "/foreign/program", "/foreign/program")
+		proc.processesByID[101].fail = map[string]error{"identity": os.ErrPermission}
+		proc.processesByID[102] = censusFakeOwn("/", root+"/program", root+"/program")
+		got, err := fixture.proof(t.Context(), proc)
+		updateHoldCheck(t, err)
+		if got.answer != updateBarrierFound || got.reason != errUpdateBarrierFound || got.record != (updateBarrierRecord{}) {
+			t.Fatal("the census match did not override the available earlier-boot substitute")
+		}
+	})
+	t.Run("clear_after_three_passes", func(t *testing.T) {
+		fixture := newUpdateBarrierFixture(t)
+		proc := newCensusFake()
+		got, err := fixture.proof(t.Context(), proc)
+		updateHoldCheck(t, err)
+		if got.answer != updateBarrierCensus || proc.lists != 3 || got.record.Passes != 3 ||
+			!got.record.Observer.Valid() || got.record.BootID != fixture.boot || got.record.EarlierBootID != "" {
+			t.Fatal("a complete census did not record its three passes and observer")
+		}
+	})
+	t.Run("restart_guidance", func(t *testing.T) {
+		fixture := newUpdateBarrierFixture(t)
+		fixture.writeBoot(t, updateStoppedInstallation, fixture.boot)
+		proc := newCensusFake()
+		proc.namespace = "pid:[42]"
+		got, err := fixture.proof(t.Context(), proc)
+		updateHoldCheck(t, err)
+		if got.answer != updateBarrierUnknown || got.reason != errUpdateBarrierReboot {
+			t.Fatal("a current boot stamp did not leave restart as the recovery action")
+		}
+		fixture.bootStamped = false
+		got, err = fixture.proof(t.Context(), proc)
+		updateHoldCheck(t, err)
+		if got.answer != updateBarrierUnknown || got.reason != errUpdateBarrierUnknown {
+			t.Fatal("restart was presented as sufficient for an unverified source population")
+		}
+	})
+}
+
+func TestUpdateBarrierChecksHolds(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		pass int
+		cut  func(updateBarrierFixture) error
+	}{
+		{"before_first_pair", 0, func(f updateBarrierFixture) error { return f.observation.source.hold.Close() }},
+		{"between_first_second_host", 1, func(f updateBarrierFixture) error { return f.host.Close() }},
+		{"between_second_third_pair", 2, func(f updateBarrierFixture) error { return f.observation.source.hold.Close() }},
+		{"after_last_host", 3, func(f updateBarrierFixture) error { return f.host.Close() }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			fixture := newUpdateBarrierFixture(t)
+			proc := newCensusFake()
+			procRead, bootRead := false, false
+			fixture.readBoot = func() (string, error) {
+				bootRead = true
+				return serviceBootID()
+			}
+			if row.pass == 0 {
+				updateHoldCheck(t, row.cut(fixture))
+			}
+			proc.before = func(question string, lists int) {
+				procRead = true
+				if question == "list" && lists == row.pass {
+					updateHoldCheck(t, row.cut(fixture))
+				}
+			}
+			got, err := fixture.proof(t.Context(), proc)
+			if !errors.Is(err, errUpdateColdHold) || got.record != (updateBarrierRecord{}) || proc.lists != row.pass {
+				t.Fatalf("proof did not stop at the lost hold: ran %d passes, want %d, error %v", proc.lists, row.pass, err)
+			}
+			if row.pass == 0 && procRead || bootRead {
+				t.Fatal("proof consulted later evidence after losing a hold")
+			}
+		})
+	}
+}
+
+func TestUpdateBarrierFindsNativeProgram(t *testing.T) {
+	fixture := newUpdateBarrierFixture(t)
+	cell := fixture.observation.source.cell
+	censusRun(t, "/", censusCopy(t, "sleep", cell.cfg.Root), "600")
+	got, err := fixture.observation.proveUpdateBarrier(t.Context(), cell.processSurvey(censusWholeNamespace{}), fixture.readBoot, true)
+	updateHoldCheck(t, err)
+	if got.answer != updateBarrierFound || got.reason != errUpdateBarrierFound || got.record != (updateBarrierRecord{}) {
+		t.Fatal("an actual program from the installation did not stop admission")
+	}
+}
+
+func updateBarrierWireFixture(method updateBarrierAnswer) updateBarrierRecord {
+	const boot = "linux:146ec105-b53c-4c08-9e01-d6c571254744"
+	record := updateBarrierRecord{Version: 1, Method: method, InstallationID: updateStoppedInstallation, BootID: boot, SourceDigest: strings.Repeat("ab", 32)}
+	if method == updateBarrierCensus {
+		record.Passes = 3
+		record.Observer, _ = update.PreparationWitnessFromLinuxLease(boot, boot+":14", 24)
+	} else {
+		record.EarlierBootID = updateStoppedEarlierBoot
+	}
+	return record
+}
+
+func TestUpdateBarrierCanonicalBytes(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		method updateBarrierAnswer
+		tail   string
+	}{
+		{"census", updateBarrierCensus, `,"passes":3,"observer":{"BootID":"linux-146ec105-b53c-4c08-9e01-d6c571254744","StartIdentity":"linux-146ec105-b53c-4c08-9e01-d6c571254744-14","PID":24}`},
+		{"earlier_boot", updateBarrierEarlierBoot, `,"earlier_boot_id":"` + updateStoppedEarlierBoot + `"`},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			record := updateBarrierWireFixture(row.method)
+			canonical, err := record.updateBarrierBytes()
+			updateHoldCheck(t, err)
+			want := `{"version":1,"method":"` + row.name + `","installation_id":"` + updateStoppedInstallation + `","boot_id":"` + record.BootID + `"` + row.tail + `,"source_digest":"` + record.SourceDigest + `"}`
+			if !bytes.Equal(canonical, []byte(want)) {
+				t.Fatal("encoded barrier differs from its canonical wire image")
+			}
+			got, err := readUpdateBarrier(canonical)
+			if err != nil || got != record {
+				t.Fatal("canonical barrier did not round-trip")
+			}
+			for limit := range len(canonical) {
+				if _, err := readUpdateBarrier(canonical[:limit]); err == nil {
+					t.Fatalf("accepted truncated barrier of length %d", limit)
+				}
+			}
+			for suffix := range 256 {
+				if _, err := readUpdateBarrier(append(bytes.Clone(canonical), byte(suffix))); err == nil {
+					t.Fatalf("accepted barrier extended with byte %#02x", suffix)
+				}
+			}
+			if _, err := readUpdateBarrier(append(bytes.Clone(canonical), bytes.Repeat([]byte(" "), 4096)...)); err == nil {
+				t.Fatal("accepted an oversized extension of a valid barrier")
+			}
+		})
+	}
+}
+
+func TestUpdateBarrierRecovery(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*updateBarrierRecord, *updateBarrierObservation)
+	}{
+		{"invalid_record", func(record *updateBarrierRecord, _ *updateBarrierObservation) { record.Version++ }},
+		{"foreign_installation", func(_ *updateBarrierRecord, current *updateBarrierObservation) { current.installationID += "-foreign" }},
+		{"unverified_boot", func(_ *updateBarrierRecord, current *updateBarrierObservation) { current.bootID = "" }},
+		{"changed_cold_source", func(_ *updateBarrierRecord, current *updateBarrierObservation) {
+			current.sourceDigest = strings.Repeat("cd", 32)
+		}},
+		{"unverified_exclusion", func(_ *updateBarrierRecord, current *updateBarrierObservation) { current.excluded = false }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, method := range []updateBarrierAnswer{updateBarrierCensus, updateBarrierEarlierBoot} {
+				record := updateBarrierWireFixture(method)
+				current := updateBarrierObservation{installationID: record.InstallationID, bootID: record.BootID, sourceDigest: record.SourceDigest, excluded: true}
+				if got := recoverUpdateBarrier(record, current); got != method {
+					t.Fatal("recovery did not accept the recorded proof with fresh exclusion and a matching source")
+				}
+				row.change(&record, &current)
+				if got := recoverUpdateBarrier(record, current); got != updateBarrierUnknown {
+					t.Fatal("recovery kept the proof when an independent predicate became unknown")
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateBarrierRecoveryWithLaterBootStamp(t *testing.T) {
+	fixture := newUpdateBarrierFixture(t)
+	proc := newCensusFake()
+	proc.namespace = "pid:[42]"
+	got, err := fixture.proof(t.Context(), proc)
+	updateHoldCheck(t, err)
+	if got.answer != updateBarrierEarlierBoot {
+		t.Fatal("the earlier-boot proof was not established")
+	}
+	fixture.writeBoot(t, updateStoppedInstallation, fixture.boot)
+	current := updateBarrierObservation{installationID: updateStoppedInstallation, bootID: fixture.boot, sourceDigest: got.record.SourceDigest, excluded: true}
+	if recoverUpdateBarrier(got.record, current) != updateBarrierEarlierBoot {
+		t.Fatal("the installation's later boot stamp invalidated the recorded proof")
+	}
+}

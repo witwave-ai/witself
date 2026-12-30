@@ -57,10 +57,16 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"files.go", "", "validUpdateJournalStep"}:                        true,
 		{"types.go", "updateState", "valid"}:                              true,
 		{"checkpoint.go", "updateColdProbe", "measureUpdateColdPostgres"}: true,
+		{"process_census_linux.go", "Cell", "processCensus"}:              true,
+		{"process_census_linux.go", "Cell", "processSurvey"}:              true,
+		{"process_census_linux.go", "processSurvey", "runWithHold"}:       true,
 	}
 	for key := range inventory {
 		helpers[key.name] = true
 	}
+	// Only a dark caller can construct the survey receiver. Its test wrapper
+	// uses the held runner without an operation hold.
+	inventory[updateDeclarationKey{"process_census_linux.go", "processSurvey", "run"}] = true
 	// The trust package's publication entries have no caller in Local Cell.
 	helpers["publishUpdateRecord"] = true
 	helpers["settleUpdateRecord"] = true
@@ -69,7 +75,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_cold.go", "update_cold_linux.go", "update_progress.go":
+			"update_barrier.go", "update_cold.go", "update_cold_linux.go", "update_progress.go":
 			return true
 		default:
 			return false
@@ -93,7 +99,12 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		for _, declaration := range file.Decls {
 			switch declaration := declaration.(type) {
 			case *ast.FuncDecl:
-				inventory[updateDeclarationKey{name, updateReceiverName(declaration), declaration.Name.Name}] = true
+				key := updateDeclarationKey{name, updateReceiverName(declaration), declaration.Name.Name}
+				inventory[key] = true
+				// JSON decoding reaches this method only through the private barrier type.
+				if key == (updateDeclarationKey{"update_barrier.go", "updateBarrierRecord", "UnmarshalJSON"}) {
+					continue
+				}
 				helpers[declaration.Name.Name] = true
 				if declaration.Name.IsExported() {
 					violations = append(violations, name+": update helper became public")
@@ -324,6 +335,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"body_method_value", `func shipped(c *Cell) { result := c.maintenanceFenceAllows; _ = result }`, "", true},
 		{"body_direct_call", `func shipped(c *Cell) { _ = c.maintenanceFenceAllows(0) }`, "", true},
 		{"shipped_log_reader", `func shipped(c *Cell) { c.readUpdateLog() }`, "", true},
+		{"shipped_held_census", `func shipped(s *processSurvey) { s.runWithHold(nil, nil) }`, "", true},
 		{"foundation_init", "", `func init() {}`, true},
 		{"foundation_initializer_call", "", `var ran = (&Cell{}).maintenanceFenceAllows(0)`, true},
 		{"foundation_initializer_invoked_literal", "", `var ran = func() error { return nil }()`, true},
@@ -395,7 +407,7 @@ func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
