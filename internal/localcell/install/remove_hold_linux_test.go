@@ -158,7 +158,7 @@ func removeHoldPipe(t *testing.T, path string) *os.File {
 }
 
 func TestRemoveReadsSelectionAfterHold(t *testing.T) {
-	r, _, activateNext := removePairFixture(t)
+	r, _, _, activateNext := removePairFixture(t)
 	cell, err := localcell.New(localcell.Config{Root: r.Root})
 	removeMust(t, err)
 	d, err := cell.ServiceDescriptor()

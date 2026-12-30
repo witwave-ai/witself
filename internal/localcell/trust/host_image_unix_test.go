@@ -271,6 +271,32 @@ func hostDecisionFixture(t *testing.T) (string, runningHostClaim, runningHostCla
 	return root, own, prior, foreign
 }
 
+func hostDecisionThreeActivations(t *testing.T) (string, runningHostClaim, runningHostClaim, runningHostClaim) {
+	t.Helper()
+	f := payloadInput(t)
+	activate := func() runningHostClaim {
+		t.Helper()
+		g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+		requireInstallationPublishFixture(t, err)
+		_, receipt, err := Activate(t.Context(), f.root, g.Name, f.clock)
+		requireInstallationPublishFixture(t, err)
+		return runningHostClaim{generation: g.Name, executable: receipt.Host, image: receipt.Identity}
+	}
+	older := activate()
+	f = payloadNext(t, f, 2)
+	prior := activate()
+	f = payloadNext(t, f, 3)
+	own := activate()
+	journal, err := loadHandoff(f.root)
+	requireInstallationPublishFixture(t, err)
+	olderRow, priorRow, ownRow := journal.Generations[older.generation], journal.Generations[prior.generation], journal.Generations[own.generation]
+	if olderRow.State != "superseded" || priorRow.State != "superseded" || ownRow.State != "activated" ||
+		ownRow.Predecessor == nil || *ownRow.Predecessor != (HandoffPredecessor{Generation: prior.generation, Revision: priorRow.Revision}) {
+		t.Fatal("fixture did not retain two superseded generations and select the immediate predecessor")
+	}
+	return f.root, own, prior, older
+}
+
 func runningHostMember(t *testing.T, root string, claim runningHostClaim) string {
 	t.Helper()
 	text, err := filepath.Rel(root, claim.executable)
@@ -700,7 +726,13 @@ func TestRunningHostEntry(t *testing.T) {
 		"previous_bad_receipt", "previous_arguments",
 	} {
 		t.Run(name, func(t *testing.T) {
-			root, own, prior, foreign := hostDecisionFixture(t)
+			var root string
+			var own, prior, older runningHostClaim
+			if name == "older_generation" {
+				root, own, prior, older = hostDecisionThreeActivations(t)
+			} else {
+				root, own, prior, _ = hostDecisionFixture(t)
+			}
 			text := runningHostMember(t, root, own)
 			want := ReasonEntryInvalid
 			switch name {
@@ -709,7 +741,7 @@ func TestRunningHostEntry(t *testing.T) {
 			case "previous", "retired_dangling", "previous_distinct_layout":
 				text, want = runningHostMember(t, root, prior), ""
 			case "older_generation":
-				text = runningHostMember(t, root, foreign)
+				text = runningHostMember(t, root, older)
 			case "wrong_active_member":
 				text += ".other"
 			case "wrong_previous_member":

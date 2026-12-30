@@ -301,6 +301,7 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 			case "older":
 				activateNext()
 				payload = activateNext()
+				registerEntryLink(t, r.Root, payload)
 			default:
 				changeServiceBinding(t, r.Root, row.binding)
 			}
@@ -683,6 +684,7 @@ func TestRegisterSelectionChanges(t *testing.T) {
 		want             error
 		controls, pauses int
 	}{
+		{"binding_generation", false, ServiceConflict, 2, 1},
 		{"binding_revision", false, nil, 2, 1},
 		{"binding_restored", false, nil, 2, 1},
 		{"journal_revision", false, nil, 2, 1},
@@ -717,6 +719,15 @@ func TestRegisterSelectionChanges(t *testing.T) {
 			removeLogin(t, root)
 			c := serviceDefaults()
 			removeMust(t, c.prepare(ctx, root, r.InstallationID))
+			const journal = "payload/handoff.json"
+			var pendingJournal []byte
+			if row.name == "journal_intent" {
+				path := filepath.Join(root, journal)
+				settled := fixtureBytes(t, path)
+				removeLeaveActivationIntent(t, root, activateNext)
+				pendingJournal = fixtureBytes(t, path)
+				removeWrite(t, root, journal, settled)
+			}
 			prepares, plans, applies, controls, pauses, pids := 0, 0, 0, 0, 0, 0
 			m := testServiceManager{
 				inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
@@ -771,7 +782,6 @@ func TestRegisterSelectionChanges(t *testing.T) {
 				}
 			}
 			reported := payload.Generation
-			const journal = "payload/handoff.json"
 			advanceRevision := func(record map[string]any, field string) uint64 {
 				t.Helper()
 				n, err := strconv.ParseUint(string(record[field].(json.Number)), 10, 64)
@@ -821,13 +831,17 @@ func TestRegisterSelectionChanges(t *testing.T) {
 				}
 				if controls == 1 || row.name == "repeat_limit" || row.name == "fault_fallback" && controls == 2 {
 					switch row.name {
-					case "binding_revision", "repeat_limit":
+					case "binding_generation", "binding_revision", "repeat_limit":
 						binding, kind, err := readServiceBinding(root)
 						removeMust(t, err)
 						if kind != bindingRecord {
 							t.Fatal("repeat lost its binding before the control response")
 						}
-						binding.Revision++
+						if row.name == "binding_generation" {
+							binding.Generation = removeOtherGeneration
+						} else {
+							binding.Revision++
+						}
 						serviceWriteBinding(t, root, binding)
 					case "journal_revision":
 						repairEntryEdit(t, root, journal, func(j map[string]any) { advanceRevision(j, "revision") })
@@ -836,10 +850,7 @@ func TestRegisterSelectionChanges(t *testing.T) {
 					case "binding_foreign", "fault_fallback":
 						changeServiceBinding(t, root, "link")
 					case "journal_intent":
-						repairEntryJournal(t, root, func(active string, rows map[string]any) {
-							record := rows[active].(map[string]any)
-							record["state"], record["receipt"], record["activation_revision"] = "activating", nil, 0
-						})
+						removeWrite(t, root, journal, pendingJournal)
 					case "installation":
 						record, err := lockfile.EncodeInstallationRecord(root, strconv.Itoa(os.Geteuid()), "lc_bbcdefghijklmnop")
 						removeMust(t, err)

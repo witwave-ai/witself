@@ -7339,11 +7339,11 @@ again. The removal itself names no command that stops a host.
 
 When removal has to stop programs of a cell that has a service record but no
 host, it checks `binding.json` in the folder `service`. When the installation's
-records and the journal can be verified and the binding names the activated
-generation or the one it directly replaced at that generation's activation
-revision, removal uses the activated generation's programs. Otherwise a usable
-binding selects the generation it names. If the chosen generation cannot be
-verified, removal has no programs to stop PostgreSQL.
+structure is valid and its journal is settled, removal checks the binding against
+the activated generation and the one it directly replaced. A match at the named
+generation's activation revision selects the activated generation's programs.
+Otherwise a usable binding selects the generation it names. If the chosen
+generation cannot be verified, removal has no programs to stop PostgreSQL.
 
 If `binding.json` is missing or damaged, removal uses the programs of the
 generation named by the service record, unless it is a `systemd-user` record
@@ -7360,9 +7360,9 @@ PostgreSQL of this installation still runs then, the removal still needs the
 programs that stop it. An unfinished update, a user manager that cannot be
 reached while a unit is recorded, or a process that removal cannot check can
 make the removal refuse before it reaches that step, with their own answers.
-The first preparation by `start` or `register` writes `binding.json` with the
-activation and the service record with the entry as its host. Later starts
-leave the binding as it is.
+The first preparation by `start` or `register` writes `binding.json` for the
+activation or finds it already written. It then writes the service record with
+the entry as its host. Later starts leave the binding as it is.
 
 If the manager is unreachable, removal can proceed only when there is
 no `service/registered` record or both recorded entries are gone. All unit
@@ -7480,8 +7480,9 @@ fault. The entry is the link `witself-service-host` directly in the installation
 folder; it names the service host of the activated generation. It then looks
 after the record `binding.json` in the folder `service`, which names the
 activated generation. The first preparation by `start` or `register` writes
-`binding.json` and a service record naming the entry. Later starts leave the
-binding as it is. After checking the entry and binding, the command
+`binding.json` or finds it already written, then writes a service record naming
+the entry. Later starts leave the binding as it is. After checking the entry
+and binding, the command
 settles an interrupted start or stop, stops the programs of this cell that still
 run, and clears the fault. It starts nothing, deletes no user data, does not
 contact systemd and never changes the requested state. It does not remove the
@@ -7586,9 +7587,10 @@ case applies:
 
 **The installation's entry.** The command checks the entry before it looks for a
 fault, and `binding.json` with it. A `binding.json` that names another activation,
-including the one that was directly replaced, is brought up to date. One that
-is missing or damaged is written new if the service record names the entry as
-its host, and is otherwise left alone.
+including the one that was directly replaced, is brought up to date if its
+record revision can advance. If the binding is missing, damaged, or stale with
+the greatest record revision, the command writes a new record only if a
+`systemd-user` service record names the entry as its host.
 
 If the command cannot check the entry, the fault repair still runs, and its
 answer stands. Only `none` without a change becomes `entry_blocked` or
