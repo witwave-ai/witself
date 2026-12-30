@@ -223,23 +223,44 @@ func TestUpdateDisposalRefusesUnsafeTreeBeforeUnlink(t *testing.T) {
 }
 
 func TestUpdateDisposalSourceChangeBetweenUnlinks(t *testing.T) {
-	f := newDisposalFixture(t, nil)
-	f.seedCopy(t)
-	updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "pg", "another"), nil, 0o600))
-	f.ticket(t)
-	t.Cleanup(func() { afterUpdateDisposalEffect = nil })
-	var removed int
-	afterUpdateDisposalEffect = func(site string) error {
-		if site == "unlink" {
-			removed++
-			if removed == 1 {
-				return os.WriteFile(f.store.cell.path("pg", "PG_VERSION"), []byte("changed"), 0o600)
+	for _, row := range []struct {
+		name string
+		stop bool
+		edit func(pg string) error
+	}{
+		{"server_started", true, func(pg string) error {
+			return os.WriteFile(filepath.Join(pg, "postmaster.pid"), nil, 0o600)
+		}},
+		{"folder_replaced", true, func(pg string) error {
+			if err := os.Rename(pg, pg+"-aside"); err != nil {
+				return err
 			}
-		}
-		return nil
-	}
-	if err := f.apply(t, update.NextRemoveCandidate); !errors.Is(err, errUpdateDisposalSource) || removed != 1 {
-		t.Fatalf("changed source returned %v after %d deletions", err, removed)
+			return os.Mkdir(pg, 0o700)
+		}},
+		{"content_found_at_the_end", false, func(pg string) error {
+			return os.WriteFile(filepath.Join(pg, "PG_VERSION"), []byte("changed"), 0o600)
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			f.seedCopy(t)
+			updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "pg", "another"), nil, 0o600))
+			f.ticket(t)
+			t.Cleanup(func() { afterUpdateDisposalEffect = nil })
+			var removed int
+			afterUpdateDisposalEffect = func(site string) error {
+				if site == "unlink" {
+					removed++
+					if removed == 1 {
+						return row.edit(f.store.cell.path("pg"))
+					}
+				}
+				return nil
+			}
+			if err := f.apply(t, update.NextRemoveCandidate); !errors.Is(err, errUpdateDisposalSource) || row.stop != (removed == 1) {
+				t.Fatalf("changed source returned %v after %d deletions", err, removed)
+			}
+		})
 	}
 }
 

@@ -138,7 +138,7 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 (updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord (updateStore).syncUpdateDisposalRecord (updateStore).saveUpdateDisposalRecord readUpdateDisposalRecord
 (updateStore).withUpdateDisposal (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalAbsent (*updateDisposalSession).syncDisposalRecord
 (*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal
-(*updateDisposalSession).disposalEffect walkUpdateDisposal statUpdateDisposal
+(*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace walkUpdateDisposal statUpdateDisposal
 (updateColdSource).observeUpdateColdWithPrior (updateColdSource).observeUpdateDisposalSource
 (updateStore).writeUpdateStageClaim (updateStore).readUpdateStageClaims (updateStore).writeUpdateStageTicket (updateStore).advanceUpdateStageTicket
 (updateStore).updateStageClaimPath (updateStore).readUpdateStageTickets (updateStore).ensureUpdateStageDir readUpdateStageNames (updateStore).readUpdateStageTemporary
@@ -883,7 +883,7 @@ update_dispose_linux.go
 	(*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalHeld x2
 	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).disposalHeld x4 (*updateDisposalSession).syncDisposalRecord (updateColdSource).observeUpdateDisposalSource (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
 	(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).syncUpdateDisposalRecord statUpdateDisposal x2
-	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x2 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).syncDisposalRecord (updateColdSource).observeUpdateDisposalSource (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat statUpdateDisposal x2 walkUpdateDisposal x2
+	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x2 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).disposalSourceInPlace (*updateDisposalSession).syncDisposalRecord (updateColdSource).observeUpdateDisposalSource (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat statUpdateDisposal x2 walkUpdateDisposal x2
 	(*updateDisposalSession).syncDisposalRecord (*updateDisposalSession).disposalHeld (updateStore).syncUpdateDisposalRecord
 	(updateStore).withUpdateDisposal (updateStore).withUpdateOperation
 	statUpdateDisposal golang.org/x/sys/unix.Openat2

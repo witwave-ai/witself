@@ -231,6 +231,16 @@ func walkUpdateDisposal(parent *os.File, name string, st unix.Stat_t, depth int,
 	return nil
 }
 
+// disposalSourceInPlace is the short look before each deletion: the compared
+// folder still stands at pg, and no server has put its process file there. The
+// full comparison frames a run. One for every deletion would read the whole
+// database as often as the copy has members.
+func (d *updateDisposalSession) disposalSourceInPlace(directory uint64) bool {
+	var st, pid unix.Stat_t
+	return unix.Lstat(d.store.cell.path("pg"), &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Ino == directory &&
+		unix.Lstat(d.store.cell.path("pg", "postmaster.pid"), &pid) == unix.ENOENT
+}
+
 var afterUpdateDisposalEffect func(string) error
 
 func (d *updateDisposalSession) disposalEffect(site string, apply func() error) error {
@@ -292,8 +302,8 @@ func (d *updateDisposalSession) settleUpdateDisposal(step update.NextStep) error
 			return nil
 		}
 		remove := func(parent *os.File, name string, flags int, named func() bool) error {
-			if err := checkSource(); err != nil {
-				return err
+			if !d.disposalSourceInPlace(prior.directory) {
+				return errUpdateDisposalSource
 			}
 			return d.disposalEffect("unlink", func() error {
 				if !named() {
