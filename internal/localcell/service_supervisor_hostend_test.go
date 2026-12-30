@@ -460,7 +460,8 @@ func TestServiceSupervisorHostEndExitDrain(t *testing.T) {
 		name              string
 		caller, wantFault bool
 		windows, contend  bool
-		wantExited, bound bool
+		wantExited        bool
+		interrupted       string // the operation that the host would report, where it tells two answers apart
 		stop              func(*serviceHostEndDrain) error
 	}{
 		{name: "live", wantExited: true, stop: func(*serviceHostEndDrain) error { return nil }},
@@ -477,13 +478,18 @@ func TestServiceSupervisorHostEndExitDrain(t *testing.T) {
 		}},
 		{name: "caller_inside_stop", caller: true, wantFault: true, stop: inside(nil)},
 		{name: "caller_after_stop", caller: true, wantFault: true, stop: afterStop(4, nil)},
-		{name: "caller_after_stop_refused_in_call", caller: true, wantFault: true, stop: afterStop(2, errTestHostEndFailure)},
+		{name: "caller_after_stop_refused_in_call", caller: true, wantFault: true, interrupted: "stop", stop: afterStop(2, errTestHostEndFailure)},
 		{name: "caller_then_host_inside_stop", caller: true, wantFault: true, stop: bothInside},
 		{name: "caller_then_host_after_stop", caller: true, wantFault: true, stop: bothAfterStop},
-		{name: "bound_then_host_inside_stop", bound: true, wantFault: true, stop: func(f *serviceHostEndDrain) error {
-			<-f.Done()
+		{name: "bound_then_host_inside_stop", wantFault: true, stop: func(f *serviceHostEndDrain) error {
+			f.expire()
 			f.end()
 			return f.Err()
+		}},
+		{name: "bound_then_host_after_stop", wantFault: true, stop: func(f *serviceHostEndDrain) error {
+			f.cancel = func() { f.expire(); f.end() }
+			f.checks.Store(4)
+			return nil
 		}},
 		{name: "caller_waiting_for_the_lock", caller: true, wantFault: true, stop: whileWaiting},
 		{name: "windows_latch", windows: true, wantFault: true, stop: inside(nil)},
@@ -503,11 +509,13 @@ func TestServiceSupervisorHostEndExitDrain(t *testing.T) {
 			h, _, _, _, _ := supervisorTestHooks()
 			f := &serviceHostEndDrain{other: endOther}
 			h.shutdownContext = func(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-				if row.bound {
-					timeout = time.Millisecond
-				}
 				drain, cancel := context.WithTimeout(ctx, timeout)
-				f.end = func() { end(); <-drain.Done() }
+				f.end = func() { end(); <-ctx.Done(); <-drain.Done() }
+				f.expire = func() {
+					expired, cancel := context.WithDeadline(drain, time.Now())
+					f.Context = expired
+					cancel()
+				}
 				f.Context, f.cancel = drain, f.end
 				return f, cancel
 			}
@@ -534,6 +542,9 @@ func TestServiceSupervisorHostEndExitDrain(t *testing.T) {
 			if !row.wantExited && (s.status.HostExit != "refused" || ending.Err() == nil) {
 				t.Fatal("the cut drain did not refuse the exit")
 			}
+			if row.interrupted != "" && s.operation != row.interrupted {
+				t.Error("the drain did not keep the operation that its caller interrupted")
+			}
 			if row.wantFault {
 				d.Faulted, d.Revision = true, d.Revision+1
 			}
@@ -546,9 +557,10 @@ func TestServiceSupervisorHostEndExitDrain(t *testing.T) {
 // a contended latch when the drain asks whether it was a held lock.
 type serviceHostEndDrain struct {
 	serviceHostEndContext
-	end   func() // the row's own end, and whatever it cuts
-	other func() // the end of the host after the caller's, or the reverse
-	cause error
+	end    func() // the row's own end, and whatever it cuts
+	other  func() // the end of the host after the caller's, or the reverse
+	expire func() // the drain's own bound runs out now
+	cause  error
 }
 
 func (f *serviceHostEndDrain) Err() error {
