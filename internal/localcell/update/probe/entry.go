@@ -17,6 +17,7 @@ type Request struct {
 	Acquire      func(context.Context) (Session, error)
 	Core         int
 	Sync         int
+	close        func()
 }
 
 func (r Request) complete() bool {
@@ -33,6 +34,9 @@ func RunEntry(declaredRole string, coreVersion, syncVersion func() int, restrict
 		return ordinary()
 	}
 	request := restricted()
+	if request != nil && request.close != nil {
+		defer request.close()
+	}
 	if request == nil || !request.complete() ||
 		coreVersion == nil || syncVersion == nil {
 		return 1

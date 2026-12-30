@@ -466,11 +466,19 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 }
 
 func TestUpdateFoundationGuardProbeImport(t *testing.T) {
-	for _, row := range []struct{ name, alias string }{{"default", ""}, {"renamed", "private "}, {"dot", ". "}, {"blank", "_ "}} {
+	for _, row := range []struct{ name, alias, reference string }{
+		{"default", "", ""},
+		{"renamed", "private ", ""},
+		{"dot", ". ", ""},
+		{"blank", "_ ", ""},
+		{"order_reader", "private ", "var read = private.ProgramOrderReader\n"},
+		{"order_writer", "private ", "var launch = private.BuildProgramOrder\n"},
+		{"address_fingerprint", "private ", "var fingerprint = private.AddressFingerprint\n"},
+	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{
 				"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n",
-				"shipped.go":      "package localcell\nimport " + row.alias + strconv.Quote(updateProbeImport) + "\n",
+				"shipped.go":      "package localcell\nimport " + row.alias + strconv.Quote(updateProbeImport) + "\n" + row.reference,
 			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				violations := updateFoundationViolations(referencesEnding(sources, ending))

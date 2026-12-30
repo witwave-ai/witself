@@ -616,6 +616,8 @@ func TestRunCommandSurface(t *testing.T) {
 }
 
 func TestUpdateRestrictedWorkerOrdinaryCommands(t *testing.T) {
+	const foreignOrder = "foreign order"
+	t.Setenv(workerOrderEnv, foreignOrder)
 	var usageOutput bytes.Buffer
 	usage(&usageOutput)
 	help := usageOutput.String()
@@ -643,8 +645,11 @@ func TestUpdateRestrictedWorkerOrdinaryCommands(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			var called, serves, replays int
-			status := runWorkerEntry(nil, func() int {
+			status := runWorkerEntry(readWorkerProgramOrder(row.args), func() int {
 				called++
+				if os.Getenv(workerOrderEnv) != foreignOrder {
+					t.Fatal("ordinary worker selection changed the foreign order")
+				}
 				return runWith(row.args, mapLookup(nil), &stdout, &stderr, func() int {
 					serves++
 					return 27

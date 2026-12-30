@@ -515,6 +515,28 @@ func marshalProofLinkPacket[T any](t *testing.T, packet linkPacket[T]) []byte {
 	return data
 }
 
+func TestProofLinkRefusesNonFingerprintAddress(t *testing.T) {
+	valid := AddressFingerprint("/private/proof-db/socket")
+	for _, row := range []struct{ name, address string }{
+		{"raw_address", "/private/proof-db/socket"},
+		{"short_digest", base64.RawURLEncoding.EncodeToString([]byte("short"))},
+		{"alternate_spelling", valid + "\n"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := proofLinkContext(t)
+			link, peer := proofLinkUpdater(t)
+			proofLinkErr(t, link.SendGrant(ctx, proofLinkGrant(ServerRole), proofLinkIdentity(t, peer)), nil)
+			packet := linkPacket[linkAnswer]{Kind: "answer", Data: linkAnswer{Version: Version, Network: "unix", Address: row.address}}
+			proofLinkWrite(t, peer, marshalProofLinkPacket(t, packet), nil)
+			answer, err := link.ReceiveAnswer(ctx)
+			proofLinkErr(t, err, errLinkPeer)
+			if answer != (Answer{}) {
+				t.Fatal("invalid fingerprint returned proof evidence")
+			}
+		})
+	}
+}
+
 func TestProofLinkRefusesMalformedPackets(t *testing.T) {
 	for _, side := range []string{"program", "updater"} {
 		t.Run(side, func(t *testing.T) {
@@ -568,7 +590,7 @@ func TestProofLinkRefusesMalformedPackets(t *testing.T) {
 						peer = raw
 						proofLinkErr(t, link.SendGrant(ctx, g, proofLinkIdentity(t, peer)), nil)
 						packet = marshalProofLinkPacket(t, linkPacket[linkAnswer]{Kind: "answer", Data: linkAnswer{
-							Version: Version, Network: "unix", Address: sha256.Sum256([]byte("/scripted/peer")),
+							Version: Version, Network: "unix", Address: AddressFingerprint("/scripted/peer"),
 							BackendPID: 42, PostmasterStart: 137, Core: fixtureCore, Sync: fixtureSync, ReadOnly: true,
 						}})
 						receive = func() error { _, err := link.ReceiveAnswer(ctx); return err }
@@ -775,6 +797,9 @@ func TestProofLinkWirePrivacy(t *testing.T) {
 	}
 	proofLinkErr(t, program.SendAnswer(p.ctx, p.answer), nil)
 	answerPacket := proofLinkReadRaw(t, programRaw)
+	if bytes.Contains(answerPacket, []byte(p.answer.Proof.Peer.Address)) {
+		t.Fatal("answer carried private peer path")
+	}
 	proofLinkWrite(t, updateRaw, answerPacket, nil)
 	_, err = updater.ReceiveAnswer(p.ctx)
 	proofLinkErr(t, err, nil)
@@ -793,7 +818,7 @@ func TestProofLinkWirePrivacy(t *testing.T) {
 
 	for kind, packet := range map[string][]byte{"grant": grantPacket, "answer": answerPacket, "sample": samplePacket} {
 		for field, value := range map[string]string{
-			"peer path": p.answer.Proof.Peer.Address, "account": p.grant.Binding.Candidate.DefaultAccount,
+			"account":       p.grant.Binding.Candidate.DefaultAccount,
 			"database role": p.grant.Binding.Candidate.Role, "process instance": p.grant.Binding.Process.Instance,
 			"challenge": p.grant.Binding.Challenge, "marker": string(p.grant.Binding.Candidate.Marker),
 		} {

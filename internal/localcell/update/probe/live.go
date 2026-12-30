@@ -12,6 +12,13 @@ import (
 
 const liveEvidenceLimit = 16 * 1024
 
+// AddressFingerprint encodes the observed address for the proof line. Build
+// the judge's plan with this function applied to the expected address.
+func AddressFingerprint(address string) string {
+	digest := sha256.Sum256([]byte(address))
+	return base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
 // LiveRole describes one admitted launch and the address its session must have.
 // The program opens the session after the grant, so only its answer names the
 // backend.

@@ -5,7 +5,7 @@ import "strings"
 // The coordinator's plan, judgement and evidence stay in live.go. Its Live and
 // live prefixes reserve types, reasons and helpers alongside these entry names.
 var updateLiveProbeNames = strings.Fields(`
-BeforeIntent BeforeCommit NewLiveJudge ReadLiveEvidence
+AddressFingerprint BeforeIntent BeforeCommit NewLiveJudge ReadLiveEvidence
 `)
 
 // The live judgement reads caller-supplied bytes and times.
@@ -13,10 +13,19 @@ var updateLiveProbeImports = strings.Fields(`
 bytes crypto/sha256 encoding/base64 encoding/json io math time
 `)
 
-// The supplier may be referenced only in the probe file that defines it.
+// The order can construct the supplier. Its internals stay in the dial file.
 var updateProbeSupplierNames = [...]string{
 	"Dial", "DialInput", "dialProbe", "probeDialError", "errProbeDial", "probeConnString", "probeSocket", "probeNode", "probePeer", "probePostmaster", "probeProcess",
 	"probeStartupConn", "probeStartupReader", "probeBufferedConn",
+}
+
+var updateProbeOrderFiles = [...]string{
+	updateProbeOrder, updateProbeOrderLinux, updateProbeOrderOther,
+}
+
+var updateProbeOrderNames = [...]string{
+	"ProgramConnection", "programOrder", "orderArg", "orderEnv", "orderVersion", "maxOrderSize",
+	"decodeProgramOrder", "orderText", "programOrderError", "errProgramOrder", "openProgramDirectory",
 }
 
 // packageReferencesGuarded is the closed guarded set, by declaration. Openers

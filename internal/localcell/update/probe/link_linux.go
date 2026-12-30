@@ -39,7 +39,7 @@ type linkGrant struct {
 type linkAnswer struct {
 	Version                     uint16
 	Network                     string
-	Address                     [32]byte
+	Address                     string
 	BackendPID, PostmasterStart int64
 	Core, Sync                  int
 	ReadOnly                    bool
@@ -312,7 +312,7 @@ func linkNetwork(network string) bool {
 
 func (l *ProgramLink) sendAnswer(ctx context.Context, answer Answer) error {
 	v, peer := answer.Proof, answer.Proof.Peer
-	wire := linkAnswer{answer.Version, peer.Network, sha256.Sum256([]byte(peer.Address)), v.BackendPID, v.PostmasterStart, v.Core, v.Sync, v.ReadOnly}
+	wire := linkAnswer{answer.Version, peer.Network, AddressFingerprint(peer.Address), v.BackendPID, v.PostmasterStart, v.Core, v.Sync, v.ReadOnly}
 	return linkExchange(ctx, l.proofLink, 1, true, &wire, func() bool {
 		return linkNetwork(peer.Network) && answer == wire.answer(l.binding, peer.Address)
 	})
@@ -321,11 +321,14 @@ func (l *ProgramLink) sendAnswer(ctx context.Context, answer Answer) error {
 // ReceiveAnswer preserves the observed address as a base64url SHA-256 fingerprint.
 func (l *UpdateLink) ReceiveAnswer(ctx context.Context) (Answer, error) {
 	var wire linkAnswer
-	err := linkExchange(ctx, l.proofLink, 1, false, &wire, func() bool { return linkNetwork(wire.Network) })
+	err := linkExchange(ctx, l.proofLink, 1, false, &wire, func() bool {
+		digest, err := base64.RawURLEncoding.Strict().DecodeString(wire.Address)
+		return linkNetwork(wire.Network) && err == nil && len(digest) == sha256.Size && base64.RawURLEncoding.EncodeToString(digest) == wire.Address
+	})
 	if err != nil {
 		return Answer{}, err
 	}
-	return wire.answer(l.binding, base64.RawURLEncoding.EncodeToString(wire.Address[:])), nil
+	return wire.answer(l.binding, wire.Address), nil
 }
 
 func (l *ProgramLink) sendSample(ctx context.Context, sample Sample) error {

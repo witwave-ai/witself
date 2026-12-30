@@ -9,11 +9,15 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 )
+
+const workerOrderEnv = "WITSELF_LOCALCELL_UPDATE_ORDER"
+const workerOrderWord = "--localcell-update-probe"
 
 func TestUpdateRestrictedWorkerEntrySource(t *testing.T) {
 	files := token.NewFileSet()
@@ -29,13 +33,38 @@ func TestUpdateRestrictedWorkerEntrySource(t *testing.T) {
 		}
 	}
 	const want = `func main() {
-	os.Exit(runWorkerEntry(nil, func() int {
+	os.Exit(runWorkerEntry(readWorkerProgramOrder(os.Args[1:]), func() int {
 		return run(os.Args[1:])
 	}))
 }`
 	var actual bytes.Buffer
 	if mainDecl == nil || format.Node(&actual, files, mainDecl) != nil || actual.String() != want {
-		t.Fatal("worker main must immediately select with no private request and lazy unchanged ordinary arguments")
+		t.Fatal("worker main must immediately select the program order and pass unchanged ordinary arguments lazily")
+	}
+}
+
+func TestUpdateRestrictedWorkerOrderRefusal(t *testing.T) {
+	ordinary := localWorkerValues(t)
+	ordinary["WITSELF_HOME"] = t.TempDir()
+	ordinary["WITSELF_LOCAL_SYNC_SCHEMA"] = "1"
+	ordinary["WITSELF_LOCAL_MANAGED_PRINCIPALS"] = "1"
+	ordinary["WITSELF_LOCAL_SHUTDOWN_DESCRIPTOR"] = filepath.Join(ordinary["WITSELF_LOCAL_SPOOL_DIR"], "worker.json")
+	if cfg, _, err := workerConfigFromEnv(mapLookup(ordinary), nil); err != nil || !cfg.ManagedPrincipals {
+		t.Fatal("ordinary worker fixture did not provide valid local startup configuration")
+	}
+	for name, value := range ordinary {
+		t.Setenv(name, value)
+	}
+	t.Setenv(workerOrderEnv, "foreign order")
+	status := runWorkerEntry(readWorkerProgramOrder([]string{workerOrderWord}), func() int {
+		t.Fatal("restricted worker refusal reached ordinary startup")
+		return 27
+	})
+	if status != 1 {
+		t.Fatalf("restricted worker refusal status=%d, want 1", status)
+	}
+	if _, present := os.LookupEnv(workerOrderEnv); present {
+		t.Fatal("restricted worker selection left the order in the environment")
 	}
 }
 

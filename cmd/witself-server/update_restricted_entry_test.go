@@ -24,6 +24,8 @@ import (
 type updateEntryRequest = probe.Request
 
 const updateEntryChildSelector = "WITSELF_TEST_UPDATE_ENTRY_CHILD"
+const serverOrderEnv = "WITSELF_LOCALCELL_UPDATE_ORDER"
+const serverOrderWord = "--localcell-update-probe"
 
 var runUpdateEntryTestChild func(string) int
 
@@ -42,13 +44,13 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 			}
 		}
 		const want = `func main() {
-	os.Exit(runServerEntry(nil, func() int {
+	os.Exit(runServerEntry(readServerProgramOrder(os.Args[1:]), func() int {
 		return run(os.Args[1:])
 	}))
 }`
 		var actual bytes.Buffer
 		if mainDecl == nil || format.Node(&actual, files, mainDecl) != nil || actual.String() != want {
-			t.Fatal("main must immediately select with no private request and lazy unchanged ordinary arguments")
+			t.Fatal("main must immediately select the program order and pass unchanged ordinary arguments lazily")
 		}
 	})
 	for _, row := range []struct {
@@ -56,8 +58,16 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 		status int
 	}{{"ordinary_success", 0}, {"ordinary_nonzero", 27}} {
 		t.Run(row.name, func(t *testing.T) {
+			const foreignOrder = "foreign order"
+			t.Setenv(serverOrderEnv, foreignOrder)
 			calls := 0
-			status := runServerEntry(nil, func() int { calls++; return row.status })
+			status := runServerEntry(readServerProgramOrder([]string{"--version"}), func() int {
+				calls++
+				if os.Getenv(serverOrderEnv) != foreignOrder {
+					t.Fatal("ordinary server selection changed the foreign order")
+				}
+				return row.status
+			})
 			if calls != 1 || status != row.status {
 				t.Fatalf("ordinary calls=%d status=%d, want one call and status=%d", calls, status, row.status)
 			}
@@ -103,6 +113,45 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 				t.Fatalf("terminal selection: suppliers=%d ordinary=%d, want 1 and 0", suppliers, ordinary)
 			}
 			probe.check(t, status, row.wantRelease, row.want)
+		})
+	}
+}
+
+func TestUpdateRestrictedServerOrderRefusal(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		ordinary bool
+	}{
+		{"missing_order", false},
+		{"foreign_order_with_ordinary_environment", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ordinary := newEntryOrdinaryFixture(t)
+			clearServerRuntimeEnvironment(t)
+			if row.ordinary {
+				wire, dsn := newManagedStartupWire(t, "")
+				ordinary.wire = wire
+				t.Setenv("WITSELF_RUNTIME", "local")
+				t.Setenv("WITSELF_LOCAL_SYNC_SCHEMA", "1")
+				t.Setenv("WITSELF_LOCAL_MANAGED_PRINCIPALS", "1")
+				t.Setenv("WITSELF_LOCAL_SPOOL_DIR", ordinary.spool)
+				t.Setenv("WITSELF_LOCAL_SHUTDOWN_DESCRIPTOR", filepath.Join(ordinary.root, "service", "children", "server.json"))
+				t.Setenv("WITSELF_DATABASE_URL", dsn)
+				t.Setenv(serverOrderEnv, "foreign order")
+			}
+			status := captureEntryStreams(t, func() int {
+				return runServerEntry(readServerProgramOrder([]string{serverOrderWord}), func() int {
+					return ordinary.run(t, false)
+				})
+			})
+			if status != 1 || ordinary.calls != 0 {
+				t.Fatal("restricted server order refusal reached ordinary startup or returned a different status")
+			}
+			if _, present := os.LookupEnv(serverOrderEnv); present {
+				t.Fatal("restricted server selection left the order in the environment")
+			}
+			ordinary.checkWire(t, 0, 0)
+			ordinary.checkSpool(t, false)
 		})
 	}
 }

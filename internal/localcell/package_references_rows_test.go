@@ -324,7 +324,7 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 
 // Catch production references to the update entry points. The named files of
 // the unwired update may keep, borrow and check a hold which their caller took.
-// Only the server and worker's nil main calls reach their private entry wrappers.
+// Only the server and worker main calls supply the restricted order readers.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
@@ -550,6 +550,9 @@ const (
 	updateLiveProbeFile    = updateProbePath + "/live.go"
 	updateProbeSupplier    = updateProbePath + "/dial_linux.go"
 	updateProbeLink        = updateProbePath + "/link_linux.go"
+	updateProbeOrder       = updateProbePath + "/order.go"
+	updateProbeOrderLinux  = updateProbePath + "/order_linux.go"
+	updateProbeOrderOther  = updateProbePath + "/order_other.go"
 	updateProbeServerEntry = "cmd/witself-server/update_restricted_entry.go"
 	updateProbeServerRole  = "cmd/witself-server/update_restricted_probe.go"
 	updateProbeWorkerEntry = "cmd/witself-worker/update_restricted_entry.go"
@@ -582,10 +585,14 @@ func updateLiveProbeName(name string) bool {
 	return strings.HasPrefix(name, "Live") || strings.HasPrefix(name, "live") || slices.Contains(updateLiveProbeNames, name)
 }
 
-func checkUpdateLiveProbeReferences(report func(string, ...any), fset *token.FileSet, path string, declaration ast.Node) {
+func checkUpdateLiveProbeReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
 	if path != updateLiveProbeFile {
 		ast.Inspect(declaration, func(node ast.Node) bool {
 			if id, ok := node.(*ast.Ident); ok && updateLiveProbeName(id.Name) {
+				if path == updateProbeLink && owner == "(*ProgramLink).sendAnswer" && id.Name == "AddressFingerprint" ||
+					path == updateProbeOrder && owner == "(programOrder).valid" && id.Name == "liveRecordMember" {
+					return true
+				}
 				report("%s: live update judgement member %s outside live.go", fset.PositionFor(id.Pos(), false), id.Name)
 			}
 			return true
@@ -638,13 +645,16 @@ func updateProbeServerRoleBound(file *ast.File) bool {
 func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
 	slash := strings.LastIndexByte(path, '/') + 1
 	directory, file := path[:slash], path[slash:]
-	var wrapper, role string
+	var wrapper, reader, role string
 	switch directory {
 	case updateProbePath + "/":
-		checkUpdateLiveProbeReferences(report, fset, path, declaration)
+		checkUpdateLiveProbeReferences(report, fset, path, owner, declaration)
 		if path != updateProbeSupplier {
 			ast.Inspect(declaration, func(node ast.Node) bool {
 				if id, ok := node.(*ast.Ident); ok && slices.Contains(updateProbeSupplierNames[:], id.Name) {
+					if path == updateProbeOrderLinux && owner == "readProgramOrder" && (id.Name == "Dial" || id.Name == "DialInput") {
+						return true
+					}
 					report("%s: private probe supplier %s outside its defining file", fset.PositionFor(id.Pos(), false), id.Name)
 				}
 				return true
@@ -659,6 +669,9 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 						"proofLink", "linkError", "linkGrant", "linkAnswer", "linkSample", "linkPacket", "linkTurns", "maxLinkPacket",
 						"linkExchange", "readLinkPacket", "linkNetwork", "bindingDigest",
 						"errLinkClosed", "errLinkPacket", "errLinkOrder", "errLinkLimit", "errLinkPeer":
+						if id.Name == "OpenProgramLink" && path == updateProbeOrderLinux && owner == "readProgramOrder" {
+							return true
+						}
 						report("%s: private proof link member %s is reachable from %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
 					}
 				}
@@ -667,75 +680,102 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 		case owner == "init":
 			report("%s: private proof link declares init", fset.PositionFor(declaration.Pos(), false))
 		default:
-			if value, ok := declaration.(*ast.ValueSpec); ok {
-				ast.Inspect(value, func(node ast.Node) bool {
-					switch node.(type) {
-					case *ast.FuncLit:
-						return false
-					case *ast.CallExpr:
-						report("%s: private proof link calls from a package initializer", fset.PositionFor(node.Pos(), false))
-					}
-					return true
-				})
-			}
+			checkPrivateProbeInitializer(report, fset, declaration, "proof link")
 		}
+		checkUpdateProbeOrderReferences(report, fset, path, owner, declaration)
 		return
 	case "cmd/witself-server/":
-		wrapper, role = "runServerEntry", "updateProbeServerRole"
+		wrapper, reader, role = "runServerEntry", "readServerProgramOrder", "updateProbeServerRole"
 	case "cmd/witself-worker/":
-		wrapper, role = "runWorkerEntry", "probe.WorkerRole"
+		wrapper, reader, role = "runWorkerEntry", "readWorkerProgramOrder", "probe.WorkerRole"
 	default:
 		return
 	}
 	function, isFunction := declaration.(*ast.FuncDecl)
-	var allowedWrapper *ast.Ident
-	var allowedRunEntry *ast.SelectorExpr
+	var allowedWrapper, allowedReader *ast.Ident
+	var allowedRunEntry, allowedOrderReader *ast.SelectorExpr
 	main := isFunction && function.Recv == nil && file == "main.go" && owner == "main"
-	if isFunction && function.Recv == nil && file == "update_restricted_entry.go" && owner == wrapper {
-		allowedWrapper = function.Name
-		if function.Body != nil {
-			if body := function.Body.List; len(body) == 1 {
-				if ret, ok := body[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
-					allowedRunEntry = updateProbeEntryForwarding(ret.Results[0], role)
-				}
+	var mainHasWrapper bool
+	entry := path == updateProbeServerEntry || path == updateProbeWorkerEntry
+	if entry && isFunction && function.Recv == nil {
+		switch owner {
+		case wrapper:
+			allowedWrapper = function.Name
+			allowedRunEntry = updateProbeEntryForwarding(updateProbeReturnedExpression(function), "probe.RunEntry", role,
+				"store.SchemaVersion", "store.SyncSchemaVersion", "restricted", "ordinary")
+			if allowedRunEntry == nil {
+				report("%s: restricted entry %s must forward directly to probe.RunEntry", fset.PositionFor(function.Pos(), false), wrapper)
 			}
-		}
-		if allowedRunEntry == nil {
-			report("%s: restricted entry %s must forward directly to probe.RunEntry", fset.PositionFor(function.Pos(), false), wrapper)
+		case reader:
+			allowedReader = function.Name
+			allowedOrderReader = updateProbeEntryForwarding(updateProbeReturnedExpression(function), "probe.ProgramOrderReader", "args")
+			if allowedOrderReader == nil {
+				report("%s: restricted reader %s must forward directly to probe.ProgramOrderReader", fset.PositionFor(function.Pos(), false), reader)
+			}
 		}
 	}
 	ast.Inspect(declaration, func(node ast.Node) bool {
 		switch expression := node.(type) {
 		case *ast.CallExpr:
-			if main && allowedWrapper == nil && len(expression.Args) == 2 && admissionNodeText(expression.Args[0]) == "nil" {
-				if id, ok := expression.Fun.(*ast.Ident); ok && id.Name == wrapper {
-					allowedWrapper = id
-				}
+			if main && allowedWrapper == nil {
+				allowedWrapper, allowedReader = updateProbeMainOrder(expression, wrapper, reader)
 			}
 		case *ast.Ident:
-			if expression.Name == wrapper && expression != allowedWrapper {
-				report("%s: restricted entry %s is reachable outside the nil main call", fset.PositionFor(expression.Pos(), false), wrapper)
+			if expression.Name == wrapper {
+				mainHasWrapper = main
+				if expression != allowedWrapper {
+					report("%s: restricted entry %s is reachable outside the main call with its order reader", fset.PositionFor(expression.Pos(), false), wrapper)
+				}
+			}
+			if expression.Name == reader && expression != allowedReader {
+				report("%s: restricted reader %s is reachable outside the main entry call", fset.PositionFor(expression.Pos(), false), reader)
 			}
 		case *ast.SelectorExpr:
 			if id, ok := expression.X.(*ast.Ident); ok && id.Name == "probe" {
 				member := expression.Sel.Name
-				inEntry := (path == updateProbeServerEntry || path == updateProbeWorkerEntry) && owner == wrapper
-				allowed := inEntry && (member == "Request" || member == "RunEntry" && expression == allowedRunEntry ||
-					path == updateProbeWorkerEntry && member == "WorkerRole") ||
+				allowed := entry && (owner == wrapper && (member == "Request" || expression == allowedRunEntry ||
+					path == updateProbeWorkerEntry && member == "WorkerRole") || owner == reader && (member == "Request" || expression == allowedOrderReader)) ||
 					path == updateProbeServerRole && owner == "updateProbeServerRole"
-				if !allowed && (path == updateProbeServerEntry || path == updateProbeWorkerEntry || path == updateProbeServerRole) {
+				if !allowed && (entry || path == updateProbeServerRole) {
 					report("%s: private proof member %s outside its role's restricted entry", fset.PositionFor(expression.Pos(), false), member)
 				}
 			}
 		}
 		return true
 	})
+	if main && !mainHasWrapper {
+		report("%s: main does not call restricted entry %s", fset.PositionFor(declaration.Pos(), false), wrapper)
+	}
 }
 
-func updateProbeEntryForwarding(expression ast.Expr, role string) *ast.SelectorExpr {
-	want := [...]string{role, "store.SchemaVersion", "store.SyncSchemaVersion", "restricted", "ordinary"}
+func updateProbeMainOrder(call *ast.CallExpr, wrapper, reader string) (*ast.Ident, *ast.Ident) {
+	entry, ok := call.Fun.(*ast.Ident)
+	if !ok || entry.Name != wrapper || len(call.Args) != 2 {
+		return nil, nil
+	}
+	read, ok := call.Args[0].(*ast.CallExpr)
+	if !ok || len(read.Args) != 1 || admissionNodeText(read.Args[0]) != "os.Args[1:]" {
+		return nil, nil
+	}
+	name, ok := read.Fun.(*ast.Ident)
+	if !ok || name.Name != reader {
+		return nil, nil
+	}
+	return entry, name
+}
+
+func updateProbeReturnedExpression(function *ast.FuncDecl) ast.Expr {
+	if function.Body != nil && len(function.Body.List) == 1 {
+		if ret, ok := function.Body.List[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+			return ret.Results[0]
+		}
+	}
+	return nil
+}
+
+func updateProbeEntryForwarding(expression ast.Expr, callee string, want ...string) *ast.SelectorExpr {
 	call, ok := expression.(*ast.CallExpr)
-	if !ok || len(call.Args) != len(want) || admissionNodeText(call.Fun) != "probe.RunEntry" {
+	if !ok || len(call.Args) != len(want) || admissionNodeText(call.Fun) != callee {
 		return nil
 	}
 	for index, arg := range call.Args {
@@ -747,19 +787,84 @@ func updateProbeEntryForwarding(expression ast.Expr, role string) *ast.SelectorE
 	return selector
 }
 
+func checkPrivateProbeInitializer(report func(string, ...any), fset *token.FileSet, declaration ast.Node, subject string) {
+	if value, ok := declaration.(*ast.ValueSpec); ok {
+		ast.Inspect(value, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.CallExpr:
+				report("%s: private %s calls from a package initializer", fset.PositionFor(node.Pos(), false), subject)
+			}
+			return true
+		})
+	}
+}
+
+func checkUpdateProbeOrderReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
+	orderFile := slices.Contains(updateProbeOrderFiles[:], path)
+	function, isFunction := declaration.(*ast.FuncDecl)
+	if orderFile && isFunction && owner == "init" {
+		report("%s: private program order declares init", fset.PositionFor(declaration.Pos(), false))
+	}
+	if orderFile {
+		checkPrivateProbeInitializer(report, fset, declaration, "program order")
+	}
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		if id, ok := node.(*ast.Ident); ok {
+			definition := isFunction && id == function.Name
+			var forbidden bool
+			switch id.Name {
+			case "BuildProgramOrder", "ProgramOrderReader":
+				forbidden = path != updateProbeOrder || !definition
+			case "readProgramOrder":
+				calledBySelector := path == updateProbeOrder && owner == "ProgramOrderReader"
+				platformDefinition := (path == updateProbeOrderLinux || path == updateProbeOrderOther) && definition
+				forbidden = !calledBySelector && !platformDefinition
+			default:
+				forbidden = !orderFile && slices.Contains(updateProbeOrderNames[:], id.Name)
+			}
+			if forbidden {
+				report("%s: private program order member %s is reachable from %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
+			}
+		}
+		return true
+	})
+}
+
 func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 	const header = "package main\nimport \"" + updateProbeImport + "\"\n"
 	const wrapper = "func runWorkerEntry(restricted func() *probe.Request, ordinary func() int) int {\n"
 	const forward = wrapper + "return probe.RunEntry(probe.WorkerRole, store.SchemaVersion, store.SyncSchemaVersion, restricted, ordinary)\n}\n"
 	const wrongForward = "restricted entry runWorkerEntry must forward directly to probe.RunEntry"
+	const reader = "func readWorkerProgramOrder(args []string) func() *probe.Request { return probe.ProgramOrderReader(args) }\n"
+	const workerMain = "cmd/witself-worker/main.go"
+	const main = "func main() { os.Exit(runWorkerEntry(readWorkerProgramOrder(os.Args[1:]), ordinary)) }\n"
 	type fixture struct {
 		name, path, statements, want string
 	}
 	rows := []fixture{
 		{"forward", updateProbeWorkerEntry, forward, ""},
+		{"reader_forward", updateProbeWorkerEntry, reader, ""},
+		{"main_reader", workerMain, main, ""},
+		{"main_missing", workerMain, "func main() { os.Exit(ordinary()) }\n", "main does not call restricted entry runWorkerEntry"},
+		{"main_nil", workerMain, strings.Replace(main, "readWorkerProgramOrder(os.Args[1:])", "nil", 1), "restricted entry runWorkerEntry is reachable outside the main call with its order reader"},
+		{"reader_called_elsewhere", workerMain, main + "var read = readWorkerProgramOrder\n", "restricted reader readWorkerProgramOrder is reachable outside the main entry call"},
+		{"reader_wrong_forward", updateProbeWorkerEntry, strings.Replace(reader, "probe.ProgramOrderReader(args)", "other(args)", 1), "restricted reader readWorkerProgramOrder must forward directly to probe.ProgramOrderReader"},
+		{"entry_order_writer", updateProbeWorkerEntry, forward + "var launch = probe.BuildProgramOrder\n", "private proof member BuildProgramOrder outside its role's restricted entry"},
 		{"caller_import", "cmd/witself/main.go", "var _ probe.Sample\n", "private update probe import outside its restricted entry"},
 		{"link_init", updateProbeLink, "func init() { NewLink() }\n", "private proof link declares init"},
 		{"link_initializer", updateProbeLink, "var link, file, err = NewLink()\n", "private proof link calls from a package initializer"},
+		{"order_init", updateProbeOrderLinux, "func init() {}\n", "private program order declares init"},
+		{"order_initializer", updateProbeOrder, "var order = decodeOrder()\n", "private program order calls from a package initializer"},
+		{"order_reader_in_probe", updateProbePath + "/probe.go", "var entry = ProgramOrderReader\n", "private program order member ProgramOrderReader is reachable from entry"},
+		{"order_writer_in_probe", updateProbePath + "/probe.go", "var entry = BuildProgramOrder\n", "private program order member BuildProgramOrder is reachable from entry"},
+		{"order_connection_in_probe", updateProbePath + "/probe.go", "var connection ProgramConnection\n", "private program order member ProgramConnection is reachable from connection"},
+		{"order_native_reader_in_probe", updateProbePath + "/probe.go", "var entry = readProgramOrder\n", "private program order member readProgramOrder is reachable from entry"},
+		{"order_opens_link", updateProbeOrderLinux, "func readProgramOrder() { _ = OpenProgramLink }\n", ""},
+		{"order_other_opens_link", updateProbeOrderOther, "func readProgramOrder() { _ = OpenProgramLink }\n", "private proof link member OpenProgramLink is reachable from readProgramOrder"},
+		{"order_dial_supplier", updateProbeOrderLinux, "func readProgramOrder() { _ = Dial; _ = DialInput{} }\n", ""},
+		{"order_dial_private", updateProbeOrderLinux, "func readProgramOrder() { _ = dialProbe }\n", "private probe supplier dialProbe outside its defining file"},
 		{"wrong_forward", updateProbeWorkerEntry, strings.Replace(forward, "probe.RunEntry", "other.RunEntry", 1), wrongForward},
 		{"hold_in_wrapper", updateProbeWorkerEntry, wrapper + `
 request := probe.Request{HoldDeadline: time.Now()}
@@ -799,6 +904,8 @@ return ordinary()
 			source := header + row.statements
 			if strings.HasPrefix(row.path, updateProbePath+"/") {
 				source = "package probe\n" + row.statements
+			} else if row.path == workerMain {
+				source = "package main\n" + row.statements
 			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				fset := token.NewFileSet()
@@ -834,6 +941,9 @@ func TestUpdateLiveProbeReferenceFixtures(t *testing.T) {
 		{"init", updateLiveProbeFile, `func init() {}`, "live update judgement has init"},
 		{"initializer", updateLiveProbeFile, `var judge = makeJudge()`, "live update judgement calls code at package initialization"},
 		{"sibling_call", updateProbePath + "/hold.go", `func shipped() { _ = NewLiveJudge }`, "live update judgement member NewLiveJudge outside live.go"},
+		{"link_address", updateProbeLink, `func (l *ProgramLink) sendAnswer() { _ = AddressFingerprint }`, ""},
+		{"sibling_address", updateProbePath + "/hold.go", `func shipped() { _ = AddressFingerprint }`, "live update judgement member AddressFingerprint outside live.go"},
+		{"order_member", updateProbeOrder, `func (order programOrder) valid() { _ = liveRecordMember }`, ""},
 		{"sibling_evidence", updateProbePath + "/entry.go", `var _ = LiveEvidence{}`, "live update judgement member LiveEvidence outside live.go"},
 		{"sibling_private", updateProbePath + "/probe.go", `func forged() { _ = liveRecord{} }`, "live update judgement member liveRecord outside live.go"},
 	} {
