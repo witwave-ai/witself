@@ -25,14 +25,15 @@ import (
 func init() { dispatchUpdateProcessHelper(context.Background()) }
 
 const (
-	updateProcessTestMark   = "LOCALCELL_UPDATE_TEST_MARKER"
-	updateProcessTestSecret = "LOCALCELL_UPDATE_TEST_VALUE=program-environment"
-	updateProcessTestArg    = "candidate-private-argument"
-	updateProcessTestRelay  = "LOCALCELL_UPDATE_TEST_REEXEC"
-	updateProcessTestLog    = "LOCALCELL_UPDATE_TEST_LOG=1"
-	updateProcessTestSource = "launch-test.json"
-	updateProcessTestLimit  = 12 * time.Second
-	updateProcessTestPacket = "proof packet"
+	updateProcessTestMark    = "LOCALCELL_UPDATE_TEST_MARKER"
+	updateProcessTestSecret  = "LOCALCELL_UPDATE_TEST_VALUE=program-environment"
+	updateProcessTestArg     = "candidate-private-argument"
+	updateProcessTestRelay   = "LOCALCELL_UPDATE_TEST_REEXEC"
+	updateProcessTestLog     = "LOCALCELL_UPDATE_TEST_LOG=1"
+	updateProcessTestSource  = "launch-test.json"
+	updateProcessTestLimit   = 12 * time.Second
+	updateProcessTestPacket  = "proof packet"
+	updateProcessTestBinding = "LOCALCELL_UPDATE_TEST_BINDING="
 )
 
 type updateProcessFixture struct {
@@ -47,6 +48,8 @@ func newUpdateProcessFixture(t *testing.T) updateProcessFixture {
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
 	boot, err := serviceBootID()
 	updateHoldCheck(t, err)
+	namespace, err := os.Readlink("/proc/self/ns/pid")
+	updateHoldCheck(t, err)
 	parent := os.Getpid()
 	identity, alive, err := processIdentity(parent)
 	if err != nil || !alive {
@@ -56,7 +59,7 @@ func newUpdateProcessFixture(t *testing.T) updateProcessFixture {
 		Scope: updatePermitScope{Installation: s.scope.InstallationID, Operation: p.OperationID,
 			Generation: p.Initial.Counter, Candidate: p.Data},
 		Role: "helper", Program: "candidate", Endpoint: "private-endpoint", Boot: boot, Attempt: "attempt_aaaaaaaaaaaaaaaa",
-		ParentPID: parent, ParentIdentity: identity,
+		ParentPID: parent, ParentIdentity: identity, Namespace: namespace,
 	}}
 	updateHoldCheck(t, os.Mkdir(s.cell.path(f.intent.Endpoint), 0o700))
 	f.intent.ProgramDigest = copyUpdateProcessTestImage(t, f.program())
@@ -221,6 +224,9 @@ func TestUpdateProcessVerified(t *testing.T) {
 		t.Fatal("returned pidfd does not bind the observed process number")
 	}
 	view := f.read(t, updatePermitPermitted)
+	if view.Intent.Namespace != f.intent.Namespace {
+		t.Fatal("launch intent did not record the active process namespace")
+	}
 	if view.Binding.PID != p.PID || view.Binding.Identity != p.Identity {
 		t.Fatal("durable binding does not name the observed candidate")
 	}
@@ -262,7 +268,7 @@ func TestUpdateProcessProofFile(t *testing.T) {
 		updateHoldCheck(t, err)
 		args := append(f.args(), "read-proof")
 		var released bool
-		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, args, f.environment(), proof, func(stage string, _ updateLaunchedProcess) {
+		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, args, f.environment(), f.proof(proof), func(stage string, _ updateLaunchedProcess) {
 			if stage == "started" {
 				released = proof.Fd() == ^uintptr(0)
 			}
@@ -283,7 +289,7 @@ func TestUpdateProcessProofFile(t *testing.T) {
 				t.Fatal("queued proof packet did not reach the program through descriptor 3")
 			}
 		})
-		checkUpdateProcessProofPeer(t, p, uint64(socket.Dev), socket.Ino)
+		checkUpdateProcessProofPeer(t, f.intent, p, uint64(socket.Dev), socket.Ino)
 		t.Run("child_ends_line", func(t *testing.T) {
 			updateHoldCheck(t, unix.PidfdSendSignal(int(p.Handle.Fd()), unix.SIGKILL, nil, 0))
 			if n, err := unix.Poll([]unix.PollFd{{Fd: int32(pair[0]), Events: unix.POLLIN}}, 1000); err != nil || n != 1 {
@@ -293,7 +299,7 @@ func TestUpdateProcessProofFile(t *testing.T) {
 			if n, _, err := unix.Recvfrom(pair[0], packet[:], unix.MSG_DONTWAIT); err != nil || n != 0 {
 				t.Fatal("peer did not report EOF after killing the candidate")
 			}
-			if p.verifyUpdateProofPeer(uint64(socket.Dev), socket.Ino) {
+			if p.verifyUpdateProofPeer(p.proofBinding, uint64(socket.Dev), socket.Ino) {
 				t.Fatal("proof peer accepted a dead candidate")
 			}
 		})
@@ -303,7 +309,7 @@ func TestUpdateProcessProofFile(t *testing.T) {
 		proof, writer, err := os.Pipe()
 		updateHoldCheck(t, err)
 		t.Cleanup(func() { _ = proof.Close(); _ = writer.Close() })
-		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, nil, nil, proof, nil)
+		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, nil, nil, f.proof(proof), nil)
 		stopUpdateProcess(t, p)
 		if !errors.Is(err, errUpdateProcess) || proof.Fd() != ^uintptr(0) {
 			t.Fatal("failed launch did not consume the optional file")
@@ -316,39 +322,58 @@ func TestUpdateProcessProofFile(t *testing.T) {
 		t.Cleanup(func() { _ = proof.Close(); _ = writer.Close() })
 		var pipe unix.Stat_t
 		updateHoldCheck(t, unix.Fstat(int(proof.Fd()), &pipe))
-		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), proof, nil)
+		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), f.proof(proof), nil)
 		stopUpdateProcess(t, p)
 		updateHoldCheck(t, err)
 		waitUpdateProcessEffect(t, f.marker())
-		if p.verifyUpdateProofPeer(uint64(pipe.Dev), pipe.Ino) {
+		if p.verifyUpdateProofPeer(p.proofBinding, uint64(pipe.Dev), pipe.Ino) {
 			t.Fatal("proof peer accepted a pipe with a matching descriptor identity")
 		}
 	})
-	t.Run("opened_program_link", func(t *testing.T) {
-		f := newUpdateProcessFixture(t)
-		line, file, err := probe.NewLink()
-		updateHoldCheck(t, err)
-		t.Cleanup(func() { _ = line.Close(); _ = file.Close() })
-		args := []string{f.intent.Program, "-test.run=^TestUpdateProcessLinkCandidate$"}
-		p, err := launchUpdateProcess(t.Context(), f.store, f.intent, args, f.environment(), file, nil)
-		stopUpdateProcess(t, p)
-		updateHoldCheck(t, err)
-		waitUpdateProcessEffect(t, f.marker())
-		ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
-		defer cancel()
-		grant := probe.Grant{Binding: updateProcessProofBinding(), Expires: time.Now().Add(updateProcessTestLimit)}
-		if err := line.SendGrant(ctx, grant, p.verifyUpdateProofPeer); err != nil {
-			t.Fatal("opened candidate link did not retain the inherited descriptor for grant verification")
-		}
-		answer, err := line.ReceiveAnswer(ctx)
-		if err != nil || answer.Binding != grant.Binding || answer.Version != probe.Version {
-			t.Fatal("launched program did not answer on its verified proof line")
-		}
-	})
+	for _, row := range []struct {
+		name    string
+		foreign bool
+	}{{"opened_program_link", false}, {"foreign_grant_on_correct_link", true}} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			line, file, err := probe.NewLink()
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { _ = line.Close(); _ = file.Close() })
+			args := []string{f.intent.Program, "-test.run=^TestUpdateProcessLinkCandidate$"}
+			proof := f.proof(file)
+			binding := f.intent.updateProofBinding(proof.candidate, proof.challenge)
+			raw, err := json.Marshal(binding)
+			updateHoldCheck(t, err)
+			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, args, append(f.environment(), updateProcessTestBinding+string(raw)), proof, nil)
+			stopUpdateProcess(t, p)
+			updateHoldCheck(t, err)
+			waitUpdateProcessEffect(t, f.marker())
+			ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
+			defer cancel()
+			grant := probe.Grant{Binding: binding, Expires: time.Now().Add(updateProcessTestLimit)}
+			if row.foreign {
+				grant.Binding.Operation += "-foreign"
+				if err := p.sendUpdateProofGrant(ctx, line, grant); err == nil {
+					t.Fatal("proof line sent a grant for a different operation on the correct descriptor")
+				}
+				return
+			}
+			if err := p.sendUpdateProofGrant(ctx, line, grant); err != nil {
+				t.Fatal("opened candidate link did not retain the inherited descriptor for grant verification")
+			}
+			answer, err := line.ReceiveAnswer(ctx)
+			if err != nil || answer.Binding != grant.Binding || answer.Version != probe.Version {
+				t.Fatal("launched program did not answer on its verified proof line")
+			}
+		})
+	}
 }
 
-func updateProcessProofBinding() probe.Binding {
-	return probe.Binding{Installation: "fixture", Operation: "operation", Attempt: "attempt", Challenge: "challenge", Generation: 2}
+func (f updateProcessFixture) proof(file *os.File) *updateProcessProof {
+	return &updateProcessProof{file: file, challenge: "challenge", candidate: probe.Candidate{
+		Identity: f.intent.Scope.Candidate, Database: "copy", Role: "proof_reader", DefaultAccount: "account",
+		Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+	}}
 }
 
 func TestUpdateProcessLinkCandidate(t *testing.T) {
@@ -356,7 +381,8 @@ func TestUpdateProcessLinkCandidate(t *testing.T) {
 	if marker == "" {
 		return
 	}
-	binding := updateProcessProofBinding()
+	var binding probe.Binding
+	updateHoldCheck(t, json.Unmarshal([]byte(os.Getenv(strings.TrimSuffix(updateProcessTestBinding, "="))), &binding))
 	line, err := probe.OpenProgramLink(os.NewFile(3, "candidate proof"), binding)
 	updateHoldCheck(t, err)
 	defer func() { _ = line.Close() }()
@@ -365,9 +391,13 @@ func TestUpdateProcessLinkCandidate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
 	defer cancel()
 	channel := line.Channel()
-	grant, err := channel.TakeGrant(ctx)
+	_, err = channel.TakeGrant(ctx)
 	updateHoldCheck(t, err)
-	answer := probe.Answer{Version: probe.Version, Binding: grant.Binding, Proof: probe.Proof{Peer: probe.Peer{Network: "unix"}}}
+	c := binding.Candidate
+	answer := probe.Answer{Version: probe.Version, Binding: binding, Process: binding.Process, Proof: probe.Proof{
+		Candidate: c.Identity, Marker: c.Marker, Database: c.Database, Role: c.Role, SessionRole: c.Role,
+		DefaultAccount: c.DefaultAccount, Peer: probe.Peer{Network: "unix"},
+	}}
 	updateHoldCheck(t, channel.SendAnswer(ctx, answer))
 }
 
@@ -396,9 +426,9 @@ func checkUpdateProcessFiles(t *testing.T, pid int, socket string) {
 	}
 }
 
-func checkUpdateProcessProofPeer(t *testing.T, p updateLaunchedProcess, dev, ino uint64) {
+func checkUpdateProcessProofPeer(t *testing.T, intent updatePermitIntent, p updateLaunchedProcess, dev, ino uint64) {
 	t.Helper()
-	if !p.verifyUpdateProofPeer(dev, ino) {
+	if !p.verifyUpdateProofPeer(p.proofBinding, dev, ino) {
 		t.Fatal("proof peer refused the verified candidate with its inherited socket")
 	}
 	coordinator, err := unix.PidfdOpen(os.Getpid(), 0)
@@ -411,18 +441,54 @@ func checkUpdateProcessProofPeer(t *testing.T, p updateLaunchedProcess, dev, ino
 		dev  uint64
 		ino  uint64
 	}{
-		{"missing_handle", updateLaunchedProcess{nil, p.PID, p.Identity, p.Attempt}, dev, ino},
-		{"foreign_handle", updateLaunchedProcess{other, p.PID, p.Identity, p.Attempt}, dev, ino},
-		{"wrong_birth", updateLaunchedProcess{p.Handle, p.PID, "wrong-birth", p.Attempt}, dev, ino},
+		{"missing_handle", updateLaunchedProcess{nil, p.PID, p.Identity, p.Attempt, p.proofBinding}, dev, ino},
+		{"foreign_handle", updateLaunchedProcess{other, p.PID, p.Identity, p.Attempt, p.proofBinding}, dev, ino},
+		{"wrong_birth", updateLaunchedProcess{p.Handle, p.PID, "wrong-birth", p.Attempt, p.proofBinding}, dev, ino},
 		{"wrong_device", p, dev + 1, ino},
 		{"wrong_inode", p, dev, ino + 1},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			if row.p.verifyUpdateProofPeer(row.dev, row.ino) {
+			if row.p.verifyUpdateProofPeer(p.proofBinding, row.dev, row.ino) {
 				t.Fatal("proof peer accepted a mismatched process or descriptor identity")
 			}
 		})
 	}
+	for _, row := range []struct {
+		name   string
+		change func(*probe.Binding)
+	}{
+		{"installation", func(b *probe.Binding) { b.Installation += "x" }},
+		{"operation", func(b *probe.Binding) { b.Operation += "x" }},
+		{"generation", func(b *probe.Binding) { b.Generation++ }},
+		{"attempt", func(b *probe.Binding) { b.Attempt += "x" }},
+		{"challenge", func(b *probe.Binding) { b.Challenge += "x" }},
+		{"role", func(b *probe.Binding) { b.Process.Role = "worker" }},
+		{"program_path", func(b *probe.Binding) {
+			moved := intent
+			moved.Program += "-other"
+			b.Process.Image = moved.updateProofBinding(b.Candidate, b.Challenge).Process.Image
+		}},
+		{"program_digest", func(b *probe.Binding) {
+			changed := intent
+			changed.ProgramDigest = strings.Repeat("0", 64)
+			b.Process.Image = changed.updateProofBinding(b.Candidate, b.Challenge).Process.Image
+		}},
+		{"instance", func(b *probe.Binding) { b.Process.Instance += "x" }},
+		{"candidate_identity", func(b *probe.Binding) { b.Candidate.Identity += "x" }},
+		{"candidate_database", func(b *probe.Binding) { b.Candidate.Database += "x" }},
+		{"candidate_role", func(b *probe.Binding) { b.Candidate.Role += "x" }},
+		{"candidate_account", func(b *probe.Binding) { b.Candidate.DefaultAccount += "x" }},
+		{"candidate_marker", func(b *probe.Binding) { b.Candidate.Marker += "x" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			binding := p.proofBinding
+			row.change(&binding)
+			if p.verifyUpdateProofPeer(binding, dev, ino) {
+				t.Fatal("proof peer accepted a changed grant binding")
+			}
+		})
+	}
+
 }
 
 func TestUpdateProcessPostgresLog(t *testing.T) {
@@ -624,13 +690,7 @@ func waitUpdateProcessStopped(t *testing.T, pid int) {
 
 func assertUpdateProcessOrphan(t *testing.T, f updateProcessFixture, orphan censusProcess) {
 	t.Helper()
-	var reader processCensusReader = processCensusProc{}
-	if namespace, err := reader.link("/proc/self/ns/pid"); err == nil && namespace != processInitialNamespace {
-		// Every fixture process is in this namespace. The real /proc reader
-		// still must find the orphan from its operation directory.
-		reader = censusWholeNamespace{}
-	}
-	survey := f.store.cell.processSurvey(reader)
+	survey := f.store.cell.processSurvey(processCensusProc{})
 	survey.root = f.store.cell.path("journal", "updates", f.intent.Scope.Operation)
 	seen, err := survey.runUpdatePass(t.Context())
 	updateHoldCheck(t, err)
@@ -643,7 +703,7 @@ func assertUpdateProcessOrphan(t *testing.T, f updateProcessFixture, orphan cens
 		return nil
 	}
 	prove := func() updateExitResult {
-		return store.proveUpdateExitWith(t.Context(), f.intent.Scope, updateExitAbort, survey, noSignal, updateProcessTestLimit)
+		return store.proveUpdateExitWith(t.Context(), f.intent.Scope, updateExitAbort, nil, nil, survey, noSignal, updateProcessTestLimit, true)
 	}
 	if result := prove(); result.allGone != nil || result.attempt != f.intent.Attempt {
 		t.Fatal("departure proof did not name the unbound attempt still waiting at its barrier")
@@ -745,6 +805,7 @@ func TestUpdateProcessLostHolds(t *testing.T) {
 		{"bound", updatePermitBound, updateHoldRunFile, true, errUpdateStoreScope},
 		{"rechecked", updatePermitBound, updateHoldOwnerFile, true, errUpdateProcessUnverified},
 		{"permitted", updatePermitPermitted, updateHoldOwnerFile, true, errUpdateStoreScope},
+		{"verified", updatePermitPermitted, updateHoldRunFile, true, errUpdateProcessUnverified},
 	} {
 		t.Run(row.stage, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
@@ -769,6 +830,10 @@ func TestUpdateProcessLostHolds(t *testing.T) {
 				t.Fatal("lost hold crossed the permission boundary")
 			}
 			f.read(t, row.state)
+			if row.stage == "verified" {
+				waitUpdateProcessEffect(t, f.marker())
+				return
+			}
 			if row.child {
 				deadline := time.Now().Add(updateProcessTestLimit)
 				for {
@@ -924,23 +989,7 @@ func TestUpdateProcessAttemptBudget(t *testing.T) {
 			t.Fatal("reused attempt launched a child or replaced the first binding")
 		}
 	})
-	t.Run("capacity", func(t *testing.T) {
-		dir := f.store.cell.path("journal", "updates", f.intent.Scope.Operation, "permits")
-		for i := 1; i < updatePermitLimit; i++ {
-			// An interrupted mkdir still consumes a slot, even when it has no intent.
-			suffix := string([]byte{'a' + byte(i/26), 'a' + byte(i%26)})
-			updateHoldCheck(t, os.Mkdir(filepath.Join(dir, "attempt_aaaaaaaaaaaaaa"+suffix), 0o700))
-		}
-		next := f.intent
-		next.Attempt = "attempt_zzzzzzzzzzzzzzzz"
-		other, err := launchUpdateProcess(t.Context(), f.store, next, f.args(), f.environment(), nil, nil)
-		stopUpdateProcess(t, other)
-		if err == nil || other.PID != 0 {
-			t.Fatal("attempt budget was exceeded by a real launch")
-		}
-		f.intent = next
-		f.read(t, updatePermitNone)
-	})
+
 }
 
 func waitUpdateProcessGrantRefusal(t *testing.T, done <-chan error, marker string) {

@@ -978,6 +978,8 @@ const (
 	updateProbeWorkerEntry  = "cmd/witself-worker/update_restricted_entry.go"
 	updateProbeMigrate      = updateProbePath + "/migrate.go"
 	updateRestrictedMigrate = "cmd/witself-server/update_restricted_migrate.go"
+	updateProbeLauncher     = "internal/localcell/update_process_linux.go"
+	updateProbeGrantSender  = "(updateLaunchedProcess).sendUpdateProofGrant"
 )
 
 func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
@@ -1003,7 +1005,7 @@ func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, 
 			}
 		}
 		if name == updateProbeImport && (imported.Name != nil ||
-			path != updateProbeServerEntry && path != updateProbeServerRole && path != updateProbeWorkerEntry) {
+			path != updateProbeServerEntry && path != updateProbeServerRole && path != updateProbeWorkerEntry && path != updateProbeLauncher) {
 			report("%s: private update probe import outside its restricted entry", fset.PositionFor(imported.Pos(), false))
 		}
 	}
@@ -1103,6 +1105,9 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 	directory, file := path[:slash], path[slash:]
 	var wrapper, reader, role string
 	switch directory {
+	case "internal/localcell/":
+		checkUpdateProbeLauncherReferences(report, fset, path, owner, declaration)
+		return
 	case updateProbePath + "/":
 		checkUpdateLiveProbeReferences(report, fset, path, owner, declaration)
 		if path == updateProbeSwitch || path == updateProbeSwitchLinux {
@@ -1252,6 +1257,43 @@ func checkUpdateSwitchHandleReferences(report func(string, ...any), fset *token.
 	})
 }
 
+func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		expression, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, named := expression.X.(*ast.Ident)
+		member := expression.Sel.Name
+		if member == "SendGrant" {
+			if path != updateProbeLauncher || owner != updateProbeGrantSender || !named || id.Name != "line" {
+				report("%s: private proof grant sent outside its launch verifier", fset.PositionFor(expression.Pos(), false))
+			}
+			return true
+		}
+		if !named || id.Name != "probe" {
+			return true
+		}
+		allowed := false
+		if path == updateProbeLauncher {
+			switch owner {
+			case "updateLaunchedProcess", "launchUpdateProcess", "(updateLaunchedProcess).verifyUpdateProofPeer":
+				allowed = member == "Binding"
+			case "updateProcessProof":
+				allowed = member == "Candidate"
+			case "(updatePermitIntent).updateProofBinding":
+				allowed = member == "Candidate" || member == "Binding" || member == "Process"
+			case updateProbeGrantSender:
+				allowed = member == "UpdateLink" || member == "Grant"
+			}
+		}
+		if !allowed {
+			report("%s: private proof member %s outside its launch verifier", fset.PositionFor(expression.Pos(), false), member)
+		}
+		return true
+	})
+}
+
 func updateSwitchUsesLink(owner, member string) bool {
 	switch member {
 	case "linkError":
@@ -1395,6 +1437,11 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 		{"reader_wrong_forward", updateProbeWorkerEntry, strings.Replace(reader, "probe.ProgramOrderReader(args)", "other(args)", 1), "restricted reader readWorkerProgramOrder must forward directly to probe.ProgramOrderReader"},
 		{"entry_order_writer", updateProbeWorkerEntry, forward + "var launch = probe.BuildProgramOrder\n", "private proof member BuildProgramOrder outside its role's restricted entry"},
 		{"caller_import", "cmd/witself/main.go", "var _ probe.Sample\n", "private update probe import outside its restricted entry"},
+		{"launcher_binding", updateProbeLauncher, "type updateLaunchedProcess struct { binding probe.Binding }\n", ""},
+		{"launcher_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateProofGrant(line *probe.UpdateLink, grant probe.Grant) { _ = line.SendGrant }\n", ""},
+		{"launcher_other_api", updateProbeLauncher, "func launchUpdateProcess() { _ = probe.Dial }\n", "private proof member Dial outside its launch verifier"},
+		{"launcher_other_sender", updateProbeLauncher, "func sendElsewhere(line otherLink) { _ = line.SendGrant }\n", "private proof grant sent outside its launch verifier"},
+		{"ordinary_sender", "internal/localcell/service.go", "func sendNormally(line otherLink) { _ = line.SendGrant }\n", "private proof grant sent outside its launch verifier"},
 		{"link_init", updateProbeLink, "func init() { NewLink() }\n", "private proof link declares init"},
 		{"link_initializer", updateProbeLink, "var link, file, err = NewLink()\n", "private proof link calls from a package initializer"},
 		{"switch_init", updateProbeSwitchLinux, "func init() {}\n", "private switch gate declares init"},
@@ -1463,7 +1510,7 @@ return ordinary()
 			source := header + row.statements
 			if strings.HasPrefix(row.path, updateProbePath+"/") {
 				source = "package probe\n" + row.statements
-			} else if row.path == workerMain {
+			} else if row.path == workerMain || row.name == "ordinary_sender" {
 				source = "package main\n" + row.statements
 			}
 			for _, ending := range []string{"\n", "\r\n"} {

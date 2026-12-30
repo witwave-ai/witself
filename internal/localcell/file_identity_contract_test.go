@@ -500,6 +500,7 @@ func TestFileIdentitySourceContract(t *testing.T) {
 		body, _, _ = strings.Cut(body, "\n}\n")
 		previous := -1
 		for _, check := range []string{
+			"p.proofBinding == (probe.Binding{}) || binding != p.proofBinding",
 			"p.Handle.SyscallConn()", "control.Control(func(fd uintptr)",
 			`os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))`,
 			`strings.Contains(string(info), "\nPid:\t"+pid+"\n")`,
@@ -512,6 +513,17 @@ func TestFileIdentitySourceContract(t *testing.T) {
 				t.Fatalf("proof peer identity check is absent or out of order: %s", check)
 			}
 			previous = position
+		}
+	})
+	t.Run("update_grant_forwarding", func(t *testing.T) {
+		const forwarding = `return line.SendGrant(ctx, grant, func(dev, ino uint64) bool {
+		return p.verifyUpdateProofPeer(grant.Binding, dev, ino)
+	})`
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		_, body, _ := strings.Cut(source, "func (p updateLaunchedProcess) sendUpdateProofGrant(")
+		body, _, _ = strings.Cut(body, "\n}\n")
+		if strings.Count(body, forwarding) != 1 {
+			t.Fatal("update grant must pass its own binding to the peer verifier")
 		}
 	})
 	_, inventory := fileIdentityInventory(sources, fileIdentityExpected)

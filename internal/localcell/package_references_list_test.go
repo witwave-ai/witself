@@ -75,6 +75,7 @@ golang.org/x/sys/windows.NewLazySystemDLL golang.org/x/sys/windows.NewLazyDLL go
 syscall.Exec syscall.Syscall syscall.Syscall6 syscall.Syscall9 syscall.Syscall12 syscall.Syscall15 syscall.SyscallN syscall.RawSyscall syscall.RawSyscall6
 golang.org/x/sys/unix.Syscall golang.org/x/sys/unix.Syscall6 golang.org/x/sys/unix.RawSyscall golang.org/x/sys/unix.RawSyscall6 golang.org/x/sys/unix.SyscallNoError golang.org/x/sys/unix.RawSyscallNoError
 golang.org/x/sys/unix.PidfdOpen golang.org/x/sys/unix.PidfdSendSignal golang.org/x/sys/unix.GetsockoptUcred
+(*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant
 net.Dial net.DialTimeout net.DialUnix (*net.Dialer).Dial (*net.Dialer).DialContext net.Listen net.ListenUnix net.ListenUnixgram net.ListenPacket (*net.ListenConfig).Listen
 net/http.ListenAndServeTLS net/http.ServeTLS (*net/http.Server).ListenAndServeTLS (*net/http.Server).ServeTLS
 golang.org/x/sys/unix.OpenTree golang.org/x/sys/unix.NameToHandleAt golang.org/x/sys/unix.OpenByHandleAt golang.org/x/sys/unix.Syscall9
@@ -146,7 +147,7 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateSto
 (updateColdSource).checkUpdateColdHolds (*Cell).observeUpdateStopped
 (updateStore).publishUpdateMaintenance (updateStore).acknowledgeUpdateMaintenance (updateStore).checkUpdateMaintenancePreparation (updateStore).settleUpdateStoreRecord
 (*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent (updateStore).writeUpdateDerived (updateStore).advanceUpdateTerminal
-observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).writeUpdatePermit
+observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).reapUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).writeUpdatePermit
 openUpdateProcessLog openUpdatePGDir (*Cell).readUpdatePGControl
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
 (updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory readUpdateHistoryNames
@@ -545,7 +546,7 @@ private_tree_snapshot.go
 	import errors io/fs os path/filepath
 process.go
 process_census_linux.go
-	import bytes context errors io os path/filepath strconv strings syscall
+	import bytes context errors io os path/filepath slices strconv strings syscall
 	(processCensusProc).processes os.ReadDir
 	(processCensusProc).read os.Open
 process_darwin.go
@@ -866,8 +867,8 @@ update_copy_linux.go
 	planUpdateCopy readManifestBy
 	updateCopyStat openUpdateCapacityEntry
 update_exit_linux.go
-	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices time
-	(updateStore).proveUpdateExit golang.org/x/sys/unix.PidfdSendSignal
+	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices strconv strings time
+	(updateStore).proveUpdateDeparture golang.org/x/sys/unix.PidfdSendSignal
 	(updateStore).proveUpdateExitWith (updateStore).checkUpdatePermitScope readUpdatePermits
 	openUpdateExitProcess golang.org/x/sys/unix.PidfdOpen
 update_fence.go
@@ -907,9 +908,10 @@ update_owner.go
 	(*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner (*UpdateHold).RevalidatePair x2
 	openUpdateOwnerRecord openPrivateReader openRegularBy
 update_permit.go
-	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io io/fs os path/filepath slices strings
-	(updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).checkUpdateStore x4 (updateStore).ensureUpdateStoreRecord os.Mkdir x2 privateDir syncDirectory x2
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io io/fs os path/filepath slices strconv strings
+	(updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).ensureUpdateStoreRecord (updateStore).reapUpdatePermit os.Mkdir x2 privateDir x2 readUpdatePermits syncDirectory x2
 	(updateStore).checkUpdatePermitScope readUpdateStoreBytes
+	(updateStore).reapUpdatePermit golang.org/x/sys/unix.Openat golang.org/x/sys/unix.Openat2 golang.org/x/sys/unix.Unlinkat x2 os.NewFile
 	(updateStore).writeUpdatePermit (updateStore).ensureUpdateStoreRecord readUpdatePermit
 	observeUpdatePermit readUpdateStoreBytes
 	readUpdatePermit observeUpdatePermit
@@ -962,7 +964,8 @@ update_reference.go
 	(updateStore).currentUpdateReference (updateStore).checkUpdateStore x2 (updateStore).readUpdateReference readUpdateStoreBytes
 	(updateStore).readUpdateReference readUpdateStoreBytes
 update_process_linux.go
-	import context crypto/sha256 encoding/hex encoding/json golang.org/x/sys/unix io os os/exec runtime strconv strings syscall unicode/utf8
+	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec runtime strconv strings syscall unicode/utf8
+	(updateLaunchedProcess).sendUpdateProofGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant
 	(updateLaunchedProcess).verifyUpdateProofPeer os.ReadFile
 	(*updateProcessLog).Write (*os.File).Write
 	execUpdateProcess syscall.Exec

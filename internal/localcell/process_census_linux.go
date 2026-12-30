@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -72,6 +73,8 @@ type processSurvey struct {
 	self   int
 	owned  Binaries       // the programs of the cell, which may lie outside the root
 	family map[int]string // the command and its callers, by identity
+
+	updatePostgres map[int]updatePermitObservation // scoped restricted departure only
 }
 
 // processCensus says whether a program of this installation still runs or is
@@ -123,7 +126,7 @@ func (s *processSurvey) runWithHold(ctx context.Context, checkHold func(context.
 // coordinator may be excluded, even if another process that names the operation
 // is its parent or child.
 func (s *processSurvey) runUpdatePass(ctx context.Context) (result censusResult, err error) {
-	if reason := s.blind(); reason != "" {
+	if _, reason := s.updateNamespace(); reason != "" {
 		return censusResult{Answer: censusUnknown, Reason: reason}, nil
 	}
 	identity, alive, err := s.proc.identity(s.self)
@@ -137,6 +140,46 @@ func (s *processSurvey) runUpdatePass(ctx context.Context) (result censusResult,
 		}
 	}
 	return result, err
+}
+
+func (s *processSurvey) updateNamespace() (string, string) {
+	namespace, err := s.proc.link("/proc/self/ns/pid")
+	if err != nil || !validUpdatePermitNamespace(namespace) {
+		return "", censusReasonProc
+	}
+	status, err := s.proc.read("/proc/self/status")
+	if err != nil || !slices.Equal(statusField(status, "NSpid"), []string{strconv.Itoa(s.self)}) {
+		return "", censusReasonNamespace // the mount must name PIDs in this namespace
+	}
+	if _, err := s.proc.read("/proc/1/status"); err != nil || !s.unrestrictedUpdateProc() {
+		return "", censusReasonRestricted
+	}
+	return namespace, ""
+}
+
+func (s *processSurvey) unrestrictedUpdateProc() bool {
+	info, err := s.proc.read("/proc/self/mountinfo")
+	if err != nil || len(info) > processCensusLimit {
+		return false
+	}
+	found := false
+	for line := range bytes.Lines(info) {
+		left, right, _ := bytes.Cut(line, []byte(" - "))
+		mount, fs := bytes.Fields(left), bytes.Fields(right)
+		if len(mount) < 5 || string(mount[4]) != "/proc" {
+			continue
+		}
+		if len(fs) != 3 || string(fs[0]) != "proc" || string(mount[3]) != "/" {
+			return false
+		}
+		for option := range strings.SplitSeq(string(fs[2]), ",") {
+			if value, ok := strings.CutPrefix(option, "hidepid="); ok && value != "off" && value != "0" {
+				return false
+			}
+		}
+		found = true
+	}
+	return found
 }
 
 // blind names the reason why /proc cannot show every process of this user. A
@@ -186,9 +229,9 @@ func (s *processSurvey) pass(ctx context.Context) (censusResult, error) {
 		if err != nil {
 			continue
 		}
-		seen, _, err := s.look(ctx, pid)
+		seen, parent, err := s.look(ctx, pid)
 		switch {
-		case err != nil || seen.Answer == censusFound && s.family[pid] != seen.Identity:
+		case err != nil || seen.Answer == censusFound && s.family[pid] != seen.Identity && !s.isUpdatePostgres(seen, parent):
 			return seen, err
 		case pid == s.self:
 			complete = true
@@ -200,6 +243,22 @@ func (s *processSurvey) pass(ctx context.Context) (censusResult, error) {
 		return censusResult{Answer: censusUnknown, Reason: censusReasonProc}, nil
 	}
 	return result, nil
+}
+
+func (s *processSurvey) isUpdatePostgres(seen censusResult, parent int) bool {
+	if pg, ok := s.updatePostgres[seen.PID]; ok && pg.Binding.Identity == seen.Identity {
+		return true
+	}
+	pg, ok := s.updatePostgres[parent]
+	if !ok {
+		return false
+	}
+	exe, err := s.proc.link("/proc/" + strconv.Itoa(seen.PID) + "/exe")
+	parentExe, parentErr := s.proc.link("/proc/" + strconv.Itoa(parent) + "/exe")
+	birth, live, birthErr := s.proc.identity(parent)
+	childBirth, childLive, childErr := s.proc.identity(seen.PID)
+	return err == nil && exe != "" && parentErr == nil && exe == parentExe &&
+		birthErr == nil && live && birth == pg.Binding.Identity && childErr == nil && childLive && childBirth == seen.Identity
 }
 
 // look judges the process with this number and names its parent. It is empty for

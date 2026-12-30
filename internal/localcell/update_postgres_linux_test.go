@@ -91,8 +91,8 @@ func TestUpdatePGPrevious(t *testing.T) {
 	dir := t.TempDir()
 	boot, err := serviceBootID()
 	updateHoldCheck(t, err)
-	intent := updatePermitIntent{Boot: boot, Attempt: "attempt_aaaaaaaaaaaaaaaa"}
-	prior := updatePermitIntent{Boot: boot, Attempt: "attempt_bbbbbbbbbbbbbbbb", Role: "postmaster"}
+	intent := updatePermitIntent{Boot: boot, Namespace: "pid:[42]", Attempt: "attempt_aaaaaaaaaaaaaaaa"}
+	prior := updatePermitIntent{Boot: boot, Namespace: intent.Namespace, Attempt: "attempt_bbbbbbbbbbbbbbbb", Role: "postmaster"}
 	pid := os.Getpid()
 	identity, alive, err := processIdentity(pid)
 	if err != nil || !alive {
@@ -108,6 +108,13 @@ func TestUpdatePGPrevious(t *testing.T) {
 	t.Run("already_live", func(t *testing.T) {
 		if got := checkUpdatePGPrevious(intent, nil, dir, named, map[string]updatePermitObservation{prior.Attempt: bound}); got != errUpdatePGSecond {
 			t.Fatalf("second start returned %v", got)
+		}
+	})
+	t.Run("foreign_namespace", func(t *testing.T) {
+		foreign := bound
+		foreign.Intent.Namespace = "pid:[43]"
+		if got := checkUpdatePGPrevious(intent, nil, dir, named, map[string]updatePermitObservation{prior.Attempt: foreign}); got != errUpdatePGForeign {
+			t.Fatalf("foreign namespace returned %v", got)
 		}
 	})
 	t.Run("attempt_reused", func(t *testing.T) {
@@ -517,7 +524,7 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 	prove := func() *updateAllGone {
 		t.Helper()
 		for {
-			if done := store.proveUpdateExit(ctx, scope, updateExitAbort); done.allGone != nil {
+			if done := store.proveUpdateExit(ctx, scope, updateExitAbort, nil, nil); done.allGone != nil {
 				return done.allGone
 			}
 			select {
@@ -537,7 +544,7 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 			cleanupCtx, stop := context.WithTimeout(context.Background(), 25*time.Second)
 			defer stop()
 			for {
-				if result := store.proveUpdateExit(cleanupCtx, scope, updateExitAbort); result.allGone != nil {
+				if result := store.proveUpdateExit(cleanupCtx, scope, updateExitAbort, nil, nil); result.allGone != nil {
 					break
 				}
 				select {

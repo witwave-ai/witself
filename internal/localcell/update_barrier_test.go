@@ -136,6 +136,17 @@ func TestUpdateBarrierEarlierBoot(t *testing.T) {
 }
 
 func TestUpdateBarrierCensusOutcomes(t *testing.T) {
+	t.Run("restricted_proc_refuses_earlier_boot", func(t *testing.T) {
+		fixture := newUpdateBarrierFixture(t)
+		proc := newCensusFake()
+		proc.namespace = "pid:[42]"
+		proc.procOptions = "rw,hidepid=invisible"
+		got, err := fixture.proof(t.Context(), proc)
+		updateHoldCheck(t, err)
+		if got.answer != updateBarrierUnknown || got.record != (updateBarrierRecord{}) {
+			t.Fatal("restricted proc opened an update with the earlier-boot substitute")
+		}
+	})
 	t.Run("found_beats_earlier_boot", func(t *testing.T) {
 		fixture := newUpdateBarrierFixture(t)
 		proc := newCensusFake()
@@ -394,7 +405,7 @@ func TestUpdateBarrierDurableSource(t *testing.T) {
 			updateHoldCheck(t, err)
 			fixture.observation.pg = original
 			proc := newCensusFake()
-			proc.namespace = "nested"
+			proc.namespace = "pid:[42]"
 			proof, err := fixture.proof(t.Context(), proc)
 			updateHoldCheck(t, err)
 			if proof.answer != updateBarrierEarlierBoot {

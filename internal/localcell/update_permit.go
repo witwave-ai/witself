@@ -12,14 +12,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"golang.org/x/sys/unix"
 )
 
 const (
-	updatePermitLimit     = 64
-	updatePermitRecordMax = 4096
+	updatePermitLimit         = 64
+	updateRecoveryPermitLimit = 256
+	updatePermitRecordMax     = 4096
 )
 
 // The PostgreSQL role vocabulary is shared by permit validation and launch.
@@ -44,10 +47,10 @@ type updatePermitScope struct {
 }
 
 type updatePermitIntent struct {
-	Scope                                                 updatePermitScope
-	Role, Program, ProgramDigest, Endpoint, Boot, Attempt string
-	ParentPID                                             int    `json:",omitempty"`
-	ParentIdentity                                        string `json:",omitempty"`
+	Scope                                                            updatePermitScope
+	Role, Program, ProgramDigest, Endpoint, Boot, Namespace, Attempt string
+	ParentPID                                                        int    `json:",omitempty"`
+	ParentIdentity                                                   string `json:",omitempty"`
 }
 
 type updatePermitBinding struct {
@@ -73,6 +76,7 @@ type updatePermitObservation struct {
 	Intent           updatePermitIntent
 	Binding          updatePermitBinding
 	PermissionDigest string
+	temporary        string
 }
 
 func decodeUpdatePermit(raw []byte, record any) bool {
@@ -91,6 +95,13 @@ func validUpdatePermitPath(path string) bool {
 	return len(path) <= 1024 && path != "." && fs.ValidPath(path) && !strings.ContainsAny(path, "\\:\x00")
 }
 
+func validUpdatePermitNamespace(namespace string) bool {
+	text, prefix := strings.CutPrefix(namespace, "pid:[")
+	text, suffix := strings.CutSuffix(text, "]")
+	inode, err := strconv.ParseUint(text, 10, 64)
+	return prefix && suffix && err == nil && inode != 0 && strconv.FormatUint(inode, 10) == text
+}
+
 func classifyUpdatePermit(scope updatePermitScope, attempt string, raw [3][]byte) (seen updatePermitObservation) {
 	if !validUpdateOperationID(scope.Operation) || !validUpdatePermitAttempt(attempt) ||
 		max(len(raw[0]), len(raw[1]), len(raw[2])) > updatePermitRecordMax {
@@ -103,7 +114,7 @@ func classifyUpdatePermit(scope updatePermitScope, attempt string, raw [3][]byte
 	if !decodeUpdatePermit(raw[0], i) || i.Scope.Operation != scope.Operation || i.Attempt != attempt ||
 		scope != (updatePermitScope{Operation: scope.Operation}) && i.Scope != scope ||
 		i.Scope.Generation < 2 || !updateTxnIDs(i.Scope.Installation, i.Scope.Candidate) ||
-		!validUpdatePermitPath(i.Program) || !validUpdatePermitPath(i.Endpoint) || !validUpdateBarrierBoot(i.Boot) ||
+		!validUpdatePermitPath(i.Program) || !validUpdatePermitPath(i.Endpoint) || !validUpdateBarrierBoot(i.Boot) || !validUpdatePermitNamespace(i.Namespace) ||
 		!slices.Contains(strings.Fields("helper migrator server worker "+updatePGPermitRoles), i.Role) ||
 		len(i.ProgramDigest) != 64 || strings.Trim(i.ProgramDigest, "0123456789abcdef") != "" {
 		return updatePermitObservation{}
@@ -178,7 +189,7 @@ func observeUpdatePermit(ctx context.Context, dir string, scope updatePermitScop
 		return updatePermitObservation{}
 	}
 	var records [3][]byte
-	var temporary int
+	var temporary string
 	for _, name := range names {
 		data, err := readUpdateStoreBytes(ctx, filepath.Join(dir, name))
 		switch index := slices.Index(updatePermitFiles[:], name); {
@@ -186,16 +197,20 @@ func observeUpdatePermit(ctx context.Context, dir string, scope updatePermitScop
 			return updatePermitObservation{}
 		case index >= 0:
 			records[index] = data
-		case privateTempName(name):
-			temporary++
+		case privateTempName(name) && temporary == "":
+			temporary = name
 		default:
 			return updatePermitObservation{}
 		}
 	}
-	if temporary > 1 || temporary != 0 && records[2] != nil {
+	if temporary != "" && records[2] != nil {
 		return updatePermitObservation{}
 	}
-	return classifyUpdatePermit(scope, attempt, records)
+	seen := classifyUpdatePermit(scope, attempt, records)
+	if seen.State == updatePermitNone {
+		seen.temporary = temporary
+	}
+	return seen
 }
 
 // The helper supplies only the operation and attempt before reading its intent.
@@ -212,7 +227,7 @@ func readUpdatePermits(ctx context.Context, root string, scope updatePermitScope
 	if dir == "" || ctx.Err() != nil {
 		return nil, errUpdateStoreRecord
 	}
-	names, err := updatePermitNames(dir, updatePermitLimit)
+	names, err := updatePermitNames(dir, updatePermitLimit+updateRecoveryPermitLimit)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil, nil
@@ -223,7 +238,55 @@ func readUpdatePermits(ctx context.Context, root string, scope updatePermitScope
 	for _, attempt := range names {
 		seen[attempt] = observeUpdatePermit(ctx, dir, scope, attempt, false)
 	}
+	if !updatePermitBudgetAllows(seen, "") {
+		return nil, errUpdateStoreRecord
+	}
 	return seen, nil
+}
+
+func updatePermitBudgetAllows(permits map[string]updatePermitObservation, next string) bool {
+	var run, recovery int
+	for _, permit := range permits {
+		switch permit.Intent.Role {
+		case "":
+		case updatePGPermitRole(true):
+			recovery++
+		default:
+			run++
+		}
+	}
+	switch next {
+	case "":
+	case updatePGPermitRole(true):
+		recovery++
+	default:
+		run++
+	}
+	return run <= updatePermitLimit && recovery <= updateRecoveryPermitLimit
+}
+
+func (s updateStore) reapUpdatePermit(ctx context.Context, dir, attempt, temporary string) bool {
+	fd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
+		Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return false
+	}
+	parent := os.NewFile(uintptr(fd), dir)
+	defer func() { _ = parent.Close() }()
+	if temporary != "" {
+		child, err := unix.Openat(fd, attempt, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return false
+		}
+		removed := updateProcessHolds(ctx, s) && unix.Unlinkat(child, temporary, 0) == nil
+		_ = unix.Close(child)
+		if !removed {
+			return false
+		}
+	}
+	return updateProcessHolds(ctx, s) && unix.Unlinkat(fd, attempt, unix.AT_REMOVEDIR) == nil &&
+		updateProcessHolds(ctx, s) && syncFile(parent) == nil
 }
 
 func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitIntent) error {
@@ -234,19 +297,29 @@ func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitI
 		return errUpdateStoreRecord
 	}
 	operation := filepath.Dir(dir)
-	if !s.checkUpdatePermitScope(ctx, operation, scope) || !s.checkUpdateStore(ctx) {
+	if !s.checkUpdatePermitScope(ctx, operation, scope) || !updateProcessHolds(ctx, s) {
 		return errUpdateStoreRecord
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return errUpdateStoreRecord
 	}
-	if privateDir(dir, false) != nil || !s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(operation) != nil {
+	if privateDir(dir, false) != nil || !updateProcessHolds(ctx, s) || syncUpdateJournalDirectory(operation) != nil {
 		return errUpdateStoreRecord
 	}
-	names, err := updatePermitNames(dir, updatePermitLimit)
+	permits, err := readUpdatePermits(ctx, s.cell.cfg.Root, scope)
+	if err != nil {
+		return errUpdateStoreRecord
+	}
+	for attempt, seen := range permits {
+		if seen.State == updatePermitInvalid ||
+			seen.State == updatePermitNone && !s.reapUpdatePermit(ctx, dir, attempt, seen.temporary) {
+			return errUpdateStoreRecord
+		}
+	}
 	attemptDir := filepath.Join(dir, intent.Attempt)
-	if err != nil || len(names) >= updatePermitLimit || !s.checkUpdateStore(ctx) || os.Mkdir(attemptDir, 0o700) != nil ||
-		!s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(dir) != nil {
+	if !updatePermitBudgetAllows(permits, intent.Role) || privateDir(dir, false) != nil ||
+		!updateProcessHolds(ctx, s) || os.Mkdir(attemptDir, 0o700) != nil ||
+		!updateProcessHolds(ctx, s) || syncUpdateJournalDirectory(dir) != nil {
 		return errUpdateStoreRecord
 	}
 	return s.ensureUpdateStoreRecord(ctx, filepath.Join(attemptDir, updatePermitFiles[0]), raw)

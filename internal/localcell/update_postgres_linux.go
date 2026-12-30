@@ -82,9 +82,10 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	config := filepath.Join(op, updatePGConfigDir)
 	endpoint := filepath.Join(config, updatePGSocketDir)
 	intent.Endpoint, _ = filepath.Rel(s.cell.cfg.Root, endpoint)
-	start.intent = intent
 	boot, bootErr := serviceBootID()
-	if bootErr != nil || boot != intent.Boot || !s.checkUpdatePermitScope(startCtx, op, intent.Scope) ||
+	intent.Namespace, err = os.Readlink("/proc/self/ns/pid")
+	start.intent = intent
+	if err != nil || bootErr != nil || boot != intent.Boot || !s.checkUpdatePermitScope(startCtx, op, intent.Scope) ||
 		!validUpdatePermitPath(intent.Program) || filepath.Base(intent.Program) != "postgres" {
 		return p, ready, errUpdateStoreRecord
 	}
@@ -283,6 +284,9 @@ func checkUpdatePGPrevious(intent updatePermitIntent, departed []string, dir str
 		}
 		if !isUpdatePGPermitRole(prior.Intent.Role) {
 			continue
+		}
+		if prior.Intent.Boot == intent.Boot && prior.Intent.Namespace != intent.Namespace {
+			return errUpdatePGForeign
 		}
 		if prior.State < updatePermitBound {
 			// An exact recovery departure proof already established that

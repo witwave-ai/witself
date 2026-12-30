@@ -86,6 +86,10 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"drill_reserve_linux.go", "", "updateReserveVolume"}:              true,
 		{"drill_reserve_linux.go", "", "updateReserveExtent"}:              true,
 		{"drill_reserve_linux.go", "", "updateReserveAllocation"}:          true,
+
+		{"process_census_linux.go", "processSurvey", "updateNamespace"}:        true,
+		{"process_census_linux.go", "processSurvey", "unrestrictedUpdateProc"}: true,
+		{"process_census_linux.go", "processSurvey", "isUpdatePostgres"}:       true,
 	}
 	for key := range inventory {
 		helpers[key.name] = true
@@ -96,6 +100,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	// Only a dark caller can construct the survey receiver. Its test wrapper
 	// uses the held runner without an operation hold.
 	inventory[updateDeclarationKey{"process_census_linux.go", "processSurvey", "run"}] = true
+	inventory[updateDeclarationKey{"process_census_linux.go", "processSurvey", "pass"}] = true
 	// The trust package's publication entries have no caller in Local Cell.
 	helpers["publishUpdateRecord"] = true
 	helpers["settleUpdateRecord"] = true
@@ -159,7 +164,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		}
 		sources[name] = file
 		for _, imported := range file.Imports {
-			if path, _ := strconv.Unquote(imported.Path.Value); path == updateProbeImport {
+			if path, _ := strconv.Unquote(imported.Path.Value); path == updateProbeImport &&
+				(name != "update_process_linux.go" || imported.Name != nil) {
 				violations = append(violations, name+": imports the private update probe")
 			}
 		}
@@ -467,7 +473,9 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_held_census", `func shipped(s *processSurvey) { s.runWithHold(nil, nil) }`, "", true},
 		{"shipped_update_launch", `func shipped() { _ = launchUpdateProcess }`, "", true},
 		{"shipped_update_proof_peer", `func shipped(process updateLaunchedProcess) { _ = process.verifyUpdateProofPeer }`, "", true},
+		{"shipped_update_proof_grant", `func shipped(process updateLaunchedProcess) { _ = process.sendUpdateProofGrant }`, "", true},
 		{"shipped_update_exit", `func shipped(s updateStore) { _ = s.proveUpdateExit }`, "", true},
+		{"shipped_restricted_exit", `func shipped(s updateStore) { _ = s.proveUpdateRestrictedExit }`, "", true},
 		{"shipped_update_pg_config", `var render = renderUpdatePGConfig`, "", true},
 		{"shipped_update_pg_start", `func shipped(s updateStore) { _ = s.startUpdatePostgres }`, "", true},
 		{"shipped_update_sql", `func shipped(s updateStore) { _ = s.checkUpdateSQLShutdown }`, "", true},
@@ -476,6 +484,9 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_sql_evidence", `var read = update.ReadSQLEvidence`, "", true},
 		{"shipped_update_pg_writer", `var write = (*updateProcessLog).Write`, "", true},
 		{"shipped_update_census", `func shipped(s *processSurvey) { _ = s.runUpdatePass }`, "", true},
+		{"shipped_update_namespace", `func shipped(s *processSurvey) { _ = s.updateNamespace }`, "", true},
+		{"shipped_update_proc_view", `func shipped(s *processSurvey) { _ = s.unrestrictedUpdateProc }`, "", true},
+		{"shipped_update_pg_exclusion", `func shipped(s *processSurvey) { _ = s.isUpdatePostgres }`, "", true},
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
 		{"shipped_activation_intent", `func shipped(session any) { _ = session.PublishActivationIntent }`, "", true},
@@ -515,8 +526,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 			sources := map[string]string{
 				"update_fence.go":          foundation + tc.extraFoundation,
 				"update_log.go":            "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
-				"update_exit_linux.go":     "package localcell\nfunc (s updateStore) proveUpdateExit() {}\n",
-				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",
+				"update_exit_linux.go":     "package localcell\nfunc (s updateStore) proveUpdateExit() {}\nfunc (s updateStore) proveUpdateRestrictedExit() {}\n",
+				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\nfunc (updateLaunchedProcess) sendUpdateProofGrant() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",
 				"update_pgconfig.go":       "package localcell\nfunc renderUpdatePGConfig() {}\n",
 				"update_postgres_linux.go": "package localcell\nfunc (s updateStore) startUpdatePostgres() {}\n",
 				"update_sql_linux.go":      "package localcell\nfunc (s updateStore) checkUpdateSQLShutdown() {}\n",
@@ -574,23 +585,24 @@ func TestUpdateStartAdmissionGuardFixtures(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardProbeImport(t *testing.T) {
-	for _, row := range []struct{ name, alias, reference string }{
-		{"default", "", ""},
-		{"renamed", "private ", ""},
-		{"dot", ". ", ""},
-		{"blank", "_ ", ""},
-		{"order_reader", "private ", "var read = private.ProgramOrderReader\n"},
-		{"order_writer", "private ", "var launch = private.BuildProgramOrder\n"},
-		{"address_fingerprint", "private ", "var fingerprint = private.AddressFingerprint\n"},
+	for _, row := range []struct{ name, path, alias, reference string }{
+		{"default", "shipped.go", "", ""},
+		{"renamed", "shipped.go", "private ", ""},
+		{"dot", "shipped.go", ". ", ""},
+		{"blank", "shipped.go", "_ ", ""},
+		{"order_reader", "shipped.go", "private ", "var read = private.ProgramOrderReader\n"},
+		{"order_writer", "shipped.go", "private ", "var launch = private.BuildProgramOrder\n"},
+		{"address_fingerprint", "shipped.go", "private ", "var fingerprint = private.AddressFingerprint\n"},
+		{"launcher_alias", "update_process_linux.go", "private ", ""},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{
 				"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n",
-				"shipped.go":      "package localcell\nimport " + row.alias + strconv.Quote(updateProbeImport) + "\n" + row.reference,
+				row.path:          "package localcell\nimport " + row.alias + strconv.Quote(updateProbeImport) + "\n" + row.reference,
 			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				violations := updateFoundationViolations(referencesEnding(sources, ending))
-				if !slices.Equal(violations, []string{"shipped.go: imports the private update probe"}) {
+				if !slices.Equal(violations, []string{row.path + ": imports the private update probe"}) {
 					t.Fatalf("line ending %q: want the private probe import violation, got %v", ending, violations)
 				}
 			}
@@ -637,6 +649,7 @@ func (s updateStore) proveUpdateExitWith() updateExitResult { return updateExitR
 	for _, row := range []struct{ name, path, extra, want string }{
 		{"sweep", "update_exit_linux.go", "", ""},
 		{"same_file", "update_exit_linux.go", "\nfunc forged() { _ = &updateAllGone{} }\n", "update_exit_linux.go: forged can author an update departure proof"},
+		{"restricted_only", "update_exit_linux.go", "\nfunc (updateStore) proveUpdateRestrictedExit() updateExitResult { return updateExitResult{gone: &updateAllGone{}} }\n", "update_exit_linux.go: (updateStore).proveUpdateRestrictedExit can author an update departure proof"},
 		{"other_foundation", "update_log.go", "package localcell\nfunc forged() { _ = new(updateAllGone) }\n", "update_log.go: forged can author an update departure proof"},
 		{"recovery_consumer", "update_postgres_linux.go", "package localcell\nfunc (s updateStore) recoverUpdatePostgres(gone *updateAllGone) { s.runUpdatePostgres(gone) }\nfunc (s updateStore) runUpdatePostgres(gone *updateAllGone) {}\n", ""},
 		{"recovery_constructor", "update_postgres_linux.go", "package localcell\nfunc (s updateStore) recoverUpdatePostgres(gone *updateAllGone) { _ = new(updateAllGone) }\n", "update_postgres_linux.go: (updateStore).recoverUpdatePostgres can author an update departure proof"},

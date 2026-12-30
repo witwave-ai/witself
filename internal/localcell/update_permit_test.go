@@ -18,7 +18,7 @@ func updatePermitFixtureIntent() updatePermitIntent {
 	return updatePermitIntent{
 		Scope: updatePermitScope{Installation: "installation", Operation: "operation", Generation: 8, Candidate: "candidate"},
 		Role:  "server", Program: "payload/next/server", ProgramDigest: strings.Repeat("a", 64), Endpoint: "run/candidate",
-		Boot: "linux:993dec2a-a76a-43a5-a4a2-639b6af30237", Attempt: "attempt_aaaaaaaaaaaaaaaa",
+		Boot: "linux:993dec2a-a76a-43a5-a4a2-639b6af30237", Namespace: processInitialNamespace, Attempt: "attempt_aaaaaaaaaaaaaaaa",
 		ParentPID: 700, ParentIdentity: "linux:993dec2a-a76a-43a5-a4a2-639b6af30237:63",
 	}
 }
@@ -87,6 +87,9 @@ func TestUpdatePermitClassification(t *testing.T) {
 		{"bad_digest_length", func(i *updatePermitIntent) { i.ProgramDigest = "a" }},
 		{"bad_digest_encoding", func(i *updatePermitIntent) { i.ProgramDigest = strings.Repeat("A", 64) }},
 		{"bad_boot", func(i *updatePermitIntent) { i.Boot = "linux:unknown" }},
+		{"missing_namespace", func(i *updatePermitIntent) { i.Namespace = "" }},
+		{"wrong_namespace_kind", func(i *updatePermitIntent) { i.Namespace = "net:[42]" }},
+		{"noncanonical_namespace", func(i *updatePermitIntent) { i.Namespace = "pid:[042]" }},
 		{"missing_parent", func(i *updatePermitIntent) { i.ParentPID = 0 }},
 		{"foreign_parent_birth", func(i *updatePermitIntent) { i.ParentIdentity = "linux:79010110-1192-45ef-a0a7-1b48a7f60f35:63" }},
 	} {
@@ -209,8 +212,9 @@ func TestUpdatePermitReader(t *testing.T) {
 	})
 	t.Run("too_many_attempts", func(t *testing.T) {
 		root, dir := updatePermitDiskFixture(t, intent)
-		for n := range updatePermitLimit {
-			updateHoldCheck(t, os.Mkdir(filepath.Join(filepath.Dir(dir), fmt.Sprintf("attempt_bbbbbbbbbbbbbb%c%c", 'a'+n/8, 'a'+n%8)), 0o700))
+		for n := range 64 + 256 {
+			name := fmt.Sprintf("attempt_bbbbbbbbbbbbbb%c%c", 'a'+n/26, 'a'+n%26)
+			updateHoldCheck(t, os.Mkdir(filepath.Join(filepath.Dir(dir), name), 0o700))
 		}
 		if _, err := readUpdatePermits(t.Context(), root, intent.Scope); err == nil {
 			t.Fatal("an oversized attempt inventory was admitted")
@@ -218,12 +222,230 @@ func TestUpdatePermitReader(t *testing.T) {
 	})
 }
 
-func TestUpdatePermitStore(t *testing.T) {
+func writeUpdatePermitBudgetFixture(t *testing.T, dir string, intent updatePermitIntent, role string, count int) {
+	t.Helper()
+	marker := 'r'
+	if role == "recovery" {
+		marker = 'p'
+	}
+	for n := range count {
+		intent.Role, intent.Attempt = role, fmt.Sprintf("attempt_%caaaaaaaaaaaaa%c%c", marker, 'a'+n/26, 'a'+n%26)
+		if role != "recovery" {
+			roles := [...]string{"server", "worker", "migrator", "helper", "postmaster"}
+			intent.Role = roles[n%len(roles)]
+		}
+		attempt := filepath.Join(dir, intent.Attempt)
+		updateHoldCheck(t, os.MkdirAll(attempt, 0o700))
+		updateHoldCheck(t, os.WriteFile(filepath.Join(attempt, updatePermitFiles[0]), updatePermitTestJSON(t, intent), 0o600))
+	}
+}
+
+func newUpdatePermitStoreFixture(t *testing.T) (updateStore, updatePermitIntent) {
+	t.Helper()
 	s := newUpdateStoreFixture(t)
 	p := updateStorePreparationFixture(t, &s)
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
 	intent := updatePermitFixtureIntent()
 	intent.Scope = updatePermitScope{s.scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data}
+	return s, intent
+}
+
+func updatePermitLoseHost(t *testing.T, s updateStore, loseAt int) updateStore {
+	t.Helper()
+	var checks int
+	host := updateColdTestHost(func(context.Context, string) error {
+		checks++
+		if checks >= loseAt {
+			return errUpdateColdHold
+		}
+		return nil
+	})
+	bound, err := s.underUpdateColdSource(updateColdSource{s.cell, s.hold, s.scope.InstallationID, host})
+	updateHoldCheck(t, err)
+	return bound
+}
+
+func TestUpdatePermitSeparateBudgets(t *testing.T) {
+	for _, row := range []struct {
+		role, other       string
+		limit, otherLimit int
+	}{
+		{"server", "recovery", 64, 256},
+		{"recovery", "server", 256, 64},
+	} {
+		t.Run(row.role, func(t *testing.T) {
+			t.Run("write", func(t *testing.T) {
+				s, intent := newUpdatePermitStoreFixture(t)
+				dir := updatePermitDir(s.cell.cfg.Root, intent.Scope.Operation)
+				writeUpdatePermitBudgetFixture(t, dir, intent, row.role, row.limit-1)
+				writeUpdatePermitBudgetFixture(t, dir, intent, row.other, row.otherLimit)
+				empty := filepath.Join(dir, "attempt_yyyyyyyyyyyyyyyy")
+				updateHoldCheck(t, os.Mkdir(empty, 0o700))
+				intent.Role = row.role
+				updateHoldCheck(t, s.beginUpdatePermit(t.Context(), intent))
+				if _, err := os.Lstat(empty); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("no-record attempt consumed the last available slot")
+				}
+				seen, err := readUpdatePermits(t.Context(), s.cell.cfg.Root, intent.Scope)
+				updateHoldCheck(t, err)
+				if len(seen) != row.limit+row.otherLimit {
+					t.Fatal("full run and recovery inventories did not coexist")
+				}
+				intent.Attempt = "attempt_zzzzzzzzzzzzzzzz"
+				if err := s.beginUpdatePermit(t.Context(), intent); err == nil {
+					t.Fatal("permit writer spent a slot after reaching its role budget")
+				}
+				if _, err := os.Lstat(filepath.Join(dir, intent.Attempt)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("permit writer created an attempt after reaching its role budget")
+				}
+			})
+			t.Run("read", func(t *testing.T) {
+				intent := updatePermitFixtureIntent()
+				root, attempt := updatePermitDiskFixture(t, intent)
+				dir := filepath.Dir(attempt)
+				writeUpdatePermitBudgetFixture(t, dir, intent, row.role, row.limit)
+				seen, err := readUpdatePermits(t.Context(), root, intent.Scope)
+				updateHoldCheck(t, err)
+				if len(seen) != row.limit+1 {
+					t.Fatal("inventory at the role budget omitted records")
+				}
+				intent.Role = row.role
+				updateHoldCheck(t, os.WriteFile(filepath.Join(attempt, updatePermitFiles[0]), updatePermitTestJSON(t, intent), 0o600))
+				if _, err := readUpdatePermits(t.Context(), root, intent.Scope); err == nil {
+					t.Fatal("permit reader accepted too many records of one role class")
+				}
+			})
+		})
+	}
+}
+
+func TestUpdatePermitReapsAttemptWithoutRecord(t *testing.T) {
+	for _, row := range []struct {
+		name, pending string
+	}{
+		{"empty", ""},
+		{"intent_temporary", ".pending-123"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, intent := newUpdatePermitStoreFixture(t)
+			dir := updatePermitDir(s.cell.cfg.Root, intent.Scope.Operation)
+			empty := filepath.Join(dir, "attempt_zzzzzzzzzzzzzzzz")
+			updateHoldCheck(t, os.MkdirAll(empty, 0o700))
+			if row.pending != "" {
+				updateHoldCheck(t, os.WriteFile(filepath.Join(empty, row.pending), []byte("{"), 0o600))
+			}
+			next := filepath.Join(dir, intent.Attempt)
+			synced := false
+			original := syncFile
+			t.Cleanup(func() { syncFile = original })
+			syncFile = func(file *os.File) error {
+				if file.Name() == dir && !synced {
+					if _, err := os.Lstat(empty); !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("permits directory synced before removing the no-record attempt")
+					}
+					if _, err := os.Lstat(next); !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("no-record attempt removal was not synced before creating a new attempt")
+					}
+					synced = true
+				}
+				return original(file)
+			}
+			updateHoldCheck(t, s.beginUpdatePermit(t.Context(), intent))
+			if !synced {
+				t.Fatal("no-record attempt removal was not synced")
+			}
+			if seen := readUpdatePermit(t.Context(), s.cell.cfg.Root, intent.Scope, intent.Attempt); seen.State != updatePermitIntentOnly {
+				t.Fatal("holder did not publish the next intent after reaping the no-record attempt")
+			}
+		})
+	}
+}
+
+func TestUpdatePermitReapHolds(t *testing.T) {
+	for _, row := range []struct {
+		name            string
+		check           int
+		folder, pending bool
+	}{
+		{"before_temporary_removal", 3, true, true},
+		{"before_folder_removal", 4, true, false},
+		{"before_removal_sync", 5, false, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, intent := newUpdatePermitStoreFixture(t)
+			dir := updatePermitDir(s.cell.cfg.Root, intent.Scope.Operation)
+			empty := filepath.Join(dir, "attempt_zzzzzzzzzzzzzzzz")
+			pending := filepath.Join(empty, ".pending-123")
+			updateHoldCheck(t, os.MkdirAll(empty, 0o700))
+			updateHoldCheck(t, os.WriteFile(pending, []byte("{"), 0o600))
+			bound := updatePermitLoseHost(t, s, row.check)
+			original := syncFile
+			t.Cleanup(func() { syncFile = original })
+			syncFile = func(file *os.File) error {
+				if file.Name() == dir {
+					t.Fatal("holder synced the reaped attempt after losing its hold")
+				}
+				return original(file)
+			}
+			if err := bound.beginUpdatePermit(t.Context(), intent); err != errUpdateStoreRecord {
+				t.Fatal("reaping continued after losing its hold")
+			}
+			for _, target := range []struct {
+				path string
+				want bool
+			}{{empty, row.folder}, {pending, row.pending}, {filepath.Join(dir, intent.Attempt), false}} {
+				_, err := os.Lstat(target.path)
+				if target.want && err != nil || !target.want && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("holder changed an attempt after losing its hold")
+				}
+			}
+		})
+	}
+}
+
+func TestUpdatePermitReapDoesNotFollowReplacement(t *testing.T) {
+	for _, name := range []string{"attempt", "permits"} {
+		t.Run(name, func(t *testing.T) {
+			s, intent := newUpdatePermitStoreFixture(t)
+			dir := updatePermitDir(s.cell.cfg.Root, intent.Scope.Operation)
+			attempt := "attempt_zzzzzzzzzzzzzzzz"
+			folder := filepath.Join(dir, attempt)
+			const temporary = ".pending-123"
+			updateHoldCheck(t, os.MkdirAll(folder, 0o700))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(folder, temporary), []byte("{"), 0o600))
+
+			outside := t.TempDir()
+			replaced, target := folder, outside
+			if name == "permits" {
+				replaced, target = dir, filepath.Join(outside, attempt)
+				updateHoldCheck(t, os.Mkdir(target, 0o700))
+			}
+			sentinel := filepath.Join(target, temporary)
+			updateHoldCheck(t, os.WriteFile(sentinel, []byte("untouched"), 0o600))
+			var checks int
+			host := updateColdTestHost(func(context.Context, string) error {
+				checks++
+				if checks == 3 {
+					updateHoldCheck(t, os.Rename(replaced, replaced+".moved"))
+					updateHoldCheck(t, os.Symlink(outside, replaced))
+				}
+				return nil
+			})
+			bound, err := s.underUpdateColdSource(updateColdSource{s.cell, s.hold, s.scope.InstallationID, host})
+			updateHoldCheck(t, err)
+			if err := bound.beginUpdatePermit(t.Context(), intent); err != errUpdateStoreRecord {
+				t.Fatal("permit writer accepted a replacement during reaping")
+			}
+			raw, err := os.ReadFile(sentinel)
+			if err != nil || string(raw) != "untouched" {
+				t.Fatal("reaper followed a replacement into an outside directory")
+			}
+		})
+	}
+}
+
+func TestUpdatePermitStore(t *testing.T) {
+	s, intent := newUpdatePermitStoreFixture(t)
 	records := updatePermitFixtureRecords(t, intent)
 	t.Run("foreign_candidate", func(t *testing.T) {
 		foreign := intent
@@ -267,24 +489,12 @@ func TestUpdatePermitLostHostBeforeEffects(t *testing.T) {
 		{"sync_operation", 2, true, false, nil},
 		{"attempt_directory", 3, true, false, []string{"operation"}},
 		{"sync_permits", 4, true, true, []string{"operation"}},
+		{"intent_record", 10, true, true, []string{"operation", "permits"}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			s := newUpdateStoreFixture(t)
-			p := updateStorePreparationFixture(t, &s)
-			updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
-			intent := updatePermitFixtureIntent()
-			intent.Scope = updatePermitScope{s.scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data}
-			var checks int
-			host := updateColdTestHost(func(context.Context, string) error {
-				checks++
-				if checks >= row.check {
-					return errUpdateColdHold
-				}
-				return nil
-			})
-			bound, err := s.underUpdateColdSource(updateColdSource{s.cell, s.hold, s.scope.InstallationID, host})
-			updateHoldCheck(t, err)
-			operation := s.cell.path("journal", "updates", p.OperationID)
+			s, intent := newUpdatePermitStoreFixture(t)
+			bound := updatePermitLoseHost(t, s, row.check)
+			operation := s.cell.path("journal", "updates", intent.Scope.Operation)
 			permits := filepath.Join(operation, "permits")
 			attempt := filepath.Join(permits, intent.Attempt)
 			var syncs []string
@@ -312,6 +522,9 @@ func TestUpdatePermitLostHostBeforeEffects(t *testing.T) {
 			}
 			if !slices.Equal(syncs, row.syncs) {
 				t.Fatal("permit directory synced after losing the host hold")
+			}
+			if _, err := os.Lstat(filepath.Join(attempt, updatePermitFiles[0])); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("intent record appeared after losing the host hold")
 			}
 		})
 	}

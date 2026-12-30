@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"golang.org/x/sys/unix"
 )
 
@@ -31,6 +32,21 @@ type updateLaunchedProcess struct {
 	Handle            *os.File
 	PID               int
 	Identity, Attempt string
+	proofBinding      probe.Binding
+}
+
+type updateProcessProof struct {
+	file      *os.File
+	candidate probe.Candidate
+	challenge string
+}
+
+func (i updatePermitIntent) updateProofBinding(candidate probe.Candidate, challenge string) probe.Binding {
+	// The immutable, single-use attempt names the instance before exec. The
+	// verifier joins it to the live PID and birth in the durable binding.
+	return probe.Binding{Installation: i.Scope.Installation, Operation: i.Scope.Operation, Generation: uint64(i.Scope.Generation),
+		Attempt: i.Attempt, Challenge: challenge, Candidate: candidate,
+		Process: probe.Process{Role: i.Role, Image: updateProgressDigest([]byte(i.Program + "\x00" + i.ProgramDigest)), Instance: i.Attempt}}
 }
 
 type updateProcessReady struct {
@@ -94,9 +110,18 @@ func updateProcessHolds(ctx context.Context, s updateStore) bool {
 }
 
 // Launch consumes proof. The caller owns any pidfd returned, even on error.
-func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermitIntent, args, environment []string, proof *os.File, cut func(string, updateLaunchedProcess)) (updateLaunchedProcess, error) {
-	defer func() { _ = proof.Close() }()
+func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermitIntent, args, environment []string, proof *updateProcessProof, cut func(string, updateLaunchedProcess)) (updateLaunchedProcess, error) {
 	p := updateLaunchedProcess{Attempt: intent.Attempt}
+	var proofFile *os.File
+	var proofBinding probe.Binding
+	if proof != nil {
+		proofFile = proof.file
+		defer func() { _ = proofFile.Close() }()
+		if proofFile == nil || proof.candidate.Identity != intent.Scope.Candidate || proof.challenge == "" {
+			return p, errUpdateProcess
+		}
+		proofBinding = intent.updateProofBinding(proof.candidate, proof.challenge)
+	}
 	step := func(name string) {
 		if cut != nil {
 			cut(name, p)
@@ -122,6 +147,10 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 		return p, errUpdateProcess
 	}
 	intent.ParentIdentity = identity
+	intent.Namespace, err = os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return p, errUpdateProcess
+	}
 	if err := s.beginUpdatePermit(ctx, intent); err != nil {
 		return p, err
 	}
@@ -149,7 +178,7 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	pidfd := -1
 	cmd := exec.Command("/proc/self/exe", updateProcessHelperArgument, s.cell.cfg.Root, intent.Scope.Operation, intent.Attempt)
 	// A nil proof leaves descriptor 3 closed. The helper's ready pipe uses 4.
-	cmd.Env, cmd.Stdin, cmd.ExtraFiles = []string{}, input, []*os.File{proof, output}
+	cmd.Env, cmd.Stdin, cmd.ExtraFiles = []string{}, input, []*os.File{proofFile, output}
 	cmd.Dir = s.cell.path("journal", "updates", intent.Scope.Operation)
 	cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd}
 	var log *updateProcessLog
@@ -179,7 +208,7 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	}
 	p.PID = cmd.Process.Pid
 	go func() { _ = cmd.Wait(); closeLog() }()
-	_ = proof.Close()
+	_ = proofFile.Close()
 	_ = input.Close()
 	_ = output.Close()
 	if pidfd < 0 {
@@ -208,10 +237,10 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 		return p, errUpdateProcessUnverified
 	}
 	step("permitted")
+	packet, _ = json.Marshal(grant)
 	if !updateProcessHolds(launchCtx, s) {
 		return p, errUpdateStoreScope
 	}
-	packet, _ = json.Marshal(grant)
 	if n, err := permit.Write(packet); err != nil || n != len(packet) || permit.Close() != nil {
 		return p, errUpdateProcessUnverified
 	}
@@ -220,6 +249,10 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 		return p, errUpdateProcessUnverified
 	}
 	step("verified")
+	if !updateProcessHolds(launchCtx, s) {
+		return p, errUpdateProcessUnverified
+	}
+	p.proofBinding = proofBinding
 	return p, nil
 }
 
@@ -242,8 +275,18 @@ func observeUpdateProcess(ctx context.Context, p updateLaunchedProcess, child up
 	return false
 }
 
-// This checks the live launch handle and the inherited endpoint after exec.
-func (p updateLaunchedProcess) verifyUpdateProofPeer(dev, ino uint64) bool {
+// Send only the grant whose binding the launch verifier receives.
+func (p updateLaunchedProcess) sendUpdateProofGrant(ctx context.Context, line *probe.UpdateLink, grant probe.Grant) error {
+	return line.SendGrant(ctx, grant, func(dev, ino uint64) bool {
+		return p.verifyUpdateProofPeer(grant.Binding, dev, ino)
+	})
+}
+
+// This checks the order, the live launch handle and the inherited endpoint after exec.
+func (p updateLaunchedProcess) verifyUpdateProofPeer(binding probe.Binding, dev, ino uint64) bool {
+	if p.proofBinding == (probe.Binding{}) || binding != p.proofBinding {
+		return false
+	}
 	control, err := p.Handle.SyscallConn()
 	if err != nil {
 		return false

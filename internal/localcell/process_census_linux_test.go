@@ -42,6 +42,8 @@ type censusFake struct {
 	root          string
 	owned         Binaries
 	namespace     string
+	namespacePIDs string
+	procOptions   string
 	listErr       error
 	hideSelf      bool
 	// before runs ahead of every question, so that a row can change the system
@@ -95,6 +97,17 @@ func (f *censusFake) ask(path string) (*censusFakeProcess, string, error) {
 }
 
 func (f *censusFake) read(path string) ([]byte, error) {
+	switch path {
+	case "/proc/self/status":
+		self := censusFakeSelf
+		if f.namespace == "nested" {
+			// The cold-source fixtures use Cell.processSurvey to supply the coordinator PID.
+			self = os.Getpid()
+		}
+		return []byte("Name:\ttest\nNSpid:\t" + cmp.Or(f.namespacePIDs, strconv.Itoa(self)) + "\n"), nil
+	case "/proc/self/mountinfo":
+		return []byte("5 1 0:5 / /proc rw - proc proc " + cmp.Or(f.procOptions, "rw") + "\n"), nil
+	}
 	process, name, err := f.ask(path)
 	if process == nil {
 		return nil, err
@@ -111,6 +124,9 @@ func (f *censusFake) read(path string) ([]byte, error) {
 
 func (f *censusFake) link(path string) (string, error) {
 	if path == "/proc/self/ns/pid" {
+		if f.namespace == "nested" {
+			return "pid:[42]", nil
+		}
 		if f.namespace == "" {
 			return "", os.ErrNotExist
 		}
@@ -188,7 +204,16 @@ func TestProcessSurveyUpdatePass(t *testing.T) {
 		}, censusResult{Answer: censusFound, PID: 200, Identity: "s", Fact: censusFactFolder}, -1},
 		{"nested_namespace", func(f *censusFake) {
 			f.namespace = "pid:[4026532705]"
+		}, censusResult{Answer: censusEmpty}, processCensusPasses},
+		{"ancestor_proc_mount", func(f *censusFake) {
+			f.namespacePIDs = "300\t100"
 		}, censusResult{Answer: censusUnknown, Reason: censusReasonNamespace}, 0},
+		{"restricted_mount_with_visible_init", func(f *censusFake) {
+			f.procOptions = "rw,hidepid=ptraceable"
+		}, censusResult{Answer: censusUnknown, Reason: censusReasonRestricted}, 0},
+		{"missing_init", func(f *censusFake) {
+			delete(f.processesByID, 1)
+		}, censusResult{Answer: censusUnknown, Reason: censusReasonRestricted}, 0},
 		{"coordinator_identity_unreadable", func(f *censusFake) {
 			f.processesByID[censusFakeSelf].fail = map[string]error{"identity": syscall.EIO}
 		}, censusResult{Answer: censusUnknown, PID: censusFakeSelf, Reason: censusReasonProcess}, 0},

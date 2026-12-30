@@ -224,6 +224,69 @@ func TestUpdateExitNativePIDReuse(t *testing.T) {
 	}
 }
 
+func TestUpdateExitNativeNamespace(t *testing.T) {
+	const marker = "private-exit-namespace"
+	const attempt = "attempt_aaaaaaaaaaaaaaaa"
+	if len(os.Args) == 6 && os.Args[2] == "--" && os.Args[3] == marker {
+		if os.Getpid() != 1 {
+			t.Fatal("departure fixture did not enter its private PID namespace")
+		}
+		cell, err := New(Config{Root: os.Args[4]})
+		updateHoldCheck(t, err)
+		store := openUpdateStoreFixture(t, cell)
+		preparation, err := readUpdateStoreBytes(t.Context(), cell.path("journal", "updates", os.Args[5], "preparation.json"))
+		updateHoldCheck(t, err)
+		prep, err := store.decodeUpdatePreparation(preparation)
+		updateHoldCheck(t, err)
+		intent := updatePermitFixtureIntent()
+		intent.Scope = updatePermitScope{store.scope.InstallationID, prep.OperationID, prep.Initial.Counter, prep.Data}
+		intent.Role, intent.Attempt, intent.ParentPID = "server", attempt, os.Getpid()
+		intent.Namespace, err = os.Readlink("/proc/self/ns/pid")
+		updateHoldCheck(t, err)
+		intent.Boot, err = serviceBootID()
+		updateHoldCheck(t, err)
+		var alive bool
+		intent.ParentIdentity, alive, err = processIdentity(intent.ParentPID)
+		updateHoldCheck(t, err)
+		if !alive {
+			t.Fatal("private coordinator did not have a live identity")
+		}
+		child := startUpdateExitChild(t, "ordinary")
+		permitUpdateExitChild(t, store, intent, child)
+		expected := []updateExitExpectation{{attempt, "server", updatePermitPermitted}}
+		if restricted := store.proveUpdateRestrictedExit(t.Context(), intent.Scope, updateExitAbort, expected); !restricted.restrictedGone || restricted.allGone != nil {
+			t.Fatal("restricted departure failed in its recorded PID namespace")
+		}
+		if got := store.proveUpdateExit(t.Context(), intent.Scope, updateExitAbort, expected, nil); got.allGone == nil {
+			t.Fatal("full departure failed in its recorded PID namespace")
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	args := []string{"--user", "--map-current-user", "--pid", "--mount-proc", "--fork", "--kill-child"}
+	probe := append(slices.Clone(args), "sh", "-c", `test "$$" = 1 && test -r /proc/1/status`)
+	if err := exec.CommandContext(ctx, "unshare", probe...).Run(); err != nil {
+		t.Skip("native departure requires user and PID namespace creation and a private procfs mount")
+	}
+	s, intent, _, _ := newUpdateExitFixture(t)
+	updateHoldCheck(t, s.hold.Close())
+	self, err := os.Executable()
+	updateHoldCheck(t, err)
+	args = append(args, self, "-test.run=^TestUpdateExitNativeNamespace$", "--", marker, s.cell.cfg.Root, intent.Scope.Operation)
+	cmd := exec.CommandContext(ctx, "unshare", args...)
+	cmd.Env = []string{"WITSELF_HOME=" + t.TempDir(), "DSH_HOME=" + t.TempDir()}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("private namespace departure fixture: %v\n%s", err, output)
+	}
+	store := openUpdateStoreFixture(t, s.cell)
+	expected := []updateExitExpectation{{attempt, "server", updatePermitPermitted}}
+	got := store.proveUpdateExit(t.Context(), intent.Scope, updateExitAbort, expected, nil)
+	if got.allGone != nil || got.restrictedGone || got.attempt != attempt || got.state != updateExitUnknown {
+		t.Fatal("full departure inferred the outcome of an attempt in another PID namespace")
+	}
+}
+
 func newUpdateExitFixture(t *testing.T) (updateStore, updatePermitIntent, *processSurvey, *censusFake) {
 	t.Helper()
 	store := newUpdateStoreFixture(t)
@@ -238,9 +301,12 @@ func newUpdateExitFixture(t *testing.T) (updateStore, updatePermitIntent, *proce
 	if !alive {
 		t.Fatal("test coordinator has no live creation identity")
 	}
+	intent.Namespace, err = os.Readlink("/proc/self/ns/pid")
+	updateHoldCheck(t, err)
 	intent.Boot, intent.ParentPID, intent.ParentIdentity = boot, os.Getpid(), parent
 	root := store.cell.path("journal", "updates", intent.Scope.Operation)
 	fake := newCensusFake()
+	fake.namespace = intent.Namespace
 	survey := &processSurvey{proc: fake, root: root, uid: censusFakeUser, self: censusFakeSelf}
 	return store, intent, survey, fake
 }
@@ -271,6 +337,7 @@ func TestUpdateExitSweep(t *testing.T) {
 		census      censusAnswer
 		loseHold    bool
 		mode        string
+		evidence    string
 		wantProof   bool
 		wantAttempt bool
 		wantState   updateExitState
@@ -278,9 +345,12 @@ func TestUpdateExitSweep(t *testing.T) {
 	}{
 		{name: "polite", role: "server", reason: updateExitAbort, wantProof: true, wantSignals: []unix.Signal{unix.SIGTERM}},
 		{name: "hard", role: "worker", reason: updateExitAbort, mode: "ignore", wantProof: true, wantSignals: []unix.Signal{unix.SIGTERM, unix.SIGKILL}},
-		{name: "postgres_fast", role: "postmaster", reason: updateExitCommit, wantProof: true, wantSignals: []unix.Signal{unix.SIGINT}},
-		{name: "postgres_no_hard", role: "postmaster", reason: updateExitCommit, mode: "ignore", wantAttempt: true, wantState: updateExitStillThere, wantSignals: []unix.Signal{unix.SIGINT}},
-		{name: "recovery_no_hard", role: "recovery", reason: updateExitCommit, mode: "ignore", wantAttempt: true, wantState: updateExitStillThere, wantSignals: []unix.Signal{unix.SIGINT}},
+		{name: "postgres_fast", role: "postmaster", reason: updateExitCommit, evidence: "accept", wantProof: true, wantSignals: []unix.Signal{unix.SIGINT}},
+		{name: "postgres_no_hard", role: "postmaster", reason: updateExitCommit, evidence: "accept", mode: "ignore", wantAttempt: true, wantState: updateExitStillThere, wantSignals: []unix.Signal{unix.SIGINT}},
+		{name: "recovery_no_hard", role: "recovery", reason: updateExitCommit, evidence: "accept", mode: "ignore", wantAttempt: true, wantState: updateExitStillThere, wantSignals: []unix.Signal{unix.SIGINT}},
+		{name: "postgres_missing_final", role: "postmaster", reason: updateExitCommit, wantAttempt: true, wantState: updateExitNeedsFinalEvidence},
+		{name: "postgres_refused_final", role: "postmaster", reason: updateExitCommit, evidence: "refuse", wantAttempt: true, wantState: updateExitNeedsFinalEvidence},
+		{name: "postgres_abort_without_final", role: "postmaster", reason: updateExitAbort, evidence: "refuse", wantProof: true, wantSignals: []unix.Signal{unix.SIGINT}},
 		{name: "hold_lost", role: "server", reason: updateExitAbort, mode: "ignore", loseHold: true, wantAttempt: true, wantSignals: []unix.Signal{unix.SIGTERM}},
 		{name: "no_reason", role: "server", reason: 255},
 		{name: "bad_permission", role: "server", reason: updateExitAbort, damage: "permission", wantAttempt: true},
@@ -307,6 +377,17 @@ func TestUpdateExitSweep(t *testing.T) {
 				fake.listErr = unix.EACCES
 			}
 			var signals []unix.Signal
+			var checks int
+			var final updateExitFinalCheck
+			if row.evidence != "" {
+				final = func(_ context.Context, got updatePermitIntent, binding updatePermitBinding) bool {
+					checks++
+					if got != intent || binding.PID != p.pid || binding.Identity != p.birth || len(signals) != 0 {
+						t.Fatal("final evidence was checked for the wrong launch or after signaling")
+					}
+					return row.evidence == "accept"
+				}
+			}
 			send := func(fd int, sig unix.Signal, info *unix.Siginfo, flags int) error {
 				if updateExitHandlePID(t, fd) != p.pid {
 					t.Fatal("signal addressed a process other than the recorded one")
@@ -318,7 +399,16 @@ func TestUpdateExitSweep(t *testing.T) {
 				}
 				return err
 			}
-			result := s.proveUpdateExitWith(t.Context(), intent.Scope, row.reason, survey, send, bound)
+			result := s.proveUpdateExitWith(t.Context(), intent.Scope, row.reason, nil, final, survey, send, bound, true)
+			if (checks == 1) != (row.evidence != "" && row.reason == updateExitCommit) {
+				t.Fatal("committed live PostgreSQL must receive exactly one final-evidence check")
+			}
+			if row.wantState == updateExitNeedsFinalEvidence {
+				if !result.restrictedGone {
+					t.Fatal("PostgreSQL evidence refusal lost the restricted departure result")
+				}
+				updateHoldCheck(t, unix.PidfdSendSignal(p.fd, 0, nil, 0))
+			}
 			if !slices.Equal(signals, row.wantSignals) {
 				t.Fatalf("signals = %v, want %v", signals, row.wantSignals)
 			}
@@ -335,7 +425,7 @@ func TestUpdateExitSweep(t *testing.T) {
 		})
 	}
 	t.Run("order", func(t *testing.T) {
-		s, intent, survey, _ := newUpdateExitFixture(t)
+		s, intent, survey, fake := newUpdateExitFixture(t)
 		var pg, helper, server updateExitChild
 		var attempts []string
 		for i, row := range []struct {
@@ -349,17 +439,107 @@ func TestUpdateExitSweep(t *testing.T) {
 			attempts = append(attempts, intent.Attempt)
 		}
 		slices.Reverse(attempts)
+		pgView := censusFakeOwn(survey.root, "/usr/bin/postgres", "postgres")
+		pgView.start = pg.birth
+		fake.processesByID[pg.pid] = pgView
 		var signals []signalEvent
 		send := func(fd int, sig unix.Signal, info *unix.Siginfo, flags int) error {
-			signals = append(signals, signalEvent{updateExitHandlePID(t, fd), sig})
+			pid := updateExitHandlePID(t, fd)
+			signals = append(signals, signalEvent{pid, sig})
+			if pid == pg.pid {
+				delete(fake.processesByID, pg.pid)
+			}
 			return unix.PidfdSendSignal(fd, sig, info, flags)
 		}
-		result := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitCommit, survey, send, bound)
+		restricted := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitCommit, nil, nil, survey, send, bound, false)
+		if !restricted.restrictedGone || restricted.allGone != nil || restricted.attempt != "" || restricted.state != updateExitUnknown ||
+			!slices.Equal(signals, []signalEvent{{server.pid, unix.SIGTERM}, {helper.pid, unix.SIGTERM}}) {
+			t.Fatal("restricted departure did not end both restricted processes while leaving PostgreSQL alone")
+		}
+		updateHoldCheck(t, unix.PidfdSendSignal(pg.fd, 0, nil, 0))
+		final := func(context.Context, updatePermitIntent, updatePermitBinding) bool { return true }
+		result := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitCommit, nil, final, survey, send, bound, true)
 		if !slices.Equal(signals, []signalEvent{{server.pid, unix.SIGTERM}, {helper.pid, unix.SIGTERM}, {pg.pid, unix.SIGINT}}) {
 			t.Fatalf("signal order = %v, want server, helper, postmaster", signals)
 		}
 		if result.allGone == nil || !slices.Equal(result.allGone.attempts, attempts) {
 			t.Fatal("sweep proof did not contain all attempts in cleanup order")
+		}
+	})
+	t.Run("requires_fresh_restricted", func(t *testing.T) {
+		s, intent, survey, fake := newUpdateExitFixture(t)
+		pg := startUpdateExitChild(t, "ordinary")
+		intent.Role = "postmaster"
+		permitUpdateExitChild(t, s, intent, pg)
+		noSignal := func(int, unix.Signal, *unix.Siginfo, int) error {
+			t.Fatal("PostgreSQL was signaled before a fresh restricted departure proof")
+			return nil
+		}
+		if got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitAbort, nil, nil, survey, noSignal, bound, false); !got.restrictedGone {
+			t.Fatal("initial restricted departure was not proved")
+		}
+		fake.processesByID[300] = censusFakeOwn(survey.root, "/usr/bin/helper", "helper")
+		got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitAbort, nil, nil, survey, noSignal, bound, true)
+		if got.allGone != nil || got.restrictedGone {
+			t.Fatal("full departure accepted an earlier restricted result")
+		}
+		updateHoldCheck(t, unix.PidfdSendSignal(pg.fd, 0, nil, 0))
+	})
+	t.Run("bound_postgres_helper", func(t *testing.T) {
+		f := newUpdateProcessFixture(t)
+		f.intent.Role = "recovery"
+		survey := f.store.cell.processSurvey(processCensusProc{})
+		survey.root = f.store.cell.path("journal", "updates", f.intent.Scope.Operation)
+		expected := []updateExitExpectation{{f.intent.Attempt, f.intent.Role, updatePermitBound}}
+		var got updateExitResult
+		var sent []unix.Signal
+		send := func(fd int, sig unix.Signal, info *unix.Siginfo, flags int) error {
+			sent = append(sent, sig)
+			return unix.PidfdSendSignal(fd, sig, info, flags)
+		}
+		process, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, _ updateLaunchedProcess) {
+			if stage == "bound" {
+				got = f.store.proveUpdateExitWith(t.Context(), f.intent.Scope, updateExitCommit, expected, nil, survey, send, bound, false)
+				updateHoldCheck(t, f.store.hold.Close())
+			}
+		})
+		if process.Handle != nil {
+			updateHoldCheck(t, process.Handle.Close())
+		}
+		if err == nil || !got.restrictedGone || got.allGone != nil || !slices.Equal(sent, []unix.Signal{unix.SIGTERM}) {
+			t.Fatal("bound PostgreSQL attempt did not depart as an inert helper")
+		}
+		f.read(t, updatePermitBound)
+	})
+	t.Run("bound_postgres_without_helper_identity", func(t *testing.T) {
+		s, intent, survey, _ := newUpdateExitFixture(t)
+		pg := startUpdateExitChild(t, "ordinary")
+		intent.Role = "postmaster"
+		dir := permitUpdateExitChild(t, s, intent, pg)
+		updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePermitFiles[2])))
+		noSignal := func(int, unix.Signal, *unix.Siginfo, int) error {
+			t.Fatal("an unverifiable bound PostgreSQL launch was signaled as an inert helper")
+			return nil
+		}
+		got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitCommit, nil, nil, survey, noSignal, bound, true)
+		if !got.restrictedGone || got.allGone != nil || got.state != updateExitNeedsFinalEvidence {
+			t.Fatal("an unverifiable bound PostgreSQL launch bypassed the final evidence requirement")
+		}
+	})
+	t.Run("final_census_covers_postgres_children", func(t *testing.T) {
+		s, intent, survey, fake := newUpdateExitFixture(t)
+		pg := startUpdateExitChild(t, "ordinary")
+		intent.Role = "postmaster"
+		permitUpdateExitChild(t, s, intent, pg)
+		parent := censusFakeOwn(survey.root, "/usr/bin/postgres", "postgres")
+		parent.start = pg.birth
+		fake.processesByID[pg.pid] = parent
+		child := censusFakeOwn(survey.root, parent.exe, "postgres")
+		child.parent = pg.pid
+		fake.processesByID[pg.pid+1] = child
+		got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitAbort, nil, nil, survey, unix.PidfdSendSignal, bound, true)
+		if !got.restrictedGone || got.allGone != nil {
+			t.Fatal("full departure omitted a remaining PostgreSQL child")
 		}
 	})
 }
@@ -408,7 +588,7 @@ func TestUpdateExitWaitReobserves(t *testing.T) {
 		delivered = append(delivered, time.Now())
 		return nil // Delivery alone never makes the process exit.
 	}
-	got := s.stopUpdateExitProcess(t.Context(), updateExitAbort, false, observe, send, bound)
+	got := s.stopUpdateExitProcess(t.Context(), updateExitAbort, false, observe, send, bound, nil)
 	if observations != 3 || signals != 2 || got != updateExitStillThere {
 		t.Fatalf("after both waits: observations=%d, signals=%d, state=%d", observations, signals, got)
 	}
@@ -448,7 +628,7 @@ func TestUpdateExitUnboundAndInventory(t *testing.T) {
 				t.Fatal("departure check tried to signal without a usable binding or census")
 				return nil
 			}
-			got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitAbort, survey, noSignal, time.Second)
+			got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitAbort, nil, nil, survey, noSignal, time.Second, true)
 			switch row {
 			case "live_parent":
 				if got.allGone != nil || got.attempt != intent.Attempt || got.state != updateExitStillThere {
@@ -466,6 +646,10 @@ func TestUpdateExitUnboundAndInventory(t *testing.T) {
 				if got.allGone == nil || !slices.Equal(got.allGone.attempts, []string{intent.Attempt}) {
 					t.Fatal("empty attempt prefix was not covered by an empty census")
 				}
+			case "blind_proc":
+				if got.allGone != nil || got.attempt != intent.Attempt || got.state != updateExitUnknown {
+					t.Fatal("a same-boot attempt from another PID namespace was treated as gone")
+				}
 			default:
 				if got.allGone != nil || got.attempt != "" || got.state != updateExitUnknown {
 					t.Fatal("unverified inventory produced a proof or exposed an untrusted name")
@@ -475,10 +659,66 @@ func TestUpdateExitUnboundAndInventory(t *testing.T) {
 	}
 }
 
+func TestUpdateExitExpectedPermits(t *testing.T) {
+	for _, row := range []string{"permits_folder", "attempt_folder", "attempt_empty", "permission", "malformed_permission", "role", "empty"} {
+		t.Run(row, func(t *testing.T) {
+			s, intent, survey, _ := newUpdateExitFixture(t)
+			permits := filepath.Join(survey.root, "permits")
+			var expected []updateExitExpectation
+			if row == "empty" {
+				updateHoldCheck(t, os.Mkdir(permits, 0o700))
+			} else {
+				guard := startUpdateExitChild(t, "ordinary")
+				intent.Role = "server"
+				permitUpdateExitChild(t, s, intent, guard)
+				p := startUpdateExitChild(t, "ordinary")
+				intent.Attempt = "attempt_bbbbbbbbbbbbbbbb"
+				intent.Role = "postmaster"
+				dir := permitUpdateExitChild(t, s, intent, p)
+				expected = []updateExitExpectation{{intent.Attempt, intent.Role, updatePermitPermitted}}
+				switch row {
+				case "permits_folder":
+					updateHoldCheck(t, os.RemoveAll(permits))
+				case "attempt_folder":
+					updateHoldCheck(t, os.RemoveAll(dir))
+				case "attempt_empty":
+					for _, name := range updatePermitFiles {
+						updateHoldCheck(t, os.Remove(filepath.Join(dir, name)))
+					}
+				case "permission":
+					updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePermitFiles[2])))
+				case "malformed_permission":
+					updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePermitFiles[2]), []byte("{}"), 0o600))
+				case "role":
+					expected[0].role = "recovery"
+				}
+			}
+			noSignal := func(int, unix.Signal, *unix.Siginfo, int) error {
+				t.Fatal("departure signaled despite missing required launch evidence")
+				return nil
+			}
+			got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitAbort, expected, nil, survey, noSignal, time.Second, true)
+			if row == "empty" {
+				if got.allGone == nil || len(got.allGone.attempts) != 0 {
+					t.Fatal("empty inventory and expectations did not prove prelaunch absence")
+				}
+			} else {
+				wantState := updateExitMissingPermit
+				if row == "malformed_permission" {
+					wantState = updateExitUnknown
+				}
+				if got.allGone != nil || got.restrictedGone || got.state != wantState || got.attempt != intent.Attempt {
+					t.Fatal("missing or damaged required launch evidence did not refuse before departure")
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateExitRejectsUnheldStore(t *testing.T) {
 	s, intent, _, _ := newUpdateExitFixture(t)
 	updateHoldCheck(t, s.hold.Close())
-	if got := s.proveUpdateExit(t.Context(), intent.Scope, updateExitAbort); got.allGone != nil || got.state != updateExitUnknown {
+	if got := s.proveUpdateExit(t.Context(), intent.Scope, updateExitAbort, nil, nil); got.allGone != nil || got.state != updateExitUnknown {
 		t.Fatal("production departure entry admitted an operation without its hold")
 	}
 }

@@ -126,6 +126,9 @@ func (o updateColdObservation) proveUpdateBarrier(ctx context.Context, survey *p
 	if err != nil {
 		return unknown, err
 	}
+	if _, reason := survey.updateNamespace(); reason != "" {
+		return unknown, nil
+	}
 	boot, err := readBoot()
 	if err != nil || !validUpdateBarrierBoot(boot) || o.host == updateHostLeaseUnproven || o.pg.directory == 0 {
 		return unknown, nil
