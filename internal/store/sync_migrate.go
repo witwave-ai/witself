@@ -145,6 +145,10 @@ func (s *Store) InstallSyncGuards(ctx context.Context) (retErr error) {
 			retErr = errors.New("release sync migration lock failed")
 		}
 	}()
+	return s.migrateSyncLocked(ctx, db, false)
+}
+
+func (s *Store) migrateSyncLocked(ctx context.Context, db *sql.DB, silent bool) error {
 	current, err := s.AppliedSyncSchemaVersion(ctx)
 	if err != nil {
 		if canceled := migrationContextError(ctx, "preflight"); canceled != nil {
@@ -171,8 +175,11 @@ func (s *Store) InstallSyncGuards(ctx context.Context) (retErr error) {
 		return ErrSyncSchemaStateInvalid
 	}
 	// No process-global Goose filesystem, table, dialect, or Go registry state.
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, fsys,
-		goose.WithTableName(syncSchemaVersionTable), goose.WithDisableGlobalRegistry(true))
+	opts := []goose.ProviderOption{goose.WithTableName(syncSchemaVersionTable), goose.WithDisableGlobalRegistry(true)}
+	if silent {
+		opts = append(opts, goose.WithLogger(goose.NopLogger()))
+	}
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, fsys, opts...)
 	if err != nil {
 		return errors.New("configure sync migration provider failed")
 	}

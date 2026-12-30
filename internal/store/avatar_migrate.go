@@ -33,6 +33,24 @@ type avatarLockedLayerDigestBackfillStats struct {
 	maxBatchSize int
 }
 
+func (s *Store) runMigrationRepairs(ctx context.Context, version int64) (int64, error) {
+	var rows int64
+	for _, repair := range migrationRepairs {
+		if version < int64(repair.core) {
+			continue
+		}
+		stats, err := repair.run(s, ctx)
+		if err != nil {
+			if canceled := migrationContextError(ctx, "verify"); canceled != nil {
+				return 0, canceled
+			}
+			return 0, fmt.Errorf("%s: %w", repair.name, err)
+		}
+		rows += int64(stats.rows)
+	}
+	return rows, nil
+}
+
 // finalizeAvatarLockedLayerDigestMigration performs the domain-aware half of
 // schema 51. Goose leaves the digest nullable so schema-50 writers can keep
 // inserting during a rolling deployment. Each startup repairs at most one

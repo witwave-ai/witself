@@ -40,36 +40,58 @@ type ProgramConnection struct {
 }
 
 type programOrder struct {
-	Version    int               `json:"version"`
-	Binding    Binding           `json:"binding"`
-	Deadline   time.Time         `json:"deadline"`
-	Hold       time.Time         `json:"hold_deadline"`
-	Connection ProgramConnection `json:"connection"`
+	Version          int                    `json:"version"`
+	Binding          Binding                `json:"binding"`
+	Deadline         time.Time              `json:"deadline"`
+	Hold             time.Time              `json:"hold_deadline"`
+	Connection       ProgramConnection      `json:"connection"`
+	Migration        *update.MigrationRange `json:"migration,omitempty"`
+	migrationRequest **MigrationRequest
 }
 
 // ProgramOrderReader selects the restricted entry by its sole argument.
 // A nil supplier selects ordinary startup without looking at the environment.
 func ProgramOrderReader(args []string) func() *Request {
+	read := programOrderReader(args, false)
+	if read == nil {
+		return nil
+	}
+	return func() *Request { request, _ := read(); return request }
+}
+
+// ServerProgramOrderReader admits the server's migration role as well as proofs.
+func ServerProgramOrderReader(args []string) func() (*Request, *MigrationRequest) {
+	return programOrderReader(args, true)
+}
+
+func programOrderReader(args []string, server bool) func() (*Request, *MigrationRequest) {
 	if len(args) != 1 || args[0] != orderArg {
 		return nil
 	}
-	return func() *Request {
+	return func() (*Request, *MigrationRequest) {
 		raw := os.Getenv(orderEnv)
 		if os.Unsetenv(orderEnv) != nil {
-			return nil
+			return nil, nil
 		}
 		order, ok := decodeProgramOrder(raw)
-		if !ok {
-			return nil
+		if !ok || (!server && order.Migration != nil) {
+			return nil, nil
 		}
-		return readProgramOrder(order)
+		var migration *MigrationRequest
+		order.migrationRequest = &migration
+		request := readProgramOrder(order)
+		return request, migration
 	}
 }
 
 // BuildProgramOrder returns arguments after argv[0] and the full environment
 // for a restricted program. The caller supplies the rest of the environment.
 func BuildProgramOrder(grant Grant, hold time.Time, connection ProgramConnection, inherited []string) (args, environment []string, err error) {
-	order := programOrder{orderVersion, grant.Binding, grant.Expires.UTC(), hold.UTC(), connection}
+	return buildProgramOrder(programOrder{Version: orderVersion, Binding: grant.Binding, Deadline: grant.Expires.UTC(),
+		Hold: hold.UTC(), Connection: connection}, inherited)
+}
+
+func buildProgramOrder(order programOrder, inherited []string) (args, environment []string, err error) {
 	if !order.valid() {
 		return nil, nil, errProgramOrder
 	}
@@ -102,7 +124,7 @@ func decodeProgramOrder(raw string) (programOrder, bool) {
 func (order programOrder) valid() bool {
 	b, c := order.Binding, order.Connection
 	if order.Version != orderVersion || !validUpdateProbeBinding(b) ||
-		(b.Process.Role != ServerRole && b.Process.Role != WorkerRole) ||
+		!order.validRole() ||
 		order.Deadline.Location() != time.UTC || order.Hold.Location() != time.UTC ||
 		order.Deadline.UnixMicro() <= 0 || !order.Hold.After(order.Deadline) ||
 		!orderText(c.Directory, 4095) || !path.IsAbs(c.Directory) || path.Clean(c.Directory) != c.Directory || c.Directory == "/" ||
@@ -122,6 +144,13 @@ func (order programOrder) valid() bool {
 		}
 	}
 	return orderText(b.Candidate.Database, 63) && orderText(b.Candidate.Role, 63)
+}
+
+func (order programOrder) validRole() bool {
+	if order.Migration != nil {
+		return order.Binding.Process.Role == MigratorRole && order.Binding.Candidate.Role == migrationLogin && order.Migration.Valid()
+	}
+	return order.Binding.Process.Role == ServerRole || order.Binding.Process.Role == WorkerRole
 }
 
 func orderText(value string, limit int) bool {

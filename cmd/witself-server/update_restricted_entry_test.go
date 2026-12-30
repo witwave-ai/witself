@@ -156,6 +156,30 @@ func TestUpdateRestrictedServerOrderRefusal(t *testing.T) {
 	}
 }
 
+func TestUpdateRestrictedServerMigrationSelection(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		order any
+	}{
+		{"wrong_supplier_type", struct{}{}},
+		{"incomplete_migration", func() (*probe.Request, *probe.MigrationRequest) {
+			return &probe.Request{}, &probe.MigrationRequest{}
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			status := captureEntryStreams(t, func() int {
+				return runServerEntry(row.order, func() int {
+					t.Fatal("restricted migration reached ordinary startup")
+					return 27
+				})
+			})
+			if status != 1 {
+				t.Fatal("restricted migration failure returned a different status")
+			}
+		})
+	}
+}
+
 type entryProbeCounts struct {
 	takes, acquisitions, checks, sends, deliveries int
 }

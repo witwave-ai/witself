@@ -3,10 +3,13 @@
 package probe
 
 import (
+	"context"
 	"os"
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 func readProgramOrder(order programOrder) *Request {
@@ -31,17 +34,54 @@ func readProgramOrder(order programOrder) *Request {
 		return nil
 	}
 	b := order.Binding
+	dial := DialInput{Directory: dir, Socket: c.Socket, Candidate: b.Candidate.Identity,
+		Database: b.Candidate.Database, User: b.Candidate.Role, Password: c.Password, Marker: b.Candidate.Marker,
+		PostmasterPID: c.PostmasterPID, PostmasterCreation: c.PostmasterCreation, PostmasterStart: c.PostmasterStart}
+	closeOrder := func() { _ = link.Close(); _ = dir.Close() }
+	if order.Migration != nil {
+		if order.migrationRequest == nil {
+			closeOrder()
+			return nil
+		}
+		*order.migrationRequest = &MigrationRequest{run: func(execute migrationExecutor) int {
+			defer closeOrder()
+			return runMigration(order, link, dial, execute)
+		}}
+		return nil
+	}
 	return &Request{
 		Deadline: order.Deadline, HoldDeadline: order.Hold, Binding: b, Process: b.Process,
 		Channel: link.Channel(),
-		Acquire: Dial(DialInput{Directory: dir, Socket: c.Socket, Candidate: b.Candidate.Identity,
-			Database: b.Candidate.Database, User: b.Candidate.Role, Password: c.Password, Marker: b.Candidate.Marker,
-			PostmasterPID: c.PostmasterPID, PostmasterCreation: c.PostmasterCreation, PostmasterStart: c.PostmasterStart}),
-		close: func() {
-			_ = link.Close()
-			_ = dir.Close()
-		},
+		Acquire: Dial(dial), close: closeOrder,
 	}
+}
+
+func runMigration(order programOrder, link *ProgramLink, dial DialInput, execute migrationExecutor) int {
+	ctx, cancel := context.WithDeadline(context.Background(), order.Deadline)
+	defer cancel()
+	migration := order.migrationOrder()
+	grant, err := link.takeBoundGrant(ctx, &migration.Binding)
+	if err != nil || execute == nil || !grant.Expires.Equal(order.Deadline) || !link.checkCurrent(ctx, order.Binding) {
+		return 1
+	}
+	config, err := migrationConfig(ctx, dial, migration.Approval == update.MigrationNone)
+	if err != nil {
+		return 1
+	}
+	sent := false
+	err = execute(ctx, config, migration, func(answer update.MigrationAnswer) error {
+		if !link.checkCurrent(ctx, order.Binding) {
+			sent = false
+			return errProgramOrder
+		}
+		err := link.sendMigrationAnswer(ctx, migration, answer)
+		sent = err == nil
+		return err
+	})
+	if err != nil || !sent {
+		return 1
+	}
+	return 0
 }
 
 func openProgramDirectory(c ProgramConnection) *os.File {

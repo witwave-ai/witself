@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const maxLinkPacket = 32 << 10
@@ -33,6 +35,7 @@ const (
 type linkGrant struct {
 	Binding [32]byte
 	Expires time.Time
+	Order   *[32]byte `json:",omitempty"`
 }
 
 type linkAnswer struct {
@@ -62,11 +65,12 @@ type linkPacket[T any] struct {
 var linkTurns = [...]string{"grant", "answer", "request", "sample"}
 
 type proofLink struct {
-	conn    *net.UnixConn
-	file    *os.File
-	mu      sync.Mutex
-	turn    int
-	binding Binding
+	conn      *net.UnixConn
+	file      *os.File
+	mu        sync.Mutex
+	turn      int
+	binding   Binding
+	migration [32]byte
 }
 
 // UpdateLink is the coordinator's end of a single proof attempt.
@@ -176,8 +180,9 @@ func linkExchange[T any](ctx context.Context, l *proofLink, turn int, send bool,
 			return errLinkPeer
 		}
 		request, isRequest := any(*data).(HoldRequest)
+		_, isMigration := any(*data).(update.MigrationAnswer)
 		switch {
-		case isRequest && request.Kind == RequestRelease && request.Round == "":
+		case isMigration || (isRequest && request.Kind == RequestRelease && request.Round == ""):
 			l.turn = len(linkTurns)
 		case isRequest && (request.Kind != RequestSample || !validProofFingerprint(request.Round)):
 			return errLinkPacket
@@ -253,9 +258,27 @@ func bindingDigest(b Binding) [32]byte { return sha256.Sum256(fmt.Appendf(nil, "
 // SendGrant checks the pair creator and then the launched child's ownership
 // of the endpoint through the launcher's verifier.
 func (l *UpdateLink) SendGrant(ctx context.Context, grant Grant, verify func(dev, ino uint64) bool) error {
-	wire := linkGrant{bindingDigest(grant.Binding), grant.Expires}
+	if grant.Binding.Process.Role == MigratorRole {
+		return l.fail(errLinkPeer)
+	}
+	return l.sendGrant(ctx, grant, nil, verify)
+}
+
+// SendMigrationGrant commits the authorized attempt to its migration order.
+func (l *UpdateLink) SendMigrationGrant(ctx context.Context, grant Grant, order update.MigrationOrder, verify func(dev, ino uint64) bool) error {
+	if grant.Binding.Process.Role != MigratorRole || order.Binding == ([32]byte{}) || !order.Valid() {
+		return l.fail(errLinkPeer)
+	}
+	return l.sendGrant(ctx, grant, &order.Binding, verify)
+}
+
+func (l *UpdateLink) sendGrant(ctx context.Context, grant Grant, order *[32]byte, verify func(dev, ino uint64) bool) error {
+	wire := linkGrant{bindingDigest(grant.Binding), grant.Expires, order}
 	return linkExchange(ctx, l.proofLink, 0, true, &wire, func() bool {
 		l.binding = grant.Binding
+		if order != nil {
+			l.migration = *order
+		}
 		raw, err := l.conn.SyscallConn()
 		if err != nil || verify == nil {
 			return false
@@ -274,9 +297,37 @@ func (l *ProgramLink) Channel() Channel {
 }
 
 func (l *ProgramLink) takeGrant(ctx context.Context) (Grant, error) {
+	return l.takeBoundGrant(ctx, nil)
+}
+
+func (l *ProgramLink) takeBoundGrant(ctx context.Context, order *[32]byte) (Grant, error) {
 	var wire linkGrant
-	err := linkExchange(ctx, l.proofLink, 0, false, &wire, func() bool { return wire.Binding == bindingDigest(l.binding) })
+	err := linkExchange(ctx, l.proofLink, 0, false, &wire, func() bool {
+		return wire.Binding == bindingDigest(l.binding) && ((order == nil && wire.Order == nil) ||
+			(order != nil && wire.Order != nil && *order == *wire.Order))
+	})
 	return Grant{l.binding, wire.Expires}, err
+}
+
+func (l *ProgramLink) sendMigrationAnswer(ctx context.Context, order update.MigrationOrder, answer update.MigrationAnswer) error {
+	return linkExchange(ctx, l.proofLink, 1, true, &answer, func() bool {
+		return l.binding.Process.Role == MigratorRole && answer.Binding == order.Binding &&
+			answer.MigrationRange == order.MigrationRange && answer.Account == update.MigrationAccountFingerprint(order.Account) &&
+			answer.PostmasterStart == order.PostmasterStart
+	})
+}
+
+// ReceiveMigrationAnswer reads the one response authorized by the grant.
+func (l *UpdateLink) ReceiveMigrationAnswer(ctx context.Context) (update.MigrationAnswer, error) {
+	var answer update.MigrationAnswer
+	err := linkExchange(ctx, l.proofLink, 1, false, &answer, func() bool {
+		return l.binding.Process.Role == MigratorRole && answer.Binding == l.migration &&
+			answer.Valid() && update.ValidDigest(answer.Account)
+	})
+	if err != nil {
+		return update.MigrationAnswer{}, err
+	}
+	return answer, nil
 }
 
 func (l *ProgramLink) checkCurrent(ctx context.Context, binding Binding) bool {

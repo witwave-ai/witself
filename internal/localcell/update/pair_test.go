@@ -492,6 +492,7 @@ func TestPairImports(t *testing.T) {
 		"projection.go":   nil,
 		"result.go":       nil,
 		"sql_evidence.go": {"bytes", "encoding/json", "errors", "path", "strconv", "strings", "unicode/utf8"},
+		"migration.go":    {"encoding/json", "slices"},
 	}
 	files, err := os.ReadDir(".")
 	if err != nil {
@@ -534,6 +535,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const sweep = "internal/localcell/trust/update_sweep_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const landing = "internal/localcell/update/land.go"
+	const migration = "internal/localcell/update/migration.go"
 	const landRunner = "internal/localcell/update_land_linux.go"
 	const landStore = "internal/localcell/update_store.go"
 	entries := map[string][]string{
@@ -543,6 +545,8 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"OperationForDiscard": {discard},
 		"matchesDiscard":      {discard},
 		"FinalUpdateResult":   {result},
+		"MeasureMigration":    {migration},
+		"MigrationProgress":   {migration},
 		"ClassifyStageClaim":  {claim, claimStore, sweep},
 		"StageClaim":          {claim, claimStore, progress, sweep},
 		"StageTicket":         {claim, claimStore, progress, sweep},

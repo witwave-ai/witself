@@ -358,6 +358,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const publicationEvidence = "internal/localcell/trust/update_publication.go"
 	const trustBudget = "internal/localcell/trust/update_budget.go"
 	const pairBudget = "internal/localcell/update/budget.go"
+	const migrationEvidence = "internal/localcell/update/migration.go"
 	const reserve = "internal/localcell/update_reserve_linux.go"
 	const identifier = "internal/localcell/update/identifier.go"
 	const discard = "internal/localcell/update/discard.go"
@@ -476,6 +477,21 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != trustBudget
 					case "CheckBudget":
 						referenced = path != pairBudget || !isFunction || function.Recv != nil || id != function.Name
+					case "MeasureMigration":
+						referenced = path != migrationEvidence || !isFunction || function.Recv != nil || id != function.Name
+					case "BuildMigrationOrder":
+						referenced = path != updateProbeMigrate || !isFunction || id != function.Name
+					case "SendMigrationGrant", "ReceiveMigrationAnswer":
+						referenced = path != updateProbeLink || !isFunction || id != function.Name
+					case "ServerProgramOrderReader":
+						referenced = (path != updateProbeOrder || !isFunction || id != function.Name) &&
+							(path != updateProbeServerEntry || owner != "readServerProgramOrder")
+					case "RunCandidateMigration":
+						referenced = (path != "internal/store/migration_range.go" || !isFunction || id != function.Name) &&
+							(path != updateRestrictedMigrate || owner != "runRestrictedMigration")
+					case "runRestrictedMigration":
+						referenced = (path != updateRestrictedMigrate || !isFunction || id != function.Name) &&
+							(path != updateProbeServerEntry || owner != "runServerEntry")
 					case "ReserveAllocation":
 						inBudget := path == pairBudget && (owner == "CheckBudget" || isFunction && function.Recv == nil && id == function.Name)
 						inReserve := path == reserve && (owner == "(updateReserveRecord).valid" || owner == "(updateStore).createUpdateReserve")
@@ -503,6 +519,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						case "ValidProcessNumber":
 							referenced = !evidence && (path != updateLiveProbeFile || owner != "(*liveJudgement).AcceptAnswer") &&
 								(path != updateProbeOrder || owner != "(programOrder).valid") &&
+								(path != migrationEvidence || owner != "MeasureMigration") &&
 								(path != updateProbePath+"/probe.go" || owner != "runUpdateProbe")
 						}
 					case "RevalidatePair":
@@ -745,19 +762,21 @@ func TestUpdateSweepInitializationRows(t *testing.T) {
 }
 
 const (
-	updateProbePath        = "internal/localcell/update/probe"
-	updateProbeImport      = "github.com/witwave-ai/witself/" + updateProbePath
-	updateLiveProbeFile    = updateProbePath + "/live.go"
-	updateProbeSupplier    = updateProbePath + "/dial_linux.go"
-	updateProbeLink        = updateProbePath + "/link_linux.go"
-	updateProbeSwitch      = updateProbePath + "/switch.go"
-	updateProbeSwitchLinux = updateProbePath + "/switch_linux.go"
-	updateProbeOrder       = updateProbePath + "/order.go"
-	updateProbeOrderLinux  = updateProbePath + "/order_linux.go"
-	updateProbeOrderOther  = updateProbePath + "/order_other.go"
-	updateProbeServerEntry = "cmd/witself-server/update_restricted_entry.go"
-	updateProbeServerRole  = "cmd/witself-server/update_restricted_probe.go"
-	updateProbeWorkerEntry = "cmd/witself-worker/update_restricted_entry.go"
+	updateProbePath         = "internal/localcell/update/probe"
+	updateProbeImport       = "github.com/witwave-ai/witself/" + updateProbePath
+	updateLiveProbeFile     = updateProbePath + "/live.go"
+	updateProbeSupplier     = updateProbePath + "/dial_linux.go"
+	updateProbeLink         = updateProbePath + "/link_linux.go"
+	updateProbeSwitch       = updateProbePath + "/switch.go"
+	updateProbeSwitchLinux  = updateProbePath + "/switch_linux.go"
+	updateProbeOrder        = updateProbePath + "/order.go"
+	updateProbeOrderLinux   = updateProbePath + "/order_linux.go"
+	updateProbeOrderOther   = updateProbePath + "/order_other.go"
+	updateProbeServerEntry  = "cmd/witself-server/update_restricted_entry.go"
+	updateProbeServerRole   = "cmd/witself-server/update_restricted_probe.go"
+	updateProbeWorkerEntry  = "cmd/witself-worker/update_restricted_entry.go"
+	updateProbeMigrate      = updateProbePath + "/migrate.go"
+	updateRestrictedMigrate = "cmd/witself-server/update_restricted_migrate.go"
 )
 
 func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
@@ -904,7 +923,8 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 		if path != updateProbeSupplier {
 			ast.Inspect(declaration, func(node ast.Node) bool {
 				if id, ok := node.(*ast.Ident); ok && slices.Contains(updateProbeSupplierNames[:], id.Name) {
-					if path == updateProbeOrderLinux && owner == "readProgramOrder" && (id.Name == "Dial" || id.Name == "DialInput") {
+					if path == updateProbeOrderLinux && (owner == "readProgramOrder" && (id.Name == "Dial" || id.Name == "DialInput") ||
+						owner == "runMigration" && (id.Name == "DialInput" || id.Name == "migrationConfig")) {
 						return true
 					}
 					report("%s: private probe supplier %s outside its defining file", fset.PositionFor(id.Pos(), false), id.Name)
@@ -918,6 +938,7 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 				if id, ok := node.(*ast.Ident); ok {
 					switch id.Name {
 					case "NewLink", "OpenProgramLink", "UpdateLink", "ProgramLink", "SendGrant", "SendRequest", "ReceiveAnswer", "ReceiveSample", "switchReady",
+						"SendMigrationGrant", "ReceiveMigrationAnswer", "takeBoundGrant", "sendMigrationAnswer", "sendGrant",
 						"proofLink", "linkError", "linkGrant", "linkAnswer", "linkSample", "linkPacket", "linkTurns", "maxLinkPacket",
 						"linkExchange", "readLinkPacket", "linkNetwork", "bindingDigest",
 						"errLinkClosed", "errLinkPacket", "errLinkOrder", "errLinkLimit", "errLinkPeer":
@@ -925,6 +946,10 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 							return true
 						}
 						if path == updateProbeSwitchLinux && updateSwitchUsesLink(owner, id.Name) {
+							return true
+						}
+						if path == updateProbeOrderLinux && owner == "runMigration" &&
+							(id.Name == "ProgramLink" || id.Name == "takeBoundGrant" || id.Name == "sendMigrationAnswer") {
 							return true
 						}
 						report("%s: private proof link member %s is reachable from %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
@@ -956,16 +981,24 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 		switch owner {
 		case wrapper:
 			allowedWrapper = function.Name
-			allowedRunEntry = updateProbeEntryForwarding(updateProbeReturnedExpression(function), "probe.RunEntry", role,
-				"store.SchemaVersion", "store.SyncSchemaVersion", "restricted", "ordinary")
+			if path == updateProbeServerEntry {
+				allowedRunEntry = updateProbeServerForwarding(function)
+			} else {
+				allowedRunEntry = updateProbeEntryForwarding(updateProbeReturnedExpression(function), "probe.RunEntry", role,
+					"store.SchemaVersion", "store.SyncSchemaVersion", "restricted", "ordinary")
+			}
 			if allowedRunEntry == nil {
 				report("%s: restricted entry %s must forward directly to probe.RunEntry", fset.PositionFor(function.Pos(), false), wrapper)
 			}
 		case reader:
 			allowedReader = function.Name
-			allowedOrderReader = updateProbeEntryForwarding(updateProbeReturnedExpression(function), "probe.ProgramOrderReader", "args")
+			orderReader := "probe.ProgramOrderReader"
+			if path == updateProbeServerEntry {
+				orderReader = "probe.ServerProgramOrderReader"
+			}
+			allowedOrderReader = updateProbeEntryForwarding(updateProbeReturnedExpression(function), orderReader, "args")
 			if allowedOrderReader == nil {
-				report("%s: restricted reader %s must forward directly to probe.ProgramOrderReader", fset.PositionFor(function.Pos(), false), reader)
+				report("%s: restricted reader %s must forward directly to %s", fset.PositionFor(function.Pos(), false), reader, orderReader)
 			}
 		}
 	}
@@ -990,6 +1023,7 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 				member := expression.Sel.Name
 				allowed := entry && (owner == wrapper && (member == "Request" || expression == allowedRunEntry ||
 					path == updateProbeWorkerEntry && member == "WorkerRole") || owner == reader && (member == "Request" || expression == allowedOrderReader)) ||
+					path == updateProbeServerEntry && member == "MigrationRequest" && (owner == wrapper || owner == reader) ||
 					path == updateProbeServerRole && owner == "updateProbeServerRole"
 				if !allowed && (entry || path == updateProbeServerRole) {
 					report("%s: private proof member %s outside its role's restricted entry", fset.PositionFor(expression.Pos(), false), member)
@@ -1031,6 +1065,30 @@ func updateSwitchUsesLink(owner, member string) bool {
 		return owner == "(*switchGate).sample"
 	}
 	return false
+}
+
+func updateProbeServerForwarding(function *ast.FuncDecl) *ast.SelectorExpr {
+	const body = `{
+	restricted, proof := order.(func() *probe.Request)
+	if read, server := order.(func() (*probe.Request, *probe.MigrationRequest)); server {
+		if read == nil {
+			return ordinary()
+		}
+		request, migration := read()
+		if migration != nil {
+			return migration.Run(runRestrictedMigration)
+		}
+		restricted = func() *probe.Request { return request }
+	} else if order != nil && !proof {
+		return 1
+	}
+	return probe.RunEntry(updateProbeServerRole, store.SchemaVersion, store.SyncSchemaVersion, restricted, ordinary)
+}`
+	if strings.Join(strings.Fields(admissionNodeText(function.Body)), " ") != strings.Join(strings.Fields(body), " ") {
+		return nil
+	}
+	ret := function.Body.List[2].(*ast.ReturnStmt)
+	return ret.Results[0].(*ast.CallExpr).Fun.(*ast.SelectorExpr)
 }
 
 func updateProbeMainOrder(call *ast.CallExpr, wrapper, reader string) (*ast.Ident, *ast.Ident) {
@@ -1089,10 +1147,10 @@ func checkPrivateProbeInitializer(report func(string, ...any), fset *token.FileS
 func checkUpdateProbeOrderReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
 	orderFile := slices.Contains(updateProbeOrderFiles[:], path)
 	function, isFunction := declaration.(*ast.FuncDecl)
-	if orderFile && isFunction && owner == "init" {
+	if (orderFile || path == updateProbeMigrate) && isFunction && owner == "init" {
 		report("%s: private program order declares init", fset.PositionFor(declaration.Pos(), false))
 	}
-	if orderFile {
+	if orderFile || path == updateProbeMigrate {
 		checkPrivateProbeInitializer(report, fset, declaration, "program order")
 	}
 	ast.Inspect(declaration, func(node ast.Node) bool {
@@ -1100,14 +1158,17 @@ func checkUpdateProbeOrderReferences(report func(string, ...any), fset *token.Fi
 			definition := isFunction && id == function.Name
 			var forbidden bool
 			switch id.Name {
-			case "BuildProgramOrder", "ProgramOrderReader":
+			case "BuildProgramOrder", "ProgramOrderReader", "ServerProgramOrderReader":
 				forbidden = path != updateProbeOrder || !definition
+			case "BuildMigrationOrder":
+				forbidden = path != updateProbeMigrate || !definition
 			case "readProgramOrder":
-				calledBySelector := path == updateProbeOrder && owner == "ProgramOrderReader"
+				calledBySelector := path == updateProbeOrder && owner == "programOrderReader"
 				platformDefinition := (path == updateProbeOrderLinux || path == updateProbeOrderOther) && definition
 				forbidden = !calledBySelector && !platformDefinition
 			default:
-				forbidden = !orderFile && slices.Contains(updateProbeOrderNames[:], id.Name)
+				migrationOrderFile := path == updateProbeMigrate && (owner == "BuildMigrationOrder" || owner == "(programOrder).migrationOrder")
+				forbidden = !orderFile && !migrationOrderFile && slices.Contains(updateProbeOrderNames[:], id.Name)
 			}
 			if forbidden {
 				report("%s: private program order member %s is reachable from %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
@@ -1153,6 +1214,13 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 		{"order_init", updateProbeOrderLinux, "func init() {}\n", "private program order declares init"},
 		{"order_initializer", updateProbeOrder, "var order = decodeOrder()\n", "private program order calls from a package initializer"},
 		{"order_reader_in_probe", updateProbePath + "/probe.go", "var entry = ProgramOrderReader\n", "private program order member ProgramOrderReader is reachable from entry"},
+		{"server_order_reader_in_probe", updateProbePath + "/probe.go", "var entry = ServerProgramOrderReader\n", "private program order member ServerProgramOrderReader is reachable from entry"},
+		{"migration_order_writer_in_probe", updateProbePath + "/probe.go", "var entry = BuildMigrationOrder\n", "private program order member BuildMigrationOrder is reachable from entry"},
+		{"migration_supplier_in_probe", updateProbePath + "/probe.go", "var entry = migrationConfig\n", "private probe supplier migrationConfig outside its defining file"},
+		{"migration_grant_in_probe", updateProbePath + "/probe.go", "var entry = SendMigrationGrant\n", "private proof link member SendMigrationGrant is reachable from entry"},
+		{"migration_answer_in_probe", updateProbePath + "/probe.go", "var entry = ReceiveMigrationAnswer\n", "private proof link member ReceiveMigrationAnswer is reachable from entry"},
+		{"migration_init", updateProbeMigrate, "func init() {}\n", "private program order declares init"},
+		{"migration_initializer", updateProbeMigrate, "var entry = startMigration()\n", "private program order calls from a package initializer"},
 		{"order_writer_in_probe", updateProbePath + "/probe.go", "var entry = BuildProgramOrder\n", "private program order member BuildProgramOrder is reachable from entry"},
 		{"order_connection_in_probe", updateProbePath + "/probe.go", "var connection ProgramConnection\n", "private program order member ProgramConnection is reachable from connection"},
 		{"order_native_reader_in_probe", updateProbePath + "/probe.go", "var entry = readProgramOrder\n", "private program order member readProgramOrder is reachable from entry"},

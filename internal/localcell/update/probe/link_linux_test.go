@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const proofLinkTestLimit = 32 * 1024
@@ -1004,6 +1006,109 @@ func TestProofLinkInvalidHoldRequest(t *testing.T) {
 			_, err = ch.NextRequest(p.ctx)
 			proofLinkErr(t, err, row.want)
 			proofLinkPeerClosed(t, raw)
+		})
+	}
+}
+
+func TestMigrationGrantAndAnswer(t *testing.T) {
+	ctx := proofLinkContext(t)
+	order := fixtureMigrationOrder()
+	order.Deadline, _ = ctx.Deadline()
+	order.Hold = order.Deadline.Add(time.Second)
+	grant, migration := Grant{order.Binding, order.Deadline.UTC()}, order.migrationOrder()
+	updater, updateRaw := proofLinkUpdater(t)
+	programFile, programRaw := proofLinkSocketFiles(t)
+	program := proofLinkProgram(t, programFile, grant.Binding)
+	proofLinkErr(t, updater.SendMigrationGrant(ctx, grant, migration, proofLinkIdentity(t, updateRaw)), nil)
+	grantPacket := proofLinkReadRaw(t, updateRaw)
+	proofLinkWrite(t, programRaw, grantPacket, nil)
+	gotGrant, err := program.takeBoundGrant(ctx, &migration.Binding)
+	if err != nil || gotGrant.Binding != grant.Binding || !gotGrant.Expires.Equal(grant.Expires) {
+		t.Fatal("migration grant did not commit the launch order")
+	}
+	answer := update.MigrationAnswer{MigrationRange: migration.MigrationRange, Account: update.MigrationAccountFingerprint(migration.Account),
+		BackendPID: 23, PostmasterStart: migration.PostmasterStart, Binding: migration.Binding}
+	proofLinkErr(t, program.sendMigrationAnswer(ctx, migration, answer), nil)
+	answerPacket := proofLinkReadRaw(t, programRaw)
+	for _, packet := range [][]byte{grantPacket, answerPacket} {
+		for _, private := range []string{migration.Account, migration.Marker, order.Connection.Directory, migrationLogin, string(order.Connection.Password)} {
+			if bytes.Contains(packet, []byte(private)) {
+				t.Fatal("migration exchange disclosed private order data")
+			}
+		}
+	}
+	proofLinkWrite(t, updateRaw, answerPacket, nil)
+	gotAnswer, err := updater.ReceiveMigrationAnswer(ctx)
+	if err != nil || gotAnswer != answer {
+		t.Fatal("coordinator did not receive the measured migration")
+	}
+	if program.turn != len(linkTurns) || updater.turn != len(linkTurns) {
+		t.Fatal("migration exchange did not end after its sole answer")
+	}
+	proofLinkErr(t, program.sendMigrationAnswer(ctx, migration, answer), errLinkOrder)
+	_, err = updater.ReceiveMigrationAnswer(ctx)
+	proofLinkErr(t, err, errLinkOrder)
+}
+
+func TestMigrationLinkRefusesUnapprovedAnswer(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*update.MigrationAnswer, update.MigrationOrder)
+	}{
+		{"binding", func(a *update.MigrationAnswer, _ update.MigrationOrder) { a.Binding[0] ^= 1 }},
+		{"range", func(a *update.MigrationAnswer, _ update.MigrationOrder) { a.From.Core++; a.To.Core++ }},
+		{"raw_account", func(a *update.MigrationAnswer, o update.MigrationOrder) { a.Account = o.Account }},
+		{"postmaster", func(a *update.MigrationAnswer, _ update.MigrationOrder) { a.PostmasterStart++ }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := proofLinkContext(t)
+			order := fixtureMigrationOrder()
+			order.Deadline, _ = ctx.Deadline()
+			order.Hold = order.Deadline.Add(time.Second)
+			grant, migration := Grant{order.Binding, order.Deadline.UTC()}, order.migrationOrder()
+			updater, file := proofLinkUpdater(t)
+			identity := proofLinkIdentity(t, file)
+			program := proofLinkProgram(t, file, order.Binding)
+			proofLinkErr(t, updater.SendMigrationGrant(ctx, grant, migration, identity), nil)
+			_, err := program.takeBoundGrant(ctx, &migration.Binding)
+			proofLinkErr(t, err, nil)
+			answer := update.MigrationAnswer{MigrationRange: migration.MigrationRange, Account: update.MigrationAccountFingerprint(migration.Account),
+				BackendPID: 23, PostmasterStart: migration.PostmasterStart, Binding: migration.Binding}
+			row.change(&answer, migration)
+			proofLinkErr(t, program.sendMigrationAnswer(ctx, migration, answer), errLinkPeer)
+		})
+	}
+}
+
+func TestMigrationGrantRefusesChangedOrder(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*programOrder, *Grant)
+	}{
+		{"versions", func(order *programOrder, _ *Grant) { order.Migration.From.Core++; order.Migration.To.Core++ }},
+		{"approval", func(order *programOrder, _ *Grant) {
+			order.Migration.Approval = strings.Repeat("f", 64)
+			order.Migration.To.Sync++
+		}},
+		{"account", func(order *programOrder, _ *Grant) { order.Binding.Candidate.DefaultAccount += "-foreign" }},
+		{"socket_directory", func(order *programOrder, _ *Grant) { order.Connection.Inode++ }},
+		{"postmaster_start", func(order *programOrder, _ *Grant) { order.Connection.PostmasterStart++ }},
+		{"crossed_grant", func(_ *programOrder, grant *Grant) { grant.Binding.Process.Instance += "-foreign" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := proofLinkContext(t)
+			order := fixtureMigrationOrder()
+			order.Deadline, _ = ctx.Deadline()
+			order.Hold = order.Deadline.Add(time.Second)
+			grant, migration := Grant{order.Binding, order.Deadline.UTC()}, order.migrationOrder()
+			updater, file := proofLinkUpdater(t)
+			identity := proofLinkIdentity(t, file)
+			row.change(&order, &grant)
+			program := proofLinkProgram(t, file, order.Binding)
+			proofLinkErr(t, updater.SendMigrationGrant(ctx, grant, migration, identity), nil)
+			changed := order.migrationOrder()
+			_, err := program.takeBoundGrant(ctx, &changed.Binding)
+			proofLinkErr(t, err, errLinkPeer)
 		})
 	}
 }

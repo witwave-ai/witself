@@ -109,6 +109,11 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["ValidAttemptIdentifier"] = true
 	helpers["ValidProcessNumber"] = true
 	helpers["ValidSet"] = true
+	// Only the target server and the private update packages know migration execution.
+	for _, name := range []string{"BuildMigrationOrder", "MeasureMigration", "ReceiveMigrationAnswer",
+		"RunCandidateMigration", "SendMigrationGrant", "ServerProgramOrderReader"} {
+		helpers[name] = true
+	}
 	helpers["BindingCommitment"] = true
 	helpers["FirstReference"] = true
 	helpers["ClassifyStageClaim"] = true
@@ -465,6 +470,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},
 		{"shipped_update_set_validator", `var result = update.ValidSet`, "", true},
 		{"shipped_update_binding_commitment", `var result = update.BindingCommitment`, "", true},
+		{"shipped_migration_measurement", `var result = update.MeasureMigration`, "", true},
 		{"shipped_cold_host_revalidation", `func shipped(s any) { _ = s.RevalidateHostSession(nil, "") }`, "", true},
 		{"foundation_init", "", `func init() {}`, true},
 		{"foundation_other_exported_writer", "", `type otherUpdateWriter struct{}; func (otherUpdateWriter) Write() {}`, true},

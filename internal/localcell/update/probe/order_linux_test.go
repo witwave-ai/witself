@@ -331,6 +331,7 @@ func TestReadProgramOrderLinux(t *testing.T) {
 		{"malformed_order", refuse},
 		{"postgres_variable", refuse},
 		{"empty_postgres_variable", refuse},
+		{"migration_worker", refuse},
 		{"missing_directory", refuseClose},
 		{"wrong_device", refuseClose},
 		{"wrong_inode", refuseClose},
@@ -368,7 +369,12 @@ func TestReadProgramOrderLinux(t *testing.T) {
 			var calls probeCalls
 			binding := fixtureRequest(ServerRole, &calls).Binding
 			deadline := time.Now().Add(5 * time.Second)
-			args, environment, err := BuildProgramOrder(Grant{binding, deadline}, deadline.Add(time.Second), connection, inherited)
+			grant := Grant{binding, deadline}
+			args, environment, err := BuildProgramOrder(grant, deadline.Add(time.Second), connection, inherited)
+			if row.name == "migration_worker" {
+				grant.Binding.Process.Role, grant.Binding.Candidate.Role = MigratorRole, migrationLogin
+				args, environment, _, err = BuildMigrationOrder(grant, deadline.Add(time.Second), connection, *fixtureMigrationOrder().Migration, inherited)
+			}
 			if err != nil {
 				t.Fatal("could not build the Linux reader fixture")
 			}

@@ -27,6 +27,7 @@ context golang.org/x/sys/unix os sync sync/atomic time
 var updateProbeSupplierNames = [...]string{
 	"Dial", "DialInput", "dialProbe", "probeDialError", "errProbeDial", "probeConnString", "probeSocket", "probeNode", "probePeer", "probePostmaster", "probeProcess",
 	"probeStartupConn", "probeStartupReader", "probeBufferedConn",
+	"migrationConfig", "probeBackend", "probeConfig",
 }
 
 var updateProbeOrderFiles = [...]string{
@@ -36,6 +37,7 @@ var updateProbeOrderFiles = [...]string{
 var updateProbeOrderNames = [...]string{
 	"ProgramConnection", "programOrder", "orderArg", "orderEnv", "orderVersion", "maxOrderSize",
 	"decodeProgramOrder", "orderText", "programOrderError", "errProgramOrder", "openProgramDirectory",
+	"buildProgramOrder", "programOrderReader", "migrationOrder", "migrationRequest", "runMigration",
 }
 
 // packageReferencesGuarded is the closed guarded set, by declaration. Openers

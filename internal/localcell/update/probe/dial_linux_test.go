@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"golang.org/x/sys/unix"
 )
@@ -150,6 +151,124 @@ func TestProbeDialForeignPeer(t *testing.T) {
 			finishDialTest(t, served, listener)
 		})
 	}
+}
+
+func TestMigrationDialScope(t *testing.T) {
+	for _, once := range []bool{true, false} {
+		t.Run(fmt.Sprintf("single_connection_%t", once), func(t *testing.T) {
+			input, listener := newDialTestListener(t, true)
+			input.User = migrationLogin
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			config, err := migrationConfig(ctx, input, once)
+			if err != nil || config.User != migrationLogin || config.RuntimeParams["role"] != migrationOwner {
+				t.Fatal("migration connector did not select the owner under the closed login")
+			}
+			if config.RuntimeParams["search_path"] != "public" {
+				t.Fatal("migration connector did not pin the local schema")
+			}
+			network, address := pgconn.NetworkAddress(config.Host, config.Port)
+			served := serveDialTest(t, listener, requireDialTestEOF)
+			conn, err := config.DialFunc(ctx, network, address)
+			if err != nil || conn.Close() != nil {
+				t.Fatal("migration connector did not reach the private long-path socket")
+			}
+			finishDialTest(t, served, listener)
+			if once {
+				conn, err := config.DialFunc(ctx, network, address)
+				if conn != nil || err != errProbeDial {
+					t.Fatal("no-migration connector permitted a second physical connection")
+				}
+				noDialTestConnection(t, listener)
+				return
+			}
+			if err := os.Rename(input.Directory.Name(), input.Directory.Name()+".held"); err != nil {
+				t.Fatal("could not relocate the held private folder")
+			}
+			served = serveDialTest(t, listener, requireDialTestEOF)
+			conn, err = config.DialFunc(ctx, network, address)
+			if err != nil || conn.Close() != nil {
+				t.Fatal("later migration connection lost the held folder")
+			}
+			finishDialTest(t, served, listener)
+		})
+	}
+}
+
+func TestMigrationDialRefusesForeignListenerBeforeStartup(t *testing.T) {
+	input, listener := newDialTestListener(t, false)
+	input.User = migrationLogin
+	input.PostmasterPID = startDialTestChild(t, "wait")
+	input.PostmasterCreation = dialTestCreation(t, input.PostmasterPID)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	config, err := migrationConfig(ctx, input, false)
+	if err != nil {
+		t.Fatal("could not prepare the checked migration connector")
+	}
+	served := serveDialTest(t, listener, requireDialTestEOF)
+	if conn, err := pgx.ConnectConfig(ctx, config); conn != nil || err == nil {
+		t.Fatal("migration connector admitted a foreign listener")
+	}
+	finishDialTest(t, served, listener)
+}
+
+func TestMigrationDialRefusesForeignBackend(t *testing.T) {
+	input, listener := newDialTestListener(t, false)
+	input.User = migrationLogin
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	config, err := migrationConfig(ctx, input, true)
+	if err != nil {
+		t.Fatal("could not prepare the checked migration connector")
+	}
+	served := serveDialTest(t, listener, func(conn *net.UnixConn) error {
+		wire, err := authenticateDialTest(conn, input)
+		if err != nil {
+			return err
+		}
+		if err := sendDialTestReady(wire, input.PostmasterPID, 'I', false); err != nil {
+			return err
+		}
+		return requireDialTestEOF(conn)
+	})
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if conn != nil || err == nil {
+		if conn != nil {
+			_ = conn.Close(ctx)
+		}
+		t.Fatal("migration connector admitted a backend outside the postmaster's children")
+	}
+	finishDialTest(t, served, listener)
+}
+
+func TestMigrationStartupBoundWithDetachedContext(t *testing.T) {
+	input, listener := newDialTestListener(t, false)
+	input.User = migrationLogin
+	attempt, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	config, err := migrationConfig(attempt, input, false)
+	if err != nil {
+		t.Fatal("could not prepare the checked migration connector")
+	}
+	served := serveDialTest(t, listener, func(conn *net.UnixConn) error {
+		wire := pgproto3.NewBackend(conn, conn)
+		if _, err := wire.ReceiveStartupMessage(); err != nil {
+			return errors.New("fixture did not receive startup before the bound")
+		}
+		return requireDialTestEOF(conn)
+	})
+	detached, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	conn, err := pgx.ConnectConfig(detached, config)
+	deadline, _ := attempt.Deadline()
+	if conn != nil || err == nil || time.Now().Before(deadline) || detached.Err() != nil {
+		if conn != nil {
+			_ = conn.Close(detached)
+		}
+		t.Fatal("authentication exceeded the private migration deadline")
+	}
+	finishDialTest(t, served, listener)
 }
 
 func TestProbeDialPeerOwner(t *testing.T) {

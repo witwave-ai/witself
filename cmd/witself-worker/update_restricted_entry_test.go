@@ -8,16 +8,69 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 )
 
 const workerOrderEnv = "WITSELF_LOCALCELL_UPDATE_ORDER"
 const workerOrderWord = "--localcell-update-probe"
+const workerMigrationChild = "WITSELF_TEST_WORKER_MIGRATION_ORDER"
+
+func TestWorkerRefusesMigrationOrder(t *testing.T) {
+	if os.Getenv(workerMigrationChild) == "1" {
+		status := runWorkerEntry(readWorkerProgramOrder([]string{workerOrderWord}), func() int { return 27 })
+		if status != 1 || os.Getenv(workerOrderEnv) != "" {
+			os.Exit(2)
+		}
+		endpoint := os.NewFile(3, "fixture endpoint")
+		if _, err := endpoint.Write([]byte("untouched")); err != nil || endpoint.Close() != nil {
+			os.Exit(3)
+		}
+		os.Exit(0)
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("requires the Linux inherited descriptor reader")
+	}
+	binding := workerProbeBinding()
+	binding.Process.Role, binding.Candidate.Role = probe.MigratorRole, "witself_sync_migrator"
+	grant := probe.Grant{Binding: binding, Expires: time.Now().Add(time.Minute)}
+	schemas := update.Schemas{Core: 51, Sync: 1}
+	_, childEnv, _, err := probe.BuildMigrationOrder(grant, grant.Expires.Add(time.Minute), probe.ProgramConnection{
+		Directory: "/private-fixture", Device: 1, Inode: 1, Socket: ".s.PGSQL.5432", Password: []byte("fixture"),
+		PostmasterPID: 1, PostmasterCreation: "fixture-start", PostmasterStart: 1,
+	}, update.MigrationRange{From: schemas, To: schemas, Approval: update.MigrationNone}, []string{
+		workerMigrationChild + "=1", "WITSELF_HOME=" + t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal("could not build the valid migration order")
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal("could not create the inherited descriptor fixture")
+	}
+	defer func() { _ = reader.Close(); _ = writer.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWorkerRefusesMigrationOrder$")
+	child.Env, child.ExtraFiles = childEnv, []*os.File{writer}
+	if err := child.Run(); err != nil {
+		t.Fatal("worker did not refuse before touching the inherited descriptor")
+	}
+	_ = writer.Close()
+	wire, err := io.ReadAll(reader)
+	if err != nil || strings.TrimSpace(string(wire)) != "untouched" {
+		t.Fatal("worker touched the inherited descriptor")
+	}
+}
 
 func TestUpdateRestrictedWorkerEntrySource(t *testing.T) {
 	files := token.NewFileSet()

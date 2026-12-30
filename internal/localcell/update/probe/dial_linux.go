@@ -12,7 +12,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"golang.org/x/sys/unix"
@@ -37,6 +39,7 @@ type probeDialError string
 func (e probeDialError) Error() string { return string(e) }
 
 const errProbeDial = probeDialError("update probe: candidate session unavailable")
+const migrationOwner = "witself_sync_owner"
 
 // Dial supplies one acquisition attempt, including an attempt that fails.
 // The restricted program's environment must remain fixed during acquisition.
@@ -55,48 +58,14 @@ func Dial(in DialInput) func(context.Context) (Session, error) {
 }
 
 func dialProbe(ctx context.Context, in DialInput, password string) (Session, error) {
-	for _, entry := range os.Environ() {
-		if strings.HasPrefix(entry, "PG") {
-			return Session{}, probeDialError("update probe: PostgreSQL environment is not isolated")
-		}
-	}
-	if ctx.Err() != nil || in.Directory == nil || in.Candidate == "" || !in.Marker.valid() ||
-		in.Database == "" || in.User == "" || password == "" || strings.ContainsRune(password, 0) ||
-		strings.ContainsRune(in.Database, 0) || strings.ContainsRune(in.User, 0) ||
-		in.PostmasterPID <= 0 || in.PostmasterCreation == "" || in.PostmasterStart <= 0 {
+	if ctx.Err() != nil {
 		return Session{}, errProbeDial
 	}
-	portText, ok := strings.CutPrefix(in.Socket, ".s.PGSQL.")
-	port, err := strconv.ParseUint(portText, 10, 16)
-	if !ok || err != nil || port == 0 || strconv.FormatUint(port, 10) != portText {
-		return Session{}, errProbeDial
+	config, err := probeConfig(in, password)
+	if err != nil {
+		return Session{}, err
 	}
-	uid := uint32(os.Geteuid())
-	fd := probeSocket(in.Directory, in.Socket, uid)
-	if fd < 0 {
-		return Session{}, errProbeDial
-	}
-	defer func() { _ = unix.Close(fd) }()
-	address := "/proc/self/fd/" + strconv.Itoa(fd)
-	const host = "/proc/self/fd"
-	config, err := pgconn.ParseConfig(probeConnString(in, host, portText))
-	const placeholder = "unused"
-	const auth = "password,md5,scram-sha-256"
-	if err != nil || config.Host != host || uint64(config.Port) != port ||
-		config.User != in.User || config.Database != in.Database || config.Password != placeholder ||
-		config.TLSConfig != nil || len(config.Fallbacks) != 0 || config.SSLCertMode != "disable" ||
-		config.SSLNegotiation != "postgres" || config.ChannelBinding != "disable" || config.RequireAuth != auth ||
-		config.MinProtocolVersion != "3.0" || config.MaxProtocolVersion != "3.0" ||
-		config.ConnectTimeout != 0 || len(config.RuntimeParams) != 0 ||
-		config.KerberosSrvName != "" || config.KerberosSpn != "" || config.OAuthTokenProvider != nil ||
-		config.ValidateConnect != nil || config.AfterConnect != nil || config.AfterNetConnect != nil ||
-		config.OnNotice != nil || config.OnNotification != nil {
-		return Session{}, errProbeDial
-	}
-	config.Password = password
-	config.LookupFunc = nil // Absolute Unix host; no name lookup is available.
 	config.MaxProtocolMessageBodyLen = 4096
-	_, target := pgconn.NetworkAddress(host, uint16(port))
 	var attempted atomic.Bool
 	var conn net.Conn
 	var reader *bufio.Reader
@@ -105,32 +74,24 @@ func dialProbe(ctx context.Context, in DialInput, password string) (Session, err
 			_ = conn.Close()
 		}
 	}()
-	config.DialFunc = func(ctx context.Context, n, a string) (net.Conn, error) {
-		if !attempted.CompareAndSwap(false, true) || n != "unix" || a != target {
+	dial := config.DialFunc
+	config.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if !attempted.CompareAndSwap(false, true) {
 			return nil, errProbeDial
 		}
-		var dialer net.Dialer
-		socket, err := dialer.DialContext(ctx, "unix", address)
+		socket, err := dial(ctx, network, address)
 		if err != nil {
-			return nil, errProbeDial
+			return nil, err
 		}
 		conn = socket
-		if !probePeer(socket.(*net.UnixConn), in.PostmasterPID, uid) || !probePostmaster(in, uid) {
-			return nil, errProbeDial
-		}
 		reader = bufio.NewReader(socket)
 		return probeStartupConn{socket}, nil
 	}
 	config.BuildFrontend = func(_ io.Reader, writer io.Writer) *pgproto3.Frontend {
 		return pgproto3.NewFrontend(probeStartupReader{reader}, writer)
 	}
-	pg, err := pgconn.ConnectConfig(ctx, config)
-	if err != nil || ctx.Err() != nil {
-		return Session{}, errProbeDial
-	}
-	pid := int(pg.PID())
-	parent, _ := probeProcess(pid, uid)
-	if parent != in.PostmasterPID || !probePostmaster(in, uid) || pg.TxStatus() != 'I' {
+	pg, err := pgconn.ConnectConfig(ctx, &config.Config)
+	if err != nil || ctx.Err() != nil || !probeBackend(in, pg) {
 		return Session{}, errProbeDial
 	}
 	// SyncConn can query and cancel. Our startup reader leaves any tail in reader.
@@ -143,11 +104,111 @@ func dialProbe(ctx context.Context, in DialInput, password string) (Session, err
 		Conn: probeBufferedConn{conn, reader},
 		Retained: Retained{
 			Candidate: in.Candidate, Peer: Peer{Network: remote.Network(), Address: remote.String()},
-			BackendPID: int64(pid), PostmasterStart: in.PostmasterStart,
+			BackendPID: int64(pg.PID()), PostmasterStart: in.PostmasterStart,
 		},
 	}
 	conn = nil
 	return session, nil
+}
+
+func probeConfig(in DialInput, password string) (*pgx.ConnConfig, error) {
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "PG") {
+			return nil, probeDialError("update probe: PostgreSQL environment is not isolated")
+		}
+	}
+	if in.Directory == nil || in.Candidate == "" || !in.Marker.valid() ||
+		in.Database == "" || in.User == "" || password == "" || strings.ContainsRune(password, 0) ||
+		strings.ContainsRune(in.Database, 0) || strings.ContainsRune(in.User, 0) ||
+		in.PostmasterPID <= 0 || in.PostmasterCreation == "" || in.PostmasterStart <= 0 {
+		return nil, errProbeDial
+	}
+	portText, ok := strings.CutPrefix(in.Socket, ".s.PGSQL.")
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if !ok || err != nil || port == 0 || strconv.FormatUint(port, 10) != portText {
+		return nil, errProbeDial
+	}
+	const host = "/proc/self/fd"
+	config, err := pgx.ParseConfig(probeConnString(in, host, portText))
+	const placeholder = "unused"
+	const auth = "password,md5,scram-sha-256"
+	if err != nil || config.Host != host || uint64(config.Port) != port ||
+		config.User != in.User || config.Database != in.Database || config.Password != placeholder ||
+		config.TLSConfig != nil || len(config.Fallbacks) != 0 || config.SSLCertMode != "disable" ||
+		config.SSLNegotiation != "postgres" || config.ChannelBinding != "disable" || config.RequireAuth != auth ||
+		config.MinProtocolVersion != "3.0" || config.MaxProtocolVersion != "3.0" ||
+		config.ConnectTimeout != 0 || len(config.RuntimeParams) != 0 ||
+		config.KerberosSrvName != "" || config.KerberosSpn != "" || config.OAuthTokenProvider != nil ||
+		config.ValidateConnect != nil || config.AfterConnect != nil || config.AfterNetConnect != nil ||
+		config.OnNotice != nil || config.OnNotification != nil {
+		return nil, errProbeDial
+	}
+	config.Password = password
+	config.LookupFunc = nil // Absolute Unix host; no name lookup is available.
+	_, target := pgconn.NetworkAddress(host, uint16(port))
+	config.DialFunc = func(ctx context.Context, n, a string) (net.Conn, error) {
+		if n != "unix" || a != target || ctx.Err() != nil {
+			return nil, errProbeDial
+		}
+		uid := uint32(os.Geteuid())
+		fd := probeSocket(in.Directory, in.Socket, uid)
+		if fd < 0 {
+			return nil, errProbeDial
+		}
+		defer func() { _ = unix.Close(fd) }()
+		var dialer net.Dialer
+		socket, err := dialer.DialContext(ctx, "unix", "/proc/self/fd/"+strconv.Itoa(fd))
+		if err != nil {
+			return nil, errProbeDial
+		}
+		if !probePeer(socket.(*net.UnixConn), in.PostmasterPID, uid) || !probePostmaster(in, uid) {
+			_ = socket.Close()
+			return nil, errProbeDial
+		}
+		return socket, nil
+	}
+	return config, nil
+}
+
+func probeBackend(in DialInput, pg *pgconn.PgConn) bool {
+	uid := uint32(os.Geteuid())
+	parent, _ := probeProcess(int(pg.PID()), uid)
+	return parent == in.PostmasterPID && probePostmaster(in, uid) && pg.TxStatus() == 'I'
+}
+
+func migrationConfig(attempt context.Context, in DialInput, once bool) (*pgx.ConnConfig, error) {
+	if in.User != migrationLogin {
+		return nil, errProbeDial
+	}
+	config, err := probeConfig(in, string(in.Password))
+	if err != nil {
+		return nil, err
+	}
+	config.RuntimeParams["role"] = migrationOwner
+	config.RuntimeParams["search_path"] = "public"
+	deadline, bounded := attempt.Deadline()
+	var dialed atomic.Bool
+	dial := config.DialFunc
+	config.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if !bounded || attempt.Err() != nil || (once && !dialed.CompareAndSwap(false, true)) {
+			return nil, errProbeDial
+		}
+		ctx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		socket, err := dial(ctx, network, address)
+		if err == nil && socket.SetDeadline(deadline) != nil {
+			_ = socket.Close()
+			return nil, errProbeDial
+		}
+		return socket, err
+	}
+	config.ValidateConnect = func(_ context.Context, pg *pgconn.PgConn) error {
+		if attempt.Err() != nil || !probeBackend(in, pg) || pg.Conn().SetDeadline(time.Time{}) != nil {
+			return errProbeDial
+		}
+		return nil
+	}
+	return config, nil
 }
 
 func probeConnString(in DialInput, host, port string) string {
