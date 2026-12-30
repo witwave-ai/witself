@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"reflect"
@@ -25,7 +26,8 @@ import (
 
 // Start replaces this process with the admitted service host.
 func Start(ctx context.Context, root string) (ServiceResult, error) {
-	return serviceDefaults().run(ctx, root, false)
+	s := serviceLaunch{serviceCalls: serviceDefaults()}
+	return s.launchResult(ctx, false, s.start(ctx, root))
 }
 
 // Register enables the installed generation for this login and confirms health.
@@ -71,13 +73,25 @@ type serviceLaunch struct {
 	cell       *localcell.Cell
 	adapter    localcell.ServiceAdapter
 	result     ServiceResult
+	stops      chan os.Signal
 	applied    bool
 	lockPauses int
 }
 
 func (calls serviceCalls) run(ctx context.Context, path string, register bool) (ServiceResult, error) {
 	s := serviceLaunch{serviceCalls: calls}
-	err := s.launch(ctx, path, register)
+	return s.launchResult(ctx, register, s.launch(ctx, path, register))
+}
+
+func (s *serviceLaunch) start(ctx context.Context, path string) error {
+	// Keep a stop even if the command's NotifyContext receiver has not run.
+	s.stops = make(chan os.Signal, 1)
+	signal.Notify(s.stops, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(s.stops)
+	return s.launch(ctx, path, false)
+}
+
+func (s *serviceLaunch) launchResult(ctx context.Context, register bool, err error) (ServiceResult, error) {
 	if s.applied && ctx.Err() != nil {
 		s.result.Faulted, err = false, ServiceRegisteredUnhealthy
 	} else if !s.applied && ctx.Err() != nil {
@@ -741,8 +755,21 @@ func (s *serviceLaunch) replace(ctx context.Context, host, installationID string
 		"HOME=" + os.Getenv("HOME"),
 		"USER=" + os.Getenv("USER"),
 	}
+	if s.stops != nil {
+		if hostentry.RestoreStopDefaults() != nil {
+			return ServiceExecFailed
+		}
+		// The command's subscription remains active. Our channel receives any
+		// final Go notifications during Stop, and the kernel handles later stops.
+		signal.Stop(s.stops)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	select {
+	case <-s.stops:
+		return context.Canceled
+	default:
 	}
 	_ = s.exec(host, []string{host}, environment)
 	return ServiceExecFailed
