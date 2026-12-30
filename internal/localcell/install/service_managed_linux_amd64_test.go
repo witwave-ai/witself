@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -1520,12 +1521,8 @@ func TestManagedPreCutHosts(t *testing.T) {
 					t.Fatal("second register did not give only the repair hint")
 				}
 			case "older_cli":
-				before := managedSnapshot(t, []string{filepath.Join(s.root, ".witself-installation.json"), filepath.Join(s.root, "manifest.json"), filepath.Join(s.root, "journal/operations.jsonl")})
-				for _, file := range before {
-					if file.info == nil {
-						t.Fatalf("installation fixture is missing %s", filepath.Base(file.path))
-					}
-				}
+				home := os.Getenv("WITSELF_HOME")
+				cell, login := removeSnapshot(t, s.root), removeSnapshot(t, home)
 				for _, args := range [][]string{{"status"}, {"register"}, {"start"}, {"repair"}, {"remove", "--installation-id", s.id, "--account", "test"}} {
 					reason := "unreadable"
 					if args[0] == "repair" {
@@ -1536,12 +1533,14 @@ func TestManagedPreCutHosts(t *testing.T) {
 					cancel()
 					var failure *exec.ExitError
 					var got managedReceipt
-					if !errors.As(err, &failure) || failure.ExitCode() != 1 || json.Unmarshal(raw, &got) != nil || got.Outcome != "refused" || got.Reason != reason {
+					if !errors.As(err, &failure) || failure.ExitCode() != 1 || json.Unmarshal(raw, &got) != nil || got.Operation != args[0] || got.Outcome != "refused" || got.Reason != reason {
 						t.Fatalf("a witself of an earlier format did not refuse %s", args[0])
 					}
+					if !maps.Equal(cell, removeSnapshot(t, s.root)) || !maps.Equal(login, removeSnapshot(t, home)) {
+						t.Fatalf("a witself of an earlier format changed the cell or the login at %s", args[0])
+					}
+					managedAbsent(t, s.unit, s.link)
 				}
-				managedUnchanged(t, before, "refusals of a witself of an earlier format")
-				managedAbsent(t, s.unit, s.link)
 			}
 			if s.local(0, "repair").Reason != "none" {
 				t.Fatal("repair did not leave the earlier host unchanged")

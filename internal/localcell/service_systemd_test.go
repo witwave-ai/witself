@@ -853,7 +853,7 @@ func TestServiceSystemdLoadedOwnershipConflicts(t *testing.T) {
 				t.Fatal("stale plan took over foreign registration")
 			}
 			for _, call := range m.calls[before:] {
-				if len(call) > 2 && (call[2] == "disable" || call[2] == "enable" || call[2] == "daemon-reload") {
+				if len(call) > 2 && (call[2] == "disable" || call[2] == "enable" || call[2] == "daemon-reload" || call[2] == "reset-failed") {
 					t.Fatal("ownership conflict caused manager mutation")
 				}
 			}
