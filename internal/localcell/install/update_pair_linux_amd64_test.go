@@ -594,6 +594,10 @@ func updatePictureProcesses(root string) (map[int]string, bool) {
 		return found, false
 	}
 	complete := true
+	self, err := updatePictureProcessIdentity("/proc/self")
+	if err != nil {
+		return found, false
+	}
 	inside := func(path string) bool {
 		path = strings.TrimSuffix(path, " (deleted)")
 		return path == root || strings.HasPrefix(path, root+"/")
@@ -640,11 +644,19 @@ func updatePictureProcesses(root string) (map[int]string, bool) {
 			found[pid] = before
 			continue
 		}
-		if cwdErr != nil || exeErr != nil || argsErr != nil {
+		// The installation was made by this test. A login's service manager and
+		// session hide their places from their own user, and are older than it.
+		if (cwdErr != nil || exeErr != nil || argsErr != nil) && !updatePictureStartedBefore(before, self) {
 			complete = false
 		}
 	}
 	return found, complete
+}
+
+func updatePictureStartedBefore(process, reference string) bool {
+	first, err := strconv.ParseUint(process, 10, 64)
+	second, referenceErr := strconv.ParseUint(reference, 10, 64)
+	return err == nil && referenceErr == nil && first < second
 }
 
 func updatePictureProcessIdentity(path string) (string, error) {
@@ -986,14 +998,15 @@ func (pg updatePicturePostgres) query(ctx context.Context, database, script stri
 
 // Each SELECT first emits a table marker, then a digest and ordinal for
 // each row. Canonical row text is sorted under the C collation. ONLY keeps
-// inherited rows at their own tables. Relation identifiers are SQL-quoted
+// inherited rows at their own tables. The inner SELECT gives a sequence, which
+// has no row type of its own, the shape of a row as well. Relation identifiers are SQL-quoted
 // by PostgreSQL, and values stay inside PostgreSQL.
 const updatePictureDatabaseRows = `SELECT format($observer$
  SELECT %1$L::text AS schema_name, %2$L::text AS table_name, %3$L::text AS table_type, 0::bigint AS ordinal, ''::text AS digest
  UNION ALL
  SELECT %1$L, %2$L, %3$L, row_number() OVER (ORDER BY content COLLATE "C"),
         encode(sha256(convert_to(content, 'UTF8')), 'hex')
- FROM (SELECT to_jsonb(source)::text AS content FROM ONLY %1$I.%2$I AS source) AS contents
+ FROM (SELECT to_jsonb(source)::text AS content FROM (SELECT * FROM ONLY %1$I.%2$I) AS source) AS contents
  ORDER BY 4
  $observer$, n.nspname, c.relname, c.relkind)
  FROM pg_class AS c JOIN pg_namespace AS n ON n.oid=c.relnamespace
