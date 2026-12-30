@@ -1811,31 +1811,54 @@ func TestRemoveCancelledBeforeRepair(t *testing.T) {
 type removeChosenContext struct {
 	context.Context
 	cancel context.CancelFunc
-	after  int
-	looks  int
+	read   func() bool
 }
 
-func (c *removeChosenContext) Err() error {
+func (c removeChosenContext) Err() error {
 	var pc [1]uintptr
 	frame, _ := runtime.CallersFrames(pc[:runtime.Callers(2, pc[:])]).Next()
-	if strings.HasSuffix(frame.Function, "/install.(*removeService).chooseStopGeneration") {
-		c.looks++
-		if c.looks == c.after {
-			c.cancel()
-		}
+	if strings.HasSuffix(frame.Function, "/install.(*removeService).chooseStopGeneration") && c.read() {
+		c.cancel()
 	}
 	return c.Context.Err()
 }
 
+func removeCancelledSelection(t *testing.T, r RemoveRequest, wantJournal int) {
+	t.Helper()
+	parent := filepath.Dir(r.Root)
+	before := removeSnapshot(t, parent)
+	// The snapshots open both records too. Count only the opens during Remove.
+	binding := watchRemovalOpens(t, filepath.Join(r.Root, "service", servicebinding.FileName))
+	journal := watchRemovalOpens(t, filepath.Join(r.Root, removeHandoffJournal))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cut := removeChosenContext{Context: ctx, cancel: cancel, read: func() bool {
+		return binding() >= 1 && journal() >= wantJournal
+	}}
+	result, err := Remove(cut, r)
+	if err != RemoveCancelled || result != (RemoveResult{AccountID: "account"}) {
+		t.Fatalf("after selection, the removal gave %v with %+v, want cancelled with the account", err, result)
+	}
+	if gotBinding, gotJournal := binding(), journal(); gotBinding != 1 || gotJournal != wantJournal {
+		t.Fatalf("binding and activation journal opened %d and %d times, want 1 and %d", gotBinding, gotJournal, wantJournal)
+	}
+	if !maps.Equal(before, removeSnapshot(t, parent)) {
+		t.Fatal("the cancelled removal changed the tree")
+	}
+}
+
 func TestRemoveLateCancel(t *testing.T) {
 	for _, row := range []struct {
-		name  string
-		after int
-		put   func(*testing.T, RemoveRequest)
+		name        string
+		wantJournal int
+		put         func(*testing.T, RemoveRequest)
 	}{
-		{"dangling", 2, func(t *testing.T, r RemoveRequest) { removeForeignBindings()[0].put(t, r.Root) }},
-		{"missing", 2, func(*testing.T, RemoveRequest) {}},
-		{"journal", 3, func(t *testing.T, r RemoveRequest) {
+		{"foreign_binding", 0, func(t *testing.T, r RemoveRequest) {
+			removeBinding(t, r.Root, bindingTestRecord(t, bindingTestGeneration))
+			removeMust(t, os.Chmod(filepath.Join(r.Root, "service", servicebinding.FileName), 0644))
+		}},
+		{"damaged_binding", 0, func(t *testing.T, r RemoveRequest) { removeBinding(t, r.Root, []byte("{")) }},
+		{"journal", 1, func(t *testing.T, r RemoveRequest) {
 			pairs, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
 			removeMust(t, err)
 			removePairBinding(t, r.Root, pairs.Active)
@@ -1846,13 +1869,7 @@ func TestRemoveLateCancel(t *testing.T) {
 			removeDescribe(t, d, removeEntryPayload(r.Root))
 			pid := removeLivePostgres(t, r.Root)
 			row.put(t, r)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			cut := &removeChosenContext{Context: ctx, cancel: cancel, after: row.after}
-			removeKeptContext(cut, t, r, RemoveCancelled, RemoveResult{AccountID: "account"})
-			if cut.looks != row.after {
-				t.Fatalf("looked at context %d times during selection, want %d", cut.looks, row.after)
-			}
+			removeCancelledSelection(t, r, row.wantJournal)
 			if !removeLives(t, pid) || !slices.Equal(manager.calls, []string{"inspect"}) {
 				t.Fatal("the refusal ended PostgreSQL or asked the manager to remove the unit")
 			}
@@ -1887,9 +1904,7 @@ func TestRemoveCancelledBeforeReconciliation(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			r, manager := state(t, row.entry)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			removeUnchanged(&removeChosenContext{Context: ctx, cancel: cancel, after: 2}, t, r, RemoveCancelled, "account")
+			removeCancelledSelection(t, r, 0)
 			if !slices.Equal(manager.calls, []string{"inspect"}) {
 				t.Fatalf("a cancelled removal asked the manager %q", manager.calls)
 			}

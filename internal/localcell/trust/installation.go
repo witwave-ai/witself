@@ -58,10 +58,6 @@ type installationEntryFound struct {
 	text string
 }
 
-func installationEntryText(generation, host string) string {
-	return "payload/" + generation + "/" + host
-}
-
 func withWriterSession(ctx context.Context, root string, work func(*writerSession) error) (result error) {
 	if err := privateDirectory(root, false); err != nil {
 		return err

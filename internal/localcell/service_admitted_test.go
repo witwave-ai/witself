@@ -12,6 +12,31 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 )
 
+func TestServiceBindingMatches(t *testing.T) {
+	active := ServiceBindingPair{"stable-7-0123456789abcdef", 3}
+	predecessor := ServiceBindingPair{"stable-6-0123456789abcdef", 2}
+	for _, row := range []struct {
+		name                       string
+		bound, active, predecessor ServiceBindingPair
+		want                       bool
+	}{
+		{name: "active", bound: active, active: active, want: true},
+		{name: "predecessor", bound: predecessor, active: active, predecessor: predecessor, want: true},
+		{name: "zero_predecessor", active: active},
+		{name: "predecessor_name_only", bound: ServiceBindingPair{Generation: predecessor.Generation}, active: active,
+			predecessor: ServiceBindingPair{Generation: predecessor.Generation}},
+		{name: "predecessor_revision_only", bound: ServiceBindingPair{ActivationRevision: predecessor.ActivationRevision}, active: active,
+			predecessor: ServiceBindingPair{ActivationRevision: predecessor.ActivationRevision}},
+		{name: "zero_active", bound: predecessor, predecessor: predecessor},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got := ServiceBindingMatches(row.bound, row.active, row.predecessor); got != row.want {
+				t.Fatalf("ServiceBindingMatches = %t, want %t", got, row.want)
+			}
+		})
+	}
+}
+
 type admissionTestLock struct {
 	t      *testing.T
 	cell   *Cell

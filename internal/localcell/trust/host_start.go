@@ -148,7 +148,7 @@ func observeInstalledHost(ctx context.Context, root, generation, executable stri
 		if last.Size != loaded.Size || last.Digest != loaded.Digest {
 			return zero, ReasonPayloadIdentity
 		}
-		if !hostEntryMatches(root, g, before.entry, predecessorReceipt(before.handoff, *row.Predecessor)) {
+		if !hostEntryMatches(root, before.entry, receipt, predecessorReceipt(before.handoff, *row.Predecessor)) {
 			return zero, ReasonEntryInvalid
 		}
 	}

@@ -40,6 +40,7 @@ type serviceCalls struct {
 	status     func(context.Context, string) (StatusResult, error)
 	prepare    func(context.Context, string, string) error
 	manager    func() localcell.ServiceAdapter
+	activation func(string, string) (trust.RegistrationActivation, error)
 	control    func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error)
 	mainPID    func(context.Context, string) int
 	peer       func(context.Context, string) int
@@ -55,7 +56,7 @@ func serviceDefaults() serviceCalls {
 		status: func(ctx context.Context, root string) (StatusResult, error) {
 			return installationStatus(ctx, root, false)
 		},
-		prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter,
+		prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter, activation: trust.ReadRegistrationActivation,
 		control: (*localcell.Cell).Control, mainPID: unitPID, peer: socketPeer,
 		timeout: context.WithTimeout, exec: syscall.Exec, closeRange: unix.CloseRange,
 		pause: func(ctx context.Context, d time.Duration) {
@@ -568,7 +569,7 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 	if s.applied {
 		action = "health"
 	}
-	before := readServiceSelection(s.root, d.InstallationID)
+	before := readServiceSelection(s.root, d.InstallationID, s.activation)
 	h, err := s.control(s.cell, ctx, action)
 	if s.applied && err != nil && ctx.Err() == nil {
 		// A host that is not healthy refuses this command without its state.
@@ -584,7 +585,7 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 	if ctx.Err() != nil {
 		return false, nil
 	}
-	after := readServiceSelection(s.root, d.InstallationID)
+	after := readServiceSelection(s.root, d.InstallationID, s.activation)
 	if ctx.Err() != nil || s.livePID(ctx) != pid {
 		return false, nil
 	}

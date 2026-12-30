@@ -1010,8 +1010,8 @@ func TestLocalRemove(t *testing.T) {
 const (
 	liProcessRunning    = "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it."
 	liManagerCanStop    = "A process of this installation is still running. Start it with witself local start, stop it with Ctrl-C, then remove it. If it cannot be started, run the removal from a login where the systemd user manager is available."
-	liBindingRepair     = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
-	liBindingByHand     = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	liBindingRepair     = "PostgreSQL of this installation may still be running. The record binding.json is missing or damaged. It is one of the records removal uses to choose the programs that stop PostgreSQL. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	liBindingByHand     = "PostgreSQL of this installation may still be running. The record binding.json is missing or damaged. It is one of the records removal uses to choose the programs that stop PostgreSQL. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
 	liBindingUnreadable = "The installation's record binding.json in the folder service is not a private file of this user, or it could not be read. Nothing was changed. Run this command again. If it says the same, remove the name binding.json by hand, and then run this command again."
 )
 
@@ -1060,7 +1060,7 @@ func TestLocalRemoveBusyAdvice(t *testing.T) {
 func TestLocalFaultRecoveryAdvice(t *testing.T) {
 	const (
 		cannot     = "The service cannot enter the running state."
-		unhealthy  = "The unit is registered, but its host did not become healthy."
+		unhealthy  = "Witself could not confirm the host's health."
 		repair     = " The service has a fault. When no service host is running, clear it with witself local repair and the same --root. If a host is still running, that command explains how to end it. Then run this command again."
 		running    = "This installation is running. Stop it with Ctrl-C in its terminal or through its service manager before removing it."
 		foreground = "If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. "

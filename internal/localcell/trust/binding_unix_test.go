@@ -1068,7 +1068,8 @@ func TestServiceBindingProjectionReaders(t *testing.T) {
 			"entry_unix.go installationEntryReferences", "entry_unix.go publishInstallationEntry",
 			"entry_unix.go readRunningHostEntry", "entry_unix.go republishInstallationEntry", "removal_unix.go Removal.checkEntries",
 		},
-		"readServiceBinding": {"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences"},
+		"readServiceBinding":   {"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences"},
+		"readRunningHostEntry": {"activation_pairs.go ReadRegistrationActivation", "host_start.go readHostStartRecords"},
 	} {
 		if got := slices.Compact(bindingSourceUsers(files, reader)); !slices.Equal(got, want) {
 			t.Fatalf("%s users %q, want %q", reader, got, want)

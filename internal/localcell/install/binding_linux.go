@@ -32,17 +32,17 @@ func bindingMatches(record servicebinding.Record, active, predecessor localcell.
 	return localcell.ServiceBindingMatches(bound, active, predecessor)
 }
 
-// serviceSelection is comparable and includes the publication revision as well
-// as both activation pairs. Neither projection selects the program to run.
+// serviceSelection is comparable and includes the journal publication revision,
+// both activation pairs, the entry and the binding.
 type serviceSelection struct {
-	journal                  trust.ActivationPairs
+	journal                  trust.RegistrationActivation
 	binding                  servicebinding.Record
 	kind                     bindingState
 	journalRead, bindingRead bool
 }
 
-func readServiceSelection(root, installationID string) serviceSelection {
-	journal, journalErr := trust.ReadActivationPairs(root, installationID)
+func readServiceSelection(root, installationID string, readActivation func(string, string) (trust.RegistrationActivation, error)) serviceSelection {
+	journal, journalErr := readActivation(root, installationID)
 	binding, kind, bindingErr := readServiceBinding(root)
 	return serviceSelection{
 		journal: journal, binding: binding, kind: kind,
@@ -54,7 +54,7 @@ func (s serviceSelection) matches(installationID string, expected *localcell.Ser
 	active := localcell.ServiceBindingPair{Generation: s.journal.Active.Generation, ActivationRevision: s.journal.Active.Revision}
 	predecessor := localcell.ServiceBindingPair{Generation: s.journal.Predecessor.Generation, ActivationRevision: s.journal.Predecessor.Revision}
 	return s.journalRead && s.bindingRead && s.journal.InstallationID == installationID && s.kind == bindingRecord &&
-		(expected == nil || active == *expected) && bindingMatches(s.binding, active, predecessor)
+		(expected == nil || active == *expected) && bindingMatches(s.binding, active, predecessor) && s.journal.EntryMatches()
 }
 
 // readServiceBinding says what stands at the record's name below the root. It

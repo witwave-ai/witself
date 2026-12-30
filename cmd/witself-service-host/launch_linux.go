@@ -98,7 +98,8 @@ func finish(ctx context.Context, stderr io.Writer, admitted bool, err error) int
 		word := refusalWord(err)
 		_, _ = fmt.Fprintln(stderr, "witself-service-host: start refused:", word)
 		if word == string(trust.ReasonEntryInvalid) {
-			_, _ = fmt.Fprintln(stderr, "witself-service-host: run witself local repair with the same root while stopped")
+			_, _ = fmt.Fprintln(stderr, "witself-service-host: if removal was interrupted, finish it with witself local remove")
+			_, _ = fmt.Fprintln(stderr, "witself-service-host: otherwise, run witself local repair with the same root while stopped")
 		}
 		return 6
 	}
