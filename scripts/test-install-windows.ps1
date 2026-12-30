@@ -169,7 +169,8 @@ function Invoke-Installer {
 function Get-InstallerFunctionBody {
     param(
         [string]$Installer,
-        [string]$Name
+        [string]$Name,
+        [switch]$AsSource
     )
     $tokens = $null
     $parseErrors = $null
@@ -190,6 +191,7 @@ function Get-InstallerFunctionBody {
         throw "installer function $Name resolved to $($definitions.Count) definitions"
     }
     $body = $definitions[0].Body.Extent.Text
+    if ($AsSource) { return $body }
     return [scriptblock]::Create($body.Substring(1, $body.Length - 2))
 }
 
@@ -631,11 +633,28 @@ function New-RemoteOnlyInstallerWrapper {
     $wrapper = Join-Path $TemporaryRoot 'remote-only-installer.ps1'
     $script:remoteBoundaryMarker = Join-Path $TemporaryRoot 'remote-only-boundary-violation'
     @'
-param([string]$InstallerPath, [string]$BoundaryMarker, [string]$Version, [string]$InstallDir, [string]$ReleaseRoot, [switch]$NoPathUpdate, [switch]$BoundaryControlsOnly, [string]$BoundaryFixture)
+param(
+    [string]$InstallerPath, [string]$BoundaryMarker, [string]$Version, [string]$InstallDir,
+    [string]$ReleaseRoot, [switch]$NoPathUpdate, [switch]$BoundaryControlsOnly, [string]$BoundaryFixture,
+    [string]$ReleaseFixtureRoot, [string]$RequestLog, [string]$VerifierMarker
+)
 $ErrorActionPreference = 'Stop'
 $global:WSB2BoundaryMarker = $BoundaryMarker
 $global:WSB2BoundaryFixture = ''
 if ($BoundaryControlsOnly) { $global:WSB2BoundaryFixture = $BoundaryFixture }
+$global:WSReleaseFixtureRoot = $ReleaseFixtureRoot
+$global:WSReleaseRequestLog = $RequestLog
+$global:WSReleaseVerifierMarker = $VerifierMarker
+if ($ReleaseFixtureRoot -and $ReleaseRoot) {
+    $global:WSReleaseFixtureTagDir = Join-Path ([IO.Path]::GetFullPath($ReleaseFixtureRoot)) "v$Version"
+    function global:Copy-Item {
+        param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+        if ([IO.Path]::GetDirectoryName($LiteralPath) -ieq $global:WSReleaseFixtureTagDir) {
+            [IO.File]::AppendAllText($global:WSReleaseRequestLog, [IO.Path]::GetFileName($LiteralPath) + "`n")
+        }
+        Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+    }
+}
 function global:Set-RemoteBoundaryFailure {
     [IO.File]::WriteAllText($global:WSB2BoundaryMarker, 'refused')
     throw 'remote_only_boundary'
@@ -647,6 +666,18 @@ function global:schtasks.exe { Set-RemoteBoundaryFailure }
 function global:sc.exe { Set-RemoteBoundaryFailure }
 function global:Invoke-WebRequest {
     param([string]$Uri, [string]$OutFile, $Headers, [switch]$UseBasicParsing)
+    if ($global:WSReleaseFixtureRoot) {
+        $item = [regex]::Match($Uri, '^https://github\.com/witwave-ai/witself/releases/download/(v[0-9.]+)/([A-Za-z0-9._-]+)$')
+        if (-not $item.Success) {
+            [IO.File]::AppendAllText($global:WSReleaseRequestLog, "unexpected download URL`n")
+            throw 'release_fixture_unexpected_url'
+        }
+        $name = $item.Groups[2].Value
+        [IO.File]::AppendAllText($global:WSReleaseRequestLog, "$name`n")
+        $source = Join-Path (Join-Path $global:WSReleaseFixtureRoot $item.Groups[1].Value) $name
+        Microsoft.PowerShell.Management\Copy-Item -LiteralPath $source -Destination $OutFile
+        return
+    }
     if ($Uri -match '(?i)cell|server|worker|postgres') { Set-RemoteBoundaryFailure }
     if (-not [string]::IsNullOrEmpty($global:WSB2BoundaryFixture)) {
         Copy-Item -LiteralPath $global:WSB2BoundaryFixture -Destination $OutFile
@@ -656,6 +687,10 @@ function global:Invoke-WebRequest {
 }
 function global:Invoke-RestMethod {
     param([string]$Uri, $Headers, [switch]$UseBasicParsing)
+    if ($global:WSReleaseFixtureRoot) {
+        [IO.File]::AppendAllText($global:WSReleaseRequestLog, "unexpected metadata request`n")
+        throw 'release_fixture_unexpected_metadata'
+    }
     if ($Uri -match '(?i)cell|server|worker|postgres') { Set-RemoteBoundaryFailure }
     if (-not [string]::IsNullOrEmpty($global:WSB2BoundaryFixture)) {
         return [IO.File]::ReadAllText($global:WSB2BoundaryFixture)
@@ -711,7 +746,9 @@ if ($BoundaryControlsOnly) {
     Write-Host 'PowerShell remote-only boundary controls: 8 URL refusals, 5 service refusals, 2 copy controls passed.'
     exit 0
 }
-& $InstallerPath -Version $Version -InstallDir $InstallDir -ReleaseRoot $ReleaseRoot -NoPathUpdate:$NoPathUpdate
+$installerParams = @{ Version = $Version; InstallDir = $InstallDir; NoPathUpdate = $NoPathUpdate }
+if ($PSBoundParameters.ContainsKey('ReleaseRoot')) { $installerParams['ReleaseRoot'] = $ReleaseRoot }
+& $InstallerPath @installerParams
 '@ | Set-Content -LiteralPath $wrapper -Encoding UTF8
     return $wrapper
 }
@@ -727,6 +764,189 @@ function Test-WSRemoteBoundaryControl {
     if ($LASTEXITCODE -ne 0) { throw 'TestRemoteOnlyBoundaryControls child failed' }
     if (Test-Path -LiteralPath $script:remoteBoundaryMarker) {
         throw 'TestRemoteOnlyBoundaryControls left a boundary marker before installer tests'
+    }
+}
+
+function New-WSSetBearingRelease {
+    param([string]$RepositoryRoot, [string]$PlainRoot, [string]$SetRoot, [string]$Version)
+    $folder = Join-Path $SetRoot "v$Version"
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    foreach ($name in @("witself_${Version}_windows_amd64.zip", 'checksums.txt')) {
+        Copy-Item -LiteralPath (Join-Path (Join-Path $PlainRoot "v$Version") $name) -Destination $folder
+    }
+
+    # scripts/component-set-release.sh set_names, payload_names, sign and publish.
+    $archives = @(
+        "witself-set-app_${Version}_linux_amd64.tar.gz"
+        "witself-set-service-host_${Version}_linux_amd64.zip"
+        "witself-set-server_${Version}_linux_amd64.zip"
+        "witself-set-worker_${Version}_linux_amd64.zip"
+        'postgresql-16.9-linux-amd64.zip'
+    )
+    $payload = @('component-set-licenses.txt', 'component-set.sbom.json') + $archives +
+        @($archives | ForEach-Object { "$_.sbom.json" })
+    $componentChecks = foreach ($name in $payload) {
+        $path = Join-Path $folder $name
+        [IO.File]::WriteAllText($path, "Component payload fixture for $name")
+        $digest = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$digest  $name"
+    }
+    $componentChecks | Set-Content -LiteralPath (Join-Path $folder 'component-set-checksums.txt') -Encoding Ascii
+    [IO.File]::WriteAllText((Join-Path $folder 'component-set-checksums.txt.sigstore.json'), '{}')
+
+    # The workflow publishes Linux assets. Add the separately issued authority
+    # names and the test-only Windows app selected by the verifier stand-in.
+    $vectors = Join-Path $RepositoryRoot 'internal/localcell/trust/testdata/vectors'
+    Copy-Item -LiteralPath (Join-Path $vectors 'setup-delegation.json') -Destination (Join-Path $folder 'delegation.json')
+    Copy-Item -LiteralPath (Join-Path $vectors 'setup-delegation.json.sig.json') -Destination (Join-Path $folder 'delegation.json.sig.json')
+    Copy-Item -LiteralPath (Join-Path $vectors 'positive-windows.json') -Destination (Join-Path $folder 'component-set.json')
+    Copy-Item -LiteralPath (Join-Path $vectors 'positive-windows.json.sig.json') -Destination (Join-Path $folder 'component-set.json.sig.json')
+    Copy-Item -LiteralPath (Join-Path $folder "witself_${Version}_windows_amd64.zip") `
+        -Destination (Join-Path $folder "witself-set-app_${Version}_windows_amd64.zip")
+}
+
+function New-WSVerifierStandInInstaller {
+    param([string]$Installer, [string]$TemporaryRoot)
+    # Keep the production selector and install flow. The native smoke also
+    # runs under Windows PowerShell 5.1, which cannot load the real verifier.
+    $source = [IO.File]::ReadAllText($Installer)
+    $verifierBody = Get-InstallerFunctionBody $Installer 'Get-WSVerifiedComponentSet' -AsSource
+    $standIn = @'
+    param([string]$Directory, [string]$RootPEM, [string]$ExpectedTag)
+    [IO.File]::WriteAllText($global:WSReleaseVerifierMarker, 'called')
+    if ($RootPEM -and -not (Test-Path -LiteralPath $RootPEM -PathType Leaf)) { throw 'state_io' }
+    foreach ($name in @('component-set.json', 'component-set.json.sig.json', 'delegation.json', 'delegation.json.sig.json')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Directory $name) -PathType Leaf)) { throw 'state_io' }
+    }
+    $name = "witself-set-app_$($ExpectedTag.TrimStart('v'))_windows_amd64.zip"
+    $digest = (Get-FileHash -LiteralPath (Join-Path $Directory $name) -Algorithm SHA256).Hash
+    $receipt = [pscustomobject]@{
+        Accepted = @{ release_tag = $ExpectedTag }
+        Archive = @{ format = 'zip'; name = $name; sha256 = $digest }
+    }
+    $receipt | Add-Member -MemberType ScriptMethod -Name App -Value {
+        param([string]$OS, [string]$Architecture)
+        if ($OS -cne 'windows' -or $Architecture -cne 'amd64') { throw 'wrong_platform' }
+        return $this.Archive
+    }
+    $receipt | Add-Member -MemberType ScriptMethod -Name CheckArchive -Value {
+        param([string]$Path, [hashtable]$Archive)
+        if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -cne $Archive['sha256']) {
+            throw 'archive_digest_mismatch'
+        }
+    }
+    return $receipt
+'@
+    $copy = Join-Path $TemporaryRoot 'set-bearing-install.ps1'
+    $instrumented = $source.Replace($verifierBody, "{`n$standIn`n}")
+    if ($instrumented -ceq $source) { throw 'could not instrument the installer verifier' }
+    [IO.File]::WriteAllText($copy, $instrumented)
+    return $copy
+}
+
+function Invoke-WSSetBearingInstall {
+    param([string]$Installer, [string]$FixtureRoot, [string]$InstallDir, [string]$Version, [string]$Branch)
+    if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
+    $stdout = "$InstallDir.stdout"
+    $stderr = "$InstallDir.stderr"
+    $requests = "$InstallDir.requests"
+    $verifier = "$InstallDir.verifier"
+    foreach ($log in @($stdout, $stderr, $requests)) { [IO.File]::WriteAllText($log, '') }
+    if (Test-Path -LiteralPath $verifier) { Remove-Item -LiteralPath $verifier }
+    $arguments = @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', $script:remoteOnlyWrapper, '-InstallerPath', $Installer,
+        '-BoundaryMarker', $script:remoteBoundaryMarker, '-Version', $Version,
+        '-InstallDir', $InstallDir, '-NoPathUpdate', '-ReleaseFixtureRoot', $FixtureRoot,
+        '-RequestLog', $requests, '-VerifierMarker', $verifier
+    )
+    if ($Branch -ceq 'Folder') { $arguments += @('-ReleaseRoot', $FixtureRoot) }
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $windowsPowerShell = Join-Path $PSHOME 'powershell.exe'
+        if (-not (Test-Path -LiteralPath $windowsPowerShell)) { $windowsPowerShell = (Get-Command pwsh -ErrorAction Stop).Source }
+        & $windowsPowerShell @arguments 1> $stdout 2> $stderr
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    if (Test-Path -LiteralPath $script:remoteBoundaryMarker) {
+        throw "TestWSSetBearingRelease${Branch} touched a service manager"
+    }
+    return @{
+        ExitCode = $exitCode
+        Requests = [IO.File]::ReadAllText($requests)
+        VerifierCalled = Test-Path -LiteralPath $verifier
+        Stdout = [IO.File]::ReadAllText($stdout)
+        Stderr = [IO.File]::ReadAllText($stderr)
+    }
+}
+
+function Test-WSSetBearingRelease {
+    param([string]$RepositoryRoot, [string]$Installer, [string]$FixtureRoot, [string]$TemporaryRoot, [string]$Version)
+    $setRoot = Join-Path $TemporaryRoot 'set-bearing-releases'
+    New-WSSetBearingRelease $RepositoryRoot $FixtureRoot $setRoot $Version
+    $instrumented = New-WSVerifierStandInInstaller $Installer $TemporaryRoot
+    $installDir = Join-Path $TemporaryRoot 'set-bearing-install'
+    $trustRoot = Join-Path $RepositoryRoot 'internal/localcell/trust/testdata/keys/TEST-ONLY-root-a.public.pem'
+    $ordinaryRequests = "witself_${Version}_windows_amd64.zip`nchecksums.txt`n"
+    $setRequests = "witself-set-app_${Version}_windows_amd64.zip`n"
+    $previousReleaseRoot = $env:WS_RELEASE_ROOT
+    $previousComponentSet = $env:WS_COMPONENT_SET_DIR
+    $previousRootPEM = $env:WS_TRUST_ROOT_PEM_FILE
+    $previousClock = $env:WS_UNTRUSTED_CLOCK
+    try {
+        $env:WS_RELEASE_ROOT = $null
+        $env:WS_UNTRUSTED_CLOCK = $null
+        foreach ($branch in @('Network', 'Folder')) {
+            $row = "TestWSSetBearingRelease$branch"
+            $env:WS_COMPONENT_SET_DIR = $null
+            $env:WS_TRUST_ROOT_PEM_FILE = $null
+            $baseline = Invoke-WSSetBearingInstall $instrumented $FixtureRoot $installDir $Version $branch
+            if ($baseline.ExitCode -ne 0 -or $baseline.Requests -cne $ordinaryRequests -or $baseline.VerifierCalled) {
+                throw "$row/plain did not use the ordinary archives and checksums"
+            }
+            $primary = Join-Path $installDir 'witself.exe'
+            $alias = Join-Path $installDir 'ws.exe'
+            $baselinePrimary = (Get-FileHash -LiteralPath $primary -Algorithm SHA256).Hash
+            $baselineAlias = (Get-FileHash -LiteralPath $alias -Algorithm SHA256).Hash
+            if ($baselinePrimary -cne $baselineAlias) { throw "$row/plain installed an unequal alias" }
+
+            foreach ($mode in @('Default', 'RootOnly')) {
+                if ($mode -ceq 'RootOnly') { $env:WS_TRUST_ROOT_PEM_FILE = $trustRoot }
+                $actual = Invoke-WSSetBearingInstall $instrumented $setRoot $installDir $Version $branch
+                if ($actual.VerifierCalled) { throw "$row/$mode called the component verifier" }
+                if ($actual.Requests -cne $ordinaryRequests) { throw "$row/$mode changed the release item requests" }
+                if ($actual.ExitCode -ne 0) { throw "$row/$mode did not install" }
+                if ($actual.Stdout -cne $baseline.Stdout) { throw "$row/$mode changed stdout" }
+                if ($actual.Stderr -cne $baseline.Stderr) { throw "$row/$mode changed stderr" }
+                if ((Get-FileHash -LiteralPath $primary -Algorithm SHA256).Hash -cne $baselinePrimary) {
+                    throw "$row/$mode changed witself.exe bytes"
+                }
+                if ((Get-FileHash -LiteralPath $alias -Algorithm SHA256).Hash -cne $baselineAlias) {
+                    throw "$row/$mode changed ws.exe bytes"
+                }
+            }
+
+            $env:WS_COMPONENT_SET_DIR = Join-Path $setRoot "v$Version"
+            $positive = Invoke-WSSetBearingInstall $instrumented $setRoot $installDir $Version $branch
+            if (-not $positive.VerifierCalled) { throw "$row/ExplicitSet did not call the component verifier" }
+            if ($positive.Requests -cne $setRequests) { throw "$row/ExplicitSet did not request only the Windows set app" }
+            if ($positive.ExitCode -ne 0 -or $positive.Stdout.Trim() -cne 'accepted' -or $positive.Stderr) {
+                throw "$row/ExplicitSet did not accept the component archive"
+            }
+            if ((Get-FileHash -LiteralPath $primary -Algorithm SHA256).Hash -cne $baselinePrimary -or
+                (Get-FileHash -LiteralPath $alias -Algorithm SHA256).Hash -cne $baselineAlias) {
+                throw "$row/ExplicitSet did not install the fixture app and alias"
+            }
+            Write-Host "$row passed for default, root-only, and explicit installs."
+        }
+    } finally {
+        $env:WS_RELEASE_ROOT = $previousReleaseRoot
+        $env:WS_COMPONENT_SET_DIR = $previousComponentSet
+        $env:WS_TRUST_ROOT_PEM_FILE = $previousRootPEM
+        $env:WS_UNTRUSTED_CLOCK = $previousClock
     }
 }
 
@@ -784,6 +1004,7 @@ try {
     New-LocalRelease $fixtureRoot 'v9.9.9' $goodBinary
     New-LocalRelease $fixtureRoot 'v9.9.13' $alternateBinary
     Test-WSDefaultByteIdentity $repositoryRoot $installer $fixtureRoot $temporaryRoot
+    Test-WSSetBearingRelease $repositoryRoot $installer $fixtureRoot $temporaryRoot '9.9.9'
     Set-Content `
         -LiteralPath (Join-Path $fixtureRoot 'latest.json') `
         -Value '{"tag_name":"v9.9.9"}' `

@@ -193,7 +193,7 @@ if [ "${WS_TEST_FAIL_DOWNLOAD:-}" = "${0##*/}" ]; then
   exit 22
 fi
 name=${url##*/}
-case "$name" in checksums.txt|witself_*.tar.gz) cp "$WS_TEST_BOUNDARY_RELEASE/$name" "$dest";; *) exit 98;; esac
+case "$name" in checksums.txt|witself_*.tar.gz|witself-set-app_*.tar.gz) cp "$WS_TEST_BOUNDARY_RELEASE/$name" "$dest";; *) exit 98;; esac
 BOUNDARY
   chmod +x "$boundary_bin/$fetcher"
 done
@@ -756,7 +756,7 @@ bootstrap_state="$work_dir/bootstrap-state"
   package="$work_dir/set-package"
   keys="$repo_root/internal/localcell/trust/testdata/keys"
   manifest="$work_dir/component-manifest"
-  asset="witself_set_${goos}_${goarch}.tar.gz"
+  asset=witself-set-app_1.2.3_linux_amd64.tar.gz
   mkdir "$bundle" "$package"
   issued=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
   if [[ $goos == darwin ]]; then
@@ -841,6 +841,153 @@ SET_TAR
     check_set_files "$source"
     set_target_metadata >"$work_dir/$source.before"
   done
+
+  # TestPublishedSetDefaults uses the exact attachment names from
+  # component-set-release.sh (set_names, postgres_name, payload_names, publish).
+  # The publisher leaves the separately issued documents to the owner. Include
+  # those and the delegation here so opting in to this very folder succeeds.
+  test_published_set_defaults() {
+    local plain="$work_dir/ordinary-release" published="$work_dir/release-with-set"
+    local published_bin="$work_dir/published-bin" published_target="$work_dir/published-install"
+    local published_url=https://github.com/witwave-ai/witself/releases/download/v1.2.3
+    local request_log="$work_dir/published.requests" copy_log="$work_dir/published.copies"
+    local verifier_marker="$work_dir/published.verifier"
+    local ordinary_asset="witself_1.2.3_${goos}_${goarch}.tar.gz"
+    local -a other_archives
+    local mode name row source status
+    mkdir "$plain" "$published" "$published_bin"
+    cp "$release/$asset" "$plain/$ordinary_asset"
+    printf '%s  %s\n' "$(sha256_file "$plain/$ordinary_asset")" "$ordinary_asset" >"$plain/checksums.txt"
+    cp "$plain/$ordinary_asset" "$plain/checksums.txt" "$release/$asset" "$bundle/"*.json "$published/"
+
+    # Only the app is consumed by the opt-in installer. The other publication
+    # attachments need distinct, fetchable bytes under their published names.
+    other_archives=(
+      witself-set-service-host_1.2.3_linux_amd64.zip
+      witself-set-server_1.2.3_linux_amd64.zip
+      witself-set-worker_1.2.3_linux_amd64.zip
+      postgresql-16.16-linux-amd64.zip
+    )
+    for name in "${other_archives[@]}" "$asset.sbom.json" component-set-licenses.txt component-set.sbom.json; do
+      printf 'fixture for %s\n' "$name" >"$published/$name"
+    done
+    for name in "${other_archives[@]}"; do
+      printf '{}\n' >"$published/$name.sbom.json"
+    done
+    for name in "$asset" "$asset.sbom.json" "${other_archives[@]}" "${other_archives[@]/%/.sbom.json}" \
+      component-set-licenses.txt component-set.sbom.json; do
+      printf '%s  %s\n' "$(sha256_file "$published/$name")" "$name"
+    done >"$published/component-set-checksums.txt"
+    printf '{}\n' >"$published/component-set-checksums.txt.sigstore.json"
+
+    # Unlike the remote-only deny mock, this one logs and serves any file in
+    # the release, including set assets. It never falls through to the network.
+    cat >"$published_bin/curl" <<'PUBLISHED_FETCH'
+#!/bin/sh
+url='' dest='' previous=''
+for arg do
+  case "$arg" in http*) url=$arg;; esac
+  case "$previous" in -o|-qO) dest=$arg;; esac
+  previous=$arg
+done
+printf '%s\n' "$url" >>"$WS_TEST_REQUEST_LOG"
+name=${url#"$WS_TEST_RELEASE_URL/"}
+case "$name" in ''|.|..|*/*) exit 98;; esac
+[ -f "$WS_TEST_BOUNDARY_RELEASE/$name" ] || exit 98
+if [ -n "$dest" ]; then
+  PATH=${PATH#*:} exec cp "$WS_TEST_BOUNDARY_RELEASE/$name" "$dest"
+fi
+exec cat "$WS_TEST_BOUNDARY_RELEASE/$name"
+PUBLISHED_FETCH
+    cp "$published_bin/curl" "$published_bin/wget"
+    cat >"$published_bin/cp" <<'PUBLISHED_COPY'
+#!/bin/sh
+for arg do
+  case "$arg" in
+    "$WS_TEST_BOUNDARY_RELEASE/"*) printf '%s\n' "${arg##*/}" >>"$WS_TEST_COPY_LOG";;
+  esac
+done
+PATH=${PATH#*:} exec cp "$@"
+PUBLISHED_COPY
+    cat >"$published_bin/openssl" <<'PUBLISHED_VERIFIER'
+#!/bin/sh
+: >"$WS_TEST_VERIFIER_MARKER"
+PATH=${PATH#*:} exec openssl "$@"
+PUBLISHED_VERIFIER
+    chmod +x "$published_bin/"{curl,wget,cp,openssl}
+
+    run_published_install() {
+      local release_fixture
+      release_fixture=$(CDPATH='' cd -P -- "$1" && pwd)
+      rm -rf -- "$published_target"
+      rm -f -- "$verifier_marker"
+      : >"$request_log"
+      : >"$copy_log"
+      status=0
+      PATH="$published_bin:$PATH" SUDO_USER='' WS_INSTALL_DIR="$published_target" \
+        WS_TEST_BOUNDARY_RELEASE="$release_fixture" WS_TEST_RELEASE_URL="$published_url" \
+        WS_TEST_REQUEST_LOG="$request_log" WS_TEST_COPY_LOG="$copy_log" \
+        WS_TEST_VERIFIER_MARKER="$verifier_marker" WS_TEST_APP_RAN="$work_dir/published.app" \
+        sh -c '
+          unset WS_COMPONENT_SET_DIR WS_TRUST_ROOT_PEM_FILE WS_UNTRUSTED_CLOCK WS_RELEASE_DIR WS_VERSION
+          if [ "$2" = folder ]; then export WS_RELEASE_DIR="$3"; fi
+          case "$4" in
+            root-only) export WS_TRUST_ROOT_PEM_FILE="$5" ;;
+            explicit) export WS_COMPONENT_SET_DIR="$3" WS_TRUST_ROOT_PEM_FILE="$5" ;;
+          esac
+          exec sh "$1" witself v1.2.3
+        ' sh "$installer" "$source" "$release_fixture" "$2" "$bootstrap_root" \
+          >"$work_dir/published.out" 2>"$work_dir/published.err" || status=$?
+    }
+
+    check_published_transfers() {
+      local row=$1
+      shift
+      if [[ $source == network ]]; then
+        for name do printf '%s/%s\n' "$published_url" "$name"; done | cmp -s - "$request_log" \
+          || fail "$row unexpected network requests"
+        [[ ! -s $copy_log ]] || fail "$row copied a local release asset"
+      else
+        [[ ! -s $request_log ]] || fail "$row made a network request"
+        printf '%s\n' "$@" | cmp -s - "$copy_log" || fail "$row unexpected local asset copies"
+      fi
+    }
+
+    for source in network folder; do
+      row="TestPublishedSetDefaults/$source"
+      run_published_install "$plain" unset
+      check_published_transfers "$row/baseline" "$ordinary_asset" checksums.txt
+      [[ $status == 0 && ! -e $verifier_marker ]] || fail "$row baseline failed or ran the verifier"
+      [[ -x $published_target/witself && -L $published_target/ws && $(readlink "$published_target/ws") == witself ]] \
+        || fail "$row baseline missing executable or alias"
+      cp "$work_dir/published.out" "$work_dir/published-baseline.out"
+      cp "$work_dir/published.err" "$work_dir/published-baseline.err"
+      cp "$published_target/witself" "$work_dir/published-baseline.witself"
+
+      for mode in unset root-only; do
+        run_published_install "$published" "$mode"
+        check_published_transfers "$row/$mode" "$ordinary_asset" checksums.txt
+        [[ ! -e $verifier_marker ]] || fail "$row/$mode called the verifier"
+        [[ $status == 0 ]] || fail "$row/$mode install failed"
+        cmp -s "$work_dir/published-baseline.out" "$work_dir/published.out" || fail "$row/$mode changed stdout"
+        cmp -s "$work_dir/published-baseline.err" "$work_dir/published.err" || fail "$row/$mode changed stderr"
+        cmp -s "$work_dir/published-baseline.witself" "$published_target/witself" || fail "$row/$mode changed installed bytes"
+        [[ -x $published_target/witself && -L $published_target/ws && $(readlink "$published_target/ws") == witself ]] \
+          || fail "$row/$mode changed executable or alias"
+        printf '%s passed\n' "$row/$mode"
+      done
+
+      run_published_install "$published" explicit
+      [[ -f $verifier_marker ]] || fail "$row/explicit did not call the verifier"
+      check_published_transfers "$row/explicit" "$asset"
+      if [[ $status != 0 || -s $work_dir/published.err ]] || ! printf 'accepted\n' | cmp -s - "$work_dir/published.out"; then
+        fail "$row/explicit did not accept the fixture signed set"
+      fi
+      WS_INSTALL_DIR="$published_target" check_set_files "$row/explicit"
+      printf '%s passed\n' "$row/explicit"
+    done
+  }
+  test_published_set_defaults
 
   # Substitute only the key literal in private copies and verify the changed line.
   substituted_installer="$work_dir/substituted-root-install.sh"
