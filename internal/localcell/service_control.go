@@ -20,6 +20,9 @@ type serviceControlCommandKey struct{}
 type serviceControlHealthBoundKey struct{}
 type serviceControlHostContextKey struct{}
 
+// errServiceHostEnded is the cause of a drain that the end of its host cut.
+var errServiceHostEnded = errors.New("localcell: service_host_ended")
+
 // The caller abandoned this command. Preserve its error identity and site for
 // control responses, while keeping it out of the host's failure diagnostics.
 type serviceControlClientCancellation struct{ cause error }

@@ -328,7 +328,7 @@ func serviceHostExitBudgetContract(source []byte) bool {
 		}
 	}
 	command := body("func (s *supervisor) finishHostExitCommand(")
-	if !strings.Contains(command, "context.WithCancel(command.ctx)") || strings.Contains(command, "WithoutCancel") {
+	if !strings.Contains(command, "context.WithCancelCause(command.ctx)") || strings.Contains(command, "WithoutCancel") {
 		return false
 	}
 	drain := body("func (s *supervisor) finishHostExit(")
@@ -364,7 +364,7 @@ func TestServiceHostExitProductionBudgetContract(t *testing.T) {
 		{"fixed_ack_timer", "admission := serviceHostExitPhaseBudget(requestCtx, budgets.admission)", "admission := 30 * time.Second"},
 		{"unbounded_ack_body", "stopACK := context.AfterFunc(ackCtx, cancel)", "stopACK := func() bool { return true }"},
 		{"fixed_header_timeout", "ResponseHeaderTimeout: admission", "ResponseHeaderTimeout: 30 * time.Second"},
-		{"detached_drain", "context.WithCancel(command.ctx)", "context.WithCancel(context.WithoutCancel(command.ctx))"},
+		{"detached_drain", "context.WithCancelCause(command.ctx)", "context.WithCancelCause(context.WithoutCancel(command.ctx))"},
 		{"unshared_observation", "c.waitServiceHostExit(session.ctx, lease, observer)", "c.waitServiceHostExit(ctx, lease, observer)"},
 		{"unpublished_admission_error", "serviceHostExitAdmissionCause(ackCtx, ctx, time.Now())", "ackCtx.Err()"},
 		{"silent_server_timeout", "http.Error(w, serviceHostExitAdmissionTimeout, http.StatusRequestTimeout)", "return"},

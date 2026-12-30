@@ -554,10 +554,19 @@ func (s *supervisor) call(ctx context.Context, operation string, hook func(conte
 		hookCtx = withServiceHealthProgress(hookCtx, &s.healthProgress)
 	}
 	err := hook(hookCtx)
+	answered := operation == "stop" && err != nil && ctx.Err() == nil
 	if serviceLeaseCut(err) {
 		return serviceControlLeaseResult(ctx, err)
 	}
 	s.latchServiceShutdownRefusal(ctx, operation, err)
+	if answered {
+		// What the stop answered while the host lived stands, even if the host
+		// ends now. Only a caller that left takes its own cancellation instead.
+		if _, left := serviceControlCancellation(ctx).(*serviceControlClientCancellation); !left {
+			s.operation = "none"
+			return err
+		}
+	}
 	if cancellation := serviceControlCancellation(ctx); cancellation != nil {
 		return cancellation
 	}
@@ -921,14 +930,14 @@ func (s *supervisor) refuseStop(ctx context.Context) error {
 	return s.fault(ctx, "service_stop_refused")
 }
 
-// serviceHostEnded tells the end of the host from a caller that left. The
-// host's end reaches a command only after the host's own context has ended.
+// serviceHostEnded tells the end of the host from a caller that left and from
+// a bound that ran out. The first of them counts, whatever ends later. Only an
+// accepted drain names that cause: any other cut command records nothing.
 func serviceHostEnded(ctx context.Context) bool {
-	if ctx.Err() == nil {
-		return false
+	if control, _ := ctx.Value(serviceControlCommandKey{}).(bool); control {
+		return context.Cause(ctx) == errServiceHostEnded
 	}
-	_, abandoned := serviceControlCancellation(ctx).(*serviceControlClientCancellation)
-	return !abandoned
+	return ctx.Err() != nil
 }
 
 // A disconnected command keeps its typed cut for the Go caller while the
