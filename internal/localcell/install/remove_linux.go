@@ -173,13 +173,15 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 
 // A previous removal may have stopped after unlinking the unit and before
 // syncing its directory. The unit directory is also the wants directory's parent.
+// A directory that this login can no longer read cannot be flushed, and no retry
+// would change that. It must not keep the installation from being removed.
 func syncRemovedUnit(paths unitPaths) error {
 	if paths == (unitPaths{}) {
 		return nil
 	}
 	for _, path := range []string{filepath.Dir(paths.link), filepath.Dir(paths.unit)} {
 		dir, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY, 0)
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 			continue
 		}
 		if err != nil {
