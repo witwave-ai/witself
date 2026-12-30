@@ -133,10 +133,10 @@ func repairStart(t *testing.T, root string) (reached bool, err error) {
 
 func TestRepairStopProgramsFromBinding(t *testing.T) {
 	for _, row := range []struct {
-		name, binding string
-		preCut, live  bool
-		want          RepairReason
-		revision      uint64
+		name, binding          string
+		generationMember, live bool
+		want                   RepairReason
+		revision               uint64
 	}{
 		{"lost", "absent", false, true, RepairRepaired, 1},
 		{"damaged", "damaged", false, true, RepairRepaired, 1},
@@ -157,8 +157,8 @@ func TestRepairStopProgramsFromBinding(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			root := repairFixture(t)
-			if row.preCut {
-				servicePreCut(t, root)
+			if row.generationMember {
+				serviceUseGenerationMember(t, root)
 			}
 			before := repairFault(t, root, "running", true)
 			if row.binding == "generation" {
@@ -175,14 +175,14 @@ func TestRepairStopProgramsFromBinding(t *testing.T) {
 				pid := removeChild(t)
 				identity, running := removeChildIdentity(t, pid)
 				if !running {
-					t.Fatal("earlier installation's process fixture did not start")
+					t.Fatal("generation-member row's process fixture did not start")
 				}
 				removeProcess(t, root, "server", pid, identity)
 				removeMust(t, unix.Kill(pid, unix.SIGKILL))
 				// Leave reaping to removeChild's cleanup so the PID cannot be reused during repair.
 				removeMust(t, unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil))
 				if after, running := removeChildIdentity(t, pid); running || after != identity {
-					t.Fatal("earlier installation's process fixture did not exit with its recorded identity")
+					t.Fatal("generation-member row's process fixture did not exit with its recorded identity")
 				}
 			}
 			tree := removeSnapshot(t, root)
@@ -213,7 +213,7 @@ func TestRepairStopProgramsFromBinding(t *testing.T) {
 				if err != nil || kind != bindingRecord || record != want {
 					t.Fatal("repair left the wrong binding")
 				}
-				if !row.preCut {
+				if !row.generationMember {
 					if reached, err := repairStart(t, root); !reached || err != ServiceExecFailed {
 						t.Fatal("start did not accept the repaired binding")
 					}
