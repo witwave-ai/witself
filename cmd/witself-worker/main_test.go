@@ -12,6 +12,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/envconfig"
 	"github.com/witwave-ai/witself/internal/store"
+	"github.com/witwave-ai/witself/internal/version"
 	"github.com/witwave-ai/witself/internal/worker"
 )
 
@@ -611,6 +612,55 @@ func TestRunCommandSurface(t *testing.T) {
 	}
 	if code := run([]string{"help"}); code != 0 {
 		t.Fatalf("help exit = %d, want 0", code)
+	}
+}
+
+func TestUpdateRestrictedWorkerOrdinaryCommands(t *testing.T) {
+	var usageOutput bytes.Buffer
+	usage(&usageOutput)
+	help := usageOutput.String()
+	versionOutput := version.String("witself-worker") + "\n"
+	for _, row := range []struct {
+		name            string
+		args            []string
+		status          int
+		stdout, stderr  string
+		serves, replays int
+	}{
+		{name: "empty", stdout: help},
+		{name: "version", args: []string{"version"}, stdout: versionOutput},
+		{name: "long_version", args: []string{"--version"}, stdout: versionOutput},
+		{name: "short_version", args: []string{"-v"}, stdout: versionOutput},
+		{name: "help", args: []string{"help"}, stdout: help},
+		{name: "long_help", args: []string{"--help"}, stdout: help},
+		{name: "short_help", args: []string{"-h"}, stdout: help},
+		{name: "serve", args: []string{"serve"}, status: 27, serves: 1},
+		{name: "receipt_replay", args: []string{"agent-email", "receipt-replay", "--json"}, status: 29, replays: 1},
+		{name: "agent_email_missing", args: []string{"agent-email"}, status: 2, stderr: "witself-worker: unknown agent-email command\n"},
+		{name: "agent_email_unknown", args: []string{"agent-email", "unknown"}, status: 2, stderr: "witself-worker: unknown agent-email command\n"},
+		{name: "unknown", args: []string{"unknown"}, status: 2, stderr: "witself-worker: unknown command \"unknown\"\n\n" + help},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			var called, serves, replays int
+			status := runWorkerEntry(nil, func() int {
+				called++
+				return runWith(row.args, mapLookup(nil), &stdout, &stderr, func() int {
+					serves++
+					return 27
+				}, func(args []string) int {
+					replays++
+					if len(args) != 1 || args[0] != "--json" {
+						t.Fatal("ordinary receipt replay arguments changed")
+					}
+					return 29
+				})
+			})
+			if called != 1 || status != row.status || serves != row.serves || replays != row.replays ||
+				stdout.String() != row.stdout || stderr.String() != row.stderr {
+				t.Fatal("ordinary worker command dispatch changed")
+			}
+		})
 	}
 }
 

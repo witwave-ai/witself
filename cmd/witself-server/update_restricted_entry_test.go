@@ -15,10 +15,13 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"github.com/witwave-ai/witself/internal/runtimeconfig"
 	"github.com/witwave-ai/witself/internal/server"
 	"github.com/witwave-ai/witself/internal/store"
 )
+
+type updateEntryRequest = probe.Request
 
 const updateEntryChildSelector = "WITSELF_TEST_UPDATE_ENTRY_CHILD"
 
@@ -68,11 +71,11 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 	}{
 		{name: "empty_supplier", empty: true},
 		{name: "incomplete", change: func(r *updateEntryRequest) { *r = updateEntryRequest{} }},
-		{name: "no_deadline", change: func(r *updateEntryRequest) { r.deadline = time.Time{} }},
-		{name: "no_acquisition", change: func(r *updateEntryRequest) { r.acquire = nil }},
-		{name: "no_channel_operation", change: func(r *updateEntryRequest) { r.channel.sendAnswer = nil }},
-		{name: "invalid_binding", want: entryProbeCounts{takes: 1}, change: func(r *updateEntryRequest) { r.binding.Installation = "" }},
-		{name: "invalid_process", want: entryProbeCounts{takes: 1}, change: func(r *updateEntryRequest) { r.process = updateProbeProcess{} }},
+		{name: "no_deadline", change: func(r *updateEntryRequest) { r.Deadline = time.Time{} }},
+		{name: "no_acquisition", change: func(r *updateEntryRequest) { r.Acquire = nil }},
+		{name: "no_channel_operation", change: func(r *updateEntryRequest) { r.Channel.SendAnswer = nil }},
+		{name: "invalid_binding", want: entryProbeCounts{takes: 1}, change: func(r *updateEntryRequest) { r.Binding.Installation = "" }},
+		{name: "invalid_process", change: func(r *updateEntryRequest) { r.Process = updateProbeProcess{} }},
 		{name: "acquisition_failure", want: entryProbeCounts{takes: 1, acquisitions: 1}},
 		{name: "send_failure", wire: true, sendFailure: true, want: entryProbeCounts{1, 1, 1, 1, 0}},
 		{name: "delivered", wire: true, want: entryProbeCounts{1, 1, 1, 1, 1}},
@@ -116,32 +119,32 @@ type entryProbeFixture struct {
 
 func newEntryProbeFixture(t *testing.T, plan []fixtureProbeStep) *entryProbeFixture {
 	t.Helper()
-	binding := fixtureProbeBinding()
+	binding := fixtureProbeBinding(updateProbeServerRole)
 	f := &entryProbeFixture{channel: newFixtureProbeChannel(binding)}
 	if plan != nil {
 		ctx, _ := fixtureProbeContext(t)
 		f.db = newFixtureProbeDB(ctx, t, plan)
 	}
 	f.request = updateEntryRequest{
-		deadline: time.Now().Add(4 * time.Second), binding: binding, process: binding.Process,
-		channel: updateEntryChannel{
-			takeGrant: func(ctx context.Context) (updateProbeGrant, error) {
-				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.deadline) {
+		Deadline: time.Now().Add(4 * time.Second), Binding: binding, Process: binding.Process,
+		Channel: probe.Channel{
+			TakeGrant: func(ctx context.Context) (updateProbeGrant, error) {
+				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
 					t.Error("grant take did not receive the request deadline")
 				}
 				return f.channel.take(ctx)
 			},
-			checkCurrent: func(ctx context.Context, binding updateProbeBinding) bool {
+			CheckCurrent: func(ctx context.Context, binding updateProbeBinding) bool {
 				if f.db == nil || f.db.conn.closes != 1 {
 					t.Error("delivery authority checked before closing the acquired session")
 				}
 				return f.channel.current(ctx, binding)
 			},
-			sendAnswer: f.channel.send,
+			SendAnswer: f.channel.send,
 		},
-		acquire: func(ctx context.Context) (updateProbeSession, error) {
+		Acquire: func(ctx context.Context) (updateProbeSession, error) {
 			f.acquisitions++
-			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.deadline) {
+			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
 				t.Error("acquisition did not receive the request deadline")
 			}
 			if f.db == nil {
@@ -169,7 +172,7 @@ func (f *entryProbeFixture) check(t *testing.T, status int, want entryProbeCount
 		f.db.assertTranscript(t, 1)
 	}
 	if want.deliveries != 0 {
-		assertFixtureProbeAnswer(t, f.channel, f.request.binding, f.db)
+		assertFixtureProbeAnswer(t, f.channel, f.request.Binding, f.db)
 	}
 	if status != 1-want.deliveries {
 		t.Fatalf("restricted status=%d with %d deliveries", status, want.deliveries)
@@ -218,7 +221,7 @@ func TestUpdateRestrictedEntryEffects(t *testing.T) {
 			}
 			probe := newEntryProbeFixture(t, plan)
 			if row.name == "early_refusal" {
-				probe.request.binding.Installation = ""
+				probe.request.Binding.Installation = ""
 			}
 			probe.channel.refuseSend = row.name == "late_send_refusal"
 			status := captureEntryStreams(t, func() int {

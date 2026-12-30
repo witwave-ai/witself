@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -292,10 +293,9 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 	}
 }
 
-// Catch calls and function values of the hold, session, publication, switch,
-// budget and projection entry points, and direct construction of the hold and
-// session types. The named files of the unwired update may keep, borrow and check
-// a hold which their caller took.
+// Catch production references to the update entry points. The named files of
+// the unwired update may keep, borrow and check a hold which their caller took.
+// Only the server and worker's nil main calls reach their private entry wrappers.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
@@ -339,8 +339,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		checkUpdateProbeBoundary(t, fset, path, file)
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
+				checkUpdateProbeReferences(t, fset, path, owner, node)
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				entryDeclaration := path == session && owner == "WithUpdateSession" || path == host && owner == "WithUpdateHost" ||
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
@@ -446,6 +448,122 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+const (
+	updateProbePath        = "internal/localcell/update/probe"
+	updateProbeImport      = "github.com/witwave-ai/witself/" + updateProbePath
+	updateProbeServerEntry = "cmd/witself-server/update_restricted_entry.go"
+	updateProbeServerRole  = "cmd/witself-server/update_restricted_probe.go"
+	updateProbeWorkerEntry = "cmd/witself-worker/update_restricted_entry.go"
+)
+
+func checkUpdateProbeBoundary(t *testing.T, fset *token.FileSet, path string, file *ast.File) {
+	t.Helper()
+	if path == updateProbeServerRole && !updateProbeServerRoleBound(file) {
+		t.Errorf("%s: server restricted entry must declare the server proof role", fset.PositionFor(file.Pos(), false))
+	}
+	for _, imported := range file.Imports {
+		name, _ := strconv.Unquote(imported.Path.Value)
+		if strings.HasPrefix(path, updateProbePath+"/") {
+			switch name {
+			case "github.com/witwave-ai/witself/internal/store", "github.com/witwave-ai/witself/internal/localcell",
+				"github.com/witwave-ai/witself/internal/localcell/trust":
+				t.Errorf("%s: private update probe imports %s", fset.PositionFor(imported.Pos(), false), name)
+			}
+		}
+		if name == updateProbeImport && (imported.Name != nil ||
+			path != updateProbeServerEntry && path != updateProbeServerRole && path != updateProbeWorkerEntry) {
+			t.Errorf("%s: private update probe import outside its restricted entry", fset.PositionFor(imported.Pos(), false))
+		}
+	}
+}
+
+func updateProbeServerRoleBound(file *ast.File) bool {
+	for _, declaration := range file.Decls {
+		constant, ok := declaration.(*ast.GenDecl)
+		if !ok || constant.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range constant.Specs {
+			value := spec.(*ast.ValueSpec)
+			if len(value.Names) == 1 && value.Names[0].Name == "updateProbeServerRole" &&
+				len(value.Values) == 1 && admissionNodeText(value.Values[0]) == "probe.ServerRole" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkUpdateProbeReferences(t *testing.T, fset *token.FileSet, path, owner string, declaration ast.Node) {
+	t.Helper()
+	slash := strings.LastIndexByte(path, '/') + 1
+	directory, file := path[:slash], path[slash:]
+	var wrapper, role string
+	switch directory {
+	case "cmd/witself-server/":
+		wrapper, role = "runServerEntry", "updateProbeServerRole"
+	case "cmd/witself-worker/":
+		wrapper, role = "runWorkerEntry", "probe.WorkerRole"
+	default:
+		return
+	}
+	function, isFunction := declaration.(*ast.FuncDecl)
+	var allowedWrapper *ast.Ident
+	var allowedRunEntry *ast.SelectorExpr
+	main := isFunction && function.Recv == nil && file == "main.go" && owner == "main"
+	if isFunction && function.Recv == nil && function.Body != nil {
+		if file == "update_restricted_entry.go" && owner == wrapper {
+			allowedWrapper = function.Name
+			if body := function.Body.List; len(body) == 1 {
+				if ret, ok := body[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+					allowedRunEntry = updateProbeEntryForwarding(ret.Results[0], role)
+				}
+			}
+		}
+	}
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		switch expression := node.(type) {
+		case *ast.CallExpr:
+			if main && allowedWrapper == nil && len(expression.Args) == 2 && admissionNodeText(expression.Args[0]) == "nil" {
+				if id, ok := expression.Fun.(*ast.Ident); ok && id.Name == wrapper {
+					allowedWrapper = id
+				}
+			}
+		case *ast.Ident:
+			if expression.Name == wrapper && expression != allowedWrapper {
+				t.Errorf("%s: restricted entry %s is reachable outside the nil main call", fset.PositionFor(expression.Pos(), false), wrapper)
+			}
+		case *ast.SelectorExpr:
+			if id, ok := expression.X.(*ast.Ident); ok && id.Name == "probe" {
+				member := expression.Sel.Name
+				inEntry := (path == updateProbeServerEntry || path == updateProbeWorkerEntry) && owner == wrapper
+				allowed := inEntry && (member == "Request" || member == "RunEntry" && expression == allowedRunEntry ||
+					path == updateProbeWorkerEntry && member == "WorkerRole") ||
+					path == updateProbeServerRole && owner == "updateProbeServerRole"
+				if !allowed && (path == updateProbeServerEntry || path == updateProbeWorkerEntry || path == updateProbeServerRole) {
+					t.Errorf("%s: private proof member %s outside its role's restricted entry", fset.PositionFor(expression.Pos(), false), member)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func updateProbeEntryForwarding(expression ast.Expr, role string) *ast.SelectorExpr {
+	want := [...]string{role, "store.SchemaVersion", "store.SyncSchemaVersion", "restricted", "ordinary"}
+	call, ok := expression.(*ast.CallExpr)
+	if !ok || len(call.Args) != len(want) {
+		return nil
+	}
+	for index, arg := range call.Args {
+		if admissionNodeText(arg) != want[index] {
+			return nil
+		}
+	}
+	selector, _ := call.Fun.(*ast.SelectorExpr)
+	return selector
 }
 
 // The dark retained store and owner reader accept the actual pair hold. The

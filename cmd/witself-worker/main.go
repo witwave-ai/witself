@@ -109,7 +109,9 @@ type jobConfig struct {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(runWorkerEntry(nil, func() int {
+		return run(os.Args[1:])
+	}))
 }
 
 func run(args []string) int {

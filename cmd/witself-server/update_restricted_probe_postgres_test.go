@@ -648,7 +648,7 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	binding := fixtureProbeBinding()
+	binding := fixtureProbeBinding(updateProbeServerRole)
 	binding.Candidate = updateProbeCandidate{
 		Identity: "private-fixture-candidate", Database: f.name, Role: f.name,
 		DefaultAccount: probePostgresAccount, Marker: f.pg.marker,
@@ -690,7 +690,7 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 		// Give the caller the earlier live deadline so the probe's outer timeout
 		// delegates Deadline. An expired grant must return before the probe tries
 		// to derive a deadline from it, which would independently refuse the call.
-		shorter, cancel := context.WithTimeout(ctx, updateProbeTimeout/2)
+		shorter, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		defer cancel()
 		expiry = &probePostgresDeadlineObserver{Context: shorter, channel: ch}
 		ctx = expiry
@@ -720,9 +720,9 @@ func (f *probePostgresDatabase) run(t *testing.T, row string, want updateProbeOu
 			_ = conn.Conn.Close()
 			t.Fatal("transferred backend did not match fixture ownership")
 		}
-		return updateProbeSession{conn: conn, retained: retained}, nil
+		return updateProbeSession{Conn: conn, Retained: retained}, nil
 	}
-	got := runUpdateRestrictedProbe(ctx, binding, binding.Process, ch, acquire)
+	got := runFixtureProbe(ctx, updateProbeServerRole, binding, binding.Process, ch, acquire)
 	assertFixtureProbeOutcome(t, got, want)
 	if expiry != nil && expiry.checkedAfterTake {
 		t.Fatal("expired grant reached deadline setup instead of immediate refusal")
