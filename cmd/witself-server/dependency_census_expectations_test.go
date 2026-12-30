@@ -519,8 +519,9 @@ var censusPackageReviews = []censusReviewedPackage{
 	{"github.com/witwave-ai/witself/internal/localcell/lockfile", censusLinuxAMD64 | censusLinuxARM64, []censusSourceReview{
 		{censusEvaluated, censusLocal, "installation_path_unix.go:12, installation_record.go:17, lock.go:12,14,16, private_policy.go:46", "Creates six error sentinels. File and lock operations run only when called."},
 	}},
+	censusComputed("github.com/witwave-ai/witself/internal/localcell/update", "sql_evidence.go:15", "Creates an error sentinel. The package has no other work before it is called."),
 	{"github.com/witwave-ai/witself/internal/localcell/update/probe", censusLinuxAMD64 | censusLinuxARM64, []censusSourceReview{
-		{censusEvaluated, censusLocal, "link_linux.go:60", "Names the four turns of the private proof line. No line opens before a restricted program starts."},
+		{censusEvaluated, censusLocal, "link_linux.go:65", "Names the four turns of the private proof line. No line opens before a restricted program starts."},
 	}},
 	censusComputed("github.com/witwave-ai/witself/internal/placement", "policy.go:26", "Sets placement sentinels and policy data."),
 	censusComputed("github.com/witwave-ai/witself/internal/plans", "plans.go:289", "Sets plan rule inventories."),
@@ -529,7 +530,7 @@ var censusPackageReviews = []censusReviewedPackage{
 	censusComputed("github.com/witwave-ai/witself/internal/server", "server.go:1333, agent_email.go:54, metrics.go:164, transcript_redaction.go:16", "Constructs configuration errors and compiled filters. Route and metric operations execute from server construction or handling."),
 	censusComputed("github.com/witwave-ai/witself/internal/signuplegal", "protocol.go:30", "Compiles signup matchers and supplies protocol defaults."),
 	{"github.com/witwave-ai/witself/internal/store", censusAll, []censusSourceReview{
-		{censusEvaluated, censusLocal, "events.go:227, support.go:128,705, sync_archive_tables.go:28,39,63,73,130, sync_writer_inventory.go:16, local_runtime_archive.go:14,16, local_runtime_migrate.go:24,26, local_installation.go:20,22,24,26,28,30", "Builds error, event and transition collections, validates simple patterns and builds table metadata. SQL work runs in later methods."},
+		{censusEvaluated, censusLocal, "events.go:227, support.go:128,705, sync_archive_tables.go:28,39,63,73,130, sync_writer_inventory.go:16, local_runtime_archive.go:14,16, local_runtime_migrate.go:24,26, local_installation.go:20,22,24,26,28,30, migration_range.go:26,28", "Builds error, event, repair and transition collections, validates simple patterns and builds table metadata. SQL work runs in later methods."},
 		{censusEmbedded, censusCompiler, "migrate.go:18, sync_migrate.go:19, local_runtime_migrate.go:18, sync_proof.go:17", "Migration and proof inputs are compiler-filled. Later migration and verification code can consume them."},
 		{censusBlankImporter, censusImport, "migrate.go:13, sync_proof.go:6", "Selects pgx driver registration and enables embedding."},
 	}},
@@ -637,10 +638,10 @@ var censusInitializerReview = censusExpectation{
 	requiredTargets:    censusAll,
 	requiredRegistrars: censusRequiredRegistrars[:],
 	targets: []censusTargetReview{
-		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "b8034e812f41033e411a5a03"}}},
-		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "e864c6998285c5f930c9f92f"}}},
-		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "8569b3e952744a48944b9a65"}}},
-		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "93a329ce85da6c9252bb3542"}}},
+		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "d9c9e84552af36f77a39b0d4"}}},
+		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "6a1b96a4c1c84097eb3f3775"}}},
+		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "3ff3a567e877da580dbe48ca"}}},
+		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "29724ed4279f98a7a08e477e"}}},
 	},
 	packages:   censusPackageReviews,
 	registrars: censusRegistrarReviews,
