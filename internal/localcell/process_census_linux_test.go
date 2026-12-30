@@ -156,6 +156,59 @@ func (f *censusFake) run(ctx context.Context) (censusResult, error) {
 	return (&processSurvey{proc: f, root: f.root, uid: censusFakeUser, self: censusFakeSelf, owned: f.owned}).run(ctx)
 }
 
+func TestProcessSurveyUpdatePass(t *testing.T) {
+	const operation = censusFakeRoot + "/journal/updates/operation"
+	for _, row := range []struct {
+		name  string
+		setup func(*censusFake)
+		want  censusResult
+		lists int
+	}{
+		{"empty_pass_once", func(*censusFake) {}, censusResult{Answer: censusEmpty}, 1},
+		{"operation_root", func(f *censusFake) {
+			f.processesByID[200] = censusFakeOwn(operation+"-other/data", "/bin/other", "/bin/other")
+		}, censusResult{Answer: censusEmpty}, -1},
+		{"coordinator_excluded", func(f *censusFake) {
+			f.processesByID[censusFakeSelf].command += operation + "\x00"
+		}, censusResult{Answer: censusEmpty}, -1},
+		{"caller_included", func(f *censusFake) {
+			f.processesByID[censusFakeShell].command += operation + "\x00"
+		}, censusResult{Answer: censusFound, PID: censusFakeShell, Identity: "s", Fact: censusFactArgument}, -1},
+		{"unbound_child_included", func(f *censusFake) {
+			child := censusFakeOwn(operation, "/usr/bin/witself", "/proc/self/exe", updateProcessHelperArgument, censusFakeRoot)
+			child.parent = censusFakeSelf
+			f.processesByID[200] = child
+		}, censusResult{Answer: censusFound, PID: 200, Identity: "s", Fact: censusFactFolder}, -1},
+		{"nested_namespace", func(f *censusFake) {
+			f.namespace = "pid:[4026532705]"
+		}, censusResult{Answer: censusUnknown, Reason: censusReasonNamespace}, 0},
+		{"coordinator_identity_unreadable", func(f *censusFake) {
+			f.processesByID[censusFakeSelf].fail = map[string]error{"identity": syscall.EIO}
+		}, censusResult{Answer: censusUnknown, PID: censusFakeSelf, Reason: censusReasonProcess}, 0},
+		{"unreadable_process", func(f *censusFake) {
+			other := censusFakeOwn("/home/u", "/bin/other", "/bin/other")
+			other.fail = map[string]error{"status": syscall.EIO}
+			f.processesByID[200] = other
+		}, censusResult{Answer: censusUnknown, PID: 200, Reason: censusReasonProcess}, -1},
+		{"incomplete_list", func(f *censusFake) {
+			f.hideSelf = true
+		}, censusResult{Answer: censusUnknown, Reason: censusReasonProc}, -1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newCensusFake()
+			row.setup(f)
+			s := processSurvey{proc: f, root: operation, uid: censusFakeUser, self: censusFakeSelf}
+			got, err := s.runUpdatePass(t.Context())
+			if err != nil || got != row.want {
+				t.Fatalf("operation census said %+v (%v), want %+v", got, err, row.want)
+			}
+			if row.lists >= 0 && f.lists != row.lists {
+				t.Fatalf("operation census ran %d passes, want %d", f.lists, row.lists)
+			}
+		})
+	}
+}
+
 func TestProcessCensusAnswers(t *testing.T) {
 	const pg = censusFakeRoot + "/pg"
 	found := func(pid int, identity, fact string) censusResult {

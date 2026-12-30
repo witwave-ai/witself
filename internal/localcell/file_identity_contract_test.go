@@ -483,6 +483,15 @@ func TestFileIdentitySourceContract(t *testing.T) {
 			t.Fatal("update process observation must compare the creation identity and both executable identity fields")
 		}
 	})
+	t.Run("update_exit_pidfd_order", func(t *testing.T) {
+		const handle = "fd, err := unix.PidfdOpen(pid, 0)"
+		const identity = "seen, alive, err := inspect(pid)"
+		source := strings.ReplaceAll(string(sources["update_exit_linux.go"]), "\r\n", "\n")
+		if strings.Count(source, handle) != 1 || strings.Count(source, identity) != 1 ||
+			strings.Index(source, handle) >= strings.Index(source, identity) {
+			t.Fatal("update departure must open a fresh pidfd before rereading its creation identity")
+		}
+	})
 	_, inventory := fileIdentityInventory(sources, fileIdentityExpected)
 	problems := append(inventory, fileIdentityPinnedSites(sources, fileIdentitySites)...)
 	for _, problem := range problems {

@@ -117,6 +117,21 @@ func (s *processSurvey) runWithHold(ctx context.Context, checkHold func(context.
 	return result, err
 }
 
+// runUpdatePass checks the operation's private root once after the permit
+// observations. Only this coordinator may be excluded, even if another
+// process that names the operation is its parent or child.
+func (s *processSurvey) runUpdatePass(ctx context.Context) (censusResult, error) {
+	if reason := s.blind(); reason != "" {
+		return censusResult{Answer: censusUnknown, Reason: reason}, nil
+	}
+	identity, alive, err := s.proc.identity(s.self)
+	if err != nil || !alive || identity == "" {
+		return censusResult{Answer: censusUnknown, PID: s.self, Reason: censusReasonProcess}, nil
+	}
+	s.family = map[int]string{s.self: identity}
+	return s.pass(ctx)
+}
+
 // blind names the reason why /proc cannot show every process of this user. A
 // nested process namespace shows only its own. hidepid hides or closes the
 // processes of other users, and with them those of this user that are not

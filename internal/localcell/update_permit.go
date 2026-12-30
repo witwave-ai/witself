@@ -31,6 +31,8 @@ type updatePermitScope struct {
 type updatePermitIntent struct {
 	Scope                                                 updatePermitScope
 	Role, Program, ProgramDigest, Endpoint, Boot, Attempt string
+	ParentPID                                             int    `json:",omitempty"`
+	ParentIdentity                                        string `json:",omitempty"`
 }
 
 type updatePermitBinding struct {
@@ -91,6 +93,11 @@ func classifyUpdatePermit(scope updatePermitScope, attempt string, raw [3][]byte
 		!slices.Contains(strings.Fields("helper migrator postmaster server worker recovery"), i.Role) ||
 		len(i.ProgramDigest) != 64 || strings.Trim(i.ProgramDigest, "0123456789abcdef") != "" {
 		return updatePermitObservation{}
+	}
+	if i.ParentPID != 0 || i.ParentIdentity != "" {
+		if _, ok := update.PreparationWitnessFromLinuxLease(i.Boot, i.ParentIdentity, i.ParentPID); !ok {
+			return updatePermitObservation{}
+		}
 	}
 	if raw[1] == nil && raw[2] == nil {
 		seen.State = updatePermitIntentOnly
@@ -209,13 +216,11 @@ func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitI
 	raw, _ := json.Marshal(intent)
 	scope := intent.Scope
 	dir := updatePermitDir(s.cell.cfg.Root, scope.Operation)
-	if dir == "" || classifyUpdatePermit(scope, intent.Attempt, [3][]byte{raw}).State != updatePermitIntentOnly {
+	if dir == "" || intent.ParentPID <= 0 || classifyUpdatePermit(scope, intent.Attempt, [3][]byte{raw}).State != updatePermitIntentOnly {
 		return errUpdateStoreRecord
 	}
 	operation := filepath.Dir(dir)
-	prepared, err := readUpdateStoreBytes(ctx, filepath.Join(operation, "preparation.json"))
-	p, decodeErr := s.decodeUpdatePreparation(prepared)
-	if err != nil || decodeErr != nil || scope != (updatePermitScope{p.Initial.Scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data}) ||
+	if !s.checkUpdatePermitScope(ctx, operation, scope) ||
 		!s.checkUpdateStore(ctx) || privateDir(dir, true) != nil || syncDirectory(operation) != nil {
 		return errUpdateStoreRecord
 	}
@@ -225,6 +230,12 @@ func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitI
 		return errUpdateStoreRecord
 	}
 	return s.ensureUpdateStoreRecord(ctx, filepath.Join(attemptDir, updatePermitFiles[0]), raw)
+}
+
+func (s updateStore) checkUpdatePermitScope(ctx context.Context, operation string, scope updatePermitScope) bool {
+	prepared, err := readUpdateStoreBytes(ctx, filepath.Join(operation, "preparation.json"))
+	p, decodeErr := s.decodeUpdatePreparation(prepared)
+	return err == nil && decodeErr == nil && scope == (updatePermitScope{p.Initial.Scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data})
 }
 
 func (s updateStore) writeUpdatePermit(ctx context.Context, intent updatePermitIntent, record any) (string, error) {

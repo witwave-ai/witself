@@ -79,6 +79,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"process_census_linux.go", "Cell", "processCensus"}:               true,
 		{"process_census_linux.go", "Cell", "processSurvey"}:               true,
 		{"process_census_linux.go", "processSurvey", "runWithHold"}:        true,
+		{"process_census_linux.go", "processSurvey", "runUpdatePass"}:      true,
 		{"update_hold_linux.go", "UpdateHold", "MarkPublicationAttempted"}: true,
 		{"update_hold_linux.go", "UpdateHold", "PublicationAttempted"}:     true,
 		{"drill_reserve_linux.go", "", "updateReserveVolume"}:              true,
@@ -102,7 +103,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_barrier.go", "update_capacity.go", "update_cold.go", "update_cold_linux.go", "update_progress.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go":
+			"update_barrier.go", "update_capacity.go", "update_cold.go", "update_cold_linux.go", "update_progress.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go":
 			return true
 		default:
 			return false
@@ -255,6 +256,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			})
 		}
 		for _, declaration := range file.Decls {
+			violations = append(violations, updateExitProofViolations(name, declaration)...)
 			switch declaration := declaration.(type) {
 			case *ast.FuncDecl:
 				if declaration.Name.Name == "Update" || declaration.Name.Name == "repairUpdate" {
@@ -320,6 +322,41 @@ func isUpdateFilePresent(sources map[string]*ast.File) bool {
 	return false
 }
 
+// Only the attempt sweep can author a proof of departure. Its result may
+// carry the proof's type, while every other use is refused.
+func updateExitProofViolations(name string, declaration ast.Decl) []string {
+	const file, proof = "update_exit_linux.go", "updateAllGone"
+	var violations []string
+	referencesDeclarations(declaration, func(owner string, node ast.Node) {
+		var allowed ast.Node
+		if name == file {
+			switch node := node.(type) {
+			case *ast.TypeSpec:
+				switch owner {
+				case proof:
+					allowed = node.Name
+				case "updateExitResult":
+					allowed = node.Type
+				}
+			case *ast.FuncDecl:
+				if owner == "(updateStore).proveUpdateExitWith" {
+					return
+				}
+			}
+		}
+		ast.Inspect(node, func(child ast.Node) bool {
+			if child == allowed {
+				return false
+			}
+			if identifier, ok := child.(*ast.Ident); ok && identifier.Name == proof {
+				violations = append(violations, name+": "+owner+" can author an update departure proof")
+			}
+			return true
+		})
+	})
+	return violations
+}
+
 // Keep update execution unreachable. The eight existing admissions, health and
 // the negative scheduling observation have individually pinned owner holds.
 func TestUpdateFoundationsRemainUnwired(t *testing.T) {
@@ -363,6 +400,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"body_direct_call", `func shipped(c *Cell) { _ = c.maintenanceFenceAllows(0) }`, "", true},
 		{"shipped_log_reader", `func shipped(c *Cell) { c.readUpdateLog() }`, "", true},
 		{"shipped_held_census", `func shipped(s *processSurvey) { s.runWithHold(nil, nil) }`, "", true},
+		{"shipped_update_exit", `func shipped(s updateStore) { _ = s.proveUpdateExit }`, "", true},
+		{"shipped_update_census", `func shipped(s *processSurvey) { _ = s.runUpdatePass }`, "", true},
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
@@ -383,9 +422,10 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sources := map[string]string{
-				"update_fence.go": foundation + tc.extraFoundation,
-				"update_log.go":   "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
-				"shipped.go":      "package localcell\n" + tc.shipped,
+				"update_fence.go":      foundation + tc.extraFoundation,
+				"update_log.go":        "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
+				"update_exit_linux.go": "package localcell\nfunc (s updateStore) proveUpdateExit() {}\n",
+				"shipped.go":           "package localcell\n" + tc.shipped,
 			}
 			for _, ending := range []string{"LF", "CRLF"} {
 				t.Run(ending, func(t *testing.T) {
@@ -431,6 +471,35 @@ func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
 					}
 				} else if len(violations) != 0 {
 					t.Fatalf("reviewed UpdateHold type was refused: %v", violations)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateFoundationGuardDepartureProof(t *testing.T) {
+	const clean = `package localcell
+type updateAllGone struct{}
+type updateExitResult struct{ gone *updateAllGone }
+func (s updateStore) proveUpdateExit() updateExitResult { return s.proveUpdateExitWith() }
+func (s updateStore) proveUpdateExitWith() updateExitResult { return updateExitResult{gone: &updateAllGone{}} }
+`
+	for _, row := range []struct{ name, path, extra, want string }{
+		{"sweep", "update_exit_linux.go", "", ""},
+		{"same_file", "update_exit_linux.go", "\nfunc forged() { _ = &updateAllGone{} }\n", "update_exit_linux.go: forged can author an update departure proof"},
+		{"other_foundation", "update_log.go", "package localcell\nfunc forged() { _ = new(updateAllGone) }\n", "update_log.go: forged can author an update departure proof"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n", "update_exit_linux.go": clean}
+			sources[row.path] += row.extra
+			var want []string
+			if row.want != "" {
+				want = []string{row.want}
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				violations := updateFoundationViolations(referencesEnding(sources, ending))
+				if !slices.Equal(violations, want) {
+					t.Fatalf("want departure proof guard findings %v, got %v", want, violations)
 				}
 			}
 		})

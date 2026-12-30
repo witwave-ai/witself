@@ -44,10 +44,16 @@ func newUpdateProcessFixture(t *testing.T) updateProcessFixture {
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
 	boot, err := serviceBootID()
 	updateHoldCheck(t, err)
+	parent := os.Getpid()
+	identity, alive, err := processIdentity(parent)
+	if err != nil || !alive {
+		t.Fatal("could not identify the fixture coordinator")
+	}
 	f := updateProcessFixture{s, updatePermitIntent{
 		Scope: updatePermitScope{Installation: s.scope.InstallationID, Operation: p.OperationID,
 			Generation: p.Initial.Counter, Candidate: p.Data},
 		Role: "helper", Program: "candidate", Endpoint: "private-endpoint", Boot: boot, Attempt: "attempt_aaaaaaaaaaaaaaaa",
+		ParentPID: parent, ParentIdentity: identity,
 	}}
 	updateHoldCheck(t, os.Mkdir(s.cell.path(f.intent.Endpoint), 0o700))
 	f.intent.ProgramDigest = copyUpdateProcessTestImage(t, f.program())
@@ -285,14 +291,28 @@ func TestUpdateProcessCuts(t *testing.T) {
 			if (pid > 0) != (row.stage != "intent" && row.stage != "held") {
 				t.Fatal("cut disagreed with the expected start boundary")
 			}
+			var orphan censusProcess
 			if pid > 0 {
 				fd, err := unix.PidfdOpen(pid, 0)
 				updateHoldCheck(t, err)
+				orphan = censusProcess{pid: pid, fd: fd}
 				t.Cleanup(func() {
 					_ = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
 					_ = unix.Close(fd)
 					reapUpdateProcess(t, pid, "")
 				})
+			}
+			if row.stage == "opened" {
+				// The opened message precedes the binding. Stop the real helper
+				// at the barrier so it cannot read EOF before recovery sees it.
+				orphan.signal(t, unix.SIGSTOP)
+				waitUpdateProcessStopped(t, pid)
+				parent, alive, err := processIdentity(cmd.Process.Pid)
+				updateHoldCheck(t, err)
+				intent := f.read(t, updatePermitIntentOnly).Intent
+				if !alive || intent.ParentPID != cmd.Process.Pid || intent.ParentIdentity != parent {
+					t.Fatal("unbound attempt did not record the actual barrier owner")
+				}
 			}
 			updateHoldCheck(t, cmd.Process.Kill())
 			var exited *exec.ExitError
@@ -302,6 +322,9 @@ func TestUpdateProcessCuts(t *testing.T) {
 			view := f.read(t, row.state)
 			if (row.state == updatePermitBound || row.state == updatePermitPermitted) && view.Binding.PID != pid {
 				t.Fatal("cut did not preserve the identity-bound child")
+			}
+			if row.stage == "opened" {
+				assertUpdateProcessOrphan(t, f, orphan)
 			}
 			if row.runs {
 				if effect := waitUpdateProcessEffect(t, f.marker()); effect.PID != pid {
@@ -314,6 +337,59 @@ func TestUpdateProcessCuts(t *testing.T) {
 				assertUpdateProcessNoEffect(t, f.marker())
 			}
 		})
+	}
+}
+
+func waitUpdateProcessStopped(t *testing.T, pid int) {
+	t.Helper()
+	path := filepath.Join("/proc", strconv.Itoa(pid), "status")
+	deadline := time.Now().Add(updateProcessTestLimit)
+	for time.Now().Before(deadline) {
+		status, err := (processCensusProc{}).read(path)
+		updateHoldCheck(t, err)
+		if state := statusField(status, "State"); len(state) > 0 && state[0] == "T" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("unbound helper did not stop at its barrier")
+}
+
+func assertUpdateProcessOrphan(t *testing.T, f updateProcessFixture, orphan censusProcess) {
+	t.Helper()
+	var reader processCensusReader = processCensusProc{}
+	if namespace, err := reader.link("/proc/self/ns/pid"); err == nil && namespace != processInitialNamespace {
+		// Every fixture process is in this namespace. The real /proc reader
+		// still must find the orphan from its operation directory.
+		reader = censusWholeNamespace{}
+	}
+	survey := f.store.cell.processSurvey(reader)
+	survey.root = f.store.cell.path("journal", "updates", f.intent.Scope.Operation)
+	seen, err := survey.runUpdatePass(t.Context())
+	updateHoldCheck(t, err)
+	if seen.Answer != censusFound || seen.PID != orphan.pid || seen.Fact != censusFactFolder {
+		t.Fatalf("operation census did not identify the exact unbound orphan by its working directory: %s / %s", seen.Answer, seen.Fact)
+	}
+	store := openUpdateStoreFixture(t, f.store.cell)
+	noSignal := func(int, unix.Signal, *unix.Siginfo, int) error {
+		t.Fatal("departure proof tried to signal the unbound helper")
+		return nil
+	}
+	prove := func() updateExitResult {
+		return store.proveUpdateExitWith(t.Context(), f.intent.Scope, updateExitAbort, survey, noSignal, updateProcessTestLimit)
+	}
+	if result := prove(); result.allGone != nil || result.attempt != f.intent.Attempt {
+		t.Fatal("departure proof did not name the unbound attempt still waiting at its barrier")
+	}
+	orphan.signal(t, unix.SIGCONT)
+	if !orphan.gone(updateProcessTestLimit) {
+		t.Fatal("unbound orphan did not exit after its parent's barrier pipe closed")
+	}
+	reapUpdateProcess(t, orphan.pid, f.marker())
+	result := prove()
+	proof := result.allGone
+	if proof == nil || proof.scope != f.intent.Scope || len(proof.attempts) != 1 || proof.attempts[0] != f.intent.Attempt {
+		t.Fatalf("departure proof did not cover the exact unbound attempt after its orphan exited: %v", result.state)
 	}
 }
 

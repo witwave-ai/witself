@@ -16,6 +16,7 @@ func updatePermitFixtureIntent() updatePermitIntent {
 		Scope: updatePermitScope{Installation: "installation", Operation: "operation", Generation: 8, Candidate: "candidate"},
 		Role:  "server", Program: "payload/next/server", ProgramDigest: strings.Repeat("a", 64), Endpoint: "run/candidate",
 		Boot: "linux:993dec2a-a76a-43a5-a4a2-639b6af30237", Attempt: "attempt_aaaaaaaaaaaaaaaa",
+		ParentPID: 700, ParentIdentity: "linux:993dec2a-a76a-43a5-a4a2-639b6af30237:63",
 	}
 }
 
@@ -83,6 +84,8 @@ func TestUpdatePermitClassification(t *testing.T) {
 		{"bad_digest_length", func(i *updatePermitIntent) { i.ProgramDigest = "a" }},
 		{"bad_digest_encoding", func(i *updatePermitIntent) { i.ProgramDigest = strings.Repeat("A", 64) }},
 		{"bad_boot", func(i *updatePermitIntent) { i.Boot = "linux:unknown" }},
+		{"missing_parent", func(i *updatePermitIntent) { i.ParentPID = 0 }},
+		{"foreign_parent_birth", func(i *updatePermitIntent) { i.ParentIdentity = "linux:79010110-1192-45ef-a0a7-1b48a7f60f35:63" }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			foreign := intent
@@ -100,6 +103,14 @@ func TestUpdatePermitClassification(t *testing.T) {
 			if got := classifyUpdatePermit(i.Scope, i.Attempt, updatePermitFixtureRecords(t, i)); got.State != updatePermitPermitted {
 				t.Fatalf("admitted role %s rejected", role)
 			}
+		}
+	})
+	t.Run("legacy_parent_absent", func(t *testing.T) {
+		i := intent
+		i.ParentPID, i.ParentIdentity = 0, ""
+		raw := updatePermitFixtureRecords(t, i)
+		if got := classifyUpdatePermit(i.Scope, i.Attempt, raw); got.State != updatePermitPermitted {
+			t.Fatal("legacy permission did not retain its valid binding")
 		}
 	})
 }

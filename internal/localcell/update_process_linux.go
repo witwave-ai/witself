@@ -72,6 +72,12 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	if err != nil || len(packet) > updateProcessMaxBytes || len(args) == 0 {
 		return p, errUpdateProcess
 	}
+	intent.ParentPID = os.Getpid()
+	identity, alive, err := processIdentity(intent.ParentPID)
+	if err != nil || !alive {
+		return p, errUpdateProcess
+	}
+	intent.ParentIdentity = identity
 	if err := s.beginUpdatePermit(ctx, intent); err != nil {
 		return p, err
 	}
@@ -99,7 +105,7 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	pidfd := -1
 	cmd := exec.Command("/proc/self/exe", updateProcessHelperArgument, s.cell.cfg.Root, intent.Scope.Operation, intent.Attempt)
 	cmd.Env, cmd.Stdin, cmd.ExtraFiles = []string{}, input, []*os.File{output}
-	cmd.Dir = s.cell.cfg.Root
+	cmd.Dir = s.cell.path("journal", "updates", intent.Scope.Operation)
 	cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd}
 	if cmd.Start() != nil {
 		return p, errUpdateProcess

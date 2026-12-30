@@ -52,6 +52,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_barrier.go:(*Cell).readUpdateBarrierBoot:openPrivateReader"}},
 	{"update_process_pidfd_lookup", [][4]string{{"update_process_linux.go", "after", "p.PID = cmd.Process.Pid\n", "\t_, _ = unix.PidfdOpen(p.PID, 0)\n"}},
 		[]string{"ref:update_process_linux.go:launchUpdateProcess:golang.org/x/sys/unix.PidfdOpen"}},
+	{"update_process_pidfd_signal_outside_exit", [][4]string{{"update_process_linux.go", "append", "", "\nvar signalWithoutDepartureProof = unix.PidfdSendSignal\n"}},
+		[]string{"ref:update_process_linux.go:signalWithoutDepartureProof:golang.org/x/sys/unix.PidfdSendSignal"}},
 	{"update_cold_pair_as_host", [][4]string{{"update_cold_linux.go", "append", "", "\nvar _ = updateColdSource{hostSession: updateColdPairHold(nil)}\n"}},
 		[]string{"types:linux:update_cold_linux.go"}},
 	{"update_cold_host_as_pair", [][4]string{{"update_cold_linux.go", "append", "", "\nvar _ = updateColdSource{hold: updateColdHostSession(nil)}\n"}},
