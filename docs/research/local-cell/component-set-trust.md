@@ -336,12 +336,13 @@ the highest numbered core migration embedded in the tool, as returned by
 separately. They do not appear in this format.
 
 `checksums_sha256` is the SHA-256 over the exact bytes of the signed
-`component-set-checksums.txt`. This file lists the five archives, the SBOM and
-the license. Each line contains a lowercase SHA-256 digest, two spaces, a
-plain file name and a line feed. Names are unique. Exclude the set, its
-signature envelope and all other names beginning with `component-set.json` to
-avoid a circular dependency. No verifier compares `checksums_sha256` with the
-checksum file, so the release step must perform this comparison.
+`component-set-checksums.txt`. This file lists the five archives, the SBOM of
+each, the SBOM of the set and the license. Each line contains a lowercase
+SHA-256 digest, two spaces, a plain file name and a line feed. Names are
+unique. Exclude the set, its signature envelope and all other names beginning
+with `component-set.json` to avoid a circular dependency. No verifier compares
+`checksums_sha256` with the checksum file, so the release step must perform
+this comparison.
 
 Run `go run ./tools/component-manifest`. No command is a shipped release product.
 `keygen --out DIR --label TEST-ONLY-<name>` writes fixture-only RSA-3072 keys;
