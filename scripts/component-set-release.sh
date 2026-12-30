@@ -372,8 +372,8 @@ prove_handover() {
   local leaf row status=0
   (
     cd "$root" || exit 1
-    GOFLAGS=-mod=readonly WITSELF_HANDOVER_TREE="$tree_path" WITSELF_HANDOVER_PACK="$pack_path" \
-      go test -json -count=1 -timeout=15m -run '^TestHostHandoverRelease$' ./internal/localcell/install
+    WITSELF_HANDOVER_TREE="$tree_path" WITSELF_HANDOVER_PACK="$pack_path" \
+      go test -mod=readonly -json -count=1 -timeout=15m -run '^TestHostHandoverRelease$' ./internal/localcell/install
   ) 3>&- > "$stream" 2> "$scratch/handover.err" || status=$?
   for leaf in own previous marked repeated bad_marker other exec_failure; do
     row=$suite/$leaf

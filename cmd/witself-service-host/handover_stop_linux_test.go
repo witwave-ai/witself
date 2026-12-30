@@ -31,18 +31,29 @@ func TestMain(m *testing.M) {
 		if err == nil && filepath.Base(executable) == "witself-service-host" {
 			mode := os.Getenv("WITSELF_TEST_HANDOVER_STOP")
 			if mode == "images" {
-				os.Exit(hostImageProbe(executable))
+				exitProbe(hostImageProbe(executable))
 			}
 			if os.Args[0] == executable {
 				if slices.Equal(os.Environ(), []string{stopProbeEnv}) {
-					os.Exit(hostStopJoinProbe())
+					exitProbe(hostStopJoinProbe())
 				}
-				os.Exit(hostExecutionProbe(mode, executable))
+				exitProbe(hostExecutionProbe(mode, executable))
 			}
-			os.Exit(90)
+			exitProbe(90)
 		}
 	}
 	os.Exit(m.Run())
+}
+
+// exitProbe ends a probe. In a test binary built for coverage, os.Exit runs hooks
+// that write a warning to stderr unless GOCOVERDIR is set, and the tests compare a
+// probe's streams and environment byte for byte. The warning is all that is skipped:
+// a data race is written to stderr when it is found.
+func exitProbe(code int) {
+	if testing.CoverMode() != "" {
+		syscall.Exit(code)
+	}
+	os.Exit(code)
 }
 
 func hostStopJoinProbe() int {
