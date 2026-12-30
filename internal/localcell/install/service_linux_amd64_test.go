@@ -114,7 +114,7 @@ func serviceWriteBinding(t *testing.T, root string, record servicebinding.Record
 	removeBinding(t, root, raw)
 }
 
-func servicePreCut(t *testing.T, root string) {
+func serviceUseGenerationMember(t *testing.T, root string) {
 	t.Helper()
 	d := serviceDescriptor(t, root)
 	name := serviceActiveRecord(t, root).Generation
@@ -411,8 +411,8 @@ func TestServiceAdmission(t *testing.T) {
 			if got.MayHaveChanged != tc.changed {
 				t.Fatalf("MayHaveChanged=%t, want %t", got.MayHaveChanged, tc.changed)
 			}
-			if tc.name == "other-generation" && got.DescriptorKind != ServiceDescriptorPreCut {
-				t.Fatal("member-path descriptor did not get the pre-cut kind")
+			if tc.name == "other-generation" && got.DescriptorKind != ServiceDescriptorUnknown {
+				t.Fatal("refused generation-member descriptor did not get the unknown kind")
 			}
 			if !executed && !maps.Equal(before, serviceTree(t, root)) {
 				t.Fatal("refusal changed tree")
@@ -664,18 +664,17 @@ func TestServicePreCut(t *testing.T) {
 		name     string
 		register bool
 		want     ServiceReason
-		kind     ServiceDescriptorKind
 	}{
-		{"stopped", false, ServiceConflict, ServiceDescriptorPreCut},
-		{"host_held", false, ServiceConflict, ServiceDescriptorPreCut},
-		{"faulted", false, ServiceConflict, ServiceDescriptorPreCut},
-		{"maintenance", false, ServiceConflict, ServiceDescriptorPreCut},
-		{"legacy_args", false, ServiceConflict, ServiceDescriptorPreCut},
-		{"empty_gen", false, ServiceConflict, ServiceDescriptorPreCut},
-		{"owner_held", false, ServiceBusy, ServiceDescriptorUnknown},
-		{"register", true, ServiceConflict, ServiceDescriptorPreCut},
-		{"registered", true, ServiceConflict, ServiceDescriptorPreCut},
-		{"other_login", true, ServiceConflict, ServiceDescriptorUnknown},
+		{"stopped", false, ServiceConflict},
+		{"host_held", false, ServiceConflict},
+		{"faulted", false, ServiceConflict},
+		{"maintenance", false, ServiceConflict},
+		{"legacy_args", false, ServiceConflict},
+		{"empty_gen", false, ServiceConflict},
+		{"owner_held", false, ServiceBusy},
+		{"register", true, ServiceConflict},
+		{"registered", true, ServiceConflict},
+		{"other_login", true, ServiceConflict},
 	} {
 		for _, binding := range []string{"right", "absent"} {
 			t.Run(row.name+"/"+binding, func(t *testing.T) {
@@ -684,9 +683,10 @@ func TestServicePreCut(t *testing.T) {
 				removeLogin(t, r.Root)
 				c := serviceDefaults()
 				removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
-				servicePreCut(t, r.Root)
+				serviceUseGenerationMember(t, r.Root)
 				changeServiceBinding(t, r.Root, binding)
 				d := serviceDescriptor(t, r.Root)
+				var registrationPaths []string
 				switch row.name {
 				case "host_held":
 					removeHeld(t, r.Root, ".service-host.lock")
@@ -704,7 +704,15 @@ func TestServicePreCut(t *testing.T) {
 					d.DesiredState = "running"
 					d.Revision = 2
 					paths := plannedPaths(testServiceManager{}, d)
-					removeWrite(t, r.Root, registrationRecord, []byte("v1\x00"+paths.unit+"\x00"+paths.link))
+					removeWrite(t, r.Root, registrationRecord, []byte(paths.encode()))
+					rendered, err := localcell.RenderSystemdUserUnit(d)
+					removeMust(t, err)
+					removeMust(t, os.MkdirAll(filepath.Dir(paths.link), 0700))
+					fixtureWrite(t, paths.unit, rendered)
+					removeMust(t, os.Symlink(paths.unit, paths.link))
+					registrationPaths = []string{paths.unit, paths.link, filepath.Join(r.Root, removeDescriptor),
+						filepath.Join(r.Root, registrationRecord), filepath.Join(r.Root, "manifest.json"),
+						filepath.Join(r.Root, repairEntryName), filepath.Join(r.Root, repairBinding)}
 					removeHeld(t, r.Root, ".service-host.lock")
 					c.status = func(context.Context, string) (StatusResult, error) {
 						return StatusResult{InstallationID: r.InstallationID, Ready: true, State: "running", Endpoint: "ready"}, nil
@@ -715,26 +723,28 @@ func TestServicePreCut(t *testing.T) {
 				if row.name != "owner_held" {
 					removeJSON(t, r.Root, removeDescriptor, d)
 				}
+				registration := managedSnapshot(t, registrationPaths)
 				before := serviceTree(t, r.Root)
 				c.pause = func(context.Context, time.Duration) {}
 				c.manager = func() localcell.ServiceAdapter {
 					return testServiceManager{inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
-						t.Fatal("pre-cut descriptor reached manager inspection")
+						t.Fatal("generation-member descriptor reached manager inspection")
 						return localcell.ServiceObservation{}, nil
 					}}
 				}
 				c.mainPID = func(context.Context, string) int {
-					t.Fatal("pre-cut descriptor queried the unit's main process")
+					t.Fatal("generation-member descriptor queried the unit's main process")
 					return 0
 				}
 				c.prepare = func(context.Context, string, string) error {
-					t.Fatal("pre-cut descriptor reached preparation")
+					t.Fatal("generation-member descriptor reached preparation")
 					return nil
 				}
 				got, err := c.run(t.Context(), r.Root, row.register)
-				if err != row.want || got.MayHaveChanged || got.DescriptorKind != row.kind || !maps.Equal(before, serviceTree(t, r.Root)) {
-					t.Fatalf("pre-cut refusal got %+v, %v", got, err)
+				if err != row.want || got.MayHaveChanged || got.DescriptorKind != ServiceDescriptorUnknown || !maps.Equal(before, serviceTree(t, r.Root)) {
+					t.Fatalf("generation-member refusal got %+v, %v", got, err)
 				}
+				managedUnchanged(t, registration, "generation-member descriptor refusal")
 			})
 		}
 	}
@@ -892,7 +902,7 @@ func TestServiceDescriptorRefusals(t *testing.T) {
 			case "member_elsewhere":
 				d.Payload.Host = fixtureServiceMember(root+".other", serviceActiveRecord(t, root).Generation)
 			case "member_root", "member_id", "member_adapter":
-				servicePreCut(t, root)
+				serviceUseGenerationMember(t, root)
 				d = serviceDescriptor(t, root)
 				switch name {
 				case "member_root":
@@ -913,7 +923,7 @@ func TestServiceDescriptorRefusals(t *testing.T) {
 			case "damaged":
 				removeMust(t, os.WriteFile(path, []byte("{"), 0600))
 			case "damaged_precut":
-				servicePreCut(t, root)
+				serviceUseGenerationMember(t, root)
 				raw := append(fixtureBytes(t, path), []byte("{}")...)
 				removeMust(t, os.WriteFile(path, raw, 0600))
 			case "link":

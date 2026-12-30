@@ -210,12 +210,6 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 	}
 	d, err := s.descriptor()
 	if err != nil {
-		// A failed JSON read can leave partially decoded fields.
-		ownershipConflict := err == ServiceConflict || errors.Is(err, localcell.ErrServiceOwnershipConflict)
-		if root, _, ok := hostentry.ExecutableLayout(d.Payload.Host); ownershipConflict && ok && root == s.root &&
-			d.Root == s.root && d.InstallationID == s.result.InstallationID && d.Adapter == "systemd-user" {
-			s.result.DescriptorKind = ServiceDescriptorPreCut
-		}
 		return false, ServiceConflict
 	}
 	s.result.DescriptorKind = ServiceDescriptorCut
@@ -383,7 +377,7 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 		return err
 	}
 	if !register {
-		return s.replace(ctx, fresh.Payload.Host)
+		return s.replace(ctx, fresh.Payload.Host, fresh.InstallationID)
 	}
 	// The handoff lock has held since the descriptor was confirmed.
 	if _, err := recordRegistration(ctx, plan.Spec, s.adapter, s.launchWait, func() error { return nil }); err != nil {
@@ -710,7 +704,7 @@ func socketPeer(ctx context.Context, root string) int {
 	return pid
 }
 
-func (s *serviceLaunch) replace(ctx context.Context, host string) error {
+func (s *serviceLaunch) replace(ctx context.Context, host, installationID string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var saved unix.Sigset_t
@@ -721,7 +715,12 @@ func (s *serviceLaunch) replace(ctx context.Context, host string) error {
 	if protectDescriptors(s.closeRange) != nil {
 		return ServiceExecFailed
 	}
-	environment := []string{"WITSELF_RUNTIME=local", "HOME=" + os.Getenv("HOME"), "USER=" + os.Getenv("USER")}
+	environment := []string{
+		"WITSELF_RUNTIME=local",
+		localcell.ServiceInstallationEnvironment + "=" + installationID,
+		"HOME=" + os.Getenv("HOME"),
+		"USER=" + os.Getenv("USER"),
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

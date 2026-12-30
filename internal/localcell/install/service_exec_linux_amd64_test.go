@@ -68,6 +68,18 @@ func serviceLease(t *testing.T, root string, pid int, id string) {
 	}
 }
 
+func wantServiceExecEnvironment(id, home, user string) []string {
+	return []string{"WITSELF_RUNTIME=local", "WITSELF_LOCALCELL_INSTALLATION=" + id, "HOME=" + home, "USER=" + user}
+}
+
+func checkServiceExecEnvironment(t *testing.T, proc, id string) {
+	t.Helper()
+	want := strings.Join(wantServiceExecEnvironment(id, os.Getenv("HOME"), os.Getenv("USER")), "\x00") + "\x00"
+	if string(fixtureBytes(t, filepath.Join(proc, "environ"))) != want {
+		t.Fatal("exec child environment differs from the four launch values")
+	}
+}
+
 func TestServiceExec(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "")
 	if os.Getenv("LC_EXEC_PROBE") == "1" {
@@ -101,7 +113,7 @@ func TestServiceExec(t *testing.T) {
 				called = true
 				return unix.ENOEXEC
 			}
-			if err := s.replace(ctx, "host"); err != tc.want || called {
+			if err := s.replace(ctx, "host", removeID); err != tc.want || called {
 				t.Fatalf("replace returned %v, want %v without exec, called=%t", err, tc.want, called)
 			}
 		})
@@ -199,8 +211,11 @@ func TestServiceExec(t *testing.T) {
 		called := false
 		c.exec = func(path string, argv, environment []string) error {
 			called = true
-			if path != filepath.Join(r.Root, repairEntryName) || !slices.Equal(argv, []string{path}) || !slices.Equal(environment, []string{"WITSELF_RUNTIME=local", "HOME=" + os.Getenv("HOME"), "USER=synthetic"}) {
-				t.Fatal("exec argv or environment mismatch")
+			if path != filepath.Join(r.Root, repairEntryName) || !slices.Equal(argv, []string{path}) {
+				t.Fatal("exec path or argv mismatch")
+			}
+			if !slices.Equal(environment, wantServiceExecEnvironment(r.InstallationID, os.Getenv("HOME"), "synthetic")) {
+				t.Fatal("exec environment mismatch")
 			}
 			serviceGuards(t, r.Root, true, true)
 			serviceGuard(t, r.Root, ".owner.lock", false)
@@ -284,6 +299,7 @@ func TestServiceExec(t *testing.T) {
 		if string(fixtureBytes(t, filepath.Join(proc, "cmdline"))) != entry+"\x00" {
 			t.Fatal("extra exec arguments")
 		}
+		checkServiceExecEnvironment(t, proc, r.InstallationID)
 		fds, err := os.ReadDir(filepath.Join(proc, "fd"))
 		removeMust(t, err)
 		for _, fd := range fds {
@@ -312,7 +328,10 @@ func TestServiceExec(t *testing.T) {
 	}
 	t.Run("probe", func(t *testing.T) { probe(t, true, true) })
 	t.Run("probe_fresh", func(t *testing.T) { probe(t, false, true) })
-	t.Run("probe_clean", func(t *testing.T) { probe(t, false, false) })
+	t.Run("probe_clean", func(t *testing.T) {
+		t.Setenv("WITSELF_LOCALCELL_INSTALLATION", "foreign-installation")
+		probe(t, false, false)
+	})
 	for _, name := range []string{"host", "lease-blocked"} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := serviceFixture(t)
@@ -351,10 +370,12 @@ func TestServiceExec(t *testing.T) {
 				return err == nil && !h.WorkInFlight
 			})
 			serviceLease(t, r.Root, pid, removeID)
-			target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+			proc := filepath.Join("/proc", strconv.Itoa(pid))
+			target, err := os.Readlink(filepath.Join(proc, "exe"))
 			if err != nil || target != payload.Host {
 				t.Fatal("foreground executable changed")
 			}
+			checkServiceExecEnvironment(t, proc, r.InstallationID)
 			serviceGuards(t, r.Root, true, false)
 			t.Run("remove", func(t *testing.T) {
 				removeLogin(t, r.Root)

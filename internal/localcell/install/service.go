@@ -21,7 +21,6 @@ type ServiceDescriptorKind uint8
 const (
 	ServiceDescriptorUnknown ServiceDescriptorKind = iota
 	ServiceDescriptorNone
-	ServiceDescriptorPreCut
 	ServiceDescriptorCut
 )
 
