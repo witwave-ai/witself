@@ -962,4 +962,6 @@ update_terminal.go
 update_transaction.go
 	import fmt github.com/witwave-ai/witself/internal/localcell/update math
 	updateTxnSourceBindingMatches github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
+update_writer.go
+	import context errors
 `
