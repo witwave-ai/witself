@@ -230,6 +230,8 @@ var packageReferencesRows = []struct {
 	{"process_record_outside_write", [][4]string{{"lifecycle.go", "before", referencesAtRecover, "var processProbe = (*os.File).Write\n"}}, []string{"ref:lifecycle.go:processProbe:(*os.File).Write"}},
 	{"stream_writer_alias", [][4]string{{drillStreamFile, "before", "func (s *drillProcessStreams) drain(", "var streamWriteProbe = (*os.File).Write\n"}}, []string{"ref:drill_process_log.go:streamWriteProbe:(*os.File).Write"}},
 	{"process_record_alias_write", [][4]string{{drillProcessRecordFile, "after", `"encoding/json"`, "\n\t\"os\""}, {drillProcessRecordFile, "before", "func (c *Cell) publishDrillProcessRecord(", "var processProbe = (*os.File).Write\n"}}, []string{"import:drill_process_record.go:os", "ref:drill_process_record.go:processProbe:(*os.File).Write"}},
+	{"launch_helper_record", [][4]string{{"launch_unix.go", "before", "\t// A crashed parent closes the pipe:", "\t_ = writeAtomic(c.path(\"run\", component+\".json\"), ProcessRecord{PID: os.Getpid()}, nil)\n"}},
+		[]string{"ref:launch_unix.go:DispatchProcessHelper:writeAtomic"}},
 	{"copy_second_writer", [][4]string{{"drill_copy_windows.go", "after", "\tif write {\n", "\t\t_, _ = runtimeconfig.WindowsPrivateBeneathWriter(root, name)\n"}},
 		[]string{"ref:drill_copy_windows.go:drillCopyOpen:github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateBeneathWriter"}},
 	{"copy_second_metadata", [][4]string{{"drill_copy_linux.go", "before", "\t\tfd, err := unix.Openat", "\t\t_, _ = unix.Openat(dir, last, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)\n"}},
