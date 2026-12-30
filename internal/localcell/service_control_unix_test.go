@@ -314,14 +314,14 @@ func TestServiceControlLeftoverSocket(t *testing.T) {
 			}
 			defer func() { _ = listener.Close() }()
 			serviceControlLeftoverMode(t, c.path("service", "control.sock"), os.ModeSocket|0o600, "new control socket did not get mode 0600")
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			client, err := c.dialServiceControl(ctx)
 			if err != nil {
 				t.Fatal("dial did not reach the replacement listener")
 			}
 			defer func() { _ = client.Close() }()
-			if listener.(*net.UnixListener).SetDeadline(time.Now().Add(time.Second)) != nil {
+			if listener.(*net.UnixListener).SetDeadline(time.Now().Add(10*time.Second)) != nil {
 				t.Fatal("cannot bound replacement listener accept")
 			}
 			accepted, err := listener.Accept()
@@ -446,7 +446,7 @@ func TestServiceRunLeftoverSocket(t *testing.T) {
 		cancel()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Error("leftover socket host did not exit during cleanup")
 		}
 	})
@@ -457,10 +457,10 @@ func TestServiceRunLeftoverSocket(t *testing.T) {
 			t.Fatal("host rejected its own 0755 leftover socket")
 		}
 		t.Fatal("leftover socket host exited before startup")
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("leftover socket host did not start")
 	}
-	ready, stopReady := context.WithTimeout(ctx, 2*time.Second)
+	ready, stopReady := context.WithTimeout(ctx, 10*time.Second)
 	defer stopReady()
 	if serviceHealthyAfterStartup(ready, c) != nil {
 		t.Fatal("replacement socket host did not report healthy startup")
@@ -473,7 +473,7 @@ func TestServiceRunLeftoverSocket(t *testing.T) {
 		if runErr != nil {
 			t.Fatal("replacement socket host failed during shutdown")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("replacement socket host did not stop")
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {

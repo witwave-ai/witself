@@ -6980,7 +6980,10 @@ running. The first matching state wins.
 - `partial` covers the remaining combinations.
 
 Refusals exit 1 with `unsupported`, `request_invalid`, `not_installed`,
-`unreadable` or `cancelled`. Usage errors exit 2.
+`unreadable` or `cancelled`. Usage errors exit 2. An older `witself` can answer
+`unreadable` for an installation that is whole. Read under
+[`witself local start`](#witself-local-start) which `witself` to use before you
+move or delete anything.
 
 ### `witself local remove`
 
@@ -6996,7 +6999,13 @@ keeps files of its own in the same folder, stop both cells. If the inner cell
 was registered, run `systemctl --user disable witself-cell-INSTALLATION_ID.service`
 with the inner installation's ID and delete its unit file. Then delete the
 inner folder by hand, which deletes the inner cell's database and checkpoints
-for good, and run the outer removal again.
+for good, and run the outer removal again. This also deletes the files that the
+outer cell keeps in that folder, and the outer cell may not run afterwards, so do
+it only if both cells are to go. To find an inner installation, look for
+`.witself-installation.json` below the root. If the removal of the inner one
+answers `unreadable`, first run it again with the `witself` that installed it, or
+a newer one. If the answer stays, the folder is damaged, or it was copied or moved
+there. Move it out of this installation, and then run the outer removal again.
 
 The Witself directory (`WITSELF_HOME`, normally `~/.witself`) must be outside
 the installation. If it is `--root` or lies below it, even through a symlink,
@@ -7014,7 +7023,11 @@ Removal accepts it once the process has exited. On Linux, if process records
 span multiple boots, removal requires every recorded PID to be inactive.
 If `postmaster.pid` and a previous boot's PostgreSQL record name the same
 live PID, removal requires a start time that rules out that process as the
-current postmaster.
+current postmaster. After a power cut, removal can keep answering `busy` or
+`failed` because of that file, although no program of this cell runs. Then start
+the cell once with `witself local start`, after `witself local repair` if status
+shows `faulted`, stop it with Ctrl-C, and run the removal again. If a removal of
+this cell was already cut off, do not start it.
 
 | Flag | Description |
 |---|---|
