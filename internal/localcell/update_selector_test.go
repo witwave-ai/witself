@@ -943,7 +943,7 @@ func TestUpdateTxnUnwired(t *testing.T) {
 		}
 		sources[file.name] = original
 	}
-	for _, name := range []string{"publishUpdateRecord", "settleUpdateRecord", "withUpdatePublication", "checkUpdatePublicationHolds"} {
+	for _, name := range []string{"publishUpdateRecord", "settleUpdateRecord", "withUpdatePublication", "checkPublicationEffect"} {
 		t.Run(name, func(t *testing.T) {
 			const file = "ordinary_reference.go"
 			sources[file] = "package localcell\nfunc ordinaryReference(session any) { _ = session." + name + " }\n"

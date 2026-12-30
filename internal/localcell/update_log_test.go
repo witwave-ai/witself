@@ -803,7 +803,7 @@ func TestUpdateMaintenanceAcknowledgment(t *testing.T) {
 			updateHoldCheck(t, err)
 			t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
 			source := updateColdSource{cell: c, hold: s.hold, installationID: s.scope.InstallationID,
-				revalidateHost: func(ctx context.Context, root string) error { return host.RevalidateAt(ctx, root, name) }}
+				hostSession: updateColdTestHost(func(ctx context.Context, root string) error { return host.RevalidateAt(ctx, root, name) })}
 			rev := prep.StopEpoch
 			want := error(errUpdatePartialState)
 			switch row {
@@ -865,14 +865,14 @@ func TestUpdateMaintenanceAcknowledgment(t *testing.T) {
 				}
 			case "fence_replaced":
 				want = errMaintenanceFenceActive
-				check, calls := source.revalidateHost, 0
-				source.revalidateHost = func(ctx context.Context, root string) error {
+				check, calls := source.hostSession, 0
+				source.hostSession = updateColdTestHost(func(ctx context.Context, root string) error {
 					calls++
 					if calls == 2 {
 						updateHoldCheck(t, os.Remove(c.path("journal", "maintenance.json")))
 					}
-					return check(ctx, root)
-				}
+					return check.RevalidateHostSession(ctx, root)
+				})
 			}
 			ack, err := s.acknowledgeUpdateMaintenance(t.Context(), source, prep, rev, f.events[0].subject)
 			if !errors.Is(err, want) {

@@ -103,7 +103,7 @@ func (f updateProgressFixture) ack() updateFenceAcknowledgment {
 		Evaluator: update.EvaluatorIdentity(f.preparation.Witness), JournalRevision: f.preparation.StopEpoch,
 		Previous: updateProgressLink{f.events[4].link.id, f.events[4].link.revision},
 		source: &updateColdSource{cell: f.cell, hold: f.hold, installationID: f.scope.InstallationID,
-			revalidateHost: func(context.Context, string) error { return nil }},
+			hostSession: updateColdTestHost(func(context.Context, string) error { return nil })},
 	}
 }
 
@@ -410,7 +410,7 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 				updateHoldCheck(t, err)
 				t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
 				source := updateColdSource{cell: f.cell, hold: f.hold, installationID: f.scope.InstallationID,
-					revalidateHost: func(ctx context.Context, root string) error { return host.RevalidateAt(ctx, root, name) }}
+					hostSession: updateColdTestHost(func(ctx context.Context, root string) error { return host.RevalidateAt(ctx, root, name) })}
 				ack, err = f.acknowledgeUpdateMaintenance(t.Context(), source, f.preparation, f.preparation.StopEpoch, event.subject)
 				updateHoldCheck(t, err)
 				if row == "host_released" {
