@@ -87,7 +87,6 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		result.ProcessRunning = service.processRunning
 		result.ManagerCanStop = service.managerCanStop
 		result.ProcessUnverified = service.processUnverified
-		result.BindingUnusable = service.bindingUnusable
 		return result, err
 	}
 	// The read of the service record looks at no context, and the reconciliation
@@ -95,10 +94,17 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
 	}
-	// Steps from here on can write below the path. The record lock keeps other
-	// removals out until this one deletes the record or ends.
+	// The record lock pins the installation for the activation observation
+	// and for the steps that can write below the path.
 	if err := removal.HoldRecord(ctx); err != nil {
 		return result, removeLockError(ctx, err)
+	}
+	if service.repair {
+		if err := service.chooseStopGeneration(ctx, root, first.Processes["postgres"].Alive); err != nil {
+			result.DirectoryAdvice = service.advice
+			result.BindingUnusable = service.bindingUnusable
+			return result, err
+		}
 	}
 	// Only a descriptor-free install may remain open through deletion.
 	var pending *localcell.Interruption
@@ -275,27 +281,37 @@ func removeInspectService(ctx context.Context, root, id string, cell *localcell.
 		return s, err
 	}
 	err = s.hostGuard(ctx, root, first, true)
-	if err == nil && s.repair {
-		err = s.chooseStopGeneration(root, first.Processes["postgres"].Alive)
-	}
 	return s, err
 }
 
-// chooseStopGeneration names the generation whose programs settle the cell. It
-// runs once, whenever a repair is due and before the first step that can write.
-// The condition is the repair itself, not whether Inspect sees PostgreSQL
-// alive: after an interrupted start a live PostgreSQL can be missing from its
-// record. The repair finds it and then needs the programs.
-//
-// An empty name gives no programs, as the name of a generation that does not
-// load does.
-func (s *removeService) chooseStopGeneration(root string, postgresAlive bool) error {
+// chooseStopGeneration runs under the record lock whenever repair is due.
+// After an interrupted start, repair can find live PostgreSQL that Inspect
+// did not see in its records. An unsettled journal leaves the binding's
+// generation selected.
+func (s *removeService) chooseStopGeneration(ctx context.Context, root string, postgresAlive bool) error {
+	if ctx.Err() != nil {
+		return RemoveCancelled
+	}
 	record, state, err := readServiceBinding(root)
+	if ctx.Err() != nil {
+		return RemoveCancelled
+	}
 	switch {
 	case err != nil:
 		return RemoveBindingUnreadable
 	case state == bindingRecord:
 		s.stopGeneration = record.Generation
+		activation, err := trust.ReadActivationPairs(root, s.id)
+		if ctx.Err() != nil {
+			return RemoveCancelled
+		}
+		if err == nil && activation.InstallationID == s.id {
+			active := localcell.ServiceBindingPair{Generation: activation.Active.Generation, ActivationRevision: activation.Active.Revision}
+			predecessor := localcell.ServiceBindingPair{Generation: activation.Predecessor.Generation, ActivationRevision: activation.Predecessor.Revision}
+			if bindingMatches(record, active, predecessor) {
+				s.stopGeneration = active.Generation
+			}
+		}
 	case s.descriptor.Adapter != "systemd-user" || s.descriptor.Payload.Host != hostentry.EntryPath(root):
 		// This descriptor names the program of one generation, so its own name
 		// counts. A record that is damaged says no more than one that is
