@@ -1114,7 +1114,7 @@ func removeOutdate(t *testing.T, r RemoveRequest) {
 	t.Helper()
 	removeWrite(t, r.Root, "payload/handoff.json", []byte("{\"version\":1,\"revision\":3,\"generations\":{}}\n"))
 	before := removeSnapshot(t, r.Root)
-	if _, err := trust.Republish(t.Context(), r.Root, r.InstallationID); err != trust.ReasonInstallationOutdated || !maps.Equal(before, removeSnapshot(t, r.Root)) {
+	if _, err := trust.Republish(t.Context(), r.Root, r.InstallationID, func(context.Context) error { return nil }); err != trust.ReasonInstallationOutdated || !maps.Equal(before, removeSnapshot(t, r.Root)) {
 		t.Fatalf("the fixture's installation is not outdated: %v", err)
 	}
 }

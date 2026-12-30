@@ -503,6 +503,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const startGuard = "internal/localcell/update_writer.go"
 	const registration = "internal/localcell/install/registration_linux.go"
 	const serviceLaunch = "internal/localcell/install/service_linux_amd64.go"
+	const repairEntry = "internal/localcell/install/repair_linux_amd64.go"
+	const repairOutcome = "internal/localcell/install/repair.go"
 	projectionOwners := []string{
 		"(*updateSession).projectEntry", "(*updateSession).projectBinding", "(*updateSession).projectUpdateName", "(*updateSession).projectionCheck",
 		"(*updateSession).projectServiceBinding", "projectionPair", "projectionRelease", "projectionEntryState", "projectionBindingState", "settleProjection",
@@ -570,10 +572,17 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						declaration := path == startGuard && owner == "(*Cell).AdmitServiceRegistration" && isFunction && id == function.Name
 						referenced = !declaration && id != registrationAdmission
 					case "ErrUpdateOpen":
-						referenced = (path != startGuard || owner != "ErrUpdateOpen" && owner != "(*Cell).updateLineAllows") &&
-							(path != serviceLaunch || owner != "serviceFailure")
-					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession", "WithUpdateHost", "PublishUpdateRecord", "SettleUpdateRecord":
+						referenced = (path != startGuard || owner != "ErrUpdateOpen" && owner != "(*Cell).updateLineAllows" && owner != "(*Cell).OrdinaryWriterAdvice") &&
+							(path != serviceLaunch || owner != "serviceFailure") &&
+							(path != repairEntry || owner != "republishRepairEntry") && (path != repairOutcome || owner != "repairEntryOutcome")
+					case "HoldUpdate":
+						referenced = path != repairEntry || owner != "holdRepairEntryPair"
+					case "HoldInstallation":
+						referenced = path != repairEntry || owner != "republishRepairEntry"
+					case "HoldUpdateForStart", "WithUpdateSession", "WithUpdateHost", "PublishUpdateRecord", "SettleUpdateRecord":
 						referenced = true
+					case "OrdinaryWriterAdvice":
+						referenced = (path != startGuard || !isFunction || id != function.Name) && (path != repairEntry || owner != "republishRepairEntry")
 					case "PublishActivationIntent", "PublishActivationCommit":
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
 					case "publishActivationIntent", "publishActivationCommit":
@@ -668,7 +677,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						progressSettlement := path == "internal/localcell/update_progress.go" && owner == "(*Cell).settleUpdateProgress"
 						trustEntry := path == session && (owner == "revalidateUpdateOperationPair" || owner == "UpdateOperationPair")
 						processLauncher := path == process && owner == "updateProcessHolds"
-						referenced = !ownerReader && !journalWriter && !progressSettlement && !coldReader && !trustEntry && !processLauncher
+						repairPair := path == repairEntry && owner == "holdRepairEntryPair"
+						referenced = !ownerReader && !journalWriter && !progressSettlement && !coldReader && !trustEntry && !processLauncher && !repairPair
 					case "MarkPublicationAttempted":
 						referenced = path != session || owner != "UpdateOperationPair" && owner != "(*updateSession).withUpdatePublication"
 					case "PublicationAttempted":
@@ -693,7 +703,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "RevalidateInstallation":
-						referenced = (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession") &&
+						referenced = (path != repairEntry || owner != "republishRepairEntry") && (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession") &&
 							(path != claimStore || owner != "updateStageInstallationHold") && (path != store || owner != "(updateStore).checkUpdateStore")
 					case "UpdateHold":
 						referenced = path != pair && id != retainedHoldType

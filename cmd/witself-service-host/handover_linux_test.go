@@ -50,7 +50,7 @@ func activateHostHandoverWithTarget(t *testing.T, binary, target string) hostHan
 	if err != nil {
 		t.Fatal("could not activate the next generation")
 	}
-	if _, err := trust.Republish(t.Context(), f.root, handoverInstallation); err != nil {
+	if _, err := trust.Republish(t.Context(), f.root, handoverInstallation, func(context.Context) error { return nil }); err != nil {
 		t.Fatal("could not republish the activated projections")
 	}
 	journal, err := trust.InspectHandoff(t.Context(), f.root)

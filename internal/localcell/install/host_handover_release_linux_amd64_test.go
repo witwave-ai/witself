@@ -148,7 +148,7 @@ func TestHostHandoverReleaseSystemd(t *testing.T) {
 		return
 	}
 
-	_, err = trust.Republish(ctx, s.root, s.id)
+	_, err = trust.Republish(ctx, s.root, s.id, func(context.Context) error { return nil })
 	removeMust(t, err)
 	current, err := filepath.Rel(s.root, s.activation.Host)
 	removeMust(t, err)

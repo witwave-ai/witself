@@ -806,11 +806,11 @@ func TestServiceBindingFailures(t *testing.T) {
 			t.Fatal("the write did not fail")
 		}
 		requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
-		got, err := Republish(t.Context(), c.root, testInstallationID)
+		got, err := Republish(t.Context(), c.root, testInstallationID, allowRepublish)
 		bindingTestRequire(t, got, err, RepublishResult{Right: true, BindingWritten: true, BindingMayHaveWritten: true, BindingDue: true}, nil)
 		bindingTestIs(t, c.root, c.advanced())
 		before := installationSnapshot(t, c.root)
-		got, err = Republish(t.Context(), c.root, testInstallationID)
+		got, err = Republish(t.Context(), c.root, testInstallationID, allowRepublish)
 		bindingTestRequire(t, got, err, RepublishResult{Right: true, BindingRight: true}, nil)
 		requireUnchangedInstallation(t, c.root, before)
 	})
@@ -885,7 +885,7 @@ func TestServiceBindingRefusedBefore(t *testing.T) {
 					bindingTestPut(t, root, servicebinding.FileName, bindingTestStale)
 				}
 				before := installationSnapshot(t, root)
-				got, err := Republish(t.Context(), root, row.id)
+				got, err := Republish(t.Context(), root, row.id, allowRepublish)
 				bindingTestRequire(t, got, err, RepublishResult{}, row.reason)
 				requireUnchangedInstallation(t, root, before)
 			}
@@ -1331,7 +1331,7 @@ func TestRetireSettlesBeforeProjectionReferences(t *testing.T) {
 	if err := RecheckGeneration(root, first); err != nil {
 		t.Fatalf("refused retirement did not preserve the complete payload: %v", err)
 	}
-	result, err := Republish(t.Context(), root, "lc_abcdefghijklmnop")
+	result, err := Republish(t.Context(), root, "lc_abcdefghijklmnop", allowRepublish)
 	if err != nil || !result.Written || !result.BindingWritten {
 		t.Fatalf("could not move the entry and binding after settlement: %v", err)
 	}

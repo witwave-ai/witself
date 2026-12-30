@@ -9,6 +9,60 @@ import (
 // ended.
 var ErrUpdateOpen = errors.New("local cell update unfinished")
 
+// MaintenanceAdvice is a closed answer about an ordinary writer's admission.
+type MaintenanceAdvice string
+
+// Only MaintenanceClear admits an ordinary writer.
+const (
+	MaintenanceClear      MaintenanceAdvice = "clear"
+	MaintenanceActive     MaintenanceAdvice = "maintenance"
+	MaintenanceUnreadable MaintenanceAdvice = "unreadable"
+	MaintenanceCancelled  MaintenanceAdvice = "cancelled"
+)
+
+// OrdinaryWriterAdvice checks the caller's hold at this root, then the fence
+// and journal. The caller keeps the checked hold through the effect. For
+// repair of a partial installation, revalidate must also check any lock names
+// that were absent at acquisition.
+func (c *Cell) OrdinaryWriterAdvice(ctx context.Context, revalidate func(context.Context, string) error) MaintenanceAdvice {
+	if ctx.Err() != nil {
+		return MaintenanceCancelled
+	}
+	if revalidate == nil {
+		return MaintenanceUnreadable
+	}
+	err := revalidate(ctx, c.cfg.Root)
+	if ctx.Err() != nil {
+		return MaintenanceCancelled
+	}
+	if err != nil {
+		return MaintenanceUnreadable
+	}
+	// Ordinary admission requires proved absence, including when the reader
+	// cannot validate an observed fence.
+	fence, err := c.readMaintenanceFence(ctx)
+	if ctx.Err() != nil {
+		return MaintenanceCancelled
+	}
+	if fence != nil || errors.Is(err, errMaintenanceFenceActive) {
+		return MaintenanceActive
+	}
+	if err != nil {
+		return MaintenanceUnreadable
+	}
+	err = c.updateLineAllows(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return MaintenanceCancelled
+	case errors.Is(err, ErrUpdateOpen):
+		return MaintenanceActive
+	case err != nil:
+		return MaintenanceUnreadable
+	default:
+		return MaintenanceClear
+	}
+}
+
 // updateLineAllows admits an effect that belongs to no update, as far as the
 // operation journal is concerned: no update's line is open. It stands beside
 // maintenanceFenceAllows, because an update has two times without the fence, one

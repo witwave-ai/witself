@@ -8,6 +8,65 @@ import (
 	"testing"
 )
 
+func TestOrdinaryWriterAdvice(t *testing.T) {
+	for _, row := range []struct {
+		name, journal, fence                        string
+		holdRefuses, preCancel, holdCancels, noHold bool
+		want                                        MaintenanceAdvice
+	}{
+		{name: "clear", want: MaintenanceClear},
+		{name: "fence_before_line", fence: "invalid fence", journal: "invalid journal\n", want: MaintenanceActive},
+		{name: "hold_before_fence", holdRefuses: true, fence: "invalid fence", want: MaintenanceUnreadable},
+		{name: "hold_required", noHold: true, want: MaintenanceUnreadable},
+		{name: "already_cancelled", preCancel: true, want: MaintenanceCancelled},
+		{name: "cancelled_in_hold", holdCancels: true, holdRefuses: true, want: MaintenanceCancelled},
+		{name: "line_open", journal: journalUpdateTestOpen(journalUpdateTestID), want: MaintenanceActive},
+		{name: "line_unreadable", journal: "invalid journal\n", want: MaintenanceUnreadable},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := unitCell(t)
+			if row.journal != "" {
+				if err := os.WriteFile(c.path("journal", "operations.jsonl"), []byte(row.journal), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if row.fence != "" {
+				if err := os.WriteFile(c.path("journal", "maintenance.json"), []byte(row.fence), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if row.preCancel {
+				cancel()
+			}
+			called := false
+			hold := func(got context.Context, root string) error {
+				called = true
+				if got != ctx || root != c.cfg.Root {
+					t.Fatal("the hold did not receive the writer's context and root")
+				}
+				if row.holdCancels {
+					cancel()
+				}
+				if row.holdRefuses {
+					return errors.New("hold lost")
+				}
+				return nil
+			}
+			if row.noHold {
+				hold = nil
+			}
+			if got := c.OrdinaryWriterAdvice(ctx, hold); got != row.want {
+				t.Fatalf("writer admission = %q, want %q", got, row.want)
+			}
+			if called != (!row.preCancel && !row.noHold) {
+				t.Fatalf("hold called = %t", called)
+			}
+		})
+	}
+}
+
 // TestUpdateLineAllows covers every state of the journal's last operation. Only
 // an update that has begun and has not ended refuses by name.
 func TestUpdateLineAllows(t *testing.T) {

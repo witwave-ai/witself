@@ -1040,4 +1040,5 @@ update_transaction.go
 update_writer.go
 	import context errors
 	(*Cell).AdmitServiceRegistration (*Cell).updateLineAllows
+	(*Cell).OrdinaryWriterAdvice (*Cell).updateLineAllows
 `

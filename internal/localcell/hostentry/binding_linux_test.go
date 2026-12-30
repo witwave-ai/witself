@@ -728,7 +728,7 @@ func TestPrepareBindingTwoSwitches(t *testing.T) {
 	}
 	requireStoppedPreparation(t, root, a.InstallationID, 1, oldPair)
 	stale := bindingAt(t, dir)
-	republished, err := trust.Republish(t.Context(), root, a.InstallationID)
+	republished, err := trust.Republish(t.Context(), root, a.InstallationID, func(context.Context) error { return nil })
 	requireFixtureOK(t, err)
 	settled := bindingAt(t, dir)
 	entry, err := os.Readlink(EntryPath(root))

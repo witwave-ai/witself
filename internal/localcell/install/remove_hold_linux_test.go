@@ -165,7 +165,7 @@ func TestRemoveReadsSelectionAfterHold(t *testing.T) {
 	removeMust(t, err)
 	removeDescribe(t, d, removeEntryPayload(r.Root))
 	publish := func() {
-		result, err := trust.Republish(t.Context(), r.Root, r.InstallationID)
+		result, err := trust.Republish(t.Context(), r.Root, r.InstallationID, func(context.Context) error { return nil })
 		removeMust(t, err)
 		if !result.BindingWritten {
 			t.Fatal("writer did not publish the binding")
@@ -268,7 +268,7 @@ kill "$pid"
 		"postgresql/bin/pg_ctl": []byte(script),
 	})
 	removeDescribe(t, d, removeEntryPayload(r.Root))
-	_, err = trust.Republish(t.Context(), r.Root, r.InstallationID)
+	_, err = trust.Republish(t.Context(), r.Root, r.InstallationID, func(context.Context) error { return nil })
 	removeMust(t, err)
 	// Model the update lock order. The trust activation itself acquires its
 	// session fences after the coordinator has taken the record lock.

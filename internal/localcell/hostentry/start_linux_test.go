@@ -281,7 +281,7 @@ func startTree(t *testing.T, root string) map[string]startEntry {
 
 func publishStartEntry(t *testing.T, root, member string) {
 	t.Helper()
-	if _, err := trust.Republish(t.Context(), root, fixtureInstallation); err != nil {
+	if _, err := trust.Republish(t.Context(), root, fixtureInstallation, func(context.Context) error { return nil }); err != nil {
 		t.Fatal("could not publish the fixture entry")
 	}
 	want, err := filepath.Rel(root, member)

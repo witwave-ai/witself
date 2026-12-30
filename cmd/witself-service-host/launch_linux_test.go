@@ -619,7 +619,7 @@ func TestHostStaleInstallationEntry(t *testing.T) {
 		requireHandoverRefusal(t, f, active.Host, environment, nil, 6, entryRefused)
 		pointHandoverEntry(t, f.root, entry, active.Host)
 		requireHandoverRefusal(t, f, entry, environment, nil, 6, mismatch)
-		if _, err := trust.Republish(t.Context(), f.root, handoverInstallation); err != nil {
+		if _, err := trust.Republish(t.Context(), f.root, handoverInstallation, func(context.Context) error { return nil }); err != nil {
 			t.Fatal("could not republish the two-switch fixture while stopped")
 		}
 		requireProjectionHost(t, hostHandoverFixture{stagedHost: f, entry: entry, next: active}, entry)

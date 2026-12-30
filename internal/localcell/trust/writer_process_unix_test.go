@@ -602,7 +602,7 @@ func checkInterruptedRepublication(t *testing.T, op writerOperation, step string
 	if len(before) != left {
 		t.Fatalf("interruption at %q left %d temporary files, want %d", step, len(before), left)
 	}
-	if got, err := Republish(t.Context(), root, testInstallationID); err != nil || got != want {
+	if got, err := Republish(t.Context(), root, testInstallationID, allowRepublish); err != nil || got != want {
 		t.Fatalf("the next republication gives %+v and %v, want %+v", got, err, want)
 	}
 	bindingTestIs(t, root, written)

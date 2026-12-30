@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -72,6 +73,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	var violations []string
 	sources := make(map[string]*ast.File)
 	helpers := make(map[string]bool)
+	ordinaryWriter := updateDeclarationKey{"update_writer.go", "Cell", "OrdinaryWriterAdvice"}
 	inventory := map[updateDeclarationKey]bool{
 		{"files.go", "Cell", "readUpdateJournal"}:                          true,
 		{"files.go", "", "validUpdateJournalStep"}:                         true,
@@ -90,6 +92,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"process_census_linux.go", "processSurvey", "updateNamespace"}:        true,
 		{"process_census_linux.go", "processSurvey", "unrestrictedUpdateProc"}: true,
 		{"process_census_linux.go", "processSurvey", "isUpdatePostgres"}:       true,
+		ordinaryWriter: true,
 	}
 	for key := range inventory {
 		helpers[key.name] = true
@@ -97,6 +100,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	for _, name := range []string{"updateLineAllows", "ErrUpdateOpen", "AdmitServiceRegistration", "admitStartEffect"} {
 		helpers[name] = true
 	}
+	helpers["MaintenanceCancelled"] = true
 	// Only a dark caller can construct the survey receiver. Its test wrapper
 	// uses the held runner without an operation hold.
 	inventory[updateDeclarationKey{"process_census_linux.go", "processSurvey", "run"}] = true
@@ -271,13 +275,16 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			}
 			return true
 		})
-		inspect := func(node ast.Node, owner string, admissions map[ast.Node]bool) {
+		inspect := func(node ast.Node, owner string, admissions map[ast.Node]bool, writerAdmission bool) {
 			ast.Inspect(node, func(child ast.Node) bool {
 				if admissions[child] {
 					return false
 				}
 				switch child := child.(type) {
 				case *ast.SelectorExpr:
+					if writerAdmission && (child.Sel.Name == "readMaintenanceFence" || child.Sel.Name == "updateLineAllows") {
+						return false
+					}
 					if helpers[child.Sel.Name] {
 						violations = append(violations, fmt.Sprintf("%s: %s selects update helper %s", name, owner, child.Sel.Name))
 						if child.Sel.Name == "maintenanceFenceAllows" {
@@ -295,6 +302,9 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 						}
 					}
 				case *ast.Ident:
+					if writerAdmission && (child.Name == "errMaintenanceFenceActive" || child.Name == "ErrUpdateOpen" || child.Name == "MaintenanceCancelled") {
+						return true
+					}
 					var declaration ast.Node
 					if child.Obj != nil {
 						declaration, _ = child.Obj.Decl.(ast.Node)
@@ -314,13 +324,13 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 					violations = append(violations, name+": public update or Repair bridge was reintroduced")
 				}
 				key := updateDeclarationKey{name, updateReceiverName(declaration), declaration.Name.Name}
-				if inventory[key] {
+				if inventory[key] && key != ordinaryWriter {
 					continue
 				}
 				startReader := key == (updateDeclarationKey{"update_writer.go", "Cell", "updateLineAllows"})
 				registration := key == (updateDeclarationKey{"update_writer.go", "Cell", "AdmitServiceRegistration"})
 				startEffect := key == (updateDeclarationKey{"service_systemd_adapter.go", "systemdUserAdapter", "admitStartEffect"})
-				if helpers[key.name] && !startReader && !registration && !startEffect {
+				if helpers[key.name] && !inventory[key] && !startReader && !registration && !startEffect {
 					violations = append(violations, name+": non-inventoried declaration reuses update helper "+declaration.Name.Name)
 				}
 				if declaration.Body != nil {
@@ -331,7 +341,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 					if startReader {
 						admissions = updateStartOpenAnswer(declaration)
 					}
-					inspect(declaration.Body, declaration.Name.Name, admissions)
+					inspect(declaration.Body, declaration.Name.Name, admissions, key == ordinaryWriter)
 				}
 			case *ast.GenDecl:
 				if isUpdateFile(name) {
@@ -360,7 +370,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 				for _, spec := range declaration.Specs {
 					if value, ok := spec.(*ast.ValueSpec); ok {
 						for _, initializer := range value.Values {
-							inspect(initializer, "package initializer", nil)
+							inspect(initializer, "package initializer", nil, false)
 						}
 					}
 				}
@@ -550,6 +560,39 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 						t.Fatalf("flagged = %v, want %v: %v", got, tc.flagged, violations)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestUpdateFoundationGuardOrdinaryWriter(t *testing.T) {
+	const writer = `package localcell
+func (c *Cell) OrdinaryWriterAdvice(ctx context.Context) MaintenanceAdvice {
+	_, _ = c.readMaintenanceFence(ctx)
+	_ = c.updateLineAllows(ctx)
+	return MaintenanceClear
+}
+func (c *Cell) updateLineAllows(context.Context) error { return nil }
+`
+	sources := map[string]string{
+		"update_writer.go": writer,
+		"update_fence.go":  "package localcell\nfunc (c *Cell) readMaintenanceFence(context.Context) (any, error) { return nil, nil }\n",
+		"update_log.go":    "package localcell\nfunc (c *Cell) changeUpdateLog() {}\n",
+	}
+	if got := updateFoundationViolations(sources); len(got) != 0 {
+		t.Fatalf("ordinary read-only admission refused: %v", got)
+	}
+	for _, row := range []struct {
+		name, file, source, refusal string
+	}{
+		{"write_from_ordinary_question", "update_writer.go", strings.Replace(writer, "return MaintenanceClear", "c.changeUpdateLog(); return MaintenanceClear", 1), "update_writer.go: OrdinaryWriterAdvice selects update helper changeUpdateLog"},
+		{"alias_ordinary_question", "shipped.go", "package localcell\nvar admit = (*Cell).OrdinaryWriterAdvice\n", "shipped.go: package initializer selects update helper OrdinaryWriterAdvice"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			mutated := maps.Clone(sources)
+			mutated[row.file] = row.source
+			if got := updateFoundationViolations(mutated); !slices.Contains(got, row.refusal) {
+				t.Fatalf("want %q, got %v", row.refusal, got)
 			}
 		})
 	}

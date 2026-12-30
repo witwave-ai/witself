@@ -3,6 +3,7 @@ package install
 import (
 	"errors"
 
+	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
@@ -191,6 +192,8 @@ func repairEntryOutcome(tried bool, cause RepairEntryCause, got trust.RepublishR
 		switch {
 		case err != nil && cancelled:
 			entry.Cancelled = got.BindingDue
+		case errors.Is(err, localcell.ErrUpdateOpen):
+			entry.Cause = RepairCauseMaintenance
 		case err != nil:
 			entry.Cause = RepairCauseUnreadable
 		}
@@ -203,6 +206,8 @@ func repairEntryOutcome(tried bool, cause RepairEntryCause, got trust.RepublishR
 	switch {
 	case errors.Is(err, trust.ReasonInstallationBusy):
 		cause = RepairCauseBusy
+	case errors.Is(err, localcell.ErrUpdateOpen):
+		cause = RepairCauseMaintenance
 	case errors.Is(err, trust.ReasonHandoffTransition):
 		cause = RepairCauseNothing
 	case errors.Is(err, trust.ReasonInstallationOutdated), errors.Is(err, trust.ReasonInstallationRegressed):

@@ -25,6 +25,7 @@ const (
 	repairEntryTemporary  = ".witself-service-host.next"
 	repairEntryTransition = "service/transition.json"
 	repairEntryFence      = "journal/maintenance.json"
+	repairOperationLog    = "journal/operations.jsonl"
 	repairBinding         = "service/binding.json"
 	repairBindingStale    = `{"version":1,"generation":"stable-9-0123456789abcdef","activation_revision":7,"record_revision":4}`
 )
@@ -139,7 +140,7 @@ func repairEntryJournal(t *testing.T, root string, change func(active string, ro
 func repairEntryRefused(t *testing.T, root string, want trust.Reason) {
 	t.Helper()
 	before := removeSnapshot(t, root)
-	if got, err := trust.Republish(t.Context(), root, removeID); err != want || got != (trust.RepublishResult{}) {
+	if got, err := trust.Republish(t.Context(), root, removeID, repairFixtureAdmit); err != want || got != (trust.RepublishResult{}) {
 		t.Fatalf("the fixture's republication gives %+v and %v, want %s", got, err, want)
 	}
 	if !maps.Equal(before, removeSnapshot(t, root)) {
@@ -203,6 +204,183 @@ func repairEntryFenced(t *testing.T, root string) {
 	})
 }
 
+func repairUpdateRecord(operation, step, state, id string) string {
+	var updateID string
+	if id != "" {
+		updateID = fmt.Sprintf(`,"update_id":%q`, id)
+	}
+	return fmt.Sprintf(`{"operation":%q,"step":%q,"state":%q,"at":"2026-12-01T00:00:00Z"%s}`+"\n", operation, step, state, updateID)
+}
+
+func repairUpdateOpener() string {
+	return repairUpdateRecord("update", "operation", "started", "update-1")
+}
+
+func repairClosedUpdate() string {
+	history := repairUpdateOpener()
+	for _, step := range []string{
+		"prepared", "maintenance_requested", "acknowledged", "quiesced", "recovery_verified",
+		"migrating", "activated", "health_verified", "committed",
+	} {
+		history += repairUpdateRecord("update", step, "started", "") + repairUpdateRecord("update", step, "done", "")
+	}
+	return history + repairUpdateRecord("update", "operation", "done", "")
+}
+
+// repairWriterFixture gives both writes something to fix. The binding revision
+// must advance exactly once, and every other path must retain its snapshot.
+func repairWriterFixture(t *testing.T) (root, entry string) {
+	t.Helper()
+	root, entry = repairEntryCell(t)
+	repairEntryGone(t, root, repairEntryName)
+	removeWrite(t, root, repairBinding, []byte(repairBindingStale))
+	return root, entry
+}
+
+func repairWriterRun(t *testing.T, root, entry string, cause RepairEntryCause) {
+	t.Helper()
+	want := RepairResult{Reason: RepairNone, DesiredState: "stopped", Entry: RepairEntry{Cause: cause}}
+	if cause != RepairCauseNone {
+		repairEntryRun(t.Context(), t, root, want)
+		repairEntryAbsent(t, root, repairEntryName)
+		repairBindingIs(t, root, repairBindingStale)
+		return
+	}
+	want.MayHaveChanged = true
+	want.Entry = RepairEntry{State: RepairEntryWritten, Binding: RepairBindingWritten}
+	repairEntryRun(t.Context(), t, root, want, repairEntryName, repairBinding)
+	repairEntryIs(t, root, entry)
+	repairBindingIs(t, root, repairBindingText(t, root, 5))
+}
+
+func TestRepairWriterJournal(t *testing.T) {
+	open := repairUpdateOpener()
+	closed := repairClosedUpdate()
+	start := repairUpdateRecord("start", "operation", "started", "")
+	torn := strings.TrimSuffix(open, "\n")
+	for _, row := range []struct {
+		name, journal string
+		absent        bool
+		cause         RepairEntryCause
+	}{
+		{name: "journal_absent", absent: true},
+		{name: "journal_empty"},
+		{name: "closed_start", journal: start + repairUpdateRecord("start", "operation", "done", "")},
+		{name: "open_start", journal: start},
+		{name: "closed_update", journal: closed},
+		{name: "open_update", journal: open, cause: RepairCauseMaintenance},
+		{name: "open_update_with_progress", journal: open + repairUpdateRecord("update", "prepared", "started", ""), cause: RepairCauseMaintenance},
+		{name: "open_update_torn_progress", journal: open + `{"operation":"update","step":`, cause: RepairCauseMaintenance},
+		{name: "torn_opener", journal: torn},
+		{name: "torn_opener_after_update", journal: closed + torn},
+		{name: "second_update_open", journal: closed + repairUpdateRecord("update", "operation", "started", "update-2"), cause: RepairCauseMaintenance},
+		{name: "damaged", journal: "not a record\n", cause: RepairCauseUnreadable},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, entry := repairWriterFixture(t)
+			if row.absent {
+				repairEntryGone(t, root, repairOperationLog)
+			} else {
+				removeWrite(t, root, repairOperationLog, []byte(row.journal))
+			}
+			repairWriterRun(t, root, entry, row.cause)
+		})
+	}
+}
+
+func TestRepairWriterFence(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		prepare func(*testing.T, string)
+		cause   RepairEntryCause
+	}{
+		{name: "absent_leaf"},
+		{name: "absent_parent", prepare: func(t *testing.T, root string) {
+			repairEntryGone(t, root, "journal")
+		}},
+		{name: "active", prepare: repairEntryFenced, cause: RepairCauseMaintenance},
+		{name: "damaged", prepare: func(t *testing.T, root string) {
+			removeWrite(t, root, repairEntryFence, []byte("{"))
+		}, cause: RepairCauseMaintenance},
+		{name: "unsafe_leaf", prepare: func(t *testing.T, root string) {
+			removeMust(t, os.Symlink("elsewhere", filepath.Join(root, repairEntryFence)))
+		}, cause: RepairCauseMaintenance},
+		{name: "unsafe_parent", prepare: func(t *testing.T, root string) {
+			removeMust(t, os.Chmod(filepath.Join(root, "journal"), 0o755))
+		}, cause: RepairCauseUnreadable},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, entry := repairWriterFixture(t)
+			if row.prepare != nil {
+				row.prepare(t, root)
+			}
+			repairWriterRun(t, root, entry, row.cause)
+		})
+	}
+}
+
+func TestRepairWriterMissingLocks(t *testing.T) {
+	for _, missing := range []struct {
+		name  string
+		locks []string
+	}{
+		{"owner", []string{".owner.lock"}},
+		{"operation", []string{"run/operation.lock"}},
+		{"both", []string{".owner.lock", "run/operation.lock"}},
+		{"run", []string{"run"}},
+	} {
+		for _, row := range []struct {
+			name    string
+			prepare func(*testing.T, string)
+			cause   RepairEntryCause
+		}{
+			{name: "clear"},
+			{name: "fence", prepare: repairEntryFenced, cause: RepairCauseMaintenance},
+			{name: "line", prepare: func(t *testing.T, root string) {
+				removeWrite(t, root, repairOperationLog, []byte(repairUpdateOpener()))
+			}, cause: RepairCauseMaintenance},
+		} {
+			t.Run(missing.name+"/"+row.name, func(t *testing.T) {
+				root, entry := repairWriterFixture(t)
+				repairEntryGone(t, root, missing.locks...)
+				if row.prepare != nil {
+					row.prepare(t, root)
+				}
+				repairWriterRun(t, root, entry, row.cause)
+				repairEntryAbsent(t, root, missing.locks...)
+			})
+		}
+	}
+}
+
+func TestRepairWriterBusy(t *testing.T) {
+	for _, row := range []struct{ name, lock string }{
+		{"record", removeMarker},
+		{"owner", ".owner.lock"},
+		{"operation", "run/operation.lock"},
+		{"handoff", "payload/.handoff.lock"},
+		{"trust", "trust/.trust-state.lock"},
+		{"channel", "channel/.channel-receipt.lock"},
+		{"host", ".service-host.lock"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, entry := repairWriterFixture(t)
+			removeHeld(t, filepath.Join(root, filepath.Dir(row.lock)), filepath.Base(row.lock))
+			repairWriterRun(t, root, entry, RepairCauseBusy)
+		})
+	}
+}
+
+func TestRepairWriterUnsafeLocks(t *testing.T) {
+	for _, name := range []string{".owner.lock", "run/operation.lock"} {
+		t.Run(name, func(t *testing.T) {
+			root, entry := repairWriterFixture(t)
+			removeMust(t, os.Chmod(filepath.Join(root, name), 0o644))
+			repairWriterRun(t, root, entry, RepairCauseUnreadable)
+		})
+	}
+}
+
 // repairBindingText is the record that names the activated generation, with the
 // given revision of its own.
 func repairBindingText(t *testing.T, root string, revision int) string {
@@ -223,12 +401,139 @@ func repairBindingText(t *testing.T, root string, revision int) string {
 	return ""
 }
 
+func TestRepairWriterRemainingLock(t *testing.T) {
+	for _, row := range []struct{ name, missing, remaining string }{
+		{"owner", "run/operation.lock", ".owner.lock"},
+		{"operation", ".owner.lock", "run/operation.lock"},
+	} {
+		t.Run(row.name+"/busy", func(t *testing.T) {
+			root, entry := repairWriterFixture(t)
+			repairEntryGone(t, root, row.missing)
+			removeHeld(t, filepath.Join(root, filepath.Dir(row.remaining)), filepath.Base(row.remaining))
+			repairWriterRun(t, root, entry, RepairCauseBusy)
+		})
+		t.Run(row.name+"/unsafe", func(t *testing.T) {
+			root, entry := repairWriterFixture(t)
+			repairEntryGone(t, root, row.missing)
+			removeMust(t, os.Chmod(filepath.Join(root, row.remaining), 0o644))
+			repairWriterRun(t, root, entry, RepairCauseUnreadable)
+		})
+		t.Run(row.name+"/unsafe_special_mode", func(t *testing.T) {
+			root, entry := repairWriterFixture(t)
+			repairEntryGone(t, root, row.missing)
+			removeHeld(t, filepath.Join(root, filepath.Dir(row.remaining)), filepath.Base(row.remaining))
+			removeMust(t, os.Chmod(filepath.Join(root, row.remaining), 0o600|os.ModeSticky))
+			repairWriterRun(t, root, entry, RepairCauseUnreadable)
+		})
+		for _, change := range []struct {
+			name  string
+			apply func(*testing.T, string)
+		}{
+			{"missing_appears", func(t *testing.T, root string) { removeWrite(t, root, row.missing, nil) }},
+			{"unsafe_late_mode", func(t *testing.T, root string) {
+				removeMust(t, os.Chmod(filepath.Join(root, row.remaining), 0o600|os.ModeSticky))
+			}},
+		} {
+			t.Run(row.name+"/"+change.name, func(t *testing.T) {
+				root, _ := repairWriterFixture(t)
+				repairEntryGone(t, root, row.missing)
+				var before map[string]removeEntry
+				got := repair(t.Context(), root, func() {
+					change.apply(t, root)
+					before = removeSnapshot(t, root)
+				})
+				if got.Entry.Cause != RepairCauseUnreadable || !maps.Equal(before, removeSnapshot(t, root)) {
+					t.Fatal("an operation hold that changed after admission allowed an entry write")
+				}
+			})
+		}
+	}
+}
+
 func repairBindingIs(t *testing.T, root, want string) {
 	t.Helper()
 	info, err := os.Lstat(filepath.Join(root, repairBinding))
 	removeMust(t, err)
 	if raw := string(fixtureBytes(t, filepath.Join(root, repairBinding))); raw != want || info.Mode() != 0o600 {
 		t.Fatalf("the record is %q with the mode %v, want %q", raw, info.Mode(), want)
+	}
+}
+
+func TestRepairWriterBeforeSession(t *testing.T) {
+	root, _ := repairWriterFixture(t)
+	removeWrite(t, root, repairOperationLog, []byte(repairUpdateOpener()))
+	before := removeSnapshot(t, root)
+	entered := false
+	got := repair(t.Context(), root, func() { entered = true })
+	if entered || got.Entry.Cause != RepairCauseMaintenance || !maps.Equal(before, removeSnapshot(t, root)) {
+		t.Fatal("an open update passed the admission before the writer session")
+	}
+}
+
+func TestRepairWriterSessionRefusal(t *testing.T) {
+	for _, row := range []struct {
+		name        string
+		change      func(*testing.T, string)
+		cause       RepairEntryCause
+		reason      RepairReason
+		faultWrites bool
+	}{
+		{"line", func(t *testing.T, root string) {
+			removeWrite(t, root, repairOperationLog, []byte(repairUpdateOpener()))
+		}, RepairCauseMaintenance, RepairOperationOpen, false},
+		{"fence", repairEntryFenced, RepairCauseMaintenance, RepairMaintenance, false},
+		{"lost_owner", func(t *testing.T, root string) {
+			repairEntryGone(t, root, ".owner.lock")
+			removeWrite(t, root, ".owner.lock", nil)
+		}, RepairCauseUnreadable, RepairRepaired, true},
+		{"lost_operation", func(t *testing.T, root string) {
+			repairEntryGone(t, root, "run/operation.lock")
+			removeWrite(t, root, "run/operation.lock", nil)
+		}, RepairCauseUnreadable, RepairRepaired, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _ := repairWriterFixture(t)
+			fault := repairFault(t, root, "running", true)
+			var before map[string]removeEntry
+			got := repair(t.Context(), root, func() {
+				if before != nil {
+					t.Fatal("the command reached the seam twice")
+				}
+				for _, name := range []string{removeMarker, ".owner.lock", "run/operation.lock"} {
+					guard, err := lockfile.AcquireExisting(t.Context(), filepath.Join(root, filepath.Dir(name)), filepath.Base(name))
+					if guard != nil {
+						removeMust(t, guard.Close())
+					}
+					if !errors.Is(err, lockfile.ErrBusy) {
+						t.Fatalf("the command reached the session without its hold on %s", name)
+					}
+				}
+				row.change(t, root)
+				before = removeSnapshot(t, root)
+			})
+			if before == nil {
+				t.Fatal("the command did not reach the seam before the writer session")
+			}
+			want := RepairResult{
+				Reason: row.reason, DesiredState: "running", Marked: true, Unfinished: row.reason == RepairOperationOpen,
+				InstallationID: removeID, Registration: RepairUnregistered, Entry: RepairEntry{Cause: row.cause},
+				MayHaveChanged: row.faultWrites, StepsTaken: row.faultWrites,
+			}
+			if got != want {
+				t.Fatalf("the late refusal gave %+v, want %+v", got, want)
+			}
+			after := removeSnapshot(t, root)
+			if row.faultWrites {
+				repairCleared(t, root, fault)
+				for _, name := range repairEntryRecords {
+					delete(before, filepath.Join(root, name))
+					delete(after, filepath.Join(root, name))
+				}
+			}
+			if !maps.Equal(before, after) {
+				t.Fatal("the late refusal wrote outside the fault repair")
+			}
+		})
 	}
 }
 

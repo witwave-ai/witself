@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
@@ -40,12 +41,16 @@ func repairOrderName(node ast.Expr) string {
 	return ""
 }
 
-// repairOrderSteps are the calls that must stand in Repair itself.
+// repairOrderSteps are the calls on the republication and fault repair path.
 var repairOrderSteps = map[string]string{
-	"cell.MaintenanceAdvice": "the maintenance read",
-	"trust.Republish":        "the republication",
-	"ctx.Err":                "the look at the context",
-	"cell.RepairFault":       "the fault repair",
+	"trust.HoldInstallation":    "the record hold",
+	"holdRepairEntryPair":       "the operation hold",
+	"cell.OrdinaryWriterAdvice": "the writer question",
+	"check":                     "the outer admission",
+	"cell.MaintenanceAdvice":    "the maintenance read",
+	"trust.Republish":           "the republication",
+	"ctx.Err":                   "the look at the context",
+	"cell.RepairFault":          "the fault repair",
 }
 
 // repairOrder lists the steps of Repair in the order in which they stand. It
@@ -75,7 +80,8 @@ func repairOrder(file *ast.File) []string {
 		visit := func(call *ast.CallExpr) {
 			name := repairOrderName(call.Fun)
 			switch callee := functions[name]; {
-			case repairOrderSteps[name] != "" && fn.Name.Name == "Repair":
+			case name == "ctx.Err" && fn.Name.Name == "republishRepairEntry":
+			case repairOrderSteps[name] != "" && (fn.Name.Name == "Repair" || fn.Name.Name == "repair"):
 				order = append(order, repairOrderSteps[name])
 			case repairOrderSteps[name] != "":
 				order = append(order, repairOrderSteps[name]+" in "+fn.Name.Name)
@@ -122,11 +128,13 @@ func repairOrder(file *ast.File) []string {
 	return order
 }
 
-// Nothing is held between the steps, so their order is all that keeps the
-// republication away from a cell under maintenance or one that is cut off.
+// The advisory reads precede the held admission and the writer session.
+// The held phase ends before fault repair.
 func TestRepairEntryOrder(t *testing.T) {
 	want := []string{
-		"the maintenance read", "the look at root/manifest.json", "the look at root/pg/PG_VERSION", "the republication",
+		"the maintenance read", "the look at root/manifest.json", "the look at root/pg/PG_VERSION",
+		"the record hold in republishRepairEntry", "the operation hold in republishRepairEntry",
+		"the writer question in republishRepairEntry", "the outer admission in republishRepairEntry", "the republication in republishRepairEntry",
 		"the look at the service record", "the look at the context", "the fault repair",
 	}
 	if got := repairOrder(repairOrderParse(t, repairOrderFile, nil)); !slices.Equal(got, want) {
@@ -136,13 +144,20 @@ func TestRepairEntryOrder(t *testing.T) {
 	const (
 		advice  = "cell.MaintenanceAdvice()\n"
 		looks   = "looks(root)\n"
-		publish = "trust.Republish(ctx, root, id)\n"
+		publish = "republishRepairEntry(ctx, root)\n"
 		record  = "removeHasDescriptor(root)\n"
 		context = "outcome(ctx.Err() != nil)\n"
 		fault   = "cell.RepairFault(ctx)\n"
 		helpers = `
 func looks(root string) bool { return look(root, "manifest.json") && look(root, "pg/PG_VERSION") }
 func look(root, name string) bool { _, err := os.Lstat(filepath.Join(root, name)); return err == nil }
+func republishRepairEntry(ctx context.Context, root string) {
+	trust.HoldInstallation(ctx, root)
+	holdRepairEntryPair(ctx, root)
+	check := func(ctx context.Context) error { return cell.OrdinaryWriterAdvice(ctx, revalidate) }
+	check(ctx)
+	trust.Republish(ctx, root, id, check)
+}
 `
 	)
 	repair := func(body, helpers string) []string {
@@ -166,7 +181,12 @@ func look(root, name string) bool { _, err := os.Lstat(filepath.Join(root, name)
 		"fault repair first":        repair(advice+looks+fault+publish+record+context, helpers),
 		"context before":            repair(advice+looks+context+publish+record+fault, helpers),
 		"two republications":        repair(advice+looks+publish+publish+record+context+fault, helpers),
-		"republication in a helper": repair(advice+looks+"publish(ctx, root, id)\n"+record+context+fault, helpers+"func publish(ctx context.Context, root, id string) {\n"+publish+"}\n"),
+		"republication in a helper": repair(advice+looks+"publish(ctx, root, id)\n"+record+context+fault, helpers+"func publish(ctx context.Context, root, id string) {\ntrust.Republish(ctx, root, id, check)\n}\n"),
+		"no record hold":            repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, "trust.HoldInstallation(ctx, root)", "", 1)),
+		"no operation hold":         repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, "holdRepairEntryPair(ctx, root)", "", 1)),
+		"no writer question":        repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, "cell.OrdinaryWriterAdvice(ctx, revalidate)", "nil", 1)),
+		"no outer admission":        repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, "\n\tcheck(ctx)", "", 1)),
+		"operation before record":   repair(advice+looks+publish+record+context+fault, strings.NewReplacer("trust.HoldInstallation(ctx, root)", "holdRepairEntryPair(ctx, root)", "holdRepairEntryPair(ctx, root)", "trust.HoldInstallation(ctx, root)").Replace(helpers)),
 	} {
 		if slices.Equal(got, want) {
 			t.Errorf("the check accepts a repair with %s", name)
@@ -233,17 +253,17 @@ func repairOrderRepository(t *testing.T, function string) map[string][]string {
 // The repair is the one carrier of the republication. A second caller is added
 // here on purpose, with its own answer to the maintenance fence.
 func TestRepairEntryCallers(t *testing.T) {
-	want := map[string][]string{"internal/localcell/install/" + repairOrderFile: {"Repair"}}
+	want := map[string][]string{"internal/localcell/install/" + repairOrderFile: {"republishRepairEntry"}}
 	if got := repairOrderRepository(t, "Republish"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("callers of the republication: %v, want %v", got, want)
 	}
 	for name, body := range map[string]string{
-		"second call":    "func Repair() { trust.Republish(ctx, root, id); trust.Republish(ctx, root, id) }",
-		"second caller":  "func Repair() { trust.Republish(ctx, root, id) }\nfunc Start() { trust.Republish(ctx, root, id) }",
-		"function value": "func Repair() { trust.Republish(ctx, root, id) }\nvar republish = trust.Republish",
-		"other import":   "func Repair() { trust.Republish(ctx, root, id) }\nfunc Start() { other.Republish(ctx, root, id) }",
+		"second call":    "func republishRepairEntry() { trust.Republish(ctx, root, id, check); trust.Republish(ctx, root, id, check) }",
+		"second caller":  "func republishRepairEntry() { trust.Republish(ctx, root, id, check) }\nfunc Start() { trust.Republish(ctx, root, id, check) }",
+		"function value": "func republishRepairEntry() { trust.Republish(ctx, root, id, check) }\nvar republish = trust.Republish",
+		"other import":   "func republishRepairEntry() { trust.Republish(ctx, root, id, check) }\nfunc Start() { other.Republish(ctx, root, id, check) }",
 	} {
-		if callers := repairOrderCallers(repairOrderParse(t, "other.go", "package install\n"+body), "Republish"); slices.Equal(callers, []string{"Repair"}) {
+		if callers := repairOrderCallers(repairOrderParse(t, "other.go", "package install\n"+body), "Republish"); slices.Equal(callers, want["internal/localcell/install/"+repairOrderFile]) {
 			t.Errorf("the check misses a %s", name)
 		}
 	}
@@ -532,6 +552,7 @@ func TestRepairEntryOutcome(t *testing.T) {
 			entry: RepairEntry{Cause: RepairCauseBlocked, Leaf: leaf}, cancelled: RepairEntry{Cause: RepairCauseBlocked, Leaf: leaf}},
 		{name: "entry_invalid", tried: true, err: trust.ReasonEntryInvalid, entry: cause(RepairCauseUnreadable), cancelled: RepairEntry{Cancelled: true}},
 		{name: "installation_busy", tried: true, err: trust.ReasonInstallationBusy, entry: cause(RepairCauseBusy), cancelled: RepairEntry{Cancelled: true}},
+		{name: "owned_update", tried: true, err: localcell.ErrUpdateOpen, entry: cause(RepairCauseMaintenance), cancelled: RepairEntry{Cancelled: true}},
 		{name: "handoff_transition_invalid", tried: true, err: trust.ReasonHandoffTransition, entry: cause(RepairCauseNothing), cancelled: RepairEntry{Cancelled: true}},
 		{name: "installation_outdated", tried: true, err: trust.ReasonInstallationOutdated, entry: cause(RepairCauseReinstall), cancelled: RepairEntry{Cancelled: true}},
 		{name: "installation_regressed", tried: true, err: trust.ReasonInstallationRegressed, entry: cause(RepairCauseReinstall), cancelled: RepairEntry{Cancelled: true}},
@@ -613,6 +634,8 @@ func TestRepairBindingOutcome(t *testing.T) {
 		{"O4/foreign", with(right, foreign, refused), trust.ReasonServiceBindingInvalid, blockedLate, "", blocked, ""},
 		{"O4/failed_read", with(right, refused), trust.ReasonStateIO, rightUnread, "", rightOnly, ""},
 		{"O4/refused_write", with(right, due, refused), trust.ReasonStateIO, rightUnread, "", RepairEntry{State: RepairEntryRight, Cancelled: true}, ""},
+		{"O4/update_open", with(right, due, refused), localcell.ErrUpdateOpen,
+			RepairEntry{State: RepairEntryRight, Cause: RepairCauseMaintenance, Binding: RepairBindingRefused}, "", RepairEntry{State: RepairEntryRight, Cancelled: true}, ""},
 		{"O4/failed_write", with(right, begun, refused), trust.ReasonServiceBindingWrite, entry(unknown, RepairBindingUnsure, true), RepairWriteFailed,
 			entry(unknown, RepairBindingUnsure, true), RepairNotStopped},
 

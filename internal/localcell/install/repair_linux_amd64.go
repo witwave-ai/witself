@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
@@ -29,6 +30,10 @@ const repairTimeout = 60 * time.Second
 // of the two was or may have been written does the command end there, if a write
 // or a look of the republication then failed or the command was cancelled.
 func Repair(ctx context.Context, root string) RepairResult {
+	return repair(ctx, root, nil)
+}
+
+func repair(ctx context.Context, root string, beforeEntrySession func()) RepairResult {
 	unreadable := RepairResult{Reason: RepairStateUnreadable, Record: "installation"}
 	root, err := lockfile.InstallationPhysicalPath(root)
 	if err != nil {
@@ -46,8 +51,7 @@ func Repair(ctx context.Context, root string) RepairResult {
 	if err != nil {
 		return unreadable
 	}
-	// The maintenance read is advice for the republication alone. The verb takes
-	// no operation lock and reads no pending update for it.
+	// The first looks are advice for republication alone.
 	var republish bool
 	var cause RepairEntryCause
 	switch cell.MaintenanceAdvice() {
@@ -62,7 +66,7 @@ func Repair(ctx context.Context, root string) RepairResult {
 	var refused error
 	var noDescriptor bool
 	if republish {
-		republished, refused = trust.Republish(ctx, root, id)
+		republished, refused = republishRepairEntry(ctx, cell, root, id, beforeEntrySession)
 		noDescriptor = republished.Written && repairEntryUndescribed(root)
 	}
 	entry, ended := repairEntryOutcome(republish, cause, republished, refused, ctx.Err() != nil)
@@ -95,6 +99,134 @@ func Repair(ctx context.Context, root string) RepairResult {
 		result.Registration, result.Unit = RepairRegistered, filepath.Base(paths.unit)
 	}
 	return result
+}
+
+func republishRepairEntry(ctx context.Context, cell *localcell.Cell, root, id string, beforeSession func()) (trust.RepublishResult, error) {
+	var none trust.RepublishResult
+	record, err := trust.HoldInstallation(ctx, root)
+	if err != nil {
+		return none, err
+	}
+	defer func() { _ = record.Close() }()
+	if record.ID() != id {
+		return none, trust.ReasonInstallationInvalid
+	}
+	revalidate, release, err := holdRepairEntryPair(ctx, cell, root)
+	if errors.Is(err, localcell.ErrLocked) || errors.Is(err, lockfile.ErrBusy) {
+		return none, trust.ReasonInstallationBusy
+	}
+	if err != nil {
+		return none, err
+	}
+	defer release()
+	check := func(ctx context.Context) error {
+		if err := record.RevalidateInstallation(ctx, root); err != nil {
+			return err
+		}
+		switch cell.OrdinaryWriterAdvice(ctx, revalidate) {
+		case localcell.MaintenanceClear:
+			return nil
+		case localcell.MaintenanceActive:
+			return localcell.ErrUpdateOpen
+		case localcell.MaintenanceCancelled:
+			return ctx.Err()
+		default:
+			return trust.ReasonStateIO
+		}
+	}
+	if err := check(ctx); err != nil {
+		return none, err
+	}
+	if beforeSession != nil {
+		beforeSession()
+	}
+	return trust.Republish(ctx, root, id, check)
+}
+
+// holdRepairEntryPair takes the strict existing pair unless a lock name is
+// already missing. On a partial installation it holds any surviving lock and
+// checks that the missing names stay absent. Neither path creates a lock.
+func holdRepairEntryPair(ctx context.Context, cell *localcell.Cell, root string) (func(context.Context, string) error, func(), error) {
+	names := [2]string{filepath.Join(root, ".owner.lock"), filepath.Join(root, "run", "operation.lock")}
+	var missing [2]bool
+	for i, name := range names {
+		info, err := os.Lstat(name)
+		missing[i] = errors.Is(err, os.ErrNotExist)
+		if err != nil && !missing[i] {
+			return nil, nil, err
+		}
+		if info != nil && info.Mode() != 0o600 {
+			return nil, nil, lockfile.ErrUnsafe
+		}
+	}
+	if !missing[0] && !missing[1] {
+		hold, err := cell.HoldUpdate(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return hold.RevalidatePair, func() { _ = hold.Close() }, nil
+	}
+	run := filepath.Dir(names[1])
+	runInfo, err := os.Lstat(run)
+	if err != nil && (!missing[1] || !errors.Is(err, os.ErrNotExist)) {
+		return nil, nil, err
+	}
+	if runInfo != nil && !privateRepairRun(runInfo) {
+		return nil, nil, lockfile.ErrUnsafe
+	}
+	runPresent := runInfo != nil
+	var held [2]*lockfile.Guard
+	release := func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			_ = held[i].Close()
+		}
+	}
+	for i, name := range names {
+		if missing[i] {
+			continue
+		}
+		guard, err := lockfile.AcquireExisting(ctx, filepath.Dir(name), filepath.Base(name))
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		held[i] = guard
+	}
+	return func(ctx context.Context, path string) error {
+		if path != root {
+			return lockfile.ErrUnsafe
+		}
+		// A held operation lock checks its directory identity through the
+		// guard below. An absent lock needs a fresh absence in a private run
+		// directory, or continued absence of the whole run directory.
+		currentRun, err := os.Lstat(run)
+		if !runPresent {
+			if !errors.Is(err, os.ErrNotExist) {
+				return lockfile.ErrUnsafe
+			}
+		} else if err != nil || !privateRepairRun(currentRun) {
+			return lockfile.ErrUnsafe
+		}
+		for i, name := range names {
+			info, err := os.Lstat(name)
+			if held[i] != nil {
+				if err != nil || info.Mode() != 0o600 {
+					return lockfile.ErrUnsafe
+				}
+				if err := held[i].Revalidate(ctx); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return lockfile.ErrUnsafe
+			}
+		}
+		return nil
+	}, release, nil
+}
+
+func privateRepairRun(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode() == os.ModeDir|0o700 && stat.Uid == uint32(os.Geteuid())
 }
 
 // repairEntryLooks says whether the root looks complete enough to restore its

@@ -9,7 +9,7 @@ func readRunningHostEntry(string) (installationEntryFound, error) {
 }
 
 // Republish refuses targets without installation sessions.
-func Republish(context.Context, string, string) (RepublishResult, error) {
+func Republish(context.Context, string, string, func(context.Context) error) (RepublishResult, error) {
 	return RepublishResult{}, ReasonWrongPlatform
 }
 

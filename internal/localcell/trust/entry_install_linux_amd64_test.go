@@ -71,7 +71,7 @@ func TestInstallationEntryCreation(t *testing.T) {
 		if _, err := ReadActivatedGeneration(t.Context(), f.root); err != ReasonHandoffTransition {
 			t.Fatalf("I2 reading the activated generation gave %v, want handoff_transition_invalid", err)
 		}
-		if _, err := Republish(t.Context(), f.root, testInstallationID); err != ReasonHandoffTransition {
+		if _, err := Republish(t.Context(), f.root, testInstallationID, allowRepublish); err != ReasonHandoffTransition {
 			t.Fatalf("I2 republishing gave %v, want handoff_transition_invalid", err)
 		}
 		requireUnchangedInstallation(t, f.root, before)

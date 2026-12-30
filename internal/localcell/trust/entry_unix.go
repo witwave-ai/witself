@@ -215,11 +215,12 @@ func writeInstallationEntry(ctx context.Context, s *writerSession, expected *str
 // The result says whether the entry and the record were right or were written,
 // whether a write of either may have happened, and which name refused. An error
 // alone does not say that nothing was written; the result does. A cancelled
-// context is answered before anything is looked at, and again before each of the
-// two is written. A cancellation does not stop a write that has begun.
-func Republish(ctx context.Context, root, id string) (RepublishResult, error) {
+// context is answered before anything is looked at. The caller's check must
+// admit the republication inside the session before its first look and again
+// before each publication step.
+func Republish(ctx context.Context, root, id string, check func(context.Context) error) (RepublishResult, error) {
 	var result RepublishResult
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || check == nil {
 		return result, ReasonStateIO
 	}
 	err := withWriterSession(ctx, root, func(s *writerSession) error {
@@ -229,8 +230,11 @@ func Republish(ctx context.Context, root, id string) (RepublishResult, error) {
 		if err := admitWriterSession(ctx, s); err != nil {
 			return err
 		}
+		if err := check(ctx); err != nil {
+			return err
+		}
 		var err error
-		result, err = republishInstallationEntry(ctx, s)
+		result, err = republishInstallationEntry(ctx, s, check)
 		return err
 	})
 	return republishOutcome(result, err), err
@@ -257,8 +261,9 @@ func republishOutcome(result RepublishResult, err error) RepublishResult {
 // The record service/binding.json is looked at twice. The first look stands
 // before the entry's first change and only refuses, so that a name in the way or
 // a failed read leaves everything as it was. The second one decides, after the
-// entry is right.
-func republishInstallationEntry(ctx context.Context, s *writerSession) (RepublishResult, error) {
+// entry is right. Republish supplies its check. The lower-level writer fixtures
+// exercise the step directly in their own session.
+func republishInstallationEntry(ctx context.Context, s *writerSession, checks ...func(context.Context) error) (RepublishResult, error) {
 	var result RepublishResult
 	journal, err := loadHandoff(s.root)
 	if err != nil {
@@ -291,7 +296,7 @@ func republishInstallationEntry(ctx context.Context, s *writerSession) (Republis
 		return result, ReasonEntryInvalid
 	}
 	right := found.link() && found.text == text
-	_, _, err = judgeServiceBinding(s.root, active, revision)
+	_, bindingNext, err := judgeServiceBinding(s.root, active, revision)
 	if err == ReasonServiceBindingInvalid {
 		result.Leaf = ServiceBindingLeaf
 		return result, err
@@ -307,7 +312,18 @@ func republishInstallationEntry(ctx context.Context, s *writerSession) (Republis
 		if found.link() {
 			expected = &found.text
 		}
+		if len(checks) != 0 {
+			if err := checks[0](ctx); err != nil {
+				return result, err
+			}
+		}
 		if result, err = publishInstallationEntry(ctx, s, expected, text); err != nil {
+			return result, err
+		}
+	}
+	if len(checks) != 0 {
+		if err := checks[0](ctx); err != nil {
+			result.BindingDue, result.BindingRefused = bindingNext != nil, true
 			return result, err
 		}
 	}

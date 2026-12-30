@@ -71,7 +71,7 @@ func runHostHandover(t *testing.T, req Request, set trust.ComponentSet) {
 	t.Run("previous_binding", func(t *testing.T) {
 		runHealthyHandover(t, s, active, "unit", false, predecessorBinding)
 	})
-	_, err = trust.Republish(t.Context(), s.root, s.id)
+	_, err = trust.Republish(t.Context(), s.root, s.id, func(context.Context) error { return nil })
 	removeMust(t, err)
 	currentBinding := requireActivatedHandoverBinding(t, s.root)
 	t.Run("own", func(t *testing.T) { runHealthyHandover(t, s, active, "unit", false, currentBinding) })

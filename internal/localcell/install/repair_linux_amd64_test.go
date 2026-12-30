@@ -33,6 +33,8 @@ func repairFixture(t *testing.T) string {
 	return root
 }
 
+func repairFixtureAdmit(context.Context) error { return nil }
+
 func repairFixtureWithSuccessor(t *testing.T) (string, func() localcell.ServicePayload) {
 	t.Helper()
 	for _, name := range []string{"WITSELF_HOME", "DSH_HOME"} {
@@ -53,7 +55,7 @@ func repairFixtureWithSuccessor(t *testing.T) (string, func() localcell.ServiceP
 	removeWrite(t, root, ".owner.lock", nil)
 	removeWrite(t, root, "run/operation.lock", nil)
 	_, activateNext := removeStageWithSuccessor(t, root, nil)
-	_, err = trust.Republish(t.Context(), root, removeID)
+	_, err = trust.Republish(t.Context(), root, removeID, repairFixtureAdmit)
 	removeMust(t, err)
 	removeMust(t, serviceDefaults().prepare(t.Context(), root, removeID))
 	removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))

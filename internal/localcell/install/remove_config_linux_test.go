@@ -2,6 +2,7 @@ package install
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -130,7 +131,7 @@ func removeStageWithSuccessor(t *testing.T, root string, images map[string][]byt
 	removeMust(t, err)
 	id := removal.ID()
 	removeMust(t, removal.Close())
-	_, err = trust.Republish(t.Context(), root, id)
+	_, err = trust.Republish(t.Context(), root, id, func(context.Context) error { return nil })
 	removeMust(t, err)
 	want, err := filepath.Rel(root, payload.Host)
 	removeMust(t, err)

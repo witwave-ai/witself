@@ -5,12 +5,16 @@ package trust
 import (
 	"encoding/json"
 	"go/ast"
+	"go/parser"
+	"go/token"
 	"go/types"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -280,6 +284,300 @@ func TestUpdateWriterSessionOpeners(t *testing.T) {
 	want = append([]string{"extra.go a declaration outside functions"}, want...)
 	if got := bindingSourceUsers(files, opener); !slices.Equal(got, want) {
 		t.Fatalf("session opener reversal yielded %q, want %q", got, want)
+	}
+}
+
+const (
+	writerCensusTrust   = "github.com/witwave-ai/witself/internal/localcell/trust"
+	writerCensusHarness = "internal/tools/localcellharness/trust.go"
+	writerCensusInstall = "internal/localcell/install/"
+	writerCensusRepair  = writerCensusInstall + "repair_linux_amd64.go"
+)
+
+type sessionOpenerClass string
+
+const (
+	sessionBootstrap sessionOpenerClass = "bootstrap"
+	sessionScan      sessionOpenerClass = "scan only"
+	sessionOrdinary  sessionOpenerClass = "ordinary writer"
+	sessionUpdate    sessionOpenerClass = "update"
+)
+
+// Count the capability reference at the caller, including every reference
+// inside closures. A function value can otherwise open a session indirectly.
+type writerCensusSite struct {
+	name, file, owner, form string
+}
+
+var trustWriterCensus = []struct {
+	name, file, opens string
+	class             sessionOpenerClass
+	requiresCheck     bool
+	callers           [][2]string
+}{
+	{"CreateInstallation", "installation_create_unix.go", "createInstallation", sessionBootstrap, false, [][2]string{
+		{writerCensusInstall + "install_linux_amd64.go", "install"}, {writerCensusHarness, "runInstallationCreate"},
+	}},
+	{"InstallGeneration", "install_linux_amd64.go", "withWriterSession", sessionBootstrap, false, [][2]string{
+		{writerCensusInstall + "install_linux_amd64.go", "install"},
+	}},
+	{"ReadActivatedGeneration", "payload.go", "withWriterSession", sessionScan, false, [][2]string{
+		{"internal/localcell/hostentry/start_linux.go", "Prepare"},
+		{writerCensusInstall + "remove_linux.go", "removeStopInstall"},
+		{writerCensusInstall + "service_linux_amd64.go", "serviceLaunch.prepareLaunch"},
+	}},
+	{"Republish", "entry_unix.go", "withWriterSession", sessionOrdinary, true, [][2]string{{writerCensusRepair, "republishRepairEntry"}}},
+	{"WriteChannelReceipt", "channel.go", "withWriterSession", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runChannelTrustCommand"}}},
+	{"StageGeneration", "payload.go", "stageGeneration", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runPayloadTrustCommand"}}},
+	{"Activate", "activation.go", "withWriterSession", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runPayloadTrustCommand"}}},
+	{"InspectHandoff", "handoff.go", "withWriterSession", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runPayloadTrustCommand"}}},
+	{"DiscardPendingActivation", "handoff.go", "withWriterSession", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runPayloadTrustCommand"}}},
+	{"Retire", "handoff.go", "withWriterSession", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runPayloadTrustCommand"}}},
+	{"WithUpdateSession", "update_session_linux.go", "openWriterSessionView", sessionUpdate, false, nil},
+}
+
+// Pin the private edges too, so a new exported wrapper cannot reach an
+// existing opener via a helper, alias, or callback.
+var trustWriterCensusInternals = []writerCensusSite{
+	{"withWriterSession", "payload.go", "stageGeneration", "call"},
+	{"openWriterSession", "installation.go", "withWriterSession", "call"},
+	{"openWriterSessionWith", "writer_session_unix.go", "openWriterSession", "call"},
+	{"openWriterSessionLooking", "writer_session_unix.go", "openWriterSessionWith", "call"},
+	{"openWriterSessionView", "writer_session_unix.go", "openWriterSessionLooking", "call"},
+	{"acquireSessionFences", "writer_session_unix.go", "openWriterSession", "argument to openWriterSessionWith"},
+	{"acquireSessionFences", "update_session_linux.go", "WithUpdateSession", "argument to openWriterSessionView"},
+	{"acquireSessionFencesWith", "session_fences_unix.go", "acquireSessionFences", "call"},
+	{"acquireSessionFencesWith", "installation_create_unix.go", "createInstallation", "call"},
+	{"sessionFences", "session_fences_unix.go", "acquireSessionFencesWith", "constructor"},
+	{"writerSession", "writer_session_unix.go", "openWriterSessionView", "constructor"},
+}
+
+func trustWriterImport(file *ast.File) string {
+	for _, imported := range file.Imports {
+		if name, _ := strconv.Unquote(imported.Path.Value); name == writerCensusTrust {
+			if imported.Name == nil {
+				return "trust"
+			}
+			return imported.Name.Name
+		}
+	}
+	return ""
+}
+
+func writerCensusProductFiles(t *testing.T) map[string]*ast.File {
+	t.Helper()
+	root := filepath.Join("..", "..", "..")
+	files := map[string]*ast.File{}
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != root && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules" || entry.Name() == "secrets" || path == filepath.Join(root, "internal", "localcell", "trust")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		imports, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly|parser.SkipObjectResolution)
+		if err != nil || trustWriterImport(imports) == "" {
+			return err
+		}
+		name, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		files[filepath.ToSlash(name)] = entrySourceParse(t, path, nil)
+		return nil
+	})
+	requireInstallationPublishFixture(t, err)
+	return files
+}
+
+func writerCensusReferences(files map[string]*ast.File, names map[string]bool, inside bool) []writerCensusSite {
+	var sites []writerCensusSite
+	for path, file := range files {
+		alias := trustWriterImport(file)
+		if strings.HasSuffix(path, "_test.go") || (!inside && (alias == "" || alias == "_")) {
+			continue
+		}
+		for _, declaration := range file.Decls {
+			owner, node := "initializer", ast.Node(declaration)
+			if fn, ok := declaration.(*ast.FuncDecl); ok {
+				if fn.Body == nil {
+					continue
+				}
+				owner, node = fn.Name.Name, fn.Body
+				if fn.Recv != nil {
+					receiver := fn.Recv.List[0].Type
+					if pointer, ok := receiver.(*ast.StarExpr); ok {
+						receiver = pointer.X
+					}
+					owner = entrySourceName(receiver) + "." + owner
+				}
+			}
+			ast.PreorderStack(node, nil, func(node ast.Node, stack []ast.Node) bool {
+				var name, form string
+				switch node := node.(type) {
+				case *ast.CompositeLit:
+					if inside {
+						name = entrySourceName(node.Type)
+						if name == "writerSession" || name == "sessionFences" {
+							form = "constructor"
+						}
+					}
+				case *ast.Ident:
+					if inside || alias == "." {
+						name = node.Name
+						if len(stack) > 0 {
+							if selector, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && selector.Sel == node {
+								return true
+							}
+						}
+					}
+				case *ast.SelectorExpr:
+					if !inside && entrySourceName(node.X) == alias {
+						name = node.Sel.Name
+					}
+				}
+				if form != "constructor" && (!names[name] || name == "writerSession" || name == "sessionFences") {
+					return true
+				}
+				if form == "" {
+					form = writerCensusReferenceForm(node, stack, !inside && name == "Republish")
+				}
+				sites = append(sites, writerCensusSite{name, path, owner, form})
+				return true
+			})
+		}
+	}
+	return sites
+}
+
+func writerCensusReferenceForm(node ast.Node, stack []ast.Node, needsCheck bool) string {
+	prefix := ""
+	for _, ancestor := range stack {
+		if _, nested := ancestor.(*ast.FuncLit); nested {
+			prefix = "nested "
+			break
+		}
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		switch parent := stack[i].(type) {
+		case *ast.ParenExpr:
+			node = parent
+			continue
+		case *ast.CallExpr:
+			if parent.Fun != node {
+				return prefix + "argument to " + entrySourceName(parent.Fun)
+			}
+			if needsCheck {
+				if len(parent.Args) != 4 || entrySourceName(ast.Unparen(parent.Args[3])) == "nil" {
+					return prefix + "unchecked call"
+				}
+				return prefix + "checked call"
+			}
+			return prefix + "call"
+		}
+		break
+	}
+	return prefix + "value"
+}
+
+func writerCensusDiff(got, want []writerCensusSite) []string {
+	counts := map[writerCensusSite]int{}
+	for _, site := range got {
+		counts[site]++
+	}
+	for _, site := range want {
+		counts[site]--
+	}
+	var diff []string
+	for site, count := range counts {
+		for i := 0; i < count; i++ {
+			diff = append(diff, "+ "+site.name+" "+site.file+" "+site.owner+" "+site.form)
+		}
+		for i := 0; i > count; i-- {
+			diff = append(diff, "- "+site.name+" "+site.file+" "+site.owner+" "+site.form)
+		}
+	}
+	slices.Sort(diff)
+	return diff
+}
+
+func TestTrustWriterCensus(t *testing.T) {
+	packageFiles, productFiles := entrySourceFiles(t), writerCensusProductFiles(t)
+	insideNames, outsideNames := map[string]bool{}, map[string]bool{}
+	wantInside, wantOutside := slices.Clone(trustWriterCensusInternals), []writerCensusSite{}
+	for _, row := range trustWriterCensus {
+		insideNames[row.name], insideNames[row.opens], outsideNames[row.name] = true, true, true
+		wantInside = append(wantInside, writerCensusSite{row.opens, row.file, row.name, "call"})
+		if row.requiresCheck {
+			for _, file := range []string{row.file, "entry_unsupported.go"} {
+				fn := entrySourceFunc(packageFiles[file], row.name)
+				if fn == nil || fn.Type.Params.NumFields() != 4 || types.ExprString(fn.Type.Params.List[len(fn.Type.Params.List)-1].Type) != "func(context.Context) error" {
+					t.Fatalf("%s in %s must require the context check as its last parameter", row.name, file)
+				}
+			}
+		}
+		for _, caller := range row.callers {
+			form := "call"
+			if row.class == sessionOrdinary {
+				if row.requiresCheck {
+					form = "checked call"
+				} else if !strings.HasPrefix(caller[0], "internal/tools/localcellharness/") {
+					t.Fatalf("unchecked ordinary writer %s has product caller %s", row.name, caller[0])
+				}
+			}
+			wantOutside = append(wantOutside, writerCensusSite{row.name, caller[0], caller[1], form})
+		}
+	}
+	for _, site := range trustWriterCensusInternals {
+		insideNames[site.name] = true
+	}
+	check := func(packageFiles, productFiles map[string]*ast.File) []string {
+		inside := writerCensusDiff(writerCensusReferences(packageFiles, insideNames, true), wantInside)
+		outside := writerCensusDiff(writerCensusReferences(productFiles, outsideNames, false), wantOutside)
+		return append(inside, outside...)
+	}
+	if diff := check(packageFiles, productFiles); len(diff) != 0 {
+		t.Fatalf("writer session census: %q", diff)
+	}
+	for _, row := range []struct {
+		name, file, source, want string
+		inside                   bool
+	}{
+		{"opener", "extra.go", `package trust
+func Extra() { stageGeneration() }`, "+ stageGeneration extra.go Extra call", true},
+		{"caller", "internal/localcell/extra.go", `package localcell
+import . "` + writerCensusTrust + `"
+func extra() { Activate() }`, "+ Activate internal/localcell/extra.go extra call", false},
+		{"alias", "extra.go", `package trust
+var opener = openWriterSessionView`, "+ openWriterSessionView extra.go initializer value", true},
+		{"callback", "internal/localcell/extra.go", `package localcell
+import other "` + writerCensusTrust + `"
+func extra() { use(func() { use(other.WriteChannelReceipt) }) }`, "+ WriteChannelReceipt internal/localcell/extra.go extra nested argument to use", false},
+		{"test_callback", "internal/localcell/extra_test.go", `package localcell
+import "` + writerCensusTrust + `"
+func extra() { use(trust.WriteChannelReceipt) }`, "", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			inside, outside := maps.Clone(packageFiles), maps.Clone(productFiles)
+			to := outside
+			if row.inside {
+				to = inside
+			}
+			to[row.file] = entrySourceParse(t, row.file, row.source)
+			var want []string
+			if row.want != "" {
+				want = []string{row.want}
+			}
+			if diff := check(inside, outside); !slices.Equal(diff, want) {
+				t.Fatalf("census reversal produced %q, want %q", diff, want)
+			}
+		})
 	}
 }
 

@@ -444,7 +444,7 @@ func stageHostWithAlternate(t *testing.T, binary, alternateBinary string, afterS
 	writeStoppedDescriptor(t, fixture, localcell.ServicePayload{
 		Host: filepath.Join(root, "witself-service-host"), Generation: "lc_abcdefghijklmnop-1", Args: []string{},
 	})
-	result, err := trust.Republish(t.Context(), root, "lc_abcdefghijklmnop")
+	result, err := trust.Republish(t.Context(), root, "lc_abcdefghijklmnop", func(context.Context) error { return nil })
 	if err != nil || !result.Written || !result.BindingWritten {
 		t.Fatal("republication did not enroll the fixture entry and binding")
 	}
