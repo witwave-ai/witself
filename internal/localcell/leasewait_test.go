@@ -178,6 +178,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
 	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord", "(*Cell).matchesUpdatePreparation",
 	"newUpdateStore", "(updateStore).checkUpdateStore", "readUpdateStoreBytes", "readUpdateStoreFile", "readUpdateStoreFileLimited", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
+	"(updateStore).withUpdateLandingNames", "(updateStore).publishUpdateLandingRecord", "(updateStore).updateLandingReference", "clearUpdateReferenceTemps",
+	"(updateStore).publishUpdateManifest", "(updateStore).publishUpdateReference", "(updateStore).readUpdateLandingNames",
 	"(updateStore).writeUpdateStoreRecord", "(updateStore).ensureUpdateStoreRecord", "(updateStore).readUpdatePreparationSet", "(updateStore).observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
 	"observeUpdateSQL", "(updateStore).recordUpdateSQL", "(updateStore).updateSQLVersions", "(updateStore).checkUpdateSQLShutdown",
@@ -293,7 +295,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_owner.go:(*Cell).readUpdateStableOwner":               "loadUpdateStableOwner",
 	"update_owner.go:openUpdateOwnerRecord":                       "openRegularBy",
 	"update_store.go:(updateStore).checkUpdateStore":              "RevalidateInstallation checkUpdateColdHolds newUpdateStore",
-	"update_store.go:(updateStore).landUpdateData":                "checkUpdateStore readMaintenanceFence readUpdateStoreBytes",
+	"update_store.go:(updateStore).updateLandingScope":            "checkUpdateStore readMaintenanceFence readUpdateStoreBytes",
 	"update_store.go:(updateStore).ensureUpdateStoreRecord":       "checkUpdateStore checkUpdateStore checkUpdateStore readUpdateStoreBytes readUpdateStoreBytes writeUpdateStoreRecord",
 	"update_store.go:(*updateStore).publishUpdatePreparation":     "checkUpdateStore checkUpdateStore checkUpdateStore readUpdatePreparationSet readUpdateStoreBytes",
 	"update_store.go:(*updateStore).spendUpdateGeneration":        "canInitializeUpdateCounter checkUpdateStore checkUpdateStore checkUpdateStore readUpdateStoreBytes writeUpdateStoreRecord writeUpdateStoreRecord",
@@ -369,6 +371,14 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_launchd.go:(*launchdAgentAdapter).ownedPlist":        "openPlainReader",
 
 	"update_exit_linux.go:(updateStore).proveUpdateRestrictedExit": "proveUpdateDeparture",
+
+	"update_manifest_linux.go:updateManifestBytes":                      "readManifestBy",
+	"update_manifest_linux.go:(updateStore).withUpdateLandingNames":     "readUpdateStoreBytes",
+	"update_manifest_linux.go:(updateStore).publishUpdateManifest":      "publishUpdateLandingRecord readManifest readUpdateStoreBytes withUpdateLandingNames",
+	"update_manifest_linux.go:(updateStore).publishUpdateLandingRecord": "openUpdateOwnerRecord",
+	"update_reference.go:(updateStore).updateLandingReference":          "currentUpdateReference",
+	"update_reference.go:(updateStore).readUpdateLandingNames":          "updateLandingReference withUpdateLandingNames",
+	"update_reference.go:(updateStore).publishUpdateReference":          "clearUpdateReferenceTemps publishUpdateLandingRecord readUpdateStoreBytes updateLandingReference updateLandingReference updateLandingReference withUpdateLandingNames",
 
 	"update_cold_linux.go:(updateColdObservation).syncUpdateColdWith": "planUpdateCopy proveUpdateBarrier recheckUpdateCold syncUpdateColdPG",
 	"update_copy_linux.go:planUpdateCopy":                             "openUpdateColdReader readManifestBy walkUpdateColdPG",
@@ -621,6 +631,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
+
 	"update_owner.go:openUpdateOwnerRecord":           1,
 	"update_store.go:readUpdateStoreFileLimited":      1,
 	"update_cold_linux.go:readUpdateColdRecord":       1,
@@ -784,9 +795,20 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						"update_copy_linux.go:(*updateCopySession).giveBack/shrinkUpdateReserve",
 						"update_copy_linux.go:(*updateCopySession).verifySource/checkUpdateColdAfterCopy":
 						own = leaseWaitBoundContext(info, holder, call, "ctx := c.ctx")
-					case "update_store.go:(updateStore).landUpdateData/checkUpdateStore",
-						"update_store.go:(updateStore).landUpdateData/readMaintenanceFence",
-						"update_store.go:(updateStore).landUpdateData/readUpdateStoreBytes":
+					case "update_manifest_linux.go:updateManifestBytes/readManifestBy":
+						// This validator reads supplied bytes and ignores both read
+						// parameters. A different reader must carry a live context.
+						const validation = `readManifestBy(context.Background(), "", func(_ context.Context, _ string, dst any) error {
+							if jsonv2.Unmarshal(original, dst, jsonv2.RejectUnknownMembers(true), json.FormatDurationAsNano(true)) != nil {
+								return errUpdateManifestMember
+							}
+							return nil
+						})`
+						own = strings.Join(strings.Fields(leaseWaitPrint(fset, call)), " ") == strings.Join(strings.Fields(validation), " ")
+					case "update_store.go:(updateStore).updateLandingScope/checkUpdateStore",
+						"update_store.go:(updateStore).updateLandingScope/readMaintenanceFence",
+						"update_store.go:(updateStore).updateLandingScope/readUpdateStoreBytes",
+						"update_reference.go:(updateStore).publishUpdateReference/readUpdateStoreBytes":
 						own = false
 						ast.Inspect(holder.Body, func(node ast.Node) bool {
 							literal, ok := node.(*ast.FuncLit)
@@ -1568,7 +1590,11 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_copy_fence_detached", "update_copy_linux.go", "return readUpdateColdRecord(ctx, name, dst)", "return readUpdateColdRecord(context.Background(), name, dst)", "lease_wait_placeholder:update_copy_linux.go:(*updateCopySession).checkCopyHolds"},
 		{"update_reserve_pin_detached", "update_reserve_linux.go", "r.pinReserveFile(ctx, name, settle)", "r.pinReserveFile(context.Background(), name, settle)", "lease_wait_placeholder:update_reserve_linux.go:(*updateReserveSession).observeReserve"},
 		{"update_landing_ticket_detached", "update_store.go", `readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, "move.json"))`,
-			`readUpdateStoreBytes(context.Background(), s.cell.path("journal", "updates", ticket.OperationID, "move.json"))`, "lease_wait_live:update_store.go:(updateStore).landUpdateData"},
+			`readUpdateStoreBytes(context.Background(), s.cell.path("journal", "updates", ticket.OperationID, "move.json"))`, "lease_wait_live:update_store.go:(updateStore).updateLandingScope"},
+		{"update_manifest_readback_detached", "update_manifest_linux.go", "readManifest(ctx, s.scope.Root)",
+			"readManifest(context.Background(), s.scope.Root)", "lease_wait_live:update_manifest_linux.go:(updateStore).publishUpdateManifest"},
+		{"update_reference_readback_detached", "update_reference.go", "got, err := s.updateLandingReference(ctx,",
+			"got, err := s.updateLandingReference(context.Background(),", "lease_wait_live:update_reference.go:(updateStore).publishUpdateReference"},
 		{"endpoint_cleanup_attached", "service_control.go", "c.removeServiceControlEndpoint(context.WithoutCancel(ctx))", "c.removeServiceControlEndpoint(ctx)", "lease_wait_live:service_control.go:(*Cell).serveServiceControlForPlatform"},
 		{"wait_any_error", "files_other.go", "!errors.Is(err, syscall.EWOULDBLOCK)", "false", "lease_wait_body"},
 		{"wait_no_lstat", "files_other.go", "info, statErr := lstat(path); statErr != nil || !info.Mode().IsRegular() || ", "", "lease_wait_body"},

@@ -160,7 +160,10 @@ github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witw
 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).removeUpdateCopy (updateStore).withUpdateCopy (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
-openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData
+openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope
+publishUpdateRecordTemp
+(updateStore).withUpdateLandingNames (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference clearUpdateReferenceTemps
+(updateStore).publishUpdateManifest (updateStore).publishUpdateReference (updateStore).readUpdateLandingNames
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -887,6 +890,7 @@ update_land_linux.go
 	(updateLanding).finishUpdateLanding golang.org/x/sys/unix.Mkdirat golang.org/x/sys/unix.Renameat2 openUpdateLandDir
 	(updateLanding).observeUpdateLand openUpdateLandDir
 	(updateLanding).recheckUpdateLandParents openUpdateLandParents
+	(updateLanding).updateLandEffect openUpdateLandDir readUpdateStoreBytes
 	openUpdateLandDir golang.org/x/sys/unix.Openat2 os.NewFile
 	openUpdateLandParents openUpdateLandDir
 	runUpdateLanding openUpdateLandParents
@@ -948,6 +952,12 @@ update_progress.go
 update_prole_linux.go
 	import context crypto/rand encoding/base64 github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath strconv time
 	(updateStore).withUpdateProofAdmin openUpdatePGDir readUpdatePermit
+update_manifest_linux.go
+	import bytes context encoding/json encoding/json/v2 errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath
+	updateManifestBytes readManifestBy
+	(updateStore).withUpdateLandingNames (updateStore).updateLandingScope openUpdateLandDir x3 openUpdateLandParents readUpdateStoreBytes x3
+	(updateStore).publishUpdateManifest (updateStore).publishUpdateLandingRecord (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateStoreBytes x2
+	(updateStore).publishUpdateLandingRecord golang.org/x/sys/unix.Renameat openUpdateOwnerRecord publishUpdateRecordTemp
 update_reap.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath slices strconv strings
 	(updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile readUpdateStoreFileLimited
@@ -960,9 +970,13 @@ update_reap.go
 	removeUpdateReap os.Remove
 	syncUpdateReap syncDirectory
 update_reference.go
-	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os path/filepath
 	(updateStore).currentUpdateReference (updateStore).checkUpdateStore x2 (updateStore).readUpdateReference readUpdateStoreBytes
 	(updateStore).readUpdateReference readUpdateStoreBytes
+	(updateStore).updateLandingReference (updateStore).currentUpdateReference
+	(updateStore).readUpdateLandingNames (updateStore).updateLandingReference (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateStoreBytes
+	(updateStore).publishUpdateReference clearUpdateReferenceTemps (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference x3 (updateStore).withUpdateLandingNames openUpdateLandDir x4 readUpdateStoreBytes x4
+	clearUpdateReferenceTemps golang.org/x/sys/unix.Unlinkat
 update_process_linux.go
 	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec runtime strconv strings syscall unicode/utf8
 	(updateLaunchedProcess).sendUpdateProofGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant
@@ -1014,9 +1028,10 @@ update_store.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath strconv strings time
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).canInitializeUpdateJournalNames os.ReadDir
+	(updateStore).updateLandingScope (updateStore).checkUpdateStore readUpdateStoreBytes
 	(updateStore).checkUpdateSQLRecord readUpdatePermit readUpdateStoreBytes x2
 	(updateStore).checkUpdateStore (updateColdSource).checkUpdateColdHolds (updateStageInstallationHold).RevalidateInstallation newUpdateStore privateDir
-	(updateStore).landUpdateData (updateStore).checkUpdateStore readUpdateStoreBytes runUpdateLanding
+	(updateStore).landUpdateData (updateStore).updateLandingScope runUpdateLanding
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).readUpdatePreparationSet os.Mkdir publishUpdatePrivateRecord readUpdateStoreBytes syncDirectory x2
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
@@ -1025,7 +1040,8 @@ update_store.go
 	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicRecord
 	newUpdateStore (*Cell).readUpdateStableOwner
 	publishUpdateReserveRecord publishUpdatePrivateRecord
-	publishUpdatePrivateRecord (*os.File).Write createPrivateTemp golang.org/x/sys/unix.Renameat2 os.OpenFile
+	publishUpdatePrivateRecord golang.org/x/sys/unix.Renameat2 publishUpdateRecordTemp
+	publishUpdateRecordTemp (*os.File).Write createPrivateTemp os.OpenFile
 	(updateStore).observeUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).readUpdatePreparationSet os.ReadDir privateDir readUpdateStoreBytes readUpdateStoreFileLimited syncDirectory
 	(updateStore).readUpdatePreparationSet readUpdateStoreBytes
 	readUpdateStoreBytes readUpdateStoreFile

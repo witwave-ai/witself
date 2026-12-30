@@ -598,6 +598,12 @@ func publishUpdateReserveRecord(dir string, data []byte, syncDir func() error, e
 }
 
 func publishUpdatePrivateRecord(dir, name string, data []byte, syncDir func() error, effect func(string, func() error), pending ...string) {
+	publishUpdateRecordTemp(dir, data, syncDir, effect, func(path string, _ os.FileInfo) error {
+		return unix.Renameat2(unix.AT_FDCWD, path, unix.AT_FDCWD, filepath.Join(dir, name), unix.RENAME_NOREPLACE)
+	}, pending...)
+}
+
+func publishUpdateRecordTemp(dir string, data []byte, syncDir func() error, effect func(string, func() error), rename func(string, os.FileInfo) error, pending ...string) {
 	var f *os.File
 	effect("record-create", func() (err error) {
 		if len(pending) == 0 {
@@ -612,28 +618,35 @@ func publishUpdatePrivateRecord(dir, name string, data []byte, syncDir func() er
 	}
 	defer func() { _ = f.Close() }()
 	effect("record-write", func() error { _, err := f.Write(data); return err })
-	effect("record-sync", func() error { return errors.Join(syncFile(f), f.Close()) })
-	effect("record-rename", func() error {
-		return unix.Renameat2(unix.AT_FDCWD, f.Name(), unix.AT_FDCWD, filepath.Join(dir, name), unix.RENAME_NOREPLACE)
+	var synced os.FileInfo
+	effect("record-sync", func() error {
+		var err error
+		synced, err = f.Stat()
+		return errors.Join(err, syncFile(f), f.Close())
 	})
+	effect("record-rename", func() error { return rename(f.Name(), synced) })
 	effect("directory-sync", syncDir)
 }
 
-func (s updateStore) landUpdateData(ctx context.Context, ticket update.MoveTicket, inventory updateLandInventory, hooks updateLandHooks) error {
-	check := func(ctx context.Context) error {
-		if s.cell == nil || s.cold == nil || ticket.InstallationID != s.scope.InstallationID || ticket.Root != s.scope.Root {
+func (s updateStore) updateLandingScope(ticket update.MoveTicket, writing bool) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if s.cell == nil || writing && s.cold == nil || ticket.InstallationID != s.scope.InstallationID || ticket.Root != s.scope.Root {
 			return errUpdateLandScope
 		}
 		fence, fenceErr := s.cell.readMaintenanceFence(ctx)
 		raw, err := readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, "move.json"))
 		observed, decodeErr := update.ReadMoveTicket(raw)
-		if fenceErr != nil || fence == nil || fence.OperationID != ticket.OperationID || fence.Generation != ticket.Generation ||
+		if fenceErr != nil || fence == nil && writing ||
+			fence != nil && (fence.OperationID != ticket.OperationID || fence.Generation != ticket.Generation) ||
 			err != nil || decodeErr != nil || observed != ticket || !s.checkUpdateStore(ctx) {
 			return errUpdateLandScope
 		}
 		return nil
 	}
-	err := runUpdateLanding(ctx, ticket, inventory, check, hooks)
+}
+
+func (s updateStore) landUpdateData(ctx context.Context, ticket update.MoveTicket, inventory updateLandInventory, hooks updateLandHooks) error {
+	err := runUpdateLanding(ctx, ticket, inventory, s.updateLandingScope(ticket, true), hooks)
 	if errors.Is(err, errUpdateLandSync) || errors.Is(err, errUpdateLandRename) {
 		// A second sync by this holder could report a lost write as durable.
 		s.hold.failUpdatePublication(err)

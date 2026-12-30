@@ -3,12 +3,14 @@
 package localcell
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
@@ -293,4 +295,415 @@ func TestUpdateReferenceNameAdmission(t *testing.T) {
 			t.Fatal("a second link of the record was accepted")
 		}
 	})
+}
+
+func updateReferencePendingNames(t *testing.T, s updateStore) []string {
+	t.Helper()
+	entries, err := os.ReadDir(s.cell.path("journal", "updates"))
+	updateHoldCheck(t, err)
+	var names []string
+	for _, entry := range entries {
+		if updateCounterPendingName(entry.Name()) {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
+}
+
+func cutUpdateReferenceEffect(t *testing.T, f *updateManifestFixture, name string) {
+	t.Helper()
+	cut := new(int)
+	defer func() {
+		if stopped := recover(); stopped != cut {
+			if stopped == nil {
+				t.Fatalf("reference effect %s was never reached", name)
+			}
+			panic(stopped)
+		}
+	}()
+	err := f.store.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+		apply: func(site string, run func() error) error {
+			if err := run(); err != nil {
+				return err
+			}
+			if site == name {
+				panic(cut)
+			}
+			return nil
+		},
+	})
+	t.Fatalf("reference publisher ended before %s: %v", name, err)
+}
+
+func TestUpdateReferencePendingCutsAndClose(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		prior bool
+		cuts  []string
+	}{
+		{name: "first_cut", cuts: []string{"record-create"}},
+		{name: "second_cut_replacing_predecessor", prior: true, cuts: []string{"record-create", "record-write"}},
+		{name: "two_inherited_temporaries"},
+		{name: "cut_after_first_removal", cuts: []string{"pending-remove"}},
+		{name: "cut_after_removal_sync", cuts: []string{"pending-sync"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateManifestFixture(t, row.prior)
+			f.finish(t, 0)
+			s, c := f.store, f.store.cell
+			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+			prepPath := filepath.Join(f.parent, "preparation.json")
+			prepFile, err := os.Open(prepPath)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, prepFile.Close()) })
+			prepInfo, err := prepFile.Stat()
+			updateHoldCheck(t, err)
+			prepBytes, err := os.ReadFile(prepPath)
+			updateHoldCheck(t, err)
+			log := journalUpdateTestOpen(f.prep.OperationID)
+			for _, step := range journalUpdateTestSteps {
+				log += journalUpdateTestStep(step, "started") + journalUpdateTestStep(step, "done")
+			}
+			repairSeed(t, c, log)
+
+			if len(row.cuts) == 0 || strings.HasPrefix(row.cuts[0], "pending-") {
+				updateReferenceTestWrite(t, s, ".pending-1", []byte{})
+				updateReferenceTestWrite(t, s, ".pending-2", []byte("{"))
+			}
+			for _, site := range row.cuts {
+				cutUpdateReferenceEffect(t, f, site)
+				pending := updateReferencePendingNames(t, s)
+				want := 1
+				if site == "pending-sync" {
+					want = 0
+				}
+				if len(pending) != want {
+					t.Fatalf("%s left %d temporaries, want %d", site, len(pending), want)
+				}
+				ref := c.path("journal", "updates", updateReferenceName)
+				if row.prior {
+					updateReapFileUnchanged(t, ref, f.prior)
+				} else {
+					updateReapAbsent(t, ref)
+				}
+				f.fresh(t)
+				s = f.store
+			}
+			if pending := updateReferencePendingNames(t, s); len(pending) > 0 {
+				if _, err := s.readUpdateReapInventory(t.Context()); err == nil {
+					t.Fatal("reaping inventory accepted pending publication while an update was open")
+				}
+				before := updateHoldTree(t, c)
+				if err := s.reapUpdatePreparations(t.Context()); err == nil {
+					t.Fatal("reaping proceeded while an update was open")
+				}
+				updateHoldUnchanged(t, c, before)
+			}
+			updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}))
+			if got, err := s.readUpdateLandingNames(t.Context(), f.ticket, f.original, f.source, f.prep); err != nil || got != updateNamesComplete {
+				t.Fatal("recovered publication did not prove the landing named the candidate")
+			}
+			if len(updateReferencePendingNames(t, s)) != 0 {
+				t.Fatal("publication left old temporaries in the update journal")
+			}
+			seen, err := c.readUpdateLog(t.Context())
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.Remove(c.path("journal", "maintenance.json")))
+			updateHoldCheck(t, syncDirectory(c.path("journal")))
+			end := updateTerminalLine(time.Unix(1700000003, 0).UTC())
+			proof := updateLogClosure{hold: s.hold, settled: updateSettled{operationID: f.prep.OperationID}, line: end}
+			closed, err := c.closeUpdateLog(t.Context(), s.hold, seen, proof, &s)
+			updateHoldCheck(t, err)
+			if !closed.updateComplete || closed.pending != nil || closed.closureLine != end {
+				t.Fatal("the ordinary closing reader did not see the settled operation")
+			}
+			f.fresh(t)
+			s = f.store
+			updateHoldCheck(t, s.reapUpdatePreparations(t.Context()))
+			if len(updateReferencePendingNames(t, s)) != 0 {
+				t.Fatal("reaping after the close left a pending publication")
+			}
+			want := updateReferenceRecord{s.scope, f.prep.OperationID, f.prep.Initial.Counter, f.prep.Initial.Lineage, f.prep.Data}
+			if got, found, err := s.readUpdateReference(t.Context()); err != nil || !found || got != want {
+				t.Fatal("reaping after the close lost the new current reference")
+			}
+			after, err := os.Stat(prepPath)
+			updateHoldCheck(t, err)
+			if !os.SameFile(prepInfo, after) {
+				t.Fatal("closing or reaping replaced the preparation")
+			}
+			updateReapFileUnchanged(t, prepPath, prepBytes)
+		})
+	}
+}
+
+func TestUpdateReferencePendingRefusals(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		plant func(*testing.T, *Cell, string)
+	}{
+		{"directory", func(t *testing.T, _ *Cell, path string) {
+			updateHoldCheck(t, os.Mkdir(path, 0o700))
+		}},
+		{"symlink", func(t *testing.T, _ *Cell, path string) {
+			updateHoldCheck(t, os.Symlink(".pending-1", path))
+		}},
+		{"second_link", func(t *testing.T, c *Cell, path string) {
+			updateHoldCheck(t, os.WriteFile(path, []byte("{"), 0o600))
+			updateHoldCheck(t, os.Link(path, c.path("journal", "second")))
+		}},
+		{"readable_by_others", func(t *testing.T, _ *Cell, path string) {
+			updateHoldCheck(t, os.WriteFile(path, []byte("{"), 0o600))
+			updateHoldCheck(t, os.Chmod(path, 0o644))
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateManifestFixture(t, true)
+			f.finish(t, 0)
+			s, c := f.store, f.store.cell
+			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+			updateReferenceTestWrite(t, s, ".pending-1", []byte("{"))
+			row.plant(t, c, c.path("journal", "updates", ".pending-2"))
+			before := updateHoldTree(t, c)
+			err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+				apply: func(site string, _ func() error) error {
+					t.Fatalf("invalid pending name reached the %s effect", site)
+					return nil
+				},
+			})
+			if err == nil {
+				t.Fatal("invalid pending entry was accepted")
+			}
+			updateHoldUnchanged(t, c, before)
+		})
+	}
+}
+
+func TestUpdateReferencePendingIdentityRechecked(t *testing.T) {
+	f := newUpdateManifestFixture(t, true)
+	f.finish(t, 0)
+	s, c := f.store, f.store.cell
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	raw := []byte("{")
+	updateReferenceTestWrite(t, s, ".pending-1", raw)
+	path, saved := c.path("journal", "updates", ".pending-1"), c.path("journal", "saved-pending")
+	exchanged := false
+	err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+		before: func(site string) {
+			if site == "pending-remove" && !exchanged {
+				exchanged = true
+				updateHoldCheck(t, os.Rename(path, saved))
+				updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+			}
+		},
+	})
+	if !exchanged || err == nil {
+		t.Fatal("publication accepted a temporary replaced before removal")
+	}
+	updateReapFileUnchanged(t, path, raw)
+	updateReapFileUnchanged(t, saved, raw)
+	updateReapFileUnchanged(t, c.path("journal", "updates", updateReferenceName), f.prior)
+}
+
+func TestUpdateReferencePendingNameBoundary(t *testing.T) {
+	f := newUpdateManifestFixture(t, false)
+	f.finish(t, 0)
+	s, c := f.store, f.store.cell
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	raw := []byte("{")
+	lookalikes := []string{".pending-01", ".pending-4294967296", ".pending-other"}
+	for _, name := range lookalikes {
+		updateReferenceTestWrite(t, s, name, raw)
+	}
+	updateReferenceTestWrite(t, s, ".pending-1", raw)
+	updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}))
+	updateReapAbsent(t, c.path("journal", "updates", ".pending-1"))
+	for _, name := range lookalikes {
+		updateReapFileUnchanged(t, c.path("journal", "updates", name), raw)
+	}
+}
+
+func TestUpdateReferenceRechecksManifestBeforeEffects(t *testing.T) {
+	t.Run("manifest_not_published", func(t *testing.T) {
+		f := newUpdateManifestFixture(t, true)
+		f.finish(t, 0)
+		err := f.store.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+			before: func(site string) {
+				t.Fatalf("reference reached %s before the manifest was published", site)
+			},
+		})
+		if err == nil {
+			t.Fatal("reference publication accepted the original manifest")
+		}
+	})
+	for _, site := range []string{"pending-remove", "record-rename"} {
+		t.Run(site, func(t *testing.T) {
+			f := newUpdateManifestFixture(t, true)
+			f.finish(t, 0)
+			s, c := f.store, f.store.cell
+			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+			if site == "pending-remove" {
+				updateReferenceTestWrite(t, s, ".pending-1", []byte("{"))
+			}
+			changed := false
+			manifest := c.path("manifest.json")
+			err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+				before: func(got string) {
+					if got == site {
+						updateHoldCheck(t, os.WriteFile(manifest, f.original, 0o600))
+						changed = true
+					}
+				},
+				apply: func(got string, run func() error) error {
+					if changed {
+						t.Fatalf("the %s effect ran after the manifest changed", got)
+					}
+					return run()
+				},
+			})
+			if !changed || err == nil {
+				t.Fatal("reference publication accepted a changed manifest after initial validation")
+			}
+			updateReapFileUnchanged(t, manifest, f.original)
+			updateReapFileUnchanged(t, c.path("journal", "updates", updateReferenceName), f.prior)
+			if site == "pending-remove" {
+				updateReapFileUnchanged(t, c.path("journal", "updates", ".pending-1"), []byte("{"))
+			}
+		})
+	}
+}
+
+func TestUpdateReferenceRechecksJournalDirectory(t *testing.T) {
+	f := newUpdateManifestFixture(t, true)
+	f.finish(t, 0)
+	s, c := f.store, f.store.cell
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	dir, displaced := c.path("journal", "updates"), c.path("journal", "displaced-updates")
+	exchanged := false
+	err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+		before: func(site string) {
+			if site != "record-create" {
+				return
+			}
+			updateHoldCheck(t, os.Rename(dir, displaced))
+			updateHoldCheck(t, os.Mkdir(dir, 0o700))
+			updateHoldCheck(t, os.Rename(filepath.Join(displaced, f.prep.OperationID), f.parent))
+			exchanged = true
+		},
+		apply: func(site string, run func() error) error {
+			if exchanged {
+				t.Fatalf("the %s effect ran after the updates directory changed", site)
+			}
+			return run()
+		},
+	})
+	if !exchanged || err == nil {
+		t.Fatal("reference publication accepted a changed updates directory")
+	}
+	updateReapFileUnchanged(t, filepath.Join(displaced, updateReferenceName), f.prior)
+	if len(updateReferencePendingNames(t, s)) != 0 {
+		t.Fatal("refused publication left a temporary in the replacement directory")
+	}
+}
+
+func TestUpdateReferenceRejectsExchangedSettledInode(t *testing.T) {
+	f := newUpdateManifestFixture(t, true)
+	f.finish(t, 0)
+	s, c := f.store, f.store.cell
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}))
+	current, displaced := c.path("journal", "updates", updateReferenceName), c.path("journal", "displaced-reference")
+	raw, err := os.ReadFile(current)
+	updateHoldCheck(t, err)
+	exchanged := false
+	err = s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+		before: func(site string) {
+			if site == "record-sync" && !exchanged {
+				updateHoldCheck(t, os.Rename(current, displaced))
+				updateHoldCheck(t, os.WriteFile(current, raw, 0o600))
+				exchanged = true
+			}
+		},
+	})
+	if !exchanged || err == nil {
+		t.Fatal("reference replay accepted a byte-equal inode exchanged before file sync")
+	}
+	updateReapFileUnchanged(t, current, raw)
+	updateReapFileUnchanged(t, displaced, raw)
+}
+
+func TestUpdateReferenceRejectsExchangedPendingInode(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		equal bool
+	}{
+		{"same_bytes", true},
+		{"foreign_bytes", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateManifestFixture(t, true)
+			f.finish(t, 0)
+			s, c := f.store, f.store.cell
+			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+			exchanged := false
+			err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+				before: func(site string) {
+					if site != "record-rename" {
+						return
+					}
+					names := updateReferencePendingNames(t, s)
+					if len(names) != 1 {
+						t.Fatal("expected one synced temporary before the rename")
+					}
+					pending := c.path("journal", "updates", names[0])
+					raw, err := os.ReadFile(pending)
+					updateHoldCheck(t, err)
+					updateHoldCheck(t, os.Rename(pending, c.path("journal", "displaced-pending")))
+					if !row.equal {
+						raw = []byte("{")
+					}
+					updateHoldCheck(t, os.WriteFile(pending, raw, 0o600))
+					exchanged = true
+				},
+			})
+			if !exchanged || err == nil {
+				t.Fatal("reference publication accepted an exchanged temporary inode")
+			}
+			current, err := os.ReadFile(c.path("journal", "updates", updateReferenceName))
+			if err != nil || !bytes.Equal(current, f.prior) {
+				t.Fatal("reference publication replaced the predecessor with an exchanged temporary")
+			}
+		})
+	}
+}
+
+func TestUpdateReferencePendingSyncFailureEndsHold(t *testing.T) {
+	f := newUpdateManifestFixture(t, true)
+	f.finish(t, 0)
+	s, c := f.store, f.store.cell
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	updateReferenceTestWrite(t, s, ".pending-1", []byte("{"))
+	syncFailure := errors.New("injected pending directory sync failure")
+	atSync := false
+	err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+		apply: func(site string, run func() error) error {
+			if site == "pending-sync" {
+				atSync = true
+				return syncFailure
+			}
+			return run()
+		},
+	})
+	if !atSync || err == nil {
+		t.Fatal("pending directory sync failure did not end the publication")
+	}
+	updateReapAbsent(t, c.path("journal", "updates", ".pending-1"))
+	updateReapFileUnchanged(t, c.path("journal", "updates", updateReferenceName), f.prior)
+	before := updateHoldTree(t, c)
+	if err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}); err == nil {
+		t.Fatal("the same hold published after the pending directory sync failed")
+	}
+	updateHoldUnchanged(t, c, before)
+	f.fresh(t)
+	updateHoldCheck(t, f.store.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}))
 }

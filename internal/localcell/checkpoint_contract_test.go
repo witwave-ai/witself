@@ -3201,3 +3201,72 @@ func TestCheckpointJournalBarrierExemptCallers(t *testing.T) {
 	drillAssert(t, slices.Equal(exempted, exempt), "begin's barrier exemption names changed")
 	drillAssert(t, calls >= len(exempt), "the exempted begin calls were not found")
 }
+
+func updateCheckpointFixture(t *testing.T) (*Cell, Manifest) {
+	t.Helper()
+	f, _ := checkpointFixture(t, "selected", false)
+	m := f.manifest
+	m.PostgreSQLVersion, m.ServerVersion, m.WorkerVersion = "postgres A", "server A", "worker A"
+	m.LastVerifiedSchemaVersion = 1
+	if err := writeAtomic(f.cell.path("manifest.json"), &m, nil); err != nil {
+		t.Fatal("cannot seed the source checkpoint manifest")
+	}
+	return f.cell, m
+}
+
+func takeUpdateCheckpoint(t *testing.T, cell *Cell, want Manifest) string {
+	t.Helper()
+	before := checkpointIDs(t, cell)
+	if err := cell.Checkpoint(t.Context(), CheckpointOptions{InstallationID: want.InstallationID}); err != nil {
+		t.Fatalf("checkpoint creation failed: %v", err)
+	}
+	added := slices.DeleteFunc(checkpointIDs(t, cell), func(id string) bool { return slices.Contains(before, id) })
+	if len(added) != 1 {
+		t.Fatal("checkpoint creation did not add exactly one checkpoint")
+	}
+	checkUpdateCheckpoint(t, cell, added[0], want)
+	return added[0]
+}
+
+func checkUpdateCheckpoint(t *testing.T, cell *Cell, id string, want Manifest) {
+	t.Helper()
+	saved := openCheckpointVerifyCase(t, cell, id)
+	defer func() { _ = saved.lock.Close() }()
+	saved.check(t.Context(), "integrity_verified")
+	var got Manifest
+	if json.Unmarshal(saved.read("manifest.json"), &got) != nil {
+		t.Fatal("cannot decode the checkpoint's manifest")
+	}
+	if got.PostgreSQLVersion != want.PostgreSQLVersion || got.ServerVersion != want.ServerVersion ||
+		got.WorkerVersion != want.WorkerVersion || got.LastVerifiedSchemaVersion != want.LastVerifiedSchemaVersion ||
+		saved.witness.SchemaVersion != want.LastVerifiedSchemaVersion {
+		t.Fatal("checkpoint versions do not match the manifest at creation")
+	}
+}
+
+func TestCheckpointUpdatePublicationTemporaries(t *testing.T) {
+	for _, row := range []struct{ name, dir string }{{"root", ""}, {"updates", "journal/updates"}} {
+		t.Run(row.name, func(t *testing.T) {
+			cell, manifest := updateCheckpointFixture(t)
+			if row.dir != "" {
+				if err := privateDir(cell.path(filepath.FromSlash(row.dir)), true); err != nil {
+					t.Fatal("cannot prepare the updates directory")
+				}
+			}
+			const pendingBytes = "incomplete publication"
+			names := []string{path.Join(row.dir, ".pending-101"), path.Join(row.dir, ".pending-102")}
+			for _, name := range names {
+				checkpointWrite(t, cell, name, pendingBytes)
+			}
+			id := takeUpdateCheckpoint(t, cell, manifest)
+			for _, name := range names {
+				if string(retainedRead(t, cell, name)) != pendingBytes {
+					t.Fatal("checkpoint changed a publication temporary")
+				}
+				if _, err := os.Lstat(cell.path("recovery", id, filepath.FromSlash(name))); !os.IsNotExist(err) {
+					t.Fatal("checkpoint included a publication temporary")
+				}
+			}
+		})
+	}
+}

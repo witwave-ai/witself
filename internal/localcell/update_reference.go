@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"golang.org/x/sys/unix"
 )
 
 // updateReferenceName is absent until the first landing.
@@ -103,4 +105,111 @@ func (s updateStore) currentUpdateReference(ctx context.Context, source updateRe
 		return updateRetainedReference{}, errUpdateStoreScope
 	}
 	return observed, nil
+}
+
+func (s updateStore) updateLandingReference(ctx context.Context, ticket update.MoveTicket, source updateReferenceSource, prep updatePreparation) (bool, error) {
+	if prep.Initial != (updateRetainedReference{s.scope, ticket.Generation, ticket.Lineage, ticket.OldData}) ||
+		prep.OperationID != ticket.OperationID || prep.Data != ticket.NewData {
+		return false, errUpdateStoreRecord
+	}
+	ref, err := s.currentUpdateReference(ctx, source, &prep)
+	return ref.Data == prep.Data, err
+}
+
+func (s updateStore) readUpdateLandingNames(ctx context.Context, ticket update.MoveTicket, original []byte, source updateReferenceSource, prep updatePreparation) (state updateLandingNames, err error) {
+	err = s.withUpdateLandingNames(ctx, ticket, original, false, updateLandHooks{}, func(l updateLanding, _ []byte, manifest bool) error {
+		ref, err := s.updateLandingReference(ctx, ticket, source, prep)
+		if err != nil || ref && !manifest || !l.recheckUpdateLandParents() {
+			return errUpdateStoreRecord
+		}
+		state = updateNamesNeither
+		if manifest {
+			state = updateNamesManifest
+		}
+		if ref {
+			state = updateNamesComplete
+		}
+		return l.check(ctx)
+	})
+	if err != nil {
+		state = updateNamesUnknown
+	}
+	return state, err
+}
+
+func (s updateStore) publishUpdateReference(ctx context.Context, ticket update.MoveTicket, original []byte, source updateReferenceSource, prep updatePreparation, hooks updateLandHooks) error {
+	return s.withUpdateLandingNames(ctx, ticket, original, true, hooks, func(l updateLanding, image []byte, manifest bool) error {
+		advanced, err := s.updateLandingReference(ctx, ticket, source, prep)
+		if err != nil || !manifest {
+			return errUpdateStoreRecord
+		}
+		next, err := s.updateReferenceBytes(updateReferenceRecord{s.scope, ticket.OperationID, ticket.Generation, prep.Initial.Lineage, prep.Data})
+		if err != nil {
+			return err
+		}
+		path := s.cell.path("journal", "updates")
+		dir, err := openUpdateLandDir(l.parents[landRoot], "journal/updates")
+		if err != nil {
+			return errUpdateLandDirectory
+		}
+		defer func() { _ = dir.Close() }()
+		info, _ := dir.Stat()
+		check := l.check
+		l.check = func(ctx context.Context) error {
+			got, err := readUpdateStoreBytes(ctx, s.cell.path("manifest.json"))
+			if err != nil || !bytes.Equal(got, image) || info == nil || !sameUpdateReapDir(path, info) {
+				return errUpdateLandIdentity
+			}
+			return check(ctx)
+		}
+		if err := clearUpdateReferenceTemps(ctx, l, dir, path); err != nil {
+			s.hold.failUpdatePublication(err)
+			return err
+		}
+		prior := func() bool {
+			advanced, err := s.updateLandingReference(ctx, ticket, source, prep)
+			return err == nil && !advanced
+		}
+		if err := s.publishUpdateLandingRecord(ctx, l, dir, path, updateReferenceName, next, advanced, prior); err != nil {
+			return err
+		}
+		got, err := s.updateLandingReference(ctx, ticket, source, prep)
+		if err != nil || !got {
+			return errUpdateStoreRecord
+		}
+		return l.check(ctx)
+	})
+}
+
+// Validate all pending names before removing any of them.
+func clearUpdateReferenceTemps(ctx context.Context, l updateLanding, dir *os.File, path string) error {
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return errUpdateStoreRecord
+	}
+	var pending []updateReapMember
+	for _, name := range names {
+		if updateCounterPendingName(name) {
+			info, err := updateLockNamedFile(filepath.Join(path, name))
+			if err != nil {
+				return errUpdateStoreRecord
+			}
+			pending = append(pending, updateReapMember{name: name, file: info})
+		}
+	}
+	for _, entry := range pending {
+		if err := l.updateLandEffect(ctx, "pending-remove", errUpdateStoreRecord, func() error {
+			info, err := updateLockNamedFile(filepath.Join(path, entry.name))
+			if err != nil || !sameUpdateLogFile(entry.file, info) {
+				return errUpdateStoreRecord
+			}
+			return unix.Unlinkat(int(dir.Fd()), entry.name, 0)
+		}); err != nil {
+			return err
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return l.updateLandEffect(ctx, "pending-sync", errUpdateLandSync, dir.Sync)
 }

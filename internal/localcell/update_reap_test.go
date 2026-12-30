@@ -18,8 +18,40 @@ import (
 	"testing"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
+
+func TestUpdatePublicationTemporariesInRemovalInventory(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		root bool
+	}{
+		{"manifest_temporary", true},
+		{"reference_temporary", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			c := s.cell
+			dir := c.cfg.Root
+			if !row.root {
+				dir = c.path("journal", "updates")
+				updateHoldCheck(t, os.Mkdir(dir, 0o700))
+			}
+			raw := []byte("{")
+			path := filepath.Join(dir, ".pending-1")
+			updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+			before := updateHoldTree(t, c)
+			removal, err := trust.OpenRemoval(c.cfg.Root)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, removal.Close()) })
+			if err := removal.Check(); err != nil {
+				t.Fatal("removal inventory refused a private publication temporary")
+			}
+			updateHoldUnchanged(t, c, before)
+		})
+	}
+}
 
 func updateReapAbsent(t *testing.T, path string) {
 	t.Helper()

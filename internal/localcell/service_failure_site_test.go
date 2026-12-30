@@ -540,6 +540,7 @@ func TestServiceFailureSiteProducerInventory(t *testing.T) {
 		selected[producer] = true
 	}
 	selected["readServiceBinding"] = true
+	selected["openUpdateOwnerRecord"] = true
 	want := map[string]map[string]string{
 		"service_binding.go": {
 			"readServiceBinding": "openRegularBy",
@@ -640,6 +641,11 @@ func TestServiceFailureSiteProducerInventory(t *testing.T) {
 		},
 		"update_copy_linux.go": {
 			"planUpdateCopy": "readManifestBy",
+		},
+		"update_manifest_linux.go": {
+			"updateManifestBytes":        "readManifestBy",
+			"publishUpdateManifest":      "readManifest",
+			"publishUpdateLandingRecord": "openUpdateOwnerRecord",
 		},
 	}
 	for path, expected := range want {

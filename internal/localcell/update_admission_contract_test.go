@@ -601,6 +601,10 @@ func (c *Cell) readUpdateJournal() error { return nil }
 		} {
 			add(item.name, "lifecycle.go", strings.Replace(approved, gate, item.replacement, 1), "", owner+"_position")
 		}
+		for _, name := range []string{"publishUpdateManifest", "publishUpdateReference", "readUpdateLandingNames"} {
+			source := strings.TrimSuffix(approved, "}") + "\n_ = s." + name + "\n}"
+			add(name, "lifecycle.go", source, "", owner+" selects update helper "+name)
+		}
 		add("WrongFile", "other.go", approved, "", owner+"_signature")
 		add("WrongReceiver", "lifecycle.go", strings.Replace(approved, "*Cell", "*Other", 1), "", owner+"_signature")
 		add("ValueReceiver", "lifecycle.go", strings.Replace(approved, "*Cell", "Cell", 1), "", owner+"_signature")
@@ -639,7 +643,12 @@ func (c *Cell) readUpdateJournal() error { return nil }
 			}
 			for _, ending := range []string{"LF", "CRLF"} {
 				t.Run(ending, func(t *testing.T) {
-					sources := map[string]string{"update_fence.go": foundation + fixture.extra, fixture.file: "package localcell\n" + fixture.source}
+					sources := map[string]string{
+						"update_fence.go":          foundation + fixture.extra,
+						"update_manifest_linux.go": "package localcell\nfunc (updateStore) publishUpdateManifest() {}\n",
+						"update_reference.go":      "package localcell\nfunc (updateStore) publishUpdateReference() {}\nfunc (updateStore) readUpdateLandingNames() {}\n",
+						fixture.file:               "package localcell\n" + fixture.source,
+					}
 					if ending == "CRLF" {
 						for name, source := range sources {
 							sources[name] = strings.ReplaceAll(source, "\n", "\r\n")
