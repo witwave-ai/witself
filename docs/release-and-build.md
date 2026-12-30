@@ -844,15 +844,81 @@ requires a stable release with no set files. Replace the example tag and branch
 below with the release and branch you want to use.
 
 - To rehearse, run `gh workflow run component-set.yml --ref my-branch -f tag=v1.2.3`.
-  Use v0.0.345 or later. Older tags lack [the service host](../cmd/witself-service-host).
-  The branch supplies the tools and signing identity. The tag supplies the
-  ordinary programs, host source and license. The publish job stays off.
+  Use the first stable tag containing LC-HOST-HANDOVER1 or a later tag containing it.
+  Check that the tag's commit contains the handover before dispatch.
+  The branch supplies the tools, installation code, handover tests, PostgreSQL
+  build and signing identity. The tag supplies the ordinary programs, service
+  host source and license. The publish job stays off.
 - To publish, run `gh workflow run component-set.yml --ref v1.2.3 -f tag=v1.2.3`.
   The tag must contain the workflow. You can omit the input on a tag run.
   The workflow adds 14 files to the release. They are five Linux amd64 archives
   (app, service host, server, worker and PostgreSQL), their five SBOMs,
   `component-set.sbom.json`, `component-set-licenses.txt`,
   `component-set-checksums.txt` and `component-set-checksums.txt.sigstore.json`.
+
+Every `pack` installs its five archives with a test root and requires all seven
+direct host handover rows to pass on Linux amd64. It uses the packaged host,
+server, worker and PostgreSQL. On a tag run the installation code comes from
+the same commit. The first installation from the public set checks the rest.
+
+Before the first public upload, run the systemd handover on a rehearsal's pack.
+
+1. Use an isolated ordinary login on a Linux amd64 crew host with a working
+   systemd user manager, an executable `/tmp`, a readable `/proc`, pidfds,
+   sufficient disk space and the Go toolchain of the rehearsal checkout.
+   The test installs and removes a disposable cell, including all its data
+   and checkpoints, and registers and removes its own user unit.
+2. Record the successful branch run and attempt, its branch commit, the tag
+   and the tag's full resolved commit. Check the commits independently.
+   Download the `pack` artifact from that attempt. Keep it private. Check
+   the artifact against the recorded run and verify both checksum lists.
+   Use the checkout of the exact rehearsal branch commit for the steps below.
+3. Set `TAG` and `COMMIT` to the tag and its full resolved commit. Set `pack`
+   to the absolute path of the downloaded flat `pack` directory. Use a clean
+   shell without test database settings, host markers or installation IDs.
+   Run from the checkout root with Bash.
+
+```bash
+set -euo pipefail
+export TAG COMMIT
+root=$(pwd -P)
+work=$(mktemp -d /tmp/ho1.XXXXXX)
+tree=$work/unpacked
+mkdir "$tree"
+(cd "$pack" && shasum -a 256 -c SHA256SUMS && shasum -a 256 -c component-set-checksums.txt)
+suffix=${TAG#v}_linux_amd64
+app=$pack/witself-set-app_$suffix.tar.gz
+host=$pack/witself-set-service-host_$suffix.zip
+server=$pack/witself-set-server_$suffix.zip
+worker=$pack/witself-set-worker_$suffix.zip
+pg=("$pack"/postgresql-16.*-linux-amd64.zip)
+[[ ${#pg[@]} == 1 && -f ${pg[0]} ]]
+tar -xzf "$app" -C "$tree" witself
+for archive in "$host" "$server" "$worker" "${pg[0]}"; do
+  unzip -q "$archive" -d "$tree"
+done
+go build -buildvcs=false -o "$work/component-release" ./tools/component-release
+"$work/component-release" set --app "$app" --service-host "$host" --server "$server" \
+  --worker "$worker" --postgresql "${pg[0]}" --checksums "$pack/component-set-checksums.txt" \
+  --sbom "$pack/component-set.sbom.json" --license "$pack/component-set-licenses.txt" \
+  --tag "$TAG" --commit "$COMMIT" \
+  --delegation "$root/internal/localcell/trust/testdata/vectors/setup-delegation.json" \
+  --issued-at 2026-01-01T00:00:00Z --expires-at 2026-01-02T00:00:00Z \
+  --out "$work/component-set.json"
+WITSELF_HANDOVER_TREE="$tree" WITSELF_HANDOVER_PACK="$pack" WITSELF_HANDOVER_SYSTEMD=1 \
+  go test -v -count=1 -timeout=20m -run '^TestHostHandoverReleaseSystemd$' \
+  ./internal/localcell/install
+```
+
+4. The assembler recreates the discarded trial document. Do not rebuild,
+   replace or repack any of the five components. Require an actual PASS for
+   `TestHostHandoverReleaseSystemd` and the same main PID reported for T and S.
+   Keep the result, the two observations, the archive measurements and the
+   run identity with the release evidence. A skip or a missed T is no proof.
+5. Check that the test stopped the host and children and removed the unit,
+   enablement link and cell. Investigate any failure before discarding the
+   private work directory. Repeat a missed observation in a fresh directory.
+   Do not proceed to upload without a pass.
 
 Once a set run has started, never run the ordinary release of that version
 again. Before the first set file, a rebuild replaces the programs used to
