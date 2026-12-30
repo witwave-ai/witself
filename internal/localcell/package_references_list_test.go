@@ -147,7 +147,7 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 (updateStore).settleUpdateStageOpener (updateStore).settleUpdateStageTicket (updateStore).consumeUpdateStageClaimOnAbort
 (updateInstallationHold).RevalidateInstallation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
-(*Cell).updateLineAllows (*Cell).settleUpdateJournalClosure
+(*Cell).settleUpdateJournalClosure
 (*Cell).sameUpdateLogDirectory
 (*Cell).observeUpdateProgress (*Cell).observeUpdateProgressPrefix (*Cell).settleUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord (*Cell).updateProgressFenceAllows readUpdateTerminal
 (updateColdSource).checkUpdateColdHolds (*Cell).observeUpdateStopped (*Cell).observeUpdateStoppedProcesses (*Cell).observeUpdateService

@@ -568,7 +568,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		LandingStep LandRefuse LandMoveFirst LandSyncFirst LandMoveSecond LandSyncSecond Landed
 		LandingRefusal ErrMoveTicket ErrLandingUnreadable ErrLandingArrangement ErrLandingSyncProof
 	`) {
-		entries[name] = []string{landing, landRunner, landStore}
+		entries[name] = []string{landing, landRunner, landStore, "internal/localcell/update_manifest_linux.go", "internal/localcell/update_reference.go"}
 	}
 	repo := os.DirFS("../../..")
 	fset := token.NewFileSet()
