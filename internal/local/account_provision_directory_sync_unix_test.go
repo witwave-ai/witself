@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 )
 
@@ -28,6 +29,22 @@ func useProvisionHomeParent(t *testing.T, open func(string) (*os.File, error), s
 	}
 	if sync != nil {
 		syncAccountProvisionHomeParent = sync
+	}
+}
+
+func provisionHomeParentIs(t *testing.T, open *os.File, want os.FileInfo) bool {
+	t.Helper()
+	got, err := open.Stat()
+	signInCheck(t, err)
+	return os.SameFile(got, want)
+}
+
+func assertProvisionHomeUnpublished(t *testing.T, home string) {
+	t.Helper()
+	for _, name := range []string{"journal", "tokens", "config.json"} {
+		if _, err := os.Lstat(filepath.Join(home, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("home-parent sync failure left %s visible or unreadable: %v", name, err)
+		}
 	}
 }
 
@@ -160,9 +177,13 @@ func TestAccountProvisionExistingHomeParentOpenError(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			home := privateAccountProvisionTestHome(t)
 			t.Setenv("WITSELF_HOME", home)
+			want, err := os.Stat(filepath.Dir(home))
+			signInCheck(t, err)
 			opened := false
 			useProvisionHomeParent(t, func(path string) (*os.File, error) {
-				if path != filepath.Dir(home) {
+				got, err := os.Stat(path)
+				signInCheck(t, err)
+				if !os.SameFile(got, want) {
 					t.Fatalf("opening existing home's parent opened %s", path)
 				}
 				opened = true
@@ -182,7 +203,7 @@ func TestAccountProvisionHomeRejectsRacedIntermediateLink(t *testing.T) {
 	base := t.TempDir()
 	target := t.TempDir()
 	intermediate := filepath.Join(base, "intermediate")
-	home := filepath.Join(intermediate, "home") + "/"
+	home := filepath.Join(intermediate, "home")
 	t.Setenv("WITSELF_HOME", home)
 	useProvisionHomeParent(t, func(path string) (*os.File, error) {
 		if filepath.Clean(path) == base {
@@ -247,6 +268,197 @@ func splitProvisionHome(t *testing.T, createResolvedHome bool) (string, string) 
 	t.Setenv("WITSELF_HOME", home)
 	t.Setenv("DSH_HOME", t.TempDir())
 	return home, lexical
+}
+
+func TestLocalSignInRetriesAtCleanedHome(t *testing.T) {
+	raw, home := splitProvisionHome(t, true)
+	signInCheck(t, os.Remove(home))
+	cleanedParent, err := os.Stat(filepath.Dir(home))
+	signInCheck(t, err)
+	rawParent, err := os.Stat(raw + "/..")
+	signInCheck(t, err)
+	if os.SameFile(cleanedParent, rawParent) {
+		t.Fatal("the two home spellings reach the same parent")
+	}
+
+	syncs := 0
+	useProvisionHomeParent(t, nil, func(file *os.File) error {
+		if provisionHomeParentIs(t, file, rawParent) {
+			t.Fatal("sign-in flushed the parent reached through the uncleaned home")
+		}
+		if provisionHomeParentIs(t, file, cleanedParent) {
+			assertAccountProvisionPrivateTestPath(t, home, true)
+			syncs++
+			return syscall.EIO
+		}
+		return file.Sync()
+	})
+	for i, spelling := range []string{home, raw} {
+		t.Setenv("WITSELF_HOME", spelling)
+		if err := SaveLocalSignIn("test", signInTestAccount(), signInOperator, signInAgent); !errors.Is(err, ErrAccountProvisionJournalStorage) {
+			t.Fatalf("attempt %d returned %v after the cleaned home's parent sync failed", i+1, err)
+		}
+		if syncs != i+1 {
+			t.Fatalf("attempt %d did not flush the cleaned home's parent", i+1)
+		}
+		assertProvisionHomeUnpublished(t, home)
+	}
+}
+
+func TestHostedProvisionRetriesAtPhysicalAncestor(t *testing.T) {
+	base := t.TempDir()
+	linkParent, physicalParent := filepath.Join(base, "a"), filepath.Join(base, "b")
+	signInCheck(t, os.Mkdir(linkParent, 0o700))
+	signInCheck(t, os.Mkdir(physicalParent, 0o700))
+	ancestor := filepath.Join(physicalParent, "p")
+	home := filepath.Join(ancestor, "h")
+	link := filepath.Join(linkParent, "link")
+	signInCheck(t, os.Symlink(ancestor, link))
+	t.Setenv("DSH_HOME", t.TempDir())
+	t.Setenv("WITSELF_HOME", home)
+
+	want, err := os.Stat(physicalParent)
+	signInCheck(t, err)
+	syncs := 0
+	useProvisionHomeParent(t, nil, func(file *os.File) error {
+		if provisionHomeParentIs(t, file, want) {
+			assertAccountProvisionPrivateTestPath(t, ancestor, true)
+			if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("home existed or was unreadable before the ancestor's parent sync: %v", err)
+			}
+			syncs++
+			if syncs == 1 {
+				return syscall.EIO
+			}
+		}
+		return file.Sync()
+	})
+	if _, _, err := BeginAccountProvisionJournal("test", testAccountProvisionFingerprint); !errors.Is(err, ErrAccountProvisionJournalStorage) || syncs != 1 {
+		t.Fatalf("interrupted ancestor creation returned %v after %d physical parent syncs", err, syncs)
+	}
+	t.Setenv("WITSELF_HOME", filepath.Join(link, "h"))
+	_, created, err := BeginAccountProvisionJournal("test", testAccountProvisionFingerprint)
+	if syncs != 2 {
+		t.Fatalf("retry skipped the ancestor's physical parent: got %d total syncs, want 2", syncs)
+	}
+	if err != nil || !created {
+		t.Fatalf("retry returned created=%t, err=%v", created, err)
+	}
+	assertAccountProvisionPrivateTestPath(t, filepath.Join(home, "journal", "account-provision", "test.json"), false)
+}
+
+func TestProvisionHomeParentSyncFailureBeforePublication(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		run  func() error
+	}{
+		{"SaveLocalSignIn", func() error { return SaveLocalSignIn("test", signInTestAccount(), signInOperator, signInAgent) }},
+		{"BeginAccountProvisionJournal", func() error {
+			_, _, err := BeginAccountProvisionJournal("test", testAccountProvisionFingerprint)
+			return err
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			parent := t.TempDir()
+			home := filepath.Join(parent, "home")
+			t.Setenv("WITSELF_HOME", home)
+			t.Setenv("DSH_HOME", t.TempDir())
+			want, err := os.Stat(parent)
+			signInCheck(t, err)
+			syncs := 0
+			useProvisionHomeParent(t, nil, func(file *os.File) error {
+				if provisionHomeParentIs(t, file, want) {
+					assertAccountProvisionPrivateTestPath(t, home, true)
+					assertProvisionHomeUnpublished(t, home)
+					syncs++
+					return syscall.EIO
+				}
+				return file.Sync()
+			})
+			for i, attempt := range []string{"creation", "retry"} {
+				if err := row.run(); !errors.Is(err, ErrAccountProvisionJournalStorage) {
+					t.Fatalf("%s returned %v after the home's parent sync failed", attempt, err)
+				}
+				if syncs != i+1 {
+					t.Fatalf("%s did not retry the home's parent sync", attempt)
+				}
+				assertProvisionHomeUnpublished(t, home)
+			}
+		})
+	}
+}
+
+func TestHostedProvisionHomeDeviceBoundary(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		mounted   bool
+		firstHome bool
+	}{
+		{name: "existing-mounted-home", mounted: true},
+		{name: "first-home-below-mount", mounted: true, firstHome: true},
+		{name: "existing-home-on-same-device"},
+		{name: "first-home-on-same-device", firstHome: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			parent := t.TempDir()
+			folder := filepath.Join(parent, "folder")
+			signInCheck(t, os.Mkdir(folder, 0o700))
+			home := folder
+			if row.firstHome {
+				home = filepath.Join(folder, "home")
+			}
+			t.Setenv("WITSELF_HOME", home)
+			t.Setenv("DSH_HOME", t.TempDir())
+
+			parentInfo, err := os.Stat(parent)
+			signInCheck(t, err)
+			folderInfo, err := os.Stat(folder)
+			signInCheck(t, err)
+			device := accountProvisionDirectoryDevice
+			t.Cleanup(func() { accountProvisionDirectoryDevice = device })
+			accountProvisionDirectoryDevice = func(info os.FileInfo) uint64 {
+				if row.mounted && os.SameFile(info, folderInfo) {
+					return device(parentInfo) + 1
+				}
+				return device(info)
+			}
+
+			parentSyncs, folderSyncs := 0, 0
+			useProvisionHomeParent(t, nil, func(file *os.File) error {
+				if provisionHomeParentIs(t, file, parentInfo) {
+					parentSyncs++
+					return syscall.EINVAL
+				}
+				if provisionHomeParentIs(t, file, folderInfo) {
+					folderSyncs++
+					assertAccountProvisionPrivateTestPath(t, home, true)
+				}
+				return file.Sync()
+			})
+			_, created, err := BeginAccountProvisionJournal("test", testAccountProvisionFingerprint)
+			if row.mounted {
+				if parentSyncs != 0 {
+					t.Fatalf("flushed across the device boundary %d times", parentSyncs)
+				}
+				if err != nil || !created {
+					t.Fatalf("mounted home returned created=%t, err=%v", created, err)
+				}
+				if row.firstHome && folderSyncs != 1 {
+					t.Fatalf("new home did not flush within the mount: got %d syncs, want 1", folderSyncs)
+				}
+				return
+			}
+			if !errors.Is(err, ErrAccountProvisionJournalStorage) || parentSyncs != 1 {
+				t.Fatalf("same-device parent sync returned %v after %d calls", err, parentSyncs)
+			}
+			if row.firstHome {
+				if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failure to flush the ancestor's parent left the new home: %v", err)
+				}
+			}
+			assertProvisionHomeUnpublished(t, home)
+		})
+	}
 }
 
 func useProvisionConfigDirectorySync(t *testing.T, sync func(string) error) {

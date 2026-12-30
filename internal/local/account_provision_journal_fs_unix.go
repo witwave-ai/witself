@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // These journal-specific seams retain the existing POSIX operations.
@@ -19,7 +20,7 @@ func pinAccountProvisionDirectories(_, _ string, _ bool) (*accountProvisionDirec
 func pinAccountProvisionCredentialDirectories(_, _ string) (*accountProvisionDirectoryPins, error) {
 	return &accountProvisionDirectoryPins{}, nil
 }
-func accountProvisionHome(home string) (string, error) { return home, nil }
+func accountProvisionHome(home string) (string, error) { return filepath.Clean(home), nil }
 func openAccountProvisionPrivateFile(path string, create bool) (*os.File, bool, error) {
 	return openLocalLockFileNoFollow(path, create)
 }
@@ -62,6 +63,9 @@ var openAccountProvisionHomeParent = func(path string) (*os.File, error) {
 	return os.Open(path + string(filepath.Separator) + ".")
 }
 var syncAccountProvisionHomeParent = (*os.File).Sync
+var accountProvisionDirectoryDevice = func(info os.FileInfo) uint64 {
+	return uint64(info.Sys().(*syscall.Stat_t).Dev)
+}
 
 // Sync each parent before descending, including the parent of a directory
 // that a previous attempt may have created without syncing it.
@@ -72,23 +76,14 @@ func ensureAccountProvisionHome(directory string) (err error) {
 		return ErrAccountProvisionJournalStorage
 	}
 
-	// Slice the same parent as MkdirAll, preserving any symlink/.. pairs.
-	path := strings.TrimRight(directory, string(filepath.Separator))
-	if path == "" && exists {
-		return nil // the filesystem root has no containing directory entry
-	}
-	parent := "."
-	switch separator := strings.LastIndexByte(path, filepath.Separator); {
-	case separator == 0:
-		parent = string(filepath.Separator)
-	case separator > 0:
-		parent = path[:separator]
-		if !exists && ensureAccountProvisionHome(parent) != nil {
-			return ErrAccountProvisionJournalStorage
+	parent := filepath.Dir(directory)
+	if exists {
+		if directory == string(filepath.Separator) {
+			return nil
 		}
-	}
-	if base := filepath.Base(path); exists && (base == "." || base == "..") {
-		parent = directory + string(filepath.Separator) + ".."
+		parent = directory + "/.." // Let the kernel resolve links before "..".
+	} else if parent != "." && ensureAccountProvisionHome(parent) != nil {
+		return ErrAccountProvisionJournalStorage
 	}
 	file, err := openAccountProvisionHomeParent(parent)
 	if err != nil {
@@ -102,7 +97,15 @@ func ensureAccountProvisionHome(directory string) (err error) {
 			err = ErrAccountProvisionJournalStorage
 		}
 	}()
-	if !exists && os.Mkdir(directory, 0o700) != nil {
+	if exists {
+		parentInfo, err := file.Stat()
+		if err != nil {
+			return ErrAccountProvisionJournalStorage
+		}
+		if accountProvisionDirectoryDevice(info) != accountProvisionDirectoryDevice(parentInfo) {
+			return nil
+		}
+	} else if os.Mkdir(directory, 0o700) != nil {
 		if info, err := os.Lstat(directory); err != nil || !info.IsDir() {
 			return ErrAccountProvisionJournalStorage
 		}

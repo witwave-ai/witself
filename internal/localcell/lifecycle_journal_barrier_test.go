@@ -75,6 +75,7 @@ func CheckLifecycleInstallBarrierForTest(t *testing.T, binaries Binaries) {
 			t.Run(name, func(t *testing.T) { checkInstallPostgresStopSync(t, binaries, fail, false) })
 		}
 		t.Run("managed-first-owner", func(t *testing.T) { checkInstallPostgresStopSync(t, binaries, false, true) })
+		t.Run("managed-first-owner-sync-failure", func(t *testing.T) { checkInstallPostgresStopSync(t, binaries, true, true) })
 	})
 }
 

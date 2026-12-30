@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -264,6 +265,17 @@ func (a *systemdUserAdapter) inspectDirectories(create bool) error {
 				}
 			}
 			if held != nil {
+				if i == 0 {
+					parentInfo, statErr := held.Stat()
+					if statErr != nil {
+						return a.commandError(ErrServiceRegistrationFailed, step+"sync", errors.New("cannot sync local cell directory"), "")
+					}
+					if info.Sys().(*syscall.Stat_t).Dev != parentInfo.Sys().(*syscall.Stat_t).Dev {
+						_ = held.Close()
+						held = nil
+						continue
+					}
+				}
 				if a.syncDir != nil {
 					err = a.syncDir(parent)
 				} else if err = held.Sync(); err != nil {
