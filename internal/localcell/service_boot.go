@@ -46,7 +46,10 @@ func (c *Cell) reconcileServiceBootLocked(ctx context.Context) error {
 		return err
 	}
 	if runtime.GOOS == "linux" {
-		if err := c.updateLineAllows(ctx); err != nil {
+		// The host keeps its startup and waits for the update, as at Repair.
+		if err := c.updateLineAllows(ctx); errors.Is(err, ErrUpdateOpen) {
+			return errMaintenanceFenceActive
+		} else if err != nil {
 			return err
 		}
 	}

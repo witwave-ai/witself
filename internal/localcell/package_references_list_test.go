@@ -607,7 +607,7 @@ service_boot.go
 	(*Cell).bindServiceProcessBootWithReader readJSON writeAtomic
 	(*Cell).checkOldPostmaster openPostgresReader readRegular
 	(*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).postmaster readJSON removePrivateFile x2 syncDirectory x2
-	(*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).updateLineAllows readJSON writeAtomic
+	(*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).updateLineAllows ErrUpdateOpen readJSON writeAtomic
 	(*Cell).reconcileStartBoot (*Cell).postmaster (*Cell).reconcileOldBoot readJSON removePrivateFile x2 syncDirectory x2
 	(*Cell).startServicePostgres (*Cell).bindServiceProcessBoot
 service_boot_darwin.go

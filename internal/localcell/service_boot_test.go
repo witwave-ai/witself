@@ -17,6 +17,9 @@ func TestServiceBootStartUpdateAdmission(t *testing.T) {
 			t.Run(bootKind+"/"+state, func(t *testing.T) {
 				c, d, boot := serviceMaintenanceBootFixture(t, bootKind)
 				want := seedServiceStartUpdate(t, c, state)
+				if want == ErrUpdateOpen {
+					want = errMaintenanceFenceActive // The answer that a starting host waits on.
+				}
 				before := serviceMaintenanceSnapshot(t, c)
 				if got := c.reconcileServiceBoot(t.Context()); got != want {
 					t.Fatalf("boot reconciliation returned %v, want %v", got, want)

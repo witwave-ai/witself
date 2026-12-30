@@ -14,6 +14,11 @@ import (
 
 const startUpdateLineAdmissionStatement = `if err := c.updateLineAllows(ctx); err != nil { return err }`
 
+// The boot reconciliation answers as Repair does, so that a starting host waits.
+const linuxBootUpdateLineAdmissionStatement = `if runtime.GOOS == "linux" {
+ if err := c.updateLineAllows(ctx); errors.Is(err, ErrUpdateOpen) { return errMaintenanceFenceActive } else if err != nil { return err }
+}`
+
 const linuxStartUpdateLineAdmissionStatement = `if runtime.GOOS == "linux" {
  ` + startUpdateLineAdmissionStatement + `
 }`
@@ -65,7 +70,7 @@ var previous serviceBootRecord
 err = readJSON(ctx, c.path("service", "boot.json"), &previous)
 if err != nil && !errors.Is(err, os.ErrNotExist) { return err }
 if err == nil && (previous.InstallationID != d.InstallationID || previous.BootID == "") { return ErrServiceOwnershipConflict }
-` + maintenanceReleasedAdmissionStatement + "\n" + linuxStartUpdateLineAdmissionStatement + `
+` + maintenanceReleasedAdmissionStatement + "\n" + linuxBootUpdateLineAdmissionStatement + `
 if previous.BootID != boot {
  if err := c.reconcileStartBoot(ctx, previous.BootID, boot); err != nil { return err }
 }`,

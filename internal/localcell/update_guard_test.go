@@ -1525,10 +1525,21 @@ return cell.updateLineAllows(ctx)`, "cell")
 		addUpdateStartSelectors(admissions, fn, statements[fenceIndex+1], "c", "updateLineAllows",
 			`if err := c.updateLineAllows(ctx); err != nil { return err }`)
 	case updateDeclarationKey{"service_descriptor.go", "Cell", "PrepareService"},
-		updateDeclarationKey{"service_descriptor.go", "Cell", "setServiceDesiredStateLocked"},
-		updateDeclarationKey{"service_boot.go", "Cell", "reconcileServiceBootLocked"}:
+		updateDeclarationKey{"service_descriptor.go", "Cell", "setServiceDesiredStateLocked"}:
 		addUpdateStartSelectors(admissions, fn, statements[fenceIndex+1], "c", "updateLineAllows",
 			`if runtime.GOOS == "linux" { if err := c.updateLineAllows(ctx); err != nil { return err } }`)
+	case updateDeclarationKey{"service_boot.go", "Cell", "reconcileServiceBootLocked"}:
+		statement := statements[fenceIndex+1]
+		addUpdateStartSelectors(admissions, fn, statement, "c", "updateLineAllows", linuxBootUpdateLineAdmissionStatement)
+		if admissionNodeText(statement) == admissionStatements(linuxBootUpdateLineAdmissionStatement)[0] {
+			// The pinned statement compares with the open answer once.
+			ast.Inspect(statement, func(node ast.Node) bool {
+				if id, ok := node.(*ast.Ident); ok && id.Name == "ErrUpdateOpen" {
+					admissions[id] = true
+				}
+				return true
+			})
+		}
 	case updateDeclarationKey{"service_systemd_adapter.go", "systemdUserAdapter", "Apply"}:
 		addUpdateStartSelectors(admissions, fn, statements[fenceIndex+1], "cell", "updateLineAllows",
 			`if err := cell.updateLineAllows(ctx); err != nil { return err }`)

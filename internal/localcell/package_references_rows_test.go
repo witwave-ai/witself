@@ -723,6 +723,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = !declaration && id != registrationAdmission
 					case "ErrUpdateOpen":
 						referenced = (path != startGuard || owner != "ErrUpdateOpen" && owner != "(*Cell).updateLineAllows" && owner != "(*Cell).OrdinaryWriterAdvice" && owner != "(*Cell).RemovalAllows") &&
+							(path != "internal/localcell/service_boot.go" || owner != "(*Cell).reconcileServiceBootLocked") &&
 							(path != serviceLaunch || owner != "serviceFailure") &&
 							(path != repairEntry || owner != "republishRepairEntry") && (path != repairOutcome || owner != "repairEntryOutcome")
 					case "HoldUpdate":
