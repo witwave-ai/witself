@@ -716,7 +716,7 @@ var checkpointSystemSelectors = map[string][]string{
 		"windows.GetFileInformationByHandle", "windows.IO_STATUS_BLOCK", "windows.UTF16ToString", "windows.FILE_ATTRIBUTE_COMPRESSED"},
 	"drill_reserve_linux.go": {"unix.ENOSPC", "unix.EDQUOT", "unix.EFBIG", "unix.EOPNOTSUPP", "unix.SYS_IOCTL", "unix.EINVAL", "unix.EBADF", "unix.EXDEV",
 		"unix.Stat_t", "unix.O_NOFOLLOW", "unix.O_DIRECTORY", "unix.O_CLOEXEC", "unix.O_WRONLY", "unix.O_CREAT", "unix.O_EXCL", "unix.O_RDONLY", "unix.O_NONBLOCK",
-		"unix.S_IFMT", "unix.S_IFREG", "unix.O_NOCTTY"},
+		"unix.S_IFMT", "unix.S_IFREG", "unix.O_NOCTTY", "unix.Statfs_t", "unix.EXT4_SUPER_MAGIC", "unix.FS_IOC_GETFLAGS"},
 	"drill_reserve_windows.go": {"windows.Handle", "windows.ERROR_INVALID_NAME", "windows.ERROR_DISK_FULL", "windows.ERROR_HANDLE_DISK_FULL",
 		"windows.ERROR_DISK_QUOTA_EXCEEDED", "windows.ERROR_FILE_TOO_LARGE", "windows.ByHandleFileInformation", "windows.FileStandardInfo"},
 	"drill_copy_linux.go": {"unix.O_PATH", "unix.O_NOFOLLOW", "unix.O_CLOEXEC", "unix.O_RDONLY", "unix.O_NONBLOCK", "unix.O_NOCTTY", "unix.O_WRONLY",
@@ -1241,7 +1241,8 @@ func checkpointDrillCopySeamContract(parsed map[string]*ast.File, failures map[s
 // of a listed call, and a count that differs is drill_reserve_call:<file>:<text>.
 var drillReserveCalls = map[string]map[string]int{"drill_reserve_linux.go": {"unix.Fstat(dir, &device)": 1, "unix.Fstat(next, &stat)": 1, "unix.Close(next)": 1,
 	"unix.Openat(dir, part, unix.O_NOFOLLOW | unix.O_DIRECTORY | unix.O_CLOEXEC, 0)": 1, "unix.Mkdirat(dir, last, 0o700)": 1,
-	"unix.Fallocate(int(f.Fd()), 0, int64(offset), int64(length))": 1, "unix.Syscall(unix.SYS_IOCTL, uintptr(fd), drillFiemapIoctl, uintptr(unsafe.Pointer(&m)))": 1,
+	"unix.Fallocate(int(f.Fd()), 0, int64(offset), int64(length))": 1, "unix.Syscall(unix.SYS_IOCTL, f.Fd(), drillFiemapIoctl, uintptr(unsafe.Pointer(m)))": 1,
+	"unix.Fstatfs(int(f.Fd()), &volume)": 1, "unix.IoctlGetUint32(int(f.Fd()), unix.FS_IOC_GETFLAGS)": 1,
 	"unix.Openat(dir, last, unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC, 0o600)": 1, "unix.Fstat(dir, &parent)": 1, "unix.Fstat(fd, &stat)": 1,
 	"unix.Openat(dir, last, unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC | kind, 0)": 1, "unix.Close(fd)": 1,
 	`root.Open(".")`: 1, "f.Stat()": 1, `os.NewFile(uintptr(fd), "drill reserve file")`: 2},
@@ -1632,6 +1633,12 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"files.go:parseJournalFile:checkpointLeftover": 1, repair + "checkpointTailCompatible:checkpointLeftover": 1,
 		repair + "syncHeldCheckpointJournal:syncCheckpointRoot": 2, "checkpoint_journal_binding_unix.go:repairOwnedJournal:checkpointRootHere": 1,
 		"checkpoint_journal_binding_unix.go:syncCheckpointJournalPrefix:checkpointRootHere": 2, "checkpoint_journal_binding_windows.go:repairOwnedJournal:checkpointRootHere": 1,
+		// The measure of an update asks the checkpoint's own rule about names. The
+		// reserve of an update shares the drill's allocation and its proof, not its ownership.
+		"update_capacity.go:walkUpdateCapacityTree:checkpointNameSupported": 1,
+		"update_reserve_linux.go:withUpdateReserve:updateReserveVolume":     1, "update_reserve_linux.go:reserveNamed:drillReserveSame": 1,
+		"update_reserve_linux.go:reserveFileBytes:updateReserveAllocation": 1, "update_reserve_linux.go:allocateReserveFile:drillPlatformAllocate": 1,
+		"update_reserve_linux.go:syncReserveWorking:updateReserveExtent": 1,
 	}
 	documentReads := map[string]int{}
 	wantedReads := map[string]int{"witness_read:checkpoint.go:checkpointComplete": 1,
@@ -1822,7 +1829,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 					copyWalk := owner == "drillCopyOpen" && (name == "drill_copy_linux.go" && identifier.Name == "drillPlatformAt" ||
 						name == "drill_copy_windows.go" && identifier.Name == "drillPlatformOpen")
 					slotName := (name == drillAdmissionFile || name == drillPublishFile) && slices.Contains([]string{"drillReserveClone", "drillReserveAllowance"}, identifier.Name)
-					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && !copyWalk && !admission[node] && !slotName && (name != drillTransferFile || identifier.Name != "drillReserveAllowance") && (name != drillCopyRecordFile || identifier.Name != "drillReservePending") {
+					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && repairRefs[name+":"+owner+":"+identifier.Name] == 0 && !copyWalk && !admission[node] && !slotName && (name != drillTransferFile || identifier.Name != "drillReserveAllowance") && (name != drillCopyRecordFile || identifier.Name != "drillReservePending") {
 						failures["drill_reserve_reference:"+name+":"+identifier.Name] = true
 					}
 				}
@@ -2335,6 +2342,8 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"drill_reserve_value", "drill_reserve_linux.go", reserveTail, "var drillReserveProbe = unix.Openat\n\n" + reserveTail, "system_call:drill_reserve_linux.go:unix.Openat"},
 		{"drill_reserve_mode", "drill_reserve_linux.go", allocate, strings.Replace(allocate, ", 0,", ", 1,", 1), "drill_reserve_call:drill_reserve_linux.go:" + allocate},
 		{"drill_reserve_system", "drill_reserve_linux.go", reserveTail, "func drillReserveProbe(f *os.File) { _ = unix.Ftruncate(int(f.Fd()), 0) }\n\n" + reserveTail, "system_call:drill_reserve_linux.go:unix.Ftruncate"},
+		{"update_reserve_extra", "update_reserve_linux.go", "func (r *updateReserveSession) removeReserveFile(", "var _ = updateReserveExtent\n\nfunc (r *updateReserveSession) removeReserveFile(", "drill_reserve_reference:update_reserve_linux.go:updateReserveExtent"},
+		{"update_reserve_second", "update_reserve_linux.go", "if !r.reserveNamed(r.dir, r.path) {", "_, _ = updateReserveVolume(parent)\n\tif !r.reserveNamed(r.dir, r.path) {", "reference:update_reserve_linux.go:updateReserveVolume"},
 		{"drill_reserve_caller", "lifecycle.go", "func (c *Cell) begin(", "func (c *Cell) drillReserveCaller() { _ = drillPlatformAllocate(nil, 0, 0) }\n\nfunc (c *Cell) begin(", "reference:lifecycle.go:drillPlatformAllocate"},
 		{"drill_reserve_openroot", "drill_reserve_linux.go", reserveTail, "func (c *Cell) drillReserveProbe() { _, _ = os.OpenRoot(c.recoveryDir() + drillRootHere) }\n\n" + reserveTail, "forbidden_call:drill_reserve_linux.go:os.OpenRoot"},
 		{"drill_reserve_windows_system", "drill_reserve_windows.go", reserveTail, "func drillReserveProbe() { _ = windows.CloseHandle(0) }\n\n" + reserveTail, "system_call:drill_reserve_windows.go:windows.CloseHandle"},

@@ -104,6 +104,10 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateSto
 observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).writeUpdatePermit
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd writeUpdateJournalLine writeUpdateJournalBytes
 (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember
+(updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
+(updateStore).withUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
+(*updateReserveSession).allocateReserveFile (*updateReserveSession).removeReserveFile (*updateReserveSession).reserveFileBytes (*updateReserveSession).syncReserveWorking
+openUpdateCapacityEntry publishUpdateReserveRecord
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -281,13 +285,14 @@ drill_reserve.go
 	(*Cell).reserveDrillLocked (*Cell).deleteDrillLocked (*os.Root).Open x5 os.OpenRoot
 	drillReserveRoot (*os.Root).OpenRoot
 drill_reserve_linux.go
-	import errors golang.org/x/sys/unix math os strings unsafe
+	import errors golang.org/x/sys/unix math os runtime strings unsafe
 	drillPlatformAllocate golang.org/x/sys/unix.Fallocate
 	drillPlatformAt (*os.Root).Open golang.org/x/sys/unix.Openat
 	drillPlatformCreate golang.org/x/sys/unix.Openat os.NewFile
+	drillPlatformMap golang.org/x/sys/unix.Syscall unsafe.Pointer
 	drillPlatformMkdir golang.org/x/sys/unix.Mkdirat
 	drillPlatformOpen golang.org/x/sys/unix.Openat os.NewFile
-	drillPlatformVerify golang.org/x/sys/unix.Syscall unsafe.Pointer
+	updateReserveVolume golang.org/x/sys/unix.IoctlGetUint32
 drill_reserve_other.go
 	import os
 drill_reserve_windows.go
@@ -754,6 +759,7 @@ update_barrier.go
 update_capacity.go
 	import context golang.org/x/sys/unix io/fs maps math math/bits os path
 	openUpdateCapacityEntry golang.org/x/sys/unix.Openat2 os.NewFile
+	walkUpdateCapacityTree openUpdateCapacityEntry x2
 update_cold.go
 update_cold_linux.go
 	import context crypto/sha256 errors fmt golang.org/x/sys/unix io os path/filepath reflect regexp slices strconv strings syscall unicode/utf8
@@ -837,10 +843,25 @@ update_record.go
 	syncUpdateJournalDirectory syncDirectory
 	writeUpdateJournalBytes (*os.File).Write
 	writeUpdateJournalLine writeUpdateJournalBytes
+update_reserve_linux.go
+	import bytes context encoding/json errors golang.org/x/sys/unix io math os path/filepath slices
+	(*updateReserveSession).allocateReserveFile (*updateReserveSession).reserveFileBytes golang.org/x/sys/unix.Openat os.NewFile
+	(*updateReserveSession).observeReserve (*updateReserveSession).reserveFileBytes readUpdateProgressRecord readUpdateStoreBytes
+	(*updateReserveSession).removeReserveFile (*updateReserveSession).reserveEffect x2 golang.org/x/sys/unix.Unlinkat
+	(*updateReserveSession).reserveEffect (updateStore).checkUpdateStore
+	(*updateReserveSession).reserveFileBytes openUpdateCapacityEntry
+	(*updateReserveSession).syncReserveWorking (*os.File).Truncate (*updateReserveSession).reserveEffect x2 openUpdateCapacityEntry
+	(updateStore).clearUpdateReserve (*updateReserveSession).removeReserveFile x3 (*updateReserveSession).reserveEffect x3 (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve golang.org/x/sys/unix.Unlinkat
+	(updateStore).createUpdateReserve (*updateReserveSession).allocateReserveFile (*updateReserveSession).reserveEffect (updateStore).withUpdateReserve golang.org/x/sys/unix.Mkdirat openUpdateCapacityEntry publishUpdateReserveRecord readUpdateStoreBytes
+	(updateStore).disposeUpdateReserve (updateStore).clearUpdateReserve
+	(updateStore).readUpdateReserve (updateStore).withUpdateReserve
+	(updateStore).releaseUpdateReserve (updateStore).clearUpdateReserve
+	(updateStore).shrinkUpdateReserve (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve
+	(updateStore).withUpdateReserve (*updateReserveSession).observeReserve (updateStore).checkUpdateStore openUpdateCapacityEntry x2 privateDir x2 readUpdateStoreBytes
 update_selector.go
 	import math
 update_store.go
-	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update io math os path/filepath strings time
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath strings time
 	(updateStore).canInitializeUpdateCounter os.ReadDir x2
 	(updateStore).checkUpdateStore newUpdateStore privateDir
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord os.Mkdir privateDir readUpdateStoreBytes syncDirectory
@@ -848,6 +869,7 @@ update_store.go
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
 	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicBytes
 	newUpdateStore (*Cell).readUpdateStableOwner
+	publishUpdateReserveRecord (*os.File).Write createPrivateTemp golang.org/x/sys/unix.Renameat2
 	(updateStore).observeUpdatePreparation os.ReadDir privateDir readUpdateStoreBytes x2
 	readUpdateStoreBytes readUpdateStoreFile
 	readUpdateStoreFile openPrivateReader openRegularBy

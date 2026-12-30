@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -16,6 +17,7 @@ import (
 // linux/fs.h; a read-write request encodes as 0xC0000000 in the generic and in
 // the powerpc and mips layouts alike, so the value holds on every Linux GOARCH.
 const drillFiemapIoctl = 0xC020660B
+const drillExtentInodeFlag = 0x80000 // FS_EXTENT_FL in linux/fs.h
 
 // drillFiemap is struct fiemap with room for 32 struct fiemap_extent (linux/fiemap.h).
 type drillFiemap struct {
@@ -175,30 +177,84 @@ func drillPlatformRefusal(err error) string {
 // with no gap and only unwritten or written extents. It reads the file
 // system's own map and makes no claim about the device below it.
 func drillPlatformVerify(f *os.File, size uint64) error {
-	refused := drillStorageError{reason: "allocation_unproved"}
-	info, err := f.Stat()
-	if err != nil || info.Size() < 0 || uint64(info.Size()) != size {
-		return refused
+	if drillPlatformSizeIs(f, size) {
+		if extents, ok := drillPlatformReadExtents(f, size, 1); ok && drillExtentsCover(extents, size) {
+			return nil
+		}
 	}
-	fd := int(f.Fd())
+	return drillStorageError{reason: "allocation_unproved"}
+}
+
+func updateReserveVolume(f *os.File) (uint64, error) {
+	var volume unix.Statfs_t
+	if unix.Fstatfs(int(f.Fd()), &volume) != nil || volume.Type != unix.EXT4_SUPER_MAGIC || volume.Frsize <= 0 {
+		return 0, errUpdateReserveUnsupported
+	}
+	flags, err := unix.IoctlGetUint32(int(f.Fd()), unix.FS_IOC_GETFLAGS)
+	if err != nil || flags&drillExtentInodeFlag == 0 || !drillPlatformMap(f, &drillFiemap{length: 1}) {
+		return 0, errUpdateReserveUnsupported
+	}
+	return uint64(volume.Frsize), nil
+}
+
+// A finished allocation or truncation has no extents past EOF.
+func updateReserveExtent(f *os.File, size uint64) error {
+	if !drillPlatformSizeIs(f, size) {
+		return errUpdateReserveInvalid
+	}
+	_, err := updateReserveAllocation(f, size, size)
+	return err
+}
+
+// An unsuccessful initial fallocate may leave an unwritten prefix without setting EOF.
+func updateReserveAllocation(f *os.File, logical, limit uint64) (uint64, error) {
+	extents, ok := drillPlatformReadExtents(f, math.MaxInt64, 0)
+	var end uint64
+	for _, extent := range extents {
+		if logical == 0 && extent.flags&drillExtentUnwritten == 0 {
+			return 0, errUpdateReserveInvalid
+		}
+		end = drillStorageAdd(extent.logical, extent.length)
+	}
+	if !ok || end > limit || logical != 0 && end != logical || !drillExtentsCover(extents, end) {
+		return 0, errUpdateReserveInvalid
+	}
+	return end, nil
+}
+
+func drillPlatformMap(f *os.File, m *drillFiemap) bool {
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), drillFiemapIoctl, uintptr(unsafe.Pointer(m)))
+	runtime.KeepAlive(f)
+	return errno == 0 && m.mapped <= uint32(len(m.extents))
+}
+
+func drillPlatformSizeIs(f *os.File, size uint64) bool {
+	info, err := f.Stat()
+	return err == nil && info.Size() >= 0 && uint64(info.Size()) == size
+}
+
+func drillPlatformReadExtents(f *os.File, size uint64, flags uint32) ([]drillExtent, bool) {
 	var extents []drillExtent
 	for start := uint64(0); start < size; {
-		m := drillFiemap{start: start, length: size - start, flags: 1, count: 32}
-		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), drillFiemapIoctl, uintptr(unsafe.Pointer(&m))); errno != 0 || m.mapped == 0 || m.mapped > 32 {
-			return refused
+		m := drillFiemap{start: start, length: size - start, flags: flags, count: 32}
+		if !drillPlatformMap(f, &m) {
+			return nil, false
+		}
+		if m.mapped == 0 {
+			break
 		}
 		for _, extent := range m.extents[:m.mapped] {
 			extents = append(extents, drillExtent{logical: extent.logical, length: extent.length, flags: extent.flags})
 		}
 		last := m.extents[m.mapped-1]
 		next := drillStorageAdd(last.logical, last.length)
-		if last.flags&drillExtentLast != 0 || next <= start {
+		if last.flags&drillExtentLast != 0 {
 			break
+		}
+		if next <= start {
+			return nil, false
 		}
 		start = next
 	}
-	if !drillExtentsCover(extents, size) {
-		return refused
-	}
-	return nil
+	return extents, true
 }

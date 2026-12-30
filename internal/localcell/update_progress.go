@@ -88,7 +88,7 @@ func updateProgressName(kind string, number int) string {
 	return fmt.Sprintf("%s-%02d.json", kind, number)
 }
 
-func readUpdateProgressRecord[T updateProgressRecord | updateProgressProof | updateTerminalRecord](ctx context.Context, path string, record *T) ([]byte, error) {
+func readUpdateProgressRecord[T updateProgressRecord | updateProgressProof | updateTerminalRecord | updateReserveRecord](ctx context.Context, path string, record *T) ([]byte, error) {
 	raw, err := readUpdateStoreBytes(ctx, path)
 	if err != nil {
 		return nil, err

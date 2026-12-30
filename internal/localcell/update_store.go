@@ -16,6 +16,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/id"
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -283,4 +284,21 @@ func (s *updateStore) publishUpdatePreparation(ctx context.Context, p updatePrep
 		return errUpdateStoreRecord
 	}
 	return s.writeUpdateStoreRecord(ctx, filepath.Join(dir, "preparation.json"), nil, data)
+}
+
+// Publish the private canonical record through the store's temporary protocol.
+// A cut leaves the temporary for the next holder to observe.
+func publishUpdateReserveRecord(dir string, data []byte, syncDir func() error, effect func(string, func() error)) {
+	var f *os.File
+	effect("record-create", func() (err error) { f, err = createPrivateTemp(dir); return err })
+	if f == nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	effect("record-write", func() error { _, err := f.Write(data); return err })
+	effect("record-sync", func() error { return errors.Join(syncFile(f), f.Close()) })
+	effect("record-rename", func() error {
+		return unix.Renameat2(unix.AT_FDCWD, f.Name(), unix.AT_FDCWD, filepath.Join(dir, updateReserveRecordName), unix.RENAME_NOREPLACE)
+	})
+	effect("directory-sync", syncDir)
 }

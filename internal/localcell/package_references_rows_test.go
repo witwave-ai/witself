@@ -101,6 +101,8 @@ var packageReferencesRows = []struct {
 	{"update_reap_recursive_remove", [][4]string{{"update_reap.go", "replace", "os.Remove", "os.RemoveAll"}},
 		[]string{"ref:update_reap.go:removeUpdateReap:os.Remove", "ref:update_reap.go:removeUpdateReap:os.RemoveAll",
 			"ref:update_reap.go:(updateStore).removeUpdateReapMember:os.Remove", "ref:update_reap.go:(updateStore).removeUpdateReapMember:os.RemoveAll"}},
+	{"update_reserve_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar reserveProbe = (updateStore).createUpdateReserve\n"}},
+		[]string{"ref:process_linux.go:reserveProbe:(updateStore).createUpdateReserve"}},
 	{"file_removed", [][4]string{{"doc.go", "-", "", ""}}, []string{"file:doc.go"}},
 	{"type_error", [][4]string{{"lifecycle.go", "before", referencesAtRecover, "func zzBroken() { _ = zzUndefined }\n\n"}}, []string{"types:darwin:lifecycle.go", "types:freebsd:lifecycle.go", "types:linux:lifecycle.go", "types:solaris:lifecycle.go", "types:windows:lifecycle.go"}},
 	{"unknown_name", [][4]string{{"", "guard", "", "os.OpenFil"}}, []string{"unknown:os.OpenFil"}},
