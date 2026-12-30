@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -39,6 +40,10 @@ const (
 	admissionClosed  = "witself-service-host: launch is closed\n"
 	hostHangLimit    = 30 * time.Second
 	hostBuildLimit   = 5 * time.Minute
+
+	// What every staged program but the host itself prints and returns.
+	stagedProgramOutput = "unexpected execution\n"
+	stagedProgramCode   = 97
 )
 
 func TestHostEntryArguments(t *testing.T) {
@@ -539,7 +544,7 @@ func writeHostArchive(t *testing.T, name string, members []string, image []byte)
 	archive := zip.NewWriter(file)
 	for _, member := range members {
 		header := &zip.FileHeader{Name: member, Method: zip.Store}
-		body := []byte("#!/bin/sh\nprintf 'unexpected execution\\n'\nexit 97\n")
+		body := fmt.Appendf(nil, "#!/bin/sh\nprintf '%s\\n'\nexit %d\n", strings.TrimSpace(stagedProgramOutput), stagedProgramCode)
 		mode := fs.FileMode(0755)
 		switch member {
 		case "service_host/witself-service-host":

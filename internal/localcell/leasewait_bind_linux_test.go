@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -150,14 +149,14 @@ func newBindSite(t *testing.T, site string, swap bool) *bindSite {
 // ceiling, never cancelled), deadline (kept past the step's own deadline to the
 // ceiling), deadline_release (let go after the step's own deadline, before the
 // ceiling, never cancelled), ordinary (the file replaced by one the read
-// refuses), finish (as kept), done (the record, see bindDone),
+// refuses), finish (as kept),
 // cancel_after_deadline (cancelled after the step's own deadline, kept) or
 // cancel_after_deadline_finish (cancelled after it at the record's publication,
 // before the binding's first read). none takes no lease. canceled holds none
 // of the binding's files and cancels before its first read: alive at the break of a lease on the pidfile its
 // stage reads first, let go at once; launch at the pause; retained at the
 // record's publication. waited runs from the break to the step's failure
-// record (deadline_release: to operation:done); -1 is a missed done window.
+// record (deadline_release: to operation:done).
 func bindCut(t *testing.T, s *bindSite, read, kind string) (time.Duration, error) {
 	t.Helper()
 	c := s.cell
@@ -224,15 +223,10 @@ func bindCut(t *testing.T, s *bindSite, read, kind string) (time.Duration, error
 	requireServiceLease(t, err == nil, "cannot snapshot the descriptor")
 	leaseTaken(t, first, descriptor)
 	close(resume)
-	if kind == "done" && !bindDone(first, second, c.path("run", s.component+".json"), cancel) {
-		cancel()
-		<-done
-		return -1, nil
-	}
 	_, ok := leaseContextBroken(first)
 	requireServiceLease(t, ok, "the binding never reached its descriptor")
 	target, path := first, map[string]string{"descriptor": descriptor, "manifest": c.path("manifest.json"), "record": c.path("run", s.component+".json")}[read]
-	if read != "descriptor" && kind != "ordinary" && kind != "done" {
+	if read != "descriptor" && kind != "ordinary" {
 		target = leaseTaken(t, second, path)
 		first.close()
 		_, ok = leaseContextBroken(second)
@@ -270,26 +264,6 @@ func bindCut(t *testing.T, s *bindSite, read, kind string) (time.Duration, error
 	return failed.Sub(broke), err
 }
 
-// bindDone (m2) takes second, retried until held, on the record the launch
-// helper has just published, so that the launch's last ownership poll waits on
-// it (on context.Background()) while the binding's descriptor (first) is still
-// unread; then it cancels and lets the record go: the poll returns into the
-// binding on a done context. False: the window was missed.
-func bindDone(first, second *writerLease, record string, cancel context.CancelFunc) bool {
-	for end := time.Now().Add(10 * time.Second); !second.do(func(uintptr) {}) && !first.broken() && time.Now().Before(end); runtime.Gosched() {
-		second.take(record)
-	}
-	if !second.do(func(uintptr) {}) || first.broken() {
-		return false
-	}
-	if _, ok := leaseContextBroken(second); !ok || first.broken() {
-		return false
-	}
-	cancel()
-	second.release()
-	return true
-}
-
 // bindRefused replaces path by one the binding's read refuses for an ordinary
 // reason: an empty descriptor, a foreign installation, a foreign boot.
 func bindRefused(t *testing.T, c *Cell, read, path string) {
@@ -322,8 +296,9 @@ func bindRefused(t *testing.T, c *Cell, read, path string) {
 // timing check, apart from the state checks and proportional to the ceiling,
 // is the proof that the binding took the operation's context. The released
 // leaves also show that the parent's late write (the bound record) does not
-// happen. launch/record/done (m2) cancels during the launch's last ownership
-// poll: the binding meets a done context, makes its one attempt and cuts. The
+// happen. A launch reads its record no more, so nothing of a start can be held
+// between its child's permission and the binding's first read: launch/canceled
+// binds directly on a done context, which makes its one attempt and cuts. The
 // binding ends with the operation, never at the step's own deadline
 // (LC-LEASE-2E6-F1, B1): with the operation live a lease kept past it to the
 // ceiling gets the parent's refusal (deadline), and a holder that lets go
@@ -349,8 +324,6 @@ func TestBindCutAfterLaunch(t *testing.T) {
 		switch site {
 		case "retained":
 			leaves = append(leaves, "descriptor/finish", "record/cancel_after_deadline", "descriptor/cancel_after_deadline_finish")
-		case "launch":
-			leaves = append(leaves, "record/done")
 		case "worker":
 			leaves = leaves[3:4]
 		case "postgres": // LC-LEASE-2E7: the three outcomes at each of the binding's two reads
@@ -370,19 +343,11 @@ func TestBindCutAfterLaunch(t *testing.T) {
 				prior, _ := os.ReadFile(c.path("run", s.component+".json"))
 				prefix := len(leaseJournalRecords(c))
 				waited, err := bindCut(t, s, read, kind)
-				for attempt := 1; waited == -1; attempt++ { // a missed done window: a fresh fixture, bounded
-					requireServiceLease(t, attempt < 20, "the launch's last ownership poll never waited on its record")
-					s = newBindSite(t, site, false)
-					c, prefix = s.cell, len(leaseJournalRecords(s.cell))
-					before, err = readManifest(t.Context(), c.cfg.Root)
-					requireServiceLease(t, err == nil, "cannot snapshot the manifest")
-					waited, err = bindCut(t, s, read, kind)
-				}
 				boot, bootErr := serviceBootID()
 				requireServiceLease(t, bootErr == nil, "current boot unavailable")
 				var record ProcessRecord
 				recordErr := readJSON(t.Context(), c.path("run", s.component+".json"), &record)
-				cut := kind == "kept" || kind == "released" || kind == "done" || strings.HasSuffix(kind, "finish") || kind == "cancel_after_deadline"
+				cut := kind == "kept" || kind == "released" || strings.HasSuffix(kind, "finish") || kind == "cancel_after_deadline"
 				held := read == "record" && (kind == "kept" || kind == "live" || kind == "deadline" || kind == "cancel_after_deadline") // the rollback's verifyAll waits on it
 				fixed := map[string]string{"start": "local cell start: " + s.step + " failed", "reinstall": "local cell reinstall: postgres failed"}[s.operation]
 				if held {
@@ -484,11 +449,18 @@ func TestBindCutAfterLaunch(t *testing.T) {
 						launched = append(launched, record)
 					}
 				}
-				if kind == "canceled" && site == "launch" { // a done context's first attempt binds the launched record
+				if kind == "canceled" && site == "launch" { // a done context's first attempt cuts at a lease, and binds the launched record without one
 					record.BootID = ""
 					requireServiceLease(t, writeAtomic(c.path("run", "server.json"), record, nil) == nil, "cannot unbind the launched record")
 					ended, end := context.WithCancel(t.Context())
 					end()
+					holder := leaseTaken(t, leaseHolder(t, "kept", unix.F_WRLCK), c.path("service", "descriptor.json"))
+					began := time.Now()
+					cutErr := c.bindServiceProcessBoot(ended, "server")
+					requireServiceLease(t, time.Since(began) < leaseWait.ceiling/2, "a done context waited for a leased descriptor")
+					holder.close()
+					requireServiceLease(t, serviceLeaseCut(cutErr) && errors.Is(cutErr, context.Canceled), "a done context's binding lost its lease cut")
+					requireServiceLease(t, readJSON(t.Context(), c.path("run", "server.json"), &record) == nil && record.BootID == "", "a cut binding bound the launched record")
 					requireServiceLease(t, c.bindServiceProcessBoot(ended, "server") == nil, "a done context refused an unleased binding")
 					requireServiceLease(t, readJSON(t.Context(), c.path("run", "server.json"), &record) == nil && record.BootID == boot, "a direct binding on a done context left the launched record unbound")
 				}
