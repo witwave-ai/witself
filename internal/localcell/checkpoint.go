@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/witwave-ai/witself/internal/id"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/runtimeconfig"
 )
 
@@ -128,8 +129,8 @@ func (s CheckpointSummary) Printable() bool {
 var checkpointIDPattern = regexp.MustCompile(`^ckpt_[a-z2-7]{16}$`)
 
 const (
-	checkpointLimit         = 2       // complete checkpoints kept per root (option A)
-	checkpointReserve       = 1 << 30 // free space required beyond 2*S
+	checkpointLimit         = 2 // complete checkpoints kept per root (option A)
+	checkpointReserve       = update.CheckpointReserve
 	checkpointBlock         = 4 << 10
 	checkpointControlLimit  = 16 << 10
 	checkpointInventoryName = "inventory.json"
@@ -621,10 +622,10 @@ func (p *checkpointPlan) need() uint64 {
 			size += (uint64(entry.size) + checkpointBlock - 1) / checkpointBlock * checkpointBlock
 		}
 	}
-	if size += directories * checkpointBlock; size > (math.MaxUint64-checkpointReserve)/2 {
-		return math.MaxUint64
+	if need, fits := update.CheckpointSpace(size + directories*checkpointBlock); fits {
+		return need
 	}
-	return 2*size + checkpointReserve
+	return math.MaxUint64
 }
 
 // syncCheckpointTreeDirectory syncs a directory of the copy, name its slash

@@ -292,8 +292,8 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 	}
 }
 
-// Catch calls and function values of the hold, session, publication and switch
-// entry points, and direct construction of the hold and session types. The named
+// Catch calls and function values of the hold, session, publication, switch and
+// budget entry points, and direct construction of the hold and session types. The named
 // files of the unwired update may keep, borrow and check a hold which their
 // caller took.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
@@ -303,6 +303,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const host = "internal/localcell/trust/update_host_linux.go"
 	const reader = "internal/localcell/trust/update_read.go"
 	const switchSet = "internal/localcell/trust/update_switch.go"
+	const trustBudget = "internal/localcell/trust/update_budget.go"
+	const pairBudget = "internal/localcell/update/budget.go"
 	const stableLock = "internal/localcell/lockfile/lock.go"
 	const log = "internal/localcell/update_log.go"
 	const cold = "internal/localcell/update_cold_linux.go"
@@ -353,7 +355,15 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession", "WithUpdateHost", "PublishUpdateRecord", "SettleUpdateRecord":
 						referenced = true
 					case "HandoffUpdateStage", "HandoffUpdateIntent", "HandoffUpdateCommit", "HandoffUpdateFault":
-						referenced = path != switchSet || !isFunction || function.Recv != nil || id != function.Name
+						declaration := path == switchSet && isFunction && function.Recv == nil && id == function.Name
+						budgetImage := path == trustBudget && owner == "MeasureUpdateHandoff"
+						referenced = !declaration && !budgetImage
+					case "MeasureUpdateHandoff", "MeasureUpdateTrust":
+						referenced = path != trustBudget || !isFunction || function.Recv != nil || id != function.Name
+					case "UpdateHandoffSizes":
+						referenced = path != trustBudget
+					case "CheckBudget":
+						referenced = path != pairBudget || !isFunction || function.Recv != nil || id != function.Name
 					case "RevalidatePair":
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
 						progressWriter := path == progress && owner == "(updateStore).appendUpdateProgress"

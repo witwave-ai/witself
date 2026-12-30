@@ -106,7 +106,7 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes (updateStore)
 // (*os.File).Write because the inventory also checks matching interfaces.
 var packageReferencesList = `
 checkpoint.go
-	import bytes context crypto/sha256 encoding/hex encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/runtimeconfig io io/fs math os os/exec path path/filepath regexp runtime slices sort strings sync time unicode/utf16 unicode/utf8
+	import bytes context crypto/sha256 encoding/hex encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/runtimeconfig io io/fs math os os/exec path path/filepath regexp runtime slices sort strings sync time unicode/utf16 unicode/utf8
 	(*Cell).DeleteCheckpoint (*Cell).deleteCheckpointLocked
 	(*Cell).admitCheckpoint openPostgresReader readRegular
 	(*Cell).checkpointLocked (*Cell).copyCheckpoint (*Cell).inventoryCheckpoint (*Cell).journal (*Cell).witnessCheckpoint
@@ -745,6 +745,9 @@ update_barrier.go
 	import bytes context encoding/json github.com/witwave-ai/witself/internal/localcell/update io strings
 	(*Cell).readUpdateBarrierBoot openRegularBy
 	(updateColdObservation).proveUpdateBarrier (*Cell).readUpdateBarrierBoot
+update_capacity.go
+	import context golang.org/x/sys/unix io/fs maps math math/bits os path
+	openUpdateCapacityEntry golang.org/x/sys/unix.Openat2 os.NewFile
 update_cold.go
 update_cold_linux.go
 	import context crypto/sha256 errors fmt golang.org/x/sys/unix io os path/filepath regexp slices strconv strings syscall unicode/utf8

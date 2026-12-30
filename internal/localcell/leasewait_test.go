@@ -31,6 +31,20 @@ const leaseWaitExcluded, leaseWaitPlain = "drill_root.go:drillRootHeld", "files_
 
 const leaseWaitDrillCopySite = "drill_copy_linux.go:drillCopyOpen"
 
+func TestLeaseWaitUpdateCapacity(t *testing.T) {
+	source := strings.ReplaceAll(admissionReadSources(t)["update_capacity.go"], "\r\n", "\n")
+	t.Run("entry", func(t *testing.T) {
+		if strings.Count(source, "openUpdateCapacityEntry(parent, leaf, unix.O_PATH)") != 1 {
+			t.Fatal("capacity entry must use a metadata-only descriptor")
+		}
+	})
+	t.Run("directory", func(t *testing.T) {
+		if strings.Count(source, `openUpdateCapacityEntry(entry, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOATIME)`) != 1 {
+			t.Fatal("capacity enumeration must read only the pinned directory without updating its access time")
+		}
+	})
+}
+
 const leaseWaitDrillCopyOpen = `waitOutLease(ctx, last, func(string) (os.FileInfo, error) {
 			return anchor.Stat()
 		}, func() (int, error) {

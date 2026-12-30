@@ -98,6 +98,8 @@ func updateObservationEffect(entry, name string) string {
 		return "publication session"
 	case "checkUpdatePublicationHolds":
 		return "publication holds"
+	case "MeasureUpdateHandoff", "MeasureUpdateTrust":
+		return "budget computation"
 	case "reconcileHandoff", "inspectHandoff", "activate", "checkActivation", "republishInstallationEntry", "removeGeneration":
 		return "reconcile"
 	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting", "AcquireFirstUse", "Flock":
@@ -169,10 +171,12 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
 		{"observe", "publication session", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).withUpdatePublication\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"observe", "publication holds", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).checkUpdatePublicationHolds\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "budget computation", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = MeasureUpdateHandoff\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"WithUpdateHost", "save", "update_read.go", "actual, err := loadHandoff(root)", "_ = saveHandoff\n\tactual, err := loadHandoff(root)", ""},
 		{"WithUpdateHost", "session", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = openWriterSessionView }\n"},
 		{"WithUpdateHost", "start decision", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = readHostStartRecords }\n"},
 		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishUpdateRecord() }) { s.publishUpdateRecord() }\n"},
+		{"WithUpdateHost", "budget computation", "update_host_linux.go", "view, err := openInstallationView(", "_ = MeasureUpdateTrust\n\tview, err := openInstallationView(", ""},
 	} {
 		t.Run("reversal/"+row.entry+"/"+row.name+"/"+row.file, func(t *testing.T) {
 			raw, err := os.ReadFile(row.file)

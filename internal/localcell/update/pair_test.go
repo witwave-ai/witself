@@ -419,6 +419,7 @@ func TestPairReasonTokens(t *testing.T) {
 func TestPairImports(t *testing.T) {
 	want := map[string][]string{
 		"binding.go": {"crypto/sha256", "encoding/binary", "encoding/hex"},
+		"budget.go":  {"math"},
 		"owner.go":   {"strconv", "strings"},
 		"pair.go":    {"slices", "strconv", "strings"},
 	}

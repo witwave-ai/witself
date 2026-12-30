@@ -498,6 +498,26 @@ func TestFileIdentitySourceContractUpdateHostMutation(t *testing.T) {
 	}
 }
 
+func TestFileIdentitySourceContractUpdateCapacity(t *testing.T) {
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_capacity.go"]), "\r\n", "\n")
+	t.Run("pinned_entry", func(t *testing.T) {
+		const closeEntry = "defer func() { _ = entry.Close() }()"
+		const before = "unix.Fstat(int(entry.Fd()), &stat)"
+		const after = "unix.Fstat(int(entry.Fd()), &after)"
+		if strings.Count(source, "entry.Close()") != 1 || strings.Count(source, closeEntry) != 1 ||
+			strings.Count(source, before) != 1 || strings.Count(source, after) != 1 ||
+			strings.Index(source, closeEntry) >= strings.Index(source, before) || strings.Index(source, before) >= strings.Index(source, after) {
+			t.Fatal("capacity entry identity must be checked twice while its descriptor is live")
+		}
+	})
+	t.Run("confined_entry", func(t *testing.T) {
+		const confinement = "Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,"
+		if strings.Count(source, confinement) != 1 {
+			t.Fatal("capacity opens must stay beneath the descriptor and exclude links and mounts")
+		}
+	})
+}
+
 func TestFileIdentitySourceContractDrillCopyMutations(t *testing.T) {
 	sources := fileIdentityReadSources(t)
 	record := strings.ReplaceAll(string(sources[drillCopyRecordFile]), "\r\n", "\n")
