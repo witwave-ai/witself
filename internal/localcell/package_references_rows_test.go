@@ -290,14 +290,15 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 	}
 }
 
-// Catch calls and function values of the hold and session entry points, and
-// direct construction of their types. The named files of the unwired update may
-// keep, borrow and check a hold which their caller took.
+// Catch calls and function values of the hold, session and switch entry points,
+// and direct construction of the hold and session types. The named files of
+// the unwired update may keep, borrow and check a hold which their caller took.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const reader = "internal/localcell/trust/update_read.go"
+	const switchSet = "internal/localcell/trust/update_switch.go"
 	const log = "internal/localcell/update_log.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const progress = "internal/localcell/update_progress.go"
@@ -328,7 +329,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				entryDeclaration := path == session && owner == "WithUpdateSession" || path == reader && owner == "readUpdateTrust"
-				if function, ok := node.(*ast.FuncDecl); ok && (path == pair || path == record || entryDeclaration) {
+				function, isFunction := node.(*ast.FuncDecl)
+				if isFunction && (path == pair || path == record || entryDeclaration) {
 					if function.Body == nil {
 						return
 					}
@@ -343,6 +345,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					switch id.Name {
 					case "HoldUpdate", "HoldUpdateForStart", "HoldInstallation", "WithUpdateSession":
 						referenced = true
+					case "HandoffUpdateStage", "HandoffUpdateIntent", "HandoffUpdateCommit", "HandoffUpdateFault":
+						referenced = path != switchSet || !isFunction || function.Recv != nil || id != function.Name
 					case "RevalidatePair":
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
 						progressWriter := path == progress && owner == "(updateStore).appendUpdateProgress"

@@ -202,6 +202,57 @@ func TestBridgeHandoffIndependentPrevious(t *testing.T) {
 	}
 }
 
+func TestBridgeHandoffBuiltSwitchImages(t *testing.T) {
+	for _, row := range []struct {
+		name              string
+		meaning, previous HandoffMeaning
+		prestaged         bool
+	}{
+		{"absent/S", HandoffOwnStaged, HandoffOld, false},
+		{"absent/I", HandoffActivating, HandoffOwnStaged, false},
+		{"absent/C", HandoffCommitted, HandoffActivating, false},
+		{"absent/X", HandoffFaulted, HandoffActivating, false},
+		{"pre-staged/I", HandoffActivating, HandoffPreStaged, true},
+		{"pre-staged/C", HandoffCommitted, HandoffActivating, true},
+		{"pre-staged/X", HandoffFaulted, HandoffActivating, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			plan, _, evidence := bridgeFixture(row.meaning, row.prestaged)
+			_, prior, _ := bridgeFixture(row.previous, row.prestaged)
+			wantPrevious, err := trust.HandoffCanonical(prior)
+			if err != nil {
+				t.Fatal("invalid prior fixture")
+			}
+			source := trust.HandoffPredecessor{Generation: plan.Source, Revision: prior.Generations[plan.Source].Revision}
+			binding := update.BindingCommitment(evidence.Binding)
+			var built trust.HandoffJournal
+			switch row.meaning {
+			case HandoffOwnStaged:
+				evidence.Count = 9
+				built, err = trust.HandoffUpdateStage(prior, plan.Target, plan.TargetAnchor)
+			case HandoffActivating:
+				built, err = trust.HandoffUpdateIntent(prior, source, plan.Target, binding)
+			case HandoffCommitted:
+				built, err = trust.HandoffUpdateCommit(prior, source, plan.Target, binding, evidence.Root, *evidence.Receipt, evidence.Target)
+			case HandoffFaulted:
+				built, err = trust.HandoffUpdateFault(prior, source, plan.Target, binding)
+			}
+			if err != nil {
+				t.Fatal("builder refused its prior fixture", err)
+			}
+			result, reason := Handoff(plan, built, evidence)
+			_, _, _, meaning, _, continuous := result.Projection()
+			if reason != "" || meaning != row.meaning || continuous {
+				t.Fatalf("fresh bridge got meaning %d and reason %q, want meaning %d", meaning, reason, row.meaning)
+			}
+			_, previous, _ := result.Images()
+			if previous != wantPrevious {
+				t.Fatal("fresh bridge rebuilt a different prior journal")
+			}
+		})
+	}
+}
+
 type bridgeMutation func(*HandoffPlan, *trust.HandoffJournal, *HandoffEvidence)
 
 func bridgeChangeRow(name string, mutate func(*trust.HandoffRecord)) bridgeMutation {
