@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -919,6 +920,7 @@ func TestServiceSystemdExternalDirectoryWalk(t *testing.T) {
 		openErr         error
 		syncErr         error
 		closeBeforeSync bool
+		pathOnly        bool // a handle that can be asked for its device but not flushed
 		wantErr         string
 	}{
 		{name: "creation_denied", openErr: os.ErrPermission, wantErr: "unit_dir_walk:1:sync: cannot open local cell directory for sync"},
@@ -926,9 +928,13 @@ func TestServiceSystemdExternalDirectoryWalk(t *testing.T) {
 		{name: "existing_open_denied", existing: true, openErr: os.ErrPermission},
 		{name: "existing_other_open_error", existing: true, openErr: os.ErrNotExist, wantErr: "unit_dir_walk:0:sync: cannot open local cell directory for sync"},
 		{name: "existing_sync_denied", existing: true, syncErr: os.ErrPermission, wantErr: "unit_dir_walk:0:sync: permission denied"},
-		{name: "existing_handle_sync_error", existing: true, closeBeforeSync: true, wantErr: "unit_dir_walk:0:sync: cannot sync local cell directory"},
+		{name: "existing_handle_stat_error", existing: true, closeBeforeSync: true, wantErr: "unit_dir_walk:0:sync: cannot sync local cell directory"},
+		{name: "existing_handle_sync_error", existing: true, pathOnly: true, wantErr: "unit_dir_walk:0:sync: cannot sync local cell directory"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			if row.pathOnly && runtime.GOOS != "linux" {
+				t.Skip("NOT RUN: only Linux opens a directory by its path alone")
+			}
 			t.Setenv("WITSELF_HOME", t.TempDir())
 			parent, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
@@ -954,7 +960,11 @@ func TestServiceSystemdExternalDirectoryWalk(t *testing.T) {
 					if row.openErr != nil {
 						return nil, row.openErr
 					}
-					dir, err := os.Open(path)
+					flag := os.O_RDONLY
+					if row.pathOnly {
+						flag = 0x200000 // O_PATH
+					}
+					dir, err := os.OpenFile(path, flag, 0)
 					if err != nil {
 						return nil, err
 					}
@@ -982,7 +992,7 @@ func TestServiceSystemdExternalDirectoryWalk(t *testing.T) {
 				}
 				return syncDirectory(path)
 			}
-			if row.closeBeforeSync {
+			if row.closeBeforeSync || row.pathOnly {
 				a.syncDir = nil // Use the native path for the invalid parent handle.
 			}
 			err = a.inspectDirectories(true)

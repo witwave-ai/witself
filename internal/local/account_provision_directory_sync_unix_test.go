@@ -243,6 +243,23 @@ func TestAccountProvisionHomeFlushesDotDirectoryParent(t *testing.T) {
 	}
 }
 
+// Only entering a directory mounts a dormant automount. A home that cannot be
+// entered shows that the home was asked for and not its entry.
+func TestAccountProvisionHomeIsEntered(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("NOT RUN: root enters every directory")
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	signInCheck(t, os.Mkdir(home, 0o600))
+	useProvisionHomeParent(t, func(string) (*os.File, error) {
+		t.Error("the home was taken from its entry")
+		return nil, os.ErrPermission
+	}, nil)
+	if err := ensureAccountProvisionHome(home); !errors.Is(err, ErrAccountProvisionJournalStorage) {
+		t.Fatalf("a home that cannot be entered returned %v", err)
+	}
+}
+
 func TestAccountProvisionHomeOpenRequiresDirectory(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "parent")
 	signInCheck(t, os.WriteFile(path, nil, 0o600))
@@ -306,6 +323,13 @@ func TestLocalSignInRetriesAtCleanedHome(t *testing.T) {
 }
 
 func TestHostedProvisionRetriesAtPhysicalAncestor(t *testing.T) {
+	for _, spelling := range []string{"link", "relative"} {
+		t.Run(spelling, func(t *testing.T) { hostedProvisionRetriesAtPhysicalAncestor(t, spelling) })
+	}
+}
+
+func hostedProvisionRetriesAtPhysicalAncestor(t *testing.T, spelling string) {
+	t.Helper()
 	base := t.TempDir()
 	linkParent, physicalParent := filepath.Join(base, "a"), filepath.Join(base, "b")
 	signInCheck(t, os.Mkdir(linkParent, 0o700))
@@ -336,7 +360,12 @@ func TestHostedProvisionRetriesAtPhysicalAncestor(t *testing.T) {
 	if _, _, err := BeginAccountProvisionJournal("test", testAccountProvisionFingerprint); !errors.Is(err, ErrAccountProvisionJournalStorage) || syncs != 1 {
 		t.Fatalf("interrupted ancestor creation returned %v after %d physical parent syncs", err, syncs)
 	}
-	t.Setenv("WITSELF_HOME", filepath.Join(link, "h"))
+	if spelling == "link" {
+		t.Setenv("WITSELF_HOME", filepath.Join(link, "h"))
+	} else {
+		t.Chdir(ancestor)
+		t.Setenv("WITSELF_HOME", "./h")
+	}
 	_, created, err := BeginAccountProvisionJournal("test", testAccountProvisionFingerprint)
 	if syncs != 2 {
 		t.Fatalf("retry skipped the ancestor's physical parent: got %d total syncs, want 2", syncs)

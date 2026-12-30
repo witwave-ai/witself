@@ -20,7 +20,11 @@ func pinAccountProvisionDirectories(_, _ string, _ bool) (*accountProvisionDirec
 func pinAccountProvisionCredentialDirectories(_, _ string) (*accountProvisionDirectoryPins, error) {
 	return &accountProvisionDirectoryPins{}, nil
 }
-func accountProvisionHome(home string) (string, error) { return filepath.Clean(home), nil }
+func accountProvisionHome(home string) (string, error) {
+	home = filepath.Clean(home)
+	_, _ = os.Stat(home + "/.") // Mount a dormant automount before its entry is judged.
+	return home, nil
+}
 func openAccountProvisionPrivateFile(path string, create bool) (*os.File, bool, error) {
 	return openLocalLockFileNoFollow(path, create)
 }
@@ -70,7 +74,9 @@ var accountProvisionDirectoryDevice = func(info os.FileInfo) uint64 {
 // Sync each parent before descending, including the parent of a directory
 // that a previous attempt may have created without syncing it.
 func ensureAccountProvisionHome(directory string) (err error) {
-	info, err := os.Stat(directory)
+	// Entering the directory mounts a dormant automount: its entry alone would
+	// have the device of the parent, whose flush such a file system refuses.
+	info, err := os.Stat(directory + "/.")
 	exists := err == nil && info.IsDir()
 	if !exists && !errors.Is(err, os.ErrNotExist) {
 		return ErrAccountProvisionJournalStorage
@@ -82,7 +88,7 @@ func ensureAccountProvisionHome(directory string) (err error) {
 			return nil
 		}
 		parent = directory + "/.." // Let the kernel resolve links before "..".
-	} else if parent != "." && ensureAccountProvisionHome(parent) != nil {
+	} else if parent != directory && ensureAccountProvisionHome(parent) != nil {
 		return ErrAccountProvisionJournalStorage
 	}
 	file, err := openAccountProvisionHomeParent(parent)
