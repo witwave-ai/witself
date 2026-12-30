@@ -56,16 +56,23 @@ func (s updateStore) checkUpdateStore(ctx context.Context) bool {
 }
 
 func readUpdateStoreBytes(ctx context.Context, path string) ([]byte, error) {
+	data, _, err := readUpdateStoreFile(ctx, path)
+	return data, err
+}
+
+func readUpdateStoreFile(ctx context.Context, path string) ([]byte, os.FileInfo, error) {
 	file, err := openRegularBy(ctx, openPrivateReader, privateUpdateLockFile, path, errUpdateStoreRecord, errUpdateStoreRecord, errUpdateStoreRecord)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(io.LimitReader(file, updateStoreMaxBytes+1))
-	if err != nil || len(data) > updateStoreMaxBytes {
-		return nil, errUpdateStoreRecord
+	info, statErr := file.Stat()
+	named, nameErr := updateLockNamedFile(path)
+	if err != nil || len(data) > updateStoreMaxBytes || statErr != nil || nameErr != nil || !sameUpdateLogFile(info, named) {
+		return nil, nil, errUpdateStoreRecord
 	}
-	return data, nil
+	return data, named, nil
 }
 func (s updateStore) canInitializeUpdateCounter(ctx context.Context, minimum int) bool {
 	names, err := os.ReadDir(s.cell.path("journal", "updates"))

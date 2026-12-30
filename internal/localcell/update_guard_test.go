@@ -75,7 +75,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_barrier.go", "update_capacity.go", "update_cold.go", "update_cold_linux.go", "update_progress.go":
+			"update_barrier.go", "update_capacity.go", "update_cold.go", "update_cold_linux.go", "update_progress.go", "update_reap.go":
 			return true
 		default:
 			return false
@@ -407,7 +407,7 @@ func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_reap.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -428,10 +428,10 @@ func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
 }
 
 var updateProgressWriteEffects = []string{
-	"appendUpdateProgress", "ensureUpdateStoreRecord", "writeUpdateStoreRecord",
+	"appendUpdateProgress", "ensureUpdateStoreRecord", "writeUpdateStoreRecord", "reapUpdatePreparations",
 	"settleUpdateLog", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
 	"writeUpdateJournalEnd", "writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes",
-	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "HoldUpdate", "HoldUpdateForStart",
+	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 }
 
 // The package reference inventory pins the lower-level filesystem calls. This
@@ -439,7 +439,7 @@ var updateProgressWriteEffects = []string{
 func updateProgressObservationReferences(t *testing.T, sources map[string]string) (map[string]bool, []string) {
 	t.Helper()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go"} {
+	for _, name := range []string{"update_progress.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go"} {
 		file, err := admissionReadOnlyParse(name, sources[name])
 		if err != nil {
 			t.Fatalf("cannot parse observation source %s: %v", name, err)
@@ -507,6 +507,8 @@ func TestUpdateObservationReachability(t *testing.T) {
 	for _, row := range []struct{ name, reference, helper, effect string }{
 		{"append_value", "updateStore.appendUpdateProgress", "", "appendUpdateProgress"},
 		{"store_helper", "progressEffectProbe", "\nfunc progressEffectProbe() { _ = updateStore.ensureUpdateStoreRecord }\n", "ensureUpdateStoreRecord"},
+		{"reap_value", "updateStore.reapUpdatePreparations", "", "reapUpdatePreparations"},
+		{"reap_sync_value", "syncUpdateReap", "", "syncUpdateReap"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			const file, boundary = "update_progress.go", "var seen updateProgressObservation"

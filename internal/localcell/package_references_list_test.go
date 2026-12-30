@@ -92,12 +92,13 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).HoldUpdate (*Cell).HoldUpdateForStart (*Cell).holdUpdate
 (*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner openUpdateOwnerRecord
 (*Cell).readUpdateBarrierBoot
-newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes (updateStore).canInitializeUpdateCounter (*updateStore).spendUpdateGeneration
+newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateStoreFile (updateStore).canInitializeUpdateCounter (*updateStore).spendUpdateGeneration
 (updateStore).writeUpdateStoreRecord (updateStore).observeUpdatePreparation (*updateStore).publishUpdatePreparation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
 (*Cell).sameUpdateLogDirectory
 (*Cell).observeUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd writeUpdateJournalLine writeUpdateJournalBytes
+(updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -784,6 +785,14 @@ update_progress.go
 	(*Cell).observeUpdateProgress os.ReadDir privateDir x3 readUpdateProgressRecord x2
 	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (*UpdateHold).RevalidatePair x2 (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2
 	readUpdateProgressRecord readUpdateStoreBytes
+update_reap.go
+	import bytes context encoding/json errors os path/filepath strings
+	(updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile
+	(updateStore).readUpdateReapInventory (*Cell).readUpdateLog (updateStore).checkUpdateStore x2 (updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile
+	(updateStore).reapUpdatePreparations (*Cell).settleUpdateLog (updateStore).canInitializeUpdateCounter (updateStore).readUpdateReapInventory x2 (updateStore).removeUpdateReapMember x2 syncDirectory x3
+	(updateStore).removeUpdateReapMember (updateStore).readUpdateReapInventory os.Remove x2
+	removeUpdateReap os.Remove
+	syncUpdateReap syncDirectory
 update_record.go
 	import bytes context encoding/hex encoding/json errors io os strings time
 	(*Cell).appendUpdateJournalEntry (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd openPrivateFile syncDirectory x2 writeUpdateJournalLine
@@ -810,7 +819,8 @@ update_store.go
 	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicBytes
 	newUpdateStore (*Cell).readUpdateStableOwner
 	(updateStore).observeUpdatePreparation os.ReadDir privateDir readUpdateStoreBytes x2
-	readUpdateStoreBytes openPrivateReader openRegularBy
+	readUpdateStoreBytes readUpdateStoreFile
+	readUpdateStoreFile openPrivateReader openRegularBy
 update_transaction.go
 	import fmt math
 `
