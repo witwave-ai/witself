@@ -50,6 +50,8 @@ var packageReferencesRows = []struct {
 }{
 	{"update_barrier_boot_reader_swap", [][4]string{{"update_barrier.go", "replace", "openRegularBy(ctx, openUpdateColdReader, ", "openRegularBy(ctx, openPrivateReader, "}},
 		[]string{"ref:update_barrier.go:(*Cell).readUpdateBarrierBoot:openPrivateReader"}},
+	{"update_process_pidfd_lookup", [][4]string{{"update_process_linux.go", "after", "p.PID = cmd.Process.Pid\n", "\t_, _ = unix.PidfdOpen(p.PID, 0)\n"}},
+		[]string{"ref:update_process_linux.go:launchUpdateProcess:golang.org/x/sys/unix.PidfdOpen"}},
 	{"same_file_wrapper", [][4]string{{"files.go", "after", referencesAtJournal, "\t_ = f.Close()\n\tif f, err = reopenJournal(path); err != nil {\n\t\treturn err\n\t}\n"},
 		{"files.go", "before", referencesAtProgress, "func reopenJournal(path string) (*os.File, error) {\n\treturn os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)\n}\n\n"}}, []string{"ref:files.go:reopenJournal:os.OpenFile"}},
 	{"package_alias", [][4]string{{"files.go", "before", referencesAtProgress, "var journalOpener = openPrivateFile\n\n"},
@@ -320,6 +322,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		"(*updateSession).projectEntry", "(*updateSession).projectBinding", "(*updateSession).projectUpdateName", "(*updateSession).projectionCheck",
 		"(*updateSession).projectServiceBinding", "projectionPair", "projectionRelease", "projectionEntryState", "projectionBindingState", "settleProjection",
 	}
+	const process = "internal/localcell/update_process_linux.go"
 	repo := os.DirFS(filepath.Join("..", ".."))
 	fset := token.NewFileSet()
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
@@ -381,7 +384,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
 						progressWriter := path == progress && owner == "(updateStore).appendUpdateProgress"
 						coldReader := path == cold && owner == "(updateColdSource).checkUpdateColdHolds"
-						referenced = !ownerReader && !progressWriter && !coldReader
+						processLauncher := path == process && owner == "updateProcessHolds"
+						referenced = !ownerReader && !progressWriter && !coldReader && !processLauncher
 					case "RevalidateAt":
 						referenced = path != host || owner != "WithUpdateHost"
 					case "updateSettled":

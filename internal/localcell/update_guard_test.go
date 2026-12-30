@@ -75,7 +75,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_barrier.go", "update_capacity.go", "update_cold.go", "update_cold_linux.go", "update_progress.go", "update_reap.go", "update_terminal.go":
+			"update_barrier.go", "update_capacity.go", "update_cold.go", "update_cold_linux.go", "update_progress.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go":
 			return true
 		default:
 			return false
@@ -407,7 +407,7 @@ func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_reap.go", "update_terminal.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{

@@ -475,6 +475,14 @@ func TestFileIdentitySourceContract(t *testing.T) {
 	if strings.Count(strings.ReplaceAll(string(sources[drillAdmissionFile]), "\r\n", "\n"), live) != 1 {
 		t.Error("drill admission must compare two live roots before closing the named handle")
 	}
+	t.Run("update_process_image", func(t *testing.T) {
+		const match = `identity == p.Identity && unix.Stat(exe, &image) == nil &&
+			uint64(image.Dev) == child.Dev && image.Ino == child.Ino`
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		if strings.Count(source, match) != 1 {
+			t.Fatal("update process observation must compare the creation identity and both executable identity fields")
+		}
+	})
 	_, inventory := fileIdentityInventory(sources, fileIdentityExpected)
 	problems := append(inventory, fileIdentityPinnedSites(sources, fileIdentitySites)...)
 	for _, problem := range problems {

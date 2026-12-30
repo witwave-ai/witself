@@ -1,0 +1,217 @@
+//go:build linux
+
+package localcell
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func updatePermitFixtureIntent() updatePermitIntent {
+	return updatePermitIntent{
+		Scope: updatePermitScope{Installation: "installation", Operation: "operation", Generation: 8, Candidate: "candidate"},
+		Role:  "server", Program: "payload/next/server", ProgramDigest: strings.Repeat("a", 64), Endpoint: "run/candidate",
+		Boot: "linux:993dec2a-a76a-43a5-a4a2-639b6af30237", Attempt: "attempt_aaaaaaaaaaaaaaaa",
+	}
+}
+
+func updatePermitTestJSON(t *testing.T, record any) []byte {
+	t.Helper()
+	data, err := json.Marshal(record)
+	updateHoldCheck(t, err)
+	return data
+}
+
+func updatePermitFixtureRecords(t *testing.T, intent updatePermitIntent) [3][]byte {
+	t.Helper()
+	first := updatePermitTestJSON(t, intent)
+	second := updatePermitTestJSON(t, updatePermitBinding{updateProgressDigest(first), 701, intent.Boot + ":64"})
+	return [3][]byte{first, second, updatePermitTestJSON(t, updatePermitPermission{updateProgressDigest(second)})}
+}
+
+func TestUpdatePermitClassification(t *testing.T) {
+	intent := updatePermitFixtureIntent()
+	records := updatePermitFixtureRecords(t, intent)
+	for _, row := range []struct {
+		name string
+		raw  [3][]byte
+		want updatePermitState
+	}{
+		{"none", [3][]byte{}, updatePermitNone},
+		{"intent", [3][]byte{records[0]}, updatePermitIntentOnly},
+		{"bound", [3][]byte{records[0], records[1]}, updatePermitBound},
+		{"permitted", records, updatePermitPermitted},
+		{"binding_without_intent", [3][]byte{nil, records[1]}, updatePermitInvalid},
+		{"permission_without_binding", [3][]byte{records[0], nil, records[2]}, updatePermitInvalid},
+		{"permission_only", [3][]byte{nil, nil, records[2]}, updatePermitInvalid},
+		{"empty_record", [3][]byte{{}}, updatePermitInvalid},
+		{"noncanonical_intent", [3][]byte{append([]byte(" "), records[0]...)}, updatePermitInvalid},
+		{"noncanonical_binding", [3][]byte{records[0], append([]byte(" "), records[1]...)}, updatePermitInvalid},
+		{"noncanonical_permission", [3][]byte{records[0], records[1], append([]byte(" "), records[2]...)}, updatePermitInvalid},
+		{"wrong_binding_digest", [3][]byte{records[0], updatePermitTestJSON(t, updatePermitBinding{"unrelated", 701, intent.Boot + ":64"})}, updatePermitInvalid},
+		{"wrong_permission_digest", [3][]byte{records[0], records[1], updatePermitTestJSON(t, updatePermitPermission{"unrelated"})}, updatePermitInvalid},
+		{"foreign_process_boot", [3][]byte{records[0], updatePermitTestJSON(t, updatePermitBinding{updateProgressDigest(records[0]), 701, "linux:79010110-1192-45ef-a0a7-1b48a7f60f35:64"})}, updatePermitInvalid},
+		{"zero_pid", [3][]byte{records[0], updatePermitTestJSON(t, updatePermitBinding{updateProgressDigest(records[0]), 0, intent.Boot + ":64"})}, updatePermitInvalid},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			seen := classifyUpdatePermit(intent.Scope, intent.Attempt, row.raw)
+			if seen.State != row.want || (row.want == updatePermitPermitted && seen.PermissionDigest != updateProgressDigest(records[2])) {
+				t.Fatalf("classification = %d, want %d with the exact permission digest when permitted", seen.State, row.want)
+			}
+		})
+	}
+	for _, row := range []struct {
+		name   string
+		change func(*updatePermitIntent)
+	}{
+		{"foreign_operation", func(i *updatePermitIntent) { i.Scope.Operation = "another" }},
+		{"foreign_installation", func(i *updatePermitIntent) { i.Scope.Installation = "another" }},
+		{"foreign_generation", func(i *updatePermitIntent) { i.Scope.Generation++ }},
+		{"foreign_candidate", func(i *updatePermitIntent) { i.Scope.Candidate = "another" }},
+		{"foreign_attempt", func(i *updatePermitIntent) { i.Attempt = "attempt_bbbbbbbbbbbbbbbb" }},
+		{"foreign_role", func(i *updatePermitIntent) { i.Role = "host" }},
+		{"absolute_program", func(i *updatePermitIntent) { i.Program = "/payload/next/server" }},
+		{"escaping_endpoint", func(i *updatePermitIntent) { i.Endpoint = "run/../.." }},
+		{"oversized_intent", func(i *updatePermitIntent) {
+			i.Program = strings.Repeat("\t", 1024)
+			i.Endpoint = i.Program
+		}},
+		{"bad_digest_length", func(i *updatePermitIntent) { i.ProgramDigest = "a" }},
+		{"bad_digest_encoding", func(i *updatePermitIntent) { i.ProgramDigest = strings.Repeat("A", 64) }},
+		{"bad_boot", func(i *updatePermitIntent) { i.Boot = "linux:unknown" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			foreign := intent
+			row.change(&foreign)
+			seen := classifyUpdatePermit(intent.Scope, intent.Attempt, [3][]byte{updatePermitTestJSON(t, foreign)})
+			if seen.State != updatePermitInvalid {
+				t.Fatalf("classification = %d, want invalid", seen.State)
+			}
+		})
+	}
+	t.Run("all_roles", func(t *testing.T) {
+		for _, role := range []string{"helper", "migrator", "postmaster", "server", "worker", "recovery"} {
+			i := intent
+			i.Role = role
+			if got := classifyUpdatePermit(i.Scope, i.Attempt, updatePermitFixtureRecords(t, i)); got.State != updatePermitPermitted {
+				t.Fatalf("admitted role %s rejected", role)
+			}
+		}
+	})
+}
+
+func updatePermitDiskFixture(t *testing.T, intent updatePermitIntent) (root, dir string) {
+	t.Helper()
+	root = filepath.Join(t.TempDir(), "cell")
+	dir = filepath.Join(root, "journal", "updates", intent.Scope.Operation, "permits", intent.Attempt)
+	updateHoldCheck(t, os.MkdirAll(dir, 0o700))
+	return root, dir
+}
+
+func TestUpdatePermitReader(t *testing.T) {
+	intent := updatePermitFixtureIntent()
+	records := updatePermitFixtureRecords(t, intent)
+	t.Run("publication_cuts", func(t *testing.T) {
+		root, dir := updatePermitDiskFixture(t, intent)
+		for n, want := range []updatePermitState{updatePermitNone, updatePermitIntentOnly, updatePermitBound, updatePermitPermitted} {
+			var pending string
+			if n < len(records) {
+				pending = filepath.Join(dir, ".pending-123")
+				updateHoldCheck(t, os.WriteFile(pending, records[n][:n], 0o600))
+			}
+			seen, err := readUpdatePermits(t.Context(), root, intent.Scope)
+			updateHoldCheck(t, err)
+			if len(seen) != 1 || seen[intent.Attempt].State != want {
+				t.Fatalf("cut %d gave %d, want %d", n, seen[intent.Attempt].State, want)
+			}
+			if pending != "" {
+				updateHoldCheck(t, os.WriteFile(pending, records[n], 0o600))
+				if got := readUpdatePermit(t.Context(), root, intent.Scope, intent.Attempt); got.State != want {
+					t.Fatalf("file sync before rename gave %d, want %d", got.State, want)
+				}
+				updateHoldCheck(t, os.Rename(pending, filepath.Join(dir, updatePermitFiles[n])))
+			}
+		}
+	})
+	t.Run("foreign_attempt_name", func(t *testing.T) {
+		root, dir := updatePermitDiskFixture(t, intent)
+		const foreign = "another"
+		updateHoldCheck(t, os.Mkdir(filepath.Join(filepath.Dir(dir), foreign), 0o700))
+		seen, err := readUpdatePermits(t.Context(), root, intent.Scope)
+		updateHoldCheck(t, err)
+		if row, ok := seen[foreign]; !ok || row.State != updatePermitInvalid {
+			t.Fatal("foreign attempt name did not produce an invalid observation")
+		}
+	})
+	t.Run("foreign_record_name", func(t *testing.T) {
+		root, dir := updatePermitDiskFixture(t, intent)
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, "unknown.json"), nil, 0o600))
+		if seen := readUpdatePermit(t.Context(), root, intent.Scope, intent.Attempt); seen.State != updatePermitInvalid {
+			t.Fatal("foreign record name did not produce an invalid observation")
+		}
+	})
+	t.Run("unsafe_temporary", func(t *testing.T) {
+		root, dir := updatePermitDiskFixture(t, intent)
+		updateHoldCheck(t, os.Symlink("missing", filepath.Join(dir, ".pending-123")))
+		if seen := readUpdatePermit(t.Context(), root, intent.Scope, intent.Attempt); seen.State != updatePermitInvalid {
+			t.Fatal("a symlink was treated as an unfinished store temporary")
+		}
+	})
+	t.Run("oversized_record", func(t *testing.T) {
+		root, dir := updatePermitDiskFixture(t, intent)
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, ".pending-123"), make([]byte, updatePermitRecordMax+1), 0o600))
+		if seen := readUpdatePermit(t.Context(), root, intent.Scope, intent.Attempt); seen.State != updatePermitInvalid {
+			t.Fatal("oversized temporary was treated as an unfinished record")
+		}
+	})
+	t.Run("too_many_attempts", func(t *testing.T) {
+		root, dir := updatePermitDiskFixture(t, intent)
+		for n := range updatePermitLimit {
+			updateHoldCheck(t, os.Mkdir(filepath.Join(filepath.Dir(dir), fmt.Sprintf("attempt_bbbbbbbbbbbbbb%c%c", 'a'+n/8, 'a'+n%8)), 0o700))
+		}
+		if _, err := readUpdatePermits(t.Context(), root, intent.Scope); err == nil {
+			t.Fatal("an oversized attempt inventory was admitted")
+		}
+	})
+}
+
+func TestUpdatePermitStore(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
+	intent := updatePermitFixtureIntent()
+	intent.Scope = updatePermitScope{s.scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data}
+	records := updatePermitFixtureRecords(t, intent)
+	t.Run("foreign_candidate", func(t *testing.T) {
+		foreign := intent
+		foreign.Scope.Candidate = "forged"
+		if err := s.beginUpdatePermit(t.Context(), foreign); err == nil {
+			t.Fatal("a different candidate was admitted")
+		}
+	})
+	ctx := t.Context()
+	updateHoldCheck(t, s.beginUpdatePermit(ctx, intent))
+	t.Run("reused_attempt", func(t *testing.T) {
+		if err := s.beginUpdatePermit(ctx, intent); err == nil {
+			t.Fatal("a durable attempt ID was reused")
+		}
+	})
+	permission := updatePermitPermission{updateProgressDigest(records[1])}
+	t.Run("permission_before_binding", func(t *testing.T) {
+		if _, err := s.writeUpdatePermit(ctx, intent, permission); err == nil {
+			t.Fatal("permission written without a durable binding")
+		}
+	})
+	_, err := s.writeUpdatePermit(ctx, intent, updatePermitBinding{updateProgressDigest(records[0]), 701, intent.Boot + ":64"})
+	updateHoldCheck(t, err)
+	digest, err := s.writeUpdatePermit(ctx, intent, permission)
+	updateHoldCheck(t, err)
+	direct := readUpdatePermit(ctx, s.cell.cfg.Root, updatePermitScope{Operation: intent.Scope.Operation}, intent.Attempt)
+	if direct.State != updatePermitPermitted || direct.PermissionDigest != digest {
+		t.Fatal("helper lookup did not recover the durable permission")
+	}
+}

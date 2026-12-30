@@ -1,0 +1,634 @@
+package localcell
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func init() { dispatchUpdateProcessHelper(context.Background()) }
+
+const (
+	updateProcessTestMark   = "LOCALCELL_UPDATE_TEST_MARKER"
+	updateProcessTestSecret = "LOCALCELL_UPDATE_TEST_VALUE=program-environment"
+	updateProcessTestArg    = "candidate-private-argument"
+	updateProcessTestRelay  = "LOCALCELL_UPDATE_TEST_REEXEC"
+	updateProcessTestSource = "launch-test.json"
+	updateProcessTestLimit  = 12 * time.Second
+)
+
+type updateProcessFixture struct {
+	store  updateStore
+	intent updatePermitIntent
+}
+
+func newUpdateProcessFixture(t *testing.T) updateProcessFixture {
+	t.Helper()
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
+	boot, err := serviceBootID()
+	updateHoldCheck(t, err)
+	f := updateProcessFixture{s, updatePermitIntent{
+		Scope: updatePermitScope{Installation: s.scope.InstallationID, Operation: p.OperationID,
+			Generation: p.Initial.Counter, Candidate: p.Data},
+		Role: "helper", Program: "candidate", Endpoint: "private-endpoint", Boot: boot, Attempt: "attempt_aaaaaaaaaaaaaaaa",
+	}}
+	updateHoldCheck(t, os.Mkdir(s.cell.path(f.intent.Endpoint), 0o700))
+	f.intent.ProgramDigest = copyUpdateProcessTestImage(t, f.program())
+	return f
+}
+
+func copyUpdateProcessTestImage(t *testing.T, path string) string {
+	t.Helper()
+	self, err := os.Executable()
+	updateHoldCheck(t, err)
+	program, err := os.Open(self)
+	updateHoldCheck(t, err)
+	defer func() { _ = program.Close() }()
+	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+	updateHoldCheck(t, err)
+	digest := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(dst, digest), program)
+	updateHoldCheck(t, errors.Join(copyErr, dst.Close()))
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
+func (f updateProcessFixture) program() string { return f.store.cell.path(f.intent.Program) }
+func (f updateProcessFixture) marker() string  { return f.store.cell.path("candidate-effect") }
+func (f updateProcessFixture) args() []string {
+	return []string{f.intent.Program, "-test.run=^TestUpdateProcessCandidate$", "--", updateProcessTestArg}
+}
+func (f updateProcessFixture) environment() []string {
+	return []string{updateProcessTestMark + "=" + f.marker(), updateProcessTestSecret}
+}
+func (f updateProcessFixture) read(t *testing.T, want updatePermitState) updatePermitObservation {
+	t.Helper()
+	got := readUpdatePermit(t.Context(), f.store.cell.cfg.Root, f.intent.Scope, f.intent.Attempt)
+	if got.State != want {
+		t.Fatalf("durable attempt state = %v, want %v", got.State, want)
+	}
+	return got
+}
+
+type updateProcessEffect struct {
+	PID                   int
+	Arguments, Env, Clean bool
+}
+
+// This is the image that receives the grant. The test waits until it records
+// its observation before killing it, so a fast exit cannot disguise a leak.
+func TestUpdateProcessCandidate(t *testing.T) {
+	marker := os.Getenv(updateProcessTestMark)
+	if marker == "" {
+		return
+	}
+	if next := os.Getenv(updateProcessTestRelay); next != "" {
+		updateHoldCheck(t, unix.Exec(next, os.Args, []string{updateProcessTestMark + "=" + marker, updateProcessTestSecret}))
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	updateHoldCheck(t, err)
+	clean := true
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // ReadDir closed its own descriptor.
+		}
+		updateHoldCheck(t, err)
+		if strings.HasPrefix(target, "pipe:") || strings.HasPrefix(target, filepath.Dir(marker)+"/") {
+			clean = false
+		}
+	}
+	observation := updateProcessEffect{
+		PID: os.Getpid(), Arguments: len(os.Args) == 4 && os.Args[3] == updateProcessTestArg,
+		Env: len(os.Environ()) == 2 && os.Getenv("LOCALCELL_UPDATE_TEST_VALUE") == "program-environment", Clean: clean,
+	}
+	data, err := json.Marshal(observation)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(marker+".tmp", data, 0o600))
+	updateHoldCheck(t, os.Rename(marker+".tmp", marker))
+	time.Sleep(updateProcessTestLimit)
+}
+
+func waitUpdateProcessEffect(t *testing.T, marker string) updateProcessEffect {
+	t.Helper()
+	deadline := time.Now().Add(updateProcessTestLimit)
+	for {
+		data, err := os.ReadFile(marker)
+		if !errors.Is(err, os.ErrNotExist) {
+			updateHoldCheck(t, err)
+			var effect updateProcessEffect
+			updateHoldCheck(t, json.Unmarshal(data, &effect))
+			return effect
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("candidate program did not execute")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func assertUpdateProcessNoEffect(t *testing.T, marker string) {
+	t.Helper()
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("candidate produced an effect without a valid grant")
+	}
+}
+
+func stopUpdateProcess(t *testing.T, p updateLaunchedProcess) {
+	t.Helper()
+	if p.Handle != nil {
+		t.Cleanup(func() {
+			err := unix.PidfdSendSignal(int(p.Handle.Fd()), unix.SIGKILL, nil, 0)
+			if err != nil && !errors.Is(err, unix.ESRCH) {
+				t.Error("could not stop fixture through its process handle")
+			}
+			updateHoldCheck(t, p.Handle.Close())
+		})
+	}
+}
+
+func TestUpdateProcessVerified(t *testing.T) {
+	f := newUpdateProcessFixture(t)
+	var opened updateLaunchedProcess
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(stage string, child updateLaunchedProcess) {
+		if stage != "opened" {
+			return
+		}
+		opened = child
+		proc := filepath.Join("/proc", strconv.Itoa(child.PID))
+		environment, err := os.ReadFile(filepath.Join(proc, "environ"))
+		updateHoldCheck(t, err)
+		if len(environment) != 0 {
+			t.Error("inert helper has a nonempty environment")
+		}
+		command, err := os.ReadFile(filepath.Join(proc, "cmdline"))
+		updateHoldCheck(t, err)
+		if bytes.Contains(command, []byte(updateProcessTestArg)) || bytes.Contains(command, []byte(f.marker())) || bytes.Contains(command, []byte(updateProcessTestSecret)) {
+			t.Error("inert helper command line contains grant data")
+		}
+	})
+	stopUpdateProcess(t, p)
+	updateHoldCheck(t, err)
+	if p.Handle == nil || p.Attempt != f.intent.Attempt || p.PID != opened.PID || p.Identity == "" || p.Identity != opened.Identity {
+		t.Fatal("verified result does not carry the original attempt and process handle")
+	}
+	identity, alive, err := processIdentity(p.PID)
+	if err != nil || !alive || identity != p.Identity {
+		t.Fatal("candidate replacement does not have the original creation identity")
+	}
+	if err := unix.PidfdSendSignal(int(p.Handle.Fd()), 0, nil, 0); err != nil {
+		t.Fatal("returned handle does not name a live process")
+	}
+	info, err := os.ReadFile(filepath.Join("/proc/self/fdinfo", strconv.FormatUint(uint64(p.Handle.Fd()), 10)))
+	if err != nil || !bytes.Contains(info, []byte("\nPid:\t"+strconv.Itoa(p.PID)+"\n")) {
+		t.Fatal("returned pidfd does not bind the observed process number")
+	}
+	view := f.read(t, updatePermitPermitted)
+	if view.Binding.PID != p.PID || view.Binding.Identity != p.Identity {
+		t.Fatal("durable binding does not name the observed candidate")
+	}
+	effect := waitUpdateProcessEffect(t, f.marker())
+	if effect.PID != p.PID || !effect.Arguments || !effect.Env {
+		t.Fatal("candidate did not receive the exact private grant")
+	}
+	if !effect.Clean {
+		t.Fatal("candidate inherited a private pipe or an update lock descriptor")
+	}
+	for _, name := range []string{"intent", "binding", "permission"} {
+		raw, err := os.ReadFile(f.store.cell.path("journal", "updates", f.intent.Scope.Operation, "permits", f.intent.Attempt, name+".json"))
+		updateHoldCheck(t, err)
+		if bytes.Contains(raw, []byte(updateProcessTestArg)) || bytes.Contains(raw, []byte(updateProcessTestSecret)) || bytes.Contains(raw, []byte(f.store.cell.cfg.Root)) {
+			t.Fatalf("%s record carries private launch inputs", name)
+		}
+	}
+}
+
+func TestUpdateProcessController(t *testing.T) {
+	if len(os.Args) != 5 || os.Args[2] != "--" {
+		return
+	}
+	c, err := New(Config{Root: os.Args[3]})
+	updateHoldCheck(t, err)
+	var intent updatePermitIntent
+	raw, err := os.ReadFile(c.path(updateProcessTestSource))
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, json.Unmarshal(raw, &intent))
+	s := openUpdateStoreFixture(t, c)
+	f := updateProcessFixture{s, intent}
+	p, err := launchUpdateProcess(t.Context(), s, intent, f.args(), f.environment(), func(stage string, child updateLaunchedProcess) {
+		if stage == os.Args[4] {
+			_, _ = fmt.Fprintln(os.Stdout, child.PID)
+			_, _ = io.Copy(io.Discard, os.Stdin)
+		}
+	})
+	stopUpdateProcess(t, p)
+	updateHoldCheck(t, err)
+	t.Fatal("controller passed the requested cut")
+}
+
+func TestUpdateProcessCuts(t *testing.T) {
+	// Reap the controller's actual child after killing the controller. The
+	// test runner is sequential here and only waits for the reported PID.
+	updateHoldCheck(t, unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0))
+	t.Cleanup(func() { updateHoldCheck(t, unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)) })
+	for _, row := range []struct {
+		stage string
+		state updatePermitState
+		runs  bool
+	}{
+		{"intent", updatePermitIntentOnly, false}, {"held", updatePermitIntentOnly, false},
+		{"started", updatePermitIntentOnly, false}, {"opened", updatePermitIntentOnly, false},
+		{"bound", updatePermitBound, false},
+		{"rechecked", updatePermitBound, false}, {"permitted", updatePermitPermitted, false},
+		{"released", updatePermitPermitted, true}, {"verified", updatePermitPermitted, true},
+	} {
+		t.Run(row.stage, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			f.read(t, updatePermitNone)
+			raw, err := json.Marshal(f.intent)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(f.store.cell.path(updateProcessTestSource), raw, 0o600))
+			updateHoldCheck(t, f.store.hold.Close())
+			ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUpdateProcessController$", "--", f.store.cell.cfg.Root, row.stage)
+			cmd.Env = []string{"WITSELF_HOME=" + t.TempDir(), "DSH_HOME=" + t.TempDir()}
+			input, err := cmd.StdinPipe()
+			updateHoldCheck(t, err)
+			defer func() { _ = input.Close() }()
+			output, err := cmd.StdoutPipe()
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, cmd.Start())
+			t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+			line, err := bufio.NewReader(output).ReadString('\n')
+			if err != nil {
+				t.Fatal("controller did not reach the requested cut")
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(line))
+			updateHoldCheck(t, err)
+			if (pid > 0) != (row.stage != "intent" && row.stage != "held") {
+				t.Fatal("cut disagreed with the expected start boundary")
+			}
+			if pid > 0 {
+				fd, err := unix.PidfdOpen(pid, 0)
+				updateHoldCheck(t, err)
+				t.Cleanup(func() {
+					_ = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
+					_ = unix.Close(fd)
+					reapUpdateProcess(t, pid, "")
+				})
+			}
+			updateHoldCheck(t, cmd.Process.Kill())
+			var exited *exec.ExitError
+			if !errors.As(cmd.Wait(), &exited) {
+				t.Fatal("controller did not die at the cut")
+			}
+			view := f.read(t, row.state)
+			if (row.state == updatePermitBound || row.state == updatePermitPermitted) && view.Binding.PID != pid {
+				t.Fatal("cut did not preserve the identity-bound child")
+			}
+			if row.runs {
+				if effect := waitUpdateProcessEffect(t, f.marker()); effect.PID != pid {
+					t.Fatal("cut allowed a different child to run")
+				}
+			} else {
+				if pid > 0 {
+					reapUpdateProcess(t, pid, f.marker())
+				}
+				assertUpdateProcessNoEffect(t, f.marker())
+			}
+		})
+	}
+}
+
+func reapUpdateProcess(t *testing.T, pid int, marker string) {
+	t.Helper()
+	deadline := time.Now().Add(updateProcessTestLimit)
+	for {
+		if marker != "" {
+			assertUpdateProcessNoEffect(t, marker)
+		}
+		got, err := unix.Wait4(pid, nil, unix.WNOHANG, nil)
+		if got == pid || errors.Is(err, unix.ECHILD) {
+			return
+		}
+		updateHoldCheck(t, err)
+		if time.Now().After(deadline) {
+			t.Fatal("orphan did not exit at the cut")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestUpdateProcessSwappedProgram(t *testing.T) {
+	for _, stage := range []string{"opened", "permitted"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			original, err := os.Stat(f.program())
+			updateHoldCheck(t, err)
+			swapped := false
+			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(at string, _ updateLaunchedProcess) {
+				if at == stage {
+					updateHoldCheck(t, os.Rename(f.program(), f.program()+".kept"))
+					updateHoldCheck(t, os.WriteFile(f.program(), []byte("replacement"), 0o700))
+					swapped = true
+				}
+			})
+			stopUpdateProcess(t, p)
+			if err != nil || !swapped {
+				t.Fatal("kept image was not used across the path replacement")
+			}
+			if effect := waitUpdateProcessEffect(t, f.marker()); effect.PID != p.PID {
+				t.Fatal("the kept image did not run as the bound process")
+			}
+			running, err := os.Stat(filepath.Join("/proc", strconv.Itoa(p.PID), "exe"))
+			if err != nil || !os.SameFile(original, running) {
+				t.Fatal("running program was substituted after the helper opened it")
+			}
+			f.read(t, updatePermitPermitted)
+		})
+	}
+}
+
+func TestUpdateProcessChangedProgramBytes(t *testing.T) {
+	f := newUpdateProcessFixture(t)
+	changed := false
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(stage string, _ updateLaunchedProcess) {
+		if stage == "permitted" {
+			// Appending bytes changes the digest but leaves this ELF executable.
+			file, err := os.OpenFile(f.program(), os.O_WRONLY|os.O_APPEND, 0)
+			updateHoldCheck(t, err)
+			_, err = io.WriteString(file, "changed after admission")
+			updateHoldCheck(t, errors.Join(err, file.Close()))
+			changed = true
+		}
+	})
+	stopUpdateProcess(t, p)
+	if !changed || !errors.Is(err, errUpdateProcessUnverified) {
+		t.Fatal("changed opened bytes did not leave a permitted, unverified attempt")
+	}
+	f.read(t, updatePermitPermitted)
+	assertUpdateProcessNoEffect(t, f.marker())
+}
+
+func TestUpdateProcessLostHolds(t *testing.T) {
+	for _, row := range []struct {
+		stage string
+		state updatePermitState
+		path  string
+	}{
+		{"intent", updatePermitIntentOnly, updateHoldOwnerFile},
+		{"bound", updatePermitBound, updateHoldRunFile},
+	} {
+		t.Run(row.stage, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			var childPID int
+			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(stage string, child updateLaunchedProcess) {
+				if stage == "opened" {
+					childPID = child.PID
+				}
+				if stage == row.stage {
+					path := f.store.cell.path(row.path)
+					updateHoldCheck(t, os.Rename(path, path+".moved"))
+				}
+			})
+			stopUpdateProcess(t, p)
+			if err == nil || errors.Is(err, errUpdateProcessUnverified) {
+				t.Fatal("lost hold crossed the permission boundary")
+			}
+			f.read(t, row.state)
+			if row.stage == "intent" && childPID != 0 {
+				t.Fatal("inert child started after the first hold check failed")
+			}
+			if row.stage == "bound" {
+				if childPID <= 0 {
+					t.Fatal("second hold-loss test never started a child")
+				}
+				deadline := time.Now().Add(updateProcessTestLimit)
+				for {
+					_, alive, err := processIdentity(childPID)
+					updateHoldCheck(t, err)
+					if !alive {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("inert child kept running after permission was refused")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			assertUpdateProcessNoEffect(t, f.marker())
+		})
+	}
+}
+
+func startRawUpdateProcess(t *testing.T, f updateProcessFixture) (int, io.WriteCloser, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], updateProcessHelperArgument, f.store.cell.cfg.Root, f.intent.Scope.Operation, f.intent.Attempt)
+	cmd.Env = []string{}
+	input, err := cmd.StdinPipe()
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { _ = input.Close() })
+	ready, writer, err := os.Pipe()
+	updateHoldCheck(t, err)
+	defer func() { _ = ready.Close() }()
+	defer func() { _ = writer.Close() }()
+	cmd.ExtraFiles = []*os.File{writer}
+	updateHoldCheck(t, cmd.Start())
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
+	updateHoldCheck(t, writer.Close())
+	updateHoldCheck(t, ready.SetReadDeadline(time.Now().Add(updateProcessTestLimit)))
+	data, err := io.ReadAll(io.LimitReader(ready, updateProcessMaxBytes))
+	if err != nil || len(data) == 0 {
+		t.Fatal("inert helper did not open its program")
+	}
+	return cmd.Process.Pid, input, done
+}
+
+func TestUpdateProcessRefusesGrant(t *testing.T) {
+	for _, kind := range []string{"foreign_process", "wrong_process_number", "wrong_creation_identity", "wrong_digest", "absent_permission", "short", "extra", "overlong"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), f.intent))
+			pid, input, done := startRawUpdateProcess(t, f)
+			if kind == "foreign_process" {
+				pid = os.Getpid()
+			}
+			identity, alive, err := processIdentity(pid)
+			if err != nil || !alive {
+				t.Fatal("grant fixture process was not alive")
+			}
+			if kind == "wrong_process_number" {
+				pid = os.Getpid()
+			}
+			if kind == "wrong_creation_identity" {
+				ticks, alive, err := linuxProcessStartTicks(pid)
+				if err != nil || !alive {
+					t.Fatal("grant fixture process creation ticks were unavailable")
+				}
+				identity = f.intent.Boot + ":" + strconv.FormatUint(ticks+1, 10)
+			}
+			raw, err := json.Marshal(f.intent)
+			updateHoldCheck(t, err)
+			binding, err := f.store.writeUpdatePermit(t.Context(), f.intent, updatePermitBinding{Intent: updateProgressDigest(raw), PID: pid, Identity: identity})
+			updateHoldCheck(t, err)
+			permissionRecord := updatePermitPermission{Binding: binding}
+			raw, err = json.Marshal(permissionRecord)
+			updateHoldCheck(t, err)
+			permission := updateProgressDigest(raw)
+			state := updatePermitBound
+			if kind != "absent_permission" {
+				_, err := f.store.writeUpdatePermit(t.Context(), f.intent, permissionRecord)
+				updateHoldCheck(t, err)
+				state = updatePermitPermitted
+			}
+			grant := updateProcessGrant{Permission: permission, Args: f.args(), Env: f.environment()}
+			switch kind {
+			case "wrong_digest":
+				grant.Permission = updateProgressDigest([]byte("different permission"))
+			case "absent_permission":
+				grant.Permission = ""
+			}
+			if kind == "overlong" {
+				grant.Env = append(grant.Env, "EXTRA=")
+			}
+			raw, err = json.Marshal(grant)
+			updateHoldCheck(t, err)
+			switch kind {
+			case "short":
+				raw = raw[:len(raw)-1]
+			case "extra":
+				raw = append(raw, ' ')
+			case "overlong":
+				// The packet is otherwise canonical and fits the kernel's exec
+				// limits. Only the wire length check can refuse it.
+				grant.Env[2] += strings.Repeat("a", updateProcessMaxBytes+1-len(raw))
+				raw, err = json.Marshal(grant)
+				updateHoldCheck(t, err)
+			}
+			if _, err := input.Write(raw); err != nil && (kind != "overlong" || !errors.Is(err, unix.EPIPE)) {
+				t.Fatal("could not send the test grant")
+			}
+			updateHoldCheck(t, input.Close())
+			waitUpdateProcessGrantRefusal(t, done, f.marker())
+			f.read(t, state)
+			assertUpdateProcessNoEffect(t, f.marker())
+		})
+	}
+}
+
+func TestUpdateProcessUnverified(t *testing.T) {
+	f := newUpdateProcessFixture(t)
+	killed := false
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), func(stage string, child updateLaunchedProcess) {
+		if stage == "released" {
+			fd := int(child.Handle.Fd())
+			updateHoldCheck(t, unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0))
+			if n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 1000); err != nil || n != 1 {
+				t.Fatal("fixture process did not exit before the replacement check")
+			}
+			killed = true
+		}
+	})
+	stopUpdateProcess(t, p)
+	if !killed || !errors.Is(err, errUpdateProcessUnverified) || p.PID <= 0 || p.Handle == nil || p.Identity == "" || p.Attempt != f.intent.Attempt {
+		t.Fatal("unobserved execution lost its permitted attempt or returned success")
+	}
+	f.read(t, updatePermitPermitted)
+}
+
+func TestUpdateProcessAttemptBudget(t *testing.T) {
+	f := newUpdateProcessFixture(t)
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil)
+	stopUpdateProcess(t, p)
+	updateHoldCheck(t, err)
+	waitUpdateProcessEffect(t, f.marker())
+	original := f.read(t, updatePermitPermitted)
+	t.Run("reuse", func(t *testing.T) {
+		other, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil)
+		stopUpdateProcess(t, other)
+		if err == nil || other.PID != 0 || f.read(t, updatePermitPermitted) != original {
+			t.Fatal("reused attempt launched a child or replaced the first binding")
+		}
+	})
+	t.Run("capacity", func(t *testing.T) {
+		dir := f.store.cell.path("journal", "updates", f.intent.Scope.Operation, "permits")
+		for i := 1; i < updatePermitLimit; i++ {
+			// An interrupted mkdir still consumes a slot, even when it has no intent.
+			suffix := string([]byte{'a' + byte(i/26), 'a' + byte(i%26)})
+			updateHoldCheck(t, os.Mkdir(filepath.Join(dir, "attempt_aaaaaaaaaaaaaa"+suffix), 0o700))
+		}
+		next := f.intent
+		next.Attempt = "attempt_zzzzzzzzzzzzzzzz"
+		other, err := launchUpdateProcess(t.Context(), f.store, next, f.args(), f.environment(), nil)
+		stopUpdateProcess(t, other)
+		if err == nil || other.PID != 0 {
+			t.Fatal("attempt budget was exceeded by a real launch")
+		}
+		f.intent = next
+		f.read(t, updatePermitNone)
+	})
+}
+
+func waitUpdateProcessGrantRefusal(t *testing.T, done <-chan error, marker string) {
+	t.Helper()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			var exited *exec.ExitError
+			if !errors.As(err, &exited) || exited.ExitCode() != 125 {
+				t.Fatal("helper did not refuse the invalid grant")
+			}
+			return
+		case <-ticker.C:
+			assertUpdateProcessNoEffect(t, marker)
+		}
+	}
+}
+
+func TestUpdateProcessWrongObservedImage(t *testing.T) {
+	f := newUpdateProcessFixture(t)
+	f.store.cell.cfg.Timeout = 3 * time.Second
+	other := f.store.cell.path("same-bytes-other-image")
+	copyUpdateProcessTestImage(t, other)
+	environment := append(f.environment(), updateProcessTestRelay+"="+other)
+	replaced := false
+	p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), environment, func(stage string, child updateLaunchedProcess) {
+		if stage == "released" {
+			if effect := waitUpdateProcessEffect(t, f.marker()); effect.PID != child.PID {
+				t.Fatal("fixture did not replace the original candidate process")
+			}
+			replaced = true
+		}
+	})
+	stopUpdateProcess(t, p)
+	if !replaced || !errors.Is(err, errUpdateProcessUnverified) {
+		t.Fatal("replacement observer accepted a different executable inode")
+	}
+	f.read(t, updatePermitPermitted)
+}

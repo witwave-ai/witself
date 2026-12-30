@@ -1,0 +1,235 @@
+package localcell
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	updateProcessHelperArgument            = "--localcell-update-exec"
+	updateProcessMaxBytes                  = 64 << 10
+	errUpdateProcess            fixedCause = "update_process_launch"
+	errUpdateProcessUnverified  fixedCause = "update_process_permitted_not_verified"
+)
+
+type updateLaunchedProcess struct {
+	Handle            *os.File
+	PID               int
+	Identity, Attempt string
+}
+
+type updateProcessReady struct {
+	PID      int
+	Identity string
+	Dev, Ino uint64
+}
+
+type updateProcessGrant struct {
+	Permission string
+	Args, Env  []string
+}
+
+func readUpdateProcessMessage(r io.Reader, message any, limit int64) bool {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	return err == nil && int64(len(raw)) <= limit && decodeUpdatePermit(raw, message)
+}
+
+func updateProcessHolds(ctx context.Context, s updateStore) bool {
+	return s.checkUpdateStore(ctx) && s.hold.RevalidatePair(ctx, s.cell.cfg.Root) == nil
+}
+
+// Once started, the returned pidfd belongs to the caller, including on error.
+func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermitIntent, args, environment []string, cut func(string, updateLaunchedProcess)) (updateLaunchedProcess, error) {
+	p := updateLaunchedProcess{Attempt: intent.Attempt}
+	step := func(name string) {
+		if cut != nil {
+			cut(name, p)
+		}
+	}
+	grant := updateProcessGrant{Permission: intent.ProgramDigest, Args: args, Env: environment}
+	var size int
+	for _, values := range [][]string{args, environment} {
+		for _, value := range values {
+			if len(value) >= updateProcessMaxBytes-size || !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+				return p, errUpdateProcess
+			}
+			size += len(value) + 1
+		}
+	}
+	packet, err := json.Marshal(grant)
+	if err != nil || len(packet) > updateProcessMaxBytes || len(args) == 0 {
+		return p, errUpdateProcess
+	}
+	if err := s.beginUpdatePermit(ctx, intent); err != nil {
+		return p, err
+	}
+	step("intent")
+	if !updateProcessHolds(ctx, s) {
+		return p, errUpdateStoreScope
+	}
+	step("held")
+	launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+	defer cancel()
+	deadline, _ := launchCtx.Deadline()
+	input, permit, err := os.Pipe()
+	if err != nil {
+		return p, errUpdateProcess
+	}
+	defer func() { _ = input.Close(); _ = permit.Close() }()
+	ready, output, err := os.Pipe()
+	if err != nil {
+		return p, errUpdateProcess
+	}
+	defer func() { _ = ready.Close(); _ = output.Close() }()
+	if ready.SetReadDeadline(deadline) != nil || permit.SetWriteDeadline(deadline) != nil {
+		return p, errUpdateProcess
+	}
+	pidfd := -1
+	cmd := exec.Command("/proc/self/exe", updateProcessHelperArgument, s.cell.cfg.Root, intent.Scope.Operation, intent.Attempt)
+	cmd.Env, cmd.Stdin, cmd.ExtraFiles = []string{}, input, []*os.File{output}
+	cmd.Dir = s.cell.cfg.Root
+	cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd}
+	if cmd.Start() != nil {
+		return p, errUpdateProcess
+	}
+	p.PID = cmd.Process.Pid
+	go func() { _ = cmd.Wait() }()
+	_ = input.Close()
+	_ = output.Close()
+	if pidfd < 0 {
+		return p, errUpdateProcess
+	}
+	p.Handle = os.NewFile(uintptr(pidfd), "update process")
+	step("started")
+	var child updateProcessReady
+	if !readUpdateProcessMessage(ready, &child, 512) || child.PID != p.PID {
+		return p, errUpdateProcess
+	}
+	p.Identity = child.Identity
+	step("opened")
+	intentBytes, _ := json.Marshal(intent)
+	binding, err := s.writeUpdatePermit(ctx, intent, updatePermitBinding{Intent: updateProgressDigest(intentBytes), PID: p.PID, Identity: p.Identity})
+	if err != nil {
+		return p, err
+	}
+	step("bound")
+	if !updateProcessHolds(ctx, s) {
+		return p, errUpdateStoreScope
+	}
+	step("rechecked")
+	grant.Permission, err = s.writeUpdatePermit(ctx, intent, updatePermitPermission{Binding: binding})
+	if err != nil {
+		return p, errUpdateProcessUnverified
+	}
+	step("permitted")
+	packet, _ = json.Marshal(grant)
+	if n, err := permit.Write(packet); err != nil || n != len(packet) || permit.Close() != nil {
+		return p, errUpdateProcessUnverified
+	}
+	step("released")
+	if !observeUpdateProcess(launchCtx, p, child) {
+		return p, errUpdateProcessUnverified
+	}
+	step("verified")
+	return p, nil
+}
+
+func observeUpdateProcess(ctx context.Context, p updateLaunchedProcess, child updateProcessReady) bool {
+	exe := "/proc/" + strconv.Itoa(p.PID) + "/exe"
+	fds := []unix.PollFd{{Fd: int32(p.Handle.Fd()), Events: unix.POLLIN}}
+	for ctx.Err() == nil {
+		identity, alive, err := processIdentity(p.PID)
+		var image unix.Stat_t
+		matches := err == nil && alive && identity == p.Identity && unix.Stat(exe, &image) == nil &&
+			uint64(image.Dev) == child.Dev && image.Ino == child.Ino
+		n, err := unix.Poll(fds, 5)
+		if err == unix.EINTR {
+			continue // A signal to this program says nothing about the child.
+		}
+		if matches || err != nil || n != 0 {
+			return matches && err == nil && n == 0
+		}
+	}
+	return false
+}
+
+func dispatchUpdateProcessHelper(ctx context.Context) {
+	if len(os.Args) >= 2 && os.Args[1] == updateProcessHelperArgument {
+		if len(os.Args) == 5 {
+			runUpdateProcessHelper(ctx, os.Args[2], os.Args[3], os.Args[4])
+		}
+		os.Exit(125)
+	}
+}
+
+func runUpdateProcessHelper(ctx context.Context, root, operation, attempt string) {
+	seen := readUpdatePermit(ctx, root, updatePermitScope{Operation: operation}, attempt)
+	if seen.State != updatePermitIntentOnly {
+		return
+	}
+	tree, err := unix.Openat2(unix.AT_FDCWD, root, &unix.OpenHow{
+		Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return
+	}
+	fd, err := unix.Openat2(tree, seen.Intent.Program, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	_ = unix.Close(tree)
+	if err != nil {
+		return
+	}
+	image := os.NewFile(uintptr(fd), "update executable")
+	defer func() { _ = image.Close() }()
+	var file, self unix.Stat_t
+	if unix.Fstat(int(image.Fd()), &file) != nil || file.Mode&unix.S_IFMT != unix.S_IFREG ||
+		unix.Stat("/proc/self/exe", &self) != nil || (file.Dev == self.Dev && file.Ino == self.Ino) {
+		return
+	}
+	pid := os.Getpid()
+	identity, alive, err := processIdentity(pid)
+	if err != nil || !alive {
+		return
+	}
+	ready := os.NewFile(3, "update identity")
+	raw, _ := json.Marshal(updateProcessReady{pid, identity, uint64(file.Dev), file.Ino})
+	_, err = ready.Write(raw)
+	if ready.Close() != nil || err != nil {
+		return
+	}
+	var grant updateProcessGrant
+	if !readUpdateProcessMessage(os.Stdin, &grant, updateProcessMaxBytes) || os.Stdin.Close() != nil {
+		return
+	}
+	permit := readUpdatePermit(ctx, root, seen.Intent.Scope, attempt)
+	if permit.State != updatePermitPermitted || permit.Intent != seen.Intent ||
+		permit.PermissionDigest != grant.Permission || permit.Binding.PID != pid || permit.Binding.Identity != identity {
+		return
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, image); err == nil && hex.EncodeToString(hash.Sum(nil)) == seen.Intent.ProgramDigest {
+		execUpdateProcess(image, grant)
+	}
+}
+
+func execUpdateProcess(image *os.File, grant updateProcessGrant) {
+	if len(grant.Args) != 0 {
+		// Procfs resolves this name through the live close-on-exec descriptor.
+		_ = syscall.Exec("/proc/self/fd/"+strconv.FormatUint(uint64(image.Fd()), 10), grant.Args, grant.Env)
+		runtime.KeepAlive(image)
+	}
+}
