@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 
 	"github.com/witwave-ai/witself/internal/localcell"
@@ -59,7 +60,7 @@ func installationStatus(ctx context.Context, root string, observeHost bool) (Sta
 		// the previous children, and this snapshot can change after the read.
 		ready = ready && before == after && after != (localcell.ServiceHostObservation{})
 	}
-	result := StatusResult{InstallationID: id, State: statusFault(cell, statusState(s)), Ready: ready}
+	result := StatusResult{InstallationID: id, State: statusFault(cell, statusMark(root, statusState(s))), Ready: ready}
 	if s.Manifest != nil {
 		result.AccountID = s.Manifest.AccountID
 		result.Endpoint = "http://127.0.0.1:" + strconv.Itoa(s.Manifest.Ports.ServerAPI)
@@ -106,4 +107,17 @@ func statusState(s localcell.Status) string {
 		return "stopped"
 	}
 	return "partial"
+}
+
+// statusMark says unfinished for a stopped cell without pg/PG_VERSION. A removal
+// deletes that file before any other data, so from then on start and register
+// refuse as well. Only a proven absence counts.
+func statusMark(root, state string) string {
+	if state != "stopped" {
+		return state
+	}
+	if _, err := os.Lstat(filepath.Join(root, "pg", "PG_VERSION")); errors.Is(err, os.ErrNotExist) {
+		return "unfinished"
+	}
+	return state
 }

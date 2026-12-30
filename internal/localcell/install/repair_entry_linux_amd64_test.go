@@ -534,6 +534,13 @@ func TestRepairEntry(t *testing.T) {
 		repairEntryRun(t.Context(), t, root, RepairResult{Reason: RepairNone, Entry: cause(RepairCauseIncomplete)})
 		repairEntryAbsent(t, root, repairEntryName)
 	})
+	t.Run("E22/mark", func(t *testing.T) {
+		root, _ := repairEntryCell(t)
+		removeWrite(t, root, "pg/base/1/1", []byte("data"))
+		repairEntryGone(t, root, repairEntryName, "service", "pg/PG_VERSION")
+		repairEntryRun(t.Context(), t, root, RepairResult{Reason: RepairNone, Entry: cause(RepairCauseIncomplete)})
+		repairEntryAbsent(t, root, repairEntryName)
+	})
 	t.Run("E22/installation", func(t *testing.T) {
 		root, _ := repairEntryCell(t)
 		repairEntryGone(t, root, "service", "pg")
@@ -579,7 +586,7 @@ func TestRepairEntry(t *testing.T) {
 		if republish, got := repairEntryLooks(file); republish || got != RepairCauseUnreadable {
 			t.Fatalf("a failed look gives %v and %q", republish, got)
 		}
-		for name, absent := range map[string]RepairEntryCause{"manifest.json": RepairCauseNone, "pg": RepairCauseIncomplete} {
+		for name, absent := range map[string]RepairEntryCause{"manifest.json": RepairCauseNone, "pg/PG_VERSION": RepairCauseIncomplete} {
 			if there, got := repairEntryLook(file, name, absent); there || got != RepairCauseUnreadable {
 				t.Fatalf("a failed look at %s gives %v and %q", name, there, got)
 			}
@@ -688,6 +695,7 @@ func TestRepairEntry(t *testing.T) {
 	}{
 		{"fence", repairEntryFenced, cancelledEntry},
 		{"no_pg", func(t *testing.T, root string) { repairEntryGone(t, root, "pg") }, cancelledEntry},
+		{"no_mark", func(t *testing.T, root string) { repairEntryGone(t, root, "pg/PG_VERSION") }, cancelledEntry},
 		{"no_manifest", func(t *testing.T, root string) { repairEntryGone(t, root, "manifest.json") }, RepairEntry{}},
 	} {
 		t.Run("E35/"+row.name, func(t *testing.T) {
@@ -963,6 +971,66 @@ func TestRepairBeforeFirstPreparation(t *testing.T) {
 				}
 			} else if err != ServiceExecFailed || execs != executions+1 {
 				t.Fatal("foreground execution did not proceed after repair")
+			}
+		})
+	}
+}
+
+func TestRepairMarkedRemoval(t *testing.T) {
+	for _, name := range []string{"start", "register"} {
+		t.Run(name, func(t *testing.T) {
+			root, entry := repairEntryCell(t)
+			removeWrite(t, root, "pg/base/1/1", []byte("data"))
+			repairEntryGone(t, root, repairEntryName, "service", "pg/PG_VERSION")
+
+			c := serviceDefaults()
+			c.exec = func(string, []string, []string) error {
+				t.Fatal("the marked cell reached execution")
+				return nil
+			}
+			prepare := c.prepare
+			c.prepare = func(ctx context.Context, root, id string) error {
+				t.Error("the marked cell reached preparation")
+				return prepare(ctx, root, id)
+			}
+			c.manager = func() localcell.ServiceAdapter {
+				return testServiceManager{
+					inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+						t.Fatal("the marked cell reached manager inspection")
+						return localcell.ServiceObservation{}, nil
+					},
+					plan: func(localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+						t.Fatal("the marked cell reached manager planning")
+						return localcell.ServicePlan{}, nil
+					},
+					apply: func(localcell.ServicePlan) error {
+						t.Fatal("the marked cell reached manager application")
+						return nil
+					},
+				}
+			}
+			refuses := func(phase string) {
+				before := serviceTree(t, root)
+				got, err := c.run(t.Context(), root, name == "register")
+				if err != ServiceUnfinished {
+					t.Fatalf("%s returned %v, want %v", phase, err, ServiceUnfinished)
+				}
+				if got.MayHaveChanged {
+					t.Fatalf("%s reported a possible change", phase)
+				}
+				if !maps.Equal(before, serviceTree(t, root)) {
+					t.Fatalf("%s changed the installation", phase)
+				}
+			}
+
+			refuses("with the entry missing")
+			repairEntryRun(t.Context(), t, root, RepairResult{Reason: RepairNone, Entry: RepairEntry{Cause: RepairCauseIncomplete}})
+			repairEntryAbsent(t, root, repairEntryName)
+			removeMust(t, os.Symlink(entry, filepath.Join(root, repairEntryName)))
+			refuses("with the entry restored")
+			if name == "start" {
+				removeLogin(t, root)
+				removeGone(t, RemoveRequest{Root: root, InstallationID: removeID}, "account")
 			}
 		})
 	}

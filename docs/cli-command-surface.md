@@ -6962,9 +6962,10 @@ running. The first matching state wins.
 
 - `busy` means the cell is locked.
 - `unfinished` means a missing or incomplete manifest, retained removal,
-  interrupted install or update, or a stopped cell whose database directory is
-  gone. A removal that was cut off while it deleted the database can still show
-  `stopped`.
+  interrupted install or update, or a stopped cell whose database directory or
+  whose file `pg/PG_VERSION` is gone. A removal deletes that file right after the
+  service record and before any other data. A removal that was cut off before
+  that can still show `stopped`.
 - `faulted` means that the service recorded a fault: it stopped the cell for good
   and does not start it again by itself. The service record has the mark, or the
   service host recorded five failures that no repair has cleared. The receipt then has a
@@ -6988,6 +6989,14 @@ the owned service and deletes the installation, **including its checkpoints**.
 It can finish removing a partially deleted cell or remove an installation
 that was cut off. It refuses a different installation, foreign content,
 another operation that did not finish, or a service it cannot establish as its own.
+If another installation lies inside this one, removal answers
+`foreign_content` before it changes anything. Remove the inner installation
+first. If that removal answers `foreign_content` too, because the outer cell
+keeps files of its own in the same folder, stop both cells. If the inner cell
+was registered, run `systemctl --user disable witself-cell-INSTALLATION_ID.service`
+with the inner installation's ID and delete its unit file. Then delete the
+inner folder by hand, which deletes the inner cell's database and checkpoints
+for good, and run the outer removal again.
 
 The Witself directory (`WITSELF_HOME`, normally `~/.witself`) must be outside
 the installation. If it is `--root` or lies below it, even through a symlink,
@@ -7155,18 +7164,20 @@ The command executes the installation's entry, the link `witself-service-host`
 in the installation folder. If the entry or `binding.json` is lost, end a
 host that still runs, run `witself local repair`, and start again. If a
 removal of this cell was cut off, do not start the cell. Run
-`witself local remove` again. Once such a removal has begun to delete data,
-the cell has neither the entry nor a service
-record. `start` and `register` then answer `service_conflict` before they write
+`witself local remove` again. A removal deletes the entry first, then the
+service record, then the file `pg/PG_VERSION`, and only then other data. Once
+that file is gone, `witself local status` says `unfinished` for the stopped
+cell, its `start` and `register` answer `unfinished` before they write
+anything, and the repair does not write the entry. A cell whose removal was
+cut off before that has lost no data. Without the entry and the service
+record its `start` and `register` answer `service_conflict` before they write
 anything, and the repair that writes the entry again says not to start the
-cell if a removal was cut off. Once a repair has written the entry, a start
-can no longer see that a removal was cut off. If the entry still names an
-earlier generation that is installed, `binding.json` is right and nothing else
-refuses the start first, the command runs that earlier program, which ends with
-its own words,
-`witself-service-host: start refused: handoff_transition_invalid`, and exit code
-6. The command has already been replaced. Run the same repair before trying
-again.
+cell if a removal was cut off. If the entry still names an earlier generation
+that is installed, `binding.json` is right and nothing else refuses the start
+first, the command runs that earlier program, which ends with its own words,
+`witself-service-host: start refused: handoff_transition_invalid`, and exit
+code 6. The command has already been replaced. Run the same repair before
+trying again.
 
 If an earlier build installed the cell and nobody ever started it, its own
 host refuses with `witself-service-host: start refused: service_mismatch` and
@@ -7514,11 +7525,14 @@ says that the cell is under maintenance or that a record could not be read. If
 restored either until that name is removed, and the message then names only
 `binding.json`.
 
-A removal deletes the entry first. If a removal of this cell was cut off, a
-repair can restore the entry over a database that is already partly deleted. Do
-not start such a cell; run `witself local remove` again. The message says this
-only when the same command wrote the entry and the cell has no service record. A
-later repair finds the entry right and does not say it.
+A removal deletes the entry first, then the service record, and then the file
+`pg/PG_VERSION`, before any other data. Without that file this command does not
+write the entry. If a removal of this cell was cut off before that, the cell
+has lost no data yet, and a repair can restore the entry. Do not start such a
+cell; run `witself local remove` again. The message says this only when the
+same command wrote the entry and the cell has no service record. A later
+repair finds the entry right and does not say it. Run the removal again in
+that case too.
 
 **An outdated installation with a live program.** If an earlier build made the
 installation, or the trust record of its activated generation is lost, and a

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,7 +35,8 @@ func removalDeleteStops(t *testing.T, held bool) {
 		t.Run(fmt.Sprint(cut), func(t *testing.T) {
 			root := installedRoot(t)
 			requireInstallationPublishFixture(t, os.Mkdir(filepath.Join(root, "service"), 0700))
-			for _, name := range []string{"service/descriptor.json", "manifest.json", ".pending-2", ".owner.lock"} {
+			requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(root, "pg", "base"), 0700))
+			for _, name := range []string{"service/descriptor.json", "pg/PG_VERSION", "pg/base/1", "manifest.json", ".pending-2", ".owner.lock"} {
 				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, name), nil, 0600))
 			}
 			for _, name := range []string{installationEntryName, installationEntryTemporary} {
@@ -61,7 +63,7 @@ func removalDeleteStops(t *testing.T, held bool) {
 			requireInstallationPublishFixture(t, r.Close())
 			for name, through := range map[string]int{
 				installationEntryName: 1, installationEntryTemporary: 1,
-				"service/descriptor.json": 2, "service": 3, ".pending-2": 4, "manifest.json": 4,
+				"service/descriptor.json": 2, "pg/PG_VERSION": 2, "service": 3, "pg/base/1": 3, "pg": 3, ".pending-2": 4, "manifest.json": 4,
 				"payload": 5, "trust": 5, "channel": 5, ".owner.lock": 6, ".service-host.lock": 6, installationMarker: 8,
 			} {
 				_, err := os.Lstat(filepath.Join(root, name))
@@ -91,6 +93,113 @@ func removalDeleteStops(t *testing.T, held bool) {
 			}
 		})
 	}
+}
+
+// The second step deletes the service record and then pg/PG_VERSION to mark a
+// begun removal. Other data goes only after both.
+func TestRemovalMark(t *testing.T) {
+	const record, mark, data = "service/descriptor.json", "pg/PG_VERSION", "pg/base/1"
+	for _, tc := range []struct {
+		name  string
+		found []string
+		left  []string
+		third bool // The removal reaches its third step.
+	}{
+		{"whole", []string{record, mark, data}, []string{data}, true},
+		{"no_service", []string{mark, data}, []string{data}, true},
+		{"no_mark", []string{record, data}, []string{data}, true},
+		{"no_pg", []string{record}, nil, true},
+		{"record_stays", []string{record + "/file", mark, data}, []string{record + "/file", mark, data}, false},
+		{"mark_stays", []string{record, mark + "/file", data}, []string{mark + "/file", data}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := installedRoot(t)
+			for _, name := range tc.found {
+				path := filepath.Join(root, name)
+				requireInstallationPublishFixture(t, os.MkdirAll(filepath.Dir(path), 0700))
+				requireInstallationPublishFixture(t, os.WriteFile(path, nil, 0600))
+			}
+			r := openTestRemoval(t, root)
+			requireInstallationPublishFixture(t, r.Lock(t.Context()))
+			third := false
+			r.before = func(step int) error {
+				if step != 3 {
+					return nil
+				}
+				third = true
+				return ReasonStateIO
+			}
+			if err := r.Delete(); err != ReasonStateIO || third != tc.third {
+				t.Fatalf("the removal ended with %v, third step reached %t", err, third)
+			}
+			var left []string
+			for _, name := range tc.found {
+				if _, err := os.Lstat(filepath.Join(root, name)); err == nil {
+					left = append(left, name)
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("cannot look at %s", name)
+				}
+			}
+			if !slices.Equal(left, tc.left) {
+				t.Fatalf("the second step left %q, want %q", left, tc.left)
+			}
+		})
+	}
+}
+
+func TestRemovalNested(t *testing.T) {
+	for _, place := range []string{"spool", "home/a/b", "payload", "trust"} {
+		for _, kind := range []string{"file", "folder", "link"} {
+			t.Run(place+"/"+kind, func(t *testing.T) {
+				root := installedRoot(t)
+				dir := filepath.Join(root, place)
+				requireInstallationPublishFixture(t, os.MkdirAll(dir, 0700))
+				marker := filepath.Join(dir, installationMarker)
+				switch kind {
+				case "file":
+					requireInstallationPublishFixture(t, os.WriteFile(marker, []byte("{}"), 0600))
+				case "folder":
+					requireInstallationPublishFixture(t, os.Mkdir(marker, 0700))
+				case "link":
+					requireInstallationPublishFixture(t, os.Symlink("missing", marker))
+				}
+				parent := filepath.Dir(root)
+				before := installationSnapshot(t, parent)
+				r := openTestRemoval(t, root)
+				if err := r.Check(); err != ReasonInstallationForeign {
+					t.Fatalf("unlocked check of a nested record returned %v, want installation_foreign", err)
+				}
+				requireInstallationPublishFixture(t, r.Lock(t.Context()))
+				if err := r.Check(); err != ReasonInstallationForeign {
+					t.Fatalf("locked check of a nested record returned %v, want installation_foreign", err)
+				}
+				if err := r.Delete(); err != ReasonInstallationInvalid {
+					t.Fatalf("deletion with a nested record returned %v, want installation_invalid", err)
+				}
+				requireUnchangedInstallation(t, parent, before)
+			})
+		}
+	}
+	t.Run("late", func(t *testing.T) {
+		root := installedRoot(t)
+		dir := filepath.Join(root, "spool")
+		requireInstallationPublishFixture(t, os.Mkdir(dir, 0700))
+		marker := filepath.Join(dir, installationMarker)
+		r := openTestRemoval(t, root)
+		requireInstallationPublishFixture(t, r.Lock(t.Context()))
+		r.before = func(step int) error {
+			if step == 3 {
+				requireInstallationPublishFixture(t, os.WriteFile(marker, []byte("{}"), 0600))
+			}
+			return nil
+		}
+		if err := r.Delete(); err != ReasonStateIO {
+			t.Fatalf("deletion with a late nested record returned %v, want state_io", err)
+		}
+		if data, err := os.ReadFile(marker); err != nil || string(data) != "{}" {
+			t.Fatal("the late nested record did not survive deletion")
+		}
+	})
 }
 
 // Run a fixture action at the first Err check made by the lock acquisition.

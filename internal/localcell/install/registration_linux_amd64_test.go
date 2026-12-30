@@ -227,7 +227,7 @@ func TestRegistrationReplacedBeforePreparation(t *testing.T) {
 		removeManifest(t, r.Root, nextID)
 		removeWrite(t, r.Root, ".owner.lock", nil)
 		removeWrite(t, r.Root, "run/operation.lock", nil)
-		removeMust(t, os.Mkdir(filepath.Join(r.Root, "pg"), 0700))
+		removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
 		removeStage(t, r.Root)
 		s, err := Status(ctx, r.Root)
 		if err != nil || s.InstallationID != nextID || s.State != "stopped" {

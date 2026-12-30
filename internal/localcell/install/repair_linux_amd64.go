@@ -99,13 +99,13 @@ func Repair(ctx context.Context, root string) RepairResult {
 
 // repairEntryLooks says whether the root looks complete enough to restore its
 // entry, and if not, why. A root without a manifest is not spoken of. A manifest
-// without the database's directory is what an installation or a removal leaves
-// when it is cut off.
+// without pg/PG_VERSION is what an installation leaves that is cut off before
+// the database is made, and a removal from its second step on.
 func repairEntryLooks(root string) (republish bool, cause RepairEntryCause) {
 	if there, cause := repairEntryLook(root, "manifest.json", RepairCauseNone); !there {
 		return false, cause
 	}
-	return repairEntryLook(root, "pg", RepairCauseIncomplete)
+	return repairEntryLook(root, "pg/PG_VERSION", RepairCauseIncomplete)
 }
 
 // repairEntryLook looks at one name. Only a proven absence has the given cause.
