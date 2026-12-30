@@ -53,6 +53,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_selector.go:ordinaryNext:github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep"}},
 	{"update_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryBinding() { _ = update.BindingCommitment }\n"}},
 		[]string{"ref:update_selector.go:ordinaryBinding:github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment"}},
+	{"update_custody_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryCustody() { _ = update.CustodyIdentifier }\n"}},
+		[]string{"ref:update_selector.go:ordinaryCustody:github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier"}},
 	{"update_set_ordinary_reference", [][4]string{{"update_record.go", "append", "", "\nfunc ordinarySet() { _ = update.ValidSet }\n"}},
 		[]string{"ref:update_record.go:ordinarySet:github.com/witwave-ai/witself/internal/localcell/update.ValidSet"}},
 	{"update_barrier_boot_reader_swap", [][4]string{{"update_barrier.go", "replace", "openRegularBy(ctx, openUpdateColdReader, ", "openRegularBy(ctx, openPrivateReader, "}},

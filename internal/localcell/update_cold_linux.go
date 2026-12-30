@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
 
@@ -95,13 +97,24 @@ func (s updateColdSource) observeUpdateColdWithPrior(ctx context.Context, expect
 	if err := s.checkUpdateColdHolds(ctx); err != nil {
 		return updateColdObservation{}, err
 	}
-	fence, err := s.cell.readMaintenanceFenceWith(func(path string, dst any) error { return readUpdateColdRecord(ctx, path, dst) })
-	if err != nil || (fence == nil) != (expected == nil) || (expected != nil &&
-		(fence.Generation != expected.Generation || fence.OperationID != expected.OperationID || !fence.Since.Equal(expected.Since))) {
+	if matches, err := s.updateColdFenceMatches(ctx, expected); err != nil || !matches {
 		return updateColdObservation{}, errUpdateColdMaintenance
 	}
+	return s.observeUpdateColdData(ctx, true, prior)
+}
+
+func (s updateColdSource) updateColdFenceMatches(ctx context.Context, expected *maintenanceFence) (bool, error) {
+	fence, err := s.cell.readMaintenanceFenceWith(func(path string, dst any) error { return readUpdateColdRecord(ctx, path, dst) })
+	return err == nil && (fence == nil) == (expected == nil) && (expected == nil ||
+		fence.Generation == expected.Generation && fence.OperationID == expected.OperationID && fence.Since.Equal(expected.Since)), err
+}
+
+func (s updateColdSource) observeUpdateColdData(ctx context.Context, checkService bool, prior updateColdPG) (updateColdObservation, error) {
 	var launches [3]ProcessRecord
-	host, err := s.cell.observeUpdateStopped(ctx, s.installationID, updateColdProcessIdentity, &launches)
+	host, err := s.cell.observeUpdateStoppedProcesses(ctx, s.installationID, updateColdProcessIdentity, &launches)
+	if err == nil && checkService {
+		err = s.cell.observeUpdateService(ctx, s.installationID)
+	}
 	if err != nil {
 		return updateColdObservation{}, err
 	}
@@ -167,6 +180,87 @@ func (w updateColdWitness) checkUpdateColdBeforeActivation(ctx context.Context, 
 	return w.initial.recheckUpdateCold(ctx, &fence)
 }
 
+// A new holder reads the durable barrier and rebuilds the original plan from
+// the still-cold source. It never re-admits its own authorized candidate.
+func (s updateStore) rebuildUpdateCopyPlan(ctx context.Context, key updateTxnKey) (updateColdWitness, error) {
+	var witness updateColdWitness
+	if s.cold == nil {
+		return witness, errUpdateColdChanged
+	}
+	if s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
+		cold, err := s.cold.observeUpdateCold(ctx, &prep.Fence)
+		boot, bootErr := serviceBootID()
+		if err != nil || bootErr != nil || recoverUpdateBarrier(prep.Barrier, updateBarrierObservation{
+			installationID: key.installation, bootID: boot, pg: cold.pg, excluded: true,
+		}) == updateBarrierUnknown {
+			return errUpdateColdChanged
+		}
+		plan, err := planUpdateCopy(ctx, s.cell, key.installation)
+		if err != nil || cold.recheckUpdateCold(ctx, &prep.Fence) != nil || !s.checkUpdateStore(ctx) ||
+			!updateCopyNamed(s.hold.directories[0], "journal/updates/"+key.operation, parent, true) {
+			return errUpdateColdChanged
+		}
+		witness = updateColdWitness{initial: cold, barrier: prep.Barrier, plan: plan}
+		return nil
+	}) != nil {
+		return witness, errUpdateColdChanged
+	}
+	return witness, nil
+}
+
+type updateColdSwitchState uint8
+
+const (
+	updateColdSwitchLost updateColdSwitchState = iota
+	updateColdSwitchChanged
+	updateColdSwitchUnchanged
+)
+
+// A restarted holder can pass nil for prior. The durable source evidence is
+// required either way, and the started candidate's PGDATA is never consulted.
+func (s updateStore) checkUpdateColdBeforeSwitch(ctx context.Context, key updateTxnKey, prior *updateColdWitness, priorDescriptor string) (state updateColdSwitchState) {
+	if s.cold == nil {
+		return updateColdSwitchLost
+	}
+	_ = s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
+		cold, err := s.cold.observeUpdateColdData(ctx, false, updateColdPG{})
+		if err != nil || cold.pg.updateColdDurableDigest() != prep.SourceInventory ||
+			prior != nil && (prior.barrier != prep.Barrier || cold.pg != prior.initial.pg ||
+				cold.host != prior.initial.host || cold.launches != prior.initial.launches) {
+			return errUpdateColdChanged
+		}
+		live := updateCopySession{ctx: ctx, dir: s.hold.directories[0]}
+		copied := updateCopySession{ctx: ctx, key: key, prep: prep, witness: updateColdWitness{initial: cold, barrier: prep.Barrier}}
+		copied.dir, err = copied.openDirectory(parent, updateCopyDirectory)
+		if err != nil {
+			return errUpdateColdChanged
+		}
+		defer func() { _ = copied.dir.Close() }()
+		inventory, err := copied.readWitnessedCopy()
+		if err != nil {
+			return errUpdateColdChanged
+		}
+		manifest, manifestErr := live.readCopyMember("manifest.json", updateStoreMaxBytes, nil)
+		copyManifest, copyErr := copied.readCopyManifest(inventory)
+		descriptor, descriptorErr := live.readCopyMember("service/descriptor.json", updateStoreMaxBytes, nil)
+		fenceMatches, fenceErr := s.cold.updateColdFenceMatches(ctx, &prep.Fence)
+		serviceErr := s.cell.observeUpdateService(ctx, key.installation)
+		sameDescriptor := descriptorErr == nil && update.Digest(descriptor) == priorDescriptor
+		if manifestErr != nil || copyErr != nil || fenceErr != nil || descriptorErr != nil && descriptorErr != os.ErrNotExist ||
+			sameDescriptor && serviceErr == errUpdateServiceUnverified ||
+			!updateCopyNamed(parent, updateCopyDirectory, copied.dir, true) ||
+			!updateCopyNamed(s.hold.directories[0], "journal/updates/"+key.operation, parent, true) || !s.checkUpdateStore(ctx) {
+			return errUpdateColdChanged
+		}
+		state = updateColdSwitchChanged
+		if fenceMatches && serviceErr == nil && sameDescriptor && bytes.Equal(manifest, copyManifest) {
+			state = updateColdSwitchUnchanged
+		}
+		return nil
+	})
+	return state
+}
+
 type updateHostLeaseState uint8
 
 const (
@@ -207,6 +301,14 @@ func readUpdateColdRecord(ctx context.Context, path string, dst any) error {
 }
 
 func (c *Cell) observeUpdateStopped(ctx context.Context, installationID string, inspect func(int) (string, bool, error), launches *[3]ProcessRecord) (updateHostLeaseState, error) {
+	host, err := c.observeUpdateStoppedProcesses(ctx, installationID, inspect, launches)
+	if err == nil {
+		err = c.observeUpdateService(ctx, installationID)
+	}
+	return host, err
+}
+
+func (c *Cell) observeUpdateStoppedProcesses(ctx context.Context, installationID string, inspect func(int) (string, bool, error), launches *[3]ProcessRecord) (updateHostLeaseState, error) {
 	if _, err := updateLockDirectory(c.path("service")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return updateHostLeaseUnproven, errUpdateHostUnproven
 	}
@@ -242,7 +344,7 @@ func (c *Cell) observeUpdateStopped(ctx context.Context, installationID string, 
 	if current, err := updateLockDirectory(c.path("run")); err != nil || !os.SameFile(run, current) {
 		return host, errUpdateProcessUnproven
 	}
-	return host, c.observeUpdateService(ctx, installationID)
+	return host, nil
 }
 
 func updateProcessDeparture(pid int, start, boot string, inspect func(int) (string, bool, error)) error {

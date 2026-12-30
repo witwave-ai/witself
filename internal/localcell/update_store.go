@@ -861,6 +861,21 @@ func publishUpdateRecordTemp(dir string, data []byte, syncDir func() error, effe
 	effect("directory-sync", syncDir)
 }
 
+func (c *updateCopySession) writeUpdateCopyWitness(data []byte) error {
+	f, err := c.createCopyFile(c.dir, updateCopyPendingWitness, "witness-create")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if err := c.effect("witness-write", c.dir, f, func() error { _, err := f.Write(data); return err }); err != nil {
+		return err
+	}
+	if err := c.effect("witness-sync", c.dir, f, f.Sync); err != nil {
+		return err
+	}
+	return c.sealCopyRecord(f, updateCopyPendingWitness, checkpointWitnessName, "witness")
+}
+
 func (s updateStore) updateLandingScope(ticket update.MoveTicket, writing bool) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if s.cell == nil || writing && s.cold == nil || ticket.InstallationID != s.scope.InstallationID || ticket.Root != s.scope.Root {

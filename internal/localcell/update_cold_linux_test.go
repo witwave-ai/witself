@@ -3,11 +3,13 @@ package localcell
 import (
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const (
@@ -523,6 +526,363 @@ func TestUpdateColdSourceContinuity(t *testing.T) {
 				return
 			}
 			updateHoldCheck(t, witness.checkUpdateColdBeforeActivation(t.Context(), fence))
+		})
+	}
+}
+
+func TestUpdateColdPlanRebuildInNewProcess(t *testing.T) {
+	const childRoot = "WITSELF_TEST_COLD_REBUILD_ROOT"
+	if root := os.Getenv(childRoot); root != "" {
+		cell, err := New(Config{Root: root, Timeout: time.Second})
+		updateHoldCheck(t, err)
+		cell.cfg.Binaries.PostgresDir = os.Getenv("WITSELF_TEST_COLD_REBUILD_PGBIN")
+		generation, err := strconv.Atoi(os.Getenv("WITSELF_TEST_COLD_REBUILD_GENERATION"))
+		updateHoldCheck(t, err)
+		key := updateTxnKey{installation: "copy-installation", operation: os.Getenv("WITSELF_TEST_COLD_REBUILD_OPERATION"), generation: generation}
+		store := openUpdateStoreFixture(t, cell)
+		host, err := lockfile.AcquireExisting(t.Context(), root, updateHoldHostFile)
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
+		source := updateColdSource{cell: cell, hold: store.hold, installationID: key.installation,
+			hostSession: updateColdTestHost(func(ctx context.Context, root string) error {
+				return host.RevalidateAt(ctx, root, updateHoldHostFile)
+			})}
+		store, err = store.underUpdateColdSource(source)
+		updateHoldCheck(t, err)
+		rebuilt, err := store.rebuildUpdateCopyPlan(t.Context(), key)
+		updateHoldCheck(t, err)
+		expected, err := os.ReadFile(os.Getenv("WITSELF_TEST_COLD_REBUILD_EXPECTED"))
+		updateHoldCheck(t, err)
+		if fmt.Sprintf("%#v\n%#v\n%#v", rebuilt.plan.entries, rebuilt.plan.source, rebuilt.barrier) != string(expected) {
+			t.Fatal("the writer's plan or barrier differed in a new process")
+		}
+		seen, err := store.readUpdateCopy(t.Context(), key, rebuilt)
+		updateHoldCheck(t, err)
+		phase, err := strconv.Atoi(os.Getenv("WITSELF_TEST_COLD_REBUILD_PHASE"))
+		updateHoldCheck(t, err)
+		if int(seen.phase) != phase {
+			t.Fatalf("recovered copy phase = %v, want %d", seen.phase, phase)
+		}
+		if seen.phase == updateCopyWitnessed {
+			updateHoldCheck(t, store.verifyUpdateCopyBytes(t.Context(), key, rebuilt))
+			updateHoldCheck(t, store.verifyUpdateSourceBytes(t.Context(), key, rebuilt))
+		}
+		updateHoldCheck(t, store.removeUpdateCopy(t.Context(), key, rebuilt, updateCopyAbort))
+		return
+	}
+	for _, row := range []struct {
+		name string
+		want updateCopyPhase
+	}{
+		{"interrupted", updateCopyPartial},
+		{"complete", updateCopyComplete},
+		{"witnessed", updateCopyWitnessed},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking)
+			runCopy := func() error { return f.store.copyUpdateCold(t.Context(), f.key, f.witness) }
+			if row.want == updateCopyPartial {
+				err := updateCopyTestHooks(func(stage string) error {
+					if stage == "record-create" {
+						return errUpdateCopyEffect
+					}
+					return nil
+				}, nil, runCopy)
+				if err != errUpdateCopyEffect {
+					t.Fatal("the copy did not stop before inventory publication")
+				}
+			} else {
+				updateHoldCheck(t, runCopy())
+			}
+			if row.want == updateCopyWitnessed {
+				publishUpdateWitnessFixture(t, f)
+			}
+
+			expected := filepath.Join(t.TempDir(), "plan")
+			updateHoldCheck(t, os.WriteFile(expected, fmt.Appendf(nil, "%#v\n%#v\n%#v",
+				f.witness.plan.entries, f.witness.plan.source, f.witness.barrier), 0o600))
+			updateHoldCheck(t, f.host.Close())
+			updateHoldCheck(t, f.store.hold.Close())
+			testBinary, err := os.Executable()
+			updateHoldCheck(t, err)
+			cmd := exec.CommandContext(t.Context(), testBinary, "-test.run=^TestUpdateColdPlanRebuildInNewProcess$")
+			cmd.Env = []string{
+				childRoot + "=" + f.store.cell.cfg.Root,
+				"WITSELF_TEST_COLD_REBUILD_PGBIN=" + f.store.cell.cfg.Binaries.PostgresDir,
+				"WITSELF_TEST_COLD_REBUILD_OPERATION=" + f.key.operation,
+				"WITSELF_TEST_COLD_REBUILD_GENERATION=" + strconv.Itoa(f.key.generation),
+				"WITSELF_TEST_COLD_REBUILD_EXPECTED=" + expected,
+				"WITSELF_TEST_COLD_REBUILD_PHASE=" + strconv.Itoa(int(row.want)),
+				"WITSELF_HOME=" + t.TempDir(),
+				"DSH_HOME=" + t.TempDir(),
+				"TMPDIR=" + t.TempDir(),
+				"GOMAXPROCS=2",
+			}
+			if err := cmd.Run(); err != nil {
+				t.Fatal("the new-process reader refused the stopped source or private copy")
+			}
+			if _, err := os.Lstat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("the new holder did not remove the private copy")
+			}
+		})
+	}
+}
+
+func TestUpdateColdPlanRebuildRefusesLostSource(t *testing.T) {
+	for _, name := range []string{"relation_name", "relation_size", "relation_mode", "relation_time", "relation_added",
+		"relation_missing", "relation_hard_link", "relation_symlink", "configuration_bytes",
+		"control_bytes", "control_identity", "control_state", "postgres_version", "prepared", "tablespace", "postmaster_pid",
+		"launch_pending", "barrier", "fence", "copy_support_directory", "source_during_rebuild", "hold", "end_hold",
+		"operation_replaced"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateCopyTestFixture(t, nil, 0)
+			updateHoldCheck(t, os.Mkdir(f.copyDir, 0o700))
+			c := f.store.cell
+			relation := c.path(updateCopyTestRelation)
+			switch name {
+			case "relation_name":
+				updateHoldCheck(t, os.Rename(relation, c.path("pg", "base", "101")))
+			case "relation_size":
+				updateHoldCheck(t, os.Truncate(relation, 1))
+			case "relation_mode":
+				updateHoldCheck(t, os.Chmod(relation, 0o644))
+			case "relation_time":
+				updateHoldCheck(t, os.Chtimes(relation, time.Unix(1, 0), time.Unix(1, 0)))
+			case "relation_added":
+				updateHoldCheck(t, os.WriteFile(c.path("pg", "base", "101"), nil, 0o600))
+			case "relation_missing":
+				updateHoldCheck(t, os.Remove(relation))
+			case "relation_hard_link":
+				updateHoldCheck(t, os.Link(relation, c.path("other")))
+			case "relation_symlink":
+				updateHoldCheck(t, os.Remove(relation))
+				updateHoldCheck(t, os.Symlink("../PG_VERSION", relation))
+			case "configuration_bytes":
+				path := c.path("pg", "postgresql.conf")
+				info, err := os.Stat(path)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(path, []byte("# b\n"), 0o600))
+				updateHoldCheck(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+			case "control_bytes":
+				path := c.path("pg", "global", "pg_control")
+				info, err := os.Stat(path)
+				updateHoldCheck(t, err)
+				raw := make([]byte, 8192)
+				raw[0] = 1
+				updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+				updateHoldCheck(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+			case "control_identity", "control_state":
+				path := filepath.Join(c.cfg.Binaries.PostgresDir, "pg_controldata")
+				raw, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				old, next := "0/12000", "0/12001"
+				if name == "control_state" {
+					old, next = "shut down", "in production"
+				}
+				updateHoldCheck(t, os.WriteFile(path, []byte(strings.Replace(string(raw), old, next, 1)), 0o700))
+			case "postgres_version":
+				updateHoldCheck(t, os.WriteFile(c.path("pg", "PG_VERSION"), []byte("17\n"), 0o600))
+			case "prepared":
+				updateHoldCheck(t, os.WriteFile(c.path("pg", "pg_twophase", "00000001"), nil, 0o600))
+			case "tablespace":
+				updateHoldCheck(t, os.WriteFile(c.path("pg", "pg_tblspc", "100"), nil, 0o600))
+			case "postmaster_pid":
+				updateHoldCheck(t, os.WriteFile(c.path("pg", "postmaster.pid"), nil, 0o600))
+			case "launch_pending":
+				record := ProcessRecord{Root: c.cfg.Root, Component: "postgres", InstallationID: f.key.installation, LaunchPending: true}
+				updateHoldCheck(t, writeAtomic(c.path("run", "postgres.json"), record, nil))
+			case "barrier":
+				updateHoldCheck(t, os.Remove(filepath.Join(filepath.Dir(f.copyDir), "preparation.json")))
+			case "fence":
+				updateHoldCheck(t, os.Remove(c.path("journal", "maintenance.json")))
+			case "copy_support_directory":
+				updateHoldCheck(t, os.Rename(c.path("run", "credentials"), c.path("run", "credentials-away")))
+			}
+			f.fresh(t)
+			source := f.witness.initial.source
+			remainingCopy := f.copyDir
+			switch name {
+			case "hold":
+				source.hostSession = updateColdTestHost(func(context.Context, string) error { return os.ErrPermission })
+			case "source_during_rebuild", "end_hold", "operation_replaced":
+				underlying := source.hostSession
+				calls := 0
+				source.hostSession = updateColdTestHost(func(ctx context.Context, path string) error {
+					calls++
+					// Revalidation brackets reconstructing the plan.
+					if name == "source_during_rebuild" && calls == 4 {
+						updateHoldCheck(t, os.Chtimes(relation, time.Unix(1, 0), time.Unix(1, 0)))
+					}
+					if name == "end_hold" && calls == 6 {
+						return os.ErrPermission
+					}
+					if name == "operation_replaced" && calls == 6 {
+						parent := filepath.Dir(f.copyDir)
+						moved := parent + "-outside"
+						updateHoldCheck(t, os.Rename(parent, moved))
+						updateHoldCheck(t, os.Mkdir(parent, 0o700))
+						remainingCopy = filepath.Join(moved, updateCopyDirectory)
+					}
+					return underlying.RevalidateHostSession(ctx, path)
+				})
+			}
+			store, err := f.store.underUpdateColdSource(source)
+			updateHoldCheck(t, err)
+			witness, err := store.rebuildUpdateCopyPlan(t.Context(), f.key)
+			if err != errUpdateColdChanged || witness.plan != nil {
+				t.Fatal("the new holder recovered a plan without the same cold source evidence")
+			}
+			if info, err := os.Lstat(remainingCopy); err != nil || !info.IsDir() {
+				t.Fatal("the failed reconstruction removed the interrupted copy")
+			}
+		})
+	}
+}
+
+func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		restart bool
+		want    updateColdSwitchState
+	}{
+		{"unchanged", false, updateColdSwitchUnchanged},
+		{"unchanged_after_restart", true, updateColdSwitchUnchanged},
+		{"started_candidate", false, updateColdSwitchUnchanged},
+		{"started_candidate_after_restart", true, updateColdSwitchUnchanged},
+		{"descriptor_bytes", false, updateColdSwitchChanged},
+		{"descriptor_bytes_after_restart", true, updateColdSwitchChanged},
+		{"descriptor_absent", false, updateColdSwitchChanged},
+		{"descriptor_unproved", false, updateColdSwitchLost},
+		{"manifest_bytes", false, updateColdSwitchChanged},
+		{"manifest_bytes_after_restart", true, updateColdSwitchChanged},
+		{"fence", false, updateColdSwitchChanged},
+		{"fence_unproved", false, updateColdSwitchLost},
+		{"service_transition", false, updateColdSwitchChanged},
+		{"service_unproved", false, updateColdSwitchLost},
+		{"coldness", false, updateColdSwitchLost},
+		{"launch_pending", false, updateColdSwitchLost},
+		{"source_control", true, updateColdSwitchLost},
+		{"source_relation_after_restart", true, updateColdSwitchLost},
+		{"durable_witness", true, updateColdSwitchLost},
+		{"copy_absent", false, updateColdSwitchLost},
+		{"copy_witness", false, updateColdSwitchLost},
+		{"copy_manifest", false, updateColdSwitchLost},
+		{"prior_barrier", false, updateColdSwitchLost},
+		{"prior_host", false, updateColdSwitchLost},
+		{"prior_launch", false, updateColdSwitchLost},
+		{"prior_witness", false, updateColdSwitchLost},
+		{"hold", false, updateColdSwitchLost},
+		{"end_hold", false, updateColdSwitchLost},
+		{"source_loss_precedes_descriptor_change", false, updateColdSwitchLost},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking, func(p *updatePreparationInput) {
+				root := p.Initial.Scope.Root
+				descriptor := ServiceDescriptor{
+					Version: 1, Root: root, UID: strconv.Itoa(os.Geteuid()), InstallationID: p.Initial.Scope.InstallationID,
+					Scope: "user", Runtime: "local", Adapter: "foreground", ResourceProfile: "unconfigured",
+					Revision: 3, RepairRevision: 2, Payload: ServicePayload{Host: filepath.Join(root, "host"), Generation: "fixture"},
+					DesiredState: "stopped",
+				}
+				path := filepath.Join(root, "service", "descriptor.json")
+				updateHoldCheck(t, writeAtomic(path, descriptor, nil))
+				raw, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				p.plan.PriorDescriptor = update.Digest(raw)
+			})
+			c := f.store.cell
+			path := c.path("service", "descriptor.json")
+			raw, err := os.ReadFile(path)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
+			_, err = f.store.publishUpdateCopyWitness(t.Context(), f.key, f.witness)
+			updateHoldCheck(t, err)
+			prior := &f.witness
+			if row.restart {
+				f.fresh(t)
+				prior = nil
+			}
+			_, plan, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
+			updateHoldCheck(t, err)
+			source := f.witness.initial.source
+			switch row.name {
+			case "started_candidate", "started_candidate_after_restart":
+				updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "pg", "postmaster.pid"), nil, 0o600))
+			case "descriptor_bytes", "descriptor_bytes_after_restart", "source_loss_precedes_descriptor_change":
+				updateHoldCheck(t, os.WriteFile(path, append(raw, ' '), 0o600))
+				if row.name == "source_loss_precedes_descriptor_change" {
+					updateHoldCheck(t, os.WriteFile(c.path("pg", "postmaster.pid"), nil, 0o600))
+				}
+			case "descriptor_absent":
+				updateHoldCheck(t, os.Remove(path))
+			case "descriptor_unproved":
+				updateHoldCheck(t, os.Chmod(path, 0o644))
+			case "manifest_bytes", "manifest_bytes_after_restart":
+				path := c.path("manifest.json")
+				raw, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(path, append(raw, ' '), 0o600))
+			case "copy_manifest":
+				path := c.path("manifest.json")
+				raw, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				changed := strings.Replace(string(raw), `"last_verified_schema_version":0`, `"last_verified_schema_version":1`, 1)
+				if changed == string(raw) {
+					t.Fatal("fixture did not change the manifest schema version")
+				}
+				updateHoldCheck(t, os.WriteFile(path, []byte(changed), 0o600))
+				updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "manifest.json"), []byte(changed), 0o600))
+			case "fence":
+				updateHoldCheck(t, os.Remove(c.path("journal", "maintenance.json")))
+			case "fence_unproved":
+				updateHoldCheck(t, os.WriteFile(c.path("journal", "maintenance.json"), []byte("{"), 0o600))
+			case "service_transition":
+				updateHoldCheck(t, os.WriteFile(c.path("service", "transition.json"), nil, 0o600))
+			case "service_unproved":
+				updateHoldCheck(t, os.WriteFile(c.path("service", "supervisor.json"), []byte("{"), 0o600))
+			case "coldness":
+				updateHoldCheck(t, os.WriteFile(c.path("pg", "postmaster.pid"), nil, 0o600))
+			case "launch_pending":
+				record := ProcessRecord{Root: c.cfg.Root, Component: "postgres", InstallationID: f.key.installation, LaunchPending: true}
+				updateHoldCheck(t, writeAtomic(c.path("run", "postgres.json"), record, nil))
+			case "source_control":
+				raw := make([]byte, 8192)
+				raw[0] = 1
+				updateHoldCheck(t, os.WriteFile(c.path("pg", "global", "pg_control"), raw, 0o600))
+			case "source_relation_after_restart":
+				updateHoldCheck(t, os.Chtimes(c.path(updateCopyTestRelation), time.Unix(1, 0), time.Unix(1, 0)))
+			case "durable_witness":
+				updateHoldCheck(t, os.Remove(filepath.Join(filepath.Dir(f.copyDir), "preparation.json")))
+			case "copy_absent":
+				updateHoldCheck(t, os.Rename(f.copyDir, f.copyDir+"-outside"))
+			case "copy_witness":
+				updateHoldCheck(t, os.Remove(filepath.Join(f.copyDir, checkpointWitnessName)))
+			case "prior_barrier":
+				prior.barrier.Version++
+			case "prior_host":
+				prior.initial.host = updateHostLeaseStale
+			case "prior_launch":
+				prior.initial.launches[0].PID = 24
+			case "prior_witness":
+				prior.initial.pg.control.state = "in production"
+			case "hold":
+				source.hostSession = updateColdTestHost(func(context.Context, string) error { return os.ErrPermission })
+			case "end_hold":
+				underlying := source.hostSession
+				calls := 0
+				source.hostSession = updateColdTestHost(func(ctx context.Context, path string) error {
+					calls++
+					if calls == 3 {
+						return os.ErrPermission
+					}
+					return underlying.RevalidateHostSession(ctx, path)
+				})
+			}
+			store, err := f.store.underUpdateColdSource(source)
+			updateHoldCheck(t, err)
+			if got := store.checkUpdateColdBeforeSwitch(t.Context(), f.key, prior, plan.PriorDescriptor); got != row.want {
+				t.Fatalf("source check = %v, want %v", got, row.want)
+			}
 		})
 	}
 }

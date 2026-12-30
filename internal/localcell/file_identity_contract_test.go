@@ -623,6 +623,39 @@ func TestFileIdentitySourceContractUpdateDisposal(t *testing.T) {
 	}
 }
 
+func TestFileIdentitySourceContractUpdateWitness(t *testing.T) {
+	const held = "unix.Fstat(int(f.Fd()), &st) != nil"
+	const match = " || !sameUpdateCopySource(st, before)"
+	const read = "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1)) != nil ||\n\t\t"
+	const named = "named, err := updateCopyStat(dir, name)\n\tif err != nil"
+	rows := []struct{ name, check, reversed string }{
+		{"held_before_read", held + match + " ||\n\t\tread(", held + " ||\n\t\tread("},
+		{"held_after_read", read + held + match + " {", read + held + " {"},
+		{"named_after_read", named + " || !sameUpdateCopySource(named, before) {",
+			"_, err = updateCopyStat(dir, name)\n\tif err != nil {"},
+	}
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_witness_linux.go"]), "\r\n", "\n")
+	_, source, _ = strings.Cut(source, "func (c *updateCopySession) withCopyMember(")
+	source, _, _ = strings.Cut(source, "\nfunc ")
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			if strings.Count(source, row.check) != 1 {
+				t.Fatal("witness member identity check must match once")
+			}
+			mutant := strings.Replace(source, row.check, row.reversed, 1)
+			for _, ending := range []string{"\n", "\r\n"} {
+				replay := strings.ReplaceAll(mutant, "\n", ending)
+				lf := strings.ReplaceAll(replay, "\r\n", "\n")
+				for _, check := range rows {
+					if present := strings.Count(lf, check.check) == 1; present != (check.name != row.name) {
+						t.Fatalf("reversal of %s unexpectedly changed the result for %s", row.name, check.name)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestFileIdentitySourceContractDrillCopyMutations(t *testing.T) {
 	sources := fileIdentityReadSources(t)
 	record := strings.ReplaceAll(string(sources[drillCopyRecordFile]), "\r\n", "\n")

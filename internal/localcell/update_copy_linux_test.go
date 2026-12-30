@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
 
@@ -57,6 +58,13 @@ func TestUpdateCopyNativePostgres(t *testing.T) {
 	if state.phase != updateCopyComplete {
 		t.Fatal("the private PostgreSQL copy did not have a complete inventory")
 	}
+	digest, err := f.store.publishUpdateCopyWitness(ctx, f.key, f.witness)
+	updateHoldCheck(t, err)
+	if !update.ValidDigest(digest) {
+		t.Fatal("the stopped PostgreSQL copy has no witness digest")
+	}
+	f.expect(t, updateCopyWitnessed)
+	updateHoldCheck(t, f.store.verifyUpdateCopyBytes(ctx, f.key, f.witness))
 	copiedPG := filepath.Join(f.copyDir, "pg")
 	stopCopy := startUpdateCopyNative(ctx, t, c, copiedPG, socket, "copy")
 	got := updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "UPDATE cold_copy_proof SET v = v + 1 RETURNING v::text || '|' || current_setting('data_directory');")
@@ -64,6 +72,7 @@ func TestUpdateCopyNativePostgres(t *testing.T) {
 		t.Fatal("the private postmaster did not return the copied relation and private PGDATA")
 	}
 	stopCopy()
+	updateHoldCheck(t, f.store.verifyUpdateSourceBytes(ctx, f.key, f.witness))
 
 	if !maps.Equal(before, snapshotUpdateCopyNative(ctx, t, c)) {
 		t.Fatal("copying and running the private postmaster changed the source bytes, identities, or timestamps")
@@ -142,7 +151,7 @@ type updateCopyTestFixture struct {
 	block   uint64
 }
 
-func newUpdateCopyTestFixture(t *testing.T, cell *Cell, working uint64) updateCopyTestFixture {
+func newUpdateCopyTestFixture(t *testing.T, cell *Cell, working uint64, edit ...func(*updatePreparationInput)) updateCopyTestFixture {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("a private update store requires a nonroot owner")
@@ -175,6 +184,11 @@ func newUpdateCopyTestFixture(t *testing.T, cell *Cell, working uint64) updateCo
 	updateHoldCheck(t, err)
 	prep.Barrier = witness.barrier
 	prep.SourceInventory = witness.barrier.SourceDigest
+	prep.plan.Custody = update.CustodyIdentifier(installation, prep.OperationID, uint64(prep.Initial.Counter), prep.SourceInventory)
+	for _, change := range edit {
+		change(&prep)
+	}
+	bindUpdatePlanFixture(t, &prep.updatePreparation, prep.plan, prep.journal)
 	updateHoldCheck(t, store.publishUpdatePreparation(t.Context(), prep))
 	repairSeed(t, cell, journalUpdateTestOpen(prep.OperationID))
 	updateHoldCheck(t, writeAtomic(cell.path("journal", "maintenance.json"), prep.Fence, nil))

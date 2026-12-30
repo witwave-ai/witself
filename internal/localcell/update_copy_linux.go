@@ -33,6 +33,7 @@ const (
 	updateCopyAbsent updateCopyPhase = iota
 	updateCopyPartial
 	updateCopyComplete
+	updateCopyWitnessed
 	updateCopyInvalid
 )
 
@@ -123,6 +124,7 @@ type updateCopySession struct {
 	store     updateStore
 	key       updateTxnKey
 	witness   updateColdWitness
+	prep      updatePreparation
 	fence     maintenanceFence
 	parent    *os.File
 	dir       *os.File
@@ -134,12 +136,10 @@ type updateCopySession struct {
 }
 
 func (s updateStore) withUpdateCopy(ctx context.Context, key updateTxnKey, w updateColdWitness, use func(*updateCopySession) error) error {
-	return s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
-		if w.plan == nil || w.initial.source.cell != s.cell || w.initial.source.installationID != key.installation ||
-			prep.Barrier != w.barrier {
-			return errUpdateCopyInvalid
-		}
-		c := updateCopySession{ctx: ctx, store: s, key: key, witness: w, fence: prep.Fence, parent: parent}
+	if w.plan == nil {
+		return errUpdateCopyInvalid
+	}
+	return s.withUpdateCopyReader(ctx, key, w, func(c *updateCopySession) error {
 		c.inventory = checkpointInventory{Format: 1, CheckpointID: key.operation}
 		for _, e := range w.plan.entries {
 			item := checkpointInventoryEntry{Path: e.path, Type: "dir"}
@@ -151,6 +151,17 @@ func (s updateStore) withUpdateCopy(ctx context.Context, key updateTxnKey, w upd
 		slices.SortFunc(c.inventory.Entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
 		c.template, _ = json.Marshal(c.inventory)
 		c.template = append(c.template, '\n')
+		return use(c)
+	})
+}
+
+func (s updateStore) withUpdateCopyReader(ctx context.Context, key updateTxnKey, w updateColdWitness, use func(*updateCopySession) error) error {
+	return s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
+		if w.initial.source.cell != s.cell || w.initial.source.installationID != key.installation ||
+			prep.Barrier != w.barrier || w.initial.pg.updateColdDurableDigest() != prep.SourceInventory {
+			return errUpdateCopyInvalid
+		}
+		c := updateCopySession{ctx: ctx, store: s, key: key, witness: w, prep: prep, fence: prep.Fence, parent: parent}
 		if err := c.checkCopyHolds(); err != nil {
 			return err
 		}
@@ -502,24 +513,28 @@ func (c *updateCopySession) publishInventory(data []byte, chunk int) error {
 		offset += int64(n)
 		data = data[n:]
 	}
-	written, err := updateCopyStat(c.dir, updateCopyPending)
+	return c.sealCopyRecord(f, updateCopyPending, checkpointInventoryName, "record")
+}
+
+func (c *updateCopySession) sealCopyRecord(f *os.File, pending, final, stage string) error {
+	written, err := updateCopyStat(c.dir, pending)
 	if err != nil {
 		return err
 	}
-	if err := c.effect("record-close", c.dir, f, f.Close); err != nil {
+	if err := c.effect(stage+"-close", c.dir, f, f.Close); err != nil {
 		return err
 	}
-	if err := c.effect("record-rename", c.dir, nil, func() error {
-		current, err := updateCopyStat(c.dir, updateCopyPending)
+	if err := c.effect(stage+"-rename", c.dir, nil, func() error {
+		current, err := updateCopyStat(c.dir, pending)
 		if err != nil || !sameUpdateCopySource(current, written) {
 			return errUpdateCopyInvalid
 		}
 		fd := int(c.dir.Fd())
-		return unix.Renameat2(fd, updateCopyPending, fd, checkpointInventoryName, unix.RENAME_NOREPLACE)
+		return unix.Renameat2(fd, pending, fd, final, unix.RENAME_NOREPLACE)
 	}); err != nil {
 		return err
 	}
-	return c.effect("record-directory-sync", c.dir, nil, c.dir.Sync)
+	return c.effect(stage+"-directory-sync", c.dir, nil, c.dir.Sync)
 }
 
 func (s updateStore) readUpdateCopy(ctx context.Context, key updateTxnKey, w updateColdWitness) (updateCopyState, error) {
@@ -551,15 +566,25 @@ func (c *updateCopySession) observe() (updateCopyState, error) {
 	for _, name := range []string{checkpointInventoryName, updateCopyPending} {
 		allowed[name] = checkpointInventoryEntry{Type: "file", Size: &limit}
 	}
+	witnessLimit := int64(updateCopyWitnessLimit)
+	for _, name := range []string{checkpointWitnessName, updateCopyPendingWitness} {
+		allowed[name] = checkpointInventoryEntry{Type: "file", Size: &witnessLimit}
+	}
 	var root unix.Stat_t
 	if unix.Fstat(int(c.dir.Fd()), &root) != nil {
 		return seen, errUpdateCopyInvalid
 	}
-	if err := c.scan(c.dir, ".", uint64(root.Dev), allowed, seen.members); err != nil {
+	if err := c.scan(c.dir, ".", uint64(root.Dev), allowed, seen.members, false); err != nil {
 		return seen, err
 	}
 	final, sealed := seen.members[checkpointInventoryName]
 	pending, unsealed := seen.members[updateCopyPending]
+	if _, witnessed := seen.members[checkpointWitnessName]; !sealed && witnessed {
+		return seen, errUpdateCopyInvalid
+	}
+	if _, writing := seen.members[updateCopyPendingWitness]; !sealed && writing {
+		return seen, errUpdateCopyInvalid
+	}
 	if sealed || unsealed {
 		if sealed && unsealed || !c.fullTree(seen.members) {
 			return seen, errUpdateCopyInvalid
@@ -568,24 +593,22 @@ func (c *updateCopySession) observe() (updateCopyState, error) {
 		if sealed {
 			name, st = checkpointInventoryName, final
 		}
-		f, err := openUpdateCapacityEntry(c.dir, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY)
-		if err != nil {
-			return seen, errUpdateCopyInvalid
-		}
-		defer func() { _ = f.Close() }()
-		var opened unix.Stat_t
-		if unix.Fstat(int(f.Fd()), &opened) != nil || !sameUpdateCopySource(st, opened) {
-			return seen, errUpdateCopyInvalid
-		}
-		data, err := io.ReadAll(io.LimitReader(f, limit+1))
-		named, nameErr := updateCopyStat(c.dir, name)
-		if err != nil || nameErr != nil || !sameUpdateCopySource(st, named) ||
-			int64(len(data)) != st.Size || !c.inventoryPrefix(data) ||
+		data, err := c.readCopyMember(name, limit, &st)
+		if err != nil || !c.inventoryPrefix(data) ||
 			sealed && (int64(len(data)) != limit || json.Unmarshal(data, &seen.inventory) != nil) {
 			return seen, errUpdateCopyInvalid
 		}
 		if sealed {
 			seen.phase = updateCopyComplete
+			_, _, total, err := checkpointInventoryShape(seen.inventory)
+			presence, _, witnessErr := c.readCopyWitness(data, total)
+			if err != nil || witnessErr != nil {
+				seen.phase = updateCopyInvalid
+				return seen, errUpdateCopyInvalid
+			}
+			if presence == updateTxnPresent {
+				seen.phase = updateCopyWitnessed
+			}
 			return seen, nil
 		}
 	}
@@ -593,7 +616,7 @@ func (c *updateCopySession) observe() (updateCopyState, error) {
 	return seen, nil
 }
 
-func (c *updateCopySession) scan(parent *os.File, prefix string, dev uint64, allowed map[string]checkpointInventoryEntry, seen map[string]unix.Stat_t) error {
+func (c *updateCopySession) scan(parent *os.File, prefix string, dev uint64, allowed map[string]checkpointInventoryEntry, seen map[string]unix.Stat_t, digest bool) error {
 	if err := c.ctx.Err(); err != nil {
 		return err
 	}
@@ -617,13 +640,16 @@ func (c *updateCopySession) scan(parent *os.File, prefix string, dev uint64, all
 		if !known || err != nil || !updateCopyMember(st, dev, e.Type == "dir", sizeUpdateCopyEntry(e)) {
 			return errUpdateCopyInvalid
 		}
+		if digest && e.SHA256 != "" && c.compareCopyMember(dir, name, st, e) != nil {
+			return errUpdateCopyInvalid
+		}
 		seen[rel] = st
 		if e.Type == "dir" {
 			child, err := c.openDirectory(dir, name)
 			if err != nil {
 				return err
 			}
-			err = c.scan(child, rel, dev, allowed, seen)
+			err = c.scan(child, rel, dev, allowed, seen, digest)
 			_ = child.Close()
 			if err != nil {
 				return err
@@ -704,7 +730,7 @@ func (s updateStore) removeUpdateCopy(ctx context.Context, key updateTxnKey, w u
 		}
 		// Drop the inventory before deleting any file it describes. Settle
 		// even an already absent inventory before continuing a previous cut.
-		for _, record := range []string{checkpointInventoryName, updateCopyPending} {
+		for _, record := range []string{checkpointWitnessName, updateCopyPendingWitness, checkpointInventoryName, updateCopyPending} {
 			if st, ok := seen.members[record]; ok {
 				if err := c.removeMember(c.dir, record, st); err != nil {
 					return err

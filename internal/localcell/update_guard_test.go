@@ -137,6 +137,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	}
 	helpers["BindingCommitment"] = true
 	helpers["FirstReference"] = true
+	helpers["CustodyIdentifier"] = true
 	helpers["ClassifyStageClaim"] = true
 	helpers["StageAbsence"] = true
 	helpers["SweepPlace"] = true
@@ -158,7 +159,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
-			"update_pgconfig.go", "update_postgres_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go":
+			"update_pgconfig.go", "update_postgres_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go":
 			return true
 		default:
 			return false
@@ -532,6 +533,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_migration_measurement", `var result = update.MeasureMigration`, "", true},
 		{"shipped_next_update_step", `import candidate "` + updateNextImport + `"; var result = candidate.NextUpdateStep`, "", true},
 		{"unrelated_next_command", `import "` + updateNextImport + `"; var result = receipt.NextCommand`, "", false},
+		{"shipped_update_custody_identifier", `var result = update.CustodyIdentifier`, "", true},
 		{"shipped_cold_host_revalidation", `func shipped(s any) { _ = s.RevalidateHostSession(nil, "") }`, "", true},
 		{"foundation_init", "", `func init() {}`, true},
 		{"foundation_other_exported_writer", "", `type otherUpdateWriter struct{}; func (otherUpdateWriter) Write() {}`, true},
@@ -818,6 +820,31 @@ func TestUpdateFoundationGuardReserveLayout(t *testing.T) {
 				}
 				if got := updateFoundationViolations(sources); !slices.Equal(got, want) {
 					t.Fatalf("want only the shipped reserve reference refused, got %v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateWitnessFoundationGuard(t *testing.T) {
+	for _, row := range []struct{ file, receiver, name string }{
+		{"update_witness_linux.go", "updateStore", "publishUpdateCopyWitness"},
+		{"update_witness_linux.go", "updateStore", "verifyUpdateCopyBytes"},
+		{"update_witness_linux.go", "updateStore", "verifyUpdateSourceBytes"},
+		{"update_cold_linux.go", "updateStore", "rebuildUpdateCopyPlan"},
+		{"update_cold_linux.go", "updateStore", "checkUpdateColdBeforeSwitch"},
+		{"update_store.go", "*updateCopySession", "writeUpdateCopyWitness"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				sources := referencesEnding(map[string]string{
+					"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+					row.file:          "package localcell\nfunc (" + row.receiver + ") " + row.name + "() {}\n",
+					"shipped.go":      "package localcell\nfunc Start(s " + row.receiver + ") { _ = s." + row.name + " }\n",
+				}, ending)
+				want := []string{"shipped.go: Start references update helper " + row.name, "shipped.go: Start selects update helper " + row.name}
+				if got := updateFoundationViolations(sources); !slices.Equal(got, want) {
+					t.Fatalf("want the shipped witness reference refused, got %v", got)
 				}
 			}
 		})
