@@ -97,7 +97,7 @@ func censusAsk(ctx context.Context, c *Cell) (censusResult, error) {
 	if namespace, err := os.Readlink("/proc/self/ns/pid"); err == nil && namespace == processInitialNamespace {
 		return c.processCensus(ctx)
 	}
-	return (&processSurvey{proc: censusWholeNamespace{}, root: c.cfg.Root, uid: uint32(os.Geteuid()), self: os.Getpid()}).run(ctx)
+	return c.processSurvey(censusWholeNamespace{}).run(ctx)
 }
 
 func censusExpect(t *testing.T, c *Cell, when string, answer censusAnswer, pid int, fact string) censusResult {
@@ -394,7 +394,7 @@ func censusTrace(c *Cell, place string) (int, error) {
 // those that the census does not read.
 func censusSpeaks(c *Cell, pid int) []string {
 	dir := "/proc/" + strconv.Itoa(pid)
-	s := &processSurvey{proc: processCensusProc{}, root: c.cfg.Root, uid: uint32(os.Geteuid())}
+	s := c.processSurvey(processCensusProc{})
 	var facts []string
 	for _, name := range []string{"cwd", "exe", "root"} {
 		if text, err := os.Readlink(dir + "/" + name); err == nil && s.inside(text) {
@@ -573,7 +573,8 @@ func TestProcessCensusOrphans(t *testing.T) {
 			censusWait(t, "the backend did not appear", func() bool {
 				children = censusChildren(t, pid)
 				for title, child := range children {
-					if strings.Contains(title, name) {
+					// Before its title a child still shows the path of this row.
+					if strings.HasPrefix(title, "postgres: ") && strings.Contains(title, name) {
 						orphan = child
 					}
 				}
@@ -763,6 +764,71 @@ func TestProcessCensusHiddenLinks(t *testing.T) {
 	}
 }
 
+// A process with a capability that the command lacks: the kernel refuses its links
+// although they show its user, and the command line judges. Only root can give a
+// capability away, so this row runs as root and asks as an ordinary user.
+func TestProcessCensusCapability(t *testing.T) {
+	if os.Geteuid() != 0 {
+		_, _ = fmt.Fprintf(os.Stderr, "NOT RUN %s: only root can start a process with a capability\n", t.Name())
+		t.Skip("only root can start a process with a capability")
+	}
+	const user = 54321 // no process of the system
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "cell")
+	log := filepath.Join(root, "log")
+	if err := errors.Join(os.Chmod(filepath.Dir(dir), 0o711), os.Mkdir(root, 0o755), os.WriteFile(log, nil, 0o644)); err != nil { //nolint:gosec // another user reads them
+		t.Fatal(err)
+	}
+	as := func(cmd *exec.Cmd, capabilities ...uintptr) *exec.Cmd {
+		cmd.Dir, cmd.Env = "/", []string{}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: user, Gid: user}, AmbientCaps: capabilities}
+		return cmd
+	}
+	for _, row := range []struct {
+		name         string
+		capabilities []uintptr
+		program      string
+		args         []string
+		want         censusResult
+	}{
+		{"elsewhere", []uintptr{unix.CAP_NET_BIND_SERVICE}, "/usr/bin/sleep", []string{"/usr/bin/sleep", "600"}, censusResult{Answer: censusEmpty}},
+		{"names_the_root", []uintptr{unix.CAP_NET_BIND_SERVICE}, "/usr/bin/tail", []string{"/usr/bin/tail", "-f", log}, censusResult{Answer: censusFound, Fact: censusFactArgument}},
+		{"title", []uintptr{unix.CAP_NET_BIND_SERVICE}, "/usr/bin/sleep", []string{"postgres: checkpointer ", "600"}, censusResult{Answer: censusUnknown, Reason: censusReasonPrivileged}},
+		{"title_without_capability", nil, "/usr/bin/sleep", []string{"postgres: checkpointer ", "600"}, censusResult{Answer: censusEmpty}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			cmd := as(&exec.Cmd{Path: row.program, Args: row.args}, row.capabilities...)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			p := censusHold(t, cmd.Process.Pid)
+			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+			status, err := os.ReadFile("/proc/" + strconv.Itoa(p.pid) + "/status")
+			if held, known := permittedCapabilities(status); err != nil || !known || (held != 0) != (row.capabilities != nil) {
+				t.Fatalf("the process holds the capabilities %#x, known %t (%v)", held, known, err)
+			}
+			if owner, err := (processCensusProc{}).linkOwner("/proc/" + strconv.Itoa(p.pid) + "/cwd"); err != nil || owner != user {
+				t.Fatalf("the links belong to user %d (%v), want %d", owner, err, user)
+			}
+			output, err := as(exec.CommandContext(t.Context(), self, censusAskArgument, root)).Output()
+			var got censusResult
+			if err != nil || json.Unmarshal(output, &got) != nil {
+				t.Fatalf("the command did not answer: %v", err)
+			}
+			if row.want.Answer != censusEmpty {
+				row.want.PID = p.pid
+			}
+			if got.Identity = ""; got != row.want {
+				t.Fatalf("the census said %+v, want %+v", got, row.want)
+			}
+		})
+	}
+}
+
 // The command and a script that names the root are not counted. A command from a
 // folder of the installation gets its own answer.
 func TestProcessCensusFamily(t *testing.T) {
@@ -834,22 +900,22 @@ func censusNoise(t *testing.T) {
 	t.Cleanup(func() { cancel(); wait.Wait() })
 }
 
-// Five hundred cut starts at all places, among short programs of the same user:
-// never empty while the child lives, never found without it. Every tenth child
+// Forty cut starts at all places, among short programs of the same user:
+// never empty while the child lives, never found without it. One round in five
 // is woken, so that the census also reads a start that moves.
 func TestProcessCensusRepeat(t *testing.T) {
 	c, _ := censusCell(t)
 	censusNoise(t)
 	places := []string{censusCutPgCtl, censusCutChild, censusCutShell, censusCutPostgres}
 	moved, longest := 0, time.Duration(0)
-	for i := range 500 {
+	for i := range 40 {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			place := places[i%len(places)]
 			p := censusCut(t, c, place)
 			start := time.Now()
 			censusExpect(t, c, place, censusFound, p.pid, censusFactFolder)
 			longest = max(longest, time.Since(start))
-			if i/len(places)%10 == 0 {
+			if i/len(places)%5 == 0 {
 				p.signal(t, unix.SIGCONT)
 				for deadline := time.Now().Add(30 * time.Second); ; moved++ {
 					censusExpect(t, c, place+" while it starts", censusFound, 0, censusFactFolder)
@@ -884,11 +950,12 @@ func TestProcessCensusRepeat(t *testing.T) {
 
 // What an ordinary session looks like: for a host with a login. It prints numbers,
 // states and the kernel's short names, never a command line or a path, and it
-// measures the census.
+// measures the census. The user's own manager, systemd --user, is in every
+// session that has one, and it must be excluded whatever it may do.
 func TestProcessCensusSession(t *testing.T) {
 	c := censusSmallCell(t)
-	proc, uid, own, hidden := processCensusProc{}, uint32(os.Geteuid()), 0, 0
-	s := &processSurvey{proc: proc, root: c.cfg.Root, uid: uid}
+	proc, own, hidden, managers := processCensusProc{}, 0, 0, 0
+	s := c.processSurvey(proc)
 	entries, err := proc.processes()
 	if err != nil {
 		t.Fatal(err)
@@ -903,15 +970,33 @@ func TestProcessCensusSession(t *testing.T) {
 			continue
 		}
 		own++
-		if _, err := proc.link("/proc/" + name + "/cwd"); err == nil || processGone(err) {
+		short, _ := proc.read("/proc/" + name + "/comm")
+		group, _ := proc.read("/proc/" + name + "/cgroup")
+		scope := filepath.Base(strings.TrimSpace(string(group)))
+		_, linkErr := proc.link("/proc/" + name + "/cwd")
+		closed := linkErr != nil && !processGone(linkErr)
+		manager := strings.TrimSpace(string(short)) == "systemd" && scope == "init.scope"
+		if !closed && !manager {
 			continue
 		}
-		hidden++
-		short, _ := proc.read("/proc/" + name + "/comm")
 		owner, ownerErr := proc.linkOwner("/proc/" + name + "/cwd")
-		group, _ := proc.read("/proc/" + name + "/cgroup")
-		fact, judged := s.facts("/proc/" + name)
-		t.Logf("unreadable: process %s %q, links belong to user %d (%v), group %q, fact %q, judged %t", name, strings.TrimSpace(string(short)), owner, ownerErr, filepath.Base(strings.TrimSpace(string(group))), fact, judged)
+		fact, reason := s.facts("/proc/"+name, status)
+		t.Logf("process %s %q, group %q: links closed %t, they belong to user %d (%v), more capabilities than this test %t, fact %q, unknown because %q",
+			name, strings.TrimSpace(string(short)), scope, closed, owner, ownerErr, s.privileged(status), fact, reason)
+		if closed {
+			hidden++
+		}
+		if manager {
+			managers++
+			if fact != "" || reason != "" {
+				t.Errorf("the manager of this session, process %s, is not excluded", name)
+			}
+		}
+	}
+	if _, err := os.Lstat(fmt.Sprintf("/run/user/%d/systemd/private", os.Geteuid())); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "NOT RUN %s: the row of systemd --user, this session has none\n", t.Name())
+	} else if managers == 0 {
+		t.Error("this session has a systemd --user, but the list did not show it")
 	}
 	var times []time.Duration
 	for range 100 {

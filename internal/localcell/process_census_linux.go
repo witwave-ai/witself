@@ -45,6 +45,7 @@ const (
 	censusReasonNamespace  = "process_namespace"
 	censusReasonRestricted = "proc_restricted"
 	censusReasonProcess    = "process_unreadable"
+	censusReasonPrivileged = "process_privileged" // it may do more than the command, which can be so in another kind of session
 )
 
 // censusResult never carries a path or a command line. Found has PID, Identity
@@ -69,6 +70,7 @@ type processSurvey struct {
 	root   string
 	uid    uint32
 	self   int
+	owned  Binaries       // the programs of the cell, which may lie outside the root
 	family map[int]string // the command and its callers, by identity
 }
 
@@ -80,7 +82,11 @@ type processSurvey struct {
 // answer. The locks also exclude a child between its fork and its exec, which
 // still holds copies of them.
 func (c *Cell) processCensus(ctx context.Context) (censusResult, error) {
-	return (&processSurvey{proc: processCensusProc{}, root: c.cfg.Root, uid: uint32(os.Geteuid()), self: os.Getpid()}).run(ctx)
+	return c.processSurvey(processCensusProc{}).run(ctx)
+}
+
+func (c *Cell) processSurvey(proc processCensusReader) *processSurvey {
+	return &processSurvey{proc: proc, root: c.cfg.Root, uid: uint32(os.Geteuid()), self: os.Getpid(), owned: c.cfg.Binaries}
 }
 
 func (s *processSurvey) run(ctx context.Context) (censusResult, error) {
@@ -175,7 +181,7 @@ func (s *processSurvey) look(ctx context.Context, pid int) (censusResult, int, e
 		if err != nil || !ok || identityErr != nil {
 			return unknown, 0, nil
 		}
-		fact, judged := s.facts(dir)
+		fact, reason := s.facts(dir, status)
 		after, still, err := s.proc.identity(pid)
 		switch {
 		case err != nil:
@@ -183,7 +189,8 @@ func (s *processSurvey) look(ctx context.Context, pid int) (censusResult, int, e
 		case still && after != identity:
 		case alive && fact != "":
 			return censusResult{Answer: censusFound, PID: pid, Identity: identity, Fact: fact}, parent, nil
-		case still && !judged:
+		case still && reason != "":
+			unknown.Reason = reason
 			return unknown, 0, nil
 		default:
 			return censusResult{Answer: censusEmpty}, parent, nil
@@ -193,13 +200,7 @@ func (s *processSurvey) look(ctx context.Context, pid int) (censusResult, int, e
 
 // owner reads from a status file whether its real or effective user is this one.
 func (s *processSurvey) owner(status []byte) (ours bool, parent int, ok bool) {
-	field := func(key string) []string {
-		// The kernel escapes a line end in the name of a program.
-		_, rest, _ := bytes.Cut(status, []byte("\n"+key+":"))
-		line, _, _ := bytes.Cut(rest, []byte("\n"))
-		return strings.Fields(string(line))
-	}
-	uids, parents, uid := field("Uid"), field("PPid"), strconv.FormatUint(uint64(s.uid), 10)
+	uids, parents, uid := statusField(status, "Uid"), statusField(status, "PPid"), strconv.FormatUint(uint64(s.uid), 10)
 	if len(uids) != 4 || len(parents) != 1 {
 		return false, 0, false
 	}
@@ -207,28 +208,69 @@ func (s *processSurvey) owner(status []byte) (ours bool, parent int, ok bool) {
 	return uids[0] == uid || uids[1] == uid, parent, err == nil
 }
 
+// statusField reads a line; the kernel escapes a line end in a program's name.
+func statusField(status []byte, key string) []string {
+	_, rest, _ := bytes.Cut(status, []byte("\n"+key+":"))
+	line, _, _ := bytes.Cut(rest, []byte("\n"))
+	return strings.Fields(string(line))
+}
+
+// privileged proves why links of this user are refused: nobody may look into a
+// process whose permitted capabilities are not all his own. The manager of a login
+// session is one, systemd --user with CAP_WAKE_ALARM; what it starts is not.
+func (s *processSurvey) privileged(status []byte) bool {
+	own, err := s.proc.read("/proc/" + strconv.Itoa(s.self) + "/status")
+	theirs, known := permittedCapabilities(status)
+	ours, ownKnown := permittedCapabilities(own)
+	return err == nil && known && ownKnown && theirs&^ours != 0
+}
+
+func permittedCapabilities(status []byte) (uint64, bool) {
+	set, err := strconv.ParseUint(strings.Join(statusField(status, "CapPrm"), " "), 16, 64)
+	return set, err == nil
+}
+
 // facts judges a process of this user. The working folder names all that the
 // installation starts, also through an exec and after postgres has replaced its
 // command line. The program names what was started from elsewhere, and the
 // arguments a postgres that has not entered its folder yet. Open files, mapped
 // files and the root folder cost more and name nothing that these leave out.
-func (s *processSurvey) facts(dir string) (fact string, judged bool) {
+func (s *processSurvey) facts(dir string, status []byte) (fact, reason string) {
+	closed := false
 	for _, link := range []struct{ name, fact string }{{"/cwd", censusFactFolder}, {"/exe", censusFactProgram}} {
 		// The kernel marks a deleted name at its end, which leaves it in the root.
 		text, judged := s.link(dir + link.name)
-		if !judged {
-			return "", false
+		if !judged && !s.privileged(status) {
+			return "", censusReasonProcess
 		}
 		if s.inside(text) {
-			return link.fact, true
+			return link.fact, ""
 		}
+		closed = closed || !judged
 	}
 	// Every user can read a command line, so it also judges hidden links.
 	command, err := s.proc.read(dir + "/cmdline")
-	if s.named(command) {
-		return censusFactArgument, true
+	complete := err == nil && len(command) <= processCensusLimit
+	switch {
+	case s.named(command):
+		return censusFactArgument, ""
+	case closed && (!complete || !s.foreign(command)):
+		return "", censusReasonPrivileged
+	case !complete && !processGone(err):
+		return "", censusReasonProcess
 	}
-	return "", (err == nil || processGone(err)) && len(command) <= processCensusLimit
+	return "", ""
+}
+
+// foreign excludes a privileged process by its command line, which names nothing
+// of the cell. All that a cell starts names the root in an argument or has the
+// absolute path of one of its programs as the first, until postgres puts a title
+// in its place. So a title, a relative name and an empty line exclude nothing.
+func (s *processSurvey) foreign(command []byte) bool {
+	argument, _, _ := bytes.Cut(command, []byte{0})
+	first := string(argument)
+	return bytes.HasSuffix(command, []byte{0}) && filepath.IsAbs(first) &&
+		filepath.Dir(first) != filepath.Clean(s.owned.PostgresDir) && first != s.owned.Server && first != s.owned.Worker
 }
 
 // link reads a link of a process of this user, or nothing when it ends or is not
@@ -253,7 +295,9 @@ func (s *processSurvey) link(path string) (text string, judged bool) {
 // in the shell command of pg_ctl or behind an option.
 func (s *processSurvey) named(command []byte) bool {
 	for argument := range bytes.SplitSeq(command, []byte{0}) {
-		for _, part := range append(bytes.FieldsFunc(argument, func(r rune) bool { return strings.ContainsRune(`"'=`, r) }), argument) {
+		// The root of an installation may contain the first two marks, not the last.
+		parts := bytes.FieldsFunc(argument, func(r rune) bool { return r == '\'' || r == '=' })
+		for _, part := range append(parts, bytes.Split(argument, []byte(`"`))...) {
 			if bytes.HasPrefix(part, []byte("-")) {
 				part = part[max(0, bytes.IndexByte(part, '/')):]
 			}

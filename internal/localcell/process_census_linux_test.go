@@ -3,6 +3,7 @@
 package localcell
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ type censusFakeProcess struct {
 	command                 string // with NUL bytes between the arguments
 	hidden                  bool   // the links are refused and belong to root
 	refused                 int    // so many times links are refused although they are the user's
+	capabilities            string // the permitted ones; without a text there are none
 	zombie                  bool
 	status                  string // in place of the ordinary status file
 	fail                    map[string]error
@@ -38,6 +40,7 @@ type censusFakeProcess struct {
 type censusFake struct {
 	processesByID map[int]*censusFakeProcess
 	root          string
+	owned         Binaries
 	namespace     string
 	listErr       error
 	hideSelf      bool
@@ -93,16 +96,17 @@ func (f *censusFake) ask(path string) (*censusFakeProcess, string, error) {
 
 func (f *censusFake) read(path string) ([]byte, error) {
 	process, name, err := f.ask(path)
-	if err != nil {
+	if process == nil {
 		return nil, err
 	}
 	text := process.command
 	if name == "status" {
 		if text = process.status; text == "" {
-			text = fmt.Sprintf("Name:\tx\nState:\tS (sleeping)\nPid:\t1\nPPid:\t%d\nUid:\t%d\t%d\t7\t7\nGid:\t1\t1\t1\t1\n", process.parent, process.real, process.effective)
+			text = fmt.Sprintf("Name:\tx\nState:\tS (sleeping)\nPid:\t1\nPPid:\t%d\nUid:\t%d\t%d\t7\t7\nGid:\t1\t1\t1\t1\nCapInh:\t00000000000000ff\nCapPrm:\t%s\nCapEff:\t0000000000000000\n",
+				process.parent, process.real, process.effective, cmp.Or(process.capabilities, "0000000000000000"))
 		}
 	}
-	return []byte(text[:min(len(text), processCensusLimit+1)]), nil
+	return []byte(text[:min(len(text), processCensusLimit+1)]), err // a read can fail after its data
 }
 
 func (f *censusFake) link(path string) (string, error) {
@@ -149,7 +153,7 @@ func (f *censusFake) identity(pid int) (string, bool, error) {
 }
 
 func (f *censusFake) run(ctx context.Context) (censusResult, error) {
-	return (&processSurvey{proc: f, root: f.root, uid: censusFakeUser, self: censusFakeSelf}).run(ctx)
+	return (&processSurvey{proc: f, root: f.root, uid: censusFakeUser, self: censusFakeSelf, owned: f.owned}).run(ctx)
 }
 
 func TestProcessCensusAnswers(t *testing.T) {
@@ -203,9 +207,14 @@ func TestProcessCensusAnswers(t *testing.T) {
 		{"argument_behind_long_option", argument("x", "--pgdata="+censusFakeRoot), found(200, "s", censusFactArgument)},
 		{"argument_behind_equals", argument("env", "PGDATA="+censusFakeRoot, "postgres"), found(200, "s", censusFactArgument)},
 		{"argument_in_shell_text", argument("sh", "-c", `exec "/usr/bin/postgres" -D "`+pg+`" < "/dev/null" >> "/x" 2>&1`), found(200, "s", censusFactArgument)},
+		{"argument_in_single_quotes", argument("sh", "-c", "exec postgres -D '"+pg+"'"), found(200, "s", censusFactArgument)},
 		{"argument_with_marks", func(f *censusFake) {
 			f.root = "/home/u/it's=mine"
 			argument("postgres", "-D", f.root+"/pg")(f)
+		}, found(200, "s", censusFactArgument)},
+		{"argument_with_marks_in_shell_text", func(f *censusFake) {
+			f.root = "/home/u/it's=mine"
+			argument("/bin/sh", "-c", `exec "/usr/bin/postgres" -D "`+f.root+`/pg" < "/dev/null" >> "/x" 2>&1`)(f)
 		}, found(200, "s", censusFactArgument)},
 		{"argument_beside", argument("postgres", "-D", censusFakeRoot+" (copy)/pg", "-D"+censusFakeRoot+"2", `"`+censusFakeRoot+`-old"`), empty},
 		{"argument_below_another", argument("x", "/mnt"+pg, "-I/mnt"+pg), empty},
@@ -319,6 +328,83 @@ func TestProcessCensusAnswers(t *testing.T) {
 			}
 			if got.Answer == censusFound && f.lists > 1 && row.name != "caller_number_used_again" {
 				t.Fatalf("found only in pass %d", f.lists)
+			}
+		})
+	}
+}
+
+// A process whose links are refused although they are this user's: only when its
+// capabilities prove the reason does its command line judge it.
+func TestProcessCensusPrivileged(t *testing.T) {
+	const wake, manager = "0000000800000000", "/usr/lib/systemd/systemd\x00--user\x00"
+	const pg, programs = censusFakeRoot + "/pg", "/opt/pg/bin"
+	unknown := func(reason string) censusResult {
+		return censusResult{Answer: censusUnknown, PID: 200, Reason: reason}
+	}
+	empty, found := censusResult{Answer: censusEmpty}, censusResult{Answer: censusFound, PID: 200, Identity: "s", Fact: censusFactArgument}
+	status := func(line string) string { return "Name:\tx\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n" + line }
+	for _, row := range []struct {
+		name, theirs, ours, command string
+		set                         func(f *censusFake, self, other *censusFakeProcess)
+		want                        censusResult
+	}{
+		// Whether the capabilities are the reason.
+		{"not_contained", wake, "", manager, nil, empty},
+		{"not_contained_in_others", wake, "0000000000003000", manager, nil, empty},
+		{"partly_contained", "0000000800003000", "0000000000003000", manager, nil, empty},
+		{"contained", wake, "0000000800003000", manager, nil, unknown(censusReasonProcess)},
+		{"equal", wake, wake, manager, nil, unknown(censusReasonProcess)},
+		{"none", "", "", manager, nil, unknown(censusReasonProcess)},
+		{"missing", "", "", manager, func(_ *censusFake, _, other *censusFakeProcess) { other.status = status("CapEff:\t" + wake + "\n") }, unknown(censusReasonProcess)},
+		{"empty_line", "", "", manager, func(_ *censusFake, _, other *censusFakeProcess) { other.status = status("CapPrm:\t\n") }, unknown(censusReasonProcess)},
+		{"damaged", "000000080000000g", "", manager, nil, unknown(censusReasonProcess)},
+		{"damaged_two_numbers", wake + " 0", "", manager, nil, unknown(censusReasonProcess)},
+		{"damaged_too_long", "1" + wake, "", manager, nil, unknown(censusReasonProcess)},
+		{"own_missing", wake, "", manager, func(_ *censusFake, self, _ *censusFakeProcess) { self.status = status("") }, unknown(censusReasonProcess)},
+		{"own_unreadable", wake, "", manager, func(_ *censusFake, self, _ *censusFakeProcess) {
+			self.fail = map[string]error{"status": syscall.EIO}
+		}, unknown(censusReasonProcess)},
+		{"own_damaged", wake, "-", manager, nil, unknown(censusReasonProcess)},
+		{"readable_member", wake, "", "postgres: checkpointer ", func(_ *censusFake, _, other *censusFakeProcess) { other.refused, other.cwd = 0, pg },
+			censusResult{Answer: censusFound, PID: 200, Identity: "s", Fact: censusFactFolder}},
+
+		// The command line of a process with that proof.
+		{"names_the_root", wake, "", "/usr/bin/postgres\x00-D\x00" + pg + "\x00", nil, found},
+		{"program_of_the_root", wake, "", censusFakeRoot + "/payload/g/server\x00serve\x00", nil, found},
+		{"shell_text", wake, "", "/bin/sh\x00-c\x00exec \"/usr/bin/postgres\" -D \"" + pg + "\"\x00", nil, found},
+		{"beside", wake, "", censusFakeRoot + "2/payload/g/server\x00serve\x00", nil, empty},
+		{"title", wake, "", "postgres: checkpointer \x00\x00\x00", nil, unknown(censusReasonPrivileged)},
+		{"empty", wake, "", "", nil, unknown(censusReasonPrivileged)},
+		{"empty_first", wake, "", "\x00/usr/bin/x\x00", nil, unknown(censusReasonPrivileged)},
+		{"relative", wake, "", "bin/x\x00/usr/bin/x\x00", nil, unknown(censusReasonPrivileged)},
+		{"login_shell", wake, "", "-bash\x00", nil, unknown(censusReasonPrivileged)},
+		{"open_end", wake, "", "/usr/bin/x\x00--long", nil, unknown(censusReasonPrivileged)},
+		{"past_limit", wake, "", "/usr/bin/x\x00" + strings.Repeat("x", processCensusLimit-11) + "\x00" + pg + "\x00", nil, unknown(censusReasonPrivileged)}, // cut after a NUL
+		{"unreadable", wake, "", manager, func(_ *censusFake, _, other *censusFakeProcess) {
+			other.fail = map[string]error{"cmdline": syscall.EIO}
+		}, unknown(censusReasonPrivileged)},
+		{"ended", wake, "", manager, func(f *censusFake, _, other *censusFakeProcess) {
+			other.fail = map[string]error{"cmdline": syscall.ESRCH}
+			censusFakeAtIdentity(f, 2, func() { delete(f.processesByID, 200) })
+		}, empty},
+
+		// A cell whose programs lie outside its root starts them without naming it.
+		{"own_postgres_program", wake, "", programs + "/psql\x00-c\x00SELECT 1\x00", nil, unknown(censusReasonPrivileged)},
+		{"own_postgres_folder_unclean", wake, "", programs + "/psql\x00", func(f *censusFake, _, _ *censusFakeProcess) { f.owned.PostgresDir = "/opt//pg/bin/" }, unknown(censusReasonPrivileged)},
+		{"own_server", wake, "", "/opt/server\x00serve\x00", nil, unknown(censusReasonPrivileged)},
+		{"own_worker", wake, "", "/opt/worker\x00serve\x00", nil, unknown(censusReasonPrivileged)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newCensusFake()
+			f.owned = Binaries{PostgresDir: programs, Server: "/opt/server", Worker: "/opt/worker"}
+			self, other := f.processesByID[censusFakeSelf], censusFakeOwn("/", "/usr/bin/x")
+			self.capabilities, other.capabilities, other.command, other.refused = row.ours, row.theirs, row.command, 1000
+			f.processesByID[200] = other
+			if row.set != nil {
+				row.set(f, self, other)
+			}
+			if got, err := f.run(t.Context()); err != nil || got != row.want {
+				t.Fatalf("the census said %+v (%v), want %+v", got, err, row.want)
 			}
 		})
 	}
