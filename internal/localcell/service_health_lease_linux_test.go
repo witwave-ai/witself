@@ -219,8 +219,8 @@ func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) he
 
 // Both supervisor health branches return the operation's own cut before the
 // circuit writes; a health deadline that cut the read while the operation was
-// live keeps the ordinary failure accounting, and the same cut after the
-// operation ended keeps the parent's stop-refusal path.
+// live keeps the ordinary failure accounting. After the end of the host the
+// same cut returns that end and leaves the descriptor as it was.
 func TestSupervisorHealthLeaseCut(t *testing.T) {
 	for _, phase := range []struct {
 		name   string
@@ -283,8 +283,8 @@ func TestSupervisorHealthLeaseCut(t *testing.T) {
 					requireServiceLease(t, s.status.State == "backoff", "independent health deadline lost its backoff")
 					requireServiceLease(t, !s.running, "stopped unhealthy tree remained running")
 				default:
-					requireServiceLease(t, err == nil, "ended foreign deadline returned an error")
-					requireServiceLease(t, s.status.Reason == "service_stop_refused", "ended foreign deadline lost its stop refusal")
+					requireServiceLease(t, err == context.Canceled, "ended foreign deadline did not return the end of the host")
+					requireServiceLease(t, s.status.Reason != "service_stop_refused", "ended foreign deadline refused a stop")
 					requireServiceLease(t, s.running == (phase.starts == 0), "ended foreign deadline changed the running bit")
 				}
 				stops, failures := 0, 0
@@ -293,7 +293,7 @@ func TestSupervisorHealthLeaseCut(t *testing.T) {
 				}
 				requireServiceLease(t, *f.stops == stops, "health changed the stop hook's count")
 				requireServiceLease(t, len(s.record.Failures) == failures, "health changed the circuit's failures")
-				requireServiceLease(t, after.Faulted == (end == "hook_deadline_then_stop"), "health changed the durable stop-refusal decision")
+				requireServiceLease(t, reflect.DeepEqual(after, f.d), "health changed the service descriptor")
 			})
 		}
 	}

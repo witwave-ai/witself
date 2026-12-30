@@ -275,6 +275,7 @@ func TestServiceFailureSiteSourceContract(t *testing.T) {
 	}`,
 			`return serviceFailureAt(writeAtomic(s.cell.path("service", "supervisor.json"), s.record, nil), "supervisor_save")`,
 			`func (s *supervisor) call(ctx context.Context, operation string, hook func(context.Context) error) (result error) {
+	defer func() { s.hostCut = serviceHostEnded(ctx) && errors.Is(result, ctx.Err()) }()
 	// No operation receipt may claim a hook which never ran.
 	if err := ctx.Err(); err != nil {
 		if cancellation := serviceControlCancellation(ctx); cancellation != nil {

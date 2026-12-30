@@ -1425,7 +1425,7 @@ var maintenanceHostSupervisorPins = map[string]string{
 			if errors.Is(err, ErrLocked) {
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		s.running = false
 		return s.failAfterMaintenanceObservation(ctx)
@@ -1475,7 +1475,7 @@ var maintenanceHostSupervisorPins = map[string]string{
 				s.running = true
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		return s.failAfterMaintenanceObservation(ctx)
 	}
@@ -1500,7 +1500,7 @@ var maintenanceHostSupervisorPins = map[string]string{
 				s.running = true
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		return s.failAfterMaintenanceObservation(ctx)
 	}

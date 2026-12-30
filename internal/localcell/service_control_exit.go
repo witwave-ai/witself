@@ -319,7 +319,12 @@ func (s *supervisor) finishHostExit(ctx context.Context, delivered <-chan struct
 			WriteServiceHostFailure(output, lastStop, "unknown")
 		}
 		s.status.HostExit = "refused"
-		_ = s.fault(context.WithoutCancel(ctx), "service_stop_refused")
+		// The end of the host is no refusal either: not of a stop that it cut,
+		// that was still waiting its turn, or that had already succeeded.
+		unanswered := s.hostCut || serviceContentionOnly(lastStop) || serviceStopPermitsHostExit(lastStop)
+		if !serviceHostEnded(ctx) || !unanswered || s.shutdownBlocked {
+			_ = s.fault(context.WithoutCancel(ctx), "service_stop_refused")
+		}
 		return false
 	}
 	s.running = false

@@ -105,6 +105,7 @@ type supervisor struct {
 	startupFaulted       bool
 	completingStop       bool
 	queryStep            bool
+	hostCut              bool
 	admittedGeneration   string
 }
 
@@ -525,6 +526,7 @@ func (s *supervisor) tick(ctx context.Context) error {
 // call also fences transitions between hooks within a tick. Retaining the
 // active label on cancellation identifies the interrupted phase at shutdown.
 func (s *supervisor) call(ctx context.Context, operation string, hook func(context.Context) error) (result error) {
+	defer func() { s.hostCut = serviceHostEnded(ctx) && errors.Is(result, ctx.Err()) }()
 	// No operation receipt may claim a hook which never ran.
 	if err := ctx.Err(); err != nil {
 		if cancellation := serviceControlCancellation(ctx); cancellation != nil {
@@ -727,7 +729,7 @@ func (s *supervisor) step(ctx context.Context) (result error) {
 			if errors.Is(err, ErrLocked) {
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		s.running = false
 		return s.failAfterMaintenanceObservation(ctx)
@@ -777,7 +779,7 @@ func (s *supervisor) step(ctx context.Context) (result error) {
 				s.running = true
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		return s.failAfterMaintenanceObservation(ctx)
 	}
@@ -802,7 +804,7 @@ func (s *supervisor) step(ctx context.Context) (result error) {
 				s.running = true
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		return s.failAfterMaintenanceObservation(ctx)
 	}
@@ -906,6 +908,27 @@ func (s *supervisor) fault(ctx context.Context, reason string) error {
 		return s.busy()
 	}
 	return err
+}
+
+// refuseStop records a refused stop. The end of the host is no evidence about
+// the cell: a stop that it cut was not refused, and the shutdown that follows
+// stops the cell under its own bound. On Windows such a stop is unknown, and
+// call has already latched it.
+func (s *supervisor) refuseStop(ctx context.Context) error {
+	if s.hostCut {
+		return ctx.Err()
+	}
+	return s.fault(ctx, "service_stop_refused")
+}
+
+// serviceHostEnded tells the end of the host from a caller that left. The
+// host's end reaches a command only after the host's own context has ended.
+func serviceHostEnded(ctx context.Context) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	_, abandoned := serviceControlCancellation(ctx).(*serviceControlClientCancellation)
+	return !abandoned
 }
 
 // A disconnected command keeps its typed cut for the Go caller while the
