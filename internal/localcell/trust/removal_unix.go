@@ -396,6 +396,8 @@ func (r *Removal) deleteDescriptor() error {
 	return nil
 }
 
+// The folders are gone durably before a later step deletes the file that
+// explains them: without the manifest a folder that came back would refuse for good.
 func (r *Removal) deleteDirectories(names []string) error {
 	for _, name := range names {
 		if _, err := r.tree.Lstat(name); errors.Is(err, os.ErrNotExist) {
@@ -410,7 +412,7 @@ func (r *Removal) deleteDirectories(names []string) error {
 			return err
 		}
 	}
-	return nil
+	return r.view.dir.Sync()
 }
 
 func (r *Removal) deleteManifest() error {

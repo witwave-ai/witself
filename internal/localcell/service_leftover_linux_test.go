@@ -88,6 +88,8 @@ func serviceLeftoverStartChild(t *testing.T, dir string, hidden bool) (int, func
 		_ = cmd.Wait()
 	})
 	t.Cleanup(finish)
+	stuck := time.AfterFunc(time.Minute, func() { _ = cmd.Process.Kill() })
+	defer stuck.Stop()
 	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || line != "ready\n" {
 		t.Fatal("leftover child failed its ready handshake")
 	}
@@ -405,9 +407,7 @@ func TestServiceLeftoverFirstStart(t *testing.T) {
 				if serviceLeftoverStartup(t.Context(), c) != nil {
 					t.Fatal("first startup did not pass reconciliation, repair and stop")
 				}
-				if name == "older" {
-					repairFaultPresent(t, c, "run/postgres.json", false)
-				}
+				repairFaultPresent(t, c, "run/postgres.json", name == "current_alone")
 			}
 			serviceLeftoverBoot(t, c, boot)
 		})

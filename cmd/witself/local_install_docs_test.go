@@ -162,6 +162,9 @@ func TestLocalInstallGuide(t *testing.T) {
 		{"### `witself local remove`", "### `witself local start`", []string{
 			"If another installation lies inside this one, removal answers `foreign_content` before it changes anything. Remove the inner installation first.",
 			"Then delete the inner folder by hand, which deletes the inner cell's database and checkpoints for good, and run the outer removal again.",
+			"This also deletes the files that the outer cell keeps in that folder, and the outer cell may not run afterwards, so do it only if both cells are to go.",
+			"If the removal of the inner one answers `unreadable`, first run it again with the `witself` that installed it, or a newer one. If the answer stays, the folder is damaged, or it was copied or moved there. Move it out of this installation, and then run the outer removal again.",
+			"After a power cut, removal can keep answering `busy` or `failed` because of that file, although no program of this cell runs. Then start the cell once with `witself local start`, after `witself local repair` if status shows `faulted`, stop it with Ctrl-C, and run the removal again. If a removal of this cell was already cut off, do not start it.",
 			"`manager_unavailable`, `service_binding_unreadable`, `service_conflict`,",
 			"Only one removal can change an installation at a time. If another `witself local remove` reaches the installation while the first is still stopping or deleting it, even while that one is suspended, it changes nothing and ends with `busy`. An earlier check can end it with another of the reasons above. Let the first removal end, and run the command again if the installation is still there.",
 			"`service_binding_unreadable` means that the removal had to settle this cell first, because a process with a number that this installation recorded still ran without its host or an operation on the cell was open, and that what stands at `binding.json` in the folder `service` is not a private file of this user or could not be read. Nothing was changed.",
@@ -207,6 +210,7 @@ func TestLocalInstallGuide(t *testing.T) {
 			"or a stopped cell whose database directory or whose file `pg/PG_VERSION` is gone.",
 			"A removal that was cut off before that can still show `stopped`.",
 			"`faulted` means that the service recorded a fault", "No other state has a message.",
+			"An older `witself` can answer `unreadable` for an installation that is whole.",
 		}},
 		{"**When a launch is refused.**", "**Check the saved route after either launch.**", []string{
 			"stopped for good as `faulted`. End its service host, then clear the fault with [`witself local repair`](#witself-local-repair)",
