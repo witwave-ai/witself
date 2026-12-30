@@ -322,6 +322,11 @@ func inertRefusalFixture(t *testing.T) stagedHost {
 
 func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string) {
 	t.Helper()
+	return stageHostWithAlternate(t, binary, alternate, "")
+}
+
+func stageHostWithAlternate(t *testing.T, binary string, alternate bool, alternateBinary string) (stagedHost, string) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		return inertRefusalFixture(t), ""
 	}
@@ -444,6 +449,13 @@ func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string)
 	if alternate {
 		set.ReleaseSequence++
 		set.ReleaseTag = "v1.2.4"
+		if alternateBinary != "" {
+			image, err := os.ReadFile(alternateBinary)
+			if err != nil {
+				t.Fatal("could not read the alternate host fixture")
+			}
+			archives = hostArchives(t, &set, image)
+		}
 		other := stage()
 		return fixture, filepath.Join(root, "payload", other.Name, "server", "server", "witself-server")
 	}

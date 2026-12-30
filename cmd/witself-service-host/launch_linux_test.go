@@ -411,22 +411,7 @@ func TestHostRefusals(t *testing.T) {
 					t.Fatal("P7 could not activate the second generation")
 				}
 			case "pending", "faulted":
-				editRefusalJournal(t, fixture, func(journal, active map[string]any) {
-					next := journal["generations"].(map[string]any)[filepath.Base(alternateDir)].(map[string]any)
-					next["state"] = "activating"
-					next["predecessor"] = map[string]any{
-						"generation": fixture.generation, "activation_revision": active["activation_revision"],
-					}
-					if row.name == "faulted" {
-						next["state"] = "faulted"
-						next["update_binding"] = strings.Repeat("d", 64)
-						revision, err := strconv.ParseUint(journal["revision"].(json.Number).String(), 10, 64)
-						if err != nil {
-							t.Fatal("P9 could not read journal revision")
-						}
-						journal["revision"] = revision + 2
-					}
-				})
+				setHostHandoffTransition(t, fixture, alternate, row.name == "faulted", row.name == "faulted")
 				if row.name == "faulted" && os.Remove(descriptor) != nil {
 					t.Fatal("P9 could not remove the descriptor")
 				}
@@ -507,6 +492,28 @@ func changeHostDescriptor(t *testing.T, fixture stagedHost, field string) {
 	if err != nil || os.WriteFile(path, data, 0600) != nil {
 		t.Fatal("could not change descriptor")
 	}
+}
+
+func setHostHandoffTransition(t *testing.T, f stagedHost, alternate string, faulted, bound bool) {
+	t.Helper()
+	editRefusalJournal(t, f, func(journal, active map[string]any) {
+		next := journal["generations"].(map[string]any)[alternateHostGeneration(alternate)].(map[string]any)
+		next["state"] = "activating"
+		next["predecessor"] = map[string]any{
+			"generation": f.generation, "activation_revision": active["activation_revision"],
+		}
+		if faulted {
+			next["state"] = "faulted"
+			revision, err := strconv.ParseUint(journal["revision"].(json.Number).String(), 10, 64)
+			if err != nil {
+				t.Fatal("could not read the fixture journal revision")
+			}
+			journal["revision"] = revision + 2
+		}
+		if bound {
+			next["update_binding"] = strings.Repeat("d", 64)
+		}
+	})
 }
 
 func writeHostBinding(t *testing.T, root string, record servicebinding.Record) {

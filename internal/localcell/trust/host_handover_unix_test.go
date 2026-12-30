@@ -178,6 +178,9 @@ func TestHostHandoverReceipt(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			receipt := base
 			receipt.Host, receipt.Args = row.path, row.args
+			if ok := handoverReceipt(root, &receipt); ok != row.ok {
+				t.Fatalf("H3 %s receipt accepted = %t, want %t", row.name, ok, row.ok)
+			}
 			got, err := checkHandover(root, before, &receipt)
 			if row.ok {
 				requireHandoverStart(t, got, err, row.path)
@@ -231,6 +234,9 @@ func TestHostHandoverFile(t *testing.T) {
 				before, err := os.Lstat(nameOnDisk)
 				if err != nil || before.Size() != tooLarge {
 					t.Fatal("sparse file did not reach the required size")
+				}
+				if identity, err := readHostIdentity(nameOnDisk); identity != (HostIdentity{}) || reasonOf(err) != ReasonPayloadIdentity {
+					t.Fatalf("H4 sparse identity was %s, want %s with a zero identity", reasonOf(err), ReasonPayloadIdentity)
 				}
 				got, err := checkHandover(root, handoverJournalFixture(t, root), &receipt)
 				requireRunningRefusal(t, "H4 sparse", got, err, ReasonHandoverFailed)
@@ -319,6 +325,7 @@ func TestHostHandoverSecondRead(t *testing.T) {
 	}{
 		{"missing_record", "", ReasonInstallationInvalid},
 		{"broken_journal", "{", ReasonStateInvalid},
+		{"damaged_target_and_broken_journal", "{", ReasonHandoverFailed},
 		{"version_one", "{\"version\":1}", ReasonInstallationOutdated},
 		{"whitespace", "", ""},
 	} {
@@ -340,6 +347,16 @@ func TestHostHandoverSecondRead(t *testing.T) {
 				writeHandoverFixture(t, journal, []byte(row.raw))
 				t.Cleanup(func() { writeHandoverFixture(t, journal, genuine) })
 			}
+			if row.name == "damaged_target_and_broken_journal" {
+				original, err := os.ReadFile(own.executable)
+				if err != nil || len(original) == 0 {
+					t.Fatal("could not read the target to damage it")
+				}
+				damaged := bytes.Clone(original)
+				damaged[len(damaged)-1] ^= 1
+				writeHandoverFixture(t, own.executable, damaged)
+				t.Cleanup(func() { writeHandoverFixture(t, own.executable, original) })
+			}
 			got, err := checkHandover(root, before, receipt)
 			if row.want == "" {
 				requireHandoverStart(t, got, err, own.executable)
@@ -360,9 +377,13 @@ func TestHostHandoverReadOnly(t *testing.T) {
 	}
 	binding := filepath.Join(service, "binding.json")
 	entry := filepath.Join(root, "witself-service-host")
+	entryTarget, err := filepath.Rel(root, prior.executable)
+	if err != nil || !installationEntryShape(entryTarget) {
+		t.Fatal("could not make the relative predecessor entry text")
+	}
 	for _, name := range []string{"active", "previous", "absent", "damaged", "entry_absent", "unreadable_records"} {
 		t.Run(name, func(t *testing.T) {
-			if name != "entry_absent" && os.Symlink(prior.executable, entry) != nil {
+			if name != "entry_absent" && os.Symlink(entryTarget, entry) != nil {
 				t.Fatal("could not make the stale fixture entry")
 			}
 			if name != "entry_absent" {
@@ -373,11 +394,11 @@ func TestHostHandoverReadOnly(t *testing.T) {
 				})
 			}
 			switch name {
-			case "active", "previous", "damaged":
+			case "active", "previous", "damaged", "entry_absent":
 				bindingRaw := "{"
 				if name != "damaged" {
 					claim := own
-					if name == "previous" {
+					if name == "previous" || name == "entry_absent" {
 						claim = prior
 					}
 					bindingRaw = "{\"version\":1,\"generation\":" + strconv.Quote(claim.generation) +

@@ -92,8 +92,26 @@ func runHostHandover(t *testing.T, req Request, set trust.ComponentSet) {
 		mode := info.Mode().Perm()
 		removeMust(t, os.Chmod(s.activation.Host, mode&^0111))
 		t.Cleanup(func() { removeMust(t, os.Chmod(s.activation.Host, mode)) })
+		if tree == "" {
+			requireNativeHandoverAttempt(t, s.activation.Host)
+		}
 		requireNativeHandoverRefusal(t, s.root, entry, nativeHandoverEnvironment(t, s, "unit"), "handover_failed")
 	})
+}
+
+func requireNativeHandoverAttempt(t *testing.T, target string) {
+	t.Helper()
+	// The companion stages a copy of the native S bytes with a test-only T.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	const row = "TestHostHandoverExecutionAttempt"
+	cmd := exec.CommandContext(ctx, "go", "test", "-v", "-count=1", "-timeout=90s", "-run", "^"+row+"$", "./cmd/witself-service-host")
+	cmd.Dir = "../../.."
+	cmd.Env = append(os.Environ(), "WITSELF_TEST_NATIVE_HANDOVER_TARGET="+target)
+	out, err := cmd.Output()
+	if err != nil || !bytes.Contains(out, []byte("\n--- PASS: "+row+" (")) {
+		t.Fatal("native target did not pass the selection and replacement-attempt probe")
+	}
 }
 
 func prepareHostHandover(t *testing.T, req Request, set trust.ComponentSet, tree string) (*managedService, trust.ActivationReceipt) {
@@ -439,17 +457,7 @@ func runHealthyHandover(t *testing.T, s *managedService, relative, kind string, 
 		t.Fatal("loaded bytes did not match the activated receipt")
 	}
 	proof.recordChildren(ctx)
-	executables := map[string]string{
-		"postgres": filepath.Join(cfg.Binaries.PostgresDir, "postgres"),
-		"server":   cfg.Binaries.Server,
-		"worker":   cfg.Binaries.Worker,
-	}
-	for _, child := range proof.children {
-		image, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(child.record.PID), "exe"))
-		if err != nil || image != executables[child.record.Component] {
-			t.Fatal("a real service child did not load its activated executable")
-		}
-	}
+	proof.requireActivatedChildren(cfg.Binaries)
 	requireNativeHandoverProjection(t, s.root, relative, binding)
 	removeMust(t, syscall.Kill(-pid, syscall.SIGINT))
 	waitNativeHandover(t, p)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"golang.org/x/sys/unix"
 )
@@ -30,8 +32,11 @@ func TestMain(m *testing.M) {
 		executable, err := os.Executable()
 		if err == nil && filepath.Base(executable) == "witself-service-host" {
 			mode := os.Getenv("WITSELF_TEST_HANDOVER_STOP")
-			if mode == "images" {
+			switch mode {
+			case "images":
 				exitProbe(hostImageProbe(executable))
+			case "attempt":
+				exitProbe(hostHandoverAttemptProbe(executable))
 			}
 			if os.Args[0] == executable {
 				if slices.Equal(os.Environ(), []string{stopProbeEnv}) {
@@ -73,20 +78,14 @@ func hostStopJoinProbe() int {
 	if !writeStopProbe(os.Stdout, 'c') || !readStopProbe(os.Stdin, 's') {
 		return 2
 	}
-	started, ended := make(chan struct{}), make(chan struct{})
+	ended := make(chan struct{})
 	go func() {
-		close(started)
 		end()
 		close(ended)
 	}()
-	<-started
-	timer := time.NewTimer(150 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-ended:
+	if !waitForStopJoin(ended) {
 		_ = writeStopProbe(os.Stdout, 'e')
 		return 3
-	case <-timer.C:
 	}
 	if !writeStopProbe(os.Stdout, 'b') || !readStopProbe(os.Stdin, 'g') {
 		return 4
@@ -105,6 +104,31 @@ func hostStopJoinProbe() int {
 		return 6
 	}
 	return 0
+}
+
+func waitForStopJoin(ended <-chan struct{}) bool {
+	// The callback is still blocked on permit. Observe end blocked in
+	// notifyStops itself before allowing the callback to finish.
+	stack := make([]byte, 32*1024)
+	for {
+		select {
+		case <-ended:
+			return false
+		default:
+		}
+		n := runtime.Stack(stack, true)
+		for goroutine := range bytes.SplitSeq(stack[:n], []byte("\n\n")) {
+			header, frames, _ := bytes.Cut(goroutine, []byte{'\n'})
+			frame, _, _ := bytes.Cut(frames, []byte{'\n'})
+			if bytes.HasSuffix(header, []byte(" [chan receive]:")) && bytes.Contains(frame, []byte(".notifyStops.")) {
+				return true
+			}
+		}
+		if n == len(stack) {
+			stack = make([]byte, len(stack)*2)
+		}
+		runtime.Gosched()
+	}
 }
 
 func readStopProbe(reader io.Reader, want byte) bool {
@@ -143,77 +167,21 @@ func TestHostHandoverStop(t *testing.T) {
 		}
 	})
 	t.Run("join", func(t *testing.T) {
-		executable, err := os.Executable()
-		if err != nil {
-			t.Fatal("could not locate the test executable")
+		child, acks := startHandoverProbe(t, copyStopProbe(t), []string{stopProbeEnv}, nil)
+		waitProbeByte(t, acks, 'r')
+		if child.command.Process.Signal(syscall.SIGTERM) != nil {
+			t.Fatal("could not signal the isolated receiver")
 		}
-		raw, err := os.ReadFile(executable)
-		probe := filepath.Join(t.TempDir(), "witself-service-host")
-		if err != nil || os.WriteFile(probe, raw, 0700) != nil {
-			t.Fatal("could not copy the test executable for the stop probe")
-		}
-		acks, announce, err := os.Pipe()
-		if err != nil {
-			t.Fatal("could not open stop acknowledgments")
-		}
-		defer func() { _ = acks.Close() }()
-		defer func() { _ = announce.Close() }()
-		waitPermit, permits, err := os.Pipe()
-		if err != nil {
-			t.Fatal("could not open stop permits")
-		}
-		defer func() { _ = waitPermit.Close() }()
-		defer func() { _ = permits.Close() }()
-		deadline := time.Now().Add(hostHangLimit)
-		if acks.SetReadDeadline(deadline) != nil || permits.SetWriteDeadline(deadline) != nil {
-			t.Fatal("could not bound stop probe exchanges")
-		}
-		cmd := exec.Command(probe)
-		cmd.Env = []string{stopProbeEnv}
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		child := &stagedProcess{command: cmd, done: make(chan struct{})}
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = waitPermit, announce, &child.stderr
-		cmd.WaitDelay = hostHangLimit
-		if cmd.Start() != nil {
-			t.Fatal("could not start the isolated stop probe")
-		}
-		go func() {
-			child.err = cmd.Wait()
-			close(child.done)
-		}()
-		t.Cleanup(func() { child.stop(t) })
-		if announce.Close() != nil || waitPermit.Close() != nil {
-			t.Fatal("could not close the child's pipe ends in the parent")
-		}
-		if !readStopProbe(acks, 'r') {
-			t.Fatal("stop probe did not install notification")
-		}
-		if cmd.Process.Signal(syscall.SIGTERM) != nil || !readStopProbe(acks, 'c') {
-			t.Fatal("isolated receiver did not enter its cancellation callback")
-		}
-		if !writeStopProbe(permits, 's') || !readStopProbe(acks, 'b') {
-			t.Fatal("end did not wait for the receiving goroutine while cancellation was blocked")
-		}
-		if !writeStopProbe(permits, 'g') || !readStopProbe(acks, 'd') {
-			t.Fatal("end did not return with the context cancelled after the receiver was released")
-		}
+		waitProbeByte(t, acks, 'c')
+		writeProbePermit(t, child, 's')
+		waitProbeByte(t, acks, 'b')
+		permitProbe(t, child)
+		waitProbeByte(t, acks, 'd')
 		assertHostResult(t, child.wait(t), 0, "", "")
+		checkProbeOutputEnd(t, acks)
 	})
 
 	t.Run("quiet", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		stops, end := notifyStops(cancel)
-		end()
-		end()
-		if ctx.Err() != nil {
-			t.Fatal("ending a quiet notification cancelled the start")
-		}
-		select {
-		case <-stops:
-			t.Fatal("ending a quiet notification closed or filled the stop channel")
-		default:
-		}
 		for _, name := range []string{"error", "nil"} {
 			t.Run(name, func(t *testing.T) { requireExecutionProbe(t, "quiet_"+name) })
 		}
@@ -241,14 +209,20 @@ func TestHostHandoverStop(t *testing.T) {
 		for _, name := range []string{"single", "repeated"} {
 			t.Run(name, func(t *testing.T) {
 				f := activateHostHandover(t, binary)
-				child := observeStopped(t, f.stagedHost, f.entry)
+				seenShutdown := make(chan struct{})
+				var stderr io.Writer
+				if name == "repeated" {
+					stderr = &shutdownReceiptProbe{started: seenShutdown}
+				}
+				child := startStagedHostWithStderr(t, f.entry, hostEnvironment(t, "local"), nil, stderr, f.root)
+				waitForStopped(t, f.stagedHost, child)
 				checkHandoverImage(t, child, f.next.Host, f.entry)
 				requireHandoverBusy(t, f.root)
 				if name == "single" {
 					stopHandoverHost(t, f.root, child, syscall.SIGTERM)
 					return
 				}
-				repeatHandoverStops(t, f.root, child)
+				repeatHandoverStops(t, f.root, child, seenShutdown)
 			})
 		}
 	})
@@ -361,8 +335,13 @@ func waitProbeByte(t *testing.T, acks *os.File, want byte) {
 
 func permitProbe(t *testing.T, child *stagedProcess) {
 	t.Helper()
-	if child.permit.SetWriteDeadline(time.Now().Add(hostHangLimit)) != nil || !writeStopProbe(child.permit, 'g') {
-		t.Fatal("could not release the handover barrier")
+	writeProbePermit(t, child, 'g')
+}
+
+func writeProbePermit(t *testing.T, child *stagedProcess, permit byte) {
+	t.Helper()
+	if child.permit.SetWriteDeadline(time.Now().Add(hostHangLimit)) != nil || !writeStopProbe(child.permit, permit) {
+		t.Fatalf("could not send handover permit %q", permit)
 	}
 }
 
@@ -411,6 +390,14 @@ func hostExecutionProbe(mode, executable string) int {
 	case "quiet_error", "quiet_nil", "after_looks":
 		stops, end := notifyStops(cancel)
 		end()
+		if mode != "after_looks" {
+			end()
+			select {
+			case <-stops:
+				return 101
+			default:
+			}
+		}
 		calls := 0
 		err := handOver(ctx, stops, executable, func(string, []string, []string) error {
 			calls++
@@ -575,7 +562,31 @@ func probeDescriptorFallback(mode string) int {
 	return 0
 }
 
-func repeatHandoverStops(t *testing.T, root string, child *stagedProcess) {
+type shutdownReceiptProbe struct {
+	pending []byte
+	started chan struct{}
+}
+
+func (probe *shutdownReceiptProbe) Write(data []byte) (int, error) {
+	if probe.started == nil {
+		return len(data), nil
+	}
+	probe.pending = append(probe.pending, data...)
+	for {
+		line, rest, complete := bytes.Cut(probe.pending, []byte{'\n'})
+		if !complete {
+			return len(data), nil
+		}
+		probe.pending = rest
+		if bytes.HasPrefix(line, []byte("service_shutdown ")) {
+			close(probe.started)
+			probe.started, probe.pending = nil, nil
+			return len(data), nil
+		}
+	}
+}
+
+func repeatHandoverStops(t *testing.T, root string, child *stagedProcess, started <-chan struct{}) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), hostHangLimit)
 	defer cancel()
@@ -592,7 +603,17 @@ func repeatHandoverStops(t *testing.T, root string, child *stagedProcess) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	defer func() { _ = owner.Close() }()
-	for range 11 {
+	if child.command.Process.Signal(syscall.SIGTERM) != nil {
+		t.Fatal("could not request replacement shutdown")
+	}
+	select {
+	case <-started:
+	case <-child.done:
+		t.Fatal("replacement exited before acknowledging shutdown")
+	case <-time.After(hostHangLimit):
+		t.Fatal("replacement did not acknowledge shutdown while the owner lock was held")
+	}
+	for range 10 {
 		if child.command.Process.Signal(syscall.SIGTERM) != nil {
 			t.Fatal("replacement exited during repeated signals")
 		}
@@ -731,8 +752,11 @@ func TestHostHandoverUnitIdentity(t *testing.T) {
 			f := activateHostHandover(t, probe)
 			wrong, empty, correct := "lc_abcdefghijklmnox", "", handoverInstallation
 			id := map[string]*string{"wrong": &wrong, "empty": &empty, "damaged": &wrong, "correct": &correct}[name]
-			if name == "damaged" && os.Remove(f.next.Host) != nil {
-				t.Fatal("could not remove the activated host")
+			if name == "damaged" {
+				if os.Chmod(f.next.Host, 0400) != nil {
+					t.Fatal("could not prevent executing the activated host")
+				}
+				requireHandoverExecutionAttempt(t, f)
 			}
 			before := fixtureTree(t, f.root)
 			child, acks, identity := startImageBarriers(t, f, id)
@@ -759,6 +783,51 @@ func TestHostHandoverUnitIdentity(t *testing.T) {
 	}
 }
 
+type handoverFileIdentity struct {
+	device, inode uint64
+	owner, group  uint32
+	mode          fs.FileMode
+}
+
+func handoverFileIdentities(t *testing.T, f hostHandoverFixture) map[string]handoverFileIdentity {
+	t.Helper()
+	identities := make(map[string]handoverFileIdentity)
+	for name, path := range map[string]string{
+		"entry":            f.entry,
+		"binding":          filepath.Join(f.root, "service", servicebinding.FileName),
+		"descriptor":       filepath.Join(f.root, "service", "descriptor.json"),
+		"predecessor host": f.host,
+		"activated host":   f.next.Host,
+	} {
+		info, err := os.Lstat(path)
+		if name == "binding" && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("could not stat the handover %s", name)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatalf("could not read the handover %s identity", name)
+		}
+		identities[name] = handoverFileIdentity{stat.Dev, stat.Ino, stat.Uid, stat.Gid, info.Mode()}
+	}
+	return identities
+}
+
+func assertHandoverFileIdentities(t *testing.T, f hostHandoverFixture, before map[string]handoverFileIdentity) {
+	t.Helper()
+	after := handoverFileIdentities(t, f)
+	for name, identity := range before {
+		if after[name] != identity {
+			t.Errorf("service host changed the identity of the handover %s", name)
+		}
+	}
+	if len(before) != len(after) {
+		t.Error("service host changed the presence of a handover file")
+	}
+}
+
 func TestHostHandoverTree(t *testing.T) {
 	t.Setenv("WITSELF_RUNTIME", "local")
 	probe := copyStopProbe(t)
@@ -767,8 +836,10 @@ func TestHostHandoverTree(t *testing.T) {
 			f := activateHostHandover(t, probe)
 			setHandoverBinding(t, f, name)
 			before := fixtureTree(t, f.root)
+			identities := handoverFileIdentities(t, f)
 			child, acks, identity := startImageBarriers(t, f, nil)
 			reachActivatedBarrier(t, f, child, acks, identity)
+			assertHandoverFileIdentities(t, f, identities)
 			assertFixtureTree(t, f.root, before)
 			requireHostLockFree(t, f.root)
 			permitProbe(t, child)
@@ -780,6 +851,7 @@ func TestHostHandoverTree(t *testing.T) {
 				assertFixtureTree(t, f.root, before)
 				requireHostLockFree(t, f.root)
 			}
+			assertHandoverFileIdentities(t, f, identities)
 			checkProbeOutputEnd(t, acks)
 		})
 	}
