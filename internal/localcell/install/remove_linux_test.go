@@ -1425,8 +1425,12 @@ func TestRemoveIgnoresBinding(t *testing.T) {
 		removeMust(t, err)
 		removePairBinding(t, r.Root, pairs.Active)
 		checkJournal := watchRemovalJournal(t, r.Root)
+		bindingOpens := watchRemovalOpens(t, filepath.Join(r.Root, "service", servicebinding.FileName))
 		removeGone(t, r, "account")
 		checkJournal(0)
+		if got := bindingOpens(); got != 0 {
+			t.Fatalf("removal opened the binding %d times, want 0", got)
+		}
 	})
 	rows := append([]removeForeign{{"none", func(*testing.T, string) {}}}, removeForeignBindings()...)
 	for _, foreign := range rows {

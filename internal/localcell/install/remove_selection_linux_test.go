@@ -81,7 +81,7 @@ func removeCorruptGeneration(t *testing.T, root, generation string) {
 	}
 }
 
-// Create the journal cut before the third activation commits. The third
+// Create the journal cut before the next activation commits. The next
 // generation's immutable staging anchor comes from its real staged set.
 func removeLeaveActivationIntent(t *testing.T, root string, activateNext func() localcell.ServicePayload) {
 	t.Helper()
@@ -109,7 +109,7 @@ func removeLeaveActivationIntent(t *testing.T, root string, activateNext func() 
 
 // Each checked generation installs its own executable. Its path identifies the
 // invocation even after the installation has been deleted.
-func removePairFixture(t *testing.T) (RemoveRequest, *removeManager, func() localcell.ServicePayload) {
+func removePairFixture(t *testing.T) (RemoveRequest, *removeManager, localcell.ServicePayload, func() localcell.ServicePayload) {
 	t.Helper()
 	r, manager := removeFixture(t)
 	removeServiceRecord(t, r.Root, "systemd-user")
@@ -117,8 +117,8 @@ func removePairFixture(t *testing.T) (RemoveRequest, *removeManager, func() loca
 printf '%s %s %s\n' "$0" "$1" "$3" >> "$3/../../stop-programs"
 read -r pid < "$3/postmaster.pid" && kill "$pid"
 `
-	_, activateNext := removeStageWithSuccessor(t, r.Root, map[string][]byte{"postgresql/bin/pg_ctl": []byte(pgctl)})
-	return r, manager, activateNext
+	first, activateNext := removeStageWithSuccessor(t, r.Root, map[string][]byte{"postgresql/bin/pg_ctl": []byte(pgctl)})
+	return r, manager, first, activateNext
 }
 
 func testRemoveStopPairs(t *testing.T, livePostgres func(*testing.T, string) int) {
@@ -128,10 +128,10 @@ func testRemoveStopPairs(t *testing.T, livePostgres func(*testing.T, string) int
 		"legacy_descriptor", "wrong_revision", "open_intent", "no_active", "damaged_journal", "damaged_active", "damaged_active_without_children",
 	} {
 		t.Run(name, func(t *testing.T) {
-			r, manager, activateNext := removePairFixture(t)
+			r, manager, firstPayload, activateNext := removePairFixture(t)
 			first, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
 			removeMust(t, err)
-			next := activateNext()
+			activateNext()
 			if name == "older_pair" || name == "legacy_descriptor" {
 				activateNext()
 			}
@@ -179,7 +179,10 @@ func testRemoveStopPairs(t *testing.T, livePostgres func(*testing.T, string) int
 			removeMust(t, err)
 			payload := removeEntryPayload(r.Root)
 			if name == "legacy_descriptor" {
-				payload = next
+				payload = firstPayload
+				if payload.Generation == bound.Generation || payload.Generation == pairs.Active.Generation || bound.Generation == pairs.Active.Generation {
+					t.Fatalf("fixture descriptor, binding and active generations must be distinct, got %q, %q and %q", payload.Generation, bound.Generation, pairs.Active.Generation)
+				}
 			}
 			removeDescribe(t, descriptor, payload)
 			removePairBinding(t, r.Root, bound)
@@ -218,7 +221,7 @@ func testRemoveStopPairs(t *testing.T, livePostgres func(*testing.T, string) int
 }
 
 func TestRemoveDamagedStopPrograms(t *testing.T) {
-	r, manager, activateNext := removePairFixture(t)
+	r, manager, _, activateNext := removePairFixture(t)
 	manager.registered = true
 	active := activateNext()
 	pairs, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
@@ -271,7 +274,7 @@ func TestRemoveDamagedStopPrograms(t *testing.T) {
 
 func testRemoveForeignActivationInstallation(t *testing.T) {
 	t.Helper()
-	r, _, activateNext := removePairFixture(t)
+	r, _, _, activateNext := removePairFixture(t)
 	activateNext()
 	pairs, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
 	removeMust(t, err)

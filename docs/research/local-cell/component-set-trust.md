@@ -744,12 +744,15 @@ The record is one JSON object with four members: `version` (1), `generation`,
 `record_revision` (the record's own). The journal selects the activated
 generation.
 
-When removal has to stop programs of the cell without its host, it uses the
-activated generation's programs when the installation's records and the journal
-can be verified and the binding names the activated generation or the one it
-directly replaced at that generation's activation revision. Otherwise a usable
-binding selects the generation it names. If the chosen generation cannot be
-verified, removal has no programs to stop PostgreSQL.
+When removal has to stop programs of a cell that has a service record but no
+host, it checks the binding. When the installation's structure is valid and its
+journal is settled, removal checks the binding against the activated generation
+and the one it directly replaced. A match at the named generation's activation
+revision selects the activated generation's programs. Otherwise a usable binding
+selects the generation it names. If the chosen generation cannot be verified,
+removal has no programs to stop PostgreSQL. To stop programs from an
+interrupted installation without a service record, removal looks up the
+activated generation directly.
 
 For `Republish`, a record that names the activated generation and its activation
 revision is right. One that names another pair gets the activated generation's
@@ -758,8 +761,9 @@ missing or damaged, or that names another pair and has the greatest
 `record_revision`, is written new with `record_revision` 1, but only if
 `service/descriptor.json` has the adapter `systemd-user` and names the root's
 entry as its host. The first preparation by `start` or `register` writes the
-binding and then the descriptor that names the entry. Later starts leave the
-binding as it is. `Republish` never creates the folder `service`.
+binding or finds it already written, then writes the descriptor that names the
+entry. Later starts leave the binding as it is. `Republish` never creates the
+folder `service`.
 
 `Republish` looks at the record twice. The first look stands before the entry is
 changed and only refuses. If what stands at the name is not a regular file of
@@ -783,8 +787,8 @@ inode numbers. An unreadable or invalid binding or entry also prevents
 retirement. Retirement checks the generation, host path, arguments, file size
 and SHA-256 against the saved record. `witself local repair`
 writes a damaged binding again when the `systemd-user` descriptor names the
-installation's entry. The first preparation writes the binding before publishing
-the descriptor.
+installation's entry. The first preparation writes the binding or finds it
+already written before publishing the descriptor.
 For a descriptor that names a generation's host, the damaged binding stays
 until removal.
 B3 native process-reference observation is Linux-only; unsupported hosts refuse retirement; their native process fixture is NOT RUN.

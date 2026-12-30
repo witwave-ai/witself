@@ -1477,29 +1477,28 @@ func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentS
 	t := s.t
 	s.local(0, "register")
 	s.manager(t.Context(), "stop")
-	old := serviceActiveRecord(t, s.root)
-	before, err := os.Readlink(filepath.Join(s.root, repairEntryName))
+	entry := filepath.Join(s.root, repairEntryName)
+	oldest := requireActivatedHandoverBinding(t, s.root)
+	firstEntry, err := os.Readlink(entry)
 	removeMust(t, err)
-	for _, leaf := range []string{"component-set.json", "component-set.json.sig.json"} {
-		path := filepath.Join(req.SetDir, leaf)
-		raw := fixtureBytes(t, path)
-		t.Cleanup(func() { fixtureWrite(t, path, raw) })
-	}
-	set.ReleaseSequence++
-	set.ReleaseTag = "v1.2.4"
-	writeSet(t, req.SetDir, set)
-	bundle, err := trust.ReadSetDirectory(req.SetDir, s.root, req.Roots, req.Clock, "", "linux", "amd64", true)
-	removeMust(t, err)
-	g, err := trust.StageGeneration(t.Context(), bundle.Verifier, bundle.State, bundle.Set, bundle.Platform.Components, bundle.Archives, s.root)
-	removeMust(t, err)
-	_, s.activation, err = trust.Activate(t.Context(), s.root, g.Name, req.Clock)
+	restoreHandoverDocuments(t, req.SetDir)
+	req.Root = s.root
+	g := stageNativeHandover(t.Context(), t, req, set, "", 1)
+	activateHostHandover(t.Context(), t, s, g, req.Clock, firstEntry, oldest)
+
+	s.local(0, "repair")
+	old := requireActivatedHandoverBinding(t, s.root)
+	before, err := filepath.Rel(s.root, s.activation.Host)
 	removeMust(t, err)
 	requireNativeHandoverProjection(t, s.root, before, old)
-	cfg, err := configuration(s.root, g)
+	g = stageNativeHandover(t.Context(), t, req, set, "", 2)
+	cfg := activateHostHandover(t.Context(), t, s, g, req.Clock, before, old)
+	journal, err := trust.InspectHandoff(t.Context(), s.root)
 	removeMust(t, err)
-	s.cell, err = localcell.New(cfg)
-	removeMust(t, err)
-	entry := filepath.Join(s.root, repairEntryName)
+	if first := journal.Generations[oldest.Generation]; first.State != "superseded" ||
+		first.Revision != oldest.ActivationRevision || first.Receipt == nil {
+		t.Fatal("the first activation did not remain superseded")
+	}
 	projectionPaths := []string{entry, filepath.Join(s.root, repairBinding)}
 	checkStarts := func(what string, binding servicebinding.Record) {
 		t.Helper()
@@ -1545,24 +1544,28 @@ func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentS
 
 	wrongRevision := old
 	wrongRevision.ActivationRevision++
-	older := old
-	older.Generation = removeOtherGeneration
+	older := oldest
+	older.Revision = activeBinding.Revision
 	for _, row := range []struct {
 		name string
 		pair servicebinding.Record
 	}{{"wrong_revision", wrongRevision}, {"older", older}} {
-		t.Run(row.name, func(t *testing.T) {
-			serviceWriteBinding(t, s.root, row.pair)
-			requireNativeHandoverProjection(t, s.root, before, row.pair)
+		if !t.Run(row.name, func(rowT *testing.T) {
+			s.t = rowT
+			defer func() { s.t = t }()
+			serviceWriteBinding(rowT, s.root, row.pair)
+			requireNativeHandoverProjection(rowT, s.root, before, row.pair)
 			s.checkUnchangedRefusal("unit refusal with an unexplained binding", func() {
 				s.expectUnitRefusal("service_mismatch")
 			})
 			s.checkUnchangedRefusal("foreground refusal with an unexplained binding", func() {
 				if got := s.local(1, "start"); got.Reason != "service_conflict" {
-					t.Fatal("foreground launch accepted an unexplained binding")
+					rowT.Fatal("foreground launch accepted an unexplained binding")
 				}
 			})
-		})
+		}) {
+			return
+		}
 	}
 	serviceWriteBinding(t, s.root, old)
 	requireNativeHandoverProjection(t, s.root, before, old)
