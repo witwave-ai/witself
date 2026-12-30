@@ -19,6 +19,11 @@ const LayoutVersion = 1
 // PostgreSQL database names assigned to repository test lanes.
 const localDatabaseName = "witself"
 
+// localDatabaseQuery turns TLS off for the loopback connections of a cell. The
+// empty certificate name matters: the driver reads ~/.postgresql/root.crt even
+// without TLS and refuses the connection when that file cannot be read.
+const localDatabaseQuery = "sslmode=disable&sslrootcert="
+
 // Binaries are explicit caller-supplied executable locations. Nothing is downloaded.
 type Binaries struct {
 	PostgresDir string
