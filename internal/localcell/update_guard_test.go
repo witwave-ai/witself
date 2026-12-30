@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"maps"
 	"math"
@@ -148,6 +149,10 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["SQLEvidence"] = true
 	helpers["SQLReading"] = true
 	helpers["SQLStart"] = true
+	for _, name := range []string{"HandoffRow", "HandoffProjection", "HandoffMeaning", "HandoffSelection",
+		"HandoffOld", "HandoffPreStaged", "HandoffOwnStaged", "HandoffActivating", "HandoffCommitted", "HandoffFaulted"} {
+		helpers[name] = true
+	}
 	nextNames, err := updateNextDeclarations()
 	if err != nil {
 		violations = append(violations, "update/next.go: cannot read classifier declarations")
@@ -159,7 +164,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
-			"update_pgconfig.go", "update_postgres_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go":
+			"update_pgconfig.go", "update_postgres_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go":
 			return true
 		default:
 			return false
@@ -178,9 +183,16 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		}
 		sources[name] = file
 		for _, imported := range file.Imports {
-			if path, _ := strconv.Unquote(imported.Path.Value); path == updateProbeImport &&
-				(name != "update_process_linux.go" || imported.Name != nil) {
+			path, _ := strconv.Unquote(imported.Path.Value)
+			switch path {
+			case updateProbeImport:
+				if name == "update_process_linux.go" && imported.Name == nil {
+					continue
+				}
 				violations = append(violations, name+": imports the private update probe")
+			case "github.com/witwave-ai/witself/internal/localcell/trust",
+				"github.com/witwave-ai/witself/internal/localcell/update/bridge":
+				violations = append(violations, name+": imports update trust records")
 			}
 		}
 		if !isUpdateFile(name) {
@@ -671,6 +683,40 @@ func TestUpdateFoundationGuardProbeImport(t *testing.T) {
 	}
 }
 
+func TestUpdateFoundationGuardEvidence(t *testing.T) {
+	const packageLine = "package localcell\n"
+	const evidence = "update_evidence.go"
+	for _, row := range []struct{ name, file, source, want string }{
+		{"read", "ordinary.go", "func Start(c *Cell) { c.readUpdateEvidence() }", "ordinary.go: Start selects update helper readUpdateEvidence"},
+		{"observe", "ordinary.go", "var observe = (*Cell).observeUpdateEvidence", "ordinary.go: package initializer selects update helper observeUpdateEvidence"},
+		{"join", "ordinary.go", "func Repair(c *Cell) { c.joinUpdateEvidence() }", "ordinary.go: Repair selects update helper joinUpdateEvidence"},
+		{"selection", "ordinary.go", "var selection = update.HandoffSelection{}", "ordinary.go: package initializer selects update helper HandoffSelection"},
+		{"trust", evidence, "import . \"github.com/witwave-ai/witself/internal/localcell/trust\"", evidence + ": imports update trust records"},
+		{"bridge", evidence, "import _ \"github.com/witwave-ai/witself/internal/localcell/update/bridge\"", evidence + ": imports update trust records"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				sources := map[string]string{
+					"update_fence.go": packageLine + "type maintenanceFence struct{}\n",
+					evidence: packageLine + "func (*Cell) readUpdateEvidence() {}\n" +
+						"func (*Cell) observeUpdateEvidence() {}\nfunc (*Cell) joinUpdateEvidence() {}\n",
+				}
+				sources[row.file] = strings.Replace(sources[row.file], packageLine, "", 1)
+				sources[row.file] = packageLine + row.source + "\n" + sources[row.file]
+				violations := updateFoundationViolations(referencesEnding(sources, ending))
+				// A selector also visits its name as an identifier.
+				want := []string{row.want}
+				if strings.Contains(row.want, " selects ") {
+					want = []string{strings.Replace(row.want, " selects ", " references ", 1), row.want}
+				}
+				if !slices.Equal(violations, want) {
+					t.Fatalf("line ending %q: got %v, want %v", ending, violations, want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
 	for _, row := range []struct {
 		name, path, declaration string
@@ -860,14 +906,18 @@ var updateProgressWriteEffects = []string{
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
 	"consumeUpdateStageClaimOnAbort", "settleUpdateStageTicket", "settleUpdateStageOpener",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "syncUpdateStoreDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
+	"updateTxnEvaluate", "updateTxnSelect", "updateTxnSelectObserved",
 }
 
 // The package reference inventory pins the lower-level filesystem calls. This
 // walk also follows new helpers, method values, and aliases in the update files.
-func updateProgressObservationReferences(t *testing.T, sources map[string]string) (map[string]bool, []string) {
+func updateProgressObservationReferences(t *testing.T, sources map[string]string, root string) (map[string]bool, []string) {
 	t.Helper()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go"} {
+	for _, name := range []string{"update_progress.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go"} {
+		if _, ok := sources[name]; !ok {
+			continue
+		}
 		file, err := admissionReadOnlyParse(name, sources[name])
 		if err != nil {
 			t.Fatalf("cannot parse observation source %s: %v", name, err)
@@ -913,7 +963,7 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 			})
 		}
 	}
-	walk("observeUpdateProgress")
+	walk(root)
 	sort.Strings(effects)
 	return references, effects
 }
@@ -922,7 +972,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 	sources := admissionReadSources(t)
 	for _, ending := range []string{"\n", "\r\n"} {
 		ended := referencesEnding(sources, ending)
-		references, effects := updateProgressObservationReferences(t, ended)
+		references, effects := updateProgressObservationReferences(t, ended, "observeUpdateProgress")
 		for _, required := range []string{"checkUpdateDerived", "matchesUpdatePreparation", "readUpdatePreparationSet", "readUpdateStoreBytes", "decodeUpdatePlan", "updateTxnScanPrefix"} {
 			if !references[required] {
 				t.Fatalf("progress observer does not reach %s", required)
@@ -953,11 +1003,60 @@ func TestUpdateObservationReachability(t *testing.T) {
 				}
 				ended[file] = strings.Replace(ended[file], boundary, "_ = "+row.reference+ending+"\t"+boundary, 1) +
 					strings.ReplaceAll(row.helper, "\n", ending)
-				_, effects := updateProgressObservationReferences(t, ended)
+				_, effects := updateProgressObservationReferences(t, ended, "observeUpdateProgress")
 				if !slices.Equal(effects, []string{row.effect}) {
 					t.Fatalf("observer reversal reached %v, want only %s", effects, row.effect)
 				}
 			}
+		})
+	}
+}
+
+func TestUpdateEvidenceObservationReachability(t *testing.T) {
+	sources := admissionReadSources(t)
+	for _, ending := range []string{"\n", "\r\n"} {
+		ended := referencesEnding(sources, ending)
+		for _, root := range []string{"observeUpdateEvidence", "joinUpdateEvidence"} {
+			references, effects := updateProgressObservationReferences(t, ended, root)
+			if !references["currentUpdateReference"] || len(effects) != 0 {
+				t.Fatalf("%s: want retained reference observation with no effects, got effects %v", root, effects)
+			}
+		}
+	}
+
+	for _, row := range []struct{ name, root, helper, effect string }{
+		{"status_settlement", "observeUpdateEvidence", "(*Cell).settleUpdateProgress", "settleUpdateProgress"},
+		{"joined_write", "joinUpdateEvidence", "updateStore.writeUpdateStoreRecord", "writeUpdateStoreRecord"},
+		{"joined_directory", "joinUpdateEvidence", "updateStore.ensureUpdateStageDir", "ensureUpdateStageDir"},
+		{"joined_decision", "joinUpdateEvidence", "updateTxnEvaluate", "updateTxnEvaluate"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			const file = "update_evidence.go"
+			source := strings.ReplaceAll(sources[file], "\r\n", "\n")
+			fset := token.NewFileSet()
+			parsed, err := parser.ParseFile(fset, file, source, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal("cannot parse evidence reader")
+			}
+			for _, declaration := range parsed.Decls {
+				fn, ok := declaration.(*ast.FuncDecl)
+				if !ok || fn.Name.Name != row.root {
+					continue
+				}
+				offset := fset.Position(fn.Body.Lbrace).Offset + 1
+				mutated := source[:offset] + "\n\tupdateEvidenceEffectProbe()\n" + source[offset:] +
+					"\nfunc updateEvidenceEffectProbe() { _ = " + row.helper + " }\n"
+				for _, ending := range []string{"\n", "\r\n"} {
+					ended := referencesEnding(sources, ending)
+					ended[file] = strings.ReplaceAll(mutated, "\n", ending)
+					_, effects := updateProgressObservationReferences(t, ended, row.root)
+					if !slices.Equal(effects, []string{row.effect}) {
+						t.Fatalf("line ending %q: got effects %v, want %s", ending, effects, row.effect)
+					}
+				}
+				return
+			}
+			t.Fatalf("cannot find evidence reader %s", row.root)
 		})
 	}
 }

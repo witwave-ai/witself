@@ -343,7 +343,7 @@ func TestUpdateTerminalClosingLineEveryByteCut(t *testing.T) {
 					}
 					subject := f.events[0].subject
 					log := updateLogObserve(t, f.cell)
-					seen, err := f.cell.settleUpdateProgress(t.Context(), f.hold, log, subject, &f.updateStore)
+					seen, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, log, subject, &f.updateStore)
 					if err != nil || seen.progress.tail != updateTxnCleanTail || seen.progress.head.revision != uint64(row.events) {
 						t.Fatal("first recovery read did not settle the closing cut")
 					}
@@ -391,7 +391,7 @@ func TestUpdateTerminalFirstReadRefusesInvalidClosingCut(t *testing.T) {
 			before := f.prefix + suffix
 			repairSeed(t, f.cell, before)
 			log := updateLogObserve(t, f.cell)
-			if got, err := f.cell.settleUpdateProgress(t.Context(), f.hold, log, f.events[0].subject, &f.updateStore); err == nil || got != (updateProgressObservation{}) {
+			if got, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, log, f.events[0].subject, &f.updateStore); err == nil || got != (updateProgressObservation{}) {
 				t.Fatal("first recovery read accepted an unauthenticated closing cut")
 			}
 			assertFileBytes(t, journal, []byte(before), "refusal changed the closing cut")
@@ -552,7 +552,7 @@ func TestUpdateTerminalClosesWithSurvivingOrphanProof(t *testing.T) {
 	record, _ := f.terminal(t)
 	line := updateTerminalLine(record.At)
 	repairSeed(t, f.cell, f.prefix+line[:len(line)/2])
-	seen, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), event.subject, &f.updateStore)
+	seen, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), event.subject, &f.updateStore)
 	if err != nil || seen.progress.head != f.events[0].link || seen.replay.number != 0 {
 		t.Fatal("first recovery read did not settle the close independently of the orphan proof")
 	}

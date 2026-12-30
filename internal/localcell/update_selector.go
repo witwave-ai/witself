@@ -133,6 +133,46 @@ type updateTxnBridgeEvidence struct {
 	continuous             bool
 }
 
+func updateTxnSelectionProjection(image update.HandoffProjection, plan updateTxnHandoffPlan) (updateTxnProjection, bool) {
+	if image == (update.HandoffProjection{}) {
+		return updateTxnProjection{}, true
+	}
+	row := func(seen update.HandoffRow, id updateTxnRowID) (updateTxnRow, bool) {
+		if seen == (update.HandoffRow{}) {
+			return updateTxnRow{}, true
+		}
+		states := map[string]updateTxnRowState{
+			"staged": updateTxnRowStaged, "activating": updateTxnRowActivating, "activated": updateTxnRowActivated,
+			"superseded": updateTxnRowSuperseded, "faulted": updateTxnRowFaulted,
+		}
+		return updateTxnRow{id: id, state: states[seen.State], receipt: seen.Receipt, binding: seen.Binding},
+			seen.Generation == id.generation && seen.Entry == id.entry
+	}
+	source, sourceOK := row(image.Source, plan.old.rows.source.id)
+	target, targetOK := row(image.Target, plan.target)
+	projection := updateTxnProjection{image.Revision, updateTxnRows{source, target, image.Other}}
+	return projection, sourceOK && targetOK && updateTxnValidProjection(projection)
+}
+
+func updateTxnAdmitSelection(plan updateTxnHandoffPlan, evidence update.HandoffSelection) (updateTxnSelection, bool) {
+	current, currentOK := updateTxnSelectionProjection(evidence.Current, plan)
+	previous, previousOK := updateTxnSelectionProjection(evidence.Previous, plan)
+	old, oldOK := updateTxnSelectionProjection(evidence.Old, plan)
+	meaning := [...]update.HandoffMeaning{
+		0: update.HandoffOld, updateTxnRowStaged: update.HandoffOwnStaged, updateTxnRowActivating: update.HandoffActivating,
+		updateTxnRowActivated: update.HandoffCommitted, updateTxnRowFaulted: update.HandoffFaulted,
+	}[current.rows.target.state]
+	if meaning == update.HandoffOwnStaged && plan.old.rows.target != (updateTxnRow{}) {
+		meaning = update.HandoffPreStaged
+	}
+	if !currentOK || !previousOK || !oldOK || current.revision == 0 || evidence.Revision != current.revision ||
+		meaning != evidence.Meaning || evidence.Receipt != current.rows.target.receipt || old != plan.old {
+		return updateTxnSelection{}, false
+	}
+	return updateTxnSelection{journal: current, receipt: evidence.Receipt,
+		bridge: &updateTxnBridgeEvidence{current, previous, old, evidence.Count, evidence.Continuous}}, true
+}
+
 func updateTxnRebuildPrevious(plan updateTxnHandoffPlan, journal updateTxnProjection) (updateTxnProjection, updateTxnSettlement, bool) {
 	if !updateTxnValidProjection(journal) {
 		return updateTxnProjection{}, updateTxnNoSettlement, false

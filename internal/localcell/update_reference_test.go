@@ -85,21 +85,35 @@ func TestUpdateReferenceCurrent(t *testing.T) {
 			first(s, c)
 			c.record = &updateReferenceRecord{s.scope, updateReferenceTestOwn, 2, c.prep.Initial.Lineage, "data-3"}
 		}, data: "data-3"},
+		{name: "own_landing_wrong_bound_original", change: func(s updateStore, c *updateReferenceTestCase) {
+			landed(s, c)
+			c.prep.Initial.Data = "data-1"
+		}, want: errUpdateReferenceImage},
+		{name: "own_first_landing_wrong_original_data", change: func(s updateStore, c *updateReferenceTestCase) {
+			first(s, c)
+			c.prep.Initial.Data = "foreign-first-data"
+			c.record = &updateReferenceRecord{s.scope, updateReferenceTestOwn, 2, c.prep.Initial.Lineage, "data-3"}
+		}, want: errUpdateReferenceImage},
+		{name: "own_first_landing_wrong_original_lineage", change: func(s updateStore, c *updateReferenceTestCase) {
+			first(s, c)
+			c.prep.Initial.Lineage = "foreign-first-lineage"
+			c.record = &updateReferenceRecord{s.scope, updateReferenceTestOwn, 2, c.prep.Initial.Lineage, "data-3"}
+		}, want: errUpdateReferenceImage},
 		{name: "record_lost", change: func(_ updateStore, c *updateReferenceTestCase) { c.record = nil }, want: errUpdateHistoryMissing},
-		{name: "source_without_its_binding", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding = nil }, want: errUpdateStoreRecord},
-		{name: "binding_other_installation", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding.Installation = "other" }, want: errUpdateStoreRecord},
-		{name: "binding_other_operation", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding.Operation = "other" }, want: errUpdateStoreRecord},
-		{name: "binding_other_generation", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding.Generation = 3 }, want: errUpdateStoreRecord},
-		{name: "binding_other_data", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding.CandidateData = "data-1" }, want: errUpdateStoreRecord},
-		{name: "own_landing_old_data", change: func(s updateStore, c *updateReferenceTestCase) { landed(s, c); c.record.Data = "data-2" }, want: errUpdateStoreRecord},
-		{name: "own_landing_other_generation", change: func(s updateStore, c *updateReferenceTestCase) { landed(s, c); c.record.Generation = 2 }, want: errUpdateStoreRecord},
-		{name: "own_landing_before_preparation", change: func(s updateStore, c *updateReferenceTestCase) { landed(s, c); c.prep = nil }, want: errUpdateStoreRecord},
+		{name: "source_without_its_binding", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding = nil }, want: errUpdateReferenceImage},
+		{name: "binding_other_installation", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding.Installation = "other" }, want: errUpdateReferenceImage},
+		{name: "binding_other_operation", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding.Operation = "other" }, want: errUpdateReferenceImage},
+		{name: "binding_other_generation", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding.Generation = 3 }, want: errUpdateReferenceImage},
+		{name: "binding_other_data", change: func(_ updateStore, c *updateReferenceTestCase) { c.source.binding.CandidateData = "data-1" }, want: errUpdateReferenceImage},
+		{name: "own_landing_old_data", change: func(s updateStore, c *updateReferenceTestCase) { landed(s, c); c.record.Data = "data-2" }, want: errUpdateReferenceImage},
+		{name: "own_landing_other_generation", change: func(s updateStore, c *updateReferenceTestCase) { landed(s, c); c.record.Generation = 2 }, want: errUpdateReferenceImage},
+		{name: "own_landing_before_preparation", change: func(s updateStore, c *updateReferenceTestCase) { landed(s, c); c.prep = nil }, want: errUpdateReferenceImage},
 		{name: "prior_record_names_new_data", change: func(_ updateStore, c *updateReferenceTestCase) {
 			c.record.Data, c.source.binding.CandidateData = "data-3", "data-3"
-		}, want: errUpdateStoreRecord},
-		{name: "preparation_other_lineage", change: func(_ updateStore, c *updateReferenceTestCase) { c.prep.Initial.Lineage = "other" }, want: errUpdateStoreRecord},
-		{name: "preparation_other_counter", change: func(_ updateStore, c *updateReferenceTestCase) { c.prep.Initial.Counter = 4 }, want: errUpdateStoreRecord},
-		{name: "first_update_other_receipt", change: func(s updateStore, c *updateReferenceTestCase) { first(s, c); c.source.receipt = "other" }, want: errUpdateStoreRecord},
+		}, want: errUpdateReferenceImage},
+		{name: "preparation_other_lineage", change: func(_ updateStore, c *updateReferenceTestCase) { c.prep.Initial.Lineage = "other" }, want: errUpdateReferenceImage},
+		{name: "preparation_other_counter", change: func(_ updateStore, c *updateReferenceTestCase) { c.prep.Initial.Counter = 4 }, want: errUpdateReferenceImage},
+		{name: "first_update_other_receipt", change: func(s updateStore, c *updateReferenceTestCase) { first(s, c); c.source.receipt = "other" }, want: errUpdateReferenceImage},
 		{name: "record_above_counter", change: func(_ updateStore, c *updateReferenceTestCase) {
 			c.record.Generation, c.source.binding.Generation, c.prep = 4, 4, nil
 		}, want: errUpdateStoreRecord},
@@ -111,7 +125,7 @@ func TestUpdateReferenceCurrent(t *testing.T) {
 				row.change(s, &c)
 			}
 			c.write(t, s)
-			got, err := s.currentUpdateReference(t.Context(), c.source, c.prep)
+			got, err := s.currentUpdateReference(t.Context(), c.source, c.prep, false)
 			if err != row.want {
 				t.Fatalf("answer = %v, want %v", err, row.want)
 			}
@@ -215,7 +229,7 @@ func TestUpdateReferenceCounterRefusals(t *testing.T) {
 			c.record, c.prep = nil, nil
 			updateHoldCheck(t, os.Remove(s.cell.path("journal", "updates", updateReferenceName)))
 			c.source.binding = nil
-			if _, err := s.currentUpdateReference(t.Context(), c.source, nil); err != row.want {
+			if _, err := s.currentUpdateReference(t.Context(), c.source, nil, false); err != row.want {
 				t.Fatalf("answer = %v, want %v", err, row.want)
 			}
 		})
@@ -225,8 +239,13 @@ func TestUpdateReferenceCounterRefusals(t *testing.T) {
 		c := updateReferenceTestFixture(s)
 		c.write(t, s)
 		updateHoldCheck(t, s.hold.Close())
-		if _, err := s.currentUpdateReference(t.Context(), c.source, c.prep); err != errUpdateStoreScope {
+		if _, err := s.currentUpdateReference(t.Context(), c.source, c.prep, false); err != errUpdateStoreScope {
 			t.Fatalf("a lost hold answered %v", err)
+		}
+		s.hold = nil
+		s.hold = nil
+		if got, err := s.currentUpdateReference(t.Context(), c.source, c.prep, false); err != nil || got != c.prep.Initial {
+			t.Fatal("observation without a hold did not read the reference")
 		}
 	})
 }

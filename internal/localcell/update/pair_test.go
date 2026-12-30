@@ -492,6 +492,7 @@ func TestPairImports(t *testing.T) {
 		"pair.go":         {"slices", "strconv", "strings"},
 		"projection.go":   nil,
 		"result.go":       nil,
+		"selection.go":    nil,
 		"sql_evidence.go": {"bytes", "encoding/json", "errors", "path", "strconv", "strings", "unicode/utf8"},
 		"switch_proof.go": nil,
 		"migration.go":    {"encoding/json", "slices"},

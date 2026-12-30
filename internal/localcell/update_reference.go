@@ -17,6 +17,8 @@ import (
 // updateReferenceName is absent until the first landing.
 const updateReferenceName = "current.json"
 
+const errUpdateReferenceImage fixedCause = "update_reference_image"
+
 // updateReferenceRecord names the database at pg/ and the update that put it
 // there. The counter has its own record and is not repeated here.
 type updateReferenceRecord struct {
@@ -63,8 +65,10 @@ func (s updateStore) readUpdateReference(ctx context.Context) (r updateReference
 // currentUpdateReference joins the record with the counter. prep is nil before
 // an operation is prepared. With it the reference is the original one or, after
 // the landing of this very operation, its successor.
-func (s updateStore) currentUpdateReference(ctx context.Context, source updateReferenceSource, prep *updatePreparation) (updateRetainedReference, error) {
-	if !s.checkUpdateStore(ctx) {
+func (s updateStore) currentUpdateReference(ctx context.Context, source updateReferenceSource, prep *updatePreparation, required bool) (updateRetainedReference, error) {
+	// Status supplies an observed store scope without the pair. A held
+	// caller must still have the same scope at both ends of the read.
+	if s.cell == nil || s.hold != nil && !s.checkReadUpdateStore(ctx) {
 		return updateRetainedReference{}, errUpdateStoreScope
 	}
 	var counter updateCounter
@@ -86,22 +90,29 @@ func (s updateStore) currentUpdateReference(ctx context.Context, source updateRe
 	bound := source.binding
 	landed := found && prep != nil && record.Operation == prep.OperationID && record.Generation == prep.Initial.Counter
 	switch {
-	case !found && bound != nil:
-		// An update selected the source, so its landing must have left a record.
+	case !found && (bound != nil || required):
+		// A prior update or a completed landing must have left a record.
 		return updateRetainedReference{}, errUpdateHistoryMissing
 	case !found:
 		observed.Lineage, observed.Data = update.FirstReference(s.scope.InstallationID, source.generation, source.receipt)
 	case landed:
 	case bound == nil || bound.Installation != s.scope.InstallationID || bound.Operation != record.Operation ||
 		bound.Generation != uint64(record.Generation) || bound.CandidateData != record.Data:
-		return updateRetainedReference{}, errUpdateStoreRecord
+		return updateRetainedReference{}, errUpdateReferenceImage
 	}
 	if prep != nil {
-		if successor, valid := prep.updateReferenceImage(observed); !valid || successor != landed {
-			return updateRetainedReference{}, errUpdateStoreRecord
+		var lineage, data string
+		if bound == nil {
+			lineage, data = update.FirstReference(s.scope.InstallationID, source.generation, source.receipt)
+		} else {
+			lineage, data = prep.Initial.Lineage, bound.CandidateData
+		}
+		if successor, valid := prep.updateReferenceImage(observed); !valid || successor != landed ||
+			prep.Initial.Lineage != lineage || prep.Initial.Data != data {
+			return updateRetainedReference{}, errUpdateReferenceImage
 		}
 	}
-	if !s.checkUpdateStore(ctx) {
+	if s.hold != nil && !s.checkReadUpdateStore(ctx) {
 		return updateRetainedReference{}, errUpdateStoreScope
 	}
 	return observed, nil
@@ -112,7 +123,7 @@ func (s updateStore) updateLandingReference(ctx context.Context, ticket update.M
 		prep.OperationID != ticket.OperationID || prep.Data != ticket.NewData {
 		return false, errUpdateStoreRecord
 	}
-	ref, err := s.currentUpdateReference(ctx, source, &prep)
+	ref, err := s.currentUpdateReference(ctx, source, &prep, false)
 	return ref.Data == prep.Data, err
 }
 

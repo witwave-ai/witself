@@ -216,7 +216,7 @@ func TestUpdateProgressEighteenLines(t *testing.T) {
 			t.Fatalf("event %d lost its subject, previous head, or proof", i+1)
 		}
 	}
-	seen, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), f.events[0].subject, nil)
+	seen, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), f.events[0].subject, nil)
 	updateHoldCheck(t, err)
 	scanned, ok := updateTxnScan(f.events[0].subject, seen.progress)
 	if !ok || scanned.completed != updateCommitted || scanned.health.link != f.events[15].link {
@@ -311,10 +311,16 @@ func TestUpdateProgressEveryByteCut(t *testing.T) {
 			if _, ok := updateTxnScan(subject, observed.progress); ok || observed.progress.tail != updateTxnTailObserved {
 				t.Fatal("plain observation passed the settled scan")
 			}
-			settled, err := f.cell.settleUpdateProgress(t.Context(), fresh.hold, log, subject, &fresh)
+			settled, settledLog, err := f.cell.settleUpdateProgress(t.Context(), fresh.hold, log, subject, &fresh)
 			updateHoldCheck(t, err)
 			if scanned, ok := updateTxnScan(subject, settled.progress); !ok || scanned.head != observed.progress.head {
 				t.Fatal("held settlement did not verify the complete prefix")
+			}
+			current := updateLogObserve(t, f.cell)
+			if settledLog.tornTail || settledLog.length != log.durableBytes ||
+				!sameUpdateLogFile(settledLog.nameFile, current.nameFile) ||
+				!os.SameFile(settledLog.directory, current.directory) {
+				t.Fatal("held settlement did not return the flushed log")
 			}
 			event, replayLine := observed.proposed, observed.suffix.line
 			if cut == len(line) {
@@ -324,7 +330,7 @@ func TestUpdateProgressEveryByteCut(t *testing.T) {
 			_, err = readUpdateProgressRecord(t.Context(), f.path("proof", number), &proof)
 			updateHoldCheck(t, err)
 			updateHoldCheck(t, fresh.appendUpdateProgress(t.Context(), event, replayLine, proof.Kind, proof.Body, updateFenceAcknowledgment{}))
-			settled, err = f.cell.settleUpdateProgress(t.Context(), fresh.hold, updateLogObserve(t, f.cell), subject, &fresh)
+			settled, _, err = f.cell.settleUpdateProgress(t.Context(), fresh.hold, updateLogObserve(t, f.cell), subject, &fresh)
 			updateHoldCheck(t, err)
 			if scanned, ok := updateTxnScan(subject, settled.progress); !ok || scanned.head.revision != number || updateLogContents(t, path) != complete {
 				t.Fatal("successor did not settle exactly one replayed progress line")

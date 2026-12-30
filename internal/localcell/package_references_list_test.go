@@ -157,6 +157,8 @@ observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdate
 openUpdateProcessLog openUpdatePGDir (*Cell).readUpdatePGControl
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
 (updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory readUpdateHistoryNames
+(*Cell).readUpdateEvidence (*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence
+(*Cell).readUpdateEvidenceScope (*Cell).joinUpdateEvidence (*Cell).readUpdateIdleEvidence (*Cell).sameUpdateEvidenceLog
 (updateStore).canInitializeUpdateJournalNames (*Cell).matchesUpdatePreparation decodeUpdateLocalRecord
 (updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
 (updateStore).withUpdateOperation (updateStore).withUpdateReserve (updateStore).useUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
@@ -897,6 +899,15 @@ update_exit_linux.go
 	(updateStore).proveUpdateDeparture golang.org/x/sys/unix.PidfdSendSignal
 	(updateStore).proveUpdateExitWith (updateStore).checkUpdatePermitScope readUpdatePermits
 	openUpdateExitProcess golang.org/x/sys/unix.PidfdOpen
+update_evidence.go
+	import context crypto/rand github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update reflect
+	(*Cell).collectUpdateEvidence (*Cell).joinUpdateEvidence (*Cell).loadUpdateStableOwner (*Cell).readUpdateEvidenceScope (*Cell).readUpdateIdleEvidence (*Cell).readUpdateLog (*Cell).readUpdateStableOwner (*UpdateHold).RevalidatePair x2 (updateStore).readUpdatePreparationSet x2 privateDir readUpdateStoreBytes
+	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference
+	(*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).observeUpdateProgress
+	(*Cell).readUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).settleUpdateProgress (*UpdateHold).RevalidatePair
+	(*Cell).readUpdateEvidenceScope readUpdateStoreFileLimited
+	(*Cell).readUpdateIdleEvidence (*Cell).readUpdateEvidenceScope (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog x2 (*UpdateHold).RevalidatePair x2 (updateStore).readUpdateReapInventory newUpdateStore
+	(*Cell).sameUpdateEvidenceLog (*Cell).sameUpdateLogDirectory
 update_fence.go
 	import bytes context encoding/json errors io os time
 	(*Cell).readMaintenanceFence readMaintenanceFenceJSON
@@ -969,7 +980,7 @@ update_progress.go
 	(*Cell).observeUpdateProgress (*Cell).observeUpdateProgressPrefix
 	(*Cell).observeUpdateProgressPrefix (*Cell).checkUpdateDerived (*Cell).matchesUpdatePreparation (*Cell).updateProgressFenceAllows os.ReadDir privateDir x3 readUpdateProgressRecord x2
 	(*Cell).readUpdateDerivedIntent readUpdateStoreBytes
-	(*Cell).settleUpdateProgress (*Cell).observeUpdateProgressPrefix x2 (*Cell).settleUpdateLog (*Cell).updateFenceAbsent (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore readUpdateTerminal
+	(*Cell).settleUpdateProgress (*Cell).observeUpdateProgressPrefix x2 (*Cell).settleUpdateLog x2 (*Cell).updateFenceAbsent (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore readUpdateTerminal
 	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateProgressFenceAllows (updateStore).checkUpdateStore x2 (updateStore).ensureUpdateStoreRecord x2
 	(updateStore).writeUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).checkUpdateStore (updateStore).writeUpdateStoreRecord
 	readUpdateProgressRecord readUpdateStoreBytes

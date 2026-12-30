@@ -60,7 +60,7 @@ func bridgeReceipt(root string, member trust.HandoffHostMember) *trust.Activatio
 		ActivatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 }
 
-func bridgeFixture(meaning HandoffMeaning, prestaged bool) (HandoffPlan, trust.HandoffJournal, HandoffEvidence) {
+func bridgeFixture(meaning update.HandoffMeaning, prestaged bool) (HandoffPlan, trust.HandoffJournal, HandoffEvidence) {
 	evidence := HandoffEvidence{
 		Root:  "/install",
 		Trust: trust.StateSnapshot{RootSequence: 5, DelegationSequence: 8, Installed: make(map[string]trust.InstalledRecord)},
@@ -97,11 +97,11 @@ func bridgeFixture(meaning HandoffMeaning, prestaged bool) (HandoffPlan, trust.H
 		}
 		current.Generations[name] = row
 	}
-	if meaning >= HandoffOwnStaged && !prestaged {
+	if meaning >= update.HandoffOwnStaged && !prestaged {
 		current.Revision++
 		current.Generations[bridgeTarget] = staged
 	}
-	if meaning >= HandoffActivating {
+	if meaning >= update.HandoffActivating {
 		evidence.Count = 16
 		evidence.Binding = update.Binding{Intent: "intent", Installation: "install", Operation: "update", Generation: 8,
 			HealthLink: "health", HealthRevision: 16, HealthProof: "proof", CandidateData: "data"}
@@ -111,10 +111,10 @@ func bridgeFixture(meaning HandoffMeaning, prestaged bool) (HandoffPlan, trust.H
 		current.Generations[bridgeTarget] = staged
 		current.Revision++
 	}
-	if meaning == HandoffCommitted || meaning == HandoffFaulted {
+	if meaning == update.HandoffCommitted || meaning == update.HandoffFaulted {
 		current.Revision++
 		staged.State = "faulted"
-		if meaning == HandoffCommitted {
+		if meaning == update.HandoffCommitted {
 			oldRow := current.Generations[bridgeSource]
 			oldRow.State = "superseded"
 			current.Generations[bridgeSource] = oldRow
@@ -130,30 +130,30 @@ func bridgeFixture(meaning HandoffMeaning, prestaged bool) (HandoffPlan, trust.H
 func TestBridgeHandoffMeaningMatrix(t *testing.T) {
 	for _, row := range []struct {
 		name           string
-		meaning        HandoffMeaning
+		meaning        update.HandoffMeaning
 		prestaged      bool
 		minimum, limit uint64
 	}{
-		{"old", HandoffOld, false, 0, 9}, {"pre-staged", HandoffPreStaged, true, 0, 16},
-		{"own-S", HandoffOwnStaged, false, 9, 16}, {"I", HandoffActivating, false, 16, 16},
-		{"C", HandoffCommitted, false, 16, 18}, {"X", HandoffFaulted, false, 16, 16},
-		{"pre-staged-I", HandoffActivating, true, 16, 16}, {"pre-staged-C", HandoffCommitted, true, 16, 18},
-		{"pre-staged-X", HandoffFaulted, true, 16, 16},
+		{"old", update.HandoffOld, false, 0, 9}, {"pre-staged", update.HandoffPreStaged, true, 0, 16},
+		{"own-S", update.HandoffOwnStaged, false, 9, 16}, {"I", update.HandoffActivating, false, 16, 16},
+		{"C", update.HandoffCommitted, false, 16, 18}, {"X", update.HandoffFaulted, false, 16, 16},
+		{"pre-staged-I", update.HandoffActivating, true, 16, 16}, {"pre-staged-C", update.HandoffCommitted, true, 16, 18},
+		{"pre-staged-X", update.HandoffFaulted, true, 16, 16},
 	} {
 		for count := range uint64(19) {
 			t.Run(fmt.Sprintf("%s/%02d", row.name, count), func(t *testing.T) {
 				plan, journal, evidence := bridgeFixture(row.meaning, row.prestaged)
 				evidence.Count = count
 				result, reason := Handoff(plan, journal, evidence)
-				_, _, _, meaning, gotCount, continuous := result.Projection()
+				selection := result.Projection()
 				if count < row.minimum || count > row.limit {
-					if reason != RefusedProgress || meaning != 0 {
+					if reason != RefusedProgress || selection != (update.HandoffSelection{}) {
 						t.Fatalf("inadmissible journal/count accepted or wrong reason %q", reason)
 					}
 					return
 				}
-				if reason != "" || meaning != row.meaning || gotCount != count || continuous {
-					t.Fatalf("allowed journal/count got meaning %d, count %d, reason %q", meaning, gotCount, reason)
+				if reason != "" || selection.Meaning != row.meaning || selection.Count != count || selection.Continuous {
+					t.Fatalf("allowed journal/count got meaning %d, count %d, reason %q", selection.Meaning, selection.Count, reason)
 				}
 			})
 		}
@@ -163,21 +163,21 @@ func TestBridgeHandoffMeaningMatrix(t *testing.T) {
 func TestBridgeHandoffIndependentPrevious(t *testing.T) {
 	for _, row := range []struct {
 		name              string
-		meaning, previous HandoffMeaning
+		meaning, previous update.HandoffMeaning
 		prestaged         bool
 	}{
-		{"O", HandoffOld, 0, false}, {"pre-staged-O", HandoffPreStaged, 0, true},
-		{"S", HandoffOwnStaged, HandoffOld, false}, {"I", HandoffActivating, HandoffOwnStaged, false},
-		{"pre-staged-I", HandoffActivating, HandoffPreStaged, true}, {"C", HandoffCommitted, HandoffActivating, false},
-		{"X", HandoffFaulted, HandoffActivating, false},
+		{"O", update.HandoffOld, 0, false}, {"pre-staged-O", update.HandoffPreStaged, 0, true},
+		{"S", update.HandoffOwnStaged, update.HandoffOld, false}, {"I", update.HandoffActivating, update.HandoffOwnStaged, false},
+		{"pre-staged-I", update.HandoffActivating, update.HandoffPreStaged, true}, {"C", update.HandoffCommitted, update.HandoffActivating, false},
+		{"X", update.HandoffFaulted, update.HandoffActivating, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			plan, observed, evidence := bridgeFixture(row.meaning, row.prestaged)
 			evidence.Count = 16
 			switch row.meaning {
-			case HandoffOld, HandoffPreStaged:
+			case update.HandoffOld, update.HandoffPreStaged:
 				evidence.Count = 0
-			case HandoffOwnStaged:
+			case update.HandoffOwnStaged:
 				evidence.Count = 9
 			}
 			var before trust.HandoffJournal
@@ -192,9 +192,9 @@ func TestBridgeHandoffIndependentPrevious(t *testing.T) {
 			}
 			evidence.Before = &before
 			bridge, reason := Handoff(plan, observed, evidence)
-			_, projection, _, _, _, continuous := bridge.Projection()
+			selection := bridge.Projection()
 			_, gotBefore, foreign := bridge.Images()
-			if reason != "" || !continuous || gotBefore != expected || projection.Revision != before.Revision ||
+			if reason != "" || !selection.Continuous || gotBefore != expected || selection.Previous.Revision != before.Revision ||
 				!strings.Contains(foreign, bridgeOther) || strings.Contains(foreign, bridgeTarget) {
 				t.Fatalf("wrong before-image: reason %q", reason)
 			}
@@ -205,16 +205,16 @@ func TestBridgeHandoffIndependentPrevious(t *testing.T) {
 func TestBridgeHandoffBuiltSwitchImages(t *testing.T) {
 	for _, row := range []struct {
 		name              string
-		meaning, previous HandoffMeaning
+		meaning, previous update.HandoffMeaning
 		prestaged         bool
 	}{
-		{"absent/S", HandoffOwnStaged, HandoffOld, false},
-		{"absent/I", HandoffActivating, HandoffOwnStaged, false},
-		{"absent/C", HandoffCommitted, HandoffActivating, false},
-		{"absent/X", HandoffFaulted, HandoffActivating, false},
-		{"pre-staged/I", HandoffActivating, HandoffPreStaged, true},
-		{"pre-staged/C", HandoffCommitted, HandoffActivating, true},
-		{"pre-staged/X", HandoffFaulted, HandoffActivating, true},
+		{"absent/S", update.HandoffOwnStaged, update.HandoffOld, false},
+		{"absent/I", update.HandoffActivating, update.HandoffOwnStaged, false},
+		{"absent/C", update.HandoffCommitted, update.HandoffActivating, false},
+		{"absent/X", update.HandoffFaulted, update.HandoffActivating, false},
+		{"pre-staged/I", update.HandoffActivating, update.HandoffPreStaged, true},
+		{"pre-staged/C", update.HandoffCommitted, update.HandoffActivating, true},
+		{"pre-staged/X", update.HandoffFaulted, update.HandoffActivating, true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			plan, _, evidence := bridgeFixture(row.meaning, row.prestaged)
@@ -227,23 +227,23 @@ func TestBridgeHandoffBuiltSwitchImages(t *testing.T) {
 			binding := update.BindingCommitment(evidence.Binding)
 			var built trust.HandoffJournal
 			switch row.meaning {
-			case HandoffOwnStaged:
+			case update.HandoffOwnStaged:
 				evidence.Count = 9
 				built, err = trust.HandoffUpdateStage(prior, plan.Target, plan.TargetAnchor)
-			case HandoffActivating:
+			case update.HandoffActivating:
 				built, err = trust.HandoffUpdateIntent(prior, source, plan.Target, binding)
-			case HandoffCommitted:
+			case update.HandoffCommitted:
 				built, err = trust.HandoffUpdateCommit(prior, source, plan.Target, binding, evidence.Root, *evidence.Receipt, evidence.Target)
-			case HandoffFaulted:
+			case update.HandoffFaulted:
 				built, err = trust.HandoffUpdateFault(prior, source, plan.Target, binding)
 			}
 			if err != nil {
 				t.Fatal("builder refused its prior fixture", err)
 			}
 			result, reason := Handoff(plan, built, evidence)
-			_, _, _, meaning, _, continuous := result.Projection()
-			if reason != "" || meaning != row.meaning || continuous {
-				t.Fatalf("fresh bridge got meaning %d and reason %q, want meaning %d", meaning, reason, row.meaning)
+			selection := result.Projection()
+			if reason != "" || selection.Meaning != row.meaning || selection.Continuous {
+				t.Fatalf("fresh bridge got meaning %d and reason %q, want meaning %d", selection.Meaning, reason, row.meaning)
 			}
 			_, previous, _ := result.Images()
 			if previous != wantPrevious {
@@ -254,16 +254,22 @@ func TestBridgeHandoffBuiltSwitchImages(t *testing.T) {
 }
 
 func TestBridgeHandoffReceiptIdentity(t *testing.T) {
-	plan, journal, evidence := bridgeFixture(HandoffCommitted, false)
+	plan, journal, evidence := bridgeFixture(update.HandoffCommitted, false)
 	result, reason := Handoff(plan, journal, evidence)
 	if reason != "" {
 		t.Fatalf("commit fixture refused: %q", reason)
 	}
-	current, previous, _, _, _, _ := result.Projection()
-	if want := trust.HandoffReceiptIdentity(evidence.Receipt); want == "" || current.Target.Receipt != want {
+	selection := result.Projection()
+	if want := trust.HandoffReceiptIdentity(evidence.Receipt); want == "" || selection.Current.Target.Receipt != want {
 		t.Fatal("committed target does not carry the shared receipt identity")
 	}
-	if previous.Target.Receipt != "" {
+	if selection.Receipt != trust.HandoffReceiptIdentity(evidence.Receipt) {
+		t.Fatal("selection omitted the independently read receipt identity")
+	}
+	if selection.Revision != journal.Revision || selection.Current.Revision != journal.Revision {
+		t.Fatal("selection does not carry the observed journal revision")
+	}
+	if selection.Previous.Target.Receipt != "" {
 		t.Fatal("activating target has a receipt identity")
 	}
 }
@@ -324,12 +330,11 @@ func TestBridgeHandoffRejections(t *testing.T) {
 		}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			plan, journal, evidence := bridgeFixture(HandoffCommitted, false)
+			plan, journal, evidence := bridgeFixture(update.HandoffCommitted, false)
 			row.change(&plan, &journal, &evidence)
 			bridge, reason := Handoff(plan, journal, evidence)
-			_, _, _, meaning, _, _ := bridge.Projection()
-			if reason != row.reason || meaning != 0 {
-				t.Fatalf("got reason %q and meaning %d, want reason %q and no evidence", reason, meaning, row.reason)
+			if reason != row.reason || bridge.Projection() != (update.HandoffSelection{}) {
+				t.Fatalf("got reason %q and selection meaning %d, want reason %q and no evidence", reason, bridge.Projection().Meaning, row.reason)
 			}
 		})
 	}
@@ -351,12 +356,12 @@ func TestBridgeHandoffOperationIdentifier(t *testing.T) {
 		{"generation-above-max-int", "op", uint64(math.MaxInt) + 1, RefusedBinding},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			plan, journal, evidence := bridgeFixture(HandoffCommitted, false)
+			plan, journal, evidence := bridgeFixture(update.HandoffCommitted, false)
 			evidence.Binding.Operation, evidence.Binding.Generation = row.operation, row.generation
 			*journal.Generations[bridgeTarget].UpdateBinding = update.BindingCommitment(evidence.Binding)
 			bridge, reason := Handoff(plan, journal, evidence)
-			_, _, _, meaning, _, _ := bridge.Projection()
-			wantMeaning := HandoffCommitted
+			meaning := bridge.Projection().Meaning
+			wantMeaning := update.HandoffCommitted
 			if row.reason != "" {
 				wantMeaning = 0
 			}
@@ -368,7 +373,7 @@ func TestBridgeHandoffOperationIdentifier(t *testing.T) {
 }
 
 func TestBridgeHandoffReasonOrder(t *testing.T) {
-	plan, journal, evidence := bridgeFixture(HandoffCommitted, false)
+	plan, journal, evidence := bridgeFixture(update.HandoffCommitted, false)
 	bridgeChangeRow(bridgeOther, func(row *trust.HandoffRecord) { row.StagingAnchor.Document = "" })(&plan, &journal, &evidence)
 	bridgeChangeRow(bridgeSource, func(row *trust.HandoffRecord) { row.Receipt = nil })(&plan, &journal, &evidence)
 	for range 100 {
@@ -382,12 +387,12 @@ func TestBridgeHandoffForeignActivation(t *testing.T) {
 	const name = "stable-4-4444444444444444"
 	for _, row := range []struct {
 		name      string
-		meaning   HandoffMeaning
+		meaning   update.HandoffMeaning
 		prestaged bool
 	}{
-		{"old", HandoffOld, false},
-		{"pre-staged", HandoffPreStaged, true},
-		{"own-S", HandoffOwnStaged, false},
+		{"old", update.HandoffOld, false},
+		{"pre-staged", update.HandoffPreStaged, true},
+		{"own-S", update.HandoffOwnStaged, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			plan, observed, evidence := bridgeFixture(row.meaning, row.prestaged)
@@ -418,7 +423,7 @@ func TestBridgeHandoffHeadroom(t *testing.T) {
 		{"reserve-three-even-pre-staged", 12, 14, RefusedPreservation},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			plan, current, evidence := bridgeFixture(HandoffPreStaged, true)
+			plan, current, evidence := bridgeFixture(update.HandoffPreStaged, true)
 			plan.Old.Revision, current.Revision, plan.Limit = row.revision, row.revision, row.limit
 			if _, reason := Handoff(plan, current, evidence); reason != row.want {
 				t.Fatalf("got reason %q, want %q", reason, row.want)
@@ -428,7 +433,7 @@ func TestBridgeHandoffHeadroom(t *testing.T) {
 }
 
 func TestBridgeHandoffStagedHistoryAndCopy(t *testing.T) {
-	plan, current, evidence := bridgeFixture(HandoffOwnStaged, false)
+	plan, current, evidence := bridgeFixture(update.HandoffOwnStaged, false)
 	evidence.Count = 9
 	r := current.Generations[bridgeTarget]
 	r.Predecessor = &trust.HandoffPredecessor{}

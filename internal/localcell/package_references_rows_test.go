@@ -51,6 +51,10 @@ var packageReferencesRows = []struct {
 }{
 	{"update_next_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryNext() { _ = update.NextUpdateStep }\n"}},
 		[]string{"ref:update_selector.go:ordinaryNext:github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep"}},
+	{"update_evidence_ordinary_reference", [][4]string{{"update_evidence.go", "append", "", "\nvar ordinaryEvidence = (*Cell).readUpdateEvidence\n"}},
+		[]string{"ref:update_evidence.go:ordinaryEvidence:(*Cell).readUpdateEvidence"}},
+	{"update_evidence_status_settlement", [][4]string{{"update_evidence.go", "append", "", "\nvar unheldSettlement = (*Cell).settleUpdateProgress\n"}},
+		[]string{"ref:update_evidence.go:unheldSettlement:(*Cell).settleUpdateProgress"}},
 	{"update_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryBinding() { _ = update.BindingCommitment }\n"}},
 		[]string{"ref:update_selector.go:ordinaryBinding:github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment"}},
 	{"update_custody_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryCustody() { _ = update.CustodyIdentifier }\n"}},
@@ -554,6 +558,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const plan = "internal/localcell/update_plan.go"
 	const store = "internal/localcell/update_store.go"
 	const sqlEvidence = "internal/localcell/update/sql_evidence.go"
+	const evidenceJoin = "internal/localcell/update_evidence.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const terminal = "internal/localcell/update_terminal.go"
 	const startGuard = "internal/localcell/update_writer.go"
@@ -757,7 +762,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						trustEntry := path == session && (owner == "revalidateUpdateOperationPair" || owner == "UpdateOperationPair")
 						processLauncher := path == process && owner == "updateProcessHolds"
 						repairPair := path == repairEntry && owner == "holdRepairEntryPair"
-						referenced = !ownerReader && !journalWriter && !progressSettlement && !coldReader && !trustEntry && !processLauncher && !repairPair
+						evidenceReader := path == evidenceJoin && slices.Contains([]string{
+							"(*Cell).readUpdateEvidence", "(*Cell).collectUpdateEvidence", "(*Cell).joinUpdateEvidence", "(*Cell).readUpdateIdleEvidence",
+						}, owner)
+						referenced = !ownerReader && !journalWriter && !progressSettlement && !coldReader && !trustEntry && !processLauncher && !repairPair && !evidenceReader
 					case "MarkPublicationAttempted":
 						referenced = path != session || owner != "UpdateOperationPair" && owner != "(*updateSession).withUpdatePublication"
 					case "PublicationAttempted":
@@ -1682,16 +1690,22 @@ func TestUpdateLiveProbeReferenceFixtures(t *testing.T) {
 func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 	var fields []*ast.Field
 	fieldName := "hold"
+	evidenceEntry := path == "internal/localcell/update_evidence.go" &&
+		(owner == "(*Cell).readUpdateEvidence" || owner == "(*Cell).collectUpdateEvidence")
 	switch declaration := node.(type) {
 	case *ast.FuncDecl:
 		if path == "internal/localcell/update_store.go" && owner == "newUpdateStore" ||
 			path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner" ||
 			path == "internal/localcell/update_progress.go" && owner == "(*Cell).settleUpdateProgress" ||
+			evidenceEntry || path == "internal/localcell/update_evidence.go" && owner == "(*Cell).readUpdateIdleEvidence" ||
 			path == "internal/localcell/update_log.go" && slices.Contains([]string{"(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog"}, owner) {
 			fields = declaration.Type.Params.List
 		}
 		if path == "internal/localcell/update_log.go" && owner == "(*UpdateHold).failUpdatePublication" {
 			fields, fieldName = declaration.Recv.List, "h"
+		}
+		if path == "internal/localcell/update_evidence.go" && owner == "(*Cell).joinUpdateEvidence" {
+			fields, fieldName = declaration.Type.Params.List, "preparedHold"
 		}
 	case *ast.TypeSpec:
 		if structure, ok := declaration.Type.(*ast.StructType); ok && (path == "internal/localcell/update_store.go" && owner == "updateStore" ||
@@ -1702,7 +1716,9 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 		}
 	}
 	for _, field := range fields {
-		if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == fieldName {
+		if pointer, ok := field.Type.(*ast.StarExpr); ok &&
+			(len(field.Names) == 1 && field.Names[0].Name == fieldName ||
+				evidenceEntry && len(field.Names) == 2 && field.Names[0].Name == "hold" && field.Names[1].Name == "preparedHold") {
 			identifier, _ := pointer.X.(*ast.Ident)
 			return identifier
 		}

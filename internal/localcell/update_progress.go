@@ -248,9 +248,14 @@ func (c *Cell) observeUpdateProgressPrefix(ctx context.Context, log updateLog, s
 }
 
 // Only the held flush and subsequent observation establish a settled prefix.
-func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log updateLog, subject updateTxnSubject, store *updateStore) (updateProgressObservation, error) {
+// Return the log read after the flush so a caller can check that prefix again.
+func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log updateLog, subject updateTxnSubject, store *updateStore) (updateProgressObservation, updateLog, error) {
+	if log.pending == nil && log.updateComplete && subject == (updateTxnSubject{}) {
+		settled, err := c.settleUpdateLog(ctx, hold, log, updateLogSuffix{}, store)
+		return updateProgressObservation{}, settled, err
+	}
 	if !validUpdateOperationID(subject.key.operation) {
-		return updateProgressObservation{}, errUpdateProgress
+		return updateProgressObservation{}, updateLog{}, errUpdateProgress
 	}
 	var suffix updateLogSuffix
 	closed := log.updateComplete && log.pending == nil
@@ -265,7 +270,7 @@ func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log u
 		}
 		observed, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal || closed)
 		if err != nil {
-			return updateProgressObservation{}, err
+			return updateProgressObservation{}, updateLog{}, err
 		}
 		suffix = observed.suffix
 		if terminal || closed {
@@ -273,29 +278,30 @@ func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log u
 			closing := record.logSuffix()
 			if err != nil || (closed || log.tornTail) && !c.updateFenceAbsent() ||
 				closed && (log.closureID != closing.operationID || log.closureLine != closing.line) {
-				return updateProgressObservation{}, errUpdateProgress
+				return updateProgressObservation{}, updateLog{}, errUpdateProgress
 			}
 			suffix = closing
 		} else if suffix.line == "" {
-			return updateProgressObservation{}, errUpdateProgress
+			return updateProgressObservation{}, updateLog{}, errUpdateProgress
 		}
 	}
 	log, err := c.settleUpdateLog(ctx, hold, log, suffix, store)
 	if err != nil {
-		return updateProgressObservation{}, err
+		return updateProgressObservation{}, updateLog{}, err
 	}
+	prefix := log
 	if closed {
-		log.pending = &Interruption{Operation: "update"}
+		prefix.pending = &Interruption{Operation: "update"}
 	}
-	seen, err := c.observeUpdateProgressPrefix(ctx, log, subject, terminal)
+	seen, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal)
 	if err != nil {
-		return updateProgressObservation{}, err
+		return updateProgressObservation{}, updateLog{}, err
 	}
 	if store != nil && !store.checkUpdateStore(ctx) || store == nil && hold.RevalidatePair(ctx, c.cfg.Root) != nil {
-		return updateProgressObservation{}, errUpdatePartialState
+		return updateProgressObservation{}, updateLog{}, errUpdatePartialState
 	}
 	seen.progress.tail = updateTxnCleanTail
-	return seen, nil
+	return seen, log, nil
 }
 
 // The caller supplies the subject authenticated by preparation and serializes
@@ -445,7 +451,7 @@ func (s updateStore) writeUpdateDerived(ctx context.Context, subject updateTxnSu
 	if log.tornTail {
 		return errUpdatePartialState
 	}
-	seen, err := s.cell.settleUpdateProgress(ctx, s.hold, log, subject, &s)
+	seen, _, err := s.cell.settleUpdateProgress(ctx, s.hold, log, subject, &s)
 	if err != nil || seen.completed == "" {
 		return err
 	}

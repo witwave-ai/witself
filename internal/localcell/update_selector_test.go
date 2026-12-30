@@ -72,7 +72,7 @@ func updateTxnObserve(input *updateTxnTestInput, state updateTxnRowState) {
 	updateTxnSetBridge(input)
 }
 
-func updateTxnBridgedFixture(t *testing.T, root string, continuous bool, operation string) updateTxnTestInput {
+func updateTxnBridgedFixture(t *testing.T, root string, continuous bool, operation string) (updateTxnTestInput, update.HandoffSelection) {
 	t.Helper()
 	const source, target = "stable-13-aaaaaaaaaaaaaaaa", "stable-14-bbbbbbbbbbbbbbbb"
 	const installed = "1d79846711a71b078173e8cd66708a1d" + "f0ef2525aeb8aac9a6a83ce76b4f9dd4"
@@ -127,7 +127,8 @@ func updateTxnBridgedFixture(t *testing.T, root string, continuous bool, operati
 	if reason != "" {
 		t.Fatalf("constructing a bridge: %s", reason)
 	}
-	current, previous, old, _, count, retained := admitted.Projection()
+	evidenceValue := admitted.Projection()
+	current, old := evidenceValue.Current, evidenceValue.Old
 	input := updateTxnFixture(16)
 	intent := &input.preparation.expected
 	model := &intent.handoff
@@ -136,28 +137,18 @@ func updateTxnBridgedFixture(t *testing.T, root string, continuous bool, operati
 	model.target.generation, model.target.entry = target, current.Target.Entry
 	input.preparation.observed = *intent
 	updateTxnObserve(&input, updateTxnRowActivated)
-	input.selection.journal.rows.target.receipt = current.Target.Receipt
-	input.selection.receipt = current.Target.Receipt
-	states := map[string]updateTxnRowState{"activated": updateTxnRowActivated, "activating": updateTxnRowActivating,
-		"superseded": updateTxnRowSuperseded}
-	project := func(image bridge.HandoffProjection) updateTxnProjection {
-		row := func(r bridge.HandoffRow, components updateComponentSetIdentity) updateTxnRow {
-			if r.Generation == "" {
-				return updateTxnRow{}
-			}
-			return updateTxnRow{
-				id: updateTxnRowID{r.Generation, r.Entry, components}, state: states[r.State], receipt: r.Receipt, binding: r.Binding,
-			}
-		}
-		return updateTxnProjection{image.Revision, updateTxnRows{row(image.Source, intent.source), row(image.Target, intent.target), image.Other}}
+	selection, ok := updateTxnAdmitSelection(*model, evidenceValue)
+	if !ok {
+		t.Fatal("the selector refused the admitted bridge")
 	}
-	input.selection.bridge = &updateTxnBridgeEvidence{project(current), project(previous), project(old), count, retained}
-	return input
+	input.selection = selection
+	return input, evidenceValue
 }
 
 func TestUpdateTxnBridgeSelection(t *testing.T) {
 	root := t.TempDir()
-	fresh, retained := updateTxnBridgedFixture(t, root, false, "operation"), updateTxnBridgedFixture(t, root, true, "operation")
+	fresh, _ := updateTxnBridgedFixture(t, root, false, "operation")
+	retained, _ := updateTxnBridgedFixture(t, root, true, "operation")
 	updateTxnWant(t, updateTxnEvaluate(fresh.updateTxnInput, updateTxnFresh{}), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	updateTxnWant(t, updateTxnEvaluateContinuous(retained), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
 	for _, row := range []struct {
@@ -191,7 +182,7 @@ func TestUpdateTxnBridgeSelection(t *testing.T) {
 		})
 	}
 	t.Run("foreign_operation", func(t *testing.T) {
-		foreign := updateTxnBridgedFixture(t, root, false, "other-operation")
+		foreign, _ := updateTxnBridgedFixture(t, root, false, "other-operation")
 		input := fresh
 		input.selection.bridge = foreign.selection.bridge
 		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
@@ -204,6 +195,39 @@ func TestUpdateTxnBridgeSelection(t *testing.T) {
 		retained.selection.bridge = fresh.selection.bridge
 		updateTxnWant(t, updateTxnEvaluateContinuous(retained), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 	})
+}
+
+func TestUpdateTxnAdmitSelection(t *testing.T) {
+	input, evidence := updateTxnBridgedFixture(t, t.TempDir(), false, "operation")
+	plan := input.preparation.expected.handoff
+	for _, row := range []struct {
+		name   string
+		change func(*update.HandoffSelection)
+	}{
+		{"foreign_source_generation", func(s *update.HandoffSelection) { s.Current.Source.Generation = "elsewhere" }},
+		{"foreign_target_entry", func(s *update.HandoffSelection) { s.Previous.Target.Entry = "elsewhere" }},
+		{"foreign_old_source_entry", func(s *update.HandoffSelection) { s.Old.Source.Entry = "elsewhere" }},
+		{"unknown_state", func(s *update.HandoffSelection) { s.Previous.Target.State = "unknown" }},
+		{"no_current", func(s *update.HandoffSelection) {
+			s.Current, s.Revision, s.Meaning, s.Receipt = update.HandoffProjection{}, 0, update.HandoffOld, ""
+		}},
+		{"revision", func(s *update.HandoffSelection) { s.Revision++ }},
+		{"meaning", func(s *update.HandoffSelection) { s.Meaning = update.HandoffActivating }},
+		{"independent_receipt", func(s *update.HandoffSelection) { s.Receipt = "elsewhere" }},
+		{"wrong_old", func(s *update.HandoffSelection) { s.Old.Revision++ }},
+		{"zero", func(s *update.HandoffSelection) { *s = update.HandoffSelection{} }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			changed := evidence
+			row.change(&changed)
+			if selection, ok := updateTxnAdmitSelection(plan, changed); ok || selection != (updateTxnSelection{}) {
+				t.Fatal("selector admitted altered evidence")
+			}
+		})
+	}
+	if got := input.selection.journal.rows; got.source.id != plan.old.rows.source.id || got.target.id != plan.target {
+		t.Fatal("selection did not retain the prepared component labels")
+	}
 }
 
 func TestUpdateTxnHealthProofShape(t *testing.T) {
