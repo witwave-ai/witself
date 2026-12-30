@@ -202,6 +202,7 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 	}
 	_, err := os.Lstat(filepath.Join(s.root, "service", "descriptor.json"))
 	if errors.Is(err, os.ErrNotExist) {
+		s.result.DescriptorKind = ServiceDescriptorNone
 		return false, nil
 	}
 	if err != nil {
@@ -209,8 +210,15 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 	}
 	d, err := s.descriptor()
 	if err != nil {
+		// A failed JSON read can leave partially decoded fields.
+		ownershipConflict := err == ServiceConflict || errors.Is(err, localcell.ErrServiceOwnershipConflict)
+		if root, _, ok := hostentry.ExecutableLayout(d.Payload.Host); ownershipConflict && ok && root == s.root &&
+			d.Root == s.root && d.InstallationID == s.result.InstallationID && d.Adapter == "systemd-user" {
+			s.result.DescriptorKind = ServiceDescriptorPreCut
+		}
 		return false, ServiceConflict
 	}
+	s.result.DescriptorKind = ServiceDescriptorCut
 	if !register {
 		return false, nil
 	}
@@ -300,12 +308,6 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 	if err != nil {
 		return ServiceConflict
 	}
-	// Another process can activate a generation between the preparation and the
-	// question for its name. While the descriptor itself names a generation,
-	// this comparison notices that switch. LC-ADAPT-ENROLL1 replaces it.
-	if d.Payload.Generation != name {
-		return ServiceConflict
-	}
 	executable := hostentry.HostExecutable(root, name)
 	host, err := hostentry.Open(ctx, root, name, executable)
 	if err != nil {
@@ -323,6 +325,11 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 		// No repair ends maintenance, so only a fault alone is reported.
 		s.result.Faulted = d.DesiredState != "maintenance"
 		return ServiceStateRefused
+	}
+	binding, kind, err := readServiceBinding(root)
+	if err != nil || kind != bindingRecord || binding.Generation != host.Pair.Generation ||
+		binding.ActivationRevision != host.Pair.ActivationRevision {
+		return ServiceConflict
 	}
 	if register {
 		// Another login may have recorded its paths since the first look.
@@ -441,9 +448,8 @@ func (s *serviceLaunch) descriptor() (localcell.ServiceDescriptor, error) {
 	if err != nil {
 		return d, err
 	}
-	root, generation, ok := hostentry.ExecutableLayout(d.Payload.Host)
-	if !ok || root != s.root || d.Root != root || d.InstallationID != s.result.InstallationID ||
-		d.Adapter != "systemd-user" || d.Payload.Generation != generation || d.Payload.Args == nil || len(d.Payload.Args) != 0 {
+	if d.Payload.Host != hostentry.EntryPath(s.root) || d.Root != s.root || d.InstallationID != s.result.InstallationID ||
+		d.Adapter != "systemd-user" || d.Payload.Args == nil || len(d.Payload.Args) != 0 {
 		return d, ServiceConflict
 	}
 	return d, nil
@@ -463,9 +469,11 @@ func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescripto
 	if !o.Registered || d.DesiredState != "running" || d.Faulted {
 		return false, nil
 	}
-	// This path compares with the descriptor's own generation until
-	// LC-ADAPT-ENROLL1. It does not read the binding.
-	return s.confirm(ctx, d, d.Payload.Generation)
+	binding, kind, err := readServiceBinding(s.root)
+	if err != nil || kind != bindingRecord {
+		return false, ServiceConflict
+	}
+	return s.confirm(ctx, d, binding.Generation)
 }
 
 // confirm brackets the authenticated observation with live manager and socket

@@ -96,6 +96,22 @@ func readInstallationEntry(root *os.File, leaf string) (installationEntryFound, 
 	return found, nil
 }
 
+func installationEntryReferences(s *writerSession, generation string) error {
+	found, err := readInstallationEntry(s.dir, installationEntryName)
+	if err != nil {
+		return err
+	}
+	switch found.kind {
+	case installationEntryShapeless, installationEntryForeign:
+		return ReasonEntryInvalid
+	case installationEntryValid:
+		if strings.SplitN(found.text, "/", 3)[1] == generation {
+			return ReasonGenerationReferenced
+		}
+	}
+	return nil
+}
+
 // publishInstallationEntry replaces what the caller expects at the leaf, or
 // nothing when expected is nil, with a link of the given text.
 func publishInstallationEntry(ctx context.Context, s *writerSession, expected *string, text string) (RepublishResult, error) {

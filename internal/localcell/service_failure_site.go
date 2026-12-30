@@ -23,7 +23,7 @@ func serviceFailureSite(site string) string {
 	case "host_config", "host_descriptor", "host_prepare", "host_persisted_config",
 		"initial_descriptor", "lease_directory", "lease_record", "lease_write",
 		"control_secret", "control_transport", "control_cancelled", "endpoint_descriptor", "endpoint_read", "endpoint_write", "endpoint_lease", "endpoint_remove",
-		"supervisor_load", "supervisor_traversal", "supervisor_save", "supervisor_start", "supervisor_stop", "supervisor_repair", "supervisor_reconcile", "supervisor_health", "supervisor_command",
+		"supervisor_load", "supervisor_traversal", "supervisor_save", "supervisor_start", "supervisor_stop", "supervisor_repair", "supervisor_reconcile", "supervisor_health", "supervisor_command", "binding_read",
 		"health_lock", "health_tree", "health_database", "health_credential", "health_probe", "health_ready",
 		"startup_reconcile", "startup_repair", "startup_stop", "shutdown_repair", "shutdown_stop", "boot_binding", "descriptor_write":
 		return site

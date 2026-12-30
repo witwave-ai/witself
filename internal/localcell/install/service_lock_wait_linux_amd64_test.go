@@ -127,8 +127,9 @@ func launchWaitCalls(t *testing.T, r RemoveRequest, n *launchWaitTrace) serviceC
 		if n.applies != 1 || action != "health" {
 			t.Fatal("unexpected control")
 		}
+		running()
 		n.controls++
-		return localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: running().Payload.Generation}, nil
+		return localcell.ServiceStatus{State: "running", DesiredState: "running", Healthy: true, Generation: serviceActiveRecord(t, r.Root).Generation}, nil
 	}
 	return c
 }
@@ -137,7 +138,7 @@ func launchWaitCheck(t *testing.T, r RemoveRequest, n launchWaitTrace, register,
 	t.Helper()
 	serviceGuards(t, r.Root, false, false)
 	want := launchWaitTrace{statuses: statuses, prepared: 1, retryCounts: retryCounts{prepares: prepares, pauses: pauses}}
-	result := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true}
+	result := ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: true, DescriptorKind: ServiceDescriptorNone}
 	if register {
 		want.managers = 1
 	}
@@ -348,6 +349,7 @@ func launchWaitRefusal(t *testing.T, r RemoveRequest, site string) {
 			refusal = ServiceUnreadable
 		}
 	case "host", "trust":
+		result.DescriptorKind = ServiceDescriptorNone
 		want.prepares = 1
 		c.prepare = func(ctx context.Context, root, id string) error {
 			if site == "host" {
@@ -365,6 +367,7 @@ func launchWaitRefusal(t *testing.T, r RemoveRequest, site string) {
 		}
 	case "handoff", "trust-state", "late":
 		result.MayHaveChanged = true
+		result.DescriptorKind = ServiceDescriptorNone
 		want.prepares, want.prepared = 1, 1
 		prepare := c.prepare
 		c.prepare = func(ctx context.Context, root, id string) error {
@@ -385,6 +388,7 @@ func launchWaitRefusal(t *testing.T, r RemoveRequest, site string) {
 		}
 	case "joined", "wrapped", "other-busy":
 		register, result.MayHaveChanged = true, true
+		result.DescriptorKind = ServiceDescriptorNone
 		want.managers, want.prepares, want.prepared, want.plans, want.applies = 1, 1, 1, 1, 1
 		manager := c.manager
 		c.manager = func() localcell.ServiceAdapter {
@@ -604,6 +608,7 @@ func checkPrepareRetry(t *testing.T, r RemoveRequest, register bool, site string
 		}
 	}
 	unchanged := checkWaitTree(t, r.Root)
+	beforeFirst := serviceTree(t, r.Root)
 	var held *lockfile.Guard
 	status, pause, prepare := c.status, c.pause, c.prepare
 	if retry {
@@ -663,6 +668,20 @@ func checkPrepareRetry(t *testing.T, r RemoveRequest, register bool, site string
 				t.Fatal("Prepare missed the intended operation contention")
 			}
 			serviceGuard(t, filepath.Join(root, "run"), "operation.lock", true)
+			if site == "locked" {
+				afterFirst := serviceTree(t, root)
+				for path, entry := range beforeFirst {
+					if current, ok := afterFirst[path]; !ok || current != entry {
+						t.Fatal("first preparation changed an existing entry before meeting the owner lock")
+					}
+					delete(afterFirst, path)
+				}
+				if len(afterFirst) != 2 || afterFirst[filepath.Join(root, "service")].mode != os.ModeDir|0700 ||
+					afterFirst[filepath.Join(root, "service", "binding.json")].mode != 0600 {
+					t.Fatal("first preparation did not publish only the service directory and binding")
+				}
+				unchanged = checkWaitTree(t, root)
+			}
 			return err
 		}
 		n.prepares++
@@ -691,7 +710,11 @@ func checkPrepareRetry(t *testing.T, r RemoveRequest, register bool, site string
 	if n != want || time.Since(start) != time.Duration(want.pauses)*launchWaitTick || err != refusal {
 		t.Fatalf("Prepare phases got %+v want %+v, refusal matches=%t", n, want, err == refusal)
 	}
-	if got != (ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: retry}) {
+	kind := ServiceDescriptorNone
+	if nested {
+		kind = ServiceDescriptorCut
+	}
+	if got != (ServiceResult{InstallationID: r.InstallationID, MayHaveChanged: retry, DescriptorKind: kind}) {
 		t.Fatalf("refused Prepare retained identity=%t, MayHaveChanged=%t want %t", got.InstallationID == r.InstallationID, got.MayHaveChanged, retry)
 	}
 }

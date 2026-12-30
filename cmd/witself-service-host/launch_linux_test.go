@@ -16,6 +16,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
@@ -280,6 +281,11 @@ func TestHostRefusals(t *testing.T) {
 		{"unprepared", 6, startRefused + "service_unprepared\n"},
 		{"installation", 6, startRefused + "service_mismatch\n"},
 		{"generation", 6, startRefused + "service_mismatch\n"},
+		{"binding-missing", 6, startRefused + "service_mismatch\n"},
+		{"binding-revision", 6, startRefused + "service_mismatch\n"},
+		{"binding-damaged", 6, startRefused + "service_mismatch\n"},
+		{"binding-foreign", 6, startRefused + "service_mismatch\n"},
+		{"precut", 6, startRefused + "service_mismatch\n"},
 		{"host", 6, startRefused + "service_mismatch\n"},
 		{"argument", 6, startRefused + "service_mismatch\n"},
 		{"invalid", 6, startRefused + "service_invalid\n"},
@@ -288,11 +294,12 @@ func TestHostRefusals(t *testing.T) {
 			fixture, alternate := stageHost(t, binary, row.name == "staged")
 			host := fixture.host
 			descriptor := filepath.Join(fixture.root, "service", "descriptor.json")
+			binding := filepath.Join(fixture.root, "service", servicebinding.FileName)
 			switch row.name {
 			case "copy":
-				host = filepath.Join(fixture.root, "copy")
+				host = filepath.Join(fixture.root, "witself-service-host")
 				data, err := os.ReadFile(fixture.host)
-				if err != nil || os.WriteFile(host, data, 0700) != nil {
+				if err != nil || os.Remove(host) != nil || os.WriteFile(host, data, 0700) != nil {
 					t.Fatal("could not copy staged host")
 				}
 			case "staged":
@@ -325,6 +332,26 @@ func TestHostRefusals(t *testing.T) {
 				if os.WriteFile(descriptor, []byte("{"), 0600) != nil {
 					t.Fatal("could not truncate descriptor")
 				}
+			case "generation", "binding-revision":
+				record := hostBinding(t, fixture.root)
+				if row.name == "generation" {
+					record.Generation = "stable-9-0000000000000009"
+				} else {
+					record.ActivationRevision++
+				}
+				writeHostBinding(t, fixture.root, record)
+			case "binding-missing":
+				if os.Remove(binding) != nil {
+					t.Fatal("could not remove the binding")
+				}
+			case "binding-damaged":
+				if os.WriteFile(binding, []byte("{"), 0600) != nil {
+					t.Fatal("could not damage the binding")
+				}
+			case "binding-foreign":
+				if os.Remove(binding) != nil || os.Symlink("missing", binding) != nil {
+					t.Fatal("could not replace the binding with a link")
+				}
 			default:
 				changeHostDescriptor(t, fixture, row.name)
 			}
@@ -333,6 +360,9 @@ func TestHostRefusals(t *testing.T) {
 			assertFixtureTree(t, fixture.root, before)
 			if _, err := os.Lstat(filepath.Join(fixture.root, "service", "lease.json")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("refused service host published a lease")
+			}
+			if row.name != "busy" && row.name != "absent" {
+				requireHostLockFree(t, fixture.root)
 			}
 		})
 	}
@@ -360,10 +390,10 @@ func changeHostDescriptor(t *testing.T, fixture stagedHost, field string) {
 		if err != nil || os.WriteFile(manifest, data, 0600) != nil {
 			t.Fatal("could not change manifest identity")
 		}
-	case "generation":
-		d.Payload.Generation += "-other"
 	case "host":
 		d.Payload.Host = fixture.server
+	case "precut":
+		d.Payload.Host, d.Payload.Generation = fixture.host, fixture.generation
 	case "argument":
 		d.Payload.Args = []string{"unexpected"}
 	default:
@@ -372,5 +402,89 @@ func changeHostDescriptor(t *testing.T, fixture stagedHost, field string) {
 	data, err = json.Marshal(d)
 	if err != nil || os.WriteFile(path, data, 0600) != nil {
 		t.Fatal("could not change descriptor")
+	}
+}
+
+func writeHostBinding(t *testing.T, root string, record servicebinding.Record) {
+	t.Helper()
+	raw, ok := servicebinding.Encode(record)
+	if !ok || os.WriteFile(filepath.Join(root, "service", servicebinding.FileName), raw, 0600) != nil {
+		t.Fatal("could not write fixture binding")
+	}
+}
+
+func TestHostThroughInstallationEntry(t *testing.T) {
+	t.Setenv("WITSELF_RUNTIME", "local")
+	binary := buildHost(t)
+	for _, name := range []string{"entry", "member"} {
+		t.Run(name, func(t *testing.T) {
+			fixture, _ := stageHost(t, binary, false)
+			entry := filepath.Join(fixture.root, "witself-service-host")
+			program := entry
+			if name == "member" {
+				if os.Remove(entry) != nil {
+					t.Fatal("could not remove the fixture entry")
+				}
+				program = fixture.host
+			}
+			child := observeStopped(t, fixture, program)
+			proc := filepath.Join("/proc", fmt.Sprint(child.command.Process.Pid))
+			image, err := os.Readlink(filepath.Join(proc, "exe"))
+			line, lineErr := os.ReadFile(filepath.Join(proc, "cmdline"))
+			if err != nil || lineErr != nil || image != fixture.host || string(line) != program+"\x00" {
+				t.Fatal("process image or invocation did not match the staged member and entry")
+			}
+			if child.command.Process.Signal(syscall.SIGTERM) != nil {
+				t.Fatal("could not end the fixture host")
+			}
+			requireHostShutdown(t, fixture.root, child)
+		})
+	}
+}
+
+func TestHostStaleInstallationEntry(t *testing.T) {
+	fixture, alternate := stageHost(t, buildHost(t), true)
+	original, err := trust.InspectHandoff(t.Context(), fixture.root)
+	if err != nil || original.Generations[fixture.generation].State != "activated" {
+		t.Fatal("fixture predecessor was not initially activated")
+	}
+	old := hostBinding(t, fixture.root)
+	oldRevision := original.Generations[fixture.generation].Revision
+	next := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(alternate))))
+	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+	if _, _, err := trust.Activate(t.Context(), fixture.root, next, clock); err != nil {
+		t.Fatal("could not activate the next generation")
+	}
+	if _, err := trust.Republish(t.Context(), fixture.root, "lc_abcdefghijklmnop"); err != nil {
+		t.Fatal("could not move the projections to the activated generation")
+	}
+	entry := filepath.Join(fixture.root, "witself-service-host")
+	rel, err := filepath.Rel(fixture.root, fixture.host)
+	if err != nil || os.Remove(entry) != nil || os.Symlink(rel, entry) != nil {
+		t.Fatal("could not restore the predecessor entry")
+	}
+	for _, name := range []string{"active_binding", "predecessor_binding"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "predecessor_binding" {
+				writeHostBinding(t, fixture.root, old)
+			}
+			before := fixtureTree(t, fixture.root)
+			journal, err := trust.InspectHandoff(t.Context(), fixture.root)
+			active := journal.Generations[next]
+			if err != nil || active.State != "activated" || journal.Generations[fixture.generation].State != "superseded" {
+				t.Fatal("stale-entry launch fixture has the wrong activated generation")
+			}
+			generation, revision := next, active.Revision
+			if name == "predecessor_binding" {
+				generation, revision = fixture.generation, oldRevision
+			}
+			binding := hostBinding(t, fixture.root)
+			if binding.Generation != generation || binding.ActivationRevision != revision {
+				t.Fatal("stale-entry launch fixture has the wrong binding pair")
+			}
+			assertHostResult(t, runHost(t, entry, "local"), 6, "", startRefused+"handoff_transition_invalid\n")
+			assertFixtureTree(t, fixture.root, before)
+			requireHostLockFree(t, fixture.root)
+		})
 	}
 }

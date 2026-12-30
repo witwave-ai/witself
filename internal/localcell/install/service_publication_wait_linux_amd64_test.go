@@ -169,7 +169,7 @@ func publicationWaitLaunch(t *testing.T, site, root string, paths unitPaths, pay
 		trace += " prepare"
 		prepared = serviceDescriptor(t, root)
 		if prepared.InstallationID != id || prepared.Root != root || prepared.DesiredState != "stopped" ||
-			prepared.Revision != 1 || prepared.Payload.Host != payload.Host || prepared.Payload.Generation != payload.Generation ||
+			prepared.Revision != 1 || prepared.Payload.Host != filepath.Join(root, "witself-service-host") || prepared.Payload.Generation != id+"-1" ||
 			prepared.Payload.Args == nil || len(prepared.Payload.Args) != 0 {
 			t.Fatal("unexpected prepared descriptor")
 		}
@@ -325,7 +325,11 @@ func publicationWaitLaunch(t *testing.T, site, root string, paths unitPaths, pay
 		if seeded {
 			want = prepared
 		}
-		partial := ServiceResult{InstallationID: removeID, MayHaveChanged: !healthy}
+		kind := ServiceDescriptorNone
+		if healthy {
+			kind = ServiceDescriptorCut
+		}
+		partial := ServiceResult{InstallationID: removeID, MayHaveChanged: !healthy, DescriptorKind: kind}
 		if err != ServiceBusy || got != partial || trace != blocked || effects != 0 ||
 			!reflect.DeepEqual(serviceDescriptor(t, root), want) {
 			t.Fatal("unexpected refusal or effects outside the contested site")
@@ -351,7 +355,11 @@ func publicationWaitLaunch(t *testing.T, site, root string, paths unitPaths, pay
 	if !reflect.DeepEqual(serviceDescriptor(t, root), running) {
 		t.Fatal("final descriptor differs from the confirmed revision")
 	}
-	if got != (ServiceResult{InstallationID: removeID, Endpoint: endpoint, AlreadyHealthy: healthy, MayHaveChanged: true}) {
+	kind := ServiceDescriptorNone
+	if healthy {
+		kind = ServiceDescriptorCut
+	}
+	if got != (ServiceResult{InstallationID: removeID, Endpoint: endpoint, AlreadyHealthy: healthy, MayHaveChanged: true, DescriptorKind: kind}) {
 		t.Fatal("continuation lost the confirmed result or publication effect")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -80,6 +81,25 @@ func TestServiceControlEndpointStrictDecode(t *testing.T) {
 
 func TestServiceControlEndpointBindingRefusals(t *testing.T) {
 	r, d, l := endpointFixture(t)
+	t.Run("cut", func(t *testing.T) {
+		cut := d
+		cut.Adapter = "systemd-user"
+		cut.Root = t.TempDir()
+		cut.Payload = ServicePayload{Host: filepath.Join(cut.Root, "witself-service-host"), Generation: cut.InstallationID + "-1", Args: []string{}}
+		record, lease := r, l
+		record.Generation, lease.Generation = cut.Payload.Generation, cut.Payload.Generation
+		if err := validateServiceControlRecord(record, cut, lease, r.BootID); err != nil {
+			t.Fatal("endpoint refused matching placeholders")
+		}
+		staleRecord, staleLease := record, lease
+		staleRecord.Generation, staleLease.Generation = admittedFixtureGeneration, admittedFixtureGeneration
+		if err := validateServiceControlRecord(staleRecord, cut, staleLease, r.BootID); !errors.Is(err, ErrServiceControlRefused) {
+			t.Fatal("endpoint accepted a generation instead of the descriptor placeholder")
+		}
+		if err := validateServiceControlRecord(record, cut, staleLease, r.BootID); !errors.Is(err, ErrServiceControlRefused) {
+			t.Fatal("endpoint accepted a lease of another generation")
+		}
+	})
 	if err := validateServiceControlRecord(r, d, l, r.BootID); err != nil {
 		t.Fatal("valid endpoint binding refused")
 	}
@@ -408,6 +428,36 @@ func (c *Cell) serveServiceControl(commands chan<- serviceCommand) (func(), erro
 }
 
 func TestServiceBindingLeaseCompletionRefusals(t *testing.T) {
+	t.Run("cut", func(t *testing.T) {
+		c, d := descriptorTestCell(t)
+		d.Adapter, d.Payload.Host, d.Payload.Args = "systemd-user", c.path("witself-service-host"), []string{}
+		if c.writeServiceDescriptor(d) != nil {
+			t.Fatal("could not write cut descriptor fixture")
+		}
+		boot := func() (string, error) { return "fixture-boot", nil }
+		lock, err := c.acquireServiceLeaseForPlatform(t.Context(), d, boot, "windows")
+		if err != nil {
+			t.Fatal("could not acquire provisional lease")
+		}
+		defer func() { _ = lock.Close() }()
+		name, err := newServiceControlPipeName(d.InstallationID)
+		if err != nil {
+			t.Fatal("could not construct candidate listener name")
+		}
+		stale := d
+		stale.Payload.Generation = admittedFixtureGeneration
+		if err := c.completeServiceLease(t.Context(), stale, name, boot); !errors.Is(err, ErrServiceControlRefused) {
+			t.Fatal("lease completed with a generation instead of the descriptor placeholder")
+		}
+		if err := c.completeServiceLease(t.Context(), d, name, boot); err != nil {
+			t.Fatal("lease completion refused the matching placeholders")
+		}
+		var issued serviceLeaseRecord
+		if readServiceRecordJSON(t.Context(), c.path("service", "lease.json"), &issued) != nil ||
+			issued.Generation != d.Payload.Generation || issued.BindingRevision != d.Revision {
+			t.Fatal("completed lease did not carry the descriptor placeholder")
+		}
+	})
 	for _, row := range []string{"already_completed", "foreign_pid", "different_boot"} {
 		t.Run(row, func(t *testing.T) {
 			c, d := descriptorTestCell(t)
@@ -467,14 +517,27 @@ func TestServiceBindingLeaseCompletionRefusals(t *testing.T) {
 }
 
 func TestServiceBindingIssueDescriptor(t *testing.T) {
-	for _, row := range []string{"generation_changed", "host_changed", "state_advanced"} {
+	for _, row := range []string{"generation_changed", "host_changed", "state_advanced", "cut_changed", "cut_match"} {
 		t.Run(row, func(t *testing.T) {
 			c, initial := descriptorTestCell(t)
+			if strings.HasPrefix(row, "cut_") {
+				initial.Adapter, initial.Payload.Host, initial.Payload.Args = "systemd-user", c.path("witself-service-host"), []string{}
+				if c.writeServiceDescriptor(initial) != nil {
+					t.Fatal(bindingLifetimeFailure)
+				}
+			}
 			lock, err := c.acquireServiceLeaseForPlatform(t.Context(), initial, func() (string, error) { return "fixture-boot", nil }, "windows")
 			if err != nil {
 				t.Fatal(bindingLifetimeFailure)
 			}
 			defer func() { _ = lock.Close() }()
+			if row == "cut_match" {
+				d, err := c.serviceListenerDescriptor(t.Context(), initial)
+				if err != nil || d.Payload.Generation != initial.InstallationID+"-1" {
+					t.Fatal("listener lost the matching placeholder")
+				}
+				return
+			}
 			if row == "state_advanced" {
 				if c.SetServiceDesiredState(t.Context(), "stopped") != nil {
 					t.Fatal(bindingLifetimeFailure)
@@ -493,9 +556,12 @@ func TestServiceBindingIssueDescriptor(t *testing.T) {
 				return
 			}
 			current := initial
-			if row == "generation_changed" {
+			switch row {
+			case "cut_changed":
+				current.Payload.Generation = admittedFixtureGeneration
+			case "generation_changed":
 				current.Payload.Generation += "-changed"
-			} else {
+			default:
 				current.Payload.Host += "-other"
 			}
 			if writeAtomic(c.path("service", "descriptor.json"), current, nil) != nil {

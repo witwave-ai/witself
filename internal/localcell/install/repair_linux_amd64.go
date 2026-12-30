@@ -127,12 +127,19 @@ func repairEntryUndescribed(root string) bool {
 	return err == nil && !exists
 }
 
-// repairBinaries maps the stop programs of the recorded generation. The caller
-// holds the host lock, which a lookup of the activated generation would take
-// again, so this observes the record's own generation as a starting host does:
-// the activation, every payload byte and the host's identity.
-func repairBinaries(ctx context.Context, root, id string, d localcell.ServiceDescriptor) (localcell.Binaries, error) {
-	observed, err := trust.ObserveHostStart(ctx, root, d.Payload.Generation, d.Payload.Host)
+// repairBinaries verifies and maps the stop programs of the generation named
+// by the service binding. The caller holds the host lock.
+func repairBinaries(ctx context.Context, root, id string, _ localcell.ServiceDescriptor) (localcell.Binaries, error) {
+	binding, kind, err := readServiceBinding(root)
+	if err != nil {
+		return localcell.Binaries{}, err
+	}
+	if kind != bindingRecord {
+		return localcell.Binaries{}, errors.New("install: service binding unavailable")
+	}
+	generation := binding.Generation
+	executable := hostentry.HostExecutable(root, generation)
+	observed, err := trust.ObserveHostStart(ctx, root, generation, executable)
 	if err != nil {
 		return localcell.Binaries{}, err
 	}

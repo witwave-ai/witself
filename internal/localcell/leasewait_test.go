@@ -187,6 +187,7 @@ serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionFo
 (*launchdAgentAdapter).ownedPlist (*launchdAgentAdapter).cleanupPartial
 (*Cell).serviceHostExitIdentity (*Cell).validateHostExitEnvelope (*Cell).newHostExitEnvelope (*Cell).serviceHostLeaseHeld (*Cell).retainServiceExitHost (*Cell).exitServiceHostForRemoval
 (*Cell).acquireServiceLease (*Cell).acquireServiceLeaseWithBoot (*Cell).acquireServiceLeaseForPlatform
+(*Cell).readServiceBinding (*Cell).AdmitServicePreparation
 (*Cell).ServiceHealth (*Cell).healthPrincipal (*Cell).healthDSN (*Cell).healthStore (*Cell).serviceAPICredential (*Cell).serviceLiveTree
 (*Cell).prepareSelectedHealthCredential (*Cell).verifyStartAccount (*supervisor).load (*supervisor).rememberProcesses`)
 
@@ -299,6 +300,9 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_descriptor.go:(*Cell).PrepareService":                     "maintenanceFenceAllows own readManifest serviceControlSecret serviceControlSecret serviceDescriptor",
 	"service_descriptor.go:(*Cell).RepairService":                      "maintenanceFenceAllows own serviceDescriptor",
 	"service_descriptor.go:(*Cell).SetServiceDesiredState":             "own setServiceDesiredStateLocked",
+	"service_binding.go:(*Cell).AdmitServicePreparation":               "maintenanceFenceAllows",
+	"service_binding.go:(*Cell).readServiceBinding":                    "openRegularBy",
+	"service_foreground.go:(*heldServiceLease).admit":                  "readServiceBinding",
 	"service_descriptor.go:(*Cell).commitServiceFault":                 "own serviceDescriptor",
 	"service_descriptor.go:(*Cell).readServiceDescriptor":              "readServiceDescriptorForOwner",
 	"service_descriptor.go:(*Cell).readServiceDescriptorForOwner":      "readManifestBy readServiceRecordJSON",
@@ -442,7 +446,8 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-	"service_boot.go:(*Cell).checkOldPostmaster": 1,
+	"service_foreground.go:(*heldServiceLease).admit": 1,
+	"service_boot.go:(*Cell).checkOldPostmaster":      1,
 	// LC-LEASE-2E3-F1 (m2): principalStartOperations, the account field's key and the method value c.verifyStartAccount.
 	"service_supervisor.go:newSupervisor": 2, "service_supervisor.go:(*Cell).Run": 1, "lifecycle.go:(*Cell).principalStartOperations": 2,
 	"files.go:readManifest": 1, "service_control.go:(*Cell).readServiceControlSecret": 1,

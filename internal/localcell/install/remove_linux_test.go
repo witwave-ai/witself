@@ -1402,6 +1402,33 @@ func TestRemoveIgnoresBinding(t *testing.T) {
 	}
 }
 
+func TestRemoveEnrolledService(t *testing.T) {
+	for _, mode := range []string{"binding_only", "cut_descriptor"} {
+		t.Run(mode, func(t *testing.T) {
+			r, _ := removeFixture(t)
+			payload := removeStage(t, r.Root)
+			if mode == "cut_descriptor" {
+				removeServiceRecord(t, r.Root, "systemd-user")
+				cell, err := localcell.New(localcell.Config{Root: r.Root})
+				removeMust(t, err)
+				descriptor, err := cell.ServiceDescriptor()
+				removeMust(t, err)
+				removeDescribe(t, descriptor, removeEntryPayload(r.Root))
+			}
+			j, err := trust.InspectHandoff(t.Context(), r.Root)
+			removeMust(t, err)
+			record, ok := servicebinding.Encode(servicebinding.Record{
+				Generation: payload.Generation, ActivationRevision: j.Generations[payload.Generation].Revision, Revision: 1,
+			})
+			if !ok {
+				t.Fatal("fixture binding did not encode")
+			}
+			removeBinding(t, r.Root, record)
+			removeGone(t, r, "account")
+		})
+	}
+}
+
 // A descriptor that names the installation's entry names no generation. Without
 // a usable record the removal cannot stop a live PostgreSQL, and it says so
 // before it writes anything.

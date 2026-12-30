@@ -43,7 +43,7 @@ func readServiceBinding(root string) (serviceBindingKind, servicebinding.Record,
 	if err != nil {
 		return serviceBindingAbsent, record, ReasonStateIO
 	}
-	if _, err := (&unixPrivateRecordOps{strict: true}).validate(info); err != nil {
+	if _, err := (&unixPrivateRecordOps{strict: true}).validate(info); err != nil || info.Mode() != 0600 {
 		return serviceBindingForeign, record, nil
 	}
 	if info.Size() > servicebinding.MaxBytes {
@@ -59,6 +59,23 @@ func readServiceBinding(root string) (serviceBindingKind, servicebinding.Record,
 		return serviceBindingAbsent, servicebinding.Record{}, ReasonStateIO
 	}
 	return kind, record, nil
+}
+
+func serviceBindingReferences(root, generation string) error {
+	kind, record, err := readServiceBinding(root)
+	if err != nil {
+		return err
+	}
+	switch {
+	case kind == serviceBindingDamaged:
+		return ReasonStateInvalid
+	case kind == serviceBindingForeign:
+		return ReasonServiceBindingInvalid
+	case kind == serviceBindingRecord && record.Generation == generation:
+		return ReasonGenerationReferenced
+	default:
+		return nil
+	}
 }
 
 // judgeServiceBinding says whether the record is right, and if not, what has to

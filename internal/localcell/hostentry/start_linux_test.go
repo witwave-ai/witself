@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
@@ -39,11 +41,17 @@ func startFixture(t *testing.T) (string, localcell.ServiceHostAdmission) {
 
 func TestOpenHost(t *testing.T) {
 	root, want := startFixture(t)
+	journal, err := trust.InspectHandoff(t.Context(), root)
+	if err != nil {
+		t.Fatal("could not read activated row")
+	}
+	wantPair := localcell.ServiceBindingPair{Generation: want.Generation, ActivationRevision: journal.Generations[want.Generation].Revision}
 	open := func() (*Start, error) {
 		return Open(t.Context(), root, want.Generation, want.Host)
 	}
 	start, err := open()
-	if err != nil || start.Config.Root != root || start.Config.Timeout != 60*time.Second || start.Admission != want {
+	if err != nil || start.Config.Root != root || start.Config.Timeout != 60*time.Second || start.Admission != want ||
+		start.Entry != EntryPath(root) || start.Pair != wantPair {
 		t.Fatal("open did not return the verified host and timeout")
 	}
 	defer func() { _ = start.Close() }()
@@ -85,6 +93,42 @@ func TestOpenHost(t *testing.T) {
 	}
 }
 
+func TestOpenHostRowRevision(t *testing.T) {
+	root, a := startFixture(t)
+	path := filepath.Join(root, "payload", "handoff.json")
+	raw, err := os.ReadFile(path)
+	var journal struct {
+		Revision    uint64                     `json:"revision"`
+		Generations map[string]json.RawMessage `json:"generations"`
+		Version     int                        `json:"version"`
+	}
+	if err != nil || json.Unmarshal(raw, &journal) != nil {
+		t.Fatal("could not read fixture journal")
+	}
+	var row map[string]json.RawMessage
+	if json.Unmarshal(journal.Generations[a.Generation], &row) != nil {
+		t.Fatal("could not read activated row")
+	}
+	journal.Revision += 10
+	row["activation_revision"] = json.RawMessage("7")
+	journal.Generations[a.Generation], err = json.Marshal(row)
+	if err != nil {
+		t.Fatal("could not encode activated row")
+	}
+	raw, err = json.Marshal(journal)
+	if err != nil || os.WriteFile(path, raw, 0600) != nil {
+		t.Fatal("could not write fixture journal")
+	}
+	start, err := Open(t.Context(), root, a.Generation, a.Host)
+	if err != nil {
+		t.Fatal("open refused the fixture")
+	}
+	defer func() { _ = start.Close() }()
+	if start.Pair != (localcell.ServiceBindingPair{Generation: a.Generation, ActivationRevision: 7}) {
+		t.Fatal("open did not report the activation revision of its own row")
+	}
+}
+
 func writeStartManifest(t *testing.T, root, id string) {
 	t.Helper()
 	m := localcell.Manifest{
@@ -102,6 +146,7 @@ func writeStartManifest(t *testing.T, root, id string) {
 type startEntry struct {
 	mode fs.FileMode
 	sum  [sha256.Size]byte
+	link string
 }
 
 func startTree(t *testing.T, root string) map[string]startEntry {
@@ -116,7 +161,13 @@ func startTree(t *testing.T, root string) map[string]startEntry {
 			return err
 		}
 		item := startEntry{mode: info.Mode()}
-		if !info.IsDir() {
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			item.link, err = os.Readlink(path)
+			if err != nil {
+				return err
+			}
+		case info.Mode().IsRegular():
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return err
@@ -132,10 +183,24 @@ func startTree(t *testing.T, root string) map[string]startEntry {
 	return tree
 }
 
+func publishStartEntry(t *testing.T, root, member string) {
+	t.Helper()
+	if _, err := trust.Republish(t.Context(), root, fixtureInstallation); err != nil {
+		t.Fatal("could not publish the fixture entry")
+	}
+	want, err := filepath.Rel(root, member)
+	requireFixtureOK(t, err)
+	got, err := os.Readlink(EntryPath(root))
+	if err != nil || got != want {
+		t.Fatal("fixture entry link does not name the staged member")
+	}
+}
+
 func preparedHost(t *testing.T) (string, localcell.ServiceHostAdmission, *localcell.Cell) {
 	t.Helper()
 	root, want := startFixture(t)
 	writeStartManifest(t, root, want.InstallationID)
+	publishStartEntry(t, root, want.Host)
 	cell, err := localcell.New(localcell.Config{Root: root})
 	if err != nil || Prepare(t.Context(), root, want.InstallationID) != nil {
 		t.Fatal("initial preparation failed")
@@ -161,6 +226,7 @@ func (p *prepareLockProbe) Err() error {
 func TestPrepareHoldsHostLock(t *testing.T) {
 	root, want := startFixture(t)
 	writeStartManifest(t, root, want.InstallationID)
+	publishStartEntry(t, root, want.Host)
 	ctx := &prepareLockProbe{Context: t.Context(), root: root}
 	if Prepare(ctx, root, want.InstallationID) != nil {
 		t.Fatal("could not prepare the service while checking the host lock")
@@ -170,21 +236,89 @@ func TestPrepareHoldsHostLock(t *testing.T) {
 	}
 }
 
-func TestPrepareHost(t *testing.T) {
-	root, want, cell := preparedHost(t)
+func requireStoppedPreparation(t *testing.T, root, installation string, revision uint64, binding servicebinding.Record) {
+	t.Helper()
+	cell, err := localcell.New(localcell.Config{Root: root})
+	if err != nil {
+		t.Fatal("could not open prepared cell")
+	}
 	d, err := cell.ServiceDescriptor()
-	if err != nil || d.Adapter != "systemd-user" || d.DesiredState != "stopped" || d.InstallationID != want.InstallationID ||
-		d.Payload.Generation != want.Generation || d.Payload.Host != want.Host || len(d.Payload.Args) != 0 {
+	if err != nil || d.Adapter != "systemd-user" || d.DesiredState != "stopped" || d.InstallationID != installation ||
+		d.Payload.Generation != installation+"-1" || d.Payload.Host != EntryPath(root) || d.Payload.Args == nil || len(d.Payload.Args) != 0 || d.Revision != revision {
 		t.Fatal("prepared descriptor differs from the activated host")
 	}
-	descriptor := filepath.Join(root, "service", "descriptor.json")
+	dir := filepath.Join(root, "service")
+	descriptor := filepath.Join(dir, "descriptor.json")
 	raw, err := os.ReadFile(descriptor)
 	if err != nil || !bytes.Contains(raw, []byte(`"args": []`)) {
 		t.Fatal("stored payload arguments are not an empty array")
 	}
+	secret := filepath.Join(dir, "control.secret")
+	info, err := os.Lstat(secret)
+	if err != nil || info.Mode() != 0600 {
+		t.Fatal("prepared control secret is absent or has the wrong mode")
+	}
+	encoded, err := os.ReadFile(secret)
+	if err != nil || len(encoded) != 43 {
+		t.Fatal("prepared control secret must contain 43 encoded bytes")
+	}
+	if decoded, err := base64.RawURLEncoding.DecodeString(string(encoded)); err != nil || len(decoded) != 32 {
+		t.Fatal("prepared control secret must decode to 32 bytes")
+	}
+	if got := bindingAt(t, dir); got != binding {
+		t.Fatal("preparation did not preserve or replace the binding at the expected revision")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "transition.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("preparation left a pending transition")
+	}
+}
+
+func TestPrepareHost(t *testing.T) {
+	root, want := startFixture(t)
+	writeStartManifest(t, root, want.InstallationID)
+	publishStartEntry(t, root, want.Host)
+	initial := startTree(t, root)
+	pair := preparationPair(t, root, want.Generation)
+	if Prepare(t.Context(), root, want.InstallationID) != nil {
+		t.Fatal("initial preparation failed")
+	}
+	requireStoppedPreparation(t, root, want.InstallationID, 1, pair)
+	cell, err := localcell.New(localcell.Config{Root: root})
+	requireFixtureOK(t, err)
+	binding := filepath.Join(root, "service", servicebinding.FileName)
+	wantBytes, ok := servicebinding.Encode(pair)
+	gotBytes, err := os.ReadFile(binding)
+	if err != nil || !ok || !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatal("first preparation did not publish the observed pair")
+	}
 	before := startTree(t, root)
-	if Prepare(t.Context(), root, want.InstallationID) != nil || !maps.Equal(before, startTree(t, root)) {
+	delta := maps.Clone(before)
+	for name, old := range initial {
+		if before[name] != old {
+			t.Fatal("first preparation changed a preexisting name")
+		}
+		delete(delta, name)
+	}
+	for name, mode := range map[string]fs.FileMode{
+		".owner.lock": 0600, "run": os.ModeDir | 0700, "run/operation.lock": 0600,
+		"service": os.ModeDir | 0700, "service/binding.json": 0600, "service/control.secret": 0600, "service/descriptor.json": 0600,
+	} {
+		path := filepath.Join(root, name)
+		if entry, ok := delta[path]; !ok || entry.mode != mode {
+			t.Fatalf("first preparation did not create %s with its expected mode", name)
+		}
+		delete(delta, path)
+	}
+	if len(delta) != 0 {
+		t.Fatal("first preparation created unexpected names")
+	}
+	inode, err := os.Stat(binding)
+	if err != nil || Prepare(t.Context(), root, want.InstallationID) != nil || !maps.Equal(before, startTree(t, root)) {
 		t.Fatal("repeated preparation changed the installation")
+	}
+	again, err := os.Stat(binding)
+	if err != nil || statInode(inode) != statInode(again) {
+		t.Fatal("repeated preparation replaced the binding")
 	}
 	if cell.SetServiceDesiredState(t.Context(), "running") != nil || Prepare(t.Context(), root, want.InstallationID) != nil {
 		t.Fatal("could not prepare a running descriptor")
@@ -196,6 +330,7 @@ func TestPrepareHost(t *testing.T) {
 	for _, state := range []string{"stopped", "running", "maintenance"} {
 		t.Run(state, func(t *testing.T) {
 			root, want, cell := preparedHost(t)
+			pair := preparationPair(t, root, want.Generation)
 			if cell.SetServiceDesiredState(t.Context(), state) != nil {
 				t.Fatal("could not set desired state")
 			}
@@ -221,6 +356,7 @@ func TestPrepareHost(t *testing.T) {
 			if d, err := cell.ServiceDescriptor(); err != nil || d.DesiredState != "stopped" {
 				t.Fatal("unconfirmed transition did not settle as stopped")
 			}
+			requireStoppedPreparation(t, root, want.InstallationID, 3, pair)
 			if cell.SetServiceDesiredState(t.Context(), "running") != nil {
 				t.Fatal("settled descriptor still refused running")
 			}

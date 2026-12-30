@@ -291,7 +291,10 @@ func runServiceFaultGuardPaths(t *testing.T) {
 					// evidence field in these synthetic objects below the fixture root.
 					switch row {
 					case "generation_changed":
-						d.Payload.Generation += "-next"
+						if d.Payload.Generation != d.InstallationID+"-1" {
+							t.Fatal("initial fault did not use the descriptor placeholder")
+						}
+						d.Payload.Generation = admittedFixtureGeneration
 					case "installation_changed":
 						m, err := readManifest(t.Context(), writer.cfg.Root)
 						if err != nil {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 )
 
 const (
@@ -258,6 +260,7 @@ func testDrillStartupSources(t *testing.T) {
 		{"source_pid", "source_not_cold", "startup accepted a dead source PID file"},
 		{"service_wants_run", "source_intent", "startup admitted running service intent"},
 		{"service_transition", "source_intent", "startup admitted a pending service transition"},
+		{"service_binding_alone", "source_intent", "startup admitted a binding without a descriptor"},
 		{"maintenance_active", "source_intent", "startup admitted an active maintenance fence"},
 		{"source_control", "source_not_cold", "startup admitted a witness without shutdown state"},
 		{"source_ports_invalid", "source_ports", "startup admitted an invalid recorded kept port"},
@@ -290,6 +293,10 @@ func testDrillStartupSources(t *testing.T) {
 				checkpointWrite(t, r.c, "pg/postmaster.pid", fmt.Sprintf("%d\n%s\n1\n", pid, r.c.path("pg")))
 			case "service_wants_run", "service_transition":
 				drillStartupService(t, r, row.name == "service_transition")
+			case "service_binding_alone":
+				drillAssert(t, privateDir(r.c.path("service"), true) == nil, "could not make the binding fixture directory")
+				raw, ok := servicebinding.Encode(servicebinding.Record{Generation: admittedFixtureGeneration, ActivationRevision: 1, Revision: 1})
+				drillAssert(t, ok && writeAtomicBytes(r.c.path("service", servicebinding.FileName), raw, nil) == nil, "could not write the binding fixture")
 			case "maintenance_active":
 				fence := maintenanceFence{Generation: 1, OperationID: r.operation, Since: time.Now()}
 				drillAssert(t, writeAtomic(r.c.path("journal", "maintenance.json"), fence, nil) == nil, "startup fixture could not publish a maintenance fence")

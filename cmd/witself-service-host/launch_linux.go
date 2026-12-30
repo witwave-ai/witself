@@ -52,7 +52,7 @@ func launch(stderr io.Writer) int {
 	if err != nil {
 		return finish(ctx, stderr, false, err)
 	}
-	admitted, err := cell.RunAdmitted(ctx, start.Guard, start.Admission)
+	admitted, err := cell.RunAdmitted(ctx, start.Guard, start.Admission, start.Entry, start.Pair)
 	return finish(ctx, stderr, admitted, err)
 }
 

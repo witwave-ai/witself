@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -84,6 +86,7 @@ type unitPather interface {
 // now holds another, must fail under the real user manager and leave the root
 // as it was. The row writes one unit file of the current login and removes it.
 func TestHostUnitOtherInstallation(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
 	adapter, ok := localcell.NewServiceAdapter().(unitPather)
 	if !ok {
 		t.Fatal("native adapter does not name systemd unit paths")
@@ -96,7 +99,7 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	}
 	d := localcell.ServiceDescriptor{Version: 1, InstallationID: other, UID: strconv.Itoa(os.Getuid()), Root: fixture.root,
 		Scope: "user", Adapter: "systemd-user", Runtime: "local", DesiredState: "running", ResourceProfile: "unconfigured", Revision: 1,
-		Payload: localcell.ServicePayload{Generation: fixture.generation, Host: fixture.host, Args: []string{}}}
+		Payload: localcell.ServicePayload{Generation: other + "-1", Host: filepath.Join(fixture.root, "witself-service-host"), Args: []string{}}}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*hostProcessLimit)
 	defer cancel()
 	plan, err := localcell.NewServiceAdapter().Plan(ctx, d)
@@ -116,38 +119,94 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	if err != nil {
 		t.Fatal("could not render the unit")
 	}
-	created := missingDirectories(filepath.Dir(unit))
-	systemctl := func(args ...string) error {
-		command := exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...)
-		var output bytes.Buffer
-		command.Stdout, command.Stderr = &output, &output
-		return command.Run()
+	var unitInfo os.FileInfo
+	var ownershipFailed bool
+	systemctl := func(ctx context.Context, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
 	}
+	managerStep := func(args ...string) ([]byte, error) {
+		limit := hostProcessLimit
+		if args[0] == "stop" {
+			limit = 2 * time.Minute
+		}
+		step, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), limit)
+		defer cancel()
+		raw, err := systemctl(step, args...)
+		if step.Err() != nil {
+			return nil, step.Err()
+		}
+		return raw, err
+	}
+	proveUnit := func() (loaded, owned bool) {
+		raw, err := managerStep("show", label, "--property=LoadState,FragmentPath,DropInPaths", "--no-pager")
+		loaded, owned = hostUnitOwned(unit, unitInfo, rendered, raw)
+		if err != nil || !owned {
+			ownershipFailed = true
+			t.Error("could not prove ownership of the test unit; leaving its manager state and unit file")
+			return false, false
+		}
+		return loaded, true
+	}
+	directories, mkdirErr := createUnitDirectories(filepath.Dir(unit), os.Mkdir)
+	t.Cleanup(func() { removeUnitDirectories(t, directories) })
 	t.Cleanup(func() {
-		_ = systemctl("stop", label)
-		_ = systemctl("disable", label)
-		_ = systemctl("reset-failed", label)
-		_ = os.Remove(unit)
-		_ = systemctl("daemon-reload")
-		for i := len(created) - 1; i >= 0; i-- {
-			_ = os.Remove(created[i])
+		if unitInfo == nil || ownershipFailed {
+			return
+		}
+		if loaded, owned := proveUnit(); !owned {
+			return
+		} else if loaded {
+			if _, err := managerStep("stop", label); err != nil {
+				t.Error("could not stop the test unit")
+				return
+			}
+		}
+		if loaded, owned := proveUnit(); !owned {
+			return
+		} else if loaded {
+			if raw, err := managerStep("reset-failed", label); err != nil && !hostUnitNotLoaded(label, raw, err) {
+				t.Error("could not reset the test unit's failed state")
+				return
+			}
+		}
+		if _, owned := proveUnit(); !owned {
+			return
+		}
+		if err := os.Remove(unit); err != nil {
+			t.Error("could not remove the test unit file")
+			return
+		}
+		if _, err := managerStep("daemon-reload"); err != nil {
+			t.Error("could not reload the manager after removing the test unit")
+		}
+		raw, err := managerStep("show", label, "--property=ActiveState", "--no-pager")
+		if err != nil || string(raw) != "ActiveState=inactive\n" {
+			t.Error("could not confirm the test unit left the failed state")
 		}
 	})
-	if os.MkdirAll(filepath.Dir(unit), 0700) != nil {
+	if mkdirErr != nil {
 		t.Fatal("could not create the unit folder")
 	}
 	file, err := os.OpenFile(unit, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		t.Fatal("unit file already exists")
 	}
-	if _, err := file.Write(rendered); err != nil || file.Close() != nil {
+	unitInfo, err = file.Stat()
+	_, writeErr := file.Write(rendered)
+	if closeErr := file.Close(); err != nil || writeErr != nil || closeErr != nil {
 		t.Fatal("could not write the unit file")
 	}
-	if systemctl("daemon-reload") != nil {
+	if _, owned := proveUnit(); !owned {
+		return
+	}
+	if _, err := systemctl(ctx, "daemon-reload"); err != nil {
 		t.Fatal("manager did not reload")
 	}
 	before := fixtureTree(t, fixture.root)
-	_ = systemctl("start", label) // A simple unit can report its start before the program refuses.
+	if _, owned := proveUnit(); !owned {
+		return
+	}
+	_, _ = systemctl(ctx, "start", label) // A simple unit can report its start before the program refuses.
 	var state string
 	for {
 		out, err := exec.CommandContext(ctx, "systemctl", "--user", "show", label, "--property=ActiveState,Result,ExecMainStatus", "--no-pager").Output()
@@ -164,31 +223,183 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	if !bytes.Contains([]byte(state), []byte("ExecMainStatus=6\n")) || !bytes.Contains([]byte(state), []byte("Result=exit-code\n")) {
 		t.Fatal("unit for another installation did not end with the start refusal")
 	}
-	assertFixtureTree(t, fixture.root, before)
-	requireHostLockFree(t, fixture.root)
-	for _, step := range [][]string{{"disable", label}, {"reset-failed", label}} {
-		if systemctl(step...) != nil {
-			t.Fatal("could not clean the unit up")
+	out, err := systemctl(ctx, "show", label, "--property=InvocationID", "--value")
+	invocation := strings.TrimSpace(string(out))
+	if err != nil || len(invocation) != 32 || strings.Trim(invocation, "0") == "" {
+		t.Fatal("could not identify this start of the test unit")
+	}
+	for {
+		log, err := exec.CommandContext(ctx, "journalctl", "--user-unit", label, "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID="+invocation).Output()
+		if err == nil && strings.Contains("\n"+string(log), "\n"+identityDiffers) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("this unit start did not print the installation identity diagnostic")
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	if os.Remove(unit) != nil || systemctl("daemon-reload") != nil {
-		t.Fatal("could not remove the unit file")
-	}
+	assertFixtureTree(t, fixture.root, before)
+	requireHostLockFree(t, fixture.root)
 }
 
-// missingDirectories lists the folders MkdirAll would create, outermost first.
+func hostUnitOwned(unit string, created os.FileInfo, rendered, shown []byte) (loaded, owned bool) {
+	state := strings.Split(strings.TrimSuffix(string(shown), "\n"), "\n")
+	if len(state) != 3 || !slices.Contains(state, "DropInPaths=") {
+		return false, false
+	}
+	loaded = slices.Contains(state, "LoadState=loaded")
+	if loaded {
+		if !slices.Contains(state, "FragmentPath="+unit) {
+			return false, false
+		}
+	} else if !slices.Contains(state, "LoadState=not-found") || !slices.Contains(state, "FragmentPath=") {
+		return false, false
+	}
+	info, err := os.Lstat(unit)
+	if err != nil || created == nil || !info.Mode().IsRegular() || !os.SameFile(created, info) {
+		return false, false
+	}
+	raw, err := os.ReadFile(unit)
+	current, statErr := os.Lstat(unit)
+	return loaded, err == nil && statErr == nil && os.SameFile(info, current) && bytes.Equal(raw, rendered)
+}
+
+func hostUnitNotLoaded(label string, raw []byte, err error) bool {
+	var failure *exec.ExitError
+	return errors.As(err, &failure) && strings.TrimSpace(string(raw)) ==
+		"Failed to reset failed state of unit "+label+": Unit "+label+" not loaded."
+}
+
+type createdUnitDirectory struct {
+	path string
+	info os.FileInfo
+}
+
+// missingDirectories lists missing directory paths, outermost first.
 func missingDirectories(dir string) []string {
 	var missing []string
 	for {
 		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 			break
 		}
-		missing = append([]string{dir}, missing...)
+		missing = append(missing, dir)
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
 		dir = parent
 	}
+	slices.Reverse(missing)
 	return missing
+}
+
+// createUnitDirectories records only directories this call created.
+func createUnitDirectories(dir string, mkdir func(string, os.FileMode) error) ([]createdUnitDirectory, error) {
+	var created []createdUnitDirectory
+	for _, path := range missingDirectories(dir) {
+		err := mkdir(path, 0700)
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return created, err
+		}
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			return created, statErr
+		}
+		if !info.IsDir() {
+			return created, errors.New("unit directory path is not a directory")
+		}
+		if err == nil {
+			created = append(created, createdUnitDirectory{path, info})
+		}
+	}
+	return created, nil
+}
+
+// removeUnitDirectories removes the recorded directories from the inside out.
+func removeUnitDirectories(t *testing.T, created []createdUnitDirectory) {
+	t.Helper()
+	for i := len(created) - 1; i >= 0; i-- {
+		dir := created[i]
+		info, err := os.Lstat(dir.path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.IsDir() || !os.SameFile(dir.info, info) {
+			t.Error("could not prove ownership of a remaining test unit directory")
+			continue
+		}
+		if err := syscall.Rmdir(dir.path); err != nil {
+			t.Error("could not remove a test-created unit directory")
+		}
+	}
+}
+
+func TestHostUnitCleanupOwnership(t *testing.T) {
+	for _, row := range []string{"loaded", "unloaded", "other_fragment", "drop_in", "replacement", "edited"} {
+		t.Run(row, func(t *testing.T) {
+			unit := filepath.Join(t.TempDir(), "test.service")
+			rendered := []byte("[Service]\n")
+			if err := os.WriteFile(unit, rendered, 0600); err != nil {
+				t.Fatal(err)
+			}
+			original, err := os.Lstat(unit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			load, fragment, dropIn := "loaded", unit, ""
+			switch row {
+			case "unloaded":
+				load, fragment = "not-found", ""
+			case "other_fragment":
+				fragment += ".other"
+			case "drop_in":
+				dropIn = unit + ".d/other.conf"
+			case "replacement":
+				if err := os.Rename(unit, unit+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(unit, rendered, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "edited":
+				if err := os.WriteFile(unit, []byte("[Unit]\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			properties := fmt.Appendf(nil, "LoadState=%s\nFragmentPath=%s\nDropInPaths=%s\n", load, fragment, dropIn)
+			wantOwned := row == "loaded" || row == "unloaded"
+			loaded, owned := hostUnitOwned(unit, original, rendered, properties)
+			if owned != wantOwned || owned && loaded != (row == "loaded") {
+				t.Fatal("fixture ownership proof accepted the wrong unit")
+			}
+		})
+	}
+}
+
+func TestHostUnitCleanupDirectories(t *testing.T) {
+	parent := t.TempDir()
+	raced := filepath.Join(parent, "already-created")
+	dir := filepath.Join(raced, "systemd", "user")
+	created, err := createUnitDirectories(dir, func(path string, mode os.FileMode) error {
+		if path == raced {
+			if err := os.Mkdir(path, mode); err != nil {
+				return err
+			}
+		}
+		return os.Mkdir(path, mode)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(created) != 2 || created[0].path != filepath.Dir(dir) || created[1].path != dir {
+		t.Fatal("directory creation recorded a directory it did not make or recorded the wrong order")
+	}
+	removeUnitDirectories(t, created)
+	if _, err := os.Stat(filepath.Dir(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("directory cleanup retained a parent it created")
+	}
+	if info, err := os.Stat(raced); err != nil || !info.IsDir() {
+		t.Fatal("directory cleanup removed a directory it did not create")
+	}
 }

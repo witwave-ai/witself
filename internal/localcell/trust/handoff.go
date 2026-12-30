@@ -631,6 +631,12 @@ func retireGeneration(ctx context.Context, s *writerSession, generation string, 
 	if err = descriptorReferences(root, generation); err != nil {
 		return err
 	}
+	if err = serviceBindingReferences(root, generation); err != nil {
+		return err
+	}
+	if err = installationEntryReferences(s, generation); err != nil {
+		return err
+	}
 	if r.Receipt == nil {
 		return ReasonStateInvalid
 	}

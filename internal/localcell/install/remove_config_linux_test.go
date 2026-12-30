@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,6 +31,14 @@ func removeStageHost(t *testing.T, root string, image []byte) localcell.ServiceP
 // removeStageImages stages and activates one generation. A member without an
 // image of its own holds the fixture's bytes.
 func removeStageImages(t *testing.T, root string, images map[string][]byte) localcell.ServicePayload {
+	t.Helper()
+	payload, _ := removeStageWithSuccessor(t, root, images)
+	return payload
+}
+
+// removeStageWithSuccessor publishes the first entry and lets a test activate
+// another signed generation without moving either projection.
+func removeStageWithSuccessor(t *testing.T, root string, images map[string][]byte) (localcell.ServicePayload, func() localcell.ServicePayload) {
 	t.Helper()
 	raw, err := os.ReadFile("../trust/testdata/vectors/positive-built-dist.json")
 	removeMust(t, err)
@@ -97,22 +106,42 @@ func removeStageImages(t *testing.T, root string, images map[string][]byte) loca
 	if out := verifier.VerifyDelegation(doc, envelope); !out.Accepted {
 		t.Fatal(out.Reason)
 	}
-	doc, err = json.Marshal(set)
-	removeMust(t, err)
-	parsed, err := trust.ParseComponentSet(doc)
-	removeMust(t, err)
-	envelope, err = trust.SignDocument(doc, parsed.Kind, release)
-	removeMust(t, err)
-	components := parsed.Platforms[0].Components
-	if out := verifier.AcceptSet(doc, envelope, components); !out.Accepted {
-		t.Fatal(out.Reason)
+	activate := func() localcell.ServicePayload {
+		t.Helper()
+		doc, err := json.Marshal(set)
+		removeMust(t, err)
+		parsed, err := trust.ParseComponentSet(doc)
+		removeMust(t, err)
+		envelope, err := trust.SignDocument(doc, parsed.Kind, release)
+		removeMust(t, err)
+		components := parsed.Platforms[0].Components
+		if out := verifier.AcceptSet(doc, envelope, components); !out.Accepted {
+			t.Fatal(out.Reason)
+		}
+		generation, err := trust.StageGeneration(t.Context(), verifier, state, trust.VerifiedSet{Document: doc, Envelope: envelope}, components, archives, root)
+		removeMust(t, err)
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "payload", generation.Name), 0700) })
+		payload, _, err := trust.Activate(t.Context(), root, generation.Name, clock)
+		removeMust(t, err)
+		return payload
 	}
-	generation, err := trust.StageGeneration(t.Context(), verifier, state, trust.VerifiedSet{Document: doc, Envelope: envelope}, components, archives, root)
+	payload := activate()
+	removal, err := trust.OpenRemoval(root)
 	removeMust(t, err)
-	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "payload", generation.Name), 0700) })
-	payload, _, err := trust.Activate(t.Context(), root, generation.Name, clock)
+	id := removal.ID()
+	removeMust(t, removal.Close())
+	_, err = trust.Republish(t.Context(), root, id)
 	removeMust(t, err)
-	return payload
+	want, err := filepath.Rel(root, payload.Host)
+	removeMust(t, err)
+	if text, err := os.Readlink(filepath.Join(root, "witself-service-host")); err != nil || text != want {
+		t.Fatal("staged entry does not name the staged host member")
+	}
+	return payload, func() localcell.ServicePayload {
+		set.ReleaseSequence++
+		set.ReleaseTag = fmt.Sprintf("v1.3.%d", set.ReleaseSequence)
+		return activate()
+	}
 }
 
 func TestRemoveConfig(t *testing.T) {

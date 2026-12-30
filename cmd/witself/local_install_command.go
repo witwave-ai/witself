@@ -601,6 +601,37 @@ var localServiceMessages = map[install.ServiceReason]string{
 const localLaunchFaultAdvice = " The service has a fault. When no service host is running, clear it with witself local repair and the same --root. " +
 	"If a host is still running, that command explains how to end it. Then run this command again."
 
+const (
+	localLaunchRepairAdvice         = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
+	localLaunchEarlierInstallAdvice = " If this cell was installed by an earlier build and has never been started, and the same refusal comes again after the repair, remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+	localLaunchPreCutMessage        = "An earlier build prepared the service of this installation, and this build cannot start it. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+)
+
+func localServiceMessage(verb string, reason install.ServiceReason, got install.ServiceResult, message string) string {
+	if verb == "register" && reason == install.ServiceConflict {
+		if advice := got.DirectoryAdvice.Message(); advice != "" {
+			return advice
+		}
+	}
+	if got.Faulted {
+		if reason == install.ServiceStateRefused || reason == install.ServiceRegisteredUnhealthy {
+			return message + localLaunchFaultAdvice
+		}
+		return message
+	}
+	if reason == install.ServiceConflict && got.DescriptorKind == install.ServiceDescriptorPreCut {
+		return localLaunchPreCutMessage
+	}
+	if reason == install.ServiceExecFailed || reason == install.ServiceRegisteredUnhealthy ||
+		reason == install.ServiceConflict && (got.DescriptorKind == install.ServiceDescriptorCut || got.DescriptorKind == install.ServiceDescriptorNone) {
+		message += localLaunchRepairAdvice
+		if got.DescriptorKind == install.ServiceDescriptorNone {
+			message += localLaunchEarlierInstallAdvice
+		}
+	}
+	return message
+}
+
 func localServiceCommand(verb string, args []string, a localCellActions, out io.Writer) int {
 	fs := flag.NewFlagSet("local "+verb, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -646,15 +677,7 @@ func localServiceCommand(verb string, args []string, a localCellActions, out io.
 		if reason != install.ServiceFailed && !got.MayHaveChanged {
 			r.Outcome = "refused"
 		}
-		if verb == "register" && reason == install.ServiceConflict {
-			if advice := got.DirectoryAdvice.Message(); advice != "" {
-				message = advice
-			}
-		}
-		if got.Faulted && (reason == install.ServiceStateRefused || reason == install.ServiceRegisteredUnhealthy) {
-			message += localLaunchFaultAdvice
-		}
-		r.Reason, r.Message = string(reason), message
+		r.Reason, r.Message = string(reason), localServiceMessage(verb, reason, got, message)
 		return r.write(out)
 	}
 	ready := true

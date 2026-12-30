@@ -9,9 +9,21 @@ import "github.com/witwave-ai/witself/internal/localcell"
 type ServiceResult struct {
 	DirectoryAdvice                localcell.ServiceDirectoryAdvice `json:"-"`
 	Faulted                        bool                             `json:"-"`
+	DescriptorKind                 ServiceDescriptorKind            `json:"-"`
 	InstallationID, Endpoint       string
 	AlreadyHealthy, MayHaveChanged bool
 }
+
+// ServiceDescriptorKind describes the descriptor found before preparation.
+type ServiceDescriptorKind uint8
+
+// Descriptor kinds recorded by the initial launch inspection.
+const (
+	ServiceDescriptorUnknown ServiceDescriptorKind = iota
+	ServiceDescriptorNone
+	ServiceDescriptorPreCut
+	ServiceDescriptorCut
+)
 
 // ServiceReason never includes host, filesystem or manager diagnostics.
 type ServiceReason string

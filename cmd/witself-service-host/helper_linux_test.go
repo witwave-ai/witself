@@ -24,8 +24,8 @@ func TestHostEntryClosed(t *testing.T) {
 		t.Fatal("could not construct the stopped cell fixture")
 	}
 	descriptor, err := cell.ServiceDescriptor()
-	if err != nil || descriptor.Root != fixture.root || descriptor.Payload.Host != fixture.host ||
-		descriptor.Payload.Generation != fixture.generation || descriptor.DesiredState != "stopped" ||
+	if err != nil || descriptor.Root != fixture.root || descriptor.Payload.Host != filepath.Join(fixture.root, "witself-service-host") ||
+		descriptor.Payload.Generation != descriptor.InstallationID+"-1" || descriptor.DesiredState != "stopped" ||
 		descriptor.UID != strconv.Itoa(os.Geteuid()) || len(descriptor.Payload.Args) != 0 {
 		t.Fatal("stopped fixture lacks a valid installation-bound descriptor")
 	}

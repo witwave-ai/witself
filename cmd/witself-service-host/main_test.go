@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/version"
 )
@@ -403,7 +404,24 @@ func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string)
 		receipt.Generation != generation.Name || len(payload.Args) != 0 {
 		t.Fatal("host fixture did not activate the staged executable")
 	}
-	writeStoppedDescriptor(t, fixture, payload)
+	writeStoppedDescriptor(t, fixture, localcell.ServicePayload{
+		Host: filepath.Join(root, "witself-service-host"), Generation: "lc_abcdefghijklmnop-1", Args: []string{},
+	})
+	result, err := trust.Republish(t.Context(), root, "lc_abcdefghijklmnop")
+	if err != nil || !result.Written || !result.BindingWritten {
+		t.Fatal("republication did not enroll the fixture entry and binding")
+	}
+	entry, err := os.Readlink(filepath.Join(root, "witself-service-host"))
+	member, relErr := filepath.Rel(root, fixture.host)
+	journal, journalErr := trust.InspectHandoff(t.Context(), root)
+	if err != nil || relErr != nil || entry != member || journalErr != nil {
+		t.Fatal("fixture entry does not name the activated member")
+	}
+	if record := hostBinding(t, root); record != (servicebinding.Record{
+		Generation: generation.Name, ActivationRevision: journal.Generations[generation.Name].Revision, Revision: 1,
+	}) {
+		t.Fatal("fixture binding does not name the activated row")
+	}
 	if alternate {
 		set.ReleaseSequence++
 		set.ReleaseTag = "v1.2.4"
@@ -428,7 +446,7 @@ func writeStoppedDescriptor(t *testing.T, fixture stagedHost, payload localcell.
 	}
 	descriptor := localcell.ServiceDescriptor{
 		Version: 1, InstallationID: installation, UID: strconv.Itoa(os.Geteuid()),
-		Root: fixture.root, Scope: "user", Runtime: "local", Adapter: "foreground",
+		Root: fixture.root, Scope: "user", Runtime: "local", Adapter: "systemd-user",
 		DesiredState: "stopped", ResourceProfile: "unconfigured", Revision: 1, Payload: payload,
 	}
 	for name, value := range map[string]any{
@@ -439,6 +457,17 @@ func writeStoppedDescriptor(t *testing.T, fixture stagedHost, payload localcell.
 			t.Fatal("could not write the stopped cell fixture")
 		}
 	}
+}
+
+func hostBinding(t *testing.T, root string) servicebinding.Record {
+	t.Helper()
+	path := filepath.Join(root, "service", servicebinding.FileName)
+	raw, err := os.ReadFile(path)
+	record, ok := servicebinding.Decode(raw)
+	if err != nil || !ok {
+		t.Fatal("could not read fixture binding")
+	}
+	return record
 }
 
 func hostArchives(t *testing.T, set *trust.ComponentSet, image []byte) map[string]string {
@@ -528,6 +557,7 @@ func hostFixtureKey(t *testing.T, label string) *rsa.PrivateKey {
 type fixtureEntry struct {
 	mode fs.FileMode
 	sum  [sha256.Size]byte
+	link string
 }
 
 func fixtureTree(t *testing.T, root string) map[string]fixtureEntry {
@@ -558,6 +588,11 @@ func fixtureTree(t *testing.T, root string) map[string]fixtureEntry {
 				return err
 			}
 			copy(value.sum[:], hash.Sum(nil))
+		case info.Mode()&os.ModeSymlink != 0:
+			value.link, err = os.Readlink(name)
+			if err != nil {
+				return err
+			}
 		case !info.IsDir():
 			return errors.New("unexpected fixture entry type")
 		}

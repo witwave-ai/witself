@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,8 +24,8 @@ import (
 )
 
 // repairFixture is a stopped cell with a verified, activated generation, the
-// entry that names its host and the service record that the released preparation
-// writes. Its path is short, because the control socket below it is limited to
+// entry that names its host, the binding and a cut descriptor. Its path is
+// short, because the control socket below it is limited to
 // 107 bytes.
 func repairFixture(t *testing.T) string {
 	t.Helper()
@@ -113,9 +115,210 @@ func repairStart(t *testing.T, root string) (reached bool, err error) {
 	t.Helper()
 	calls := serviceDefaults()
 	calls.closeRange = func(uint, uint, uint) error { return nil }
-	calls.exec = func(string, []string, []string) error { reached = true; return errors.New("synthetic handoff") }
+	execs := 0
+	calls.exec = func(path string, args, _ []string) error {
+		execs++
+		entry := filepath.Join(root, repairEntryName)
+		if path != entry || !slices.Equal(args, []string{entry}) {
+			t.Fatal("start after repairing the binding must exec the entry with the entry as its only argument")
+		}
+		return errors.New("synthetic handoff")
+	}
 	_, err = calls.run(t.Context(), root, false)
-	return reached, err
+	if err == ServiceExecFailed && execs != 1 || execs > 1 {
+		t.Fatalf("start after repairing the binding executed %d times for %v", execs, err)
+	}
+	return execs == 1, err
+}
+
+func TestRepairStopProgramsFromBinding(t *testing.T) {
+	for _, row := range []struct {
+		name, binding string
+		preCut, live  bool
+		want          RepairReason
+		revision      uint64
+	}{
+		{"lost", "absent", false, true, RepairRepaired, 1},
+		{"damaged", "damaged", false, true, RepairRepaired, 1},
+		{"stale", "generation", false, true, RepairRepaired, 8},
+		{"foreign_link_live", "link", false, true, RepairBinariesUnavailable, 0},
+		{"foreign_dir_live", "dir", false, true, RepairBinariesUnavailable, 0},
+		{"foreign_mode_live", "mode", false, true, RepairBinariesUnavailable, 0},
+		{"foreign_link_dead", "link", false, false, RepairRepaired, 0},
+		{"foreign_dir_dead", "dir", false, false, RepairRepaired, 0},
+		{"foreign_mode_dead", "mode", false, false, RepairRepaired, 0},
+		{"old_absent_live", "absent", true, true, RepairBinariesUnavailable, 0},
+		{"old_damaged_live", "damaged", true, true, RepairBinariesUnavailable, 0},
+		{"old_foreign_live", "link", true, true, RepairBinariesUnavailable, 0},
+		{"old_absent_dead", "absent", true, false, RepairRepaired, 0},
+		{"old_damaged_dead", "damaged", true, false, RepairRepaired, 0},
+		{"old_right", "right", true, true, RepairRepaired, 1},
+		{"old_stale", "generation", true, true, RepairRepaired, 8},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := repairFixture(t)
+			if row.preCut {
+				servicePreCut(t, root)
+			}
+			before := repairFault(t, root, "running", true)
+			if row.binding == "generation" {
+				record := serviceActiveRecord(t, root)
+				record.Generation, record.Revision = removeOtherGeneration, 7
+				serviceWriteBinding(t, root, record)
+			} else {
+				changeServiceBinding(t, root, row.binding)
+			}
+			var alive func() bool
+			if row.live {
+				alive = repairEntryLive(t, root)
+			} else if row.name == "old_absent_dead" || row.name == "old_damaged_dead" {
+				pid := removeChild(t)
+				identity, running := removeChildIdentity(t, pid)
+				if !running {
+					t.Fatal("earlier installation's process fixture did not start")
+				}
+				removeProcess(t, root, "server", pid, identity)
+				removeMust(t, unix.Kill(pid, unix.SIGKILL))
+				// Leave reaping to removeChild's cleanup so the PID cannot be reused during repair.
+				removeMust(t, unix.Waitid(unix.P_PID, pid, nil, unix.WEXITED|unix.WNOWAIT, nil))
+				if after, running := removeChildIdentity(t, pid); running || after != identity {
+					t.Fatal("earlier installation's process fixture did not exit with its recorded identity")
+				}
+			}
+			tree := removeSnapshot(t, root)
+			got := Repair(t.Context(), root)
+			if got.Reason != row.want {
+				t.Fatalf("repair got %s, want %s", got.Reason, row.want)
+			}
+			switch row.binding {
+			case "link", "dir", "mode":
+				if got.Entry.Cause != RepairCauseBlocked || got.Entry.Leaf != "binding.json" {
+					t.Fatal("repair did not identify the foreign binding")
+				}
+			}
+			if row.want == RepairBinariesUnavailable {
+				if !alive() || !maps.Equal(tree, removeSnapshot(t, root)) {
+					t.Fatal("refused repair stopped a program or changed the cell")
+				}
+				return
+			}
+			if alive != nil && alive() {
+				t.Fatal("verified program survived the repair")
+			}
+			repairCleared(t, root, before)
+			if row.revision != 0 {
+				want := serviceActiveRecord(t, root)
+				want.Revision = row.revision
+				record, kind, err := readServiceBinding(root)
+				if err != nil || kind != bindingRecord || record != want {
+					t.Fatal("repair left the wrong binding")
+				}
+				if !row.preCut {
+					if reached, err := repairStart(t, root); !reached || err != ServiceExecFailed {
+						t.Fatal("start did not accept the repaired binding")
+					}
+				}
+			}
+		})
+	}
+}
+
+// repairPostmasterOnly stamps the synthetic child with its observed Linux start
+// epoch. The PID file alone gives no authority to signal it.
+func repairPostmasterOnly(t *testing.T, root string, pid int) {
+	t.Helper()
+	identity, alive := removeChildIdentity(t, pid)
+	if !alive {
+		t.Fatal("postmaster-only child did not start")
+	}
+	start, err := strconv.ParseUint(identity[strings.LastIndexByte(identity, ':')+1:], 10, 64)
+	removeMust(t, err)
+	var boot, frequency uint64
+	for line := range strings.SplitSeq(string(fixtureBytes(t, "/proc/stat")), "\n") {
+		if value, ok := strings.CutPrefix(line, "btime "); ok {
+			boot, err = strconv.ParseUint(value, 10, 64)
+			removeMust(t, err)
+			break
+		}
+	}
+	auxv := fixtureBytes(t, "/proc/self/auxv")
+	for offset := 0; offset+16 <= len(auxv); offset += 16 {
+		if binary.NativeEndian.Uint64(auxv[offset:]) == 17 { // AT_CLKTCK
+			frequency = binary.NativeEndian.Uint64(auxv[offset+8:])
+			break
+		}
+	}
+	if boot == 0 || frequency == 0 {
+		t.Fatal("could not observe the postmaster-only child's start epoch")
+	}
+	removeWrite(t, root, "pg/postmaster.pid", fmt.Appendf(nil, "%d\n%s\n%d\n", pid, filepath.Join(root, "pg"), boot+start/frequency))
+}
+
+func TestRepairAsksForStopProgramsOnlyOnEvidence(t *testing.T) {
+	for _, name := range []string{"dead", "foreign_pid", "postmaster_only", "postmaster_real"} {
+		t.Run(name, func(t *testing.T) {
+			root := repairFixture(t)
+			repairFault(t, root, "running", true)
+			pid := 2147483647
+			if name != "dead" {
+				pid = removeChild(t)
+			}
+			if name == "postmaster_only" || name == "postmaster_real" {
+				repairPostmasterOnly(t, root, pid)
+			} else {
+				removeProcess(t, root, "server", pid, "mismatched-start")
+			}
+			cell, err := localcell.New(localcell.Config{Root: root})
+			removeMust(t, err)
+			calls := 0
+			var binaries localcell.Binaries
+			var lookupErr error
+			result := cell.RepairFault(t.Context(), localcell.FaultRepairOptions{
+				InstallationID: removeID,
+				Binaries: func(ctx context.Context, d localcell.ServiceDescriptor) (localcell.Binaries, error) {
+					calls++
+					if name == "postmaster_real" {
+						binaries, lookupErr = repairBinaries(ctx, root, removeID, d)
+						return binaries, lookupErr
+					}
+					return localcell.Binaries{}, errors.New("fixture cannot supply stop programs")
+				},
+			})
+			expected := localcell.FaultRepaired
+			wantCalls := 0
+			switch name {
+			case "foreign_pid":
+				// Program selection ignores an unrelated PID. The later stop
+				// proof still refuses a live process that fails identification.
+				expected = localcell.FaultNotStopped
+			case "postmaster_only":
+				expected, wantCalls = localcell.FaultBinariesUnavailable, 1
+			case "postmaster_real":
+				expected, wantCalls = localcell.FaultNotStopped, 1
+				base := filepath.Join(root, "payload", serviceActiveRecord(t, root).Generation)
+				want := localcell.Binaries{
+					PostgresDir: filepath.Join(base, "postgresql", "postgresql", "bin"),
+					Server:      filepath.Join(base, "server", "server", "witself-server"),
+					Worker:      filepath.Join(base, "worker", "worker", "witself-worker"),
+				}
+				if lookupErr != nil || binaries != want {
+					t.Fatal("real repair lookup did not supply the activated generation's stop programs")
+				}
+				wantResult := localcell.FaultRepair{Reason: expected, DesiredState: "running", Marked: true, MayHaveChanged: true, StepsTaken: true}
+				if result != wantResult {
+					t.Fatalf("postmaster-only repair returned %+v, want %+v", result, wantResult)
+				}
+			}
+			if result.Reason != expected || calls != wantCalls {
+				t.Fatalf("repair got %s with %d lookups", result.Reason, calls)
+			}
+			if name != "dead" {
+				if _, alive := removeChildIdentity(t, pid); !alive {
+					t.Fatal("repair signalled a process without verified programs")
+				}
+			}
+		})
+	}
 }
 
 func TestRepairNoHost(t *testing.T) {
@@ -229,7 +432,7 @@ func TestRepairNoHost(t *testing.T) {
 	}{
 		{"live_verified", nil, RepairRepaired},
 		{"live_changed_program", func(t *testing.T, root string) {
-			program := filepath.Join(root, "payload", serviceDescriptor(t, root).Payload.Generation, "postgresql/postgresql/bin/pg_ctl")
+			program := filepath.Join(root, "payload", serviceActiveRecord(t, root).Generation, "postgresql/postgresql/bin/pg_ctl")
 			info, err := os.Stat(program)
 			removeMust(t, err)
 			removeMust(t, os.Chmod(program, 0o700))
@@ -238,10 +441,14 @@ func TestRepairNoHost(t *testing.T) {
 		}, RepairBinariesUnavailable},
 		{"live_other_generation", func(t *testing.T, root string) {
 			d := serviceDescriptor(t, root)
-			other := "stable-9-0000000000000009"
-			d.Payload.Host = strings.Replace(d.Payload.Host, d.Payload.Generation, other, 1)
-			d.Payload.Generation = other
+			d.Payload.Host = removeOtherPayload(root).Host
+			d.Payload.Generation = removeOtherGeneration
 			removeJSON(t, root, removeDescriptor, d)
+		}, RepairRepaired},
+		{"live_other_generation_no_binding", func(t *testing.T, root string) {
+			d := serviceDescriptor(t, root)
+			removeDescribe(t, d, removeOtherPayload(root))
+			repairEntryGone(t, root, repairBinding)
 		}, RepairBinariesUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
