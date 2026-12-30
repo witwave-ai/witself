@@ -349,6 +349,54 @@ func TestHandoffRechecksOwnershipAndRetirementIdentity(t *testing.T) {
 	}
 }
 
+func TestRetireReceiptIdentityFields(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		edit func(*ActivationReceipt)
+		want error
+	}{
+		{"size", func(r *ActivationReceipt) { r.Identity.Size++ }, ReasonPayloadIdentity},
+		{"sha256", func(r *ActivationReceipt) { r.Identity.Digest = digestBytes([]byte("different host")) }, ReasonPayloadIdentity},
+		{"path", func(r *ActivationReceipt) { r.Host += ".other" }, ReasonPayloadIdentity},
+		{"arguments", func(r *ActivationReceipt) { r.Args = []string{"--other"} }, ReasonPayloadIdentity},
+		{"device", func(r *ActivationReceipt) { r.Identity.Device++ }, nil},
+		{"inode", func(r *ActivationReceipt) { r.Identity.Inode++ }, nil},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, first, _ := handoffSupersededFixture(t)
+			j, err := loadHandoff(root)
+			if err != nil {
+				t.Fatal("fixture handoff unavailable")
+			}
+			row.edit(j.Generations[first.Name].Receipt)
+			if err := fixtureSaveHandoff(t, root, &j); err != nil {
+				t.Fatal("fixture receipt edit failed")
+			}
+			called := false
+			err = fixtureRetire(t.Context(), root, first.Name, func(context.Context, string) (bool, error) {
+				called = true
+				return false, nil
+			})
+			if err != row.want || called != (row.want == nil) {
+				t.Fatalf("retirement returned %v, want %v (process observation called: %t)", err, row.want, called)
+			}
+			wantState := "superseded"
+			if row.want == nil {
+				wantState = "retired"
+			}
+			j, err = loadHandoff(root)
+			if err != nil || j.Generations[first.Name].State != wantState {
+				t.Fatalf("retirement did not leave the generation in state %s", wantState)
+			}
+			path := filepath.Join(root, "payload", first.Name, filepath.FromSlash(first.Host))
+			_, err = os.Lstat(path)
+			if row.want == nil && !os.IsNotExist(err) || row.want != nil && err != nil {
+				t.Fatal("generation on disk did not match the retirement outcome")
+			}
+		})
+	}
+}
+
 func TestLocalRecordJSONRejectsInvalidUnicode(t *testing.T) {
 	for _, raw := range [][]byte{[]byte("{\"field\":\"\\ud800\"}"), {'{', '"', 'f', '"', ':', '"', 0xff, '"', '}'}} {
 		if localJSONProfile(raw) != ReasonStateInvalid {

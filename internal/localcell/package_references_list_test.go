@@ -509,6 +509,7 @@ service.go
 service_adapter_admission.go
 	import context errors os path/filepath reflect runtime strings time
 	serviceAdapterCanonicalPath path/filepath.EvalSymlinks
+	serviceAdapterExistingLocks acquireLock
 	serviceAdapterRemovalHostLock openLockFile
 service_boot.go
 	import context errors os strings

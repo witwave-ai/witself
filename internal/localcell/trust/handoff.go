@@ -576,7 +576,7 @@ func Retire(ctx context.Context, root, generation string) error {
 		if err := admitWriterSession(ctx, s); err != nil {
 			return err
 		}
-		return retireGeneration(ctx, s, generation, generationProcessReferenced)
+		return retireGeneration(ctx, s, generation, nil)
 	})
 }
 
@@ -651,7 +651,12 @@ func retireGeneration(ctx context.Context, s *writerSession, generation string, 
 	if err != nil || !recordedHost(receipt, host, identity) {
 		return ReasonPayloadIdentity
 	}
-	referenced, err := probe(ctx, host)
+	var referenced bool
+	if probe == nil {
+		referenced, err = generationProcessReferenced(ctx, host, receipt.Identity)
+	} else {
+		referenced, err = probe(ctx, host)
+	}
 	if err != nil {
 		return err
 	}

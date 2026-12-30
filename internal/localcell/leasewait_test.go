@@ -183,7 +183,7 @@ var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).
 (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeOwnedServiceControlEndpointBy
 (*Cell).validateHostExitEndpoint (*Cell).readHostExitEndpoint (*Cell).validateServiceControlEndpoint (*Cell).listenRunServiceControl (*Cell).listenServiceControl
 (*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).proveStopped (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
-serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterAdmissionForStep (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).cleanupPartial
+serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterRepairAdmission serviceAdapterAdmissionForStep serviceAdapterExistingLocks (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).cleanupPartial
 (*launchdAgentAdapter).ownedPlist (*launchdAgentAdapter).cleanupPartial
 (*Cell).serviceHostExitIdentity (*Cell).validateHostExitEnvelope (*Cell).newHostExitEnvelope (*Cell).serviceHostLeaseHeld (*Cell).retainServiceExitHost (*Cell).exitServiceHostForRemoval
 (*Cell).acquireServiceLease (*Cell).acquireServiceLeaseWithBoot (*Cell).acquireServiceLeaseForPlatform
@@ -239,7 +239,9 @@ var leaseWaitServiceCalls = map[string]string{
 
 	"service_adapter_admission.go:serviceAdapterAdmission":        "serviceAdapterAdmissionForStep",
 	"service_adapter_admission.go:serviceAdapterRemovalAdmission": "serviceAdapterAdmissionForStep",
-	"service_adapter_admission.go:serviceAdapterAdmissionForStep": "own serviceDescriptorForOwner",
+	"service_adapter_admission.go:serviceAdapterRepairAdmission":  "serviceAdapterAdmissionForStep",
+	"service_adapter_admission.go:serviceAdapterAdmissionForStep": "own serviceAdapterExistingLocks serviceDescriptorForOwner",
+	"service_adapter_admission.go:serviceAdapterExistingLocks":    "acquireLock",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Inspect":    "ownedUnit",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Apply":      "cleanupPartial maintenanceFenceAllows ownedUnit serviceAdapterAdmission",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Remove":     "exitServiceHostForRemoval maintenanceFenceAllows ownedUnit serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
@@ -249,7 +251,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_launchd.go:(*launchdAgentAdapter).Remove":            "exitServiceHostForRemoval maintenanceFenceAllows ownedPlist serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
 	"service_launchd.go:(*launchdAgentAdapter).ownedPlist":        "openPlainReader",
 
-	"service_systemd_adapter.go:(*systemdUserAdapter).repairEnablement": "ownedUnit",
+	"service_systemd_adapter.go:(*systemdUserAdapter).RepairEnablement": "maintenanceFenceAllows ownedUnit serviceAdapterRepairAdmission",
 	// The removal drain's lease waits end with the remover's own context (LC-LEASE-2E2-F1, N9).
 	"service_windows_task.go:(*windowsLogonTaskAdapter).Remove": "exitServiceHostForRemoval",
 	"lifecycle.go:(*Cell).Remove":                               "exitServiceHostForRemoval",
@@ -1305,7 +1307,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"health_last_tree_parent", "service_health.go", "return c.serviceLiveTree(ctx)", "return c.serviceLiveTree(parent)", "lease_wait_placeholder:service_health.go:(*Cell).ServiceHealth"},
 		{"health_timeout_detached", "service_health.go", "ctx, cancel := c.deadline(parent)", "ctx, cancel := c.deadline(context.Background())", "lease_wait_live:service_health.go:(*Cell).ServiceHealth"},
 		{"boot_closure_detached", "service_supervisor.go", "c.acquireServiceLeaseWithBoot(ctx, d, s.hooks.boot)", "c.acquireServiceLeaseWithBoot(context.Background(), d, s.hooks.boot)", "lease_wait_live:service_supervisor.go:(*Cell).Run"},
-		{"admission_lock", "service_adapter_admission.go", "lock, err := cell.own(ctx, false)", "lock, err := cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},
+		{"admission_lock", "service_adapter_admission.go", "lock, err = cell.own(ctx, false)", "lock, err = cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},
 		{"endpoint_cleanup_attached", "service_control.go", "c.removeServiceControlEndpoint(context.WithoutCancel(ctx))", "c.removeServiceControlEndpoint(ctx)", "lease_wait_live:service_control.go:(*Cell).serveServiceControlForPlatform"},
 		{"wait_any_error", "files_other.go", "!errors.Is(err, syscall.EWOULDBLOCK)", "false", "lease_wait_body"},
 		{"wait_no_lstat", "files_other.go", "info, statErr := lstat(path); statErr != nil || !info.Mode().IsRegular() || ", "", "lease_wait_body"},

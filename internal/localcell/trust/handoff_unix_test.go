@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -142,10 +143,35 @@ func TestRetireRunningFixtureHostIdentity(t *testing.T) {
 	if err != nil || journal.Generations[first.Name].State != "superseded" {
 		t.Fatal("running generation not retained as superseded")
 	}
-	if err := Retire(t.Context(), f.root, first.Name); !errors.Is(err, ReasonGenerationReferenced) {
-		t.Fatalf("running executable identity not protected: %s", reasonOf(err))
+	refuseRetirement := func(t *testing.T) {
+		t.Helper()
+		if err := Retire(t.Context(), f.root, first.Name); !errors.Is(err, ReasonGenerationReferenced) {
+			t.Fatalf("running executable identity not protected: got %s, want %s", reasonOf(err), ReasonGenerationReferenced)
+		}
+		if _, err := LoadGeneration(f.root, first.Name); err != nil {
+			t.Fatal("retirement refusal damaged running generation")
+		}
 	}
-	if _, err := LoadGeneration(f.root, first.Name); err != nil {
-		t.Fatal("retirement refusal damaged running generation")
-	}
+	t.Run("present_executable", refuseRetirement)
+	t.Run("recorded_executable_after_replacement", func(t *testing.T) {
+		original, err := os.Stat(payload.Host)
+		if err != nil {
+			t.Fatal("fixture original executable unavailable")
+		}
+		replacement := filepath.Join(f.root, "replacement-host")
+		mode := original.Mode().Perm()
+		if os.WriteFile(replacement, body, mode) != nil || os.Chmod(replacement, mode) != nil || os.Rename(replacement, payload.Host) != nil {
+			t.Fatal("fixture identical executable replacement failed")
+		}
+		present, err := readHostIdentity(payload.Host)
+		if err != nil || present.Inode == receipt.Identity.Inode || present.Device != receipt.Identity.Device ||
+			present.Size != receipt.Identity.Size || present.Digest != receipt.Identity.Digest {
+			t.Fatal("fixture replacement must have a different inode and identical contents")
+		}
+		loaded, err := os.Stat(filepath.Join("/proc", strconv.Itoa(child.Process.Pid), "exe"))
+		if err != nil || !os.SameFile(original, loaded) {
+			t.Fatal("fixture process must still hold the replaced executable")
+		}
+		refuseRetirement(t)
+	})
 }

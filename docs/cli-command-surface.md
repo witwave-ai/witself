@@ -7265,6 +7265,7 @@ one. Repeating registration from a different configuration directory returns
 `service_conflict`, also when that registration records its paths while this
 one runs. A healthy repeat adds the record if it is missing, after checking
 again that the installation and its descriptor are the ones it confirmed.
+It also restores automatic startup if it was lost, without restarting the cell.
 
 The unit names its installation in `WITSELF_LOCALCELL_INSTALLATION`. After a
 host reads and verifies its own program, a different installation ID makes
