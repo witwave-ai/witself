@@ -478,6 +478,10 @@ private_tree_boundary.go
 private_tree_snapshot.go
 	import errors io/fs os path/filepath
 process.go
+process_census_linux.go
+	import bytes context errors io os path/filepath strconv strings syscall
+	(processCensusProc).processes os.ReadDir
+	(processCensusProc).read os.Open
 process_darwin.go
 	import errors fmt golang.org/x/sys/unix time
 process_linux.go

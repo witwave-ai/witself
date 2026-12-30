@@ -1,0 +1,300 @@
+//go:build linux
+
+package localcell
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+const (
+	// processCensusPasses is how many passes in a row must find nothing. A
+	// process that lives through a whole pass is read, so a pass misses only an
+	// installation whose last process starts a successor and ends meanwhile. Under
+	// the locks the longest such row is pg_ctl, postgres (the same process as the
+	// shell before it) and a child of postgres: two successions, which can hide
+	// from two passes and not from three.
+	processCensusPasses = 3
+	// processCensusLimit is above the 6 MiB that the kernel admits as arguments.
+	processCensusLimit = 8 << 20
+	// processInitialNamespace is the kernel's fixed name (PID_NS_INIT_INO) of the
+	// process namespace that contains every other one.
+	processInitialNamespace = "pid:[4026531836]"
+)
+
+type censusAnswer string
+
+const (
+	censusEmpty   censusAnswer = "empty"
+	censusFound   censusAnswer = "found"
+	censusUnknown censusAnswer = "unknown"
+
+	censusFactInside   = "inside"   // the command itself was started from a folder of the installation
+	censusFactFolder   = "folder"   // works in a folder of the installation
+	censusFactProgram  = "program"  // runs a program of the installation
+	censusFactArgument = "argument" // names the installation on its command line
+
+	censusReasonProc       = "proc_unavailable"
+	censusReasonNamespace  = "process_namespace"
+	censusReasonRestricted = "proc_restricted"
+	censusReasonProcess    = "process_unreadable"
+)
+
+// censusResult never carries a path or a command line. Found has PID, Identity
+// and Fact; unknown has Reason, and PID if one process could not be judged.
+type censusResult struct {
+	Answer                 censusAnswer
+	PID                    int
+	Identity, Fact, Reason string
+}
+
+// processCensusReader is all that the census asks of the system.
+type processCensusReader interface {
+	processes() ([]os.DirEntry, error)
+	read(path string) ([]byte, error) // at most one byte past the limit
+	link(path string) (string, error)
+	linkOwner(path string) (uint32, error)
+	identity(pid int) (string, bool, error)
+}
+
+type processSurvey struct {
+	proc   processCensusReader
+	root   string
+	uid    uint32
+	self   int
+	family map[int]string // the command and its callers, by identity
+}
+
+// processCensus says whether a program of this installation still runs or is
+// being started: a process of this user that works in the root, runs a program
+// from it or names it on its command line. It only reads. The caller holds the
+// host lock and both operation locks, and this function does not check that:
+// without them a host, a command or a repair can start a program behind the
+// answer. The locks also exclude a child between its fork and its exec, which
+// still holds copies of them.
+func (c *Cell) processCensus(ctx context.Context) (censusResult, error) {
+	return (&processSurvey{proc: processCensusProc{}, root: c.cfg.Root, uid: uint32(os.Geteuid()), self: os.Getpid()}).run(ctx)
+}
+
+func (s *processSurvey) run(ctx context.Context) (censusResult, error) {
+	if reason := s.blind(); reason != "" {
+		return censusResult{Answer: censusUnknown, Reason: reason}, nil
+	}
+	result, err := s.excludeFamily(ctx)
+	for pass := 0; pass < processCensusPasses && err == nil && result.Answer == censusEmpty; pass++ {
+		result, err = s.pass(ctx)
+	}
+	return result, err
+}
+
+// blind names the reason why /proc cannot show every process of this user. A
+// nested process namespace shows only its own. hidepid hides or closes the
+// processes of other users, and with them those of this user that are not
+// dumpable. Process 1 always exists and is root's, so it shows that.
+func (s *processSurvey) blind() string {
+	if namespace, err := s.proc.link("/proc/self/ns/pid"); err != nil {
+		return censusReasonProc
+	} else if namespace != processInitialNamespace {
+		return censusReasonNamespace
+	}
+	if _, err := s.proc.read("/proc/1/status"); err != nil {
+		return censusReasonRestricted
+	}
+	return ""
+}
+
+// excludeFamily keeps the command and its callers out of the count, up to the
+// first caller that is foreign: the program may come from the installation, and a
+// script around it may name the root. One that works inside the root is answered.
+func (s *processSurvey) excludeFamily(ctx context.Context) (censusResult, error) {
+	s.family = map[int]string{}
+	for pid := s.self; pid > 0; {
+		seen, parent, err := s.look(ctx, pid)
+		switch {
+		case err != nil:
+			return seen, err
+		case seen.Fact == censusFactFolder:
+			seen.Fact = censusFactInside
+			return seen, nil
+		case seen.Answer != censusFound && pid != s.self:
+			parent = 0
+		}
+		s.family[pid], pid = seen.Identity, parent
+	}
+	return censusResult{Answer: censusEmpty}, nil
+}
+
+// pass reads every process once. A process that belongs here outweighs one that
+// cannot be judged. A list without the command itself is not the whole list.
+func (s *processSurvey) pass(ctx context.Context) (censusResult, error) {
+	entries, listErr := s.proc.processes()
+	result, complete := censusResult{Answer: censusEmpty}, false
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		seen, _, err := s.look(ctx, pid)
+		switch {
+		case err != nil || seen.Answer == censusFound && s.family[pid] != seen.Identity:
+			return seen, err
+		case pid == s.self:
+			complete = true
+		case seen.Answer == censusUnknown && result.Answer == censusEmpty:
+			result = seen
+		}
+	}
+	if listErr != nil || !complete {
+		return censusResult{Answer: censusUnknown, Reason: censusReasonProc}, nil
+	}
+	return result, nil
+}
+
+// look judges the process with this number and names its parent. It is empty for
+// a foreign process and for one that has ended. A fact and the identity must be of
+// one process, so a number that has a new owner after the reads is read again.
+func (s *processSurvey) look(ctx context.Context, pid int) (censusResult, int, error) {
+	dir, unknown := "/proc/"+strconv.Itoa(pid), censusResult{Answer: censusUnknown, PID: pid, Reason: censusReasonProcess}
+	for {
+		if err := ctx.Err(); err != nil {
+			return censusResult{}, 0, err
+		}
+		status, err := s.proc.read(dir + "/status")
+		ours, parent, ok := s.owner(status)
+		if processGone(err) || err == nil && ok && !ours {
+			return censusResult{Answer: censusEmpty}, 0, nil
+		}
+		identity, alive, identityErr := s.proc.identity(pid)
+		if err != nil || !ok || identityErr != nil {
+			return unknown, 0, nil
+		}
+		fact, judged := s.facts(dir)
+		after, still, err := s.proc.identity(pid)
+		switch {
+		case err != nil:
+			return unknown, 0, nil
+		case still && after != identity:
+		case alive && fact != "":
+			return censusResult{Answer: censusFound, PID: pid, Identity: identity, Fact: fact}, parent, nil
+		case still && !judged:
+			return unknown, 0, nil
+		default:
+			return censusResult{Answer: censusEmpty}, parent, nil
+		}
+	}
+}
+
+// owner reads from a status file whether its real or effective user is this one.
+func (s *processSurvey) owner(status []byte) (ours bool, parent int, ok bool) {
+	field := func(key string) []string {
+		// The kernel escapes a line end in the name of a program.
+		_, rest, _ := bytes.Cut(status, []byte("\n"+key+":"))
+		line, _, _ := bytes.Cut(rest, []byte("\n"))
+		return strings.Fields(string(line))
+	}
+	uids, parents, uid := field("Uid"), field("PPid"), strconv.FormatUint(uint64(s.uid), 10)
+	if len(uids) != 4 || len(parents) != 1 {
+		return false, 0, false
+	}
+	parent, err := strconv.Atoi(parents[0])
+	return uids[0] == uid || uids[1] == uid, parent, err == nil
+}
+
+// facts judges a process of this user. The working folder names all that the
+// installation starts, also through an exec and after postgres has replaced its
+// command line. The program names what was started from elsewhere, and the
+// arguments a postgres that has not entered its folder yet. Open files, mapped
+// files and the root folder cost more and name nothing that these leave out.
+func (s *processSurvey) facts(dir string) (fact string, judged bool) {
+	for _, link := range []struct{ name, fact string }{{"/cwd", censusFactFolder}, {"/exe", censusFactProgram}} {
+		// The kernel marks a deleted name at its end, which leaves it in the root.
+		text, judged := s.link(dir + link.name)
+		if !judged {
+			return "", false
+		}
+		if s.inside(text) {
+			return link.fact, true
+		}
+	}
+	// Every user can read a command line, so it also judges hidden links.
+	command, err := s.proc.read(dir + "/cmdline")
+	if s.named(command) {
+		return censusFactArgument, true
+	}
+	return "", (err == nil || processGone(err)) && len(command) <= processCensusLimit
+}
+
+// link reads a link of a process of this user, or nothing when it ends or is not
+// dumpable, like (sd-pam), an sshd session or ssh-agent. The kernel refuses those
+// links and shows them as root's. That excludes the process: the exec of a readable
+// program without set-ID bits makes it dumpable, and no program of an installation
+// turns that off. A refused link of this user stays open; an exec can come between.
+func (s *processSurvey) link(path string) (text string, judged bool) {
+	for range 3 {
+		text, err := s.proc.link(path)
+		if err == nil || processGone(err) {
+			return text, true
+		}
+		if uid, err := s.proc.linkOwner(path); err == nil && uid != s.uid {
+			return "", true
+		}
+	}
+	return "", false
+}
+
+// named says whether an argument is a path in the root or carries one, quoted as
+// in the shell command of pg_ctl or behind an option.
+func (s *processSurvey) named(command []byte) bool {
+	for argument := range bytes.SplitSeq(command, []byte{0}) {
+		for _, part := range append(bytes.FieldsFunc(argument, func(r rune) bool { return strings.ContainsRune(`"'=`, r) }), argument) {
+			if bytes.HasPrefix(part, []byte("-")) {
+				part = part[max(0, bytes.IndexByte(part, '/')):]
+			}
+			if s.inside(filepath.Clean(string(part))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inside compares by folder parts; the root is a physical, clean path.
+func (s *processSurvey) inside(path string) bool {
+	return path == s.root || strings.HasPrefix(path, s.root+"/")
+}
+
+// processGone is how /proc says that a process ended before or during a read.
+func processGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+// processCensusProc reads the /proc of this system.
+type processCensusProc struct{}
+
+func (processCensusProc) processes() ([]os.DirEntry, error) { return os.ReadDir("/proc") }
+
+func (processCensusProc) read(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, processCensusLimit+1))
+}
+
+func (processCensusProc) link(path string) (string, error) { return os.Readlink(path) }
+
+func (processCensusProc) linkOwner(path string) (uint32, error) {
+	var file syscall.Stat_t
+	err := syscall.Lstat(path, &file)
+	return file.Uid, err
+}
+
+func (processCensusProc) identity(pid int) (string, bool, error) { return processIdentity(pid) }
