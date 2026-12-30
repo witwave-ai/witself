@@ -1,7 +1,6 @@
 package trust
 
 import (
-	"context"
 	"errors"
 	"math"
 	"os"
@@ -19,7 +18,7 @@ type updateProjectionFixture struct {
 	source, target Generation
 	journal        HandoffJournal
 	marker         *InstallationHold
-	pair           func(context.Context, string) error
+	pair           UpdateOperationPair
 }
 
 func newUpdateProjectionFixture(t *testing.T) updateProjectionFixture {

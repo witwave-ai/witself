@@ -3,10 +3,13 @@
 package trust
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/types"
 	"maps"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -96,7 +99,7 @@ func updateObservationEffect(entry, name string) string {
 		return "settle"
 	case "withUpdatePublication":
 		return "publication session"
-	case "checkUpdatePublicationHolds":
+	case "checkPublicationEffect":
 		return "publication holds"
 	case "MeasureUpdateHandoff", "MeasureUpdateTrust":
 		return "budget computation"
@@ -174,7 +177,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "publication", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).publishUpdateRecord\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"observe", "settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
 		{"observe", "publication session", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).withUpdatePublication\n\tjournal, err := loadHandoff(view.root)", ""},
-		{"observe", "publication holds", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).checkUpdatePublicationHolds\n\tjournal, err := loadHandoff(view.root)", ""},
+		{"observe", "publication holds", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).checkPublicationEffect\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"observe", "budget computation", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = MeasureUpdateHandoff\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"observe", "entry projection", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).projectEntry\n\tjournal, err := loadHandoff(view.root)", ""},
 		{"observe", "binding projection", "update_read.go", "journal, err := loadHandoff(view.root)", "_ = (*updateSession).projectBinding\n\tjournal, err := loadHandoff(view.root)", ""},
@@ -231,6 +234,8 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 				for _, field := range shape.Fields.List {
 					if _, ok := field.Type.(*ast.FuncType); ok && len(field.Names) == 1 {
 						fields = append(fields, field.Names[0].Name)
+					} else if len(field.Names) == 1 {
+						fields = append(fields, field.Names[0].Name+" "+types.ExprString(field.Type))
 					} else {
 						fields = append(fields, "unexpected field")
 					}
@@ -258,8 +263,8 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	raw, err := os.ReadFile(name)
 	requireInstallationPublishFixture(t, err)
 	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	wantFields := []string{"Observe", "Revalidate", "ProjectEntry", "ProjectBinding"}
-	wantWiring := []string{"Observe=s.observe", "Revalidate=s.revalidate", "ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding"}
+	wantFields := []string{"HostSession UpdateHostSession", "Observe", "Revalidate", "ProjectEntry", "ProjectBinding"}
+	wantWiring := []string{"HostSession=s", "Observe=s.observe", "Revalidate=s.revalidate", "ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding"}
 	fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, source))
 	if !slices.Equal(fields, wantFields) || !slices.Equal(wiring, wantWiring) {
 		t.Fatalf("callback capabilities fields=%q wiring=%q", fields, wiring)
@@ -268,6 +273,7 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		name, before, after string
 	}{
 		{"second_capability", "type UpdateSession struct {", "type UpdateSession struct {\n\tSave func() error"},
+		{"untyped_host_session", "HostSession    UpdateHostSession", "HostSession    any"},
 		{"unreviewed_observer", "s.observe,", "s.uncheckedObservation,"},
 		{"entry_wired_to_binding", "s.projectEntry", "s.projectBinding"},
 		{"binding_wired_to_entry", "s.projectBinding", "s.projectEntry"},
@@ -280,6 +286,54 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 					t.Fatal("callback capabilities accepted an unreviewed exposure")
 				}
 			}
+		})
+	}
+}
+
+func TestUpdateHoldRolesAreDistinct(t *testing.T) {
+	dir := t.TempDir()
+	packageDir, err := os.Getwd()
+	requireInstallationPublishFixture(t, err)
+	negative := filepath.Join(dir, "wrong_update_hold.go")
+	requireInstallationPublishFixture(t, os.WriteFile(negative, []byte(`package trust
+
+import "context"
+
+func wrongUpdateHold(ctx context.Context, pair UpdateOperationPair, host UpdateHostSession,
+	installation *InstallationHold, bare func(context.Context, string) error) {
+	var _ UpdateHostSession = pair
+	var _ UpdateHostSession = installation
+	_ = WithUpdateSession(ctx, installation, host, "", nil)
+	_ = WithUpdateSession(ctx, installation, installation, "", nil)
+	_ = WithUpdateHost(ctx, nil, bare, "", "", nil)
+}
+`), 0o600))
+	overlay, err := json.Marshal(struct{ Replace map[string]string }{
+		Replace: map[string]string{filepath.Join(packageDir, "wrong_update_hold_test.go"): negative},
+	})
+	requireInstallationPublishFixture(t, err)
+	overlayFile := filepath.Join(dir, "overlay.json")
+	requireInstallationPublishFixture(t, os.WriteFile(overlayFile, overlay, 0o600))
+	command := exec.CommandContext(t.Context(), "go", "test", "-overlay", overlayFile, "-run", "^$", ".")
+	command.Env = append(command.Environ(), "WITSELF_HOME="+t.TempDir(), "DSH_HOME="+t.TempDir())
+	output, err := command.CombinedOutput()
+	if err == nil {
+		t.Fatal("compiler accepted the substituted update holds")
+	}
+	for _, row := range []struct{ name, value, target string }{
+		{"pair-as-host-session", "pair", "UpdateHostSession"},
+		{"installation-as-host-session", "installation", "UpdateHostSession"},
+		{"host-session-as-pair", "host", "UpdateOperationPair"},
+		{"installation-as-pair", "installation", "UpdateOperationPair"},
+		{"bare-function-as-pair", "bare", "UpdateOperationPair"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for line := range strings.Lines(string(output)) {
+				if strings.Contains(line, "cannot use "+row.value+" (") && strings.Contains(line, " as "+row.target+" value") {
+					return
+				}
+			}
+			t.Fatalf("compiler did not reject %s as %s: %v", row.value, row.target, err)
 		})
 	}
 }

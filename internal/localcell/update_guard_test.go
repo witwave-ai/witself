@@ -5,13 +5,32 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"math"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 var _ func(updateColdProbe, context.Context, string) (updateColdControl, error) = updateColdProbe.measureUpdateColdPostgres
+
+func TestUpdateStoreOperationIdentifierAgreement(t *testing.T) {
+	operations := []string{"", "a", "aZ0-_", strings.Repeat("a", 127), strings.Repeat("a", 128),
+		strings.Repeat("a", 129), "op.1", "op/1", "op\x00", "opé", "op\xff"}
+	generations := []uint64{0, 1, 2, 3, math.MaxInt, uint64(math.MaxInt) + 1, math.MaxUint64}
+	for i, operation := range operations {
+		for _, generation := range generations {
+			// The store reserves 1 and represents spent generations as int.
+			stored := int(generation)
+			want := validUpdateOperationID(operation) && stored >= 2 && uint64(stored) == generation
+			if got := update.ValidOperationIdentifier(operation, generation); got != want {
+				t.Fatalf("operation probe %d at generation %d: update validator = %t, store = %t", i, generation, got, want)
+			}
+		}
+	}
+}
 
 type updateDeclarationKey struct {
 	file, receiver, name string
@@ -53,13 +72,15 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	sources := make(map[string]*ast.File)
 	helpers := make(map[string]bool)
 	inventory := map[updateDeclarationKey]bool{
-		{"files.go", "Cell", "readUpdateJournal"}:                         true,
-		{"files.go", "", "validUpdateJournalStep"}:                        true,
-		{"types.go", "updateState", "valid"}:                              true,
-		{"checkpoint.go", "updateColdProbe", "measureUpdateColdPostgres"}: true,
-		{"process_census_linux.go", "Cell", "processCensus"}:              true,
-		{"process_census_linux.go", "Cell", "processSurvey"}:              true,
-		{"process_census_linux.go", "processSurvey", "runWithHold"}:       true,
+		{"files.go", "Cell", "readUpdateJournal"}:                          true,
+		{"files.go", "", "validUpdateJournalStep"}:                         true,
+		{"types.go", "updateState", "valid"}:                               true,
+		{"checkpoint.go", "updateColdProbe", "measureUpdateColdPostgres"}:  true,
+		{"process_census_linux.go", "Cell", "processCensus"}:               true,
+		{"process_census_linux.go", "Cell", "processSurvey"}:               true,
+		{"process_census_linux.go", "processSurvey", "runWithHold"}:        true,
+		{"update_hold_linux.go", "UpdateHold", "MarkPublicationAttempted"}: true,
+		{"update_hold_linux.go", "UpdateHold", "PublicationAttempted"}:     true,
 	}
 	for key := range inventory {
 		helpers[key.name] = true
@@ -71,7 +92,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["publishUpdateRecord"] = true
 	helpers["settleUpdateRecord"] = true
 	helpers["withUpdatePublication"] = true
-	helpers["checkUpdatePublicationHolds"] = true
+	helpers["checkPublicationEffect"] = true
+	helpers["ValidOperationIdentifier"] = true
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
@@ -336,6 +358,9 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"body_direct_call", `func shipped(c *Cell) { _ = c.maintenanceFenceAllows(0) }`, "", true},
 		{"shipped_log_reader", `func shipped(c *Cell) { c.readUpdateLog() }`, "", true},
 		{"shipped_held_census", `func shipped(s *processSurvey) { s.runWithHold(nil, nil) }`, "", true},
+		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
+		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
+		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
 		{"foundation_init", "", `func init() {}`, true},
 		{"foundation_initializer_call", "", `var ran = (&Cell{}).maintenanceFenceAllows(0)`, true},
 		{"foundation_initializer_invoked_literal", "", `var ran = func() error { return nil }()`, true},

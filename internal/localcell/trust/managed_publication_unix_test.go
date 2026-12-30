@@ -454,6 +454,138 @@ func TestManagedPublicationLegacyStages(t *testing.T) {
 	}
 }
 
+func TestManagedPublicationHoldLoss(t *testing.T) {
+	d := managedTestDestinations[2]
+	lost := errors.New("modeled exclusion loss")
+	interrupted := errors.New("modeled publication failure")
+	for _, row := range []struct {
+		name, pendingBody string
+		point             managedPublicationPoint
+		remnant           bool
+		keepPending       bool
+		stages            UpdatePublicationStages
+	}{
+		{"remove-remnant", managedTestAbandoned, managedPendingObserved, true, true, UpdatePublicationStages{
+			Attempted: true, Check: UpdatePublicationOld, Reopened: true,
+		}},
+		{"create-after-removal", "", managedPendingObserved, true, false, UpdatePublicationStages{
+			Attempted: true, Check: UpdatePublicationOld, Reopened: true,
+		}},
+		{"write", "", managedCreated, false, true, UpdatePublicationStages{
+			Attempted: true, Check: UpdatePublicationOld, Reopened: true,
+		}},
+		{"file-sync", managedTestNext, managedWritten, false, true, UpdatePublicationStages{
+			Attempted: true, FullWrite: true, Check: UpdatePublicationOld, Reopened: true,
+		}},
+		{"rename", managedTestNext, managedRenameReady, false, true, UpdatePublicationStages{
+			Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Check: UpdatePublicationOld, Reopened: true,
+		}},
+		{"directory-sync", "", managedDirectoryOpened, false, false, UpdatePublicationStages{
+			Attempted: true, FullWrite: true, FileSynced: true, Closed: true, Renamed: true, ParentOpened: true, Check: UpdatePublicationNew,
+		}},
+		{"cleanup", managedTestNext, managedSourceSynced, false, true, UpdatePublicationStages{
+			Attempted: true, FullWrite: true, FileSynced: true, Check: UpdatePublicationOld, Reopened: true,
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, verifyEvidence := managedTestFixture(t, d)
+			dir := filepath.Join(root, d.dir)
+			named, pending := filepath.Join(dir, d.name), filepath.Join(dir, d.pending)
+			wantNames := managedPublicationNames(t, dir)
+			prior := managedTestStat(t, named)
+			var remnant os.FileInfo
+			if row.remnant {
+				managedTestWrite(t, pending, managedTestAbandoned)
+				remnant = managedTestStat(t, pending)
+			}
+			var reached managedPublicationPoint
+			probe := managedPublicationProbe{
+				at: func(point managedPublicationPoint) error {
+					reached = point
+					if row.name == "cleanup" && point == row.point {
+						return interrupted
+					}
+					return nil
+				},
+				checkHolds: func() error {
+					if reached != row.point {
+						return nil
+					}
+					if row.remnant {
+						_, err := os.Lstat(pending)
+						if err != nil && !errors.Is(err, os.ErrNotExist) {
+							t.Fatal(err)
+						}
+						// Removing the old inode and creating the new one have
+						// separate checks after the same observation checkpoint.
+						if (err == nil) != row.keepPending {
+							return nil
+						}
+					}
+					return lost
+				},
+			}
+			target := d.open(t, root)
+			outcome, stages, err := target.publish(managedTestChange(), probe, true)
+			wantErr, wantOutcome, wantBody := error(lost), managedUnchanged, managedTestPrevious
+			if row.name == "cleanup" {
+				wantErr = interrupted
+			}
+			if row.stages.Renamed {
+				wantOutcome, wantBody, prior = managedPublishedWithError, managedTestNext, nil
+			}
+			if err != wantErr || outcome != wantOutcome || stages != row.stages {
+				t.Fatalf("publication crossed the lost hold: outcome %d, stages %+v, error %v", outcome, stages, err)
+			}
+			managedTestFile(t, named, wantBody, prior)
+			if row.keepPending {
+				wantNames = append(wantNames, d.pending)
+				slices.Sort(wantNames)
+			}
+			if got := managedPublicationNames(t, dir); !slices.Equal(got, wantNames) {
+				t.Fatalf("names after hold loss = %v, want %v", got, wantNames)
+			}
+			if row.keepPending {
+				managedTestFile(t, pending, row.pendingBody, remnant)
+			}
+			verifyEvidence()
+		})
+	}
+}
+
+func TestManagedPublicationCleanupAfterRefusal(t *testing.T) {
+	d := managedTestDestinations[2]
+	root, verifyEvidence := managedTestFixture(t, d)
+	dir := filepath.Join(root, d.dir)
+	named, pending := filepath.Join(dir, d.name), filepath.Join(dir, d.pending)
+	managedTestWrite(t, pending, managedTestNext)
+	identity, prior := managedTestStat(t, pending), managedTestStat(t, named)
+	wantNames := managedPublicationNames(t, dir)
+	probe := managedPublicationProbe{
+		holdErr:    errors.New("modeled exclusion loss"),
+		checkHolds: func() error { return nil },
+	}
+	stages := UpdatePublicationStages{Attempted: true, FullWrite: true}
+	d.open(t, root).afterFailure(managedTestChange(), &stages, identity, &probe)
+	if got := managedPublicationNames(t, dir); !slices.Equal(got, wantNames) {
+		t.Fatalf("cleanup resumed after a refused effect: names = %v, want %v", got, wantNames)
+	}
+	managedTestFile(t, named, managedTestPrevious, prior)
+	managedTestFile(t, pending, managedTestNext, identity)
+	verifyEvidence()
+}
+
+func managedPublicationNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	managedTestOK(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
 func TestManagedPublicationOutcomes(t *testing.T) {
 	for _, d := range managedTestDestinations {
 		t.Run(d.label, func(t *testing.T) {

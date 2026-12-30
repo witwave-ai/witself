@@ -12,7 +12,25 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
-func updateSessionHolds(t *testing.T, root string) (*InstallationHold, func(context.Context, string) error) {
+type updatePairTestAdapter struct {
+	UpdateOperationPair
+	revalidate func(context.Context, string) error
+}
+
+func (pair updatePairTestAdapter) RevalidatePair(ctx context.Context, root string) error {
+	if pair.revalidate != nil {
+		return pair.revalidate(ctx, root)
+	}
+	return pair.UpdateOperationPair.RevalidatePair(ctx, root)
+}
+
+type permissiveNilUpdatePair struct{}
+
+func (*permissiveNilUpdatePair) RevalidatePair(context.Context, string) error { return nil }
+func (*permissiveNilUpdatePair) MarkPublicationAttempted()                    {}
+func (*permissiveNilUpdatePair) PublicationAttempted() bool                   { return false }
+
+func updateSessionHolds(t *testing.T, root string) (*InstallationHold, *localcell.UpdateHold) {
 	t.Helper()
 	installationHoldUser(t)
 	requireInstallationPublishFixture(t, os.Mkdir(filepath.Join(root, "run"), 0o700))
@@ -27,7 +45,7 @@ func updateSessionHolds(t *testing.T, root string) (*InstallationHold, func(cont
 	pair, err := cell.HoldUpdate(t.Context())
 	requireInstallationPublishFixture(t, err)
 	t.Cleanup(func() { requireInstallationPublishFixture(t, pair.Close()) })
-	return marker, pair.RevalidatePair
+	return marker, pair
 }
 
 func TestUpdateSessionAdmission(t *testing.T) {
@@ -36,18 +54,19 @@ func TestUpdateSessionAdmission(t *testing.T) {
 	for _, row := range []struct {
 		name   string
 		marker *InstallationHold
-		pair   func(context.Context, string) error
+		pair   UpdateOperationPair
 		id     string
 	}{
 		{"no-marker-hold", nil, pair, marker.ID()},
 		{"no-operation-proof", marker, nil, marker.ID()},
+		{"typed-nil-operation-proof", marker, (*permissiveNilUpdatePair)(nil), marker.ID()},
 		{"wrong-installation", marker, pair, "wrong installation"},
-		{"wrong-operation-root", marker, func(_ context.Context, got string) error {
+		{"wrong-operation-root", marker, updatePairTestAdapter{pair, func(_ context.Context, got string) error {
 			if got == root {
 				return ReasonInstallationInvalid
 			}
 			return nil
-		}, marker.ID()},
+		}}, marker.ID()},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			err := WithUpdateSession(t.Context(), row.marker, row.pair, row.id, func(UpdateSession, TrustState) error {
@@ -142,6 +161,31 @@ func TestUpdateSessionRootExchange(t *testing.T) {
 	}
 }
 
+func TestUpdateHostSessionBoundToFences(t *testing.T) {
+	for _, mode := range []string{"wrong-root", "replaced-host-fence"} {
+		t.Run(mode, func(t *testing.T) {
+			root := installedRoot(t)
+			foreign := installedRoot(t)
+			marker, pair := updateSessionHolds(t, root)
+			err := WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(session UpdateSession, _ TrustState) error {
+				requireInstallationPublishFixture(t, session.HostSession.RevalidateHostSession(t.Context(), root))
+				if mode == "replaced-host-fence" {
+					restore := changeUpdateHostName(t, filepath.Join(root, ".service-host.lock"), true)
+					defer restore()
+					foreign = root
+				}
+				if err := session.HostSession.RevalidateHostSession(t.Context(), foreign); err != ReasonInstallationInvalid {
+					t.Fatalf("host session accepted %s: %v", mode, err)
+				}
+				return nil
+			})
+			if err != ReasonInstallationInvalid {
+				t.Fatalf("session lost the host proof failure: %v", err)
+			}
+		})
+	}
+}
+
 func TestUpdateSessionJournalImage(t *testing.T) {
 	for _, row := range []struct {
 		name   string
@@ -203,9 +247,9 @@ func TestUpdateSessionRevalidatesBothSides(t *testing.T) {
 						return lost
 					}
 				}
-				return pair(ctx, physical)
+				return pair.RevalidatePair(ctx, physical)
 			}
-			err := WithUpdateSession(t.Context(), marker, proof, marker.ID(), func(session UpdateSession, _ TrustState) error {
+			err := WithUpdateSession(t.Context(), marker, updatePairTestAdapter{pair, proof}, marker.ID(), func(session UpdateSession, _ TrustState) error {
 				before, err := session.Observe()
 				requireInstallationPublishFixture(t, err)
 				if row.fail == 1 {
@@ -234,11 +278,12 @@ func TestUpdateSessionScopeAndVerification(t *testing.T) {
 	checks := 0
 	checkPair := func(ctx context.Context, physical string) error {
 		checks++
-		return pair(ctx, physical)
+		return pair.RevalidatePair(ctx, physical)
 	}
 	workErr := errors.New("callback result")
-	err := WithUpdateSession(t.Context(), marker, checkPair, marker.ID(), func(session UpdateSession, verify TrustState) error {
+	err := WithUpdateSession(t.Context(), marker, updatePairTestAdapter{pair, checkPair}, marker.ID(), func(session UpdateSession, verify TrustState) error {
 		escaped, verifier = session, verify
+		requireInstallationPublishFixture(t, session.HostSession.RevalidateHostSession(t.Context(), root))
 		got, err := verify.Load()
 		requireInstallationPublishFixture(t, err)
 		if !reflect.DeepEqual(got, state) {
@@ -276,6 +321,9 @@ func TestUpdateSessionScopeAndVerification(t *testing.T) {
 	if err := escaped.Revalidate(journal); err != ReasonInstallationInvalid {
 		t.Errorf("escaped Revalidate returned %v", err)
 	}
+	if err := escaped.HostSession.RevalidateHostSession(t.Context(), root); err != ReasonInstallationInvalid {
+		t.Errorf("escaped host session revalidation returned %v", err)
+	}
 	if _, err := verifier.Load(); err != ReasonInstallationInvalid {
 		t.Errorf("escaped verifier Load returned %v", err)
 	}
@@ -290,7 +338,7 @@ func TestUpdateSessionScopeAndVerification(t *testing.T) {
 	}
 	requireUnchangedInstallation(t, root, before)
 	requireInstallationPublishFixture(t, marker.RevalidateInstallation(t.Context(), root))
-	requireInstallationPublishFixture(t, pair(t.Context(), root))
+	requireInstallationPublishFixture(t, pair.RevalidatePair(t.Context(), root))
 	requireWriterRoundTrip(t, root)
 }
 
@@ -352,9 +400,9 @@ func TestUpdateProjectionCapabilityScope(t *testing.T) {
 	checks := 0
 	proof := func(ctx context.Context, physical string) error {
 		checks++
-		return pair(ctx, physical)
+		return pair.RevalidatePair(ctx, physical)
 	}
-	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, proof, marker.ID(), func(s UpdateSession, _ TrustState) error {
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, updatePairTestAdapter{pair, proof}, marker.ID(), func(s UpdateSession, _ TrustState) error {
 		escaped = s
 		return nil
 	}))

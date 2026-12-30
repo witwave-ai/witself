@@ -320,6 +320,38 @@ func TestBridgeHandoffRejections(t *testing.T) {
 	}
 }
 
+func TestBridgeHandoffOperationIdentifier(t *testing.T) {
+	for _, row := range []struct {
+		name, operation string
+		generation      uint64
+		reason          Reason
+	}{
+		{"minimum", "a", 2, ""},
+		{"maximum", strings.Repeat("aZ0-_", 25) + "z9_", math.MaxInt, ""},
+		{"empty", "", 2, RefusedBinding},
+		{"too-long", strings.Repeat("a", 129), 2, RefusedBinding},
+		{"invalid-character", "op.1", 2, RefusedBinding},
+		{"generation-zero", "op", 0, RefusedBinding},
+		{"reserved-generation", "op", 1, RefusedBinding},
+		{"generation-above-max-int", "op", uint64(math.MaxInt) + 1, RefusedBinding},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			plan, journal, evidence := bridgeFixture(HandoffCommitted, false)
+			evidence.Binding.Operation, evidence.Binding.Generation = row.operation, row.generation
+			*journal.Generations[bridgeTarget].UpdateBinding = update.BindingCommitment(evidence.Binding)
+			bridge, reason := Handoff(plan, journal, evidence)
+			_, _, _, meaning, _, _ := bridge.Projection()
+			wantMeaning := HandoffCommitted
+			if row.reason != "" {
+				wantMeaning = 0
+			}
+			if reason != row.reason || meaning != wantMeaning {
+				t.Fatalf("got reason %q and meaning %d, want reason %q and meaning %d", reason, meaning, row.reason, wantMeaning)
+			}
+		})
+	}
+}
+
 func TestBridgeHandoffReasonOrder(t *testing.T) {
 	plan, journal, evidence := bridgeFixture(HandoffCommitted, false)
 	bridgeChangeRow(bridgeOther, func(row *trust.HandoffRecord) { row.StagingAnchor.Document = "" })(&plan, &journal, &evidence)

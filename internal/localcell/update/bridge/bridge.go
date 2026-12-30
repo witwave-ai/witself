@@ -233,7 +233,7 @@ func Handoff(plan HandoffPlan, observed trust.HandoffJournal, evidence HandoffEv
 	case bound && (target.Predecessor == nil || *target.Predecessor != claim):
 		return HandoffBridge{}, RefusedPredecessor
 	case !bound && b != (update.Binding{}), bound && (target.UpdateBinding == nil || *target.UpdateBinding != binding ||
-		b.Generation == 0 || b.HealthRevision != 16 || b.Intent == "" || b.Installation == "" || b.Operation == "" ||
+		!update.ValidOperationIdentifier(b.Operation, b.Generation) || b.HealthRevision != 16 || b.Intent == "" || b.Installation == "" ||
 		b.HealthLink == "" || b.HealthProof == "" || b.CandidateData == "" || b.HealthProof == b.Intent || b.HealthProof == b.HealthLink):
 		return HandoffBridge{}, RefusedBinding
 	case committed && target.Revision != observed.Revision:

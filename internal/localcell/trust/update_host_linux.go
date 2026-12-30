@@ -2,7 +2,6 @@ package trust
 
 import (
 	"context"
-	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -12,10 +11,9 @@ import (
 
 // WithUpdateHost reads the complete trust records of a starting installation.
 // The caller retains its existing host lock and operation pair through return.
-// validateOperation checks that the pair still belongs to the physical root.
 // The callback receives detached evidence and a scoped journal revalidation.
-func WithUpdateHost(ctx context.Context, host *lockfile.Guard, validateOperation func(context.Context, string) error, root, expectedID string, work func(UpdateObservation, func(HandoffJournal) error) error) (result error) {
-	if host == nil || validateOperation == nil || expectedID == "" || work == nil {
+func WithUpdateHost(ctx context.Context, host *lockfile.Guard, pair UpdateOperationPair, root, expectedID string, work func(UpdateObservation, func(HandoffJournal) error) error) (result error) {
+	if host == nil || missingUpdateOperationPair(pair) || expectedID == "" || work == nil {
 		return ReasonInstallationInvalid
 	}
 	view, err := openInstallationView(root, os.Lstat)
@@ -28,11 +26,7 @@ func WithUpdateHost(ctx context.Context, host *lockfile.Guard, validateOperation
 		if ctx.Err() != nil {
 			return ReasonStateIO
 		}
-		if err := validateOperation(ctx, root); err != nil {
-			// The operation pair can return a filesystem error naming a held file.
-			if _, ok := errors.AsType[*os.PathError](err); ok {
-				return ReasonInstallationInvalid
-			}
+		if err := revalidateUpdateOperationPair(ctx, pair, root); err != nil {
 			return err
 		}
 		if view.id != expectedID || !view.matches() || !installationStructureWith(root, view.lstat, installationFile) {

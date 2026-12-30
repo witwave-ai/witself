@@ -4,16 +4,33 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"os"
+	"reflect"
 	"sync"
 	"sync/atomic"
 
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
+// UpdateOperationPair is the caller's acquired owner and operation lock pair.
+// Publication authorship belongs to that acquisition.
+type UpdateOperationPair interface {
+	RevalidatePair(context.Context, string) error
+	MarkPublicationAttempted()
+	PublicationAttempted() bool
+}
+
+// UpdateHostSession proves the session still holds the host fence for a root.
+type UpdateHostSession interface {
+	RevalidateHostSession(context.Context, string) error
+}
+
 // UpdateSession carries the capabilities of one command callback.
 type UpdateSession struct {
+	HostSession    UpdateHostSession
 	Observe        func() (UpdateObservation, error)
 	Revalidate     func(expected HandoffJournal) error
 	ProjectEntry   func(expected HandoffJournal, source, target string, side update.ProjectionSide) error
@@ -24,13 +41,11 @@ type UpdateSession struct {
 // are reserved for later guarded steps.
 
 // WithUpdateSession admits one callback under the caller's existing marker
-// and operation holds. The operation hold's owner supplies validateOperation,
-// which must check both that the held pair belongs to the given physical root
-// and that its names and handles are still valid. The caller retains both
-// outer holds through return. The callback also receives an isolated verifier
-// state. Its transactions may not call back into the session.
-func WithUpdateSession(ctx context.Context, installation *InstallationHold, validateOperation func(context.Context, string) error, expectedID string, work func(UpdateSession, TrustState) error) (result error) {
-	if installation == nil || validateOperation == nil || expectedID == "" || work == nil {
+// and operation holds. The caller retains the outer holds through return.
+// The callback also receives an isolated verifier state. Its transactions may
+// not call back into the session.
+func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair UpdateOperationPair, expectedID string, work func(UpdateSession, TrustState) error) (result error) {
+	if installation == nil || missingUpdateOperationPair(pair) || expectedID == "" || work == nil {
 		return ReasonInstallationInvalid
 	}
 	checkOuter := func(ctx context.Context) error {
@@ -40,7 +55,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, vali
 		if installation.ID() != expectedID {
 			return ReasonInstallationInvalid
 		}
-		return validateOperation(ctx, installation.view.root)
+		return revalidateUpdateOperationPair(ctx, pair, installation.view.root)
 	}
 	if err := checkOuter(ctx); err != nil {
 		return err
@@ -53,7 +68,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, vali
 	if err != nil {
 		return err
 	}
-	s := &updateSession{ctx: ctx, writer: writer, checkOuter: checkOuter}
+	s := &updateSession{ctx: ctx, writer: writer, pair: pair, checkOuter: checkOuter}
 	defer func() {
 		if err := s.finish(); result == nil {
 			result = err
@@ -65,9 +80,27 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, vali
 	}
 	s.verification.state = cloneState(initial.Trust)
 	return work(UpdateSession{
-		Observe: s.observe, Revalidate: s.revalidate,
+		HostSession: s,
+		Observe:     s.observe, Revalidate: s.revalidate,
 		ProjectEntry: s.projectEntry, ProjectBinding: s.projectBinding,
 	}, s)
+}
+
+func missingUpdateOperationPair(pair UpdateOperationPair) bool {
+	value := reflect.ValueOf(pair)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	}
+	return !value.IsValid()
+}
+
+func revalidateUpdateOperationPair(ctx context.Context, pair UpdateOperationPair, root string) error {
+	err := pair.RevalidatePair(ctx, root)
+	if _, ok := errors.AsType[*os.PathError](err); ok {
+		return ReasonInstallationInvalid
+	}
+	return err
 }
 
 type updateSession struct {
@@ -75,16 +108,17 @@ type updateSession struct {
 	ctx             context.Context
 	closed          atomic.Bool
 	writer          *writerSession
+	pair            UpdateOperationPair
 	checkOuter      func(context.Context) error
 	failed          error
 	verification    MemoryState
-	authored        bool
 	projectionProbe func(string) error
 }
 
 var updatePublicationAttempt atomic.Uint64
 
 func (s *updateSession) publishUpdateRecord(record UpdatePublicationRecord, previous, next []byte, probe managedPublicationProbe) UpdatePublicationEvidence {
+	probe.checkHolds = s.checkPublicationEffect
 	return s.withUpdatePublication(record, previous, next, true, func(target *managedRecordTarget, change managedPublicationChange, evidence *UpdatePublicationEvidence) error {
 		_, stages, err := target.publish(change, probe, true)
 		evidence.Stages = stages
@@ -94,6 +128,7 @@ func (s *updateSession) publishUpdateRecord(record UpdatePublicationRecord, prev
 
 func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previous, next []byte, probe managedPublicationProbe) UpdatePublicationEvidence {
 	probe.update = true
+	probe.checkHolds = s.checkPublicationEffect
 	return s.withUpdatePublication(record, previous, next, false, func(target *managedRecordTarget, change managedPublicationChange, evidence *UpdatePublicationEvidence) error {
 		stages := &evidence.Stages
 		current, identity, err := target.read()
@@ -113,6 +148,9 @@ func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previ
 		if err := target.verifySource(file, identity, target.name, len(current)); err != nil {
 			return err
 		}
+		if err := probe.revalidateHolds(); err != nil {
+			return err
+		}
 		if file.Sync() != nil {
 			return ReasonStateIO
 		}
@@ -120,7 +158,7 @@ func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previ
 		if err := probe.reach(managedSourceSynced); err != nil {
 			return err
 		}
-		if err := target.syncDirectory(stages, probe); err != nil {
+		if err := target.syncDirectory(stages, &probe); err != nil {
 			return err
 		}
 		if err := probe.reach(managedDirectorySynced); err != nil {
@@ -151,23 +189,24 @@ func (s *updateSession) withUpdatePublication(record UpdatePublicationRecord, pr
 		evidence.Prior = sha256.Sum256(change.previous)
 	}
 	evidence.Next = sha256.Sum256(change.next)
-	check := s.check
-	if author && previous == nil {
-		// Check holds without requiring the target name to exist.
-		check = s.checkUpdatePublicationHolds
+	if previous == nil {
+		evidence.FirstError = ReasonStateInvalid
+		return evidence
 	}
 	evidence.FirstError = s.use(func() (err error) {
 		if author {
-			s.authored = true
+			s.pair.MarkPublicationAttempted()
 			evidence.Attempt = updatePublicationAttempt.Add(1)
-		} else if s.authored {
+		} else if s.pair.PublicationAttempted() {
 			return ReasonStateInvalid
 		}
-		if s.failed = check(s.ctx); s.failed != nil {
+		if s.failed = s.check(s.ctx); s.failed != nil {
 			return s.failed
 		}
 		defer func() {
-			s.failed = check(context.WithoutCancel(s.ctx))
+			if checkErr := s.check(context.WithoutCancel(s.ctx)); s.failed == nil {
+				s.failed = checkErr
+			}
 			evidence.Holds = s.failed == nil
 			if err == nil {
 				err = s.failed
@@ -203,14 +242,21 @@ func (s *updateSession) withUpdatePublication(record UpdatePublicationRecord, pr
 	return evidence
 }
 
-func (s *updateSession) checkUpdatePublicationHolds(ctx context.Context) error {
-	if err := s.checkOuter(ctx); err != nil {
-		return err
-	}
-	if !s.writer.matches() {
-		return ReasonInstallationInvalid
-	}
-	return revalidateInstallationFences(ctx, s.writer.root, s.writer.fences)
+func (s *updateSession) checkPublicationEffect() error {
+	s.failed = s.check(s.ctx)
+	return s.failed
+}
+
+func (s *updateSession) RevalidateHostSession(ctx context.Context, root string) error {
+	return s.use(func() error {
+		physical, err := lockfile.InstallationPhysicalPath(root)
+		if err != nil || physical != s.writer.root {
+			s.failed = ReasonInstallationInvalid
+		} else {
+			s.failed = s.writer.revalidate(ctx)
+		}
+		return s.failed
+	})
 }
 
 func (s *updateSession) check(ctx context.Context) error {

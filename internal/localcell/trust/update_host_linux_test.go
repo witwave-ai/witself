@@ -70,7 +70,7 @@ func TestUpdateHostMatchesCommandObservation(t *testing.T) {
 			requireInstallationPublishFixture(t, err)
 			t.Cleanup(func() { requireInstallationPublishFixture(t, commandPair.Close()) })
 			var command UpdateObservation
-			requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, commandPair.RevalidatePair, marker.ID(),
+			requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, commandPair, marker.ID(),
 				func(session UpdateSession, _ TrustState) error {
 					var err error
 					command, err = session.Observe()
@@ -83,7 +83,7 @@ func TestUpdateHostMatchesCommandObservation(t *testing.T) {
 			pair := updateHostPair(t, cell)
 			before := installationSnapshot(t, root)
 			called := false
-			requireInstallationPublishFixture(t, WithUpdateHost(t.Context(), host, pair.RevalidatePair, root, testInstallationID,
+			requireInstallationPublishFixture(t, WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
 				func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
 					called = true
 					checkUpdateHostObservation(t, got, command)
@@ -130,7 +130,7 @@ func TestUpdateHostReadsBoundActivation(t *testing.T) {
 		t.Fatalf("host image decision returned %v for an update-bound activation", err)
 	}
 	called := false
-	err := WithUpdateHost(t.Context(), host, pair.RevalidatePair, root, testInstallationID,
+	err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
 		func(got UpdateObservation, _ func(HandoffJournal) error) error {
 			called = true
 			row := got.Journal.Generations[updateReadActivating]
@@ -179,7 +179,7 @@ func TestUpdateHostDoesNotDisturbPeerHolds(t *testing.T) {
 			}
 			before := installationSnapshot(t, root)
 			called := false
-			err := WithUpdateHost(t.Context(), host, pair.RevalidatePair, root, testInstallationID,
+			err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
 				func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
 					called = true
 					if !reflect.DeepEqual(got.Journal, journal) {
@@ -204,13 +204,13 @@ func TestUpdateHostDoesNotDisturbPeerHolds(t *testing.T) {
 func TestUpdateHostAdmission(t *testing.T) {
 	for _, name := range []string{
 		"no-host", "other-installation-host", "other-lock-in-root", "released-host",
-		"no-pair", "other-installation-pair", "released-pair",
+		"no-pair", "typed-nil-pair", "other-installation-pair", "released-pair",
 		"empty-installation-id", "wrong-installation-id", "no-callback",
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := installedRoot(t)
 			host, pair := updateHostFixture(t, root)
-			check := pair.RevalidatePair
+			var check UpdateOperationPair = pair
 			expectedID := testInstallationID
 			work := func(UpdateObservation, func(HandoffJournal) error) error {
 				t.Fatal("starting observation entered without the required admission")
@@ -233,9 +233,11 @@ func TestUpdateHostAdmission(t *testing.T) {
 				requireInstallationPublishFixture(t, host.Close())
 			case "no-pair":
 				check = nil
+			case "typed-nil-pair":
+				check = (*permissiveNilUpdatePair)(nil)
 			case "other-installation-pair":
 				other := updateHostPair(t, updateHostCell(t, installedRoot(t)))
-				check = other.RevalidatePair
+				check = other
 				pairFailure = true
 			case "released-pair":
 				requireInstallationPublishFixture(t, pair.Close())
@@ -251,7 +253,7 @@ func TestUpdateHostAdmission(t *testing.T) {
 			err := WithUpdateHost(t.Context(), host, check, root, expectedID, work)
 			want := error(ReasonInstallationInvalid)
 			if pairFailure {
-				want = check(t.Context(), root)
+				want = check.RevalidatePair(t.Context(), root)
 			}
 			if want == nil || err != want {
 				t.Fatalf("starting admission returned %v, want %v", err, want)
@@ -302,7 +304,7 @@ func testUpdateHostHoldLoss(t *testing.T, phase, hold, change string) {
 	}
 	called := false
 	var first error
-	err := WithUpdateHost(t.Context(), host, pair.RevalidatePair, root, testInstallationID,
+	err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
 		func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
 			called = true
 			if phase == "before" {
@@ -379,7 +381,7 @@ func TestUpdateHostChecksBothSidesOfEachRead(t *testing.T) {
 			if !row.inScope && row.failAt == 1 {
 				corrupt()
 			}
-			err := WithUpdateHost(t.Context(), host, proof, root, testInstallationID,
+			err := WithUpdateHost(t.Context(), host, updatePairTestAdapter{pair, proof}, root, testInstallationID,
 				func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
 					if !row.inScope {
 						t.Fatal("starting observation entered after the boundary check failed")
@@ -417,7 +419,7 @@ func TestUpdateHostJournalReplacement(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			root, _, _, _ := updateReadFixture(t)
 			host, pair := updateHostFixture(t, root)
-			err := WithUpdateHost(t.Context(), host, pair.RevalidatePair, root, testInstallationID,
+			err := WithUpdateHost(t.Context(), host, pair, root, testInstallationID,
 				func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
 					requireInstallationPublishFixture(t, revalidate(got.Journal))
 					next, err := loadHandoff(root)
@@ -464,7 +466,7 @@ func TestUpdateHostCallbackScope(t *testing.T) {
 	before := installationSnapshot(t, root)
 	var escaped func(HandoffJournal) error
 	callbackErr := errors.New("starting callback result")
-	err := WithUpdateHost(t.Context(), host, proof, root, testInstallationID,
+	err := WithUpdateHost(t.Context(), host, updatePairTestAdapter{pair, proof}, root, testInstallationID,
 		func(got UpdateObservation, revalidate func(HandoffJournal) error) error {
 			escaped = revalidate
 			// Editing the detached observation must not modify the trusted

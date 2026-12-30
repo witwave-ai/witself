@@ -263,6 +263,8 @@ type managedPublicationProbe struct {
 	pendingStat func(string) (os.FileInfo, error)
 	at          func(managedPublicationPoint) error
 	write       func(*os.File, []byte) (int, error)
+	checkHolds  func() error
+	holdErr     error
 	update      bool
 }
 
@@ -273,18 +275,26 @@ func (p managedPublicationProbe) reach(point managedPublicationPoint) error {
 	return nil
 }
 
-func (t *managedRecordTarget) removePending(identity os.FileInfo) error {
+func (p *managedPublicationProbe) revalidateHolds() error {
+	if p.checkHolds == nil {
+		return nil
+	}
+	p.holdErr = p.checkHolds()
+	return p.holdErr
+}
+
+func (t *managedRecordTarget) checkPending(identity os.FileInfo) error {
 	if err := t.checkDirectory(); err != nil {
 		return err
 	}
 	info, err := managedPendingInfo(t.dir.Lstat, t.pending)
-	if err != nil || info == nil || !os.SameFile(identity, info) || t.dir.Remove(t.pending) != nil {
+	if err != nil || info == nil || !os.SameFile(identity, info) {
 		return ReasonStateIO
 	}
 	return nil
 }
 
-func (t *managedRecordTarget) createPending(probe managedPublicationProbe) (*os.File, os.FileInfo, error) {
+func (t *managedRecordTarget) createPending(probe *managedPublicationProbe) (*os.File, os.FileInfo, error) {
 	if err := t.checkDirectory(); err != nil {
 		return nil, nil, err
 	}
@@ -311,11 +321,20 @@ func (t *managedRecordTarget) createPending(probe managedPublicationProbe) (*os.
 		return nil, nil, err
 	}
 	if old != nil {
-		if err := t.removePending(old); err != nil {
+		if err := t.checkPending(old); err != nil {
 			return nil, nil, err
+		}
+		if err := probe.revalidateHolds(); err != nil {
+			return nil, nil, err
+		}
+		if t.dir.Remove(t.pending) != nil {
+			return nil, nil, ReasonStateIO
 		}
 	}
 	if err := t.checkDirectory(); err != nil {
+		return nil, nil, err
+	}
+	if err := probe.revalidateHolds(); err != nil {
 		return nil, nil, err
 	}
 	f, err := t.dir.OpenFile(t.pending, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
@@ -342,7 +361,7 @@ func (t *managedRecordTarget) verifySource(f *os.File, identity os.FileInfo, nam
 	return nil
 }
 
-func (t *managedRecordTarget) syncDirectory(stages *UpdatePublicationStages, probe managedPublicationProbe) error {
+func (t *managedRecordTarget) syncDirectory(stages *UpdatePublicationStages, probe *managedPublicationProbe) error {
 	dir, err := t.dir.Open(".")
 	if err != nil {
 		return ReasonStateIO
@@ -357,6 +376,10 @@ func (t *managedRecordTarget) syncDirectory(stages *UpdatePublicationStages, pro
 		_ = dir.Close()
 		return err
 	}
+	if err := probe.revalidateHolds(); err != nil {
+		_ = dir.Close()
+		return err
+	}
 	syncErr := dir.Sync()
 	stages.ParentSynced = syncErr == nil
 	if closeErr := dir.Close(); syncErr != nil || closeErr != nil {
@@ -365,7 +388,7 @@ func (t *managedRecordTarget) syncDirectory(stages *UpdatePublicationStages, pro
 	return nil
 }
 
-func (t *managedRecordTarget) afterFailure(change managedPublicationChange, stages *UpdatePublicationStages, identity os.FileInfo) managedPublicationOutcome {
+func (t *managedRecordTarget) afterFailure(change managedPublicationChange, stages *UpdatePublicationStages, identity os.FileInfo, probe *managedPublicationProbe) managedPublicationOutcome {
 	current, named, err := t.read()
 	if stages.Check == 0 {
 		stages.Check = change.compare(current, err)
@@ -381,8 +404,9 @@ func (t *managedRecordTarget) afterFailure(change managedPublicationChange, stag
 		return managedPublishedWithError
 	}
 	observed := change.observe(current)
-	if !stages.Renamed && identity != nil && observed == managedUnchanged {
-		_ = t.removePending(identity)
+	if probe.holdErr == nil && !stages.Renamed && identity != nil && observed == managedUnchanged &&
+		t.checkPending(identity) == nil && probe.revalidateHolds() == nil {
+		_ = t.dir.Remove(t.pending)
 	}
 	return observed
 }
@@ -416,18 +440,18 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 	}
 
 	stages.Attempted = true
-	source, identity, err := t.createPending(probe)
+	source, identity, err := t.createPending(&probe)
 	pin := source
 	defer func() {
 		if result != nil {
-			outcome = t.afterFailure(change, stages, identity)
+			outcome = t.afterFailure(change, stages, identity, &probe)
 		}
 		if source != nil {
 			closeErr := source.Close()
 			stages.Closed = closeErr == nil && result == nil
 			if closeErr != nil && result == nil {
 				result = ReasonStateIO
-				outcome = t.afterFailure(change, stages, identity)
+				outcome = t.afterFailure(change, stages, identity, &probe)
 			}
 		}
 		if pin != nil && pin != source {
@@ -444,6 +468,9 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 	if write == nil {
 		write = (*os.File).Write
 	}
+	if err := probe.revalidateHolds(); err != nil {
+		return managedInconclusive, err
+	}
 	n, err := write(source, change.next)
 	stages.FullWrite = n == len(change.next)
 	stages.PartialWrite = n > 0 && !stages.FullWrite
@@ -451,6 +478,9 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 		return managedInconclusive, ReasonStateIO
 	}
 	if err := probe.reach(managedWritten); err != nil {
+		return managedInconclusive, err
+	}
+	if err := probe.revalidateHolds(); err != nil {
 		return managedInconclusive, err
 	}
 	if source.Sync() != nil {
@@ -489,6 +519,9 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 	if err := probe.reach(managedRenameReady); err != nil {
 		return managedInconclusive, err
 	}
+	if err := probe.revalidateHolds(); err != nil {
+		return managedInconclusive, err
+	}
 	if t.dir.Rename(t.pending, t.name) != nil {
 		return managedInconclusive, ReasonStateIO
 	}
@@ -499,7 +532,7 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 	if err := t.verifySource(pin, identity, t.name, len(change.next)); err != nil {
 		return managedInconclusive, err
 	}
-	if err := t.syncDirectory(stages, probe); err != nil {
+	if err := t.syncDirectory(stages, &probe); err != nil {
 		return managedInconclusive, err
 	}
 	if err := probe.reach(managedDirectorySynced); err != nil {

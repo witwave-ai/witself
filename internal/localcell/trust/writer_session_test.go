@@ -160,14 +160,8 @@ func TestUpdateSessionContention(t *testing.T) {
 			pair, err := cell.HoldUpdate(ctx)
 			requireInstallationPublishFixture(t, err)
 			defer func() { requireInstallationPublishFixture(t, pair.Close()) }()
-			checkPair := func(ctx context.Context, physical string) error {
-				if physical != root {
-					return ReasonInstallationInvalid
-				}
-				return pair.RevalidatePair(ctx, root)
-			}
 			if actor != "removal" {
-				err := WithUpdateSession(ctx, record, checkPair, testInstallationID, func(UpdateSession, TrustState) error {
+				err := WithUpdateSession(ctx, record, pair, testInstallationID, func(UpdateSession, TrustState) error {
 					t.Fatal("update reached its callback across the actor's held fence")
 					return nil
 				})
@@ -179,7 +173,7 @@ func TestUpdateSessionContention(t *testing.T) {
 			}
 
 			entered := false
-			requireInstallationPublishFixture(t, WithUpdateSession(ctx, record, checkPair, testInstallationID, func(UpdateSession, TrustState) error {
+			requireInstallationPublishFixture(t, WithUpdateSession(ctx, record, pair, testInstallationID, func(UpdateSession, TrustState) error {
 				entered = true
 				return nil
 			}))

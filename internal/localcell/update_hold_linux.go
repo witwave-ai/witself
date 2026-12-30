@@ -27,6 +27,7 @@ type UpdateHold struct {
 	directories [2]*os.File
 	files       [2]updateHoldPath
 	failure     error
+	attempted   bool
 }
 
 // HoldUpdate makes one attempt to take the complete, existing operation lock
@@ -204,6 +205,20 @@ func (h *UpdateHold) RevalidatePair(ctx context.Context, root string) error {
 		h.failure = h.check(ctx, root)
 	}
 	return h.failure
+}
+
+// MarkPublicationAttempted records authorship for this acquisition.
+func (h *UpdateHold) MarkPublicationAttempted() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.attempted = true
+}
+
+// PublicationAttempted reports whether this acquisition attempted a publication.
+func (h *UpdateHold) PublicationAttempted() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.attempted
 }
 
 // Close releases both locks in reverse acquisition order. It is idempotent.
