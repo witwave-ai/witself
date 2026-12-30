@@ -123,6 +123,26 @@ func TestFrozenRecords(t *testing.T) {
 							checkInstalledFrozenJournal(t, nullData, want)
 						})
 					})
+					if name == "base" {
+						t.Run("device-inode-max", func(t *testing.T) {
+							data := bytes.Replace(data, []byte(`"device":1,"inode":12`),
+								[]byte(`"device":18446744073709551615,"inode":18446744073709551615`), 1)
+							if digestBytes(data) != "674ccafad7965f043333639107ca32b5fd018b0d98c32a8290fd4440a5d86043" {
+								t.Fatal("F1 frozen journal with maximum device and inode differs from its frozen SHA-256")
+							}
+							journal, err := decodeHandoffJournal(data)
+							if err != nil {
+								t.Fatal("F1 frozen journal with maximum device and inode was refused")
+							}
+							want := frozenJournalMeaning("base")
+							receipt := want.Generations["stable-2-0123456789abcdef"].Receipt
+							receipt.Identity.Device, receipt.Identity.Inode = ^uint64(0), ^uint64(0)
+							checkFrozenJournal(t, journal, want)
+							t.Run("installed", func(t *testing.T) {
+								checkInstalledFrozenJournal(t, data, want)
+							})
+						})
+					}
 				}
 			case "name":
 				if validGenerationName(string(data)) != example.Accepted {
@@ -340,6 +360,181 @@ func TestFrozenActivationWritesNullArgs(t *testing.T) {
 	if json.Unmarshal(raw, &written) != nil || string(written.Generations[generation.Name].Receipt.Args) != "null" {
 		t.Fatal("F1 Activate must write null for a host receipt with no arguments")
 	}
+}
+
+// These bytes were captured from InstallGeneration after activating the
+// positive built-dist fixture as UID 1000. Keep them independent of the writers.
+const (
+	frozenManifestDigest    = "2aa3faeb369ea41c6eea9609d52ed0be352c1dbb44cd68908c0c065ed437fd44"
+	frozenEnvelopeDigest    = "22d7baf794a1844c71fd6ca144f815f9e69170eee0de62f79169a0e50b598151"
+	frozenDelegationDigest  = "9277b10d3164c6c1a7537e559c65912eaad7a4f16d5c0305137c4f0af7317cae"
+	frozenRootKeyID         = "67fb196d0f7b25ad22d9016330bcaf538fa8c34dff292208ce7c7a03ba43735c"
+	frozenRootSPKI          = "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA5qnjrMPOTs2ONIX2GB2BXuvcQhbIxOXdbLZMm9/tT3oHiEzKWRyp8Uu7eicOlpsh+selpvsmcGsECiPeo5MTnRKOccDml3HKzGaqWQ+X1ubxDOxa0P7njR7+O0W3JFFhU0Er85acRryU7oP8av3yNCX0tbblTQ5fnyW8lLywfuNnK+zXn1ge9uVBog+7d8CPHWyv0r303pEJbXnYoUu60zNvynaKuEjZpj7HHYv4VgTws6jZkW2DOidBtqp0M/e89Rg3BYwgg9LCZ0zql+QQAcnS0j5NqqQrewadEDlA1hk017DY0sg33L2dKW1VcFOfNVF2ghJHjGccQBni04bMqhINxjHurvzab89Msof5gtHo0Pf6KDtwKY6ZajOFognAMqifoctc8s1PpHSvkD4Xr2ZmCyEa6rR8E6gOqXkg6YlLi5NNeLyVye22MfeRf3mI+j+ar2afwyK8GecszJtocdPucsGEJMroUR3231x/vi8JjdzpoGAxhkU0yYdLvCYFAgMBAAE="
+	frozenDelegatedKey1ID   = "57b97dafb80a61bdcb153151f865b40e5ab8b8d227d3b082936cc9e1018910df"
+	frozenDelegatedKey1SPKI = "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAwjTcorn5NfAIX3ThK7lT1V6bbumB0E7Ak6VopfGY0jNNvuhnn22vMYDjQgWbgJUjPTu4zlommbG8z9lEYNlOE5dByi9t0zm4ZFx7pzoSKbMTWojSAfqPTD1bQLmO8GCwMggX8+xW5g/2uktHRp563rbqTsw9HO0n/9hxvRBhxDU3kCom6PtZnZ/D8PGgbOdgp5xB2x5Yc5/xU41k8xPzWXo0cz+W0YmXCitivlXKklqP6Fc1FZuNkXbcEqSi0LsukPWV0IYAR1HO3xYTetdTNtBTqUd8v6k66ITaX85Cf2f9HBSjsSck93WaCA6EhSioN9CiArNQnQUox8Qri7nZxs1ZokoGB/5o+ZnZeBhx8+Sul6/+QQEU4woWDeJc5ARBDiqQxHIS+8nOuuhANoOmV3FMyOOLK1jxlOb1In03uxWJYGldMFtt2HYsfoF1q9QgcL3Vxlj39f9QV58DLFNjVDFHozLz1tHL6dnFzk1UyBSlGRkGRM9cHqcp+Hv1s6kHAgMBAAE="
+	frozenDelegatedKey2ID   = "78f0b682010a64738b5ea452b4c2317b589e97fb1fdfb967a43fa7b054a44c84"
+	frozenDelegatedKey2SPKI = "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvZK8lgrUY9Dj6s6Mve7ZBQhfuYj1WHxAxB4Dw5/wGfQfJuCtelKhkZLj1smem4CAsd+h+RVBJy01bkVTGKHuXssitVs9rYWIGBi7lKpXghgDU/io22LKQ4dpkwiwFfzbA84Pt2+AmC5joVTK0hsWDyq1SJyvONNdd1NNSRNZqWfVbIVq6T+D5vhaNE62+w5OqtgLKgTAAp3cipUmjlexgJyW3nyFuYDXR7yDpK/pbRYBWK63gP7OtaoZTI+N9xofOIOhC5IWW85uP+L6rZWA4xao4Wy1oODg7jrLvEwORz87EtS9RyfdEyNOFEnUSKIaH85BvbTS/ouBf+XltQFxtBrTOt5nM+UQ4iJqoA2MS6Pg5BQjlS3BWpdAfmoLV8Du4cLFeNXHHcP6ACkp+RXl9SgNPW5+8pDXMWE+N7LNIK0z6RpD9at77FSMPq45kgMHPdN4115l+WIFHLQV4lRrF/tNNWFRFkrASXW50r2d0iAjxk0I8KMeOEKhCMO4VCuXAgMBAAE="
+	frozenDelegatedKey3ID   = "159fa708a0d0a23dc947cf9ee8e0e80efa0516c4ddfeaaa9839e7b438a950566"
+	frozenDelegatedKey3SPKI = "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArXGP56ubJRTbs2SX9vcVWrZHfB9GsXNP75Lx4azO7ETOI0yJkVKLXBSF2qhSz6x/AV8q5HWjwRLnT+AYCAEi9mdRF1ERb2yKUrIQAof1m+S0z8h8IOU8jdFALwxYu8Rc8XWVhWtcO/G3TeiiaEmyafK6rTc3lhrJR3Bm5AcmlBOC3guy7K7xsUsWRkeeg3KySK96sS6Ol7nFRBv/wbGXfvun5WRHuIjDhMrO5mQSNMDYJkop+fPa401Zo/A0YH5dfZAHnvF9YzM0xbZha2BvqmDvhFwERvn7FwrzX3J4dkryR9eGglZGlMaFyKA0p5/C4Tr8G+UFjQ9HH4mclY0zu6rn56TtKEFRfAiurmjWq5cBm4U42I9JNv/TEFyyjD3sB46mwJi5BW18eE++fczOGxsJPHBBZRnmYrI+UOQri8Tg0qOQb2h1K0WfCUlw/c0MT/R2S6rh3ET+e4tj3VOs5gKYLxfHueAFpkGtRWEWNanRYNIaz6hjAGP0SLHpKywjAgMBAAE="
+
+	frozenChannelReceipt = `{` +
+		`"channel":"unmanaged",` +
+		`"owned_paths":[],` +
+		`"installing_identity":"1000",` +
+		`"declared_at":"2026-06-01T00:00:00Z",` +
+		`"revision":1,` +
+		`"component_set":{` +
+		`"manifest_digest":"` + frozenManifestDigest + `",` +
+		`"channel":"stable",` +
+		`"sequence":1,` +
+		`"tag":"v1.2.3"` +
+		`}` +
+		`}`
+	frozenChannelReceiptSHA256        = "fdfbea44e75a63dbb3ab064a0f44c416eebdb90ae79303a15509528bb8e7bbd7"
+	frozenChannelReceiptUnknownSHA256 = "8f852840df814c06abd5739e87264656ea354fe6aaf800737bc446eea9c8b978"
+
+	frozenTrustState = `{` +
+		`"format_version":1,` +
+		`"initial_root_id":"` + frozenRootKeyID + `",` +
+		`"root_sequence":1,` +
+		`"root":{` +
+		`"key_id":"` + frozenRootKeyID + `",` +
+		`"spki":"` + frozenRootSPKI + `"` +
+		`},` +
+		`"root_history":[` +
+		`"` + frozenRootKeyID + `"` +
+		`],` +
+		`"delegation_sequence":1,` +
+		`"delegation_digest":"` + frozenDelegationDigest + `",` +
+		`"delegation":{` +
+		`"format_version":1,` +
+		`"critical":[` +
+		`"kind",` +
+		`"keys"` +
+		`],` +
+		`"kind":"delegation",` +
+		`"root_sequence":1,` +
+		`"delegation_sequence":1,` +
+		`"issued_at":"2026-01-01T00:00:00Z",` +
+		`"expires_at":"2030-01-01T00:00:00Z",` +
+		`"keys":[` +
+		`{` +
+		`"key_id":"` + frozenDelegatedKey1ID + `",` +
+		`"spki":"` + frozenDelegatedKey1SPKI + `"` +
+		`},` +
+		`{` +
+		`"key_id":"` + frozenDelegatedKey2ID + `",` +
+		`"spki":"` + frozenDelegatedKey2SPKI + `"` +
+		`},` +
+		`{` +
+		`"key_id":"` + frozenDelegatedKey3ID + `",` +
+		`"spki":"` + frozenDelegatedKey3SPKI + `"` +
+		`}` +
+		`],` +
+		`"revoked_key_ids":[]` +
+		`},` +
+		`"releases":{` +
+		`"stable":{` +
+		`"sequence":1,` +
+		`"tag":"v1.2.3",` +
+		`"digest":"` + frozenManifestDigest + `",` +
+		`"allowed_targets":null` +
+		`}` +
+		`},` +
+		`"installed":{` +
+		`"` + frozenManifestDigest + `":{` +
+		`"envelope_digest":"` + frozenEnvelopeDigest + `",` +
+		`"key_id":"` + frozenDelegatedKey1ID + `",` +
+		`"root_sequence":1,` +
+		`"delegation_sequence":1,` +
+		`"release_sequence":1,` +
+		`"release_tag":"v1.2.3",` +
+		`"os":"linux",` +
+		`"arch":"amd64",` +
+		`"issued_at":"2026-01-01T00:00:00Z",` +
+		`"expires_at":"2030-01-01T00:00:00Z"` +
+		`}` +
+		`}` +
+		`}`
+	frozenTrustStateSHA256        = "199fa41a7ba7b4902cfbc12bb92d4cd5094c6a35f98663e2aecc63fa5b7d633b"
+	frozenTrustStateUnknownSHA256 = "4c80c4d01173c4a2576a74fa93644412d1a27b5e5e2ac44aba221a8c079786ae"
+)
+
+func TestFrozenHostStartRecords(t *testing.T) {
+	t.Run("channel-receipt", func(t *testing.T) {
+		want := ChannelReceipt{
+			Channel: "unmanaged", OwnedPaths: []string{}, InstallingIdentity: "1000",
+			DeclaredAt: time.Date(2026, time.June, 1, 0, 0, 0, 0, time.UTC), Revision: 1,
+			ComponentSet: &ComponentSetIdentity{ManifestDigest: frozenManifestDigest, Channel: "stable", Sequence: 1, Tag: "v1.2.3"},
+		}
+		checkFrozenHostStartRecord(t, filepath.Join("channel", "receipt.json"),
+			frozenChannelReceipt, frozenChannelReceiptSHA256, frozenChannelReceiptUnknownSHA256, ReadChannelReceipt, want)
+	})
+	t.Run("trust-state", func(t *testing.T) {
+		const issuedAt, expiresAt = "2026-01-01T00:00:00Z", "2030-01-01T00:00:00Z"
+		want := StateSnapshot{
+			FormatVersion: 1, InitialRootID: frozenRootKeyID, RootSequence: 1,
+			Root: PublicKey{KeyID: frozenRootKeyID, SPKI: frozenRootSPKI}, RootHistory: []string{frozenRootKeyID},
+			DelegationSequence: 1, DelegationDigest: frozenDelegationDigest,
+			Delegation: &Delegation{
+				FormatVersion: 1, Critical: []string{"kind", "keys"}, Kind: "delegation",
+				RootSequence: 1, DelegationSequence: 1, IssuedAt: issuedAt, ExpiresAt: expiresAt,
+				Keys: []PublicKey{
+					{KeyID: frozenDelegatedKey1ID, SPKI: frozenDelegatedKey1SPKI},
+					{KeyID: frozenDelegatedKey2ID, SPKI: frozenDelegatedKey2SPKI},
+					{KeyID: frozenDelegatedKey3ID, SPKI: frozenDelegatedKey3SPKI},
+				},
+				RevokedKeyIDs: []string{},
+			},
+			Releases: map[string]ReleaseRecord{
+				"stable": {Sequence: 1, Tag: "v1.2.3", Digest: frozenManifestDigest},
+			},
+			Installed: map[string]InstalledRecord{
+				frozenManifestDigest: {
+					EnvelopeDigest: frozenEnvelopeDigest, KeyID: frozenDelegatedKey1ID,
+					RootSequence: 1, DelegationSequence: 1, ReleaseSequence: 1, ReleaseTag: "v1.2.3",
+					OS: "linux", Arch: "amd64", IssuedAt: issuedAt, ExpiresAt: expiresAt,
+				},
+			},
+		}
+		checkFrozenHostStartRecord(t, filepath.Join("trust", "trust-state.json"),
+			frozenTrustState, frozenTrustStateSHA256, frozenTrustStateUnknownSHA256, ReadInstallationTrust, want)
+	})
+}
+
+func checkFrozenHostStartRecord[T any](t *testing.T, name, fixture, sha256, unknownSHA256 string, read func(string) (T, error), want T) {
+	t.Helper()
+	write := func(t *testing.T, record, digest string) string {
+		t.Helper()
+		data := []byte(record)
+		if digestBytes(data) != digest {
+			t.Fatal("F1 host-start record differs from its frozen SHA-256")
+		}
+		root := newFrozenRecordInstallation(t)
+		if err := os.WriteFile(filepath.Join(root, name), data, 0600); err != nil {
+			t.Fatal("F1 could not write the fixture host-start record")
+		}
+		return root
+	}
+	t.Run("accepted", func(t *testing.T) {
+		root := write(t, fixture, sha256)
+		got, err := read(root)
+		if err != nil {
+			t.Fatalf("F1 frozen host-start record was refused: %s", reasonOf(err))
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatal("F1 host-start record values differ from the frozen bytes")
+		}
+	})
+	t.Run("unknown-member", func(t *testing.T) {
+		record := strings.TrimSuffix(fixture, "}") + `,"unknown_member":true}`
+		root := write(t, record, unknownSHA256)
+		got, err := read(root)
+		var zero T
+		if err != ReasonStateInvalid || !reflect.DeepEqual(got, zero) {
+			t.Fatalf("F1 frozen host-start record with an unknown member must return state_invalid and a zero value, got reason %q", reasonOf(err))
+		}
+	})
 }
 
 func frozenExampleBytes(t *testing.T, bases map[string]string, example frozenRecordExample) []byte {

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +26,27 @@ const localDatabaseName = "witself"
 // empty certificate name matters: the driver reads ~/.postgresql/root.crt even
 // without TLS and refuses the connection when that file cannot be read.
 const localDatabaseQuery = "sslmode=disable&sslrootcert="
+
+func localDatabaseURL(port int, database, role, password string, migrator bool) string {
+	dsn := url.URL{Scheme: "postgres", Host: addr(port), Path: "/" + database,
+		User: url.UserPassword(role, password), RawQuery: localDatabaseQuery}
+	if migrator {
+		dsn.RawQuery += localMigrationOptions
+	}
+	return dsn.String()
+}
+
+// ClearPostgresEnvironment removes PostgreSQL settings inherited from the login.
+// A connection string alone cannot cancel PGSERVICE, which pgx can resolve from
+// the environment before opening the cell's loopback connection.
+func ClearPostgresEnvironment() {
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "PG") || (runtime.GOOS == "windows" && strings.HasPrefix(strings.ToUpper(name), "PG")) {
+			_ = os.Unsetenv(name)
+		}
+	}
+}
 
 // Binaries are explicit caller-supplied executable locations. Nothing is downloaded.
 type Binaries struct {

@@ -228,6 +228,23 @@ func TestHostDecision(t *testing.T) {
 		got, err := claim.observe(t.Context(), f.root)
 		requireRunningRefusal(t, "D1 active argument in full observation", got, err, ReasonPayloadIdentity)
 	})
+	t.Run("damaged_channel_before_active_arguments", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		editHostStartJournal(t, f, func(j *HandoffJournal) {
+			j.Generations[f.generation.Name].Receipt.Args = []string{"argument"}
+		})
+		channel := filepath.Join(f.root, "channel", "receipt.json")
+		if os.WriteFile(channel, []byte(`{"format_version":99}`), 0600) != nil {
+			t.Fatal("could not damage the channel receipt")
+		}
+		image, err := readHostIdentity(f.host)
+		if err != nil {
+			t.Fatal("could not read the fixture host")
+		}
+		claim := runningHostClaim{generation: f.generation.Name, executable: f.host, image: image}
+		got, err := claim.observe(t.Context(), f.root)
+		requireRunningRefusal(t, "damaged channel with active receipt arguments", got, err, ReasonStateInvalid)
+	})
 }
 
 func hostDecisionFixture(t *testing.T) (string, runningHostClaim, runningHostClaim, runningHostClaim) {
@@ -521,9 +538,11 @@ func TestHostDecisionAcrossFullObservation(t *testing.T) {
 	for _, row := range []struct {
 		name               string
 		changeLoadedDigest bool
+		changeLoadedSize   bool
 	}{
 		{name: "matching_image"},
 		{name: "different_image", changeLoadedDigest: true},
+		{name: "different_size", changeLoadedSize: true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			root, own, _, _ := hostDecisionFixture(t)
@@ -548,6 +567,10 @@ func TestHostDecisionAcrossFullObservation(t *testing.T) {
 				data[0] ^= 1
 				own.image.Digest = digestBytes(data)
 				journal.Generations[own.generation].Receipt.Identity.Digest = own.image.Digest
+			}
+			if row.changeLoadedSize {
+				own.image.Size++
+				journal.Generations[own.generation].Receipt.Identity.Size = own.image.Size
 			}
 			first, err := encodeHandoffJournal(journal)
 			if err != nil || os.WriteFile(path, first, 0600) != nil {
@@ -576,8 +599,8 @@ func TestHostDecisionAcrossFullObservation(t *testing.T) {
 			if exchanges != 1 {
 				t.Fatalf("P1 journal exchanged %d times, want 1 between observations", exchanges)
 			}
-			if row.changeLoadedDigest {
-				requireRunningRefusal(t, "P1 different loaded image", got, err, ReasonPayloadIdentity)
+			if row.changeLoadedDigest || row.changeLoadedSize {
+				requireRunningRefusal(t, "P1 "+row.name, got, err, ReasonPayloadIdentity)
 			} else if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("P1 matching loaded image differs from the full observation: %s", reasonOf(err))
 			}

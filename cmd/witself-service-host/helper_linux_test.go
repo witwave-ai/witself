@@ -83,6 +83,51 @@ func TestHostEntryClosed(t *testing.T) {
 	}
 }
 
+func TestHostPostgresEnvironment(t *testing.T) {
+	const fixtureMarker = "WITSELF_TEST_HOST_POSTGRES_ENVIRONMENT"
+	if os.Getenv(fixtureMarker) == "1" {
+		if code := run(nil, os.Stdout, os.Stderr); code != 0 {
+			t.Fatal("staged service host did not shut down cleanly")
+		}
+		for _, name := range []string{"PGSERVICE", "PGSERVICEFILE"} {
+			if _, present := os.LookupEnv(name); present {
+				t.Fatalf("service host retained %s", name)
+			}
+		}
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal("could not locate the service host test binary")
+	}
+	t.Setenv("WITSELF_RUNTIME", "local")
+	fixture, _ := stageHost(t, executable, false)
+	var clean hostResult
+	for _, mode := range []string{"clean", "polluted"} {
+		t.Run(mode, func(t *testing.T) {
+			environment := append(hostEnvironment(t, "local"), fixtureMarker+"=1")
+			if mode == "polluted" {
+				environment = append(environment, "PGSERVICE=missing-cell-service", "PGSERVICEFILE="+filepath.Join(t.TempDir(), "missing.conf"))
+			}
+			child := startStagedHostWith(t, fixture.host, environment, []string{"-test.run=^TestHostPostgresEnvironment$"}, fixture.root)
+			waitForStopped(t, fixture, child)
+			if child.command.Process.Signal(syscall.SIGTERM) != nil {
+				t.Fatal("could not signal stopped host")
+			}
+			result := child.wait(t)
+			if result.code != 0 {
+				t.Fatalf("staged host subprocess failed: %s%s", result.stdout, result.stderr)
+			}
+			if mode == "clean" {
+				clean = result
+			} else {
+				assertHostResult(t, result, clean.code, clean.stdout, clean.stderr)
+			}
+			requireHostLockFree(t, fixture.root)
+		})
+	}
+}
+
 func TestHostEntryHelperBinding(t *testing.T) {
 	binary := buildHost(t)
 	fixture, alternate := stageHost(t, binary, true)

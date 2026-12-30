@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 
+	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/hostentry"
 	"github.com/witwave-ai/witself/internal/version"
 )
@@ -34,5 +35,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "witself-service-host: local runtime required")
 		return 4
 	}
+	localcell.ClearPostgresEnvironment()
 	return launch(stderr)
 }

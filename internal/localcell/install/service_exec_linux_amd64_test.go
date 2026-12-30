@@ -25,9 +25,14 @@ import (
 func buildServiceBinary(t *testing.T, name string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", path, "./cmd/"+name)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	build := exec.CommandContext(ctx, "go", "build", "-o", path, "./cmd/"+name)
 	build.Dir = "../../.."
 	if build.Run() != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("build %s: %v", name, ctx.Err())
+		}
 		t.Fatal("could not build " + name)
 	}
 	return path
@@ -339,21 +344,38 @@ func TestServiceExec(t *testing.T) {
 			if name == "lease-blocked" {
 				removeMust(t, os.MkdirAll(filepath.Join(r.Root, "service", "lease.json"), 0700))
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, cli, "local", "start", "--root", r.Root)
+			cmd := exec.Command(cli, "local", "start", "--root", r.Root)
+			cmd.WaitDelay = 45 * time.Second
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			removeMust(t, cmd.Start())
 			defer func() {
 				if cmd.ProcessState == nil {
-					_ = cmd.Process.Kill()
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 					_ = cmd.Wait()
 				}
 			}()
+			waitExit := func(phase string) error {
+				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- cmd.Wait() }()
+				select {
+				case err := <-done:
+					if errors.Is(err, exec.ErrWaitDelay) {
+						_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					}
+					return err
+				case <-ctx.Done():
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					<-done
+					t.Fatal("timed out waiting for " + phase)
+					return ctx.Err()
+				}
+			}
 			if name == "lease-blocked" {
-				if cmd.Wait() == nil || cmd.ProcessState.ExitCode() != 8 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "service failed") {
+				if waitExit("lease refusal") == nil || cmd.ProcessState.ExitCode() != 8 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "service failed") {
 					t.Fatal("admitted lease failure must exit 8 without receipt")
 				}
 				serviceGuards(t, r.Root, false, false)
@@ -362,13 +384,16 @@ func TestServiceExec(t *testing.T) {
 			pid := cmd.Process.Pid
 			cell, err := localcell.New(localcell.Config{Root: r.Root, Timeout: time.Second})
 			removeMust(t, err)
-			serviceWait(ctx, t, "idle foreground", func() bool {
-				if socketPeer(ctx, r.Root) != pid {
+			readyCtx, cancelReady := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancelReady()
+			serviceWait(readyCtx, t, "idle foreground", func() bool {
+				if socketPeer(readyCtx, r.Root) != pid {
 					return false
 				}
-				h, err := cell.Control(ctx, "observe")
+				h, err := cell.Control(readyCtx, "observe")
 				return err == nil && !h.WorkInFlight
 			})
+			cancelReady()
 			serviceLease(t, r.Root, pid, removeID)
 			proc := filepath.Join("/proc", strconv.Itoa(pid))
 			target, err := os.Readlink(filepath.Join(proc, "exe"))
@@ -383,7 +408,7 @@ func TestServiceExec(t *testing.T) {
 				checkBusyReceipt(t, cli, r, runningHostMessage)
 			})
 			removeMust(t, syscall.Kill(-pid, syscall.SIGINT))
-			if cmd.Wait() != nil || stdout.Len() != 0 {
+			if waitExit("foreground shutdown") != nil || stdout.Len() != 0 {
 				t.Fatalf("group INT exit %d or receipt", cmd.ProcessState.ExitCode())
 			}
 			if _, err := os.Lstat(filepath.Join(r.Root, "service/control.sock")); !errors.Is(err, os.ErrNotExist) {

@@ -23,6 +23,7 @@ import (
 	"github.com/witwave-ai/witself/internal/id"
 	"github.com/witwave-ai/witself/internal/legacyrunnercleanup"
 	"github.com/witwave-ai/witself/internal/local"
+	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/placement"
 	"github.com/witwave-ai/witself/internal/textsafe"
 	"github.com/witwave-ai/witself/internal/token"
@@ -231,6 +232,7 @@ func run(args []string) int {
 	case "tui":
 		return tuiCmd(args[1:])
 	case "local":
+		localcell.ClearPostgresEnvironment()
 		return localCmd(args[1:])
 	case "help", "--help", "-h":
 		usage(os.Stdout)

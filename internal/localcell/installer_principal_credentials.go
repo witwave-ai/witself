@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
-	"net/url"
 	"os"
 	"reflect"
 	"runtime"
@@ -30,6 +29,11 @@ const (
 )
 
 const installerMigratorRole = "witself_sync_migrator"
+
+// Goose opens new physical connections from the DSN, so the startup option
+// applies owner custody to every connection. PostgreSQL URI consumers preserve
+// literal plus signs, so the option uses a percent-escaped space.
+const localMigrationOptions = "&options=-c%20role%3D" + string(store.SyncPrincipalOwner)
 
 // openPrincipalCredentialFile permits replacement tests at the inspected-file open boundary.
 // The read open avoids blocking on a FIFO and can wait out a conflicting lease
@@ -240,17 +244,5 @@ func (c *Cell) principalDSN(ctx context.Context, m *Manifest, purpose credential
 	if err != nil {
 		return "", err
 	}
-	dsn := url.URL{Scheme: "postgres", Host: addr(m.Ports.Postgres), Path: "/" + localDatabaseName,
-		User: url.UserPassword(role, password), RawQuery: localDatabaseQuery}
-	if purpose == credentialMigrator {
-		// Goose opens new physical connections from this DSN. The startup option
-		// applies owner custody to every connection, not just the initial pool.
-		query := dsn.Query()
-		query.Set("options", "-c role="+string(store.SyncPrincipalOwner))
-		// PostgreSQL URI parameters use percent escapes; pgx/libpq preserve a
-		// literal plus rather than decoding form-encoded spaces. A plus here
-		// would make PostgreSQL interpret the startup parameter as "+role".
-		dsn.RawQuery = strings.ReplaceAll(query.Encode(), "+", "%20")
-	}
-	return dsn.String(), nil
+	return localDatabaseURL(m.Ports.Postgres, localDatabaseName, role, password, purpose == credentialMigrator), nil
 }

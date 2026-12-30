@@ -249,7 +249,7 @@ func localRepairEntry(got install.RepairResult) string {
 		}
 		return "The name " + got.Entry.Leaf + where + ", so this command did not replace it. Remove it by hand, and then run this command again."
 	case install.RepairCauseReinstall:
-		return "The installation's trust records are older than the installation, so its entry cannot be checked. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
+		return "The installation's trust records and its installation record do not fit together, so its entry cannot be checked. Remove the installation with witself local remove, and then install again. The removal deletes the database and every checkpoint below recovery/."
 	case install.RepairCauseUnreadable:
 		// The service record is read to judge a record binding.json that is
 		// missing or damaged, so it can be the one that could not be read.
