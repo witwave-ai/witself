@@ -486,6 +486,7 @@ func TestPairImports(t *testing.T) {
 		"claim.go":      {"slices", "strings"},
 		"discard.go":    nil,
 		"identifier.go": {"math", "strings"},
+		"land.go":       {"bytes", "encoding/json", "path", "strings", "unicode/utf8"},
 		"owner.go":      {"strconv", "strings"},
 		"pair.go":       {"slices", "strconv", "strings"},
 		"projection.go": nil,
@@ -531,6 +532,9 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const progress = "internal/localcell/update_progress.go"
 	const sweep = "internal/localcell/trust/update_sweep_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
+	const landing = "internal/localcell/update/land.go"
+	const landRunner = "internal/localcell/update_land_linux.go"
+	const landStore = "internal/localcell/update_store.go"
 	entries := map[string][]string{
 		"ConsentToDiscard":    {discard},
 		"AdmitDiscard":        {discard},
@@ -546,6 +550,15 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"SweepPlace":          {claim, claimStore, sweep},
 		"AtTicket":            {claim, sweep},
 		"PayloadTemporary":    {claim, sweep},
+	}
+	for _, name := range strings.Fields(`
+		MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding
+		LandingPlace LandUnreadable LandAbsent LandOld LandNew LandOther
+		LandingSync LandRootSynced LandSourceSynced LandCopySynced LandingObservation
+		LandingStep LandRefuse LandMoveFirst LandSyncFirst LandMoveSecond LandSyncSecond Landed
+		LandingRefusal ErrMoveTicket ErrLandingUnreadable ErrLandingArrangement ErrLandingSyncProof
+	`) {
+		entries[name] = []string{landing, landRunner, landStore}
 	}
 	repo := os.DirFS("../../..")
 	fset := token.NewFileSet()

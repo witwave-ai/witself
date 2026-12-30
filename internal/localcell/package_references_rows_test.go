@@ -65,6 +65,12 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_process_linux.go:logOutsideLaunch:openUpdateProcessLog"}},
 	{"update_postgres_peer_outside_dial", [][4]string{{"update_postgres_linux.go", "append", "", "\nvar peerOutsideDial = unix.GetsockoptUcred\n"}},
 		[]string{"ref:update_postgres_linux.go:peerOutsideDial:golang.org/x/sys/unix.GetsockoptUcred"}},
+	{"update_land_rename_elsewhere", [][4]string{{"update_land_linux.go", "append", "", "\nvar renameOutsideLanding = unix.Renameat2\n"}},
+		[]string{"ref:update_land_linux.go:renameOutsideLanding:golang.org/x/sys/unix.Renameat2"}},
+	{"update_land_open_elsewhere", [][4]string{{"update_land_linux.go", "append", "", "\nvar openOutsideLanding = unix.Openat2\n"}},
+		[]string{"ref:update_land_linux.go:openOutsideLanding:golang.org/x/sys/unix.Openat2"}},
+	{"update_land_mkdir_elsewhere", [][4]string{{"update_land_linux.go", "append", "", "\nvar mkdirOutsideLanding = unix.Mkdirat\n"}},
+		[]string{"ref:update_land_linux.go:mkdirOutsideLanding:golang.org/x/sys/unix.Mkdirat"}},
 	{"update_cold_pair_as_host", [][4]string{{"update_cold_linux.go", "append", "", "\nvar _ = updateColdSource{hostSession: updateColdPairHold(nil)}\n"}},
 		[]string{"types:linux:update_cold_linux.go"}},
 	{"update_cold_host_as_pair", [][4]string{{"update_cold_linux.go", "append", "", "\nvar _ = updateColdSource{hold: updateColdHostSession(nil)}\n"}},
@@ -357,6 +363,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const discard = "internal/localcell/update/discard.go"
 	const permit = "internal/localcell/update_permit.go"
 	const claim = "internal/localcell/update/claim.go"
+	const land = "internal/localcell/update/land.go"
 	const bridge = "internal/localcell/update/bridge/bridge.go"
 	const projection = "internal/localcell/trust/update_project_linux.go"
 	const publication = "internal/localcell/trust/managed_publication_unix.go"
@@ -486,6 +493,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						case "ValidOperationIdentifier":
 							referenced = !binding && !evidence && (path != bridge || owner != "Handoff") &&
 								(path != plan || owner != "(updatePlan).validUpdatePlan") &&
+								(path != land || owner != "(MoveTicket).Valid") &&
 								(path != claim || owner != "(StageClaim).Valid" && owner != "(StageTicket).Valid") &&
 								(path != discard || owner != "ConsentToDiscard")
 						case "ValidAttemptIdentifier":

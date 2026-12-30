@@ -143,6 +143,7 @@ openUpdateCapacityEntry publishUpdateReserveRecord publishUpdatePrivateRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).removeUpdateCopy (updateStore).withUpdateCopy (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
+openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -858,6 +859,14 @@ update_hold_linux.go
 	(*Cell).HoldUpdateForStart (*Cell).holdUpdate
 	(*Cell).holdUpdate (*UpdateHold).check acquireLock os.OpenFile
 	(*UpdateHold).RevalidatePair (*UpdateHold).check
+update_land_linux.go
+	import context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os
+	(updateLanding).finishUpdateLanding golang.org/x/sys/unix.Mkdirat golang.org/x/sys/unix.Renameat2 openUpdateLandDir
+	(updateLanding).observeUpdateLand openUpdateLandDir
+	(updateLanding).recheckUpdateLandParents openUpdateLandParents
+	openUpdateLandDir golang.org/x/sys/unix.Openat2 os.NewFile
+	openUpdateLandParents openUpdateLandDir
+	runUpdateLanding openUpdateLandParents
 update_log.go
 	import bytes context crypto/sha256 encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath strings sync time
 	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).updateFenceAbsent (*UpdateHold).RevalidatePair (*os.File).Truncate (*os.File).Write (updateStore).checkUpdateStore openRegularWriter syncDirectory writeUpdateJournalBytes
@@ -970,6 +979,7 @@ update_store.go
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).checkUpdateStore (updateColdSource).checkUpdateColdHolds (updateStageInstallationHold).RevalidateInstallation newUpdateStore privateDir
+	(updateStore).landUpdateData (updateStore).checkUpdateStore readUpdateStoreBytes runUpdateLanding
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).readUpdatePreparationSet os.Mkdir publishUpdatePrivateRecord readUpdateStoreBytes syncDirectory x2
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory

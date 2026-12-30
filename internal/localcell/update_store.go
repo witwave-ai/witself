@@ -502,3 +502,25 @@ func publishUpdatePrivateRecord(dir, name string, data []byte, syncDir func() er
 	})
 	effect("directory-sync", syncDir)
 }
+
+func (s updateStore) landUpdateData(ctx context.Context, ticket update.MoveTicket, inventory updateLandInventory, hooks updateLandHooks) error {
+	check := func(ctx context.Context) error {
+		if s.cell == nil || s.cold == nil || ticket.InstallationID != s.scope.InstallationID || ticket.Root != s.scope.Root {
+			return errUpdateLandScope
+		}
+		fence, fenceErr := s.cell.readMaintenanceFence(ctx)
+		raw, err := readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, "move.json"))
+		observed, decodeErr := update.ReadMoveTicket(raw)
+		if fenceErr != nil || fence == nil || fence.OperationID != ticket.OperationID || fence.Generation != ticket.Generation ||
+			err != nil || decodeErr != nil || observed != ticket || !s.checkUpdateStore(ctx) {
+			return errUpdateLandScope
+		}
+		return nil
+	}
+	err := runUpdateLanding(ctx, ticket, inventory, check, hooks)
+	if errors.Is(err, errUpdateLandSync) || errors.Is(err, errUpdateLandRename) {
+		// A second sync by this holder could report a lost write as durable.
+		s.hold.failUpdatePublication(err)
+	}
+	return err
+}

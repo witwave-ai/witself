@@ -288,6 +288,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_owner.go:(*Cell).readUpdateStableOwner":               "loadUpdateStableOwner",
 	"update_owner.go:openUpdateOwnerRecord":                       "openRegularBy",
 	"update_store.go:(updateStore).checkUpdateStore":              "RevalidateInstallation checkUpdateColdHolds newUpdateStore",
+	"update_store.go:(updateStore).landUpdateData":                "checkUpdateStore readMaintenanceFence readUpdateStoreBytes",
 	"update_store.go:(updateStore).ensureUpdateStoreRecord":       "checkUpdateStore checkUpdateStore checkUpdateStore readUpdateStoreBytes readUpdateStoreBytes writeUpdateStoreRecord",
 	"update_store.go:(*updateStore).publishUpdatePreparation":     "checkUpdateStore checkUpdateStore checkUpdateStore readUpdatePreparationSet readUpdateStoreBytes",
 	"update_store.go:(*updateStore).spendUpdateGeneration":        "canInitializeUpdateCounter checkUpdateStore checkUpdateStore checkUpdateStore readUpdateStoreBytes writeUpdateStoreRecord writeUpdateStoreRecord",
@@ -749,6 +750,17 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						"update_copy_linux.go:(*updateCopySession).giveBack/shrinkUpdateReserve",
 						"update_copy_linux.go:(*updateCopySession).verifySource/checkUpdateColdAfterCopy":
 						own = leaseWaitBoundContext(info, holder, call, "ctx := c.ctx")
+					case "update_store.go:(updateStore).landUpdateData/checkUpdateStore",
+						"update_store.go:(updateStore).landUpdateData/readMaintenanceFence",
+						"update_store.go:(updateStore).landUpdateData/readUpdateStoreBytes":
+						own = false
+						ast.Inspect(holder.Body, func(node ast.Node) bool {
+							literal, ok := node.(*ast.FuncLit)
+							if ok && literal.Pos() < call.Pos() && call.End() < literal.End() {
+								own = leaseWaitOwnTyped(info, &ast.FuncDecl{Type: literal.Type}, call.Args) && !leaseWaitExposed(info, literal, call.Args)
+							}
+							return true
+						})
 					case "service_supervisor.go:(*Cell).Run/acquireServiceLeaseWithBoot", "lifecycle.go:(*Cell).Start/account":
 						// Run's exact closure and its dispatch with Run's own ctx are also pinned in maintenanceHostSupervisorPins;
 						// Start's account step passes the step's own context, its innermost literal's.
@@ -1509,6 +1521,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_copy_session_detached", "update_copy_linux.go", "c := updateCopySession{ctx: ctx,", "c := updateCopySession{ctx: context.Background(),", "lease_wait_carry"},
 		{"update_copy_fence_detached", "update_copy_linux.go", "return readUpdateColdRecord(ctx, name, dst)", "return readUpdateColdRecord(context.Background(), name, dst)", "lease_wait_placeholder:update_copy_linux.go:(*updateCopySession).checkCopyHolds"},
 		{"update_reserve_pin_detached", "update_reserve_linux.go", "r.pinReserveFile(ctx, name, settle)", "r.pinReserveFile(context.Background(), name, settle)", "lease_wait_placeholder:update_reserve_linux.go:(*updateReserveSession).observeReserve"},
+		{"update_landing_ticket_detached", "update_store.go", `readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, "move.json"))`,
+			`readUpdateStoreBytes(context.Background(), s.cell.path("journal", "updates", ticket.OperationID, "move.json"))`, "lease_wait_live:update_store.go:(updateStore).landUpdateData"},
 		{"endpoint_cleanup_attached", "service_control.go", "c.removeServiceControlEndpoint(context.WithoutCancel(ctx))", "c.removeServiceControlEndpoint(ctx)", "lease_wait_live:service_control.go:(*Cell).serveServiceControlForPlatform"},
 		{"wait_any_error", "files_other.go", "!errors.Is(err, syscall.EWOULDBLOCK)", "false", "lease_wait_body"},
 		{"wait_no_lstat", "files_other.go", "info, statErr := lstat(path); statErr != nil || !info.Mode().IsRegular() || ", "", "lease_wait_body"},

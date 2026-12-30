@@ -775,3 +775,62 @@ func TestUpdateStorePreparationRereadsSyncedRecords(t *testing.T) {
 		t.Fatalf("writer acknowledged different settled preparation bytes: %v", err)
 	}
 }
+
+func TestUpdateStoreLandingRequiresBoundTicket(t *testing.T) {
+	for _, name := range []string{"host", "installation", "root", "fence", "operation", "generation", "missing_ticket", "different_ticket", "noncanonical_ticket"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateLandFixture(t)
+			ticket := f.ticket
+			movePath := filepath.Join(f.parent, "move.json")
+			fencePath := f.store.cell.path("journal", "maintenance.json")
+			fence, err := f.store.cell.readMaintenanceFence(t.Context())
+			updateHoldCheck(t, err)
+			switch name {
+			case "host":
+				f.store.cold = nil
+			case "installation", "root":
+				if name == "installation" {
+					ticket.InstallationID = "other-installation"
+				} else {
+					root := t.TempDir()
+					updateHoldCheck(t, os.Chmod(root, 0o700))
+					foreign := new(updateLandFixture)
+					foreign.setUpDisk(t, root, ticket.OperationID)
+					ticket.Root = root
+				}
+				raw, err := ticket.Canonical()
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(movePath, raw, 0o600))
+			case "fence":
+				updateHoldCheck(t, os.Remove(fencePath))
+			case "operation", "generation":
+				if name == "operation" {
+					fence.OperationID = "other-operation"
+				} else {
+					fence.Generation++
+				}
+				updateHoldCheck(t, os.WriteFile(fencePath, updateMaintenanceBytes(*fence), 0o600))
+			case "missing_ticket":
+				updateHoldCheck(t, os.Remove(movePath))
+			case "different_ticket":
+				other := ticket
+				other.Target.ServerVersion = "other server measurement"
+				raw, err := other.Canonical()
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(movePath, raw, 0o600))
+			case "noncanonical_ticket":
+				updateHoldCheck(t, os.WriteFile(movePath, append(bytes.Clone(f.ticketBytes), '\n'), 0o600))
+			}
+			err = f.store.landUpdateData(t.Context(), ticket, updateLandFixtureInventory, updateLandHooks{
+				apply: func(string, func() error) error {
+					t.Fatal("unbound ticket reached a filesystem effect")
+					return nil
+				},
+			})
+			if !errors.Is(err, errUpdateLandScope) {
+				t.Fatalf("unbound ticket returned %v, want scope refusal", err)
+			}
+			f.assertArrangement(t, updateLandFixtureArrangements[0])
+		})
+	}
+}
