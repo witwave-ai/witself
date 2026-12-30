@@ -372,6 +372,17 @@ jobs:
           parser_exit=0
           node scripts/ci-go-test-json-check.mjs --input "$proof_json" --diagnose --require TestRealLifecycle,TestRealLifecycle/InstallStartRestartRemove,TestRealLifecycle/TwoCellsAreIndependent,TestRealLifecycle/InterruptedStartRepair,TestRealLifecycle/WaitsForReadiness,TestRealLifecycle/InstallerPrincipals,TestRealLifecycle/RetainedReinstall,TestRealLifecycle/Checkpoint,TestRealLifecycle/CheckpointCommand || parser_exit=$?
           if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi
+      - name: Prove restricted update probe on PostgreSQL sixteen
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}/lc-pg16/testtmp
+        run: |
+          proof_json="$RUNNER_TEMP/lc-pg16/restricted-probe-proof.json"
+          go_exit=0
+          go test -json ./cmd/witself-server -run '^TestUpdateRestrictedProbePostgres$' -count=1 -timeout=15m > "$proof_json" 2>&1 || go_exit=$?
+          parser_exit=0
+          node scripts/ci-go-test-json-check.mjs --input "$proof_json" --package github.com/witwave-ai/witself/cmd/witself-server --require TestUpdateRestrictedProbePostgres,TestUpdateRestrictedProbePostgres/happy,TestUpdateRestrictedProbePostgres/wrong_start,TestUpdateRestrictedProbePostgres/wrong_account,TestUpdateRestrictedProbePostgres/missing_sync,TestUpdateRestrictedProbePostgres/under_granted,TestUpdateRestrictedProbePostgres/expired,TestUpdateRestrictedProbePostgres/aggregate_resolution,TestUpdateRestrictedProbePostgres/wrong_marker,TestUpdateRestrictedProbePostgres/sequence,TestUpdateRestrictedProbePostgres/type_resolution,TestUpdateRestrictedProbePostgres/transaction_open,TestUpdateRestrictedProbePostgres/transaction_failed,TestUpdateRestrictedProbePostgres/tcp_address || parser_exit=$?
+          if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi
       - name: Prove native service restart or record adapter capability
         shell: bash
         env:
@@ -657,6 +668,17 @@ jobs:
           go test -json ./internal/localcell -run '^TestRealLifecycle$' -count=1 -timeout=15m > "$proof_json" 2>&1 || go_exit=$?
           parser_exit=0
           node scripts/ci-go-test-json-check.mjs --input "$proof_json" --diagnose --require TestRealLifecycle,TestRealLifecycle/InstallStartRestartRemove,TestRealLifecycle/TwoCellsAreIndependent,TestRealLifecycle/InterruptedStartRepair,TestRealLifecycle/WaitsForReadiness,TestRealLifecycle/InstallerPrincipals,TestRealLifecycle/RetainedReinstall,TestRealLifecycle/Checkpoint,TestRealLifecycle/CheckpointCommand || parser_exit=$?
+          if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi
+      - name: Prove restricted update probe on PostgreSQL sixteen
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}/lc-pg16/testtmp
+        run: |
+          proof_json="$RUNNER_TEMP/lc-pg16/restricted-probe-proof.json"
+          go_exit=0
+          go test -json ./cmd/witself-server -run '^TestUpdateRestrictedProbePostgres$' -count=1 -timeout=15m > "$proof_json" 2>&1 || go_exit=$?
+          parser_exit=0
+          node scripts/ci-go-test-json-check.mjs --input "$proof_json" --package github.com/witwave-ai/witself/cmd/witself-server --require TestUpdateRestrictedProbePostgres,TestUpdateRestrictedProbePostgres/happy,TestUpdateRestrictedProbePostgres/wrong_start,TestUpdateRestrictedProbePostgres/wrong_account,TestUpdateRestrictedProbePostgres/missing_sync,TestUpdateRestrictedProbePostgres/under_granted,TestUpdateRestrictedProbePostgres/expired,TestUpdateRestrictedProbePostgres/aggregate_resolution,TestUpdateRestrictedProbePostgres/wrong_marker,TestUpdateRestrictedProbePostgres/sequence,TestUpdateRestrictedProbePostgres/type_resolution,TestUpdateRestrictedProbePostgres/transaction_open,TestUpdateRestrictedProbePostgres/transaction_failed,TestUpdateRestrictedProbePostgres/tcp_address || parser_exit=$?
           if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi
       - name: Prove native service restart or record adapter capability
         shell: bash

@@ -1071,6 +1071,27 @@ const macosArm64Row = {platform: 'macos-arm64', target: 'macos-arm64', runner: '
 // Every platform that provisions PostgreSQL sixteen, in either job.
 const unixPostgresPlatforms = [...unixRows, macosArm64Row].map(row => row.platform);
 const lifecycleRequired = 'TestRealLifecycle,TestRealLifecycle/InstallStartRestartRemove,TestRealLifecycle/TwoCellsAreIndependent,TestRealLifecycle/InterruptedStartRepair,TestRealLifecycle/WaitsForReadiness,TestRealLifecycle/InstallerPrincipals,TestRealLifecycle/RetainedReinstall,TestRealLifecycle/Checkpoint,TestRealLifecycle/CheckpointCommand';
+const restrictedProbeStage = 'Prove restricted update probe on PostgreSQL sixteen';
+const restrictedProbePackage = 'github.com/witwave-ai/witself/cmd/witself-server';
+const restrictedProbeParent = 'TestUpdateRestrictedProbePostgres';
+const restrictedProbeRows = [restrictedProbeParent, ...[
+  'happy', 'wrong_start', 'wrong_account', 'missing_sync', 'under_granted', 'expired', 'aggregate_resolution',
+  'wrong_marker', 'sequence', 'type_resolution', 'transaction_open', 'transaction_failed', 'tcp_address',
+].map(child => `${restrictedProbeParent}/${child}`)];
+const restrictedProbeFile = 'lc-pg16/restricted-probe-proof.json';
+const restrictedProbeRun = [
+  `proof_json="$RUNNER_TEMP/${restrictedProbeFile}"`,
+  'go_exit=0',
+  "go test -json ./cmd/witself-server -run '^TestUpdateRestrictedProbePostgres$' -count=1 -timeout=15m > \"$proof_json\" 2>&1 || go_exit=$?",
+  'parser_exit=0',
+  `node scripts/ci-go-test-json-check.mjs --input "$proof_json" --package ${restrictedProbePackage} --require ${restrictedProbeRows.join(',')} || parser_exit=$?`,
+  'if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi',
+];
+
+function restrictedProbeCheckerFields(step) {
+  const checker = step.run.trim().split('\n')[4];
+  return /^node scripts\/ci-go-test-json-check\.mjs --input "\$proof_json" --package (\S+) --require (\S+) \|\| parser_exit=\$\?$/u.exec(checker);
+}
 
 function assertLocalcellUnixJob(ci) {
   const label = 'localcell-unix';
@@ -1096,7 +1117,25 @@ function assertLocalcellUnixJob(ci) {
     ...windows.steps.slice(3),
     ...windowsNative.steps.slice(3).filter(step => step.name !== windowsNativeModulesStage),
   ];
-  assert.deepEqual(checks.map(step => step.name), windowsChecks.map(step => step.name), `${label}: same ordered lifecycle and service proof stages`);
+  const orderedNames = windowsChecks.map(step => step.name);
+  orderedNames.splice(7, 0, restrictedProbeStage);
+  assert(checks.some(step => step.name === restrictedProbeStage), `${label}: restricted probe step is present`);
+  assert.equal(checks.length, orderedNames.length, `${label}: restricted probe is the only Unix insertion`);
+  const restrictedProbe = checks[7];
+  assert.equal(restrictedProbe.name, restrictedProbeStage, `${label}: restricted probe follows lifecycle and precedes service`);
+  assert.deepEqual(checks.map(step => step.name), orderedNames, `${label}: same ordered lifecycle and service proof stages`);
+  assert.deepEqual(restrictedProbe.env, {TMPDIR: '${{ runner.temp }}/lc-pg16/testtmp'}, `${label}: restricted probe temporary directory`);
+  assert.deepEqual(Object.keys(restrictedProbe).sort(), ['env', 'name', 'run', 'shell'], `${label}: restricted probe exact step fields`);
+  const restrictedLines = restrictedProbe.run.trim().split('\n');
+  assert.equal(restrictedLines[2], restrictedProbeRun[2], `${label}: restricted probe exact Go selection and capture`);
+  const checkerFields = restrictedProbeCheckerFields(restrictedProbe);
+  assert(checkerFields, `${label}: restricted probe exact checker invocation`);
+  assert.equal(checkerFields[1], restrictedProbePackage, `${label}: restricted probe exact checker package`);
+  assert.equal(checkerFields[2], restrictedProbeRows.join(','), `${label}: restricted probe exact required results`);
+  assert(restrictedLines[5]?.includes('go_exit != 0'), `${label}: restricted probe propagates the Go exit`);
+  assert(restrictedLines[5]?.includes('parser_exit != 0'), `${label}: restricted probe propagates the checker exit`);
+  const cleanup = checks[9];
+  assert.equal(cleanup.run.trim(), 'bash scripts/ci-postgres16-unix.sh --cleanup', `${label}: exact PostgreSQL proof tree cleanup`);
   assert.deepEqual(checks.map(step => step.run.trim()), [
     `go build ${packages}`,
     `go vet ${packages}`,
@@ -1118,6 +1157,7 @@ function assertLocalcellUnixJob(ci) {
       `node scripts/ci-go-test-json-check.mjs --input "$proof_json" --diagnose --require ${lifecycleRequired} || parser_exit=$?`,
       'if (( go_exit != 0 || parser_exit != 0 )); then exit 1; fi',
     ].join('\n'),
+    restrictedProbeRun.join('\n'),
     [
       'proof_json="$RUNNER_TEMP/lc-pg16/service-proof.json"',
       'go_exit=0',
@@ -1130,8 +1170,7 @@ function assertLocalcellUnixJob(ci) {
   ], `${label}: narrow proof preserves native and checker failures`);
   for (const step of checks) assert.equal(step.shell, 'bash');
   const proof = checks[6];
-  const serviceProof = checks[7];
-  const cleanup = checks[8];
+  const serviceProof = checks[8];
   assert.deepEqual(serviceProof.env, {TMPDIR: '${{ runner.temp }}/lc-pg16/testtmp'});
   assert.deepEqual(proof.env, {TMPDIR: '${{ runner.temp }}/lc-pg16/testtmp'});
   assert.equal(expression(cleanup.if), 'always()', `${label}: cleanup also runs after failure`);
@@ -1140,7 +1179,7 @@ function assertLocalcellUnixJob(ci) {
       assert.equal(step[key], undefined, `${label}: step cannot override ${key}`);
     }
     if (step !== cleanup) assert.equal(step.if, undefined, `${label}: required steps use default success gating`);
-    if (step !== proof && step !== serviceProof) assert.equal(step.env, undefined, `${label}: only proof uses the private temporary tree`);
+    if (step !== proof && step !== restrictedProbe && step !== serviceProof) assert.equal(step.env, undefined, `${label}: only proof uses the private temporary tree`);
   }
 }
 
@@ -1516,9 +1555,20 @@ for (const [name, options, message] of [
   });
 }
 
-for (const stage of ['Test Local Cell packages and require complete results', checkpointStage, 'Prove native PostgreSQL sixteen lifecycle', 'Prove native service restart or record adapter capability']) {
+for (const stage of ['Test Local Cell packages and require complete results', checkpointStage, 'Prove native PostgreSQL sixteen lifecycle', restrictedProbeStage, 'Prove native service restart or record adapter capability']) {
   test(`Unix bash exit propagation: ${stage}`, () => {
-    const script = workflows['ci.yml'].jobs['localcell-unix'].steps.find(step => step.name === stage).run;
+    const ci = workflows['ci.yml'];
+    assertLocalcellUnixJob(ci);
+    let script = ci.jobs['localcell-unix'].steps.find(step => step.name === stage).run;
+    for (const [command, substitute] of [
+      ['go test -json', 'proof_test test -json'],
+      ['node scripts/ci-go-test-json-check.mjs', 'proof_checker scripts/ci-go-test-json-check.mjs'],
+    ]) {
+      assert.equal(script.split(command).length, 2, `${stage}: mock must replace exactly one command`);
+      script = script.replace(command, substitute);
+      assert(!script.includes(command) && script.split(substitute).length === 2, `${stage}: only the mock command may run`);
+    }
+    const restricted = stage === restrictedProbeStage;
     const temporary = mkdtempSync(join(root, '.lc-unix-workflow-test-'));
     try {
       mkdirSync(join(temporary, 'lc-pg16'));
@@ -1527,8 +1577,8 @@ for (const stage of ['Test Local Cell packages and require complete results', ch
         // replace commands only: no Go tests, PostgreSQL, or downloads run here.
         const mock = [
           'RUNNER_TEMP=$1',
-          `go() { printf 'contract:captured-go-output\\n'; return ${goExit}; }`,
-          `node() { if [[ "$*" != *'--input'* ]]; then cat >/dev/null; fi; printf 'contract:checker\\n'; return ${checkerExit}; }`,
+          `proof_test() { printf 'contract:captured-go-output\\n'; ${restricted ? "printf 'contract:captured-go-stderr\\n' >&2; " : ''}return ${goExit}; }`,
+          `proof_checker() { ${restricted ? `[[ "$2" = --input && "$3" = "$RUNNER_TEMP/${restrictedProbeFile}" && -f "$3" ]] || return 98; ` : ''}if [[ "$*" != *'--input'* ]]; then cat >/dev/null; fi; printf 'contract:checker\\n'; return ${checkerExit}; }`,
           script,
         ].join('\n');
         const result = spawnSync('bash', ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', mock, 'unix-workflow-contract', temporary], {
@@ -1537,12 +1587,39 @@ for (const stage of ['Test Local Cell packages and require complete results', ch
         assert(result.error === undefined, `${stage}: mock must execute`);
         assert.equal(result.status, goExit || checkerExit ? 1 : 0, `${stage}: native=${goExit} checker=${checkerExit}`);
         assert(result.stdout === 'contract:checker\n', `${stage}: checker always runs and Go output stays captured`);
+        if (restricted) {
+          assert.equal(result.stderr, '', 'Restricted Go stderr stays captured');
+          assert.equal(readFileSync(join(temporary, restrictedProbeFile), 'utf8'),
+            'contract:captured-go-output\ncontract:captured-go-stderr\n', 'Restricted proof captures both Go streams');
+        }
       }
     } finally {
       rmSync(temporary, {recursive: true, force: true});
     }
   });
 }
+
+test('restricted server Unix proof requires the exact server rows', async () => {
+  const step = workflows['ci.yml'].jobs['localcell-unix'].steps[10];
+  assert.equal(step.name, restrictedProbeStage);
+  const checker = restrictedProbeCheckerFields(step);
+  assert(checker, 'Restricted proof must invoke the explicit server checker');
+  const [, packageName, selection] = checker;
+  assert.equal(packageName, restrictedProbePackage);
+  const required = selection.split(',');
+  assert.deepEqual(required, restrictedProbeRows);
+  const event = (Action, Test) => ({Action, Package: packageName, ...(Test === undefined ? {} : {Test})});
+  const resultRows = names => names.flatMap(name => [event('run', name), event('pass', name)]);
+  const [parent, ...children] = required;
+  const events = [event('start'), event('run', parent), ...resultRows(children), event('pass', parent), event('pass')];
+  const check = rows => checkGoTestJSON([rows.map(row => JSON.stringify(row)).join('\n') + '\n'], required, {packageName});
+  assert.equal((await check(events)).valid, true);
+  const flat = [event('start'), ...resultRows(required), event('pass')];
+  assert.deepEqual(await check(flat), {valid: false, lines: [], reason: 'FAIL: invalid or incomplete restricted server proof'});
+  for (const name of required) {
+    assert.equal((await check(events.filter(row => row.Test !== name))).valid, false, `Missing restricted proof result: ${name}`);
+  }
+});
 
 test('command proof requires every complete result', async () => {
   const packageName = 'github.com/witwave-ai/witself/cmd/witself';
@@ -2600,6 +2677,13 @@ const goRestStepOf = (data, id, file = 'ci.yml') => goRestTestStep(data[file], g
 const storeStepOf = (data, file) => storeTestStep(data, file).step;
 const storeRejection = text => new RegExp(`^${escapeRegExp(text)}(?:\\n|$)`);
 
+function restrictedProbeReplacement(data, before, after) {
+  const step = data['ci.yml'].jobs['localcell-unix'].steps[10];
+  assert.equal(step.name, restrictedProbeStage);
+  assert.equal(step.run.split(before).length, 2, 'Mutation must target exactly one restricted proof field');
+  step.run = step.run.replace(before, after);
+}
+
 // Replaces the one place `from` names in a store step's run text.
 function editStoreRun(data, file, from, to) {
   const step = storeStepOf(data, file);
@@ -2818,6 +2902,41 @@ const mutations = [
     step.run = step.run.replace(before, after);
   }]),
   ['Unix proof temporary files escape cleanup tree', data => { data['ci.yml'].jobs['localcell-unix'].steps[9].env.TMPDIR = '${{ runner.temp }}'; }],
+  ['restricted probe missing', data => {
+    const steps = data['ci.yml'].jobs['localcell-unix'].steps;
+    assert.equal(steps.splice(10, 1)[0].name, restrictedProbeStage);
+  }, /^localcell-unix: restricted probe step is present$/u],
+  ['restricted probe misplaced', data => {
+    const steps = data['ci.yml'].jobs['localcell-unix'].steps;
+    assert.equal(steps[10].name, restrictedProbeStage);
+    [steps[10], steps[11]] = [steps[11], steps[10]];
+  }, /^localcell-unix: restricted probe follows lifecycle and precedes service\n/u],
+  ['restricted probe extra step', data => {
+    const steps = data['ci.yml'].jobs['localcell-unix'].steps;
+    assert.equal(steps[10].name, restrictedProbeStage);
+    steps.splice(11, 0, structuredClone(steps[10]));
+  }, /^localcell-unix: restricted probe is the only Unix insertion\n/u],
+  ['restricted probe wrong temporary directory', data => {
+    const step = data['ci.yml'].jobs['localcell-unix'].steps[10];
+    assert.equal(step.name, restrictedProbeStage);
+    step.env.TMPDIR = '${{ runner.temp }}';
+  }, /^localcell-unix: restricted probe temporary directory\n/u],
+  ...[
+    ['wrong package', `--package ${restrictedProbePackage}`, '--package github.com/witwave-ai/witself/cmd/witself',
+      /^localcell-unix: restricted probe exact checker package\n/u],
+    ['missing child', `,${restrictedProbeParent}/tcp_address`, '',
+      /^localcell-unix: restricted probe exact required results\n/u],
+    ['broad run', "'^TestUpdateRestrictedProbePostgres$'", "'^TestUpdateRestrictedProbePostgres'",
+      /^localcell-unix: restricted probe exact Go selection and capture\n/u],
+    ['loses Go exit', 'go_exit != 0 || ', '', /^localcell-unix: restricted probe propagates the Go exit$/u],
+    ['loses parser exit', ' || parser_exit != 0', '', /^localcell-unix: restricted probe propagates the checker exit$/u],
+  ].map(([name, before, after, rejection]) => [`restricted probe ${name}`, data => restrictedProbeReplacement(data, before, after), rejection]),
+  ['restricted probe changes cleanup', data => {
+    const cleanup = data['ci.yml'].jobs['localcell-unix'].steps[12];
+    assert.equal(cleanup.name, 'Clean PostgreSQL proof tree');
+    assert.equal(cleanup.run.split('--cleanup').length, 2, 'Mutation must target exactly one cleanup flag');
+    cleanup.run = cleanup.run.replace('--cleanup', '--cleanup-other-tree');
+  }, /^localcell-unix: exact PostgreSQL proof tree cleanup\n/u],
   ...['localcell-windows', 'localcell-unix'].flatMap(label => [
     [`${label} command step removed`, data => { const job = data['ci.yml'].jobs[label]; job.steps = job.steps.filter(step => step.name !== checkpointStage); }],
     ...[

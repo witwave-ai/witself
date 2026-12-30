@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -23,8 +24,24 @@ type updateProbeProcess struct {
 	Role, Image, Instance string
 }
 
+type updateProbeMarker string
+
+func (marker updateProbeMarker) valid() bool {
+	suffix, ok := strings.CutPrefix(string(marker), "update-")
+	if !ok || len(suffix) != 26 {
+		return false
+	}
+	for _, ch := range suffix {
+		if !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", ch) {
+			return false
+		}
+	}
+	return true
+}
+
 type updateProbeCandidate struct {
 	Identity, Database, Role, DefaultAccount string
+	Marker                                   updateProbeMarker
 }
 
 type updateProbeBinding struct {
@@ -68,6 +85,7 @@ type updateProbeSession struct {
 
 type updateProbeProof struct {
 	Candidate       string
+	Marker          updateProbeMarker
 	Peer            updateProbePeer
 	Database        string
 	Role            string
@@ -106,6 +124,7 @@ const (
 	updateProbeSendFailed
 	updateProbeObserved
 	updateProbeDelivered
+	updateProbeReadDenied
 )
 
 // runUpdateRestrictedProbe has no entry from ordinary command dispatch.
@@ -156,7 +175,7 @@ func validUpdateProbeBinding(binding updateProbeBinding) bool {
 		binding.Process.Role == updateProbeServerRole &&
 		binding.Process.Image != "" && binding.Process.Instance != "" &&
 		binding.Candidate.Identity != "" && binding.Candidate.Database != "" &&
-		binding.Candidate.Role != "" && binding.Candidate.DefaultAccount != ""
+		binding.Candidate.Role != "" && binding.Candidate.DefaultAccount != "" && binding.Candidate.Marker.valid()
 }
 
 func observeUpdateProbe(
@@ -217,6 +236,9 @@ func observeUpdateProbe(
 	if _, result := wire.exchange("BEGIN READ ONLY", "BEGIN", 'T', 0); result != updateProbeObserved {
 		return proof, result
 	}
+	if _, result := wire.exchange("SET LOCAL search_path = pg_catalog, pg_temp", "SET", 'T', 0); result != updateProbeObserved {
+		return proof, result
+	}
 	return wire.observe(ctx, candidate, retained, peer)
 }
 
@@ -237,7 +259,8 @@ func (wire *updateProbeWire) observe(
 	}{
 		sessionRead: {`SELECT current_user::text, session_user::text, pg_catalog.current_database()::text,
 pg_catalog.current_setting('transaction_read_only'), pg_catalog.pg_backend_pid()::text,
-(extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint::text`, 6},
+(extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint::text,
+pg_catalog.current_setting('cluster_name')`, 7},
 		coreRead: {`SELECT max(version_id)::text FROM (
 SELECT DISTINCT ON (version_id) version_id, is_applied
 FROM public.goose_db_version ORDER BY version_id, id DESC
@@ -279,13 +302,14 @@ FROM public.accounts WHERE is_default ORDER BY id LIMIT 2`, 3},
 			pid, pidErr := strconv.ParseInt(string(row[4]), 10, 32)
 			started, startErr := strconv.ParseInt(string(row[5]), 10, 64)
 			proof = updateProbeProof{
-				Candidate: retained.Candidate, Peer: peer, Role: string(row[0]),
+				Candidate: retained.Candidate, Peer: peer, Role: string(row[0]), Marker: updateProbeMarker(row[6]),
 				SessionRole: string(row[1]), Database: string(row[2]), ReadOnly: string(row[3]) == "on",
 				BackendPID: pid, PostmasterStart: started,
 			}
 			if pidErr != nil || startErr != nil || proof.Role != candidate.Role ||
 				proof.SessionRole != candidate.Role || proof.Database != candidate.Database || !proof.ReadOnly ||
-				proof.BackendPID != retained.BackendPID || proof.PostmasterStart != retained.PostmasterStart {
+				proof.BackendPID != retained.BackendPID || proof.PostmasterStart != retained.PostmasterStart ||
+				proof.Marker != candidate.Marker {
 				return updateProbeProof{}, updateProbeSessionMismatch
 			}
 		case coreRead:
@@ -380,8 +404,13 @@ func (wire *updateProbeWire) exchange(
 			}
 			failed = true
 			result = updateProbeProtocolFailed
-			if columns != 0 && msg.Code == "42P01" {
-				result = updateProbeEvidenceAbsent
+			if columns != 0 {
+				switch msg.Code {
+				case "42P01":
+					result = updateProbeEvidenceAbsent
+				case "42501":
+					result = updateProbeReadDenied
+				}
 			}
 		case *pgproto3.ReadyForQuery:
 			wire.status = msg.TxStatus

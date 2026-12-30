@@ -2353,6 +2353,189 @@ func DisposableCluster(t testing.TB) {
   });
 });
 
+const restrictedServer = 'github.com/witwave-ai/witself/cmd/witself-server';
+const restrictedParent = 'TestUpdateRestrictedProbePostgres';
+const restrictedRows = [
+  restrictedParent,
+  `${restrictedParent}/happy`,
+  `${restrictedParent}/wrong_start`,
+  `${restrictedParent}/wrong_account`,
+  `${restrictedParent}/missing_sync`,
+  `${restrictedParent}/under_granted`,
+  `${restrictedParent}/expired`,
+  `${restrictedParent}/aggregate_resolution`,
+  `${restrictedParent}/wrong_marker`,
+  `${restrictedParent}/sequence`,
+  `${restrictedParent}/type_resolution`,
+  `${restrictedParent}/transaction_open`,
+  `${restrictedParent}/transaction_failed`,
+  `${restrictedParent}/tcp_address`,
+];
+const restrictedStreamFailure = 'FAIL: invalid or incomplete restricted server proof';
+const restrictedSelectionFailure = 'FAIL: invalid restricted server proof selection';
+
+function restrictedEvents(children = restrictedRows.slice(1)) {
+  const row = (action, name, extra) => event(action, restrictedServer, name, extra);
+  return [
+    {Action: 'build-output', ImportPath: restrictedServer, Output: 'synthetic build notice\n'},
+    row('start'), row('run', restrictedParent),
+    ...children.flatMap(name => [row('run', name), row('pass', name)]),
+    row('pass', restrictedParent), row('output', undefined, {Output: 'synthetic package output\n'}), row('pass'),
+  ];
+}
+
+function restrictedAPI(input, required = restrictedRows, options = {}) {
+  return checkGoTestJSON([input], required, {packageName: restrictedServer, ...options});
+}
+
+function restrictedCLI(input, args = ['--require', restrictedRows.join(',')], selection = ['--package', restrictedServer]) {
+  const result = spawnSync(process.execPath, [script, ...selection, ...args], {input, encoding: 'utf8', timeout: 10_000});
+  assert.ifError(result.error);
+  return {status: result.status, stdout: result.stdout, stderr: result.stderr};
+}
+
+async function assertRestrictedStreamFailure(input, label, diagnose = false) {
+  assert.deepEqual(await restrictedAPI(input, restrictedRows, {diagnose}), {
+    valid: false, lines: [], reason: restrictedStreamFailure,
+  }, label);
+  const args = ['--require', restrictedRows.join(','), ...(diagnose ? ['--diagnose'] : [])];
+  assert.deepEqual(restrictedCLI(input, args), {status: 1, stdout: '\n', stderr: `${restrictedStreamFailure}\n`}, label);
+}
+
+test('restricted server explicit proof accepts exactly the enrolled results', async () => {
+  const children = restrictedRows.slice(1);
+  for (const order of [children, [...children].reverse()]) {
+    const events = restrictedEvents(order);
+    const [child] = order;
+    const position = events.findIndex(row => row.Action === 'pass' && row.Test === child);
+    events.splice(position, 0,
+      event('pause', restrictedServer, child), event('cont', restrictedServer, child),
+      event('output', restrictedServer, child, {Output: 'synthetic test output\n'}),
+    );
+    const input = stream(events);
+    for (const required of [restrictedRows, [...restrictedRows].reverse()]) {
+      assert.deepEqual(await restrictedAPI(input, required), {valid: true, lines: ['PASS: restricted server proof'], reason: null});
+      assert.deepEqual(restrictedCLI(input, ['--require', required.join(',')]), {status: 0, stdout: 'PASS: restricted server proof\n', stderr: ''});
+    }
+    const split = input.indexOf('\n') - 1;
+    assert.equal((await checkGoTestJSON([input.slice(0, split), input.slice(split)], restrictedRows, {packageName: restrictedServer})).valid, true);
+  }
+});
+
+test('restricted server proof refuses incomplete or unexpected results', async () => {
+  const events = restrictedEvents();
+  for (const name of restrictedRows) {
+    await assertRestrictedStreamFailure(stream(events.filter(row => row.Test !== name)), `missing ${name}`);
+  }
+  const name = restrictedRows[1];
+  const find = (action, test) => events.find(row => row.Action === action && row.Test === test);
+  const parentRun = find('run', restrictedParent);
+  const parentPass = find('pass', restrictedParent);
+  const childRun = find('run', name);
+  const childPass = find('pass', name);
+  const lastChildPass = find('pass', restrictedRows.at(-1));
+  const insertBefore = (records, anchor, ...rows) => records.flatMap(row => row === anchor ? [...rows, row] : [row]);
+  const moveBefore = (row, anchor) => insertBefore(events.filter(record => record !== row), anchor, row);
+  const pause = event('pause', restrictedServer, name);
+  const sortedRecords = rows => rows.map(row => JSON.stringify(row)).sort();
+  for (const [label, rows, added = []] of [
+    ['child runs before parent', moveBefore(childRun, parentRun)],
+    ['flat parent result before children', moveBefore(parentPass, childRun)],
+    ['parent passes with a live child', moveBefore(parentPass, lastChildPass)],
+    ['paused child passes without continuation', insertBefore(events, childPass, pause), [pause]],
+  ]) {
+    assert.notDeepEqual(rows, events, label);
+    assert.deepEqual(sortedRecords(rows), sortedRecords([...events, ...added]), label);
+    await assertRestrictedStreamFailure(stream(rows), label, true);
+  }
+
+  const changeResult = (Action, test) => events.map(row => row.Action === 'pass' && row.Test === test ? {...row, Action} : row);
+  const extra = test => [event('run', restrictedServer, test), event('pass', restrictedServer, test)];
+  for (const [label, rows] of [
+    ['skipped child', changeResult('skip', name)],
+    ['failed child', changeResult('fail', name)],
+    ['skipped parent', changeResult('skip', restrictedParent)],
+    ['failed parent', changeResult('fail', restrictedParent)],
+    ['skipped package', changeResult('skip')],
+    ['failed package', changeResult('fail')],
+    ['unexpected child', insertBefore(events, parentPass, ...extra(`${restrictedParent}/extra`))],
+    ['unexpected parent', insertBefore(events, parentPass, ...extra('TestExtra'))],
+    ['repeated registration', insertBefore(events, parentPass, ...extra(name))],
+    ['repeated package completion', [...events, events.at(-1)]],
+    ['repeated package start', [events[1], ...events.slice(1)]],
+    ['absent package completion', events.slice(0, -1)],
+    ['wrong package', events.map(row => row.Package === restrictedServer ? {...row, Package: commandPackage} : row)],
+    ['mixed packages', events.map(row => row.Test === name ? {...row, Package: commandPackage} : row)],
+    ['zero results', [event('start', restrictedServer), event('pass', restrictedServer)]],
+    ['build failure', [{Action: 'build-fail', ImportPath: restrictedServer}, ...events]],
+  ]) await assertRestrictedStreamFailure(stream(rows), label);
+  await assertRestrictedStreamFailure('', 'empty input');
+  await assertRestrictedStreamFailure(stream(events).slice(0, -1), 'missing final newline');
+  await assertRestrictedStreamFailure(stream(events).slice(0, -7), 'truncated package record');
+});
+
+test('restricted server proof rejects incompatible selection and preserves defaults', async () => {
+  const input = stream(restrictedEvents());
+  const invalidArguments = {status: 1, stdout: '', stderr: 'FAIL: invalid Go test checker arguments\n'};
+  for (const [required, options, flags] of [
+    [[], {}, []],
+    [[restrictedParent], {}, []],
+    [restrictedRows.slice(1), {}, []],
+    [[...restrictedRows.slice(0, -1), restrictedParent], {}, []],
+    [[...restrictedRows, 'TestExtra'], {}, []],
+    [[...restrictedRows.slice(0, -1), 'invalid name'], {}, []],
+    [[...restrictedRows, 'service_shutdown_channel'], {}, []],
+    [restrictedRows, {managerRequired: true}, ['--manager-required']],
+  ]) {
+    assert.deepEqual(await restrictedAPI(input, required, options), {valid: false, lines: [], reason: restrictedSelectionFailure});
+    const args = required.length ? ['--require', required.join(','), ...flags] : flags;
+    assert.deepEqual(restrictedCLI(input, args), invalidArguments);
+  }
+  assert.deepEqual(restrictedCLI(input, ['--require', restrictedRows.join(','), '--standalone-restart']), invalidArguments);
+  assert.deepEqual(restrictedCLI(input, ['--require', restrictedRows.join(',')], ['--package', 'invalid-fixture']), invalidArguments);
+  for (const [events, required] of [[passing, []], [packageEvents(packages[0]), ['TestFixture']]]) {
+    const defaultInput = stream(events);
+    const args = required.length ? ['--require', required.join(',')] : [];
+    assert.equal((await checkGoTestJSON([defaultInput], required)).valid, true);
+    assert.equal(restrictedCLI(defaultInput, args, []).status, 0);
+    assert.equal((await checkGoTestJSON([input], required)).valid, false);
+    assert.equal(restrictedCLI(input, args, []).status, 1);
+  }
+  assertRestartResult(stream(restartEvents()));
+});
+
+test('restricted server diagnostics remain fixed', async () => {
+  const inert = 'SyntheticPrivateFixtureText';
+  const records = restrictedEvents();
+  records.splice(-1, 0, event('output', restrictedServer, undefined, {Output: inert}));
+  const input = stream(records);
+  assert.deepEqual(await restrictedAPI(input, restrictedRows, {diagnose: true}), {
+    valid: true, lines: ['PASS: restricted server proof'], reason: null,
+  });
+  const args = ['--require', restrictedRows.join(','), '--diagnose'];
+  assert.deepEqual(restrictedCLI(input, args), {status: 0, stdout: 'PASS: restricted server proof\n', stderr: ''});
+  const parentPass = records.findIndex(row => row.Action === 'pass' && row.Test === restrictedParent);
+  const unknown = stream([...records.slice(0, parentPass), event('run', restrictedServer, `Test${inert}`), ...records.slice(parentPass)]);
+  const malformedOutput = stream([...records.slice(0, -1), event('output', restrictedServer, undefined, {Output: {inert}}), records.at(-1)]);
+  const failed = records.flatMap(row => row.Action === 'pass' && row.Test === restrictedParent ? [
+    event('output', restrictedServer, restrictedParent, {Output: `    restricted_probe_test.go:1: ${inert}\n`}),
+    {...row, Action: 'fail'},
+  ] : [row]);
+  for (const [label, malformed] of [
+    ['bad record', `${input}${inert}\n`],
+    ['pending text', `${input}${inert}`],
+    ['unknown test name', unknown],
+    ['malformed output field', malformedOutput],
+    ['wrong package name', stream([event('start', inert)])],
+    ['failed test with assertion-shaped output', stream(failed)],
+  ]) await assertRestrictedStreamFailure(malformed, label, true);
+  assert.deepEqual(await restrictedAPI(input, [...restrictedRows, `Test${inert}`], {diagnose: true}), {
+    valid: false, lines: [], reason: restrictedSelectionFailure,
+  });
+  assert.deepEqual(restrictedCLI(input, ['--diagnose', '--require', `${restrictedRows.join(',')},Test${inert}`]),
+    {status: 1, stdout: '', stderr: 'FAIL: invalid Go test checker arguments\n'});
+});
+
 const restartPackage = 'github.com/witwave-ai/witself/cmd/witself-server';
 const restartTest = 'TestStandaloneDataProcessRestart';
 const restartChildren = ['transcript-fact', 'memory-delete', 'narrowed-visibility'].map(child => `${restartTest}/${child}`);

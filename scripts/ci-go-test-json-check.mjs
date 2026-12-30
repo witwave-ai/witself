@@ -14,6 +14,12 @@ const storePackage = 'github.com/witwave-ai/witself/internal/store';
 const commandPackage = 'github.com/witwave-ai/witself/cmd/witself';
 const commandTestFiles = Object.freeze(['local_checkpoint_command_test.go', 'local_checkpoint_adapter_test.go', 'local_checkpoint_adapter_windows_test.go']);
 const selectablePackages = Object.freeze([...expectedPackages, storePackage, commandPackage]);
+const serverPackage = 'github.com/witwave-ai/witself/cmd/witself-server';
+const restrictedProbeParent = 'TestUpdateRestrictedProbePostgres';
+const restrictedProbeTests = new Set([restrictedProbeParent, ...[
+  'happy', 'wrong_start', 'wrong_account', 'missing_sync', 'under_granted', 'expired', 'aggregate_resolution',
+  'wrong_marker', 'sequence', 'type_resolution', 'transaction_open', 'transaction_failed', 'tcp_address',
+].map(child => `${restrictedProbeParent}/${child}`)]);
 
 const terminalActions = new Set(['pass', 'skip', 'fail']);
 // The three-package unit step has one -timeout for a whole package; show
@@ -230,7 +236,79 @@ function proofDiagnostic(line, packageName) {
 // --require defaults to the native localcell proof. An explicit --package
 // selects one reviewed package, including cmd/witself, and requires named tests;
 // default unit coverage and its skip policy remain unchanged.
+function validRestrictedProbeSelection(requiredTests, managerRequired) {
+  return !managerRequired && Array.isArray(requiredTests) && requiredTests.length === restrictedProbeTests.size &&
+    [...restrictedProbeTests].every(name => requiredTests.includes(name));
+}
+
+// This explicit proof has no source discovery or output-based diagnostics.
+async function checkRestrictedProbeJSON(input, requiredTests, managerRequired) {
+  const failure = reason => ({valid: false, lines: [], reason});
+  const invalidStream = 'FAIL: invalid or incomplete restricted server proof';
+  if (!validRestrictedProbeSelection(requiredTests, managerRequired)) {
+    return failure('FAIL: invalid restricted server proof selection');
+  }
+
+  let packageState = 'pending';
+  const tests = new Map();
+  const consume = line => {
+    const event = JSON.parse(line);
+    if (!event || typeof event !== 'object' || Array.isArray(event)) return false;
+    const {Action: action, Package: name, Test: test, Output: output} = event;
+    if (action === 'build-output') {
+      // Go reports build notices separately from the selected test package.
+      return packageState === 'pending' && name === undefined && test === undefined &&
+        typeof event.ImportPath === 'string' && event.ImportPath.length > 0 && typeof output === 'string';
+    }
+    if (name !== serverPackage || (output !== undefined && typeof output !== 'string')) return false;
+    if (packageState === 'pending' && action === 'start' && test === undefined) {
+      packageState = 'running';
+      return true;
+    }
+    if (packageState !== 'running') return false;
+    if (test === undefined) {
+      if (action === 'output') return typeof output === 'string';
+      if (action !== 'pass' || tests.size !== restrictedProbeTests.size ||
+        [...tests.values()].some(state => state !== 'pass')) return false;
+      packageState = 'passed';
+      return true;
+    }
+    if (!restrictedProbeTests.has(test)) return false;
+    if (test !== restrictedProbeParent && tests.get(restrictedProbeParent) !== 'run') return false;
+    const previous = tests.get(test);
+    if (action === 'output') return (previous === 'run' || previous === 'pause') && typeof output === 'string';
+    if (action === 'pass' && test === restrictedProbeParent &&
+      (tests.size !== restrictedProbeTests.size ||
+        [...tests].some(([testName, state]) => testName !== restrictedProbeParent && state !== 'pass'))) return false;
+    if ((action === 'run' && previous === undefined) ||
+      (action === 'pause' && previous === 'run') ||
+      (action === 'cont' && previous === 'pause') ||
+      (action === 'pass' && previous === 'run')) {
+      tests.set(test, action === 'cont' ? 'run' : action);
+      return true;
+    }
+    return false;
+  };
+
+  let pending = '';
+  try {
+    for await (const chunk of input) {
+      pending += chunk;
+      let newline;
+      while ((newline = pending.indexOf('\n')) !== -1) {
+        if (!consume(pending.slice(0, newline))) return failure(invalidStream);
+        pending = pending.slice(newline + 1);
+      }
+    }
+  } catch {
+    return failure(invalidStream);
+  }
+  if (pending.length !== 0 || packageState !== 'passed') return failure(invalidStream);
+  return {valid: true, lines: ['PASS: restricted server proof'], reason: null};
+}
+
 export async function checkGoTestJSON(input, requiredTests = [], {diagnose = false, packageName, managerRequired = false} = {}) {
+  if (packageName === serverPackage) return checkRestrictedProbeJSON(input, requiredTests, managerRequired);
   const channelRequirements = requiredTests.filter(name => name === 'service_shutdown_channel').length;
   const requireShutdownChannel = channelRequirements === 1;
   requiredTests = requiredTests.filter(name => name !== 'service_shutdown_channel');
@@ -501,7 +579,6 @@ export async function checkGoTestJSON(input, requiredTests = [], {diagnose = fal
 }
 
 
-const standalonePackage = 'github.com/witwave-ai/witself/cmd/witself-server';
 const standaloneParent = 'TestStandaloneDataProcessRestart';
 const standaloneChildren = new Set(['transcript-fact', 'memory-delete', 'narrowed-visibility']
   .map(name => `${standaloneParent}/${name}`));
@@ -530,7 +607,7 @@ async function checkStandaloneRestartJSON(input) {
           typeof event.ImportPath !== 'string' || !event.ImportPath || typeof output !== 'string') return 'invalid stream';
       return output.includes(standaloneReceipt) ? 'misplaced receipt' : null;
     }
-    if (packageName !== standalonePackage) return 'unexpected package';
+    if (packageName !== serverPackage) return 'unexpected package';
     if (name !== undefined && name !== standaloneParent && !standaloneChildren.has(name)) return 'unexpected test';
     if (action === 'fail') return 'test failed';
     if (action === 'skip') return 'test skipped';
@@ -748,7 +825,9 @@ function parseArguments(args) {
     if (!options[key] || (typeof options[key] === 'string' && options[key].startsWith('--'))) argumentsValid = false;
   }
   if ((options['--diagnose'] || options['--package'] || options['--manager-required']) && !options['--require']) argumentsValid = false;
-  if (options['--package'] && !selectablePackages.includes(options['--package'])) argumentsValid = false;
+  if (options['--package'] && options['--package'] !== serverPackage && !selectablePackages.includes(options['--package'])) argumentsValid = false;
+  const requiredTests = options['--require']?.split(',') ?? [];
+  if (options['--package'] === serverPackage && !validRestrictedProbeSelection(requiredTests, options['--manager-required'])) argumentsValid = false;
   if (options['--standalone-restart'] && Object.keys(options).some(key => !['--standalone-restart', '--input'].includes(key))) {
     argumentsValid = false;
   }

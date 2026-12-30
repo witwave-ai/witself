@@ -213,8 +213,8 @@ func TestUpdateRestrictedEntryEffects(t *testing.T) {
 				plan = fixtureProbePlan()
 			}
 			if row.name == "post_acquisition_refusal" {
-				plan[1].rows[0][3] = []byte("off")
-				plan = append(plan[:2:2], plan[5])
+				plan[fixtureProbeSessionRead].rows[0][3] = []byte("off")
+				plan = append(plan[:fixtureProbeSessionRead+1:fixtureProbeSessionRead+1], plan[fixtureProbeRollback])
 			}
 			probe := newEntryProbeFixture(t, plan)
 			if row.name == "early_refusal" {
