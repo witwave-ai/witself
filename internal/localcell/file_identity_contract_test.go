@@ -599,6 +599,30 @@ func TestFileIdentitySourceContractUpdateCopy(t *testing.T) {
 	}
 }
 
+func TestFileIdentitySourceContractUpdateDisposal(t *testing.T) {
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_dispose_linux.go"]), "\r\n", "\n")
+	for _, row := range []struct{ name, proof, weakened string }{
+		{"stat_uses_opened_member", "err = unix.Fstat(fd, &st)", "err = unix.Fstat(int(parent.Fd()), &st)"},
+		{"opened_is_named", "updateDisposalID(opened) != updateDisposalID(st)", "false"},
+		{"rechecked_at_unlink", "\t\t\t\tif !named() {\n\t\t\t\t\treturn errUpdateDisposalBoundary\n\t\t\t\t}\n\t\t\t\treturn unix.Unlinkat", "\t\t\t\treturn unix.Unlinkat"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			check := func(s string) bool {
+				return strings.Contains(strings.ReplaceAll(s, "\r\n", "\n"), row.proof)
+			}
+			weakened := strings.ReplaceAll(source, row.proof, row.weakened)
+			for _, ending := range []string{"\n", "\r\n"} {
+				if !check(strings.ReplaceAll(source, "\n", ending)) {
+					t.Fatal("disposal lost its held and named identity check")
+				}
+				if check(strings.ReplaceAll(weakened, "\n", ending)) {
+					t.Fatal("disposal accepted a missing identity check")
+				}
+			}
+		})
+	}
+}
+
 func TestFileIdentitySourceContractDrillCopyMutations(t *testing.T) {
 	sources := fileIdentityReadSources(t)
 	record := strings.ReplaceAll(string(sources[drillCopyRecordFile]), "\r\n", "\n")

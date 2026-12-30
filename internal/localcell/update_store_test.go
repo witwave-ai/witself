@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -1325,4 +1326,331 @@ func TestUpdateStoreSQLRereadsExactBytes(t *testing.T) {
 	if err := s.publishUpdateSQL(t.Context(), key, target, func() bool { return true }); err != errUpdateStoreRecord {
 		t.Fatal("readback accepted different canonical bytes")
 	}
+}
+
+func updateDisposalRecordsFixture(t *testing.T) (updateProgressFixture, updateTxnKey, updateAbortDecision, updateDisposalTicket, func() (updateTxnSelection, error)) {
+	t.Helper()
+	f := newUpdateProgressFixture(t)
+	f.bindStopped(t)
+	prep, plan, err := f.readUpdatePreparationSet(t.Context(), f.dir)
+	updateHoldCheck(t, err)
+	intent := plan.updatePlanIntent(prep)
+	abort := updateAbortDecision{Operation: prep.OperationID, Generation: prep.Fence.Generation,
+		Selected: plan.SourceGeneration, Revision: prep.StopEpoch, Reason: updateAbortFailedStep}
+	ticket := updateDisposalTicket{Operation: prep.OperationID, Generation: prep.Fence.Generation, Data: prep.Data, Custody: plan.Custody,
+		Copy: updateDisposalIdentity{1, 13}, PG: updateDisposalIdentity{1, 14}, Control: [5]string{"1300", "202307071", "1", "shut down", "0/A"}}
+	read := func() (updateTxnSelection, error) {
+		old := intent.handoff.old
+		return updateTxnSelection{journal: old, bridge: &updateTxnBridgeEvidence{current: old, old: old}}, nil
+	}
+	return f, intent.key, abort, ticket, read
+}
+
+func TestUpdateDisposalAbortAdmission(t *testing.T) {
+	for _, reason := range []updateAbortReason{updateAbortFailedStep, updateAbortLostCandidate, updateAbortDiscardConsent, updateAbortPersonRequested} {
+		t.Run(string(reason), func(t *testing.T) {
+			f, key, abort, _, read := updateDisposalRecordsFixture(t)
+			abort.Reason = reason
+			updateHoldCheck(t, f.recordUpdateAbort(t.Context(), key, abort, read))
+			updateHoldCheck(t, f.recordUpdateAbort(t.Context(), key, abort, read))
+			old := abort
+			abort.Reason = updateAbortFailedStep
+			if reason == abort.Reason {
+				abort.Reason = updateAbortLostCandidate
+			}
+			if f.recordUpdateAbort(t.Context(), key, abort, read) != errUpdateStoreRecord {
+				t.Fatal("different decision did not refuse")
+			}
+			updateHoldCheck(t, f.withUpdateOperation(t.Context(), key, func(parent *os.File, prep updatePreparation) error {
+				got, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep)
+				if err != nil || got != old {
+					t.Fatal("durable decision changed")
+				}
+				return err
+			}))
+		})
+	}
+	for _, row := range []struct {
+		name   string
+		change func(*updateAbortDecision, *updateTxnSelection)
+	}{
+		{"operation", func(a *updateAbortDecision, _ *updateTxnSelection) { a.Operation = "different-update" }},
+		{"generation", func(a *updateAbortDecision, _ *updateTxnSelection) { a.Generation++ }},
+		{"events", func(a *updateAbortDecision, _ *updateTxnSelection) { a.Events++ }},
+		{"selected", func(a *updateAbortDecision, _ *updateTxnSelection) { a.Selected = "other-generation" }},
+		{"revision", func(a *updateAbortDecision, _ *updateTxnSelection) { a.Revision++ }},
+		{"reason", func(a *updateAbortDecision, _ *updateTxnSelection) { a.Reason = "unknown reason" }},
+		{"undecided", func(_ *updateAbortDecision, s *updateTxnSelection) { s.bridge = nil }},
+		{"other selection", func(_ *updateAbortDecision, s *updateTxnSelection) {
+			s.journal.rows.source.state = updateTxnRowSuperseded
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f, key, abort, _, read := updateDisposalRecordsFixture(t)
+			selection, err := read()
+			updateHoldCheck(t, err)
+			row.change(&abort, &selection)
+			if f.recordUpdateAbort(t.Context(), key, abort, func() (updateTxnSelection, error) { return selection, nil }) != errUpdateStoreRecord {
+				t.Fatal("unadmitted decision was accepted")
+			}
+			for _, name := range []string{updateAbortName, ".pending-" + updateAbortName} {
+				if _, err := os.Lstat(filepath.Join(f.dir, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("refused decision touched the ledger")
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateDisposalRecordMembers(t *testing.T) {
+	f, key, abort, ticket, _ := updateDisposalRecordsFixture(t)
+	completion := updateDisposalCompletion{Ticket: update.Digest(updateDisposalRecordBytes(ticket))}
+	updateHoldCheck(t, f.withUpdateOperation(t.Context(), key, func(parent *os.File, prep updatePreparation) error {
+		files := [...]struct {
+			name   string
+			record any
+		}{
+			{updateAbortName, abort}, {updateDisposalName, ticket}, {updateDisposedName, completion},
+		}
+		for _, file := range files {
+			updateHoldCheck(t, f.writeUpdateDisposalRecord(t.Context(), parent, file.name, file.record, func() bool { return true }))
+		}
+		if a, tk, done, err := f.readUpdateDisposalRecords(t.Context(), parent, prep); err != nil || !done || a != abort || tk != ticket {
+			t.Fatal("exact record chain did not survive")
+		}
+		for _, file := range files {
+			path := filepath.Join(f.dir, file.name)
+			raw := updateDisposalRecordBytes(file.record)
+			var image updateDisposalImage
+			updateHoldCheck(t, json.Unmarshal(raw, &image))
+			var fields map[string]json.RawMessage
+			updateHoldCheck(t, json.Unmarshal(image.Record, &fields))
+			for _, member := range slices.Sorted(maps.Keys(fields)) {
+				t.Run(file.name+"/"+member, func(t *testing.T) {
+					prefix := `"` + member + `":`
+					old := string(fields[member])
+					var replacement string
+					switch member {
+					case "Events", "Generation", "Revision":
+						number, err := strconv.Atoi(old)
+						updateHoldCheck(t, err)
+						replacement = strconv.Itoa(number + 1)
+					case "Copy", "PG":
+						replacement = `{"Device":1,"Inode":99}`
+					case "Control":
+						replacement = `["different","","","",""]`
+					default:
+						replacement = `"different"`
+					}
+					tampered := image
+					tampered.Record = bytes.Replace(image.Record, []byte(prefix+old), []byte(prefix+replacement), 1)
+					body, err := json.Marshal(tampered)
+					updateHoldCheck(t, err)
+					updateHoldCheck(t, os.WriteFile(path, body, 0o600))
+					t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(path, raw, 0o600)) })
+					if _, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep); err != errUpdateStoreRecord {
+						t.Fatal("tampered member was accepted")
+					}
+				})
+			}
+			if file.name != updateDisposedName {
+				t.Run(file.name+"/missing", func(t *testing.T) {
+					updateHoldCheck(t, os.Remove(path))
+					t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(path, raw, 0o600)) })
+					if _, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep); err != errUpdateStoreRecord {
+						t.Fatal("record chain was accepted without its prerequisite")
+					}
+				})
+			}
+		}
+		t.Run("abort.json/other valid reason", func(t *testing.T) {
+			path := filepath.Join(f.dir, updateAbortName)
+			raw := updateDisposalRecordBytes(abort)
+			body := bytes.Replace(raw, []byte(updateAbortFailedStep), []byte(updateAbortLostCandidate), 1)
+			updateHoldCheck(t, os.WriteFile(path, body, 0o600))
+			t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(path, raw, 0o600)) })
+			if _, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep); err != errUpdateStoreRecord {
+				t.Fatal("a different valid reason passed the recorded digest")
+			}
+		})
+		return nil
+	}))
+}
+
+func TestUpdateDisposalRecordCuts(t *testing.T) {
+	for _, name := range []string{updateAbortName, updateDisposalName, updateDisposedName} {
+		for _, site := range []string{"record-create", "record-write", "record-sync", "record-rename", "directory-sync"} {
+			t.Run(name+"/"+site, func(t *testing.T) {
+				f, key, abort, ticket, _ := updateDisposalRecordsFixture(t)
+				var effect any = abort
+				switch name {
+				case updateDisposalName:
+					effect = ticket
+				case updateDisposedName:
+					effect = updateDisposalCompletion{Ticket: update.Digest(updateDisposalRecordBytes(ticket))}
+				}
+				write := func() error {
+					return f.withUpdateOperation(t.Context(), key, func(parent *os.File, _ updatePreparation) error {
+						return f.writeUpdateDisposalRecord(t.Context(), parent, name, effect, func() bool { return true })
+					})
+				}
+				t.Cleanup(func() { afterUpdateDisposalRecordEffect = nil })
+				for attempt := range 2 {
+					reached := false
+					cut := site
+					if attempt == 1 && site == "record-rename" {
+						// A surviving final name leaves only a directory sync.
+						cut = "directory-sync"
+					}
+					afterUpdateDisposalRecordEffect = func(receivedName, receivedSite string) error {
+						if receivedName == name && receivedSite == cut {
+							reached = true
+							return errUpdateStoreRecord
+						}
+						return nil
+					}
+					err := write()
+					afterUpdateDisposalRecordEffect = nil
+					if !reached || err != errUpdateStoreRecord {
+						t.Fatal("selected publication effect did not cut the writer")
+					}
+					if write() != errUpdateStoreScope {
+						t.Fatal("uncertain writer retained the hold's authority")
+					}
+					updateHoldCheck(t, f.hold.Close())
+					f.updateStore = openUpdateStoreFixture(t, f.cell)
+					f.bindStopped(t)
+				}
+				updateHoldCheck(t, write())
+				raw, err := os.ReadFile(filepath.Join(f.dir, name))
+				if err != nil || !bytes.Equal(raw, updateDisposalRecordBytes(effect)) {
+					t.Fatal("fresh writer failed to publish exact record")
+				}
+				if _, err := os.Lstat(filepath.Join(f.dir, ".pending-"+name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("fresh writer left the pending record")
+				}
+			})
+		}
+	}
+}
+
+func TestUpdateDisposalRecordScope(t *testing.T) {
+	f, key, abort, ticket, _ := updateDisposalRecordsFixture(t)
+	updateHoldCheck(t, f.withUpdateOperation(t.Context(), key, func(parent *os.File, prep updatePreparation) error {
+		put := func(t *testing.T, name string, value any) {
+			t.Helper()
+			updateHoldCheck(t, os.WriteFile(filepath.Join(f.dir, name), updateDisposalRecordBytes(value), 0o600))
+		}
+		put(t, updateAbortName, abort)
+		for _, row := range []struct {
+			name   string
+			change func(*updateDisposalTicket)
+		}{
+			{"operation", func(t *updateDisposalTicket) { t.Operation = "other-operation" }},
+			{"generation", func(t *updateDisposalTicket) { t.Generation++ }},
+			{"data", func(t *updateDisposalTicket) { t.Data = "source-data" }},
+			{"custody", func(t *updateDisposalTicket) { t.Custody = "other-custody" }},
+			{"control", func(t *updateDisposalTicket) { t.Control = [5]string{} }},
+			{"copy absent", func(t *updateDisposalTicket) { t.Copy = updateDisposalIdentity{} }},
+			{"copy no inode", func(t *updateDisposalTicket) { t.Copy.Inode = 0; t.PG = updateDisposalIdentity{} }},
+			{"pg no inode", func(t *updateDisposalTicket) { t.PG.Inode = 0 }},
+			{"pg other device", func(t *updateDisposalTicket) { t.PG.Device++ }},
+			{"copy equal pg", func(t *updateDisposalTicket) { t.PG = t.Copy }},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				foreign := ticket
+				row.change(&foreign)
+				put(t, updateDisposalName, foreign)
+				if _, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep); err != errUpdateStoreRecord {
+					t.Fatal("self-consistent foreign ticket was accepted")
+				}
+			})
+		}
+		put(t, updateDisposalName, ticket)
+		t.Run("completion names a different ticket", func(t *testing.T) {
+			put(t, updateDisposedName, updateDisposalCompletion{Ticket: update.Digest([]byte("other ticket"))})
+			if _, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep); err != errUpdateStoreRecord {
+				t.Fatal("wrong ticket digest was accepted")
+			}
+			updateHoldCheck(t, os.Remove(filepath.Join(f.dir, updateDisposedName)))
+		})
+		t.Run("complete event without proof", func(t *testing.T) {
+			abort.Events = 1
+			put(t, updateAbortName, abort)
+			repairSeed(t, f.cell, f.open+progressTestLine(f.events[0]))
+			if _, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep); err != errUpdateStoreRecord {
+				t.Fatal("complete event was accepted without its durable evidence")
+			}
+		})
+		return nil
+	}))
+}
+
+func TestUpdateDisposalPendingRecordBoundary(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		bytes func([]byte) []byte
+		allow bool
+	}{
+		{"partial", func(raw []byte) []byte { return raw[:len(raw)/2] }, true},
+		{"zero suffix", func(raw []byte) []byte { return append(bytes.Clone(raw[:len(raw)/2]), 0, 0) }, true},
+		{"changed", func(_ []byte) []byte { return []byte("unrelated") }, false},
+		{"too long", func(raw []byte) []byte { return append(bytes.Clone(raw), 0) }, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f, key, abort, _, read := updateDisposalRecordsFixture(t)
+			path := filepath.Join(f.dir, ".pending-"+updateAbortName)
+			original := row.bytes(updateDisposalRecordBytes(abort))
+			updateHoldCheck(t, os.WriteFile(path, original, 0o600))
+			err := f.recordUpdateAbort(t.Context(), key, abort, read)
+			if row.allow {
+				updateHoldCheck(t, err)
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("attributable pending record was left behind")
+				}
+				return
+			}
+			if err != errUpdateStoreRecord {
+				t.Fatal("foreign pending record was accepted")
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(got, original) {
+				t.Fatal("refusal changed the foreign pending record")
+			}
+		})
+	}
+}
+
+func TestUpdateDisposalReplayRequiresExistingRecord(t *testing.T) {
+	f, key, abort, _, _ := updateDisposalRecordsFixture(t)
+	raw := updateDisposalRecordBytes(abort)
+	pending := filepath.Join(f.dir, ".pending-"+updateAbortName)
+	updateHoldCheck(t, os.WriteFile(pending, raw, 0o600))
+	updateHoldCheck(t, f.withUpdateOperation(t.Context(), key, func(parent *os.File, _ updatePreparation) error {
+		if f.syncUpdateDisposalRecord(t.Context(), parent, updateAbortName, abort, func() bool { return true }) != errUpdateStoreRecord {
+			t.Fatal("replay of a missing record created it")
+		}
+		if _, err := os.Lstat(filepath.Join(f.dir, updateAbortName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("replay published a final name")
+		}
+		got, err := os.ReadFile(pending)
+		if err != nil || !bytes.Equal(got, raw) {
+			t.Fatal("replay changed the pending record")
+		}
+		return nil
+	}))
+}
+
+func TestUpdateDisposalAbortExcludesLogWriter(t *testing.T) {
+	f, key, abort, _, read := updateDisposalRecordsFixture(t)
+	activeUpdateLogWriters.Store(f.hold, struct{}{})
+	t.Cleanup(func() { activeUpdateLogWriters.Delete(f.hold) })
+	if f.recordUpdateAbort(t.Context(), key, abort, read) != errUpdateStoreRecord {
+		t.Fatal("an active log writer did not exclude abort publication")
+	}
+	if _, err := os.Lstat(filepath.Join(f.dir, updateAbortName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("abort was published while the log writer was active")
+	}
+	activeUpdateLogWriters.Delete(f.hold)
+	updateHoldCheck(t, f.recordUpdateAbort(t.Context(), key, abort, read))
 }

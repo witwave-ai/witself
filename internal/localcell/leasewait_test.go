@@ -181,6 +181,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).withUpdateLandingNames", "(updateStore).publishUpdateLandingRecord", "(updateStore).updateLandingReference", "clearUpdateReferenceTemps",
 	"(updateStore).publishUpdateManifest", "(updateStore).publishUpdateReference", "(updateStore).readUpdateLandingNames",
 	"(updateStore).writeUpdateStoreRecord", "(updateStore).ensureUpdateStoreRecord", "(updateStore).readUpdatePreparationSet", "(updateStore).observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
+	"(updateStore).recordUpdateAbort", "(updateStore).readUpdateDisposalProgress", "(updateStore).readUpdateDisposalRecords", "(updateStore).writeUpdateDisposalRecord", "(updateStore).syncUpdateDisposalRecord", "(updateStore).saveUpdateDisposalRecord", "readUpdateDisposalRecord",
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
 	"observeUpdateSQL", "(updateStore).recordUpdateSQL", "(updateStore).updateSQLVersions", "(updateStore).checkUpdateSQLShutdown",
 	"(*Cell).readUpdateLog", "(*Cell).observeUpdateLog", "(*Cell).observeUpdateLogCleanup", "(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog",
@@ -188,6 +189,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateColdSource).checkUpdateColdHolds", "(updateStore).checkUpdateMaintenancePreparation", "(updateStore).publishUpdateMaintenance", "(updateStore).acknowledgeUpdateMaintenance",
 	"(updateStore).settleUpdateStoreRecord",
 	"(*Cell).readUpdateColdPG", "(*Cell).readUpdateColdPGWithStat", "(updateColdPG).syncUpdateColdPG", "(updateColdSource).observeUpdateCold",
+	"(updateColdSource).observeUpdateColdWithPrior", "(updateColdSource).observeUpdateDisposalSource", "(updateStore).withUpdateDisposal",
 	"(*Cell).readUpdatePGControl", "(*Cell).readUpdateColdPGTree", "(updateColdWitness).measureUpdatePGSource",
 	"(updateColdObservation).syncUpdateCold", "(updateColdObservation).recheckUpdateCold", "(updateColdWitness).checkUpdateColdAfterCopy", "(updateColdWitness).checkUpdateColdBeforeActivation",
 	"(updateColdObservation).proveUpdateBarrier", "(updateColdObservation).syncUpdateColdWith", "(*Cell).readUpdateBarrierBoot",
@@ -417,6 +419,23 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_sql_linux.go:(updateStore).updateSQLVersions":             "readUpdateSQL",
 	"update_sql_linux.go:(updateStore).checkUpdateSQLShutdown":        "updateProcessHolds updateSQLVersions",
 
+	"update_store.go:(updateStore).recordUpdateAbort":                        "readUpdateDisposalProgress withUpdateOperation writeUpdateDisposalRecord",
+	"update_store.go:(updateStore).readUpdateDisposalRecords":                "readUpdateDisposalProgress readUpdateDisposalRecord",
+	"update_store.go:(updateStore).readUpdateDisposalProgress":               "checkUpdateStore observeUpdateProgress readUpdateLog readUpdatePreparationSet",
+	"update_store.go:(updateStore).writeUpdateDisposalRecord":                "saveUpdateDisposalRecord",
+	"update_store.go:(updateStore).syncUpdateDisposalRecord":                 "saveUpdateDisposalRecord",
+	"update_store.go:(updateStore).saveUpdateDisposalRecord":                 "readUpdateStoreBytes readUpdateStoreBytes readUpdateStoreFile updateProcessHolds updateProcessHolds updateProcessHolds",
+	"update_store.go:readUpdateDisposalRecord":                               "readUpdateStoreBytes",
+	"update_dispose_linux.go:(updateStore).withUpdateDisposal":               "withUpdateOperation",
+	"update_dispose_linux.go:(*updateDisposalSession).disposalHeld":          "updateProcessHolds",
+	"update_dispose_linux.go:(*updateDisposalSession).syncDisposalRecord":    "syncUpdateDisposalRecord",
+	"update_dispose_linux.go:(*updateDisposalSession).readUpdateDisposal":    "readUpdateDisposalRecords syncUpdateDisposalRecord",
+	"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal": "observeUpdateCold observeUpdateDisposalSource readUpdateDisposalRecords readUpdatePreparationSet writeUpdateDisposalRecord",
+	"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal":  "observeUpdateDisposalSource readUpdateDisposalRecords writeUpdateDisposalRecord",
+	"update_cold_linux.go:(updateColdSource).observeUpdateCold":              "observeUpdateColdWithPrior",
+	"update_cold_linux.go:(updateColdSource).observeUpdateColdWithPrior":     "checkUpdateColdHolds checkUpdateColdHolds observeUpdateStopped readUpdateColdPG readUpdateColdPGTree readUpdateColdRecord",
+	"update_cold_linux.go:(updateColdSource).observeUpdateDisposalSource":    "observeUpdateColdWithPrior",
+
 	"update_claim.go:(updateStore).consumeUpdateStageClaimOnAbort": "checkUpdateStore readUpdateStageClaims removeUpdateStageRecord settleUpdateStageOpener",
 
 	"update_barrier.go:(*Cell).readUpdateBarrierBoot":               "openRegularBy",
@@ -603,7 +622,8 @@ var leaseWaitDetachedTexts = map[string][]string{"files.go": {"type leaseWaitDet
 // its own context into each step's, once, by these texts and these helpers.
 var leaseWaitCarried = []string{"lifecycle.go:(*Cell).Start", "reinstall.go:(*Cell).reinstallLocked"}
 var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\t\tstepCtx = withBindOperation(stepCtx, ctx)\n", "reinstall.go": "defer cancel()\n\t\t\tstepCtx = withBindOperation(stepCtx, ctx)\n",
-	"update_copy_linux.go": "c := updateCopySession{ctx: ctx,",
+	"update_dispose_linux.go": "return use(&updateDisposalSession{ctx: ctx,",
+	"update_copy_linux.go":    "c := updateCopySession{ctx: ctx,",
 	"service_boot.go": "type bindOperationKey struct{}\n\n// Nothing nests: a step loop run inside another's step would carry its own\n" +
 		"// operation, the outer step's context, over the outer one, so its bindings\n// would end at the outer step's deadline (LC-LEASE-2E7, n3).\n" +
 		"func withBindOperation(step, operation context.Context) context.Context {\n\treturn context.WithValue(step, bindOperationKey{}, operation)\n}\n\n" +
@@ -800,6 +820,19 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						"update_copy_linux.go:(*updateCopySession).giveBack/shrinkUpdateReserve",
 						"update_copy_linux.go:(*updateCopySession).verifySource/checkUpdateColdAfterCopy":
 						own = leaseWaitBoundContext(info, holder, call, "ctx := c.ctx")
+					case "update_dispose_linux.go:(*updateDisposalSession).disposalHeld/updateProcessHolds",
+						"update_dispose_linux.go:(*updateDisposalSession).syncDisposalRecord/syncUpdateDisposalRecord",
+						"update_dispose_linux.go:(*updateDisposalSession).readUpdateDisposal/readUpdateDisposalRecords",
+						"update_dispose_linux.go:(*updateDisposalSession).readUpdateDisposal/syncUpdateDisposalRecord",
+						"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal/observeUpdateCold",
+						"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal/observeUpdateDisposalSource",
+						"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal/readUpdateDisposalRecords",
+						"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal/readUpdatePreparationSet",
+						"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal/writeUpdateDisposalRecord",
+						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/observeUpdateDisposalSource",
+						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/readUpdateDisposalRecords",
+						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/writeUpdateDisposalRecord":
+						own = leaseWaitDisposalContext(info, holder, call)
 					case "update_manifest_linux.go:updateManifestBytes/readManifestBy":
 						// This validator reads supplied bytes and ignores both read
 						// parameters. A different reader must carry a live context.
@@ -1044,6 +1077,18 @@ func leaseWaitOwnTyped(info *types.Info, function *ast.FuncDecl, arguments []ast
 		}
 	}
 	return false
+}
+
+func leaseWaitDisposalContext(info *types.Info, function *ast.FuncDecl, call *ast.CallExpr) bool {
+	if function == nil || function.Recv == nil || len(function.Recv.List[0].Names) != 1 || len(call.Args) == 0 {
+		return false
+	}
+	field, ok := ast.Unparen(call.Args[0]).(*ast.SelectorExpr)
+	if !ok || field.Sel.Name != "ctx" {
+		return false
+	}
+	receiver, ok := ast.Unparen(field.X).(*ast.Ident)
+	return ok && info.Uses[receiver] != nil && info.Uses[receiver] == info.Defs[function.Recv.List[0].Names[0]]
 }
 
 // leaseWaitExposed: lit assigns to the object of the first argument or takes its
@@ -1585,12 +1630,17 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_preparation_pending_read_detached", "update_store.go", "readUpdateStoreFileLimited(ctx, filepath.Join(dir, pending),", "readUpdateStoreFileLimited(context.Background(), filepath.Join(dir, pending),",
 			"lease_wait_live:update_store.go:(updateStore).observeUpdatePreparation"},
 		{"update_cold_stat_reader_detached", "update_cold_linux.go", "return c.readUpdateColdPGWithStat(ctx,", "return c.readUpdateColdPGWithStat(context.Background(),", "lease_wait_placeholder:update_cold_linux.go:(*Cell).readUpdateColdPG"},
-		{"update_cold_profile_reader_detached", "update_cold_linux.go", "source.cell.readUpdateColdPGTree(ctx, syscall.Fstat, true)", "source.cell.readUpdateColdPGTree(context.Background(), syscall.Fstat, true)", "lease_wait_live:update_cold_linux.go:(updateColdWitness).measureUpdatePGSource"},
+		{"update_cold_profile_reader_detached", "update_cold_linux.go", "source.cell.readUpdateColdPGTree(ctx, syscall.Fstat, true, nil)", "source.cell.readUpdateColdPGTree(context.Background(), syscall.Fstat, true, nil)", "lease_wait_live:update_cold_linux.go:(updateColdWitness).measureUpdatePGSource"},
 		{"update_retry_detached", "update_hold_linux.go", "retryServiceContention(ctx,", "retryServiceContention(context.Background(),", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"update_retry_callback_detached", "update_hold_linux.go", "hold, err = c.holdUpdate(ctx)", "hold, err = c.holdUpdate(context.Background())", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"update_reap_recheck_detached", "update_reap.go", "now, err := s.readUpdateReapInventory(ctx)\n\tif err != nil || !view.sameUpdateReapInventory(now) {",
 			"now, err := s.readUpdateReapInventory(context.Background())\n\tif err != nil || !view.sameUpdateReapInventory(now) {", "lease_wait_live:update_reap.go:(updateStore).removeUpdateReapMember"},
 		{"update_operation_scope_detached", "update_store.go", "key.installation != s.scope.InstallationID || !s.checkUpdateStore(ctx)", "key.installation != s.scope.InstallationID || !s.checkUpdateStore(context.Background())", "lease_wait_placeholder:update_store.go:(updateStore).withUpdateOperation"},
+		{"update_abort_writer_detached", "update_store.go", "s.writeUpdateDisposalRecord(ctx, parent, updateAbortName", "s.writeUpdateDisposalRecord(context.Background(), parent, updateAbortName", "lease_wait_live:update_store.go:(updateStore).recordUpdateAbort"},
+		{"update_disposal_records_detached", "update_store.go", "readUpdateDisposalRecord(ctx, filepath.Join(pinned,", "readUpdateDisposalRecord(context.Background(), filepath.Join(pinned,", "lease_wait_live:update_store.go:(updateStore).readUpdateDisposalRecords"},
+		{"update_disposal_context_detached", "update_dispose_linux.go", "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", "lease_wait_carry"},
+		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, prior)", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, prior)", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal"},
+		{"update_disposal_ticket_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &p.Fence, o.pg)", "observeUpdateDisposalSource(context.Background(), &p.Fence, o.pg)", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal"},
 		{"update_copy_session_detached", "update_copy_linux.go", "c := updateCopySession{ctx: ctx,", "c := updateCopySession{ctx: context.Background(),", "lease_wait_carry"},
 		{"update_copy_fence_detached", "update_copy_linux.go", "return readUpdateColdRecord(ctx, name, dst)", "return readUpdateColdRecord(context.Background(), name, dst)", "lease_wait_placeholder:update_copy_linux.go:(*updateCopySession).checkCopyHolds"},
 		{"update_reserve_pin_detached", "update_reserve_linux.go", "r.pinReserveFile(ctx, name, settle)", "r.pinReserveFile(context.Background(), name, settle)", "lease_wait_placeholder:update_reserve_linux.go:(*updateReserveSession).observeReserve"},

@@ -80,6 +80,7 @@ const (
 	NextDisposalDurable   NextDisposal  = "durable absence"
 	NextDisposalRemainder NextDisposal  = "completion with remainder"
 	NextDisposalComplete  NextDisposal  = "complete"
+	NextDisposalOther     NextDisposal  = "other"
 	NextCommand           NextAsker     = "command with session"
 	NextHost              NextAsker     = "starting host"
 	NextDirect            NextAsker     = "direct start"
@@ -94,7 +95,7 @@ type NextCount uint8
 // definitive readback. Admission covers fresh exclusion and barrier checks.
 // An exact reserve is this operation's own disk space, whole or partly released.
 // Reserve pending means an exact release has been authorized after exhaustion.
-// On abort, absence without a ticket requires proof of no candidate.
+// On abort, the ticket precedes durable absence, even if no candidate existed.
 // An implicit first reference can count as a durable original reference.
 type NextFacts struct {
 	Mark, Prefix, Suffix, Admission, Reserve NextProof
@@ -273,6 +274,7 @@ func (f NextFacts) nextSettlement(count int, forward, closed bool) (NextStep, Ne
 		nextRule{opposite != NextAbsent || terminal != NextAbsent && terminal != NextExact, NextHold, nextDirection},
 		nextRule{forward && (f.Abort != NextAbsent || f.Disposal != NextNoDisposal), NextHold, nextDirection},
 		nextRule{!forward && f.Abort != NextExact && (f.Abort != NextAbsent || terminal == NextExact || f.Disposal != NextNoDisposal), NextHold, nextDirection},
+		nextRule{f.Disposal == NextDisposalOther, NextHold, nextDisposal},
 		nextRule{closing && terminal != NextExact || forward && terminal == NextExact && count != 18, NextHold, nextTerminal},
 		nextRule{f.Entry == "" || f.Binding == "", NextUnfinished, nextEntry}, // 38b, 49, 51
 		nextRule{f.Entry != NextOriginal && f.Entry != NextResult, NextHold, nextEntry},
@@ -324,8 +326,7 @@ func (f NextFacts) nextAbort(count int) (NextStep, NextReason) {
 		nextRule{f.Programs != NextDeparted && (f.Programs != NextNever || count >= 12), NextHold, nextPrograms},
 		nextRule{f.Candidate == "", NextUnfinished, nextCandidate}, // 39c–40c
 		nextRule{f.Candidate != NextNoCandidate && f.Candidate != NextPartial && f.Candidate != NextWhole && f.Candidate != NextClean && f.Candidate != NextDirty, NextHold, nextCandidate},
-		nextRule{f.Candidate == NextNoCandidate && f.Disposal == NextNoDisposal, NextCompleteDisposal, nextDisposal},
-		nextRule{f.Disposal == NextNoDisposal, NextPublishDisposal, nextDisposal},
+		nextRule{f.Disposal == NextNoDisposal, NextPublishDisposal, nextDisposal}, // 39c, 39d
 		nextRule{f.Disposal == NextDisposalTicket && f.Candidate != NextNoCandidate, NextRemoveCandidate, nextDisposal},
 		nextRule{f.Candidate != NextNoCandidate, NextHold, nextCandidate},
 		nextRule{f.Disposal == NextDisposalTicket || f.Disposal == NextDisposalRemoved, NextSyncDisposal, nextDisposal},

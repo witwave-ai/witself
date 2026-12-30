@@ -83,6 +83,15 @@ func missingUpdateColdHold(hold any) bool {
 }
 
 func (s updateColdSource) observeUpdateCold(ctx context.Context, expected *maintenanceFence) (updateColdObservation, error) {
+	return s.observeUpdateColdWithPrior(ctx, expected, updateColdPG{})
+}
+
+func (s updateColdSource) observeUpdateDisposalSource(ctx context.Context, fence *maintenanceFence, prior updateColdPG) (updateColdPG, error) {
+	o, err := s.observeUpdateColdWithPrior(ctx, fence, prior)
+	return o.pg, err
+}
+
+func (s updateColdSource) observeUpdateColdWithPrior(ctx context.Context, expected *maintenanceFence, prior updateColdPG) (updateColdObservation, error) {
 	if err := s.checkUpdateColdHolds(ctx); err != nil {
 		return updateColdObservation{}, err
 	}
@@ -96,9 +105,17 @@ func (s updateColdSource) observeUpdateCold(ctx context.Context, expected *maint
 	if err != nil {
 		return updateColdObservation{}, err
 	}
-	pg, err := s.cell.readUpdateColdPG(ctx)
+	var pg updateColdPG
+	if prior.control == (updateColdControl{}) {
+		pg, err = s.cell.readUpdateColdPG(ctx)
+	} else {
+		pg, err = s.cell.readUpdateColdPGTree(ctx, syscall.Fstat, false, &prior.control)
+	}
 	if err != nil {
 		return updateColdObservation{}, err
+	}
+	if prior.directory != 0 && pg.tree != prior.tree {
+		return updateColdObservation{}, errUpdateColdChanged
 	}
 	if err := s.checkUpdateColdHolds(ctx); err != nil {
 		return updateColdObservation{}, err
@@ -393,7 +410,7 @@ func (c *Cell) readUpdateColdPG(ctx context.Context) (updateColdPG, error) {
 }
 
 func (c *Cell) readUpdateColdPGWithStat(ctx context.Context, statFile func(int, *syscall.Stat_t) error) (updateColdPG, error) {
-	return c.readUpdateColdPGTree(ctx, statFile, false)
+	return c.readUpdateColdPGTree(ctx, statFile, false, nil)
 }
 
 // The private launch consumes settings from exactly the already witnessed source.
@@ -402,7 +419,7 @@ func (w updateColdWitness) measureUpdatePGSource(ctx context.Context) (updatePGI
 	if err := source.checkUpdateColdHolds(ctx); err != nil {
 		return updatePGInventory{}, err
 	}
-	pg, err := source.cell.readUpdateColdPGTree(ctx, syscall.Fstat, true)
+	pg, err := source.cell.readUpdateColdPGTree(ctx, syscall.Fstat, true, nil)
 	if err != nil {
 		return updatePGInventory{}, err
 	}
@@ -417,7 +434,7 @@ func (w updateColdWitness) measureUpdatePGSource(ctx context.Context) (updatePGI
 	return updatePGInventory{system: pg.control.system, settings: settings}, nil
 }
 
-func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *syscall.Stat_t) error, measureSettings bool) (updateColdPG, error) {
+func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *syscall.Stat_t) error, measureSettings bool, witnessed *updateColdControl) (updateColdPG, error) {
 	p := updateColdPG{root: c.cfg.Root}
 	if _, err := os.Lstat(c.path("pg", "postmaster.pid")); !errors.Is(err, os.ErrNotExist) {
 		return p, errUpdatePGPID
@@ -427,19 +444,25 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 	}
 	// The packaged tools can touch atime. Read exact bytes without access-time
 	// updates and use a private projection of the location-independent inputs.
-	dir, err := os.MkdirTemp("/tmp", "witself-cold-")
-	if err != nil {
-		return p, errUpdatePGLayout
-	}
-	defer func() {
-		for _, name := range []string{"global/pg_control", "global", "PG_VERSION", "postgresql.conf",
-			"postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "."} {
-			_ = os.Remove(filepath.Join(dir, name))
+	var dir string
+	if witnessed == nil {
+		var err error
+		dir, err = os.MkdirTemp("/tmp", "witself-cold-")
+		if err != nil {
+			return p, errUpdatePGLayout
 		}
-	}()
-	if os.Mkdir(filepath.Join(dir, "global"), 0o700) != nil ||
-		os.WriteFile(filepath.Join(dir, "postgresql.auto.conf"), nil, 0o600) != nil {
-		return p, errUpdatePGLayout
+		defer func() {
+			for _, name := range []string{"global/pg_control", "global", "PG_VERSION", "postgresql.conf",
+				"postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "."} {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
+		}()
+		if os.Mkdir(filepath.Join(dir, "global"), 0o700) != nil ||
+			os.WriteFile(filepath.Join(dir, "postgresql.auto.conf"), nil, 0o600) != nil {
+			return p, errUpdatePGLayout
+		}
+	} else if witnessed.state != "shut down" {
+		return p, errUpdatePGControl
 	}
 	// Values give the required object type (directory or file).
 	needed := map[string]bool{
@@ -448,7 +471,7 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 		"pg/postgresql.conf": false, "pg/pg_hba.conf": false, "pg/pg_ident.conf": false,
 	}
 	tree, inventory := sha256.New(), sha256.New()
-	err = walkUpdateColdPG(ctx, p.root, statFile, func(f *os.File, stat *syscall.Stat_t) error {
+	err := walkUpdateColdPG(ctx, p.root, statFile, func(f *os.File, stat *syscall.Stat_t) error {
 		name := f.Name()
 		if !utf8.ValidString(name) || strings.HasPrefix(filepath.Base(name), ".pending-") || strings.Count(name, "/") == 1 && drillStartupLeaf(filepath.Base(name)) != "" {
 			return errUpdatePGLayout
@@ -484,6 +507,9 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 		}
 		_, _ = tree.Write(digest[:])
 		_, _ = inventory.Write(digest[:])
+		if dir == "" {
+			return nil
+		}
 		return os.WriteFile(filepath.Join(dir, strings.TrimPrefix(name, "pg/")), data, 0o600)
 	}, nil)
 	if err != nil {
@@ -494,6 +520,12 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 	}
 	copy(p.tree[:], tree.Sum(nil))
 	copy(p.inventory[:], inventory.Sum(nil))
+	if dir == "" {
+		// The caller compares the digest containing this tuple and the raw
+		// control-file hash to its durable, admitted value.
+		p.control = *witnessed
+		return p, nil
+	}
 	p.control, err = (updateColdProbe{c}).measureUpdateColdPostgres(ctx, dir)
 	if err == nil && measureSettings {
 		var control pgControlData

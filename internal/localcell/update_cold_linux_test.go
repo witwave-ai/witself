@@ -373,6 +373,56 @@ func TestUpdateColdRecheckRejectsDurablyEquivalentReplacement(t *testing.T) {
 	if err := before.recheckUpdateCold(t.Context(), nil); err != errUpdateColdChanged {
 		t.Fatalf("in-run recheck accepted a replacement with matching durable identity: %v", err)
 	}
+	if _, err := source.observeUpdateDisposalSource(t.Context(), nil, before.pg); err != errUpdateColdChanged {
+		t.Fatalf("disposal accepted a replacement with matching durable identity: %v", err)
+	}
+}
+
+func TestUpdateDisposalSourceReadsWithoutProjection(t *testing.T) {
+	cell, _ := unitCell(t)
+	writeUpdateBarrierPG(t, cell)
+	source, _ := holdUpdateColdSource(t, cell)
+	initial, err := source.observeUpdateDisposalSource(t.Context(), nil, updateColdPG{})
+	updateHoldCheck(t, err)
+	for _, tool := range []string{"pg_controldata", "postgres"} {
+		updateHoldCheck(t, os.Remove(filepath.Join(cell.cfg.Binaries.PostgresDir, tool)))
+	}
+	prior := updateColdPG{control: initial.control}
+	t.Run("fresh_holder", func(t *testing.T) {
+		got, err := source.observeUpdateDisposalSource(t.Context(), nil, prior)
+		if err != nil || got != initial {
+			t.Fatalf("write-free reading differs from the original: %v", err)
+		}
+	})
+	t.Run("inconsistent_control", func(t *testing.T) {
+		wrong := prior
+		wrong.control.state = "in production"
+		if _, err := source.observeUpdateDisposalSource(t.Context(), nil, wrong); err != errUpdatePGControl {
+			t.Fatalf("accepted control without a stopped source: %v", err)
+		}
+	})
+	t.Run("different_control_bytes", func(t *testing.T) {
+		path := cell.path("pg", "global", "pg_control")
+		info, err := os.Stat(path)
+		updateHoldCheck(t, err)
+		changed := make([]byte, 8192)
+		changed[0] = 1
+		updateHoldCheck(t, os.WriteFile(path, changed, 0o600))
+		updateHoldCheck(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+		got, err := source.observeUpdateDisposalSource(t.Context(), nil, prior)
+		updateHoldCheck(t, err)
+		if got.updateColdDurableDigest() == initial.updateColdDurableDigest() {
+			t.Fatal("reused control tuple hid changed raw control bytes")
+		}
+	})
+	t.Run("postmaster_pid", func(t *testing.T) {
+		pid := cell.path("pg", "postmaster.pid")
+		updateHoldCheck(t, os.WriteFile(pid, []byte("1\n"), 0o600))
+		t.Cleanup(func() { updateHoldCheck(t, os.Remove(pid)) })
+		if _, err := source.observeUpdateDisposalSource(t.Context(), nil, prior); err != errUpdatePGPID {
+			t.Fatalf("accepted a source with a postmaster PID: %v", err)
+		}
+	})
 }
 
 func TestUpdateColdSourceContinuity(t *testing.T) {

@@ -252,7 +252,9 @@ func nextAbortCuts() []nextCut {
 	rows = append(rows, nextCut{"39c", facts, NextPublishDisposal})
 	empty := nextOldInput()
 	empty.Abort = NextExact
-	rows = append(rows, nextCut{"39d", empty, NextCompleteDisposal})
+	rows = append(rows, nextCut{"39d", empty, NextPublishDisposal})
+	empty.Disposal = NextDisposalRemoved
+	rows = append(rows, nextCut{"39d/ticket", empty, NextSyncDisposal})
 
 	facts.Disposal = NextDisposalTicket
 	rows = append(rows, nextCut{"40", facts, NextRemoveCandidate})
@@ -480,6 +482,9 @@ func nextEffect(t *testing.T, facts NextFacts, step NextStep) NextFacts {
 		facts.Events++
 	case NextPublishDisposal:
 		facts.Disposal = NextDisposalTicket
+		if facts.Candidate == NextNoCandidate {
+			facts.Disposal = NextDisposalRemoved
+		}
 	case NextRemoveCandidate:
 		facts.Candidate, facts.Disposal = NextNoCandidate, NextDisposalRemoved
 	case NextSyncDisposal:
@@ -584,6 +589,9 @@ func nextInterruptions(before, after NextFacts, step NextStep) []NextFacts {
 		cuts = append(cuts, visible)
 	}
 	for i := range cuts {
+		if cuts[i].Disposal == NextDisposalDurable {
+			cuts[i].Disposal = NextDisposalRemoved
+		}
 		switch cuts[i].Fence {
 		case NextUnlinkUnsynced, NextUnlinked:
 			cuts[i].Fence = NextFenceAbsent
@@ -766,6 +774,9 @@ func TestNextUpdateDataConflicts(t *testing.T) {
 		}, nextCandidate},
 		{"abort with foreign disposal", abort, func(f *NextFacts) {
 			f.Disposal = NextDisposal("foreign")
+		}, nextDisposal},
+		{"damaged disposal before reserve release", abort, func(f *NextFacts) {
+			f.Disposal, f.Reserve = NextDisposalOther, NextPending
 		}, nextDisposal},
 		{"committed candidate lost before event 17", private, func(f *NextFacts) {
 			f.Candidate = NextNoCandidate

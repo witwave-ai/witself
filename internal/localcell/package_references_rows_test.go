@@ -147,6 +147,12 @@ var packageReferencesRows = []struct {
 		[]string{"ref:service_health.go:startReader:(*Cell).updateLineAllows"}},
 	{"start_guard_registration_alias", [][4]string{{"service_health.go", "append", "", "\nvar registrationGuard = (*Cell).AdmitServiceRegistration\n"}},
 		[]string{"ref:service_health.go:registrationGuard:(*Cell).AdmitServiceRegistration"}},
+	{"update_abort_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar abortProbe = (updateStore).recordUpdateAbort\n"}},
+		[]string{"ref:process_linux.go:abortProbe:(updateStore).recordUpdateAbort"}},
+	{"update_disposal_record_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar disposalRecordProbe = (updateStore).writeUpdateDisposalRecord\n"}},
+		[]string{"ref:process_linux.go:disposalRecordProbe:(updateStore).writeUpdateDisposalRecord"}},
+	{"update_disposal_effect_alias", [][4]string{{"process_linux.go", "append", "", "\nvar disposalEffectProbe = (*updateDisposalSession).settleUpdateDisposal\n"}},
+		[]string{"ref:process_linux.go:disposalEffectProbe:(*updateDisposalSession).settleUpdateDisposal"}},
 	{"update_stage_ticket_place_alias", [][4]string{{"update_selector.go", "append", "", "\nvar stageTicketPlaceProbe = update.StageTicket.SweepPlace\n"}},
 		[]string{"ref:update_selector.go:stageTicketPlaceProbe:(github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace"}},
 	{"file_removed", [][4]string{{"doc.go", "-", "", ""}}, []string{"file:doc.go"}},
@@ -430,6 +436,49 @@ func updateNextReferences(path string, file *ast.File, names map[string]bool) ma
 		return true
 	})
 	return refs
+}
+
+func updateNextDisposalReference(path, owner, name string) bool {
+	if path != "internal/localcell/update_dispose_linux.go" {
+		return false
+	}
+	switch owner {
+	case "(*updateDisposalSession).readUpdateDisposal":
+		switch name {
+		case "NextProof", "NextDisposal", "NextExact", "NextAbsent", "NextOther", "NextNoDisposal", "NextDisposalTicket",
+			"NextDisposalRemoved", "NextDisposalDurable", "NextDisposalRemainder", "NextDisposalComplete", "NextDisposalOther":
+			return true
+		}
+	case "(*updateDisposalSession).settleUpdateDisposal":
+		switch name {
+		case "NextStep", "NextRemoveCandidate", "NextSyncDisposal", "NextCompleteDisposal":
+			return true
+		}
+	}
+	return false
+}
+
+func TestUpdateDisposalNextReferenceFixtures(t *testing.T) {
+	const file = "internal/localcell/update_dispose_linux.go"
+	const read = "(*updateDisposalSession).readUpdateDisposal"
+	const settle = "(*updateDisposalSession).settleUpdateDisposal"
+	for _, row := range []struct {
+		path, owner, name string
+		allowed           bool
+	}{
+		{file, read, "NextDisposalComplete", true},
+		{file, settle, "NextRemoveCandidate", true},
+		{file, settle, "NextUpdateStep", false},
+		{file, read, "NextRemoveCandidate", false},
+		{file, "(*Cell).Start", "NextDisposalComplete", false},
+		{"internal/localcell/trust/update_session_linux.go", read, "NextDisposalComplete", false},
+	} {
+		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+			if got := updateNextDisposalReference(row.path, row.owner, row.name); got != row.allowed {
+				t.Fatalf("disposal classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
 }
 
 func TestUpdateNextReferenceFixtures(t *testing.T) {
@@ -834,7 +883,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != bindingWriter || owner != "writeServiceBindingRecord" &&
 							owner != "projectedBindingOps" && owner != "(projectedBindingOps).complete"
 					default:
-						referenced = nextRefs[id] || updateSweepProductionReference(path, owner, id.Name)
+						referenced = nextRefs[id] && !updateNextDisposalReference(path, owner, id.Name) || updateSweepProductionReference(path, owner, id.Name)
 					}
 					if referenced {
 						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
@@ -1645,7 +1694,8 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 	case *ast.TypeSpec:
 		if structure, ok := declaration.Type.(*ast.StructType); ok && (path == "internal/localcell/update_store.go" && owner == "updateStore" ||
 			path == "internal/localcell/update_log.go" && owner == "updateLogClosure" ||
-			path == "internal/localcell/update_terminal.go" && owner == "updateTerminalRemoval") {
+			path == "internal/localcell/update_terminal.go" && owner == "updateTerminalRemoval" ||
+			path == "internal/localcell/update_exit_linux.go" && owner == "updateAllGone") {
 			fields = structure.Fields.List
 		}
 	}

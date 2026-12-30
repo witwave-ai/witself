@@ -135,6 +135,11 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).readUpdateBarrierBoot
 newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore readUpdateStoreBytes readUpdateStoreFile readUpdateStoreFileLimited (updateStore).canInitializeUpdateCounter (*updateStore).spendUpdateGeneration
 (updateStore).writeUpdateStoreRecord (updateStore).readUpdatePreparationSet (updateStore).observeUpdatePreparation (*updateStore).publishUpdatePreparation
+(updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord (updateStore).syncUpdateDisposalRecord (updateStore).saveUpdateDisposalRecord readUpdateDisposalRecord
+(updateStore).withUpdateDisposal (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalAbsent (*updateDisposalSession).syncDisposalRecord
+(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal
+(*updateDisposalSession).disposalEffect walkUpdateDisposal statUpdateDisposal
+(updateColdSource).observeUpdateColdWithPrior (updateColdSource).observeUpdateDisposalSource
 (updateStore).writeUpdateStageClaim (updateStore).readUpdateStageClaims (updateStore).writeUpdateStageTicket (updateStore).advanceUpdateStageTicket
 (updateStore).updateStageClaimPath (updateStore).readUpdateStageTickets (updateStore).ensureUpdateStageDir readUpdateStageNames (updateStore).readUpdateStageTemporary
 (updateStore).readUpdateStageMembers updateStageObligations
@@ -844,7 +849,9 @@ update_cold_linux.go
 	import context crypto/sha256 errors fmt golang.org/x/sys/unix io os os/exec path/filepath reflect regexp slices strconv strings syscall unicode/utf8
 	(*Cell).readUpdateColdPGTree (*Cell).readUpdatePGControl (*os.File).Write x2 os.Mkdir os.MkdirTemp os.Remove os.WriteFile x2
 	(updateColdSource).checkUpdateColdHolds (*UpdateHold).RevalidatePair
-	(updateColdSource).observeUpdateCold (*Cell).observeUpdateStopped (updateColdSource).checkUpdateColdHolds x2
+	(updateColdSource).observeUpdateCold (updateColdSource).observeUpdateColdWithPrior
+	(updateColdSource).observeUpdateColdWithPrior (*Cell).observeUpdateStopped (updateColdSource).checkUpdateColdHolds x2
+	(updateColdSource).observeUpdateDisposalSource (updateColdSource).observeUpdateColdWithPrior
 	(updateColdObservation).syncUpdateCold (updateColdSource).checkUpdateColdHolds
 	(updateColdWitness).measureUpdatePGSource (updateColdSource).checkUpdateColdHolds x2
 	confirmUpdateDeparture golang.org/x/sys/unix.PidfdOpen
@@ -870,6 +877,17 @@ update_copy_linux.go
 	(updateStore).withUpdateCopy (updateStore).withUpdateOperation
 	planUpdateCopy readManifestBy
 	updateCopyStat openUpdateCapacityEntry
+update_dispose_linux.go
+	import context github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os reflect
+	(*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld statUpdateDisposal
+	(*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalHeld x2
+	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).disposalHeld x4 (*updateDisposalSession).syncDisposalRecord (updateColdSource).observeUpdateDisposalSource (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
+	(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).syncUpdateDisposalRecord statUpdateDisposal x2
+	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x2 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).syncDisposalRecord (updateColdSource).observeUpdateDisposalSource (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat statUpdateDisposal x2 walkUpdateDisposal x2
+	(*updateDisposalSession).syncDisposalRecord (*updateDisposalSession).disposalHeld (updateStore).syncUpdateDisposalRecord
+	(updateStore).withUpdateDisposal (updateStore).withUpdateOperation
+	statUpdateDisposal golang.org/x/sys/unix.Openat2
+	walkUpdateDisposal openUpdateCapacityEntry statUpdateDisposal x2 walkUpdateDisposal
 update_exit_linux.go
 	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices strconv strings time
 	(updateStore).proveUpdateDeparture golang.org/x/sys/unix.PidfdSendSignal
@@ -1028,7 +1046,7 @@ update_sql_linux.go
 	import context crypto/sha256 encoding/base32 encoding/json errors github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os path/filepath strconv
 	(updateStore).recordUpdateSQL (updateStore).readUpdatePreparationSet openUpdatePGDir
 update_store.go
-	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath strconv strings time
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath reflect strconv strings time
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).updateLandingScope (updateStore).checkUpdateStore readUpdateStoreBytes
@@ -1039,6 +1057,12 @@ update_store.go
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).readUpdatePreparationSet os.Mkdir publishUpdatePrivateRecord readUpdateStoreBytes syncDirectory x2
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
+	(updateStore).readUpdateDisposalProgress (*Cell).observeUpdateProgress (*Cell).readUpdateLog (updateStore).checkUpdateStore (updateStore).readUpdatePreparationSet
+	(updateStore).readUpdateDisposalRecords (updateStore).readUpdateDisposalProgress readUpdateDisposalRecord
+	(updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).withUpdateOperation (updateStore).writeUpdateDisposalRecord
+	(updateStore).writeUpdateDisposalRecord (updateStore).saveUpdateDisposalRecord
+	(updateStore).syncUpdateDisposalRecord (updateStore).saveUpdateDisposalRecord
+	(updateStore).saveUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat publishUpdatePrivateRecord readUpdateStoreBytes x2 readUpdateStoreFile
 	(updateStore).withUpdateOperation (updateStore).checkUpdateStore openUpdateCapacityEntry x3 privateDir x2
 	(updateStore).useUpdateSQL (updateStore).withUpdateOperation golang.org/x/sys/unix.Unlinkat publishUpdatePrivateRecord readUpdateStoreBytes x2
 	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 syncDirectory x2 writeAtomicRecord
@@ -1052,6 +1076,7 @@ update_store.go
 	readUpdateStoreBytes readUpdateStoreFile
 	readUpdateStoreFile readUpdateStoreFileLimited
 	readUpdateStoreFileLimited openPrivateReader openRegularBy
+	readUpdateDisposalRecord readUpdateStoreBytes
 update_terminal.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os time
 	(updateStore).advanceUpdateTerminal (*Cell).closeUpdateLog (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateFenceAbsent (updateStore).checkUpdateMaintenancePreparation (updateStore).checkUpdateStore x3 (updateStore).publishUpdateMaintenance (updateStore).settleUpdateStoreRecord (updateStore).writeUpdateStoreRecord readUpdateStoreBytes x3 readUpdateTerminal removePrivateFile syncDirectory

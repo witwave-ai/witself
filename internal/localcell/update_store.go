@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -310,6 +311,215 @@ func (s updateStore) ensureUpdateStoreRecord(ctx context.Context, path string, n
 		return errUpdateStoreRecord
 	}
 	return nil
+}
+
+const (
+	updateAbortName    = "abort.json"
+	updateDisposalName = "dispose.json"
+	updateDisposedName = "disposed.json"
+)
+
+type updateAbortReason string
+
+const (
+	updateAbortFailedStep      updateAbortReason = "failed step"
+	updateAbortLostCandidate   updateAbortReason = "lost candidate"
+	updateAbortDiscardConsent  updateAbortReason = "consent to discard"
+	updateAbortPersonRequested updateAbortReason = "asked by a person"
+)
+
+type updateAbortDecision struct {
+	Operation  string
+	Generation int
+	Events     uint64
+	Selected   string
+	Revision   uint64
+	Reason     updateAbortReason
+}
+
+type updateDisposalIdentity struct{ Device, Inode uint64 }
+type updateDisposalTicket struct {
+	Operation     string
+	Generation    int
+	Data, Custody string
+	Copy, PG      updateDisposalIdentity
+	Control       [5]string
+}
+type updateDisposalCompletion struct{ Ticket string }
+type updateDisposalImage struct {
+	Record json.RawMessage
+	Digest string
+}
+
+func updateDisposalRecordBytes(record any) []byte {
+	body, _ := json.Marshal(record)
+	raw, _ := json.Marshal(updateDisposalImage{body, update.Digest(body)})
+	return raw
+}
+
+func readUpdateDisposalRecord(ctx context.Context, path string, record any) (bool, error) {
+	raw, err := readUpdateStoreBytes(ctx, path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	var image updateDisposalImage
+	if err != nil || !decodeUpdatePermit(raw, &image) || image.Digest != update.Digest(image.Record) || !decodeUpdatePermit(image.Record, record) {
+		return false, errUpdateStoreRecord
+	}
+	return true, nil
+}
+
+func (a updateAbortDecision) matchesUpdateAbort(prep updatePreparation, plan updatePlan, events uint64) bool {
+	if a.Operation != prep.OperationID || a.Generation != prep.Fence.Generation || a.Events != events ||
+		a.Selected != plan.updateReferenceSource().generation || a.Events > updateTxnEventLimit-2 {
+		return false
+	}
+	switch a.Reason {
+	case updateAbortFailedStep, updateAbortLostCandidate, updateAbortDiscardConsent, updateAbortPersonRequested:
+	default:
+		return false
+	}
+	staged := prep.StopEpoch
+	if !plan.TargetStaged {
+		staged++
+	}
+	return a.Revision == prep.StopEpoch && (plan.TargetStaged || events <= 9) ||
+		a.Revision == staged && events >= 9 || a.Revision == staged+2 && events == updateTxnEventLimit-2
+}
+
+func (s updateStore) readUpdateDisposalProgress(ctx context.Context, parent *os.File, prep updatePreparation, requireOpen bool) (updatePlan, updateTxnScanResult, error) {
+	dir := s.cell.path("journal", "updates", prep.OperationID)
+	stored, plan, prepErr := s.readUpdatePreparationSet(ctx, dir)
+	log, logErr := s.cell.readUpdateLog(ctx)
+	if prepErr != nil || !reflect.DeepEqual(stored, prep) || logErr != nil || log.tornTail || requireOpen && log.updateComplete {
+		return updatePlan{}, updateTxnScanResult{}, errUpdateStoreRecord
+	}
+	if log.updateComplete && log.pending == nil {
+		log.pending = &Interruption{Operation: "update"}
+	}
+	intent := plan.updatePlanIntent(prep)
+	subject := updateTxnSubject{intent.id, intent.key, prep.updateTxnOwner()}
+	seen, err := s.cell.observeUpdateProgress(ctx, log, subject)
+	progress, valid := updateTxnScanPrefix(subject, seen.progress)
+	if err != nil || !valid || !sameUpdatePGDir(parent, dir) || !s.checkUpdateStore(ctx) {
+		return updatePlan{}, updateTxnScanResult{}, errUpdateStoreRecord
+	}
+	return plan, progress, nil
+}
+
+func (s updateStore) readUpdateDisposalRecords(ctx context.Context, parent *os.File, prep updatePreparation) (abort updateAbortDecision, ticket updateDisposalTicket, done bool, err error) {
+	pinned := "/proc/self/fd/" + strconv.FormatUint(uint64(parent.Fd()), 10)
+	var completion updateDisposalCompletion
+	var present [3]bool
+	var damaged bool
+	for i, record := range [...]any{&abort, &ticket, &completion} {
+		present[i], err = readUpdateDisposalRecord(ctx, filepath.Join(pinned, [...]string{updateAbortName, updateDisposalName, updateDisposedName}[i]), record)
+		if err != nil || i > 0 && present[i] && !present[i-1] {
+			damaged = true
+			break
+		}
+	}
+	if !present[0] {
+		if damaged {
+			err = errUpdateStoreRecord
+		}
+		return updateAbortDecision{}, ticket, false, err
+	}
+	plan, progress, err := s.readUpdateDisposalProgress(ctx, parent, prep, false)
+	if err != nil || !abort.matchesUpdateAbort(prep, plan, progress.head.revision) {
+		return updateAbortDecision{}, ticket, false, errUpdateStoreRecord
+	}
+	if damaged || present[1] && (ticket.Operation != prep.OperationID || ticket.Generation != prep.Fence.Generation || ticket.Data != prep.Data || ticket.Custody != plan.Custody || ticket.Control[3] != "shut down" ||
+		ticket.Copy.Inode == 0 && (ticket.Copy.Device != 0 || ticket.PG != (updateDisposalIdentity{})) ||
+		ticket.PG.Inode == 0 && ticket.PG.Device != 0 || ticket.PG.Inode != 0 && (ticket.PG.Device != ticket.Copy.Device || ticket.PG == ticket.Copy)) ||
+		present[2] && completion.Ticket != update.Digest(updateDisposalRecordBytes(ticket)) {
+		return abort, ticket, false, errUpdateStoreRecord
+	}
+	return abort, ticket, present[2], nil
+}
+
+var afterUpdateDisposalRecordEffect func(string, string) error
+
+func (s updateStore) writeUpdateDisposalRecord(ctx context.Context, parent *os.File, name string, record any, check func() bool) error {
+	return s.saveUpdateDisposalRecord(ctx, parent, name, record, check, true)
+}
+
+func (s updateStore) syncUpdateDisposalRecord(ctx context.Context, parent *os.File, name string, record any, check func() bool) error {
+	return s.saveUpdateDisposalRecord(ctx, parent, name, record, check, false)
+}
+
+func (s updateStore) saveUpdateDisposalRecord(ctx context.Context, parent *os.File, name string, record any, check func() bool, publish bool) (err error) {
+	if s.cold == nil {
+		return errUpdateStoreScope
+	}
+	if _, busy := activeUpdateLogWriters.LoadOrStore(s.hold, struct{}{}); busy {
+		return errUpdateStoreRecord
+	}
+	defer activeUpdateLogWriters.Delete(s.hold)
+	pinned := "/proc/self/fd/" + strconv.FormatUint(uint64(parent.Fd()), 10)
+	path, next := filepath.Join(pinned, name), updateDisposalRecordBytes(record)
+	prior, readErr := readUpdateStoreBytes(ctx, path)
+	touched := false
+	defer func() {
+		if touched {
+			s.hold.failUpdatePublication(err)
+		}
+	}()
+	run := func(site string, effect func() error) {
+		if err != nil {
+			return
+		}
+		if !updateProcessHolds(ctx, s) || !check() || !updateProcessHolds(ctx, s) {
+			err = errUpdateStoreRecord
+			return
+		}
+		touched = true
+		if effect() != nil || afterUpdateDisposalRecordEffect != nil && afterUpdateDisposalRecordEffect(name, site) != nil {
+			err = errUpdateStoreRecord
+		}
+	}
+	if publish && errors.Is(readErr, os.ErrNotExist) {
+		pending := ".pending-" + name
+		pendingPath := filepath.Join(pinned, pending)
+		before, info, inspectErr := readUpdateStoreFile(ctx, pendingPath)
+		if !errors.Is(inspectErr, os.ErrNotExist) {
+			if inspectErr != nil || len(before) > len(next) || !bytes.HasPrefix(next, bytes.TrimRight(before, "\x00")) {
+				return errUpdateStoreRecord
+			}
+			run("pending-remove", func() error {
+				current, statErr := updateLockNamedFile(pendingPath)
+				if statErr != nil || !sameUpdateLogFile(info, current) {
+					return errUpdateStoreRecord
+				}
+				return unix.Unlinkat(int(parent.Fd()), pending, 0)
+			})
+		}
+		publishUpdatePrivateRecord(pinned, name, next, parent.Sync, run, pending)
+	} else if readErr == nil && bytes.Equal(prior, next) {
+		run("directory-sync", parent.Sync)
+	} else {
+		return errUpdateStoreRecord
+	}
+	if raw, readErr := readUpdateStoreBytes(ctx, path); err != nil || readErr != nil || !bytes.Equal(raw, next) || !check() || !updateProcessHolds(ctx, s) {
+		return errUpdateStoreRecord
+	}
+	return nil
+}
+
+func (s updateStore) recordUpdateAbort(ctx context.Context, key updateTxnKey, abort updateAbortDecision, read func() (updateTxnSelection, error)) error {
+	if read == nil {
+		return errUpdateStoreRecord
+	}
+	return s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
+		check := func() bool {
+			plan, progress, err := s.readUpdateDisposalProgress(ctx, parent, prep, true)
+			selection, selectErr := read()
+			return err == nil && selectErr == nil &&
+				abort.matchesUpdateAbort(prep, plan, progress.head.revision) && selection.journal.revision == abort.Revision &&
+				updateTxnSelect(plan.updatePlanIntent(prep), progress, selection, updateTxnFresh{}) == updateTxnSourceSelected
+		}
+		return s.writeUpdateDisposalRecord(ctx, parent, updateAbortName, abort, check)
+	})
 }
 
 const updateSQLTargetName = "sql-target.json"

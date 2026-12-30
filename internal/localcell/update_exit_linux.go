@@ -39,6 +39,8 @@ func validUpdateExitReason(reason updateExitReason) bool {
 type updateAllGone struct {
 	scope    updatePermitScope
 	attempts []string
+	hold     *UpdateHold
+	reason   updateExitReason
 }
 
 type updateExitResult struct {
@@ -290,7 +292,7 @@ func (s updateStore) proveUpdateExitWith(ctx context.Context, scope updatePermit
 	proof, ok = s.proveUpdateExitStage(ctx, attempts[firstPG:], permits, boot, reason, final, &full, send, bound, true)
 	proof.restrictedGone = true
 	if ok {
-		proof.allGone = &updateAllGone{scope: scope, attempts: attempts}
+		proof.allGone = &updateAllGone{scope: scope, attempts: attempts, hold: s.hold, reason: reason}
 	}
 	return proof
 }
