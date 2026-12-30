@@ -7332,9 +7332,15 @@ If the cell was `faulted` when this removal began, and this platform has
 again. The removal itself names no command that stops a host.
 
 When removal has to stop programs of a cell that has a service record but no
-host, it uses the programs of the generation that `binding.json` in the folder
-`service` names, and if that record is missing or damaged those of the
-generation that the service record names, unless that is a `systemd-user` record
+host, it checks `binding.json` in the folder `service`. If the settled activation
+journal shows that the record names the activated generation or the one it
+directly replaced, at that generation's activation revision, removal uses the
+activated generation's programs. Otherwise it uses the programs of the
+generation that `binding.json` names. If the chosen generation cannot be verified,
+removal has no programs to stop PostgreSQL.
+
+If `binding.json` is missing or damaged, removal uses the programs of the
+generation named by the service record, unless it is a `systemd-user` record
 that names the installation's entry as its host. If the service record is of
 that kind, `binding.json` is missing or damaged and a process with the number
 recorded for PostgreSQL is alive, the step that chooses these programs changes
@@ -7348,8 +7354,8 @@ PostgreSQL of this installation still runs then, the removal still needs the
 programs that stop it. An unfinished update, a user manager that cannot be
 reached while a unit is recorded, or a process that removal cannot check can
 make the removal refuse before it reaches that step, with their own answers.
-From the first start, the service record names the entry and `binding.json`
-names the activation.
+The first start writes `binding.json` with the activation and the service record
+with the entry as its host.
 
 If the manager is unreachable, removal can proceed only when there is
 no `service/registered` record or both recorded entries are gone. All unit
@@ -7567,9 +7573,10 @@ case applies:
   terminal.
 
 **The installation's entry.** The command checks the entry before it looks for a
-fault, and `binding.json` with it. A `binding.json` that names another activation
-is brought up to date. One that is missing or damaged is written new if the
-service record names the entry as its host, and is otherwise left alone.
+fault, and `binding.json` with it. A `binding.json` that names another activation,
+including the one that was directly replaced, is brought up to date. One that
+is missing or damaged is written new if the service record names the entry as
+its host, and is otherwise left alone.
 
 If the command cannot check the entry, the fault repair still runs, and its
 answer stands. Only `none` without a change becomes `entry_blocked` or

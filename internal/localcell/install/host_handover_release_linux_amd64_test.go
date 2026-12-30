@@ -143,7 +143,7 @@ func TestHostHandoverReleaseSystemd(t *testing.T) {
 	cfg := activateHostHandover(stage, t, s, g, req.Clock, old, previousBinding)
 	requirePackedHost(t, tree, previous, s.activation)
 	if !t.Run("previous_binding_and_entry", func(t *testing.T) {
-		requireManagedHandover(t, ctx, s, previous.Host, old, previousBinding, cfg.Binaries)
+		requireManagedHandover(ctx, t, s, previous.Host, old, previousBinding, cfg.Binaries)
 	}) {
 		return
 	}
@@ -156,11 +156,11 @@ func TestHostHandoverReleaseSystemd(t *testing.T) {
 	binding := requireActivatedHandoverBinding(t, s.root)
 	setNativeHandoverEntry(t, entry, old)
 	t.Run("previous_entry", func(t *testing.T) {
-		requireManagedHandover(t, ctx, s, previous.Host, old, binding, cfg.Binaries)
+		requireManagedHandover(ctx, t, s, previous.Host, old, binding, cfg.Binaries)
 	})
 }
 
-func requireManagedHandover(t *testing.T, ctx context.Context, s *managedService, previousHost, previousEntry string, binding servicebinding.Record, binaries localcell.Binaries) {
+func requireManagedHandover(ctx context.Context, t *testing.T, s *managedService, previousHost, previousEntry string, binding servicebinding.Record, binaries localcell.Binaries) {
 	t.Helper()
 	parent := s.t
 	s.t = t
